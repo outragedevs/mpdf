@@ -3407,6 +3407,55 @@ fn a_cmyk_jpeg_without_its_metadata_decodes_to_the_same_inks() {
     }
 }
 
+/// What a segment holds behind the bytes it is kept for, and what a segment under a marker no
+/// decoder reads holds, stays out of the PDF: the picture is embedded without it, or encoded
+/// again where the segment that decides its colours can't be checked.
+#[test]
+fn a_jpeg_segment_carries_nothing_past_what_it_is_kept_for() {
+    const RIDER: &[u8] = b"Dear diary, nobody reads this";
+    let plain = flat_four_component_jpeg([179, 171, 1, 0], 2);
+    let inks = craft_image_codecs::decode(&plain).unwrap();
+    // SOI, then Adobe's APP14: two bytes of marker, two of length, twelve of payload.
+    let (adobe, rest) = (&plain[6..18], &plain[18..]);
+    let with = |segments: &[Vec<u8>]| [&plain[..2], &segments.concat(), rest].concat();
+    let chunk = |number: u8, count: u8| jpeg_segment(0xE2, &[&b"ICC_PROFILE\0"[..], &[number, count], RIDER].concat());
+    let jfif = jpeg_segment(0xE0, &[&b"JFIF\0\x01\x02\x01\x01\x2c\x01\x2c\0\0"[..], RIDER].concat());
+    let copied: [(&str, Vec<u8>); 5] = [
+        ("behind Adobe's APP14", with(&[jpeg_segment(0xEE, &[adobe, RIDER].concat())])),
+        ("behind a JFIF header", with(&[jfif, plain[2..18].to_vec()])),
+        ("in an ICC chunk of no profile", with(&[plain[2..18].to_vec(), chunk(1, 2)])),
+        ("under a reserved marker", with(&[plain[2..18].to_vec(), jpeg_segment(0xF0, RIDER)])),
+        ("under a marker of another coding", with(&[jpeg_segment(0x51, RIDER), plain[2..18].to_vec()])),
+    ];
+    for (place, photo) in copied {
+        assert!(has(&photo, RIDER));
+        let doc = reopen(&from_images(&[("print.jpg".into(), photo.clone())]).unwrap());
+        let image = image_of(&doc, 0);
+        assert_eq!(image.name(b"ColorSpace"), Some(&b"DeviceCMYK"[..]), "{place}");
+        assert!(image.contains(b"Decode"), "{place}: Adobe's inversion is still declared");
+        let saved = write_full(&doc, &SaveOptions::default()).unwrap();
+        assert!(!has(&saved, RIDER), "what was {place} is in the PDF");
+        // The compressed picture is the file's own, and decodes to the same inks.
+        let embedded = image_stream(&doc, 0).raw.to_vec();
+        assert!(embedded.ends_with(rest), "{place}");
+        let after = craft_image_codecs::decode(&embedded).unwrap();
+        assert_eq!((after.layout(), after.as_u8()), (inks.layout(), inks.as_u8()), "{place}");
+    }
+    // An Adobe segment that can't be checked: the picture is encoded again or refused, and
+    // what the segment held is in no PDF either way.
+    let unchecked: [(&str, Vec<u8>); 2] = [
+        ("an unknown transform", with(&[jpeg_segment(0xEE, &[&adobe[..11], &[9], RIDER].concat())])),
+        ("a second Adobe segment", with(&[plain[2..18].to_vec(), jpeg_segment(0xEE, &[adobe, RIDER].concat())])),
+    ];
+    for (what, photo) in unchecked {
+        assert_eq!(crate::jpeg_metadata::without_metadata(&photo).err(), Some(crate::jpeg_metadata::Unreadable), "{what}");
+        if let Ok(doc) = from_images(&[("print.jpg".into(), photo)]) {
+            let saved = write_full(&reopen(&doc), &SaveOptions::default()).unwrap();
+            assert!(!has(&saved, RIDER), "{what}: what the segment held is in the PDF");
+        }
+    }
+}
+
 #[test]
 fn a_jpeg_cut_off_anywhere_is_a_clean_image_or_an_error() {
     let photo = private_jpeg(&icc_profile(b"RGB "));
@@ -3444,8 +3493,8 @@ fn what_follows_a_broken_segment_does_not_reach_the_pdf() {
     let whole = private_jpeg(&profile);
     let whole = &whole[..whole.len() - b"Erika Mustermann's video".len()];
     let source = craft_image_codecs::decode(whole).unwrap();
-    // After the picture's data, where its end should be: a segment of a kind that is kept, whose
-    // length runs past the end of the file or is under two. Nobody can say what the bytes after
+    // After the picture's data, where its end should be: a segment whose length runs past the
+    // end of the file or is under two. Nobody can say what the bytes after
     // it are.
     for broken in [[0xFF, 0xF0, 0x40, 0], [0xFF, 0xC8, 0xFF, 0xFF], [0xFF, 0xF0, 0, 1]] {
         let photo = [&whole[..whole.len() - 2], &broken, DIARY, &[0xFF, 0xD9]].concat();
