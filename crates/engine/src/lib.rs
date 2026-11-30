@@ -76,7 +76,7 @@ use std::sync::Arc;
 pub use links::{
     MAX_REMOTE_DOCUMENT_BYTES, RemoteDocumentPathError, read_remote_document, remote_document_path_is_absolute, resolve_remote_document_path,
 };
-pub use live_scripts::{MAX_TIMER_RUNS, ScriptRun};
+pub use live_scripts::{MAX_PAGE_ACTION_RUNS, MAX_TIMER_RUNS, PageShare, ScriptRun};
 pub use pdfcraft_edit::strip_subset_tag;
 pub use rich_copy::RichCopy;
 pub use signature_image::{ImageSignaturePreview, SignatureImage};

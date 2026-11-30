@@ -336,45 +336,60 @@ impl PdfCraftApp {
             // for the document's other pane since: they read that pane, and what they ask of
             // the viewer is done there (or dropped with it, once it has closed).
             let pane = if timers { front } else { self.page_actions_pane(id, front) };
-            // What the page's actions asked for is done by now (a zoom, a field highlight): the
-            // timers read the pane as it is, not as it was when the frame began. Waiting page
-            // actions of another pane read theirs.
-            if timers || pane != front {
+            // A frame's share of the page's actions (a page can carry thousands, and each runs
+            // here, on the thread that draws), then of the timers that are due: one script at a
+            // time. What each asked of its pane (a zoom, a page, the field highlight) is done,
+            // and the pane as that left it is told to the script engine, before the next one
+            // starts, so every script reads the viewer as the one before it left it. Run as
+            // one batch they all read the pane as it was before the first, and what a page's
+            // actions did depended on where the frame's bounds cut them.
+            let mut share = pdfcraft_engine::PageShare::default();
+            let mut timers_run = 0usize;
+            while !timers || timers_run < pdfcraft_engine::MAX_TIMER_RUNS {
                 self.script_view(id, pane);
+                // The field being edited as it was, so a script changing it shows in its editor
+                // while a draft the user already typed into is kept (as `run_field_triggers` does).
+                let editing = |app: &Self| app.script_pane(id, pane).map(|v| v.index());
+                let before: Option<(String, Vec<String>)> = editing(self).and_then(|at| self.views.get(at)?.forms.focus.as_ref()).and_then(|e| {
+                    crate::forms_ui::focused_field(e, &self.session.get(id)?.form).map(|f| (crate::forms_ui::draft_text(f), f.value.clone()))
+                });
+                let run =
+                    if timers { self.session.run_timers_at_most(id, now_ms, 1) } else { self.session.show_page_step(id, page, now_ms, &mut share) };
+                timers_run = timers_run.saturating_add(run.ran);
+                if !timers {
+                    self.page_actions_ran(id, pane, run.waiting);
+                }
+                // Page actions still waiting, and a page change still to be taken, run at the
+                // next frame (the timers wait for them), and what waits for a script that is
+                // still running is looked at again shortly.
+                if run.waiting > 0 || run.page_waits {
+                    ctx.request_repaint();
+                } else if run.held {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(50));
+                }
+                if !run.is_empty() {
+                    self.script_ran(id, pane, run.edited, &run.pages);
+                    if run.edited
+                        && let Some(before) = &before
+                        && let Some(draft) = editing(self).and_then(|at| self.views.get_mut(at)?.forms.focus.as_mut())
+                        && let Some(f) = self.session.get(id).and_then(|d| crate::forms_ui::focused_field(draft, &d.form))
+                    {
+                        crate::forms_ui::refresh_draft(draft, (&before.0, &before.1), (crate::forms_ui::draft_text(f), &f.value));
+                    }
+                    self.handle_js_from(pane, id, run.output);
+                    ctx.request_repaint();
+                }
+                // No script ran (none is due, the share is used up, or the script worker is
+                // busy), or none is left.
+                let ran = if timers { run.ran > 0 } else { run.actions > 0 && run.waiting > 0 };
+                // A dialog the script opened holds the rest, as it holds them at the frame's
+                // start. A timer that left the page, or whose request moved tabs, ends the
+                // frame's timers: the page's change runs first.
+                let front_moved = timers && (self.active_ids() != Some((i, id)) || self.views.get(i).is_none_or(|v| v.current != page));
+                if !ran || self.modal_open() || front_moved {
+                    break;
+                }
             }
-            // The field being edited as it was, so a script changing it shows in its editor while
-            // a draft the user already typed into is kept (as `run_field_triggers` does).
-            let editing = |app: &Self| app.script_pane(id, pane).map(|v| v.index());
-            let before: Option<(String, Vec<String>)> = editing(self).and_then(|at| self.views.get(at)?.forms.focus.as_ref()).and_then(|e| {
-                crate::forms_ui::focused_field(e, &self.session.get(id)?.form).map(|f| (crate::forms_ui::draft_text(f), f.value.clone()))
-            });
-            // A frame's share of the page's actions: a page can carry thousands, and each runs
-            // here, on the thread that draws.
-            let run = if timers { self.session.run_timers(id, now_ms) } else { self.session.show_page_frame(id, page, now_ms) };
-            if !timers {
-                self.page_actions_ran(id, pane, run.waiting);
-            }
-            // Page actions still waiting, and a page change still to be taken, run at the next
-            // frame (the timers wait for them), and
-            // what waits for a script that is still running is looked at again shortly.
-            if run.waiting > 0 || run.page_waits {
-                ctx.request_repaint();
-            } else if run.held {
-                ctx.request_repaint_after(std::time::Duration::from_millis(50));
-            }
-            if run.is_empty() {
-                continue;
-            }
-            self.script_ran(id, pane, run.edited, &run.pages);
-            if run.edited
-                && let Some(before) = &before
-                && let Some(draft) = editing(self).and_then(|at| self.views.get_mut(at)?.forms.focus.as_mut())
-                && let Some(f) = self.session.get(id).and_then(|d| crate::forms_ui::focused_field(draft, &d.form))
-            {
-                crate::forms_ui::refresh_draft(draft, (&before.0, &before.1), (crate::forms_ui::draft_text(f), &f.value));
-            }
-            self.handle_js_from(pane, id, run.output);
-            ctx.request_repaint();
         }
         if let Some(at) = self.session.next_timer(id) {
             let wait = ((at - now_ms) / 1000.0).clamp(0.0, 3600.0);
@@ -835,6 +850,72 @@ mod tests {
         }
         assert!(!app.js_console.log.is_empty(), "the waiting actions ran");
         assert_eq!(app.views[0].zoom, 1.0, "and did not zoom the pane that is left");
+    }
+
+    /// One page with a field `log` and screen annotations with page-open actions: `fill` that
+    /// do nothing, then one that zooms to 250%, then one that writes the zoom it reads to `log`.
+    fn zoom_then_read(fill: usize) -> Vec<u8> {
+        let annots: String = (0..fill + 2).map(|i| format!("{} 0 R ", 6 + i)).collect();
+        let mut objs = vec![
+            "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R] /DA (/Helv 0 Tf 0 g) /DR << /Font << /Helv 5 0 R >> >> >> >>".to_string(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 200 300] >>".into(),
+            format!("<< /Type /Page /Parent 2 0 R /Annots [4 0 R {annots}] >>"),
+            "<< /Type /Annot /Subtype /Widget /FT /Tx /T (log) /V () /Rect [20 250 180 270] /P 3 0 R /F 4 >>".into(),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".into(),
+        ];
+        let screen = |js: &str| format!("<< /Type /Annot /Subtype /Screen /Rect [0 0 1 1] /AA << /PO << /S /JavaScript /JS ({js}) >> >> >>");
+        objs.extend((0..fill).map(|_| screen("var nothing = 0;")));
+        objs.push(screen("this.zoom = 250;"));
+        objs.push(screen("getField\\('log'\\).value = String\\(this.zoom\\);"));
+        let mut pdf = b"%PDF-1.7\n".to_vec();
+        let mut offsets = Vec::new();
+        for (i, o) in objs.iter().enumerate() {
+            offsets.push(pdf.len());
+            pdf.extend_from_slice(format!("{} 0 obj\n{o}\nendobj\n", i + 1).as_bytes());
+        }
+        let xref = pdf.len();
+        pdf.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes());
+        for o in offsets {
+            pdf.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+        }
+        pdf.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objs.len() + 1).as_bytes());
+        pdf
+    }
+
+    /// A page action reads the viewer as the action before it left it, whether the two run in
+    /// one frame or the frame's bounds put them in two. With nothing before them the action
+    /// that zooms and the one that reads the zoom share a frame; with fifteen before them the
+    /// first is the last of its frame's sixteen and the second waits for the next. Both read
+    /// 250%. Run as one batch, the second read the zoom from before the first whenever they
+    /// shared a frame, so the same page gave two results.
+    #[test]
+    fn a_page_action_reads_what_the_one_before_it_asked_for_in_any_frame() {
+        for fill in [0, pdfcraft_engine::MAX_PAGE_ACTION_RUNS - 1] {
+            let mut app = PdfCraftApp::new();
+            app.session.set_automatic_scripts(true);
+            app.open_bytes("zoom-then-read.pdf", None, zoom_then_read(fill)).unwrap();
+            let id = app.active_ids().unwrap().1;
+            assert!((app.views[0].zoom - 2.5).abs() > 0.01);
+            let log = |app: &PdfCraftApp| app.session.get(id).unwrap().form.iter().find(|f| f.name == "log").unwrap().value.join("");
+            let ctx = egui::Context::default();
+            app.script_tick(&ctx);
+            let waiting = app.session.page_actions_waiting(id);
+            if fill == 0 {
+                // One frame, unless the machine is so slow that the frame's time ran out after
+                // the first action: then the second waits, and is looked at below.
+                assert!(waiting > 0 || log(&app) == "250", "in one frame the second action read {:?}", log(&app));
+            } else {
+                assert_eq!(app.views[0].zoom, 2.5, "the sixteenth action zoomed");
+                assert!(waiting > 0, "and the one after it waits for the next frame");
+            }
+            let mut frames = 0;
+            while app.session.page_actions_waiting(id) > 0 {
+                app.script_tick(&ctx);
+                frames += 1;
+                assert!(frames < 100);
+            }
+            assert_eq!(log(&app), "250", "with {fill} actions before them");
+        }
     }
 
     #[test]

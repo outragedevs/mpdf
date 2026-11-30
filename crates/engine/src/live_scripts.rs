@@ -50,6 +50,28 @@ impl Share {
     }
 }
 
+/// A frame's share of page actions for a viewer that runs them one at a time
+/// ([`Session::show_page_step`]): the bounds of [`Session::show_page_frame`], kept across the
+/// steps, at most [`MAX_PAGE_ACTION_RUNS`] actions and none started once the share has taken
+/// about two frames' time.
+pub struct PageShare {
+    share: Share,
+    runs: usize,
+}
+
+impl Default for PageShare {
+    fn default() -> Self {
+        Self { share: Share::new(true), runs: 0 }
+    }
+}
+
+impl PageShare {
+    /// Whether another action may be started in this share. The first always may.
+    pub fn left(&self) -> bool {
+        self.runs < MAX_PAGE_ACTION_RUNS && !(self.runs > 0 && self.share.spent())
+    }
+}
+
 /// A page action waiting to run: the script, the event it runs for (`Open` or `Close`), the
 /// page it is an action of and the field whose widget carries it.
 struct PageAction {
@@ -589,8 +611,8 @@ impl Session {
     /// page-open and page-visible actions, such as an animation's widget), all of them before
     /// this returns. Cheap when nothing changed. With JavaScript off nothing runs.
     ///
-    /// For callers that draw no frames (tools, tests). A viewer calls
-    /// [`Session::show_page_frame`], which runs a frame's share. Either way a page change is
+    /// For callers that draw no frames (tools, tests). A viewer runs a frame's share, one
+    /// action at a time ([`Session::show_page_step`]). Either way a page change is
     /// only taken, and an action only started, when the document's script worker can take it:
     /// [`ScriptRun::held`] says that something waits for a script still running.
     pub fn show_page(&mut self, id: DocId, page: usize, now_ms: f64) -> ScriptRun {
@@ -604,6 +626,19 @@ impl Session {
     /// page they are at then is the next change, as if they had gone there straight away).
     pub fn show_page_frame(&mut self, id: DocId, page: usize, now_ms: f64) -> ScriptRun {
         self.show_page_within(id, page, now_ms, MAX_PAGE_ACTION_RUNS, true)
+    }
+
+    /// [`Session::show_page_frame`] one action at a time: the page change is taken as there, and
+    /// the next waiting action runs if `share` has room for it ([`PageShare::left`]). A viewer
+    /// does what the action asked of it (a zoom, a page, the field highlight) and tells the
+    /// result ([`Session::set_javascript_view`]) before the next step, so each action reads the
+    /// viewer as the one before left it. Run in one call, a frame's actions all read what
+    /// the viewer was before the first, and what a page did depended on where the frame's
+    /// bounds happened to cut its actions.
+    pub fn show_page_step(&mut self, id: DocId, page: usize, now_ms: f64, share: &mut PageShare) -> ScriptRun {
+        let run = self.show_page_within(id, page, now_ms, usize::from(share.left()), false);
+        share.runs = share.runs.saturating_add(run.actions);
+        run
     }
 
     /// Whether document `id`'s script worker would refuse a job now: another script is running
