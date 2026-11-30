@@ -2134,6 +2134,89 @@ fn a_timer_writing_the_focused_field_shows_in_its_editor() {
     assert_eq!(focus, Some(("clock".into(), "tick".into())), "the editor shows the time-out's value");
 }
 
+/// A text field and a check box, with a default appearance for the editor.
+const FIELDS_TO_HIDE: &[u8] = b"%PDF-1.7
+1 0 obj << /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R 6 0 R] /DA (/Helv 10 Tf 0 g) /DR << /Font << /Helv 5 0 R >> >> >> >> endobj
+2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 300 400] >> endobj
+3 0 obj << /Type /Page /Parent 2 0 R /Annots [4 0 R 6 0 R] >> endobj
+4 0 obj << /Type /Annot /Subtype /Widget /FT /Tx /T (note) /Rect [50 100 250 130] /P 3 0 R /F 4 >> endobj
+5 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >> endobj
+6 0 obj << /Type /Annot /Subtype /Widget /FT /Btn /T (tick) /V /Off /AS /Off /Rect [50 200 80 230] /P 3 0 R /F 4 /MK << /CA (4) >> /AP << /N << /Yes 7 0 R /Off 7 0 R >> >> >> endobj
+7 0 obj << /Type /XObject /Subtype /Form /BBox [0 0 30 30] /Length 0 >>
+stream
+
+endstream
+endobj
+trailer << /Root 1 0 R >>
+%%EOF";
+
+/// A time-out hides the field that has the keyboard. The page no longer shows it and a press no
+/// longer reaches it, so the keyboard must not either: the text field's editor closes, keeping
+/// what was typed as a click elsewhere would, and Space no longer toggles the check box.
+#[test]
+fn a_field_a_timer_hides_while_it_is_focused_is_no_longer_edited() {
+    let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_eframe(|_cc| {
+        let mut app = PdfCraftApp::new();
+        app.set_option("language", "en").unwrap();
+        // The page's own scripts run only with this on (off by default in this fork).
+        app.session.set_automatic_scripts(true);
+        app.open_bytes("hide.pdf", None, FIELDS_TO_HIDE.to_vec()).expect("opens");
+        app.set_option("left", "closed").unwrap();
+        app.set_option("zoom", "150").unwrap();
+        app
+    });
+    for _ in 0..30 {
+        h.run_steps(2);
+    }
+    let id = h.state().views[0].id;
+    let value = |h: &Harness<'static, PdfCraftApp>, name: &str| {
+        let s = h.state();
+        s.session.get(s.views[0].id).unwrap().form.iter().find(|f| f.name == name).unwrap().value.clone()
+    };
+    let focused = |h: &Harness<'static, PdfCraftApp>| h.state().views[0].forms.focus.as_ref().map(|f| f.name.clone());
+    // Hide field `name` from a time-out, set only now, with the field focused.
+    let hide = |h: &mut Harness<'static, PdfCraftApp>, name: &str| {
+        let script = format!("app.setTimeOut('getField(\"{name}\").display = display.hidden;', 50);");
+        let set = h.state_mut().session.run_javascript(id, &script, None).expect("runs");
+        assert_eq!(set.error, None);
+        let hidden = |h: &Harness<'static, PdfCraftApp>| {
+            let s = h.state();
+            let doc = s.session.get(s.views[0].id).unwrap();
+            doc.shown_by_scripts(doc.form.iter().find(|f| f.name == name).unwrap()) == Some(false)
+        };
+        for _ in 0..600 {
+            if hidden(h) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            h.run_steps(1);
+        }
+        assert!(hidden(h), "the time-out hid {name}");
+        h.run_steps(3);
+    };
+
+    press_field(&mut h, "note");
+    h.event(egui::Event::Text("draft".into()));
+    h.run_steps(2);
+    assert_eq!(h.state().views[0].forms.focus.as_ref().map(|f| (f.name.as_str(), f.text.as_str())), Some(("note", "draft")));
+    assert!(value(&h, "note").iter().all(String::is_empty), "nothing is stored while typing");
+    hide(&mut h, "note");
+    assert_eq!(focused(&h), None, "the hidden field let go of the keyboard");
+    assert_eq!(value(&h, "note"), ["draft"], "what was typed is kept, as when clicking elsewhere");
+    h.event(egui::Event::Text(" more".into()));
+    h.run_steps(3);
+    assert_eq!(value(&h, "note"), ["draft"], "typing no longer reaches the hidden field");
+
+    press_field(&mut h, "tick");
+    assert_eq!(focused(&h).as_deref(), Some("tick"));
+    assert_eq!(value(&h, "tick"), ["Yes"], "the click ticked the box");
+    hide(&mut h, "tick");
+    assert_eq!(focused(&h), None, "the hidden check box let go of the keyboard");
+    h.key_press(Key::Space);
+    h.run_steps(3);
+    assert_eq!(value(&h, "tick"), ["Yes"], "Space no longer toggles the hidden box");
+}
+
 /// Two push buttons: "shown" hidden in the document and "gone" not; the page's open action shows
 /// the first and hides the second. Each one's mouse-up action says it was pressed.
 const SHOWN_BY_SCRIPT: &[u8] = b"%PDF-1.7

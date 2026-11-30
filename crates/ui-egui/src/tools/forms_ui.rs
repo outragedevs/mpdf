@@ -1284,6 +1284,14 @@ pub(crate) fn overlay(
         return None;
     };
     let w = f.widgets.get(focus.widget)?;
+    if !doc.widget_shown(f, w) {
+        // A script took the field off the page while it had the keyboard (a timer, say). The page
+        // no longer draws it and a press no longer reaches it, so no editor is drawn over it and
+        // no key edits it either. It lets go as it does when the user clicks elsewhere: what was
+        // typed so far is committed, not dropped.
+        commit(view, form);
+        return view.pending_edit.take();
+    }
     let page = w.page?;
     let Some(xf) = view.page_xform(page) else {
         // A check box or radio button scrolled out of view lets go (it has no draft to keep):
