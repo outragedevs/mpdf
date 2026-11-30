@@ -188,7 +188,7 @@ impl PdfCraftApp {
                         v.fit = crate::canvas::Fit::None;
                     }
                 }
-                Request::Highlight(on) => self.script_highlight(id, on),
+                Request::Highlight(on) => self.script_highlight(view, on),
                 Request::Focus(name) => self.focus_script_field(id, view, &name, None),
                 Request::FocusField { name, object_id } => self.focus_script_field(id, view, &name, Some(object_id)),
                 // The engine applies these with the script's other changes (resets, templates).
@@ -246,9 +246,11 @@ impl PdfCraftApp {
     }
 
     /// A form's script turned field highlighting on or off (`app.runtimeHighlight`): as the
-    /// Highlight fields button does, for document `id` and the next ones.
-    pub(crate) fn script_highlight(&mut self, id: DocId, on: bool) {
-        if let Some(v) = self.views.iter_mut().find(|v| v.id == id) {
+    /// Highlight fields button does, for the pane the script ran in (`view`: the pane whose
+    /// setting the script reads, so the next one there reads this) and for the documents
+    /// opened next. A pane that has closed is not there to change; the rest still applies.
+    pub(crate) fn script_highlight(&mut self, view: Option<crate::script_pane::ScriptView>, on: bool) {
+        if let Some(v) = view.and_then(|v| self.views.get_mut(v.index())) {
             v.highlight_fields = on;
         }
         self.view_defaults.highlight_fields = on;

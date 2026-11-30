@@ -468,7 +468,7 @@ impl PdfCraftApp {
             self.handle_js(id, out);
         } else if let Some(on) = self.session.take_js_highlight(id) {
             // The field highlight a form asks for isn't about the current document: now.
-            self.script_highlight(id, on);
+            self.script_highlight(self.script_pane(id, crate::script_pane::ScriptPane::Document), on);
         }
         Ok(id)
     }

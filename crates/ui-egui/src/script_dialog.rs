@@ -522,6 +522,29 @@ mod link_script_tests {
         assert_eq!((app.views[1].current, app.views[0].current), (1, 0), "the script's pane goes to the new page, the other stays");
     }
 
+    /// A script turning field highlighting on or off (`app.runtimeHighlight`) does so in the
+    /// pane it ran in, which is the pane whose setting it reads: the next script there reads
+    /// what the last one set. It changed the document's first pane, so in the second pane of
+    /// split view the script's own pane kept its setting and read the old value back.
+    #[test]
+    fn a_script_sets_field_highlighting_in_the_pane_it_ran_in() {
+        let mut app = PdfCraftApp::new();
+        app.open_bytes("split.pdf", None, linked("")).unwrap();
+        let id = app.active_ids().unwrap().1;
+        app.split_tab(0, false);
+        app.settle_panes();
+        assert_eq!((app.views.len(), app.active), (2, Some(1)), "the second pane is in front");
+        let was = app.views[1].highlight_fields;
+        assert_eq!(app.views[0].highlight_fields, was);
+        run_in(&mut app, 1, id, &format!("app.runtimeHighlight = {};", !was));
+        assert_eq!(app.views[1].highlight_fields, !was, "the pane the script ran in");
+        assert_eq!(app.views[0].highlight_fields, was, "the other pane keeps its own");
+        assert_eq!(app.view_defaults.highlight_fields, !was, "and documents opened next start with it, as before");
+        run_in(&mut app, 1, id, "getField('log').value = String(app.runtimeHighlight);");
+        let log = app.session.get(id).unwrap().form.iter().find(|f| f.name == "log").unwrap().value.clone();
+        assert_eq!(log, [(!was).to_string()], "the next script in that pane reads what was set");
+    }
+
     /// Clicking a JavaScript link runs its action without blocking: its popup menu is the
     /// window's prompt, the answer resumes it, and its field change and openDoc consent apply.
     #[test]
