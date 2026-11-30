@@ -149,7 +149,7 @@ impl PdfCraftApp {
                     let (id, from) = (pending.run.id, ScriptPane::View(pending.view));
                     match self.session.finish_javascript(pending.run, out) {
                         Ok(out) => {
-                            self.script_edited(id, from);
+                            self.script_ran(id, from, true, &[]);
                             self.handle_js_from(
                                 from,
                                 id,

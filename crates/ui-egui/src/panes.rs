@@ -102,6 +102,9 @@ pub struct Panes {
     pub(crate) page_rect: Option<Rect>,
     /// Each open document's edit generation as last seen.
     generations: HashMap<DocId, u64>,
+    /// Each open document's layers generation as its scripts' views last saw it
+    /// ([`PdfCraftApp::layers_turned`]).
+    layer_generations: HashMap<DocId, u64>,
     /// The pane being drawn now (for what belongs to one pane only).
     pub(crate) drawing: Place,
     /// Where a dragged tab would land, painted over the page area this frame.
@@ -233,7 +236,7 @@ impl PdfCraftApp {
     }
 
     /// Document `id` was changed through tab `source` by something that knows which tab that
-    /// was (a script, which runs in one pane of split view: `PdfCraftApp::script_edited`).
+    /// was (a script, which runs in one pane of split view: `PdfCraftApp::script_ran`).
     /// That tab adopts the document as after an edit of its own, at once, since what follows
     /// may go to a page the change added; the document's other tabs start afresh at the same
     /// place when it really is another version than the tabs last saw.
@@ -256,6 +259,14 @@ impl PdfCraftApp {
                 v.follow_document(&doc.info);
             }
         }
+    }
+
+    /// Whether a layer of document `id` was turned on or off since this was last asked
+    /// (`Document::layers_generation`): the document is drawn another way in every view,
+    /// and its edit generation, which [`Self::sync_views`] goes by, has not moved.
+    pub(crate) fn layers_turned(&mut self, id: pdfcraft_engine::DocId) -> bool {
+        let Some(now) = self.session.get(id).map(|d| d.layers_generation()) else { return false };
+        self.panes.layer_generations.insert(id, now).unwrap_or(0) != now
     }
 
     /// A document changed through one of its views (an edit, Undo, a reload): its other view
@@ -283,6 +294,7 @@ impl PdfCraftApp {
             }
         }
         self.panes.generations.retain(|id, _| seen.contains(id));
+        self.panes.layer_generations.retain(|id, _| seen.contains(id));
     }
 
     /// Move tab `from` along its strip: `to` is where it lands among the strip's tabs (`slots`, the

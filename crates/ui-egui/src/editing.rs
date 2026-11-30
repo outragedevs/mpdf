@@ -879,9 +879,7 @@ impl PdfCraftApp {
             self.script_view(id, pane);
             match self.session.field_focus_target(id, &name, obj.map(pdfcraft_engine::js::field_object_id), widget, focus) {
                 Ok(changed) => {
-                    if changed {
-                        self.script_edited(id, pane);
-                    }
+                    self.script_ran(id, pane, changed, &[]);
                     if changed
                         && let Some(view) = self.views.get_mut(i)
                         && let Some(before) = &before
@@ -914,9 +912,7 @@ impl PdfCraftApp {
             self.script_view(id, pane);
             match self.session.field_trigger_target(id, &name, Some(object), widget, trigger) {
                 Ok(changed) => {
-                    if changed {
-                        self.script_edited(id, pane);
-                    }
+                    self.script_ran(id, pane, changed, &[]);
                     if changed
                         && let Some(view) = self.views.get_mut(i)
                         && let Some(before) = &before

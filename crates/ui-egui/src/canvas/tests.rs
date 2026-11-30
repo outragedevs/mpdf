@@ -3420,6 +3420,70 @@ fn enhancing_a_scan_re_renders_the_page_shown() {
     assert_eq!(app.views[i].pages.get(&0).unwrap().tag, STALE_TAG, "the old raster is re-rendered");
 }
 
+/// A script that only turns a layer changes how the document is drawn, not the document: both
+/// panes of split view draw their pages again, whichever way the script ran. The console's and
+/// a button's script refreshed the pane they ran in and left the other with the old layers.
+#[test]
+fn a_script_turning_a_layer_re_renders_both_panes() {
+    let objs = [
+        "<< /Type /Catalog /Pages 2 0 R /OCProperties << /OCGs [5 0 R] /D << /Order [5 0 R] >> >> >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 200 300] >>",
+        "<< /Type /Page /Parent 2 0 R /Contents 4 0 R /Resources << /Properties << /L1 5 0 R >> >> >>",
+        "<< /Length 41 >>\nstream\n/OC /L1 BDC 1 0 0 rg 0 0 200 300 re f EMC\nendstream",
+        "<< /Type /OCG /Name (Red) >>",
+    ];
+    let mut pdf = b"%PDF-1.7\n".to_vec();
+    let mut offsets = Vec::new();
+    for (i, o) in objs.iter().enumerate() {
+        offsets.push(pdf.len());
+        pdf.extend_from_slice(format!("{} 0 obj\n{o}\nendobj\n", i + 1).as_bytes());
+    }
+    let xref = pdf.len();
+    pdf.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes());
+    for o in offsets {
+        pdf.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+    }
+    pdf.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objs.len() + 1).as_bytes());
+
+    let mut app = PdfCraftApp::new();
+    app.open_bytes("layers.pdf", None, pdf).unwrap();
+    let id = app.active_ids().unwrap().1;
+    app.split_tab(0, false);
+    app.settle_panes();
+    assert_eq!((app.views.len(), app.active), (2, Some(1)), "the second pane is in front");
+    let ctx = egui::Context::default();
+    let drawn = |app: &mut PdfCraftApp| {
+        for v in &mut app.views {
+            let tex = ctx.load_texture("page", egui::ColorImage::filled([1, 1], Color32::WHITE), TextureOptions::LINEAR);
+            v.pages.insert(0, PageTex { tag: 1000, tex });
+        }
+    };
+    let tags = |app: &PdfCraftApp| [app.views[0].pages.get(&0).unwrap().tag, app.views[1].pages.get(&0).unwrap().tag];
+    let visible = |app: &PdfCraftApp| app.session.get(id).unwrap().info.layers[0].visible;
+    let generation = app.session.get(id).unwrap().edit_generation();
+
+    // The console, in the pane in front.
+    drawn(&mut app);
+    app.js_console.input = "this.getOCGs()[0].state = false;".into();
+    app.run_console();
+    assert!(!visible(&app), "the script turned the layer off: {:?}", app.js_console.log);
+    assert_eq!(app.session.get(id).unwrap().edit_generation(), generation, "which is no edit");
+    assert_eq!(tags(&app), [STALE_TAG, STALE_TAG], "both panes draw the page again");
+
+    // A script that says it changed nothing (a pointer or focus trigger's).
+    drawn(&mut app);
+    assert!(app.session.set_layer_visible(id, 0, true));
+    let pane = app.script_pane_of(1);
+    app.script_ran(id, pane, false, &[]);
+    assert_eq!(tags(&app), [STALE_TAG, STALE_TAG], "both panes draw the page again");
+
+    // A script that turned no layer leaves the other pane's raster alone.
+    drawn(&mut app);
+    app.js_console.input = "1 + 1".into();
+    app.run_console();
+    assert_eq!(tags(&app), [1000, STALE_TAG], "only the script's own pane is refreshed");
+}
+
 /// #5708 review: a page that fits is centred with nothing to scroll, so only pixel snapping may
 /// pass for fitting. A page half a pixel or more too tall scrolls, or its ends would be cut off.
 #[test]

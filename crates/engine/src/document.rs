@@ -32,6 +32,8 @@ pub struct Document {
     pub dirty: bool,
     /// Bumped on every change to the working file (edit, undo, redo, save); autosave compares it.
     pub(crate) generation: u64,
+    /// Bumped whenever the layers shown change ([`Document::layers_generation`]).
+    pub(crate) layers_generation: u64,
     /// The generation last handed out by `autosave_snapshots`, or another one when storing that
     /// snapshot failed (`autosave_failed`), so it is due again.
     pub(crate) snapshot_generation: u64,
@@ -420,6 +422,14 @@ impl Document {
     /// A counter that changes with every edit (for caches of derived data).
     pub fn edit_generation(&self) -> u64 {
         self.generation
+    }
+
+    /// A counter that changes whenever a layer is turned on or off for viewing (the Layers
+    /// panel, a link's action, a script's `ocg.state`): the document is drawn another way,
+    /// though it was not edited, so [`Self::edit_generation`] has not moved. Every view of the
+    /// document draws its pages again when this changes.
+    pub fn layers_generation(&self) -> u64 {
+        self.layers_generation
     }
 
     /// The styles the document's text is set in, the largest first, for bookmarks from text

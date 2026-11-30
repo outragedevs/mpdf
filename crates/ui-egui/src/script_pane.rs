@@ -90,20 +90,31 @@ impl PdfCraftApp {
         }
     }
 
-    /// A script of `pane` may have changed document `id`: the pane adopts the document as it is
-    /// now, before anything the script asks of it is done (a page it added can be gone to), and
-    /// the document's other panes catch up when it changed. The view the document is refreshed
-    /// through is the script's own, never "the first tab showing it": that left the script's
-    /// pane with the old page count whenever it was not the first.
-    pub(crate) fn script_edited(&mut self, id: DocId, pane: ScriptPane) {
-        let source = self.script_document_view(id, pane).map(ScriptView::index);
-        self.document_changed_through(id, source);
-    }
-
-    /// A script changed how document `id` shows without editing it (a field shown or hidden,
-    /// an icon, a layer): that is how the document looks in every pane, and the edit
-    /// generation the per-frame catch-up goes by has not moved, so each of its views is told.
-    pub(crate) fn script_showed(&mut self, id: DocId, layers: bool, pages: &[usize]) {
+    /// A script of `pane` ran in document `id`: every view of the document shows what it did.
+    /// The one place a script's effect on the views is told to them, for every way a script
+    /// runs (a button, a link, the console, a focus or pointer trigger, the actions around
+    /// saving and printing, a page action, a timer), so that none of them leaves a pane out.
+    ///
+    /// With `edited` (the script changed the document, or may have), the script's pane adopts
+    /// the document as it is now, before anything the script asks of it is done (a page it
+    /// added can be gone to), and the document's other panes catch up when it changed. The
+    /// view the document is refreshed through is the script's own, never "the first tab
+    /// showing it": that left the script's pane with the old page count whenever it was not
+    /// the first.
+    ///
+    /// What the script only shows another way is how the document looks in every pane, and
+    /// the edit generation the per-frame catch-up goes by has not moved, so each of its views
+    /// is told here: a layer turned on or off (found by the document's layers generation, so
+    /// no caller has to pass it on) draws every page again, and `pages` are those showing a
+    /// field a page action or timer showed, hid or gave another icon. A button's script that
+    /// only turned a layer refreshed its own pane and left the other one of split view with
+    /// the old layers.
+    pub(crate) fn script_ran(&mut self, id: DocId, pane: ScriptPane, edited: bool, pages: &[usize]) {
+        if edited {
+            let source = self.script_document_view(id, pane).map(ScriptView::index);
+            self.document_changed_through(id, source);
+        }
+        let layers = self.layers_turned(id);
         for view in self.views.iter_mut().filter(|v| v.id == id) {
             if layers {
                 view.invalidate_content();

@@ -365,19 +365,13 @@ impl PdfCraftApp {
             if run.is_empty() {
                 continue;
             }
-            if run.edited {
-                self.script_edited(id, pane);
-                if let Some(before) = &before
-                    && let Some(draft) = editing(self).and_then(|at| self.views.get_mut(at)?.forms.focus.as_mut())
-                    && let Some(f) = self.session.get(id).and_then(|d| crate::forms_ui::focused_field(draft, &d.form))
-                {
-                    crate::forms_ui::refresh_draft(draft, (&before.0, &before.1), (crate::forms_ui::draft_text(f), &f.value));
-                }
-            } else {
-                // What the script only shows another way (a field, an icon, a layer) is how the
-                // document looks in every pane: the edit generation `sync_views` goes by has
-                // not moved, so each view of the document is told here.
-                self.script_showed(id, run.layers, &run.pages);
+            self.script_ran(id, pane, run.edited, &run.pages);
+            if run.edited
+                && let Some(before) = &before
+                && let Some(draft) = editing(self).and_then(|at| self.views.get_mut(at)?.forms.focus.as_mut())
+                && let Some(f) = self.session.get(id).and_then(|d| crate::forms_ui::focused_field(draft, &d.form))
+            {
+                crate::forms_ui::refresh_draft(draft, (&before.0, &before.1), (crate::forms_ui::draft_text(f), &f.value));
             }
             self.handle_js_from(pane, id, run.output);
             ctx.request_repaint();
@@ -395,9 +389,8 @@ impl PdfCraftApp {
         let before = self.session.get(id).map(|d| d.edit_generation());
         self.script_view(id, ScriptPane::Document);
         let out = self.session.run_document_actions(id, event);
-        if self.session.get(id).map(|d| d.edit_generation()) != before {
-            self.script_edited(id, ScriptPane::Document);
-        }
+        let edited = self.session.get(id).map(|d| d.edit_generation()) != before;
+        self.script_ran(id, ScriptPane::Document, edited, &[]);
         if !out.is_empty() {
             self.handle_js(id, out);
         }
@@ -426,7 +419,7 @@ impl PdfCraftApp {
         self.script_view(id, pane);
         match self.session.run_javascript_target(id, script, Some(field), identity) {
             Ok(o) => {
-                self.script_edited(id, pane);
+                self.script_ran(id, pane, true, &[]);
                 let out = JsOutput {
                     alerts: o.alerts,
                     console: o.console,
@@ -485,7 +478,7 @@ impl PdfCraftApp {
         #[cfg(target_arch = "wasm32")]
         match self.session.run_link_javascript(id, page, index, &[]) {
             Ok(o) => {
-                self.script_edited(id, pane);
+                self.script_ran(id, pane, true, &[]);
                 let out = JsOutput {
                     alerts: o.alerts,
                     console: o.console,
@@ -530,7 +523,7 @@ impl PdfCraftApp {
         self.script_view(id, pane);
         match self.session.run_javascript(id, &script, None) {
             Ok(o) => {
-                self.script_edited(id, pane);
+                self.script_ran(id, pane, true, &[]);
                 let (error, result) = (o.error.clone(), o.result.clone());
                 let out = JsOutput { alerts: o.alerts, console: o.console, requests: o.requests, errors: Vec::new(), doc_errors: Vec::new() };
                 self.handle_js_from(pane, id, out);
