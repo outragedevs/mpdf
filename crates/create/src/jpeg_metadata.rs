@@ -10,12 +10,6 @@ use std::ops::Range;
 /// A JFIF header without a thumbnail: marker, length, then the 14 bytes of its fixed part.
 const JFIF_LEN: usize = 18;
 
-/// A stretch of the file that is not copied, and what is written in its place.
-struct Cut {
-    range: Range<usize>,
-    instead: Option<[u8; JFIF_LEN]>,
-}
-
 /// JPEG `bytes` without the segments that say something about the picture's origin instead of
 /// its pixels, and without anything after its end. The compressed data is copied, never decoded.
 ///
@@ -34,30 +28,35 @@ struct Cut {
 /// behind is still left behind. The caller reads resolution, colour and orientation from the
 /// original bytes first: of those only the JFIF density, the ICC profile and APP14 are still here.
 pub(crate) fn without_metadata(bytes: &[u8]) -> Cow<'_, [u8]> {
-    let cuts = cuts(bytes);
-    if cuts.is_empty() {
+    // Two passes over the file and no list of what is left out: a file of nothing but two-byte
+    // comments would make such a list many times its own size. The first pass measures.
+    let (mut removed, mut added) = (0usize, 0usize);
+    each_cut(bytes, |range, instead| {
+        removed = removed.saturating_add(range.len());
+        added = added.saturating_add(instead.map_or(0, <[u8]>::len));
+    });
+    if removed == 0 {
         return Cow::Borrowed(bytes);
     }
-    let removed = cuts.iter().fold(0usize, |n, c| n.saturating_add(c.range.len()));
-    let mut out = Vec::with_capacity(bytes.len().saturating_sub(removed).saturating_add(JFIF_LEN));
+    // Never more than the file itself: a JFIF header takes the place of a longer one.
+    let mut out = Vec::with_capacity(bytes.len().saturating_sub(removed).saturating_add(added));
     let mut at = 0;
-    for cut in &cuts {
-        out.extend_from_slice(bytes.get(at..cut.range.start).unwrap_or_default());
-        if let Some(instead) = &cut.instead {
-            out.extend_from_slice(instead);
-        }
-        at = cut.range.end;
-    }
+    each_cut(bytes, |range, instead| {
+        out.extend_from_slice(bytes.get(at..range.start).unwrap_or_default());
+        out.extend_from_slice(instead.unwrap_or_default());
+        at = range.end;
+    });
     out.extend_from_slice(bytes.get(at..).unwrap_or_default());
     Cow::Owned(out)
 }
 
-/// What [`without_metadata`] leaves out of `bytes`, in file order and without overlaps. One pass
-/// over the file: every step moves forward by at least one byte.
-fn cuts(bytes: &[u8]) -> Vec<Cut> {
-    let mut cuts = Vec::new();
+/// Calls `cut` with each stretch of `bytes` that [`without_metadata`] leaves out and what is
+/// written in its place, in file order and without overlaps; no stretch is empty. One pass over
+/// the file with nothing kept between two stretches: every step moves forward by at least one
+/// byte.
+fn each_cut(bytes: &[u8], mut cut: impl FnMut(Range<usize>, Option<&[u8]>)) {
     if !bytes.starts_with(&[0xFF, 0xD8]) {
-        return cuts;
+        return;
     }
     // Before the first scan a byte that is not 0xFF is a stray one between segments; after it,
     // compressed data, where 0xFF 0x00 stands for a data byte 0xFF.
@@ -80,7 +79,7 @@ fn cuts(bytes: &[u8]) -> Vec<Cut> {
             // The end of the image: what follows is another file.
             0xD9 => {
                 if i < bytes.len() {
-                    cuts.push(Cut { range: i..bytes.len(), instead: None });
+                    cut(i..bytes.len(), None);
                 }
                 break;
             }
@@ -95,13 +94,13 @@ fn cuts(bytes: &[u8]) -> Vec<Cut> {
                     // Unreadable from here on. A segment that would not have been kept ends with
                     // the file; anything else stays as it is.
                     if !kept(marker, bytes.get(payload..).unwrap_or_default()) {
-                        cuts.push(Cut { range: start..bytes.len(), instead: None });
+                        cut(start..bytes.len(), None);
                     }
                     break;
                 };
                 let end = payload.saturating_add(seg.len());
                 if !kept(marker, seg) {
-                    cuts.push(Cut { range: start..end, instead: None });
+                    cut(start..end, None);
                 } else if marker == 0xE0
                     && let Some(fixed) = seg.get(..12)
                     && seg.len() > 14
@@ -110,14 +109,13 @@ fn cuts(bytes: &[u8]) -> Vec<Cut> {
                     let mut plain = [0u8; JFIF_LEN];
                     plain[..4].copy_from_slice(&[0xFF, 0xE0, 0, 16]);
                     plain[4..16].copy_from_slice(fixed);
-                    cuts.push(Cut { range: start..end, instead: Some(plain) });
+                    cut(start..end, Some(&plain));
                 }
                 in_scan |= marker == 0xDA;
                 i = end;
             }
         }
     }
-    cuts
 }
 
 /// Whether the segment of `marker` starting with `seg` is needed to decode the picture or to
@@ -214,5 +212,39 @@ mod tests {
             let file = [&head[..], tail].concat();
             assert_eq!(without_metadata(&file), [&[0xFF, 0xD8][..], &frame].concat(), "{tail:?}");
         }
+    }
+
+    #[test]
+    fn a_file_of_a_million_tiny_segments_needs_no_list_of_them() {
+        // A million comments of no text at all, four bytes each, then the picture's frame.
+        const COMMENTS: usize = 1_000_000;
+        let frame = segment(0xC0, &[8, 0, 1, 0, 1, 1, 1, 0x11, 0]);
+        let mut file = vec![0xFF, 0xD8];
+        for _ in 0..COMMENTS {
+            file.extend_from_slice(&[0xFF, 0xFE, 0, 2]);
+        }
+        file.extend_from_slice(&frame);
+        file.extend_from_slice(&[0xFF, 0xD9]);
+        // Each stretch left out is handed over and forgotten: what the walk holds between two of
+        // them is the closure's own state, here one number, however many there are.
+        let mut seen = 0usize;
+        let count = |range: Range<usize>, instead: Option<&[u8]>| {
+            assert_eq!((range.len(), instead), (4, None));
+            seen += 1;
+        };
+        assert!(std::mem::size_of_val(&count) <= std::mem::size_of::<usize>());
+        each_cut(&file, count);
+        assert_eq!(seen, COMMENTS);
+        // And the result is allocated once, for what is kept and no more.
+        let plain = [&[0xFF, 0xD8][..], &frame, &[0xFF, 0xD9]].concat();
+        let Cow::Owned(out) = without_metadata(&file) else { panic!("nothing was left out") };
+        assert_eq!(out, plain);
+        assert_eq!(out.capacity(), plain.len());
+        // A JFIF header that loses its thumbnail never makes the output longer than the file.
+        let mut jfif = b"JFIF\0\x01\x02\x01\0\x90\0\x48\x01\x01".to_vec();
+        jfif.push(b'x');
+        let file = [&[0xFF, 0xD8][..], &segment(0xE0, &jfif), &frame, &[0xFF, 0xD9]].concat();
+        let Cow::Owned(out) = without_metadata(&file) else { panic!("the thumbnail stayed") };
+        assert!(out.capacity() <= file.len(), "{} > {}", out.capacity(), file.len());
     }
 }
