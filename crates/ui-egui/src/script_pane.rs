@@ -8,6 +8,8 @@
 //! the script reads of the viewer, and what it asks the viewer to do) find it here, through
 //! [`PdfCraftApp::script_pane`]. The functions that act on a pane for a script take the
 //! [`ScriptView`] it returns, which nothing else can make.
+//!
+//! The rule is checked by `tests::script_code_finds_a_pane_only_here`.
 
 use pdfcraft_engine::DocId;
 
@@ -74,5 +76,48 @@ impl PdfCraftApp {
     pub(crate) fn script_edited(&mut self, id: DocId, pane: ScriptPane) {
         let source = self.script_document_view(id, pane).map(ScriptView::index);
         self.document_changed_through(id, source);
+    }
+
+    /// A script changed how document `id` shows without editing it (a field shown or hidden,
+    /// an icon, a layer): that is how the document looks in every pane, and the edit
+    /// generation the per-frame catch-up goes by has not moved, so each of its views is told.
+    pub(crate) fn script_showed(&mut self, id: DocId, layers: bool, pages: &[usize]) {
+        for view in self.views.iter_mut().filter(|v| v.id == id) {
+            if layers {
+                view.invalidate_content();
+            } else {
+                for p in pages {
+                    view.page_changed(*p);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// The non-test part of a source file.
+    fn code(source: &str) -> &str {
+        source.split("#[cfg(test)]").next().unwrap_or(source)
+    }
+
+    /// Script code finds its pane through [`super::PdfCraftApp::script_pane`] alone. It used to
+    /// look for "the first view showing the document", or keep a tab's index, in a dozen
+    /// places: in split view that was the other pane, and after a tab moved or closed it was
+    /// any pane at all.
+    #[test]
+    fn script_code_finds_a_pane_only_here() {
+        let script_dialog = include_str!("script_dialog.rs");
+        let js_ui = include_str!("workflows/js_ui.rs");
+        for (file, source) in [("script_dialog.rs", script_dialog), ("workflows/js_ui.rs", js_ui)] {
+            let code = code(source);
+            for lookup in ["v.id ==", "views.iter()", "views.iter_mut()", "tab_with_key", "asking_tab"] {
+                assert!(!code.contains(lookup), "{file} looks a view up with `{lookup}`: ask `script_pane` for it");
+            }
+        }
+        // The entries to a document's scripts take the pane, not a tab's index.
+        for (file, source) in [("script_dialog.rs", script_dialog), ("workflows/js_ui.rs", js_ui), ("editing.rs", include_str!("editing.rs"))] {
+            assert!(!code(source).contains("from: Option<usize>"), "{file} passes a script's pane as an index");
+        }
     }
 }

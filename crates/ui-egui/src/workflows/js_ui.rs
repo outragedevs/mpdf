@@ -325,7 +325,9 @@ impl PdfCraftApp {
         // was: a page they went to runs its close and open actions (next frame) before any timer,
         // and a dialog they opened holds the timers too.
         for timers in [false, true] {
-            if timers && (self.modal_open() || self.active_ids() != Some((i, id)) || self.views[i].current != page) {
+            // The pane is found again by its key: what the actions asked for may have moved tabs.
+            let still = self.script_pane(id, pane).map(|v| v.index()) == Some(i) && self.active_ids() == Some((i, id));
+            if timers && (self.modal_open() || !still || self.views[i].current != page) {
                 ctx.request_repaint();
                 break;
             }
@@ -365,15 +367,7 @@ impl PdfCraftApp {
                 // What the script only shows another way (a field, an icon, a layer) is how the
                 // document looks in every pane: the edit generation `sync_views` goes by has
                 // not moved, so each view of the document is told here.
-                for view in self.views.iter_mut().filter(|v| v.id == id) {
-                    if run.layers {
-                        view.invalidate_content();
-                    } else {
-                        for p in &run.pages {
-                            view.page_changed(*p);
-                        }
-                    }
-                }
+                self.script_showed(id, run.layers, &run.pages);
             }
             self.handle_js_from(pane, id, run.output);
             ctx.request_repaint();
