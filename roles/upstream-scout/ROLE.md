@@ -47,7 +47,8 @@ or a tag may move while the run lasts:
   (one line: the release tag and its commit id). Whoever carries a release over updates that
   file in the same pull request, and records there what was left out on purpose (a why-note, or
   a line in the first section of `AGENTS.md`), so the next run takes it for a decision and not
-  for unfinished work. It is a file and not a look at the history because a release
+  for unfinished work. What was deferred goes into `upstream-deferred.md` in the same pull
+  request. It is a file and not a look at the history because a release
   carried over by hand need not leave the tagged commit in `main`. Check it against the
   upstream tag of the same name; if the ids differ, or the file is missing, stop and say so.
 
@@ -68,7 +69,8 @@ carry a change of its own.
     so, or a commit of this fork made the difference and its message says why
     (`git log <base>..<ours> -- <path>`). A dependency this fork replaced with its own revision
     is a change of the fork, not a gap;
-  - deferred: the evidence shows it was meant to come and has not. Reported again on every run
+  - deferred: `git show <ours>:upstream-deferred.md` lists it, or other evidence shows it was
+    meant to come and has not. If the file lists an item `main` now has, say so. Reported again on every run
     until it is carried over or excluded in writing;
   - unclear: nothing settles it. Report it as "needs checking", never as deferred;
 - what a release contains: `git diff <previous> <next>` between two consecutive stable releases,
