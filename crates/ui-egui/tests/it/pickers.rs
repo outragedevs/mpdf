@@ -932,6 +932,9 @@ fn a_background_startup_forms_script_notice_waits_until_its_tab_is_selected() {
     let template = pdfcraft_xfa::fixtures::scripted_template()
         .replace("if (qty.rawValue === null) qty.rawValue = 2;", r#"xfa.host.messageBox("Late form opened");"#);
     let mut h = harness(&[3]);
+    // With automatic scripts on: off, what an XFA form's opening scripts ask of the viewer
+    // waits in the console (`why/live-scripts-off.md`).
+    h.state_mut().session.set_automatic_scripts(true);
     deliver_startup(&h, "late-form.pdf", pdfcraft_xfa::fixtures::shell(&template));
     h.run_steps(2);
     assert_eq!(h.state().active, Some(0));
@@ -953,6 +956,9 @@ fn a_background_forms_highlight_request_applies_at_once() {
     // Highlighting is on by default: start from a user who turned it off.
     h.state_mut().view_defaults.highlight_fields = false;
     h.state_mut().views[0].highlight_fields = false;
+    // With automatic scripts on: off, what an XFA form's opening scripts ask of the viewer
+    // waits in the console (`why/live-scripts-off.md`).
+    h.state_mut().session.set_automatic_scripts(true);
     h.run_steps(1);
     deliver_startup(&h, "late-form.pdf", pdfcraft_xfa::fixtures::shell(&pdfcraft_xfa::fixtures::layout_ready_template()));
     h.run_steps(2);
