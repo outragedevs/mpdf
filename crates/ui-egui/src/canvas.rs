@@ -1313,13 +1313,47 @@ impl DocView {
         self.page_input_reselect = true;
     }
 
-    /// Another view of this document changed it (split view: an edit, Undo,
+    /// Another view of this document changed it (split view: a script, an edit, Undo,
     /// a reload): start afresh as a reload does, keeping the reader's place, so nothing here
     /// points into the old version.
-    pub(crate) fn follow_document(&mut self, info: &DocInfo) {
+    ///
+    /// What the person was typing here is their work, and stays (the rebuild used to drop it,
+    /// even when the change was to something else): each editor is looked at against `doc` as
+    /// it is now and kept where what it writes to is still there. Those are a form field's
+    /// draft and its typing waiting to be applied (`forms_ui::follow_draft`), the page text
+    /// box (`ContentView::follow_draft`), the paragraph editor while its paragraph is the one
+    /// it opened on, Fill & Sign's text box while its page exists, and the comment notes and
+    /// pop-ups (`CommentView::follow_document`). Selections, drags and everything else that
+    /// names a place in the old version still start afresh.
+    pub(crate) fn follow_document(&mut self, doc: &pdfcraft_engine::Document) {
+        let info = &doc.info;
         let continuous = self.continuous;
+        let forms = std::mem::take(&mut self.forms);
+        // A field's typing on its way into the document: the edit and the draft it came from.
+        let queued = match (&self.pending_edit, &forms.committed) {
+            (Some(Edit::SetFieldValue { name, .. }), Some(draft)) if *name == draft.name => self.pending_edit.take(),
+            _ => None,
+        };
+        let line_editor = self.line_editor.take();
+        let draft = self.content.draft.take();
+        let fill_text = self.fill_text.take();
+        let mut comments = std::mem::take(&mut self.comments);
         self.document_replaced(info);
         self.continuous = continuous;
+        if queued.is_some() {
+            self.pending_edit = queued;
+            self.forms.committed = forms.committed;
+        }
+        if let Some(focus) = forms.focus {
+            crate::forms_ui::follow_draft(self, focus, forms.focused, doc);
+        }
+        self.line_editor = line_editor.filter(|ed| ed.page < self.page_count && ed.still_on(doc));
+        if let Some(draft) = draft {
+            self.content.follow_draft(draft, self.page_count, doc.added());
+        }
+        self.fill_text = fill_text.filter(|t| t.page < self.page_count);
+        comments.follow_document(info);
+        self.comments = comments;
     }
 
     /// A second view of this document (split view), showing what this one shows.

@@ -55,6 +55,11 @@ pub struct Focus {
     /// Whether the text box had the keyboard at the end of the editor's last frame
     /// ([`crate::edit_text_ui::lost_focus_once`]).
     pub(crate) had_focus: bool,
+    /// The field's editor text and value the draft was last set from (when the editor opened,
+    /// or a script's change was shown in it): a draft still holding them is untouched, and
+    /// anything else is the person's typing ([`follow_draft`]). `None`: not known, so the draft
+    /// counts as typed and is never replaced.
+    pub(crate) base: Option<(String, Vec<String>)>,
 }
 
 /// A drop-down's open list: the first item shown, the item the keys or the pointer are on, and
@@ -382,6 +387,7 @@ pub(crate) fn open_focus(f: &FormField, widget: usize) -> Focus {
         calendar_text: None,
         list: ChoiceList::default(),
         had_focus: false,
+        base: Some((draft_text(f), f.value.clone())),
     }
 }
 
@@ -391,8 +397,43 @@ pub(crate) fn open_focus(f: &FormField, widget: usize) -> Focus {
 /// longer holds `before`), whose typing then stays theirs to commit.
 pub(crate) fn refresh_draft(focus: &mut Focus, before: (&str, &[String]), after: (String, &[String])) {
     if focus.picked.as_slice() == before.1 && focus.text == before.0 {
+        focus.base = Some((after.0.clone(), after.1.to_vec()));
         focus.text = after.0;
         focus.picked = after.1.to_vec();
+    }
+}
+
+/// The document changed under `view`'s open field editor through another pane of split view (a
+/// script there, an edit, Undo), and the view was rebuilt around it: `focus` is the editor it
+/// held and `focused` the field its focus scripts last saw. The typing is the person's work and
+/// is not dropped with the rest of the view.
+///
+/// While the field can still be typed into, the editor stays open: a draft the person typed
+/// into is kept as it is, and an untouched one shows the field's value as it is now (the rule
+/// of [`refresh_draft`], by the draft's own record of what it was set from). A field that is
+/// hidden or read-only by now closes as it does when it loses the focus, queueing what was
+/// typed; one that is gone closes, as there is nothing left to write to.
+pub(crate) fn follow_draft(view: &mut DocView, mut focus: Focus, focused: Option<(String, Option<ObjRef>, usize)>, doc: &pdfcraft_engine::Document) {
+    let form = &doc.form;
+    let Some(f) = focused_field(&focus, form) else { return };
+    // The field is still there: leaving it later runs its exit, and staying runs no second enter.
+    view.forms.focused = focused;
+    let now = (draft_text(f), f.value.clone());
+    let typed = focus.base.as_ref().is_none_or(|(text, picked)| *text != focus.text || *picked != focus.picked);
+    // Shown as the viewer shows it: as the document's page actions and timers left the field,
+    // else by the widget's own flags (`Document::widget_shown`).
+    let open = f.widgets.get(focus.widget).is_some_and(|w| doc.widget_shown(f, w) && !w.read_only) && !f.read_only();
+    if open {
+        if !typed {
+            focus.text = now.0.clone();
+            focus.picked = now.1.clone();
+        }
+        focus.base = Some(now);
+        view.forms.focus = Some(focus);
+    } else if typed && view.pending_edit.is_none() {
+        // An untouched draft holds the old value: committing it would write that back.
+        view.forms.focus = Some(focus);
+        commit(view, form);
     }
 }
 
@@ -1720,6 +1761,7 @@ mod tests {
             calendar_text: None,
             list: ChoiceList::default(),
             had_focus: false,
+            base: None,
         }
     }
 

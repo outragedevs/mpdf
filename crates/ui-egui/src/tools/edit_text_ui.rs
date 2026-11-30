@@ -106,6 +106,16 @@ pub struct LineEditor {
     typing_from: Option<String>,
 }
 
+impl LineEditor {
+    /// Whether the paragraph this editor opened on is still that paragraph in `doc`, after a
+    /// change made through another pane of split view: the editor names it by its place among
+    /// the page's paragraphs, and applying it to whatever holds that place now would rewrite
+    /// other text.
+    pub(crate) fn still_on(&self, doc: &pdfcraft_engine::Document) -> bool {
+        self.source.as_ref().is_some_and(|(block, _)| doc.text_blocks(self.page).get(self.block) == Some(block))
+    }
+}
+
 /// The paragraph editor's text box: one for the tabs of a pane (they share it), and one for each pane
 /// of split view, which can show an editor in each.
 pub(crate) fn input_id(place: crate::panes::Place) -> egui::Id {

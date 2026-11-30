@@ -965,6 +965,7 @@ impl PdfCraftApp {
             {
                 focus.text = crate::forms_ui::draft_text(field);
                 focus.picked = field.value.clone();
+                focus.base = Some((focus.text.clone(), focus.picked.clone()));
             }
             if let Some(page) = signature_page
                 && let Some(view) = self.views.get_mut(i)
@@ -1470,6 +1471,7 @@ mod revert_draft_tests {
             calendar_text: None,
             list: Default::default(),
             had_focus: false,
+            base: None,
         }
     }
 

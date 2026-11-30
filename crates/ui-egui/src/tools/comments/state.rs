@@ -262,6 +262,33 @@ impl CommentView {
         slots
     }
 
+    /// The document changed through another pane of split view, and this pane's view is rebuilt
+    /// around it: what was typed here and not saved (a note being written or edited, a pop-up's
+    /// text and its reply, the panel's reply and new-comment boxes) stays, wherever its comment
+    /// is still the one it was at its place, as [`Self::document_changed`] judges it. What a
+    /// press holds (a drag, a window being moved or resized) ends, as the press's page is drawn
+    /// anew.
+    pub(crate) fn follow_document(&mut self, info: &DocInfo) {
+        let next = Self::snapshot_slots(info);
+        let gone = |k: (usize, usize)| -> bool {
+            let (Some(cur), Some(old)) = (next.get(&k), self.slots.get(&k)) else { return true };
+            cur.subtype != old.subtype || cur.name != old.name || cur.page_ord != old.page_ord || cur.page_count < old.page_count
+        };
+        if self.popup_text.as_ref().is_some_and(|(p, i, _)| gone((*p, *i))) {
+            self.popup_text = None;
+        }
+        if self.popup_reply.as_ref().is_some_and(|(p, i, _)| gone((*p, *i))) {
+            self.popup_reply = None;
+        }
+        self.document_changed(info);
+        self.gesture = None;
+        self.popup_drag = None;
+        self.popup_resize = None;
+        self.settling.clear();
+        self.popup_rects.clear();
+        self.popup_hovered = None;
+    }
+
     /// Prunes comment state whose `(page, index)` slot was removed or shifted by a document change.
     pub(crate) fn document_changed(&mut self, info: &DocInfo) {
         let next = Self::snapshot_slots(info);

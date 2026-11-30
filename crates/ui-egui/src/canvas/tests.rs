@@ -2904,6 +2904,7 @@ fn esc_with_a_field_being_filled_leaves_the_selection() {
         calendar_text: None,
         list: Default::default(),
         had_focus: true,
+        base: None,
     });
     let ctx = egui::Context::default();
     ctx.input_mut(|i| {

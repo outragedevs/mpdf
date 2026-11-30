@@ -132,6 +132,32 @@ impl ContentView {
         self.grab.is_some_and(|(p, ..)| p == page)
     }
 
+    /// The document changed under the text box `draft` through another pane of split view, and
+    /// its view was rebuilt: the typing is kept. New text stays where it is while its page
+    /// does. Text being retyped stays on its item while that item is the text the box opened
+    /// on; when it is not (removed, moved or rewritten there), what was typed and not yet
+    /// applied becomes new text in the same place, so it is on the page to keep or delete
+    /// rather than lost, and a box with nothing typed closes.
+    pub(crate) fn follow_draft(&mut self, mut draft: TextDraft, pages: usize, added: &[Added]) {
+        if draft.page >= pages {
+            return;
+        }
+        if let Some(i) = draft.index {
+            let same = on_page(added, draft.page).into_iter().find(|(k, _)| *k == i).is_some_and(|(_, a)| match &a.content {
+                AddedContent::Text(old) => old.text == draft.style.text && old.rect == draft.style.rect,
+                _ => false,
+            });
+            if !same {
+                if !draft.has_unapplied_typing() {
+                    return;
+                }
+                draft.index = None;
+                draft.style.text.clear();
+            }
+        }
+        self.draft = Some(draft);
+    }
+
     pub(crate) fn finish_draft(&mut self, added: &[Added]) -> Option<Edit> {
         self.draft.take().and_then(|d| finish(self, d, added))
     }

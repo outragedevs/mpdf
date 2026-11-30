@@ -239,7 +239,8 @@ impl PdfCraftApp {
     /// was (a script, which runs in one pane of split view: `PdfCraftApp::script_ran`).
     /// That tab adopts the document as after an edit of its own, at once, since what follows
     /// may go to a page the change added; the document's other tabs start afresh at the same
-    /// place when it really is another version than the tabs last saw.
+    /// place when it really is another version than the tabs last saw, keeping what is being
+    /// typed in them (`DocView::follow_document`).
     ///
     /// [`Self::sync_views`] does this once a frame for a change whose tab it has to guess (the
     /// active one, else the first): the guess is wrong for a script in a pane that is not the
@@ -256,7 +257,7 @@ impl PdfCraftApp {
             if Some(j) == source {
                 v.document_changed(&doc.info);
             } else if edited {
-                v.follow_document(&doc.info);
+                v.follow_document(doc);
             }
         }
     }
@@ -270,7 +271,8 @@ impl PdfCraftApp {
     }
 
     /// A document changed through one of its views (an edit, Undo, a reload): its other view
-    /// starts afresh at the same place, as after a reload.
+    /// starts afresh at the same place, as after a reload, keeping what is being typed in it
+    /// (`DocView::follow_document`).
     fn sync_views(&mut self) {
         let mut seen = HashSet::new();
         for k in 0..self.views.len() {
@@ -289,7 +291,7 @@ impl PdfCraftApp {
             let acting = self.active.filter(|&a| self.views.get(a).is_some_and(|v| v.id == id)).unwrap_or(k);
             for (j, v) in self.views.iter_mut().enumerate() {
                 if j != acting && v.id == id {
-                    v.follow_document(&doc.info);
+                    v.follow_document(doc);
                 }
             }
         }
@@ -677,5 +679,167 @@ mod tests {
         assert!(a.height() <= 600.0 * 0.85 + 1.0 && b.height() > 0.0, "a fraction past the end is held back");
         let (a, _, _) = layout(area, Split { down: false, fraction: f32::NAN });
         assert_eq!(a.width(), 500.0, "a fraction that isn't a number shares evenly");
+    }
+
+    /// A PDF of `objs`, numbered from 1 (the first is the catalog).
+    fn pdf(objs: &[String]) -> Vec<u8> {
+        let mut pdf = b"%PDF-1.7\n".to_vec();
+        let mut offsets = Vec::new();
+        for (i, o) in objs.iter().enumerate() {
+            offsets.push(pdf.len());
+            pdf.extend_from_slice(format!("{} 0 obj\n{o}\nendobj\n", i + 1).as_bytes());
+        }
+        let xref = pdf.len();
+        pdf.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes());
+        for o in offsets {
+            pdf.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+        }
+        pdf.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objs.len() + 1).as_bytes());
+        pdf
+    }
+
+    /// One page with the text fields `name` ("old") and `other` ("0"), and `actions` screen
+    /// annotations whose page-open action each adds one to `other`: more than a frame runs.
+    fn counting_form(actions: usize) -> Vec<u8> {
+        let annots: String = (0..actions).map(|i| format!("{} 0 R ", 7 + i)).collect();
+        let mut objs = vec![
+            "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R 6 0 R] /DA (/Helv 0 Tf 0 g) /DR << /Font << /Helv 5 0 R >> >> >> >>"
+                .to_string(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 200 300] >>".into(),
+            format!("<< /Type /Page /Parent 2 0 R /Annots [4 0 R 6 0 R {annots}] >>"),
+            "<< /Type /Annot /Subtype /Widget /FT /Tx /T (name) /V (old) /Rect [20 250 180 270] /P 3 0 R /F 4 >>".into(),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".into(),
+            "<< /Type /Annot /Subtype /Widget /FT /Tx /T (other) /V (0) /Rect [20 200 180 220] /P 3 0 R /F 4 >>".into(),
+        ];
+        let add = "<< /Type /Annot /Subtype /Screen /Rect [0 0 1 1] /AA << /PO << /S /JavaScript /JS (var f = getField\\('other'\\); f.value = String\\(Number\\(f.value\\) + 1\\);) >> >> >>";
+        objs.extend((0..actions).map(|_| add.to_string()));
+        pdf(&objs)
+    }
+
+    /// [`counting_form`] in split view, the second pane in front.
+    fn split_form(actions: usize) -> (crate::PdfCraftApp, pdfcraft_engine::DocId) {
+        let mut app = crate::PdfCraftApp::new();
+        app.session.set_automatic_scripts(true);
+        app.open_bytes("counting.pdf", None, counting_form(actions)).unwrap();
+        let id = app.views[0].id;
+        app.split_tab(0, false);
+        app.settle_panes();
+        assert_eq!((app.views.len(), app.active), (2, Some(1)), "the second pane is in front");
+        (app, id)
+    }
+
+    /// The reader opens `field`'s editor in tab `tab` and, with `typed`, types that there.
+    fn edit_field(app: &mut crate::PdfCraftApp, tab: usize, field: &str, typed: Option<&str>) {
+        let id = app.views[tab].id;
+        let mut focus = crate::forms_ui::open_focus(app.session.get(id).unwrap().form.iter().find(|f| f.name == field).unwrap(), 0);
+        if let Some(typed) = typed {
+            focus.text = typed.into();
+        }
+        app.views[tab].forms.focused = Some((focus.name.clone(), focus.obj, focus.widget));
+        app.views[tab].forms.focus = Some(focus);
+    }
+
+    fn draft(app: &crate::PdfCraftApp, tab: usize) -> Option<&str> {
+        app.views[tab].forms.focus.as_ref().map(|f| f.text.as_str())
+    }
+
+    fn value(app: &crate::PdfCraftApp, id: pdfcraft_engine::DocId, field: &str) -> String {
+        app.session.get(id).unwrap().form.iter().find(|f| f.name == field).unwrap().value.join("")
+    }
+
+    /// Page actions still waiting from one pane of split view change a field while the reader
+    /// types in the other pane. That pane is rebuilt around the changed document, and the
+    /// typing stays: a draft typed into is kept as typed (in the field the script changed,
+    /// too), and an untouched one shows the field's new value. The rebuild dropped the editor
+    /// with whatever was typed in it, even when the script changed another field.
+    #[test]
+    fn a_script_in_one_pane_keeps_the_draft_typed_in_the_other() {
+        for (field, typed, shown) in [("name", Some("typed"), None), ("other", Some("typed"), None), ("other", None, Some(()))] {
+            let (mut app, id) = split_form(40);
+            let ctx = egui::Context::default();
+            app.script_tick(&ctx);
+            assert!(app.session.page_actions_waiting(id) > 0, "some of the page's actions wait for the next frame");
+            // The reader clicks into the other pane and into a field there.
+            app.active = Some(0);
+            edit_field(&mut app, 0, field, typed);
+            let before = value(&app, id, "other");
+            app.script_tick(&ctx);
+            let after = value(&app, id, "other");
+            assert_ne!(before, after, "the second pane's waiting actions changed the form");
+            let expected = if shown.is_some() { after.as_str() } else { "typed" };
+            assert_eq!(draft(&app, 0), Some(expected), "{field}, typed: {typed:?}");
+            assert_eq!(app.views[0].forms.focused.as_ref().map(|f| f.0.as_str()), Some(field), "the focus has not moved: no second enter runs");
+        }
+    }
+
+    /// The same for a change that is no script's (an edit made through the other pane, which
+    /// the per-frame pass tells this pane of), and for the other editors a pane holds: Fill &
+    /// Sign's text box and the Comments panel's boxes keep what was typed. A field deleted or
+    /// made read-only meanwhile closes its editor; one a script hid closes as it does on
+    /// losing the focus, with what was typed on its way into the document.
+    #[test]
+    fn an_edit_through_one_pane_keeps_what_is_typed_in_the_other() {
+        use pdfcraft_engine::{Edit, FieldValue};
+        let typing = |app: &mut crate::PdfCraftApp| {
+            edit_field(app, 0, "name", Some("typed"));
+            app.views[0].fill_text = Some(crate::fill_sign::TypeBox {
+                page: 0,
+                at: [10.0, 10.0],
+                text: "on the page".into(),
+                size: crate::fill_sign::TEXT_SIZE,
+                color: [0.0; 3],
+                border: crate::fill_sign::TextBorder::NONE,
+                focus: false,
+            });
+            app.views[0].comments.add_box = "a note".into();
+        };
+        let (mut app, _) = split_form(0);
+        typing(&mut app);
+        assert!(app.apply_edit(Edit::SetFieldValue { name: "other".into(), value: FieldValue::Text("changed".into()) }));
+        app.settle_panes();
+        assert_eq!(draft(&app, 0), Some("typed"));
+        assert_eq!(app.views[0].fill_text.as_ref().map(|t| t.text.as_str()), Some("on the page"));
+        assert_eq!(app.views[0].comments.add_box, "a note");
+        // The field being typed into is changed through the other pane: the typing stays, and
+        // an untouched editor shows the new value.
+        assert!(app.apply_edit(Edit::SetFieldValue { name: "name".into(), value: FieldValue::Text("theirs".into()) }));
+        app.settle_panes();
+        assert_eq!(draft(&app, 0), Some("typed"));
+        edit_field(&mut app, 0, "name", None);
+        assert!(app.apply_edit(Edit::SetFieldValue { name: "name".into(), value: FieldValue::Text("newer".into()) }));
+        app.settle_panes();
+        assert_eq!(draft(&app, 0), Some("newer"));
+
+        // Read-only by now: nothing can be written to it, as when it loses the focus.
+        let (mut app, _) = split_form(0);
+        typing(&mut app);
+        let props = pdfcraft_engine::FieldProps { read_only: Some(true), ..Default::default() };
+        assert!(app.apply_edit(Edit::SetFieldProps { name: "name".into(), props: Box::new(props) }));
+        app.settle_panes();
+        assert_eq!((draft(&app, 0), app.views[0].pending_edit.is_some()), (None, false));
+
+        // Gone: the editor closes.
+        let (mut app, _) = split_form(0);
+        typing(&mut app);
+        assert!(app.apply_edit(Edit::DeleteField { name: "name".into() }));
+        app.settle_panes();
+        assert_eq!((draft(&app, 0), app.views[0].pending_edit.is_some(), app.views[0].forms.focused.is_some()), (None, false, false));
+
+        // Hidden by a script of the other pane: what was typed is committed, an untouched
+        // editor only closes.
+        for typed in [true, false] {
+            let (mut app, id) = split_form(0);
+            edit_field(&mut app, 0, "name", typed.then_some("typed"));
+            app.session.run_javascript_target(id, "getField('name').display = display.hidden;", None, None).unwrap();
+            assert!(app.session.get(id).unwrap().form.iter().find(|f| f.name == "name").unwrap().widgets[0].hidden);
+            app.script_ran(id, crate::script_pane::ScriptPane::View(app.views[1].view_key()), true, &[]);
+            assert_eq!(draft(&app, 0), None, "typed: {typed}");
+            let queued = matches!(&app.views[0].pending_edit, Some(Edit::SetFieldValue { name, value: FieldValue::Text(t) }) if name == "name" && t == "typed");
+            assert_eq!((queued, app.views[0].forms.committed.is_some()), (typed, typed), "typed: {typed}");
+            // A further change through the other pane leaves the queued typing in place.
+            assert!(app.apply_edit(Edit::SetFieldValue { name: "other".into(), value: FieldValue::Text("more".into()) }));
+            app.settle_panes();
+            assert_eq!(app.views[0].pending_edit.is_some(), typed, "typed: {typed}");
+        }
     }
 }
