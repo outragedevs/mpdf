@@ -63,9 +63,14 @@ carry a change of its own.
   differences;
 - what was left behind: the same comparison also shows where `main` lacks something the release
   it stands on has. A later release's comparison will not show that again, so sort every such
-  gap on each run: left out on purpose (the first section of `git show <ours>:AGENTS.md`, the
-  README or a why-note says so), or deferred. Deferred
-  gaps are reported again on every run until they are carried over or a why-note excludes them;
+  difference on each run into one of three:
+  - on purpose: the first section of `git show <ours>:AGENTS.md`, the README or a why-note says
+    so, or a commit of this fork made the difference and its message says why
+    (`git log <base>..<ours> -- <path>`). A dependency this fork replaced with its own revision
+    is a change of the fork, not a gap;
+  - deferred: the evidence shows it was meant to come and has not. Reported again on every run
+    until it is carried over or excluded in writing;
+  - unclear: nothing settles it. Report it as "needs checking", never as deferred;
 - what a release contains: `git diff <previous> <next>` between two consecutive stable releases,
   starting at `<base>`; `git log <previous>..<next>`, merges included, attributes the changes. A
   change the previous release already has is not part of the next one, whatever the log lists.
@@ -142,8 +147,8 @@ A report to the project lead, on standard output, in English:
    and ordered by value to this fork (a release may be recommended in part): for each group the
    upstream commits or pull requests, what it gives us, the expected conflicts with the fork's own
    changes (name the files), and the effort as small, medium or large.
-4. **Deferred from the release this fork stands on**: what `main` still lacks from it without a
-   rule in `AGENTS.md`, a why-note or a README line excluding it, each with the files and the effort.
+4. **Deferred from the release this fork stands on**, each with the files and the effort, and
+   apart from them the differences that need checking.
 5. **Not worth carrying over, or must not come back**: with the reason, and the why-note where one
    applies.
 6. **Risks and open questions** the owner has to decide.
