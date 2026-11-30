@@ -359,3 +359,32 @@ fn the_active_panes_line_is_drawn_under_an_open_menu() {
     assert!(rects[menu].rect.intersects(line_rect), "the menu crosses the line: {:?} {line_rect:?}", rects[menu].rect);
     assert!(line < menu, "the line was painted over the open menu");
 }
+
+/// One document in both panes, each at its own page: a script reads the page of the pane it
+/// runs in (the console's, the active one) and, started for the document and no pane, of the
+/// pane in front, not of whichever view of the document comes first.
+#[test]
+fn a_script_reads_the_view_state_of_its_own_pane() {
+    let mut h = harness(&["contract.pdf"]);
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Backslash);
+    h.run_steps(4);
+    let (first, second) = (0, 1);
+    assert_eq!(h.state().views[first].id, h.state().views[second].id, "one document");
+    h.state_mut().views[second].go_to_page(2);
+    h.run_steps(4);
+    assert_eq!((h.state().views[first].current, h.state().views[second].current), (0, 2));
+    let id = h.state().views[second].id;
+    let said = |h: &Harness<'static, PdfCraftApp>| h.state().js_console.log.last().cloned().unwrap_or_default();
+    for (active, page) in [(second, "2"), (first, "0")] {
+        h.state_mut().active = Some(active);
+        // The console runs in the active pane.
+        h.state_mut().js_console.input = "console.println('console ' + this.pageNum)".into();
+        h.state_mut().run_console();
+        assert!(h.state().js_console.log.iter().any(|l| l == &format!("console {page}")), "{:?}", h.state().js_console.log);
+        // A script started for the document alone reads the pane in front.
+        h.state_mut().run_button_script(id, "", "console.println('button ' + this.pageNum)");
+        wait(&mut h, "the button's script", |s| s.js_console.log.iter().any(|l| l.starts_with("button ")));
+        assert_eq!(said(&h), format!("button {page}"));
+        h.state_mut().js_console.log.clear();
+    }
+}

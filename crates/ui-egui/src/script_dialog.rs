@@ -15,6 +15,8 @@ pub(crate) struct Pending {
     started: Instant,
     zoom: f32,
     page: usize,
+    /// The view whose zoom and page those are ([`PdfCraftApp::script_view_of`]).
+    view: usize,
     serial: u32,
 }
 impl Pending {
@@ -68,16 +70,18 @@ fn reply_to_prompt(ctx: &egui::Context, pending: &mut Pending, answer: Option<St
 
 impl PdfCraftApp {
     /// Start one explicit button interaction with captured document/view state and leave egui responsive.
-    pub(crate) fn start_ui_script(&mut self, id: DocId, script: &str, field: Option<&str>, identity: Option<u64>) {
-        self.start_script_with(id, |s| s.start_javascript_target(id, script, field, identity));
+    /// `from` is the view it was clicked in, whose zoom, page and field highlight the script reads.
+    pub(crate) fn start_ui_script(&mut self, from: Option<usize>, id: DocId, script: &str, field: Option<&str>, identity: Option<u64>) {
+        self.start_script_with(from, id, |s| s.start_javascript_target(id, script, field, identity));
     }
     /// Start link `index` on page `page`'s JavaScript action (0-based) as a button's runs: its
     /// menus and questions are asked without blocking the window (#2081).
-    pub(crate) fn start_link_script(&mut self, id: DocId, page: usize, index: usize) {
-        self.start_script_with(id, |s| s.start_link_javascript(id, page, index));
+    pub(crate) fn start_link_script(&mut self, from: Option<usize>, id: DocId, page: usize, index: usize) {
+        self.start_script_with(from, id, |s| s.start_link_javascript(id, page, index));
     }
     fn start_script_with(
         &mut self,
+        from: Option<usize>,
         id: DocId,
         start: impl FnOnce(&mut pdfcraft_engine::Session) -> Result<PendingScript, pdfcraft_engine::EditError>,
     ) {
@@ -85,13 +89,13 @@ impl PdfCraftApp {
             self.notify("Another form script is active; this click was not run");
             return;
         }
-        let Some(view) = self.views.iter().find(|v| v.id == id) else { return };
+        let Some((at, view)) = self.script_view_of(id, from).and_then(|i| Some((i, self.views.get(i)?))) else { return };
         let (zoom, page) = (view.zoom, view.current);
-        self.script_view(id);
+        self.script_view(id, Some(at));
         match start(&mut self.session) {
             Ok(run) => {
                 self.script_pending =
-                    Some(Pending { run, prompt: None, text: String::new(), focus: false, started: Instant::now(), zoom, page, serial: 0 })
+                    Some(Pending { run, prompt: None, text: String::new(), focus: false, started: Instant::now(), zoom, page, view: at, serial: 0 })
             }
             Err(e) => self.notify(e.to_string()),
         }
@@ -106,7 +110,10 @@ impl PdfCraftApp {
                     && self.active_ids().is_some_and(|(_, active)| active == c.old || active == c.new)
             }))
             && self.session.script_pending_current(&pending.run)
-            && self.views.iter().find(|v| v.id == pending.run.id).is_some_and(|v| v.zoom == pending.zoom && v.current == pending.page);
+            && self
+                .script_view_of(pending.run.id, Some(pending.view))
+                .and_then(|i| self.views.get(i))
+                .is_some_and(|v| v.zoom == pending.zoom && v.current == pending.page);
         if !current {
             self.session.discard_javascript(&pending.run);
             return;
@@ -276,7 +283,7 @@ mod review_tests {
         let bytes = app.session.create_blank(200.0, 300.0, 1).unwrap();
         app.open_bytes("synthetic.pdf", None, bytes.to_vec()).unwrap();
         let id = app.active_ids().unwrap().1;
-        app.start_ui_script(id, "app.response({cQuestion:'Wait'});", None, None);
+        app.start_ui_script(None, id, "app.response({cQuestion:'Wait'});", None, None);
         let ctx = egui::Context::default();
         for _ in 0..300 {
             app.poll_script_dialog(&ctx);
@@ -319,8 +326,8 @@ mod review13_ui_tests {
         let ctx = egui::Context::default();
         for (timeout, prompt) in [(true, false), (true, true), (false, false)] {
             let (mut app, id) = app();
-            app.start_ui_script(id, "app.response({cQuestion:'Wait'});", None, None);
-            app.start_ui_script(id, "var shouldNotRun=1;", None, None);
+            app.start_ui_script(None, id, "app.response({cQuestion:'Wait'});", None, None);
+            app.start_ui_script(None, id, "var shouldNotRun=1;", None, None);
             assert!(app.toast.as_ref().unwrap().0.contains("not run"));
             app.toast = None;
             if prompt {
@@ -368,7 +375,7 @@ mod review13_ui_tests {
             let saved = dir.join("source.pdf");
             app.save_override = Some(saved.to_string_lossy().into_owned());
             app.printer_source = Some(std::sync::Arc::new(Vec::new));
-            app.start_ui_script(old, &format!("var comparisonKept=42;{request}"), None, None);
+            app.start_ui_script(None, old, &format!("var comparisonKept=42;{request}"), None, None);
             let ctx = egui::Context::default();
             let deadline = Instant::now() + Duration::from_secs(12);
             while app.script_pending.is_some() && Instant::now() < deadline {
