@@ -114,7 +114,15 @@ impl PdfCraftApp {
     /// the console, print and page requests are carried out, links wait for the user's permission
     /// (form submissions are reported, never sent).
     pub fn handle_js(&mut self, id: DocId, out: JsOutput) {
-        let view = self.views.iter().position(|v| v.id == id);
+        self.handle_js_from(None, id, out);
+    }
+
+    /// As [`Self::handle_js`], for scripts set off in view `from`. What they ask of the viewer
+    /// (a page to go to, a zoom, a field to focus, printing, Save As) is done in the pane whose
+    /// state they read ([`Self::script_view_of`]): split view shows one document in two panes,
+    /// and a page action setting `this.pageNum` moved the first of them, not the one it ran in.
+    pub(crate) fn handle_js_from(&mut self, from: Option<usize>, id: DocId, out: JsOutput) {
+        let view = self.script_view_of(id, from);
         // A script that ran away turned the form's scripts off: calculations and buttons stop
         // working, and the error is only in the console. Say so once, and bring the notice bar
         // (which keeps saying so) back if it was closed. A message of the form's own, below,
@@ -361,7 +369,7 @@ impl PdfCraftApp {
                     }
                 }
             }
-            self.handle_js(id, run.output);
+            self.handle_js_from(Some(i), id, run.output);
             ctx.request_repaint();
         }
         if let Some(at) = self.session.next_timer(id) {
@@ -423,7 +431,7 @@ impl PdfCraftApp {
                     errors: o.error.into_iter().collect(),
                     doc_errors: Vec::new(),
                 };
-                self.handle_js(id, out);
+                self.handle_js_from(from, id, out);
             }
             Err(e) => self.notify_fmt("{field}: {e}", &[("field", field), ("e", &e.to_string())]),
         }
@@ -486,7 +494,7 @@ impl PdfCraftApp {
                     errors: o.error.into_iter().collect(),
                     doc_errors: Vec::new(),
                 };
-                self.handle_js(id, out);
+                self.handle_js_from(from, id, out);
             }
             Err(e) => self.notify(e.to_string()),
         }
@@ -527,7 +535,7 @@ impl PdfCraftApp {
                 }
                 let (error, result) = (o.error.clone(), o.result.clone());
                 let out = JsOutput { alerts: o.alerts, console: o.console, requests: o.requests, errors: Vec::new(), doc_errors: Vec::new() };
-                self.handle_js(id, out);
+                self.handle_js_from(Some(i), id, out);
                 match error {
                     Some(e) => self.js_console.say(format!("Error: {e}")),
                     None => self.js_console.say_all(result),

@@ -464,3 +464,69 @@ fn a_script_reads_the_view_state_of_its_own_pane() {
         h.state_mut().js_console.log.clear();
     }
 }
+
+/// Three pages; the second's open action asks for another zoom and goes on to the third.
+fn page_turning_fixture() -> Vec<u8> {
+    let objs = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R] /Count 3 /MediaBox [0 0 300 400] >>",
+        "<< /Type /Page /Parent 2 0 R >>",
+        "<< /Type /Page /Parent 2 0 R /AA << /O << /S /JavaScript /JS (this.zoom = 250; this.pageNum = 2;) >> >> >>",
+        "<< /Type /Page /Parent 2 0 R >>",
+    ];
+    let mut out = b"%PDF-1.7\n".to_vec();
+    let mut offsets = Vec::new();
+    for (i, o) in objs.iter().enumerate() {
+        offsets.push(out.len());
+        out.extend_from_slice(format!("{} 0 obj\n{o}\nendobj\n", i + 1).as_bytes());
+    }
+    let xref = out.len();
+    out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes());
+    for o in offsets {
+        out.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+    }
+    out.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objs.len() + 1).as_bytes());
+    out
+}
+
+/// One document in both panes, the second in front. What a script asks of the viewer is done in
+/// the pane it ran in, whose page and zoom it read: a page's open action setting `this.pageNum`
+/// and `this.zoom` moved the first pane, which shows another page, and left the reader's alone.
+/// The console's script does the same in the pane it is run in.
+#[test]
+fn a_script_moves_the_pane_it_ran_in() {
+    let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_eframe(move |_cc| {
+        let mut app = PdfCraftApp::new();
+        app.run_inline = true;
+        app.set_option("language", "en").unwrap();
+        app.session.set_automatic_scripts(true);
+        app.open_bytes("turning.pdf", None, page_turning_fixture()).unwrap();
+        app
+    });
+    h.run_steps(4);
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Backslash);
+    h.run_steps(4);
+    assert_eq!(places(&h), [Place::Main, Place::Second]);
+    let (first, second) = (0, 1);
+    assert_eq!(h.state().views[first].id, h.state().views[second].id, "one document");
+    h.state_mut().active = Some(second);
+    h.run_steps(2);
+    let before = h.state().views[first].zoom;
+    assert!((before - 2.5).abs() > 0.01, "the first pane's zoom is not the one the script asks for");
+    assert_eq!((h.state().views[first].current, h.state().views[second].current), (0, 0));
+    // The reader turns to the second page in the pane in front: its open action runs there.
+    h.state_mut().views[second].go_to_page(1);
+    wait(&mut h, "the page's open action", |s| s.views.iter().any(|v| v.current == 2 || (v.zoom - 2.5).abs() < 0.01));
+    h.run_steps(4);
+    let state = |h: &Harness<'static, PdfCraftApp>, i: usize| (h.state().views[i].current, h.state().views[i].zoom);
+    assert_eq!(state(&h, second), (2, 2.5), "the pane the action ran in went where it asked");
+    assert_eq!(state(&h, first), (0, before), "the other pane is where the reader left it");
+
+    // The console runs in the active pane, and what its script asks for is done there.
+    h.state_mut().active = Some(second);
+    h.state_mut().js_console.input = "this.pageNum = 0; this.zoom = 125;".into();
+    h.state_mut().run_console();
+    h.run_steps(4);
+    assert_eq!(state(&h, second), (0, 1.25), "the console's pane");
+    assert_eq!(state(&h, first), (0, before), "the other pane is where the reader left it");
+}

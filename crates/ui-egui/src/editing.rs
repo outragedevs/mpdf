@@ -886,7 +886,7 @@ impl PdfCraftApp {
                         }
                     }
                     let out = self.session.take_js_output(id);
-                    self.handle_js(id, out);
+                    self.handle_js_from(Some(i), id, out);
                 }
                 Err(e) => self.notify_error(e),
             }
@@ -922,7 +922,7 @@ impl PdfCraftApp {
                     }
                     let out = self.session.take_js_output(id);
                     if !out.is_empty() {
-                        self.handle_js(id, out);
+                        self.handle_js_from(Some(i), id, out);
                     }
                 }
                 Err(e) => self.notify_error(e),

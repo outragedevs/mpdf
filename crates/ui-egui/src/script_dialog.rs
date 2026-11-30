@@ -138,7 +138,7 @@ impl PdfCraftApp {
                     pending.prompt = Some((prompt, reply));
                 }
                 Ok(InteractiveEvent::Complete(out)) => {
-                    let id = pending.run.id;
+                    let (id, from) = (pending.run.id, pending.view);
                     match self.session.finish_javascript(pending.run, out) {
                         Ok(out) => {
                             if let Some(i) = self.views.iter().position(|v| v.id == id)
@@ -146,7 +146,8 @@ impl PdfCraftApp {
                             {
                                 self.views[i].document_changed(&info);
                             }
-                            self.handle_js(
+                            self.handle_js_from(
+                                Some(from),
                                 id,
                                 JsOutput {
                                     alerts: Vec::new(),
