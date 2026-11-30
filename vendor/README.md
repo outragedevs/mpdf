@@ -16,6 +16,25 @@ Review upstream changes before replacing the snapshot and run the lifecycle and 
 | [LICENSE-MIT](edit-session/LICENSE-MIT) | `665a942f9317a358930b470ad522a22a58ff6c346db0395463ec84dd3e19d775` |
 | [LICENSE-APACHE](edit-session/LICENSE-APACHE) | `cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30` |
 
+## mPDF's craft-libs fork: three rendering fixes
+
+`hayro-interpret` and `hayro-syntax` resolve to outragedevs/craft-libs
+`52d200ab82235610f03f550701faddc5602e52ff` (branch `mpdf/render-fixes`), which is
+storytold/craft-libs `9eb02be84f21898e247daeb2af5827c9fe85a3a0`, the revision `craft-pdf` and
+the other Hayro packages stay pinned to, plus three commits. They restore what the reader
+vendored here until 0.21.1 did and the shared one no longer does; the fork's
+`vendor/README.craft-reader.md` records them under "mPDF patches".
+
+| Commit | Files | Change |
+|---|---|---|
+| `d1b44f75d` | hayro-interpret `interpret/text.rs` | Type 3 text under `7 Tr` draws nothing and shapes no clip (ISO 32000-2 §9.3.6). Tests: `it::type3_text_clip`, `raster::tests::rendering_modes_but_3_and_7_draw_type3_glyphs_as_filled` |
+| `345a90f87` | hayro-interpret `interpret/text.rs` | Text in rendering modes 2 and 6 knocks its fill out under its stroke (ISO 32000-2 §11.7.4.4). Test: `it::fill_stroke_knockout` |
+| `52d200ab8` | hayro-syntax `page.rs`, hayro-interpret `x_object.rs` | A form without `/Resources` nested in a form reads named `/Properties` from the page (ISO 32000-2 §7.8.3). Tests: `it::named_form_properties` |
+
+No asset and no licence file differs from the storytold revision. `cargo xtask pdf-deps` accepts
+the fork for these two packages only, at this revision. When the storytold pin moves, rebase the
+three commits onto the new revision first and move both pins together.
+
 ## Window-stack provenance after the egui 0.37 migration
 
 The checked-in, resolved Cargo graph pins `winit` to storytold/winit

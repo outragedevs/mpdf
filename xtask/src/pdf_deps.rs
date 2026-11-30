@@ -7,6 +7,12 @@ use std::process::Command;
 use serde_json::Value;
 
 const SHARED_REV: &str = "9eb02be84f21898e247daeb2af5827c9fe85a3a0";
+/// mPDF's fork of craft-libs (branch `mpdf/render-fixes`): [`SHARED_REV`] plus three rendering
+/// fixes (vendor/README.md). Only the packages in [`FORK_PACKAGES`] may come from it; a package
+/// that is not named there is still refused from any source but storytold's.
+const FORK_URL: &str = "https://github.com/outragedevs/craft-libs.git";
+const FORK_REV: &str = "52d200ab82235610f03f550701faddc5602e52ff";
+const FORK_PACKAGES: &[&str] = &["hayro-interpret", "hayro-syntax"];
 const PACKAGES: &[(&str, &str)] = &[
     ("craft-pdf", "0.1.0"),
     ("hayro", "0.7.1"),
@@ -27,8 +33,21 @@ pub fn run(root: &Path) -> Result<(), String> {
     }
     let metadata: Value = serde_json::from_slice(&output.stdout).map_err(|e| format!("cargo metadata: {e}"))?;
     validate(root, &metadata)?;
-    println!("PDF reader: craft-pdf and Hayro packages pinned to {SHARED_REV}; local lopdf inspector retained");
+    println!(
+        "PDF reader: craft-pdf and Hayro packages pinned to {SHARED_REV}, {} to the mPDF fork at {FORK_REV}; local lopdf inspector retained",
+        FORK_PACKAGES.join(" and ")
+    );
     Ok(())
+}
+
+/// The one source a pinned package may resolve to: the mPDF fork for the packages it patches,
+/// storytold's shared revision for every other one.
+fn expected_source(name: &str) -> String {
+    if FORK_PACKAGES.contains(&name) {
+        format!("git+{FORK_URL}?rev={FORK_REV}#{FORK_REV}")
+    } else {
+        format!("git+https://github.com/storytold/craft-libs?rev={SHARED_REV}#{SHARED_REV}")
+    }
 }
 
 fn validate(root: &Path, metadata: &Value) -> Result<(), String> {
@@ -40,9 +59,9 @@ fn validate(root: &Path, metadata: &Value) -> Result<(), String> {
         }
         matches.first().copied().ok_or_else(|| format!("missing {name}"))
     };
-    let source = format!("git+https://github.com/storytold/craft-libs?rev={SHARED_REV}#{SHARED_REV}");
     for &(name, version) in PACKAGES {
         let package = one_package(name)?;
+        let source = expected_source(name);
         if package.get("version").and_then(Value::as_str) != Some(version) || package.get("source").and_then(Value::as_str) != Some(source.as_str()) {
             return Err(format!("{name}: expected {version} from {source}; got {package}"));
         }
@@ -65,4 +84,75 @@ fn validate(root: &Path, metadata: &Value) -> Result<(), String> {
         return Err(format!("craft-pdf: expected reader features {expected:?}; got {features:?}"));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    const STORYTOLD: &str =
+        "git+https://github.com/storytold/craft-libs?rev=9eb02be84f21898e247daeb2af5827c9fe85a3a0#9eb02be84f21898e247daeb2af5827c9fe85a3a0";
+    const FORK: &str =
+        "git+https://github.com/outragedevs/craft-libs.git?rev=52d200ab82235610f03f550701faddc5602e52ff#52d200ab82235610f03f550701faddc5602e52ff";
+
+    /// The graph the gate accepts, with `sources` overriding a package's source by name.
+    fn metadata(root: &Path, sources: &[(&str, &str)]) -> Value {
+        let mut packages: Vec<Value> = PACKAGES
+            .iter()
+            .map(|&(name, version)| {
+                let default = if FORK_PACKAGES.contains(&name) { FORK } else { STORYTOLD };
+                let source = sources.iter().find(|(n, _)| *n == name).map_or(default, |(_, s)| *s);
+                json!({ "name": name, "version": version, "source": source, "id": name })
+            })
+            .collect();
+        packages.push(
+            json!({ "name": "lopdf", "version": "0.45.0", "source": null, "id": "lopdf", "manifest_path": root.join("vendor/lopdf/Cargo.toml") }),
+        );
+        json!({ "packages": packages, "resolve": { "nodes": [{ "id": "craft-pdf", "features": ["read", "interpret", "raster"] }] } })
+    }
+
+    #[test]
+    fn the_two_patched_packages_come_from_the_fork_and_the_rest_from_storytold() {
+        let root = Path::new("/repo");
+        validate(root, &metadata(root, &[])).unwrap();
+    }
+
+    #[test]
+    fn a_patched_package_from_storytold_is_refused() {
+        let root = Path::new("/repo");
+        for name in FORK_PACKAGES {
+            let error = validate(root, &metadata(root, &[(name, STORYTOLD)])).unwrap_err();
+            assert!(error.starts_with(&format!("{name}: expected")) && error.contains("outragedevs"), "{error}");
+        }
+    }
+
+    #[test]
+    fn only_the_named_packages_may_come_from_the_fork() {
+        let root = Path::new("/repo");
+        for name in ["craft-pdf", "hayro", "hayro-jbig2", "hayro-cmap"] {
+            let error = validate(root, &metadata(root, &[(name, FORK)])).unwrap_err();
+            assert!(error.starts_with(&format!("{name}: expected")), "{error}");
+        }
+    }
+
+    #[test]
+    fn another_fork_revision_or_source_is_refused() {
+        let root = Path::new("/repo");
+        let moved = FORK.replace("52d200ab", "62d200ab");
+        let elsewhere = FORK.replace("outragedevs", "someone");
+        for source in [moved.as_str(), elsewhere.as_str()] {
+            assert!(validate(root, &metadata(root, &[("hayro-syntax", source)])).is_err(), "{source}");
+        }
+    }
+
+    #[test]
+    fn two_copies_of_a_package_are_refused() {
+        let root = Path::new("/repo");
+        let mut graph = metadata(root, &[]);
+        let copy = json!({ "name": "hayro-interpret", "version": "0.7.0", "source": STORYTOLD, "id": "other" });
+        graph["packages"].as_array_mut().unwrap().push(copy);
+        let error = validate(root, &graph).unwrap_err();
+        assert_eq!(error, "hayro-interpret: expected one resolved package, found 2");
+    }
 }

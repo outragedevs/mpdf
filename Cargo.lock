@@ -3321,7 +3321,7 @@ dependencies = [
 [[package]]
 name = "hayro-interpret"
 version = "0.7.0"
-source = "git+https://github.com/storytold/craft-libs?rev=9eb02be84f21898e247daeb2af5827c9fe85a3a0#9eb02be84f21898e247daeb2af5827c9fe85a3a0"
+source = "git+https://github.com/outragedevs/craft-libs.git?rev=52d200ab82235610f03f550701faddc5602e52ff#52d200ab82235610f03f550701faddc5602e52ff"
 dependencies = [
  "bitflags 2.13.2",
  "hayro-cmap",
@@ -3362,7 +3362,7 @@ source = "git+https://github.com/storytold/craft-libs?rev=e7873217287876f76a0455
 [[package]]
 name = "hayro-syntax"
 version = "0.7.2"
-source = "git+https://github.com/storytold/craft-libs?rev=9eb02be84f21898e247daeb2af5827c9fe85a3a0#9eb02be84f21898e247daeb2af5827c9fe85a3a0"
+source = "git+https://github.com/outragedevs/craft-libs.git?rev=52d200ab82235610f03f550701faddc5602e52ff#52d200ab82235610f03f550701faddc5602e52ff"
 dependencies = [
  "flate2",
  "hayro-ccitt",

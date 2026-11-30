@@ -10725,10 +10725,12 @@ trailer << /Root 1 0 R >>
     for glyph in ["1 0 0 0 1 1 d1 0.12 0.12 0.71 0.71 re f", "1 0 d0 0.12 0.12 0.71 0.71 re f"] {
         let filled = render(glyph, 0);
         assert!(filled.as_chunks::<4>().0.iter().any(|p| p[0] < 128), "{glyph}: the glyph paints");
-        for mode in [1, 2, 4, 5, 6, 7] {
+        for mode in [1, 2, 4, 5, 6] {
             assert!(render(glyph, mode) == filled, "{glyph}: {mode} Tr draws as 0 Tr");
         }
-        assert!(render(glyph, 3).as_chunks::<4>().0.iter().all(|p| p[..3] == [255, 255, 255]), "{glyph}: 3 Tr hides the glyph");
+        for mode in [3, 7] {
+            assert!(render(glyph, mode).as_chunks::<4>().0.iter().all(|p| p[..3] == [255, 255, 255]), "{glyph}: {mode} Tr hides the glyph");
+        }
     }
 }
 

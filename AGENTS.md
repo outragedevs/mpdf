@@ -20,6 +20,10 @@ disagree, this section wins.
 - **CI.** The only workflow is `.github/workflows/build-windows.yml`. The rules below about
   shared `craft-common-actions` workflows, upstream issues and pull-request etiquette describe
   the original project, not this one.
+- **Reader fork.** mPDF builds `hayro-interpret` and `hayro-syntax` from
+  `outragedevs/craft-libs` (branch `mpdf/render-fixes`), which carries three rendering fixes on
+  top of the revision upstream pins (`vendor/README.md`). When the upstream pin moves, the fixes
+  are rebased onto it first.
 - **Licences.** `IJG` is allowed in this fork by the owner's decision of 2026-11-30, in addition
   to the allowlist below: it covers JPEG code that derives from the Independent JPEG Group's
   library. No other identifier is added this way without the owner's decision.

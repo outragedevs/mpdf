@@ -43,6 +43,9 @@ allow-git = [
     # The reviewed egui 0.37 and winit 0.30.13 fork revisions (immutable pins in Cargo.toml).
     "https://github.com/outragedevs/egui",
     "https://github.com/storytold/winit",
+    # mPDF's craft-libs fork: hayro-interpret and hayro-syntax with three rendering fixes on the
+    # revision craft-pdf pins (immutable pin in Cargo.toml, vendor/README.md).
+    "https://github.com/outragedevs/craft-libs",
 ]
 
 [advisories]
