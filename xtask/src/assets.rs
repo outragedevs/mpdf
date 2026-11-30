@@ -4,7 +4,8 @@
 //! Cargo dependencies compile into PdfCraft (`[[bundled]]`), and files xtask downloads at build
 //! time (`[[fetched]]`). This gate fails when:
 //! - an asset-like file in the repository has no entry, or its SHA-256 is missing or differs;
-//! - a licence is not on the allowlist, or a declared licence file is missing;
+//! - a licence is not on the allowlist, or an entry's licence file is not named or is missing
+//!   (`[[asset]]` and `[[bundled]]` alike: AGENTS.md §1.3);
 //! - an icon, image or font names Adobe as author or source, or an `adobe_data` entry is not on
 //!   the closed list approved in clean-room.md;
 //! - a `[[bundled]]` crate version is not the one in Cargo.lock;
@@ -119,6 +120,12 @@ pub struct Bundled {
     pub author: String,
     pub source: String,
     pub licence: String,
+    /// The licence's text in this repository, as for an `[[asset]]` (AGENTS.md §1.3): the
+    /// dependency's file is not in the repository, its licence still is. With more than one
+    /// text (`MIT OR Apache-2.0`), one of those `LICENSES.toml` maps to the entry. Optional
+    /// only to the parser, so that [`check`] can name the entry that lacks it.
+    #[serde(default)]
+    pub licence_file: String,
     pub kind: String,
     pub usage: String,
     pub sha256: String,
@@ -280,6 +287,14 @@ pub fn check(root: &Path, m: &Manifest, repo_files: &[String], lock: &BTreeSet<(
     for b in &m.bundled {
         let what = format!("{}@{} {}", b.krate, b.version, b.path);
         licence_ok(&what, &b.licence, &mut problems);
+        // A bundled file's licence text is kept here like a committed asset's. Entries that
+        // came over from `[[asset]]` when a dependency stopped being vendored lost the field,
+        // and nothing noticed.
+        if b.licence_file.is_empty() {
+            problems.push(format!("{what}: licence_file is missing (AGENTS.md §1.3)"));
+        } else if !root.join(&b.licence_file).is_file() {
+            problems.push(format!("{what}: licence file {} is missing", b.licence_file));
+        }
         if !lock.contains(&(b.krate.clone(), b.version.clone())) {
             problems.push(format!("{what}: crate version not in Cargo.lock (dependency changed: re-audit its bundled assets)"));
         }
@@ -486,6 +501,7 @@ mod tests {
             author: author.into(),
             source: "s".into(),
             licence: "BSD-3-Clause".into(),
+            licence_file: "Cargo.toml".into(),
             kind: kind.into(),
             usage: "u".into(),
             sha256: "0".repeat(64),
@@ -619,6 +635,34 @@ mod tests {
     fn dependency_upgrade_forces_reaudit() {
         let m = Manifest { bundled: vec![bundled("other", "a.ttf", "Someone", "font", false)], ..Default::default() };
         assert!(check(&root(), &m, &[], &lock(&[("other", "2.0.0")])).iter().any(|p| p.contains("not in Cargo.lock")));
+    }
+
+    /// A bundled file names its licence text in the repository, and the text is there: it was
+    /// asked of `[[asset]]` entries alone, so the fonts of a dependency that stopped being
+    /// vendored lost theirs unnoticed.
+    #[test]
+    fn bundled_entries_need_a_licence_file_that_exists() {
+        let l = lock(&[("other", "1.0.0")]);
+        let with = |file: &str| {
+            let mut b = bundled("other", "a.ttf", "Someone", "font", false);
+            b.licence_file = file.into();
+            check(&root(), &Manifest { bundled: vec![b], ..Default::default() }, &[], &l)
+        };
+        assert!(with("Cargo.toml").is_empty(), "{:?}", with("Cargo.toml"));
+        assert_eq!(with(""), ["other@1.0.0 a.ttf: licence_file is missing (AGENTS.md §1.3)"]);
+        assert_eq!(with("licenses/no-such-file.txt"), ["other@1.0.0 a.ttf: licence file licenses/no-such-file.txt is missing"]);
+        // A folder is no licence text.
+        assert_eq!(with("licenses"), ["other@1.0.0 a.ttf: licence file licenses is missing"]);
+        // An entry written without the field parses, and is reported by name.
+        let entry = "[[bundled]]\ncrate = \"other\"\nversion = \"1.0.0\"\npath = \"a.ttf\"\ntitle = \"t\"\nauthor = \"Someone\"\nsource = \"s\"\nlicence = \"MIT\"\nkind = \"font\"\nusage = \"u\"\nsha256 = \"0000000000000000000000000000000000000000000000000000000000000000\"\n";
+        let m: Manifest = toml::from_str(entry).unwrap();
+        assert!(check(&root(), &m, &[], &l).iter().any(|p| p.contains("a.ttf: licence_file is missing")));
+        // Every bundled entry of the real manifest has one.
+        let real = load(&root()).unwrap();
+        assert!(!real.bundled.is_empty());
+        for b in &real.bundled {
+            assert!(root().join(&b.licence_file).is_file() && !b.licence_file.is_empty(), "{} {}", b.krate, b.path);
+        }
     }
 
     #[test]

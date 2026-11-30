@@ -218,6 +218,11 @@ fn check(root: &Path, docs: &Documents, attribution: &assets::Manifest) -> Vec<S
         if !attribution.bundled.iter().any(|a| a.krate == b.krate && a.path == b.path && a.licence == b.licence) {
             problems.push(format!("{} {}: bundled mapping disagrees with ATTRIBUTION.toml", b.krate, b.path));
         }
+        // The licence file the attribution names for the entry is one of the documents mapped
+        // to it here, so the two lists can't name different texts.
+        if attribution.bundled.iter().any(|a| a.krate == b.krate && a.path == b.path && !b.documents.contains(&a.licence_file)) {
+            problems.push(format!("{} {}: licence_file in ATTRIBUTION.toml is not one of the mapped documents", b.krate, b.path));
+        }
         if b.documents.is_empty() || b.documents.iter().any(|d| !sources.contains(d.as_str())) {
             problems.push(format!("{} {}: bundled licence documents missing", b.krate, b.path));
         }
@@ -355,6 +360,7 @@ mod tests {
             author: "test".into(),
             source: "https://example.org".into(),
             licence: "MIT".into(),
+            licence_file: "LICENSE-MIT".into(),
             kind: "font".into(),
             usage: "test".into(),
             sha256: "a".repeat(64),
@@ -368,6 +374,10 @@ mod tests {
             documents: vec!["LICENSE-MIT".into()],
         });
         assert!(check(&root, &docs, &m).is_empty());
+        // The attribution's licence file is one of the mapped documents.
+        m.bundled.get_mut(0).unwrap().licence_file = "LICENSE-APACHE".into();
+        assert!(check(&root, &docs, &m).iter().any(|p| p.contains("not one of the mapped documents")));
+        m.bundled.get_mut(0).unwrap().licence_file = "LICENSE-MIT".into();
         docs.bundled.get_mut(0).unwrap().documents = vec!["LICENSE-APACHE".into()];
         assert!(check(&root, &docs, &m).iter().any(|p| p.contains("inapplicable")));
         docs.bundled.get_mut(0).unwrap().documents = vec!["LICENSE-MIT".into(), "LICENSE-APACHE".into()];
