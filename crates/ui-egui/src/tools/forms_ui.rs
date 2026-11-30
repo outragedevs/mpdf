@@ -276,8 +276,19 @@ fn fillable(f: &FormField) -> bool {
     !f.read_only() && !matches!(f.kind, FormFieldKind::PushButton | FormFieldKind::Signature)
 }
 
-/// The fillable widgets in the order Tab and Shift+Tab visit them.
+/// The fillable widgets in the order Tab and Shift+Tab visit them, by the widgets' own Hidden
+/// flags: the order the document has, which Prepare a form shows and edits.
 pub fn tab_order(form: &[FormField], info: &DocInfo) -> Vec<(usize, usize)> {
+    tab_order_of(form, info, |_, widget| !widget.hidden)
+}
+
+/// The order Tab and Shift+Tab visit the fillable widgets of `doc` in while it is read: those
+/// on screen, as its scripts show them ([`pdfcraft_engine::Document::widget_shown`]).
+pub fn tab_order_shown(doc: &pdfcraft_engine::Document, info: &DocInfo) -> Vec<(usize, usize)> {
+    tab_order_of(&doc.form, info, |field, widget| doc.widget_shown(field, widget))
+}
+
+fn tab_order_of(form: &[FormField], info: &DocInfo, shown: impl Fn(&FormField, &FormWidget) -> bool) -> Vec<(usize, usize)> {
     let mut order: Vec<(usize, usize, usize)> = form
         .iter()
         .enumerate()
@@ -291,7 +302,7 @@ pub fn tab_order(form: &[FormField], info: &DocInfo) -> Vec<(usize, usize)> {
                     let Some(page) = widget.page.and_then(|page| info.pages.get(page)) else { return false };
                     let [x0, y0, x1, y1] = widget.rect;
                     let [cx0, cy0, cx1, cy1] = page.crop.map(f64::from);
-                    !widget.hidden
+                    shown(field, widget)
                         && !widget.read_only
                         && [x0, y0, x1, y1].into_iter().all(f64::is_finite)
                         && x0 < x1
@@ -421,17 +432,17 @@ fn toggle_edit(f: &FormField, wi: usize) -> Option<Edit> {
     Some(Edit::SetFieldValue { name: f.name.clone(), value })
 }
 
-/// The first shown widget of `f` on `page` under the pointer at `p`, with its index. `shown`:
-/// whether the document's scripts show `f` while it is read, over its widgets' own flags.
+/// The first shown widget of `f` on `page` under the pointer at `p`, with its index: shown as
+/// `doc`'s scripts show `f` while it is read ([`pdfcraft_engine::Document::widget_shown`]).
 fn widget_at<'a>(
     xf: &PageXform,
     info: &DocInfo,
     page: usize,
     f: &'a FormField,
-    shown: Option<bool>,
+    doc: &pdfcraft_engine::Document,
     p: egui::Pos2,
 ) -> Option<(usize, &'a FormWidget)> {
-    f.widgets.iter().enumerate().find(|(_, w)| w.page == Some(page) && shown.unwrap_or(!w.hidden) && widget_rect(xf, info, page, w.rect).contains(p))
+    f.widgets.iter().enumerate().find(|(_, w)| w.page == Some(page) && doc.widget_shown(f, w) && widget_rect(xf, info, page, w.rect).contains(p))
 }
 
 /// The field whose sign tab is under `p`, of `tabs` in the order they are painted: where tabs
@@ -473,7 +484,7 @@ pub(crate) fn hit(
             .iter()
             .enumerate()
             .filter(|(_, f)| only.is_none_or(|name| f.name == name && f.kind == FormFieldKind::Signature))
-            .find_map(|(fi, f)| widget_at(xf, info, page, f, doc.shown_by_scripts(f), p).map(|(wi, w)| (fi, f, wi, w)))
+            .find_map(|(fi, f)| widget_at(xf, info, page, f, doc, p).map(|(wi, w)| (fi, f, wi, w)))
     };
     // A tab lies inside its field's widget, so that widget is under the pointer too.
     let (field, f, widget, w) = tab_under(tabs, p).and_then(|name| under(Some(name))).or_else(|| under(None))?;
@@ -883,16 +894,17 @@ pub(crate) fn paint_page(
     xf: &PageXform,
     page: usize,
     info: &DocInfo,
-    form: &[FormField],
+    doc: &pdfcraft_engine::Document,
     view: &DocView,
     hover: Option<&Hit>,
 ) {
+    let form = doc.form.as_slice();
     let hovered = match hover.map(|h| h.owner) {
         Some(Owner::Field { field, widget }) => Some((field, widget)),
         _ => None,
     };
     for (fi, f) in form.iter().enumerate() {
-        for (wi, w) in f.widgets.iter().enumerate().filter(|(_, w)| w.page == Some(page) && !w.hidden) {
+        for (wi, w) in f.widgets.iter().enumerate().filter(|(_, w)| w.page == Some(page) && doc.widget_shown(f, w)) {
             let r = widget_rect(xf, info, page, w.rect);
             let focused = view.forms.focus.as_ref().is_some_and(|x| x.is_on(f, wi));
             if focused {
@@ -1125,17 +1137,19 @@ fn settle_text_editor(
 fn tab_to_next_field(
     view: &mut DocView,
     info: &DocInfo,
-    form: &[FormField],
+    doc: &pdfcraft_engine::Document,
     f: &FormField,
     widget: usize,
     forward: bool,
     edit: Option<Edit>,
 ) -> Option<Edit> {
+    let form = doc.form.as_slice();
     commit(view, form);
     let pending = view.pending_edit.take();
     // The next field that can be filled in, check boxes and radio buttons included (#2223), in
-    // the document's tab order (each page's /Tabs: rows, columns or structure), wrapping.
-    let order = tab_order(form, info);
+    // the document's tab order (each page's /Tabs: rows, columns or structure), wrapping. Only
+    // those on screen: a field a script hid is not stopped at, one it showed is.
+    let order = tab_order_shown(doc, info);
     let exact = order.iter().position(|(fi, wi)| form.get(*fi).is_some_and(|x| x.obj == f.obj && *wi == widget));
     let same_field = order.iter().position(|(fi, _)| form.get(*fi).is_some_and(|x| x.name == f.name));
     let next_after_removed = if exact.is_none() && same_field.is_none() {
@@ -1178,9 +1192,9 @@ fn tab_to_next_field(
 }
 
 /// The arrows move to the group's next or previous button and select it, wrapping.
-fn step_radio(view: &mut DocView, f: &FormField, widget: usize, forward: bool) -> Option<Edit> {
+fn step_radio(view: &mut DocView, doc: &pdfcraft_engine::Document, f: &FormField, widget: usize, forward: bool) -> Option<Edit> {
     let mut edit = None;
-    let stops: Vec<usize> = f.widgets.iter().enumerate().filter(|(_, w)| w.page.is_some() && !w.hidden).map(|(i, _)| i).collect();
+    let stops: Vec<usize> = f.widgets.iter().enumerate().filter(|(_, w)| w.page.is_some() && doc.widget_shown(f, w)).map(|(i, _)| i).collect();
     if let Some(pos) = stops.iter().position(|&i| i == widget) {
         let k = if forward { (pos + 1) % stops.len() } else { (pos + stops.len() - 1) % stops.len() };
         if let Some((wi, target)) = stops.get(k).and_then(|&wi| Some((wi, f.widgets.get(wi)?))) {
@@ -1252,11 +1266,12 @@ pub(crate) fn overlay(
     keys: PageKeys,
     view: &mut DocView,
     info: &DocInfo,
-    form: &[FormField],
+    doc: &pdfcraft_engine::Document,
     primary_down: bool,
     text_box: Option<&form_appearance::TextBox>,
     today: (i64, u32, u32),
 ) -> Option<Edit> {
+    let form = doc.form.as_slice();
     let pressed = view.forms.pressed;
     if !primary_down {
         view.forms.pressed = false;
@@ -1455,7 +1470,7 @@ pub(crate) fn overlay(
                 // turns the selected button off.
                 edit = if f.kind == FormFieldKind::Radio { select_edit(f, focus.widget) } else { toggle_edit(f, focus.widget) };
             } else if let Some(forward) = step {
-                edit = step_radio(view, f, focus.widget, forward);
+                edit = step_radio(view, doc, f, focus.widget, forward);
             }
         }
         _ => close = true,
@@ -1464,7 +1479,7 @@ pub(crate) fn overlay(
         view.forms.focus = None;
     }
     if let Some(forward) = next {
-        edit = tab_to_next_field(view, info, form, f, focus.widget, forward, edit);
+        edit = tab_to_next_field(view, info, doc, f, focus.widget, forward, edit);
     }
     edit.or_else(|| view.pending_edit.take())
 }

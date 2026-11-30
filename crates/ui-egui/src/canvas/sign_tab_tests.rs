@@ -4,6 +4,11 @@ use super::area::{SIGN_TAB_MAX, sign_tab_layout, sign_tab_on_page, sign_tabs};
 use super::*;
 use pdfcraft_engine::{FormField, FormFieldKind, FormWidget, SignatureInfo};
 
+/// Shown by the widget's own flag: no script has shown or hidden the field.
+fn stored(_: &FormField, widget: &FormWidget) -> bool {
+    !widget.hidden
+}
+
 /// The widget rectangle the unit tests use (user space).
 const RECT: [f64; 4] = [20.0, 110.0, 140.0, 180.0];
 
@@ -80,7 +85,7 @@ fn field(name: &str, page: usize, rect: [f64; 4]) -> FormField {
 
 /// The cases (by name) whose single listing and form still got a tab on page 0.
 fn tabbed<'a>(cases: &[(&'a str, SignatureInfo, Vec<FormField>, bool)]) -> Vec<&'a str> {
-    cases.iter().filter(|(_, s, form, can_fill)| !sign_tabs(std::slice::from_ref(s), form, 0, *can_fill).is_empty()).map(|c| c.0).collect()
+    cases.iter().filter(|(_, s, form, can_fill)| !sign_tabs(std::slice::from_ref(s), form, stored, 0, *can_fill).is_empty()).map(|c| c.0).collect()
 }
 
 /// An empty, visible signature field that a click signs gets one tab, at its widget, on its
@@ -88,10 +93,10 @@ fn tabbed<'a>(cases: &[(&'a str, SignatureInfo, Vec<FormField>, bool)]) -> Vec<&
 #[test]
 fn sign_tabs_mark_an_empty_field_that_a_click_signs() {
     let approver = [listing("Approver", 0, RECT)];
-    assert_eq!(sign_tabs(&approver, &[field("Approver", 0, RECT)], 0, true), vec![("Approver", RECT)]);
+    assert_eq!(sign_tabs(&approver, &[field("Approver", 0, RECT)], stored, 0, true), vec![("Approver", RECT)]);
     let later = [listing("Witness", 1, RECT)];
-    assert_eq!(sign_tabs(&later, &[field("Witness", 1, RECT)], 1, true), vec![("Witness", RECT)]);
-    assert!(sign_tabs(&later, &[field("Witness", 1, RECT)], 0, true).is_empty(), "not on the page before");
+    assert_eq!(sign_tabs(&later, &[field("Witness", 1, RECT)], stored, 1, true), vec![("Witness", RECT)]);
+    assert!(sign_tabs(&later, &[field("Witness", 1, RECT)], stored, 0, true).is_empty(), "not on the page before");
 }
 
 /// Signed, invisible, other-page and unplaced fields get no tab. Each case is checked on its

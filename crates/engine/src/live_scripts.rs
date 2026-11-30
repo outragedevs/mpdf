@@ -826,6 +826,16 @@ impl Document {
     pub fn shown_by_scripts(&self, field: &pdfcraft_forms::Field) -> Option<bool> {
         self.live.shown.get(&field_object_id(field.obj)).map(|d| on_screen(*d))
     }
+
+    /// Whether `widget` of `field` shows on screen while the document is read: as its page
+    /// actions and timers show the field ([`Self::shown_by_scripts`]), else by the widget's own
+    /// Hidden and NoView flags. The viewer's one answer, for everything it does with a field on
+    /// the page: the hit test, Tab and the arrow keys, focus, and what it draws over the widget
+    /// (the page's raster shows the same, [`with_live_view`]). Asking the stored flag in one of
+    /// them lets Tab reach, and the keyboard edit, a field its scripts took off the page.
+    pub fn widget_shown(&self, field: &pdfcraft_forms::Field, widget: &pdfcraft_forms::Widget) -> bool {
+        self.shown_by_scripts(field).unwrap_or(!widget.hidden)
+    }
 }
 
 #[cfg(test)]

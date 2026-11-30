@@ -294,7 +294,7 @@ fn page_sign_tabs<'a>(
     if !shown {
         return Vec::new();
     }
-    sign_tabs(&doc.signatures, form, i, can_fill)
+    sign_tabs(&doc.signatures, form, |f, w| doc.widget_shown(f, w), i, can_fill)
         .into_iter()
         .filter_map(|(name, [x0, y0, x1, y1])| {
             sign_tab_at(ui, xf.user_rect(info, i, [x0 as f32, y0 as f32, x1 as f32, y1 as f32]), xf.rect).map(|tab| (name, tab))
@@ -1044,7 +1044,7 @@ pub(super) fn page_overlays(ui: &mut egui::Ui, view: &mut DocView, frame: &mut P
             }
         }
     } else {
-        crate::forms_ui::paint_page(painter, &xf, i, info, form, view, input.hover.as_ref());
+        crate::forms_ui::paint_page(painter, &xf, i, info, doc, view, input.hover.as_ref());
         crate::forms_ui::tooltip(resp, form, input.hover.as_ref());
         if let Some(hovered) = crate::forms_ui::hovered(form, input.hover.as_ref()) {
             frame.field_hover = Some(hovered);
@@ -1055,7 +1055,7 @@ pub(super) fn page_overlays(ui: &mut egui::Ui, view: &mut DocView, frame: &mut P
     // red border. Radio buttons and round XFA check boxes are round, and so is theirs (as
     // in Acrobat). Only what can be filled is marked: a read-only widget (its field's, or a
     // radio button's own) is left as it is drawn.
-    paint_field_highlights(painter, &xf, info, form.as_slice(), i, view.highlight_fields);
+    paint_field_highlights(painter, &xf, info, doc, i, view.highlight_fields);
     // Links: the hand and the link's target, which count only for the tools that follow or
     // edit links (`Layer::reached_by`). Tips draw above the palette, so none shows while it is
     // open, even beside it. A click follows the link its press was on, released over it: one that
@@ -1145,15 +1145,16 @@ pub(super) fn page_overlays(ui: &mut egui::Ui, view: &mut DocView, frame: &mut P
     }
 }
 
-fn paint_field_highlights(painter: &egui::Painter, xf: &PageXform, info: &DocInfo, form: &[pdfcraft_engine::FormField], page: usize, enabled: bool) {
+fn paint_field_highlights(painter: &egui::Painter, xf: &PageXform, info: &DocInfo, doc: &pdfcraft_engine::Document, page: usize, enabled: bool) {
     if !enabled {
         return;
     }
     // A push button holds no value, so it is left as drawn (the frames and controls of a LaTeX
     // `animate` animation are push buttons).
-    for field in form.iter().filter(|f| f.kind != pdfcraft_engine::FormFieldKind::PushButton) {
+    // On screen as the document's scripts show it: no frame is left where a script hid a field.
+    for field in doc.form.iter().filter(|f| f.kind != pdfcraft_engine::FormFieldKind::PushButton) {
         let required = field.has(pdfcraft_engine::field_flags::REQUIRED);
-        for widget in field.widgets.iter().filter(|widget| widget.page == Some(page) && !widget.hidden && !widget.read_only) {
+        for widget in field.widgets.iter().filter(|widget| widget.page == Some(page) && doc.widget_shown(field, widget) && !widget.read_only) {
             let rect = widget.rect;
             let screen_rect = xf.user_rect(info, page, [rect[0] as f32, rect[1] as f32, rect[2] as f32, rect[3] as f32]);
             let tint = Color32::from_rgba_unmultiplied(0x6E, 0x8E, 0xF5, 48);

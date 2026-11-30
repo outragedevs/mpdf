@@ -187,10 +187,10 @@ impl PdfCraftApp {
 
     fn focus_script_field(&mut self, id: DocId, view: Option<usize>, name: &str, object_id: Option<u64>) {
         if let Some(i) = view
-            && let Some(f) = self.session.get(id).and_then(|d| {
+            && let Some(d) = self.session.get(id)
+            && let Some(f) =
                 d.form.iter().find(|f| object_id.map_or_else(|| f.name == name, |key| pdfcraft_engine::js::field_object_id(f.obj) == key))
-            })
-            && let Some((wi, widget)) = f.widgets.iter().enumerate().find(|(_, w)| !w.hidden && w.page.is_some())
+            && let Some((wi, widget)) = f.widgets.iter().enumerate().find(|(_, w)| d.widget_shown(f, w) && w.page.is_some())
         {
             let page = widget.page.unwrap_or(0);
             if self.views[i].page_screen_rect(page).is_none() {

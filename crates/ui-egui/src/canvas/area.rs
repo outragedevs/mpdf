@@ -36,6 +36,7 @@ pub(crate) fn signature_badges(signatures: &[pdfcraft_engine::SignatureInfo], pa
 pub(crate) fn sign_tabs<'a>(
     signatures: &'a [pdfcraft_engine::SignatureInfo],
     form: &[pdfcraft_engine::FormField],
+    shown: impl Fn(&pdfcraft_engine::FormField, &pdfcraft_engine::FormWidget) -> bool,
     page: usize,
     can_fill: bool,
 ) -> Vec<(&'a str, [f64; 4])> {
@@ -53,7 +54,11 @@ pub(crate) fn sign_tabs<'a>(
         .iter()
         .filter(|f| f.kind == pdfcraft_engine::FormFieldKind::Signature && !f.read_only())
         .flat_map(|f| {
-            f.widgets.iter().filter(|w| w.page == Some(page) && !w.hidden && !w.read_only).map(move |w| (f.name.as_str(), w.rect.map(f64::to_bits)))
+            let shown = &shown;
+            f.widgets
+                .iter()
+                .filter(move |w| w.page == Some(page) && shown(f, w) && !w.read_only)
+                .map(move |w| (f.name.as_str(), w.rect.map(f64::to_bits)))
         })
         .collect();
     empty.filter(|(name, r)| signable.contains(&(*name, r.map(f64::to_bits)))).collect()
