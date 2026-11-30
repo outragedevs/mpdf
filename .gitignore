@@ -11,3 +11,6 @@ plan/
 /craft-fonts
 .claude/
 /craft-i18n/
+# Start bundles and run records of the agent roles (roles/<name>/): what a start read, not source.
+/roles/*/.start/
+/roles/*/runs.jsonl
