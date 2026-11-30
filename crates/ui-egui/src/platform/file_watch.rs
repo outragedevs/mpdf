@@ -322,6 +322,35 @@ impl FileWatch {
         }
     }
 
+    /// The file of `doc` was renamed to `new`, and `was` is what stood under its old name just
+    /// before (its stamp, and whether it was another version than the one the document came
+    /// from: [`Self::disk_differs`], asked before the move). Returns whether the renamed file is
+    /// the version the document came from, having been checked: only then is it recorded as that
+    /// version, so the rename is not taken for a change on disk.
+    ///
+    /// Otherwise another program wrote the file and PdfCraft never read what it holds. Nothing
+    /// is recorded: Save still finds the file changed and asks before writing over it, and the
+    /// watcher, which is told the new name with the version it knew, still finds the new
+    /// version there and reloads it or says so (#2166). Recording the renamed file here made
+    /// those unread bytes the document's own version, and the next Save wrote over them unasked.
+    ///
+    /// A rename changes the stamp on Unix (the change time), so the same stamp is not enough
+    /// there: the file is then read once and compared with `saved`, the bytes the document came
+    /// from, as [`Self::disk_differs`] does for a stamp that differs in the change time alone.
+    pub fn renamed(&mut self, doc: DocId, was: (Option<Stamp>, bool), new: &str, saved: Option<Arc<Vec<u8>>>) -> bool {
+        let (before, differed) = was;
+        let after = Stamp::at(new);
+        let same = !differed
+            && match (before, after) {
+                (Some(before), Some(after)) => after == before || saved.is_some_and(|bytes| contents_match(new, after, &bytes)),
+                _ => false,
+            };
+        if same {
+            self.known_as(doc, after);
+        }
+        same
+    }
+
     fn bump(&mut self, doc: DocId) {
         let epoch = self.epoch.entry(doc).or_default();
         *epoch = epoch.wrapping_add(1);

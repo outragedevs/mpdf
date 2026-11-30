@@ -86,6 +86,14 @@ impl PdfCraftApp {
 
     fn rename_now(&mut self, id: DocId, typed: &str) {
         let Some(old) = self.session.get(id).and_then(|d| d.path.clone()) else { return };
+        // What is on disk under the old name, looked at before the move: the renamed file is the
+        // document's own version only if this one was (`FileWatch::renamed`).
+        #[cfg(not(target_arch = "wasm32"))]
+        let (saved, was) = {
+            let saved = self.session.get(id).map(|d| d.saved_bytes());
+            let was = (crate::file_watch::Stamp::at(&old), self.watch.disk_differs(id, &old, saved.clone()));
+            (saved, was)
+        };
         match self.session.rename_file(id, typed) {
             Ok(new) if new != old => {
                 let name = self.session.get(id).map(|d| d.name.clone()).unwrap_or_default();
@@ -96,9 +104,16 @@ impl PdfCraftApp {
                 for closed in self.closed_tabs.iter_mut().filter(|p| **p == old) {
                     *closed = new.clone();
                 }
-                // The renamed file is the version the document came from: not a change on disk.
+                // The renamed file is the version the document came from, when it was checked to
+                // be: not a change on disk. A file another program wrote meanwhile was never
+                // read: it stays a change on disk, which Save asks about, and the notice bar
+                // says so with its Reload (the watcher, where it runs, reloads it by itself).
                 #[cfg(not(target_arch = "wasm32"))]
-                self.watch.known_now(id, &new);
+                if !self.watch.renamed(id, was, &new, saved) {
+                    for view in self.views.iter_mut().filter(|v| v.id == id) {
+                        view.disk_changed = true;
+                    }
+                }
                 self.notify_fmt("Renamed to {name}", &[("name", &name)]);
             }
             Ok(_) => {}
@@ -280,6 +295,115 @@ mod tests {
         assert!(h.state().session.get(id).unwrap().dirty, "nothing was saved");
         assert!(dir.join("first.pdf").is_dir() && !dir.join("second.pdf").exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A harness on `first.pdf` in `dir`, opened from the file as the app opens one (so the
+    /// version it came from is recorded), with the file watcher run inline or turned off.
+    fn opened(dir: &std::path::Path, watching: bool) -> (Harness<'static, PdfCraftApp>, String) {
+        let _ = std::fs::remove_dir_all(dir);
+        std::fs::create_dir_all(dir).unwrap();
+        let file = dir.join("first.pdf").to_string_lossy().into_owned();
+        std::fs::write(&file, include_bytes!("../../tests/data/form.pdf")).unwrap();
+        let path = file.clone();
+        let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_eframe(move |_| {
+            let mut app = PdfCraftApp::new();
+            app.set_option("language", "en").unwrap();
+            app.run_inline = true;
+            app.reload_changed_files = watching;
+            app.open_path(&path);
+            app
+        });
+        h.run_steps(6);
+        (h, file)
+    }
+
+    /// Another program's version of the file: the form with a line added after it, written with
+    /// a later modification time, as a rebuild or a sync client leaves it.
+    fn written_by_another_program(path: &str) -> Vec<u8> {
+        let mut bytes = include_bytes!("../../tests/data/form.pdf").to_vec();
+        bytes.extend_from_slice(b"\n% another program's revision\n%%EOF\n");
+        std::fs::write(path, &bytes).unwrap();
+        let file = std::fs::File::options().write(true).open(path).unwrap();
+        file.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(60)).unwrap();
+        bytes
+    }
+
+    fn edit(h: &mut Harness<'static, PdfCraftApp>) {
+        h.state_mut().apply_edit(pdfcraft_engine::Edit::SetInfo { key: "Title".into(), value: "Mine".into() });
+        h.run_steps(2);
+    }
+
+    /// Renaming a file another program changed, which PdfCraft has not read (file reloading is
+    /// off, so nothing watches it), must not make that unread version the document's own: the
+    /// notice bar says the file changed, and the next Save still asks before writing over it.
+    /// It recorded the renamed file as the version the document came from, and Save wrote over
+    /// the other program's revision unasked.
+    #[test]
+    fn renaming_a_file_changed_on_disk_keeps_save_asking_before_it_writes_over_it() {
+        let dir = std::env::temp_dir().join(format!("pdfcraft-rename-ui-changed-{}", std::process::id()));
+        let (mut h, file) = opened(&dir, false);
+        let id = h.state().views[0].id;
+        let theirs = written_by_another_program(&file);
+        h.state_mut().start_rename(id);
+        type_name(&mut h, "second");
+        h.state_mut().dialog = None;
+        h.state_mut().rename_with_draft();
+        h.run_steps(4);
+        let renamed = dir.join("second.pdf").to_string_lossy().into_owned();
+        assert_eq!(h.state().session.get(id).unwrap().path.as_deref(), Some(renamed.as_str()), "the file is renamed all the same");
+        assert!(h.state().views[0].disk_changed, "the notice bar says the file changed on disk");
+        edit(&mut h);
+        assert!(!h.state_mut().save_active(crate::SaveTarget::InPlace), "Save asks before writing over the other program's version");
+        assert!(matches!(h.state().dialog, Some(crate::Dialog::OverwriteChanged)));
+        assert_eq!(std::fs::read(&renamed).unwrap(), theirs, "which is still on disk");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The same while the watcher runs and holds the new version back for the Rename dialog
+    /// (#3917): after the rename it is still found, under the new name, and the unchanged
+    /// document is reloaded with it. The rename counted as PdfCraft's own writing of the file,
+    /// which dropped the version held back and left the old one on screen to be saved over it.
+    #[test]
+    fn a_version_held_back_for_the_rename_dialog_is_loaded_after_the_rename() {
+        let dir = std::env::temp_dir().join(format!("pdfcraft-rename-ui-held-{}", std::process::id()));
+        let (mut h, file) = opened(&dir, true);
+        let id = h.state().views[0].id;
+        open_rename(&mut h, "first.pdf");
+        let theirs = written_by_another_program(&file);
+        // Found while the dialog is open: held back, the document under the dialog stays.
+        h.run_steps(4);
+        assert_ne!(h.state().session.get(id).unwrap().saved_bytes().as_slice(), theirs.as_slice(), "not loaded under the dialog");
+        type_name(&mut h, "second");
+        h.get_by_label("Rename").click();
+        h.run_steps(8);
+        let renamed = dir.join("second.pdf").to_string_lossy().into_owned();
+        let doc = h.state().session.get(id).unwrap();
+        assert_eq!(doc.path.as_deref(), Some(renamed.as_str()));
+        assert_eq!(doc.saved_bytes().as_slice(), theirs.as_slice(), "the other program's version is the one open now");
+        assert_eq!(std::fs::read(&renamed).unwrap(), theirs);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A rename of a file nothing else touched is no change on disk, although it moves the
+    /// file's change time: no notice, and the next Save writes without asking.
+    #[test]
+    fn a_plain_rename_is_not_a_change_on_disk() {
+        for watching in [false, true] {
+            let dir = std::env::temp_dir().join(format!("pdfcraft-rename-ui-plain-{watching}-{}", std::process::id()));
+            let (mut h, _) = opened(&dir, watching);
+            let id = h.state().views[0].id;
+            h.state_mut().start_rename(id);
+            type_name(&mut h, "second");
+            h.state_mut().dialog = None;
+            h.state_mut().rename_with_draft();
+            h.run_steps(6);
+            assert!(!h.state().views[0].disk_changed, "watching: {watching}");
+            edit(&mut h);
+            assert!(h.state().session.get(id).unwrap().can_undo().is_some(), "the document was not reloaded");
+            assert!(h.state_mut().save_active(crate::SaveTarget::InPlace), "Save writes without asking (watching: {watching})");
+            assert!(String::from_utf8_lossy(&std::fs::read(dir.join("second.pdf")).unwrap()).contains("Mine"));
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]
