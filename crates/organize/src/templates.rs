@@ -85,10 +85,13 @@ pub fn set_template_hidden(doc: &mut Document, name: &str, hidden: bool) -> Resu
     let (key, value) = source.remove(k);
     let page = value.as_ref().ok_or_else(|| OrganizeError::Invalid(format!("template {name} is not a page")))?;
     let mut order = walk(doc)?;
+    // Where the page left the page tree (0-based), when it is hidden.
+    let mut removed = None;
     if hidden {
         let Some(at) = order.iter().position(|(r, _)| *r == page) else {
             return Err(OrganizeError::Invalid(format!("template {name} is not a page of the document")));
         };
+        removed = Some(at);
         if order.len() == 1 {
             return Err(OrganizeError::WouldRemoveAllPages);
         }
@@ -114,6 +117,12 @@ pub fn set_template_hidden(doc: &mut Document, name: &str, hidden: bool) -> Resu
         order.push((page, attributes));
     }
     rebuild(doc, &order)?;
+    if let Some(at) = removed {
+        // The page labels are ranges of page indices: they move up with the pages after the
+        // one that left, as when a page is deleted. Without this every later page would take
+        // the label of the page before it. (A shown page goes last, where no range moves.)
+        crate::labels::drop_deleted_pages(doc, &[at])?;
+    }
     let mut target = all_entries(doc, to);
     target.push((key, value));
     write_tree(doc, from, source)?;

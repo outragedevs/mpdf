@@ -240,6 +240,29 @@ fn a_hidden_page_keeps_what_it_inherited() {
     assert_eq!(templates(&doc), [Template { name: "Cover".into(), hidden: true }]);
 }
 
+/// Hiding a visible page takes it out of the page tree, so the page labels (ranges of page
+/// indices) move up with the pages after it, as when a page is deleted: of `i, ii, A-1, A-2`
+/// without the second page, the first body page is still `A-1`. Showing it again puts it last,
+/// where no range moves.
+#[test]
+fn hiding_a_page_keeps_the_labels_of_the_pages_after_it() {
+    let mut doc = build(&[
+        "<< /Type /Catalog /Pages 2 0 R /Names << /Pages << /Names [(Preface) 4 0 R] >> >> \
+         /PageLabels << /Nums [0 << /S /r >> 2 << /S /D /P (A-) >>] >> >>",
+        "<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R 6 0 R] /Count 4 /MediaBox [0 0 210 297] >>",
+        "<< /Type /Page /Parent 2 0 R >>",
+        "<< /Type /Page /Parent 2 0 R >>",
+        "<< /Type /Page /Parent 2 0 R >>",
+        "<< /Type /Page /Parent 2 0 R >>",
+    ]);
+    assert_eq!(crate::page_labels(&doc).unwrap(), ["i", "ii", "A-1", "A-2"]);
+    set_template_hidden(&mut doc, "Preface", true).unwrap();
+    assert_eq!(crate::page_labels(&doc).unwrap(), ["i", "A-1", "A-2"]);
+    assert_eq!(crate::page_labels(&reopen(&doc)).unwrap(), ["i", "A-1", "A-2"], "and in the saved file");
+    set_template_hidden(&mut doc, "Preface", false).unwrap();
+    assert_eq!(crate::page_labels(&doc).unwrap(), ["i", "A-1", "A-2", "A-3"], "shown again it goes last");
+}
+
 /// Showing or hiding a template rewrites both name trees from every entry, not from the first
 /// [`MAX_NAMES`] the listing reads, so a long `/Pages` tree loses no name.
 #[test]
