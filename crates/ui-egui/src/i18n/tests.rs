@@ -1647,3 +1647,16 @@ fn the_forks_own_strings_are_in_german() {
     }
     assert_eq!(local(Lang::EN, "Behind text and images"), None);
 }
+
+/// The preference for scripts a document runs by itself says what it leaves running: an XFA
+/// form's opening scripts, which only the main JavaScript switch stops. It said that a
+/// document's scripts run only on request with the setting off. The text shown is the one
+/// that has German here.
+#[test]
+fn the_automatic_scripts_preference_names_the_xfa_exception() {
+    let preferences = include_str!("../dialogs/preferences.rs");
+    let (english, german) = LOCAL_DE.iter().find(|(english, _)| english.starts_with("Off: a document's scripts")).expect("the preference's text");
+    assert!(preferences.contains(&format!("\"{english}\"")), "Preferences shows another text than the one translated");
+    assert!(english.contains("XFA form") && english.contains("only the JavaScript switch above stops"), "{english}");
+    assert!(german.contains("XFA-Formular") && german.contains("nur mit dem JavaScript-Schalter darüber"), "{german}");
+}
