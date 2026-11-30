@@ -265,17 +265,22 @@ fn field_calculations_read_the_documents_layers() {
     assert_eq!(n, ["1"], "the calculation saw the document's one layer");
 }
 
+/// Whether the scripts show the (first) field named `name`, as the viewer's hit test asks.
+fn by_scripts(s: &Session, id: DocId, name: &str) -> Option<bool> {
+    let doc = s.get(id).unwrap();
+    doc.shown_by_scripts(doc.form.iter().find(|f| f.name == name).unwrap())
+}
+
 /// The viewer's hit test asks which fields the scripts show (`shown_by_scripts`): a frame they
 /// showed, and one they hid.
 #[test]
 fn the_view_says_which_fields_the_scripts_show() {
     let mut s = Session::new();
     let id = s.open("animation.pdf", None, Arc::new(animation_pdf()), None).unwrap();
-    assert_eq!(s.get(id).unwrap().shown_by_scripts("f1"), None);
+    assert_eq!(by_scripts(&s, id, "f1"), None);
     s.show_page(id, 0, 0.0);
     s.run_timers(id, 100.0);
-    let doc = s.get(id).unwrap();
-    assert_eq!((doc.shown_by_scripts("f0"), doc.shown_by_scripts("f1"), doc.shown_by_scripts("anim")), (Some(false), Some(true), None));
+    assert_eq!((by_scripts(&s, id, "f0"), by_scripts(&s, id, "f1"), by_scripts(&s, id, "anim")), (Some(false), Some(true), None));
 }
 
 /// With a cap of none, timers due only move the clock on; they run at the next call.
@@ -336,8 +341,7 @@ fn a_new_viewer_renderer_keeps_what_the_scripts_show() {
     s.run_timers(id, 100.0);
     assert_eq!(drawn(&s, id, 0, 100, 150), GREEN, "the timer's frame");
     let agrees = |s: &Session, what: &str| {
-        let doc = s.get(id).unwrap();
-        assert_eq!((doc.shown_by_scripts("f0"), doc.shown_by_scripts("f1")), (Some(false), Some(true)), "{what}: the hit test's frame");
+        assert_eq!((by_scripts(s, id, "f0"), by_scripts(s, id, "f1")), (Some(false), Some(true)), "{what}: the hit test's frame");
         assert_eq!(drawn(s, id, 0, 100, 150), GREEN, "{what}: the frame drawn is the one presses go to");
     };
 
@@ -389,4 +393,52 @@ fn a_timer_set_while_opening_counts_from_the_viewers_first_look() {
     assert_eq!(s.next_timer(id), Some(60_600.0));
     s.show_page(id, 0, 60_550.0);
     assert_eq!(s.next_timer(id), Some(60_600.0));
+}
+
+/// Two field objects under one name are two fields: what a page action or a timer does to the
+/// one it reached (hiding it, giving it another icon) shows on that one only, in the drawing
+/// and in the hit test, and the other stays as the document has it.
+#[test]
+fn what_scripts_show_on_one_field_stays_off_another_of_the_same_name() {
+    let open = "var f = getField('dup'); f.display = display.hidden; \
+                app.setTimeOut('var b = getField(\"twin\"); b.buttonSetIcon(getField(\"src\").buttonGetIcon());', 100);";
+    let button = |name: &str, flags: u32, rect: &str, look: u32| {
+        format!(
+            "<< /Type /Annot /Subtype /Widget /FT /Btn /Ff 65536 /T ({name}) /F {flags} /Rect [{rect}] /P 3 0 R /AP << /N {look} 0 R >> /MK << /I {look} 0 R >> >>"
+        )
+    };
+    let out = pdf(&[
+        "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R 5 0 R 6 0 R 7 0 R 8 0 R] >> >>".into(), // 1
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 200 300] >>".into(),                         // 2
+        "<< /Type /Page /Parent 2 0 R /Annots [4 0 R 5 0 R 6 0 R 7 0 R 8 0 R] /AA << /O 12 0 R >> >>".into(), // 3
+        button("dup", 4, "0 200 100 300", 9),                                                               // 4
+        button("dup", 4, "100 200 200 300", 9),                                                             // 5
+        button("twin", 4, "0 100 100 200", 9),                                                              // 6
+        button("twin", 4, "100 100 200 200", 9),                                                            // 7
+        button("src", 6, "0 0 100 100", 10),                                                                // 8
+        fill("1 0 0"),                                                                                      // 9
+        fill("0 1 0"),                                                                                      // 10
+        format!("<< /Length {} >>\nstream\n{open}\nendstream", open.len()),                                 // 11
+        "<< /S /JavaScript /JS 11 0 R >>".into(),                                                           // 12
+    ]);
+    let mut s = Session::new();
+    let id = s.open("twins.pdf", None, Arc::new(out), None).unwrap();
+    let fields = |s: &Session, name: &str| s.get(id).unwrap().form.iter().filter(|f| f.name == name).cloned().collect::<Vec<_>>();
+    assert_eq!((fields(&s, "dup").len(), fields(&s, "twin").len()), (2, 2), "two field objects under each name");
+    assert_eq!((shown(&s, id, 0, 50, 250), shown(&s, id, 0, 150, 250)), (RED, RED));
+
+    let run = s.show_page(id, 0, 0.0);
+    assert!(run.output.errors.is_empty(), "{run:?}");
+    const PAPER: [u8; 4] = [255, 255, 255, 255];
+    assert_eq!(shown(&s, id, 0, 50, 250), PAPER, "the field the script reached is hidden");
+    assert_eq!(shown(&s, id, 0, 150, 250), RED, "the other one of its name is not");
+    let doc = s.get(id).unwrap();
+    let dup = fields(&s, "dup");
+    assert_eq!((doc.shown_by_scripts(&dup[0]), doc.shown_by_scripts(&dup[1])), (Some(false), None), "nor in the hit test");
+
+    let run = s.run_timers(id, 100.0);
+    assert!(run.output.errors.is_empty(), "{run:?}");
+    assert_eq!(shown(&s, id, 0, 50, 150), GREEN, "the button the timer reached has the icon");
+    assert_eq!(shown(&s, id, 0, 150, 150), RED, "the other one of its name keeps its own");
+    assert!(!s.get(id).unwrap().dirty, "and the document is as it was");
 }

@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 
 use pdfcraft_js::{Outcome, Request};
 
-use crate::js::{JsOutput, Runtime, calculation_scripts, field_state};
+use crate::js::{JsOutput, Runtime, calculation_scripts, field_object_id, field_state};
 use crate::{DocId, Document, EditError, Session};
 
 /// Most timers one call to [`Session::run_timers`] runs: a document asking for more at once
@@ -34,11 +34,13 @@ pub(crate) struct LiveView {
     /// The realm the timers were set in: a fresh realm (an edit's reset, Revert, a full
     /// save) starts without them.
     timers_of: Option<std::sync::Weak<std::sync::Mutex<pdfcraft_js::session::ScriptSession>>>,
-    /// `display` page actions and timers gave fields, by name, over the document's own flags.
-    shown: BTreeMap<String, i32>,
-    /// Icons page actions and timers gave push buttons (`buttonSetIcon`), by name: the icon's
-    /// form object (`None`: no icon), over the button's own.
-    icons: BTreeMap<String, Option<u64>>,
+    /// `display` page actions and timers gave fields, over the document's own flags. By the
+    /// field's object ([`field_object_id`]), not its name: a document can hold several field
+    /// objects under one name, and what a script did to one of them must not show on the others.
+    shown: BTreeMap<u64, i32>,
+    /// Icons page actions and timers gave push buttons (`buttonSetIcon`), by the button's
+    /// object as above: the icon's form object (`None`: no icon), over the button's own.
+    icons: BTreeMap<u64, Option<u64>>,
     /// The caller's clock when it last looked, in milliseconds: a timer a button or the
     /// console sets counts from here.
     clock: f64,
@@ -122,10 +124,11 @@ pub(crate) fn live_state(
     info: &pdfcraft_js::DocInfo,
 ) -> pdfcraft_js::FieldState {
     let mut s = field_state(cos, f, info);
-    if let Some(d) = doc.live.shown.get(&f.name) {
+    let field = field_object_id(f.obj);
+    if let Some(d) = doc.live.shown.get(&field) {
         s.display = *d;
     }
-    if let Some(icon) = doc.live.icons.get(&f.name) {
+    if let Some(icon) = doc.live.icons.get(&field) {
         s.icon = *icon;
     }
     s
@@ -153,14 +156,14 @@ pub(crate) fn with_live_view(doc: &Document, config: pdfcraft_render::RenderConf
     let annotations: Vec<(i32, i32, bool)> = doc
         .form
         .iter()
-        .filter_map(|f| live.shown.get(&f.name).map(|d| (f, on_screen(*d))))
+        .filter_map(|f| live.shown.get(&field_object_id(f.obj)).map(|d| (f, on_screen(*d))))
         .flat_map(|(f, on)| f.widgets.iter().filter_map(move |w| object(w).map(|(n, g)| (n, g, on))))
         .collect();
     let appearances: Vec<(i32, i32, i32, i32)> = doc
         .form
         .iter()
         .filter_map(|f| {
-            let id = live.icons.get(&f.name)?;
+            let id = live.icons.get(&field_object_id(f.obj))?;
             // No icon: drawn with an object that isn't a form, so nothing (an empty button).
             let (num, generation) = id.map_or((0, 0), |id| ((id >> 16) as i32, (id & 0xffff) as i32));
             Some(f.widgets.iter().filter_map(move |w| object(w).map(|(n, g)| (n, g, num, generation))))
@@ -193,12 +196,14 @@ pub(crate) fn set_layers(doc: &mut Document, layers: &[(usize, bool)]) -> bool {
     changed
 }
 
-/// Push buttons given another icon, by name: the icon's form object (`None`: no icon).
-type IconChanges = Vec<(String, Option<u64>)>;
+/// Push buttons given another icon, by their object ([`field_object_id`]): the icon's form
+/// object (`None`: no icon).
+type IconChanges = Vec<(u64, Option<u64>)>;
 
 /// The `display` and icon changes in `o`, against the fields as they were (`states`), taken out
-/// of it: shown in the view instead of written into the document.
-fn take_view_changes(states: &[pdfcraft_js::FieldState], o: &mut Outcome) -> (Vec<(String, i32)>, IconChanges) {
+/// of it: shown in the view instead of written into the document. Each is kept under the object
+/// of the field it was made to (the one the script reached, when several share a name).
+fn take_view_changes(states: &[pdfcraft_js::FieldState], o: &mut Outcome) -> (Vec<(u64, i32)>, IconChanges) {
     let mut shown = Vec::new();
     let mut icons = Vec::new();
     for a in &mut o.changed {
@@ -207,12 +212,14 @@ fn take_view_changes(states: &[pdfcraft_js::FieldState], o: &mut Outcome) -> (Ve
             None => states.iter().find(|s| s.name == a.name),
         };
         let Some(b) = b else { continue };
+        // Every field read from the document has its object (`field_state`); a state without
+        // one names no widget to show differently.
         if a.display != b.display {
-            shown.push((a.name.clone(), a.display));
+            shown.extend(b.object_id.map(|field| (field, a.display)));
             a.display = b.display;
         }
         if a.icon_written && a.icon != b.icon {
-            icons.push((a.name.clone(), a.icon));
+            icons.extend(b.object_id.map(|field| (field, a.icon)));
         }
         a.icon = b.icon;
         a.icon_written = false;
@@ -223,15 +230,16 @@ fn take_view_changes(states: &[pdfcraft_js::FieldState], o: &mut Outcome) -> (Ve
 impl Session {
     /// After any script of document `id` ran (a button, the console, a page action, a timer):
     /// keep the timers its realm has, turn layers as it asked, and let a `display` written
-    /// into the document win over how page actions and timers showed that field.
-    pub(crate) fn after_script(&mut self, id: DocId, o: &Outcome, written: &[String]) {
+    /// into the document win over how page actions and timers showed that field (`written`:
+    /// the objects of the fields written to).
+    pub(crate) fn after_script(&mut self, id: DocId, o: &Outcome, written: &[u64]) {
         let Some(doc) = self.docs.iter_mut().find(|d| d.id == id) else { return };
         let runtime = doc.js_runtime.clone();
         doc.live.schedule(&runtime, &o.timers);
         let before = doc.live.shown.len();
         let icons = doc.live.icons.len();
-        doc.live.shown.retain(|name, _| !written.contains(name));
-        doc.live.icons.retain(|name, _| !written.contains(name));
+        doc.live.shown.retain(|field, _| !written.contains(field));
+        doc.live.icons.retain(|field, _| !written.contains(field));
         if doc.live.shown.len() != before || doc.live.icons.len() != icons {
             use_live_view(doc);
         }
@@ -318,13 +326,13 @@ impl Session {
 
     /// Show the fields a page action or timer of document `id` showed or hid (`shown`) or gave
     /// another icon (`icons`), and add the pages they are on to `run`.
-    fn show_view_changes(&mut self, id: DocId, shown: Vec<(String, i32)>, icons: IconChanges, run: &mut ScriptRun) {
+    fn show_view_changes(&mut self, id: DocId, shown: Vec<(u64, i32)>, icons: IconChanges, run: &mut ScriptRun) {
         if shown.is_empty() && icons.is_empty() {
             return;
         }
         let Some(doc) = self.docs.iter_mut().find(|d| d.id == id) else { return };
-        for name in shown.iter().map(|(n, _)| n).chain(icons.iter().map(|(n, _)| n)) {
-            for p in doc.form.iter().filter(|f| f.name == *name).flat_map(|f| f.widgets.iter().filter_map(|w| w.page)) {
+        for field in shown.iter().map(|(f, _)| f).chain(icons.iter().map(|(f, _)| f)) {
+            for p in doc.form.iter().filter(|f| field_object_id(f.obj) == *field).flat_map(|f| f.widgets.iter().filter_map(|w| w.page)) {
                 if !run.pages.contains(&p) {
                     run.pages.push(p);
                 }
@@ -421,11 +429,12 @@ impl Session {
 }
 
 impl Document {
-    /// Whether the document's page actions and timers show field `name` on screen (`Some`), over
+    /// Whether the document's page actions and timers show `field` on screen (`Some`), over
     /// its widgets' own Hidden and NoView flags; `None` when they left it as the document has it.
     /// For the viewer's hit test: a frame they showed takes presses, and one they hid doesn't.
-    pub fn shown_by_scripts(&self, name: &str) -> Option<bool> {
-        self.live.shown.get(name).map(|d| on_screen(*d))
+    /// The field object itself is asked about: another field of the same name has its own answer.
+    pub fn shown_by_scripts(&self, field: &pdfcraft_forms::Field) -> Option<bool> {
+        self.live.shown.get(&field_object_id(field.obj)).map(|d| on_screen(*d))
     }
 }
 

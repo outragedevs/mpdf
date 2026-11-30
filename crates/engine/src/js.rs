@@ -1341,7 +1341,16 @@ impl Session {
             }
         }
         let changes = changes(&baseline, &o.changed, &o.formatted);
-        let written: Vec<String> = changes.iter().filter(|c| c.display.is_some() || c.icon.is_some()).map(|c| c.name.clone()).collect();
+        // The fields whose `display` or icon went into the document, by their objects: the one
+        // field a change names among several of its name, else every field of that name.
+        let written: Vec<u64> = changes
+            .iter()
+            .filter(|c| c.display.is_some() || c.icon.is_some())
+            .flat_map(|c| match c.object {
+                Some(object) => vec![field_object_id(object)],
+                None => baseline.iter().filter(|f| f.name == c.name).filter_map(|f| f.object_id).collect(),
+            })
+            .collect();
         if !changes.is_empty() {
             edits.push(Edit::ApplyScriptChanges { changes });
         }

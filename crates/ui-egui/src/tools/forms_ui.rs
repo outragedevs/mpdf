@@ -473,7 +473,7 @@ pub(crate) fn hit(
             .iter()
             .enumerate()
             .filter(|(_, f)| only.is_none_or(|name| f.name == name && f.kind == FormFieldKind::Signature))
-            .find_map(|(fi, f)| widget_at(xf, info, page, f, doc.shown_by_scripts(&f.name), p).map(|(wi, w)| (fi, f, wi, w)))
+            .find_map(|(fi, f)| widget_at(xf, info, page, f, doc.shown_by_scripts(f), p).map(|(wi, w)| (fi, f, wi, w)))
     };
     // A tab lies inside its field's widget, so that widget is under the pointer too.
     let (field, f, widget, w) = tab_under(tabs, p).and_then(|name| under(Some(name))).or_else(|| under(None))?;
