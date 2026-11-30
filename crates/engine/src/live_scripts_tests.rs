@@ -448,6 +448,63 @@ fn what_scripts_show_on_one_field_stays_off_another_of_the_same_name() {
     assert!(!s.get(id).unwrap().dirty, "and the document is as it was");
 }
 
+/// What a page action showed of a field stays until a script writes that very thing into the
+/// document: an icon written to a button the page action hid leaves it hidden, and a `display`
+/// written to a button it gave another icon leaves it that icon.
+#[test]
+fn a_script_writing_one_thing_keeps_what_the_view_shows_of_the_other() {
+    let open = "getField('hid').display = display.hidden; getField('anim').buttonSetIcon(getField('src').buttonGetIcon());";
+    let button = |name: &str, flags: u32, rect: &str, look: u32| {
+        format!(
+            "<< /Type /Annot /Subtype /Widget /FT /Btn /Ff 65536 /T ({name}) /F {flags} /Rect [{rect}] /P 3 0 R /AP << /N {look} 0 R >> /MK << /I {look} 0 R >> >>"
+        )
+    };
+    let out = pdf(&[
+        "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R 5 0 R 6 0 R 11 0 R] >> >>".into(), // 1
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 200 300] >>".into(),                    // 2
+        "<< /Type /Page /Parent 2 0 R /Annots [4 0 R 5 0 R 6 0 R 11 0 R] /AA << /O 10 0 R >> >>".into(), // 3
+        button("hid", 4, "0 200 100 300", 7),                                                          // 4
+        button("anim", 4, "0 100 100 200", 7),                                                         // 5
+        button("src", 6, "0 0 100 100", 8),                                                            // 6
+        fill("1 0 0"),                                                                                 // 7
+        fill("0 1 0"),                                                                                 // 8
+        format!("<< /Length {} >>\nstream\n{open}\nendstream", open.len()),                            // 9
+        "<< /S /JavaScript /JS 9 0 R >>".into(),                                                       // 10
+        button("other", 6, "100 0 200 100", 12),                                                       // 11
+        fill("0 0 1"),                                                                                 // 12
+    ]);
+    let mut s = Session::new().with_automatic_scripts(true);
+    let id = s.open("both.pdf", None, Arc::new(out), None).unwrap();
+    const PAPER: [u8; 4] = [255, 255, 255, 255];
+    assert_eq!((shown(&s, id, 0, 50, 250), shown(&s, id, 0, 50, 150)), (RED, RED));
+    let run = s.show_page(id, 0, 0.0);
+    assert!(run.output.errors.is_empty(), "{run:?}");
+    assert_eq!((shown(&s, id, 0, 50, 250), shown(&s, id, 0, 50, 150)), (PAPER, GREEN));
+    assert!(!s.get(id).unwrap().dirty);
+
+    // A button's script gives the hidden button another icon and changes how the other one
+    // prints: both go into the document, and neither is what the page action showed.
+    s.run_javascript(id, "getField('hid').buttonSetIcon(getField('src').buttonGetIcon()); getField('anim').display = display.noPrint;", Some("src"))
+        .unwrap();
+    assert!(s.get(id).unwrap().dirty, "a button's change is the document's");
+    assert_eq!(shown(&s, id, 0, 50, 250), PAPER, "the button the page action hid is still hidden");
+    assert_eq!(shown(&s, id, 0, 50, 150), GREEN, "the button it gave an icon still has it");
+    let field = |s: &Session, name: &str| s.get(id).unwrap().form.iter().find(|f| f.name == name).cloned().unwrap();
+    assert_eq!(s.get(id).unwrap().shown_by_scripts(&field(&s, "hid")), Some(false));
+
+    // Writing the very thing the page action showed lets the document win, as before.
+    s.run_javascript(
+        id,
+        "getField('hid').display = display.noPrint; getField('anim').buttonSetIcon(getField('other').buttonGetIcon());",
+        Some("src"),
+    )
+    .unwrap();
+    assert_eq!(s.get(id).unwrap().shown_by_scripts(&field(&s, "hid")), None);
+    assert_eq!(shown(&s, id, 0, 50, 250), GREEN, "shown again, with the icon written before");
+    assert_eq!(shown(&s, id, 0, 50, 150), BLUE, "and the icon written now");
+    assert!(nothing_shown_by_scripts(&s, id));
+}
+
 /// [`animation_pdf`] with an object nothing refers to as its second: a full save leaves it out,
 /// and every object after it gets another number.
 fn animation_with_an_unused_object() -> Vec<u8> {

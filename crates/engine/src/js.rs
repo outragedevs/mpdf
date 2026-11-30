@@ -1359,16 +1359,21 @@ impl Session {
             }
         }
         let changes = changes(&baseline, &o.changed, &o.formatted);
-        // The fields whose `display` or icon went into the document, by their objects: the one
-        // field a change names among several of its name, else every field of that name.
-        let written: Vec<u64> = changes
-            .iter()
-            .filter(|c| c.display.is_some() || c.icon.is_some())
-            .flat_map(|c| match c.object {
-                Some(object) => vec![field_object_id(object)],
-                None => baseline.iter().filter(|f| f.name == c.name).filter_map(|f| f.object_id).collect(),
-            })
-            .collect();
+        // The fields whose `display` went into the document, and those whose icon did, by their
+        // objects: the one field a change names among several of its name, else every field of
+        // that name. Apart, as a field hidden in the view stays hidden when only its icon is
+        // written, and keeps the view's icon when only its `display` is.
+        let objects = |written: fn(&FieldChange) -> bool| -> Vec<u64> {
+            changes
+                .iter()
+                .filter(|c| written(c))
+                .flat_map(|c| match c.object {
+                    Some(object) => vec![field_object_id(object)],
+                    None => baseline.iter().filter(|f| f.name == c.name).filter_map(|f| f.object_id).collect(),
+                })
+                .collect()
+        };
+        let (displays, icons) = (objects(|c| c.display.is_some()), objects(|c| c.icon.is_some()));
         if !changes.is_empty() {
             edits.push(Edit::ApplyScriptChanges { changes });
         }
@@ -1377,7 +1382,7 @@ impl Session {
             self.apply(id, Edit::Batch { label: "Run JavaScript".into(), edits })?;
         }
         // The timers the script left, the layers it turned, and how fields show (#169).
-        self.after_script(id, &o, &written);
+        self.after_script(id, &o, &displays, &icons);
         Ok(o)
     }
 }

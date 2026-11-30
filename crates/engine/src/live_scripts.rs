@@ -458,18 +458,19 @@ impl Session {
     }
 
     /// After any script of document `id` ran (a button, the console, a page action, a timer):
-    /// keep the timers its realm has, turn layers as it asked, and let a `display` written
-    /// into the document win over how page actions and timers showed that field (`written`:
-    /// the objects of the fields written to).
-    pub(crate) fn after_script(&mut self, id: DocId, o: &Outcome, written: &[u64]) {
+    /// keep the timers its realm has, turn layers as it asked, and let what was written into
+    /// the document win over how page actions and timers showed that field: a `display` over
+    /// whether they showed it (`displays`: the objects of the fields it was written to), an
+    /// icon over the icon they gave it (`icons`). Each on its own: a field they hid stays
+    /// hidden when only its icon is written.
+    pub(crate) fn after_script(&mut self, id: DocId, o: &Outcome, displays: &[u64], icons: &[u64]) {
         let Some(doc) = self.docs.iter_mut().find(|d| d.id == id) else { return };
         let runtime = doc.js_runtime.clone();
         doc.live.schedule(&runtime, &o.timers);
-        let before = doc.live.shown.len();
-        let icons = doc.live.icons.len();
-        doc.live.shown.retain(|field, _| !written.contains(field));
-        doc.live.icons.retain(|field, _| !written.contains(field));
-        if doc.live.shown.len() != before || doc.live.icons.len() != icons {
+        let before = (doc.live.shown.len(), doc.live.icons.len());
+        doc.live.shown.retain(|field, _| !displays.contains(field));
+        doc.live.icons.retain(|field, _| !icons.contains(field));
+        if (doc.live.shown.len(), doc.live.icons.len()) != before {
             use_live_view(doc);
         }
         set_layers(doc, &o.layers);
