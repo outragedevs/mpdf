@@ -882,13 +882,13 @@ impl PdfCraftApp {
                     if changed {
                         self.script_edited(id, pane);
                     }
-                    if changed && let Some(view) = self.views.get_mut(i) {
-                        if let Some(before) = &before
-                            && let Some(draft) = view.forms.focus.as_mut()
-                            && let Some(f) = self.session.get(id).and_then(|d| crate::forms_ui::focused_field(draft, &d.form))
-                        {
-                            crate::forms_ui::refresh_draft(draft, (&before.0, &before.1), (crate::forms_ui::draft_text(f), &f.value));
-                        }
+                    if changed
+                        && let Some(view) = self.views.get_mut(i)
+                        && let Some(before) = &before
+                        && let Some(draft) = view.forms.focus.as_mut()
+                        && let Some(f) = self.session.get(id).and_then(|d| crate::forms_ui::focused_field(draft, &d.form))
+                    {
+                        crate::forms_ui::refresh_draft(draft, (&before.0, &before.1), (crate::forms_ui::draft_text(f), &f.value));
                     }
                     let out = self.session.take_js_output(id);
                     self.handle_js_from(pane, id, out);
@@ -917,13 +917,13 @@ impl PdfCraftApp {
                     if changed {
                         self.script_edited(id, pane);
                     }
-                    if changed && let Some(view) = self.views.get_mut(i) {
-                        if let Some(before) = &before
-                            && let Some(draft) = view.forms.focus.as_mut()
-                            && let Some(f) = self.session.get(id).and_then(|d| crate::forms_ui::focused_field(draft, &d.form))
-                        {
-                            crate::forms_ui::refresh_draft(draft, (&before.0, &before.1), (crate::forms_ui::draft_text(f), &f.value));
-                        }
+                    if changed
+                        && let Some(view) = self.views.get_mut(i)
+                        && let Some(before) = &before
+                        && let Some(draft) = view.forms.focus.as_mut()
+                        && let Some(f) = self.session.get(id).and_then(|d| crate::forms_ui::focused_field(draft, &d.form))
+                    {
+                        crate::forms_ui::refresh_draft(draft, (&before.0, &before.1), (crate::forms_ui::draft_text(f), &f.value));
                     }
                     let out = self.session.take_js_output(id);
                     if !out.is_empty() {
