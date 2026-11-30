@@ -768,9 +768,20 @@ fn jpeg_segment_scan_stops_at_sos_or_eoi() {
         // Neither marker needs a segment length to stop metadata scanning. The trailing
         // invalid APP2 would fail if entropy data or bytes after EOI were walked.
         bytes.extend_from_slice(&[0xFF, 0xFF, marker, 0xFF, 0xE2, 0, 1]);
-        let embedded = jpeg("boundary.jpg", &bytes, None).unwrap();
-        assert_eq!(embedded.icc, Some(profile.clone()));
-        assert_eq!(embedded.px, (3, 2));
+        let probe = probe_jpeg(&bytes).unwrap();
+        assert_eq!(probe.icc, Some(profile.clone()));
+        assert_eq!((probe.width, probe.height), (3, 2));
+        let embedded = jpeg("boundary.jpg", &bytes, None);
+        if marker == 0xD9 {
+            // What follows the end of the image is left behind, whatever it is.
+            let embedded = embedded.unwrap();
+            assert_eq!((embedded.icc, embedded.px), (Some(profile.clone()), (3, 2)));
+            assert!(embedded.data.ends_with(&[0xFF, 0xFF, 0xD9]));
+        } else {
+            // A scan header that runs past the end of the file has no picture after it, and
+            // nobody can say what its bytes are: they are not embedded.
+            assert!(embedded.is_err());
+        }
     }
 }
 
@@ -3290,7 +3301,7 @@ fn a_cmyk_jpeg_without_its_metadata_decodes_to_the_same_inks() {
         }
         // What is left is the file as it was before the metadata went in.
         assert!(has(&saved, &plain), "transform {transform}");
-        let embedded = crate::jpeg_metadata::without_metadata(&photo);
+        let embedded = crate::jpeg_metadata::without_metadata(&photo).unwrap();
         assert_eq!(embedded, plain);
         let (before, after) = (craft_image_codecs::decode(&photo).unwrap(), craft_image_codecs::decode(&embedded).unwrap());
         assert_eq!((after.layout(), after.as_u8()), (craft_image_codecs::ChannelLayout::Cmyk, before.as_u8()));
@@ -3298,21 +3309,74 @@ fn a_cmyk_jpeg_without_its_metadata_decodes_to_the_same_inks() {
 }
 
 #[test]
-fn a_jpeg_cut_off_anywhere_is_an_image_or_an_error() {
+fn a_jpeg_cut_off_anywhere_is_a_clean_image_or_an_error() {
     let photo = private_jpeg(&icc_profile(b"RGB "));
     for len in 0..photo.len() {
         let cut = &photo[..len];
-        let stripped = crate::jpeg_metadata::without_metadata(cut);
-        assert!(stripped.len() <= cut.len());
-        // Cut off inside its headers it is refused, as before; past them it is still an image.
+        if let Ok(stripped) = crate::jpeg_metadata::without_metadata(cut) {
+            assert!(stripped.len() <= cut.len());
+        }
+        // Cut off inside its headers it is refused, as before. Past them it is an image or an
+        // error, and the image is only what was read to its end: nothing private, and nothing
+        // that a second look would still leave out.
         let made = embed("cut.jpg", cut, 1);
-        assert_eq!(made.is_ok(), probe_jpeg(cut).is_ok(), "{len} bytes");
+        assert!(probe_jpeg(cut).is_ok() || made.is_err(), "{len} bytes");
+        if let Ok(images) = made {
+            let data = &images[0].data;
+            for private in PRIVATE {
+                assert!(!has(data, private), "{private:?} after {len} bytes");
+            }
+            assert!(matches!(crate::jpeg_metadata::without_metadata(data), Ok(std::borrow::Cow::Borrowed(_))), "{len} bytes");
+        }
     }
     // Lengths that lie: under two, and past the end of the file.
     for lie in [[0, 0], [0, 1], [0xFF, 0xFF]] {
         let mut lying = photo.clone();
         lying[22..24].copy_from_slice(&lie);
-        let _ = crate::jpeg_metadata::without_metadata(&lying);
+        assert!(crate::jpeg_metadata::without_metadata(&lying).is_err(), "{lie:?}");
         assert!(embed("lying.jpg", &lying, 1).is_err(), "{lie:?}");
     }
+}
+
+#[test]
+fn what_follows_a_broken_segment_does_not_reach_the_pdf() {
+    const DIARY: &[u8] = b"Dear diary, nobody reads this";
+    let profile = icc_profile(b"RGB ");
+    let whole = private_jpeg(&profile);
+    let whole = &whole[..whole.len() - b"Erika Mustermann's video".len()];
+    let source = craft_image_codecs::decode(whole).unwrap();
+    // After the picture's data, where its end should be: a segment of a kind that is kept, whose
+    // length runs past the end of the file or is under two. Nobody can say what the bytes after
+    // it are.
+    for broken in [[0xFF, 0xF0, 0x40, 0], [0xFF, 0xC8, 0xFF, 0xFF], [0xFF, 0xF0, 0, 1]] {
+        let photo = [&whole[..whole.len() - 2], &broken, DIARY, &[0xFF, 0xD9]].concat();
+        assert!(probe_jpeg(&photo).is_ok());
+        assert_eq!(crate::jpeg_metadata::without_metadata(&photo).err(), Some(crate::jpeg_metadata::Unreadable));
+        // The picture decodes, so it is embedded: its pixels alone, encoded again.
+        let doc = reopen(&from_images(&[("photo.jpg".into(), photo.clone())]).unwrap());
+        let saved = write_full(&doc, &SaveOptions::default()).unwrap();
+        assert!(!has(&saved, DIARY), "the bytes after {broken:?} are in the PDF");
+        for private in PRIVATE {
+            assert!(!has(&saved, private), "{private:?} is in the PDF");
+        }
+        // It is the same picture, at the size its resolution gives it and in its own colours.
+        let m = media(&pages(&doc)[0]);
+        assert!((m[2] - 30.0).abs() < 0.01 && (m[3] - 20.0).abs() < 0.01, "{m:?}");
+        let (n, _, data, _) = icc_of(&doc, &image_of(&doc, 0)).unwrap();
+        assert_eq!((n, data), (3, profile.clone()));
+        let embedded = &extract_images(&doc, &[0], 0).images[0];
+        let shown = craft_image_codecs::decode(&embedded.data).unwrap();
+        assert_eq!((shown.width(), shown.height()), (60, 20));
+        let off = shown.as_u8().unwrap().iter().zip(source.as_u8().unwrap()).map(|(a, b)| a.abs_diff(*b)).max();
+        assert!(off.is_some_and(|off| off <= 2), "{off:?}");
+    }
+    // A table with a length under two is one the decoder gives up on: the file is refused, and
+    // nothing of it is embedded. Before the picture's data the headers don't even read.
+    let photo = [&whole[..whole.len() - 2], &[0xFF, 0xDB, 0, 1], DIARY, &[0xFF, 0xD9]].concat();
+    assert!(probe_jpeg(&photo).is_ok());
+    let refused = from_images(&[("photo.jpg".into(), photo)]).err().map(|e| e.to_string());
+    assert_eq!(refused.as_deref(), Some("photo.jpg: the JPEG is damaged: its data can't be read to the end and the picture doesn't decode"));
+    let scan = whole.windows(2).position(|w| w == [0xFF, 0xDA]).unwrap();
+    let photo = [&whole[..scan], &[0xFF, 0xDB, 0, 1], DIARY, &whole[scan..]].concat();
+    assert!(from_images(&[("photo.jpg".into(), photo)]).is_err());
 }

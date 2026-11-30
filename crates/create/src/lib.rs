@@ -271,10 +271,30 @@ fn jpx(name: &str, bytes: &[u8]) -> Result<Embedded, CreateError> {
     Ok(Embedded { dict: d, data: bytes.to_vec(), filtered: true, smask: None, icc: None, px: (probe.width, probe.height), dpi: probe.dpi })
 }
 
-/// A JPEG embedded as it is. `dpi` is its resolution where the caller knows it, whatever the
-/// bytes' own headers say; without one the JFIF density counts.
+/// A JPEG embedded as it is, without its metadata. `dpi` is its resolution where the caller
+/// knows it, whatever the bytes' own headers say; without one the JFIF density counts.
+///
+/// A file whose segments can't be told apart to its end is not embedded as it is: what follows
+/// the break could be metadata or another file. Its pixels are, encoded again, if it decodes;
+/// if not, it is refused.
 fn jpeg(name: &str, bytes: &[u8], dpi: Option<(f64, f64)>) -> Result<Embedded, CreateError> {
     let probe = probe_jpeg(bytes).map_err(|e| CreateError::Image(name.into(), e.message()))?;
+    // The picture alone goes into the PDF: what the page needs from the file's metadata (size,
+    // resolution, colour) is read from the bytes as they came.
+    if let Ok(data) = jpeg_metadata::without_metadata(bytes) {
+        return Ok(jpeg_image(probe, data.into_owned(), dpi));
+    }
+    let damaged = || CreateError::Image(name.into(), "the JPEG is damaged: its data can't be read to the end and the picture doesn't decode".into());
+    let (pixels, own_dpi) = upright_image::pixels_only(bytes).ok_or_else(damaged)?;
+    let mut again = probe_jpeg(&pixels).map_err(|_| damaged())?;
+    // The encoder writes no profile; the file's own still describes these colours.
+    again.icc = again.icc.or(probe.icc);
+    let data = jpeg_metadata::without_metadata(&pixels).map_err(|_| damaged())?.into_owned();
+    Ok(jpeg_image(again, data, dpi.or(own_dpi)))
+}
+
+/// The image of JPEG `data`, which is what `probe` says.
+fn jpeg_image(probe: craft_image_codecs::jpeg_probe::JpegProbe, data: Vec<u8>, dpi: Option<(f64, f64)>) -> Embedded {
     let mut d = Dict::new();
     if probe.invert_cmyk {
         // Adobe writes CMYK JPEGs inverted.
@@ -283,10 +303,7 @@ fn jpeg(name: &str, bytes: &[u8], dpi: Option<(f64, f64)>) -> Result<Embedded, C
     d.set(b"ColorSpace".to_vec(), Object::name(probe.color_space));
     d.set(b"BitsPerComponent".to_vec(), Object::Int(8));
     d.set(b"Filter".to_vec(), Object::name("DCTDecode"));
-    // The picture alone goes into the PDF: what the page needs from the file's metadata (size,
-    // resolution, colour) was read above, from the bytes as they came.
-    let data = jpeg_metadata::without_metadata(bytes).into_owned();
-    Ok(Embedded { dict: d, data, filtered: true, smask: None, icc: probe.icc, px: (probe.width, probe.height), dpi: dpi.unwrap_or(probe.dpi) })
+    Embedded { dict: d, data, filtered: true, smask: None, icc: probe.icc, px: (probe.width, probe.height), dpi: dpi.unwrap_or(probe.dpi) }
 }
 
 fn png_image(name: &str, bytes: &[u8]) -> Result<Embedded, CreateError> {

@@ -65,6 +65,22 @@ fn turned(bytes: &[u8]) -> Option<(Vec<u8>, Option<Dpi>)> {
     if !matches!(orientation, 2..=8) {
         return None;
     }
+    encoded_again(bytes, orientation)
+}
+
+/// The pixels of JPEG `bytes` alone, decoded and encoded again, with the resolution they have
+/// where the file names one; `None` when it does not decode. For a file whose bytes can't be
+/// embedded as they are, because nobody can tell which of them are the picture
+/// ([`crate::jpeg_metadata::Unreadable`]).
+pub(crate) fn pixels_only(bytes: &[u8]) -> Option<(Vec<u8>, Option<Dpi>)> {
+    if !bytes.starts_with(&[0xFF, 0xD8]) || !decodable_metadata(bytes) {
+        return None;
+    }
+    encoded_again(bytes, jpeg_exif_orientation(bytes))
+}
+
+/// JPEG `bytes` decoded, turned as `orientation` says and encoded again, and their resolution.
+fn encoded_again(bytes: &[u8], orientation: u16) -> Option<(Vec<u8>, Option<Dpi>)> {
     #[cfg(test)]
     DECODES.with(|c| c.set(c.get().saturating_add(1)));
     let opts = craft_image_codecs::DecodeOptions {
