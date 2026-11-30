@@ -164,33 +164,79 @@ pub fn rename_target(current: &Path, typed: &str) -> Result<Option<PathBuf>, Ren
     if target == current {
         return Ok(None);
     }
-    // A name that only changes letter case is the same file on Windows and macOS: let it through.
-    // A link that has the new name is another file, wherever it points (also nowhere).
-    if (target.exists() || target.symlink_metadata().is_ok()) && !same_file(current, &target) {
+    // A name that only changes letter case is the same entry on Windows and macOS: let it through.
+    // A link that has the new name is another entry, wherever it points (also nowhere, and also
+    // a hard link to the document itself).
+    if (target.exists() || target.symlink_metadata().is_ok()) && !same_entry(current, &target) {
         return Err(RenameError::Exists(name));
     }
     Ok(Some(target))
 }
 
-/// Whether `a` and `b` are one file: a rename that only changes letter case on a case-insensitive
-/// file system.
+/// Whether `a` and `b` are one directory entry under two spellings: a rename that only changes
+/// letter case on a case-insensitive file system.
 ///
 /// The two names are compared themselves, never what a link among them points to: a link to the
 /// document under the new name is another directory entry, and "renaming" onto it would replace
 /// it (and renaming a link onto the file it points to would replace the file with the link).
-fn same_file(a: &Path, b: &Path) -> bool {
+///
+/// Guard: one file is not yet one entry. A hard link to the document is the same file (device
+/// and inode) under a second entry, and renaming one entry of a file onto another of the same
+/// file is, by POSIX, a success that changes nothing: the document would be reported under a
+/// name it never got, with the old one still there. So a file with more names than one is the
+/// same entry only when its folder shows that it is ([`links_are_one_entry`]); otherwise the
+/// name is taken, like any other.
+fn same_entry(a: &Path, b: &Path) -> bool {
     let (Ok(meta_a), Ok(meta_b)) = (a.symlink_metadata(), b.symlink_metadata()) else { return false };
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        (meta_a.dev(), meta_a.ino()) == (meta_b.dev(), meta_b.ino())
+        let file = (meta_a.dev(), meta_a.ino());
+        if file != (meta_b.dev(), meta_b.ino()) {
+            return false;
+        }
+        // The file has one name in all, and both spellings found it.
+        meta_a.nlink() <= 1 || links_are_one_entry(a, b, file)
     }
+    // Windows resolves each name to the path of the entry it opened, in the case the folder
+    // stores: two spellings of one entry give one path, two hard links give two.
     #[cfg(not(unix))]
     {
         !meta_a.file_type().is_symlink()
             && !meta_b.file_type().is_symlink()
             && matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
     }
+}
+
+/// Whether `a` and `b`, two names in one folder that both lead to `file` (device and inode), a
+/// file with hard links, are one entry of that folder. They are when the folder has a single
+/// entry for the file. When it has several (hard links to the document next to it), they are
+/// when the names differ in letter case only and the folder does not list both as written: a
+/// folder that tells case apart lists both of two entries it found by their exact names, and
+/// one that folds case can't hold two entries that differ in case alone.
+#[cfg(unix)]
+fn links_are_one_entry(a: &Path, b: &Path, file: (u64, u64)) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let (Some(folder), Some(name_a), Some(name_b)) = (a.parent(), a.file_name(), b.file_name()) else { return false };
+    if b.parent() != Some(folder) {
+        return false;
+    }
+    let folder = if folder.as_os_str().is_empty() { Path::new(".") } else { folder };
+    let Ok(entries) = std::fs::read_dir(folder) else { return false };
+    let (mut links, mut lists_a, mut lists_b) = (0usize, false, false);
+    for entry in entries {
+        let Ok(entry) = entry else { return false };
+        // The entry itself (a link is not followed); one that went meanwhile is not counted.
+        let Ok(meta) = entry.metadata() else { continue };
+        if (meta.dev(), meta.ino()) != file {
+            continue;
+        }
+        links = links.saturating_add(1);
+        lists_a |= entry.file_name() == name_a;
+        lists_b |= entry.file_name() == name_b;
+    }
+    let folded = |name: &std::ffi::OsStr| name.to_string_lossy().to_lowercase();
+    links == 1 || (!(lists_a && lists_b) && folded(name_a) == folded(name_b))
 }
 
 /// Move `old` to `new`, never replacing a file that already has that name (`AlreadyExists`).
@@ -202,10 +248,10 @@ fn same_file(a: &Path, b: &Path) -> bool {
 /// link can't be made) the system's own no-replace rename is used ([`rename_exclusive`]), and where
 /// there is none the new name is claimed first and the file renamed onto that claim
 /// ([`rename_over_placeholder`]). The move is never made by checking and then renaming, which
-/// would replace a file created in between. The same file under another letter case is plainly
+/// would replace a file created in between. The same entry under another letter case is plainly
 /// renamed (nothing to replace).
 fn move_no_replace(old: &Path, new: &Path) -> std::io::Result<()> {
-    if same_file(old, new) {
+    if same_entry(old, new) {
         return std::fs::rename(old, new);
     }
     match std::fs::hard_link(old, new) {
@@ -350,8 +396,12 @@ mod rooted {
                 // The same file under another letter case (case-insensitive folders) is renamed.
                 let at = |n: &std::ffi::OsStr| statat(&dir, n, AtFlags::SYMLINK_NOFOLLOW);
                 match (at(from), at(to)) {
+                    // One name in all (`st_nlink`): a hard link to the file under the other
+                    // case, in a folder that tells case apart, is a second entry, and renaming
+                    // onto it would succeed without renaming anything.
                     (Ok(a), Ok(b))
                         if (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino)
+                            && a.st_nlink <= 1
                             && from.to_string_lossy().to_lowercase() == to.to_string_lossy().to_lowercase() =>
                     {
                         renameat(&dir, from, &dir, to).map_err(kept)
@@ -589,6 +639,38 @@ mod tests {
         let dangling = dir.join("gone.pdf");
         std::os::unix::fs::symlink(dir.join("missing.pdf"), &dangling).unwrap();
         assert_eq!(rename_target(&file, "gone"), Err(RenameError::Exists("gone.pdf".into())));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A hard link to the document is the same file under a second name: that name is taken.
+    /// Renaming one name of a file onto another of the same file succeeds and changes nothing, so
+    /// the document would be reported under a name it never got.
+    #[cfg(unix)]
+    #[test]
+    fn a_hard_link_to_the_document_is_not_a_free_name() {
+        let dir = std::env::temp_dir().join(format!("pdfcraft-rename-hardlink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (file, link) = (dir.join("first.pdf"), dir.join("alias.pdf"));
+        let mut session = Session::new();
+        let bytes = session.create_blank(200.0, 300.0, 1).unwrap();
+        std::fs::write(&file, bytes.as_ref()).unwrap();
+        std::fs::hard_link(&file, &link).unwrap();
+        let id = session.open(file.to_string_lossy().into_owned(), Some(file.to_string_lossy().into_owned()), bytes.clone(), None).unwrap();
+
+        assert_eq!(rename_target(&file, "alias"), Err(RenameError::Exists("alias.pdf".into())));
+        assert_eq!(session.rename_file(id, "alias"), Err(RenameError::Exists("alias.pdf".into())));
+        assert_eq!(session.get(id).unwrap().path.as_deref(), file.to_str(), "the document is where it was");
+        // And when the link appears after that check, the move refuses it.
+        assert_eq!(move_no_replace(&file, &link).unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(names_in(&dir), ["alias.pdf", "first.pdf"], "both names are still there");
+
+        // With the link next to it, the document still takes another letter case of its own
+        // name (one entry where the folder folds case, a free name where it doesn't).
+        let cased = session.rename_file(id, "First").unwrap();
+        assert_eq!(names_in(&dir), ["First.pdf", "alias.pdf"]);
+        assert_eq!(session.get(id).unwrap().path.as_deref(), Some(cased.as_str()));
+        assert_eq!(&std::fs::read(&link).unwrap(), &*bytes, "the link is untouched");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
