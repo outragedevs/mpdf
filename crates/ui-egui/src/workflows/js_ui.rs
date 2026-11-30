@@ -329,6 +329,11 @@ impl PdfCraftApp {
                 ctx.request_repaint();
                 break;
             }
+            // What the page's actions asked for is done by now (a zoom, a field highlight): the
+            // timers read the pane as it is, not as it was when the frame began.
+            if timers {
+                self.script_view(id, pane);
+            }
             // The field being edited as it was, so a script changing it shows in its editor while
             // a draft the user already typed into is kept (as `run_field_triggers` does).
             let before: Option<(String, Vec<String>)> = self.views[i].forms.focus.as_ref().and_then(|e| {
@@ -690,6 +695,58 @@ mod tests {
         console.clear();
         console.say_all(["a".to_string(), "b".to_string()]);
         assert_eq!((console.log.as_slice(), console.truncated), (["a".to_string(), "b".to_string()].as_slice(), false));
+    }
+
+    /// Two pages and a field `log`. The first page's open action starts an interval that writes
+    /// the zoom it reads into `log`; the second's zooms, and goes nowhere.
+    fn zooming_page() -> Vec<u8> {
+        let objs = [
+            "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R] /DA (/Helv 0 Tf 0 g) /DR << /Font << /Helv 5 0 R >> >> >> >>",
+            "<< /Type /Pages /Kids [3 0 R 6 0 R] /Count 2 /MediaBox [0 0 200 300] >>",
+            "<< /Type /Page /Parent 2 0 R /Annots [4 0 R] /AA << /O << /S /JavaScript /JS (app.setInterval\\(\"getField\\('log'\\).value = String\\(this.zoom\\);\", 10\\);) >> >> >>",
+            "<< /Type /Annot /Subtype /Widget /FT /Tx /T (log) /V () /Rect [20 250 180 270] /P 3 0 R /F 4 >>",
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>",
+            "<< /Type /Page /Parent 2 0 R /AA << /O << /S /JavaScript /JS (this.zoom = 250;) >> >> >>",
+        ];
+        let mut pdf = b"%PDF-1.7\n".to_vec();
+        let mut offsets = Vec::new();
+        for (i, o) in objs.iter().enumerate() {
+            offsets.push(pdf.len());
+            pdf.extend_from_slice(format!("{} 0 obj\n{o}\nendobj\n", i + 1).as_bytes());
+        }
+        let xref = pdf.len();
+        pdf.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes());
+        for o in offsets {
+            pdf.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+        }
+        pdf.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objs.len() + 1).as_bytes());
+        pdf
+    }
+
+    /// A timer that falls due in the frame a page action changed the zoom reads the new zoom:
+    /// the pane's state is told to the script engine again between the page's actions and the
+    /// timers. The timer read the zoom from before the page action, which the view no longer had.
+    #[test]
+    fn a_timer_due_in_the_frame_of_a_page_action_reads_the_zoom_it_set() {
+        let mut app = PdfCraftApp::new();
+        app.session.set_automatic_scripts(true);
+        app.open_bytes("zooming.pdf", None, zooming_page()).unwrap();
+        let id = app.active_ids().unwrap().1;
+        assert!((app.views[0].zoom - 2.5).abs() > 0.01);
+        let log = |app: &PdfCraftApp| app.session.get(id).unwrap().form.iter().find(|f| f.name == "log").unwrap().value.join("");
+        let ctx = egui::Context::default();
+        // The first page is shown: its open action starts the interval.
+        app.script_tick(&ctx);
+        assert!(app.session.next_timer(id).is_some(), "the interval is set");
+        assert_eq!(log(&app), "");
+        // A second later the reader is on the second page. One frame: its open action zooms,
+        // then the interval, long due, runs.
+        let mut frame = ctx.run_ui(egui::RawInput { time: Some(1.0), ..Default::default() }, |_| {});
+        frame.textures_delta.clear();
+        app.views[0].current = 1;
+        app.script_tick(&ctx);
+        assert_eq!(app.views[0].zoom, 2.5, "the page action zoomed the view");
+        assert_eq!(log(&app), "250", "and the timer reads that zoom");
     }
 
     #[test]
