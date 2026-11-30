@@ -917,6 +917,40 @@ fn a_flick_back_onto_the_page_before_selects_to_the_release() {
     assert_eq!(h.state().views[0].selected_text().as_deref(), Some("ends with this line\nPage 2 ends"));
 }
 
+/// A drag across two pages let go on a frame that also moved the pointer on the later page: the
+/// marks cover the text up to where it was let go. The earlier page is drawn first, and marking
+/// from it before the later page had extended the selection left the end unmarked: for Redact,
+/// text the reader meant to remove.
+#[test]
+fn marks_across_pages_reach_the_release_on_the_later_page() {
+    for command in ["redact.mark", "comment.strikeout"] {
+        let mut h = three_pages();
+        assert!(h.state_mut().execute(command));
+        h.run_steps(2);
+        // From "ends" on page 1 to the "P" of page 2, then on to "this" (glyph 17) on the release.
+        let (from, over, to) = (glyph_on(&h, 0, 7), glyph_on(&h, 1, 0), glyph_on(&h, 1, 17));
+        let end = h.state().views[0].glyph_screen_rect(1, 17).unwrap();
+        let page = h.state().views[0].page_screen_rect(1).unwrap();
+        h.event(Event::PointerButton { pos: from, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+        h.run_steps(1);
+        h.hover_at(over);
+        h.run_steps(1);
+        // One frame gets both the move and the release (the harness's own queue would give each
+        // event a frame of its own).
+        h.input_mut().events.push(Event::PointerMoved(to));
+        h.input_mut().events.push(Event::PointerButton { pos: to, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+        h.run_steps(4);
+        let app = h.state();
+        let doc = app.session.get(app.views[0].id).unwrap();
+        let mark = doc.info.annotations.iter().find(|a| a.page == 1).unwrap_or_else(|| panic!("{command}: a mark on page 2"));
+        // Both in fractions of the page width, so the test needs no screen transform.
+        let width = doc.info.pages[1].width;
+        let (mark_right, glyph_right) = (mark.rect[2] / width, (end.right() - page.left()) / page.width());
+        assert!(mark_right >= glyph_right - 0.005, "{command}: the mark ends at {mark_right}, the released glyph at {glyph_right}");
+        assert!(doc.info.annotations.iter().any(|a| a.page == 0), "{command}: and a mark on page 1");
+    }
+}
+
 /// The markup and Redact tools mark a drag across pages on every page it covers, in one step,
 /// and so does picking a markup tool with such a selection already made.
 #[test]

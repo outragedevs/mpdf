@@ -934,6 +934,28 @@ fn finish_text_pointer_gesture(ui: &egui::Ui, view: &mut DocView, text: &PageTex
     }
 }
 
+/// What a finished text selection makes with a markup tool or Redact, once for the frame, after
+/// every page drawn has seen the frame's pointer. A selection across pages is extended on its
+/// release frame by the page the pointer is over, which may be drawn after another page the
+/// selection covers: marking from that earlier page first would leave the end of the selection
+/// unmarked, and an unmarked end of a redaction is text left in the document.
+pub(super) fn finish_text_selection(view: &mut DocView, frame: &PageFrame<'_>) {
+    // A cancelled press ends no selection: no markup or redaction is made from it, nor from a
+    // page full screen doesn't show yet.
+    if view.press_cancelled || veiled(view) {
+        return;
+    }
+    let PageEnv { allowed, can_modify, comments_hidden, info, keys, prefs, redact_mark, tool, .. } = frame.env;
+    for slot in &frame.text_ends {
+        let pcx =
+            comments::PageCx { page: slot.i, xf: &slot.xf, ptr: frame.ptr, info, tool, prefs, allowed, hidden: comments_hidden, redact_mark, keys };
+        comments::page_after_text(frame.resp, &pcx, view);
+        if tool == QuickTool::Redact && can_modify {
+            crate::redact_ui::after_text(frame.resp, slot.i, info, view);
+        }
+    }
+}
+
 /// Full screen is turning to the current page, or waiting for it to render: the page under the
 /// pointer isn't the one on screen, so its links, fields, text and comments take no input.
 /// Turning the page (a click, a key) is handled apart and still works.
@@ -953,7 +975,6 @@ pub(super) fn page_overlays(ui: &mut egui::Ui, view: &mut DocView, frame: &mut P
         added,
         allowed,
         calc_order,
-        can_modify,
         comments_hidden,
         doc,
         doc_links,
@@ -992,14 +1013,9 @@ pub(super) fn page_overlays(ui: &mut egui::Ui, view: &mut DocView, frame: &mut P
     }
     crate::image_pick::drop_stale(doc, view);
     crate::image_pick::paint(painter, &xf, i, info, view);
-    // A cancelled press ends no selection: no markup or redaction is made from it, nor from a
-    // page full screen doesn't show yet.
-    if !view.press_cancelled && !veiled(view) {
-        comments::page_after_text(resp, &pcx, view);
-        if tool == QuickTool::Redact && can_modify {
-            crate::redact_ui::after_text(resp, i, info, view);
-        }
-    }
+    // What a finished text selection makes (markup, a redaction mark) waits for every page:
+    // `finish_text_selection`.
+    frame.text_ends.push(*slot);
     if input.area_tool {
         crate::redact_ui::paint(painter, i, view, pointer);
     }

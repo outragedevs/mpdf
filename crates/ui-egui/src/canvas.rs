@@ -1507,6 +1507,9 @@ struct PageFrame<'a> {
     field_hover: Option<crate::forms_ui::WidgetRef>,
     /// A page took this frame's right-click.
     right_clicked: bool,
+    /// The pages whose text and overlays ran this frame: what a finished text selection makes is
+    /// made from them after the last one (`page_input::finish_text_selection`).
+    text_ends: Vec<PageSlot>,
 }
 
 impl PageFrame<'_> {
@@ -1997,10 +2000,12 @@ fn draw_pages(
         calc_hover: None,
         field_hover: None,
         right_clicked: false,
+        text_ends: Vec::new(),
     };
     for &i in visible_pages {
         draw_page(ui, view, &mut frame, i);
     }
+    page_input::finish_text_selection(view, &frame);
     let PageFrame {
         wanted,
         visible_now,
