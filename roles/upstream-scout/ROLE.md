@@ -21,23 +21,38 @@ The start reads files from the checkout it runs in, so the project lead starts t
 checkout of `main`. A start from another branch would hand over that branch's why-notes.
 
 Everything else is read from git at run time, from the commits being compared, never from memory
-and never from the checkout. First resolve both sides to commit ids, once
-(`git rev-parse main`, `git rev-parse upstream/main`), and use those two ids, not the branch
-names, in every later command; a branch may move while the run lasts.
+and never from the checkout.
 
-- the fork point (`git merge-base <ours> <theirs>`), upstream's commits since it
-  (`git log <ours>..<theirs>`), and the fork's own commits (`git log <theirs>..<ours>`);
+Before the start the project lead fetches `upstream`, and its tags into a namespace of their own,
+so that a tag made in this fork is never taken for an upstream release:
+`git fetch upstream 'refs/tags/*:refs/upstream-tags/*'`.
+
+At the start, resolve everything to commit ids once, and use only those ids afterwards; a branch
+or a tag may move while the run lasts:
+
+- `<ours>` = `git rev-parse main`, `<theirs>` = `git rev-parse upstream/main`;
+- the upstream releases with their commits:
+  `git for-each-ref --format='%(refname:short) %(objectname) %(*objectname)' refs/upstream-tags`
+  (for an annotated tag the last id is the commit). A stable release is a tag of the form
+  `vX.Y.Z` with nothing after it; a nightly or a release candidate is not a release to carry over;
+- `<base>` = the newest stable release whose commit is an ancestor of `<ours>`
+  (`git merge-base --is-ancestor <release> <ours>`): the release this fork stands on.
+
+Then:
+
+- the fork's own changes are `git log <base>..<ours>`. Not `<theirs>..<ours>`: a stable release
+  can sit on a release branch outside upstream's main line, and that range would count the
+  release's own commits as ours;
+- what a release contains is the range between two consecutive stable releases
+  (`git log <previous>..<next>`), starting at `<base>`. This fork carries releases over one by
+  one, so the report is ordered by release;
+- what upstream has not released yet is `git log <newest stable release>..<theirs>`. List it
+  separately and do not recommend it as a release;
 - what this fork changed on purpose: `git show <ours>:README.md`;
-- the translations revision this fork builds with: `git show <ours>:craft-i18n.rev`;
-- upstream's releases: the local tags (`git tag --list 'v*'`). A stable release is a tag of the
-  form `vX.Y.Z` with nothing after it; anything else (a nightly, a release candidate) is not a
-  release to carry over. A stable tag can sit on a release branch outside `<theirs>`: for each
-  stable release newer than the fork point, find where it left the main line
-  (`git merge-base <tag> <theirs>`) and review what the tag has beyond that point
-  (`git log <base>..<tag>`), because this fork carries releases over, not the main line.
+- the translations revision this fork builds with: `git show <ours>:craft-i18n.rev`.
 
-The project lead fetches `upstream` with its tags before the start. The report names both commit
-ids and the newest stable release tag the run saw.
+The report names `<ours>`, `<theirs>`, `<base>` and the newest stable release, each with its
+commit id.
 
 ## Tools
 
@@ -69,8 +84,9 @@ ids and the newest stable release tag the run saw.
 
 A report to the project lead, on standard output, in English:
 
-1. **What the run saw**: the fork point, upstream's head commit and newest release tag, and the
-   number of commits on each side.
+1. **What the run saw**: the release this fork stands on, both head commits, the newest stable
+   release, and the number of commits in the fork's own changes, in each release since, and
+   unreleased.
 2. **Recommended route**: carry over release by release (name the releases) or selected changes
    only, with the reason.
 3. **Worth carrying over**, grouped by theme and ordered by value to this fork: for each group the
