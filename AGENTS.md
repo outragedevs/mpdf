@@ -20,6 +20,9 @@ disagree, this section wins.
 - **CI.** The only workflow is `.github/workflows/build-windows.yml`. The rules below about
   shared `craft-common-actions` workflows, upstream issues and pull-request etiquette describe
   the original project, not this one.
+- **Licences.** `IJG` is allowed in this fork by the owner's decision of 2026-11-30, in addition
+  to the allowlist below: it covers JPEG code that derives from the Independent JPEG Group's
+  library. No other identifier is added this way without the owner's decision.
 
 <!-- craft-house-rules:start core source=1315c63e17905daf7dbc6dc6f8c49384e415162b sha256=540e6cea75d12d0710c3dca89658328e81e508ecef102446ca5bb95b7c0b92bb -->
 ## House rules

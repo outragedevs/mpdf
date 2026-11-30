@@ -176,8 +176,19 @@ fn rejoin_split_paths(args: Vec<String>, exists: impl Fn(&str) -> bool) -> Vec<S
 fn main() -> eframe::Result {
     // For the diagnostics log's time to the first pass.
     let process_started = std::time::Instant::now();
+    // Before anything uses aws-lc: an `OPENSSL_ia32cap` naming a CPU feature this processor lacks
+    // would stop it, so the program runs again without it (#2916, `crypto_env`).
+    if let Some(code) = pdfcraft_platform::crypto_env::run_without_cpu_override() {
+        std::process::exit(code);
+    }
+    // aws-lc detects the CPU's features here, where it used to before `main` (`init_crypto`).
+    pdfcraft_engine::sign::init_crypto();
     // First, so the panic hook and every start-up warning are recorded (`logging`).
     let logger = logging::install(diagnostics::enabled(std::env::var("PDFCRAFT_DIAGNOSTICS").ok().as_deref(), diagnostics::by_default()));
+    if let Some(value) = pdfcraft_platform::crypto_env::dropped() {
+        let name = pdfcraft_platform::crypto_env::IA32CAP;
+        log::warn!("{name} was set to {value}; mPDF started again without it (aws-lc stops on a CPU feature the processor lacks)");
+    }
     // This build's name and starting language, before anything is shown.
     pdfcraft_ui_egui::i18n::set_brand(pdfcraft_ui_egui::i18n::Brand { name: "mPDF", language: Some("de") });
     // Last-resort guard (AGENTS.md §4): commands, edits, opens and saves catch panics and report
@@ -753,7 +764,7 @@ fn notify_software_renderer(app: &mut PdfCraftApp, device_type: eframe::wgpu::De
 /// opens, so nothing is lost.
 fn open_control_channel(file: &str, endpoint: std::io::Result<pdfcraft_ui_egui::control::Endpoint>) -> Result<(), String> {
     match endpoint.and_then(|ep| write_control_file(file, ep.port, &ep.token).map(|()| ep.port)) {
-        // Never the token (AGENTS.md §3): it stays in the owner-only file.
+        // Never the token (app-agents.md rule 14): it stays in the owner-only file.
         Ok(port) => {
             log::info!("UI control channel on 127.0.0.1:{port} (connection details in {file})");
             Ok(())
