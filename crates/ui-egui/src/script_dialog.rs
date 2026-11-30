@@ -86,8 +86,8 @@ impl PdfCraftApp {
             return;
         }
         let Some(view) = self.views.iter().find(|v| v.id == id) else { return };
-        let (zoom, page, highlight) = (view.zoom, view.current, view.highlight_fields);
-        self.session.set_javascript_view(id, zoom as f64 * 100.0, highlight, page);
+        let (zoom, page) = (view.zoom, view.current);
+        self.script_view(id);
         match start(&mut self.session) {
             Ok(run) => {
                 self.script_pending =

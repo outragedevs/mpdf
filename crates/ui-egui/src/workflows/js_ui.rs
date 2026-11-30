@@ -265,11 +265,30 @@ impl PdfCraftApp {
         true
     }
 
+    /// Tell the session how document `id` is being looked at, for what its scripts read of the
+    /// viewer (`this.zoom`, `this.pageNum`, `app.runtimeHighlight`): its view's zoom, page and
+    /// field highlight. The one place that state is gathered. Every entry to a document's
+    /// scripts calls it first (a click, a link, the console, focus and pointer triggers, the
+    /// actions around saving and printing, page actions and timers), and [`Self::script_tick`]
+    /// calls it each frame for the document in front, so the scripts a form edit sets off read
+    /// it too. A new entry point calls this; it never passes the fields itself, where one is
+    /// easily left out (page actions once read the zoom of the last click).
+    pub(crate) fn script_view(&mut self, id: DocId) {
+        let Some(view) = self.views.iter().find(|v| v.id == id) else { return };
+        let (zoom, page, highlight) = (view.zoom, view.current, view.highlight_fields);
+        self.session.set_javascript_view(id, f64::from(zoom) * 100.0, highlight, page);
+    }
+
     /// Each frame: the live scripts of the document being read (#169). Its page's open actions
     /// run when the page changes (after the close actions of the page it was at), and its timers
     /// when they fall due, such as an animation's frames (LaTeX `animate`). Only the active tab
     /// runs: an animation in another tab waits until its tab shows again.
     pub(crate) fn script_tick(&mut self, ctx: &egui::Context) {
+        // How the document in front is looked at now, for the page actions and timers below and
+        // for any script an edit runs before the next frame.
+        if let Some((_, id)) = self.active_ids() {
+            self.script_view(id);
+        }
         // Nothing acts on the document under a dialog or prompt (`modal_open`): page actions and
         // timers wait, and an interval that fell behind runs once when it closes.
         if self.modal_open() {
@@ -335,6 +354,7 @@ impl PdfCraftApp {
     /// printed. A failing script is reported and the save or print still goes ahead.
     pub(crate) fn run_document_actions(&mut self, id: DocId, event: pdfcraft_engine::js::DocumentScriptEvent) {
         let before = self.session.get(id).map(|d| d.edit_generation());
+        self.script_view(id);
         let out = self.session.run_document_actions(id, event);
         if self.session.get(id).map(|d| d.edit_generation()) != before
             && let Some(i) = self.views.iter().position(|v| v.id == id)
@@ -362,6 +382,7 @@ impl PdfCraftApp {
             self.start_ui_script(id, script, Some(field), identity);
             return;
         }
+        self.script_view(id);
         match self.session.run_javascript_target(id, script, Some(field), identity) {
             Ok(o) => {
                 if let Some(i) = self.views.iter().position(|v| v.id == id)
@@ -418,10 +439,7 @@ impl PdfCraftApp {
         // Script getters read the clicked view's zoom, page and field highlight, as on the
         // desktop, where starting the script sets them.
         #[cfg(target_arch = "wasm32")]
-        if let Some(view) = self.views.iter().find(|v| v.id == id) {
-            let (zoom, current, highlight) = (view.zoom, view.current, view.highlight_fields);
-            self.session.set_javascript_view(id, zoom as f64 * 100.0, highlight, current);
-        }
+        self.script_view(id);
         #[cfg(target_arch = "wasm32")]
         match self.session.run_link_javascript(id, page, index, &[]) {
             Ok(o) => {
@@ -470,6 +488,7 @@ impl PdfCraftApp {
             return;
         }
         self.js_console.say(format!("> {}", script.trim()));
+        self.script_view(id);
         match self.session.run_javascript(id, &script, None) {
             Ok(o) => {
                 if let Some(info) = self.session.get(id).map(|d| d.info.clone()) {

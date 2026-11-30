@@ -2031,6 +2031,44 @@ fn timers_wait_for_the_page_a_page_action_goes_to() {
     assert_eq!(count(&mut h), before, "which didn't run in between");
 }
 
+/// Two pages: the second's open action notes the zoom and field highlight it reads, and sets a
+/// time-out that notes them again.
+const PAGE_READS_VIEW: &[u8] = b"%PDF-1.7
+1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj
+2 0 obj << /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 /MediaBox [0 0 300 400] >> endobj
+3 0 obj << /Type /Page /Parent 2 0 R >> endobj
+4 0 obj << /Type /Page /Parent 2 0 R /AA << /O << /S /JavaScript /JS (var seen = this.zoom + ' ' + app.runtimeHighlight; var later = ''; app.setTimeOut\\('later = this.zoom + \" \" + app.runtimeHighlight', 10\\);) >> >> >> endobj
+trailer << /Root 1 0 R >>
+%%EOF";
+
+/// Page actions and timers read the viewer as it is when they run (its zoom, its field
+/// highlight), not as it was at the last click: no button or link has been pressed here.
+#[test]
+fn page_actions_and_timers_read_the_viewers_zoom_and_highlight_as_they_are() {
+    let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_eframe(|_cc| {
+        let mut app = PdfCraftApp::new();
+        app.set_option("language", "en").unwrap();
+        // The page's own scripts run only with this on (off by default in this fork).
+        app.session.set_automatic_scripts(true);
+        app.open_bytes("reads.pdf", None, PAGE_READS_VIEW.to_vec()).expect("opens");
+        app
+    });
+    h.run_steps(2);
+    let id = h.state().views[0].id;
+    h.state_mut().views[0].set_zoom(2.0);
+    h.state_mut().views[0].highlight_fields = true;
+    h.state_mut().views[0].go_to_page(1);
+    h.run_steps(3);
+    assert_eq!(h.state().views[0].zoom, 2.0);
+    let read = |h: &mut Harness<'static, PdfCraftApp>, name: &str| h.state_mut().session.run_javascript(id, name, None).expect("runs").result;
+    assert_eq!(read(&mut h, "seen"), Some("200 true".into()), "the page action reads the view it runs in");
+    h.state_mut().views[0].set_zoom(3.0);
+    h.state_mut().views[0].highlight_fields = false;
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    h.run_steps(3);
+    assert_eq!(read(&mut h, "later"), Some("300 false".into()), "and so does the timer it set");
+}
+
 /// A text field, with a default appearance for its editor.
 const FIELD_TIMER: &[u8] = b"%PDF-1.7
 1 0 obj << /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R] /DA (/Helv 10 Tf 0 g) /DR << /Font << /Helv 5 0 R >> >> >> >> endobj
