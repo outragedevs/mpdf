@@ -9,6 +9,16 @@ use craft_image_codecs::jpeg_probe::{JpegVisit, jfif_dpi, walk_jpeg_segments};
 /// Horizontal and vertical pixels per inch.
 type Dpi = (f64, f64);
 
+/// What a JPEG encoded again no longer says of its picture, read from the file it came from: the
+/// resolution, which a four-component JPEG has no JFIF header to hold, and the ICC profile, which
+/// the encoder does not write. Both ways to the encoder ([`upright`] and [`pixels_only`]) answer
+/// with it, so a caller embedding the new bytes describes the same colours at the same size.
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct Carried {
+    pub(crate) dpi: Option<Dpi>,
+    pub(crate) icc: Option<Vec<u8>>,
+}
+
 /// Quality of a re-encoded JPEG (the camera's own is rarely higher).
 const QUALITY: u8 = 92;
 /// Larger photos are embedded as they are: turning them would take hundreds of MB.
@@ -48,16 +58,16 @@ pub fn jpeg_exif_orientation(bytes: &[u8]) -> u16 {
 
 /// A JPEG whose EXIF Orientation is not "as stored" has its pixels turned (and re-encoded);
 /// everything else, and any JPEG this can't read, is returned unchanged. With turned pixels comes
-/// the resolution they have, where the photo names one: the re-encoded bytes cannot be asked for
-/// it, as a four-component JPEG has no JFIF header to hold a density.
-pub(crate) fn upright(bytes: &[u8]) -> (Cow<'_, [u8]>, Option<Dpi>) {
+/// what the re-encoded bytes cannot be asked for ([`Carried`]): the resolution they have, where
+/// the photo names one, and the photo's ICC profile.
+pub(crate) fn upright(bytes: &[u8]) -> (Cow<'_, [u8]>, Carried) {
     match turned(bytes) {
-        Some((out, dpi)) => (Cow::Owned(out), dpi),
-        None => (Cow::Borrowed(bytes), None),
+        Some((out, carried)) => (Cow::Owned(out), carried),
+        None => (Cow::Borrowed(bytes), Carried::default()),
     }
 }
 
-fn turned(bytes: &[u8]) -> Option<(Vec<u8>, Option<Dpi>)> {
+fn turned(bytes: &[u8]) -> Option<(Vec<u8>, Carried)> {
     if !bytes.starts_with(&[0xFF, 0xD8]) || !decodable_metadata(bytes) {
         return None;
     }
@@ -69,18 +79,19 @@ fn turned(bytes: &[u8]) -> Option<(Vec<u8>, Option<Dpi>)> {
 }
 
 /// The pixels of JPEG `bytes` alone, decoded and encoded again, with the resolution they have
-/// where the file names one; `None` when it does not decode. For a file whose bytes can't be
+/// where the file names one and the file's ICC profile; `None` when it does not decode. For a file whose bytes can't be
 /// embedded as they are, because nobody can tell which of them are the picture
 /// ([`crate::jpeg_metadata::Unreadable`]).
-pub(crate) fn pixels_only(bytes: &[u8]) -> Option<(Vec<u8>, Option<Dpi>)> {
+pub(crate) fn pixels_only(bytes: &[u8]) -> Option<(Vec<u8>, Carried)> {
     if !bytes.starts_with(&[0xFF, 0xD8]) || !decodable_metadata(bytes) {
         return None;
     }
     encoded_again(bytes, jpeg_exif_orientation(bytes))
 }
 
-/// JPEG `bytes` decoded, turned as `orientation` says and encoded again, and their resolution.
-fn encoded_again(bytes: &[u8], orientation: u16) -> Option<(Vec<u8>, Option<Dpi>)> {
+/// JPEG `bytes` decoded, turned as `orientation` says and encoded again, with their resolution
+/// and the ICC profile `bytes` carry.
+fn encoded_again(bytes: &[u8], orientation: u16) -> Option<(Vec<u8>, Carried)> {
     #[cfg(test)]
     DECODES.with(|c| c.set(c.get().saturating_add(1)));
     let opts = craft_image_codecs::DecodeOptions {
@@ -95,15 +106,18 @@ fn encoded_again(bytes: &[u8], orientation: u16) -> Option<(Vec<u8>, Option<Dpi>
         img.meta.dpi = Some((dx, dy));
     }
     let dpi = img.meta.dpi.filter(|(x, y)| x.is_finite() && y.is_finite() && *x > 0.0 && *y > 0.0);
-    // Only the pixels and their resolution go into the PDF. The photo's own EXIF and XMP (author,
-    // camera, GPS position) are left behind: the encoder would copy them into the embedded JPEG.
-    // A CMYK JPEG gets no resolution either: the encoder would write it as a new EXIF block, and
-    // the caller has it from here.
+    // Only the pixels and their resolution go into the new JPEG. The photo's own EXIF and XMP
+    // (author, camera, GPS position) are left behind: the encoder would copy them into the
+    // embedded JPEG. A CMYK JPEG gets no resolution either: the encoder would write it as a new
+    // EXIF block, and the caller has it from here. The ICC profile is not metadata about the
+    // photo's origin but what its samples mean: it goes to the caller too, as the file had it,
+    // which makes it the image's colour space in the PDF.
     let written = if img.layout() == craft_image_codecs::ChannelLayout::Cmyk { None } else { dpi };
     img.meta = craft_image_codecs::Metadata { dpi: written, ..Default::default() };
     let enc_opts = craft_image_codecs::EncodeOptions { jpeg_quality: QUALITY, embed_metadata: true, ..Default::default() };
     let out = craft_image_codecs::encode(&img, craft_image_codecs::Format::Jpeg, &enc_opts).ok()?;
-    Some((out, dpi.map(|(x, y)| (f64::from(x), f64::from(y)))))
+    let icc = craft_image_codecs::jpeg_probe::probe_jpeg(bytes).ok().and_then(|probe| probe.icc);
+    Some((out, Carried { dpi: dpi.map(|(x, y)| (f64::from(x), f64::from(y))), icc }))
 }
 
 /// Most Extended XMP chunks a JPEG handed to the decoder may carry (64 MB of metadata). The

@@ -271,26 +271,30 @@ fn jpx(name: &str, bytes: &[u8]) -> Result<Embedded, CreateError> {
     Ok(Embedded { dict: d, data: bytes.to_vec(), filtered: true, smask: None, icc: None, px: (probe.width, probe.height), dpi: probe.dpi })
 }
 
-/// A JPEG embedded as it is, without its metadata. `dpi` is its resolution where the caller
-/// knows it, whatever the bytes' own headers say; without one the JFIF density counts.
+/// A JPEG embedded as it is, without its metadata. `carried` is what the caller knows of bytes
+/// that were encoded again from a file: their resolution, whatever the bytes' own headers say
+/// (without one the JFIF density counts), and the file's ICC profile, which the bytes' own comes
+/// before.
 ///
 /// A file whose segments can't be told apart to its end is not embedded as it is: what follows
 /// the break could be metadata or another file. Its pixels are, encoded again, if it decodes;
 /// if not, it is refused.
-fn jpeg(name: &str, bytes: &[u8], dpi: Option<(f64, f64)>) -> Result<Embedded, CreateError> {
-    let probe = probe_jpeg(bytes).map_err(|e| CreateError::Image(name.into(), e.message()))?;
+fn jpeg(name: &str, bytes: &[u8], carried: upright_image::Carried) -> Result<Embedded, CreateError> {
+    let upright_image::Carried { dpi, icc } = carried;
+    let mut probe = probe_jpeg(bytes).map_err(|e| CreateError::Image(name.into(), e.message()))?;
+    probe.icc = probe.icc.or(icc);
     // The picture alone goes into the PDF: what the page needs from the file's metadata (size,
     // resolution, colour) is read from the bytes as they came.
     if let Ok(data) = jpeg_metadata::without_metadata(bytes) {
         return Ok(jpeg_image(probe, data.into_owned(), dpi));
     }
     let damaged = || CreateError::Image(name.into(), "the JPEG is damaged: its data can't be read to the end and the picture doesn't decode".into());
-    let (pixels, own_dpi) = upright_image::pixels_only(bytes).ok_or_else(damaged)?;
+    let (pixels, own) = upright_image::pixels_only(bytes).ok_or_else(damaged)?;
     let mut again = probe_jpeg(&pixels).map_err(|_| damaged())?;
     // The encoder writes no profile; the file's own still describes these colours.
-    again.icc = again.icc.or(probe.icc);
+    again.icc = again.icc.or(own.icc).or(probe.icc);
     let data = jpeg_metadata::without_metadata(&pixels).map_err(|_| damaged())?.into_owned();
-    Ok(jpeg_image(again, data, dpi.or(own_dpi)))
+    Ok(jpeg_image(again, data, dpi.or(own.dpi)))
 }
 
 /// The image of JPEG `data`, which is what `probe` says.
@@ -676,8 +680,8 @@ pub fn source_kind(name: &str, bytes: &[u8]) -> Option<SourceKind> {
 /// `wanted` are read.
 fn embed(name: &str, bytes: &[u8], wanted: usize) -> Result<Vec<Embedded>, CreateError> {
     if bytes.starts_with(&[0xFF, 0xD8]) {
-        let (upright, dpi) = upright_image::upright(bytes);
-        Ok(vec![jpeg(name, &upright, dpi)?])
+        let (upright, carried) = upright_image::upright(bytes);
+        Ok(vec![jpeg(name, &upright, carried)?])
     } else if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         Ok(vec![png_image(name, bytes)?])
     } else if is_tiff(bytes) {

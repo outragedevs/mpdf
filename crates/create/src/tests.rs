@@ -749,7 +749,7 @@ fn jpeg_fill_bytes_and_metadata_after_frame_are_preserved() {
     assert!(image.contains(b"Decode"), "APP14 after SOF still inverts CMYK");
     assert_eq!(extract_images(&doc, &[0], 0).images[0].data, bytes);
 
-    let embedded = jpeg("density.jpg", &jpeg_frame_first(jpeg_bytes()), None).unwrap();
+    let embedded = jpeg("density.jpg", &jpeg_frame_first(jpeg_bytes()), Default::default()).unwrap();
     assert_eq!(embedded.px, (3, 2));
     assert_eq!(embedded.dpi, (300.0, 300.0), "JFIF after SOF is read");
 
@@ -771,7 +771,7 @@ fn jpeg_segment_scan_stops_at_sos_or_eoi() {
         let probe = probe_jpeg(&bytes).unwrap();
         assert_eq!(probe.icc, Some(profile.clone()));
         assert_eq!((probe.width, probe.height), (3, 2));
-        let embedded = jpeg("boundary.jpg", &bytes, None);
+        let embedded = jpeg("boundary.jpg", &bytes, Default::default());
         if marker == 0xD9 {
             // What follows the end of the image is left behind, whatever it is.
             let embedded = embedded.unwrap();
@@ -791,7 +791,7 @@ fn jpeg_segment_scan_rejects_truncated_or_invalid_lengths() {
         let mut bytes = jpeg_bytes();
         bytes.truncate(bytes.len() - 2);
         bytes.extend_from_slice(tail);
-        assert!(jpeg("truncated.jpg", &bytes, None).is_err(), "tail: {tail:?}");
+        assert!(jpeg("truncated.jpg", &bytes, Default::default()).is_err(), "tail: {tail:?}");
     }
 }
 
@@ -3283,6 +3283,37 @@ fn a_jpeg_leaves_its_metadata_behind_and_keeps_its_picture() {
     assert_eq!((shown.width(), shown.height(), shown.as_u8()), (60, 20, source.as_u8()));
     let scan = |bytes: &[u8]| bytes[bytes.windows(2).position(|w| w == [0xFF, 0xDA]).unwrap()..].to_vec();
     assert_eq!(scan(&embedded.data), scan(&photo[..photo.len() - b"Erika Mustermann's video".len()]));
+}
+
+/// A turned photo is encoded again, and the encoder writes no profile: the page showed a
+/// wide-gamut RGB or a press CMYK photo in device colours. EXIF and XMP still stay behind.
+#[test]
+fn a_turned_jpeg_keeps_its_colour_profile_and_leaves_its_metadata_behind() {
+    use craft_image_codecs::ChannelLayout::{Cmyk, Rgb};
+    for (layout, space, n, device) in [(Rgb, b"RGB ", 3, &b"DeviceRGB"[..]), (Cmyk, b"CMYK", 4, &b"DeviceCMYK"[..])] {
+        let profile = icc_profile(space);
+        let plain = oriented_jpeg(layout, 6, 144);
+        // oriented_jpeg: SOI, an 18-byte JFIF APP0, its 30-byte Exif APP1 (the turn), the rest.
+        let icc = jpeg_segment(0xE2, &[b"ICC_PROFILE\0\x01\x01".as_slice(), &profile].concat());
+        let photo = [&plain[..50], &private_segments(), &icc, &plain[50..]].concat();
+        // The fixture is read as intended: it is turned, tagged, and says who took it where.
+        assert!(matches!(crate::upright_image::upright(&photo).0, std::borrow::Cow::Owned(_)), "{device:?}");
+        assert_eq!(probe_jpeg(&photo).unwrap().icc, Some(profile.clone()), "{device:?}");
+        for private in PRIVATE {
+            assert!(has(&photo, private), "{device:?}: {private:?}");
+        }
+
+        let doc = reopen(&from_images(&[("photo.jpg".into(), photo)]).unwrap());
+        let image = image_of(&doc, 0);
+        assert_eq!((image.int(b"Width"), image.int(b"Height")), (Some(20), Some(60)), "{device:?}: the pixels are turned");
+        let (components, alternate, data, _) = icc_of(&doc, &image).unwrap_or_else(|| panic!("{device:?}: the profile is gone"));
+        assert_eq!((components, alternate.as_slice()), (n, device));
+        assert_eq!(data, profile, "{device:?}: the profile is the file's, byte for byte");
+        let saved = write_full(&doc, &SaveOptions::default()).unwrap();
+        for private in PRIVATE.iter().copied().chain([&b"Exif\0\0"[..], b"http://ns.adobe.com/xap/1.0/"]) {
+            assert!(!has(&saved, private), "{device:?}: {private:?} is in the PDF");
+        }
+    }
 }
 
 #[test]
