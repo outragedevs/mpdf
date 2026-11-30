@@ -54,8 +54,16 @@ getrandom = "0.4"
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 # Already in the graph (platform, automation): the rename an automation root confines is made
 # below the root's open folder (rename::rooted, Linux), and a rename where hard links can't be
-# made is the system's no-replace one (rename::rename_exclusive, Linux and macOS).
+# made is the system's no-replace one (rename::rename_exclusive, Linux and macOS; Windows has
+# atomicwrites for it, below).
 rustix = { version = "1", features = ["fs"] }
+
+[target.'cfg(windows)'.dependencies]
+# Windows' no-replace move (`MoveFileExW` without `MOVEFILE_REPLACE_EXISTING`) behind a safe
+# function: std has none and this workspace forbids `unsafe` (rename::rename_exclusive). MIT; its
+# own dependencies (tempfile, windows-sys 0.52) are already in the graph. On Windows
+# `move_atomic` is that one call, with no fallback; it opens no connection.
+atomicwrites = "0.4.4"
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 getrandom = { version = "0.4", features = ["wasm_js"] }
