@@ -137,7 +137,8 @@ A report to the project lead, on standard output, in English:
 
 1. **What the run saw**: the release this fork stands on, both head commits and the newest stable
    release, each with its commit id. Size each part by files changed in its tree comparison (the
-   fork's own changes, each release since, unreleased work). A commit count may be added, named
+   fork's own changes, each release since, unreleased work). For unreleased work count only
+   the files that still differ after what the release already has is taken out. A commit count may be added, named
    as what it is, for example "main-line commits since the split"; it is never the number of
    unreleased changes.
 2. **Recommended route**: the releases to carry over, in order, starting with the one after the
@@ -149,8 +150,9 @@ A report to the project lead, on standard output, in English:
    and ordered by value to this fork (a release may be recommended in part): for each group the
    upstream commits or pull requests, what it gives us, the expected conflicts with the fork's own
    changes (name the files), and the effort as small, medium or large.
-4. **Deferred from the release this fork stands on**, each with the files and the effort, and
-   apart from them the differences that need checking.
+4. **Deferred**: every item still open in `upstream-deferred.md`, from whichever release, and
+   every other deferred difference found, each with the release it comes from, the files and
+   the effort; apart from them the differences that need checking.
 5. **Not worth carrying over, or must not come back**: with the reason, and the why-note where one
    applies.
 6. **Risks and open questions** the owner has to decide.
