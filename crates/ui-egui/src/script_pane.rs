@@ -68,6 +68,28 @@ impl PdfCraftApp {
         self.script_pane(id, pane).or_else(|| self.script_pane(id, ScriptPane::Document))
     }
 
+    /// The pane the next share of document `id`'s page actions belongs to, when `front` is the
+    /// pane in front. Actions still waiting from a page change belong to the pane that change
+    /// was taken in, for as long as they take: a page can carry more than a frame runs, and
+    /// the reader may have clicked into the document's other pane meanwhile. They read their
+    /// own pane and what they ask of the viewer is done there, or, once it has closed, not at
+    /// all ([`Self::script_pane`]). With none waiting, the next change is `front`'s.
+    pub(crate) fn page_actions_pane(&mut self, id: DocId, front: ScriptPane) -> ScriptPane {
+        let session = &self.session;
+        self.page_action_panes.retain(|doc, _| session.page_actions_waiting(*doc) > 0);
+        self.page_action_panes.get(&id).copied().unwrap_or(front)
+    }
+
+    /// A share of document `id`'s page actions ran for `pane` and left `waiting` of them: those
+    /// stay `pane`'s ([`Self::page_actions_pane`]).
+    pub(crate) fn page_actions_ran(&mut self, id: DocId, pane: ScriptPane, waiting: usize) {
+        if waiting > 0 {
+            self.page_action_panes.insert(id, pane);
+        } else {
+            self.page_action_panes.remove(&id);
+        }
+    }
+
     /// A script of `pane` may have changed document `id`: the pane adopts the document as it is
     /// now, before anything the script asks of it is done (a page it added can be gone to), and
     /// the document's other panes catch up when it changed. The view the document is refreshed

@@ -258,6 +258,7 @@ impl PdfCraftApp {
             js_console: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             script_pending: None,
+            page_action_panes: std::collections::HashMap::new(),
             doc_js: Default::default(),
             a11y: a11y_ui::A11yState::default(),
             tags_state: Default::default(),
