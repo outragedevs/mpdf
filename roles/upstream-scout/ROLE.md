@@ -25,7 +25,9 @@ and never from the checkout.
 
 Before the start the project lead fetches upstream's main line, and its tags into a namespace of
 their own, so that a tag made in this fork is never taken for an upstream release:
-`git fetch upstream '+refs/heads/main:refs/remotes/upstream/main' 'refs/tags/*:refs/upstream-tags/*'`.
+`git fetch --no-tags --prune upstream '+refs/heads/main:refs/remotes/upstream/main' '+refs/tags/*:refs/upstream-tags/*'`
+(`--no-tags` keeps upstream's tags out of this fork's own tags; `--prune` drops a tag upstream
+withdrew, and reaches only the two namespaces named).
 
 At the start, resolve everything to commit ids once, and use only those ids afterwards; a branch
 or a tag may move while the run lasts:
@@ -43,18 +45,21 @@ or a tag may move while the run lasts:
 
 Then:
 
-- the fork's own changes are `git log <base>..<ours>`. Not `<theirs>..<ours>`: a stable release
-  can sit on a release branch outside upstream's main line, and that range would count the
-  release's own commits as ours;
-- what a release contains is the range between two consecutive stable releases
-  (`git log <previous>..<next>`), starting at `<base>`. This fork carries releases over one by
-  one, so the report is ordered by release;
-- what upstream has not released yet: `git log --cherry-pick --right-only --no-merges
-  <newest stable release>...<theirs>`. A release cut on its own branch repeats main-line changes
-  under other commit ids; `--cherry-pick` leaves out the commits whose change the release
-  already has. Look at what remains before calling it unreleased: a commit that only differs in
-  how it reached the release (a version bump made again, a merge) is history, not a pending
-  change. List unreleased changes separately and do not recommend them as a release;
+What differs is decided by comparing trees; the commit log only says who changed it and why. A
+commit list alone misleads here: upstream applies the same fix on a release branch and on its
+main line under two ids, a release carried over by hand has this fork's ids, and a merge can
+carry a change of its own.
+
+- the fork's own changes: `git diff <base> <ours>`, what `main` differs in from the release it
+  stands on. `git log <base>..<ours>` is the inventory of how it got there, not the list of
+  differences;
+- what a release contains: `git diff <previous> <next>` between two consecutive stable releases,
+  starting at `<base>`; `git log <previous>..<next>`, merges included, attributes the changes. A
+  change the previous release already has is not part of the next one, whatever the log lists.
+  This fork carries releases over one by one, so the report is ordered by release;
+- what upstream has not released yet: `git diff <newest stable release> <theirs>`, attributed
+  with `git log <newest stable release>..<theirs>`, merges included. List it separately and do
+  not recommend it as a release;
 - what this fork changed on purpose: `git show <ours>:README.md`;
 - the translations revision this fork builds with: `git show <ours>:craft-i18n.rev`.
 
