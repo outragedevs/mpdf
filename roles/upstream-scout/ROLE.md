@@ -39,8 +39,9 @@ or a tag may move while the run lasts:
 - `<ours>` = `git rev-parse refs/heads/main`, `<theirs>` =
   `git rev-parse refs/remotes/upstream/main` (the full names: a tag could carry the short one);
 - the upstream releases with their commits:
-  `git for-each-ref --format='%(refname:short) %(objectname) %(*objectname)' refs/upstream-tags`
-  (for an annotated tag the last id is the commit). A stable release is a tag of the form
+  `git for-each-ref --format='%(refname:lstrip=2) %(objectname) %(*objectname)' refs/upstream-tags`
+  (`lstrip=2` prints the bare tag name, `v0.21.1`; for an annotated tag the last id is the
+  commit). A stable release is a tag of the form
   `vX.Y.Z` with nothing after it; a nightly or a release candidate is not a release to carry over;
 - `<base>` = the release this fork stands on, from `git show <ours>:upstream-release.rev`
   (one line: the release tag and its commit id). Whoever carries a release over updates that
@@ -67,6 +68,10 @@ carry a change of its own.
   starting at `<base>`; `git log <previous>..<next>`, merges included, attributes the changes. A
   change the previous release already has is not part of the next one, whatever the log lists.
   This fork carries releases over one by one, so the report is ordered by release;
+- before a change goes into the report as work, compare it with `<ours>`
+  (`git diff <ours> <next> -- <path>`, or the file in `<ours>`): if `main` already has the
+  result, under whatever commit, it is not work to carry over. Say so in one line and leave it
+  out of the recommendations;
 - what upstream has not released yet. If the newest stable release is an ancestor of `<theirs>`
   (`git merge-base --is-ancestor <release> <theirs>`), it is `git diff <release> <theirs>`. If
   the release sits on a branch of its own, a plain diff would also show, reversed, what only the
