@@ -18,8 +18,17 @@ const MAX_TEMPLATE_PAGES: usize = 100;
 /// Whether a script run for `target` may add or show pages from templates (#1429): only a push
 /// button's may, as for field scripts (`JsOutput`), and a document-level script with no target;
 /// a target naming another field is refused that (CodeRabbit on #5332).
-fn may_change_pages(target: Option<&str>, fields: &[pdfcraft_forms::Field]) -> bool {
-    target.is_none_or(|t| fields.iter().any(|f| f.name == t && f.kind == pdfcraft_forms::FieldKind::PushButton))
+///
+/// The field asked about is the one the script runs for, its `event.target`: the field object
+/// `target_id` names ([`field_object_id`]), or without one the first field of the name, as the
+/// script realm resolves it. Not any field of the name: a text field sharing its name with a
+/// push button would borrow the button's right.
+fn may_change_pages(target: Option<&str>, target_id: Option<u64>, fields: &[pdfcraft_forms::Field]) -> bool {
+    let Some(name) = target else { return true };
+    fields
+        .iter()
+        .find(|f| f.name == name && target_id.is_none_or(|id| field_object_id(f.obj) == id))
+        .is_some_and(|f| f.kind == pdfcraft_forms::FieldKind::PushButton)
 }
 
 /// Reset writeback does two full passes (preview and commit); reject amplification before either.
@@ -1246,7 +1255,7 @@ impl Session {
             answers,
         );
         let discard = o.execution_refused && !o.realm_untouched;
-        let result = self.apply_script_outcome(id, &states, o, opening, may_change_pages(target, &fields));
+        let result = self.apply_script_outcome(id, &states, o, opening, may_change_pages(target, target_id, &fields));
         if discard || result.is_err() {
             self.invalidate_javascript(id);
         }
@@ -1793,7 +1802,7 @@ impl Session {
         self.keep_read_only_link_requests(id, &states, &mut o);
         let discard = o.execution_refused && !o.realm_untouched;
         // A link's script has the document as its target, as a document script does.
-        let result = self.apply_script_outcome(id, &states, o, false, may_change_pages(None, &[]));
+        let result = self.apply_script_outcome(id, &states, o, false, may_change_pages(None, None, &[]));
         if discard || result.is_err() {
             self.invalidate_javascript(id);
         }
@@ -1876,7 +1885,7 @@ impl Session {
         };
         let receiver =
             doc.js_runtime.lock().map_err(|_| EditError::Invalid("script runtime unavailable".into()))?.start(job).map_err(EditError::Invalid)?;
-        let may_change_pages = may_change_pages(target, &fields);
+        let may_change_pages = may_change_pages(target, target_id, &fields);
         Ok(PendingScript { id, link: false, generation: doc.generation, runtime: doc.js_runtime.clone(), states, may_change_pages, receiver })
     }
     /// Start link `index` on page `page` as [`Session::run_link_javascript`] runs it, without
@@ -1887,7 +1896,7 @@ impl Session {
         let receiver =
             doc.js_runtime.lock().map_err(|_| EditError::Invalid("script runtime unavailable".into()))?.start(job).map_err(EditError::Invalid)?;
         // A link's script has the document as its target, as a document script does.
-        let may_change_pages = may_change_pages(None, &[]);
+        let may_change_pages = may_change_pages(None, None, &[]);
         Ok(PendingScript { id, link: true, generation: doc.generation, runtime: doc.js_runtime.clone(), states, may_change_pages, receiver })
     }
     /// Discard only the captured runtime, preserving a newer realm created by an intervening edit.

@@ -20,6 +20,30 @@ fn form() -> Vec<u8> {
         "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
         "<< /FT /Tx /T (Name) /Subtype /Widget /Rect [20 200 180 220] /P 3 0 R /AA << /V << /S /JavaScript /JS (getTemplate('More').hidden = false;) >> >> >>",
     ];
+    pdf(&bodies)
+}
+
+/// [`form`] with two more fields that share the name `Twin`: a text field and a push button,
+/// each a field object of its own.
+fn twins() -> Vec<u8> {
+    let bodies = [
+        "<< /Type /Catalog /Pages 2 0 R /Names << /Templates 6 0 R >> /AcroForm << /Fields [7 0 R 10 0 R 11 0 R 12 0 R] /DA (/Helv 0 Tf 0 g) >> >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 200 300] >>",
+        "<< /Type /Page /Parent 2 0 R /Contents 4 0 R /Resources << /Font << /F1 9 0 R >> >> /Annots [10 0 R 11 0 R 12 0 R] >>",
+        "<< /Length 40 >>\nstream\nBT /F1 12 Tf 20 20 Td (Visible) Tj ET\nendstream",
+        "<< /Type /Template /Contents 8 0 R /Resources << /Font << /F1 9 0 R >> >> /Annots [7 0 R] >>",
+        "<< /Names [(More) 5 0 R] >>",
+        "<< /FT /Tx /T (Extra) /Subtype /Widget /Rect [20 100 180 120] /P 5 0 R >>",
+        "<< /Length 41 >>\nstream\nBT /F1 12 Tf 20 20 Td (Template) Tj ET\nendstream",
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        "<< /FT /Tx /T (Name) /Subtype /Widget /Rect [20 200 180 220] /P 3 0 R >>",
+        "<< /FT /Btn /Ff 65536 /T (Twin) /Subtype /Widget /Rect [20 240 90 260] /P 3 0 R >>",
+        "<< /FT /Tx /T (Twin) /Subtype /Widget /Rect [100 240 180 260] /P 3 0 R >>",
+    ];
+    pdf(&bodies)
+}
+
+fn pdf(bodies: &[&str]) -> Vec<u8> {
     let mut out = b"%PDF-1.7\n".to_vec();
     let mut offsets = Vec::new();
     for (i, b) in bodies.iter().enumerate() {
@@ -130,4 +154,39 @@ fn a_script_run_for_a_field_that_is_no_button_may_not_change_the_pages() {
         assert!(o.requests.is_empty(), "{target}: nothing is left for the viewer: {:?}", o.requests);
     }
     assert_eq!(s.get(id).unwrap().can_undo(), None, "nothing was changed");
+}
+
+/// The right to change the pages is the right of the field the script runs for, by its object:
+/// a text field that shares its name with a push button does not borrow the button's, whether
+/// the script is run at once or started and finished later.
+#[test]
+fn a_text_field_sharing_a_buttons_name_may_not_change_the_pages() {
+    let mut s = Session::new();
+    let id = s.open("twins.pdf", None, Arc::new(twins()), None).expect("opens");
+    let object = |s: &Session, kind| {
+        let doc = s.get(id).unwrap();
+        let f = doc.form.iter().find(|f| f.name == "Twin" && f.kind == kind).expect("the field");
+        pdfcraft_engine::js::field_object_id(f.obj)
+    };
+    let (button, text) = (object(&s, pdfcraft_engine::FormFieldKind::PushButton), object(&s, pdfcraft_engine::FormFieldKind::Text));
+    let script = "getTemplate('More').hidden = false;";
+
+    let o = s.run_javascript_target(id, script, Some("Twin"), Some(text)).unwrap();
+    assert_eq!(pages(&s, id), 1, "the text field's script shows no page");
+    assert!(o.console.iter().any(|l| l.contains("only a button may change the pages")), "{:?}", o.console);
+
+    // Started and finished apart, as the viewer runs a click.
+    let pending = s.start_javascript_target(id, script, Some("Twin"), Some(text)).unwrap();
+    let outcome = match pending.receiver.recv().expect("the script ends") {
+        pdfcraft_engine::js::InteractiveEvent::Complete(o) => o,
+        pdfcraft_engine::js::InteractiveEvent::Prompt(..) => panic!("the script asks nothing"),
+    };
+    let o = s.finish_javascript(pending, outcome).unwrap();
+    assert_eq!(pages(&s, id), 1, "nor when it is finished later");
+    assert!(o.console.iter().any(|l| l.contains("only a button may change the pages")), "{:?}", o.console);
+
+    // The button of that name may.
+    let o = s.run_javascript_target(id, script, Some("Twin"), Some(button)).unwrap();
+    assert_eq!(o.error, None);
+    assert_eq!(pages(&s, id), 2, "the button's script shows the template's page");
 }
