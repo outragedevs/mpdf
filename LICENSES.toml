@@ -16,7 +16,7 @@ sha256 = "cd7032ea33b71427f188e34ffb4aee9d6868a57fd196037c5c8b2be03a2a0352"
 [[document]]
 source = "NOTICE"
 destination = "NOTICE"
-sha256 = "5030b140d1be958ce81480f1517c75adb7b5fb113b758ead5a1251df8ea64545"
+sha256 = "a6da57c8cde77ad342502ca22a430b417808aa055afde43cc2b189055d6dcd1f"
 
 [[document]]
 source = "vendor/edit-session/LICENSE-MIT"
@@ -293,3 +293,18 @@ crate = "craft-prc"
 path = "src/acof/table.rs"
 licence = "MIT"
 documents = ["licenses/prc-rs-LICENSE.txt"]
+
+# craft-libs dedicates both profiles to the public domain in its ATTRIBUTION.md, NOTICE and in each
+# profile's copyright tag, and carries no CC0 text of its own: the document is the CC0 1.0 text
+# already kept here for the other CC0 colour profile.
+[[bundled]]
+crate = "craft-cms"
+path = "profiles/craft-coated-fogra39.icc"
+licence = "CC0-1.0"
+documents = ["licenses/pdf-backend/hayro-interpret/assets/CGATS_LICENSE.txt"]
+
+[[bundled]]
+crate = "craft-cms"
+path = "profiles/photocraft-coated-cmyk.icc"
+licence = "CC0-1.0"
+documents = ["licenses/pdf-backend/hayro-interpret/assets/CGATS_LICENSE.txt"]

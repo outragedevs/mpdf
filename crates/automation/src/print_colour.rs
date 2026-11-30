@@ -96,3 +96,27 @@ impl Automation {
         Ok(json!({ "count": list.len(), "profiles": list }))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use sha2::{Digest, Sha256};
+
+    /// craft-cms has no features, so its CMYK profiles are compiled into the programs whether
+    /// mPDF reads them or not. `ATTRIBUTION.toml` must list exactly the bytes that are linked:
+    /// a craft-cms update that changes a profile fails here until the entry is audited again.
+    #[test]
+    fn the_colour_profiles_linked_with_craft_cms_are_attributed() {
+        let manifest = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../ATTRIBUTION.toml")).unwrap();
+        for (path, bytes) in [
+            ("profiles/craft-coated-fogra39.icc", craft_cms::builtin::COATED_FOGRA39_ICC),
+            ("profiles/photocraft-coated-cmyk.icc", craft_cms::builtin::COATED_CMYK_ICC),
+        ] {
+            let hash: String = Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect();
+            let entry = manifest
+                .split("[[")
+                .find(|e| e.starts_with("bundled]]") && e.contains("crate = \"craft-cms\"") && e.contains(&format!("path = \"{path}\"")));
+            let entry = entry.unwrap_or_else(|| panic!("{path} is linked into the programs but has no ATTRIBUTION.toml entry"));
+            assert!(entry.contains(&format!("sha256 = \"{hash}\"")), "{path}: the linked file is not the attributed one ({hash})");
+        }
+    }
+}
