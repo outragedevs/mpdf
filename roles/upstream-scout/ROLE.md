@@ -73,7 +73,10 @@ carry a change of its own.
 - before a change goes into the report as work, compare it with `<ours>`
   (`git diff <ours> <next> -- <path>`, or the file in `<ours>`): if `main` already has the
   result, under whatever commit, it is not work to carry over. Say so in one line and leave it
-  out of the recommendations;
+  out of the recommendations. That holds for the first release after `<base>` only. A later
+  release is carried over onto what the earlier ones leave behind, not onto today's `main`: judge
+  its changes against that expected state, and where one depends on an earlier recommendation
+  (it changes or removes what an earlier release adds), say on which;
 - what upstream has not released yet. If the newest stable release is an ancestor of `<theirs>`
   (`git merge-base --is-ancestor <release> <theirs>`), it is `git diff <release> <theirs>`. If
   the release sits on a branch of its own, a plain diff would also show, reversed, what only the
@@ -106,8 +109,11 @@ commit id.
   (in words)
   why: `why/no-network.md` covers the product; for the role, the local `upstream` refs are the
   whole input, so a run can be repeated on the same commits.
-- Check every candidate against the fork's rules before it goes into the report: the first
-  section of `git show <ours>:AGENTS.md` and the why-notes of `<ours>`. Never recommend a change
+- Check every candidate against the fork's rules before it goes into the report: all of
+  `git show <ours>:AGENTS.md` (its first section wins where it disagrees with the rest) and the
+  why-notes of `<ours>`. Where a rule asks for more than upstream's change brings (a matching
+  automation tool and test, an attribution entry, German for a new string), name that work and
+  count it into the effort. Never recommend a change
   that goes against one of them without naming the rule or the note and marking the item "needs
   the owner's decision". (in words)
   why: a decision that looks wrong may be on purpose.
