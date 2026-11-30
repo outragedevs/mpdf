@@ -1,9 +1,15 @@
 # Why scripts in documents do not run on their own
 
 **Decision:** scripts that a document would run by itself (when it opens, when a page is shown or
-left, on a timer) are off by default in mPDF and are enabled by a setting. What the user starts
-on purpose, such as a form button or a field calculation, keeps working. Decided by the owner on
-2026-11-30.
+left, on a timer, when the pointer passes over a form field) are off by default in mPDF and are
+enabled by a setting. What the user starts on purpose, such as a form button or a field
+calculation, keeps working. Decided by the owner on 2026-11-30.
+
+**Where the line is for a form field:** moving the pointer over a field is part of looking at the
+page, so its Mouse Enter and Mouse Exit scripts are among those that wait for the setting. A
+press and a release on it, giving it the focus (a click, Tab) and taking the focus away, and
+typing into it are the reader's own doing, and their scripts run as before. A document whose
+hover script was held back gets the same notice as one whose opening or page script was.
 
 **Why:** mPDF opens files from strangers, and the office rarely needs documents that act by
 themselves. The feature arrived with v0.22.0, and three review rounds in a row found defects in

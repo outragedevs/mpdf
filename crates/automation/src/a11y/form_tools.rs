@@ -264,9 +264,13 @@ impl Automation {
             n => ToolError::InvalidArgs(format!("widget must be 1 to {n} for {name:?}")),
         })?;
         let (id, object) = (doc.id, pdfcraft_engine::js::field_object_id(field.obj));
-        // Only this event's output: what opening or an earlier tool left waiting stays.
-        let (changed, out) =
-            self.session.with_own_js_output(id, |s| s.field_trigger_target(id, name, Some(object), widget, trigger)).map_err(failed)?;
+        // Only this event's output: what opening or an earlier tool left waiting stays. The
+        // caller names the event, so a Mouse Enter or Mouse Exit script runs whatever the
+        // setting for scripts documents run on their own says (a viewer's hover asks the gate).
+        let (changed, out) = self
+            .session
+            .asking_for_automatic_scripts(|s| s.with_own_js_output(id, |s| s.field_trigger_target(id, name, Some(object), widget, trigger)))
+            .map_err(failed)?;
         let mut result = js_output_json(&out);
         result["changed"] = json!(changed);
         Ok(result)

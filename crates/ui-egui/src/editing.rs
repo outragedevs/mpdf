@@ -1694,6 +1694,8 @@ mod revert_draft_tests {
         pdf.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objs.len() + 1).as_bytes());
         for (typed, shown) in [(false, "new"), (true, "typed")] {
             let mut app = PdfCraftApp::new();
+            // A hover script is one the document runs on its own: on for this test.
+            app.session.set_automatic_scripts(true);
             app.open_bytes("hot.pdf", None, pdf.clone()).unwrap();
             let hot = app.session.get(app.views[0].id).unwrap().form.iter().find(|f| f.name == "hot").unwrap().obj;
             let text = if typed { "typed" } else { "old" };
@@ -1703,6 +1705,19 @@ mod revert_draft_tests {
             app.run_field_triggers(0);
             assert_eq!(app.views[0].forms.focus.as_ref().map(|f| f.text.as_str()), Some(shown), "typed: {typed}");
         }
+        // With automatic scripts off (the default) the pointer passing over the widget runs
+        // nothing: the form is as it was, and the document is marked for the notice bar.
+        let mut app = PdfCraftApp::new();
+        app.open_bytes("hot.pdf", None, pdf.clone()).unwrap();
+        let id = app.views[0].id;
+        assert!(!app.session.get(id).unwrap().automatic_scripts_kept_off());
+        let hot = app.session.get(id).unwrap().form.iter().find(|f| f.name == "hot").unwrap().obj;
+        let hot = ("hot".to_string(), pdfcraft_engine::js::field_object_id(hot), 0);
+        app.views[0].forms.triggers.push((hot, pdfcraft_engine::FieldTrigger::MouseEnter));
+        app.run_field_triggers(0);
+        let doc = app.session.get(id).unwrap();
+        assert_eq!(doc.form.iter().find(|f| f.name == "name").unwrap().value, ["old"], "hovering changed nothing");
+        assert!(!doc.dirty && doc.automatic_scripts_kept_off(), "and the notice bar says the document has such scripts");
     }
 
     #[test]

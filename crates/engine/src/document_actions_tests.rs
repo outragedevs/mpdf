@@ -200,6 +200,39 @@ fn pointer_and_focus_triggers_run_the_widget_scripts() {
 }
 
 /// A click's Mouse Down may ask to print; losing the focus, which happens unasked, may not.
+/// With the scripts a document runs on its own off (this fork's default), the pointer passing
+/// over a widget runs nothing and marks the document, so the viewer can say so; a press, a
+/// release and the focus, which the reader does on purpose, run as before. Hovering ran the
+/// widget's Mouse Enter and Mouse Exit scripts whatever the setting said.
+#[test]
+fn hover_scripts_wait_for_the_automatic_scripts_setting() {
+    use crate::js::FieldFocus;
+    use pdfcraft_forms::Trigger;
+    let mut s = Session::new();
+    let id = s.open("hot.pdf", None, Arc::new(triggers_form()), None).unwrap();
+    assert!(!s.get(id).unwrap().automatic_scripts_kept_off(), "nothing was kept from running yet");
+    assert!(!s.field_trigger(id, "log", 0, Trigger::MouseEnter).unwrap());
+    assert!(!s.get(id).unwrap().automatic_scripts_kept_off(), "a widget without a hover script holds nothing back");
+    assert!(!s.field_trigger(id, "hot", 0, Trigger::MouseEnter).unwrap());
+    assert!(!s.field_trigger(id, "hot", 0, Trigger::MouseExit).unwrap());
+    assert_eq!(log(&s, id), "", "hovering ran nothing");
+    assert!(s.take_js_output(id).is_empty());
+    assert!(s.get(id).unwrap().automatic_scripts_kept_off(), "and the document is marked for the notice");
+    assert!(s.field_trigger(id, "hot", 0, Trigger::MouseDown).unwrap());
+    assert!(s.field_focus(id, "hot", 0, FieldFocus::Enter).unwrap());
+    assert!(s.field_trigger(id, "hot", 0, Trigger::MouseUp).unwrap());
+    assert!(s.field_focus(id, "hot", 0, FieldFocus::Exit).unwrap());
+    let after = log(&s, id);
+    assert!(after.contains("Focus:hot;") && after.contains("Mouse Up:hot;"), "{after}");
+    assert!(!after.contains("Mouse Enter") && !after.contains("Mouse Exit"), "{after}");
+    // A caller that names the event gets it, whatever the setting (the `js_event` tool).
+    assert!(s.asking_for_automatic_scripts(|s| s.field_trigger(id, "hot", 0, Trigger::MouseEnter)).unwrap());
+    // Turned on, hovering runs them.
+    s.set_automatic_scripts(true);
+    assert!(s.field_trigger(id, "hot", 0, Trigger::MouseExit).unwrap());
+    assert!(log(&s, id).ends_with("Mouse Enter:hot;Mouse Exit:hot;"), "{}", log(&s, id));
+}
+
 #[test]
 fn only_a_click_trigger_may_print() {
     use crate::js::{FieldFocus, Request};

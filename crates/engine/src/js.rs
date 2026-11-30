@@ -988,6 +988,12 @@ impl Session {
     /// print, open Save As or show a panel; Mouse Down and Mouse Up come from a click and may.
     /// Nothing runs on an XFA form (its own events run instead), with JavaScript off, or for a
     /// widget with no JavaScript for the trigger.
+    ///
+    /// Mouse Enter and Mouse Exit are scripts the document runs on its own: the pointer passing
+    /// over a widget asks for nothing. They run only with [`Session::set_automatic_scripts`]
+    /// on (`Session::runs_unasked`, the gate), and a widget's that was kept from running marks
+    /// the document ([`Document::automatic_scripts_kept_off`]). A press, a release and the
+    /// focus are the reader's own doing (a click, Tab) and always run.
     pub fn field_trigger(&mut self, id: DocId, name: &str, widget: usize, trigger: pdfcraft_forms::Trigger) -> Result<bool, EditError> {
         self.field_trigger_target(id, name, None, widget, trigger)
     }
@@ -1028,6 +1034,11 @@ impl Session {
             other => other.label(),
         };
         let before = doc.generation;
+        // Looking at a form moves the pointer over its widgets: that is not asking for their
+        // scripts (why/live-scripts-off.md).
+        if matches!(trigger, Trigger::MouseEnter | Trigger::MouseExit) && !self.runs_unasked(id, true) {
+            return Ok(false);
+        }
         let mut out = JsOutput::default();
         // Each action of a /Next chain runs on its own, as Acrobat runs them: one that fails
         // doesn't stop the next.

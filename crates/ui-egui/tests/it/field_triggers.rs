@@ -64,9 +64,11 @@ fn log(h: &Harness<'static, PdfCraftApp>) -> String {
     field(h.state(), "log").value.join(",")
 }
 
+/// Hover scripts are scripts the document runs on its own, so they run with that setting on.
 #[test]
 fn the_pointer_entering_and_leaving_a_widget_runs_its_scripts() {
     let mut h = harness();
+    h.state_mut().session.set_automatic_scripts(true);
     let hot = centre(&h, "hot");
     let away = hot + egui::vec2(0.0, 200.0);
     h.hover_at(away);
@@ -79,6 +81,33 @@ fn the_pointer_entering_and_leaving_a_widget_runs_its_scripts() {
     assert_eq!(log(&h), "in;");
     h.hover_at(away);
     crate::support::wait_until(&mut h, "Mouse Exit ran", |app| field(app, "log").value.join(",") == "in;out;");
+}
+
+/// With the scripts a document runs on its own off (the default), the pointer passing over a
+/// widget runs neither its Mouse Enter nor its Mouse Exit script, and the document is marked as
+/// having such scripts, which the notice bar says. A click still runs its script.
+#[test]
+fn hovering_runs_no_script_while_automatic_scripts_are_off() {
+    let mut h = harness();
+    let id = h.state().active_ids().unwrap().1;
+    assert!(!h.state().session.automatic_scripts(), "off by default");
+    assert!(!h.state().session.get(id).unwrap().automatic_scripts_kept_off());
+    let hot = centre(&h, "hot");
+    let away = hot + egui::vec2(0.0, 200.0);
+    for at in [away, hot, hot + egui::vec2(10.0, 0.0), away] {
+        h.hover_at(at);
+        h.run_steps(4);
+    }
+    assert_eq!(log(&h), "", "neither script ran");
+    assert!(!h.state().session.get(id).unwrap().dirty, "and the form is untouched");
+    assert!(h.state().session.get(id).unwrap().automatic_scripts_kept_off(), "the notice bar says the document has such scripts");
+    let step = centre(&h, "step");
+    h.hover_at(step);
+    h.run_steps(1);
+    h.drag_at(step);
+    h.run_steps(1);
+    h.drop_at(step);
+    crate::support::wait_until(&mut h, "Mouse Down ran", |app| field(app, "log").value.join(",") == "Mouse Down;");
 }
 
 /// The check box's Mouse Up reads the value its click stored: checking it shows the note,

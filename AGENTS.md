@@ -25,12 +25,13 @@ disagree, this section wins.
   top of the revision upstream pins (`vendor/README.md`). When the upstream pin moves, the fixes
   are rebased onto it first.
 - **Scripts a document runs on its own are off.** What a document's JavaScript does without
-  being asked (on opening, around saving and printing, page open and close actions, timers) runs
-  only with Preferences ▸ JavaScript ▸ Run scripts in documents automatically, which is off by
-  default (`Session::set_automatic_scripts`; the one gate is `Session::runs_unasked` in
+  being asked (on opening, around saving and printing, page open and close actions, timers, a
+  field's Mouse Enter and Mouse Exit actions as the pointer passes over it) runs only with
+  Preferences ▸ JavaScript ▸ Run scripts in documents automatically, which is off by default
+  (`Session::set_automatic_scripts`; the one gate is `Session::runs_unasked` in
   `crates/engine/src/live_scripts.rs`). Scripts the reader asks for (a button, a link, a field
-  being filled in, the console, the `js_*` tools) are not affected. New code that runs a
-  document's script unasked asks that gate first. The one deliberate exception is an XFA
+  being clicked, focused or filled in, the console, the `js_*` tools) are not affected. New
+  code that runs a document's script unasked asks that gate first. The one deliberate exception is an XFA
   form's opening scripts (`xfa::on_open` in `crates/engine/src/open.rs`): they run with this
   setting off, because the form is not laid out or filled correctly without them, and only the
   main JavaScript switch stops them. With the setting off they change the form alone; their

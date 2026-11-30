@@ -386,7 +386,8 @@ fn take_view_changes(states: &[pdfcraft_js::FieldState], o: &mut Outcome) -> (Ve
 
 impl Document {
     /// Whether this document has scripts that run on their own (as it opens, before it is
-    /// saved or printed, as its pages are turned, on timers) which were kept from running,
+    /// saved or printed, as its pages are turned, on timers, as the pointer passes over a
+    /// widget) which were kept from running,
     /// because such scripts are off ([`Session::set_automatic_scripts`]).
     pub fn automatic_scripts_kept_off(&self) -> bool {
         self.live.kept_off
@@ -396,9 +397,10 @@ impl Document {
 impl Session {
     /// Whether the scripts a document runs on its own run: as it opens (`/OpenAction` and its
     /// document-level scripts), before and after it is saved or printed (the catalog's `/AA`),
-    /// as its pages are turned (page and annotation open and close actions) and on timers.
+    /// as its pages are turned (page and annotation open and close actions), on timers, and as
+    /// the pointer passes over a widget (its Mouse Enter and Mouse Exit actions).
     /// Off by default. Scripts the reader asks for are not among them: a button's, a link's,
-    /// a field's as it is filled in, the console's.
+    /// a field's as it is clicked, focused or filled in, the console's.
     pub fn automatic_scripts(&self) -> bool {
         self.automatic_scripts
     }
@@ -438,7 +440,8 @@ impl Session {
 
     /// The one gate of the scripts a document runs on its own: whether they run now. Every
     /// entry to them asks here (opening, the catalog's actions around saving and printing, a
-    /// page change, the timers), saying whether the document has `any` such script to run.
+    /// page change, the timers, the pointer passing over a widget), saying whether the document
+    /// has `any` such script to run.
     ///
     /// It keeps a file from running code merely because it was opened or looked at: in this
     /// fork a document's scripts run when the reader does something that asks for them, unless
