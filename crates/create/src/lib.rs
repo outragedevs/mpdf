@@ -270,7 +270,9 @@ fn jpx(name: &str, bytes: &[u8]) -> Result<Embedded, CreateError> {
     Ok(Embedded { dict: d, data: bytes.to_vec(), filtered: true, smask: None, icc: None, px: (probe.width, probe.height), dpi: probe.dpi })
 }
 
-fn jpeg(name: &str, bytes: &[u8]) -> Result<Embedded, CreateError> {
+/// A JPEG embedded as it is. `dpi` is its resolution where the caller knows it, whatever the
+/// bytes' own headers say; without one the JFIF density counts.
+fn jpeg(name: &str, bytes: &[u8], dpi: Option<(f64, f64)>) -> Result<Embedded, CreateError> {
     let probe = probe_jpeg(bytes).map_err(|e| CreateError::Image(name.into(), e.message()))?;
     let mut d = Dict::new();
     if probe.invert_cmyk {
@@ -280,7 +282,15 @@ fn jpeg(name: &str, bytes: &[u8]) -> Result<Embedded, CreateError> {
     d.set(b"ColorSpace".to_vec(), Object::name(probe.color_space));
     d.set(b"BitsPerComponent".to_vec(), Object::Int(8));
     d.set(b"Filter".to_vec(), Object::name("DCTDecode"));
-    Ok(Embedded { dict: d, data: bytes.to_vec(), filtered: true, smask: None, icc: probe.icc, px: (probe.width, probe.height), dpi: probe.dpi })
+    Ok(Embedded {
+        dict: d,
+        data: bytes.to_vec(),
+        filtered: true,
+        smask: None,
+        icc: probe.icc,
+        px: (probe.width, probe.height),
+        dpi: dpi.unwrap_or(probe.dpi),
+    })
 }
 
 fn png_image(name: &str, bytes: &[u8]) -> Result<Embedded, CreateError> {
@@ -653,7 +663,8 @@ pub fn source_kind(name: &str, bytes: &[u8]) -> Option<SourceKind> {
 /// `wanted` are read.
 fn embed(name: &str, bytes: &[u8], wanted: usize) -> Result<Vec<Embedded>, CreateError> {
     if bytes.starts_with(&[0xFF, 0xD8]) {
-        Ok(vec![jpeg(name, &upright_image::upright(bytes))?])
+        let (upright, dpi) = upright_image::upright(bytes);
+        Ok(vec![jpeg(name, &upright, dpi)?])
     } else if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         Ok(vec![png_image(name, bytes)?])
     } else if is_tiff(bytes) {

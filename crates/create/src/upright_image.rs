@@ -6,6 +6,9 @@ use std::borrow::Cow;
 
 use craft_image_codecs::jpeg_probe::{JpegVisit, jfif_dpi, walk_jpeg_segments};
 
+/// Horizontal and vertical pixels per inch.
+type Dpi = (f64, f64);
+
 /// Quality of a re-encoded JPEG (the camera's own is rarely higher).
 const QUALITY: u8 = 92;
 /// Larger photos are embedded as they are: turning them would take hundreds of MB.
@@ -44,15 +47,17 @@ pub fn jpeg_exif_orientation(bytes: &[u8]) -> u16 {
 }
 
 /// A JPEG whose EXIF Orientation is not "as stored" has its pixels turned (and re-encoded);
-/// everything else, and any JPEG this can't read, is returned unchanged.
-pub(crate) fn upright(bytes: &[u8]) -> Cow<'_, [u8]> {
+/// everything else, and any JPEG this can't read, is returned unchanged. With turned pixels comes
+/// the resolution they have, where the photo names one: the re-encoded bytes cannot be asked for
+/// it, as a four-component JPEG has no JFIF header to hold a density.
+pub(crate) fn upright(bytes: &[u8]) -> (Cow<'_, [u8]>, Option<Dpi>) {
     match turned(bytes) {
-        Some(out) => Cow::Owned(out),
-        None => Cow::Borrowed(bytes),
+        Some((out, dpi)) => (Cow::Owned(out), dpi),
+        None => (Cow::Borrowed(bytes), None),
     }
 }
 
-fn turned(bytes: &[u8]) -> Option<Vec<u8>> {
+fn turned(bytes: &[u8]) -> Option<(Vec<u8>, Option<Dpi>)> {
     if !bytes.starts_with(&[0xFF, 0xD8]) || !decodable_metadata(bytes) {
         return None;
     }
@@ -73,11 +78,16 @@ fn turned(bytes: &[u8]) -> Option<Vec<u8>> {
         }
         img.meta.dpi = Some((dx, dy));
     }
+    let dpi = img.meta.dpi.filter(|(x, y)| x.is_finite() && y.is_finite() && *x > 0.0 && *y > 0.0);
     // Only the pixels and their resolution go into the PDF. The photo's own EXIF and XMP (author,
     // camera, GPS position) are left behind: the encoder would copy them into the embedded JPEG.
-    img.meta = craft_image_codecs::Metadata { dpi: img.meta.dpi, ..Default::default() };
+    // A CMYK JPEG gets no resolution either: the encoder would write it as a new EXIF block, and
+    // the caller has it from here.
+    let written = if img.layout() == craft_image_codecs::ChannelLayout::Cmyk { None } else { dpi };
+    img.meta = craft_image_codecs::Metadata { dpi: written, ..Default::default() };
     let enc_opts = craft_image_codecs::EncodeOptions { jpeg_quality: QUALITY, embed_metadata: true, ..Default::default() };
-    craft_image_codecs::encode(&img, craft_image_codecs::Format::Jpeg, &enc_opts).ok()
+    let out = craft_image_codecs::encode(&img, craft_image_codecs::Format::Jpeg, &enc_opts).ok()?;
+    Some((out, dpi.map(|(x, y)| (f64::from(x), f64::from(y)))))
 }
 
 /// Most Extended XMP chunks a JPEG handed to the decoder may carry (64 MB of metadata). The
@@ -170,15 +180,15 @@ pub(crate) mod tests {
     #[test]
     fn orientation_is_applied_and_plain_images_are_left_alone() {
         let photo = phone_jpeg(6, 144);
-        let turned = upright(&photo);
+        let (turned, _) = upright(&photo);
         assert!(matches!(turned, Cow::Owned(_)));
         let decoded = craft_image_codecs::decode(&turned).unwrap();
         assert_eq!((decoded.width(), decoded.height()), (20, 60));
         assert_eq!(jfif_density_dpi(&turned), Some((72.0, 144.0)));
         let stored = phone_jpeg(1, 72);
-        assert!(matches!(upright(&stored), Cow::Borrowed(_)));
-        assert!(matches!(upright(b"\x89PNG\r\n\x1a\n"), Cow::Borrowed(_)));
-        assert!(matches!(upright(b"\xff\xd8 not a jpeg"), Cow::Borrowed(_)));
+        assert!(matches!(upright(&stored).0, Cow::Borrowed(_)));
+        assert!(matches!(upright(b"\x89PNG\r\n\x1a\n").0, Cow::Borrowed(_)));
+        assert!(matches!(upright(b"\xff\xd8 not a jpeg").0, Cow::Borrowed(_)));
     }
 
     /// A sideways photo whose EXIF names its author and whose XMP packet carries a GPS position.
@@ -223,7 +233,7 @@ pub(crate) mod tests {
         let source = craft_image_codecs::decode(&photo).unwrap();
         assert!(source.meta.exif.as_deref().is_some_and(|e| contains(e, b"Erika Mustermann")));
         assert!(source.meta.xmp.as_deref().is_some_and(|x| x.contains("GPSLatitude")));
-        let turned = upright(&photo);
+        let (turned, _) = upright(&photo);
         assert!(matches!(turned, Cow::Owned(_)));
         let decoded = craft_image_codecs::decode(&turned).unwrap();
         assert_eq!((decoded.width(), decoded.height()), (20, 60));
@@ -260,8 +270,8 @@ pub(crate) mod tests {
         let photo = phone_jpeg(6, 144);
         let with = |n: usize| with_extended_xmp_chunks(&photo, n);
         DECODES.with(|c| c.set(0));
-        assert!(matches!(upright(&with(4)), Cow::Owned(_)), "a few chunks are an ordinary photo");
-        assert!(matches!(upright(&with(5_000)), Cow::Borrowed(_)));
+        assert!(matches!(upright(&with(4)).0, Cow::Owned(_)), "a few chunks are an ordinary photo");
+        assert!(matches!(upright(&with(5_000)).0, Cow::Borrowed(_)));
         assert_eq!(DECODES.with(std::cell::Cell::get), 1, "only the ordinary photo reached the decoder");
     }
 
@@ -274,7 +284,7 @@ pub(crate) mod tests {
 
         assert!(!decodable_metadata(&flooded));
         DECODES.with(|c| c.set(0));
-        assert!(matches!(upright(&flooded), Cow::Borrowed(_)));
+        assert!(matches!(upright(&flooded).0, Cow::Borrowed(_)));
         assert_eq!(DECODES.with(std::cell::Cell::get), 0);
         assert_eq!(without_extended_xmp(&flooded), [&photo[..2], noise.as_slice(), &photo[2..]].concat());
     }

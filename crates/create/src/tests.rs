@@ -749,7 +749,7 @@ fn jpeg_fill_bytes_and_metadata_after_frame_are_preserved() {
     assert!(image.contains(b"Decode"), "APP14 after SOF still inverts CMYK");
     assert_eq!(extract_images(&doc, &[0], 0).images[0].data, bytes);
 
-    let embedded = jpeg("density.jpg", &jpeg_frame_first(jpeg_bytes())).unwrap();
+    let embedded = jpeg("density.jpg", &jpeg_frame_first(jpeg_bytes()), None).unwrap();
     assert_eq!(embedded.px, (3, 2));
     assert_eq!(embedded.dpi, (300.0, 300.0), "JFIF after SOF is read");
 
@@ -768,7 +768,7 @@ fn jpeg_segment_scan_stops_at_sos_or_eoi() {
         // Neither marker needs a segment length to stop metadata scanning. The trailing
         // invalid APP2 would fail if entropy data or bytes after EOI were walked.
         bytes.extend_from_slice(&[0xFF, 0xFF, marker, 0xFF, 0xE2, 0, 1]);
-        let embedded = jpeg("boundary.jpg", &bytes).unwrap();
+        let embedded = jpeg("boundary.jpg", &bytes, None).unwrap();
         assert_eq!(embedded.icc, Some(profile.clone()));
         assert_eq!(embedded.px, (3, 2));
     }
@@ -780,7 +780,7 @@ fn jpeg_segment_scan_rejects_truncated_or_invalid_lengths() {
         let mut bytes = jpeg_bytes();
         bytes.truncate(bytes.len() - 2);
         bytes.extend_from_slice(tail);
-        assert!(jpeg("truncated.jpg", &bytes).is_err(), "tail: {tail:?}");
+        assert!(jpeg("truncated.jpg", &bytes, None).is_err(), "tail: {tail:?}");
     }
 }
 
@@ -1485,8 +1485,13 @@ fn cmyk_and_ycck_jpegs_export_in_the_colours_the_page_shows() {
 /// A 60 x 20 JPEG at `dpi` x 72 dpi, tagged with EXIF `orientation` (6: shown turned 90 degrees
 /// clockwise).
 pub(crate) fn phone_jpeg(orientation: u8, dpi: u16) -> Vec<u8> {
-    let rgb = craft_image_codecs::Image::from_u8(60, 20, craft_image_codecs::ChannelLayout::Rgb, vec![20; 60 * 20 * 3]).unwrap();
-    let jpeg = craft_image_codecs::encode(&rgb, craft_image_codecs::Format::Jpeg, &craft_image_codecs::EncodeOptions::default()).unwrap();
+    oriented_jpeg(craft_image_codecs::ChannelLayout::Rgb, orientation, dpi)
+}
+
+/// [`phone_jpeg`] with the samples of `layout` (grey, RGB or CMYK).
+pub(crate) fn oriented_jpeg(layout: craft_image_codecs::ChannelLayout, orientation: u8, dpi: u16) -> Vec<u8> {
+    let image = craft_image_codecs::Image::from_u8(60, 20, layout, vec![20; 60 * 20 * layout.channels()]).unwrap();
+    let jpeg = craft_image_codecs::encode(&image, craft_image_codecs::Format::Jpeg, &craft_image_codecs::EncodeOptions::default()).unwrap();
     let mut exif = b"Exif\0\0II\x2a\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0".to_vec();
     exif.extend_from_slice(&[orientation, 0, 0, 0, 0, 0, 0, 0]);
     let mut out = jpeg[..2].to_vec();
@@ -1501,6 +1506,28 @@ pub(crate) fn phone_jpeg(orientation: u8, dpi: u16) -> Vec<u8> {
     out.extend_from_slice(&exif);
     out.extend_from_slice(&jpeg[2..]);
     out
+}
+
+#[test]
+fn a_turned_jpeg_keeps_its_size_on_the_page_in_every_colour_model() {
+    // A four-component JPEG has no JFIF header, so the turned bytes cannot say their density:
+    // the page came out at 72 dpi, 20 x 60 pt instead of 20 x 30 pt.
+    use craft_image_codecs::ChannelLayout::{Cmyk, Gray, Rgb};
+    for (layout, space) in [(Gray, "DeviceGray"), (Rgb, "DeviceRGB"), (Cmyk, "DeviceCMYK")] {
+        let photo = oriented_jpeg(layout, 6, 144);
+        let doc = reopen(&from_images(&[("photo.jpg".into(), photo)]).unwrap());
+        let m = media(&pages(&doc)[0]);
+        assert!((m[2] - 20.0).abs() < 0.01 && (m[3] - 30.0).abs() < 0.01, "{space}: {m:?}");
+        let img = image_of(&doc, 0);
+        assert_eq!((img.int(b"Width"), img.int(b"Height")), (Some(20), Some(60)), "{space}");
+        assert_eq!(img.name(b"ColorSpace"), Some(space.as_bytes()), "{space}");
+        // Nothing but the pixels came along: no EXIF block, not even one made for the density.
+        let saved = write_full(&doc, &SaveOptions::default()).unwrap();
+        assert!(saved.windows(4).any(|w| w == [0xFF, 0xD8, 0xFF, if layout == Cmyk { 0xEE } else { 0xE0 }]), "{space}: the JPEG is stored as it is");
+        for private in [&b"Exif\0\0"[..], b"http://ns.adobe.com/xap/1.0/"] {
+            assert!(!saved.windows(private.len()).any(|w| w == private), "{space}: {private:?}");
+        }
+    }
 }
 
 #[test]
