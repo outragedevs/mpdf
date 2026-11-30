@@ -6,12 +6,15 @@ add-in for new Outlook), a printer component, a shell extension. Each such compo
 own folder outside `crates/` and `apps/`, and is not linked into `mpdf` or `mpdf-cli`. Approved by
 the owner on 2026-11-30.
 
-**Why:** Outlook loads only COM add-ins (classic) or web add-ins (new), and the Windows print
-spooler and Explorer load only components built to their own interfaces. The rule "Rust only, no
-`unsafe`" in `AGENTS.md` protects the app that opens files from strangers; it cannot be met inside
-those hosts.
+**Why:** each of these hosts loads only components built to its own interface: classic Outlook
+and Explorer a COM component, new Outlook a web add-in, the print spooler a driver or port
+monitor. The interface does not name a language, and a COM component can be written in Rust. But
+the rule "Rust only, no `unsafe`" in `AGENTS.md` protects the app that opens files from
+strangers, and meeting a host's interface in Rust may need `unsafe`, or tooling the host's own
+language has and Rust lacks; a web add-in runs as script in any case.
 
 **So:** the app, the CLI, the engine and every crate stay Rust with `unsafe` forbidden. Use the
-exception only where a study shows Rust cannot do it, and say in the pull request which host
+exception only where a study of that component shows Rust cannot do it within the rules (first
+check whether a maintained safe wrapper satisfies the host's interface without `unsafe`), and say in the pull request which host
 forces it. A companion component does the least it can and hands the document work to the
 engine. PHP is never allowed.

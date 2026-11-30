@@ -38,6 +38,9 @@ or a tag may move while the run lasts:
 
 - `<ours>` = `git rev-parse refs/heads/main`, `<theirs>` =
   `git rev-parse refs/remotes/upstream/main` (the full names: a tag could carry the short one);
+  `<ours>` must equal `git rev-parse refs/remotes/origin/main`, which the project lead fetched
+  just before the start (`git fetch origin main`); if local `main` is behind or differs, stop
+  and say so, because a release may already have been carried over there;
 - the upstream releases with their commits:
   `git for-each-ref --format='%(refname:lstrip=2) %(objectname) %(*objectname)' refs/upstream-tags`
   (`lstrip=2` prints the bare tag name, `v0.21.1`; for an annotated tag the last id is the
