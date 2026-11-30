@@ -100,3 +100,32 @@ fn js_advance_runs_no_more_timers_than_its_cap() {
     assert_eq!(out["ran"], json!(1), "{out:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// One page with a text field, and no scripts of its own.
+const PLAIN: &[u8] = b"%PDF-1.7
+1 0 obj << /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R] >> >> endobj
+2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 300 400] >> endobj
+3 0 obj << /Type /Page /Parent 2 0 R /Annots [4 0 R] >> endobj
+4 0 obj << /Type /Annot /Subtype /Widget /FT /Tx /T (f0) /Rect [50 100 150 200] /P 3 0 R >> endobj
+trailer << /Root 1 0 R >>
+%%EOF";
+
+/// A time-out set before any tool read the script clock falls due after its delay on that
+/// clock: the first `js_advance` starts the clock where it stands and must not count the
+/// delay a second time from the timer's own due time.
+#[test]
+fn js_advance_fires_a_time_out_set_before_the_clock_was_first_read() {
+    let dir = std::env::temp_dir().join(format!("pdfcraft-js-advance-first-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("plain.pdf"), PLAIN).unwrap();
+    let mut a = Automation::new().with_root(&dir).unwrap();
+    let id = tool(&mut a, "doc_open", json!({ "path": "plain.pdf" }))["doc"].as_u64().unwrap();
+    let out = tool(&mut a, "js_run", json!({ "doc": id, "script": "app.setTimeOut('console.println(\"fired\")', 50);" }));
+    assert_eq!(out["error"], Value::Null, "{out}");
+    let out = tool(&mut a, "js_advance", json!({ "doc": id, "ms": 49 }));
+    assert_eq!((out["ran"].clone(), out["next_timer_in_ms"].clone()), (json!(0), json!(1.0)), "{out}");
+    let out = tool(&mut a, "js_advance", json!({ "doc": id, "ms": 1 }));
+    assert_eq!((out["ran"].clone(), out["console"].clone(), out["next_timer_in_ms"].clone()), (json!(1), json!(["fired"]), Value::Null), "{out}");
+    assert_eq!(out["clock_ms"], json!(50.0));
+    let _ = std::fs::remove_dir_all(&dir);
+}

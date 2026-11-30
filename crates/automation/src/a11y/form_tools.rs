@@ -137,6 +137,11 @@ impl Automation {
             return Err(ToolError::InvalidArgs("ms must be between 0 and 3600000".into()));
         }
         let start = self.session.script_clock(id).unwrap_or(0.0);
+        // The tool's clock starts where it stands, before any timer is looked up: the engine
+        // moves timers set before the clock was first read (while opening, or by `js_run`) onto
+        // the clock at its first reading, and a first reading at a timer's due time would count
+        // that timer's delay twice.
+        self.session.run_timers_at_most(id, start, 0);
         let end = start + ms;
         let mut total = pdfcraft_engine::ScriptRun::default();
         while total.ran < MAX_RUNS {
