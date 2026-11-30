@@ -73,6 +73,9 @@ fn turned(bytes: &[u8]) -> Option<Vec<u8>> {
         }
         img.meta.dpi = Some((dx, dy));
     }
+    // Only the pixels and their resolution go into the PDF. The photo's own EXIF and XMP (author,
+    // camera, GPS position) are left behind: the encoder would copy them into the embedded JPEG.
+    img.meta = craft_image_codecs::Metadata { dpi: img.meta.dpi, ..Default::default() };
     let enc_opts = craft_image_codecs::EncodeOptions { jpeg_quality: QUALITY, embed_metadata: true, ..Default::default() };
     craft_image_codecs::encode(&img, craft_image_codecs::Format::Jpeg, &enc_opts).ok()
 }
@@ -176,6 +179,61 @@ pub(crate) mod tests {
         assert!(matches!(upright(&stored), Cow::Borrowed(_)));
         assert!(matches!(upright(b"\x89PNG\r\n\x1a\n"), Cow::Borrowed(_)));
         assert!(matches!(upright(b"\xff\xd8 not a jpeg"), Cow::Borrowed(_)));
+    }
+
+    /// A sideways photo whose EXIF names its author and whose XMP packet carries a GPS position.
+    fn private_phone_jpeg() -> Vec<u8> {
+        let photo = phone_jpeg(1, 144);
+        // phone_jpeg: SOI, an 18-byte JFIF APP0, then its own 30-byte Exif APP1, replaced here.
+        let (head, tail) = (&photo[..20], &photo[50..]);
+        let artist = b"Erika Mustermann\0";
+        let mut tiff = b"II\x2a\0\x08\0\0\0\x02\0".to_vec();
+        tiff.extend_from_slice(b"\x12\x01\x03\0\x01\0\0\0\x06\0\0\0"); // Orientation 6
+        tiff.extend_from_slice(b"\x3b\x01\x02\0"); // Artist, ASCII
+        tiff.extend_from_slice(&u32::try_from(artist.len()).unwrap().to_le_bytes());
+        tiff.extend_from_slice(&38u32.to_le_bytes()); // right after this IFD
+        tiff.extend_from_slice(&[0; 4]);
+        tiff.extend_from_slice(artist);
+        let exif = [b"Exif\0\0".as_slice(), &tiff].concat();
+        let xmp = [
+            b"http://ns.adobe.com/xap/1.0/\0".as_slice(),
+            b"<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">",
+            b"<rdf:Description xmlns:exif=\"http://ns.adobe.com/exif/1.0/\" exif:GPSLatitude=\"50,54.6N\"/></rdf:RDF></x:xmpmeta>",
+        ]
+        .concat();
+        let mut out = head.to_vec();
+        for seg in [exif, xmp] {
+            out.extend_from_slice(&[0xff, 0xe1]);
+            out.extend_from_slice(&u16::try_from(seg.len() + 2).unwrap().to_be_bytes());
+            out.extend_from_slice(&seg);
+        }
+        out.extend_from_slice(tail);
+        out
+    }
+
+    fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+        haystack.windows(needle.len()).any(|w| w == needle)
+    }
+
+    #[test]
+    fn a_turned_photo_leaves_its_exif_and_xmp_behind() {
+        let photo = private_phone_jpeg();
+        // The fixture is read as intended: the tags are there and the photo is turned.
+        assert_eq!(jpeg_exif_orientation(&photo), 6);
+        let source = craft_image_codecs::decode(&photo).unwrap();
+        assert!(source.meta.exif.as_deref().is_some_and(|e| contains(e, b"Erika Mustermann")));
+        assert!(source.meta.xmp.as_deref().is_some_and(|x| x.contains("GPSLatitude")));
+        let turned = upright(&photo);
+        assert!(matches!(turned, Cow::Owned(_)));
+        let decoded = craft_image_codecs::decode(&turned).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (20, 60));
+        // The author and the position did not come along, in any segment.
+        assert!(!contains(&turned, b"Erika Mustermann"));
+        assert!(!contains(&turned, b"GPSLatitude"));
+        assert!(!contains(&turned, b"Exif\0\0") && !contains(&turned, b"http://ns.adobe.com/xap/1.0/"));
+        // What the page needs did: the pixels are upright and the resolution turned with them.
+        assert_eq!(jpeg_exif_orientation(&turned), 1);
+        assert_eq!(jfif_density_dpi(&turned), Some((72.0, 144.0)));
     }
 
     fn extended_xmp_chunk() -> Vec<u8> {
