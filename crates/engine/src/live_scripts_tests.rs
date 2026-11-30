@@ -36,10 +36,15 @@ fn widget(name: &str, flags: u32, extra: &str) -> String {
 /// whose page-open action defines the player and starts an interval and whose page-close
 /// action stops it.
 fn animation_pdf() -> Vec<u8> {
+    pdf(&animation_objects())
+}
+
+/// The objects of [`animation_pdf`], the catalog first.
+fn animation_objects() -> Vec<String> {
     let open = "if (typeof on == 'undefined') { var on = 0; var t = null; } \
                 function show(i) { getField('f' + on).display = display.hidden; on = i; getField('f' + on).display = display.visible; } \
                 function step() { show((on + 1) % 3); } t = app.setInterval('step()', 100);";
-    pdf(&[
+    vec![
         "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R 5 0 R 6 0 R 7 0 R] >> >>".into(), // 1
         "<< /Type /Pages /Kids [3 0 R 12 0 R] /Count 2 /MediaBox [0 0 200 300] >>".into(),            // 2
         "<< /Type /Page /Parent 2 0 R /Annots [4 0 R 5 0 R 6 0 R 7 0 R] >>".into(),                   // 3
@@ -52,7 +57,7 @@ fn animation_pdf() -> Vec<u8> {
         fill("0 0 1"),                                                                                // 10
         format!("<< /Length {} >>\nstream\n{open}\nendstream", open.len()),                           // 11
         "<< /Type /Page /Parent 2 0 R >>".into(),                                                     // 12
-    ])
+    ]
 }
 
 const RED: [u8; 4] = [255, 0, 0, 255];
@@ -441,4 +446,102 @@ fn what_scripts_show_on_one_field_stays_off_another_of_the_same_name() {
     assert_eq!(shown(&s, id, 0, 50, 150), GREEN, "the button the timer reached has the icon");
     assert_eq!(shown(&s, id, 0, 150, 150), RED, "the other one of its name keeps its own");
     assert!(!s.get(id).unwrap().dirty, "and the document is as it was");
+}
+
+/// [`animation_pdf`] with an object nothing refers to as its second: a full save leaves it out,
+/// and every object after it gets another number.
+fn animation_with_an_unused_object() -> Vec<u8> {
+    let mut objects: Vec<String> = animation_objects()
+        .iter()
+        .map(|o| {
+            // Each `n 0 R` names the object one further on.
+            let mut parts: Vec<String> = o.split(" 0 R").map(str::to_string).collect();
+            let last = parts.len() - 1;
+            for part in &mut parts[..last] {
+                let digits = part.len() - part.trim_end_matches(|c: char| c.is_ascii_digit()).len();
+                let n: usize = part[part.len() - digits..].parse().unwrap();
+                part.replace_range(part.len() - digits.., &(n + 1).to_string());
+            }
+            parts.join(" 0 R")
+        })
+        .collect();
+    objects.insert(1, "<< /Unused true >>".into());
+    pdf(&objects)
+}
+
+/// The fields' names and objects, in the form's order.
+fn field_objects(s: &Session, id: DocId) -> Vec<(String, u64)> {
+    s.get(id).unwrap().form.iter().map(|f| (f.name.clone(), crate::js::field_object_id(f.obj))).collect()
+}
+
+/// Whether nothing page actions and timers showed is kept for document `id`.
+fn nothing_shown_by_scripts(s: &Session, id: DocId) -> bool {
+    let doc = s.get(id).unwrap();
+    doc.live.shown.is_empty() && doc.live.icons.is_empty()
+}
+
+/// A full save numbers the objects anew, and what page actions and timers showed is kept by
+/// object number: it is forgotten with the save (and the console says so), rather than applied
+/// to whichever objects have those numbers now. An incremental save keeps the numbers and it.
+#[test]
+fn a_full_save_forgets_what_scripts_showed_by_the_old_object_numbers() {
+    let mut s = Session::new();
+    let id = s.open("animation.pdf", None, Arc::new(animation_with_an_unused_object()), None).unwrap();
+    s.show_page(id, 0, 0.0);
+    assert_eq!(s.run_timers(id, 100.0).ran, 1);
+    assert_eq!(shown(&s, id, 0, 100, 150), GREEN);
+    // An edit, so that there is something to save incrementally.
+    s.apply(id, crate::Edit::SetDocumentScript { name: "note".into(), script: Some("var noted = 1;".into()) }).unwrap();
+    let before = field_objects(&s, id);
+    let bytes = s.save_bytes(id).unwrap();
+    s.mark_saved(id, bytes, None).unwrap();
+    assert_eq!(field_objects(&s, id), before, "an incremental save keeps the numbers");
+    assert_eq!((by_scripts(&s, id, "f0"), by_scripts(&s, id, "f1")), (Some(false), Some(true)), "and what the scripts showed");
+    assert_eq!(drawn(&s, id, 0, 100, 150), GREEN);
+    s.take_js_output(id);
+
+    let bytes = s.save_full_bytes(id).unwrap();
+    s.mark_saved(id, bytes, None).unwrap();
+    assert_ne!(field_objects(&s, id), before, "the rewrite numbered the fields anew");
+    assert!(nothing_shown_by_scripts(&s, id), "nothing is kept under the old numbers");
+    for name in ["f0", "f1", "f2", "anim"] {
+        assert_eq!(by_scripts(&s, id, name), None, "{name}");
+    }
+    assert_eq!((shown(&s, id, 0, 100, 150), drawn(&s, id, 0, 100, 150)), (RED, RED), "the frames show as the document has them");
+    assert!(s.take_js_output(id).console.iter().any(|l| l == super::VIEW_RESET_NOTE), "and the console says so");
+}
+
+/// Undo keeps its history across a full save, so it can bring back a graph with the numbers
+/// from before the rewrite: what scripts showed since, and the realm that knows the fields by
+/// number, do not carry over to it.
+#[test]
+fn undo_across_a_full_save_forgets_what_scripts_showed_since() {
+    let mut s = Session::new();
+    let id = s.open("animation.pdf", None, Arc::new(animation_with_an_unused_object()), None).unwrap();
+    s.apply(id, crate::Edit::SetDocumentScript { name: "note".into(), script: Some("var noted = 1;".into()) }).unwrap();
+    let before = field_objects(&s, id);
+    let bytes = s.save_full_bytes(id).unwrap();
+    s.mark_saved(id, bytes, None).unwrap();
+    assert_ne!(field_objects(&s, id), before, "the rewrite numbered the fields anew");
+    // The animation runs against the new numbers.
+    s.show_page(id, 0, 0.0);
+    assert_eq!(s.run_timers(id, 100.0).ran, 1);
+    assert_eq!(shown(&s, id, 0, 100, 150), GREEN);
+    assert!(s.next_timer(id).is_some());
+    s.take_js_output(id);
+
+    s.undo(id).unwrap();
+    assert_eq!(field_objects(&s, id), before, "undo brought the old numbers back");
+    assert!(nothing_shown_by_scripts(&s, id));
+    assert_eq!((shown(&s, id, 0, 100, 150), drawn(&s, id, 0, 100, 150)), (RED, RED));
+    assert_eq!(s.next_timer(id), None, "the realm that knew the fields by the new numbers is gone");
+    assert!(s.take_js_output(id).console.iter().any(|l| l == super::VIEW_RESET_NOTE));
+    // Undo and redo on one side of the save keep what the scripts show.
+    s.show_page(id, 1, 200.0);
+    s.show_page(id, 0, 200.0);
+    assert_eq!(s.run_timers(id, 300.0).ran, 1);
+    s.apply(id, crate::Edit::SetDocumentScript { name: "other".into(), script: Some("var other = 1;".into()) }).unwrap();
+    s.undo(id).unwrap();
+    assert_eq!(shown(&s, id, 0, 100, 150), GREEN);
+    assert!(!nothing_shown_by_scripts(&s, id));
 }

@@ -134,7 +134,7 @@ impl JsOutput {
 
     /// Adds `lines` to the console within [`MAX_CONSOLE_LINES`] and [`MAX_CONSOLE_BYTES`]; what
     /// is past them is left out, which one closing line says.
-    fn say(&mut self, lines: impl IntoIterator<Item = String>) {
+    pub(crate) fn say(&mut self, lines: impl IntoIterator<Item = String>) {
         let note = format!("more console lines were left out: the scripts printed more than {MAX_CONSOLE_LINES} lines or {MAX_CONSOLE_BYTES} bytes");
         // Once the notice is written the console is closed: nothing may follow it, and a later
         // rejection must not add a second copy.

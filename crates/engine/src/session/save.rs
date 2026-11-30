@@ -97,6 +97,10 @@ impl Session {
         }
         doc.dirty = false;
         doc.generation += 1;
+        if renumbered {
+            // What page actions and timers showed names the old numbers, like the realm above.
+            crate::live_scripts::objects_renumbered(doc);
+        }
         let refreshed = if renumbered { Self::refresh_renumbered(doc) } else { Self::refresh(doc) };
         refreshed.inspect_err(|_| Self::show_released(doc))
     }
@@ -150,10 +154,15 @@ impl Session {
             .into_iter()
             .find_map(|k| pdfcraft_cos::Document::open_with_password(base.clone(), k.reopen.as_deref()).ok().map(|c| (c, k)))
             .ok_or_else(|| EditError::Reopen("the saved file can't be opened".into()))?;
+        // The graph left behind may be from the other side of a full save (undo past it).
+        let renumbered = !crate::live_scripts::same_numbering(&editor.cos, &cos);
         editor.cos = cos;
         editor.keys = keys;
         editor.undo.clear();
         editor.redo.clear();
+        if renumbered {
+            crate::live_scripts::objects_renumbered(doc);
+        }
         Self::adopt_keys(doc);
         Self::sync_dirty(doc);
         // The changes whose exits ran are gone with the rest: skip no exit.

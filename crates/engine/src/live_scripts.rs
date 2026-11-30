@@ -88,6 +88,33 @@ impl LiveView {
     }
 }
 
+/// Whether graphs `a` and `b` name their objects by the same numbers: both read from one file,
+/// or one from a file that continues the other's with incremental saves (which keep the earlier
+/// bytes, and with them every object's number). A full rewrite numbers the objects anew.
+pub(crate) fn same_numbering(a: &pdfcraft_cos::Document, b: &pdfcraft_cos::Document) -> bool {
+    let (a, b) = (a.bytes(), b.bytes());
+    std::sync::Arc::ptr_eq(a, b) || a.starts_with(b) || b.starts_with(a)
+}
+
+/// What the console is told when a renumbering took the scripts' view changes away.
+pub(crate) const VIEW_RESET_NOTE: &str = "The document's objects were renumbered (a full save, or undo or redo across one):      what its page actions and timers showed, hid or gave another icon is shown as the document has it again";
+
+/// The working graph of `doc` now names its objects by other numbers than the one page actions
+/// and timers ran against (a full save rewrote the file, or undo, redo or Revert brought back a
+/// graph from the other side of such a save). What they showed is kept by object number
+/// ([`LiveView::shown`], [`LiveView::icons`]), and a number may now belong to another field or
+/// to no icon at all, so it is forgotten, which the console says: the fields show as the document
+/// has them. No map from the old numbers to the new ones exists to carry it over (a save is
+/// handed the written bytes only). Call it before the view is rebuilt from the new graph.
+pub(crate) fn objects_renumbered(doc: &mut Document) {
+    if doc.live.shown.is_empty() && doc.live.icons.is_empty() {
+        return;
+    }
+    doc.live.shown.clear();
+    doc.live.icons.clear();
+    doc.js_output.say([VIEW_RESET_NOTE.to_string()]);
+}
+
 /// What running a document's page actions or timers did, for the viewer.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ScriptRun {

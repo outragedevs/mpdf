@@ -392,10 +392,12 @@ impl Session {
         let doc = self.doc_mut(id)?;
         let editor = doc.editor.as_mut().ok_or(EditError::NothingToUndo)?;
         let (label, prev, keys, scope) = editor.undo.pop().ok_or(EditError::NothingToUndo)?;
+        let renumbered = !crate::live_scripts::same_numbering(&editor.cos, &prev);
         let current = std::mem::replace(&mut editor.cos, prev);
         let current_keys = std::mem::replace(&mut editor.keys, keys);
         editor.redo.push((label.clone(), current, current_keys, scope));
         Self::adopt_keys(doc);
+        Self::restored_renumbered(doc, renumbered);
         let refreshed = guard(|| Self::refresh_restored(doc, scope)).unwrap_or_else(|m| Err(EditError::Reopen(m)));
         if let Err(e) = refreshed {
             if let Some(ed) = doc.editor.as_mut()
@@ -429,10 +431,12 @@ impl Session {
         let doc = self.doc_mut(id)?;
         let editor = doc.editor.as_mut().ok_or(EditError::NothingToRedo)?;
         let (label, next, keys, scope) = editor.redo.pop().ok_or(EditError::NothingToRedo)?;
+        let renumbered = !crate::live_scripts::same_numbering(&editor.cos, &next);
         let current = std::mem::replace(&mut editor.cos, next);
         let current_keys = std::mem::replace(&mut editor.keys, keys);
         editor.undo.push((label.clone(), current, current_keys, scope));
         Self::adopt_keys(doc);
+        Self::restored_renumbered(doc, renumbered);
         let refreshed = guard(|| Self::refresh_restored(doc, scope)).unwrap_or_else(|m| Err(EditError::Reopen(m)));
         if let Err(e) = refreshed {
             if let Some(ed) = doc.editor.as_mut()
@@ -459,6 +463,17 @@ impl Session {
         doc.xfa_exited.clear();
         doc.generation += 1;
         Ok(label)
+    }
+
+    /// Undo or redo brought back a graph. The history survives a full save, which numbers the
+    /// objects anew, so the graph may be from the other side of one (`renumbered`): then the
+    /// script realm, which knows fields and icons by their numbers, starts afresh, and what page
+    /// actions and timers showed is forgotten, as after the save itself ([`Session::mark_saved`]).
+    fn restored_renumbered(doc: &mut Document, renumbered: bool) {
+        if renumbered {
+            js::replace_runtime(&mut doc.js_runtime);
+            crate::live_scripts::objects_renumbered(doc);
+        }
     }
 
     /// Unsaved when the working graph is not the last opened or saved file. Undo back to that
