@@ -361,3 +361,32 @@ fn a_new_viewer_renderer_keeps_what_the_scripts_show() {
 
     assert_eq!(printed(&s, id, 0, 100, 150), RED, "printing and export still draw the document");
 }
+
+/// A time-out the document sets as it opens (its `/OpenAction`) waits its delay from when the
+/// viewer first looks, on the viewer's clock: that clock has been running since the app
+/// started, and the time-out must not count from its zero and fall due at once.
+#[test]
+fn a_timer_set_while_opening_counts_from_the_viewers_first_look() {
+    let out = pdf(&[
+        "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R] >> \
+         /OpenAction << /S /JavaScript /JS (app.setTimeOut\\('getField\\(\"f0\"\\).value = \"late\";', 500\\);) >> >>"
+            .into(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 200 300] >>".into(),
+        "<< /Type /Page /Parent 2 0 R /Annots [4 0 R] >>".into(),
+        "<< /Type /Annot /Subtype /Widget /FT /Tx /T (f0) /Rect [50 100 150 200] /P 3 0 R >>".into(),
+    ]);
+    let mut s = Session::new();
+    let id = s.open("opening.pdf", None, Arc::new(out), None).unwrap();
+    assert_eq!(s.next_timer(id), Some(500.0), "set while opening, before any viewer looked");
+    // The app has been running for a minute when the document's first frame is drawn.
+    s.show_page(id, 0, 60_000.0);
+    assert_eq!(s.next_timer(id), Some(60_500.0));
+    assert_eq!(s.run_timers(id, 60_000.0).ran, 0, "not at the first look");
+    assert_eq!(s.run_timers(id, 60_499.0).ran, 0);
+    assert_eq!(s.run_timers(id, 60_500.0).ran, 1, "after its delay");
+    // A timer set once the viewer looks counts from the clock as before, and is not moved again.
+    s.run_javascript(id, "app.setTimeOut('1', 100);", None).unwrap();
+    assert_eq!(s.next_timer(id), Some(60_600.0));
+    s.show_page(id, 0, 60_550.0);
+    assert_eq!(s.next_timer(id), Some(60_600.0));
+}

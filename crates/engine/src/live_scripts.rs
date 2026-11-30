@@ -42,9 +42,26 @@ pub(crate) struct LiveView {
     /// The caller's clock when it last looked, in milliseconds: a timer a button or the
     /// console sets counts from here.
     clock: f64,
+    /// Whether the caller has said what time it is yet ([`LiveView::look`]).
+    clocked: bool,
 }
 
 impl LiveView {
+    /// The caller looks at `now_ms` on its clock. The scripts a document runs as it opens run
+    /// before any caller has looked, so the timers they set count from zero, which is no time
+    /// on a viewer's clock (it has been running since the app started): the first look moves
+    /// them onto it. Without this an opening time-out would fall due at that first look,
+    /// however long its delay, in any app that has been open longer than the delay.
+    fn look(&mut self, now_ms: f64) {
+        if !self.clocked && now_ms.is_finite() {
+            self.clocked = true;
+            for timer in &mut self.timers {
+                timer.at += now_ms - self.clock;
+            }
+        }
+        self.clock = now_ms;
+    }
+
     /// The timers, unless the realm that set them was replaced since.
     fn timers(&mut self, runtime: &Runtime) -> &mut Vec<Due> {
         if self.timers_of.as_ref().and_then(std::sync::Weak::upgrade).is_none_or(|r| !std::sync::Arc::ptr_eq(&r, runtime)) {
@@ -327,7 +344,7 @@ impl Session {
         let mut run = ScriptRun::default();
         let js_off = self.js_off;
         let Some(doc) = self.docs.iter_mut().find(|d| d.id == id) else { return run };
-        doc.live.clock = now_ms;
+        doc.live.look(now_ms);
         if js_off || doc.live.page == Some(page) || doc.xfa_template.is_some() {
             return run;
         }
@@ -370,14 +387,14 @@ impl Session {
     pub fn run_timers_at_most(&mut self, id: DocId, now_ms: f64, max: usize) -> ScriptRun {
         let mut run = ScriptRun::default();
         if let Some(doc) = self.docs.iter_mut().find(|d| d.id == id) {
-            doc.live.clock = now_ms;
+            doc.live.look(now_ms);
         }
         for _ in 0..max.min(MAX_TIMER_RUNS) {
             if self.js_off {
                 break;
             }
             let Some(doc) = self.docs.iter_mut().find(|d| d.id == id) else { break };
-            doc.live.clock = now_ms;
+            doc.live.look(now_ms);
             let runtime = doc.js_runtime.clone();
             let timers = doc.live.timers(&runtime);
             let Some(i) = timers.iter().enumerate().filter(|(_, d)| d.at <= now_ms).min_by(|a, b| a.1.at.total_cmp(&b.1.at)).map(|(i, _)| i) else {
