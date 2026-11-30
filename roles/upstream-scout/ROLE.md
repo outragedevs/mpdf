@@ -23,9 +23,9 @@ checkout of `main`. A start from another branch would hand over that branch's wh
 Everything else is read from git at run time, from the commits being compared, never from memory
 and never from the checkout.
 
-Before the start the project lead fetches `upstream`, and its tags into a namespace of their own,
-so that a tag made in this fork is never taken for an upstream release:
-`git fetch upstream 'refs/tags/*:refs/upstream-tags/*'`.
+Before the start the project lead fetches upstream's main line, and its tags into a namespace of
+their own, so that a tag made in this fork is never taken for an upstream release:
+`git fetch upstream '+refs/heads/main:refs/remotes/upstream/main' 'refs/tags/*:refs/upstream-tags/*'`.
 
 At the start, resolve everything to commit ids once, and use only those ids afterwards; a branch
 or a tag may move while the run lasts:
@@ -35,8 +35,11 @@ or a tag may move while the run lasts:
   `git for-each-ref --format='%(refname:short) %(objectname) %(*objectname)' refs/upstream-tags`
   (for an annotated tag the last id is the commit). A stable release is a tag of the form
   `vX.Y.Z` with nothing after it; a nightly or a release candidate is not a release to carry over;
-- `<base>` = the newest stable release whose commit is an ancestor of `<ours>`
-  (`git merge-base --is-ancestor <release> <ours>`): the release this fork stands on.
+- `<base>` = the release this fork stands on, from `git show <ours>:upstream-release.rev`
+  (one line: the release tag and its commit id). Whoever carries a release over updates that
+  file in the same pull request. It is a file and not a look at the history because a release
+  carried over by hand need not leave the tagged commit in `main`. Check it against the
+  upstream tag of the same name; if the ids differ, or the file is missing, stop and say so.
 
 Then:
 
@@ -46,8 +49,12 @@ Then:
 - what a release contains is the range between two consecutive stable releases
   (`git log <previous>..<next>`), starting at `<base>`. This fork carries releases over one by
   one, so the report is ordered by release;
-- what upstream has not released yet is `git log <newest stable release>..<theirs>`. List it
-  separately and do not recommend it as a release;
+- what upstream has not released yet: `git log --cherry-pick --right-only --no-merges
+  <newest stable release>...<theirs>`. A release cut on its own branch repeats main-line changes
+  under other commit ids; `--cherry-pick` leaves out the commits whose change the release
+  already has. Look at what remains before calling it unreleased: a commit that only differs in
+  how it reached the release (a version bump made again, a merge) is history, not a pending
+  change. List unreleased changes separately and do not recommend them as a release;
 - what this fork changed on purpose: `git show <ours>:README.md`;
 - the translations revision this fork builds with: `git show <ours>:craft-i18n.rev`.
 
