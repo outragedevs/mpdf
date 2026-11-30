@@ -301,3 +301,63 @@ fn a_script_refused_before_it_runs_keeps_the_pages_timers() {
     assert!(refused.error.is_some(), "the script is refused");
     assert_eq!(s.next_timer(id), Some(10.0), "and the interval still runs");
 }
+
+/// RGBA at PDF point (x, y) on `page` from the viewer's own renderer, the one the pages on
+/// screen come from (`shown` asks a renderer made for the test).
+fn drawn(s: &Session, id: DocId, page: usize, x: u32, y: u32) -> [u8; 4] {
+    let doc = s.get(id).unwrap();
+    doc.renderer.set_queue(vec![pdfcraft_render::RenderRequest {
+        page,
+        kind: pdfcraft_render::RequestKind::Pixels,
+        scale: 1.0,
+        ..Default::default()
+    }]);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let out = loop {
+        if let Some(out) = doc.renderer.try_recv() {
+            break out;
+        }
+        assert!(std::time::Instant::now() < deadline, "page render did not finish");
+        std::thread::yield_now();
+    };
+    assert!(out.error.is_none(), "{:?}", out.error);
+    let i = (((300 - y) * out.width + x) * 4) as usize;
+    out.rgba[i..i + 4].try_into().unwrap()
+}
+
+/// Whatever makes the viewer a new renderer (hiding the comments, reading colours, an edit, its
+/// undo) draws the fields as the scripts left them, which is what the hit test goes by.
+#[test]
+fn a_new_viewer_renderer_keeps_what_the_scripts_show() {
+    let mut s = Session::new();
+    let id = s.open("animation.pdf", None, Arc::new(animation_pdf()), None).unwrap();
+    assert_eq!(drawn(&s, id, 0, 100, 150), RED);
+    s.show_page(id, 0, 0.0);
+    s.run_timers(id, 100.0);
+    assert_eq!(drawn(&s, id, 0, 100, 150), GREEN, "the timer's frame");
+    let agrees = |s: &Session, what: &str| {
+        let doc = s.get(id).unwrap();
+        assert_eq!((doc.shown_by_scripts("f0"), doc.shown_by_scripts("f1")), (Some(false), Some(true)), "{what}: the hit test's frame");
+        assert_eq!(drawn(s, id, 0, 100, 150), GREEN, "{what}: the frame drawn is the one presses go to");
+    };
+
+    assert!(s.set_hide_comments(id, true));
+    agrees(&s, "comments hidden");
+    assert!(s.set_hide_comments(id, false));
+    agrees(&s, "comments shown again");
+
+    // Reading colours repaint the frame, so it is compared with the screen's own configuration.
+    assert!(s.set_reading_colors(id, pdfcraft_render::ReadingColors::WHITE_ON_BLACK));
+    assert_eq!(drawn(&s, id, 0, 100, 150), shown(&s, id, 0, 100, 150), "reading colours: the scripts' frame, recoloured");
+    assert_ne!(drawn(&s, id, 0, 100, 150), printed(&s, id, 0, 100, 150));
+    assert!(s.set_reading_colors(id, pdfcraft_render::ReadingColors::default()));
+    agrees(&s, "reading colours off again");
+
+    // An edit of the page and its undo rebuild the renderer too.
+    s.apply(id, crate::Edit::RotatePages { pages: vec![1], degrees: 90 }).unwrap();
+    agrees(&s, "after an edit");
+    s.undo(id).unwrap();
+    agrees(&s, "after its undo");
+
+    assert_eq!(printed(&s, id, 0, 100, 150), RED, "printing and export still draw the document");
+}

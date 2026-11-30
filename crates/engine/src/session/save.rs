@@ -290,7 +290,7 @@ impl Session {
         let mut signatures = signatures_of(&editor.cos, &doc.bytes, &doc.trust, &doc.sig_cache);
         doc.display = display_bytes(Some(editor), &doc.bytes, &mut signatures, &doc.captions);
         doc.signatures = Arc::new(signatures);
-        doc.renderer = RenderPool::new(doc.display.clone(), render_threads(), display_config(&doc.config));
+        doc.renderer = RenderPool::new(doc.display.clone(), render_threads(), crate::live_scripts::screen_config(doc));
     }
 
     /// The words the caption of a named-layer signature appearance is drawn with
@@ -320,7 +320,7 @@ impl Session {
         let Some(editor) = doc.editor.as_mut() else { return };
         let signatures = Arc::make_mut(&mut doc.signatures);
         doc.display = display_bytes(Some(editor), &doc.bytes, signatures, &doc.captions);
-        doc.renderer = RenderPool::new(doc.display.clone(), render_threads(), display_config(&doc.config));
+        doc.renderer = RenderPool::new(doc.display.clone(), render_threads(), crate::live_scripts::screen_config(doc));
     }
 
     /// The signing time as a PDF date in local time with its offset (`D:…+02'00'`).
