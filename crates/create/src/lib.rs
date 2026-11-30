@@ -310,6 +310,41 @@ fn jpeg_image(probe: craft_image_codecs::jpeg_probe::JpegProbe, data: Vec<u8>, d
     Embedded { dict: d, data, filtered: true, smask: None, icc: probe.icc, px: (probe.width, probe.height), dpi: dpi.unwrap_or(probe.dpi) }
 }
 
+/// Why [`eight_bit_samples`] has no samples to give.
+#[derive(Debug, PartialEq, Eq)]
+enum SampleError {
+    /// The samples are neither 8-bit nor 16-bit integers.
+    Unsupported,
+    /// The 8-bit copy of 16-bit samples could not be allocated.
+    Memory,
+}
+
+/// The samples of a decoded image at eight bits each, as an image in a PDF made here has them:
+/// 8-bit samples as the decoder left them, 16-bit samples as their high bytes.
+///
+/// The high bytes are read from the decoder's own buffer straight into the one buffer they
+/// need, which is asked for fallibly: a 16-bit scan is hundreds of megabytes, the decoder's
+/// limit covers the decoded buffer only, and a copy that can't be had must be an error the
+/// user reads, not the end of the process. (`Image::to_u16_samples` would copy every sample
+/// first, a second buffer as large as the decoded one, and abort when either can't be had.)
+fn eight_bit_samples(img: &craft_image_codecs::Image) -> Result<std::borrow::Cow<'_, [u8]>, SampleError> {
+    match img.sample_type() {
+        craft_image_codecs::SampleType::U8 => Ok(std::borrow::Cow::Borrowed(img.data())),
+        craft_image_codecs::SampleType::U16 => high_bytes(img.data()).map(std::borrow::Cow::Owned),
+        _ => Err(SampleError::Unsupported),
+    }
+}
+
+/// The high byte of each 16-bit sample in `samples` (two bytes each, in this machine's order,
+/// as the decoder stores them), in a buffer of exactly that size, asked for fallibly.
+fn high_bytes(samples: &[u8]) -> Result<Vec<u8>, SampleError> {
+    let (pairs, _) = samples.as_chunks::<2>();
+    let mut out = Vec::new();
+    out.try_reserve_exact(pairs.len()).map_err(|_| SampleError::Memory)?;
+    out.extend(pairs.iter().map(|pair| (u16::from_ne_bytes(*pair) >> 8) as u8));
+    Ok(out)
+}
+
 fn png_image(name: &str, bytes: &[u8]) -> Result<Embedded, CreateError> {
     let bad = |m: String| CreateError::Image(name.into(), m);
     let opts = craft_image_codecs::DecodeOptions {
@@ -330,13 +365,13 @@ fn png_image(name: &str, bytes: &[u8]) -> Result<Embedded, CreateError> {
         craft_image_codecs::ChannelLayout::Rgba => (4, "DeviceRGB"),
         _ => return Err(bad("unexpected palette output".into())),
     };
-    let data: std::borrow::Cow<'_, [u8]> = if let Some(u8s) = img.as_u8() {
-        std::borrow::Cow::Borrowed(u8s)
-    } else if let Some(u16s) = img.to_u16_samples() {
-        std::borrow::Cow::Owned(u16s.into_iter().map(|v| (v >> 8) as u8).collect())
-    } else {
-        return Err(bad("expected 8-bit or 16-bit PNG samples".into()));
-    };
+    let data = eight_bit_samples(&img).map_err(|e| {
+        bad(match e {
+            SampleError::Memory => "not enough memory for this image",
+            SampleError::Unsupported => "expected 8-bit or 16-bit PNG samples",
+        }
+        .into())
+    })?;
     let has_alpha = channels == 2 || channels == 4;
     let colour_n = if has_alpha { channels - 1 } else { channels };
     let mut colour = Vec::new();
@@ -551,13 +586,13 @@ fn tiff_pages_within(name: &str, bytes: &[u8], wanted: usize, budget: usize) -> 
         let img = craft_image_codecs::decode_tiff_page(bytes, idx, &opts).map_err(|e| bad(e.to_string()))?;
         let (w, h) = (img.width(), img.height());
         let dpi = img.meta.dpi.map(|(x, y)| (f64::from(x), f64::from(y))).filter(|&(x, y)| x > 0.0 && y > 0.0).unwrap_or((72.0, 72.0));
-        let data_buf: std::borrow::Cow<'_, [u8]> = if let Some(u8s) = img.as_u8() {
-            std::borrow::Cow::Borrowed(u8s)
-        } else if let Some(u16s) = img.to_u16_samples() {
-            std::borrow::Cow::Owned(u16s.into_iter().map(|v| (v >> 8) as u8).collect())
-        } else {
-            return Err(bad("this TIFF sample format isn't supported".into()));
-        };
+        let data_buf = eight_bit_samples(&img).map_err(|e| {
+            bad(match e {
+                SampleError::Memory => "not enough memory for this image",
+                SampleError::Unsupported => "this TIFF sample format isn't supported",
+            }
+            .into())
+        })?;
         let data = data_buf.as_ref();
         let page = match img.layout() {
             L::Gray if tiff_page_is_bilevel(bytes, p.ifd_offset) => {

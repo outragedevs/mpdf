@@ -33,6 +33,54 @@ fn png_bytes(alpha: bool) -> Vec<u8> {
     craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap()
 }
 
+/// A 16-bit PNG is embedded at eight bits, its samples' high bytes, colour and transparency
+/// alike, and so is a 16-bit TIFF.
+#[test]
+fn sixteen_bit_images_are_embedded_as_their_high_bytes() {
+    use craft_image_codecs::{ChannelLayout, EncodeOptions, Format, Image, SampleType};
+    // Two pixels: the high and low bytes differ, so taking the wrong one shows.
+    let rgba: [u16; 8] = [0x1234, 0x5678, 0x9ABC, 0x00FF, 0xFEDC, 0xBA98, 0x7654, 0xFF00];
+    let png =
+        craft_image_codecs::encode(&Image::from_u16(2, 1, ChannelLayout::Rgba, &rgba).unwrap(), Format::Png, &EncodeOptions::default()).unwrap();
+    // The fixture is what it is meant to be: the decoder hands out 16-bit samples.
+    assert_eq!(craft_image_codecs::decode(&png).unwrap().sample_type(), SampleType::U16);
+    let grey: [u16; 2] = [0x1234, 0xFEDC];
+    let tiff =
+        craft_image_codecs::encode(&Image::from_u16(2, 1, ChannelLayout::Gray, &grey).unwrap(), Format::Tiff, &EncodeOptions::default()).unwrap();
+    assert_eq!(craft_image_codecs::decode(&tiff).unwrap().sample_type(), SampleType::U16);
+
+    let doc = reopen(&from_images(&[("deep.png".into(), png), ("deep.tif".into(), tiff)]).unwrap());
+    let image = image_stream(&doc, 0);
+    assert_eq!(image.dict.int(b"BitsPerComponent"), Some(8));
+    assert_eq!(image.decoded().unwrap(), [0x12, 0x56, 0x9A, 0xFE, 0xBA, 0x76]);
+    let Object::Stream(mask) = (*doc.resolve(image.dict.get(b"SMask").unwrap())).clone() else { panic!("no soft mask") };
+    assert_eq!(mask.decoded().unwrap(), [0x00, 0xFF]);
+    let image = image_stream(&doc, 1);
+    assert_eq!((image.dict.int(b"BitsPerComponent"), image.decoded().unwrap()), (Some(8), vec![0x12, 0xFE]));
+}
+
+/// Sixteen-bit samples become eight-bit ones in one buffer of exactly their number, asked for
+/// fallibly and filled from the decoder's own. They were copied whole first (a second buffer
+/// as large as the decoded picture) and the eight-bit buffer was collected after that, both
+/// past the decoder's limit and both aborting the process when the memory isn't there.
+#[test]
+fn sixteen_bit_samples_are_narrowed_without_a_copy_of_them() {
+    use craft_image_codecs::{ChannelLayout, Image};
+    let deep = Image::from_u16(3, 1, ChannelLayout::Gray, &[0x0102, 0xA0B0, 0xFFFF]).unwrap();
+    let Ok(std::borrow::Cow::Owned(narrow)) = eight_bit_samples(&deep) else { panic!("16-bit samples are narrowed") };
+    assert_eq!((narrow.as_slice(), narrow.capacity()), (&[0x01, 0xA0, 0xFF][..], 3), "the high bytes, in a buffer of their size");
+    // Eight-bit samples are the decoder's own, not a copy.
+    let plain = Image::from_u8(3, 1, ChannelLayout::Gray, vec![1, 2, 3]).unwrap();
+    assert!(matches!(eight_bit_samples(&plain), Ok(std::borrow::Cow::Borrowed([1, 2, 3]))));
+    // Other samples are refused, not misread.
+    let float = Image::from_f32(1, 1, ChannelLayout::Gray, &[0.5]).unwrap();
+    assert_eq!(eight_bit_samples(&float).err(), Some(SampleError::Unsupported));
+    // No import path copies the decoded samples out before narrowing them: the accessor that
+    // does allocates a second buffer of the decoded size, infallibly.
+    let code = include_str!("lib.rs");
+    assert!(!code.contains(".to_u16_samples()"), "16-bit samples are read through `eight_bit_samples`");
+}
+
 /// A minimal baseline JPEG header (SOI, JFIF at 300 dpi, SOF0 3×2 RGB, EOI). Only the headers
 /// matter: the data is embedded as is.
 fn jpeg_bytes() -> Vec<u8> {
