@@ -64,7 +64,8 @@ impl Automation {
 
     /// The profiles that can be named: the system's, or, when file access is confined, those in
     /// the read root or `--root` (as `text_font_files` does), each file checked against it, links
-    /// followed, before it is read.
+    /// followed, before it is read. With both, the folder is the one of the two that lies inside
+    /// the other, and each file is checked against both.
     fn installed_profiles(&self) -> Result<Vec<colour::InstalledProfile>> {
         let Some(roots) = &self.roots else {
             let Some(root) = &self.root else { return Ok(colour::installed_profiles()) };
@@ -74,8 +75,15 @@ impl Automation {
         let read = roots
             .read_root()
             .ok_or_else(|| failed("automation filesystem access is not granted: read authority is absent: installed colour profiles"))?;
-        let folders = vec![self.resolve(&read.to_string_lossy(), false)?];
-        let inside = |path: &std::path::Path| roots.check(&path.to_string_lossy(), crate::file_access::Access::Read).is_ok();
+        // `resolve` holds a path to `--root` and to the read root. The read root passes when it is
+        // inside `--root` (or there is none); when `--root` is the narrower one, that is the folder.
+        // Folders that share nothing are refused, saying which is outside which.
+        let folder = self.resolve(&read.to_string_lossy(), false).or_else(|outside| match &self.root {
+            Some(root) => self.resolve(&root.to_string_lossy(), false).map_err(|_| outside),
+            None => Err(outside),
+        })?;
+        let folders = vec![folder];
+        let inside = |path: &std::path::Path| self.resolve(&path.to_string_lossy(), false).is_ok();
         Ok(colour::installed_profiles_where(&folders, &inside))
     }
 
