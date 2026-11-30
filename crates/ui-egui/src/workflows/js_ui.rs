@@ -8,11 +8,70 @@ use pdfcraft_engine::{DocId, Edit};
 use crate::theme::{self, Tokens};
 use crate::{PdfCraftApp, widgets};
 
+/// Most lines of output the JavaScript console keeps, and most bytes of them. A document's
+/// timer can write a line (or fail with an error) again and again for as long as the document is
+/// read, also while the console is closed, and the console lays out every line it has: without
+/// these limits a document left open would grow the app's memory, and the console's frame time,
+/// without end. Past either limit the oldest lines go.
+const MAX_CONSOLE_LINES: usize = 2_000;
+const MAX_CONSOLE_BYTES: usize = 512 * 1024;
+
 /// The JavaScript console: the input and the output so far.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct JsConsole {
     pub input: String,
+    /// The output, oldest first. Added to with [`JsConsole::say`], which keeps it within
+    /// [`MAX_CONSOLE_LINES`] and [`MAX_CONSOLE_BYTES`].
     pub log: Vec<String>,
+    /// Older lines were dropped to stay within the limits; the console says so above the rest.
+    pub truncated: bool,
+}
+
+impl JsConsole {
+    /// Add one line of output.
+    pub fn say(&mut self, line: String) {
+        self.say_all([line]);
+    }
+
+    /// Add lines of output, then drop the oldest lines past the limits.
+    pub fn say_all(&mut self, lines: impl IntoIterator<Item = String>) {
+        self.log.extend(lines);
+        // A single line over the byte limit is cut (at a character), so the newest line always
+        // stays and the limit holds all the same.
+        if let Some(last) = self.log.last_mut()
+            && last.len() > MAX_CONSOLE_BYTES
+        {
+            let mut end = MAX_CONSOLE_BYTES;
+            while !last.is_char_boundary(end) {
+                end = end.saturating_sub(1);
+            }
+            last.truncate(end);
+            self.truncated = true;
+        }
+        // The newest lines that fit both limits stay.
+        let mut bytes = 0usize;
+        let kept = self
+            .log
+            .iter()
+            .rev()
+            .take(MAX_CONSOLE_LINES)
+            .take_while(|line| {
+                bytes = bytes.saturating_add(line.len());
+                bytes <= MAX_CONSOLE_BYTES
+            })
+            .count();
+        let dropped = self.log.len().saturating_sub(kept);
+        if dropped > 0 {
+            self.log.drain(..dropped);
+            self.truncated = true;
+        }
+    }
+
+    /// Empty the output (the console's Clear).
+    pub fn clear(&mut self) {
+        self.log.clear();
+        self.truncated = false;
+    }
 }
 
 /// Document JavaScripts: the script being edited.
@@ -64,10 +123,7 @@ impl PdfCraftApp {
         if out.is_empty() {
             return;
         }
-        self.js_console.log.extend(out.console.iter().cloned());
-        for e in &out.errors {
-            self.js_console.log.push(format!("Error: {e}"));
-        }
+        self.js_console.say_all(out.console.iter().cloned().chain(out.errors.iter().map(|e| format!("Error: {e}"))));
         for r in out.requests {
             match r {
                 Request::Print => {
@@ -397,7 +453,7 @@ impl PdfCraftApp {
         if script.trim().is_empty() {
             return;
         }
-        self.js_console.log.push(format!("> {}", script.trim()));
+        self.js_console.say(format!("> {}", script.trim()));
         match self.session.run_javascript(id, &script, None) {
             Ok(o) => {
                 if let Some(info) = self.session.get(id).map(|d| d.info.clone()) {
@@ -407,11 +463,11 @@ impl PdfCraftApp {
                 let out = JsOutput { alerts: o.alerts, console: o.console, requests: o.requests, errors: Vec::new(), doc_errors: Vec::new() };
                 self.handle_js(id, out);
                 match error {
-                    Some(e) => self.js_console.log.push(format!("Error: {e}")),
-                    None => self.js_console.log.extend(result),
+                    Some(e) => self.js_console.say(format!("Error: {e}")),
+                    None => self.js_console.say_all(result),
                 }
             }
-            Err(e) => self.js_console.log.push(format!("Error: {e}")),
+            Err(e) => self.js_console.say(format!("Error: {e}")),
         }
     }
 }
@@ -450,6 +506,9 @@ pub(crate) fn console_body(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: &Tokens)
             if app.js_console.log.is_empty() {
                 ui.label(egui::RichText::new(tl!("Output appears here.")).color(t.text_muted));
             }
+            if app.js_console.truncated {
+                ui.label(egui::RichText::new(tl!("Earlier output was left out to keep the console small.")).small().color(t.text_muted));
+            }
             for line in &app.js_console.log {
                 ui.label(egui::RichText::new(line).monospace());
             }
@@ -468,7 +527,7 @@ pub(crate) fn console_body(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: &Tokens)
     ui.add_space(8.0);
     match buttons(ui, "Run", &["Close", "Clear"]).as_deref() {
         Some("Run") => app.run_console(),
-        Some("Clear") => app.js_console.log.clear(),
+        Some("Clear") => app.js_console.clear(),
         Some("Close") => return true,
         _ if run_key => app.run_console(),
         _ => {}
@@ -532,6 +591,43 @@ pub(crate) use crate::dialogs::preferences::{
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The console keeps the newest output within its limits of lines and of bytes, and says
+    /// that older output went; Clear starts over.
+    #[test]
+    fn the_console_keeps_the_newest_output_within_its_limits() {
+        let mut console = JsConsole::default();
+        for i in 0..MAX_CONSOLE_LINES + 500 {
+            console.say(format!("tick {i}"));
+            assert!(console.log.len() <= MAX_CONSOLE_LINES);
+        }
+        assert_eq!(console.log.len(), MAX_CONSOLE_LINES);
+        assert_eq!(console.log.first().map(String::as_str), Some("tick 500"));
+        assert_eq!(console.log.last().map(String::as_str), Some(format!("tick {}", MAX_CONSOLE_LINES + 499).as_str()));
+        assert!(console.truncated);
+        console.clear();
+        assert!(console.log.is_empty() && !console.truncated);
+
+        // Few lines, but long ones: the bytes are limited too.
+        console.say_all((0..10).map(|i| format!("{i}{}", "x".repeat(100 * 1024))));
+        let bytes: usize = console.log.iter().map(String::len).sum();
+        assert!(bytes <= MAX_CONSOLE_BYTES, "{bytes}");
+        assert_eq!(console.log.len(), 5);
+        assert!(console.log.last().is_some_and(|l| l.starts_with('9')), "the newest stay");
+        assert!(console.truncated);
+
+        // One line over the limit by itself is cut at a character, not dropped.
+        console.clear();
+        console.say("é".repeat(MAX_CONSOLE_BYTES));
+        assert_eq!(console.log.len(), 1);
+        assert!(console.log[0].len() <= MAX_CONSOLE_BYTES && console.log[0].chars().all(|c| c == 'é'));
+        assert!(console.truncated);
+
+        // Output within the limits is all kept, and nothing is said to be missing.
+        console.clear();
+        console.say_all(["a".to_string(), "b".to_string()]);
+        assert_eq!((console.log.as_slice(), console.truncated), (["a".to_string(), "b".to_string()].as_slice(), false));
+    }
 
     #[test]
     fn date_language_names_fall_back_when_the_native_name_cannot_be_drawn() {

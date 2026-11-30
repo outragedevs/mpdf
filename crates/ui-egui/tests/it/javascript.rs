@@ -75,6 +75,30 @@ fn console_runs_scripts_against_the_document() {
     assert!(h.state().js_console.log.is_empty(), "{:?} {:?}", h.state().js_console.log, h.state().dialog);
 }
 
+/// A document's timer can write to the console for as long as the document is read, also while
+/// the console is closed: the console keeps the newest output, within a limit, and says that
+/// older output was left out.
+#[test]
+fn output_arriving_without_end_does_not_grow_the_console_without_end() {
+    let mut h = harness();
+    let id = h.state().active_ids().unwrap().1;
+    for i in 0..10_000 {
+        let out = pdfcraft_engine::js::JsOutput { console: vec![format!("tick {i}")], errors: vec![format!("failed {i}")], ..Default::default() };
+        h.state_mut().handle_js(id, out);
+    }
+    let console = &h.state().js_console;
+    assert_eq!(console.log.len(), 2_000, "the limit, not all 20,000 lines");
+    assert_eq!(console.log.last().map(String::as_str), Some("Error: failed 9999"), "the newest stay");
+    assert!(console.truncated);
+    assert!(h.state_mut().execute("tools.js_console"));
+    h.run_steps(2);
+    h.get_by_label("Earlier output was left out to keep the console small.");
+    h.get_by_label("Clear").click();
+    h.run_steps(2);
+    assert!(h.query_by_label("Earlier output was left out to keep the console small.").is_none());
+    assert!(h.state().js_console.log.is_empty());
+}
+
 /// A button's script fills a field and its message takes the toast.
 #[test]
 fn button_scripts_run_and_alert() {

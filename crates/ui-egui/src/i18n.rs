@@ -635,6 +635,7 @@ const LOCAL_DE: &[(&str, &str)] = &[
         "Pages {pages} changed after an image was put behind their text, so their own white backdrops stay off. They look the same on white paper.",
         "Die Seiten {pages} wurden geändert, nachdem ein Bild hinter den Text gelegt wurde; ihre eigenen weißen Hintergründe bleiben deshalb aus. Auf weißem Papier sehen sie gleich aus.",
     ),
+    ("Earlier output was left out to keep the console small.", "Ältere Ausgaben wurden ausgelassen, damit die Konsole klein bleibt."),
 ];
 
 /// This fork's own translation of `s`, for a string the catalogs returned untranslated.
