@@ -849,3 +849,32 @@ fn waiting_actions_of_a_deleted_page_are_dropped() {
     assert_eq!(s.show_page(id, 1, 20.0).output.console, ["close A"]);
     assert_eq!(s.show_page(id, 1, 30.0).output.console, ["open C"]);
 }
+
+/// A page action on a widget runs for the field that widget belongs to, also when another
+/// field object has the same name: `event.target` is the widget's own field, not the first of
+/// the name.
+#[test]
+fn a_widgets_page_action_targets_its_own_field_among_fields_of_one_name() {
+    let button = |rect: &str, extra: &str| {
+        format!("<< /Type /Annot /Subtype /Widget /FT /Btn /Ff 65536 /T (dup) /F 4 /Rect [{rect}] /P 3 0 R /AP << /N 6 0 R >> {extra} >>")
+    };
+    let out = pdf(&[
+        "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R 5 0 R] >> >>".into(), // 1
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 200 300] >>".into(),       // 2
+        "<< /Type /Page /Parent 2 0 R /Annots [4 0 R 5 0 R] >>".into(),                   // 3
+        button("0 200 100 300", ""),                                                      // 4
+        button("100 200 200 300", "/AA << /PO << /S /JavaScript /JS (event.target.display = display.hidden;) >> >>"), // 5
+        fill("1 0 0"),                                                                    // 6
+    ]);
+    let mut s = Session::new().with_automatic_scripts(true);
+    let id = s.open("twins.pdf", None, Arc::new(out), None).unwrap();
+    let dup: Vec<_> = s.get(id).unwrap().form.iter().filter(|f| f.name == "dup").cloned().collect();
+    assert_eq!(dup.len(), 2, "two field objects under one name");
+    let run = s.show_page(id, 0, 0.0);
+    assert!(run.output.errors.is_empty() && run.actions == 1, "{run:?}");
+    const PAPER: [u8; 4] = [255, 255, 255, 255];
+    assert_eq!(shown(&s, id, 0, 150, 250), PAPER, "the field whose widget carries the action is hidden");
+    assert_eq!(shown(&s, id, 0, 50, 250), RED, "the first field of the name is not");
+    let doc = s.get(id).unwrap();
+    assert_eq!((doc.shown_by_scripts(&dup[0]), doc.shown_by_scripts(&dup[1])), (None, Some(false)));
+}

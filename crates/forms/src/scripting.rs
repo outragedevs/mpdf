@@ -638,6 +638,9 @@ pub enum PageEvent {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PageScript {
     pub field: Option<String>,
+    /// That field's object, when the widget is one of a field the form reads ([`crate::fields`]):
+    /// two field objects can share a name, and the script's `event.target` is this one.
+    pub field_object: Option<pdfcraft_cos::ObjRef>,
     pub script: String,
 }
 
@@ -727,23 +730,34 @@ pub fn page_scripts_within(doc: &Document, page: usize, event: PageEvent, budget
     if let Some(action) = additional(pd).and_then(|aa| aa.get(own).cloned())
         && let Some(script) = javascript(doc, &action, &mut streams).and_then(|s| budget.keep(s))
     {
-        out.push(PageScript { field: None, script });
+        out.push(PageScript { field: None, field_object: None, script });
     }
+    // The field each widget belongs to, read once and only when a widget has a page action.
+    let mut owners: Option<std::collections::HashMap<pdfcraft_cos::ObjRef, pdfcraft_cos::ObjRef>> = None;
     let annots = pd.get(b"Annots").map(|a| doc.resolve(a)).and_then(|a| a.as_array().cloned()).unwrap_or_default();
     budget.annotations_unread = budget.annotations_unread.saturating_add(annots.len().saturating_sub(MAX_PAGE_ANNOTATIONS));
     for item in annots.iter().take(MAX_PAGE_ANNOTATIONS) {
         let annot = doc.resolve(item);
         let Some(ad) = annot.as_dict() else { continue };
         let Some(aa) = additional(ad) else { continue };
-        let field = match item {
-            Object::Ref(r) if ad.name(b"Subtype") == Some(b"Widget".as_slice()) => crate::qualified_name(doc, *r),
+        let widget = match item {
+            Object::Ref(r) if ad.name(b"Subtype") == Some(b"Widget".as_slice()) => Some(*r),
             _ => None,
         };
+        let field = widget.and_then(|r| crate::qualified_name(doc, r));
+        let mut field_object = None;
         for k in keys {
             if let Some(action) = aa.get(k)
                 && let Some(script) = javascript(doc, action, &mut streams).and_then(|s| budget.keep(s))
             {
-                out.push(PageScript { field: field.clone(), script });
+                if field_object.is_none()
+                    && let Some(widget) = widget
+                {
+                    let owners =
+                        owners.get_or_insert_with(|| crate::fields(doc).iter().flat_map(|f| f.widgets.iter().map(move |w| (w.obj, f.obj))).collect());
+                    field_object = owners.get(&widget).copied();
+                }
+                out.push(PageScript { field: field.clone(), field_object, script });
             }
         }
     }

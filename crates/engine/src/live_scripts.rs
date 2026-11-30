@@ -58,6 +58,9 @@ struct PageAction {
     /// ([`follow_page`]).
     page: pdfcraft_cos::ObjRef,
     field: Option<String>,
+    /// That field's object ([`field_object_id`]), which the script's `event.target` is: by
+    /// name alone it would be the first field of the name, when several share it.
+    target_id: Option<u64>,
     script: String,
 }
 
@@ -622,7 +625,13 @@ impl Session {
         let mut budget = pdfcraft_forms::PageScriptBudget::default();
         let mut queue = std::collections::VecDeque::new();
         let action = |event: &'static str, page: pdfcraft_cos::ObjRef| {
-            move |s: pdfcraft_forms::PageScript| PageAction { event, page, field: s.field, script: s.script }
+            move |s: pdfcraft_forms::PageScript| PageAction {
+                event,
+                page,
+                field: s.field,
+                target_id: s.field_object.map(field_object_id),
+                script: s.script,
+            }
         };
         if let Some((p, object)) = before {
             queue.extend(pdfcraft_forms::page_scripts_within(&cos, p, PageEvent::Close, &mut budget).into_iter().map(action("Close", object)));
@@ -695,7 +704,17 @@ impl Session {
             }
             let Some(doc) = self.docs.iter_mut().find(|d| d.id == id) else { break };
             let Some(action) = doc.live.queue.pop_front() else { break };
-            let event = pdfcraft_js::Event { kind: "Page".into(), target: action.field, ..pdfcraft_js::Event::doc(action.event) };
+            // The field went since the action was queued (deleted, with the widget that
+            // carried the action): there is nothing left to run it for.
+            if action.target_id.is_some_and(|field| !doc.form.iter().any(|f| field_object_id(f.obj) == field)) {
+                continue;
+            }
+            let event = pdfcraft_js::Event {
+                kind: "Page".into(),
+                target: action.field,
+                target_id: action.target_id,
+                ..pdfcraft_js::Event::doc(action.event)
+            };
             let ran_away = self.live_step(id, &action.script, event, None, &mut run);
             run.actions += 1;
             // An action that did not come to an end cost the script worker's whole limit. A page
