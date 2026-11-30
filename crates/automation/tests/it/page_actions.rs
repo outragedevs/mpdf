@@ -226,3 +226,26 @@ fn doc_open_runs_no_open_action_unless_automatic_scripts_are_turned_on() {
     assert_eq!(seen(&mut a, id), json!("number undefined undefined"));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// `js_enabled` reads both of its arguments before it sets either. A call whose `automatic` is
+/// no boolean is refused with JavaScript still on and the open document's script state (a
+/// global, here) as it was: `enabled: false` was applied first, which replaced the runtime of
+/// every open document before the error was returned.
+#[test]
+fn js_enabled_refused_for_one_argument_changes_nothing() {
+    let pdf = "%PDF-1.7\n1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n\
+               2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 300 400] >> endobj\n\
+               3 0 obj << /Type /Page /Parent 2 0 R >> endobj\n\
+               trailer << /Root 1 0 R >>\n%%EOF";
+    let dir = std::env::temp_dir().join(format!("pdfcraft-js-enabled-args-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("plain.pdf"), pdf).unwrap();
+    let mut a = Automation::new().with_root(&dir).unwrap();
+    let id = tool(&mut a, "doc_open", json!({ "path": "plain.pdf" }))["doc"].as_u64().unwrap();
+    tool(&mut a, "js_run", json!({ "doc": id, "script": "var kept = 7;" }));
+    assert!(a.call("js_enabled", &json!({ "enabled": false, "automatic": "yes" })).is_err());
+    assert!(a.call("js_enabled", &json!({ "enabled": "no", "automatic": true })).is_err());
+    assert_eq!(tool(&mut a, "js_enabled", json!({})), json!({ "enabled": true, "automatic": false }));
+    assert_eq!(tool(&mut a, "js_run", json!({ "doc": id, "script": "typeof kept" }))["result"], json!("number"));
+    let _ = std::fs::remove_dir_all(&dir);
+}

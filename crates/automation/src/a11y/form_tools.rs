@@ -384,12 +384,16 @@ impl Automation {
     }
 
     pub(crate) fn js_enabled(&mut self, a: &Args) -> Result<Value> {
-        if let Some(on) = a.opt_bool("enabled")? {
+        // Both are read before either is set: turning JavaScript off replaces every open
+        // document's script runtime (its globals and timers are gone), which a call refused
+        // for its other argument must not have done.
+        let (enabled, automatic) = (a.opt_bool("enabled")?, a.opt_bool("automatic")?);
+        if let Some(on) = enabled {
             self.session.set_javascript(on);
         }
         // Scripts documents run on their own (as they open, around saving and printing): off
         // unless asked for here. `js_page` and `js_advance` ask by name and need no switch.
-        if let Some(on) = a.opt_bool("automatic")? {
+        if let Some(on) = automatic {
             self.session.set_automatic_scripts(on);
         }
         Ok(json!({ "enabled": self.session.javascript(), "automatic": self.session.automatic_scripts() }))
