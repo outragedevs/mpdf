@@ -199,10 +199,11 @@ fn same_file(a: &Path, b: &Path) -> bool {
 /// move is a hard link (which fails atomically when `new` exists) and then the removal of `old`;
 /// if `old` can't be removed the new name is taken away again, so a failure never leaves both. Where
 /// hard links are not available (FAT/exFAT, some network shares, or any other error that means the
-/// link can't be made) the system's own no-replace rename is used ([`rename_exclusive`]); where
-/// there is none the move is refused, never made by checking and then renaming, which would
-/// replace a file created in between. The same file under another letter case is plainly renamed
-/// (nothing to replace).
+/// link can't be made) the system's own no-replace rename is used ([`rename_exclusive`]), and where
+/// there is none the new name is claimed first and the file renamed onto that claim
+/// ([`rename_over_placeholder`]). The move is never made by checking and then renaming, which
+/// would replace a file created in between. The same file under another letter case is plainly
+/// renamed (nothing to replace).
 fn move_no_replace(old: &Path, new: &Path) -> std::io::Result<()> {
     if same_file(old, new) {
         return std::fs::rename(old, new);
@@ -216,7 +217,8 @@ fn move_no_replace(old: &Path, new: &Path) -> std::io::Result<()> {
     }
 }
 
-/// Why a move is refused where nothing can make it without the risk of replacing a file.
+/// Why the confined move is refused where nothing can make it without the risk of replacing a file.
+#[cfg(target_os = "linux")]
 fn no_safe_move() -> std::io::Error {
     std::io::Error::new(
         std::io::ErrorKind::Unsupported,
@@ -226,7 +228,7 @@ fn no_safe_move() -> std::io::Error {
 
 /// Rename `old` to `new` in one step that fails (`AlreadyExists`) when `new` is taken: Linux's
 /// `renameat2(RENAME_NOREPLACE)` and macOS's `renameatx_np(RENAME_EXCL)`. A file system that does
-/// not take them (FAT and exFAT on macOS) refuses ([`no_safe_move`]).
+/// not take them (FAT and exFAT on macOS) gets [`rename_over_placeholder`].
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn rename_exclusive(old: &Path, new: &Path) -> std::io::Result<()> {
     use rustix::fs::{CWD, RenameFlags, renameat_with};
@@ -234,14 +236,61 @@ fn rename_exclusive(old: &Path, new: &Path) -> std::io::Result<()> {
     // macOS answers `ENOTSUP` on FAT and exFAT, a different number from `EOPNOTSUPP` there and the
     // same one on Linux, so these are compared, not matched (one pattern would be unreachable).
     let unsupported = [Errno::INVAL, Errno::NOSYS, Errno::OPNOTSUPP, Errno::NOTSUP];
-    renameat_with(CWD, old, CWD, new, RenameFlags::NOREPLACE).map_err(|e| if unsupported.contains(&e) { no_safe_move() } else { e.into() })
+    match renameat_with(CWD, old, CWD, new, RenameFlags::NOREPLACE) {
+        Err(e) if unsupported.contains(&e) => rename_over_placeholder(old, new),
+        done => done.map_err(Into::into),
+    }
 }
 
 /// Windows has a no-replace move (`MoveFileExW` without `MOVEFILE_REPLACE_EXISTING`), but std does
-/// not expose it and calling it needs `unsafe`, which this workspace forbids: the move is refused.
+/// not expose it and calling it needs `unsafe`, which this workspace forbids: the new name is
+/// claimed and renamed onto ([`rename_over_placeholder`]). Without a file system (wasm) that fails
+/// at its first step with the system's own error.
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn rename_exclusive(_old: &Path, _new: &Path) -> std::io::Result<()> {
-    Err(no_safe_move())
+fn rename_exclusive(old: &Path, new: &Path) -> std::io::Result<()> {
+    rename_over_placeholder(old, new)
+}
+
+/// Whether `path` is an empty regular file, itself (a link is not): what the placeholder of
+/// [`rename_over_placeholder`] is for as long as nobody else touched the name.
+fn is_empty_file(path: &Path) -> bool {
+    path.symlink_metadata().is_ok_and(|m| m.file_type().is_file() && m.len() == 0)
+}
+
+/// Move `old` to `new` with std alone, for where neither a hard link nor a no-replace rename can
+/// be had: claim the name `new` with an empty file of our own, then rename `old` onto that file.
+///
+/// Guard: the claim. `create_new` makes the placeholder only when nothing has the name, a link
+/// (also one that leads nowhere) included, in one step of the file system, so a name that is
+/// taken, or taken by another program at this very moment, is answered `AlreadyExists` and that
+/// program's file stays as it is. That is what a check followed by `std::fs::rename` can't give:
+/// `rename` replaces whatever has the name. From the claim on, the only file `rename` is meant to
+/// replace is our own empty one. Since `old` exists, the claim also fails when `new` is `old`
+/// under another spelling the file system folds (letter case, Unicode form): the placeholder is
+/// never the document itself.
+///
+/// What is left open: between the claim and the rename another program can delete or replace our
+/// placeholder and put its own file there, and the rename then replaces that file. Safe std has
+/// nothing that closes this: there is no rename that names the file it expects to replace, and
+/// holding the placeholder open so that nobody can replace it (Windows, no sharing) also stops
+/// our own rename onto it. So the window is kept to the two calls below, and the name is looked
+/// at once more right before the rename: anything but an empty file there (content written to
+/// it, a link, a folder) is somebody else's and is refused. Only a program that swaps our empty
+/// file for its own empty one inside those two calls loses that file.
+///
+/// A rename that fails takes the placeholder away again, under the same condition (still an
+/// empty file), so a failure leaves no stray name and never deletes what another program wrote.
+fn rename_over_placeholder(old: &Path, new: &Path) -> std::io::Result<()> {
+    // Closed at once: Windows does not rename onto a file somebody holds open.
+    drop(std::fs::OpenOptions::new().write(true).create_new(true).open(new)?);
+    if !is_empty_file(new) {
+        return Err(std::io::ErrorKind::AlreadyExists.into());
+    }
+    std::fs::rename(old, new).inspect_err(|_| {
+        if is_empty_file(new) {
+            let _ = std::fs::remove_file(new);
+        }
+    })
 }
 
 /// The move made below a folder, without following a link (Linux only; see
@@ -480,7 +529,7 @@ mod tests {
         move_no_replace(&old, &new).unwrap();
         assert!(!old.exists(), "the old name is gone");
         assert_eq!(std::fs::read(&new).unwrap(), b"mine");
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "one name is left");
+        assert_eq!(names_in(&dir), ["new.pdf"], "one name is left");
         // The same file under another letter case is renamed, not refused.
         move_no_replace(&new, &dir.join("NEW.pdf")).unwrap();
         assert_eq!(std::fs::read(dir.join("NEW.pdf")).unwrap(), b"mine");
@@ -569,11 +618,112 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The confined move on Linux still refuses where neither a no-replace rename nor a hard link
+    /// can be had; everywhere else the move claims the name first (the tests below).
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_move_that_cannot_be_made_safely_says_what_to_do() {
         let err = no_safe_move();
         assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
         assert!(err.to_string().contains("without the risk of replacing") && err.to_string().contains("file manager"), "{err}");
+    }
+
+    /// The names in `dir`, sorted, without the `._name` companions macOS writes next to a file
+    /// on drives that keep no extended attributes (FAT, exFAT).
+    fn names_in(dir: &Path) -> Vec<String> {
+        let mut names: Vec<_> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        names.retain(|n| !n.starts_with("._"));
+        names.sort();
+        names
+    }
+
+    fn placeholder_dir(what: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("pdfcraft-rename-placeholder-{what}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// The move for drives with neither hard links nor a no-replace rename (and for Windows
+    /// wherever hard links fail): a free name is taken, and exactly one name is left.
+    #[test]
+    fn the_move_over_a_placeholder_takes_a_free_name() {
+        let dir = placeholder_dir("free");
+        let (old, new) = (dir.join("old.pdf"), dir.join("new.pdf"));
+        std::fs::write(&old, b"mine").unwrap();
+        rename_over_placeholder(&old, &new).unwrap();
+        assert!(!old.exists(), "the old name is gone");
+        assert_eq!(std::fs::read(&new).unwrap(), b"mine");
+        assert_eq!(names_in(&dir), ["new.pdf"], "one name is left");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_move_over_a_placeholder_refuses_a_taken_name() {
+        let dir = placeholder_dir("taken");
+        let (old, new) = (dir.join("old.pdf"), dir.join("new.pdf"));
+        std::fs::write(&old, b"mine").unwrap();
+        // Another program's file, also an empty one: it is theirs, not our placeholder.
+        for theirs in [&b"theirs"[..], b""] {
+            std::fs::write(&new, theirs).unwrap();
+            let err = rename_over_placeholder(&old, &new).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists, "{err}");
+            assert_eq!(std::fs::read(&new).unwrap(), theirs, "the other file is untouched");
+            assert_eq!(std::fs::read(&old).unwrap(), b"mine", "and nothing was moved");
+        }
+        // A folder has its name too, and so has a link, wherever it leads.
+        std::fs::remove_file(&new).unwrap();
+        std::fs::create_dir(&new).unwrap();
+        assert_eq!(rename_over_placeholder(&old, &new).unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
+        assert!(new.is_dir() && old.exists());
+        #[cfg(unix)]
+        {
+            std::fs::remove_dir(&new).unwrap();
+            // Not every file system has links (FAT): where one can't be made there is none to refuse.
+            if std::os::unix::fs::symlink(dir.join("missing.pdf"), &new).is_ok() {
+                assert_eq!(rename_over_placeholder(&old, &new).unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
+                assert!(new.symlink_metadata().unwrap().file_type().is_symlink() && old.exists());
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_move_over_a_placeholder_leaves_no_name_behind() {
+        let dir = placeholder_dir("failed");
+        // The document is gone (moved away by another program): the name is claimed, the rename
+        // fails, and the claim is taken away again.
+        let (old, new) = (dir.join("old.pdf"), dir.join("new.pdf"));
+        let err = rename_over_placeholder(&old, &new).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound, "{err}");
+        assert!(new.symlink_metadata().is_err(), "the placeholder is removed");
+        assert!(names_in(&dir).is_empty());
+        // The same through the whole move: a folder can't be hard linked, and can't be renamed
+        // onto a file either.
+        std::fs::create_dir(&old).unwrap();
+        assert!(rename_over_placeholder(&old, &new).is_err());
+        assert!(old.is_dir() && new.symlink_metadata().is_err(), "the placeholder is removed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Another letter case of the document's own name is never claimed with a placeholder: the
+    /// whole move sees one file and renames it, and the claim alone finds the name taken.
+    #[test]
+    fn a_case_only_move_makes_no_placeholder() {
+        let dir = placeholder_dir("case");
+        let (old, new) = (dir.join("report.pdf"), dir.join("Report.pdf"));
+        std::fs::write(&old, b"mine").unwrap();
+        // Where case is told apart the two names are two files, and this is an ordinary move.
+        let folds_case = new.exists();
+        if folds_case {
+            let err = rename_over_placeholder(&old, &new).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists, "{err}");
+            assert_eq!(std::fs::read(&old).unwrap(), b"mine", "the document is not emptied");
+        }
+        move_no_replace(&old, &new).unwrap();
+        assert_eq!(names_in(&dir), ["Report.pdf"], "one name, in the new case");
+        assert_eq!(std::fs::read(&new).unwrap(), b"mine");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(target_os = "linux")]
