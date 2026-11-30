@@ -30,7 +30,11 @@ disagree, this section wins.
   default (`Session::set_automatic_scripts`; the one gate is `Session::runs_unasked` in
   `crates/engine/src/live_scripts.rs`). Scripts the reader asks for (a button, a link, a field
   being filled in, the console, the `js_*` tools) are not affected. New code that runs a
-  document's script unasked asks that gate first.
+  document's script unasked asks that gate first. The one deliberate exception is an XFA
+  form's opening scripts (`xfa::on_open` in `crates/engine/src/open.rs`): they run with this
+  setting off, because the form is not laid out or filled correctly without them, and only the
+  main JavaScript switch stops them. With the setting off they change the form alone; their
+  message boxes, beep and highlight setting go to the console (`why/live-scripts-off.md`).
 - **Licences.** `IJG` is allowed in this fork by the owner's decision of 2026-11-30, in addition
   to the allowlist below: it covers JPEG code that derives from the Independent JPEG Group's
   library. No other identifier is added this way without the owner's decision.

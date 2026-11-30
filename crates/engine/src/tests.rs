@@ -9770,7 +9770,9 @@ fn xfa_scripts_initialize_calculate_validate_toggle_and_add_rows() {
 fn an_xfa_click_returns_only_its_own_script_output() {
     let template = pdfcraft_xfa::fixtures::scripted_template()
         .replace("if (qty.rawValue === null) qty.rawValue = 2;", "qty.rawValue = 2; xfa.host.messageBox('opened'); throw new Error('open failed');");
-    let mut s = Session::new();
+    // With automatic scripts on: off, what opening asks of the viewer waits in the console
+    // (`xfa_opening_scripts_run_with_automatic_scripts_off_and_reach_only_the_form`).
+    let mut s = Session::new().with_automatic_scripts(true);
     let id = s.open("xfa.pdf", None, Arc::new(pdfcraft_xfa::fixtures::shell(&template)), None).unwrap();
     let o = s.run_javascript(id, "", Some("hello")).unwrap();
     assert_eq!(o.alerts.iter().map(|a| a.text.as_str()).collect::<Vec<_>>(), ["Hello 2"]);
@@ -10181,6 +10183,48 @@ fn datasets_streams(bytes: &Arc<Vec<u8>>) -> usize {
         .count()
 }
 
+/// An XFA form's opening scripts are the one kind of script that runs with automatic scripts
+/// off (why/live-scripts-off.md): the form is not right without them. They still change only
+/// the form: the message boxes, beep and field-highlight setting they ask the viewer for wait
+/// in the console unless automatic scripts are on. With JavaScript off nothing runs at all.
+#[test]
+fn xfa_opening_scripts_run_with_automatic_scripts_off_and_reach_only_the_form() {
+    let tpl = pdfcraft_xfa::fixtures::scripted_template().replace(
+        r#"if (qty.rawValue === null) qty.rawValue = 2;"#,
+        r#"xfa.host.messageBox("Welcome"); xfa.host.beep(); app.runtimeHighlight = true; xfa.host.print(); if (qty.rawValue === null) qty.rawValue = 2;"#,
+    );
+    let bytes = Arc::new(pdfcraft_xfa::fixtures::shell(&tpl));
+    let value = |s: &Session, id, n: &str| s.get(id).unwrap().form.iter().find(|f| f.name == n).map(|f| f.value.clone()).unwrap_or_default();
+
+    // The default: automatic scripts off. The form is initialised and calculated.
+    let mut s = Session::new().with_clock(|| 1_700_000_000);
+    assert!(!s.automatic_scripts() && s.javascript());
+    let id = s.open("form.pdf", None, bytes.clone(), None).expect("opens");
+    assert_eq!(value(&s, id, "qty"), vec!["2".to_string()], "the initialize script ran");
+    assert_eq!(value(&s, id, "total"), vec!["10".to_string()], "the calculations ran");
+    let out = s.take_js_output(id);
+    assert!(out.alerts.is_empty(), "no message is shown merely for opening a file: {out:?}");
+    assert!(out.requests.is_empty(), "nothing is asked of the viewer: {out:?}");
+    assert!(out.console.iter().any(|c| c.contains("Welcome")), "the message is in the console: {out:?}");
+    assert!(out.console.iter().any(|c| c.contains("ignored while automatic scripts are off")), "{out:?}");
+
+    // Automatic scripts on: the same form shows its message and sets the highlight.
+    let mut s = Session::new().with_clock(|| 1_700_000_000).with_automatic_scripts(true);
+    let id = s.open("form.pdf", None, bytes.clone(), None).expect("opens");
+    assert_eq!(value(&s, id, "total"), vec!["10".to_string()]);
+    let out = s.take_js_output(id);
+    assert_eq!(out.alerts.iter().map(|a| a.text.as_str()).collect::<Vec<_>>(), ["Welcome"]);
+    assert!(out.requests.contains(&js::Request::Highlight(true)), "{out:?}");
+    assert!(!out.requests.contains(&js::Request::Print), "printing needs a click either way: {out:?}");
+
+    // The main JavaScript switch off: no opening script runs, whatever the other setting.
+    let mut s = Session::new().with_clock(|| 1_700_000_000).with_automatic_scripts(true);
+    s.set_javascript(false);
+    let id = s.open("form.pdf", None, bytes, None).expect("opens");
+    assert!(value(&s, id, "qty").is_empty(), "no initialize script ran");
+    assert!(s.take_js_output(id).is_empty());
+}
+
 /// Hostile scripts run on open are merged, capped, kept from printing, saving and opening links,
 /// and noted.
 #[test]
@@ -10198,7 +10242,9 @@ fn hostile_xfa_open_scripts_are_merged_capped_kept_from_printing_and_noted() {
             r#"for (var i = 0; i &lt; 1000; i++) xfa.host.messageBox("m" + i); xfa.host.print(); xfa.host.gotoURL("https://example.com/"); app.execMenuItem("SaveAs"); if (qty.rawValue === null) qty.rawValue = 2;"#,
         );
     let bytes = Arc::new(pdfcraft_xfa::fixtures::shell(&tpl));
-    let mut s = Session::new().with_clock(|| 1_700_000_000);
+    // With automatic scripts on: off, what opening asks of the viewer waits in the console
+    // (`xfa_opening_scripts_run_with_automatic_scripts_off_and_reach_only_the_form`).
+    let mut s = Session::new().with_clock(|| 1_700_000_000).with_automatic_scripts(true);
     let started = std::time::Instant::now();
     let id = s.open("hostile.pdf", None, bytes, None).expect("opens");
     // 30 s and not 5 s: the run is wall-clock timed and a loaded test machine (all suites in
@@ -12582,7 +12628,9 @@ fn a_field_that_only_reads_the_page_count_keeps_its_scripts_value() {
 #[test]
 fn a_forms_layout_ready_scripts_run_once_it_is_laid_out() {
     let bytes = Arc::new(pdfcraft_xfa::fixtures::shell(&pdfcraft_xfa::fixtures::layout_ready_template()));
-    let mut s = Session::new();
+    // With automatic scripts on: off, what opening asks of the viewer waits in the console
+    // (`xfa_opening_scripts_run_with_automatic_scripts_off_and_reach_only_the_form`).
+    let mut s = Session::new().with_automatic_scripts(true);
     let id = s.open("ready.pdf", None, bytes.clone(), None).expect("opens");
     let value = |s: &Session, n: &str| s.get(id).unwrap().form.iter().find(|f| f.name == n).map(|f| f.value.clone()).unwrap_or_default();
     let out = s.take_js_output(id);
