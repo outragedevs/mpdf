@@ -195,3 +195,34 @@ fn js_page_runs_every_action_of_a_page_with_many() {
     assert_eq!(out["result"], json!("40"), "{out}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Scripts a document runs on its own are off by default: `doc_open` runs no open action. The
+/// tools that ask for page actions and timers by name still run them, and `js_enabled`'s
+/// `automatic` turns the rest on for documents opened after it.
+#[test]
+fn doc_open_runs_no_open_action_unless_automatic_scripts_are_turned_on() {
+    let pdf = "%PDF-1.7\n1 0 obj << /Type /Catalog /Pages 2 0 R /OpenAction << /S /JavaScript /JS (var opened = 1;) >> >> endobj\n\
+               2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 300 400] >> endobj\n\
+               3 0 obj << /Type /Page /Parent 2 0 R /AA << /O << /S /JavaScript /JS (var paged = 1; app.setTimeOut\\('var timed = 1;', 10\\);) >> >> >> endobj\n\
+               trailer << /Root 1 0 R >>\n%%EOF";
+    let dir = std::env::temp_dir().join(format!("pdfcraft-automatic-scripts-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("auto.pdf"), pdf).unwrap();
+    let mut a = Automation::new().with_root(&dir).unwrap();
+    assert_eq!(tool(&mut a, "js_enabled", json!({})), json!({ "enabled": true, "automatic": false }));
+    let seen = |a: &mut Automation, id: u64| {
+        tool(a, "js_run", json!({ "doc": id, "script": "[typeof opened, typeof paged, typeof timed].join(' ')" }))["result"].clone()
+    };
+    let id = tool(&mut a, "doc_open", json!({ "path": "auto.pdf" }))["doc"].as_u64().unwrap();
+    assert_eq!(seen(&mut a, id), json!("undefined undefined undefined"));
+    // Asked for by name, the page's actions and the timer they set run.
+    let out = tool(&mut a, "js_page", json!({ "doc": id, "page": 1 }));
+    assert_eq!(out["next_timer_in_ms"], json!(10.0), "{out}");
+    assert_eq!(tool(&mut a, "js_advance", json!({ "doc": id, "ms": 10 }))["ran"], json!(1));
+    assert_eq!(seen(&mut a, id), json!("undefined number number"));
+
+    assert_eq!(tool(&mut a, "js_enabled", json!({ "automatic": true }))["automatic"], json!(true));
+    let id = tool(&mut a, "doc_open", json!({ "path": "auto.pdf" }))["doc"].as_u64().unwrap();
+    assert_eq!(seen(&mut a, id), json!("number undefined undefined"));
+    let _ = std::fs::remove_dir_all(&dir);
+}

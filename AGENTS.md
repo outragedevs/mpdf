@@ -24,6 +24,13 @@ disagree, this section wins.
   `outragedevs/craft-libs` (branch `mpdf/render-fixes`), which carries three rendering fixes on
   top of the revision upstream pins (`vendor/README.md`). When the upstream pin moves, the fixes
   are rebased onto it first.
+- **Scripts a document runs on its own are off.** What a document's JavaScript does without
+  being asked (on opening, around saving and printing, page open and close actions, timers) runs
+  only with Preferences ▸ JavaScript ▸ Run scripts in documents automatically, which is off by
+  default (`Session::set_automatic_scripts`; the one gate is `Session::runs_unasked` in
+  `crates/engine/src/live_scripts.rs`). Scripts the reader asks for (a button, a link, a field
+  being filled in, the console, the `js_*` tools) are not affected. New code that runs a
+  document's script unasked asks that gate first.
 - **Licences.** `IJG` is allowed in this fork by the owner's decision of 2026-11-30, in addition
   to the allowlist below: it covers JPEG code that derives from the Independent JPEG Group's
   library. No other identifier is added this way without the owner's decision.

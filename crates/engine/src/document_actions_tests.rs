@@ -53,7 +53,7 @@ fn the_open_action_runs_once_on_opening_in_the_document_realm() {
             "<< /S /JavaScript /JS (var opened = 0;) >>",
         ],
     );
-    let mut s = Session::new();
+    let mut s = Session::new().with_automatic_scripts(true);
     let id = s.open("open.pdf", None, Arc::new(bytes), None).unwrap();
     assert_eq!(log(&s, id), "Doc/Open/1");
     assert!(s.take_js_output(id).errors.is_empty());
@@ -74,7 +74,7 @@ fn an_open_action_chain_runs_in_order_and_a_cycle_runs_each_action_once() {
             "<< /S /JavaScript /JS (seen.push\\('b'\\);) /Next 7 0 R >>",
         ],
     );
-    let mut s = Session::new();
+    let mut s = Session::new().with_automatic_scripts(true);
     let id = s.open("chain.pdf", None, Arc::new(bytes), None).unwrap();
     assert_eq!(log(&s, id), "abc");
 }
@@ -84,7 +84,7 @@ fn an_open_action_chain_runs_in_order_and_a_cycle_runs_each_action_once() {
 #[test]
 fn an_open_action_may_not_open_a_url_or_print() {
     let bytes = form("/OpenAction << /S /JavaScript /JS (app.launchURL\\('https://example.com'\\); this.print\\(\\); this.pageNum = 0;) >>", &[]);
-    let mut s = Session::new();
+    let mut s = Session::new().with_automatic_scripts(true);
     let id = s.open("asks.pdf", None, Arc::new(bytes), None).unwrap();
     let out = s.take_js_output(id);
     assert_eq!(out.requests, [crate::js::Request::GoToPage(0)], "{out:?}");
@@ -94,7 +94,7 @@ fn an_open_action_may_not_open_a_url_or_print() {
 #[test]
 fn the_open_action_does_not_run_with_javascript_off() {
     let bytes = form("/OpenAction << /S /JavaScript /JS (getField\\('log'\\).value = 'ran';) >>", &[]);
-    let mut s = Session::new();
+    let mut s = Session::new().with_automatic_scripts(true);
     s.set_javascript(false);
     let id = s.open("off.pdf", None, Arc::new(bytes), None).unwrap();
     assert_eq!(log(&s, id), "");
@@ -108,7 +108,7 @@ fn revert_runs_the_open_action_again_in_a_fresh_realm() {
         "/OpenAction << /S /JavaScript /JS (if \\(typeof runs == 'undefined'\\) var runs = 0; runs++; getField\\('log'\\).value = 'run ' + runs;) >>",
         &[],
     );
-    let mut s = Session::new();
+    let mut s = Session::new().with_automatic_scripts(true);
     let id = s.open("revert.pdf", None, Arc::new(bytes), None).unwrap();
     assert_eq!(log(&s, id), "run 1");
     s.run_javascript(id, "getField('log').value = 'typed';", None).unwrap();
@@ -124,13 +124,13 @@ fn will_save_changes_what_is_saved_and_a_failing_one_does_not_stop_the_save() {
         "/Names << /JavaScript << /Names [(init) 6 0 R] >> >> /AA << /WS << /S /JavaScript /JS (saves++; getField\\('log'\\).value = event.name + ' ' + saves;) >> >>",
         &["<< /S /JavaScript /JS (var saves = 0;) >>"],
     );
-    let mut s = Session::new();
+    let mut s = Session::new().with_automatic_scripts(true);
     let id = s.open("save.pdf", None, Arc::new(bytes), None).unwrap();
     let out = s.run_document_actions(id, DocumentScriptEvent::WillSave);
     assert!(out.errors.is_empty(), "{out:?}");
     assert_eq!(log(&s, id), "WillSave 1");
     let saved = s.save_bytes(id).unwrap();
-    let mut reopened = Session::new();
+    let mut reopened = Session::new().with_automatic_scripts(true);
     reopened.set_javascript(false);
     let again = reopened.open("saved.pdf", None, saved, None).unwrap();
     assert_eq!(log(&reopened, again), "WillSave 1");
@@ -146,7 +146,7 @@ fn will_save_changes_what_is_saved_and_a_failing_one_does_not_stop_the_save() {
 #[test]
 fn will_print_runs_in_the_document_realm() {
     let bytes = form("/AA << /WP << /S /JavaScript /JS (getField\\('log'\\).value = event.name;) >> >>", &[]);
-    let mut s = Session::new();
+    let mut s = Session::new().with_automatic_scripts(true);
     let id = s.open("print.pdf", None, Arc::new(bytes), None).unwrap();
     assert!(s.run_document_actions(id, DocumentScriptEvent::WillSave).is_empty(), "no Will Save action: nothing runs");
     assert_eq!(log(&s, id), "");
@@ -184,7 +184,7 @@ fn triggers_form() -> Vec<u8> {
 fn pointer_and_focus_triggers_run_the_widget_scripts() {
     use crate::js::FieldFocus;
     use pdfcraft_forms::Trigger;
-    let mut s = Session::new();
+    let mut s = Session::new().with_automatic_scripts(true);
     let id = s.open("hot.pdf", None, Arc::new(triggers_form()), None).unwrap();
     assert!(s.field_trigger(id, "hot", 0, Trigger::MouseEnter).unwrap());
     assert!(s.field_focus(id, "hot", 0, FieldFocus::Enter).unwrap());
@@ -204,7 +204,7 @@ fn pointer_and_focus_triggers_run_the_widget_scripts() {
 fn only_a_click_trigger_may_print() {
     use crate::js::{FieldFocus, Request};
     use pdfcraft_forms::Trigger;
-    let mut s = Session::new();
+    let mut s = Session::new().with_automatic_scripts(true);
     let id = s.open("hot.pdf", None, Arc::new(triggers_form()), None).unwrap();
     s.field_trigger(id, "hot", 0, Trigger::MouseDown).unwrap();
     assert_eq!(s.take_js_output(id).requests, [Request::Print]);
@@ -229,7 +229,7 @@ fn set_items_and_set_action_are_written_to_the_document() {
         "<< /Type /Annot /Subtype /Widget /FT /Ch /Ff 131072 /T (size) /Opt [(Small) (Large)] /V (Large) /Rect [20 200 180 220] /P 3 0 R /F 4 >>"
             .into(),
     ];
-    let mut s = Session::new();
+    let mut s = Session::new().with_automatic_scripts(true);
     let id = s.open("items.pdf", None, Arc::new(pdf_of(&objs)), None).unwrap();
     let out = s
         .run_javascript(
@@ -250,7 +250,7 @@ fn set_items_and_set_action_are_written_to_the_document() {
     assert_eq!(s.get(id).unwrap().form.iter().find(|f| f.name == "size").unwrap().options[0].1, "Small", "undone");
     s.redo(id).unwrap();
     let saved = s.save_bytes(id).unwrap();
-    let mut again = Session::new();
+    let mut again = Session::new().with_automatic_scripts(true);
     let reopened = again.open("saved.pdf", None, saved, None).unwrap();
     let size = again.get(reopened).unwrap().form.iter().find(|f| f.name == "size").unwrap().clone();
     assert_eq!(size.options[0], ("m".to_string(), "Medium".to_string()));
@@ -273,7 +273,7 @@ fn a_check_box_mouse_up_reads_the_value_its_click_stored() {
         "<< /Type /Annot /Subtype /Widget /FT /Tx /T (note) /V (struck) /Rect [60 150 180 180] /P 3 0 R /F 6 >>".into(),
         "<< /Type /XObject /Subtype /Form /BBox [0 0 30 30] /Length 0 >>\nstream\n\nendstream".into(),
     ];
-    let mut s = Session::new();
+    let mut s = Session::new().with_automatic_scripts(true);
     let id = s.open("strike.pdf", None, Arc::new(pdf_of(&objs)), None).unwrap();
     s.apply(id, Edit::SetFieldValue { name: "strike".into(), value: FieldValue::Text("Yes".into()) }).unwrap();
     let ran = s.field_trigger(id, "strike", 0, Trigger::MouseUp);
@@ -303,7 +303,7 @@ fn a_widget_actions_next_chain_runs_each_script_in_order() {
         "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".into(),
         format!("<< /Type /Annot /Subtype /Widget /FT /Tx /T (hot) /V () /Rect [20 200 180 220] /P 3 0 R /F 4 /AA << /E {chain} >> >>"),
     ];
-    let mut s = Session::new();
+    let mut s = Session::new().with_automatic_scripts(true);
     let id = s.open("chain.pdf", None, Arc::new(pdf_of(&objs)), None).unwrap();
     assert!(s.field_trigger(id, "hot", 0, Trigger::MouseEnter).unwrap());
     assert_eq!(log(&s, id), "a;b;c;");
@@ -321,7 +321,7 @@ fn set_action_installs_on_the_field_the_object_stands_for() {
         "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".into(),
         "<< /Type /Annot /Subtype /Widget /FT /Tx /T (dup) /V () /Rect [20 200 180 220] /P 3 0 R /F 4 >>".into(),
     ];
-    let mut s = Session::new();
+    let mut s = Session::new().with_automatic_scripts(true);
     let id = s.open("dup.pdf", None, Arc::new(pdf_of(&objs)), None).unwrap();
     let second = crate::js::field_object_id(pdfcraft_cos::ObjRef::new(6, 0));
     let out =
@@ -347,7 +347,7 @@ fn a_trigger_on_a_field_sharing_a_name_runs_that_fields_script() {
         format!("<< /Type /Annot /Subtype /Widget /FT /Tx /T (dup) /V () /Rect [20 200 180 220] /P 3 0 R /F 4 {} >>", enter("first;")),
         format!("<< /Type /Annot /Subtype /Widget /FT /Tx /T (dup) /V () /Rect [20 150 180 170] /P 3 0 R /F 4 {} >>", enter("second;")),
     ];
-    let mut s = Session::new();
+    let mut s = Session::new().with_automatic_scripts(true);
     let id = s.open("dup.pdf", None, Arc::new(pdf_of(&objs)), None).unwrap();
     let second = crate::js::field_object_id(pdfcraft_cos::ObjRef::new(7, 0));
     assert!(s.field_trigger_target(id, "dup", Some(second), 0, Trigger::MouseEnter).unwrap());
@@ -371,7 +371,7 @@ fn focus_on_a_field_sharing_a_name_runs_that_fields_script() {
         format!("<< /Type /Annot /Subtype /Widget /FT /Tx /T (dup) /V () /Rect [20 200 180 220] /P 3 0 R /F 4 {} >>", focus("first;")),
         format!("<< /Type /Annot /Subtype /Widget /FT /Tx /T (dup) /V () /Rect [20 150 180 170] /P 3 0 R /F 4 {} >>", focus("second;")),
     ];
-    let mut s = Session::new();
+    let mut s = Session::new().with_automatic_scripts(true);
     let id = s.open("dup.pdf", None, Arc::new(pdf_of(&objs)), None).unwrap();
     let second = crate::js::field_object_id(pdfcraft_cos::ObjRef::new(7, 0));
     assert!(s.field_focus_target(id, "dup", Some(second), 0, FieldFocus::Enter).unwrap());

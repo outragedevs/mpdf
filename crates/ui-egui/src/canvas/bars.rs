@@ -212,6 +212,7 @@ pub(super) fn notices(
     } else {
         None
     };
+    let is_form = form.is_some();
     let msg = if scripts_off {
         Some(("triangle-alert", crate::js_ui::scripts_off_notice(), true))
     } else if secured {
@@ -224,6 +225,10 @@ pub(super) fn notices(
         })
     } else if form.is_some() {
         form
+    } else if doc.automatic_scripts_kept_off() {
+        // Only when the bar has nothing else to say here; a form's or a secured document's
+        // sentence gets this one after it, below.
+        Some(("triangle-alert", crate::js_ui::automatic_scripts_off_notice(), false))
     } else if repaired {
         Some(("bandage", tl!("This file was damaged and has been repaired. Saving keeps the repaired version.").to_string(), false))
     } else if !info.warnings.is_empty() {
@@ -231,7 +236,13 @@ pub(super) fn notices(
     } else {
         None
     };
-    let (icon, text, fields) = msg?;
+    let (icon, mut text, fields) = msg?;
+    // The document's own scripts were kept from running (they are off by default): the reader
+    // would otherwise only see an animation that stands still.
+    if doc.automatic_scripts_kept_off() && !scripts_off && (secured || is_form) {
+        text.push(' ');
+        text.push_str(&crate::js_ui::automatic_scripts_off_notice());
+    }
     notice_bar(ui, t, icon, t.accent_text, text, |ui| {
         if icons::button(ui, "x", 22.0, false, tl!("Dismiss")).clicked() {
             view.notice_dismissed = true;

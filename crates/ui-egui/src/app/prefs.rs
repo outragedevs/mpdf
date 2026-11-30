@@ -161,6 +161,7 @@ impl PdfCraftApp {
             "trusted": trusted,
             "custom_stamps": stamps_ui::encode(&self.custom_stamps),
             "javascript": self.session.javascript(),
+            "automatic_scripts": self.session.automatic_scripts(),
             "actions": actions_ui::encode(&self.custom_actions),
             "combine_columns": self.combine_columns.to_json(),
             "combine_view": self.combine_view.as_str(),
@@ -578,6 +579,8 @@ impl PdfCraftApp {
         if let Some(on) = v["javascript"].as_bool() {
             self.session.set_javascript(on);
         }
+        // Off unless this was chosen: a missing or unreadable value never turns it on.
+        self.session.set_automatic_scripts(v["automatic_scripts"].as_bool() == Some(true));
         if let Ok(pems) = serde_json::from_value::<Vec<String>>(v["trusted"].clone()) {
             let certs = pems.iter().filter_map(|p| pdfcraft_engine::sign::x509::load_certificates(p.as_bytes()).ok()).flatten().collect();
             self.apply_trusted_certificates(certs);

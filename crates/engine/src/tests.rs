@@ -7565,7 +7565,7 @@ fn scripts_in_an_xfa_form_see_the_xfa_plugin_installed() {
 #[test]
 fn a_document_script_that_throws_still_lets_the_form_calculate() {
     let helpers = "function times\\(a, b\\) { return a * b; } this.getField\\('go'\\).missingTestMethod\\(\\);";
-    let mut s = Session::new().with_clock(|| 1_700_000_000);
+    let mut s = Session::new().with_automatic_scripts(true).with_clock(|| 1_700_000_000);
     let id = s.open("order.pdf", None, Arc::new(scripted_form_with(helpers)), None).unwrap();
     let initial = s.take_js_output(id);
     assert_eq!(initial.doc_errors.len(), 1, "the initializer error is reported at open");
@@ -7585,7 +7585,7 @@ fn a_document_script_at_the_vm_limit_does_not_block_field_edits() {
     let mut cos = pdfcraft_cos::Document::open(Arc::new(scripted_form_with(r"while \(true\) {}"))).unwrap();
     pdfcraft_forms::set_document_script(&mut cos, "later", Some("function times(a, b) { return a * b; }")).unwrap();
     let bytes = Arc::new(pdfcraft_cos::write_full(&cos, &Default::default()).unwrap());
-    let mut s = Session::new().with_clock(|| 1_700_000_000);
+    let mut s = Session::new().with_automatic_scripts(true).with_clock(|| 1_700_000_000);
     let id = s.open("order.pdf", None, bytes, None).unwrap();
     let initial = s.take_js_output(id);
     assert_eq!(initial.doc_errors.len(), 1, "{initial:?}");
@@ -14621,7 +14621,7 @@ fn opening_reset_recalculates_custom_dependents() {
     let (mut s, id) = reset_order_session("resetForm(['price']);");
     s.apply(id, Edit::SetFieldValue { name: "qty".into(), value: pdfcraft_forms::FieldValue::Text("2".into()) }).unwrap();
     let bytes = s.save_bytes(id).unwrap();
-    let mut s = Session::new();
+    let mut s = Session::new().with_automatic_scripts(true);
     let id = s.open("opening-calculation.pdf", None, bytes, None).unwrap();
     let doc = s.get(id).unwrap();
     assert_eq!(doc.form.iter().find(|f| f.name == "total").unwrap().value, ["14"]);

@@ -1917,12 +1917,52 @@ const PAGE_TIMER: &[u8] = b"%PDF-1.7
 trailer << /Root 1 0 R >>
 %%EOF";
 
+/// Scripts a document runs on its own are off unless the preference turns them on: the viewer
+/// runs no page action and no timer, the notice bar says that the document has such scripts,
+/// and the preference is kept between runs (anything but a saved `true` leaves it off).
+#[test]
+fn the_viewer_runs_no_page_action_until_the_preference_turns_them_on() {
+    let saved = |app: &PdfCraftApp| serde_json::from_str::<serde_json::Value>(&app.persist()).unwrap()["automatic_scripts"].clone();
+    let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_eframe(|_cc| {
+        let mut app = PdfCraftApp::new();
+        app.set_option("language", "en").unwrap();
+        app.open_bytes("timer.pdf", None, PAGE_TIMER.to_vec()).expect("opens");
+        app
+    });
+    h.run_steps(4);
+    let id = h.state().views[0].id;
+    assert_eq!(saved(h.state()), false, "off by default");
+    assert!(h.state_mut().session.next_timer(id).is_none(), "the page's open action did not run");
+    assert_eq!(h.state_mut().session.run_javascript(id, "typeof n", None).expect("runs").result.as_deref(), Some("undefined"));
+    h.get_by_label_contains("This document has scripts that run by themselves");
+
+    h.state_mut().session.set_automatic_scripts(true);
+    h.run_steps(3);
+    assert!(h.state_mut().session.next_timer(id).is_some(), "turned on, the page is read");
+    assert!(h.query_by_label_contains("This document has scripts that run by themselves").is_none());
+
+    let mut restored = PdfCraftApp::new();
+    restored.restore(&h.state().persist());
+    assert_eq!(saved(&restored), true);
+    for unset in ["{}", "{\"automatic_scripts\":null}", "{\"automatic_scripts\":\"true\"}", "{\"automatic_scripts\":1}"] {
+        restored.restore(unset);
+        assert_eq!(saved(&restored), false, "{unset}");
+        restored.session.set_automatic_scripts(true);
+    }
+    // Settings that can't be read leave a starting app as it is: off.
+    let mut fresh = PdfCraftApp::new();
+    fresh.restore("not json");
+    assert_eq!(saved(&fresh), false);
+}
+
 /// The viewer runs the open action of the page being read, and its timers as they fall due.
 #[test]
 fn the_viewer_runs_the_pages_open_action_and_its_timers() {
     let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_eframe(|_cc| {
         let mut app = PdfCraftApp::new();
         app.set_option("language", "en").unwrap();
+        // The page's own scripts run only with this on (off by default in this fork).
+        app.session.set_automatic_scripts(true);
         app.open_bytes("timer.pdf", None, PAGE_TIMER.to_vec()).expect("opens");
         app
     });
@@ -1941,6 +1981,8 @@ fn page_actions_and_timers_wait_under_a_dialog() {
     let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_eframe(|_cc| {
         let mut app = PdfCraftApp::new();
         app.set_option("language", "en").unwrap();
+        // The page's own scripts run only with this on (off by default in this fork).
+        app.session.set_automatic_scripts(true);
         app.open_bytes("timer.pdf", None, PAGE_TIMER.to_vec()).expect("opens");
         app.dialog = Some(pdfcraft_ui_egui::Dialog::Shortcuts);
         app
@@ -1971,6 +2013,8 @@ fn timers_wait_for_the_page_a_page_action_goes_to() {
     let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_eframe(|_cc| {
         let mut app = PdfCraftApp::new();
         app.set_option("language", "en").unwrap();
+        // The page's own scripts run only with this on (off by default in this fork).
+        app.session.set_automatic_scripts(true);
         app.open_bytes("hop.pdf", None, PAGE_HOP.to_vec()).expect("opens");
         app
     });
@@ -2020,6 +2064,8 @@ fn a_timer_writing_the_focused_field_shows_in_its_editor() {
     let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_eframe(|_cc| {
         let mut app = PdfCraftApp::new();
         app.set_option("language", "en").unwrap();
+        // The page's own scripts run only with this on (off by default in this fork).
+        app.session.set_automatic_scripts(true);
         app.open_bytes("clock.pdf", None, FIELD_TIMER.to_vec()).expect("opens");
         app.set_option("left", "closed").unwrap();
         app.set_option("zoom", "150").unwrap();
@@ -2068,6 +2114,8 @@ fn buttons_take_presses_as_the_scripts_show_them() {
     let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_eframe(|_cc| {
         let mut app = PdfCraftApp::new();
         app.set_option("language", "en").unwrap();
+        // The page's own scripts run only with this on (off by default in this fork).
+        app.session.set_automatic_scripts(true);
         app.open_bytes("frames.pdf", None, SHOWN_BY_SCRIPT.to_vec()).expect("opens");
         app
     });

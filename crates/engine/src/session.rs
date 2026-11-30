@@ -41,6 +41,9 @@ pub struct Session {
     pub(crate) captions: Arc<StatusCaptions>,
     /// Preferences ▸ JavaScript ▸ Enable Acrobat JavaScript, inverted (on by default).
     pub(crate) js_off: bool,
+    /// Whether the scripts a document runs on its own run at all (off by default); see
+    /// [`Session::set_automatic_scripts`].
+    pub(crate) automatic_scripts: bool,
     /// Preferences ▸ Date format, when not the default (see [`dates`]).
     pub(crate) date_format: Option<String>,
     /// Preferences ▸ Date format ▸ Language, when not following the interface language.

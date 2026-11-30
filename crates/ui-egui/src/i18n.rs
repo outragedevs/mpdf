@@ -617,6 +617,15 @@ fn named_as<'a>(name: &str, s: &'a str) -> &'a str {
 
 /// German for the strings this fork adds, which the shared catalogs don't have.
 const LOCAL_DE: &[(&str, &str)] = &[
+    ("Run scripts in documents automatically", "Skripte in Dokumenten automatisch ausführen"),
+    (
+        "Off: a document's scripts run only when you ask for them, with a button, a link or a field you fill in. On: documents also run scripts by themselves when they are opened, when you turn their pages, on timers (animations), and before and after saving and printing. Reopen a document after changing this.",
+        "Aus: Skripte eines Dokuments laufen nur, wenn Sie sie auslösen, mit einer Schaltfläche, einem Link oder einem Feld, das Sie ausfüllen. Ein: Dokumente führen Skripte auch von selbst aus, beim Öffnen, beim Blättern, zeitgesteuert (Animationen) sowie vor und nach dem Speichern und Drucken. Öffnen Sie ein Dokument nach einer Änderung erneut.",
+    ),
+    (
+        "This document has scripts that run by themselves (animations, for example). They are turned off, and can be turned on in the preferences, under JavaScript.",
+        "Dieses Dokument enthält Skripte, die von selbst laufen (zum Beispiel Animationen). Sie sind ausgeschaltet und lassen sich in den Einstellungen unter JavaScript einschalten.",
+    ),
     (
         "PdfCraft works offline. No telemetry, no account, and no cloud processing.",
         "PdfCraft funktioniert offline. Keine Telemetrie, kein Konto und keine Cloud-Verarbeitung.",

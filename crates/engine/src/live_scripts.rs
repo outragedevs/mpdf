@@ -79,6 +79,9 @@ pub(crate) struct LiveView {
     /// further page change is taken and no timer runs, so this holds one change's actions at
     /// most ([`pdfcraft_forms::MAX_PAGE_SCRIPT_BYTES`] of script text) and nothing overtakes them.
     queue: std::collections::VecDeque<PageAction>,
+    /// The document has scripts that run on their own, and they were kept from running
+    /// ([`Session::runs_unasked`]): what the viewer tells the reader.
+    kept_off: bool,
     timers: Vec<Due>,
     /// The realm the timers were set in: a fresh realm (an edit's reset, Revert, a full
     /// save) starts without them.
@@ -330,7 +333,78 @@ fn take_view_changes(states: &[pdfcraft_js::FieldState], o: &mut Outcome) -> (Ve
     (shown, icons)
 }
 
+impl Document {
+    /// Whether this document has scripts that run on their own (as it opens, before it is
+    /// saved or printed, as its pages are turned, on timers) which were kept from running,
+    /// because such scripts are off ([`Session::set_automatic_scripts`]).
+    pub fn automatic_scripts_kept_off(&self) -> bool {
+        self.live.kept_off
+    }
+}
+
 impl Session {
+    /// Whether the scripts a document runs on its own run: as it opens (`/OpenAction` and its
+    /// document-level scripts), before and after it is saved or printed (the catalog's `/AA`),
+    /// as its pages are turned (page and annotation open and close actions) and on timers.
+    /// Off by default. Scripts the reader asks for are not among them: a button's, a link's,
+    /// a field's as it is filled in, the console's.
+    pub fn automatic_scripts(&self) -> bool {
+        self.automatic_scripts
+    }
+
+    /// Turn the scripts documents run on their own on or off ([`Session::automatic_scripts`]).
+    /// Turned on, the page each open document is at counts as not read yet, so its open
+    /// actions run at the next look; what a document runs as it opens runs when it is opened
+    /// next.
+    pub fn set_automatic_scripts(&mut self, on: bool) {
+        self.automatic_scripts = on;
+        for doc in &mut self.docs {
+            doc.live.queue.clear();
+            if on {
+                doc.live.page = None;
+                doc.live.kept_off = false;
+            }
+        }
+    }
+
+    /// [`Session::set_automatic_scripts`] on a session being built.
+    pub fn with_automatic_scripts(mut self, on: bool) -> Self {
+        self.automatic_scripts = on;
+        self
+    }
+
+    /// Run `f` with the scripts documents run on their own allowed, whatever the setting: for a
+    /// caller that asks for them by name (a tool that runs a page's actions or moves the script
+    /// clock on), never for a viewer, which shows documents and must leave the choice to
+    /// [`Session::set_automatic_scripts`].
+    pub fn asking_for_automatic_scripts<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        let was = std::mem::replace(&mut self.automatic_scripts, true);
+        let out = f(self);
+        self.automatic_scripts = was;
+        out
+    }
+
+    /// The one gate of the scripts a document runs on its own: whether they run now. Every
+    /// entry to them asks here (opening, the catalog's actions around saving and printing, a
+    /// page change, the timers), saying whether the document has `any` such script to run.
+    ///
+    /// It keeps a file from running code merely because it was opened or looked at: in this
+    /// fork a document's scripts run when the reader does something that asks for them, unless
+    /// [`Session::set_automatic_scripts`] turned the others on. A document that had some to
+    /// run is marked ([`Document::automatic_scripts_kept_off`]), so the viewer can say so.
+    pub(crate) fn runs_unasked(&mut self, id: DocId, any: bool) -> bool {
+        if self.js_off {
+            return false;
+        }
+        if self.automatic_scripts {
+            return true;
+        }
+        if any && let Some(doc) = self.docs.iter_mut().find(|d| d.id == id) {
+            doc.live.kept_off = true;
+        }
+        false
+    }
+
     /// After any script of document `id` ran (a button, the console, a page action, a timer):
     /// keep the timers its realm has, turn layers as it asked, and let a `display` written
     /// into the document win over how page actions and timers showed that field (`written`:
@@ -538,6 +612,22 @@ impl Session {
             doc.live.queue.clear();
             return run;
         }
+        if !self.automatic_scripts {
+            // The page is still recorded, so that whether it has actions is read once for each
+            // page change, not at every frame.
+            let Some(doc) = self.docs.iter_mut().find(|d| d.id == id) else { return run };
+            let before = doc.live.page.replace(page);
+            let any = before != Some(page)
+                && doc.editor.as_ref().is_some_and(|e| {
+                    use pdfcraft_forms::PageEvent;
+                    let mut budget = pdfcraft_forms::PageScriptBudget::default();
+                    !pdfcraft_forms::page_scripts_within(&e.cos, page, PageEvent::Open, &mut budget).is_empty()
+                        || before.is_some_and(|p| !pdfcraft_forms::page_scripts_within(&e.cos, p, PageEvent::Close, &mut budget).is_empty())
+                        || budget.exceeded()
+                });
+            self.runs_unasked(id, any);
+            return run;
+        }
         self.take_page_change(id, page, &mut run);
         let share = Share::new(timed);
         while run.actions < max {
@@ -578,7 +668,12 @@ impl Session {
         }
         let doc = self.docs.iter_mut().find(|d| d.id == id)?;
         let runtime = doc.js_runtime.clone();
-        doc.live.timers(&runtime).iter().map(|d| d.at).min_by(f64::total_cmp)
+        let next = doc.live.timers(&runtime).iter().map(|d| d.at).min_by(f64::total_cmp);
+        // A timer a button's script set is one the document runs on its own from then on.
+        if !self.runs_unasked(id, next.is_some()) {
+            return None;
+        }
+        next
     }
 
     /// Run document `id`'s timers that are due at `now_ms`, earliest first, at most
@@ -595,8 +690,14 @@ impl Session {
     /// due run at the next call.
     pub fn run_timers_at_most(&mut self, id: DocId, now_ms: f64, max: usize) -> ScriptRun {
         let mut run = ScriptRun::default();
+        let mut timers = false;
         if let Some(doc) = self.docs.iter_mut().find(|d| d.id == id) {
             doc.live.look(now_ms);
+            let runtime = doc.js_runtime.clone();
+            timers = !doc.live.timers(&runtime).is_empty();
+        }
+        if max > 0 && !self.runs_unasked(id, timers) {
+            return run;
         }
         for _ in 0..max.min(MAX_TIMER_RUNS) {
             if self.js_off {

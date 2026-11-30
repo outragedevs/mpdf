@@ -102,6 +102,13 @@ pub(crate) fn scripts_off_notice() -> String {
     tl!("This form's scripts are turned off because one ran too long. Reopen the document to run them again.").to_string()
 }
 
+/// What the notice bar says about a document whose own scripts (opening, page and timer
+/// scripts) were kept from running because Run scripts in documents automatically is off.
+pub(crate) fn automatic_scripts_off_notice() -> String {
+    tl!("This document has scripts that run by themselves (animations, for example). They are turned off, and can be turned on in the preferences, under JavaScript.")
+        .to_string()
+}
+
 impl PdfCraftApp {
     /// Act on what scripts produced in document `id`: alerts are shown, console output goes to
     /// the console, print and page requests are carried out, links wait for the user's permission

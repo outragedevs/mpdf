@@ -85,7 +85,7 @@ fn printed(s: &Session, id: DocId, page: usize, x: u32, y: u32) -> [u8; 4] {
 
 #[test]
 fn page_actions_start_timers_that_turn_an_animations_frames_without_changing_the_document() {
-    let mut s = Session::new();
+    let mut s = Session::new().with_automatic_scripts(true);
     let id = s.open("animation.pdf", None, Arc::new(animation_pdf()), None).unwrap();
     let bytes = s.get(id).unwrap().bytes.clone();
     assert_eq!(shown(&s, id, 0, 100, 150), RED);
@@ -122,7 +122,7 @@ fn page_actions_start_timers_that_turn_an_animations_frames_without_changing_the
 
 #[test]
 fn a_button_that_shows_a_frame_changes_the_document_and_the_views_frame_gives_way() {
-    let mut s = Session::new();
+    let mut s = Session::new().with_automatic_scripts(true);
     let id = s.open("animation.pdf", None, Arc::new(animation_pdf()), None).unwrap();
     s.show_page(id, 0, 0.0);
     s.run_timers(id, 100.0);
@@ -138,7 +138,7 @@ fn a_button_that_shows_a_frame_changes_the_document_and_the_views_frame_gives_wa
 #[test]
 fn a_timer_runs_unasked_so_its_alerts_and_requests_go_to_the_console() {
     let open = "app.setTimeOut('app.alert(\"hi\"); this.print(); app.launchURL(\"https://example.com\");', 50);";
-    let mut s = Session::new();
+    let mut s = Session::new().with_automatic_scripts(true);
     let id = s.open("t.pdf", None, Arc::new(timer_pdf(open)), None).unwrap();
     assert!(s.show_page(id, 0, 0.0).output.errors.is_empty());
     let run = s.run_timers(id, 50.0);
@@ -151,7 +151,7 @@ fn a_timer_runs_unasked_so_its_alerts_and_requests_go_to_the_console() {
 #[test]
 fn a_fresh_realm_has_no_timers_and_a_timer_writing_a_value_is_one_undoable_edit() {
     let open = "app.setInterval('getField(\"f0\").value = \"x\";', 10);";
-    let mut s = Session::new();
+    let mut s = Session::new().with_automatic_scripts(true);
     let id = s.open("t.pdf", None, Arc::new(timer_pdf(open)), None).unwrap();
     s.show_page(id, 0, 0.0);
     let run = s.run_timers(id, 10.0);
@@ -191,7 +191,7 @@ fn a_timer_giving_a_button_another_icon_draws_that_icon_in_its_place() {
         fill("0 1 0"),
         format!("<< /Length {} >>\nstream\n{open}\nendstream", open.len()),
     ]);
-    let mut s = Session::new();
+    let mut s = Session::new().with_automatic_scripts(true);
     let id = s.open("icons.pdf", None, Arc::new(out), None).unwrap();
     assert_eq!(shown(&s, id, 0, 100, 150), RED);
     assert!(s.show_page(id, 0, 0.0).output.errors.is_empty());
@@ -216,7 +216,7 @@ fn get_ocgs_turns_a_layer_in_the_view() {
         "<< /Type /OCG /Name (Red) >>".into(),
         format!("<< /Length {} >>\nstream\n{open}\nendstream", open.len()),
     ]);
-    let mut s = Session::new();
+    let mut s = Session::new().with_automatic_scripts(true);
     let id = s.open("layers.pdf", None, Arc::new(out), None).unwrap();
     assert_eq!(shown(&s, id, 0, 100, 150), RED);
     let run = s.show_page(id, 0, 0.0);
@@ -241,7 +241,7 @@ fn a_page_action_whose_edit_is_refused_shows_nothing() {
         fill("0 1 0"),
         format!("<< /Length {} >>\nstream\n{open}\nendstream", open.len()),
     ]);
-    let mut s = Session::new();
+    let mut s = Session::new().with_automatic_scripts(true);
     let id = s.open("refused.pdf", None, Arc::new(out), None).unwrap();
     let run = s.show_page(id, 0, 0.0);
     assert!(!run.output.errors.is_empty(), "the edit was refused: {run:?}");
@@ -263,7 +263,7 @@ fn field_calculations_read_the_documents_layers() {
         "<< /Type /OCG /Name (Red) >>".into(),
         format!("<< /Length {} >>\nstream\n{calc}\nendstream", calc.len()),
     ]);
-    let mut s = Session::new();
+    let mut s = Session::new().with_automatic_scripts(true);
     let id = s.open("calc.pdf", None, Arc::new(out), None).unwrap();
     s.apply(id, crate::Edit::SetFieldValue { name: "a".into(), value: crate::FieldValue::Text("1".into()) }).unwrap();
     let n = s.get(id).unwrap().form.iter().find(|f| f.name == "n").unwrap().value.clone();
@@ -280,7 +280,7 @@ fn by_scripts(s: &Session, id: DocId, name: &str) -> Option<bool> {
 /// showed, and one they hid.
 #[test]
 fn the_view_says_which_fields_the_scripts_show() {
-    let mut s = Session::new();
+    let mut s = Session::new().with_automatic_scripts(true);
     let id = s.open("animation.pdf", None, Arc::new(animation_pdf()), None).unwrap();
     assert_eq!(by_scripts(&s, id, "f1"), None);
     s.show_page(id, 0, 0.0);
@@ -291,7 +291,7 @@ fn the_view_says_which_fields_the_scripts_show() {
 /// With a cap of none, timers due only move the clock on; they run at the next call.
 #[test]
 fn a_cap_of_no_timer_runs_only_moves_the_clock() {
-    let mut s = Session::new();
+    let mut s = Session::new().with_automatic_scripts(true);
     let id = s.open("animation.pdf", None, Arc::new(animation_pdf()), None).unwrap();
     s.show_page(id, 0, 0.0);
     let run = s.run_timers_at_most(id, 100.0, 0);
@@ -303,7 +303,7 @@ fn a_cap_of_no_timer_runs_only_moves_the_clock() {
 /// A script refused before it runs (too long) leaves the page's timers running.
 #[test]
 fn a_script_refused_before_it_runs_keeps_the_pages_timers() {
-    let mut s = Session::new();
+    let mut s = Session::new().with_automatic_scripts(true);
     let id = s.open("t.pdf", None, Arc::new(timer_pdf("app.setInterval('1', 10);")), None).unwrap();
     s.show_page(id, 0, 0.0);
     assert_eq!(s.next_timer(id), Some(10.0));
@@ -339,7 +339,7 @@ fn drawn(s: &Session, id: DocId, page: usize, x: u32, y: u32) -> [u8; 4] {
 /// undo) draws the fields as the scripts left them, which is what the hit test goes by.
 #[test]
 fn a_new_viewer_renderer_keeps_what_the_scripts_show() {
-    let mut s = Session::new();
+    let mut s = Session::new().with_automatic_scripts(true);
     let id = s.open("animation.pdf", None, Arc::new(animation_pdf()), None).unwrap();
     assert_eq!(drawn(&s, id, 0, 100, 150), RED);
     s.show_page(id, 0, 0.0);
@@ -384,7 +384,7 @@ fn a_timer_set_while_opening_counts_from_the_viewers_first_look() {
         "<< /Type /Page /Parent 2 0 R /Annots [4 0 R] >>".into(),
         "<< /Type /Annot /Subtype /Widget /FT /Tx /T (f0) /Rect [50 100 150 200] /P 3 0 R >>".into(),
     ]);
-    let mut s = Session::new();
+    let mut s = Session::new().with_automatic_scripts(true);
     let id = s.open("opening.pdf", None, Arc::new(out), None).unwrap();
     assert_eq!(s.next_timer(id), Some(500.0), "set while opening, before any viewer looked");
     // The app has been running for a minute when the document's first frame is drawn.
@@ -426,7 +426,7 @@ fn what_scripts_show_on_one_field_stays_off_another_of_the_same_name() {
         format!("<< /Length {} >>\nstream\n{open}\nendstream", open.len()),                                 // 11
         "<< /S /JavaScript /JS 11 0 R >>".into(),                                                           // 12
     ]);
-    let mut s = Session::new();
+    let mut s = Session::new().with_automatic_scripts(true);
     let id = s.open("twins.pdf", None, Arc::new(out), None).unwrap();
     let fields = |s: &Session, name: &str| s.get(id).unwrap().form.iter().filter(|f| f.name == name).cloned().collect::<Vec<_>>();
     assert_eq!((fields(&s, "dup").len(), fields(&s, "twin").len()), (2, 2), "two field objects under each name");
@@ -485,7 +485,7 @@ fn nothing_shown_by_scripts(s: &Session, id: DocId) -> bool {
 /// to whichever objects have those numbers now. An incremental save keeps the numbers and it.
 #[test]
 fn a_full_save_forgets_what_scripts_showed_by_the_old_object_numbers() {
-    let mut s = Session::new();
+    let mut s = Session::new().with_automatic_scripts(true);
     let id = s.open("animation.pdf", None, Arc::new(animation_with_an_unused_object()), None).unwrap();
     s.show_page(id, 0, 0.0);
     assert_eq!(s.run_timers(id, 100.0).ran, 1);
@@ -516,7 +516,7 @@ fn a_full_save_forgets_what_scripts_showed_by_the_old_object_numbers() {
 /// number, do not carry over to it.
 #[test]
 fn undo_across_a_full_save_forgets_what_scripts_showed_since() {
-    let mut s = Session::new();
+    let mut s = Session::new().with_automatic_scripts(true);
     let id = s.open("animation.pdf", None, Arc::new(animation_with_an_unused_object()), None).unwrap();
     s.apply(id, crate::Edit::SetDocumentScript { name: "note".into(), script: Some("var noted = 1;".into()) }).unwrap();
     let before = field_objects(&s, id);
@@ -576,7 +576,7 @@ fn many_actions_pdf(annotations: usize, own: &str, open: impl Fn(usize) -> Strin
 fn a_frame_runs_a_share_of_the_page_actions_and_the_rest_wait_in_order() {
     let own = "var order = []; app.setTimeOut('order.push(\"t\")', 0);";
     let bytes = many_actions_pdf(40, own, |i| format!("order.push({i});"));
-    let mut s = Session::new();
+    let mut s = Session::new().with_automatic_scripts(true);
     let id = s.open("many.pdf", None, Arc::new(bytes), None).unwrap();
     let order = |s: &mut Session| s.run_javascript(id, "order.join(' ')", None).unwrap().result.unwrap_or_default();
 
@@ -612,7 +612,7 @@ fn a_frame_runs_a_share_of_the_page_actions_and_the_rest_wait_in_order() {
 #[test]
 fn show_page_runs_every_page_action_before_it_returns() {
     let bytes = many_actions_pdf(40, "var order = [];", |i| format!("order.push({i});"));
-    let mut s = Session::new();
+    let mut s = Session::new().with_automatic_scripts(true);
     let id = s.open("many.pdf", None, Arc::new(bytes), None).unwrap();
     let run = s.show_page(id, 0, 0.0);
     assert_eq!((run.actions, run.waiting, run.held), (41, 0, false));
@@ -637,7 +637,7 @@ fn page_actions_over_the_script_budget_are_left_out_and_named() {
         annot,
         stream(&long),
     ]);
-    let mut s = Session::new();
+    let mut s = Session::new().with_automatic_scripts(true);
     let id = s.open("long.pdf", None, Arc::new(bytes), None).unwrap();
     let run = s.show_page(id, 0, 0.0);
     assert_eq!(run.actions, 4, "four megabytes of scripts are read");
@@ -653,7 +653,7 @@ fn page_actions_over_the_script_budget_are_left_out_and_named() {
 fn a_page_change_and_due_timers_wait_while_another_script_runs() {
     use crate::js::InteractiveEvent;
     let wait = std::time::Duration::from_secs(5);
-    let mut s = Session::new();
+    let mut s = Session::new().with_automatic_scripts(true);
     let id = s.open("animation.pdf", None, Arc::new(animation_pdf()), None).unwrap();
     s.show_page(id, 0, 0.0);
     s.run_javascript(id, "var fired = 0; app.setTimeOut('fired++', 10);", None).unwrap();
@@ -686,7 +686,7 @@ fn a_page_change_and_due_timers_wait_while_another_script_runs() {
 /// in the new realm and the animation goes on instead of stopping at the save.
 #[test]
 fn the_pages_open_actions_run_again_after_the_realm_starts_afresh() {
-    let mut s = Session::new();
+    let mut s = Session::new().with_automatic_scripts(true);
     let id = s.open("animation.pdf", None, Arc::new(animation_with_an_unused_object()), None).unwrap();
     s.show_page(id, 0, 0.0);
     assert_eq!(s.run_timers(id, 100.0).ran, 1);
@@ -707,4 +707,78 @@ fn the_pages_open_actions_run_again_after_the_realm_starts_afresh() {
     assert_eq!(s.show_page(id, 0, 400.0).actions, 1);
     assert_eq!(s.run_timers(id, 500.0).ran, 1);
     assert_eq!(shown(&s, id, 0, 100, 150), GREEN);
+}
+
+/// One page; the document has an open action, a will-save action and a document-level script,
+/// and the page an open action that sets a time-out.
+fn automatic_pdf() -> Vec<u8> {
+    let stream = |js: &str| format!("<< /Length {} >>\nstream\n{js}\nendstream", js.len());
+    pdf(&[
+        "<< /Type /Catalog /Pages 2 0 R /OpenAction << /S /JavaScript /JS 4 0 R >> /AA << /WS << /S /JavaScript /JS 6 0 R >> >> \
+         /Names << /JavaScript << /Names [(lib) << /S /JavaScript /JS 7 0 R >>] >> >> >>"
+            .into(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 200 300] >>".into(),
+        "<< /Type /Page /Parent 2 0 R /AA << /O << /S /JavaScript /JS 5 0 R >> >> >>".into(),
+        stream("var opened = 1;"),
+        stream("var paged = 1; app.setTimeOut('var timed = 1;', 10);"),
+        stream("var saved = 1;"),
+        stream("var lib = 1;"),
+    ])
+}
+
+/// What of `automatic_pdf`'s scripts ran, as the console sees it.
+fn ran(s: &mut Session, id: DocId) -> String {
+    let script = "[typeof lib, typeof opened, typeof paged, typeof timed, typeof saved].map(function (t) { return t == 'number' ? 1 : 0; }).join('')";
+    s.run_javascript(id, script, None).unwrap().result.unwrap_or_default()
+}
+
+/// In this fork the scripts a document runs on its own are off unless the setting turns them
+/// on: opening it, turning to a page, saving it and waiting run nothing, and the document is
+/// marked, so the viewer can say that it has such scripts. A script the reader asks for still
+/// runs, with the document-level scripts before it.
+#[test]
+fn a_documents_own_scripts_do_not_run_unless_the_setting_turns_them_on() {
+    assert!(!Session::new().automatic_scripts(), "off by default");
+    let mut s = Session::new();
+    let id = s.open("automatic.pdf", None, Arc::new(automatic_pdf()), None).unwrap();
+    assert!(s.get(id).unwrap().automatic_scripts_kept_off(), "its open action was kept from running");
+    assert!(s.take_js_output(id).is_empty());
+    for now in [0.0, 100.0] {
+        let run = s.show_page_frame(id, 0, now);
+        assert!(run.is_empty() && run.actions == 0 && run.waiting == 0, "{run:?}");
+        assert_eq!((s.run_timers(id, now).ran, s.next_timer(id)), (0, None));
+    }
+    assert!(s.run_document_actions(id, crate::js::DocumentScriptEvent::WillSave).is_empty());
+    assert_eq!(ran(&mut s, id), "10000", "only the document-level script, before the console's own");
+    // A timer a script the reader asked for sets is the document's own from then on.
+    s.run_javascript(id, "app.setTimeOut('var timed = 1;', 10);", None).unwrap();
+    assert_eq!((s.run_timers(id, 500.0).ran, s.next_timer(id)), (0, None));
+    assert_eq!(ran(&mut s, id), "10000");
+
+    // A caller that asks for them by name gets them, whatever the setting.
+    assert_eq!(s.asking_for_automatic_scripts(|s| s.run_timers(id, 500.0)).ran, 1);
+    assert_eq!(ran(&mut s, id), "10010");
+    assert!(!s.automatic_scripts());
+
+    // Turned on, the page the document is at is read at the next look.
+    s.set_automatic_scripts(true);
+    assert!(!s.get(id).unwrap().automatic_scripts_kept_off());
+    assert_eq!(s.show_page_frame(id, 0, 600.0).actions, 1);
+    assert_eq!(s.next_timer(id), Some(610.0));
+    assert_eq!(ran(&mut s, id), "10110");
+}
+
+/// With the setting on, the same document runs all of them.
+#[test]
+fn a_documents_own_scripts_run_with_the_setting_on() {
+    let mut s = Session::new().with_automatic_scripts(true);
+    let id = s.open("automatic.pdf", None, Arc::new(automatic_pdf()), None).unwrap();
+    assert!(!s.get(id).unwrap().automatic_scripts_kept_off());
+    assert_eq!(ran(&mut s, id), "11000", "the open action ran as the document opened");
+    assert_eq!(s.show_page_frame(id, 0, 0.0).actions, 1);
+    assert_eq!(ran(&mut s, id), "11100");
+    assert_eq!(s.run_timers(id, 10.0).ran, 1);
+    assert_eq!(ran(&mut s, id), "11110");
+    assert!(s.run_document_actions(id, crate::js::DocumentScriptEvent::WillSave).errors.is_empty());
+    assert_eq!(ran(&mut s, id), "11111");
 }

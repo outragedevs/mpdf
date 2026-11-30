@@ -1130,6 +1130,12 @@ impl Session {
         if !has_document_scripts && opens.is_empty() {
             return;
         }
+        // Document-level scripts alone are not held against the document: they still run, in
+        // the realm's first script the reader asks for (a button, a field), which needs the
+        // functions they define.
+        if !self.runs_unasked(id, !opens.is_empty()) {
+            return;
+        }
         let mut out = JsOutput::default();
         if has_document_scripts && opens.is_empty() {
             match self.run_opening_javascript(id) {
@@ -1157,6 +1163,9 @@ impl Session {
         }
         let Some(doc) = self.get(id).filter(|d| d.info.xfa.is_none()) else { return JsOutput::default() };
         let scripts = doc.editor.as_ref().map(|e| pdfcraft_forms::document_action_scripts(&e.cos, event.trigger())).unwrap_or_default();
+        if !self.runs_unasked(id, !scripts.is_empty()) {
+            return JsOutput::default();
+        }
         self.run_actions(id, event, &scripts)
     }
 

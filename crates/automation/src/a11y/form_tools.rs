@@ -120,7 +120,9 @@ impl Automation {
         let id = self.doc(a)?.id;
         let page = self.page(a)?;
         let clock = self.session.script_clock(id).unwrap_or(0.0);
-        let run = self.session.show_page(id, page, clock);
+        // The tool asks for the page's actions by name, so they run whatever the setting for
+        // scripts that documents run on their own (`js_enabled`'s `automatic`) says.
+        let run = self.session.asking_for_automatic_scripts(|s| s.show_page(id, page, clock));
         // What the actions showed or hid is in the document's view settings, which `renderer`
         // compares before it draws.
         Ok(self.script_run_json(id, &run))
@@ -141,22 +143,26 @@ impl Automation {
         // moves timers set before the clock was first read (while opening, or by `js_run`) onto
         // the clock at its first reading, and a first reading at a timer's due time would count
         // that timer's delay twice.
-        self.session.run_timers_at_most(id, start, 0);
         let end = start + ms;
-        let mut total = pdfcraft_engine::ScriptRun::default();
-        while total.ran < MAX_RUNS {
-            let Some(at) = self.session.next_timer(id).filter(|at| *at <= end) else { break };
-            let run = self.session.run_timers_at_most(id, at.max(start), MAX_RUNS - total.ran);
-            if run.ran == 0 {
-                break;
+        // The tool asks for the timers by name: they run whatever `js_enabled`'s `automatic` says.
+        let (total, behind) = self.session.asking_for_automatic_scripts(|session| {
+            session.run_timers_at_most(id, start, 0);
+            let mut total = pdfcraft_engine::ScriptRun::default();
+            while total.ran < MAX_RUNS {
+                let Some(at) = session.next_timer(id).filter(|at| *at <= end) else { break };
+                let run = session.run_timers_at_most(id, at.max(start), MAX_RUNS - total.ran);
+                if run.ran == 0 {
+                    break;
+                }
+                merge_runs(&mut total, run);
             }
-            merge_runs(&mut total, run);
-        }
-        let behind = self.session.next_timer(id).is_some_and(|at| at <= end);
-        // The clock ends where it was sent; a timer the run cap left behind counts on from there,
-        // and runs at the next call, not past the cap.
-        let last = self.session.run_timers_at_most(id, end, MAX_RUNS - total.ran);
-        merge_runs(&mut total, last);
+            let behind = session.next_timer(id).is_some_and(|at| at <= end);
+            // The clock ends where it was sent; a timer the run cap left behind counts on from
+            // there, and runs at the next call, not past the cap.
+            let last = session.run_timers_at_most(id, end, MAX_RUNS - total.ran);
+            merge_runs(&mut total, last);
+            (total, behind)
+        });
         let mut out = self.script_run_json(id, &total);
         out["ran"] = json!(total.ran);
         out["stopped_early"] = json!(behind);
@@ -168,7 +174,7 @@ impl Automation {
         let alerts: Vec<Value> = run.output.alerts.iter().map(alert_json).collect();
         let pages: Vec<usize> = run.pages.iter().map(|p| p + 1).collect();
         let clock = self.session.script_clock(id).unwrap_or(0.0);
-        let next = self.session.next_timer(id).map(|at| (at - clock).max(0.0));
+        let next = self.session.asking_for_automatic_scripts(|s| s.next_timer(id)).map(|at| (at - clock).max(0.0));
         // Page actions run to the last one before `js_page` returns; any still waiting (none,
         // unless another script of the document is running) are said, never dropped.
         let waiting = self.session.page_actions_waiting(id);
@@ -377,7 +383,12 @@ impl Automation {
         if let Some(on) = a.opt_bool("enabled")? {
             self.session.set_javascript(on);
         }
-        Ok(json!({ "enabled": self.session.javascript() }))
+        // Scripts documents run on their own (as they open, around saving and printing): off
+        // unless asked for here. `js_page` and `js_advance` ask by name and need no switch.
+        if let Some(on) = a.opt_bool("automatic")? {
+            self.session.set_automatic_scripts(on);
+        }
+        Ok(json!({ "enabled": self.session.javascript(), "automatic": self.session.automatic_scripts() }))
     }
 }
 

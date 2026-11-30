@@ -55,6 +55,8 @@ fn open_will_save_will_print_and_field_events_share_the_document_realm() {
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("form.pdf"), form()).unwrap();
     let mut a = Automation::new().with_root(&dir).unwrap().with_clock(|| 1_700_000_000);
+    // Scripts a document runs on its own are off by default in this fork: the tool turns them on.
+    assert_eq!(tool(&mut a, "js_enabled", json!({ "automatic": true })), json!({ "enabled": true, "automatic": true }));
     let doc = tool(&mut a, "doc_open", json!({ "path": "form.pdf" }))["doc"].as_u64().unwrap();
     assert_eq!(log(&mut a, doc), "open1");
 
