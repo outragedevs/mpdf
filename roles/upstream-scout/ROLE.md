@@ -21,17 +21,23 @@ The start reads files from the checkout it runs in, so the project lead starts t
 checkout of `main`. A start from another branch would hand over that branch's why-notes.
 
 Everything else is read from git at run time, from the commits being compared, never from memory
-and never from the checkout:
+and never from the checkout. First resolve both sides to commit ids, once
+(`git rev-parse main`, `git rev-parse upstream/main`), and use those two ids, not the branch
+names, in every later command; a branch may move while the run lasts.
 
-- the fork point (`git merge-base main upstream/main`), upstream's commits since it, and the
-  fork's own commits (`git log upstream/main..main`);
-- what this fork changed on purpose: `git show main:README.md`;
-- the translations revision this fork builds with: `git show main:craft-i18n.rev`;
-- upstream's releases: the local tags. `git tag --merged upstream/main` lists the releases inside
-  the history under review; a release tag outside that history is reported separately, as such.
+- the fork point (`git merge-base <ours> <theirs>`), upstream's commits since it
+  (`git log <ours>..<theirs>`), and the fork's own commits (`git log <theirs>..<ours>`);
+- what this fork changed on purpose: `git show <ours>:README.md`;
+- the translations revision this fork builds with: `git show <ours>:craft-i18n.rev`;
+- upstream's releases: the local tags (`git tag --list 'v*'`). A stable release is a tag of the
+  form `vX.Y.Z` with nothing after it; anything else (a nightly, a release candidate) is not a
+  release to carry over. A stable tag can sit on a release branch outside `<theirs>`: for each
+  stable release newer than the fork point, find where it left the main line
+  (`git merge-base <tag> <theirs>`) and review what the tag has beyond that point
+  (`git log <base>..<tag>`), because this fork carries releases over, not the main line.
 
-The project lead fetches `upstream` with its tags before the start; say in the report which
-upstream commit and which newest release tag the run saw.
+The project lead fetches `upstream` with its tags before the start. The report names both commit
+ids and the newest stable release tag the run saw.
 
 ## Tools
 
