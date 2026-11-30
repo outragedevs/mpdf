@@ -1,0 +1,218 @@
+//! A JPEG file carries more than its picture: EXIF (camera, author, GPS position, a thumbnail of
+//! the picture before it was cropped), XMP, IPTC, comments, and often more files after its end
+//! (a motion photo's video, a second picture). A JPEG is embedded in a PDF as it is, so all of that
+//! would travel inside the PDF where no reader shows it. [`without_metadata`] leaves it behind
+//! without touching the compressed picture.
+
+use std::borrow::Cow;
+use std::ops::Range;
+
+/// A JFIF header without a thumbnail: marker, length, then the 14 bytes of its fixed part.
+const JFIF_LEN: usize = 18;
+
+/// A stretch of the file that is not copied, and what is written in its place.
+struct Cut {
+    range: Range<usize>,
+    instead: Option<[u8; JFIF_LEN]>,
+}
+
+/// JPEG `bytes` without the segments that say something about the picture's origin instead of
+/// its pixels, and without anything after its end. The compressed data is copied, never decoded.
+///
+/// Kept: everything decoding and colour need. That is every segment that is not an application
+/// segment or a comment (tables, frame and scan headers, restart intervals), the JFIF header
+/// (its density, without its thumbnail), the ICC profile (APP2 `ICC_PROFILE`) and Adobe's APP14,
+/// which says how four components are stored.
+///
+/// Left behind: every other application segment (APP1 EXIF and XMP, APP13 IPTC and Photoshop
+/// resources, APP2 MPF and FlashPix, APP11 JUMBF and the rest), comments, and the bytes after
+/// the end-of-image marker.
+///
+/// The file is not trusted. From the first place where its structure can't be read (a length
+/// under two, a segment cut off by the end of the file) the rest is copied as it is, so the
+/// picture decodes exactly as far as it did before; a cut-off segment that would have been left
+/// behind is still left behind. The caller reads resolution, colour and orientation from the
+/// original bytes first: of those only the JFIF density, the ICC profile and APP14 are still here.
+pub(crate) fn without_metadata(bytes: &[u8]) -> Cow<'_, [u8]> {
+    let cuts = cuts(bytes);
+    if cuts.is_empty() {
+        return Cow::Borrowed(bytes);
+    }
+    let removed = cuts.iter().fold(0usize, |n, c| n.saturating_add(c.range.len()));
+    let mut out = Vec::with_capacity(bytes.len().saturating_sub(removed).saturating_add(JFIF_LEN));
+    let mut at = 0;
+    for cut in &cuts {
+        out.extend_from_slice(bytes.get(at..cut.range.start).unwrap_or_default());
+        if let Some(instead) = &cut.instead {
+            out.extend_from_slice(instead);
+        }
+        at = cut.range.end;
+    }
+    out.extend_from_slice(bytes.get(at..).unwrap_or_default());
+    Cow::Owned(out)
+}
+
+/// What [`without_metadata`] leaves out of `bytes`, in file order and without overlaps. One pass
+/// over the file: every step moves forward by at least one byte.
+fn cuts(bytes: &[u8]) -> Vec<Cut> {
+    let mut cuts = Vec::new();
+    if !bytes.starts_with(&[0xFF, 0xD8]) {
+        return cuts;
+    }
+    // Before the first scan a byte that is not 0xFF is a stray one between segments; after it,
+    // compressed data, where 0xFF 0x00 stands for a data byte 0xFF.
+    let mut in_scan = false;
+    let mut i = 2usize;
+    while let Some(&byte) = bytes.get(i) {
+        if byte != 0xFF {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        // A marker may follow any number of 0xFF fill bytes.
+        let mut at = i + 1;
+        while bytes.get(at) == Some(&0xFF) {
+            at += 1;
+        }
+        let Some(&marker) = bytes.get(at) else { break };
+        i = at + 1;
+        match marker {
+            // The end of the image: what follows is another file.
+            0xD9 => {
+                if i < bytes.len() {
+                    cuts.push(Cut { range: i..bytes.len(), instead: None });
+                }
+                break;
+            }
+            0x00 if in_scan => {}
+            // Markers without a segment.
+            0xD8 | 0x01 | 0xD0..=0xD7 => {}
+            _ => {
+                let payload = i.saturating_add(2);
+                let len = bytes.get(i..payload).map(|l| usize::from(u16::from_be_bytes([l[0], l[1]])));
+                let end = len.filter(|len| *len >= 2).map(|len| i.saturating_add(len));
+                let Some(seg) = end.and_then(|end| bytes.get(payload..end)) else {
+                    // Unreadable from here on. A segment that would not have been kept ends with
+                    // the file; anything else stays as it is.
+                    if !kept(marker, bytes.get(payload..).unwrap_or_default()) {
+                        cuts.push(Cut { range: start..bytes.len(), instead: None });
+                    }
+                    break;
+                };
+                let end = payload.saturating_add(seg.len());
+                if !kept(marker, seg) {
+                    cuts.push(Cut { range: start..end, instead: None });
+                } else if marker == 0xE0
+                    && let Some(fixed) = seg.get(..12)
+                    && seg.len() > 14
+                {
+                    // A JFIF header with a thumbnail: the header alone, saying it has none.
+                    let mut plain = [0u8; JFIF_LEN];
+                    plain[..4].copy_from_slice(&[0xFF, 0xE0, 0, 16]);
+                    plain[4..16].copy_from_slice(fixed);
+                    cuts.push(Cut { range: start..end, instead: Some(plain) });
+                }
+                in_scan |= marker == 0xDA;
+                i = end;
+            }
+        }
+    }
+    cuts
+}
+
+/// Whether the segment of `marker` starting with `seg` is needed to decode the picture or to
+/// know its colours and resolution.
+fn kept(marker: u8, seg: &[u8]) -> bool {
+    match marker {
+        0xE0 => seg.starts_with(b"JFIF\0"),
+        0xE2 => seg.starts_with(b"ICC_PROFILE\0"),
+        0xEE => seg.starts_with(b"Adobe"),
+        // Every other application segment, and comments.
+        0xE1 | 0xE3..=0xED | 0xEF | 0xFE => false,
+        _ => true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn segment(marker: u8, payload: &[u8]) -> Vec<u8> {
+        let mut seg = vec![0xFF, marker];
+        seg.extend_from_slice(&u16::try_from(payload.len() + 2).unwrap().to_be_bytes());
+        seg.extend_from_slice(payload);
+        seg
+    }
+
+    #[test]
+    fn segments_between_scans_and_the_bytes_after_the_end_are_left_behind() {
+        let table = segment(0xC4, &[0x10, 1, 2, 3]);
+        let scan = segment(0xDA, &[1, 1, 0, 0, 63, 0]);
+        // Compressed data with a stuffed 0xFF, a restart marker and bytes that look like a length.
+        let data = [0x12, 0xFF, 0x00, 0x34, 0xFF, 0xD0, 0xFF, 0x00, 0xFE, 0x00, 0x01];
+        let file = [
+            &[0xFF, 0xD8][..],
+            &segment(0xE1, b"Exif\0\0 first"),
+            &table,
+            &scan,
+            &data,
+            &segment(0xFE, b"between the scans"),
+            &table,
+            // Fill bytes before a marker go with the segment they announce.
+            &[0xFF, 0xFF],
+            &segment(0xED, b"Photoshop 3.0\08BIM"),
+            &scan,
+            &data,
+            &[0xFF, 0xD9],
+            b"a video after the end",
+        ]
+        .concat();
+        let plain = [&[0xFF, 0xD8][..], &table, &scan, &data, &table, &scan, &data, &[0xFF, 0xD9]].concat();
+        assert_eq!(without_metadata(&file), plain);
+        // Nothing to leave behind: the same bytes, not a copy.
+        assert!(matches!(without_metadata(&plain), Cow::Borrowed(_)));
+        assert!(matches!(without_metadata(b"\x89PNG\r\n\x1a\n"), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn only_the_segments_the_picture_needs_are_kept() {
+        let icc = segment(0xE2, b"ICC_PROFILE\0\x01\x01profile");
+        let adobe = segment(0xEE, b"Adobe\0\x64\0\0\0\0\x02");
+        let jfif = segment(0xE0, b"JFIF\0\x01\x02\x01\0\x90\0\x48\0\0");
+        let frame = segment(0xC0, &[8, 0, 1, 0, 1, 1, 1, 0x11, 0]);
+        let mut with_thumbnail = b"JFIF\0\x01\x02\x01\0\x90\0\x48\x01\x01".to_vec();
+        with_thumbnail.extend_from_slice(b"rgb");
+        let others: Vec<Vec<u8>> = [
+            (0xE0, &b"JFXX\0\x10thumbnail"[..]),
+            (0xE2, b"MPF\0second picture"),
+            (0xE2, b"FPXR\0"),
+            (0xEE, b"Other"),
+            (0xEB, b"JP\0\0jumbf"),
+            (0xEC, b"Ducky"),
+            (0xEF, b"anything"),
+            (0xFE, b"a comment"),
+        ]
+        .iter()
+        .map(|(marker, payload)| segment(*marker, payload))
+        .collect();
+        let file = [&[0xFF, 0xD8][..], &segment(0xE0, &with_thumbnail), &others.concat(), &icc, &adobe, &frame, &[0xFF, 0xD9]].concat();
+        // The thumbnail of the JFIF header goes; its version and density stay.
+        assert_eq!(without_metadata(&file), [&[0xFF, 0xD8][..], &jfif, &icc, &adobe, &frame, &[0xFF, 0xD9]].concat());
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_to_its_end_keeps_the_rest() {
+        let frame = segment(0xC0, &[8, 0, 1, 0, 1, 1, 1, 0x11, 0]);
+        let head = [&[0xFF, 0xD8][..], &segment(0xFE, b"hello"), &frame].concat();
+        // A length under two, a table cut off by the end of the file, a marker without a length.
+        for tail in [&[0xFF, 0xDB, 0, 1, 9, 9][..], &[0xFF, 0xDB, 0, 60, 1, 2], &[0xFF, 0xDB, 0], &[0xFF, 0xDB], &[0xFF], &[0xFF, 0xFF]] {
+            let file = [&head[..], tail].concat();
+            assert_eq!(without_metadata(&file), [&[0xFF, 0xD8][..], &frame, tail].concat(), "{tail:?}");
+        }
+        // A cut-off segment that would not have been kept ends with the file all the same.
+        for tail in [&[0xFF, 0xE1, 0, 60, b'E', b'x', b'i', b'f'][..], &[0xFF, 0xFE, 0xFF, 0xFF, b'x'], &[0xFF, 0xE1, 0], &[0xFF, 0xED, 0, 0, b'8']] {
+            let file = [&head[..], tail].concat();
+            assert_eq!(without_metadata(&file), [&[0xFF, 0xD8][..], &frame].concat(), "{tail:?}");
+        }
+    }
+}

@@ -3184,3 +3184,135 @@ fn shared_pcx_keeps_version_four_rgb_and_palette_pixels() {
     assert_eq!(super::pcx("windows.pcx", &palette).unwrap().data, [4, 5, 6]);
     assert!(from_images(&[("windows.pcx".into(), rgb)]).is_ok());
 }
+
+fn jpeg_segment(marker: u8, payload: &[u8]) -> Vec<u8> {
+    let mut seg = vec![0xFF, marker];
+    seg.extend_from_slice(&u16::try_from(payload.len() + 2).unwrap().to_be_bytes());
+    seg.extend_from_slice(payload);
+    seg
+}
+
+/// What a photo says about where it comes from: EXIF with its author and a GPS position, an XMP
+/// packet, IPTC in Photoshop's resources, and a comment.
+const PRIVATE: [&[u8]; 6] =
+    [b"Erika Mustermann", b"\x32\0\0\0\x01\0\0\0\x36\0\0\0\x01\0\0\0", b"GPSLatitude", b"Freiberg", b"taken at home", b"Exif\0\0"];
+
+fn private_segments() -> Vec<u8> {
+    let artist = b"Erika Mustermann\0";
+    // IFD0: Artist and the GPS directory. GPS: latitude north, 50 degrees 54 minutes.
+    let mut tiff = b"II\x2a\0\x08\0\0\0\x02\0".to_vec();
+    tiff.extend_from_slice(b"\x3b\x01\x02\0\x11\0\0\0\x26\0\0\0");
+    tiff.extend_from_slice(b"\x25\x88\x04\0\x01\0\0\0\x37\0\0\0");
+    tiff.extend_from_slice(&[0; 4]);
+    tiff.extend_from_slice(artist);
+    tiff.extend_from_slice(b"\x02\0\x01\0\x02\0\x02\0\0\0N\0\0\0\x02\0\x05\0\x03\0\0\0\x55\0\0\0");
+    tiff.extend_from_slice(&[0; 4]);
+    tiff.extend_from_slice(b"\x32\0\0\0\x01\0\0\0\x36\0\0\0\x01\0\0\0\0\0\0\0\x01\0\0\0");
+    let xmp = [
+        b"http://ns.adobe.com/xap/1.0/\0".as_slice(),
+        b"<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">",
+        b"<rdf:Description xmlns:exif=\"http://ns.adobe.com/exif/1.0/\" exif:GPSLatitude=\"50,54.6N\"/></rdf:RDF></x:xmpmeta>",
+    ]
+    .concat();
+    // IPTC record 2, data set 90 (city), in Photoshop's image resource 0x0404.
+    let iptc = b"Photoshop 3.0\08BIM\x04\x04\0\0\0\0\0\x0d\x1c\x02\x5a\0\x08Freiberg\0";
+    [
+        jpeg_segment(0xE1, &[b"Exif\0\0".as_slice(), &tiff].concat()),
+        jpeg_segment(0xE1, &xmp),
+        jpeg_segment(0xED, iptc),
+        jpeg_segment(0xFE, b"taken at home"),
+    ]
+    .concat()
+}
+
+/// A 60 x 20 RGB JPEG at 144 x 72 dpi, as stored (no turn), with an ICC profile, everything in
+/// [`PRIVATE`] and another file after its end.
+fn private_jpeg(profile: &[u8]) -> Vec<u8> {
+    let plain = phone_jpeg(1, 144);
+    // phone_jpeg: SOI, an 18-byte JFIF APP0, then its own 30-byte Exif APP1, replaced here.
+    let icc = jpeg_segment(0xE2, &[b"ICC_PROFILE\0\x01\x01".as_slice(), profile].concat());
+    [&plain[..20], &private_segments(), &icc, &plain[50..], b"Erika Mustermann's video"].concat()
+}
+
+fn has(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+#[test]
+fn a_jpeg_leaves_its_metadata_behind_and_keeps_its_picture() {
+    let profile = icc_profile(b"RGB ");
+    let photo = private_jpeg(&profile);
+    // The fixture is read as intended: it is embedded as stored, and it says all of it.
+    assert!(matches!(crate::upright_image::upright(&photo).0, std::borrow::Cow::Borrowed(_)));
+    for private in PRIVATE {
+        assert!(has(&photo, private), "{private:?}");
+    }
+    let source = craft_image_codecs::decode(&photo).unwrap();
+    assert!(source.meta.exif.as_deref().is_some_and(|e| has(e, b"Erika Mustermann")));
+    assert!(source.meta.xmp.as_deref().is_some_and(|x| x.contains("GPSLatitude")));
+
+    let doc = reopen(&from_images(&[("photo.jpg".into(), photo.clone())]).unwrap());
+    let saved = write_full(&doc, &SaveOptions::default()).unwrap();
+    for private in PRIVATE {
+        assert!(!has(&saved, private), "{private:?} is in the PDF");
+    }
+    // The resolution was read before: 60 x 20 px at 144 x 72 dpi are 30 x 20 pt.
+    let m = media(&pages(&doc)[0]);
+    assert!((m[2] - 30.0).abs() < 0.01 && (m[3] - 20.0).abs() < 0.01, "{m:?}");
+    // So was the profile, and both are still in the image itself.
+    let image = image_of(&doc, 0);
+    let (n, alt, data, _) = icc_of(&doc, &image).unwrap();
+    assert_eq!((n, alt.as_slice(), data), (3, &b"DeviceRGB"[..], profile.clone()));
+    let embedded = &extract_images(&doc, &[0], 0).images[0];
+    assert_eq!(embedded.extension, "jpg");
+    let probe = probe_jpeg(&embedded.data).unwrap();
+    assert_eq!((probe.dpi, probe.icc), ((144.0, 72.0), Some(profile)));
+    // The picture is the same, sample for sample: its compressed data was copied, not encoded again.
+    let shown = craft_image_codecs::decode(&embedded.data).unwrap();
+    assert_eq!((shown.width(), shown.height(), shown.as_u8()), (60, 20, source.as_u8()));
+    let scan = |bytes: &[u8]| bytes[bytes.windows(2).position(|w| w == [0xFF, 0xDA]).unwrap()..].to_vec();
+    assert_eq!(scan(&embedded.data), scan(&photo[..photo.len() - b"Erika Mustermann's video".len()]));
+}
+
+#[test]
+fn a_cmyk_jpeg_without_its_metadata_decodes_to_the_same_inks() {
+    for (samples, transform) in [([255, 0, 0, 0], 0), ([179, 171, 1, 0], 2)] {
+        let plain = flat_four_component_jpeg(samples, transform);
+        // After Adobe's APP14, which says how the four components are stored.
+        let photo = [&plain[..18], &private_segments(), &plain[18..]].concat();
+        let doc = reopen(&from_images(&[("print.jpg".into(), photo.clone())]).unwrap());
+        let image = image_of(&doc, 0);
+        assert_eq!(image.name(b"ColorSpace"), Some(&b"DeviceCMYK"[..]));
+        assert!(image.contains(b"Decode"), "Adobe's inversion is still declared");
+        let saved = write_full(&doc, &SaveOptions::default()).unwrap();
+        for private in PRIVATE {
+            assert!(!has(&saved, private), "{private:?} is in the PDF");
+        }
+        // What is left is the file as it was before the metadata went in.
+        assert!(has(&saved, &plain), "transform {transform}");
+        let embedded = crate::jpeg_metadata::without_metadata(&photo);
+        assert_eq!(embedded, plain);
+        let (before, after) = (craft_image_codecs::decode(&photo).unwrap(), craft_image_codecs::decode(&embedded).unwrap());
+        assert_eq!((after.layout(), after.as_u8()), (craft_image_codecs::ChannelLayout::Cmyk, before.as_u8()));
+    }
+}
+
+#[test]
+fn a_jpeg_cut_off_anywhere_is_an_image_or_an_error() {
+    let photo = private_jpeg(&icc_profile(b"RGB "));
+    for len in 0..photo.len() {
+        let cut = &photo[..len];
+        let stripped = crate::jpeg_metadata::without_metadata(cut);
+        assert!(stripped.len() <= cut.len());
+        // Cut off inside its headers it is refused, as before; past them it is still an image.
+        let made = embed("cut.jpg", cut, 1);
+        assert_eq!(made.is_ok(), probe_jpeg(cut).is_ok(), "{len} bytes");
+    }
+    // Lengths that lie: under two, and past the end of the file.
+    for lie in [[0, 0], [0, 1], [0xFF, 0xFF]] {
+        let mut lying = photo.clone();
+        lying[22..24].copy_from_slice(&lie);
+        let _ = crate::jpeg_metadata::without_metadata(&lying);
+        assert!(embed("lying.jpg", &lying, 1).is_err(), "{lie:?}");
+    }
+}

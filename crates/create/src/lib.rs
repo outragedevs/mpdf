@@ -5,6 +5,7 @@
 use pdfcraft_cos::{Dict, Document, ObjRef, Object, PdfString, Stream, serialize};
 
 mod extract;
+mod jpeg_metadata;
 mod text_font;
 mod upright_image;
 #[cfg(test)]
@@ -282,15 +283,10 @@ fn jpeg(name: &str, bytes: &[u8], dpi: Option<(f64, f64)>) -> Result<Embedded, C
     d.set(b"ColorSpace".to_vec(), Object::name(probe.color_space));
     d.set(b"BitsPerComponent".to_vec(), Object::Int(8));
     d.set(b"Filter".to_vec(), Object::name("DCTDecode"));
-    Ok(Embedded {
-        dict: d,
-        data: bytes.to_vec(),
-        filtered: true,
-        smask: None,
-        icc: probe.icc,
-        px: (probe.width, probe.height),
-        dpi: dpi.unwrap_or(probe.dpi),
-    })
+    // The picture alone goes into the PDF: what the page needs from the file's metadata (size,
+    // resolution, colour) was read above, from the bytes as they came.
+    let data = jpeg_metadata::without_metadata(bytes).into_owned();
+    Ok(Embedded { dict: d, data, filtered: true, smask: None, icc: probe.icc, px: (probe.width, probe.height), dpi: dpi.unwrap_or(probe.dpi) })
 }
 
 fn png_image(name: &str, bytes: &[u8]) -> Result<Embedded, CreateError> {
