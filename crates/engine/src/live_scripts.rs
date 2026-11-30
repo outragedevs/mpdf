@@ -50,10 +50,13 @@ impl Share {
     }
 }
 
-/// A page action waiting to run: the script, the event it runs for (`Open` or `Close`) and the
-/// field whose widget carries it.
+/// A page action waiting to run: the script, the event it runs for (`Open` or `Close`), the
+/// page it is an action of and the field whose widget carries it.
 struct PageAction {
     event: &'static str,
+    /// The page's object: an action of a page that left the document is not run
+    /// ([`follow_page`]).
+    page: pdfcraft_cos::ObjRef,
     field: Option<String>,
     script: String,
 }
@@ -72,8 +75,16 @@ struct Due {
 /// the document: saving, printing and exporting never see it.
 #[derive(Default)]
 pub(crate) struct LiveView {
-    /// The page the document was last read at: its open actions ran, or wait in `queue`.
+    /// The page the document was last read at: its open actions ran, or wait in `queue`. Its
+    /// place in the page order, which [`follow_page`] keeps true to `page_object` as pages are
+    /// inserted, deleted and moved.
     page: Option<usize>,
+    /// That page's object, which is what "the same page" means: after an edit to the page tree
+    /// another page can stand at the same index, and this one at another.
+    page_object: Option<pdfcraft_cos::ObjRef>,
+    /// The working file ([`Document::edit_generation`]) `page` was last matched to
+    /// `page_object` in: the page tree is walked again only once it has changed.
+    page_followed: u64,
     /// The page actions of the change to `page` that have not run yet, in the order they run
     /// (the close actions of the page before, then `page`'s open actions). While any wait, no
     /// further page change is taken and no timer runs, so this holds one change's actions at
@@ -174,7 +185,35 @@ pub(crate) fn objects_renumbered(doc: &mut Document) {
 /// because a script ran away: that script would be started again, and again.
 pub(crate) fn realm_restarted(doc: &mut Document) {
     doc.live.page = None;
+    doc.live.page_object = None;
     doc.live.queue.clear();
+}
+
+/// The page tree of `doc` may have changed since its scripts' page was recorded (pages
+/// inserted, deleted or moved, undo, redo): find that page again by its object. Its index is
+/// brought up to date, so a look at the index it now has is no page change and a look at its
+/// old index is one. A page that left the document is forgotten (the page then shown opens,
+/// and nothing is closed: the page that would close is gone), and the waiting actions of pages
+/// that left are dropped, as their fields went with them. One walk of the page tree for each
+/// change to the working file, and none while no page is followed.
+fn follow_page(doc: &mut Document) {
+    if doc.live.page_followed == doc.generation {
+        return;
+    }
+    doc.live.page_followed = doc.generation;
+    if doc.live.page_object.is_none() && doc.live.queue.is_empty() {
+        return;
+    }
+    let Some(editor) = doc.editor.as_ref() else { return };
+    let pages = pdfcraft_forms::page_objects(&editor.cos);
+    let present: std::collections::HashSet<pdfcraft_cos::ObjRef> = pages.iter().copied().collect();
+    doc.live.queue.retain(|action| present.contains(&action.page));
+    if let Some(object) = doc.live.page_object {
+        doc.live.page = pages.iter().position(|p| *p == object);
+        if doc.live.page.is_none() {
+            doc.live.page_object = None;
+        }
+    }
 }
 
 /// `doc` is back at its saved file (Revert), which is read as on opening it: nothing page
@@ -362,6 +401,7 @@ impl Session {
             doc.live.queue.clear();
             if on {
                 doc.live.page = None;
+                doc.live.page_object = None;
                 doc.live.kept_off = false;
             }
         }
@@ -571,17 +611,25 @@ impl Session {
             return;
         }
         let Some(doc) = self.docs.iter_mut().find(|d| d.id == id) else { return };
-        let before = doc.live.page.replace(page);
+        // `before` is where the page read last stands now ([`follow_page`]), not where it
+        // stood when it was read.
+        let before = doc.live.page.replace(page).zip(doc.live.page_object.take());
         let Some(cos) = cos else { return };
+        let opened = pdfcraft_forms::page_objects(&cos).get(page).copied();
+        doc.live.page_object = opened;
         use pdfcraft_forms::PageEvent;
         // One budget for the whole change: the scripts are bounded together.
         let mut budget = pdfcraft_forms::PageScriptBudget::default();
         let mut queue = std::collections::VecDeque::new();
-        let action = |event: &'static str| move |s: pdfcraft_forms::PageScript| PageAction { event, field: s.field, script: s.script };
-        if let Some(p) = before {
-            queue.extend(pdfcraft_forms::page_scripts_within(&cos, p, PageEvent::Close, &mut budget).into_iter().map(action("Close")));
+        let action = |event: &'static str, page: pdfcraft_cos::ObjRef| {
+            move |s: pdfcraft_forms::PageScript| PageAction { event, page, field: s.field, script: s.script }
+        };
+        if let Some((p, object)) = before {
+            queue.extend(pdfcraft_forms::page_scripts_within(&cos, p, PageEvent::Close, &mut budget).into_iter().map(action("Close", object)));
         }
-        queue.extend(pdfcraft_forms::page_scripts_within(&cos, page, PageEvent::Open, &mut budget).into_iter().map(action("Open")));
+        if let Some(object) = opened {
+            queue.extend(pdfcraft_forms::page_scripts_within(&cos, page, PageEvent::Open, &mut budget).into_iter().map(action("Open", object)));
+        }
         doc.live.queue = queue;
         // What was not read is said, not dropped silently.
         if budget.left_out > 0 {
@@ -607,6 +655,7 @@ impl Session {
         let js_off = self.js_off;
         let Some(doc) = self.docs.iter_mut().find(|d| d.id == id) else { return run };
         doc.live.look(now_ms);
+        follow_page(doc);
         if js_off || doc.xfa_template.is_some() {
             // Nothing runs: actions still waiting are not kept for when JavaScript is on again.
             doc.live.queue.clear();
@@ -617,6 +666,9 @@ impl Session {
             // page change, not at every frame.
             let Some(doc) = self.docs.iter_mut().find(|d| d.id == id) else { return run };
             let before = doc.live.page.replace(page);
+            if before != Some(page) {
+                doc.live.page_object = doc.editor.as_ref().and_then(|e| pdfcraft_forms::page_objects(&e.cos).get(page).copied());
+            }
             let any = before != Some(page)
                 && doc.editor.as_ref().is_some_and(|e| {
                     use pdfcraft_forms::PageEvent;

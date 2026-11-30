@@ -693,6 +693,13 @@ impl Default for PageScriptBudget {
     }
 }
 
+/// The document's page objects in page order, as [`page_scripts`] counts them: `page` there is
+/// an index into this. For a caller that follows a page by its object while the page tree is
+/// edited under it (an index names another page once one is inserted, deleted or moved).
+pub fn page_objects(doc: &Document) -> Vec<pdfcraft_cos::ObjRef> {
+    crate::page_refs(doc)
+}
+
 /// The JavaScript page `page` (0-based) runs for `event`, in the order it runs: the page's own
 /// action (`/AA /O` or `/C`), then each annotation's, in the page's `/Annots` order (`/AA /PO`
 /// then `/PV` as the page opens, `/PC` then `/PI` as it closes). Other kinds of action, and

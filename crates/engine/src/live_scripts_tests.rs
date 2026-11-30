@@ -782,3 +782,70 @@ fn a_documents_own_scripts_run_with_the_setting_on() {
     assert!(s.run_document_actions(id, crate::js::DocumentScriptEvent::WillSave).errors.is_empty());
     assert_eq!(ran(&mut s, id), "11111");
 }
+
+/// Three pages A, B and C, each saying in the console when it opens and when it closes.
+fn lettered_pdf() -> Vec<u8> {
+    let page = |name: &str| {
+        format!(
+            "<< /Type /Page /Parent 2 0 R /AA << /O << /S /JavaScript /JS (console.println\\('open {name}'\\);) >> \
+             /C << /S /JavaScript /JS (console.println\\('close {name}'\\);) >> >> >>"
+        )
+    };
+    pdf(&[
+        "<< /Type /Catalog /Pages 2 0 R >>".into(),
+        "<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R] /Count 3 /MediaBox [0 0 200 300] >>".into(),
+        page("A"),
+        page("B"),
+        page("C"),
+    ])
+}
+
+/// The page whose actions ran is followed by its object, not its index: after a page is
+/// inserted before it, deleted or moved, the page at the old index is another page (its open
+/// actions run, and the right page's close actions), and the same page at a new index is not.
+#[test]
+fn the_scripted_page_is_followed_by_its_object_as_pages_are_inserted_deleted_and_moved() {
+    let mut s = Session::new().with_automatic_scripts(true);
+    let id = s.open("pages.pdf", None, Arc::new(lettered_pdf()), None).unwrap();
+    let mut clock = 0.0;
+    let mut look = |s: &mut Session, page: usize| {
+        clock += 10.0;
+        let run = s.show_page(id, page, clock);
+        assert!(run.output.errors.is_empty(), "{run:?}");
+        run.output.console
+    };
+    assert_eq!(look(&mut s, 1), ["open B"]);
+
+    // A page inserted before B: the viewer still shows index 1, which is A now.
+    s.apply(id, crate::Edit::InsertBlankPage { at: 0, width: 200.0, height: 300.0 }).unwrap();
+    assert_eq!(look(&mut s, 1), ["close B", "open A"], "another page stands at the index");
+    assert_eq!(look(&mut s, 2), ["close A", "open B"], "and the page left is A, not the blank one");
+
+    // B deleted while it is read: C stands at its index. Nothing closes (B is gone), C opens.
+    s.apply(id, crate::Edit::DeletePages { pages: vec![2] }).unwrap();
+    assert_eq!(look(&mut s, 2), ["open C"]);
+
+    // C moved to the front and the viewer goes with it: the same page, so nothing runs.
+    s.apply(id, crate::Edit::MovePages { pages: vec![2], to: 0 }).unwrap();
+    assert!(look(&mut s, 0).is_empty(), "the page read is the same page at another index");
+    assert_eq!(look(&mut s, 2), ["close C", "open A"]);
+
+    // Undo brings the pages back where they were; A is followed there too.
+    s.undo(id).unwrap();
+    assert!(look(&mut s, 1).is_empty(), "A is at index 1 again");
+}
+
+/// Page actions still waiting when their page leaves the document are not run.
+#[test]
+fn waiting_actions_of_a_deleted_page_are_dropped() {
+    let mut s = Session::new().with_automatic_scripts(true);
+    let id = s.open("pages.pdf", None, Arc::new(lettered_pdf()), None).unwrap();
+    assert_eq!(s.show_page(id, 0, 0.0).output.console, ["open A"]);
+    // The change to B is taken and none of its actions run yet.
+    let run = s.show_page_within(id, 1, 10.0, 0, false);
+    assert_eq!((run.actions, run.waiting), (0, 2), "{run:?}");
+    s.apply(id, crate::Edit::DeletePages { pages: vec![1] }).unwrap();
+    // A's close action still runs; B's open action went with B, and C opens in its place.
+    assert_eq!(s.show_page(id, 1, 20.0).output.console, ["close A"]);
+    assert_eq!(s.show_page(id, 1, 30.0).output.console, ["open C"]);
+}
