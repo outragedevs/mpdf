@@ -183,6 +183,82 @@ fn the_same_document_in_both_panes_is_one_document_with_one_undo() {
     wait(&mut h, "both panes drawn again", |s| portrait(s, first) && portrait(s, second));
 }
 
+/// Two pages: a push button on the first, and an open action on the second that hides it. That
+/// changes how the document is shown and nothing in it.
+fn hiding_fixture() -> Vec<u8> {
+    let objs = [
+        "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [5 0 R] >> >>",
+        "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 /MediaBox [0 0 300 400] >>",
+        "<< /Type /Page /Parent 2 0 R /Annots [5 0 R] >>",
+        "<< /Type /Page /Parent 2 0 R /AA << /O << /S /JavaScript /JS (getField\\('frame'\\).display = display.hidden;) >> >> >>",
+        "<< /Type /Annot /Subtype /Widget /FT /Btn /Ff 65537 /T (frame) /F 4 /Rect [50 50 250 150] /P 3 0 R /AP << /N 6 0 R >> >>",
+        "<< /Type /XObject /Subtype /Form /BBox [0 0 200 100] /Length 18 >>\nstream\n1 0 0 rg 0 0 200 100 re f\nendstream",
+    ];
+    let mut out = b"%PDF-1.7\n".to_vec();
+    let mut offsets = Vec::new();
+    for (i, o) in objs.iter().enumerate() {
+        offsets.push(out.len());
+        out.extend_from_slice(format!("{} 0 obj\n{o}\nendobj\n", i + 1).as_bytes());
+    }
+    let xref = out.len();
+    out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes());
+    for o in offsets {
+        out.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+    }
+    out.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objs.len() + 1).as_bytes());
+    out
+}
+
+/// A script that only changes how the document is shown (here a page's open action hiding a
+/// field) leaves the document's edit count alone, so nothing else tells the other pane: its
+/// picture of the page the field is on is drawn again all the same.
+#[test]
+fn a_field_a_script_hides_is_drawn_again_in_both_panes() {
+    let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_eframe(move |_cc| {
+        let mut app = PdfCraftApp::new();
+        app.run_inline = true;
+        app.set_option("language", "en").unwrap();
+        app.session.set_automatic_scripts(true);
+        app.open_bytes("frames.pdf", None, hiding_fixture()).unwrap();
+        app
+    });
+    h.run_steps(4);
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Backslash);
+    h.run_steps(4);
+    assert_eq!(places(&h), [Place::Main, Place::Second]);
+    let id = h.state().views[0].id;
+    assert_eq!(h.state().views[1].id, id, "one document");
+    let front = h.state().active.expect("a pane in front");
+    let other = 1 - front;
+    let drawn = |s: &PdfCraftApp, i: usize| s.views[i].drawn_page_size(0).is_some();
+    let hidden = |s: &PdfCraftApp| {
+        let doc = s.session.get(id).unwrap();
+        doc.shown_by_scripts(doc.form.iter().find(|f| f.name == "frame").unwrap()) == Some(false)
+    };
+    wait(&mut h, "both panes drawn", |s| drawn(s, front) && drawn(s, other));
+    assert!(!hidden(h.state()));
+    let generation = h.state().session.get(id).unwrap().edit_generation();
+    // The pane in front goes to the second page, whose open action hides the field on the
+    // first; the other pane stays at the first page, with the field in its picture.
+    h.state_mut().views[front].go_to_page(1);
+    let mut redrawn = false;
+    for _ in 0..600 {
+        h.run_steps(1);
+        if hidden(h.state()) {
+            // At the frame the script ran: the other pane's picture of the page is out of date.
+            redrawn = !drawn(h.state(), other);
+            break;
+        }
+        assert!(drawn(h.state(), other), "nothing else redraws the other pane meanwhile");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(hidden(h.state()), "the page's open action ran");
+    assert_eq!(h.state().views[other].current, 0);
+    assert_eq!(h.state().session.get(id).unwrap().edit_generation(), generation, "the document is as it was");
+    assert!(redrawn, "the other pane still shows the field the script hid");
+    wait(&mut h, "the other pane drawn again", |s| drawn(s, other));
+}
+
 #[test]
 fn split_again_or_closing_a_panes_last_tab_ends_split_view() {
     let mut h = harness(&["a.pdf", "b.pdf"]);

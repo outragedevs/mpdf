@@ -347,11 +347,18 @@ impl PdfCraftApp {
                 {
                     crate::forms_ui::refresh_draft(draft, (&before.0, &before.1), (crate::forms_ui::draft_text(f), &f.value));
                 }
-            } else if run.layers {
-                self.views[i].invalidate_content();
             } else {
-                for p in &run.pages {
-                    self.views[i].page_changed(*p);
+                // What the script only shows another way (a field, an icon, a layer) is how the
+                // document looks in every pane: the edit generation `sync_views` goes by has
+                // not moved, so each view of the document is told here.
+                for view in self.views.iter_mut().filter(|v| v.id == id) {
+                    if run.layers {
+                        view.invalidate_content();
+                    } else {
+                        for p in &run.pages {
+                            view.page_changed(*p);
+                        }
+                    }
                 }
             }
             self.handle_js(id, run.output);
