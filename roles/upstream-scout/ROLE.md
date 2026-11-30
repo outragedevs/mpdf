@@ -45,7 +45,9 @@ or a tag may move while the run lasts:
   `vX.Y.Z` with nothing after it; a nightly or a release candidate is not a release to carry over;
 - `<base>` = the release this fork stands on, from `git show <ours>:upstream-release.rev`
   (one line: the release tag and its commit id). Whoever carries a release over updates that
-  file in the same pull request. It is a file and not a look at the history because a release
+  file in the same pull request, and records there what was left out on purpose (a why-note, or
+  a line in the first section of `AGENTS.md`), so the next run takes it for a decision and not
+  for unfinished work. It is a file and not a look at the history because a release
   carried over by hand need not leave the tagged commit in `main`. Check it against the
   upstream tag of the same name; if the ids differ, or the file is missing, stop and say so.
 
@@ -104,8 +106,10 @@ commit id.
   (in words)
   why: `why/no-network.md` covers the product; for the role, the local `upstream` refs are the
   whole input, so a run can be repeated on the same commits.
-- Never recommend a change that goes against a why-note without naming the note and marking the
-  item "needs the owner's decision". (in words)
+- Check every candidate against the fork's rules before it goes into the report: the first
+  section of `git show <ours>:AGENTS.md` and the why-notes of `<ours>`. Never recommend a change
+  that goes against one of them without naming the rule or the note and marking the item "needs
+  the owner's decision". (in words)
   why: a decision that looks wrong may be on purpose.
 
 ## Settings
