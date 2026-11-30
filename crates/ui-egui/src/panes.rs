@@ -232,6 +232,32 @@ impl PdfCraftApp {
         }
     }
 
+    /// Document `id` was changed through tab `source` by something that knows which tab that
+    /// was (a script, which runs in one pane of split view: `PdfCraftApp::script_edited`).
+    /// That tab adopts the document as after an edit of its own, at once, since what follows
+    /// may go to a page the change added; the document's other tabs start afresh at the same
+    /// place when it really is another version than the tabs last saw.
+    ///
+    /// [`Self::sync_views`] does this once a frame for a change whose tab it has to guess (the
+    /// active one, else the first): the guess is wrong for a script in a pane that is not the
+    /// first, when the tab that was refreshed by hand was the first. So the version is
+    /// recorded here, and the per-frame pass finds nothing left to do.
+    pub(crate) fn document_changed_through(&mut self, id: pdfcraft_engine::DocId, source: Option<usize>) {
+        let Some(doc) = self.session.get(id) else { return };
+        let generation = doc.edit_generation();
+        let edited = self.panes.generations.insert(id, generation).is_none_or(|g| g != generation);
+        for (j, v) in self.views.iter_mut().enumerate() {
+            if v.id != id {
+                continue;
+            }
+            if Some(j) == source {
+                v.document_changed(&doc.info);
+            } else if edited {
+                v.follow_document(&doc.info);
+            }
+        }
+    }
+
     /// A document changed through one of its views (an edit, Undo, a reload): its other view
     /// starts afresh at the same place, as after a reload.
     fn sync_views(&mut self) {

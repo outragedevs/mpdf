@@ -149,11 +149,7 @@ impl PdfCraftApp {
                     let (id, from) = (pending.run.id, ScriptPane::View(pending.view));
                     match self.session.finish_javascript(pending.run, out) {
                         Ok(out) => {
-                            if let Some(i) = self.views.iter().position(|v| v.id == id)
-                                && let Some(info) = self.session.get(id).map(|d| d.info.clone())
-                            {
-                                self.views[i].document_changed(&info);
-                            }
+                            self.script_edited(id, from);
                             self.handle_js_from(
                                 from,
                                 id,
@@ -443,16 +439,8 @@ mod review13_ui_tests {
 mod link_script_tests {
     use super::*;
 
-    /// A one-page PDF whose only annotation is a link running `script`, and a field `log`.
-    fn linked(script: &str) -> Vec<u8> {
-        let objs = [
-            "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R] /DA (/Helv 0 Tf 0 g) /DR << /Font << /Helv 5 0 R >> >> >> >>".to_string(),
-            "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 200 300] >>".into(),
-            "<< /Type /Page /Parent 2 0 R /Annots [6 0 R 4 0 R] >>".into(),
-            "<< /Type /Annot /Subtype /Widget /FT /Tx /T (log) /V () /Rect [20 250 180 270] /P 3 0 R /F 4 >>".into(),
-            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".into(),
-            format!("<< /Type /Annot /Subtype /Link /Rect [20 20 180 60] /Border [0 0 0] /A << /S /JavaScript /JS ({script}) >> >>"),
-        ];
+    /// A PDF of `objs`, numbered from 1, the first its catalog.
+    fn pdf_of(objs: &[String]) -> Vec<u8> {
         let mut pdf = b"%PDF-1.7\n".to_vec();
         let mut offsets = Vec::new();
         for (i, o) in objs.iter().enumerate() {
@@ -466,6 +454,72 @@ mod link_script_tests {
         }
         pdf.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objs.len() + 1).as_bytes());
         pdf
+    }
+
+    /// A one-page PDF whose only annotation is a link running `script`, and a field `log`.
+    fn linked(script: &str) -> Vec<u8> {
+        pdf_of(&[
+            "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R] /DA (/Helv 0 Tf 0 g) /DR << /Font << /Helv 5 0 R >> >> >> >>".to_string(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 200 300] >>".into(),
+            "<< /Type /Page /Parent 2 0 R /Annots [6 0 R 4 0 R] >>".into(),
+            "<< /Type /Annot /Subtype /Widget /FT /Tx /T (log) /V () /Rect [20 250 180 270] /P 3 0 R /F 4 >>".into(),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".into(),
+            format!("<< /Type /Annot /Subtype /Link /Rect [20 20 180 60] /Border [0 0 0] /A << /S /JavaScript /JS ({script}) >> >>"),
+        ])
+    }
+
+    /// One visible page and a hidden page template named `More`, which a script can add a
+    /// page from.
+    fn with_a_template() -> Vec<u8> {
+        let objs = [
+            "<< /Type /Catalog /Pages 2 0 R /Names << /Templates 6 0 R >> >>",
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 200 300] >>",
+            "<< /Type /Page /Parent 2 0 R /Contents 4 0 R /Resources << /Font << /F1 8 0 R >> >> >>",
+            "<< /Length 40 >>\nstream\nBT /F1 12 Tf 20 20 Td (Visible) Tj ET\nendstream",
+            "<< /Type /Template /Contents 7 0 R /Resources << /Font << /F1 8 0 R >> >> >>",
+            "<< /Names [(More) 5 0 R] >>",
+            "<< /Length 41 >>\nstream\nBT /F1 12 Tf 20 20 Td (Template) Tj ET\nendstream",
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        ];
+        pdf_of(&objs.map(String::from))
+    }
+
+    /// Run `script` as a button's in tab `from` and wait for it to finish.
+    fn run_in(app: &mut PdfCraftApp, from: usize, id: DocId, script: &str) {
+        app.start_ui_script(app.script_pane_of(from), id, script, None, None);
+        let ctx = egui::Context::default();
+        for _ in 0..400 {
+            app.poll_script_dialog(&ctx);
+            if app.script_pending.is_none() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(app.script_pending.is_none());
+    }
+
+    /// A button's script in the second pane of split view adds a page from a template. Its own
+    /// pane has the new page at once, the other pane catches up too, and the next script there
+    /// can go to the page. The document's first pane was refreshed instead, and the script's
+    /// (the pane in front, which the per-frame catch-up takes to be up to date) kept the old
+    /// page count and refused the new page.
+    #[test]
+    fn a_script_adding_a_page_refreshes_the_pane_it_ran_in() {
+        let mut app = PdfCraftApp::new();
+        app.open_bytes("template.pdf", None, with_a_template()).unwrap();
+        let id = app.active_ids().unwrap().1;
+        app.split_tab(0, false);
+        app.settle_panes();
+        assert_eq!((app.views.len(), app.active), (2, Some(1)), "the second pane is in front");
+        assert_eq!((app.views[0].page_count(), app.views[1].page_count()), (1, 1));
+        run_in(&mut app, 1, id, "this.getTemplate('More').spawn({nPage: 1, bRename: false, bOverlay: false});");
+        assert_eq!(app.session.get(id).unwrap().info.pages.len(), 2, "the script added a page");
+        assert_eq!(app.views[1].page_count(), 2, "the script's pane has the page as soon as the script is done");
+        // The next frame's catch-up, as before anything is drawn.
+        app.settle_panes();
+        assert_eq!((app.views[0].page_count(), app.views[1].page_count()), (2, 2), "both panes have it");
+        run_in(&mut app, 1, id, "this.pageNum = 1;");
+        assert_eq!((app.views[1].current, app.views[0].current), (1, 0), "the script's pane goes to the new page, the other stays");
     }
 
     /// Clicking a JavaScript link runs its action without blocking: its popup menu is the

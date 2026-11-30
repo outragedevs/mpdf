@@ -874,11 +874,10 @@ impl PdfCraftApp {
             self.script_view(id, pane);
             match self.session.field_focus_target(id, &name, obj.map(pdfcraft_engine::js::field_object_id), widget, focus) {
                 Ok(changed) => {
-                    if changed
-                        && let Some(info) = self.session.get(id).map(|d| d.info.clone())
-                        && let Some(view) = self.views.get_mut(i)
-                    {
-                        view.document_changed(&info);
+                    if changed {
+                        self.script_edited(id, pane);
+                    }
+                    if changed && let Some(view) = self.views.get_mut(i) {
                         if let Some(before) = &before
                             && let Some(draft) = view.forms.focus.as_mut()
                             && let Some(f) = self.session.get(id).and_then(|d| crate::forms_ui::focused_field(draft, &d.form))
@@ -910,11 +909,10 @@ impl PdfCraftApp {
             self.script_view(id, pane);
             match self.session.field_trigger_target(id, &name, Some(object), widget, trigger) {
                 Ok(changed) => {
-                    if changed
-                        && let Some(info) = self.session.get(id).map(|d| d.info.clone())
-                        && let Some(view) = self.views.get_mut(i)
-                    {
-                        view.document_changed(&info);
+                    if changed {
+                        self.script_edited(id, pane);
+                    }
+                    if changed && let Some(view) = self.views.get_mut(i) {
                         if let Some(before) = &before
                             && let Some(draft) = view.forms.focus.as_mut()
                             && let Some(f) = self.session.get(id).and_then(|d| crate::forms_ui::focused_field(draft, &d.form))

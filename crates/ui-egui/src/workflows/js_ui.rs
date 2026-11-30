@@ -347,9 +347,7 @@ impl PdfCraftApp {
                 continue;
             }
             if run.edited {
-                if let Some(info) = self.session.get(id).map(|d| d.info.clone()) {
-                    self.views[i].document_changed(&info);
-                }
+                self.script_edited(id, pane);
                 if let Some(before) = &before
                     && let Some(draft) = self.views[i].forms.focus.as_mut()
                     && let Some(f) = self.session.get(id).and_then(|d| crate::forms_ui::focused_field(draft, &d.form))
@@ -386,11 +384,8 @@ impl PdfCraftApp {
         let before = self.session.get(id).map(|d| d.edit_generation());
         self.script_view(id, ScriptPane::Document);
         let out = self.session.run_document_actions(id, event);
-        if self.session.get(id).map(|d| d.edit_generation()) != before
-            && let Some(i) = self.views.iter().position(|v| v.id == id)
-            && let Some(info) = self.session.get(id).map(|d| d.info.clone())
-        {
-            self.views[i].document_changed(&info);
+        if self.session.get(id).map(|d| d.edit_generation()) != before {
+            self.script_edited(id, ScriptPane::Document);
         }
         if !out.is_empty() {
             self.handle_js(id, out);
@@ -420,11 +415,7 @@ impl PdfCraftApp {
         self.script_view(id, pane);
         match self.session.run_javascript_target(id, script, Some(field), identity) {
             Ok(o) => {
-                if let Some(i) = self.views.iter().position(|v| v.id == id)
-                    && let Some(info) = self.session.get(id).map(|d| d.info.clone())
-                {
-                    self.views[i].document_changed(&info);
-                }
+                self.script_edited(id, pane);
                 let out = JsOutput {
                     alerts: o.alerts,
                     console: o.console,
@@ -483,11 +474,7 @@ impl PdfCraftApp {
         #[cfg(target_arch = "wasm32")]
         match self.session.run_link_javascript(id, page, index, &[]) {
             Ok(o) => {
-                if let Some(i) = self.views.iter().position(|v| v.id == id)
-                    && let Some(info) = self.session.get(id).map(|d| d.info.clone())
-                {
-                    self.views[i].document_changed(&info);
-                }
+                self.script_edited(id, pane);
                 let out = JsOutput {
                     alerts: o.alerts,
                     console: o.console,
@@ -532,9 +519,7 @@ impl PdfCraftApp {
         self.script_view(id, pane);
         match self.session.run_javascript(id, &script, None) {
             Ok(o) => {
-                if let Some(info) = self.session.get(id).map(|d| d.info.clone()) {
-                    self.views[i].document_changed(&info);
-                }
+                self.script_edited(id, pane);
                 let (error, result) = (o.error.clone(), o.result.clone());
                 let out = JsOutput { alerts: o.alerts, console: o.console, requests: o.requests, errors: Vec::new(), doc_errors: Vec::new() };
                 self.handle_js_from(pane, id, out);

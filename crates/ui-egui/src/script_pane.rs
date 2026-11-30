@@ -65,4 +65,14 @@ impl PdfCraftApp {
     pub(crate) fn script_document_view(&self, id: DocId, pane: ScriptPane) -> Option<ScriptView> {
         self.script_pane(id, pane).or_else(|| self.script_pane(id, ScriptPane::Document))
     }
+
+    /// A script of `pane` may have changed document `id`: the pane adopts the document as it is
+    /// now, before anything the script asks of it is done (a page it added can be gone to), and
+    /// the document's other panes catch up when it changed. The view the document is refreshed
+    /// through is the script's own, never "the first tab showing it": that left the script's
+    /// pane with the old page count whenever it was not the first.
+    pub(crate) fn script_edited(&mut self, id: DocId, pane: ScriptPane) {
+        let source = self.script_document_view(id, pane).map(ScriptView::index);
+        self.document_changed_through(id, source);
+    }
 }
