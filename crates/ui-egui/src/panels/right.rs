@@ -472,13 +472,12 @@ pub fn right_panel(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
     if let Some((ai, open)) = attachment_action {
         app.attachment_action(id, ai, open);
     }
-    if let Some((layer, visible)) = toggle_layer
-        && app.session.set_layer_visible(id, layer, visible)
-    {
-        app.views[index].invalidate_content();
+    // Every pane showing the document draws the layers as they are now, not only this one.
+    if let Some((layer, visible)) = toggle_layer {
+        app.turn_layer(id, layer, visible);
     }
-    if reset_layers && app.session.reset_layers(id) {
-        app.views[index].invalidate_content();
+    if reset_layers {
+        app.reset_layers(id);
     }
     match nav {
         Some(Nav::Page(p)) => app.views[index].go_to_page(p),

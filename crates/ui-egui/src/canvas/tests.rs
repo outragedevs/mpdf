@@ -3421,11 +3421,9 @@ fn enhancing_a_scan_re_renders_the_page_shown() {
     assert_eq!(app.views[i].pages.get(&0).unwrap().tag, STALE_TAG, "the old raster is re-rendered");
 }
 
-/// A script that only turns a layer changes how the document is drawn, not the document: both
-/// panes of split view draw their pages again, whichever way the script ran. The console's and
-/// a button's script refreshed the pane they ran in and left the other with the old layers.
-#[test]
-fn a_script_turning_a_layer_re_renders_both_panes() {
+/// One page whose red fill is on the layer "Red", in split view with the second pane in front.
+/// Returns the app, the document, and `drawn`, which gives both panes a page raster (tag 1000).
+fn split_layers() -> (PdfCraftApp, DocId, impl Fn(&mut PdfCraftApp)) {
     let objs = [
         "<< /Type /Catalog /Pages 2 0 R /OCProperties << /OCGs [5 0 R] /D << /Order [5 0 R] >> >> >>",
         "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 200 300] >>",
@@ -3453,13 +3451,64 @@ fn a_script_turning_a_layer_re_renders_both_panes() {
     app.settle_panes();
     assert_eq!((app.views.len(), app.active), (2, Some(1)), "the second pane is in front");
     let ctx = egui::Context::default();
-    let drawn = |app: &mut PdfCraftApp| {
+    let drawn = move |app: &mut PdfCraftApp| {
         for v in &mut app.views {
             let tex = ctx.load_texture("page", egui::ColorImage::filled([1, 1], Color32::WHITE), TextureOptions::LINEAR);
             v.pages.insert(0, PageTex { tag: 1000, tex });
         }
     };
-    let tags = |app: &PdfCraftApp| [app.views[0].pages.get(&0).unwrap().tag, app.views[1].pages.get(&0).unwrap().tag];
+    (app, id, drawn)
+}
+
+/// The raster tags of page 1 in the two panes.
+fn pane_tags(app: &PdfCraftApp) -> [u64; 2] {
+    [app.views[0].pages.get(&0).unwrap().tag, app.views[1].pages.get(&0).unwrap().tag]
+}
+
+/// The Layers panel's eye and its Reset, a link's or a button's set-layer action, and a layer
+/// turned by something that tells no view (found by the per-frame pass) show in both panes of
+/// split view. The panel and the actions drew only the pane they were used in again, and the
+/// other kept showing the old layers.
+#[test]
+fn turning_a_layer_without_a_script_re_renders_both_panes() {
+    let (mut app, id, drawn) = split_layers();
+    let visible = |app: &PdfCraftApp| app.session.get(id).unwrap().info.layers[0].visible;
+    let layer = app.session.get(id).unwrap().info.layers[0].id;
+
+    drawn(&mut app);
+    app.turn_layer(id, 0, false);
+    assert!(!visible(&app));
+    assert_eq!(pane_tags(&app), [STALE_TAG, STALE_TAG], "the panel's eye");
+
+    drawn(&mut app);
+    app.reset_layers(id);
+    assert!(visible(&app));
+    assert_eq!(pane_tags(&app), [STALE_TAG, STALE_TAG], "the panel's Reset");
+
+    drawn(&mut app);
+    follow_link(&mut app, 1, Some(LinkTarget::SetLayers { changes: vec![(LayerOp::Off, layer)], preserve_rb: true }));
+    assert!(!visible(&app));
+    assert_eq!(pane_tags(&app), [STALE_TAG, STALE_TAG], "a link's set-layer action");
+
+    // Nothing turned: no pane is drawn again.
+    drawn(&mut app);
+    follow_link(&mut app, 1, Some(LinkTarget::SetLayers { changes: vec![(LayerOp::Off, layer)], preserve_rb: true }));
+    app.settle_panes();
+    assert_eq!(pane_tags(&app), [1000, 1000]);
+
+    // Turned behind the views' backs: the frame's pass tells them.
+    assert!(app.session.set_layer_visible(id, 0, true));
+    app.settle_panes();
+    assert_eq!(pane_tags(&app), [STALE_TAG, STALE_TAG], "the per-frame pass");
+}
+
+/// A script that only turns a layer changes how the document is drawn, not the document: both
+/// panes of split view draw their pages again, whichever way the script ran. The console's and
+/// a button's script refreshed the pane they ran in and left the other with the old layers.
+#[test]
+fn a_script_turning_a_layer_re_renders_both_panes() {
+    let (mut app, id, drawn) = split_layers();
+    let tags = pane_tags;
     let visible = |app: &PdfCraftApp| app.session.get(id).unwrap().info.layers[0].visible;
     let generation = app.session.get(id).unwrap().edit_generation();
 

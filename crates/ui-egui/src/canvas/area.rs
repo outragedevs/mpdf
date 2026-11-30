@@ -254,9 +254,9 @@ pub(super) fn run_button(app: &mut PdfCraftApp, index: usize, name: &str, identi
 /// Layers panel does (which follows), not the document.
 pub(super) fn set_layers(app: &mut PdfCraftApp, index: usize, changes: &[(LayerOp, (u32, u16))], preserve_rb: bool) {
     let id = app.views[index].id;
-    if app.session.set_layer_state(id, changes, preserve_rb) {
-        app.views[index].invalidate_content();
-    }
+    app.session.set_layer_state(id, changes, preserve_rb);
+    // Every pane showing the document draws the layers as they are now, not only this one.
+    app.show_layers(id);
 }
 
 /// Where a pinch or ⌘-scroll zooms the view about: the pointer, wherever it is over the view. Not

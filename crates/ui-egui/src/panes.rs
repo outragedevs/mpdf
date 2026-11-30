@@ -270,6 +270,33 @@ impl PdfCraftApp {
         self.panes.layer_generations.insert(id, now).unwrap_or(0) != now
     }
 
+    /// The layers shown of document `id` changed, or may have: every view of it draws its
+    /// pages again, when they did ([`Self::layers_turned`]). The one place the views are told,
+    /// for every way a layer is turned (the Layers panel, a link's or a button's set-layer
+    /// action, a script, the control channel): each of them used to refresh the view it acted
+    /// in, which left the other pane of split view showing the old layers. Returns whether
+    /// they changed.
+    pub(crate) fn show_layers(&mut self, id: pdfcraft_engine::DocId) -> bool {
+        let turned = self.layers_turned(id);
+        if turned {
+            self.views.iter_mut().filter(|v| v.id == id).for_each(|v| v.invalidate_content());
+        }
+        turned
+    }
+
+    /// The Layers panel's eye, and the control channel's `layer`: show or hide layer `layer`
+    /// of document `id` in every view of it.
+    pub(crate) fn turn_layer(&mut self, id: pdfcraft_engine::DocId, layer: usize, visible: bool) {
+        self.session.set_layer_visible(id, layer, visible);
+        self.show_layers(id);
+    }
+
+    /// The Layers panel's Reset: the layers as the document sets them, in every view of it.
+    pub(crate) fn reset_layers(&mut self, id: pdfcraft_engine::DocId) {
+        self.session.reset_layers(id);
+        self.show_layers(id);
+    }
+
     /// A document changed through one of its views (an edit, Undo, a reload): its other view
     /// starts afresh at the same place, as after a reload, keeping what is being typed in it
     /// (`DocView::follow_document`).
@@ -280,6 +307,8 @@ impl PdfCraftApp {
             if !seen.insert(id) {
                 continue;
             }
+            // Layers turned by something that did not say so itself.
+            self.show_layers(id);
             let Some(doc) = self.session.get(id) else { continue };
             let generation = doc.edit_generation();
             let before = self.panes.generations.insert(id, generation);

@@ -114,11 +114,8 @@ impl PdfCraftApp {
             let source = self.script_document_view(id, pane).map(ScriptView::index);
             self.document_changed_through(id, source);
         }
-        let layers = self.layers_turned(id);
-        for view in self.views.iter_mut().filter(|v| v.id == id) {
-            if layers {
-                view.invalidate_content();
-            } else {
+        if !self.show_layers(id) {
+            for view in self.views.iter_mut().filter(|v| v.id == id) {
                 for p in pages {
                     view.page_changed(*p);
                 }

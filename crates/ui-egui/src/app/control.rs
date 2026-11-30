@@ -301,15 +301,13 @@ impl PdfCraftApp {
             ("layer", _) => {
                 // `--layer "Name=off"` / `"Name=on"`
                 let (name, state) = value.rsplit_once('=').ok_or("expected NAME=on|off")?;
-                let (i, id) = self.active_ids().ok_or("`layer` needs an open document")?;
+                let (_, id) = self.active_ids().ok_or("`layer` needs an open document")?;
                 let idx = self
                     .session
                     .get(id)
                     .and_then(|d| d.info.layers.iter().position(|l| l.name == name))
                     .ok_or_else(|| format!("no layer named {name}"))?;
-                if self.session.set_layer_visible(id, idx, state != "off") {
-                    self.views[i].invalidate_content();
-                }
+                self.turn_layer(id, idx, state != "off");
             }
             ("find", Some(v)) => {
                 v.open_find();
