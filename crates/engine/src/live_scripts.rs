@@ -93,6 +93,11 @@ pub(crate) struct LiveView {
     /// further page change is taken and no timer runs, so this holds one change's actions at
     /// most ([`pdfcraft_forms::MAX_PAGE_SCRIPT_BYTES`] of script text) and nothing overtakes them.
     queue: std::collections::VecDeque<PageAction>,
+    /// The caller last looked at a page whose change has not been taken yet: the actions of the
+    /// change before still waited when it looked, or the script worker was busy. Until a look
+    /// takes it, no timer runs: the page's close actions and the shown page's open actions come
+    /// first, and a timer would run as if the reader were still at the page they left.
+    change_waits: bool,
     /// The document has scripts that run on their own, and they were kept from running
     /// ([`Session::runs_unasked`]): what the viewer tells the reader.
     kept_off: bool,
@@ -249,6 +254,10 @@ pub struct ScriptRun {
     /// an answer), so a page change, waiting page actions or due timers were kept for later
     /// instead of being handed to a worker that would refuse them: call again once it is done.
     pub held: bool,
+    /// The change to the page being shown has not been taken yet, because the actions of the
+    /// change before were still waiting when the page was looked at: look again (the viewer at
+    /// its next frame). Timers wait for it, as they wait for the actions it queues.
+    pub page_waits: bool,
 }
 
 impl ScriptRun {
@@ -665,6 +674,7 @@ impl Session {
         let Some(doc) = self.docs.iter_mut().find(|d| d.id == id) else { return run };
         doc.live.look(now_ms);
         follow_page(doc);
+        doc.live.change_waits = false;
         if js_off || doc.xfa_template.is_some() {
             // Nothing runs: actions still waiting are not kept for when JavaScript is on again.
             doc.live.queue.clear();
@@ -727,7 +737,13 @@ impl Session {
                 run.output.errors.push(format!("{left} more page actions were not run: one before them did not come to an end"));
             }
         }
-        run.waiting = self.get(id).map_or(0, |d| d.live.queue.len());
+        if let Some(doc) = self.docs.iter_mut().find(|d| d.id == id) {
+            run.waiting = doc.live.queue.len();
+            // The reader moved on while the actions of the change before waited: the page they
+            // are at is the next change, taken at the next look, and the timers wait for it.
+            doc.live.change_waits = doc.live.page != Some(page);
+            run.page_waits = doc.live.change_waits && !run.held;
+        }
         run
     }
 
@@ -750,8 +766,9 @@ impl Session {
     /// Run document `id`'s timers that are due at `now_ms`, earliest first, at most
     /// [`MAX_TIMER_RUNS`] of them. An interval that fell behind runs once and then counts its
     /// period from now, rather than catching up run by run. No timer runs while page actions
-    /// wait ([`ScriptRun::waiting`]) or another script of the document is still running
-    /// ([`ScriptRun::held`]): those that are due stay due.
+    /// wait ([`ScriptRun::waiting`]), while the change to the page last looked at has not been
+    /// taken ([`ScriptRun::page_waits`]) or while another script of the document is still
+    /// running ([`ScriptRun::held`]): those that are due stay due.
     pub fn run_timers(&mut self, id: DocId, now_ms: f64) -> ScriptRun {
         self.run_timers_at_most(id, now_ms, MAX_TIMER_RUNS)
     }
@@ -787,6 +804,12 @@ impl Session {
                 break;
             }
             let Some(doc) = self.docs.iter_mut().find(|d| d.id == id) else { break };
+            // The page shown is not the page last read: its change (the close actions of the
+            // page left, the open actions of this one) runs before any timer does.
+            if doc.live.change_waits {
+                run.page_waits = true;
+                break;
+            }
             doc.live.look(now_ms);
             let runtime = doc.js_runtime.clone();
             let timers = doc.live.timers(&runtime);

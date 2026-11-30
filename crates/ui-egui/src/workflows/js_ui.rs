@@ -326,9 +326,10 @@ impl PdfCraftApp {
             // A frame's share of the page's actions: a page can carry thousands, and each runs
             // here, on the thread that draws.
             let run = if timers { self.session.run_timers(id, now_ms) } else { self.session.show_page_frame(id, page, now_ms) };
-            // Page actions still waiting run at the next frame (the timers wait for them), and
+            // Page actions still waiting, and a page change still to be taken, run at the next
+            // frame (the timers wait for them), and
             // what waits for a script that is still running is looked at again shortly.
-            if run.waiting > 0 {
+            if run.waiting > 0 || run.page_waits {
                 ctx.request_repaint();
             } else if run.held {
                 ctx.request_repaint_after(std::time::Duration::from_millis(50));

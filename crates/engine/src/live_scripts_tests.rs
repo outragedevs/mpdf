@@ -601,10 +601,14 @@ fn a_frame_runs_a_share_of_the_page_actions_and_the_rest_wait_in_order() {
     assert!(frames >= 3, "41 actions take more than two frames of {} at most", super::MAX_PAGE_ACTION_RUNS);
     let expected: Vec<String> = (0..40).map(|i| i.to_string()).collect();
     assert_eq!(order(&mut s), expected.join(" "), "in the page's order, each once");
-    assert_eq!(s.run_timers(id, 10.0).ran, 1, "the time-out runs once nothing waits");
+    // The reader is at the second page by now, and its change is still to be taken: the
+    // time-out waits for that too, so it does not run as if the first page were still shown.
+    let timers = s.run_timers(id, 10.0);
+    assert_eq!((timers.ran, timers.page_waits), (0, true), "{timers:?}");
     let run = s.show_page_frame(id, 1, 10.0);
-    assert_eq!((run.actions, run.waiting), (2, 0));
-    assert_eq!(order(&mut s), format!("{} t c o2", expected.join(" ")));
+    assert_eq!((run.actions, run.waiting, run.page_waits), (2, 0, false));
+    assert_eq!(s.run_timers(id, 10.0).ran, 1, "the time-out runs once nothing waits");
+    assert_eq!(order(&mut s), format!("{} c o2 t", expected.join(" ")));
     assert_eq!(s.show_page_frame(id, 1, 10.0).actions, 0, "nothing runs twice");
 }
 
@@ -833,6 +837,43 @@ fn the_scripted_page_is_followed_by_its_object_as_pages_are_inserted_deleted_and
     // Undo brings the pages back where they were; A is followed there too.
     s.undo(id).unwrap();
     assert!(look(&mut s, 1).is_empty(), "A is at index 1 again");
+}
+
+/// The reader moves from B on to C while B's open action still waits. The look that runs it
+/// does not take the change to C (one change's actions at a time), so for a moment nothing
+/// waits in the queue: a timer due then still waits, until B has closed and C has opened. It
+/// would otherwise run between B's opening and its closing, as if B were still on screen.
+#[test]
+fn due_timers_wait_for_the_change_to_the_page_being_shown() {
+    let page = |name: &str, open: &str| {
+        format!(
+            "<< /Type /Page /Parent 2 0 R /AA << /O << /S /JavaScript /JS (console.println\\('open {name}'\\);{open}) >> \
+             /C << /S /JavaScript /JS (console.println\\('close {name}'\\);) >> >> >>"
+        )
+    };
+    let bytes = pdf(&[
+        "<< /Type /Catalog /Pages 2 0 R >>".into(),
+        "<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R] /Count 3 /MediaBox [0 0 200 300] >>".into(),
+        page("A", ""),
+        page("B", " app.setTimeOut\\(\"console.println\\('timer'\\)\", 0\\);"),
+        page("C", ""),
+    ]);
+    let mut s = Session::new().with_automatic_scripts(true);
+    let id = s.open("pages.pdf", None, Arc::new(bytes), None).unwrap();
+    // The change to B is taken, and its open action waits.
+    let run = s.show_page_within(id, 1, 0.0, 0, false);
+    assert_eq!((run.actions, run.waiting, run.page_waits), (0, 1, false), "{run:?}");
+    // The reader is at C at the next frame: B's open action runs, and sets the time-out.
+    let run = s.show_page_frame(id, 2, 10.0);
+    assert_eq!((run.output.console.as_slice(), run.waiting, run.page_waits), (["open B".to_string()].as_slice(), 0, true), "{run:?}");
+    // It is due, nothing waits in the queue, and still it does not run: C has not opened.
+    let run = s.run_timers(id, 20.0);
+    assert_eq!((run.ran, run.page_waits, run.output.console.len()), (0, true, 0), "{run:?}");
+    assert!(s.next_timer(id).is_some_and(|at| at <= 20.0), "the time-out stays due");
+    let run = s.show_page_frame(id, 2, 20.0);
+    assert_eq!((run.output.console.as_slice(), run.page_waits), (["close B".to_string(), "open C".to_string()].as_slice(), false), "{run:?}");
+    let run = s.run_timers(id, 20.0);
+    assert_eq!((run.ran, run.output.console.as_slice()), (1, ["timer".to_string()].as_slice()), "{run:?}");
 }
 
 /// Page actions still waiting when their page leaves the document are not run.
