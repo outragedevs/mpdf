@@ -245,7 +245,7 @@ pub(super) fn run_button(app: &mut PdfCraftApp, index: usize, name: &str, identi
         B::ImportIcon => app.choose_field_image_target(app.views[index].id, name, Some(identity)),
         B::Script(js) => {
             let id = app.views[index].id;
-            app.run_button_script_from(Some(index), id, name, Some(identity), &js);
+            app.run_button_script_from(app.script_pane_of(index), id, name, Some(identity), &js);
         }
     }
 }

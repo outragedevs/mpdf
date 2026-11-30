@@ -3654,7 +3654,7 @@ pub fn document_area(app: &mut PdfCraftApp, index: usize, ui: &mut egui::Ui) {
     let remote_open = follow_link(app, index, clicked_link);
     if let Some((page, link)) = javascript_link {
         let id = app.views[index].id;
-        app.run_link_script_from(Some(index), id, page, link);
+        app.run_link_script_from(app.script_pane_of(index), id, page, link);
     }
     if tool == QuickTool::Crop && cropped {
         tool = QuickTool::Select;

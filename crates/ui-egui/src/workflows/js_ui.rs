@@ -5,6 +5,7 @@ use egui::{Align, Layout};
 use pdfcraft_engine::js::{JsOutput, Message, MessageIcon, Panel, Request};
 use pdfcraft_engine::{DocId, Edit};
 
+use crate::script_pane::ScriptPane;
 use crate::theme::{self, Tokens};
 use crate::{PdfCraftApp, widgets};
 
@@ -114,20 +115,21 @@ impl PdfCraftApp {
     /// the console, print and page requests are carried out, links wait for the user's permission
     /// (form submissions are reported, never sent).
     pub fn handle_js(&mut self, id: DocId, out: JsOutput) {
-        self.handle_js_from(None, id, out);
+        self.handle_js_from(ScriptPane::Document, id, out);
     }
 
-    /// As [`Self::handle_js`], for scripts set off in view `from`. What they ask of the viewer
-    /// (a page to go to, a zoom, a field to focus, printing, Save As) is done in the pane whose
-    /// state they read ([`Self::script_view_of`]): split view shows one document in two panes,
-    /// and a page action setting `this.pageNum` moved the first of them, not the one it ran in.
-    pub(crate) fn handle_js_from(&mut self, from: Option<usize>, id: DocId, out: JsOutput) {
-        let view = self.script_view_of(id, from);
+    /// As [`Self::handle_js`], for scripts set off in `pane`. What they ask of that pane (a
+    /// page to go to, a zoom, a field to focus) is done in it, the pane whose state they read
+    /// ([`Self::script_pane`]): split view shows one document in two panes, and a page action
+    /// setting `this.pageNum` moved the first of them, not the one it ran in. When that pane
+    /// has closed meanwhile (a script that waited at a question), those requests go with it;
+    /// printing and Save As are about the document, and use its view in front then.
+    pub(crate) fn handle_js_from(&mut self, pane: ScriptPane, id: DocId, out: JsOutput) {
         // A script that ran away turned the form's scripts off: calculations and buttons stop
         // working, and the error is only in the console. Say so once, and bring the notice bar
         // (which keeps saying so) back if it was closed. A message of the form's own, below,
         // takes the toast's place.
-        if let Some(v) = view.and_then(|i| self.views.get_mut(i))
+        if let Some(v) = self.script_document_view(id, pane).and_then(|v| self.views.get_mut(v.index()))
             && !v.scripts_off_noted
             && self.session.get(id).is_some_and(|d| d.xfa_scripts_off())
         {
@@ -140,18 +142,21 @@ impl PdfCraftApp {
         }
         self.js_console.say_all(out.console.iter().cloned().chain(out.errors.iter().map(|e| format!("Error: {e}"))));
         for r in out.requests {
+            // Found for each request: one before it may have opened or moved a tab.
+            let view = self.script_pane(id, pane);
+            let of_document = self.script_document_view(id, pane);
             match r {
                 Request::Print => {
-                    if let Some(i) = view {
+                    if let Some(v) = of_document {
                         // The print dialog reads the active document throughout its lifetime.
                         // Keep the source selected; restoring the comparison tab would retarget it.
-                        self.active = Some(i);
+                        self.active = Some(v.index());
                         self.open_print();
                     }
                 }
                 Request::GoToPage(p) => {
-                    if let Some(i) = view {
-                        self.views[i].go_to_page(p);
+                    if let Some(v) = view.and_then(|v| self.views.get_mut(v.index())) {
+                        v.go_to_page(p);
                     }
                 }
                 Request::OpenDoc(path) => self.request_script_document(id, &path),
@@ -161,8 +166,8 @@ impl PdfCraftApp {
                     &[("u", &u)],
                 ),
                 Request::SaveAs => {
-                    if let Some(i) = view {
-                        self.save_view(i, crate::SaveTarget::As);
+                    if let Some(v) = of_document {
+                        self.save_view(v.index(), crate::SaveTarget::As);
                     }
                 }
                 Request::OpenAttachment { name, open } => self.open_script_attachment(id, &name, open),
@@ -178,9 +183,9 @@ impl PdfCraftApp {
                     self.right = (self.right != Some(panel)).then_some(panel);
                 }
                 Request::Zoom(z) => {
-                    if let Some(i) = view {
-                        self.views[i].zoom = (z / 100.0) as f32;
-                        self.views[i].fit = crate::canvas::Fit::None;
+                    if let Some(v) = view.and_then(|v| self.views.get_mut(v.index())) {
+                        v.zoom = (z / 100.0) as f32;
+                        v.fit = crate::canvas::Fit::None;
                     }
                 }
                 Request::Highlight(on) => self.script_highlight(id, on),
@@ -193,8 +198,9 @@ impl PdfCraftApp {
         self.show_script_messages(out.alerts);
     }
 
-    fn focus_script_field(&mut self, id: DocId, view: Option<usize>, name: &str, object_id: Option<u64>) {
-        if let Some(i) = view
+    fn focus_script_field(&mut self, id: DocId, view: Option<crate::script_pane::ScriptView>, name: &str, object_id: Option<u64>) {
+        if let Some(i) = view.map(|v| v.index())
+            && i < self.views.len()
             && let Some(d) = self.session.get(id)
             && let Some(f) =
                 d.form.iter().find(|f| object_id.map_or_else(|| f.name == name, |key| pdfcraft_engine::js::field_object_id(f.obj) == key))
@@ -282,22 +288,15 @@ impl PdfCraftApp {
     /// it too. A new entry point calls this; it never passes the fields itself, where one is
     /// easily left out (page actions once read the zoom of the last click).
     ///
-    /// `from` is the view the script was set off in, where there is one (a click, a focus or
+    /// `pane` is the pane the script was set off in, where there is one (a click, a focus or
     /// pointer trigger, the console, a page action or timer): split view shows one document in
-    /// two panes, each with its own zoom, page and highlight ([`Self::script_view_of`]).
-    pub(crate) fn script_view(&mut self, id: DocId, from: Option<usize>) {
-        let Some(view) = self.script_view_of(id, from).and_then(|i| self.views.get(i)) else { return };
+    /// two panes, each with its own zoom, page and highlight ([`Self::script_pane`]). What
+    /// belongs to the document and no pane, such as the actions around saving and printing,
+    /// reads the pane in front.
+    pub(crate) fn script_view(&mut self, id: DocId, pane: ScriptPane) {
+        let Some(view) = self.script_document_view(id, pane).and_then(|v| self.views.get(v.index())) else { return };
         let (zoom, page, highlight) = (view.zoom, view.current, view.highlight_fields);
         self.session.set_javascript_view(id, f64::from(zoom) * 100.0, highlight, page);
-    }
-
-    /// The view of document `id` whose state its scripts read: `from` when it shows the document
-    /// (the pane the script was set off in), else the active view when it does (what belongs to
-    /// the document and no pane, such as the actions around saving and printing, reads the pane
-    /// in front), else the first view of it.
-    pub(crate) fn script_view_of(&self, id: DocId, from: Option<usize>) -> Option<usize> {
-        let shows = |i: &usize| self.views.get(*i).is_some_and(|v| v.id == id);
-        from.filter(shows).or(self.active.filter(shows)).or_else(|| self.views.iter().position(|v| v.id == id))
     }
 
     /// Each frame: the live scripts of the document being read (#169). Its page's open actions
@@ -308,7 +307,7 @@ impl PdfCraftApp {
         // How the document in front is looked at now, for the page actions and timers below and
         // for any script an edit runs before the next frame.
         if let Some((i, id)) = self.active_ids() {
-            self.script_view(id, Some(i));
+            self.script_view(id, self.script_pane_of(i));
         }
         // Nothing acts on the document under a dialog or prompt (`modal_open`): page actions and
         // timers wait, and an interval that fell behind runs once when it closes.
@@ -316,6 +315,8 @@ impl PdfCraftApp {
             return;
         }
         let Some((i, id)) = self.active_ids() else { return };
+        // The pane in front, by its key: what its scripts ask for is done in it.
+        let pane = self.script_pane_of(i);
         let now_ms = ctx.input(|input| input.time) * 1000.0;
         let page = self.views[i].current;
         // The page's actions, then its timers, if what the actions asked for left the viewer as it
@@ -369,7 +370,7 @@ impl PdfCraftApp {
                     }
                 }
             }
-            self.handle_js_from(Some(i), id, run.output);
+            self.handle_js_from(pane, id, run.output);
             ctx.request_repaint();
         }
         if let Some(at) = self.session.next_timer(id) {
@@ -383,7 +384,7 @@ impl PdfCraftApp {
     /// printed. A failing script is reported and the save or print still goes ahead.
     pub(crate) fn run_document_actions(&mut self, id: DocId, event: pdfcraft_engine::js::DocumentScriptEvent) {
         let before = self.session.get(id).map(|d| d.edit_generation());
-        self.script_view(id, None);
+        self.script_view(id, ScriptPane::Document);
         let out = self.session.run_document_actions(id, event);
         if self.session.get(id).map(|d| d.edit_generation()) != before
             && let Some(i) = self.views.iter().position(|v| v.id == id)
@@ -402,21 +403,21 @@ impl PdfCraftApp {
     }
     /// Run the action of the exact clicked button, preserving legacy name-only entry points.
     pub fn run_button_script_target(&mut self, id: DocId, field: &str, identity: Option<u64>, script: &str) {
-        self.run_button_script_from(None, id, field, identity, script);
+        self.run_button_script_from(ScriptPane::Document, id, field, identity, script);
     }
-    /// As [`Self::run_button_script_target`], for a button clicked in view `from`: its script
-    /// reads that view's zoom, page and field highlight.
-    pub(crate) fn run_button_script_from(&mut self, from: Option<usize>, id: DocId, field: &str, identity: Option<u64>, script: &str) {
+    /// As [`Self::run_button_script_target`], for a button clicked in `pane`: its script
+    /// reads that pane's zoom, page and field highlight.
+    pub(crate) fn run_button_script_from(&mut self, pane: ScriptPane, id: DocId, field: &str, identity: Option<u64>, script: &str) {
         // A script reads the fields: include what's still being typed in one (#166).
         if !self.commit_form_typing() {
             return;
         }
         #[cfg(not(target_arch = "wasm32"))]
         if self.session.get(id).is_some_and(|d| d.info.xfa.is_none()) {
-            self.start_ui_script(from, id, script, Some(field), identity);
+            self.start_ui_script(pane, id, script, Some(field), identity);
             return;
         }
-        self.script_view(id, from);
+        self.script_view(id, pane);
         match self.session.run_javascript_target(id, script, Some(field), identity) {
             Ok(o) => {
                 if let Some(i) = self.views.iter().position(|v| v.id == id)
@@ -431,7 +432,7 @@ impl PdfCraftApp {
                     errors: o.error.into_iter().collect(),
                     doc_errors: Vec::new(),
                 };
-                self.handle_js_from(from, id, out);
+                self.handle_js_from(pane, id, out);
             }
             Err(e) => self.notify_fmt("{field}: {e}", &[("field", field), ("e", &e.to_string())]),
         }
@@ -463,22 +464,22 @@ impl PdfCraftApp {
     /// Run the JavaScript action of link `index` on page `page` (0-based; its place in the page's
     /// annotations), clicked in document `id` (#2081). A failed script changes nothing.
     pub fn run_link_script(&mut self, id: DocId, page: usize, index: usize) {
-        self.run_link_script_from(None, id, page, index);
+        self.run_link_script_from(ScriptPane::Document, id, page, index);
     }
-    /// As [`Self::run_link_script`], for a link clicked in view `from`: its script reads that
-    /// view's zoom, page and field highlight.
-    pub(crate) fn run_link_script_from(&mut self, from: Option<usize>, id: DocId, page: usize, index: usize) {
+    /// As [`Self::run_link_script`], for a link clicked in `pane`: its script reads that
+    /// pane's zoom, page and field highlight.
+    pub(crate) fn run_link_script_from(&mut self, pane: ScriptPane, id: DocId, page: usize, index: usize) {
         if !self.commit_form_typing() {
             return;
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            self.start_link_script(from, id, page, index);
+            self.start_link_script(pane, id, page, index);
         }
         // Script getters read the clicked view's zoom, page and field highlight, as on the
         // desktop, where starting the script sets them.
         #[cfg(target_arch = "wasm32")]
-        self.script_view(id, from);
+        self.script_view(id, pane);
         #[cfg(target_arch = "wasm32")]
         match self.session.run_link_javascript(id, page, index, &[]) {
             Ok(o) => {
@@ -494,7 +495,7 @@ impl PdfCraftApp {
                     errors: o.error.into_iter().collect(),
                     doc_errors: Vec::new(),
                 };
-                self.handle_js_from(from, id, out);
+                self.handle_js_from(pane, id, out);
             }
             Err(e) => self.notify(e.to_string()),
         }
@@ -527,7 +528,8 @@ impl PdfCraftApp {
             return;
         }
         self.js_console.say(format!("> {}", script.trim()));
-        self.script_view(id, Some(i));
+        let pane = self.script_pane_of(i);
+        self.script_view(id, pane);
         match self.session.run_javascript(id, &script, None) {
             Ok(o) => {
                 if let Some(info) = self.session.get(id).map(|d| d.info.clone()) {
@@ -535,7 +537,7 @@ impl PdfCraftApp {
                 }
                 let (error, result) = (o.error.clone(), o.result.clone());
                 let out = JsOutput { alerts: o.alerts, console: o.console, requests: o.requests, errors: Vec::new(), doc_errors: Vec::new() };
-                self.handle_js_from(Some(i), id, out);
+                self.handle_js_from(pane, id, out);
                 match error {
                     Some(e) => self.js_console.say(format!("Error: {e}")),
                     None => self.js_console.say_all(result),

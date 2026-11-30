@@ -870,7 +870,8 @@ impl PdfCraftApp {
             let before: Option<(String, Vec<String>)> = edited.as_ref().and_then(|e| {
                 crate::forms_ui::focused_field(e, &self.session.get(id)?.form).map(|f| (crate::forms_ui::draft_text(f), f.value.clone()))
             });
-            self.script_view(id, Some(i));
+            let pane = self.script_pane_of(i);
+            self.script_view(id, pane);
             match self.session.field_focus_target(id, &name, obj.map(pdfcraft_engine::js::field_object_id), widget, focus) {
                 Ok(changed) => {
                     if changed
@@ -886,7 +887,7 @@ impl PdfCraftApp {
                         }
                     }
                     let out = self.session.take_js_output(id);
-                    self.handle_js_from(Some(i), id, out);
+                    self.handle_js_from(pane, id, out);
                 }
                 Err(e) => self.notify_error(e),
             }
@@ -905,7 +906,8 @@ impl PdfCraftApp {
             let before: Option<(String, Vec<String>)> = self.views.get(i).and_then(|v| v.forms.focus.as_ref()).and_then(|e| {
                 crate::forms_ui::focused_field(e, &self.session.get(id)?.form).map(|f| (crate::forms_ui::draft_text(f), f.value.clone()))
             });
-            self.script_view(id, Some(i));
+            let pane = self.script_pane_of(i);
+            self.script_view(id, pane);
             match self.session.field_trigger_target(id, &name, Some(object), widget, trigger) {
                 Ok(changed) => {
                     if changed
@@ -922,7 +924,7 @@ impl PdfCraftApp {
                     }
                     let out = self.session.take_js_output(id);
                     if !out.is_empty() {
-                        self.handle_js_from(Some(i), id, out);
+                        self.handle_js_from(pane, id, out);
                     }
                 }
                 Err(e) => self.notify_error(e),
