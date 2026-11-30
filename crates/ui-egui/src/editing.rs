@@ -217,6 +217,11 @@ impl PdfCraftApp {
             }
             _ => Vec::new(),
         };
+        // The scripts the edit sets off (a calculation, a validation) read the pane it is made
+        // in, as it is now: the frame's start told them the pane in front then, which a click
+        // into the other pane of split view has changed since.
+        let pane = self.script_pane_of(i);
+        self.script_view(id, pane);
         match self.session.apply(id, edit.clone()) {
             Ok(()) => {
                 let Some(doc) = self.session.get(id) else { return true };
@@ -296,7 +301,7 @@ impl PdfCraftApp {
                     });
                 }
                 let out = self.session.take_js_output(id);
-                self.handle_js(id, out);
+                self.handle_js_from(pane, id, out);
                 true
             }
             Err(e) => {

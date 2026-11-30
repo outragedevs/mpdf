@@ -545,6 +545,43 @@ mod link_script_tests {
         assert_eq!(log, [(!was).to_string()], "the next script in that pane reads what was set");
     }
 
+    /// Two text fields: `a`, and `log`, which is calculated as the zoom its script reads.
+    fn calculated_zoom() -> Vec<u8> {
+        pdf_of(
+            &[
+                "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R 6 0 R] /CO [6 0 R] /DA (/Helv 0 Tf 0 g) /DR << /Font << /Helv 5 0 R >> >> >> >>",
+                "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 200 300] >>",
+                "<< /Type /Page /Parent 2 0 R /Annots [4 0 R 6 0 R] >>",
+                "<< /Type /Annot /Subtype /Widget /FT /Tx /T (a) /V () /Rect [20 250 180 270] /P 3 0 R /F 4 >>",
+                "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>",
+                "<< /Type /Annot /Subtype /Widget /FT /Tx /T (log) /V () /Rect [20 200 180 220] /P 3 0 R /F 4 /AA << /C << /S /JavaScript /JS (event.value = String\\(this.zoom\\);) >> >> >>",
+            ]
+            .map(String::from),
+        )
+    }
+
+    /// The scripts an edit sets off (a calculation here) read the pane the edit was made in.
+    /// They read what the frame's start had told the script engine, which was the pane in
+    /// front then: an edit in the pane just clicked into read the other pane's zoom.
+    #[test]
+    fn an_edits_scripts_read_the_pane_the_edit_was_made_in() {
+        let mut app = PdfCraftApp::new();
+        app.open_bytes("calc.pdf", None, calculated_zoom()).unwrap();
+        let id = app.active_ids().unwrap().1;
+        app.split_tab(0, false);
+        app.settle_panes();
+        assert_eq!((app.views.len(), app.active), (2, Some(1)), "the second pane is in front");
+        app.views[0].zoom = 1.0;
+        app.views[1].zoom = 2.0;
+        // A frame begins with the second pane in front; then the first is clicked into and a
+        // field there is filled in.
+        app.script_tick(&egui::Context::default());
+        app.active = Some(0);
+        assert!(app.apply_edit(pdfcraft_engine::Edit::SetFieldValue { name: "a".into(), value: pdfcraft_engine::FieldValue::Text("x".into()) }));
+        let log = app.session.get(id).unwrap().form.iter().find(|f| f.name == "log").unwrap().value.clone();
+        assert_eq!(log, ["100"], "the calculation reads the zoom of the pane the edit was made in");
+    }
+
     /// Clicking a JavaScript link runs its action without blocking: its popup menu is the
     /// window's prompt, the answer resumes it, and its field change and openDoc consent apply.
     #[test]
