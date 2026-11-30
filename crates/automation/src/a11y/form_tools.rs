@@ -121,8 +121,8 @@ impl Automation {
         let page = self.page(a)?;
         let clock = self.session.script_clock(id).unwrap_or(0.0);
         let run = self.session.show_page(id, page, clock);
-        // What the actions showed or hid is in the document's view settings.
-        self.renderers.remove(&id);
+        // What the actions showed or hid is in the document's view settings, which `renderer`
+        // compares before it draws.
         Ok(self.script_run_json(id, &run))
     }
 
@@ -157,7 +157,6 @@ impl Automation {
         // and runs at the next call, not past the cap.
         let last = self.session.run_timers_at_most(id, end, MAX_RUNS - total.ran);
         merge_runs(&mut total, last);
-        self.renderers.remove(&id);
         let mut out = self.script_run_json(id, &total);
         out["ran"] = json!(total.ran);
         out["stopped_early"] = json!(behind);

@@ -61,8 +61,10 @@ impl Stopwatch {
     }
 }
 
-/// Per-document rendering configuration.
-#[derive(Clone, Debug, Default)]
+/// Per-document rendering configuration. Two configurations are equal when they draw the same
+/// document alike: a cache of rendered pages or of renderers compares them whole, so a setting
+/// added here is part of every such key without being named there.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct RenderConfig {
     /// User or owner password for encrypted documents.
     pub password: Option<Arc<str>>,

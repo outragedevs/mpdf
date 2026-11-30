@@ -129,3 +129,41 @@ fn js_advance_fires_a_time_out_set_before_the_clock_was_first_read() {
     assert_eq!(out["clock_ms"], json!(50.0));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// One page whose red fill is in a layer.
+const LAYER: &[u8] = b"%PDF-1.7
+1 0 obj << /Type /Catalog /Pages 2 0 R /OCProperties << /OCGs [5 0 R] /D << /Order [5 0 R] >> >> >> endobj
+2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 200 300] >> endobj
+3 0 obj << /Type /Page /Parent 2 0 R /Contents 4 0 R /Resources << /Properties << /L1 5 0 R >> >> >> endobj
+4 0 obj << /Length 41 >>
+stream
+/OC /L1 BDC 1 0 0 rg 0 0 200 300 re f EMC
+endstream
+endobj
+5 0 obj << /Type /OCG /Name (Red) >> endobj
+trailer << /Root 1 0 R >>
+%%EOF";
+
+/// `page_render` draws the page as its view settings are now: a script that only turns a layer
+/// off changes no byte of the document, and the page must still be drawn again without it.
+#[test]
+fn page_render_draws_a_layer_a_script_turned_off() {
+    let dir = std::env::temp_dir().join(format!("pdfcraft-js-layer-render-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("layer.pdf"), LAYER).unwrap();
+    let mut a = Automation::new().with_root(&dir).unwrap();
+    let id = tool(&mut a, "doc_open", json!({ "path": "layer.pdf" }))["doc"].as_u64().unwrap();
+    let centre = |a: &mut Automation| {
+        let (w, h, px) = a.render_pixels(id, 1, 1.0).unwrap();
+        let i = ((h / 2 * w + w / 2) * 4) as usize;
+        px[i..i + 3].to_vec()
+    };
+    assert_eq!(centre(&mut a), [255, 0, 0]);
+    let out = tool(&mut a, "js_run", json!({ "doc": id, "script": "this.getOCGs()[0].state = false;" }));
+    assert_eq!(out["error"], Value::Null, "{out}");
+    assert_eq!(centre(&mut a), [255, 255, 255], "the layer the script turned off is not drawn");
+    let out = tool(&mut a, "js_run", json!({ "doc": id, "script": "this.getOCGs()[0].state = true;" }));
+    assert_eq!(out["error"], Value::Null, "{out}");
+    assert_eq!(centre(&mut a), [255, 0, 0], "and is drawn again once a script turns it on");
+    let _ = std::fs::remove_dir_all(&dir);
+}
