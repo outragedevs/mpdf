@@ -3316,6 +3316,26 @@ fn a_turned_jpeg_keeps_its_colour_profile_and_leaves_its_metadata_behind() {
     }
 }
 
+/// Bytes between two segments belong to neither, and a decoder skips them: copied with the file
+/// they would be in the PDF where no reader shows them. The picture is embedded without them.
+#[test]
+fn a_jpeg_with_bytes_between_its_segments_is_embedded_without_them() {
+    let note = b"a note no reader shows";
+    let plain = phone_jpeg(1, 144);
+    // phone_jpeg: SOI, an 18-byte JFIF APP0, its 30-byte Exif APP1, then the encoder's segments.
+    for at in [2, 20, 50] {
+        let photo = [&plain[..at], note, &plain[at..]].concat();
+        let doc = reopen(&from_images(&[("photo.jpg".into(), photo)]).unwrap());
+        let saved = write_full(&doc, &SaveOptions::default()).unwrap();
+        assert!(!has(&saved, note), "after byte {at}: the note is in the PDF");
+        let image = image_of(&doc, 0);
+        assert_eq!((image.int(b"Width"), image.int(b"Height")), (Some(60), Some(20)), "after byte {at}");
+        // The size on the page is the file's: 60 x 20 px at 144 x 72 dpi are 30 x 20 pt.
+        let m = media(&pages(&doc)[0]);
+        assert!((m[2] - 30.0).abs() < 0.01 && (m[3] - 20.0).abs() < 0.01, "after byte {at}: {m:?}");
+    }
+}
+
 #[test]
 fn a_cmyk_jpeg_without_its_metadata_decodes_to_the_same_inks() {
     for (samples, transform) in [([255, 0, 0, 0], 0), ([179, 171, 1, 0], 2)] {

@@ -27,7 +27,7 @@ const JFIF_LEN: usize = 18;
 /// the end-of-image marker.
 ///
 /// The file is not trusted. Where its structure can't be read (a length under two, a segment cut
-/// off by the end of the file) nobody can say what the bytes from there on are, so nothing is
+/// off by the end of the file, bytes between two segments that belong to neither) nobody can say what the bytes from there on are, so nothing is
 /// copied and the answer is [`Unreadable`]: the caller embeds the pixels alone, encoded again, or
 /// refuses the file. A file that just ends inside its compressed data is not that: all of it was
 /// read. The caller reads resolution, colour and orientation from the original bytes first: of
@@ -63,12 +63,16 @@ fn each_cut(bytes: &[u8], mut cut: impl FnMut(Range<usize>, Option<&[u8]>)) -> R
     if !bytes.starts_with(&[0xFF, 0xD8]) {
         return Ok(());
     }
-    // Before the first scan a byte that is not 0xFF is a stray one between segments; after it,
-    // compressed data, where 0xFF 0x00 stands for a data byte 0xFF.
+    // After a scan header comes compressed data, where 0xFF 0x00 stands for a data byte 0xFF.
+    // Anywhere else a byte that is not 0xFF belongs to no segment: a decoder skips it, so it
+    // would travel in the PDF unseen, whatever it says. Such a file is not copied.
     let mut in_scan = false;
     let mut i = 2usize;
     while let Some(&byte) = bytes.get(i) {
         if byte != 0xFF {
+            if !in_scan {
+                return Err(Unreadable);
+            }
             i += 1;
             continue;
         }
@@ -115,7 +119,9 @@ fn each_cut(bytes: &[u8], mut cut: impl FnMut(Range<usize>, Option<&[u8]>)) -> R
                     plain[4..16].copy_from_slice(fixed);
                     cut(start..end, Some(&plain));
                 }
-                in_scan |= marker == 0xDA;
+                // Compressed data follows a scan header alone: after any other segment between
+                // two scans the next marker is due.
+                in_scan = marker == 0xDA;
                 i = end;
             }
         }
@@ -237,6 +243,31 @@ mod tests {
             let file = [&head[..], &scan, &[1, 2, 0xFF, 0x00, 3], tail].concat();
             assert_eq!(without_metadata(&file).unwrap(), clean, "{tail:?}");
         }
+    }
+
+    #[test]
+    fn bytes_between_segments_that_belong_to_none_are_not_copied() {
+        let frame = segment(0xC0, &[8, 0, 1, 0, 1, 1, 1, 0x11, 0]);
+        let table = segment(0xC4, &[0x10, 1, 2, 3]);
+        let scan = segment(0xDA, &[1, 1, 0, 0, 63, 0]);
+        let data = [0x12, 0xFF, 0x00, 0x34];
+        let note = b"a note no reader shows";
+        let end = [0xFF, 0xD9];
+        // A decoder skips bytes that are not 0xFF where a marker is due, so they would be embedded
+        // unseen: right after the start, between two headers, before the first scan, and after a
+        // table that follows a scan's data.
+        let hidden: [Vec<u8>; 4] = [
+            [&[0xFF, 0xD8][..], note, &frame, &scan, &data, &end].concat(),
+            [&[0xFF, 0xD8][..], &frame, note, &table, &scan, &data, &end].concat(),
+            [&[0xFF, 0xD8][..], &frame, &table, note, &scan, &data, &end].concat(),
+            [&[0xFF, 0xD8][..], &frame, &scan, &data, &table, note, &scan, &data, &end].concat(),
+        ];
+        for file in hidden {
+            assert_eq!(without_metadata(&file).err(), Some(Unreadable), "{file:?}");
+        }
+        // The same bytes right after a scan header are the picture's compressed data.
+        let file = [&[0xFF, 0xD8][..], &frame, &scan, note, &end].concat();
+        assert!(matches!(without_metadata(&file), Ok(Cow::Borrowed(_))));
     }
 
     #[test]
