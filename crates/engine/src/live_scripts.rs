@@ -146,7 +146,7 @@ pub(crate) fn same_numbering(a: &pdfcraft_cos::Document, b: &pdfcraft_cos::Docum
 }
 
 /// What the console is told when a renumbering took the scripts' view changes away.
-pub(crate) const VIEW_RESET_NOTE: &str = "The document's objects were renumbered (a full save, or undo or redo across one):      what its page actions and timers showed, hid or gave another icon is shown as the document has it again";
+pub(crate) const VIEW_RESET_NOTE: &str = "The document's objects were renumbered (a full save, or undo or redo across one): what its page actions and timers showed, hid or gave another icon is shown as the document has it again";
 
 /// The working graph of `doc` now names its objects by other numbers than the one page actions
 /// and timers ran against (a full save rewrote the file, or undo, redo or Revert brought back a
