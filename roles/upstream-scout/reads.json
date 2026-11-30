@@ -1,0 +1,6 @@
+[
+  { "name": "why", "files": "why/*.md" },
+  { "name": "fork-notes", "files": "README.md" },
+  { "name": "i18n-pin", "files": "craft-i18n.rev" },
+  { "name": "upstream-release", "get": "https://api.github.com/repos/storytold/pdfcraft/releases/latest" }
+]
