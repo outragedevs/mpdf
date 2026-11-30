@@ -182,6 +182,10 @@ pub struct ScriptRun {
     /// Page actions of the last page change still waiting to run: call again (the viewer at
     /// its next frame). Timers and a further page change wait for them.
     pub waiting: usize,
+    /// Another script of the document is still running (a button's, waiting for its end or for
+    /// an answer), so a page change, waiting page actions or due timers were kept for later
+    /// instead of being handed to a worker that would refuse them: call again once it is done.
+    pub held: bool,
 }
 
 impl ScriptRun {
@@ -438,7 +442,9 @@ impl Session {
     /// this returns. Cheap when nothing changed. With JavaScript off nothing runs.
     ///
     /// For callers that draw no frames (tools, tests). A viewer calls
-    /// [`Session::show_page_frame`], which runs a frame's share.
+    /// [`Session::show_page_frame`], which runs a frame's share. Either way a page change is
+    /// only taken, and an action only started, when the document's script worker can take it:
+    /// [`ScriptRun::held`] says that something waits for a script still running.
     pub fn show_page(&mut self, id: DocId, page: usize, now_ms: f64) -> ScriptRun {
         self.show_page_within(id, page, now_ms, usize::MAX, false)
     }
@@ -452,14 +458,26 @@ impl Session {
         self.show_page_within(id, page, now_ms, MAX_PAGE_ACTION_RUNS, true)
     }
 
+    /// Whether document `id`'s script worker would refuse a job now: another script is running
+    /// or its result has not been taken yet.
+    fn script_worker_busy(&self, id: DocId) -> bool {
+        self.get(id).is_some_and(|doc| doc.js_runtime.lock().is_ok_and(|runtime| !runtime.can_start()))
+    }
+
     /// The page change of document `id` to `page`, if it is one and can be taken now: the page
-    /// is recorded and its actions are queued. Not while actions of the change before wait.
+    /// is recorded and its actions are queued. Not while actions of the change before wait,
+    /// and not while the script worker is busy, which would refuse them all after the page was
+    /// recorded as read (`run.held`).
     fn take_page_change(&mut self, id: DocId, page: usize, run: &mut ScriptRun) {
         let Some(doc) = self.get(id) else { return };
         if !doc.live.queue.is_empty() || doc.live.page == Some(page) {
             return;
         }
         let cos = doc.editor.as_ref().map(|e| e.cos.clone());
+        if cos.is_some() && self.script_worker_busy(id) {
+            run.held = true;
+            return;
+        }
         let Some(doc) = self.docs.iter_mut().find(|d| d.id == id) else { return };
         let before = doc.live.page.replace(page);
         let Some(cos) = cos else { return };
@@ -509,6 +527,13 @@ impl Session {
             if doc.live.queue.is_empty() || (run.actions > 0 && share.spent()) {
                 break;
             }
+            // Asked before the action leaves the queue: a busy worker refuses the job, and the
+            // action would be lost.
+            if self.script_worker_busy(id) {
+                run.held = true;
+                break;
+            }
+            let Some(doc) = self.docs.iter_mut().find(|d| d.id == id) else { break };
             let Some(action) = doc.live.queue.pop_front() else { break };
             let event = pdfcraft_js::Event { kind: "Page".into(), target: action.field, ..pdfcraft_js::Event::doc(action.event) };
             let ran_away = self.live_step(id, &action.script, event, None, &mut run);
@@ -541,7 +566,8 @@ impl Session {
     /// Run document `id`'s timers that are due at `now_ms`, earliest first, at most
     /// [`MAX_TIMER_RUNS`] of them. An interval that fell behind runs once and then counts its
     /// period from now, rather than catching up run by run. No timer runs while page actions
-    /// wait ([`ScriptRun::waiting`]): those that are due stay due.
+    /// wait ([`ScriptRun::waiting`]) or another script of the document is still running
+    /// ([`ScriptRun::held`]): those that are due stay due.
     pub fn run_timers(&mut self, id: DocId, now_ms: f64) -> ScriptRun {
         self.run_timers_at_most(id, now_ms, MAX_TIMER_RUNS)
     }
@@ -562,6 +588,12 @@ impl Session {
             let waiting = self.get(id).map_or(0, |d| d.live.queue.len());
             if waiting > 0 {
                 run.waiting = waiting;
+                break;
+            }
+            // Asked before a due timer is taken off the list (a time-out) or moved on (an
+            // interval): a busy worker refuses the job, and that run would be lost.
+            if self.script_worker_busy(id) {
+                run.held = self.next_timer(id).is_some_and(|at| at <= now_ms);
                 break;
             }
             let Some(doc) = self.docs.iter_mut().find(|d| d.id == id) else { break };

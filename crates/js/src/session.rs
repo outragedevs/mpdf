@@ -504,6 +504,14 @@ impl ScriptSession {
         self.executing.load(std::sync::atomic::Ordering::SeqCst)
     }
 
+    /// Whether a job started now would be taken: no invocation is running or waiting to be
+    /// accepted, and no timed-out worker is still stopping. A caller with work that must not be
+    /// lost (page actions, timers) asks first and keeps the work for later, instead of handing
+    /// it over to be refused.
+    pub fn can_start(&self) -> bool {
+        !self.is_executing() && !self.is_pending() && (self.sender.is_some() || self.worker_lifetime.upgrade().is_none())
+    }
+
     /// An asynchronous completion remains pending until its document outcome is accepted or discarded.
     pub fn is_pending(&self) -> bool {
         self.busy.load(std::sync::atomic::Ordering::SeqCst)
@@ -638,6 +646,12 @@ impl ScriptSession {
     /// Drop state from callbacks belonging to a rejected PDF edit.
     pub fn reset_after_refusal(&mut self) {
         *self = Self::default();
+    }
+
+    /// Whether a job started now would be taken: always, as every job here runs to its end
+    /// before the next is started.
+    pub fn can_start(&self) -> bool {
+        true
     }
 
     /// Run in the web-local realm; native prompt replies are unavailable on this host.

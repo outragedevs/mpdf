@@ -615,7 +615,7 @@ fn show_page_runs_every_page_action_before_it_returns() {
     let mut s = Session::new();
     let id = s.open("many.pdf", None, Arc::new(bytes), None).unwrap();
     let run = s.show_page(id, 0, 0.0);
-    assert_eq!((run.actions, run.waiting), (41, 0));
+    assert_eq!((run.actions, run.waiting, run.held), (41, 0, false));
     assert_eq!(s.run_javascript(id, "order.length", None).unwrap().result.as_deref(), Some("40"));
 }
 
@@ -642,4 +642,41 @@ fn page_actions_over_the_script_budget_are_left_out_and_named() {
     let run = s.show_page(id, 0, 0.0);
     assert_eq!(run.actions, 4, "four megabytes of scripts are read");
     assert!(run.output.errors.iter().any(|e| e.starts_with("1 page actions were not run")), "{:?}", run.output.errors);
+}
+
+/// A page change while another script of the document is running (a button's, here waiting for
+/// an answer) is not taken yet: the script worker would refuse the page's actions, and with the
+/// page already recorded as read they would never run. It is taken, close actions first, once
+/// the worker is free. A time-out that falls due meanwhile is kept as well.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_page_change_and_due_timers_wait_while_another_script_runs() {
+    use crate::js::InteractiveEvent;
+    let wait = std::time::Duration::from_secs(5);
+    let mut s = Session::new();
+    let id = s.open("animation.pdf", None, Arc::new(animation_pdf()), None).unwrap();
+    s.show_page(id, 0, 0.0);
+    s.run_javascript(id, "var fired = 0; app.setTimeOut('fired++', 10);", None).unwrap();
+    assert_eq!(s.next_timer(id), Some(10.0), "the time-out, before the animation's interval");
+
+    let pending = s.start_javascript(id, "var answer = app.response('wait');", None).unwrap();
+    let InteractiveEvent::Prompt(_, reply) = pending.receiver.recv_timeout(wait).unwrap() else { panic!("expected the prompt") };
+    // The reader turns the page, and the time-out falls due, while the button's script waits.
+    for _ in 0..2 {
+        let run = s.show_page_frame(id, 1, 20.0);
+        assert!(run.held && run.actions == 0 && run.output.errors.is_empty(), "{run:?}");
+        let run = s.run_timers(id, 20.0);
+        assert!(run.held && run.ran == 0 && run.output.errors.is_empty(), "{run:?}");
+    }
+    assert_eq!(s.next_timer(id), Some(10.0), "the time-out is still due");
+    reply.send(Some("done".into())).unwrap();
+    let InteractiveEvent::Complete(out) = pending.receiver.recv_timeout(wait).unwrap() else { panic!("expected completion") };
+    s.finish_javascript(pending, out).unwrap();
+
+    let run = s.show_page_frame(id, 1, 20.0);
+    assert!(!run.held && run.actions == 1 && run.output.errors.is_empty(), "the first page's close action runs now: {run:?}");
+    let run = s.run_timers(id, 20.0);
+    assert_eq!((run.ran, run.held), (1, false), "the time-out runs once; the close action cleared the interval");
+    assert_eq!(s.next_timer(id), None);
+    assert_eq!(s.run_javascript(id, "fired + ' ' + answer", None).unwrap().result.as_deref(), Some("1 done"));
 }
