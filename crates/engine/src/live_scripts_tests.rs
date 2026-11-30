@@ -545,3 +545,101 @@ fn undo_across_a_full_save_forgets_what_scripts_showed_since() {
     assert_eq!(shown(&s, id, 0, 100, 150), GREEN);
     assert!(!nothing_shown_by_scripts(&s, id));
 }
+
+/// Two pages. The first has `annotations` screen annotations, each with a page-open action
+/// (stream `open(i)` gives the script of annotation `i`), an open action of its own (`own`) and
+/// a close action pushing "c" to `order`; the second has an open action pushing "o2".
+fn many_actions_pdf(annotations: usize, own: &str, open: impl Fn(usize) -> String) -> Vec<u8> {
+    let stream = |js: &str| format!("<< /Length {} >>\nstream\n{js}\nendstream", js.len());
+    let first = 8;
+    let annots: String = (0..annotations).map(|i| format!("{} 0 R ", first + 2 * i)).collect();
+    let mut objs = vec![
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),                                  // 1
+        "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 /MediaBox [0 0 200 300] >>".into(), // 2
+        format!("<< /Type /Page /Parent 2 0 R /Annots [{annots}] /AA << /O << /S /JavaScript /JS 5 0 R >> /C << /S /JavaScript /JS 6 0 R >> >> >>"), // 3
+        "<< /Type /Page /Parent 2 0 R /AA << /O << /S /JavaScript /JS 7 0 R >> >> >>".into(), // 4
+        stream(own),                                                                          // 5
+        stream("order.push('c');"),                                                           // 6
+        stream("order.push('o2');"),                                                          // 7
+    ];
+    for i in 0..annotations {
+        objs.push(format!("<< /Type /Annot /Subtype /Screen /Rect [0 0 1 1] /AA << /PO << /S /JavaScript /JS {} 0 R >> >> >>", first + 2 * i + 1));
+        objs.push(stream(&open(i)));
+    }
+    pdf(&objs)
+}
+
+/// A viewer runs a frame's share of a page's actions, not all of them at once: a page can carry
+/// thousands, each run on the thread that draws. The rest wait in order and run at the next
+/// frames, before any timer and before the next page change is taken; none is lost or run twice.
+#[test]
+fn a_frame_runs_a_share_of_the_page_actions_and_the_rest_wait_in_order() {
+    let own = "var order = []; app.setTimeOut('order.push(\"t\")', 0);";
+    let bytes = many_actions_pdf(40, own, |i| format!("order.push({i});"));
+    let mut s = Session::new();
+    let id = s.open("many.pdf", None, Arc::new(bytes), None).unwrap();
+    let order = |s: &mut Session| s.run_javascript(id, "order.join(' ')", None).unwrap().result.unwrap_or_default();
+
+    let run = s.show_page_frame(id, 0, 0.0);
+    assert!((1..=super::MAX_PAGE_ACTION_RUNS).contains(&run.actions), "a frame's share: {}", run.actions);
+    assert_eq!(run.actions + run.waiting, 41, "the page's own action and its annotations' 40, each once");
+    assert_eq!(s.page_actions_waiting(id), run.waiting);
+    // The time-out the page's own action set is due, and waits for the actions before it.
+    let timers = s.run_timers(id, 10.0);
+    assert_eq!((timers.ran, timers.waiting), (0, run.waiting));
+    // The reader moves on to the second page meanwhile: the first page's actions still run,
+    // and only then is the change taken (its close action, then the second page's open action).
+    let (mut ran, mut frames) = (run.actions, 1);
+    while s.page_actions_waiting(id) > 0 {
+        let run = s.show_page_frame(id, 1, 10.0);
+        assert!((1..=super::MAX_PAGE_ACTION_RUNS).contains(&run.actions) && run.output.errors.is_empty(), "{run:?}");
+        ran += run.actions;
+        frames += 1;
+        assert!(frames < 100);
+    }
+    assert_eq!(ran, 41);
+    assert!(frames >= 3, "41 actions take more than two frames of {} at most", super::MAX_PAGE_ACTION_RUNS);
+    let expected: Vec<String> = (0..40).map(|i| i.to_string()).collect();
+    assert_eq!(order(&mut s), expected.join(" "), "in the page's order, each once");
+    assert_eq!(s.run_timers(id, 10.0).ran, 1, "the time-out runs once nothing waits");
+    let run = s.show_page_frame(id, 1, 10.0);
+    assert_eq!((run.actions, run.waiting), (2, 0));
+    assert_eq!(order(&mut s), format!("{} t c o2", expected.join(" ")));
+    assert_eq!(s.show_page_frame(id, 1, 10.0).actions, 0, "nothing runs twice");
+}
+
+/// A caller that draws no frames gets every action run before the call returns.
+#[test]
+fn show_page_runs_every_page_action_before_it_returns() {
+    let bytes = many_actions_pdf(40, "var order = [];", |i| format!("order.push({i});"));
+    let mut s = Session::new();
+    let id = s.open("many.pdf", None, Arc::new(bytes), None).unwrap();
+    let run = s.show_page(id, 0, 0.0);
+    assert_eq!((run.actions, run.waiting), (41, 0));
+    assert_eq!(s.run_javascript(id, "order.length", None).unwrap().result.as_deref(), Some("40"));
+}
+
+/// The scripts of one page change are bounded together, and what does not fit is said: here
+/// five annotations name one script of a megabyte, the file holding it once.
+#[test]
+fn page_actions_over_the_script_budget_are_left_out_and_named() {
+    let long = format!("/*{}*/", "a".repeat((1 << 20) - 4));
+    let stream = |js: &str| format!("<< /Length {} >>\nstream\n{js}\nendstream", js.len());
+    let annot = "<< /Type /Annot /Subtype /Screen /Rect [0 0 1 1] /AA << /PO << /S /JavaScript /JS 9 0 R >> >> >>".to_string();
+    let bytes = pdf(&[
+        "<< /Type /Catalog /Pages 2 0 R >>".into(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 200 300] >>".into(),
+        "<< /Type /Page /Parent 2 0 R /Annots [4 0 R 5 0 R 6 0 R 7 0 R 8 0 R] >>".into(),
+        annot.clone(),
+        annot.clone(),
+        annot.clone(),
+        annot.clone(),
+        annot,
+        stream(&long),
+    ]);
+    let mut s = Session::new();
+    let id = s.open("long.pdf", None, Arc::new(bytes), None).unwrap();
+    let run = s.show_page(id, 0, 0.0);
+    assert_eq!(run.actions, 4, "four megabytes of scripts are read");
+    assert!(run.output.errors.iter().any(|e| e.starts_with("1 page actions were not run")), "{:?}", run.output.errors);
+}

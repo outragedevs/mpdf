@@ -7756,6 +7756,38 @@ fn page_actions_fixture() -> Document {
     ])
 }
 
+/// The scripts a page's actions name are bounded together: many annotations can name one long
+/// script the file holds once. The ones that fit are kept in order, and the budget counts the
+/// rest, so the caller can say that they were left out.
+#[test]
+fn page_scripts_are_kept_within_a_budget_of_script_bytes_that_counts_the_rest() {
+    let annot = |i: usize| format!("<< /Type /Annot /Subtype /Screen /Rect [0 0 1 1] /AA << /PO << /S /JavaScript /JS {} 0 R >> >> >>", 7 + i % 2);
+    let mut objs = vec![
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),                            // 1
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 600 800] >>".into(), // 2
+        "<< /Type /Page /Parent 2 0 R /Annots [4 0 R 5 0 R 6 0 R 4 0 R 5 0 R] /AA << /O << /S /JavaScript /JS (o=1;) >> >> >>".into(), // 3
+    ];
+    objs.extend((0..3).map(annot)); // 4, 5, 6: scripts 7, 8, 7
+    objs.push(format!("({})", "a".repeat(100))); // 7
+    objs.push(format!("({})", "b".repeat(100))); // 8
+    let doc = document(&objs);
+    let lens = |scripts: &[PageScript]| scripts.iter().map(|s| s.script.len()).collect::<Vec<_>>();
+
+    let mut budget = PageScriptBudget::new(4 + 250);
+    let open = page_scripts_within(&doc, 0, PageEvent::Open, &mut budget);
+    assert_eq!(lens(&open), [4, 100, 100], "the page's own, then the first two annotations'");
+    assert!(open[1].script.starts_with('a') && open[2].script.starts_with('b'));
+    assert_eq!((budget.left_out, budget.annotations_unread, budget.exceeded()), (3, 0, true));
+    // The budget is shared with what is read next, and a script that still fits is kept.
+    let again = page_scripts_within(&doc, 0, PageEvent::Open, &mut budget);
+    assert_eq!((lens(&again), budget.left_out), (vec![4], 8));
+    // With room for everything nothing is left out.
+    let mut roomy = PageScriptBudget::default();
+    assert_eq!(page_scripts_within(&doc, 0, PageEvent::Open, &mut roomy).len(), 6);
+    assert!(!roomy.exceeded());
+    assert_eq!(page_scripts(&doc, 0, PageEvent::Open).len(), 6);
+}
+
 #[test]
 fn page_scripts_are_the_pages_own_then_each_annotations_in_order() {
     let doc = page_actions_fixture();

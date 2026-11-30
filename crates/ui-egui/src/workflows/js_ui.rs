@@ -284,7 +284,13 @@ impl PdfCraftApp {
             let before: Option<(String, Vec<String>)> = self.views[i].forms.focus.as_ref().and_then(|e| {
                 crate::forms_ui::focused_field(e, &self.session.get(id)?.form).map(|f| (crate::forms_ui::draft_text(f), f.value.clone()))
             });
-            let run = if timers { self.session.run_timers(id, now_ms) } else { self.session.show_page(id, page, now_ms) };
+            // A frame's share of the page's actions: a page can carry thousands, and each runs
+            // here, on the thread that draws.
+            let run = if timers { self.session.run_timers(id, now_ms) } else { self.session.show_page_frame(id, page, now_ms) };
+            // Page actions still waiting run at the next frame (the timers wait for them).
+            if run.waiting > 0 {
+                ctx.request_repaint();
+            }
             if run.is_empty() {
                 continue;
             }

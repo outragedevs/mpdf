@@ -14,6 +14,50 @@ use crate::{DocId, Document, EditError, Session};
 /// falls behind instead of holding up the viewer.
 pub const MAX_TIMER_RUNS: usize = 16;
 
+/// Most page actions one call to [`Session::show_page_frame`] runs. A page can carry thousands
+/// (one or two for each of its annotations), and each runs on the caller's thread and waits for
+/// the script worker: the rest wait, in order, for the next calls.
+pub const MAX_PAGE_ACTION_RUNS: usize = 16;
+
+/// How long one call to [`Session::show_page_frame`] goes on starting page actions, when fewer
+/// than [`MAX_PAGE_ACTION_RUNS`] have run: about two frames. The action running when the time
+/// is up runs to its end (the script worker's own limit bounds it), and at least one runs.
+#[cfg(not(target_arch = "wasm32"))]
+const PAGE_ACTION_TIME: std::time::Duration = std::time::Duration::from_millis(30);
+
+/// When a share of page actions was started, to stop starting more once it has taken
+/// [`PAGE_ACTION_TIME`]. The browser has no such clock here: there the count alone bounds it.
+struct Share {
+    #[cfg(not(target_arch = "wasm32"))]
+    started: std::time::Instant,
+    timed: bool,
+}
+
+impl Share {
+    fn new(timed: bool) -> Self {
+        Self {
+            #[cfg(not(target_arch = "wasm32"))]
+            started: std::time::Instant::now(),
+            timed,
+        }
+    }
+
+    fn spent(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        return self.timed && self.started.elapsed() >= PAGE_ACTION_TIME;
+        #[cfg(target_arch = "wasm32")]
+        return false;
+    }
+}
+
+/// A page action waiting to run: the script, the event it runs for (`Open` or `Close`) and the
+/// field whose widget carries it.
+struct PageAction {
+    event: &'static str,
+    field: Option<String>,
+    script: String,
+}
+
 /// A timer of a document's scripts, on the caller's clock.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Due {
@@ -28,8 +72,13 @@ struct Due {
 /// the document: saving, printing and exporting never see it.
 #[derive(Default)]
 pub(crate) struct LiveView {
-    /// The page whose open actions ran last.
+    /// The page the document was last read at: its open actions ran, or wait in `queue`.
     page: Option<usize>,
+    /// The page actions of the change to `page` that have not run yet, in the order they run
+    /// (the close actions of the page before, then `page`'s open actions). While any wait, no
+    /// further page change is taken and no timer runs, so this holds one change's actions at
+    /// most ([`pdfcraft_forms::MAX_PAGE_SCRIPT_BYTES`] of script text) and nothing overtakes them.
+    queue: std::collections::VecDeque<PageAction>,
     timers: Vec<Due>,
     /// The realm the timers were set in: a fresh realm (an edit's reset, Revert, a full
     /// save) starts without them.
@@ -128,6 +177,11 @@ pub struct ScriptRun {
     pub ran: usize,
     /// Layers were turned on or off (`ocg.state`): draw every page again.
     pub layers: bool,
+    /// How many page actions ran.
+    pub actions: usize,
+    /// Page actions of the last page change still waiting to run: call again (the viewer at
+    /// its next frame). Timers and a further page change wait for them.
+    pub waiting: usize,
 }
 
 impl ScriptRun {
@@ -309,10 +363,16 @@ impl Session {
     /// a reset, changes the document (one undoable step). A timer runs unasked and again and
     /// again, so what it asks of the viewer (alerts, printing, navigation, links) goes to the
     /// console instead.
-    fn live_step(&mut self, id: DocId, script: &str, event: pdfcraft_js::Event, timer: Option<u32>, run: &mut ScriptRun) {
+    ///
+    /// Returns whether the script ran away: it was stopped at the script worker's limit, and
+    /// its realm is discarded.
+    fn live_step(&mut self, id: DocId, script: &str, event: pdfcraft_js::Event, timer: Option<u32>, run: &mut ScriptRun) -> bool {
         let (states, mut o) = match self.run_live(id, script, event, timer) {
             Ok(r) => r,
-            Err(e) => return run.output.errors.push(e.to_string()),
+            Err(e) => {
+                run.output.errors.push(e.to_string());
+                return false;
+            }
         };
         let discard = o.execution_refused && !o.realm_untouched;
         let (shown, icons) = take_view_changes(&states, &mut o);
@@ -349,6 +409,7 @@ impl Session {
         if discard {
             self.invalidate_javascript(id);
         }
+        discard
     }
 
     /// Show the fields a page action or timer of document `id` showed or hid (`shown`) or gave
@@ -373,28 +434,96 @@ impl Session {
     /// Document `id` is read at page `page` (0-based), at `now_ms` on the caller's clock (on
     /// which its timers fall due). When the page changed, the close actions of the page it was
     /// at run, then `page`'s open actions (the page's own `/AA /O`, then each annotation's
-    /// page-open and page-visible actions, such as an animation's widget). Cheap when nothing
-    /// changed; call it as often as the page can change. With JavaScript off nothing runs.
+    /// page-open and page-visible actions, such as an animation's widget), all of them before
+    /// this returns. Cheap when nothing changed. With JavaScript off nothing runs.
+    ///
+    /// For callers that draw no frames (tools, tests). A viewer calls
+    /// [`Session::show_page_frame`], which runs a frame's share.
     pub fn show_page(&mut self, id: DocId, page: usize, now_ms: f64) -> ScriptRun {
+        self.show_page_within(id, page, now_ms, usize::MAX, false)
+    }
+
+    /// [`Session::show_page`] for a viewer, each frame: at most [`MAX_PAGE_ACTION_RUNS`] page
+    /// actions run, and none is started once the call has taken about two frames' time. The
+    /// rest wait in order ([`ScriptRun::waiting`]) and run at the next calls, before any timer
+    /// and before a further page change is taken (the reader may have moved on meanwhile: the
+    /// page they are at then is the next change, as if they had gone there straight away).
+    pub fn show_page_frame(&mut self, id: DocId, page: usize, now_ms: f64) -> ScriptRun {
+        self.show_page_within(id, page, now_ms, MAX_PAGE_ACTION_RUNS, true)
+    }
+
+    /// The page change of document `id` to `page`, if it is one and can be taken now: the page
+    /// is recorded and its actions are queued. Not while actions of the change before wait.
+    fn take_page_change(&mut self, id: DocId, page: usize, run: &mut ScriptRun) {
+        let Some(doc) = self.get(id) else { return };
+        if !doc.live.queue.is_empty() || doc.live.page == Some(page) {
+            return;
+        }
+        let cos = doc.editor.as_ref().map(|e| e.cos.clone());
+        let Some(doc) = self.docs.iter_mut().find(|d| d.id == id) else { return };
+        let before = doc.live.page.replace(page);
+        let Some(cos) = cos else { return };
+        use pdfcraft_forms::PageEvent;
+        // One budget for the whole change: the scripts are bounded together.
+        let mut budget = pdfcraft_forms::PageScriptBudget::default();
+        let mut queue = std::collections::VecDeque::new();
+        let action = |event: &'static str| move |s: pdfcraft_forms::PageScript| PageAction { event, field: s.field, script: s.script };
+        if let Some(p) = before {
+            queue.extend(pdfcraft_forms::page_scripts_within(&cos, p, PageEvent::Close, &mut budget).into_iter().map(action("Close")));
+        }
+        queue.extend(pdfcraft_forms::page_scripts_within(&cos, page, PageEvent::Open, &mut budget).into_iter().map(action("Open")));
+        doc.live.queue = queue;
+        // What was not read is said, not dropped silently.
+        if budget.left_out > 0 {
+            run.output.errors.push(format!(
+                "{} page actions were not run: the page's scripts are over {} bytes together",
+                budget.left_out,
+                pdfcraft_forms::MAX_PAGE_SCRIPT_BYTES
+            ));
+        }
+        if budget.annotations_unread > 0 {
+            run.output.errors.push(format!(
+                "The actions of {} annotations were not read: only a page's first {} annotations are searched for page actions",
+                budget.annotations_unread,
+                pdfcraft_forms::MAX_PAGE_ANNOTATIONS
+            ));
+        }
+    }
+
+    /// [`Session::show_page`], running at most `max` page actions, and with `timed` none once
+    /// the call has taken [`PAGE_ACTION_TIME`].
+    fn show_page_within(&mut self, id: DocId, page: usize, now_ms: f64, max: usize, timed: bool) -> ScriptRun {
         let mut run = ScriptRun::default();
         let js_off = self.js_off;
         let Some(doc) = self.docs.iter_mut().find(|d| d.id == id) else { return run };
         doc.live.look(now_ms);
-        if js_off || doc.live.page == Some(page) || doc.xfa_template.is_some() {
+        if js_off || doc.xfa_template.is_some() {
+            // Nothing runs: actions still waiting are not kept for when JavaScript is on again.
+            doc.live.queue.clear();
             return run;
         }
-        let before = doc.live.page.replace(page);
-        let Some(cos) = doc.editor.as_ref().map(|e| e.cos.clone()) else { return run };
-        use pdfcraft_forms::PageEvent;
-        let mut scripts: Vec<(&str, pdfcraft_forms::PageScript)> = Vec::new();
-        if let Some(p) = before {
-            scripts.extend(pdfcraft_forms::page_scripts(&cos, p, PageEvent::Close).into_iter().map(|s| ("Close", s)));
+        self.take_page_change(id, page, &mut run);
+        let share = Share::new(timed);
+        while run.actions < max {
+            let Some(doc) = self.docs.iter_mut().find(|d| d.id == id) else { break };
+            if doc.live.queue.is_empty() || (run.actions > 0 && share.spent()) {
+                break;
+            }
+            let Some(action) = doc.live.queue.pop_front() else { break };
+            let event = pdfcraft_js::Event { kind: "Page".into(), target: action.field, ..pdfcraft_js::Event::doc(action.event) };
+            let ran_away = self.live_step(id, &action.script, event, None, &mut run);
+            run.actions += 1;
+            // An action that did not come to an end cost the script worker's whole limit. A page
+            // can queue thousands: the rest are given up, and that is said.
+            if ran_away
+                && let Some(doc) = self.docs.iter_mut().find(|d| d.id == id)
+                && !doc.live.queue.is_empty()
+            {
+                let left = std::mem::take(&mut doc.live.queue).len();
+                run.output.errors.push(format!("{left} more page actions were not run: one before them did not come to an end"));
+            }
         }
-        scripts.extend(pdfcraft_forms::page_scripts(&cos, page, PageEvent::Open).into_iter().map(|s| ("Open", s)));
-        for (name, s) in scripts {
-            let event = pdfcraft_js::Event { kind: "Page".into(), target: s.field, ..pdfcraft_js::Event::doc(name) };
-            self.live_step(id, &s.script, event, None, &mut run);
-        }
+        run.waiting = self.get(id).map_or(0, |d| d.live.queue.len());
         run
     }
 
@@ -411,7 +540,8 @@ impl Session {
 
     /// Run document `id`'s timers that are due at `now_ms`, earliest first, at most
     /// [`MAX_TIMER_RUNS`] of them. An interval that fell behind runs once and then counts its
-    /// period from now, rather than catching up run by run.
+    /// period from now, rather than catching up run by run. No timer runs while page actions
+    /// wait ([`ScriptRun::waiting`]): those that are due stay due.
     pub fn run_timers(&mut self, id: DocId, now_ms: f64) -> ScriptRun {
         self.run_timers_at_most(id, now_ms, MAX_TIMER_RUNS)
     }
@@ -426,6 +556,12 @@ impl Session {
         }
         for _ in 0..max.min(MAX_TIMER_RUNS) {
             if self.js_off {
+                break;
+            }
+            // Page actions still waiting run first, as they would have without the wait.
+            let waiting = self.get(id).map_or(0, |d| d.live.queue.len());
+            if waiting > 0 {
+                run.waiting = waiting;
                 break;
             }
             let Some(doc) = self.docs.iter_mut().find(|d| d.id == id) else { break };
@@ -447,6 +583,11 @@ impl Session {
             self.live_step(id, "", event, Some(due.id), &mut run);
         }
         run
+    }
+
+    /// How many page actions of document `id`'s last page change still wait to run.
+    pub fn page_actions_waiting(&self, id: DocId) -> usize {
+        self.get(id).map_or(0, |d| d.live.queue.len())
     }
 
     /// The clock of document `id`'s live scripts: the time it was last given (milliseconds).

@@ -31,8 +31,9 @@ pub use author::{
 };
 pub use calc_order::{CalculatedField, CalculationIssue, CalculationOrder, calculation_order, set_calculation_order};
 pub use scripting::{
-    DocumentTrigger, FieldChange, FieldEvent, NoScripts, PageEvent, PageScript, ScriptResult, Scripts, apply_script_changes, document_action_scripts,
-    document_scripts, document_scripts_named, page_scripts, set_document_script, set_field_script,
+    DocumentTrigger, FieldChange, FieldEvent, MAX_PAGE_ANNOTATIONS, MAX_PAGE_SCRIPT_BYTES, NoScripts, PageEvent, PageScript, PageScriptBudget,
+    ScriptResult, Scripts, apply_script_changes, document_action_scripts, document_scripts, document_scripts_named, page_scripts,
+    page_scripts_within, set_document_script, set_field_script,
 };
 
 mod appearances;

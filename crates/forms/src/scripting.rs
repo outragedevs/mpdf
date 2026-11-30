@@ -642,13 +642,71 @@ pub struct PageScript {
 }
 
 /// Most annotations of one page whose actions are read.
-const MAX_PAGE_ANNOTATIONS: usize = 10_000;
+pub const MAX_PAGE_ANNOTATIONS: usize = 10_000;
+
+/// Bytes of script text one reading of a page's actions keeps in all. Thousands of annotations
+/// can each name one long script (the file holds it once), so the scripts collected are bounded
+/// together, not only one by one.
+pub const MAX_PAGE_SCRIPT_BYTES: usize = 4 << 20;
+
+/// What a reading of a page's actions may still keep, and what it left out for that: never
+/// silently, so the caller can say it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PageScriptBudget {
+    /// Bytes of script text that may still be kept.
+    bytes: usize,
+    /// Scripts left out because the scripts read before them used the bytes up.
+    pub left_out: usize,
+    /// Annotations past [`MAX_PAGE_ANNOTATIONS`] on a page, whose actions were not read.
+    pub annotations_unread: usize,
+}
+
+impl PageScriptBudget {
+    /// A budget of `bytes` of script text.
+    pub fn new(bytes: usize) -> Self {
+        Self { bytes, left_out: 0, annotations_unread: 0 }
+    }
+
+    /// Whether anything was left out.
+    pub fn exceeded(&self) -> bool {
+        self.left_out > 0 || self.annotations_unread > 0
+    }
+
+    /// Keep `script` if there is room for it, or count it as left out.
+    fn keep(&mut self, script: String) -> Option<String> {
+        match self.bytes.checked_sub(script.len()) {
+            Some(left) => {
+                self.bytes = left;
+                Some(script)
+            }
+            None => {
+                self.left_out = self.left_out.saturating_add(1);
+                None
+            }
+        }
+    }
+}
+
+impl Default for PageScriptBudget {
+    fn default() -> Self {
+        Self::new(MAX_PAGE_SCRIPT_BYTES)
+    }
+}
 
 /// The JavaScript page `page` (0-based) runs for `event`, in the order it runs: the page's own
 /// action (`/AA /O` or `/C`), then each annotation's, in the page's `/Annots` order (`/AA /PO`
 /// then `/PV` as the page opens, `/PC` then `/PI` as it closes). Other kinds of action, and
-/// actions chained with `/Next`, are left out.
+/// actions chained with `/Next`, are left out. At most [`MAX_PAGE_SCRIPT_BYTES`] of script text
+/// are kept; [`page_scripts_within`] says what that left out.
 pub fn page_scripts(doc: &Document, page: usize, event: PageEvent) -> Vec<PageScript> {
+    page_scripts_within(doc, page, event, &mut PageScriptBudget::default())
+}
+
+/// [`page_scripts`] against `budget`, which several readings can share (a page's close actions
+/// and the next page's open actions) and which counts what was left out: scripts once its bytes
+/// are used up (the ones before them are kept, in order), and annotations past
+/// [`MAX_PAGE_ANNOTATIONS`].
+pub fn page_scripts_within(doc: &Document, page: usize, event: PageEvent, budget: &mut PageScriptBudget) -> Vec<PageScript> {
     let Some(page_ref) = crate::page_refs(doc).get(page).copied() else { return Vec::new() };
     let page_obj = doc.get(page_ref);
     let Some(pd) = page_obj.as_dict() else { return Vec::new() };
@@ -657,14 +715,15 @@ pub fn page_scripts(doc: &Document, page: usize, event: PageEvent) -> Vec<PageSc
         PageEvent::Close => (b"C", [b"PC", b"PI"]),
     };
     let additional = |d: &pdfcraft_cos::Dict| d.get(b"AA").map(|a| doc.resolve(a)).and_then(|a| a.as_dict().cloned());
-    let mut budget = crate::script_budget();
+    let mut streams = crate::script_budget();
     let mut out = Vec::new();
     if let Some(action) = additional(pd).and_then(|aa| aa.get(own).cloned())
-        && let Some(script) = javascript(doc, &action, &mut budget)
+        && let Some(script) = javascript(doc, &action, &mut streams).and_then(|s| budget.keep(s))
     {
         out.push(PageScript { field: None, script });
     }
     let annots = pd.get(b"Annots").map(|a| doc.resolve(a)).and_then(|a| a.as_array().cloned()).unwrap_or_default();
+    budget.annotations_unread = budget.annotations_unread.saturating_add(annots.len().saturating_sub(MAX_PAGE_ANNOTATIONS));
     for item in annots.iter().take(MAX_PAGE_ANNOTATIONS) {
         let annot = doc.resolve(item);
         let Some(ad) = annot.as_dict() else { continue };
@@ -675,7 +734,7 @@ pub fn page_scripts(doc: &Document, page: usize, event: PageEvent) -> Vec<PageSc
         };
         for k in keys {
             if let Some(action) = aa.get(k)
-                && let Some(script) = javascript(doc, action, &mut budget)
+                && let Some(script) = javascript(doc, action, &mut streams).and_then(|s| budget.keep(s))
             {
                 out.push(PageScript { field: field.clone(), script });
             }

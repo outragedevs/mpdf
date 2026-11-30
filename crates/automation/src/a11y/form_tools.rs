@@ -169,8 +169,12 @@ impl Automation {
         let pages: Vec<usize> = run.pages.iter().map(|p| p + 1).collect();
         let clock = self.session.script_clock(id).unwrap_or(0.0);
         let next = self.session.next_timer(id).map(|at| (at - clock).max(0.0));
+        // Page actions run to the last one before `js_page` returns; any still waiting (none,
+        // unless another script of the document is running) are said, never dropped.
+        let waiting = self.session.page_actions_waiting(id);
         json!({ "alerts": alerts, "console": run.output.console, "requests": reqs, "errors": run.output.errors,
-            "pages": pages, "edited": run.edited, "layers": run.layers, "clock_ms": clock, "next_timer_in_ms": next })
+            "pages": pages, "edited": run.edited, "layers": run.layers, "clock_ms": clock, "next_timer_in_ms": next,
+            "page_actions_waiting": waiting })
     }
 
     pub(crate) fn js_document_scripts(&self, a: &Args) -> Result<Value> {

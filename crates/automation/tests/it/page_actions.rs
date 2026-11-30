@@ -167,3 +167,31 @@ fn page_render_draws_a_layer_a_script_turned_off() {
     assert_eq!(centre(&mut a), [255, 0, 0], "and is drawn again once a script turns it on");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// `js_page` runs every action of the page before it returns, however many the page carries
+/// (the viewer runs a share of them each frame), and says that none is left waiting.
+#[test]
+fn js_page_runs_every_action_of_a_page_with_many() {
+    let annots: String = (0..40).map(|i| format!("{} 0 R ", 4 + i)).collect();
+    let mut pdf = format!(
+        "%PDF-1.7\n1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 300 400] >> endobj\n\
+         3 0 obj << /Type /Page /Parent 2 0 R /Annots [{annots}] /AA << /O << /S /JavaScript /JS (var n = 0;) >> >> >> endobj\n"
+    );
+    for i in 0..40 {
+        pdf.push_str(&format!(
+            "{} 0 obj << /Type /Annot /Subtype /Screen /Rect [0 0 1 1] /AA << /PO << /S /JavaScript /JS (n++;) >> >> >> endobj\n",
+            4 + i
+        ));
+    }
+    pdf.push_str("trailer << /Root 1 0 R >>\n%%EOF");
+    let dir = std::env::temp_dir().join(format!("pdfcraft-js-page-many-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("many.pdf"), pdf).unwrap();
+    let mut a = Automation::new().with_root(&dir).unwrap();
+    let id = tool(&mut a, "doc_open", json!({ "path": "many.pdf" }))["doc"].as_u64().unwrap();
+    let out = tool(&mut a, "js_page", json!({ "doc": id, "page": 1 }));
+    assert_eq!((out["page_actions_waiting"].clone(), out["errors"].clone()), (json!(0), json!([])), "{out}");
+    let out = tool(&mut a, "js_run", json!({ "doc": id, "script": "n" }));
+    assert_eq!(out["result"], json!("40"), "{out}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
