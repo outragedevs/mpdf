@@ -100,6 +100,7 @@ impl Session {
         if renumbered {
             // What page actions and timers showed names the old numbers, like the realm above.
             crate::live_scripts::objects_renumbered(doc);
+            crate::live_scripts::realm_restarted(doc);
         }
         let refreshed = if renumbered { Self::refresh_renumbered(doc) } else { Self::refresh(doc) };
         refreshed.inspect_err(|_| Self::show_released(doc))
@@ -163,6 +164,7 @@ impl Session {
         if renumbered {
             crate::live_scripts::objects_renumbered(doc);
         }
+        crate::live_scripts::reverted(doc);
         Self::adopt_keys(doc);
         Self::sync_dirty(doc);
         // The changes whose exits ran are gone with the rest: skip no exit.

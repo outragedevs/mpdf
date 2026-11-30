@@ -473,6 +473,7 @@ impl Session {
         if renumbered {
             js::replace_runtime(&mut doc.js_runtime);
             crate::live_scripts::objects_renumbered(doc);
+            crate::live_scripts::realm_restarted(doc);
         }
     }
 

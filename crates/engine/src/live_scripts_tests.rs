@@ -680,3 +680,31 @@ fn a_page_change_and_due_timers_wait_while_another_script_runs() {
     assert_eq!(s.next_timer(id), None);
     assert_eq!(s.run_javascript(id, "fired + ' ' + answer", None).unwrap().result.as_deref(), Some("1 done"));
 }
+
+/// A full save and Revert start the script realm afresh, and the timers and variables the
+/// page's open actions set go with the old one: the page is read again, so its open actions run
+/// in the new realm and the animation goes on instead of stopping at the save.
+#[test]
+fn the_pages_open_actions_run_again_after_the_realm_starts_afresh() {
+    let mut s = Session::new();
+    let id = s.open("animation.pdf", None, Arc::new(animation_with_an_unused_object()), None).unwrap();
+    s.show_page(id, 0, 0.0);
+    assert_eq!(s.run_timers(id, 100.0).ran, 1);
+    assert_eq!(shown(&s, id, 0, 100, 150), GREEN);
+
+    let bytes = s.save_full_bytes(id).unwrap();
+    s.mark_saved(id, bytes, None).unwrap();
+    assert_eq!(s.next_timer(id), None, "the timers went with the realm");
+    assert_eq!(s.show_page(id, 0, 200.0).actions, 1, "the page is read again");
+    assert_eq!(s.next_timer(id), Some(300.0));
+    assert_eq!(s.run_timers(id, 300.0).ran, 1);
+    assert_eq!(shown(&s, id, 0, 100, 150), GREEN, "and the animation goes on");
+
+    s.apply(id, crate::Edit::SetDocumentScript { name: "note".into(), script: Some("var noted = 1;".into()) }).unwrap();
+    s.revert(id).unwrap();
+    assert!(nothing_shown_by_scripts(&s, id), "the saved file is read as on opening it");
+    assert_eq!(shown(&s, id, 0, 100, 150), RED);
+    assert_eq!(s.show_page(id, 0, 400.0).actions, 1);
+    assert_eq!(s.run_timers(id, 500.0).ran, 1);
+    assert_eq!(shown(&s, id, 0, 100, 150), GREEN);
+}

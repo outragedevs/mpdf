@@ -164,6 +164,24 @@ pub(crate) fn objects_renumbered(doc: &mut Document) {
     doc.js_output.say([VIEW_RESET_NOTE.to_string()]);
 }
 
+/// The script realm of `doc` starts afresh for good (a full save or undo across one, Revert):
+/// the variables and timers the page's open actions set went with the old one, so the page
+/// counts as not read yet and its open actions run again at the next look, as they do when the
+/// file is opened. Without this an animation stops dead at a save. Not for a realm discarded
+/// because a script ran away: that script would be started again, and again.
+pub(crate) fn realm_restarted(doc: &mut Document) {
+    doc.live.page = None;
+    doc.live.queue.clear();
+}
+
+/// `doc` is back at its saved file (Revert), which is read as on opening it: nothing page
+/// actions and timers showed is kept.
+pub(crate) fn reverted(doc: &mut Document) {
+    doc.live.shown.clear();
+    doc.live.icons.clear();
+    realm_restarted(doc);
+}
+
 /// What running a document's page actions or timers did, for the viewer.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ScriptRun {
