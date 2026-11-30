@@ -57,9 +57,15 @@ carry a change of its own.
   starting at `<base>`; `git log <previous>..<next>`, merges included, attributes the changes. A
   change the previous release already has is not part of the next one, whatever the log lists.
   This fork carries releases over one by one, so the report is ordered by release;
-- what upstream has not released yet: `git diff <newest stable release> <theirs>`, attributed
-  with `git log <newest stable release>..<theirs>`, merges included. List it separately and do
-  not recommend it as a release;
+- what upstream has not released yet. If the newest stable release is an ancestor of `<theirs>`
+  (`git merge-base --is-ancestor <release> <theirs>`), it is `git diff <release> <theirs>`. If
+  the release sits on a branch of its own, a plain diff would also show, reversed, what only the
+  release has; then take the point where the release left the main line
+  (`<split>` = `git merge-base <release> <theirs>`) and report two things apart:
+  `git diff <split> <theirs>` minus the changes the release tree already has (unreleased work),
+  and what the release has that the main line lacks (release-only changes; they belong to the
+  release, not to the unreleased list). Attribute with `git log <split>..<theirs>`, merges
+  included. List unreleased work separately and do not recommend it as a release;
 - what this fork changed on purpose: `git show <ours>:README.md`;
 - the translations revision this fork builds with: `git show <ours>:craft-i18n.rev`.
 
