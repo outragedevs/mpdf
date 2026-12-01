@@ -577,14 +577,46 @@ fn ext_state(doc: &Document, resources: &Dict, name: &[u8], gs: &mut Gs) {
         let dashes = d.as_array().and_then(|a| a.first()).map(|o| doc.resolve(o));
         gs.dashed = !dashes.as_deref().and_then(Object::as_array).is_some_and(|dashes| dashes.is_empty());
     }
-    // Normal (and its old name) lays the paint over what is under it; every other mode, and a
-    // list of modes, mixes the two. A soft mask thins the paint out wherever it is not white.
+    // Normal (and its old name) lays the paint over what is under it; every other mode mixes
+    // the two. A soft mask thins the paint out wherever it is not white.
     if let Some(mode) = entry(b"BM") {
-        gs.blended = !mode.as_name().is_some_and(|n| n == b"Normal" || n == b"Compatible");
+        gs.blended = !matches!(blend_mode(doc, &mode), b"Normal" | b"Compatible");
     }
     if let Some(mask) = entry(b"SMask") {
         gs.masked = mask.as_name() != Some(b"None");
     }
+}
+
+/// The standard blend modes (ISO 32000-2 §11.3.5, Tables 134 and 135).
+const BLEND_MODES: [&[u8]; 17] = [
+    b"Normal",
+    b"Compatible",
+    b"Multiply",
+    b"Screen",
+    b"Overlay",
+    b"Darken",
+    b"Lighten",
+    b"ColorDodge",
+    b"ColorBurn",
+    b"HardLight",
+    b"SoftLight",
+    b"Difference",
+    b"Exclusion",
+    b"Hue",
+    b"Saturation",
+    b"Color",
+    b"Luminosity",
+];
+
+/// The blend mode a `/BM` value puts in force: the name when it is a standard one, the first
+/// standard name of an array of them, and Normal when there is none (ISO 32000-2 §11.6.3).
+fn blend_mode(doc: &Document, value: &Object) -> &'static [u8] {
+    let standard = |o: &Object| BLEND_MODES.into_iter().find(|mode| doc.resolve(o).as_name() == Some(*mode));
+    let found = match value {
+        Object::Array(names) => names.iter().find_map(standard),
+        name => standard(name),
+    };
+    found.unwrap_or(b"Normal")
 }
 
 /// Every opaque filled rectangle drawn by a page's content (and its form XObjects), with paint

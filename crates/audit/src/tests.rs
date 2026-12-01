@@ -1342,3 +1342,21 @@ fn a_clipping_text_mode_without_glyphs_clips_nothing() {
         }
     }
 }
+
+/// `/BM` may be an array of names: the first standard one applies, and Normal when none is
+/// (ISO 32000-2 §11.6.3). `[/Normal]` is the default written out; every array used to count as
+/// a blend, which switched the audit off for an ordinary opaque cover.
+#[test]
+fn a_blend_mode_array_applies_its_first_standard_name() {
+    let whole = [[70.0, 695.0, 400.0, 715.0]];
+    for cover in [BOX, MARKER] {
+        for normal in
+            ["[/Normal]", "[/Compatible]", "[/Normal /Multiply]", "[/NoSuchMode /Normal /Screen]", "[/NoSuchMode]", "[]", "/NoSuchMode", "[7 0 R]"]
+        {
+            assert_eq!(covers_found(&format!("/GS1 gs {cover}"), [&format!("<< /BM {normal} >>"), "/Normal"]), whole, "{normal}");
+        }
+        for blended in ["[/Screen /Normal]", "[/NoSuchMode /Screen]", "[7 0 R /Normal]"] {
+            assert!(covers_found(&format!("/GS1 gs {cover}"), [&format!("<< /BM {blended} >>"), "/Screen"]).is_empty(), "{blended}");
+        }
+    }
+}
