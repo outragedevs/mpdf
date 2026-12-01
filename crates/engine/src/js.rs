@@ -2026,6 +2026,9 @@ pub struct PendingScript {
     states: std::sync::Arc<Vec<pdfcraft_js::FieldState>>,
     /// Whether the script may add or show pages from templates ([`page_edits`]).
     page_edits: PageEdits,
+    /// Whether the document has document-level scripts that, if this run had to run them
+    /// first, were let turn layers (`Job::unasked_layers`): the setting when the run started.
+    unasked_layers: bool,
     pub receiver: std::sync::mpsc::Receiver<pdfcraft_js::interaction::InteractiveEvent>,
 }
 #[cfg(not(target_arch = "wasm32"))]
@@ -2074,20 +2077,40 @@ impl Session {
             timer: None,
             unasked_layers: self.automatic_scripts,
         };
+        let unasked_layers = job.unasked_layers && !job.doc_scripts.is_empty();
         let receiver =
             doc.js_runtime.lock().map_err(|_| EditError::Invalid("script runtime unavailable".into()))?.start(job).map_err(EditError::Invalid)?;
-        Ok(PendingScript { id, link: false, generation: doc.generation, runtime: doc.js_runtime.clone(), states, page_edits, receiver })
+        Ok(PendingScript {
+            id,
+            link: false,
+            generation: doc.generation,
+            runtime: doc.js_runtime.clone(),
+            states,
+            page_edits,
+            unasked_layers,
+            receiver,
+        })
     }
     /// Start link `index` on page `page` as [`Session::run_link_javascript`] runs it, without
     /// blocking on its prompts; [`Session::finish_javascript`] commits nothing if it failed.
     pub fn start_link_javascript(&mut self, id: DocId, page: usize, index: usize) -> Result<PendingScript, EditError> {
         let (job, states) = self.link_job(id, page, index)?;
         let doc = self.get(id).ok_or(EditError::NoDocument)?;
+        let unasked_layers = job.unasked_layers && !job.doc_scripts.is_empty();
         let receiver =
             doc.js_runtime.lock().map_err(|_| EditError::Invalid("script runtime unavailable".into()))?.start(job).map_err(EditError::Invalid)?;
         // A link the reader clicked: its script has the document as its target, as the console's does.
         let page_edits = page_edits(Invocation::Asked, None, None, &[]);
-        Ok(PendingScript { id, link: true, generation: doc.generation, runtime: doc.js_runtime.clone(), states, page_edits, receiver })
+        Ok(PendingScript {
+            id,
+            link: true,
+            generation: doc.generation,
+            runtime: doc.js_runtime.clone(),
+            states,
+            page_edits,
+            unasked_layers,
+            receiver,
+        })
     }
     /// Discard only the captured runtime, preserving a newer realm created by an intervening edit.
     pub fn discard_javascript(&mut self, p: &PendingScript) {
@@ -2110,6 +2133,20 @@ impl Session {
 
     /// Apply a current worker result, or discard it and reset the realm when the document changed.
     pub fn finish_javascript(&mut self, p: PendingScript, mut out: Outcome) -> Result<Outcome, EditError> {
+        // Guard: the run started with the setting of that moment and may have waited on a
+        // dialog since. If the document-level scripts were let turn layers in it and the
+        // scripts documents run on their own were turned off meanwhile, the layers they turned
+        // are in `out.layers` with the asked-for script's own and can't be told from them (it
+        // read the layers as they left them, and the outcome does not say whether this run
+        // was the one that ran them). None is turned then, and the console says so; the
+        // messages and requests are settled by the setting as it is now, below.
+        if p.unasked_layers && !self.automatic_scripts && !out.execution_refused && !out.layers.is_empty() {
+            out.layers.clear();
+            out.console.push(
+                "The layers this script and the document's opening scripts turned were left as they are: automatic scripts were turned off while it ran"
+                    .into(),
+            );
+        }
         settle_initializer(&mut out, self.automatic_scripts);
         if p.link {
             drop_failed_link_effects(&mut out);

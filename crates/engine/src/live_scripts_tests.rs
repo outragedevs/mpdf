@@ -270,6 +270,35 @@ fn a_document_script_turns_no_layer_while_automatic_scripts_are_off() {
     assert!(!s.get(id).unwrap().info.layers[0].visible);
 }
 
+/// A script the reader asked for starts with the setting of that moment and may wait on a
+/// dialog. Automatic scripts turned off while it waits hold for the document-level scripts
+/// that ran inside it: the layer they turned was turned all the same when the run finished.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_document_script_turns_no_layer_once_automatic_scripts_went_off_while_it_ran() {
+    use crate::js::InteractiveEvent;
+    let wait = std::time::Duration::from_secs(5);
+    let finish = |turn_off: bool| {
+        let mut s = Session::new().with_automatic_scripts(true);
+        let id = s.open("layers.pdf", None, Arc::new(layer_turned_by_a_document_script()), None).unwrap();
+        // The layer back on and a new realm: the next script runs the document scripts first.
+        s.run_javascript(id, "this.getOCGs()[0].state = true", None).unwrap();
+        s.invalidate_javascript(id);
+        assert!(s.get(id).unwrap().info.layers[0].visible);
+        let pending = s.start_javascript(id, "var answer = app.response('wait');", None).unwrap();
+        let InteractiveEvent::Prompt(_, reply) = pending.receiver.recv_timeout(wait).unwrap() else { panic!("expected the prompt") };
+        if turn_off {
+            s.set_automatic_scripts(false);
+        }
+        reply.send(Some("done".into())).unwrap();
+        let InteractiveEvent::Complete(out) = pending.receiver.recv_timeout(wait).unwrap() else { panic!("expected completion") };
+        let out = s.finish_javascript(pending, out).unwrap();
+        (s.get(id).unwrap().info.layers[0].visible, out.console.iter().any(|c| c.contains("turned off while it ran")))
+    };
+    assert_eq!(finish(true), (true, true), "the layer stays, and the console says why");
+    assert_eq!(finish(false), (false, false), "left on, the opening script turns it as before");
+}
+
 /// A page action whose document edit is refused (here: past the reset limit) shows nothing it
 /// did either. The frame it showed stays hidden.
 #[test]

@@ -10231,6 +10231,49 @@ fn xfa_opening_scripts_run_with_automatic_scripts_off_and_reach_only_the_form() 
     assert!(s.take_js_output(id).is_empty());
 }
 
+/// A document is prepared on another thread with the settings of the moment it was queued.
+/// Automatic scripts turned off before it is added to the session hold for it: the message,
+/// beep and field highlight its opening scripts asked for went to the viewer all the same.
+/// The same holds for a document already open whose output nobody has taken yet (a background
+/// tab). The form is initialised either way.
+#[test]
+fn automatic_scripts_turned_off_before_a_document_is_shown_hold_for_it() {
+    let tpl = pdfcraft_xfa::fixtures::scripted_template().replace(
+        r#"if (qty.rawValue === null) qty.rawValue = 2;"#,
+        r#"xfa.host.messageBox("Welcome"); xfa.host.beep(); app.runtimeHighlight = true; if (qty.rawValue === null) qty.rawValue = 2;"#,
+    );
+    let bytes = Arc::new(pdfcraft_xfa::fixtures::shell(&tpl));
+    let value = |s: &Session, id, n: &str| s.get(id).unwrap().form.iter().find(|f| f.name == n).map(|f| f.value.clone()).unwrap_or_default();
+    let held = |s: &mut Session, id| {
+        assert_eq!(value(s, id, "total"), vec!["10".to_string()], "the form is initialised and calculated");
+        assert_eq!(s.take_js_highlight(id), None, "the highlight is not set");
+        let out = s.take_js_output(id);
+        assert!(out.alerts.is_empty() && out.requests.is_empty(), "nothing reaches the viewer: {out:?}");
+        assert!(out.console.iter().any(|c| c.contains("Welcome")), "the message is in the console: {out:?}");
+    };
+
+    // Queued with automatic scripts on, turned off while it was prepared.
+    let mut s = Session::new().with_clock(|| 1_700_000_000).with_automatic_scripts(true);
+    let prepared = s.open_context().prepare_open("form.pdf", None, bytes.clone(), None).expect("prepares");
+    s.set_automatic_scripts(false);
+    let id = s.commit_open(prepared);
+    held(&mut s, id);
+
+    // Open already, its output waiting for its tab to be looked at, and turned off then.
+    let mut s = Session::new().with_clock(|| 1_700_000_000).with_automatic_scripts(true);
+    let id = s.open("form.pdf", None, bytes.clone(), None).expect("opens");
+    s.set_automatic_scripts(false);
+    held(&mut s, id);
+
+    // Left on, it is shown as before.
+    let mut s = Session::new().with_clock(|| 1_700_000_000).with_automatic_scripts(true);
+    let prepared = s.open_context().prepare_open("form.pdf", None, bytes, None).expect("prepares");
+    let id = s.commit_open(prepared);
+    let out = s.take_js_output(id);
+    assert_eq!(out.alerts.iter().map(|a| a.text.as_str()).collect::<Vec<_>>(), ["Welcome"]);
+    assert!(out.requests.contains(&js::Request::Highlight(true)), "{out:?}");
+}
+
 /// Hostile scripts run on open are merged, capped, kept from printing, saving and opening links,
 /// and noted.
 #[test]

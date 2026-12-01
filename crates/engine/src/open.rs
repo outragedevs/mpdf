@@ -115,6 +115,14 @@ impl Session {
         let id = DocId(self.next_id);
         let mut document = prepared.document;
         document.id = id;
+        // Guard: the document was prepared with the settings of the moment it was queued
+        // (`open_context`), on another thread. If the scripts documents run on their own were
+        // turned off since, what its opening scripts asked of the viewer is held now, before
+        // anyone is shown it; the form stays initialised. Nothing waits here but those
+        // scripts' output, and holding it twice changes nothing.
+        if !self.automatic_scripts {
+            hold_opening_effects(&mut document.js_output);
+        }
         // Trust or the interface language may have changed while it was prepared on another
         // thread.
         if !Arc::ptr_eq(&document.trust, &self.trust) {

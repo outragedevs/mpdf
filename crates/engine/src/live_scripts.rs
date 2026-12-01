@@ -410,6 +410,24 @@ fn take_view_changes(states: &[pdfcraft_js::FieldState], o: &mut Outcome) -> (Ve
     (shown, icons)
 }
 
+/// Keep from the viewer what scripts showed and asked it for that nobody has taken yet, when
+/// the scripts documents run on their own are turned off: each message becomes a console
+/// line and the requests are dropped with one line saying so. Errors and console output stay.
+///
+/// What waits is from scripts that ran unasked: a viewer takes what a script the reader asked
+/// for said in the same step, and only a document nobody looks at keeps output waiting.
+fn hold_waiting_effects(out: &mut crate::js::JsOutput) {
+    let alerts = std::mem::take(&mut out.alerts);
+    let requests = std::mem::take(&mut out.requests);
+    out.say(alerts.into_iter().map(|a| format!("A message of the document's scripts, not shown now that automatic scripts are off: {}", a.text)));
+    if !requests.is_empty() {
+        out.say([format!(
+            "The document's scripts asked the viewer for {} thing(s) that were not done yet; ignored now that automatic scripts are off",
+            requests.len()
+        )]);
+    }
+}
+
 impl Document {
     /// Whether this document has scripts that run on their own (as it opens, before it is
     /// saved or printed, as its pages are turned, on timers, as the pointer passes over a
@@ -435,10 +453,18 @@ impl Session {
     /// Turned on, the page each open document is at counts as not read yet, so its open
     /// actions run at the next look; what a document runs as it opens runs when it is opened
     /// next.
+    ///
+    /// Turned off, it holds for everything not shown yet: the actions still queued are dropped,
+    /// and what scripts showed or asked the viewer for that still waits to be taken (a
+    /// document in a background tab keeps what it ran as it opened until its tab is looked
+    /// at) goes to the console instead ([`hold_waiting_effects`]).
     pub fn set_automatic_scripts(&mut self, on: bool) {
         self.automatic_scripts = on;
         for doc in &mut self.docs {
             doc.live.queue.clear();
+            if !on {
+                hold_waiting_effects(&mut doc.js_output);
+            }
             if on {
                 doc.live.page = None;
                 doc.live.page_object = None;
