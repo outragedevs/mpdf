@@ -50,12 +50,14 @@ impl PdfCraftApp {
         // Esc closes one thing at a time: a Combine file shown large, an open menu, or the camera,
         // a selection or the find bar on the page go first, and full screen stays (#5302). With
         // the Esc leaves full screen preference off, only ⌘L / Ctrl+L leaves it.
-        let page_takes_escape =
-            egui::Popup::is_any_open(ctx) || self.active.and_then(|i| self.views.get(i)).is_some_and(|v| v.escape_closes_something());
+        // Guard: this runs before the pages do, and takes the key from them. Whatever their own
+        // Escape handling would end has to be asked here first (`pages_take_escape`), or the one
+        // Esc leaves full screen and leaves that work standing: comments copied onto the pointer
+        // stayed there while full screen left.
         if self.full_screen
             && self.full_screen_escape_exits
             && self.combine_tab.preview.is_none()
-            && !page_takes_escape
+            && !self.pages_take_escape(ctx)
             // Taken: the Esc that leaves full screen closes nothing on the page as well.
             && self.page_keys.take(ctx, Key::Escape)
         {
@@ -90,6 +92,59 @@ impl PdfCraftApp {
 }
 
 impl PdfCraftApp {
+    /// Whether an Escape pressed now has something on the pages to close, cancel or deselect:
+    /// the one check the Esc that leaves full screen makes, so that Esc ends one thing at a time
+    /// and full screen leaves only on an Esc that finds nothing else (#5302).
+    ///
+    /// It names what the pages' Escape handling acts on, each with the condition its handler
+    /// has. A page gesture or mode that Escape ends belongs here, with a row in
+    /// `escape_tests::CASES`:
+    ///
+    /// - an open menu or popup, which closes;
+    /// - the view's own ([`DocView::escape_closes_something`]) and the page tools' that need no
+    ///   tool to be asked ([`DocView::escape_ends_page_work`]);
+    /// - a press held on the pages, which Escape cancels with whatever it was dragging, drawing,
+    ///   moving or selecting (`canvas::cancel_on_escape`);
+    /// - the fields selected in Prepare a form and its area selection (`prepare::keys`), the
+    ///   selected added text or image (`content_ui::keys`), a measurement begun
+    ///   (`measure_ui::page_input`);
+    /// - a comment or Fill & Sign tool, which Escape drops for Select (`comments::keys`).
+    ///
+    /// The page grid (Organize) has its own keys and none of the above: there Escape drops the
+    /// selected pages.
+    pub(crate) fn pages_take_escape(&self, ctx: &egui::Context) -> bool {
+        if egui::Popup::is_any_open(ctx) {
+            return true;
+        }
+        let Some(view) = self.active.and_then(|i| self.views.get(i)) else { return false };
+        if view.escape_closes_something() {
+            return true;
+        }
+        let doc = self.session.get(view.id);
+        if view.organize {
+            return !view.selected.is_empty() && doc.is_some_and(|d| d.allows_assembly());
+        }
+        let held = !view.press_cancelled
+            && ctx.input(|i| i.pointer.primary_down() && i.pointer.press_origin().is_some_and(|origin| view.viewport_rect().contains(origin)));
+        let editing_content =
+            (self.left_open && self.left == LeftPanel::Tool("edit")) || matches!(self.quick_tool, QuickTool::AddText | QuickTool::EditText);
+        // As `content_ui::keys` reads it: not while its text is being typed (asked above) or a
+        // picture of the page is selected with it, which keeps the keys.
+        let content = editing_content
+            && view.content.selected.is_some()
+            && view.content.draft.is_none()
+            && !(self.quick_tool == QuickTool::EditText && view.image_selection.is_some())
+            && !matches!(view.pending_edit.as_ref(), Some(pdfcraft_engine::Edit::EditPageImage { .. }));
+        let measuring =
+            matches!(self.quick_tool, QuickTool::Measure(_)) && !view.measure.points.is_empty() && doc.is_some_and(|d| d.allows_annotation());
+        view.escape_ends_page_work()
+            || held
+            || self.is_preparing() && view.prepare.escape_ends_something()
+            || content
+            || measuring
+            || matches!(self.quick_tool, QuickTool::Comment(_) | QuickTool::Fill(_))
+    }
+
     /// ⌘A selects all of the document or the page grid, unless a text field or overlay owns the
     /// keyboard.
     fn select_all_keys(&mut self, i: usize, ctx: &egui::Context) {
@@ -152,3 +207,7 @@ impl PdfCraftApp {
         }
     }
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod escape_tests;

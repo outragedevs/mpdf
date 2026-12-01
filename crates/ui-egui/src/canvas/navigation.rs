@@ -222,6 +222,38 @@ impl DocView {
             || self.find.as_ref().is_some_and(|f| !f.in_panel)
     }
 
+    /// Whether Esc has work on the page to end, besides what [`Self::escape_closes_something`]
+    /// names: what the page tools' own Escape handling cancels, closes or deselects whichever
+    /// tool is in use. What depends on the tool is asked by the app
+    /// ([`PdfCraftApp::pages_take_escape`](crate::PdfCraftApp)), which is the one check full
+    /// screen's Esc makes.
+    ///
+    /// Each line names a state its handler acts on whenever it is set, and no more: a state
+    /// named here that no Escape ended would keep full screen from being left by Esc at all.
+    ///
+    /// - Comments on the pointer or being drawn, and the selected comment (`comments::keys`).
+    /// - A text being typed on a page that is on screen: Fill & Sign's text, added text
+    ///   (`content_ui::editor`), a line of the page's own text. One on a page scrolled away keeps
+    ///   its draft and is not asked. Not yet a note or text box being written (`composer`): its
+    ///   row in the test did not close on Escape, so it is left out until that is understood.
+    /// - The selected link (`link_ui::keys`; another tool than Link drops it by itself), the
+    ///   objects Edit text has selected (`ObjectView::prepare`, which drops them for another
+    ///   tool), a picture's crop mode (`picture_keys`), and a picture picked to copy
+    ///   (`image_pick_keys`).
+    pub(crate) fn escape_ends_page_work(&self) -> bool {
+        let shown = |page: usize| self.page_xform(page).is_some();
+        self.comments.gesture.is_some()
+            || self.comments.selected.is_some()
+            || self.fill_text.as_ref().is_some_and(|t| shown(t.page))
+            || self.content.draft.as_ref().is_some_and(|d| shown(d.page))
+            || self.line_editor.as_ref().is_some_and(|e| shown(e.page))
+            || self.links.selected.is_some()
+            || self.objects.selection().is_some()
+            || self.image_selection.as_ref().is_some_and(|s| s.crop.is_some() && self.page_screen_rect(s.page).is_some())
+            || self.picked_image.is_some()
+            || self.pending_pick.is_some()
+    }
+
     /// Next page (`true`) or previous page. In two-page view this moves a whole spread: the other
     /// page of the spread is already on screen, so stepping to it wouldn't move the view (#70).
     pub fn step_page(&mut self, forward: bool) {

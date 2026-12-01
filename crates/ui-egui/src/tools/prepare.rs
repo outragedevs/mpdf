@@ -817,6 +817,14 @@ fn cancel_marquee(prep: &mut PrepareView) {
     }
 }
 
+impl PrepareView {
+    /// Whether [`keys`] has something for Escape: an area selection being dragged, or selected
+    /// fields.
+    pub(crate) fn escape_ends_something(&self) -> bool {
+        self.marquee_before.is_some() || self.selected.is_some()
+    }
+}
+
 /// Delete removes the selected fields and Escape deselects them, while no text field has focus and
 /// nothing is over the pages.
 pub(crate) fn keys(ctx: &egui::Context, keys: PageKeys, view: &mut DocView) {
