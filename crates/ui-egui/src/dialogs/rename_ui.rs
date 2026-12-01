@@ -109,6 +109,15 @@ impl PdfCraftApp {
         // What the save asks (a redacted copy's name, where to write) is the document's, whichever
         // tab that is.
         let Some(index) = self.asking_tab(draft.id) else { return };
+        // Guard: what is known to refuse the rename is asked before anything is saved (the file
+        // is open in another tab, another tab saves under the name, the name is taken or can't
+        // be one). Without it Save and Rename wrote the changes and then said the rename could
+        // not be made: a save nobody asked for on its own. The rename asks again before the move.
+        match self.session.rename_check(draft.id, &name) {
+            Ok(Some(_)) => {}
+            Ok(None) => return,
+            Err(e) => return self.rename_refused(draft.id, &e),
+        }
         // Any tab of the document may hold typing that is not in it yet (split view); the save
         // commits what every one of them holds.
         if self.document_has_unsaved_work(draft.id) {
@@ -157,23 +166,23 @@ impl PdfCraftApp {
                 self.notify_fmt("Renamed to {name}", &[("name", &name)]);
             }
             Ok(_) => {}
-            // Said in the interface's words and language: the engine's text names a document
-            // number, which no one sees here.
-            Err(pdfcraft_engine::RenameError::OpenElsewhere(_)) => {
-                let name = self.session.get(id).map(|d| d.name.clone()).unwrap_or_default();
+            Err(e) => self.rename_refused(id, &e),
+        }
+    }
+
+    /// Says why the rename of document `id`'s file was refused, in the interface's words and
+    /// language: the engine's text names a document number, which no one sees here.
+    fn rename_refused(&mut self, id: DocId, why: &pdfcraft_engine::RenameError) {
+        let name = self.session.get(id).map(|d| d.name.clone()).unwrap_or_default();
+        match why {
+            pdfcraft_engine::RenameError::OpenElsewhere(_) => {
                 self.notify_fmt("Couldn't rename {name}: the same file is open in another tab. Close that tab, then rename.", &[("name", &name)]);
             }
-            Err(pdfcraft_engine::RenameError::TargetOpen(_)) => {
-                let name = self.session.get(id).map(|d| d.name.clone()).unwrap_or_default();
-                self.notify_fmt(
-                    "Couldn't rename {name}: a document open in another tab saves under that name. Close that tab or save it under another name, then rename.",
-                    &[("name", &name)],
-                );
-            }
-            Err(e) => {
-                let name = self.session.get(id).map(|d| d.name.clone()).unwrap_or_default();
-                self.notify_fmt("Couldn't rename {name}: {e}", &[("name", &name), ("e", &e.to_string())]);
-            }
+            pdfcraft_engine::RenameError::TargetOpen(_) => self.notify_fmt(
+                "Couldn't rename {name}: a document open in another tab saves under that name. Close that tab or save it under another name, then rename.",
+                &[("name", &name)],
+            ),
+            e => self.notify_fmt("Couldn't rename {name}: {e}", &[("name", &name), ("e", &e.to_string())]),
         }
     }
 }
@@ -454,6 +463,68 @@ mod tests {
         let english = "Couldn't rename {name}: a document open in another tab saves under that name. Close that tab or save it under another name, then rename.";
         assert_eq!(said, english.replace("{name}", "first.pdf"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Save and Rename on a document with unsaved changes, for a rename that is known to be
+    /// refused: nothing is saved, and the reason is the one a plain Rename gives. The changes
+    /// were written first and the refusal came after, so the file on disk had changed although
+    /// nothing was renamed.
+    #[test]
+    fn a_rename_that_is_refused_saves_nothing() {
+        const OWNED: &str = "Couldn't rename first.pdf: a document open in another tab saves under that name. Close that tab or save it under another name, then rename.";
+        const TWICE: &str = "Couldn't rename first.pdf: the same file is open in another tab. Close that tab, then rename.";
+        // (what else is open or on disk, the name typed, what is said)
+        let cases: [(&str, &str, &str); 4] = [
+            ("gone", "gone", OWNED),
+            ("taken", "taken", "Couldn't rename first.pdf: a file named taken.pdf already exists in that folder"),
+            ("", "a:b", "Couldn't rename first.pdf: a file name can't contain :"),
+            #[cfg(unix)]
+            ("link", "second", TWICE),
+            #[cfg(not(unix))]
+            ("", "con", "Couldn't rename first.pdf: con is a name Windows reserves for a device"),
+        ];
+        let _ = TWICE;
+        for (n, (with, typed, says)) in cases.into_iter().enumerate() {
+            let dir = std::env::temp_dir().join(format!("pdfcraft-rename-ui-refused-{n}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let mut h = harness(&dir);
+            let id = h.state().views[0].id;
+            let other = |name: &str| dir.join(name).to_string_lossy().into_owned();
+            match with {
+                "gone" => {
+                    h.state_mut().open_bytes("gone.pdf", Some(other("gone.pdf")), include_bytes!("../../tests/data/form.pdf").to_vec()).unwrap()
+                }
+                "taken" => std::fs::write(dir.join("taken.pdf"), b"another file").unwrap(),
+                #[cfg(unix)]
+                "link" => {
+                    std::os::unix::fs::symlink(dir.join("first.pdf"), dir.join("link.pdf")).unwrap();
+                    h.state_mut().open_bytes("link.pdf", Some(other("link.pdf")), include_bytes!("../../tests/data/form.pdf").to_vec()).unwrap();
+                }
+                _ => {}
+            }
+            h.run_steps(3);
+            let app = h.state_mut();
+            app.active = app.views.iter().position(|v| v.id == id);
+            app.apply_edit(pdfcraft_engine::Edit::SetInfo { key: "Title".into(), value: "Not saved".into() });
+            h.run_steps(3);
+            assert!(h.state().session.get(id).unwrap().dirty, "{typed}: there are unsaved changes");
+            let app = h.state_mut();
+            app.toast = None;
+            app.start_rename(id);
+            app.rename_draft.as_mut().unwrap().name = typed.into();
+            app.rename_with_draft();
+            h.run_steps(6);
+            let doc = h.state().session.get(id).unwrap();
+            assert!(doc.dirty, "{typed}: the changes are still unsaved");
+            assert_eq!(doc.name, "first.pdf", "{typed}");
+            let on_disk = std::fs::read(dir.join("first.pdf")).unwrap();
+            assert_eq!(on_disk, include_bytes!("../../tests/data/form.pdf"), "{typed}: the file is as it was opened");
+            let said = h.state().toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+            assert_eq!(said, says, "{typed}");
+            assert!(h.state().dialog.is_none() && h.state().rename_draft.is_none(), "{typed}: no question is left open");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     /// Save and Rename with the document in two panes, after Apply redactions in the second: the

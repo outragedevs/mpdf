@@ -648,6 +648,14 @@ impl Session {
             .map(|d| d.id)
     }
 
+    /// Another open document than `id` that saves to `path`, a place this document is about to
+    /// be written to under a name of its own choosing (Save As). The file need not exist, as in
+    /// [`RenameError::TargetOpen`]; where the folder can't say whether it tells letter case
+    /// apart (nothing is at `path` yet), names that differ in case alone count as one.
+    pub fn other_document_saving_at(&self, id: DocId, path: &Path) -> Option<DocId> {
+        self.other_document_saving_to(id, path, path)
+    }
+
     /// Rename the file of document `id` to `typed` (see [`rename_target`]), in its own folder. The
     /// document must have a file and no unsaved changes, no other open document may have the
     /// same file ([`RenameError::OpenElsewhere`]) and none may save to the new name
@@ -682,17 +690,22 @@ impl Session {
         self.rename_with(id, typed, root, true)
     }
 
-    fn rename_with(&mut self, id: DocId, typed: &str, root: Option<&Path>, strict: bool) -> Result<String, RenameError> {
-        #[cfg(not(target_os = "linux"))]
-        let _ = root;
+    /// What is known to stand in the way of renaming document `id`'s file to `typed` before
+    /// anything is written: the document has no file, the name can't be one or is taken
+    /// ([`rename_target`]), the same file is open as another document
+    /// ([`RenameError::OpenElsewhere`]), or another open document saves to the new name
+    /// ([`RenameError::TargetOpen`]). `Ok(None)` when the name is the one the file has, else the
+    /// path the file would move to.
+    ///
+    /// Unsaved changes are not looked at: this is what a caller asks before it saves them for the
+    /// rename (the app's Save and Rename), so that a rename that is going to be refused saves
+    /// nothing. [`rename_file`](Self::rename_file) asks the same again before the move. What only
+    /// the move can tell (the folder can't be written, the file is in use, a file appeared under
+    /// the name meanwhile) is not known here.
+    pub fn rename_check(&self, id: DocId, typed: &str) -> Result<Option<PathBuf>, RenameError> {
         let doc = self.get(id).ok_or_else(|| RenameError::Failed("the document is no longer open".into()))?;
         let current = PathBuf::from(doc.path.clone().ok_or(RenameError::NoFile)?);
-        if doc.dirty {
-            return Err(RenameError::Unsaved);
-        }
-        let Some(target) = rename_target(&current, typed)? else {
-            return Ok(current.to_string_lossy().into_owned());
-        };
+        let Some(target) = rename_target(&current, typed)? else { return Ok(None) };
         // Guard: a second document opened from the same file keeps the old path, and its next
         // save in place would write the old name again, next to the renamed file, each with one
         // document's edits. Its path is not moved along instead: what it holds is its own copy
@@ -707,6 +720,20 @@ impl Session {
         if let Some(other) = self.other_document_saving_to(id, &target, &current) {
             return Err(RenameError::TargetOpen(other));
         }
+        Ok(Some(target))
+    }
+
+    fn rename_with(&mut self, id: DocId, typed: &str, root: Option<&Path>, strict: bool) -> Result<String, RenameError> {
+        #[cfg(not(target_os = "linux"))]
+        let _ = root;
+        let doc = self.get(id).ok_or_else(|| RenameError::Failed("the document is no longer open".into()))?;
+        let current = PathBuf::from(doc.path.clone().ok_or(RenameError::NoFile)?);
+        if doc.dirty {
+            return Err(RenameError::Unsaved);
+        }
+        let Some(target) = self.rename_check(id, typed)? else {
+            return Ok(current.to_string_lossy().into_owned());
+        };
         // Whether the file itself is marked read-only is not checked: renaming needs write access
         // to the folder, not to the file, and the system says so when it refuses.
         // `rename_target` checked that the name is free, but a file may appear under it before the
@@ -754,6 +781,54 @@ mod tests {
     fn name(typed: &str) -> Result<String, RenameError> {
         // This helper checks the file-name component; a parent would also spend Windows' path budget.
         new_file_name(Path::new("report.pdf"), typed)
+    }
+
+    /// What refuses a rename is known while the document still has unsaved changes, and asking
+    /// writes and moves nothing: the question a caller puts before it saves for the rename. The
+    /// only way to learn it was the rename itself, which says no more than "unsaved" until the
+    /// changes are written.
+    #[test]
+    fn what_refuses_a_rename_is_known_before_the_changes_are_saved() {
+        let dir = std::env::temp_dir().join(format!("pdfcraft-rename-check-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (file, gone) = (dir.join("first.pdf"), dir.join("gone.pdf"));
+        let mut session = Session::new();
+        let bytes = session.create_blank(200.0, 300.0, 1).unwrap();
+        std::fs::write(&file, bytes.as_ref()).unwrap();
+        std::fs::write(dir.join("taken.pdf"), b"another file").unwrap();
+        let open = |session: &mut Session, path: &Path| {
+            let path = path.to_string_lossy().into_owned();
+            session.open(path.clone(), Some(path), bytes.clone(), None).unwrap()
+        };
+        let id = open(&mut session, &file);
+        let other = open(&mut session, &gone);
+        session.apply(id, crate::Edit::SetInfo { key: "Title".into(), value: "Unsaved".into() }).unwrap();
+        assert!(session.get(id).unwrap().dirty);
+        assert_eq!(session.rename_file(id, "gone"), Err(RenameError::Unsaved), "the rename itself says only this");
+        assert_eq!(session.rename_check(id, "gone"), Err(RenameError::TargetOpen(other)));
+        assert_eq!(session.rename_check(id, "taken"), Err(RenameError::Exists("taken.pdf".into())));
+        assert_eq!(session.rename_check(id, ""), Err(RenameError::Empty));
+        assert!(matches!(session.rename_check(id, "a:b"), Err(RenameError::Invalid(_))));
+        assert_eq!(session.rename_check(id, "first"), Ok(None), "the name it has");
+        assert_eq!(session.rename_check(id, "second"), Ok(Some(dir.join("second.pdf"))));
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&file, dir.join("link.pdf")).unwrap();
+            let twice = open(&mut session, &dir.join("link.pdf"));
+            assert_eq!(session.rename_check(id, "second"), Err(RenameError::OpenElsewhere(twice)));
+            session.close(twice);
+        }
+        let blank = session.create_blank(200.0, 300.0, 1).unwrap();
+        let unfiled = session.open("new.pdf", None, blank, None).unwrap();
+        assert_eq!(session.rename_check(unfiled, "second"), Err(RenameError::NoFile));
+        session.close(unfiled);
+        assert!(matches!(session.rename_check(unfiled, "second"), Err(RenameError::Failed(_))), "a document that is closed");
+        // Nothing was written or moved, and the document is as it was.
+        assert!(session.get(id).unwrap().dirty);
+        assert_eq!(std::fs::read(&file).unwrap(), bytes.as_ref().clone());
+        assert!(!gone.exists() && !dir.join("second.pdf").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A name ending in a dot or a space has no extension to add back: added, `notes.` made

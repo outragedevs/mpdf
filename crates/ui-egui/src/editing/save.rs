@@ -191,6 +191,19 @@ impl PdfCraftApp {
     #[cfg(not(target_arch = "wasm32"))]
     fn save_doc_to_then(&mut self, id: pdfcraft_engine::DocId, dest: &str, target: SaveTarget, after: Box<dyn FnOnce(&mut Self) + Send>) -> bool {
         let own = self.session.get(id).and_then(|d| d.path.as_deref()).is_some_and(|p| crate::same_file(p, dest));
+        // Guard: a place another tab's document saves to is not written from this one. That tab
+        // holds its own version and saves it there in place: the two would replace each other's
+        // file, and whatever was to follow this save (a rename, closing the tab) would go on from
+        // a file that is the other tab's too. Nothing is written; the step that was to follow
+        // is dropped, as after a save that failed.
+        if !own && self.session.other_document_saving_at(id, std::path::Path::new(dest)).is_some() {
+            let name = self.session.get(id).map(|d| d.name.clone()).unwrap_or_default();
+            self.notify_fmt(
+                "Couldn't save {name} as {file}: a document open in another tab saves under that name. Close that tab or choose another name.",
+                &[("name", &name), ("file", &short_name(dest))],
+            );
+            return false;
+        }
         if own && self.watch.disk_differs(id, dest, self.session.get(id).map(|d| d.saved_bytes())) {
             self.pending_overwrite = Some(PendingOverwrite { id, dest: dest.to_string(), target, after });
             self.dialog = Some(crate::Dialog::OverwriteChanged);

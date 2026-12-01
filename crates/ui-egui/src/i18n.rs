@@ -658,6 +658,10 @@ const LOCAL_DE: &[(&str, &str)] = &[
         "Couldn't rename {name}: a document open in another tab saves under that name. Close that tab or save it under another name, then rename.",
         "{name} konnte nicht umbenannt werden: Ein Dokument in einem anderen Tab wird unter diesem Namen gespeichert. Schließen Sie diesen Tab oder speichern Sie das Dokument unter einem anderen Namen und benennen Sie die Datei dann um.",
     ),
+    (
+        "Couldn't save {name} as {file}: a document open in another tab saves under that name. Close that tab or choose another name.",
+        "{name} konnte nicht als {file} gespeichert werden: Ein Dokument in einem anderen Tab wird unter diesem Namen gespeichert. Schließen Sie diesen Tab oder wählen Sie einen anderen Namen.",
+    ),
 ];
 
 /// This fork's own translation of `s`, for a string the catalogs returned untranslated.

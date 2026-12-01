@@ -437,6 +437,54 @@ fn save_asks_where_to_keep_an_email_attachment_and_leaves_the_temporary_copy_alo
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Save As onto the file another tab's document saves to is refused, and nothing is written:
+/// whether that file is on disk or was deleted outside, and whatever was to follow the save
+/// (here: closing the tab) does not happen. The file was written over, after which two tabs
+/// saved in place to one file, each replacing the other's version.
+#[test]
+fn save_as_does_not_write_the_file_another_tab_saves_to() {
+    for on_disk in [true, false] {
+        let dir = staging_dir(if on_disk { "save-as-open" } else { "save-as-owned" });
+        let (first, second) = (dir.join("first.pdf"), dir.join("second.pdf"));
+        let original = one_page_pdf();
+        std::fs::write(&first, &original).unwrap();
+        if on_disk {
+            std::fs::write(&second, &original).unwrap();
+        }
+        let mut app = crate::PdfCraftApp::new();
+        app.set_option("language", "en").unwrap();
+        app.open_bytes("first.pdf", Some(first.to_string_lossy().into_owned()), original.clone()).unwrap();
+        app.open_bytes("second.pdf", Some(second.to_string_lossy().into_owned()), original.clone()).unwrap();
+        let id = app.views[0].id;
+        app.active = Some(0);
+        assert!(app.apply_edit(pdfcraft_engine::Edit::RotatePages { pages: vec![0], degrees: 90 }));
+        app.pick_override = Some(vec![second.to_string_lossy().into_owned()]);
+        let followed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let after = followed.clone();
+        assert!(!app.save_then(0, SaveTarget::As, move |_| after.store(true, std::sync::atomic::Ordering::SeqCst)));
+        app.process_picked();
+        assert!(!followed.load(std::sync::atomic::Ordering::SeqCst), "what was to follow the save did not run");
+        if on_disk {
+            assert_eq!(std::fs::read(&second).unwrap(), original, "the other tab's file is as it was");
+        } else {
+            assert!(!second.exists(), "nothing was written under the other tab's name");
+        }
+        let doc = app.session.get(id).unwrap();
+        assert!(doc.dirty && doc.path.as_deref() == Some(first.to_string_lossy().as_ref()), "the document is where it was, unsaved");
+        let said = app.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+        assert_eq!(
+            said,
+            "Couldn't save first.pdf as second.pdf: a document open in another tab saves under that name. Close that tab or choose another name."
+        );
+        // Its own file, and a name no tab has, are saved as before.
+        app.pick_override = Some(vec![dir.join("third.pdf").to_string_lossy().into_owned()]);
+        assert!(!app.save_active(SaveTarget::As));
+        app.process_picked();
+        assert!(dir.join("third.pdf").exists() && !app.session.get(id).unwrap().dirty);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 /// #6440: recolouring gray or CMYK text in its open box drops the ink at once. Finishing the box
 /// then adds no empty Undo step (the draft equals the item the page reads back), picking the
 /// ink's own look again in the same box paints RGB rather than bringing the ink back, and new
