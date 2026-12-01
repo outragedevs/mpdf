@@ -567,21 +567,40 @@ const MAX_DECODED_BYTES: usize = 2 << 30;
 /// whole address space on 32-bit targets (wasm32), where 4 GiB doesn't fit in `usize`.
 const MAX_DECODED_TOTAL: usize = MAX_DECODED_BYTES.saturating_mul(2);
 
-/// Returns whether the TIFF directory at `ifd_offset` is a 1-bit bilevel grayscale image.
-fn tiff_page_is_bilevel(bytes: &[u8], ifd_offset: u64) -> bool {
+/// The tags of the TIFF directory at `ifd_offset`, for what the codec's page does not carry (the
+/// bit depth as stored, a resolution given on one axis only). `None` when it cannot be read.
+fn tiff_page_tags(bytes: &[u8], ifd_offset: u64) -> Option<craft_tiff::Ifd> {
     let order = match bytes.get(0..2) {
         Some(b"II") => craft_tiff::ByteOrder::Little,
         Some(b"MM") => craft_tiff::ByteOrder::Big,
-        _ => return false,
+        _ => return None,
     };
     let bigtiff = order.read_u16(bytes, 2) == Some(43);
-    let Ok((ifd, _)) = craft_tiff::parse_ifd_at(bytes, ifd_offset, order, 0, bigtiff, &craft_tiff::ParseOptions::default()) else {
-        return false;
+    craft_tiff::parse_ifd_at(bytes, ifd_offset, order, 0, bigtiff, &craft_tiff::ParseOptions::default()).ok().map(|(ifd, _)| ifd)
+}
+
+/// Returns whether the TIFF directory with these tags is a 1-bit bilevel grayscale image.
+fn tiff_page_is_bilevel(tags: Option<&craft_tiff::Ifd>) -> bool {
+    tags.and_then(|ifd| ifd.u64s(craft_tiff::tags::BITS_PER_SAMPLE)).is_some_and(|bits| bits.len() == 1 && bits[0] == 1)
+}
+
+/// The resolution a TIFF page is sized by, in pixels per inch, each axis on its own: the
+/// XResolution and YResolution tags, read as centimetres when ResolutionUnit says so (3) and as
+/// inches otherwise (2, the default when the tag is absent, and 1, "no absolute unit", whose
+/// numbers still give the page its proportions). An axis whose tag is missing, zero, not a
+/// number or below 1 is 72, and the other axis keeps its own value: a scan tagged on one axis
+/// only keeps that side's physical size.
+///
+/// The codec gives a resolution only when both tags are usable and the unit is inches or
+/// centimetres ([`craft_image_codecs::Metadata::dpi`]), so it is not asked here.
+fn tiff_page_resolution(tags: Option<&craft_tiff::Ifd>) -> (f64, f64) {
+    let Some(ifd) = tags else { return (72.0, 72.0) };
+    let centimetres = ifd.u64(craft_tiff::tags::RESOLUTION_UNIT) == Some(3);
+    let axis = |tag: u16| {
+        let v = ifd.f64(tag).map_or(72.0, |v| if centimetres { v * 2.54 } else { v });
+        if v.is_finite() && v >= 1.0 { v } else { 72.0 }
     };
-    let Some(bits) = ifd.u64s(craft_tiff::tags::BITS_PER_SAMPLE) else {
-        return false;
-    };
-    bits.len() == 1 && bits[0] == 1
+    (axis(craft_tiff::tags::X_RESOLUTION), axis(craft_tiff::tags::Y_RESOLUTION))
 }
 
 /// The directories of a TIFF that are pages of the document, each with its index in
@@ -703,7 +722,8 @@ fn tiff_pages_within(name: &str, bytes: &[u8], wanted: usize, budget: usize) -> 
             )));
         }
         let (w, h) = (img.width(), img.height());
-        let dpi = img.meta.dpi.map(|(x, y)| (f64::from(x), f64::from(y))).filter(|&(x, y)| x > 0.0 && y > 0.0).unwrap_or((72.0, 72.0));
+        let tags = tiff_page_tags(bytes, p.ifd_offset);
+        let dpi = tiff_page_resolution(tags.as_ref());
         let data_buf = eight_bit_samples(&img).map_err(|e| {
             bad(match e {
                 SampleError::Memory => "not enough memory for this image",
@@ -713,7 +733,7 @@ fn tiff_pages_within(name: &str, bytes: &[u8], wanted: usize, budget: usize) -> 
         })?;
         let data = data_buf.as_ref();
         let page = match img.layout() {
-            L::Gray if tiff_page_is_bilevel(bytes, p.ifd_offset) => {
+            L::Gray if tiff_page_is_bilevel(tags.as_ref()) => {
                 // Bilevel scans stay 1 bit per pixel (0 = black).
                 let row_bytes = (w as usize).div_ceil(8);
                 let mut packed = vec![0u8; row_bytes.saturating_mul(h as usize)];

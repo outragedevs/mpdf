@@ -1778,6 +1778,54 @@ fn gray_tiff_ifd() -> craft_tiff::IfdBuilder {
     ifd
 }
 
+/// A TIFF page is sized by each axis's own resolution tag. A scan tagged on one axis only keeps
+/// that side's physical size and takes 72 dpi for the other; when the codec's resolution pair,
+/// which needs both tags, sized the page, the tagged side fell back to 72 dpi too, and a 300 px
+/// side scanned at 300 dpi came out 300 pt long instead of 72.
+#[test]
+fn a_tiff_resolution_counts_for_each_axis_on_its_own() {
+    use craft_tiff::{Value, tags};
+    let rational = |n: u32, d: u32| Value::Rational(vec![(n, d)]);
+    let dpi_of = |unit: Option<u16>, x: Option<Value>, y: Option<Value>| {
+        let mut ifd = gray_tiff_ifd();
+        if let Some(unit) = unit {
+            ifd.set(tags::RESOLUTION_UNIT, Value::Short(vec![unit]));
+        }
+        if let Some(x) = x {
+            ifd.set(tags::X_RESOLUTION, x);
+        }
+        if let Some(y) = y {
+            ifd.set(tags::Y_RESOLUTION, y);
+        }
+        let tif = craft_tiff::TiffWriter::new(craft_tiff::ByteOrder::Little, false).write(&[ifd]).unwrap();
+        (tiff_pages("scan.tif", &tif, 1).unwrap().remove(0).dpi, tif)
+    };
+    let near = |got: (f64, f64), want: (f64, f64), what: &str| {
+        assert!((got.0 - want.0).abs() < 1e-6 && (got.1 - want.1).abs() < 1e-6, "{what}: {got:?}, expected {want:?}");
+    };
+    // One tag only, with the unit given or left to its default (inches).
+    for unit in [None, Some(2)] {
+        near(dpi_of(unit, Some(rational(300, 1)), None).0, (300.0, 72.0), "only XResolution");
+        near(dpi_of(unit, None, Some(rational(300, 1))).0, (72.0, 300.0), "only YResolution");
+    }
+    // The page itself: 64 px at 300 dpi are 15.36 pt, the untagged side 64 pt.
+    let (_, tif) = dpi_of(None, Some(rational(300, 1)), None);
+    let doc = reopen(&from_images(&[("scan.tif".into(), tif)]).unwrap());
+    let size = media(&pages(&doc)[0]);
+    assert!((size[2] - 15.36).abs() < 1e-3 && (size[3] - 64.0).abs() < 1e-3, "{size:?}");
+    // Both tags, in each unit: per centimetre is converted, "no absolute unit" counts as given.
+    near(dpi_of(Some(2), Some(rational(300, 1)), Some(rational(150, 1))).0, (300.0, 150.0), "inches");
+    near(dpi_of(Some(3), Some(rational(100, 1)), Some(rational(50, 1))).0, (254.0, 127.0), "centimetres");
+    near(dpi_of(Some(3), Some(rational(100, 1)), None).0, (254.0, 72.0), "centimetres, one tag");
+    near(dpi_of(Some(1), Some(rational(200, 1)), Some(rational(100, 1))).0, (200.0, 100.0), "no absolute unit");
+    // A value that is no resolution leaves its own axis at 72 and the other as tagged.
+    near(dpi_of(Some(2), Some(rational(0, 1)), Some(rational(300, 1))).0, (72.0, 300.0), "zero");
+    near(dpi_of(Some(2), Some(rational(300, 0)), Some(rational(300, 1))).0, (72.0, 300.0), "a zero denominator");
+    near(dpi_of(Some(2), Some(rational(1, 2)), Some(rational(300, 1))).0, (72.0, 300.0), "below 1");
+    near(dpi_of(Some(2), Some(Value::Short(vec![300])), Some(Value::Double(vec![f64::NAN]))).0, (300.0, 72.0), "not a number");
+    near(dpi_of(None, None, None).0, (72.0, 72.0), "no tags");
+}
+
 /// A transparency mask is another image's mask, not a page: whether it hangs off a page as a
 /// SubIFD or sits in the main chain, the TIFF converts and the mask gets no page of its own.
 #[test]
