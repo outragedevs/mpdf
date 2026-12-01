@@ -205,7 +205,14 @@ impl Automation {
             (w, r) => w.or(r),
         }
         .map(Path::to_path_buf);
-        let path = self.session.rename_file_in(id, name, root.as_deref()).map_err(failed)?;
+        let path = self.session.rename_file_in(id, name, root.as_deref()).map_err(|e| match e {
+            // The other document would write the old name again with its next doc_save.
+            pdfcraft_engine::RenameError::OpenElsewhere(other) => failed(format!(
+                "the same file is also open as document {}, which would save it under the old name again: close that one with doc_close, then rename",
+                other.0
+            )),
+            e => failed(e),
+        })?;
         let doc = self.session.get(id).ok_or_else(|| failed("the renamed document is no longer open"))?;
         Ok(json!({ "path": path, "name": doc.name.clone(), "document": summary(doc) }))
     }

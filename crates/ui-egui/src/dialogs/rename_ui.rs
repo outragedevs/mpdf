@@ -119,6 +119,12 @@ impl PdfCraftApp {
                 self.notify_fmt("Renamed to {name}", &[("name", &name)]);
             }
             Ok(_) => {}
+            // Said in the interface's words and language: the engine's text names a document
+            // number, which no one sees here.
+            Err(pdfcraft_engine::RenameError::OpenElsewhere(_)) => {
+                let name = self.session.get(id).map(|d| d.name.clone()).unwrap_or_default();
+                self.notify_fmt("Couldn't rename {name}: the same file is open in another tab. Close that tab, then rename.", &[("name", &name)]);
+            }
             Err(e) => {
                 let name = self.session.get(id).map(|d| d.name.clone()).unwrap_or_default();
                 self.notify_fmt("Couldn't rename {name}: {e}", &[("name", &name), ("e", &e.to_string())]);
@@ -249,6 +255,34 @@ mod tests {
         assert!(h.state().recent.iter().any(|r| r.name == "Budget 2026.pdf" && r.path.ends_with("Budget 2026.pdf")));
         assert!(!h.state().recent.iter().any(|r| r.path.ends_with("first.pdf")), "Recent files follow the rename");
         h.get_by_role_and_label(egui::accesskit::Role::Tab, "Budget 2026.pdf");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// One file in two tabs (opened through a link, which the one-file-one-tab check does not
+    /// follow): each tab saves to the path it was opened from, so renaming under one would
+    /// leave the other to write the old name again. The rename is refused and says what to do.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_open_in_another_tab_is_not_renamed() {
+        let dir = std::env::temp_dir().join(format!("pdfcraft-rename-ui-twice-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut h = harness(&dir);
+        let id = h.state().views[0].id;
+        std::os::unix::fs::symlink(dir.join("first.pdf"), dir.join("link.pdf")).unwrap();
+        let link = dir.join("link.pdf").to_string_lossy().into_owned();
+        h.state_mut().open_bytes("link.pdf", Some(link), include_bytes!("../../tests/data/form.pdf").to_vec()).unwrap();
+        h.run_steps(3);
+        assert_eq!(h.state().views.len(), 2, "two tabs of one file");
+        let app = h.state_mut();
+        app.start_rename(id);
+        app.rename_draft.as_mut().unwrap().name = "second".into();
+        app.rename_with_draft();
+        h.run_steps(3);
+        assert!(dir.join("first.pdf").exists() && !dir.join("second.pdf").exists(), "nothing moved");
+        assert_eq!(h.state().session.get(id).unwrap().name, "first.pdf");
+        let said = h.state().toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+        assert_eq!(said, "Couldn't rename first.pdf: the same file is open in another tab. Close that tab, then rename.");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

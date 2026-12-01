@@ -650,6 +650,10 @@ const LOCAL_DE: &[(&str, &str)] = &[
         "Die Seiten {pages} wurden geändert, nachdem ein Bild hinter den Text gelegt wurde; ihre eigenen weißen Hintergründe bleiben deshalb aus. Auf weißem Papier sehen sie gleich aus.",
     ),
     ("Earlier output was left out to keep the console small.", "Ältere Ausgaben wurden ausgelassen, damit die Konsole klein bleibt."),
+    (
+        "Couldn't rename {name}: the same file is open in another tab. Close that tab, then rename.",
+        "{name} konnte nicht umbenannt werden: Dieselbe Datei ist in einem anderen Tab geöffnet. Schließen Sie diesen Tab und benennen Sie die Datei dann um.",
+    ),
 ];
 
 /// This fork's own translation of `s`, for a string the catalogs returned untranslated.

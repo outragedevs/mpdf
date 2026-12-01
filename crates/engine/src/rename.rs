@@ -27,6 +27,10 @@ pub enum RenameError {
     Exists(String),
     /// The operating system refused (in use by another program, no permission, …).
     Failed(String),
+    /// The same file is open a second time in this session, as that document: renaming it here
+    /// would leave the other pointing at the old name, which its next save in place would bring
+    /// back, the file then under two names with different contents.
+    OpenElsewhere(DocId),
 }
 
 impl std::fmt::Display for RenameError {
@@ -38,6 +42,7 @@ impl std::fmt::Display for RenameError {
             Self::Invalid(why) => write!(f, "{why}"),
             Self::Exists(name) => write!(f, "a file named {name} already exists in that folder"),
             Self::Failed(why) => write!(f, "the file could not be renamed: {why}"),
+            Self::OpenElsewhere(other) => write!(f, "the same file is open a second time, as document {}: close that one, then rename", other.0),
         }
     }
 }
@@ -173,6 +178,49 @@ pub fn rename_target(current: &Path, typed: &str) -> Result<Option<PathBuf>, Ren
         return Err(RenameError::Exists(name));
     }
     Ok(Some(target))
+}
+
+/// Whether the paths `a` and `b` lead to one directory entry, so that renaming the file at one
+/// takes it away from under the other: the same path, paths that differ in a link on the way
+/// (or are a link to the file and the file), in `.` and `..`, or in letter case where the
+/// folder ignores it. Both are resolved by the system, which follows links and gives each name
+/// as the folder stores it; where the system keeps a name as it was typed, the names are also
+/// taken as one when they are one file in one folder and differ in case alone.
+///
+/// A hard link is another entry and is not one file here: renaming one name of a file leaves
+/// its other names where they are. (Two hard links whose names differ only in case, in a
+/// folder that tells case apart, do count as one: the refusal that follows is the safe side.)
+/// A path that cannot be resolved (the file is gone) is compared as written, made absolute.
+fn one_entry(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    let (Ok(real_a), Ok(real_b)) = (a.canonicalize(), b.canonicalize()) else {
+        return matches!((std::path::absolute(a), std::path::absolute(b)), (Ok(a), Ok(b)) if a == b);
+    };
+    if real_a == real_b {
+        return true;
+    }
+    let same_case = match (real_a.file_name(), real_b.file_name()) {
+        (Some(x), Some(y)) => x.to_string_lossy().to_lowercase() == y.to_string_lossy().to_lowercase(),
+        _ => false,
+    };
+    same_case && real_a.parent() == real_b.parent() && same_file(&real_a, &real_b)
+}
+
+/// Whether two paths, resolved already, are one file: one device and inode. Elsewhere the
+/// system's resolved paths say so by themselves ([`one_entry`]), and this is never the case.
+fn same_file(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        matches!((a.metadata(), b.metadata()), (Ok(a), Ok(b)) if (a.dev(), a.ino()) == (b.dev(), b.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (a, b);
+        false
+    }
 }
 
 /// Whether `a` and `b` are one directory entry under two spellings: a rename that only changes
@@ -504,9 +552,18 @@ mod rooted {
 }
 
 impl Session {
+    /// Another open document than `id` whose file is the one at `path` ([`one_entry`]): opened a
+    /// second time under the same path, through a link, or under another letter case where the
+    /// folder ignores it. Each such document holds its own copy of the file and its own edits,
+    /// and saves in place to the path it was opened from.
+    pub fn other_document_at(&self, id: DocId, path: &Path) -> Option<DocId> {
+        self.docs.iter().filter(|d| d.id != id).find(|d| d.path.as_deref().is_some_and(|p| one_entry(Path::new(p), path))).map(|d| d.id)
+    }
+
     /// Rename the file of document `id` to `typed` (see [`rename_target`]), in its own folder. The
-    /// document must have a file and no unsaved changes. Returns the new path; the document keeps
-    /// its undo history, only its name and path change.
+    /// document must have a file and no unsaved changes, and no other open document may have the
+    /// same file ([`RenameError::OpenElsewhere`]). Returns the new path; the document keeps its
+    /// undo history, only its name and path change.
     ///
     /// This is the app's own rename. It never replaces a file it can see, and on a file system
     /// without a no-replace rename (FAT and exFAT on macOS) it goes on rather than refuse: with
@@ -546,6 +603,14 @@ impl Session {
         let Some(target) = rename_target(&current, typed)? else {
             return Ok(current.to_string_lossy().into_owned());
         };
+        // Guard: a second document opened from the same file keeps the old path, and its next
+        // save in place would write the old name again, next to the renamed file, each with one
+        // document's edits. Its path is not moved along instead: what it holds is its own copy
+        // of the file, and whoever shows it (the viewer's watch of the file on disk) knows it by
+        // the path it was opened from. So the rename is refused until the other one is closed.
+        if let Some(other) = self.other_document_at(id, &current) {
+            return Err(RenameError::OpenElsewhere(other));
+        }
         // Whether the file itself is marked read-only is not checked: renaming needs write access
         // to the folder, not to the file, and the system says so when it refuses.
         // `rename_target` checked that the name is free, but a file may appear under it before the
@@ -1058,6 +1123,64 @@ mod tests {
         move_no_replace(&old, &new, false).unwrap();
         assert_eq!(names_in(&dir), ["Report.pdf"], "one name, in the new case");
         assert_eq!(std::fs::read(&new).unwrap(), b"mine");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// One file opened twice is two documents, each saving in place to the path it was opened
+    /// from: renaming through one moved the file and left the other at the old name, which its
+    /// next save brought back, the file under two names with different contents. The rename is
+    /// refused while the other is open, however its path is spelled, and goes through after.
+    #[test]
+    fn a_file_open_twice_is_not_renamed_from_under_the_other_document() {
+        let dir = std::env::temp_dir().join(format!("pdfcraft-rename-twice-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        let file = dir.join("first.pdf");
+        let mut session = Session::new();
+        let bytes = session.create_blank(200.0, 300.0, 1).unwrap();
+        std::fs::write(&file, bytes.as_ref()).unwrap();
+        std::fs::write(dir.join("other.pdf"), bytes.as_ref()).unwrap();
+        let open = |session: &mut Session, path: &Path| {
+            let path = path.to_string_lossy().into_owned();
+            session.open(path.clone(), Some(path), bytes.clone(), None).unwrap()
+        };
+        let id = open(&mut session, &file);
+        let unrelated = open(&mut session, &dir.join("other.pdf"));
+        assert_eq!(session.other_document_at(id, &file), None, "another file is no second handle");
+        assert_eq!(session.rename_file(id, "first"), Ok(file.to_string_lossy().into_owned()), "the same name changes nothing");
+        // The same path, the path spelled another way, a link to the file, and (where the
+        // folder ignores it) another letter case.
+        let mut spellings = vec![file.clone(), dir.join("sub").join("..").join("first.pdf")];
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&file, dir.join("link.pdf")).unwrap();
+            spellings.push(dir.join("link.pdf"));
+        }
+        if dir.join("FIRST.PDF").exists() {
+            spellings.push(dir.join("FIRST.PDF"));
+        }
+        for spelled in &spellings {
+            let second = open(&mut session, spelled);
+            assert_eq!(session.rename_file(id, "second"), Err(RenameError::OpenElsewhere(second)), "{}", spelled.display());
+            assert_eq!(session.rename_file_in(id, "second", None), Err(RenameError::OpenElsewhere(second)), "{}", spelled.display());
+            assert!(session.rename_file(id, "second").unwrap_err().to_string().contains(&format!("document {}", second.0)));
+            assert!(file.exists() && !dir.join("second.pdf").exists(), "nothing moved: {}", spelled.display());
+            assert_eq!(session.get(id).unwrap().path.as_deref(), Some(file.to_string_lossy().as_ref()));
+            // Nor from the other side.
+            if session.get(second).unwrap().path.as_deref() != Some(dir.join("link.pdf").to_string_lossy().as_ref()) {
+                assert_eq!(session.rename_file(second, "second"), Err(RenameError::OpenElsewhere(id)), "{}", spelled.display());
+            }
+            session.close(second);
+        }
+        // A hard link is another name of the file, which a rename of this one leaves alone.
+        std::fs::hard_link(&file, dir.join("hard.pdf")).unwrap();
+        let linked = open(&mut session, &dir.join("hard.pdf"));
+        assert_eq!(session.other_document_at(id, &file), None);
+        // With the second document closed the rename goes through.
+        let renamed = session.rename_file(id, "second").unwrap();
+        assert!(!file.exists() && Path::new(&renamed).exists() && dir.join("hard.pdf").exists());
+        assert_eq!(session.get(id).unwrap().name, "second.pdf");
+        let _ = (unrelated, linked);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

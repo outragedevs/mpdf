@@ -576,6 +576,31 @@ fn doc_rename_moves_the_file_and_refuses_with_reasons() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// doc_open gives one file a document id each time it is called, and each saves in place to
+/// its path. Renaming through one left the other to write the old name again, the file under
+/// two names. The rename is refused, naming the other document and doc_close, and goes through
+/// once that one is closed.
+#[test]
+fn a_file_another_document_holds_is_not_renamed() {
+    let dir = staging_dir("rename-twice");
+    let mut a = Automation::new().with_root(&dir).unwrap();
+    let id = search_document(&mut a, 2);
+    let err = |a: &mut Automation, tool: &str, args: Value| a.call(tool, &args).err().map(|e| e.to_string()).unwrap_or_default();
+    json(&mut a, "doc_save", json!({"doc": id.0, "path": "first.pdf"}));
+    let second = json(&mut a, "doc_open", json!({"path": "first.pdf"}))["doc"].as_u64().unwrap();
+    assert_ne!(second, id.0, "the same file, a second document");
+    let said = err(&mut a, "doc_rename", json!({"doc": id.0, "name": "second"}));
+    assert!(said.contains(&format!("document {second}")) && said.contains("doc_close"), "{said}");
+    assert_eq!(listing(&dir), ["first.pdf"], "nothing moved");
+    // Each still saves its own file in place, by its path too.
+    json(&mut a, "doc_save", json!({"doc": second, "path": "first.pdf"}));
+    assert!(err(&mut a, "doc_rename", json!({"doc": second, "name": "second"})).contains(&format!("document {}", id.0)));
+    json(&mut a, "doc_close", json!({"doc": second}));
+    json(&mut a, "doc_rename", json!({"doc": id.0, "name": "second"}));
+    assert_eq!(listing(&dir), ["second.pdf"]);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn a_failed_save_sync_keeps_the_document_dirty_and_can_be_retried() {
     let dir = staging_dir("sync-dirty");
