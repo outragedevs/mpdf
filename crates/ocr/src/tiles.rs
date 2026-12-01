@@ -98,7 +98,7 @@ fn shared(a: &[[f32; 2]; 4], b: &[[f32; 2]; 4]) -> f32 {
 
 /// Whether two boxes are the same word: one covers [`SAME_WORD`] of the smaller. Never true for
 /// a box without an area.
-fn same_word(a: &[[f32; 2]; 4], b: &[[f32; 2]; 4]) -> bool {
+pub(crate) fn same_word(a: &[[f32; 2]; 4], b: &[[f32; 2]; 4]) -> bool {
     let smaller = area(a).abs().min(area(b).abs());
     // Boxes whose bounds are apart share nothing.
     let bounds = |c: &[[f32; 2]; 4], axis: usize| c.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), p| (lo.min(p[axis]), hi.max(p[axis])));

@@ -225,15 +225,27 @@ impl Ocr {
         if !crate::pitch::lines(rgb, width, height, channels, input).wants_tiles() {
             return self.engine.detect_words(page).map_err(|e| err(&e));
         }
+        Ok(page_words(&self.detect_in_tiles(rgb, width, channels, &tiles)?))
+    }
+
+    /// What the detector finds in each of `tiles` of a page, in the tile's own pixels.
+    fn detect_in_tiles(
+        &self,
+        rgb: &[u8],
+        width: u32,
+        channels: usize,
+        tiles: &[crate::tiles::Tile],
+    ) -> Result<Vec<(crate::tiles::Tile, Vec<RotatedRect>)>, OcrError> {
+        let err = |e: &dyn std::fmt::Display| OcrError::Recognize(e.to_string());
         let mut found = Vec::with_capacity(tiles.len());
-        for tile in &tiles {
+        for tile in tiles {
             let pixels = crate::tiles::crop(rgb, width, channels, tile.crop)
                 .ok_or_else(|| OcrError::Recognize("a detection tile lies outside the page".into()))?;
             let source = ocrs::ImageSource::from_bytes(&pixels, (tile.width(), tile.height())).map_err(|e| err(&e))?;
             let input = self.engine.prepare_input(source).map_err(|e| err(&e))?;
             found.push((*tile, self.engine.detect_words(&input).map_err(|e| err(&e))?));
         }
-        Ok(page_words(&found))
+        Ok(found)
     }
 }
 
@@ -242,6 +254,14 @@ impl Ocr {
 /// another tile found is kept too unless it is a word already kept ([`crate::tiles::kept`]), so
 /// a word that only the tile reaching over the cut found is not lost.
 fn page_words(found: &[(crate::tiles::Tile, Vec<RotatedRect>)]) -> Vec<RotatedRect> {
+    let (words, seen) = in_page_pixels(found);
+    let kept = crate::tiles::kept(&seen);
+    words.into_iter().zip(kept).filter_map(|(word, kept)| kept.then_some(word)).collect()
+}
+
+/// Every box the tiles of a page found, moved to page pixels, and the same boxes as
+/// [`crate::tiles::kept`] takes them: with whether the tile that found each owns its centre.
+fn in_page_pixels(found: &[(crate::tiles::Tile, Vec<RotatedRect>)]) -> (Vec<RotatedRect>, Vec<crate::tiles::Seen>) {
     let mut words = Vec::new();
     let mut seen = Vec::new();
     for (tile, in_tile) in found {
@@ -254,8 +274,7 @@ fn page_words(found: &[(crate::tiles::Tile, Vec<RotatedRect>)]) -> Vec<RotatedRe
             words.push(word);
         }
     }
-    let kept = crate::tiles::kept(&seen);
-    words.into_iter().zip(kept).filter_map(|(word, kept)| kept.then_some(word)).collect()
+    (words, seen)
 }
 
 /// The detection model's input size, (width, height) pixels, if its input is an NCHW image of a
@@ -342,6 +361,43 @@ mod tests {
         let apart =
             [(left, vec![word(&left, 600.0, 500.0, 80.0), word(&left, 1290.0, 500.0, 80.0)]), (right, vec![word(&right, 1400.0, 500.0, 80.0)])];
         assert_eq!(centres(&apart), [(600.0, 500.0, 80.0), (1290.0, 500.0, 80.0), (1400.0, 500.0, 80.0)]);
+    }
+
+    /// End to end on a real page, when the models are installed (`cargo xtask models`): an A4
+    /// page at 300 dpi of small print, with words marching across the cut between its left and
+    /// right tiles. Nothing a tile found is missing from the page's words: each of its boxes is
+    /// kept, or is a word that is kept. With only the owning tile's boxes kept this fails: on
+    /// this page the detector finds words, and pieces of words, near the cut from one side only.
+    /// And no word found from across a cut is one the page already has.
+    #[test]
+    fn what_any_tile_finds_reaches_a_tiled_page() {
+        let Some(models) = Models::find() else {
+            eprintln!("skipped: OCR models not installed");
+            return;
+        };
+        let ocr = Ocr::load(&models).unwrap();
+        let (w, h) = (2480u32, 3508u32);
+        let at: Vec<(u32, u32)> = (0..84u32).flat_map(|k| [200, 900, 1040 + (k * 7) % 260, 1700].map(|x| (x, 100 + k * 40))).collect();
+        let rgba = crate::tests::test_image::hello_on(w, h, 2, &at);
+        let rgb: Vec<u8> = rgba.as_chunks::<4>().0.iter().flat_map(|p| [p[0], p[1], p[2]]).collect();
+        let tiles = crate::tiles::tiles(w, h, (600, 800));
+        assert_eq!(tiles.len(), 4);
+        let found = ocr.detect_in_tiles(&rgb, w, 3, &tiles).unwrap();
+        let (words, seen) = in_page_pixels(&found);
+        let kept = crate::tiles::kept(&seen);
+        assert_eq!(page_words(&found).len(), kept.iter().filter(|k| **k).count());
+        assert!(words.len() > at.len(), "the detector found the page's words: {}", words.len());
+        let across = seen.iter().zip(&kept).filter(|(s, kept)| !s.owned && **kept).count();
+        assert!(across > 0, "this page has words only the tile across the cut finds");
+        for (i, one) in seen.iter().enumerate() {
+            let same = |other: &crate::tiles::Seen| crate::tiles::same_word(&one.corners, &other.corners);
+            let there = kept[i] || seen.iter().zip(&kept).any(|(other, kept)| *kept && same(other));
+            assert!(there, "a box a tile found is not among the page's words: {:?}", one.corners);
+            if kept[i] && !one.owned {
+                let twice = seen.iter().zip(&kept).enumerate().any(|(j, (other, kept))| j != i && *kept && same(other));
+                assert!(!twice, "a word from across a cut is on the page already: {:?}", one.corners);
+            }
+        }
     }
 
     /// A found line is widened by fractions of its word height: every word above and below, the
