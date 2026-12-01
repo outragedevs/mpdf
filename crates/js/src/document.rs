@@ -507,10 +507,9 @@ pub(crate) fn template_object(ctx: &mut Context, name: &str) -> JsObject {
         let hidden = arg(args, 0).to_boolean();
         let name = name.to_std_string_escaped();
         let mut h = host(c)?.borrow_mut();
-        // The script reads back what it set.
-        if let Some(t) = h.doc.templates.iter_mut().find(|(n, _)| *n == name) {
-            t.1 = hidden;
-        }
+        // The script reads back what the document will have, not what it asked for: a request
+        // the document refuses or never gets leaves `hidden` as it was
+        // ([`crate::DocInfo::template_request`]).
         template_request(&mut h, Request::SetTemplateHidden { name, hidden });
         Ok(JsValue::undefined())
     }

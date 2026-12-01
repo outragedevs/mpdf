@@ -223,6 +223,10 @@ impl DocInfo {
     /// `template_edits`, nor has one past its limit; laying a template over a page is not
     /// supported and adds none; showing what is shown, hiding what is hidden and hiding the last
     /// page change nothing. The current page keeps its number, held to the last page.
+    ///
+    /// `Template.hidden` follows the same way: it reads what the script set only where the
+    /// document will show or hide the page, and stays as it was for a request that is refused,
+    /// past the limit, or for a page the document cannot show or hide.
     pub(crate) fn template_request(&mut self, request: &Request) {
         let (name, hidden) = match request {
             Request::SpawnTemplate { overlay: true, .. } => return,
@@ -256,6 +260,9 @@ impl DocInfo {
                 && let Some(Some(shown)) = self.template_pages.get_mut(index)
             {
                 (shown.hidden, shown.at) = (false, Some(at));
+                if let Some(listed) = self.templates.get_mut(index) {
+                    listed.1 = false;
+                }
             }
         }
         if let Some(at) = removed {
@@ -266,6 +273,9 @@ impl DocInfo {
             self.num_pages = self.num_pages.saturating_sub(1);
             if let Some(Some(gone)) = self.template_pages.get_mut(index) {
                 (gone.hidden, gone.at) = (true, None);
+            }
+            if let Some(listed) = self.templates.get_mut(index) {
+                listed.1 = true;
             }
             for other in self.template_pages.iter_mut().flatten() {
                 other.at = other.at.map(|p| if p > at { p.saturating_sub(1) } else { p });

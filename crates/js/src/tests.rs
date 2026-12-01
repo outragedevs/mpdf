@@ -2719,10 +2719,9 @@ fn spawn_page_from_template_takes_its_arguments_both_ways() {
 }
 
 #[test]
-fn hiding_and_showing_a_template_is_asked_for_and_read_back() {
-    let o = run_templated("var t = getTemplate('More'); t.hidden = false; console.println(t.hidden);");
+fn hiding_and_showing_a_template_is_asked_for() {
+    let o = run_templated("var t = getTemplate('More'); t.hidden = false;");
     assert_eq!(o.requests, [Request::SetTemplateHidden { name: "More".into(), hidden: false }]);
-    assert_eq!(o.console, ["false"]);
 }
 
 /// [`templated`] with two pages, the second the visible `Cover`, and the pages of both
@@ -2791,6 +2790,46 @@ fn the_pages_stay_for_requests_the_document_will_refuse() {
     // A template whose page the document does not know adds none.
     let unknown = DocInfo { template_pages: vec![], ..paged() };
     assert_eq!(pages_seen(&unknown, "getTemplate('More').hidden = false; see();"), "200,210@0");
+}
+
+/// `Template.hidden` reads back what the document will have: the value the script set when the
+/// document will show or hide the page, and the old one when it will not (a run that may not
+/// change the pages, a request past the run's limit, the last page, a template whose page the
+/// document does not know). It used to read back whatever was set, so a script that was
+/// refused went on as if its page were there.
+#[test]
+fn template_hidden_reads_back_only_what_the_document_will_do() {
+    let hidden = |doc: &DocInfo, steps: &str| {
+        let script = format!(
+            "var more = getTemplate('More'), cover = getTemplate('Cover'); {steps} console.println(more.hidden + ' ' + cover.hidden + ' ' + numPages);"
+        );
+        let o = run(&script, &Event::field("Mouse Up", "agree", ""), doc, &fields(), &[], Limits::default());
+        assert_eq!(o.error, None);
+        o.console.concat()
+    };
+    assert_eq!(hidden(&paged(), ""), "true false 2");
+    // Carried out: shown and hidden again, and read by another Template object of that name.
+    assert_eq!(hidden(&paged(), "more.hidden = false;"), "false false 3");
+    assert_eq!(hidden(&paged(), "more.hidden = false; more.hidden = true;"), "true false 2");
+    assert_eq!(hidden(&paged(), "cover.hidden = true;"), "true true 1");
+    assert_eq!(hidden(&paged(), "getTemplate('More').hidden = false; this.templates[1].hidden = true;"), "false true 2");
+    // Setting what it is changes nothing, and stays.
+    assert_eq!(hidden(&paged(), "more.hidden = true; cover.hidden = false;"), "true false 2");
+    // A run that may not change the pages: the request is made and refused by the document.
+    let refused = DocInfo { template_edits: 0, ..paged() };
+    assert_eq!(hidden(&refused, "more.hidden = false; cover.hidden = true;"), "true false 2");
+    // Past the run's limit of three: the fourth is not carried out.
+    assert_eq!(hidden(&paged(), "more.hidden = false; more.hidden = true; more.hidden = false; cover.hidden = true;"), "false false 3");
+    // The last page can't be hidden.
+    let mut one = DocInfo { num_pages: 1, page_boxes: vec![[[0.0, 0.0, 210.0, 310.0]; 5]], page_rotations: vec![0], ..paged() };
+    one.template_pages[1].as_mut().unwrap().at = Some(0);
+    assert_eq!(hidden(&one, "cover.hidden = true;"), "true false 1");
+    // A template whose page the document does not know is neither shown nor hidden.
+    let unknown = DocInfo { template_pages: vec![], ..paged() };
+    assert_eq!(hidden(&unknown, "more.hidden = false; cover.hidden = true;"), "true false 2");
+    // A request dropped for the run's request limit was never made.
+    let many = format!("for (var i = 0; i < {}; i++) this.pageNum = 0; more.hidden = false;", crate::xfa::MAX_EFFECTS);
+    assert!(hidden(&paged(), &many).starts_with("true false 2"));
 }
 
 /// Page numbers that aren't one land on the first page or past the last, where the document
