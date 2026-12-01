@@ -601,6 +601,28 @@ fn a_file_another_document_holds_is_not_renamed() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// A document whose file was deleted outside still saves in place to its path. doc_rename gave
+/// that name, free on disk, to a second document, and each doc_save then replaced the other's
+/// file. Refused, naming the document that saves there and what to do.
+#[test]
+fn a_name_another_document_saves_to_is_refused() {
+    let dir = staging_dir("rename-owned");
+    let mut a = Automation::new().with_root(&dir).unwrap();
+    let id = search_document(&mut a, 2);
+    let err = |a: &mut Automation, tool: &str, args: Value| a.call(tool, &args).err().map(|e| e.to_string()).unwrap_or_default();
+    json(&mut a, "doc_save", json!({"doc": id.0, "path": "first.pdf"}));
+    let other = search_document(&mut a, 1);
+    json(&mut a, "doc_save", json!({"doc": other.0, "path": "gone.pdf"}));
+    std::fs::remove_file(dir.join("gone.pdf")).unwrap();
+    let said = err(&mut a, "doc_rename", json!({"doc": id.0, "name": "gone"}));
+    assert!(said.contains(&format!("document {}", other.0)) && said.contains("doc_close") && said.contains("doc_save"), "{said}");
+    assert_eq!(listing(&dir), ["first.pdf"], "nothing moved");
+    json(&mut a, "doc_close", json!({"doc": other.0}));
+    json(&mut a, "doc_rename", json!({"doc": id.0, "name": "gone"}));
+    assert_eq!(listing(&dir), ["gone.pdf"]);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn a_failed_save_sync_keeps_the_document_dirty_and_can_be_retried() {
     let dir = staging_dir("sync-dirty");

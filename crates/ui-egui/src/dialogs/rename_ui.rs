@@ -128,6 +128,13 @@ impl PdfCraftApp {
                 let name = self.session.get(id).map(|d| d.name.clone()).unwrap_or_default();
                 self.notify_fmt("Couldn't rename {name}: the same file is open in another tab. Close that tab, then rename.", &[("name", &name)]);
             }
+            Err(pdfcraft_engine::RenameError::TargetOpen(_)) => {
+                let name = self.session.get(id).map(|d| d.name.clone()).unwrap_or_default();
+                self.notify_fmt(
+                    "Couldn't rename {name}: a document open in another tab saves under that name. Close that tab or save it under another name, then rename.",
+                    &[("name", &name)],
+                );
+            }
             Err(e) => {
                 let name = self.session.get(id).map(|d| d.name.clone()).unwrap_or_default();
                 self.notify_fmt("Couldn't rename {name}: {e}", &[("name", &name), ("e", &e.to_string())]);
@@ -286,6 +293,33 @@ mod tests {
         assert_eq!(h.state().session.get(id).unwrap().name, "first.pdf");
         let said = h.state().toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
         assert_eq!(said, "Couldn't rename first.pdf: the same file is open in another tab. Close that tab, then rename.");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A tab whose file was deleted outside still saves to its path. Renaming another tab's file
+    /// to that name (free on disk) would have both tabs save to one file. Refused, in words
+    /// that name no document number.
+    #[test]
+    fn a_name_another_tab_saves_under_is_not_taken() {
+        let dir = std::env::temp_dir().join(format!("pdfcraft-rename-ui-owned-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut h = harness(&dir);
+        let id = h.state().views[0].id;
+        let gone = dir.join("gone.pdf").to_string_lossy().into_owned();
+        h.state_mut().open_bytes("gone.pdf", Some(gone), include_bytes!("../../tests/data/form.pdf").to_vec()).unwrap();
+        h.run_steps(3);
+        assert!(h.state().views.len() == 2 && !dir.join("gone.pdf").exists(), "a second tab whose file is not on disk");
+        let app = h.state_mut();
+        app.start_rename(id);
+        app.rename_draft.as_mut().unwrap().name = "gone".into();
+        app.rename_with_draft();
+        h.run_steps(3);
+        assert!(dir.join("first.pdf").exists() && !dir.join("gone.pdf").exists(), "nothing moved");
+        assert_eq!(h.state().session.get(id).unwrap().name, "first.pdf");
+        let said = h.state().toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+        let english = "Couldn't rename {name}: a document open in another tab saves under that name. Close that tab or save it under another name, then rename.";
+        assert_eq!(said, english.replace("{name}", "first.pdf"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

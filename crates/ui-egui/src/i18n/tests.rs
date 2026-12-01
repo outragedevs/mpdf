@@ -1648,6 +1648,19 @@ fn the_forks_own_strings_are_in_german() {
     assert_eq!(local(Lang::EN, "Behind text and images"), None);
 }
 
+/// What the rename dialog says when another tab is in the way is the text that has German here:
+/// one for the same file open twice, one for a name another tab saves under.
+#[test]
+fn the_rename_refusals_about_another_tab_are_in_german() {
+    let dialog = include_str!("../dialogs/rename_ui.rs");
+    let said: Vec<_> = LOCAL_DE.iter().filter(|(english, _)| english.starts_with("Couldn't rename {name}:")).collect();
+    assert_eq!(said.len(), 2);
+    for (english, german) in said {
+        assert!(dialog.contains(&format!("\"{english}\"")), "the dialog shows another text than the one translated: {english}");
+        assert!(german.starts_with("{name} konnte nicht umbenannt werden:"), "{german}");
+    }
+}
+
 /// The preference for scripts a document runs by itself says what it leaves running: an XFA
 /// form's opening scripts, which only the main JavaScript switch stops. It said that a
 /// document's scripts run only on request with the setting off. The text shown is the one

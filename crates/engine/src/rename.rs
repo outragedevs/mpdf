@@ -31,6 +31,10 @@ pub enum RenameError {
     /// would leave the other pointing at the old name, which its next save in place would bring
     /// back, the file then under two names with different contents.
     OpenElsewhere(DocId),
+    /// The new name is the one that open document saves to: its file was moved or deleted
+    /// outside, so the name looks free, but the document still writes there when it is saved in
+    /// place, which would replace the renamed file.
+    TargetOpen(DocId),
 }
 
 impl std::fmt::Display for RenameError {
@@ -43,6 +47,11 @@ impl std::fmt::Display for RenameError {
             Self::Exists(name) => write!(f, "a file named {name} already exists in that folder"),
             Self::Failed(why) => write!(f, "the file could not be renamed: {why}"),
             Self::OpenElsewhere(other) => write!(f, "the same file is open a second time, as document {}: close that one, then rename", other.0),
+            Self::TargetOpen(other) => write!(
+                f,
+                "that name is where open document {} saves to (its file is no longer there): close that one or save it under another name, then rename",
+                other.0
+            ),
         }
     }
 }
@@ -287,6 +296,62 @@ fn links_are_one_entry(a: &Path, b: &Path, file: (u64, u64)) -> bool {
     }
     let folded = |name: &std::ffi::OsStr| name.to_string_lossy().to_lowercase();
     links == 1 || (!(lists_a && lists_b) && folded(name_a) == folded(name_b))
+}
+
+/// `path` with its folder resolved by the system (links, `.` and `..`, the stored spelling of
+/// each folder's name) and its file name as written; where the folder can't be resolved (it is
+/// gone), the whole path as written, made absolute. For a path whose file need not exist.
+fn in_resolved_folder(path: &Path) -> Option<(PathBuf, std::ffi::OsString)> {
+    let name = path.file_name()?.to_owned();
+    let folder = match path.parent() {
+        Some(folder) if !folder.as_os_str().is_empty() => folder,
+        _ => Path::new("."),
+    };
+    let folder = folder.canonicalize().or_else(|_| std::path::absolute(folder)).ok()?;
+    Some((folder, name))
+}
+
+/// `name` with the case of each letter changed, where that is one letter again; `None` when no
+/// letter changes.
+fn other_case(name: &str) -> Option<String> {
+    fn one(mut cased: impl Iterator<Item = char>) -> Option<char> {
+        let c = cased.next()?;
+        cased.next().is_none().then_some(c)
+    }
+    let swapped: String =
+        name.chars().map(|c| one(c.to_uppercase()).filter(|u| *u != c).or_else(|| one(c.to_lowercase()).filter(|l| *l != c)).unwrap_or(c)).collect();
+    (swapped != name).then_some(swapped)
+}
+
+/// Whether the folder of `existing`, a file that is there, takes two names that differ in
+/// letter case alone as one: asked of the folder itself, by looking the file up under its name
+/// in the other case. Where that can't be asked (the file is gone, its name has no letter), the
+/// answer is yes: the refusal that follows from it is the safe side.
+fn folder_ignores_case(existing: &Path) -> bool {
+    let Some(swapped) = existing.file_name().and_then(|n| other_case(&n.to_string_lossy())) else { return true };
+    existing.symlink_metadata().is_err() || same_entry(existing, &existing.with_file_name(swapped))
+}
+
+/// Whether `owned`, the path an open document saves to, is the name `target`, which a file in
+/// the folder of `current` (a file that is there) is about to get. Unlike [`one_entry`] this is
+/// for a `target` and an `owned` that need not exist: a document whose file was moved or
+/// deleted outside still saves in place to its path. Both folders are resolved by the system,
+/// so a link on the way or another spelling of the folder is seen through, and the names are
+/// compared as the folder compares them: as written, or without regard to letter case where it
+/// ignores that ([`folder_ignores_case`]).
+///
+/// Not seen here: two spellings the folder takes as one for another reason than case (the
+/// Unicode form of a letter on APFS). [`Session::rename_with`] asks the system once more after
+/// the move, when the name exists and the system can say.
+fn names_one_place(owned: &Path, target: &Path, current: &Path) -> bool {
+    if one_entry(owned, target) {
+        return true;
+    }
+    let (Some((folder_a, name_a)), Some((folder_b, name_b))) = (in_resolved_folder(owned), in_resolved_folder(target)) else { return false };
+    if folder_a != folder_b {
+        return false;
+    }
+    name_a == name_b || (folder_ignores_case(current) && name_a.to_string_lossy().to_lowercase() == name_b.to_string_lossy().to_lowercase())
 }
 
 /// Move `old` to `new`, never replacing a file that already has that name (`AlreadyExists`).
@@ -560,10 +625,23 @@ impl Session {
         self.docs.iter().filter(|d| d.id != id).find(|d| d.path.as_deref().is_some_and(|p| one_entry(Path::new(p), path))).map(|d| d.id)
     }
 
+    /// Another open document than `id` that saves to the name `target`, which the file at
+    /// `current` is about to get ([`names_one_place`]). Its file need not be there: one moved or
+    /// deleted outside leaves the name free on disk and the document still saving to it.
+    fn other_document_saving_to(&self, id: DocId, target: &Path, current: &Path) -> Option<DocId> {
+        self.docs
+            .iter()
+            .filter(|d| d.id != id)
+            .find(|d| d.path.as_deref().is_some_and(|p| names_one_place(Path::new(p), target, current)))
+            .map(|d| d.id)
+    }
+
     /// Rename the file of document `id` to `typed` (see [`rename_target`]), in its own folder. The
-    /// document must have a file and no unsaved changes, and no other open document may have the
-    /// same file ([`RenameError::OpenElsewhere`]). Returns the new path; the document keeps its
-    /// undo history, only its name and path change.
+    /// document must have a file and no unsaved changes, no other open document may have the
+    /// same file ([`RenameError::OpenElsewhere`]) and none may save to the new name
+    /// ([`RenameError::TargetOpen`]). Returns the new path; the document keeps its undo history,
+    /// only its name and path change. Whenever this returns an error the file has the name it
+    /// had and the document its name and path.
     ///
     /// This is the app's own rename. It never replaces a file it can see, and on a file system
     /// without a no-replace rename (FAT and exFAT on macOS) it goes on rather than refuse: with
@@ -611,18 +689,24 @@ impl Session {
         if let Some(other) = self.other_document_at(id, &current) {
             return Err(RenameError::OpenElsewhere(other));
         }
+        // Guard: a name that is free on disk may still be where another open document saves to
+        // (its file was moved or deleted outside). Renamed to it, both documents would save in
+        // place to one file, each replacing the other's version.
+        if let Some(other) = self.other_document_saving_to(id, &target, &current) {
+            return Err(RenameError::TargetOpen(other));
+        }
         // Whether the file itself is marked read-only is not checked: renaming needs write access
         // to the folder, not to the file, and the system says so when it refuses.
         // `rename_target` checked that the name is free, but a file may appear under it before the
         // move (a sync client, another program): `move_no_replace` refuses to replace it.
-        #[cfg(target_os = "linux")]
-        let moved = match root {
-            Some(root) => rooted::move_no_replace(root, &current, &target),
-            None => move_no_replace(&current, &target, strict),
+        let step = |from: &Path, to: &Path| -> std::io::Result<()> {
+            #[cfg(target_os = "linux")]
+            if let Some(root) = root {
+                return rooted::move_no_replace(root, from, to);
+            }
+            move_no_replace(from, to, strict)
         };
-        #[cfg(not(target_os = "linux"))]
-        let moved = move_no_replace(&current, &target, strict);
-        moved.map_err(|e| match e.kind() {
+        step(&current, &target).map_err(|e| match e.kind() {
             std::io::ErrorKind::AlreadyExists => {
                 RenameError::Exists(target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())
             }
@@ -630,6 +714,18 @@ impl Session {
             std::io::ErrorKind::NotFound => RenameError::Failed("it is no longer where it was opened from".into()),
             _ => RenameError::Failed(e.to_string()),
         })?;
+        // Guard: the same question as before the move, asked of the system now that the name
+        // exists. A folder may take two spellings as one by a rule not known here (the Unicode
+        // form of a letter on APFS), and then the path of another open document leads to the
+        // renamed file. The file is moved back and the rename refused. Should the way back be
+        // refused (the old name was taken in this very moment), the file stays under the new
+        // name and the document follows it, which is the lesser harm: a document at a path
+        // where its file is not would be saved over whatever has that name by then.
+        if let Some(other) = self.other_document_at(id, &target)
+            && step(&target, &current).is_ok()
+        {
+            return Err(RenameError::TargetOpen(other));
+        }
         let path = target.to_string_lossy().into_owned();
         if let Ok(doc) = self.doc_mut(id) {
             doc.name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.clone());
@@ -1181,6 +1277,102 @@ mod tests {
         assert!(!file.exists() && Path::new(&renamed).exists() && dir.join("hard.pdf").exists());
         assert_eq!(session.get(id).unwrap().name, "second.pdf");
         let _ = (unrelated, linked);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A document whose file was moved or deleted outside still saves in place to its path. The
+    /// name looks free on disk, and a second document renamed to it would save to the same file:
+    /// each save replaced the other document's version. Refused, however the other document's
+    /// path is spelled, and allowed once that document is closed.
+    #[test]
+    fn a_name_another_open_document_saves_to_is_not_free() {
+        let dir = std::env::temp_dir().join(format!("pdfcraft-rename-owned-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        let (file, gone) = (dir.join("first.pdf"), dir.join("gone.pdf"));
+        let mut session = Session::new();
+        let bytes = session.create_blank(200.0, 300.0, 1).unwrap();
+        std::fs::write(&file, bytes.as_ref()).unwrap();
+        let open = |session: &mut Session, path: &Path| {
+            let path = path.to_string_lossy().into_owned();
+            session.open(path.clone(), Some(path), bytes.clone(), None).unwrap()
+        };
+        let id = open(&mut session, &file);
+        let folds_case = {
+            std::fs::write(dir.join("probe"), b"").unwrap();
+            let folds = dir.join("PROBE").exists();
+            std::fs::remove_file(dir.join("probe")).unwrap();
+            folds
+        };
+        assert_eq!(folder_ignores_case(&file), folds_case, "the folder is asked, not assumed");
+        // The other document's path: as the name is typed, through `..`, through a link to the
+        // folder, and in another letter case where the folder ignores it.
+        let mut spellings = vec![gone.clone(), dir.join("sub").join("..").join("gone.pdf")];
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&dir, dir.join("sub").join("up")).unwrap();
+            spellings.push(dir.join("sub").join("up").join("gone.pdf"));
+        }
+        if folds_case {
+            spellings.push(dir.join("GONE.PDF"));
+        }
+        for spelled in &spellings {
+            let other = open(&mut session, spelled);
+            assert!(!gone.exists(), "the other document's file is not on disk");
+            assert_eq!(session.rename_file(id, "gone"), Err(RenameError::TargetOpen(other)), "{}", spelled.display());
+            assert_eq!(session.rename_file_in(id, "gone", None), Err(RenameError::TargetOpen(other)), "{}", spelled.display());
+            assert!(session.rename_file(id, "gone").unwrap_err().to_string().contains(&format!("open document {}", other.0)));
+            assert!(file.exists() && !gone.exists(), "nothing moved: {}", spelled.display());
+            assert_eq!(session.get(id).unwrap().path.as_deref(), Some(file.to_string_lossy().as_ref()));
+            session.close(other);
+        }
+        // A name that differs in case is another name where the folder tells case apart.
+        if !folds_case {
+            let other = open(&mut session, &dir.join("GONE.PDF"));
+            let renamed = session.rename_file(id, "gone").unwrap();
+            assert!(Path::new(&renamed).exists());
+            session.rename_file(id, "first").unwrap();
+            session.close(other);
+        }
+        // A document in another folder with the same file name does not own this one.
+        let elsewhere = open(&mut session, &dir.join("sub").join("gone.pdf"));
+        let renamed = session.rename_file(id, "gone").unwrap();
+        assert!(!file.exists() && Path::new(&renamed).exists());
+        assert_eq!(session.get(id).unwrap().name, "gone.pdf");
+        let _ = elsewhere;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The folder may take two spellings as one by a rule the check before the move does not
+    /// know: the composed and the decomposed form of a letter on APFS. The system says so once
+    /// the name exists, and the file is moved back.
+    #[test]
+    fn a_name_the_folder_takes_as_another_documents_is_moved_back() {
+        let dir = std::env::temp_dir().join(format!("pdfcraft-rename-forms-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (composed, decomposed) = ("caf\u{e9}.pdf", "cafe\u{301}.pdf");
+        std::fs::write(dir.join(composed), b"").unwrap();
+        let one_name = dir.join(decomposed).exists();
+        std::fs::remove_file(dir.join(composed)).unwrap();
+        let file = dir.join("first.pdf");
+        let mut session = Session::new();
+        let bytes = session.create_blank(200.0, 300.0, 1).unwrap();
+        std::fs::write(&file, bytes.as_ref()).unwrap();
+        let open = |session: &mut Session, path: &Path| {
+            let path = path.to_string_lossy().into_owned();
+            session.open(path.clone(), Some(path), bytes.clone(), None).unwrap()
+        };
+        let id = open(&mut session, &file);
+        let other = open(&mut session, &dir.join(composed));
+        let renamed = session.rename_file(id, "cafe\u{301}");
+        if one_name {
+            assert_eq!(renamed, Err(RenameError::TargetOpen(other)));
+            assert_eq!(names_in(&dir), ["first.pdf"], "the file has its old name again");
+            assert_eq!(session.get(id).unwrap().path.as_deref(), Some(file.to_string_lossy().as_ref()));
+        } else {
+            assert!(renamed.is_ok(), "two names where the folder tells the forms apart: {renamed:?}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -211,6 +211,11 @@ impl Automation {
                 "the same file is also open as document {}, which would save it under the old name again: close that one with doc_close, then rename",
                 other.0
             )),
+            // The name is free on disk, and the other document's next doc_save would write it.
+            pdfcraft_engine::RenameError::TargetOpen(other) => failed(format!(
+                "document {} saves to that name (its file is no longer on disk), so both would be saved to one file: close that one with doc_close or save it elsewhere with doc_save and a path, then rename, or pick another name",
+                other.0
+            )),
             e => failed(e),
         })?;
         let doc = self.session.get(id).ok_or_else(|| failed("the renamed document is no longer open"))?;
