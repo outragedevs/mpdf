@@ -127,30 +127,59 @@ pub fn spawn_template(doc: &mut Document, name: &str, at: usize, rename: bool) -
 /// shown template's page goes at the end of the document and is named in `/Pages`; a hidden
 /// one leaves the page tree, page and all, and is named in `/Templates` again. Showing a
 /// visible page, or hiding a hidden one, changes nothing.
+///
+/// A page may have more names than one in a tree, and every one of them moves with it: a name
+/// left behind in `/Pages` would name a page that is no page any more, and one left in
+/// `/Templates` a template that is in the document already. All of it is one change: when a
+/// name can't move (the other tree has it for another page, or has no one place for it), or
+/// the pages can't be written, the document is as it was.
 pub fn set_template_hidden(doc: &mut Document, name: &str, hidden: bool) -> Result<(), OrganizeError> {
+    // Worked out on a copy, which stands for the document only when all of it went through.
+    let mut with = doc.clone();
+    if set_hidden(&mut with, name, hidden)? {
+        *doc = with;
+    }
+    Ok(())
+}
+
+/// [`set_template_hidden`] on a document that is thrown away when this fails. Whether
+/// anything changed.
+fn set_hidden(doc: &mut Document, name: &str, hidden: bool) -> Result<bool, OrganizeError> {
     let (from, to): (&[u8], &[u8]) = if hidden { (b"Pages", b"Templates") } else { (b"Templates", b"Pages") };
-    // Looked for among every entry, not the listing's first [`MAX_NAMES`].
-    let (source, _) = all_entries(doc, from);
-    let Some((_, value)) = source.iter().find(|(key, _)| text(key) == name) else {
-        return if all_entries(doc, to).0.iter().any(|(key, _)| text(key) == name) {
-            Ok(())
-        } else {
-            Err(OrganizeError::Invalid(format!("the document has no template named {name}")))
-        };
+    let is = |key: &[u8]| text(key) == name;
+    let too_large = || {
+        OrganizeError::Invalid(format!(
+            "the document's list of templates is too large to go through (more than {MAX_TREE_WORK} entries), so template {name} can't be shown or hidden"
+        ))
     };
-    let page = value.as_ref().ok_or_else(|| OrganizeError::Invalid(format!("template {name} is not a page")))?;
+    // Looked for among every entry, not the listing's first [`MAX_NAMES`].
+    let page = match find_pair(doc, from, &mut |key, value| is(key).then(|| value.as_ref())) {
+        Found::Yes(page) => page.ok_or_else(|| OrganizeError::Invalid(format!("template {name} is not a page")))?,
+        Found::CutShort => return Err(too_large()),
+        Found::No => {
+            return match find_pair(doc, to, &mut |key, _| is(key).then_some(())) {
+                Found::Yes(()) => Ok(false),
+                Found::CutShort => Err(too_large()),
+                Found::No => Err(OrganizeError::Invalid(format!("the document has no template named {name}"))),
+            };
+        }
+    };
     let mut order = walk(doc)?;
-    // Where the page left the page tree (0-based), when it is hidden.
-    let mut removed = None;
+    let at = order.iter().position(|(r, _)| *r == page);
     if hidden {
-        let Some(at) = order.iter().position(|(r, _)| *r == page) else {
+        if at.is_none() {
             return Err(OrganizeError::Invalid(format!("template {name} is not a page of the document")));
-        };
-        removed = Some(at);
+        }
         if order.len() == 1 {
             return Err(OrganizeError::WouldRemoveAllPages);
         }
-        move_name(doc, name, from, to)?;
+    } else if at.is_some() {
+        return Err(OrganizeError::Invalid(format!("template {name} is already a page of the document")));
+    }
+    move_names(doc, name, page, from, to, &too_large)?;
+    // Where the page left the page tree (0-based), when it is hidden.
+    let removed = at.filter(|_| hidden);
+    if let Some(at) = removed {
         // Out of the tree, the page no longer inherits: it keeps what it showed with.
         let (_, inherited) = order.remove(at);
         doc.update_dict(page, |d| {
@@ -165,10 +194,6 @@ pub fn set_template_hidden(doc: &mut Document, name: &str, hidden: bool) -> Resu
             d.set(b"Type".to_vec(), Object::name("Template"));
         })?;
     } else {
-        if order.iter().any(|(r, _)| *r == page) {
-            return Err(OrganizeError::Invalid(format!("template {name} is already a page of the document")));
-        }
-        move_name(doc, name, from, to)?;
         doc.update_dict(page, |d| d.set(b"Type".to_vec(), Object::name("Page")))?;
         let attributes = fallback_attributes(&order);
         order.push((page, attributes));
@@ -183,47 +208,108 @@ pub fn set_template_hidden(doc: &mut Document, name: &str, hidden: bool) -> Resu
         Some(at) => crate::labels::PageChange::Removed(&[at]),
         None => crate::labels::PageChange::Inserted { at: shown, count: 1 },
     };
-    crate::labels::follow_pages(doc, change)
+    crate::labels::follow_pages(doc, change)?;
+    Ok(true)
 }
 
-/// Move the pair naming template `name` from the name dictionary's tree `from` to its tree
-/// `to`, both edited where they stand ([`name_tree`]): every other name, every node and every
-/// key a node has stays, also in a part of a tree that can't be read. The pair goes into `to`
-/// first, which is refused when that tree has no one place for it; then nothing is changed.
+/// Move every pair that names `page` from the name dictionary's tree `from` to its tree `to`
+/// (template `name` is one of them), both edited where they stand ([`name_tree`]): every other
+/// name, every node and every key a node has stays, also in a part of a tree that can't be
+/// read. Everything is checked before either tree changes; the pairs then go into `to` first,
+/// which is refused when that tree has no one place for one of them. The caller works on a
+/// copy of the document, and drops it then.
+///
+/// Guard: all the names of the page move, not the one that was asked for. A page with two
+/// names of which one moved would be named in both trees: a hidden page still listed as a
+/// visible one, which no reader finds among the pages.
 ///
 /// Guard: a name `to` already has for another page is not taken over. A document may name a
 /// visible page and a hidden template alike; moving one would put its page under the other's
 /// name, and the other page would lose its name (a hidden one could never be shown or copied
 /// again). That is refused before either tree is changed.
-fn move_name(doc: &mut Document, name: &str, from: &[u8], to: &[u8]) -> Result<(), OrganizeError> {
-    let is = |key: &[u8]| text(key) == name;
-    let Some((key, value)) = all_entries(doc, from).0.into_iter().find(|(key, _)| is(key)) else {
-        return Err(OrganizeError::Invalid(format!("the document has no template named {name}")));
-    };
+fn move_names(
+    doc: &mut Document,
+    name: &str,
+    page: ObjRef,
+    from: &[u8],
+    to: &[u8],
+    too_large: &dyn Fn() -> OrganizeError,
+) -> Result<(), OrganizeError> {
     let doing = if to == b"Pages" { "shown" } else { "hidden" };
-    let taken = || {
+    let taken = |alias: &str| {
         let other = if to == b"Pages" { "a visible page" } else { "a hidden template" };
         OrganizeError::Invalid(format!(
-            "the document also has {other} named {name}, which is a different page, so template {name} can't be {doing} without taking that name away; nothing was changed"
+            "the document also has {other} named {alias}, which is a different page, so template {name} can't be {doing} without taking that name away; nothing was changed"
         ))
     };
-    // Names are compared as text, as everywhere here: the same name written another way
-    // (UTF-16) is the same name.
-    let there: Vec<Object> = all_entries(doc, to).0.into_iter().filter(|(key, _)| is(key)).map(|(_, value)| value).collect();
-    if there.iter().any(|other| *other != value) {
-        return Err(taken());
+    // The names `from` has for the page, as written and as text. Names are compared as text,
+    // as everywhere here: the same name written another way (UTF-16) is the same name.
+    let mut aliases: Vec<(Vec<u8>, String)> = Vec::new();
+    let mut left = MAX_LISTED_NAME_BYTES;
+    let all = find_pair(doc, from, &mut |key, value| {
+        if value.as_ref() != Some(page) {
+            return None;
+        }
+        // Counted before the name is copied.
+        left = left.checked_sub(key.len()).filter(|_| aliases.len() < MAX_NAMES)?;
+        aliases.push((key.to_vec(), text(key)));
+        None::<()>
+    });
+    match all {
+        Found::No => {}
+        Found::CutShort => return Err(too_large()),
+        Found::Yes(()) => {}
     }
-    // The destination already names this very page: only the source's pair is left to go.
-    if there.is_empty() {
-        name_tree::insert_new(doc, to, key, value).map_err(|e| match e {
+    // One more name than is carried: found by asking once more, without copying any.
+    let mut names = 0usize;
+    let mut bytes = 0usize;
+    let over = find_pair(doc, from, &mut |key, value| {
+        if value.as_ref() == Some(page) {
+            names = names.saturating_add(1);
+            bytes = bytes.saturating_add(key.len());
+        }
+        (names > MAX_NAMES || bytes > MAX_LISTED_NAME_BYTES).then_some(())
+    });
+    if matches!(over, Found::Yes(())) {
+        return Err(OrganizeError::Invalid(format!(
+            "the page of template {name} has more than {MAX_NAMES} names (or more than 1 MiB of them), which is more than can be moved at once, so it can't be {doing}; nothing was changed"
+        )));
+    }
+    // What `to` has under those names: for another page it is a clash, for this page the
+    // name is there already and only `from`'s pair is left to go.
+    let wanted: HashSet<&str> = aliases.iter().map(|(_, alias)| alias.as_str()).collect();
+    let mut there: HashSet<String> = HashSet::new();
+    let clash = find_pair(doc, to, &mut |key, value| {
+        let alias = text(key);
+        if !wanted.contains(alias.as_str()) {
+            return None;
+        }
+        if value.as_ref() != Some(page) {
+            return Some(alias);
+        }
+        there.insert(alias);
+        None
+    });
+    match clash {
+        Found::Yes(alias) => return Err(taken(&alias)),
+        Found::CutShort => return Err(too_large()),
+        Found::No => {}
+    }
+    drop(wanted);
+    for (key, alias) in aliases {
+        // A name written twice (in two spellings, say) goes in once.
+        if !there.insert(alias.clone()) {
+            continue;
+        }
+        name_tree::insert_new(doc, to, key, Object::Ref(page)).map_err(|e| match e {
             NameTreeError::Cos(e) => OrganizeError::Cos(e),
             NameTreeError::Shape(what) => {
                 OrganizeError::Invalid(format!("the document's list of templates has {what}, so template {name} can't be shown or hidden"))
             }
-            NameTreeError::Taken => taken(),
+            NameTreeError::Taken => taken(&alias),
         })?;
     }
-    name_tree::remove(doc, from, is)?;
+    name_tree::remove_all(doc, from, |_, value| value.as_ref() == Some(page))?;
     Ok(())
 }
 
@@ -396,7 +482,9 @@ fn pair_under<T>(
 }
 
 /// Every (key, value) pair of the name dictionary's tree `key` that can be read, and whether
-/// those are all it holds ([`crate::import::name_tree_read`]), for the edits.
+/// those are all it holds ([`crate::import::name_tree_read`]): what the tests count the trees
+/// with.
+#[cfg(test)]
 fn all_entries(doc: &Document, key: &[u8]) -> (Vec<(Vec<u8>, Object)>, bool) {
     let Some(tree) = names(doc).and_then(|n| n.get(key).cloned()) else { return (Vec::new(), true) };
     let mut out = Vec::new();
@@ -405,6 +493,7 @@ fn all_entries(doc: &Document, key: &[u8]) -> (Vec<(Vec<u8>, Object)>, bool) {
 }
 
 /// The catalog's name dictionary.
+#[cfg(test)]
 fn names(doc: &Document) -> Option<Dict> {
     let catalog = doc.get(doc.root()?).as_dict()?.clone();
     doc.resolve(catalog.get(b"Names")?).as_dict().cloned()

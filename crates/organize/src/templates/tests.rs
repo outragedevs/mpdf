@@ -949,6 +949,126 @@ fn a_spawned_page_moves_the_label_ranges_after_it() {
     assert_eq!(crate::page_labels(&doc).unwrap(), ["i", "Appendix-1"]);
 }
 
+/// Two visible pages, the second named `Cover`, `Front` and (in UTF-16) `Title` in `/Pages`,
+/// among names of the first page; `templates` is the catalog's `/Templates` entry, if any.
+fn aliased(templates: &str) -> Document {
+    build(&[
+        &format!("<< /Type /Catalog /Pages 2 0 R /Names << /Pages 5 0 R {templates} >> >>"),
+        "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 /MediaBox [0 0 200 300] >>",
+        "<< /Type /Page /Parent 2 0 R >>",
+        "<< /Type /Page /Parent 2 0 R >>",
+        "<< /Kids [6 0 R 7 0 R] >>",
+        "<< /Limits [(Alpha) (Cover)] /Names [(Alpha) 3 0 R (Cover) 4 0 R] >>",
+        "<< /Limits [(Front) (Zed)] /Names [(Front) 4 0 R <FEFF005400690074006C0065> 4 0 R (Zed) 3 0 R] >>",
+        "<< /Names [(Hidden) 9 0 R] >>",
+        "<< /Type /Template >>",
+    ])
+}
+
+/// The names each tree has, as text, with the number of the object each names.
+fn named_in(doc: &Document, tree: &[u8]) -> Vec<(String, u32)> {
+    all_entries(doc, tree).0.iter().map(|(key, value)| (text(key), value.as_ref().map_or(0, |r| r.num))).collect()
+}
+
+fn names_of(pairs: &[(&str, u32)]) -> Vec<(String, u32)> {
+    pairs.iter().map(|(name, num)| ((*name).to_string(), *num)).collect()
+}
+
+/// A page with several names moves with all of them. Hiding it moved the one name that was
+/// asked for: the others stayed in `/Pages` for a page that was no page any more, so the
+/// template was listed as hidden and as visible at once. Showing it again brings all back.
+#[test]
+fn every_name_of_a_page_moves_with_it() {
+    for asked in ["Cover", "Front", "Title"] {
+        let mut doc = aliased("");
+        set_template_hidden(&mut doc, asked, true).unwrap();
+        assert_eq!(named_in(&doc, b"Pages"), names_of(&[("Alpha", 3), ("Zed", 3)]), "hiding {asked}");
+        assert_eq!(named_in(&doc, b"Templates"), names_of(&[("Cover", 4), ("Front", 4), ("Title", 4)]), "hiding {asked}");
+        assert_eq!(pages(&doc).unwrap().iter().map(|p| p.obj.num).collect::<Vec<_>>(), [3]);
+        let listed = templates(&doc);
+        assert_eq!(listed.iter().filter(|t| t.hidden).count(), 3, "{listed:?}");
+        assert!(template_pages(&doc).iter().take(3).all(|page| page.as_ref().is_some_and(|page| page.at.is_none())));
+        assert_eq!(page_count(&reopen(&doc)).unwrap(), 1);
+        // And back, by any of its names.
+        set_template_hidden(&mut doc, "Front", false).unwrap();
+        assert_eq!(named_in(&doc, b"Templates"), [], "showing after hiding {asked}");
+        let mut visible = named_in(&doc, b"Pages");
+        visible.sort();
+        assert_eq!(visible, names_of(&[("Alpha", 3), ("Cover", 4), ("Front", 4), ("Title", 4), ("Zed", 3)]));
+        assert_eq!(pages(&doc).unwrap().iter().map(|p| p.obj.num).collect::<Vec<_>>(), [3, 4]);
+        assert_eq!(page_count(&reopen(&doc)).unwrap(), 2);
+    }
+}
+
+/// When one of a page's names can't move, none does: the other tree has that name for another
+/// page, or has no one place for it. The document is as it was, not with some names moved.
+#[test]
+fn names_that_cannot_all_move_stay_where_they_are() {
+    let state = |doc: &Document| {
+        let objects: Vec<Object> = doc.object_numbers().into_iter().map(|n| doc.get(ObjRef::new(n, 0)).as_ref().clone()).collect();
+        (named_in(doc, b"Templates"), named_in(doc, b"Pages"), page_count(doc).unwrap(), objects)
+    };
+    // `/Templates` has `Title` for another page (the last of the page's names to be moved),
+    // and then a leaf whose pairs can't be told apart, where `Front` would belong.
+    for (what, templates, why) in [
+        ("a name taken", "/Templates << /Names [(Title) 9 0 R] >>", "named Title"),
+        (
+            "a name without a place",
+            "/Templates << /Kids [<< /Limits [(Dog) (Zebra)] /Names [(Dog) 9 0 R /Odd 9 0 R (Zebra) 9 0 R] >>] >>",
+            "can't be shown or hidden",
+        ),
+    ] {
+        let mut doc = aliased(templates);
+        let before = state(&doc);
+        let refused = set_template_hidden(&mut doc, "Cover", true).unwrap_err();
+        assert!(matches!(&refused, OrganizeError::Invalid(said) if said.contains(why)), "{what}: {refused:?}");
+        assert_eq!(state(&doc), before, "{what}: nothing changed");
+        assert!(!doc.is_modified(), "{what}");
+    }
+}
+
+/// A hostile file names one page in both trees at once, under different names. Hiding it by
+/// its visible name moves that name to the hidden ones, where the other is already. Showing it
+/// by its hidden name is refused, as it is a page of the document already, and changes
+/// nothing; hiding by the hidden name changes nothing either.
+#[test]
+fn a_page_named_in_both_trees_is_never_left_worse() {
+    let both = || aliased("/Templates << /Names [(Other) 4 0 R] >>");
+    let mut doc = both();
+    let before = (named_in(&doc, b"Templates"), named_in(&doc, b"Pages"));
+    let refused = set_template_hidden(&mut doc, "Other", false).unwrap_err();
+    assert!(refused.to_string().contains("already a page of the document"), "{refused}");
+    set_template_hidden(&mut doc, "Other", true).unwrap();
+    assert_eq!((named_in(&doc, b"Templates"), named_in(&doc, b"Pages")), before);
+    assert!(!doc.is_modified());
+    set_template_hidden(&mut doc, "Cover", true).unwrap();
+    assert_eq!(named_in(&doc, b"Pages"), names_of(&[("Alpha", 3), ("Zed", 3)]));
+    let mut hidden = named_in(&doc, b"Templates");
+    hidden.sort();
+    assert_eq!(hidden, names_of(&[("Cover", 4), ("Front", 4), ("Other", 4), ("Title", 4)]));
+    assert_eq!(page_count(&reopen(&doc)).unwrap(), 1);
+    // A copy of it is still made by any of its names.
+    assert_eq!(spawn_template(&mut doc, "Other", 1, false).unwrap(), 1);
+    assert_eq!(page_count(&doc).unwrap(), 2);
+}
+
+/// A deleted page takes its names in `/Pages` with it: they named a visible page that was
+/// none, listed as a template that could be neither hidden nor found among the pages. Hidden
+/// templates and the names of the pages that stay are as they were.
+#[test]
+fn a_deleted_page_takes_its_names_with_it() {
+    let mut doc = aliased("/Templates 8 0 R");
+    crate::delete_pages(&mut doc, &[1]).unwrap();
+    assert_eq!(named_in(&doc, b"Pages"), names_of(&[("Alpha", 3), ("Zed", 3)]));
+    assert_eq!(named_in(&doc, b"Templates"), names_of(&[("Hidden", 9)]));
+    assert_eq!(templates(&doc).iter().filter(|t| !t.hidden).count(), 2);
+    assert!(template_pages(&doc).iter().skip(1).all(|page| page.as_ref().is_some_and(|page| page.at == Some(0))));
+    let saved = reopen(&doc);
+    let page_objects =
+        saved.object_numbers().into_iter().filter(|n| saved.get(ObjRef::new(*n, 0)).as_dict().is_some_and(|d| d.name(b"Type") == Some(b"Page")));
+    assert_eq!(page_objects.count(), 1, "the deleted page is not in the saved file");
+}
+
 /// A listing ends at what it lists: the tree is gone through to the last name listed and no
 /// further, and no more of the names is copied than that. The whole tree used to be read,
 /// every name and value of it copied, and the result cut afterwards.
@@ -989,7 +1109,7 @@ fn a_listing_reads_no_more_of_a_tree_than_it_lists() {
 
 /// A tree whose nodes are written in the array that is their own `/Kids`: every level comes by
 /// every node again, which the seen-set (of objects) does not see. Listing and looking up end
-/// after a bounded count of nodes.
+/// after a bounded count of nodes, and an edit says the tree is too large.
 #[test]
 fn a_tree_of_nodes_that_are_their_own_kids_ends() {
     let mut doc = build(&[
@@ -1004,4 +1124,23 @@ fn a_tree_of_nodes_that_are_their_own_kids_ends() {
     // The reader that takes a whole tree in ends too, and says it has not got all of it.
     let (read, whole) = all_entries(&doc, b"Templates");
     assert!(!whole && read.len() < 1 << 22, "{} pairs", read.len());
+    let refused = set_template_hidden(&mut doc, "Nope", false).unwrap_err();
+    assert!(refused.to_string().contains("too large to go through"), "{refused}");
+    assert!(!doc.is_modified());
+}
+
+/// More names for one page than are moved at once: refused, with nothing changed.
+#[test]
+fn a_page_with_too_many_names_is_not_moved() {
+    let names: String = (0..MAX_NAMES + 1).map(|i| format!("(N{i:05}) 4 0 R ")).collect();
+    let mut doc = build(&[
+        &format!("<< /Type /Catalog /Pages 2 0 R /Names << /Pages << /Names [{names}] >> >> >>"),
+        "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 /MediaBox [0 0 200 300] >>",
+        "<< /Type /Page /Parent 2 0 R >>",
+        "<< /Type /Page /Parent 2 0 R >>",
+    ]);
+    let refused = set_template_hidden(&mut doc, "N00007", true).unwrap_err();
+    assert!(refused.to_string().contains("more than 4096 names"), "{refused}");
+    assert!(!doc.is_modified());
+    assert_eq!(page_count(&doc).unwrap(), 2);
 }

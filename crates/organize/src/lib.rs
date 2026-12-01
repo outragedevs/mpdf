@@ -297,6 +297,11 @@ pub fn delete_pages(doc: &mut Document, indices: &[usize]) -> Result<(), Organiz
         }
     }
     drop_widgets(doc, widgets)?;
+    // A name the name dictionary's `/Pages` has for a deleted page goes with it (§7.7.4): it
+    // would name a visible page that is none, and keep the page in the saved file. A hidden
+    // template (`/Templates`) is no page of the document and is not touched.
+    let named: std::collections::HashSet<ObjRef> = gone.iter().copied().collect();
+    pdfcraft_model::name_tree::remove_all(doc, b"Pages", |_, value| value.as_ref().is_some_and(|page| named.contains(&page)))?;
     drop_destinations_to(doc, &gone, &keep)?;
     for r in gone {
         doc.free(r);
