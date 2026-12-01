@@ -142,6 +142,7 @@ impl Session {
         let today = self.today();
         let js_off = self.js_off;
         let highlight = self.field_highlight;
+        let automatic_scripts = self.automatic_scripts;
         let xfa_time_scale = self.xfa_time_scale.unwrap_or(1);
         let doc = self.doc_mut(id)?;
         // An edit must never read globals from a completed-but-unapplied button invocation.
@@ -179,6 +180,7 @@ impl Session {
         if !js_off && uses_scripts(&edit) {
             let mut runner = js::JsRunner::new(&next, &name, highlight);
             runner.runtime = doc.js_runtime.clone();
+            runner.automatic_scripts = automatic_scripts;
             runner.doc.zoom = doc.js_zoom;
             runner.doc.page = doc.js_page;
             runner.doc.layers = crate::live_scripts::js_layers(&doc.info);

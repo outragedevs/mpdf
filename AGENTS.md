@@ -31,7 +31,11 @@ disagree, this section wins.
   (`Session::set_automatic_scripts`; the one gate is `Session::runs_unasked` in
   `crates/engine/src/live_scripts.rs`). Scripts the reader asks for (a button, a link, a field
   being clicked, focused or filled in, the console, the `js_*` tools) are not affected. New
-  code that runs a document's script unasked asks that gate first. The one deliberate exception is an XFA
+  code that runs a document's script unasked asks that gate first. The document-level scripts
+  still run, inside the first script the reader asks for, because buttons call what they
+  define; they get none of that script's rights: they may change the form and nothing else, and
+  with the setting off what they show or ask of the viewer goes to the console
+  (`settle_initializer` in `crates/engine/src/js.rs`). The one deliberate exception is an XFA
   form's opening scripts (`xfa::on_open` in `crates/engine/src/open.rs`): they run with this
   setting off, because the form is not laid out or filled correctly without them, and only the
   main JavaScript switch stops them. With the setting off they change the form alone; their

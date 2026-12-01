@@ -7629,12 +7629,18 @@ fn active_xfa_does_not_run_pdf_container_scripts_but_keeps_requested_alerts() {
     // Saved XFA keeps its container scripts for inspection, but does not execute them.
     let saved = s.get(id).unwrap().bytes.clone();
     let reopened = s.open("saved.pdf", None, saved, None).unwrap();
-    assert!(s.run_javascript(reopened, "", None).unwrap().alerts.is_empty());
+    // Whether the container script ran: nobody asked for it, so with automatic scripts off its
+    // message goes to the console and is not shown (`settle_initializer`).
+    let ran = |o: js::Outcome| {
+        assert!(o.alerts.is_empty(), "{:?}", o.alerts);
+        o.console.iter().any(|l| l.contains("requires a newer version of Adobe Acrobat"))
+    };
+    assert!(!ran(s.run_javascript(reopened, "", None).unwrap()));
     // Making the form static restores the ordinary PDF context; undo restores XFA's.
     s.apply(id, Edit::XfaToStatic).unwrap();
-    assert_eq!(s.run_javascript(id, "", None).unwrap().alerts.len(), 1);
+    assert!(ran(s.run_javascript(id, "", None).unwrap()));
     s.undo(id).unwrap();
-    assert!(s.run_javascript(id, "", None).unwrap().alerts.is_empty());
+    assert!(!ran(s.run_javascript(id, "", None).unwrap()));
 }
 
 #[test]

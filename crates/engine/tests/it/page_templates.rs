@@ -265,3 +265,62 @@ fn a_documents_own_actions_may_not_change_the_pages() {
     s.run_javascript(id, "getTemplate('More').hidden = false;", None).unwrap();
     assert_eq!(pages(&s, id), 2);
 }
+
+/// [`form`] without the field script, and with a document-level script that defines a function
+/// and then acts by itself: it shows the template, shows a message, zooms, asks to print and to
+/// open a web page, and fills in `Name`.
+fn self_starting() -> Vec<u8> {
+    let bodies = [
+        "<< /Type /Catalog /Pages 2 0 R /Names << /Templates 6 0 R /JavaScript 11 0 R >> /AcroForm << /Fields [7 0 R 10 0 R] /DA (/Helv 0 Tf 0 g) >> >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 200 300] >>",
+        "<< /Type /Page /Parent 2 0 R /Contents 4 0 R /Resources << /Font << /F1 9 0 R >> >> /Annots [10 0 R] >>",
+        "<< /Length 40 >>\nstream\nBT /F1 12 Tf 20 20 Td (Visible) Tj ET\nendstream",
+        "<< /Type /Template /Contents 8 0 R /Resources << /Font << /F1 9 0 R >> >> /Annots [7 0 R] >>",
+        "<< /Names [(More) 5 0 R] >>",
+        "<< /FT /Tx /T (Extra) /Subtype /Widget /Rect [20 100 180 120] /P 5 0 R >>",
+        "<< /Length 41 >>\nstream\nBT /F1 12 Tf 20 20 Td (Template) Tj ET\nendstream",
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        "<< /FT /Tx /T (Name) /Subtype /Widget /Rect [20 200 180 220] /P 3 0 R >>",
+        "<< /Names [(init) 12 0 R] >>",
+        "<< /S /JavaScript /JS (function seven\\(\\) { return 7; } getTemplate\\('More'\\).hidden = false; app.alert\\('Hello'\\); this.zoom = 200; this.print\\(\\); app.launchURL\\('https://example.invalid/'\\); getField\\('Name'\\).value = 'set';) >>",
+    ];
+    pdf(&bodies)
+}
+
+/// A document's realm starts with the first script that runs in it, and the document-level
+/// scripts run then, inside that script's run. With automatic scripts off that is the first
+/// script the reader asks for, and what the document scripts ask for used to be done with that
+/// script's rights: `1+1` in the console showed a hidden template page. Nobody asked for them:
+/// they keep what they define and may change the form, and that is all.
+#[test]
+fn the_document_scripts_get_none_of_the_rights_of_the_script_that_started_them() {
+    let mut s = Session::new();
+    assert!(!s.automatic_scripts());
+    let id = s.open("self.pdf", None, Arc::new(self_starting()), None).expect("opens");
+    assert!(s.take_js_output(id).is_empty(), "nothing runs on opening");
+    let o = s.run_javascript(id, "1+1", None).unwrap();
+    assert_eq!((o.error.clone(), o.result.as_deref()), (None, Some("2")));
+    assert_eq!(pages(&s, id), 1, "the document script showed a template page");
+    assert!(s.get(id).unwrap().templates()[0].hidden);
+    assert!(o.alerts.is_empty(), "its message is not shown: {:?}", o.alerts);
+    assert!(o.requests.is_empty(), "the viewer does nothing for it: {:?}", o.requests);
+    let said = |what: &str| o.console.iter().any(|l| l.contains("opening scripts") && l.contains(what));
+    assert!(said("may change the pages") && said("Hello") && said("Zoom") && said("Print") && said("LaunchUrl"), "{:?}", o.console);
+    // The form alone: the value it set is there, and what it defined is there for a button.
+    assert_eq!(s.get(id).unwrap().form.iter().find(|f| f.name == "Name").map(|f| f.value.clone()), Some(vec!["set".to_string()]));
+    assert_eq!(s.run_javascript(id, "seven()", None).unwrap().result.as_deref(), Some("7"));
+    // Asked for, the page is shown, and the realm's second script has no document scripts in it.
+    let o = s.run_javascript(id, "getTemplate('More').hidden = false; this.zoom = 150;", None).unwrap();
+    assert_eq!(pages(&s, id), 2);
+    assert_eq!(o.requests, [pdfcraft_engine::js::Request::Zoom(150.0)]);
+
+    // With automatic scripts on they run on opening, with what an opening script may have: the
+    // message, the zoom, the form. No page, no printing, no web page.
+    let mut s = Session::new();
+    s.set_automatic_scripts(true);
+    let id = s.open("self.pdf", None, Arc::new(self_starting()), None).expect("opens");
+    let out = s.take_js_output(id);
+    assert_eq!(pages(&s, id), 1);
+    assert_eq!(out.alerts.iter().map(|a| a.text.as_str()).collect::<Vec<_>>(), ["Hello"]);
+    assert_eq!(out.requests, [pdfcraft_engine::js::Request::Zoom(200.0)]);
+}

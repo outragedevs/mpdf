@@ -31,6 +31,20 @@ pub(crate) fn has_host() -> bool {
 pub(crate) fn set_host(host: Option<Sender<InteractiveEvent>>) {
     HOST.with(|h| *h.borrow_mut() = host.map(|h| (h, 0)));
 }
+thread_local! { static MUTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+/// While it lives, prompts on this worker are not shown and answer as a cancelled one does.
+pub(crate) struct Muted(());
+impl Drop for Muted {
+    fn drop(&mut self) {
+        MUTED.with(|m| m.set(false));
+    }
+}
+/// Keep this worker's prompts from the reader until the guard is dropped: for scripts nobody
+/// asked for that run inside a run somebody did ask for (the document scripts of a new realm).
+pub(crate) fn mute() -> Muted {
+    MUTED.with(|m| m.set(true));
+    Muted(())
+}
 /// Charge one prompt to the invocation's budget: the channel to send it on, if the worker has one.
 fn reserve() -> JsResult<Option<Sender<InteractiveEvent>>> {
     HOST.with(|h| {
@@ -45,6 +59,9 @@ fn reserve() -> JsResult<Option<Sender<InteractiveEvent>>> {
 }
 /// Send a bounded prompt and await its reply, treating disconnect/timeout as cancellation.
 pub(crate) fn ask(prompt: Prompt) -> JsResult<Option<String>> {
+    if MUTED.with(std::cell::Cell::get) {
+        return Ok(None);
+    }
     let Some(sender) = reserve()? else { return Ok(None) };
     let (tx, rx) = mpsc::channel();
     sender.send(InteractiveEvent::Prompt(prompt, tx)).map_err(|_| error("interactive host closed"))?;

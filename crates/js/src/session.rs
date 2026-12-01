@@ -187,6 +187,9 @@ impl Realm {
         let link = job.event.kind == "Link";
         let Some(ctx) = self.context.as_mut() else { return failed("script realm unavailable".into()) };
         let (mut out, saved) = if initialize {
+            // Nobody asked for the document scripts: they show no dialog and wait for no
+            // answer, here as when they run on opening, whatever script this run is for.
+            let muted = crate::interaction::mute();
             let mut initial = crate::run::run_in_context(
                 ctx,
                 "",
@@ -205,6 +208,7 @@ impl Realm {
                 },
                 Limits::default(),
             );
+            drop(muted);
             if initial.execution_refused {
                 return initial;
             }
@@ -243,12 +247,14 @@ impl Realm {
                     out.changed.push(field);
                 }
             }
-            initial.alerts.append(&mut out.alerts);
-            out.alerts = initial.alerts;
+            // What the document scripts showed and asked for stays apart from the script's own:
+            // merged, it would be done with the rights of the script the reader asked for (a
+            // template page shown by `1+1` in the console).
+            if !initial.alerts.is_empty() || !initial.requests.is_empty() {
+                out.initial = Some(Box::new(crate::Initial { alerts: initial.alerts, requests: initial.requests }));
+            }
             initial.console.append(&mut out.console);
             out.console = initial.console;
-            initial.requests.append(&mut out.requests);
-            out.requests = initial.requests;
             out.doc_errors = initial.doc_errors;
             if out.error.is_none() {
                 out.error = initial.error;
@@ -708,6 +714,37 @@ mod tests {
         assert!(s.run(fire(1), &[]).changed.is_empty(), "a cleared timer runs nothing");
     }
     #[test]
+    /// The document scripts run inside the first job of a realm. What they showed and asked for
+    /// is reported apart from the job's own, and they show no dialog: nobody asked for them.
+    fn document_scripts_requests_and_messages_stay_apart_from_the_jobs() {
+        let mut s = ScriptSession::default();
+        let mut first = job("app.beep(); app.alert('mine'); answered;");
+        first.doc_scripts = vec!["var answered = app.alert('theirs', 0, 2); this.print(); app.response('name?');".into()];
+        let rx = s.start(first.clone()).unwrap();
+        let mut prompts = Vec::new();
+        let out = loop {
+            match rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap() {
+                InteractiveEvent::Prompt(p, reply) => {
+                    prompts.push(p);
+                    let _ = reply.send(Some("1".into()));
+                }
+                InteractiveEvent::Complete(out) => break out,
+            }
+        };
+        s.acknowledge_completion();
+        assert_eq!(out.error, None);
+        assert_eq!(prompts.len(), 1, "only the job's own alert is asked: {prompts:?}");
+        assert_eq!(out.result.as_deref(), Some("3"), "the document scripts' Yes/No answered itself");
+        assert_eq!(out.requests, [crate::Request::Beep]);
+        assert_eq!(out.alerts.iter().map(|a| a.text.as_str()).collect::<Vec<_>>(), ["mine"]);
+        let initial = out.initial.unwrap();
+        assert_eq!(initial.requests, [crate::Request::Print]);
+        assert_eq!(initial.alerts.iter().map(|a| a.text.as_str()).collect::<Vec<_>>(), ["theirs"]);
+        // The realm is started: the next job has nothing of theirs.
+        let next = s.run(Job { script: "app.beep();".into(), ..first }, &[]);
+        assert_eq!(next.initial, None);
+    }
+    #[test]
     /// A document keeps at most 64 timers, a timer runs at most every 10 ms, a one-off run keeps
     /// none, and changed document scripts start a realm without the old timers.
     fn timers_are_bounded_and_belong_to_one_realm() {
@@ -1141,7 +1178,9 @@ mod reset_budget_tests {
         };
         let out = runtime.run(job.clone(), &[]);
         assert!(out.reset_limit_exceeded);
-        assert_eq!(out.requests.iter().filter(|r| matches!(r, crate::Request::Reset(_))).count(), 64);
+        // The document scripts' resets are theirs, the job's own was one too many.
+        assert_eq!(out.initial.iter().flat_map(|i| &i.requests).filter(|r| matches!(r, crate::Request::Reset(_))).count(), 64);
+        assert!(out.requests.is_empty(), "{:?}", out.requests);
         job.script = "resetForm();true;".into();
         let out = runtime.run(job, &[]);
         assert!(!out.reset_limit_exceeded);

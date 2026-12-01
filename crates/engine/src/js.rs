@@ -511,6 +511,10 @@ pub struct JsRunner {
     pub doc_scripts: Vec<String>,
     pub output: JsOutput,
     pub(crate) refused: Option<String>,
+    /// Whether the document's own scripts run unasked ([`Session::set_automatic_scripts`]): what
+    /// the document-level scripts may show and ask for when a field's script starts the realm
+    /// ([`settle_initializer`]).
+    pub(crate) automatic_scripts: bool,
     pub(crate) callbacks_touched_realm: bool,
     #[cfg(not(target_arch = "wasm32"))]
     callback_started: Option<std::time::Instant>,
@@ -643,6 +647,7 @@ impl JsRunner {
             doc_scripts,
             output: JsOutput::default(),
             refused: None,
+            automatic_scripts: false,
             callbacks_touched_realm: false,
             #[cfg(not(target_arch = "wasm32"))]
             callback_started: None,
@@ -749,6 +754,8 @@ impl Scripts for JsRunner {
             Ok(mut runtime) => runtime.run(job, &[]),
             Err(_) => Outcome { execution_refused: true, error: Some("document script runtime is unavailable".into()), ..Default::default() },
         };
+        let mut o = o;
+        settle_initializer(&mut o, self.automatic_scripts);
         self.callbacks_touched_realm |= !o.realm_untouched;
         self.output.absorb(&o);
         if o.execution_refused || o.reset_limit_exceeded || o.calculation_limit_exceeded {
@@ -917,6 +924,63 @@ impl DocumentScriptEvent {
 fn unasked_requests(requests: &mut Vec<Request>) {
     requests
         .retain(|r| matches!(r, Request::Highlight(_) | Request::Zoom(_) | Request::Focus(_) | Request::FocusField { .. } | Request::GoToPage(_)));
+}
+
+/// Decide what becomes of what the document-level scripts showed and asked for when they ran
+/// inside another script's run ([`Outcome::initial`]): a
+/// retained realm runs them in the first script after it starts, and with automatic scripts off
+/// that is the first script the reader asks for. Nobody asked for *them*, so they get none of
+/// that script's rights (`why/live-scripts-off.md`):
+///
+/// - they never add or show a page from a template, as no unasked script does;
+/// - a `resetForm` stays, as do the fields they changed: the form alone;
+/// - with automatic scripts on (`automatic`) they are the opening scripts, late: their messages
+///   are shown and the viewer may highlight, zoom, focus a field and go to a page for them
+///   ([`unasked_requests`]); anything else is dropped;
+/// - with automatic scripts off, their messages and everything else they asked the viewer for
+///   go to the console and are not done.
+///
+/// What they define stays in the realm either way: a button's script calls it.
+///
+/// Takes it out of the outcome, so it does nothing when called again.
+pub(crate) fn settle_initializer(o: &mut Outcome, automatic: bool) {
+    let Some(initial) = o.initial.take() else { return };
+    let pdfcraft_js::Initial { alerts, requests } = *initial;
+    if o.execution_refused {
+        return;
+    }
+    let mut notes = Vec::new();
+    if automatic {
+        let mut shown = alerts;
+        shown.append(&mut o.alerts);
+        o.alerts = shown;
+    } else {
+        notes.extend(
+            alerts.into_iter().map(|a| format!("The document's opening scripts' message, not shown while automatic scripts are off: {}", a.text)),
+        );
+    }
+    let mut kept = Vec::new();
+    let mut pages = false;
+    for r in requests {
+        match r {
+            Request::Reset(_) => kept.push(r),
+            Request::SpawnTemplate { .. } | Request::SetTemplateHidden { .. } => pages = true,
+            Request::Highlight(_) | Request::Zoom(_) | Request::Focus(_) | Request::FocusField { .. } | Request::GoToPage(_) if automatic => {
+                kept.push(r)
+            }
+            _ if automatic => {}
+            r => notes.push(format!("The document's opening scripts asked for {r:?}; while automatic scripts are off they may only change the form")),
+        }
+    }
+    if pages {
+        notes.push(
+            "The document's opening scripts, which nobody asked for, asked to add or show a page from a template; only a button's click, a link or the console may change the pages"
+                .into(),
+        );
+    }
+    kept.append(&mut o.requests);
+    o.requests = kept;
+    o.console.extend(notes);
 }
 
 impl Session {
@@ -1328,6 +1392,9 @@ impl Session {
         opening: bool,
         page_edits: PageEdits,
     ) -> Result<Outcome, EditError> {
+        // First of all: what the document scripts asked for, if this run started the realm, has
+        // none of this script's rights.
+        settle_initializer(&mut o, self.automatic_scripts);
         if o.execution_refused {
             o.changed.clear();
             o.requests.clear();
@@ -1870,6 +1937,7 @@ impl Session {
         let (job, states) = self.link_job(id, page, index)?;
         let runtime = self.get(id).ok_or(EditError::NoDocument)?.js_runtime.clone();
         let mut o = runtime.lock().map_err(|_| EditError::Invalid("document script runtime is unavailable".into()))?.run(job, answers);
+        settle_initializer(&mut o, self.automatic_scripts);
         drop_failed_link_effects(&mut o);
         self.keep_read_only_link_requests(id, &states, &mut o);
         let discard = o.execution_refused && !o.realm_untouched;
@@ -1993,6 +2061,7 @@ impl Session {
 
     /// Apply a current worker result, or discard it and reset the realm when the document changed.
     pub fn finish_javascript(&mut self, p: PendingScript, mut out: Outcome) -> Result<Outcome, EditError> {
+        settle_initializer(&mut out, self.automatic_scripts);
         if p.link {
             drop_failed_link_effects(&mut out);
         }

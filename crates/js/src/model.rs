@@ -375,6 +375,19 @@ impl Panel {
     }
 }
 
+/// What the document-level scripts showed and asked the viewer for when a run had to run them
+/// first (a retained realm runs them inside the first script after it starts). Nobody asked
+/// for those scripts, whatever script the run was for, so this is kept apart from
+/// [`Outcome::alerts`] and [`Outcome::requests`]: the caller decides what an unasked script may
+/// have of it, and must not give it the rights of the script that was asked for. The fields
+/// they changed are in [`Outcome::changed`], their console lines in [`Outcome::console`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Initial {
+    /// The messages they showed, in order.
+    pub alerts: Vec<Message>,
+    pub requests: Vec<Request>,
+}
+
 /// What running a script did.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Outcome {
@@ -401,6 +414,9 @@ pub struct Outcome {
     pub alerts: Vec<Message>,
     pub console: Vec<String>,
     pub requests: Vec<Request>,
+    /// What the document-level scripts showed and asked for when this run had to run them
+    /// first, if anything ([`Initial`]).
+    pub initial: Option<Box<Initial>>,
     /// The script's error (syntax error, exception, or a limit reached), if it failed.
     pub error: Option<String>,
     /// Errors in the document-level scripts that ran first. Each is a script of its own: one
