@@ -642,20 +642,25 @@ fn tiff_directories(bytes: &[u8]) -> Result<craft_image_codecs::TiffInfo, craft_
 /// second time for an orientation it then does not apply; called once a page, a scan of n pages
 /// costs 2·n² directory visits, and n² still when each page is opened by its number
 /// ([`craft_image_codecs::TiffBands::open`]). The page is opened from the list instead
-/// (`TiffBands::open_listed`, which mPDF's fork of craft-libs adds: `why/renderer-fork.md`), so
-/// reading it costs its own directory and a whole file one walk and a directory a page. The
+/// (`TiffBands::open_counted`, which mPDF's fork of craft-libs adds: `why/renderer-fork.md`), so
+/// reading it costs its own directory and a whole file one walk and a directory a page.
+/// `pages` is how many pages the list holds ([`tiff_document_pages`], which is what
+/// [`craft_image_codecs::TiffInfo::page_count`] counts), counted once by the caller: the codec
+/// tells with it whether the file holds more pages than this one, and opening a page from the
+/// list alone (`TiffBands::open_listed`) counts the whole list again for every page. The
 /// bands it decodes are put together into the one image the page is embedded from; the extra
 /// samples of a page (spot channels), which nothing here embeds, are not read.
 fn tiff_page_as_stored(
     bytes: &[u8],
     info: &craft_image_codecs::TiffInfo,
+    pages: usize,
     page: usize,
     limits: &craft_image_codecs::Limits,
 ) -> Result<craft_image_codecs::Image, craft_image_codecs::CodecError> {
     use craft_image_codecs::CodecError;
     #[cfg(test)]
     TIFF_DIRECTORY_VISITS.with(|c| c.set(c.get().saturating_add(1)));
-    let mut bands = craft_image_codecs::TiffBands::open_listed(bytes, info, page, limits)?;
+    let mut bands = craft_image_codecs::TiffBands::open_counted(bytes, info, pages, page, limits)?;
     let (w, h) = bands.dimensions();
     let (layout, sample) = (bands.layout(), bands.sample_type());
     // On 64-bit targets the bands are held to `max_alloc` one group at a time; the page is kept
@@ -712,7 +717,7 @@ fn tiff_pages_within(name: &str, bytes: &[u8], wanted: usize, budget: usize) -> 
         if out.len() >= wanted {
             break;
         }
-        let img = tiff_page_as_stored(bytes, &info, idx, &opts.limits).map_err(|e| bad(e.to_string()))?;
+        let img = tiff_page_as_stored(bytes, &info, readable, idx, &opts.limits).map_err(|e| bad(e.to_string()))?;
         // Strips or tiles the file does not have decode to an empty part of the page. Embedding
         // that would publish a damaged scan as a whole one: the file is refused, with the page.
         if cut_off(&img) {

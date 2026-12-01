@@ -19,12 +19,13 @@ Review upstream changes before replacing the snapshot and run the lifecycle and 
 ## mPDF's craft-libs fork: three rendering fixes and a TIFF page opener
 
 `hayro-interpret`, `hayro-syntax` and `craft-image-codecs` resolve to outragedevs/craft-libs
-`a88253914ee87297c0a0608bbe0ab81436b5a04a` (branch `mpdf/render-fixes`), which is
+`d9c8319cf555eb11a33dba68e2cbf1190e8c5e82` (branch `mpdf/render-fixes`), which is
 storytold/craft-libs `9eb02be84f21898e247daeb2af5827c9fe85a3a0`, the revision `craft-pdf` and
-the other Hayro packages stay pinned to, plus four commits. The first three restore what the
+the other Hayro packages stay pinned to, plus five commits. The first three restore what the
 reader vendored here until 0.21.1 did and the shared one no longer does; the fork's
-`vendor/README.craft-reader.md` records them under "mPDF patches". The fourth lets a TIFF page
-be opened from a list of the file's directories made once (`why/renderer-fork.md`).
+`vendor/README.craft-reader.md` records them under "mPDF patches". The last two let a TIFF
+page be opened from a list of the file's directories made, and counted, once
+(`why/renderer-fork.md`).
 
 | Commit | Files | Change |
 |---|---|---|
@@ -32,13 +33,14 @@ be opened from a list of the file's directories made once (`why/renderer-fork.md
 | `345a90f87` | hayro-interpret `interpret/text.rs` | Text in rendering modes 2 and 6 knocks its fill out under its stroke (ISO 32000-2 §11.7.4.4). Test: `it::fill_stroke_knockout` |
 | `52d200ab8` | hayro-syntax `page.rs`, hayro-interpret `x_object.rs` | A form without `/Resources` nested in a form reads named `/Properties` from the page (ISO 32000-2 §7.8.3). Tests: `it::named_form_properties` |
 | `a88253914` | craft-image-codecs `codecs/tiff/decode.rs` | `TiffBands::open_listed` opens a page from a `TiffInfo` already made, checked as `TiffBands::open` checks it, without listing the file's directories again. Tests: `it::tiff_bands::a_page_opened_from_a_list_is_the_same_page_without_listing_again`, `it::tiff_bands::a_list_that_does_not_fit_the_bytes_is_refused_or_read_as_the_file_stands` |
+| `d9c8319cf` | craft-image-codecs `codecs/tiff/decode.rs`, `codecs/tiff_ifd.rs` | `TiffBands::open_counted` is `open_listed` for a caller that has counted the list's pages: `open_listed` counts them for the `MorePages` warning of every page it opens, going over the whole list each time. Test: `codecs::tiff::decode::tests::pages_opened_with_their_count_given_do_not_count_the_list_again` |
 
 No asset and no licence file differs from the storytold revision. `craft-image-codecs` is a git
 dependency, so the crates of the repository it is built with (`craft-dds`, `craft-jpeg`,
 `craft-metadata`, `craft-tiff`) resolve to the fork with it; the fork does not change them, and
 they are the sources of storytold `a7c6c9d61`, where `craft-image-codecs` was pinned before.
 `cargo xtask pdf-deps` accepts the fork for these packages only, at this revision. When the
-storytold pin moves, rebase the four commits onto the new revision first and move the pins
+storytold pin moves, rebase the five commits onto the new revision first and move the pins
 together.
 
 ## Window-stack provenance after the egui 0.37 migration

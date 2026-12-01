@@ -12,7 +12,7 @@ const SHARED_REV: &str = "9eb02be84f21898e247daeb2af5827c9fe85a3a0";
 /// come from it, with the crates of [`FORK_COMPANIONS`]; a pinned package that is not named
 /// there is still refused from any source but storytold's.
 const FORK_URL: &str = "https://github.com/outragedevs/craft-libs.git";
-const FORK_REV: &str = "a88253914ee87297c0a0608bbe0ab81436b5a04a";
+const FORK_REV: &str = "d9c8319cf555eb11a33dba68e2cbf1190e8c5e82";
 const FORK_PACKAGES: &[&str] = &["hayro-interpret", "hayro-syntax", "craft-image-codecs"];
 /// The craft-libs crates `craft-image-codecs` is built with: a package of a git repository
 /// takes the repository's other crates from the same revision, so they come from the fork with
@@ -114,7 +114,7 @@ mod tests {
     const STORYTOLD: &str =
         "git+https://github.com/storytold/craft-libs?rev=9eb02be84f21898e247daeb2af5827c9fe85a3a0#9eb02be84f21898e247daeb2af5827c9fe85a3a0";
     const FORK: &str =
-        "git+https://github.com/outragedevs/craft-libs.git?rev=a88253914ee87297c0a0608bbe0ab81436b5a04a#a88253914ee87297c0a0608bbe0ab81436b5a04a";
+        "git+https://github.com/outragedevs/craft-libs.git?rev=d9c8319cf555eb11a33dba68e2cbf1190e8c5e82#d9c8319cf555eb11a33dba68e2cbf1190e8c5e82";
 
     /// The graph the gate accepts, with `sources` overriding a package's source by name.
     fn metadata(root: &Path, sources: &[(&str, &str)]) -> Value {
@@ -159,7 +159,8 @@ mod tests {
     #[test]
     fn another_fork_revision_or_source_is_refused() {
         let root = Path::new("/repo");
-        let moved = FORK.replace("a8825391", "b8825391");
+        // Whatever the pinned revision is: this one is no revision of the fork.
+        let moved = FORK.replace(FORK_REV, &"0".repeat(FORK_REV.len()));
         assert_ne!(moved, FORK);
         let elsewhere = FORK.replace("outragedevs", "someone");
         for source in [moved.as_str(), elsewhere.as_str()] {
@@ -179,7 +180,7 @@ mod tests {
         };
         for name in FORK_COMPANIONS {
             with(name, FORK).unwrap();
-            assert!(with(name, &FORK.replace("a8825391", "b8825391")).is_err(), "{name} at another revision");
+            assert!(with(name, &FORK.replace(FORK_REV, &"0".repeat(FORK_REV.len()))).is_err(), "{name} at another revision");
         }
         let error = with("craft-cms", FORK).unwrap_err();
         assert!(error.starts_with("craft-cms: only"), "{error}");

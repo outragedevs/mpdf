@@ -15,8 +15,10 @@ the two crates into `vendor/` would have brought font files back into the reposi
 **The image codecs.** Converting a TIFF read every directory of the file again for each page,
 because the codec could open a page only by its number: a scan of 4,000 pages read 16 million
 directories. The list of directories has to be made once and a page opened from it, and that
-opening is inside the library. The fork adds it (`TiffBands::open_listed`, one commit), and
-`crates/create` reads every page through it. `craft-image-codecs` is a git dependency, so its
+opening is inside the library. The fork adds it (`TiffBands::open_listed`, and
+`TiffBands::open_counted`, which takes the number of pages the caller counted once instead of
+counting the list again for every page; two commits), and `crates/create` reads every page
+through `open_counted`. `craft-image-codecs` is a git dependency, so its
 patch is the `[patch."https://github.com/storytold/craft-libs"]` table of `Cargo.toml`, and the
 four crates of the repository it is built with (`craft-dds`, `craft-jpeg`, `craft-metadata`,
 `craft-tiff`) resolve to the fork with it, unchanged. The revision `craft-image-codecs` was

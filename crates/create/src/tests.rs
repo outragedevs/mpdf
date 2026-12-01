@@ -2006,7 +2006,11 @@ fn one_pixel_pages_tiff(pages: usize) -> Vec<u8> {
 /// pages read 360,600 directories, 4,000 pages 16 million, and a file of a few hundred
 /// kilobytes took seconds. The count is of what this crate asks of the codec
 /// (`TIFF_DIRECTORY_VISITS`), which reads the directories itself; that a page opened from a list
-/// does not list them again is the codec's to pin (`open_listed` in mPDF's fork of craft-libs).
+/// does not list them again, nor count the list again for its `MorePages` warning, is the
+/// codec's to pin: nothing here can count inside it (`open_counted` in mPDF's fork of
+/// craft-libs, whose test `pages_opened_with_their_count_given_do_not_count_the_list_again`
+/// counts the list entries looked at). What is pinned here is that the page count is taken once
+/// and handed to it.
 #[test]
 fn a_tiff_of_many_pages_is_converted_in_one_pass_over_its_directories() {
     let visits = |tif: &[u8], wanted: usize, pages: usize| {
@@ -2027,8 +2031,9 @@ fn a_tiff_of_many_pages_is_converted_in_one_pass_over_its_directories() {
     assert_eq!(info.page_count(), 600);
     let opts = craft_image_codecs::DecodeOptions { keep_orientation: true, ..Default::default() };
     let twice = craft_image_codecs::decode_tiff_page(&tif, 599, &opts).unwrap();
-    let once = tiff_page_as_stored(&tif, &info, 599, &opts.limits).unwrap();
+    let once = tiff_page_as_stored(&tif, &info, 600, 599, &opts.limits).unwrap();
     assert_eq!((once.dimensions(), once.layout(), once.data()), (twice.dimensions(), twice.layout(), twice.data()));
+    assert_eq!(once.warnings, twice.warnings, "the same notice that the file holds more pages");
 
     // Nothing in the crate reaches a page's pixels by a way that lists the directories again:
     // the list is made in one place, and a page is opened from it in one place.
@@ -2037,7 +2042,10 @@ fn a_tiff_of_many_pages_is_converted_in_one_pass_over_its_directories() {
     let calls = |function: &str| code.matches(&format!("{function}(")).count();
     assert_eq!(calls("TiffBands::open"), 0, "opening a page by its number lists every directory of the file");
     assert_eq!(calls("decode_tiff_page"), 0, "the codec's page decoder lists the directories twice");
-    assert_eq!(calls("TiffBands::open_listed"), 1, "a page is opened in `tiff_page_as_stored` alone");
+    assert_eq!(calls("TiffBands::open_listed"), 0, "opening a page from the list alone counts the whole list for each page");
+    assert_eq!(calls("TiffBands::open_counted"), 1, "a page is opened in `tiff_page_as_stored` alone");
+    assert_eq!(calls("page_count"), 0, "the pages are counted by `tiff_document_pages`, once a conversion");
+    assert_eq!(calls("tiff_document_pages(&info).count"), 1, "which is the count the pages are opened with");
     assert_eq!(calls("craft_image_codecs::tiff_info"), 1, "the directories are listed in `tiff_directories` alone");
     assert_eq!(calls(" tiff_directories"), 2, "which the conversion calls once");
 }

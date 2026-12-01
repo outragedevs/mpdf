@@ -164,9 +164,9 @@ codegen-units = 1
 
 # Vendored, patched third-party crates (see vendor/README.md). Each patch is meant to go upstream.
 [patch.crates-io]
-hayro-interpret = { git = "https://github.com/outragedevs/craft-libs.git", rev = "a88253914ee87297c0a0608bbe0ab81436b5a04a" }
+hayro-interpret = { git = "https://github.com/outragedevs/craft-libs.git", rev = "d9c8319cf555eb11a33dba68e2cbf1190e8c5e82" }
 hayro = { git = "https://github.com/storytold/craft-libs", rev = "9eb02be84f21898e247daeb2af5827c9fe85a3a0" }
-hayro-syntax = { git = "https://github.com/outragedevs/craft-libs.git", rev = "a88253914ee87297c0a0608bbe0ab81436b5a04a" }
+hayro-syntax = { git = "https://github.com/outragedevs/craft-libs.git", rev = "d9c8319cf555eb11a33dba68e2cbf1190e8c5e82" }
 hayro-cmap = { git = "https://github.com/storytold/craft-libs", rev = "9eb02be84f21898e247daeb2af5827c9fe85a3a0" }
 hayro-postscript = { git = "https://github.com/storytold/craft-libs", rev = "e7873217287876f76a045550369c90a541693c33" }
 hayro-jbig2 = { git = "https://github.com/storytold/craft-libs", rev = "9eb02be84f21898e247daeb2af5827c9fe85a3a0" }
@@ -195,7 +195,8 @@ egui_inspection = { git = "https://github.com/outragedevs/egui.git", rev = "e564
 winit = { git = "https://github.com/storytold/winit.git", rev = "a517b3846ee8457d84ee4975110bfda6797c44dc" }
 
 # mPDF's craft-libs fork again (why/renderer-fork.md), for a crate that is a git dependency, not
-# a registry one: craft-image-codecs with `TiffBands::open_listed`, which opens a TIFF page from
-# a list of the file's directories made once. The crates it is built with come with it.
+# a registry one: craft-image-codecs with `TiffBands::open_listed` and `open_counted`, which open
+# a TIFF page from a list of the file's directories made, and counted, once. The crates it is
+# built with come with it.
 [patch."https://github.com/storytold/craft-libs"]
-craft-image-codecs = { git = "https://github.com/outragedevs/craft-libs.git", rev = "a88253914ee87297c0a0608bbe0ab81436b5a04a" }
+craft-image-codecs = { git = "https://github.com/outragedevs/craft-libs.git", rev = "d9c8319cf555eb11a33dba68e2cbf1190e8c5e82" }
