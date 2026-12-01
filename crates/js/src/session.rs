@@ -20,6 +20,11 @@ pub struct Job {
     /// (#169). A timer the realm no longer has runs nothing; nor does any timer of a realm that
     /// has not started, or whose document scripts changed (its timers went with it).
     pub timer: Option<u32>,
+    /// Whether the document scripts may turn layers (`ocg.state`) when this run has to run them
+    /// first: they are the document's opening scripts, which nobody asked for, so only where
+    /// such scripts run at all. Without it the layers they turned stay as they were, for the
+    /// viewer and for the script that follows.
+    pub unasked_layers: bool,
 }
 /// Live field instances are independent of restorable PDF object-number allocation.
 #[derive(Default)]
@@ -220,11 +225,20 @@ impl Realm {
                 })
                 .unwrap_or((job.fields, 0, 0));
             let saved = link.then(|| crate::timers::save(ctx)).flatten();
+            // The layers the document scripts turned, where they may: the script that follows
+            // reads them as they left them, and the caller is told of them before its own.
+            let turned = if job.unasked_layers { std::mem::take(&mut initial.layers) } else { Vec::new() };
+            let mut doc = job.doc;
+            for &(i, on) in &turned {
+                if let Some(l) = doc.layers.get_mut(i) {
+                    l.on = on;
+                }
+            }
             let mut out = crate::run::run_in_context(
                 ctx,
                 &job.script,
                 &job.event,
-                &job.doc,
+                &doc,
                 fields,
                 crate::run::ScriptSetup {
                     doc_scripts: &[],
@@ -240,6 +254,13 @@ impl Realm {
             );
             out.reset_limit_exceeded |= initial.reset_limit_exceeded;
             out.calculation_limit_exceeded |= initial.calculation_limit_exceeded;
+            // In order: a layer both turned is as the later script left it.
+            let own = std::mem::take(&mut out.layers);
+            out.layers = turned.into_iter().filter(|(i, _)| !own.iter().any(|(o, _)| o == i)).collect();
+            out.layers.extend(own);
+            out.layers.sort_unstable_by_key(|&(i, _)| i);
+            // The fields their calculations filled in are redrawn by their Format scripts too.
+            out.formatted.append(&mut initial.formatted);
             for field in initial.changed {
                 if !out.changed.iter().any(|f| match (f.object_id, field.object_id) {
                     (Some(a), Some(b)) => a == b,
@@ -682,8 +703,57 @@ mod tests {
             doc_scripts: vec!["var buffer='', init=1, opened=event.name;var held=getField('go');function digit(v){buffer+=v;return buffer;}".into()],
             calculations: Vec::new(),
             timer: None,
+            unasked_layers: false,
         }
     }
+    /// The document scripts run inside the first script of a realm, and the layers they turned
+    /// (`ocg.state`) were dropped with the rest of their run. Where they may turn layers, the
+    /// caller is told of them in order with the script's own, and that script reads them as
+    /// they left them; where they may not, nothing is turned for either.
+    #[test]
+    fn layers_the_document_scripts_turn_are_reported_where_they_may() {
+        let layer = |name: &str| crate::Layer { name: name.into(), on: true, initial: true };
+        let with = |script: &str, unasked_layers: bool| Job {
+            doc: DocInfo { layers: vec![layer("a"), layer("b"), layer("c")], ..Default::default() },
+            doc_scripts: vec!["var l = this.getOCGs(); l[0].state = false; l[1].state = false;".into()],
+            unasked_layers,
+            ..job(script)
+        };
+        let read = "var l = this.getOCGs(); var seen = [l[0].state, l[1].state, l[2].state].join();";
+        let out = ScriptSession::default().run(with(&format!("{read} l[1].state = true; l[2].state = false; seen"), true), &[]);
+        assert_eq!((out.error.clone(), out.result.as_deref()), (None, Some("false,false,true")));
+        assert_eq!(out.layers, [(0, false), (1, true), (2, false)], "theirs first, then the script's own");
+        // The script turns none itself: theirs alone.
+        let out = ScriptSession::default().run(with(&format!("{read} seen"), true), &[]);
+        assert_eq!((out.result.as_deref(), out.layers.as_slice()), (Some("false,false,true"), &[(0, false), (1, false)][..]));
+        // Where unasked scripts do not run, they turn nothing, and the script sees that.
+        let out = ScriptSession::default().run(with(&format!("{read} l[2].state = false; seen"), false), &[]);
+        assert_eq!((out.error.clone(), out.result.as_deref()), (None, Some("true,true,true")));
+        assert_eq!(out.layers, [(2, false)]);
+        // A realm that is running already has no document scripts in its next run.
+        let mut s = ScriptSession::default();
+        s.run(with("1", true), &[]);
+        assert!(s.run(with("2", true), &[]).layers.is_empty());
+    }
+
+    /// A field a calculation of the document scripts filled in is reported as calculated, like
+    /// one the script's own calculations filled in: the caller redraws it with its Format
+    /// script. The document scripts' run used to keep the value and lose that.
+    #[test]
+    fn fields_the_document_scripts_calculate_are_reported_as_calculated() {
+        let fields = vec![FieldState::new("go", crate::FieldType::Button, vec![]), FieldState::new("total", crate::FieldType::Text, vec![])];
+        let with = |script: &str| Job {
+            fields: Arc::new(fields.clone()),
+            doc_scripts: vec!["calculateNow();".into()],
+            calculations: vec![(1, "event.value = 5;".into())],
+            ..job(script)
+        };
+        let out = ScriptSession::default().run(with("1"), &[]);
+        assert_eq!(out.error, None);
+        assert_eq!(out.changed.iter().map(|f| (f.name.as_str(), f.value.clone())).collect::<Vec<_>>(), [("total", vec!["5".to_string()])]);
+        assert!(out.formatted.contains("total"), "{:?}", out.formatted);
+    }
+
     /// A job firing timer `id` of the realm, as the viewer runs one that fell due (#169).
     fn fire(id: u32) -> Job {
         Job { script: String::new(), event: Event { kind: "App".into(), ..Event::doc("Timer") }, timer: Some(id), ..job("") }
@@ -1176,6 +1246,7 @@ mod reset_budget_tests {
             doc_scripts: vec!["for(var i=0;i<64;i++)resetForm();".into()],
             calculations: vec![],
             timer: None,
+            unasked_layers: false,
         };
         let out = runtime.run(job.clone(), &[]);
         assert!(out.reset_limit_exceeded);
@@ -1205,6 +1276,7 @@ mod event_identity_tests {
             doc_scripts: vec![],
             calculations: vec![],
             timer: None,
+            unasked_layers: false,
         };
         let out = ScriptSession::default().run(job, &[]);
         assert_eq!(out.error, None);
@@ -1226,7 +1298,7 @@ mod cache_capacity_tests {
                 })
                 .collect(),
         );
-        let job=Job{script:"for(var i=0;i<4100;i++)getField('f'+i);var held=getField('f4099');held.custom=42;held===getField('f4099') && getField('f4099').custom===42;".into(),event:Event::doc("Console"),doc:Default::default(),fields,doc_scripts:vec![],calculations:vec![],timer:None};
+        let job=Job{script:"for(var i=0;i<4100;i++)getField('f'+i);var held=getField('f4099');held.custom=42;held===getField('f4099') && getField('f4099').custom===42;".into(),event:Event::doc("Console"),doc:Default::default(),fields,doc_scripts:vec![],calculations:vec![],timer:None,unasked_layers:false};
         let mut session = ScriptSession::default();
         let out = session.run(job.clone(), &[]);
         assert_eq!(out.error, None);
@@ -1251,6 +1323,7 @@ mod cache_lifecycle_tests {
             doc_scripts: vec![],
             calculations: vec![],
             timer: None,
+            unasked_layers: false,
         };
         let mut realm = Realm::new();
         assert_eq!(realm.run(job.clone()).error, None);
@@ -1289,6 +1362,7 @@ mod review13_tests {
             doc_scripts: vec![],
             calculations: vec![],
             timer: None,
+            unasked_layers: false,
         }
     }
     /// A retired accessor must not resolve a replacement even if no job observed the deletion.

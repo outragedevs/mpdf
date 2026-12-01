@@ -226,6 +226,50 @@ fn get_ocgs_turns_a_layer_in_the_view() {
     assert!(!s.get(id).unwrap().dirty);
 }
 
+/// A document with a red layer that a document-level script turns off.
+fn layer_turned_by_a_document_script() -> Vec<u8> {
+    pdf(&[
+        "<< /Type /Catalog /Pages 2 0 R /OCProperties << /OCGs [5 0 R] /D << /Order [5 0 R] >> >> /Names << /JavaScript 6 0 R >> >>".into(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 200 300] >>".into(),
+        "<< /Type /Page /Parent 2 0 R /Contents 4 0 R /Resources << /Properties << /L1 5 0 R >> >> >>".into(),
+        "<< /Length 41 >>\nstream\n/OC /L1 BDC 1 0 0 rg 0 0 200 300 re f EMC\nendstream".into(),
+        "<< /Type /OCG /Name (Red) >>".into(),
+        "<< /Names [(init) 7 0 R] >>".into(),
+        "<< /S /JavaScript /JS (function seven\\(\\) { return 7; } this.getOCGs\\(\\)[0].state = false;) >>".into(),
+    ])
+}
+
+/// With automatic scripts on, the document-level scripts are the opening scripts: a layer
+/// they turn is turned, as one a page's open action turns is. They run inside the realm's
+/// first script, and what they turned used to be left behind there.
+#[test]
+fn a_document_script_turns_a_layer_on_opening() {
+    let mut s = Session::new().with_automatic_scripts(true);
+    let id = s.open("layers.pdf", None, Arc::new(layer_turned_by_a_document_script()), None).unwrap();
+    assert!(s.take_js_output(id).errors.is_empty());
+    assert!(!s.get(id).unwrap().info.layers[0].visible, "the opening script turned the layer off");
+    assert_eq!(shown(&s, id, 0, 100, 150), [255, 255, 255, 255]);
+    assert!(!s.get(id).unwrap().dirty, "how the document is shown, not the document");
+    assert_eq!(s.run_javascript(id, "this.getOCGs()[0].state", None).unwrap().result.as_deref(), Some("false"));
+}
+
+/// With automatic scripts off they run inside the first script the reader asks for, and may
+/// change the form alone (`why/live-scripts-off.md`): the layer stays, for the viewer and for
+/// that script.
+#[test]
+fn a_document_script_turns_no_layer_while_automatic_scripts_are_off() {
+    let mut s = Session::new();
+    let id = s.open("layers.pdf", None, Arc::new(layer_turned_by_a_document_script()), None).unwrap();
+    let o = s.run_javascript(id, "seven() + ' ' + this.getOCGs()[0].state", None).unwrap();
+    assert_eq!((o.error.clone(), o.result.as_deref()), (None, Some("7 true")));
+    assert!(o.layers.is_empty(), "{:?}", o.layers);
+    assert!(s.get(id).unwrap().info.layers[0].visible);
+    assert_eq!(shown(&s, id, 0, 100, 150), RED);
+    // Asked for, it is turned.
+    s.run_javascript(id, "this.getOCGs()[0].state = false", None).unwrap();
+    assert!(!s.get(id).unwrap().info.layers[0].visible);
+}
+
 /// A page action whose document edit is refused (here: past the reset limit) shows nothing it
 /// did either. The frame it showed stays hidden.
 #[test]

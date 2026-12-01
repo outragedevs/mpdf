@@ -761,6 +761,7 @@ impl Scripts for JsRunner {
             doc_scripts: self.doc_scripts.clone(),
             calculations,
             timer: None,
+            unasked_layers: self.automatic_scripts,
         };
         #[cfg(not(target_arch = "wasm32"))]
         let remaining = self.callback_time_left();
@@ -857,6 +858,7 @@ impl Scripts for JsRunner {
                 doc_scripts: self.doc_scripts.clone(),
                 calculations: calculations.clone(),
                 timer: None,
+                unasked_layers: self.automatic_scripts,
             };
             let remaining = self.callback_time_left();
             let outcome = if remaining.is_zero() {
@@ -968,6 +970,10 @@ fn unasked_requests(requests: &mut Vec<Request>) {
 ///   ([`unasked_requests`]); anything else is dropped;
 /// - with automatic scripts off, their messages and everything else they asked the viewer for
 ///   go to the console and are not done.
+///
+/// The layers they turned are not here: the script realm leaves them out of
+/// [`Outcome::layers`] unless the job said they may turn layers
+/// (`Job::unasked_layers`, which is this same setting).
 ///
 /// What they define stays in the realm either way: a button's script calls it.
 ///
@@ -1402,6 +1408,7 @@ impl Session {
                 doc_scripts: runner.doc_scripts,
                 calculations,
                 timer: None,
+                unasked_layers: self.automatic_scripts,
             },
             answers,
         );
@@ -1963,6 +1970,7 @@ impl Session {
             doc_scripts: runner.doc_scripts,
             calculations: calculation_scripts(cos, &fields),
             timer: None,
+            unasked_layers: self.automatic_scripts,
         };
         Ok((job, states))
     }
@@ -2064,6 +2072,7 @@ impl Session {
             doc_scripts: runner.doc_scripts,
             calculations: calculation_scripts(cos, &fields),
             timer: None,
+            unasked_layers: self.automatic_scripts,
         };
         let receiver =
             doc.js_runtime.lock().map_err(|_| EditError::Invalid("script runtime unavailable".into()))?.start(job).map_err(EditError::Invalid)?;

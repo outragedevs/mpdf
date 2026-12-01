@@ -472,7 +472,9 @@ impl Panel {
 /// for those scripts, whatever script the run was for, so this is kept apart from
 /// [`Outcome::alerts`] and [`Outcome::requests`]: the caller decides what an unasked script may
 /// have of it, and must not give it the rights of the script that was asked for. The fields
-/// they changed are in [`Outcome::changed`], their console lines in [`Outcome::console`].
+/// they changed are in [`Outcome::changed`], their console lines in [`Outcome::console`], and
+/// the layers they turned in [`Outcome::layers`] when the job let them turn any
+/// ([`crate::session::Job::unasked_layers`]).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Initial {
     /// The messages they showed, in order.

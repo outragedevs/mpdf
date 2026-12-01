@@ -557,6 +557,7 @@ impl Session {
             doc_scripts: runner.doc_scripts,
             calculations: calculation_scripts(&cos, &fields),
             timer,
+            unasked_layers: self.automatic_scripts,
         };
         let o = doc.js_runtime.lock().map_err(|_| EditError::Invalid("document script runtime is unavailable".into()))?.run(job, &[]);
         Ok((states, o))

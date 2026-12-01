@@ -26,22 +26,30 @@ script. Whatever started them, they:
 
 - keep what they define (functions, variables), for the scripts that are asked for;
 - may change the form: field values, how a field looks or whether it shows, a `resetForm`, as
-  one undo step with the script that started them;
+  one undo step with the script that started them; a field their calculations fill in is
+  redrawn by its Format script, as after any script;
 - never add, show or hide a page from a template;
 - show no dialog: a message box is not put to the reader and answers as one nobody answered
   does, a question or a menu as a cancelled one;
 - with automatic scripts off, have their messages and everything else they ask of the viewer
   (go to a page, zoom, focus a field, the field highlight, a beep, printing, Save As, a web page,
   submitting, another document, an attached file, a side panel) written to the console and not
-  done; the layers they turn are not turned;
+  done; the layers they turn are not turned, and the script that started them reads them as
+  the viewer shows them;
 - may set timers, which wait for the setting like every timer.
 
 With automatic scripts on they are the opening scripts, wherever they run: their messages are
 shown afterwards, and the viewer does for them what it does for an opening script (the field
-highlight, the zoom, a field's focus, the page shown) and nothing else. The rule is
+highlight, the zoom, a field's focus, the page shown) and nothing else. A layer they turn is
+turned, as one a page's open action turns is: how the document is shown, not the document. The
+script that started them reads it as they left it, and a layer both turned is as that script
+left it. The rule is
 `settle_initializer` in `crates/engine/src/js.rs`; the script realm reports what they asked for
-apart from the asked-for script's own (`Outcome::initial`).
-Pinned by `the_document_scripts_get_none_of_the_rights_of_the_script_that_started_them`.
+apart from the asked-for script's own (`Outcome::initial`), and is told whether they may turn
+layers (`Job::unasked_layers`, which every caller sets from the setting).
+Pinned by `the_document_scripts_get_none_of_the_rights_of_the_script_that_started_them`,
+`a_document_script_turns_a_layer_on_opening` and
+`a_document_script_turns_no_layer_while_automatic_scripts_are_off`.
 
 **One exception, on purpose:** the opening scripts of an XFA form (initialize, layout:ready and
 its calculations) run while automatic scripts are off, and stop only with the main JavaScript
