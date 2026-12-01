@@ -450,7 +450,8 @@ impl PdfCraftApp {
         // A dialog acts on the active document when its OK is pressed: replacing the document
         // under it would apply the dialog to another version (#3917). Keep the newest version
         // found until the dialog closes; the checks below run then.
-        if self.holds_reload() && self.active == Some(i) {
+        // The active tab may be another tab of the document than its first (split view).
+        if self.holds_reload() && self.active.and_then(|a| self.views.get(a)).is_some_and(|v| v.id == c.doc) {
             self.watch.held = Some(c);
             return;
         }
@@ -472,8 +473,10 @@ impl PdfCraftApp {
             return;
         }
         self.watch.known.insert(c.doc, c.stamp);
-        if self.has_unsaved_work(i) {
-            if let Some(view) = self.views.get_mut(i) {
+        // Unsaved work in any tab of the document (in split view each holds typing of its own)
+        // is asked about, in each of them.
+        if self.document_has_unsaved_work(c.doc) {
+            for view in self.views.iter_mut().filter(|v| v.id == c.doc) {
                 view.disk_changed = true;
             }
             return;
@@ -511,6 +514,10 @@ impl PdfCraftApp {
                 self.placed_signatures.remove(&id);
                 if let (Some(view), Some(doc)) = (self.views.get_mut(i), self.session.get(id)) {
                     view.document_replaced(&doc.info);
+                }
+                // Answered for every tab of the document.
+                for view in self.views.iter_mut().filter(|v| v.id == id) {
+                    view.disk_changed = false;
                 }
                 // What the form's scripts said while it opened, as on opening.
                 let out = self.session.take_js_output(id);
@@ -626,6 +633,49 @@ mod tests {
         assert!(h.state().placed_signatures.contains(&id), "a failed reload keeps the mark");
         h.state_mut().reload_view(0, Arc::new(fixture(2)));
         assert!(!h.state().placed_signatures.contains(&id), "the reloaded document has no placed signature");
+    }
+
+    /// Split view: each tab of a document holds typing of its own. A new version of the file
+    /// is not put in the document's place while its second tab alone holds unsaved work: both
+    /// tabs say the file changed, and the work stays. The document's first tab used to answer
+    /// for it, and the reload went through under the typing.
+    #[test]
+    fn a_new_version_asks_first_when_only_the_second_pane_holds_work() {
+        let (_dir, path) = TempDir::new("twin-work", &fixture(2));
+        let mut h = harness(&path);
+        let app = h.state_mut();
+        app.split_tab(0, false);
+        assert_eq!(app.views.len(), 2, "the document shows in both panes");
+        app.views[1].pending_edit = Some(pdfcraft_engine::Edit::SetInfo { key: "Title".into(), value: "typed".into() });
+        assert!(!app.has_unsaved_work(0) && app.has_unsaved_work(1));
+        for c in find_new_version(app, &path, &fixture(3)) {
+            app.file_changed(c);
+        }
+        assert_eq!(doc(&h).info.pages.len(), 2, "the document was not replaced under the work");
+        let app = h.state_mut();
+        assert!(app.views.iter().all(|v| v.disk_changed), "both tabs say the file changed on disk");
+        assert!(app.views[1].pending_edit.is_some(), "the work is still there");
+        // Reload answers for both tabs.
+        app.reload_view(0, Arc::new(fixture(3)));
+        assert_eq!(doc(&h).info.pages.len(), 3);
+        assert!(h.state().views.iter().all(|v| !v.disk_changed));
+    }
+
+    /// A dialog about the active document holds its new version back (#3917), also when the
+    /// active tab is the document's second one.
+    #[test]
+    fn a_dialog_over_the_second_pane_holds_the_new_version_back() {
+        let (_dir, path) = TempDir::new("twin-dialog", &fixture(2));
+        let mut h = harness(&path);
+        let app = h.state_mut();
+        app.split_tab(0, false);
+        assert_eq!((app.views.len(), app.active), (2, Some(1)), "the second tab is the active one");
+        app.dialog = Some(crate::Dialog::RenameFile);
+        for c in find_new_version(app, &path, &fixture(3)) {
+            app.file_changed(c);
+        }
+        assert!(app.watch.held.is_some(), "kept until the dialog closes");
+        assert_eq!(doc(&h).info.pages.len(), 2, "the document was not replaced under the dialog");
     }
 
     /// Association recovery changes ctime without replacing PDF contents. It must neither

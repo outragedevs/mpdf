@@ -71,7 +71,9 @@ impl PdfCraftApp {
     pub(crate) fn rename_with_draft(&mut self) {
         let Some(draft) = self.rename_draft.take() else { return };
         let Some(index) = self.views.iter().position(|v| v.id == draft.id) else { return };
-        if self.has_unsaved_work(index) {
+        // Any tab of the document may hold typing that is not in it yet (split view); the save
+        // commits what every one of them holds.
+        if self.document_has_unsaved_work(draft.id) {
             // Saved in place first; the rename follows only if the save went through.
             let mut pending = Pending { draft: Some(draft), back: self.rename_returned.clone() };
             self.save_then(index, crate::editing::SaveTarget::InPlace, move |app| {
@@ -130,7 +132,7 @@ pub(crate) fn body(app: &mut PdfCraftApp, ui: &mut egui::Ui) -> (bool, bool) {
     let (mut close, mut go) = (false, false);
     let Some(doc_id) = app.rename_draft.as_ref().map(|d| d.id) else { return (true, false) };
     let Some((path, current)) = app.session.get(doc_id).and_then(|d| d.path.clone().map(|p| (p, d.name.clone()))) else { return (true, false) };
-    let unsaved = app.views.iter().position(|v| v.id == doc_id).is_some_and(|i| app.has_unsaved_work(i));
+    let unsaved = app.document_has_unsaved_work(doc_id);
     let Some(draft) = app.rename_draft.as_mut() else { return (true, false) };
     let heading = ui.label(egui::RichText::new(crate::i18n::fmt(tl!("Rename “{name}”"), &[("name", &current)])).font(theme::semibold(18.0)));
     ui.add_space(8.0);
@@ -271,6 +273,39 @@ mod tests {
         assert_eq!(doc.name, "second.pdf");
         let saved = std::fs::read(dir.join("second.pdf")).unwrap();
         assert!(String::from_utf8_lossy(&saved).contains("Saved first"), "the renamed file is the saved version");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Split view: each tab of a document holds typing of its own. Typing that only the second
+    /// tab holds is unsaved work of the document all the same: Rename saves it first. It used
+    /// to ask the document's first tab alone, take the plain Rename, and move a file that did
+    /// not have the typing in it.
+    #[test]
+    fn typing_in_the_second_pane_is_saved_before_the_rename() {
+        let dir = std::env::temp_dir().join(format!("pdfcraft-rename-ui-twin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut h = harness(&dir);
+        let id = h.state().views[0].id;
+        let app = h.state_mut();
+        app.split_tab(0, false);
+        assert_eq!(app.views.iter().filter(|v| v.id == id).count(), 2, "the document shows in both panes");
+        let typed = pdfcraft_engine::FieldValue::Text("typed in the second pane".into());
+        app.views[1].pending_edit = Some(pdfcraft_engine::Edit::SetFieldValue { name: "name".into(), value: typed });
+        assert!(!app.has_unsaved_work(0) && app.has_unsaved_work(1), "only the second tab holds work");
+        assert!(app.document_has_unsaved_work(id), "which the dialog says, and offers Save and Rename");
+        app.start_rename(id);
+        app.rename_draft.as_mut().unwrap().name = "second".into();
+        app.rename_with_draft();
+        h.run_steps(6);
+        let doc = h.state().session.get(id).unwrap();
+        assert_eq!(doc.name, "second.pdf");
+        assert!(!doc.dirty && !h.state().document_has_unsaved_work(id), "nothing is left unsaved");
+        // The renamed file holds what was typed.
+        let mut reopened = PdfCraftApp::new();
+        reopened.open_bytes("second.pdf", None, std::fs::read(dir.join("second.pdf")).unwrap()).unwrap();
+        let form = &reopened.session.get(reopened.views[0].id).unwrap().form;
+        assert_eq!(form.iter().find(|f| f.name == "name").unwrap().value, ["typed in the second pane"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

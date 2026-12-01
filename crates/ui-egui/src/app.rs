@@ -38,9 +38,9 @@ impl PdfCraftApp {
         // The window shows the active document's name (or title, if it asks for that), with •
         // while it has unsaved changes, as the other Craft apps write it (#3640). Unsaved means
         // what closing would ask about, so a draft not yet applied counts too.
-        // In split view it names the main pane's document.
+        // In split view it names the main pane's document, whichever tab of it holds the work.
         let front = self.pane_front(panes::Place::Main);
-        let dirty = front.is_some_and(|i| self.has_unsaved_work(i));
+        let dirty = front.and_then(|i| self.views.get(i)).is_some_and(|v| self.document_has_unsaved_work(v.id));
         let mark = if dirty { " •" } else { "" };
         let titled = |name: Option<String>| {
             name.or_else(|| self.combine_showing().then(|| tl!("Combine files").to_owned()))
@@ -973,5 +973,28 @@ impl PdfCraftApp {
             control.finish_frame(&ctx, self);
             self.control = Some(control);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The mark in the window's title is the document's, whichever tab of it holds the work: in
+    /// split view each tab holds typing of its own, and the main pane's tab used to answer alone.
+    #[test]
+    fn the_title_marks_work_held_by_the_second_pane() {
+        let mut app = PdfCraftApp::new();
+        app.set_option("language", "en").unwrap();
+        app.open_bytes("form.pdf", None, include_bytes!("../tests/data/form.pdf").to_vec()).unwrap();
+        app.split_tab(0, false);
+        let ctx = egui::Context::default();
+        app.sync_titles(&ctx);
+        assert!(app.window_title.starts_with("form.pdf — "), "{}", app.window_title);
+        let typed = pdfcraft_engine::FieldValue::Text("typed in the second pane".into());
+        app.views[1].pending_edit = Some(pdfcraft_engine::Edit::SetFieldValue { name: "name".into(), value: typed });
+        assert!(!app.has_unsaved_work(0) && app.has_unsaved_work(1), "only the second tab holds work");
+        app.sync_titles(&ctx);
+        assert!(app.window_title.starts_with("form.pdf • — "), "{}", app.window_title);
     }
 }

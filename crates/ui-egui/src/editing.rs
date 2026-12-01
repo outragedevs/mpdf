@@ -1123,6 +1123,15 @@ impl PdfCraftApp {
         self.views.get(index).and_then(|v| self.session.get(v.id)).is_some_and(|doc| doc.dirty) || self.has_unsaved_typing(index)
     }
 
+    /// Whether document `id` has work that isn't saved, in any tab of it: in split view each
+    /// tab holds typing of its own, so one tab of the document does not answer for it. What
+    /// acts on the document as a whole (renaming its file, replacing it with the file's new
+    /// version, the mark in the window's title) asks this, not [`Self::has_unsaved_work`] of
+    /// its first tab.
+    pub(crate) fn document_has_unsaved_work(&self, id: pdfcraft_engine::DocId) -> bool {
+        self.views.iter().enumerate().any(|(i, v)| v.id == id && self.has_unsaved_work(i))
+    }
+
     /// Whether tab `index` holds work of its own that isn't in its document yet: form typing not
     /// committed, an edit waiting, text being typed. (The document's own edits are shared with
     /// any other tab of it, in split view.)
