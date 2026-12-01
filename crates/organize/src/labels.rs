@@ -14,7 +14,7 @@ use std::collections::{HashMap, HashSet};
 
 use pdfcraft_cos::page_labels::{MAX_LABEL_BYTES, MAX_LABEL_TREE_DEPTH, MAX_LABEL_TREE_WORK, MAX_PREFIX_BYTES, MAX_PREFIX_TOTAL_BYTES, alpha, roman};
 use pdfcraft_cos::{Dict, Document, ObjRef, Object, PdfString};
-use pdfcraft_model::number_tree::{self, Bounds, NumberTreeError};
+use pdfcraft_model::number_tree::{self, Bounds, Bytes, Look, NumberTreeError, TooLarge, Value, Work};
 
 use crate::{OrganizeError, page_count, pages_root};
 
@@ -111,6 +111,17 @@ impl LabelRange {
     }
 }
 
+/// At most this much of what a label tree holds besides its structure (the values of its
+/// pairs, the nodes and arrays that are written again) is copied by one edit: 64 MiB. A tree
+/// of [`MAX_LABEL_TREE_WORK`] ranges, each a dictionary of its own with a prefix, stays far
+/// below it.
+///
+/// Guard: the count of a tree's entries does not bound what they hold. A file can give one
+/// array of pairs to many nodes, or one dictionary to many ranges, and an edit that copies
+/// what each of them holds would copy it as often as the file names it. Every copy is counted
+/// against this before it is made, and an edit that would pass it is refused.
+const MAX_LABEL_COPY_BYTES: usize = 64 << 20;
+
 fn invalid_label(reason: &str) -> OrganizeError {
     OrganizeError::Invalid(format!("Page labels could not be processed: {reason}"))
 }
@@ -126,35 +137,44 @@ pub fn page_label_ranges(doc: &Document) -> Vec<LabelRange> {
     checked_ranges(doc).unwrap_or_default()
 }
 
-// Borrow direct objects instead of cloning complete untrusted dictionaries or arrays.
-fn with_label_object<T>(doc: &Document, object: &Object, f: impl FnOnce(&Object) -> Result<T, OrganizeError>) -> Result<T, OrganizeError> {
-    let Object::Ref(r) = object else { return f(object) };
-    let mut seen = HashSet::from([*r]);
-    let mut object = doc.get(*r);
+/// `object`, or what it leads to through at most [`MAX_LABEL_TREE_DEPTH`] references, with
+/// the last of those references. Borrowed or shared, never copied: a direct object is the one
+/// written where it is, and what a reference leads to is the document's own.
+fn label_look<'a>(doc: &Document, object: &'a Object) -> Result<(Look<'a>, Option<ObjRef>), OrganizeError> {
+    let Object::Ref(r) = object else { return Ok((Look::Direct(object), None)) };
+    let mut last = *r;
+    let mut seen = HashSet::from([last]);
+    let mut object = doc.get(last);
     while let Object::Ref(r) = object.as_ref() {
         if seen.len() >= MAX_LABEL_TREE_DEPTH || !seen.insert(*r) {
             return Err(invalid_label("a number tree reference is cyclic or too deeply nested"));
         }
-        object = doc.get(*r);
+        last = *r;
+        object = doc.get(last);
     }
+    Ok((Look::Shared(object), Some(last)))
+}
+
+// Borrow direct objects instead of cloning complete untrusted dictionaries or arrays.
+fn with_label_object<T>(doc: &Document, object: &Object, f: impl FnOnce(&Object) -> Result<T, OrganizeError>) -> Result<T, OrganizeError> {
+    let (object, _) = label_look(doc, object)?;
     f(&object)
 }
 
-fn label_work(left: &mut usize, count: usize) -> Result<(), OrganizeError> {
-    *left = left.checked_sub(count).ok_or_else(|| invalid_label("the number tree has too many entries"))?;
-    Ok(())
+/// A tree that costs more than a reader does ([`Work`]) is one it refuses.
+fn too_many_entries(_: TooLarge) -> OrganizeError {
+    invalid_label("the number tree has too many entries")
 }
 
 fn read_label_node(
     doc: &Document,
     node: &Object,
     depth: usize,
-    left: &mut usize,
+    left: &mut Work,
     seen: &mut HashSet<ObjRef>,
     entries: &mut Vec<LabelRange>,
     prefix_left: &mut usize,
 ) -> Result<(), OrganizeError> {
-    label_work(left, 1)?;
     if depth > MAX_LABEL_TREE_DEPTH {
         return Err(invalid_label("the number tree is too deep"));
     }
@@ -167,10 +187,11 @@ fn read_label_node(
     }
     with_label_object(doc, node, |node| {
         let Some(d) = node.as_dict() else { return Ok(()) };
+        left.node().map_err(too_many_entries)?;
         if let Some(nums) = d.get(b"Nums") {
             with_label_object(doc, nums, |nums| {
                 let Some(nums) = nums.as_array() else { return Ok(()) };
-                label_work(left, nums.len().div_ceil(2))?;
+                left.pairs(nums.len()).map_err(too_many_entries)?;
                 for pair in nums.as_chunks::<2>().0 {
                     let Some(start) = pair[0].as_int().and_then(|n| usize::try_from(n).ok()) else { continue };
                     with_label_object(doc, &pair[1], |spec| {
@@ -207,7 +228,7 @@ fn read_label_node(
         if let Some(kids) = d.get(b"Kids") {
             with_label_object(doc, kids, |kids| {
                 let Some(kids) = kids.as_array() else { return Ok(()) };
-                label_work(left, kids.len())?;
+                left.kids(kids.len()).map_err(too_many_entries)?;
                 if !kids.is_empty() && depth == MAX_LABEL_TREE_DEPTH {
                     return Err(invalid_label("the number tree is too deep"));
                 }
@@ -227,7 +248,7 @@ fn checked_ranges(doc: &Document) -> Result<Vec<LabelRange>, OrganizeError> {
     let catalog = doc.get(root);
     let Some(tree) = catalog.as_dict().and_then(|c| c.get(b"PageLabels")) else { return Ok(Vec::new()) };
     let mut entries = Vec::new();
-    let (mut left, mut prefix_left) = (MAX_LABEL_TREE_WORK, MAX_PREFIX_TOTAL_BYTES);
+    let (mut left, mut prefix_left) = (Work::new(MAX_LABEL_TREE_WORK), MAX_PREFIX_TOTAL_BYTES);
     read_label_node(doc, tree, 0, &mut left, &mut HashSet::new(), &mut entries, &mut prefix_left)?;
     // A start page given twice keeps its later range, as readers that overwrite do (the sort is
     // stable, so the later one is last among equals).
@@ -382,21 +403,9 @@ pub fn set_page_label_ranges(doc: &mut Document, ranges: &[LabelRange]) -> Resul
     check_spans(&sorted, page_count(doc)?)?;
     // The tree the document has, and what its ranges say now: a range that is asked for as it
     // is keeps its value as written, with every key that has.
-    let had = label_tree(doc);
+    let had = label_tree(doc)?;
     let said = if had.is_some() { checked_ranges(doc).unwrap_or_default() } else { Vec::new() };
-    let mut written: HashMap<i64, Object> = HashMap::new();
-    if let Some((_, _, pairs)) = &had {
-        // Of two ranges on one page the later one stands, as for readers.
-        written.extend(pairs.iter().filter(|(key, value)| is_range(doc, *key, value)).map(|(key, value)| (*key, value.clone())));
-    }
-    let mut ranges: Vec<(i64, Object)> = Vec::with_capacity(sorted.len());
-    for r in &sorted {
-        let start = i64::try_from(r.start).map_err(|_| invalid_label("range starts and first numbers must be valid positive PDF integers"))?;
-        let as_written = said.binary_search_by_key(&r.start, |range| range.start).ok().and_then(|at| said.get(at)).filter(|range| *range == r);
-        if let Some(value) = as_written.and_then(|_| written.get(&start)) {
-            ranges.push((start, value.clone()));
-            continue;
-        }
+    let spec = |r: &LabelRange| {
         let mut spec = Dict::new();
         if let Some(s) = r.style.name() {
             spec.set(b"S".to_vec(), Object::name(s));
@@ -407,25 +416,63 @@ pub fn set_page_label_ranges(doc: &mut Document, ranges: &[LabelRange]) -> Resul
         if r.first != 1 {
             spec.set(b"St".to_vec(), Object::Int(i64::from(r.first)));
         }
-        // Indirect, as Acrobat writes them: a direct dictionary is valid too, but some readers
-        // (pdfannots2json, through unipdf) skip it and show physical page numbers (#1763).
-        ranges.push((start, Object::Ref(doc.add(Object::Dict(spec)))));
-    }
-    if let Some((_, tree, pairs)) = had {
+        spec
+    };
+    let key =
+        |r: &LabelRange| i64::try_from(r.start).map_err(|_| invalid_label("range starts and first numbers must be valid positive PDF integers"));
+    if let Some(LabelTree { tree, pairs: had, .. }) = had {
         // The pairs that label nothing stay; every range the tree had gives way to the new.
-        let mut pairs: Vec<(i64, Object)> = pairs.into_iter().filter(|(key, value)| !is_range(doc, *key, value)).collect();
-        pairs.extend(ranges.iter().cloned());
+        // Of two ranges on one page the later one stands, as for readers.
+        let mut written: HashMap<i64, Object> = HashMap::new();
+        let mut pairs: Vec<(i64, Value)> = Vec::new();
+        for (key, value) in had {
+            if is_range(doc, key, &value) {
+                written.insert(key, value);
+            } else {
+                pairs.push((key, Value::Written(value)));
+            }
+        }
+        for r in &sorted {
+            let start = key(r)?;
+            let as_written = said.binary_search_by_key(&r.start, |range| range.start).ok().and_then(|at| said.get(at)).filter(|range| *range == r);
+            // A new range is a dictionary of its own: indirect, as Acrobat writes them. A
+            // direct one is valid too, but some readers (pdfannots2json, through unipdf) skip
+            // it and show physical page numbers (#1763).
+            let value = as_written.and_then(|_| written.remove(&start)).map_or_else(|| Value::New(spec(r)), Value::Written);
+            pairs.push((start, value));
+        }
         let settled = settle(doc, pairs, usize::MAX).into_iter().map(|(key, value, _)| (key, value)).collect();
-        if write_label_tree(doc, root, &tree, settled, &|key| key)? {
+        if write_label_tree(doc, root, &tree, settled, &|key| key, &too_much_to_edit)? {
             return Ok(());
         }
     }
-    let nums: Vec<Object> = ranges.into_iter().flat_map(|(start, value)| [Object::Int(start), value]).collect();
+    // One flat list of the ranges, each a dictionary of its own: a root and a pair for each,
+    // which is within what a reader takes (the count of the ranges was checked above).
+    let mut nums: Vec<Object> = Vec::with_capacity(sorted.len().saturating_mul(2));
+    for r in &sorted {
+        nums.push(Object::Int(key(r)?));
+        nums.push(Object::Ref(doc.add(Object::Dict(spec(r)))));
+    }
     let mut tree = Dict::new();
     tree.set(b"Nums".to_vec(), Object::Array(nums));
     let tree = doc.add(Object::Dict(tree));
     doc.update_dict(root, |c| c.set(b"PageLabels".to_vec(), Object::Ref(tree)))?;
     Ok(())
+}
+
+/// What an edit of the label tree would pass ([`write_label_tree`]), for an edit that is not
+/// a reorder: said so that the user knows what is too much.
+fn too_much_to_edit(over: TooLarge) -> OrganizeError {
+    match over {
+        TooLarge::Work => invalid_label("the number tree has too many entries"),
+        TooLarge::Bytes => too_much_to_copy(),
+    }
+}
+
+fn too_much_to_copy() -> OrganizeError {
+    invalid_label(
+        "the page label list holds more than 64 MiB of data besides its labels, which is more than an edit carries over; remove the page labels (or the entries other software added to them) and repeat this",
+    )
 }
 
 /// How an edit changed how many pages there are, for [`follow_pages`]. Pages that only trade
@@ -476,65 +523,98 @@ impl Shift {
 /// integer key and its value untouched (a reference stays one, a dictionary keeps every key it
 /// has). As the label reader reads the tree: a node that is no dictionary, or a `/Nums` or
 /// `/Kids` that is no array, holds nothing, and a pair whose key is no integer labels nothing.
-/// A tree that is cyclic, too deep or too large is an error, as it is for the reader.
+/// A tree that is cyclic, too deep or too large is [`NoPairs::Unread`], as it is an error for
+/// the reader. Each value is counted against `bytes` before it is copied out of the tree:
+/// more than that is [`NoPairs::TooMuch`].
 fn raw_label_pairs(
     doc: &Document,
     node: &Object,
     depth: usize,
-    left: &mut usize,
+    left: &mut Work,
+    bytes: &mut Bytes,
     seen: &mut HashSet<ObjRef>,
     pairs: &mut Vec<(i64, Object)>,
-) -> Result<(), OrganizeError> {
-    label_work(left, 1)?;
+) -> Result<(), NoPairs> {
     if depth > MAX_LABEL_TREE_DEPTH {
-        return Err(invalid_label("the number tree is too deep"));
+        return Err(NoPairs::Unread);
     }
     if let Object::Ref(r) = node
         && !seen.insert(*r)
     {
-        return Err(invalid_label("the number tree repeats a node or contains a cycle"));
+        return Err(NoPairs::Unread);
     }
-    with_label_object(doc, node, |node| {
-        let Some(d) = node.as_dict() else { return Ok(()) };
-        if let Some(nums) = d.get(b"Nums") {
-            with_label_object(doc, nums, |nums| {
-                let Some(nums) = nums.as_array() else { return Ok(()) };
-                label_work(left, nums.len().div_ceil(2))?;
-                pairs.extend(nums.as_chunks::<2>().0.iter().filter_map(|[key, value]| Some((key.as_int()?, value.clone()))));
-                Ok(())
-            })?;
+    let (node, _) = label_look(doc, node).map_err(|_| NoPairs::Unread)?;
+    let unread = |_: TooLarge| NoPairs::Unread;
+    let Some(d) = node.as_dict() else { return Ok(()) };
+    left.node().map_err(unread)?;
+    if let Some(nums) = d.get(b"Nums") {
+        let (nums, _) = label_look(doc, nums).map_err(|_| NoPairs::Unread)?;
+        if let Some(nums) = nums.as_array() {
+            left.pairs(nums.len()).map_err(unread)?;
+            for [key, value] in nums.as_chunks::<2>().0 {
+                let Some(key) = key.as_int() else { continue };
+                bytes.object(value).map_err(|_| NoPairs::TooMuch)?;
+                pairs.push((key, value.clone()));
+            }
         }
-        if let Some(kids) = d.get(b"Kids") {
-            with_label_object(doc, kids, |kids| {
-                let Some(kids) = kids.as_array() else { return Ok(()) };
-                label_work(left, kids.len())?;
-                if !kids.is_empty() && depth == MAX_LABEL_TREE_DEPTH {
-                    return Err(invalid_label("the number tree is too deep"));
-                }
-                for kid in kids {
-                    raw_label_pairs(doc, kid, depth + 1, left, seen, pairs)?;
-                }
-                Ok(())
-            })?;
+    }
+    if let Some(kids) = d.get(b"Kids") {
+        let (kids, _) = label_look(doc, kids).map_err(|_| NoPairs::Unread)?;
+        if let Some(kids) = kids.as_array() {
+            left.kids(kids.len()).map_err(unread)?;
+            if !kids.is_empty() && depth == MAX_LABEL_TREE_DEPTH {
+                return Err(NoPairs::Unread);
+            }
+            for kid in kids {
+                raw_label_pairs(doc, kid, depth + 1, left, bytes, seen, pairs)?;
+            }
         }
-        Ok(())
-    })
+    }
+    Ok(())
+}
+
+/// Why [`raw_label_pairs`] has no pairs to give.
+enum NoPairs {
+    /// The tree is one the label reader refuses: it labels no page.
+    Unread,
+    /// The values of its pairs are more than an edit may copy ([`MAX_LABEL_COPY_BYTES`]).
+    TooMuch,
 }
 
 /// The pairs of a label tree: each integer key with its value as written.
 type Pairs = Vec<(i64, Object)>;
 
-/// The catalog's `/PageLabels` as written and the pairs it holds, in the tree's order with
-/// equal keys as the tree has them. `None` when the document has no label tree, or one that
+/// The catalog's `/PageLabels` as an edit takes it.
+struct LabelTree {
+    /// What the catalog has for it: a reference, or the root node itself.
+    tree: Object,
+    /// The pairs it holds, in the tree's order with equal keys as the tree has them.
+    pairs: Pairs,
+    /// What a reader that reads up to [`MAX_LABEL_TREE_WORK`] has left after reading it.
+    left: usize,
+}
+
+/// The document's catalog and its label tree. No tree when the document has none, or one that
 /// can't be read (cyclic, too deep, too large): such a tree labels no page for any reader,
-/// and is left as it is.
-fn label_tree(doc: &Document) -> Option<(ObjRef, Object, Pairs)> {
-    let root = doc.root()?;
-    let tree = doc.get(root).as_dict().and_then(|c| c.get(b"PageLabels").cloned())?;
+/// and is left as it is. A tree that readers take and that holds more than an edit may copy
+/// ([`MAX_LABEL_COPY_BYTES`]) is an error: the viewer shows its labels, so an edit that left
+/// it behind would hand pages the labels of others.
+fn label_tree(doc: &Document) -> Result<Option<LabelTree>, OrganizeError> {
+    let Some(root) = doc.root() else { return Ok(None) };
+    let catalog = doc.get(root);
+    let Some(tree) = catalog.as_dict().and_then(|c| c.get(b"PageLabels")) else { return Ok(None) };
     let mut pairs = Vec::new();
-    let mut left = MAX_LABEL_TREE_WORK;
-    raw_label_pairs(doc, &tree, 0, &mut left, &mut HashSet::new(), &mut pairs).ok()?;
-    Some((root, tree, pairs))
+    let mut left = Work::new(MAX_LABEL_TREE_WORK);
+    let mut bytes = Bytes::new(MAX_LABEL_COPY_BYTES);
+    match raw_label_pairs(doc, tree, 0, &mut left, &mut bytes, &mut HashSet::new(), &mut pairs) {
+        Ok(()) => {}
+        Err(NoPairs::Unread) => return Ok(None),
+        Err(NoPairs::TooMuch) => return Err(too_much_to_copy()),
+    }
+    // A root written in the catalog is copied once, to stand for the tree while the catalog
+    // changes: it was counted with the values it holds, and is counted here for the rest.
+    bytes.object(tree).map_err(|_| too_much_to_copy())?;
+    Ok(Some(LabelTree { tree: tree.clone(), pairs, left: left.left() }))
 }
 
 /// Whether a pair of the tree is a label range, as the label reader takes it: its key is a
@@ -553,14 +633,18 @@ fn past_the_pages(key: i64, pages: usize) -> bool {
 /// isn't there. Of two ranges on one page the later one stands, as for readers, and the other
 /// has no page left; a range stands over a pair that labels nothing. Pairs with a negative key
 /// label nothing wherever they are, and all stay. Each pair comes with whether it is a range.
-fn settle(doc: &Document, mut pairs: Vec<(i64, Object)>, pages: usize) -> Vec<(i64, Object, bool)> {
+fn settle(doc: &Document, mut pairs: Vec<(i64, Value)>, pages: usize) -> Vec<(i64, Value, bool)> {
     pairs.sort_by_key(|(key, _)| *key);
-    let mut settled: Vec<(i64, Object, bool)> = Vec::with_capacity(pairs.len());
+    let mut settled: Vec<(i64, Value, bool)> = Vec::with_capacity(pairs.len());
     for (key, value) in pairs {
         if past_the_pages(key, pages) {
             continue;
         }
-        let range = is_range(doc, key, &value);
+        let range = match &value {
+            Value::Written(value) => is_range(doc, key, value),
+            // A dictionary to be added: a range wherever it has a page.
+            Value::New(_) => key >= 0,
+        };
         match settled.last_mut() {
             Some(last) if key >= 0 && last.0 == key => {
                 if range || !last.2 {
@@ -575,13 +659,13 @@ fn settle(doc: &Document, mut pairs: Vec<(i64, Object)>, pages: usize) -> Vec<(i
 
 /// `pairs` (from [`settle`]) with a range for page 0 when they have ranges and none for it
 /// (ISO 32000-2 §12.4.2 asks for one): plain decimal numbers, which is what pages before the
-/// first range show anyway (and only while the tree stays within what a reader accepts).
-fn with_page_zero(doc: &mut Document, mut pairs: Vec<(i64, Object, bool)>) -> Vec<(i64, Object)> {
-    let room = pairs.len() < MAX_LABEL_TREE_WORK.saturating_sub(1);
+/// first range show anyway. Only where there is `room` for one more pair in what a reader
+/// accepts.
+fn with_page_zero(mut pairs: Vec<(i64, Value, bool)>, room: bool) -> Vec<(i64, Value)> {
     if room && pairs.iter().any(|(_, _, range)| *range) && !pairs.iter().any(|(key, _, range)| *key == 0 && *range) {
         let mut plain = Dict::new();
         plain.set(b"S".to_vec(), Object::name("D"));
-        let plain = (0, Object::Ref(doc.add(Object::Dict(plain))), true);
+        let plain = (0, Value::New(plain), true);
         match pairs.iter().position(|(key, _, _)| *key >= 0) {
             // A pair at page 0 that labels nothing gives way.
             Some(at) if pairs.get(at).is_some_and(|(key, _, _)| *key == 0) => {
@@ -607,17 +691,29 @@ fn with_page_zero(doc: &mut Document, mut pairs: Vec<(i64, Object, bool)>) -> Ve
 ///
 /// False, with nothing changed, when the tree is not one that can be written node by node;
 /// the label reader refuses such a tree as well, so callers that read it first do not see this.
+///
+/// The whole tree as it would stand is counted before anything is written, as the label
+/// reader and the viewer count it ([`Work`]), and so is what writing it copies
+/// ([`MAX_LABEL_COPY_BYTES`]). A tree that would be more than either is refused with what
+/// `over` says of it, and nothing is changed: not a node, and no dictionary is added.
+///
+/// Guard: the count is of the tree with the nodes it keeps, not of the pairs alone. An edit
+/// may make many ranges of a few (a reversal does), and a tree of many nodes that was just
+/// within what a reader takes would then be written past it: the edit would succeed and the
+/// viewer would show no label at all.
 fn write_label_tree(
     doc: &mut Document,
     root: ObjRef,
     tree: &Object,
-    pairs: Vec<(i64, Object)>,
+    pairs: Vec<(i64, Value)>,
     now: &dyn Fn(i64) -> i64,
+    over: &dyn Fn(TooLarge) -> OrganizeError,
 ) -> Result<bool, OrganizeError> {
-    let bounds = Bounds { depth: MAX_LABEL_TREE_DEPTH, nodes: MAX_LABEL_TREE_WORK };
-    let written = match number_tree::rewrite(doc, tree, &pairs, now, bounds) {
+    let bounds = Bounds { depth: MAX_LABEL_TREE_DEPTH, work: MAX_LABEL_TREE_WORK, bytes: MAX_LABEL_COPY_BYTES };
+    let written = match number_tree::rewrite(doc, tree, pairs, now, bounds) {
         Ok(written) => written,
         Err(NumberTreeError::Shape(_)) => return Ok(false),
+        Err(NumberTreeError::TooLarge(too_large)) => return Err(over(too_large)),
         Err(NumberTreeError::Cos(e)) => return Err(e.into()),
     };
     if let Some(node) = written.root {
@@ -658,9 +754,11 @@ fn write_label_tree(
 ///   goes. One that needs no change is not touched.
 ///
 /// A tree that can't be read (cyclic, too deep, too large) is left as it is: the edit still
-/// goes ahead.
+/// goes ahead. One that readers take and that holds more than an edit copies
+/// ([`MAX_LABEL_COPY_BYTES`]) is an error.
 pub(crate) fn follow_pages(doc: &mut Document, change: PageChange) -> Result<(), OrganizeError> {
-    let Some((root, tree, mut pairs)) = label_tree(doc) else { return Ok(()) };
+    let Some(root) = doc.root() else { return Ok(()) };
+    let Some(LabelTree { tree, mut pairs, left }) = label_tree(doc)? else { return Ok(()) };
     let pages = page_count(doc)?;
     let shift = Shift::new(change);
     let moved = |key: i64| match usize::try_from(key) {
@@ -674,21 +772,24 @@ pub(crate) fn follow_pages(doc: &mut Document, change: PageChange) -> Result<(),
     // By the keys they had, so that of two ranges now on one page the one that started later,
     // which still has pages, comes last and stands (both sorts are stable).
     pairs.sort_by_key(|(key, _)| *key);
-    let pairs: Vec<(i64, Object)> = pairs.into_iter().map(|(key, value)| (moved(key), value)).collect();
+    let pairs: Vec<(i64, Value)> = pairs.into_iter().map(|(key, value)| (moved(key), Value::Written(value))).collect();
     let settled = settle(doc, pairs, pages);
-    let settled = with_page_zero(doc, settled);
-    write_label_tree(doc, root, &tree, settled, &moved)?;
+    // No pair is added here but the one for page 0, and none is copied: the tree costs a
+    // reader no more than it did, and that one pair goes in only where the reader had one left.
+    let settled = with_page_zero(settled, left >= 1);
+    write_label_tree(doc, root, &tree, settled, &moved, &too_much_to_edit)?;
     Ok(())
 }
 
-/// A label range as the tree has it, read for [`keep_labels`].
-struct Source {
+/// A label range as the tree has it, read for [`keep_labels`]. It holds no copy of what the
+/// tree has: many ranges may name one dictionary, and each looks at that one.
+struct Source<'a> {
     /// Its first page (0-based).
     start: usize,
     /// Its value as written: a reference, or the dictionary itself.
-    value: Object,
-    /// The dictionary that value leads to.
-    spec: Dict,
+    value: &'a Object,
+    /// What that value leads to: a dictionary.
+    spec: Look<'a>,
     /// Ranges of one class label alike: a page of one may count on in a range of the other.
     class: u32,
     style: LabelStyle,
@@ -732,14 +833,17 @@ const MAX_ALIKE: usize = 16;
 /// is lost. A [`Plain`] one is looked up; any other is the class of the object it is, or of one
 /// of the first [`MAX_ALIKE`] dictionaries of its shape that it equals key for key, and else a
 /// class of its own. The work so follows the size of the dictionaries, not their number squared.
-struct Classes {
+struct Classes<'a> {
     next: u32,
     plain: HashMap<Plain, u32>,
+    /// By the object a range's value leads to, however many references lie between: ranges
+    /// that come to one dictionary by ways of their own are compared with nothing.
     objects: HashMap<ObjRef, u32>,
-    alike: HashMap<Shape, Vec<(Dict, u32)>>,
+    /// The dictionaries themselves, looked at where they are (none is copied).
+    alike: HashMap<Shape, Vec<(Look<'a>, u32)>>,
 }
 
-impl Classes {
+impl<'a> Classes<'a> {
     fn new() -> Self {
         Self {
             next: PLAIN_DECIMAL,
@@ -749,28 +853,30 @@ impl Classes {
         }
     }
 
-    fn of(&mut self, value: &Object, spec: &Dict, style: LabelStyle) -> u32 {
+    /// The class of the label dictionary `look` (which is `spec`), the object `object` when
+    /// it is one of its own.
+    fn of(&mut self, object: Option<ObjRef>, look: &Look<'a>, spec: &Dict, style: LabelStyle) -> u32 {
         self.next = self.next.saturating_add(1);
         let next = self.next;
         if let Some(plain) = plain_label(spec) {
             return *self.plain.entry(plain).or_insert(next);
         }
-        if let Some(class) = value.as_ref().and_then(|object| self.objects.get(&object)) {
+        if let Some(class) = object.and_then(|object| self.objects.get(&object)) {
             return *class;
         }
         let without_start = |spec: &Dict| spec.len().saturating_sub(usize::from(spec.contains(b"St")));
         let alike = self.alike.entry((style.name(), without_start(spec))).or_default();
         let equal = |other: &Dict| spec.iter().all(|(key, value)| key.as_slice() == b"St" || other.get(key) == Some(value));
-        let class = match alike.iter().find(|(other, _)| equal(other)) {
+        let class = match alike.iter().find(|(other, _)| other.as_dict().is_some_and(equal)) {
             Some((_, class)) => *class,
             None => {
                 if alike.len() < MAX_ALIKE {
-                    alike.push((spec.clone(), next));
+                    alike.push((look.clone(), next));
                 }
                 next
             }
         };
-        if let Some(object) = value.as_ref() {
+        if let Some(object) = object {
             self.objects.insert(object, class);
         }
         class
@@ -793,8 +899,9 @@ fn plain_label(spec: &Dict) -> Option<Plain> {
 }
 
 /// The ranges of `pairs` that label pages of a document of `pages` pages, by first page, each
-/// with its class ([`Classes`]).
-fn label_sources(doc: &Document, pairs: &[(i64, Object)], pages: usize) -> Vec<Source> {
+/// with its class ([`Classes`]). Nothing the tree holds is copied: each range looks at its
+/// dictionary where it is.
+fn label_sources<'a>(doc: &Document, pairs: &'a [(i64, Object)], pages: usize) -> Vec<Source<'a>> {
     let mut ranges: Vec<(usize, &Object)> = pairs
         .iter()
         .filter(|(key, value)| is_range(doc, *key, value))
@@ -804,17 +911,19 @@ fn label_sources(doc: &Document, pairs: &[(i64, Object)], pages: usize) -> Vec<S
     let mut classes = Classes::new();
     let mut sources: Vec<Source> = Vec::with_capacity(ranges.len());
     for (start, value) in ranges {
-        let Some(spec) = with_label_object(doc, value, |value| Ok(value.as_dict().cloned())).ok().flatten() else { continue };
-        let style = spec.get(b"S").map(|s| doc.resolve(s)).and_then(|s| s.as_name().map(LabelStyle::from_name)).unwrap_or(LabelStyle::None);
-        let first = spec.get(b"St").map(|n| doc.resolve(n)).and_then(|n| n.as_int()).unwrap_or(1).max(1).unsigned_abs();
+        let Ok((look, object)) = label_look(doc, value) else { continue };
+        let Some(spec) = look.as_dict() else { continue };
+        let entry = |key: &[u8]| spec.get(key).map(|entry| number_tree::look(doc, entry));
+        let style = entry(b"S").and_then(|s| s.as_name().map(LabelStyle::from_name)).unwrap_or(LabelStyle::None);
+        let first = entry(b"St").and_then(|n| n.as_int()).unwrap_or(1).max(1).unsigned_abs();
         // As the viewer decodes it: text, or a name, without NULs at either end.
-        let prefix = match spec.get(b"P").map(|p| doc.resolve(p)).as_deref() {
+        let prefix = match entry(b"P").as_deref() {
             Some(Object::String(p)) => p.to_text().trim_matches('\0').len(),
             Some(Object::Name(p)) => String::from_utf8_lossy(p).trim_matches('\0').len(),
             _ => 0,
         };
-        let class = classes.of(value, &spec, style);
-        let source = Source { start, value: value.clone(), spec, class, style, first, prefix };
+        let class = classes.of(object, &look, spec, style);
+        let source = Source { start, value, spec: look, class, style, first, prefix };
         match sources.last_mut() {
             // Of two ranges on one page the later one stands, as for readers.
             Some(last) if last.start == start => *last = source,
@@ -859,27 +968,40 @@ fn shown(sources: &[Source], page: usize) -> Result<Shown, OrganizeError> {
 /// tree untouched. A tree that can't be read is left as it is, as in [`follow_pages`]. The
 /// work follows the pages and the ranges (each page once, a binary search among the ranges),
 /// and the tree written holds no more than a reader accepts: when the new order needs more
-/// ranges than that, more prefix text than that, or a number past 32 bits, the edit is
-/// refused with the reason, before anything changes.
+/// ranges than that (counted with the nodes the tree keeps, [`write_label_tree`]), more prefix
+/// text than that, or a number past 32 bits, the edit is refused with the reason, before
+/// anything changes.
+///
+/// A range's dictionary is copied only for a run that needs a `/St` of its own, and each copy
+/// is counted before it is made ([`MAX_LABEL_COPY_BYTES`]): many ranges that name one
+/// dictionary share it while the new ranges are worked out, and an order that would copy more
+/// than that is refused as well, with nothing changed.
 pub(crate) fn keep_labels(doc: &mut Document, order: &[usize]) -> Result<(), OrganizeError> {
     if order.iter().enumerate().all(|(now, was)| now == *was) {
         return Ok(());
     }
-    let Some((root, tree, pairs)) = label_tree(doc) else { return Ok(()) };
+    let Some(root) = doc.root() else { return Ok(()) };
+    let Some(LabelTree { tree, pairs, .. }) = label_tree(doc)? else { return Ok(()) };
     // As the label reader takes the tree: what it refuses (a prefix too long, a first number
     // past 32 bits) labels no page.
     if checked_ranges(doc).is_err() {
         return Ok(());
     }
     let pages = order.len();
-    let sources = label_sources(doc, &pairs, pages);
+    // The pairs that label nothing stay where they are.
+    let (ranges, kept): (Pairs, Pairs) = pairs.into_iter().partition(|(key, value)| is_range(doc, *key, value));
+    let sources = label_sources(doc, &ranges, pages);
     if sources.is_empty() {
         return Ok(());
     }
-    // The pairs that label nothing stay where they are.
-    let mut kept: Vec<(i64, Object)> = pairs.iter().filter(|(key, value)| !is_range(doc, *key, value)).cloned().collect();
+    // A lower bound, to end the pass over the pages early: every range costs a reader one.
+    // The tree as a whole is counted when it is written.
     let most = MAX_LABEL_TREE_WORK.saturating_sub(1).saturating_sub(kept.len());
     let mut prefix_left = MAX_PREFIX_TOTAL_BYTES;
+    let mut copies = Bytes::new(MAX_LABEL_COPY_BYTES);
+    let too_much = |_| cannot_keep("the entries of the label ranges would be copied more often than an edit carries over (64 MiB)");
+    // Whether a run is a range of the tree, with that range's own first number.
+    let as_written = |page: &Shown, source: &Source| page.number.is_none_or(|number| number == source.first);
     // Each run of pages one range labels: its first page, and what that page shows.
     let mut runs: Vec<(usize, Shown)> = Vec::new();
     for (at, was) in order.iter().enumerate() {
@@ -898,13 +1020,20 @@ pub(crate) fn keep_labels(doc: &mut Document, order: &[usize]) -> Result<(), Org
         if runs.len() >= most {
             return Err(cannot_keep("that takes more label ranges than a document can hold"));
         }
-        let prefix = page.source.and_then(|source| sources.get(source)).map_or(0, |source| source.prefix);
-        prefix_left =
-            prefix_left.checked_sub(prefix).ok_or_else(|| cannot_keep("that repeats the label prefixes more often than a document can hold"))?;
+        let source = page.source.and_then(|source| sources.get(source));
+        prefix_left = prefix_left
+            .checked_sub(source.map_or(0, |source| source.prefix))
+            .ok_or_else(|| cannot_keep("that repeats the label prefixes more often than a document can hold"))?;
+        // What the run's value will be is counted now, before any of them is made: the value
+        // as written (a range may be split into many runs that all show it), or a copy of
+        // its dictionary with a first number of its own.
+        match source {
+            Some(source) if as_written(&page, source) => copies.object(source.value).map_err(too_much)?,
+            Some(source) => source.spec.as_dict().map_or(Ok(()), |spec| copies.dict(spec)).map_err(too_much)?,
+            None => {}
+        }
         runs.push((at, page));
     }
-    // Whether a run is a range of the tree, with that range's own first number.
-    let as_written = |page: &Shown, source: &Source| page.number.is_none_or(|number| number == source.first);
     let same = runs.len() == sources.len()
         && runs
             .iter()
@@ -914,7 +1043,7 @@ pub(crate) fn keep_labels(doc: &mut Document, order: &[usize]) -> Result<(), Org
     if same {
         return Ok(());
     }
-    kept.reserve(runs.len());
+    let mut new: Vec<(i64, Value)> = Vec::with_capacity(runs.len());
     for (at, page) in runs {
         let number = |spec: &mut Dict| match page.number.and_then(|number| i64::try_from(number).ok()) {
             Some(1) | None => {
@@ -922,26 +1051,38 @@ pub(crate) fn keep_labels(doc: &mut Document, order: &[usize]) -> Result<(), Org
             }
             Some(number) => spec.set(b"St".to_vec(), Object::Int(number)),
         };
-        let value = match page.source.and_then(|source| sources.get(source)) {
-            Some(source) if as_written(&page, source) => source.value.clone(),
-            Some(source) => {
-                let mut spec = source.spec.clone();
+        let source = page.source.and_then(|source| sources.get(source));
+        let value = match source {
+            Some(source) if as_written(&page, source) => Value::Written(source.value.clone()),
+            // A dictionary of its own (indirect, as `set_page_label_ranges` writes them),
+            // added once the tree is known to take every range.
+            _ => {
+                #[cfg(test)]
+                crate::work(1);
+                let mut spec = match source.and_then(|source| source.spec.as_dict()) {
+                    Some(spec) => spec.clone(),
+                    None => {
+                        let mut spec = Dict::new();
+                        spec.set(b"S".to_vec(), Object::name("D"));
+                        spec
+                    }
+                };
                 number(&mut spec);
-                // Indirect, as `set_page_label_ranges` writes them.
-                Object::Ref(doc.add(Object::Dict(spec)))
-            }
-            None => {
-                let mut spec = Dict::new();
-                spec.set(b"S".to_vec(), Object::name("D"));
-                number(&mut spec);
-                Object::Ref(doc.add(Object::Dict(spec)))
+                Value::New(spec)
             }
         };
-        kept.push((i64::try_from(at).unwrap_or(i64::MAX), value));
+        new.push((i64::try_from(at).unwrap_or(i64::MAX), value));
     }
-    let settled = settle(doc, kept, pages);
-    let settled = with_page_zero(doc, settled);
-    write_label_tree(doc, root, &tree, settled, &|key| key)?;
+    drop(sources);
+    let mut pairs: Vec<(i64, Value)> = kept.into_iter().map(|(key, value)| (key, Value::Written(value))).collect();
+    pairs.append(&mut new);
+    let settled = settle(doc, pairs, pages);
+    let settled = with_page_zero(settled, true);
+    let over = |over| match over {
+        TooLarge::Work => cannot_keep("that takes more label ranges than a document can hold"),
+        TooLarge::Bytes => too_much(over),
+    };
+    write_label_tree(doc, root, &tree, settled, &|key| key, &over)?;
     Ok(())
 }
 

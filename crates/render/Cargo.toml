@@ -13,6 +13,8 @@ pdfcraft-cos = { workspace = true }
 pdfcraft-fonts = { workspace = true }
 # The usable-quad rule `/QuadPoints` readers share.
 pdfcraft-geom = { workspace = true }
+# What reading a number tree costs: the viewer's label reader counts as the label edits do.
+pdfcraft-model = { workspace = true }
 craft-pdf = { workspace = true, features = ["raster"] }
 # Picks the face of an installed font collection (the version pdfcraft-fonts already uses).
 skrifa = "0.44"

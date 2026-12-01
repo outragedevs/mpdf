@@ -67,6 +67,17 @@ fn labelled(doc: &Document) -> String {
     pages.iter().zip(labels).map(|(page, label)| format!("{}={label}", name(page.obj))).collect::<Vec<_>>().join(" ")
 }
 
+/// The labels the viewer shows for `doc` saved in full, read by the viewer's own reader of
+/// `/PageLabels`; the warning when it refuses the tree and shows page numbers.
+fn viewer(doc: &Document) -> Result<Vec<String>, String> {
+    let saved = write_full(doc, &SaveOptions::default()).unwrap();
+    let info = pdfcraft_render::inspect(Arc::new(saved), None).unwrap();
+    match info.warnings.iter().find(|warning| warning.starts_with("Page labels were skipped")) {
+        Some(refused) => Err(refused.clone()),
+        None => Ok(info.pages.iter().map(|page| page.label.clone()).collect()),
+    }
+}
+
 /// The catalog's `/PageLabels` root node.
 fn tree(doc: &Document) -> pdfcraft_cos::Dict {
     let catalog = doc.get(doc.root().unwrap()).as_dict().cloned().unwrap();
@@ -531,6 +542,7 @@ fn random_edits_keep_the_labels_and_a_valid_tree() {
         "<< /S /D /P (A-) /Type /PageLabel >>",
         "<< /S /r /St 1012880 >>",
     ];
+    let mut compared = 0;
     for round in 0..600 {
         let count = 1 + next(9);
         // Ranges: some before page 0's, some twice on a page, some past the pages, out of order.
@@ -602,6 +614,13 @@ fn random_edits_keep_the_labels_and_a_valid_tree() {
         let original = build(&bodies.iter().map(String::as_str).collect::<Vec<_>>());
         let what = format!("round {round}: {count} pages, /Nums [{nums}], nodes {nodes_written:?}");
         let labels = page_labels(&original).unwrap();
+        // What the viewer makes of the tree as the file has it. Where two ranges start on one
+        // page in different nodes the two readers take different ones (the viewer goes
+        // through the kids last to first), so only where they agree to begin with is the
+        // viewer's reading compared after an edit; that it takes the tree is always checked.
+        let seen = viewer(&original);
+        let agreed = seen.as_ref().ok() == Some(&labels);
+        compared += usize::from(agreed);
         let ranges = page_label_ranges(&original);
         let page_numbers = |doc: &Document| pages(doc).unwrap().iter().map(|p| p.obj.num).collect::<Vec<_>>();
         let was = page_numbers(&original);
@@ -630,6 +649,14 @@ fn random_edits_keep_the_labels_and_a_valid_tree() {
             }
             let saved = Document::open(Arc::new(write_full(doc, &SaveOptions::default()).unwrap())).unwrap();
             assert_eq!(page_labels(&saved).unwrap(), page_labels(doc).unwrap(), "{what}, {edit}: saved and read again");
+            // The viewer's reader takes every tree an edit wrote, and reads the same labels.
+            let now = viewer(doc);
+            if seen.is_ok() || tree(doc) != tree(&original) {
+                assert!(now.is_ok(), "{what}, {edit}: the viewer takes the tree: {now:?}");
+            }
+            if agreed {
+                assert_eq!(now.unwrap(), page_labels(doc).unwrap(), "{what}, {edit}: as the viewer reads it");
+            }
         };
         // A move and a reversal: every page keeps its label.
         let picked: Vec<usize> = (0..count).filter(|_| next(3) == 0).collect();
@@ -686,6 +713,7 @@ fn random_edits_keep_the_labels_and_a_valid_tree() {
         assert_eq!(page_labels(&doc).unwrap(), expected(&members), "{what}, inserted at {to}");
         check_tree(&doc, &format!("inserted at {to}"));
     }
+    assert!(compared > 300, "the viewer's reading was compared in {compared} of 600 rounds");
 }
 
 /// What an edit does to the first page of a range.
@@ -958,4 +986,230 @@ fn a_node_others_refer_to_is_left_as_it_is_for_them() {
     let kids = tree(&doc).get(b"Kids").and_then(Object::as_array).cloned().unwrap();
     assert_eq!(kids.first(), Some(&Object::Ref(ObjRef::new(12, 0))));
     assert!(kids.get(1).and_then(Object::as_ref).is_some_and(|copy| copy.num > 16), "{kids:?}");
+}
+
+/// An edit of the pages or the labels, as a test tries it.
+type Edit<'a> = &'a dyn Fn(&mut Document) -> Result<(), OrganizeError>;
+
+/// A document of `count` pages (objects 3 on) whose catalog has `labels` for `/PageLabels`,
+/// then the objects `more`.
+fn paged(count: usize, labels: &str, more: &[String]) -> Document {
+    let mut bodies = vec![format!("<< /Type /Catalog /Pages 2 0 R /PageLabels {labels} >>")];
+    let kids = (0..count).map(|i| format!("{} 0 R", i + 3)).collect::<Vec<_>>().join(" ");
+    bodies.push(format!("<< /Type /Pages /Kids [{kids}] /Count {count} /MediaBox [0 0 200 300] >>"));
+    bodies.extend((0..count).map(|_| "<< /Type /Page /Parent 2 0 R >>".to_string()));
+    bodies.extend(more.iter().cloned());
+    build(&bodies.iter().map(String::as_str).collect::<Vec<_>>())
+}
+
+/// A label tree that costs a reader all but `slack` of what it takes, before the `ranges` its
+/// one leaf holds are counted: a root whose kids are that leaf (object `leaf`) and as many
+/// nodes that hold nothing as it takes.
+fn padded(leaf: usize, slack: usize) -> String {
+    // The root, its list of kids, the leaf; each empty node is an entry of that list and a node.
+    let empty = (MAX_LABEL_TREE_WORK - slack - 3) / 2;
+    format!("<< /Kids [{leaf} 0 R {}] /Mine 1 >>", "<< >> ".repeat(empty))
+}
+
+/// The tree an edit writes is counted with the nodes it keeps, as the readers count it: a
+/// reversal that needs more ranges than the tree has room for is refused before anything
+/// changes, and one that just fits is written and read by the viewer. Only the ranges and one
+/// root were counted, so a tree of many nodes was written past what the viewer takes, and
+/// the viewer then showed no label of it at all.
+#[test]
+fn a_reorder_counts_the_nodes_the_tree_keeps() {
+    // Ten pages, one decimal range, in a tree with room for seven ranges in all.
+    let fixture = || paged(10, &padded(13, 7), &["<< /Limits [0 0] /Nums [0 << /S /D /P (p) >>] /Mine (leaf) >>".to_string()]);
+    let original = fixture();
+    let labels = page_labels(&original).unwrap();
+    assert_eq!(viewer(&original).as_ref(), Ok(&labels), "both readers take the tree as the file has it");
+    // The first seven pages reversed: eight ranges, one more than there is room for.
+    let mut doc = fixture();
+    let refused = reverse_pages(&mut doc, &[0, 1, 2, 3, 4, 5, 6]).unwrap_err();
+    assert!(refused.to_string().contains("more label ranges than a document can hold"), "{refused}");
+    assert_eq!(tree(&doc), tree(&original), "the tree is as it was");
+    assert_eq!(doc.object_numbers(), original.object_numbers(), "no dictionary was added for a refused edit");
+    assert_eq!(pages(&doc).unwrap().iter().map(|p| p.obj.num).collect::<Vec<_>>(), (3..13).collect::<Vec<_>>(), "the pages stay");
+    assert_eq!(viewer(&doc).as_ref(), Ok(&labels));
+    // The first six reversed: seven ranges, which just fit.
+    let mut doc = fixture();
+    reverse_pages(&mut doc, &[0, 1, 2, 3, 4, 5]).unwrap();
+    let kept: Vec<String> = ["p6", "p5", "p4", "p3", "p2", "p1", "p7", "p8", "p9", "p10"].map(String::from).to_vec();
+    assert_eq!(page_labels(&doc).unwrap(), kept);
+    assert_eq!(viewer(&doc), Ok(kept), "the viewer takes the tree that was written");
+    assert_eq!(keys(&doc), [0, 1, 2, 3, 4, 5, 6]);
+}
+
+/// The label reader of the edits and the viewer's count a tree alike: one with a kid that is
+/// no node for every entry a reader has left is taken by both, and one entry more is refused
+/// by both. The edits' reader used to count a kid that is no node as a node, so it refused a
+/// tree the viewer took, and an edit left that tree as it was under pages that had moved.
+#[test]
+fn both_readers_count_a_tree_alike() {
+    let with_nulls = |nulls: usize| {
+        let labels = format!("<< /Kids [13 0 R {}] >>", "null ".repeat(nulls));
+        paged(10, &labels, &["<< /Limits [0 0] /Nums [0 << /S /r >>] >>".to_string()])
+    };
+    // The root, its kids, the leaf and its one pair.
+    let fits = MAX_LABEL_TREE_WORK - 4;
+    let doc = with_nulls(fits);
+    let labels = page_labels(&doc).unwrap();
+    assert_eq!(labels[..3], ["i", "ii", "iii"]);
+    assert_eq!(PageLabels::new(&doc).map(|view| view.label(9)), Ok(Ok("x".to_string())));
+    assert_eq!(viewer(&doc), Ok(labels));
+    let over = with_nulls(fits + 1);
+    assert!(PageLabels::new(&over).is_err(), "the edits' reader refuses one entry more");
+    assert!(viewer(&over).is_err(), "and so does the viewer");
+    // An edit of the tree both take keeps the labels for both.
+    let mut doc = with_nulls(fits - 1);
+    insert_blank_page(&mut doc, 0, 200.0, 300.0).unwrap();
+    let labels = page_labels(&doc).unwrap();
+    assert_eq!(labels[..3], ["i", "ii", "iii"]);
+    assert_eq!(viewer(&doc), Ok(labels));
+}
+
+/// Trees that cost a reader nearly all it takes, random ranges, random edits: an edit either
+/// writes a tree both readers take, with the labels it is to keep, or changes nothing.
+#[test]
+fn near_the_limit_an_edit_writes_a_tree_both_readers_take_or_none() {
+    let mut seed = 0x243f_6a88_85a3_08d3u64;
+    let mut next = |bound: usize| {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        usize::try_from((seed >> 33) % bound.max(1) as u64).unwrap_or_default()
+    };
+    let specs = ["<< /S /D >>", "<< /S /r /Mine 1 >>", "<< /S /A /P (A-) >>", "<< /P (Cover) >>", "<< /S /D /St 7 >>"];
+    let (mut written, mut refused) = (0, 0);
+    for round in 0..40 {
+        let count = 4 + next(8);
+        let mut starts: Vec<usize> = (0..1 + next(3)).map(|_| next(count)).collect();
+        starts.push(0);
+        starts.sort_unstable();
+        starts.dedup();
+        let nums = starts.iter().map(|start| format!("{start} {} ", specs[next(specs.len())])).collect::<String>();
+        let high = starts.last().copied().unwrap_or_default();
+        // Room for the ranges it has and up to five more.
+        let slack = starts.len() + next(6);
+        let leaf = format!("<< /Limits [0 {high}] /Nums [{nums}] /Mine (leaf) >>");
+        let original = paged(count, &padded(count + 3, slack), &[leaf]);
+        let what = format!("round {round}: {count} pages, /Nums [{nums}], room for {slack}");
+        let labels = page_labels(&original).unwrap();
+        assert_eq!(viewer(&original).as_ref(), Ok(&labels), "{what}");
+        let numbers = |doc: &Document| pages(doc).unwrap().iter().map(|p| p.obj.num).collect::<Vec<_>>();
+        let was = numbers(&original);
+        let picked: Vec<usize> = (0..count).filter(|_| next(2) == 0).collect();
+        let picked = if picked.len() < 2 { vec![0, count - 1] } else { picked };
+        let to = next(count + 1);
+        let edits: [(&str, Edit); 4] = [
+            ("moved", &|doc| move_pages(doc, &picked, to)),
+            ("reversed", &|doc| reverse_pages(doc, &picked)),
+            ("deleted", &|doc| delete_pages(doc, &picked[..1])),
+            ("inserted", &|doc| insert_blank_page(doc, to, 200.0, 300.0).map(|_| ())),
+        ];
+        for (edit, apply) in edits {
+            let mut doc = original.clone();
+            match apply(&mut doc) {
+                Ok(()) => {
+                    written += 1;
+                    let now = page_labels(&doc).unwrap();
+                    assert_eq!(viewer(&doc).as_ref(), Ok(&now), "{what}, {edit} {picked:?} to {to}: the viewer takes the tree");
+                    if edit == "moved" || edit == "reversed" {
+                        let kept: Vec<String> = numbers(&doc).iter().map(|num| labels[was.iter().position(|n| n == num).unwrap()].clone()).collect();
+                        assert_eq!(now, kept, "{what}, {edit} {picked:?} to {to}");
+                    }
+                }
+                Err(e) => {
+                    refused += 1;
+                    assert!(edit == "moved" || edit == "reversed", "{what}, {edit}: only a reorder makes more ranges: {e}");
+                    assert!(e.to_string().contains("more label ranges than a document can hold"), "{what}, {edit}: {e}");
+                    assert_eq!(tree(&doc), tree(&original), "{what}, {edit}: the tree is as it was");
+                    assert_eq!(numbers(&doc), was, "{what}, {edit}: the pages stay");
+                    assert_eq!(doc.object_numbers(), original.object_numbers(), "{what}, {edit}: nothing was added");
+                }
+            }
+        }
+    }
+    assert!(written > 40 && refused > 10, "{written} edits were written and {refused} refused");
+}
+
+/// Many ranges that name one label dictionary share it while a reorder is worked out: the
+/// dictionary is copied only for a run that needs a first number of its own, and what those
+/// copies hold is counted before the first is made. Each range used to get a copy of the
+/// whole dictionary, with whatever other software had put into it, before anything was
+/// counted.
+#[test]
+fn ranges_that_share_a_dictionary_copy_it_only_for_a_new_first_number() {
+    // 200 pages, each a range of its own that names the one dictionary, which holds a quarter
+    // of a megabyte this crate does not know. Every page shows 5.
+    let count = 200;
+    let shared = format!("<< /S /D /St 5 /Mine ({}) >>", "x".repeat(256 << 10));
+    let nums = (0..count).map(|i| format!("{i} {} 0 R ", count + 3)).collect::<String>();
+    let mut doc = paged(count, &format!("<< /Nums [{nums}] >>"), std::slice::from_ref(&shared));
+    let labels = page_labels(&doc).unwrap();
+    crate::take_work();
+    move_pages(&mut doc, &[0, 1, 2], count).unwrap();
+    assert_eq!(crate::take_work(), 0, "no dictionary is copied: every run is a range as the tree has it");
+    reverse_pages(&mut doc, &(0..count).collect::<Vec<_>>()).unwrap();
+    assert_eq!(crate::take_work(), 0);
+    assert_eq!(page_labels(&doc).unwrap(), labels);
+    assert_eq!(viewer(&doc), Ok(labels));
+
+    // One range over 200 pages, its dictionary a megabyte: reversed, every page but one needs
+    // a copy with its own first number, 199 MiB in all. Refused before the first copy.
+    let big = format!("<< /S /D /Mine ({}) >>", "x".repeat(1 << 20));
+    let fixture = || paged(count, &format!("<< /Nums [0 {} 0 R] >>", count + 3), std::slice::from_ref(&big));
+    let mut doc = fixture();
+    let before = tree(&doc);
+    crate::take_work();
+    let refused = reverse_pages(&mut doc, &(0..count).collect::<Vec<_>>()).unwrap_err();
+    assert!(refused.to_string().contains("copied more often than an edit carries over (64 MiB)"), "{refused}");
+    assert_eq!(crate::take_work(), 0, "refused before a dictionary is copied");
+    assert_eq!(tree(&doc), before);
+    assert_eq!(doc.object_numbers(), fixture().object_numbers(), "no object was added");
+    assert_eq!(pages(&doc).unwrap().first().map(|p| p.obj.num), Some(3), "the pages stay as they are");
+    // Twenty pages reversed: twenty copies, which is within what an edit carries.
+    let labels = page_labels(&doc).unwrap();
+    reverse_pages(&mut doc, &(0..20).collect::<Vec<_>>()).unwrap();
+    assert_eq!(crate::take_work(), 20, "one copy for each run that starts at a number of its own");
+    let mut kept = labels.clone();
+    kept[..20].reverse();
+    assert_eq!(page_labels(&doc).unwrap(), kept);
+    assert_eq!(viewer(&doc), Ok(kept));
+}
+
+/// One array of pairs given to many nodes, its one range a megabyte written in the array:
+/// each node that reads it would have its own copy of that range. What an edit copies out of
+/// the tree is counted before it is copied, and past 64 MiB the edit is refused and says so
+/// (the viewer shows the tree's labels, so it is not left behind as one that labels nothing).
+/// These copies were bounded by nothing.
+#[test]
+fn what_an_edit_copies_out_of_the_tree_is_counted_first() {
+    let nodes = 100;
+    let fixture = || {
+        let kids = (0..nodes).map(|node| format!("{} 0 R", 6 + node)).collect::<Vec<_>>().join(" ");
+        let mut more = vec![format!("[0 << /S /r /Mine ({}) >>]", "x".repeat(1 << 20))];
+        more.extend((0..nodes).map(|_| "<< /Limits [0 0] /Nums 5 0 R >>".to_string()));
+        paged(2, &format!("<< /Kids [{kids}] >>"), &more)
+    };
+    let doc = fixture();
+    assert_eq!(page_labels(&doc).unwrap(), ["i", "ii"]);
+    assert_eq!(viewer(&doc), Ok(vec!["i".to_string(), "ii".to_string()]), "the viewer shows these labels");
+    let edits: [Edit; 3] = [&|doc| move_pages(doc, &[0], 2), &|doc| insert_blank_page(doc, 0, 200.0, 300.0).map(|_| ()), &|doc| {
+        number_pages(doc, 0, 0, LabelStyle::Decimal, "", 1)
+    }];
+    for (at, edit) in edits.iter().enumerate() {
+        let mut doc = fixture();
+        let before = tree(&doc);
+        let refused = edit(&mut doc).unwrap_err();
+        assert!(refused.to_string().contains("more than 64 MiB of data"), "edit {at}: {refused}");
+        assert_eq!(tree(&doc), before, "edit {at}");
+    }
+    // Sixty such nodes are within it: the labels follow.
+    let nodes = 60;
+    let kids = (0..nodes).map(|node| format!("{} 0 R", 6 + node)).collect::<Vec<_>>().join(" ");
+    let mut more = vec![format!("[0 << /S /r /Mine ({}) >>]", "x".repeat(1 << 20))];
+    more.extend((0..nodes).map(|_| "<< /Limits [0 0] /Nums 5 0 R >>".to_string()));
+    let mut doc = paged(2, &format!("<< /Kids [{kids}] >>"), &more);
+    move_pages(&mut doc, &[0], 2).unwrap();
+    assert_eq!(page_labels(&doc).unwrap(), ["ii", "i"]);
+    assert_eq!(viewer(&doc), Ok(vec!["ii".to_string(), "i".to_string()]));
 }

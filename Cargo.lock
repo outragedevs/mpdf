@@ -5282,6 +5282,7 @@ dependencies = [
  "pdfcraft-cos",
  "pdfcraft-model",
  "pdfcraft-oracle",
+ "pdfcraft-render",
  "thiserror 2.0.21",
 ]
 
@@ -5374,6 +5375,7 @@ dependencies = [
  "pdfcraft-cos",
  "pdfcraft-fonts",
  "pdfcraft-geom",
+ "pdfcraft-model",
  "pdfcraft-testkit",
  "serde",
  "skrifa 0.44.0",
