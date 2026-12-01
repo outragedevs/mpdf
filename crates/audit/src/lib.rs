@@ -5,27 +5,40 @@
 //! never applied. A properly applied redaction removes the text, so it never flags.
 //!
 //! A rectangle counts as a cover only when it was painted strictly *after* the text it
-//! overlaps, and only when it is dark enough against the text's color to make the text
-//! unreadable (WCAG contrast below 3.0). Page backgrounds, table shading and highlight
-//! marks are therefore not flagged. A white (or nearly white) opaque rectangle painted after
-//! dark text hides it just as well, the way forms are "whited out"; that is reported as its
-//! own kind, [`FindingKind::HiddenUnderWhite`], so callers can decide (#2385).
+//! overlaps, and only when its paint leaves the text unreadable: under it, the text can no
+//! longer be told from the paper (WCAG contrast below 3.0), and the paint is dark enough
+//! against the text's own color. Page backgrounds, table shading and highlight marks are
+//! therefore not flagged. A paint that shows white (or nearly so) over dark text hides it just
+//! as well, the way forms are "whited out"; that is reported as its own kind,
+//! [`FindingKind::HiddenUnderWhite`], so callers can decide (#2385). Opacity and blend mode
+//! are part of the paint: black laid on with Multiply, or at an opacity of 0.9, hides; a
+//! Multiply highlighter and a wash do not.
 //!
-//! Covers come from the page content — `re` rectangles and single closed `m`/`l` subpaths whose
-//! four corners form an axis-aligned rectangle in user space (#1510), filled opaquely, and a
-//! thick opaque stroke along one axis (a "marker" line, its projecting square caps included) — and
-//! from the annotations: an opaque `/Highlight` dark enough to hide the text under it (#2385), and
-//! an opaque filled `/Square` likewise, or white (#2854). A `/Redact` mark is reported whatever its
-//! flags: Hidden or NoView hides the mark, not the text.
+//! Covers come from the page content — filled rectangles and parallelograms (`re`, or a single
+//! closed `m`/`l` subpath with those four corners, #1510), and a thick stroke along one segment
+//! (a "marker" line, its projecting square caps included, its dashes followed) — and from the
+//! annotations. An annotation that has an appearance stream is judged by what that stream
+//! paints, whatever its type, since that is what a viewer shows (ISO 32000-2 §12.5.5). Without
+//! one, an opaque `/Highlight` dark enough to hide the text under it (#2385) and an opaque
+//! filled `/Square` likewise, or white (#2854), are covers. A `/Redact` mark is reported
+//! whatever its flags: Hidden or NoView hides the mark, not the text.
 //!
-//! Detection limits (documented, not hidden): other filled paths, slanted or bent strokes,
-//! shadings and patterns are not considered; a cover drawn with a translucent ExtGState
-//! (`/ca`, `/CA < 1`) or a highlight or square with `/CA < 1` is not flagged; annotation rectangles are
-//! compared in unrotated user space, so pages with `/Rotate` may misalign; covers inside form
-//! XObjects are found, but only text drawn directly in the page content is checked under them,
-//! so text inside a form XObject is not audited; a `/Highlight` is judged by its own
-//! `/QuadPoints`, `/C` and `/CA`, never by its appearance stream (`/AP`), so a finding can differ
-//! from what a viewer paints.
+//! Where the imaging model is not followed exactly the audit reports rather than stays silent,
+//! and such a finding is a covered-text finding to be looked at: a paint whose color is not
+//! known (a pattern, a Separation, DeviceN, Indexed or Lab color) is counted as if it were
+//! black or white; a paint under a soft mask or with overprint as if neither were set; a paint
+//! under a clip that is no rectangle as the part inside the box around the clip, and under a
+//! clip made of text as unclipped.
+//!
+//! Detection limits (documented, not hidden): other filled paths, bent strokes, shadings and
+//! images are not considered as covers; the round caps of a stroke are not counted, only its
+//! body; a paint at half opacity or less in Normal mode is never a cover; text that was not
+//! readable against white or black paper to begin with is not judged; the opacity and blend
+//! mode an annotation itself carries (`/CA`, `/BM`) are not applied to its appearance stream,
+//! and a highlight or square without one is not flagged when its `/CA` is below 1; annotation
+//! rectangles are compared in unrotated user space, so pages with `/Rotate` may misalign;
+//! covers inside form XObjects and appearance streams are found, but only text drawn directly
+//! in the page content is checked under them, so text inside a form XObject is not audited.
 //!
 //! The audit fails closed: any content that cannot be read (an undecodable content stream,
 //! malformed annotations, form XObjects nested deeper than 32 or in a cycle) is an error, never

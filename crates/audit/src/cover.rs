@@ -1,24 +1,34 @@
-//! Walk page content streams and collect the opaque filled rectangles they draw.
+//! Walk page content streams and collect the rectangles they paint over the page.
 //!
-//! This is the geometric half of the faux-redaction audit: a rectangle filled with an opaque
-//! color (`re` + `f`) is the classic way a "redaction" is faked. A single closed `m`/`l` subpath
-//! whose four corners form an axis-aligned rectangle in user space is the same shape and counts
-//! too (#1510). A single `m`/`l` segment along an axis, stroked (`S`) wide enough to blot the text
-//! out ("marker" style), counts as the rectangle the stroke paints (#2385). Graphics state tracked
-//! here is deliberately small: the CTM stack (`q`/`Q`/`cm`), the colors (`g`/`rg`/`k` and
-//! `G`/`RG`/`K`), the line width (`w`) and what ExtGState sets of them (`gs` reading `/ca`,
-//! `/CA` and `/LW`). Form XObjects are followed read-only with a depth cap. Anything fancier
-//! (other filled paths, slanted or bent strokes, shadings, patterns) is out of scope and
-//! documented as such.
+//! This is the geometric half of the faux-redaction audit: a filled rectangle (`re` + `f`) is the
+//! classic way a "redaction" is faked. A single closed `m`/`l` subpath whose four corners form
+//! a rectangle or a parallelogram is the same shape and counts too (#1510), as does a single
+//! `m`/`l` segment stroked (`S`) wide enough to blot the text out ("marker" style, #2385). A
+//! shape that is turned or sheared on the page is kept with its corners, and covers what it
+//! paints, not the box around it. Other filled paths, bent strokes, shadings and images are out
+//! of scope.
 //!
-//! A rectangle is only reported when all of it is known to be painted solid: what is reported
-//! is read as hidden text, so a paint the walk can't vouch for is left out rather than counted.
-//! That is why the state also holds what can thin a paint out or cut it down, each only as far
-//! as telling "plain" from "not": a dash pattern (`d`, `/D`), a pattern color space
-//! (`cs`/`scn`), a blend mode or soft mask (`/BM`, `/SMask`), and the clipping path (`W`, a
-//! form's `/BBox`, text drawn as a clip). A dashed stroke, a pattern paint and a blended or
-//! masked one are never covers; a paint under a rectangular clip is the part inside it, and
-//! under any other clip it is not counted.
+//! The graphics state is followed as far as it decides what such a shape paints, and the rule
+//! throughout is: where the imaging model is simple it is followed exactly; where it is not,
+//! the paint is counted, so that the finding can be looked at, and never dropped. An operator
+//! that changes nothing never switches the audit off.
+//!
+//! - The CTM (`q`/`Q`/`cm`), and a form XObject's `/Matrix`.
+//! - The colors: `g`/`rg`/`k`, and `cs` with `sc`/`scn` in the gray, RGB and CMYK spaces (and
+//!   their stroking twins). A pattern, and a color in a space that is not converted, leave the
+//!   color unknown: the paint is counted as if it could be black or white.
+//! - The opacity and blend mode (`/ca`, `/CA`, `/BM`), which travel with the rectangle
+//!   ([`Paint`]); what they leave of the text is computed where the rectangle is compared with
+//!   it. A soft mask and overprint are not followed: the paint is counted as if they were not
+//!   set.
+//! - The stroke: width, cap and dash pattern (`w`, `J`, `d`, `/LW`, `/LC`, `/D`). A projecting
+//!   cap lengthens the cover; a round cap adds nothing to it, since it does not fill the
+//!   corners. A dashed stroke covers what its dashes paint ([`Dash::stretches`]).
+//! - The clipping path (`W`, `W*`, a form's `/BBox`, text drawn as a clip): a rectangular clip
+//!   exactly, any other by the box around it, and a text clip, whose box is not known, not at
+//!   all. A paint is the part of it inside that box.
+//!
+//! The appearance streams of annotations are walked the same way ([`appearance_rects`]).
 //!
 //! Paint order: a page's content streams are one stream in pieces (ISO 32000-2 §7.8.2), so they
 //! are parsed joined and walked once with a single graphics state — state set in an earlier
@@ -46,7 +56,7 @@ const MAX_OPS: usize = 2_000_000;
 /// and is judged by how much of the stroke it paints ([`Dash::stretches`]).
 const MAX_DASHES: usize = 4096;
 
-/// One opaque filled rectangle (or a stroke that paints one), in page user space.
+/// One painted rectangle (a fill, or a stroke that paints one), in page user space.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FilledRect {
     /// `[x0, y0, x1, y1]`, normalized so `x0 <= x1` and `y0 <= y1`: what is painted, or the box
