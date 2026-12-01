@@ -453,11 +453,22 @@ impl Session {
     /// caller that asks for them by name (a tool that runs a page's actions or moves the script
     /// clock on), never for a viewer, which shows documents and must leave the choice to
     /// [`Session::set_automatic_scripts`].
+    ///
+    /// The setting itself stays as it is. Only the scripts asked for pass the gate; when one of
+    /// them is the first script of the document and so starts its realm, the document-level
+    /// scripts that run with it were not asked for, and what they show is settled by the
+    /// setting ([`crate::js::settle_initializer`]).
     pub fn asking_for_automatic_scripts<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
-        let was = std::mem::replace(&mut self.automatic_scripts, true);
+        let was = std::mem::replace(&mut self.scripts_asked_for, true);
         let out = f(self);
-        self.automatic_scripts = was;
+        self.scripts_asked_for = was;
         out
+    }
+
+    /// Whether a script a document runs on its own passes now: they are turned on, or a caller
+    /// is asking for them by name.
+    fn automatic_scripts_pass(&self) -> bool {
+        self.automatic_scripts || self.scripts_asked_for
     }
 
     /// The one gate of the scripts a document runs on its own: whether they run now. Every
@@ -473,7 +484,7 @@ impl Session {
         if self.js_off {
             return false;
         }
-        if self.automatic_scripts {
+        if self.automatic_scripts_pass() {
             return true;
         }
         if any && let Some(doc) = self.docs.iter_mut().find(|d| d.id == id) {
@@ -723,7 +734,7 @@ impl Session {
             doc.live.queue.clear();
             return run;
         }
-        if !self.automatic_scripts {
+        if !self.automatic_scripts_pass() {
             // The page is still recorded, so that whether it has actions is read once for each
             // page change, not at every frame.
             let Some(doc) = self.docs.iter_mut().find(|d| d.id == id) else { return run };

@@ -44,6 +44,12 @@ pub struct Session {
     /// Whether the scripts a document runs on its own run at all (off by default); see
     /// [`Session::set_automatic_scripts`].
     pub(crate) automatic_scripts: bool,
+    /// A caller is asking by name for scripts a document runs on its own
+    /// ([`Session::asking_for_automatic_scripts`]): they pass the gate for the length of that
+    /// call. Kept apart from the setting, which also says what a document's opening scripts may
+    /// show when the asked-for script is the one that starts the realm: asking for a page's
+    /// actions or a hover script is not asking for those.
+    pub(crate) scripts_asked_for: bool,
     /// Preferences ▸ Date format, when not the default (see [`dates`]).
     pub(crate) date_format: Option<String>,
     /// Preferences ▸ Date format ▸ Language, when not following the interface language.
