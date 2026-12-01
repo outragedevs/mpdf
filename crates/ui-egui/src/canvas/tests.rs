@@ -3628,6 +3628,115 @@ fn a_selection_across_pages_still_to_be_read_is_copied_once_read() {
     assert_eq!(copied.as_deref(), Some("lpha one\nBravo two\nC"));
 }
 
+/// `pages` pages, each with a line "Shown N" and a line "Secret N" on the layer "Secret", which
+/// the document shows.
+fn layered_text_pages_pdf(pages: usize) -> Vec<u8> {
+    // 1 catalog, 2 pages, 3 font, 4 layer, then a page and its content stream each.
+    let mut objects = vec![
+        "<< /Type /Catalog /Pages 2 0 R /OCProperties << /OCGs [4 0 R] /D << /Order [4 0 R] >> >> >>".to_string(),
+        format!("<< /Type /Pages /Count {pages} /Kids [{}] >>", (0..pages).map(|i| format!("{} 0 R", 5 + 2 * i)).collect::<Vec<_>>().join(" ")),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
+        "<< /Type /OCG /Name (Secret) >>".to_string(),
+    ];
+    for i in 0..pages {
+        let n = i + 1;
+        let content = format!("BT /F1 18 Tf 72 700 Td (Shown {n}) Tj ET /OC /L1 BDC BT /F1 18 Tf 72 600 Td (Secret {n}) Tj ET EMC");
+        objects.push(format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> /Properties << /L1 4 0 R >> >> /Contents {} 0 R >>",
+            6 + 2 * i
+        ));
+        objects.push(format!("<< /Length {} >>\nstream\n{content}\nendstream", content.len()));
+    }
+    let mut out = b"%PDF-1.7\n".to_vec();
+    let mut offsets = Vec::new();
+    for (i, o) in objects.iter().enumerate() {
+        offsets.push(out.len());
+        out.extend(format!("{} 0 obj\n{o}\nendobj\n", i + 1).bytes());
+    }
+    let xref = out.len();
+    out.extend(format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).bytes());
+    for o in offsets {
+        out.extend(format!("{o:010} 00000 n \n").bytes());
+    }
+    out.extend(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objects.len() + 1).bytes());
+    out
+}
+
+/// A copy that covers pages the view has not read yet reads them as the viewer shows them. With
+/// a layer turned off, the pages read for the copy came with that layer's text (they were read
+/// with the file's own layer states), next to pages on screen that had none of it. Through the
+/// app as it runs: a selection across pages, and Select All of the document.
+#[test]
+fn a_copy_reads_pages_not_shown_yet_with_the_layers_as_they_are_turned() {
+    use egui_kittest::Harness;
+    const PAGES: usize = 8;
+    let mut h = Harness::builder().with_size(egui::vec2(1200.0, 800.0)).with_step_dt(1.0 / 60.0).build_eframe(|_cc| {
+        let mut app = PdfCraftApp::new();
+        app.set_option("language", "en").unwrap();
+        app.system_clipboard = false;
+        app.open_bytes("layers.pdf", None, layered_text_pages_pdf(PAGES)).unwrap();
+        app
+    });
+    // The first page's text as the view reads it, once nothing is left to read.
+    let first = |h: &mut Harness<'static, PdfCraftApp>| {
+        for _ in 0..2000 {
+            h.step();
+            let v = &h.state().views[0];
+            if !v.render_pending()
+                && let Some(t) = v.texts.get(&0)
+            {
+                return t.plain_text();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        panic!("the first page's text was never read");
+    };
+    // What a copy started now puts on the clipboard.
+    let copy = |h: &mut Harness<'static, PdfCraftApp>| {
+        assert!(h.state_mut().execute("edit.copy"), "the copy starts");
+        assert!(h.state().document_copy.is_some(), "it reads pages off the UI thread");
+        for _ in 0..2000 {
+            h.step();
+            let copied = h.output().platform_output.commands.iter().find_map(|c| match c {
+                egui::OutputCommand::CopyText(t) => Some(t.clone()),
+                _ => None,
+            });
+            if let Some(text) = copied {
+                return text;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        panic!("nothing was copied");
+    };
+    let shown = |pages: std::ops::RangeInclusive<usize>| pages.map(|n| format!("Shown {n}")).collect::<Vec<_>>().join("\n");
+
+    assert_eq!(first(&mut h), "Shown 1\nSecret 1", "the document shows the layer");
+    h.state_mut().set_option("layer", "Secret=off").unwrap();
+    assert_eq!(first(&mut h), "Shown 1", "the view reads the page without the layer");
+    assert!(h.state().views[0].pages_without_text().contains(&(PAGES - 1)), "the last page is not read");
+
+    // A selection from the first page to the last, copied before the view has read them all.
+    let last = "Shown 8".chars().count() - 1;
+    h.state_mut().views[0].selection = Some(Selection { page: 0, span: Span::Run { anchor: 0, head: last, head_page: PAGES - 1, head_x: None } });
+    assert!(h.state().views[0].selection_waits_for_text().is_some(), "the selection waits for its pages");
+    assert_eq!(copy(&mut h), shown(1..=PAGES), "a selection across pages");
+
+    // Select All of the document, with the far pages let go again.
+    h.state_mut().views[0].selection = None;
+    h.state_mut().views[0].texts.retain(|page, _| *page == 0);
+    assert!(h.state_mut().views[0].select_all(), "the whole document's text is selected");
+    assert!(h.state().views[0].all_text && !h.state().views[0].pages_without_text().is_empty());
+    assert_eq!(copy(&mut h), shown(1..=PAGES), "Select All");
+
+    // Turned on again, the copy has the layer's text on every page.
+    h.state_mut().set_option("layer", "Secret=on").unwrap();
+    assert_eq!(first(&mut h), "Shown 1\nSecret 1");
+    assert!(h.state_mut().views[0].select_all());
+    assert!(!h.state().views[0].pages_without_text().is_empty());
+    let all = (1..=PAGES).map(|n| format!("Shown {n}\nSecret {n}")).collect::<Vec<_>>().join("\n");
+    assert_eq!(copy(&mut h), all, "the layer shown again");
+}
+
 /// Review of #5017: Redact refuses a selection across a page whose text could not be read,
 /// rather than leave that page unmarked, and says why; markup tools mark the readable pages.
 #[test]

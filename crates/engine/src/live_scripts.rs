@@ -355,6 +355,18 @@ pub(crate) fn screen_config(doc: &Document) -> pdfcraft_render::RenderConfig {
     with_live_view(doc, crate::display_config(&doc.config))
 }
 
+impl Document {
+    /// What the viewer's own renderer reads this document's pages with: [`Document::display`]
+    /// goes with it. For text that is put beside what the viewer read itself (a copy that covers
+    /// pages the view has not read yet), so both come from the page as it is shown: the layers
+    /// as they are turned now, comments hidden or not, fields as scripts show them. Guard: it
+    /// allows installed fonts, so it is never for a raster that is saved, printed or handed to a
+    /// tool; those use the document's own configuration.
+    pub fn viewer_config(&self) -> pdfcraft_render::RenderConfig {
+        screen_config(self)
+    }
+}
+
 /// `config` with the fields as page actions and timers show them.
 pub(crate) fn with_live_view(doc: &Document, config: pdfcraft_render::RenderConfig) -> pdfcraft_render::RenderConfig {
     let live = &doc.live;

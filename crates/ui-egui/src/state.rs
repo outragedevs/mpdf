@@ -275,11 +275,16 @@ pub(crate) enum CopyPage {
 /// What a whole-document copy needs, taken from the view on the UI thread: each page's text
 /// layer as far as it was read, and the document to read the others from. A copy of a text
 /// selection across pages whose pages are not all read yet is one too, limited to its `span`.
+///
+/// The pages still to read are read as the viewer reads them: from the displayed document, with
+/// the viewer's configuration as it was when the copy started. Guard: with any other (the file's
+/// own layer states, say) one copy would mix text of the page as shown with text the reader has
+/// hidden, such as a layer turned off.
 pub(crate) struct DocumentCopyJob {
     pub(crate) pages: Vec<CopyPage>,
     span: Option<crate::canvas::TextSpan>,
     bytes: std::sync::Arc<Vec<u8>>,
-    password: Option<std::sync::Arc<str>>,
+    config: pdfcraft_render::RenderConfig,
 }
 
 impl DocumentCopyJob {
@@ -291,7 +296,7 @@ impl DocumentCopyJob {
                 None => CopyPage::ToRead,
             })
             .collect();
-        DocumentCopyJob { pages, span: None, bytes: doc.bytes.clone(), password: doc.password.as_deref().map(std::sync::Arc::from) }
+        DocumentCopyJob { pages, span: None, bytes: doc.display.clone(), config: doc.viewer_config() }
     }
 
     /// A copy of the reading-order text `span` covers: its pages as [`Self::of`] takes them, every
@@ -334,10 +339,7 @@ impl DocumentCopyJob {
             match p {
                 CopyPage::Read(t) => push(part(page, &t)),
                 CopyPage::ToRead => {
-                    let r = renderer.get_or_insert_with(|| {
-                        let config = pdfcraft_render::RenderConfig { password: self.password.clone(), ..Default::default() };
-                        pdfcraft_render::PageRenderer::new(self.bytes.clone(), config)
-                    });
+                    let r = renderer.get_or_insert_with(|| pdfcraft_render::PageRenderer::new(self.bytes.clone(), self.config.clone()));
                     let req = pdfcraft_render::RenderRequest {
                         page,
                         kind: pdfcraft_render::RequestKind::Text,
