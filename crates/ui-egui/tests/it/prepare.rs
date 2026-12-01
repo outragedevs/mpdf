@@ -1147,6 +1147,12 @@ fn actions_tab_adds_and_removes_actions() {
     h.run_steps(2);
     h.get_by_label("Select Trigger:");
     h.get_by_label("No actions");
+    // An action for the pointer passing over the field is written, and the tab says it is not run.
+    for (trigger, said) in [(FieldTrigger::MouseEnter, true), (FieldTrigger::MouseExit, true), (FieldTrigger::MouseUp, false)] {
+        h.state_mut().field_props.as_mut().unwrap().new_action.trigger = trigger;
+        h.run_steps(2);
+        assert_eq!(h.query_by_label_contains("doesn't run it").is_some(), said, "{trigger:?}");
+    }
     {
         let d = h.state_mut().field_props.as_mut().unwrap();
         d.new_action.trigger = FieldTrigger::OnBlur;
