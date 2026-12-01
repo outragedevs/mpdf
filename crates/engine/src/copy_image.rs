@@ -79,9 +79,13 @@ impl Document {
     /// RGBA pixels (width, height, pixels) for the clipboard. Soft masks become alpha.
     pub fn page_image_rgba(&self, page: usize, index: usize) -> Result<(u32, u32, Vec<u8>), String> {
         let (_, bytes) = self.page_image_copy_file(page, index)?;
+        // As stored: a PDF draws an image's samples in the order of its stream, turned only by
+        // the matrix it is drawn with, and never reads an Orientation tag a photo's JPEG still
+        // carries (ISO 32000-2 §8.9.5). Turning the copy for the tag would give a picture the
+        // page does not show.
         let opts = craft_image_codecs::DecodeOptions {
+            keep_orientation: true,
             limits: craft_image_codecs::Limits { max_pixels: MAX_COPY_PIXELS, max_alloc: MAX_COPY_PIXELS * 4, ..Default::default() },
-            ..Default::default()
         };
         let img = craft_image_codecs::decode_with(&bytes, &opts).map_err(|e| match e {
             craft_image_codecs::CodecError::LimitExceeded(_) => "the image is too large to copy; use Save Image As".to_string(),

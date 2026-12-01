@@ -11378,6 +11378,78 @@ fn copy_image_finds_a_picture_inside_form_artwork_under_text() {
     assert!(d.page_image_copy_file(0, 1).is_err());
 }
 
+/// Copy Image gives a picture as the page shows it. A photo's JPEG can still carry an EXIF
+/// Orientation tag inside the PDF, which no PDF reader applies: the image is its stream's
+/// samples. The copy used to be turned for the tag, so a 3×2 picture came out 2×3.
+#[test]
+fn copy_image_does_not_turn_a_jpeg_for_its_exif_orientation() {
+    let mut samples = Vec::new();
+    for _ in 0..16u32 {
+        for x in 0..24u32 {
+            // Left half dark, right half light.
+            samples.extend_from_slice(if x < 12 { &[20, 20, 20] } else { &[230, 230, 230] });
+        }
+    }
+    let image =
+        craft_image_codecs::Image::from_raw(24, 16, craft_image_codecs::ChannelLayout::Rgb, craft_image_codecs::SampleType::U8, samples).unwrap();
+    let plain = craft_image_codecs::encode(&image, craft_image_codecs::Format::Jpeg, &craft_image_codecs::EncodeOptions::default()).unwrap();
+    // An APP1 Exif segment saying Orientation 6 (turn a quarter clockwise to see it upright).
+    let mut exif = b"Exif\0\0II\x2a\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0".to_vec();
+    exif.extend_from_slice(&[6, 0, 0, 0, 0, 0, 0, 0]);
+    let mut jpeg = plain[..2].to_vec();
+    jpeg.extend_from_slice(&[0xff, 0xe1]);
+    jpeg.extend_from_slice(&((exif.len() + 2) as u16).to_be_bytes());
+    jpeg.extend_from_slice(&exif);
+    jpeg.extend_from_slice(&plain[2..]);
+    // The file by itself is a turned photo: a viewer of files shows it 16×24.
+    assert_eq!(craft_image_codecs::probe_size(&jpeg).unwrap(), (16, 24));
+
+    let stream = |dict: &str, data: &[u8]| {
+        let mut o = format!("<< {dict} /Length {} >>\nstream\n", data.len()).into_bytes();
+        o.extend_from_slice(data);
+        o.extend_from_slice(b"\nendstream");
+        o
+    };
+    let objs: Vec<Vec<u8>> = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 240 160] >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /Contents 4 0 R /Resources << /XObject << /Im1 5 0 R >> >> >>".to_vec(),
+        stream("", b"q 240 0 0 160 0 0 cm /Im1 Do Q"),
+        stream("/Type /XObject /Subtype /Image /Width 24 /Height 16 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode", &jpeg),
+    ];
+    let mut out = b"%PDF-1.7\n".to_vec();
+    let mut offsets = Vec::new();
+    for (i, o) in objs.iter().enumerate() {
+        offsets.push(out.len());
+        out.extend_from_slice(format!("{} 0 obj\n", i + 1).as_bytes());
+        out.extend_from_slice(o);
+        out.extend_from_slice(b"\nendobj\n");
+    }
+    let xref = out.len();
+    out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes());
+    for o in offsets {
+        out.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+    }
+    out.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objs.len() + 1).as_bytes());
+    let mut s = Session::new();
+    let id = s.open("photo.pdf", None, Arc::new(out), None).unwrap();
+    let d = s.get(id).unwrap();
+    assert_eq!(d.page_image_copy_file(0, 0).unwrap(), ("jpg", jpeg), "the file is the stream, tag and all");
+    let (w, h, rgba) = d.page_image_rgba(0, 0).unwrap();
+    assert_eq!((w, h), (24, 16), "the size the PDF gives the image, not the photo's upright size");
+    // Dark on the left and light on the right, as on the page.
+    let px = |x: u32, y: u32| rgba[((y * w + x) * 4) as usize];
+    assert!(px(2, 8) < 80 && px(21, 8) > 180, "left {} right {}", px(2, 8), px(21, 8));
+    assert!(px(2, 2) < 80 && px(2, 13) < 80, "the left edge is dark from top to bottom");
+    // The page itself is drawn the same way.
+    let page = shown(&s, id, 0);
+    let on_page = |fx: f64, fy: f64| {
+        let (x, y) = ((f64::from(page.width) * fx) as u32, (f64::from(page.height) * fy) as u32);
+        page.rgba[((y * page.width + x) * 4) as usize]
+    };
+    assert!(on_page(0.1, 0.5) < 80 && on_page(0.9, 0.5) > 180 && on_page(0.1, 0.1) < 80 && on_page(0.1, 0.9) < 80);
+}
+
 /// Copy Image reads a JBIG2 image's `/JBIG2Globals`: here they hold the page information, and the
 /// image's own stream only an extension segment decoders skip, so it has a picture only through
 /// them. Its default pixel is black.
