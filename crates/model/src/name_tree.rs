@@ -256,7 +256,7 @@ fn scanned() {
 /// under one that is shared is reached by whoever shares that one). The first holder is the
 /// name dictionary: when that is shared ([`Owners::names_shared`]), nothing under it is the
 /// tree's own.
-struct Owners {
+pub(crate) struct Owners {
     /// How often the tree itself refers to each object it is made of.
     inside: HashMap<ObjRef, usize>,
     ours: HashSet<ObjRef>,
@@ -269,6 +269,15 @@ impl Owners {
     /// Of the tree in `slot`, as far down as an edit goes (`depth`). Reads every object of the
     /// file once, so it is asked for only when something is about to be written.
     fn of(doc: &Document, slot: &Object, depth: usize) -> Owners {
+        Owners::of_tree(doc, slot, depth, b"Names", names_ref(doc))
+    }
+
+    /// [`Owners::of`] for any tree of this shape: its nodes hold their pairs under `pairs`
+    /// (`/Names` in a name tree, `/Nums` in a number tree) and their kids under `/Kids`.
+    /// `names` is the dictionary that holds the tree's root, when it is an object of its own
+    /// that others may refer to as well (the catalog's name dictionary); a tree the catalog
+    /// holds itself has none.
+    pub(crate) fn of_tree(doc: &Document, slot: &Object, depth: usize, pairs: &[u8], names: Option<ObjRef>) -> Owners {
         let mut inside: HashMap<ObjRef, usize> = HashMap::new();
         // For each object, the objects that hold the references to it (`None`: the name
         // dictionary, which is where the tree starts).
@@ -293,7 +302,7 @@ impl Owners {
             }
             let node = doc.resolve(&slot);
             let Some(node) = node.as_dict() else { continue };
-            for key in [&b"Names"[..], b"Kids"] {
+            for key in [pairs, b"Kids"] {
                 let Some(list) = node.get(key) else { continue };
                 let mut holder = holder;
                 if let Some(r) = list.as_ref() {
@@ -310,7 +319,6 @@ impl Owners {
                 }
             }
         }
-        let names = names_ref(doc);
         if inside.is_empty() && names.is_none() {
             return Owners { inside, ours: HashSet::new(), names_shared: false };
         }
@@ -366,12 +374,12 @@ impl Owners {
     }
 
     /// Whether only the tree refers to `r`: it may be changed where it is.
-    fn owns(&self, r: ObjRef) -> bool {
+    pub(crate) fn owns(&self, r: ObjRef) -> bool {
         self.ours.contains(&r)
     }
 
     /// How often the tree itself refers to `r`.
-    fn times(&self, r: ObjRef) -> usize {
+    pub(crate) fn times(&self, r: ObjRef) -> usize {
         self.inside.get(&r).copied().unwrap_or(0)
     }
 }

@@ -2,13 +2,19 @@
 //!
 //! Labels are a number tree of ranges: from page `start` on, use a numbering `style`, a
 //! `prefix` and a first number. [`number_pages`] is Acrobat's "Number pages": relabel pages
-//! `from..=to`, and keep every later page showing the label it had before. The tree is written
-//! back as one flat `/Nums` array, with ranges that merely continue the previous one merged.
+//! `from..=to`, and keep every later page showing the label it had before, with ranges that
+//! merely continue the previous one merged.
+//!
+//! A tree the document has is written where it stands (`pdfcraft_model::number_tree`): its
+//! nodes stay the objects they were, with every key they have, each holding the ranges of the
+//! pages it held, and a range that is not changed keeps its value as written. Only a document
+//! with no tree, or one no reader takes, gets a new one: one flat `/Nums` array.
 
 use std::collections::{HashMap, HashSet};
 
 use pdfcraft_cos::page_labels::{MAX_LABEL_BYTES, MAX_LABEL_TREE_DEPTH, MAX_LABEL_TREE_WORK, MAX_PREFIX_BYTES, MAX_PREFIX_TOTAL_BYTES, alpha, roman};
 use pdfcraft_cos::{Dict, Document, ObjRef, Object, PdfString};
+use pdfcraft_model::number_tree::{self, Bounds, NumberTreeError};
 
 use crate::{OrganizeError, page_count, pages_root};
 
@@ -374,8 +380,23 @@ pub fn set_page_label_ranges(doc: &mut Document, ranges: &[LabelRange]) -> Resul
         return Err(invalid_label("range start pages must be unique"));
     }
     check_spans(&sorted, page_count(doc)?)?;
-    let mut nums = Vec::new();
+    // The tree the document has, and what its ranges say now: a range that is asked for as it
+    // is keeps its value as written, with every key that has.
+    let had = label_tree(doc);
+    let said = if had.is_some() { checked_ranges(doc).unwrap_or_default() } else { Vec::new() };
+    let mut written: HashMap<i64, Object> = HashMap::new();
+    if let Some((_, _, pairs)) = &had {
+        // Of two ranges on one page the later one stands, as for readers.
+        written.extend(pairs.iter().filter(|(key, value)| is_range(doc, *key, value)).map(|(key, value)| (*key, value.clone())));
+    }
+    let mut ranges: Vec<(i64, Object)> = Vec::with_capacity(sorted.len());
     for r in &sorted {
+        let start = i64::try_from(r.start).map_err(|_| invalid_label("range starts and first numbers must be valid positive PDF integers"))?;
+        let as_written = said.binary_search_by_key(&r.start, |range| range.start).ok().and_then(|at| said.get(at)).filter(|range| *range == r);
+        if let Some(value) = as_written.and_then(|_| written.get(&start)) {
+            ranges.push((start, value.clone()));
+            continue;
+        }
         let mut spec = Dict::new();
         if let Some(s) = r.style.name() {
             spec.set(b"S".to_vec(), Object::name(s));
@@ -386,11 +407,20 @@ pub fn set_page_label_ranges(doc: &mut Document, ranges: &[LabelRange]) -> Resul
         if r.first != 1 {
             spec.set(b"St".to_vec(), Object::Int(i64::from(r.first)));
         }
-        nums.push(Object::Int(r.start as i64));
         // Indirect, as Acrobat writes them: a direct dictionary is valid too, but some readers
         // (pdfannots2json, through unipdf) skip it and show physical page numbers (#1763).
-        nums.push(Object::Ref(doc.add(Object::Dict(spec))));
+        ranges.push((start, Object::Ref(doc.add(Object::Dict(spec)))));
     }
+    if let Some((_, tree, pairs)) = had {
+        // The pairs that label nothing stay; every range the tree had gives way to the new.
+        let mut pairs: Vec<(i64, Object)> = pairs.into_iter().filter(|(key, value)| !is_range(doc, *key, value)).collect();
+        pairs.extend(ranges.iter().cloned());
+        let settled = settle(doc, pairs, usize::MAX).into_iter().map(|(key, value, _)| (key, value)).collect();
+        if write_label_tree(doc, root, &tree, settled, &|key| key)? {
+            return Ok(());
+        }
+    }
+    let nums: Vec<Object> = ranges.into_iter().flat_map(|(start, value)| [Object::Int(start), value]).collect();
     let mut tree = Dict::new();
     tree.set(b"Nums".to_vec(), Object::Array(nums));
     let tree = doc.add(Object::Dict(tree));
@@ -543,12 +573,10 @@ fn settle(doc: &Document, mut pairs: Vec<(i64, Object)>, pages: usize) -> Vec<(i
     settled
 }
 
-/// Write `pairs` (from [`settle`]) as the tree: one flat `/Nums` array in its root node, as
-/// [`set_page_label_ranges`] writes it, the root keeping its other keys. A tree with ranges
-/// gets one for page 0 when it has none (ISO 32000-2 §12.4.2 asks for it): plain decimal
-/// numbers, which is what pages before the first range show anyway (and only while the tree
-/// stays within what a reader accepts).
-fn write_label_pairs(doc: &mut Document, root: ObjRef, tree: Object, mut pairs: Vec<(i64, Object, bool)>) -> Result<(), OrganizeError> {
+/// `pairs` (from [`settle`]) with a range for page 0 when they have ranges and none for it
+/// (ISO 32000-2 §12.4.2 asks for one): plain decimal numbers, which is what pages before the
+/// first range show anyway (and only while the tree stays within what a reader accepts).
+fn with_page_zero(doc: &mut Document, mut pairs: Vec<(i64, Object, bool)>) -> Vec<(i64, Object)> {
     let room = pairs.len() < MAX_LABEL_TREE_WORK.saturating_sub(1);
     if room && pairs.iter().any(|(_, _, range)| *range) && !pairs.iter().any(|(key, _, range)| *key == 0 && *range) {
         let mut plain = Dict::new();
@@ -565,34 +593,44 @@ fn write_label_pairs(doc: &mut Document, root: ObjRef, tree: Object, mut pairs: 
             None => pairs.push(plain),
         }
     }
-    let mut nums: Vec<Object> = Vec::with_capacity(pairs.len().saturating_mul(2));
-    for (key, value, _) in pairs {
-        nums.push(Object::Int(key));
-        nums.push(value);
-    }
-    let flat = |node: &mut Dict| {
-        node.set(b"Nums".to_vec(), Object::Array(nums));
-        node.remove(b"Kids");
-        node.remove(b"Limits");
+    pairs.into_iter().map(|(key, value, _)| (key, value)).collect()
+}
+
+/// Make the tree the catalog `root` has as `tree` hold `pairs`, where it stands
+/// ([`number_tree::rewrite`]): every node stays the object it was and keeps the keys it has,
+/// each holding the pairs of the pages it held (`now`: where a key of the tree is among the
+/// new ones), with its `/Limits` corrected. A tree that is one flat `/Nums` array stays one.
+///
+/// A node left without a pair leaves the tree: a node states the `/Limits` of what it holds
+/// (§7.9.7), and one that holds nothing has none to state. When it had keys of its own, they
+/// go with it and the loss is noted in the document's repair log.
+///
+/// False, with nothing changed, when the tree is not one that can be written node by node;
+/// the label reader refuses such a tree as well, so callers that read it first do not see this.
+fn write_label_tree(
+    doc: &mut Document,
+    root: ObjRef,
+    tree: &Object,
+    pairs: Vec<(i64, Object)>,
+    now: &dyn Fn(i64) -> i64,
+) -> Result<bool, OrganizeError> {
+    let bounds = Bounds { depth: MAX_LABEL_TREE_DEPTH, nodes: MAX_LABEL_TREE_WORK };
+    let written = match number_tree::rewrite(doc, tree, &pairs, now, bounds) {
+        Ok(written) => written,
+        Err(NumberTreeError::Shape(_)) => return Ok(false),
+        Err(NumberTreeError::Cos(e)) => return Err(e.into()),
     };
-    // The root node: the catalog's own dictionary, or the object its reference leads to.
-    let mut node = tree;
-    let mut seen = HashSet::new();
-    loop {
-        match node {
-            Object::Ref(r) if seen.len() < MAX_LABEL_TREE_DEPTH && seen.insert(r) => match doc.get(r).as_ref() {
-                Object::Dict(_) => break doc.update_dict(r, flat)?,
-                next => node = next.clone(),
-            },
-            Object::Dict(mut d) => {
-                flat(&mut d);
-                break doc.update_dict(root, |c| c.set(b"PageLabels".to_vec(), Object::Dict(d)))?;
-            }
-            // Read as holding pairs, so one of the two above; nothing else is written to.
-            _ => break,
-        }
+    if let Some(node) = written.root {
+        doc.update_dict(root, |c| c.set(b"PageLabels".to_vec(), node))?;
     }
-    Ok(())
+    for keys in written.dropped.iter().filter(|keys| !keys.is_empty()) {
+        let keys: Vec<String> = keys.iter().map(|key| format!("/{}", String::from_utf8_lossy(key))).collect();
+        doc.note_repair(format!(
+            "a part of the page label list was left without pages and removed, with the entries it had besides its labels ({})",
+            keys.join(", ")
+        ));
+    }
+    Ok(true)
 }
 
 /// Bring `/PageLabels` up to date after pages went in or left (`change`), called once the page
@@ -614,9 +652,10 @@ fn write_label_pairs(doc: &mut Document, root: ObjRef, tree: Object, mut pairs: 
 ///   start is at or past the page count, is dropped, and of two ranges on one page the later
 ///   stands.
 /// - **Nothing else changes**: a range keeps its value as written (the same indirect object, or
-///   the same dictionary with every key it has), pairs that label nothing stay, and the root
-///   keeps its other keys. A tree that changes is written back as one flat `/Nums` array in its
-///   root, with a range for page 0; one that needs no change is not touched, `/Kids` and all.
+///   the same dictionary with every key it has), and pairs that label nothing stay. A tree that
+///   changes is written where it stands ([`write_label_tree`]), with a range for page 0: every
+///   node keeps the keys it has and the ranges of its pages, and only one left without a range
+///   goes. One that needs no change is not touched.
 ///
 /// A tree that can't be read (cyclic, too deep, too large) is left as it is: the edit still
 /// goes ahead.
@@ -637,7 +676,9 @@ pub(crate) fn follow_pages(doc: &mut Document, change: PageChange) -> Result<(),
     pairs.sort_by_key(|(key, _)| *key);
     let pairs: Vec<(i64, Object)> = pairs.into_iter().map(|(key, value)| (moved(key), value)).collect();
     let settled = settle(doc, pairs, pages);
-    write_label_pairs(doc, root, tree, settled)
+    let settled = with_page_zero(doc, settled);
+    write_label_tree(doc, root, &tree, settled, &moved)?;
+    Ok(())
 }
 
 /// A label range as the tree has it, read for [`keep_labels`].
@@ -899,7 +940,9 @@ pub(crate) fn keep_labels(doc: &mut Document, order: &[usize]) -> Result<(), Org
         kept.push((i64::try_from(at).unwrap_or(i64::MAX), value));
     }
     let settled = settle(doc, kept, pages);
-    write_label_pairs(doc, root, tree, settled)
+    let settled = with_page_zero(doc, settled);
+    write_label_tree(doc, root, &tree, settled, &|key| key)?;
+    Ok(())
 }
 
 /// Acrobat's "Number pages": label pages `from..=to` (0-based) with `style`, `prefix` and

@@ -25,7 +25,7 @@ fn build(bodies: &[&str]) -> Document {
 
 /// Six pages, `a` to `f` (objects 3 to 8), labelled 1, i, ii, A-1, A-2, C by a number tree
 /// with kids: the first page has no range and shows its number, the ranges start at pages 1, 3
-/// and 5, and the root, a kid and the label dictionaries carry keys this crate does not know.
+/// and 5, and the root, both kids and the label dictionaries carry keys this crate does not know.
 fn six() -> Document {
     build(&[
         "<< /Type /Catalog /Pages 2 0 R /PageLabels 9 0 R >>",
@@ -37,8 +37,8 @@ fn six() -> Document {
         "<< /Type /Page /Parent 2 0 R >>",
         "<< /Type /Page /Parent 2 0 R >>",
         "<< /Kids [10 0 R 11 0 R] /Mine (root) >>",
-        "<< /Limits [1 1] /Nums [1 12 0 R] >>",
-        "<< /Limits [3 5] /Nums [3 << /S /D /P (A-) /Mine true >> 5 13 0 R] >>",
+        "<< /Limits [1 1] /Nums [1 12 0 R] /Mine (left) >>",
+        "<< /Limits [3 5] /Nums [3 << /S /D /P (A-) /Mine true >> 5 13 0 R] /Mine (right) >>",
         "<< /S /r /Mine 7 >>",
         "<< /S /A /St 3 >>",
     ])
@@ -55,12 +55,13 @@ fn two() -> Document {
     ])
 }
 
-/// Each page with its label: the pages of [`six`] by their letters, any other page as `+`.
+/// Each page with its label: the pages of [`six`] and [`eight`] by their letters, any other
+/// page as `+`.
 fn labelled(doc: &Document) -> String {
     let labels = page_labels(doc).unwrap();
     let pages = pages(doc).unwrap();
     let name = |page: ObjRef| match page.num {
-        n @ 3..=8 => char::from(b'a' + u8::try_from(n - 3).unwrap()).to_string(),
+        n @ 3..=10 => char::from(b'a' + u8::try_from(n - 3).unwrap()).to_string(),
         _ => "+".to_string(),
     };
     pages.iter().zip(labels).map(|(page, label)| format!("{}={label}", name(page.obj))).collect::<Vec<_>>().join(" ")
@@ -72,19 +73,73 @@ fn tree(doc: &Document) -> pdfcraft_cos::Dict {
     doc.resolve(catalog.get(b"PageLabels").unwrap()).as_dict().cloned().unwrap()
 }
 
-/// The tree was written again, flat, and lost nothing but its shape: the root's own key, the
-/// very label objects (the indirect ones still indirect) and their unknown keys.
-fn assert_rewritten_whole(doc: &Document) {
+/// Every node of the label tree in the order a reader goes through it (a node, then its
+/// kids): the object it is (`None` for one written in its parent), how deep it is, and what
+/// it is.
+fn nodes(doc: &Document) -> Vec<(Option<ObjRef>, usize, pdfcraft_cos::Dict)> {
+    fn go(doc: &Document, slot: &Object, depth: usize, out: &mut Vec<(Option<ObjRef>, usize, pdfcraft_cos::Dict)>) {
+        let Some(node) = doc.resolve(slot).as_dict().cloned() else { return };
+        out.push((slot.as_ref(), depth, node.clone()));
+        let kids = node.get(b"Kids").map(|kids| doc.resolve(kids)).and_then(|kids| kids.as_array().cloned()).unwrap_or_default();
+        for kid in &kids {
+            go(doc, kid, depth + 1, out);
+        }
+    }
+    let catalog = doc.get(doc.root().unwrap()).as_dict().cloned().unwrap();
+    let mut out = Vec::new();
+    go(doc, catalog.get(b"PageLabels").unwrap(), 0, &mut out);
+    out
+}
+
+/// What a node's own `/Nums` holds, as written.
+fn own_nums(doc: &Document, node: &pdfcraft_cos::Dict) -> Vec<Object> {
+    node.get(b"Nums").map(|nums| doc.resolve(nums)).and_then(|nums| nums.as_array().cloned()).unwrap_or_default()
+}
+
+/// The `/Nums` of every node of the tree, one after the other in the tree's order.
+fn nums(doc: &Document) -> Vec<Object> {
+    nodes(doc).iter().flat_map(|(_, _, node)| own_nums(doc, node)).collect()
+}
+
+/// The nodes of the tree as text, in the tree's order: each with the key of its own the
+/// fixture gave it (`/Mine`), its `/Limits` and the keys it holds.
+fn shape(doc: &Document) -> Vec<String> {
+    nodes(doc)
+        .iter()
+        .map(|(_, _, node)| {
+            let mine = node.get(b"Mine").and_then(Object::as_string).map(|s| s.to_text()).unwrap_or_else(|| "?".to_string());
+            let limits = match node.get(b"Limits").and_then(Object::as_array).map(Vec::as_slice) {
+                Some([low, high]) => format!("{}..{}", low.as_int().unwrap(), high.as_int().unwrap()),
+                Some(other) => panic!("limits {other:?}"),
+                None => "-".to_string(),
+            };
+            let keys: Vec<String> = own_nums(doc, node).iter().step_by(2).filter_map(Object::as_int).map(|key| key.to_string()).collect();
+            format!("{mine} {limits} [{}]", keys.join(" "))
+        })
+        .collect()
+}
+
+/// The tree was written where it stands and lost nothing: the root has its own key and the
+/// kids it had, each the object it was, and the ranges are the very label objects (the
+/// indirect ones still indirect) with their unknown keys. Edits used to write the tree again
+/// as one flat `/Nums` array in its root, without the kids and what they held.
+fn assert_kept_whole(doc: &Document) {
     let root = tree(doc);
-    assert!(!root.contains(b"Kids") && !root.contains(b"Limits"), "{root:?}");
+    assert!(!root.contains(b"Nums") && !root.contains(b"Limits"), "the root is the node it was: {root:?}");
     assert!(root.get(b"Mine").is_some(), "the root keeps its own key: {root:?}");
-    let nums = root.get(b"Nums").and_then(Object::as_array).cloned().unwrap();
+    let kids = root.get(b"Kids").and_then(Object::as_array).cloned().expect("the root keeps its kids");
+    assert!(!kids.is_empty() && kids.iter().all(|kid| [10, 11].contains(&kid.as_ref().unwrap().num)), "the kids are the objects they were: {kids:?}");
+    for (object, _, node) in nodes(doc).iter().skip(1) {
+        assert!(node.get(b"Mine").is_some(), "node {object:?} keeps its own key: {node:?}");
+    }
+    let nums = nums(doc);
     let values: Vec<&Object> = nums.iter().skip(1).step_by(2).collect();
     assert!(values.contains(&&Object::Ref(ObjRef::new(12, 0))), "{nums:?}");
     assert_eq!(doc.get(ObjRef::new(12, 0)).as_dict().and_then(|d| d.int(b"Mine")), Some(7));
     let direct = values.iter().find_map(|v| v.as_dict()).expect("the label dictionary written in the tree");
     assert_eq!((direct.name(b"S"), direct.get(b"Mine")), (Some(&b"D"[..]), Some(&Object::Bool(true))));
-    // Saved in full (the old kid nodes go) and read again, the labels are the same.
+    assert_valid(doc, "kept whole");
+    // Saved in full and read again, the labels are the same.
     let saved = Document::open(Arc::new(write_full(doc, &SaveOptions::default()).unwrap())).unwrap();
     assert_eq!(page_labels(&saved).unwrap(), page_labels(doc).unwrap());
 }
@@ -117,7 +172,7 @@ fn an_inserted_blank_page_joins_the_range_it_lands_in() {
         let mut doc = six();
         insert_blank_page(&mut doc, at, 200.0, 300.0).unwrap();
         assert_eq!(labelled(&doc), expected, "inserted at {at}");
-        assert_rewritten_whole(&doc);
+        assert_kept_whole(&doc);
     }
     // After the last page no range moves, and the tree is left alone.
     let mut doc = six();
@@ -142,7 +197,7 @@ fn duplicated_pages_join_the_range_they_land_in() {
     let mut doc = six();
     duplicate_pages(&mut doc, &[1], None).unwrap();
     assert_eq!(labelled(&doc), "a=1 b=i +=ii c=iii d=A-1 e=A-2 f=C");
-    assert_rewritten_whole(&doc);
+    assert_kept_whole(&doc);
     let mut doc = six();
     duplicate_pages(&mut doc, &[4, 5], Some(0)).unwrap();
     assert_eq!(labelled(&doc), "+=1 +=2 a=3 b=i c=ii d=A-1 e=A-2 f=C");
@@ -153,7 +208,7 @@ fn imported_pages_join_the_range_they_land_in() {
     let mut doc = six();
     import_pages(&mut doc, &two(), &[0, 1], 3).unwrap();
     assert_eq!(labelled(&doc), "a=1 b=i c=ii +=iii +=iv d=A-1 e=A-2 f=C");
-    assert_rewritten_whole(&doc);
+    assert_kept_whole(&doc);
     let mut doc = six();
     crate::insert_file_pages(&mut doc, &two(), "two.pdf", &[1], 5, crate::FieldConflicts::Rename).unwrap();
     assert_eq!(labelled(&doc), "a=1 b=i c=ii d=A-1 e=A-2 +=A-3 f=C");
@@ -187,12 +242,12 @@ fn deleted_pages_take_no_range_with_them() {
     }
     let mut doc = six();
     delete_pages(&mut doc, &[0]).unwrap();
-    assert_rewritten_whole(&doc);
+    assert_kept_whole(&doc);
     // A page of the last range but not its first: no range moves, and the tree is left alone.
     let mut doc = six();
     delete_pages(&mut doc, &[4]).unwrap();
     assert_eq!(labelled(&doc), "a=1 b=i c=ii d=A-1 f=C");
-    assert_rewritten_whole(&doc);
+    assert_kept_whole(&doc);
     let mut doc = six();
     insert_blank_page(&mut doc, 6, 200.0, 300.0).unwrap();
     delete_pages(&mut doc, &[6]).unwrap();
@@ -200,23 +255,38 @@ fn deleted_pages_take_no_range_with_them() {
     assert_untouched(&doc);
 }
 
-/// The keys of the tree's `/Nums`, as written.
+/// The integer keys the tree holds, as written, in the tree's order.
 fn keys(doc: &Document) -> Vec<i64> {
-    let nums = tree(doc).get(b"Nums").and_then(Object::as_array).cloned().unwrap_or_default();
-    nums.iter().step_by(2).filter_map(Object::as_int).collect()
+    nums(doc).iter().step_by(2).filter_map(Object::as_int).collect()
 }
 
-/// A tree an edit wrote is one a number tree may be: keys ascending, each once, the first of
-/// them page 0, none at or past the page count. (A pair with a negative key, which labels
-/// nothing and which the file had, is kept before them.)
+/// A tree an edit wrote is one a number tree may be: keys ascending through the whole tree,
+/// each once, the first of them page 0, none at or past the page count; every node but the
+/// root holds something and states the `/Limits` of what it and the nodes under it hold. (A
+/// pair with a negative key, which labels nothing and which the file had, is kept before the
+/// others.)
 fn assert_valid(doc: &Document, what: &str) {
-    let keys = keys(doc);
-    assert!(keys.windows(2).all(|pair| pair[0] <= pair[1]), "{what}: keys ascend: {keys:?}");
-    let keys: Vec<i64> = keys.into_iter().filter(|key| *key >= 0).collect();
+    let all = keys(doc);
+    assert!(all.windows(2).all(|pair| pair[0] <= pair[1]), "{what}: keys ascend: {all:?}");
+    let keys: Vec<i64> = all.into_iter().filter(|key| *key >= 0).collect();
     let count = i64::try_from(pages(doc).unwrap().len()).unwrap();
     assert!(keys.windows(2).all(|pair| pair[0] < pair[1]), "{what}: keys ascend: {keys:?}");
     assert!(keys.first().is_none_or(|first| *first == 0), "{what}: the first range is page 0's: {keys:?}");
     assert!(keys.iter().all(|key| *key < count), "{what}: no range past the {count} pages: {keys:?}");
+    let nodes = nodes(doc);
+    for (at, (object, depth, node)) in nodes.iter().enumerate().skip(1) {
+        // The keys of the node and of every node under it: those that follow it, deeper.
+        let under = nodes.iter().skip(at + 1).take_while(|(_, below, _)| below > depth);
+        let held: Vec<i64> = std::iter::once(node)
+            .chain(under.map(|(_, _, node)| node))
+            .flat_map(|node| own_nums(doc, node))
+            .step_by(2)
+            .filter_map(|key| key.as_int())
+            .collect();
+        assert!(!held.is_empty(), "{what}: node {object:?} holds something: {node:?}");
+        let limits = node.get(b"Limits").and_then(Object::as_array).map(|limits| limits.iter().filter_map(Object::as_int).collect::<Vec<_>>());
+        assert_eq!(limits, Some(vec![*held.iter().min().unwrap(), *held.iter().max().unwrap()]), "{what}: node {object:?} states its limits");
+    }
 }
 
 /// Moved pages keep the labels they show, and so does every other page. They used to leave
@@ -239,7 +309,7 @@ fn moved_pages_keep_their_labels() {
         move_pages(&mut doc, moved, to).unwrap();
         assert_eq!(labelled(&doc), expected, "moved {moved:?} to {to}");
         assert_valid(&doc, &format!("moved {moved:?} to {to}"));
-        assert_rewritten_whole(&doc);
+        assert_kept_whole(&doc);
     }
 }
 
@@ -264,7 +334,7 @@ fn a_split_range_keeps_its_keys_and_joins_again() {
     let mut doc = six();
     move_pages(&mut doc, &[4], 2).unwrap();
     assert_eq!(labelled(&doc), "a=1 b=i e=A-2 c=ii d=A-1 f=C");
-    let nums = tree(&doc).get(b"Nums").and_then(Object::as_array).cloned().unwrap();
+    let nums = nums(&doc);
     assert_eq!(keys(&doc), [0, 1, 2, 3, 4, 5]);
     let spec = |at: usize| doc.resolve(&nums[at * 2 + 1]).as_dict().cloned().unwrap();
     // `b` alone is still the range object, `c` a copy of it that starts at ii.
@@ -289,7 +359,7 @@ fn reversed_pages_keep_their_labels() {
     reverse_pages(&mut doc, &[0, 1, 2, 3, 4, 5]).unwrap();
     assert_eq!(labelled(&doc), "f=C e=A-2 d=A-1 c=ii b=i a=1");
     assert_valid(&doc, "reversed");
-    assert_rewritten_whole(&doc);
+    assert_kept_whole(&doc);
     // Reversed again, the tree has the four ranges it had (and one for page 0).
     reverse_pages(&mut doc, &[0, 1, 2, 3, 4, 5]).unwrap();
     assert_eq!(labelled(&doc), "a=1 b=i c=ii d=A-1 e=A-2 f=C");
@@ -324,7 +394,7 @@ fn a_range_left_without_pages_is_dropped() {
     assert_eq!(labelled(&doc), "a=1 b=i c=ii d=A-1 e=A-2");
     assert_valid(&doc, "deleted the last page");
     assert_eq!(keys(&doc), [0, 1, 3]);
-    assert_rewritten_whole(&doc);
+    assert_kept_whole(&doc);
     let mut doc = six();
     delete_pages(&mut doc, &[3, 4, 5]).unwrap();
     assert_eq!(labelled(&doc), "a=1 b=i c=ii");
@@ -464,28 +534,73 @@ fn random_edits_keep_the_labels_and_a_valid_tree() {
     for round in 0..600 {
         let count = 1 + next(9);
         // Ranges: some before page 0's, some twice on a page, some past the pages, out of order.
-        let mut nums = String::new();
+        let mut entries: Vec<(i64, String)> = Vec::new();
         let mut objects = Vec::new();
         for _ in 0..next(6) {
-            let key = next(count + 2);
+            let key = i64::try_from(next(count + 2)).unwrap();
             let spec = specs[next(specs.len())];
             if next(3) == 0 {
                 objects.push(spec.to_string());
-                nums.push_str(&format!("{key} {} 0 R ", count + 2 + objects.len()));
+                entries.push((key, format!("{} 0 R", count + 2 + objects.len())));
             } else {
-                nums.push_str(&format!("{key} {spec} "));
+                entries.push((key, spec.to_string()));
             }
         }
         if next(8) == 0 {
-            nums.push_str("-3 (odd) ");
+            entries.push((-3, "(odd)".to_string()));
         }
-        let mut bodies = vec![format!("<< /Type /Catalog /Pages 2 0 R /PageLabels << /Nums [{nums}] /Mine 1 >> >>")];
+        // The tree: one flat array written in the catalog, or nodes of their own under a root
+        // (two or three leaves, the first two at times under a branch), each with a key of its
+        // own; its keys in order, as a number tree has them, or as they were drawn.
+        let nested = next(2) == 0 && entries.len() >= 2;
+        if nested && next(3) != 0 {
+            entries.sort_by_key(|(key, _)| *key);
+        }
+        let nums = entries.iter().map(|(key, value)| format!("{key} {value} ")).collect::<String>();
+        let first_node = count + 3 + objects.len();
+        let mut nodes_written: Vec<String> = Vec::new();
+        let labels_entry = if nested {
+            let leaves = (2 + next(2)).min(entries.len());
+            let mut cuts: Vec<usize> = (1..leaves).map(|leaf| leaf * entries.len() / leaves).collect();
+            cuts.push(entries.len());
+            let mut from = 0;
+            let mut kids = Vec::new();
+            for (leaf, to) in cuts.into_iter().enumerate() {
+                let part = &entries[from..to];
+                from = to;
+                let low = part.iter().map(|(key, _)| *key).min().unwrap();
+                let high = part.iter().map(|(key, _)| *key).max().unwrap();
+                let nums = part.iter().map(|(key, value)| format!("{key} {value} ")).collect::<String>();
+                // Some arrays are objects of their own.
+                let nums = if next(4) == 0 {
+                    nodes_written.push(format!("[{nums}]"));
+                    format!("{} 0 R", first_node + nodes_written.len() - 1)
+                } else {
+                    format!("[{nums}]")
+                };
+                nodes_written.push(format!("<< /Limits [{low} {high}] /Nums {nums} /Mine (leaf {leaf}) >>"));
+                kids.push(format!("{} 0 R", first_node + nodes_written.len() - 1));
+            }
+            if kids.len() == 3 && next(2) == 0 {
+                let low = entries.iter().map(|(key, _)| *key).min().unwrap();
+                let high = entries.iter().map(|(key, _)| *key).max().unwrap();
+                nodes_written.push(format!("<< /Limits [{low} {high}] /Kids [{} {}] /Mine (branch) >>", kids[0], kids[1]));
+                kids = vec![format!("{} 0 R", first_node + nodes_written.len() - 1), kids[2].clone()];
+            }
+            nodes_written.push(format!("<< /Kids [{}] /Mine 1 >>", kids.join(" ")));
+            format!("{} 0 R", first_node + nodes_written.len() - 1)
+        } else {
+            format!("<< /Nums [{nums}] /Mine 1 >>")
+        };
+        let mut bodies = vec![format!("<< /Type /Catalog /Pages 2 0 R /PageLabels {labels_entry} >>")];
         let kids = (0..count).map(|i| format!("{} 0 R", i + 3)).collect::<Vec<_>>().join(" ");
         bodies.push(format!("<< /Type /Pages /Kids [{kids}] /Count {count} /MediaBox [0 0 200 300] >>"));
         bodies.extend((0..count).map(|_| "<< /Type /Page /Parent 2 0 R >>".to_string()));
         bodies.extend(objects);
+        bodies.extend(nodes_written.iter().cloned());
+        let node_objects = first_node..first_node + nodes_written.len();
         let original = build(&bodies.iter().map(String::as_str).collect::<Vec<_>>());
-        let what = format!("round {round}: {count} pages, /Nums [{nums}]");
+        let what = format!("round {round}: {count} pages, /Nums [{nums}], nodes {nodes_written:?}");
         let labels = page_labels(&original).unwrap();
         let ranges = page_label_ranges(&original);
         let page_numbers = |doc: &Document| pages(doc).unwrap().iter().map(|p| p.obj.num).collect::<Vec<_>>();
@@ -502,6 +617,16 @@ fn random_edits_keep_the_labels_and_a_valid_tree() {
             if tree(doc) != tree(&original) {
                 assert_valid(doc, &format!("{what}, {edit}"));
                 assert_eq!(tree(doc).int(b"Mine"), Some(1), "{what}, {edit}: the root keeps its key");
+                // A tree of nodes is still one: each node is an object the file had, with its
+                // own key (a copy, or a node made anew, would be neither).
+                let now = nodes(doc);
+                for (object, _, node) in now.iter().skip(1) {
+                    assert!(object.is_some_and(|r| node_objects.contains(&usize::try_from(r.num).unwrap())), "{what}, {edit}: node {object:?}");
+                    assert!(node.get(b"Mine").is_some(), "{what}, {edit}: node {object:?} keeps its key");
+                }
+                if nested && !keys(doc).is_empty() {
+                    assert!(now.len() > 1 && !tree(doc).contains(b"Nums"), "{what}, {edit}: the tree keeps its nodes");
+                }
             }
             let saved = Document::open(Arc::new(write_full(doc, &SaveOptions::default()).unwrap())).unwrap();
             assert_eq!(page_labels(&saved).unwrap(), page_labels(doc).unwrap(), "{what}, {edit}: saved and read again");
@@ -630,4 +755,207 @@ fn an_unreadable_tree_is_left_alone() {
     insert_blank_page(&mut doc, 0, 200.0, 300.0).unwrap();
     assert_eq!(pages(&doc).unwrap().len(), 2);
     assert_eq!(tree(&doc), before);
+}
+
+/// Eight pages, `a` to `h` (objects 3 to 10), labelled i, A-1, A-2, a, b, A, 7, 8 by a tree of
+/// three levels: root 11 ▸ branch 12 ▸ leaves 14 (pages 0 and 1) and 15 (page 3), and leaf 13
+/// (pages 5 and 6) under the root. Every node has a key of its own, and so have a label
+/// dictionary written in a leaf and one that is an object of its own (16).
+fn eight() -> Document {
+    build(&[
+        "<< /Type /Catalog /Pages 2 0 R /PageLabels 11 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R 6 0 R 7 0 R 8 0 R 9 0 R 10 0 R] /Count 8 /MediaBox [0 0 200 300] >>",
+        "<< /Type /Page /Parent 2 0 R >>",
+        "<< /Type /Page /Parent 2 0 R >>",
+        "<< /Type /Page /Parent 2 0 R >>",
+        "<< /Type /Page /Parent 2 0 R >>",
+        "<< /Type /Page /Parent 2 0 R >>",
+        "<< /Type /Page /Parent 2 0 R >>",
+        "<< /Type /Page /Parent 2 0 R >>",
+        "<< /Type /Page /Parent 2 0 R >>",
+        "<< /Kids [12 0 R 13 0 R] /Mine (root) >>",
+        "<< /Limits [0 3] /Kids [14 0 R 15 0 R] /Mine (branch) >>",
+        "<< /Limits [5 6] /Nums [5 << /S /A >> 6 16 0 R] /Mine (right) >>",
+        "<< /Limits [0 1] /Nums [0 << /S /r >> 1 << /S /D /P (A-) /Mine true >>] /Mine (left) >>",
+        "<< /Limits [3 3] /Nums [3 << /S /a >>] /Mine (middle) >>",
+        "<< /S /D /St 7 /Mine 7 >>",
+    ])
+}
+
+/// The nodes of [`eight`] are the objects they were: the root 11, and under it what is left
+/// of 12 to 15, each with the kids it had (but for one that left).
+fn assert_the_nodes_of_eight(doc: &Document, what: &str) {
+    let catalog = doc.get(doc.root().unwrap()).as_dict().cloned().unwrap();
+    assert_eq!(catalog.get(b"PageLabels"), Some(&Object::Ref(ObjRef::new(11, 0))), "{what}");
+    for (object, _, _) in nodes(doc) {
+        assert!(object.is_some_and(|r| (11..=15).contains(&r.num)), "{what}: node {object:?} is one the file had");
+    }
+    assert_valid(doc, what);
+    let saved = Document::open(Arc::new(write_full(doc, &SaveOptions::default()).unwrap())).unwrap();
+    assert_eq!(page_labels(&saved).unwrap(), page_labels(doc).unwrap(), "{what}");
+    assert_eq!(shape(&saved), shape(doc), "{what}");
+}
+
+#[test]
+fn the_deep_fixture_reads_as_described() {
+    assert_eq!(labelled(&eight()), "a=i b=A-1 c=A-2 d=a e=b f=A g=7 h=8");
+    assert_eq!(shape(&eight()), ["root - []", "branch 0..3 []", "left 0..1 [0 1]", "middle 3..3 [3]", "right 5..6 [5 6]"]);
+}
+
+/// Pages that go in or leave move the ranges inside the nodes that hold them: every node is
+/// the object it was, with its own key, and states the limits of what it holds now. The tree
+/// used to be written again as one flat array in the root: the branch and the leaves were
+/// gone, and with them the keys they had.
+#[test]
+fn an_insert_and_a_delete_keep_a_tree_of_nodes() {
+    let mut doc = eight();
+    insert_blank_page(&mut doc, 2, 200.0, 300.0).unwrap();
+    assert_eq!(labelled(&doc), "a=i b=A-1 +=A-2 c=A-3 d=a e=b f=A g=7 h=8");
+    assert_eq!(shape(&doc), ["root - []", "branch 0..4 []", "left 0..1 [0 1]", "middle 4..4 [4]", "right 6..7 [6 7]"]);
+    assert_the_nodes_of_eight(&doc, "inserted at 2");
+    assert!(doc.repair_log().is_empty());
+    // The very label objects, where they were.
+    let right = doc.get(ObjRef::new(13, 0)).as_dict().cloned().unwrap();
+    assert_eq!(own_nums(&doc, &right).get(3), Some(&Object::Ref(ObjRef::new(16, 0))));
+    let left = doc.get(ObjRef::new(14, 0)).as_dict().cloned().unwrap();
+    assert_eq!(own_nums(&doc, &left).get(3).and_then(Object::as_dict).and_then(|d| d.get(b"Mine")), Some(&Object::Bool(true)));
+
+    let mut doc = eight();
+    duplicate_pages(&mut doc, &[6], Some(0)).unwrap();
+    assert_eq!(labelled(&doc), "+=i a=ii b=A-1 c=A-2 d=a e=b f=A g=7 h=8");
+    assert_eq!(shape(&doc), ["root - []", "branch 0..4 []", "left 0..2 [0 2]", "middle 4..4 [4]", "right 6..7 [6 7]"]);
+    assert_the_nodes_of_eight(&doc, "duplicated to the front");
+
+    let mut doc = eight();
+    import_pages(&mut doc, &two(), &[0, 1], 6).unwrap();
+    assert_eq!(labelled(&doc), "a=i b=A-1 c=A-2 d=a e=b f=A +=B +=C g=7 h=8");
+    assert_eq!(shape(&doc), ["root - []", "branch 0..3 []", "left 0..1 [0 1]", "middle 3..3 [3]", "right 5..8 [5 8]"]);
+    assert_the_nodes_of_eight(&doc, "imported at 6");
+
+    let mut doc = eight();
+    delete_pages(&mut doc, &[3]).unwrap();
+    assert_eq!(labelled(&doc), "a=i b=A-1 c=A-2 e=a f=A g=7 h=8");
+    assert_eq!(shape(&doc), ["root - []", "branch 0..3 []", "left 0..1 [0 1]", "middle 3..3 [3]", "right 4..5 [4 5]"]);
+    assert_the_nodes_of_eight(&doc, "deleted page 4");
+    assert!(doc.repair_log().is_empty());
+
+    let mut doc = eight();
+    delete_pages(&mut doc, &[0, 7]).unwrap();
+    // Of the two ranges that come to the first page, the one that still has pages stands.
+    assert_eq!(labelled(&doc), "b=A-1 c=A-2 d=a e=b f=A g=7");
+    assert_eq!(shape(&doc), ["root - []", "branch 0..2 []", "left 0..0 [0]", "middle 2..2 [2]", "right 4..5 [4 5]"]);
+    assert_the_nodes_of_eight(&doc, "deleted the first and the last page");
+}
+
+/// A node whose ranges all lose their pages leaves the tree, which a node that holds nothing
+/// has no limits to state in; the others stay. It had a key of its own, so its going is noted
+/// in the repair log; a node with nothing but its ranges goes without a note.
+#[test]
+fn a_node_left_without_ranges_leaves_the_tree_and_is_noted() {
+    let mut doc = eight();
+    delete_pages(&mut doc, &[3, 4]).unwrap();
+    assert_eq!(labelled(&doc), "a=i b=A-1 c=A-2 f=A g=7 h=8");
+    assert_eq!(shape(&doc), ["root - []", "branch 0..1 []", "left 0..1 [0 1]", "right 3..4 [3 4]"]);
+    assert_the_nodes_of_eight(&doc, "deleted pages 4 and 5");
+    let log = doc.repair_log().to_vec();
+    assert_eq!(log.len(), 1, "{log:?}");
+    assert!(log[0].contains("page label list") && log[0].contains("/Mine"), "{log:?}");
+    // The branch goes with its last leaf.
+    delete_pages(&mut doc, &[0, 1, 2]).unwrap();
+    assert_eq!(labelled(&doc), "f=A g=7 h=8");
+    assert_eq!(shape(&doc), ["root - []", "right 0..1 [0 1]"]);
+    assert_the_nodes_of_eight(&doc, "deleted the first pages");
+    assert_eq!(doc.repair_log().len(), 3);
+    // A leaf with no key of its own.
+    let mut doc = six();
+    doc.update_dict(ObjRef::new(10, 0), |leaf| {
+        leaf.remove(b"Mine");
+    })
+    .unwrap();
+    delete_pages(&mut doc, &[0, 1, 2]).unwrap();
+    assert_eq!(labelled(&doc), "d=A-1 e=A-2 f=C");
+    assert_eq!(shape(&doc), ["root - []", "right 0..2 [0 2]"]);
+    assert!(doc.repair_log().is_empty(), "{:?}", doc.repair_log());
+}
+
+/// Moved and reversed pages keep their labels, and the tree its nodes: the ranges the new
+/// order takes go into the nodes by the pages each node held.
+#[test]
+fn a_move_and_a_reversal_keep_a_tree_of_nodes() {
+    let mut doc = eight();
+    move_pages(&mut doc, &[6], 0).unwrap();
+    assert_eq!(labelled(&doc), "g=7 a=i b=A-1 c=A-2 d=a e=b f=A h=8");
+    assert_eq!(shape(&doc), ["root - []", "branch 0..4 []", "left 0..2 [0 1 2]", "middle 4..4 [4]", "right 6..7 [6 7]"]);
+    assert_the_nodes_of_eight(&doc, "moved page 7 to the front");
+    // The range that moved whole is the very object, with its key.
+    let left = doc.get(ObjRef::new(14, 0)).as_dict().cloned().unwrap();
+    assert_eq!(own_nums(&doc, &left).get(1), Some(&Object::Ref(ObjRef::new(16, 0))));
+    assert_eq!(doc.get(ObjRef::new(16, 0)).as_dict().and_then(|d| d.int(b"Mine")), Some(7));
+
+    let mut doc = eight();
+    reverse_pages(&mut doc, &[0, 1, 2, 3, 4, 5, 6, 7]).unwrap();
+    assert_eq!(labelled(&doc), "h=8 g=7 f=A e=b d=a c=A-2 b=A-1 a=i");
+    assert_eq!(shape(&doc), ["root - []", "branch 0..4 []", "left 0..2 [0 1 2]", "middle 3..4 [3 4]", "right 5..7 [5 6 7]"]);
+    assert_the_nodes_of_eight(&doc, "reversed");
+    reverse_pages(&mut doc, &[0, 1, 2, 3, 4, 5, 6, 7]).unwrap();
+    assert_eq!(labelled(&doc), "a=i b=A-1 c=A-2 d=a e=b f=A g=7 h=8");
+    assert_eq!(shape(&doc), ["root - []", "branch 0..3 []", "left 0..1 [0 1]", "middle 3..3 [3]", "right 5..6 [5 6]"]);
+    assert_the_nodes_of_eight(&doc, "reversed twice");
+}
+
+/// Number Pages and a new list of ranges write the tree the document has: its nodes stay,
+/// and a range that is not changed is the value it was, with every key it has. They used to
+/// put a new flat tree in the catalog: nothing of the old one was left.
+#[test]
+fn numbering_pages_keeps_a_tree_of_nodes() {
+    let mut doc = eight();
+    crate::number_pages(&mut doc, 2, 3, LabelStyle::UpperRoman, "", 1).unwrap();
+    assert_eq!(labelled(&doc), "a=i b=A-1 c=I d=II e=b f=A g=7 h=8");
+    assert_eq!(shape(&doc), ["root - []", "branch 0..4 []", "left 0..2 [0 1 2]", "middle 4..4 [4]", "right 5..6 [5 6]"]);
+    assert_the_nodes_of_eight(&doc, "numbered pages 3 and 4");
+    let left = doc.get(ObjRef::new(14, 0)).as_dict().cloned().unwrap();
+    assert_eq!(own_nums(&doc, &left).get(3).and_then(Object::as_dict).and_then(|d| d.get(b"Mine")), Some(&Object::Bool(true)));
+    let right = doc.get(ObjRef::new(13, 0)).as_dict().cloned().unwrap();
+    assert_eq!(own_nums(&doc, &right).get(3), Some(&Object::Ref(ObjRef::new(16, 0))));
+    assert!(doc.repair_log().is_empty());
+
+    // The ranges as they are: nothing is written.
+    let mut doc = eight();
+    let ranges = page_label_ranges(&doc);
+    set_page_label_ranges(&mut doc, &ranges).unwrap();
+    for n in 11..=16 {
+        assert_eq!(doc.get(ObjRef::new(n, 0)), eight().get(ObjRef::new(n, 0)), "object {n}");
+    }
+    // One range for all pages: the nodes that held the others go, and that is noted.
+    set_page_label_ranges(&mut doc, &[LabelRange { start: 0, style: LabelStyle::LowerRoman, prefix: String::new(), first: 1 }]).unwrap();
+    assert_eq!(labelled(&doc), "a=i b=ii c=iii d=iv e=v f=vi g=vii h=viii");
+    assert_eq!(shape(&doc), ["root - []", "branch 0..0 []", "left 0..0 [0]"]);
+    assert_the_nodes_of_eight(&doc, "one range");
+    assert_eq!(doc.repair_log().len(), 2);
+    // A tree no reader takes gives way to a new one.
+    let mut doc = build(&[
+        "<< /Type /Catalog /Pages 2 0 R /PageLabels 4 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 200 300] >>",
+        "<< /Type /Page /Parent 2 0 R >>",
+        "<< /Nums [0 << /S /r >>] /Kids [4 0 R] >>",
+    ]);
+    set_page_label_ranges(&mut doc, &[LabelRange { start: 0, style: LabelStyle::UpperAlpha, prefix: String::new(), first: 1 }]).unwrap();
+    assert_eq!(page_labels(&doc).unwrap(), ["A"]);
+}
+
+/// A node another object of the file refers to as well is not written where it is: the tree
+/// gets a copy with the change, and the other reference reads what it read.
+#[test]
+fn a_node_others_refer_to_is_left_as_it_is_for_them() {
+    let mut doc = eight();
+    let root = doc.root().unwrap();
+    doc.update_dict(root, |catalog| catalog.set(b"Other".to_vec(), Object::Ref(ObjRef::new(13, 0)))).unwrap();
+    let before = doc.get(ObjRef::new(13, 0));
+    insert_blank_page(&mut doc, 2, 200.0, 300.0).unwrap();
+    assert_eq!(labelled(&doc), "a=i b=A-1 +=A-2 c=A-3 d=a e=b f=A g=7 h=8");
+    assert_eq!(doc.get(ObjRef::new(13, 0)), before);
+    assert_eq!(shape(&doc), ["root - []", "branch 0..4 []", "left 0..1 [0 1]", "middle 4..4 [4]", "right 6..7 [6 7]"]);
+    let kids = tree(&doc).get(b"Kids").and_then(Object::as_array).cloned().unwrap();
+    assert_eq!(kids.first(), Some(&Object::Ref(ObjRef::new(12, 0))));
+    assert!(kids.get(1).and_then(Object::as_ref).is_some_and(|copy| copy.num > 16), "{kids:?}");
 }
