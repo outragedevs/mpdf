@@ -4211,6 +4211,47 @@ fn attachments_are_added_listed_and_deleted() {
     assert!(doc.get(doc.root().unwrap()).as_dict().unwrap().get(b"Names").is_none());
 }
 
+/// Adding or deleting an attachment writes the `/EmbeddedFiles` tree again as one list of what
+/// was read of it, and the reader leaves out what it can't take in (a branch deeper than it
+/// goes, a key that is no string): those attachments were gone from the file afterwards. Such
+/// a tree is not rewritten now. Changing a description in a file specification of its own
+/// touches no tree and still works.
+#[test]
+fn an_attachment_tree_that_cant_be_read_whole_is_not_rewritten() {
+    let with_tree = |hard: &[&str]| {
+        let mut bodies: Vec<String> = vec![
+            "<< /Type /Catalog /Pages 2 0 R /Names << /EmbeddedFiles 4 0 R >> >>".into(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 100 100] >>".into(),
+            "<< /Type /Page /Parent 2 0 R >>".into(),
+            "<< /Kids [5 0 R 7 0 R] >>".into(),
+            "<< /Names [(a.txt) 6 0 R] >>".into(),
+            "<< /Type /Filespec /F (a.txt) >>".into(),
+        ];
+        bodies.extend(hard.iter().map(|b| b.to_string()));
+        open(build(&bodies, "/Root 1 0 R"))
+    };
+    let deep: Vec<String> = (0..39).map(|i| format!("<< /Kids [{} 0 R] >>", 8 + i)).chain(["<< /Names [(deep.txt) 6 0 R] >>".to_string()]).collect();
+    let deep: Vec<&str> = deep.iter().map(String::as_str).collect();
+    let slot = |doc: &Document| doc.get(doc.root().unwrap()).as_dict().unwrap().get(b"Names").cloned();
+    for (what, hard) in
+        [("a branch deeper than the reader goes", &deep[..]), ("a key that is no string", &["<< /Names [(b.txt) 6 0 R /Odd 6 0 R] >>"][..])]
+    {
+        let mut doc = with_tree(hard);
+        let before = slot(&doc);
+        for refused in [add_attachment(&mut doc, "new.txt", b"x", None, None, None).map(|_| ()), delete_attachment(&mut doc, "a.txt")] {
+            assert!(matches!(&refused, Err(OrganizeError::Invalid(why)) if why.contains("can't be read")), "{what}: {refused:?}");
+        }
+        assert_eq!(slot(&doc), before, "{what}: the tree is the one it was");
+        assert_eq!(doc.get(ObjRef::new(4, 0)).as_dict().unwrap().get(b"Kids").and_then(Object::as_array).map(Vec::len), Some(2), "{what}");
+        set_attachment_description(&mut doc, "a.txt", Some("kept")).unwrap();
+        assert_eq!(slot(&doc), before, "{what}");
+    }
+    // A tree of several levels the reader takes in whole is rewritten with every attachment.
+    let mut doc = with_tree(&["<< /Kids [8 0 R] >>", "<< /Names [(b.txt) 6 0 R] >>"]);
+    add_attachment(&mut doc, "new.txt", b"x", None, None, None).unwrap();
+    assert_eq!(attachment_keys(&save_and_reopen(&doc)), ["a.txt", "b.txt", "new.txt"]);
+}
+
 #[test]
 fn attachment_description_changes_only_the_file_spec_and_can_be_cleared() {
     let mut doc = Document::open(Arc::new(fixture())).unwrap();

@@ -5840,3 +5840,80 @@ fn the_fewest_strips_that_make_a_picture_are_merged() {
     let r = optimize(&mut doc, &keep).unwrap();
     assert_eq!((r.merged_images, r.fragments_merged), (0, 0), "{r:?}");
 }
+
+/// Clean Up writes the tree of named destinations again from the entries it read, and the
+/// reader leaves out what it can't take in: a branch deeper than it goes, a key that is no
+/// string. The destinations there were gone from the file, and the links to them, which looked
+/// broken, were removed too. A tree that can't be read whole now stays as it is, with every
+/// link to a name. One that can is cleaned as before, however it is nested.
+#[test]
+fn a_destination_tree_that_cant_be_read_whole_is_left_as_it_is() {
+    let s = |t: &str| Object::String(pdfcraft_cos::PdfString::literal(t.as_bytes().to_vec()));
+    let leaf = |doc: &mut Document, pairs: Vec<Object>| {
+        let mut d = Dict::new();
+        d.set(b"Names".to_vec(), Object::Array(pairs));
+        Object::Ref(doc.add(Object::Dict(d)))
+    };
+    let above = |doc: &mut Document, kids: Vec<Object>| {
+        let mut d = Dict::new();
+        d.set(b"Kids".to_vec(), Object::Array(kids));
+        Object::Ref(doc.add(Object::Dict(d)))
+    };
+    // A page with links to `near` and `far`; destinations `near` and `unused` in a leaf the
+    // reader takes in, and `far` in the leaf `hard` makes.
+    let fixture = |hard: &dyn Fn(&mut Document, Vec<Object>) -> Object| {
+        let mut doc = Document::new_empty();
+        let p = page(&mut doc, &[], "BT ET");
+        let fit = Object::Array(vec![Object::Ref(p), Object::name("Fit")]);
+        let mut links = Vec::new();
+        for name in ["near", "far"] {
+            let mut d = Dict::new();
+            d.set(b"Subtype".to_vec(), Object::name("Link"));
+            d.set(b"Rect".to_vec(), Object::Array(vec![0.into(), 0.into(), 10.into(), 10.into()]));
+            d.set(b"Dest".to_vec(), s(name));
+            links.push(Object::Ref(doc.add(Object::Dict(d))));
+        }
+        doc.update_dict(p, |d| d.set(b"Annots".to_vec(), Object::Array(links))).unwrap();
+        let near = leaf(&mut doc, vec![s("near"), fit.clone(), s("unused"), fit.clone()]);
+        let far = hard(&mut doc, vec![s("far"), fit]);
+        let tree = above(&mut doc, vec![near, far]);
+        let mut names = Dict::new();
+        names.set(b"Dests".to_vec(), tree.clone());
+        let root = doc.root().unwrap();
+        doc.update_dict(root, |c| c.set(b"Names".to_vec(), Object::Dict(names))).unwrap();
+        (doc, p, tree)
+    };
+    let slot = |doc: &Document| {
+        doc.get(doc.root().unwrap()).as_dict().unwrap().get(b"Names").and_then(Object::as_dict).and_then(|n| n.get(b"Dests").cloned())
+    };
+    let links = |doc: &Document, p: ObjRef| doc.get(p).as_dict().unwrap().get(b"Annots").unwrap().as_array().unwrap().len();
+    let nested = |levels: usize| {
+        move |doc: &mut Document, pairs: Vec<Object>| {
+            let mut node = leaf(doc, pairs);
+            for _ in 0..levels {
+                node = above(doc, vec![node]);
+            }
+            node
+        }
+    };
+    let odd_key = |doc: &mut Document, mut pairs: Vec<Object>| {
+        pairs.extend([Object::name("Odd"), Object::Null]);
+        leaf(doc, pairs)
+    };
+    for (what, hard) in [
+        ("a branch deeper than the reader goes", &nested(80) as &dyn Fn(&mut Document, Vec<Object>) -> Object),
+        ("a key that is no string", &odd_key),
+    ] {
+        let (mut doc, p, tree) = fixture(hard);
+        let report = optimize(&mut doc, &Settings::default()).unwrap();
+        assert_eq!((report.invalid_links, report.unreferenced_dests), (0, 0), "{what}");
+        assert_eq!(slot(&doc), Some(tree), "{what}: the tree is the one it was");
+        assert_eq!(links(&doc, p), 2, "{what}: both links stay");
+    }
+    // Nested within the reader's depth: `unused` goes, `far` and both links stay.
+    let (mut doc, p, tree) = fixture(&nested(20));
+    let report = optimize(&mut doc, &Settings::default()).unwrap();
+    assert_eq!((report.invalid_links, report.unreferenced_dests), (0, 1));
+    assert_ne!(slot(&doc), Some(tree));
+    assert_eq!(links(&doc, p), 2);
+}

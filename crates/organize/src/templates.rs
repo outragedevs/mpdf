@@ -105,14 +105,23 @@ pub fn spawn_template(doc: &mut Document, name: &str, at: usize, rename: bool) -
 pub fn set_template_hidden(doc: &mut Document, name: &str, hidden: bool) -> Result<(), OrganizeError> {
     let (from, to): (&[u8], &[u8]) = if hidden { (b"Pages", b"Templates") } else { (b"Templates", b"Pages") };
     // Rewritten from every entry, not the listing's first [`MAX_NAMES`], so no name is lost.
-    let mut source = all_entries(doc, from);
+    let (mut source, source_whole) = all_entries(doc, from);
+    let (mut target, target_whole) = all_entries(doc, to);
     let Some(k) = source.iter().position(|(key, _)| text(key) == name) else {
-        return if all_entries(doc, to).iter().any(|(key, _)| text(key) == name) {
+        return if target.iter().any(|(key, _)| text(key) == name) {
             Ok(())
         } else {
             Err(OrganizeError::Invalid(format!("the document has no template named {name}")))
         };
     };
+    // Both trees are written again from what was read of them. A tree with a part that can't
+    // be read (a branch too deep, a key that is no string) would come back without it, the
+    // names in it gone with no word of it: nothing is changed then. Before anything else is.
+    if !(source_whole && target_whole) {
+        return Err(OrganizeError::Invalid(format!(
+            "the document's list of templates has a part that can't be read, so template {name} can't be shown or hidden without losing other names"
+        )));
+    }
     let (key, value) = source.remove(k);
     let page = value.as_ref().ok_or_else(|| OrganizeError::Invalid(format!("template {name} is not a page")))?;
     let mut order = walk(doc)?;
@@ -154,7 +163,6 @@ pub fn set_template_hidden(doc: &mut Document, name: &str, hidden: bool) -> Resu
         // the label of the page before it. (A shown page goes last, where no range moves.)
         crate::labels::drop_deleted_pages(doc, &[at])?;
     }
-    let mut target = all_entries(doc, to);
     target.push((key, value));
     write_tree(doc, from, source)?;
     write_tree(doc, to, target)
@@ -233,18 +241,20 @@ fn top_field(doc: &Document, widget: ObjRef) -> Option<ObjRef> {
 
 /// The (key, value) pairs of the name dictionary's tree `key`, at most [`MAX_NAMES`] (for listing).
 fn entries(doc: &Document, key: &[u8]) -> Vec<(Vec<u8>, Object)> {
-    let mut out = all_entries(doc, key);
+    let (mut out, _) = all_entries(doc, key);
     out.truncate(MAX_NAMES);
     out
 }
 
-/// Every (key, value) pair of the name dictionary's tree `key`, for rewriting it. The walk is
-/// bounded by the tree reader's depth limit and seen-set; the entries are already in memory.
-fn all_entries(doc: &Document, key: &[u8]) -> Vec<(Vec<u8>, Object)> {
-    let Some(tree) = names(doc).and_then(|n| n.get(key).cloned()) else { return Vec::new() };
+/// Every (key, value) pair of the name dictionary's tree `key`, for rewriting it, and whether
+/// those are all it holds ([`crate::import::name_tree_read`]): a tree is rewritten only when
+/// they are. The walk is bounded by the tree reader's depth limit and seen-set; the entries are
+/// already in memory.
+fn all_entries(doc: &Document, key: &[u8]) -> (Vec<(Vec<u8>, Object)>, bool) {
+    let Some(tree) = names(doc).and_then(|n| n.get(key).cloned()) else { return (Vec::new(), true) };
     let mut out = Vec::new();
-    crate::import::name_tree_entries(doc, &tree, 0, &mut HashSet::new(), &mut out);
-    out
+    let whole = crate::import::name_tree_read(doc, &tree, 0, &mut HashSet::new(), &mut out);
+    (out, whole)
 }
 
 /// The catalog's name dictionary.

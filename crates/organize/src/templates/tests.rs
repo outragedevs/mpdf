@@ -275,7 +275,7 @@ fn showing_and_hiding_keep_every_name_of_a_long_tree() {
     bodies.extend(form_bodies().iter().skip(1).map(|b| b.to_string()));
     bodies.push(pages_tree);
     let mut doc = build(&bodies.iter().map(String::as_str).collect::<Vec<_>>());
-    let count = |doc: &Document, tree: &[u8]| all_entries(doc, tree).len();
+    let count = |doc: &Document, tree: &[u8]| all_entries(doc, tree).0.len();
     assert_eq!(count(&doc, b"Pages"), MAX_NAMES + 10);
     set_template_hidden(&mut doc, "More", false).unwrap();
     assert_eq!((count(&doc, b"Pages"), count(&doc, b"Templates")), (MAX_NAMES + 11, 0));
@@ -331,4 +331,62 @@ fn a_widget_that_joins_its_original_leaves_the_copied_group() {
     spawn_template(&mut doc, "More", 1, false).unwrap();
     every_kid_names_its_parent(&doc);
     every_kid_names_its_parent(&reopen(&doc));
+}
+
+/// Showing or hiding a template writes both name trees again from what was read of them, and
+/// what the reader can't take in it leaves out: a branch deeper than it goes, a key that is no
+/// string, a list that is no array. Those names were gone from the file after the edit, with no
+/// word of it. A tree that can't be read whole is now not rewritten: the edit is refused and
+/// the document is as it was. A tree nested within the reader's depth is rewritten as before.
+#[test]
+fn a_tree_that_cant_be_read_whole_is_not_rewritten() {
+    // The `/Pages` tree, from object 10 on: a leaf the reader takes in, and beside it `hard`.
+    let with_pages_tree = |hard: &[String]| {
+        let mut bodies =
+            vec!["<< /Type /Catalog /Pages 2 0 R /Names << /Templates 6 0 R /Pages 10 0 R >> /AcroForm << /Fields [7 0 R] >> >>".to_string()];
+        bodies.extend(form_bodies().iter().skip(1).map(|b| b.to_string()));
+        bodies.push("<< /Kids [11 0 R 12 0 R] >>".into());
+        bodies.push("<< /Names [(Cover) 3 0 R] >>".into());
+        bodies.extend(hard.iter().cloned());
+        build(&bodies.iter().map(String::as_str).collect::<Vec<_>>())
+    };
+    // A chain of `levels` nodes from object 12 on, the name `Deep` in the last.
+    let chain = |levels: usize| {
+        let mut nodes: Vec<String> = (0..levels - 1).map(|i| format!("<< /Kids [{} 0 R] >>", 13 + i)).collect();
+        nodes.push("<< /Names [(Deep) 3 0 R] >>".into());
+        nodes
+    };
+    let slots = |doc: &Document| {
+        let names = names(doc).unwrap();
+        (names.get(b"Templates").cloned(), names.get(b"Pages").cloned())
+    };
+    for (what, hard) in [
+        ("a branch deeper than the reader goes", chain(40)),
+        ("a key that is no string", vec!["<< /Names [(Back) 3 0 R /Odd 3 0 R] >>".into()]),
+        ("a key without a value", vec!["<< /Names [(Back) 3 0 R (Last)] >>".into()]),
+        ("names that are no array", vec!["<< /Names << /Back 3 0 R >> >>".into()]),
+        ("kids that are no array", vec!["<< /Kids 3 0 R >>".into()]),
+        ("a node that is no dictionary", vec!["[(Back) 3 0 R]".into()]),
+    ] {
+        let mut doc = with_pages_tree(&hard);
+        let before = (slots(&doc), page_count(&doc).unwrap(), doc.get(ObjRef::new(5, 0)).as_ref().clone());
+        let refused = set_template_hidden(&mut doc, "More", false).unwrap_err();
+        assert!(matches!(&refused, OrganizeError::Invalid(why) if why.contains("can't be read")), "{what}: {refused:?}");
+        assert_eq!((slots(&doc), page_count(&doc).unwrap(), doc.get(ObjRef::new(5, 0)).as_ref().clone()), before, "{what}: nothing changed");
+        // The tree read is the one being left, too: hiding a named page out of it.
+        let hiding = set_template_hidden(&mut doc, "Cover", true).unwrap_err();
+        assert!(matches!(&hiding, OrganizeError::Invalid(why) if why.contains("can't be read")), "{what}: {hiding:?}");
+        assert_eq!(slots(&doc), before.0, "{what}");
+    }
+    // Within the reader's depth every name is read, and all of them are there afterwards.
+    let mut doc = with_pages_tree(&chain(20));
+    set_template_hidden(&mut doc, "More", false).unwrap();
+    let doc = reopen(&doc);
+    let mut named: Vec<String> = all_entries(&doc, b"Pages").0.iter().map(|(k, _)| text(k)).collect();
+    named.sort();
+    assert_eq!(named, ["Cover", "Deep", "More"]);
+    // A kid that isn't in the file holds no names: nothing is lost by leaving it out.
+    let mut doc = with_pages_tree(&[]);
+    set_template_hidden(&mut doc, "More", false).unwrap();
+    assert_eq!(all_entries(&doc, b"Pages").0.len(), 2);
 }

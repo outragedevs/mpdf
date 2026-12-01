@@ -439,27 +439,49 @@ fn name_tree_lookup(src: &Document, node: &Object, key: &[u8], depth: u8, seen: 
     kids.iter().find_map(|k| name_tree_lookup(src, k, key, depth + 1, seen))
 }
 
-/// All (key, value) pairs of a name tree, in order, each node read once.
+/// All (key, value) pairs of a name tree, in order, each node read once. What can't be read is
+/// left out: use [`name_tree_read`] where the pairs are written back.
 pub(crate) fn name_tree_entries(src: &Document, node: &Object, depth: u8, seen: &mut HashSet<ObjRef>, out: &mut Vec<(Vec<u8>, Object)>) {
-    if depth > 32 || node.as_ref().is_some_and(|r| !seen.insert(r)) {
-        return;
+    let _ = name_tree_read(src, node, depth, seen, out);
+}
+
+/// [`name_tree_entries`], saying whether `out` got all the tree holds. It did not if a branch
+/// lies deeper than the walk goes, a node is no dictionary, its `/Names` or `/Kids` is no
+/// array, or a key is no string (or has no value): a tree written again from `out` would then
+/// be without those, so whoever rewrites one must refuse to when this is false. A node listed
+/// twice is read once, and a kid that isn't in the file holds nothing; neither is a loss.
+#[must_use]
+pub(crate) fn name_tree_read(src: &Document, node: &Object, depth: u8, seen: &mut HashSet<ObjRef>, out: &mut Vec<(Vec<u8>, Object)>) -> bool {
+    if depth > 32 {
+        return false;
+    }
+    if node.as_ref().is_some_and(|r| !seen.insert(r)) {
+        return true;
     }
     #[cfg(test)]
     crate::work(1);
     let node = src.resolve(node);
-    let Some(d) = node.as_dict() else { return };
-    if let Some(names) = d.get(b"Names").map(|n| src.resolve(n)).and_then(|n| n.as_array().cloned()) {
-        for pair in names.chunks(2) {
-            if let [k, v] = pair
-                && let Some(k) = src.resolve(k).as_string()
-            {
-                out.push((k.bytes.clone(), v.clone()));
-            }
+    let Some(d) = node.as_dict() else { return matches!(node.as_ref(), Object::Null) };
+    let mut whole = true;
+    let array = |key: &[u8], whole: &mut bool| {
+        let value = d.get(key).map(|v| src.resolve(v))?;
+        let array = value.as_array().cloned();
+        *whole &= array.is_some() || matches!(value.as_ref(), Object::Null);
+        array
+    };
+    for pair in array(b"Names", &mut whole).unwrap_or_default().chunks(2) {
+        if let [k, v] = pair
+            && let Some(k) = src.resolve(k).as_string()
+        {
+            out.push((k.bytes.clone(), v.clone()));
+        } else {
+            whole = false;
         }
     }
-    for k in d.get(b"Kids").map(|k| src.resolve(k)).and_then(|k| k.as_array().cloned()).unwrap_or_default() {
-        name_tree_entries(src, &k, depth + 1, seen, out);
+    for k in array(b"Kids", &mut whole).unwrap_or_default() {
+        whole &= name_tree_read(src, &k, depth + 1, seen, out);
     }
+    whole
 }
 
 /// Register copied optional content groups in the destination's `/OCProperties`, keeping each
