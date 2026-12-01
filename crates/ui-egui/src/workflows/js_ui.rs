@@ -327,7 +327,7 @@ impl PdfCraftApp {
                     alerts: o.alerts,
                     console: o.console,
                     requests: o.requests,
-                    errors: o.error.into_iter().collect(),
+                    errors: o.error.into_iter().chain(o.doc_errors).collect(),
                     doc_errors: Vec::new(),
                 };
                 self.handle_js_from(pane, id, out);
@@ -386,7 +386,7 @@ impl PdfCraftApp {
                     alerts: o.alerts,
                     console: o.console,
                     requests: o.requests,
-                    errors: o.error.into_iter().collect(),
+                    errors: o.error.into_iter().chain(o.doc_errors).collect(),
                     doc_errors: Vec::new(),
                 };
                 self.handle_js_from(pane, id, out);
@@ -428,7 +428,7 @@ impl PdfCraftApp {
             Ok(o) => {
                 self.script_ran(id, pane, true);
                 let (error, result) = (o.error.clone(), o.result.clone());
-                let out = JsOutput { alerts: o.alerts, console: o.console, requests: o.requests, errors: Vec::new(), doc_errors: Vec::new() };
+                let out = JsOutput { alerts: o.alerts, console: o.console, requests: o.requests, errors: o.doc_errors, doc_errors: Vec::new() };
                 self.handle_js_from(pane, id, out);
                 match error {
                     Some(e) => self.js_console.say(format!("Error: {e}")),

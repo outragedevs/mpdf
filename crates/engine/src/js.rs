@@ -233,7 +233,7 @@ impl JsOutput {
                     notes.push(format!("A field script asked to open the attached file {name}; only a button may open an attached file"))
                 }
                 Request::SpawnTemplate { .. } | Request::SetTemplateHidden { .. } => {
-                    self.console.push("A field script asked to add or show a page from a template; only a button may change the pages".into())
+                    notes.push("A field script asked to add or show a page from a template; only a button may change the pages".into())
                 }
                 Request::OpenDoc(path) => notes.push(format!(
                     "A field script asked to open the document {path}; only a button, a link or the console may open another document"
@@ -517,6 +517,10 @@ pub struct JsRunner {
     pub output: JsOutput,
     pub(crate) refused: Option<String>,
     pub(crate) callbacks_touched_realm: bool,
+    /// The layers this edit's callbacks turned (`ocg.state`), by their places in
+    /// [`pdfcraft_js::DocInfo::layers`], each as the last one left it. They are turned in the
+    /// viewer when the edit is made ([`Session::apply`]), and not at all when it is refused.
+    turned: std::collections::BTreeMap<usize, bool>,
     #[cfg(not(target_arch = "wasm32"))]
     callback_started: Option<std::time::Instant>,
     /// Source/order cache for this edit only; each callback still snapshots current field values.
@@ -657,6 +661,7 @@ impl JsRunner {
             output: JsOutput::default(),
             refused: None,
             callbacks_touched_realm: false,
+            turned: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             callback_started: None,
             runtime: Default::default(),
@@ -664,6 +669,21 @@ impl JsRunner {
             snapshot_fields: Default::default(),
             last_snapshot: None,
         }
+    }
+
+    /// A script turned these layers: the edit's later scripts read them so.
+    pub(crate) fn turn_layers(&mut self, layers: &[(usize, bool)]) {
+        for &(place, on) in layers {
+            if let Some(layer) = self.doc.layers.get_mut(place) {
+                layer.on = on;
+                self.turned.insert(place, on);
+            }
+        }
+    }
+
+    /// The layers the edit's scripts turned.
+    pub(crate) fn layers_turned(&self) -> Vec<(usize, bool)> {
+        self.turned.iter().map(|(place, on)| (*place, *on)).collect()
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -772,7 +792,9 @@ impl Scripts for JsRunner {
             // As in Acrobat, a failing script leaves the value alone (the error goes to the console).
             return unchanged();
         }
-        // The edit's later scripts read the field highlight this one set, and the page it went to.
+        // The edit's later scripts read the field highlight this one set, the layers it turned,
+        // and the page it went to.
+        self.turn_layers(&o.layers);
         if let Some(on) = last_highlight(&o.requests) {
             self.doc.runtime_highlight = on;
         }
@@ -1257,6 +1279,7 @@ impl Session {
         if o.execution_refused {
             o.changed.clear();
             o.requests.clear();
+            o.layers.clear();
             return Ok(o);
         }
         if o.calculation_limit_exceeded {
@@ -1360,11 +1383,11 @@ impl Session {
         }
         edits.extend(pages);
         if !edits.is_empty() {
-            self.apply(id, Edit::Batch { label: "Run JavaScript".into(), edits })?;
-        }
-        // The layers it turned.
-        if let Some(doc) = self.docs.iter_mut().find(|d| d.id == id) {
-            crate::script_view::set_layers(doc, &o.layers);
+            // The layers it turned, which the calculations its changes set off read (and may turn).
+            self.apply_turning(id, Edit::Batch { label: "Run JavaScript".into(), edits }, &o.layers)?;
+        } else if let Some(doc) = self.docs.iter_mut().find(|d| d.id == id) {
+            let places = crate::script_view::layer_places(doc);
+            crate::script_view::set_layers(doc, &places, &o.layers);
         }
         Ok(o)
     }

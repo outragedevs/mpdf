@@ -111,7 +111,10 @@ impl Automation {
         let reqs: Vec<Value> = o.requests.iter().chain(&edit.requests).map(request_json).collect();
         let alerts: Vec<Value> = o.alerts.iter().chain(&edit.alerts).map(alert_json).collect();
         let console: Vec<&String> = o.console.iter().chain(&edit.console).collect();
-        Ok(with_warnings(json!({ "alerts": alerts, "console": console, "requests": reqs, "error": o.error, "result": o.result }), edit.errors))
+        Ok(with_warnings(
+            json!({ "alerts": alerts, "console": console, "requests": reqs, "error": o.error, "document_errors": o.doc_errors, "result": o.result }),
+            edit.errors,
+        ))
     }
 
     pub(crate) fn js_document_scripts(&self, a: &Args) -> Result<Value> {
@@ -129,7 +132,8 @@ impl Automation {
     }
 
     /// `form_set_script`: set field `field`'s JavaScript for `event` to `script`, or remove it when
-    /// `script` is left out, as one undoable edit; returns the console output and errors.
+    /// `script` is left out, as one undoable edit; returns what the recalculation's scripts showed,
+    /// said and asked for, and their errors.
     pub(crate) fn form_set_script(&mut self, a: &Args) -> Result<Value> {
         let edit = pdfcraft_engine::Edit::SetFieldScript {
             name: a.str("field")?.into(),
@@ -138,7 +142,10 @@ impl Automation {
         };
         let id = self.doc(a)?.id;
         let ((), out) = self.session.with_own_js_output(id, |s| s.apply(id, edit)).map_err(failed)?;
-        Ok(json!({ "field": a.str("field")?, "event": a.str("event")?, "console": out.console, "errors": out.errors }))
+        let mut result = js_output_json(&out);
+        result["field"] = json!(a.str("field")?);
+        result["event"] = json!(a.str("event")?);
+        Ok(result)
     }
 
     /// `form_focus`: field `field` (its 1-based `widget`) gains (`enter`) or loses (`exit`)

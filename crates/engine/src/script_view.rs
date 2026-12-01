@@ -11,15 +11,22 @@ fn js_layers(info: &pdfcraft_render::DocInfo) -> Vec<pdfcraft_js::Layer> {
     info.layers.iter().map(|l| pdfcraft_js::Layer { name: l.name.clone(), on: l.visible, initial: l.initial }).collect()
 }
 
+/// Which layer is at each place scripts are told of ([`js_layers`]).
+pub(crate) fn layer_places(doc: &Document) -> Vec<(u32, u16)> {
+    doc.info.layers.iter().map(|l| l.id).collect()
+}
+
 /// Turn layers on or off as a script set them (`ocg.state`), as the Layers panel does: how the
-/// document is shown, not the document.
-pub(crate) fn set_layers(doc: &mut Document, layers: &[(usize, bool)]) {
+/// document is shown, not the document. A script names a layer by its place when it was started
+/// (`places`); the edit it set off may have brought layers in since.
+pub(crate) fn set_layers(doc: &mut Document, places: &[(u32, u16)], layers: &[(usize, bool)]) {
     let mut changed = false;
-    for &(i, on) in layers {
-        if let Some(l) = doc.info.layers.get_mut(i)
-            && l.visible != on
+    for (place, on) in layers {
+        if let Some(id) = places.get(*place)
+            && let Some(l) = doc.info.layers.iter_mut().find(|l| l.id == *id)
+            && l.visible != *on
         {
-            l.visible = on;
+            l.visible = *on;
             changed = true;
         }
     }

@@ -125,19 +125,31 @@ fn sync_script_history(doc: &Document, previous: &pdfcraft_cos::Document, restor
 impl Session {
     /// Apply an edit. On success the previous state is undoable and the view data is refreshed.
     pub fn apply(&mut self, id: DocId, edit: Edit) -> Result<(), EditError> {
-        self.apply_reporting(id, edit).map(|_| ())
+        self.apply_reporting(id, edit, &[]).map(|_| ())
+    }
+
+    /// [`Session::apply`] for what a script did that also turned `layers`: they are turned with
+    /// the edit, and the scripts it sets off read them so.
+    pub(crate) fn apply_turning(&mut self, id: DocId, edit: Edit, layers: &[(usize, bool)]) -> Result<(), EditError> {
+        self.apply_reporting(id, edit, layers).map(|_| ())
     }
 
     /// Edit a PDF ▸ Edit text: make the grouped text on `page` (0-based) editable, as one undoable
     /// [`Edit::PrepareText`], and say what it prepared, which fonts' maps it repaired and which
     /// groups it left as they were (and why). The counts are this edit's own, not a preview's.
     pub fn prepare_text(&mut self, id: DocId, page: usize) -> Result<pdfcraft_edit::text::forms::Preparation, EditError> {
-        self.apply_reporting(id, Edit::PrepareText { page })?
+        self.apply_reporting(id, Edit::PrepareText { page }, &[])?
             .ok_or_else(|| EditError::Invalid("preparing grouped text gave no result; the document was not changed".into()))
     }
 
-    /// [`Session::apply`], giving back what an [`Edit::PrepareText`] did (`None` for other edits).
-    fn apply_reporting(&mut self, id: DocId, edit: Edit) -> Result<Option<pdfcraft_edit::text::forms::Preparation>, EditError> {
+    /// [`Session::apply_turning`], giving back what an [`Edit::PrepareText`] did (`None` for other
+    /// edits).
+    fn apply_reporting(
+        &mut self,
+        id: DocId,
+        edit: Edit,
+        layers: &[(usize, bool)],
+    ) -> Result<Option<pdfcraft_edit::text::forms::Preparation>, EditError> {
         let now = self.now();
         let today = self.today();
         let js_off = self.js_off;
@@ -165,6 +177,7 @@ impl Session {
         let reason = doc.read_only_reason.clone().unwrap_or_default();
         let signed = doc.is_signed();
         let view = crate::script_view::ScriptView::of(doc);
+        let places = crate::script_view::layer_places(doc);
         let editor = doc.editor.as_mut().ok_or(EditError::ReadOnly(reason))?;
         if let Some(p) = editor.cos.permissions() {
             check_permission(&edit, &p)?;
@@ -181,6 +194,7 @@ impl Session {
             let mut runner = js::JsRunner::new(&next, &name, highlight);
             runner.runtime = doc.js_runtime.clone();
             view.tell(&doc.info, &mut runner.doc);
+            runner.turn_layers(layers);
             cx.js = Some(runner);
         }
         cx.renamed_fields.clear();
@@ -380,6 +394,10 @@ impl Session {
         note_warnings(&mut doc.xfa_warnings, &xfa_notes);
         let notes = doc.xfa_warnings.clone();
         note_warnings(&mut doc.info.warnings, &notes);
+        // The field highlight the edit's scripts set is what the next script reads.
+        let shown = cx.highlight();
+        let turned = cx.js.as_ref().map_or_else(|| layers.to_vec(), js::JsRunner::layers_turned);
+        crate::script_view::set_layers(doc, &places, &turned);
         if let Some(js) = cx.js {
             // The page a field script went to is the one the next script reads, when no viewer
             // goes there and tells.
@@ -389,6 +407,9 @@ impl Session {
             doc.js_output.append(js.output);
         }
         take_xfa_output(doc, cx.xfa_out, cx.xfa_ran_away);
+        if shown != highlight {
+            self.field_highlight = shown;
+        }
         Ok(cx.prepared)
     }
 

@@ -63,3 +63,29 @@ fn link_run_javascript_answers_menus_and_reports_requests() {
     assert!(a.call("link_run_javascript", &json!({ "doc": doc, "page": 0, "index": 2 })).is_err());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// What is said about the document-level scripts that failed first is reported for a link as for
+/// js_run, and what a recalculation showed and asked for with form_set_script.
+#[test]
+fn nothing_the_scripts_of_a_run_said_is_left_out() {
+    let pdf = pdf_of(&[
+        "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R] /DA (/Helv 0 Tf 0 g) /DR << /Font << /Helv 5 0 R >> >> >> /Names << /JavaScript << /Names [(bad) << /S /JavaScript /JS (nothere\\(\\);) >>] >> >> >>".into(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 200 300] >>".into(),
+        "<< /Type /Page /Parent 2 0 R /Annots [4 0 R 6 0 R] >>".into(),
+        "<< /Type /Annot /Subtype /Widget /FT /Tx /T (log) /V () /Rect [20 250 180 270] /P 3 0 R /F 4 >>".into(),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".into(),
+        "<< /Type /Annot /Subtype /Link /Rect [20 20 180 60] /Border [0 0 0] /A << /S /JavaScript /JS (1;) >> >>".into(),
+    ]);
+    let dir = std::env::temp_dir().join(format!("pdfcraft-link-js-said-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("link.pdf"), pdf).unwrap();
+    let mut a = Automation::new().with_root(&dir).unwrap();
+    let doc = tool(&mut a, "doc_open", json!({ "path": "link.pdf" }))["doc"].as_u64().unwrap();
+    let out = tool(&mut a, "link_run_javascript", json!({ "doc": doc, "page": 1, "index": 2 }));
+    assert!(out["document_errors"][0].as_str().is_some_and(|e| e.contains("nothere")), "{out}");
+    let script = "app.alert('hello'); this.zoom = 125; event.value = '1';";
+    let out = tool(&mut a, "form_set_script", json!({ "doc": doc, "field": "log", "event": "calculate", "script": script }));
+    assert_eq!((&out["field"], &out["event"], &out["alerts"][0]["message"]), (&json!("log"), &json!("calculate"), &json!("hello")), "{out}");
+    assert!(out["requests"].to_string().contains("125"), "{out}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

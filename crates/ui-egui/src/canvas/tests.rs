@@ -3581,6 +3581,27 @@ fn a_script_turning_a_layer_re_renders_both_panes() {
     app.js_console.input = "1 + 1".into();
     app.run_console();
     assert_eq!(tags(&app), [1000, STALE_TAG], "only the script's own pane is refreshed");
+
+    // A field's script that runs with an edit.
+    let field = pdfcraft_engine::NewField::Text { multiline: false };
+    let add = pdfcraft_engine::Edit::AddField { page: 0, rect: [10.0, 10.0, 60.0, 30.0], kind: field, name: Some("calc".into()) };
+    app.session.apply(id, add).unwrap();
+    app.settle_panes();
+    drawn(&mut app);
+    let script = Some("this.getOCGs()[0].state = false; event.value = 1;".to_string());
+    assert!(app.apply_edit(pdfcraft_engine::Edit::SetFieldScript { name: "calc".into(), event: "calculate".into(), script }));
+    assert!(!visible(&app));
+    assert_eq!(tags(&app), [STALE_TAG, STALE_TAG], "both panes draw the page again");
+}
+
+/// The console says which document-level scripts failed before the one it ran.
+#[test]
+fn the_console_says_which_document_scripts_failed() {
+    let (mut app, id, _) = split_layers();
+    app.session.apply(id, pdfcraft_engine::Edit::SetDocumentScript { name: "bad".into(), script: Some("nothere();".into()) }).unwrap();
+    app.js_console.input = "1 + 1".into();
+    app.run_console();
+    assert!(app.js_console.log.iter().any(|line| line.contains("nothere")), "{:?}", app.js_console.log);
 }
 
 /// #5708 review: a page that fits is centred with nothing to scroll, so only pixel snapping may

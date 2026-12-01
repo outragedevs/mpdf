@@ -293,6 +293,8 @@ impl PdfCraftApp {
                     });
                 }
                 let out = self.session.take_js_output(id);
+                // A field's scripts may have turned layers.
+                self.show_layers(id);
                 self.handle_js_from(pane, id, out);
                 true
             }
