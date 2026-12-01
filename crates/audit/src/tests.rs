@@ -1318,3 +1318,27 @@ fn a_turned_re_rectangle_is_not_a_cover() {
     assert_eq!(found("q 0 1 -1 0 0 0 cm 688 -320 32 220 re f Q\n"), 1);
     assert_eq!(found("q -1 0 0 1 0 0 cm -320 688 220 32 re f Q\n"), 1);
 }
+
+/// A clipping text rendering mode (`Tr` 4 to 7) changes the clip at `ET`, and only when glyphs
+/// were shown in that mode (ISO 32000-2 §9.3.6). Setting the mode, or a text object that shows
+/// nothing, clips nothing: it used to switch the audit off for every cover painted after it.
+#[test]
+fn a_clipping_text_mode_without_glyphs_clips_nothing() {
+    let none = ["<< >>", "<< >>"];
+    let whole = [[70.0, 695.0, 400.0, 715.0]];
+    for cover in [BOX, MARKER] {
+        for no_clip in [
+            "7 Tr",
+            "BT 7 Tr ET",
+            "BT /F1 14 Tf 7 Tr ET",
+            "BT /F1 14 Tf 7 Tr () Tj [() 20 ()] TJ ET",
+            "BT 4 Tr 0 Tr ET",
+            // Shown in a mode that does not clip, before the clipping one is set.
+            "BT /F1 14 Tf 0 Tr (X) Tj 7 Tr ET",
+            "BT /F1 14 Tf 7 Tr 0 Tr (X) Tj ET",
+            "q BT /F1 14 Tf 7 Tr (X) Tj ET Q",
+        ] {
+            assert_eq!(covers_found(&format!("{no_clip} {cover}"), none), whole, "{no_clip}");
+        }
+    }
+}

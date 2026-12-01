@@ -72,6 +72,8 @@ struct Gs {
     /// lets what lies under it through.
     blended: bool,
     masked: bool,
+    /// The text rendering mode adds the glyphs to the clipping path (`Tr` 4 to 7).
+    text_clips: bool,
     clip: Clip,
 }
 
@@ -201,6 +203,7 @@ impl Default for Gs {
             stroke_pattern: false,
             blended: false,
             masked: false,
+            text_clips: false,
             clip: Clip::Open,
         }
     }
@@ -242,6 +245,8 @@ impl<'a> Walker<'a> {
         // A clipping path asked for by `W`/`W*`: it takes effect once the path is painted or
         // ended (ISO 32000-2 §8.5.4). `None` inside: a shape that is no rectangle.
         let mut clip_next: Option<Option<[f64; 4]>> = None;
+        // Glyphs were shown in a clipping mode in the text object being walked.
+        let mut glyphs_clip = false;
         for (i, op) in ops.enumerate() {
             self.bump()?;
             let op = &op;
@@ -313,9 +318,18 @@ impl<'a> Walker<'a> {
                 // Only `[] phase d` is a solid line. A pattern is not followed along the stroke:
                 // whatever it is, the stroke has gaps, or may have.
                 b"d" => gs.dashed = !op.operands.first().and_then(Object::as_array).is_some_and(|dashes| dashes.is_empty()),
-                // Text drawn as a clip (modes 4 to 7) narrows the clip to its glyphs.
+                // Text drawn as a clip (modes 4 to 7) narrows the clip to its glyphs, at the end
+                // of the text object and only when glyphs were shown in such a mode (ISO 32000-2
+                // §9.3.6): the mode alone, or a text object that shows nothing, clips nothing.
                 b"Tr" => {
-                    if op.num(0).is_some_and(|mode| mode >= 4.0) {
+                    if let Some(mode) = op.num(0) {
+                        gs.text_clips = (4.0..=7.0).contains(&mode);
+                    }
+                }
+                b"BT" => glyphs_clip = false,
+                b"Tj" | b"TJ" | b"'" | b"\"" => glyphs_clip |= gs.text_clips && shows_glyphs(op),
+                b"ET" => {
+                    if std::mem::take(&mut glyphs_clip) {
                         gs.clip = Clip::Other;
                     }
                 }
@@ -471,6 +485,12 @@ impl<'a> Walker<'a> {
         let mut sub_stack = Vec::new();
         self.walk_ops(ops(&data), &mut sub_gs, &mut sub_stack, sub_resources, depth + 1, Some(pos))
     }
+}
+
+/// Whether a text-showing operator has a string with a character code in it to show.
+fn shows_glyphs(op: &Op) -> bool {
+    let shown = |o: &Object| o.as_string().is_some_and(|s| !s.bytes.is_empty());
+    op.operands.iter().any(|o| shown(o) || o.as_array().is_some_and(|a| a.iter().any(shown)))
 }
 
 /// The `x y` operands of `m`/`l`, mapped to user space.
