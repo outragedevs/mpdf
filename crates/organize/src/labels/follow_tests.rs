@@ -188,52 +188,379 @@ fn deleted_pages_take_no_range_with_them() {
     let mut doc = six();
     delete_pages(&mut doc, &[0]).unwrap();
     assert_rewritten_whole(&doc);
-    // The last page: no range starts after it.
+    // A page of the last range but not its first: no range moves, and the tree is left alone.
     let mut doc = six();
-    delete_pages(&mut doc, &[5]).unwrap();
-    assert_eq!(labelled(&doc), "a=1 b=i c=ii d=A-1 e=A-2");
+    delete_pages(&mut doc, &[4]).unwrap();
+    assert_eq!(labelled(&doc), "a=1 b=i c=ii d=A-1 f=C");
+    assert_rewritten_whole(&doc);
+    let mut doc = six();
+    insert_blank_page(&mut doc, 6, 200.0, 300.0).unwrap();
+    delete_pages(&mut doc, &[6]).unwrap();
+    assert_eq!(labelled(&doc), "a=1 b=i c=ii d=A-1 e=A-2 f=C");
     assert_untouched(&doc);
 }
 
-/// Moved pages leave their ranges and join the one they land in; the other pages stay in
-/// theirs. The ranges used to stay at their indices, so a page moved across a range's start
-/// pushed a page of one range into the other.
+/// The keys of the tree's `/Nums`, as written.
+fn keys(doc: &Document) -> Vec<i64> {
+    let nums = tree(doc).get(b"Nums").and_then(Object::as_array).cloned().unwrap_or_default();
+    nums.iter().step_by(2).filter_map(Object::as_int).collect()
+}
+
+/// A tree an edit wrote is one a number tree may be: keys ascending, each once, the first of
+/// them page 0, none at or past the page count. (A pair with a negative key, which labels
+/// nothing and which the file had, is kept before them.)
+fn assert_valid(doc: &Document, what: &str) {
+    let keys = keys(doc);
+    assert!(keys.windows(2).all(|pair| pair[0] <= pair[1]), "{what}: keys ascend: {keys:?}");
+    let keys: Vec<i64> = keys.into_iter().filter(|key| *key >= 0).collect();
+    let count = i64::try_from(pages(doc).unwrap().len()).unwrap();
+    assert!(keys.windows(2).all(|pair| pair[0] < pair[1]), "{what}: keys ascend: {keys:?}");
+    assert!(keys.first().is_none_or(|first| *first == 0), "{what}: the first range is page 0's: {keys:?}");
+    assert!(keys.iter().all(|key| *key < count), "{what}: no range past the {count} pages: {keys:?}");
+}
+
+/// Moved pages keep the labels they show, and so does every other page. They used to leave
+/// their ranges and take the numbers of the range they landed in.
 #[test]
-fn moved_pages_join_the_range_they_land_in() {
+fn moved_pages_keep_their_labels() {
     for (moved, to, expected) in [
-        // Within a range, nothing but the order changes.
-        (&[1][..], 2, "a=1 c=i b=ii d=A-1 e=A-2 f=C"),
-        // Out of one range into another: each keeps its other pages.
-        (&[4], 2, "a=1 b=i e=ii c=iii d=A-1 f=C"),
-        (&[1], 4, "a=1 c=i d=A-1 e=A-2 b=A-3 f=C"),
-        // To the front, before the unlabelled first page.
-        (&[4], 0, "e=1 a=2 b=i c=ii d=A-1 f=C"),
-        // A range's first page: the range starts on the next page left.
-        (&[3], 0, "d=1 a=2 b=i c=ii e=A-1 f=C"),
-        // All of a range's pages: the range is left without pages, and they are labelled by
-        // the range they land in.
-        (&[1, 2], 4, "a=1 d=A-1 e=A-2 f=C b=D c=E"),
+        (&[1][..], 2, "a=1 c=ii b=i d=A-1 e=A-2 f=C"),
+        (&[4], 2, "a=1 b=i e=A-2 c=ii d=A-1 f=C"),
+        (&[1], 4, "a=1 c=ii d=A-1 e=A-2 b=i f=C"),
+        // To the front, before the first page, which has no range and shows its number.
+        (&[4], 0, "e=A-2 a=1 b=i c=ii d=A-1 f=C"),
+        (&[3], 0, "d=A-1 a=1 b=i c=ii e=A-2 f=C"),
+        // All of a range's pages, and the last page, whose range starts on it.
+        (&[1, 2], 4, "a=1 d=A-1 e=A-2 f=C b=i c=ii"),
+        (&[5], 0, "f=C a=1 b=i c=ii d=A-1 e=A-2"),
+        (&[5, 0], 2, "b=i c=ii a=1 f=C d=A-1 e=A-2"),
     ] {
         let mut doc = six();
         move_pages(&mut doc, moved, to).unwrap();
         assert_eq!(labelled(&doc), expected, "moved {moved:?} to {to}");
+        assert_valid(&doc, &format!("moved {moved:?} to {to}"));
+        assert_rewritten_whole(&doc);
     }
-    let mut doc = six();
-    move_pages(&mut doc, &[4], 2).unwrap();
-    assert_rewritten_whole(&doc);
-    // A move that crosses no range's start leaves the tree alone.
-    let mut doc = six();
-    move_pages(&mut doc, &[1], 2).unwrap();
-    assert_untouched(&doc);
 }
 
-/// A reversal keeps the labels with the places (see [`crate::reverse_pages`]).
+/// A move that leaves the pages in the order they have changes no label and does not write the
+/// tree. Moving the first page of a range to where it was used to push the range on by a page
+/// (`b=2 c=i`).
 #[test]
-fn reversed_pages_trade_places_and_the_labels_stay() {
+fn a_move_that_changes_no_order_leaves_the_labels_and_the_tree() {
+    for (moved, to) in [(&[1][..], 1), (&[0], 0), (&[5], 5), (&[5], 9), (&[2, 3], 2), (&[0, 1, 2, 3, 4, 5], 0), (&[3, 4, 5], 3)] {
+        let mut doc = six();
+        move_pages(&mut doc, moved, to).unwrap();
+        assert_eq!(labelled(&doc), "a=1 b=i c=ii d=A-1 e=A-2 f=C", "moved {moved:?} to {to}");
+        assert_untouched(&doc);
+    }
+}
+
+/// A range that is split is copied with every key it has and the number its part starts at;
+/// one whose pages stay together keeps its value, the very object. Moved back, the parts are
+/// one range again.
+#[test]
+fn a_split_range_keeps_its_keys_and_joins_again() {
+    let mut doc = six();
+    move_pages(&mut doc, &[4], 2).unwrap();
+    assert_eq!(labelled(&doc), "a=1 b=i e=A-2 c=ii d=A-1 f=C");
+    let nums = tree(&doc).get(b"Nums").and_then(Object::as_array).cloned().unwrap();
+    assert_eq!(keys(&doc), [0, 1, 2, 3, 4, 5]);
+    let spec = |at: usize| doc.resolve(&nums[at * 2 + 1]).as_dict().cloned().unwrap();
+    // `b` alone is still the range object, `c` a copy of it that starts at ii.
+    assert_eq!(nums[3], Object::Ref(ObjRef::new(12, 0)));
+    assert_eq!((spec(3).name(b"S"), spec(3).int(b"Mine"), spec(3).int(b"St")), (Some(&b"r"[..]), Some(7), Some(2)));
+    assert_ne!(nums[7], Object::Ref(ObjRef::new(12, 0)));
+    assert_eq!(doc.get(ObjRef::new(12, 0)).as_dict().and_then(|d| d.int(b"St")), None, "the original is not written to");
+    // `e` is a copy of the A- range that starts at 2, `d` the dictionary as written.
+    assert_eq!((spec(2).get(b"Mine"), spec(2).int(b"St")), (Some(&Object::Bool(true)), Some(2)));
+    assert_eq!((spec(4).get(b"Mine"), spec(4).int(b"St")), (Some(&Object::Bool(true)), None));
+    assert_eq!(spec(5).int(b"St"), Some(3));
+    move_pages(&mut doc, &[2], 4).unwrap();
+    assert_eq!(labelled(&doc), "a=1 b=i c=ii d=A-1 e=A-2 f=C");
+    assert_eq!(keys(&doc), [0, 1, 3, 5], "the parts of a range are one range again");
+}
+
+/// Reversed pages keep the labels they show, as moved pages do: the labels used to stay with
+/// the places.
+#[test]
+fn reversed_pages_keep_their_labels() {
     let mut doc = six();
     reverse_pages(&mut doc, &[0, 1, 2, 3, 4, 5]).unwrap();
-    assert_eq!(labelled(&doc), "f=1 e=i d=ii c=A-1 b=A-2 a=C");
-    assert_untouched(&doc);
+    assert_eq!(labelled(&doc), "f=C e=A-2 d=A-1 c=ii b=i a=1");
+    assert_valid(&doc, "reversed");
+    assert_rewritten_whole(&doc);
+    // Reversed again, the tree has the four ranges it had (and one for page 0).
+    reverse_pages(&mut doc, &[0, 1, 2, 3, 4, 5]).unwrap();
+    assert_eq!(labelled(&doc), "a=1 b=i c=ii d=A-1 e=A-2 f=C");
+    assert_eq!(keys(&doc), [0, 1, 3, 5]);
+    // Some of the pages, among the places they hold.
+    let mut doc = six();
+    reverse_pages(&mut doc, &[1, 3, 5]).unwrap();
+    assert_eq!(labelled(&doc), "a=1 f=C c=ii d=A-1 e=A-2 b=i");
+    assert_valid(&doc, "reversed 1, 3, 5");
+    // Pages that all show one label trade places and the tree is the same: not written.
+    let mut doc = build(&[
+        "<< /Type /Catalog /Pages 2 0 R /PageLabels << /Nums [0 << /P (Cover) /Mine 1 >> 2 << /S /D >>] >> >>",
+        "<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R] /Count 3 /MediaBox [0 0 200 300] >>",
+        "<< /Type /Page /Parent 2 0 R >>",
+        "<< /Type /Page /Parent 2 0 R >>",
+        "<< /Type /Page /Parent 2 0 R >>",
+    ]);
+    let before = tree(&doc);
+    reverse_pages(&mut doc, &[0, 1]).unwrap();
+    assert_eq!(page_labels(&doc).unwrap(), ["Cover", "Cover", "1"]);
+    assert_eq!(pages(&doc).unwrap().iter().map(|p| p.obj.num).collect::<Vec<_>>(), [4, 3, 5]);
+    assert_eq!(tree(&doc), before);
+}
+
+/// No edit leaves a range without pages in the tree: one that starts at or past the page count
+/// (its pages deleted, hidden or moved away) is dropped. Deleting the last page of the fixture
+/// used to leave its range at key 5 of five pages, and moving it away at key 6 of six.
+#[test]
+fn a_range_left_without_pages_is_dropped() {
+    let mut doc = six();
+    delete_pages(&mut doc, &[5]).unwrap();
+    assert_eq!(labelled(&doc), "a=1 b=i c=ii d=A-1 e=A-2");
+    assert_valid(&doc, "deleted the last page");
+    assert_eq!(keys(&doc), [0, 1, 3]);
+    assert_rewritten_whole(&doc);
+    let mut doc = six();
+    delete_pages(&mut doc, &[3, 4, 5]).unwrap();
+    assert_eq!(labelled(&doc), "a=1 b=i c=ii");
+    assert_eq!(keys(&doc), [0, 1]);
+    // Two ranges on one page: the one that still has pages stands, the other goes.
+    let mut doc = six();
+    delete_pages(&mut doc, &[3, 4]).unwrap();
+    assert_eq!(labelled(&doc), "a=1 b=i c=ii f=C");
+    assert_eq!(keys(&doc), [0, 1, 3]);
+    for (moved, to) in [(&[5][..], 0), (&[5], 2), (&[3, 4, 5], 0), (&[1, 2], 6)] {
+        let mut doc = six();
+        move_pages(&mut doc, moved, to).unwrap();
+        assert_valid(&doc, &format!("moved {moved:?} to {to}"));
+    }
+    let mut doc = six();
+    reverse_pages(&mut doc, &[0, 5]).unwrap();
+    assert_eq!(labelled(&doc), "f=C b=i c=ii d=A-1 e=A-2 a=1");
+    assert_valid(&doc, "reversed the first and last page");
+    // A range the file already has past its pages goes with the next edit that changes the
+    // page count, wherever that is.
+    let mut doc = build(&[
+        "<< /Type /Catalog /Pages 2 0 R /PageLabels << /Nums [0 << /S /r >> 2 << /S /A >> 7 << /S /a >>] >> >>",
+        "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 /MediaBox [0 0 200 300] >>",
+        "<< /Type /Page /Parent 2 0 R >>",
+        "<< /Type /Page /Parent 2 0 R >>",
+    ]);
+    insert_blank_page(&mut doc, 2, 200.0, 300.0).unwrap();
+    assert_eq!(page_labels(&doc).unwrap(), ["i", "ii", "iii"]);
+    assert_eq!(keys(&doc), [0]);
+}
+
+/// Out of key order in the file, two ranges that come to one page: the one that started later
+/// stands, whichever the file wrote last.
+#[test]
+fn of_two_ranges_on_one_page_the_one_with_pages_stands() {
+    let mut doc = build(&[
+        "<< /Type /Catalog /Pages 2 0 R /PageLabels << /Nums [3 << /S /A >> 1 << /S /r >> 0 << /S /D >>] >> >>",
+        "<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R 6 0 R] /Count 4 /MediaBox [0 0 200 300] >>",
+        "<< /Type /Page /Parent 2 0 R >>",
+        "<< /Type /Page /Parent 2 0 R >>",
+        "<< /Type /Page /Parent 2 0 R >>",
+        "<< /Type /Page /Parent 2 0 R >>",
+    ]);
+    assert_eq!(page_labels(&doc).unwrap(), ["1", "i", "ii", "A"]);
+    delete_pages(&mut doc, &[1, 2]).unwrap();
+    assert_eq!(page_labels(&doc).unwrap(), ["1", "A"]);
+    assert_eq!(keys(&doc), [0, 1]);
+}
+
+/// A page that shows its physical number (no range, an empty label, a label too long to show)
+/// keeps that number when it is moved; a range written past 32 bits refuses the move with the
+/// reason, and nothing changes.
+#[test]
+fn pages_that_show_their_number_keep_it_and_an_overflow_is_refused() {
+    let page = "<< /Type /Page /Parent 2 0 R >>";
+    let pages = "<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R 6 0 R] /Count 4 /MediaBox [0 0 200 300] >>";
+    // Page 2 has an empty label, page 3 a Roman numeral of over a thousand letters.
+    let labels = "<< /Nums [0 << /S /D /P (p) >> 1 << /P () >> 2 << /S /r /St 2000000 >> 3 << /S /a >>] >>";
+    let mut doc = build(&[&format!("<< /Type /Catalog /Pages 2 0 R /PageLabels {labels} >>"), pages, page, page, page, page]);
+    assert_eq!(page_labels(&doc).unwrap(), ["p1", "2", "3", "a"]);
+    reverse_pages(&mut doc, &[0, 1, 2, 3]).unwrap();
+    assert_eq!(page_labels(&doc).unwrap(), ["a", "3", "2", "p1"]);
+    assert_valid(&doc, "reversed");
+    assert_eq!(keys(&doc), [0, 1, 2, 3], "the numbers 3 and 2 take a range each, having no order");
+    let labels = "<< /Nums [0 << /S /D /St 4294967294 >>] >>";
+    let mut doc = build(&[&format!("<< /Type /Catalog /Pages 2 0 R /PageLabels {labels} >>"), pages, page, page, page, page]);
+    let before = (tree(&doc), crate::pages(&doc).unwrap());
+    let refused = move_pages(&mut doc, &[3], 0).unwrap_err();
+    assert!(refused.to_string().contains("a page number is larger than a label can hold"), "{refused}");
+    assert_eq!((tree(&doc), crate::pages(&doc).unwrap()), before, "nothing changed");
+}
+
+/// Hostile sizes: as many pages as a page tree is read to, each a range of its own, reversed.
+/// The new tree would need more ranges than a reader accepts: the reversal is refused before
+/// anything changes, and the work is one pass over the pages. Within the limit it is done.
+#[test]
+fn a_reorder_is_bounded_by_what_a_reader_accepts() {
+    let many = |count: usize, labels: &str| {
+        let mut bodies = vec![format!("<< /Type /Catalog /Pages 2 0 R /PageLabels {labels} >>")];
+        let kids = (0..count).map(|i| format!("{} 0 R", i + 3)).collect::<Vec<_>>().join(" ");
+        bodies.push(format!("<< /Type /Pages /Kids [{kids}] /Count {count} /MediaBox [0 0 200 300] >>"));
+        bodies.extend((0..count).map(|_| "<< /Type /Page /Parent 2 0 R >>".to_string()));
+        build(&bodies.iter().map(String::as_str).collect::<Vec<_>>())
+    };
+    // One decimal range over 250,000 pages: reversed, every page needs its own.
+    let count = 250_000;
+    let mut doc = many(count, "<< /Nums [0 << /S /D >>] >>");
+    let before = tree(&doc);
+    let all: Vec<usize> = (0..count).collect();
+    let refused = reverse_pages(&mut doc, &all).unwrap_err();
+    assert!(refused.to_string().contains("more label ranges than a document can hold"), "{refused}");
+    assert_eq!(tree(&doc), before);
+    assert_eq!(pages(&doc).unwrap().first().map(|p| p.obj.num), Some(3), "the pages stay as they are");
+    // A long prefix repeated for every page of a reversed run is refused too.
+    let count = 5_000;
+    let mut doc = many(count, &format!("<< /Nums [0 << /S /D /P ({}) >>] >>", "x".repeat(1000)));
+    let all: Vec<usize> = (0..count).collect();
+    let refused = reverse_pages(&mut doc, &all).unwrap_err();
+    assert!(refused.to_string().contains("repeats the label prefixes"), "{refused}");
+    // 60,000 ranges, one a page, each a dictionary of its own with a key of its own: moved
+    // and moved back, every page shows what it showed.
+    let count = 60_000;
+    let nums = (0..count).map(|i| format!("{i} << /S /D /St {} /Mine {i} >>", (i * 7) % 1000 + 1)).collect::<Vec<_>>().join(" ");
+    let mut doc = many(count, &format!("<< /Nums [{nums}] >>"));
+    let labels = page_labels(&doc).unwrap();
+    move_pages(&mut doc, &[0, 1, 2], count).unwrap();
+    let moved = page_labels(&doc).unwrap();
+    assert_eq!(moved[..count - 3], labels[3..]);
+    assert_eq!(moved[count - 3..], labels[..3]);
+    assert_valid(&doc, "moved three pages to the end");
+}
+
+/// Random trees, random edits: after a move or a reversal every page shows the label it
+/// showed; after an insert or a delete the labels are what the documented rule gives (a range
+/// keeps its first number and counts over the pages it has); and the tree written is valid.
+#[test]
+fn random_edits_keep_the_labels_and_a_valid_tree() {
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = |bound: usize| {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        usize::try_from((seed >> 33) % bound.max(1) as u64).unwrap_or_default()
+    };
+    let specs = [
+        "<< /S /D >>",
+        "<< /S /D /St 5 >>",
+        "<< /S /r >>",
+        "<< /S /r /St 3 /Mine 1 >>",
+        "<< /S /R /P (R-) >>",
+        "<< /S /A /St 25 >>",
+        "<< /S /a /P (app ) /Mine (x) >>",
+        "<< /P (Cover) >>",
+        "<< /P () >>",
+        "<< >>",
+        "<< /S /D /P (A-) /Type /PageLabel >>",
+        "<< /S /r /St 1012880 >>",
+    ];
+    for round in 0..600 {
+        let count = 1 + next(9);
+        // Ranges: some before page 0's, some twice on a page, some past the pages, out of order.
+        let mut nums = String::new();
+        let mut objects = Vec::new();
+        for _ in 0..next(6) {
+            let key = next(count + 2);
+            let spec = specs[next(specs.len())];
+            if next(3) == 0 {
+                objects.push(spec.to_string());
+                nums.push_str(&format!("{key} {} 0 R ", count + 2 + objects.len()));
+            } else {
+                nums.push_str(&format!("{key} {spec} "));
+            }
+        }
+        if next(8) == 0 {
+            nums.push_str("-3 (odd) ");
+        }
+        let mut bodies = vec![format!("<< /Type /Catalog /Pages 2 0 R /PageLabels << /Nums [{nums}] /Mine 1 >> >>")];
+        let kids = (0..count).map(|i| format!("{} 0 R", i + 3)).collect::<Vec<_>>().join(" ");
+        bodies.push(format!("<< /Type /Pages /Kids [{kids}] /Count {count} /MediaBox [0 0 200 300] >>"));
+        bodies.extend((0..count).map(|_| "<< /Type /Page /Parent 2 0 R >>".to_string()));
+        bodies.extend(objects);
+        let original = build(&bodies.iter().map(String::as_str).collect::<Vec<_>>());
+        let what = format!("round {round}: {count} pages, /Nums [{nums}]");
+        let labels = page_labels(&original).unwrap();
+        let ranges = page_label_ranges(&original);
+        let page_numbers = |doc: &Document| pages(doc).unwrap().iter().map(|p| p.obj.num).collect::<Vec<_>>();
+        let was = page_numbers(&original);
+        // A tree with no range for any page labels nothing, as a document without one: there
+        // is no label to keep, and the pages show their places.
+        let labelled = ranges.iter().any(|r| r.start < count);
+        let label_of = |num: u32| was.iter().position(|n| *n == num).map(|at| labels[at].clone());
+        // The pages of `doc` that the original has, each with the label it shows now.
+        let surviving = |doc: &Document| -> Vec<(u32, String)> {
+            page_numbers(doc).into_iter().zip(page_labels(doc).unwrap()).filter(|(num, _)| was.contains(num)).collect()
+        };
+        let check_tree = |doc: &Document, edit: &str| {
+            if tree(doc) != tree(&original) {
+                assert_valid(doc, &format!("{what}, {edit}"));
+                assert_eq!(tree(doc).int(b"Mine"), Some(1), "{what}, {edit}: the root keeps its key");
+            }
+            let saved = Document::open(Arc::new(write_full(doc, &SaveOptions::default()).unwrap())).unwrap();
+            assert_eq!(page_labels(&saved).unwrap(), page_labels(doc).unwrap(), "{what}, {edit}: saved and read again");
+        };
+        // A move and a reversal: every page keeps its label.
+        let picked: Vec<usize> = (0..count).filter(|_| next(3) == 0).collect();
+        let picked = if picked.is_empty() { vec![next(count)] } else { picked };
+        let to = next(count + 1);
+        let mut doc = original.clone();
+        move_pages(&mut doc, &picked, to).unwrap();
+        for (at, (num, label)) in surviving(&doc).into_iter().enumerate() {
+            let kept = if labelled { label_of(num) } else { Some((at + 1).to_string()) };
+            assert_eq!(Some(label), kept, "{what}, moved {picked:?} to {to}: page object {num}");
+        }
+        check_tree(&doc, &format!("moved {picked:?} to {to}"));
+        if page_numbers(&doc) == was {
+            assert_eq!(tree(&doc), tree(&original), "{what}, moved {picked:?} to {to}: the order is the same, the tree untouched");
+        }
+        if picked.len() >= 2 {
+            let mut doc = original.clone();
+            reverse_pages(&mut doc, &picked).unwrap();
+            for (at, (num, label)) in surviving(&doc).into_iter().enumerate() {
+                let kept = if labelled { label_of(num) } else { Some((at + 1).to_string()) };
+                assert_eq!(Some(label), kept, "{what}, reversed {picked:?}: page object {num}");
+            }
+            check_tree(&doc, &format!("reversed {picked:?}"));
+        }
+        // The documented rule for a delete and an insert, worked out apart from the tree: each
+        // page is in the range it was in (a new page in the one it lands in), and a range
+        // counts from its first number over the pages it has.
+        let range_of = |page: usize| ranges.iter().rposition(|r| r.start <= page);
+        let expected = |members: &[Option<usize>]| -> Vec<String> {
+            let mut labels = Vec::new();
+            for (at, range) in members.iter().enumerate() {
+                let label = range.and_then(|range| {
+                    let offset = members[..at].iter().filter(|other| **other == Some(range)).count();
+                    let r = &ranges[range];
+                    LabelRange { start: at - offset, ..r.clone() }.label(at).ok()
+                });
+                labels.push(label.filter(|label| !label.is_empty()).unwrap_or_else(|| (at + 1).to_string()));
+            }
+            labels
+        };
+        if picked.len() < count {
+            let mut doc = original.clone();
+            delete_pages(&mut doc, &picked).unwrap();
+            let members: Vec<Option<usize>> = (0..count).filter(|page| !picked.contains(page)).map(range_of).collect();
+            assert_eq!(page_labels(&doc).unwrap(), expected(&members), "{what}, deleted {picked:?}");
+            check_tree(&doc, &format!("deleted {picked:?}"));
+        }
+        let mut doc = original.clone();
+        insert_blank_page(&mut doc, to, 200.0, 300.0).unwrap();
+        let mut members: Vec<Option<usize>> = (0..count).map(range_of).collect();
+        // It lands in the range of the page before it; before page 0, in the range of page 0.
+        let joins = if to == 0 { ranges.first().filter(|r| r.start == 0).map(|_| 0) } else { range_of(to - 1) };
+        members.insert(to, joins);
+        assert_eq!(page_labels(&doc).unwrap(), expected(&members), "{what}, inserted at {to}");
+        check_tree(&doc, &format!("inserted at {to}"));
+    }
 }
 
 /// What an edit does to the first page of a range.
@@ -245,8 +572,6 @@ fn a_range_start_follows_each_kind_of_change() {
     assert_eq!(starts(PageChange::Inserted { at: 3, count: 0 }), [0, 1, 2, 3, 4, 5, 6, 7]);
     assert_eq!(starts(PageChange::Removed(&[5, 2, 2])), [0, 1, 2, 2, 3, 4, 4, 5]);
     assert_eq!(starts(PageChange::Removed(&[])), [0, 1, 2, 3, 4, 5, 6, 7]);
-    // Pages 1 and 2 to the place after the two pages left before page 5.
-    assert_eq!(starts(PageChange::Moved { pages: &[2, 1], to: 2 }), [0, 1, 1, 1, 4, 5, 6, 7]);
     // A start past what a file can hold stays a number.
     assert_eq!(Shift::new(PageChange::Inserted { at: 1, count: usize::MAX }).start(5), usize::MAX);
 }

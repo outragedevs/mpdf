@@ -525,31 +525,38 @@ fn drop_widgets(doc: &mut Document, mut widgets: Vec<ObjRef>) -> Result<(), Orga
 }
 
 /// Move the pages at `indices` (kept in their relative order) so they start at position `to`
-/// in the resulting document.
+/// in the resulting document. Every page keeps the page label it shows (`labels::keep_labels`);
+/// a move that leaves the order as it is changes nothing.
 pub fn move_pages(doc: &mut Document, indices: &[usize], to: usize) -> Result<(), OrganizeError> {
     let all = walk(doc)?;
     check(indices, all.len())?;
     let mut sorted = indices.to_vec();
     sorted.sort_unstable();
     sorted.dedup();
-    let moving: Vec<(ObjRef, Dict)> = sorted.iter().map(|i| all[*i].clone()).collect();
-    let mut rest: Vec<(ObjRef, Dict)> = all.iter().enumerate().filter(|(i, _)| !sorted.contains(i)).map(|(_, p)| p.clone()).collect();
-    let at = to.min(rest.len());
-    rest.splice(at..at, moving);
-    rebuild(doc, &rest)?;
-    // The moved pages leave their label ranges and join the one they land in.
-    labels::follow_pages(doc, labels::PageChange::Moved { pages: &sorted, to: at })
+    // The places the pages hold now, in the order they will stand in.
+    let mut order: Vec<usize> = (0..all.len()).filter(|i| sorted.binary_search(i).is_err()).collect();
+    let at = to.min(order.len());
+    order.splice(at..at, sorted);
+    reorder(doc, &all, &order)
+}
+
+/// Put the pages `all` in `order` (`order[i]` is the place the page to be page `i` holds now),
+/// each keeping the page label it shows.
+fn reorder(doc: &mut Document, all: &[(ObjRef, Dict)], order: &[usize]) -> Result<(), OrganizeError> {
+    // The labels first: when they can't be kept, the pages stay as they are.
+    labels::keep_labels(doc, order)?;
+    let pages: Vec<(ObjRef, Dict)> = order.iter().filter_map(|was| all.get(*was).cloned()).collect();
+    rebuild(doc, &pages)
 }
 
 /// Reverse the order of the pages at `indices` among the positions they occupy; every other
 /// page stays where it is. Fewer than two distinct pages is refused, since nothing would change.
 ///
-/// The page labels stay with the places: the reversed pages trade the places they hold, so no
-/// label range starts earlier or later, and a document numbered 1, 2, 3 still is (a scan made
-/// back to front, put right). Carrying each label along with its page would take a range for
-/// every page of a numbered run.
+/// Every page keeps the page label it shows, as when pages are moved: a run numbered 1, 2, 3
+/// reads 3, 2, 1 afterwards, each number with the page it was on. (A document without page
+/// labels has none to keep, and its pages go on showing their place.)
 pub fn reverse_pages(doc: &mut Document, indices: &[usize]) -> Result<(), OrganizeError> {
-    let mut all = walk(doc)?;
+    let all = walk(doc)?;
     check(indices, all.len())?;
     let mut slots = indices.to_vec();
     slots.sort_unstable();
@@ -557,13 +564,13 @@ pub fn reverse_pages(doc: &mut Document, indices: &[usize]) -> Result<(), Organi
     if slots.len() < 2 {
         return Err(OrganizeError::Invalid("reversing needs at least two pages".into()));
     }
-    let pages: Vec<(ObjRef, Dict)> = slots.iter().filter_map(|i| all.get(*i).cloned()).collect();
-    for (slot, page) in slots.iter().zip(pages.into_iter().rev()) {
-        if let Some(entry) = all.get_mut(*slot) {
-            *entry = page;
+    let mut order: Vec<usize> = (0..all.len()).collect();
+    for (slot, page) in slots.iter().zip(slots.iter().rev()) {
+        if let Some(entry) = order.get_mut(*slot) {
+            *entry = *page;
         }
     }
-    rebuild(doc, &all)
+    reorder(doc, &all, &order)
 }
 
 /// Duplicate pages: copies of `indices` (in order) are inserted at `at` in the page order

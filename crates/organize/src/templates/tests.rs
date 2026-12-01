@@ -263,6 +263,29 @@ fn hiding_a_page_keeps_the_labels_of_the_pages_after_it() {
     assert_eq!(crate::page_labels(&doc).unwrap(), ["i", "A-1", "A-2", "A-3"], "shown again it goes last");
 }
 
+/// A hidden page that was the only page of the last label range takes the range's pages with
+/// it: the range goes, where it used to stay in the tree at a page index the document no
+/// longer has.
+#[test]
+fn hiding_the_only_page_of_a_range_drops_the_range() {
+    let mut doc = build(&[
+        "<< /Type /Catalog /Pages 2 0 R /Names << /Pages << /Names [(Back) 5 0 R] >> >> \
+         /PageLabels << /Nums [0 << /S /r >> 2 << /P (Back cover) >>] >> >>",
+        "<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R] /Count 3 /MediaBox [0 0 210 297] >>",
+        "<< /Type /Page /Parent 2 0 R >>",
+        "<< /Type /Page /Parent 2 0 R >>",
+        "<< /Type /Page /Parent 2 0 R >>",
+    ]);
+    assert_eq!(crate::page_labels(&doc).unwrap(), ["i", "ii", "Back cover"]);
+    set_template_hidden(&mut doc, "Back", true).unwrap();
+    assert_eq!(crate::page_labels(&doc).unwrap(), ["i", "ii"]);
+    let starts: Vec<usize> = crate::page_label_ranges(&doc).iter().map(|r| r.start).collect();
+    assert_eq!(starts, [0], "no range starts past the two pages left");
+    // Shown again it goes last, into the range that is there.
+    set_template_hidden(&mut doc, "Back", false).unwrap();
+    assert_eq!(crate::page_labels(&doc).unwrap(), ["i", "ii", "iii"]);
+}
+
 /// Showing or hiding a template finds its name among every entry, not among the first
 /// [`MAX_NAMES`] the listing reads, and a long `/Pages` tree loses no name by it.
 #[test]

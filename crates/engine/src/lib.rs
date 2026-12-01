@@ -211,4 +211,6 @@ mod document_actions_tests;
 #[cfg(test)]
 mod link_javascript_tests;
 #[cfg(test)]
+mod page_label_tests;
+#[cfg(test)]
 mod tests;

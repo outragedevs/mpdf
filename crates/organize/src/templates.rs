@@ -154,8 +154,9 @@ pub fn set_template_hidden(doc: &mut Document, name: &str, hidden: bool) -> Resu
     let shown = order.len().saturating_sub(1);
     rebuild(doc, &order)?;
     // The page labels are ranges of page indices: they move up with the pages after the one
-    // that left, as when a page is deleted. Without this every later page would take the
-    // label of the page before it. A shown page goes last and joins the last range.
+    // that left, as when a page is deleted, and a range left without pages goes. Without this
+    // every later page would take the label of the page before it. A shown page goes last and
+    // joins the last range.
     let change = match removed {
         Some(at) => crate::labels::PageChange::Removed(&[at]),
         None => crate::labels::PageChange::Inserted { at: shown, count: 1 },

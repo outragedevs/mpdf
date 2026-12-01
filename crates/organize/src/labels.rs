@@ -5,7 +5,7 @@
 //! `from..=to`, and keep every later page showing the label it had before. The tree is written
 //! back as one flat `/Nums` array, with ranges that merely continue the previous one merged.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use pdfcraft_cos::page_labels::{MAX_LABEL_BYTES, MAX_LABEL_TREE_DEPTH, MAX_LABEL_TREE_WORK, MAX_PREFIX_BYTES, MAX_PREFIX_TOTAL_BYTES, alpha, roman};
 use pdfcraft_cos::{Dict, Document, ObjRef, Object, PdfString};
@@ -398,16 +398,14 @@ pub fn set_page_label_ranges(doc: &mut Document, ranges: &[LabelRange]) -> Resul
     Ok(())
 }
 
-/// How an edit changed where the pages are, for [`follow_pages`].
+/// How an edit changed how many pages there are, for [`follow_pages`]. Pages that only trade
+/// places (a move, a reversal) go through [`keep_labels`].
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum PageChange<'a> {
     /// `count` pages went in, the first of them as page `at` (0-based).
     Inserted { at: usize, count: usize },
     /// The pages at these places (0-based, as numbered before) left.
     Removed(&'a [usize]),
-    /// The pages at these places (0-based, as numbered before) were taken out and put back
-    /// together, the first of them as page `to` (0-based, counted without them).
-    Moved { pages: &'a [usize], to: usize },
 }
 
 /// [`PageChange`] as what it does to a range's first page.
@@ -420,19 +418,13 @@ struct Shift {
 
 impl Shift {
     fn new(change: PageChange) -> Self {
-        let sorted = |pages: &[usize]| {
-            let mut pages = pages.to_vec();
-            pages.sort_unstable();
-            pages.dedup();
-            pages
-        };
         match change {
             PageChange::Inserted { at, count } => Self { removed: Vec::new(), inserted: Some((at, count)) },
-            PageChange::Removed(pages) => Self { removed: sorted(pages), inserted: None },
-            PageChange::Moved { pages, to } => {
-                let removed = sorted(pages);
-                let count = removed.len();
-                Self { removed, inserted: Some((to, count)) }
+            PageChange::Removed(pages) => {
+                let mut removed = pages.to_vec();
+                removed.sort_unstable();
+                removed.dedup();
+                Self { removed, inserted: None }
             }
         }
     }
@@ -499,60 +491,82 @@ fn raw_label_pairs(
     })
 }
 
-/// Move the page label ranges with the pages after `change`, the one place an edit of the page
-/// tree brings `/PageLabels` up to date. The ranges are keyed by the index of their first
-/// page, so a page added or taken out before a range would otherwise hand every later page the
-/// label of its neighbour.
-///
-/// The rule, for every edit:
-/// - **Removed** pages: a range starts as many pages earlier as left before it and keeps its
-///   first number, so numbering continues over the gap, as in Acrobat. A range whose first
-///   page went starts on the next page left; one left with no pages gives way to the next.
-/// - **Inserted** pages join the range they land in, which is what the number tree gives once
-///   the ranges after them have moved on: they continue its numbering, and the pages after
-///   them in that range count on from there. Pages put where a range starts go at the end of
-///   the range before it, so that range's pages keep their labels; before page 0 they join
-///   the first range, which stays at page 0.
-/// - **Moved** pages are taken out and put in: they leave their ranges and join the one they
-///   land in, and every other page stays in its range.
-///
-/// A reversal needs none of this: the pages trade the places they hold, no range starts
-/// earlier or later, and the labels stay with the places ([`crate::reverse_pages`]).
-///
-/// Only the keys change. Each range keeps its value as written (the same indirect object, or
-/// the same dictionary with every key it has), and the tree's root keeps its other keys. A
-/// tree that changes is written back as one flat `/Nums` array in its root, as
-/// [`set_page_label_ranges`] writes it; one no key of which moves is not touched, `/Kids` and
-/// all. A tree that can't be read (cyclic, too deep, too large) is left as it is: the edit
-/// still goes ahead.
-pub(crate) fn follow_pages(doc: &mut Document, change: PageChange) -> Result<(), OrganizeError> {
-    let Some(root) = doc.root() else { return Ok(()) };
-    let Some(tree) = doc.get(root).as_dict().and_then(|c| c.get(b"PageLabels").cloned()) else { return Ok(()) };
+/// The pairs of a label tree: each integer key with its value as written.
+type Pairs = Vec<(i64, Object)>;
+
+/// The catalog's `/PageLabels` as written and the pairs it holds, in the tree's order with
+/// equal keys as the tree has them. `None` when the document has no label tree, or one that
+/// can't be read (cyclic, too deep, too large): such a tree labels no page for any reader,
+/// and is left as it is.
+fn label_tree(doc: &Document) -> Option<(ObjRef, Object, Pairs)> {
+    let root = doc.root()?;
+    let tree = doc.get(root).as_dict().and_then(|c| c.get(b"PageLabels").cloned())?;
     let mut pairs = Vec::new();
     let mut left = MAX_LABEL_TREE_WORK;
-    if raw_label_pairs(doc, &tree, 0, &mut left, &mut HashSet::new(), &mut pairs).is_err() {
-        return Ok(());
-    }
-    let shift = Shift::new(change);
-    let moved = |key: i64| match usize::try_from(key) {
-        Ok(start) => i64::try_from(shift.start(start)).unwrap_or(i64::MAX),
-        // A negative key labels no page: it stays as it is.
-        Err(_) => key,
-    };
-    if pairs.iter().all(|(key, _)| moved(*key) == *key) {
-        return Ok(());
-    }
-    // In key order, as a number tree is; of two ranges on one page the later one stands, as
-    // for readers (the sort is stable).
-    let mut pairs: Vec<(i64, Object)> = pairs.into_iter().map(|(key, value)| (moved(key), value)).collect();
+    raw_label_pairs(doc, &tree, 0, &mut left, &mut HashSet::new(), &mut pairs).ok()?;
+    Some((root, tree, pairs))
+}
+
+/// Whether a pair of the tree is a label range, as the label reader takes it: its key is a
+/// page index and its value a dictionary. Any other pair labels nothing.
+fn is_range(doc: &Document, key: i64, value: &Object) -> bool {
+    key >= 0 && with_label_object(doc, value, |value| Ok(value.as_dict().is_some())).unwrap_or(false)
+}
+
+/// Whether `key` is a page index with no page: at or past the page count.
+fn past_the_pages(key: i64, pages: usize) -> bool {
+    key >= 0 && usize::try_from(key).is_ok_and(|key| key >= pages)
+}
+
+/// The pairs a tree holds once its keys are final, for a document of `pages` pages: in key
+/// order (among equal keys in the order given), one pair to a page index, none for a page that
+/// isn't there. Of two ranges on one page the later one stands, as for readers, and the other
+/// has no page left; a range stands over a pair that labels nothing. Pairs with a negative key
+/// label nothing wherever they are, and all stay. Each pair comes with whether it is a range.
+fn settle(doc: &Document, mut pairs: Vec<(i64, Object)>, pages: usize) -> Vec<(i64, Object, bool)> {
     pairs.sort_by_key(|(key, _)| *key);
-    let mut nums: Vec<Object> = Vec::with_capacity(pairs.len().saturating_mul(2));
-    let mut last = None;
+    let mut settled: Vec<(i64, Object, bool)> = Vec::with_capacity(pairs.len());
     for (key, value) in pairs {
-        if last == Some(key) {
-            nums.truncate(nums.len().saturating_sub(2));
+        if past_the_pages(key, pages) {
+            continue;
         }
-        last = Some(key);
+        let range = is_range(doc, key, &value);
+        match settled.last_mut() {
+            Some(last) if key >= 0 && last.0 == key => {
+                if range || !last.2 {
+                    *last = (key, value, range);
+                }
+            }
+            _ => settled.push((key, value, range)),
+        }
+    }
+    settled
+}
+
+/// Write `pairs` (from [`settle`]) as the tree: one flat `/Nums` array in its root node, as
+/// [`set_page_label_ranges`] writes it, the root keeping its other keys. A tree with ranges
+/// gets one for page 0 when it has none (ISO 32000-2 §12.4.2 asks for it): plain decimal
+/// numbers, which is what pages before the first range show anyway (and only while the tree
+/// stays within what a reader accepts).
+fn write_label_pairs(doc: &mut Document, root: ObjRef, tree: Object, mut pairs: Vec<(i64, Object, bool)>) -> Result<(), OrganizeError> {
+    let room = pairs.len() < MAX_LABEL_TREE_WORK.saturating_sub(1);
+    if room && pairs.iter().any(|(_, _, range)| *range) && !pairs.iter().any(|(key, _, range)| *key == 0 && *range) {
+        let mut plain = Dict::new();
+        plain.set(b"S".to_vec(), Object::name("D"));
+        let plain = (0, Object::Ref(doc.add(Object::Dict(plain))), true);
+        match pairs.iter().position(|(key, _, _)| *key >= 0) {
+            // A pair at page 0 that labels nothing gives way.
+            Some(at) if pairs.get(at).is_some_and(|(key, _, _)| *key == 0) => {
+                if let Some(pair) = pairs.get_mut(at) {
+                    *pair = plain;
+                }
+            }
+            Some(at) => pairs.insert(at, plain),
+            None => pairs.push(plain),
+        }
+    }
+    let mut nums: Vec<Object> = Vec::with_capacity(pairs.len().saturating_mul(2));
+    for (key, value, _) in pairs {
         nums.push(Object::Int(key));
         nums.push(value);
     }
@@ -579,6 +593,313 @@ pub(crate) fn follow_pages(doc: &mut Document, change: PageChange) -> Result<(),
         }
     }
     Ok(())
+}
+
+/// Bring `/PageLabels` up to date after pages went in or left (`change`), called once the page
+/// tree has changed. The ranges are keyed by the index of their first page, so a page added or
+/// taken out before a range would otherwise hand every later page the label of its neighbour.
+///
+/// How the labels follow an edit of the page tree, here and in [`keep_labels`]:
+/// - **Moved and reversed** pages keep the labels they show, each of them, and so does every
+///   other page ([`keep_labels`]).
+/// - **Removed** pages (deleted, or a template hidden): a range starts as many pages earlier as
+///   left before it and keeps its first number, so numbering continues over the gap, as in
+///   Acrobat. A range whose first page went starts on the next page left.
+/// - **Inserted** pages (blank, duplicated, imported, spawned, a template shown) join the range
+///   they land in: they continue its numbering, and the pages after them in that range count on
+///   from there. Pages put where a range starts go at the end of the range before it, so that
+///   range's pages keep their labels; before page 0 they join the first range, which stays at
+///   page 0.
+/// - After any of these **no range is left without pages**: one whose pages all went, or whose
+///   start is at or past the page count, is dropped, and of two ranges on one page the later
+///   stands.
+/// - **Nothing else changes**: a range keeps its value as written (the same indirect object, or
+///   the same dictionary with every key it has), pairs that label nothing stay, and the root
+///   keeps its other keys. A tree that changes is written back as one flat `/Nums` array in its
+///   root, with a range for page 0; one that needs no change is not touched, `/Kids` and all.
+///
+/// A tree that can't be read (cyclic, too deep, too large) is left as it is: the edit still
+/// goes ahead.
+pub(crate) fn follow_pages(doc: &mut Document, change: PageChange) -> Result<(), OrganizeError> {
+    let Some((root, tree, mut pairs)) = label_tree(doc) else { return Ok(()) };
+    let pages = page_count(doc)?;
+    let shift = Shift::new(change);
+    let moved = |key: i64| match usize::try_from(key) {
+        Ok(start) => i64::try_from(shift.start(start)).unwrap_or(i64::MAX),
+        // A negative key labels no page: it stays as it is.
+        Err(_) => key,
+    };
+    if pairs.iter().all(|(key, _)| moved(*key) == *key && !past_the_pages(*key, pages)) {
+        return Ok(());
+    }
+    // By the keys they had, so that of two ranges now on one page the one that started later,
+    // which still has pages, comes last and stands (both sorts are stable).
+    pairs.sort_by_key(|(key, _)| *key);
+    let pairs: Vec<(i64, Object)> = pairs.into_iter().map(|(key, value)| (moved(key), value)).collect();
+    let settled = settle(doc, pairs, pages);
+    write_label_pairs(doc, root, tree, settled)
+}
+
+/// A label range as the tree has it, read for [`keep_labels`].
+struct Source {
+    /// Its first page (0-based).
+    start: usize,
+    /// Its value as written: a reference, or the dictionary itself.
+    value: Object,
+    /// The dictionary that value leads to.
+    spec: Dict,
+    /// Ranges of one class label alike: a page of one may count on in a range of the other.
+    class: u32,
+    style: LabelStyle,
+    /// The number of its first page (`/St`, at least 1).
+    first: u64,
+    /// The decoded prefix, in UTF-8 bytes.
+    prefix: usize,
+}
+
+/// What a page shows, as much of it as is needed to make it show the same anywhere.
+#[derive(Clone, Copy)]
+struct Shown {
+    class: u32,
+    /// The range it is labelled by; `None` for a page that shows its physical number.
+    source: Option<usize>,
+    /// Its number; `None` for a label that is only a prefix.
+    number: Option<u64>,
+}
+
+/// The class of plain decimal numbers without a prefix: what a page with no range shows.
+const PLAIN_DECIMAL: u32 = 0;
+
+fn cannot_keep(reason: &str) -> OrganizeError {
+    OrganizeError::Invalid(format!(
+        "The pages can't keep their page labels in the new order: {reason}. Number the pages again first (Number Pages), then repeat this"
+    ))
+}
+
+/// A label dictionary that says nothing but a style, a prefix written as a string and `/Type`
+/// (and `/St`): those three, the prefix `None` when empty.
+type Plain = (Option<Vec<u8>>, Option<&'static str>, Option<Vec<u8>>);
+
+/// The shape of a label dictionary: its style, and how many keys it has besides `/St`.
+type Shape = (Option<&'static str>, usize);
+
+/// At most this many dictionaries of one shape are compared with a new one of that shape.
+const MAX_ALIKE: usize = 16;
+
+/// Gives each label dictionary its class: dictionaries that say the same but for `/St` share
+/// one, so a page of one range may count on in a range of the other and nothing either holds
+/// is lost. A [`Plain`] one is looked up; any other is the class of the object it is, or of one
+/// of the first [`MAX_ALIKE`] dictionaries of its shape that it equals key for key, and else a
+/// class of its own. The work so follows the size of the dictionaries, not their number squared.
+struct Classes {
+    next: u32,
+    plain: HashMap<Plain, u32>,
+    objects: HashMap<ObjRef, u32>,
+    alike: HashMap<Shape, Vec<(Dict, u32)>>,
+}
+
+impl Classes {
+    fn new() -> Self {
+        Self {
+            next: PLAIN_DECIMAL,
+            plain: HashMap::from([((None, LabelStyle::Decimal.name(), None), PLAIN_DECIMAL)]),
+            objects: HashMap::new(),
+            alike: HashMap::new(),
+        }
+    }
+
+    fn of(&mut self, value: &Object, spec: &Dict, style: LabelStyle) -> u32 {
+        self.next = self.next.saturating_add(1);
+        let next = self.next;
+        if let Some(plain) = plain_label(spec) {
+            return *self.plain.entry(plain).or_insert(next);
+        }
+        if let Some(class) = value.as_ref().and_then(|object| self.objects.get(&object)) {
+            return *class;
+        }
+        let without_start = |spec: &Dict| spec.len().saturating_sub(usize::from(spec.contains(b"St")));
+        let alike = self.alike.entry((style.name(), without_start(spec))).or_default();
+        let equal = |other: &Dict| spec.iter().all(|(key, value)| key.as_slice() == b"St" || other.get(key) == Some(value));
+        let class = match alike.iter().find(|(other, _)| equal(other)) {
+            Some((_, class)) => *class,
+            None => {
+                if alike.len() < MAX_ALIKE {
+                    alike.push((spec.clone(), next));
+                }
+                next
+            }
+        };
+        if let Some(object) = value.as_ref() {
+            self.objects.insert(object, class);
+        }
+        class
+    }
+}
+
+/// `spec` as a [`Plain`] label dictionary, when it is one.
+fn plain_label(spec: &Dict) -> Option<Plain> {
+    let mut plain: Plain = (None, None, None);
+    for (key, value) in spec.iter() {
+        match (key.as_slice(), value) {
+            (b"Type", Object::Name(kind)) => plain.0 = Some(kind.clone()),
+            (b"S", Object::Name(name)) if LabelStyle::from_name(name) != LabelStyle::None => plain.1 = LabelStyle::from_name(name).name(),
+            (b"P", Object::String(p)) => plain.2 = Some(p.bytes.clone()).filter(|bytes| !bytes.is_empty()),
+            (b"St", Object::Int(_)) => {}
+            _ => return None,
+        }
+    }
+    Some(plain)
+}
+
+/// The ranges of `pairs` that label pages of a document of `pages` pages, by first page, each
+/// with its class ([`Classes`]).
+fn label_sources(doc: &Document, pairs: &[(i64, Object)], pages: usize) -> Vec<Source> {
+    let mut ranges: Vec<(usize, &Object)> = pairs
+        .iter()
+        .filter(|(key, value)| is_range(doc, *key, value))
+        .filter_map(|(key, value)| Some((usize::try_from(*key).ok().filter(|start| *start < pages)?, value)))
+        .collect();
+    ranges.sort_by_key(|(start, _)| *start);
+    let mut classes = Classes::new();
+    let mut sources: Vec<Source> = Vec::with_capacity(ranges.len());
+    for (start, value) in ranges {
+        let Some(spec) = with_label_object(doc, value, |value| Ok(value.as_dict().cloned())).ok().flatten() else { continue };
+        let style = spec.get(b"S").map(|s| doc.resolve(s)).and_then(|s| s.as_name().map(LabelStyle::from_name)).unwrap_or(LabelStyle::None);
+        let first = spec.get(b"St").map(|n| doc.resolve(n)).and_then(|n| n.as_int()).unwrap_or(1).max(1).unsigned_abs();
+        // As the viewer decodes it: text, or a name, without NULs at either end.
+        let prefix = match spec.get(b"P").map(|p| doc.resolve(p)).as_deref() {
+            Some(Object::String(p)) => p.to_text().trim_matches('\0').len(),
+            Some(Object::Name(p)) => String::from_utf8_lossy(p).trim_matches('\0').len(),
+            _ => 0,
+        };
+        let class = classes.of(value, &spec, style);
+        let source = Source { start, value: value.clone(), spec, class, style, first, prefix };
+        match sources.last_mut() {
+            // Of two ranges on one page the later one stands, as for readers.
+            Some(last) if last.start == start => *last = source,
+            _ => sources.push(source),
+        }
+    }
+    sources
+}
+
+/// What page `page` (0-based) shows under `sources`, as the viewer and [`PageLabels`] give it:
+/// its range's prefix and number, or its physical number when it has no range, when its label
+/// would be empty, or when that label is too long to show.
+fn shown(sources: &[Source], page: usize) -> Result<Shown, OrganizeError> {
+    let physical = Shown { class: PLAIN_DECIMAL, source: None, number: Some(u64::try_from(page).unwrap_or(u64::MAX).saturating_add(1)) };
+    let index = sources.partition_point(|source| source.start <= page).checked_sub(1);
+    let Some((index, source)) = index.and_then(|index| Some((index, sources.get(index)?))) else { return Ok(physical) };
+    if source.style == LabelStyle::None {
+        return Ok(if source.prefix == 0 { physical } else { Shown { class: source.class, source: Some(index), number: None } });
+    }
+    let offset = u64::try_from(page.saturating_sub(source.start)).unwrap_or(u64::MAX);
+    let number = source.first.saturating_add(offset);
+    // A number past 32 bits is one the label reader and the viewer do not agree on.
+    if number > u64::from(u32::MAX) {
+        return Err(cannot_keep("a page number is larger than a label can hold"));
+    }
+    let length = longest_numeral(source.style, number, number).saturating_add(u64::try_from(source.prefix).unwrap_or(u64::MAX));
+    Ok(if length > MAX_LABEL_BYTES as u64 { physical } else { Shown { class: source.class, source: Some(index), number: Some(number) } })
+}
+
+/// Make every page show the label it shows now once the pages stand in `order`: `order[i]` is
+/// the place (0-based) that the page to be page `i` holds now, each place once. Called before
+/// the page tree changes, by a move and by a reversal, which only reorder the pages.
+///
+/// Each page's label is read as the tree gives it (the range it is in and its number there, or
+/// its physical number where it shows that), the pages are put in their new order, and the
+/// fewest ranges that give those labels are written: pages that follow one another count on in
+/// one range when they are labelled by one dictionary, or by dictionaries that say the same,
+/// and their numbers follow. A range whose pages stay together keeps its value as written, and
+/// one that is split is copied, every key it has, with the `/St` its part starts at.
+///
+/// An order that changes nothing, and one after which the tree would be the same, leave the
+/// tree untouched. A tree that can't be read is left as it is, as in [`follow_pages`]. The
+/// work follows the pages and the ranges (each page once, a binary search among the ranges),
+/// and the tree written holds no more than a reader accepts: when the new order needs more
+/// ranges than that, more prefix text than that, or a number past 32 bits, the edit is
+/// refused with the reason, before anything changes.
+pub(crate) fn keep_labels(doc: &mut Document, order: &[usize]) -> Result<(), OrganizeError> {
+    if order.iter().enumerate().all(|(now, was)| now == *was) {
+        return Ok(());
+    }
+    let Some((root, tree, pairs)) = label_tree(doc) else { return Ok(()) };
+    // As the label reader takes the tree: what it refuses (a prefix too long, a first number
+    // past 32 bits) labels no page.
+    if checked_ranges(doc).is_err() {
+        return Ok(());
+    }
+    let pages = order.len();
+    let sources = label_sources(doc, &pairs, pages);
+    if sources.is_empty() {
+        return Ok(());
+    }
+    // The pairs that label nothing stay where they are.
+    let mut kept: Vec<(i64, Object)> = pairs.iter().filter(|(key, value)| !is_range(doc, *key, value)).cloned().collect();
+    let most = MAX_LABEL_TREE_WORK.saturating_sub(1).saturating_sub(kept.len());
+    let mut prefix_left = MAX_PREFIX_TOTAL_BYTES;
+    // Each run of pages one range labels: its first page, and what that page shows.
+    let mut runs: Vec<(usize, Shown)> = Vec::new();
+    for (at, was) in order.iter().enumerate() {
+        let page = shown(&sources, *was)?;
+        let continues = runs.last().is_some_and(|(start, first)| {
+            first.class == page.class
+                && match (first.number, page.number) {
+                    (Some(a), Some(b)) => a.checked_add(u64::try_from(at.saturating_sub(*start)).unwrap_or(u64::MAX)) == Some(b),
+                    (None, None) => true,
+                    _ => false,
+                }
+        });
+        if continues {
+            continue;
+        }
+        if runs.len() >= most {
+            return Err(cannot_keep("that takes more label ranges than a document can hold"));
+        }
+        let prefix = page.source.and_then(|source| sources.get(source)).map_or(0, |source| source.prefix);
+        prefix_left =
+            prefix_left.checked_sub(prefix).ok_or_else(|| cannot_keep("that repeats the label prefixes more often than a document can hold"))?;
+        runs.push((at, page));
+    }
+    // Whether a run is a range of the tree, with that range's own first number.
+    let as_written = |page: &Shown, source: &Source| page.number.is_none_or(|number| number == source.first);
+    let same = runs.len() == sources.len()
+        && runs
+            .iter()
+            .zip(&sources)
+            .enumerate()
+            .all(|(index, ((at, page), source))| *at == source.start && page.source == Some(index) && as_written(page, source));
+    if same {
+        return Ok(());
+    }
+    kept.reserve(runs.len());
+    for (at, page) in runs {
+        let number = |spec: &mut Dict| match page.number.and_then(|number| i64::try_from(number).ok()) {
+            Some(1) | None => {
+                spec.remove(b"St");
+            }
+            Some(number) => spec.set(b"St".to_vec(), Object::Int(number)),
+        };
+        let value = match page.source.and_then(|source| sources.get(source)) {
+            Some(source) if as_written(&page, source) => source.value.clone(),
+            Some(source) => {
+                let mut spec = source.spec.clone();
+                number(&mut spec);
+                // Indirect, as `set_page_label_ranges` writes them.
+                Object::Ref(doc.add(Object::Dict(spec)))
+            }
+            None => {
+                let mut spec = Dict::new();
+                spec.set(b"S".to_vec(), Object::name("D"));
+                number(&mut spec);
+                Object::Ref(doc.add(Object::Dict(spec)))
+            }
+        };
+        kept.push((i64::try_from(at).unwrap_or(i64::MAX), value));
+    }
+    let settled = settle(doc, kept, pages);
+    write_label_pairs(doc, root, tree, settled)
 }
 
 /// Acrobat's "Number pages": label pages `from..=to` (0-based) with `style`, `prefix` and
