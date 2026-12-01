@@ -75,16 +75,18 @@ impl PdfCraftApp {
     /// own pane and what they ask of the viewer is done there, or, once it has closed, not at
     /// all ([`Self::script_pane`]). With none waiting, the next change is `front`'s.
     pub(crate) fn page_actions_pane(&mut self, id: DocId, front: ScriptPane) -> ScriptPane {
-        let session = &self.session;
-        // One still running is the pane's too: what it did is done there when it ends.
-        self.page_action_panes.retain(|doc, _| session.page_actions_waiting(*doc) > 0 || session.page_action_running(*doc));
+        let session = &mut self.session;
+        // One still running is the pane's too, and one whose output waits for the next look:
+        // what it did is done there. Without the last, an edit or a click that brought the
+        // action to its end handed its zoom or its page to whichever pane was in front.
+        self.page_action_panes.retain(|doc, _| session.page_actions_unfinished(*doc));
         self.page_action_panes.get(&id).copied().unwrap_or(front)
     }
 
-    /// A share of document `id`'s page actions ran for `pane` and left `waiting` of them: those
-    /// stay `pane`'s ([`Self::page_actions_pane`]).
-    pub(crate) fn page_actions_ran(&mut self, id: DocId, pane: ScriptPane, waiting: usize) {
-        if waiting > 0 {
+    /// A share of document `id`'s page actions ran for `pane`: those not done with yet stay
+    /// `pane`'s ([`Self::page_actions_pane`]).
+    pub(crate) fn page_actions_ran(&mut self, id: DocId, pane: ScriptPane) {
+        if self.session.page_actions_unfinished(id) {
             self.page_action_panes.insert(id, pane);
         } else {
             self.page_action_panes.remove(&id);

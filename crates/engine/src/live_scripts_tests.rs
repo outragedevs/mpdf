@@ -278,7 +278,7 @@ fn a_document_script_turns_no_layer_while_automatic_scripts_are_off() {
 fn a_document_script_turns_no_layer_once_automatic_scripts_went_off_while_it_ran() {
     use crate::js::InteractiveEvent;
     let wait = std::time::Duration::from_secs(5);
-    let finish = |turn_off: bool| {
+    let finish = |turn_off: bool, on_again: bool| {
         let mut s = Session::new().with_automatic_scripts(true);
         let id = s.open("layers.pdf", None, Arc::new(layer_turned_by_a_document_script()), None).unwrap();
         // The layer back on and a new realm: the next script runs the document scripts first.
@@ -289,14 +289,16 @@ fn a_document_script_turns_no_layer_once_automatic_scripts_went_off_while_it_ran
         let InteractiveEvent::Prompt(_, reply) = pending.receiver.recv_timeout(wait).unwrap() else { panic!("expected the prompt") };
         if turn_off {
             s.set_automatic_scripts(false);
+            s.set_automatic_scripts(on_again);
         }
         reply.send(Some("done".into())).unwrap();
         let InteractiveEvent::Complete(out) = pending.receiver.recv_timeout(wait).unwrap() else { panic!("expected completion") };
         let out = s.finish_javascript(pending, out).unwrap();
         (s.get(id).unwrap().info.layers[0].visible, out.console.iter().any(|c| c.contains("turned off while it ran")))
     };
-    assert_eq!(finish(true), (true, true), "the layer stays, and the console says why");
-    assert_eq!(finish(false), (false, false), "left on, the opening script turns it as before");
+    assert_eq!(finish(true, false), (true, true), "the layer stays, and the console says why");
+    assert_eq!(finish(true, true), (true, true), "also when they are on again by then");
+    assert_eq!(finish(false, true), (false, false), "left on, the opening script turns it as before");
 }
 
 /// A page action whose document edit is refused (here: past the reset limit) shows nothing it
@@ -1453,4 +1455,111 @@ fn what_the_reader_asks_for_comes_after_the_page_action_still_running() {
     seen.after(next);
     assert!(seen.edited && seen.output.console.iter().any(|l| l == "opened"), "what it did is shown, whichever look found it done: {seen:?}");
     assert!(seen.output.errors.is_empty(), "{seen:?}");
+}
+
+/// The result of a page action that was running when its document's scripts were turned off is
+/// never applied, also when they are on again by the next look: the setting was asked when the
+/// action was done, and said yes. The open actions then run afresh, once.
+#[test]
+fn a_page_action_turned_off_while_it_runs_is_not_applied_when_they_are_on_again() {
+    let _one = one_viewer_at_a_time();
+    let open = "app.response('wait'); getField('f0').value += 'x';";
+    for javascript in [false, true] {
+        let (mut s, id, run) = viewer(&timer_pdf(open), std::time::Duration::ZERO, 0.0, |_, _| {});
+        assert!(run.held, "{run:?}");
+        for on in [false, true] {
+            if javascript {
+                s.set_javascript(on);
+            } else {
+                s.set_automatic_scripts(on);
+            }
+            assert!(!s.live_script_pending(id), "javascript {javascript}: ended as the switch is turned");
+        }
+        // The worker may still be letting the ended run go: the look that finds it takes the page.
+        let mut all = super::ScriptRun::default();
+        for _ in 0..100_000 {
+            let mut run = frames_until_idle(&mut s, id, 0, 0.0);
+            std::mem::swap(&mut all, &mut run);
+            all.after(run);
+            if !all.held && s.get(id).unwrap().undo_depth() > 0 {
+                break;
+            }
+        }
+        let why = if javascript { "JavaScript was turned off" } else { "run on their own were turned off" };
+        assert_eq!(all.output.errors.iter().filter(|e| e.contains("was skipped") && e.contains(why)).count(), 1, "{all:?}");
+        let value = |s: &Session| s.get(id).unwrap().form[0].value.join("");
+        assert_eq!((value(&s).as_str(), s.get(id).unwrap().undo_depth()), ("x", 1), "javascript {javascript}: run once, afresh");
+    }
+}
+
+/// What a page action that came to its end outside a look showed and asked for, and what waits in
+/// the document's own output, is not handed to the viewer once the scripts are turned off: it
+/// goes to the console. What it changed was done before, and stays.
+#[test]
+fn turning_scripts_off_holds_what_a_settled_page_action_showed() {
+    let _one = one_viewer_at_a_time();
+    let open = "app.alert('hello'); this.zoom = 250; console.println('printed'); getField('f0').value = 'kept';";
+    for (javascript, on_again) in [(false, false), (false, true), (true, false), (true, true)] {
+        let (mut s, id, _) = viewer(&timer_pdf(open), std::time::Duration::ZERO, 0.0, |_, _| {});
+        for _ in 0..100_000 {
+            s.settle_live_script(id);
+            if !s.live_script_pending(id) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_micros(200));
+        }
+        assert!(s.page_actions_unfinished(id), "what it did waits for the viewer's look");
+        assert!(s.run_timers(id, 0.0).held, "which is the look at its page, not at the timers");
+        // And output of another kind that waits (a field script's, say).
+        let waiting = pdfcraft_js::Message::plain("waiting");
+        s.docs.iter_mut().find(|d| d.id == id).unwrap().js_output.alerts.push(waiting);
+        for on in [false, on_again] {
+            if javascript {
+                s.set_javascript(on);
+            } else {
+                s.set_automatic_scripts(on);
+            }
+        }
+        let run = s.show_page_frame(id, 0, 0.0);
+        assert!(run.output.alerts.is_empty() && run.output.requests.is_empty(), "javascript {javascript}: {run:?}");
+        let console = &run.output.console;
+        assert!(console.iter().any(|l| l == "printed") && run.edited, "{run:?}");
+        assert!(console.iter().any(|l| l.contains("not shown now") && l.contains("hello")), "{run:?}");
+        assert!(console.iter().any(|l| l.contains("asked the viewer for 1 thing")), "{run:?}");
+        let out = s.take_js_output(id);
+        assert!(out.alerts.is_empty() && out.console.iter().any(|l| l.contains("waiting")), "{out:?}");
+        assert_eq!(s.get(id).unwrap().form[0].value.join(""), "kept");
+    }
+}
+
+/// A page action of a document nobody looks at (its tab is behind another) is looked after all
+/// the same: what it asks is answered, so that it comes to its end and lets its worker go,
+/// and its result waits for the next look, however late. One that never ends is stopped at its
+/// limit there too. It used to hang at its question, and was stopped for that when its tab
+/// came back.
+#[test]
+fn a_page_action_nobody_looks_at_is_looked_after() {
+    let _one = one_viewer_at_a_time();
+    let open = "app.response('wait'); app.response('and again'); getField('f0').value = 'late';";
+    let (mut s, id, run) = viewer(&timer_pdf(open), std::time::Duration::ZERO, 0.0, |_, _| {});
+    assert!(run.held, "{run:?}");
+    for _ in 0..100_000 {
+        if !s.tend_live_scripts(5.0) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_micros(200));
+    }
+    assert!(!s.tend_live_scripts(60_000.0) && s.live_script_pending(id), "done, and nothing applied yet");
+    assert_eq!(s.get(id).unwrap().undo_depth(), 0);
+    let run = s.show_page_frame(id, 0, 60_000.0);
+    assert!(run.edited && run.output.errors.is_empty() && run.actions == 1, "{run:?}");
+    drop(s);
+
+    let never = many_actions_pdf(1, "for (var i = 0; i < 2000; i++) app.response('more');", |_| "order.push(1);".into());
+    let (mut s, id, run) = viewer(&never, std::time::Duration::ZERO, 0.0, |_, _| {});
+    assert!(run.held && s.tend_live_scripts(9_999.0), "{run:?}");
+    assert!(!s.tend_live_scripts(10_000.0), "stopped at its limit");
+    let run = s.show_page_frame(id, 0, 20_000.0);
+    assert!(run.output.errors.iter().any(|e| e.contains("did not complete within its limit")), "{run:?}");
+    assert_eq!((run.actions, s.page_actions_waiting(id)), (1, 0));
 }

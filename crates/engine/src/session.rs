@@ -44,6 +44,10 @@ pub struct Session {
     /// Whether the scripts a document runs on its own run at all (off by default); see
     /// [`Session::set_automatic_scripts`].
     pub(crate) automatic_scripts: bool,
+    /// How often [`Session::set_automatic_scripts`] turned them off: a script that was running
+    /// when that happened ([`crate::js::PendingScript`]) knows it by this, also when they are on
+    /// again by the time it is done.
+    pub(crate) automatic_scripts_offs: u64,
     /// A caller is asking by name for scripts a document runs on its own
     /// ([`Session::asking_for_automatic_scripts`]): they pass the gate for the length of that
     /// call. Kept apart from the setting, which also says what a document's opening scripts may

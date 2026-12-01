@@ -1030,6 +1030,9 @@ impl Session {
         self.js_off = !on;
         if !on {
             for doc in &mut self.docs {
+                // First, while the page action or timer still running is in its realm: nothing
+                // of it is applied, and what others showed or asked for is not done any more.
+                crate::live_scripts::turned_off(doc, crate::live_scripts::TurnedOff::JavaScript);
                 replace_runtime(&mut doc.js_runtime);
                 // The timers and variables the page's open actions set went with the realm:
                 // the page counts as not read, so they run again once JavaScript is back on
@@ -2047,6 +2050,8 @@ pub struct PendingScript {
     /// Whether the document has document-level scripts that, if this run had to run them
     /// first, were let turn layers (`Job::unasked_layers`): the setting when the run started.
     unasked_layers: bool,
+    /// [`Session::automatic_scripts_offs`] when the run started.
+    automatic_scripts_offs: u64,
     pub receiver: std::sync::mpsc::Receiver<pdfcraft_js::interaction::InteractiveEvent>,
 }
 #[cfg(not(target_arch = "wasm32"))]
@@ -2106,6 +2111,7 @@ impl Session {
             states,
             page_edits,
             unasked_layers,
+            automatic_scripts_offs: self.automatic_scripts_offs,
             receiver,
         })
     }
@@ -2129,6 +2135,7 @@ impl Session {
             states,
             page_edits,
             unasked_layers,
+            automatic_scripts_offs: self.automatic_scripts_offs,
             receiver,
         })
     }
@@ -2160,14 +2167,17 @@ impl Session {
         // read the layers as they left them, and the outcome does not say whether this run
         // was the one that ran them). None is turned then, and the console says so; the
         // messages and requests are settled by the setting as it is now, below.
-        if p.unasked_layers && !self.automatic_scripts && !out.execution_refused && !out.layers.is_empty() {
+        //
+        // Turned off and on again meanwhile, they were turned off for this run all the same.
+        let automatic = self.automatic_scripts && self.automatic_scripts_offs == p.automatic_scripts_offs;
+        if p.unasked_layers && !automatic && !out.execution_refused && !out.layers.is_empty() {
             out.layers.clear();
             out.console.push(
                 "The layers this script and the document's opening scripts turned were left as they are: automatic scripts were turned off while it ran"
                     .into(),
             );
         }
-        settle_initializer(&mut out, self.automatic_scripts);
+        settle_initializer(&mut out, automatic);
         if p.link {
             drop_failed_link_effects(&mut out);
         }
