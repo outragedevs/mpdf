@@ -108,6 +108,19 @@ fn fill(doc: &mut Document, all: &[Field], named: &[usize], name: &str, value: &
     if f.read_only() || first.read_only() || radio_locked {
         return Err(FormError::ReadOnly(name.into()));
     }
+    let exposed;
+    let value = match value {
+        FieldValue::Secret(secret) => {
+            // Fields of one name share the value: each of them has to hide it.
+            let hides = |t: &Field| t.kind == FieldKind::Text && t.has(flags::PASSWORD);
+            if !named.iter().filter_map(|&i| all.get(i)).all(hides) {
+                return invalid(format!("{name:?} is not a password field: what was typed as a password is not put into it"));
+            }
+            exposed = FieldValue::Text(secret.expose().to_owned());
+            &exposed
+        }
+        value => value,
+    };
     write_value(doc, f, value, scripts)?;
     author::form_fonts_as_objects(doc, all)?;
     // Fields with the same fully qualified name are one field (§12.7.3.1). Writers that repeat a
@@ -326,13 +339,15 @@ fn write_value_impl(doc: &mut Document, f: &Field, value: &FieldValue, scripts: 
             }
             // Thai this build can't draw is refused (before any script runs), rather than stored
             // and drawn as `?`.
+            // What is typed into a password field is not said in why it is refused.
+            let hide = |e: FormError| if f.has(flags::PASSWORD) { refusal_without(f, t, e) } else { e };
             if let Some(why) = appearance::thai_refusal(doc, f, t) {
-                return invalid(format!("{:?} can't take this text: {why}", f.name));
+                return Err(hide(FormError::Invalid(format!("{:?} can't take this text: {why}", f.name))));
             }
             // Keystroke (on commit) and Validate, as Acrobat runs them before accepting a value.
-            let t = &f.actions.keystroke(&f.name, t).map_err(FormError::Format)?;
-            af::validate(&f.actions.validate, t).map_err(FormError::Invalid)?;
-            let (t, refresh_field) = if resetting { (t.clone(), false) } else { scripting::accept(doc, f, t, scripts)? };
+            let t = &f.actions.keystroke(&f.name, t).map_err(|why| hide(FormError::Format(why)))?;
+            af::validate(&f.actions.validate, t).map_err(|why| hide(FormError::Invalid(why)))?;
+            let (t, refresh_field) = if resetting { (t.clone(), false) } else { scripting::accept(doc, f, t, scripts).map_err(hide)? };
             let shadow = t.is_empty() && crate::author::ancestor_sets(doc, f.obj, b"V");
             doc.update_dict(f.obj, |d| {
                 if t.is_empty() && !shadow {
@@ -384,7 +399,7 @@ fn write_value_impl(doc: &mut Document, f: &Field, value: &FieldValue, scripts: 
                     }
                 }
                 FieldValue::Radio(None) => None,
-                FieldValue::Choice(_) | FieldValue::ChoiceIndices(_) | FieldValue::Widget(_) => {
+                FieldValue::Choice(_) | FieldValue::ChoiceIndices(_) | FieldValue::Widget(_) | FieldValue::Secret(_) => {
                     return invalid(format!("{:?} is a check box: use true or false", f.name));
                 }
             };
@@ -510,6 +525,18 @@ fn write_value_impl(doc: &mut Document, f: &Field, value: &FieldValue, scripts: 
         (FieldKind::PushButton, _) => invalid(format!("{:?} is a button; it has no value", f.name)),
         (FieldKind::Signature, _) => invalid(format!("{:?} is a signature field; sign it with Fill & Sign or a digital ID", f.name)),
         (kind, v) => invalid(format!("{:?} is a {kind:?} field and can't take {v:?}", f.name)),
+    }
+}
+
+/// Why password field `f` refused what was typed, `text`, without saying any of it. A reason of
+/// the document's that does not show it (a script's "four digits, please") stays.
+fn refusal_without(f: &Field, text: &str, e: FormError) -> FormError {
+    let says = |why: &str| !text.trim().is_empty() && (why.contains(text.trim()) || why.contains(text.trim().escape_debug().to_string().as_str()));
+    let plain = || format!("{:?} doesn't take what was typed", f.name);
+    match e {
+        FormError::Invalid(why) if says(&why) => FormError::Invalid(plain()),
+        FormError::Format(why) if says(&why) => FormError::Format(plain()),
+        e => e,
     }
 }
 

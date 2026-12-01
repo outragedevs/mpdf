@@ -7840,3 +7840,64 @@ fn a_document_script_is_set_in_the_tree_as_it_stands() {
     assert_eq!(node(&doc, 8), before);
     assert_eq!(document_scripts_named(&doc).iter().find(|(n, _)| n == "alpha").map(|(_, js)| js.as_str()), Some("var a = 1;"));
 }
+
+/// A password says so wherever it goes: no error, and no `Debug` of the value, says it; and only
+/// a field that is a password field when it is written takes it, whatever it was before.
+#[test]
+fn a_password_is_put_into_a_password_field_alone_and_never_said() {
+    use crate::{Secret, set_value};
+    const SECRET: &str = "hunter\"2";
+    let form = || {
+        let tx = |name: &str, ff: u32, more: &str, y: i64| {
+            format!("<< /Type /Annot /Subtype /Widget /FT /Tx /Ff {ff} /T ({name}) /Rect [50 {y} 150 {}] /P 3 0 R {more} >>", y + 20)
+        };
+        let keystroke = "/AA << /K << /S /JavaScript /JS (AFNumber_Keystroke\\(2, 0, 0, 0, \"\", true\\);) >> /F << /S /JavaScript /JS (AFNumber_Format\\(2, 0, 0, 0, \"\", true\\);) >> >>";
+        document(&[
+            "<< /Type /Catalog /Pages 2 0 R /AcroForm 4 0 R >>".into(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 600 800] >>".into(),
+            "<< /Type /Page /Parent 2 0 R /Annots [5 0 R 6 0 R 7 0 R 8 0 R 9 0 R 10 0 R 11 0 R 12 0 R] >>".into(),
+            "<< /Fields [5 0 R 6 0 R 7 0 R 8 0 R 9 0 R 10 0 R 11 0 R 12 0 R] /DA (/Helv 0 Tf 0 g) >>".into(),
+            tx("pin", flags::PASSWORD, "", 700),
+            tx("plain", 0, "", 670),
+            tx("short", flags::PASSWORD, "/MaxLen 3", 640),
+            tx("number", flags::PASSWORD, keystroke, 610),
+            tx("twins", flags::PASSWORD, "", 580),
+            tx("twins", 0, "", 550),
+            "<< /Type /Annot /Subtype /Widget /FT /Sig /T (sig) /Rect [50 500 150 520] /P 3 0 R >>".into(),
+            "<< /Type /Annot /Subtype /Widget /FT /Ch /Ff 131072 /T (combo) /Opt [(a)] /Rect [50 470 150 490] /P 3 0 R >>".into(),
+        ])
+    };
+    let secret = FieldValue::Secret(Secret::new(SECRET));
+    assert_eq!(format!("{secret:?}"), "Secret(Secret(…))");
+    let mut doc = form();
+    set_value(&mut doc, "pin", &secret).unwrap();
+    assert_eq!(field(&fields(&doc), "pin").value, [SECRET]);
+    for name in ["plain", "short", "number", "twins", "sig", "combo", "missing"] {
+        let mut doc = form();
+        let Err(e) = set_value(&mut doc, name, &secret) else { panic!("{name} took it") };
+        for said in [e.to_string(), format!("{e:?}")] {
+            assert!(!said.contains("hunter"), "{name}: {said}");
+        }
+        assert!(fields(&doc).iter().all(|f| f.value.is_empty()), "{name}");
+    }
+    // A text given as plain text (a form data file's) is not said either when a password field
+    // refuses it, and a script's own words are kept when they don't show it.
+    struct Refuse(&'static str);
+    impl crate::Scripts for Refuse {
+        fn run(&mut self, _: crate::FieldEvent, _: &str, _: &Field, value: &str, _: &[Field], _: &Document) -> crate::ScriptResult {
+            crate::ScriptResult { rc: false, value: value.into(), value_set: false, changes: Vec::new(), message: Some(self.0.into()) }
+        }
+    }
+    let refused = |words: &'static str| {
+        let mut doc = document(&[
+            "<< /Type /Catalog /Pages 2 0 R /AcroForm 4 0 R >>".into(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 600 800] >>".into(),
+            "<< /Type /Page /Parent 2 0 R /Annots [5 0 R] >>".into(),
+            "<< /Fields [5 0 R] /DA (/Helv 0 Tf 0 g) >>".into(),
+            "<< /Type /Annot /Subtype /Widget /FT /Tx /Ff 8192 /T (pin) /Rect [50 700 150 720] /P 3 0 R /AA << /V << /S /JavaScript /JS (no) >> >> >>".into(),
+        ]);
+        crate::set_value_with(&mut doc, "pin", &FieldValue::Text("hunter2".into()), &mut Refuse(words)).unwrap_err().to_string()
+    };
+    assert_eq!(refused("Four digits, please"), "Four digits, please");
+    assert_eq!(refused("hunter2 is no PIN"), "\"pin\" doesn't take what was typed");
+}

@@ -368,10 +368,40 @@ impl Field {
     }
 }
 
+/// Text typed as a password. It says so wherever it goes (a draft, an edit waiting to be made):
+/// what a field is now need not be what it was while the text was typed. There is no `Display`,
+/// and `Debug` doesn't show it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Secret(String);
+
+impl Secret {
+    pub fn new(text: impl Into<String>) -> Self {
+        Self(text.into())
+    }
+
+    /// The text, for the field's value and nothing else.
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Secret(…)")
+    }
+}
+
 /// A value to put in a field.
 #[derive(Clone, Debug, PartialEq)]
 pub enum FieldValue {
     Text(String),
+    /// Password field: what was typed. Only a field that is a password field when it is written
+    /// takes it, and nothing an error says has it.
+    Secret(Secret),
     /// Check box: checked or not.
     Check(bool),
     /// Radio group: the on-state to select (`None`: none selected). Of radio buttons sharing that
