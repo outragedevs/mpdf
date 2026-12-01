@@ -11,7 +11,7 @@ use std::collections::HashSet;
 
 use egui::{Color32, CornerRadius, Pos2, Rect, Stroke, vec2};
 use pdfcraft_cos::ObjRef;
-use pdfcraft_engine::{Edit, FieldValue, FormField, FormFieldKind, FormWidget, field_flags, form_appearance};
+use pdfcraft_engine::{Edit, FieldValue, FormField, FormFieldKind, FormWidget, Secret, field_flags, form_appearance};
 use pdfcraft_render::DocInfo;
 
 use crate::canvas::{DocView, PageToolContext, PageXform, SignTab};
@@ -25,7 +25,7 @@ const FOCUS_BLUE: Color32 = Color32::from_rgb(0x14, 0x73, 0xE6);
 const FIELD_FILL: Color32 = Color32::from_rgb(0xFF, 0xFF, 0xF4);
 
 /// The field being edited.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct Focus {
     pub name: String,
     /// The focused field's object. Same-name twins are one field (ISO 32000-2 §12.7.3.1) but come
@@ -67,7 +67,16 @@ pub struct Focus {
     pub(crate) at: Option<ObjRef>,
     /// The field is a password field, or was one at any time since the editor opened: what is
     /// typed is drawn masked, and is never set aside, where it would be shown and could be copied.
+    /// The edit made of it says so too ([`FieldValue::Secret`]).
     pub(crate) password: bool,
+}
+
+/// What is typed is not shown: it may be a password.
+impl std::fmt::Debug for Focus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self { name, obj, widget, password, .. } = self;
+        f.debug_struct("Focus").field("name", name).field("obj", obj).field("widget", widget).field("password", password).finish_non_exhaustive()
+    }
 }
 
 /// A drop-down's open list: the first item shown, the item the keys or the pointer are on, and
@@ -338,7 +347,7 @@ pub(crate) fn draft_text(f: &FormField) -> String {
 
 impl Focus {
     /// Whether this is the focus of widget `widget` of `f` (of that twin, for same-name fields).
-    fn is_on(&self, f: &FormField, widget: usize) -> bool {
+    pub(crate) fn is_on(&self, f: &FormField, widget: usize) -> bool {
         self.name == f.name && self.widget == widget && self.obj.is_none_or(|o| o == f.obj)
     }
 }
@@ -383,8 +392,13 @@ pub(crate) fn open_focus(f: &FormField, widget: usize) -> Focus {
         had_focus: false,
         base: Some((draft_text(f), f.value.clone())),
         at: f.widgets.get(widget).map(|w| w.obj),
-        password: f.has(field_flags::PASSWORD),
+        password: is_password(f),
     }
+}
+
+/// Whether what is typed into `f` is a password.
+fn is_password(f: &FormField) -> bool {
+    f.kind == FormFieldKind::Text && f.has(field_flags::PASSWORD)
 }
 
 /// After a script changed the field being edited from `before` to `after`, each given as its
@@ -405,9 +419,33 @@ fn only_field<'a>(form: &'a [FormField], name: &str) -> Option<&'a FormField> {
     named.next().filter(|_| named.next().is_none())
 }
 
-/// What a draft says: a list box's is its picks, the others' is their text.
-pub(crate) fn typed_text(focus: &Focus) -> String {
-    if focus.text.is_empty() { focus.picked.join(", ") } else { focus.text.clone() }
+/// What becomes of a draft when its editor closes.
+#[derive(Debug, PartialEq)]
+pub(crate) enum DraftEnd {
+    /// Nothing was typed that the field doesn't have already.
+    Unchanged,
+    /// It makes this edit.
+    Edit(Box<Edit>),
+    /// Something was typed, and there is no field to put it into any more: it is gone,
+    /// read-only or of another kind, or it would show what was typed as a password.
+    Refused,
+}
+
+impl Focus {
+    /// Whether the person typed into the editor: it doesn't hold what it was set from.
+    fn typed(&self) -> bool {
+        self.base.as_ref().is_none_or(|(text, picked)| *text != self.text || *picked != self.picked)
+    }
+}
+
+/// Whether widget `widget` of `f` takes typed text.
+fn typable(f: &FormField, widget: usize) -> bool {
+    (f.kind == FormFieldKind::Text || editable_combo(f)) && !f.read_only() && !f.widgets.get(widget).is_some_and(|widget| widget.read_only)
+}
+
+/// Whether `f` is drawn masked. Fields of one name share the value, so each of them has to be.
+fn hides(f: &FormField, form: &[FormField]) -> bool {
+    form.iter().filter(|x| x.name == f.name).all(|x| x.kind == FormFieldKind::Text && x.has(field_flags::PASSWORD))
 }
 
 /// The document changed under `view`'s open field editor, through another pane of split view (a
@@ -418,8 +456,8 @@ pub(crate) fn typed_text(focus: &Focus) -> String {
 /// While the field can still be typed into, the editor stays open: a draft the person typed
 /// into is kept as it is, and an untouched one shows the field's value as it is now (the rule
 /// of [`refresh_draft`], by the draft's own record of what it was set from). A field that is
-/// hidden or read-only by now closes as it does when it loses the focus, queueing what was
-/// typed. One that is gone closes, as there is nothing left to write to, and so does one whose
+/// hidden by now closes as it does when it loses the focus, queueing what was typed. One that
+/// takes no text any more (read-only, or of another kind) closes too, and one that is gone closes, as there is nothing left to write to, and so does one whose
 /// widget is gone (its page was deleted) though the field has others: what was typed there is
 /// not written anywhere, and is set aside in `stranded` for the person to see; a password is
 /// discarded, which the notice bar says.
@@ -440,7 +478,7 @@ pub(crate) fn follow_draft(
 ) {
     let form = &doc.form;
     let by_name = renumbered || doc.xfa.is_some();
-    let typed = focus.base.as_ref().is_none_or(|(text, picked)| *text != focus.text || *picked != focus.picked);
+    let typed = focus.typed();
     let field = if by_name { only_field(form, &focus.name).filter(|f| f.widgets.len() == 1) } else { focused_field(&focus, form) };
     let widget = field.and_then(|f| match focus.at {
         _ if by_name => Some(0),
@@ -448,11 +486,7 @@ pub(crate) fn follow_draft(
         None => Some(focus.widget),
     });
     let (Some(f), Some(widget)) = (field, widget) else {
-        if typed && focus.password {
-            view.password_discarded |= !focus.text.is_empty();
-        } else if typed {
-            crate::page_moves::strand(stranded, &typed_text(&focus));
-        }
+        set_aside(view, &focus, stranded);
         return;
     };
     // The field is still there: leaving it later runs its exit, and staying runs no second enter.
@@ -461,22 +495,21 @@ pub(crate) fn follow_draft(
         (name, if here && by_name { Some(f.obj) } else { obj }, if here { widget } else { was })
     });
     focus.widget = widget;
-    focus.password |= f.has(field_flags::PASSWORD);
+    focus.password |= is_password(f);
     focus.obj = focus.obj.map(|_| f.obj);
     focus.at = focus.at.and_then(|_| f.widgets.get(widget).map(|w| w.obj));
     let now = (draft_text(f), f.value.clone());
     let open = f.widgets.get(focus.widget).is_some_and(|w| !w.hidden && !w.read_only) && !f.read_only();
-    if open {
+    if open && (!typed || typable(f, focus.widget)) {
         if !typed {
             focus.text = now.0.clone();
             focus.picked = now.1.clone();
         }
         focus.base = Some(now);
         view.forms.focus = Some(focus);
-    } else if typed && view.pending_edit.is_none() {
+    } else if typed {
         // An untouched draft holds the old value: committing it would write that back.
-        view.forms.focus = Some(focus);
-        commit(view, form);
+        close_draft(view, focus, form, stranded);
     }
 }
 
@@ -709,7 +742,8 @@ pub(crate) fn page_input(
                 // A single-select list holding an array is written as one value even when its shown
                 // row is clicked again.
                 if picked != in_order || f.single_value_is_array {
-                    view.pending_edit = Some(list_pick_edit(form, f, picked));
+                    // After what was being typed in the field left.
+                    crate::canvas::queue(&mut view.pending_edit, list_pick_edit(form, f, picked));
                 }
             }
             // A list box's click runs its Mouse Up JavaScript after the pick is stored (#269).
@@ -719,32 +753,82 @@ pub(crate) fn page_input(
     true
 }
 
-/// The edit the focused field's draft makes, if it differs from the field's value.
-pub(crate) fn draft_edit(focus: &Focus, form: &[FormField]) -> Option<Edit> {
-    let f = focused_field(focus, form)?;
-    if f.read_only() || f.widgets.get(focus.widget).is_some_and(|widget| widget.read_only) {
-        return None;
+/// The edit the focused field's draft makes, if it differs from the field's value, or why it
+/// makes none.
+pub(crate) fn draft_end(focus: &Focus, form: &[FormField]) -> DraftEnd {
+    let refused = || if focus.typed() { DraftEnd::Refused } else { DraftEnd::Unchanged };
+    let Some(f) = focused_field(focus, form) else { return refused() };
+    let has = match f.kind {
+        FormFieldKind::Text => f.value.first().map(String::as_str).unwrap_or("") == focus.text,
+        FormFieldKind::Combo => focus.text == draft_text(f) || f.value.first() == Some(&focus.text),
+        _ => false,
+    };
+    if has {
+        return DraftEnd::Unchanged;
+    }
+    if !typable(f, focus.widget) || (focus.password && !hides(f, form)) {
+        return refused();
     }
     let value = match f.kind {
-        FormFieldKind::Text if f.value.first().map(String::as_str).unwrap_or("") != focus.text => FieldValue::Text(focus.text.clone()),
+        FormFieldKind::Text if focus.password => FieldValue::Secret(Secret::new(focus.text.as_str())),
+        FormFieldKind::Text => FieldValue::Text(focus.text.clone()),
         // Typed into an editable combo box: a shown text picks its option, anything else is the
         // value itself (the engine maps it, and refuses free text when Edit is clear).
-        FormFieldKind::Combo if editable_combo(f) && focus.text != draft_text(f) && f.value.first() != Some(&focus.text) => {
-            FieldValue::Choice(if focus.text.is_empty() { Vec::new() } else { vec![focus.text.clone()] })
-        }
-        _ => return None,
+        _ => FieldValue::Choice(if focus.text.is_empty() { Vec::new() } else { vec![focus.text.clone()] }),
     };
-    Some(Edit::SetFieldValue { name: f.name.clone(), value })
+    DraftEnd::Edit(Box::new(Edit::SetFieldValue { name: f.name.clone(), value }))
 }
 
 /// Close the focused field's editor, queueing the edit for its draft if it differs from the
-/// field's value.
+/// field's value. What was typed that the field no longer takes is set aside.
 pub(crate) fn commit(view: &mut DocView, form: &[FormField]) {
     let Some(focus) = view.forms.focus.take() else { return };
-    if let Some(edit) = draft_edit(&focus, form) {
-        view.pending_edit = Some(edit);
-        view.forms.committed = Some(focus);
+    let mut stranded = std::mem::take(&mut view.stranded);
+    close_draft(view, focus, form, &mut stranded);
+    view.stranded = stranded;
+}
+
+/// [`commit`] for the draft `focus`, whose editor is closed.
+fn close_draft(view: &mut DocView, focus: Focus, form: &[FormField], stranded: &mut Vec<crate::page_moves::Stranded>) {
+    match draft_end(&focus, form) {
+        DraftEnd::Unchanged => {}
+        // The draft goes with its edit, to come back if the edit is refused: there is room for
+        // one field's.
+        DraftEnd::Edit(edit) if view.pending_edit.is_none() || view.forms.committed.as_ref().is_none_or(|waiting| waiting.name == focus.name) => {
+            crate::canvas::queue(&mut view.pending_edit, *edit);
+            view.forms.committed = Some(focus);
+        }
+        DraftEnd::Edit(_) | DraftEnd::Refused => set_aside(view, &focus, stranded),
     }
+}
+
+/// Sets what was typed in `focus` aside for the person to see; a password is discarded, which
+/// the notice bar says.
+fn set_aside(view: &mut DocView, focus: &Focus, stranded: &mut Vec<crate::page_moves::Stranded>) {
+    if !focus.typed() {
+        return;
+    }
+    if focus.password {
+        view.password_discarded |= !focus.text.is_empty();
+    } else {
+        crate::page_moves::strand(stranded, &focus.text);
+    }
+}
+
+/// Opens the editor of `draft` again, whose edit was refused; when the field takes no text any
+/// more, what was typed is set aside instead. So is typing in the editor opened meanwhile.
+pub(crate) fn reopen(view: &mut DocView, mut draft: Focus, form: &[FormField]) {
+    let mut stranded = std::mem::take(&mut view.stranded);
+    if let Some(open) = view.forms.focus.take() {
+        set_aside(view, &open, &mut stranded);
+    }
+    if draft_end(&draft, form) == DraftEnd::Refused {
+        set_aside(view, &draft, &mut stranded);
+    } else {
+        draft.request_focus = true;
+        view.forms.focus = Some(draft);
+    }
+    view.stranded = stranded;
 }
 
 /// The text box of an editable combo box, over the field. What is typed becomes the value when
@@ -777,13 +861,14 @@ fn combo_editor(ctx: &egui::Context, view: &mut DocView, editor: ComboEditor<'_>
             // The box is pale yellow in every theme, as a text field's is (#655).
             ui.visuals_mut().text_cursor.stroke.color = crate::edit_text_ui::caret_color_on(FIELD_FILL);
             let turned = frame.turn != 0;
-            let mut layouter = turned_layouter(font, None, false);
+            let mut layouter = turned_layouter(font, None, fx.password);
             let mut te = egui::TextEdit::singleline(&mut fx.text)
                 .desired_width((frame.upright.width() - 6.0 * zoom + 6.0).max(1.0))
                 .font(egui::FontId::proportional(font))
                 .background_color(FIELD_FILL)
                 .text_color(Color32::BLACK)
                 .margin(egui::Margin::symmetric(3, 1))
+                .password(fx.password)
                 .id(egui::Id::unique(("form-field", view_key, &f.name, widget)));
             if turned {
                 te = te.layouter(&mut layouter);
@@ -1176,17 +1261,8 @@ fn settle_text_editor(
 
 /// Tab / Shift+Tab: commits the field and moves to the next fillable widget in the document's tab
 /// order, returning the edit to apply (the commit's, or `edit`).
-fn tab_to_next_field(
-    view: &mut DocView,
-    info: &DocInfo,
-    form: &[FormField],
-    f: &FormField,
-    widget: usize,
-    forward: bool,
-    edit: Option<Edit>,
-) -> Option<Edit> {
+fn tab_to_next_field(view: &mut DocView, info: &DocInfo, form: &[FormField], f: &FormField, widget: usize, forward: bool) {
     commit(view, form);
-    let pending = view.pending_edit.take();
     // The next field that can be filled in, check boxes and radio buttons included (#2223), in
     // the document's tab order (each page's /Tabs: rows, columns or structure), wrapping.
     let order = tab_order(form, info);
@@ -1215,8 +1291,8 @@ fn tab_to_next_field(
         } else {
             (pos + order.len() - 1) % order.len()
         };
-        let Some((fi, wi)) = order.get(k).copied() else { return edit.or(pending) };
-        let Some(target) = form.get(fi) else { return edit.or(pending) };
+        let Some((fi, wi)) = order.get(k).copied() else { return };
+        let Some(target) = form.get(fi) else { return };
         view.forms.focus = Some(Focus { select_all: true, ..open_focus(target, wi) });
         if let Some(widget) = target.widgets.get(wi)
             && let Some(page) = widget.page
@@ -1228,7 +1304,6 @@ fn tab_to_next_field(
             view.reveal_rect(page, widget.rect.map(|coord| coord as f32), info);
         }
     }
-    edit.or(pending)
 }
 
 /// The arrows move to the group's next or previous button and select it, wrapping.
@@ -1297,6 +1372,26 @@ fn list_overlay_keys(
     (edit, close, next)
 }
 
+/// The focused field and its widget, as long as its editor can be drawn; else the editor is closed.
+fn open_editor<'a>(view: &mut DocView, form: &'a [FormField]) -> Option<(Focus, &'a FormField, &'a FormWidget)> {
+    let focus = view.forms.focus.clone()?;
+    let Some(f) = focused_field(&focus, form) else {
+        commit(view, form);
+        return None;
+    };
+    let w = f.widgets.get(focus.widget)?;
+    // A field that is hidden: a script took it off the page while it had the keyboard (a
+    // button's, say). The page no longer draws it and a press no longer reaches it, so no editor
+    // is drawn over it and no key edits it either. It lets go as it does when the user clicks
+    // elsewhere: what was typed so far is committed, not dropped. One that became read-only, or
+    // of another kind, with something typed in it: no editor is drawn for that.
+    if w.hidden || (focus.typed() && !typable(f, focus.widget)) {
+        commit(view, form);
+        return None;
+    }
+    Some((focus, f, w))
+}
+
 /// The in-place editor or option list for the focused field. Returns an edit to apply.
 /// `text_box`, for a text field that doesn't scroll, is how its widget lays text out: the editor
 /// then takes no more than fits.
@@ -1317,20 +1412,7 @@ pub(crate) fn overlay(
     }
     let toggle = std::mem::take(&mut view.forms.toggle);
     view.forms.keys = None;
-    let focus = view.forms.focus.clone()?;
-    let Some(f) = focused_field(&focus, form) else {
-        view.forms.focus = None;
-        return None;
-    };
-    let w = f.widgets.get(focus.widget)?;
-    if w.hidden {
-        // A script took the field off the page while it had the keyboard (a button's, say). The page
-        // no longer draws it and a press no longer reaches it, so no editor is drawn over it and
-        // no key edits it either. It lets go as it does when the user clicks elsewhere: what was
-        // typed so far is committed, not dropped.
-        commit(view, form);
-        return view.pending_edit.take();
-    }
+    let Some((focus, f, w)) = open_editor(view, form) else { return view.pending_edit.take() };
     let page = w.page?;
     let Some(xf) = view.page_xform(page) else {
         // A check box or radio button scrolled out of view lets go (it has no draft to keep):
@@ -1379,7 +1461,10 @@ pub(crate) fn overlay(
                     let frame = TextFrame::of(&xf, info, page, w, rect);
                     let turned = frame.turn != 0;
                     let upright = frame.upright;
-                    fx.password |= f.has(field_flags::PASSWORD);
+                    if !fx.password && is_password(f) {
+                        // Its editor is another one from now on, below.
+                        (fx.password, fx.request_focus, fx.had_focus) = (true, true, false);
+                    }
                     let password = fx.password;
                     // Wraps (inside the 3 px side margins) at the width the size was fitted to:
                     // the box less 3 pt each side, scaled.
@@ -1393,7 +1478,7 @@ pub(crate) fn overlay(
                         .text_color(Color32::BLACK)
                         .margin(egui::Margin::symmetric(3, 1))
                         .password(password)
-                        .id(egui::Id::unique(("form-field", view.pane.key, &f.name, focus.widget)));
+                        .id(editor_id(view.pane.key, &f.name, focus.widget, password));
                     if let Some(max) = f.max_len {
                         te = te.char_limit(max);
                     }
@@ -1527,9 +1612,19 @@ pub(crate) fn overlay(
         view.forms.focus = None;
     }
     if let Some(forward) = next {
-        edit = tab_to_next_field(view, info, form, f, focus.widget, forward, edit);
+        tab_to_next_field(view, info, form, f, focus.widget, forward);
     }
-    edit.or_else(|| view.pending_edit.take())
+    // After what another editor has queued.
+    if let Some(edit) = edit {
+        crate::canvas::queue(&mut view.pending_edit, edit);
+    }
+    view.pending_edit.take()
+}
+
+/// A text field's editor. A password's is an editor of its own, so that undoing the typing in
+/// the field's other one (which egui keeps by this) never brings a password back unmasked.
+fn editor_id(view: u64, name: &str, widget: usize, password: bool) -> egui::Id {
+    if password { egui::Id::unique(("form-field-password", view, name, widget)) } else { egui::Id::unique(("form-field", view, name, widget)) }
 }
 
 /// Where a drop-down's open list ([`choice_list`]) goes and what it lists.

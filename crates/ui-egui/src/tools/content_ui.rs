@@ -516,8 +516,8 @@ pub(crate) fn page_input(cx: PageToolContext<'_>, ccx: ContentCx<'_>, view: &mut
             style.rect = rect;
             cv.draft = Some(TextDraft { page, index: None, rect, text: String::new(), style, focus: true, selection: None, typing_from: None });
             consumed = true;
-            if typed.is_some() {
-                view.pending_edit = typed;
+            if let Some(typed) = typed {
+                crate::canvas::queue(&mut view.pending_edit, typed);
             }
             return consumed;
         }
@@ -553,7 +553,7 @@ pub(crate) fn page_input(cx: PageToolContext<'_>, ccx: ContentCx<'_>, view: &mut
             return true;
         }
         if let Some(edit) = cv.finish_draft(added) {
-            view.pending_edit = Some(edit);
+            crate::canvas::queue(&mut view.pending_edit, edit);
         }
         cv.draft = Some(TextDraft {
             page,

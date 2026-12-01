@@ -168,13 +168,19 @@ pub(super) fn run_button(app: &mut PdfCraftApp, index: usize, name: &str, identi
         B::Reset { fields, exclude } => {
             let all: Vec<String> = app.session.get(app.views[index].id).map(|d| d.form.iter().map(|f| f.name.clone()).collect()).unwrap_or_default();
             let listed = |n: &String| fields.iter().any(|f| n == f || n.starts_with(&format!("{f}.")));
-            let names = match (fields.is_empty(), exclude) {
+            let names: Option<Vec<String>> = match (fields.is_empty(), exclude) {
                 (true, _) => None,
                 (false, false) => Some(all.iter().filter(|n| listed(n)).cloned().collect()),
                 (false, true) => Some(all.iter().filter(|n| !listed(n)).cloned().collect()),
             };
-            app.views[index].forms.focus = None;
-            app.views[index].pending_edit = Some(pdfcraft_engine::Edit::ResetForm { names });
+            let form = app.session.get(app.views[index].id).map(|d| std::sync::Arc::clone(&d.form)).unwrap_or_default();
+            let view = &mut app.views[index];
+            // What is being typed in a field goes with a reset of it, and only then.
+            if view.forms.focus.as_ref().is_some_and(|f| names.as_ref().is_none_or(|names| names.contains(&f.name))) {
+                view.forms.focus = None;
+            }
+            crate::forms_ui::commit(view, &form);
+            super::queue(&mut view.pending_edit, pdfcraft_engine::Edit::ResetForm { names });
         }
         B::Named(n) => match n.as_str() {
             "Print" => app.open_print(),
@@ -213,8 +219,8 @@ pub(super) fn run_button(app: &mut PdfCraftApp, index: usize, name: &str, identi
                 .collect();
             if !changes.is_empty() {
                 let label = if hide { "Hide a field" } else { "Show a field" };
-                app.views[index].pending_edit =
-                    Some(pdfcraft_engine::Edit::Batch { label: label.into(), edits: vec![pdfcraft_engine::Edit::ApplyScriptChanges { changes }] });
+                let edit = pdfcraft_engine::Edit::Batch { label: label.into(), edits: vec![pdfcraft_engine::Edit::ApplyScriptChanges { changes }] };
+                super::queue(&mut app.views[index].pending_edit, edit);
             }
         }
         B::SetLayers { changes, preserve_rb } => {

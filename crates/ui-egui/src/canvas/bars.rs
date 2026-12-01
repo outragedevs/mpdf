@@ -142,7 +142,8 @@ pub(super) fn notices(
         stranded_bar(view, ui, t);
     }
     if view.password_discarded {
-        let text = tl!("What was typed in a password field was discarded, as the field was removed, closed or could no longer be identified.");
+        let text =
+            tl!("What was typed in a password field was discarded, as the field was removed, closed or locked, or could no longer be identified.");
         notice_bar(ui, t, "triangle-alert", t.accent_text, text.to_string(), |ui| {
             if icons::button(ui, "x", 22.0, false, tl!("Dismiss")).clicked() {
                 view.password_discarded = false;
@@ -330,7 +331,9 @@ fn stranded_bar(view: &mut DocView, ui: &mut egui::Ui, t: &Tokens) {
         shown.push('…');
     }
     let mut text = crate::i18n::fmt(
-        tl!("What you were typing on was removed, closed or could no longer be identified, so your text was not added to the document: “{text}”"),
+        tl!(
+            "What you were typing on was removed, closed or locked, or could no longer be identified, so your text was not added to the document: “{text}”"
+        ),
         &[("text", &shown)],
     );
     if waiting > 1 {

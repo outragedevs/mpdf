@@ -11,9 +11,9 @@
 //! - [`DocView::follow_document`]: it came through another view of the document. The view is
 //!   rebuilt, and keeps what the person is working on.
 
-use pdfcraft_engine::{Document, Edit, FormField};
+use pdfcraft_engine::{Document, Edit, FieldValue, FormField};
 
-use super::DocView;
+use super::{DocView, QUEUED, all_queued, queue_of};
 use crate::page_moves::{PageMoves, Stranded, strand};
 
 /// What is said when something queued was not done.
@@ -91,9 +91,12 @@ impl DocView {
     /// The document was replaced by another version of its file through this view (#431): the
     /// view starts afresh ([`Self::document_replaced`]). No page of the old version is known to
     /// be one of the new one, so what was being written is set aside. A form field's typing is
-    /// the old version's unsaved change, which the reload was confirmed to discard.
+    /// the old version's unsaved change, which the reload was confirmed to discard, and so is an
+    /// edit of the form that was waiting to be made of it.
     pub(crate) fn reloaded(&mut self, doc: &Document) {
         self.forms = Default::default();
+        let kept = self.pending_edit.take().map(all_queued).unwrap_or_default();
+        self.pending_edit = queue_of(kept.into_iter().filter(|edit| !matches!(edit, Edit::SetFieldValue { .. } | Edit::ResetForm { .. })));
         self.follow_document(doc);
     }
 
@@ -122,13 +125,10 @@ impl DocView {
         let continuous = self.continuous;
         let forms = std::mem::take(&mut self.forms);
         // A field's typing on its way into the document: the edit and the draft it came from.
-        let queued = match (&self.pending_edit, &forms.committed) {
-            (Some(Edit::SetFieldValue { name, .. }), Some(draft)) if *name == draft.name => self.pending_edit.take(),
-            _ => None,
-        };
         // Any other edit waiting names things of the old version. It is not applied to the new
         // one, and what was typed for it is not dropped.
-        let dropped = self.pending_edit.take();
+        let committed = |edit: &Edit| matches!((edit, &forms.committed), (Edit::SetFieldValue { name, .. }, Some(draft)) if *name == draft.name);
+        let (queued, dropped): (Vec<Edit>, Vec<Edit>) = self.pending_edit.take().map(all_queued).unwrap_or_default().into_iter().partition(committed);
         let line_editor = self.line_editor.take();
         let draft = self.content.draft.take();
         let fill_text = self.fill_text.take();
@@ -138,11 +138,11 @@ impl DocView {
         self.document_replaced(&doc.info);
         self.continuous = continuous;
         let mut stranded = std::mem::take(&mut self.stranded);
-        if let Some(dropped) = &dropped {
+        for dropped in &dropped {
             self.strand_edit(dropped, &doc.form, &mut stranded);
         }
-        if queued.is_some() {
-            self.pending_edit = queued;
+        if !queued.is_empty() {
+            self.pending_edit = queue_of(queued);
             self.forms.committed = forms.committed;
         }
         if let Some(focus) = forms.focus {
@@ -160,50 +160,63 @@ impl DocView {
     /// Sets aside what a person typed for `edit`, which can't be made. A password is discarded
     /// instead, which the notice bar says. `false`: the edit has no typing.
     fn strand_edit(&mut self, edit: &Edit, form: &[FormField], stranded: &mut Vec<Stranded>) -> bool {
-        let Some(typed) = edit_text(edit) else { return false };
-        if self.is_password_edit(edit, form) {
-            self.password_discarded = true;
-        } else {
-            strand(stranded, typed);
+        let mut said = false;
+        for edit in crate::canvas::single_edits(edit) {
+            let typed = edit_text(edit).filter(|text| !text.trim().is_empty());
+            if self.is_password_edit(edit, form) {
+                let empty = matches!(edit, Edit::SetFieldValue { value: FieldValue::Secret(secret), .. } if secret.is_empty());
+                self.password_discarded |= !empty;
+                said |= !empty;
+            } else if let Some(typed) = typed {
+                strand(stranded, typed);
+                said = true;
+            }
         }
-        true
+        said
     }
 
-    /// Whether `edit` gives a password field its value: the field is one, or was one while the
-    /// draft the edit came from was typed.
+    /// Whether `edit` has a password as its text: it says so itself ([`FieldValue::Secret`]), or
+    /// its field is a password field, or was one while the draft the edit came from was typed.
     fn is_password_edit(&self, edit: &Edit, form: &[FormField]) -> bool {
-        let Edit::SetFieldValue { name, .. } = edit else { return false };
-        self.forms.committed.as_ref().is_some_and(|draft| draft.name == *name && draft.password)
+        let Edit::SetFieldValue { name, value } = edit else { return false };
+        matches!(value, FieldValue::Secret(_))
+            || self.forms.committed.as_ref().is_some_and(|draft| draft.name == *name && draft.password)
             || form.iter().any(|f| f.name == *name && f.has(pdfcraft_engine::field_flags::PASSWORD))
+    }
+
+    /// The text a person typed that the single edit `edit` was to put into the document. What was
+    /// typed into an editable combo box is a choice, as one picked from its list is.
+    fn typed_in(&self, edit: &Edit) -> Option<String> {
+        match (edit, &self.forms.committed) {
+            (Edit::SetFieldValue { name, value: FieldValue::Choice(_) }, Some(draft)) if *name == draft.name => Some(draft.text.clone()),
+            _ => edit_text(edit).map(str::to_owned),
+        }
     }
 
     /// Whether a password is typed here that `doc` does not have: it goes with this view, as it
     /// is not set aside in another one.
     pub(crate) fn has_typed_password(&self, doc: &Document) -> bool {
-        let draft =
-            self.forms.focus.as_ref().is_some_and(|f| f.password && !f.text.is_empty() && crate::forms_ui::draft_edit(f, &doc.form).is_some());
-        draft || self.pending_edit.as_ref().is_some_and(|edit| self.is_password_edit(edit, &doc.form) && edit_text(edit).is_some())
+        let draft = self.forms.focus.as_ref().is_some_and(|f| f.password && !f.text.is_empty() && not_in(f, doc));
+        let emptied = |edit: &Edit| matches!(edit, Edit::SetFieldValue { value: FieldValue::Secret(secret), .. } if secret.is_empty());
+        let queued = self.pending_edit.as_ref().map(crate::canvas::single_edits).unwrap_or_default();
+        draft || queued.into_iter().any(|edit| self.is_password_edit(edit, &doc.form) && !emptied(edit))
     }
 
     /// What is typed here that a Save of `doc` would write: fields, page text, Fill & Sign's text,
-    /// and an edit waiting to be made. Not a password, as these texts are set aside where they
+    /// and an edit waiting to be made; and what was typed in a field that takes it no more, which
+    /// the Save would set aside. Not a password, as these texts are set aside where they
     /// are shown.
     pub(crate) fn typing_to_save(&self, doc: &Document) -> Vec<String> {
-        let field = self.forms.focus.as_ref().filter(|f| !f.password && crate::forms_ui::draft_edit(f, &doc.form).is_some());
-        let queued = match (&self.forms.committed, &self.pending_edit) {
-            (_, Some(edit)) if self.is_password_edit(edit, &doc.form) => None,
-            (Some(draft), Some(Edit::SetFieldValue { name, .. })) if *name == draft.name => Some(crate::forms_ui::typed_text(draft)),
-            (_, Some(edit)) => edit_text(edit).map(str::to_owned),
-            _ => None,
-        };
+        let field = self.forms.focus.as_ref().filter(|f| !f.password && not_in(f, doc));
+        let queued = self.pending_edit.as_ref().map(crate::canvas::single_edits).unwrap_or_default();
+        let queued = queued.into_iter().filter(|edit| !self.is_password_edit(edit, &doc.form)).filter_map(|edit| self.typed_in(edit));
         let texts = [
-            field.map(crate::forms_ui::typed_text),
-            queued,
             self.content.draft.as_ref().filter(|d| d.has_unapplied_typing()).map(|d| d.text.clone()),
             self.line_editor.as_ref().and_then(|ed| ed.typed()).map(str::to_owned),
             self.fill_text.as_ref().map(|t| t.text.clone()),
         ];
-        texts.into_iter().flatten().filter(|text| !text.trim().is_empty()).collect()
+        let texts = field.map(|f| f.text.clone()).into_iter().chain(queued).chain(texts.into_iter().flatten());
+        texts.filter(|text| !text.trim().is_empty()).collect()
     }
 
     /// Drops what [`Self::typing_to_save`] says, as Revert was confirmed to: a later Save would
@@ -366,7 +379,13 @@ impl DocView {
     }
 }
 
-/// The text a person typed that `edit` was to put into the document.
+/// Whether the editor `draft` holds something that `doc` doesn't.
+fn not_in(draft: &crate::forms_ui::Focus, doc: &Document) -> bool {
+    crate::forms_ui::draft_end(draft, &doc.form) != crate::forms_ui::DraftEnd::Unchanged
+}
+
+/// The text a person typed that the single edit `edit` was to put into the document: not a
+/// password.
 fn edit_text(edit: &Edit) -> Option<&str> {
     let text = match edit {
         Edit::AddText { text, .. } => Some(text.text.as_str()),
@@ -377,7 +396,7 @@ fn edit_text(edit: &Edit) -> Option<&str> {
         | Edit::ReplaceText { text, .. } => Some(text.as_str()),
         Edit::UpdateContent { content: pdfcraft_engine::AddedContent::Text(text), .. } => Some(text.text.as_str()),
         Edit::AddAnnotation(a) => Some(a.contents.as_str()),
-        Edit::SetFieldValue { value: pdfcraft_engine::FieldValue::Text(text), .. } => Some(text.as_str()),
+        Edit::SetFieldValue { value: FieldValue::Text(text), .. } => Some(text.as_str()),
         _ => None,
     };
     text.filter(|text| !text.trim().is_empty())
@@ -445,6 +464,11 @@ fn follow_edit(mut edit: Edit, moves: &PageMoves) -> (Option<Edit>, Option<Edit>
         | Edit::SetFieldImage { .. }
         | Edit::SetInfo { .. }
         | Edit::DeleteField { .. } => (Some(edit), None),
+        // Each on its own.
+        Edit::Batch { label, edits } if label == QUEUED => {
+            let (kept, lost): (Vec<_>, Vec<_>) = std::mem::take(edits).into_iter().map(|e| follow_edit(e, moves)).unzip();
+            (queue_of(kept.into_iter().flatten()), queue_of(lost.into_iter().flatten()))
+        }
         // One undo step of several: all of it or nothing.
         Edit::Batch { edits, .. } => {
             let followed: Option<Vec<Edit>> = edits.iter().cloned().map(|e| follow_edit(e, moves).0).collect();

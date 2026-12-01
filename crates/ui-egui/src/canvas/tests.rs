@@ -3919,3 +3919,23 @@ fn waiting_marks_are_dropped_when_their_pages_change() {
     assert_eq!(v.tool_marks(QuickTool::Redact, false, Some(0), true, &now), ToolMarks::None, "nothing marked");
     assert_eq!(app.session.get(id).unwrap().redaction_marks(), 0);
 }
+
+/// A button that resets some fields leaves what is being typed in another one, and one that
+/// resets the field typed in discards it.
+#[test]
+fn a_reset_discards_the_typing_of_the_fields_it_resets_alone() {
+    use pdfcraft_engine::form_scripts::ButtonAction as B;
+    for (exclude, value) in [(false, ""), (true, "typed")] {
+        let mut app = PdfCraftApp::new();
+        app.open_bytes("form.pdf", None, include_bytes!("../../tests/data/form.pdf").to_vec()).unwrap();
+        let id = app.views[0].id;
+        let field = app.session.get(id).unwrap().form.iter().find(|f| f.name == "name").unwrap();
+        let mut focus = crate::forms_ui::open_focus(field, 0);
+        focus.text = "typed".into();
+        app.views[0].forms.focus = Some(focus);
+        run_button(&mut app, 0, "reset", 0, B::Reset { fields: vec!["name".into()], exclude });
+        assert!(app.process_pending_edits());
+        let doc = app.session.get(id).unwrap();
+        assert_eq!(doc.form.iter().find(|f| f.name == "name").unwrap().value.join(""), value, "all but it: {exclude}");
+    }
+}

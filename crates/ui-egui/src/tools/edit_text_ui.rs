@@ -1014,7 +1014,7 @@ pub(crate) fn page_input(cx: PageToolContext<'_>, lines: &[pdfcraft_engine::Text
                 return true;
             }
             if let Some(edit) = view.content.finish_draft(added) {
-                view.pending_edit = Some(edit);
+                crate::canvas::queue(&mut view.pending_edit, edit);
             }
             view.content.selected = None;
         }
@@ -1030,7 +1030,7 @@ pub(crate) fn page_input(cx: PageToolContext<'_>, lines: &[pdfcraft_engine::Text
                 let style = old.style();
                 if old.text != old.original || style != pdfcraft_engine::BlockStyle::default() {
                     view.applied_editor = Some(old.clone());
-                    view.pending_edit = Some(Edit::EditTextBlock { page: old.page, block: old.block, text: old.text, style });
+                    crate::canvas::queue(&mut view.pending_edit, Edit::EditTextBlock { page: old.page, block: old.block, text: old.text, style });
                 }
             }
             // The clicked box opens next frame, from the document with that edit applied.

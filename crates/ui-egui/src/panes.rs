@@ -849,13 +849,14 @@ mod tests {
         app.settle_panes();
         assert_eq!(draft(&app, 0), Some("newer"));
 
-        // Read-only by now: nothing can be written to it, as when it loses the focus.
+        // Read-only by now: nothing can be written to it, so what was typed is set aside.
         let (mut app, _) = split_form();
         typing(&mut app);
         let props = pdfcraft_engine::FieldProps { read_only: Some(true), ..Default::default() };
         assert!(app.apply_edit(Edit::SetFieldProps { name: "name".into(), props: Box::new(props) }));
         app.settle_panes();
         assert_eq!((draft(&app, 0), app.views[0].pending_edit.is_some()), (None, false));
+        assert_eq!(app.views[0].stranded.iter().map(|s| s.text.as_str()).collect::<Vec<_>>(), ["typed"]);
 
         // Gone: the editor closes.
         let (mut app, _) = split_form();

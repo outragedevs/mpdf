@@ -35,6 +35,7 @@ pub(super) mod page_keys;
 pub(super) mod page_pointer;
 pub(super) mod page_router;
 mod presenter;
+pub(crate) mod queue;
 pub mod scroll_speed;
 mod selection;
 pub(super) mod signature_drag;
@@ -70,6 +71,7 @@ use organize::organize_grid;
 use organize::sharp_enough;
 pub(crate) use page_input::PageToolContext;
 use page_input::{PageInput, cancel_on_escape, page_overlays, page_tool_input, text_layer};
+pub(crate) use queue::{QUEUED, all_queued, queue, queue_of, queued_count, single_edits, take_queued};
 use selection::{Selection, Span, click_unit, selection_actions, start_selection_drag};
 pub(crate) use selection::{TextSpan, ToolMarks};
 pub use xform::PageXform;
@@ -2907,7 +2909,7 @@ fn frame_overlays(ui: &mut egui::Ui, view: &mut DocView, env: &PageEnv<'_>, prim
         crate::camera_ui::bar(ui.ctx(), view, avail, t, can_modify);
     }
     if let Some(e) = comments::composer(ui.ctx(), keys, view, info, prefs) {
-        view.pending_edit = Some(e);
+        queue(&mut view.pending_edit, e);
     }
     if let Some(e) = comments::popups(ui.ctx(), view, info, prefs, comments_hidden, allowed) {
         // A click on the composer's Post also takes the focus from a pop-up's box, saving what
@@ -2918,18 +2920,18 @@ fn frame_overlays(ui: &mut egui::Ui, view: &mut DocView, env: &PageEnv<'_>, prim
         });
     }
     if let Some(e) = crate::edit_text_ui::overlay(ui.ctx(), keys, view, info) {
-        view.pending_edit = Some(e);
+        queue(&mut view.pending_edit, e);
     }
     let text_box = crate::forms_ui::text_box(doc, view, form);
     if let Some(e) = crate::forms_ui::overlay(ui.ctx(), keys, view, info, form, primary_down, text_box.as_ref(), today) {
-        view.pending_edit = Some(e);
+        queue(&mut view.pending_edit, e);
     }
     if let Some(e) = crate::fill_sign::type_box(ui.ctx(), keys, view, info, author) {
-        view.pending_edit = Some(e);
+        queue(&mut view.pending_edit, e);
     }
     let (typed, text_done) = crate::content_ui::editor(ui.ctx(), keys, view, info, added);
-    if typed.is_some() {
-        view.pending_edit = typed;
+    if let Some(typed) = typed {
+        queue(&mut view.pending_edit, typed);
     }
     text_done
 }
@@ -3781,8 +3783,9 @@ fn apply_frame_requests(app: &mut PdfCraftApp, index: usize, ui: &mut egui::Ui, 
                 }
             })
             .collect();
-        let edit = app.views[index].selection_marks_edit(edits, head);
-        app.views[index].pending_edit = edit;
+        if let Some(edit) = app.views[index].selection_marks_edit(edits, head) {
+            queue(&mut app.views[index].pending_edit, edit);
+        }
     }
     match image_action {
         Some(crate::edit_text_ui::ImageAction::Replace(page, index)) => app.replace_page_image_dialog(page, index),
@@ -3869,7 +3872,7 @@ fn apply_frame_requests(app: &mut PdfCraftApp, index: usize, ui: &mut egui::Ui, 
         }
         Some(PageMenuAction::FlattenComments) => {
             app.views[index].comments.select(None);
-            app.views[index].pending_edit = Some(pdfcraft_engine::Edit::Flatten { comments: true, fields: false });
+            queue(&mut app.views[index].pending_edit, pdfcraft_engine::Edit::Flatten { comments: true, fields: false });
         }
         Some(PageMenuAction::AddBookmark) => {
             app.bookmark_action(crate::panels::BmAction::New);
@@ -3893,7 +3896,7 @@ fn apply_frame_requests(app: &mut PdfCraftApp, index: usize, ui: &mut egui::Ui, 
             app.execute("edit.background");
         }
         Some(PageMenuAction::DeletePage(page)) => {
-            app.views[index].pending_edit = Some(pdfcraft_engine::Edit::DeletePages { pages: vec![page] });
+            queue(&mut app.views[index].pending_edit, pdfcraft_engine::Edit::DeletePages { pages: vec![page] });
         }
         Some(PageMenuAction::ExportPdf) => {
             app.select_tool("export");

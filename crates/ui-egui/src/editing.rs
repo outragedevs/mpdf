@@ -857,10 +857,24 @@ impl PdfCraftApp {
             self.run_focus_scripts(i);
             return true;
         };
-        let Some(edit) = self.session.get(id).and_then(|d| crate::forms_ui::draft_edit(&draft, &d.form)) else {
+        let form = self.session.get(id).map(|d| std::sync::Arc::clone(&d.form)).unwrap_or_default();
+        let edit = match crate::forms_ui::draft_end(&draft, &form) {
+            crate::forms_ui::DraftEnd::Edit(edit) => *edit,
             // Nothing typed that the document doesn't already have.
-            self.run_focus_scripts(i);
-            return true;
+            crate::forms_ui::DraftEnd::Unchanged => {
+                self.run_focus_scripts(i);
+                return true;
+            }
+            // The field doesn't take it any more: it is set aside, which is seen before the
+            // document is saved, printed or exported without it.
+            crate::forms_ui::DraftEnd::Refused => {
+                if let Some(view) = self.views.get_mut(i) {
+                    crate::forms_ui::commit(view, &form);
+                }
+                self.run_focus_scripts(i);
+                // Nothing but blanks is not set aside, so there is nothing to see.
+                return if draft.password { draft.text.is_empty() } else { draft.text.trim().is_empty() };
+            }
         };
         if let Some(view) = self.views.get_mut(i) {
             view.forms.focus = None;
@@ -870,12 +884,18 @@ impl PdfCraftApp {
             self.run_focus_scripts(i);
             return true;
         }
-        if let Some(view) = self.views.get_mut(i) {
-            let mut draft = draft;
-            draft.request_focus = true;
-            view.forms.focus = Some(draft);
-        }
+        self.reopen_draft(i, draft);
         false
+    }
+
+    /// The field of `draft` refused it: its editor opens again on tab `i`, or what was typed is
+    /// set aside ([`crate::forms_ui::reopen`]).
+    fn reopen_draft(&mut self, i: usize, draft: crate::forms_ui::Focus) {
+        if let Some(view) = self.views.get_mut(i)
+            && let Some(doc) = self.session.get(view.id)
+        {
+            crate::forms_ui::reopen(view, draft, &doc.form);
+        }
     }
 
     /// XFA enter and exit scripts for where the focus went on tab `i` since it was last looked at,
@@ -958,14 +978,26 @@ impl PdfCraftApp {
         }
     }
 
-    /// Apply the edit queued on tab `i` (the active one). Returns false only when it was a
-    /// field's typing and the field refused it (#166): the editor reopens with the text, and the
-    /// user has been told why, so the typing isn't lost and the caller can stop.
+    /// Apply the edit queued on tab `i` (the active one), or each of several in turn
+    /// ([`crate::canvas::queue`]). Returns false only when one was a field's typing and the field
+    /// refused it (#166): the editor reopens with the text, and the user has been told why, so the
+    /// typing isn't lost and the caller can stop.
     fn apply_queued_edit(&mut self, i: usize) -> bool {
-        let Some(edit) = self.views.get_mut(i).and_then(|v| v.pending_edit.take()) else { return true };
-        let signature_page = self.views.get_mut(i).and_then(|v| v.fill_signature_page.take());
+        let count = self.views.get(i).and_then(|v| v.pending_edit.as_ref()).map_or(0, crate::canvas::queued_count);
+        // Those after the first wait in the queue, where they follow what it does to the pages.
+        (0..count).fold(true, |taken, _| self.apply_first_queued_edit(i) && taken)
+    }
+
+    fn apply_first_queued_edit(&mut self, i: usize) -> bool {
+        let Some(edit) = self.views.get_mut(i).and_then(|v| crate::canvas::take_queued(&mut v.pending_edit)) else { return true };
+        let is_value = matches!(edit, Edit::SetFieldValue { .. });
+        let signature_page = self.views.get_mut(i).filter(|_| !is_value).and_then(|v| v.fill_signature_page.take());
         let doc_id = self.views.get(i).map(|v| v.id);
-        let committed = self.views.get_mut(i).and_then(|v| v.forms.committed.take());
+        let committed = self.views.get_mut(i).and_then(|v| {
+            // The draft of an edit that waits behind this one stays with it.
+            let last = v.pending_edit.is_none();
+            v.forms.committed.take_if(|draft| last || matches!(&edit, Edit::SetFieldValue { name, .. } if *name == draft.name))
+        });
         let typed = match (&edit, &committed) {
             (Edit::SetFieldValue { name, .. }, Some(draft)) => *name == draft.name,
             _ => false,
@@ -1013,9 +1045,8 @@ impl PdfCraftApp {
         if !typed {
             return true;
         }
-        if let (Some(mut draft), Some(view)) = (committed, self.views.get_mut(i)) {
-            draft.request_focus = true;
-            view.forms.focus = Some(draft);
+        if let Some(draft) = committed {
+            self.reopen_draft(i, draft);
         }
         false
     }
@@ -1168,7 +1199,7 @@ impl PdfCraftApp {
         let Some(doc) = self.session.get(v.id) else { return false };
         v.pending_edit.is_some()
             || v.content.blocked().is_some()
-            || v.forms.focus.as_ref().is_some_and(|f| crate::forms_ui::draft_edit(f, &doc.form).is_some())
+            || v.forms.focus.as_ref().is_some_and(|f| crate::forms_ui::draft_end(f, &doc.form) != crate::forms_ui::DraftEnd::Unchanged)
             || v.fill_text.as_ref().is_some_and(|t| !t.text.trim().is_empty())
             || new_text_typed(v)
             || v.content.draft.as_ref().is_some_and(|d| d.index.is_some() && d.has_unapplied_typing())

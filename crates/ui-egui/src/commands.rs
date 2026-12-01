@@ -719,8 +719,11 @@ impl PdfCraftApp {
                 self.quick_tool = crate::QuickTool::Field(tool);
                 self.left = crate::LeftPanel::Tool("form");
                 self.reveal_tools();
-                if let Some(i) = active {
-                    self.views[i].forms.focus = None;
+                // The field being typed in closes as it does for a click elsewhere.
+                if let Some((i, id)) = self.active_ids()
+                    && let (Some(doc), Some(view)) = (self.session.get(id), self.views.get_mut(i))
+                {
+                    crate::forms_ui::commit(view, &doc.form);
                 }
                 self.notify_fmt(
                     "Click on the page to add a {tool}, or drag to set its size",

@@ -203,7 +203,16 @@ impl PdfCraftApp {
             if self.views[i].page_screen_rect(page).is_none() {
                 self.views[i].go_to_page(page);
             }
-            self.views[i].forms.focus = Some(crate::forms_ui::open_focus(f, wi));
+            let (open, view) = (crate::forms_ui::open_focus(f, wi), &mut self.views[i]);
+            match view.forms.focus.as_mut().filter(|draft| draft.is_on(f, wi)) {
+                // What is being typed there stays.
+                Some(draft) => draft.request_focus = true,
+                None => {
+                    // The field left closes as it does for a click elsewhere.
+                    crate::forms_ui::commit(view, &d.form);
+                    view.forms.focus = Some(open);
+                }
+            }
         }
     }
 

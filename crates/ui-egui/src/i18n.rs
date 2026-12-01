@@ -618,8 +618,12 @@ fn named_as<'a>(name: &str, s: &'a str) -> &'a str {
 /// German for the strings this fork adds, which the shared catalogs don't have.
 const LOCAL_DE: &[(&str, &str)] = &[
     (
-        "What you were typing on was removed, closed or could no longer be identified, so your text was not added to the document: “{text}”",
-        "Das, worauf Sie geschrieben haben, wurde entfernt, geschlossen oder ließ sich nicht mehr eindeutig zuordnen; Ihr Text wurde deshalb nicht in das Dokument übernommen: „{text}“",
+        "What you were typing on was removed, closed or locked, or could no longer be identified, so your text was not added to the document: “{text}”",
+        "Das, worauf Sie geschrieben haben, wurde entfernt, geschlossen oder gesperrt oder ließ sich nicht mehr eindeutig zuordnen; Ihr Text wurde deshalb nicht in das Dokument übernommen: „{text}“",
+    ),
+    (
+        "PdfCraft keeps this action in the file, but doesn't run it: nothing runs because the pointer passes over a field.",
+        "PdfCraft behält diese Aktion in der Datei, führt sie aber nicht aus: Wenn der Mauszeiger nur über ein Feld fährt, läuft nichts ab.",
     ),
     ("(1 of {n})", "(1 von {n})"),
     ("Keep", "Behalten"),
@@ -677,8 +681,8 @@ const LOCAL_DE: &[(&str, &str)] = &[
     ("the same file is open in another tab", "dieselbe Datei ist in einem anderen Tab geöffnet"),
     ("a document open in another tab saves under that name", "ein Dokument in einem anderen Tab wird unter diesem Namen gespeichert"),
     (
-        "What was typed in a password field was discarded, as the field was removed, closed or could no longer be identified.",
-        "Die Eingabe in einem Passwortfeld wurde verworfen, weil das Feld entfernt, geschlossen oder nicht mehr eindeutig erkannt wurde.",
+        "What was typed in a password field was discarded, as the field was removed, closed or locked, or could no longer be identified.",
+        "Die Eingabe in einem Passwortfeld wurde verworfen, weil das Feld entfernt, geschlossen oder gesperrt wurde oder nicht mehr eindeutig erkannt werden konnte.",
     ),
     (
         "PdfCraft works offline. No telemetry, no account, and no cloud processing.",
