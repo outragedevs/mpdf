@@ -79,18 +79,18 @@ fn clip(a: [f64; 4], b: [f64; 4]) -> Option<[f64; 4]> {
 
 /// The effective boxes of every page: media, crop, bleed, trim, art.
 pub fn page_boxes(doc: &Document) -> Result<Vec<[[f64; 4]; 5]>, OrganizeError> {
-    Ok(walk(doc)?
-        .iter()
-        .map(|(page, inherited)| {
-            let obj = doc.get(*page);
-            let d = obj.as_dict().cloned().unwrap_or_default();
-            let own = |k: &[u8]| rect_of(d.get(k).or_else(|| inherited.get(k)), doc);
-            let media = own(b"MediaBox").unwrap_or([0.0, 0.0, 612.0, 792.0]);
-            let crop = own(b"CropBox").and_then(|c| clip(c, media)).unwrap_or(media);
-            let child = |k: &[u8]| rect_of(d.get(k), doc).and_then(|c| clip(c, media)).unwrap_or(crop);
-            [media, crop, child(b"BleedBox"), child(b"TrimBox"), child(b"ArtBox")]
-        })
-        .collect())
+    Ok(walk(doc)?.iter().map(|(page, inherited)| effective_boxes(doc, *page, inherited)).collect())
+}
+
+/// The effective boxes of `page` (media, crop, bleed, trim, art), which inherits `inherited`.
+pub(crate) fn effective_boxes(doc: &Document, page: pdfcraft_cos::ObjRef, inherited: &pdfcraft_cos::Dict) -> [[f64; 4]; 5] {
+    let obj = doc.get(page);
+    let d = obj.as_dict().cloned().unwrap_or_default();
+    let own = |k: &[u8]| rect_of(d.get(k).or_else(|| inherited.get(k)), doc);
+    let media = own(b"MediaBox").unwrap_or([0.0, 0.0, 612.0, 792.0]);
+    let crop = own(b"CropBox").and_then(|c| clip(c, media)).unwrap_or(media);
+    let child = |k: &[u8]| rect_of(d.get(k), doc).and_then(|c| clip(c, media)).unwrap_or(crop);
+    [media, crop, child(b"BleedBox"), child(b"TrimBox"), child(b"ArtBox")]
 }
 
 /// Set a box on `pages` (0-based). Margins apply to each page's own media box.

@@ -43,6 +43,15 @@ pub(crate) enum PageEdits {
     Unasked,
 }
 
+impl PageEdits {
+    /// How many pages from templates a run with this right gets, which is what the script is
+    /// told (`DocInfo::template_edits`) so that the pages it reads while it runs are the ones
+    /// [`Session::apply_script_outcome`] will make: the same limit, and none without the right.
+    fn template_edits(self) -> usize {
+        if self == PageEdits::Allowed { MAX_TEMPLATE_PAGES } else { 0 }
+    }
+}
+
 /// Whether a script that came to run as `invocation` for `target` may add or show pages from
 /// templates (#1429). Only a script the reader asked for may: a page that appears or goes while
 /// the reader tabs through a form, moves the pointer or opens the file is the document acting by
@@ -620,7 +629,13 @@ impl JsRunner {
         });
         let pages = pdfcraft_model::pages(cos);
         // The page templates a script can show or add a page from (#1429).
-        let templates = pdfcraft_organize::templates(cos).into_iter().map(|t| (t.name, t.hidden)).collect();
+        let templates: Vec<(String, bool)> = pdfcraft_organize::templates(cos).into_iter().map(|t| (t.name, t.hidden)).collect();
+        // And the page of each, for the pages a script sees after it has asked for one.
+        let template_pages = pdfcraft_organize::template_pages(cos)
+            .into_iter()
+            .zip(&templates)
+            .map(|(page, (_, hidden))| page.map(|p| pdfcraft_js::TemplatePage { hidden: *hidden, at: p.at, boxes: p.boxes, rotation: p.rotation }))
+            .collect();
         let doc = pdfcraft_js::DocInfo {
             file_name: file_name.to_string(),
             num_pages: pages.len(),
@@ -630,6 +645,9 @@ impl JsRunner {
             page_rotations: pages.iter().map(|page| page.rotation(cos)).collect(),
             xfa,
             templates,
+            template_pages,
+            // Set for the runs that may change the pages ([`PageEdits::template_edits`]).
+            template_edits: 0,
             zoom: 100.0,
             runtime_highlight: highlight,
             icon_epoch: 0,
@@ -1361,6 +1379,8 @@ impl Session {
             None => pdfcraft_js::Event::doc(event_name.unwrap_or("Console")),
         };
         let calculations = calculation_scripts(&cos, &fields);
+        let page_edits = page_edits(invocation, target, target_id, &fields);
+        runner.doc.template_edits = page_edits.template_edits();
         let runtime = doc.js_runtime.clone();
         let o = runtime.lock().map_err(|_| EditError::Invalid("document script runtime is unavailable".into()))?.run(
             pdfcraft_js::session::Job {
@@ -1376,7 +1396,7 @@ impl Session {
         );
         let discard = o.execution_refused && !o.realm_untouched;
         let opening = invocation == Invocation::Opening;
-        let result = self.apply_script_outcome(id, &states, o, opening, page_edits(invocation, target, target_id, &fields));
+        let result = self.apply_script_outcome(id, &states, o, opening, page_edits);
         if discard || result.is_err() {
             self.invalidate_javascript(id);
         }
@@ -1914,6 +1934,8 @@ impl Session {
         // As a button's script: the document's layers, and the fields as page actions and timers
         // show them (#169).
         runner.doc.layers = crate::live_scripts::js_layers(&doc.info);
+        // A link the reader clicked may change the pages, as both ways of running it allow.
+        runner.doc.template_edits = page_edits(Invocation::Asked, None, None, &[]).template_edits();
         let fields = pdfcraft_forms::fields(cos);
         let states = std::sync::Arc::new(fields.iter().map(|f| crate::live_scripts::live_state(doc, cos, f, &runner.doc)).collect::<Vec<_>>());
         let job = pdfcraft_js::session::Job {
@@ -2011,6 +2033,9 @@ impl Session {
         let fields = pdfcraft_forms::fields(cos);
         validate_script_target(target, target_id, &fields)?;
         let states = std::sync::Arc::new(fields.iter().map(|f| crate::live_scripts::live_state(doc, cos, f, &runner.doc)).collect::<Vec<_>>());
+        // Started for a click on a button, or from the console: what the reader asked for.
+        let page_edits = page_edits(Invocation::Asked, target, target_id, &fields);
+        runner.doc.template_edits = page_edits.template_edits();
         let job = pdfcraft_js::session::Job {
             script: script.into(),
             event: target.map_or_else(
@@ -2025,8 +2050,6 @@ impl Session {
         };
         let receiver =
             doc.js_runtime.lock().map_err(|_| EditError::Invalid("script runtime unavailable".into()))?.start(job).map_err(EditError::Invalid)?;
-        // Started for a click on a button, or from the console: what the reader asked for.
-        let page_edits = page_edits(Invocation::Asked, target, target_id, &fields);
         Ok(PendingScript { id, link: false, generation: doc.generation, runtime: doc.js_runtime.clone(), states, page_edits, receiver })
     }
     /// Start link `index` on page `page` as [`Session::run_link_javascript`] runs it, without

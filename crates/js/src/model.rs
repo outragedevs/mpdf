@@ -187,10 +187,92 @@ pub struct DocInfo {
     pub xfa: bool,
     /// The page templates, with whether each is hidden (`this.templates`, #1429).
     pub templates: Vec<(String, bool)>,
+    /// The page of each of `templates`, in the same order (`None`: it has none), for the pages
+    /// the script sees once it has shown, hidden or copied one ([`DocInfo::template_request`]).
+    pub template_pages: Vec<Option<TemplatePage>>,
+    /// How many requests to show, hide or copy a template's page the document will carry out
+    /// for this run: none for a script that may not change the pages, whose pages then stay as
+    /// they are.
+    pub template_edits: usize,
     pub zoom: f64,
     pub runtime_highlight: bool,
     /// The document's layers (optional content groups), for `getOCGs`, in the viewer's order.
     pub layers: Vec<crate::Layer>,
+}
+
+/// The page of a page template (#1429), as the document has it when the script starts.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TemplatePage {
+    /// Whether the document lists the template as hidden.
+    pub hidden: bool,
+    /// The page's 0-based place among the document's pages, when it is one of them.
+    pub at: Option<usize>,
+    /// Its effective boxes as a page of the document, ordered as [`DocInfo::page_boxes`].
+    pub boxes: [[f64; 4]; 5],
+    /// Its clockwise rotation: 0, 90, 180 or 270.
+    pub rotation: i64,
+}
+
+impl DocInfo {
+    /// Make the pages what they will be once the document has carried out `request`, a
+    /// request to show, hide or copy a template's page: the script that asked sees the page
+    /// count, the page boxes and the bounds of `pageNum` it will leave behind, where it used to
+    /// see the old ones until it ended and could not go to the page it had just added.
+    ///
+    /// Only what the document will do is followed. A run that may not change the pages has no
+    /// `template_edits`, nor has one past its limit; laying a template over a page is not
+    /// supported and adds none; showing what is shown, hiding what is hidden and hiding the last
+    /// page change nothing. The current page keeps its number, held to the last page.
+    pub(crate) fn template_request(&mut self, request: &Request) {
+        let (name, hidden) = match request {
+            Request::SpawnTemplate { overlay: true, .. } => return,
+            Request::SpawnTemplate { name, .. } => (name, None),
+            Request::SetTemplateHidden { name, hidden } => (name, Some(*hidden)),
+            _ => return,
+        };
+        // Every such request counts against the limit, whether or not it changes anything.
+        let Some(left) = self.template_edits.checked_sub(1) else { return };
+        self.template_edits = left;
+        let Some(index) = self.templates.iter().position(|(n, _)| n == name) else { return };
+        let Some(Some(template)) = self.template_pages.get(index).cloned() else { return };
+        // Whether the page lists run alongside the count (a document read without them has none).
+        let listed = self.page_boxes.len() == self.num_pages && self.page_rotations.len() == self.num_pages;
+        let (added, removed) = match (request, hidden) {
+            (Request::SpawnTemplate { page, .. }, _) => (Some((*page).min(self.num_pages)), None),
+            (_, Some(false)) if template.hidden && template.at.is_none() => (Some(self.num_pages), None),
+            (_, Some(true)) if !template.hidden && self.num_pages > 1 => (None, template.at.filter(|at| *at < self.num_pages)),
+            _ => (None, None),
+        };
+        if let Some(at) = added {
+            if listed {
+                self.page_boxes.insert(at, template.boxes);
+                self.page_rotations.insert(at, template.rotation);
+            }
+            self.num_pages = self.num_pages.saturating_add(1);
+            for other in self.template_pages.iter_mut().flatten() {
+                other.at = other.at.map(|p| if p >= at { p.saturating_add(1) } else { p });
+            }
+            if hidden.is_some()
+                && let Some(Some(shown)) = self.template_pages.get_mut(index)
+            {
+                (shown.hidden, shown.at) = (false, Some(at));
+            }
+        }
+        if let Some(at) = removed {
+            if listed {
+                self.page_boxes.remove(at);
+                self.page_rotations.remove(at);
+            }
+            self.num_pages = self.num_pages.saturating_sub(1);
+            if let Some(Some(gone)) = self.template_pages.get_mut(index) {
+                (gone.hidden, gone.at) = (true, None);
+            }
+            for other in self.template_pages.iter_mut().flatten() {
+                other.at = other.at.map(|p| if p > at { p.saturating_sub(1) } else { p });
+            }
+            self.page = self.page.min(self.num_pages.saturating_sub(1));
+        }
+    }
 }
 
 /// The icon a script's message shows: `app.alert`'s `nIcon` and `xfa.host.messageBox`'s

@@ -104,6 +104,36 @@ fn a_script_adds_pages_from_a_template_renamed_or_shared() {
     assert_eq!(fields(&again, reopened), ["Extra", "Name", "P2.More.Extra"]);
 }
 
+/// A script that shows a template or adds a page from one sees the pages it will leave behind
+/// for the rest of its run: the page count, the new page's boxes, and `pageNum`, which reaches
+/// the new page. It used to see the old pages until it ended, so going to the page it had just
+/// added went to the last old one. What it sees is what the document then has.
+#[test]
+fn a_script_sees_the_pages_it_asked_for_before_it_ends() {
+    let (mut s, id) = open();
+    let script = "var t = getTemplate('More'); var seen = [this.numPages]; \
+        t.hidden = false; seen.push(this.numPages, this.getPageBox('Media', 1).join(' ')); \
+        this.pageNum = 1; seen.push(this.pageNum); \
+        t.spawn(0, true, false); seen.push(this.numPages); \
+        t.spawn(); seen.push(this.numPages); \
+        t.hidden = true; seen.push(this.numPages, this.pageNum); \
+        this.pageNum = 5; seen.push(this.pageNum); console.println(seen.join('|'));";
+    let o = s.run_javascript(id, script, None).unwrap();
+    assert_eq!(o.error, None);
+    // One page; two with the template shown, the second its size; three with a copy; an
+    // overlay adds none; two with the template hidden again, where page 1 is the last.
+    assert_eq!(o.console.first().map(String::as_str), Some("1|2|0 300 200 0|1|3|3|2|1|1"), "{:?}", o.console);
+    assert_eq!(pages(&s, id), 2, "the pages the script saw are the pages there are");
+    assert_eq!(o.requests.last(), Some(&pdfcraft_engine::js::Request::GoToPage(1)), "{:?}", o.requests);
+    // A script that may not change the pages keeps seeing the ones there are.
+    let (mut s, id) = open();
+    let script = "getTemplate('More').hidden = false; this.spawnPageFromTemplate('More', 1, false, false); this.pageNum = 1; \
+        console.println(this.numPages + '|' + this.pageNum);";
+    let o = s.run_javascript(id, script, Some("Name")).unwrap();
+    assert_eq!(o.console.first().map(String::as_str), Some("1|0"), "{:?}", o.console);
+    assert_eq!(pages(&s, id), 1);
+}
+
 /// Laying a template over a page isn't done yet: the script is told on the console, and the
 /// pages stay as they were.
 #[test]

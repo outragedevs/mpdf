@@ -194,7 +194,8 @@ impl Realm {
                 ctx,
                 "",
                 &Event::doc("Open"),
-                &job.doc,
+                // The document scripts get no page from a template, so they see none.
+                &DocInfo { template_edits: 0, ..job.doc.clone() },
                 job.fields.clone(),
                 crate::run::ScriptSetup {
                     doc_scripts: &scripts,

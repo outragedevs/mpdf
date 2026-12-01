@@ -511,12 +511,12 @@ pub(crate) fn template_object(ctx: &mut Context, name: &str) -> JsObject {
         if let Some(t) = h.doc.templates.iter_mut().find(|(n, _)| *n == name) {
             t.1 = hidden;
         }
-        h.request(Request::SetTemplateHidden { name, hidden });
+        template_request(&mut h, Request::SetTemplateHidden { name, hidden });
         Ok(JsValue::undefined())
     }
     fn spawn(_: &JsValue, args: &[JsValue], name: &JsString, c: &mut Context) -> JsResult<JsValue> {
         let request = spawn_request(name.to_std_string_escaped(), args, 0, c)?;
-        host(c)?.borrow_mut().request(request);
+        template_request(&mut host(c)?.borrow_mut(), request);
         Ok(JsValue::null())
     }
     let rw = Attribute::CONFIGURABLE | Attribute::ENUMERABLE;
@@ -529,6 +529,16 @@ pub(crate) fn template_object(ctx: &mut Context, name: &str) -> JsObject {
         .accessor(js_string!("hidden"), Some(get_hidden), Some(set_hidden), rw)
         .function(spawn, js_string!("spawn"), 4)
         .build()
+}
+
+/// Ask the document to show, hide or copy a template's page, and, when the request is one it
+/// will get (not one dropped for the run's limits), give the script the pages it will have
+/// then ([`crate::DocInfo::template_request`]): `numPages`, `getPageBox` and the pages `pageNum`
+/// reaches are read from them for the rest of the run.
+fn template_request(h: &mut super::host::Host, request: Request) {
+    if h.request(request.clone()) {
+        h.doc.template_request(&request);
+    }
 }
 
 /// The request for a page from template `name`, from `spawn`'s arguments starting at `first`:
@@ -576,6 +586,6 @@ pub(crate) fn spawn_page_from_template(_: &JsValue, args: &[JsValue], ctx: &mut 
         return Err(error(format!("there is no template named {name}")));
     }
     let request = spawn_request(name, args, first, ctx)?;
-    host(ctx)?.borrow_mut().request(request);
+    template_request(&mut host(ctx)?.borrow_mut(), request);
     Ok(JsValue::null())
 }

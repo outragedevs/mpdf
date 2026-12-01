@@ -2725,6 +2725,74 @@ fn hiding_and_showing_a_template_is_asked_for_and_read_back() {
     assert_eq!(o.console, ["false"]);
 }
 
+/// [`templated`] with two pages, the second the visible `Cover`, and the pages of both
+/// templates known: the hidden `More` is 50 by 60 and turned, and the run may change the pages.
+fn paged() -> DocInfo {
+    let boxes = |w: f64, h: f64| [[0.0, 0.0, w, h]; 5];
+    DocInfo {
+        num_pages: 2,
+        page_boxes: vec![boxes(200.0, 300.0), boxes(210.0, 310.0)],
+        page_rotations: vec![0, 0],
+        template_pages: vec![
+            Some(crate::TemplatePage { hidden: true, at: None, boxes: boxes(50.0, 60.0), rotation: 90 }),
+            Some(crate::TemplatePage { hidden: false, at: Some(1), boxes: boxes(210.0, 310.0), rotation: 0 }),
+        ],
+        template_edits: 3,
+        ..templated()
+    }
+}
+
+/// What a script reads of the pages after each thing it does to them.
+fn pages_seen(doc: &DocInfo, steps: &str) -> String {
+    let see = "var seen = []; function see() { var w = []; for (var i = 0; i < numPages; i++) w.push(getPageBox('Media', i)[2]); seen.push(w.join(',') + '@' + pageNum); }";
+    let script = format!("{see} {steps} console.println(seen.join(' '));");
+    let o = run(&script, &Event::field("Mouse Up", "agree", ""), doc, &fields(), &[], Limits::default());
+    assert_eq!(o.error, None);
+    o.console.concat()
+}
+
+/// A request the document will carry out changes the pages the script reads at once: the count,
+/// each page's box and the pages `pageNum` reaches. They used to stay as they were until the
+/// script ended, so a script could not go to the page it had just added.
+#[test]
+fn the_pages_follow_the_template_requests_the_document_will_carry_out() {
+    let more = "var more = getTemplate('More'), cover = getTemplate('Cover');";
+    // Shown, the template's page goes last, as tall as it is wide once turned; the script goes to it.
+    assert_eq!(pages_seen(&paged(), &format!("{more} see(); more.hidden = false; pageNum = 2; see();")), "200,210@0 200,210,60@2");
+    // A copy goes where it was asked for, or last when that is past the end.
+    assert_eq!(
+        pages_seen(&paged(), &format!("{more} more.spawn(1, true, false); see(); cover.spawn(99, true, false); see();")),
+        "200,60,210@0 200,60,210,210@0"
+    );
+    // Hidden, the page leaves from where it is, also after pages were added before it, and the
+    // current page is held to the last.
+    assert_eq!(
+        pages_seen(&paged(), &format!("{more} pageNum = 1; more.spawn(0, true, false); pageNum = 2; cover.hidden = true; see();")),
+        "60,200@1"
+    );
+    // Showing what is shown and hiding what is hidden change nothing, nor does an overlay.
+    assert_eq!(pages_seen(&paged(), &format!("{more} cover.hidden = false; more.hidden = true; more.spawn(); see();")), "200,210@0");
+    // The last page can't be hidden.
+    let one = DocInfo { num_pages: 1, page_boxes: vec![[[0.0, 0.0, 210.0, 310.0]; 5]], page_rotations: vec![0], ..paged() };
+    let mut one = one;
+    one.template_pages[1].as_mut().unwrap().at = Some(0);
+    assert_eq!(pages_seen(&one, &format!("{more} cover.hidden = true; see();")), "210@0");
+}
+
+/// Only what the document will do is followed: nothing for a run that may not change the pages,
+/// and nothing past the run's limit, though every request is still made.
+#[test]
+fn the_pages_stay_for_requests_the_document_will_refuse() {
+    let steps = "var more = getTemplate('More'); more.hidden = false; more.spawn(0, true, false); pageNum = 3; see();";
+    assert_eq!(pages_seen(&DocInfo { template_edits: 0, ..paged() }, steps), "200,210@1");
+    // Three are carried out (the overlay is none of them), the fourth is not.
+    let steps = "var more = getTemplate('More'); more.spawn(); for (var i = 0; i < 4; i++) more.spawn(0, true, false); see();";
+    assert_eq!(pages_seen(&paged(), steps), "60,60,60,200,210@0");
+    // A template whose page the document does not know adds none.
+    let unknown = DocInfo { template_pages: vec![], ..paged() };
+    assert_eq!(pages_seen(&unknown, "getTemplate('More').hidden = false; see();"), "200,210@0");
+}
+
 /// Page numbers that aren't one land on the first page or past the last, where the document
 /// clamps them.
 #[test]

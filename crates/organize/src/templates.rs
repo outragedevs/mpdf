@@ -32,6 +32,37 @@ pub fn templates(doc: &Document) -> Vec<Template> {
     named(b"Templates", true).chain(named(b"Pages", false)).collect()
 }
 
+/// The page of a template: where it is among the document's pages, and what it measures as one.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TemplatePage {
+    /// Its 0-based place in the page tree, when it is there.
+    pub at: Option<usize>,
+    /// Its effective boxes as a page of the document: media, crop, bleed, trim, art. A page kept
+    /// out of the tree is measured as it will be when shown or copied in ([`fallback_attributes`]).
+    pub boxes: [[f64; 4]; 5],
+    /// Its clockwise rotation: 0, 90, 180 or 270.
+    pub rotation: i64,
+}
+
+/// The page of each of [`templates`]' templates, in the same order; `None` for a name whose
+/// value is no page. This is what a script that shows, hides or copies a template's page needs
+/// to know the pages it will have (`this.numPages`, `getPageBox`) before it ends.
+pub fn template_pages(doc: &Document) -> Vec<Option<TemplatePage>> {
+    let order = walk(doc).unwrap_or_default();
+    let fallback = fallback_attributes(&order);
+    let page = |value: &Object| {
+        let page = value.as_ref().filter(|r| doc.get(*r).as_dict().is_some())?;
+        let at = order.iter().position(|(r, _)| *r == page);
+        let inherited = at.and_then(|at| order.get(at)).map_or(&fallback, |(_, inherited)| inherited);
+        let own = doc.get(page);
+        let rotate = own.as_dict().and_then(|d| d.get(b"Rotate")).or_else(|| inherited.get(b"Rotate"));
+        // As `pdfcraft_model::Page::rotation` reads it: a turn that is no multiple of 90 is none.
+        let rotation = rotate.and_then(|o| doc.resolve(o).as_int()).unwrap_or(0).rem_euclid(360);
+        Some(TemplatePage { at, boxes: crate::boxes::effective_boxes(doc, page, inherited), rotation: if rotation % 90 == 0 { rotation } else { 0 } })
+    };
+    [&b"Templates"[..], b"Pages"].iter().flat_map(|tree| entries(doc, tree)).filter(|(_, v)| v.as_ref().is_some()).map(|(_, v)| page(&v)).collect()
+}
+
 /// Add a copy of template `name`'s page as page `at` (0-based, clamped to the end), as
 /// JavaScript's `Template.spawn(at, rename, false)` does. With `rename`, the copy's fields are
 /// put under `P<at>.<name>`, so they are fields of their own; without it, they are more widgets
