@@ -20,7 +20,7 @@ impl Automation {
             "app" => true,
             m => return Err(bad(format!("unknown color_management {m:?}: printer (the printer manages colour) or app"))),
         };
-        let asked = ["color_profile", "rendering_intent", "black_point_compensation"].into_iter().find(|k| a.get(k).is_some());
+        let asked = ["color_profile", "rendering_intent", "black_point_compensation", "driver_color_off"].into_iter().find(|k| a.get(k).is_some());
         if !app {
             return match asked {
                 Some(k) => Err(bad(format!("{k} needs color_management app"))),

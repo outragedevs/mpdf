@@ -12598,10 +12598,22 @@ fn doc_print_with_app_managed_colour() {
         (json!({ "color_management": "app", "color_profile": "wide.icc", "rendering_intent": "vivid" }), "rendering_intent"),
         (json!({ "color_management": "app", "color_profile": "wide.icc", "as_image": false }), "as_image"),
         (json!({ "color_management": "driver" }), "color_management"),
+        (json!({ "driver_color_off": true }), "color_management app"),
     ] {
         match a.call("doc_print", &args(extra.clone())) {
             Err(ToolError::InvalidArgs(m)) => assert!(m.contains(says), "{extra}: {m}"),
             other => panic!("{extra}: {other:?}"),
+        }
+    }
+    // To a printer, the converted pages go only when the driver won't convert them again, which
+    // doc_print can't see to: without the caller's word the job is refused before anything is
+    // sent (this queue does not exist, and is never asked to print).
+    for unconfirmed in [json!({}), json!({ "driver_color_off": false })] {
+        let mut job = json!({ "doc": doc, "pages": "1", "dpi": 72, "printer": "No_Such_Queue_PdfCraft", "color_management": "app", "color_profile": "wide.icc" });
+        job.as_object_mut().unwrap().extend(unconfirmed.as_object().unwrap().clone());
+        match a.call("doc_print", &job) {
+            Err(ToolError::InvalidArgs(m)) => assert!(m.contains("driver_color_off true") && m.contains("second time"), "{m}"),
+            other => panic!("{unconfirmed}: {other:?}"),
         }
     }
     let listed = ok(&mut a, "print_color_profiles", json!({}));

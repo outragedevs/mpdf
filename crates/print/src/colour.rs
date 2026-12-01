@@ -3,8 +3,9 @@
 //! and optional black point compensation before the driver sees them. The default leaves colour
 //! to the printer, as before.
 //!
-//! The pages go as converted pictures, so the driver's own colour management should be off for
-//! the job; otherwise the printer converts them a second time.
+//! The pages go as converted pictures, so the driver's own colour management must be off for
+//! the job; otherwise the printer converts them a second time. No spooler option turns it off
+//! for every driver, so `doc_print` sends such a job only when its caller says it is off.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
