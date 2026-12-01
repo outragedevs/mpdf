@@ -108,6 +108,76 @@ struct PageAction {
     script: String,
 }
 
+/// How long a page action or timer may run before it is stopped: the script worker's limit,
+/// counted from when it was started, on the wall clock or on the caller's (whichever is
+/// reached first).
+const LIVE_SCRIPT_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// How long something the reader asked for (an edit, undo, a button's script, saving) waits
+/// for a page action or timer that is still running, so that it finds the document as that
+/// script left it ([`Session::settle_live_script`]).
+#[cfg(not(target_arch = "wasm32"))]
+const LIVE_SETTLE_WAIT: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Prompts one look answers for a page action or timer before it counts as still running: a
+/// script that asks without end must not hold the look.
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_PROMPTS_A_LOOK: usize = 64;
+
+/// A page action or timer the script worker is running while the viewer goes on drawing
+/// ([`Session::set_live_script_wait`]). The document's other page actions and timers wait for
+/// it, in order: its result is applied before the next is started.
+#[cfg(not(target_arch = "wasm32"))]
+struct LivePending {
+    receiver: std::sync::mpsc::Receiver<pdfcraft_js::interaction::InteractiveEvent>,
+    /// The fields as the script was given them.
+    states: std::sync::Arc<Vec<pdfcraft_js::FieldState>>,
+    /// The timer it is the run of; `None` for a page action.
+    timer: Option<u32>,
+    /// The realm it runs in and the document as it read it (its generation): its result is
+    /// for these, and is dropped once either is another.
+    runtime: Runtime,
+    generation: u64,
+    /// It ran because the scripts documents run on their own were turned on, not because a
+    /// caller asked for it by name: turned off while it runs, nothing it did is applied.
+    unasked: bool,
+    started: std::time::Instant,
+    /// When it was started on the caller's clock (milliseconds).
+    started_ms: f64,
+    /// Something the reader asked for has waited for it once ([`Session::settle_live_script`]):
+    /// nothing waits for it again, or every step of the reader's would wait while it runs.
+    waited_for: bool,
+}
+
+/// What a look found of the page action or timer a viewer does not wait for.
+#[derive(Clone, Copy, PartialEq)]
+enum Look {
+    /// None was running.
+    Idle,
+    /// It is still running.
+    Running,
+    /// It came to its end, in this look or before something the reader asked for.
+    Ended,
+}
+
+/// Count a script that came to its end in `run`: a page action, or a timer's run.
+fn count(run: &mut ScriptRun, page_action: bool) {
+    if page_action {
+        run.actions = run.actions.saturating_add(1);
+    } else {
+        run.ran = run.ran.saturating_add(1);
+    }
+}
+
+/// What became of a page action or timer that was started.
+enum Step {
+    /// It came to an end and what it did is applied; whether it ran away (it was stopped at
+    /// the limit and its realm is discarded).
+    Done { ran_away: bool },
+    /// The script worker is still running it.
+    Pending,
+}
+
 /// A timer of a document's scripts, on the caller's clock.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Due {
@@ -164,6 +234,13 @@ pub(crate) struct LiveView {
     clock: f64,
     /// Whether the caller has said what time it is yet ([`LiveView::look`]).
     clocked: bool,
+    /// The page action or timer the script worker is running now, for a viewer that does not
+    /// wait for it.
+    #[cfg(not(target_arch = "wasm32"))]
+    pending: Option<LivePending>,
+    /// What a page action or timer did that was brought to its end outside a look at the
+    /// document ([`Session::settle_live_script`]): handed to the caller at its next look.
+    settled: Option<ScriptRun>,
 }
 
 impl LiveView {
@@ -376,6 +453,29 @@ pub struct ScriptRun {
 impl ScriptRun {
     pub fn is_empty(&self) -> bool {
         self.output.is_empty() && self.pages.is_empty() && !self.edited && !self.layers
+    }
+
+    /// Put what `earlier` did before what this did.
+    fn after(&mut self, mut earlier: ScriptRun) {
+        std::mem::swap(self, &mut earlier);
+        let later = earlier;
+        self.output.alerts.extend(later.output.alerts);
+        self.output.say(later.output.console);
+        self.output.requests.extend(later.output.requests);
+        self.output.errors.extend(later.output.errors);
+        self.output.doc_errors.extend(later.output.doc_errors);
+        for page in later.pages {
+            if !self.pages.contains(&page) {
+                self.pages.push(page);
+            }
+        }
+        self.edited |= later.edited;
+        self.layers |= later.layers;
+        self.ran = self.ran.saturating_add(later.ran);
+        self.actions = self.actions.saturating_add(later.actions);
+        self.waiting = later.waiting;
+        self.held = later.held;
+        self.page_waits = later.page_waits;
     }
 }
 
@@ -670,6 +770,20 @@ impl Session {
         event: pdfcraft_js::Event,
         timer: Option<u32>,
     ) -> Result<(std::sync::Arc<Vec<pdfcraft_js::FieldState>>, Outcome), EditError> {
+        let (states, job) = self.live_job(id, script, event, timer)?;
+        let doc = self.get(id).ok_or(EditError::NoDocument)?;
+        let o = doc.js_runtime.lock().map_err(|_| EditError::Invalid("document script runtime is unavailable".into()))?.run(job, &[]);
+        Ok((states, o))
+    }
+
+    /// The job that runs a page action or timer of document `id`, and the fields it is given.
+    fn live_job(
+        &self,
+        id: DocId,
+        script: &str,
+        event: pdfcraft_js::Event,
+        timer: Option<u32>,
+    ) -> Result<(std::sync::Arc<Vec<pdfcraft_js::FieldState>>, pdfcraft_js::session::Job), EditError> {
         let doc = self.get(id).ok_or(EditError::NoDocument)?;
         let cos = doc.editor.as_ref().map(|e| e.cos.clone()).ok_or_else(|| EditError::ReadOnly(doc.read_only_reason.clone().unwrap_or_default()))?;
         let mut runner = crate::js::JsRunner::new(&cos, &doc.name, self.field_highlight);
@@ -692,8 +806,7 @@ impl Session {
             timer,
             unasked_layers: self.automatic_scripts,
         };
-        let o = doc.js_runtime.lock().map_err(|_| EditError::Invalid("document script runtime is unavailable".into()))?.run(job, &[]);
-        Ok((states, o))
+        Ok((states, job))
     }
 
     /// Run one page action or timer of document `id` and apply what it did. Fields it showed,
@@ -702,16 +815,272 @@ impl Session {
     /// again, so what it asks of the viewer (alerts, printing, navigation, links) goes to the
     /// console instead.
     ///
-    /// Returns whether the script ran away: it was stopped at the script worker's limit, and
-    /// its realm is discarded.
-    fn live_step(&mut self, id: DocId, script: &str, event: pdfcraft_js::Event, timer: Option<u32>, run: &mut ScriptRun) -> bool {
-        let (states, mut o) = match self.run_live(id, script, event, timer) {
+    /// For a caller that waits for its scripts ([`Session::set_live_script_wait`] not set: a
+    /// tool, a test, the browser) the script has come to its end when this returns. A viewer's
+    /// is started on the script worker and waited for no longer than the viewer said: past
+    /// that it is [`Step::Pending`], and [`Session::live_poll`] applies what it did once it
+    /// is done.
+    fn live_step(&mut self, id: DocId, script: &str, event: pdfcraft_js::Event, timer: Option<u32>, now_ms: f64, run: &mut ScriptRun) -> Step {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(wait) = self.live_wait {
+            let started = self.live_job(id, script, event, timer).and_then(|(states, job)| {
+                let doc = self.get(id).ok_or(EditError::NoDocument)?;
+                let mut runtime = doc.js_runtime.lock().map_err(|_| EditError::Invalid("document script runtime is unavailable".into()))?;
+                let receiver = runtime.start(job).map_err(EditError::Invalid)?;
+                Ok(LivePending {
+                    receiver,
+                    states,
+                    timer,
+                    runtime: doc.js_runtime.clone(),
+                    generation: doc.generation,
+                    unasked: !self.scripts_asked_for,
+                    started: std::time::Instant::now(),
+                    started_ms: now_ms,
+                    waited_for: false,
+                })
+            });
+            let pending = match started {
+                Ok(pending) => pending,
+                Err(e) => {
+                    run.output.errors.push(e.to_string());
+                    return Step::Done { ran_away: false };
+                }
+            };
+            let Some(doc) = self.docs.iter_mut().find(|d| d.id == id) else { return Step::Done { ran_away: false } };
+            doc.live.pending = Some(pending);
+            // No wait at all: the script is not looked for before the caller's next look, so
+            // that a caller who asks for that (a test) knows what it finds after this one.
+            if wait.is_zero() {
+                return Step::Pending;
+            }
+            return self.live_poll(id, now_ms, wait, run).unwrap_or(Step::Done { ran_away: false });
+        }
+        let _ = now_ms;
+        let (states, o) = match self.run_live(id, script, event, timer) {
             Ok(r) => r,
             Err(e) => {
                 run.output.errors.push(e.to_string());
-                return false;
+                return Step::Done { ran_away: false };
             }
         };
+        Step::Done { ran_away: self.live_finish(id, &states, o, timer, run) }
+    }
+
+    /// Whether document `id` has a page action or timer running that its viewer does not wait
+    /// for ([`Session::set_live_script_wait`]).
+    pub fn live_script_pending(&self, id: DocId) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        return self.get(id).is_some_and(|doc| doc.live.pending.is_some());
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = id;
+            false
+        }
+    }
+
+    /// Whether the script document `id`'s viewer does not wait for is a page action: it belongs
+    /// to the look at the page it was started in ([`Session::show_page_step`]), which is the
+    /// one that applies what it did. A look at the timers leaves it alone.
+    pub fn page_action_running(&self, id: DocId) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        return self.get(id).is_some_and(|doc| doc.live.pending.as_ref().is_some_and(|pending| pending.timer.is_none()));
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = id;
+            false
+        }
+    }
+
+    /// Look for the end of the page action or timer document `id`'s script worker is running,
+    /// for at most `wait`, at `now_ms` on the caller's clock; `None` when none is running.
+    ///
+    /// Its result is applied when it has come to an end in the realm and the working file it
+    /// was started with. If the document was edited since (an edit, undo, a reload), the realm
+    /// was replaced, or JavaScript or the scripts documents run on their own were turned off,
+    /// nothing of it is applied and that is said:
+    /// what it did was for a document that is no longer this one. One that has run for
+    /// [`LIVE_SCRIPT_LIMIT`] is stopped as any script is, and reported.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn live_poll(&mut self, id: DocId, now_ms: f64, wait: std::time::Duration, run: &mut ScriptRun) -> Option<Step> {
+        use pdfcraft_js::interaction::InteractiveEvent;
+        use std::sync::mpsc::{RecvTimeoutError, TryRecvError};
+        let js_off = self.js_off;
+        let automatic = self.automatic_scripts;
+        let doc = self.docs.iter_mut().find(|d| d.id == id)?;
+        let pending = doc.live.pending.take()?;
+        let kept_off = pending.unasked && !automatic;
+        let current = !js_off && !kept_off && doc.generation == pending.generation && std::sync::Arc::ptr_eq(&doc.js_runtime, &pending.runtime);
+        let looked = std::time::Instant::now();
+        // The script's end, `Err` when its worker is gone, `None` while it runs.
+        let mut prompts = 0usize;
+        let ended: Option<Result<Outcome, ()>> = loop {
+            if prompts >= MAX_PROMPTS_A_LOOK {
+                break None;
+            }
+            let left = wait.saturating_sub(looked.elapsed());
+            let got = if left.is_zero() || !current {
+                pending.receiver.try_recv().map_err(|e| matches!(e, TryRecvError::Disconnected))
+            } else {
+                pending.receiver.recv_timeout(left).map_err(|e| matches!(e, RecvTimeoutError::Disconnected))
+            };
+            match got {
+                Ok(InteractiveEvent::Complete(o)) => break Some(Ok(o)),
+                // A page action or timer has no one to answer it: as cancelled.
+                Ok(InteractiveEvent::Prompt(_, reply)) => {
+                    prompts += 1;
+                    let _ = reply.send(None);
+                }
+                Err(true) => break Some(Err(())),
+                Err(false) => break None,
+            }
+        };
+        let what = if pending.timer.is_some() { "timer" } else { "page action" };
+        if !current {
+            // The realm it ran in holds what it did there: it is not the document's any more.
+            if std::sync::Arc::ptr_eq(&doc.js_runtime, &pending.runtime) {
+                crate::js::replace_runtime(&mut doc.js_runtime);
+            }
+            let why = if js_off {
+                "JavaScript was turned off"
+            } else if kept_off {
+                "the scripts documents run on their own were turned off"
+            } else {
+                "the document changed"
+            };
+            run.output.errors.push(format!("A {what} was skipped: {why} while it ran, so nothing it did was applied"));
+            return Some(Step::Done { ran_away: false });
+        }
+        let over = pending.started.elapsed() >= LIVE_SCRIPT_LIMIT || now_ms - pending.started_ms >= LIVE_SCRIPT_LIMIT.as_secs_f64() * 1000.0;
+        let o = match ended {
+            Some(Ok(o)) => {
+                if let Ok(mut runtime) = pending.runtime.lock() {
+                    runtime.acknowledge_completion();
+                }
+                o
+            }
+            None if !over => {
+                doc.live.pending = Some(pending);
+                return Some(Step::Pending);
+            }
+            // Stopped as a script that is waited for is: its worker is let go, and the realm
+            // with it (`live_finish` discards it). A worker that is gone is stopped the same way.
+            _ => {
+                if let Ok(mut runtime) = pending.runtime.lock() {
+                    runtime.retire_timed_out_worker();
+                }
+                Outcome { execution_refused: true, error: Some("script worker did not complete within its limit".into()), ..Default::default() }
+            }
+        };
+        Some(Step::Done { ran_away: self.live_finish(id, &pending.states, o, pending.timer, run) })
+    }
+
+    /// Before something the reader asked for acts on document `id` (an edit, undo, a button's
+    /// or the console's script, the scripts around saving and printing): the page action or
+    /// timer its script worker is running is waited for, for [`LIVE_SETTLE_WAIT`] at most, and
+    /// what it did is applied, so that the reader's step comes after it and never in the
+    /// middle of it. What it showed is kept for the viewer's next look.
+    ///
+    /// One that is not done by then is left running, and is not waited for a second time. The
+    /// reader's step goes ahead on the document as it is: a script finds the worker busy and
+    /// says so, and an edit makes the working file another, so the result of the script still
+    /// running is dropped when it comes ([`Session::live_poll`]). Nothing of it is ever applied
+    /// in part.
+    pub(crate) fn settle_live_script(&mut self, id: DocId) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let no_wait = self.live_wait.is_some_and(|wait| wait.is_zero());
+            let Some(doc) = self.docs.iter_mut().find(|d| d.id == id) else { return };
+            let Some(pending) = &mut doc.live.pending else { return };
+            // A caller that waits for no script waits for none here.
+            let wait = if no_wait || std::mem::replace(&mut pending.waited_for, true) { std::time::Duration::ZERO } else { LIVE_SETTLE_WAIT };
+            let now_ms = doc.live.clock;
+            let page_action = pending.timer.is_none();
+            let mut run = ScriptRun::default();
+            if let Some(Step::Done { ran_away }) = self.live_poll(id, now_ms, wait, &mut run) {
+                count(&mut run, page_action);
+                self.live_step_done(id, ran_away, &mut run);
+            }
+            if let Some(doc) = self.docs.iter_mut().find(|d| d.id == id) {
+                if let Some(earlier) = doc.live.settled.take() {
+                    run.after(earlier);
+                }
+                if !run.is_empty() {
+                    doc.live.settled = Some(run);
+                }
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = id;
+    }
+
+    /// Whether the viewer waits for document scripts that run on their own, and how long.
+    ///
+    /// `None` (as a session starts): a page action or timer has come to its end when the call
+    /// that ran it returns, which is what a tool, the command line and a test need. `Some`: a
+    /// viewer, which draws on the thread that calls. The script runs on the document's script
+    /// worker and the call waits for it no longer than this; one that takes longer goes on
+    /// while the viewer draws ([`ScriptRun::held`]), and the next look applies what it did.
+    /// The document's other page actions and timers wait for it, in order. With no time at
+    /// all a script is never found done by the call that started it. In the browser, which has
+    /// one thread, this changes nothing.
+    pub fn set_live_script_wait(&mut self, wait: Option<std::time::Duration>) {
+        self.live_wait = wait;
+    }
+
+    /// At a look at document `id`: what a script settled since the last look did, and the end
+    /// of the one its script worker is running, if it has come.
+    ///
+    /// A script that ended is counted in `run` like one the look ran itself, and the look
+    /// starts nothing after it: the caller does what it asked for first (a viewer its zoom or
+    /// page), so that the next script reads the viewer as this one left it.
+    fn live_look(&mut self, id: DocId, now_ms: f64, run: &mut ScriptRun) -> Look {
+        let mut look = Look::Idle;
+        if let Some(settled) = self.docs.iter_mut().find(|d| d.id == id).and_then(|doc| doc.live.settled.take()) {
+            run.after(settled);
+            look = Look::Ended;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let page_action = self.page_action_running(id);
+            match self.live_poll(id, now_ms, std::time::Duration::ZERO, run) {
+                Some(Step::Pending) => return Look::Running,
+                Some(Step::Done { ran_away }) => {
+                    count(run, page_action);
+                    self.live_step_done(id, ran_away, run);
+                    look = Look::Ended;
+                }
+                None => {}
+            }
+        }
+        let _ = now_ms;
+        look
+    }
+
+    /// A page action or timer of document `id` came to its end: the page actions behind one
+    /// that ran away are given up.
+    fn live_step_done(&mut self, id: DocId, ran_away: bool, run: &mut ScriptRun) {
+        // An action that did not come to an end cost the script worker's whole limit. A page
+        // can queue thousands: the rest are given up, and that is said.
+        if ran_away
+            && let Some(doc) = self.docs.iter_mut().find(|d| d.id == id)
+            && !doc.live.queue.is_empty()
+        {
+            let left = std::mem::take(&mut doc.live.queue).len();
+            run.output.errors.push(format!("{left} more page actions were not run: one before them did not come to an end"));
+        }
+    }
+
+    /// Apply what a page action or timer of document `id` did (`o`, run with the fields
+    /// `states`). Returns whether it ran away.
+    fn live_finish(
+        &mut self,
+        id: DocId,
+        states: &std::sync::Arc<Vec<pdfcraft_js::FieldState>>,
+        mut o: Outcome,
+        timer: Option<u32>,
+        run: &mut ScriptRun,
+    ) -> bool {
+        let states = states.clone();
         let discard = o.execution_refused && !o.realm_untouched;
         let (shown, icons) = take_view_changes(&states, &mut o);
         if timer.is_some() {
@@ -886,6 +1255,19 @@ impl Session {
         if js_off || doc.xfa_template.is_some() {
             // Nothing runs: actions still waiting are not kept for when JavaScript is on again.
             doc.live.queue.clear();
+            self.live_look(id, now_ms, &mut run);
+            return run;
+        }
+        // What the script still running did, if it is done: before anything else is started,
+        // and with nothing started behind it in this look.
+        let look = self.live_look(id, now_ms, &mut run);
+        if look != Look::Idle {
+            run.held = look == Look::Running;
+            if let Some(doc) = self.docs.iter_mut().find(|d| d.id == id) {
+                run.waiting = doc.live.queue.len();
+                doc.live.change_waits = doc.live.page != Some(page);
+                run.page_waits = doc.live.change_waits && !run.held;
+            }
             return run;
         }
         if !self.automatic_scripts_pass() {
@@ -933,16 +1315,17 @@ impl Session {
                 target_id: action.target_id,
                 ..pdfcraft_js::Event::doc(action.event)
             };
-            let ran_away = self.live_step(id, &action.script, event, None, &mut run);
-            run.actions += 1;
-            // An action that did not come to an end cost the script worker's whole limit. A page
-            // can queue thousands: the rest are given up, and that is said.
-            if ran_away
-                && let Some(doc) = self.docs.iter_mut().find(|d| d.id == id)
-                && !doc.live.queue.is_empty()
-            {
-                let left = std::mem::take(&mut doc.live.queue).len();
-                run.output.errors.push(format!("{left} more page actions were not run: one before them did not come to an end"));
+            match self.live_step(id, &action.script, event, None, now_ms, &mut run) {
+                Step::Done { ran_away } => {
+                    run.actions += 1;
+                    self.live_step_done(id, ran_away, &mut run);
+                }
+                // The rest wait for it: nothing overtakes a page action. It is counted by
+                // the look that finds it done.
+                Step::Pending => {
+                    run.held = true;
+                    break;
+                }
             }
         }
         if let Some(doc) = self.docs.iter_mut().find(|d| d.id == id) {
@@ -992,6 +1375,17 @@ impl Session {
             let runtime = doc.js_runtime.clone();
             timers = !doc.live.timers(&runtime).is_empty();
         }
+        // What the script still running did, if it is done: before anything else is started.
+        // A page action's end is for the look at its page.
+        if self.page_action_running(id) {
+            run.held = true;
+            return run;
+        }
+        let look = self.live_look(id, now_ms, &mut run);
+        if look != Look::Idle {
+            run.held = look == Look::Running;
+            return run;
+        }
         if max > 0 && !self.runs_unasked(id, timers) {
             return run;
         }
@@ -1031,9 +1425,15 @@ impl Session {
             } else {
                 timers.remove(i);
             }
-            run.ran += 1;
             let event = pdfcraft_js::Event { kind: "App".into(), ..pdfcraft_js::Event::doc("Timer") };
-            self.live_step(id, "", event, Some(due.id), &mut run);
+            match self.live_step(id, "", event, Some(due.id), now_ms, &mut run) {
+                Step::Done { .. } => run.ran += 1,
+                // Counted by the look that finds it done; the timers behind it wait.
+                Step::Pending => {
+                    run.held = true;
+                    break;
+                }
+            }
         }
         run
     }

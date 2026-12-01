@@ -50,6 +50,9 @@ pub struct Session {
     /// show when the asked-for script is the one that starts the realm: asking for a page's
     /// actions or a hover script is not asking for those.
     pub(crate) scripts_asked_for: bool,
+    /// How long a call waits for a page action or timer it started; `None`: until it is done
+    /// ([`Session::set_live_script_wait`]).
+    pub(crate) live_wait: Option<std::time::Duration>,
     /// Preferences ▸ Date format, when not the default (see [`dates`]).
     pub(crate) date_format: Option<String>,
     /// Preferences ▸ Date format ▸ Language, when not following the interface language.

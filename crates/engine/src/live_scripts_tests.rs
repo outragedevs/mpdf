@@ -1247,3 +1247,210 @@ fn a_timer_a_field_script_sets_during_an_edit_is_kept() {
     assert_eq!(s.next_timer(id), Some(1240.0));
     assert_eq!(s.run_timers(id, 1240.0).ran, 1);
 }
+
+/// Looks at `id` as a viewer's frames do (its page actions, then its timers) until no page
+/// action or timer is running or waiting, and returns everything the looks reported. The
+/// script worker is another thread: the looks wait for it, not for a time.
+fn frames_until_idle(s: &mut Session, id: DocId, page: usize, now_ms: f64) -> super::ScriptRun {
+    let mut all = super::ScriptRun::default();
+    for _ in 0..100_000 {
+        let mut run = s.show_page_frame(id, page, now_ms);
+        std::mem::swap(&mut all, &mut run);
+        all.after(run);
+        if !s.live_script_pending(id) && s.page_actions_waiting(id) == 0 {
+            return all;
+        }
+        std::thread::sleep(std::time::Duration::from_micros(200));
+    }
+    panic!("the page's actions never came to an end: {all:?}");
+}
+
+/// One test at a time starts scripts that outlive a call: each holds script workers a moment
+/// longer than its documents, and the workers of a process are capped for every test in it.
+fn one_viewer_at_a_time() -> std::sync::MutexGuard<'static, ()> {
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    ONE.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// A viewer's session that waits `wait` for its scripts, with `bytes` open after `before` was
+/// done to it, and its first frame at page 0 and time `now_ms`.
+///
+/// The script workers of a process are capped, for every test running beside this one too, and
+/// a worker lives a moment longer than its document. A first frame that found no worker free
+/// says nothing about what is tested here: it is taken again with a new session.
+fn viewer(bytes: &[u8], wait: std::time::Duration, now_ms: f64, before: impl Fn(&mut Session, DocId)) -> (Session, DocId, super::ScriptRun) {
+    for _ in 0..10_000 {
+        let mut s = Session::new().with_automatic_scripts(true);
+        let id = s.open("viewed.pdf", None, Arc::new(bytes.to_vec()), None).unwrap();
+        before(&mut s, id);
+        s.set_live_script_wait(Some(wait));
+        let run = s.show_page_frame(id, 0, now_ms);
+        if !run.output.errors.iter().any(|e| e.contains("worker limit reached")) {
+            return (s, id, run);
+        }
+        drop(s);
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    panic!("no script worker came free");
+}
+
+/// A viewer that does not wait for its scripts gets its frame back while a page action still
+/// runs: here one that waits at a prompt, which only a later look answers, so it cannot be done
+/// by the look that started it. Nothing overtakes it (no page action, no timer), each action's
+/// result is applied before the next is started, and none runs twice.
+#[test]
+fn a_viewers_frame_returns_while_a_page_action_still_runs() {
+    let _one = one_viewer_at_a_time();
+    let own = "var order = []; app.setTimeOut('order.push(\"t\")', 0); app.response('wait'); order.push('own');";
+    let bytes = many_actions_pdf(3, own, |i| format!("order.push({i}); if ({i} == 1) app.response('again');"));
+    let (mut s, id, run) = viewer(&bytes, std::time::Duration::ZERO, 0.0, |_, _| {});
+    assert_eq!((run.actions, run.waiting, run.held), (0, 3, true), "started, and the frame is back: {run:?}");
+    assert!(s.live_script_pending(id));
+    // The time-out it set is not known yet, and no timer runs past a script still running.
+    let timers = s.run_timers(id, 50.0);
+    assert_eq!((timers.ran, timers.held), (0, true), "{timers:?}");
+    let all = frames_until_idle(&mut s, id, 0, 50.0);
+    assert!(all.output.errors.is_empty(), "{all:?}");
+    assert_eq!(all.actions, 4, "each counted once, by the look that found it done");
+    // The time-out waits for the page's actions, then runs (a timer's shortest delay later).
+    let mut ran = 0;
+    for _ in 0..100_000 {
+        ran += s.run_timers(id, 100.0).ran;
+        if ran > 0 && !s.live_script_pending(id) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_micros(200));
+    }
+    assert_eq!(ran, 1);
+    assert_eq!(s.run_timers(id, 100.0).ran, 0);
+    let order = s.run_javascript(id, "order.join(' ')", None).unwrap().result.unwrap_or_default();
+    assert_eq!(order, "own 0 1 2 t", "in the page's order, each once, the timer last");
+}
+
+/// A caller that sets no wait (a tool, the command line) has every action done when the call
+/// returns, as before: the same document as above, with nothing left running.
+#[test]
+fn a_caller_that_sets_no_wait_gets_its_page_actions_done() {
+    let own = "var order = []; app.response('wait'); order.push('own');";
+    let bytes = many_actions_pdf(3, own, |i| format!("order.push({i});"));
+    let mut s = Session::new().with_automatic_scripts(true);
+    let id = s.open("slow.pdf", None, Arc::new(bytes), None).unwrap();
+    let run = s.show_page(id, 0, 0.0);
+    assert_eq!((run.actions, run.waiting, run.held), (4, 0, false), "{run:?}");
+    assert!(!s.live_script_pending(id));
+    assert_eq!(s.run_javascript(id, "order.join(' ')", None).unwrap().result.as_deref(), Some("own 0 1 2"));
+}
+
+/// What a page action did is for the document it was started with. When the document was
+/// edited, or an edit undone, while it ran, nothing of it is applied and that is said; the
+/// reader's own step is whole either way.
+#[test]
+fn a_page_action_that_outlives_its_document_is_skipped_and_said() {
+    let _one = one_viewer_at_a_time();
+    let open = "app.response('wait'); getField('f0').value = 'late';";
+    let value = |s: &Session, id| s.get(id).unwrap().form.iter().find(|f| f.name == "f0").and_then(|f| f.value.first().cloned());
+    let edit = || crate::Edit::SetFieldValue { name: "f0".into(), value: crate::FieldValue::Text("mine".into()) };
+    for undo in [false, true] {
+        let (mut s, id, run) = viewer(&timer_pdf(open), std::time::Duration::ZERO, 0.0, |s, id| {
+            if undo {
+                s.apply(id, edit()).unwrap();
+            }
+        });
+        assert!(run.held, "undo {undo}: {run:?}");
+        assert!(s.live_script_pending(id));
+        if undo {
+            s.undo(id).unwrap();
+        } else {
+            s.apply(id, edit()).unwrap();
+        }
+        let all = frames_until_idle(&mut s, id, 0, 0.0);
+        assert!(all.output.errors.iter().any(|e| e.contains("was skipped") && e.contains("the document changed")), "undo {undo}: {all:?}");
+        assert!(!all.edited, "undo {undo}");
+        assert_eq!(value(&s, id).as_deref(), if undo { None } else { Some("mine") }, "undo {undo}: only the reader's step");
+        assert_eq!(s.get(id).unwrap().undo_depth(), if undo { 0 } else { 1 }, "undo {undo}");
+        // The realm it ran in is gone with it, and the worker takes scripts again.
+        for _ in 0..100_000 {
+            if s.run_javascript(id, "1", None).is_ok_and(|o| o.result.as_deref() == Some("1")) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_micros(200));
+        }
+        assert_eq!(s.run_javascript(id, "1 + 1", None).unwrap().result.as_deref(), Some("2"), "undo {undo}");
+    }
+}
+
+/// Closing the document, or turning JavaScript or the scripts documents run on their own off,
+/// while a page action runs ends it cleanly:
+/// nothing of it is applied, and the session goes on.
+#[test]
+fn a_page_action_still_running_ends_with_its_document_or_with_javascript() {
+    let _one = one_viewer_at_a_time();
+    let open = "app.response('wait'); getField('f0').value = 'late';";
+    let (mut s, closed, run) = viewer(&timer_pdf(open), std::time::Duration::ZERO, 0.0, |_, _| {});
+    assert!(run.held && s.live_script_pending(closed), "{run:?}");
+    s.close(closed);
+    assert!(s.get(closed).is_none() && !s.live_script_pending(closed));
+    assert!(s.show_page_frame(closed, 0, 0.0).is_empty(), "a look at a closed document does nothing");
+    drop(s);
+
+    let (mut s, off, run) = viewer(&timer_pdf(open), std::time::Duration::ZERO, 0.0, |_, _| {});
+    assert!(run.held && s.live_script_pending(off), "{run:?}");
+    s.set_javascript(false);
+    let run = s.show_page_frame(off, 0, 0.0);
+    assert!(!s.live_script_pending(off), "{run:?}");
+    assert!(run.output.errors.iter().any(|e| e.contains("was skipped") && e.contains("JavaScript was turned off")), "{run:?}");
+    assert!(!run.edited);
+    assert_eq!(s.get(off).unwrap().undo_depth(), 0);
+    assert!(s.get(off).unwrap().form.iter().all(|f| f.value.is_empty()));
+    drop(s);
+
+    // The scripts documents run on their own are turned off while one of them runs.
+    let (mut s, kept, run) = viewer(&timer_pdf(open), std::time::Duration::ZERO, 0.0, |_, _| {});
+    assert!(run.held && s.live_script_pending(kept), "{run:?}");
+    s.set_automatic_scripts(false);
+    let run = s.show_page_frame(kept, 0, 0.0);
+    assert!(!s.live_script_pending(kept), "{run:?}");
+    assert!(run.output.errors.iter().any(|e| e.contains("was skipped") && e.contains("run on their own were turned off")), "{run:?}");
+    assert_eq!(s.get(kept).unwrap().undo_depth(), 0);
+    assert!(s.get(kept).unwrap().form.iter().all(|f| f.value.is_empty()));
+}
+
+/// A page action that does not come to an end in time (here it asks more than the looks before
+/// the limit answer) is stopped at the script worker's limit, on the viewer's clock, and reported as one a caller waits for is; the actions behind it are given
+/// up. Until then the viewer's frames return.
+#[test]
+fn a_page_action_that_never_ends_is_stopped_at_the_limit_on_the_viewers_clock() {
+    let _one = one_viewer_at_a_time();
+    let bytes = many_actions_pdf(2, "for (var i = 0; i < 100000; i++) app.response('more');", |i| format!("order.push({i});"));
+    let (mut s, id, run) = viewer(&bytes, std::time::Duration::ZERO, 1_000.0, |_, _| {});
+    assert!(run.held, "{run:?}");
+    for now in [1_001.0, 6_000.0, 10_999.0] {
+        let run = s.show_page_frame(id, 0, now);
+        assert!(run.held && run.output.errors.is_empty() && s.live_script_pending(id), "at {now}: {run:?}");
+        assert_eq!(s.page_actions_waiting(id), 2);
+    }
+    let run = s.show_page_frame(id, 0, 11_000.0);
+    assert!(!s.live_script_pending(id));
+    assert!(run.output.errors.iter().any(|e| e.contains("did not complete within its limit")), "{run:?}");
+    assert!(run.output.errors.iter().any(|e| e.contains("2 more page actions were not run")), "{run:?}");
+    assert_eq!(s.page_actions_waiting(id), 0);
+}
+
+/// Something the reader asks for while a page action runs comes after it: the action is waited
+/// for a moment and what it did is applied first, as one step, and shown at the next look.
+#[test]
+fn what_the_reader_asks_for_comes_after_the_page_action_still_running() {
+    let _one = one_viewer_at_a_time();
+    let open = "console.println('opened'); getField('f0').value = 'first';";
+    // Waited for, but for so short a time that the frame does not depend on it being done.
+    let (mut s, id, mut seen) = viewer(&timer_pdf(open), std::time::Duration::from_nanos(1), 0.0, |_, _| {});
+    // The console's script reads the field as the page action left it.
+    assert_eq!(s.run_javascript(id, "getField('f0').value", None).unwrap().result.as_deref(), Some("first"));
+    assert!(!s.live_script_pending(id));
+    assert_eq!(s.get(id).unwrap().undo_depth(), 1);
+    let mut next = s.show_page_frame(id, 0, 0.0);
+    std::mem::swap(&mut seen, &mut next);
+    seen.after(next);
+    assert!(seen.edited && seen.output.console.iter().any(|l| l == "opened"), "what it did is shown, whichever look found it done: {seen:?}");
+    assert!(seen.output.errors.is_empty(), "{seen:?}");
+}

@@ -76,7 +76,8 @@ impl PdfCraftApp {
     /// all ([`Self::script_pane`]). With none waiting, the next change is `front`'s.
     pub(crate) fn page_actions_pane(&mut self, id: DocId, front: ScriptPane) -> ScriptPane {
         let session = &self.session;
-        self.page_action_panes.retain(|doc, _| session.page_actions_waiting(*doc) > 0);
+        // One still running is the pane's too: what it did is done there when it ends.
+        self.page_action_panes.retain(|doc, _| session.page_actions_waiting(*doc) > 0 || session.page_action_running(*doc));
         self.page_action_panes.get(&id).copied().unwrap_or(front)
     }
 

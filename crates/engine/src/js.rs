@@ -1329,6 +1329,9 @@ impl Session {
         if self.js_off {
             return JsOutput::default();
         }
+        // Saving and printing take the document after the page action or timer still running,
+        // if it is nearly done.
+        self.settle_live_script(id);
         let Some(doc) = self.get(id).filter(|d| d.info.xfa.is_none()) else { return JsOutput::default() };
         let scripts = doc.editor.as_ref().map(|e| pdfcraft_forms::document_action_scripts(&e.cos, event.trigger())).unwrap_or_default();
         if !self.runs_unasked(id, !scripts.is_empty()) {
@@ -1370,6 +1373,8 @@ impl Session {
         if self.js_off {
             return Err(EditError::Invalid("JavaScript is turned off (Preferences ▸ JavaScript)".into()));
         }
+        // A page action or timer still running comes first, if it is nearly done.
+        self.settle_live_script(id);
         self.follow_script_page(id);
         let doc = self.get(id).ok_or(EditError::NoDocument)?;
         let cos = doc.editor.as_ref().map(|e| e.cos.clone()).ok_or_else(|| EditError::ReadOnly(doc.read_only_reason.clone().unwrap_or_default()))?;
@@ -1992,6 +1997,7 @@ impl Session {
     /// unless the script failed: then nothing is committed and its requests are dropped. In a
     /// read-only document the requests apply and the changes are refused.
     pub fn run_link_javascript(&mut self, id: DocId, page: usize, index: usize, answers: &[Option<String>]) -> Result<Outcome, EditError> {
+        self.settle_live_script(id);
         let (job, states) = self.link_job(id, page, index)?;
         // The reader is where the link is: the next script reads that page too.
         self.read_at(id, page);
@@ -2065,6 +2071,7 @@ impl Session {
         if self.js_off {
             return Err(EditError::Invalid("JavaScript is disabled".into()));
         }
+        self.settle_live_script(id);
         self.follow_script_page(id);
         let doc = self.get(id).ok_or(EditError::NoDocument)?;
         let cos = &doc.editor.as_ref().ok_or_else(|| EditError::ReadOnly(doc.read_only_reason.clone().unwrap_or_default()))?.cos;
@@ -2106,6 +2113,7 @@ impl Session {
     /// Start link `index` on page `page` as [`Session::run_link_javascript`] runs it, without
     /// blocking on its prompts; [`Session::finish_javascript`] commits nothing if it failed.
     pub fn start_link_javascript(&mut self, id: DocId, page: usize, index: usize) -> Result<PendingScript, EditError> {
+        self.settle_live_script(id);
         let (job, states) = self.link_job(id, page, index)?;
         self.read_at(id, page);
         let doc = self.get(id).ok_or(EditError::NoDocument)?;
