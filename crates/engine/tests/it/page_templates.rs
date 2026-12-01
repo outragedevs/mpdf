@@ -190,3 +190,78 @@ fn a_text_field_sharing_a_buttons_name_may_not_change_the_pages() {
     assert_eq!(o.error, None);
     assert_eq!(pages(&s, id), 2, "the button's script shows the template's page");
 }
+
+/// [`form`] with a push button `Go` whose every action shows the template (press, release,
+/// pointer in and out, focus gained and lost), and a catalog that does so too on opening and
+/// before a save.
+fn pushy() -> Vec<u8> {
+    let show = "<< /S /JavaScript /JS (getTemplate('More').hidden = false;) >>";
+    let catalog = format!(
+        "<< /Type /Catalog /Pages 2 0 R /Names << /Templates 6 0 R >> /AcroForm << /Fields [7 0 R 10 0 R 11 0 R] /DA (/Helv 0 Tf 0 g) >> /OpenAction {show} /AA << /WS {show} >> >>"
+    );
+    let button = format!(
+        "<< /FT /Btn /Ff 65536 /T (Go) /Subtype /Widget /Rect [20 240 90 260] /P 3 0 R /AA << /U {show} /D {show} /E {show} /X {show} /Fo {show} /Bl {show} >> >>"
+    );
+    let bodies = [
+        catalog.as_str(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 200 300] >>",
+        "<< /Type /Page /Parent 2 0 R /Contents 4 0 R /Resources << /Font << /F1 9 0 R >> >> /Annots [10 0 R 11 0 R] >>",
+        "<< /Length 40 >>\nstream\nBT /F1 12 Tf 20 20 Td (Visible) Tj ET\nendstream",
+        "<< /Type /Template /Contents 8 0 R /Resources << /Font << /F1 9 0 R >> >> /Annots [7 0 R] >>",
+        "<< /Names [(More) 5 0 R] >>",
+        "<< /FT /Tx /T (Extra) /Subtype /Widget /Rect [20 100 180 120] /P 5 0 R >>",
+        "<< /Length 41 >>\nstream\nBT /F1 12 Tf 20 20 Td (Template) Tj ET\nendstream",
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        "<< /FT /Tx /T (Name) /Subtype /Widget /Rect [20 200 180 220] /P 3 0 R >>",
+        button.as_str(),
+    ];
+    pdf(&bodies)
+}
+
+/// Whether a script may change the pages is decided by how it came to run, not by the field it
+/// runs for: a push button's Focus action runs when the reader tabs to it, and its press, its
+/// Blur and the pointer passing over it are no more a request for a page than that. Only the
+/// release that activates the button is, with automatic scripts on or off.
+#[test]
+fn only_a_buttons_release_may_change_the_pages_not_its_other_actions() {
+    use pdfcraft_engine::FieldTrigger as T;
+    for automatic in [false, true] {
+        for trigger in [T::OnFocus, T::OnBlur, T::MouseDown, T::MouseEnter, T::MouseExit] {
+            let mut s = Session::new();
+            s.set_automatic_scripts(automatic);
+            let id = s.open("pushy.pdf", None, Arc::new(pushy()), None).expect("opens");
+            s.take_js_output(id);
+            let changed = s.field_trigger(id, "Go", 0, trigger).unwrap();
+            assert_eq!(pages(&s, id), 1, "{trigger:?} (automatic scripts {automatic}) added a page");
+            assert!(!changed && s.get(id).unwrap().templates()[0].hidden, "{trigger:?}: the template stays hidden");
+            // The pointer's passing runs nothing at all while automatic scripts are off.
+            let ran = automatic || !matches!(trigger, T::MouseEnter | T::MouseExit);
+            let told = s.take_js_output(id).console.iter().any(|l| l.contains("nobody asked for") && l.contains("may change the pages"));
+            assert_eq!(told, ran, "{trigger:?} (automatic scripts {automatic}): the script is told why");
+        }
+        let mut s = Session::new();
+        s.set_automatic_scripts(automatic);
+        let id = s.open("pushy.pdf", None, Arc::new(pushy()), None).expect("opens");
+        assert!(s.field_trigger(id, "Go", 0, T::MouseUp).unwrap());
+        assert_eq!(pages(&s, id), 2, "releasing the button shows the template (automatic scripts {automatic})");
+    }
+}
+
+/// The catalog's own actions (on opening, before a save) run with automatic scripts on, and
+/// nobody asked for them either: they have no field, which used to pass for the console's right.
+#[test]
+fn a_documents_own_actions_may_not_change_the_pages() {
+    let mut s = Session::new();
+    s.set_automatic_scripts(true);
+    let id = s.open("pushy.pdf", None, Arc::new(pushy()), None).expect("opens");
+    assert_eq!(pages(&s, id), 1, "the opening action added a page");
+    let told = |out: &pdfcraft_engine::js::JsOutput| out.console.iter().any(|l| l.contains("nobody asked for") && l.contains("may change the pages"));
+    assert!(told(&s.take_js_output(id)), "the opening action is told why");
+    let out = s.run_document_actions(id, pdfcraft_engine::js::DocumentScriptEvent::WillSave);
+    assert_eq!(pages(&s, id), 1, "the action before a save added a page");
+    assert!(told(&out), "{:?}", out.console);
+    assert!(s.get(id).unwrap().templates()[0].hidden);
+    // Asked for from the console, the same script does show the page.
+    s.run_javascript(id, "getTemplate('More').hidden = false;", None).unwrap();
+    assert_eq!(pages(&s, id), 2);
+}

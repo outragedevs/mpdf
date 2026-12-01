@@ -15,20 +15,55 @@ use crate::{DocId, Edit, EditError, Session};
 /// the document, so a script looping over `spawn` must not hold the app on a large file (#1429).
 const MAX_TEMPLATE_PAGES: usize = 100;
 
-/// Whether a script run for `target` may add or show pages from templates (#1429): only a push
-/// button's may, as for field scripts (`JsOutput`), and a document-level script with no target;
-/// a target naming another field is refused that (CodeRabbit on #5332).
+/// How a script came to run. It decides what the script may do to the pages: the field it runs
+/// for does not, since a push button has scripts nobody asks for too (its Focus and Blur
+/// actions, its Mouse Enter and Mouse Exit).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Invocation {
+    /// The reader asked for this script: a push button released (its Mouse Up action, or its
+    /// script run by name as a click runs it), a link clicked, or a script run from the console
+    /// or by a tool.
+    Asked,
+    /// The script runs around what the reader does or by the document's own doing: a field
+    /// gaining or losing the focus, the pointer pressed on it or passing over it, the catalog's
+    /// actions before saving or printing, page actions and timers.
+    Unasked,
+    /// Unasked as well, and part of opening the document: the catalog's opening action and the
+    /// document-level scripts. A reset that changes nothing then is no edit.
+    Opening,
+}
+
+/// Whether a script may add or show pages from templates (#1429), and when not, why.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PageEdits {
+    Allowed,
+    /// The reader asked for the script, but it runs for a field that is no push button.
+    NotAButton,
+    /// Nobody asked for the script ([`Invocation::Unasked`], [`Invocation::Opening`]).
+    Unasked,
+}
+
+/// Whether a script that came to run as `invocation` for `target` may add or show pages from
+/// templates (#1429). Only a script the reader asked for may: a page that appears or goes while
+/// the reader tabs through a form, moves the pointer or opens the file is the document acting by
+/// itself (`why/live-scripts-off.md`). Of those, a push button's may, as for field scripts
+/// (`JsOutput`), and one with no target (the console, a link); a target naming another field is
+/// refused that (CodeRabbit on #5332).
 ///
 /// The field asked about is the one the script runs for, its `event.target`: the field object
 /// `target_id` names ([`field_object_id`]), or without one the first field of the name, as the
 /// script realm resolves it. Not any field of the name: a text field sharing its name with a
 /// push button would borrow the button's right.
-fn may_change_pages(target: Option<&str>, target_id: Option<u64>, fields: &[pdfcraft_forms::Field]) -> bool {
-    let Some(name) = target else { return true };
-    fields
+fn page_edits(invocation: Invocation, target: Option<&str>, target_id: Option<u64>, fields: &[pdfcraft_forms::Field]) -> PageEdits {
+    if invocation != Invocation::Asked {
+        return PageEdits::Unasked;
+    }
+    let Some(name) = target else { return PageEdits::Allowed };
+    let button = fields
         .iter()
         .find(|f| f.name == name && target_id.is_none_or(|id| field_object_id(f.obj) == id))
-        .is_some_and(|f| f.kind == pdfcraft_forms::FieldKind::PushButton)
+        .is_some_and(|f| f.kind == pdfcraft_forms::FieldKind::PushButton);
+    if button { PageEdits::Allowed } else { PageEdits::NotAButton }
 }
 
 /// Reset writeback does two full passes (preview and commit); reject amplification before either.
@@ -1047,7 +1082,10 @@ impl Session {
         // Each action of a /Next chain runs on its own, as Acrobat runs them: one that fails
         // doesn't stop the next.
         for script in scripts {
-            let o = match self.run_javascript_job(id, &script, (Some(name), target_id), &[], Some(event), false) {
+            // Releasing the button on a widget is what activates it. Its other actions run around
+            // that (the press, the focus a click or Tab gives and takes, the pointer passing).
+            let invocation = if trigger == Trigger::MouseUp { Invocation::Asked } else { Invocation::Unasked };
+            let o = match self.run_javascript_job(id, &script, (Some(name), target_id), &[], Some(event), invocation) {
                 Ok(o) => o,
                 Err(e) => {
                     out.errors.push(e.to_string());
@@ -1132,11 +1170,11 @@ impl Session {
         target_id: Option<u64>,
         answers: &[Option<String>],
     ) -> Result<Outcome, EditError> {
-        self.run_javascript_job(id, script, (target, target_id), answers, None, false)
+        self.run_javascript_job(id, script, (target, target_id), answers, None, Invocation::Asked)
     }
 
     pub(crate) fn run_opening_javascript(&mut self, id: DocId) -> Result<Outcome, EditError> {
-        self.run_javascript_job(id, "", (None, None), &[], None, true)
+        self.run_javascript_job(id, "", (None, None), &[], None, Invocation::Opening)
     }
 
     /// Opening document `id`: its document-level scripts run once, then the catalog
@@ -1196,7 +1234,8 @@ impl Session {
     fn run_actions(&mut self, id: DocId, event: DocumentScriptEvent, scripts: &[String]) -> JsOutput {
         let mut out = JsOutput::default();
         for script in scripts {
-            match self.run_javascript_job(id, script, (None, None), &[], Some(event.name()), event == DocumentScriptEvent::CatalogOpen) {
+            let invocation = if event == DocumentScriptEvent::CatalogOpen { Invocation::Opening } else { Invocation::Unasked };
+            match self.run_javascript_job(id, script, (None, None), &[], Some(event.name()), invocation) {
                 Ok(o) => out.absorb(&o),
                 Err(e) => out.errors.push(format!("{} script: {e}", event.name())),
             }
@@ -1205,9 +1244,11 @@ impl Session {
         out
     }
 
-    /// Run an explicitly dispatched PDF document action in the document's retained runtime.
+    /// Run an explicitly dispatched PDF document action in the document's retained runtime. It
+    /// runs as that action does, with the action's event, and may do to the pages what the action
+    /// may: nothing ([`Invocation::Unasked`]).
     pub fn run_document_script_event(&mut self, id: DocId, event: DocumentScriptEvent, script: &str) -> Result<Outcome, EditError> {
-        self.run_javascript_job(id, script, (None, None), &[], Some(event.name()), false)
+        self.run_javascript_job(id, script, (None, None), &[], Some(event.name()), Invocation::Unasked)
     }
 
     /// Route generated XFA clicks to the XFA engine, or run a synchronous AcroForm job and apply its outcome.
@@ -1218,7 +1259,7 @@ impl Session {
         (target, target_id): (Option<&str>, Option<u64>),
         answers: &[Option<String>],
         event_name: Option<&'static str>,
-        opening: bool,
+        invocation: Invocation,
     ) -> Result<Outcome, EditError> {
         if self.js_off {
             return Err(EditError::Invalid("JavaScript is turned off (Preferences ▸ JavaScript)".into()));
@@ -1270,7 +1311,8 @@ impl Session {
             answers,
         );
         let discard = o.execution_refused && !o.realm_untouched;
-        let result = self.apply_script_outcome(id, &states, o, opening, may_change_pages(target, target_id, &fields));
+        let opening = invocation == Invocation::Opening;
+        let result = self.apply_script_outcome(id, &states, o, opening, page_edits(invocation, target, target_id, &fields));
         if discard || result.is_err() {
             self.invalidate_javascript(id);
         }
@@ -1284,7 +1326,7 @@ impl Session {
         states: &[pdfcraft_js::FieldState],
         mut o: Outcome,
         opening: bool,
-        may_change_pages: bool,
+        page_edits: PageEdits,
     ) -> Result<Outcome, EditError> {
         if o.execution_refused {
             o.changed.clear();
@@ -1321,9 +1363,9 @@ impl Session {
             Some(editor.cos.clone())
         };
         // Pages from templates go in the same undo step, after the field changes (#1429). Only a
-        // push button may change the pages, as for field scripts (`JsOutput`); a target that
-        // names another field is refused that (CodeRabbit on #5332, [`may_change_pages`]).
-        let button = may_change_pages;
+        // script the reader asked for may change the pages, and of those only a push button's or
+        // one with no field ([`page_edits`]).
+        let button = page_edits == PageEdits::Allowed;
         let mut pages = Vec::new();
         let (mut over, mut overlaid, mut not_button) = (false, None, false);
         for r in std::mem::take(&mut o.requests) {
@@ -1341,7 +1383,17 @@ impl Session {
             o.console.push(format!("Laying template {name} over an existing page isn't supported yet; ask for a new page (bOverlay false)"));
         }
         if not_button {
-            o.console.push("A field script asked to add or show a page from a template; only a button may change the pages".into());
+            o.console.push(
+                match page_edits {
+                    PageEdits::Unasked => {
+                        "A script nobody asked for (a focus, pointer, page or document action, or a timer) asked to add or show a page from a template; only a button's click, a link or the console may change the pages"
+                    }
+                    PageEdits::NotAButton | PageEdits::Allowed => {
+                        "A field script asked to add or show a page from a template; only a button may change the pages"
+                    }
+                }
+                .into(),
+            );
         }
         if over {
             o.console.push(format!("A script may add or show at most {MAX_TEMPLATE_PAGES} pages from templates at a time; the rest were left out"));
@@ -1821,8 +1873,8 @@ impl Session {
         drop_failed_link_effects(&mut o);
         self.keep_read_only_link_requests(id, &states, &mut o);
         let discard = o.execution_refused && !o.realm_untouched;
-        // A link's script has the document as its target, as a document script does.
-        let result = self.apply_script_outcome(id, &states, o, false, may_change_pages(None, None, &[]));
+        // A link the reader clicked: its script has the document as its target, as the console's does.
+        let result = self.apply_script_outcome(id, &states, o, false, page_edits(Invocation::Asked, None, None, &[]));
         if discard || result.is_err() {
             self.invalidate_javascript(id);
         }
@@ -1857,8 +1909,8 @@ pub struct PendingScript {
     generation: u64,
     runtime: Runtime,
     states: std::sync::Arc<Vec<pdfcraft_js::FieldState>>,
-    /// Whether the script may add or show pages from templates ([`may_change_pages`]).
-    may_change_pages: bool,
+    /// Whether the script may add or show pages from templates ([`page_edits`]).
+    page_edits: PageEdits,
     pub receiver: std::sync::mpsc::Receiver<pdfcraft_js::interaction::InteractiveEvent>,
 }
 #[cfg(not(target_arch = "wasm32"))]
@@ -1905,8 +1957,9 @@ impl Session {
         };
         let receiver =
             doc.js_runtime.lock().map_err(|_| EditError::Invalid("script runtime unavailable".into()))?.start(job).map_err(EditError::Invalid)?;
-        let may_change_pages = may_change_pages(target, target_id, &fields);
-        Ok(PendingScript { id, link: false, generation: doc.generation, runtime: doc.js_runtime.clone(), states, may_change_pages, receiver })
+        // Started for a click on a button, or from the console: what the reader asked for.
+        let page_edits = page_edits(Invocation::Asked, target, target_id, &fields);
+        Ok(PendingScript { id, link: false, generation: doc.generation, runtime: doc.js_runtime.clone(), states, page_edits, receiver })
     }
     /// Start link `index` on page `page` as [`Session::run_link_javascript`] runs it, without
     /// blocking on its prompts; [`Session::finish_javascript`] commits nothing if it failed.
@@ -1915,9 +1968,9 @@ impl Session {
         let doc = self.get(id).ok_or(EditError::NoDocument)?;
         let receiver =
             doc.js_runtime.lock().map_err(|_| EditError::Invalid("script runtime unavailable".into()))?.start(job).map_err(EditError::Invalid)?;
-        // A link's script has the document as its target, as a document script does.
-        let may_change_pages = may_change_pages(None, None, &[]);
-        Ok(PendingScript { id, link: true, generation: doc.generation, runtime: doc.js_runtime.clone(), states, may_change_pages, receiver })
+        // A link the reader clicked: its script has the document as its target, as the console's does.
+        let page_edits = page_edits(Invocation::Asked, None, None, &[]);
+        Ok(PendingScript { id, link: true, generation: doc.generation, runtime: doc.js_runtime.clone(), states, page_edits, receiver })
     }
     /// Discard only the captured runtime, preserving a newer realm created by an intervening edit.
     pub fn discard_javascript(&mut self, p: &PendingScript) {
@@ -1952,7 +2005,7 @@ impl Session {
             self.keep_read_only_link_requests(p.id, &p.states, &mut out);
         }
         let discard = out.execution_refused && !out.realm_untouched;
-        let result = self.apply_script_outcome(p.id, &p.states, out, false, p.may_change_pages);
+        let result = self.apply_script_outcome(p.id, &p.states, out, false, p.page_edits);
         if discard || result.is_err() {
             self.invalidate_javascript(p.id);
         }
