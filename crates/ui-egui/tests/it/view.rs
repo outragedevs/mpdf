@@ -1909,175 +1909,100 @@ fn highlight_fields_leaves_push_buttons_alone() {
     assert_eq!(tinted, 1, "only the text field is tinted");
 }
 
-/// A page whose open action starts an interval writing a counter into the console.
-const PAGE_TIMER: &[u8] = b"%PDF-1.7
-1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj
-2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 300 400] >> endobj
-3 0 obj << /Type /Page /Parent 2 0 R /AA << /O << /S /JavaScript /JS (var n = 0; app.setInterval\\('n++', 10\\);) >> >> >> endobj
-trailer << /Root 1 0 R >>
-%%EOF";
-
-/// Scripts a document runs on its own are off unless the preference turns them on: the viewer
-/// runs no page action and no timer, the notice bar says that the document has such scripts,
-/// and the preference is kept between runs (anything but a saved `true` leaves it off).
-#[test]
-fn the_viewer_runs_no_page_action_until_the_preference_turns_them_on() {
-    let saved = |app: &PdfCraftApp| serde_json::from_str::<serde_json::Value>(&app.persist()).unwrap()["automatic_scripts"].clone();
-    let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_eframe(|_cc| {
-        let mut app = PdfCraftApp::new();
-        app.set_option("language", "en").unwrap();
-        app.open_bytes("timer.pdf", None, PAGE_TIMER.to_vec()).expect("opens");
-        app
-    });
-    h.run_steps(4);
-    let id = h.state().views[0].id;
-    assert_eq!(saved(h.state()), false, "off by default");
-    assert!(h.state_mut().session.next_timer(id).is_none(), "the page's open action did not run");
-    assert_eq!(h.state_mut().session.run_javascript(id, "typeof n", None).expect("runs").result.as_deref(), Some("undefined"));
-    h.get_by_label_contains("This document has scripts that run by themselves");
-
-    h.state_mut().session.set_automatic_scripts(true);
-    h.run_steps(3);
-    assert!(h.state_mut().session.next_timer(id).is_some(), "turned on, the page is read");
-    assert!(h.query_by_label_contains("This document has scripts that run by themselves").is_none());
-
-    let mut restored = PdfCraftApp::new();
-    restored.restore(&h.state().persist());
-    assert_eq!(saved(&restored), true);
-    for unset in ["{}", "{\"automatic_scripts\":null}", "{\"automatic_scripts\":\"true\"}", "{\"automatic_scripts\":1}"] {
-        restored.restore(unset);
-        assert_eq!(saved(&restored), false, "{unset}");
-        restored.session.set_automatic_scripts(true);
-    }
-    // Settings that can't be read leave a starting app as it is: off.
-    let mut fresh = PdfCraftApp::new();
-    fresh.restore("not json");
-    assert_eq!(saved(&fresh), false);
-}
-
-/// The viewer runs the open action of the page being read, and its timers as they fall due.
-#[test]
-fn the_viewer_runs_the_pages_open_action_and_its_timers() {
-    let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_eframe(|_cc| {
-        let mut app = PdfCraftApp::new();
-        app.set_option("language", "en").unwrap();
-        // The page's own scripts run only with this on (off by default in this fork).
-        app.session.set_automatic_scripts(true);
-        app.open_bytes("timer.pdf", None, PAGE_TIMER.to_vec()).expect("opens");
-        app
-    });
-    h.run_steps(2);
-    let id = h.state().views[0].id;
-    assert!(h.state_mut().session.next_timer(id).is_some(), "the page's open action set the interval");
-    std::thread::sleep(std::time::Duration::from_millis(30));
-    h.run_steps(4);
-    let n = h.state_mut().session.run_javascript(id, "n", None).expect("runs").result;
-    assert!(n.as_deref().and_then(|n| n.parse::<u32>().ok()).is_some_and(|n| n >= 1), "the interval ran: {n:?}");
-}
-
-/// Under a dialog nothing acts on the document: the page's open action waits until it closes.
-#[test]
-fn page_actions_and_timers_wait_under_a_dialog() {
-    let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_eframe(|_cc| {
-        let mut app = PdfCraftApp::new();
-        app.set_option("language", "en").unwrap();
-        // The page's own scripts run only with this on (off by default in this fork).
-        app.session.set_automatic_scripts(true);
-        app.open_bytes("timer.pdf", None, PAGE_TIMER.to_vec()).expect("opens");
-        app.dialog = Some(pdfcraft_ui_egui::Dialog::Shortcuts);
-        app
-    });
-    h.run_steps(3);
-    let id = h.state().views[0].id;
-    assert!(h.state_mut().session.next_timer(id).is_none(), "the open action waits under the dialog");
-    h.state_mut().dialog = None;
-    h.run_steps(2);
-    assert!(h.state_mut().session.next_timer(id).is_some(), "and runs once it closes");
-}
-
-/// Three pages: the first's open action starts an interval counting `n`; the second's open
-/// action goes on to the third, and its close action stops the interval.
-const PAGE_HOP: &[u8] = b"%PDF-1.7
-1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj
-2 0 obj << /Type /Pages /Kids [3 0 R 4 0 R 5 0 R] /Count 3 /MediaBox [0 0 300 400] >> endobj
-3 0 obj << /Type /Page /Parent 2 0 R /AA << /O << /S /JavaScript /JS (var n = 0; var t = app.setInterval\\('n++', 10\\);) >> >> >> endobj
-4 0 obj << /Type /Page /Parent 2 0 R /AA << /O << /S /JavaScript /JS (this.pageNum = 2;) >> /C << /S /JavaScript /JS (app.clearInterval\\(t\\);) >> >> >> endobj
-5 0 obj << /Type /Page /Parent 2 0 R >> endobj
-trailer << /Root 1 0 R >>
-%%EOF";
-
-/// A page whose open action goes to another page runs no timer before its close action: the
-/// interval that close action stops doesn't run in between.
-#[test]
-fn timers_wait_for_the_page_a_page_action_goes_to() {
-    let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_eframe(|_cc| {
-        let mut app = PdfCraftApp::new();
-        app.set_option("language", "en").unwrap();
-        // The page's own scripts run only with this on (off by default in this fork).
-        app.session.set_automatic_scripts(true);
-        app.open_bytes("hop.pdf", None, PAGE_HOP.to_vec()).expect("opens");
-        app
-    });
-    h.run_steps(2);
-    let id = h.state().views[0].id;
-    assert!(h.state_mut().session.next_timer(id).is_some(), "the first page's open action set the interval");
-    let count = |h: &mut Harness<'static, PdfCraftApp>| h.state_mut().session.run_javascript(id, "n", None).expect("runs").result;
-    let before = count(&mut h);
-    std::thread::sleep(std::time::Duration::from_millis(30));
-    h.state_mut().views[0].go_to_page(1);
-    h.run_steps(4);
-    assert_eq!(h.state().views[0].current, 2, "the second page's open action went on");
-    assert_eq!(h.state_mut().session.next_timer(id), None, "and its close action stopped the interval");
-    assert_eq!(count(&mut h), before, "which didn't run in between");
-}
-
-/// Two pages: the second's open action notes the zoom and field highlight it reads, and sets a
-/// time-out that notes them again.
-const PAGE_READS_VIEW: &[u8] = b"%PDF-1.7
-1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj
+/// A document full of scripts that would run by themselves: as it opens, as a page is shown or
+/// left, around saving and printing, as the pointer passes over a field, and on timers.
+const SELF_RUNNING: &[u8] = b"%PDF-1.7
+1 0 obj << /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [6 0 R] /DA (/Helv 10 Tf 0 g) >> /OpenAction 7 0 R /Names << /JavaScript << /Names [(init) 7 0 R] >> >> /AA << /WC 7 0 R /WS 7 0 R /DS 7 0 R /WP 7 0 R /DP 7 0 R >> >> endobj
 2 0 obj << /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 /MediaBox [0 0 300 400] >> endobj
-3 0 obj << /Type /Page /Parent 2 0 R >> endobj
-4 0 obj << /Type /Page /Parent 2 0 R /AA << /O << /S /JavaScript /JS (var seen = this.zoom + ' ' + app.runtimeHighlight; var later = ''; app.setTimeOut\\('later = this.zoom + \" \" + app.runtimeHighlight', 10\\);) >> >> >> endobj
+3 0 obj << /Type /Page /Parent 2 0 R /Annots [6 0 R] /AA << /O 7 0 R /C 7 0 R >> >> endobj
+4 0 obj << /Type /Page /Parent 2 0 R /Annots [5 0 R] /AA << /O 7 0 R /C 7 0 R >> >> endobj
+5 0 obj << /Type /Annot /Subtype /Link /Rect [50 100 250 130] /Border [0 0 0] /Dest [3 0 R /Fit] /AA << /E 7 0 R /X 7 0 R /PO 7 0 R /PC 7 0 R /PV 7 0 R /PI 7 0 R >> >> endobj
+6 0 obj << /Type /Annot /Subtype /Widget /FT /Tx /T (log) /V () /Rect [50 200 250 300] /P 3 0 R /F 4 /AA << /E 7 0 R /X 7 0 R /PO 7 0 R /PC 7 0 R /PV 7 0 R /PI 7 0 R >> >> endobj
+7 0 obj << /S /JavaScript /JS (getField\\('log'\\).value += 'ran;'; app.alert\\('ran'\\); console.println\\('ran'\\); this.zoom = 250; this.print\\(\\); app.setInterval\\('1', 10\\);) >> endobj
 trailer << /Root 1 0 R >>
 %%EOF";
 
-/// Page actions and timers read the viewer as it is when they run (its zoom, its field
-/// highlight), not as it was at the last click: no button or link has been pressed here.
+/// The document is opened, its pages are turned, the pointer passes over its field, time goes
+/// by, and its tab is closed: no script runs. Nothing is shown or said, the view stays, the
+/// document is not changed, no frame is asked for, and nothing is asked on closing. Filling in a
+/// field and the console work as ever.
 #[test]
-fn page_actions_and_timers_read_the_viewers_zoom_and_highlight_as_they_are() {
+fn a_document_runs_none_of_its_scripts_by_itself() {
     let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_eframe(|_cc| {
         let mut app = PdfCraftApp::new();
         app.set_option("language", "en").unwrap();
-        // The page's own scripts run only with this on (off by default in this fork).
-        app.session.set_automatic_scripts(true);
-        app.open_bytes("reads.pdf", None, PAGE_READS_VIEW.to_vec()).expect("opens");
+        app.open_bytes("full.pdf", None, SELF_RUNNING.to_vec()).expect("opens");
+        app.set_option("left", "closed").unwrap();
         app
     });
-    h.run_steps(2);
+    for _ in 0..20 {
+        h.run_steps(2);
+    }
     let id = h.state().views[0].id;
-    h.state_mut().views[0].set_zoom(2.0);
-    h.state_mut().views[0].highlight_fields = true;
-    h.state_mut().views[0].go_to_page(1);
-    h.run_steps(3);
-    assert_eq!(h.state().views[0].zoom, 2.0);
-    let read = |h: &mut Harness<'static, PdfCraftApp>, name: &str| h.state_mut().session.run_javascript(id, name, None).expect("runs").result;
-    assert_eq!(read(&mut h, "seen"), Some("200 true".into()), "the page action reads the view it runs in");
-    h.state_mut().views[0].set_zoom(3.0);
-    h.state_mut().views[0].highlight_fields = false;
-    std::thread::sleep(std::time::Duration::from_millis(30));
-    h.run_steps(3);
-    assert_eq!(read(&mut h, "later"), Some("300 false".into()), "and so does the timer it set");
+    let zoom = h.state().views[0].zoom;
+    let untouched = |h: &Harness<'static, PdfCraftApp>, when: &str| {
+        let s = h.state();
+        let doc = s.session.get(id).unwrap();
+        assert_eq!(doc.form[0].value.join(""), "", "{when}");
+        assert!(!doc.dirty && doc.edit_generation() == 0, "{when}");
+        assert!(s.js_console.log.is_empty() && s.toast.is_none() && s.dialog.is_none(), "{when}: {:?}", s.js_console.log);
+        assert!((s.views[0].zoom - zoom).abs() < f32::EPSILON, "{when}");
+    };
+    untouched(&h, "opened");
+    let field = {
+        let s = h.state();
+        let doc = s.session.get(id).unwrap();
+        pdfcraft_ui_egui::forms_ui::field_screen_rect(&s.views[0], &doc.info, &doc.form[0], 0).expect("on screen").center()
+    };
+    for at in [field, field + egui::vec2(20.0, 0.0), field + egui::vec2(0.0, 300.0)] {
+        h.hover_at(at);
+        h.run_steps(4);
+    }
+    untouched(&h, "hovered");
+    h.hover_at(egui::pos2(1.0, 1.0));
+    for page in [1, 0, 1] {
+        h.state_mut().views[0].go_to_page(page);
+        for _ in 0..20 {
+            h.run_steps(2);
+        }
+        assert_eq!(h.state().views[0].current, page);
+        untouched(&h, "turned a page");
+    }
+    // Long after any timer would have fallen due, the window is at rest.
+    std::thread::sleep(std::time::Duration::from_millis(60));
+    let mut delay = std::time::Duration::ZERO;
+    for _ in 0..400 {
+        h.run_steps(1);
+        delay = h.output().viewport_output.get(&egui::ViewportId::ROOT).map_or(std::time::Duration::MAX, |v| v.repaint_delay);
+        if delay >= std::time::Duration::from_millis(500) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(delay >= std::time::Duration::from_millis(500), "no frame is asked for: {delay:?}");
+    untouched(&h, "waited");
+    h.state_mut().request_close_tab(0);
+    h.run_steps(2);
+    assert!(h.state().views.is_empty() && h.state().session.get(id).is_none(), "nothing to ask about");
+    assert!(h.state().js_console.log.is_empty() && h.state().toast.is_none());
 }
 
-/// A text field, with a default appearance for its editor.
-const FIELD_TIMER: &[u8] = b"%PDF-1.7
-1 0 obj << /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R] /DA (/Helv 10 Tf 0 g) /DR << /Font << /Helv 5 0 R >> >> >> >> endobj
-2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 300 400] >> endobj
-3 0 obj << /Type /Page /Parent 2 0 R /Annots [4 0 R] >> endobj
-4 0 obj << /Type /Annot /Subtype /Widget /FT /Tx /T (clock) /Rect [50 100 250 130] /P 3 0 R /F 4 >> endobj
-5 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >> endobj
-trailer << /Root 1 0 R >>
-%%EOF";
+/// Settings written by a version that had the preference for scripts documents run by themselves
+/// still load: the key is ignored, whatever it holds, and is not written again.
+#[test]
+fn settings_with_the_removed_script_preference_still_load() {
+    for value in ["true", "false", "null", "\"true\"", "1"] {
+        let mut app = PdfCraftApp::new();
+        app.restore(&format!("{{\"automatic_scripts\":{value},\"javascript\":false,\"default_page_gaps\":false}}"));
+        assert!(!app.session.javascript() && !app.view_defaults.show_page_gaps, "the other settings are read: {value}");
+        let saved = serde_json::from_str::<serde_json::Value>(&app.persist()).unwrap();
+        assert!(saved.get("automatic_scripts").is_none());
+        app.open_bytes("full.pdf", None, SELF_RUNNING.to_vec()).expect("opens");
+        app.session.set_javascript(true);
+        let id = app.views[0].id;
+        assert!(!app.session.get(id).unwrap().dirty && app.session.take_js_output(id).is_empty());
+    }
+}
 
 /// Press field `name`'s first widget, wherever the document has it.
 fn press_field(h: &mut Harness<'static, PdfCraftApp>, name: &str) {
@@ -2093,45 +2018,6 @@ fn press_field(h: &mut Harness<'static, PdfCraftApp>, name: &str) {
     h.run_steps(1);
     h.drop_at(p);
     h.run_steps(3);
-}
-
-/// A time-out writing the field being edited shows in its editor: leaving the field then keeps the
-/// timer's value instead of writing the old one back.
-#[test]
-fn a_timer_writing_the_focused_field_shows_in_its_editor() {
-    let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_eframe(|_cc| {
-        let mut app = PdfCraftApp::new();
-        app.set_option("language", "en").unwrap();
-        // The page's own scripts run only with this on (off by default in this fork).
-        app.session.set_automatic_scripts(true);
-        app.open_bytes("clock.pdf", None, FIELD_TIMER.to_vec()).expect("opens");
-        app.set_option("left", "closed").unwrap();
-        app.set_option("zoom", "150").unwrap();
-        app
-    });
-    for _ in 0..30 {
-        h.run_steps(2);
-    }
-    press_field(&mut h, "clock");
-    assert_eq!(h.state().views[0].forms.focus.as_ref().map(|f| (f.name.as_str(), f.text.as_str())), Some(("clock", "")));
-    // Set only now, with the field being edited: the harness's clock runs ahead of the test's.
-    let id = h.state().views[0].id;
-    let set = h.state_mut().session.run_javascript(id, "app.setTimeOut('getField(\"clock\").value = \"tick\";', 50);", None).expect("runs");
-    assert_eq!(set.error, None);
-    let value = |h: &Harness<'static, PdfCraftApp>| {
-        let s = h.state();
-        s.session.get(s.views[0].id).unwrap().form.iter().find(|f| f.name == "clock").unwrap().value.clone()
-    };
-    for _ in 0..600 {
-        if value(&h) == ["tick"] {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-        h.run_steps(1);
-    }
-    assert_eq!(value(&h), ["tick"], "the time-out wrote the field");
-    let focus = h.state().views[0].forms.focus.as_ref().map(|f| (f.name.clone(), f.text.clone()));
-    assert_eq!(focus, Some(("clock".into(), "tick".into())), "the editor shows the time-out's value");
 }
 
 /// A text field and a check box, with a default appearance for the editor.
@@ -2150,16 +2036,14 @@ endobj
 trailer << /Root 1 0 R >>
 %%EOF";
 
-/// A time-out hides the field that has the keyboard. The page no longer shows it and a press no
+/// A script the reader runs hides the field that has the keyboard. The page no longer shows it and a press no
 /// longer reaches it, so the keyboard must not either: the text field's editor closes, keeping
 /// what was typed as a click elsewhere would, and Space no longer toggles the check box.
 #[test]
-fn a_field_a_timer_hides_while_it_is_focused_is_no_longer_edited() {
+fn a_field_a_script_hides_while_it_is_focused_is_no_longer_edited() {
     let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_eframe(|_cc| {
         let mut app = PdfCraftApp::new();
         app.set_option("language", "en").unwrap();
-        // The page's own scripts run only with this on (off by default in this fork).
-        app.session.set_automatic_scripts(true);
         app.open_bytes("hide.pdf", None, FIELDS_TO_HIDE.to_vec()).expect("opens");
         app.set_option("left", "closed").unwrap();
         app.set_option("zoom", "150").unwrap();
@@ -2168,30 +2052,15 @@ fn a_field_a_timer_hides_while_it_is_focused_is_no_longer_edited() {
     for _ in 0..30 {
         h.run_steps(2);
     }
-    let id = h.state().views[0].id;
     let value = |h: &Harness<'static, PdfCraftApp>, name: &str| {
         let s = h.state();
         s.session.get(s.views[0].id).unwrap().form.iter().find(|f| f.name == name).unwrap().value.clone()
     };
     let focused = |h: &Harness<'static, PdfCraftApp>| h.state().views[0].forms.focus.as_ref().map(|f| f.name.clone());
-    // Hide field `name` from a time-out, set only now, with the field focused.
+    // Hide field `name` from the console, with the field focused.
     let hide = |h: &mut Harness<'static, PdfCraftApp>, name: &str| {
-        let script = format!("app.setTimeOut('getField(\"{name}\").display = display.hidden;', 50);");
-        let set = h.state_mut().session.run_javascript(id, &script, None).expect("runs");
-        assert_eq!(set.error, None);
-        let hidden = |h: &Harness<'static, PdfCraftApp>| {
-            let s = h.state();
-            let doc = s.session.get(s.views[0].id).unwrap();
-            doc.shown_by_scripts(doc.form.iter().find(|f| f.name == name).unwrap()) == Some(false)
-        };
-        for _ in 0..600 {
-            if hidden(h) {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-            h.run_steps(1);
-        }
-        assert!(hidden(h), "the time-out hid {name}");
+        h.state_mut().js_console.input = format!("getField('{name}').display = display.hidden;");
+        h.state_mut().run_console();
         h.run_steps(3);
     };
 
@@ -2217,31 +2086,31 @@ fn a_field_a_timer_hides_while_it_is_focused_is_no_longer_edited() {
     assert_eq!(value(&h, "tick"), ["Yes"], "Space no longer toggles the hidden box");
 }
 
-/// Two push buttons: "shown" hidden in the document and "gone" not; the page's open action shows
-/// the first and hides the second. Each one's mouse-up action says it was pressed.
+/// Two push buttons: "shown" hidden in the document and "gone" not. Each one's mouse-up action says it was pressed.
 const SHOWN_BY_SCRIPT: &[u8] = b"%PDF-1.7
 1 0 obj << /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R 5 0 R] >> >> endobj
 2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 300 400] >> endobj
-3 0 obj << /Type /Page /Parent 2 0 R /Annots [4 0 R 5 0 R] /AA << /O << /S /JavaScript /JS (var pressed = ''; getField\\('shown'\\).display = display.visible; getField\\('gone'\\).display = display.hidden;) >> >> >> endobj
+3 0 obj << /Type /Page /Parent 2 0 R /Annots [4 0 R 5 0 R] >> endobj
 4 0 obj << /Type /Annot /Subtype /Widget /FT /Btn /Ff 65536 /T (shown) /F 6 /Rect [50 200 250 240] /P 3 0 R /AA << /U << /S /JavaScript /JS (pressed += 'shown';) >> >> >> endobj
 5 0 obj << /Type /Annot /Subtype /Widget /FT /Btn /Ff 65536 /T (gone) /F 4 /Rect [50 100 250 140] /P 3 0 R /AA << /U << /S /JavaScript /JS (pressed += 'gone';) >> >> >> endobj
 trailer << /Root 1 0 R >>
 %%EOF";
 
-/// A button the page's open action showed takes presses, and one it hid takes none, whatever
-/// their flags in the document say.
+/// A button a script showed takes presses, and one it hid takes none.
 #[test]
 fn buttons_take_presses_as_the_scripts_show_them() {
     let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_eframe(|_cc| {
         let mut app = PdfCraftApp::new();
         app.set_option("language", "en").unwrap();
-        // The page's own scripts run only with this on (off by default in this fork).
-        app.session.set_automatic_scripts(true);
         app.open_bytes("frames.pdf", None, SHOWN_BY_SCRIPT.to_vec()).expect("opens");
         app
     });
     h.run_steps(2);
     let id = h.state().views[0].id;
+    h.state_mut().js_console.input =
+        "var pressed = ''; getField('shown').display = display.visible; getField('gone').display = display.hidden;".into();
+    h.state_mut().run_console();
+    h.run_steps(2);
     // Native button actions run on a worker. Frames alone do not ensure it has finished;
     // wait for the UI to accept its completion before inspecting the retained realm.
     let pressed = |h: &mut Harness<'static, PdfCraftApp>| {

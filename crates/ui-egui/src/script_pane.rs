@@ -20,10 +20,10 @@ use crate::PdfCraftApp;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ScriptPane {
     /// The view with this key: the pane the script was set off in (a click, a focus or pointer
-    /// trigger, the console, a page action or timer).
+    /// trigger, the console).
     View(u64),
-    /// No pane: the run belongs to the document (the actions around saving and printing, what
-    /// a form said while it opened or was reloaded or signed). It reads the pane in front.
+    /// No pane: the run belongs to the document (what a form said while it opened or was
+    /// reloaded or signed). It reads the pane in front.
     Document,
 }
 
@@ -68,35 +68,10 @@ impl PdfCraftApp {
         self.script_pane(id, pane).or_else(|| self.script_pane(id, ScriptPane::Document))
     }
 
-    /// The pane the next share of document `id`'s page actions belongs to, when `front` is the
-    /// pane in front. Actions still waiting from a page change belong to the pane that change
-    /// was taken in, for as long as they take: a page can carry more than a frame runs, and
-    /// the reader may have clicked into the document's other pane meanwhile. They read their
-    /// own pane and what they ask of the viewer is done there, or, once it has closed, not at
-    /// all ([`Self::script_pane`]). With none waiting, the next change is `front`'s.
-    pub(crate) fn page_actions_pane(&mut self, id: DocId, front: ScriptPane) -> ScriptPane {
-        let session = &mut self.session;
-        // One still running is the pane's too, and one whose output waits for the next look:
-        // what it did is done there. Without the last, an edit or a click that brought the
-        // action to its end handed its zoom or its page to whichever pane was in front.
-        self.page_action_panes.retain(|doc, _| session.page_actions_unfinished(*doc));
-        self.page_action_panes.get(&id).copied().unwrap_or(front)
-    }
-
-    /// A share of document `id`'s page actions ran for `pane`: those not done with yet stay
-    /// `pane`'s ([`Self::page_actions_pane`]).
-    pub(crate) fn page_actions_ran(&mut self, id: DocId, pane: ScriptPane) {
-        if self.session.page_actions_unfinished(id) {
-            self.page_action_panes.insert(id, pane);
-        } else {
-            self.page_action_panes.remove(&id);
-        }
-    }
-
     /// A script of `pane` ran in document `id`: every view of the document shows what it did.
     /// The one place a script's effect on the views is told to them, for every way a script
-    /// runs (a button, a link, the console, a focus or pointer trigger, the actions around
-    /// saving and printing, a page action, a timer), so that none of them leaves a pane out.
+    /// runs (a button, a link, the console, a focus or pointer trigger), so that none of them
+    /// leaves a pane out.
     ///
     /// With `edited` (the script changed the document, or may have), the script's pane adopts
     /// the document as it is now, before anything the script asks of it is done (a page it
@@ -108,22 +83,15 @@ impl PdfCraftApp {
     /// What the script only shows another way is how the document looks in every pane, and
     /// the edit generation the per-frame catch-up goes by has not moved, so each of its views
     /// is told here: a layer turned on or off (found by the document's layers generation, so
-    /// no caller has to pass it on) draws every page again, and `pages` are those showing a
-    /// field a page action or timer showed, hid or gave another icon. A button's script that
+    /// no caller has to pass it on) draws every page again. A button's script that
     /// only turned a layer refreshed its own pane and left the other one of split view with
     /// the old layers.
-    pub(crate) fn script_ran(&mut self, id: DocId, pane: ScriptPane, edited: bool, pages: &[usize]) {
+    pub(crate) fn script_ran(&mut self, id: DocId, pane: ScriptPane, edited: bool) {
         if edited {
             let source = self.script_document_view(id, pane).map(ScriptView::index);
             self.document_changed_through(id, source);
         }
-        if !self.show_layers(id) {
-            for view in self.views.iter_mut().filter(|v| v.id == id) {
-                for p in pages {
-                    view.page_changed(*p);
-                }
-            }
-        }
+        self.show_layers(id);
     }
 }
 

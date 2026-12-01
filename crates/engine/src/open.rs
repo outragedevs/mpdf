@@ -17,8 +17,6 @@ use crate::{
 pub struct OpenContext {
     now: Option<i64>,
     js_off: bool,
-    /// [`Session::automatic_scripts`] when the context was taken.
-    automatic_scripts: bool,
     trust: Arc<TrustStore>,
     highlight: bool,
     captions: Arc<StatusCaptions>,
@@ -41,21 +39,20 @@ struct DocumentOpenData<'a> {
     xfa: Option<XfaLayout>,
 }
 
-/// What an XFA form's opening scripts asked of the viewer, kept from it while the scripts a
-/// document runs on its own are off ([`Session::automatic_scripts`]): the form is initialised
-/// all the same (see the call), but nothing is shown, sounded or set in the viewer merely
-/// because a file was opened. Each message box becomes a console line, and the requests (a
-/// beep, the field-highlight setting; the others are refused outside a click already) are
-/// dropped with one line saying so. Errors and console output stay.
+/// What an XFA form's opening scripts asked of the viewer, kept from it: the form is initialised
+/// (see the call), but nothing is shown, sounded or set in the viewer merely because a file was
+/// opened. Each message box becomes a console line, and the requests (a beep, the field-highlight
+/// setting; the others are refused outside a click already) are dropped with one line saying so.
+/// Errors and console output stay.
 fn hold_opening_effects(out: &mut js::JsOutput) {
     let alerts = std::mem::take(&mut out.alerts);
     let requests = std::mem::take(&mut out.requests);
     out.say(
-        alerts.into_iter().map(|a| format!("The form's opening scripts asked to show a message (not shown: automatic scripts are off): {}", a.text)),
+        alerts.into_iter().map(|a| format!("The form's opening scripts asked to show a message (not shown, as nobody asked for them): {}", a.text)),
     );
     if !requests.is_empty() {
         out.say([format!(
-            "The form's opening scripts asked the viewer for {} thing(s) such as a beep or the field highlight; ignored while automatic scripts are off",
+            "The form's opening scripts asked the viewer for {} thing(s) such as a beep or the field highlight; ignored, as nobody asked for them",
             requests.len()
         )]);
     }
@@ -90,7 +87,6 @@ impl Session {
         OpenContext {
             now: self.now(),
             js_off: self.js_off,
-            automatic_scripts: self.automatic_scripts,
             trust: self.trust.clone(),
             highlight: self.field_highlight,
             captions: self.captions.clone(),
@@ -115,14 +111,6 @@ impl Session {
         let id = DocId(self.next_id);
         let mut document = prepared.document;
         document.id = id;
-        // Guard: the document was prepared with the settings of the moment it was queued
-        // (`open_context`), on another thread. If the scripts documents run on their own were
-        // turned off since, what its opening scripts asked of the viewer is held now, before
-        // anyone is shown it; the form stays initialised. Nothing waits here but those
-        // scripts' output, and holding it twice changes nothing.
-        if !self.automatic_scripts {
-            hold_opening_effects(&mut document.js_output);
-        }
         // Trust or the interface language may have changed while it was prepared on another
         // thread.
         if !Arc::ptr_eq(&document.trust, &self.trust) {
@@ -132,7 +120,6 @@ impl Session {
             Self::draw_captions(&mut document, self.captions.clone());
         }
         self.docs.push(document);
-        self.run_open_scripts(id);
         id
     }
 
@@ -238,17 +225,15 @@ impl Session {
         // A laid-out XFA form: its initialize and calculate scripts run now, as on opening in
         // Acrobat; what they change is one more revision, still nothing to save.
         //
-        // The one exception to "scripts a document runs on its own are off"
-        // (`Session::runs_unasked`, why/live-scripts-off.md): these run with automatic scripts
-        // off too, and only the main JavaScript switch (`context.js_off`) stops them. They are
-        // part of reading an XFA form, not something it does afterwards: without them it opens
-        // with its default and calculated values missing, the sections its initialize scripts
-        // hide open to typing, and its repeating rows not laid out. Do not put this behind
-        // `automatic_scripts`. What the scripts may do is narrow instead: they change the
-        // form's own values, visibility and rows inside the limits of `xfa::on_open`, never
-        // print, save, open a link or a file or move the focus (`xfa::click_only`), and with
-        // automatic scripts off what is left for the viewer (message boxes, a beep, the
-        // field-highlight setting) goes to the console (`hold_opening_effects`).
+        // The one exception to "a document's scripts never run on their own"
+        // (why/live-scripts-off.md): only the main JavaScript switch (`context.js_off`) stops
+        // these. They are part of reading an XFA form, not something it does afterwards: without
+        // them it opens with its default and calculated values missing, the sections its
+        // initialize scripts hide open to typing, and its repeating rows not laid out. What the
+        // scripts may do is narrow instead: they change the form's own values, visibility and
+        // rows inside the limits of `xfa::on_open`, never print, save, open a link or a file or
+        // move the focus (`xfa::click_only`), and what is left for the viewer (message boxes, a
+        // beep, the field-highlight setting) goes to the console (`hold_opening_effects`).
         let mut script_output = js::JsOutput::default();
         let mut ran_away = false;
         let xfa_template = match (&xfa, &cos) {
@@ -276,9 +261,7 @@ impl Session {
                         changes
                     })
                     .unwrap_or_else(|m| Err(format!("its scripts failed unexpectedly ({m})")));
-                    if !context.automatic_scripts {
-                        hold_opening_effects(&mut script_output);
-                    }
+                    hold_opening_effects(&mut script_output);
                     match ran {
                         Ok(changes) if work.is_modified() => match rebase(&work) {
                             Ok((b, mut i, c)) => {
@@ -434,7 +417,6 @@ impl Session {
             js_page: 0,
             js_view_told: false,
             numbering: Default::default(),
-            live: Default::default(),
             xfa,
             xfa_template: None,
             xfa_scripts_off: false,

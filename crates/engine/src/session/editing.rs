@@ -2,8 +2,8 @@
 use super::check_refresh_panic;
 use super::{
     Arc, DocId, Document, Edit, EditCtx, EditError, Label, MAX_UNDO, ObjectKind, OnceLock, RenderPool, SaveOptions, Scope, Session,
-    XFA_REMOVED_PREFIX, XFA_SCRIPTS_OFF, carry_verdict_marks, check_permission, comment_list, display_bytes, guard, info_fields, inspect, js,
-    keys_after, note_warnings, render_threads, run_edit, scan_colours, scope_of, shown_under_redactions, signatures_of, sync_xfa_state,
+    XFA_REMOVED_PREFIX, XFA_SCRIPTS_OFF, carry_verdict_marks, check_permission, comment_list, display_bytes, display_config, guard, info_fields,
+    inspect, js, keys_after, note_warnings, render_threads, run_edit, scan_colours, scope_of, shown_under_redactions, signatures_of, sync_xfa_state,
     undrawn_notices, uses_scripts, write_incremental, xfa, xfa_sync_datasets,
 };
 use crate::{EditNotice, MarkKind, print_preview_layers};
@@ -138,14 +138,10 @@ impl Session {
 
     /// [`Session::apply`], giving back what an [`Edit::PrepareText`] did (`None` for other edits).
     fn apply_reporting(&mut self, id: DocId, edit: Edit) -> Result<Option<pdfcraft_edit::text::forms::Preparation>, EditError> {
-        // A page action or timer still running is brought to its end first, if it is nearly
-        // there: the edit comes after what it did, never between two halves of it.
-        self.settle_live_script(id);
         let now = self.now();
         let today = self.today();
         let js_off = self.js_off;
         let highlight = self.field_highlight;
-        let automatic_scripts = self.automatic_scripts;
         let xfa_time_scale = self.xfa_time_scale.unwrap_or(1);
         let doc = self.doc_mut(id)?;
         // An edit must never read globals from a completed-but-unapplied button invocation.
@@ -168,9 +164,7 @@ impl Session {
         cx.today = today;
         let reason = doc.read_only_reason.clone().unwrap_or_default();
         let signed = doc.is_signed();
-        // The page its scripts read, where the page tree has it now.
-        crate::live_scripts::follow_page(doc);
-        let view = crate::live_scripts::ScriptView::of(doc);
+        let view = crate::script_view::ScriptView::of(doc);
         let editor = doc.editor.as_mut().ok_or(EditError::ReadOnly(reason))?;
         if let Some(p) = editor.cos.permissions() {
             check_permission(&edit, &p)?;
@@ -186,7 +180,6 @@ impl Session {
         if !js_off && uses_scripts(&edit) {
             let mut runner = js::JsRunner::new(&next, &name, highlight);
             runner.runtime = doc.js_runtime.clone();
-            runner.automatic_scripts = automatic_scripts;
             view.tell(&doc.info, &mut runner.doc);
             cx.js = Some(runner);
         }
@@ -388,14 +381,8 @@ impl Session {
         let notes = doc.xfa_warnings.clone();
         note_warnings(&mut doc.info.warnings, &notes);
         if let Some(js) = cx.js {
-            // The edit is kept, and so are the timers its field scripts set or cleared: the
-            // realm has them either way, and a timer the session does not know never runs.
-            if let Some(timers) = &js.timers {
-                let runtime = doc.js_runtime.clone();
-                doc.live.schedule(&runtime, timers);
-            }
-            // And the page a field script went to is the one the next script reads, when no
-            // viewer goes there and tells.
+            // The page a field script went to is the one the next script reads, when no viewer
+            // goes there and tells.
             if !doc.js_view_told {
                 doc.js_page = js.doc.page;
             }
@@ -407,7 +394,6 @@ impl Session {
 
     /// Undo the last edit of document `id`, keeping it for [`Session::redo`]. Returns its label.
     pub fn undo(&mut self, id: DocId) -> Result<Label, EditError> {
-        self.settle_live_script(id);
         let doc = self.doc_mut(id)?;
         let editor = doc.editor.as_mut().ok_or(EditError::NothingToUndo)?;
         let (label, prev, keys, scope, ids) = editor.undo.pop().ok_or(EditError::NothingToUndo)?;
@@ -449,7 +435,6 @@ impl Session {
 
     /// Redo the last edit of document `id` that [`Session::undo`] took back. Returns its label.
     pub fn redo(&mut self, id: DocId) -> Result<Label, EditError> {
-        self.settle_live_script(id);
         let doc = self.doc_mut(id)?;
         let editor = doc.editor.as_mut().ok_or(EditError::NothingToRedo)?;
         let (label, next, keys, scope, ids) = editor.redo.pop().ok_or(EditError::NothingToRedo)?;
@@ -491,13 +476,11 @@ impl Session {
 
     /// Undo or redo brought back a graph. The history survives a full save, which numbers the
     /// objects anew, so the graph may be from the other side of one (`renumbered`): then the
-    /// script realm, which knows fields and icons by their numbers, starts afresh, and what page
-    /// actions and timers showed is forgotten, as after the save itself ([`Session::mark_saved`]).
+    /// script realm, which knows fields and icons by their numbers, starts afresh, as after the
+    /// save itself ([`Session::mark_saved`]).
     fn restored_renumbered(doc: &mut Document, renumbered: bool) {
         if renumbered {
             js::replace_runtime(&mut doc.js_runtime);
-            crate::live_scripts::objects_renumbered(doc);
-            crate::live_scripts::realm_restarted(doc);
         }
     }
 
@@ -570,7 +553,7 @@ impl Session {
                 // new one.
                 if !carry_verdict_marks(&doc.signatures, &mut signatures) {
                     doc.display = display_bytes(Some(editor), &bytes, &mut signatures, &doc.captions);
-                    doc.renderer = RenderPool::new(doc.display.clone(), render_threads(), crate::live_scripts::screen_config(doc));
+                    doc.renderer = RenderPool::new(doc.display.clone(), render_threads(), display_config(&doc.config));
                 }
                 doc.signatures = Arc::new(signatures);
             }
@@ -618,7 +601,7 @@ impl Session {
         let mut signatures = if doc.signatures.is_empty() { Vec::new() } else { signatures_of(&editor.cos, &bytes, &doc.trust, &doc.sig_cache) };
         doc.display = display_bytes(Some(editor), &bytes, &mut signatures, &doc.captions);
         doc.signatures = Arc::new(signatures);
-        doc.renderer = RenderPool::new(doc.display.clone(), render_threads(), crate::live_scripts::screen_config(doc));
+        doc.renderer = RenderPool::new(doc.display.clone(), render_threads(), display_config(&doc.config));
         doc.bytes = bytes;
         Ok(())
     }
@@ -683,7 +666,7 @@ impl Session {
         let mut signatures = if doc.signatures.is_empty() { Vec::new() } else { signatures_of(&editor.cos, &bytes, &doc.trust, &doc.sig_cache) };
         doc.display = display_bytes(Some(editor), &bytes, &mut signatures, &doc.captions);
         doc.signatures = Arc::new(signatures);
-        doc.renderer = RenderPool::new(doc.display.clone(), render_threads(), crate::live_scripts::screen_config(doc));
+        doc.renderer = RenderPool::new(doc.display.clone(), render_threads(), display_config(&doc.config));
         doc.bytes = bytes;
         doc.fonts_stale = true;
         Ok(())
@@ -717,7 +700,7 @@ impl Session {
     /// After a refresh failed: draw the display bytes it left (the original, once released),
     /// so the page still shows a document.
     pub(super) fn show_released(doc: &mut Document) {
-        doc.renderer = RenderPool::new(doc.display.clone(), render_threads(), crate::live_scripts::screen_config(doc));
+        doc.renderer = RenderPool::new(doc.display.clone(), render_threads(), display_config(&doc.config));
     }
 
     /// Rebuild working bytes, inspection and renderer from the current edit state.
@@ -791,7 +774,7 @@ impl Session {
         let mut signatures = signatures_of(&editor.cos, &bytes, &doc.trust, &doc.sig_cache);
         doc.display = display_bytes(Some(editor), &bytes, &mut signatures, &doc.captions);
         doc.signatures = Arc::new(signatures);
-        doc.renderer = RenderPool::new(doc.display.clone(), render_threads(), crate::live_scripts::screen_config(doc));
+        doc.renderer = RenderPool::new(doc.display.clone(), render_threads(), display_config(&doc.config));
         doc.bytes = bytes;
         Ok(())
     }

@@ -264,7 +264,6 @@ impl PdfCraftApp {
             js_console: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             script_pending: None,
-            page_action_panes: std::collections::HashMap::new(),
             doc_js: Default::default(),
             a11y: a11y_ui::A11yState::default(),
             tags_state: Default::default(),
@@ -776,7 +775,7 @@ impl PdfCraftApp {
             let out = self.session.take_js_output(id);
             self.handle_js(id, out);
         }
-        self.script_tick(ctx);
+        self.tell_scripts_the_view();
         if let Some(mut control) = self.control.take() {
             control.tick(ctx, self);
             self.control = Some(control);

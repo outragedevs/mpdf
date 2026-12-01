@@ -902,20 +902,6 @@ fn card_javascript(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: &Tokens, ctx: &m
         ),
         t,
     );
-    ui.add_space(8.0);
-    ui.add_enabled_ui(on, |ui| {
-        let mut automatic = app.session.automatic_scripts();
-        if ctx.checkbox(ui, &mut automatic, tl!("Run scripts in documents automatically"), t).changed() {
-            app.session.set_automatic_scripts(automatic);
-        }
-    });
-    ctx.label_secondary(
-        ui,
-        tl!(
-            "Off: a document's scripts run only when you ask for them, with a button, a link or a field you fill in. On: documents also run scripts by themselves when they are opened, when you turn their pages, when the pointer passes over a form field, on timers (animations), and before and after saving and printing. One exception: an XFA form still runs the scripts that lay it out and fill it in when it is opened; only the JavaScript switch above stops those. Reopen a document after changing this."
-        ),
-        t,
-    );
 }
 
 /// Preferences dialog buttons: OK on the right. Returns true to close.

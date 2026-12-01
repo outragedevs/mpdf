@@ -152,7 +152,7 @@ impl Event {
         }
     }
 
-    /// A document event (`event.type` = "Doc"), e.g. Open or WillSave.
+    /// A document event (`event.type` = "Doc"), e.g. Open.
     pub fn doc(name: &str) -> Event {
         Event {
             name: name.into(),
@@ -548,9 +548,8 @@ impl Panel {
 /// for those scripts, whatever script the run was for, so this is kept apart from
 /// [`Outcome::alerts`] and [`Outcome::requests`]: the caller decides what an unasked script may
 /// have of it, and must not give it the rights of the script that was asked for. The fields
-/// they changed are in [`Outcome::changed`], their console lines in [`Outcome::console`], and
-/// the layers they turned in [`Outcome::layers`] when the job let them turn any
-/// ([`crate::session::Job::unasked_layers`]).
+/// they changed are in [`Outcome::changed`] and their console lines in [`Outcome::console`]; the
+/// layers they turned are not turned and so are nowhere.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Initial {
     /// The messages they showed, in order.
@@ -594,9 +593,6 @@ pub struct Outcome {
     pub doc_errors: Vec<String>,
     /// The script's completion value (what the console prints), unless undefined.
     pub result: Option<String>,
-    /// The timers of a document's retained realm as they stand after the run, in the order they
-    /// were set (`app.setInterval`, `app.setTimeOut`); none from a one-off run.
-    pub timers: Vec<crate::Timer>,
     /// Layers the script turned on or off (`ocg.state`), as they are now: their places in
     /// [`DocInfo::layers`], and whether each is on.
     pub layers: Vec<(usize, bool)>,

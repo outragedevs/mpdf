@@ -37,7 +37,6 @@ mod history;
 pub mod js;
 mod layers;
 pub mod links;
-mod live_scripts;
 pub mod model3d;
 mod object_clip;
 pub mod ocr;
@@ -55,6 +54,7 @@ mod rich_copy;
 pub mod scan_clean;
 mod scan_colours;
 mod scan_fields;
+mod script_view;
 mod session;
 pub mod signature_image;
 pub mod signature_scan;
@@ -77,7 +77,6 @@ use std::sync::Arc;
 pub use links::{
     MAX_REMOTE_DOCUMENT_BYTES, RemoteDocumentPathError, read_remote_document, remote_document_path_is_absolute, resolve_remote_document_path,
 };
-pub use live_scripts::{MAX_PAGE_ACTION_RUNS, MAX_TIMER_RUNS, PageShare, ScriptRun};
 pub use pdfcraft_edit::strip_subset_tag;
 pub use rich_copy::RichCopy;
 pub use signature_image::{ImageSignaturePreview, SignatureImage};

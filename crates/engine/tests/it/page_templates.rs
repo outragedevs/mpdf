@@ -251,47 +251,38 @@ fn pushy() -> Vec<u8> {
 /// Whether a script may change the pages is decided by how it came to run, not by the field it
 /// runs for: a push button's Focus action runs when the reader tabs to it, and its press, its
 /// Blur and the pointer passing over it are no more a request for a page than that. Only the
-/// release that activates the button is, with automatic scripts on or off.
+/// release that activates the button is.
 #[test]
 fn only_a_buttons_release_may_change_the_pages_not_its_other_actions() {
     use pdfcraft_engine::FieldTrigger as T;
-    for automatic in [false, true] {
-        for trigger in [T::OnFocus, T::OnBlur, T::MouseDown, T::MouseEnter, T::MouseExit] {
-            let mut s = Session::new();
-            s.set_automatic_scripts(automatic);
-            let id = s.open("pushy.pdf", None, Arc::new(pushy()), None).expect("opens");
-            s.take_js_output(id);
-            let changed = s.field_trigger(id, "Go", 0, trigger).unwrap();
-            assert_eq!(pages(&s, id), 1, "{trigger:?} (automatic scripts {automatic}) added a page");
-            assert!(!changed && s.get(id).unwrap().templates()[0].hidden, "{trigger:?}: the template stays hidden");
-            // The pointer's passing runs nothing at all while automatic scripts are off.
-            let ran = automatic || !matches!(trigger, T::MouseEnter | T::MouseExit);
-            let told = s.take_js_output(id).console.iter().any(|l| l.contains("nobody asked for") && l.contains("may change the pages"));
-            assert_eq!(told, ran, "{trigger:?} (automatic scripts {automatic}): the script is told why");
-        }
+    for trigger in [T::OnFocus, T::OnBlur, T::MouseDown] {
         let mut s = Session::new();
-        s.set_automatic_scripts(automatic);
         let id = s.open("pushy.pdf", None, Arc::new(pushy()), None).expect("opens");
-        assert!(s.field_trigger(id, "Go", 0, T::MouseUp).unwrap());
-        assert_eq!(pages(&s, id), 2, "releasing the button shows the template (automatic scripts {automatic})");
+        let changed = s.field_trigger(id, "Go", 0, trigger).unwrap();
+        assert_eq!(pages(&s, id), 1, "{trigger:?} added a page");
+        assert!(!changed && s.get(id).unwrap().templates()[0].hidden, "{trigger:?}: the template stays hidden");
+        let told = s.take_js_output(id).console.iter().any(|l| l.contains("nobody asked for") && l.contains("may change the pages"));
+        assert!(told, "{trigger:?}: the script is told why");
     }
+    let mut s = Session::new();
+    let id = s.open("pushy.pdf", None, Arc::new(pushy()), None).expect("opens");
+    assert!(s.field_trigger(id, "Go", 0, T::MouseUp).unwrap());
+    assert_eq!(pages(&s, id), 2, "releasing the button shows the template");
 }
 
-/// The catalog's own actions (on opening, before a save) run with automatic scripts on, and
-/// nobody asked for them either: they have no field, which used to pass for the console's right.
+/// The catalog's own actions (on opening, before a save) and the pointer's passing run nothing,
+/// so no page comes of them; asked for from the console, the same script shows the page.
 #[test]
-fn a_documents_own_actions_may_not_change_the_pages() {
+fn a_documents_own_actions_change_no_pages() {
+    use pdfcraft_engine::FieldTrigger as T;
     let mut s = Session::new();
-    s.set_automatic_scripts(true);
     let id = s.open("pushy.pdf", None, Arc::new(pushy()), None).expect("opens");
-    assert_eq!(pages(&s, id), 1, "the opening action added a page");
-    let told = |out: &pdfcraft_engine::js::JsOutput| out.console.iter().any(|l| l.contains("nobody asked for") && l.contains("may change the pages"));
-    assert!(told(&s.take_js_output(id)), "the opening action is told why");
-    let out = s.run_document_actions(id, pdfcraft_engine::js::DocumentScriptEvent::WillSave);
-    assert_eq!(pages(&s, id), 1, "the action before a save added a page");
-    assert!(told(&out), "{:?}", out.console);
+    assert!(s.take_js_output(id).is_empty(), "nothing runs on opening");
+    assert!(s.field_trigger(id, "Go", 0, T::MouseEnter).is_err() && s.field_trigger(id, "Go", 0, T::MouseExit).is_err());
+    s.save_bytes(id).unwrap();
+    assert!(s.take_js_output(id).is_empty(), "nor before a save");
+    assert_eq!(pages(&s, id), 1);
     assert!(s.get(id).unwrap().templates()[0].hidden);
-    // Asked for from the console, the same script does show the page.
     s.run_javascript(id, "getTemplate('More').hidden = false;", None).unwrap();
     assert_eq!(pages(&s, id), 2);
 }
@@ -318,14 +309,12 @@ fn self_starting() -> Vec<u8> {
 }
 
 /// A document's realm starts with the first script that runs in it, and the document-level
-/// scripts run then, inside that script's run. With automatic scripts off that is the first
-/// script the reader asks for, and what the document scripts ask for used to be done with that
+/// scripts run then, inside that script's run. That is the first script the reader asks for, and what the document scripts ask for used to be done with that
 /// script's rights: `1+1` in the console showed a hidden template page. Nobody asked for them:
 /// they keep what they define and may change the form, and that is all.
 #[test]
 fn the_document_scripts_get_none_of_the_rights_of_the_script_that_started_them() {
     let mut s = Session::new();
-    assert!(!s.automatic_scripts());
     let id = s.open("self.pdf", None, Arc::new(self_starting()), None).expect("opens");
     assert!(s.take_js_output(id).is_empty(), "nothing runs on opening");
     let o = s.run_javascript(id, "1+1", None).unwrap();
@@ -343,16 +332,6 @@ fn the_document_scripts_get_none_of_the_rights_of_the_script_that_started_them()
     let o = s.run_javascript(id, "getTemplate('More').hidden = false; this.zoom = 150;", None).unwrap();
     assert_eq!(pages(&s, id), 2);
     assert_eq!(o.requests, [pdfcraft_engine::js::Request::Zoom(150.0)]);
-
-    // With automatic scripts on they run on opening, with what an opening script may have: the
-    // message, the zoom, the form. No page, no printing, no web page.
-    let mut s = Session::new();
-    s.set_automatic_scripts(true);
-    let id = s.open("self.pdf", None, Arc::new(self_starting()), None).expect("opens");
-    let out = s.take_js_output(id);
-    assert_eq!(pages(&s, id), 1);
-    assert_eq!(out.alerts.iter().map(|a| a.text.as_str()).collect::<Vec<_>>(), ["Hello"]);
-    assert_eq!(out.requests, [pdfcraft_engine::js::Request::Zoom(200.0)]);
 }
 
 /// Three pages, the first turned and cropped: the first named `Alpha`, the second `Cover`,

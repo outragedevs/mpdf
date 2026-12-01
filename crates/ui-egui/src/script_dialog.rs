@@ -149,7 +149,7 @@ impl PdfCraftApp {
                     let (id, from) = (pending.run.id, ScriptPane::View(pending.view));
                     match self.session.finish_javascript(pending.run, out) {
                         Ok(out) => {
-                            self.script_ran(id, from, true, &[]);
+                            self.script_ran(id, from, true);
                             self.handle_js_from(
                                 from,
                                 id,
@@ -575,7 +575,7 @@ mod link_script_tests {
         app.views[1].zoom = 2.0;
         // A frame begins with the second pane in front; then the first is clicked into and a
         // field there is filled in.
-        app.script_tick(&egui::Context::default());
+        app.tell_scripts_the_view();
         app.active = Some(0);
         assert!(app.apply_edit(pdfcraft_engine::Edit::SetFieldValue { name: "a".into(), value: pdfcraft_engine::FieldValue::Text("x".into()) }));
         let log = app.session.get(id).unwrap().form.iter().find(|f| f.name == "log").unwrap().value.clone();

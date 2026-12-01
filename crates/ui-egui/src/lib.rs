@@ -711,10 +711,6 @@ pub struct PdfCraftApp {
     pub js_console: js_ui::JsConsole,
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) script_pending: Option<script_dialog::Pending>,
-    /// The pane each document's waiting page actions were set off in
-    /// ([`Self::page_actions_pane`]): they take several frames, and the pane in front may be
-    /// another one by the time the last of them runs.
-    pub(crate) page_action_panes: std::collections::HashMap<pdfcraft_engine::DocId, script_pane::ScriptPane>,
     pub doc_js: js_ui::DocJsDraft,
     pub a11y: a11y_ui::A11yState,
     pub(crate) tags_state: tags_ui::State,

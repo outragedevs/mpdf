@@ -224,43 +224,23 @@ fn an_enter_script_that_changes_its_field_shows_in_the_editor() {
     assert_eq!(value(&h), "");
 }
 
-/// A message an initialize script shows on opening appears at once, and a print request from it
-/// is refused (only a click may print).
+/// The form is initialised on opening, but the message its initialize script asks for is not
+/// shown: it is in the script console. A print request from it is refused.
 #[test]
-fn messages_from_scripts_run_on_open_show_right_away() {
-    let tpl = pdfcraft_xfa::fixtures::scripted_template()
-        .replace("if (qty.rawValue === null) qty.rawValue = 2;", r#"xfa.host.messageBox("Welcome to the form"); xfa.host.print();"#);
-    // With automatic scripts on: off, an opening script's message waits in the console
-    // (`messages_from_opening_scripts_wait_in_the_console_with_automatic_scripts_off`).
-    let bytes = pdfcraft_xfa::fixtures::shell(&tpl);
-    let mut h = Harness::builder().with_size(egui::vec2(1400.0, 800.0)).build_eframe(move |_cc| {
-        let mut app = PdfCraftApp::new();
-        app.set_option("language", "en").unwrap();
-        app.session.set_automatic_scripts(true);
-        app.open_bytes("form.pdf", None, bytes).expect("opens");
-        app
-    });
-    h.run_steps(6);
-    assert!(h.query_by_label_contains("Welcome to the form").is_some(), "script console: {:?}", h.state().js_console.log);
-    assert_eq!(h.state().dialog, None, "an initialize script can't open the Print dialog");
-    let id = h.state().views[0].id;
-    assert!(h.state_mut().session.take_js_output(id).is_empty(), "nothing waits for the next edit");
-}
-
-/// With automatic scripts off (the default) the form is still initialised on opening, but the
-/// message its initialize script asks for is not shown: it is in the script console.
-#[test]
-fn messages_from_opening_scripts_wait_in_the_console_with_automatic_scripts_off() {
-    let tpl = pdfcraft_xfa::fixtures::scripted_template()
-        .replace("if (qty.rawValue === null) qty.rawValue = 2;", r#"xfa.host.messageBox("Welcome to the form"); qty.rawValue = 2;"#);
+fn messages_from_opening_scripts_wait_in_the_console() {
+    let tpl = pdfcraft_xfa::fixtures::scripted_template().replace(
+        "if (qty.rawValue === null) qty.rawValue = 2;",
+        r#"xfa.host.messageBox("Welcome to the form"); xfa.host.print(); qty.rawValue = 2;"#,
+    );
     let mut h = open(pdfcraft_xfa::fixtures::shell(&tpl));
     h.run_steps(2);
-    assert_eq!(h.state().dialog, None);
+    assert_eq!(h.state().dialog, None, "an initialize script can't open the Print dialog");
     assert!(h.query_by_label_contains("Welcome to the form").is_none(), "no message box for opening a file");
     assert!(h.state().js_console.log.iter().any(|l| format!("{l:?}").contains("Welcome to the form")), "{:?}", h.state().js_console.log);
     let id = h.state().views[0].id;
     let doc = h.state().session.get(id).unwrap();
     assert_eq!(doc.form.iter().find(|f| f.name == "qty").map(|f| f.value.clone()), Some(vec!["2".to_string()]), "the form is initialised");
+    assert!(h.state_mut().session.take_js_output(id).is_empty(), "nothing waits for the next edit");
 }
 
 /// A script the engine's own limits don't stop (its loops are in nested calls): it runs until

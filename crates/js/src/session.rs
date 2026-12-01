@@ -16,15 +16,6 @@ pub struct Job {
     pub doc_scripts: Vec<String>,
     /// Target positions in this job's field snapshot and their ordered script sources.
     pub calculations: Vec<(usize, String)>,
-    /// Fire this timer of the realm (`app.setInterval`, `app.setTimeOut`) in place of `script`
-    /// (#169). A timer the realm no longer has runs nothing; nor does any timer of a realm that
-    /// has not started, or whose document scripts changed (its timers went with it).
-    pub timer: Option<u32>,
-    /// Whether the document scripts may turn layers (`ocg.state`) when this run has to run them
-    /// first: they are the document's opening scripts, which nobody asked for, so only where
-    /// such scripts run at all. Without it the layers they turned stay as they were, for the
-    /// viewer and for the script that follows.
-    pub unasked_layers: bool,
 }
 /// Live field instances are independent of restorable PDF object-number allocation.
 #[derive(Default)]
@@ -138,12 +129,8 @@ impl Realm {
     }
     fn run_job(&mut self, job: Job) -> Outcome {
         let failed = |why: String| Outcome { rc: true, execution_refused: true, realm_untouched: true, error: Some(why), ..Default::default() };
-        if let Some(id) = job.timer {
-            return self.fire(job, id);
-        }
         // A script too long or too deeply nested to run is that script's error, as on `main`: the
-        // value stays and the edit's other scripts still run. The realm is not touched, so its
-        // timers are as they were: they are reported, as after any run, or the viewer drops them.
+        // value stays and the edit's other scripts still run. The realm is not touched.
         if let Some(why) = crate::refuse(&job.script) {
             return Outcome {
                 rc: true,
@@ -151,7 +138,6 @@ impl Realm {
                 value: job.event.value.clone(),
                 change: job.event.change.clone(),
                 error: Some(why),
-                timers: self.context.as_ref().map(crate::timers::report).unwrap_or_default(),
                 ..Default::default()
             };
         }
@@ -161,10 +147,7 @@ impl Realm {
         let initialize = self.context.is_none() || self.scripts != job.doc_scripts;
         if initialize {
             self.context = match crate::Context::builder().host_hooks(std::rc::Rc::new(crate::run::NoCodeFromStrings)).build() {
-                Ok(mut c) => {
-                    crate::timers::enable(&mut c);
-                    Some(c)
-                }
+                Ok(c) => Some(c),
                 Err(e) => return failed(e.to_string()),
             };
             self.scripts = job.doc_scripts.clone();
@@ -187,11 +170,8 @@ impl Realm {
                 }
             })
             .collect();
-        // A link action that fails commits nothing (#2081), timers included: the realm's are saved
-        // once the document scripts ran, and put back if the link's own script fails.
-        let link = job.event.kind == "Link";
         let Some(ctx) = self.context.as_mut() else { return failed("script realm unavailable".into()) };
-        let (mut out, saved) = if initialize {
+        if initialize {
             // Nobody asked for the document scripts: they show no dialog and wait for no
             // answer, here as when they run on opening, whatever script this run is for.
             let muted = crate::interaction::mute();
@@ -210,7 +190,6 @@ impl Realm {
                     reset_calls: 0,
                     calculation_evaluations: 0,
                     calculation_limit_exceeded: false,
-                    call: None,
                 },
                 Limits::default(),
             );
@@ -224,21 +203,11 @@ impl Realm {
                     (h.fields.clone(), h.reset_calls, h.calculation_evaluations)
                 })
                 .unwrap_or((job.fields, 0, 0));
-            let saved = link.then(|| crate::timers::save(ctx)).flatten();
-            // The layers the document scripts turned, where they may: the script that follows
-            // reads them as they left them, and the caller is told of them before its own.
-            let turned = if job.unasked_layers { std::mem::take(&mut initial.layers) } else { Vec::new() };
-            let mut doc = job.doc;
-            for &(i, on) in &turned {
-                if let Some(l) = doc.layers.get_mut(i) {
-                    l.on = on;
-                }
-            }
             let mut out = crate::run::run_in_context(
                 ctx,
                 &job.script,
                 &job.event,
-                &doc,
+                &job.doc,
                 fields,
                 crate::run::ScriptSetup {
                     doc_scripts: &[],
@@ -248,17 +217,13 @@ impl Realm {
                     reset_calls,
                     calculation_evaluations,
                     calculation_limit_exceeded: initial.calculation_limit_exceeded,
-                    call: None,
                 },
                 Limits::default(),
             );
             out.reset_limit_exceeded |= initial.reset_limit_exceeded;
             out.calculation_limit_exceeded |= initial.calculation_limit_exceeded;
-            // In order: a layer both turned is as the later script left it.
-            let own = std::mem::take(&mut out.layers);
-            out.layers = turned.into_iter().filter(|(i, _)| !own.iter().any(|(o, _)| o == i)).collect();
-            out.layers.extend(own);
-            out.layers.sort_unstable_by_key(|&(i, _)| i);
+            // The layers they turned stay as they were, for the viewer and for the script that
+            // follows: `initial.layers` is left out on purpose.
             // The fields their calculations filled in are redrawn by their Format scripts too.
             out.formatted.append(&mut initial.formatted);
             for field in initial.changed {
@@ -281,10 +246,9 @@ impl Realm {
             if out.error.is_none() {
                 out.error = initial.error;
             }
-            (out, saved)
+            out
         } else {
-            let saved = link.then(|| crate::timers::save(ctx)).flatten();
-            let out = crate::run::run_in_context(
+            crate::run::run_in_context(
                 ctx,
                 &job.script,
                 &job.event,
@@ -298,56 +262,10 @@ impl Realm {
                     reset_calls: 0,
                     calculation_evaluations: 0,
                     calculation_limit_exceeded: false,
-                    call: None,
                 },
                 Limits::default(),
-            );
-            (out, saved)
-        };
-        if out.error.is_some()
-            && let Some(saved) = saved
-        {
-            crate::timers::restore(ctx, saved);
-            out.timers = crate::timers::report(ctx);
+            )
         }
-        out
-    }
-}
-
-impl Realm {
-    /// Run timer `id` that fell due, with the job's form and document: its expression, or the
-    /// function it was given, in the realm that set it (#169).
-    fn fire(&mut self, job: Job, id: u32) -> Outcome {
-        let idle = |timers: Vec<crate::Timer>| Outcome { rc: true, realm_untouched: true, timers, ..Default::default() };
-        let Some(ctx) = self.context.as_mut().filter(|_| self.scripts == job.doc_scripts) else { return idle(Vec::new()) };
-        let Some(code) = crate::timers::due(ctx, id) else { return idle(crate::timers::report(ctx)) };
-        let (script, call) = match code {
-            crate::timers::Code::Source(source) => {
-                if let Some(why) = crate::refuse(&source) {
-                    return Outcome { rc: true, realm_untouched: true, error: Some(why), timers: crate::timers::report(ctx), ..Default::default() };
-                }
-                (source, None)
-            }
-            crate::timers::Code::Function(f) => (String::new(), Some(f)),
-        };
-        crate::run::run_in_context(
-            ctx,
-            &script,
-            &job.event,
-            &job.doc,
-            job.fields,
-            crate::run::ScriptSetup {
-                doc_scripts: &[],
-                skipped: &[],
-                calculations: &job.calculations,
-                initialize: false,
-                reset_calls: 0,
-                calculation_evaluations: 0,
-                calculation_limit_exceeded: false,
-                call,
-            },
-            Limits::default(),
-        )
     }
 }
 
@@ -532,14 +450,6 @@ impl ScriptSession {
         self.executing.load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    /// Whether a job started now would be taken: no invocation is running or waiting to be
-    /// accepted, and no timed-out worker is still stopping. A caller with work that must not be
-    /// lost (page actions, timers) asks first and keeps the work for later, instead of handing
-    /// it over to be refused.
-    pub fn can_start(&self) -> bool {
-        !self.is_executing() && !self.is_pending() && (self.sender.is_some() || self.worker_lifetime.upgrade().is_none())
-    }
-
     /// An asynchronous completion remains pending until its document outcome is accepted or discarded.
     pub fn is_pending(&self) -> bool {
         self.busy.load(std::sync::atomic::Ordering::SeqCst)
@@ -676,12 +586,6 @@ impl ScriptSession {
         *self = Self::default();
     }
 
-    /// Whether a job started now would be taken: always, as every job here runs to its end
-    /// before the next is started.
-    pub fn can_start(&self) -> bool {
-        true
-    }
-
     /// Run in the web-local realm; native prompt replies are unavailable on this host.
     pub fn run(&mut self, mut job: Job, _answers: &[Option<String>]) -> Outcome {
         self.instances.stamp(&mut job);
@@ -702,38 +606,23 @@ mod tests {
             fields: Arc::new(vec![FieldState::new("go", crate::FieldType::Button, vec!["old".into()])]),
             doc_scripts: vec!["var buffer='', init=1, opened=event.name;var held=getField('go');function digit(v){buffer+=v;return buffer;}".into()],
             calculations: Vec::new(),
-            timer: None,
-            unasked_layers: false,
         }
     }
-    /// The document scripts run inside the first script of a realm, and the layers they turned
-    /// (`ocg.state`) were dropped with the rest of their run. Where they may turn layers, the
-    /// caller is told of them in order with the script's own, and that script reads them as
-    /// they left them; where they may not, nothing is turned for either.
+    /// The document scripts run inside the first script of a realm, and nobody asked for them:
+    /// the layers they turn (`ocg.state`) are turned neither for the viewer nor for the script
+    /// that started them.
     #[test]
-    fn layers_the_document_scripts_turn_are_reported_where_they_may() {
+    fn layers_the_document_scripts_turn_stay_as_they_were() {
         let layer = |name: &str| crate::Layer { name: name.into(), on: true, initial: true };
-        let with = |script: &str, unasked_layers: bool| Job {
+        let with = |script: &str| Job {
             doc: DocInfo { layers: vec![layer("a"), layer("b"), layer("c")], ..Default::default() },
             doc_scripts: vec!["var l = this.getOCGs(); l[0].state = false; l[1].state = false;".into()],
-            unasked_layers,
             ..job(script)
         };
         let read = "var l = this.getOCGs(); var seen = [l[0].state, l[1].state, l[2].state].join();";
-        let out = ScriptSession::default().run(with(&format!("{read} l[1].state = true; l[2].state = false; seen"), true), &[]);
-        assert_eq!((out.error.clone(), out.result.as_deref()), (None, Some("false,false,true")));
-        assert_eq!(out.layers, [(0, false), (1, true), (2, false)], "theirs first, then the script's own");
-        // The script turns none itself: theirs alone.
-        let out = ScriptSession::default().run(with(&format!("{read} seen"), true), &[]);
-        assert_eq!((out.result.as_deref(), out.layers.as_slice()), (Some("false,false,true"), &[(0, false), (1, false)][..]));
-        // Where unasked scripts do not run, they turn nothing, and the script sees that.
-        let out = ScriptSession::default().run(with(&format!("{read} l[2].state = false; seen"), false), &[]);
+        let out = ScriptSession::default().run(with(&format!("{read} l[2].state = false; seen")), &[]);
         assert_eq!((out.error.clone(), out.result.as_deref()), (None, Some("true,true,true")));
         assert_eq!(out.layers, [(2, false)]);
-        // A realm that is running already has no document scripts in its next run.
-        let mut s = ScriptSession::default();
-        s.run(with("1", true), &[]);
-        assert!(s.run(with("2", true), &[]).layers.is_empty());
     }
 
     /// A field a calculation of the document scripts filled in is reported as calculated, like
@@ -754,36 +643,6 @@ mod tests {
         assert!(out.formatted.contains("total"), "{:?}", out.formatted);
     }
 
-    /// A job firing timer `id` of the realm, as the viewer runs one that fell due (#169).
-    fn fire(id: u32) -> Job {
-        Job { script: String::new(), event: Event { kind: "App".into(), ..Event::doc("Timer") }, timer: Some(id), ..job("") }
-    }
-    #[test]
-    /// Timers a script sets stay in the document's realm and fire there: an interval until it is
-    /// cleared, a time-out once; the field writes a timer makes are reported like any script's.
-    fn timers_fire_in_the_document_realm_until_cleared() {
-        let mut s = ScriptSession::default();
-        let set = s.run(
-            job("var n = 0; var t = app.setInterval(function () { n++; getField('go').value = 'frame ' + n; }, 40); app.setTimeOut('n += 100', 0);"),
-            &[],
-        );
-        assert_eq!(set.error, None);
-        assert_eq!(
-            set.timers,
-            [crate::Timer { id: 1, period_ms: 40, repeat: true }, crate::Timer { id: 2, period_ms: crate::MIN_TIMER_MS, repeat: false }]
-        );
-        let first = s.run(fire(1), &[]);
-        assert_eq!(first.error, None);
-        assert_eq!(first.changed.iter().map(|f| f.value.clone()).collect::<Vec<_>>(), [vec!["frame 1".to_string()]]);
-        let once = s.run(fire(2), &[]);
-        assert_eq!(once.timers.len(), 1, "a time-out runs once");
-        assert!(s.run(fire(2), &[]).realm_untouched, "and is gone after");
-        s.run(fire(1), &[]);
-        assert_eq!(s.run(job("n;"), &[]).result.as_deref(), Some("102"));
-        let cleared = s.run(job("app.clearInterval(t); app.clearInterval({}); n;"), &[]);
-        assert!(cleared.timers.is_empty());
-        assert!(s.run(fire(1), &[]).changed.is_empty(), "a cleared timer runs nothing");
-    }
     #[test]
     /// The document scripts run inside the first job of a realm. What they showed and asked for
     /// is reported apart from the job's own, and they show no dialog: nobody asked for them.
@@ -816,33 +675,17 @@ mod tests {
         assert_eq!(next.initial, None);
     }
     #[test]
-    /// A document keeps at most 64 timers, a timer runs at most every 10 ms, a one-off run keeps
-    /// none, and changed document scripts start a realm without the old timers.
-    fn timers_are_bounded_and_belong_to_one_realm() {
+    /// `app.setTimeOut` and `app.setInterval` give an object and nothing else: no timer is kept,
+    /// however many a script sets, and nothing of them ever runs.
+    fn timer_functions_give_an_object_and_keep_nothing() {
         let mut s = ScriptSession::default();
-        let many = s.run(
-            job("var made = 0; try { for (var i = 0; i < 70; i++) { app.setInterval('1', -5); made++; } } catch (e) { made + ': ' + e.message; }"),
+        let set = s.run(
+            job("var n = 0, t; for (var i = 0; i < 1000; i++) { t = app.setInterval('n++', 1); app.setTimeOut(function () { n++; }, 0); } typeof t;"),
             &[],
         );
-        assert_eq!(many.result.as_deref(), Some("64: a document's scripts can keep at most 64 timers"));
-        assert!(many.timers.iter().all(|t| t.period_ms == crate::MIN_TIMER_MS));
-        let one_off = crate::run("app.setInterval('1', 50); 'set';", &Event::doc("Console"), &DocInfo::default(), &[], &[], Limits::default());
-        assert_eq!(one_off.result.as_deref(), Some("set"));
-        assert!(one_off.timers.is_empty());
-        let changed = Job { doc_scripts: vec!["var other = 1;".into()], ..fire(1) };
-        let gone = s.run(changed, &[]);
-        assert!(gone.timers.is_empty() && gone.changed.is_empty(), "{gone:?}");
-    }
-    #[test]
-    /// A script refused before it runs (too long) leaves the realm as it was and reports the
-    /// timers it still has: the viewer keeps only the timers a run reports.
-    fn a_script_refused_before_it_runs_reports_the_realms_timers() {
-        let mut s = ScriptSession::default();
-        let set = s.run(job("app.setInterval('1', 40);"), &[]);
-        assert_eq!(set.timers.len(), 1);
-        let refused = s.run(job(&"1;".repeat(crate::MAX_SCRIPT_BYTES)), &[]);
-        assert!(refused.realm_untouched && !refused.execution_refused && refused.error.is_some(), "{:?}", refused.error);
-        assert_eq!(refused.timers, set.timers);
+        assert_eq!((set.error, set.result.as_deref()), (None, Some("object")));
+        let cleared = s.run(job("app.clearInterval(t); app.clearTimeOut(t); app.clearTimeOut(); n;"), &[]);
+        assert_eq!((cleared.error, cleared.result.as_deref()), (None, Some("0")));
     }
     #[test]
     /// Retained Field identity, custom properties and keypad buffers persist locally while separate documents stay isolated.
@@ -1245,8 +1088,6 @@ mod reset_budget_tests {
             fields: Arc::new(vec![]),
             doc_scripts: vec!["for(var i=0;i<64;i++)resetForm();".into()],
             calculations: vec![],
-            timer: None,
-            unasked_layers: false,
         };
         let out = runtime.run(job.clone(), &[]);
         assert!(out.reset_limit_exceeded);
@@ -1275,8 +1116,6 @@ mod event_identity_tests {
             fields: Arc::new(vec![field]),
             doc_scripts: vec![],
             calculations: vec![],
-            timer: None,
-            unasked_layers: false,
         };
         let out = ScriptSession::default().run(job, &[]);
         assert_eq!(out.error, None);
@@ -1298,7 +1137,7 @@ mod cache_capacity_tests {
                 })
                 .collect(),
         );
-        let job=Job{script:"for(var i=0;i<4100;i++)getField('f'+i);var held=getField('f4099');held.custom=42;held===getField('f4099') && getField('f4099').custom===42;".into(),event:Event::doc("Console"),doc:Default::default(),fields,doc_scripts:vec![],calculations:vec![],timer:None,unasked_layers:false};
+        let job=Job{script:"for(var i=0;i<4100;i++)getField('f'+i);var held=getField('f4099');held.custom=42;held===getField('f4099') && getField('f4099').custom===42;".into(),event:Event::doc("Console"),doc:Default::default(),fields,doc_scripts:vec![],calculations:vec![]};
         let mut session = ScriptSession::default();
         let out = session.run(job.clone(), &[]);
         assert_eq!(out.error, None);
@@ -1322,8 +1161,6 @@ mod cache_lifecycle_tests {
             fields: Arc::new(vec![field.clone()]),
             doc_scripts: vec![],
             calculations: vec![],
-            timer: None,
-            unasked_layers: false,
         };
         let mut realm = Realm::new();
         assert_eq!(realm.run(job.clone()).error, None);
@@ -1361,8 +1198,6 @@ mod review13_tests {
             fields: Arc::new(fields),
             doc_scripts: vec![],
             calculations: vec![],
-            timer: None,
-            unasked_layers: false,
         }
     }
     /// A retired accessor must not resolve a replacement even if no job observed the deletion.

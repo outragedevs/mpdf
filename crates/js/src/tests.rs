@@ -3016,8 +3016,6 @@ fn an_empty_popup_menu_answers_null_without_asking() {
         fields: Arc::new(Vec::new()),
         doc_scripts: Vec::new(),
         calculations: Vec::new(),
-        timer: None,
-        unasked_layers: false,
     };
     let mut s = crate::session::ScriptSession::default();
     let o = s.run(

@@ -1493,8 +1493,6 @@ struct PageFrame<'a> {
     current_height: f32,
     pressed_page: Option<usize>,
     calc_hover: Option<crate::calc_order_ui::Focus>,
-    /// The form field widget under the pointer on any page, for its Mouse Enter and Exit scripts.
-    field_hover: Option<crate::forms_ui::WidgetRef>,
     /// A page took this frame's right-click.
     right_clicked: bool,
     /// The pages whose text and overlays ran this frame: what a finished text selection makes is
@@ -1988,7 +1986,6 @@ fn draw_pages(
         current_height: f32::INFINITY,
         pressed_page: None,
         calc_hover: None,
-        field_hover: None,
         right_clicked: false,
         text_ends: Vec::new(),
     };
@@ -2005,12 +2002,10 @@ fn draw_pages(
         current_height,
         pressed_page,
         calc_hover,
-        field_hover,
         out: page_out,
         right_clicked,
         ..
     } = frame;
-    crate::forms_ui::hover_moved(view, field_hover);
     // A right-click no page took deselects the comment, so the page's menu opens, not the comment's,
     // and with Edit text the picture (one on a page went to that page, `page_input`).
     if resp.secondary_clicked() && !right_clicked {
@@ -2921,7 +2916,7 @@ fn frame_overlays(ui: &mut egui::Ui, view: &mut DocView, env: &PageEnv<'_>, prim
         view.pending_edit = Some(e);
     }
     let text_box = crate::forms_ui::text_box(doc, view, form);
-    if let Some(e) = crate::forms_ui::overlay(ui.ctx(), keys, view, info, doc, primary_down, text_box.as_ref(), today) {
+    if let Some(e) = crate::forms_ui::overlay(ui.ctx(), keys, view, info, form, primary_down, text_box.as_ref(), today) {
         view.pending_edit = Some(e);
     }
     if let Some(e) = crate::fill_sign::type_box(ui.ctx(), keys, view, info, author) {

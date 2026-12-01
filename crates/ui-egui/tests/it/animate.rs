@@ -79,40 +79,32 @@ fn a_fillable_field_beside_push_buttons_still_shows_the_form_bar() {
     h.get_by_label("Hide field highlights");
 }
 
-/// A page action hides one fillable field and shows another the file keeps hidden. Tab stops at
+/// A script the reader runs hides one fillable field and shows another the file hides. Tab stops at
 /// the fields on screen, as the pointer does: not at the one the script hid, where typing would
 /// edit a field nobody sees, and at the one it showed.
 #[test]
-fn tab_stops_at_the_fields_a_page_action_shows() {
+fn tab_stops_at_the_fields_a_script_shows() {
     let text =
         |name: &str, rect: &str, flags: u32| format!("<< /Type /Annot /Subtype /Widget /FT /Tx /T ({name}) /F {flags} /Rect [{rect}] /P 3 0 R >>");
     let (first, gone) = (text("first", "20 160 200 180", 4), text("gone", "20 130 200 150", 4));
     let (back, last) = (text("back", "20 100 200 120", 6), text("last", "20 70 200 90", 4));
-    let screen = "<< /Type /Annot /Subtype /Screen /Rect [220 20 280 60] /P 3 0 R /AA << /PO << /S /JavaScript \
-                  /JS (getField\\('gone'\\).display = display.hidden; getField\\('back'\\).display = display.visible;) >> >> >>";
-    let bytes = pdf(&[&first, &gone, &back, &last, screen]);
+    let bytes = pdf(&[&first, &gone, &back, &last]);
     let mut h = Harness::builder().with_size(egui::vec2(1400.0, 800.0)).build_eframe(move |_cc| {
         let mut app = PdfCraftApp::new();
         app.set_option("language", "en").unwrap();
-        app.session.set_automatic_scripts(true);
         app.open_bytes("shown.pdf", None, bytes).expect("opens");
         app
     });
-    let shown = |app: &PdfCraftApp, name: &str| {
-        let doc = app.session.get(app.views[0].id).unwrap();
-        doc.shown_by_scripts(doc.form.iter().find(|f| f.name == name).unwrap())
-    };
-    crate::support::wait_until(&mut h, "the page's open action", |app| shown(app, "gone") == Some(false) && shown(app, "back") == Some(true));
+    h.run_steps(4);
+    h.state_mut().js_console.input = "getField('gone').display = display.hidden; getField('back').display = display.visible;".into();
+    h.state_mut().run_console();
+    h.run_steps(4);
     {
         let app = h.state();
         let doc = app.session.get(app.views[0].id).unwrap();
-        let stops = |order: Vec<(usize, usize)>| order.into_iter().map(|(fi, _)| doc.form[fi].name.clone()).collect::<Vec<_>>();
-        assert_eq!(stops(pdfcraft_ui_egui::forms_ui::tab_order_shown(doc, &doc.info)), ["first", "back", "last"], "the fields on screen");
-        assert_eq!(
-            stops(pdfcraft_ui_egui::forms_ui::tab_order(&doc.form, &doc.info)),
-            ["first", "gone", "last"],
-            "the file's own flags, for Prepare"
-        );
+        let stops: Vec<_> =
+            pdfcraft_ui_egui::forms_ui::tab_order(&doc.form, &doc.info).into_iter().map(|(fi, _)| doc.form[fi].name.clone()).collect();
+        assert_eq!(stops, ["first", "back", "last"], "the fields on screen");
     }
     let at = {
         let app = h.state();

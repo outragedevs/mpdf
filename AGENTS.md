@@ -24,27 +24,21 @@ disagree, this section wins.
   `outragedevs/craft-libs` (branch `mpdf/render-fixes`), which carries three rendering fixes and
   a TIFF page opener on top of the revision upstream pins (`vendor/README.md`,
   `why/renderer-fork.md`). When the upstream pin moves, the fixes are rebased onto it first.
-- **Scripts a document runs on its own are off.** What a document's JavaScript does without
-  being asked (on opening, around saving and printing, page open and close actions, timers, a
-  field's Mouse Enter and Mouse Exit actions as the pointer passes over it) runs only with
-  Preferences ▸ JavaScript ▸ Run scripts in documents automatically, which is off by default
-  (`Session::set_automatic_scripts`; the one gate is `Session::runs_unasked` in
-  `crates/engine/src/live_scripts.rs`). Scripts the reader asks for (a button, a link, a field
-  being clicked, focused or filled in, the console, the `js_*` tools) are not affected. New
-  code that runs a document's script unasked asks that gate first. The document-level scripts
-  still run, inside the first script the reader asks for, because buttons call what they
-  define; they get none of that script's rights: they may change the form and nothing else, and
-  with the setting off what they show or ask of the viewer goes to the console
-  (`settle_initializer` in `crates/engine/src/js.rs`). The one deliberate exception is an XFA
-  form's opening scripts (`xfa::on_open` in `crates/engine/src/open.rs`): they run with this
-  setting off, because the form is not laid out or filled correctly without them, and only the
-  main JavaScript switch stops them. With the setting off they change the form alone; their
-  message boxes, beep and highlight setting go to the console (`why/live-scripts-off.md`).
-- **Licences.** `IJG` is allowed in this fork by the owner's decision of 2026-11-30, in addition
-  to the allowlist below: it covers JPEG code that derives from the Independent JPEG Group's
-  library. No other identifier is added this way without the owner's decision.
+- **No script runs by itself.** What a document's JavaScript would do without being asked (on
+  opening, around saving and printing, page open and close actions, timers, a field's Mouse Enter
+  and Mouse Exit actions) is not implemented, by decision of the owner, and there is no setting
+  for it. `app.setTimeOut` and `app.setInterval` return an object and nothing fires. The scripts
+  stay in the file untouched. Do not add such a script, and do not carry one over from upstream.
+  Scripts the reader asks for (a button, a link, a field being clicked, focused or filled in, the
+  console, the `js_*` tools) run. The document-level scripts run inside the first of those,
+  because buttons and calculations call what they define; they get none of that script's rights:
+  they may change the form and nothing else, and what they show or ask of the viewer goes to the
+  console (`settle_initializer` in `crates/engine/src/js.rs`). The one deliberate exception is an
+  XFA form's opening scripts (`xfa::on_open` in `crates/engine/src/open.rs`), because the form is
+  not laid out or filled correctly without them: only the main JavaScript switch stops them, they
+  change the form alone, and their message boxes, beep and highlight setting go to the console
+  (`why/live-scripts-off.md`).
 
-<!-- craft-house-rules:start core source=1315c63e17905daf7dbc6dc6f8c49384e415162b sha256=540e6cea75d12d0710c3dca89658328e81e508ecef102446ca5bb95b7c0b92bb -->
 ## House rules
 
 These apply in every Craft repository. A later rule may be stricter, not weaker. The source is `standards/house-rules-core.md` in `storytold/craft-contrib`. Propose changes there, not in a copy.

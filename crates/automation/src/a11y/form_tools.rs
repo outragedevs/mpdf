@@ -61,9 +61,8 @@ pub(crate) fn alert_json(m: &pdfcraft_engine::js::Message) -> Value {
     json!({ "message": m.text, "title": m.title, "icon": m.icon.name(), "buttons": m.buttons.name() })
 }
 
-/// What scripts that ran unasked (a document's Will Save or Will Print actions) showed, said
-/// or asked for, as tools report it.
-pub(crate) fn js_output_json(out: &pdfcraft_engine::js::JsOutput) -> Value {
+/// What an event's scripts showed, said or asked for, as tools report it.
+fn js_output_json(out: &pdfcraft_engine::js::JsOutput) -> Value {
     json!({
         "alerts": out.alerts.iter().map(alert_json).collect::<Vec<_>>(),
         "console": out.console,
@@ -113,74 +112,6 @@ impl Automation {
         let alerts: Vec<Value> = o.alerts.iter().chain(&edit.alerts).map(alert_json).collect();
         let console: Vec<&String> = o.console.iter().chain(&edit.console).collect();
         Ok(with_warnings(json!({ "alerts": alerts, "console": console, "requests": reqs, "error": o.error, "result": o.result }), edit.errors))
-    }
-
-    /// `js_page`: read the document at a page, running page actions as the viewer does (#169).
-    pub(crate) fn js_page(&mut self, a: &Args) -> Result<Value> {
-        let id = self.doc(a)?.id;
-        let page = self.page(a)?;
-        let clock = self.session.script_clock(id).unwrap_or(0.0);
-        // The tool asks for the page's actions by name, so they run whatever the setting for
-        // scripts that documents run on their own (`js_enabled`'s `automatic`) says.
-        let run = self.session.asking_for_automatic_scripts(|s| s.show_page(id, page, clock));
-        // What the actions showed or hid is in the document's view settings, which `renderer`
-        // compares before it draws.
-        Ok(self.script_run_json(id, &run))
-    }
-
-    /// `js_advance`: move the script clock on, running the timers that fall due on the way, in
-    /// the order they do.
-    pub(crate) fn js_advance(&mut self, a: &Args) -> Result<Value> {
-        /// Most timer runs one call makes (a 10 ms interval for a minute).
-        const MAX_RUNS: usize = 6000;
-        let id = self.doc(a)?.id;
-        let ms = a.opt_num("ms")?.ok_or_else(|| ToolError::InvalidArgs("ms is required".into()))?;
-        if !(0.0..=3_600_000.0).contains(&ms) {
-            return Err(ToolError::InvalidArgs("ms must be between 0 and 3600000".into()));
-        }
-        let start = self.session.script_clock(id).unwrap_or(0.0);
-        // The tool's clock starts where it stands, before any timer is looked up: the engine
-        // moves timers set before the clock was first read (while opening, or by `js_run`) onto
-        // the clock at its first reading, and a first reading at a timer's due time would count
-        // that timer's delay twice.
-        let end = start + ms;
-        // The tool asks for the timers by name: they run whatever `js_enabled`'s `automatic` says.
-        let (total, behind) = self.session.asking_for_automatic_scripts(|session| {
-            session.run_timers_at_most(id, start, 0);
-            let mut total = pdfcraft_engine::ScriptRun::default();
-            while total.ran < MAX_RUNS {
-                let Some(at) = session.next_timer(id).filter(|at| *at <= end) else { break };
-                let run = session.run_timers_at_most(id, at.max(start), MAX_RUNS - total.ran);
-                if run.ran == 0 {
-                    break;
-                }
-                merge_runs(&mut total, run);
-            }
-            let behind = session.next_timer(id).is_some_and(|at| at <= end);
-            // The clock ends where it was sent; a timer the run cap left behind counts on from
-            // there, and runs at the next call, not past the cap.
-            let last = session.run_timers_at_most(id, end, MAX_RUNS - total.ran);
-            merge_runs(&mut total, last);
-            (total, behind)
-        });
-        let mut out = self.script_run_json(id, &total);
-        out["ran"] = json!(total.ran);
-        out["stopped_early"] = json!(behind);
-        Ok(out)
-    }
-
-    fn script_run_json(&mut self, id: pdfcraft_engine::DocId, run: &pdfcraft_engine::ScriptRun) -> Value {
-        let reqs: Vec<Value> = run.output.requests.iter().map(request_json).collect();
-        let alerts: Vec<Value> = run.output.alerts.iter().map(alert_json).collect();
-        let pages: Vec<usize> = run.pages.iter().map(|p| p + 1).collect();
-        let clock = self.session.script_clock(id).unwrap_or(0.0);
-        let next = self.session.asking_for_automatic_scripts(|s| s.next_timer(id)).map(|at| (at - clock).max(0.0));
-        // Page actions run to the last one before `js_page` returns; any still waiting (none,
-        // unless another script of the document is running) are said, never dropped.
-        let waiting = self.session.page_actions_waiting(id);
-        json!({ "alerts": alerts, "console": run.output.console, "requests": reqs, "errors": run.output.errors,
-            "pages": pages, "edited": run.edited, "layers": run.layers, "clock_ms": clock, "next_timer_in_ms": next,
-            "page_actions_waiting": waiting })
     }
 
     pub(crate) fn js_document_scripts(&self, a: &Args) -> Result<Value> {
@@ -240,13 +171,21 @@ impl Automation {
     }
 
     /// `js_event`: run the JavaScript widget `widget` (1-based) of field `field` has for `event`
-    /// (a trigger id: mouse_enter, mouse_exit, mouse_down, mouse_up, on_focus, on_blur); returns
-    /// whether the form changed and what the script showed or asked for.
+    /// (a trigger id: mouse_down, mouse_up, on_focus, on_blur); returns whether the form changed
+    /// and what the script showed or asked for. The hover events are refused, as hovering runs
+    /// nothing.
     pub(crate) fn js_event(&mut self, a: &Args) -> Result<Value> {
+        use pdfcraft_engine::FieldTrigger as T;
         let event = a.str("event")?;
-        let trigger = pdfcraft_engine::FieldTrigger::from_id(event).ok_or_else(|| {
-            ToolError::InvalidArgs(format!("event must be mouse_enter, mouse_exit, mouse_down, mouse_up, on_focus or on_blur, not {event:?}"))
-        })?;
+        let trigger = match T::from_id(event) {
+            Some(T::MouseEnter | T::MouseExit) => {
+                return Err(ToolError::InvalidArgs(format!(
+                    "{event} scripts don't run: a document's scripts never run merely because the pointer passes over a field; event must be mouse_down, mouse_up, on_focus or on_blur"
+                )));
+            }
+            Some(trigger) => trigger,
+            None => return Err(ToolError::InvalidArgs(format!("event must be mouse_down, mouse_up, on_focus or on_blur, not {event:?}"))),
+        };
         let name = a.str("field")?;
         let identity = field_id(a)?;
         let doc = self.doc(a)?;
@@ -264,13 +203,9 @@ impl Automation {
             n => ToolError::InvalidArgs(format!("widget must be 1 to {n} for {name:?}")),
         })?;
         let (id, object) = (doc.id, pdfcraft_engine::js::field_object_id(field.obj));
-        // Only this event's output: what opening or an earlier tool left waiting stays. The
-        // caller names the event, so a Mouse Enter or Mouse Exit script runs whatever the
-        // setting for scripts documents run on their own says (a viewer's hover asks the gate).
-        let (changed, out) = self
-            .session
-            .asking_for_automatic_scripts(|s| s.with_own_js_output(id, |s| s.field_trigger_target(id, name, Some(object), widget, trigger)))
-            .map_err(failed)?;
+        // Only this event's output: what opening or an earlier tool left waiting stays.
+        let (changed, out) =
+            self.session.with_own_js_output(id, |s| s.field_trigger_target(id, name, Some(object), widget, trigger)).map_err(failed)?;
         let mut result = js_output_json(&out);
         result["changed"] = json!(changed);
         Ok(result)
@@ -384,31 +319,9 @@ impl Automation {
     }
 
     pub(crate) fn js_enabled(&mut self, a: &Args) -> Result<Value> {
-        // Both are read before either is set: turning JavaScript off replaces every open
-        // document's script runtime (its globals and timers are gone), which a call refused
-        // for its other argument must not have done.
-        let (enabled, automatic) = (a.opt_bool("enabled")?, a.opt_bool("automatic")?);
-        if let Some(on) = enabled {
+        if let Some(on) = a.opt_bool("enabled")? {
             self.session.set_javascript(on);
         }
-        // Scripts documents run on their own (as they open, around saving and printing): off
-        // unless asked for here. `js_page` and `js_advance` ask by name and need no switch.
-        if let Some(on) = automatic {
-            self.session.set_automatic_scripts(on);
-        }
-        Ok(json!({ "enabled": self.session.javascript(), "automatic": self.session.automatic_scripts() }))
-    }
-}
-
-/// Adds what `run` did to `total`.
-fn merge_runs(total: &mut pdfcraft_engine::ScriptRun, run: pdfcraft_engine::ScriptRun) {
-    total.ran += run.ran;
-    total.edited |= run.edited;
-    total.layers |= run.layers;
-    total.output.append(run.output);
-    for p in run.pages {
-        if !total.pages.contains(&p) {
-            total.pages.push(p);
-        }
+        Ok(json!({ "enabled": self.session.javascript() }))
     }
 }

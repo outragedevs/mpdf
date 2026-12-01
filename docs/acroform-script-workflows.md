@@ -80,8 +80,8 @@ synchronous field callback behind an unanswered dialog.
 
 The native prompt UI is not implemented for the web build. The existing headless/unsupported
 host path cancels unanswered popups and response dialogs; no web-interaction parity is claimed.
-This work does not add timer execution, PDF annotations/layers to the JS object model, or the
-remaining document action triggers.
+This work does not add PDF annotations to the JS object model. Timers and the document's own
+actions are left out on purpose (see [Scripts that would run by themselves](#scripts-that-would-run-by-themselves)).
 
 ## Link actions
 
@@ -111,37 +111,19 @@ ordered `answers`) runs a link's action headlessly. It returns alerts, console o
 requests (including `open_doc`) and the error, and never carries requests out. `doc_info`
 shows such links as `{ "javascript": … }`.
 
-## Page actions, timers and layers
+## Scripts that would run by themselves
 
-When the page being read changes (the active tab's current page), the close actions of the
-page it was at run, then the new page's open actions: the page's own `/AA /O` and `/C`, and
-each annotation's `/PO`, `/PV` (opening) and `/PC`, `/PI` (closing), in `/Annots` order. They
-run in the document realm, so the functions and variables they define are there for buttons,
-the console and timers. This is how LaTeX `animate` animations start and stop.
+None runs (`why/live-scripts-off.md`): no open action, no document action around saving, printing
+or closing, no page open or close action, no Mouse Enter or Mouse Exit script, no timer.
+`app.setInterval` and `app.setTimeOut` return an object and keep nothing; `app.clearInterval` and
+`app.clearTimeOut` do nothing. All of them stay in the file.
 
-`app.setInterval`, `app.setTimeOut`, `app.clearInterval` and `app.clearTimeOut` keep up to 64
-timers per realm, each at least 10 ms apart. The viewer fires those that are due each frame (at
-most 16 per call; an interval that fell behind runs once and then counts from now). A timer
-runs unasked, so its alerts and requests go to the console. A fresh realm (after an edit
-resets it, Revert, or a full save) has no timers.
-
-Fields that page actions and timers show, hide or give another icon (`display`,
-`buttonSetIcon`) change only how the document is shown, through view-only render overrides
-(hayro-interpret patches 105 and 106). They aren't saved, printed or exported, and they don't
-mark the document as changed. Buttons and the console see the fields as shown, and a `display`
-or icon a button writes into the document takes over from the view's. A value or a reset from
-a page action or timer is one undoable edit.
+## Layers
 
 `this.getOCGs()` lists the document's layers (`name`, `state`, `initState`); setting
 `ocg.state` turns a layer as the Layers panel does.
 
 ## Automation
-
-`js_page` reads the document at a page and runs its page actions as the viewer does, and
-`js_advance` moves the script clock on by `ms` (up to one hour) and runs the timers that fall
-due on the way (at most 6,000 runs per call). Both return the scripts' output, the pages to
-draw again, and when the next timer is due; `page_render` draws the fields as the scripts show
-them.
 
 The existing `js_run` accepts `answers`, an optional array of up to 32 strings or null values:
 
@@ -172,20 +154,12 @@ The prompt channel and default menu renderer support interactive form scripts. #
 supply an anchored renderer through the UI menu callback when it adds link actions. Once
 the shared parser lands upstream, this integration can use it directly.
 
-`ScriptSession::run_host_task` gives future timer and page actions (#4751) access to the
-retained realm on its own worker.
-
-Document actions and widget triggers (ported from #344 by @DWAA1660) run through the same
-realm. On opening, the document scripts run, then the catalog `/OpenAction`'s JavaScript
-and its `/Next` chain (event `Doc/Open`); Revert runs them again in a fresh realm.
-`Session::run_document_actions` runs `/AA /WS` before a save and `/AA /WP` before printing:
-the app's Save and Print and the `doc_save` and `doc_print` tools call it first. A failing
-action is reported and never stops the save or print. `Session::field_trigger` runs a
-widget's Mouse Enter, Mouse Exit, Mouse Down, Mouse Up, Focus or Blur JavaScript; the app
-queues them from the pointer and the focus, and `js_event` runs them headlessly. A check
-box's or radio button's Mouse Up runs after its click has stored the new value (#247).
-Scripts that run unasked (open, Will Save, Will Print, pointer over, focus) may only ask for
-highlighting, zoom, focus or a page.
+Widget triggers (ported from #344 by @DWAA1660) run through the same realm.
+`Session::field_trigger` runs a widget's Mouse Down, Mouse Up, Focus or Blur JavaScript; the app
+queues them from the press and the focus, and `js_event` runs them headlessly. A check box's or
+radio button's Mouse Up runs after its click has stored the new value (#247). Scripts of the
+focus, which the reader did not ask for by name, may only ask for highlighting, zoom, focus or a
+page.
 
 The lexical preflight recognizes unambiguous top-level and block-body ASI boundaries before identifiers, including declarations and assignments separated by line breaks or comments. It preserves counters after operators and member access, and across binary keyword operators. It distinguishes control-statement parentheses for regexp literals; inside expression parentheses, array/object literals and template interpolations it remains conservative; this is not a complete ECMAScript parser or ASI implementation.
 
@@ -195,7 +169,7 @@ Synchronous runs have one ten-second host deadline covering startup and every pr
 
 An asynchronous completion stays reserved until the engine accepts it. An intervening edit forks a fresh realm before any field calculation, including when the edit later fails. Pending results carry runtime identity as well as generation, so discarding an old result never clears a newer realm. Script prompts render last and explicitly raise their retained egui layer, including when another app dialog opens later. Null prompt answers cancel popup/response input; alert answers instead select the button set's default (OK, Cancel or No).
 
-`resetForm()` updates the live field shadow synchronously, including retained Field references and named parent groups. Reset requests still reach the PDF engine for default-value and appearance semantics; the atomic writeback performs resets before applying the final script delta. Delta comparison uses the reset baseline, so a later script assignment restoring the original pre-reset value is preserved. Doc Open and the first button/console event share this ordering, including after JavaScript is disabled and re-enabled. PDF Undo/Redo and save/reopen preserve the final values.
+`resetForm()` updates the live field shadow synchronously, including retained Field references and named parent groups. Reset requests still reach the PDF engine for default-value and appearance semantics; the atomic writeback performs resets before applying the final script delta. Delta comparison uses the reset baseline, so a later script assignment restoring the original pre-reset value is preserved. The document scripts and the first button/console event share this ordering, including after JavaScript is disabled and re-enabled. PDF Undo/Redo and save/reopen preserve the final values.
 
 The reset comparison baseline is obtained by running the existing forms reset path on an isolated document copy. It therefore includes unnamed built-in Calculate text/combo dependents, without executing custom Calculate scripts during the preview. Normal automatic calculation after script value writes remains in force; this does not establish a policy that explicit formula-field writes override their formulas. Tests cover saved defaults left untouched by the event and a non-default typed native response as well as existing default/cancellation paths.
 

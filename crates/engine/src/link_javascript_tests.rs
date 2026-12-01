@@ -67,7 +67,7 @@ fn open(script: &str) -> (Session, DocId) {
 }
 
 fn open_pdf(pdf: Vec<u8>) -> (Session, DocId) {
-    let mut s = Session::new().with_automatic_scripts(true);
+    let mut s = Session::new();
     let id = s.open("link.pdf", None, Arc::new(pdf), None).unwrap();
     s.take_js_output(id);
     (s, id)
@@ -163,22 +163,6 @@ fn only_an_explicit_action_may_open_a_document() {
     assert!(out.console.iter().any(|c| c.contains("open the document other.pdf")), "{out:?}");
 }
 
-/// A link that fails before it is done leaves no timer it set and clears none: the time-out
-/// never runs and the interval it cleared still does (review on #7144).
-#[test]
-fn a_failed_link_leaves_the_timers_as_they_were() {
-    let (mut s, id) = open("app.clearInterval\\(kept\\); app.setTimeOut\\('note\\(1\\)', 5\\); missing\\(\\);");
-    s.show_page(id, 1, 0.0);
-    let set = s.run_javascript(id, "var kept = app.setInterval('note(2)', 1000);", None).unwrap();
-    assert_eq!(set.error, None);
-    assert_eq!(s.next_timer(id), Some(1000.0));
-    let o = s.run_link_javascript(id, 1, 1, &[]).unwrap();
-    assert!(o.error.is_some());
-    assert_eq!(s.next_timer(id), Some(1000.0), "the interval stays and the time-out is gone");
-    s.run_timers(id, 1000.0);
-    assert_eq!(log(&s, id), "2");
-}
-
 /// A link that fails before it is done turns no layer (review on #7144).
 #[test]
 fn a_failed_link_turns_no_layer() {
@@ -237,7 +221,7 @@ fn the_page_a_link_ran_on_or_went_to_is_the_page_the_next_script_reads() {
     s.run_link_javascript(id, 1, 1, &[]).unwrap();
     assert_eq!(page(&mut s, id).as_deref(), Some("1"), "the link's page");
     let (mut s, id) = open("this.pageNum = 0");
-    s.show_page(id, 1, 0.0);
+    s.run_javascript(id, "this.pageNum = 1", None).unwrap();
     assert_eq!(page(&mut s, id).as_deref(), Some("1"));
     s.run_link_javascript(id, 1, 1, &[]).unwrap();
     assert_eq!(page(&mut s, id).as_deref(), Some("0"), "the page the link's script went to");
@@ -245,6 +229,5 @@ fn the_page_a_link_ran_on_or_went_to_is_the_page_the_next_script_reads() {
     s.set_javascript_view(id, 100.0, false, 1);
     s.run_link_javascript(id, 1, 1, &[]).unwrap();
     s.run_javascript(id, "this.pageNum = 0", None).unwrap();
-    s.show_page(id, 0, 0.0);
     assert_eq!(page(&mut s, id).as_deref(), Some("1"));
 }

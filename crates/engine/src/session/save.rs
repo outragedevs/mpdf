@@ -104,11 +104,6 @@ impl Session {
         }
         doc.dirty = false;
         doc.generation += 1;
-        if renumbered {
-            // What page actions and timers showed names the old numbers, like the realm above.
-            crate::live_scripts::objects_renumbered(doc);
-            crate::live_scripts::realm_restarted(doc);
-        }
         let refreshed = if renumbered { Self::refresh_renumbered(doc) } else { Self::refresh(doc) };
         refreshed.inspect_err(|_| Self::show_released(doc))
     }
@@ -147,7 +142,7 @@ impl Session {
     }
 
     /// File ▸ Revert: back to the last saved version (or the file as opened). Undo history is
-    /// cleared, as in Acrobat, and the document's opening scripts run again.
+    /// cleared, as in Acrobat, and its scripts start afresh.
     pub fn revert(&mut self, id: DocId) -> Result<(), EditError> {
         self.invalidate_javascript(id);
         let doc = self.doc_mut(id)?;
@@ -162,28 +157,18 @@ impl Session {
             .into_iter()
             .find_map(|k| pdfcraft_cos::Document::open_with_password(base.clone(), k.reopen.as_deref()).ok().map(|c| (c, k)))
             .ok_or_else(|| EditError::Reopen("the saved file can't be opened".into()))?;
-        // The graph left behind may be from the other side of a full save (undo past it).
         let ids = doc.numbering.of_saved();
-        let renumbered = !doc.numbering.now.same_numbering(&ids);
         editor.cos = cos;
         doc.numbering.stepped(&editor.cos, ids);
         editor.keys = keys;
         editor.undo.clear();
         editor.redo.clear();
-        if renumbered {
-            crate::live_scripts::objects_renumbered(doc);
-        }
-        crate::live_scripts::reverted(doc);
         Self::adopt_keys(doc);
         Self::sync_dirty(doc);
         // The changes whose exits ran are gone with the rest: skip no exit.
         doc.xfa_exited.clear();
         doc.generation += 1;
-        Self::refresh(doc).inspect_err(|_| Self::show_released(doc))?;
-        // Reverting reopens the saved file, in a fresh realm: its opening scripts run again,
-        // as they do on opening it (#269).
-        self.run_open_scripts(id);
-        Ok(())
+        Self::refresh(doc).inspect_err(|_| Self::show_released(doc))
     }
 
     /// The document's file changed on disk (a LaTeX or Typst build rewrote it, #431): open
@@ -310,7 +295,7 @@ impl Session {
         let mut signatures = signatures_of(&editor.cos, &doc.bytes, &doc.trust, &doc.sig_cache);
         doc.display = display_bytes(Some(editor), &doc.bytes, &mut signatures, &doc.captions);
         doc.signatures = Arc::new(signatures);
-        doc.renderer = RenderPool::new(doc.display.clone(), render_threads(), crate::live_scripts::screen_config(doc));
+        doc.renderer = RenderPool::new(doc.display.clone(), render_threads(), display_config(&doc.config));
     }
 
     /// The words the caption of a named-layer signature appearance is drawn with
@@ -340,7 +325,7 @@ impl Session {
         let Some(editor) = doc.editor.as_mut() else { return };
         let signatures = Arc::make_mut(&mut doc.signatures);
         doc.display = display_bytes(Some(editor), &doc.bytes, signatures, &doc.captions);
-        doc.renderer = RenderPool::new(doc.display.clone(), render_threads(), crate::live_scripts::screen_config(doc));
+        doc.renderer = RenderPool::new(doc.display.clone(), render_threads(), display_config(&doc.config));
     }
 
     /// The signing time as a PDF date in local time with its offset (`D:…+02'00'`).

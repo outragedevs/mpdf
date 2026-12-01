@@ -9,11 +9,11 @@ use crate::script_pane::ScriptPane;
 use crate::theme::{self, Tokens};
 use crate::{PdfCraftApp, widgets};
 
-/// Most lines of output the JavaScript console keeps, and most bytes of them. A document's
-/// timer can write a line (or fail with an error) again and again for as long as the document is
-/// read, also while the console is closed, and the console lays out every line it has: without
-/// these limits a document left open would grow the app's memory, and the console's frame time,
-/// without end. Past either limit the oldest lines go.
+/// Most lines of output the JavaScript console keeps, and most bytes of them. A field's scripts can
+/// write lines (or fail with an error) at every change for as long as the document is read, also
+/// while the console is closed, and the console lays out every line it has: without these limits
+/// a document left open would grow the app's memory, and the console's frame time, without end.
+/// Past either limit the oldest lines go.
 const MAX_CONSOLE_LINES: usize = 2_000;
 const MAX_CONSOLE_BYTES: usize = 512 * 1024;
 
@@ -103,25 +103,6 @@ pub(crate) fn scripts_off_notice() -> String {
     tl!("This form's scripts are turned off because one ran too long. Reopen the document to run them again.").to_string()
 }
 
-/// What the notice bar says about a document whose own scripts (opening, page and timer
-/// scripts) were kept from running because Run scripts in documents automatically is off.
-pub(crate) fn automatic_scripts_off_notice() -> String {
-    tl!("This document has scripts that run by themselves (animations, for example). They are turned off, and can be turned on in the preferences, under JavaScript.")
-        .to_string()
-}
-
-/// How long a frame waits for a page action or timer it started. Nearly all are done well
-/// within it (an animation's step), and are then applied in the same frame, as if the frame
-/// had run them itself; one that takes longer runs on while the frames go on.
-const LIVE_SCRIPT_WAIT: std::time::Duration = std::time::Duration::from_millis(4);
-
-/// How soon a frame looks again for the end of a page action or timer that is still running.
-const LIVE_SCRIPT_LOOK: std::time::Duration = std::time::Duration::from_millis(10);
-
-/// How soon a frame looks again when a script the reader asked for (a button's) is still running,
-/// which has its own end looked for ([`crate::script_dialog`]).
-const SCRIPT_LOOK: std::time::Duration = std::time::Duration::from_millis(50);
-
 impl PdfCraftApp {
     /// Act on what scripts produced in document `id`: alerts are shown, console output goes to
     /// the console, print and page requests are carried out, links wait for the user's permission
@@ -132,7 +113,7 @@ impl PdfCraftApp {
 
     /// As [`Self::handle_js`], for scripts set off in `pane`. What they ask of that pane (a
     /// page to go to, a zoom, a field to focus) is done in it, the pane whose state they read
-    /// ([`Self::script_pane`]): split view shows one document in two panes, and a page action
+    /// ([`Self::script_pane`]): split view shows one document in two panes, and a script
     /// setting `this.pageNum` moved the first of them, not the one it ran in. When that pane
     /// has closed meanwhile (a script that waited at a question), those requests go with it;
     /// printing and Save As are about the document, and use its view in front then.
@@ -216,7 +197,7 @@ impl PdfCraftApp {
             && let Some(d) = self.session.get(id)
             && let Some(f) =
                 d.form.iter().find(|f| object_id.map_or_else(|| f.name == name, |key| pdfcraft_engine::js::field_object_id(f.obj) == key))
-            && let Some((wi, widget)) = f.widgets.iter().enumerate().find(|(_, w)| d.widget_shown(f, w) && w.page.is_some())
+            && let Some((wi, widget)) = f.widgets.iter().enumerate().find(|(_, w)| !w.hidden && w.page.is_some())
         {
             let page = widget.page.unwrap_or(0);
             if self.views[i].page_screen_rect(page).is_none() {
@@ -296,158 +277,25 @@ impl PdfCraftApp {
     /// Tell the session how document `id` is being looked at, for what its scripts read of the
     /// viewer (`this.zoom`, `this.pageNum`, `app.runtimeHighlight`): its view's zoom, page and
     /// field highlight. The one place that state is gathered. Every entry to a document's
-    /// scripts calls it first (a click, a link, the console, focus and pointer triggers, the
-    /// actions around saving and printing, page actions and timers), and [`Self::script_tick`]
-    /// calls it each frame for the document in front, so the scripts a form edit sets off read
-    /// it too. A new entry point calls this; it never passes the fields itself, where one is
-    /// easily left out (page actions once read the zoom of the last click).
+    /// scripts calls it first (a click, a link, the console, focus and pointer triggers, an edit),
+    /// and [`Self::tell_scripts_the_view`] calls it each frame for the document in front. A new
+    /// entry point calls this; it never passes the fields itself, where one is easily left out.
     ///
     /// `pane` is the pane the script was set off in, where there is one (a click, a focus or
-    /// pointer trigger, the console, a page action or timer): split view shows one document in
+    /// pointer trigger, the console): split view shows one document in
     /// two panes, each with its own zoom, page and highlight ([`Self::script_pane`]). What
-    /// belongs to the document and no pane, such as the actions around saving and printing,
-    /// reads the pane in front.
+    /// belongs to the document and no pane reads the pane in front.
     pub(crate) fn script_view(&mut self, id: DocId, pane: ScriptPane) {
         let Some(view) = self.script_document_view(id, pane).and_then(|v| self.views.get(v.index())) else { return };
         let (zoom, page, highlight) = (view.zoom, view.current, view.highlight_fields);
         self.session.set_javascript_view(id, f64::from(zoom) * 100.0, highlight, page);
     }
 
-    /// From here on a frame does not wait for a page action or timer to end: the app draws on
-    /// the thread that calls [`Self::script_tick`], and a script may take the script worker's
-    /// whole limit (ten seconds). A script that is done within [`LIVE_SCRIPT_WAIT`] is still
-    /// applied in the frame that started it. The app calls this once as it starts; a caller
-    /// that draws no frames (a test stepping the app) leaves it, and has each script done when
-    /// the tick returns.
-    pub fn draw_while_scripts_run(&mut self) {
-        self.session.set_live_script_wait(Some(LIVE_SCRIPT_WAIT));
-    }
-
-    /// Each frame: the live scripts of the document being read (#169). Its page's open actions
-    /// run when the page changes (after the close actions of the page it was at), and its timers
-    /// when they fall due, such as an animation's frames (LaTeX `animate`). Only the active tab
-    /// runs: an animation in another tab waits until its tab shows again.
-    pub(crate) fn script_tick(&mut self, ctx: &egui::Context) {
-        let now_ms = ctx.input(|input| input.time) * 1000.0;
-        // Scripts of other tabs, and of this one under a dialog, are looked after as well: what
-        // they ask is answered and their limit holds. What they did waits for their tab.
-        if self.session.tend_live_scripts(now_ms) {
-            ctx.request_repaint_after(LIVE_SCRIPT_LOOK);
-        }
-        // How the document in front is looked at now, for the page actions and timers below and
-        // for any script an edit runs before the next frame.
+    /// Each frame: how the document in front is looked at now, for any script an edit sets off
+    /// before the next frame ([`Self::script_view`]). Nothing runs here and no frame is asked for.
+    pub(crate) fn tell_scripts_the_view(&mut self) {
         if let Some((i, id)) = self.active_ids() {
             self.script_view(id, self.script_pane_of(i));
-        }
-        // Nothing acts on the document under a dialog or prompt (`modal_open`): page actions and
-        // timers wait, and an interval that fell behind runs once when it closes.
-        if self.modal_open() {
-            return;
-        }
-        let Some((i, id)) = self.active_ids() else { return };
-        // The pane in front, by its key: what its scripts ask for is done in it.
-        let front = self.script_pane_of(i);
-        let page = self.views[i].current;
-        // The page's actions, then its timers, if what the actions asked for left the viewer as it
-        // was: a page they went to runs its close and open actions (next frame) before any timer,
-        // and a dialog they opened holds the timers too.
-        let mut held = false;
-        for timers in [false, true] {
-            // Timers wait for what the page waits for: they are looked at when it is.
-            if timers && held {
-                break;
-            }
-            // The pane is found again by its key: what the actions asked for may have moved tabs.
-            let still = self.script_pane(id, front).map(|v| v.index()) == Some(i) && self.active_ids() == Some((i, id));
-            if timers && (self.modal_open() || !still || self.views[i].current != page) {
-                ctx.request_repaint();
-                break;
-            }
-            // Timers run for the pane in front. Page actions that waited since an earlier frame
-            // run for the pane their page change was taken in, which the reader may have left
-            // for the document's other pane since: they read that pane, and what they ask of
-            // the viewer is done there (or dropped with it, once it has closed).
-            let pane = if timers { front } else { self.page_actions_pane(id, front) };
-            // A frame's share of the page's actions (a page can carry thousands, and each runs
-            // here, on the thread that draws), then of the timers that are due: one script at a
-            // time. What each asked of its pane (a zoom, a page, the field highlight) is done,
-            // and the pane as that left it is told to the script engine, before the next one
-            // starts, so every script reads the viewer as the one before it left it. Run as
-            // one batch they all read the pane as it was before the first, and what a page's
-            // actions did depended on where the frame's bounds cut them.
-            let mut share = page_share();
-            let mut timers_run = 0usize;
-            while !timers || timers_run < pdfcraft_engine::MAX_TIMER_RUNS {
-                self.script_view(id, pane);
-                // The field being edited as it was, so a script changing it shows in its editor
-                // while a draft the user already typed into is kept (as `run_field_triggers` does).
-                let editing = |app: &Self| app.script_pane(id, pane).map(|v| v.index());
-                let before: Option<(String, Vec<String>)> = editing(self).and_then(|at| self.views.get(at)?.forms.focus.as_ref()).and_then(|e| {
-                    crate::forms_ui::focused_field(e, &self.session.get(id)?.form).map(|f| (crate::forms_ui::draft_text(f), f.value.clone()))
-                });
-                let run =
-                    if timers { self.session.run_timers_at_most(id, now_ms, 1) } else { self.session.show_page_step(id, page, now_ms, &mut share) };
-                timers_run = timers_run.saturating_add(run.ran);
-                if !timers {
-                    self.page_actions_ran(id, pane);
-                }
-                // What waits for a script that is still running (a page action or timer the
-                // script worker has, which no frame waits for, or a button's) is looked at
-                // again shortly (below): the frames in between are the reader's. Page actions still
-                // waiting, and a page change still to be taken, run at the next frame (the
-                // timers wait for them).
-                if run.held {
-                    held = true;
-                } else if run.waiting > 0 || run.page_waits {
-                    ctx.request_repaint();
-                }
-                if !run.is_empty() {
-                    self.script_ran(id, pane, run.edited, &run.pages);
-                    if run.edited
-                        && let Some(before) = &before
-                        && let Some(draft) = editing(self).and_then(|at| self.views.get_mut(at)?.forms.focus.as_mut())
-                        && let Some(f) = self.session.get(id).and_then(|d| crate::forms_ui::focused_field(draft, &d.form))
-                    {
-                        crate::forms_ui::refresh_draft(draft, (&before.0, &before.1), (crate::forms_ui::draft_text(f), &f.value));
-                    }
-                    self.handle_js_from(pane, id, run.output);
-                    ctx.request_repaint();
-                }
-                // No script ran (none is due, the share is used up, or the script worker is
-                // busy), or none is left.
-                let ran = if timers { run.ran > 0 } else { run.actions > 0 && run.waiting > 0 };
-                // A dialog the script opened holds the rest, as it holds them at the frame's
-                // start. A timer that left the page, or whose request moved tabs, ends the
-                // frame's timers: the page's change runs first.
-                let front_moved = timers && (self.active_ids() != Some((i, id)) || self.views.get(i).is_none_or(|v| v.current != page));
-                if !ran || self.modal_open() || front_moved {
-                    break;
-                }
-            }
-        }
-        // Guard: one or the other. A timer that is due cannot run while a script does, and its
-        // due time is past: a frame asked for then is a frame at once, again and again, which
-        // is a window drawn at full speed for as long as the script runs.
-        if held {
-            let again = if self.session.live_script_pending(id) { LIVE_SCRIPT_LOOK } else { SCRIPT_LOOK };
-            ctx.request_repaint_after(again);
-        } else if let Some(at) = self.session.next_timer(id) {
-            let wait = ((at - now_ms) / 1000.0).clamp(0.0, 3600.0);
-            ctx.request_repaint_after(std::time::Duration::from_secs_f64(wait));
-        }
-    }
-
-    /// Run document `id`'s catalog JavaScript for `event` (Will Save before a save, Will Print
-    /// before printing) and show what it said. What it changed is part of what is saved or
-    /// printed. A failing script is reported and the save or print still goes ahead.
-    pub(crate) fn run_document_actions(&mut self, id: DocId, event: pdfcraft_engine::js::DocumentScriptEvent) {
-        let before = self.session.get(id).map(|d| d.edit_generation());
-        self.script_view(id, ScriptPane::Document);
-        let out = self.session.run_document_actions(id, event);
-        let edited = self.session.get(id).map(|d| d.edit_generation()) != before;
-        self.script_ran(id, ScriptPane::Document, edited, &[]);
-        if !out.is_empty() {
-            self.handle_js(id, out);
         }
     }
 
@@ -474,7 +322,7 @@ impl PdfCraftApp {
         self.script_view(id, pane);
         match self.session.run_javascript_target(id, script, Some(field), identity) {
             Ok(o) => {
-                self.script_ran(id, pane, true, &[]);
+                self.script_ran(id, pane, true);
                 let out = JsOutput {
                     alerts: o.alerts,
                     console: o.console,
@@ -533,7 +381,7 @@ impl PdfCraftApp {
         #[cfg(target_arch = "wasm32")]
         match self.session.run_link_javascript(id, page, index, &[]) {
             Ok(o) => {
-                self.script_ran(id, pane, true, &[]);
+                self.script_ran(id, pane, true);
                 let out = JsOutput {
                     alerts: o.alerts,
                     console: o.console,
@@ -578,7 +426,7 @@ impl PdfCraftApp {
         self.script_view(id, pane);
         match self.session.run_javascript(id, &script, None) {
             Ok(o) => {
-                self.script_ran(id, pane, true, &[]);
+                self.script_ran(id, pane, true);
                 let (error, result) = (o.error.clone(), o.result.clone());
                 let out = JsOutput { alerts: o.alerts, console: o.console, requests: o.requests, errors: Vec::new(), doc_errors: Vec::new() };
                 self.handle_js_from(pane, id, out);
@@ -709,24 +557,6 @@ pub(crate) use crate::dialogs::preferences::{
 };
 
 #[cfg(test)]
-thread_local! {
-    /// The time a frame's share of page actions lasts in a test on this thread, when the test
-    /// sets one ([`pdfcraft_engine::PageShare::lasting`]); the viewer's own otherwise.
-    static FRAME_TIME: std::cell::Cell<Option<Option<std::time::Duration>>> = const { std::cell::Cell::new(None) };
-}
-
-/// A frame's share of page actions: at most sixteen, and none started after about two frames'
-/// time. A test sets the time (`FRAME_TIME`), so that where a frame ends does not depend on
-/// how fast the machine is.
-fn page_share() -> pdfcraft_engine::PageShare {
-    #[cfg(test)]
-    if let Some(time) = FRAME_TIME.with(std::cell::Cell::get) {
-        return pdfcraft_engine::PageShare::lasting(time);
-    }
-    pdfcraft_engine::PageShare::default()
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -767,591 +597,63 @@ mod tests {
         assert_eq!((console.log.as_slice(), console.truncated), (["a".to_string(), "b".to_string()].as_slice(), false));
     }
 
-    /// Two pages and a field `log`. The first page's open action starts an interval that writes
-    /// the zoom it reads into `log`; the second's zooms, and goes nowhere.
-    fn zooming_page() -> Vec<u8> {
+    /// One page with a field `log`, and every kind of script the document would run by itself.
+    fn full_of_scripts() -> Vec<u8> {
+        let js =
+            "<< /S /JavaScript /JS (getField\\('log'\\).value += 'ran;'; app.alert\\('ran'\\); this.zoom = 250; app.setInterval\\('1', 10\\);) >>";
         let objs = [
-            "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R] /DA (/Helv 0 Tf 0 g) /DR << /Font << /Helv 5 0 R >> >> >> >>",
-            "<< /Type /Pages /Kids [3 0 R 6 0 R] /Count 2 /MediaBox [0 0 200 300] >>",
-            "<< /Type /Page /Parent 2 0 R /Annots [4 0 R] /AA << /O << /S /JavaScript /JS (app.setInterval\\(\"getField\\('log'\\).value = String\\(this.zoom\\);\", 10\\);) >> >> >>",
-            "<< /Type /Annot /Subtype /Widget /FT /Tx /T (log) /V () /Rect [20 250 180 270] /P 3 0 R /F 4 >>",
-            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>",
-            "<< /Type /Page /Parent 2 0 R /AA << /O << /S /JavaScript /JS (this.zoom = 250;) >> >> >>",
+            format!(
+                "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R] >> /OpenAction {js} /Names << /JavaScript << /Names [(init) {js}] >> >> /AA << /WC {js} /WS {js} /DS {js} /WP {js} /DP {js} >> >>"
+            ),
+            "<< /Type /Pages /Kids [3 0 R 5 0 R] /Count 2 /MediaBox [0 0 200 300] >>".into(),
+            format!("<< /Type /Page /Parent 2 0 R /Annots [4 0 R] /AA << /O {js} /C {js} >> >>"),
+            format!(
+                "<< /Type /Annot /Subtype /Widget /FT /Tx /T (log) /V () /Rect [20 250 180 270] /P 3 0 R /F 4 /AA << /PO {js} /PC {js} /PV {js} /PI {js} /E {js} /X {js} >> >>"
+            ),
+            format!("<< /Type /Page /Parent 2 0 R /AA << /O {js} /C {js} >> >>"),
         ];
-        let mut pdf = b"%PDF-1.7\n".to_vec();
-        let mut offsets = Vec::new();
-        for (i, o) in objs.iter().enumerate() {
-            offsets.push(pdf.len());
-            pdf.extend_from_slice(format!("{} 0 obj\n{o}\nendobj\n", i + 1).as_bytes());
-        }
-        let xref = pdf.len();
-        pdf.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes());
-        for o in offsets {
-            pdf.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
-        }
-        pdf.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objs.len() + 1).as_bytes());
-        pdf
-    }
-
-    /// A timer that falls due in the frame a page action changed the zoom reads the new zoom:
-    /// the pane's state is told to the script engine again between the page's actions and the
-    /// timers. The timer read the zoom from before the page action, which the view no longer had.
-    #[test]
-    fn a_timer_due_in_the_frame_of_a_page_action_reads_the_zoom_it_set() {
-        let mut app = PdfCraftApp::new();
-        app.session.set_automatic_scripts(true);
-        app.open_bytes("zooming.pdf", None, zooming_page()).unwrap();
-        let id = app.active_ids().unwrap().1;
-        assert!((app.views[0].zoom - 2.5).abs() > 0.01);
-        let log = |app: &PdfCraftApp| app.session.get(id).unwrap().form.iter().find(|f| f.name == "log").unwrap().value.join("");
-        let ctx = egui::Context::default();
-        // The first page is shown: its open action starts the interval.
-        app.script_tick(&ctx);
-        assert!(app.session.next_timer(id).is_some(), "the interval is set");
-        assert_eq!(log(&app), "");
-        // A second later the reader is on the second page. One frame: its open action zooms,
-        // then the interval, long due, runs.
-        let mut frame = ctx.run_ui(egui::RawInput { time: Some(1.0), ..Default::default() }, |_| {});
-        frame.textures_delta.clear();
-        app.views[0].current = 1;
-        app.script_tick(&ctx);
-        assert_eq!(app.views[0].zoom, 2.5, "the page action zoomed the view");
-        assert_eq!(log(&app), "250", "and the timer reads that zoom");
-    }
-
-    /// One page with 40 screen annotations, each with a page-open action that writes the zoom
-    /// it reads to the console and then zooms to 300%: more than a frame runs.
-    fn many_zooming_actions() -> Vec<u8> {
-        let annots: String = (0..40).map(|i| format!("{} 0 R ", 4 + i)).collect();
-        let mut objs = vec![
-            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
-            "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 200 300] >>".into(),
-            format!("<< /Type /Page /Parent 2 0 R /Annots [{annots}] >>"),
-        ];
-        objs.extend((0..40).map(|_| {
-            "<< /Type /Annot /Subtype /Screen /Rect [0 0 1 1] /AA << /PO << /S /JavaScript /JS (console.println\\(this.zoom\\); this.zoom = 300;) >> >> >>"
-                .to_string()
-        }));
-        let mut pdf = b"%PDF-1.7\n".to_vec();
-        let mut offsets = Vec::new();
-        for (i, o) in objs.iter().enumerate() {
-            offsets.push(pdf.len());
-            pdf.extend_from_slice(format!("{} 0 obj\n{o}\nendobj\n", i + 1).as_bytes());
-        }
-        let xref = pdf.len();
-        pdf.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes());
-        for o in offsets {
-            pdf.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
-        }
-        pdf.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objs.len() + 1).as_bytes());
-        pdf
-    }
-
-    /// Split view of [`many_zooming_actions`] with the second pane in front, after the frame
-    /// that took the page's change there and ran a share of its actions. Returns the app, the
-    /// document and the context its frames run in.
-    fn page_actions_waiting_for_the_second_pane() -> (PdfCraftApp, DocId, egui::Context) {
-        let mut app = PdfCraftApp::new();
-        app.session.set_automatic_scripts(true);
-        app.open_bytes("many.pdf", None, many_zooming_actions()).unwrap();
-        let id = app.active_ids().unwrap().1;
-        app.split_tab(0, false);
-        app.settle_panes();
-        assert_eq!((app.views.len(), app.active), (2, Some(1)), "the second pane is in front");
-        let ctx = egui::Context::default();
-        app.script_tick(&ctx);
-        assert_eq!(app.views[1].zoom, 3.0, "the page's actions zoomed the pane they were set off in");
-        assert!(app.session.page_actions_waiting(id) > 0, "and some of them wait for the next frame");
-        (app, id, ctx)
-    }
-
-    /// Page actions that wait for a later frame stay with the pane their page change was taken
-    /// in. The reader clicks into the document's other pane meanwhile: the waiting actions
-    /// still read the first pane's zoom and zoom that pane. They read and zoomed whichever
-    /// pane was in front in the frame they ran in.
-    #[test]
-    fn waiting_page_actions_stay_with_the_pane_they_were_set_off_in() {
-        let (mut app, id, ctx) = page_actions_waiting_for_the_second_pane();
-        app.views[0].zoom = 1.0;
-        app.views[1].zoom = 2.0;
-        app.active = Some(0);
-        app.js_console.clear();
-        app.script_tick(&ctx);
-        assert_eq!(app.js_console.log.first().map(String::as_str), Some("200"), "they read the zoom of their own pane");
-        assert_eq!((app.views[0].zoom, app.views[1].zoom), (1.0, 3.0), "and zoom it, not the pane in front");
-        // Every action runs, each once, however many frames that takes.
-        let mut frames = 0;
-        while app.session.page_actions_waiting(id) > 0 {
-            app.script_tick(&ctx);
-            frames += 1;
-            assert!(frames < 100);
-        }
-        assert_eq!(app.views[0].zoom, 1.0, "the pane in front is left as it was to the end");
-        assert!(app.page_action_panes.is_empty(), "nothing is kept once none waits");
-    }
-
-    /// The pane the waiting page actions belong to closes: they still run (what they do to the
-    /// document applies, and what they write to the console is there), and what they ask of
-    /// their pane goes with it rather than to the document's other pane.
-    #[test]
-    fn waiting_page_actions_of_a_closed_pane_ask_nothing_of_another() {
-        let (mut app, id, ctx) = page_actions_waiting_for_the_second_pane();
-        app.views[0].zoom = 1.0;
-        app.close_tab(1);
-        assert_eq!((app.views.len(), app.active), (1, Some(0)), "the other pane of the document is left");
-        app.js_console.clear();
-        let mut frames = 0;
-        while app.session.page_actions_waiting(id) > 0 {
-            app.script_tick(&ctx);
-            frames += 1;
-            assert!(frames < 100);
-        }
-        assert!(!app.js_console.log.is_empty(), "the waiting actions ran");
-        assert_eq!(app.views[0].zoom, 1.0, "and did not zoom the pane that is left");
-    }
-
-    /// One page with a field `log` and screen annotations with page-open actions: `fill` that
-    /// do nothing, then one that zooms to 250%, then one that writes the zoom it reads to `log`.
-    fn zoom_then_read(fill: usize) -> Vec<u8> {
-        let annots: String = (0..fill + 2).map(|i| format!("{} 0 R ", 6 + i)).collect();
-        let mut objs = vec![
-            "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R] /DA (/Helv 0 Tf 0 g) /DR << /Font << /Helv 5 0 R >> >> >> >>".to_string(),
-            "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 200 300] >>".into(),
-            format!("<< /Type /Page /Parent 2 0 R /Annots [4 0 R {annots}] >>"),
-            "<< /Type /Annot /Subtype /Widget /FT /Tx /T (log) /V () /Rect [20 250 180 270] /P 3 0 R /F 4 >>".into(),
-            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".into(),
-        ];
-        let screen = |js: &str| format!("<< /Type /Annot /Subtype /Screen /Rect [0 0 1 1] /AA << /PO << /S /JavaScript /JS ({js}) >> >> >>");
-        objs.extend((0..fill).map(|_| screen("var nothing = 0;")));
-        objs.push(screen("this.zoom = 250;"));
-        objs.push(screen("getField\\('log'\\).value = String\\(this.zoom\\);"));
-        let mut pdf = b"%PDF-1.7\n".to_vec();
-        let mut offsets = Vec::new();
-        for (i, o) in objs.iter().enumerate() {
-            offsets.push(pdf.len());
-            pdf.extend_from_slice(format!("{} 0 obj\n{o}\nendobj\n", i + 1).as_bytes());
-        }
-        let xref = pdf.len();
-        pdf.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes());
-        for o in offsets {
-            pdf.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
-        }
-        pdf.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objs.len() + 1).as_bytes());
-        pdf
-    }
-
-    /// A page action reads the viewer as the action before it left it, wherever the frame's
-    /// bounds put the two. With nothing before them and no time bound, the action that zooms
-    /// and the one that reads the zoom share a frame; with fifteen before them the first is
-    /// the last of its frame's sixteen and the second waits for the next; with a frame that
-    /// has no time at all each action is a frame of its own. All read 250%. Run as one batch,
-    /// the second read the zoom from before the first whenever they shared a frame, so the
-    /// same page gave two results.
-    ///
-    /// The frame's time is set here ([`FRAME_TIME`]) and not left to the clock: on a slow
-    /// machine the viewer's 30 ms can end before sixteen actions have run, and the frames
-    /// would then be cut somewhere else than this test says.
-    #[test]
-    fn a_page_action_reads_what_the_one_before_it_asked_for_in_any_frame() {
-        let whole = pdfcraft_engine::MAX_PAGE_ACTION_RUNS;
-        // (actions before the two, the frame's time, actions the first frame runs)
-        for (fill, time, first) in
-            [(0, None, 2), (whole - 1, None, whole), (0, Some(std::time::Duration::ZERO), 1), (3, Some(std::time::Duration::ZERO), 1)]
-        {
-            FRAME_TIME.with(|t| t.set(Some(time)));
-            let mut app = PdfCraftApp::new();
-            app.session.set_automatic_scripts(true);
-            app.open_bytes("zoom-then-read.pdf", None, zoom_then_read(fill)).unwrap();
-            let id = app.active_ids().unwrap().1;
-            assert!((app.views[0].zoom - 2.5).abs() > 0.01);
-            let log = |app: &PdfCraftApp| app.session.get(id).unwrap().form.iter().find(|f| f.name == "log").unwrap().value.join("");
-            let ctx = egui::Context::default();
-            app.script_tick(&ctx);
-            let what = format!("{fill} actions before them, a frame of {time:?}");
-            assert_eq!(app.session.page_actions_waiting(id), fill + 2 - first, "the first frame runs {first}: {what}");
-            // Whether the first frame got as far as the zoom, and as far as the read.
-            let (zoomed, read) = (first > fill, first > fill + 1);
-            assert_eq!(app.views[0].zoom == 2.5, zoomed, "{what}");
-            assert_eq!(log(&app), if read { "250" } else { "" }, "{what}");
-            let mut frames = 1;
-            while app.session.page_actions_waiting(id) > 0 {
-                app.script_tick(&ctx);
-                frames += 1;
-                assert!(frames < 100);
-            }
-            assert_eq!(frames, (fill + 2).div_ceil(first), "{what}");
-            assert_eq!((app.views[0].zoom, log(&app).as_str()), (2.5, "250"), "{what}");
-        }
-        FRAME_TIME.with(|t| t.set(None));
-    }
-
-    /// One page with a field `log` and one screen annotation for each of `scripts`, which is
-    /// its page-open action.
-    fn page_with_actions(scripts: &[&str]) -> Vec<u8> {
-        let annots: String = (0..scripts.len()).map(|i| format!("{} 0 R ", 6 + i)).collect();
-        let mut objs = vec![
-            "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R] /DA (/Helv 0 Tf 0 g) /DR << /Font << /Helv 5 0 R >> >> >> >>".to_string(),
-            "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 200 300] >>".into(),
-            format!("<< /Type /Page /Parent 2 0 R /Annots [4 0 R {annots}] >>"),
-            "<< /Type /Annot /Subtype /Widget /FT /Tx /T (log) /V () /Rect [20 250 180 270] /P 3 0 R /F 4 >>".into(),
-            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".into(),
-        ];
-        objs.extend(
-            scripts.iter().map(|js| format!("<< /Type /Annot /Subtype /Screen /Rect [0 0 1 1] /AA << /PO << /S /JavaScript /JS ({js}) >> >> >>")),
-        );
-        let mut pdf = b"%PDF-1.7\n".to_vec();
-        let mut offsets = Vec::new();
-        for (i, o) in objs.iter().enumerate() {
-            offsets.push(pdf.len());
-            pdf.extend_from_slice(format!("{} 0 obj\n{o}\nendobj\n", i + 1).as_bytes());
-        }
-        let xref = pdf.len();
-        pdf.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes());
-        for o in offsets {
-            pdf.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
-        }
-        pdf.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objs.len() + 1).as_bytes());
-        pdf
-    }
-
-    /// One test at a time starts scripts that outlive a frame: each holds script workers a
-    /// moment longer than its documents, and the workers of a process are capped for every
-    /// test in it.
-    fn one_at_a_time() -> std::sync::MutexGuard<'static, ()> {
-        static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        ONE.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    /// The app as it runs (no frame waits for a page action or timer), with `bytes` open and
-    /// its first frame's scripts started. With no wait at all, so that a script is never found
-    /// done by the frame that started it and what a frame finds does not depend on the clock.
-    ///
-    /// The script workers of a process are capped, for every test running beside this one
-    /// too: a first frame that found none free is taken again with a new app.
-    fn app_that_draws_while_scripts_run(bytes: &[u8]) -> (PdfCraftApp, DocId, egui::Context) {
-        for _ in 0..10_000 {
-            let mut app = PdfCraftApp::new();
-            app.session.set_automatic_scripts(true);
-            app.session.set_live_script_wait(Some(std::time::Duration::ZERO));
-            app.open_bytes("slow.pdf", None, bytes.to_vec()).unwrap();
-            let id = app.active_ids().unwrap().1;
-            let ctx = egui::Context::default();
-            app.script_tick(&ctx);
-            if !app.js_console.log.iter().any(|l| l.contains("worker limit reached")) {
-                return (app, id, ctx);
-            }
-            drop(app);
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
-        panic!("no script worker came free");
-    }
-
-    /// Frames until no page action runs or waits. The script worker is another thread: the
-    /// frames wait for it, not for a time.
-    fn frames_until_idle(app: &mut PdfCraftApp, id: DocId, ctx: &egui::Context) -> usize {
-        for frames in 1..100_000 {
-            app.script_tick(ctx);
-            if !app.session.live_script_pending(id) && app.session.page_actions_waiting(id) == 0 {
-                return frames;
-            }
-            std::thread::sleep(std::time::Duration::from_micros(200));
-        }
-        panic!("the page's actions never came to an end");
-    }
-
-    const WAITS_THEN_ZOOMS: &str = "app.response\\('wait'\\); this.zoom = 250;";
-    const READS_THE_ZOOM: &str = "getField\\('log'\\).value = String\\(this.zoom\\);";
-
-    fn log(app: &PdfCraftApp, id: DocId) -> String {
-        app.session.get(id).unwrap().form.iter().find(|f| f.name == "log").unwrap().value.join("")
-    }
-
-    /// The frame that starts a page action does not wait for it. Here the action waits at a
-    /// prompt that only a later frame answers, so it cannot be done when its frame ends: the
-    /// frame is back with the action still running, the action behind it has not started, and
-    /// nothing it does shows yet. Once it is done its zoom is applied, and only then the next
-    /// action runs, which reads that zoom. The frame ran the script itself and came back when
-    /// the script did, after as long as ten seconds.
-    #[test]
-    fn a_frame_does_not_wait_for_a_page_action_and_the_next_action_waits_for_it() {
-        let _one = one_at_a_time();
-        let (mut app, id, ctx) = app_that_draws_while_scripts_run(&page_with_actions(&[WAITS_THEN_ZOOMS, READS_THE_ZOOM]));
-        assert!(app.session.live_script_pending(id), "the action runs on while the frame is back");
-        assert_eq!(app.session.page_actions_waiting(id), 1, "the one behind it waits");
-        assert!((app.views[0].zoom - 2.5).abs() > 0.01);
-        assert_eq!(log(&app, id), "");
-        frames_until_idle(&mut app, id, &ctx);
-        assert_eq!((app.views[0].zoom, log(&app, id).as_str()), (2.5, "250"), "in order, each applied before the next started");
-        assert!(app.js_console.log.is_empty(), "{:?}", app.js_console.log);
-    }
-
-    /// What a page action did is dropped, and the console says so, when the reader changed the
-    /// document while it ran: the edit stands whole, and the action's zoom is not done.
-    #[test]
-    fn a_page_action_the_reader_edited_past_is_skipped() {
-        let _one = one_at_a_time();
-        let (mut app, id, ctx) = app_that_draws_while_scripts_run(&page_with_actions(&[WAITS_THEN_ZOOMS]));
-        assert!(app.session.live_script_pending(id));
-        app.session.apply(id, Edit::SetFieldValue { name: "log".into(), value: pdfcraft_engine::FieldValue::Text("mine".into()) }).unwrap();
-        frames_until_idle(&mut app, id, &ctx);
-        assert!((app.views[0].zoom - 2.5).abs() > 0.01, "nothing the action asked for is done");
-        assert_eq!(log(&app, id), "mine");
-        assert!(app.js_console.log.iter().any(|l| l.contains("was skipped") && l.contains("the document changed")), "{:?}", app.js_console.log);
-    }
-
-    /// Closing the tab while a page action runs ends it with the document: later frames, and
-    /// the next document, are not touched by it.
-    #[test]
-    fn closing_the_tab_ends_a_page_action_still_running() {
-        let _one = one_at_a_time();
-        let (mut app, id, ctx) = app_that_draws_while_scripts_run(&page_with_actions(&[WAITS_THEN_ZOOMS]));
-        assert!(app.session.live_script_pending(id));
-        app.close_tab(0);
-        assert!(app.session.get(id).is_none() && !app.session.live_script_pending(id));
-        app.script_tick(&ctx);
-        app.open_bytes("next.pdf", None, page_with_actions(&[])).unwrap();
-        let next = app.active_ids().unwrap().1;
-        for _ in 0..3 {
-            app.script_tick(&ctx);
-        }
-        assert_eq!(app.views[0].zoom, 1.0);
-        assert!(!app.session.live_script_pending(next));
-        assert!(app.js_console.log.is_empty(), "{:?}", app.js_console.log);
-    }
-
-    /// A page action that does not end in time (it asks more than the frames before the limit
-    /// answer) is stopped ten seconds on, by the frames' own clock, and
-    /// said in the console; every frame before that returns with it still running.
-    #[test]
-    fn a_page_action_that_never_ends_is_stopped_while_the_frames_go_on() {
-        let _one = one_at_a_time();
-        let (mut app, id, ctx) =
-            app_that_draws_while_scripts_run(&page_with_actions(&["for \\(var i = 0; i < 100000; i++\\) app.response\\('more'\\);", READS_THE_ZOOM]));
-        for seconds in [1.0, 5.0, 9.9] {
-            let mut frame = ctx.run_ui(egui::RawInput { time: Some(seconds), ..Default::default() }, |_| {});
-            frame.textures_delta.clear();
-            app.script_tick(&ctx);
-            assert!(app.session.live_script_pending(id) && app.js_console.log.is_empty(), "after {seconds} s: {:?}", app.js_console.log);
-        }
-        let mut frame = ctx.run_ui(egui::RawInput { time: Some(10.0), ..Default::default() }, |_| {});
-        frame.textures_delta.clear();
-        app.script_tick(&ctx);
-        assert!(!app.session.live_script_pending(id));
-        assert!(app.js_console.log.iter().any(|l| l.contains("did not complete within its limit")), "{:?}", app.js_console.log);
-        assert_eq!(log(&app, id), "", "the action behind it is given up");
-    }
-
-    /// Split view of `bytes` with the second pane in front, whose page's first action is running.
-    fn split_with_an_action_running(bytes: &[u8]) -> (PdfCraftApp, DocId, egui::Context) {
-        for _ in 0..10_000 {
-            let mut app = PdfCraftApp::new();
-            app.session.set_automatic_scripts(true);
-            app.session.set_live_script_wait(Some(std::time::Duration::ZERO));
-            app.open_bytes("slow.pdf", None, bytes.to_vec()).unwrap();
-            let id = app.active_ids().unwrap().1;
-            app.split_tab(0, false);
-            app.settle_panes();
-            assert_eq!((app.views.len(), app.active), (2, Some(1)), "the second pane is in front");
-            let ctx = egui::Context::default();
-            app.script_tick(&ctx);
-            if !app.js_console.log.iter().any(|l| l.contains("worker limit reached")) {
-                assert!(app.session.live_script_pending(id));
-                return (app, id, ctx);
-            }
-            drop(app);
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
-        panic!("no script worker came free");
-    }
-
-    /// Bring the action running to its end outside a frame, as any step of the reader's does:
-    /// undo, with nothing to undo.
-    fn end_outside_a_frame(app: &mut PdfCraftApp, id: DocId) {
-        for _ in 0..100_000 {
-            assert!(app.session.undo(id).is_err());
-            if !app.session.live_script_pending(id) {
-                return;
-            }
-            std::thread::sleep(std::time::Duration::from_micros(200));
-        }
-        panic!("the action never came to an end");
-    }
-
-    /// A page action that came to its end between two frames (the reader's undo waited for it)
-    /// zooms the pane it was set off in, when the reader has clicked into the document's other
-    /// pane by the next frame; with its pane closed it zooms none. Its pane was forgotten as
-    /// soon as it was done, and the pane in front was zoomed.
-    #[test]
-    fn what_a_page_action_settled_between_frames_goes_to_its_own_pane() {
-        let _one = one_at_a_time();
-        let (mut app, id, ctx) = split_with_an_action_running(&page_with_actions(&[WAITS_THEN_ZOOMS]));
-        let before = app.views[0].zoom;
-        app.active = Some(0);
-        end_outside_a_frame(&mut app, id);
-        app.script_tick(&ctx);
-        assert_eq!((app.views[0].zoom, app.views[1].zoom), (before, 2.5));
-        app.script_tick(&ctx);
-        assert!(app.page_action_panes.is_empty(), "nothing is kept once it is delivered");
-        drop(app);
-
-        let (mut app, id, ctx) = split_with_an_action_running(&page_with_actions(&[WAITS_THEN_ZOOMS]));
-        app.close_tab(1);
-        let before = app.views[0].zoom;
-        end_outside_a_frame(&mut app, id);
-        app.script_tick(&ctx);
-        app.script_tick(&ctx);
-        assert_eq!(app.views[0].zoom, before, "it goes with its pane");
-        assert!(app.page_action_panes.is_empty());
-    }
-
-    /// The waiting actions of a page go with it when it is deleted. The page the other pane
-    /// shows is a change of that pane, taken in the next frame: its open action zooms that
-    /// pane, not the one the deleted page's actions belonged to.
-    #[test]
-    fn the_next_pages_actions_are_not_the_deleted_pages_panes() {
-        let many: String = "app.beep\\(0\\);".into();
-        let annots: String = (0..40).map(|i| format!("{} 0 R ", 5 + i)).collect();
-        let mut objs = vec![
-            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
-            "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 /MediaBox [0 0 200 300] >>".into(),
-            format!("<< /Type /Page /Parent 2 0 R /Annots [{annots}] >>"),
-            "<< /Type /Page /Parent 2 0 R /AA << /O << /S /JavaScript /JS (this.zoom = 250;) >> >> >>".into(),
-        ];
-        objs.extend((0..40).map(|_| format!("<< /Type /Annot /Subtype /Screen /Rect [0 0 1 1] /AA << /PO << /S /JavaScript /JS ({many}) >> >> >>")));
         let mut pdf = b"%PDF-1.7\n".to_vec();
         for (i, o) in objs.iter().enumerate() {
             pdf.extend_from_slice(format!("{} 0 obj\n{o}\nendobj\n", i + 1).as_bytes());
         }
         pdf.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\n%%EOF\n", objs.len() + 1).as_bytes());
-        let mut app = PdfCraftApp::new();
-        app.session.set_automatic_scripts(true);
-        app.open_bytes("two.pdf", None, pdf).unwrap();
-        let id = app.active_ids().unwrap().1;
-        app.split_tab(0, false);
-        app.settle_panes();
-        let ctx = egui::Context::default();
-        app.script_tick(&ctx);
-        assert!(app.session.page_actions_waiting(id) > 0);
-        app.active = Some(0);
-        let second = app.views[1].zoom;
-        app.session.apply(id, Edit::DeletePages { pages: vec![0] }).unwrap();
-        let info = app.session.get(id).unwrap().info.clone();
-        for view in &mut app.views {
-            view.document_changed(&info);
-            view.current = 0;
-        }
-        app.script_tick(&ctx);
-        assert_eq!((app.views[0].zoom, app.views[1].zoom), (2.5, second), "the pane in front opened the page");
+        pdf
     }
 
-    /// When the frame at `seconds` asks for the next one, after the frames a new context asks
-    /// for by itself.
+    /// When the frame at `seconds` that tells the scripts the view asks for the next one, after
+    /// the frames a new context asks for by itself.
     fn next_frame(app: &mut PdfCraftApp, ctx: &egui::Context, seconds: f64) -> std::time::Duration {
         for _ in 0..4 {
             let mut frame = ctx.run_ui(egui::RawInput { time: Some(seconds), ..Default::default() }, |_| {});
             frame.textures_delta.clear();
         }
-        let mut frame = ctx.run_ui(egui::RawInput { time: Some(seconds), ..Default::default() }, |ui| app.script_tick(&ui.ctx().clone()));
+        let mut frame = ctx.run_ui(egui::RawInput { time: Some(seconds), ..Default::default() }, |_| app.tell_scripts_the_view());
         frame.textures_delta.clear();
         frame.viewport_output.get(&egui::ViewportId::ROOT).map_or(std::time::Duration::MAX, |v| v.repaint_delay)
     }
 
-    /// Two pages: the first sets an interval, the second's action never comes to an end (and one
-    /// behind it waits).
-    fn interval_then_endless() -> Vec<u8> {
-        let objs = [
-            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
-            "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 /MediaBox [0 0 200 300] >>".into(),
-            "<< /Type /Page /Parent 2 0 R /AA << /O << /S /JavaScript /JS (app.setInterval\\('1', 20\\);) >> >> >>".into(),
-            "<< /Type /Page /Parent 2 0 R /Annots [5 0 R] /AA << /O << /S /JavaScript /JS (for \\(var i = 0; i < 100000; i++\\) app.response\\('more'\\);) >> >> >>".into(),
-            "<< /Type /Annot /Subtype /Screen /Rect [0 0 1 1] /AA << /PO << /S /JavaScript /JS (app.beep\\(0\\);) >> >> >>".into(),
-        ];
-        let mut pdf = b"%PDF-1.7\n".to_vec();
-        for (i, o) in objs.iter().enumerate() {
-            pdf.extend_from_slice(format!("{} 0 obj\n{o}\nendobj\n", i + 1).as_bytes());
-        }
-        pdf.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\n%%EOF\n", objs.len() + 1).as_bytes());
-        pdf
-    }
-
-    /// While a script is on the worker the next frame is asked for at the poll interval, also
-    /// when a timer is long due and page actions wait: a due timer asked for a frame at once,
-    /// in every frame, and the window was drawn at full speed until the script ended. Under a
-    /// dialog and behind another tab it is the same, and with nothing running and no timer
-    /// due no frame is asked for at all.
+    /// A document full of scripts that would run by themselves is opened, its pages are turned,
+    /// time passes, and it is closed: no frame runs any of them or asks for another frame, the
+    /// document is not changed, nothing is shown and the view is left alone.
     #[test]
-    fn frames_are_asked_for_at_the_poll_interval_while_a_script_runs() {
-        let _one = one_at_a_time();
-        let (mut app, id, ctx) = app_that_draws_while_scripts_run(&interval_then_endless());
-        for _ in 0..100_000 {
-            app.script_tick(&ctx);
-            if !app.session.live_script_pending(id) && app.session.next_timer(id).is_some() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_micros(200));
+    fn a_frame_runs_no_script_and_asks_for_no_other() {
+        let mut app = PdfCraftApp::new();
+        app.open_bytes("full.pdf", None, full_of_scripts()).unwrap();
+        let id = app.active_ids().unwrap().1;
+        let (zoom, generation) = (app.views[0].zoom, app.session.get(id).unwrap().edit_generation());
+        let ctx = egui::Context::default();
+        for (page, seconds) in [(0, 1.0), (1, 2.0), (0, 30.0)] {
+            app.views[0].current = page;
+            assert_eq!(next_frame(&mut app, &ctx, seconds), std::time::Duration::MAX, "page {page}");
+            let doc = app.session.get(id).unwrap();
+            assert!(!doc.dirty && doc.edit_generation() == generation);
+            assert_eq!(doc.form[0].value.join(""), "");
         }
-        assert!(app.session.next_timer(id).is_some(), "the interval is set");
-        // The reader turns the page, and its action starts.
-        app.views[0].current = 1;
-        for _ in 0..1_000 {
-            app.script_tick(&ctx);
-            if app.session.page_action_running(id) {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_micros(200));
-        }
-        assert!(app.session.page_action_running(id));
-        for seconds in [1.0, 2.0, 3.0] {
-            let delay = next_frame(&mut app, &ctx, seconds);
-            assert!(app.session.page_action_running(id) && app.session.next_timer(id).is_some_and(|at| at < seconds * 1000.0), "a timer is due");
-            assert!(delay >= LIVE_SCRIPT_LOOK && delay < std::time::Duration::from_secs(1), "at {seconds} s: {delay:?}");
-        }
-        // Behind another tab it is looked after at the same pace.
-        app.open_bytes("other.pdf", None, page_with_actions(&[])).unwrap();
-        let delay = next_frame(&mut app, &ctx, 4.0);
-        assert!(app.session.page_action_running(id), "it runs on behind the other tab");
-        assert!(delay >= LIVE_SCRIPT_LOOK && delay < std::time::Duration::from_secs(1), "{delay:?}");
-        // Stopped at its limit, with no timer of the tab in front: nothing is asked for.
-        next_frame(&mut app, &ctx, 60.0);
-        assert_eq!(next_frame(&mut app, &ctx, 60.0), std::time::Duration::MAX, "nothing runs and nothing is due");
-    }
-
-    /// A button's script that is still running holds the page's waiting actions, and no frame is
-    /// asked for at once meanwhile: each frame did, for the actions it could not run.
-    #[test]
-    fn waiting_page_actions_ask_for_no_frame_at_once_while_a_buttons_script_runs() {
-        let _one = one_at_a_time();
-        let (mut app, id, ctx) = page_actions_waiting_for_the_second_pane();
-        app.start_ui_script(ScriptPane::Document, id, "app.response({cQuestion:'Wait'});", None, None);
-        assert!(app.script_pending.is_some(), "{:?}", app.toast);
-        let delay = next_frame(&mut app, &ctx, 1.0);
-        assert!(app.session.page_actions_waiting(id) > 0);
-        assert!(delay >= LIVE_SCRIPT_LOOK && delay < std::time::Duration::from_secs(1), "{delay:?}");
-    }
-
-    /// A page action that asks something while its tab is behind another comes to its end there
-    /// (cancelled), and what it did is done when its tab is looked at again, however late: it
-    /// hung at its question, and was stopped for having taken too long.
-    #[test]
-    fn a_page_action_behind_another_tab_ends_and_is_applied_when_the_tab_comes_back() {
-        let _one = one_at_a_time();
-        let (mut app, id, ctx) = app_that_draws_while_scripts_run(&page_with_actions(&[WAITS_THEN_ZOOMS, READS_THE_ZOOM]));
-        app.open_bytes("other.pdf", None, page_with_actions(&[])).unwrap();
-        let other = app.views[1].zoom;
-        for frame in 0..100_000 {
-            app.script_tick(&ctx);
-            if frame > 3 && !app.session.tend_live_scripts(0.0) {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_micros(200));
-        }
-        assert!(app.session.live_script_pending(id) && log(&app, id).is_empty(), "nothing is applied behind another tab");
-        app.active = Some(0);
-        let mut frame = ctx.run_ui(egui::RawInput { time: Some(60.0), ..Default::default() }, |_| {});
-        frame.textures_delta.clear();
-        frames_until_idle(&mut app, id, &ctx);
-        assert_eq!((app.views[0].zoom, log(&app, id).as_str(), app.views[1].zoom), (2.5, "250", other));
-        assert!(app.js_console.log.is_empty(), "{:?}", app.js_console.log);
+        assert!((app.views[0].zoom - zoom).abs() < f32::EPSILON);
+        assert!(app.toast.is_none() && app.script_messages.is_empty() && app.js_console.log.is_empty(), "{:?}", app.js_console.log);
+        app.request_close_tab(0);
+        assert!(app.views.is_empty() && app.session.get(id).is_none(), "nothing to ask about: it closes");
+        assert!(app.js_console.log.is_empty());
     }
 
     #[test]

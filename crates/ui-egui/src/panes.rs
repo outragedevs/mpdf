@@ -751,34 +751,28 @@ mod tests {
         pdf
     }
 
-    /// One page with the text fields `name` ("old") and `other` ("0"), and `actions` screen
-    /// annotations whose page-open action each adds one to `other`: more than a frame runs.
-    fn counting_form(actions: usize) -> Vec<u8> {
-        let annots: String = (0..actions).map(|i| format!("{} 0 R ", 7 + i)).collect();
-        let mut objs = vec![
-            "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R 6 0 R] /DA (/Helv 0 Tf 0 g) /DR << /Font << /Helv 5 0 R >> >> >> >>"
-                .to_string(),
-            "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 200 300] >>".into(),
-            format!("<< /Type /Page /Parent 2 0 R /Annots [4 0 R 6 0 R {annots}] >>"),
-            "<< /Type /Annot /Subtype /Widget /FT /Tx /T (name) /V (old) /Rect [20 250 180 270] /P 3 0 R /F 4 >>".into(),
-            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".into(),
-            "<< /Type /Annot /Subtype /Widget /FT /Tx /T (other) /V (0) /Rect [20 200 180 220] /P 3 0 R /F 4 >>".into(),
-        ];
-        let add = "<< /Type /Annot /Subtype /Screen /Rect [0 0 1 1] /AA << /PO << /S /JavaScript /JS (var f = getField\\('other'\\); f.value = String\\(Number\\(f.value\\) + 1\\);) >> >> >>";
-        objs.extend((0..actions).map(|_| add.to_string()));
-        pdf(&objs)
-    }
-
     /// [`counting_form`] in split view, the second pane in front.
-    fn split_form(actions: usize) -> (crate::PdfCraftApp, pdfcraft_engine::DocId) {
+    fn split_form() -> (crate::PdfCraftApp, pdfcraft_engine::DocId) {
         let mut app = crate::PdfCraftApp::new();
-        app.session.set_automatic_scripts(true);
-        app.open_bytes("counting.pdf", None, counting_form(actions)).unwrap();
+        app.open_bytes("counting.pdf", None, counting_form()).unwrap();
         let id = app.views[0].id;
         app.split_tab(0, false);
         app.settle_panes();
         assert_eq!((app.views.len(), app.active), (2, Some(1)), "the second pane is in front");
         (app, id)
+    }
+
+    /// One page with the text fields `name` ("old") and `other` ("0").
+    fn counting_form() -> Vec<u8> {
+        pdf(&[
+            "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R 6 0 R] /DA (/Helv 0 Tf 0 g) /DR << /Font << /Helv 5 0 R >> >> >> >>"
+                .to_string(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 200 300] >>".into(),
+            "<< /Type /Page /Parent 2 0 R /Annots [4 0 R 6 0 R] >>".into(),
+            "<< /Type /Annot /Subtype /Widget /FT /Tx /T (name) /V (old) /Rect [20 250 180 270] /P 3 0 R /F 4 >>".into(),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".into(),
+            "<< /Type /Annot /Subtype /Widget /FT /Tx /T (other) /V (0) /Rect [20 200 180 220] /P 3 0 R /F 4 >>".into(),
+        ])
     }
 
     /// The reader opens `field`'s editor in tab `tab` and, with `typed`, types that there.
@@ -800,26 +794,18 @@ mod tests {
         app.session.get(id).unwrap().form.iter().find(|f| f.name == field).unwrap().value.join("")
     }
 
-    /// Page actions still waiting from one pane of split view change a field while the reader
-    /// types in the other pane. That pane is rebuilt around the changed document, and the
-    /// typing stays: a draft typed into is kept as typed (in the field the script changed,
-    /// too), and an untouched one shows the field's new value. The rebuild dropped the editor
-    /// with whatever was typed in it, even when the script changed another field.
+    /// A script of one pane of split view changes a field while the reader has typed in the other
+    /// pane. That pane is rebuilt around the changed document, and the typing stays: a draft
+    /// typed into is kept as typed (in the field the script changed, too), and an untouched one
+    /// shows the field's new value. The rebuild dropped the editor with whatever was typed in
+    /// it, even when the script changed another field.
     #[test]
     fn a_script_in_one_pane_keeps_the_draft_typed_in_the_other() {
-        for (field, typed, shown) in [("name", Some("typed"), None), ("other", Some("typed"), None), ("other", None, Some(()))] {
-            let (mut app, id) = split_form(40);
-            let ctx = egui::Context::default();
-            app.script_tick(&ctx);
-            assert!(app.session.page_actions_waiting(id) > 0, "some of the page's actions wait for the next frame");
-            // The reader clicks into the other pane and into a field there.
-            app.active = Some(0);
+        for (field, typed, expected) in [("name", Some("typed"), "typed"), ("other", Some("typed"), "typed"), ("other", None, "1")] {
+            let (mut app, id) = split_form();
             edit_field(&mut app, 0, field, typed);
-            let before = value(&app, id, "other");
-            app.script_tick(&ctx);
-            let after = value(&app, id, "other");
-            assert_ne!(before, after, "the second pane's waiting actions changed the form");
-            let expected = if shown.is_some() { after.as_str() } else { "typed" };
+            console(&mut app, "var f = getField('other'); f.value = String(Number(f.value) + 1);");
+            assert_eq!(value(&app, id, "other"), "1", "the second pane's script changed the form");
             assert_eq!(draft(&app, 0), Some(expected), "{field}, typed: {typed:?}");
             assert_eq!(app.views[0].forms.focused.as_ref().map(|f| f.0.as_str()), Some(field), "the focus has not moved: no second enter runs");
         }
@@ -846,7 +832,7 @@ mod tests {
             });
             app.views[0].comments.add_box = "a note".into();
         };
-        let (mut app, _) = split_form(0);
+        let (mut app, _) = split_form();
         typing(&mut app);
         assert!(app.apply_edit(Edit::SetFieldValue { name: "other".into(), value: FieldValue::Text("changed".into()) }));
         app.settle_panes();
@@ -864,7 +850,7 @@ mod tests {
         assert_eq!(draft(&app, 0), Some("newer"));
 
         // Read-only by now: nothing can be written to it, as when it loses the focus.
-        let (mut app, _) = split_form(0);
+        let (mut app, _) = split_form();
         typing(&mut app);
         let props = pdfcraft_engine::FieldProps { read_only: Some(true), ..Default::default() };
         assert!(app.apply_edit(Edit::SetFieldProps { name: "name".into(), props: Box::new(props) }));
@@ -872,7 +858,7 @@ mod tests {
         assert_eq!((draft(&app, 0), app.views[0].pending_edit.is_some()), (None, false));
 
         // Gone: the editor closes.
-        let (mut app, _) = split_form(0);
+        let (mut app, _) = split_form();
         typing(&mut app);
         assert!(app.apply_edit(Edit::DeleteField { name: "name".into() }));
         app.settle_panes();
@@ -881,11 +867,11 @@ mod tests {
         // Hidden by a script of the other pane: what was typed is committed, an untouched
         // editor only closes.
         for typed in [true, false] {
-            let (mut app, id) = split_form(0);
+            let (mut app, id) = split_form();
             edit_field(&mut app, 0, "name", typed.then_some("typed"));
             app.session.run_javascript_target(id, "getField('name').display = display.hidden;", None, None).unwrap();
             assert!(app.session.get(id).unwrap().form.iter().find(|f| f.name == "name").unwrap().widgets[0].hidden);
-            app.script_ran(id, crate::script_pane::ScriptPane::View(app.views[1].view_key()), true, &[]);
+            app.script_ran(id, crate::script_pane::ScriptPane::View(app.views[1].view_key()), true);
             assert_eq!(draft(&app, 0), None, "typed: {typed}");
             let queued = matches!(&app.views[0].pending_edit, Some(Edit::SetFieldValue { name, value: FieldValue::Text(t) }) if name == "name" && t == "typed");
             assert_eq!((queued, app.views[0].forms.committed.is_some()), (typed, typed), "typed: {typed}");
@@ -1148,7 +1134,6 @@ mod tests {
     /// on the second page in the first view, which is in front.
     fn holding(split: bool) -> (crate::PdfCraftApp, pdfcraft_engine::DocId) {
         let mut app = crate::PdfCraftApp::new();
-        app.session.set_automatic_scripts(true);
         app.open_bytes("three.pdf", None, with_template()).unwrap();
         if split {
             app.split_tab(0, false);

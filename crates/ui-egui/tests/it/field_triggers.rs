@@ -1,12 +1,11 @@
 //! A form field widget's pointer scripts in the app (#269, ported from #344): the pointer
-//! moving onto and off a widget runs its Mouse Enter and Mouse Exit JavaScript, and a click on a
-//! check box runs its Mouse Up JavaScript after the click stored the new value (#247). A push
+//! moving onto and off a widget runs nothing, a click on a check box runs its Mouse Up JavaScript after the click stored the new value (#247). A push
 //! button with only a mouse-down action runs it when pressed (#4751).
 
 use egui_kittest::Harness;
 use pdfcraft_ui_egui::PdfCraftApp;
 
-/// `log` records what ran; `hot` (a text field) logs the pointer entering and leaving it;
+/// `log` records what ran; `hot` (a text field) would log the pointer entering and leaving it;
 /// `strike` (a check box) shows or hides `note` from its Mouse Up script by its own new value.
 fn form() -> Vec<u8> {
     let objs = [
@@ -64,34 +63,12 @@ fn log(h: &Harness<'static, PdfCraftApp>) -> String {
     field(h.state(), "log").value.join(",")
 }
 
-/// Hover scripts are scripts the document runs on its own, so they run with that setting on.
+/// The pointer passing over a widget runs neither its Mouse Enter nor its Mouse Exit script. A
+/// click still runs its script.
 #[test]
-fn the_pointer_entering_and_leaving_a_widget_runs_its_scripts() {
-    let mut h = harness();
-    h.state_mut().session.set_automatic_scripts(true);
-    let hot = centre(&h, "hot");
-    let away = hot + egui::vec2(0.0, 200.0);
-    h.hover_at(away);
-    h.run_steps(2);
-    h.hover_at(hot);
-    crate::support::wait_until(&mut h, "Mouse Enter ran", |app| field(app, "log").value.join(",") == "in;");
-    // Moving within the widget runs nothing more.
-    h.hover_at(hot + egui::vec2(10.0, 0.0));
-    h.run_steps(3);
-    assert_eq!(log(&h), "in;");
-    h.hover_at(away);
-    crate::support::wait_until(&mut h, "Mouse Exit ran", |app| field(app, "log").value.join(",") == "in;out;");
-}
-
-/// With the scripts a document runs on its own off (the default), the pointer passing over a
-/// widget runs neither its Mouse Enter nor its Mouse Exit script, and the document is marked as
-/// having such scripts, which the notice bar says. A click still runs its script.
-#[test]
-fn hovering_runs_no_script_while_automatic_scripts_are_off() {
+fn hovering_runs_no_script() {
     let mut h = harness();
     let id = h.state().active_ids().unwrap().1;
-    assert!(!h.state().session.automatic_scripts(), "off by default");
-    assert!(!h.state().session.get(id).unwrap().automatic_scripts_kept_off());
     let hot = centre(&h, "hot");
     let away = hot + egui::vec2(0.0, 200.0);
     for at in [away, hot, hot + egui::vec2(10.0, 0.0), away] {
@@ -100,7 +77,7 @@ fn hovering_runs_no_script_while_automatic_scripts_are_off() {
     }
     assert_eq!(log(&h), "", "neither script ran");
     assert!(!h.state().session.get(id).unwrap().dirty, "and the form is untouched");
-    assert!(h.state().session.get(id).unwrap().automatic_scripts_kept_off(), "the notice bar says the document has such scripts");
+    assert!(h.state().js_console.log.is_empty() && h.state().toast.is_none());
     let step = centre(&h, "step");
     h.hover_at(step);
     h.run_steps(1);

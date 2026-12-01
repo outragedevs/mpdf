@@ -57,8 +57,8 @@ pub struct Document {
     pub(crate) js_runtime: js::Runtime,
     pub(crate) js_zoom: f64,
     /// The page being read (0-based), which every script reads as `this.pageNum`
-    /// (`live_scripts::tell_view`). A viewer tells it; without one it is where a tool last
-    /// read the document or a script last went (`Session::read_at`).
+    /// (`script_view::tell_view`). A viewer tells it; without one it is where a tool last ran a
+    /// link or a script last went (`Session::read_at`).
     pub(crate) js_page: usize,
     /// A viewer has said how the document is looked at ([`Session::set_javascript_view`](crate::Session::set_javascript_view)):
     /// `js_page` is the page its pane shows now, and only the viewer changes it.
@@ -66,8 +66,6 @@ pub struct Document {
     /// How the working graph numbers its objects, for callers that follow its pages
     /// ([`Document::page_record`]).
     pub(crate) numbering: crate::page_record::Numbering,
-    /// How its page actions and timers show it while it is read (see [`Session::show_page`](crate::Session::show_page)).
-    pub(crate) live: crate::live_scripts::LiveView,
     /// Dynamic XFA forms: what laying the template out produced (pages and fields are
     /// PdfCraft's; Adobe's viewers draw the form from the XFA packets themselves).
     pub xfa: Option<XfaLayout>,

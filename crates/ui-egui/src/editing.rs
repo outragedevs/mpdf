@@ -904,7 +904,7 @@ impl PdfCraftApp {
             self.script_view(id, pane);
             match self.session.field_focus_target(id, &name, obj.map(pdfcraft_engine::js::field_object_id), widget, focus) {
                 Ok(changed) => {
-                    self.script_ran(id, pane, changed, &[]);
+                    self.script_ran(id, pane, changed);
                     if changed
                         && let Some(view) = self.views.get_mut(i)
                         && let Some(before) = &before
@@ -921,8 +921,8 @@ impl PdfCraftApp {
         }
     }
 
-    /// The pointer triggers tab `i` queued (Mouse Enter, Exit, Down, and a check box's Mouse Up
-    /// after its toggle), each running its widget's JavaScript in the document's realm (#269).
+    /// The pointer triggers tab `i` queued (Mouse Down, and a check box's Mouse Up after its
+    /// toggle), each running its widget's JavaScript in the document's realm (#269).
     fn run_field_triggers(&mut self, i: usize) {
         let Some(view) = self.views.get_mut(i) else { return };
         let triggers = std::mem::take(&mut view.forms.triggers);
@@ -937,7 +937,7 @@ impl PdfCraftApp {
             self.script_view(id, pane);
             match self.session.field_trigger_target(id, &name, Some(object), widget, trigger) {
                 Ok(changed) => {
-                    self.script_ran(id, pane, changed, &[]);
+                    self.script_ran(id, pane, changed);
                     if changed
                         && let Some(view) = self.views.get_mut(i)
                         && let Some(before) = &before
@@ -1742,7 +1742,7 @@ mod revert_draft_tests {
             "<< /Type /Page /Parent 2 0 R /Annots [4 0 R 6 0 R] >>".into(),
             "<< /Type /Annot /Subtype /Widget /FT /Tx /T (name) /V (old) /Rect [20 250 180 270] /P 3 0 R /F 4 >>".into(),
             "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".into(),
-            "<< /Type /Annot /Subtype /Widget /FT /Tx /T (hot) /V () /Rect [20 200 180 220] /P 3 0 R /F 4 /AA << /E << /S /JavaScript /JS (getField\\('name'\\).value = 'new';) >> >> >>".into(),
+            "<< /Type /Annot /Subtype /Widget /FT /Tx /T (hot) /V () /Rect [20 200 180 220] /P 3 0 R /F 4 /AA << /D << /S /JavaScript /JS (getField\\('name'\\).value = 'new';) >> >> >>".into(),
         ];
         let mut pdf = b"%PDF-1.7\n".to_vec();
         let mut offsets = Vec::new();
@@ -1758,30 +1758,15 @@ mod revert_draft_tests {
         pdf.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objs.len() + 1).as_bytes());
         for (typed, shown) in [(false, "new"), (true, "typed")] {
             let mut app = PdfCraftApp::new();
-            // A hover script is one the document runs on its own: on for this test.
-            app.session.set_automatic_scripts(true);
             app.open_bytes("hot.pdf", None, pdf.clone()).unwrap();
             let hot = app.session.get(app.views[0].id).unwrap().form.iter().find(|f| f.name == "hot").unwrap().obj;
             let text = if typed { "typed" } else { "old" };
             app.views[0].forms.focus = Some(Focus { text: text.into(), picked: vec!["old".into()], ..focus("") });
             let hot = ("hot".to_string(), pdfcraft_engine::js::field_object_id(hot), 0);
-            app.views[0].forms.triggers.push((hot, pdfcraft_engine::FieldTrigger::MouseEnter));
+            app.views[0].forms.triggers.push((hot, pdfcraft_engine::FieldTrigger::MouseDown));
             app.run_field_triggers(0);
             assert_eq!(app.views[0].forms.focus.as_ref().map(|f| f.text.as_str()), Some(shown), "typed: {typed}");
         }
-        // With automatic scripts off (the default) the pointer passing over the widget runs
-        // nothing: the form is as it was, and the document is marked for the notice bar.
-        let mut app = PdfCraftApp::new();
-        app.open_bytes("hot.pdf", None, pdf.clone()).unwrap();
-        let id = app.views[0].id;
-        assert!(!app.session.get(id).unwrap().automatic_scripts_kept_off());
-        let hot = app.session.get(id).unwrap().form.iter().find(|f| f.name == "hot").unwrap().obj;
-        let hot = ("hot".to_string(), pdfcraft_engine::js::field_object_id(hot), 0);
-        app.views[0].forms.triggers.push((hot, pdfcraft_engine::FieldTrigger::MouseEnter));
-        app.run_field_triggers(0);
-        let doc = app.session.get(id).unwrap();
-        assert_eq!(doc.form.iter().find(|f| f.name == "name").unwrap().value, ["old"], "hovering changed nothing");
-        assert!(!doc.dirty && doc.automatic_scripts_kept_off(), "and the notice bar says the document has such scripts");
     }
 
     #[test]

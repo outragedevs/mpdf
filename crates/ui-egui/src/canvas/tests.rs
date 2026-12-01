@@ -3572,7 +3572,7 @@ fn a_script_turning_a_layer_re_renders_both_panes() {
     drawn(&mut app);
     assert!(app.session.set_layer_visible(id, 0, true));
     let pane = app.script_pane_of(1);
-    app.script_ran(id, pane, false, &[]);
+    app.script_ran(id, pane, false);
     assert_eq!(tags(&app), [STALE_TAG, STALE_TAG], "both panes draw the page again");
 
     // A script that turned no layer leaves the other pane's raster alone.

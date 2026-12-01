@@ -539,39 +539,9 @@ pub fn document_scripts_named(doc: &Document) -> Vec<(String, String)> {
     out
 }
 
-/// A document-level action trigger whose JavaScript the viewer runs (ISO 32000-2 §12.6.3,
-/// Table 199): the catalog's `/OpenAction`, or its `/AA` entries.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DocumentTrigger {
-    /// The catalog `/OpenAction`, once the document has opened.
-    Open,
-    /// `/AA /WS`, before the document is saved.
-    WillSave,
-    /// `/AA /WP`, before the document is printed.
-    WillPrint,
-}
-
-/// Most actions read for one document trigger, along its `/Next` chain. A chain can be cyclic
+/// Most actions read for one trigger, along its `/Next` chain. A chain can be cyclic
 /// or arbitrarily long; the rest are ignored.
 const MAX_CHAINED_ACTIONS: usize = 256;
-
-/// The JavaScript of the catalog actions for `trigger`, in the order a viewer runs them: the
-/// action, then its `/Next` actions depth first (§12.6.2). Actions of other types (a `/GoTo`
-/// open action, say) are skipped; their `/Next` chains are still followed. Bounded: each object
-/// is read once and at most [`MAX_CHAINED_ACTIONS`] actions are visited.
-pub fn document_action_scripts(doc: &Document, trigger: DocumentTrigger) -> Vec<String> {
-    let Some(root) = doc.root() else { return Vec::new() };
-    let cat = doc.get(root);
-    let Some(cat) = cat.as_dict() else { return Vec::new() };
-    let first = match trigger {
-        DocumentTrigger::Open => cat.get(b"OpenAction").cloned(),
-        DocumentTrigger::WillSave | DocumentTrigger::WillPrint => {
-            let key: &[u8] = if trigger == DocumentTrigger::WillSave { b"WS" } else { b"WP" };
-            cat.get(b"AA").map(|a| doc.resolve(a)).and_then(|a| a.as_dict().and_then(|d| d.get(key)).cloned())
-        }
-    };
-    chained_scripts(doc, first)
-}
 
 /// The JavaScript of action `first` and of the actions chained after it, in the order they run:
 /// the action, then its `/Next` actions depth first (ISO 32000-2 §12.6.2). Actions of other
@@ -626,151 +596,11 @@ fn in_array(doc: &Document, o: &Object, f: impl FnOnce(&[Object])) {
     }
 }
 
-/// When a page's actions run: as it becomes the page being read, or stops being it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PageEvent {
-    Open,
-    Close,
-}
-
-/// A script a page runs as it opens or closes, with the field whose widget carries it (`None`:
-/// the page's own action, or an annotation that isn't a field's).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PageScript {
-    pub field: Option<String>,
-    /// That field's object, when the widget is one of a field the form reads ([`crate::fields`]):
-    /// two field objects can share a name, and the script's `event.target` is this one.
-    pub field_object: Option<pdfcraft_cos::ObjRef>,
-    pub script: String,
-}
-
-/// Most annotations of one page whose actions are read.
-pub const MAX_PAGE_ANNOTATIONS: usize = 10_000;
-
-/// Bytes of script text one reading of a page's actions keeps in all. Thousands of annotations
-/// can each name one long script (the file holds it once), so the scripts collected are bounded
-/// together, not only one by one.
-pub const MAX_PAGE_SCRIPT_BYTES: usize = 4 << 20;
-
-/// What a reading of a page's actions may still keep, and what it left out for that: never
-/// silently, so the caller can say it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PageScriptBudget {
-    /// Bytes of script text that may still be kept.
-    bytes: usize,
-    /// Scripts left out because the scripts read before them used the bytes up.
-    pub left_out: usize,
-    /// Annotations past [`MAX_PAGE_ANNOTATIONS`] on a page, whose actions were not read.
-    pub annotations_unread: usize,
-}
-
-impl PageScriptBudget {
-    /// A budget of `bytes` of script text.
-    pub fn new(bytes: usize) -> Self {
-        Self { bytes, left_out: 0, annotations_unread: 0 }
-    }
-
-    /// Whether anything was left out.
-    pub fn exceeded(&self) -> bool {
-        self.left_out > 0 || self.annotations_unread > 0
-    }
-
-    /// Keep `script` if there is room for it, or count it as left out.
-    fn keep(&mut self, script: String) -> Option<String> {
-        match self.bytes.checked_sub(script.len()) {
-            Some(left) => {
-                self.bytes = left;
-                Some(script)
-            }
-            None => {
-                self.left_out = self.left_out.saturating_add(1);
-                None
-            }
-        }
-    }
-}
-
-impl Default for PageScriptBudget {
-    fn default() -> Self {
-        Self::new(MAX_PAGE_SCRIPT_BYTES)
-    }
-}
-
-/// The document's page objects in page order, as [`page_scripts`] counts them: `page` there is
-/// an index into this. For a caller that follows a page by its object while the page tree is
-/// edited under it (an index names another page once one is inserted, deleted or moved).
+/// The document's page objects in page order. For a caller that follows a page by its object
+/// while the page tree is edited under it (an index names another page once one is inserted,
+/// deleted or moved).
 pub fn page_objects(doc: &Document) -> Vec<pdfcraft_cos::ObjRef> {
     crate::page_refs(doc)
-}
-
-/// The JavaScript page `page` (0-based) runs for `event`, in the order it runs: the page's own
-/// action (`/AA /O` or `/C`), then each annotation's, in the page's `/Annots` order (`/AA /PO`
-/// then `/PV` as the page opens, `/PC` then `/PI` as it closes). Other kinds of action, and
-/// actions chained with `/Next`, are left out. At most [`MAX_PAGE_SCRIPT_BYTES`] of script text
-/// are kept; [`page_scripts_within`] says what that left out.
-pub fn page_scripts(doc: &Document, page: usize, event: PageEvent) -> Vec<PageScript> {
-    page_scripts_within(doc, page, event, &mut PageScriptBudget::default())
-}
-
-/// [`page_scripts`] against `budget`, which several readings can share (a page's close actions
-/// and the next page's open actions) and which counts what was left out: scripts once its bytes
-/// are used up (the ones before them are kept, in order), and annotations past
-/// [`MAX_PAGE_ANNOTATIONS`].
-pub fn page_scripts_within(doc: &Document, page: usize, event: PageEvent, budget: &mut PageScriptBudget) -> Vec<PageScript> {
-    let Some(page_ref) = crate::page_refs(doc).get(page).copied() else { return Vec::new() };
-    let page_obj = doc.get(page_ref);
-    let Some(pd) = page_obj.as_dict() else { return Vec::new() };
-    let (own, keys): (&[u8], [&[u8]; 2]) = match event {
-        PageEvent::Open => (b"O", [b"PO", b"PV"]),
-        PageEvent::Close => (b"C", [b"PC", b"PI"]),
-    };
-    let additional = |d: &pdfcraft_cos::Dict| d.get(b"AA").map(|a| doc.resolve(a)).and_then(|a| a.as_dict().cloned());
-    let mut streams = crate::script_budget();
-    let mut out = Vec::new();
-    if let Some(action) = additional(pd).and_then(|aa| aa.get(own).cloned())
-        && let Some(script) = javascript(doc, &action, &mut streams).and_then(|s| budget.keep(s))
-    {
-        out.push(PageScript { field: None, field_object: None, script });
-    }
-    // The field each widget belongs to, read once and only when a widget has a page action.
-    let mut owners: Option<std::collections::HashMap<pdfcraft_cos::ObjRef, pdfcraft_cos::ObjRef>> = None;
-    let annots = pd.get(b"Annots").map(|a| doc.resolve(a)).and_then(|a| a.as_array().cloned()).unwrap_or_default();
-    budget.annotations_unread = budget.annotations_unread.saturating_add(annots.len().saturating_sub(MAX_PAGE_ANNOTATIONS));
-    for item in annots.iter().take(MAX_PAGE_ANNOTATIONS) {
-        let annot = doc.resolve(item);
-        let Some(ad) = annot.as_dict() else { continue };
-        let Some(aa) = additional(ad) else { continue };
-        let widget = match item {
-            Object::Ref(r) if ad.name(b"Subtype") == Some(b"Widget".as_slice()) => Some(*r),
-            _ => None,
-        };
-        let field = widget.and_then(|r| crate::qualified_name(doc, r));
-        let mut field_object = None;
-        for k in keys {
-            if let Some(action) = aa.get(k)
-                && let Some(script) = javascript(doc, action, &mut streams).and_then(|s| budget.keep(s))
-            {
-                if field_object.is_none()
-                    && let Some(widget) = widget
-                {
-                    let owners =
-                        owners.get_or_insert_with(|| crate::fields(doc).iter().flat_map(|f| f.widgets.iter().map(move |w| (w.obj, f.obj))).collect());
-                    field_object = owners.get(&widget).copied();
-                }
-                out.push(PageScript { field: field.clone(), field_object, script });
-            }
-        }
-    }
-    out
-}
-
-/// The script of a JavaScript action (`/S /JavaScript`); `None` for any other action.
-fn javascript(doc: &Document, action: &Object, budget: &mut pdfcraft_cos::DecodeBudget) -> Option<String> {
-    let a = doc.resolve(action);
-    if a.as_dict()?.name(b"S")? != b"JavaScript" {
-        return None;
-    }
-    crate::script(doc, action, budget)
 }
 
 /// Add (or replace, or with `None` remove) a document-level JavaScript named `name`. The

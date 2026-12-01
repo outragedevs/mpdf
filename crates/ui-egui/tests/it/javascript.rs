@@ -75,7 +75,7 @@ fn console_runs_scripts_against_the_document() {
     assert!(h.state().js_console.log.is_empty(), "{:?} {:?}", h.state().js_console.log, h.state().dialog);
 }
 
-/// A document's timer can write to the console for as long as the document is read, also while
+/// A document's field scripts can write to the console for as long as it is read, also while
 /// the console is closed: the console keeps the newest output, within a limit, and says that
 /// older output was left out.
 #[test]

@@ -11212,7 +11212,7 @@ fn active_xfa_skips_container_fallback_scripts_after_save_and_reopen() {
     assert_eq!(out["alerts"], json!([{ "message": "Hello 2", "title": null, "icon": "error", "buttons": "ok" }]));
     ok(&mut a, "xfa_to_static", json!({"doc":doc}));
     // Static, the form is the container's again and its document script runs. Nobody asked for
-    // that script, so with automatic scripts off its message is noted on the console, not shown
+    // that script, so its message is noted on the console, not shown
     // among the alerts of the script that was asked for (`settle_initializer`).
     let ran =
         |out: &Value| out["console"].as_array().is_some_and(|c| c.iter().any(|l| l.as_str().is_some_and(|l| l.contains("requires a newer version"))));
