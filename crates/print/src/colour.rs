@@ -159,16 +159,17 @@ pub fn installed_profiles_in(folders: &[PathBuf]) -> Vec<InstalledProfile> {
     installed_profiles_where(folders, &|_| true)
 }
 
-/// [`installed_profiles_in`], reading only the files `allow` passes (a caller confined to some
-/// folders checks each file, links followed, before it is opened).
+/// [`installed_profiles_in`], looking only at the files `allow` passes (a caller confined to some
+/// folders checks each file, links followed). `allow` is asked about a file by its name in the
+/// folder, before anything that follows a link looks at it: what a link there points to outside
+/// those folders is neither measured nor opened.
 pub fn installed_profiles_where(folders: &[PathBuf], allow: &dyn Fn(&Path) -> bool) -> Vec<InstalledProfile> {
     let mut files: Vec<PathBuf> = Vec::new();
     for dir in folders {
-        collect(dir, 1, &mut files);
+        collect(dir, 1, allow, &mut files);
     }
     let mut out: Vec<InstalledProfile> = files
         .into_iter()
-        .filter(|path| allow(path))
         .filter_map(|path| {
             let p = PrinterProfile::read(&path).ok()?;
             let name = if p.name().is_empty() { path.file_name()?.to_string_lossy().into_owned() } else { p.name().to_string() };
@@ -184,9 +185,10 @@ pub fn installed_profiles() -> Vec<InstalledProfile> {
     installed_profiles_in(&profile_folders())
 }
 
-/// The `.icc` and `.icm` regular files in `dir` (links followed), descending `depth` more levels,
-/// up to [`MAX_LISTED`]. A FIFO or device with such a name is skipped: reading it can block.
-fn collect(dir: &Path, depth: u32, files: &mut Vec<PathBuf>) {
+/// The `.icc` and `.icm` regular files in `dir` (links followed) that `allow` passes, descending
+/// `depth` more levels, up to [`MAX_LISTED`]. A FIFO or device with such a name is skipped:
+/// reading it can block.
+fn collect(dir: &Path, depth: u32, allow: &dyn Fn(&Path) -> bool, files: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     for entry in entries.flatten() {
         if files.len() >= MAX_LISTED {
@@ -196,9 +198,12 @@ fn collect(dir: &Path, depth: u32, files: &mut Vec<PathBuf>) {
         let Ok(kind) = entry.file_type() else { continue };
         if kind.is_dir() {
             if depth > 0 {
-                collect(&path, depth - 1, files);
+                collect(&path, depth - 1, allow, files);
             }
         } else if path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("icc") || e.eq_ignore_ascii_case("icm"))
+            // `allow` first: `metadata` follows a link, and so would look at a file outside the
+            // folders a confined caller may read. The entry's own type above follows nothing.
+            && allow(&path)
             && std::fs::metadata(&path).is_ok_and(|m| m.is_file())
         {
             files.push(path);
@@ -231,6 +236,46 @@ mod tests {
         let mut rest = &source[..];
         assert!(read_limited(&mut rest, 10).is_err());
         assert_eq!(rest.len(), 89, "read the limit and one byte more");
+    }
+
+    /// A confined caller is asked about every candidate before its target is looked at: a link
+    /// named like a profile reaches `allow` whatever it points to (nothing, a folder, a file
+    /// elsewhere), and one that is refused is not listed. Asked only after the target was
+    /// measured, `allow` would never hear of the first two.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_named_like_a_profile_is_checked_before_its_target_is_looked_at() {
+        let base = std::env::temp_dir().join(format!("pdfcraft-print-links-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (inside, outside) = (base.join("inside"), base.join("outside"));
+        std::fs::create_dir_all(inside.join("sub")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret.icc"), b"not a profile").unwrap();
+        std::fs::write(inside.join("plain.icc"), b"not a profile").unwrap();
+        let link = |target: &Path, name: &str| std::os::unix::fs::symlink(target, inside.join(name)).unwrap();
+        link(&outside.join("secret.icc"), "file.icc");
+        link(&outside, "folder.icm");
+        link(&outside.join("missing.icc"), "dangling.icc");
+        std::os::unix::fs::symlink(outside.join("secret.icc"), inside.join("sub").join("deep.ICC")).unwrap();
+        link(&outside, "linked-folder");
+
+        let asked = std::cell::RefCell::new(Vec::new());
+        let allow = |path: &Path| {
+            asked.borrow_mut().push(path.strip_prefix(&inside).unwrap().to_string_lossy().into_owned());
+            // As a confined caller decides: by where the path leads, links followed.
+            std::fs::canonicalize(path).is_ok_and(|real| real.starts_with(std::fs::canonicalize(&inside).unwrap()))
+        };
+        let mut files = Vec::new();
+        collect(&inside, 1, &allow, &mut files);
+        let _ = std::fs::remove_dir_all(&base);
+        let mut asked = asked.into_inner();
+        asked.sort();
+        assert_eq!(
+            asked,
+            ["dangling.icc", "file.icc", "folder.icm", "plain.icc", "sub/deep.ICC"],
+            "every candidate, before its target; no link to a folder is entered"
+        );
+        assert_eq!(files, [inside.join("plain.icc")], "only the file that is inside");
     }
 
     /// A FIFO named like a profile is neither listed nor opened: opening it for reading would wait

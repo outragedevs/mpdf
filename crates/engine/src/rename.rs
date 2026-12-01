@@ -166,8 +166,10 @@ pub fn rename_target(current: &Path, typed: &str) -> Result<Option<PathBuf>, Ren
     }
     // A name that only changes letter case is the same entry on Windows and macOS: let it through.
     // A link that has the new name is another entry, wherever it points (also nowhere, and also
-    // a hard link to the document itself).
-    if (target.exists() || target.symlink_metadata().is_ok()) && !same_entry(current, &target) {
+    // a hard link to the document itself). Only the name is looked at, never what a link under
+    // it points to: a confined caller checks the new path after this, and a link in the folder
+    // may point outside the folders it may touch.
+    if target.symlink_metadata().is_ok() && !same_entry(current, &target) {
         return Err(RenameError::Exists(name));
     }
     Ok(Some(target))
