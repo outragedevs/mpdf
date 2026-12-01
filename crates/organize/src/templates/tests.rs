@@ -607,3 +607,40 @@ fn a_duplicated_page_keeps_its_links_into_the_document() {
     assert_eq!(at(&doc, &original, &["Annots", "0"]), Object::Ref(ObjRef::new(6, 0)));
     assert_eq!(at(&doc, &Object::Ref(ObjRef::new(9, 0)), &["Dest", "0"]), original);
 }
+
+/// A page spawned from a template joins the label range it lands in, and the ranges after it
+/// move on with their pages. They used to stay at their indices: a copy put before the first
+/// page left `Appendix-1` on the page that had been `i`.
+#[test]
+fn a_spawned_page_moves_the_label_ranges_after_it() {
+    use crate::{LabelRange, LabelStyle};
+    let labelled = || {
+        let mut doc = linked(true);
+        let ranges = [
+            LabelRange { start: 0, style: LabelStyle::LowerRoman, prefix: String::new(), first: 1 },
+            LabelRange { start: 1, style: LabelStyle::Decimal, prefix: "Appendix-".into(), first: 1 },
+        ];
+        crate::set_page_label_ranges(&mut doc, &ranges).unwrap();
+        assert_eq!(crate::page_labels(&doc).unwrap(), ["i", "Appendix-1"]);
+        doc
+    };
+    for (at, expected) in [(0, ["i", "ii", "Appendix-1"]), (1, ["i", "ii", "Appendix-1"]), (2, ["i", "Appendix-1", "Appendix-2"])] {
+        for rename in [false, true] {
+            let mut doc = labelled();
+            let (first, second) = (pages(&doc).unwrap()[0].obj, pages(&doc).unwrap()[1].obj);
+            assert_eq!(spawn_template(&mut doc, "T", at, rename), Ok(at));
+            let labels = crate::page_labels(&doc).unwrap();
+            assert_eq!(labels, expected, "spawned at {at}");
+            // The page that was Appendix-1 still is.
+            let now = pages(&doc).unwrap().iter().position(|p| p.obj == second).unwrap();
+            assert_eq!(labels[now], "Appendix-1");
+            assert_eq!(pages(&doc).unwrap().iter().position(|p| p.obj == first), Some(usize::from(at == 0)));
+        }
+    }
+    // A template shown goes last and joins the last range; hidden again, the labels are back.
+    let mut doc = labelled();
+    set_template_hidden(&mut doc, "T", false).unwrap();
+    assert_eq!(crate::page_labels(&doc).unwrap(), ["i", "Appendix-1", "Appendix-2"]);
+    set_template_hidden(&mut doc, "T", true).unwrap();
+    assert_eq!(crate::page_labels(&doc).unwrap(), ["i", "Appendix-1"]);
+}

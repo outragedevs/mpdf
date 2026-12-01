@@ -151,14 +151,16 @@ pub fn set_template_hidden(doc: &mut Document, name: &str, hidden: bool) -> Resu
         let attributes = fallback_attributes(&order);
         order.push((page, attributes));
     }
+    let shown = order.len().saturating_sub(1);
     rebuild(doc, &order)?;
-    if let Some(at) = removed {
-        // The page labels are ranges of page indices: they move up with the pages after the
-        // one that left, as when a page is deleted. Without this every later page would take
-        // the label of the page before it. (A shown page goes last, where no range moves.)
-        crate::labels::drop_deleted_pages(doc, &[at])?;
-    }
-    Ok(())
+    // The page labels are ranges of page indices: they move up with the pages after the one
+    // that left, as when a page is deleted. Without this every later page would take the
+    // label of the page before it. A shown page goes last and joins the last range.
+    let change = match removed {
+        Some(at) => crate::labels::PageChange::Removed(&[at]),
+        None => crate::labels::PageChange::Inserted { at: shown, count: 1 },
+    };
+    crate::labels::follow_pages(doc, change)
 }
 
 /// Move the pair naming template `name` from the name dictionary's tree `from` to its tree

@@ -186,9 +186,9 @@ fn insert_file_bookmark(doc: &mut Document, mark: &Mark, after: usize) -> Result
 /// Copy pages `src_pages` (0-based, in the given order) of `src` into `dst`, inserting them at
 /// position `at`. Returns the new page references in order.
 ///
-/// Fields keep their names ([`FieldConflicts::Merge`]): this is what Duplicate and Replace
-/// Pages use, where the incoming fields are copies of the document's own and renaming them
-/// would silently change what the form exports. Combine and Insert from File, which bring in
+/// Fields keep their names ([`FieldConflicts::Merge`]): this is what Replace Pages uses (and
+/// Duplicate, through `copy_pages_within`), where the incoming fields are copies of the
+/// document's own and renaming them would silently change what the form exports. Combine and Insert from File, which bring in
 /// another document's fields, use [`import_pages_with`] and [`FieldConflicts::Rename`].
 ///
 /// Resources identical to ones already in `dst` (the same fonts, images, colour profiles) are
@@ -390,6 +390,8 @@ fn import_pages_mapped(
     let inserted: Vec<(ObjRef, Dict)> = new_pages.iter().map(|r| (*r, Dict::new())).collect();
     existing.splice(at..at, inserted);
     rebuild(dst, &existing)?;
+    // The new pages join the label range they land in, and the ranges after them move on.
+    crate::labels::follow_pages(dst, crate::labels::PageChange::Inserted { at, count: new_pages.len() })?;
     Ok(Imported { pages: new_pages, page_map: copier.pages, objects: copier.map, renamed_fields })
 }
 

@@ -282,7 +282,7 @@ pub fn delete_pages(doc: &mut Document, indices: &[usize]) -> Result<(), Organiz
         return Err(OrganizeError::WouldRemoveAllPages);
     }
     rebuild(doc, &keep)?;
-    labels::drop_deleted_pages(doc, indices)?;
+    labels::follow_pages(doc, labels::PageChange::Removed(indices))?;
     // The deleted pages go for good: bookmarks, links and widgets that still point at one would
     // otherwise keep it, with its content, in the saved file. Their form widgets leave the form,
     // and bookmarks and links that went to them lose that destination.
@@ -536,11 +536,18 @@ pub fn move_pages(doc: &mut Document, indices: &[usize], to: usize) -> Result<()
     let mut rest: Vec<(ObjRef, Dict)> = all.iter().enumerate().filter(|(i, _)| !sorted.contains(i)).map(|(_, p)| p.clone()).collect();
     let at = to.min(rest.len());
     rest.splice(at..at, moving);
-    rebuild(doc, &rest)
+    rebuild(doc, &rest)?;
+    // The moved pages leave their label ranges and join the one they land in.
+    labels::follow_pages(doc, labels::PageChange::Moved { pages: &sorted, to: at })
 }
 
 /// Reverse the order of the pages at `indices` among the positions they occupy; every other
 /// page stays where it is. Fewer than two distinct pages is refused, since nothing would change.
+///
+/// The page labels stay with the places: the reversed pages trade the places they hold, so no
+/// label range starts earlier or later, and a document numbered 1, 2, 3 still is (a scan made
+/// back to front, put right). Carrying each label along with its page would take a range for
+/// every page of a numbered run.
 pub fn reverse_pages(doc: &mut Document, indices: &[usize]) -> Result<(), OrganizeError> {
     let mut all = walk(doc)?;
     check(indices, all.len())?;
@@ -576,7 +583,8 @@ pub fn duplicate_pages(doc: &mut Document, indices: &[usize], at: Option<usize>)
 
 /// Replace Pages: the content of `targets` (in order) is replaced by that of `src_pages` of
 /// `src`. As in Acrobat, only what the page shows changes (contents, resources and page boxes);
-/// the original pages' links, comments, form widgets and the bookmarks pointing at them stay.
+/// the original pages' links, comments, form widgets and the bookmarks pointing at them stay,
+/// and so do the page labels: no page is added or leaves.
 pub fn replace_pages(doc: &mut Document, targets: &[usize], src: &Document, src_pages: &[usize]) -> Result<(), OrganizeError> {
     let n = page_count(doc)?;
     check(targets, n)?;
@@ -619,6 +627,7 @@ pub fn insert_blank_page(doc: &mut Document, at: usize, width: f64, height: f64)
     let at = at.min(all.len());
     all.insert(at, (r, Dict::new()));
     rebuild(doc, &all)?;
+    labels::follow_pages(doc, labels::PageChange::Inserted { at, count: 1 })?;
     Ok(r)
 }
 
