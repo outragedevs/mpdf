@@ -252,7 +252,10 @@ pub(crate) fn realm_restarted(doc: &mut Document) {
 /// and nothing is closed: the page that would close is gone), and the waiting actions of pages
 /// that left are dropped, as their fields went with them. One walk of the page tree for each
 /// change to the working file, and none while no page is followed.
-fn follow_page(doc: &mut Document) {
+///
+/// Without a viewer the page scripts read ([`Document::js_page`]) is the page read last, until
+/// a script goes elsewhere: it is brought up to date with it.
+pub(crate) fn follow_page(doc: &mut Document) {
     if doc.live.page_followed == doc.generation {
         return;
     }
@@ -265,9 +268,71 @@ fn follow_page(doc: &mut Document) {
     let present: std::collections::HashSet<pdfcraft_cos::ObjRef> = pages.iter().copied().collect();
     doc.live.queue.retain(|action| present.contains(&action.page));
     if let Some(object) = doc.live.page_object {
+        let before = doc.live.page;
         doc.live.page = pages.iter().position(|p| *p == object);
+        if !doc.js_view_told
+            && before == Some(doc.js_page)
+            && let Some(now) = doc.live.page
+        {
+            doc.js_page = now;
+        }
         if doc.live.page.is_none() {
             doc.live.page_object = None;
+        }
+    }
+}
+
+/// Give a script run about to start what it reads of the viewer: the zoom, the layers, and
+/// the page being read ([`Document::js_page`]). The one place a script gets them, for every
+/// way a script runs (the console, a button's or field's script, an edit's calculations, a
+/// page action, a timer), so that none of them reads a page of its own. Each used to copy the
+/// fields itself, and page actions and timers read another page than the rest whenever no
+/// viewer had told one: `js_page` selected page 2 and the next `js_run` still read
+/// `this.pageNum` 0.
+pub(crate) fn tell_view(doc: &Document, script: &mut pdfcraft_js::DocInfo) {
+    ScriptView::of(doc).tell(&doc.info, script);
+}
+
+/// What [`tell_view`] tells of a document, for a caller that holds the document's working file
+/// while it builds the script run (an edit).
+#[derive(Clone, Copy)]
+pub(crate) struct ScriptView {
+    zoom: f64,
+    page: usize,
+}
+
+impl ScriptView {
+    pub(crate) fn of(doc: &Document) -> Self {
+        Self { zoom: doc.js_zoom, page: doc.js_page }
+    }
+
+    pub(crate) fn tell(self, info: &pdfcraft_render::DocInfo, script: &mut pdfcraft_js::DocInfo) {
+        script.zoom = self.zoom;
+        // A page that has left since (deleted pages) is the last one there is.
+        script.page = self.page.min(script.num_pages.saturating_sub(1));
+        script.layers = js_layers(info);
+    }
+}
+
+/// The page the last of `requests` that goes to one asks for (`this.pageNum = n`).
+pub(crate) fn last_page(requests: &[Request]) -> Option<usize> {
+    requests.iter().rev().find_map(|r| match r {
+        Request::GoToPage(page) => Some(*page),
+        _ => None,
+    })
+}
+
+impl Session {
+    /// Document `id` is read at page `page` (0-based) by a caller that is no viewer: a tool
+    /// that read the document there ([`Session::show_page`]), ran a link on that page, or ran
+    /// a script that went there. The next script reads it as `this.pageNum`, whichever way it
+    /// runs. A viewer tells the page its pane shows before every script
+    /// ([`Session::set_javascript_view`]), and that page stands: nothing is recorded here.
+    pub(crate) fn read_at(&mut self, id: DocId, page: usize) {
+        if let Some(doc) = self.docs.iter_mut().find(|d| d.id == id)
+            && !doc.js_view_told
+        {
+            doc.js_page = page;
         }
     }
 }
@@ -608,13 +673,12 @@ impl Session {
         let doc = self.get(id).ok_or(EditError::NoDocument)?;
         let cos = doc.editor.as_ref().map(|e| e.cos.clone()).ok_or_else(|| EditError::ReadOnly(doc.read_only_reason.clone().unwrap_or_default()))?;
         let mut runner = crate::js::JsRunner::new(&cos, &doc.name, self.field_highlight);
-        runner.doc.zoom = doc.js_zoom;
         // `this.pageNum` is the page the pane shows now, which a viewer tells before every
         // action: an action that waited reads where an earlier one went, not the page whose
         // change queued it (`live.page`, which only orders the changes). A caller without a
-        // viewer (a tool) tells no page, and reads the one it asked to have read.
-        runner.doc.page = if doc.js_view_told { doc.js_page } else { doc.live.page.unwrap_or(doc.js_page) };
-        runner.doc.layers = js_layers(&doc.info);
+        // viewer (a tool) tells no page, and reads the one it asked to have read, or the one
+        // a script went to since ([`Session::read_at`]).
+        tell_view(doc, &mut runner.doc);
         let fields = pdfcraft_forms::fields(&cos);
         let states: Vec<_> = fields.iter().map(|f| live_state(doc, &cos, f, &runner.doc)).collect();
         let states = std::sync::Arc::new(states);
@@ -813,6 +877,11 @@ impl Session {
         let Some(doc) = self.docs.iter_mut().find(|d| d.id == id) else { return run };
         doc.live.look(now_ms);
         follow_page(doc);
+        // Read here, whether or not that is a page change: a script may have gone elsewhere
+        // since. A viewer tells its page itself.
+        if !doc.js_view_told {
+            doc.js_page = page;
+        }
         doc.live.change_waits = false;
         if js_off || doc.xfa_template.is_some() {
             // Nothing runs: actions still waiting are not kept for when JavaScript is on again.

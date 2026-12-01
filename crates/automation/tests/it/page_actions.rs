@@ -280,3 +280,76 @@ fn js_enabled_with_the_setting_it_has_runs_no_page_action_again() {
     assert_eq!(opened(&mut a), json!("2"));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Three pages and every way a script runs: a timer page 1's open action sets (`seen`), a
+/// button's Mouse Up script (`note`), a calculation an edit sets off (`sum`), and the console.
+fn every_script_pdf() -> String {
+    let page = |extra: &str| format!("<< /Type /Page /Parent 2 0 R {extra} >>");
+    let text = |name: &str, extra: &str| {
+        format!("<< /Type /Annot /Subtype /Widget /FT /Tx /T ({name}) /F 4 /Rect [10 10 90 30] /P 3 0 R /DA (/Helv 10 Tf 0 g) {extra} >>")
+    };
+    let objs = [
+        "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [6 0 R 7 0 R 8 0 R 9 0 R] /CO [8 0 R] >> >>".to_string(),
+        "<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R] /Count 3 /MediaBox [0 0 200 300] >>".into(),
+        page(
+            "/Annots [6 0 R 7 0 R 8 0 R 9 0 R] /AA << /O << /S /JavaScript /JS (var seen = -1; app.setInterval\\('seen = this.pageNum', 100\\);) >> >>",
+        ),
+        page(""),
+        page(""),
+        text("a", ""),
+        text("note", ""),
+        text("sum", "/AA << /C << /S /JavaScript /JS (event.value = 'c' + this.pageNum;) >> >>"),
+        "<< /Type /Annot /Subtype /Widget /FT /Btn /Ff 65536 /T (b) /F 4 /Rect [10 40 90 60] /P 3 0 R \
+         /A << /S /JavaScript /JS (getField\\('note'\\).value = 'p' + this.pageNum;) >> >>"
+            .into(),
+    ];
+    let mut out = "%PDF-1.7\n".to_string();
+    for (i, o) in objs.iter().enumerate() {
+        out.push_str(&format!("{} 0 obj\n{o}\nendobj\n", i + 1));
+    }
+    out.push_str("trailer << /Root 1 0 R >>\n%%EOF");
+    out
+}
+
+/// Every script reads one page as `this.pageNum`: the page `js_page` last read, or the page a
+/// script went to since. `js_page` used to tell page actions and timers alone, so after it had
+/// read page 3 the console, a button and a calculation still read page 1, and the page a
+/// script set was read by nothing.
+#[test]
+fn every_script_reads_the_page_js_page_read_or_a_script_went_to() {
+    let dir = std::env::temp_dir().join(format!("pdfcraft-one-script-page-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("pages.pdf"), every_script_pdf()).unwrap();
+    let mut a = Automation::new().with_root(&dir).unwrap();
+    let id = tool(&mut a, "doc_open", json!({ "path": "pages.pdf" }))["doc"].as_u64().unwrap();
+    let run = |a: &mut Automation, script: &str| tool(a, "js_run", json!({ "doc": id, "script": script }))["result"].clone();
+    let mut fill = 0;
+    // What the console, the timer, the button and the calculation each read.
+    let mut read = |a: &mut Automation| {
+        let console = run(a, "this.pageNum");
+        tool(a, "js_advance", json!({ "doc": id, "ms": 100 }));
+        tool(a, "js_event", json!({ "doc": id, "field": "b", "event": "mouse_up" }));
+        fill += 1;
+        tool(a, "form_fill", json!({ "doc": id, "values": { "a": fill.to_string() } }));
+        let rest = run(a, "[seen, getField('note').value, getField('sum').value].join(' ')");
+        format!("{} {}", console.as_str().unwrap(), rest.as_str().unwrap())
+    };
+    tool(&mut a, "js_page", json!({ "doc": id, "page": 1 }));
+    assert_eq!(read(&mut a), "0 0 p0 c0");
+    tool(&mut a, "js_page", json!({ "doc": id, "page": 3 }));
+    assert_eq!(read(&mut a), "2 2 p2 c2", "the page js_page read");
+    // A script goes to another page: the request is reported, and the next scripts read it.
+    let out = tool(&mut a, "js_run", json!({ "doc": id, "script": "this.pageNum = 1" }));
+    assert_eq!(out["requests"], json!([{ "page": 2 }]), "{out}");
+    assert_eq!(read(&mut a), "1 1 p1 c1", "the page a script went to");
+    // Read again at the page it was read at last: no page change, and that page all the same.
+    tool(&mut a, "js_page", json!({ "doc": id, "page": 3 }));
+    assert_eq!(read(&mut a), "2 2 p2 c2");
+    // The page read moves with its page when the pages before it change, and a page that has
+    // gone is the last one left.
+    tool(&mut a, "page_delete", json!({ "doc": id, "pages": [2] }));
+    assert_eq!(run(&mut a, "this.pageNum + ' of ' + this.numPages"), json!("1 of 2"));
+    tool(&mut a, "page_delete", json!({ "doc": id, "pages": [2] }));
+    assert_eq!(run(&mut a, "this.pageNum + ' of ' + this.numPages"), json!("0 of 1"));
+    let _ = std::fs::remove_dir_all(&dir);
+}

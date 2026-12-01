@@ -795,9 +795,12 @@ impl Scripts for JsRunner {
             // As in Acrobat, a failing script leaves the value alone (the error goes to the console).
             return unchanged();
         }
-        // The edit's later scripts read the field highlight this one set.
+        // The edit's later scripts read the field highlight this one set, and the page it went to.
         if let Some(on) = last_highlight(&o.requests) {
             self.doc.runtime_highlight = on;
+        }
+        if let Some(page) = crate::live_scripts::last_page(&o.requests) {
+            self.doc.page = page.min(self.doc.num_pages.saturating_sub(1));
         }
         // Most field callbacks only set event.value. Hand the unique snapshot to the
         // session so stamping field identities does not clone every field. Reconstruct
@@ -1367,6 +1370,7 @@ impl Session {
         if self.js_off {
             return Err(EditError::Invalid("JavaScript is turned off (Preferences ▸ JavaScript)".into()));
         }
+        self.follow_script_page(id);
         let doc = self.get(id).ok_or(EditError::NoDocument)?;
         let cos = doc.editor.as_ref().map(|e| e.cos.clone()).ok_or_else(|| EditError::ReadOnly(doc.read_only_reason.clone().unwrap_or_default()))?;
         validate_script_target(target, target_id, &doc.form)?;
@@ -1390,9 +1394,7 @@ impl Session {
             });
         }
         let mut runner = JsRunner::new(&cos, &doc.name, self.field_highlight);
-        runner.doc.zoom = doc.js_zoom;
-        runner.doc.page = doc.js_page;
-        runner.doc.layers = crate::live_scripts::js_layers(&doc.info);
+        crate::live_scripts::tell_view(doc, &mut runner.doc);
         let fields = pdfcraft_forms::fields(&cos);
         let states = std::sync::Arc::new(fields.iter().map(|f| crate::live_scripts::live_state(doc, &cos, f, &runner.doc)).collect::<Vec<_>>());
         let event = match target {
@@ -1510,6 +1512,11 @@ impl Session {
         // The calculations the script's changes set off read the field highlight it asked for.
         if let Some(on) = last_highlight(&o.requests) {
             self.field_highlight = on;
+        }
+        // And the page it went to is the one the next script reads, when no viewer goes there
+        // and tells: a tool only reports the request.
+        if let Some(page) = crate::live_scripts::last_page(&o.requests) {
+            self.read_at(id, page);
         }
         let mut edits = Vec::new();
         for names in resets {
@@ -1957,11 +1964,11 @@ impl Session {
         };
         let cos = &cos;
         let mut runner = JsRunner::new(cos, &doc.name, self.field_highlight);
-        runner.doc.zoom = doc.js_zoom;
+        // As a button's script: the viewer's zoom, the document's layers, and the fields as page
+        // actions and timers show them (#169). The page is the link's own, where the reader
+        // clicked it.
+        crate::live_scripts::tell_view(doc, &mut runner.doc);
         runner.doc.page = page;
-        // As a button's script: the document's layers, and the fields as page actions and timers
-        // show them (#169).
-        runner.doc.layers = crate::live_scripts::js_layers(&doc.info);
         // A link the reader clicked may change the pages, as both ways of running it allow.
         runner.doc.template_edits = page_edits(Invocation::Asked, None, None, &[]).template_edits();
         let fields = pdfcraft_forms::fields(cos);
@@ -1986,6 +1993,8 @@ impl Session {
     /// read-only document the requests apply and the changes are refused.
     pub fn run_link_javascript(&mut self, id: DocId, page: usize, index: usize, answers: &[Option<String>]) -> Result<Outcome, EditError> {
         let (job, states) = self.link_job(id, page, index)?;
+        // The reader is where the link is: the next script reads that page too.
+        self.read_at(id, page);
         let runtime = self.get(id).ok_or(EditError::NoDocument)?.js_runtime.clone();
         let mut o = runtime.lock().map_err(|_| EditError::Invalid("document script runtime is unavailable".into()))?.run(job, answers);
         settle_initializer(&mut o, self.automatic_scripts);
@@ -2056,12 +2065,11 @@ impl Session {
         if self.js_off {
             return Err(EditError::Invalid("JavaScript is disabled".into()));
         }
+        self.follow_script_page(id);
         let doc = self.get(id).ok_or(EditError::NoDocument)?;
         let cos = &doc.editor.as_ref().ok_or_else(|| EditError::ReadOnly(doc.read_only_reason.clone().unwrap_or_default()))?.cos;
         let mut runner = JsRunner::new(cos, &doc.name, self.field_highlight);
-        runner.doc.zoom = doc.js_zoom;
-        runner.doc.page = doc.js_page;
-        runner.doc.layers = crate::live_scripts::js_layers(&doc.info);
+        crate::live_scripts::tell_view(doc, &mut runner.doc);
         let fields = pdfcraft_forms::fields(cos);
         validate_script_target(target, target_id, &fields)?;
         let states = std::sync::Arc::new(fields.iter().map(|f| crate::live_scripts::live_state(doc, cos, f, &runner.doc)).collect::<Vec<_>>());
@@ -2099,6 +2107,7 @@ impl Session {
     /// blocking on its prompts; [`Session::finish_javascript`] commits nothing if it failed.
     pub fn start_link_javascript(&mut self, id: DocId, page: usize, index: usize) -> Result<PendingScript, EditError> {
         let (job, states) = self.link_job(id, page, index)?;
+        self.read_at(id, page);
         let doc = self.get(id).ok_or(EditError::NoDocument)?;
         let unasked_layers = job.unasked_layers && !job.doc_scripts.is_empty();
         let receiver =
@@ -2186,6 +2195,14 @@ impl Session {
 }
 
 impl Session {
+    /// Bring the page document `id`'s scripts read up to date with the page tree, before a
+    /// script is told it ([`crate::live_scripts::follow_page`]).
+    fn follow_script_page(&mut self, id: DocId) {
+        if let Some(doc) = self.docs.iter_mut().find(|d| d.id == id) {
+            crate::live_scripts::follow_page(doc);
+        }
+    }
+
     /// Release this document runtime after cancellation or lifecycle changes; the next event initializes anew.
     pub fn invalidate_javascript(&mut self, id: DocId) {
         if let Some(doc) = self.docs.iter_mut().find(|d| d.id == id) {

@@ -165,6 +165,9 @@ impl Session {
         cx.today = today;
         let reason = doc.read_only_reason.clone().unwrap_or_default();
         let signed = doc.is_signed();
+        // The page its scripts read, where the page tree has it now.
+        crate::live_scripts::follow_page(doc);
+        let view = crate::live_scripts::ScriptView::of(doc);
         let editor = doc.editor.as_mut().ok_or(EditError::ReadOnly(reason))?;
         if let Some(p) = editor.cos.permissions() {
             check_permission(&edit, &p)?;
@@ -181,9 +184,7 @@ impl Session {
             let mut runner = js::JsRunner::new(&next, &name, highlight);
             runner.runtime = doc.js_runtime.clone();
             runner.automatic_scripts = automatic_scripts;
-            runner.doc.zoom = doc.js_zoom;
-            runner.doc.page = doc.js_page;
-            runner.doc.layers = crate::live_scripts::js_layers(&doc.info);
+            view.tell(&doc.info, &mut runner.doc);
             cx.js = Some(runner);
         }
         cx.renamed_fields.clear();
@@ -388,6 +389,11 @@ impl Session {
             if let Some(timers) = &js.timers {
                 let runtime = doc.js_runtime.clone();
                 doc.live.schedule(&runtime, timers);
+            }
+            // And the page a field script went to is the one the next script reads, when no
+            // viewer goes there and tells.
+            if !doc.js_view_told {
+                doc.js_page = js.doc.page;
             }
             doc.js_output.append(js.output);
         }

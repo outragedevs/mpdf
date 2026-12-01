@@ -225,3 +225,26 @@ fn a_calculation_a_link_runs_may_not_open_a_document() {
     assert_eq!(o.requests, [js::Request::OpenDoc("own.pdf".into())]);
     assert!(o.console.iter().any(|c| c.contains("open the document calc.pdf")), "{:?}", o.console);
 }
+
+/// Without a viewer the reader is where the link they ran is, or where its script went: the
+/// next script, run any way, reads that page. With a viewer the page its pane shows stands
+/// until the viewer tells another: it is the viewer that goes where a script asks.
+#[test]
+fn the_page_a_link_ran_on_or_went_to_is_the_page_the_next_script_reads() {
+    let page = |s: &mut Session, id| s.run_javascript(id, "this.pageNum", None).unwrap().result;
+    let (mut s, id) = open("note\\('' + this.pageNum\\)");
+    assert_eq!(page(&mut s, id).as_deref(), Some("0"));
+    s.run_link_javascript(id, 1, 1, &[]).unwrap();
+    assert_eq!(page(&mut s, id).as_deref(), Some("1"), "the link's page");
+    let (mut s, id) = open("this.pageNum = 0");
+    s.show_page(id, 1, 0.0);
+    assert_eq!(page(&mut s, id).as_deref(), Some("1"));
+    s.run_link_javascript(id, 1, 1, &[]).unwrap();
+    assert_eq!(page(&mut s, id).as_deref(), Some("0"), "the page the link's script went to");
+    // A viewer's pane: what it told stands, whatever was read or asked for meanwhile.
+    s.set_javascript_view(id, 100.0, false, 1);
+    s.run_link_javascript(id, 1, 1, &[]).unwrap();
+    s.run_javascript(id, "this.pageNum = 0", None).unwrap();
+    s.show_page(id, 0, 0.0);
+    assert_eq!(page(&mut s, id).as_deref(), Some("1"));
+}

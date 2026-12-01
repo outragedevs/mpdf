@@ -774,8 +774,10 @@ fn a_frames_share_ends_at_its_count_or_at_its_time() {
 
 /// A viewer runs a page's actions one at a time and tells the pane's page before each. When the
 /// first goes to another page, the ones still waiting read that page as `this.pageNum`, not the
-/// page whose opening queued them. A caller that tells no view (a tool) reads the page it asked
-/// to have read.
+/// page whose opening queued them. A caller that tells no view (a tool) goes nowhere itself, and
+/// its scripts read the same: the page it asked to have read until a script goes to another,
+/// then that one, as every script run after them does (this said the page asked for, while the
+/// console and field scripts read a page of their own).
 #[test]
 fn a_waiting_page_action_reads_the_page_the_pane_shows_now() {
     let bytes = many_actions_pdf(2, "var seen = []; this.pageNum = 1;", |_| "seen.push(this.pageNum);".into());
@@ -796,8 +798,14 @@ fn a_waiting_page_action_reads_the_page_the_pane_shows_now() {
 
     let mut s = Session::new().with_automatic_scripts(true);
     let id = s.open("many.pdf", None, Arc::new(bytes), None).unwrap();
-    assert_eq!(s.show_page(id, 0, 0.0).actions, 3);
-    assert_eq!(seen(&mut s, id), "0 0", "no viewer: the page that was asked for");
+    let run = s.show_page(id, 0, 0.0);
+    assert_eq!(run.actions, 3);
+    assert!(run.output.requests.iter().any(|r| matches!(r, crate::js::Request::GoToPage(1))), "the caller is told");
+    assert_eq!(seen(&mut s, id), "1 1", "no viewer: the page the first action went to, as with one");
+    assert_eq!(s.run_javascript(id, "this.pageNum", None).unwrap().result.as_deref(), Some("1"), "and for the next script");
+    // Read again where it was read (no page change), the page is the one asked for.
+    assert_eq!(s.show_page(id, 0, 0.0).actions, 0);
+    assert_eq!(s.run_javascript(id, "this.pageNum", None).unwrap().result.as_deref(), Some("0"));
 }
 
 /// A caller that draws no frames gets every action run before the call returns.
