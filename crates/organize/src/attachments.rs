@@ -45,9 +45,14 @@ pub fn add_attachment(
     // without the file's objects too.
     let mut with = doc.clone();
     let spec = file_specification(&mut with, &key, bytes, description, mime, date);
-    name_tree::insert(&mut with, b"EmbeddedFiles", PdfString::text(&key).bytes, Object::Ref(spec)).map_err(|e| match e {
+    name_tree::insert_new(&mut with, b"EmbeddedFiles", PdfString::text(&key).bytes, Object::Ref(spec)).map_err(|e| match e {
         NameTreeError::Cos(e) => OrganizeError::Cos(e),
         NameTreeError::Shape(what) => OrganizeError::Invalid(format!("the document's list of attachments has {what}, so nothing can be added to it")),
+        // Guard: `key` is free among the names read above, so this is a name the listing does
+        // not show. The attachment that has it stays; the new file is not put in its place.
+        NameTreeError::Taken => OrganizeError::Invalid(format!(
+            "the document already has an attachment named {key} that its list does not show, so the file can't be added under that name"
+        )),
     })?;
     *doc = with;
     Ok(key)

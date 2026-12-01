@@ -163,17 +163,39 @@ pub fn set_template_hidden(doc: &mut Document, name: &str, hidden: bool) -> Resu
 /// `to`, both edited where they stand ([`name_tree`]): every other name, every node and every
 /// key a node has stays, also in a part of a tree that can't be read. The pair goes into `to`
 /// first, which is refused when that tree has no one place for it; then nothing is changed.
+///
+/// Guard: a name `to` already has for another page is not taken over. A document may name a
+/// visible page and a hidden template alike; moving one would put its page under the other's
+/// name, and the other page would lose its name (a hidden one could never be shown or copied
+/// again). That is refused before either tree is changed.
 fn move_name(doc: &mut Document, name: &str, from: &[u8], to: &[u8]) -> Result<(), OrganizeError> {
     let is = |key: &[u8]| text(key) == name;
     let Some((key, value)) = all_entries(doc, from).0.into_iter().find(|(key, _)| is(key)) else {
         return Err(OrganizeError::Invalid(format!("the document has no template named {name}")));
     };
-    name_tree::insert(doc, to, key, value).map_err(|e| match e {
-        NameTreeError::Cos(e) => OrganizeError::Cos(e),
-        NameTreeError::Shape(what) => {
-            OrganizeError::Invalid(format!("the document's list of templates has {what}, so template {name} can't be shown or hidden"))
-        }
-    })?;
+    let doing = if to == b"Pages" { "shown" } else { "hidden" };
+    let taken = || {
+        let other = if to == b"Pages" { "a visible page" } else { "a hidden template" };
+        OrganizeError::Invalid(format!(
+            "the document also has {other} named {name}, which is a different page, so template {name} can't be {doing} without taking that name away; nothing was changed"
+        ))
+    };
+    // Names are compared as text, as everywhere here: the same name written another way
+    // (UTF-16) is the same name.
+    let there: Vec<Object> = all_entries(doc, to).0.into_iter().filter(|(key, _)| is(key)).map(|(_, value)| value).collect();
+    if there.iter().any(|other| *other != value) {
+        return Err(taken());
+    }
+    // The destination already names this very page: only the source's pair is left to go.
+    if there.is_empty() {
+        name_tree::insert_new(doc, to, key, value).map_err(|e| match e {
+            NameTreeError::Cos(e) => OrganizeError::Cos(e),
+            NameTreeError::Shape(what) => {
+                OrganizeError::Invalid(format!("the document's list of templates has {what}, so template {name} can't be shown or hidden"))
+            }
+            NameTreeError::Taken => taken(),
+        })?;
+    }
     name_tree::remove(doc, from, is)?;
     Ok(())
 }

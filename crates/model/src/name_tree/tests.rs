@@ -153,7 +153,7 @@ fn a_pair_goes_into_the_leaf_its_key_belongs_to() {
     let mut doc = deep();
     // Before every key, between two leaves, inside a leaf, after every key.
     for (key, value) in [("a", 10), ("e", 11), ("g", 12), ("z", 13)] {
-        insert(&mut doc, TREE, key.as_bytes().to_vec(), Object::Int(value)).unwrap();
+        insert_new(&mut doc, TREE, key.as_bytes().to_vec(), Object::Int(value)).unwrap();
     }
     assert_eq!(keys(&doc), "a b d e f g h m p z");
     assert_eq!(
@@ -163,8 +163,10 @@ fn a_pair_goes_into_the_leaf_its_key_belongs_to() {
     );
     assert_eq!(["a", "e", "g", "z", "d"].map(|k| lookup(&doc, k)), [Some(10), Some(11), Some(12), Some(13), Some(2)]);
     every_node_is_kept(&doc);
-    // A key the leaf has gets the value; there is still one of it.
-    insert(&mut doc, TREE, b"g".to_vec(), Object::Int(99)).unwrap();
+    // A key the leaf has is not put again; it gets a value where the caller asks for that.
+    assert!(matches!(insert_new(&mut doc, TREE, b"g".to_vec(), Object::Int(99)), Err(NameTreeError::Taken)));
+    assert_eq!(lookup(&doc, "g"), Some(12));
+    assert!(replace(&mut doc, TREE, is("g"), Object::Int(99)).unwrap());
     assert_eq!((keys(&doc).as_str(), lookup(&doc, "g")), ("a b d e f g h m p z", Some(99)));
     assert!(replace(&mut doc, TREE, is("m"), Object::Int(77)).unwrap());
     assert!(!replace(&mut doc, TREE, is("nothing"), Object::Int(0)).unwrap());
@@ -179,7 +181,7 @@ fn an_emptied_leaf_is_passed_over_and_can_be_filled_again() {
     assert_eq!(taken, [(b"b".to_vec(), Object::Int(1)), (b"d".to_vec(), Object::Int(2))]);
     assert_eq!((keys(&doc).as_str(), limits_of(&doc, 3)), ("f h m p", pair("f", "h")));
     // A key before every other goes into the first leaf that holds one, not the empty one.
-    insert(&mut doc, TREE, b"a".to_vec(), Object::Int(1)).unwrap();
+    insert_new(&mut doc, TREE, b"a".to_vec(), Object::Int(1)).unwrap();
     assert_eq!((keys(&doc).as_str(), limits_of(&doc, 6), limits_of(&doc, 5)), ("a f h m p", pair("a", "h"), None));
     assert_eq!(lookup(&doc, "a"), Some(1));
     every_node_is_kept(&doc);
@@ -188,7 +190,7 @@ fn an_emptied_leaf_is_passed_over_and_can_be_filled_again() {
     assert_eq!(keys(&doc), "");
     every_node_is_kept(&doc);
     // And the tree takes a pair again.
-    insert(&mut doc, TREE, b"k".to_vec(), Object::Int(5)).unwrap();
+    insert_new(&mut doc, TREE, b"k".to_vec(), Object::Int(5)).unwrap();
     assert_eq!((keys(&doc).as_str(), lookup(&doc, "k")), ("k", Some(5)));
     every_node_is_kept(&doc);
 }
@@ -209,7 +211,7 @@ fn nodes_with_nothing_of_their_own_leave_with_their_last_pair() {
     // The tree is gone, and the name dictionary with it: nothing was left in either.
     assert!(!dict(&doc, 1).contains(b"Names"));
     // A document with no tree gets one.
-    insert(&mut doc, TREE, b"n".to_vec(), Object::Int(3)).unwrap();
+    insert_new(&mut doc, TREE, b"n".to_vec(), Object::Int(3)).unwrap();
     assert_eq!((keys(&doc).as_str(), lookup(&doc, "n")), ("n", Some(3)));
 }
 
@@ -222,8 +224,8 @@ fn nodes_written_into_their_parents_stay_there() {
         "<< /Limits [(m) (p)] /Names 3 0 R /Note (leaf) >>",
         "[(m) 5 (p) 6]",
     ]);
-    insert(&mut doc, TREE, b"a".to_vec(), Object::Int(7)).unwrap();
-    insert(&mut doc, TREE, b"z".to_vec(), Object::Int(8)).unwrap();
+    insert_new(&mut doc, TREE, b"a".to_vec(), Object::Int(7)).unwrap();
+    insert_new(&mut doc, TREE, b"z".to_vec(), Object::Int(8)).unwrap();
     remove(&mut doc, TREE, is("d")).unwrap();
     assert!(replace(&mut doc, TREE, is("b"), Object::Int(9)).unwrap());
     assert_eq!(pairs(&doc), [("a".into(), 7), ("b".into(), 9), ("m".into(), 5), ("p".into(), 6), ("z".into(), 8)]);
@@ -250,7 +252,7 @@ fn what_cant_be_read_stays_and_a_tree_with_no_place_for_a_key_is_left_alone() {
     let mut doc = build(&odd);
     assert!(remove(&mut doc, TREE, is("d")).unwrap().is_some());
     assert!(remove(&mut doc, TREE, is("p")).unwrap().is_some());
-    insert(&mut doc, TREE, b"n".to_vec(), Object::Int(8)).unwrap();
+    insert_new(&mut doc, TREE, b"n".to_vec(), Object::Int(8)).unwrap();
     assert_eq!(
         dict(&doc, 3).get(b"Names"),
         Some(&Object::Array(vec![Object::String(PdfString::literal(b"b".to_vec())), Object::Int(1), Object::name("NoString"), Object::Int(2)])),
@@ -269,7 +271,7 @@ fn what_cant_be_read_stays_and_a_tree_with_no_place_for_a_key_is_left_alone() {
     for (objs, key) in refused {
         let mut doc = build(objs);
         let before: Vec<_> = (1..=objs.len() as u32).map(|n| doc.get(ObjRef::new(n, 0))).collect();
-        let error = insert(&mut doc, TREE, key.as_bytes().to_vec(), Object::Int(0)).unwrap_err();
+        let error = insert_new(&mut doc, TREE, key.as_bytes().to_vec(), Object::Int(0)).unwrap_err();
         assert!(matches!(error, NameTreeError::Shape(_)), "{error}");
         let after: Vec<_> = (1..=objs.len() as u32).map(|n| doc.get(ObjRef::new(n, 0))).collect();
         assert_eq!(before, after, "{objs:?}");
@@ -366,7 +368,7 @@ fn an_array_two_trees_refer_to_is_changed_for_one_of_them() {
             "<< /Limits [(a) (c)] /Names 4 0 R >>",
         ]);
         if edit == 0 {
-            insert(&mut doc, TREE, b"z".to_vec(), Object::Int(9)).unwrap();
+            insert_new(&mut doc, TREE, b"z".to_vec(), Object::Int(9)).unwrap();
             assert_eq!(keys(&doc), "a b c z");
         } else {
             assert!(replace(&mut doc, TREE, is("b"), Object::Int(9)).unwrap());
@@ -402,7 +404,7 @@ fn a_node_another_object_refers_to_is_copied_for_the_tree() {
     assert_eq!(note(&doc, copy.num), "shared", "the copy has the node's own keys");
     assert_eq!((keys(&doc).as_str(), limits_of(&doc, copy.num)), ("a b m", pair("m", "m")));
     // The copy is this tree's alone: no second copy for the next change.
-    insert(&mut doc, TREE, b"n".to_vec(), Object::Int(7)).unwrap();
+    insert_new(&mut doc, TREE, b"n".to_vec(), Object::Int(7)).unwrap();
     assert!(replace(&mut doc, TREE, is("m"), Object::Int(8)).unwrap());
     assert_eq!(dict(&doc, 2).get(b"Kids").and_then(Object::as_array), Some(&kids));
     assert_eq!(pairs(&doc), [("a".into(), 1), ("b".into(), 2), ("m".into(), 8), ("n".into(), 7)]);
@@ -417,7 +419,7 @@ fn a_node_another_object_refers_to_is_copied_for_the_tree() {
 #[test]
 fn one_root_under_two_names_is_two_trees_after_a_change() {
     let mut doc = build(&["<< /Type /Catalog /Names << /Templates 2 0 R /Pages 2 0 R >> >>", "<< /Names [(a) 1 (b) 2] /Note (both) >>"]);
-    insert(&mut doc, TREE, b"c".to_vec(), Object::Int(3)).unwrap();
+    insert_new(&mut doc, TREE, b"c".to_vec(), Object::Int(3)).unwrap();
     assert_eq!((keys(&doc).as_str(), pairs_in(&doc, b"Pages").len()), ("a b c", 2));
     assert_eq!(remove(&mut doc, b"Pages", is("a")).unwrap(), Some((b"a".to_vec(), Object::Int(1))));
     assert_eq!((keys(&doc).as_str(), pairs_in(&doc, b"Pages")), ("a b c", vec![("b".into(), 2)]));
@@ -446,7 +448,7 @@ fn what_lies_under_a_shared_node_is_shared_with_it() {
     assert_eq!(objects(&doc, 8)[2..], before[2..]);
     assert_eq!(pairs_in(&doc, b"Dests"), [("a".into(), 1), ("b".into(), 2), ("y".into(), 3), ("z".into(), 4)]);
     assert_eq!((pairs(&doc), note(&doc, 2)), (vec![("a".into(), 1), ("y".into(), 3), ("z".into(), 4)], "templates".into()));
-    insert(&mut doc, TREE, b"c".to_vec(), Object::Int(5)).unwrap();
+    insert_new(&mut doc, TREE, b"c".to_vec(), Object::Int(5)).unwrap();
     assert!(replace(&mut doc, TREE, is("z"), Object::Int(6)).unwrap());
     remove_all(&mut doc, TREE, |key, _| key == b"y").unwrap();
     assert_eq!(pairs(&doc), [("a".into(), 1), ("c".into(), 5), ("z".into(), 6)]);
@@ -485,11 +487,13 @@ fn a_kid_listed_twice_is_changed_under_both_parents() {
         assert_eq!(lookup(&doc, "a"), Some(7));
         // No one place for a new key: refused, with nothing changed.
         let before = objects(&doc, objs.len() as u32);
-        let error = insert(&mut doc, TREE, b"c".to_vec(), Object::Int(3)).unwrap_err();
+        let error = insert_new(&mut doc, TREE, b"c".to_vec(), Object::Int(3)).unwrap_err();
         assert!(matches!(error, NameTreeError::Shape("a part that is in it twice")), "{error}");
         assert_eq!(objects(&doc, objs.len() as u32), before);
-        // A key the tree has gets the value, under both.
-        insert(&mut doc, TREE, b"a".to_vec(), Object::Int(8)).unwrap();
+        // A key the tree has gets a value only when asked to, and then under both.
+        assert!(matches!(insert_new(&mut doc, TREE, b"a".to_vec(), Object::Int(8)), Err(NameTreeError::Taken)));
+        assert_eq!(objects(&doc, objs.len() as u32), before);
+        assert!(replace(&mut doc, TREE, is("a"), Object::Int(8)).unwrap());
         assert_eq!(lookup(&doc, "a"), Some(8));
         assert!(remove(&mut doc, TREE, is("a")).unwrap().is_some());
         assert!(!dict(&doc, 1).contains(b"Names"), "nothing is left of the tree: {objs:?}");
@@ -497,8 +501,9 @@ fn a_kid_listed_twice_is_changed_under_both_parents() {
 }
 
 /// A root with pairs of its own next to kids, a leaf whose keys are out of order with one of
-/// them twice, and a leaf that states no limits. A key the tree has anywhere gets the value
-/// where it is (it was put a second time, into the leaf its limits led to); every pair of a
+/// them twice, and a leaf that states no limits. A key the tree has anywhere is found where it
+/// is (it was put a second time, into the leaf its limits led to), and gets a value only
+/// through `replace`; every pair of a
 /// key twice in the tree can be taken; a changed leaf states its limits.
 #[test]
 fn a_key_is_found_where_it_is_and_odd_leaves_are_put_right() {
@@ -508,10 +513,18 @@ fn a_key_is_found_where_it_is_and_odd_leaves_are_put_right() {
         "<< /Limits [(a) (z)] /Names [(b) 1 (a) 2 (b) 3] >>",
         "<< /Names [(x) 4 (y) 5] >>",
     ]);
-    insert(&mut doc, TREE, b"k".to_vec(), Object::Int(9)).unwrap();
+    // Putting a pair of a key the tree has is refused, wherever the key is: the pair that is
+    // there kept its place and silently got the new value.
+    let before = objects(&doc, 4);
+    for key in ["k", "b", "y"] {
+        assert!(matches!(insert_new(&mut doc, TREE, key.as_bytes().to_vec(), Object::Int(9)), Err(NameTreeError::Taken)), "{key}");
+    }
+    assert_eq!(objects(&doc, 4), before, "nothing is written");
+    assert!(!doc.is_modified());
+    assert!(replace(&mut doc, TREE, is("k"), Object::Int(9)).unwrap());
     assert_eq!(dict(&doc, 2).get(b"Names"), Some(&Object::Array(vec![text("k"), Object::Int(9)])));
     assert_eq!(dict(&doc, 3).get(b"Names").and_then(Object::as_array).map(Vec::len), Some(6), "no second pair of the key");
-    insert(&mut doc, TREE, b"b".to_vec(), Object::Int(7)).unwrap();
+    assert!(replace(&mut doc, TREE, is("b"), Object::Int(7)).unwrap());
     assert_eq!(dict(&doc, 3).get(b"Names").and_then(Object::as_array).map(|a| [a[1].clone(), a[5].clone()]), Some([Object::Int(7), Object::Int(3)]));
     assert_eq!(remove_all(&mut doc, TREE, |key, _| key == b"b").unwrap().len(), 2);
     assert_eq!(limits_of(&doc, 3), pair("a", "a"));

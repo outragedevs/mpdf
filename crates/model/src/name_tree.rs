@@ -39,6 +39,9 @@ pub enum NameTreeError {
     /// The tree has no one place for the key: what is wrong with it, to end a sentence that
     /// starts "the list has".
     Shape(&'static str),
+    /// The tree already has a pair of the key. Nothing was changed: the caller says what the
+    /// name stands for, and gives a pair a new value only with [`replace`].
+    Taken,
 }
 
 impl std::fmt::Display for NameTreeError {
@@ -46,6 +49,7 @@ impl std::fmt::Display for NameTreeError {
         match self {
             Self::Cos(e) => e.fmt(f),
             Self::Shape(what) => f.write_str(what),
+            Self::Taken => f.write_str("the name is already in the list"),
         }
     }
 }
@@ -113,16 +117,24 @@ pub fn replace(doc: &mut Document, tree: &[u8], is: impl Fn(&[u8]) -> bool, valu
     Ok(value.is_none())
 }
 
-/// Put the pair `key`, `value` into the tree. A pair of that key, wherever the tree has it,
-/// gets the value instead. Otherwise the pair goes into the leaf `key` belongs to by the
-/// `/Limits` of the nodes above it, at its place among that leaf's keys, and `/Limits` is
-/// widened up the chain where the key lies outside it. A document with no such tree gets one.
+/// Put the pair `key`, `value` into the tree, which must not have a pair of that key. The pair
+/// goes into the leaf `key` belongs to by the `/Limits` of the nodes above it, at its place
+/// among that leaf's keys, and `/Limits` is widened up the chain where the key lies outside it.
+/// A document with no such tree gets one.
 ///
-/// Refused, with nothing changed, when the tree has no one place for the key: a node that is no
-/// dictionary, a `/Names` or `/Kids` that is no array, kids that are no nodes, a branch that is
-/// too deep or comes back to itself, a leaf whose keys can't be read, or a place the tree
-/// lists twice.
-pub fn insert(doc: &mut Document, tree: &[u8], key: Vec<u8>, value: Object) -> Result<(), NameTreeError> {
+/// Refused with [`NameTreeError::Taken`], and nothing changed, when the tree has a pair of the
+/// key, wherever it has it.
+///
+/// Guard: putting a pair never gives another pair's name a new value. A caller that puts a
+/// name another entry has (a template shown while a visible page has its name) would
+/// otherwise take that entry out of the document without a word. Giving a pair a new value is
+/// [`replace`], which the caller has to ask for.
+///
+/// Refused as well, with nothing changed, when the tree has no one place for the key: a node
+/// that is no dictionary, a `/Names` or `/Kids` that is no array, kids that are no nodes, a
+/// branch that is too deep or comes back to itself, a leaf whose keys can't be read, or a place
+/// the tree lists twice.
+pub fn insert_new(doc: &mut Document, tree: &[u8], key: Vec<u8>, value: Object) -> Result<(), NameTreeError> {
     let slot = tree_slot(doc, tree).filter(|slot| !matches!(doc.resolve(slot).as_ref(), Object::Null));
     let Some(slot) = slot else {
         let mut leaf = Dict::new();
@@ -132,13 +144,16 @@ pub fn insert(doc: &mut Document, tree: &[u8], key: Vec<u8>, value: Object) -> R
     };
     // The key may be in another node than its limits lead to (a root with pairs and kids, keys
     // out of order, limits that are wrong): a second pair of it would make two of one name.
-    let mut value = Some(value);
-    let mut putting = |k: &[u8], _: &Object| match value.take_if(|_| k == key.as_slice()) {
-        Some(value) => Visit::Put(value),
-        None => Visit::Keep,
+    // This walk changes no pair, so it writes nothing.
+    let mut taken = false;
+    let mut looking = |k: &[u8], _: &Object| {
+        taken |= k == key.as_slice();
+        Visit::Keep
     };
-    walk(doc, tree, &slot, MAX_DEPTH, &mut putting)?;
-    let Some(value) = value else { return Ok(()) };
+    walk(doc, tree, &slot, MAX_DEPTH, &mut looking)?;
+    if taken {
+        return Err(NameTreeError::Taken);
+    }
     let added = key.clone();
     // Down to the leaf, by the limits of the kids.
     let mut path: Vec<Level> = Vec::new();

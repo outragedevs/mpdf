@@ -415,6 +415,41 @@ fn a_template_moves_between_trees_that_stay_as_they_are() {
     assert_eq!(all_entries(&doc, b"Pages").0.len(), 2);
 }
 
+/// A visible page and a hidden template of one name, for different pages. Showing the template
+/// (or hiding the page) put its pair over the other's: the call succeeded, and the other page
+/// had no name any more. It is refused with the document as it was. The same name for the same
+/// page in both trees is no clash: the pair that moves is the one that goes.
+#[test]
+fn a_template_never_takes_the_name_of_another_page() {
+    let bodies = |pages_tree: &str| {
+        let mut bodies = vec![format!("<< /Type /Catalog /Pages 2 0 R /Names << /Templates 6 0 R /Pages << /Names [{pages_tree}] >> >> >>")];
+        bodies.push("<< /Type /Pages /Kids [3 0 R 10 0 R] /Count 2 /MediaBox [0 0 200 300] >>".into());
+        bodies.extend(form_bodies().iter().skip(2).map(|b| b.to_string()));
+        bodies.push("<< /Type /Page /Parent 2 0 R >>".into());
+        bodies
+    };
+    let state = |doc: &Document| {
+        let objects: Vec<Object> = (1..=10).map(|n| doc.get(ObjRef::new(n, 0)).as_ref().clone()).collect();
+        (all_entries(doc, b"Templates").0, all_entries(doc, b"Pages").0, page_count(doc).unwrap(), objects)
+    };
+    // `More` is page 3 (visible) and page 5 (hidden); the second spelling is the name in UTF-16.
+    for visible in ["(More) 3 0 R", "<FEFF004D006F00720065> 3 0 R"] {
+        let mut doc = build(&bodies(visible).iter().map(String::as_str).collect::<Vec<_>>());
+        let before = state(&doc);
+        for hidden in [false, true] {
+            let refused = set_template_hidden(&mut doc, "More", hidden).unwrap_err();
+            assert!(matches!(&refused, OrganizeError::Invalid(why) if why.contains("named More") && why.contains("different page")), "{refused:?}");
+            assert_eq!(state(&doc), before, "{visible}, hidden {hidden}: nothing changed");
+            assert!(!doc.is_modified(), "{visible}, hidden {hidden}");
+        }
+    }
+    // Both trees name page 5, which is not among the pages: showing it leaves one name.
+    let mut doc = build(&bodies("(More) 5 0 R").iter().map(String::as_str).collect::<Vec<_>>());
+    set_template_hidden(&mut doc, "More", false).unwrap();
+    assert_eq!(templates(&doc), [Template { name: "More".into(), hidden: false }]);
+    assert_eq!(pages(&doc).unwrap().iter().map(|p| p.obj.num).collect::<Vec<_>>(), [3, 10, 5]);
+}
+
 /// The names in the `/Names` of leaf `n`.
 fn leaf_names(doc: &Document, n: u32) -> Vec<String> {
     let leaf = doc.get(ObjRef::new(n, 0));

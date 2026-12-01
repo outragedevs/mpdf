@@ -797,11 +797,16 @@ pub fn set_document_script(doc: &mut Document, name: &str, js: Option<&str>) -> 
         action.set(b"S".to_vec(), Object::name("JavaScript"));
         action.set(b"JS".to_vec(), PdfString::text(js));
         let action = with.add(Object::Dict(action));
-        name_tree::insert(&mut with, b"JavaScript", PdfString::text(name).bytes, Object::Ref(action)).map_err(|e| match e {
+        // Replacing is what the caller asked for, and is done above: every script of the name
+        // left the tree. One that is still there is one the listing does not show.
+        name_tree::insert_new(&mut with, b"JavaScript", PdfString::text(name).bytes, Object::Ref(action)).map_err(|e| match e {
             NameTreeError::Cos(e) => FormError::Cos(e),
             NameTreeError::Shape(what) => {
                 FormError::Invalid(format!("the document's list of scripts has {what}, so script {name} can't be added to it"))
             }
+            NameTreeError::Taken => FormError::Invalid(format!(
+                "the document's list of scripts still has a script named {name} that could not be removed, so it can't be replaced"
+            )),
         })?;
     }
     *doc = with;
