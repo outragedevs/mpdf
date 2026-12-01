@@ -232,10 +232,9 @@ impl DocView {
     /// named here that no Escape ended would keep full screen from being left by Esc at all.
     ///
     /// - Comments on the pointer or being drawn, and the selected comment (`comments::keys`).
-    /// - A text being typed on a page that is on screen: Fill & Sign's text, added text
-    ///   (`content_ui::editor`), a line of the page's own text. One on a page scrolled away keeps
-    ///   its draft and is not asked. Not yet a note or text box being written (`composer`): its
-    ///   row in the test did not close on Escape, so it is left out until that is understood.
+    /// - A text being typed on a page that is on screen: a note, text box or comment
+    ///   (`comments::composer`), Fill & Sign's text, added text (`content_ui::editor`), a line of
+    ///   the page's own text. One on a page scrolled away keeps its draft and is not asked.
     /// - The selected link (`link_ui::keys`; another tool than Link drops it by itself), the
     ///   objects Edit text has selected (`ObjectView::prepare`, which drops them for another
     ///   tool), a picture's crop mode (`picture_keys`), and a picture picked to copy
@@ -244,6 +243,7 @@ impl DocView {
         let shown = |page: usize| self.page_xform(page).is_some();
         self.comments.gesture.is_some()
             || self.comments.selected.is_some()
+            || self.comments.composer.as_ref().is_some_and(|c| shown(c.page))
             || self.fill_text.as_ref().is_some_and(|t| shown(t.page))
             || self.content.draft.as_ref().is_some_and(|d| shown(d.page))
             || self.line_editor.as_ref().is_some_and(|e| shown(e.page))
@@ -252,6 +252,44 @@ impl DocView {
             || self.image_selection.as_ref().is_some_and(|s| s.crop.is_some() && self.page_screen_rect(s.page).is_some())
             || self.picked_image.is_some()
             || self.pending_pick.is_some()
+    }
+
+    /// Everything on this view that an Escape ends, each as a number that changes when it ends:
+    /// what [`Self::escape_closes_something`] and [`Self::escape_ends_page_work`] name and what
+    /// the app asks by the tool, without their conditions, and an edit or action queued (the
+    /// camera leaves through one). Two of these are equal when an Esc between them ended nothing
+    /// here (`PdfCraftApp::leave_full_screen_on_unanswered_escape`).
+    pub(crate) fn escape_work(&self) -> Vec<usize> {
+        let (marquee, fields) = self.prepare.escape_work();
+        [
+            self.camera.is_some(),
+            self.camera_done.is_some(),
+            self.forms.focus.is_some(),
+            self.selection.is_some(),
+            self.all_text,
+            self.find.is_some(),
+            self.comments.gesture.is_some(),
+            self.comments.selected.is_some(),
+            self.comments.composer.is_some(),
+            self.fill_text.is_some(),
+            self.content.draft.is_some(),
+            self.content.selected.is_some(),
+            self.line_editor.is_some(),
+            self.links.selected.is_some(),
+            self.objects.selection().is_some(),
+            self.image_selection.as_ref().is_some_and(|s| s.crop.is_some()),
+            self.picked_image.is_some(),
+            self.pending_pick.is_some(),
+            marquee,
+            fields,
+            self.press_cancelled,
+            self.pending_edit.is_some(),
+            self.pending_action.is_some(),
+        ]
+        .into_iter()
+        .map(usize::from)
+        .chain([self.measure.points.len(), self.selected.len()])
+        .collect()
     }
 
     /// Next page (`true`) or previous page. In two-page view this moves a whole spread: the other

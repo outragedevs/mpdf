@@ -54,14 +54,17 @@ impl PdfCraftApp {
         // Escape handling would end has to be asked here first (`pages_take_escape`), or the one
         // Esc leaves full screen and leaves that work standing: comments copied onto the pointer
         // stayed there while full screen left.
-        if self.full_screen
-            && self.full_screen_escape_exits
-            && self.combine_tab.preview.is_none()
-            && !self.pages_take_escape(ctx)
+        if self.full_screen && self.full_screen_escape_exits && self.combine_tab.preview.is_none() {
+            if self.pages_take_escape(ctx) {
+                // Left to the pages, and looked at again once they have run
+                // (`leave_full_screen_on_unanswered_escape`).
+                if self.page_keys.pressed(ctx, Key::Escape) {
+                    self.escape_left_to_pages = Some(self.escape_work(ctx, self.keyboard_before(ctx)));
+                }
             // Taken: the Esc that leaves full screen closes nothing on the page as well.
-            && self.page_keys.take(ctx, Key::Escape)
-        {
-            self.set_full_screen(ctx, false);
+            } else if self.page_keys.take(ctx, Key::Escape) {
+                self.set_full_screen(ctx, false);
+            }
         }
         if let Some(i) = self.active {
             if page_chords && chords {
@@ -91,6 +94,17 @@ impl PdfCraftApp {
     }
 }
 
+/// What an Escape could end, as [`PdfCraftApp::escape_work`] finds it. Two of them are equal when
+/// an Esc between them ended nothing.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct EscapeWork {
+    keyboard: Option<egui::Id>,
+    popup: bool,
+    tool: QuickTool,
+    view: Option<usize>,
+    pages: Vec<usize>,
+}
+
 impl PdfCraftApp {
     /// Whether an Escape pressed now has something on the pages to close, cancel or deselect:
     /// the one check the Esc that leaves full screen makes, so that Esc ends one thing at a time
@@ -101,6 +115,8 @@ impl PdfCraftApp {
     /// `escape_tests::CASES`:
     ///
     /// - an open menu or popup, which closes;
+    /// - a text field or another widget that has the keyboard, which gives it up
+    ///   ([`Self::keyboard_before`]);
     /// - the view's own ([`DocView::escape_closes_something`]) and the page tools' that need no
     ///   tool to be asked ([`DocView::escape_ends_page_work`]);
     /// - a press held on the pages, which Escape cancels with whatever it was dragging, drawing,
@@ -112,8 +128,14 @@ impl PdfCraftApp {
     ///
     /// The page grid (Organize) has its own keys and none of the above: there Escape drops the
     /// selected pages.
+    ///
+    /// A tool that places something at a click (a stamp, a field, a signature's area) is not
+    /// dropped by Escape, in full screen or out of it, and is not named: only its press is.
+    ///
+    /// What is named here and then ends nothing does not keep full screen:
+    /// [`Self::leave_full_screen_on_unanswered_escape`].
     pub(crate) fn pages_take_escape(&self, ctx: &egui::Context) -> bool {
-        if egui::Popup::is_any_open(ctx) {
+        if egui::Popup::is_any_open(ctx) || self.keyboard_before(ctx).is_some() {
             return true;
         }
         let Some(view) = self.active.and_then(|i| self.views.get(i)) else { return false };
@@ -143,6 +165,51 @@ impl PdfCraftApp {
             || content
             || measuring
             || matches!(self.quick_tool, QuickTool::Comment(_) | QuickTool::Fill(_))
+    }
+
+    /// The widget that had the keyboard when this pass began, before its keys were read: a text
+    /// field, mostly. An Escape pressed now went to it, as it does outside full screen: egui
+    /// has taken the keyboard from it already, and the field's own handling of the key (a
+    /// draft dropped, a list closed) runs when it is drawn.
+    ///
+    /// The widget is the one focused at the end of the last pass, where it was still there at
+    /// the start of this one: a field that went with its dialog is not asked.
+    fn keyboard_before(&self, ctx: &egui::Context) -> Option<egui::Id> {
+        self.keyboard_at_pass_end.filter(|id| ctx.memory(|m| m.had_focus_last_frame(*id)))
+    }
+
+    /// Everything an Escape could end, as it stands: taken when an Esc in full screen is left to
+    /// the pages, and again once they have run. `keyboard` is the widget that has, or had, the
+    /// keyboard.
+    fn escape_work(&self, ctx: &egui::Context, keyboard: Option<egui::Id>) -> EscapeWork {
+        let view = self.active.and_then(|i| self.views.get(i));
+        EscapeWork {
+            keyboard,
+            popup: egui::Popup::is_any_open(ctx),
+            tool: self.quick_tool,
+            view: self.active,
+            pages: view.map(DocView::escape_work).unwrap_or_default(),
+        }
+    }
+
+    /// Guard: an Esc in full screen that was left to the pages and ended nothing there leaves
+    /// full screen after all, in the same pass. [`Self::pages_take_escape`] says what the pages
+    /// would end before they run, and can be wrong about it: a comment's card scrolled out of
+    /// the window is not drawn to see the key, a comparison shows in place of the pages, a
+    /// document refuses the change. Without this such an Esc did nothing, and neither did the
+    /// next: full screen could not be left by the key that leaves it.
+    ///
+    /// Called once the pages have run, by `finish_render_frame`, which also notes who has the
+    /// keyboard for the next pass.
+    pub(crate) fn leave_full_screen_on_unanswered_escape(&mut self, ctx: &egui::Context) {
+        let now = ctx.memory(|m| m.focused());
+        if let Some(before) = self.escape_left_to_pages.take()
+            && self.full_screen
+            && before == self.escape_work(ctx, now)
+        {
+            self.set_full_screen(ctx, false);
+        }
+        self.keyboard_at_pass_end = now;
     }
 
     /// ⌘A selects all of the document or the page grid, unless a text field or overlay owns the

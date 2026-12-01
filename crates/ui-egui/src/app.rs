@@ -22,6 +22,7 @@ pub(crate) use clipboard::{ObjectClipMark, copy_refused, print_refused};
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use files::same_file;
 use frame::migrate_panel_state;
+pub(crate) use keys::EscapeWork;
 pub(crate) use prefs::{MAX_AUTHOR_CHARS, date_text_for_pdf};
 
 impl Default for PdfCraftApp {
@@ -98,6 +99,8 @@ impl PdfCraftApp {
             quick_tool: QuickTool::Select,
             space_hand: None,
             full_screen_tool: None,
+            escape_left_to_pages: None,
+            keyboard_at_pass_end: None,
             comment_prefs: Default::default(),
             hotbar: Default::default(),
             theme: ThemeKind::Light,

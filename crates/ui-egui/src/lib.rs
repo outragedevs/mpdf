@@ -398,6 +398,11 @@ pub struct PdfCraftApp {
     space_hand: Option<QuickTool>,
     /// The tool before full screen, given back on leaving it (see [`Self::apply_full_screen`]).
     full_screen_tool: Option<QuickTool>,
+    /// An Esc in full screen that was left to the pages this pass, with what they held then
+    /// (see [`Self::leave_full_screen_on_unanswered_escape`]).
+    escape_left_to_pages: Option<app::EscapeWork>,
+    /// The widget that had the keyboard at the end of the last pass.
+    keyboard_at_pass_end: Option<egui::Id>,
     /// Comment author, per-tool colours and widths, pin.
     pub comment_prefs: comments::CommentPrefs,
     pub(crate) hotbar: hotbar::Hotbar,

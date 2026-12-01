@@ -823,6 +823,11 @@ impl PrepareView {
     pub(crate) fn escape_ends_something(&self) -> bool {
         self.marquee_before.is_some() || self.selected.is_some()
     }
+
+    /// The two of them apart, for `DocView::escape_work`.
+    pub(crate) fn escape_work(&self) -> (bool, bool) {
+        (self.marquee_before.is_some(), self.selected.is_some())
+    }
 }
 
 /// Delete removes the selected fields and Escape deselects them, while no text field has focus and
