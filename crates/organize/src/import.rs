@@ -8,7 +8,8 @@
 //! document:
 //! - an annotation's `/P` points at its new page;
 //! - link and GoTo destinations that target a copied page point at the copy. Links to pages that
-//!   were not copied are dropped, so they don't dangle;
+//!   were not copied are dropped, so they don't dangle. A copy of a document's own pages
+//!   (`copy_pages_within`) drops none: the pages they go to are in the document;
 //! - form-field widgets keep their field hierarchy, and the top-level fields are registered in the
 //!   destination `/AcroForm`. When only some of a document's pages are copied, a field brings only
 //!   the kids that lead to a widget on those pages: the rest of the form stays behind with its
@@ -75,8 +76,42 @@ pub fn import_pages_with(
     at: usize,
     conflicts: FieldConflicts,
 ) -> Result<ImportOutcome, OrganizeError> {
+    import_pages_from(dst, src, src_pages, at, conflicts, false)
+}
+
+/// [`import_pages_with`] for copies of a document's own pages (Duplicate, a page spawned from a
+/// template): `src` is `dst` as it was, or that with pages added to its page tree, so every
+/// object of `src` is in `dst` under the same number. Nothing is left behind then, and what a
+/// copied page refers to in the document keeps referring to it:
+/// - a link's `/Dest` and the pages its actions go to (`/A`, with its `/Next` chain, and an
+///   annotation's or field's `/AA`) stay as they are, and one to a page copied with it goes to
+///   that page's copy;
+/// - a named destination stays a name, and goes where the document's name tree says;
+/// - an action that lists fields goes on listing the ones on other pages.
+///
+/// The structure tree and article threads are still not carried to the copy (its
+/// `/StructParents` and `/B` are left out): a copy that kept them would claim the original's
+/// structure elements and beads.
+pub(crate) fn copy_pages_within(
+    dst: &mut Document,
+    src: &Document,
+    src_pages: &[usize],
+    at: usize,
+    conflicts: FieldConflicts,
+) -> Result<ImportOutcome, OrganizeError> {
+    import_pages_from(dst, src, src_pages, at, conflicts, true)
+}
+
+fn import_pages_from(
+    dst: &mut Document,
+    src: &Document,
+    src_pages: &[usize],
+    at: usize,
+    conflicts: FieldConflicts,
+    within: bool,
+) -> Result<ImportOutcome, OrganizeError> {
     let before: HashSet<u32> = dst.object_numbers().into_iter().collect();
-    let imported = match import_pages_mapped(dst, src, src_pages, at, conflicts) {
+    let imported = match import_pages_mapped(dst, src, src_pages, at, conflicts, within) {
         Ok(imported) => imported,
         Err(e) => {
             // A refusal while copying (a source too deep to follow) has only added objects:
@@ -114,7 +149,7 @@ pub fn insert_file_pages(
     conflicts: FieldConflicts,
 ) -> Result<ImportOutcome, OrganizeError> {
     let before: HashSet<u32> = dst.object_numbers().into_iter().collect();
-    let imported = import_pages_mapped(dst, src, src_pages, at, conflicts)?;
+    let imported = import_pages_mapped(dst, src, src_pages, at, conflicts, false)?;
     let created = added_objects(dst, &before);
     crate::dedupe::dedupe_resources(dst, &created, true);
     let outline = source_outline(src, imported.page_map);
@@ -202,6 +237,7 @@ fn import_pages_mapped(
     src_pages: &[usize],
     at: usize,
     conflicts: FieldConflicts,
+    within: bool,
 ) -> Result<Imported, OrganizeError> {
     let source = walk(src)?;
     if let Some(bad) = src_pages.iter().find(|i| **i >= source.len()) {
@@ -210,6 +246,9 @@ fn import_pages_mapped(
     let mut existing = walk(dst)?;
     let root = pages_root(dst)?;
     let mut copier = Copier::new(src, HashMap::new(), HashMap::new());
+    if within {
+        copier.within = Some(Rc::new(source.iter().map(|(page, _)| *page).collect()));
+    }
     // Allocate every destination page first, so destinations between copied pages resolve.
     let targets: Vec<(ObjRef, ObjRef, Dict)> = src_pages
         .iter()
@@ -238,6 +277,7 @@ fn import_pages_mapped(
         let mut own = repeat.then(|| {
             let mut c = Copier::new(src, HashMap::new(), copier.pages.clone());
             c.kept = copier.kept.clone();
+            c.within = copier.within.clone();
             c
         });
         let src_dict = src.get(page).as_dict().cloned().unwrap_or_default();

@@ -495,3 +495,115 @@ fn a_calculated_field_that_is_split_keeps_its_place_in_the_order() {
         }
     }
 }
+
+/// Two pages and a third, `T`, that links into the document every way a page can: a hidden
+/// template (`hidden`), or the document's third page. Page 1 holds the field `Other`.
+fn linked(hidden: bool) -> Document {
+    let (catalog, kids, kind) = if hidden {
+        ("/Templates << /Names [(T) 5 0 R] >>", "[3 0 R 4 0 R] /Count 2", "/Type /Template /MediaBox [0 0 200 300]")
+    } else {
+        ("", "[3 0 R 4 0 R 5 0 R] /Count 3", "/Type /Page /Parent 2 0 R")
+    };
+    build(&[
+        &format!(
+            "<< /Type /Catalog /Pages 2 0 R /Names << {catalog} /Dests << /Names [(two) [4 0 R /Fit]] >> >> /AcroForm << /Fields [11 0 R 12 0 R] >> >>"
+        ),
+        &format!("<< /Type /Pages /Kids {kids} /MediaBox [0 0 200 300] >>"),
+        "<< /Type /Page /Parent 2 0 R /Annots [11 0 R] >>",
+        "<< /Type /Page /Parent 2 0 R >>",
+        &format!("<< {kind} /Annots [6 0 R 7 0 R 8 0 R 9 0 R 10 0 R 12 0 R] /AA << /O << /S /GoTo /D [3 0 R /Fit] >> >> >>"),
+        "<< /Type /Annot /Subtype /Link /Rect [10 10 50 30] /Dest [4 0 R /Fit] >>",
+        "<< /Type /Annot /Subtype /Link /Rect [10 40 50 60] /A << /S /GoTo /D [3 0 R /Fit] /Next << /S /GoTo /D [4 0 R /XYZ 0 0 0] /Next << /S /URI /URI (https://example.com) >> >> >> >>",
+        "<< /Type /Annot /Subtype /Link /Rect [10 70 50 90] /Dest (two) >>",
+        "<< /Type /Annot /Subtype /Link /Rect [10 100 50 120] /Dest [5 0 R /Fit] >>",
+        "<< /Type /Annot /Subtype /Link /Rect [10 130 50 150] /A << /S /GoTo /D (two) >> >>",
+        "<< /FT /Tx /T (Other) /Subtype /Widget /Rect [20 100 180 120] /P 3 0 R >>",
+        "<< /FT /Btn /Ff 65536 /T (Go) /Subtype /Widget /Rect [20 200 180 220] /P 5 0 R /A << /S /Hide /T [11 0 R] /Next << /S /ResetForm /Fields [11 0 R] >> >> /AA << /U << /S /GoTo /D [4 0 R /Fit] >> >> >>",
+    ])
+}
+
+/// What `path` leads to from `from`, each step a dictionary key or (a number) an array index.
+fn at(doc: &Document, from: &Object, path: &[&str]) -> Object {
+    let mut value = doc.resolve(from).as_ref().clone();
+    for step in path {
+        let next = match step.parse::<usize>() {
+            Ok(index) => value.as_array().and_then(|a| a.get(index)).cloned(),
+            Err(_) => value.as_dict().and_then(|d| d.get(step.as_bytes())).cloned(),
+        };
+        let next = next.unwrap_or_else(|| panic!("no {step} of {path:?} in {value:?}"));
+        // A page is told by its reference: it is not looked into.
+        value = if step.parse::<usize>().is_ok() { next } else { doc.resolve(&next).as_ref().clone() };
+    }
+    value
+}
+
+/// The copy of [`linked`]'s page `T` at page `copy` (0-based) goes where `T` goes.
+fn assert_copy_links_as_the_original(doc: &Document, copy: usize) {
+    let all = pages(doc).unwrap();
+    let (one, two, copied) = (Object::Ref(all[0].obj), Object::Ref(all[1].obj), all[copy].obj);
+    assert_eq!(
+        (one.clone(), two.clone()),
+        (Object::Ref(ObjRef::new(3, 0)), Object::Ref(ObjRef::new(4, 0))),
+        "the pages linked to are the document's own"
+    );
+    let page = Object::Ref(copied);
+    let annots = at(doc, &page, &["Annots"]).as_array().cloned().expect("annotations");
+    assert_eq!(annots.len(), 6);
+    let name = Object::String(pdfcraft_cos::PdfString::literal(b"two".to_vec()));
+    // A destination written out: the page it names, and the rest of it.
+    assert_eq!(at(doc, &annots[0], &["Dest"]), Object::Array(vec![two.clone(), Object::name("Fit")]));
+    // A GoTo action keeps its page and the actions after it, each with its own.
+    assert_eq!(at(doc, &annots[1], &["A", "S"]), Object::name("GoTo"));
+    assert_eq!(at(doc, &annots[1], &["A", "D", "0"]), one);
+    assert_eq!(at(doc, &annots[1], &["A", "Next", "D", "0"]), two);
+    assert_eq!(at(doc, &annots[1], &["A", "Next", "D", "1"]), Object::name("XYZ"));
+    assert_eq!(at(doc, &annots[1], &["A", "Next", "Next", "S"]), Object::name("URI"));
+    // A named destination stays a name: the document's name tree says where it goes.
+    assert_eq!(at(doc, &annots[2], &["Dest"]), name);
+    assert_eq!(at(doc, &annots[4], &["A", "D"]), name);
+    // A link from the page to itself goes to the copy, not back to the original.
+    assert_eq!(at(doc, &annots[3], &["Dest", "0"]), page);
+    // A field's actions: the field on another page they name is that field, not a copy of it.
+    let other = Object::Ref(ObjRef::new(11, 0));
+    let button = annots.iter().find(|a| at(doc, a, &["Subtype"]) == Object::name("Widget")).expect("the button's widget");
+    assert_eq!(at(doc, button, &["A", "T"]), Object::Array(vec![other.clone()]));
+    assert_eq!(at(doc, button, &["A", "Next", "Fields"]), Object::Array(vec![other]));
+    assert_eq!(at(doc, button, &["AA", "U", "D", "0"]), two);
+    // The page's own action.
+    assert_eq!(at(doc, &page, &["AA", "O", "D", "0"]), one);
+    // No page came along a second time for being pointed at.
+    let page_objects = doc
+        .object_numbers()
+        .into_iter()
+        .filter(|n| doc.get(ObjRef::new(*n, doc.generation(*n))).as_dict().is_some_and(|d| d.name(b"Type") == Some(b"Page")))
+        .count();
+    assert_eq!(page_objects, all.len());
+    assert_eq!(one, Object::Ref(all[0].obj));
+}
+
+/// A page spawned from a template links where the template does. The copy used to be made as
+/// a page of another document is, for which the document's other pages are left behind: every
+/// destination to one of them was dropped, and the link did nothing.
+#[test]
+fn a_spawned_page_keeps_its_links_into_the_document() {
+    for rename in [false, true] {
+        let mut doc = linked(true);
+        assert_eq!(spawn_template(&mut doc, "T", 2, rename), Ok(2));
+        assert_copy_links_as_the_original(&doc, 2);
+        // And saved, the document reads the same.
+        let saved = Document::open(Arc::new(write_full(&doc, &SaveOptions::default()).unwrap())).unwrap();
+        assert_eq!(pages(&saved).unwrap().len(), 3);
+    }
+}
+
+/// So does a duplicated page, which is copied the same way.
+#[test]
+fn a_duplicated_page_keeps_its_links_into_the_document() {
+    let mut doc = linked(false);
+    crate::duplicate_pages(&mut doc, &[2], None).unwrap();
+    assert_copy_links_as_the_original(&doc, 3);
+    // The original still goes where it went.
+    let original = Object::Ref(pages(&doc).unwrap()[2].obj);
+    assert_eq!(at(&doc, &original, &["Annots", "0"]), Object::Ref(ObjRef::new(6, 0)));
+    assert_eq!(at(&doc, &Object::Ref(ObjRef::new(9, 0)), &["Dest", "0"]), original);
+}

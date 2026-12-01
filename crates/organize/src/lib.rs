@@ -561,7 +561,8 @@ pub fn reverse_pages(doc: &mut Document, indices: &[usize]) -> Result<(), Organi
 
 /// Duplicate pages: copies of `indices` (in order) are inserted at `at` in the page order
 /// (clamped to the document's end), or after the last of them when `at` is `None`, sharing
-/// fonts and images with the originals.
+/// fonts and images with the originals. A copy's links and actions go where the original's go;
+/// one from a page to itself, or to a page copied with it, goes to the copy.
 pub fn duplicate_pages(doc: &mut Document, indices: &[usize], at: Option<usize>) -> Result<(), OrganizeError> {
     let n = page_count(doc)?;
     check(indices, n)?;
@@ -570,7 +571,7 @@ pub fn duplicate_pages(doc: &mut Document, indices: &[usize], at: Option<usize>)
     order.sort_unstable();
     order.dedup();
     let src = doc.clone();
-    import_pages(doc, &src, &order, at.unwrap_or(last + 1)).map(|_| ())
+    import::copy_pages_within(doc, &src, &order, at.unwrap_or(last + 1), FieldConflicts::Merge).map(|_| ())
 }
 
 /// Replace Pages: the content of `targets` (in order) is replaced by that of `src_pages` of

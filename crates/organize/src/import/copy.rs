@@ -62,17 +62,24 @@ pub(crate) struct Copier<'a> {
     /// only kids a copied field keeps (see `fields_on`). `None` keeps every kid. Shared, so the
     /// copiers made for a repeated page or an action don't each copy it.
     pub(super) kept: Option<Rc<HashSet<ObjRef>>>,
+    /// Set when the source is the destination's own document ([`super::copy_pages_within`]): its
+    /// pages. Nothing is left behind then: a page that is not copied is still there, under the
+    /// number it has, and so is a field on it. `None` for a copy from another document.
+    pub(super) within: Option<Rc<HashSet<ObjRef>>>,
 }
 
 impl<'a> Copier<'a> {
     pub(crate) fn new(src: &'a Document, map: HashMap<ObjRef, ObjRef>, pages: HashMap<ObjRef, ObjRef>) -> Self {
-        Copier { src, depth: 0, map, pages, annots: Vec::new(), fields: Vec::new(), ocgs: Vec::new(), kept: None }
+        Copier { src, depth: 0, map, pages, annots: Vec::new(), fields: Vec::new(), ocgs: Vec::new(), kept: None, within: None }
     }
 
     /// Copy an indirect object (once), returning its destination reference.
     pub(super) fn copy_ref(&mut self, dst: &mut Document, r: ObjRef) -> Result<ObjRef, OrganizeError> {
         if let Some(d) = self.map.get(&r) {
             return Ok(*d);
+        }
+        if let Some(page) = self.page_within(r) {
+            return Ok(page);
         }
         // Reserve the number first so cycles (field ↔ widget) terminate.
         let new = dst.add(Object::Null);
@@ -84,6 +91,25 @@ impl<'a> Copier<'a> {
         let copied = self.copy_value(dst, &obj, Some(new))?;
         dst.set(new, copied);
         Ok(new)
+    }
+
+    /// In a copy within one document, what a reference to page `r` becomes: the copy of a page
+    /// that is copied (a link from a page to itself goes to the copy), and `r` itself for any
+    /// other page, which is in the document already. So a destination, a GoTo action anywhere
+    /// in a chain, or a field's action that names a page keeps going there, where a copy into
+    /// another document has to drop it. `None` when `r` is no page, or the copy is not one
+    /// within a document.
+    ///
+    /// Guard: without this a reference to a page that is not copied is followed like any
+    /// other, and the page comes along a second time with the page tree above it.
+    fn page_within(&self, r: ObjRef) -> Option<ObjRef> {
+        let pages = self.within.as_ref()?;
+        if let Some(copy) = self.pages.get(&r) {
+            return Some(*copy);
+        }
+        // A template's page is kept out of the page tree, and is a page all the same.
+        let is_page = pages.contains(&r) || self.src.get(r).as_dict().is_some_and(|d| matches!(d.name(b"Type"), Some(b"Page" | b"Template")));
+        is_page.then_some(r)
     }
 
     /// One level deeper into the object graph, or the refusal when there are too many.
@@ -162,8 +188,18 @@ impl<'a> Copier<'a> {
             {
                 let listed = self.src.resolve(v);
                 let entries = listed.as_array().cloned().unwrap_or_else(|| vec![v.clone()]);
-                let entries: Vec<Object> = entries.into_iter().filter(|e| e.as_ref().is_none_or(|r| kept.contains(&r))).collect();
-                out.set(k.clone(), self.copy_value(dst, &Object::Array(entries), None)?);
+                let kept = kept.clone();
+                let mut copied = Vec::with_capacity(entries.len());
+                for e in entries {
+                    match e.as_ref().filter(|r| !kept.contains(r)) {
+                        // Within one document the field is not left behind: the action goes on
+                        // naming it, as it is.
+                        Some(_) if self.within.is_some() => copied.push(e),
+                        Some(_) => {}
+                        None => copied.push(self.copy_value(dst, &e, None)?),
+                    }
+                }
+                out.set(k.clone(), Object::Array(copied));
                 continue;
             }
             out.set(k.clone(), self.copy_value(dst, v, None)?);
@@ -187,6 +223,10 @@ impl<'a> Copier<'a> {
     /// (Include/Exclude flag set) loses nothing.
     fn acts_on_none(&self, o: &Object) -> bool {
         let Some(kept) = &self.kept else { return false };
+        // Within one document no field is left behind.
+        if self.within.is_some() {
+            return false;
+        }
         let held;
         let action = match o {
             // One copied already is not such an action, and needn't be fetched again.
@@ -242,6 +282,20 @@ impl<'a> Copier<'a> {
             let mut d = d;
             if let Some(p) = annot_pages.get(&a) {
                 d.set(b"P".to_vec(), Object::Ref(*p));
+            }
+            if self.within.is_some() {
+                // Within one document every page a link goes to is there: a destination and an
+                // action are copied whole (a GoTo's `/Next` chain too), their pages as
+                // `page_within` gives them. A named destination stays a name, which the
+                // document resolves as it does for the original link.
+                for key in [&b"Dest"[..], b"A"] {
+                    if let Some(value) = d.get(key).cloned() {
+                        let copied = self.copy_value(dst, &value, None)?;
+                        d.set(key.to_vec(), copied);
+                    }
+                }
+                dst.set(a, Object::Dict(d));
+                continue;
             }
             if let Some(dest) = d.get(b"Dest").cloned() {
                 let resolved = self.src.resolve(&dest);
