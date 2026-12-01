@@ -3,15 +3,29 @@
 //! show more pages from them through JavaScript: `Template.spawn` adds a copy of a template's
 //! page, and `Template.hidden = false` moves the template's own page into the document.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::ops::ControlFlow;
 
 use pdfcraft_cos::{Dict, Document, ObjRef, Object, PdfString};
 use pdfcraft_model::name_tree::{self, NameTreeError};
+use pdfcraft_model::number_tree::{Work, look};
 
 use crate::{INHERITABLE, OrganizeError, page_count, rebuild, walk};
 
-/// At most this many names are read from one tree: a form has a handful of templates.
+/// At most this many names are listed from one tree: a form has a handful of templates. It is
+/// also how many names one page may have in a tree for the page to be shown or hidden.
 const MAX_NAMES: usize = 4096;
+
+/// At most this many bytes of names are copied out of one tree for a listing.
+const MAX_LISTED_NAME_BYTES: usize = 1 << 20;
+
+/// How much of one tree is gone through to list it or to find a name in it, counted as
+/// [`Work`] counts: a node, a pair, an entry of `/Kids`.
+///
+/// Guard: a node written in an array (not an object of its own) is come by once for every
+/// holder of that array, and an array may be its own nodes' `/Kids`. The seen-set does not see
+/// such nodes, and the depth limit alone lets a small file ask for 2^32 visits.
+const MAX_TREE_WORK: usize = 1 << 21;
 
 /// Field levels followed up from a widget to its top-level field.
 const MAX_FIELD_DEPTH: usize = 32;
@@ -27,9 +41,7 @@ pub struct Template {
 /// The document's templates: the hidden ones (`/Templates`), then the named visible pages
 /// (`/Pages`), each in its tree's order.
 pub fn templates(doc: &Document) -> Vec<Template> {
-    let named = |tree: &[u8], hidden: bool| {
-        entries(doc, tree).into_iter().filter(|(_, v)| v.as_ref().is_some()).map(move |(k, _)| Template { name: text(&k), hidden })
-    };
+    let named = |tree: &[u8], hidden: bool| entries(doc, tree).into_iter().map(move |(k, _)| Template { name: text(&k), hidden });
     named(b"Templates", true).chain(named(b"Pages", false)).collect()
 }
 
@@ -51,17 +63,22 @@ pub struct TemplatePage {
 pub fn template_pages(doc: &Document) -> Vec<Option<TemplatePage>> {
     let order = walk(doc).unwrap_or_default();
     let fallback = fallback_attributes(&order);
-    let page = |value: &Object| {
-        let page = value.as_ref().filter(|r| doc.get(*r).as_dict().is_some())?;
-        let at = order.iter().position(|(r, _)| *r == page);
+    // Where each page is: looked up once for each name, whatever the pages are.
+    let mut places: HashMap<ObjRef, usize> = HashMap::with_capacity(order.len());
+    for (at, (page, _)) in order.iter().enumerate() {
+        places.entry(*page).or_insert(at);
+    }
+    let page = |page: ObjRef| {
+        doc.get(page).as_dict()?;
+        let at = places.get(&page).copied();
         let inherited = at.and_then(|at| order.get(at)).map_or(&fallback, |(_, inherited)| inherited);
         let own = doc.get(page);
         let rotate = own.as_dict().and_then(|d| d.get(b"Rotate")).or_else(|| inherited.get(b"Rotate"));
         // As `pdfcraft_model::Page::rotation` reads it: a turn that is no multiple of 90 is none.
-        let rotation = rotate.and_then(|o| doc.resolve(o).as_int()).unwrap_or(0).rem_euclid(360);
+        let rotation = rotate.and_then(|o| look(doc, o).as_int()).unwrap_or(0).rem_euclid(360);
         Some(TemplatePage { at, boxes: crate::boxes::effective_boxes(doc, page, inherited), rotation: if rotation % 90 == 0 { rotation } else { 0 } })
     };
-    [&b"Templates"[..], b"Pages"].iter().flat_map(|tree| entries(doc, tree)).filter(|(_, v)| v.as_ref().is_some()).map(|(_, v)| page(&v)).collect()
+    [&b"Templates"[..], b"Pages"].iter().flat_map(|tree| entries(doc, tree)).map(|(_, v)| page(v)).collect()
 }
 
 /// Add a copy of template `name`'s page as page `at` (0-based, clamped to the end), as
@@ -210,13 +227,16 @@ fn move_name(doc: &mut Document, name: &str, from: &[u8], to: &[u8]) -> Result<(
     Ok(())
 }
 
-/// The page template `name` names, hidden or visible.
+/// The page template `name` names, hidden or visible: looked for among every entry, not the
+/// listing's first [`MAX_NAMES`].
 fn template_page(doc: &Document, name: &str) -> Result<ObjRef, OrganizeError> {
     [&b"Templates"[..], b"Pages"]
         .iter()
-        .flat_map(|tree| entries(doc, tree))
-        .find(|(key, _)| text(key) == name)
-        .and_then(|(_, v)| v.as_ref())
+        .find_map(|tree| match find_pair(doc, tree, &mut |key, value| (text(key) == name).then(|| value.as_ref())) {
+            Found::Yes(page) => Some(page),
+            Found::No | Found::CutShort => None,
+        })
+        .flatten()
         .filter(|r| doc.get(*r).as_dict().is_some())
         .ok_or_else(|| OrganizeError::Invalid(format!("the document has no template named {name}")))
 }
@@ -281,16 +301,102 @@ fn top_field(doc: &Document, widget: ObjRef) -> Option<ObjRef> {
     None
 }
 
-/// The (key, value) pairs of the name dictionary's tree `key`, at most [`MAX_NAMES`] (for listing).
-fn entries(doc: &Document, key: &[u8]) -> Vec<(Vec<u8>, Object)> {
-    let (mut out, _) = all_entries(doc, key);
-    out.truncate(MAX_NAMES);
+/// The names of the name dictionary's tree `key` that name an object, each with that object,
+/// in tree order (for listing): at most [`MAX_NAMES`] of them and [`MAX_LISTED_NAME_BYTES`] of
+/// names. The walk ends there: what the tree holds past that is neither gone through nor
+/// copied.
+fn entries(doc: &Document, key: &[u8]) -> Vec<(Vec<u8>, ObjRef)> {
+    let mut out: Vec<(Vec<u8>, ObjRef)> = Vec::new();
+    let mut left = MAX_LISTED_NAME_BYTES;
+    let _ = find_pair(doc, key, &mut |name, value| {
+        let object = value.as_ref()?;
+        // Counted before the name is copied; the listing ends with the first that is too much.
+        let Some(rest) = left.checked_sub(name.len()).filter(|_| out.len() < MAX_NAMES) else { return Some(()) };
+        left = rest;
+        #[cfg(test)]
+        crate::work(1);
+        out.push((name.to_vec(), object));
+        None
+    });
     out
 }
 
+/// What [`find_pair`] came to.
+enum Found<T> {
+    Yes(T),
+    /// Every pair that can be read was offered.
+    No,
+    /// The tree is more than is gone through ([`MAX_TREE_WORK`]): some pairs were not offered.
+    CutShort,
+}
+
+/// Offer the pairs of the name dictionary's tree `tree` to `visit` in tree order, each key
+/// with its value as written, until it answers. Nothing of the tree is copied: a listing
+/// copies what it keeps, and a search copies nothing. A part that can't be read (deeper than
+/// [`name_tree::MAX_DEPTH`], no dictionary, no array, a key that is no string) is passed over,
+/// and a node is read once however often it is listed.
+fn find_pair<T>(doc: &Document, tree: &[u8], visit: &mut dyn FnMut(&[u8], &Object) -> Option<T>) -> Found<T> {
+    let Some(root) = doc.root() else { return Found::No };
+    let catalog = doc.get(root);
+    let Some(names) = catalog.as_dict().and_then(|c| c.get(b"Names")) else { return Found::No };
+    let names = look(doc, names);
+    let Some(slot) = names.as_dict().and_then(|n| n.get(tree)) else { return Found::No };
+    let mut work = Work::new(MAX_TREE_WORK);
+    match pair_under(doc, slot, 0, &mut work, &mut HashSet::new(), visit) {
+        ControlFlow::Continue(()) => Found::No,
+        ControlFlow::Break(Some(found)) => Found::Yes(found),
+        ControlFlow::Break(None) => Found::CutShort,
+    }
+}
+
+/// [`find_pair`] for the node `node` at `depth`. Breaks with what `visit` answered, or with
+/// nothing when `work` is used up.
+fn pair_under<T>(
+    doc: &Document,
+    node: &Object,
+    depth: usize,
+    work: &mut Work,
+    seen: &mut HashSet<ObjRef>,
+    visit: &mut dyn FnMut(&[u8], &Object) -> Option<T>,
+) -> ControlFlow<Option<T>> {
+    if depth > name_tree::MAX_DEPTH || node.as_ref().is_some_and(|r| !seen.insert(r)) {
+        return ControlFlow::Continue(());
+    }
+    let node = look(doc, node);
+    let Some(d) = node.as_dict() else { return ControlFlow::Continue(()) };
+    let spend = |spent: Result<(), pdfcraft_model::number_tree::TooLarge>| match spent {
+        Ok(()) => ControlFlow::Continue(()),
+        Err(_) => ControlFlow::Break(None),
+    };
+    spend(work.node())?;
+    if let Some(names) = d.get(b"Names") {
+        let names = look(doc, names);
+        if let Some(names) = names.as_array() {
+            spend(work.pairs(names.len()))?;
+            for [key, value] in names.as_chunks::<2>().0 {
+                let key = look(doc, key);
+                if let Some(key) = key.as_string()
+                    && let Some(found) = visit(&key.bytes, value)
+                {
+                    return ControlFlow::Break(Some(found));
+                }
+            }
+        }
+    }
+    if let Some(kids) = d.get(b"Kids") {
+        let kids = look(doc, kids);
+        if let Some(kids) = kids.as_array() {
+            spend(work.kids(kids.len()))?;
+            for kid in kids {
+                pair_under(doc, kid, depth.saturating_add(1), work, seen, visit)?;
+            }
+        }
+    }
+    ControlFlow::Continue(())
+}
+
 /// Every (key, value) pair of the name dictionary's tree `key` that can be read, and whether
-/// those are all it holds ([`crate::import::name_tree_read`]). The walk is bounded by the tree reader's depth limit and seen-set; the entries are
-/// already in memory.
+/// those are all it holds ([`crate::import::name_tree_read`]), for the edits.
 fn all_entries(doc: &Document, key: &[u8]) -> (Vec<(Vec<u8>, Object)>, bool) {
     let Some(tree) = names(doc).and_then(|n| n.get(key).cloned()) else { return (Vec::new(), true) };
     let mut out = Vec::new();

@@ -24,6 +24,7 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use pdfcraft_cos::{Dict, Document, ObjRef, Object};
+use pdfcraft_model::number_tree::{Bytes, Work, look};
 
 use crate::{INHERITABLE, OrganizeError, pages_root, rebuild, walk};
 
@@ -539,13 +540,36 @@ pub(crate) fn name_tree_entries(src: &Document, node: &Object, depth: u8, seen: 
     let _ = name_tree_read(src, node, depth, seen, out);
 }
 
+/// At most this much of a name tree is read into memory at once, counted as [`Work`] counts a
+/// tree (a node, a pair, an entry of `/Kids`) and as [`Bytes`] counts what is copied.
+///
+/// Guard: the seen-set knows objects. A node written inside an array is read once for every
+/// holder of that array, and an array of pairs may be given to many nodes, so without these a
+/// small file asks for 2^32 visits or for its names copied once per node.
+const MAX_NAME_TREE_READ_WORK: usize = 1 << 22;
+const MAX_NAME_TREE_READ_BYTES: usize = 256 << 20;
+
 /// [`name_tree_entries`], saying whether `out` got all the tree holds. It did not if a branch
 /// lies deeper than the walk goes, a node is no dictionary, its `/Names` or `/Kids` is no
-/// array, or a key is no string (or has no value): a tree written again from `out` would then
-/// be without those, so whoever rewrites one must refuse to when this is false. A node listed
-/// twice is read once, and a kid that isn't in the file holds nothing; neither is a loss.
+/// array, a key is no string (or has no value), or the tree is more than is read at once
+/// ([`MAX_NAME_TREE_READ_WORK`], [`MAX_NAME_TREE_READ_BYTES`]): a tree written again from
+/// `out` would then be without those, so whoever rewrites one must refuse to when this is
+/// false. A node listed twice is read once, and a kid that isn't in the file holds nothing;
+/// neither is a loss.
 #[must_use]
 pub(crate) fn name_tree_read(src: &Document, node: &Object, depth: u8, seen: &mut HashSet<ObjRef>, out: &mut Vec<(Vec<u8>, Object)>) -> bool {
+    let mut left = (Work::new(MAX_NAME_TREE_READ_WORK), Bytes::new(MAX_NAME_TREE_READ_BYTES));
+    name_tree_read_within(src, node, depth, seen, out, &mut left)
+}
+
+fn name_tree_read_within(
+    src: &Document,
+    node: &Object,
+    depth: u8,
+    seen: &mut HashSet<ObjRef>,
+    out: &mut Vec<(Vec<u8>, Object)>,
+    left: &mut (Work, Bytes),
+) -> bool {
     // As deep as the edits of these trees go, which pair with this reader.
     if usize::from(depth) > pdfcraft_model::name_tree::MAX_DEPTH {
         return false;
@@ -555,26 +579,53 @@ pub(crate) fn name_tree_read(src: &Document, node: &Object, depth: u8, seen: &mu
     }
     #[cfg(test)]
     crate::work(1);
-    let node = src.resolve(node);
-    let Some(d) = node.as_dict() else { return matches!(node.as_ref(), Object::Null) };
+    // Looked at where it is: nothing is copied but the pairs that are kept, each counted first.
+    let node = look(src, node);
+    let Some(d) = node.as_dict() else { return matches!(&*node, Object::Null) };
+    if left.0.node().is_err() {
+        return false;
+    }
     let mut whole = true;
-    let array = |key: &[u8], whole: &mut bool| {
-        let value = d.get(key).map(|v| src.resolve(v))?;
-        let array = value.as_array().cloned();
-        *whole &= array.is_some() || matches!(value.as_ref(), Object::Null);
-        array
-    };
-    for pair in array(b"Names", &mut whole).unwrap_or_default().chunks(2) {
-        if let [k, v] = pair
-            && let Some(k) = src.resolve(k).as_string()
-        {
-            out.push((k.bytes.clone(), v.clone()));
-        } else {
-            whole = false;
+    if let Some(names) = d.get(b"Names") {
+        let names = look(src, names);
+        match names.as_array() {
+            Some(names) => {
+                if left.0.pairs(names.len()).is_err() {
+                    return false;
+                }
+                let (pairs, left_over) = names.as_chunks::<2>();
+                whole &= left_over.is_empty();
+                for [k, v] in pairs {
+                    let key = look(src, k);
+                    let Some(text) = key.as_string() else {
+                        whole = false;
+                        continue;
+                    };
+                    if left.1.object(&key).is_err() || left.1.object(v).is_err() {
+                        return false;
+                    }
+                    out.push((text.bytes.clone(), v.clone()));
+                }
+            }
+            None => whole &= matches!(&*names, Object::Null),
         }
     }
-    for k in array(b"Kids", &mut whole).unwrap_or_default() {
-        whole &= name_tree_read(src, &k, depth + 1, seen, out);
+    if let Some(kids) = d.get(b"Kids") {
+        let kids = look(src, kids);
+        match kids.as_array() {
+            Some(kids) => {
+                if left.0.kids(kids.len()).is_err() {
+                    return false;
+                }
+                for kid in kids {
+                    whole &= name_tree_read_within(src, kid, depth + 1, seen, out, left);
+                    if left.0.left() == 0 || left.1.left() == 0 {
+                        return false;
+                    }
+                }
+            }
+            None => whole &= matches!(&*kids, Object::Null),
+        }
     }
     whole
 }

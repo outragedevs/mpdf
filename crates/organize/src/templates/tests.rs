@@ -364,7 +364,9 @@ fn a_widget_that_joins_its_original_leaves_the_copied_group() {
 /// leaf that can't be read is refused, with the document as it was.
 #[test]
 fn a_template_moves_between_trees_that_stay_as_they_are() {
-    // The `/Pages` tree, from object 10 on: a leaf the reader takes in, and beside it `hard`.
+    // The `/Pages` tree, from object 10 on: a leaf the reader takes in, and beside it `hard`,
+    // whose names are for another object than the page `Cover` names (all the names of a page
+    // move with it).
     let with_pages_tree = |hard: &[String]| {
         let mut bodies =
             vec!["<< /Type /Catalog /Pages 2 0 R /Names << /Templates 6 0 R /Pages 10 0 R >> /AcroForm << /Fields [7 0 R] >> >>".to_string()];
@@ -377,7 +379,7 @@ fn a_template_moves_between_trees_that_stay_as_they_are() {
     // A chain of `levels` nodes from object 12 on, the name `Zebra` in the last.
     let chain = |levels: usize| {
         let mut nodes: Vec<String> = (0..levels - 1).map(|i| format!("<< /Kids [{} 0 R] /Vendor (chain) >>", 13 + i)).collect();
-        nodes.push("<< /Names [(Zebra) 3 0 R] >>".into());
+        nodes.push("<< /Names [(Zebra) 9 0 R] >>".into());
         nodes
     };
     let objects = |doc: &Document, from: usize, count: usize| -> Vec<Object> {
@@ -391,8 +393,8 @@ fn a_template_moves_between_trees_that_stay_as_they_are() {
     let listed = |doc: &Document, tree: &[u8]| -> Vec<String> { all_entries(doc, tree).0.iter().map(|(k, _)| text(k)).collect() };
     for (what, hard) in [
         ("a branch deeper than the reader goes", chain(40)),
-        ("a key that is no string", vec!["<< /Limits [(Yak) (Zebra)] /Names [(Yak) 3 0 R /Odd 3 0 R (Zebra) 3 0 R] >>".into()]),
-        ("a key without a value", vec!["<< /Limits [(Yak) (Zebra)] /Names [(Yak) 3 0 R (Zebra)] >>".into()]),
+        ("a key that is no string", vec!["<< /Limits [(Yak) (Zebra)] /Names [(Yak) 9 0 R /Odd 9 0 R (Zebra) 9 0 R] >>".into()]),
+        ("a key without a value", vec!["<< /Limits [(Yak) (Zebra)] /Names [(Yak) 9 0 R (Zebra)] >>".into()]),
         ("names that are no array", vec!["<< /Names << /Yak 3 0 R >> >>".into()]),
         ("kids that are no array", vec!["<< /Kids 3 0 R >>".into()]),
         ("a node that is no dictionary", vec!["[(Yak) 3 0 R]".into()]),
@@ -945,4 +947,61 @@ fn a_spawned_page_moves_the_label_ranges_after_it() {
     assert_eq!(crate::page_labels(&doc).unwrap(), ["i", "Appendix-1", "Appendix-2"]);
     set_template_hidden(&mut doc, "T", true).unwrap();
     assert_eq!(crate::page_labels(&doc).unwrap(), ["i", "Appendix-1"]);
+}
+
+/// A listing ends at what it lists: the tree is gone through to the last name listed and no
+/// further, and no more of the names is copied than that. The whole tree used to be read,
+/// every name and value of it copied, and the result cut afterwards.
+#[test]
+fn a_listing_reads_no_more_of_a_tree_than_it_lists() {
+    // Leaves of 100 names each, 500 of them: 50 000 names.
+    let leaves = 500;
+    let mut bodies = vec![
+        "<< /Type /Catalog /Pages 2 0 R /Names << /Pages 4 0 R >> >>".to_string(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 200 300] >>".to_string(),
+        "<< /Type /Page /Parent 2 0 R >>".to_string(),
+        format!("<< /Kids [{}] >>", (0..leaves).map(|leaf| format!("{} 0 R", leaf + 5)).collect::<Vec<_>>().join(" ")),
+    ];
+    bodies.extend(
+        (0..leaves).map(|leaf| format!("<< /Names [{}] >>", (0..100).map(|i| format!("(N{:05}) 3 0 R ", leaf * 100 + i)).collect::<String>())),
+    );
+    let doc = build(&bodies.iter().map(String::as_str).collect::<Vec<_>>());
+    crate::take_work();
+    let listed = templates(&doc);
+    assert_eq!(listed.len(), MAX_NAMES);
+    assert_eq!(crate::take_work(), MAX_NAMES, "as many names are copied as are listed");
+    assert_eq!(listed.last().map(|t| t.name.as_str()), Some("N04095"));
+    assert_eq!(template_pages(&doc).len(), MAX_NAMES);
+    // A name past the listing is still found, without a copy of the tree.
+    crate::take_work();
+    let mut doc = doc;
+    assert_eq!(spawn_template(&mut doc, "N49999", 1, false).unwrap(), 1);
+
+    // Names of a megabyte each: the listing ends with the bytes it may copy.
+    let long = "x".repeat(600 << 10);
+    let doc = build(&[
+        &format!("<< /Type /Catalog /Pages 2 0 R /Names << /Pages << /Names [(a{long}) 3 0 R (b{long}) 3 0 R (c) 3 0 R] >> >> >>"),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 200 300] >>",
+        "<< /Type /Page /Parent 2 0 R >>",
+    ]);
+    assert_eq!(templates(&doc).len(), 1, "the second name is past a megabyte of names");
+}
+
+/// A tree whose nodes are written in the array that is their own `/Kids`: every level comes by
+/// every node again, which the seen-set (of objects) does not see. Listing and looking up end
+/// after a bounded count of nodes.
+#[test]
+fn a_tree_of_nodes_that_are_their_own_kids_ends() {
+    let mut doc = build(&[
+        "<< /Type /Catalog /Pages 2 0 R /Names << /Templates << /Kids 5 0 R >> >> >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 200 300] >>",
+        "<< /Type /Page /Parent 2 0 R >>",
+        "<< /Type /Template >>",
+        "[<< /Kids 5 0 R >> << /Kids 5 0 R >> << /Kids 5 0 R >> << /Kids 5 0 R /Names [(Deep) 4 0 R] >>]",
+    ]);
+    assert!(templates(&doc).len() <= MAX_NAMES);
+    assert!(spawn_template(&mut doc, "Nope", 0, false).is_err());
+    // The reader that takes a whole tree in ends too, and says it has not got all of it.
+    let (read, whole) = all_entries(&doc, b"Templates");
+    assert!(!whole && read.len() < 1 << 22, "{} pairs", read.len());
 }
