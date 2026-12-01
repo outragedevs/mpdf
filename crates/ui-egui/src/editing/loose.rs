@@ -102,10 +102,13 @@ impl PdfCraftApp {
     }
 
     /// `view` was removed: what was typed in it and is in no document is set aside in another
-    /// view of its document.
+    /// view of its document. A password is discarded, which that view says.
     pub(crate) fn hand_over_texts(&mut self, view: &DocView) {
-        let texts = view.texts_to_hand_over(self.session.get(view.id));
+        let doc = self.session.get(view.id);
+        let texts = view.texts_to_hand_over(doc);
+        let password = view.password_discarded || doc.is_some_and(|doc| view.has_typed_password(doc));
         if let Some(stays) = self.views.iter_mut().find(|v| v.id == view.id) {
+            stays.password_discarded |= password;
             texts.iter().for_each(|text| crate::page_moves::strand(&mut stays.stranded, text));
         }
     }

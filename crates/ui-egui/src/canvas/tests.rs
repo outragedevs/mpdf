@@ -2953,6 +2953,7 @@ fn esc_with_a_field_being_filled_leaves_the_selection() {
         had_focus: true,
         base: None,
         at: None,
+        password: false,
     });
     let ctx = egui::Context::default();
     ctx.input_mut(|i| {

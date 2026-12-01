@@ -11,7 +11,7 @@
 //! - [`DocView::follow_document`]: it came through another view of the document. The view is
 //!   rebuilt, and keeps what the person is working on.
 
-use pdfcraft_engine::{Document, Edit};
+use pdfcraft_engine::{Document, Edit, FormField};
 
 use super::DocView;
 use crate::page_moves::{PageMoves, Stranded, strand};
@@ -138,8 +138,8 @@ impl DocView {
         self.document_replaced(&doc.info);
         self.continuous = continuous;
         let mut stranded = std::mem::take(&mut self.stranded);
-        if let Some(typed) = dropped.as_ref().and_then(edit_text) {
-            strand(&mut stranded, typed);
+        if let Some(dropped) = &dropped {
+            self.strand_edit(dropped, &doc.form, &mut stranded);
         }
         if queued.is_some() {
             self.pending_edit = queued;
@@ -157,11 +157,41 @@ impl DocView {
         self.stranded = stranded;
     }
 
+    /// Sets aside what a person typed for `edit`, which can't be made. A password is discarded
+    /// instead, which the notice bar says. `false`: the edit has no typing.
+    fn strand_edit(&mut self, edit: &Edit, form: &[FormField], stranded: &mut Vec<Stranded>) -> bool {
+        let Some(typed) = edit_text(edit) else { return false };
+        if self.is_password_edit(edit, form) {
+            self.password_discarded = true;
+        } else {
+            strand(stranded, typed);
+        }
+        true
+    }
+
+    /// Whether `edit` gives a password field its value: the field is one, or was one while the
+    /// draft the edit came from was typed.
+    fn is_password_edit(&self, edit: &Edit, form: &[FormField]) -> bool {
+        let Edit::SetFieldValue { name, .. } = edit else { return false };
+        self.forms.committed.as_ref().is_some_and(|draft| draft.name == *name && draft.password)
+            || form.iter().any(|f| f.name == *name && f.has(pdfcraft_engine::field_flags::PASSWORD))
+    }
+
+    /// Whether a password is typed here that `doc` does not have: it goes with this view, as it
+    /// is not set aside in another one.
+    pub(crate) fn has_typed_password(&self, doc: &Document) -> bool {
+        let draft =
+            self.forms.focus.as_ref().is_some_and(|f| f.password && !f.text.is_empty() && crate::forms_ui::draft_edit(f, &doc.form).is_some());
+        draft || self.pending_edit.as_ref().is_some_and(|edit| self.is_password_edit(edit, &doc.form) && edit_text(edit).is_some())
+    }
+
     /// What is typed here that a Save of `doc` would write: fields, page text, Fill & Sign's text,
-    /// and an edit waiting to be made.
+    /// and an edit waiting to be made. Not a password, as these texts are set aside where they
+    /// are shown.
     pub(crate) fn typing_to_save(&self, doc: &Document) -> Vec<String> {
-        let field = self.forms.focus.as_ref().filter(|f| crate::forms_ui::draft_edit(f, &doc.form).is_some());
+        let field = self.forms.focus.as_ref().filter(|f| !f.password && crate::forms_ui::draft_edit(f, &doc.form).is_some());
         let queued = match (&self.forms.committed, &self.pending_edit) {
+            (_, Some(edit)) if self.is_password_edit(edit, &doc.form) => None,
             (Some(draft), Some(Edit::SetFieldValue { name, .. })) if *name == draft.name => Some(crate::forms_ui::typed_text(draft)),
             (_, Some(edit)) => edit_text(edit).map(str::to_owned),
             _ => None,
@@ -199,7 +229,7 @@ impl DocView {
     }
 
     /// Everything typed here that is in no document, as this view goes and another one of `doc`
-    /// stays.
+    /// stays, but a password ([`Self::has_typed_password`]).
     pub(crate) fn texts_to_hand_over(&self, doc: Option<&Document>) -> Vec<String> {
         let typing = doc.map(|doc| self.typing_to_save(doc)).unwrap_or_default();
         self.loose_texts().into_iter().map(str::to_owned).chain(typing).collect()
@@ -276,11 +306,10 @@ impl DocView {
         if let Some(edit) = self.pending_edit.take() {
             let (edit, lost) = follow_edit(edit, moves);
             self.pending_edit = edit;
-            if let Some(lost) = lost {
-                match edit_text(&lost) {
-                    Some(typed) => strand(&mut stranded, typed),
-                    None => self.comments.notice = Some(NOT_DONE),
-                }
+            if let Some(lost) = lost
+                && !self.strand_edit(&lost, &doc.form, &mut stranded)
+            {
+                self.comments.notice = Some(NOT_DONE);
             }
         }
         self.applied_editor = None;

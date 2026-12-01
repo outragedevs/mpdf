@@ -141,6 +141,14 @@ pub(super) fn notices(
     if !view.stranded.is_empty() {
         stranded_bar(view, ui, t);
     }
+    if view.password_discarded {
+        let text = tl!("What was typed in a password field was discarded, as the field was removed, closed or could no longer be identified.");
+        notice_bar(ui, t, "triangle-alert", t.accent_text, text.to_string(), |ui| {
+            if icons::button(ui, "x", 22.0, false, tl!("Dismiss")).clicked() {
+                view.password_discarded = false;
+            }
+        });
+    }
     // A signature just placed with Fill & Sign is a comment others can move (#2149): offer to
     // lock it into the page now. `lock_offer` is false for a digitally signed document.
     if lock_offer && !view.lock_offer_dismissed {

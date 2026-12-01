@@ -280,3 +280,199 @@ fn a_step_that_would_set_more_aside_waits_while_there_is_plenty() {
     app.settle_panes();
     assert_eq!(aside(&app, 0).last(), Some(&"a note"));
 }
+
+const SECRET: &str = "hunter2";
+const DISCARDED: &str = "What was typed in a password field was discarded";
+
+/// Two pages, the password field `pin` on the first and the text field `name` on the second.
+fn password_form() -> Vec<u8> {
+    b"%PDF-1.7
+1 0 obj << /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [5 0 R 6 0 R] /DA (/Helv 10 Tf 0 g) /DR << /Font << /Helv 7 0 R >> >> >> >> endobj
+2 0 obj << /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 /MediaBox [0 0 300 400] >> endobj
+3 0 obj << /Type /Page /Parent 2 0 R /Annots [5 0 R] >> endobj
+4 0 obj << /Type /Page /Parent 2 0 R /Annots [6 0 R] >> endobj
+5 0 obj << /Type /Annot /Subtype /Widget /FT /Tx /Ff 8192 /T (pin) /Rect [50 300 250 340] /P 3 0 R /F 4 >> endobj
+6 0 obj << /Type /Annot /Subtype /Widget /FT /Tx /T (name) /Rect [50 300 250 340] /P 4 0 R /F 4 >> endobj
+7 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >> endobj
+trailer << /Root 1 0 R >>
+%%EOF"
+        .to_vec()
+}
+
+/// [`password_form`], in both panes, with [`SECRET`] typed into `pin` in the first; the second
+/// is in front.
+fn split_typing_a_password() -> (PdfCraftApp, DocId) {
+    let mut app = PdfCraftApp::new();
+    app.open_bytes("pin.pdf", None, password_form()).unwrap();
+    app.split_tab(0, false);
+    app.settle_panes();
+    let id = app.views[0].id;
+    let field = app.session.get(id).unwrap().form.iter().find(|f| f.name == "pin").unwrap();
+    let mut focus = crate::forms_ui::open_focus(field, 0);
+    assert!(focus.password);
+    focus.text = SECRET.into();
+    app.views[0].forms.focus = Some(focus);
+    app.active = Some(1);
+    (app, id)
+}
+
+fn delete_first_page() -> Edit {
+    Edit::DeletePages { pages: vec![0] }
+}
+
+/// A password whose field is gone, through either pane or with its edit queued, or whose pane
+/// closes, is discarded: it is not set aside, so nothing shows it, copies it or asks about it.
+#[test]
+fn a_password_is_discarded_instead_of_set_aside() {
+    let discarded = |app: &PdfCraftApp, what: &str| {
+        let view = &app.views[0];
+        assert!(view.password_discarded, "{what}");
+        assert!(view.stranded.is_empty() && view.loose_texts().is_empty(), "{what}");
+        assert!(view.forms.focus.is_none() && view.pending_edit.is_none(), "{what}");
+        assert!(!app.asks_before_closing_all() || app.first_dirty().is_some(), "{what}");
+    };
+    // Its page goes through the other pane.
+    let (mut app, _) = split_typing_a_password();
+    assert!(app.apply_edit(delete_first_page()));
+    app.settle_panes();
+    discarded(&app, "the other pane");
+    assert!(!app.views[1].password_discarded, "nothing was typed there");
+    // The notice outlives the next change.
+    assert!(app.apply_edit(Edit::RotatePages { pages: vec![0], degrees: 90 }));
+    app.settle_panes();
+    discarded(&app, "a further change");
+
+    // Through the pane itself.
+    let (mut app, id) = split_typing_a_password();
+    let doc = app.session.get(id).unwrap();
+    app.views[0].know_pages(doc);
+    app.session.apply(id, delete_first_page()).unwrap();
+    let doc = app.session.get(id).unwrap();
+    app.views[0].adopt(doc);
+    discarded(&app, "its own pane");
+
+    // An edit on its way, with no draft kept to go back to.
+    let (mut app, _) = split_typing_a_password();
+    app.views[0].forms.focus = None;
+    app.views[0].pending_edit = Some(Edit::SetFieldValue { name: "pin".into(), value: FieldValue::Text(SECRET.into()) });
+    assert!(app.apply_edit(Edit::RotatePages { pages: vec![0], degrees: 90 }));
+    app.settle_panes();
+    discarded(&app, "queued");
+
+    // Its pane closes: the other one says so.
+    for queued in [false, true] {
+        let (mut app, _) = split_typing_a_password();
+        if queued {
+            app.views[0].forms.committed = app.views[0].forms.focus.take();
+            app.views[0].pending_edit = Some(Edit::SetFieldValue { name: "pin".into(), value: FieldValue::Text(SECRET.into()) });
+        }
+        let first = app.views.remove(0);
+        app.active = Some(0);
+        app.hand_over_texts(&first);
+        discarded(&app, "the pane closes");
+    }
+}
+
+/// The field stopped being a password field, or became one, while it was typed into: what was
+/// typed stays masked and is still not set aside. Typing in any other field is, as ever, and an
+/// editor nothing was typed in says nothing.
+#[test]
+fn a_draft_once_typed_as_a_password_stays_one() {
+    for (password, becomes) in [(true, false), (false, true)] {
+        let (mut app, _) = split_typing_a_password();
+        app.views[0].forms.focus.as_mut().unwrap().password = password;
+        let props = pdfcraft_engine::FieldProps { flags: vec![(pdfcraft_engine::field_flags::PASSWORD, becomes)], ..Default::default() };
+        assert!(app.apply_edit(Edit::SetFieldProps { name: "pin".into(), props: Box::new(props) }));
+        app.settle_panes();
+        assert!(app.views[0].forms.focus.as_ref().is_some_and(|f| f.password && f.text == SECRET), "becomes one: {becomes}");
+        assert!(app.apply_edit(delete_first_page()));
+        app.settle_panes();
+        assert!(app.views[0].password_discarded && app.views[0].stranded.is_empty(), "becomes one: {becomes}");
+    }
+    let (mut app, id) = split_typing_a_password();
+    app.views[0].forms.focus = Some(typed_into(&app, id, "Ann"));
+    assert!(app.apply_edit(Edit::DeletePages { pages: vec![1] }));
+    app.settle_panes();
+    assert_eq!((aside(&app, 0), app.views[0].password_discarded), (vec!["Ann"], false));
+    let (mut app, id) = split_typing_a_password();
+    let field = app.session.get(id).unwrap().form.iter().find(|f| f.name == "pin").unwrap();
+    app.views[0].forms.focus = Some(crate::forms_ui::open_focus(field, 0));
+    assert!(app.apply_edit(delete_first_page()));
+    app.settle_panes();
+    assert!(app.views[0].stranded.is_empty() && !app.views[0].password_discarded);
+}
+
+/// On screen: the password is masked while it is typed, Copy copies none of it, and neither the
+/// control state nor the widgets a control client reads have it. With its field gone the notice
+/// says so without it, offers nothing to copy, and goes when dismissed; closing the tab asks
+/// about no text.
+#[test]
+fn a_password_is_never_shown_copied_or_told_to_a_control_client() {
+    use crate::control::Host;
+    use egui_kittest::kittest::Queryable;
+
+    let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_eframe(|_cc| {
+        let mut app = PdfCraftApp::new();
+        app.set_option("language", "en").unwrap();
+        app.open_bytes("pin.pdf", None, password_form()).unwrap();
+        app
+    });
+    h.run_steps(6);
+    let at = {
+        let app = h.state();
+        let doc = app.session.get(app.views[0].id).unwrap();
+        crate::forms_ui::field_screen_rect(&app.views[0], &doc.info, &doc.form[0], 0).expect("on screen").center()
+    };
+    h.hover_at(at);
+    h.run_steps(1);
+    h.drag_at(at);
+    h.run_steps(1);
+    h.drop_at(at);
+    h.run_steps(3);
+    h.event(egui::Event::Text(SECRET.into()));
+    h.run_steps(2);
+    assert_eq!(h.state().views[0].forms.focus.as_ref().map(|f| f.text.as_str()), Some(SECRET));
+    let hidden = |h: &mut egui_kittest::Harness<'static, PdfCraftApp>, when: &str| {
+        assert!(!h.state().state().to_string().contains(SECRET), "{when}: the control state");
+        let shown = |shape: &egui::Shape| matches!(shape, egui::Shape::Text(t) if t.galley.job.text.contains(SECRET));
+        assert!(!h.output().shapes.iter().any(|c| shown(&c.shape)), "{when}: drawn");
+        let told = h.query_all(egui_kittest::kittest::by().predicate(|n| [n.value(), n.label()].into_iter().flatten().any(|s| s.contains(SECRET))));
+        assert_eq!(told.count(), 0, "{when}: told to a control client");
+    };
+    hidden(&mut h, "typing");
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    h.run_steps(1);
+    for event in [egui::Event::Copy, egui::Event::Cut] {
+        h.event(event);
+        h.step();
+        let commands = &h.output().platform_output.commands;
+        assert!(!commands.iter().any(|c| matches!(c, egui::OutputCommand::CopyText(t) if t.contains(SECRET))), "{commands:?}");
+    }
+    if let Some(focus) = h.state_mut().views[0].forms.focus.as_mut() {
+        focus.text = SECRET.into();
+    }
+    h.run_steps(2);
+    hidden(&mut h, "copied");
+    // Still masked once the field is no password field any more.
+    let props = pdfcraft_engine::FieldProps { flags: vec![(pdfcraft_engine::field_flags::PASSWORD, false)], ..Default::default() };
+    assert!(h.state_mut().apply_edit(Edit::SetFieldProps { name: "pin".into(), props: Box::new(props) }));
+    h.run_steps(3);
+    assert_eq!(h.state().views[0].forms.focus.as_ref().map(|f| f.text.as_str()), Some(SECRET), "still being typed");
+    hidden(&mut h, "no longer a password field");
+    // Before anything commits it, the page its field is on is deleted.
+    assert!(h.state_mut().apply_edit(delete_first_page()));
+    h.run_steps(3);
+    hidden(&mut h, "discarded");
+    assert!(h.query_by_label_contains(DISCARDED).is_some());
+    assert!(h.query_by_label("Copy text").is_none());
+    // The form's own bar has a Dismiss too.
+    h.state_mut().views[0].notice_dismissed = true;
+    h.run_steps(2);
+    h.get_by_label("Dismiss").click();
+    h.run_steps(2);
+    assert!(h.query_by_label_contains(DISCARDED).is_none());
+    h.state_mut().execute("file.close");
+    h.run_steps(2);
+    assert!(h.query_by_label("Text you typed is not in any document").is_none());
+    hidden(&mut h, "closing");
+}

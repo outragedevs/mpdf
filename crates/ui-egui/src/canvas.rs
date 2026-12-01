@@ -582,6 +582,9 @@ pub struct DocView {
     /// removed or can't be told any more ([`follow`]). It was not applied; the notice bar shows it until it is
     /// copied or discarded, and closing the view asks about it.
     pub(crate) stranded: Vec<crate::page_moves::Stranded>,
+    /// What was typed in a password field could not stay and was discarded, not set aside: the
+    /// notice bar says so, without the text, until it is dismissed.
+    pub(crate) password_discarded: bool,
     /// The document's pages as this view last saw them: where they went is read off this when
     /// the document changed ([`follow`]). `None` only until the view is first looked at.
     known_pages: Option<pdfcraft_engine::PageRecord>,
@@ -1096,6 +1099,7 @@ impl DocView {
             cut_pages: Default::default(),
             cut_notice_dismissed: Default::default(),
             stranded: Vec::new(),
+            password_discarded: false,
             known_pages: None,
             waiting_since: HashMap::new(),
             thumbs: HashMap::new(),
@@ -1281,6 +1285,7 @@ impl DocView {
         fresh.cut_notice_dismissed = std::mem::take(&mut self.cut_notice_dismissed);
         // Typing set aside earlier is still the person's, whatever the document is now.
         fresh.stranded = std::mem::take(&mut self.stranded);
+        fresh.password_discarded = self.password_discarded;
         fresh.known_pages = self.known_pages.take();
         fresh.snapshot = self.snapshot.clone();
         fresh.close_requested = self.close_requested;

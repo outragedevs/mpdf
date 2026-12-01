@@ -677,6 +677,10 @@ const LOCAL_DE: &[(&str, &str)] = &[
     ("the same file is open in another tab", "dieselbe Datei ist in einem anderen Tab geöffnet"),
     ("a document open in another tab saves under that name", "ein Dokument in einem anderen Tab wird unter diesem Namen gespeichert"),
     (
+        "What was typed in a password field was discarded, as the field was removed, closed or could no longer be identified.",
+        "Die Eingabe in einem Passwortfeld wurde verworfen, weil das Feld entfernt, geschlossen oder nicht mehr eindeutig erkannt wurde.",
+    ),
+    (
         "PdfCraft works offline. No telemetry, no account, and no cloud processing.",
         "PdfCraft funktioniert offline. Keine Telemetrie, kein Konto und keine Cloud-Verarbeitung.",
     ),

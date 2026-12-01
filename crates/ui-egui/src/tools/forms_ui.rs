@@ -65,6 +65,9 @@ pub struct Focus {
     /// through another view: [`follow_draft`] finds the widget again by this. `None`: not
     /// known, and `widget` stands.
     pub(crate) at: Option<ObjRef>,
+    /// The field is a password field, or was one at any time since the editor opened: what is
+    /// typed is drawn masked, and is never set aside, where it would be shown and could be copied.
+    pub(crate) password: bool,
 }
 
 /// A drop-down's open list: the first item shown, the item the keys or the pointer are on, and
@@ -380,6 +383,7 @@ pub(crate) fn open_focus(f: &FormField, widget: usize) -> Focus {
         had_focus: false,
         base: Some((draft_text(f), f.value.clone())),
         at: f.widgets.get(widget).map(|w| w.obj),
+        password: f.has(field_flags::PASSWORD),
     }
 }
 
@@ -417,7 +421,8 @@ pub(crate) fn typed_text(focus: &Focus) -> String {
 /// hidden or read-only by now closes as it does when it loses the focus, queueing what was
 /// typed. One that is gone closes, as there is nothing left to write to, and so does one whose
 /// widget is gone (its page was deleted) though the field has others: what was typed there is
-/// not written anywhere, and is set aside in `stranded` for the person to see.
+/// not written anywhere, and is set aside in `stranded` for the person to see; a password is
+/// discarded, which the notice bar says.
 ///
 /// The editor names its widget by its place among the field's widgets, which is another widget
 /// once one before it went with its page: the widget is found again by its object. With the
@@ -443,7 +448,9 @@ pub(crate) fn follow_draft(
         None => Some(focus.widget),
     });
     let (Some(f), Some(widget)) = (field, widget) else {
-        if typed {
+        if typed && focus.password {
+            view.password_discarded |= !focus.text.is_empty();
+        } else if typed {
             crate::page_moves::strand(stranded, &typed_text(&focus));
         }
         return;
@@ -454,6 +461,7 @@ pub(crate) fn follow_draft(
         (name, if here && by_name { Some(f.obj) } else { obj }, if here { widget } else { was })
     });
     focus.widget = widget;
+    focus.password |= f.has(field_flags::PASSWORD);
     focus.obj = focus.obj.map(|_| f.obj);
     focus.at = focus.at.and_then(|_| f.widgets.get(widget).map(|w| w.obj));
     let now = (draft_text(f), f.value.clone());
@@ -1371,7 +1379,8 @@ pub(crate) fn overlay(
                     let frame = TextFrame::of(&xf, info, page, w, rect);
                     let turned = frame.turn != 0;
                     let upright = frame.upright;
-                    let password = f.has(field_flags::PASSWORD);
+                    fx.password |= f.has(field_flags::PASSWORD);
+                    let password = fx.password;
                     // Wraps (inside the 3 px side margins) at the width the size was fitted to:
                     // the box less 3 pt each side, scaled.
                     let wrap = (upright.width() - 6.0 * zoom).max(1.0);
@@ -1753,6 +1762,7 @@ mod tests {
             had_focus: false,
             base: None,
             at: None,
+            password: false,
         }
     }
 

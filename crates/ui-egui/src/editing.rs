@@ -1509,6 +1509,7 @@ mod revert_draft_tests {
             had_focus: false,
             base: None,
             at: None,
+            password: false,
         }
     }
 
