@@ -6,9 +6,15 @@
 //! code does not know, and so does every part of the tree that can't be read. Nothing is
 //! written again from a list of pairs: that would drop what the list does not hold.
 //!
-//! The walks are bounded by [`MAX_DEPTH`] and never enter a node twice.
+//! An object is changed where it is only when nothing but this tree refers to it
+//! ([`Owners`]). A node or an array that another tree of the name dictionary, or any other
+//! object of the file, refers to as well is left as it is for them, and the tree gets a copy
+//! with the change: the other owner's pairs and `/Limits` stay what they were.
+//!
+//! The walks are bounded by a depth ([`MAX_DEPTH`] unless the caller names one) and never
+//! enter a node twice.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use pdfcraft_cos::{CosError, Dict, Document, ObjRef, Object, PdfString};
 
@@ -53,17 +59,13 @@ pub fn remove_all(doc: &mut Document, tree: &[u8], mut take: impl FnMut(&[u8], &
     let Some(slot) = tree_slot(doc, tree) else { return Ok(Vec::new()) };
     let mut out = Vec::new();
     let mut taking = |key: &[u8], value: &Object| {
-        let yes = take(key, value);
-        if yes {
+        if take(key, value) {
             out.push((key.to_vec(), value.clone()));
+            return Visit::Take;
         }
-        yes
+        Visit::Keep
     };
-    match prune(doc, &slot, 0, &mut HashSet::new(), &mut taking)?.node {
-        Pruned::Kept => {}
-        Pruned::Now(node) => set_tree(doc, tree, Some(node))?,
-        Pruned::Gone => set_tree(doc, tree, None)?,
-    }
+    walk(doc, tree, &slot, MAX_DEPTH, &mut taking)?;
     Ok(out)
 }
 
@@ -84,27 +86,24 @@ pub fn remove(doc: &mut Document, tree: &[u8], is: impl Fn(&[u8]) -> bool) -> Re
 /// False when the tree has no such pair.
 pub fn replace(doc: &mut Document, tree: &[u8], is: impl Fn(&[u8]) -> bool, value: Object) -> Result<bool, CosError> {
     let Some(slot) = tree_slot(doc, tree) else { return Ok(false) };
-    let mut path = Vec::new();
-    let Some(at) = find(doc, &slot, 0, 0, &mut HashSet::new(), &is, &mut path) else { return Ok(false) };
-    let Some(mut leaf) = path.last().map(|level| level.dict.clone()) else { return Ok(false) };
-    let mut names = array(doc, &leaf, b"Names").unwrap_or_default();
-    let Some(old) = names.get_mut(at.saturating_add(1)) else { return Ok(false) };
-    *old = value;
-    put_array(doc, &mut leaf, b"Names", names);
-    if let Some(root) = write_back(doc, &path, leaf, None)? {
-        set_tree(doc, tree, Some(root))?;
-    }
-    Ok(true)
+    let mut value = Some(value);
+    let mut putting = |key: &[u8], _: &Object| match value.take_if(|_| is(key)) {
+        Some(value) => Visit::Put(value),
+        None => Visit::Keep,
+    };
+    walk(doc, tree, &slot, MAX_DEPTH, &mut putting)?;
+    Ok(value.is_none())
 }
 
-/// Put the pair `key`, `value` into the tree, in the leaf `key` belongs to by the `/Limits` of
-/// the nodes above it, at its place among that leaf's keys; a pair of the same key there gets
-/// the value instead. `/Limits` is widened up the chain where the key lies outside it. A
-/// document with no such tree gets one.
+/// Put the pair `key`, `value` into the tree. A pair of that key, wherever the tree has it,
+/// gets the value instead. Otherwise the pair goes into the leaf `key` belongs to by the
+/// `/Limits` of the nodes above it, at its place among that leaf's keys, and `/Limits` is
+/// widened up the chain where the key lies outside it. A document with no such tree gets one.
 ///
 /// Refused, with nothing changed, when the tree has no one place for the key: a node that is no
 /// dictionary, a `/Names` or `/Kids` that is no array, kids that are no nodes, a branch that is
-/// too deep or comes back to itself, or a leaf whose keys can't be read.
+/// too deep or comes back to itself, a leaf whose keys can't be read, or a place the tree
+/// lists twice.
 pub fn insert(doc: &mut Document, tree: &[u8], key: Vec<u8>, value: Object) -> Result<(), NameTreeError> {
     let slot = tree_slot(doc, tree).filter(|slot| !matches!(doc.resolve(slot).as_ref(), Object::Null));
     let Some(slot) = slot else {
@@ -113,11 +112,20 @@ pub fn insert(doc: &mut Document, tree: &[u8], key: Vec<u8>, value: Object) -> R
         let leaf = doc.add(leaf);
         return Ok(set_tree(doc, tree, Some(Object::Ref(leaf)))?);
     };
+    // The key may be in another node than its limits lead to (a root with pairs and kids, keys
+    // out of order, limits that are wrong): a second pair of it would make two of one name.
+    let mut value = Some(value);
+    let mut putting = |k: &[u8], _: &Object| match value.take_if(|_| k == key.as_slice()) {
+        Some(value) => Visit::Put(value),
+        None => Visit::Keep,
+    };
+    walk(doc, tree, &slot, MAX_DEPTH, &mut putting)?;
+    let Some(value) = value else { return Ok(()) };
     let added = key.clone();
     // Down to the leaf, by the limits of the kids.
     let mut path: Vec<Level> = Vec::new();
     let mut seen = HashSet::new();
-    let (mut node, mut at) = (slot, 0);
+    let (mut node, mut at) = (slot.clone(), 0);
     let mut leaf = loop {
         if path.len() > MAX_DEPTH || node.as_ref().is_some_and(|r| !seen.insert(r)) {
             return Err(NameTreeError::Shape("a branch that is too deep or leads back to itself"));
@@ -139,19 +147,158 @@ pub fn insert(doc: &mut Document, tree: &[u8], key: Vec<u8>, value: Object) -> R
         let [k, _] = pair else { return Err(NameTreeError::Shape("a name with nothing after it")) };
         keys.push(key_of(doc, k).ok_or(NameTreeError::Shape("a name that is no text"))?);
     }
-    if let Some(same) = keys.iter().position(|k| *k == key) {
-        if let Some(old) = names.get_mut(same.saturating_mul(2).saturating_add(1)) {
-            *old = value;
-        }
-    } else {
-        let before = keys.iter().position(|k| *k > key).unwrap_or(keys.len()).saturating_mul(2).min(names.len());
-        names.splice(before..before, [Object::String(PdfString::literal(key)), value]);
+    let owners = Owners::of(doc, &slot, MAX_DEPTH);
+    // Guard: a node or an array on the way that the tree lists twice is two places for the key.
+    // Changed where it is, only one of its parents would widen its limits; given a copy, the
+    // other would keep the one without the key.
+    let last = path.len().saturating_sub(1);
+    let twice = path.iter().enumerate().any(|(i, level)| {
+        let list = level.dict.get(if i == last { &b"Names"[..] } else { b"Kids" });
+        [level.slot.as_ref(), list.and_then(Object::as_ref)].into_iter().flatten().any(|r| owners.times(r) > 1)
+    });
+    if twice {
+        return Err(NameTreeError::Shape("a part that is in it twice"));
     }
-    put_array(doc, &mut leaf, b"Names", names);
-    if let Some(root) = write_back(doc, &path, leaf, Some(&added))? {
+    let before = keys.iter().position(|k| *k > key).unwrap_or(keys.len()).saturating_mul(2).min(names.len());
+    names.splice(before..before, [Object::String(PdfString::literal(key)), value]);
+    put_array(doc, &owners, &mut leaf, b"Names", names);
+    if let Some(root) = write_back(doc, &owners, &path, leaf, &added)? {
         set_tree(doc, tree, Some(root))?;
     }
     Ok(())
+}
+
+/// What a walk does with a pair it is shown.
+enum Visit {
+    Keep,
+    /// The pair leaves its leaf.
+    Take,
+    /// The pair gets this value.
+    Put(Object),
+}
+
+/// Show `visit` every pair of the tree in `slot`, the name dictionary's `tree`, no deeper than
+/// `depth`, and do with each what it says ([`Edit::prune`]).
+fn walk(doc: &mut Document, tree: &[u8], slot: &Object, depth: usize, visit: &mut dyn FnMut(&[u8], &Object) -> Visit) -> Result<(), CosError> {
+    let mut edit = Edit { root: slot.clone(), depth, owners: None, started: HashSet::new(), nodes: HashMap::new(), lists: HashMap::new(), visit };
+    match edit.prune(doc, slot, 0)?.node {
+        Pruned::Kept => Ok(()),
+        Pruned::Now(node) => set_tree(doc, tree, Some(node)),
+        Pruned::Gone => set_tree(doc, tree, None),
+    }
+}
+
+/// Which of the objects a tree is made of only that tree refers to, so that changing one where
+/// it is changes nothing for anyone else.
+///
+/// Guard: this is what keeps an edit inside its tree. A file may give two trees one node or one
+/// `/Names` array, or refer to a node from a dictionary of its own; written where it is, the
+/// change would show there too, with the other tree's `/Limits` no longer true. An object is
+/// the tree's own when every reference to it in the whole file is one the tree's walk comes
+/// by, and every node or array holding such a reference is the tree's own in turn (a node
+/// under one that is shared is reached by whoever shares that one).
+struct Owners {
+    /// How often the tree itself refers to each object it is made of.
+    inside: HashMap<ObjRef, usize>,
+    ours: HashSet<ObjRef>,
+}
+
+impl Owners {
+    /// Of the tree in `slot`, as far down as an edit goes (`depth`). Reads every object of the
+    /// file once, so it is asked for only when something is about to be written.
+    fn of(doc: &Document, slot: &Object, depth: usize) -> Owners {
+        let mut inside: HashMap<ObjRef, usize> = HashMap::new();
+        // For each object, the objects that hold the references to it (`None`: the name
+        // dictionary, which is where the tree starts).
+        let mut holders: HashMap<ObjRef, Vec<Option<ObjRef>>> = HashMap::new();
+        let mut note = |to: ObjRef, holder: Option<ObjRef>| {
+            let times = inside.entry(to).or_default();
+            *times = times.saturating_add(1);
+            holders.entry(to).or_default().push(holder);
+        };
+        let mut entered = HashSet::new();
+        let mut stack = vec![(slot.clone(), None, 0usize)];
+        while let Some((slot, mut holder, at)) = stack.pop() {
+            if let Some(r) = slot.as_ref() {
+                note(r, holder);
+                if !entered.insert(r) {
+                    continue;
+                }
+                holder = Some(r);
+            }
+            if at > depth {
+                continue;
+            }
+            let node = doc.resolve(&slot);
+            let Some(node) = node.as_dict() else { continue };
+            for key in [&b"Names"[..], b"Kids"] {
+                let Some(list) = node.get(key) else { continue };
+                let mut holder = holder;
+                if let Some(r) = list.as_ref() {
+                    note(r, holder);
+                    if !entered.insert(r) {
+                        continue;
+                    }
+                    holder = Some(r);
+                }
+                if key == b"Kids"
+                    && let Some(kids) = doc.resolve(list).as_array()
+                {
+                    stack.extend(kids.iter().map(|kid| (kid.clone(), holder, at.saturating_add(1))));
+                }
+            }
+        }
+        if inside.is_empty() {
+            return Owners { inside, ours: HashSet::new() };
+        }
+        // Every reference to those objects, anywhere in the file.
+        let mut total: HashMap<ObjRef, usize> = HashMap::with_capacity(inside.len());
+        let mut count = |object: &Object| {
+            let mut stack = vec![object];
+            while let Some(object) = stack.pop() {
+                match object {
+                    Object::Ref(r) if inside.contains_key(r) => {
+                        let times = total.entry(*r).or_default();
+                        *times = times.saturating_add(1);
+                    }
+                    Object::Dict(dict) => stack.extend(dict.iter().map(|(_, value)| value)),
+                    Object::Stream(stream) => stack.extend(stream.dict.iter().map(|(_, value)| value)),
+                    Object::Array(items) => stack.extend(items),
+                    _ => {}
+                }
+            }
+        };
+        for (_, object) in doc.scan_objects() {
+            count(&object);
+        }
+        for (_, value) in doc.trailer().iter() {
+            count(value);
+        }
+        let mut ours: HashSet<ObjRef> = inside.iter().filter(|(r, times)| total.get(r) == Some(times)).map(|(r, _)| *r).collect();
+        // An object held by one that is shared is shared with it, level after level.
+        // Ends: every pass but the last takes at least one object out.
+        loop {
+            let shared_above: Vec<ObjRef> =
+                ours.iter().filter(|r| holders.get(r).is_some_and(|by| by.iter().flatten().any(|holder| !ours.contains(holder)))).copied().collect();
+            if shared_above.is_empty() {
+                break;
+            }
+            for r in shared_above {
+                ours.remove(&r);
+            }
+        }
+        Owners { inside, ours }
+    }
+
+    /// Whether only the tree refers to `r`: it may be changed where it is.
+    fn owns(&self, r: ObjRef) -> bool {
+        self.ours.contains(&r)
+    }
+
+    /// How often the tree itself refers to `r`.
+    fn times(&self, r: ObjRef) -> usize {
+        self.inside.get(&r).copied().unwrap_or(0)
+    }
 }
 
 /// A node on the way from the root to a leaf: how its parent holds it (a reference, or the
@@ -163,16 +310,19 @@ struct Level {
 }
 
 /// What became of a node pairs were taken out of.
+#[derive(Clone)]
 enum Pruned {
     /// It is the object it was (changed where it stands, if it had to be).
     Kept,
-    /// It was written into its parent, and this stands there now.
+    /// This stands for it in its parent now: the node itself where it is written into its
+    /// parent, a reference to its copy where others refer to the object it was.
     Now(Object),
     /// It holds nothing any more and leaves its parent.
     Gone,
 }
 
-/// A node after [`prune`] went through it.
+/// A node after [`Edit::prune`] went through it.
+#[derive(Clone)]
 struct Walked {
     node: Pruned,
     /// Whether it, or what it states of itself, is no longer what it was.
@@ -182,6 +332,7 @@ struct Walked {
 
 /// The keys under a node, as far as the walk saw them: the least and the greatest, and whether
 /// those are of all the node holds. They are not where a part could not be read.
+#[derive(Clone)]
 struct Held {
     span: Option<Span>,
     whole: bool,
@@ -211,94 +362,181 @@ impl Held {
     }
 }
 
-/// Take the pairs `take` says yes to out of the node in `slot` and of every node under it,
-/// correcting `/Limits` on the way back up. Each node is gone through once, and tells the one
-/// above what it holds, so no part of the tree is read again for the limits.
-fn prune(
-    doc: &mut Document,
-    slot: &Object,
+/// A `/Names` or `/Kids` array after the walk went through it.
+#[derive(Clone)]
+struct Listed {
+    /// What it holds now, when that is no longer what it held.
+    now: Option<Vec<Object>>,
+    /// Whether a node under it changed where it stands.
+    below: bool,
+    held: Held,
+}
+
+impl Listed {
+    fn of(whole: bool) -> Listed {
+        Listed { now: None, below: false, held: Held { span: None, whole } }
+    }
+}
+
+/// One walk through a tree that changes pairs.
+struct Edit<'a> {
+    /// What the name dictionary has for the tree.
+    root: Object,
+    /// How deep the walk goes.
     depth: usize,
-    seen: &mut HashSet<ObjRef>,
-    take: &mut dyn FnMut(&[u8], &Object) -> bool,
-) -> Result<Walked, CosError> {
-    let unread = |whole: bool| Walked { node: Pruned::Kept, changed: false, held: Held { span: None, whole } };
-    if depth > MAX_DEPTH || slot.as_ref().is_some_and(|r| !seen.insert(r)) {
-        return Ok(unread(false));
+    /// Asked for with the first change ([`Owners::of`] reads the whole file).
+    owners: Option<Owners>,
+    /// The nodes and arrays the walk entered.
+    started: HashSet<ObjRef>,
+    /// What became of each node it went through, for the next parent that lists the same one:
+    /// a pair taken out of a node is out of it under every parent, and a node that left one
+    /// parent, or was copied for it, leaves the other or is that copy there too.
+    nodes: HashMap<ObjRef, Walked>,
+    /// The same for an array several nodes refer to.
+    lists: HashMap<ObjRef, Listed>,
+    visit: &'a mut dyn FnMut(&[u8], &Object) -> Visit,
+}
+
+impl Edit<'_> {
+    fn owners(&mut self, doc: &Document) -> &Owners {
+        self.owners.get_or_insert_with(|| Owners::of(doc, &self.root, self.depth))
     }
-    let resolved = doc.resolve(slot);
-    let Some(was) = resolved.as_dict() else { return Ok(unread(matches!(resolved.as_ref(), Object::Null))) };
-    let mut node = was.clone();
-    let mut held = Held { span: None, whole: true };
-    let mut touched = false;
-    match node.get(b"Names").map(|n| doc.resolve(n)).as_deref() {
-        None | Some(Object::Null) => {}
-        Some(Object::Array(pairs)) => {
-            let mut kept = Vec::with_capacity(pairs.len());
-            for pair in pairs.chunks(2) {
-                let key = match pair {
-                    [k, _] => key_of(doc, k),
-                    _ => None,
-                };
-                match (key, pair) {
-                    (Some(key), [_, value]) if take(&key, value) => continue,
-                    (Some(key), _) => held.add(&key, &key),
-                    (None, _) => held.whole = false,
-                }
-                kept.extend_from_slice(pair);
+
+    /// Do what `visit` says with the pairs of the node in `slot` and of every node under it,
+    /// correcting `/Limits` on the way back up. Each node is gone through once, and tells the
+    /// one above what it holds, so no part of the tree is read again for the limits.
+    fn prune(&mut self, doc: &mut Document, slot: &Object, depth: usize) -> Result<Walked, CosError> {
+        let unread = |whole: bool| Walked { node: Pruned::Kept, changed: false, held: Held { span: None, whole } };
+        if depth > self.depth {
+            return Ok(unread(false));
+        }
+        if let Some(r) = slot.as_ref() {
+            if let Some(done) = self.nodes.get(&r) {
+                return Ok(done.clone());
             }
-            if kept.len() != pairs.len() {
-                touched = true;
-                put_array(doc, &mut node, b"Names", kept);
+            // Entered and not done: the branch leads back to itself.
+            if !self.started.insert(r) {
+                return Ok(unread(false));
             }
         }
-        Some(_) => held.whole = false,
+        let walked = self.prune_entered(doc, slot, depth)?;
+        if let Some(r) = slot.as_ref() {
+            self.nodes.insert(r, walked.clone());
+        }
+        Ok(walked)
     }
-    // A kids array several nodes refer to is gone through for the first of them.
-    let shared = matches!(node.get(b"Kids"), Some(Object::Ref(r)) if !seen.insert(*r));
-    match node.get(b"Kids").map(|k| doc.resolve(k)).as_deref() {
-        _ if shared => held.whole = false,
-        None | Some(Object::Null) => {}
-        Some(Object::Array(kids)) => {
-            let mut kept = Vec::with_capacity(kids.len());
-            let mut changed = false;
-            for kid in kids {
-                let walked = prune(doc, kid, depth.saturating_add(1), seen, take)?;
-                held.join(&walked.held);
-                match walked.node {
-                    Pruned::Kept => {
-                        touched |= walked.changed;
-                        kept.push(kid.clone());
-                    }
-                    Pruned::Now(new) => {
+
+    fn prune_entered(&mut self, doc: &mut Document, slot: &Object, depth: usize) -> Result<Walked, CosError> {
+        let resolved = doc.resolve(slot);
+        let Some(was) = resolved.as_dict() else {
+            return Ok(Walked { node: Pruned::Kept, changed: false, held: Held { span: None, whole: matches!(resolved.as_ref(), Object::Null) } });
+        };
+        let mut node = was.clone();
+        let mut held = Held { span: None, whole: true };
+        let mut touched = false;
+        for key in [&b"Names"[..], b"Kids"] {
+            let listed = self.list(doc, was, key, depth)?;
+            held.join(&listed.held);
+            touched |= listed.below;
+            if let Some(items) = listed.now {
+                touched = true;
+                put_array(doc, self.owners(doc), &mut node, key, items);
+            }
+        }
+        if !touched {
+            return Ok(Walked { node: Pruned::Kept, changed: false, held: held.or_stated(doc, &node) });
+        }
+        if holds_nothing(doc, &node) {
+            // A node left with nothing leaves the tree, unless it has keys of its own: then it
+            // stays, without limits, which a node that holds no key can't state.
+            if only_tree_keys(&node) {
+                return Ok(Walked { node: Pruned::Gone, changed: true, held: Held { span: None, whole: true } });
+            }
+            node.remove(b"Limits");
+        } else if depth > 0 || node.contains(b"Limits") {
+            // The root has no limits (§7.9.6): its own are corrected only where a file wrote them.
+            correct_limits(doc, &mut node, &held);
+        }
+        let held = held.or_stated(doc, &node);
+        Ok(Walked { node: store(doc, self.owners(doc), slot, was, node)?, changed: true, held })
+    }
+
+    /// Go through what `node` has under `key` (`/Names` or `/Kids`). An array several nodes
+    /// refer to is gone through for the first of them, and is for the others what it became.
+    fn list(&mut self, doc: &mut Document, node: &Dict, key: &[u8], depth: usize) -> Result<Listed, CosError> {
+        let Some(value) = node.get(key) else { return Ok(Listed::of(true)) };
+        if let Some(r) = value.as_ref() {
+            if let Some(done) = self.lists.get(&r) {
+                return Ok(done.clone());
+            }
+            if !self.started.insert(r) {
+                return Ok(Listed::of(false));
+            }
+        }
+        let resolved = doc.resolve(value);
+        let listed = match resolved.as_ref() {
+            Object::Null => Listed::of(true),
+            Object::Array(pairs) if key == b"Names" => self.pairs(doc, pairs),
+            Object::Array(kids) => self.kids(doc, kids, depth)?,
+            _ => Listed::of(false),
+        };
+        if let Some(r) = value.as_ref() {
+            self.lists.insert(r, listed.clone());
+        }
+        Ok(listed)
+    }
+
+    fn pairs(&mut self, doc: &Document, pairs: &[Object]) -> Listed {
+        let mut held = Held { span: None, whole: true };
+        let mut kept = Vec::with_capacity(pairs.len());
+        let mut changed = false;
+        for pair in pairs.chunks(2) {
+            let key = match pair {
+                [k, _] => key_of(doc, k),
+                _ => None,
+            };
+            match (key, pair) {
+                (Some(key), [k, value]) => match (self.visit)(&key, value) {
+                    Visit::Take => {
                         changed = true;
-                        kept.push(new);
+                        continue;
                     }
-                    Pruned::Gone => changed = true,
+                    Visit::Put(new) => {
+                        changed = true;
+                        held.add(&key, &key);
+                        kept.extend([k.clone(), new]);
+                        continue;
+                    }
+                    Visit::Keep => held.add(&key, &key),
+                },
+                _ => held.whole = false,
+            }
+            kept.extend_from_slice(pair);
+        }
+        Listed { now: changed.then_some(kept), below: false, held }
+    }
+
+    fn kids(&mut self, doc: &mut Document, kids: &[Object], depth: usize) -> Result<Listed, CosError> {
+        let mut held = Held { span: None, whole: true };
+        let mut kept = Vec::with_capacity(kids.len());
+        let (mut changed, mut below) = (false, false);
+        for kid in kids {
+            let walked = self.prune(doc, kid, depth.saturating_add(1))?;
+            held.join(&walked.held);
+            match walked.node {
+                Pruned::Kept => {
+                    below |= walked.changed;
+                    kept.push(kid.clone());
                 }
-            }
-            if changed {
-                touched = true;
-                put_array(doc, &mut node, b"Kids", kept);
+                Pruned::Now(new) => {
+                    changed = true;
+                    kept.push(new);
+                }
+                Pruned::Gone => changed = true,
             }
         }
-        Some(_) => held.whole = false,
+        Ok(Listed { now: changed.then_some(kept), below, held })
     }
-    if !touched {
-        return Ok(Walked { node: Pruned::Kept, changed: false, held: held.or_stated(doc, &node) });
-    }
-    if holds_nothing(doc, &node) {
-        // A node left with nothing leaves the tree, unless it has keys of its own: then it
-        // stays, without limits, which a node that holds no key can't state.
-        if only_tree_keys(&node) {
-            return Ok(Walked { node: Pruned::Gone, changed: true, held: Held { span: None, whole: true } });
-        }
-        node.remove(b"Limits");
-    } else if depth > 0 || node.contains(b"Limits") {
-        // The root has no limits (§7.9.6): its own are corrected only where a file wrote them.
-        correct_limits(doc, &mut node, &held);
-    }
-    let held = held.or_stated(doc, &node);
-    Ok(Walked { node: store(doc, slot, was, node)?, changed: true, held })
 }
 
 /// Give `node` the `/Limits` of what it now holds. Over a part that could not be read they are
@@ -319,33 +557,33 @@ fn correct_limits(doc: &Document, node: &mut Dict, held: &Held) {
     }
 }
 
-/// Write the changed `node` where the node in `slot` stands.
-fn store(doc: &mut Document, slot: &Object, was: &Dict, node: Dict) -> Result<Pruned, CosError> {
+/// Write the changed `node` where the node in `slot` stands: into the object it is, when only
+/// this tree refers to that; else into a copy, which the parent then refers to, the object
+/// staying what it was for whoever else refers to it.
+fn store(doc: &mut Document, owners: &Owners, slot: &Object, was: &Dict, node: Dict) -> Result<Pruned, CosError> {
     match slot {
-        Object::Ref(r) => {
-            if node != *was {
-                doc.update_dict(*r, |d| *d = node)?;
-            }
+        Object::Ref(_) if node == *was => Ok(Pruned::Kept),
+        Object::Ref(r) if owners.owns(*r) => {
+            doc.update_dict(*r, |d| *d = node)?;
             Ok(Pruned::Kept)
         }
+        Object::Ref(_) => Ok(Pruned::Now(Object::Ref(doc.add(node)))),
         _ => Ok(Pruned::Now(Object::Dict(node))),
     }
 }
 
-/// Write the changed `leaf`, the last node of `path`, and with a key `added` to it widen the
+/// Write the changed `leaf`, the last node of `path`, with the key `added` to it, and widen the
 /// `/Limits` of it and of every node above it to hold that key. Returns what is to stand for
 /// the root in the name dictionary, when that is no longer what stands there (a root written
-/// into the dictionary itself).
-fn write_back(doc: &mut Document, path: &[Level], leaf: Dict, added: Option<&[u8]>) -> Result<Option<Object>, CosError> {
+/// into the dictionary itself, or the copy of one that others refer to).
+fn write_back(doc: &mut Document, owners: &Owners, path: &[Level], leaf: Dict, added: &[u8]) -> Result<Option<Object>, CosError> {
     let mut node = leaf;
     for (i, level) in path.iter().enumerate().rev() {
         // The root has no limits (§7.9.6): its own are widened only where a file wrote them.
-        if let Some(key) = added
-            && (i > 0 || node.contains(b"Limits"))
-        {
-            widen_limits(doc, &mut node, key);
+        if i > 0 || node.contains(b"Limits") {
+            widen_limits(doc, &mut node, added);
         }
-        let now = match store(doc, &level.slot, &level.dict, node)? {
+        let now = match store(doc, owners, &level.slot, &level.dict, node)? {
             Pruned::Now(now) => Some(now),
             _ => None,
         };
@@ -358,7 +596,7 @@ fn write_back(doc: &mut Document, path: &[Level], leaf: Dict, added: Option<&[u8
             if let Some(kid) = kids.get_mut(level.at) {
                 *kid = now;
             }
-            put_array(doc, &mut node, b"Kids", kids);
+            put_array(doc, owners, &mut node, b"Kids", kids);
         }
     }
     // An empty path: nothing was changed.
@@ -437,40 +675,6 @@ fn kid_for(doc: &Document, kids: &[Object], key: &[u8]) -> Option<usize> {
     at_or_before.or(first_with_keys).or(first_node)
 }
 
-/// Where the first pair whose key `is` says yes to stands: `path` gets the nodes from the root
-/// to its leaf, and the index of its key in that leaf's `/Names` is returned.
-fn find(
-    doc: &Document,
-    slot: &Object,
-    at: usize,
-    depth: usize,
-    seen: &mut HashSet<ObjRef>,
-    is: &dyn Fn(&[u8]) -> bool,
-    path: &mut Vec<Level>,
-) -> Option<usize> {
-    if depth > MAX_DEPTH || slot.as_ref().is_some_and(|r| !seen.insert(r)) {
-        return None;
-    }
-    let dict = doc.resolve(slot).as_dict()?.clone();
-    let names = array(doc, &dict, b"Names").unwrap_or_default();
-    let kids = array(doc, &dict, b"Kids").unwrap_or_default();
-    path.push(Level { slot: slot.clone(), dict, at });
-    for (i, pair) in names.chunks(2).enumerate() {
-        if let [k, _] = pair
-            && key_of(doc, k).is_some_and(|k| is(&k))
-        {
-            return Some(i.saturating_mul(2));
-        }
-    }
-    for (i, kid) in kids.iter().enumerate() {
-        if let Some(found) = find(doc, kid, i, depth.saturating_add(1), seen, is, path) {
-            return Some(found);
-        }
-    }
-    path.pop();
-    None
-}
-
 /// Whether `node` holds no pair and no kid. What is under `/Names` or `/Kids` and can't be read
 /// counts as something.
 fn holds_nothing(doc: &Document, node: &Dict) -> bool {
@@ -511,9 +715,11 @@ fn strict_array(doc: &Document, node: &Dict, key: &[u8]) -> Result<Vec<Object>, 
 }
 
 /// Give `node` the array `items` under `key`: in the object the node refers to for it, when it
-/// does, so the node keeps its reference.
-fn put_array(doc: &mut Document, node: &mut Dict, key: &[u8], items: Vec<Object>) {
+/// does and only this tree refers to that object, so the node keeps its reference; else in the
+/// node itself, the object staying what it was for whoever else refers to it.
+fn put_array(doc: &mut Document, owners: &Owners, node: &mut Dict, key: &[u8], items: Vec<Object>) {
     if let Some(Object::Ref(r)) = node.get(key)
+        && owners.owns(*r)
         && doc.get(*r).as_array().is_some()
     {
         doc.set(*r, Object::Array(items));

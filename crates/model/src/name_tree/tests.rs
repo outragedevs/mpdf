@@ -58,6 +58,11 @@ fn pair(low: &str, high: &str) -> Option<(String, String)> {
 /// Every pair of the tree in order, checked as a strict reader needs it: the keys ascend, and
 /// every node under the root that holds a key states exactly its least and greatest one.
 fn pairs(doc: &Document) -> Vec<(String, i64)> {
+    pairs_in(doc, TREE)
+}
+
+/// [`pairs`] of the name dictionary's tree `tree`.
+fn pairs_in(doc: &Document, tree: &[u8]) -> Vec<(String, i64)> {
     fn walk(doc: &Document, node: &Dict, root: bool, out: &mut Vec<(String, i64)>) {
         let from = out.len();
         for p in array(doc, node, b"Names").unwrap_or_default().chunks(2) {
@@ -73,7 +78,7 @@ fn pairs(doc: &Document) -> Vec<(String, i64)> {
         }
     }
     let mut out = Vec::new();
-    let slot = tree_slot(doc, TREE);
+    let slot = tree_slot(doc, tree);
     if let Some(root) = slot.as_ref().and_then(|s| doc.resolve(s).as_dict().cloned()) {
         walk(doc, &root, true, &mut out);
     }
@@ -316,4 +321,215 @@ fn limits_over_a_part_that_cant_be_read_are_not_made_narrower() {
     assert!(remove(&mut doc, TREE, is("a")).unwrap().is_some());
     assert_eq!(dict(&doc, 3).get(b"Kids").and_then(Object::as_array).map(Vec::len), Some(1), "the emptied leaf left");
     assert_eq!(limits_of(&doc, 3), pair("a", "z"));
+}
+
+/// The objects 1 to `count` as they are now, to see later that none of them changed.
+fn objects(doc: &Document, count: u32) -> Vec<Arc<Object>> {
+    (1..=count).map(|n| doc.get(ObjRef::new(n, 0))).collect()
+}
+
+fn text(key: &str) -> Object {
+    Object::String(PdfString::literal(key.as_bytes().to_vec()))
+}
+
+fn save_and_reopen(doc: &Document) -> Document {
+    let bytes = pdfcraft_cos::write_incremental(doc, &pdfcraft_cos::SaveOptions::default()).unwrap();
+    Document::open(Arc::new(bytes)).unwrap()
+}
+
+/// Two trees whose leaves refer to one `/Names` array. Taking a pair out of one tree wrote the
+/// array where it was: the pair was gone from the other tree too, whose leaf went on stating
+/// limits it no longer held. The edited leaf gets an array of its own.
+#[test]
+fn an_array_two_trees_refer_to_is_changed_for_one_of_them() {
+    let mut doc = build(&[
+        "<< /Type /Catalog /Names << /Templates 2 0 R /Pages 3 0 R >> >>",
+        "<< /Names 4 0 R /Note (templates) >>",
+        "<< /Kids [5 0 R] >>",
+        "[(a) 1 (b) 2 (c) 3]",
+        "<< /Limits [(a) (c)] /Names 4 0 R >>",
+    ]);
+    let before = objects(&doc, 5);
+    assert_eq!(remove(&mut doc, TREE, is("c")).unwrap(), Some((b"c".to_vec(), Object::Int(3))));
+    assert_eq!(keys(&doc), "a b");
+    assert_eq!(objects(&doc, 5)[2..], before[2..], "the other tree, and the array it reads, are what they were");
+    assert_eq!(pairs_in(&doc, b"Pages"), [("a".into(), 1), ("b".into(), 2), ("c".into(), 3)], "with limits that are true");
+    assert_eq!(dict(&doc, 2).get(b"Names"), Some(&Object::Array(vec![text("a"), Object::Int(1), text("b"), Object::Int(2)])), "an array of its own");
+    assert_eq!(note(&doc, 2), "templates", "the node is the object it was: only this tree refers to it");
+    // Putting a pair in and giving one a value leave the other tree alone as well.
+    for edit in 0..2 {
+        let mut doc = build(&[
+            "<< /Type /Catalog /Names << /Templates 2 0 R /Pages 3 0 R >> >>",
+            "<< /Names 4 0 R /Note (templates) >>",
+            "<< /Kids [5 0 R] >>",
+            "[(a) 1 (b) 2 (c) 3]",
+            "<< /Limits [(a) (c)] /Names 4 0 R >>",
+        ]);
+        if edit == 0 {
+            insert(&mut doc, TREE, b"z".to_vec(), Object::Int(9)).unwrap();
+            assert_eq!(keys(&doc), "a b c z");
+        } else {
+            assert!(replace(&mut doc, TREE, is("b"), Object::Int(9)).unwrap());
+            assert_eq!(lookup(&doc, "b"), Some(9));
+        }
+        assert_eq!(objects(&doc, 5)[2..], before[2..]);
+        assert_eq!(pairs_in(&doc, b"Pages"), [("a".into(), 1), ("b".into(), 2), ("c".into(), 3)]);
+    }
+}
+
+/// A leaf that a dictionary outside the name trees refers to as well: the tree gets a copy
+/// with the change, and the object stays what it was for the other. The copy is the tree's
+/// own, and is changed where it is from then on. An incremental save holds all of it.
+#[test]
+fn a_node_another_object_refers_to_is_copied_for_the_tree() {
+    let mut doc = build(&[
+        "<< /Type /Catalog /Names << /Templates 2 0 R >> /Private << /Keep 4 0 R >> >>",
+        "<< /Kids [3 0 R 4 0 R] /Note (root) >>",
+        "<< /Limits [(a) (b)] /Names [(a) 1 (b) 2] >>",
+        "<< /Limits [(m) (p)] /Names 5 0 R /Note (shared) >>",
+        "[(m) 5 (p) 6]",
+    ]);
+    let before = objects(&doc, 5);
+    assert!(remove(&mut doc, TREE, is("p")).unwrap().is_some());
+    assert_eq!(objects(&doc, 5)[3..], before[3..], "the leaf and its array are what they were for the other object");
+    let kids = dict(&doc, 2).get(b"Kids").and_then(Object::as_array).cloned().unwrap();
+    let copy = kids[1].as_ref().unwrap();
+    assert_eq!(
+        (note(&doc, 2), kids[0].clone(), copy.num > 5),
+        ("root".into(), Object::Ref(ObjRef::new(3, 0)), true),
+        "the root is changed where it is"
+    );
+    assert_eq!(note(&doc, copy.num), "shared", "the copy has the node's own keys");
+    assert_eq!((keys(&doc).as_str(), limits_of(&doc, copy.num)), ("a b m", pair("m", "m")));
+    // The copy is this tree's alone: no second copy for the next change.
+    insert(&mut doc, TREE, b"n".to_vec(), Object::Int(7)).unwrap();
+    assert!(replace(&mut doc, TREE, is("m"), Object::Int(8)).unwrap());
+    assert_eq!(dict(&doc, 2).get(b"Kids").and_then(Object::as_array), Some(&kids));
+    assert_eq!(pairs(&doc), [("a".into(), 1), ("b".into(), 2), ("m".into(), 8), ("n".into(), 7)]);
+    assert_eq!(objects(&doc, 5)[3..], before[3..]);
+    let saved = save_and_reopen(&doc);
+    assert_eq!(pairs(&saved), [("a".into(), 1), ("b".into(), 2), ("m".into(), 8), ("n".into(), 7)]);
+    assert_eq!(objects(&saved, 5)[3..], before[3..]);
+}
+
+/// One root for two trees, as a file that shows and hides templates may have it: a pair put
+/// into one is not in the other, and one taken out of the other stays in the first.
+#[test]
+fn one_root_under_two_names_is_two_trees_after_a_change() {
+    let mut doc = build(&["<< /Type /Catalog /Names << /Templates 2 0 R /Pages 2 0 R >> >>", "<< /Names [(a) 1 (b) 2] /Note (both) >>"]);
+    insert(&mut doc, TREE, b"c".to_vec(), Object::Int(3)).unwrap();
+    assert_eq!((keys(&doc).as_str(), pairs_in(&doc, b"Pages").len()), ("a b c", 2));
+    assert_eq!(remove(&mut doc, b"Pages", is("a")).unwrap(), Some((b"a".to_vec(), Object::Int(1))));
+    assert_eq!((keys(&doc).as_str(), pairs_in(&doc, b"Pages")), ("a b c", vec![("b".into(), 2)]));
+    let names = dict(&doc, 1).get(b"Names").and_then(Object::as_dict).cloned().unwrap();
+    assert_eq!(names.reference(b"Pages"), Some(ObjRef::new(2, 0)), "the tree left alone with the root keeps it");
+    assert_ne!(names.reference(TREE), Some(ObjRef::new(2, 0)));
+    assert_eq!(note(&doc, names.reference(TREE).unwrap().num), "both");
+}
+
+/// A branch two trees share, with nodes and arrays under it that only the branch refers to:
+/// those are shared with it. Nothing under the other tree changes, down to the last array.
+#[test]
+fn what_lies_under_a_shared_node_is_shared_with_it() {
+    let mut doc = build(&[
+        "<< /Type /Catalog /Names << /Templates 2 0 R /Dests 3 0 R >> >>",
+        "<< /Kids [4 0 R] /Note (templates) >>",
+        "<< /Kids [4 0 R] >>",
+        "<< /Limits [(a) (z)] /Kids 5 0 R /Note (branch) >>",
+        "[6 0 R 7 0 R]",
+        "<< /Limits [(a) (b)] /Names 8 0 R /Note (leaf) >>",
+        "<< /Limits [(y) (z)] /Names [(y) 3 (z) 4] >>",
+        "[(a) 1 (b) 2]",
+    ]);
+    let before = objects(&doc, 8);
+    assert!(remove(&mut doc, TREE, is("b")).unwrap().is_some());
+    assert_eq!(objects(&doc, 8)[2..], before[2..]);
+    assert_eq!(pairs_in(&doc, b"Dests"), [("a".into(), 1), ("b".into(), 2), ("y".into(), 3), ("z".into(), 4)]);
+    assert_eq!((pairs(&doc), note(&doc, 2)), (vec![("a".into(), 1), ("y".into(), 3), ("z".into(), 4)], "templates".into()));
+    insert(&mut doc, TREE, b"c".to_vec(), Object::Int(5)).unwrap();
+    assert!(replace(&mut doc, TREE, is("z"), Object::Int(6)).unwrap());
+    remove_all(&mut doc, TREE, |key, _| key == b"y").unwrap();
+    assert_eq!(pairs(&doc), [("a".into(), 1), ("c".into(), 5), ("z".into(), 6)]);
+    assert_eq!(objects(&doc, 8)[2..], before[2..]);
+    let saved = save_and_reopen(&doc);
+    assert_eq!(pairs(&saved), [("a".into(), 1), ("c".into(), 5), ("z".into(), 6)]);
+    assert_eq!(pairs_in(&saved, b"Dests"), [("a".into(), 1), ("b".into(), 2), ("y".into(), 3), ("z".into(), 4)]);
+}
+
+/// A leaf two branches of one tree list, and a `/Kids` array two branches refer to: the pair
+/// leaves the tree under both, both state the limits of what is left, and the emptied leaf
+/// leaves both. It stayed under the second, with the pair, or with limits that were stale.
+#[test]
+fn a_kid_listed_twice_is_changed_under_both_parents() {
+    let twice = [
+        "<< /Type /Catalog /Names << /Templates 2 0 R >> >>",
+        "<< /Kids [3 0 R 4 0 R] >>",
+        "<< /Limits [(a) (b)] /Kids [5 0 R] >>",
+        "<< /Limits [(a) (b)] /Kids [5 0 R] >>",
+        "<< /Limits [(a) (b)] /Names [(a) 1 (b) 2] >>",
+    ];
+    let one_array = [
+        "<< /Type /Catalog /Names << /Templates 2 0 R >> >>",
+        "<< /Kids [3 0 R 4 0 R] >>",
+        "<< /Limits [(a) (b)] /Kids 6 0 R >>",
+        "<< /Limits [(a) (b)] /Kids 6 0 R >>",
+        "<< /Limits [(a) (b)] /Names [(a) 1 (b) 2] >>",
+        "[5 0 R]",
+    ];
+    for objs in [&twice[..], &one_array[..]] {
+        let mut doc = build(objs);
+        assert_eq!(remove_all(&mut doc, TREE, |key, _| key == b"b").unwrap().len(), 1, "offered once");
+        assert_eq!([3, 4, 5].map(|n| limits_of(&doc, n)), [pair("a", "a"), pair("a", "a"), pair("a", "a")], "{objs:?}");
+        assert_eq!((lookup(&doc, "a"), lookup(&doc, "b")), (Some(1), None));
+        assert!(replace(&mut doc, TREE, is("a"), Object::Int(7)).unwrap());
+        assert_eq!(lookup(&doc, "a"), Some(7));
+        // No one place for a new key: refused, with nothing changed.
+        let before = objects(&doc, objs.len() as u32);
+        let error = insert(&mut doc, TREE, b"c".to_vec(), Object::Int(3)).unwrap_err();
+        assert!(matches!(error, NameTreeError::Shape("a part that is in it twice")), "{error}");
+        assert_eq!(objects(&doc, objs.len() as u32), before);
+        // A key the tree has gets the value, under both.
+        insert(&mut doc, TREE, b"a".to_vec(), Object::Int(8)).unwrap();
+        assert_eq!(lookup(&doc, "a"), Some(8));
+        assert!(remove(&mut doc, TREE, is("a")).unwrap().is_some());
+        assert!(!dict(&doc, 1).contains(b"Names"), "nothing is left of the tree: {objs:?}");
+    }
+}
+
+/// A root with pairs of its own next to kids, a leaf whose keys are out of order with one of
+/// them twice, and a leaf that states no limits. A key the tree has anywhere gets the value
+/// where it is (it was put a second time, into the leaf its limits led to); every pair of a
+/// key twice in the tree can be taken; a changed leaf states its limits.
+#[test]
+fn a_key_is_found_where_it_is_and_odd_leaves_are_put_right() {
+    let mut doc = build(&[
+        "<< /Type /Catalog /Names << /Templates 2 0 R >> >>",
+        "<< /Names [(k) 1] /Kids [3 0 R 4 0 R] >>",
+        "<< /Limits [(a) (z)] /Names [(b) 1 (a) 2 (b) 3] >>",
+        "<< /Names [(x) 4 (y) 5] >>",
+    ]);
+    insert(&mut doc, TREE, b"k".to_vec(), Object::Int(9)).unwrap();
+    assert_eq!(dict(&doc, 2).get(b"Names"), Some(&Object::Array(vec![text("k"), Object::Int(9)])));
+    assert_eq!(dict(&doc, 3).get(b"Names").and_then(Object::as_array).map(Vec::len), Some(6), "no second pair of the key");
+    insert(&mut doc, TREE, b"b".to_vec(), Object::Int(7)).unwrap();
+    assert_eq!(dict(&doc, 3).get(b"Names").and_then(Object::as_array).map(|a| [a[1].clone(), a[5].clone()]), Some([Object::Int(7), Object::Int(3)]));
+    assert_eq!(remove_all(&mut doc, TREE, |key, _| key == b"b").unwrap().len(), 2);
+    assert_eq!(limits_of(&doc, 3), pair("a", "a"));
+    assert!(remove(&mut doc, TREE, is("y")).unwrap().is_some());
+    assert_eq!(limits_of(&doc, 4), pair("x", "x"), "limits the file left out");
+}
+
+/// Looking for a pair that is not there writes nothing, also in a tree that shares its nodes.
+#[test]
+fn a_walk_that_changes_no_pair_changes_no_object() {
+    let mut doc = build(&[
+        "<< /Type /Catalog /Names << /Templates 2 0 R /Pages 2 0 R >> >>",
+        "<< /Kids [3 0 R 3 0 R] >>",
+        "<< /Limits [(a) (b)] /Names 4 0 R >>",
+        "[(a) 1 (b) 2]",
+    ]);
+    assert_eq!(remove(&mut doc, TREE, is("nothing")).unwrap(), None);
+    assert!(!replace(&mut doc, TREE, is("nothing"), Object::Int(0)).unwrap());
+    assert!(remove_all(&mut doc, TREE, |_, _| false).unwrap().is_empty());
+    assert!(!doc.is_modified());
 }
