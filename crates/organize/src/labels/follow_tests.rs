@@ -271,17 +271,30 @@ fn keys(doc: &Document) -> Vec<i64> {
     nums(doc).iter().step_by(2).filter_map(Object::as_int).collect()
 }
 
+/// The pairs of the tree that label nothing (a negative key, or a value that is no dictionary),
+/// in key order.
+fn others(doc: &Document) -> Vec<(i64, Object)> {
+    let nums = nums(doc);
+    let mut pairs: Vec<(i64, Object)> = nums.as_chunks::<2>().0.iter().filter_map(|[k, v]| Some((k.as_int()?, v.clone()))).collect();
+    pairs.retain(|(key, value)| !is_range(doc, *key, value));
+    pairs.sort_by_key(|(key, _)| *key);
+    pairs
+}
+
 /// A tree an edit wrote is one a number tree may be: keys ascending through the whole tree,
-/// each once, the first of them page 0, none at or past the page count; every node but the
-/// root holds something and states the `/Limits` of what it and the nodes under it hold. (A
+/// each once, the first of the ranges page 0's, none at or past the page count; every node but
+/// the root holds something and states the `/Limits` of what it and the nodes under it hold. (A
 /// pair with a negative key, which labels nothing and which the file had, is kept before the
 /// others.)
 fn assert_valid(doc: &Document, what: &str) {
     let all = keys(doc);
     assert!(all.windows(2).all(|pair| pair[0] <= pair[1]), "{what}: keys ascend: {all:?}");
+    let other: Vec<i64> = others(doc).into_iter().map(|(key, _)| key).collect();
     let keys: Vec<i64> = all.into_iter().filter(|key| *key >= 0).collect();
     let count = i64::try_from(pages(doc).unwrap().len()).unwrap();
     assert!(keys.windows(2).all(|pair| pair[0] < pair[1]), "{what}: keys ascend: {keys:?}");
+    // Each key is there once, so a key among `other` is no range's.
+    let keys: Vec<i64> = keys.into_iter().filter(|key| !other.contains(key)).collect();
     assert!(keys.first().is_none_or(|first| *first == 0), "{what}: the first range is page 0's: {keys:?}");
     assert!(keys.iter().all(|key| *key < count), "{what}: no range past the {count} pages: {keys:?}");
     let nodes = nodes(doc);
@@ -542,8 +555,8 @@ fn random_edits_keep_the_labels_and_a_valid_tree() {
         "<< /S /D /P (A-) /Type /PageLabel >>",
         "<< /S /r /St 1012880 >>",
     ];
-    let mut compared = 0;
-    for round in 0..600 {
+    let (mut compared, mut kept) = (0, 0);
+    for round in 0..900 {
         let count = 1 + next(9);
         // Ranges: some before page 0's, some twice on a page, some past the pages, out of order.
         let mut entries: Vec<(i64, String)> = Vec::new();
@@ -560,6 +573,14 @@ fn random_edits_keep_the_labels_and_a_valid_tree() {
         }
         if next(8) == 0 {
             entries.push((-3, "(odd)".to_string()));
+        }
+        // Pairs that label nothing, at any key: among the ranges, on one of them, past the pages.
+        if next(2) == 0 {
+            for n in 0..1 + next(4) {
+                let value = [format!("({n})"), format!("[{n}]"), format!("{}", 70 + n), "null".into(), "/Odd".into(), "9999 0 R".into()];
+                let at = next(entries.len() + 1);
+                entries.insert(at, (i64::try_from(next(count + 4)).unwrap(), value[next(6)].clone()));
+            }
         }
         // The tree: one flat array written in the catalog, or nodes of their own under a root
         // (two or three leaves, the first two at times under a branch), each with a key of its
@@ -632,7 +653,14 @@ fn random_edits_keep_the_labels_and_a_valid_tree() {
         let surviving = |doc: &Document| -> Vec<(u32, String)> {
             page_numbers(doc).into_iter().zip(page_labels(doc).unwrap()).filter(|(num, _)| was.contains(num)).collect()
         };
+        let odd: Vec<Object> = others(&original).into_iter().map(|(_, value)| value).collect();
+        kept += usize::from(!odd.is_empty());
         let check_tree = |doc: &Document, edit: &str| {
+            assert_eq!(
+                others(doc).into_iter().map(|(_, value)| value).collect::<Vec<_>>(),
+                odd,
+                "{what}, {edit}: what labels nothing stays, in order"
+            );
             if tree(doc) != tree(&original) {
                 assert_valid(doc, &format!("{what}, {edit}"));
                 assert_eq!(tree(doc).int(b"Mine"), Some(1), "{what}, {edit}: the root keeps its key");
@@ -713,7 +741,70 @@ fn random_edits_keep_the_labels_and_a_valid_tree() {
         assert_eq!(page_labels(&doc).unwrap(), expected(&members), "{what}, inserted at {to}");
         check_tree(&doc, &format!("inserted at {to}"));
     }
-    assert!(compared > 300, "the viewer's reading was compared in {compared} of 600 rounds");
+    assert!(compared > 300 && kept > 300, "the viewer's reading was compared in {compared} of 900 rounds, and {kept} had other pairs");
+}
+
+/// A pair that labels nothing is kept whatever its key: past the pages, at a page that left, on
+/// a key a label takes, and when all labels are removed. Where a label takes its key it goes to
+/// the next free one, so no label is lost to it either.
+#[test]
+fn a_pair_that_labels_nothing_stays_at_any_key() {
+    let page = "<< /Type /Page /Parent 2 0 R >>";
+    let pages = "<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R 6 0 R] /Count 4 /MediaBox [0 0 200 300] >>";
+    let flat = "<< /Nums [0 << /S /r >> 1 (one) 2 << /S /D >> 3 (three) 4 (four) 9 null 50 [1]] >>";
+    let nested =
+        "<< /Kids [<< /Limits [0 1] /Nums [0 << /S /r >> 1 (one)] >> << /Limits [2 50] /Nums [2 << /S /D >> 3 (three) 4 (four) 9 null 50 [1]] >>] >>";
+    for labels in [flat, nested] {
+        let of = || build(&[&format!("<< /Type /Catalog /Pages 2 0 R /PageLabels {labels} >>"), pages, page, page, page, page]);
+        let held = |doc: &Document| others(doc).into_iter().map(|(key, _)| key).collect::<Vec<_>>();
+        let values = |doc: &Document| others(doc).into_iter().map(|(_, value)| value).collect::<Vec<_>>();
+        let was = values(&of());
+        assert_eq!((held(&of()), page_labels(&of()).unwrap()), (vec![1, 3, 4, 9, 50], ["i", "ii", "1", "2"].map(String::from).to_vec()));
+        let check = |doc: &Document, keys: &[i64], labels: &[&str], what: &str| {
+            assert_eq!(
+                (held(doc), page_labels(doc).unwrap()),
+                (keys.to_vec(), labels.iter().map(|l| (*l).to_string()).collect()),
+                "{labels:?} {what}"
+            );
+            assert_eq!(values(doc), was, "{what}");
+            assert_valid(doc, what);
+        };
+        // The second page leaves: its pair would come to the range's key. One past the pages
+        // keeps its key.
+        let mut doc = of();
+        delete_pages(&mut doc, &[1]).unwrap();
+        check(&doc, &[2, 3, 4, 9, 50], &["i", "1", "2"], "deleted");
+        // Pages come to the key of one past them: it makes way, the others need not.
+        let mut doc = of();
+        insert_blank_page(&mut doc, 0, 200.0, 300.0).unwrap();
+        check(&doc, &[2, 4, 5, 9, 50], &["i", "ii", "iii", "1", "2"], "inserted");
+        let mut doc = of();
+        reverse_pages(&mut doc, &[0, 1, 2, 3]).unwrap();
+        check(&doc, &[4, 5, 6, 9, 50], &["2", "1", "ii", "i"], "reversed");
+        // Labels written where it stands, and all labels removed.
+        let mut doc = of();
+        number_pages(&mut doc, 1, 1, LabelStyle::Decimal, "x", 1).unwrap();
+        check(&doc, &[3, 4, 5, 9, 50], &["i", "x1", "1", "2"], "numbered");
+        let mut doc = of();
+        set_page_label_ranges(&mut doc, &[]).unwrap();
+        check(&doc, &[1, 3, 4, 9, 50], &["1", "2", "3", "4"], "removed");
+    }
+    // The page 0 that a tree with ranges shall have, on the key of one.
+    let mut doc = build(&["<< /Type /Catalog /Pages 2 0 R /PageLabels << /Nums [0 (odd) 2 << /S /r >>] >> >>", pages, page, page, page, page]);
+    insert_blank_page(&mut doc, 4, 200.0, 300.0).unwrap();
+    delete_pages(&mut doc, &[4]).unwrap();
+    move_pages(&mut doc, &[3], 0).unwrap();
+    assert_eq!(page_labels(&doc).unwrap(), ["ii", "1", "2", "i"]);
+    assert_eq!(others(&doc).len(), 1);
+    assert_valid(&doc, "page 0");
+    // Nothing but labels: the tree goes with them. An entry that is no pair of the tree stays.
+    for (extra, stays) in [("", false), ("(key) 7", true), ("8", true)] {
+        let labels = format!("<< /Nums [0 << /S /r >> {extra}] >>");
+        let mut doc = build(&[&format!("<< /Type /Catalog /Pages 2 0 R /PageLabels {labels} >>"), pages, page, page, page, page]);
+        set_page_label_ranges(&mut doc, &[]).unwrap();
+        let catalog = doc.get(doc.root().unwrap()).as_dict().cloned().unwrap();
+        assert_eq!(catalog.contains(b"PageLabels"), stays, "{extra}");
+    }
 }
 
 /// What an edit does to the first page of a range.

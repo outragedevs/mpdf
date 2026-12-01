@@ -373,11 +373,21 @@ fn longest_roman(lo: u64, hi: u64) -> u64 {
     head.max(tail).max(middle)
 }
 
-/// Replace all label ranges (an empty list removes `/PageLabels`).
+/// Replace all label ranges. An empty list removes `/PageLabels`, unless its tree holds pairs
+/// that label nothing: those stay in it.
 pub fn set_page_label_ranges(doc: &mut Document, ranges: &[LabelRange]) -> Result<(), OrganizeError> {
     pages_root(doc)?;
     let root = doc.root().ok_or(OrganizeError::NoPageTree)?;
     if ranges.is_empty() {
+        // What the tree holds besides its ranges is not a label to remove: it stays, in a tree
+        // that then labels nothing.
+        if let Some(LabelTree { tree, pairs, other, .. }) = label_tree(doc)? {
+            let kept: Vec<(i64, Value)> =
+                pairs.into_iter().filter(|(key, value)| !is_range(doc, *key, value)).map(|(key, value)| (key, Value::Written(value))).collect();
+            if (other || !kept.is_empty()) && write_label_tree(doc, root, &tree, kept, &|key| key, &too_much_to_edit)? {
+                return Ok(());
+            }
+        }
         doc.update_dict(root, |c| {
             c.remove(b"PageLabels");
         })?;
@@ -506,6 +516,11 @@ impl Shift {
         }
     }
 
+    /// How many pages there were before the change, for a document of `now` pages.
+    fn pages_before(&self, now: usize) -> usize {
+        now.saturating_add(self.removed.len()).saturating_sub(self.inserted.map_or(0, |(_, count)| count))
+    }
+
     /// Where a range that started at page `start` starts now. Never decreasing in `start`, so
     /// ranges keep their order.
     fn start(&self, start: usize) -> usize {
@@ -533,7 +548,7 @@ fn raw_label_pairs(
     left: &mut Work,
     bytes: &mut Bytes,
     seen: &mut HashSet<ObjRef>,
-    pairs: &mut Vec<(i64, Object)>,
+    out: &mut RawPairs,
 ) -> Result<(), NoPairs> {
     if depth > MAX_LABEL_TREE_DEPTH {
         return Err(NoPairs::Unread);
@@ -551,10 +566,15 @@ fn raw_label_pairs(
         let (nums, _) = label_look(doc, nums).map_err(|_| NoPairs::Unread)?;
         if let Some(nums) = nums.as_array() {
             left.pairs(nums.len()).map_err(unread)?;
-            for [key, value] in nums.as_chunks::<2>().0 {
-                let Some(key) = key.as_int() else { continue };
+            let (written, left_over) = nums.as_chunks::<2>();
+            out.other |= !left_over.is_empty();
+            for [key, value] in written {
+                let Some(key) = key.as_int() else {
+                    out.other = true;
+                    continue;
+                };
                 bytes.object(value).map_err(|_| NoPairs::TooMuch)?;
-                pairs.push((key, value.clone()));
+                out.pairs.push((key, value.clone()));
             }
         }
     }
@@ -566,7 +586,7 @@ fn raw_label_pairs(
                 return Err(NoPairs::Unread);
             }
             for kid in kids {
-                raw_label_pairs(doc, kid, depth + 1, left, bytes, seen, pairs)?;
+                raw_label_pairs(doc, kid, depth + 1, left, bytes, seen, out)?;
             }
         }
     }
@@ -581,6 +601,15 @@ enum NoPairs {
     TooMuch,
 }
 
+/// What [`raw_label_pairs`] found.
+#[derive(Default)]
+struct RawPairs {
+    pairs: Pairs,
+    /// Whether a `/Nums` holds anything else: a pair whose key is no integer, or an entry left
+    /// over at its end.
+    other: bool,
+}
+
 /// The pairs of a label tree: each integer key with its value as written.
 type Pairs = Vec<(i64, Object)>;
 
@@ -590,6 +619,8 @@ struct LabelTree {
     tree: Object,
     /// The pairs it holds, in the tree's order with equal keys as the tree has them.
     pairs: Pairs,
+    /// Whether it holds entries that are no such pairs ([`RawPairs::other`]).
+    other: bool,
     /// What a reader that reads up to [`MAX_LABEL_TREE_WORK`] has left after reading it.
     left: usize,
 }
@@ -603,10 +634,10 @@ fn label_tree(doc: &Document) -> Result<Option<LabelTree>, OrganizeError> {
     let Some(root) = doc.root() else { return Ok(None) };
     let catalog = doc.get(root);
     let Some(tree) = catalog.as_dict().and_then(|c| c.get(b"PageLabels")) else { return Ok(None) };
-    let mut pairs = Vec::new();
+    let mut found = RawPairs::default();
     let mut left = Work::new(MAX_LABEL_TREE_WORK);
     let mut bytes = Bytes::new(MAX_LABEL_COPY_BYTES);
-    match raw_label_pairs(doc, tree, 0, &mut left, &mut bytes, &mut HashSet::new(), &mut pairs) {
+    match raw_label_pairs(doc, tree, 0, &mut left, &mut bytes, &mut HashSet::new(), &mut found) {
         Ok(()) => {}
         Err(NoPairs::Unread) => return Ok(None),
         Err(NoPairs::TooMuch) => return Err(too_much_to_copy()),
@@ -614,7 +645,7 @@ fn label_tree(doc: &Document) -> Result<Option<LabelTree>, OrganizeError> {
     // A root written in the catalog is copied once, to stand for the tree while the catalog
     // changes: it was counted with the values it holds, and is counted here for the rest.
     bytes.object(tree).map_err(|_| too_much_to_copy())?;
-    Ok(Some(LabelTree { tree: tree.clone(), pairs, left: left.left() }))
+    Ok(Some(LabelTree { tree: tree.clone(), pairs: found.pairs, other: found.other, left: left.left() }))
 }
 
 /// Whether a pair of the tree is a label range, as the label reader takes it: its key is a
@@ -629,53 +660,75 @@ fn past_the_pages(key: i64, pages: usize) -> bool {
 }
 
 /// The pairs a tree holds once its keys are final, for a document of `pages` pages: in key
-/// order (among equal keys in the order given), one pair to a page index, none for a page that
-/// isn't there. Of two ranges on one page the later one stands, as for readers, and the other
-/// has no page left; a range stands over a pair that labels nothing. Pairs with a negative key
-/// label nothing wherever they are, and all stay. Each pair comes with whether it is a range.
-fn settle(doc: &Document, mut pairs: Vec<(i64, Value)>, pages: usize) -> Vec<(i64, Value, bool)> {
-    pairs.sort_by_key(|(key, _)| *key);
-    let mut settled: Vec<(i64, Value, bool)> = Vec::with_capacity(pairs.len());
-    for (key, value) in pairs {
-        if past_the_pages(key, pages) {
-            continue;
-        }
+/// order (among equal keys in the order given), one pair to a page index, and no label range
+/// for a page that isn't there. Of two ranges on one page the later one stands, as for
+/// readers, and the other has no page left. Each pair comes with whether it is a range.
+///
+/// A pair that labels nothing (its value is no label dictionary, or its key is negative) is
+/// other software's, or malformed: all of them stay, whatever their key ([`place`]).
+fn settle(doc: &Document, pairs: Vec<(i64, Value)>, pages: usize) -> Vec<(i64, Value, bool)> {
+    let told = pairs.into_iter().map(|(key, value)| {
         let range = match &value {
             Value::Written(value) => is_range(doc, key, value),
             // A dictionary to be added: a range wherever it has a page.
             Value::New(_) => key >= 0,
         };
-        match settled.last_mut() {
-            Some(last) if key >= 0 && last.0 == key => {
-                if range || !last.2 {
-                    *last = (key, value, range);
-                }
-            }
-            _ => settled.push((key, value, range)),
+        (key, value, range)
+    });
+    place(told.filter(|(key, _, range)| !(*range && past_the_pages(*key, pages))).collect())
+}
+
+/// `pairs`, each with whether it is a label range, in key order and one to a page index. Where
+/// a label range and a pair that labels nothing are on one key, the range has it: it says what
+/// the page shows, and a reader that came upon the other one there would show no label. The
+/// other pair, and the later of two that label nothing, goes to the next key nothing has, so
+/// that none is dropped, they stay in the order they had, and none stands where a label does.
+/// Pairs with a negative key stay where they are, equal keys too.
+fn place(mut pairs: Vec<(i64, Value, bool)>) -> Vec<(i64, Value, bool)> {
+    pairs.sort_by_key(|(key, _, _)| *key);
+    let (ranges, others): (Vec<_>, Vec<_>) = pairs.into_iter().partition(|(_, _, range)| *range);
+    let mut placed: Vec<(i64, Value, bool)> = Vec::with_capacity(ranges.len().saturating_add(others.len()));
+    for pair in ranges {
+        match placed.last_mut() {
+            Some(last) if last.0 == pair.0 => *last = pair,
+            _ => placed.push(pair),
         }
     }
-    settled
+    let count = placed.len();
+    // Both lists ascend, so neither the next free key nor the range looked at ever goes back.
+    let (mut free, mut at) = (0_i64, 0_usize);
+    for (key, value, range) in others {
+        if key < 0 {
+            placed.push((key, value, range));
+            continue;
+        }
+        let mut key = key.max(free);
+        while let Some((taken, _, _)) = placed.get(at).filter(|_| at < count) {
+            if *taken > key {
+                break;
+            }
+            if *taken == key {
+                key = key.saturating_add(1);
+            }
+            at = at.saturating_add(1);
+        }
+        free = key.saturating_add(1);
+        placed.push((key, value, range));
+    }
+    placed.sort_by_key(|(key, _, _)| *key);
+    placed
 }
 
 /// `pairs` (from [`settle`]) with a range for page 0 when they have ranges and none for it
 /// (ISO 32000-2 §12.4.2 asks for one): plain decimal numbers, which is what pages before the
 /// first range show anyway. Only where there is `room` for one more pair in what a reader
-/// accepts.
+/// accepts. A pair at page 0 that labels nothing makes way ([`place`]).
 fn with_page_zero(mut pairs: Vec<(i64, Value, bool)>, room: bool) -> Vec<(i64, Value)> {
     if room && pairs.iter().any(|(_, _, range)| *range) && !pairs.iter().any(|(key, _, range)| *key == 0 && *range) {
         let mut plain = Dict::new();
         plain.set(b"S".to_vec(), Object::name("D"));
-        let plain = (0, Value::New(plain), true);
-        match pairs.iter().position(|(key, _, _)| *key >= 0) {
-            // A pair at page 0 that labels nothing gives way.
-            Some(at) if pairs.get(at).is_some_and(|(key, _, _)| *key == 0) => {
-                if let Some(pair) = pairs.get_mut(at) {
-                    *pair = plain;
-                }
-            }
-            Some(at) => pairs.insert(at, plain),
-            None => pairs.push(plain),
-        }
+        pairs.push((0, Value::New(plain), true));
+        pairs = place(pairs);
     }
     pairs.into_iter().map(|(key, value, _)| (key, value)).collect()
 }
@@ -748,7 +801,9 @@ fn write_label_tree(
 ///   start is at or past the page count, is dropped, and of two ranges on one page the later
 ///   stands.
 /// - **Nothing else changes**: a range keeps its value as written (the same indirect object, or
-///   the same dictionary with every key it has), and pairs that label nothing stay. A tree that
+///   the same dictionary with every key it has), and pairs that label nothing stay: one at a
+///   page's key goes with that page, one past the pages keeps its key unless pages come to it,
+///   and one whose key a label takes goes to the next free one ([`place`]). A tree that
 ///   changes is written where it stands ([`write_label_tree`]), with a range for page 0: every
 ///   node keeps the keys it has and the ranges of its pages, and only one left without a range
 ///   goes. One that needs no change is not touched.
@@ -758,15 +813,18 @@ fn write_label_tree(
 /// ([`MAX_LABEL_COPY_BYTES`]) is an error.
 pub(crate) fn follow_pages(doc: &mut Document, change: PageChange) -> Result<(), OrganizeError> {
     let Some(root) = doc.root() else { return Ok(()) };
-    let Some(LabelTree { tree, mut pairs, left }) = label_tree(doc)? else { return Ok(()) };
+    let Some(LabelTree { tree, mut pairs, left, .. }) = label_tree(doc)? else { return Ok(()) };
     let pages = page_count(doc)?;
     let shift = Shift::new(change);
+    let before = shift.pages_before(pages);
     let moved = |key: i64| match usize::try_from(key) {
-        Ok(start) => i64::try_from(shift.start(start)).unwrap_or(i64::MAX),
+        Ok(start) if start < before => i64::try_from(shift.start(start)).unwrap_or(i64::MAX),
+        // It named no page, and names none now. Never decreasing: the pages' keys are below.
+        Ok(start) => i64::try_from(start.max(pages)).unwrap_or(i64::MAX),
         // A negative key labels no page: it stays as it is.
         Err(_) => key,
     };
-    if pairs.iter().all(|(key, _)| moved(*key) == *key && !past_the_pages(*key, pages)) {
+    if pairs.iter().all(|(key, value)| moved(*key) == *key && !(past_the_pages(*key, pages) && is_range(doc, *key, value))) {
         return Ok(());
     }
     // By the keys they had, so that of two ranges now on one page the one that started later,
