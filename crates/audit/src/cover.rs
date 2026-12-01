@@ -33,6 +33,7 @@ use pdfcraft_content::{Matrix, Op, Pieces, ops};
 use pdfcraft_cos::{DecodeBudget, Dict, Document, Object};
 
 use crate::AuditError;
+use crate::paint::{Blend, Paint};
 
 /// Maximum form-XObject nesting followed. Deeper nesting (including a cycle) fails the audit: a
 /// cover drawn below the cut could otherwise go unseen and the page be reported clean.
@@ -54,8 +55,8 @@ pub struct FilledRect {
     /// The corners of a rectangle that is turned or sheared on the page: the part of it inside
     /// `rect` is what is painted. `None` when `rect` itself is.
     pub quad: Option<[[f64; 2]; 4]>,
-    /// The paint color as sRGB-ish `[r, g, b]` (CMYK is converted approximately).
-    pub rgb: [f64; 3],
+    /// The color, opacity and blend mode it is painted with.
+    pub paint: Paint,
     /// Paint position: `(content-stream index, operator index in the joined stream)`.
     /// Rectangles inside a form XObject carry the `Do` operator's position.
     pub pos: (usize, usize),
@@ -113,9 +114,13 @@ fn quad_area_in(quad: &[[f64; 2]; 4], b: &[f64; 4]) -> f64 {
 #[derive(Clone)]
 struct Gs {
     ctm: Matrix,
-    fill: [f64; 3],
+    /// The non-stroking color, `None` when it is not known: a pattern, or a color in a space
+    /// that is not converted here.
+    fill: Option<[f64; 3]>,
+    fill_space: Space,
     alpha: f64,
-    stroke: [f64; 3],
+    stroke: Option<[f64; 3]>,
+    stroke_space: Space,
     stroke_alpha: f64,
     /// Line width, in the space the path is drawn in.
     width: f64,
@@ -124,17 +129,78 @@ struct Gs {
     /// The dash pattern (`d`, `/D`), when a stroke has gaps: it paints its dashes and leaves
     /// them. `None` is the solid line.
     dash: Option<Rc<Dash>>,
-    /// The non-stroking and the stroking color are patterns (or nothing yet, in a pattern
-    /// space), which paint as much of the shape as the pattern does.
-    fill_pattern: bool,
-    stroke_pattern: bool,
-    /// A blend mode other than Normal is set (`/BM`), or a soft mask (`/SMask`): what is painted
-    /// lets what lies under it through.
-    blended: bool,
-    masked: bool,
+    /// The blend mode (`/BM`).
+    blend: Blend,
     /// The text rendering mode adds the glyphs to the clipping path (`Tr` 4 to 7).
     text_clips: bool,
     clip: Clip,
+}
+
+/// A color space, as far as its colors are converted here.
+#[derive(Clone, Copy, PartialEq)]
+enum Space {
+    /// One component, 0 black to 1 white: DeviceGray, CalGray, a one-component ICC profile.
+    Gray,
+    /// DeviceRGB, CalRGB, a three-component ICC profile.
+    Rgb,
+    /// DeviceCMYK, or (`false`) a four-component ICC profile, which starts out with no ink.
+    Cmyk(bool),
+    /// A pattern space, or one whose colors are not converted (Lab, Indexed, Separation,
+    /// DeviceN): what is painted in it has a color that is not known.
+    Other,
+}
+
+impl Space {
+    /// The color a space starts out with when it is selected (ISO 32000-2 §8.6.8, Table 73).
+    fn initial(self) -> Option<[f64; 3]> {
+        match self {
+            Space::Gray | Space::Rgb | Space::Cmyk(true) => Some([0.0; 3]),
+            Space::Cmyk(false) => Some([1.0; 3]),
+            Space::Other => None,
+        }
+    }
+
+    /// The color these `sc`/`scn` operands name in this space, if they are its components.
+    fn color(self, operands: &[Object]) -> Option<[f64; 3]> {
+        let v: Vec<f64> = operands.iter().map(|o| o.as_f64().filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 1.0))).collect::<Option<_>>()?;
+        match (self, v.as_slice()) {
+            (Space::Gray, [g]) => Some([*g; 3]),
+            (Space::Rgb, [r, g, b]) => Some([*r, *g, *b]),
+            // Naive CMYK -> RGB; good enough to tell black from white.
+            (Space::Cmyk(_), [c, m, y, k]) => Some([(1.0 - c) * (1.0 - k), (1.0 - m) * (1.0 - k), (1.0 - y) * (1.0 - k)]),
+            _ => None,
+        }
+    }
+
+    /// The space `name` selects (`cs`/`CS`): a device space, or the one the resources give
+    /// that name.
+    fn named(doc: &Document, resources: &Dict, name: &[u8]) -> Space {
+        let family = |name: &[u8], components: Option<i64>| match (name, components) {
+            (b"DeviceGray" | b"CalGray", _) | (b"ICCBased", Some(1)) => Space::Gray,
+            (b"DeviceRGB" | b"CalRGB", _) | (b"ICCBased", Some(3)) => Space::Rgb,
+            (b"DeviceCMYK", _) => Space::Cmyk(true),
+            (b"ICCBased", Some(4)) => Space::Cmyk(false),
+            _ => Space::Other,
+        };
+        if matches!(name, b"DeviceGray" | b"DeviceRGB" | b"DeviceCMYK" | b"Pattern") {
+            return family(name, None);
+        }
+        let spaces = resources.get(b"ColorSpace").map(|o| doc.resolve(o));
+        let space = spaces.as_deref().and_then(Object::as_dict).and_then(|d| d.get(name)).map(|o| doc.resolve(o));
+        match space.as_deref() {
+            Some(Object::Array(a)) => {
+                let name = a.first().map(|o| doc.resolve(o));
+                let profile = a.get(1).map(|o| doc.resolve(o));
+                let components = match profile.as_deref() {
+                    Some(Object::Stream(s)) => s.dict.get(b"N").and_then(|n| doc.resolve(n).as_int()),
+                    _ => None,
+                };
+                name.as_deref().and_then(Object::as_name).map_or(Space::Other, |name| family(name, components))
+            }
+            Some(o) => o.as_name().map_or(Space::Other, |name| family(name, None)),
+            None => Space::Other,
+        }
+    }
 }
 
 /// The clipping path, as far as it decides how much of a rectangle is painted: the box that
@@ -394,17 +460,16 @@ impl Default for Gs {
     fn default() -> Self {
         Gs {
             ctm: Matrix::IDENTITY,
-            fill: [0.0, 0.0, 0.0],
+            fill: Some([0.0, 0.0, 0.0]),
+            fill_space: Space::Gray,
             alpha: 1.0,
-            stroke: [0.0, 0.0, 0.0],
+            stroke: Some([0.0, 0.0, 0.0]),
+            stroke_space: Space::Gray,
             stroke_alpha: 1.0,
             width: 1.0,
             cap: 0,
             dash: None,
-            fill_pattern: false,
-            stroke_pattern: false,
-            blended: false,
-            masked: false,
+            blend: Blend::Normal,
             text_clips: false,
             clip: Clip(None),
         }
@@ -485,39 +550,33 @@ impl<'a> Walker<'a> {
                 b"g" | b"G" => {
                     if let Some(v) = op.num(0).filter(|v| v.is_finite()) {
                         let v = v.clamp(0.0, 1.0);
-                        *gs.color(op.op[0] == b'G') = [v, v, v];
-                        *gs.pattern(op.op[0] == b'G') = false;
+                        gs.set_color(op.op[0] == b'G', Space::Gray, Some([v, v, v]));
                     }
                 }
                 b"rg" | b"RG" => {
                     if let Some([r, g, b]) = op.nums::<3>()
                         && [r, g, b].iter().all(|v| v.is_finite())
                     {
-                        *gs.color(op.op[0] == b'R') = [r.clamp(0.0, 1.0), g.clamp(0.0, 1.0), b.clamp(0.0, 1.0)];
-                        *gs.pattern(op.op[0] == b'R') = false;
+                        gs.set_color(op.op[0] == b'R', Space::Rgb, Some([r.clamp(0.0, 1.0), g.clamp(0.0, 1.0), b.clamp(0.0, 1.0)]));
                     }
                 }
                 b"k" | b"K" => {
-                    if let Some([c, m, y, k]) = op.nums::<4>()
-                        && [c, m, y, k].iter().all(|v| v.is_finite())
-                    {
-                        // Naive CMYK -> RGB; good enough to tell black from white.
-                        let (c, m, y, k) = (c.clamp(0.0, 1.0), m.clamp(0.0, 1.0), y.clamp(0.0, 1.0), k.clamp(0.0, 1.0));
-                        *gs.color(op.op[0] == b'K') = [(1.0 - c) * (1.0 - k), (1.0 - m) * (1.0 - k), (1.0 - y) * (1.0 - k)];
-                        *gs.pattern(op.op[0] == b'K') = false;
+                    if op.nums::<4>().is_some() {
+                        let k = op.operands.len().saturating_sub(4);
+                        gs.set_color(op.op[0] == b'K', Space::Cmyk(true), Space::Cmyk(true).color(op.operands.get(k..).unwrap_or_default()));
                     }
                 }
-                // A pattern space paints nothing until a pattern is named, and then what the
-                // pattern paints; any other space paints the shape whole (its color is not
-                // read here: the last `g`/`rg`/`k` stands in).
+                // Selecting a space sets its initial color; `sc`/`scn` then name a color by
+                // its components. A pattern, and a color in a space that is not converted
+                // here, leave the color unknown: the paint is counted, whatever it shows.
                 b"cs" | b"CS" => {
-                    let pattern = op.name(0).is_none_or(|name| pattern_space(self.doc, resources, name));
-                    *gs.pattern(op.op[0] == b'C') = pattern;
+                    let space = op.name(0).map_or(Space::Other, |name| Space::named(self.doc, resources, name));
+                    gs.set_color(op.op[0] == b'C', space, space.initial());
                 }
-                b"scn" | b"SCN" => {
-                    if op.operands.last().is_some_and(|o| o.as_name().is_some()) {
-                        *gs.pattern(op.op[0] == b'S') = true;
-                    }
+                b"sc" | b"SC" | b"scn" | b"SCN" => {
+                    let stroking = op.op[0] == b'S';
+                    let space = if stroking { gs.stroke_space } else { gs.fill_space };
+                    gs.set_color(stroking, space, space.color(&op.operands));
                 }
                 b"d" => gs.dash = Dash::of(self.doc, op.back(1), op.num_back(0)),
                 // Text drawn as a clip (modes 4 to 7) narrows the clip to its glyphs, at the end
@@ -593,8 +652,9 @@ impl<'a> Walker<'a> {
                     if matches!(op.op.as_slice(), b"B" | b"B*" | b"b" | b"b*") {
                         self.stroke(&done, gs, pos)?;
                     }
-                    if let Some(Shape { rect, quad }) = done.filled_shape().and_then(|shape| gs.filled(shape)) {
-                        self.out.push(FilledRect { rect, quad, rgb: gs.fill, pos });
+                    let paint = Paint { rgb: gs.fill, alpha: gs.alpha, blend: gs.blend };
+                    if let Some(Shape { rect, quad }) = done.filled_shape().and_then(|shape| gs.painted(shape, &paint)) {
+                        self.out.push(FilledRect { rect, quad, paint, pos });
                     }
                     path_box = PathBox::Empty;
                     gs.clip_to(&mut clip_next);
@@ -646,8 +706,9 @@ impl<'a> Walker<'a> {
         if self.ops_seen > MAX_OPS {
             return Err(AuditError::TooManyOps);
         }
-        for Shape { rect, quad } in shapes.into_iter().filter_map(|shape| gs.stroked(shape)) {
-            self.out.push(FilledRect { rect, quad, rgb: gs.stroke, pos });
+        let paint = Paint { rgb: gs.stroke, alpha: gs.stroke_alpha, blend: gs.blend };
+        for Shape { rect, quad } in shapes.into_iter().filter_map(|shape| gs.painted(shape, &paint)) {
+            self.out.push(FilledRect { rect, quad, paint, pos });
         }
         Ok(())
     }
@@ -714,31 +775,23 @@ fn user_point(gs: &Gs, op: &Op) -> Option<[f64; 2]> {
 }
 
 impl Gs {
-    /// The stroking or the non-stroking color.
-    fn color(&mut self, stroking: bool) -> &mut [f64; 3] {
-        if stroking { &mut self.stroke } else { &mut self.fill }
+    /// Set the stroking or the non-stroking color space and color.
+    fn set_color(&mut self, stroking: bool, space: Space, color: Option<[f64; 3]>) {
+        if stroking {
+            (self.stroke_space, self.stroke) = (space, color);
+        } else {
+            (self.fill_space, self.fill) = (space, color);
+        }
     }
 
-    /// Whether the stroking or the non-stroking color is a pattern.
-    fn pattern(&mut self, stroking: bool) -> &mut bool {
-        if stroking { &mut self.stroke_pattern } else { &mut self.fill_pattern }
-    }
-
-    /// The part of `shape` a fill of it paints solid, if any: all of what the clip leaves, when
-    /// the paint is an opaque plain color laid over what is under it, and none of it otherwise.
-    fn filled(&self, shape: Shape) -> Option<Shape> {
-        let plain = self.alpha >= 1.0 && !self.fill_pattern && !self.blended && !self.masked;
-        if plain { self.clipped(shape) } else { None }
-    }
-
-    /// The part of `shape` a stroke that spans it paints solid, if any: as [`Gs::filled`].
-    fn stroked(&self, shape: Shape) -> Option<Shape> {
-        let plain = self.stroke_alpha >= 1.0 && !self.stroke_pattern && !self.blended && !self.masked;
-        if plain { self.clipped(shape) } else { None }
-    }
-
-    /// The part of `shape` inside the clip's box.
-    fn clipped(&self, shape: Shape) -> Option<Shape> {
+    /// The part of `shape` that `paint` is laid on, if it can hide anything there: what the
+    /// clip's box leaves of it. Whether it does hide the text under it is for
+    /// [`Paint::hides`]; only a paint too faint to ever do so is left out here, so that a page
+    /// of washes is not compared with every line of its text.
+    fn painted(&self, shape: Shape, paint: &Paint) -> Option<Shape> {
+        if paint.is_faint() {
+            return None;
+        }
         Some(Shape { rect: self.clip.painted(shape.rect)?, ..shape })
     }
 
@@ -750,25 +803,13 @@ impl Gs {
     }
 }
 
-/// Whether the color space `name` (of `cs`/`CS`) is a pattern space: `/Pattern` itself, or a
-/// resource that is one (`/Pattern`, or `[/Pattern base]` for uncolored patterns).
-fn pattern_space(doc: &Document, resources: &Dict, name: &[u8]) -> bool {
-    if name == b"Pattern" {
-        return true;
-    }
-    let spaces = resources.get(b"ColorSpace").map(|o| doc.resolve(o));
-    let space = spaces.as_deref().and_then(Object::as_dict).and_then(|d| d.get(name)).map(|o| doc.resolve(o));
-    match space.as_deref() {
-        Some(Object::Array(a)) => a.first().map(|o| doc.resolve(o)).is_some_and(|o| o.as_name() == Some(b"Pattern")),
-        Some(o) => o.as_name() == Some(b"Pattern"),
-        None => false,
-    }
-}
-
 /// Apply what a named ExtGState sets of the state tracked here: the non-stroking and stroking
 /// alphas (`/ca`, `/CA`), the line width (`/LW`), the line cap (`/LC`), the dash pattern (`/D`)
-/// and whether paints are blended or masked (`/BM`, `/SMask`). A key it leaves out keeps its
-/// value.
+/// and the blend mode (`/BM`). A key it leaves out keeps its value. A soft mask (`/SMask`) is
+/// not followed: how much of a paint it lets through is in a group of its own, and the paint
+/// is counted as if it let all of it through. Overprint (`/OP`, `/op`, `/OPM`) depends on the
+/// output device (ISO 32000-2 §8.6.7) and is not followed either: the paint is counted as
+/// knocking out what is under it.
 fn ext_state(doc: &Document, resources: &Dict, name: &[u8], gs: &mut Gs) {
     // Borrowed, not copied: a `gs` must not cost the size of the whole ExtGState table.
     let states = resources.get(b"ExtGState").map(|o| doc.resolve(o));
@@ -793,46 +834,20 @@ fn ext_state(doc: &Document, resources: &Dict, name: &[u8], gs: &mut Gs) {
         let part = |i: usize| d.as_array().and_then(|a| a.get(i)).map(|o| doc.resolve(o));
         gs.dash = Dash::of(doc, part(0).as_deref(), part(1).and_then(|p| p.as_f64()));
     }
-    // Normal (and its old name) lays the paint over what is under it; every other mode mixes
-    // the two. A soft mask thins the paint out wherever it is not white.
     if let Some(mode) = entry(b"BM") {
-        gs.blended = !matches!(blend_mode(doc, &mode), b"Normal" | b"Compatible");
-    }
-    if let Some(mask) = entry(b"SMask") {
-        gs.masked = mask.as_name() != Some(b"None");
+        gs.blend = blend_mode(doc, &mode);
     }
 }
 
-/// The standard blend modes (ISO 32000-2 §11.3.5, Tables 134 and 135).
-const BLEND_MODES: [&[u8]; 17] = [
-    b"Normal",
-    b"Compatible",
-    b"Multiply",
-    b"Screen",
-    b"Overlay",
-    b"Darken",
-    b"Lighten",
-    b"ColorDodge",
-    b"ColorBurn",
-    b"HardLight",
-    b"SoftLight",
-    b"Difference",
-    b"Exclusion",
-    b"Hue",
-    b"Saturation",
-    b"Color",
-    b"Luminosity",
-];
-
 /// The blend mode a `/BM` value puts in force: the name when it is a standard one, the first
 /// standard name of an array of them, and Normal when there is none (ISO 32000-2 §11.6.3).
-fn blend_mode(doc: &Document, value: &Object) -> &'static [u8] {
-    let standard = |o: &Object| BLEND_MODES.into_iter().find(|mode| doc.resolve(o).as_name() == Some(*mode));
+fn blend_mode(doc: &Document, value: &Object) -> Blend {
+    let standard = |o: &Object| doc.resolve(o).as_name().and_then(Blend::named);
     let found = match value {
         Object::Array(names) => names.iter().find_map(standard),
         name => standard(name),
     };
-    found.unwrap_or(b"Normal")
+    found.unwrap_or(Blend::Normal)
 }
 
 /// Every opaque filled rectangle drawn by a page's content (and its form XObjects), with paint

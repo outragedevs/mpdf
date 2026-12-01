@@ -37,6 +37,7 @@ use pdfcraft_cos::{Dict, Document};
 use pdfcraft_edit::TextLine;
 
 mod cover;
+mod paint;
 
 #[cfg(test)]
 mod tests;
@@ -266,29 +267,19 @@ fn audit(doc: &Document, limits: Limits) -> Result<Vec<AuditFinding>, AuditError
     Ok(out)
 }
 
-/// A filled rectangle is a faux-redaction cover for a text line iff it was painted strictly
-/// after the start of the line, overlaps it substantially, and is dark enough against the line's
-/// color to make the text unreadable. Light covers (table shading, highlights) over dark text fail
-/// the contrast check and are not flagged. A line can join runs painted before and after the
-/// cover; the later ones are drawn on it in the same low-contrast color, so they are unreadable
-/// too.
-fn is_cover(rect: &cover::FilledRect, line: &TextLine) -> bool {
-    rect.pos > line.first_paint_pos() && covers(|b| rect.over(b), line) && contrast(line.color, rect.rgb) < COVER_CONTRAST
-}
-
-/// What a painted rectangle does to the text under it: white or nearly so, it whites the text out
-/// whatever its color; otherwise it is a cover, and only hides text it is dark enough against.
+/// What a painted rectangle does to the text under it: showing white or nearly so, it whites the
+/// text out; otherwise it is a cover.
 fn rect_kind(rect: &cover::FilledRect) -> FindingKind {
-    if luminance(rect.rgb) >= WHITE_LUMINANCE { FindingKind::HiddenUnderWhite } else { FindingKind::CoveredText }
+    if rect.paint.is_white() { FindingKind::HiddenUnderWhite } else { FindingKind::CoveredText }
 }
 
-/// Does `rect` hide `line`: painted after the start of the line and over it, and white or a cover
-/// ([`is_cover`]). Light covers in between (table shading) are not flagged.
+/// Does `rect` hide `line`: painted strictly after the start of the line, substantially over it,
+/// and with a paint that leaves the text unreadable ([`paint::Paint::hides`]): white, or dark
+/// enough against the line's color. Light covers in between (table shading, highlights) are not
+/// flagged. A line can join runs painted before and after the cover; the later ones are drawn on
+/// it in the same low-contrast color, so they are unreadable too.
 fn hides(rect: &cover::FilledRect, line: &TextLine) -> bool {
-    match rect_kind(rect) {
-        FindingKind::HiddenUnderWhite => rect.pos > line.first_paint_pos() && covers(|b| rect.over(b), line),
-        _ => is_cover(rect, line),
-    }
+    rect.pos > line.first_paint_pos() && covers(|b| rect.over(b), line) && rect.paint.hides(line.color)
 }
 
 /// Does a cover hide a substantial part of what `line` draws, `hidden` giving the area of a box

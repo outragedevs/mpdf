@@ -1246,53 +1246,190 @@ fn a_dashed_stroke_covers_what_its_dashes_paint() {
     assert!(matches!(audit_redactions(&open(one_page(&content, ""))), Err(crate::AuditError::TooManyOps)));
 }
 
-/// A pattern paints as much of a shape as the pattern does (a hatch leaves most of it bare), so
-/// a fill or a stroke with one is no cover: its color was never read, and the last plain color
-/// stood in for it.
-#[test]
-fn a_pattern_paint_is_not_a_cover() {
-    let none = ["<< >>", "<< >>"];
-    let whole = [[70.0, 695.0, 400.0, 715.0]];
-    for (pattern, shape) in [
-        ("/Pattern cs /P1 scn", "70 695 330 20 re f"),
-        ("/Pattern cs", "70 695 330 20 re f"),
-        ("0 g /Pattern cs 0.2 0.2 0.2 /P1 scn", "70 695 330 20 re f"),
-        ("/Pattern CS /P1 SCN", "20 w 70 705 m 400 705 l S"),
-    ] {
-        assert!(covers_found(&format!("{pattern} {shape}\n"), none).is_empty(), "{pattern}");
-        // A plain color set after it paints the shape whole again; the other paint is its own.
-        assert_eq!(covers_found(&format!("{pattern} 0 g 0 G {shape}\n"), none), whole, "{pattern}");
-        assert_eq!(covers_found(&format!("q {pattern} Q {shape}\n"), none), whole, "{pattern}");
-    }
-    assert_eq!(covers_found(&format!("/Pattern CS /P1 SCN {BOX}"), none), whole, "a stroking pattern does not thin a fill");
-    assert_eq!(covers_found(&format!("/Pattern cs /P1 scn {MARKER}"), none), whole, "nor a fill pattern a stroke");
-    // A pattern space named through the resources.
-    let mut b = Builder::new();
-    b.add("<< /Type /Catalog /Pages 2 0 R >>");
-    b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
-    b.add(
-        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> /ColorSpace << /Hatch [/Pattern /DeviceGray] /Plain /DeviceGray >> >> >>",
-    );
-    b.add_stream(&[IBAN_LINE, b"/Hatch cs 70 695 330 20 re f /Plain cs 70 695 330 20 re f\n"].concat());
-    b.add(FONT);
-    assert_eq!(audit_redactions(&open(b.build())).expect("audit must run").len(), 1, "the plain one alone");
+/// The kinds of the findings on a page of [`IBAN_LINE`] followed by `cover`, with `states` as
+/// `/GS1` and `/GS2`: every one of them must be the whole cover over the line.
+fn kinds_found(cover: &str, states: [&str; 2]) -> Vec<FindingKind> {
+    let content = [IBAN_LINE, cover.as_bytes()].concat();
+    let findings = audit_redactions(&open(page_with_states(&content, states))).expect("audit must run");
+    assert!(findings.iter().all(|f| f.rect == [70.0, 695.0, 400.0, 715.0]), "{cover}: {findings:?}");
+    findings.into_iter().map(|f| f.kind).collect()
 }
 
-/// A paint that is blended with what is under it (any `/BM` but Normal) or thinned by a soft
-/// mask (`/SMask`) lets the text through, at full `/ca` too: it is no cover.
+/// A color set with `cs` and `sc`/`scn` is read, not stood in for by the last `g`/`rg`/`k`: a
+/// black cover painted that way after an amber one used to pass as amber (and be missed), and
+/// an amber one after black to be reported. A paint whose color is not known (a pattern, a
+/// color in a space that is not converted) is counted as a cover whatever it shows: for a while
+/// it was never one, and a pattern that paints its cell solid switched the audit off.
 #[test]
-fn a_blended_or_masked_paint_is_not_a_cover() {
-    let whole = [[70.0, 695.0, 400.0, 715.0]];
-    for state in ["<< /BM /Screen >>", "<< /BM /Multiply >>", "<< /BM [/Darken /Normal] >>", "<< /SMask << /Type /Mask /S /Alpha >> >>"] {
-        for cover in [BOX, MARKER] {
-            assert!(covers_found(&format!("/GS1 gs {cover}"), [state, "<< >>"]).is_empty(), "{state}");
-            // A later ExtGState that names neither leaves it set; one that resets it clears it.
-            assert!(covers_found(&format!("/GS1 gs /GS2 gs {cover}"), [state, "<< /LW 20 >>"]).is_empty(), "{state}");
-            assert_eq!(covers_found(&format!("/GS1 gs /GS2 gs {cover}"), [state, "<< /BM /Normal /SMask /None >>"]), whole, "{state}");
-            assert_eq!(covers_found(&format!("q /GS1 gs Q {cover}"), [state, "<< >>"]), whole, "{state}");
+fn a_color_set_by_sc_is_read_and_an_unknown_one_is_counted() {
+    use FindingKind::{CoveredText, HiddenUnderWhite};
+    let page = |cover: &str| {
+        let mut b = Builder::new();
+        b.add("<< /Type /Catalog /Pages 2 0 R >>");
+        b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+        b.add(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> /ColorSpace << \
+             /Hatch [/Pattern /DeviceGray] /Plain /DeviceGray /Cal [/CalRGB << /WhitePoint [0.95 1 1.09] >>] /Icc3 [/ICCBased 6 0 R] /Icc4 [/ICCBased 7 0 R] \
+             /Lab [/Lab << /WhitePoint [0.95 1 1.09] >>] /Ix [/Indexed /DeviceRGB 1 <000000FFFFFF>] /Spot [/Separation /Gold /DeviceGray 8 0 R] >> >> >>",
+        );
+        b.add_stream(&[IBAN_LINE, cover.as_bytes()].concat());
+        b.add(FONT);
+        b.add_stream_with(b"", "/N 3");
+        b.add_stream_with(b"", "/N 4");
+        b.add_stream_with(b"{}", "/FunctionType 4 /Domain [0 1] /Range [0 1]");
+        let findings = audit_redactions(&open(b.build())).expect("audit must run");
+        assert!(findings.iter().all(|f| f.rect == [70.0, 695.0, 400.0, 715.0]), "{cover}: {findings:?}");
+        findings.into_iter().map(|f| f.kind).collect::<Vec<_>>()
+    };
+    let (fill, stroke) = ("70 695 330 20 re f", "20 w 70 705 m 400 705 l S");
+    for (color, shape, found) in [
+        // Black set by `sc`/`scn`, or by selecting a space, whatever `rg` said before.
+        ("1 0.8 0 rg /DeviceGray cs 0 sc", fill, &[CoveredText][..]),
+        ("1 0.8 0 rg /DeviceGray cs", fill, &[CoveredText]),
+        ("1 0.8 0 rg /DeviceRGB cs", fill, &[CoveredText]),
+        ("1 0.8 0 rg /DeviceCMYK cs", fill, &[CoveredText]),
+        ("1 0.8 0 rg /DeviceRGB cs 0 0 0 scn", fill, &[CoveredText]),
+        ("1 0.8 0 rg /DeviceCMYK cs 0 0 0 1 sc", fill, &[CoveredText]),
+        ("1 0.8 0 rg /Plain cs 0.1 sc", fill, &[CoveredText]),
+        ("1 0.8 0 rg /Cal cs 0 0 0 sc", fill, &[CoveredText]),
+        ("1 0.8 0 rg /Icc3 cs", fill, &[CoveredText]),
+        ("1 0.8 0 RG /DeviceGray CS 0 SC", stroke, &[CoveredText]),
+        ("1 0.8 0 RG /DeviceRGB CS 0 0 0 SCN", stroke, &[CoveredText]),
+        // Amber or light gray set that way after black: no cover. White: whited out.
+        ("0 g /DeviceRGB cs 1 0.8 0 sc", fill, &[]),
+        ("0 g /DeviceGray cs 0.8 scn", fill, &[]),
+        ("0 g /Icc3 cs 1 0.8 0 sc", fill, &[]),
+        ("0 g /DeviceCMYK cs 0 0.3 1 0 sc", fill, &[]),
+        ("0 G /DeviceRGB CS 1 0.8 0 SC", stroke, &[]),
+        ("0 g /DeviceGray cs 1 sc", fill, &[HiddenUnderWhite]),
+        ("0 g /DeviceCMYK cs 0 0 0 0 sc", fill, &[HiddenUnderWhite]),
+        ("0 g /Icc4 cs", fill, &[HiddenUnderWhite]),
+        ("0 G /DeviceRGB CS 1 1 1 SC", stroke, &[HiddenUnderWhite]),
+        // The other paint's color is its own.
+        ("0 g /DeviceRGB CS 1 0.8 0 SC", fill, &[CoveredText]),
+        ("0 G /DeviceRGB cs 1 0.8 0 sc", stroke, &[CoveredText]),
+        // A color that is not known: a pattern (named or not yet), an uncolored one, a space
+        // that is not converted, components that are not the space's.
+        ("/Pattern cs /P1 scn", fill, &[CoveredText]),
+        ("/Pattern cs", fill, &[CoveredText]),
+        ("1 g /Hatch cs 0.9 /P1 scn", fill, &[CoveredText]),
+        ("/Pattern CS /P1 SCN", stroke, &[CoveredText]),
+        ("1 g /Lab cs 90 0 0 sc", fill, &[CoveredText]),
+        ("1 g /Ix cs 1 sc", fill, &[CoveredText]),
+        ("1 g /Spot cs 0 scn", fill, &[CoveredText]),
+        ("1 g /NoSuchSpace cs", fill, &[CoveredText]),
+        ("1 g /DeviceRGB cs 1 sc", fill, &[CoveredText]),
+        // A plain color set after it is known again; so is the one the state is left with.
+        ("/Pattern cs /P1 scn 0.8 g", fill, &[]),
+        ("0.8 g q /Pattern cs /P1 scn Q", fill, &[]),
+        ("/Pattern CS /P1 SCN 0.8 G", stroke, &[]),
+        // The unknown color of the other paint does not make this one unknown.
+        ("0.8 g /Pattern CS /P1 SCN", fill, &[]),
+        ("0.8 G /Pattern cs /P1 scn", stroke, &[]),
+    ] {
+        assert_eq!(page(&format!("{color} {shape}\n")), found, "{color} {shape}");
+    }
+    // A paint of unknown color hides nothing where it is not, or is not painted after the text.
+    assert!(page("/Pattern cs /P1 scn 70 600 330 20 re f\n").is_empty());
+    let before = one_page(&[&b"/Pattern cs /P1 scn 70 695 330 20 re f\n"[..], IBAN_LINE].concat(), "");
+    assert!(audit_redactions(&open(before)).expect("audit must run").is_empty());
+}
+
+/// What a paint leaves of the text under it is the compositing formula (ISO 32000-2 §11.3.3
+/// and §11.3.5), not whether a blend mode or an opacity is set. Black laid on with Multiply,
+/// Darken or HardLight is as black as with Normal, and white with Screen or Lighten as white:
+/// for a while any `/BM` but Normal, and any soft mask, switched the audit off. The modes that
+/// keep the text (a Multiply highlighter, a paint that changes nothing) are still no covers.
+#[test]
+fn a_blended_paint_is_a_cover_when_it_leaves_no_text_to_read() {
+    use FindingKind::{CoveredText, HiddenUnderWhite};
+    let (black, white, amber) = ("0 g 0 G", "1 g 1 G", "1 0.8 0 rg 1 0.8 0 RG");
+    let shapes = ["70 695 330 20 re f", "20 w 70 705 m 400 705 l S"];
+    for (state, color, found) in [
+        // The default, written out.
+        ("<< /BM /Normal /SMask /None /ca 1 /CA 1 >>", black, &[CoveredText][..]),
+        ("<< /BM /Compatible >>", black, &[CoveredText]),
+        ("<< /Type /ExtGState >>", white, &[HiddenUnderWhite]),
+        // Black that stays black, white that stays white.
+        ("<< /BM /Multiply >>", black, &[CoveredText]),
+        ("<< /BM /Darken >>", black, &[CoveredText]),
+        ("<< /BM [/Darken /Normal] >>", black, &[CoveredText]),
+        ("<< /BM /HardLight >>", black, &[CoveredText]),
+        ("<< /BM /Luminosity >>", black, &[CoveredText]),
+        ("<< /BM /Screen >>", white, &[HiddenUnderWhite]),
+        ("<< /BM /Lighten >>", white, &[HiddenUnderWhite]),
+        ("<< /BM /HardLight >>", white, &[HiddenUnderWhite]),
+        ("<< /BM /Luminosity >>", white, &[HiddenUnderWhite]),
+        // Paints that change nothing under them.
+        ("<< /BM /Multiply >>", white, &[]),
+        ("<< /BM /Darken >>", white, &[]),
+        ("<< /BM /Screen >>", black, &[]),
+        ("<< /BM /Lighten >>", black, &[]),
+        ("<< /BM /Difference >>", black, &[]),
+        ("<< /BM /Exclusion >>", black, &[]),
+        ("<< /BM /ColorDodge >>", black, &[]),
+        ("<< /BM /ColorBurn >>", white, &[]),
+        // Paints that keep the text apart from the paper: a highlighter, an inversion, and the
+        // modes that take their lightness from what is under them.
+        ("<< /BM /Multiply >>", amber, &[]),
+        ("<< /BM /Darken >>", amber, &[]),
+        ("<< /BM /Difference >>", white, &[]),
+        ("<< /BM /Exclusion >>", white, &[]),
+        ("<< /BM /Overlay >>", black, &[]),
+        ("<< /BM /Overlay >>", white, &[]),
+        ("<< /BM /SoftLight >>", black, &[]),
+        ("<< /BM /SoftLight >>", white, &[]),
+        ("<< /BM /ColorBurn >>", black, &[]),
+        ("<< /BM /ColorDodge >>", white, &[]),
+        ("<< /BM /Hue >>", black, &[]),
+        ("<< /BM /Saturation >>", black, &[]),
+        ("<< /BM /Color >>", black, &[]),
+        ("<< /BM /Color >>", amber, &[]),
+        // Opacity: nearly opaque hides, a wash does not; it scales a blend too.
+        ("<< /ca 0.99 /CA 0.99 >>", black, &[CoveredText]),
+        ("<< /ca 0.9 /CA 0.9 >>", black, &[CoveredText]),
+        ("<< /ca 0.9 /CA 0.9 >>", white, &[HiddenUnderWhite]),
+        ("<< /ca 0.55 /CA 0.55 >>", black, &[]),
+        ("<< /ca 0.55 /CA 0.55 >>", white, &[]),
+        ("<< /ca 0.5 /CA 0.5 >>", black, &[]),
+        ("<< /ca 0 /CA 0 >>", black, &[]),
+        ("<< /ca 0.9 /CA 0.9 /BM /Multiply >>", black, &[CoveredText]),
+        ("<< /ca 0.3 /CA 0.3 /BM /Multiply >>", black, &[]),
+        // A soft mask is not followed (it may let all of the paint through), and overprint
+        // depends on the device: neither switches the audit off.
+        ("<< /SMask << /Type /Mask /S /Alpha >> >>", black, &[CoveredText]),
+        ("<< /SMask << /Type /Mask /S /Luminosity >> >>", white, &[HiddenUnderWhite]),
+        ("<< /SMask << /Type /Mask /S /Alpha >> >>", amber, &[]),
+        ("<< /OP true /op true /OPM 1 >>", black, &[CoveredText]),
+        ("<< /OP true /op true /OPM 1 >>", "0 0 0 1 k 0 0 0 1 K", &[CoveredText]),
+        ("<< /OP true /op true /OPM 0 >>", white, &[HiddenUnderWhite]),
+        ("<< /OP true /op true /OPM 1 >>", amber, &[]),
+    ] {
+        for shape in shapes {
+            assert_eq!(kinds_found(&format!("/GS1 gs {color} {shape}\n"), [state, "<< >>"]), found, "{state} {color} {shape}");
+            // A later ExtGState that names none of it leaves it set; `Q` restores what was.
+            assert_eq!(kinds_found(&format!("/GS1 gs /GS2 gs {color} {shape}\n"), [state, "<< /LW 20 >>"]), found, "{state} {color} {shape}");
+            let plain: &[FindingKind] = if color == amber {
+                &[]
+            } else if color == white {
+                &[HiddenUnderWhite]
+            } else {
+                &[CoveredText]
+            };
+            assert_eq!(kinds_found(&format!("q /GS1 gs Q {color} {shape}\n"), [state, "<< >>"]), plain, "{state} {color} {shape}");
+            assert_eq!(kinds_found(&format!("/GS1 gs /GS2 gs {color} {shape}\n"), [state, "<< /BM /Normal /SMask /None /ca 1 /CA 1 >>"]), plain);
         }
     }
-    assert_eq!(covers_found(&format!("/GS1 gs {BOX}"), ["<< /BM /Compatible /SMask /None >>", "<< >>"]), whole);
+    // `/ca` is the fill's opacity and `/CA` the stroke's.
+    assert_eq!(kinds_found(&format!("/GS1 gs 0 g {}\n", shapes[0]), ["<< /CA 0.1 >>", "<< >>"]), [CoveredText]);
+    assert_eq!(kinds_found(&format!("/GS1 gs 0 G {}\n", shapes[1]), ["<< /ca 0.1 >>", "<< >>"]), [CoveredText]);
+    // White text on a dark page under a faint white wash is still read; whited out, it is not.
+    let dark_page = |cover: &str| {
+        let content = [&b"0 g 0 0 612 792 re f 1 g BT /F1 14 Tf 72 700 Td (IBAN IT60X0542811101000000123456) Tj ET\n"[..], cover.as_bytes()].concat();
+        audit_redactions(&open(page_with_states(&content, ["<< /ca 0.55 >>", "<< /ca 0.95 >>"]))).expect("audit must run").len()
+    };
+    assert_eq!(dark_page("/GS1 gs 1 g 70 695 330 20 re f\n"), 0);
+    assert_eq!(dark_page("/GS2 gs 1 g 70 695 330 20 re f\n"), 1);
 }
 
 /// A paint shows inside the clipping path only. Under a rectangular clip the cover is the part
