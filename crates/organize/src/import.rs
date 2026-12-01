@@ -133,7 +133,7 @@ fn import_pages_from(
 /// ones the import added. They are not always numbered above the others: when no number is left
 /// above the highest (the document holds object 4294967295, or its `/Size` is exhausted),
 /// [`Document::add`] fills free numbers below it.
-fn added_objects(dst: &Document, before: &HashSet<u32>) -> Vec<ObjRef> {
+pub(crate) fn added_objects(dst: &Document, before: &HashSet<u32>) -> Vec<ObjRef> {
     dst.object_numbers().into_iter().filter(|n| !before.contains(n)).map(|n| ObjRef::new(n, dst.generation(n))).collect()
 }
 
@@ -247,6 +247,9 @@ fn import_pages_mapped(
     }
     let mut existing = walk(dst)?;
     let root = pages_root(dst)?;
+    let had: HashSet<u32> = dst.object_numbers().into_iter().collect();
+    // The copied widgets that were their own fields, each with the field it was split into.
+    let mut split: HashMap<ObjRef, ObjRef> = HashMap::new();
     let mut copier = Copier::new(src, HashMap::new(), HashMap::new());
     if within {
         copier.within = Some(Rc::new(source.iter().map(|(page, _)| *page).collect()));
@@ -348,6 +351,9 @@ fn import_pages_mapped(
                     };
                     if own_field && copier.fields.contains(&r) {
                         split_own_field(dst, &mut copier.fields, r);
+                        if let Some(field) = dst.get(r).as_dict().and_then(|widget| widget.reference(b"Parent")) {
+                            split.insert(r, field);
+                        }
                     }
                     annot_pages.insert(r, new);
                     out.push(Object::Ref(r));
@@ -382,6 +388,11 @@ fn import_pages_mapped(
         new_pages.push(new);
     }
     copier.fix_annotations(dst, &annot_pages)?;
+    // A copied action that lists a field which was its own widget names the widget's copy,
+    // and the field is the parent that copy was given: the lists name that.
+    if !split.is_empty() {
+        fields::name_split_fields(dst, split, &added_objects(dst, &had));
+    }
     let renamed_fields = match conflicts {
         FieldConflicts::Rename => resolve_field_conflicts(dst, &copier.fields)?,
         FieldConflicts::Merge => Vec::new(),

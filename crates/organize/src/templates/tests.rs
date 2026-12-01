@@ -604,6 +604,176 @@ fn assert_copy_links_as_the_original(doc: &Document, copy: usize) {
     assert_eq!(one, Object::Ref(all[0].obj));
 }
 
+/// One page with the field `Other`, and a hidden template `T` whose page holds `Extra` (its
+/// own widget), `Group.Item` (a field with a widget below it) and the button `Go`, and names
+/// its own fields by their objects every way an action can: in a link's action, in a `/Next`
+/// chain, in the button's `/AA` and the page's, in lists written in place and one held in an
+/// object of its own, in a list of fields to leave out, and as what a Hide action hides.
+fn acting() -> Document {
+    build(&[
+        "<< /Type /Catalog /Pages 2 0 R /Names << /Templates << /Names [(T) 4 0 R] >> >> /AcroForm << /Fields [5 0 R 6 0 R 9 0 R 13 0 R] >> >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 200 300] >>",
+        "<< /Type /Page /Parent 2 0 R /Annots [13 0 R] >>",
+        "<< /Type /Template /MediaBox [0 0 200 300] /Annots [5 0 R 8 0 R 9 0 R 10 0 R] /AA << /O << /S /ResetForm /Fields [5 0 R 7 0 R] >> >> >>",
+        "<< /FT /Tx /T (Extra) /Subtype /Widget /Rect [20 100 180 120] /P 4 0 R >>",
+        "<< /T (Group) /Kids [7 0 R] >>",
+        "<< /FT /Tx /T (Item) /Parent 6 0 R /Kids [8 0 R] >>",
+        "<< /Type /Annot /Subtype /Widget /Parent 7 0 R /Rect [20 130 180 150] /P 4 0 R >>",
+        "<< /FT /Btn /Ff 65536 /T (Go) /Subtype /Widget /Rect [20 200 180 220] /P 4 0 R \
+         /A << /S /ResetForm /Fields [5 0 R 7 0 R 6 0 R 13 0 R] /Next << /S /SubmitForm /F (x) /Fields 11 0 R \
+         /Next << /S /Hide /T [7 0 R 5 0 R] /Next << /S /Hide /T 6 0 R >> >> >> >> /AA << /U << /S /ResetForm /Fields [7 0 R] >> >> >>",
+        "<< /Type /Annot /Subtype /Link /Rect [10 10 50 30] /A 12 0 R >>",
+        "[5 0 R 7 0 R]",
+        "<< /S /ResetForm /Flags 1 /Fields [9 0 R 5 0 R] >>",
+        "<< /FT /Tx /T (Other) /Subtype /Widget /Rect [20 100 180 120] /P 3 0 R >>",
+    ])
+}
+
+/// Every field of the form: what its `/Fields` lists, and their `/Kids` that have a name.
+fn form_fields(doc: &Document) -> HashSet<ObjRef> {
+    let catalog = Object::Ref(doc.root().expect("a catalog"));
+    let mut pending: Vec<ObjRef> = at(doc, &catalog, &["AcroForm", "Fields"]).as_array().into_iter().flatten().filter_map(Object::as_ref).collect();
+    let mut fields = HashSet::new();
+    while let Some(node) = pending.pop() {
+        let d = doc.get(node).as_dict().cloned().unwrap_or_default();
+        if d.contains(b"T") && fields.insert(node) {
+            pending
+                .extend(d.get(b"Kids").map(|k| doc.resolve(k)).and_then(|k| k.as_array().cloned()).into_iter().flatten().filter_map(|k| k.as_ref()));
+        }
+    }
+    fields
+}
+
+/// The fields the list at `path` from `from` names, each by its full name, in order: every
+/// entry is a field of the form, and no object left out of it.
+fn names_listed(doc: &Document, from: &Object, path: &[&str]) -> Vec<String> {
+    let fields = form_fields(doc);
+    let listed = at(doc, from, path);
+    let entries = listed.as_array().cloned().unwrap_or_else(|| panic!("{path:?} is no list: {listed:?}"));
+    entries
+        .iter()
+        .map(|entry| {
+            let field = entry.as_ref().unwrap_or_else(|| panic!("{path:?} lists {entry:?}"));
+            assert!(fields.contains(&field), "{path:?} lists {field:?}, which is no field of the form: {:?}", doc.get(field));
+            full_name(doc, field)
+        })
+        .collect()
+}
+
+/// A page spawned without renaming shares the template's fields, and its actions name those
+/// fields. The copied actions named the copies of the fields, which leave the form when
+/// their widgets join the originals: the copied page's Reset button reset nothing. And where
+/// an original that was its own widget is split, the template's own lists name the field it
+/// became, not the widget left of it.
+#[test]
+fn a_spawned_page_acts_on_the_fields_it_shares() {
+    let mut doc = acting();
+    assert_eq!(spawn_template(&mut doc, "T", 1, false), Ok(1));
+    for doc in [reopen(&doc), doc] {
+        assert_eq!(listed_fields(&doc), ["Extra", "Go", "Group", "Other"]);
+        let copy = Object::Ref(pages(&doc).unwrap()[1].obj);
+        let template = Object::Ref(template_page(&doc, "T").unwrap());
+        for (page, which) in [(&copy, "the copy"), (&template, "the template")] {
+            let annots = at(&doc, page, &["Annots"]).as_array().cloned().expect("annotations");
+            let (button, link) = (&annots[2], &annots[3]);
+            assert_eq!(names_listed(&doc, button, &["A", "Fields"]), ["Extra", "Group.Item", "Group", "Other"], "{which}");
+            assert_eq!(names_listed(&doc, button, &["A", "Next", "Fields"]), ["Extra", "Group.Item"], "{which}");
+            assert_eq!(names_listed(&doc, button, &["AA", "U", "Fields"]), ["Group.Item"], "{which}");
+            assert_eq!(names_listed(&doc, page, &["AA", "O", "Fields"]), ["Extra", "Group.Item"], "{which}");
+            assert_eq!(names_listed(&doc, link, &["A", "Fields"]), ["Go", "Extra"], "{which}");
+            // What a Hide action hides: a field with widgets below it is the shared field,
+            // and a widget is the widget on the action's own page.
+            let hidden = at(&doc, button, &["A", "Next", "Next", "T"]).as_array().cloned().expect("a list");
+            let item = hidden.first().and_then(Object::as_ref).expect("a field");
+            assert!(form_fields(&doc).contains(&item), "{which}");
+            assert_eq!(full_name(&doc, item), "Group.Item", "{which}");
+            assert_eq!(hidden.get(1), annots.first(), "{which}: the widget of Extra on this page");
+            // A lone field is one reference in the template, and a list of one in the copy.
+            let group = at(&doc, button, &["A", "Next", "Next", "Next"]).as_dict().and_then(|hide| hide.get(b"T").cloned()).expect("what is hidden");
+            let group = group.as_array().and_then(|list| list.first().cloned()).unwrap_or(group).as_ref().expect("a field");
+            assert!(form_fields(&doc).contains(&group), "{which}");
+            assert_eq!(full_name(&doc, group), "Group", "{which}");
+        }
+        // One field each, with a widget on both pages.
+        for field in form_fields(&doc) {
+            let d = doc.get(field).as_dict().cloned().unwrap();
+            let widgets = d.get(b"Kids").map(|k| doc.resolve(k)).and_then(|k| k.as_array().map(Vec::len));
+            match full_name(&doc, field).as_str() {
+                "Extra" | "Group.Item" | "Go" => assert_eq!(widgets, Some(2), "{d:?}"),
+                "Group" => assert_eq!(widgets, Some(1), "{d:?}"),
+                _ => assert_eq!(widgets, None, "{d:?}"),
+            }
+        }
+    }
+}
+
+/// A copied page's action that lists a field which is its own widget lists the field. The
+/// widget's copy is split into a field and its widget, and the copied list went on naming
+/// the widget, which is no field: the copy's Reset button reset nothing. Copied into another
+/// document or within its own, the list names the field the widget was given.
+#[test]
+fn a_copied_action_lists_the_field_a_widget_was_split_into() {
+    let bodies = [
+        "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R 5 0 R] >> >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 200 300] >>",
+        "<< /Type /Page /Parent 2 0 R /Annots [4 0 R 5 0 R] /AA << /O << /S /ResetForm /Fields 6 0 R >> >> >>",
+        "<< /FT /Tx /T (Extra) /Subtype /Widget /Rect [20 100 180 120] /P 3 0 R >>",
+        "<< /FT /Btn /Ff 65536 /T (Go) /Subtype /Widget /Rect [20 200 180 220] /P 3 0 R \
+         /A << /S /ResetForm /Fields [4 0 R] /Next << /S /SubmitForm /F (x) /Fields [5 0 R 4 0 R] /Next << /S /Hide /T 4 0 R >> >> >> >>",
+        "[4 0 R 5 0 R]",
+    ];
+    let check = |doc: &Document, at_page: usize, first_copy: usize| {
+        let page = Object::Ref(pages(doc).unwrap()[at_page].obj);
+        let annots = at(doc, &page, &["Annots"]).as_array().cloned().expect("annotations");
+        assert_eq!(names_listed(doc, &annots[1], &["A", "Fields"]), ["Extra"]);
+        assert_eq!(names_listed(doc, &annots[1], &["A", "Next", "Fields"]), ["Go", "Extra"]);
+        assert_eq!(names_listed(doc, &page, &["AA", "O", "Fields"]), ["Extra", "Go"]);
+        // What is hidden is a widget still: the one on the page, or on the page's first copy
+        // when it is copied twice at once.
+        let first = Object::Ref(pages(doc).unwrap()[first_copy].obj);
+        let widget = at(doc, &first, &["Annots"]).as_array().and_then(|annots| annots.first().cloned()).expect("a widget");
+        let hide = at(doc, &annots[1], &["A", "Next", "Next"]).as_dict().and_then(|hide| hide.get(b"T").cloned()).expect("what is hidden");
+        assert_eq!(hide.as_array().and_then(|list| list.first()).unwrap_or(&hide), &widget);
+    };
+    // Into another document.
+    let src = build(&bodies);
+    let mut dst = build(&[
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 200 300] >>",
+        "<< /Type /Page /Parent 2 0 R >>",
+    ]);
+    crate::import_pages(&mut dst, &src, &[0], 1).unwrap();
+    check(&dst, 1, 1);
+    check(&reopen(&dst), 1, 1);
+    // Twice into it: the second page's widgets join the first copy's fields.
+    let mut twice = build(&[
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 9 9] >>",
+    ]);
+    crate::import_pages(&mut twice, &src, &[0, 0], 1).unwrap();
+    check(&twice, 1, 1);
+    check(&twice, 2, 1);
+    // And within its own.
+    let mut doc = build(&bodies);
+    crate::duplicate_pages(&mut doc, &[0], None).unwrap();
+    check(&doc, 1, 1);
+}
+
+/// Renamed, the copy's fields are fields of their own, and its actions name those.
+#[test]
+fn a_spawned_page_with_fields_of_its_own_acts_on_them() {
+    let mut doc = acting();
+    assert_eq!(spawn_template(&mut doc, "T", 1, true), Ok(1));
+    let copy = Object::Ref(pages(&doc).unwrap()[1].obj);
+    let annots = at(&doc, &copy, &["Annots"]).as_array().cloned().expect("annotations");
+    assert_eq!(names_listed(&doc, &annots[2], &["A", "Fields"]), ["P1.T.Extra", "P1.T.Group.Item", "P1.T.Group", "Other"]);
+    assert_eq!(names_listed(&doc, &copy, &["AA", "O", "Fields"]), ["P1.T.Extra", "P1.T.Group.Item"]);
+    // The template's own actions are as they were.
+    let template = Object::Ref(template_page(&doc, "T").unwrap());
+    assert_eq!(names_listed(&doc, &template, &["AA", "O", "Fields"]), ["Extra", "Group.Item"]);
+}
+
 /// Two pages, `A` (object 3) and `T` (object 4: a hidden template, or the second page), that
 /// link to each other and to themselves by name, every way a named destination is written:
 /// the name tree and the catalog's `/Dests`, a link's `/Dest` and a GoTo action's `/D`, alone,

@@ -94,9 +94,11 @@ pub fn spawn_template(doc: &mut Document, name: &str, at: usize, rename: bool) -
     // Renamed copies are fields of their own: a second copy spawned at the same page, whose
     // `P<at>` is taken, gets the first free `P<at>-1`… rather than a name the form already has.
     let conflicts = if rename { crate::import::FieldConflicts::Rename } else { crate::import::FieldConflicts::Merge };
+    let had: HashSet<u32> = doc.object_numbers().into_iter().collect();
     let copied = crate::import::copy_pages_within(doc, &src, &[index], at, conflicts)?.pages;
     if !rename && let Some(&copy) = copied.first() {
-        crate::import::share_fields_with_originals(doc, copy, &before)?;
+        let added = crate::import::added_objects(doc, &had);
+        crate::import::share_fields_with_originals(doc, copy, &before, &added)?;
     }
     Ok(at)
 }

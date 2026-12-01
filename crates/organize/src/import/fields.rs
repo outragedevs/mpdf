@@ -333,7 +333,15 @@ const MAX_FIELD_NODES: usize = 100_000;
 /// every page (#1429: a page template spawned without renaming). A copied field is matched to
 /// the field of the same fully-qualified name under the top-level fields the form listed before
 /// the copy (`before`); the copies of the matched fields leave the form.
-pub(crate) fn share_fields_with_originals(dst: &mut Document, page: ObjRef, before: &HashSet<ObjRef>) -> Result<(), OrganizeError> {
+///
+/// What the copy says about a field by its object goes with it (`added` is every object the
+/// copy added): an action on the copied page that resets, submits or hides a copied field
+/// names the field the widgets joined, wherever the action is (a link's or a widget's `/A`, a
+/// `/Next` chain, a widget's or the page's `/AA`). Left naming the copy, it would name an
+/// object that is no field of the form any more, and reset or submit nothing. An original
+/// that was its own widget and is split is renamed the same way in every list of fields in
+/// the document, which name the field and not the widget left of it.
+pub(crate) fn share_fields_with_originals(dst: &mut Document, page: ObjRef, before: &HashSet<ObjRef>, added: &[ObjRef]) -> Result<(), OrganizeError> {
     let catalog = dst.root().ok_or(OrganizeError::NoPageTree)?;
     let form_ref = dst.get(catalog).as_dict().and_then(|c| c.reference(b"AcroForm"));
     let form = dst.get(catalog).as_dict().and_then(|c| c.get(b"AcroForm").cloned()).map(|f| dst.resolve(&f).as_ref().clone());
@@ -377,6 +385,13 @@ pub(crate) fn share_fields_with_originals(dst: &mut Document, page: ObjRef, befo
         .filter(|w| dst.get(*w).as_dict().is_some_and(|d| d.name(b"Subtype") == Some(b"Widget")))
         .collect();
     let (mut shared, mut kept): (HashSet<ObjRef>, HashSet<ObjRef>) = (HashSet::new(), HashSet::new());
+    let mut renamed = Renamed::default();
+    // The copied fields above the ones that joined an original, each with its name and the
+    // top-level field it is under: they leave the form with it.
+    let mut above: Vec<(ObjRef, String, ObjRef)> = Vec::new();
+    let mut climbed: HashSet<ObjRef> = HashSet::new();
+    // Whether an original was split: then lists all over the document may name its widget.
+    let mut split = false;
     for widget in widgets {
         let Some(d) = dst.get(widget).as_dict().cloned() else { continue };
         // The copied field holding the widget: the widget itself when it is its own field.
@@ -394,10 +409,32 @@ pub(crate) fn share_fields_with_originals(dst: &mut Document, page: ObjRef, befo
             replace_kid(dst, &mut list, original, parent)?;
             replace_calculated(dst, original, parent)?;
             originals.insert(name, parent);
+            renamed.fields.insert(original, parent);
+            renamed.widgets.insert(original);
+            split = true;
             parent
         } else {
             original
         };
+        // The copied field is the original from here on, and so are the copied fields above
+        // it, read before the widget leaves them.
+        if let Some(field) = field {
+            renamed.fields.insert(field, original);
+            if field == widget {
+                renamed.widgets.insert(widget);
+            }
+            let mut at = dst.get(field).as_dict().and_then(|f| f.reference(b"Parent"));
+            for _ in 0..32 {
+                let Some(node) = at.filter(|node| climbed.insert(*node)) else { break };
+                let Some(held) = dst.get(node).as_dict().cloned() else { break };
+                if held.contains(b"T")
+                    && let Some((name, _)) = name_and_top(dst, node)
+                {
+                    above.push((node, name, top));
+                }
+                at = held.reference(b"Parent");
+            }
+        }
         // The copied field it leaves no longer lists it, so no widget has two parents.
         if let Some(former) = d.reference(b"Parent") {
             remove_kid(dst, former, widget)?;
@@ -409,6 +446,14 @@ pub(crate) fn share_fields_with_originals(dst: &mut Document, page: ObjRef, befo
         shared.insert(top);
     }
     list.retain(|f| f.as_ref().is_none_or(|r| !shared.contains(&r) || kept.contains(&r)));
+    for (node, name, top) in above {
+        if !kept.contains(&top)
+            && let Some(&original) = originals.get(&name)
+        {
+            renamed.fields.insert(node, original);
+        }
+    }
+    renamed.apply(dst, added, split);
     match (form_ref, form) {
         (Some(r), _) => dst.update_dict(r, |f| f.set(b"Fields".to_vec(), Object::Array(list)))?,
         (None, Some(_)) => dst.update_dict(catalog, |c| {
@@ -421,6 +466,121 @@ pub(crate) fn share_fields_with_originals(dst: &mut Document, page: ObjRef, befo
         (None, None) => {}
     }
     Ok(())
+}
+
+/// How deep [`Renamed`] reads into one object's arrays and dictionaries.
+const MAX_RENAME_DEPTH: u8 = 64;
+
+/// Field objects that stand for other ones after copied widgets joined their originals
+/// ([`share_fields_with_originals`]): what refers to one is made to refer to the other.
+#[derive(Default)]
+struct Renamed {
+    /// A copied field → the original its widgets joined; an original that was its own widget
+    /// → the field it was split into.
+    fields: HashMap<ObjRef, ObjRef>,
+    /// The ones of `fields` that are still widgets, on their pages. A reference to one means
+    /// the field only in a list of fields (a reset or submit action's `/Fields`); anywhere
+    /// else it means the annotation (a page's `/Annots`, a pop-up's `/Parent`, the widget a
+    /// Hide action hides), and stays.
+    widgets: HashSet<ObjRef>,
+}
+
+/// Make the lists of fields in the objects `added` name the field each widget of `split` (a
+/// copied field that was its own widget → the field it was split into) now belongs to. Only
+/// lists of fields change: anywhere else the widget is meant.
+pub(super) fn name_split_fields(dst: &mut Document, split: HashMap<ObjRef, ObjRef>, added: &[ObjRef]) {
+    let widgets = split.keys().copied().collect();
+    Renamed { fields: split, widgets }.apply(dst, added, false);
+}
+
+impl Renamed {
+    /// Rewrite the objects `added`, and every object of the document when `everywhere`. An
+    /// object that names none of the fields is not written.
+    fn apply(&self, dst: &mut Document, added: &[ObjRef], everywhere: bool) {
+        if self.fields.is_empty() {
+            return;
+        }
+        let all: Vec<ObjRef>;
+        let objects = if everywhere {
+            all = dst.object_numbers().into_iter().map(|n| ObjRef::new(n, dst.generation(n))).collect();
+            &all
+        } else {
+            added
+        };
+        // Lists of fields held in array objects of their own, found from the actions.
+        let mut lists: Vec<ObjRef> = Vec::new();
+        for &object in objects {
+            #[cfg(test)]
+            crate::work(1);
+            let held = dst.get(object);
+            // A stream's data holds no reference, and its dictionary no list of fields.
+            if !matches!(held.as_ref(), Object::Dict(_) | Object::Array(_)) {
+                continue;
+            }
+            if let Some(changed) = self.value(&held, false, 0, &mut lists) {
+                dst.set(object, changed);
+            }
+        }
+        let known: HashSet<ObjRef> = objects.iter().copied().collect();
+        lists.sort_unstable();
+        lists.dedup();
+        for list in lists.into_iter().filter(|list| known.contains(list)) {
+            let held = dst.get(list);
+            if let Object::Array(_) = held.as_ref()
+                && let Some(changed) = self.value(&held, true, 0, &mut Vec::new())
+            {
+                dst.set(list, changed);
+            }
+        }
+    }
+
+    /// `value` with the fields renamed, or `None` when it names none of them. `listed` says
+    /// the value is a list of fields, or one entry of it.
+    fn value(&self, value: &Object, listed: bool, depth: u8, lists: &mut Vec<ObjRef>) -> Option<Object> {
+        if depth > MAX_RENAME_DEPTH {
+            return None;
+        }
+        match value {
+            Object::Ref(r) => match self.fields.get(r) {
+                Some(field) if listed || !self.widgets.contains(r) => Some(Object::Ref(*field)),
+                Some(_) => None,
+                None => {
+                    if listed {
+                        lists.push(*r);
+                    }
+                    None
+                }
+            },
+            Object::Array(entries) => {
+                let mut changed: Option<Vec<Object>> = None;
+                for (at, entry) in entries.iter().enumerate() {
+                    if let Some(new) = self.value(entry, listed, depth.saturating_add(1), lists)
+                        && let Some(slot) = changed.get_or_insert_with(|| entries.clone()).get_mut(at)
+                    {
+                        *slot = new;
+                    }
+                }
+                changed.map(Object::Array)
+            }
+            Object::Dict(d) => {
+                let lists_fields = matches!(d.name(b"S"), Some(b"ResetForm" | b"SubmitForm"));
+                let mut changed: Option<Dict> = None;
+                for (key, entry) in d.iter() {
+                    // The field tree and a widget's page are not what an object says about a
+                    // field: they are set by the code that moves the widgets.
+                    if matches!(key.as_slice(), b"Parent" | b"Kids" | b"P") {
+                        continue;
+                    }
+                    let listed = lists_fields && key.as_slice() == b"Fields";
+                    if let Some(new) = self.value(entry, listed, depth.saturating_add(1), lists) {
+                        changed.get_or_insert_with(|| d.clone()).set(key.clone(), new);
+                    }
+                }
+                changed.map(Object::Dict)
+            }
+            _ => None,
+        }
+    }
 }
 
 /// The fully-qualified name of field `node` and its top-level field, climbing `/Parent` at most
