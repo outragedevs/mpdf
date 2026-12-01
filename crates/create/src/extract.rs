@@ -311,37 +311,54 @@ thread_local! {
     pub(crate) static JPEGS_DECODED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// The size a JPEG's header gives, which is what decoding it goes by, whatever its dictionary
-/// says: an image of one pixel can hold a header of 500 megapixels. `None`, as for a JPEG that
-/// can't be read, when its metadata would take the decoder quadratic time
-/// ([`decodable_metadata`](crate::upright_image::decodable_metadata)).
-fn jpeg_size(data: &[u8]) -> Option<(usize, usize)> {
-    if !crate::upright_image::decodable_metadata(data) {
-        return None;
-    }
-    let mut size = None;
+/// What a JPEG's frame header gives, which is what decoding it goes by, whatever its dictionary
+/// says: its width, its height and the number of its components. An image of one pixel can hold
+/// a header of 500 megapixels.
+fn jpeg_frame(data: &[u8]) -> Option<(usize, usize, u8)> {
+    let mut frame = None;
     let _ = craft_image_codecs::jpeg_probe::walk_jpeg_segments(data, |marker, _span, seg| {
         if craft_image_codecs::jpeg_probe::is_sof_marker(marker) {
-            if let Some(&[_, h0, h1, w0, w1, ..]) = seg.get(..5) {
-                size = Some((usize::from(u16::from_be_bytes([w0, w1])), usize::from(u16::from_be_bytes([h0, h1]))));
+            if let Some(&[_, h0, h1, w0, w1, n]) = seg.get(..6) {
+                frame = Some((usize::from(u16::from_be_bytes([w0, w1])), usize::from(u16::from_be_bytes([h0, h1])), n));
             }
             return Ok(craft_image_codecs::jpeg_probe::JpegVisit::Stop);
         }
         Ok(craft_image_codecs::jpeg_probe::JpegVisit::Continue)
     });
-    size
+    frame
 }
 
-/// JPEG `data`, decoded, if its header says it is `w` × `h`.
-fn jpeg_of_size(data: &[u8], w: usize, h: usize) -> Option<craft_jpeg::Decoded> {
-    if jpeg_size(data)? != (w, h) {
+/// What decoding a JPEG of `w` × `h` with `n` components may take, so that a frame of another
+/// size than the one that was checked and paid for is refused by the decoder too. It holds
+/// eight bytes for each sample of each component, in whole coding units (which add no more than
+/// 31 samples a side), and a map of each row and column, beside the samples it returns (two
+/// bytes each at most).
+pub(crate) fn jpeg_limits(w: usize, h: usize, n: u8) -> craft_jpeg::Limits {
+    let (w, h, n) = (w as u64, h as u64, u64::from(n));
+    let padded = (w.saturating_add(32)).saturating_mul(h.saturating_add(32));
+    let held = n.saturating_mul(padded.saturating_mul(8).saturating_add(w.saturating_add(h).saturating_mul(64)));
+    let mut limits = craft_jpeg::Limits::default();
+    limits.max_pixels = w.saturating_mul(h);
+    limits.max_alloc = limits.max_alloc.min(w.saturating_mul(h).saturating_mul(n).saturating_mul(2).saturating_add(held));
+    limits
+}
+
+/// JPEG `data`, decoded, if its header says it is `w` × `h`: checked before the decoder makes
+/// room for the frame, and the decoder is held to that size ([`jpeg_limits`]). `None` as well,
+/// as for a JPEG that can't be read, when its metadata would take the decoder quadratic time
+/// ([`decodable_metadata`](crate::upright_image::decodable_metadata)). `transform` is the
+/// transform flag of its Adobe segment, for the decoder.
+fn jpeg_of_size(data: &[u8], w: usize, h: usize, transform: Option<u8>) -> Option<craft_jpeg::Decoded> {
+    if !crate::upright_image::decodable_metadata(data) {
+        return None;
+    }
+    let (fw, fh, n) = jpeg_frame(data)?;
+    if (fw, fh) != (w, h) {
         return None;
     }
     #[cfg(test)]
     JPEGS_DECODED.with(|n| n.set(n.get() + 1));
-    let mut limits = craft_jpeg::Limits::default();
-    limits.max_pixels = (u64::from(u16::MAX)) * (u64::from(u16::MAX));
-    craft_jpeg::decode(data, &limits, None).ok()
+    craft_jpeg::decode(data, &jpeg_limits(w, h, n), transform).ok()
 }
 
 /// A JPEG's samples (8 bits): grey for a grey image, CMYK as stored for a CMYK one, else RGB,
@@ -361,7 +378,7 @@ fn jpeg_samples(data: &[u8], space: &Space, w: usize, h: usize) -> Option<(Vec<u
         stripped = crate::upright_image::without_extended_xmp(data);
         &stripped[..]
     };
-    let dec = jpeg_of_size(data, w, h)?;
+    let dec = jpeg_of_size(data, w, h, None)?;
     let craft_jpeg::Samples::U8(px) = dec.samples else {
         return None;
     };
@@ -407,8 +424,7 @@ fn jpeg_samples(data: &[u8], space: &Space, w: usize, h: usize) -> Option<(Vec<u
     })
 }
 
-/// A four-component JPEG's CMYK samples as the page reads them: as stored, not inverted the way
-/// a decoder converting to RGB inverts them, with YCCK converted to CMYK.
+/// The transform flag of a JPEG's Adobe APP14 segment, if it has one.
 fn adobe_transform(data: &[u8]) -> Option<u8> {
     let mut transform = None;
     let _ = craft_image_codecs::jpeg_probe::walk_jpeg_segments(data, |marker, _span, seg| {
@@ -421,6 +437,8 @@ fn adobe_transform(data: &[u8]) -> Option<u8> {
     transform
 }
 
+/// A four-component JPEG's CMYK samples as the page reads them: as stored, not inverted the way
+/// a decoder converting to RGB inverts them, with YCCK converted to CMYK.
 fn cmyk_jpeg_samples(data: &[u8], w: usize, h: usize) -> Option<Vec<u8>> {
     // Past the decoder's metadata bound, decode the image without its Extended XMP chunks
     // rather than not at all: written out as stored, a CMYK JPEG shows inverted colours.
@@ -431,10 +449,11 @@ fn cmyk_jpeg_samples(data: &[u8], w: usize, h: usize) -> Option<Vec<u8>> {
         stripped = crate::upright_image::without_extended_xmp(data);
         &stripped[..]
     };
-    let transform = adobe_transform(data);
-    let mut limits = craft_jpeg::Limits::default();
-    limits.max_pixels = (u64::from(u16::MAX)) * (u64::from(u16::MAX));
-    let decoded = craft_jpeg::decode(data, &limits, transform).ok()?;
+    // The frame is checked against the dictionary before it is decoded, not after.
+    if !matches!(jpeg_frame(data), Some((_, _, 4))) {
+        return None;
+    }
+    let decoded = jpeg_of_size(data, w, h, adobe_transform(data))?;
     if decoded.width as usize != w || decoded.height as usize != h || decoded.components != 4 {
         return None;
     }
@@ -651,7 +670,7 @@ fn gray_plane(doc: &Document, m: &Stream, w: usize, h: usize, budget: &mut Image
             if !budget.pay_jpeg((mw as u64).saturating_mul(mh as u64), &m.raw) {
                 return None;
             }
-            let dec = jpeg_of_size(&m.raw, mw, mh)?;
+            let dec = jpeg_of_size(&m.raw, mw, mh, None)?;
             let craft_jpeg::Samples::U8(px) = dec.samples else {
                 return None;
             };

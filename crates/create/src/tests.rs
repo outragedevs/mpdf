@@ -3882,3 +3882,34 @@ fn what_follows_a_broken_segment_does_not_reach_the_pdf() {
     let photo = [&whole[..scan], &[0xFF, 0xDB, 0, 1], DIARY, &whole[scan..]].concat();
     assert!(from_images(&[("photo.jpg".into(), photo)]).is_err());
 }
+
+/// A CMYK JPEG has to be decoded to come out in the page's colours, and what decoding it takes
+/// goes by its own header: the frame was made room for before its size was compared with the
+/// dictionary's, which is what had been paid for. It is compared first now, and the decoder is
+/// held to the size that was checked.
+#[test]
+fn a_cmyk_jpeg_larger_than_its_dictionary_says_isnt_decoded() {
+    use pdfcraft_cos::{Document, ImageBudget};
+    let jpeg = flat_four_component_jpeg([255, 0, 0, 0], 0);
+    let image = |side: i64| {
+        let mut d = image_dict(side, side, "DeviceCMYK", 8);
+        d.set(b"Filter".to_vec(), Object::name("DCTDecode"));
+        Stream::from_raw(d, jpeg.clone())
+    };
+    let decodes = |doc: &Document, image: pdfcraft_cos::ObjRef| {
+        crate::extract::JPEGS_DECODED.with(|n| n.set(0));
+        let file = crate::extract::image_file_within(doc, image, &mut ImageBudget::with_work(u64::MAX)).unwrap();
+        (crate::extract::JPEGS_DECODED.with(std::cell::Cell::get), file.0)
+    };
+    let mut doc = Document::new_empty();
+    let (honest, lying) = (doc.add(Object::Stream(image(8))), doc.add(Object::Stream(image(1))));
+    assert_eq!(decodes(&doc, honest), (1, "png"));
+    assert_eq!(decodes(&doc, lying), (0, "jpg"), "written as it is, without being decoded");
+    // The decoder refuses a frame of another size than the one it is given the room for, and
+    // has the room for one of that size, whatever its components are sampled at.
+    assert!(matches!(craft_jpeg::decode(&jpeg, &crate::extract::jpeg_limits(1, 1, 4), Some(0)), Err(craft_jpeg::Error::LimitExceeded(_))));
+    assert!(craft_jpeg::decode(&jpeg, &crate::extract::jpeg_limits(8, 8, 4), Some(0)).is_ok());
+    let photo = phone_jpeg(1, 72);
+    assert!(craft_jpeg::decode(&photo, &crate::extract::jpeg_limits(60, 20, 3), None).is_ok());
+    assert!(craft_jpeg::decode(&photo, &crate::extract::jpeg_limits(20, 20, 3), None).is_err());
+}
