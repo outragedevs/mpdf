@@ -11211,10 +11211,18 @@ fn active_xfa_skips_container_fallback_scripts_after_save_and_reopen() {
     assert!(out["error"].is_null(), "{out}");
     assert_eq!(out["alerts"], json!([{ "message": "Hello 2", "title": null, "icon": "error", "buttons": "ok" }]));
     ok(&mut a, "xfa_to_static", json!({"doc":doc}));
+    // Static, the form is the container's again and its document script runs. Nobody asked for
+    // that script, so with automatic scripts off its message is noted on the console, not shown
+    // among the alerts of the script that was asked for (`settle_initializer`).
+    let ran =
+        |out: &Value| out["console"].as_array().is_some_and(|c| c.iter().any(|l| l.as_str().is_some_and(|l| l.contains("requires a newer version"))));
     let out = ok(&mut a, "js_run", json!({"doc":doc,"script":""}));
-    assert_eq!(out["alerts"].as_array().unwrap().len(), 1);
+    assert!(ran(&out), "{out}");
+    assert_eq!(out["alerts"], json!([]));
     ok(&mut a, "edit_undo", json!({"doc":doc}));
-    assert_eq!(ok(&mut a, "js_run", json!({"doc":doc,"script":""}))["alerts"], json!([]));
+    let out = ok(&mut a, "js_run", json!({"doc":doc,"script":""}));
+    assert!(!ran(&out), "{out}");
+    assert_eq!(out["alerts"], json!([]));
     let _ = std::fs::remove_dir_all(dir);
 }
 
