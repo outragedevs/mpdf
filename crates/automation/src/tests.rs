@@ -548,14 +548,39 @@ fn invalid_save_bytes_never_reach_publication_or_mark_saved() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// A session that may rename files in `dir`: confined to it, except on Windows, where a
+/// confined rename is refused ([`a_confined_rename_moves_inside_the_folder_or_is_refused`]).
+fn renaming_in(dir: &Path) -> Automation {
+    if cfg!(windows) { Automation::new() } else { Automation::new().with_root(dir).unwrap() }
+}
+
+/// Where a move can't be kept inside the folder the session is confined to (Windows), doc_rename
+/// says so and moves nothing; elsewhere it moves the file.
+#[test]
+fn a_confined_rename_moves_inside_the_folder_or_is_refused() {
+    let dir = staging_dir("rename-confined");
+    let mut a = Automation::new().with_root(&dir).unwrap();
+    let id = search_document(&mut a, 2);
+    json(&mut a, "doc_save", json!({"doc": id.0, "path": "first.pdf"}));
+    let renamed = a.call("doc_rename", &json!({"doc": id.0, "name": "second"}));
+    if cfg!(any(target_os = "linux", target_os = "macos")) {
+        assert!(renamed.is_ok());
+        assert_eq!(listing(&dir), ["second.pdf"]);
+    } else {
+        assert!(renamed.is_err_and(|e| e.to_string().contains("allowed folder")));
+        assert_eq!(listing(&dir), ["first.pdf"]);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn doc_rename_moves_the_file_and_refuses_with_reasons() {
     let dir = staging_dir("rename");
-    let mut a = Automation::new().with_root(&dir).unwrap();
+    let mut a = renaming_in(&dir);
     let id = search_document(&mut a, 2);
     let err = |a: &mut Automation, args: Value| a.call("doc_rename", &args).err().map(|e| e.to_string()).unwrap_or_default();
     assert!(err(&mut a, json!({"doc": id.0, "name": "x"})).contains("no file yet"), "never saved");
-    json(&mut a, "doc_save", json!({"doc": id.0, "path": "first.pdf"}));
+    json(&mut a, "doc_save", json!({"doc": id.0, "path": dir.join("first.pdf")}));
     std::fs::write(dir.join("taken.pdf"), b"other").unwrap();
     assert!(err(&mut a, json!({"doc": id.0, "name": "taken"})).contains("already exists"));
     assert!(err(&mut a, json!({"doc": id.0, "name": "CON"})).contains("reserves"));
@@ -583,17 +608,17 @@ fn doc_rename_moves_the_file_and_refuses_with_reasons() {
 #[test]
 fn a_file_another_document_holds_is_not_renamed() {
     let dir = staging_dir("rename-twice");
-    let mut a = Automation::new().with_root(&dir).unwrap();
+    let mut a = renaming_in(&dir);
     let id = search_document(&mut a, 2);
     let err = |a: &mut Automation, tool: &str, args: Value| a.call(tool, &args).err().map(|e| e.to_string()).unwrap_or_default();
-    json(&mut a, "doc_save", json!({"doc": id.0, "path": "first.pdf"}));
-    let second = json(&mut a, "doc_open", json!({"path": "first.pdf"}))["doc"].as_u64().unwrap();
+    json(&mut a, "doc_save", json!({"doc": id.0, "path": dir.join("first.pdf")}));
+    let second = json(&mut a, "doc_open", json!({"path": dir.join("first.pdf")}))["doc"].as_u64().unwrap();
     assert_ne!(second, id.0, "the same file, a second document");
     let said = err(&mut a, "doc_rename", json!({"doc": id.0, "name": "second"}));
     assert!(said.contains(&format!("document {second}")) && said.contains("doc_close"), "{said}");
     assert_eq!(listing(&dir), ["first.pdf"], "nothing moved");
     // Each still saves its own file in place, by its path too.
-    json(&mut a, "doc_save", json!({"doc": second, "path": "first.pdf"}));
+    json(&mut a, "doc_save", json!({"doc": second, "path": dir.join("first.pdf")}));
     assert!(err(&mut a, "doc_rename", json!({"doc": second, "name": "second"})).contains(&format!("document {}", id.0)));
     json(&mut a, "doc_close", json!({"doc": second}));
     json(&mut a, "doc_rename", json!({"doc": id.0, "name": "second"}));
@@ -607,12 +632,12 @@ fn a_file_another_document_holds_is_not_renamed() {
 #[test]
 fn a_name_another_document_saves_to_is_refused() {
     let dir = staging_dir("rename-owned");
-    let mut a = Automation::new().with_root(&dir).unwrap();
+    let mut a = renaming_in(&dir);
     let id = search_document(&mut a, 2);
     let err = |a: &mut Automation, tool: &str, args: Value| a.call(tool, &args).err().map(|e| e.to_string()).unwrap_or_default();
-    json(&mut a, "doc_save", json!({"doc": id.0, "path": "first.pdf"}));
+    json(&mut a, "doc_save", json!({"doc": id.0, "path": dir.join("first.pdf")}));
     let other = search_document(&mut a, 1);
-    json(&mut a, "doc_save", json!({"doc": other.0, "path": "gone.pdf"}));
+    json(&mut a, "doc_save", json!({"doc": other.0, "path": dir.join("gone.pdf")}));
     std::fs::remove_file(dir.join("gone.pdf")).unwrap();
     let said = err(&mut a, "doc_rename", json!({"doc": id.0, "name": "gone"}));
     assert!(said.contains(&format!("document {}", other.0)) && said.contains("doc_close") && said.contains("doc_save"), "{said}");
