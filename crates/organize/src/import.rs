@@ -86,7 +86,9 @@ pub fn import_pages_with(
 /// - a link's `/Dest` and the pages its actions go to (`/A`, with its `/Next` chain, and an
 ///   annotation's or field's `/AA`) stay as they are, and one to a page copied with it goes to
 ///   that page's copy;
-/// - a named destination stays a name, and goes where the document's name tree says;
+/// - a named destination stays a name, and goes where the document's name tree says, unless
+///   the page it names is copied too: then the copy's link (or GoTo action, wherever it is)
+///   gets that destination written out, to the page's copy, as one given by page does;
 /// - an action that lists fields goes on listing the ones on other pages.
 ///
 /// The structure tree and article threads are still not carried to the copy (its

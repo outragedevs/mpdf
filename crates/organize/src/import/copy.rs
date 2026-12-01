@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::rc::Rc;
 
 use super::{Dict, Document, HashMap, HashSet, ObjRef, Object, OrganizeError, named_dest};
@@ -66,11 +67,24 @@ pub(crate) struct Copier<'a> {
     /// pages. Nothing is left behind then: a page that is not copied is still there, under the
     /// number it has, and so is a field on it. `None` for a copy from another document.
     pub(super) within: Option<Rc<HashSet<ObjRef>>>,
+    /// The named destinations looked up for `named_within`, each with what it becomes.
+    names: RefCell<HashMap<Vec<u8>, Option<Object>>>,
 }
 
 impl<'a> Copier<'a> {
     pub(crate) fn new(src: &'a Document, map: HashMap<ObjRef, ObjRef>, pages: HashMap<ObjRef, ObjRef>) -> Self {
-        Copier { src, depth: 0, map, pages, annots: Vec::new(), fields: Vec::new(), ocgs: Vec::new(), kept: None, within: None }
+        Copier {
+            src,
+            depth: 0,
+            map,
+            pages,
+            annots: Vec::new(),
+            fields: Vec::new(),
+            ocgs: Vec::new(),
+            kept: None,
+            within: None,
+            names: RefCell::default(),
+        }
     }
 
     /// Copy an indirect object (once), returning its destination reference.
@@ -202,6 +216,15 @@ impl<'a> Copier<'a> {
                 out.set(k.clone(), Object::Array(copied));
                 continue;
             }
+            // A GoTo action anywhere (a link's, one in a `/Next` chain, a field's or a page's
+            // `/AA`) that names a page copied with it goes to the copy.
+            if k.as_slice() == b"D"
+                && d.name(b"S") == Some(b"GoTo")
+                && let Some(written_out) = self.named_within(v)
+            {
+                out.set(k.clone(), written_out);
+                continue;
+            }
             out.set(k.clone(), self.copy_value(dst, v, None)?);
         }
         if let Some(this) = this {
@@ -274,6 +297,40 @@ impl<'a> Copier<'a> {
         }
     }
 
+    /// In a copy within one document, what the named destination `dest` (a name or a string,
+    /// or a reference to one) becomes when the page it names is copied too: that destination
+    /// written out, to the page's copy, with its fit and coordinates. So a link from a copied
+    /// page to a copied page by name goes to the copy, as one by an explicit destination does
+    /// (`page_within`). `None` for a name that leads to a page that is not copied, which stays
+    /// the name it is, and for anything that is not a named destination.
+    ///
+    /// Guard: without this the copies of two pages that link to each other by name both go
+    /// back to the originals.
+    fn named_within(&self, dest: &Object) -> Option<Object> {
+        self.within.as_ref()?;
+        let held;
+        let dest = match dest {
+            Object::Ref(_) => {
+                held = self.src.resolve(dest);
+                held.as_ref()
+            }
+            written => written,
+        };
+        let name = match dest {
+            Object::Name(n) => n.as_slice(),
+            Object::String(s) => s.bytes.as_slice(),
+            _ => return None,
+        };
+        // A page full of links often names one destination many times: each name is looked up
+        // in the document's name tree once.
+        if let Some(known) = self.names.borrow().get(name) {
+            return known.clone();
+        }
+        let found = self.map_dest(dest);
+        self.names.borrow_mut().insert(name.to_vec(), found.clone());
+        found
+    }
+
     /// Rewrite `/P`, `/Dest` and GoTo actions on copied annotations.
     pub(crate) fn fix_annotations(&mut self, dst: &mut Document, annot_pages: &HashMap<ObjRef, ObjRef>) -> Result<(), OrganizeError> {
         for &a in &std::mem::take(&mut self.annots) {
@@ -287,10 +344,15 @@ impl<'a> Copier<'a> {
                 // Within one document every page a link goes to is there: a destination and an
                 // action are copied whole (a GoTo's `/Next` chain too), their pages as
                 // `page_within` gives them. A named destination stays a name, which the
-                // document resolves as it does for the original link.
+                // document resolves as it does for the original link, unless it names a page
+                // copied with the link (see `named_within`).
                 for key in [&b"Dest"[..], b"A"] {
                     if let Some(value) = d.get(key).cloned() {
-                        let copied = self.copy_value(dst, &value, None)?;
+                        let named = if key == b"Dest" { self.named_within(&value) } else { None };
+                        let copied = match named {
+                            Some(written_out) => written_out,
+                            None => self.copy_value(dst, &value, None)?,
+                        };
                         d.set(key.to_vec(), copied);
                     }
                 }

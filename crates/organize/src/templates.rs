@@ -68,8 +68,8 @@ pub fn template_pages(doc: &Document) -> Vec<Option<TemplatePage>> {
 /// JavaScript's `Template.spawn(at, rename, false)` does. With `rename`, the copy's fields are
 /// put under `P<at>.<name>`, so they are fields of their own; without it, they are more widgets
 /// of the template's fields and share their values. The copy's links and actions go where the
-/// template's go, and one to the template's own page goes to the copy. Returns where the page
-/// went.
+/// template's go, and one to the template's own page, by page or by name, goes to the copy,
+/// as on a duplicated page. Returns where the page went.
 pub fn spawn_template(doc: &mut Document, name: &str, at: usize, rename: bool) -> Result<usize, OrganizeError> {
     let page = template_page(doc, name)?;
     let at = at.min(page_count(doc)?);

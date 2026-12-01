@@ -604,6 +604,115 @@ fn assert_copy_links_as_the_original(doc: &Document, copy: usize) {
     assert_eq!(one, Object::Ref(all[0].obj));
 }
 
+/// Two pages, `A` (object 3) and `T` (object 4: a hidden template, or the second page), that
+/// link to each other and to themselves by name, every way a named destination is written:
+/// the name tree and the catalog's `/Dests`, a link's `/Dest` and a GoTo action's `/D`, alone,
+/// in a `/Next` chain, in a widget's `/AA` and in the page's. `far` names page 5, which the
+/// tests leave alone.
+fn named(hidden: bool) -> Document {
+    let (templates, kids, kind) = if hidden {
+        ("/Templates << /Names [(T) 4 0 R] >>", "[3 0 R 5 0 R] /Count 2", "/Type /Template /MediaBox [0 0 200 300]")
+    } else {
+        ("", "[3 0 R 4 0 R 5 0 R] /Count 3", "/Type /Page /Parent 2 0 R")
+    };
+    build(&[
+        &format!(
+            "<< /Type /Catalog /Pages 2 0 R /Dests << /old [4 0 R /FitH 250] >> /AcroForm << /Fields [11 0 R] >> \
+             /Names << {templates} /Dests << /Names [(a) [3 0 R /Fit] (far) [5 0 R /Fit] (t) << /D [4 0 R /XYZ 10 20 0] >>] >> >> >>"
+        ),
+        &format!("<< /Type /Pages /Kids {kids} /MediaBox [0 0 200 300] >>"),
+        "<< /Type /Page /Parent 2 0 R /Annots [6 0 R] >>",
+        &format!("<< {kind} /Annots [7 0 R 8 0 R 9 0 R 10 0 R 11 0 R] /AA << /O << /S /GoTo /D (t) >> >> >>"),
+        "<< /Type /Page /Parent 2 0 R >>",
+        "<< /Type /Annot /Subtype /Link /Rect [10 10 50 30] /Dest (t) >>",
+        "<< /Type /Annot /Subtype /Link /Rect [10 10 50 30] /Dest (t) >>",
+        "<< /Type /Annot /Subtype /Link /Rect [10 40 50 60] /A << /S /GoTo /D (a) /Next << /S /GoTo /D /old /Next 12 0 R >> >> >>",
+        "<< /Type /Annot /Subtype /Link /Rect [10 70 50 90] /Dest (far) >>",
+        "<< /Type /Annot /Subtype /Link /Rect [10 100 50 120] /Dest /old >>",
+        "<< /FT /Btn /Ff 65536 /T (Go) /Subtype /Widget /Rect [20 200 180 220] /P 4 0 R /AA << /U << /S /GoTo /D (t) >> >> >>",
+        "<< /S /GoTo /D (far) /Next << /S /GoTo /D (missing) >> >>",
+    ])
+}
+
+/// The copy of [`named`]'s page `T` at page `copy` (0-based): a name for a page copied with
+/// it (`T` itself, and `A` when its copy is page `a_copy`) is written out to that copy, and
+/// any other name stays the name.
+fn assert_names_follow_the_copies(doc: &Document, copy: usize, a_copy: Option<usize>) {
+    let all = pages(doc).unwrap();
+    let page = Object::Ref(all[copy].obj);
+    let string = |name: &[u8]| Object::String(pdfcraft_cos::PdfString::literal(name.to_vec()));
+    let annots = at(doc, &page, &["Annots"]).as_array().cloned().expect("annotations");
+    assert_eq!(annots.len(), 5);
+    // The page's own name: the destination written out to the copy, fit and coordinates kept.
+    let own = Object::Array(vec![page.clone(), Object::name("XYZ"), Object::Int(10), Object::Int(20), Object::Int(0)]);
+    assert_eq!(at(doc, &annots[0], &["Dest"]), own);
+    assert_eq!(at(doc, &annots[4], &["AA", "U", "D"]), own);
+    assert_eq!(at(doc, &page, &["AA", "O", "D"]), own);
+    // By the catalog's `/Dests`, from a link and from an action in a chain.
+    let old = Object::Array(vec![page.clone(), Object::name("FitH"), Object::Int(250)]);
+    assert_eq!(at(doc, &annots[3], &["Dest"]), old);
+    assert_eq!(at(doc, &annots[1], &["A", "Next", "D"]), old);
+    // The other page's name: to its copy when it is copied too, and the name when it is not.
+    match a_copy {
+        Some(a) => assert_eq!(at(doc, &annots[1], &["A", "D"]), Object::Array(vec![Object::Ref(all[a].obj), Object::name("Fit")])),
+        None => assert_eq!(at(doc, &annots[1], &["A", "D"]), string(b"a")),
+    }
+    // A page that is not copied, and a name the document does not have: the names stay.
+    assert_eq!(at(doc, &annots[2], &["Dest"]), string(b"far"));
+    assert_eq!(at(doc, &annots[1], &["A", "Next", "Next", "D"]), string(b"far"));
+    assert_eq!(at(doc, &annots[1], &["A", "Next", "Next", "Next", "D"]), string(b"missing"));
+}
+
+/// [`named`]'s names still lead to the original page `T`, whose own links are as they were.
+fn assert_the_original_keeps_its_names(doc: &Document, original: ObjRef) {
+    let string = |name: &[u8]| Object::String(pdfcraft_cos::PdfString::literal(name.to_vec()));
+    let catalog = Object::Ref(doc.root().expect("a catalog"));
+    assert_eq!(at(doc, &catalog, &["Names", "Dests", "Names", "5", "D", "0"]), Object::Ref(original));
+    assert_eq!(at(doc, &catalog, &["Dests", "old", "0"]), Object::Ref(original));
+    let annots = at(doc, &Object::Ref(original), &["Annots"]).as_array().cloned().expect("annotations");
+    assert_eq!(at(doc, &annots[0], &["Dest"]), string(b"t"));
+    assert_eq!(at(doc, &annots[1], &["A", "D"]), string(b"a"));
+    assert_eq!(at(doc, &annots[3], &["Dest"]), Object::name("old"));
+    assert_eq!(at(doc, &Object::Ref(original), &["AA", "O", "D"]), string(b"t"));
+}
+
+/// Duplicated pages that link to each other, or to themselves, by name: the copies link to
+/// the copies. They were copied with the names as they are, which the document resolves to
+/// the originals, so every such link on a copy went back to the page it was copied from.
+#[test]
+fn duplicated_pages_follow_named_links_to_their_copies() {
+    // Both pages: `a` and `t` go to the copies.
+    let mut doc = named(false);
+    crate::duplicate_pages(&mut doc, &[0, 1], None).unwrap();
+    assert_eq!(pages(&doc).unwrap().len(), 5);
+    assert_names_follow_the_copies(&doc, 3, Some(2));
+    assert_the_original_keeps_its_names(&doc, ObjRef::new(4, 0));
+    // The copy of `A` links to the copy of `T`.
+    let a = Object::Ref(pages(&doc).unwrap()[2].obj);
+    let link = at(&doc, &a, &["Annots", "0"]);
+    assert_eq!(at(&doc, &link, &["Dest", "0"]), Object::Ref(pages(&doc).unwrap()[3].obj));
+    // `T` alone: `a` names a page that stays where it is.
+    let mut doc = named(false);
+    crate::duplicate_pages(&mut doc, &[1], None).unwrap();
+    assert_names_follow_the_copies(&doc, 2, None);
+    // Saved and read again, the copy's links are there.
+    let saved = Document::open(Arc::new(write_full(&doc, &SaveOptions::default()).unwrap())).unwrap();
+    assert_names_follow_the_copies(&saved, 2, None);
+    assert_the_original_keeps_its_names(&saved, pages(&saved).unwrap()[1].obj);
+}
+
+/// A page spawned from a template that links to itself by name links to itself, as a
+/// duplicated page does: the two are one copy.
+#[test]
+fn a_spawned_page_follows_named_links_to_itself() {
+    for rename in [false, true] {
+        let mut doc = named(true);
+        assert_eq!(spawn_template(&mut doc, "T", 1, rename), Ok(1));
+        assert_names_follow_the_copies(&doc, 1, None);
+        assert_the_original_keeps_its_names(&doc, ObjRef::new(4, 0));
+    }
+}
+
 /// A page spawned from a template links where the template does. The copy used to be made as
 /// a page of another document is, for which the document's other pages are left behind: every
 /// destination to one of them was dropped, and the link did nothing.
