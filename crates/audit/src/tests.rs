@@ -1064,10 +1064,10 @@ fn withheld_covered_text_is_not_assembled() {
     let lines = pdfcraft_edit::text_lines(&doc, 0).expect("text");
     let mut budget = crate::Budget { limits: crate::Limits::DEFAULT, comparisons: 0, page_cost: 0, covered_text: 0 };
     budget.start_page(&lines);
-    let withheld = budget.hidden_text(&lines, false, 1, |b| crate::under(&PAGE, b), |_| true).expect("within the budget");
+    let withheld = budget.hidden_text(lines.iter().enumerate(), false, 1, |b| crate::under(&PAGE, b), |_, _| true).expect("within the budget");
     assert_eq!(withheld.map(|t| t.capacity()), Some(0), "a finding, with no text built for it");
-    assert_eq!(budget.hidden_text(&lines, false, 1, |b| crate::under(&PAGE, b), |_| false).expect("within the budget"), None);
-    let copied = budget.hidden_text(&lines, true, 1, |b| crate::under(&PAGE, b), |_| true).expect("within the budget");
+    assert_eq!(budget.hidden_text(lines.iter().enumerate(), false, 1, |b| crate::under(&PAGE, b), |_, _| false).expect("within the budget"), None);
+    let copied = budget.hidden_text(lines.iter().enumerate(), true, 1, |b| crate::under(&PAGE, b), |_, _| true).expect("within the budget");
     assert_eq!(copied.as_deref(), Some("SECRET DATA 123"));
 }
 
@@ -2186,7 +2186,7 @@ fn appearance_streams_are_walked_within_the_bound() {
     let dict: Dict = [(b"BBox".to_vec(), bbox()), (b"Resources".to_vec(), Object::Dict(resources))].into_iter().collect();
     let appearance = doc.add(Stream::from_raw(dict, b"/X Do\n".to_vec()));
     // Ten annotations, each drawing 4,000 dashes through a form: one bound for all of them.
-    let appearances = vec![(Object::Ref(appearance), [0.0, 0.0, 100.0, 100.0]); 10];
+    let appearances: Vec<(Object, [f64; 4], usize)> = (0..10).map(|i| (Object::Ref(appearance), [0.0, 0.0, 100.0, 100.0], i)).collect();
     let mut work = crate::cover::Work { seen: 0, limit: 5000 };
     let found = crate::cover::appearance_rects_within(&doc, &appearances, &mut work);
     assert!(matches!(found, Err(TooManyOps)), "{:?}", found.map(|r| r.len()));
@@ -2198,7 +2198,7 @@ fn appearance_streams_are_walked_within_the_bound() {
     let dict: Dict =
         [(b"Subtype".to_vec(), name("Form")), (b"BBox".to_vec(), bbox()), (b"Resources".to_vec(), Object::Dict(resources))].into_iter().collect();
     doc.set(own, Stream::from_raw(dict, b"/X Do\n".to_vec()));
-    let found = crate::cover::appearance_rects(&doc, &[(Object::Ref(own), [0.0, 0.0, 100.0, 100.0])]);
+    let found = crate::cover::appearance_rects(&doc, &[(Object::Ref(own), [0.0, 0.0, 100.0, 100.0], 0)]);
     assert!(matches!(found, Err(TooDeep)), "{:?}", found.map(|r| r.len()));
 }
 
@@ -2274,4 +2274,105 @@ fn the_entries_of_a_contents_array_count_against_the_bound() {
     assert!(matches!(found, Err(TooManyOps)), "{found:?}");
     assert_eq!(seen, 6000);
     assert_eq!(walked(&doc, &page, 6000).0.ok(), Some(0));
+}
+
+/// What is reported on a page of one line in the gray `level`, under the content `cover` with
+/// `/GS1` at half opacity and `/GS2` at `opacity`.
+fn under_washes(level: f64, cover: &str, opacity: f64) -> Vec<(FindingKind, [f64; 4])> {
+    let text = format!("{level} g BT /F1 14 Tf 72 700 Td (IBAN IT60X0542811101000000123456) Tj ET\n{cover}\n");
+    let states = ["<< /ca 0.5 /CA 0.5 >>".to_owned(), format!("<< /ca {opacity} /CA {opacity} >>")];
+    let page = page_with_states(text.as_bytes(), [&states[0], &states[1]]);
+    audit_redactions(&open(page)).expect("audit must run").into_iter().map(|f| (f.kind, f.rect)).collect()
+}
+
+/// A cover at half opacity or less hides text that was hard to read to begin with: 40% gray on
+/// white has a contrast of 5.74, and 2.11 once half-opaque white is laid over it. Such covers
+/// were left out unseen. What can still be read under one is not reported, nor is a wash over
+/// text that was too light to read without it.
+#[test]
+fn a_half_opaque_cover_over_gray_text_is_found() {
+    let whole = [70.0, 695.0, 400.0, 715.0];
+    for (level, color, opacity, kind) in [
+        (0.4, "1 g", 0.5, Some(FindingKind::HiddenUnderWhite)),
+        (0.4, "1 g", 0.4, Some(FindingKind::HiddenUnderWhite)),
+        (0.4, "1 g", 0.2, None),
+        (0.0, "1 g", 0.5, None),
+        (0.5, "0 g", 0.5, Some(FindingKind::CoveredText)),
+        (0.0, "0 g", 0.5, None),
+        (0.4, "1 1 0.6 rg", 0.2, None),
+        // Not readable on white before either, and well readable on black after.
+        (0.8, "1 g", 0.1, None),
+        (0.4, "1 g", 0.0, None),
+    ] {
+        let found = under_washes(level, &format!("/GS2 gs {color} 70 695 330 20 re f"), opacity);
+        let expected: Vec<_> = kind.into_iter().map(|kind| (kind, whole)).collect();
+        assert_eq!(found, expected, "gray {level} under {color} at {opacity}");
+    }
+    // The same as a stroke, and turned a little.
+    assert_eq!(under_washes(0.4, "/GS1 gs 1 G 20 w 70 705 m 400 705 l S", 1.0).len(), 1);
+    assert_eq!(under_washes(0.4, "/GS1 gs 1 g 60 690 m 410 691 l 410 720 l 60 719 l h f", 1.0).len(), 1);
+}
+
+/// Covers laid over each other hide together what each leaves to be read, and the one that
+/// tips it is reported, once. Covers beside each other on one line do not add up, nor do those
+/// that leave the text readable between them.
+#[test]
+fn covers_laid_over_each_other_are_judged_together() {
+    use FindingKind::{CoveredText, HiddenUnderWhite};
+    let whole = [70.0, 695.0, 400.0, 715.0];
+    let wash = "70 695 330 20 re f\n";
+    let layers = |n: usize| format!("/GS1 gs 1 g {}", wash.repeat(n));
+    // Black text: 3.95 under one layer of half-opaque white, 1.8 under two.
+    assert_eq!(under_washes(0.0, &layers(1), 1.0), []);
+    assert_eq!(under_washes(0.0, &layers(2), 1.0), [(HiddenUnderWhite, whole)]);
+    assert_eq!(under_washes(0.0, &layers(5), 1.0), [(HiddenUnderWhite, whole)], "once, not for each layer past it");
+    assert_eq!(under_washes(0.0, &format!("/GS2 gs 1 g {}", wash.repeat(3)), 0.15), [], "three faint ones leave it readable");
+    assert_eq!(under_washes(0.0, &format!("/GS2 gs 1 g {}", wash.repeat(8)), 0.15), [(HiddenUnderWhite, whole)]);
+    // Halves over a line of words: each word lies under one layer only.
+    assert_eq!(under_washes(0.0, "/GS1 gs 1 g 70 695 165 20 re f 235 695 165 20 re f", 1.0), []);
+    // The IBAN's own box is cut in two by them, and the word is still read.
+    assert_eq!(under_washes(0.0, "/GS1 gs 1 g 70 695 200 20 re f 270 695 200 20 re f", 1.0), []);
+    // Laid over each other in part: on the second half of the line, which is the word.
+    assert_eq!(under_washes(0.0, "/GS1 gs 1 g 70 695 330 20 re f 110 695 290 20 re f", 1.0), [(HiddenUnderWhite, [110.0, 695.0, 400.0, 715.0])]);
+    // Dark ones, and a paint whose color is not known.
+    assert_eq!(under_washes(0.35, &format!("/GS2 gs 0 g {}", wash), 0.5), []);
+    assert_eq!(under_washes(0.35, &format!("/GS2 gs 0 g {}", wash.repeat(3)), 0.5), [(CoveredText, whole)]);
+    // Text drawn after the first layer lies under the second alone.
+    let twice = "/GS1 gs 1 g 70 595 330 20 re f 0 g BT /F1 14 Tf 72 600 Td (OVER IT) Tj ET 1 g 70 595 330 20 re f";
+    assert_eq!(under_washes(0.0, twice, 1.0), []);
+    // An appearance stream is laid over the page, and a square without one at its `/CA`.
+    let at = "/Type /Annot /Rect [70 695 400 715] /F 4";
+    let found = |annots: &[&str]| audit_redactions(&open(annotated(annots, &[]))).expect("audit must run").len();
+    let square = |extra: &str| format!("<< {at} /Subtype /Square {extra} >>");
+    assert_eq!(found(&[&square("/IC [1 1 1] /CA 0.5")]), 0);
+    assert_eq!(found(&[&square("/IC [1 1 1] /CA 0.5"), &square("/IC [1 1 1] /CA 0.5")]), 1);
+    assert_eq!(found(&[&square("/IC [1 1 1] /CA 0.9")]), 1, "it hides by itself");
+    assert_eq!(found(&[&square("/IC [0 0 0] /CA 0.95")]), 1);
+    assert_eq!(found(&[&square("/IC [0 0 0] /CA 0")]), 0);
+    let highlight = |extra: &str| format!("<< {at} /Subtype /Highlight {extra} >>");
+    assert_eq!(found(&[&highlight("/C [0 0 0] /CA 0.9")]), 1);
+    assert_eq!(found(&[&highlight("/C [1 1 0] /CA 0.9")]), 0);
+}
+
+/// A page can carry tens of thousands of washes (a chart, a map): one that lies on no text
+/// costs a look at each line, not a comparison with every word, and the stack of them is
+/// charged before it is worked out.
+#[test]
+fn washes_beside_the_text_cost_little_and_stacks_are_charged() {
+    let mut content = Vec::new();
+    for i in 0..20 {
+        let words = "word ".repeat(50);
+        content.extend_from_slice(format!("BT /F1 6 Tf 72 {} Td ({words}) Tj ET\n", 700 - 14 * i).as_bytes());
+    }
+    let page = |covers: &str| open(page_with_states(&[&content, covers.as_bytes()].concat(), ["<< /ca 0.2 >>", "<< >>"]));
+    let audit = |doc: &Document, comparisons: usize| crate::audit(doc, crate::Limits { comparisons, covered_text: usize::MAX });
+    let beside = page(&format!("/GS1 gs 1 g {}", "0 0 10 10 re f\n".repeat(1000)));
+    // 1,000 washes: a look at each of 20 lines, and one more from each line for the stack. The
+    // words alone would be 1,000 comparisons for each wash.
+    assert!(audit(&beside, 40_000).expect("within the budget").is_empty());
+    assert!(matches!(audit(&beside, 19_999), Err(crate::AuditError::TooManyComparisons)));
+    // On the text every wash is compared with its words, and the points of them are charged.
+    let over = page(&format!("/GS1 gs 1 g {}", "60 695 400 12 re f\n".repeat(200)));
+    assert!(matches!(audit(&over, 20_000), Err(crate::AuditError::TooManyComparisons)));
+    assert_eq!(audit(&over, 100_000).expect("within the budget").len(), 1);
 }

@@ -3,7 +3,8 @@
 //! A cover is laid on the page with a color, an opacity and a blend mode, and the result under it
 //! is the PDF compositing formula (ISO 32000-2 §11.3.3, with the blend functions of §11.3.5):
 //! `(1 - alpha) * backdrop + alpha * B(backdrop, source)`. The audit applies it to the color of the
-//! text and to the paper around it, and asks whether the two can still be told apart. So an
+//! text and to the paper around it, and asks whether the two can still be told apart. Paints laid
+//! over each other are applied one after another ([`Shown`]). So an
 //! opaque Normal paint hides whatever its color; black laid on with Multiply or Darken, white
 //! with Screen or Lighten, and any color at an opacity close to 1 hide as well; a highlighter
 //! (yellow, Multiply) and a faint wash do not.
@@ -144,10 +145,20 @@ pub struct Paint {
 }
 
 impl Paint {
-    /// Whether this paint can never hide text, which lets the walk leave it out: laid on in
-    /// Normal mode at half opacity or less, it keeps at least half of the difference between
-    /// the text and the paper around it.
-    pub fn is_faint(&self) -> bool {
+    /// Whether this paint leaves everything under it as it was, whatever that is: the one kind
+    /// the walk may leave out. Any other may hide text that was hard to read to begin with, or
+    /// with other paints on top of each other, however faint it is.
+    pub fn paints_nothing(&self) -> bool {
+        self.alpha <= 0.0
+    }
+
+    /// Whether this paint shows its own color alone, with nothing of what is under it.
+    pub fn is_solid(&self) -> bool {
+        self.blend == Blend::Normal && self.alpha >= 1.0
+    }
+
+    /// Whether this paint is a wash, as pages have thousands of (charts, maps, shading).
+    pub fn is_wash(&self) -> bool {
         self.blend == Blend::Normal && self.alpha <= 0.5
     }
 
@@ -178,12 +189,42 @@ impl Paint {
     /// paint either shows white there or is dark enough against the text's own color: a light
     /// cover in between (table shading, a highlight) is not flagged, as for an opaque one.
     pub fn hides(&self, text: [f64; 3]) -> bool {
-        self.sources().any(|source| {
-            [[1.0; 3], [0.0; 3]].into_iter().filter(|paper| crate::contrast(text, *paper) >= crate::COVER_CONTRAST).any(|paper| {
-                let (ink, shown) = (self.laid(source, text), self.laid(source, paper));
-                crate::contrast(ink, shown) < crate::COVER_CONTRAST
-                    && (crate::luminance(shown) >= crate::WHITE_LUMINANCE || crate::contrast(text, shown) < crate::COVER_CONTRAST)
-            })
-        })
+        self.sources()
+            .any(|source| papers(text).any(|paper| Shown { ink: self.laid(source, text), paper: self.laid(source, paper) }.unreadable(text)))
+    }
+}
+
+/// The papers the text of the color `text` can be read on, white and black tried.
+pub fn papers(text: [f64; 3]) -> impl Iterator<Item = [f64; 3]> {
+    [[1.0; 3], [0.0; 3]].into_iter().filter(move |paper| crate::contrast(text, *paper) >= crate::COVER_CONTRAST)
+}
+
+/// What shows of some text and of the paper around it, under the paints laid over both so far.
+#[derive(Clone, Copy, Debug)]
+pub struct Shown {
+    pub ink: [f64; 3],
+    pub paper: [f64; 3],
+}
+
+impl Shown {
+    /// Whether text of the color `text` is hidden where this shows ([`Paint::hides`]).
+    pub fn unreadable(&self, text: [f64; 3]) -> bool {
+        crate::contrast(self.ink, self.paper) < crate::COVER_CONTRAST
+            && (crate::luminance(self.paper) >= crate::WHITE_LUMINANCE || crate::contrast(text, self.paper) < crate::COVER_CONTRAST)
+    }
+
+    /// What shows once `paint` is laid over this too. A paint whose color is not known is taken
+    /// for the one of black and white that hides the text of the color `text`, or else leaves
+    /// less of it.
+    pub fn under(&self, paint: &Paint, text: [f64; 3]) -> Shown {
+        let mut kept: Option<(Shown, (bool, f64))> = None;
+        for source in paint.sources() {
+            let shown = Shown { ink: paint.laid(source, self.ink), paper: paint.laid(source, self.paper) };
+            let left = (!shown.unreadable(text), crate::contrast(shown.ink, shown.paper));
+            if kept.is_none_or(|(_, least)| left < least) {
+                kept = Some((shown, left));
+            }
+        }
+        kept.map_or(*self, |(shown, _)| shown)
     }
 }

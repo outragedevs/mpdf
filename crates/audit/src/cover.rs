@@ -112,6 +112,19 @@ impl FilledRect {
             Some(quad) => quad_area_in(quad, &part),
         }
     }
+
+    /// Whether this cover paints over the point `p`.
+    pub fn contains(&self, p: [f64; 2]) -> bool {
+        let [x0, y0, x1, y1] = self.rect;
+        x0 <= p[0] && p[0] <= x1 && y0 <= p[1] && p[1] <= y1 && self.quad.as_ref().is_none_or(|quad| in_quad(quad, p))
+    }
+}
+
+/// Whether the point `p` is inside the convex `quad`, whichever way round its corners go.
+fn in_quad(quad: &[[f64; 2]; 4], p: [f64; 2]) -> bool {
+    let [a, b, c, d] = *quad;
+    let sides = [(a, b), (b, c), (c, d), (d, a)].map(|(a, b)| (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0]));
+    sides.iter().all(|s| *s >= 0.0) || sides.iter().all(|s| *s <= 0.0)
 }
 
 /// The area of the convex `quad` inside the rectangle `b`: the quad is cut along each side of
@@ -1112,10 +1125,10 @@ impl Gs {
 
     /// The part of `shape` that `paint` is laid on, if it can hide anything there: what the
     /// clip's box leaves of it. Whether it does hide the text under it is for
-    /// [`Paint::hides`]; only a paint too faint to ever do so is left out here, so that a page
-    /// of washes is not compared with every line of its text.
+    /// [`Paint::hides`]; only a paint that paints nothing is left out here. (One at half opacity
+    /// or less was left out too, and a wash over text that was hard to read went unseen.)
     fn painted(&self, shape: Shape, paint: &Paint) -> Option<Shape> {
-        if paint.is_faint() {
+        if paint.paints_nothing() {
             return None;
         }
         Some(Shape { rect: self.clip.painted(shape.rect)?, ..shape })
@@ -1225,24 +1238,35 @@ pub(crate) fn filled_rects_within(doc: &Document, page: &Dict, work: &mut Work) 
     Ok(w.out)
 }
 
+/// The paint position of the page's annotation number `i`: after all of the page's content,
+/// in the order of the annotations.
+pub(crate) fn annotation_pos(i: usize) -> (usize, usize) {
+    (usize::MAX, i)
+}
+
 /// What the appearance streams of a page's annotations paint that can hide text, each given
-/// as its normal appearance and the annotation's rectangle (ISO 32000-2 §12.5.5): when an
+/// as its normal appearance, the annotation's rectangle and its place among the page's
+/// annotations (ISO 32000-2 §12.5.5): when an
 /// annotation has an appearance stream, that is what is shown, whatever its other entries say.
 /// Annotations are drawn over the page's content, so every cover here is painted after all of
 /// the page's text. The streams share one [`DecodeBudget`] and operator bound, and one that
 /// cannot be decoded fails the audit.
-pub fn appearance_rects(doc: &Document, appearances: &[(Object, [f64; 4])]) -> Result<Vec<FilledRect>, AuditError> {
+pub fn appearance_rects(doc: &Document, appearances: &[(Object, [f64; 4], usize)]) -> Result<Vec<FilledRect>, AuditError> {
     appearance_rects_within(doc, appearances, &mut Work::page())
 }
 
 /// [`appearance_rects`], with the work counted in `work`.
-pub(crate) fn appearance_rects_within(doc: &Document, appearances: &[(Object, [f64; 4])], work: &mut Work) -> Result<Vec<FilledRect>, AuditError> {
+pub(crate) fn appearance_rects_within(
+    doc: &Document,
+    appearances: &[(Object, [f64; 4], usize)],
+    work: &mut Work,
+) -> Result<Vec<FilledRect>, AuditError> {
     let pieces = Pieces::join::<&[u8]>(&[]);
     let mut w = Walker { doc, pieces: &pieces, out: Vec::new(), work, budget: DecodeBudget::page() };
-    for (i, (appearance, rect)) in appearances.iter().enumerate() {
+    for (appearance, rect, i) in appearances {
         w.bump()?;
         if let Object::Stream(stream) = &*doc.resolve(appearance) {
-            w.walk_form(stream, &Gs::default(), Some(*rect), 0, (usize::MAX, i))?;
+            w.walk_form(stream, &Gs::default(), Some(*rect), 0, annotation_pos(*i))?;
         }
     }
     Ok(w.out)

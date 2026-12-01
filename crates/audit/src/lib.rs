@@ -12,15 +12,18 @@
 //! as well, the way forms are "whited out"; that is reported as its own kind,
 //! [`FindingKind::HiddenUnderWhite`], so callers can decide (#2385). Opacity and blend mode
 //! are part of the paint: black laid on with Multiply, or at an opacity of 0.9, hides; a
-//! Multiply highlighter and a wash do not.
+//! Multiply highlighter and a wash over black text do not. Paints at any opacity are judged by
+//! what they leave: half-opaque white hides grey text it would leave black text readable under,
+//! and a second layer of it hides the black text too ([`stacked`]).
 //!
 //! Covers come from the page content — filled rectangles and parallelograms (`re`, or a single
 //! closed `m`/`l` subpath with those four corners, #1510), and a thick stroke along one segment
 //! (a "marker" line, its projecting square caps included, its dashes followed) — and from the
 //! annotations. An annotation that has an appearance stream is judged by what that stream
 //! paints, whatever its type, since that is what a viewer shows (ISO 32000-2 §12.5.5). Without
-//! one, an opaque `/Highlight` dark enough to hide the text under it (#2385) and an opaque
-//! filled `/Square` likewise, or white (#2854), are covers. A `/Redact` mark is reported
+//! one, a `/Highlight` dark enough to hide the text under it (#2385) and a
+//! filled `/Square` likewise, or white (#2854), are covers; at a `/CA` below 1 a square is
+//! judged as the translucent paint it is, and a highlight as one laid on with Multiply. A `/Redact` mark is reported
 //! whatever its flags: Hidden or NoView hides the mark, not the text.
 //!
 //! Where the imaging model is not followed exactly the audit reports rather than stays silent,
@@ -32,10 +35,12 @@
 //!
 //! Detection limits (documented, not hidden): other filled paths, bent strokes, shadings and
 //! images are not considered as covers; the round caps of a stroke are not counted, only its
-//! body; a paint at half opacity or less in Normal mode is never a cover; text that was not
-//! readable against white or black paper to begin with is not judged; the opacity and blend
-//! mode an annotation itself carries (`/CA`, `/BM`) are not applied to its appearance stream,
-//! and a highlight or square without one is not flagged when its `/CA` is below 1; annotation
+//! body; text that was not
+//! readable against white or black paper to begin with is not judged; what paints laid over
+//! each other leave is judged for each word at points of it, and highlights without an appearance
+//! stream are not among those paints; the opacity and blend
+//! mode an annotation itself carries (`/CA`, `/BM`) are not applied to its appearance stream;
+//! annotation
 //! rectangles are compared in unrotated user space, so pages with `/Rotate` may misalign;
 //! covers inside form XObjects and appearance streams are found, but only text drawn directly
 //! in the page content is checked under them, so text inside a form XObject is not audited.
@@ -51,6 +56,8 @@ use pdfcraft_edit::TextLine;
 
 mod cover;
 mod paint;
+
+use paint::{Blend, Paint};
 
 #[cfg(test)]
 mod tests;
@@ -173,32 +180,38 @@ struct Budget {
     covered_text: usize,
 }
 
+/// What comparing one area of a cover with `line` costs.
+fn line_cost(line: &TextLine) -> usize {
+    line.ink.len().max(line.runs().count()).max(1)
+}
+
 impl Budget {
     /// Resets the comparison count for a page with these `lines`. A line costs its word boxes
     /// or its runs, whichever are more (at least one): a cover check walks the boxes, and the
     /// covered text walks the runs, which can draw no words at all (`( ) Tj`).
     fn start_page(&mut self, lines: &[TextLine]) {
         self.comparisons = 0;
-        self.page_cost = lines.iter().fold(0, |n, line| n.saturating_add(line.ink.len().max(line.runs().count()).max(1)));
+        self.page_cost = lines.iter().fold(0, |n, line| n.saturating_add(line_cost(line)));
     }
 
     /// The text a cover of so many `areas` hides in the `lines` that `hides` ([`covered_words`],
     /// with `over` giving the area of a box under the cover), joined with single spaces, or
     /// `None` when they show no text. Without `copying` the text is empty and never
     /// assembled: one long line under many covers would otherwise be copied once per cover,
-    /// outside both bounds. Every area is compared with every line, so each one costs the page.
-    fn hidden_text(
+    /// outside both bounds. Comparing the cover with the lines costs `cost`, which is the page
+    /// for each area that is compared with every line.
+    fn hidden_text<'a>(
         &mut self,
-        lines: &[TextLine],
+        lines: impl Iterator<Item = (usize, &'a TextLine)>,
         copying: bool,
-        areas: usize,
+        cost: usize,
         over: impl Fn(&[f64; 4]) -> f64,
-        hides: impl Fn(&TextLine) -> bool,
+        hides: impl Fn(usize, &TextLine) -> bool,
     ) -> Result<Option<String>, AuditError> {
-        self.spend(self.page_cost.saturating_mul(areas))?;
+        self.spend(cost)?;
         if !copying {
             let mut hidden = false;
-            for line in lines.iter().filter(|l| hides(l)) {
+            for (_, line) in lines.filter(|(l, line)| hides(*l, line)) {
                 // Trimming walks the line's text (padding and all): it costs its bytes.
                 self.spend(line.text.len() / TEXT_BYTES_PER_COMPARISON)?;
                 if !line.text.trim().is_empty() {
@@ -209,7 +222,7 @@ impl Budget {
             return Ok(hidden.then(String::new));
         }
         let mut covered = String::new();
-        for line in lines.iter().filter(|l| hides(l)) {
+        for (_, line) in lines.filter(|(l, line)| hides(*l, line)) {
             // Copying and trimming the line walks its text once per cover: a long padded
             // line under many covers would otherwise be read far more than its runs suggest.
             self.spend(line.text.len() / TEXT_BYTES_PER_COMPARISON)?;
@@ -263,24 +276,50 @@ fn audit(doc: &Document, limits: Limits) -> Result<Vec<AuditFinding>, AuditError
         let (marks, appearances) = annots(doc, &page.dict, &mut cover::Work::page())?;
         let mut rects = cover::filled_rects(doc, &page.dict)?;
         rects.extend(cover::appearance_rects(doc, &appearances)?);
-        for r in rects {
-            if let Some(covered) = budget.hidden_text(&lines, copying, 1, |b| r.over(b), |line| hides(&r, line))? {
+        let extents: Vec<[f64; 4]> = lines.iter().map(extent).collect();
+        let tipped = stacked(&mut budget, &rects, &marks, &lines, &extents)?;
+        let numbered = || lines.iter().enumerate();
+        for (i, r) in rects.iter().enumerate() {
+            let found = |budget: &mut Budget, near: &mut dyn Iterator<Item = (usize, &TextLine)>, cost| {
+                let hides = |l: usize, line: &TextLine| hides(r, line) || tipped.binary_search(&(i, l)).is_ok();
+                budget.hidden_text(near, copying, cost, |b| r.over(b), hides)
+            };
+            let covered = if r.paint.is_wash() {
+                // A page can have tens of thousands of washes: each is looked at against the
+                // lines, and compared with the words of those it lies on alone.
+                budget.spend(lines.len())?;
+                let near: Vec<(usize, &TextLine)> = numbered().zip(&extents).filter(|(_, e)| meets(&r.rect, e)).map(|(line, _)| line).collect();
+                let cost = near.iter().fold(0usize, |n, (_, line)| n.saturating_add(line_cost(line)));
+                found(&mut budget, &mut near.into_iter(), cost)?
+            } else {
+                let cost = budget.page_cost;
+                found(&mut budget, &mut numbered(), cost)?
+            };
+            if let Some(covered) = covered {
                 let covered_text = budget.report_text(covered, copying)?;
-                out.push(AuditFinding { page: n, kind: rect_kind(&r), rect: r.rect, covered_text });
+                out.push(AuditFinding { page: n, kind: rect_kind(&r.paint), rect: r.rect, covered_text });
             }
         }
         // 2. Redact annotations that were never applied, and highlights and filled squares
         // without an appearance stream that hide the text under them: dark enough against it,
         // or, for a square, white, like a white rectangle in the content.
-        for mark in marks {
-            let (kind, hides) = match mark.kind {
-                Mark::Redact => (FindingKind::UnappliedMark, None),
-                Mark::Square(rgb) if luminance(rgb) >= WHITE_LUMINANCE => (FindingKind::HiddenUnderWhite, None),
-                Mark::Highlight(rgb) | Mark::Square(rgb) => (FindingKind::CoveredText, Some(rgb)),
+        for (m, mark) in marks.iter().enumerate() {
+            let kind = match &mark.kind {
+                Mark::Redact => FindingKind::UnappliedMark,
+                Mark::Square(paint) => rect_kind(paint),
+                Mark::Highlight(_) => FindingKind::CoveredText,
+            };
+            let hides = |text: [f64; 3]| match &mark.kind {
+                Mark::Redact => true,
+                Mark::Highlight(paint) if paint.alpha >= 1.0 => paint.rgb.is_some_and(|rgb| contrast(text, rgb) < COVER_CONTRAST),
+                Mark::Square(paint) if paint.alpha >= 1.0 => paint.is_white() || paint.rgb.is_some_and(|rgb| contrast(text, rgb) < COVER_CONTRAST),
+                Mark::Highlight(paint) | Mark::Square(paint) => paint.hides(text),
             };
             let over = |b: &[f64; 4]| mark.areas.iter().map(|a| under(a, b)).fold(0.0, f64::max);
-            if let Some(covered) = budget.hidden_text(&lines, copying, mark.areas.len(), over, |line| {
-                mark.areas.iter().any(|a| covers(|b| under(a, b), line)) && hides.is_none_or(|rgb| contrast(line.color, rgb) < COVER_CONTRAST)
+            let cost = budget.page_cost.saturating_mul(mark.areas.len());
+            if let Some(covered) = budget.hidden_text(numbered(), copying, cost, over, |l, line| {
+                tipped.binary_search(&(rects.len().saturating_add(m), l)).is_ok()
+                    || (mark.areas.iter().any(|a| covers(|b| under(a, b), line)) && hides(line.color))
             })? {
                 let covered_text = budget.report_text(covered, copying)?;
                 out.push(AuditFinding { page: n, kind, rect: mark.rect, covered_text });
@@ -292,8 +331,96 @@ fn audit(doc: &Document, limits: Limits) -> Result<Vec<AuditFinding>, AuditError
 
 /// What a painted rectangle does to the text under it: showing white or nearly so, it whites the
 /// text out; otherwise it is a cover.
-fn rect_kind(rect: &cover::FilledRect) -> FindingKind {
-    if rect.paint.is_white() { FindingKind::HiddenUnderWhite } else { FindingKind::CoveredText }
+fn rect_kind(paint: &Paint) -> FindingKind {
+    if paint.is_white() { FindingKind::HiddenUnderWhite } else { FindingKind::CoveredText }
+}
+
+/// The box around everything `line` draws: a cover that does not meet it hides nothing of it.
+fn extent(line: &TextLine) -> [f64; 4] {
+    line.ink.iter().fold(line.rect, |e, w| [e[0].min(w[0]), e[1].min(w[1]), e[2].max(w[2]), e[3].max(w[3])])
+}
+
+/// Whether two boxes have a point in common.
+fn meets(a: &[f64; 4], b: &[f64; 4]) -> bool {
+    a[0] <= b[2] && b[0] <= a[2] && a[1] <= b[3] && b[1] <= a[3]
+}
+
+/// Points a word is looked at, across and up, where paints cover parts of it.
+const POINTS: [usize; 2] = [8, 4];
+
+/// The covers that hide text together with those under them, as `(cover, line)`, sorted: two
+/// layers of half-opaque white leave nothing of black text that either alone leaves readable.
+/// The cover that tips it is the one named: an index into `rects`, or past them into `marks`.
+///
+/// Each word is looked at by itself, at points of it, so that covers lying beside each other
+/// on one line do not count as lying over each other. A word is hidden when half of its points
+/// are (40% for a line that is one box, as in [`covers`]): the paints that lie on a point are
+/// laid over the text and its paper in their order ([`paint::Shown`]), and the point is hidden
+/// when the two can no longer be told apart, as for one paint.
+///
+/// Nothing is worked out for a page whose covers are all solid: one of those hides by itself
+/// or not at all. Every cover looked at against a line, against a word and against a point is
+/// charged.
+fn stacked(
+    budget: &mut Budget,
+    rects: &[cover::FilledRect],
+    marks: &[Annot],
+    lines: &[TextLine],
+    extents: &[[f64; 4]],
+) -> Result<Vec<(usize, usize)>, AuditError> {
+    // The squares without an appearance stream are painted among the other annotations.
+    let squares = marks.iter().enumerate().filter_map(|(m, mark)| {
+        let Mark::Square(paint) = mark.kind else { return None };
+        Some((rects.len().saturating_add(m), cover::FilledRect { rect: mark.rect, quad: None, paint, pos: mark.pos }))
+    });
+    let squares: Vec<(usize, cover::FilledRect)> = squares.collect();
+    let mut layers: Vec<(usize, &cover::FilledRect)> = rects.iter().enumerate().chain(squares.iter().map(|(i, r)| (*i, r))).collect();
+    if layers.len() < 2 || layers.iter().all(|(_, r)| r.paint.is_solid()) {
+        return Ok(Vec::new());
+    }
+    // In paint order; those of one operator as they were painted.
+    layers.sort_by_key(|(_, r)| r.pos);
+    let more_than_one = |on: &[(usize, &cover::FilledRect)]| on.len() > 1 && on.iter().any(|(_, r)| !r.paint.is_solid());
+    let mut out = Vec::new();
+    for (l, (line, extent)) in lines.iter().zip(extents).enumerate() {
+        budget.spend(layers.len())?;
+        let first = line.first_paint_pos();
+        let near: Vec<(usize, &cover::FilledRect)> = layers.iter().copied().filter(|(_, r)| meets(&r.rect, extent) && r.pos > first).collect();
+        if !more_than_one(&near) {
+            continue;
+        }
+        let words = if line.ink.is_empty() { std::slice::from_ref(&line.rect) } else { &line.ink };
+        let fraction = if words.len() == 1 { COVER_FRACTION } else { WORD_FRACTION };
+        for word in words.iter().filter(|w| area(w) > 0.0) {
+            budget.spend(near.len())?;
+            let on: Vec<(usize, &cover::FilledRect)> = near.iter().copied().filter(|(_, r)| r.over(word) > 0.0).collect();
+            if !more_than_one(&on) {
+                continue;
+            }
+            let [x0, y0, x1, y1] = *word;
+            let corners = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
+            // Covers over all of the word leave the same at every point of it.
+            let [across, up] = if on.iter().all(|(_, r)| corners.iter().all(|c| r.contains(*c))) { [1, 1] } else { POINTS };
+            let at = |i: usize, n: usize, from: f64, to: f64| from + (to - from) * (i as f64 + 0.5) / n as f64;
+            let points = (0..across).flat_map(|i| (0..up).map(move |j| [at(i, across, x0, x1), at(j, up, y0, y1)]));
+            let points: Vec<[f64; 2]> = points.collect();
+            budget.spend(on.len().saturating_mul(points.len()))?;
+            for paper in paint::papers(line.color) {
+                let mut shown = vec![paint::Shown { ink: line.color, paper }; points.len()];
+                let tips = on.iter().find(|(_, r)| {
+                    for (_, shown) in points.iter().zip(&mut shown).filter(|(point, _)| r.contains(**point)) {
+                        *shown = shown.under(&r.paint, line.color);
+                    }
+                    let hidden = shown.iter().filter(|s| s.unreadable(line.color)).count();
+                    hidden as f64 >= fraction * points.len() as f64
+                });
+                out.extend(tips.map(|(i, _)| (*i, l)));
+            }
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    Ok(out)
 }
 
 /// Does `rect` hide `line`: painted strictly after the start of the line, substantially over it,
@@ -392,10 +519,10 @@ fn contrast(a: [f64; 3], b: [f64; 3]) -> f64 {
 /// An annotation the audit looks at.
 enum Mark {
     Redact,
-    /// An opaque highlight, with its color.
-    Highlight([f64; 3]),
-    /// An opaque filled square, with its interior color (`/IC`).
-    Square([f64; 3]),
+    /// A highlight, with its color and opacity.
+    Highlight(Paint),
+    /// A filled square, with its interior color (`/IC`) and opacity.
+    Square(Paint),
 }
 
 struct Annot {
@@ -405,6 +532,8 @@ struct Annot {
     /// the `/Rect`.
     areas: Vec<[f64; 4]>,
     kind: Mark,
+    /// When it is painted.
+    pos: (usize, usize),
 }
 
 /// The normal appearance stream of an annotation, if it has one: `/AP /N`, or the entry of it
@@ -422,13 +551,14 @@ fn normal_appearance(doc: &Document, annot: &Dict) -> Option<pdfcraft_cos::Objec
     states.as_dict()?.get(state.as_name()?).filter(|o| is_stream(o)).cloned()
 }
 
-/// An annotation's normal appearance stream, with the annotation's rectangle.
-type Appearance = (pdfcraft_cos::Object, [f64; 4]);
+/// An annotation's normal appearance stream, with the annotation's rectangle and its place
+/// among the page's annotations.
+type Appearance = (pdfcraft_cos::Object, [f64; 4], usize);
 
 /// What a page's annotations (unrotated user space) put over its text, in two lists.
 ///
 /// The marks: the `/Redact` annotations, and the `/Highlight` and filled `/Square` ones that
-/// have no appearance stream and are shown opaque with a color (a viewer draws those from
+/// have no appearance stream and are shown with a color (a viewer draws those from
 /// `/C`, `/IC` and `/QuadPoints`).
 ///
 /// The appearances: the normal appearance stream of every other annotation that is shown and
@@ -450,7 +580,7 @@ fn annots(doc: &Document, page: &Dict, work: &mut cover::Work) -> Result<(Vec<An
     // A missing /Annots means no marks; a malformed one fails the audit.
     let Some(items) = resolved.as_array() else { return Err(AuditError::BadAnnots) };
     let (mut out, mut appearances) = (Vec::new(), Vec::new());
-    for a in items {
+    for (i, a) in items.iter().enumerate() {
         work.spend(1)?;
         // Borrowed from the resolved object: one large dictionary listed many times is not
         // copied once per listing.
@@ -461,9 +591,9 @@ fn annots(doc: &Document, page: &Dict, work: &mut cover::Work) -> Result<(Vec<An
         // whatever its flags: hiding the mark does not apply the redaction.
         let flags = dict.get(b"F").and_then(|f| doc.resolve(f).as_int()).unwrap_or(0);
         let drawn = flags & (2 | 32) == 0;
-        // The color the annotation paints opaquely: a highlight's `/C`, a square's interior `/IC`.
-        // `None`: no color (drawn transparent), or `/CA` below 1.
-        let opaque = |components: Vec<f64>| -> Option<[f64; 3]> {
+        // What the annotation paints with: a highlight's `/C`, a square's interior `/IC`, at
+        // its opacity (`/CA`). `None`: no color, or nothing at all (drawn transparent).
+        let painted = |components: Vec<f64>, blend: Blend| -> Option<Paint> {
             let alpha = dict.get(b"CA").and_then(|a| doc.resolve(a).as_f64()).unwrap_or(1.0);
             let rgb = match components.as_slice() {
                 [g] => [*g, *g, *g],
@@ -471,10 +601,11 @@ fn annots(doc: &Document, page: &Dict, work: &mut cover::Work) -> Result<(Vec<An
                 [c, m, y, k] => [(1.0 - c) * (1.0 - k), (1.0 - m) * (1.0 - k), (1.0 - y) * (1.0 - k)],
                 _ => return None,
             };
-            if alpha.is_nan() || alpha < 1.0 || rgb.iter().any(|v| !v.is_finite()) {
+            if !alpha.is_finite() || rgb.iter().any(|v| !v.is_finite()) {
                 return None;
             }
-            Some(rgb.map(|v| v.clamp(0.0, 1.0)))
+            let paint = Paint { rgb: Some(rgb.map(|v| v.clamp(0.0, 1.0))), alpha: alpha.clamp(0.0, 1.0), blend };
+            (!paint.paints_nothing()).then_some(paint)
         };
         let subtype = subtype(doc, dict)?;
         let v = nums(b"Rect")?;
@@ -484,18 +615,18 @@ fn annots(doc: &Document, page: &Dict, work: &mut cover::Work) -> Result<(Vec<An
             && let Some(appearance) = normal_appearance(doc, dict)
         {
             if let (true, Some(rect)) = (drawn, rect) {
-                appearances.push((appearance, rect));
+                appearances.push((appearance, rect, i));
             }
             continue;
         }
         let kind = match subtype.as_deref() {
             Some(b"Redact") => Mark::Redact,
-            Some(b"Highlight") => match opaque(nums(b"C")?) {
-                Some(rgb) if drawn => Mark::Highlight(rgb),
+            Some(b"Highlight") => match painted(nums(b"C")?, Blend::Multiply) {
+                Some(paint) if drawn => Mark::Highlight(paint),
                 _ => continue,
             },
-            Some(b"Square") => match opaque(nums(b"IC")?) {
-                Some(rgb) if drawn => Mark::Square(rgb),
+            Some(b"Square") => match painted(nums(b"IC")?, Blend::Normal) {
+                Some(paint) if drawn => Mark::Square(paint),
                 _ => continue,
             },
             _ => continue,
@@ -508,7 +639,7 @@ fn annots(doc: &Document, page: &Dict, work: &mut cover::Work) -> Result<(Vec<An
                 None => None,
             };
             let areas = areas.unwrap_or_else(|| vec![rect]);
-            out.push(Annot { rect, areas, kind });
+            out.push(Annot { rect, areas, kind, pos: cover::annotation_pos(i) });
         }
     }
     Ok((out, appearances))
