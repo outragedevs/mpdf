@@ -891,6 +891,10 @@ impl Session {
         if !on {
             for doc in &mut self.docs {
                 replace_runtime(&mut doc.js_runtime);
+                // The timers and variables the page's open actions set went with the realm:
+                // the page counts as not read, so they run again once JavaScript is back on
+                // (if the document's own scripts run at all), without leaving the page first.
+                crate::live_scripts::realm_restarted(doc);
             }
         }
     }

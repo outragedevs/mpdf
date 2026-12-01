@@ -798,6 +798,35 @@ fn the_pages_open_actions_run_again_after_the_realm_starts_afresh() {
     assert_eq!(shown(&s, id, 0, 100, 150), GREEN);
 }
 
+/// Turning JavaScript off discards each document's realm, and the timers and variables its
+/// page's open actions set with it. Turned on again, the page the reader never left is read
+/// again, so the animation goes on; with the document's own scripts off it stays unread.
+#[test]
+fn the_pages_open_actions_run_again_after_javascript_is_turned_off_and_on() {
+    let mut s = Session::new().with_automatic_scripts(true);
+    let id = s.open("animation.pdf", None, Arc::new(animation_pdf()), None).unwrap();
+    assert_eq!(s.show_page_frame(id, 0, 0.0).actions, 1);
+    assert_eq!(s.next_timer(id), Some(100.0));
+
+    s.set_javascript(false);
+    let off = s.show_page_frame(id, 0, 50.0);
+    assert_eq!((off.actions, off.waiting, s.next_timer(id)), (0, 0, None), "nothing runs while it is off");
+    s.set_javascript(true);
+    assert_eq!(s.next_timer(id), None, "the timers went with the realm");
+    assert_eq!(s.show_page_frame(id, 0, 200.0).actions, 1, "the page is read again without leaving it");
+    assert_eq!(s.next_timer(id), Some(300.0));
+    assert_eq!(s.run_timers(id, 300.0).ran, 1);
+    assert_eq!(shown(&s, id, 0, 100, 150), GREEN, "and the animation goes on");
+
+    // The same with the document's own scripts off: nothing runs, and the document says so.
+    s.set_automatic_scripts(false);
+    s.set_javascript(false);
+    s.set_javascript(true);
+    let kept = s.show_page_frame(id, 0, 400.0);
+    assert_eq!((kept.actions, kept.waiting, s.next_timer(id)), (0, 0, None));
+    assert!(s.get(id).unwrap().automatic_scripts_kept_off());
+}
+
 /// One page; the document has an open action, a will-save action and a document-level script,
 /// and the page an open action that sets a time-out.
 fn automatic_pdf() -> Vec<u8> {
