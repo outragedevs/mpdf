@@ -1778,6 +1778,47 @@ fn gray_tiff_ifd() -> craft_tiff::IfdBuilder {
     ifd
 }
 
+/// A PNG's `pHYs` chunk and a JPEG's JFIF density size the page as they did before the codecs
+/// were changed: both axes or none. Pixels per metre and per centimetre are converted, a unit
+/// that gives only the aspect ratio is no resolution, and a zero on either axis leaves both at
+/// 72 dpi.
+#[test]
+fn png_and_jpeg_resolutions_count_for_both_axes_or_none() {
+    let near = |got: (f64, f64), want: (f64, f64), what: &str| {
+        // A whole number of dpi stored as pixels per metre is read as that whole number.
+        assert!((got.0 - want.0).abs() < 0.02 && (got.1 - want.1).abs() < 0.02, "{what}: {got:?}, expected {want:?}");
+    };
+    let png = |phys: Option<(u32, u32, u8)>| {
+        let mut bytes = png_of(2, 1, TestPngColor::Grayscale, TestPngDepth::Eight, &[0, 255], None, None);
+        if let Some((x, y, unit)) = phys {
+            let mut chunk = Vec::new();
+            push_png_chunk(&mut chunk, *b"pHYs", &[&x.to_be_bytes()[..], &y.to_be_bytes()[..], &[unit]].concat());
+            // After the signature (8 bytes) and the header chunk (25).
+            bytes.splice(33..33, chunk);
+        }
+        png_image("scan.png", &bytes).unwrap().dpi
+    };
+    near(png(None), (72.0, 72.0), "PNG without pHYs");
+    near(png(Some((11811, 5906, 1))), (11811.0 * 0.0254, 5906.0 * 0.0254), "PNG, per metre");
+    near(png(Some((11811, 5906, 0))), (72.0, 72.0), "PNG, aspect ratio only");
+    near(png(Some((11811, 0, 1))), (72.0, 72.0), "PNG, no vertical value");
+    near(png(Some((0, 11811, 1))), (72.0, 72.0), "PNG, no horizontal value");
+
+    let jpg = |unit: u8, x: u16, y: u16| {
+        let mut bytes = jpeg_bytes();
+        // SOI, the APP0 marker and length, "JFIF\0", the version: the unit is at 13.
+        bytes[13] = unit;
+        bytes[14..16].copy_from_slice(&x.to_be_bytes());
+        bytes[16..18].copy_from_slice(&y.to_be_bytes());
+        jpeg("scan.jpg", &bytes, Default::default()).unwrap().dpi
+    };
+    near(jpg(1, 300, 150), (300.0, 150.0), "JPEG, per inch");
+    near(jpg(2, 118, 59), (118.0 * 2.54, 59.0 * 2.54), "JPEG, per centimetre");
+    near(jpg(0, 300, 150), (72.0, 72.0), "JPEG, aspect ratio only");
+    near(jpg(1, 300, 0), (72.0, 72.0), "JPEG, no vertical value");
+    near(jpg(1, 0, 300), (72.0, 72.0), "JPEG, no horizontal value");
+}
+
 /// A TIFF page is sized by each axis's own resolution tag. A scan tagged on one axis only keeps
 /// that side's physical size and takes 72 dpi for the other; when the codec's resolution pair,
 /// which needs both tags, sized the page, the tagged side fell back to 72 dpi too, and a 300 px
