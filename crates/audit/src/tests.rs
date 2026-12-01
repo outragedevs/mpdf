@@ -1178,27 +1178,59 @@ fn covers_found(cover: &str, states: [&str; 2]) -> Vec<[f64; 4]> {
     audit_redactions(&open(page_with_states(&content, states))).expect("audit must run").into_iter().map(|f| f.rect).collect()
 }
 
-/// A dashed stroke paints its dashes and leaves the gaps: the text in them is read, so the
-/// stroke is no cover. It used to count as the solid rectangle of its whole length, and text
-/// anyone could read was reported as hidden. The pattern is not followed: a stroke with any
-/// dash pattern is not a cover; only the solid line (`[] 0 d`, the default) is.
+/// A dashed stroke paints its dashes and leaves the gaps (ISO 32000-2 §8.4.3.6), so the cover
+/// is what the dashes paint, each dash by itself. It first counted as the solid rectangle of
+/// its whole length (text in the gaps reported as hidden), and then, to stop that, never (any
+/// `d` switched the audit off, the solid `[5 0]` and a hair's gap included). Now:
+///
+/// - a pattern without a gap, or one the standard does not allow, is the solid line;
+/// - gaps that the caps close (square caps over gaps up to the line width, round ones over
+///   shorter gaps, as a narrower band) are closed;
+/// - a pattern no longer than the line is wide is a screen over the text: a cover when it
+///   paints half of it or more;
+/// - otherwise each dash is a cover of what lies under it.
 #[test]
-fn a_dashed_stroke_is_not_a_cover() {
+fn a_dashed_stroke_covers_what_its_dashes_paint() {
     let none = ["<< >>", "<< >>"];
     let whole = [[70.0, 695.0, 400.0, 715.0]];
     assert_eq!(covers_found(MARKER, none), whole);
-    for dashed in ["[3 30] 0 d", "[1] 0 d", "[40 2] 7 d", "[0 0] 0 d"] {
+    // Solid, whatever `d` says.
+    for solid in ["[] 0 d", "[] 3 d", "[5 0] 0 d", "[5 0 5 0] 2 d", "[0] 0 d", "[0 0] 0 d", "[-3 3] 0 d", "[(a) 3] 0 d", "3 0 d", "d"] {
+        assert_eq!(covers_found(&format!("{solid} {MARKER}"), none), whole, "{solid}");
+    }
+    // A screen of dashes finer than the line is wide: a cover from half of it painted.
+    for screen in ["[2 0.2] 0 d", "[1] 0 d", "[0.001 0.001] 0 d", "[10 9] 4 d"] {
+        assert_eq!(covers_found(&format!("{screen} {MARKER}"), none), whole, "{screen}");
+    }
+    // Dashes with real gaps between them: none of them hides a word.
+    for dashed in ["[3 30] 0 d", "[0.2 2] 0 d", "[9 10] 0 d", "[0 5] 0 d", "1 J [3 30] 0 d", "2 J [3 30] 0 d", "[0.0001 0.001] 0 d"] {
         assert!(covers_found(&format!("{dashed} {MARKER}"), none).is_empty(), "{dashed}");
         assert!(covers_found(&format!("{dashed} 0 G 20 w 70 705 m 400 705 l B\n"), none).is_empty(), "{dashed}, filled and stroked");
         // Solid again, by `d` or by leaving the state the dashes were set in.
-        assert_eq!(covers_found(&format!("{dashed} [] 0 d {MARKER}"), none), whole, "{dashed}");
+        assert_eq!(covers_found(&format!("{dashed} [] 0 d 0 J {MARKER}"), none), whole, "{dashed}");
         assert_eq!(covers_found(&format!("q {dashed} Q {MARKER}"), none), whole, "{dashed}");
         // A fill has no dashes.
         assert_eq!(covers_found(&format!("{dashed} {BOX}"), none), whole, "{dashed}");
     }
+    // Each dash is a cover of its own: the first one here lies on IBAN (72 to 105), the ones
+    // after it on a fifth of the number each.
+    assert_eq!(covers_found(&format!("[40 2] 7 d {MARKER}"), none), [[70.0, 695.0, 103.0, 715.0]]);
+    assert_eq!(covers_found(&format!("[100 0.01] 0 d {MARKER}"), none).first(), Some(&[70.0, 695.0, 170.0, 715.0]));
+    // Square caps lengthen every dash by half the width, which closes gaps up to the width;
+    // round ones close shorter gaps, in a band `sqrt(1 - (5/20)^2)` of the width.
+    assert_eq!(covers_found(&format!("2 J [10 15] 0 d {MARKER}"), none), [[60.0, 695.0, 410.0, 715.0]]);
+    assert_eq!(covers_found(&format!("2 J [1 1] 0 d {MARKER}"), none), [[61.0, 695.0, 409.0, 715.0]], "a screen, closed");
+    let band = covers_found(&format!("1 J [0 5] 0 d {MARKER}"), none);
+    let reach = 10.0 * (1.0f64 - 0.0625).sqrt();
+    let [[x0, y0, x1, y1]] = band[..] else { panic!("one band: {band:?}") };
+    assert!([(x0, 75.0), (y0, 705.0 - reach), (x1, 395.0), (y1, 705.0 + reach)].iter().all(|(a, b)| (a - b).abs() < 1e-9), "{band:?}");
     // The same from an ExtGState's `/D`, which a later one without `/D` leaves in force.
     assert!(covers_found(&format!("/GS1 gs /GS2 gs {MARKER}"), ["<< /D [[3 30] 0] >>", "<< /LW 20 >>"]).is_empty());
     assert_eq!(covers_found(&format!("/GS1 gs /GS2 gs {MARKER}"), ["<< /D [[3 30] 0] >>", "<< /D [[] 0] >>"]), whole);
+    assert_eq!(covers_found(&format!("/GS1 gs {MARKER}"), ["<< /D [[5 0] 0] >>", "<< >>"]), whole);
+    assert_eq!(covers_found(&format!("/GS1 gs {MARKER}"), ["<< /D [[40 2] 7] >>", "<< >>"]), [[70.0, 695.0, 103.0, 715.0]]);
+    // The lengths are those of the space the stroke is drawn in: twice as long on the page here.
+    assert_eq!(covers_found("q 2 0 0 2 0 0 cm [20 1] 3.5 d 0 G 10 w 35 352.5 m 200 352.5 l S Q\n", none), [[70.0, 695.0, 103.0, 715.0]]);
     // Inside a form the dashes of the page are still set.
     let mut b = Builder::new();
     b.add("<< /Type /Catalog /Pages 2 0 R >>");
@@ -1208,6 +1240,10 @@ fn a_dashed_stroke_is_not_a_cover() {
     b.add(FONT);
     b.add_stream_with(MARKER.as_bytes(), "/Type /XObject /Subtype /Form /BBox [0 0 612 792]");
     assert!(audit_redactions(&open(b.build())).expect("audit must run").is_empty());
+    // A stroke of dashes without end is not followed without end.
+    let many = format!("[0.0001 30] 0 d {}", "0 G 20 w 70 705 m 400000 705 l S\n".repeat(600));
+    let content = [IBAN_LINE, many.as_bytes()].concat();
+    assert!(matches!(audit_redactions(&open(one_page(&content, ""))), Err(crate::AuditError::TooManyOps)));
 }
 
 /// A pattern paints as much of a shape as the pattern does (a hatch leaves most of it bare), so

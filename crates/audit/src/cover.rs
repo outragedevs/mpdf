@@ -27,6 +27,8 @@
 //! the joined stream)`; rectangles inside a form XObject carry the `Do` operator's position.
 //! Positions compare lexicographically in paint order.
 
+use std::rc::Rc;
+
 use pdfcraft_content::{Matrix, Op, Pieces, ops};
 use pdfcraft_cos::{DecodeBudget, Dict, Document, Object};
 
@@ -36,8 +38,12 @@ use crate::AuditError;
 /// cover drawn below the cut could otherwise go unseen and the page be reported clean.
 const MAX_DEPTH: usize = 32;
 /// Bound on total operators walked per page, so a hostile stream cannot spin forever.
-/// Hitting it fails the audit: a truncated walk must never report "clean".
+/// Hitting it fails the audit: a truncated walk must never report "clean". The dashes followed
+/// along a stroke count against it too.
 const MAX_OPS: usize = 2_000_000;
+/// Dashes followed along one stroke. Past it the pattern is far finer than the stroke is long,
+/// and is judged by how much of the stroke it paints ([`Dash::stretches`]).
+const MAX_DASHES: usize = 4096;
 
 /// One opaque filled rectangle (or a stroke that paints one), in page user space.
 #[derive(Clone, Debug, PartialEq)]
@@ -115,8 +121,9 @@ struct Gs {
     width: f64,
     /// Line cap (`J`, `/LC`): 0 butt, 1 round, 2 projecting square.
     cap: i64,
-    /// A dash pattern is set (`d`, `/D`): a stroke paints its dashes and leaves the gaps.
-    dashed: bool,
+    /// The dash pattern (`d`, `/D`), when a stroke has gaps: it paints its dashes and leaves
+    /// them. `None` is the solid line.
+    dash: Option<Rc<Dash>>,
     /// The non-stroking and the stroking color are patterns (or nothing yet, in a pattern
     /// space), which paint as much of the shape as the pattern does.
     fill_pattern: bool,
@@ -251,32 +258,135 @@ impl Path {
         Shape::of(<[[f64; 2]; 4]>::try_from(pts).ok()?)
     }
 
-    /// The shape a stroke of this path paints, if the path is one segment: the rectangle the
+    /// The shapes a stroke of this path paints, if the path is one segment: the rectangle the
     /// pen sweeps in the space the path is drawn in (the segment widened by half the line width
     /// each side, and lengthened by as much at each end under a projecting square cap), as the
-    /// CTM puts it on the page. A round cap paints a half disc past the end and leaves the
-    /// corners of its box bare, so it is not counted: the cover is the body of the stroke, as
-    /// under a butt cap.
-    fn stroked_shape(&self, gs: &Gs) -> Option<Shape> {
-        let Path::Lines(pts, _) = self else { return None };
-        let [a, b] = <[[f64; 2]; 2]>::try_from(pts.as_slice()).ok()?;
+    /// CTM puts it on the page; under a dash pattern, the stretches of it the pattern paints
+    /// ([`Dash::stretches`], which counts the dashes it follows in `steps`). A round cap paints
+    /// a half disc past the end and leaves the corners of its box bare, so it is not counted:
+    /// the cover is the body of the stroke, as under a butt cap.
+    fn stroked_shapes(&self, gs: &Gs, steps: &mut usize) -> Vec<Shape> {
+        let Path::Lines(pts, _) = self else { return Vec::new() };
+        let Ok([a, b]) = <[[f64; 2]; 2]>::try_from(pts.as_slice()) else { return Vec::new() };
         let [m0, m1, m2, m3, ..] = gs.ctm.0;
         let det = m0 * m3 - m1 * m2;
         let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
-        // The segment in the space it is drawn in, where the pen is as wide as the line width.
+        // The segment in the space it is drawn in, where the pen is as wide as the line width
+        // and the dashes have their lengths.
         let (vx, vy) = ((dx * m3 - dy * m2) / det, (dy * m0 - dx * m1) / det);
-        let half = gs.width / 2.0 / vx.hypot(vy);
-        // Half the width across the stroke, and the cap along it, on the page.
-        let (nx, ny) = (-vy * half, vx * half);
+        let len = vx.hypot(vy);
+        // One unit along the stroke, and half the width across it, on the page.
+        let along = [dx / len, dy / len];
+        let (nx, ny) = (-vy / len * gs.width / 2.0, vx / len * gs.width / 2.0);
         let across = [nx * m0 + ny * m2, nx * m1 + ny * m3];
-        let along = if gs.cap == 2 { [dx * half, dy * half] } else { [0.0, 0.0] };
         // A hairline covers nothing, nor does a segment or a CTM with no extent (NaN).
         let wide = across[0].hypot(across[1]);
-        if wide.is_nan() || wide <= EPS {
-            return None;
+        if wide.is_nan() || wide <= EPS || !len.is_finite() || len <= 0.0 {
+            return Vec::new();
         }
-        let corner = |p: [f64; 2], end: f64, side: f64| [p[0] + end * along[0] + side * across[0], p[1] + end * along[1] + side * across[1]];
-        Shape::of([corner(a, -1.0, 1.0), corner(b, 1.0, 1.0), corner(b, 1.0, -1.0), corner(a, -1.0, -1.0)])
+        let corner = |at: f64, side: f64| [a[0] + at * along[0] + side * across[0], a[1] + at * along[1] + side * across[1]];
+        let cap = if gs.cap == 2 { gs.width / 2.0 } else { 0.0 };
+        let stretches = match &gs.dash {
+            None => vec![[-cap, len + cap, 1.0]],
+            Some(dash) => dash.stretches(gs.width, gs.cap, len, steps),
+        };
+        let shape = |[from, to, reach]: [f64; 3]| Shape::of([corner(from, reach), corner(to, reach), corner(to, -reach), corner(from, -reach)]);
+        stretches.into_iter().filter_map(shape).collect()
+    }
+}
+
+/// A dash pattern with gaps in it (ISO 32000-2 §8.4.3.6).
+struct Dash {
+    /// The lengths of the dashes and the gaps, in turn; an odd number of them is gone through
+    /// twice, each length a dash the first time and a gap the second.
+    lengths: Vec<f64>,
+    phase: f64,
+}
+
+impl Dash {
+    /// The pattern of a dash array and phase, or `None` when a stroke with it is solid: no
+    /// array or an empty one, or one without a gap (`[5 0]`). So is an array the standard does
+    /// not allow (a negative length, no length above zero, something that is no number): what a
+    /// viewer makes of it is not known, and the line is counted as painted.
+    fn of(doc: &Document, array: Option<&Object>, phase: Option<f64>) -> Option<Rc<Dash>> {
+        let lengths: Vec<f64> =
+            array?.as_array()?.iter().map(|o| doc.resolve(o).as_f64().filter(|v| v.is_finite() && *v >= 0.0)).collect::<Option<_>>()?;
+        let dash = Dash { lengths, phase: phase.filter(|p| p.is_finite()).unwrap_or(0.0) };
+        let total: f64 = dash.lengths.iter().sum();
+        (total > 0.0 && total.is_finite() && dash.gap() > 0.0).then(|| Rc::new(dash))
+    }
+
+    /// Whether the length at `i` is a gap, in some turn through the lengths at least.
+    fn is_gap(&self, i: usize) -> bool {
+        self.lengths.len() % 2 == 1 || i % 2 == 1
+    }
+
+    /// The longest gap.
+    fn gap(&self) -> f64 {
+        self.lengths.iter().enumerate().filter(|(i, _)| self.is_gap(*i)).map(|(_, l)| *l).fold(0.0, f64::max)
+    }
+
+    /// The stretches of a stroke `len` long that this pattern paints, each as `[from, to,
+    /// reach]`: where it starts and ends along the stroke (past the ends under a projecting
+    /// square cap, which lengthens every dash), and how much of half the line width it reaches
+    /// to each side. Lengths are in the space the stroke is drawn in.
+    ///
+    /// - Round caps over gaps shorter than the line width close them: the discs at the ends of
+    ///   two dashes meet, and paint a band between the dashes that is `sqrt(1 - (gap/width)^2)`
+    ///   of the width. That band is the one stretch, kept a gap away from each end of the
+    ///   stroke, where a gap may have no dash beyond it.
+    /// - A pattern no longer than the stroke is wide is a screen over the text, not marks along
+    ///   it: square caps close its gaps; otherwise it counts as painted when it paints half of
+    ///   the stroke or more (what hides a word, [`crate::WORD_FRACTION`]) and not at all below.
+    /// - Any other pattern is followed dash by dash (overlapping ones joined), and each dash is
+    ///   a cover of its own. Followed past [`MAX_DASHES`], it is judged as a screen.
+    fn stretches(&self, width: f64, cap: i64, len: f64, steps: &mut usize) -> Vec<[f64; 3]> {
+        let gap = self.gap();
+        if cap == 1 && gap < width {
+            let reach = (1.0 - (gap / width).powi(2)).sqrt();
+            return if len > 2.0 * gap { vec![[gap, len - gap, reach]] } else { Vec::new() };
+        }
+        let end = if cap == 2 { width / 2.0 } else { 0.0 };
+        let total: f64 = self.lengths.iter().sum();
+        let odd = self.lengths.len() % 2 == 1;
+        let painted: f64 = self.lengths.iter().step_by(2).sum();
+        let screen = || {
+            let share = if odd { 0.5 } else { painted / total };
+            if cap == 2 && gap <= width {
+                if len + end > 2.0 * gap - end { vec![[gap - end, len - gap + end, 1.0]] } else { Vec::new() }
+            } else if share >= crate::WORD_FRACTION {
+                vec![[0.0, len, 1.0]]
+            } else {
+                Vec::new()
+            }
+        };
+        let period = if odd { 2.0 * total } else { total };
+        if period <= width {
+            return screen();
+        }
+        // The pattern starts `phase` before the stroke does.
+        let mut at = -self.phase.rem_euclid(period);
+        let mut out: Vec<[f64; 3]> = Vec::new();
+        for (i, length) in self.lengths.iter().cycle().enumerate() {
+            *steps = steps.saturating_add(1);
+            if i >= MAX_DASHES {
+                return screen();
+            }
+            let (from, to) = (at, at + length);
+            at = to;
+            if from > len {
+                break;
+            }
+            if i % 2 == 1 || to < 0.0 {
+                continue;
+            }
+            let (from, to) = (from.max(0.0) - end, to.min(len) + end);
+            match out.last_mut() {
+                Some(last) if last[1] >= from => last[1] = to,
+                _ => out.push([from, to, 1.0]),
+            }
+        }
+        out
     }
 }
 
@@ -290,7 +400,7 @@ impl Default for Gs {
             stroke_alpha: 1.0,
             width: 1.0,
             cap: 0,
-            dashed: false,
+            dash: None,
             fill_pattern: false,
             stroke_pattern: false,
             blended: false,
@@ -409,9 +519,7 @@ impl<'a> Walker<'a> {
                         *gs.pattern(op.op[0] == b'S') = true;
                     }
                 }
-                // Only `[] phase d` is a solid line. A pattern is not followed along the stroke:
-                // whatever it is, the stroke has gaps, or may have.
-                b"d" => gs.dashed = !op.operands.first().and_then(Object::as_array).is_some_and(|dashes| dashes.is_empty()),
+                b"d" => gs.dash = Dash::of(self.doc, op.back(1), op.num_back(0)),
                 // Text drawn as a clip (modes 4 to 7) narrows the clip to its glyphs, at the end
                 // of the text object and only when glyphs were shown in such a mode (ISO 32000-2
                 // §9.3.6): the mode alone, or a text object that shows nothing, clips nothing.
@@ -482,10 +590,8 @@ impl<'a> Walker<'a> {
                 // `b`/`b*` close the path before filling it, which the fill does anyway.
                 b"f" | b"F" | b"f*" | b"B" | b"B*" | b"b" | b"b*" => {
                     let done = std::mem::replace(&mut path, Path::Empty);
-                    if matches!(op.op.as_slice(), b"B" | b"B*" | b"b" | b"b*")
-                        && let Some(Shape { rect, quad }) = done.stroked_shape(gs).and_then(|shape| gs.stroked(shape))
-                    {
-                        self.out.push(FilledRect { rect, quad, rgb: gs.stroke, pos });
+                    if matches!(op.op.as_slice(), b"B" | b"B*" | b"b" | b"b*") {
+                        self.stroke(&done, gs, pos)?;
                     }
                     if let Some(Shape { rect, quad }) = done.filled_shape().and_then(|shape| gs.filled(shape)) {
                         self.out.push(FilledRect { rect, quad, rgb: gs.fill, pos });
@@ -494,10 +600,7 @@ impl<'a> Walker<'a> {
                     gs.clip_to(&mut clip_next);
                 }
                 b"S" | b"s" => {
-                    let done = std::mem::replace(&mut path, Path::Empty);
-                    if let Some(Shape { rect, quad }) = done.stroked_shape(gs).and_then(|shape| gs.stroked(shape)) {
-                        self.out.push(FilledRect { rect, quad, rgb: gs.stroke, pos });
-                    }
+                    self.stroke(&std::mem::replace(&mut path, Path::Empty), gs, pos)?;
                     path_box = PathBox::Empty;
                     gs.clip_to(&mut clip_next);
                 }
@@ -531,6 +634,20 @@ impl<'a> Walker<'a> {
                 }
                 _ => {}
             }
+        }
+        Ok(())
+    }
+
+    /// Record what a stroke of `path` paints solid. The dashes followed count as operators.
+    fn stroke(&mut self, path: &Path, gs: &Gs, pos: (usize, usize)) -> Result<(), AuditError> {
+        let mut steps = 0;
+        let shapes = path.stroked_shapes(gs, &mut steps);
+        self.ops_seen = self.ops_seen.saturating_add(steps);
+        if self.ops_seen > MAX_OPS {
+            return Err(AuditError::TooManyOps);
+        }
+        for Shape { rect, quad } in shapes.into_iter().filter_map(|shape| gs.stroked(shape)) {
+            self.out.push(FilledRect { rect, quad, rgb: gs.stroke, pos });
         }
         Ok(())
     }
@@ -614,12 +731,9 @@ impl Gs {
         if plain { self.clipped(shape) } else { None }
     }
 
-    /// The part of `shape` a stroke that spans it paints solid, if any: as [`Gs::filled`], and
-    /// none of it under a dash pattern, whose gaps leave the text in them to be read. The
-    /// pattern is not followed to find the dashes: a stroke with one is never a cover, so no
-    /// text that shows through a gap is ever reported as hidden.
+    /// The part of `shape` a stroke that spans it paints solid, if any: as [`Gs::filled`].
     fn stroked(&self, shape: Shape) -> Option<Shape> {
-        let plain = self.stroke_alpha >= 1.0 && !self.stroke_pattern && !self.blended && !self.masked && !self.dashed;
+        let plain = self.stroke_alpha >= 1.0 && !self.stroke_pattern && !self.blended && !self.masked;
         if plain { self.clipped(shape) } else { None }
     }
 
@@ -674,10 +788,10 @@ fn ext_state(doc: &Document, resources: &Dict, name: &[u8], gs: &mut Gs) {
         gs.cap = c as i64;
     }
     let entry = |key: &[u8]| state.get(key).map(|o| doc.resolve(o));
-    // `[dashes phase]`: solid only when the dashes are an empty array, as for `d`.
+    // `[dashes phase]`, as the operands of `d`.
     if let Some(d) = entry(b"D") {
-        let dashes = d.as_array().and_then(|a| a.first()).map(|o| doc.resolve(o));
-        gs.dashed = !dashes.as_deref().and_then(Object::as_array).is_some_and(|dashes| dashes.is_empty());
+        let part = |i: usize| d.as_array().and_then(|a| a.get(i)).map(|o| doc.resolve(o));
+        gs.dash = Dash::of(doc, part(0).as_deref(), part(1).and_then(|p| p.as_f64()));
     }
     // Normal (and its old name) lays the paint over what is under it; every other mode mixes
     // the two. A soft mask thins the paint out wherever it is not white.
