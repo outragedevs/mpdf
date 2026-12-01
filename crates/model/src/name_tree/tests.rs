@@ -546,3 +546,136 @@ fn a_walk_that_changes_no_pair_changes_no_object() {
     assert!(remove_all(&mut doc, TREE, |_, _| false).unwrap().is_empty());
     assert!(!doc.is_modified());
 }
+
+/// The trees of the dictionary the catalog has under `/Names`, as numbers of their roots.
+fn catalog_names(doc: &Document) -> (Option<ObjRef>, Dict) {
+    let held = dict(doc, 1).get(b"Names").cloned().unwrap();
+    (held.as_ref(), doc.resolve(&held).as_dict().cloned().unwrap())
+}
+
+/// A name dictionary that is an object of its own and that another object refers to as well
+/// (here a second dictionary of the catalog; a file may keep an older catalog that does).
+/// Every change wrote that dictionary where it was: the other reference got the tree's new
+/// root, a tree it never had, or lost its last one. The catalog gets a copy with the change;
+/// the dictionary, and all that hangs under it, stay what they were.
+#[test]
+fn a_name_dictionary_another_object_refers_to_is_copied_for_the_catalog() {
+    let shared = [
+        "<< /Type /Catalog /Names 2 0 R /Private << /Keep 2 0 R >> >>",
+        "<< /Templates 3 0 R /Dests 5 0 R /Note (names) >>",
+        "<< /Kids [4 0 R] /Note (root) >>",
+        "<< /Limits [(a) (b)] /Names [(a) 1 (b) 2] /Note (leaf) >>",
+        "<< /Names [(elsewhere) 9] >>",
+    ];
+    type Change = fn(&mut Document);
+    let edits: [(&str, Change); 5] = [
+        ("a pair taken out", |doc| assert!(remove(doc, TREE, is("b")).unwrap().is_some())),
+        ("a pair put in", |doc| insert_new(doc, TREE, b"c".to_vec(), Object::Int(3)).unwrap()),
+        ("a pair given a value", |doc| assert!(replace(doc, TREE, is("a"), Object::Int(7)).unwrap())),
+        ("a tree the dictionary has not", |doc| insert_new(doc, b"Pages", b"p".to_vec(), Object::Int(1)).unwrap()),
+        ("the last pairs taken out", |doc| assert_eq!(remove_all(doc, TREE, |_, _| true).unwrap().len(), 2)),
+    ];
+    for (what, edit) in edits {
+        let mut doc = build(&shared);
+        let before = objects(&doc, 5);
+        edit(&mut doc);
+        assert_eq!(objects(&doc, 5)[1..], before[1..], "{what}: the dictionary and its trees are what they were for the other object");
+        let (held, names) = catalog_names(&doc);
+        assert!(held.is_some_and(|r| r.num > 5), "{what}: the catalog has a copy");
+        assert_eq!(
+            (note(&doc, held.unwrap().num), names.reference(b"Dests")),
+            ("names".into(), Some(ObjRef::new(5, 0))),
+            "{what}: with the keys it had"
+        );
+        assert_eq!(dict(&doc, 1).get(b"Private"), before[0].as_dict().unwrap().get(b"Private"), "{what}");
+        // The copy is the catalog's alone: the next change is made in it, and in the nodes
+        // that were copied with it.
+        let (copy, trees) = (held, names);
+        if !pairs_in(&doc, TREE).is_empty() {
+            assert!(replace(&mut doc, TREE, |_| true, Object::Int(8)).unwrap(), "{what}");
+            let (held, names) = catalog_names(&doc);
+            assert_eq!(held, copy, "{what}: no second copy of the dictionary");
+            if what != "a tree the dictionary has not" {
+                assert_eq!(names.get(TREE), trees.get(TREE), "{what}: nor of the root");
+            }
+        }
+        assert_eq!(objects(&doc, 5)[1..], before[1..], "{what}");
+        let saved = save_and_reopen(&doc);
+        assert_eq!(objects(&saved, 5)[1..], before[1..], "{what}: saved");
+        assert_eq!(pairs_in(&saved, TREE), pairs_in(&doc, TREE), "{what}: saved");
+    }
+    // The dictionary's last tree leaves the catalog only: the other object keeps it.
+    let mut doc = build(&["<< /Type /Catalog /Names 2 0 R /Private << /Keep 2 0 R >> >>", "<< /Templates << /Names [(a) 1] >> >>"]);
+    let before = objects(&doc, 2);
+    assert!(remove(&mut doc, TREE, is("a")).unwrap().is_some());
+    assert!(!dict(&doc, 1).contains(b"Names"));
+    assert_eq!(objects(&doc, 2)[1..], before[1..]);
+    // A tree written into the shared dictionary itself is the same case.
+    let mut doc = build(&["<< /Type /Catalog /Names 2 0 R /Private << /Keep 2 0 R >> >>", "<< /Templates << /Names [(a) 1 (b) 2] >> >>"]);
+    let before = objects(&doc, 2);
+    insert_new(&mut doc, TREE, b"c".to_vec(), Object::Int(3)).unwrap();
+    assert!(replace(&mut doc, TREE, is("a"), Object::Int(7)).unwrap());
+    assert_eq!(objects(&doc, 2)[1..], before[1..]);
+    assert_eq!(pairs(&doc), [("a".into(), 7), ("b".into(), 2), ("c".into(), 3)]);
+}
+
+/// The levels above the nodes, each the catalog's alone: a name dictionary of its own is
+/// changed where it is and stays the object the catalog refers to, with its other keys; a root
+/// that another object refers to is copied, and the dictionary, which is the catalog's alone,
+/// is told so where it is.
+#[test]
+fn a_name_dictionary_and_a_root_only_the_catalog_reaches_are_changed_where_they_are() {
+    let mut doc = build(&["<< /Type /Catalog /Names 2 0 R >>", "<< /Templates 3 0 R /Note (names) >>", "<< /Names [(a) 1 (b) 2] /Note (root) >>"]);
+    insert_new(&mut doc, TREE, b"c".to_vec(), Object::Int(3)).unwrap();
+    insert_new(&mut doc, b"Pages", b"p".to_vec(), Object::Int(1)).unwrap();
+    assert!(remove(&mut doc, TREE, is("a")).unwrap().is_some());
+    let (held, names) = catalog_names(&doc);
+    assert_eq!((held, names.reference(TREE)), (Some(ObjRef::new(2, 0)), Some(ObjRef::new(3, 0))));
+    assert_eq!((note(&doc, 2), note(&doc, 3), keys(&doc)), ("names".into(), "root".into(), "b c".into()));
+    assert_eq!(remove_all(&mut doc, TREE, |_, _| true).unwrap().len(), 2);
+    assert_eq!(remove_all(&mut doc, b"Pages", |_, _| true).unwrap().len(), 1);
+    assert_eq!(
+        (dict(&doc, 2).get(b"Note"), dict(&doc, 1).reference(b"Names")),
+        (Some(&text("names")), Some(ObjRef::new(2, 0))),
+        "its own key keeps it"
+    );
+
+    let mut doc = build(&[
+        "<< /Type /Catalog /Names 2 0 R /Private << /Keep 3 0 R >> >>",
+        "<< /Templates 3 0 R /Note (names) >>",
+        "<< /Names [(a) 1 (b) 2] /Note (root) >>",
+    ]);
+    let before = objects(&doc, 3);
+    assert!(remove(&mut doc, TREE, is("a")).unwrap().is_some());
+    let (held, names) = catalog_names(&doc);
+    let root = names.reference(TREE).unwrap();
+    assert_eq!((held, root.num > 3, note(&doc, root.num)), (Some(ObjRef::new(2, 0)), true, "root".into()));
+    assert_eq!((objects(&doc, 3)[2].clone(), keys(&doc)), (before[2].clone(), "b".into()), "the root is what it was for the other object");
+}
+
+/// What an edit costs: one pass over the file's objects for a call that changes something,
+/// however many pairs it takes out and however many leaves they are in, and none for a call
+/// that changes nothing. A caller with many names (Optimize taking out the destinations
+/// nothing refers to) makes one call.
+#[test]
+fn a_call_reads_the_file_once_however_many_pairs_it_changes() {
+    let mut objs = vec!["<< /Type /Catalog /Names 2 0 R >>".to_string(), "<< /Templates 3 0 R >>".to_string()];
+    objs.push(format!("<< /Kids [{}] >>", (0..50).map(|leaf| format!("{} 0 R", 4 + leaf)).collect::<Vec<_>>().join(" ")));
+    for leaf in 0..50 {
+        let pairs: String = (0..4).map(|i| format!("(k{:03}) {} ", leaf * 4 + i, leaf * 4 + i)).collect();
+        objs.push(format!("<< /Limits [(k{:03}) (k{:03})] /Names [{pairs}] >>", leaf * 4, leaf * 4 + 3));
+    }
+    let mut doc = build(&objs.iter().map(String::as_str).collect::<Vec<_>>());
+    let scans = || FILE_SCANS.with(|scans| scans.replace(0));
+    scans();
+    assert!(remove_all(&mut doc, TREE, |_, _| false).unwrap().is_empty());
+    assert!(matches!(insert_new(&mut doc, TREE, b"k007".to_vec(), Object::Int(0)), Err(NameTreeError::Taken)));
+    assert_eq!(scans(), 0, "nothing changed, nothing read");
+    assert_eq!(remove_all(&mut doc, TREE, |_, value| value.as_int().is_some_and(|n| n % 2 == 1)).unwrap().len(), 100);
+    assert_eq!(scans(), 1, "a hundred pairs out of fifty leaves");
+    insert_new(&mut doc, TREE, b"k0".to_vec(), Object::Int(0)).unwrap();
+    assert_eq!(scans(), 1);
+    insert_new(&mut doc, b"Pages", b"p".to_vec(), Object::Int(0)).unwrap();
+    assert_eq!(scans(), 1, "a new tree asks only who refers to the name dictionary");
+    assert_eq!(pairs(&doc).len(), 101);
+}

@@ -9,7 +9,17 @@
 //! An object is changed where it is only when nothing but this tree refers to it
 //! ([`Owners`]). A node or an array that another tree of the name dictionary, or any other
 //! object of the file, refers to as well is left as it is for them, and the tree gets a copy
-//! with the change: the other owner's pairs and `/Limits` stay what they were.
+//! with the change: the other owner's pairs and `/Limits` stay what they were. That holds for
+//! the whole way down from the catalog: the name dictionary (when it is an object of its own
+//! and something besides the catalog refers to it, the catalog gets a copy, and everything
+//! under the old one is shared with it), the tree's root, its nodes and their arrays. The
+//! catalog itself is where the way starts and is written where it is. `/Limits`, keys and
+//! values that are objects of their own are never written, only what refers to them.
+//!
+//! Cost: telling what is the tree's own reads every object of the file once
+//! ([`Owners::of`]), so each call that changes something costs one pass over the file, and a
+//! call that changes nothing costs none. A caller with many pairs to take out passes one
+//! predicate to [`remove_all`] (one pass for all of them) and does not call once per name.
 //!
 //! The walks are bounded by a depth ([`MAX_DEPTH`] unless the caller names one) and never
 //! enter a node twice.
@@ -140,7 +150,7 @@ pub fn insert_new(doc: &mut Document, tree: &[u8], key: Vec<u8>, value: Object) 
         let mut leaf = Dict::new();
         leaf.set(b"Names".to_vec(), Object::Array(vec![Object::String(PdfString::literal(key)), value]));
         let leaf = doc.add(leaf);
-        return Ok(set_tree(doc, tree, Some(Object::Ref(leaf)))?);
+        return Ok(set_tree(doc, tree, Some(Object::Ref(leaf)), None)?);
     };
     // The key may be in another node than its limits lead to (a root with pairs and kids, keys
     // out of order, limits that are wrong): a second pair of it would make two of one name.
@@ -196,7 +206,7 @@ pub fn insert_new(doc: &mut Document, tree: &[u8], key: Vec<u8>, value: Object) 
     names.splice(before..before, [Object::String(PdfString::literal(key)), value]);
     put_array(doc, &owners, &mut leaf, b"Names", names);
     if let Some(root) = write_back(doc, &owners, &path, leaf, &added)? {
-        set_tree(doc, tree, Some(root))?;
+        set_tree(doc, tree, Some(root), Some(owners.names_shared))?;
     }
     Ok(())
 }
@@ -214,11 +224,25 @@ enum Visit {
 /// `depth`, and do with each what it says ([`Edit::prune`]).
 fn walk(doc: &mut Document, tree: &[u8], slot: &Object, depth: usize, visit: &mut dyn FnMut(&[u8], &Object) -> Visit) -> Result<(), CosError> {
     let mut edit = Edit { root: slot.clone(), depth, owners: None, started: HashSet::new(), nodes: HashMap::new(), lists: HashMap::new(), visit };
-    match edit.prune(doc, slot, 0)?.node {
+    let pruned = edit.prune(doc, slot, 0)?.node;
+    let names_shared = edit.owners.as_ref().map(|owners| owners.names_shared);
+    match pruned {
         Pruned::Kept => Ok(()),
-        Pruned::Now(node) => set_tree(doc, tree, Some(node)),
-        Pruned::Gone => set_tree(doc, tree, None),
+        Pruned::Now(node) => set_tree(doc, tree, Some(node), names_shared),
+        Pruned::Gone => set_tree(doc, tree, None, names_shared),
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How often this thread read every object of a file, for the test of what an edit costs.
+    static FILE_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Count one pass over a file's objects (tests only).
+fn scanned() {
+    #[cfg(test)]
+    FILE_SCANS.with(|scans| scans.set(scans.get().saturating_add(1)));
 }
 
 /// Which of the objects a tree is made of only that tree refers to, so that changing one where
@@ -229,11 +253,16 @@ fn walk(doc: &mut Document, tree: &[u8], slot: &Object, depth: usize, visit: &mu
 /// change would show there too, with the other tree's `/Limits` no longer true. An object is
 /// the tree's own when every reference to it in the whole file is one the tree's walk comes
 /// by, and every node or array holding such a reference is the tree's own in turn (a node
-/// under one that is shared is reached by whoever shares that one).
+/// under one that is shared is reached by whoever shares that one). The first holder is the
+/// name dictionary: when that is shared ([`Owners::names_shared`]), nothing under it is the
+/// tree's own.
 struct Owners {
     /// How often the tree itself refers to each object it is made of.
     inside: HashMap<ObjRef, usize>,
     ours: HashSet<ObjRef>,
+    /// Whether the catalog refers to its name dictionary and something else does too: the
+    /// other reference reads the dictionary, and every tree under it, as the file has them.
+    names_shared: bool,
 }
 
 impl Owners {
@@ -281,18 +310,25 @@ impl Owners {
                 }
             }
         }
-        if inside.is_empty() {
-            return Owners { inside, ours: HashSet::new() };
+        let names = names_ref(doc);
+        if inside.is_empty() && names.is_none() {
+            return Owners { inside, ours: HashSet::new(), names_shared: false };
         }
-        // Every reference to those objects, anywhere in the file.
+        // Every reference to those objects, and to the name dictionary, anywhere in the file.
         let mut total: HashMap<ObjRef, usize> = HashMap::with_capacity(inside.len());
+        let mut to_names = 0usize;
         let mut count = |object: &Object| {
             let mut stack = vec![object];
             while let Some(object) = stack.pop() {
                 match object {
-                    Object::Ref(r) if inside.contains_key(r) => {
-                        let times = total.entry(*r).or_default();
-                        *times = times.saturating_add(1);
+                    Object::Ref(r) => {
+                        if Some(*r) == names {
+                            to_names = to_names.saturating_add(1);
+                        }
+                        if inside.contains_key(r) {
+                            let times = total.entry(*r).or_default();
+                            *times = times.saturating_add(1);
+                        }
                     }
                     Object::Dict(dict) => stack.extend(dict.iter().map(|(_, value)| value)),
                     Object::Stream(stream) => stack.extend(stream.dict.iter().map(|(_, value)| value)),
@@ -301,11 +337,17 @@ impl Owners {
                 }
             }
         };
+        scanned();
         for (_, object) in doc.scan_objects() {
             count(&object);
         }
         for (_, value) in doc.trailer().iter() {
             count(value);
+        }
+        // The catalog's own reference is one; any more is someone else's.
+        let names_shared = names.is_some() && to_names != 1;
+        if names_shared {
+            return Owners { inside, ours: HashSet::new(), names_shared };
         }
         let mut ours: HashSet<ObjRef> = inside.iter().filter(|(r, times)| total.get(r) == Some(times)).map(|(r, _)| *r).collect();
         // An object held by one that is shared is shared with it, level after level.
@@ -320,7 +362,7 @@ impl Owners {
                 ours.remove(&r);
             }
         }
-        Owners { inside, ours }
+        Owners { inside, ours, names_shared }
     }
 
     /// Whether only the tree refers to `r`: it may be changed where it is.
@@ -767,26 +809,71 @@ fn tree_slot(doc: &Document, tree: &[u8]) -> Option<Object> {
     doc.resolve(catalog.as_dict()?.get(b"Names")?).as_dict()?.get(tree).cloned()
 }
 
+/// The catalog's name dictionary, when it is an object of its own.
+fn names_ref(doc: &Document) -> Option<ObjRef> {
+    let catalog = doc.get(doc.root()?);
+    let names = catalog.as_dict()?.get(b"Names")?.as_ref()?;
+    doc.get(names).as_dict().map(|_| names)
+}
+
+/// Whether something besides the catalog refers to the name dictionary `names`. Reads every
+/// object of the file once; a caller that has an [`Owners`] takes it from there.
+fn names_shared(doc: &Document, names: ObjRef) -> bool {
+    let mut times = 0usize;
+    let mut count = |object: &Object| {
+        let mut stack = vec![object];
+        while let Some(object) = stack.pop() {
+            match object {
+                Object::Ref(r) if *r == names => times = times.saturating_add(1),
+                Object::Dict(dict) => stack.extend(dict.iter().map(|(_, value)| value)),
+                Object::Stream(stream) => stack.extend(stream.dict.iter().map(|(_, value)| value)),
+                Object::Array(items) => stack.extend(items),
+                _ => {}
+            }
+        }
+    };
+    scanned();
+    for (_, object) in doc.scan_objects() {
+        count(&object);
+    }
+    for (_, value) in doc.trailer().iter() {
+        count(value);
+    }
+    times != 1
+}
+
 /// Put `node` under `tree` in the catalog's name dictionary, or take `tree` out of it (and the
 /// dictionary out of the catalog, when nothing is left in it). The dictionary's other trees
-/// stay where they are, and a dictionary the catalog refers to is changed where it is.
-fn set_tree(doc: &mut Document, tree: &[u8], node: Option<Object>) -> Result<(), CosError> {
+/// stay where they are. A dictionary the catalog refers to is changed where it is when only
+/// the catalog refers to it (`shared`, where the caller knows; else the file is read for it).
+///
+/// Guard: a name dictionary another object refers to as well is not written. That object
+/// would get the tree's new root, or lose the tree, through a change it has no part in. The
+/// catalog gets a copy with the change, and the object stays what it was.
+fn set_tree(doc: &mut Document, tree: &[u8], node: Option<Object>, shared: Option<bool>) -> Result<(), CosError> {
     let Some(root) = doc.root() else { return Err(CosError::Syntax { offset: 0, detail: "no catalog".into() }) };
-    let held = doc.get(root).as_dict().and_then(|c| c.get(b"Names").cloned());
     let change = |names: &mut Dict| match node {
         Some(node) => names.set(tree.to_vec(), node),
         None => {
             names.remove(tree);
         }
     };
-    if let Some(Object::Ref(names)) = held
-        && doc.get(names).as_dict().is_some()
+    if let Some(names) = names_ref(doc)
+        && let Some(was) = doc.get(names).as_dict().cloned()
     {
-        let mut empty = false;
-        doc.update_dict(names, |n| {
-            change(n);
-            empty = n.is_empty();
-        })?;
+        let mut now = was.clone();
+        change(&mut now);
+        if now == was {
+            return Ok(());
+        }
+        let shared = shared.unwrap_or_else(|| names_shared(doc, names));
+        let empty = now.is_empty();
+        if !shared {
+            doc.update_dict(names, |n| *n = now)?;
+        } else if !empty {
+            let copy = doc.add(now);
+            return doc.update_dict(root, |c| c.set(b"Names".to_vec(), Object::Ref(copy)));
+        }
         if empty {
             doc.update_dict(root, |c| {
                 c.remove(b"Names");
