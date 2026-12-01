@@ -89,7 +89,7 @@ fn turned(bytes: &[u8]) -> Result<Option<(Vec<u8>, Carried)>, CutOff> {
     if !matches!(orientation, 2..=8) {
         return Ok(None);
     }
-    match encoded_again(bytes, orientation, false) {
+    match encoded_again(bytes, orientation, None) {
         Ok(new) => Ok(Some(new)),
         Err(Undecoded::Unreadable) => Ok(None),
         Err(Undecoded::CutOff) => Err(CutOff),
@@ -97,25 +97,141 @@ fn turned(bytes: &[u8]) -> Result<Option<(Vec<u8>, Carried)>, CutOff> {
 }
 
 /// The pixels of JPEG `bytes` alone, decoded and encoded again, with the resolution they have
-/// where the file names one and the file's ICC profile; `None` when it does not decode. For a file whose bytes can't be
+/// where the file names one and the file's ICC profile. For a file whose bytes can't be
 /// embedded as they are, because nobody can tell which of them are the picture
-/// ([`crate::jpeg_metadata::Unreadable`]).
-pub(crate) fn pixels_only(bytes: &[u8]) -> Option<(Vec<u8>, Carried)> {
+/// ([`crate::jpeg_metadata::Unreadable`]). `Ok(None)` when it does not decode.
+///
+/// Such a file often has no end marker where one belongs (a broken segment stands there). The
+/// decoder says of that what it says of a picture cut short, that the data ends early, and of a
+/// picture cut short before a segment it skips it says nothing at all. So its warning is not
+/// what decides here: the picture is kept when its scans are known to be all there
+/// ([`scans_are_whole`]), read to the marker that ends them. One whose data ends early, or of
+/// which that can't be known, is [`CutOff`], as everywhere else in this crate.
+pub(crate) fn pixels_only(bytes: &[u8]) -> Result<Option<(Vec<u8>, Carried)>, CutOff> {
     if !bytes.starts_with(&[0xFF, 0xD8]) || !decodable_metadata(bytes) {
-        return None;
+        return Ok(None);
     }
-    // Such a file's end is what can't be read, which is all the decoder's warning says of it too
-    // (it has no end marker where one belongs): a picture whose scan is whole, with a broken
-    // segment after it, reads the same. The warning tells nothing new here and refuses nothing.
-    encoded_again(bytes, jpeg_exif_orientation(bytes), true).ok()
+    match encoded_again(bytes, jpeg_exif_orientation(bytes), Some(scans_are_whole)) {
+        Ok(new) => Ok(Some(new)),
+        Err(Undecoded::Unreadable) => Ok(None),
+        Err(Undecoded::CutOff) => Err(CutOff),
+    }
+}
+
+/// Whether the picture of JPEG `bytes` is known to be all there although the file does not read
+/// to its end: every scan the frame needs is in the file ([`scans_end`]), and each of them
+/// decodes to its last block when the file is ended where its scans end.
+///
+/// The second decode is by `craft-jpeg`, which says when a scan's data ran out or was damaged
+/// ([`craft_jpeg::Decoded::damaged`]); the decoder the pixels come from says only that the file
+/// has no end marker. A frame `craft-jpeg` does not read is not known to be whole.
+fn scans_are_whole(bytes: &[u8]) -> bool {
+    let Some(end) = scans_end(bytes) else { return false };
+    let Some(head) = bytes.get(..end) else { return false };
+    let mut ended = Vec::new();
+    if ended.try_reserve_exact(head.len().saturating_add(2)).is_err() {
+        return false;
+    }
+    ended.extend_from_slice(head);
+    ended.extend_from_slice(&[0xFF, 0xD9]);
+    let mut limits = craft_jpeg::Limits::default();
+    limits.max_pixels = MAX_PIXELS;
+    craft_jpeg::decode(&ended, &limits, None).is_ok_and(|decoded| !decoded.damaged)
+}
+
+/// Where the readable part of JPEG `bytes` ends (its end marker, or the first place where no
+/// marker segment can be read), if the scans before that place are all the frame needs: every
+/// component has a scan, and in a progressive frame every coefficient of every component has
+/// been refined to its last bit. `None` otherwise, and when the file ends inside a scan's data:
+/// a scan counts only when a marker ends it.
+fn scans_end(bytes: &[u8]) -> Option<usize> {
+    /// A coefficient no scan has touched.
+    const UNSEEN: u8 = u8::MAX;
+    /// A component's id and the lowest bit each of its 64 coefficients has been coded down to.
+    type Coded = (u8, [u8; 64]);
+    // The frame: whether it is progressive, and its components.
+    let mut frame: Option<(bool, Vec<Coded>)> = None;
+    let mut i = 2usize;
+    let end = loop {
+        // Bytes between segments that announce no marker are skipped, as the decoders skip
+        // them: the scans counted here are the ones they decode.
+        match bytes.get(i) {
+            Some(0xFF) => {}
+            Some(_) => {
+                i = i.saturating_add(1);
+                continue;
+            }
+            None => break i,
+        }
+        let mut at = i.saturating_add(1);
+        while bytes.get(at) == Some(&0xFF) {
+            at = at.saturating_add(1);
+        }
+        let Some(&marker) = bytes.get(at) else { break i };
+        let payload = at.saturating_add(3);
+        match marker {
+            0xD9 => break i,
+            0x00 | 0x01 | 0xD0..=0xD8 => {
+                i = at.saturating_add(1);
+                continue;
+            }
+            _ => {}
+        }
+        let len = bytes.get(at.saturating_add(1)..payload).map(|l| usize::from(u16::from_be_bytes([l[0], l[1]])));
+        let Some(seg) = len.filter(|len| *len >= 2).and_then(|len| bytes.get(payload..at.saturating_add(1).saturating_add(len))) else { break i };
+        let mut next = payload.saturating_add(seg.len());
+        match marker {
+            // A frame header (not the Huffman tables, the reserved marker or the arithmetic
+            // conditioning that share its range). A second one is a file nobody here reads.
+            0xC0..=0xCF if !matches!(marker, 0xC4 | 0xC8 | 0xCC) => {
+                if frame.is_some() {
+                    return None;
+                }
+                let count = usize::from(*seg.get(5)?);
+                let components = (0..count).map(|k| seg.get(6 + 3 * k).map(|id| (*id, [UNSEEN; 64]))).collect::<Option<Vec<_>>>()?;
+                frame = Some((matches!(marker, 0xC2 | 0xCA), components));
+            }
+            0xDA => {
+                let (progressive, components) = frame.as_mut()?;
+                let count = usize::from(*seg.first()?);
+                let (first, last, bits) = (*seg.get(1 + 2 * count)?, *seg.get(2 + 2 * count)?, *seg.get(3 + 2 * count)?);
+                // A sequential scan codes every coefficient of its components whole.
+                let (first, last, low) = if *progressive { (usize::from(first), usize::from(last), bits & 0x0F) } else { (0, 63, 0) };
+                for k in 0..count {
+                    let id = *seg.get(1 + 2 * k)?;
+                    let (_, coded) = components.iter_mut().find(|(c, _)| *c == id)?;
+                    for bit in coded.get_mut(first..=last.min(63))? {
+                        *bit = (*bit).min(low);
+                    }
+                }
+                // The scan's data runs to the next marker that is not a stuffed 0xFF, a restart
+                // or a fill byte. Without one the file ends inside the scan.
+                loop {
+                    next = next.saturating_add(bytes.get(next..)?.iter().position(|b| *b == 0xFF)?);
+                    match bytes.get(next.saturating_add(1)) {
+                        Some(0x00 | 0xD0..=0xD7) => next = next.saturating_add(2),
+                        Some(0xFF) => next = next.saturating_add(1),
+                        Some(_) => break,
+                        None => return None,
+                    }
+                }
+            }
+            _ => {}
+        }
+        i = next;
+    };
+    let (_, components) = frame?;
+    (!components.is_empty() && components.iter().all(|(_, coded)| coded.iter().all(|bit| *bit == 0))).then_some(end)
 }
 
 /// JPEG `bytes` decoded, turned as `orientation` says and encoded again, with their resolution
 /// and the ICC profile `bytes` carry.
 ///
-/// `damaged_end`: the caller knows the file's end is unreadable, so the decoder's warning that
-/// the data ends early is expected and the picture is kept; otherwise that is [`Undecoded::CutOff`].
-fn encoded_again(bytes: &[u8], orientation: u16, damaged_end: bool) -> Result<(Vec<u8>, Carried), Undecoded> {
+/// A picture that is not all there is [`Undecoded::CutOff`]. Without `whole` the decoder's
+/// warning that the data ends early says so. A caller whose file does not read to its end gives
+/// `whole`, which decides in the warning's place: such a file gets the warning for its missing
+/// end marker alone, or gets none though its scan is cut short.
+fn encoded_again(bytes: &[u8], orientation: u16, whole: Option<fn(&[u8]) -> bool>) -> Result<(Vec<u8>, Carried), Undecoded> {
     #[cfg(test)]
     DECODES.with(|c| c.set(c.get().saturating_add(1)));
     let opts = craft_image_codecs::DecodeOptions {
@@ -123,7 +239,7 @@ fn encoded_again(bytes: &[u8], orientation: u16, damaged_end: bool) -> Result<(V
         limits: craft_image_codecs::Limits { max_pixels: MAX_PIXELS, ..Default::default() },
     };
     let mut img = craft_image_codecs::decode_as_with(craft_image_codecs::Format::Jpeg, bytes, &opts).map_err(|_| Undecoded::Unreadable)?;
-    if !damaged_end && crate::cut_off(&img) {
+    if whole.map_or_else(|| crate::cut_off(&img), |whole| !whole(bytes)) {
         return Err(Undecoded::CutOff);
     }
     if let Some((mut dx, mut dy)) = jfif_density_dpi(bytes) {
@@ -233,6 +349,48 @@ fn jfif_density_dpi(bytes: &[u8]) -> Option<(f32, f32)> {
 pub(crate) mod tests {
     use super::*;
     use crate::tests::phone_jpeg;
+
+    /// The scans a frame needs, told from the headers alone: one for every component, and in a
+    /// progressive frame every coefficient refined to its last bit, each scan ended by a marker.
+    #[test]
+    fn the_scans_of_a_frame_are_all_there_or_not() {
+        let segment = |marker: u8, payload: &[u8]| [&[0xFF, marker][..], &u16::try_from(payload.len() + 2).unwrap().to_be_bytes(), payload].concat();
+        let frame = |marker: u8| segment(marker, &[8, 0, 8, 0, 8, 2, 1, 0x11, 0, 2, 0x11, 0]);
+        // A scan of `components` over coefficients `first..=last`, down to bit `low`, with data.
+        let scan = |components: &[u8], first: u8, last: u8, low: u8| {
+            let mut payload = vec![u8::try_from(components.len()).unwrap()];
+            payload.extend(components.iter().flat_map(|c| [*c, 0]));
+            payload.extend([first, last, low]);
+            [segment(0xDA, &payload), vec![0x12, 0xFF, 0x00, 0x34, 0xFF, 0xD0, 0x56]].concat()
+        };
+        let file = |parts: &[Vec<u8>]| [&[0xFF, 0xD8][..], &parts.concat()].concat();
+        let broken = vec![0xFF, 0xFE, 0x40, 0, b'x'];
+        // Sequential: both components in one scan, or in one each.
+        let both = file(&[frame(0xC0), scan(&[1, 2], 0, 63, 0), broken.clone()]);
+        assert_eq!(scans_end(&both), Some(both.len() - broken.len()));
+        assert_eq!(scans_end(&file(&[frame(0xC0), scan(&[1], 0, 63, 0), scan(&[2], 0, 63, 0), vec![0xFF, 0xD9]])).map(|end| end > 0), Some(true));
+        assert_eq!(scans_end(&file(&[frame(0xC0), scan(&[1], 0, 63, 0), broken.clone()])), None, "the second component has no scan");
+        // The file ends inside the scan's data: nothing says the scan is over.
+        let open = file(&[frame(0xC0), scan(&[1, 2], 0, 63, 0)]);
+        assert_eq!(scans_end(&open), None);
+        assert_eq!(scans_end(&[&open[..], &[0xFF]].concat()), None);
+        // Progressive: the first bits alone are not the picture.
+        let dc = scan(&[1, 2], 0, 0, 1);
+        let dc_last = scan(&[1, 2], 0, 0, 0);
+        let ac = |c: u8, low: u8| scan(&[c], 1, 63, low);
+        let all = [frame(0xC2), dc.clone(), ac(1, 1), ac(2, 1), dc_last.clone(), ac(1, 0), ac(2, 0)];
+        assert!(scans_end(&file(&[all.concat(), broken.clone()])).is_some());
+        // (The first passes are the decoder's to miss; what is counted is the last bit.)
+        for missing in 4..all.len() {
+            let mut parts = all.to_vec();
+            parts.remove(missing);
+            assert_eq!(scans_end(&file(&[parts.concat(), broken.clone()])), None, "without scan {missing}");
+        }
+        // No frame, two frames, a scan naming a component the frame has not.
+        assert_eq!(scans_end(&file(std::slice::from_ref(&broken))), None);
+        assert_eq!(scans_end(&file(&[frame(0xC0), frame(0xC0), scan(&[1, 2], 0, 63, 0), broken.clone()])), None);
+        assert_eq!(scans_end(&file(&[frame(0xC0), scan(&[1, 3], 0, 63, 0), broken])), None);
+    }
 
     #[test]
     fn orientation_is_applied_and_plain_images_are_left_alone() {

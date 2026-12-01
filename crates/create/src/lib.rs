@@ -280,8 +280,8 @@ fn jpx(name: &str, bytes: &[u8]) -> Result<Embedded, CreateError> {
 /// before.
 ///
 /// A file whose segments can't be told apart to its end is not embedded as it is: what follows
-/// the break could be metadata or another file. Its pixels are, encoded again, if it decodes;
-/// if not, it is refused.
+/// the break could be metadata or another file. Its pixels are, encoded again, if it decodes
+/// and the picture is known to be all there; if not, it is refused.
 fn jpeg(name: &str, bytes: &[u8], carried: upright_image::Carried) -> Result<Embedded, CreateError> {
     let upright_image::Carried { dpi, icc } = carried;
     let mut probe = probe_jpeg(bytes).map_err(|e| CreateError::Image(name.into(), e.message()))?;
@@ -292,7 +292,8 @@ fn jpeg(name: &str, bytes: &[u8], carried: upright_image::Carried) -> Result<Emb
         return Ok(jpeg_image(probe, data.into_owned(), dpi));
     }
     let damaged = || CreateError::Image(name.into(), "the JPEG is damaged: its data can't be read to the end and the picture doesn't decode".into());
-    let (pixels, own) = upright_image::pixels_only(bytes).ok_or_else(damaged)?;
+    let (pixels, own) =
+        upright_image::pixels_only(bytes).map_err(|upright_image::CutOff| CreateError::Image(name.into(), INCOMPLETE.into()))?.ok_or_else(damaged)?;
     let mut again = probe_jpeg(&pixels).map_err(|_| damaged())?;
     // The encoder writes no profile; the file's own still describes these colours.
     again.icc = again.icc.or(own.icc).or(probe.icc);

@@ -3786,6 +3786,50 @@ fn a_jpeg_cut_off_anywhere_is_a_clean_image_or_an_error() {
     }
 }
 
+/// A file that can't be read to its end is embedded as its pixels alone, and the decoder warns
+/// of every such file that its data ends early, since no end marker stands where one belongs.
+/// That warning used to be waived for all of them, so a picture really cut short, with a broken
+/// segment after what was left of it, was encoded again with the rows the decoder made up and
+/// read as whole in the PDF. Only a picture whose scan is all there is kept, whatever the
+/// decoder warns of.
+#[test]
+fn a_picture_cut_short_before_a_broken_segment_is_refused() {
+    const DIARY: &[u8] = b"Dear diary, nobody reads this";
+    // Noise, so that the scan is long and every part of it carries picture.
+    let mut seed = 0x2545_F491u32;
+    let noise: Vec<u8> = (0..96 * 96 * 3)
+        .map(|_| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 24) as u8
+        })
+        .collect();
+    let image = craft_image_codecs::Image::from_u8(96, 96, craft_image_codecs::ChannelLayout::Rgb, noise).unwrap();
+    let whole = craft_image_codecs::encode(&image, craft_image_codecs::Format::Jpeg, &craft_image_codecs::EncodeOptions::default()).unwrap();
+    let scan = whole.windows(2).position(|w| w == [0xFF, 0xDA]).unwrap();
+    let data = scan + 2 + usize::from(u16::from_be_bytes([whole[scan + 2], whole[scan + 3]]));
+    let end = whole.len() - 2;
+    assert!(end - data > 4096, "a scan of {} bytes", end - data);
+    for broken in [[0xFF, 0xF0, 0x40, 0], [0xFF, 0xF0, 0, 1]] {
+        let tail = [&broken[..], DIARY, &[0xFF, 0xD9]].concat();
+        // All of the scan, then the broken segment: the picture is there, and is embedded.
+        let photo = [&whole[..end], &tail[..]].concat();
+        assert_eq!(crate::jpeg_metadata::without_metadata(&photo).err(), Some(crate::jpeg_metadata::Unreadable));
+        let doc = reopen(&from_images(&[("photo.jpg".into(), photo)]).unwrap());
+        assert!(!has(&write_full(&doc, &SaveOptions::default()).unwrap(), DIARY));
+        // Half, a tenth or all but a few bytes of it, then the same segment: refused, and said why.
+        for kept in [(end - data) / 2, (end - data) / 10, end - data - 64] {
+            let photo = [&whole[..data + kept], &tail[..]].concat();
+            assert_eq!(crate::jpeg_metadata::without_metadata(&photo).err(), Some(crate::jpeg_metadata::Unreadable));
+            // The decoder fills in the rest. It says so where the segment hides the end marker,
+            // and not where it skips the segment and finds the marker.
+            let cut = craft_image_codecs::decode(&photo).unwrap();
+            assert_eq!(crate::cut_off(&cut), broken[2] != 0, "{broken:?}");
+            let refused = from_images(&[("photo.jpg".into(), photo)]).err().map(|e| e.to_string());
+            assert_eq!(refused, Some(format!("photo.jpg: {INCOMPLETE}")), "{kept} of {} bytes, before {broken:?}", end - data);
+        }
+    }
+}
+
 #[test]
 fn what_follows_a_broken_segment_does_not_reach_the_pdf() {
     const DIARY: &[u8] = b"Dear diary, nobody reads this";
