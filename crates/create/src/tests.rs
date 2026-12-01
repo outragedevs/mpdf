@@ -1922,6 +1922,55 @@ fn a_sideways_jpeg_cut_off_in_its_data_is_not_encoded_again() {
     assert!(matches!(image_xobject(&mut doc, "cut.jpg", &cut), Err(CreateError::Image(..))));
 }
 
+/// A TIFF of `pages` one-pixel grey pages: all directories, next to no pixels.
+fn one_pixel_pages_tiff(pages: usize) -> Vec<u8> {
+    let page = || {
+        let mut ifd = craft_tiff::IfdBuilder::new()
+            .with(craft_tiff::tags::IMAGE_WIDTH, craft_tiff::Value::Long(vec![1]))
+            .with(craft_tiff::tags::IMAGE_LENGTH, craft_tiff::Value::Long(vec![1]))
+            .with(craft_tiff::tags::BITS_PER_SAMPLE, craft_tiff::Value::Short(vec![8]))
+            .with(craft_tiff::tags::COMPRESSION, craft_tiff::Value::Short(vec![1]))
+            .with(craft_tiff::tags::PHOTOMETRIC, craft_tiff::Value::Short(vec![1]))
+            .with(craft_tiff::tags::SAMPLES_PER_PIXEL, craft_tiff::Value::Short(vec![1]));
+        ifd.set_image(craft_tiff::ImageData::Strips { rows_per_strip: 1, strips: vec![vec![128]] });
+        ifd
+    };
+    let ifds: Vec<_> = (0..pages).map(|_| page()).collect();
+    craft_tiff::TiffWriter::new(craft_tiff::ByteOrder::Little, false).write(&ifds).unwrap()
+}
+
+/// Reading a page costs one pass over the file's list of directories, where the codec's
+/// `decode_tiff_page` makes two (the second for an orientation that is not applied here). On a
+/// file that is all directories the difference is the whole cost, so the page reader used for
+/// conversion must come out clearly faster than that function on the same pages; the two give
+/// the same image. Should the codec learn to decode from a directory already found, both become
+/// cheap and this comparison goes with [`tiff_page_as_stored`].
+#[test]
+fn a_tiff_page_is_read_with_one_pass_over_the_directories() {
+    let tif = one_pixel_pages_tiff(600);
+    let info = craft_image_codecs::tiff_info(&tif).unwrap();
+    assert_eq!(info.page_count(), 600);
+    let opts = craft_image_codecs::DecodeOptions { keep_orientation: true, ..Default::default() };
+    let twice = craft_image_codecs::decode_tiff_page(&tif, 599, &opts).unwrap();
+    let once = tiff_page_as_stored(&tif, 599, &opts.limits).unwrap();
+    assert_eq!((once.dimensions(), once.layout(), once.data()), (twice.dimensions(), twice.layout(), twice.data()));
+    // The best of a few runs each, so a busy machine does not decide.
+    let best = |read: &dyn Fn(usize)| {
+        (0..5)
+            .map(|_| {
+                let t = std::time::Instant::now();
+                (0..600).for_each(read);
+                t.elapsed()
+            })
+            .min()
+            .unwrap()
+    };
+    let two_passes = best(&|i| drop(std::hint::black_box(craft_image_codecs::decode_tiff_page(&tif, i, &opts).unwrap())));
+    let one_pass = best(&|i| drop(std::hint::black_box(tiff_page_as_stored(&tif, i, &opts.limits).unwrap())));
+    assert!(one_pass.as_secs_f64() < 0.8 * two_passes.as_secs_f64(), "one pass took {one_pass:?}, two took {two_passes:?}");
+    assert_eq!(tiff_pages("many.tif", &tif, usize::MAX).unwrap().len(), 600);
+}
+
 /// A one-pixel GIF on a `w`×`h` logical screen: the decoder paints it on a canvas that size.
 fn gif_on_screen(w: u16, h: u16) -> Vec<u8> {
     let mut gif = b"GIF89a".to_vec();

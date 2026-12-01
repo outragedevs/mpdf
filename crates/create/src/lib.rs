@@ -594,6 +594,50 @@ fn tiff_document_pages(info: &craft_image_codecs::TiffInfo) -> impl Iterator<Ite
     info.pages.iter().enumerate().filter(|(_, p)| p.parent.is_none() && p.kind == craft_image_codecs::TiffPageKind::Page)
 }
 
+/// Page `page` (an index into [`craft_image_codecs::tiff_info`]'s list) of a TIFF as stored, not
+/// turned for its Orientation tag: the pixels, layout, resolution and warnings
+/// [`craft_image_codecs::decode_tiff_page`] gives with `keep_orientation`, held to the same
+/// `limits` as a whole image.
+///
+/// That function finds the page by listing every directory of the file, and lists them all a
+/// second time for an orientation it then does not apply; called once a page, a scan of n pages
+/// costs 2·n² directory visits. The codec offers no decode from a directory already found, so
+/// the list is still read once for each page here ([`craft_image_codecs::TiffBands::open`]), but
+/// not twice. The bands it decodes are put together into the one image the page is embedded
+/// from; the extra samples of a page (spot channels), which nothing here embeds, are not read.
+fn tiff_page_as_stored(
+    bytes: &[u8],
+    page: usize,
+    limits: &craft_image_codecs::Limits,
+) -> Result<craft_image_codecs::Image, craft_image_codecs::CodecError> {
+    use craft_image_codecs::CodecError;
+    let mut bands = craft_image_codecs::TiffBands::open(bytes, Some(page), limits)?;
+    let (w, h) = bands.dimensions();
+    let (layout, sample) = (bands.layout(), bands.sample_type());
+    // On 64-bit targets the bands are held to `max_alloc` one group at a time; the page is kept
+    // whole, so the whole of it must fit.
+    limits.check(w, h, layout, sample)?;
+    let row =
+        (w as usize).checked_mul(layout.channels().saturating_mul(sample.bytes())).ok_or_else(|| CodecError::LimitExceeded("image size".into()))?;
+    let len = row.checked_mul(h as usize).ok_or_else(|| CodecError::LimitExceeded("image size".into()))?;
+    let mut data = Vec::new();
+    data.try_reserve_exact(len).map_err(|_| CodecError::LimitExceeded(format!("{len} bytes do not fit in memory")))?;
+    // Rows the file does not have stay empty, as in a whole-image decode.
+    data.resize(len, 0);
+    bands.decode(|x, y, group: &craft_image_codecs::Image| -> Result<(), CodecError> {
+        // Bands as stored are full rows, top to bottom.
+        let at = (y as usize).checked_mul(row).filter(|_| x == 0 && group.width() == w);
+        let rows = at.and_then(|at| data.get_mut(at..at.checked_add(group.data().len())?));
+        rows.ok_or_else(|| CodecError::InvalidImage("a band of the TIFF lies outside its image".into()))?.copy_from_slice(group.data());
+        Ok(())
+    })?;
+    let mut img = craft_image_codecs::Image::from_raw(w, h, layout, sample, data)?;
+    img.icc = bands.icc.take();
+    img.meta = std::mem::take(&mut bands.meta);
+    img.warnings = std::mem::take(&mut bands.warnings);
+    Ok(img)
+}
+
 /// The first `wanted` pages of a TIFF (multi-page scans become multi-page PDFs).
 fn tiff_pages(name: &str, bytes: &[u8], wanted: usize) -> Result<Vec<Embedded>, CreateError> {
     tiff_pages_within(name, bytes, wanted, MAX_DECODED_TOTAL)
@@ -624,7 +668,7 @@ fn tiff_pages_within(name: &str, bytes: &[u8], wanted: usize, budget: usize) -> 
         if out.len() >= wanted {
             break;
         }
-        let img = craft_image_codecs::decode_tiff_page(bytes, idx, &opts).map_err(|e| bad(e.to_string()))?;
+        let img = tiff_page_as_stored(bytes, idx, &opts.limits).map_err(|e| bad(e.to_string()))?;
         // Strips or tiles the file does not have decode to an empty part of the page. Embedding
         // that would publish a damaged scan as a whole one: the file is refused, with the page.
         if cut_off(&img) {
