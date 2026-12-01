@@ -321,6 +321,14 @@ impl Clicks {
     }
 }
 
+/// Escape drops the points clicked so far, unless a text field has the keyboard. Once a frame and
+/// not with a page's input, which waits while full screen has a page still coming in.
+pub(crate) fn escape(ctx: &egui::Context, keys: crate::page_keys::PageKeys, view: &mut DocView, doc: &Document) {
+    if doc.allows_annotation() && !ctx.egui_wants_keyboard_input() && keys.pressed(ctx, egui::Key::Escape) {
+        view.measure.cancel();
+    }
+}
+
 pub(crate) fn page_input(
     ui: &egui::Ui,
     clicks: Clicks,
@@ -344,9 +352,6 @@ pub(crate) fn page_input(
     }
     // Keys belong to a focused text field (the label, unit or viewport name) when there is one.
     let typing = ui.ctx().egui_wants_keyboard_input();
-    if !typing && cx.keys.pressed(ui.ctx(), egui::Key::Escape) {
-        state.cancel();
-    }
     let screen = |p: Point| {
         let v = info.user_to_view(p[0] as f32, p[1] as f32);
         xf.norm_to_screen(v[0] / xf.pw, v[1] / xf.ph)

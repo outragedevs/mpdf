@@ -1167,14 +1167,8 @@ fn paint_field_highlights(painter: &egui::Painter, xf: &PageXform, info: &DocInf
 /// placed, drawn, moved, resized or opened, and the press is ignored until the button is up. The
 /// frame of the release still belongs to the cancelled press.
 pub(super) fn cancel_on_escape(ctx: &egui::Context, view: &mut DocView, ptr: &PagePointer) {
-    // Over once the button is up and its release seen, or when a new press comes (its release and
-    // the next press can share a frame).
-    let new_press = matches!(ptr.edges.last(), Some(crate::page_pointer::Edge::Press(_)));
-    if view.press_cancelled && (new_press || !ptr.any_down && ptr.edges.is_empty()) {
-        view.press_cancelled = false;
-    }
-    if !view.press_cancelled && ptr.origin.is_some() && ptr.primary_down && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
-    {
+    view.press_cancelled = still_cancelled(view, ptr);
+    if escape_cancels_press(view, ptr) && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
         // A text selection being dragged goes with its drag: the markup, redaction or Replace
         // Text that its end would make is not made.
         if view.selection_drag {
@@ -1182,5 +1176,46 @@ pub(super) fn cancel_on_escape(ctx: &egui::Context, view: &mut DocView, ptr: &Pa
         }
         view.cancel_pointer_gestures();
         view.press_cancelled = true;
+        view.presses_cancelled = view.presses_cancelled.wrapping_add(1);
+    }
+}
+
+/// Escape ends what the page tools hold on no press of theirs. Here and not with each page's input,
+/// so that a page full screen doesn't show yet ([`veiled`]) keeps no Escape from it: the one
+/// pressed then ended nothing and left full screen with the measurement or crop still standing.
+pub(super) fn escape_modes(ctx: &egui::Context, view: &mut DocView, frame: &PageFrame<'_>) {
+    let PageEnv { can_modify, doc, keys, tool, .. } = frame.env;
+    // A press Escape cancelled, this frame's included, has had it.
+    if view.press_cancelled {
+        return;
+    }
+    match tool {
+        QuickTool::Measure(_) => crate::measure_ui::escape(ctx, keys, view, doc),
+        QuickTool::EditText if can_modify && !view.objects.input_blocked() => {
+            crate::edit_text_ui::crop_escape(ctx, keys, view, frame.ptr.any_down);
+        }
+        _ => {}
+    }
+}
+
+/// Whether the press the pages hold, or held last, is one Escape cancelled: over once the button is
+/// up and its release seen, or when a new press comes (its release and the next press can share a
+/// frame).
+fn still_cancelled(view: &DocView, ptr: &PagePointer) -> bool {
+    let new_press = matches!(ptr.edges.last(), Some(crate::page_pointer::Edge::Press(_)));
+    view.press_cancelled && !new_press && (ptr.any_down || !ptr.edges.is_empty())
+}
+
+/// Whether an Escape in the frame of `ptr` cancels a press ([`cancel_on_escape`]). The one answer,
+/// for the pages and for what has to know before them ([`DocView::holds_press_for_escape`]).
+fn escape_cancels_press(view: &DocView, ptr: &PagePointer) -> bool {
+    !still_cancelled(view, ptr) && ptr.origin.is_some() && ptr.primary_down
+}
+
+impl DocView {
+    /// Whether this view's pages will cancel a press on an Escape of this frame
+    /// ([`cancel_on_escape`]), asked before they are drawn. `modal`: a dialog is open.
+    pub(crate) fn holds_press_for_escape(&self, ctx: &egui::Context, modal: bool) -> bool {
+        self.page_widget.and_then(|id| PagePointer::before_pages(ctx, id, modal)).is_some_and(|ptr| escape_cancels_press(self, &ptr))
     }
 }

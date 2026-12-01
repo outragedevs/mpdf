@@ -798,6 +798,8 @@ pub struct DocView {
     /// Escape cancelled the press the pages hold: the page ignores it until the button is up, so
     /// its release neither clicks nor ends a drag.
     pub(crate) press_cancelled: bool,
+    /// How many presses Escape cancelled: one more tells that an Escape did.
+    pub(crate) presses_cancelled: usize,
     /// A non-edit action requested by the organize toolbar, handled by the app.
     pub pending_action: Option<ViewAction>,
     /// The grid gap the next inserted files go to (set by a "+" between pages); otherwise they
@@ -1222,6 +1224,7 @@ impl DocView {
             router: Default::default(),
             menu_for: None,
             press_cancelled: false,
+            presses_cancelled: 0,
         }
     }
 
@@ -2000,6 +2003,7 @@ fn draw_pages(
         draw_page(ui, view, &mut frame, i);
     }
     page_input::finish_text_selection(view, &frame);
+    page_input::escape_modes(ui.ctx(), view, &frame);
     let PageFrame {
         wanted,
         visible_now,

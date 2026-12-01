@@ -282,13 +282,12 @@ impl DocView {
             self.pending_pick.is_some(),
             marquee,
             fields,
-            self.press_cancelled,
             self.pending_edit.is_some(),
             self.pending_action.is_some(),
         ]
         .into_iter()
         .map(usize::from)
-        .chain([self.measure.points.len(), self.selected.len()])
+        .chain([self.measure.points.len(), self.selected.len(), self.presses_cancelled])
         .collect()
     }
 

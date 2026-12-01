@@ -58,7 +58,17 @@ impl PagePointer {
     /// The pointer for `resp`, the content widget that holds every page, allocated in `ui`, while
     /// a dialog is open over the window or not (`modal`).
     pub(crate) fn read(ui: &egui::Ui, resp: &egui::Response, modal: bool) -> Self {
-        let (at, origin, edges, released, primary_down, any_down, modifiers) = ui.input(|i| {
+        Self::of(ui.ctx(), resp, modal)
+    }
+
+    /// The pointer this frame for the content widget `id`, where it was last frame: for what comes
+    /// before the pages are drawn. `None` when it was not drawn then.
+    pub(crate) fn before_pages(ctx: &egui::Context, id: egui::Id, modal: bool) -> Option<Self> {
+        ctx.read_response(id).map(|resp| Self::of(ctx, &resp, modal))
+    }
+
+    fn of(ctx: &egui::Context, resp: &egui::Response, modal: bool) -> Self {
+        let (at, origin, edges, released, primary_down, any_down, modifiers) = ctx.input(|i| {
             (
                 i.pointer.interact_pos(),
                 i.pointer.press_origin(),
@@ -74,9 +84,8 @@ impl PagePointer {
         // pointer is outside the window. With a dialog open only a drag counts, up to the frame
         // it stops: on the frame one opens egui still gives the pages a press that lands under
         // it, and its click.
-        let layer = ui.layer_id();
-        let on_top =
-            |p: &Pos2| !modal && !dragged_elsewhere(ui, resp) && resp.contains_pointer() && ui.ctx().layer_id_at(*p).is_none_or(|l| l == layer);
+        let layer = resp.layer_id;
+        let on_top = |p: &Pos2| !modal && !dragged_elsewhere(ctx, resp) && resp.contains_pointer() && ctx.layer_id_at(*p).is_none_or(|l| l == layer);
         let press_origin = origin.or_else(|| first_press(&edges));
         let held =
             resp.dragged() || resp.drag_stopped() || (!modal && (resp.interact_pointer_pos().is_some() || press_origin.is_some_and(|p| on_top(&p))));
@@ -102,8 +111,7 @@ impl PagePointer {
 /// Whether egui gives the drag to a widget that is not the pages' (a panel's tab, a floating panel's
 /// grip): egui hovers nothing else until it stops, though it still reports the pages under the
 /// pointer. A widget on the pages (a form field's editor) keeps them.
-fn dragged_elsewhere(ui: &egui::Ui, resp: &egui::Response) -> bool {
-    let ctx = ui.ctx();
+fn dragged_elsewhere(ctx: &egui::Context, resp: &egui::Response) -> bool {
     ctx.dragged_id().is_some_and(|id| {
         id != resp.id && !ctx.read_response(id).is_some_and(|r| r.layer_id == resp.layer_id && resp.interact_rect.contains_rect(r.interact_rect))
     })

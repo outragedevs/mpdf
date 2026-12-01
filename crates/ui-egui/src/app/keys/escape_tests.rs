@@ -54,7 +54,22 @@ fn harness_on(doc: Doc) -> Harness<'static, PdfCraftApp> {
     h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::L);
     h.run_steps(6);
     assert!(h.state().full_screen, "the harness is in full screen");
+    page_comes_in(&mut h);
     h
+}
+
+/// Waits until full screen shows its page, which the render workers may be slow with: before
+/// that the page takes no pointer, so no press can be set up on it.
+fn page_comes_in(h: &mut Harness<'static, PdfCraftApp>) {
+    let shown = |app: &PdfCraftApp| app.views[0].presenter.settled_on(app.views[0].current);
+    for _ in 0..2000 {
+        if shown(h.state()) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        h.step();
+    }
+    assert!(shown(h.state()), "the page never came in");
 }
 
 /// What the pages hold, and whether they still hold it.
@@ -325,6 +340,7 @@ const CASES: &[Case] = &[
             app.left = crate::LeftPanel::Tool("form");
             app.left_open = true;
             h.run_steps(2);
+            page_comes_in(h);
             // The page's corner, where no field is.
             let from = h.state().views[0].page_screen_rect(0).expect("on screen").left_top() + egui::vec2(6.0, 6.0);
             h.event(egui::Event::PointerMoved(from));
@@ -376,6 +392,59 @@ fn esc_in_full_screen_ends_what_the_pages_hold_first() {
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The same while full screen has its page still coming in (a page turned to, or one the renderer
+/// is slow with): the page takes no pointer then, and Esc still ends what the pages hold. A
+/// measurement and a picture's crop stayed, and full screen left instead.
+#[test]
+fn esc_in_full_screen_ends_what_the_pages_hold_while_the_page_comes_in() {
+    let mut wrong = Vec::new();
+    for case in CASES {
+        let mut h = harness_on(case.doc);
+        (case.set)(&mut h);
+        h.run_steps(2);
+        if !(case.held)(h.state()) {
+            wrong.push(format!("{}: could not be set up", case.name));
+            continue;
+        }
+        h.state_mut().views[0].presenter = Default::default();
+        h.key_press(egui::Key::Escape);
+        h.run_steps(1);
+        if (case.held)(h.state()) {
+            wrong.push(format!("{}: the first Esc did not end it", case.name));
+        }
+        h.run_steps(2);
+        if !h.state().full_screen {
+            wrong.push(format!("{}: the first Esc left full screen", case.name));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A press begun in the frame of the Esc, right after the release of one that Esc cancelled
+/// before: the new press is the pages', the Esc cancels it, and full screen stays.
+#[test]
+fn esc_with_a_fresh_press_after_a_cancelled_one_cancels_the_press() {
+    let mut h = harness();
+    h.state_mut().quick_tool = QuickTool::Hand;
+    h.run_steps(1);
+    let at = h.state().views[0].viewport_rect().center();
+    let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    let escape = egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+    let frame = |h: &mut Harness<'static, PdfCraftApp>, events: Vec<egui::Event>| {
+        h.input_mut().events.extend(events);
+        h.step();
+    };
+    frame(&mut h, vec![egui::Event::PointerMoved(at), button(true)]);
+    frame(&mut h, vec![escape.clone()]);
+    assert!(h.state().views[0].press_cancelled && h.state().full_screen);
+    assert_eq!(h.state().views[0].presses_cancelled, 1);
+    frame(&mut h, vec![button(false), button(true), escape.clone()]);
+    assert_eq!(h.state().views[0].presses_cancelled, 2, "the fresh press was cancelled");
+    assert!(h.state().full_screen, "and the Esc did nothing else");
+    frame(&mut h, vec![escape]);
+    assert!(!h.state().full_screen, "nothing is left to cancel");
 }
 
 /// Whatever the pages hold, however it was put there, Esc never does nothing: either something on

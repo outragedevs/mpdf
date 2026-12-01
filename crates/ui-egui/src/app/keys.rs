@@ -146,8 +146,7 @@ impl PdfCraftApp {
         if view.organize {
             return !view.selected.is_empty() && doc.is_some_and(|d| d.allows_assembly());
         }
-        let held = !view.press_cancelled
-            && ctx.input(|i| i.pointer.primary_down() && i.pointer.press_origin().is_some_and(|origin| view.viewport_rect().contains(origin)));
+        let held = view.holds_press_for_escape(ctx, self.modal_open());
         let editing_content =
             (self.left_open && self.left == LeftPanel::Tool("edit")) || matches!(self.quick_tool, QuickTool::AddText | QuickTool::EditText);
         // As `content_ui::keys` reads it: not while its text is being typed (asked above) or a
