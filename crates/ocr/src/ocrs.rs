@@ -211,8 +211,8 @@ impl Ocr {
 
     /// The words in a page, `rgb` (1 or 3 bytes per pixel) prepared as `page`. A page at least
     /// twice the detector's input along an axis whose text is small once shrunk to that input
-    /// ([`crate::pitch`]) is detected in overlapping tiles ([`crate::tiles`]), each word kept by the
-    /// tile whose core holds its centre and moved back to page pixels.
+    /// ([`crate::pitch`]) is detected in overlapping tiles ([`crate::tiles`]), each word moved
+    /// back to page pixels and kept once ([`page_words`]).
     fn detect_words(&self, rgb: &[u8], width: u32, height: u32, page: &ocrs::OcrInput) -> Result<Vec<RotatedRect>, OcrError> {
         let err = |e: &dyn std::fmt::Display| OcrError::Recognize(e.to_string());
         let tiles = self.detector_input.map(|input| crate::tiles::tiles(width, height, input)).unwrap_or_default();
@@ -225,23 +225,37 @@ impl Ocr {
         if !crate::pitch::lines(rgb, width, height, channels, input).wants_tiles() {
             return self.engine.detect_words(page).map_err(|e| err(&e));
         }
-        let mut words = Vec::new();
+        let mut found = Vec::with_capacity(tiles.len());
         for tile in &tiles {
             let pixels = crate::tiles::crop(rgb, width, channels, tile.crop)
                 .ok_or_else(|| OcrError::Recognize("a detection tile lies outside the page".into()))?;
             let source = ocrs::ImageSource::from_bytes(&pixels, (tile.width(), tile.height())).map_err(|e| err(&e))?;
             let input = self.engine.prepare_input(source).map_err(|e| err(&e))?;
-            let (dx, dy) = (tile.crop[0] as f32, tile.crop[1] as f32);
-            for word in self.engine.detect_words(&input).map_err(|e| err(&e))? {
-                let centre = word.center();
-                let (x, y) = (centre.x + dx, centre.y + dy);
-                if tile.owns(x, y) {
-                    words.push(RotatedRect::new(rten_imageproc::PointF::from_yx(y, x), word.up_axis(), word.width(), word.height()));
-                }
-            }
+            found.push((*tile, self.engine.detect_words(&input).map_err(|e| err(&e))?));
         }
-        Ok(words)
+        Ok(page_words(&found))
     }
+}
+
+/// The words of a page from what each of its tiles found (in the tile's own pixels): moved to
+/// page pixels, and each kept once. The tile whose cell holds a word's centre keeps it; what
+/// another tile found is kept too unless it is a word already kept ([`crate::tiles::kept`]), so
+/// a word that only the tile reaching over the cut found is not lost.
+fn page_words(found: &[(crate::tiles::Tile, Vec<RotatedRect>)]) -> Vec<RotatedRect> {
+    let mut words = Vec::new();
+    let mut seen = Vec::new();
+    for (tile, in_tile) in found {
+        let (dx, dy) = (tile.crop[0] as f32, tile.crop[1] as f32);
+        for word in in_tile {
+            let centre = word.center();
+            let (x, y) = (centre.x + dx, centre.y + dy);
+            let word = RotatedRect::new(rten_imageproc::PointF::from_yx(y, x), word.up_axis(), word.width(), word.height());
+            seen.push(crate::tiles::Seen { corners: word.corners().map(|p| [p.x, p.y]), owned: tile.owns(x, y) });
+            words.push(word);
+        }
+    }
+    let kept = crate::tiles::kept(&seen);
+    words.into_iter().zip(kept).filter_map(|(word, kept)| kept.then_some(word)).collect()
 }
 
 /// The detection model's input size, (width, height) pixels, if its input is an NCHW image of a
@@ -304,6 +318,31 @@ mod tests {
     use rten_imageproc::{PointF, Vec2};
 
     use super::*;
+
+    /// A page cut into four tiles: a word a tile finds in its reach into a neighbour is the
+    /// neighbour's to keep, and was dropped whether the neighbour found it or not.
+    #[test]
+    fn a_word_found_only_from_across_a_cut_reaches_the_page() {
+        let tiles = crate::tiles::tiles(2480, 3508, (600, 800));
+        let word = |tile: &crate::tiles::Tile, x: f32, y: f32, w: f32| {
+            let (dx, dy) = (tile.crop[0] as f32, tile.crop[1] as f32);
+            RotatedRect::new(PointF::from_yx(y - dy, x - dx), Vec2::from_yx(-1.0, 0.0), w, 30.0)
+        };
+        let centres = |found: &[(crate::tiles::Tile, Vec<RotatedRect>)]| {
+            page_words(found).iter().map(|w| (w.center().x.round(), w.center().y.round(), w.width())).collect::<Vec<_>>()
+        };
+        // The cut between the left and the right tiles is at 1240; the left one sees up to 1340.
+        let (left, right) = (tiles[0], tiles[1]);
+        // Only the left tile finds the word centred at 1290, in the right tile's cell.
+        assert_eq!(centres(&[(left, vec![word(&left, 1290.0, 500.0, 80.0)]), (right, vec![])]), [(1290.0, 500.0, 80.0)]);
+        // Both find it: the right tile's box is the one kept.
+        let both = [(left, vec![word(&left, 1290.0, 500.0, 80.0)]), (right, vec![word(&right, 1291.0, 501.0, 84.0)])];
+        assert_eq!(centres(&both), [(1291.0, 501.0, 84.0)]);
+        // A word in its own tile's cell is kept as before, next to one from across the cut.
+        let apart =
+            [(left, vec![word(&left, 600.0, 500.0, 80.0), word(&left, 1290.0, 500.0, 80.0)]), (right, vec![word(&right, 1400.0, 500.0, 80.0)])];
+        assert_eq!(centres(&apart), [(600.0, 500.0, 80.0), (1290.0, 500.0, 80.0), (1400.0, 500.0, 80.0)]);
+    }
 
     /// A found line is widened by fractions of its word height: every word above and below, the
     /// first and the last word along the line; the box returned is the line's before.
