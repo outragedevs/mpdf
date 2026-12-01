@@ -252,7 +252,8 @@ impl Ocr {
 /// The words of a page from what each of its tiles found (in the tile's own pixels): moved to
 /// page pixels, and each kept once. The tile whose cell holds a word's centre keeps it; what
 /// another tile found is kept too unless it is a word already kept ([`crate::tiles::kept`]), so
-/// a word that only the tile reaching over the cut found is not lost.
+/// a word that only the tile reaching over the cut found is not lost. A word two tiles each
+/// keep, its centre on either side of the cut between them, is kept once.
 fn page_words(found: &[(crate::tiles::Tile, Vec<RotatedRect>)]) -> Vec<RotatedRect> {
     let (words, seen) = in_page_pixels(found);
     let kept = crate::tiles::kept(&seen);
@@ -264,13 +265,13 @@ fn page_words(found: &[(crate::tiles::Tile, Vec<RotatedRect>)]) -> Vec<RotatedRe
 fn in_page_pixels(found: &[(crate::tiles::Tile, Vec<RotatedRect>)]) -> (Vec<RotatedRect>, Vec<crate::tiles::Seen>) {
     let mut words = Vec::new();
     let mut seen = Vec::new();
-    for (tile, in_tile) in found {
+    for (at, (tile, in_tile)) in found.iter().enumerate() {
         let (dx, dy) = (tile.crop[0] as f32, tile.crop[1] as f32);
         for word in in_tile {
             let centre = word.center();
             let (x, y) = (centre.x + dx, centre.y + dy);
             let word = RotatedRect::new(rten_imageproc::PointF::from_yx(y, x), word.up_axis(), word.width(), word.height());
-            seen.push(crate::tiles::Seen { corners: word.corners().map(|p| [p.x, p.y]), owned: tile.owns(x, y) });
+            seen.push(crate::tiles::Seen { corners: word.corners().map(|p| [p.x, p.y]), tile: at, owned: tile.owns(x, y) });
             words.push(word);
         }
     }
@@ -357,6 +358,9 @@ mod tests {
         // Both find it: the right tile's box is the one kept.
         let both = [(left, vec![word(&left, 1290.0, 500.0, 80.0)]), (right, vec![word(&right, 1291.0, 501.0, 84.0)])];
         assert_eq!(centres(&both), [(1291.0, 501.0, 84.0)]);
+        // Each tile finds the word on the cut with its centre on its own side: once, the larger.
+        let straddling = [(left, vec![word(&left, 1235.0, 500.0, 110.0)]), (right, vec![word(&right, 1247.0, 501.0, 114.0)])];
+        assert_eq!(centres(&straddling), [(1247.0, 501.0, 114.0)]);
         // A word in its own tile's cell is kept as before, next to one from across the cut.
         let apart =
             [(left, vec![word(&left, 600.0, 500.0, 80.0), word(&left, 1290.0, 500.0, 80.0)]), (right, vec![word(&right, 1400.0, 500.0, 80.0)])];
@@ -368,7 +372,8 @@ mod tests {
     /// right tiles. Nothing a tile found is missing from the page's words: each of its boxes is
     /// kept, or is a word that is kept. With only the owning tile's boxes kept this fails: on
     /// this page the detector finds words, and pieces of words, near the cut from one side only.
-    /// And no word found from across a cut is one the page already has.
+    /// And no word found from across a cut is one the page already has, nor do two tiles keep
+    /// the same word.
     #[test]
     fn what_any_tile_finds_reaches_a_tiled_page() {
         let Some(models) = Models::find() else {
@@ -398,6 +403,10 @@ mod tests {
                 assert!(!twice, "a word from across a cut is on the page already: {:?}", one.corners);
             }
         }
+        let twice =
+            |i: usize, j: usize| kept[i] && kept[j] && seen[i].tile != seen[j].tile && crate::tiles::same_word(&seen[i].corners, &seen[j].corners);
+        let doubled = (0..seen.len()).flat_map(|i| (i + 1..seen.len()).map(move |j| (i, j))).filter(|&(i, j)| twice(i, j)).count();
+        assert_eq!(doubled, 0, "two tiles keep the same word");
     }
 
     /// A found line is widened by fractions of its word height: every word above and below, the

@@ -7,7 +7,9 @@
 //! that a word on a cut is whole in one of them. Words are detected tile by tile. A word seen
 //! twice in an overlap counts once: the tile whose core cell holds its centre keeps it, and
 //! what another tile found of the same word is dropped ([`kept`]). A word that only the other
-//! tile found stays. Lines are then formed and recognised on the whole page, as without tiles.
+//! tile found stays. Where two tiles each place the centre of one word in their own cell, the
+//! larger of their boxes stays. Lines are then formed and recognised on the whole page, as
+//! without tiles.
 //! Only a page whose text is small once shrunk is tiled; [`crate::pitch`] decides.
 
 /// How far a tile reaches past its core cell into each neighbour, as a fraction of the page along
@@ -58,6 +60,8 @@ pub(crate) const SAME_WORD: f32 = 0.5;
 pub(crate) struct Seen {
     /// Its corners, in order round the box.
     pub corners: [[f32; 2]; 4],
+    /// Which of the page's tiles found it: its place among them.
+    pub tile: usize,
     /// Whether the tile that found it owns its centre ([`Tile::owns`]).
     pub owned: bool,
 }
@@ -111,19 +115,40 @@ pub(crate) fn same_word(a: &[[f32; 2]; 4], b: &[[f32; 2]; 4]) -> bool {
 
 /// Which of the boxes the tiles of a page found are kept, one answer for each of `seen`.
 ///
-/// A box its tile owns is kept, as it always was. A box found in a tile's reach into its
-/// neighbour was dropped, on the grounds that the neighbour finds the word too. It does not
-/// always: the two tiles are different pictures to the detector, and a word that only the
-/// reaching tile found was lost. So such a box is a candidate, and dropped only if a kept box
-/// is the same word ([`same_word`]). Of two candidates for one word (two tiles reach into a
-/// third at a corner of the page's cuts) the larger is kept, which is the whole word where the
-/// other is a piece of it. A candidate with a corner that is no number is dropped.
+/// A box its tile owns is kept, unless another tile owns the same word ([`same_word`]) too.
+/// Two tiles are different pictures to the detector, and their boxes of one word differ: where
+/// the centre of one lies left of the cut and the centre of the other right of it, each tile
+/// owns its own, and both went on to be recognised, the word twice on the page. Of such boxes
+/// the larger is kept, which is the whole word where the other is a piece of it or one word of
+/// two that the other tile found as one; of two of the same size, the one of the earlier tile,
+/// then the earlier in `seen`, so the answer never depends on anything but the boxes. Boxes of
+/// one tile are never compared with each other: what the detector finds in one picture stays
+/// as it is, as on a page read whole.
+///
+/// A box found in a tile's reach into its neighbour was dropped, on the grounds that the
+/// neighbour finds the word too. It does not always, and a word that only the reaching tile
+/// found was lost. So such a box is a candidate, and dropped only if a kept box is the same
+/// word. Of two candidates for one word (two tiles reach into a third at a corner of the
+/// page's cuts) the larger is kept. A candidate with a corner that is no number is dropped.
 pub(crate) fn kept(seen: &[Seen]) -> Vec<bool> {
-    let mut keep: Vec<bool> = seen.iter().map(|s| s.owned).collect();
-    let mut candidates: Vec<(usize, &Seen)> =
-        seen.iter().enumerate().filter(|(_, s)| !s.owned && s.corners.iter().flatten().all(|v| v.is_finite())).collect();
-    candidates.sort_by(|a, b| area(&b.1.corners).abs().total_cmp(&area(&a.1.corners).abs()));
-    for (at, candidate) in candidates {
+    // Largest first, then by tile; the sort is stable, so the boxes of one size that one tile
+    // found stay in the order of `seen`.
+    let largest_first = |owned: bool| {
+        let mut boxes: Vec<(usize, &Seen)> =
+            seen.iter().enumerate().filter(|(_, s)| s.owned == owned && s.corners.iter().flatten().all(|v| v.is_finite())).collect();
+        boxes.sort_by(|a, b| area(&b.1.corners).abs().total_cmp(&area(&a.1.corners).abs()).then(a.1.tile.cmp(&b.1.tile)));
+        boxes
+    };
+    // An owned box with a corner that is no number is the same word as nothing, and is kept as
+    // it was: the lines formed from the words leave it out.
+    let mut keep: Vec<bool> = seen.iter().map(|s| s.owned && !s.corners.iter().flatten().all(|v| v.is_finite())).collect();
+    for (at, owned) in largest_first(true) {
+        let known = seen.iter().zip(&keep).any(|(other, &kept)| kept && other.tile != owned.tile && same_word(&owned.corners, &other.corners));
+        if let (false, Some(keep)) = (known, keep.get_mut(at)) {
+            *keep = true;
+        }
+    }
+    for (at, candidate) in largest_first(false) {
         let known = seen.iter().zip(&keep).any(|(other, &kept)| kept && same_word(&candidate.corners, &other.corners));
         if let (false, Some(keep)) = (known, keep.get_mut(at)) {
             *keep = true;
@@ -271,9 +296,39 @@ mod tests {
         assert!(t.iter().all(|tile| !tile.owns(f32::NAN, 10.0) && !tile.owns(10.0, f32::INFINITY)));
     }
 
-    /// An upright box.
+    /// An upright box: of the tile right of the cut when it owns its centre, of the left one,
+    /// reaching over the cut, when it does not.
     fn upright(l: f32, t: f32, r: f32, b: f32, owned: bool) -> Seen {
-        Seen { corners: [[l, t], [r, t], [r, b], [l, b]], owned }
+        Seen { corners: [[l, t], [r, t], [r, b], [l, b]], tile: usize::from(owned), owned }
+    }
+
+    /// Two tiles each find a word that lies on the cut between them (at 1240), and each puts
+    /// its centre on its own side: both boxes were owned, both kept, and the word was
+    /// recognised twice. The larger is kept, whichever tile found it and whichever comes first.
+    #[test]
+    fn a_word_two_tiles_both_own_is_kept_once() {
+        let of = |tile: usize, l: f32, r: f32| Seen { tile, ..upright(l, 100.0, r, 130.0, true) };
+        // Centres at 1235 and 1247: one word, 4 pixels apart at each end bar the left's reach.
+        let (left, right) = (of(0, 1180.0, 1290.0), of(1, 1190.0, 1304.0));
+        assert_eq!(kept(&[left, right]), [false, true]);
+        assert_eq!(kept(&[right, left]), [true, false]);
+        // The left tile finds two words as one box, the right one only the second of them.
+        let (pair, second) = (of(0, 1100.0, 1300.0), of(1, 1210.0, 1300.0));
+        assert_eq!(kept(&[pair, second]), [true, false]);
+        // The same size: the earlier tile's, in either order.
+        let (a, b) = (of(0, 1180.0, 1290.0), of(1, 1185.0, 1295.0));
+        assert_eq!(kept(&[a, b]), [true, false]);
+        assert_eq!(kept(&[b, a]), [false, true]);
+        // What a third tile found of the word from across a cut is dropped against the one kept.
+        let reach = Seen { tile: 2, owned: false, ..of(2, 1186.0, 1296.0) };
+        assert_eq!(kept(&[left, reach, right]), [false, false, true]);
+        // Neighbouring words on the line, one each side of the cut, their padding touching:
+        // two words. And overlapping boxes of one tile stay as the detector found them.
+        assert_eq!(kept(&[of(0, 1150.0, 1242.0), of(1, 1238.0, 1330.0)]), [true, true]);
+        assert_eq!(kept(&[of(0, 1180.0, 1290.0), of(0, 1190.0, 1304.0)]), [true, true]);
+        // A box with a corner that is no number matches nothing and is kept as it was.
+        let broken = Seen { corners: [[0.0, 0.0], [f32::NAN, 0.0], [10.0, 10.0], [0.0, 10.0]], tile: 1, owned: true };
+        assert_eq!(kept(&[left, broken]), [true, true]);
     }
 
     /// A word only the tile reaching over the cut found was dropped, because its centre lies in
@@ -335,7 +390,7 @@ mod tests {
         // Two lines at 45°, 20 pixels thick and 25 apart, 200 long.
         let line = |shift: f32, owned: bool| {
             let (dx, dy) = (shift * -0.707, shift * 0.707);
-            Seen { corners: [[dx, dy], [141.4 + dx, 141.4 + dy], [127.3 + dx, 155.5 + dy], [-14.1 + dx, 14.1 + dy]], owned }
+            Seen { corners: [[dx, dy], [141.4 + dx, 141.4 + dy], [127.3 + dx, 155.5 + dy], [-14.1 + dx, 14.1 + dy]], tile: usize::from(owned), owned }
         };
         assert_eq!(kept(&[line(0.0, true), line(25.0, false)]), [true, true]);
         assert_eq!(kept(&[line(0.0, true), line(3.0, false)]), [true, false]);
@@ -345,7 +400,7 @@ mod tests {
         assert_eq!(kept(&[line(0.0, true), turned]), [true, false]);
         let flat = upright(10.0, 10.0, 60.0, 10.0, false);
         assert_eq!(kept(&[upright(0.0, 0.0, 100.0, 20.0, true), flat]), [true, true]);
-        let broken = Seen { corners: [[0.0, 0.0], [f32::NAN, 0.0], [10.0, 10.0], [0.0, f32::INFINITY]], owned: false };
+        let broken = Seen { corners: [[0.0, 0.0], [f32::NAN, 0.0], [10.0, 10.0], [0.0, f32::INFINITY]], tile: 0, owned: false };
         assert_eq!(kept(&[broken, upright(0.0, 0.0, 100.0, 20.0, true)]), [false, true]);
         assert!(kept(&[]).is_empty());
     }
