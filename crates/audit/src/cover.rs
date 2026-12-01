@@ -1,12 +1,16 @@
 //! Walk page content streams and collect the rectangles they paint over the page.
 //!
 //! This is the geometric half of the faux-redaction audit: a filled rectangle (`re` + `f`) is the
-//! classic way a "redaction" is faked. A single closed `m`/`l` subpath whose four corners form
-//! a rectangle or a parallelogram is the same shape and counts too (#1510), as does a single
+//! classic way a "redaction" is faked. A closed `m`/`l` subpath whose four corners form
+//! a rectangle or a parallelogram is the same shape and counts too (#1510), as does an
 //! `m`/`l` segment stroked (`S`) wide enough to blot the text out ("marker" style, #2385). A
 //! shape that is turned or sheared on the page is kept with its corners, and covers what it
 //! paints, not the box around it. Other filled paths, bent strokes, shadings and images are out
 //! of scope.
+//!
+//! A path of several subpaths is looked at subpath by subpath: each rectangle in it is a
+//! cover, whatever else the same operator paints. Where rectangles of the page lie over each
+//! other the fill rule decides what they paint between them ([`Path::filled_shapes`]).
 //!
 //! The graphics state is followed as far as it decides what such a shape paints, and the rule
 //! throughout is: where the imaging model is simple it is followed exactly; where it is not,
@@ -270,14 +274,318 @@ impl PathBox {
     }
 }
 
-/// The path under construction, as far as the audit cares about it.
-enum Path {
-    Empty,
-    /// One `m`/`l` subpath, or a `re` rectangle by its corners, already mapped to user space;
-    /// `true` once closed (by `h`, or as `re` closes itself).
-    Lines(Vec<[f64; 2]>, bool),
-    /// Anything else: curves, a second subpath, a CTM change mid-path.
-    Other,
+/// The points one subpath keeps: a rectangle's four corners and a repeated start point.
+const SUB_POINTS: usize = 5;
+/// Rectangles painted over each other in one path that are worked out exactly
+/// ([`painted_union`]); more of them are each counted whole.
+const MAX_OVERLAPPING: usize = 16;
+/// Pairs of subpaths compared for one fill, to find the ones painted over each other; past it
+/// every rectangle among them is counted whole.
+const MAX_PAIRS: usize = 4_000_000;
+/// Pairs compared that cost as much as one operator, against [`MAX_OPS`].
+const PAIRS_PER_OP: usize = 64;
+
+/// One subpath of the path under construction, with its points already mapped to user space.
+#[derive(Clone, Copy)]
+struct Sub {
+    /// The points of a `plain` subpath, `len` of them. Of any other, the two corners of the
+    /// box that holds it (infinite when a point of it could not be read).
+    pts: [[f64; 2]; SUB_POINTS],
+    len: u8,
+    /// Straight lines between no more than [`SUB_POINTS`] readable points: `m`/`l`, or `re`.
+    plain: bool,
+    /// Closed by `h`, or as `re` closes itself.
+    closed: bool,
+}
+
+impl Sub {
+    fn at(p: [f64; 2]) -> Sub {
+        Sub { pts: [p; SUB_POINTS], len: 1, plain: true, closed: false }
+    }
+
+    /// A subpath whose extent is not known: it may lie over any other.
+    fn unknown() -> Sub {
+        Sub { pts: [[f64::NEG_INFINITY; 2], [f64::INFINITY; 2], [0.0; 2], [0.0; 2], [0.0; 2]], len: 2, plain: false, closed: false }
+    }
+
+    fn points(&self) -> &[[f64; 2]] {
+        self.pts.get(..usize::from(self.len)).unwrap_or_default()
+    }
+
+    /// The box that holds the subpath.
+    fn bbox(&self) -> [f64; 4] {
+        let mut b = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+        for [x, y] in self.points() {
+            b = [b[0].min(*x), b[1].min(*y), b[2].max(*x), b[3].max(*y)];
+        }
+        b
+    }
+
+    /// No longer `plain` (a curve, a sixth point): kept by its box, grown to hold `more`.
+    /// `None` is a point that could not be read.
+    fn grown(&self, more: Option<&[[f64; 2]]>) -> Sub {
+        let (Some(more), true) = (more, self.bbox().iter().all(|v| v.is_finite())) else { return Sub::unknown() };
+        let mut b = self.bbox();
+        for [x, y] in more {
+            b = [b[0].min(*x), b[1].min(*y), b[2].max(*x), b[3].max(*y)];
+        }
+        let mut sub = Sub::unknown();
+        (sub.pts[0], sub.pts[1]) = ([b[0], b[1]], [b[2], b[3]]);
+        sub
+    }
+
+    /// The shape a fill of this subpath paints by itself, if it is a rectangle, turned or
+    /// not. A fill closes the subpath (ISO 32000-2 §8.5.3.3), and a repeated start point is
+    /// dropped first.
+    fn shape(&self) -> Option<Shape> {
+        if !self.plain {
+            return None;
+        }
+        let mut pts = self.points();
+        if let [first, rest @ .., last] = pts
+            && rest.len() == 3
+            && (first[0] - last[0]).abs() <= EPS
+            && (first[1] - last[1]).abs() <= EPS
+        {
+            pts = pts.get(..4)?;
+        }
+        Shape::of(<[[f64; 2]; 4]>::try_from(pts).ok()?)
+    }
+
+    /// The way round the subpath runs: positive against the clock.
+    fn turn(&self) -> f64 {
+        let pts = self.points();
+        let twice: f64 =
+            (0..pts.len()).filter_map(|i| Some((pts.get(i)?, pts.get((i + 1) % pts.len())?))).map(|(p, q)| p[0] * q[1] - q[0] * p[1]).sum();
+        twice.signum()
+    }
+}
+
+/// The path under construction, as far as the audit cares about it: its subpaths, each a
+/// shape of its own (ISO 32000-2 §8.5.2.1). The points are mapped to user space as they are
+/// read, so a `cm` between them and the painting operator moves nothing that is drawn.
+#[derive(Default)]
+struct Path {
+    subs: Vec<Sub>,
+}
+
+impl Path {
+    /// `m`: a new subpath at `p` (`None`: not readable). A subpath of one point paints
+    /// nothing and is not kept.
+    fn move_to(&mut self, p: Option<[f64; 2]>) {
+        if self.subs.last().is_some_and(|last| last.plain && last.len == 1) {
+            self.subs.pop();
+        }
+        self.subs.push(p.map_or(Sub::unknown(), Sub::at));
+    }
+
+    /// `l`: a line to `p`. After a closed subpath it starts a new one at that one's first
+    /// point, which is the current point then (ISO 32000-2 §8.5.2.1, Table 58).
+    fn line_to(&mut self, p: Option<[f64; 2]>) {
+        let more = p.as_ref().map(std::slice::from_ref);
+        let next = match (self.subs.last_mut(), p) {
+            (Some(last), Some(p)) if last.plain && !last.closed => match last.pts.get_mut(usize::from(last.len)) {
+                Some(slot) => {
+                    *slot = p;
+                    last.len += 1;
+                    return;
+                }
+                None => last.grown(more),
+            },
+            (Some(last), Some(p)) if last.plain => {
+                let mut sub = Sub::at(last.pts[0]);
+                (sub.pts[1], sub.len) = (p, 2);
+                self.subs.push(sub);
+                return;
+            }
+            (Some(last), _) => last.grown(more),
+            // No current point to draw from.
+            (None, _) => Sub::unknown(),
+        };
+        self.replace_open(next);
+    }
+
+    /// `c`/`v`/`y`: a curve, held by its control `points`.
+    fn curve_to(&mut self, points: Option<&[[f64; 2]]>) {
+        let next = match self.subs.last() {
+            Some(last) if last.plain && last.closed => Sub::at(last.pts[0]).grown(points),
+            Some(last) => last.grown(points),
+            None => Sub::unknown(),
+        };
+        self.replace_open(next);
+    }
+
+    /// Put `next` in place of the last subpath when it continues it, after it when the last
+    /// one is closed and complete.
+    fn replace_open(&mut self, next: Sub) {
+        match self.subs.last_mut() {
+            Some(last) if !(last.plain && last.closed) => *last = next,
+            _ => self.subs.push(next),
+        }
+    }
+
+    /// `re`: a closed subpath with these corners (`None`: not readable).
+    fn rect(&mut self, corners: Option<[[f64; 2]; 4]>) {
+        let Some([a, b, c, d]) = corners else { return self.subs.push(Sub::unknown()) };
+        if self.subs.last().is_some_and(|last| last.plain && last.len == 1) {
+            self.subs.pop();
+        }
+        self.subs.push(Sub { pts: [a, b, c, d, a], len: 4, plain: true, closed: true });
+    }
+
+    /// `h`.
+    fn close(&mut self) {
+        if let Some(last) = self.subs.last_mut() {
+            last.closed = true;
+        }
+    }
+
+    /// The shapes a fill of this path paints, as far as they are rectangles, turned or not.
+    ///
+    /// Each subpath that is one is a cover by itself where no other subpath lies over it or
+    /// against it. Where subpaths lie over each other the fill rule decides what is painted,
+    /// and where they lie side by side they paint one area between them (ISO 32000-2
+    /// §8.5.3.3): the nonzero winding number rule paints where the subpaths running one way
+    /// round do not cancel those running the other, the even-odd rule (`even_odd`) where an
+    /// odd number of them lie. Rectangles of the page lying over each other are worked out by
+    /// that rule ([`painted_union`]). Anything else lying over a rectangle (a turned one, a
+    /// curve, a subpath that could not be read, more than [`MAX_OVERLAPPING`] rectangles, more
+    /// subpaths than [`MAX_PAIRS`] compares) may cut a hole in it that is not followed: the
+    /// rectangle is counted whole, never left out. `steps` counts the comparisons, as
+    /// operators.
+    fn filled_shapes(&self, even_odd: bool, steps: &mut usize) -> Vec<Shape> {
+        // A subpath with no extent paints nothing and lies over nothing (`>` is false for NaN).
+        let subs: Vec<(&Sub, [f64; 4])> = self.subs.iter().map(|sub| (sub, sub.bbox())).filter(|(_, b)| b[2] > b[0] && b[3] > b[1]).collect();
+        if let [(only, _)] = subs[..] {
+            return only.shape().into_iter().collect();
+        }
+        let whole = || subs.iter().filter_map(|(sub, _)| sub.shape()).collect();
+        // The subpaths lying over or against each other, in groups: swept from left to right.
+        let mut order: Vec<usize> = (0..subs.len()).collect();
+        order.sort_by(|a, b| key(&subs, *a).total_cmp(&key(&subs, *b)));
+        let mut group: Vec<usize> = (0..subs.len()).collect();
+        let mut pairs = 0usize;
+        for (at, &i) in order.iter().enumerate() {
+            let Some((_, a)) = subs.get(i) else { continue };
+            for &j in order.get(at + 1..).unwrap_or_default() {
+                let Some((_, b)) = subs.get(j) else { continue };
+                if b[0] > a[2] + EPS {
+                    break;
+                }
+                pairs += 1;
+                if pairs > MAX_PAIRS {
+                    *steps = steps.saturating_add(pairs / PAIRS_PER_OP);
+                    return whole();
+                }
+                if b[1] <= a[3] + EPS && a[1] <= b[3] + EPS {
+                    let (ri, rj) = (root(&mut group, i), root(&mut group, j));
+                    if let Some(slot) = group.get_mut(ri.max(rj)) {
+                        *slot = ri.min(rj);
+                    }
+                }
+            }
+        }
+        *steps = steps.saturating_add(pairs / PAIRS_PER_OP);
+        // Each group under its first subpath, in the order the subpaths were drawn.
+        let mut members: Vec<Vec<usize>> = vec![Vec::new(); subs.len()];
+        for i in 0..subs.len() {
+            let r = root(&mut group, i);
+            if let Some(m) = members.get_mut(r) {
+                m.push(i);
+            }
+        }
+        let mut out = Vec::new();
+        for member in members.iter().filter(|m| !m.is_empty()) {
+            let shapes = || member.iter().filter_map(|i| subs.get(*i)).map(|(sub, _)| (sub.shape(), sub.turn()));
+            let rects: Option<Vec<([f64; 4], f64)>> =
+                shapes().map(|(shape, turn)| shape.filter(|s| s.quad.is_none()).map(|s| (s.rect, turn))).collect();
+            match rects {
+                Some(rects) if member.len() > 1 && member.len() <= MAX_OVERLAPPING => {
+                    out.extend(painted_union(&rects, even_odd).into_iter().map(|rect| Shape { rect, quad: None }));
+                }
+                _ => out.extend(shapes().filter_map(|(shape, _)| shape)),
+            }
+        }
+        out
+    }
+
+    /// The shapes a stroke of this path paints: each subpath of one segment is stroked by
+    /// itself, and a dash pattern starts again with it (ISO 32000-2 §8.4.3.6).
+    fn stroked_shapes(&self, gs: &Gs, steps: &mut usize) -> Vec<Shape> {
+        let segments = self.subs.iter().filter(|sub| sub.plain).filter_map(|sub| <[[f64; 2]; 2]>::try_from(sub.points()).ok());
+        segments.flat_map(|segment| stroked_segment(segment, gs, steps)).collect()
+    }
+}
+
+/// The left edge of the box of the subpath at `i`, to sort by.
+fn key(subs: &[(&Sub, [f64; 4])], i: usize) -> f64 {
+    subs.get(i).map_or(f64::INFINITY, |(_, b)| b[0])
+}
+
+/// The first subpath of the group that `i` is in, with the way to it shortened.
+fn root(group: &mut [usize], mut i: usize) -> usize {
+    // A group points to a lower index, so the walk ends.
+    while let Some(&up) = group.get(i)
+        && up != i
+    {
+        if let (Some(above), Some(slot)) = (group.get(up).copied(), group.get_mut(i)) {
+            *slot = above;
+        }
+        i = up;
+    }
+    i
+}
+
+/// What a fill paints of rectangles of the page lying over each other, each given with the way
+/// round it runs, as the largest rectangles that fit in the painted area (they may overlap: a
+/// word hidden by two of the path's rectangles side by side lies under one of these). Under the
+/// nonzero winding number rule a point is painted when the rectangles around it running one way
+/// do not cancel those running the other; under the even-odd rule, when their number is odd
+/// (ISO 32000-2 §8.5.3.3).
+fn painted_union(rects: &[([f64; 4], f64)], even_odd: bool) -> Vec<[f64; 4]> {
+    let edges = |axis: usize| {
+        let mut v: Vec<f64> = rects.iter().flat_map(|(r, _)| [r[axis], r[axis + 2]]).collect();
+        v.sort_by(f64::total_cmp);
+        v.dedup_by(|b, a| *b - *a <= EPS);
+        v
+    };
+    let (xs, ys) = (edges(0), edges(1));
+    let (nx, ny) = (xs.len().saturating_sub(1), ys.len().saturating_sub(1));
+    // Each cell between neighbouring edges is painted or bare as a whole.
+    let cell = |i: usize, j: usize| -> Option<bool> {
+        let (x, y) = ((xs.get(i)? + xs.get(i + 1)?) / 2.0, (ys.get(j)? + ys.get(j + 1)?) / 2.0);
+        let around = rects.iter().filter(|(r, _)| r[0] < x && x < r[2] && r[1] < y && y < r[3]);
+        Some(if even_odd { around.count() % 2 == 1 } else { around.map(|(_, turn)| turn).sum::<f64>() != 0.0 })
+    };
+    let painted: Vec<Vec<bool>> = (0..ny).map(|j| (0..nx).map(|i| cell(i, j).unwrap_or(false)).collect()).collect();
+    let row_painted =
+        |j: usize, from: usize, to: usize| painted.get(j).and_then(|row| row.get(from..to)).is_some_and(|cells| cells.iter().all(|c| *c));
+    let mut out = Vec::new();
+    for bottom in 0..ny {
+        // The columns painted in every row from `bottom` up to `top`.
+        let mut all = vec![true; nx];
+        for top in bottom..ny {
+            for (i, a) in all.iter_mut().enumerate() {
+                *a &= painted.get(top).and_then(|row| row.get(i)).copied().unwrap_or(false);
+            }
+            let mut from = 0;
+            while from < nx {
+                let run = all.get(from..).unwrap_or_default().iter().take_while(|a| **a).count();
+                if run == 0 {
+                    from += 1;
+                    continue;
+                }
+                let to = from + run;
+                // Kept when it can grow neither down nor up (it cannot grow sideways).
+                let grows = (bottom > 0 && row_painted(bottom - 1, from, to)) || (top + 1 < ny && row_painted(top + 1, from, to));
+                if let (false, Some(x0), Some(y0), Some(x1), Some(y1)) = (grows, xs.get(from), ys.get(bottom), xs.get(to), ys.get(top + 1)) {
+                    out.push([*x0, *y0, *x1, *y1]);
+                }
+                from = to;
+            }
+        }
+    }
+    out
 }
 
 /// What a paint covers: `rect`, or the part of the parallelogram `quad` inside it.
@@ -319,56 +627,38 @@ impl Shape {
     }
 }
 
-impl Path {
-    /// The shape a fill of this path paints, if the path is a rectangle, turned or not. A
-    /// repeated start point is dropped first.
-    fn filled_shape(self) -> Option<Shape> {
-        let Path::Lines(mut pts, _) = self else { return None };
-        if let [first, .., last] = pts[..]
-            && pts.len() == 5
-            && (first[0] - last[0]).abs() <= EPS
-            && (first[1] - last[1]).abs() <= EPS
-        {
-            pts.pop();
-        }
-        Shape::of(<[[f64; 2]; 4]>::try_from(pts).ok()?)
+/// The shapes a stroke of the segment from `a` to `b` paints: the rectangle the
+/// pen sweeps in the space the path is drawn in (the segment widened by half the line width
+/// each side, and lengthened by as much at each end under a projecting square cap), as the
+/// CTM puts it on the page; under a dash pattern, the stretches of it the pattern paints
+/// ([`Dash::stretches`], which counts the dashes it follows in `steps`). A round cap paints
+/// a half disc past the end and leaves the corners of its box bare, so it is not counted:
+/// the cover is the body of the stroke, as under a butt cap.
+fn stroked_segment([a, b]: [[f64; 2]; 2], gs: &Gs, steps: &mut usize) -> Vec<Shape> {
+    let [m0, m1, m2, m3, ..] = gs.ctm.0;
+    let det = m0 * m3 - m1 * m2;
+    let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+    // The segment in the space it is drawn in, where the pen is as wide as the line width
+    // and the dashes have their lengths.
+    let (vx, vy) = ((dx * m3 - dy * m2) / det, (dy * m0 - dx * m1) / det);
+    let len = vx.hypot(vy);
+    // One unit along the stroke, and half the width across it, on the page.
+    let along = [dx / len, dy / len];
+    let (nx, ny) = (-vy / len * gs.width / 2.0, vx / len * gs.width / 2.0);
+    let across = [nx * m0 + ny * m2, nx * m1 + ny * m3];
+    // A hairline covers nothing, nor does a segment or a CTM with no extent (NaN).
+    let wide = across[0].hypot(across[1]);
+    if wide.is_nan() || wide <= EPS || !len.is_finite() || len <= 0.0 {
+        return Vec::new();
     }
-
-    /// The shapes a stroke of this path paints, if the path is one segment: the rectangle the
-    /// pen sweeps in the space the path is drawn in (the segment widened by half the line width
-    /// each side, and lengthened by as much at each end under a projecting square cap), as the
-    /// CTM puts it on the page; under a dash pattern, the stretches of it the pattern paints
-    /// ([`Dash::stretches`], which counts the dashes it follows in `steps`). A round cap paints
-    /// a half disc past the end and leaves the corners of its box bare, so it is not counted:
-    /// the cover is the body of the stroke, as under a butt cap.
-    fn stroked_shapes(&self, gs: &Gs, steps: &mut usize) -> Vec<Shape> {
-        let Path::Lines(pts, _) = self else { return Vec::new() };
-        let Ok([a, b]) = <[[f64; 2]; 2]>::try_from(pts.as_slice()) else { return Vec::new() };
-        let [m0, m1, m2, m3, ..] = gs.ctm.0;
-        let det = m0 * m3 - m1 * m2;
-        let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
-        // The segment in the space it is drawn in, where the pen is as wide as the line width
-        // and the dashes have their lengths.
-        let (vx, vy) = ((dx * m3 - dy * m2) / det, (dy * m0 - dx * m1) / det);
-        let len = vx.hypot(vy);
-        // One unit along the stroke, and half the width across it, on the page.
-        let along = [dx / len, dy / len];
-        let (nx, ny) = (-vy / len * gs.width / 2.0, vx / len * gs.width / 2.0);
-        let across = [nx * m0 + ny * m2, nx * m1 + ny * m3];
-        // A hairline covers nothing, nor does a segment or a CTM with no extent (NaN).
-        let wide = across[0].hypot(across[1]);
-        if wide.is_nan() || wide <= EPS || !len.is_finite() || len <= 0.0 {
-            return Vec::new();
-        }
-        let corner = |at: f64, side: f64| [a[0] + at * along[0] + side * across[0], a[1] + at * along[1] + side * across[1]];
-        let cap = if gs.cap == 2 { gs.width / 2.0 } else { 0.0 };
-        let stretches = match &gs.dash {
-            None => vec![[-cap, len + cap, 1.0]],
-            Some(dash) => dash.stretches(gs.width, gs.cap, len, steps),
-        };
-        let shape = |[from, to, reach]: [f64; 3]| Shape::of([corner(from, reach), corner(to, reach), corner(to, -reach), corner(from, -reach)]);
-        stretches.into_iter().filter_map(shape).collect()
-    }
+    let corner = |at: f64, side: f64| [a[0] + at * along[0] + side * across[0], a[1] + at * along[1] + side * across[1]];
+    let cap = if gs.cap == 2 { gs.width / 2.0 } else { 0.0 };
+    let stretches = match &gs.dash {
+        None => vec![[-cap, len + cap, 1.0]],
+        Some(dash) => dash.stretches(gs.width, gs.cap, len, steps),
+    };
+    let shape = |[from, to, reach]: [f64; 3]| Shape::of([corner(from, reach), corner(to, reach), corner(to, -reach), corner(from, -reach)]);
+    stretches.into_iter().filter_map(shape).collect()
 }
 
 /// A dash pattern with gaps in it (ISO 32000-2 §8.4.3.6).
@@ -505,6 +795,16 @@ impl<'a> Walker<'a> {
         Ok(())
     }
 
+    /// Count `steps` of work done for one operator (dashes followed, subpaths compared) as
+    /// operators walked.
+    fn spend(&mut self, steps: usize) -> Result<(), AuditError> {
+        self.ops_seen = self.ops_seen.saturating_add(steps);
+        if self.ops_seen > MAX_OPS {
+            return Err(AuditError::TooManyOps);
+        }
+        Ok(())
+    }
+
     /// Walk one stream's operators, read one at a time (a stream of millions of short operators
     /// is never held whole), with the given graphics state. `at_do` is the `Do` position to
     /// stamp on rectangles found inside a form XObject, or `None` at page level (where each
@@ -518,7 +818,7 @@ impl<'a> Walker<'a> {
         depth: usize,
         at_do: Option<(usize, usize)>,
     ) -> Result<(), AuditError> {
-        let mut path = Path::Empty;
+        let mut path = Path::default();
         // The box of the path under construction, and a clipping path asked for by `W`/`W*`,
         // by its box (`None` inside: not known): it takes effect once the path is painted or
         // ended (ISO 32000-2 §8.5.4).
@@ -544,17 +844,13 @@ impl<'a> Walker<'a> {
                         *gs = g;
                     }
                 }
+                // The points of a path under construction are in user space already: a `cm`
+                // before it is painted moves none of them, and takes no cover out of the count.
                 b"cm" => {
-                    let before = gs.ctm;
                     if let Some(m) = Matrix::from_operands(&op.operands)
                         && m.0.iter().all(|v| v.is_finite())
                     {
                         gs.ctm = m.then(&gs.ctm);
-                    }
-                    // A `cm` that leaves the CTM unchanged (an identity matrix) cannot move the
-                    // pending path, so keep it for the fill (#1333).
-                    if gs.ctm != before && !matches!(path, Path::Empty) {
-                        path = Path::Other;
                     }
                 }
                 b"g" | b"G" => {
@@ -625,57 +921,40 @@ impl<'a> Walker<'a> {
                     path_box = path_box.with(&gs.ctm, corners.as_ref().map(|c| &c[..]));
                     // By its corners, as a path drawn with `m`/`l` is: under a CTM that turns or
                     // shears it, it is no rectangle of the page.
-                    path = match corners.filter(|c| c.iter().flatten().all(|v| v.is_finite()) && c[0] != c[1] && c[1] != c[2]) {
-                        Some(c) if matches!(path, Path::Empty) => {
-                            Path::Lines(c.iter().map(|[x, y]| <[f64; 2]>::from(gs.ctm.apply(*x, *y))).collect(), true)
-                        }
-                        _ => Path::Other,
-                    };
+                    path.rect(corners.and_then(|c| Some([user(gs, c[0])?, user(gs, c[1])?, user(gs, c[2])?, user(gs, c[3])?])));
                 }
                 b"m" => {
                     path_box = path_box.with(&gs.ctm, op.nums::<2>().as_ref().map(std::slice::from_ref));
-                    path = match (path, user_point(gs, op)) {
-                        (Path::Empty, Some(p)) => Path::Lines(vec![p], false),
-                        _ => Path::Other,
-                    };
+                    path.move_to(op.nums::<2>().and_then(|p| user(gs, p)));
                 }
                 b"l" => {
                     path_box = path_box.with(&gs.ctm, op.nums::<2>().as_ref().map(std::slice::from_ref));
-                    path = match (path, user_point(gs, op)) {
-                        // Past a repeated start point it can no longer be a rectangle.
-                        (Path::Lines(mut pts, false), Some(p)) if pts.len() < 5 => {
-                            pts.push(p);
-                            Path::Lines(pts, false)
-                        }
-                        _ => Path::Other,
-                    };
+                    path.line_to(op.nums::<2>().and_then(|p| user(gs, p)));
                 }
-                b"h" => {
-                    path = match path {
-                        Path::Lines(pts, _) => Path::Lines(pts, true),
-                        _ => Path::Other,
-                    };
-                }
+                b"h" => path.close(),
                 // `b`/`b*` close the path before filling it, which the fill does anyway.
                 b"f" | b"F" | b"f*" | b"B" | b"B*" | b"b" | b"b*" => {
-                    let done = std::mem::replace(&mut path, Path::Empty);
+                    let done = std::mem::take(&mut path);
                     if matches!(op.op.as_slice(), b"B" | b"B*" | b"b" | b"b*") {
                         self.stroke(&done, gs, pos)?;
                     }
+                    let mut steps = 0;
+                    let shapes = done.filled_shapes(matches!(op.op.as_slice(), b"f*" | b"B*" | b"b*"), &mut steps);
+                    self.spend(steps)?;
                     let paint = Paint { rgb: gs.fill, alpha: gs.alpha, blend: gs.blend };
-                    if let Some(Shape { rect, quad }) = done.filled_shape().and_then(|shape| gs.painted(shape, &paint)) {
+                    for Shape { rect, quad } in shapes.into_iter().filter_map(|shape| gs.painted(shape, &paint)) {
                         self.out.push(FilledRect { rect, quad, paint, pos });
                     }
                     path_box = PathBox::Empty;
                     gs.clip_to(&mut clip_next);
                 }
                 b"S" | b"s" => {
-                    self.stroke(&std::mem::replace(&mut path, Path::Empty), gs, pos)?;
+                    self.stroke(&std::mem::take(&mut path), gs, pos)?;
                     path_box = PathBox::Empty;
                     gs.clip_to(&mut clip_next);
                 }
                 b"n" => {
-                    path = Path::Empty;
+                    path = Path::default();
                     path_box = PathBox::Empty;
                     gs.clip_to(&mut clip_next);
                 }
@@ -690,7 +969,8 @@ impl<'a> Walker<'a> {
                     // The control points hold the curve between them.
                     let points: Option<Vec<[f64; 2]>> = op.operands.chunks(2).map(|p| Some([p.first()?.as_f64()?, p.get(1)?.as_f64()?])).collect();
                     path_box = path_box.with(&gs.ctm, points.as_deref());
-                    path = Path::Other;
+                    let points: Option<Vec<[f64; 2]>> = points.and_then(|points| points.into_iter().map(|p| user(gs, p)).collect());
+                    path.curve_to(points.as_deref());
                 }
                 b"Do" => {
                     if let Some(name) = op.name(0) {
@@ -699,7 +979,7 @@ impl<'a> Walker<'a> {
                         }
                         self.walk_xobject(name, gs, resources, depth, pos)?;
                     }
-                    path = Path::Empty;
+                    path = Path::default();
                     path_box = PathBox::Empty;
                 }
                 _ => {}
@@ -712,10 +992,7 @@ impl<'a> Walker<'a> {
     fn stroke(&mut self, path: &Path, gs: &Gs, pos: (usize, usize)) -> Result<(), AuditError> {
         let mut steps = 0;
         let shapes = path.stroked_shapes(gs, &mut steps);
-        self.ops_seen = self.ops_seen.saturating_add(steps);
-        if self.ops_seen > MAX_OPS {
-            return Err(AuditError::TooManyOps);
-        }
+        self.spend(steps)?;
         let paint = Paint { rgb: gs.stroke, alpha: gs.stroke_alpha, blend: gs.blend };
         for Shape { rect, quad } in shapes.into_iter().filter_map(|shape| gs.painted(shape, &paint)) {
             self.out.push(FilledRect { rect, quad, paint, pos });
@@ -788,11 +1065,11 @@ fn shows_glyphs(op: &Op) -> bool {
     op.operands.iter().any(|o| shown(o) || o.as_array().is_some_and(|a| a.iter().any(shown)))
 }
 
-/// The `x y` operands of `m`/`l`, mapped to user space.
-fn user_point(gs: &Gs, op: &Op) -> Option<[f64; 2]> {
-    let [x, y] = op.nums::<2>().filter(|v| v.iter().all(|n| n.is_finite()))?;
+/// A point of the path under construction, mapped to user space; `None` when it is no finite
+/// number there.
+fn user(gs: &Gs, [x, y]: [f64; 2]) -> Option<[f64; 2]> {
     let (x, y) = gs.ctm.apply(x, y);
-    Some([x, y])
+    (x.is_finite() && y.is_finite()).then_some([x, y])
 }
 
 impl Gs {

@@ -1737,3 +1737,335 @@ fn an_annotation_is_judged_by_its_appearance_stream() {
     let kinds: Vec<_> = audit_redactions(&open(two)).expect("audit must run").into_iter().map(|f| f.kind).collect();
     assert_eq!(kinds, [CoveredText, HiddenUnderWhite]);
 }
+
+/// Several subpaths painted by one operator are each painted (ISO 32000-2 §8.5.2.1): a black
+/// rectangle among them is a cover like one filled by itself. For a while a second subpath
+/// made the path one the audit did not look at, so that a small `re` anywhere on the page,
+/// filled together with the cover, switched it off. Where the subpaths lie over each other the
+/// fill rule decides what is painted (§8.5.3.3): rectangles of the page are worked out by it,
+/// and a rectangle under anything else is counted whole.
+#[test]
+fn every_rectangle_of_a_path_is_checked() {
+    let none = ["<< >>", "<< >>"];
+    let whole = [[70.0, 695.0, 400.0, 715.0]];
+    for cover in [
+        // Apart from each other, under every painting operator, drawn with `re` or with lines.
+        "0 g 10 10 5 5 re 70 695 330 20 re f\n",
+        "0 g 70 695 330 20 re 10 10 5 5 re f\n",
+        "0 g 10 10 5 5 re 500 10 5 5 re 70 695 330 20 re f*\n",
+        "0 g 10 10 5 5 re 70 695 330 20 re 500 10 5 5 re F\n",
+        "0 g 0 w 10 10 5 5 re 70 695 330 20 re B\n",
+        "0 g 0 w 10 10 5 5 re 70 695 330 20 re b*\n",
+        "0 g 10 10 m 20 10 l 20 20 l 10 20 l h 70 695 330 20 re f\n",
+        "0 g 70 695 330 20 re 10 10 m 20 10 l 20 20 l h f\n",
+        "0 g 10 10 5 5 re 70 695 m 400 695 l 400 715 l 70 715 l h f\n",
+        // Closed by the fill alone, and a subpath begun by the `l` after an `h`.
+        "0 g 10 10 5 5 re 70 695 m 400 695 l 400 715 l 70 715 l f\n",
+        "0 g 70 695 m 400 695 l 400 715 l 70 715 l 10 10 m 20 10 l 20 20 l f\n",
+        "0 g 70 695 330 20 re 70 600 l 80 600 l f\n",
+        // Beside a curve, a point that cannot be read, a path begun with a line.
+        "0 g 10 10 m 10 30 30 30 30 10 c h 70 695 330 20 re f\n",
+        "0 g (no) 10 m 20 10 l 70 695 330 20 re f\n",
+        "0 g 20 10 l 70 695 330 20 re f\n",
+        // Two halves side by side, and two that overlap: the line lies under both together.
+        "0 g 70 695 165 20 re 235 695 165 20 re f\n",
+        "0 g 70 695 200 20 re 200 695 200 20 re f\n",
+        // A `cm` between the path and the fill moves nothing that is drawn.
+        "0 g 70 695 330 20 re 1 0 0 1 300 300 cm f\n",
+        "0 g 10 10 5 5 re 2 0 0 2 0 0 cm 35 347.5 165 10 re f\n",
+    ] {
+        assert_eq!(covers_found(cover, none), whole, "{cover}");
+    }
+    // The winding rules. Running the same way round, a rectangle inside another is painted
+    // with it; running the other way, or under the even-odd rule, it is a hole, and the text
+    // in the hole is read. A third one inside the hole is painted again under even-odd.
+    let outer = [[60.0, 680.0, 420.0, 730.0]];
+    assert_eq!(covers_found("0 g 60 680 360 50 re 70 695 330 20 re f\n", none), outer);
+    assert_eq!(covers_found("0 g 60 680 360 50 re 70 695 m 70 715 l 400 715 l 400 695 l h f\n", none), [[0.0; 4]; 0]);
+    assert_eq!(covers_found("0 g 60 680 360 50 re 70 695 330 20 re f*\n", none), [[0.0; 4]; 0]);
+    assert_eq!(covers_found("0 g 50 670 380 70 re 60 680 360 50 re 70 695 330 20 re f*\n", none), whole);
+    assert_eq!(covers_found("0 g 50 670 380 70 re 60 680 m 60 730 l 420 730 l 420 680 l h 70 695 330 20 re f\n", none), whole);
+    // Two that overlap leave the part they share bare under even-odd.
+    assert!(!covers_found("0 g 70 695 200 20 re 200 695 200 20 re f*\n", none).contains(&whole[0]));
+    // Two rectangles that cancel leave nothing; three of them leave one.
+    assert_eq!(covers_found("0 g 70 695 330 20 re 70 695 330 20 re f*\n", none), [[0.0; 4]; 0]);
+    assert_eq!(covers_found("0 g 70 695 330 20 re 70 695 330 20 re 70 695 330 20 re f*\n", none), whole);
+    assert_eq!(covers_found("0 g 70 695 330 20 re 70 695 m 70 715 l 400 715 l 400 695 l h f\n", none), [[0.0; 4]; 0]);
+    // What the hole of a shape that is not followed may show is not known: counted whole.
+    assert_eq!(covers_found("0 g 70 695 330 20 re 0 600 m 0 900 612 900 612 600 c h f*\n", none), whole);
+    assert_eq!(covers_found("0 g 70 695 330 20 re 60 680 m 420 680 l 430 730 l 70 730 l h f*\n", none).first(), Some(&whole[0]));
+    // A sheared rectangle beside another subpath is a cover by its corners.
+    assert_eq!(covers_found("0 g 10 10 5 5 re 60 690 m 400 690 l 410 720 l 70 720 l h f\n", none), [[60.0, 690.0, 410.0, 720.0]]);
+    // More rectangles on each other than are worked out, and more subpaths than are compared:
+    // each counted whole, none left out.
+    let many = |n: usize, each: &str| format!("0 g {}70 695 330 20 re f\n", each.repeat(n));
+    assert_eq!(covers_found(&many(40, "60 680 360 50 re "), none).len(), 41);
+    assert_eq!(covers_found(&many(3000, "10 10 5 5 re "), none), whole);
+    let bars: String = (0..2000).map(|i| format!("{} 10 0.1 5 re ", f64::from(i) * 0.3)).collect();
+    assert_eq!(covers_found(&format!("0 g {bars}70 695 330 20 re f\n"), none), whole);
+    // Every segment of a stroked path is a stroke of its own, and a dash pattern starts again
+    // with each (§8.4.3.6).
+    assert_eq!(covers_found("0 G 20 w 10 10 m 20 10 l 70 705 m 400 705 l S\n", none), whole);
+    assert_eq!(covers_found("0 G 20 w 70 705 m 400 705 l 10 10 5 5 re S\n", none), whole);
+    assert_eq!(covers_found("0 G 20 w 70 705 m 235 705 l 10 10 m 20 10 l S\n", none), [[70.0, 695.0, 235.0, 715.0]]);
+    assert_eq!(covers_found("0 G 20 w [330 1000] 0 d 10 10 m 500 10 l 70 705 m 400 705 l S\n", none), whole);
+}
+
+/// One page of the table of what `origin/main` reports: what it is, and the file.
+struct MainCase {
+    name: String,
+    pdf: Vec<u8>,
+}
+
+/// A page with `content`, the resources `resources` beside the font, and the objects `more`
+/// after the font (numbered from 6).
+fn main_page(content: &[u8], resources: &str, page_extra: &str, more: &[(&str, Option<&[u8]>)]) -> Vec<u8> {
+    let mut b = Builder::new();
+    b.add("<< /Type /Catalog /Pages 2 0 R >>");
+    b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    b.add(&format!(
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> {resources} >> {page_extra} >>"
+    ));
+    b.add_stream(content);
+    b.add(FONT);
+    for (dict, stream) in more {
+        match stream {
+            Some(data) => b.add_stream_with(data, dict),
+            None => b.add(dict),
+        };
+    }
+    b.build()
+}
+
+/// Pages that the audit of `origin/main` (10ec42404, v0.21.1) reports a finding on: every
+/// must-report case of its tests, and what its walk of the content (`cover.rs` there) counts
+/// as a cover beyond them. Each was run through that audit when the table was written; it
+/// reported one finding on every page, and two on "two covers on a line".
+fn main_table() -> Vec<MainCase> {
+    const SECRET: &str = "BT /F1 24 Tf 100 700 Td (SECRET DATA 123) Tj ET\n";
+    const LONG: &str = "BT /F1 11 Tf 30 100 Td (The contract value is 98765 and the rest of this long line continues here.) Tj ET\n";
+    let mut table = Vec::new();
+    let mut add = |name: &str, pdf: Vec<u8>| table.push(MainCase { name: name.to_owned(), pdf });
+    // Its tests: a page's content alone.
+    for (name, content) in [
+        ("faux redaction", format!("{SECRET}0 g\n100 688 220 32 re f\n")),
+        ("identity cm in the path", format!("{SECRET}0 g\n100 688 220 32 re 1 0 0 1 0 0 cm f\n")),
+        ("identity cm before the path", format!("{SECRET}0 g\n1 0 0 1 0 0 cm 100 688 220 32 re f\n")),
+        ("one word of a long line", format!("{LONG}0 g\n131 96 33 14 re f\n")),
+        ("end of a line", "BT /F1 11 Tf 72 742 Td (Mail the team: someone@example.com) Tj ET\n0 g\n144.138 739.8 121.814 11 re f\n".to_owned()),
+        ("end of a line, TJ", "BT /F1 11 Tf 72 742 Td [(Card:) -300 (4111111111111111) -300 (ok)] TJ ET\n0 g\n101 739.8 100 11 re f\n".to_owned()),
+        (
+            "short value after a label",
+            "BT /F1 11 Tf 72 742 Td [(Social insurance number:) -8000 (123 456 789)] TJ ET\n0 g\n200 739.8 150 11 re f\n".to_owned(),
+        ),
+        ("short value after Td", "BT /F1 11 Tf 72 742 Td (Account:) Tj 70 0 Td (4111) Tj ET\n0 g\n115 739.8 55 11 re f\n".to_owned()),
+        ("mirrored text", "BT /F1 -11 Tf -1 0 0 1 300 742 Tm (Mail the team: someone@example.com) Tj ET\n0 g\n365 733 130 14 re f\n".to_owned()),
+        ("partial value", "BT /F1 11 Tf 72 742 Td [(Social insurance number:) -8000 (123456789)] TJ ET\n0 g\n193 738 111 16 re f\n".to_owned()),
+        ("two covers on a line", "BT /F1 11 Tf 72 742 Td (Account: 123456789) Tj ET\n0 g\n72 738 65 16 re f\n140 738 40 16 re f\n".to_owned()),
+        (
+            "one cover on two lines",
+            "BT /F1 11 Tf 72 742 Td (Account: 123456789) Tj 0 -15 Td (Account: 987654321) Tj ET\n0 g\n115 723 100 30 re f\n".to_owned(),
+        ),
+        ("character spacing", "BT /F1 11 Tf 8 Tc 72 742 Td (Account: 1234) Tj ET\n0 g\n145 738 90 16 re f\n".to_owned()),
+        ("horizontal scaling", "BT /F1 11 Tf 250 Tz 72 742 Td (Account: 1234) Tj ET\n0 g\n100 738 160 16 re f\n".to_owned()),
+        ("re h f", format!("{SECRET}0 g\n100 688 220 32 re h f\n")),
+        ("re b", format!("{SECRET}0 g\n100 688 220 32 re b\n")),
+        ("re h b*", format!("{SECRET}0 g\n100 688 220 32 re h b*\n")),
+        ("m l b", format!("{SECRET}0 g\n100 688 m 320 688 l 320 720 l 100 720 l b\n")),
+        ("m l h b*", format!("{SECRET}0 g\n100 688 m 320 688 l 320 720 l 100 720 l h b*\n")),
+        ("m l h f", format!("{SECRET}0 g\n100 688 m 320 688 l 320 720 l 100 720 l h f\n")),
+        ("m l with a repeated start", format!("{SECRET}0 g\n100 688 m 320 688 l 320 720 l 100 720 l 100 688 l h f\n")),
+        ("m l closed by the fill", format!("{SECRET}0 g\n100 688 m 100 720 l 320 720 l 320 688 l f\n")),
+        ("m l in a scaled space", format!("{SECRET}0 g\nq 2 0 0 2 0 0 cm 50 344 m 160 344 l 160 360 l 50 360 l h f Q\n")),
+        ("filled after Q", format!("{SECRET}0 g\nq 100 688 220 32 re Q f\n")),
+        ("text after the cover", "0 g\nBT /F1 24 Tf 100 700 Td (SECRET) Tj ET\n98 688 94 32 re f\nBT /F1 24 Tf 200 700 Td (tail) Tj ET\n".to_owned()),
+        (
+            "a word in two runs",
+            "0 g\nBT /F1 24 Tf 100 700 Td (SE) Tj (CRET) Tj ET\n98 688 94 32 re f\nBT /F1 24 Tf 200 700 Td (tail) Tj ET\n".to_owned(),
+        ),
+        ("empty ActualText", format!("/Span << /ActualText () >> BDC\n{SECRET}EMC\n0 g\n100 688 220 32 re f\n")),
+        ("substitute ActualText", format!("/Span << /ActualText (nothing here) >> BDC\n{SECRET}EMC\n0 g\n100 688 220 32 re f\n")),
+        // What its walk counts beyond its tests. The path: the last `re` of a path is the
+        // cover, whatever was drawn before it.
+        ("two re, one fill", format!("{SECRET}0 g\n10 10 5 5 re 100 688 220 32 re f\n")),
+        ("three re, even-odd fill", format!("{SECRET}0 g\n10 10 5 5 re 500 10 5 5 re 100 688 220 32 re f*\n")),
+        ("three re, fill and stroke", format!("{SECRET}0 g\n10 10 5 5 re 500 10 5 5 re 100 688 220 32 re B\n")),
+        ("a triangle, then re", format!("{SECRET}0 g\n10 10 m 20 10 l 20 20 l h 100 688 220 32 re f\n")),
+        ("a rectangle of lines, then re", format!("{SECRET}0 g\n10 10 m 20 10 l 20 20 l 10 20 l h 100 688 220 32 re b*\n")),
+        ("a curve, then re", format!("{SECRET}0 g\n10 10 m 10 30 30 30 30 10 c h 100 688 220 32 re f\n")),
+        ("an open line, then re", format!("{SECRET}0 g\n10 10 m 20 10 l 100 688 220 32 re f\n")),
+        ("re, a moved cm, then re", format!("{SECRET}0 g\n10 10 5 5 re 1 0 0 1 1 1 cm 99 687 220 32 re f\n")),
+        ("the same re twice", format!("{SECRET}0 g\n100 688 220 32 re 100 688 220 32 re f\n")),
+        ("re inside a larger re", format!("{SECRET}0 g\n90 680 240 50 re 100 688 220 32 re f\n")),
+        ("re with a negative size", format!("{SECRET}0 g\n320 720 -220 -32 re f\n")),
+        ("re h h F", format!("{SECRET}0 g\n100 688 220 32 re h h F\n")),
+        ("a path after Do", format!("{SECRET}0 g\n10 10 5 5 re /Nothing Do 100 688 220 32 re f\n")),
+        ("re after W n", format!("{SECRET}0 g\n0 0 612 792 re W n 100 688 220 32 re f\n")),
+        ("re after a stroke", format!("{SECRET}0 g\n10 10 m 20 20 l S 100 688 220 32 re f\n")),
+        // The CTM: a `re` counts as the box around it.
+        ("re turned five degrees", format!("{SECRET}0 g\nq 0.9962 0.0872 -0.0872 0.9962 62.15 -15.63 cm 100 688 220 32 re f Q\n")),
+        ("re turned a quarter", format!("{SECRET}0 g\nq 0 1 -1 0 0 0 cm 688 -320 32 220 re f Q\n")),
+        ("re mirrored", format!("{SECRET}0 g\nq -1 0 0 1 0 0 cm -320 688 220 32 re f Q\n")),
+        ("re scaled", format!("{SECRET}0 g\nq 2 0 0 2 0 0 cm 50 344 110 16 re f Q\n")),
+        (
+            "a word in the corner of a diamond's box",
+            "BT /F1 4 Tf 205 795 Td (ab) Tj ET\n0 g q 0.70711 0.70711 -0.70711 0.70711 300 705 cm -70.71 -70.71 141.42 141.42 re f Q\n".to_owned(),
+        ),
+        // The colors: `g`, `rg` and `k` only, and dark against the text.
+        ("dark gray", format!("{SECRET}0.2 g\n100 688 220 32 re f\n")),
+        ("dark red", format!("{SECRET}0.3 0 0 rg\n100 688 220 32 re f\n")),
+        ("cmyk black", format!("{SECRET}0 0 0 1 k\n100 688 220 32 re f\n")),
+        ("rich black", format!("{SECRET}1 1 1 1 k\n100 688 220 32 re f\n")),
+        ("red on red text", format!("1 0 0 rg\n{SECRET}0.9 0 0 rg\n100 688 220 32 re f\n")),
+        ("white on white text", format!("1 g\n{SECRET}1 g\n100 688 220 32 re f\n")),
+        ("white set with cs sc, after black", format!("{SECRET}0 g\n/DeviceRGB cs 1 1 1 sc\n100 688 220 32 re f\n")),
+        ("amber set with cs sc, after black", format!("{SECRET}0 g\n/DeviceRGB cs 1 0.9 0.6 sc\n100 688 220 32 re f\n")),
+        ("a pattern, after black", format!("{SECRET}0 g\n/Pattern cs /P1 scn\n100 688 220 32 re f\n")),
+        ("stroking colors do not change the fill", format!("{SECRET}0 g\n1 G 1 1 1 RG\n100 688 220 32 re f\n")),
+        // The clip is not followed there.
+        ("clipped away", format!("{SECRET}0 g\n10 10 5 5 re W n 100 688 220 32 re f\n")),
+        ("clipped to itself", format!("{SECRET}0 g\n100 688 220 32 re W n 100 688 220 32 re f\n")),
+    ] {
+        add(name, one_page(content.as_bytes(), ""));
+    }
+    add(
+        "partial value, rotated page",
+        one_page(b"BT /F1 11 Tf 72 742 Td [(Social insurance number:) -8000 (123456789)] TJ ET\n0 g\n193 738 111 16 re f\n", "/Rotate 90"),
+    );
+    add("a cover in the second stream", two_streams(SECRET.as_bytes(), b"0 g\n100 688 220 32 re f\n"));
+    add("a path across two streams", two_streams(format!("{SECRET}0 g\n100 688 220 32 re\n").as_bytes(), b"f\n"));
+    // Annotations.
+    let annot = |text: &str, annot: &str| main_page(text.as_bytes(), "", "/Annots [6 0 R]", &[(annot, None)]);
+    add(
+        "unapplied mark",
+        annot("BT /F1 24 Tf 100 700 Td (DO NOT SHARE) Tj ET\n", "<< /Type /Annot /Subtype /Redact /Rect [95 685 305 725] /C [1 0 0] >>"),
+    );
+    add("unapplied mark on one word", annot(LONG, "<< /Type /Annot /Subtype /Redact /Rect [131 96 164 110] >>"));
+    add("hidden unapplied mark", annot(SECRET, "<< /Type /Annot /Subtype /Redact /Rect [95 685 325 725] /F 2 >>"));
+    add("black square", annot(SECRET, "<< /Type /Annot /Subtype /Square /Rect [95 685 325 725] /C [0 0 0] /IC [0 0 0] >>"));
+    add("black square, print flag", annot(SECRET, "<< /Type /Annot /Subtype /Square /Rect [95 685 325 725] /C [0 0 0] /IC [0 0 0] /F 4 >>"));
+    add("dark gray square", annot(SECRET, "<< /Type /Annot /Subtype /Square /Rect [95 685 325 725] /IC [0.2] >>"));
+    add("cmyk square", annot(SECRET, "<< /Type /Annot /Subtype /Square /Rect [95 685 325 725] /IC [0 0 0 1] >>"));
+    add(
+        "mark with an indirect subtype",
+        main_page(
+            b"BT /F1 24 Tf 100 700 Td (DO NOT SHARE) Tj ET\n",
+            "",
+            "/Annots [6 0 R]",
+            &[("<< /Type /Annot /Subtype 7 0 R /Rect [95 685 305 725] >>", None), ("/Redact", None)],
+        ),
+    );
+    add(
+        "mark over the first run",
+        annot(
+            "BT /F1 24 Tf 100 700 Td (SECRET) Tj ET\nBT /F1 24 Tf 250 700 Td (tail) Tj ET\n",
+            "<< /Type /Annot /Subtype /Redact /Rect [98 688 192 720] >>",
+        ),
+    );
+    add(
+        "a black square whose appearance paints nothing",
+        main_page(
+            SECRET.as_bytes(),
+            "",
+            "/Annots [6 0 R]",
+            &[
+                ("<< /Type /Annot /Subtype /Square /Rect [95 685 325 725] /C [0 0 0] /IC [0 0 0] /AP << /N 7 0 R >> >>", None),
+                ("/Type /XObject /Subtype /Form /BBox [0 0 230 40]", Some(b"q Q\n")),
+            ],
+        ),
+    );
+    // Form XObjects and graphics states.
+    let form = |page: &str, dict: &str, content: &str| {
+        main_page(
+            format!("{SECRET}{page}").as_bytes(),
+            "/XObject << /X 6 0 R >> /ExtGState << /GS1 7 0 R /GS2 8 0 R >>",
+            "",
+            &[(dict, Some(content.as_bytes())), ("<< /Type /ExtGState /ca 0.5 >>", None), ("<< /Type /ExtGState /LW 2 >>", None)],
+        )
+    };
+    const FORM: &str = "/Type /XObject /Subtype /Form /BBox [0 0 612 792]";
+    add("a cover in a form", form("/X Do\n", FORM, "0 g\n100 688 220 32 re f\n"));
+    add("a form with an indirect subtype", {
+        let dict = "/Type /XObject /Subtype 9 0 R /BBox [0 0 612 792]";
+        main_page(
+            format!("{SECRET}/X Do\n").as_bytes(),
+            "/XObject << /X 6 0 R >>",
+            "",
+            &[(dict, Some(b"0 g\n100 688 220 32 re f\n")), ("<< >>", None), ("<< >>", None), ("/Form", None)],
+        )
+    });
+    add(
+        "a form placed by its matrix",
+        form("/X Do\n", "/Type /XObject /Subtype /Form /BBox [0 0 612 792] /Matrix [2 0 0 2 0 0]", "0 g\n50 344 110 16 re f\n"),
+    );
+    add("a form under a cm", form("q 1 0 0 1 100 688 cm /X Do Q\n", FORM, "0 g\n0 0 220 32 re f\n"));
+    add("a form that takes the page's fill", form("0 g /X Do\n", FORM, "100 688 220 32 re f\n"));
+    add("two re in a form", form("/X Do\n", FORM, "0 g\n10 10 5 5 re 100 688 220 32 re f\n"));
+    add("a cover outside the form's box", form("/X Do\n", "/Type /XObject /Subtype /Form /BBox [0 0 50 50]", "0 g\n100 688 220 32 re f\n"));
+    add("a state without ca", form("/GS2 gs 0 g\n100 688 220 32 re f\n", FORM, ""));
+    add("a state that is not there", form("/Missing gs 0 g\n100 688 220 32 re f\n", FORM, ""));
+    add("a state without ca after a translucent one", form("/GS1 gs /GS2 gs 0 g\n100 688 220 32 re f\n", FORM, ""));
+    add("a state that is not there after a translucent one", form("/GS1 gs /Missing gs 0 g\n100 688 220 32 re f\n", FORM, ""));
+    add("a translucent state left with Q", form("q /GS1 gs Q 0 g\n100 688 220 32 re f\n", FORM, ""));
+    add("black screened over the text", {
+        let states = "/ExtGState << /GS1 6 0 R >>";
+        main_page(format!("{SECRET}/GS1 gs 0 g\n100 688 220 32 re f\n").as_bytes(), states, "", &[("<< /Type /ExtGState /BM /Screen >>", None)])
+    });
+    add("black multiplied over the text", {
+        let states = "/ExtGState << /GS1 6 0 R >>";
+        main_page(format!("{SECRET}/GS1 gs 0 g\n100 688 220 32 re f\n").as_bytes(), states, "", &[("<< /Type /ExtGState /BM /Multiply >>", None)])
+    });
+    table
+}
+
+/// What [`main_table`] holds that is no longer reported, each with the clause of ISO 32000-2
+/// that makes the page one where nothing is hidden. Nothing else may be let go.
+const LET_GO: [(&str, &str); 8] = [
+    // 8.5.2.1 (Table 58) with 8.3.4: `re` is the subpath through its four corners, which the
+    // CTM maps; turned, it paints the diamond between them, and the corner of the box around
+    // it, where the word is, stays bare.
+    ("a word in the corner of a diamond's box", "8.5.2.1"),
+    // 8.6.8 (Table 73): `sc` sets the non-stroking color in the space `cs` selected; the
+    // rectangle is amber, which the black text shows through.
+    ("amber set with cs sc, after black", "8.6.8"),
+    // 8.5.4: nothing is painted outside the clipping path.
+    ("clipped away", "8.5.4"),
+    // 12.5.5: an annotation with an appearance stream is drawn by that stream, which paints
+    // nothing here, whatever `/IC` says.
+    ("a black square whose appearance paints nothing", "12.5.5"),
+    // 8.10.2 (Table 93): a form's content is clipped to its `/BBox`.
+    ("a cover outside the form's box", "8.10.2"),
+    // 8.4.5 (Table 57): `gs` sets the parameters its dictionary has, and leaves the others;
+    // the alpha stays at one half, and black at one half leaves black text to read.
+    ("a state without ca after a translucent one", "8.4.5"),
+    ("a state that is not there after a translucent one", "8.4.5"),
+    // 11.3.5.2 (Table 134): Screen gives `cb + cs - cb * cs`, which black (`cs` = 0) leaves
+    // as the backdrop.
+    ("black screened over the text", "11.3.5.2"),
+];
+
+/// A rework of the audit must not drop what the audit before it reported. Every page of
+/// [`main_table`] is one `origin/main` reports a finding on, and each is still reported, with
+/// no fewer findings, unless [`LET_GO`] names it with the clause that makes it no cover; and a
+/// page named there is one that is in fact not reported, so the list cannot outgrow the code.
+/// (Round 15 found the rework before this one had dropped every `re` after the first of a
+/// path: "two re, one fill" and the cases after it.)
+#[test]
+fn what_main_reports_is_still_reported() {
+    let table = main_table();
+    for (name, clause) in LET_GO {
+        assert!(table.iter().any(|case| case.name == name), "{name} is not in the table");
+        assert!(!clause.is_empty(), "{name}: no clause");
+    }
+    let mut dropped = Vec::new();
+    for case in table {
+        let on_main = if case.name == "two covers on a line" { 2 } else { 1 };
+        let found = audit_redactions(&open(case.pdf)).expect("audit must run").len();
+        match LET_GO.iter().find(|(name, _)| *name == case.name) {
+            Some((_, clause)) if found != 0 => dropped.push(format!("{}: let go under {clause}, but reported ({found})", case.name)),
+            None if found < on_main => dropped.push(format!("{}: {found} reported, {on_main} on main", case.name)),
+            _ => {}
+        }
+    }
+    assert!(dropped.is_empty(), "{dropped:#?}");
+}
