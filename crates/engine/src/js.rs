@@ -40,9 +40,8 @@ pub(crate) enum PageEdits {
 }
 
 impl PageEdits {
-    /// How many pages from templates a run with this right gets, which is what the script is
-    /// told (`DocInfo::template_edits`) so that the pages it reads while it runs are the ones
-    /// [`Session::apply_script_outcome`] will make: the same limit, and none without the right.
+    /// How many pages from templates a run with this right gets: the limit
+    /// [`Session::apply_script_outcome`] has, and none without the right.
     fn template_edits(self) -> usize {
         if self == PageEdits::Allowed { MAX_TEMPLATE_PAGES } else { 0 }
     }
@@ -1112,7 +1111,8 @@ impl Session {
             // that (the press, the focus a click or Tab gives and takes).
             let invocation = if trigger == Trigger::MouseUp { Invocation::Asked } else { Invocation::Unasked };
             let o = match self.run_javascript_job(id, &script, (Some(name), target_id), &[], Some(event), invocation) {
-                Ok(o) => o,
+                // What the document refused of it is in the outcome's error.
+                Ok(applied) => applied.outcome,
                 Err(e) => {
                     out.errors.push(e.to_string());
                     continue;
@@ -1196,7 +1196,14 @@ impl Session {
         target_id: Option<u64>,
         answers: &[Option<String>],
     ) -> Result<Outcome, EditError> {
-        self.run_javascript_job(id, script, (target, target_id), answers, None, Invocation::Asked)
+        self.run_javascript_job(id, script, (target, target_id), answers, None, Invocation::Asked)?.delivered()
+    }
+
+    /// [`Session::run_javascript`] for a caller that can do nothing with a script the document
+    /// refused part of.
+    pub(crate) fn run_javascript_whole(&mut self, id: DocId, script: &str) -> Result<Outcome, EditError> {
+        let Applied { outcome, refused } = self.run_javascript_job(id, script, (None, None), &[], None, Invocation::Asked)?;
+        refused.map_or(Ok(outcome), Err)
     }
 
     /// Route generated XFA clicks to the XFA engine, or run a synchronous AcroForm job and apply its outcome.
@@ -1208,7 +1215,7 @@ impl Session {
         answers: &[Option<String>],
         event_name: Option<&'static str>,
         invocation: Invocation,
-    ) -> Result<Outcome, EditError> {
+    ) -> Result<Applied, EditError> {
         if self.js_off {
             return Err(EditError::Invalid("JavaScript is turned off (Preferences ▸ JavaScript)".into()));
         }
@@ -1225,14 +1232,15 @@ impl Session {
         {
             // The click returns only the output of its own edit; output from opening or from earlier edits stays.
             let ((), out) = self.with_own_js_output(id, |s| s.apply(id, Edit::XfaEvent { som, activity: "click".into() }))?;
-            return Ok(Outcome {
+            let outcome = Outcome {
                 rc: true,
                 alerts: out.alerts,
                 console: out.console,
                 requests: out.requests,
                 error: out.errors.first().cloned(),
                 ..Default::default()
-            });
+            };
+            return Ok(Applied { outcome, refused: None });
         }
         let mut runner = JsRunner::new(&cos, &doc.name, self.field_highlight);
         crate::script_view::tell_view(doc, &mut runner.doc);
@@ -1244,7 +1252,7 @@ impl Session {
         };
         let calculations = calculation_scripts(&cos, &fields);
         let page_edits = page_edits(invocation, target, target_id, &fields);
-        runner.doc.template_edits = page_edits.template_edits();
+        runner.doc.template_edits = self.template_edits(id, page_edits);
         let runtime = doc.js_runtime.clone();
         let o = runtime.lock().map_err(|_| EditError::Invalid("document script runtime is unavailable".into()))?.run(
             pdfcraft_js::session::Job {
@@ -1258,21 +1266,65 @@ impl Session {
             answers,
         );
         let discard = o.execution_refused && !o.realm_untouched;
-        let result = self.apply_script_outcome(id, &states, o, page_edits);
-        if discard || result.is_err() {
+        self.apply_run_outcome(id, &states, o, page_edits, discard)
+    }
+
+    /// [`Session::apply_script_outcome`] for a script that ran in the document's realm, which
+    /// starts afresh when the realm is to be discarded, or holds changes the document did not get.
+    fn apply_run_outcome(
+        &mut self,
+        id: DocId,
+        states: &[pdfcraft_js::FieldState],
+        o: Outcome,
+        page_edits: PageEdits,
+        discard: bool,
+    ) -> Result<Applied, EditError> {
+        let result = self.apply_script_outcome(id, states, o, page_edits);
+        // A document nothing can be changed in has no changes a later script could read.
+        let unapplied = match &result {
+            Ok(applied) => applied.refused.as_ref().is_some_and(|e| !matches!(e, EditError::ReadOnly(_))),
+            Err(_) => true,
+        };
+        if discard || unapplied {
             self.invalidate_javascript(id);
         }
         result
     }
 
+    /// Why document `id` takes no edit such as `edit`, whatever is in it: it can't be edited at
+    /// all, its security settings don't allow such a change, or it is signed and can't be
+    /// appended to (a file rebuilt from its object headers).
+    fn refusal(&self, id: DocId, edit: &Edit) -> Option<EditError> {
+        let doc = self.get(id)?;
+        match doc.editor.as_ref() {
+            None => Some(EditError::ReadOnly(doc.read_only_reason.clone().unwrap_or_default())),
+            Some(editor) if doc.is_signed() && editor.cos.revisions().is_empty() => Some(EditError::SignedRewrite(edit.label().to_string())),
+            Some(editor) => crate::edit::check_permission(edit, &editor.cos.permissions()?).err(),
+        }
+    }
+
+    /// How many pages from templates a run with the right `page_edits` gets in document `id`,
+    /// which is what the script is told (`DocInfo::template_edits`) so that the pages it reads
+    /// while it runs are the ones [`Session::apply_script_outcome`] will make: none in a document
+    /// that refuses them.
+    fn template_edits(&self, id: DocId, page_edits: PageEdits) -> usize {
+        let edit = Edit::SetTemplateHidden { name: String::new(), hidden: false };
+        if self.refusal(id, &edit).is_some() { 0 } else { page_edits.template_edits() }
+    }
+
     /// Convert the worker snapshot delta and reset requests into permission-checked atomic document edits.
+    ///
+    /// What the document refuses (it is read-only, its security settings don't allow the change,
+    /// or it is signed and the change would rewrite it) is left out, and the outcome's error says
+    /// why. Everything else the script did is delivered all the same: the changes of other kinds,
+    /// what it said, the layers it turned and what it asked the viewer for.
     pub(crate) fn apply_script_outcome(
         &mut self,
         id: DocId,
         states: &[pdfcraft_js::FieldState],
         mut o: Outcome,
         page_edits: PageEdits,
-    ) -> Result<Outcome, EditError> {
+    ) -> Result<Applied, EditError> {
         // First of all: what the document scripts asked for, if this run started the realm, has
         // none of this script's rights.
         settle_initializer(&mut o);
@@ -1280,7 +1332,7 @@ impl Session {
             o.changed.clear();
             o.requests.clear();
             o.layers.clear();
-            return Ok(o);
+            return Ok(Applied { outcome: o, refused: None });
         }
         if o.calculation_limit_exceeded {
             return Err(EditError::Invalid(o.error.unwrap_or_else(|| "script calculation work limit exceeded".into())));
@@ -1288,7 +1340,12 @@ impl Session {
         if o.reset_limit_exceeded {
             return Err(EditError::Invalid("script reset call limit exceeded; no script edits were committed".into()));
         }
+        let mut refused: Vec<EditError> = Vec::new();
         if o.requests.iter().any(|r| matches!(r, Request::Reset(_))) {
+            if let Some(e) = self.refusal(id, &Edit::ResetForm { names: None }) {
+                o.requests.retain(|r| !matches!(r, Request::Reset(_)));
+                refused.push(e);
+            }
             let doc = self.get(id).ok_or(EditError::NoDocument)?;
             validate_reset_work(&doc.form, states, &o.requests)?;
         }
@@ -1326,6 +1383,10 @@ impl Session {
                 Request::SetTemplateHidden { name, hidden } => pages.push(Edit::SetTemplateHidden { name, hidden }),
                 r => o.requests.push(r),
             }
+        }
+        if let Some(e) = pages.first().and_then(|edit| self.refusal(id, edit)) {
+            pages.clear();
+            refused.push(e);
         }
         // Said once, however many overlays the script asked for.
         if let Some(name) = overlaid {
@@ -1379,17 +1440,55 @@ impl Session {
         }
         let changes = changes(&baseline, &o.changed, &o.formatted);
         if !changes.is_empty() {
-            edits.push(Edit::ApplyScriptChanges { changes });
+            let edit = Edit::ApplyScriptChanges { changes };
+            match self.refusal(id, &edit) {
+                Some(e) => refused.push(e),
+                None => edits.push(edit),
+            }
         }
         edits.extend(pages);
+        let mut applied = false;
         if !edits.is_empty() {
             // The layers it turned, which the calculations its changes set off read (and may turn).
-            self.apply_turning(id, Edit::Batch { label: "Run JavaScript".into(), edits }, &o.layers)?;
-        } else if let Some(doc) = self.docs.iter_mut().find(|d| d.id == id) {
+            match self.apply_turning(id, Edit::Batch { label: "Run JavaScript".into(), edits }, &o.layers) {
+                Ok(()) => applied = true,
+                // Only the edit itself tells.
+                Err(e @ (EditError::SignedRewrite(_) | EditError::Signed)) => refused.push(e),
+                Err(e) => return Err(e),
+            }
+        }
+        if !applied && let Some(doc) = self.docs.iter_mut().find(|d| d.id == id) {
             let places = crate::script_view::layer_places(doc);
             crate::script_view::set_layers(doc, &places, &o.layers);
         }
-        Ok(o)
+        refused.dedup();
+        for e in &refused {
+            match &o.error {
+                None => o.error = Some(e.to_string()),
+                Some(_) => o.console.push(e.to_string()),
+            }
+        }
+        Ok(Applied { outcome: o, refused: refused.into_iter().next() })
+    }
+}
+
+/// A script's outcome with the edits it made applied to the document.
+#[derive(Debug)]
+pub(crate) struct Applied {
+    pub(crate) outcome: Outcome,
+    /// Why the document refused edits of it, when it refused any: the outcome's error says so too.
+    pub(crate) refused: Option<EditError>,
+}
+
+impl Applied {
+    /// The outcome; or the refusal, when there is nothing in the outcome besides.
+    fn delivered(self) -> Result<Outcome, EditError> {
+        let Self { outcome: o, refused } = self;
+        let nothing = o.alerts.is_empty() && o.console.is_empty() && o.requests.is_empty() && o.layers.is_empty() && o.doc_errors.is_empty();
+        match refused {
+            Some(e) if nothing && o.error.as_ref().is_some_and(|said| *said == e.to_string()) => Err(e),
+            _ => Ok(o),
+        }
     }
 }
 
@@ -1740,21 +1839,6 @@ fn drop_failed_link_effects(o: &mut Outcome) {
 }
 
 impl Session {
-    /// A read-only document takes none of a link's field changes or resets, but its other
-    /// requests (go to a page, say) still apply: the changes are dropped and, if there were any,
-    /// the outcome says why, as an edit there would (#2081).
-    fn keep_read_only_link_requests(&self, id: DocId, states: &[pdfcraft_js::FieldState], o: &mut Outcome) {
-        let Some(doc) = self.get(id).filter(|d| d.editor.is_none()) else { return };
-        let resets = o.requests.iter().any(|r| matches!(r, Request::Reset(_)));
-        let edited = resets || !changes(states, &o.changed, &o.formatted).is_empty();
-        o.changed.clear();
-        o.formatted.clear();
-        o.requests.retain(|r| !matches!(r, Request::Reset(_)));
-        if edited && o.error.is_none() {
-            o.error = Some(EditError::ReadOnly(doc.read_only_reason.clone().unwrap_or_default()).to_string());
-        }
-    }
-
     /// The job for link `index` (its raw annotation index) on page `page` (both 0-based) when
     /// its action is JavaScript: event "Link"/"Mouse Up" with the document as its target, on
     /// the link's page.
@@ -1786,7 +1870,7 @@ impl Session {
         crate::script_view::tell_view(doc, &mut runner.doc);
         runner.doc.page = page;
         // A link the reader clicked may change the pages, as both ways of running it allow.
-        runner.doc.template_edits = page_edits(Invocation::Asked, None, None, &[]).template_edits();
+        runner.doc.template_edits = self.template_edits(id, page_edits(Invocation::Asked, None, None, &[]));
         let fields = pdfcraft_forms::fields(cos);
         let states = std::sync::Arc::new(fields.iter().map(|f| field_state(cos, f, &runner.doc)).collect::<Vec<_>>());
         let job = pdfcraft_js::session::Job {
@@ -1803,8 +1887,8 @@ impl Session {
     /// Run link `index` on page `page` (0-based; the index is the link's place in the page's
     /// annotations) in the document's script realm, answering its prompts from `answers` in
     /// order (none: cancelled). Field changes and `resetForm` are applied as one undoable step,
-    /// unless the script failed: then nothing is committed and its requests are dropped. In a
-    /// read-only document the requests apply and the changes are refused.
+    /// unless the script failed: then nothing is committed and its requests are dropped. What the
+    /// document refuses is left out and said in the outcome's error; the rest applies.
     pub fn run_link_javascript(&mut self, id: DocId, page: usize, index: usize, answers: &[Option<String>]) -> Result<Outcome, EditError> {
         let (job, states) = self.link_job(id, page, index)?;
         // The reader is where the link is: the next script reads that page too.
@@ -1813,14 +1897,9 @@ impl Session {
         let mut o = runtime.lock().map_err(|_| EditError::Invalid("document script runtime is unavailable".into()))?.run(job, answers);
         settle_initializer(&mut o);
         drop_failed_link_effects(&mut o);
-        self.keep_read_only_link_requests(id, &states, &mut o);
         let discard = o.execution_refused && !o.realm_untouched;
         // A link the reader clicked: its script has the document as its target, as the console's does.
-        let result = self.apply_script_outcome(id, &states, o, page_edits(Invocation::Asked, None, None, &[]));
-        if discard || result.is_err() {
-            self.invalidate_javascript(id);
-        }
-        result
+        self.apply_run_outcome(id, &states, o, page_edits(Invocation::Asked, None, None, &[]), discard).map(|applied| applied.outcome)
     }
 }
 
@@ -1885,7 +1964,7 @@ impl Session {
         let states = std::sync::Arc::new(fields.iter().map(|f| field_state(cos, f, &runner.doc)).collect::<Vec<_>>());
         // Started for a click on a button, or from the console: what the reader asked for.
         let page_edits = page_edits(Invocation::Asked, target, target_id, &fields);
-        runner.doc.template_edits = page_edits.template_edits();
+        runner.doc.template_edits = self.template_edits(id, page_edits);
         let job = pdfcraft_js::session::Job {
             script: script.into(),
             event: target.map_or_else(
@@ -1943,15 +2022,9 @@ impl Session {
             return Err(EditError::Invalid("document changed while the script was running".into()));
         }
         p.runtime.lock().map_err(|_| EditError::Invalid("script runtime unavailable".into()))?.acknowledge_completion();
-        if p.link {
-            self.keep_read_only_link_requests(p.id, &p.states, &mut out);
-        }
         let discard = out.execution_refused && !out.realm_untouched;
-        let result = self.apply_script_outcome(p.id, &p.states, out, p.page_edits);
-        if discard || result.is_err() {
-            self.invalidate_javascript(p.id);
-        }
-        result
+        let applied = self.apply_run_outcome(p.id, &p.states, out, p.page_edits, discard)?;
+        if p.link { Ok(applied.outcome) } else { applied.delivered() }
     }
 }
 pub use pdfcraft_js::interaction::{InteractiveEvent, MenuItem, Prompt};

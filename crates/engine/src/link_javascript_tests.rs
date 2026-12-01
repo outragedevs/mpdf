@@ -33,6 +33,7 @@ fn linked(script: &str) -> Vec<u8> {
 #[derive(Default)]
 struct Extra<'a> {
     catalog: &'a str,
+    names: &'a str,
     form: &'a str,
     field: &'a str,
     objects: &'a [&'a str],
@@ -40,10 +41,10 @@ struct Extra<'a> {
 
 /// [`linked`], with `extra` added.
 fn linked_with(script: &str, extra: Extra) -> Vec<u8> {
-    let Extra { catalog, form, field, objects } = extra;
+    let Extra { catalog, names, form, field, objects } = extra;
     let mut objs = vec![
         format!(
-            "<< /Type /Catalog /Pages 2 0 R {catalog} /Names << /JavaScript << /Names [(init) 8 0 R] >> >> \
+            "<< /Type /Catalog /Pages 2 0 R {catalog} /Names << /JavaScript << /Names [(init) 8 0 R] >> {names} >> \
              /AcroForm << /Fields [4 0 R] /DA (/Helv 0 Tf 0 g) /DR << /Font << /Helv 5 0 R >> >> {form} >> >>"
         ),
         "<< /Type /Pages /Kids [6 0 R 3 0 R] /Count 2 /MediaBox [0 0 200 300] >>".into(),
@@ -230,4 +231,200 @@ fn the_page_a_link_ran_on_or_went_to_is_the_page_the_next_script_reads() {
     s.run_link_javascript(id, 1, 1, &[]).unwrap();
     s.run_javascript(id, "this.pageNum = 0", None).unwrap();
     assert_eq!(page(&mut s, id).as_deref(), Some("1"));
+}
+
+/// A script that changes everything a script can, turns a layer, and goes to a page.
+const CHANGES_ALL: &str = "note\\('x'\\); getField\\('log'\\).fillColor = color.red; getField\\('log'\\).setAction\\('Calculate', 'event.value = 1;'\\); \
+     this.resetForm\\(['log']\\); calculateNow\\(\\); app.runtimeHighlight = true; var t = this.getTemplate\\('T'\\); t.spawn\\(numPages, true, false\\); t.hidden = true; \
+     this.getOCGs\\(\\)[0].state = false; console.println\\('pages:' + numPages\\); this.pageNum = 0;";
+
+/// [`linked`] with `script`, a layer, a template page `T` and a push button `go`.
+fn with_template(script: &str) -> Vec<u8> {
+    linked_with(
+        script,
+        Extra {
+            catalog: "/OCProperties << /OCGs [9 0 R] /D << /Order [9 0 R] >> >>",
+            names: "/Templates << /Names [(T) 6 0 R] >>",
+            field: "/V (as it was)",
+            objects: &["<< /Type /OCG /Name (Red) >>"],
+            ..Extra::default()
+        },
+    )
+}
+
+/// `pdf`, opened without its owner password, allowing what `permissions` says.
+fn locked(pdf: Vec<u8>, permissions: i32) -> Vec<u8> {
+    let mut plain = pdfcraft_cos::Document::open(Arc::new(pdf)).unwrap();
+    plain
+        .set_encryption_legacy(&pdfcraft_cos::NewEncryption {
+            algorithm: pdfcraft_cos::Algorithm::Aes256,
+            user_password: "",
+            owner_password: "owner",
+            permissions,
+            encrypt_metadata: true,
+            seed: [7; 32],
+        })
+        .unwrap();
+    pdfcraft_cos::write_full(&plain, &Default::default()).unwrap()
+}
+
+/// A script as the reader's action runs it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Way {
+    Link,
+    Console,
+    #[cfg(not(target_arch = "wasm32"))]
+    StartedLink,
+    #[cfg(not(target_arch = "wasm32"))]
+    StartedConsole,
+}
+
+fn run(s: &mut Session, id: DocId, way: Way, script: &str) -> Result<js::Outcome, crate::EditError> {
+    let script = script.replace("\\(", "(").replace("\\)", ")");
+    #[cfg(not(target_arch = "wasm32"))]
+    let wait = |s: &mut Session, p: js::PendingScript| {
+        let o = match p.receiver.recv_timeout(std::time::Duration::from_secs(10)).unwrap() {
+            js::InteractiveEvent::Complete(o) => o,
+            js::InteractiveEvent::Prompt(..) => panic!("the script asks nothing"),
+        };
+        s.finish_javascript(p, o)
+    };
+    match way {
+        Way::Link => s.run_link_javascript(id, 1, 1, &[]),
+        Way::Console => s.run_javascript(id, &script, None),
+        #[cfg(not(target_arch = "wasm32"))]
+        Way::StartedLink => {
+            let p = s.start_link_javascript(id, 1, 1)?;
+            wait(s, p)
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        Way::StartedConsole => {
+            let p = s.start_javascript(id, &script, None)?;
+            wait(s, p)
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+const WAYS: [Way; 4] = [Way::Link, Way::Console, Way::StartedLink, Way::StartedConsole];
+#[cfg(target_arch = "wasm32")]
+const WAYS: [Way; 2] = [Way::Link, Way::Console];
+
+/// What asking for a change does not take from a script: where it goes, what it says, what it
+/// asks of the viewer, the layers it turns.
+fn rest_is_delivered(s: &Session, id: DocId, o: &js::Outcome, what: &str) {
+    assert!(o.requests.contains(&js::Request::GoToPage(0)), "{what}: {:?}", o.requests);
+    assert!(o.requests.contains(&js::Request::Highlight(true)), "{what}: {:?}", o.requests);
+    assert!(s.field_highlight, "{what}: the next script reads the highlight");
+    assert!(o.console.contains(&"pages:2".into()), "{what}: no page was promised to the script: {:?}", o.console);
+    assert!(!s.get(id).unwrap().info.layers[0].visible, "{what}: the layer is turned");
+}
+
+/// Every kind of change a link of a read-only document asks for is refused and said to be; the
+/// rest is delivered.
+#[test]
+fn a_read_only_documents_link_delivers_all_but_its_changes() {
+    for way in WAYS.into_iter().filter(|w| !format!("{w:?}").contains("Console")) {
+        let (mut s, id) = open_pdf(with_template(CHANGES_ALL));
+        s.docs.iter_mut().find(|d| d.id == id).unwrap().editor = None;
+        let o = run(&mut s, id, way, CHANGES_ALL).unwrap();
+        assert_eq!(o.error, Some(crate::EditError::ReadOnly(String::new()).to_string()), "{way:?}");
+        rest_is_delivered(&s, id, &o, &format!("{way:?}"));
+        assert_eq!((log(&s, id).as_str(), s.get(id).unwrap().info.pages.len()), ("as it was", 2), "{way:?}");
+    }
+}
+
+/// The finding itself: a template asked for and nothing else changed.
+#[test]
+fn a_read_only_documents_link_goes_to_its_page_after_a_template() {
+    for script in [
+        "this.getTemplate\\('T'\\).spawn\\(numPages, true, false\\); this.pageNum = 0;",
+        "this.getTemplate\\('T'\\).hidden = true; this.pageNum = 0;",
+    ] {
+        let (mut s, id) = open_pdf(with_template(script));
+        s.docs.iter_mut().find(|d| d.id == id).unwrap().editor = None;
+        let o = run(&mut s, id, Way::Link, script).unwrap();
+        assert_eq!(o.requests, [js::Request::GoToPage(0)], "{script}");
+        assert!(o.error.is_some(), "{script}");
+    }
+}
+
+/// As [`a_read_only_documents_link_delivers_all_but_its_changes`], where the document's security
+/// settings refuse the changes: for a link, a button and the console, run and started.
+#[test]
+fn what_the_security_settings_refuse_takes_nothing_else_of_a_script() {
+    for way in WAYS {
+        let (mut s, id) = open_pdf(locked(with_template(CHANGES_ALL), 0));
+        let o = run(&mut s, id, way, CHANGES_ALL).unwrap();
+        let error = o.error.clone().unwrap_or_default();
+        assert_eq!(error, crate::EditError::NotPermitted("filling in form fields").to_string(), "{way:?}");
+        assert!(o.console.contains(&crate::EditError::NotPermitted("page changes").to_string()), "{way:?}: {:?}", o.console);
+        rest_is_delivered(&s, id, &o, &format!("{way:?}"));
+        let doc = s.get(id).unwrap();
+        assert_eq!((log(&s, id).as_str(), doc.info.pages.len(), doc.dirty), ("as it was", 2, false), "{way:?}");
+    }
+}
+
+/// And where the document is signed and its file can't be appended to, so that any change would
+/// rewrite it.
+#[test]
+fn what_a_signed_rebuilt_file_refuses_takes_nothing_else_of_a_script() {
+    let p12 = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../sign/tests/data/ec-p256.p12")).unwrap();
+    let digital_id = crate::sign::pkcs12::open(&p12, "test").unwrap();
+    for way in WAYS {
+        let (mut s, id) = open_pdf(with_template(CHANGES_ALL));
+        let options = crate::sign::SignOptions { page: 0, rect: Some([20.0, 20.0, 180.0, 60.0]), ..Default::default() };
+        let signed = s.sign(id, &digital_id, options).unwrap();
+        s.mark_signed(id, signed, None).unwrap();
+        let mut bytes = s.get(id).unwrap().bytes.as_ref().clone();
+        let start = bytes.windows(10).rposition(|w| w == b"startxref\n").unwrap() + 10;
+        let end = start + bytes[start..].iter().position(|b| !b.is_ascii_digit()).unwrap();
+        bytes.splice(start..end, b"1".iter().copied());
+        let (mut s, id) = open_pdf(bytes);
+        assert!(s.get(id).unwrap().is_signed());
+        let o = run(&mut s, id, way, CHANGES_ALL).unwrap();
+        assert!(o.error.as_ref().is_some_and(|e| e.contains("signed document")), "{way:?}: {:?}", o.error);
+        rest_is_delivered(&s, id, &o, &format!("{way:?}"));
+        let doc = s.get(id).unwrap();
+        assert_eq!((log(&s, id).as_str(), doc.info.pages.len(), doc.dirty), ("as it was", 2, false), "{way:?}");
+    }
+}
+
+/// Where the settings allow filling in and not page changes, the fields change and the pages
+/// don't; and the other way round.
+#[test]
+fn each_kind_of_change_is_refused_on_its_own() {
+    let script = "getField\\('log'\\).value = 'x'; this.getTemplate\\('T'\\).spawn\\(numPages, true, false\\); this.pageNum = 0;";
+    for (permissions, filled, pages) in [(0x100, "x", 2), (0x400, "as it was", 3)] {
+        for way in WAYS {
+            let (mut s, id) = open_pdf(locked(with_template(script), permissions));
+            let doc = s.get(id).unwrap();
+            assert_eq!((doc.allows_form_filling(), doc.allows_assembly()), (pages == 2, pages == 3), "{permissions:#x}");
+            let o = run(&mut s, id, way, script).unwrap();
+            let refused = if pages == 2 { "page changes" } else { "filling in form fields" };
+            assert_eq!(o.error, Some(crate::EditError::NotPermitted(refused).to_string()), "{way:?}");
+            assert_eq!(o.requests, [js::Request::GoToPage(0)], "{way:?}");
+            assert_eq!((log(&s, id).as_str(), s.get(id).unwrap().info.pages.len()), (filled, pages), "{way:?}");
+        }
+    }
+}
+
+/// A refused script that leaves nothing else says so as an error of the run, as before; a step
+/// of an action fails on any refusal, so no file is passed on without it.
+#[test]
+fn a_run_that_only_asked_for_refused_changes_fails() {
+    let script = "getField\\('log'\\).value = 'x';";
+    let refused = crate::EditError::NotPermitted("filling in form fields");
+    let (mut s, id) = open_pdf(locked(with_template(script), 0));
+    assert_eq!(run(&mut s, id, Way::Console, script).unwrap_err(), refused);
+    let (mut s, id) = open_pdf(locked(with_template(CHANGES_ALL), 0));
+    assert_eq!(s.run_javascript_whole(id, "getField('log').value = 'x'; this.pageNum = 0;").unwrap_err(), refused);
+}
+
+/// What a script whose change was refused left in its realm is no later script's to read.
+#[test]
+fn a_refused_run_leaves_no_realm_behind() {
+    let (mut s, id) = open_pdf(locked(with_template(CHANGES_ALL), 0));
+    s.run_javascript(id, "var kept = 1; getField('log').value = 'x'; this.pageNum = 0;", None).unwrap();
+    assert_eq!(s.run_javascript(id, "typeof kept", None).unwrap().result.as_deref(), Some("undefined"));
 }

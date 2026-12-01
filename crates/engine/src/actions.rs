@@ -191,7 +191,8 @@ fn apply_step(s: &mut Session, id: DocId, step: &Step, log: &mut Vec<String>) ->
             return Ok(None);
         }
         Step::RunJavaScript(js) => {
-            let o = s.run_javascript(id, js, None)?;
+            // A change the document refuses fails the file, as any other step's would (below).
+            let o = s.run_javascript_whole(id, js)?;
             log.push(match o.error {
                 Some(e) => format!("Run a JavaScript: {e}"),
                 None => "Run a JavaScript".into(),
