@@ -56,26 +56,44 @@ pub fn jpeg_exif_orientation(bytes: &[u8]) -> u16 {
     orientation
 }
 
+/// A JPEG that has to be decoded and encoded again ends early: the decoder filled in the rows
+/// the file does not have ([`crate::cut_off`]). Encoding that again would turn a damaged photo
+/// into one that reads as whole, so there is no new JPEG.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct CutOff;
+
+/// Why [`encoded_again`] has no new JPEG.
+enum Undecoded {
+    /// The file does not decode, or the pixels do not encode.
+    Unreadable,
+    CutOff,
+}
+
 /// A JPEG whose EXIF Orientation is not "as stored" has its pixels turned (and re-encoded);
 /// everything else, and any JPEG this can't read, is returned unchanged. With turned pixels comes
 /// what the re-encoded bytes cannot be asked for ([`Carried`]): the resolution they have, where
-/// the photo names one, and the photo's ICC profile.
-pub(crate) fn upright(bytes: &[u8]) -> (Cow<'_, [u8]>, Carried) {
-    match turned(bytes) {
+/// the photo names one, and the photo's ICC profile. A photo to turn whose data ends early is
+/// [`CutOff`]: it is neither re-encoded with the rows the decoder made up nor passed on sideways.
+pub(crate) fn upright(bytes: &[u8]) -> Result<(Cow<'_, [u8]>, Carried), CutOff> {
+    Ok(match turned(bytes)? {
         Some((out, carried)) => (Cow::Owned(out), carried),
         None => (Cow::Borrowed(bytes), Carried::default()),
-    }
+    })
 }
 
-fn turned(bytes: &[u8]) -> Option<(Vec<u8>, Carried)> {
+fn turned(bytes: &[u8]) -> Result<Option<(Vec<u8>, Carried)>, CutOff> {
     if !bytes.starts_with(&[0xFF, 0xD8]) || !decodable_metadata(bytes) {
-        return None;
+        return Ok(None);
     }
     let orientation = jpeg_exif_orientation(bytes);
     if !matches!(orientation, 2..=8) {
-        return None;
+        return Ok(None);
     }
-    encoded_again(bytes, orientation)
+    match encoded_again(bytes, orientation, false) {
+        Ok(new) => Ok(Some(new)),
+        Err(Undecoded::Unreadable) => Ok(None),
+        Err(Undecoded::CutOff) => Err(CutOff),
+    }
 }
 
 /// The pixels of JPEG `bytes` alone, decoded and encoded again, with the resolution they have
@@ -86,19 +104,28 @@ pub(crate) fn pixels_only(bytes: &[u8]) -> Option<(Vec<u8>, Carried)> {
     if !bytes.starts_with(&[0xFF, 0xD8]) || !decodable_metadata(bytes) {
         return None;
     }
-    encoded_again(bytes, jpeg_exif_orientation(bytes))
+    // Such a file's end is what can't be read, which is all the decoder's warning says of it too
+    // (it has no end marker where one belongs): a picture whose scan is whole, with a broken
+    // segment after it, reads the same. The warning tells nothing new here and refuses nothing.
+    encoded_again(bytes, jpeg_exif_orientation(bytes), true).ok()
 }
 
 /// JPEG `bytes` decoded, turned as `orientation` says and encoded again, with their resolution
 /// and the ICC profile `bytes` carry.
-fn encoded_again(bytes: &[u8], orientation: u16) -> Option<(Vec<u8>, Carried)> {
+///
+/// `damaged_end`: the caller knows the file's end is unreadable, so the decoder's warning that
+/// the data ends early is expected and the picture is kept; otherwise that is [`Undecoded::CutOff`].
+fn encoded_again(bytes: &[u8], orientation: u16, damaged_end: bool) -> Result<(Vec<u8>, Carried), Undecoded> {
     #[cfg(test)]
     DECODES.with(|c| c.set(c.get().saturating_add(1)));
     let opts = craft_image_codecs::DecodeOptions {
         keep_orientation: false,
         limits: craft_image_codecs::Limits { max_pixels: MAX_PIXELS, ..Default::default() },
     };
-    let mut img = craft_image_codecs::decode_as_with(craft_image_codecs::Format::Jpeg, bytes, &opts).ok()?;
+    let mut img = craft_image_codecs::decode_as_with(craft_image_codecs::Format::Jpeg, bytes, &opts).map_err(|_| Undecoded::Unreadable)?;
+    if !damaged_end && crate::cut_off(&img) {
+        return Err(Undecoded::CutOff);
+    }
     if let Some((mut dx, mut dy)) = jfif_density_dpi(bytes) {
         if matches!(orientation, 5..=8) {
             (dx, dy) = (dy, dx);
@@ -115,9 +142,9 @@ fn encoded_again(bytes: &[u8], orientation: u16) -> Option<(Vec<u8>, Carried)> {
     let written = if img.layout() == craft_image_codecs::ChannelLayout::Cmyk { None } else { dpi };
     img.meta = craft_image_codecs::Metadata { dpi: written, ..Default::default() };
     let enc_opts = craft_image_codecs::EncodeOptions { jpeg_quality: QUALITY, embed_metadata: true, ..Default::default() };
-    let out = craft_image_codecs::encode(&img, craft_image_codecs::Format::Jpeg, &enc_opts).ok()?;
+    let out = craft_image_codecs::encode(&img, craft_image_codecs::Format::Jpeg, &enc_opts).map_err(|_| Undecoded::Unreadable)?;
     let icc = craft_image_codecs::jpeg_probe::probe_jpeg(bytes).ok().and_then(|probe| probe.icc);
-    Some((out, Carried { dpi: dpi.map(|(x, y)| (f64::from(x), f64::from(y))), icc }))
+    Ok((out, Carried { dpi: dpi.map(|(x, y)| (f64::from(x), f64::from(y))), icc }))
 }
 
 /// Most Extended XMP chunks a JPEG handed to the decoder may carry (64 MB of metadata). The
@@ -210,15 +237,15 @@ pub(crate) mod tests {
     #[test]
     fn orientation_is_applied_and_plain_images_are_left_alone() {
         let photo = phone_jpeg(6, 144);
-        let (turned, _) = upright(&photo);
+        let (turned, _) = upright(&photo).unwrap();
         assert!(matches!(turned, Cow::Owned(_)));
         let decoded = craft_image_codecs::decode(&turned).unwrap();
         assert_eq!((decoded.width(), decoded.height()), (20, 60));
         assert_eq!(jfif_density_dpi(&turned), Some((72.0, 144.0)));
         let stored = phone_jpeg(1, 72);
-        assert!(matches!(upright(&stored).0, Cow::Borrowed(_)));
-        assert!(matches!(upright(b"\x89PNG\r\n\x1a\n").0, Cow::Borrowed(_)));
-        assert!(matches!(upright(b"\xff\xd8 not a jpeg").0, Cow::Borrowed(_)));
+        assert!(matches!(upright(&stored).unwrap().0, Cow::Borrowed(_)));
+        assert!(matches!(upright(b"\x89PNG\r\n\x1a\n").unwrap().0, Cow::Borrowed(_)));
+        assert!(matches!(upright(b"\xff\xd8 not a jpeg").unwrap().0, Cow::Borrowed(_)));
     }
 
     /// A sideways photo whose EXIF names its author and whose XMP packet carries a GPS position.
@@ -263,7 +290,7 @@ pub(crate) mod tests {
         let source = craft_image_codecs::decode(&photo).unwrap();
         assert!(source.meta.exif.as_deref().is_some_and(|e| contains(e, b"Erika Mustermann")));
         assert!(source.meta.xmp.as_deref().is_some_and(|x| x.contains("GPSLatitude")));
-        let (turned, _) = upright(&photo);
+        let (turned, _) = upright(&photo).unwrap();
         assert!(matches!(turned, Cow::Owned(_)));
         let decoded = craft_image_codecs::decode(&turned).unwrap();
         assert_eq!((decoded.width(), decoded.height()), (20, 60));
@@ -300,8 +327,8 @@ pub(crate) mod tests {
         let photo = phone_jpeg(6, 144);
         let with = |n: usize| with_extended_xmp_chunks(&photo, n);
         DECODES.with(|c| c.set(0));
-        assert!(matches!(upright(&with(4)).0, Cow::Owned(_)), "a few chunks are an ordinary photo");
-        assert!(matches!(upright(&with(5_000)).0, Cow::Borrowed(_)));
+        assert!(matches!(upright(&with(4)).unwrap().0, Cow::Owned(_)), "a few chunks are an ordinary photo");
+        assert!(matches!(upright(&with(5_000)).unwrap().0, Cow::Borrowed(_)));
         assert_eq!(DECODES.with(std::cell::Cell::get), 1, "only the ordinary photo reached the decoder");
     }
 
@@ -314,7 +341,7 @@ pub(crate) mod tests {
 
         assert!(!decodable_metadata(&flooded));
         DECODES.with(|c| c.set(0));
-        assert!(matches!(upright(&flooded).0, Cow::Borrowed(_)));
+        assert!(matches!(upright(&flooded).unwrap().0, Cow::Borrowed(_)));
         assert_eq!(DECODES.with(std::cell::Cell::get), 0);
         assert_eq!(without_extended_xmp(&flooded), [&photo[..2], noise.as_slice(), &photo[2..]].concat());
     }

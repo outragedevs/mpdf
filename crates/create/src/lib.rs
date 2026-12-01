@@ -313,6 +313,17 @@ fn jpeg_image(probe: craft_image_codecs::jpeg_probe::JpegProbe, data: Vec<u8>, d
     Embedded { dict: d, data, filtered: true, smask: None, icc: probe.icc, px: (probe.width, probe.height), dpi: dpi.unwrap_or(probe.dpi) }
 }
 
+/// Whether the decoder made up part of `img`: the file's image data ends early (it is cut off or
+/// damaged) and the decoder filled in the rest ([`craft_image_codecs::DecodeWarning::Truncated`]).
+/// A picture like that looks whole once it is in a PDF, so nothing made from an image file here
+/// keeps it: every decode in this crate asks, and refuses the file with [`INCOMPLETE`].
+pub(crate) fn cut_off(img: &craft_image_codecs::Image) -> bool {
+    img.warnings.iter().any(|w| matches!(w, craft_image_codecs::DecodeWarning::Truncated { .. }))
+}
+
+/// What the user reads of an image [`cut_off`].
+const INCOMPLETE: &str = "the image data ends early (the file is cut off or damaged): part of the picture is missing, so it was not converted";
+
 /// Why [`eight_bit_samples`] has no samples to give.
 #[derive(Debug, PartialEq, Eq)]
 enum SampleError {
@@ -358,6 +369,9 @@ fn png_image(name: &str, bytes: &[u8]) -> Result<Embedded, CreateError> {
         craft_image_codecs::CodecError::LimitExceeded(m) => bad(format!("image too large: {m}")),
         other => bad(other.to_string()),
     })?;
+    if cut_off(&img) {
+        return Err(bad(INCOMPLETE.into()));
+    }
     let dpi = img.meta.dpi.map(|(x, y)| (f64::from(x), f64::from(y))).filter(|&(x, y)| x > 0.0 && y > 0.0).unwrap_or((72.0, 72.0));
     let icc = img.icc.clone();
     let (w, h) = (img.width(), img.height());
@@ -446,6 +460,9 @@ fn decoded(name: &str, bytes: &[u8], format: craft_image_codecs::Format) -> Resu
     }
     let img = craft_image_codecs::decode_as_with(format, bytes, &craft_image_codecs::DecodeOptions::default())
         .map_err(|e| CreateError::Image(name.into(), e.to_string()))?;
+    if cut_off(&img) {
+        return Err(CreateError::Image(name.into(), INCOMPLETE.into()));
+    }
     let dims = (img.width(), img.height());
     let raw = img.to_rgba8();
     Ok(rgba_image(&raw, dims, (72.0, 72.0)))
@@ -519,6 +536,9 @@ fn pcx(name: &str, bytes: &[u8]) -> Result<Embedded, CreateError> {
         ..Default::default()
     };
     let image = craft_image_codecs::decode_as_with(craft_image_codecs::Format::Pcx, &input, &opts).map_err(|e| bad(&e.to_string()))?;
+    if cut_off(&image) {
+        return Err(bad(INCOMPLETE));
+    }
     // The accepted layouts above are RGB8 in the pinned shared decoder. Refuse an unexpected
     // contract rather than interpreting alpha or high-depth bytes as DeviceRGB samples.
     if image.layout() != craft_image_codecs::ChannelLayout::Rgb || image.sample_type() != craft_image_codecs::SampleType::U8 {
@@ -605,6 +625,14 @@ fn tiff_pages_within(name: &str, bytes: &[u8], wanted: usize, budget: usize) -> 
             break;
         }
         let img = craft_image_codecs::decode_tiff_page(bytes, idx, &opts).map_err(|e| bad(e.to_string()))?;
+        // Strips or tiles the file does not have decode to an empty part of the page. Embedding
+        // that would publish a damaged scan as a whole one: the file is refused, with the page.
+        if cut_off(&img) {
+            return Err(bad(format!(
+                "page {} of the TIFF is incomplete: part of its image data is missing (the file is cut off or damaged), so the file was not converted",
+                out.len() + 1
+            )));
+        }
         let (w, h) = (img.width(), img.height());
         let dpi = img.meta.dpi.map(|(x, y)| (f64::from(x), f64::from(y))).filter(|&(x, y)| x > 0.0 && y > 0.0).unwrap_or((72.0, 72.0));
         let data_buf = eight_bit_samples(&img).map_err(|e| {
@@ -739,7 +767,7 @@ pub fn source_kind(name: &str, bytes: &[u8]) -> Option<SourceKind> {
 /// `wanted` are read.
 fn embed(name: &str, bytes: &[u8], wanted: usize) -> Result<Vec<Embedded>, CreateError> {
     if bytes.starts_with(&[0xFF, 0xD8]) {
-        let (upright, carried) = upright_image::upright(bytes);
+        let (upright, carried) = upright_image::upright(bytes).map_err(|upright_image::CutOff| CreateError::Image(name.into(), INCOMPLETE.into()))?;
         Ok(vec![jpeg(name, &upright, carried)?])
     } else if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         Ok(vec![png_image(name, bytes)?])

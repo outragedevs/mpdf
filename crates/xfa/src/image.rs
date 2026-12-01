@@ -159,6 +159,15 @@ fn too_big() -> String {
     format!("an image has more than {} million pixels and is left out", MAX_PIXELS / 1_000_000)
 }
 
+/// Whether the decoder made up part of `img`: the image data ends early and the decoder filled in
+/// the rest. Drawn on a page, such a picture would look whole, so [`decode`] leaves it out and
+/// says why, as it does for a picture that does not decode at all.
+fn cut_off(img: &craft_image_codecs::Image) -> bool {
+    img.warnings.iter().any(|w| matches!(w, craft_image_codecs::DecodeWarning::Truncated { .. }))
+}
+
+const CUT_OFF: &str = "its data ends early (the picture is cut off or damaged), so part of it is missing";
+
 /// Decode a PNG, GIF (its first frame), BMP or TIFF (its first page). JPEGs are embedded as they
 /// are and are not decoded here. The error is the warning to show.
 pub fn decode(data: &[u8]) -> Result<Decoded, String> {
@@ -174,6 +183,9 @@ pub fn decode(data: &[u8]) -> Result<Decoded, String> {
                 craft_image_codecs::CodecError::LimitExceeded(_) => too_big(),
                 other => bad(other.to_string()),
             })?;
+            if cut_off(&img) {
+                return Err(bad(CUT_OFF.into()));
+            }
             let (fw, fh) = (img.width(), img.height());
             if !fits(fw, fh) {
                 return Err(too_big());
@@ -217,6 +229,9 @@ pub fn decode(data: &[u8]) -> Result<Decoded, String> {
                 craft_image_codecs::CodecError::LimitExceeded(_) => too_big(),
                 other => bad(other.to_string()),
             })?;
+            if cut_off(&img) {
+                return Err(bad(CUT_OFF.into()));
+            }
             let raw = img.to_rgba8();
             let (width, height) = (img.width(), img.height());
             if !fits(width, height) {
@@ -229,5 +244,51 @@ pub fn decode(data: &[u8]) -> Result<Decoded, String> {
             Ok(Decoded { width, height, color_space: if gray { "DeviceGray" } else { "DeviceRGB" }, samples, alpha })
         }
         Some(Kind::Jpeg) | None => Err(bad("not a PNG, GIF, BMP or TIFF".into())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// A 1 × 2 grey TIFF of two one-row strips; with `cut`, the second strip lies past the end of
+    /// the file.
+    fn two_strip_tiff(cut: bool) -> Vec<u8> {
+        // Header (8), the IFD (2 + 8 entries of 12 + 4), the two StripOffsets (8), the two
+        // StripByteCounts (8), then the strips.
+        let (offsets_at, counts_at, strips_at) = (110u32, 118u32, 126u32);
+        let (short, long) = (3u16, 4u16);
+        let mut b = b"II*\0".to_vec();
+        b.extend_from_slice(&8u32.to_le_bytes());
+        b.extend_from_slice(&8u16.to_le_bytes());
+        for (tag, ty, count, value) in [
+            (256u16, short, 1u32, 1u32),
+            (257, short, 1, 2),
+            (258, short, 1, 8),
+            (259, short, 1, 1),
+            (262, short, 1, 1),
+            (273, long, 2, offsets_at),
+            (278, short, 1, 1),
+            (279, long, 2, counts_at),
+        ] {
+            b.extend_from_slice(&tag.to_le_bytes());
+            b.extend_from_slice(&ty.to_le_bytes());
+            b.extend_from_slice(&count.to_le_bytes());
+            b.extend_from_slice(&value.to_le_bytes());
+        }
+        b.extend_from_slice(&0u32.to_le_bytes());
+        for v in [strips_at, if cut { strips_at + 4096 } else { strips_at + 1 }, 1, 1] {
+            b.extend_from_slice(&v.to_le_bytes());
+        }
+        b.extend_from_slice(&[0x40, 0x80]);
+        b
+    }
+
+    /// A TIFF that lacks one of its strips decodes with that part empty. It is left out with the
+    /// reason, not drawn as if it were the whole picture.
+    #[test]
+    fn a_picture_missing_part_of_its_data_is_left_out() {
+        let whole = super::decode(&two_strip_tiff(false)).unwrap();
+        assert_eq!((whole.width, whole.height, &whole.samples[..]), (1, 2, &[0x40, 0x80][..]));
+        let Err(why) = super::decode(&two_strip_tiff(true)) else { panic!("drew a picture half of which is in no file") };
+        assert!(why.contains("left out") && why.contains("ends early"), "{why}");
     }
 }

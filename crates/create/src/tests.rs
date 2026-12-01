@@ -1822,6 +1822,106 @@ fn a_picture_in_an_unflagged_tiff_sub_ifd_is_not_a_page() {
     }
 }
 
+/// `tif` (little-endian, classic) with strip `strip` of the directory at `ifd` moved past the end
+/// of the file: the directory list stays whole, and that strip's rows are in no file.
+fn without_strip(mut tif: Vec<u8>, ifd: usize, strip: usize) -> Vec<u8> {
+    let u16_at = |b: &[u8], at: usize| u16::from_le_bytes([b[at], b[at + 1]]);
+    let u32_at = |b: &[u8], at: usize| u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]]);
+    let gone = u32::try_from(tif.len()).unwrap() + 4096;
+    for entry in (0..usize::from(u16_at(&tif, ifd))).map(|i| ifd + 2 + 12 * i) {
+        if u16_at(&tif, entry) != craft_tiff::tags::STRIP_OFFSETS {
+            continue;
+        }
+        let (kind, count) = (u16_at(&tif, entry + 2), u32_at(&tif, entry + 4) as usize);
+        assert!(kind == 4 && strip < count, "StripOffsets are LONGs, one a strip");
+        let values = if count == 1 { entry + 8 } else { u32_at(&tif, entry + 8) as usize };
+        tif[values + 4 * strip..values + 4 * strip + 4].copy_from_slice(&gone.to_le_bytes());
+        return tif;
+    }
+    panic!("the directory has no StripOffsets");
+}
+
+/// A TIFF whose directories are all there but whose second page lacks one of its two strips
+/// decodes to a page half empty. Embedding it would pass a damaged scan off as a whole one: the
+/// file is refused, and the message names the page. The first page alone is still a picture.
+#[test]
+fn a_tiff_page_missing_part_of_its_image_data_is_refused() {
+    let page = || {
+        let mut ifd = craft_tiff::IfdBuilder::new()
+            .with(craft_tiff::tags::IMAGE_WIDTH, craft_tiff::Value::Long(vec![64]))
+            .with(craft_tiff::tags::IMAGE_LENGTH, craft_tiff::Value::Long(vec![64]))
+            .with(craft_tiff::tags::BITS_PER_SAMPLE, craft_tiff::Value::Short(vec![8]))
+            .with(craft_tiff::tags::COMPRESSION, craft_tiff::Value::Short(vec![1]))
+            .with(craft_tiff::tags::PHOTOMETRIC, craft_tiff::Value::Short(vec![1]))
+            .with(craft_tiff::tags::SAMPLES_PER_PIXEL, craft_tiff::Value::Short(vec![1]));
+        ifd.set_image(craft_tiff::ImageData::Strips { rows_per_strip: 32, strips: vec![vec![128; 64 * 32], vec![128; 64 * 32]] });
+        ifd
+    };
+    let whole = craft_tiff::TiffWriter::new(craft_tiff::ByteOrder::Little, false).write(&[page(), page()]).unwrap();
+    let info = craft_image_codecs::tiff_info(&whole).unwrap();
+    let (first, second) = (info.pages[0].ifd_offset as usize, info.pages[1].ifd_offset as usize);
+    let damaged = without_strip(whole.clone(), second, 1);
+    let info = craft_image_codecs::tiff_info(&damaged).unwrap();
+    assert!(info.complete && info.page_count() == 2, "the list of pages is whole");
+    let decoded = craft_image_codecs::decode_tiff_page(&damaged, 1, &craft_image_codecs::DecodeOptions::default()).unwrap();
+    assert!(cut_off(&decoded), "the decoder fills the page in and says so: {:?}", decoded.warnings);
+    match from_images(&[("scan.tif".into(), damaged.clone())]) {
+        Err(CreateError::Image(name, m)) => {
+            assert_eq!(name, "scan.tif");
+            assert!(m.contains("page 2 of the TIFF is incomplete"), "{m}");
+        }
+        other => panic!("converted a page with half its rows missing: {:?}", other.map(|d| pages(&reopen(&d)).len())),
+    }
+    let mut doc = Document::new_empty();
+    assert!(image_xobject(&mut doc, "scan.tif", &damaged).is_ok(), "the first page is whole, and it is all a picture reads");
+    match image_xobject(&mut doc, "scan.tif", &without_strip(whole.clone(), first, 1)) {
+        Err(CreateError::Image(_, m)) => assert!(m.contains("page 1 of the TIFF is incomplete"), "{m}"),
+        other => panic!("placed a picture with half its rows missing: {:?}", other.map(|(_, size)| size)),
+    }
+    assert_eq!(pages(&reopen(&from_images(&[("whole.tif".into(), whole)]).unwrap())).len(), 2);
+}
+
+/// A sideways photo is decoded, turned and encoded again. One whose data ends early decodes with
+/// the missing rows made up, and encoding that again would make a whole-looking photo of it: it
+/// is refused instead, by Create and wherever a picture is placed.
+#[test]
+fn a_sideways_jpeg_cut_off_in_its_data_is_not_encoded_again() {
+    // Noise, so the scan is long enough to cut in the middle.
+    let mut seed = 0x2545_f491u32;
+    let noise: Vec<u8> = (0..96 * 96 * 3)
+        .map(|_| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            (seed >> 24) as u8
+        })
+        .collect();
+    let image = craft_image_codecs::Image::from_u8(96, 96, craft_image_codecs::ChannelLayout::Rgb, noise).unwrap();
+    let jpeg = craft_image_codecs::encode(&image, craft_image_codecs::Format::Jpeg, &craft_image_codecs::EncodeOptions::default()).unwrap();
+    let mut exif = b"Exif\0\0II\x2a\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0".to_vec();
+    exif.extend_from_slice(&[6, 0, 0, 0, 0, 0, 0, 0]);
+    let mut photo = jpeg[..2].to_vec();
+    photo.extend_from_slice(&[0xff, 0xe1]);
+    photo.extend_from_slice(&((exif.len() + 2) as u16).to_be_bytes());
+    photo.extend_from_slice(&exif);
+    photo.extend_from_slice(&jpeg[2..]);
+    assert!(from_images(&[("whole.jpg".into(), photo.clone())]).is_ok(), "the whole photo converts");
+    // The file stops in the middle of the scan, as a broken download does.
+    let cut = photo[..photo.len() - jpeg.len() / 2].to_vec();
+    let decoded = craft_image_codecs::decode(&cut).unwrap();
+    assert!(cut_off(&decoded), "the decoder fills the photo in and says so: {:?}", decoded.warnings);
+    assert_eq!(upright_image::upright(&cut).map(|_| ()), Err(upright_image::CutOff));
+    match from_images(&[("cut.jpg".into(), cut.clone())]) {
+        Err(CreateError::Image(name, m)) => {
+            assert_eq!(name, "cut.jpg");
+            assert!(m.contains("ends early"), "{m}");
+        }
+        other => panic!("encoded a cut-off photo again: {:?}", other.map(|d| pages(&reopen(&d)).len())),
+    }
+    let mut doc = Document::new_empty();
+    assert!(matches!(image_xobject(&mut doc, "cut.jpg", &cut), Err(CreateError::Image(..))));
+}
+
 /// A one-pixel GIF on a `w`×`h` logical screen: the decoder paints it on a canvas that size.
 fn gif_on_screen(w: u16, h: u16) -> Vec<u8> {
     let mut gif = b"GIF89a".to_vec();
@@ -3418,7 +3518,7 @@ fn a_jpeg_leaves_its_metadata_behind_and_keeps_its_picture() {
     let profile = icc_profile(b"RGB ");
     let photo = private_jpeg(&profile);
     // The fixture is read as intended: it is embedded as stored, and it says all of it.
-    assert!(matches!(crate::upright_image::upright(&photo).0, std::borrow::Cow::Borrowed(_)));
+    assert!(matches!(crate::upright_image::upright(&photo).unwrap().0, std::borrow::Cow::Borrowed(_)));
     for private in PRIVATE {
         assert!(has(&photo, private), "{private:?}");
     }
@@ -3465,7 +3565,7 @@ fn bytes_behind_a_jpegs_icc_profile_stay_out_of_both_copies_in_the_pdf() {
         let after_exif = 22 + usize::from(u16::from_be_bytes([plain[22], plain[23]]));
         [&plain[..after_exif], &icc, &plain[after_exif..]].concat()
     };
-    assert!(matches!(crate::upright_image::upright(&turned).0, std::borrow::Cow::Owned(_)), "the fixture is turned");
+    assert!(matches!(crate::upright_image::upright(&turned).unwrap().0, std::borrow::Cow::Owned(_)), "the fixture is turned");
     for (what, photo) in [("as stored", private_jpeg(&ridden)), ("encoded again", turned)] {
         assert!(has(&photo, MARKER), "{what}: the fixture carries the marker");
         assert_eq!(probe_jpeg(&photo).unwrap().icc, Some(ridden.clone()), "{what}: inside the profile's chunk");
@@ -3496,7 +3596,7 @@ fn a_turned_jpeg_keeps_its_colour_profile_and_leaves_its_metadata_behind() {
         let icc = jpeg_segment(0xE2, &[b"ICC_PROFILE\0\x01\x01".as_slice(), &profile].concat());
         let photo = [&plain[..50], &private_segments(), &icc, &plain[50..]].concat();
         // The fixture is read as intended: it is turned, tagged, and says who took it where.
-        assert!(matches!(crate::upright_image::upright(&photo).0, std::borrow::Cow::Owned(_)), "{device:?}");
+        assert!(matches!(crate::upright_image::upright(&photo).unwrap().0, std::borrow::Cow::Owned(_)), "{device:?}");
         assert_eq!(probe_jpeg(&photo).unwrap().icc, Some(profile.clone()), "{device:?}");
         for private in PRIVATE {
             assert!(has(&photo, private), "{device:?}: {private:?}");

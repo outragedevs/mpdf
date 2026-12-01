@@ -148,6 +148,11 @@ pub(crate) fn decode_source(bytes: &[u8]) -> Result<DynamicImage, SignatureImage
         craft_image_codecs::CodecError::LimitExceeded(_) => SignatureImageError::Size,
         other => SignatureImageError::Decode(other.to_string()),
     })?;
+    // A file cut off in its image data decodes with the rest made up. Stored as a signature it
+    // would be normalized to a PNG that reads as whole, so it is refused here.
+    if decoded.warnings.iter().any(|w| matches!(w, craft_image_codecs::DecodeWarning::Truncated { .. })) {
+        return Err(SignatureImageError::Decode("the image data ends early (the file is cut off or damaged)".into()));
+    }
     let (dw, dh) = (decoded.width(), decoded.height());
     if dw == 0 || dh == 0 || u64::from(dw) * u64::from(dh) > MAX_SOURCE_PIXELS {
         return Err(SignatureImageError::Size);
@@ -294,7 +299,31 @@ mod tests {
         assert!(matches!(SignatureImage::from_bytes(b"GIF89a\x02\0\x02\0"), Err(SignatureImageError::Format)));
     }
 
-    /// #1075: a 6025 x 2506 scan is scaled down to fit 4096 per side and 4 megapixels.
+    /// A JPEG that stops in the middle of its scan decodes with the missing rows made up. It is
+    /// not kept as a signature, which would be stored as a PNG that reads as whole.
+    #[test]
+    fn a_signature_image_cut_off_in_its_data_is_rejected() {
+        let mut seed = 0x2545_f491u32;
+        let noise: Vec<u8> = (0..96 * 96 * 3)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                (seed >> 24) as u8
+            })
+            .collect();
+        let image = craft_image_codecs::Image::from_u8(96, 96, craft_image_codecs::ChannelLayout::Rgb, noise).unwrap();
+        let jpeg = craft_image_codecs::encode(&image, craft_image_codecs::Format::Jpeg, &craft_image_codecs::EncodeOptions::default()).unwrap();
+        assert!(SignatureImage::from_bytes(&jpeg).is_ok(), "the whole file is a signature image");
+        let cut = &jpeg[..jpeg.len() / 2];
+        let decoded = craft_image_codecs::decode(cut).unwrap();
+        assert!(!decoded.warnings.is_empty(), "the decoder fills the picture in and says so");
+        match SignatureImage::from_bytes(cut) {
+            Err(SignatureImageError::Decode(why)) => assert!(why.contains("ends early"), "{why}"),
+            other => panic!("kept a cut-off picture: {:?}", other.map(|i| i.size())),
+        }
+    }
+
     #[test]
     fn large_signature_images_are_scaled_down() {
         let image = SignatureImage::from_bytes(&png(6025, 2506)).unwrap();
