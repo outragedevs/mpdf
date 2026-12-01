@@ -21,12 +21,12 @@ pub enum RenameError {
     Unsaved,
     /// The new name is empty.
     Empty,
-    /// The new name can't be used as a file name; the reason says why.
-    Invalid(String),
+    /// The new name can't be used as a file name.
+    Invalid(InvalidName),
     /// Another file already has that name.
     Exists(String),
-    /// The operating system refused (in use by another program, no permission, …).
-    Failed(String),
+    /// The move was not made (in use by another program, no permission, …).
+    Failed(RenameFailure),
     /// The same file is open a second time in this session, as that document: renaming it here
     /// would leave the other pointing at the old name, which its next save in place would bring
     /// back, the file then under two names with different contents.
@@ -35,6 +35,89 @@ pub enum RenameError {
     /// outside, so the name looks free, but the document still writes there when it is saved in
     /// place, which would replace the renamed file.
     TargetOpen(DocId),
+}
+
+/// Why a name can't be a file's. A viewer says each in its own words and language.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InvalidName {
+    /// It holds a character no file name may hold.
+    Character(char),
+    /// It holds control characters.
+    Control,
+    /// It ends with a dot.
+    EndsWithDot,
+    /// Its stem is a name Windows reserves for a device.
+    Device(String),
+    /// It is longer than file systems take: the limit, in bytes.
+    TooLong(usize),
+    /// The full path would be longer than this system takes: the limit, in characters.
+    PathTooLong(usize),
+}
+
+impl std::fmt::Display for InvalidName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Character(c) => write!(f, "a file name can't contain {c}"),
+            Self::Control => write!(f, "a file name can't contain control characters"),
+            Self::EndsWithDot => write!(f, "a file name can't end with a dot"),
+            Self::Device(stem) => write!(f, "{stem} is a name Windows reserves for a device"),
+            Self::TooLong(limit) => write!(f, "a file name can be at most {limit} bytes"),
+            Self::PathTooLong(limit) => write!(f, "the full path would be over this system's limit of {limit} characters: use a shorter name"),
+        }
+    }
+}
+
+/// Why the move was not made. A viewer says each in its own words and language.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RenameFailure {
+    /// The document was closed meanwhile.
+    Closed,
+    /// The system refused the access: the file is in use, or the folder can't be written.
+    Denied,
+    /// The file is not where it was opened from.
+    Gone,
+    /// The file system has no step that renames without the risk of replacing another file
+    /// ([`no_safe_move`]).
+    NoSafeMove,
+    /// The system has no move that can be kept inside the allowed folder ([`no_rooted_move`]).
+    NoRootedMove,
+    /// Anything else, in the system's words.
+    Other(String),
+}
+
+impl std::fmt::Display for RenameFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Closed => write!(f, "the document is no longer open"),
+            Self::Denied => write!(f, "it is open in another program, or you don't have permission"),
+            Self::Gone => write!(f, "it is no longer where it was opened from"),
+            Self::NoSafeMove => write!(
+                f,
+                "this drive can't rename a file without the risk of replacing another one: rename it in the file manager, then open it again"
+            ),
+            Self::NoRootedMove => write!(
+                f,
+                "this system can't keep a rename inside the allowed folder if a folder on the way is replaced meanwhile: rename it in the file manager, or from a session started without --root, then open it again"
+            ),
+            Self::Other(why) => write!(f, "{why}"),
+        }
+    }
+}
+
+// The moves are functions of `std::io`; the two refusals of their own go through its error.
+impl std::error::Error for RenameFailure {}
+
+impl From<std::io::Error> for RenameFailure {
+    fn from(e: std::io::Error) -> Self {
+        match e.kind() {
+            std::io::ErrorKind::PermissionDenied => Self::Denied,
+            std::io::ErrorKind::NotFound => Self::Gone,
+            _ => match e.get_ref().and_then(|own| own.downcast_ref::<Self>()) {
+                Some(own) => own.clone(),
+                None => Self::Other(e.to_string()),
+            },
+        }
+    }
 }
 
 impl std::fmt::Display for RenameError {
@@ -151,13 +234,13 @@ pub fn new_file_name(current: &Path, typed: &str) -> Result<String, RenameError>
         return Err(RenameError::Empty);
     }
     if let Some(c) = typed.chars().find(|c| RESERVED_CHARS.contains(c)) {
-        return Err(RenameError::Invalid(format!("a file name can't contain {c}")));
+        return Err(RenameError::Invalid(InvalidName::Character(c)));
     }
     if typed.chars().any(char::is_control) {
-        return Err(RenameError::Invalid("a file name can't contain control characters".into()));
+        return Err(RenameError::Invalid(InvalidName::Control));
     }
     if typed.ends_with('.') {
-        return Err(RenameError::Invalid("a file name can't end with a dot".into()));
+        return Err(RenameError::Invalid(InvalidName::EndsWithDot));
     }
     let ext = kept_extension(current);
     let name = match &ext {
@@ -166,17 +249,17 @@ pub fn new_file_name(current: &Path, typed: &str) -> Result<String, RenameError>
     };
     let stem = name.split('.').next().unwrap_or_default().trim_end();
     if DEVICE_NAMES.iter().any(|d| d.eq_ignore_ascii_case(stem)) {
-        return Err(RenameError::Invalid(format!("{stem} is a name Windows reserves for a device")));
+        return Err(RenameError::Invalid(InvalidName::Device(stem.to_owned())));
     }
     if name.len() > MAX_NAME_LEN || name.encode_utf16().count() > MAX_NAME_LEN {
-        return Err(RenameError::Invalid(format!("a file name can be at most {MAX_NAME_LEN} bytes")));
+        return Err(RenameError::Invalid(InvalidName::TooLong(MAX_NAME_LEN)));
     }
     if let Some(limit) = MAX_PATH_LEN {
         let full = current.with_file_name(&name);
         // Windows' `\\?\` prefix lifts the limit.
         let extended = cfg!(windows) && full.to_string_lossy().starts_with(r"\\?\");
         if !extended && path_len(&full) > limit {
-            return Err(RenameError::Invalid(format!("the full path would be over this system's limit of {limit} characters: use a shorter name")));
+            return Err(RenameError::Invalid(InvalidName::PathTooLong(limit)));
         }
     }
     Ok(name)
@@ -410,10 +493,7 @@ fn made_by(step: &'static str) {
 /// the risk of replacing a file.
 #[cfg(not(windows))]
 fn no_safe_move() -> std::io::Error {
-    std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
-        "this drive can't rename a file without the risk of replacing another one: rename it in the file manager, then open it again",
-    )
+    std::io::Error::new(std::io::ErrorKind::Unsupported, RenameFailure::NoSafeMove)
 }
 
 /// Rename `old` to `new` in one step that fails (`AlreadyExists`) when `new` is taken: Linux's
@@ -552,10 +632,7 @@ fn remove_claim(claim: &std::fs::File, new: &Path) {
 /// be kept there (Windows).
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn no_rooted_move() -> std::io::Error {
-    std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
-        "this system can't keep a rename inside the allowed folder if a folder on the way is replaced meanwhile: rename it in the file manager, or from a session started without --root, then open it again",
-    )
+    std::io::Error::new(std::io::ErrorKind::Unsupported, RenameFailure::NoRootedMove)
 }
 
 /// The move made below a folder, without following a link (Linux and macOS; see
@@ -715,7 +792,7 @@ impl Session {
     /// the move can tell (the folder can't be written, the file is in use, a file appeared under
     /// the name meanwhile) is not known here.
     pub fn rename_check(&self, id: DocId, typed: &str) -> Result<Option<PathBuf>, RenameError> {
-        let doc = self.get(id).ok_or_else(|| RenameError::Failed("the document is no longer open".into()))?;
+        let doc = self.get(id).ok_or(RenameError::Failed(RenameFailure::Closed))?;
         let current = PathBuf::from(doc.path.clone().ok_or(RenameError::NoFile)?);
         let Some(target) = rename_target(&current, typed)? else { return Ok(None) };
         // Guard: a second document opened from the same file keeps the old path, and its next
@@ -736,7 +813,7 @@ impl Session {
     }
 
     fn rename_with(&mut self, id: DocId, typed: &str, root: Option<&Path>, strict: bool) -> Result<String, RenameError> {
-        let doc = self.get(id).ok_or_else(|| RenameError::Failed("the document is no longer open".into()))?;
+        let doc = self.get(id).ok_or(RenameError::Failed(RenameFailure::Closed))?;
         let current = PathBuf::from(doc.path.clone().ok_or(RenameError::NoFile)?);
         if doc.dirty {
             return Err(RenameError::Unsaved);
@@ -761,9 +838,7 @@ impl Session {
             std::io::ErrorKind::AlreadyExists => {
                 RenameError::Exists(target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())
             }
-            std::io::ErrorKind::PermissionDenied => RenameError::Failed("it is open in another program, or you don't have permission".into()),
-            std::io::ErrorKind::NotFound => RenameError::Failed("it is no longer where it was opened from".into()),
-            _ => RenameError::Failed(e.to_string()),
+            _ => RenameError::Failed(e.into()),
         })?;
         // Guard: the same question as before the move, asked of the system now that the name
         // exists. A folder may take two spellings as one by a rule not known here (the Unicode
@@ -1565,5 +1640,25 @@ mod tests {
             assert_eq!(session.get(id).unwrap().path, before);
         }
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Why a move was not made is a kind of its own, also the two refusals that come out of the
+    /// moves as errors of the system's type; the tools' text is what it was.
+    #[test]
+    fn why_a_move_was_not_made_is_typed() {
+        use std::io::{Error, ErrorKind};
+        let kind = |e: Error| RenameFailure::from(e);
+        assert_eq!(kind(ErrorKind::PermissionDenied.into()), RenameFailure::Denied);
+        assert_eq!(kind(ErrorKind::NotFound.into()), RenameFailure::Gone);
+        assert_eq!(kind(Error::other("disk error")), RenameFailure::Other("disk error".into()));
+        #[cfg(not(windows))]
+        assert_eq!(kind(no_safe_move()), RenameFailure::NoSafeMove);
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        assert_eq!(kind(no_rooted_move()), RenameFailure::NoRootedMove);
+        assert_eq!(
+            RenameError::Failed(RenameFailure::NoSafeMove).to_string(),
+            "the file could not be renamed: this drive can't rename a file without the risk of replacing another one: rename it in the file manager, then open it again"
+        );
+        assert_eq!(RenameError::Invalid(InvalidName::Character(':')).to_string(), "a file name can't contain :");
     }
 }

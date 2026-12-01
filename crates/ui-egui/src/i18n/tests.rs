@@ -1661,6 +1661,21 @@ fn the_rename_refusals_about_another_tab_are_in_german() {
     }
 }
 
+/// Every reason the rename dialog gives is a text that has German here, and none is the engine's
+/// own text, which is English in every language.
+#[test]
+fn every_reason_a_rename_is_refused_for_has_german_here() {
+    let dialog = include_str!("../dialogs/rename_ui.rs");
+    let body = dialog.split("\nfn refusal(").nth(1).and_then(|rest| rest.split("\n}\n").next()).expect("the function that gives the reasons");
+    let texts: Vec<&str> = body.split("tl!(").skip(1).filter_map(|call| call.split('"').nth(1)).collect();
+    assert_eq!(texts.len(), 16, "{texts:?}");
+    for text in texts {
+        assert!(LOCAL_DE.iter().any(|(english, _)| *english == text), "no German for {text:?}");
+    }
+    let outside = dialog.split("mod tests {").next().unwrap_or_default();
+    assert!(!outside.contains("RichText::new(e.to_string())") && !outside.contains("&e.to_string()"), "an engine error shown as it is");
+}
+
 /// The preference for scripts a document runs by itself says what it leaves running: an XFA
 /// form's opening scripts, which only the main JavaScript switch stops. It said that a
 /// document's scripts run only on request with the setting off. The text shown is the one

@@ -182,8 +182,42 @@ impl PdfCraftApp {
                 "Couldn't rename {name}: a document open in another tab saves under that name. Close that tab or save it under another name, then rename.",
                 &[("name", &name)],
             ),
-            e => self.notify_fmt("Couldn't rename {name}: {e}", &[("name", &name), ("e", &e.to_string())]),
+            e => self.notify_fmt("Couldn't rename {name}: {e}", &[("name", &name), ("e", &refusal(e))]),
         }
+    }
+}
+
+/// Why a rename is refused, in the interface's language: under the field as the name is typed,
+/// and in the notice when it is confirmed. The engine's own text is for the tools, in English.
+fn refusal(why: &pdfcraft_engine::RenameError) -> String {
+    use pdfcraft_engine::{InvalidName, RenameError, RenameFailure};
+    let said = |text: &'static str| text.to_owned();
+    match why {
+        RenameError::NoFile => said(tl!("the document has no file yet: save it first")),
+        RenameError::Unsaved => said(tl!("the document has unsaved changes: save them before renaming")),
+        RenameError::Empty => said(tl!("the name is empty")),
+        RenameError::Invalid(InvalidName::Character(c)) => crate::i18n::fmt(tl!("a file name can't contain {c}"), &[("c", &c.to_string())]),
+        RenameError::Invalid(InvalidName::Control) => said(tl!("a file name can't contain control characters")),
+        RenameError::Invalid(InvalidName::EndsWithDot) => said(tl!("a file name can't end with a dot")),
+        RenameError::Invalid(InvalidName::Device(stem)) => crate::i18n::fmt(tl!("{stem} is a name Windows reserves for a device"), &[("stem", stem)]),
+        RenameError::Invalid(InvalidName::TooLong(limit)) => {
+            crate::i18n::fmt(tl!("a file name can be at most {limit} bytes"), &[("limit", &limit.to_string())])
+        }
+        RenameError::Invalid(InvalidName::PathTooLong(limit)) => crate::i18n::fmt(
+            tl!("the full path would be over this system's limit of {limit} characters: use a shorter name"),
+            &[("limit", &limit.to_string())],
+        ),
+        RenameError::Exists(name) => crate::i18n::fmt(tl!("a file named {name} already exists in that folder"), &[("name", name)]),
+        RenameError::Failed(RenameFailure::Closed) => said(tl!("the document is no longer open")),
+        RenameError::Failed(RenameFailure::Denied) => said(tl!("the file is open in another program, or you don't have permission")),
+        RenameError::Failed(RenameFailure::Gone) => said(tl!("the file is no longer where it was opened from")),
+        RenameError::Failed(RenameFailure::NoSafeMove | RenameFailure::NoRootedMove) => {
+            said(tl!("this drive can't rename the file safely: rename it in the file manager, then open it again"))
+        }
+        // The system's own words, which it gives in its language.
+        RenameError::Failed(RenameFailure::Other(system)) => system.clone(),
+        RenameError::OpenElsewhere(_) => said(tl!("the same file is open in another tab")),
+        RenameError::TargetOpen(_) => said(tl!("a document open in another tab saves under that name")),
     }
 }
 
@@ -232,7 +266,7 @@ pub(crate) fn body(app: &mut PdfCraftApp, ui: &mut egui::Ui) -> (bool, bool) {
     match &check {
         Err(e) => {
             ui.add_space(4.0);
-            ui.label(egui::RichText::new(e.to_string()).color(ui.visuals().error_fg_color).font(theme::regular(12.0)));
+            ui.label(egui::RichText::new(refusal(e)).color(ui.visuals().error_fg_color).font(theme::regular(12.0)));
         }
         Ok(Some(target)) => {
             ui.add_space(4.0);
@@ -462,6 +496,88 @@ mod tests {
         let said = h.state().toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
         let english = "Couldn't rename {name}: a document open in another tab saves under that name. Close that tab or save it under another name, then rename.";
         assert_eq!(said, english.replace("{name}", "first.pdf"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Every reason a rename is refused for that is not in the system's own words, once each.
+    fn every_refusal() -> Vec<pdfcraft_engine::RenameError> {
+        use pdfcraft_engine::{DocId, InvalidName as N, RenameError as E, RenameFailure as F};
+        vec![
+            E::NoFile,
+            E::Unsaved,
+            E::Empty,
+            E::Invalid(N::Character(':')),
+            E::Invalid(N::Control),
+            E::Invalid(N::EndsWithDot),
+            E::Invalid(N::Device("CON".into())),
+            E::Invalid(N::TooLong(255)),
+            E::Invalid(N::PathTooLong(259)),
+            E::Exists("a.pdf".into()),
+            E::Failed(F::Closed),
+            E::Failed(F::Denied),
+            E::Failed(F::Gone),
+            E::Failed(F::NoSafeMove),
+            E::Failed(F::NoRootedMove),
+            E::OpenElsewhere(DocId(7)),
+            E::TargetOpen(DocId(7)),
+        ]
+    }
+
+    /// Each reason is said in German in a German interface, with what it names; only the
+    /// system's own words are passed on as they are. The engine's English was shown.
+    #[test]
+    fn every_reason_a_rename_is_refused_for_is_in_german() {
+        // Without catalogs the interface is English only; `i18n::tests` looks at the texts then.
+        let Some(de) = crate::i18n::Lang::from_code("de") else { return };
+        for why in every_refusal() {
+            crate::i18n::set_current(crate::i18n::Lang::EN);
+            let english = super::refusal(&why);
+            crate::i18n::set_current(de);
+            let german = super::refusal(&why);
+            assert_ne!(german, english, "{why:?}");
+            assert_ne!(german, why.to_string(), "{why:?}");
+            assert!(!german.contains('{') && !english.contains('{'), "{german}");
+            for named in ["CON", "255", "259", "a.pdf"] {
+                assert_eq!(english.contains(named), german.contains(named), "{german}");
+            }
+        }
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        let system = pdfcraft_engine::RenameError::Failed(pdfcraft_engine::RenameFailure::Other("Datenträgerfehler".into()));
+        assert_eq!(super::refusal(&system), "Datenträgerfehler");
+    }
+
+    /// The dialog in a German interface: the reason under the field as a name is typed, and the
+    /// notice when the rename is refused on confirming.
+    #[test]
+    fn a_german_interface_says_why_a_name_is_refused_in_german() {
+        if crate::i18n::Lang::from_code("de").is_none() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("pdfcraft-rename-ui-german-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut h = harness(&dir);
+        let id = h.state().views[0].id;
+        std::fs::write(dir.join("taken.pdf"), b"x").unwrap();
+        h.state_mut().set_option("language", "de").unwrap();
+        h.run_steps(3);
+        for (typed, said) in [
+            ("a:b", "ein Dateiname darf : nicht enthalten"),
+            ("con", "con ist ein Name, den Windows für ein Gerät reserviert"),
+            ("taken", "in diesem Ordner gibt es bereits eine Datei mit dem Namen taken.pdf"),
+        ] {
+            h.state_mut().start_rename(id);
+            h.state_mut().rename_draft.as_mut().unwrap().name = typed.into();
+            h.run_steps(3);
+            h.get_by_label(said);
+            h.state_mut().rename_with_draft();
+            h.run_steps(3);
+            let notice = h.state().toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+            assert!(notice.ends_with(said), "{notice}");
+            h.state_mut().dialog = None;
+            h.run_steps(2);
+        }
+        assert!(dir.join("first.pdf").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
