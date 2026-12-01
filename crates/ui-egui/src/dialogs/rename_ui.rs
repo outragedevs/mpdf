@@ -2,7 +2,9 @@
 //! closing it. The tab, the undo history and the view stay as they are; Recent files, Reopen Closed
 //! Tab and the file watcher follow the new name. A document with unsaved changes is saved first
 //! ("Save and Rename"), so the renamed file is always the version on screen (Acrobat on macOS asks
-//! the same). The name's rules are the engine's ([`pdfcraft_engine::new_file_name`]).
+//! the same). The name's rules are the engine's ([`pdfcraft_engine::new_file_name`]). The field
+//! holds the name without the file's extension, which is shown after it and always kept: the
+//! engine is handed the full file name, so a name left as it opened is never a rename.
 
 use egui::{Align, Layout};
 use pdfcraft_engine::DocId;
@@ -12,9 +14,41 @@ use crate::{Dialog, PdfCraftApp, theme, widgets};
 /// The Rename dialog's state: the document and the name being typed.
 pub(crate) struct RenameDraft {
     pub id: DocId,
+    /// The name without the file's extension, as typed.
     pub name: String,
+    /// `name` as the dialog opened with it.
+    opened: String,
+    /// The file's extension, without its dot: kept, whatever is typed. `None` for a file
+    /// without one ([`pdfcraft_engine::kept_extension`]), whose whole name is typed.
+    extension: Option<String>,
     /// Select the name and focus the field on the dialog's first frame.
     pub fresh: bool,
+}
+
+impl RenameDraft {
+    /// The draft for the file at `path`: its name without the final extension.
+    fn of(id: DocId, path: &std::path::Path) -> Self {
+        let extension = pdfcraft_engine::kept_extension(path);
+        let part = if extension.is_some() { path.file_stem() } else { path.file_name() };
+        let name = part.map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        RenameDraft { id, opened: name.clone(), name, extension, fresh: true }
+    }
+
+    /// The full file name the typed name stands for, or `None` while the name is as it opened
+    /// (nothing to rename: so `report.pdf`, shown for `report.pdf.pdf`, is not taken for a new
+    /// name, and a name the rules would refuse today stays as it is). Spaces after the name go,
+    /// as they do at the end of a file name.
+    pub(crate) fn file_name(&self) -> Option<String> {
+        if self.name == self.opened {
+            return None;
+        }
+        Some(match &self.extension {
+            // No name typed is no name: the extension alone would be one (`.pdf`).
+            Some(_) if self.name.trim().is_empty() => String::new(),
+            Some(extension) => format!("{}.{extension}", self.name.trim_end()),
+            None => self.name.clone(),
+        })
+    }
 }
 
 /// Where a "Save and Rename" hands the typed name back when its save does not go through.
@@ -62,14 +96,15 @@ impl PdfCraftApp {
     /// name selected, without its extension. Nothing happens for a document that has no file.
     pub(crate) fn start_rename(&mut self, id: DocId) {
         let Some(path) = self.session.get(id).and_then(|d| d.path.clone()) else { return };
-        let name = std::path::Path::new(&path).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-        self.rename_draft = Some(RenameDraft { id, name, fresh: true });
+        self.rename_draft = Some(RenameDraft::of(id, std::path::Path::new(&path)));
         self.dialog = Some(Dialog::RenameFile);
     }
 
-    /// The dialog's Rename (or Save and Rename).
+    /// The dialog's Rename (or Save and Rename). A name left as it opened renames nothing, and
+    /// saves nothing.
     pub(crate) fn rename_with_draft(&mut self) {
         let Some(draft) = self.rename_draft.take() else { return };
+        let Some(name) = draft.file_name() else { return };
         // The tab the save is shown in: the one in use when it shows this document (split view).
         // What the save asks (a redacted copy's name, where to write) is the document's, whichever
         // tab that is.
@@ -81,11 +116,11 @@ impl PdfCraftApp {
             let mut pending = Pending { draft: Some(draft), back: self.rename_returned.clone() };
             self.save_then(index, crate::editing::SaveTarget::InPlace, move |app| {
                 if let Some(draft) = pending.take() {
-                    app.rename_now(draft.id, &draft.name);
+                    app.rename_now(draft.id, &name);
                 }
             });
         } else {
-            self.rename_now(draft.id, &draft.name);
+            self.rename_now(draft.id, &name);
         }
     }
 
@@ -159,14 +194,32 @@ pub(crate) fn body(app: &mut PdfCraftApp, ui: &mut egui::Ui) -> (bool, bool) {
         state.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), end)));
         state.store(ui.ctx(), id);
     }
-    let field =
-        ui.add(egui::TextEdit::singleline(&mut draft.name).id(id).desired_width(f32::INFINITY).hint_text(tl!("File name"))).labelled_by(heading.id);
+    let t = theme::Tokens::get(ui.ctx());
+    // The extension stands after the field, where it goes in the name: it is not typed.
+    let shown = draft.extension.as_ref().map(|extension| format!(".{extension}"));
+    let field = ui
+        .horizontal(|ui| {
+            let after = shown.as_ref().map(|shown| {
+                let galley = ui.painter().layout_no_wrap(shown.clone(), egui::TextStyle::Body.resolve(ui.style()), t.text_muted);
+                (galley.size().x + ui.spacing().item_spacing.x, galley)
+            });
+            let width = (ui.available_width() - after.as_ref().map_or(0.0, |(width, _)| *width)).max(0.0);
+            let field =
+                ui.add(egui::TextEdit::singleline(&mut draft.name).id(id).desired_width(width).hint_text(tl!("File name"))).labelled_by(heading.id);
+            if let Some((_, galley)) = after {
+                ui.label(galley);
+            }
+            field
+        })
+        .inner;
     if std::mem::take(&mut draft.fresh) {
         field.request_focus();
     }
     // Checked as it is typed: the reason shows under the field and Rename waits for a usable name.
-    let check = pdfcraft_engine::rename_target(std::path::Path::new(&path), &draft.name);
-    let t = theme::Tokens::get(ui.ctx());
+    let check = match draft.file_name() {
+        Some(name) => pdfcraft_engine::rename_target(std::path::Path::new(&path), &name),
+        None => Ok(None),
+    };
     match &check {
         Err(e) => {
             ui.add_space(4.0);
@@ -212,17 +265,97 @@ mod tests {
     };
 
     fn harness(dir: &std::path::Path) -> Harness<'static, PdfCraftApp> {
-        let file = dir.join("first.pdf");
+        harness_of(dir, "first.pdf")
+    }
+
+    /// The app with the file `name` of `dir` open.
+    fn harness_of(dir: &std::path::Path, name: &'static str) -> Harness<'static, PdfCraftApp> {
+        let file = dir.join(name);
         std::fs::write(&file, include_bytes!("../../tests/data/form.pdf")).unwrap();
         let path = file.to_string_lossy().into_owned();
         let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_eframe(move |_| {
             let mut app = PdfCraftApp::new();
             app.set_option("language", "en").unwrap();
-            app.open_bytes("first.pdf", Some(path), include_bytes!("../../tests/data/form.pdf").to_vec()).unwrap();
+            app.open_bytes(name, Some(path), include_bytes!("../../tests/data/form.pdf").to_vec()).unwrap();
             app
         });
         h.run_steps(8);
         h
+    }
+
+    /// Rename, confirmed with the name as it opened, renames nothing, whatever the file is
+    /// called. The field showed `report.pdf` for `report.pdf.pdf`, which the engine reads as a
+    /// full file name: confirming took one `.pdf` off the file.
+    #[test]
+    fn a_name_left_as_it_opened_renames_nothing() {
+        // (the file, the name the field opens with, the extension shown after it)
+        let mut names = vec![
+            ("report.pdf.pdf", "report.pdf", Some(".pdf")),
+            ("a.b.pdf", "a.b", Some(".pdf")),
+            ("noext", "noext", None),
+            ("REPORT.PDF", "REPORT", Some(".PDF")),
+            ("report.PDF.pdf", "report.PDF", Some(".pdf")),
+        ];
+        // Names Windows does not keep: a dot or a space at the end. Neither ends in an
+        // extension to keep, so the whole name is in the field.
+        if cfg!(unix) {
+            names.extend([("notes.", "notes.", None), ("report.pdf ", "report.pdf ", None), (" lead.pdf", " lead", Some(".pdf"))]);
+        }
+        for (at, (file, opens_with, extension)) in names.into_iter().enumerate() {
+            let dir = std::env::temp_dir().join(format!("pdfcraft-rename-ui-same-{}-{at}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let mut h = harness_of(&dir, file);
+            let id = h.state().views[0].id;
+            h.state_mut().start_rename(id);
+            h.run_steps(6);
+            assert_eq!(h.state().rename_draft.as_ref().unwrap().name, opens_with, "{file}");
+            if let Some(extension) = extension {
+                h.get_by_label(extension);
+            }
+            assert!(h.get_by_label("Rename").accesskit_node().is_disabled(), "{file}: there is nothing to rename");
+            assert!(h.query_by_label_contains("can't").is_none(), "{file}: and nothing to refuse");
+            // Confirmed all the same.
+            h.state_mut().rename_with_draft();
+            h.run_steps(3);
+            let left: Vec<String> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+            assert_eq!(left, [file], "the file keeps its name");
+            assert_eq!(h.state().session.get(id).unwrap().name, file);
+            assert!(h.state().toast.is_none(), "{file}: {:?}", h.state().toast.as_ref().map(|t| t.0.clone()));
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// What is typed is the name before the extension, and the extension is always added.
+    #[test]
+    fn the_typed_name_gets_the_files_extension() {
+        let bytes = std::sync::Arc::new(include_bytes!("../../tests/data/form.pdf").to_vec());
+        let id = pdfcraft_engine::Session::new().open("x.pdf", None, bytes, None).unwrap();
+        let named = |file: &str, typed: &str| {
+            let path = std::path::Path::new("/folder").join(file);
+            let mut draft = super::RenameDraft::of(id, &path);
+            draft.name = typed.to_owned();
+            draft.file_name().map(|name| pdfcraft_engine::new_file_name(&path, &name).map_err(|e| e.to_string()))
+        };
+        let ok = |name: &str| Some(Ok(name.to_owned()));
+        assert_eq!(named("report.pdf.pdf", "final"), ok("final.pdf"));
+        // One extension less is typed as that, and an extension typed is part of the name.
+        assert_eq!(named("report.pdf.pdf", "report"), ok("report.pdf"));
+        assert_eq!(named("report.pdf", "report.pdf"), ok("report.pdf.pdf"));
+        assert_eq!(named("a.b.pdf", "a.c"), ok("a.c.pdf"));
+        assert_eq!(named("REPORT.PDF", "report"), ok("report.PDF"));
+        assert_eq!(named("noext", "name"), ok("name"));
+        assert_eq!(named("noext", "name.pdf"), ok("name.pdf"));
+        // Spaces around the name go; a dot at its end stays, before the extension.
+        assert_eq!(named("report.pdf", " final "), ok("final.pdf"));
+        assert_eq!(named("report.pdf", "final."), ok("final..pdf"));
+        // A file whose name ends in a dot or a space has no extension to keep.
+        assert_eq!(named("notes.", "new"), ok("new"));
+        assert_eq!(named("report.pdf ", "new"), ok("new"));
+        assert_eq!(named("noext", "name."), Some(Err("a file name can't end with a dot".to_owned())));
+        // No name is refused, not taken for a file called by the extension alone.
+        assert!(matches!(named("report.pdf", " "), Some(Err(_))));
+        assert_eq!(named("report.pdf", "report"), None);
     }
 
     fn open_rename(h: &mut Harness<'static, PdfCraftApp>, tab: &str) {

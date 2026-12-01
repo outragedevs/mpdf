@@ -131,8 +131,20 @@ use std::os::windows::ffi::OsStrExt;
 /// UTF-16 code units (NTFS), so a name is checked against both, never by its characters.
 const MAX_NAME_LEN: usize = 255;
 
-/// The file name `typed` gives the document now at `current`: trimmed, checked, with
-/// `current`'s extension added back when it was left out.
+/// The extension of the file at `current` that a new name keeps: what follows its last dot.
+/// `None` for a name without one, and for one whose last dot ends the name or is followed by
+/// text ending in a space (`notes.`, `report.pdf `): added back, that would make a name ending
+/// in a dot or a space, which [`new_file_name`] refuses or trims away.
+pub fn kept_extension(current: &Path) -> Option<String> {
+    let ext = current.extension()?.to_string_lossy().into_owned();
+    (!ext.is_empty() && ext.trim_end() == ext).then_some(ext)
+}
+
+/// The file name `typed` gives the document now at `current`: `typed` is the full file name,
+/// trimmed and checked, with `current`'s extension ([`kept_extension`]) added back when it
+/// was left out. A caller that means "the name before the extension" (the Rename dialog) adds
+/// the extension itself, so that `report.pdf` typed for `report.pdf.pdf` is not taken for the
+/// full name.
 pub fn new_file_name(current: &Path, typed: &str) -> Result<String, RenameError> {
     let typed = typed.trim();
     if typed.is_empty() {
@@ -147,7 +159,7 @@ pub fn new_file_name(current: &Path, typed: &str) -> Result<String, RenameError>
     if typed.ends_with('.') {
         return Err(RenameError::Invalid("a file name can't end with a dot".into()));
     }
-    let ext = current.extension().map(|e| e.to_string_lossy().into_owned());
+    let ext = kept_extension(current);
     let name = match &ext {
         Some(ext) if !typed.to_lowercase().ends_with(&format!(".{}", ext.to_lowercase())) => format!("{typed}.{ext}"),
         _ => typed.to_owned(),
@@ -742,6 +754,22 @@ mod tests {
     fn name(typed: &str) -> Result<String, RenameError> {
         // This helper checks the file-name component; a parent would also spend Windows' path budget.
         new_file_name(Path::new("report.pdf"), typed)
+    }
+
+    /// A name ending in a dot or a space has no extension to add back: added, `notes.` made
+    /// `new.` of `new`, a name the same rules refuse, and `report.pdf ` made `new.pdf `.
+    #[test]
+    fn an_extension_that_cannot_end_a_name_is_not_added_back() {
+        assert_eq!(new_file_name(Path::new("notes."), "new").unwrap(), "new");
+        assert_eq!(new_file_name(Path::new("report.pdf "), "new").unwrap(), "new");
+        assert_eq!(new_file_name(Path::new("report.pdf "), "new.pdf").unwrap(), "new.pdf");
+        assert_eq!(kept_extension(Path::new("report.pdf.pdf")).as_deref(), Some("pdf"));
+        assert_eq!(kept_extension(Path::new("REPORT.PDF")).as_deref(), Some("PDF"));
+        assert_eq!(kept_extension(Path::new("noext")), None);
+        assert_eq!(kept_extension(Path::new(".hidden")), None);
+        // The full name, as typed: one extension less is what was asked for.
+        assert_eq!(new_file_name(Path::new("report.pdf.pdf"), "report.pdf").unwrap(), "report.pdf");
+        assert_eq!(new_file_name(Path::new("report.pdf.pdf"), "report").unwrap(), "report.pdf");
     }
 
     #[test]
