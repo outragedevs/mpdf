@@ -1706,6 +1706,57 @@ fn tiff_pages_are_decoded_within_a_total_budget() {
     assert!(image_xobject(&mut doc, "t.tif", &tif).is_ok(), "the unreadable last page is never decoded");
 }
 
+/// A 1-bit TIFF transparency mask directory (NewSubfileType bit 2, PhotometricInterpretation 4),
+/// with bit 0 as well when `reduced`.
+fn tiff_mask_ifd(reduced: bool) -> craft_tiff::IfdBuilder {
+    let mut ifd = craft_tiff::IfdBuilder::new()
+        .with(craft_tiff::tags::NEW_SUBFILE_TYPE, craft_tiff::Value::Long(vec![4 | u32::from(reduced)]))
+        .with(craft_tiff::tags::IMAGE_WIDTH, craft_tiff::Value::Long(vec![64]))
+        .with(craft_tiff::tags::IMAGE_LENGTH, craft_tiff::Value::Long(vec![64]))
+        .with(craft_tiff::tags::BITS_PER_SAMPLE, craft_tiff::Value::Short(vec![1]))
+        .with(craft_tiff::tags::COMPRESSION, craft_tiff::Value::Short(vec![1]))
+        .with(craft_tiff::tags::PHOTOMETRIC, craft_tiff::Value::Short(vec![4]))
+        .with(craft_tiff::tags::SAMPLES_PER_PIXEL, craft_tiff::Value::Short(vec![1]));
+    ifd.set_image(craft_tiff::ImageData::Strips { rows_per_strip: 64, strips: vec![vec![0xF0; 8 * 64]] });
+    ifd
+}
+
+/// One 64×64 gray page, as [`gray_tiff`] writes them.
+fn gray_tiff_ifd() -> craft_tiff::IfdBuilder {
+    let mut ifd = craft_tiff::IfdBuilder::new()
+        .with(craft_tiff::tags::IMAGE_WIDTH, craft_tiff::Value::Long(vec![64]))
+        .with(craft_tiff::tags::IMAGE_LENGTH, craft_tiff::Value::Long(vec![64]))
+        .with(craft_tiff::tags::BITS_PER_SAMPLE, craft_tiff::Value::Short(vec![8]))
+        .with(craft_tiff::tags::COMPRESSION, craft_tiff::Value::Short(vec![1]))
+        .with(craft_tiff::tags::PHOTOMETRIC, craft_tiff::Value::Short(vec![1]))
+        .with(craft_tiff::tags::SAMPLES_PER_PIXEL, craft_tiff::Value::Short(vec![1]));
+    ifd.set_image(craft_tiff::ImageData::Strips { rows_per_strip: 64, strips: vec![vec![128; 64 * 64]] });
+    ifd
+}
+
+/// A transparency mask is another image's mask, not a page: whether it hangs off a page as a
+/// SubIFD or sits in the main chain, the TIFF converts and the mask gets no page of its own.
+#[test]
+fn a_tiff_transparency_mask_is_not_a_page() {
+    let writer = craft_tiff::TiffWriter::new(craft_tiff::ByteOrder::Little, false);
+    for reduced in [false, true] {
+        let mut page = gray_tiff_ifd();
+        page.add_sub_ifd(tiff_mask_ifd(reduced));
+        let tif = writer.write(&[page, tiff_mask_ifd(reduced), gray_tiff_ifd()]).unwrap();
+        let info = craft_image_codecs::tiff_info(&tif).unwrap();
+        assert_eq!(info.pages.iter().filter(|p| p.kind == craft_image_codecs::TiffPageKind::Mask).count(), 2, "the fixture has both masks");
+        let doc = reopen(&from_images(&[("masked.tif".into(), tif)]).unwrap());
+        assert_eq!(pages(&doc).len(), 2, "two pages, no page for either mask (reduced: {reduced})");
+        for page in 0..2 {
+            assert_eq!(image_of(&doc, page).name(b"ColorSpace"), Some(&b"DeviceGray"[..]));
+            assert_eq!(image_of(&doc, page).int(b"BitsPerComponent"), Some(8), "the page, not the 1-bit mask");
+        }
+    }
+    // Nothing but a mask is no document: say so instead of returning one without pages.
+    let only_mask = writer.write(&[tiff_mask_ifd(false)]).unwrap();
+    assert!(matches!(from_images(&[("mask.tif".into(), only_mask)]), Err(CreateError::Image(_, m)) if m.contains("no full-resolution image")));
+}
+
 /// A one-pixel GIF on a `w`×`h` logical screen: the decoder paints it on a canvas that size.
 fn gif_on_screen(w: u16, h: u16) -> Vec<u8> {
     let mut gif = b"GIF89a".to_vec();

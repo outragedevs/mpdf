@@ -580,7 +580,10 @@ fn tiff_pages_within(name: &str, bytes: &[u8], wanted: usize, budget: usize) -> 
         if out.len() >= wanted {
             break;
         }
-        if p.kind == craft_image_codecs::TiffPageKind::ReducedResolution {
+        // Only full-resolution images are pages: a reduced-resolution copy repeats one, and a
+        // transparency mask (NewSubfileType bit 2) belongs to another image and has no page of
+        // its own (it is not applied to that image yet).
+        if p.kind != craft_image_codecs::TiffPageKind::Page {
             continue;
         }
         let img = craft_image_codecs::decode_tiff_page(bytes, idx, &opts).map_err(|e| bad(e.to_string()))?;
@@ -641,6 +644,9 @@ fn tiff_pages_within(name: &str, bytes: &[u8], wanted: usize, budget: usize) -> 
             return Err(bad(format!("the TIFF's pages take more than {} MiB together", budget >> 20)));
         }
         out.push(page);
+    }
+    if out.is_empty() && wanted > 0 {
+        return Err(bad("the TIFF has no full-resolution image, only reduced copies or masks".into()));
     }
     Ok(out)
 }
