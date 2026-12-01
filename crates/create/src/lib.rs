@@ -595,6 +595,13 @@ fn tiff_document_pages(info: &craft_image_codecs::TiffInfo) -> impl Iterator<Ite
     info.pages.iter().enumerate().filter(|(_, p)| p.parent.is_none() && p.kind == craft_image_codecs::TiffPageKind::Page)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many pages [`tiff_page_as_stored`] read on this thread: each read lists the file's
+    /// directories once.
+    static TIFF_PAGE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Page `page` (an index into [`craft_image_codecs::tiff_info`]'s list) of a TIFF as stored, not
 /// turned for its Orientation tag: the pixels, layout, resolution and warnings
 /// [`craft_image_codecs::decode_tiff_page`] gives with `keep_orientation`, held to the same
@@ -612,6 +619,8 @@ fn tiff_page_as_stored(
     limits: &craft_image_codecs::Limits,
 ) -> Result<craft_image_codecs::Image, craft_image_codecs::CodecError> {
     use craft_image_codecs::CodecError;
+    #[cfg(test)]
+    TIFF_PAGE_READS.with(|c| c.set(c.get().saturating_add(1)));
     let mut bands = craft_image_codecs::TiffBands::open(bytes, Some(page), limits)?;
     let (w, h) = bands.dimensions();
     let (layout, sample) = (bands.layout(), bands.sample_type());

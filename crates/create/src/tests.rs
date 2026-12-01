@@ -1940,11 +1940,13 @@ fn one_pixel_pages_tiff(pages: usize) -> Vec<u8> {
 }
 
 /// Reading a page costs one pass over the file's list of directories, where the codec's
-/// `decode_tiff_page` makes two (the second for an orientation that is not applied here). On a
-/// file that is all directories the difference is the whole cost, so the page reader used for
-/// conversion must come out clearly faster than that function on the same pages; the two give
-/// the same image. Should the codec learn to decode from a directory already found, both become
-/// cheap and this comparison goes with [`tiff_page_as_stored`].
+/// `decode_tiff_page` makes two (the second for an orientation that is not applied here), which
+/// on a scan of n pages is n² directory visits saved. The list is read inside the codec, where
+/// nothing here can count, so the single pass is pinned by what this crate does: converting n
+/// pages reads n pages through [`tiff_page_as_stored`], that function opens the file's
+/// directories in one place, and nothing in the crate calls the function that lists them twice.
+/// The two give the same image. Should the codec learn to decode from a directory already found,
+/// this goes with [`tiff_page_as_stored`].
 #[test]
 fn a_tiff_page_is_read_with_one_pass_over_the_directories() {
     let tif = one_pixel_pages_tiff(600);
@@ -1954,21 +1956,23 @@ fn a_tiff_page_is_read_with_one_pass_over_the_directories() {
     let twice = craft_image_codecs::decode_tiff_page(&tif, 599, &opts).unwrap();
     let once = tiff_page_as_stored(&tif, 599, &opts.limits).unwrap();
     assert_eq!((once.dimensions(), once.layout(), once.data()), (twice.dimensions(), twice.layout(), twice.data()));
-    // The best of a few runs each, so a busy machine does not decide.
-    let best = |read: &dyn Fn(usize)| {
-        (0..5)
-            .map(|_| {
-                let t = std::time::Instant::now();
-                (0..600).for_each(read);
-                t.elapsed()
-            })
-            .min()
-            .unwrap()
+    // One read for each page converted, and none for a page that is not wanted.
+    let reads = |wanted: usize| {
+        TIFF_PAGE_READS.with(|c| c.set(0));
+        assert_eq!(tiff_pages("many.tif", &tif, wanted).unwrap().len(), wanted.min(600));
+        TIFF_PAGE_READS.with(std::cell::Cell::get)
     };
-    let two_passes = best(&|i| drop(std::hint::black_box(craft_image_codecs::decode_tiff_page(&tif, i, &opts).unwrap())));
-    let one_pass = best(&|i| drop(std::hint::black_box(tiff_page_as_stored(&tif, i, &opts.limits).unwrap())));
-    assert!(one_pass.as_secs_f64() < 0.8 * two_passes.as_secs_f64(), "one pass took {one_pass:?}, two took {two_passes:?}");
-    assert_eq!(tiff_pages("many.tif", &tif, usize::MAX).unwrap().len(), 600);
+    assert_eq!((reads(usize::MAX), reads(7)), (600, 7));
+    // Each read opens the directory list once: the page reader has the crate's only way to a
+    // page's pixels, and the codec's own page decoder, with its two passes, is not called.
+    // (Assembled here so that this test's own text is not what it finds.)
+    let code: String = [include_str!("lib.rs"), include_str!("upright_image.rs"), include_str!("extract.rs")].concat();
+    let calls = |function: &str| code.matches(&format!("{function}(")).count();
+    assert_eq!(calls("TiffBands::open"), 1, "a page's directories are opened in `tiff_page_as_stored` alone");
+    assert_eq!(calls("decode_tiff_page"), 0, "the codec's page decoder lists the directories twice");
+    let reader = code.split_once("fn tiff_page_as_stored(").and_then(|(_, rest)| rest.split_once("\n}\n")).map(|(body, _)| body).unwrap();
+    assert_eq!(reader.matches("TiffBands::open(").count(), 1);
+    assert_eq!(reader.matches("tiff_info(").count(), 0, "the page reader lists the directories a second time");
 }
 
 /// A one-pixel GIF on a `w`×`h` logical screen: the decoder paints it on a canvas that size.
