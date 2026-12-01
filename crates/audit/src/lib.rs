@@ -240,16 +240,21 @@ fn audit(doc: &Document, limits: Limits) -> Result<Vec<AuditFinding>, AuditError
         let lines = pdfcraft_edit::glyph_text_lines(doc, page).map_err(|e| AuditError::Text(n, e.to_string()))?;
         budget.start_page(&lines);
         // 1. Opaque rectangles (filled, or painted by a thick stroke) over extractable text.
-        for r in cover::filled_rects(doc, &page.dict)? {
+        // Annotations are drawn over the page's content: what their appearance streams paint
+        // comes after every rectangle of the page.
+        let (marks, appearances) = annots(doc, &page.dict)?;
+        let mut rects = cover::filled_rects(doc, &page.dict)?;
+        rects.extend(cover::appearance_rects(doc, &appearances)?);
+        for r in rects {
             if let Some(covered) = budget.hidden_text(&lines, copying, 1, |b| r.over(b), |line| hides(&r, line))? {
                 let covered_text = budget.report_text(covered, copying)?;
                 out.push(AuditFinding { page: n, kind: rect_kind(&r), rect: r.rect, covered_text });
             }
         }
-        // 2. Redact annotations that were never applied, and highlights and filled squares that
-        // hide the text under them (annotations are drawn over the page's content): dark enough
-        // against it, or, for a square, white, like a white rectangle in the content.
-        for mark in annots(doc, &page.dict)? {
+        // 2. Redact annotations that were never applied, and highlights and filled squares
+        // without an appearance stream that hide the text under them: dark enough against it,
+        // or, for a square, white, like a white rectangle in the content.
+        for mark in marks {
             let (kind, hides) = match mark.kind {
                 Mark::Redact => (FindingKind::UnappliedMark, None),
                 Mark::Square(rgb) if luminance(rgb) >= WHITE_LUMINANCE => (FindingKind::HiddenUnderWhite, None),
@@ -384,15 +389,44 @@ struct Annot {
     kind: Mark,
 }
 
-/// The `/Redact` annotations on a page, and the `/Highlight` and filled `/Square` ones shown
-/// opaque with a color (unrotated user space). A missing `/Annots` means no marks; a malformed
-/// one fails the audit rather than silently passing.
-fn annots(doc: &Document, page: &Dict) -> Result<Vec<Annot>, AuditError> {
-    let Some(a) = page.get(b"Annots") else { return Ok(Vec::new()) };
+/// The normal appearance stream of an annotation, if it has one: `/AP /N`, or the entry of it
+/// that `/AS` names when it holds one stream for each state (ISO 32000-2 §12.5.5).
+fn normal_appearance(doc: &Document, annot: &Dict) -> Option<pdfcraft_cos::Object> {
+    use pdfcraft_cos::Object;
+    let appearances = annot.get(b"AP").map(|o| doc.resolve(o))?;
+    let normal = appearances.as_dict()?.get(b"N")?;
+    let is_stream = |o: &Object| matches!(&*doc.resolve(o), Object::Stream(_));
+    if is_stream(normal) {
+        return Some(normal.clone());
+    }
+    let states = doc.resolve(normal);
+    let state = annot.get(b"AS").map(|o| doc.resolve(o))?;
+    states.as_dict()?.get(state.as_name()?).filter(|o| is_stream(o)).cloned()
+}
+
+/// An annotation's normal appearance stream, with the annotation's rectangle.
+type Appearance = (pdfcraft_cos::Object, [f64; 4]);
+
+/// What a page's annotations (unrotated user space) put over its text, in two lists.
+///
+/// The marks: the `/Redact` annotations, and the `/Highlight` and filled `/Square` ones that
+/// have no appearance stream and are shown opaque with a color (a viewer draws those from
+/// `/C`, `/IC` and `/QuadPoints`).
+///
+/// The appearances: the normal appearance stream of every other annotation that is shown and
+/// has one, of whatever type, with the annotation's rectangle. The stream is what is drawn
+/// (ISO 32000-2 §12.5.5), so it is audited like the page's content
+/// ([`cover::appearance_rects`]): a stamp or a text box that paints a black rectangle is a
+/// cover, and a square whose stream paints nothing is none, whatever its `/IC`.
+///
+/// A missing `/Annots` means neither; a malformed one fails the audit rather than silently
+/// passing.
+fn annots(doc: &Document, page: &Dict) -> Result<(Vec<Annot>, Vec<Appearance>), AuditError> {
+    let Some(a) = page.get(b"Annots") else { return Ok((Vec::new(), Vec::new())) };
     let resolved = doc.resolve(a);
     // A missing /Annots means no marks; a malformed one fails the audit.
     let Some(items) = resolved.as_array() else { return Err(AuditError::BadAnnots) };
-    let mut out = Vec::new();
+    let (mut out, mut appearances) = (Vec::new(), Vec::new());
     for a in items {
         // Borrowed from the resolved object: one large dictionary listed many times is not
         // copied once per listing.
@@ -423,7 +457,19 @@ fn annots(doc: &Document, page: &Dict) -> Result<Vec<Annot>, AuditError> {
             }
             Some(rgb.map(|v| v.clamp(0.0, 1.0)))
         };
-        let kind = match subtype(doc, dict)?.as_deref() {
+        let subtype = subtype(doc, dict)?;
+        let v = nums(b"Rect");
+        let rect = (v.len() == 4 && v.iter().all(|x| x.is_finite())).then(|| [v[0].min(v[2]), v[1].min(v[3]), v[0].max(v[2]), v[1].max(v[3])]);
+        // A pop-up is a window of the viewer, not something on the page.
+        if !matches!(subtype.as_deref(), Some(b"Redact" | b"Popup"))
+            && let Some(appearance) = normal_appearance(doc, dict)
+        {
+            if let (true, Some(rect)) = (drawn, rect) {
+                appearances.push((appearance, rect));
+            }
+            continue;
+        }
+        let kind = match subtype.as_deref() {
             Some(b"Redact") => Mark::Redact,
             Some(b"Highlight") => match opaque(b"C") {
                 Some(rgb) if drawn => Mark::Highlight(rgb),
@@ -435,9 +481,7 @@ fn annots(doc: &Document, page: &Dict) -> Result<Vec<Annot>, AuditError> {
             },
             _ => continue,
         };
-        let v = nums(b"Rect");
-        if v.len() == 4 && v.iter().all(|x| x.is_finite()) {
-            let rect = [v[0].min(v[2]), v[1].min(v[3]), v[0].max(v[2]), v[1].max(v[3])];
+        if let Some(rect) = rect {
             // Only a highlight paints quads, and only a whole number of them is read: the length
             // is checked before any number is collected.
             let quads = if matches!(kind, Mark::Highlight(_)) { dict.get(b"QuadPoints").map(|q| doc.resolve(q)) } else { None };
@@ -464,7 +508,7 @@ fn annots(doc: &Document, page: &Dict) -> Result<Vec<Annot>, AuditError> {
             out.push(Annot { rect, areas, kind });
         }
     }
-    Ok(out)
+    Ok((out, appearances))
 }
 
 /// The `/Subtype` name of `dict`, following an indirect reference. A reference that cannot be

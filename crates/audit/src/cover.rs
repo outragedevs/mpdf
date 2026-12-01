@@ -30,7 +30,7 @@
 use std::rc::Rc;
 
 use pdfcraft_content::{Matrix, Op, Pieces, ops};
-use pdfcraft_cos::{DecodeBudget, Dict, Document, Object};
+use pdfcraft_cos::{DecodeBudget, Dict, Document, Object, Stream};
 
 use crate::AuditError;
 use crate::paint::{Blend, Paint};
@@ -722,19 +722,39 @@ impl<'a> Walker<'a> {
         let Some(entry) = xobjects.as_deref().and_then(Object::as_dict).and_then(|d| d.get(name)) else { return Ok(()) };
         let resolved = self.doc.resolve(entry);
         let Object::Stream(stream) = &*resolved else { return Ok(()) };
-        let dict = &stream.dict;
-        if crate::subtype(self.doc, dict)?.as_deref() != Some(b"Form") {
+        if crate::subtype(self.doc, &stream.dict)?.as_deref() != Some(b"Form") {
             return Ok(());
         }
-        let matrix = dict
-            .get(b"Matrix")
-            .map(|o| self.doc.resolve(o))
-            .and_then(|o| o.as_array().map(|a| a.to_vec()))
-            .and_then(|a| {
-                let v: Vec<f64> = a.iter().filter_map(|o| self.doc.resolve(o).as_f64()).collect();
-                (v.len() == 6 && v.iter().all(|x| x.is_finite())).then(|| Matrix([v[0], v[1], v[2], v[3], v[4], v[5]]))
-            })
-            .unwrap_or(Matrix::IDENTITY);
+        self.walk_form(stream, gs, None, depth, pos)
+    }
+
+    /// Walk a form's content: placed by its `/Matrix` in the user space of `gs` for a form
+    /// XObject, or, for the appearance stream of an annotation, into the annotation's
+    /// rectangle `annot` (ISO 32000-2 §12.5.5, Algorithm 8.1).
+    fn walk_form(&mut self, stream: &Stream, gs: &Gs, annot: Option<[f64; 4]>, depth: usize, pos: (usize, usize)) -> Result<(), AuditError> {
+        let dict = &stream.dict;
+        let numbers = |key: &[u8]| -> Option<Vec<f64>> {
+            let array = dict.get(key).map(|o| self.doc.resolve(o))?;
+            array.as_array()?.iter().map(|n| self.doc.resolve(n).as_f64().filter(|n| n.is_finite())).collect()
+        };
+        let matrix = numbers(b"Matrix").and_then(|v| <[f64; 6]>::try_from(v).ok()).map_or(Matrix::IDENTITY, Matrix);
+        let bbox = numbers(b"BBox").and_then(|v| <[f64; 4]>::try_from(v).ok());
+        let corners = bbox.map(|[x0, y0, x1, y1]| [[x0, y0], [x1, y0], [x1, y1], [x0, y1]]);
+        let mut sub_gs = gs.clone();
+        sub_gs.ctm = match annot {
+            // The XObject matrix maps form space into the user space active at `Do`.
+            None => matrix.then(&gs.ctm),
+            // The box around the `/BBox` as the matrix places it is fitted to the rectangle.
+            Some(rect) => {
+                let Some(PathBox::Box(placed)) = corners.map(|c| PathBox::Empty.with(&matrix, Some(&c))) else { return Ok(()) };
+                let (sx, sy) = ((rect[2] - rect[0]) / (placed[2] - placed[0]), (rect[3] - rect[1]) / (placed[3] - placed[1]));
+                // An appearance with no extent, or a rectangle with none, shows nothing.
+                if !(sx.is_finite() && sy.is_finite() && sx > 0.0 && sy > 0.0) {
+                    return Ok(());
+                }
+                matrix.then(&Matrix([sx, 0.0, 0.0, sy, rect[0] - placed[0] * sx, rect[1] - placed[1] * sy]))
+            }
+        };
         let (sub_resources, empty) = (dict.get(b"Resources").map(|o| self.doc.resolve(o)), Dict::new());
         let sub_resources = sub_resources.as_deref().and_then(Object::as_dict).unwrap_or(&empty);
         if !self.budget.enter_form() {
@@ -742,18 +762,9 @@ impl<'a> Walker<'a> {
         }
         // A form stream that cannot be decoded fails the audit: it might hide a cover.
         let data = self.budget.decode_strict(self.doc, stream)?;
-        // The XObject matrix maps form space into the user space active at `Do`.
-        let mut sub_gs = gs.clone();
-        sub_gs.ctm = matrix.then(&gs.ctm);
         // A form paints inside its `/BBox` only (ISO 32000-2 §8.10.2): a rectangle of the page
         // unless the matrix turns or shears it, and then inside the box around it.
-        let bbox = dict.get(b"BBox").map(|o| self.doc.resolve(o)).and_then(|o| {
-            let v: Vec<f64> = o.as_array()?.iter().filter_map(|n| self.doc.resolve(n).as_f64()).filter(|n| n.is_finite()).collect();
-            <[f64; 4]>::try_from(v).ok()
-        });
-        if let Some([x0, y0, x1, y1]) = bbox
-            && let PathBox::Box(b) = PathBox::Empty.with(&sub_gs.ctm, Some(&[[x0, y0], [x1, y0], [x1, y1], [x0, y1]]))
-        {
+        if let Some(PathBox::Box(b)) = corners.map(|c| PathBox::Empty.with(&sub_gs.ctm, Some(&c))) {
             sub_gs.clip = sub_gs.clip.narrowed(Some(b));
         }
         let mut sub_stack = Vec::new();
@@ -878,5 +889,23 @@ pub fn filled_rects(doc: &Document, page: &Dict) -> Result<Vec<FilledRect>, Audi
     // Read one operator at a time: the joined stream can hold millions of them within the
     // decode budget, and the walk only ever needs the current one.
     w.walk_ops(ops(pieces.data()), &mut gs, &mut stack, &resources, 0, None)?;
+    Ok(w.out)
+}
+
+/// What the appearance streams of a page's annotations paint that can hide text, each given
+/// as its normal appearance and the annotation's rectangle (ISO 32000-2 §12.5.5): when an
+/// annotation has an appearance stream, that is what is shown, whatever its other entries say.
+/// Annotations are drawn over the page's content, so every cover here is painted after all of
+/// the page's text. The streams share one [`DecodeBudget`] and operator bound, and one that
+/// cannot be decoded fails the audit.
+pub fn appearance_rects(doc: &Document, appearances: &[(Object, [f64; 4])]) -> Result<Vec<FilledRect>, AuditError> {
+    let pieces = Pieces::join::<&[u8]>(&[]);
+    let mut w = Walker { doc, pieces: &pieces, out: Vec::new(), ops_seen: 0, budget: DecodeBudget::page() };
+    for (i, (appearance, rect)) in appearances.iter().enumerate() {
+        w.bump()?;
+        if let Object::Stream(stream) = &*doc.resolve(appearance) {
+            w.walk_form(stream, &Gs::default(), Some(*rect), 0, (usize::MAX, i))?;
+        }
+    }
     Ok(w.out)
 }

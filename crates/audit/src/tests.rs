@@ -1636,3 +1636,104 @@ fn a_clip_that_is_no_rectangle_does_not_switch_the_audit_off() {
     assert!(covers_found(&format!("0 g 10 10 5 5 re W f {BOX}"), none).is_empty());
     assert!(covers_found("0 g 10 10 5 5 re W n 70 695 330 20 re W f\n", none).is_empty(), "painted under the first clip");
 }
+
+/// One page of [`IBAN_LINE`] with the annotations `annots` (objects 6 and up; each may name the
+/// appearance streams that follow them as `{ap}`, `{ap2}`), and the `streams` as those: content
+/// and what goes in the stream dictionary.
+fn annotated(annots: &[&str], streams: &[(&str, &str)]) -> Vec<u8> {
+    let mut b = Builder::new();
+    b.add("<< /Type /Catalog /Pages 2 0 R >>");
+    b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    let refs: Vec<String> = (0..annots.len()).map(|i| format!("{} 0 R", 6 + i)).collect();
+    b.add(&format!(
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> /Annots [{}] >>",
+        refs.join(" ")
+    ));
+    b.add_stream(IBAN_LINE);
+    b.add(FONT);
+    let first = 6 + annots.len();
+    for annot in annots {
+        b.add(&annot.replace("{ap}", &format!("{first} 0 R")).replace("{ap2}", &format!("{} 0 R", first + 1)));
+    }
+    for (content, dict) in streams {
+        b.add_stream_with(content.as_bytes(), dict);
+    }
+    b.build()
+}
+
+/// An annotation with an appearance stream is drawn by that stream (ISO 32000-2 §12.5.5), so
+/// the stream is what is audited, like the page's content. Any annotation whose stream paints
+/// an opaque rectangle over the text is a cover (a stamp or a text box was never looked at
+/// before, and a square only by its `/IC`), and one whose stream leaves the text to be read is
+/// none, whatever its `/C` or `/IC` say.
+#[test]
+fn an_annotation_is_judged_by_its_appearance_stream() {
+    use FindingKind::{CoveredText, HiddenUnderWhite, UnappliedMark};
+    let found = |annot: &str, streams: &[(&str, &str)]| {
+        audit_redactions(&open(annotated(&[annot], streams))).expect("audit must run").into_iter().map(|f| (f.kind, f.rect)).collect::<Vec<_>>()
+    };
+    let whole = [70.0, 695.0, 400.0, 715.0];
+    let form = "/Type /XObject /Subtype /Form /BBox [70 695 400 715]";
+    let black = ("0 g 70 695 330 20 re f", form);
+    let at = "/Type /Annot /Rect [70 695 400 715] /F 4";
+    // Whatever the type: the stream paints a black rectangle over the text.
+    for subtype in ["Stamp", "FreeText", "Square", "Highlight", "Circle", "Widget", "Link", "NoSuchType"] {
+        assert_eq!(found(&format!("<< {at} /Subtype /{subtype} /AP << /N {{ap}} >> >>"), &[black]), [(CoveredText, whole)], "{subtype}");
+    }
+    assert_eq!(found(&format!("<< {at} /Subtype /Stamp /AP << /N {{ap}} >> >>"), &[("1 g 70 695 330 20 re f", form)]), [(HiddenUnderWhite, whole)]);
+    assert_eq!(found(&format!("<< {at} /Subtype /Stamp /AP << /N {{ap}} >> >>"), &[("0 G 20 w 70 705 m 400 705 l S", form)]), [(CoveredText, whole)]);
+    // The stream leaves the text to be read, whatever `/IC` and `/C` say: it paints nothing,
+    // a highlighter's amber laid on with Multiply, a rectangle beside the text, a faint wash.
+    let multiply = "/Type /XObject /Subtype /Form /BBox [70 695 400 715] /Resources << /ExtGState << /G << /BM /Multiply >> /W << /ca 0.3 >> >> >>";
+    for (stream, dict) in
+        [("", form), ("/G gs 1 0.8 0 rg 70 695 330 20 re f", multiply), ("0 g 70 600 330 20 re f", form), ("/W gs 0 g 70 695 330 20 re f", multiply)]
+    {
+        assert_eq!(found(&format!("<< {at} /Subtype /Square /IC [0 0 0] /AP << /N {{ap}} >> >>"), &[(stream, dict)]), [], "{stream}");
+        assert_eq!(found(&format!("<< {at} /Subtype /Highlight /C [0 0 0] /AP << /N {{ap}} >> >>"), &[(stream, dict)]), [], "{stream}");
+    }
+    // Without a stream a viewer draws a square or a highlight from its entries, as before.
+    assert_eq!(found(&format!("<< {at} /Subtype /Square /IC [0 0 0] >>"), &[]), [(CoveredText, whole)]);
+    assert_eq!(found(&format!("<< {at} /Subtype /Square /IC [0 0 0] /AP << >> >>"), &[]), [(CoveredText, whole)]);
+    assert_eq!(found(&format!("<< {at} /Subtype /Stamp >>"), &[]), []);
+    // The stream is fitted to the annotation's rectangle: its `/BBox`, as its `/Matrix` places
+    // it, is scaled and moved onto `/Rect` (Algorithm 8.1), and nothing shows outside it.
+    for (stream, dict, rect) in [
+        ("0 g 0 0 330 20 re f", "/BBox [0 0 330 20]", whole),
+        ("0 g 0 0 33 2 re f", "/BBox [0 0 33 2]", whole),
+        ("0 g 0 0 33 2 re f", "/BBox [0 0 33 2] /Matrix [2 0 0 2 500 500]", whole),
+        ("0 g -1000 -1000 5000 5000 re f", "/BBox [0 0 1 1]", whole),
+        ("0 g 0 0 0.5 1 re f", "/BBox [0 0 1 1]", [70.0, 695.0, 235.0, 715.0]),
+        // A quarter turn: the stream's x runs up the page.
+        ("0 g 0 0 20 330 re f", "/BBox [0 0 20 330] /Matrix [0 1 -1 0 0 0]", whole),
+    ] {
+        assert_eq!(found(&format!("<< {at} /Subtype /Stamp /AP << /N {{ap}} >> >>"), &[(stream, dict)]), [(CoveredText, rect)], "{stream} {dict}");
+    }
+    assert_eq!(found(&format!("<< {at} /Subtype /Stamp /AP << /N {{ap}} >> >>"), &[("0 g 0 0 330 20 re f", "/BBox [0 0 0 20]")]), [], "no extent");
+    assert_eq!(found(&format!("<< {at} /Subtype /Stamp /AP << /N {{ap}} >> >>"), &[("0 g 0 0 330 20 re f", "")]), [], "no /BBox to fit");
+    // An annotation that is not shown, or is no part of the page, covers nothing.
+    for hidden in ["/Subtype /Stamp /F 2", "/Subtype /Stamp /F 32", "/Subtype /Popup"] {
+        assert_eq!(found(&format!("<< /Type /Annot /Rect [70 695 400 715] {hidden} /AP << /N {{ap}} >> >>"), &[black]), [], "{hidden}");
+    }
+    // One stream for each state: `/AS` names the one that shows.
+    let states = [black, ("", form)];
+    assert_eq!(found(&format!("<< {at} /Subtype /Widget /AS /On /AP << /N << /On {{ap}} /Off {{ap2}} >> >> >>"), &states), [(CoveredText, whole)]);
+    assert_eq!(found(&format!("<< {at} /Subtype /Widget /AS /Off /AP << /N << /On {{ap}} /Off {{ap2}} >> >> >>"), &states), []);
+    assert_eq!(found(&format!("<< {at} /Subtype /Widget /AP << /N << /On {{ap}} /Off {{ap2}} >> >> >>"), &states), [], "no state named");
+    // The rollover and down appearances are not what the page shows.
+    assert_eq!(found(&format!("<< {at} /Subtype /Stamp /AP << /N {{ap2}} /R {{ap}} /D {{ap}} >> >>"), &states), []);
+    // An unapplied redaction mark is reported as that, whatever its preview paints.
+    assert_eq!(found(&format!("<< {at} /Subtype /Redact /AP << /N {{ap}} >> >>"), &[black]), [(UnappliedMark, whole)]);
+    // A stream that cannot be read fails the audit: it might hide a cover.
+    let unreadable = annotated(
+        &[&format!("<< {at} /Subtype /Stamp /AP << /N {{ap}} >> >>")],
+        &[("this is not deflated data", "/BBox [0 0 1 1] /Filter /FlateDecode")],
+    );
+    assert!(audit_redactions(&open(unreadable)).is_err());
+    // Two annotations: each is its own finding, after the page's own covers.
+    let two = annotated(
+        &[&format!("<< {at} /Subtype /Stamp /AP << /N {{ap}} >> >>"), &format!("<< {at} /Subtype /FreeText /AP << /N {{ap2}} >> >>")],
+        &[black, ("1 g 70 695 330 20 re f", form)],
+    );
+    let kinds: Vec<_> = audit_redactions(&open(two)).expect("audit must run").into_iter().map(|f| f.kind).collect();
+    assert_eq!(kinds, [CoveredText, HiddenUnderWhite]);
+}
