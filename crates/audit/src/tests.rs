@@ -491,7 +491,7 @@ fn rectangle_drawn_as_a_path_covers_text_like_re() {
 #[test]
 fn non_rectangular_path_is_not_a_cover() {
     // Each path's bounding box covers the text, but the shape itself does not hide it all.
-    let covers: [&[u8]; 7] = [
+    let covers: [&[u8]; 6] = [
         // A triangle.
         b"0 g\n100 688 m 320 688 l 320 720 l h f\n",
         // A triangle painted with `b`, and a trapezoid with `b*`.
@@ -501,8 +501,6 @@ fn non_rectangular_path_is_not_a_cover() {
         b"0 g\n100 688 m 320 688 l 320 720 l h 100 720 l f\n",
         // A trapezoid: four corners, one slanted side.
         b"0 g\n100 688 m 320 688 l 320 720 l 140 720 l h f\n",
-        // A rectangle rotated 5 degrees about the text by the CTM.
-        b"0 g\nq 0.9962 0.0872 -0.0872 0.9962 62.15 -15.63 cm 100 688 m 320 688 l 320 720 l 100 720 l h f Q\n",
         // Two subpaths filled together: even-odd leaves the inner one as a hole.
         b"0 g\n90 680 m 330 680 l 330 730 l 90 730 l h 100 688 m 320 688 l 320 720 l 100 720 l h f*\n",
     ];
@@ -756,8 +754,8 @@ fn stroke_width_follows_a_non_uniform_ctm_across_the_segment() {
 /// each end of the stroke, so the text under a cap is hidden too; a butt cap (the default, and
 /// `0 J` again) paints none. A round cap (`1 J`) paints a half disc, which is not counted: the
 /// cover is the body of the stroke (see `a_round_cap_does_not_cover_the_corners_of_its_box`).
-/// Under a CTM the cap is the pen's extent along the stroke: four times the width under
-/// `4 0 0 1 0 0 cm`, `sqrt 2` times it under a shear.
+/// Under a CTM the cap is the pen's square as the CTM puts it on the page: four times as long
+/// under `4 0 0 1 0 0 cm`, a parallelogram under a shear.
 #[test]
 fn stroke_caps_lengthen_the_cover() {
     let text = &b"BT /F1 14 Tf 72 700 Td (IBAN IT60X0542811101000000123456) Tj ET\n"[..];
@@ -771,7 +769,8 @@ fn stroke_caps_lengthen_the_cover() {
     assert_eq!(rects(b"0 G 2 J 20 w 80 700 m 80 720 l S\n"), [[70.0, 690.0, 90.0, 730.0]], "vertical");
     assert_eq!(rects(b"q 4 0 0 1 0 0 cm 0 G 2 J 20 w 20 705 m 100 705 l S Q\n"), [[40.0, 695.0, 440.0, 715.0]], "scaled along the stroke");
     let [sheared] = rects(b"q 1 0 1 1 0 0 cm 0 G 2 J 20 w -625 705 m -305 705 l S Q\n")[..] else { panic!("one cover") };
-    let want = [80.0 - 10.0 * 2f64.sqrt(), 695.0, 400.0 + 10.0 * 2f64.sqrt(), 715.0];
+    // The pen's square, sheared with the stroke: the box around the parallelogram it paints.
+    let want = [60.0, 695.0, 420.0, 715.0];
     assert!(sheared.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-6), "sheared: {sheared:?} vs {want:?}");
     // The cap is state like the width: `/LC` sets it, a `gs` without it leaves it, `Q` restores it.
     let states = |cover: &[u8], states| {
@@ -1065,10 +1064,10 @@ fn withheld_covered_text_is_not_assembled() {
     let lines = pdfcraft_edit::text_lines(&doc, 0).expect("text");
     let mut budget = crate::Budget { limits: crate::Limits::DEFAULT, comparisons: 0, page_cost: 0, covered_text: 0 };
     budget.start_page(&lines);
-    let withheld = budget.hidden_text(&lines, false, &[PAGE], |_| true).expect("within the budget");
+    let withheld = budget.hidden_text(&lines, false, 1, |b| crate::under(&PAGE, b), |_| true).expect("within the budget");
     assert_eq!(withheld.map(|t| t.capacity()), Some(0), "a finding, with no text built for it");
-    assert_eq!(budget.hidden_text(&lines, false, &[PAGE], |_| false).expect("within the budget"), None);
-    let copied = budget.hidden_text(&lines, true, &[PAGE], |_| true).expect("within the budget");
+    assert_eq!(budget.hidden_text(&lines, false, 1, |b| crate::under(&PAGE, b), |_| false).expect("within the budget"), None);
+    let copied = budget.hidden_text(&lines, true, 1, |b| crate::under(&PAGE, b), |_| true).expect("within the budget");
     assert_eq!(copied.as_deref(), Some("SECRET DATA 123"));
 }
 
@@ -1309,18 +1308,59 @@ fn a_clipped_paint_covers_only_what_the_clip_leaves() {
     assert!(form("[0 0 612 792]", "10 10 5 5 re W n /X Do\n").is_empty(), "the page's clip holds inside the form");
 }
 
-/// `re` under a CTM that turns it is no rectangle of the page: it used to count as its bounding
-/// box, bare corners and all, where the same shape drawn with `m`/`l` did not count.
+/// A rectangle under a CTM that turns it (`re`, or the same corners drawn with `m`/`l`) covers
+/// what it paints: the text under it is hidden, and the text in the bare corners of the box
+/// around it is not. It used to count as that box, corners and all, and then (to stop that) not
+/// at all, so that the slightest turn switched the audit off.
 #[test]
-fn a_turned_re_rectangle_is_not_a_cover() {
+fn a_turned_rectangle_covers_what_it_paints_and_not_its_box() {
     let content = |cover: &str| [&b"BT /F1 24 Tf 100 700 Td (SECRET DATA 123) Tj ET\n0 g\n"[..], cover.as_bytes()].concat();
-    let found = |cover: &str| audit_redactions(&open(one_page(&content(cover), ""))).expect("audit must run").len();
-    assert_eq!(found("100 688 220 32 re f\n"), 1);
-    assert_eq!(found("q 0.9962 0.0872 -0.0872 0.9962 62.15 -15.63 cm 100 688 220 32 re f Q\n"), 0, "turned 5 degrees");
-    assert_eq!(found("q 0.7071 0.7071 -0.7071 0.7071 0 0 cm 500 300 400 400 re f Q\n"), 0, "turned 45 degrees");
+    let found = |cover: &str| audit_redactions(&open(one_page(&content(cover), ""))).expect("audit must run");
+    assert_eq!(found("100 688 220 32 re f\n").len(), 1);
+    // Turned five degrees about the middle of the text, which stays under it.
+    for turned in [
+        "q 0.9962 0.0872 -0.0872 0.9962 62.15 -15.63 cm 100 688 220 32 re f Q\n",
+        "q 0.9962 0.0872 -0.0872 0.9962 62.15 -15.63 cm 100 688 m 320 688 l 320 720 l 100 720 l h f Q\n",
+        "q 1 0.00001 -0.00001 1 0 0 cm 100 688 220 32 re f Q\n",
+    ] {
+        let findings = found(turned);
+        assert_eq!(findings.len(), 1, "{turned}: {findings:?}");
+        assert_eq!(findings[0].covered_text, "SECRET DATA 123", "{turned}");
+    }
+    // Turned 45 degrees: a diamond that lies on the first two words of the line (which, drawn
+    // as one run, is reported whole).
+    let findings = found("q 0.7071 0.7071 -0.7071 0.7071 0 0 cm 500 300 400 400 re f Q\n");
+    assert_eq!(findings.iter().map(|f| f.covered_text.as_str()).collect::<Vec<_>>(), ["SECRET DATA 123"]);
     // A quarter turn and a mirror still make a rectangle of the page.
-    assert_eq!(found("q 0 1 -1 0 0 0 cm 688 -320 32 220 re f Q\n"), 1);
-    assert_eq!(found("q -1 0 0 1 0 0 cm -320 688 220 32 re f Q\n"), 1);
+    assert_eq!(found("q 0 1 -1 0 0 0 cm 688 -320 32 220 re f Q\n")[0].rect, [100.0, 688.0, 320.0, 720.0]);
+    assert_eq!(found("q -1 0 0 1 0 0 cm -320 688 220 32 re f Q\n")[0].rect, [100.0, 688.0, 320.0, 720.0]);
+    // A diamond around (300, 705), 100 from its middle to each corner. A word in a corner of
+    // its box, which it does not paint, is read; the same word in its middle is hidden.
+    let diamond = "0 g q 0.70711 0.70711 -0.70711 0.70711 300 705 cm -70.71 -70.71 141.42 141.42 re f Q\n";
+    let word = |at: &str| {
+        let content = [format!("BT /F1 4 Tf {at} Td (ab) Tj ET\n").as_bytes(), diamond.as_bytes()].concat();
+        audit_redactions(&open(one_page(&content, ""))).expect("audit must run").len()
+    };
+    assert_eq!(word("205 795"), 0, "in the corner of the box");
+    assert_eq!(word("392 612"), 0, "in the opposite corner");
+    assert_eq!(word("298 703"), 1, "under the diamond");
+    // A form placed turned: its `/BBox` is turned with it, and holds the cover all the same.
+    let mut b = Builder::new();
+    b.add("<< /Type /Catalog /Pages 2 0 R >>");
+    b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> /XObject << /X 6 0 R >> >> >>");
+    b.add_stream(b"BT /F1 24 Tf 100 700 Td (SECRET DATA 123) Tj ET\n/X Do\n");
+    b.add(FONT);
+    b.add_stream_with(
+        b"0 g 100 688 220 32 re f\n",
+        "/Type /XObject /Subtype /Form /BBox [90 680 330 730] /Matrix [0.9962 0.0872 -0.0872 0.9962 62.15 -15.63]",
+    );
+    assert_eq!(audit_redactions(&open(b.build())).expect("audit must run").len(), 1, "a turned form");
+    // A slanted marker line is the same shape, stroked.
+    let findings = found("0 G 32 w 100 694 m 320 714 l S\n");
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    assert_eq!(findings[0].covered_text, "SECRET DATA 123");
+    assert!(found("0 G 32 w 100 600 m 320 840 l S\n").iter().all(|f| f.covered_text != "SECRET DATA 123"), "a steep one crosses it");
 }
 
 /// A clipping text rendering mode (`Tr` 4 to 7) changes the clip at `ET`, and only when glyphs

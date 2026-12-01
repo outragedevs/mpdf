@@ -168,18 +168,20 @@ impl Budget {
         self.page_cost = lines.iter().fold(0, |n, line| n.saturating_add(line.ink.len().max(line.runs().count()).max(1)));
     }
 
-    /// The text `areas` hide in the `lines` that `hides` ([`covered_words`]), joined with single
-    /// spaces, or `None` when they show no text. Without `copying` the text is empty and never
+    /// The text a cover of so many `areas` hides in the `lines` that `hides` ([`covered_words`],
+    /// with `over` giving the area of a box under the cover), joined with single spaces, or
+    /// `None` when they show no text. Without `copying` the text is empty and never
     /// assembled: one long line under many covers would otherwise be copied once per cover,
     /// outside both bounds. Every area is compared with every line, so each one costs the page.
     fn hidden_text(
         &mut self,
         lines: &[TextLine],
         copying: bool,
-        areas: &[[f64; 4]],
+        areas: usize,
+        over: impl Fn(&[f64; 4]) -> f64,
         hides: impl Fn(&TextLine) -> bool,
     ) -> Result<Option<String>, AuditError> {
-        self.spend(self.page_cost.saturating_mul(areas.len()))?;
+        self.spend(self.page_cost.saturating_mul(areas))?;
         if !copying {
             let mut hidden = false;
             for line in lines.iter().filter(|l| hides(l)) {
@@ -200,7 +202,7 @@ impl Budget {
             if !covered.is_empty() {
                 covered.push(' ');
             }
-            covered_words(areas, line, &mut covered);
+            covered_words(&over, line, &mut covered);
         }
         Ok((!covered.trim().is_empty()).then_some(covered))
     }
@@ -238,7 +240,7 @@ fn audit(doc: &Document, limits: Limits) -> Result<Vec<AuditFinding>, AuditError
         budget.start_page(&lines);
         // 1. Opaque rectangles (filled, or painted by a thick stroke) over extractable text.
         for r in cover::filled_rects(doc, &page.dict)? {
-            if let Some(covered) = budget.hidden_text(&lines, copying, std::slice::from_ref(&r.rect), |line| hides(&r, line))? {
+            if let Some(covered) = budget.hidden_text(&lines, copying, 1, |b| r.over(b), |line| hides(&r, line))? {
                 let covered_text = budget.report_text(covered, copying)?;
                 out.push(AuditFinding { page: n, kind: rect_kind(&r), rect: r.rect, covered_text });
             }
@@ -252,8 +254,9 @@ fn audit(doc: &Document, limits: Limits) -> Result<Vec<AuditFinding>, AuditError
                 Mark::Square(rgb) if luminance(rgb) >= WHITE_LUMINANCE => (FindingKind::HiddenUnderWhite, None),
                 Mark::Highlight(rgb) | Mark::Square(rgb) => (FindingKind::CoveredText, Some(rgb)),
             };
-            if let Some(covered) = budget.hidden_text(&lines, copying, &mark.areas, |line| {
-                mark.areas.iter().any(|a| covers(a, line)) && hides.is_none_or(|rgb| contrast(line.color, rgb) < COVER_CONTRAST)
+            let over = |b: &[f64; 4]| mark.areas.iter().map(|a| under(a, b)).fold(0.0, f64::max);
+            if let Some(covered) = budget.hidden_text(&lines, copying, mark.areas.len(), over, |line| {
+                mark.areas.iter().any(|a| covers(|b| under(a, b), line)) && hides.is_none_or(|rgb| contrast(line.color, rgb) < COVER_CONTRAST)
             })? {
                 let covered_text = budget.report_text(covered, copying)?;
                 out.push(AuditFinding { page: n, kind, rect: mark.rect, covered_text });
@@ -270,7 +273,7 @@ fn audit(doc: &Document, limits: Limits) -> Result<Vec<AuditFinding>, AuditError
 /// cover; the later ones are drawn on it in the same low-contrast color, so they are unreadable
 /// too.
 fn is_cover(rect: &cover::FilledRect, line: &TextLine) -> bool {
-    rect.pos > line.first_paint_pos() && covers(&rect.rect, line) && contrast(line.color, rect.rgb) < COVER_CONTRAST
+    rect.pos > line.first_paint_pos() && covers(|b| rect.over(b), line) && contrast(line.color, rect.rgb) < COVER_CONTRAST
 }
 
 /// What a painted rectangle does to the text under it: white or nearly so, it whites the text out
@@ -283,12 +286,13 @@ fn rect_kind(rect: &cover::FilledRect) -> FindingKind {
 /// ([`is_cover`]). Light covers in between (table shading) are not flagged.
 fn hides(rect: &cover::FilledRect, line: &TextLine) -> bool {
     match rect_kind(rect) {
-        FindingKind::HiddenUnderWhite => rect.pos > line.first_paint_pos() && covers(&rect.rect, line),
+        FindingKind::HiddenUnderWhite => rect.pos > line.first_paint_pos() && covers(|b| rect.over(b), line),
         _ => is_cover(rect, line),
     }
 }
 
-/// Does `cover` hide a substantial part of what `line` draws? Three ways, any is enough:
+/// Does a cover hide a substantial part of what `line` draws, `hidden` giving the area of a box
+/// that lies under it? Three ways, any is enough:
 ///
 /// - Half of one word lies under the cover. A box over one number in a long line hides a few
 ///   percent of the line, and the number all the same (#2662).
@@ -302,11 +306,10 @@ fn hides(rect: &cover::FilledRect, line: &TextLine) -> bool {
 ///   flagged, while a cover over the gap alone, with no word under it, stops counting.
 ///
 /// A line without word boxes is measured on its box alone.
-fn covers(cover: &[f64; 4], line: &TextLine) -> bool {
-    let hidden = |b: &[f64; 4]| area(&[cover[0].max(b[0]), cover[1].max(b[1]), cover[2].min(b[2]), cover[3].min(b[3])]);
+fn covers(hidden: impl Fn(&[f64; 4]) -> f64, line: &TextLine) -> bool {
     let fraction = |boxes: &[[f64; 4]]| {
         let total: f64 = boxes.iter().map(area).sum();
-        if total > 0.0 { boxes.iter().map(hidden).sum::<f64>() / total } else { 0.0 }
+        if total > 0.0 { boxes.iter().map(&hidden).sum::<f64>() / total } else { 0.0 }
     };
     if line.ink.iter().any(|w| area(w) > 0.0 && hidden(w) / area(w) >= WORD_FRACTION) {
         return true;
@@ -317,14 +320,15 @@ fn covers(cover: &[f64; 4], line: &TextLine) -> bool {
     inked || (boxed && (line.ink.is_empty() || word_intersects()))
 }
 
-/// Appends the text of `line` that `areas` lie on to `out`: the runs whose words one of them
+/// Appends the text of `line` that a cover lies on to `out` (`over` gives the area of a box
+/// under it): the runs whose words it
 /// overlaps (#4164; a highlight's quads are several areas, #2385), so the words of the line painted beside the cover, which stay visible, are not
 /// reported as hidden. Neighbouring runs are joined as the line joins them, so a word split
 /// across runs stays one word; runs with others left out between them are spaced. The whole
 /// line when its runs can't say: a single run, a line whose text was reordered for reading, or
 /// a cover that overlaps the line's box but none of its words.
-fn covered_words(areas: &[[f64; 4]], line: &TextLine, out: &mut String) {
-    let overlaps = |w: &[f64; 4]| areas.iter().any(|c| area(&[c[0].max(w[0]), c[1].max(w[1]), c[2].min(w[2]), c[3].min(w[3])]) > 0.0);
+fn covered_words(over: impl Fn(&[f64; 4]) -> f64, line: &TextLine, out: &mut String) {
+    let overlaps = |w: &[f64; 4]| over(w) > 0.0;
     let mut words = String::new();
     let mut last = None;
     for (i, (text, ink, spaced)) in line.runs().enumerate() {
@@ -343,6 +347,11 @@ fn covered_words(areas: &[[f64; 4]], line: &TextLine, out: &mut String) {
     } else {
         out.push_str(words.trim());
     }
+}
+
+/// The area of the box `b` that lies under the rectangle `cover`.
+fn under(cover: &[f64; 4], b: &[f64; 4]) -> f64 {
+    area(&[cover[0].max(b[0]), cover[1].max(b[1]), cover[2].min(b[2]), cover[3].min(b[3])])
 }
 
 /// The area of a rectangle, 0 when it is empty or inverted.

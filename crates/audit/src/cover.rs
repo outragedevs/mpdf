@@ -42,13 +42,66 @@ const MAX_OPS: usize = 2_000_000;
 /// One opaque filled rectangle (or a stroke that paints one), in page user space.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FilledRect {
-    /// `[x0, y0, x1, y1]`, normalized so `x0 <= x1` and `y0 <= y1`.
+    /// `[x0, y0, x1, y1]`, normalized so `x0 <= x1` and `y0 <= y1`: what is painted, or the box
+    /// around it when `quad` is set.
     pub rect: [f64; 4],
+    /// The corners of a rectangle that is turned or sheared on the page: the part of it inside
+    /// `rect` is what is painted. `None` when `rect` itself is.
+    pub quad: Option<[[f64; 2]; 4]>,
     /// The paint color as sRGB-ish `[r, g, b]` (CMYK is converted approximately).
     pub rgb: [f64; 3],
     /// Paint position: `(content-stream index, operator index in the joined stream)`.
     /// Rectangles inside a form XObject carry the `Do` operator's position.
     pub pos: (usize, usize),
+}
+
+impl FilledRect {
+    /// The area of `b` this cover paints over.
+    pub fn over(&self, b: &[f64; 4]) -> f64 {
+        let part = [self.rect[0].max(b[0]), self.rect[1].max(b[1]), self.rect[2].min(b[2]), self.rect[3].min(b[3])];
+        if !(part[2] > part[0] && part[3] > part[1]) {
+            return 0.0;
+        }
+        match &self.quad {
+            None => (part[2] - part[0]) * (part[3] - part[1]),
+            Some(quad) => quad_area_in(quad, &part),
+        }
+    }
+}
+
+/// The area of the convex `quad` inside the rectangle `b`: the quad is cut along each side of
+/// `b` in turn, and what is left is measured.
+fn quad_area_in(quad: &[[f64; 2]; 4], b: &[f64; 4]) -> f64 {
+    // Each cut adds at most one corner: four corners, four cuts.
+    let (mut poly, mut n) = ([[0.0; 2]; 8], 4);
+    poly[..4].copy_from_slice(quad);
+    for (axis, bound, keep_above) in [(0, b[0], true), (0, b[2], false), (1, b[1], true), (1, b[3], false)] {
+        let inside = |p: &[f64; 2]| if keep_above { p[axis] >= bound } else { p[axis] <= bound };
+        let (mut cut, mut m) = ([[0.0; 2]; 8], 0);
+        for i in 0..n {
+            let (Some(p), Some(q)) = (poly.get(i), poly.get((i + 1) % n)) else { return 0.0 };
+            if inside(p)
+                && let Some(slot) = cut.get_mut(m)
+            {
+                *slot = *p;
+                m += 1;
+            }
+            if inside(p) != inside(q)
+                && let Some(slot) = cut.get_mut(m)
+            {
+                let t = (bound - p[axis]) / (q[axis] - p[axis]);
+                *slot = [p[0] + t * (q[0] - p[0]), p[1] + t * (q[1] - p[1])];
+                slot[axis] = bound;
+                m += 1;
+            }
+        }
+        (poly, n) = (cut, m);
+        if n < 3 {
+            return 0.0;
+        }
+    }
+    let twice: f64 = (0..n).filter_map(|i| Some((poly.get(i)?, poly.get((i + 1) % n)?))).map(|(p, q)| p[0] * q[1] - q[0] * p[1]).sum();
+    if twice.is_finite() { twice.abs() / 2.0 } else { 0.0 }
 }
 
 #[derive(Clone)]
@@ -137,86 +190,94 @@ impl PathBox {
 /// The path under construction, as far as the audit cares about it.
 enum Path {
     Empty,
-    /// A `re` rectangle, in user space.
-    Rect([f64; 4]),
-    /// One `m`/`l` subpath, corners already mapped to user space; `true` once closed by `h`.
+    /// One `m`/`l` subpath, or a `re` rectangle by its corners, already mapped to user space;
+    /// `true` once closed (by `h`, or as `re` closes itself).
     Lines(Vec<[f64; 2]>, bool),
     /// Anything else: curves, a second subpath, a CTM change mid-path.
     Other,
 }
 
-impl Path {
-    /// The rectangle a fill of this path paints, if the path is one.
-    fn rect(self) -> Option<[f64; 4]> {
-        match self {
-            Path::Rect(r) => Some(r),
-            Path::Lines(pts, _) => lines_rect(pts),
-            Path::Empty | Path::Other => None,
-        }
-    }
+/// What a paint covers: `rect`, or the part of the parallelogram `quad` inside it.
+#[derive(Clone, Copy)]
+struct Shape {
+    rect: [f64; 4],
+    quad: Option<[[f64; 2]; 4]>,
+}
 
-    /// The rectangle a stroke of this path paints, if the path is one segment along an axis: the
-    /// segment widened by half the line width each side, and lengthened by as much at each end
-    /// under a projecting square cap (a round cap is not counted, see below). Both are
-    /// measured after the CTM: the pen is a disc of the line width in the space the path is
-    /// drawn in, and its extent along a page direction is that direction's length under the
-    /// transposed matrix, so a non-uniform scale widens only the strokes it stretches across.
-    fn stroked_rect(&self, gs: &Gs) -> Option<[f64; 4]> {
-        const EPS: f64 = 1e-6;
-        let Path::Lines(pts, _) = self else { return None };
-        let [a, b] = <[[f64; 2]; 2]>::try_from(pts.as_slice()).ok()?;
-        let [m0, m1, m2, m3, ..] = gs.ctm.0;
-        let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
-        let len = dx.hypot(dy);
-        let half = gs.width * (m3 * dx - m2 * dy).hypot(m0 * dy - m1 * dx) / len / 2.0;
-        if half.is_nan() || half <= EPS {
-            return None;
+// CTM products leave rounding noise, so corners compare with a tolerance (in points).
+const EPS: f64 = 1e-6;
+
+impl Shape {
+    /// The shape with these corners in order, when they make a rectangle of the page or one
+    /// that is turned or sheared (a parallelogram, which is what a CTM makes of a rectangle).
+    fn of(quad: [[f64; 2]; 4]) -> Option<Shape> {
+        let same = |a: f64, b: f64| (a - b).abs() <= EPS;
+        let [a, b, c, d] = quad;
+        let fits = |first_horizontal: bool| {
+            [(a, b), (b, c), (c, d), (d, a)]
+                .iter()
+                .enumerate()
+                .all(|(i, (p, q))| if (i % 2 == 0) == first_horizontal { same(p[1], q[1]) } else { same(p[0], q[0]) })
+        };
+        let (xs, ys) = ([a[0], b[0], c[0], d[0]], [a[1], b[1], c[1], d[1]]);
+        let rect = [
+            xs.into_iter().fold(f64::INFINITY, f64::min),
+            ys.into_iter().fold(f64::INFINITY, f64::min),
+            xs.into_iter().fold(f64::NEG_INFINITY, f64::max),
+            ys.into_iter().fold(f64::NEG_INFINITY, f64::max),
+        ];
+        if fits(true) || fits(false) {
+            return (rect[2] - rect[0] > EPS && rect[3] - rect[1] > EPS).then_some(Shape { rect, quad: None });
         }
-        // Only a projecting square cap paints a rectangle past the end. A round cap paints a
-        // half disc there and leaves the corners of its box bare, so it is not counted: the
-        // cover is the body of the stroke, as under a butt cap.
-        let cap = if gs.cap == 2 { gs.width * (m0 * dx + m1 * dy).hypot(m2 * dx + m3 * dy) / len / 2.0 } else { 0.0 };
-        if cap.is_nan() {
-            return None;
-        }
-        if (a[1] - b[1]).abs() <= EPS && (a[0] - b[0]).abs() > EPS {
-            Some([a[0].min(b[0]) - cap, a[1] - half, a[0].max(b[0]) + cap, a[1] + half])
-        } else if (a[0] - b[0]).abs() <= EPS && (a[1] - b[1]).abs() > EPS {
-            Some([a[0] - half, a[1].min(b[1]) - cap, a[0] + half, a[1].max(b[1]) + cap])
-        } else {
-            None
-        }
+        // Opposite sides equal, and the corners not on one line. (`>` is false for NaN.)
+        let parallelogram = same(a[0] + c[0], b[0] + d[0]) && same(a[1] + c[1], b[1] + d[1]);
+        let area = ((b[0] - a[0]) * (d[1] - a[1]) - (b[1] - a[1]) * (d[0] - a[0])).abs();
+        (parallelogram && area > EPS && area.is_finite()).then_some(Shape { rect, quad: Some(quad) })
     }
 }
 
-/// The bounding box of a closed polygon that is an axis-aligned rectangle, or `None`. A repeated
-/// start point is dropped first; the remaining four corners must alternate horizontal and
-/// vertical edges.
-fn lines_rect(mut pts: Vec<[f64; 2]>) -> Option<[f64; 4]> {
-    // CTM products leave rounding noise, so corners compare with a tolerance (in points).
-    const EPS: f64 = 1e-6;
-    let same = |a: f64, b: f64| (a - b).abs() <= EPS;
-    if pts.len() == 5 && same(pts[0][0], pts[4][0]) && same(pts[0][1], pts[4][1]) {
-        pts.pop();
+impl Path {
+    /// The shape a fill of this path paints, if the path is a rectangle, turned or not. A
+    /// repeated start point is dropped first.
+    fn filled_shape(self) -> Option<Shape> {
+        let Path::Lines(mut pts, _) = self else { return None };
+        if let [first, .., last] = pts[..]
+            && pts.len() == 5
+            && (first[0] - last[0]).abs() <= EPS
+            && (first[1] - last[1]).abs() <= EPS
+        {
+            pts.pop();
+        }
+        Shape::of(<[[f64; 2]; 4]>::try_from(pts).ok()?)
     }
-    let [a, b, c, d] = <[[f64; 2]; 4]>::try_from(pts).ok()?;
-    let fits = |first_horizontal: bool| {
-        [(a, b), (b, c), (c, d), (d, a)]
-            .iter()
-            .enumerate()
-            .all(|(i, (p, q))| if (i % 2 == 0) == first_horizontal { same(p[1], q[1]) } else { same(p[0], q[0]) })
-    };
-    if !(fits(true) || fits(false)) {
-        return None;
+
+    /// The shape a stroke of this path paints, if the path is one segment: the rectangle the
+    /// pen sweeps in the space the path is drawn in (the segment widened by half the line width
+    /// each side, and lengthened by as much at each end under a projecting square cap), as the
+    /// CTM puts it on the page. A round cap paints a half disc past the end and leaves the
+    /// corners of its box bare, so it is not counted: the cover is the body of the stroke, as
+    /// under a butt cap.
+    fn stroked_shape(&self, gs: &Gs) -> Option<Shape> {
+        let Path::Lines(pts, _) = self else { return None };
+        let [a, b] = <[[f64; 2]; 2]>::try_from(pts.as_slice()).ok()?;
+        let [m0, m1, m2, m3, ..] = gs.ctm.0;
+        let det = m0 * m3 - m1 * m2;
+        let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+        // The segment in the space it is drawn in, where the pen is as wide as the line width.
+        let (vx, vy) = ((dx * m3 - dy * m2) / det, (dy * m0 - dx * m1) / det);
+        let half = gs.width / 2.0 / vx.hypot(vy);
+        // Half the width across the stroke, and the cap along it, on the page.
+        let (nx, ny) = (-vy * half, vx * half);
+        let across = [nx * m0 + ny * m2, nx * m1 + ny * m3];
+        let along = if gs.cap == 2 { [dx * half, dy * half] } else { [0.0, 0.0] };
+        // A hairline covers nothing, nor does a segment or a CTM with no extent (NaN).
+        let wide = across[0].hypot(across[1]);
+        if wide.is_nan() || wide <= EPS {
+            return None;
+        }
+        let corner = |p: [f64; 2], end: f64, side: f64| [p[0] + end * along[0] + side * across[0], p[1] + end * along[1] + side * across[1]];
+        Shape::of([corner(a, -1.0, 1.0), corner(b, 1.0, 1.0), corner(b, 1.0, -1.0), corner(a, -1.0, -1.0)])
     }
-    let (xs, ys) = ([a[0], b[0], c[0], d[0]], [a[1], b[1], c[1], d[1]]);
-    let r = [
-        xs.into_iter().fold(f64::INFINITY, f64::min),
-        ys.into_iter().fold(f64::INFINITY, f64::min),
-        xs.into_iter().fold(f64::NEG_INFINITY, f64::max),
-        ys.into_iter().fold(f64::NEG_INFINITY, f64::max),
-    ];
-    (r[2] - r[0] > EPS && r[3] - r[1] > EPS).then_some(r)
 }
 
 impl Default for Gs {
@@ -385,18 +446,14 @@ impl<'a> Walker<'a> {
                 b"re" => {
                     let corners = op.nums::<4>().map(|[x, y, w, h]| [[x, y], [x + w, y], [x + w, y + h], [x, y + h]]);
                     path_box = path_box.with(&gs.ctm, corners.as_ref().map(|c| &c[..]));
-                    let rect = op.nums::<4>().and_then(|[x, y, w, h]| {
-                        if [x, y, w, h].iter().all(|v| v.is_finite()) && w != 0.0 && h != 0.0 {
-                            // By its corners, as a path drawn with `m`/`l` is: under a CTM that
-                            // turns or shears it, it is no rectangle of the page, and its
-                            // bounding box would count the corners it leaves bare.
-                            let corner = |x, y| <[f64; 2]>::from(gs.ctm.apply(x, y));
-                            lines_rect(vec![corner(x, y), corner(x + w, y), corner(x + w, y + h), corner(x, y + h)])
-                        } else {
-                            None
+                    // By its corners, as a path drawn with `m`/`l` is: under a CTM that turns or
+                    // shears it, it is no rectangle of the page.
+                    path = match corners.filter(|c| c.iter().flatten().all(|v| v.is_finite()) && c[0] != c[1] && c[1] != c[2]) {
+                        Some(c) if matches!(path, Path::Empty) => {
+                            Path::Lines(c.iter().map(|[x, y]| <[f64; 2]>::from(gs.ctm.apply(*x, *y))).collect(), true)
                         }
-                    });
-                    path = rect.map_or(Path::Other, Path::Rect);
+                        _ => Path::Other,
+                    };
                 }
                 b"m" => {
                     path_box = path_box.with(&gs.ctm, op.nums::<2>().as_ref().map(std::slice::from_ref));
@@ -419,8 +476,6 @@ impl<'a> Walker<'a> {
                 b"h" => {
                     path = match path {
                         Path::Lines(pts, _) => Path::Lines(pts, true),
-                        // `re` already closed its subpath, so a further `h` changes nothing.
-                        Path::Rect(r) => Path::Rect(r),
                         _ => Path::Other,
                     };
                 }
@@ -428,19 +483,20 @@ impl<'a> Walker<'a> {
                 b"f" | b"F" | b"f*" | b"B" | b"B*" | b"b" | b"b*" => {
                     let done = std::mem::replace(&mut path, Path::Empty);
                     if matches!(op.op.as_slice(), b"B" | b"B*" | b"b" | b"b*")
-                        && let Some(r) = done.stroked_rect(gs).and_then(|r| gs.stroked(r))
+                        && let Some(Shape { rect, quad }) = done.stroked_shape(gs).and_then(|shape| gs.stroked(shape))
                     {
-                        self.out.push(FilledRect { rect: r, rgb: gs.stroke, pos });
+                        self.out.push(FilledRect { rect, quad, rgb: gs.stroke, pos });
                     }
-                    if let Some(r) = done.rect().and_then(|r| gs.filled(r)) {
-                        self.out.push(FilledRect { rect: r, rgb: gs.fill, pos });
+                    if let Some(Shape { rect, quad }) = done.filled_shape().and_then(|shape| gs.filled(shape)) {
+                        self.out.push(FilledRect { rect, quad, rgb: gs.fill, pos });
                     }
                     path_box = PathBox::Empty;
                     gs.clip_to(&mut clip_next);
                 }
                 b"S" | b"s" => {
-                    if let Some(r) = std::mem::replace(&mut path, Path::Empty).stroked_rect(gs).and_then(|r| gs.stroked(r)) {
-                        self.out.push(FilledRect { rect: r, rgb: gs.stroke, pos });
+                    let done = std::mem::replace(&mut path, Path::Empty);
+                    if let Some(Shape { rect, quad }) = done.stroked_shape(gs).and_then(|shape| gs.stroked(shape)) {
+                        self.out.push(FilledRect { rect, quad, rgb: gs.stroke, pos });
                     }
                     path_box = PathBox::Empty;
                     gs.clip_to(&mut clip_next);
@@ -551,19 +607,25 @@ impl Gs {
         if stroking { &mut self.stroke_pattern } else { &mut self.fill_pattern }
     }
 
-    /// The part of `rect` a fill of it paints solid, if any: all of what the clip leaves, when
+    /// The part of `shape` a fill of it paints solid, if any: all of what the clip leaves, when
     /// the paint is an opaque plain color laid over what is under it, and none of it otherwise.
-    fn filled(&self, rect: [f64; 4]) -> Option<[f64; 4]> {
-        if self.alpha >= 1.0 && !self.fill_pattern && !self.blended && !self.masked { self.clip.painted(rect) } else { None }
+    fn filled(&self, shape: Shape) -> Option<Shape> {
+        let plain = self.alpha >= 1.0 && !self.fill_pattern && !self.blended && !self.masked;
+        if plain { self.clipped(shape) } else { None }
     }
 
-    /// The part of `rect` a stroke that spans it paints solid, if any: as [`Gs::filled`], and
+    /// The part of `shape` a stroke that spans it paints solid, if any: as [`Gs::filled`], and
     /// none of it under a dash pattern, whose gaps leave the text in them to be read. The
     /// pattern is not followed to find the dashes: a stroke with one is never a cover, so no
     /// text that shows through a gap is ever reported as hidden.
-    fn stroked(&self, rect: [f64; 4]) -> Option<[f64; 4]> {
+    fn stroked(&self, shape: Shape) -> Option<Shape> {
         let plain = self.stroke_alpha >= 1.0 && !self.stroke_pattern && !self.blended && !self.masked && !self.dashed;
-        if plain { self.clip.painted(rect) } else { None }
+        if plain { self.clipped(shape) } else { None }
+    }
+
+    /// The part of `shape` inside the clip's box.
+    fn clipped(&self, shape: Shape) -> Option<Shape> {
+        Some(Shape { rect: self.clip.painted(shape.rect)?, ..shape })
     }
 
     /// Put a clipping path asked for by `W` into force, now that its path is ended.
