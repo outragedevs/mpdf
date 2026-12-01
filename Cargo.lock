@@ -1281,7 +1281,7 @@ dependencies = [
 [[package]]
 name = "craft-dds"
 version = "0.1.0"
-source = "git+https://github.com/storytold/craft-libs?rev=a7c6c9d61c6b36f4aec55b044f257340083fd571#a7c6c9d61c6b36f4aec55b044f257340083fd571"
+source = "git+https://github.com/outragedevs/craft-libs.git?rev=a88253914ee87297c0a0608bbe0ab81436b5a04a#a88253914ee87297c0a0608bbe0ab81436b5a04a"
 dependencies = [
  "rayon",
 ]
@@ -1397,12 +1397,12 @@ dependencies = [
 [[package]]
 name = "craft-image-codecs"
 version = "0.1.0"
-source = "git+https://github.com/storytold/craft-libs?rev=a7c6c9d61c6b36f4aec55b044f257340083fd571#a7c6c9d61c6b36f4aec55b044f257340083fd571"
+source = "git+https://github.com/outragedevs/craft-libs.git?rev=a88253914ee87297c0a0608bbe0ab81436b5a04a#a88253914ee87297c0a0608bbe0ab81436b5a04a"
 dependencies = [
  "craft-dds",
- "craft-jpeg 0.1.0 (git+https://github.com/storytold/craft-libs?rev=a7c6c9d61c6b36f4aec55b044f257340083fd571)",
+ "craft-jpeg 0.1.0 (git+https://github.com/outragedevs/craft-libs.git?rev=a88253914ee87297c0a0608bbe0ab81436b5a04a)",
  "craft-metadata",
- "craft-tiff 0.1.0 (git+https://github.com/storytold/craft-libs?rev=a7c6c9d61c6b36f4aec55b044f257340083fd571)",
+ "craft-tiff 0.1.0 (git+https://github.com/outragedevs/craft-libs.git?rev=a88253914ee87297c0a0608bbe0ab81436b5a04a)",
  "crc32fast",
  "exr",
  "flate2",
@@ -1424,7 +1424,7 @@ dependencies = [
 [[package]]
 name = "craft-jpeg"
 version = "0.1.0"
-source = "git+https://github.com/storytold/craft-libs?rev=a7c6c9d61c6b36f4aec55b044f257340083fd571#a7c6c9d61c6b36f4aec55b044f257340083fd571"
+source = "git+https://github.com/outragedevs/craft-libs.git?rev=a88253914ee87297c0a0608bbe0ab81436b5a04a#a88253914ee87297c0a0608bbe0ab81436b5a04a"
 dependencies = [
  "thiserror 2.0.21",
 ]
@@ -1507,11 +1507,11 @@ dependencies = [
 [[package]]
 name = "craft-metadata"
 version = "0.1.0"
-source = "git+https://github.com/storytold/craft-libs?rev=a7c6c9d61c6b36f4aec55b044f257340083fd571#a7c6c9d61c6b36f4aec55b044f257340083fd571"
+source = "git+https://github.com/outragedevs/craft-libs.git?rev=a88253914ee87297c0a0608bbe0ab81436b5a04a#a88253914ee87297c0a0608bbe0ab81436b5a04a"
 dependencies = [
  "brotli-decompressor 6.3.2",
  "chrono",
- "craft-tiff 0.1.0 (git+https://github.com/storytold/craft-libs?rev=a7c6c9d61c6b36f4aec55b044f257340083fd571)",
+ "craft-tiff 0.1.0 (git+https://github.com/outragedevs/craft-libs.git?rev=a88253914ee87297c0a0608bbe0ab81436b5a04a)",
  "quick-xml 0.41.0",
  "serde",
 ]
@@ -1717,7 +1717,7 @@ dependencies = [
 [[package]]
 name = "craft-tiff"
 version = "0.1.0"
-source = "git+https://github.com/storytold/craft-libs?rev=a7c6c9d61c6b36f4aec55b044f257340083fd571#a7c6c9d61c6b36f4aec55b044f257340083fd571"
+source = "git+https://github.com/outragedevs/craft-libs.git?rev=a88253914ee87297c0a0608bbe0ab81436b5a04a#a88253914ee87297c0a0608bbe0ab81436b5a04a"
 dependencies = [
  "serde",
  "thiserror 2.0.21",
@@ -3332,7 +3332,7 @@ dependencies = [
 [[package]]
 name = "hayro-interpret"
 version = "0.7.0"
-source = "git+https://github.com/outragedevs/craft-libs.git?rev=52d200ab82235610f03f550701faddc5602e52ff#52d200ab82235610f03f550701faddc5602e52ff"
+source = "git+https://github.com/outragedevs/craft-libs.git?rev=a88253914ee87297c0a0608bbe0ab81436b5a04a#a88253914ee87297c0a0608bbe0ab81436b5a04a"
 dependencies = [
  "bitflags 2.13.2",
  "hayro-cmap",
@@ -3373,7 +3373,7 @@ source = "git+https://github.com/storytold/craft-libs?rev=e7873217287876f76a0455
 [[package]]
 name = "hayro-syntax"
 version = "0.7.2"
-source = "git+https://github.com/outragedevs/craft-libs.git?rev=52d200ab82235610f03f550701faddc5602e52ff#52d200ab82235610f03f550701faddc5602e52ff"
+source = "git+https://github.com/outragedevs/craft-libs.git?rev=a88253914ee87297c0a0608bbe0ab81436b5a04a#a88253914ee87297c0a0608bbe0ab81436b5a04a"
 dependencies = [
  "flate2",
  "hayro-ccitt",

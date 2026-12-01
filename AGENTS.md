@@ -20,10 +20,10 @@ disagree, this section wins.
 - **CI.** The only workflow is `.github/workflows/build-windows.yml`. The rules below about
   shared `craft-common-actions` workflows, upstream issues and pull-request etiquette describe
   the original project, not this one.
-- **Reader fork.** mPDF builds `hayro-interpret` and `hayro-syntax` from
-  `outragedevs/craft-libs` (branch `mpdf/render-fixes`), which carries three rendering fixes on
-  top of the revision upstream pins (`vendor/README.md`). When the upstream pin moves, the fixes
-  are rebased onto it first.
+- **Reader fork.** mPDF builds `hayro-interpret`, `hayro-syntax` and `craft-image-codecs` from
+  `outragedevs/craft-libs` (branch `mpdf/render-fixes`), which carries three rendering fixes and
+  a TIFF page opener on top of the revision upstream pins (`vendor/README.md`,
+  `why/renderer-fork.md`). When the upstream pin moves, the fixes are rebased onto it first.
 - **Scripts a document runs on its own are off.** What a document's JavaScript does without
   being asked (on opening, around saving and printing, page open and close actions, timers, a
   field's Mouse Enter and Mouse Exit actions as the pointer passes over it) runs only with

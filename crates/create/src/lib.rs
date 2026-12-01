@@ -597,31 +597,46 @@ fn tiff_document_pages(info: &craft_image_codecs::TiffInfo) -> impl Iterator<Ite
 
 #[cfg(test)]
 thread_local! {
-    /// How many pages [`tiff_page_as_stored`] read on this thread: each read lists the file's
-    /// directories once.
-    static TIFF_PAGE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many TIFF directories this thread read: every directory of a file each time the
+    /// file's directories are listed ([`tiff_directories`]), and one for each page read from
+    /// that list ([`tiff_page_as_stored`]). The codec reads them, where nothing here can count,
+    /// so this counts by what was asked of it: the two functions are the only ones in the crate
+    /// that ask.
+    static TIFF_DIRECTORY_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Page `page` (an index into [`craft_image_codecs::tiff_info`]'s list) of a TIFF as stored, not
+/// The list of a TIFF's directories ([`craft_image_codecs::tiff_info`]): one walk over all of
+/// them. A conversion makes it once and reads every page from it.
+fn tiff_directories(bytes: &[u8]) -> Result<craft_image_codecs::TiffInfo, craft_image_codecs::CodecError> {
+    let info = craft_image_codecs::tiff_info(bytes)?;
+    #[cfg(test)]
+    TIFF_DIRECTORY_VISITS.with(|c| c.set(c.get().saturating_add(info.pages.len())));
+    Ok(info)
+}
+
+/// Page `page` of `info` (the list [`tiff_directories`] made of these bytes) as stored, not
 /// turned for its Orientation tag: the pixels, layout, resolution and warnings
 /// [`craft_image_codecs::decode_tiff_page`] gives with `keep_orientation`, held to the same
 /// `limits` as a whole image.
 ///
 /// That function finds the page by listing every directory of the file, and lists them all a
 /// second time for an orientation it then does not apply; called once a page, a scan of n pages
-/// costs 2·n² directory visits. The codec offers no decode from a directory already found, so
-/// the list is still read once for each page here ([`craft_image_codecs::TiffBands::open`]), but
-/// not twice. The bands it decodes are put together into the one image the page is embedded
-/// from; the extra samples of a page (spot channels), which nothing here embeds, are not read.
+/// costs 2·n² directory visits, and n² still when each page is opened by its number
+/// ([`craft_image_codecs::TiffBands::open`]). The page is opened from the list instead
+/// (`TiffBands::open_listed`, which mPDF's fork of craft-libs adds: `why/renderer-fork.md`), so
+/// reading it costs its own directory and a whole file one walk and a directory a page. The
+/// bands it decodes are put together into the one image the page is embedded from; the extra
+/// samples of a page (spot channels), which nothing here embeds, are not read.
 fn tiff_page_as_stored(
     bytes: &[u8],
+    info: &craft_image_codecs::TiffInfo,
     page: usize,
     limits: &craft_image_codecs::Limits,
 ) -> Result<craft_image_codecs::Image, craft_image_codecs::CodecError> {
     use craft_image_codecs::CodecError;
     #[cfg(test)]
-    TIFF_PAGE_READS.with(|c| c.set(c.get().saturating_add(1)));
-    let mut bands = craft_image_codecs::TiffBands::open(bytes, Some(page), limits)?;
+    TIFF_DIRECTORY_VISITS.with(|c| c.set(c.get().saturating_add(1)));
+    let mut bands = craft_image_codecs::TiffBands::open_listed(bytes, info, page, limits)?;
     let (w, h) = bands.dimensions();
     let (layout, sample) = (bands.layout(), bands.sample_type());
     // On 64-bit targets the bands are held to `max_alloc` one group at a time; the page is kept
@@ -657,7 +672,7 @@ fn tiff_pages(name: &str, bytes: &[u8], wanted: usize) -> Result<Vec<Embedded>, 
 fn tiff_pages_within(name: &str, bytes: &[u8], wanted: usize, budget: usize) -> Result<Vec<Embedded>, CreateError> {
     use craft_image_codecs::ChannelLayout as L;
     let bad = |m: String| CreateError::Image(name.into(), m);
-    let info = craft_image_codecs::tiff_info(bytes).map_err(|e| bad(e.to_string()))?;
+    let info = tiff_directories(bytes).map_err(|e| bad(e.to_string()))?;
     let opts = craft_image_codecs::DecodeOptions {
         keep_orientation: true,
         limits: craft_image_codecs::Limits { max_alloc: MAX_DECODED_BYTES as u64, ..Default::default() },
@@ -678,7 +693,7 @@ fn tiff_pages_within(name: &str, bytes: &[u8], wanted: usize, budget: usize) -> 
         if out.len() >= wanted {
             break;
         }
-        let img = tiff_page_as_stored(bytes, idx, &opts.limits).map_err(|e| bad(e.to_string()))?;
+        let img = tiff_page_as_stored(bytes, &info, idx, &opts.limits).map_err(|e| bad(e.to_string()))?;
         // Strips or tiles the file does not have decode to an empty part of the page. Embedding
         // that would publish a damaged scan as a whole one: the file is refused, with the page.
         if cut_off(&img) {

@@ -1939,40 +1939,46 @@ fn one_pixel_pages_tiff(pages: usize) -> Vec<u8> {
     craft_tiff::TiffWriter::new(craft_tiff::ByteOrder::Little, false).write(&ifds).unwrap()
 }
 
-/// Reading a page costs one pass over the file's list of directories, where the codec's
-/// `decode_tiff_page` makes two (the second for an orientation that is not applied here), which
-/// on a scan of n pages is n² directory visits saved. The list is read inside the codec, where
-/// nothing here can count, so the single pass is pinned by what this crate does: converting n
-/// pages reads n pages through [`tiff_page_as_stored`], that function opens the file's
-/// directories in one place, and nothing in the crate calls the function that lists them twice.
-/// The two give the same image. Should the codec learn to decode from a directory already found,
-/// this goes with [`tiff_page_as_stored`].
+/// Converting a TIFF of n pages reads its directories a number of times that grows with n, not
+/// with n²: the list of them is made once, and each page is opened from it. Each page used to be
+/// opened by its number, for which the codec lists every directory of the file again: 600
+/// pages read 360,600 directories, 4,000 pages 16 million, and a file of a few hundred
+/// kilobytes took seconds. The count is of what this crate asks of the codec
+/// (`TIFF_DIRECTORY_VISITS`), which reads the directories itself; that a page opened from a list
+/// does not list them again is the codec's to pin (`open_listed` in mPDF's fork of craft-libs).
 #[test]
-fn a_tiff_page_is_read_with_one_pass_over_the_directories() {
+fn a_tiff_of_many_pages_is_converted_in_one_pass_over_its_directories() {
+    let visits = |tif: &[u8], wanted: usize, pages: usize| {
+        TIFF_DIRECTORY_VISITS.with(|c| c.set(0));
+        assert_eq!(tiff_pages("many.tif", tif, wanted).unwrap().len(), pages);
+        TIFF_DIRECTORY_VISITS.with(std::cell::Cell::get)
+    };
     let tif = one_pixel_pages_tiff(600);
+    // One walk over the 600, and each page's own directory.
+    assert_eq!(visits(&tif, usize::MAX, 600), 600 + 600);
+    // A page that is not wanted is not read.
+    assert_eq!(visits(&tif, 7, 7), 600 + 7);
+    // Twice the pages, twice the visits.
+    assert_eq!(visits(&one_pixel_pages_tiff(1200), usize::MAX, 1200), 2 * (600 + 600));
+
+    // The page is the one the codec's own page decoder gives.
     let info = craft_image_codecs::tiff_info(&tif).unwrap();
     assert_eq!(info.page_count(), 600);
     let opts = craft_image_codecs::DecodeOptions { keep_orientation: true, ..Default::default() };
     let twice = craft_image_codecs::decode_tiff_page(&tif, 599, &opts).unwrap();
-    let once = tiff_page_as_stored(&tif, 599, &opts.limits).unwrap();
+    let once = tiff_page_as_stored(&tif, &info, 599, &opts.limits).unwrap();
     assert_eq!((once.dimensions(), once.layout(), once.data()), (twice.dimensions(), twice.layout(), twice.data()));
-    // One read for each page converted, and none for a page that is not wanted.
-    let reads = |wanted: usize| {
-        TIFF_PAGE_READS.with(|c| c.set(0));
-        assert_eq!(tiff_pages("many.tif", &tif, wanted).unwrap().len(), wanted.min(600));
-        TIFF_PAGE_READS.with(std::cell::Cell::get)
-    };
-    assert_eq!((reads(usize::MAX), reads(7)), (600, 7));
-    // Each read opens the directory list once: the page reader has the crate's only way to a
-    // page's pixels, and the codec's own page decoder, with its two passes, is not called.
+
+    // Nothing in the crate reaches a page's pixels by a way that lists the directories again:
+    // the list is made in one place, and a page is opened from it in one place.
     // (Assembled here so that this test's own text is not what it finds.)
     let code: String = [include_str!("lib.rs"), include_str!("upright_image.rs"), include_str!("extract.rs")].concat();
     let calls = |function: &str| code.matches(&format!("{function}(")).count();
-    assert_eq!(calls("TiffBands::open"), 1, "a page's directories are opened in `tiff_page_as_stored` alone");
+    assert_eq!(calls("TiffBands::open"), 0, "opening a page by its number lists every directory of the file");
     assert_eq!(calls("decode_tiff_page"), 0, "the codec's page decoder lists the directories twice");
-    let reader = code.split_once("fn tiff_page_as_stored(").and_then(|(_, rest)| rest.split_once("\n}\n")).map(|(body, _)| body).unwrap();
-    assert_eq!(reader.matches("TiffBands::open(").count(), 1);
-    assert_eq!(reader.matches("tiff_info(").count(), 0, "the page reader lists the directories a second time");
+    assert_eq!(calls("TiffBands::open_listed"), 1, "a page is opened in `tiff_page_as_stored` alone");
+    assert_eq!(calls("craft_image_codecs::tiff_info"), 1, "the directories are listed in `tiff_directories` alone");
+    assert_eq!(calls(" tiff_directories"), 2, "which the conversion calls once");
 }
 
 /// A one-pixel GIF on a `w`×`h` logical screen: the decoder paints it on a canvas that size.

@@ -16,24 +16,30 @@ Review upstream changes before replacing the snapshot and run the lifecycle and 
 | [LICENSE-MIT](edit-session/LICENSE-MIT) | `665a942f9317a358930b470ad522a22a58ff6c346db0395463ec84dd3e19d775` |
 | [LICENSE-APACHE](edit-session/LICENSE-APACHE) | `cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30` |
 
-## mPDF's craft-libs fork: three rendering fixes
+## mPDF's craft-libs fork: three rendering fixes and a TIFF page opener
 
-`hayro-interpret` and `hayro-syntax` resolve to outragedevs/craft-libs
-`52d200ab82235610f03f550701faddc5602e52ff` (branch `mpdf/render-fixes`), which is
+`hayro-interpret`, `hayro-syntax` and `craft-image-codecs` resolve to outragedevs/craft-libs
+`a88253914ee87297c0a0608bbe0ab81436b5a04a` (branch `mpdf/render-fixes`), which is
 storytold/craft-libs `9eb02be84f21898e247daeb2af5827c9fe85a3a0`, the revision `craft-pdf` and
-the other Hayro packages stay pinned to, plus three commits. They restore what the reader
-vendored here until 0.21.1 did and the shared one no longer does; the fork's
-`vendor/README.craft-reader.md` records them under "mPDF patches".
+the other Hayro packages stay pinned to, plus four commits. The first three restore what the
+reader vendored here until 0.21.1 did and the shared one no longer does; the fork's
+`vendor/README.craft-reader.md` records them under "mPDF patches". The fourth lets a TIFF page
+be opened from a list of the file's directories made once (`why/renderer-fork.md`).
 
 | Commit | Files | Change |
 |---|---|---|
 | `d1b44f75d` | hayro-interpret `interpret/text.rs` | Type 3 text under `7 Tr` draws nothing and shapes no clip (ISO 32000-2 §9.3.6). Tests: `it::type3_text_clip`, `raster::tests::rendering_modes_but_3_and_7_draw_type3_glyphs_as_filled` |
 | `345a90f87` | hayro-interpret `interpret/text.rs` | Text in rendering modes 2 and 6 knocks its fill out under its stroke (ISO 32000-2 §11.7.4.4). Test: `it::fill_stroke_knockout` |
 | `52d200ab8` | hayro-syntax `page.rs`, hayro-interpret `x_object.rs` | A form without `/Resources` nested in a form reads named `/Properties` from the page (ISO 32000-2 §7.8.3). Tests: `it::named_form_properties` |
+| `a88253914` | craft-image-codecs `codecs/tiff/decode.rs` | `TiffBands::open_listed` opens a page from a `TiffInfo` already made, checked as `TiffBands::open` checks it, without listing the file's directories again. Tests: `it::tiff_bands::a_page_opened_from_a_list_is_the_same_page_without_listing_again`, `it::tiff_bands::a_list_that_does_not_fit_the_bytes_is_refused_or_read_as_the_file_stands` |
 
-No asset and no licence file differs from the storytold revision. `cargo xtask pdf-deps` accepts
-the fork for these two packages only, at this revision. When the storytold pin moves, rebase the
-three commits onto the new revision first and move both pins together.
+No asset and no licence file differs from the storytold revision. `craft-image-codecs` is a git
+dependency, so the crates of the repository it is built with (`craft-dds`, `craft-jpeg`,
+`craft-metadata`, `craft-tiff`) resolve to the fork with it; the fork does not change them, and
+they are the sources of storytold `a7c6c9d61`, where `craft-image-codecs` was pinned before.
+`cargo xtask pdf-deps` accepts the fork for these packages only, at this revision. When the
+storytold pin moves, rebase the four commits onto the new revision first and move the pins
+together.
 
 ## Window-stack provenance after the egui 0.37 migration
 

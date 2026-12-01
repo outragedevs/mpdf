@@ -8,11 +8,16 @@ use serde_json::Value;
 
 const SHARED_REV: &str = "9eb02be84f21898e247daeb2af5827c9fe85a3a0";
 /// mPDF's fork of craft-libs (branch `mpdf/render-fixes`): [`SHARED_REV`] plus three rendering
-/// fixes (vendor/README.md). Only the packages in [`FORK_PACKAGES`] may come from it; a package
-/// that is not named there is still refused from any source but storytold's.
+/// fixes and a TIFF page opener (vendor/README.md). Only the packages in [`FORK_PACKAGES`] may
+/// come from it, with the crates of [`FORK_COMPANIONS`]; a pinned package that is not named
+/// there is still refused from any source but storytold's.
 const FORK_URL: &str = "https://github.com/outragedevs/craft-libs.git";
-const FORK_REV: &str = "52d200ab82235610f03f550701faddc5602e52ff";
-const FORK_PACKAGES: &[&str] = &["hayro-interpret", "hayro-syntax"];
+const FORK_REV: &str = "a88253914ee87297c0a0608bbe0ab81436b5a04a";
+const FORK_PACKAGES: &[&str] = &["hayro-interpret", "hayro-syntax", "craft-image-codecs"];
+/// The craft-libs crates `craft-image-codecs` is built with: a package of a git repository
+/// takes the repository's other crates from the same revision, so they come from the fork with
+/// it. The fork does not change them. Nothing else may resolve to the fork.
+const FORK_COMPANIONS: &[&str] = &["craft-dds", "craft-jpeg", "craft-metadata", "craft-tiff"];
 const PACKAGES: &[(&str, &str)] = &[
     ("craft-pdf", "0.1.0"),
     ("hayro", "0.7.1"),
@@ -20,6 +25,7 @@ const PACKAGES: &[(&str, &str)] = &[
     ("hayro-syntax", "0.7.2"),
     ("hayro-jbig2", "0.3.0"),
     ("hayro-cmap", "0.1.0"),
+    ("craft-image-codecs", "0.1.0"),
 ];
 
 pub fn run(root: &Path) -> Result<(), String> {
@@ -35,7 +41,7 @@ pub fn run(root: &Path) -> Result<(), String> {
     validate(root, &metadata)?;
     println!(
         "PDF reader: craft-pdf and Hayro packages pinned to {SHARED_REV}, {} to the mPDF fork at {FORK_REV}; local lopdf inspector retained",
-        FORK_PACKAGES.join(" and ")
+        FORK_PACKAGES.join(", ")
     );
     Ok(())
 }
@@ -66,6 +72,20 @@ fn validate(root: &Path, metadata: &Value) -> Result<(), String> {
             return Err(format!("{name}: expected {version} from {source}; got {package}"));
         }
     }
+    // Whatever comes from the fork is one of the packages it is there for, at the pinned revision.
+    let fork = format!("git+{FORK_URL}?rev={FORK_REV}#{FORK_REV}");
+    for package in packages {
+        let (name, source) = (package.get("name").and_then(Value::as_str).unwrap_or(""), package.get("source").and_then(Value::as_str).unwrap_or(""));
+        if !source.contains("outragedevs/craft-libs") {
+            continue;
+        }
+        if source != fork || !(FORK_PACKAGES.contains(&name) || FORK_COMPANIONS.contains(&name)) {
+            return Err(format!(
+                "{name}: only {} and the crates built with them may come from the mPDF fork, at {FORK_REV}; got {source}",
+                FORK_PACKAGES.join(", ")
+            ));
+        }
+    }
     let inspector = one_package("lopdf")?;
     let manifest = root.join("vendor/lopdf/Cargo.toml");
     if inspector.get("version").and_then(Value::as_str) != Some("0.45.0")
@@ -94,7 +114,7 @@ mod tests {
     const STORYTOLD: &str =
         "git+https://github.com/storytold/craft-libs?rev=9eb02be84f21898e247daeb2af5827c9fe85a3a0#9eb02be84f21898e247daeb2af5827c9fe85a3a0";
     const FORK: &str =
-        "git+https://github.com/outragedevs/craft-libs.git?rev=52d200ab82235610f03f550701faddc5602e52ff#52d200ab82235610f03f550701faddc5602e52ff";
+        "git+https://github.com/outragedevs/craft-libs.git?rev=a88253914ee87297c0a0608bbe0ab81436b5a04a#a88253914ee87297c0a0608bbe0ab81436b5a04a";
 
     /// The graph the gate accepts, with `sources` overriding a package's source by name.
     fn metadata(root: &Path, sources: &[(&str, &str)]) -> Value {
@@ -113,7 +133,7 @@ mod tests {
     }
 
     #[test]
-    fn the_two_patched_packages_come_from_the_fork_and_the_rest_from_storytold() {
+    fn the_patched_packages_come_from_the_fork_and_the_rest_from_storytold() {
         let root = Path::new("/repo");
         validate(root, &metadata(root, &[])).unwrap();
     }
@@ -139,11 +159,30 @@ mod tests {
     #[test]
     fn another_fork_revision_or_source_is_refused() {
         let root = Path::new("/repo");
-        let moved = FORK.replace("52d200ab", "62d200ab");
+        let moved = FORK.replace("a8825391", "b8825391");
+        assert_ne!(moved, FORK);
         let elsewhere = FORK.replace("outragedevs", "someone");
         for source in [moved.as_str(), elsewhere.as_str()] {
             assert!(validate(root, &metadata(root, &[("hayro-syntax", source)])).is_err(), "{source}");
         }
+    }
+
+    /// The crates `craft-image-codecs` is built with come from the fork with it; any other
+    /// package from there, or one of them at another revision, is refused.
+    #[test]
+    fn nothing_else_comes_from_the_fork() {
+        let root = Path::new("/repo");
+        let with = |name: &str, source: &str| {
+            let mut graph = metadata(root, &[]);
+            graph["packages"].as_array_mut().unwrap().push(json!({ "name": name, "version": "0.1.0", "source": source, "id": name }));
+            validate(root, &graph)
+        };
+        for name in FORK_COMPANIONS {
+            with(name, FORK).unwrap();
+            assert!(with(name, &FORK.replace("a8825391", "b8825391")).is_err(), "{name} at another revision");
+        }
+        let error = with("craft-cms", FORK).unwrap_err();
+        assert!(error.starts_with("craft-cms: only"), "{error}");
     }
 
     #[test]
