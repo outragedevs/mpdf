@@ -1706,6 +1706,37 @@ fn tiff_pages_are_decoded_within_a_total_budget() {
     assert!(image_xobject(&mut doc, "t.tif", &tif).is_ok(), "the unreadable last page is never decoded");
 }
 
+/// A TIFF whose list of directories ends in damage (the last directory's link points past the end
+/// of the file, or back at the first directory) still lists its leading pages. Converting only
+/// those would lose the rest silently: the whole file is refused, with the count that was read.
+/// Placing it as one picture reads only the first page, which is intact.
+#[test]
+fn a_tiff_with_a_damaged_page_list_is_refused_instead_of_cut_short() {
+    let intact = gray_tiff(2, false);
+    let info = craft_image_codecs::tiff_info(&intact).unwrap();
+    assert!(info.complete);
+    let (first, last) = (info.pages[0].ifd_offset, info.pages[1].ifd_offset as usize);
+    let entries = usize::from(u16::from_le_bytes([intact[last], intact[last + 1]]));
+    let link = last + 2 + 12 * entries;
+    assert_eq!(intact[link..link + 4], [0; 4], "the last directory ends the chain");
+    for (target, what) in [(intact.len() as u32 + 4096, "past the end"), (first as u32, "a cycle")] {
+        let mut tif = intact.clone();
+        tif[link..link + 4].copy_from_slice(&target.to_le_bytes());
+        let info = craft_image_codecs::tiff_info(&tif).unwrap();
+        assert!(!info.complete && info.pages.len() == 2, "{what}: two readable pages, then damage");
+        match from_images(&[("cut.tif".into(), tif.clone())]) {
+            Err(CreateError::Image(name, m)) => {
+                assert_eq!(name, "cut.tif");
+                assert!(m.contains("only 2 pages could be read"), "{what}: {m}");
+            }
+            other => panic!("{what}: converted a damaged page list: {:?}", other.map(|d| pages(&reopen(&d)).len())),
+        }
+        let mut doc = Document::new_empty();
+        assert!(image_xobject(&mut doc, "cut.tif", &tif).is_ok(), "{what}: the first page alone is readable");
+    }
+    assert_eq!(pages(&reopen(&from_images(&[("whole.tif".into(), intact)]).unwrap())).len(), 2);
+}
+
 /// A 1-bit TIFF transparency mask directory (NewSubfileType bit 2, PhotometricInterpretation 4),
 /// with bit 0 as well when `reduced`.
 fn tiff_mask_ifd(reduced: bool) -> craft_tiff::IfdBuilder {

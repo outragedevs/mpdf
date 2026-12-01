@@ -574,6 +574,16 @@ fn tiff_pages_within(name: &str, bytes: &[u8], wanted: usize, budget: usize) -> 
         keep_orientation: true,
         limits: craft_image_codecs::Limits { max_alloc: MAX_DECODED_BYTES as u64, ..Default::default() },
     };
+    // A directory list that ends early (an unreadable directory, a cycle, a limit) holds only the
+    // pages before the damage. Converting those as if they were the whole file would drop the rest
+    // without a word, so that is refused unless fewer pages than the readable ones are asked for.
+    let readable = info.pages.iter().filter(|p| p.kind == craft_image_codecs::TiffPageKind::Page).count();
+    if !info.complete && wanted > readable {
+        return Err(bad(format!(
+            "the TIFF's list of pages is damaged: only {readable} page{} could be read, so the file was not converted",
+            if readable == 1 { "" } else { "s" }
+        )));
+    }
     let mut out = Vec::new();
     let mut kept = 0usize;
     for (idx, p) in info.pages.iter().enumerate() {
