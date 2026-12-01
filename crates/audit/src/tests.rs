@@ -752,10 +752,12 @@ fn stroke_width_follows_a_non_uniform_ctm_across_the_segment() {
     assert_eq!(rects(b"q 4 0 0 1 0 0 cm 0 G 5 w 20 690 m 20 720 l S Q\n"), [[70.0, 690.0, 90.0, 720.0]]);
 }
 
-/// A round or projecting square cap (`1 J`, `2 J`, or `/LC` in an ExtGState) paints half the
-/// line width past each end of the stroke, so the text under a cap is hidden too; a butt cap
-/// (the default, and `0 J` again) paints none. Under a CTM the cap is the pen's extent along
-/// the stroke: four times the width under `4 0 0 1 0 0 cm`, `sqrt 2` times it under a shear.
+/// A projecting square cap (`2 J`, or `/LC` in an ExtGState) paints half the line width past
+/// each end of the stroke, so the text under a cap is hidden too; a butt cap (the default, and
+/// `0 J` again) paints none. A round cap (`1 J`) paints a half disc, which is not counted: the
+/// cover is the body of the stroke (see `a_round_cap_does_not_cover_the_corners_of_its_box`).
+/// Under a CTM the cap is the pen's extent along the stroke: four times the width under
+/// `4 0 0 1 0 0 cm`, `sqrt 2` times it under a shear.
 #[test]
 fn stroke_caps_lengthen_the_cover() {
     let text = &b"BT /F1 14 Tf 72 700 Td (IBAN IT60X0542811101000000123456) Tj ET\n"[..];
@@ -763,12 +765,12 @@ fn stroke_caps_lengthen_the_cover() {
         audit_redactions(&open(one_page(&[text, cover].concat(), ""))).expect("audit must run").into_iter().map(|f| f.rect).collect::<Vec<_>>()
     };
     assert_eq!(rects(b"0 G 20 w 80 705 m 400 705 l S\n"), [[80.0, 695.0, 400.0, 715.0]], "butt");
-    assert_eq!(rects(b"0 G 1 J 20 w 80 705 m 400 705 l S\n"), [[70.0, 695.0, 410.0, 715.0]], "round");
+    assert_eq!(rects(b"0 G 1 J 20 w 80 705 m 400 705 l S\n"), [[80.0, 695.0, 400.0, 715.0]], "round: the body alone");
     assert_eq!(rects(b"0 G 2 J 20 w 80 705 m 400 705 l S\n"), [[70.0, 695.0, 410.0, 715.0]], "projecting square");
     assert_eq!(rects(b"0 G 1 J 0 J 20 w 80 705 m 400 705 l S\n"), [[80.0, 695.0, 400.0, 715.0]], "butt again");
-    assert_eq!(rects(b"0 G 1 J 20 w 80 700 m 80 720 l S\n"), [[70.0, 690.0, 90.0, 730.0]], "vertical");
-    assert_eq!(rects(b"q 4 0 0 1 0 0 cm 0 G 1 J 20 w 20 705 m 100 705 l S Q\n"), [[40.0, 695.0, 440.0, 715.0]], "scaled along the stroke");
-    let [sheared] = rects(b"q 1 0 1 1 0 0 cm 0 G 1 J 20 w -625 705 m -305 705 l S Q\n")[..] else { panic!("one cover") };
+    assert_eq!(rects(b"0 G 2 J 20 w 80 700 m 80 720 l S\n"), [[70.0, 690.0, 90.0, 730.0]], "vertical");
+    assert_eq!(rects(b"q 4 0 0 1 0 0 cm 0 G 2 J 20 w 20 705 m 100 705 l S Q\n"), [[40.0, 695.0, 440.0, 715.0]], "scaled along the stroke");
+    let [sheared] = rects(b"q 1 0 1 1 0 0 cm 0 G 2 J 20 w -625 705 m -305 705 l S Q\n")[..] else { panic!("one cover") };
     let want = [80.0 - 10.0 * 2f64.sqrt(), 695.0, 400.0 + 10.0 * 2f64.sqrt(), 715.0];
     assert!(sheared.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-6), "sheared: {sheared:?} vs {want:?}");
     // The cap is state like the width: `/LC` sets it, a `gs` without it leaves it, `Q` restores it.
@@ -779,9 +781,9 @@ fn stroke_caps_lengthen_the_cover() {
             .map(|f| f.rect)
             .collect::<Vec<_>>()
     };
-    assert_eq!(states(b"/GS1 gs /GS2 gs 0 G 80 705 m 400 705 l S\n", ["<< /LC 1 /LW 20 >>", "<< >>"]), [[70.0, 695.0, 410.0, 715.0]]);
-    assert_eq!(rects(b"q 1 J Q 0 G 20 w 80 705 m 400 705 l S\n"), [[80.0, 695.0, 400.0, 715.0]], "restored");
-    // The cap alone can hide a word: with butt caps the stroke stops short of IBAN, the round cap reaches it.
+    assert_eq!(states(b"/GS1 gs /GS2 gs 0 G 80 705 m 400 705 l S\n", ["<< /LC 2 /LW 20 >>", "<< >>"]), [[70.0, 695.0, 410.0, 715.0]]);
+    assert_eq!(rects(b"q 2 J Q 0 G 20 w 80 705 m 400 705 l S\n"), [[80.0, 695.0, 400.0, 715.0]], "restored");
+    // The cap alone can hide a word: with butt caps the stroke stops short of IBAN, the square cap reaches it.
     let hidden = |cover: &[u8]| {
         audit_redactions(&open(one_page(&[text, cover].concat(), "")))
             .expect("audit must run")
@@ -790,7 +792,7 @@ fn stroke_caps_lengthen_the_cover() {
             .collect::<Vec<_>>()
     };
     assert!(hidden(b"0 G 30 w 20 705 m 84 705 l S\n").is_empty(), "butt: under a third of IBAN");
-    assert_eq!(hidden(b"0 G 1 J 30 w 20 705 m 84 705 l S\n"), ["IBAN IT60X0542811101000000123456"], "the cap reaches over most of IBAN");
+    assert_eq!(hidden(b"0 G 2 J 30 w 20 705 m 84 705 l S\n"), ["IBAN IT60X0542811101000000123456"], "the cap reaches over most of IBAN");
 }
 
 /// A white cover is `hidden-under-white` whatever the text's color: white text on a dark page,
@@ -1359,4 +1361,21 @@ fn a_blend_mode_array_applies_its_first_standard_name() {
             assert!(covers_found(&format!("/GS1 gs {cover}"), [&format!("<< /BM {blended} >>"), "/Screen"]).is_empty(), "{blended}");
         }
     }
+}
+
+/// A round cap paints a half disc past the end of the stroke, which leaves the corners of its
+/// box bare: a word there is read in full. The cap used to count by its box, and the word was
+/// reported as hidden. Only the body of a round-capped stroke is a cover now; a projecting
+/// square cap, which does paint its box, still counts whole.
+#[test]
+fn a_round_cap_does_not_cover_the_corners_of_its_box() {
+    // The word sits at (171..175, 729..733); the cap's disc is centred on (200, 705), radius 30.
+    let text = &b"BT /F1 4 Tf 171 729.5 Td (ab) Tj ET\n"[..];
+    let rects = |cover: &[u8]| {
+        audit_redactions(&open(one_page(&[text, cover].concat(), ""))).expect("audit must run").into_iter().map(|f| f.rect).collect::<Vec<_>>()
+    };
+    assert!(rects(b"0 G 1 J 60 w 200 705 m 400 705 l S\n").is_empty(), "the corner of a round cap's box is not painted");
+    assert_eq!(rects(b"0 G 2 J 60 w 200 705 m 400 705 l S\n"), [[170.0, 675.0, 430.0, 735.0]], "a square cap paints it");
+    // Under the body of the round-capped stroke the word is hidden as before.
+    assert_eq!(rects(b"0 G 1 J 60 w 100 705 m 400 705 l S\n"), [[100.0, 675.0, 400.0, 735.0]]);
 }

@@ -129,7 +129,7 @@ impl Path {
 
     /// The rectangle a stroke of this path paints, if the path is one segment along an axis: the
     /// segment widened by half the line width each side, and lengthened by as much at each end
-    /// under a round or projecting square cap (a round cap is counted by its box). Both are
+    /// under a projecting square cap (a round cap is not counted, see below). Both are
     /// measured after the CTM: the pen is a disc of the line width in the space the path is
     /// drawn in, and its extent along a page direction is that direction's length under the
     /// transposed matrix, so a non-uniform scale widens only the strokes it stretches across.
@@ -144,7 +144,10 @@ impl Path {
         if half.is_nan() || half <= EPS {
             return None;
         }
-        let cap = if gs.cap == 0 { 0.0 } else { gs.width * (m0 * dx + m1 * dy).hypot(m2 * dx + m3 * dy) / len / 2.0 };
+        // Only a projecting square cap paints a rectangle past the end. A round cap paints a
+        // half disc there and leaves the corners of its box bare, so it is not counted: the
+        // cover is the body of the stroke, as under a butt cap.
+        let cap = if gs.cap == 2 { gs.width * (m0 * dx + m1 * dy).hypot(m2 * dx + m3 * dy) / len / 2.0 } else { 0.0 };
         if cap.is_nan() {
             return None;
         }
