@@ -1469,24 +1469,37 @@ fn lossless_decode_falls_back_to_the_default_mapping_when_malformed() {
 /// An 8×8 baseline JPEG of one flat colour with four components, stored as `samples`, and an
 /// Adobe APP14 segment with `transform` (0: CMYK, 2: YCCK).
 fn flat_four_component_jpeg(samples: [u8; 4], transform: u8) -> Vec<u8> {
+    flat_jpeg(&samples, Some(transform))
+}
+
+/// An 8×8 baseline JPEG of one flat colour, stored as `samples` (one for each component, which
+/// are numbered from 1), with an Adobe APP14 segment with the transform `adobe` if any.
+fn flat_jpeg(samples: &[u8], adobe: Option<u8>) -> Vec<u8> {
     fn put(bits: &mut Vec<bool>, value: u32, n: u32) {
         bits.extend((0..n).rev().map(|i| value >> i & 1 == 1));
     }
+    let n = samples.len() as u8;
     let mut v = vec![0xFF, 0xD8];
-    v.extend_from_slice(&[0xFF, 0xEE, 0, 14, b'A', b'd', b'o', b'b', b'e', 0, 100, 0, 0, 0, 0, transform]);
+    if let Some(transform) = adobe {
+        v.extend_from_slice(&[0xFF, 0xEE, 0, 14, b'A', b'd', b'o', b'b', b'e', 0, 100, 0, 0, 0, 0, transform]);
+    }
     v.extend_from_slice(&[0xFF, 0xDB, 0, 67, 0]);
     v.extend_from_slice(&[1; 64]);
-    v.extend_from_slice(&[0xFF, 0xC0, 0, 20, 8, 0, 8, 0, 8, 4]);
-    for id in 1..=4 {
+    v.extend_from_slice(&[0xFF, 0xC0, 0, 8 + 3 * n, 8, 0, 8, 0, 8, n]);
+    for id in 1..=n {
         v.extend_from_slice(&[id, 0x11, 0]);
     }
     // DC table: categories 0 to 11 with four-bit codes equal to the category. AC table: EOB, "0".
     v.extend_from_slice(&[0xFF, 0xC4, 0, 31, 0x00, 0, 0, 0, 12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
     v.extend(0..12u8);
     v.extend_from_slice(&[0xFF, 0xC4, 0, 20, 0x10, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
-    v.extend_from_slice(&[0xFF, 0xDA, 0, 14, 4, 1, 0, 2, 0, 3, 0, 4, 0, 0, 63, 0]);
+    v.extend_from_slice(&[0xFF, 0xDA, 0, 6 + 2 * n, n]);
+    for id in 1..=n {
+        v.extend_from_slice(&[id, 0]);
+    }
+    v.extend_from_slice(&[0, 63, 0]);
     let mut bits = Vec::new();
-    for s in samples {
+    for &s in samples {
         // With every quantiser 1, a flat block's DC coefficient is 8 × (sample − 128).
         let dc = (i32::from(s) - 128) * 8;
         let category = 32 - dc.unsigned_abs().leading_zeros();
@@ -3912,4 +3925,78 @@ fn a_cmyk_jpeg_larger_than_its_dictionary_says_isnt_decoded() {
     let photo = phone_jpeg(1, 72);
     assert!(craft_jpeg::decode(&photo, &crate::extract::jpeg_limits(60, 20, 3), None).is_ok());
     assert!(craft_jpeg::decode(&photo, &crate::extract::jpeg_limits(20, 20, 3), None).is_err());
+}
+
+/// A three-component JPEG that has to be decoded (here for its soft mask) was decoded without
+/// its Adobe segment being read, so samples stored as RGB (transform 0) came out converted from
+/// YCbCr, in other colours than the page shows. The segment decides, then the filter's
+/// `/ColorTransform`, then the default (ISO 32000-2 Table 13).
+#[test]
+fn a_decoded_jpeg_is_read_in_the_colours_its_transform_says() {
+    // Stored as they are these samples are a red; read as YCbCr they are a green.
+    let stored = [200, 50, 50];
+    let as_stored = |p: &[u8]| p[0].abs_diff(200) <= 2 && p[1].abs_diff(50) <= 2 && p[2].abs_diff(50) <= 2;
+    let converted = |p: &[u8]| p[0].abs_diff(91) <= 3 && p[1] >= 250 && p[2].abs_diff(62) <= 3;
+    let parms = |transform: i64| Object::Dict([(b"ColorTransform".to_vec(), Object::Int(transform))].into_iter().collect());
+    #[derive(Clone, Copy, Debug)]
+    enum Given {
+        Direct,
+        ByReference,
+        /// Behind a Flate filter, in the array of both filters' parameters.
+        InAChain,
+    }
+    for (what, adobe, entry, given, shown) in [
+        ("an Adobe segment saying none", Some(0), None, Given::Direct, true),
+        ("an Adobe segment saying YCbCr", Some(1), None, Given::Direct, false),
+        ("nothing: the default", None, None, Given::Direct, false),
+        ("/ColorTransform 0", None, Some(0), Given::Direct, true),
+        ("/ColorTransform 0 by reference", None, Some(0), Given::ByReference, true),
+        ("/ColorTransform 0 behind another filter", None, Some(0), Given::InAChain, true),
+        ("/ColorTransform 1", None, Some(1), Given::Direct, false),
+        ("nothing, behind another filter", None, None, Given::InAChain, false),
+        // The segment is what counts where both are given.
+        ("an Adobe segment saying none and /ColorTransform 1", Some(0), Some(1), Given::Direct, true),
+        ("an Adobe segment saying YCbCr and /ColorTransform 0", Some(1), Some(0), Given::Direct, false),
+    ] {
+        let jpeg = flat_jpeg(&stored, adobe);
+        let mut doc = from_images(&[("flat.png".into(), png_bytes(false))]).unwrap();
+        with_image(&mut doc, |doc| {
+            let mut d = image_dict(8, 8, "DeviceRGB", 8);
+            let m = doc.add(Object::Stream(Stream::from_raw(image_dict(8, 8, "DeviceGray", 8), vec![255; 64])));
+            d.set(b"SMask".to_vec(), Object::Ref(m));
+            let entry = entry.map(parms);
+            match given {
+                Given::Direct | Given::ByReference => {
+                    d.set(b"Filter".to_vec(), Object::name("DCTDecode"));
+                    if let Some(entry) = entry {
+                        let entry = if matches!(given, Given::ByReference) { Object::Ref(doc.add(entry)) } else { entry };
+                        d.set(b"DecodeParms".to_vec(), entry);
+                    }
+                    Stream::from_raw(d, jpeg.clone())
+                }
+                Given::InAChain => {
+                    d.set(b"Filter".to_vec(), Object::Array(vec![Object::name("FlateDecode"), Object::name("DCTDecode")]));
+                    if let Some(entry) = entry {
+                        d.set(b"DecodeParms".to_vec(), Object::Array(vec![Object::Null, entry]));
+                    }
+                    Stream::from_raw(d, pdfcraft_filters::encode_flate(&jpeg))
+                }
+            }
+        });
+        let (ext, rgba) = exported_rgba(&doc);
+        assert_eq!(ext, "png", "{what}");
+        let right = |p: &[u8; 4]| if shown { as_stored(p) } else { converted(p) };
+        assert!(rgba.as_chunks::<4>().0.iter().all(right), "{what}: {:?}", &rgba[..4]);
+    }
+    // Four components without an Adobe segment: `/ColorTransform 1` says YCCK (cyan ink here).
+    let jpeg = flat_jpeg(&[179, 171, 1, 0], None);
+    let mut doc = from_images(&[("flat.png".into(), png_bytes(false))]).unwrap();
+    with_image(&mut doc, |_| {
+        let mut d = image_dict(8, 8, "DeviceCMYK", 8);
+        d.set(b"Filter".to_vec(), Object::name("DCTDecode"));
+        d.set(b"DecodeParms".to_vec(), parms(1));
+        Stream::from_raw(d, jpeg.clone())
+    });
+    let (_, rgba) = exported_rgba(&doc);
+    assert!(rgba.as_chunks::<4>().0.iter().all(|p| p[0] <= 6 && p[1] >= 249 && p[2] >= 249), "YCCK by /ColorTransform: {:?}", &rgba[..4]);
 }

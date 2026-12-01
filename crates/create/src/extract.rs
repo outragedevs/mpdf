@@ -210,7 +210,7 @@ fn image(doc: &Document, s: &Stream, budget: &mut ImageBudget) -> Result<(&'stat
         }
         // Grey, RGB or CMYK samples (YCCK is converted); a JPEG that doesn't decode, or an
         // indexed one (not valid), is written as is, without its transparency.
-        let Some((samples, decoded)) = jpeg_samples(&jpeg_data, &space, w, h) else { return as_is() };
+        let Some((samples, decoded)) = jpeg_samples(&jpeg_data, &space, w, h, colour_transform(doc, s)) else { return as_is() };
         space = decoded;
         (samples, 8)
     } else {
@@ -343,12 +343,44 @@ pub(crate) fn jpeg_limits(w: usize, h: usize, n: u8) -> craft_jpeg::Limits {
     limits
 }
 
+/// The transform a JPEG decoder is to undo (the value of an Adobe APP14 segment: 0 none,
+/// 1 YCbCr, 2 YCCK; `None`: the decoder's default, YCbCr for three components and none
+/// otherwise), by ISO 32000-2 Table 13: the JPEG's own Adobe segment decides (`marker`); without
+/// one the filter's `/ColorTransform` does (`entry`), where 1 is YCbCr for three components and
+/// YCCK for four; without either, the default.
+///
+/// The page viewer agrees except where both are given and differ: it leaves the samples of a
+/// JPEG marked as YCbCr untransformed under `/ColorTransform 0`, and reads `/ColorTransform`
+/// for three components only.
+fn jpeg_transform(marker: Option<u8>, entry: Option<i64>, components: u8) -> Option<u8> {
+    match (marker, entry, components) {
+        (Some(marker), ..) => Some(marker),
+        (None, Some(0), _) => Some(0),
+        (None, Some(1), 3) => Some(1),
+        (None, Some(1), 4) => Some(2),
+        _ => None,
+    }
+}
+
+/// The `/ColorTransform` of the DCT filter's parameters (ISO 32000-2 Table 13), the last filter
+/// of image `s`, given directly or by reference.
+fn colour_transform(doc: &Document, s: &Stream) -> Option<i64> {
+    let direct = doc.with_direct_parms(s);
+    let last = filters(s).len().checked_sub(1)?;
+    match direct.dict.get(b"DecodeParms")? {
+        // A dictionary by itself is the first filter's.
+        Object::Dict(parms) if last == 0 => parms.int(b"ColorTransform"),
+        Object::Array(parms) => parms.get(last)?.as_dict()?.int(b"ColorTransform"),
+        _ => None,
+    }
+}
+
 /// JPEG `data`, decoded, if its header says it is `w` × `h`: checked before the decoder makes
 /// room for the frame, and the decoder is held to that size ([`jpeg_limits`]). `None` as well,
 /// as for a JPEG that can't be read, when its metadata would take the decoder quadratic time
-/// ([`decodable_metadata`](crate::upright_image::decodable_metadata)). `transform` is the
-/// transform flag of its Adobe segment, for the decoder.
-fn jpeg_of_size(data: &[u8], w: usize, h: usize, transform: Option<u8>) -> Option<craft_jpeg::Decoded> {
+/// ([`decodable_metadata`](crate::upright_image::decodable_metadata)). `entry` is the filter's
+/// `/ColorTransform` ([`jpeg_transform`]).
+fn jpeg_of_size(data: &[u8], w: usize, h: usize, entry: Option<i64>) -> Option<craft_jpeg::Decoded> {
     if !crate::upright_image::decodable_metadata(data) {
         return None;
     }
@@ -358,15 +390,15 @@ fn jpeg_of_size(data: &[u8], w: usize, h: usize, transform: Option<u8>) -> Optio
     }
     #[cfg(test)]
     JPEGS_DECODED.with(|n| n.set(n.get() + 1));
-    craft_jpeg::decode(data, &jpeg_limits(w, h, n), transform).ok()
+    craft_jpeg::decode(data, &jpeg_limits(w, h, n), jpeg_transform(adobe_transform(data), entry, n)).ok()
 }
 
 /// A JPEG's samples (8 bits): grey for a grey image, CMYK as stored for a CMYK one, else RGB,
 /// with the space they are in.
-fn jpeg_samples(data: &[u8], space: &Space, w: usize, h: usize) -> Option<(Vec<u8>, Space)> {
+fn jpeg_samples(data: &[u8], space: &Space, w: usize, h: usize, entry: Option<i64>) -> Option<(Vec<u8>, Space)> {
     match space {
         Space::Indexed(..) => return None,
-        Space::Cmyk => return cmyk_jpeg_samples(data, w, h).map(|px| (px, Space::Cmyk)),
+        Space::Cmyk => return cmyk_jpeg_samples(data, w, h, entry).map(|px| (px, Space::Cmyk)),
         _ => {}
     }
     // Past the decoder's metadata bound, drop the Extended XMP chunks rather than the mask:
@@ -378,7 +410,7 @@ fn jpeg_samples(data: &[u8], space: &Space, w: usize, h: usize) -> Option<(Vec<u
         stripped = crate::upright_image::without_extended_xmp(data);
         &stripped[..]
     };
-    let dec = jpeg_of_size(data, w, h, None)?;
+    let dec = jpeg_of_size(data, w, h, entry)?;
     let craft_jpeg::Samples::U8(px) = dec.samples else {
         return None;
     };
@@ -439,7 +471,7 @@ fn adobe_transform(data: &[u8]) -> Option<u8> {
 
 /// A four-component JPEG's CMYK samples as the page reads them: as stored, not inverted the way
 /// a decoder converting to RGB inverts them, with YCCK converted to CMYK.
-fn cmyk_jpeg_samples(data: &[u8], w: usize, h: usize) -> Option<Vec<u8>> {
+fn cmyk_jpeg_samples(data: &[u8], w: usize, h: usize, entry: Option<i64>) -> Option<Vec<u8>> {
     // Past the decoder's metadata bound, decode the image without its Extended XMP chunks
     // rather than not at all: written out as stored, a CMYK JPEG shows inverted colours.
     let stripped;
@@ -453,7 +485,7 @@ fn cmyk_jpeg_samples(data: &[u8], w: usize, h: usize) -> Option<Vec<u8>> {
     if !matches!(jpeg_frame(data), Some((_, _, 4))) {
         return None;
     }
-    let decoded = jpeg_of_size(data, w, h, adobe_transform(data))?;
+    let decoded = jpeg_of_size(data, w, h, entry)?;
     if decoded.width as usize != w || decoded.height as usize != h || decoded.components != 4 {
         return None;
     }
@@ -670,7 +702,7 @@ fn gray_plane(doc: &Document, m: &Stream, w: usize, h: usize, budget: &mut Image
             if !budget.pay_jpeg((mw as u64).saturating_mul(mh as u64), &m.raw) {
                 return None;
             }
-            let dec = jpeg_of_size(&m.raw, mw, mh, None)?;
+            let dec = jpeg_of_size(&m.raw, mw, mh, colour_transform(doc, m))?;
             let craft_jpeg::Samples::U8(px) = dec.samples else {
                 return None;
             };
