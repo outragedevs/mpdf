@@ -742,6 +742,36 @@ fn a_frame_runs_a_share_of_the_page_actions_and_the_rest_wait_in_order() {
     assert_eq!(s.show_page_frame(id, 1, 10.0).actions, 0, "nothing runs twice");
 }
 
+/// The two bounds of a frame's share, each without the wall clock: with no time bound a frame
+/// runs exactly [`super::MAX_PAGE_ACTION_RUNS`] actions, and with no time at all exactly one
+/// (the first always runs). Either way each action runs once, in the page's order.
+#[test]
+fn a_frames_share_ends_at_its_count_or_at_its_time() {
+    let bytes = many_actions_pdf(40, "var order = [];", |i| format!("order.push({i});"));
+    for (time, each) in [(None, super::MAX_PAGE_ACTION_RUNS), (Some(std::time::Duration::ZERO), 1)] {
+        let mut s = Session::new().with_automatic_scripts(true);
+        let id = s.open("many.pdf", None, Arc::new(bytes.clone()), None).unwrap();
+        let mut left = 41;
+        while left > 0 {
+            let mut share = super::PageShare::lasting(time);
+            let mut ran = 0;
+            while share.left() {
+                let run = s.show_page_step(id, 0, 0.0, &mut share);
+                assert!(run.actions <= 1 && run.output.errors.is_empty(), "{run:?}");
+                ran += run.actions;
+                if run.actions == 0 {
+                    break;
+                }
+            }
+            assert_eq!(ran, each.min(left), "{time:?}: with {left} left");
+            left -= ran;
+            assert_eq!(s.page_actions_waiting(id), left, "{time:?}");
+        }
+        let order = s.run_javascript(id, "order.join(' ')", None).unwrap().result.unwrap_or_default();
+        assert_eq!(order, (0..40).map(|i| i.to_string()).collect::<Vec<_>>().join(" "), "{time:?}");
+    }
+}
+
 /// A viewer runs a page's actions one at a time and tells the pane's page before each. When the
 /// first goes to another page, the ones still waiting read that page as `this.pageNum`, not the
 /// page whose opening queued them. A caller that tells no view (a tool) reads the page it asked

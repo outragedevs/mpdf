@@ -25,28 +25,42 @@ pub const MAX_PAGE_ACTION_RUNS: usize = 16;
 #[cfg(not(target_arch = "wasm32"))]
 const PAGE_ACTION_TIME: std::time::Duration = std::time::Duration::from_millis(30);
 
-/// When a share of page actions was started, to stop starting more once it has taken
-/// [`PAGE_ACTION_TIME`]. The browser has no such clock here: there the count alone bounds it.
+/// When a share of page actions was started, to stop starting more once it has taken its
+/// time ([`PAGE_ACTION_TIME`] for a viewer's frame). The browser has no such clock here: there
+/// the count alone bounds it.
 struct Share {
     #[cfg(not(target_arch = "wasm32"))]
     started: std::time::Instant,
-    timed: bool,
+    /// How long the share goes on starting actions; `None`: the count alone bounds it.
+    time: Option<std::time::Duration>,
 }
 
 impl Share {
     fn new(timed: bool) -> Self {
+        #[cfg(not(target_arch = "wasm32"))]
+        let time = timed.then_some(PAGE_ACTION_TIME);
+        // No clock in the browser: the count alone.
+        #[cfg(target_arch = "wasm32")]
+        let time = {
+            let _ = timed;
+            None
+        };
+        Self::lasting(time)
+    }
+
+    fn lasting(time: Option<std::time::Duration>) -> Self {
         Self {
             #[cfg(not(target_arch = "wasm32"))]
             started: std::time::Instant::now(),
-            timed,
+            time,
         }
     }
 
     fn spent(&self) -> bool {
         #[cfg(not(target_arch = "wasm32"))]
-        return self.timed && self.started.elapsed() >= PAGE_ACTION_TIME;
+        return self.time.is_some_and(|time| self.started.elapsed() >= time);
         #[cfg(target_arch = "wasm32")]
-        return false;
+        return self.time.is_some_and(|time| time.is_zero());
     }
 }
 
@@ -66,6 +80,14 @@ impl Default for PageShare {
 }
 
 impl PageShare {
+    /// A share that goes on starting actions for `time` and not the viewer's two frames;
+    /// `None` for no time bound, the count alone. For a caller whose frames are not on the
+    /// wall clock: a test, which then knows where a frame's bounds cut a page's actions
+    /// (`None`: after [`MAX_PAGE_ACTION_RUNS`]; no time at all: after each one).
+    pub fn lasting(time: Option<std::time::Duration>) -> Self {
+        Self { share: Share::lasting(time), runs: 0 }
+    }
+
     /// Whether another action may be started in this share. The first always may.
     pub fn left(&self) -> bool {
         self.runs < MAX_PAGE_ACTION_RUNS && !(self.runs > 0 && self.share.spent())

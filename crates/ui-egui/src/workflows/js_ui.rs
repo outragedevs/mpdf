@@ -343,7 +343,7 @@ impl PdfCraftApp {
             // starts, so every script reads the viewer as the one before it left it. Run as
             // one batch they all read the pane as it was before the first, and what a page's
             // actions did depended on where the frame's bounds cut them.
-            let mut share = pdfcraft_engine::PageShare::default();
+            let mut share = page_share();
             let mut timers_run = 0usize;
             while !timers || timers_run < pdfcraft_engine::MAX_TIMER_RUNS {
                 self.script_view(id, pane);
@@ -669,6 +669,24 @@ pub(crate) use crate::dialogs::preferences::{
 };
 
 #[cfg(test)]
+thread_local! {
+    /// The time a frame's share of page actions lasts in a test on this thread, when the test
+    /// sets one ([`pdfcraft_engine::PageShare::lasting`]); the viewer's own otherwise.
+    static FRAME_TIME: std::cell::Cell<Option<Option<std::time::Duration>>> = const { std::cell::Cell::new(None) };
+}
+
+/// A frame's share of page actions: at most sixteen, and none started after about two frames'
+/// time. A test sets the time (`FRAME_TIME`), so that where a frame ends does not depend on
+/// how fast the machine is.
+fn page_share() -> pdfcraft_engine::PageShare {
+    #[cfg(test)]
+    if let Some(time) = FRAME_TIME.with(std::cell::Cell::get) {
+        return pdfcraft_engine::PageShare::lasting(time);
+    }
+    pdfcraft_engine::PageShare::default()
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -882,15 +900,25 @@ mod tests {
         pdf
     }
 
-    /// A page action reads the viewer as the action before it left it, whether the two run in
-    /// one frame or the frame's bounds put them in two. With nothing before them the action
-    /// that zooms and the one that reads the zoom share a frame; with fifteen before them the
-    /// first is the last of its frame's sixteen and the second waits for the next. Both read
-    /// 250%. Run as one batch, the second read the zoom from before the first whenever they
-    /// shared a frame, so the same page gave two results.
+    /// A page action reads the viewer as the action before it left it, wherever the frame's
+    /// bounds put the two. With nothing before them and no time bound, the action that zooms
+    /// and the one that reads the zoom share a frame; with fifteen before them the first is
+    /// the last of its frame's sixteen and the second waits for the next; with a frame that
+    /// has no time at all each action is a frame of its own. All read 250%. Run as one batch,
+    /// the second read the zoom from before the first whenever they shared a frame, so the
+    /// same page gave two results.
+    ///
+    /// The frame's time is set here ([`FRAME_TIME`]) and not left to the clock: on a slow
+    /// machine the viewer's 30 ms can end before sixteen actions have run, and the frames
+    /// would then be cut somewhere else than this test says.
     #[test]
     fn a_page_action_reads_what_the_one_before_it_asked_for_in_any_frame() {
-        for fill in [0, pdfcraft_engine::MAX_PAGE_ACTION_RUNS - 1] {
+        let whole = pdfcraft_engine::MAX_PAGE_ACTION_RUNS;
+        // (actions before the two, the frame's time, actions the first frame runs)
+        for (fill, time, first) in
+            [(0, None, 2), (whole - 1, None, whole), (0, Some(std::time::Duration::ZERO), 1), (3, Some(std::time::Duration::ZERO), 1)]
+        {
+            FRAME_TIME.with(|t| t.set(Some(time)));
             let mut app = PdfCraftApp::new();
             app.session.set_automatic_scripts(true);
             app.open_bytes("zoom-then-read.pdf", None, zoom_then_read(fill)).unwrap();
@@ -899,23 +927,22 @@ mod tests {
             let log = |app: &PdfCraftApp| app.session.get(id).unwrap().form.iter().find(|f| f.name == "log").unwrap().value.join("");
             let ctx = egui::Context::default();
             app.script_tick(&ctx);
-            let waiting = app.session.page_actions_waiting(id);
-            if fill == 0 {
-                // One frame, unless the machine is so slow that the frame's time ran out after
-                // the first action: then the second waits, and is looked at below.
-                assert!(waiting > 0 || log(&app) == "250", "in one frame the second action read {:?}", log(&app));
-            } else {
-                assert_eq!(app.views[0].zoom, 2.5, "the sixteenth action zoomed");
-                assert!(waiting > 0, "and the one after it waits for the next frame");
-            }
-            let mut frames = 0;
+            let what = format!("{fill} actions before them, a frame of {time:?}");
+            assert_eq!(app.session.page_actions_waiting(id), fill + 2 - first, "the first frame runs {first}: {what}");
+            // Whether the first frame got as far as the zoom, and as far as the read.
+            let (zoomed, read) = (first > fill, first > fill + 1);
+            assert_eq!(app.views[0].zoom == 2.5, zoomed, "{what}");
+            assert_eq!(log(&app), if read { "250" } else { "" }, "{what}");
+            let mut frames = 1;
             while app.session.page_actions_waiting(id) > 0 {
                 app.script_tick(&ctx);
                 frames += 1;
                 assert!(frames < 100);
             }
-            assert_eq!(log(&app), "250", "with {fill} actions before them");
+            assert_eq!(frames, (fill + 2).div_ceil(first), "{what}");
+            assert_eq!((app.views[0].zoom, log(&app).as_str()), (2.5, "250"), "{what}");
         }
+        FRAME_TIME.with(|t| t.set(None));
     }
 
     #[test]

@@ -240,22 +240,30 @@ fn a_field_a_script_hides_is_drawn_again_in_both_panes() {
     let generation = h.state().session.get(id).unwrap().edit_generation();
     // The pane in front goes to the second page, whose open action hides the field on the
     // first; the other pane stays at the first page, with the field in its picture.
+    //
+    // Finished renders are held back meanwhile (`hold_rasters`; one pane holding them holds
+    // them for both). A frame queues its renders and then takes what is finished, so a quick
+    // render thread can hand the new picture over in the very frame the script ran, when the
+    // thread drawing the frame is kept waiting in between; this test then found the pane
+    // already drawn again and took it for never redrawn.
+    h.state_mut().views[other].hold_rasters = true;
     h.state_mut().views[front].go_to_page(1);
-    let mut redrawn = false;
     for _ in 0..600 {
         h.run_steps(1);
         if hidden(h.state()) {
-            // At the frame the script ran: the other pane's picture of the page is out of date.
-            redrawn = !drawn(h.state(), other);
             break;
         }
         assert!(drawn(h.state(), other), "nothing else redraws the other pane meanwhile");
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
     assert!(hidden(h.state()), "the page's open action ran");
+    // At the frame the script ran: the other pane's picture of the page is out of date.
+    assert!(!drawn(h.state(), other), "the other pane still shows the field the script hid");
     assert_eq!(h.state().views[other].current, 0);
     assert_eq!(h.state().session.get(id).unwrap().edit_generation(), generation, "the document is as it was");
-    assert!(redrawn, "the other pane still shows the field the script hid");
+    h.run_steps(5);
+    assert!(!drawn(h.state(), other), "out of date for as long as its new picture takes");
+    h.state_mut().views[other].hold_rasters = false;
     wait(&mut h, "the other pane drawn again", |s| drawn(s, other));
 }
 
