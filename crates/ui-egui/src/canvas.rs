@@ -577,6 +577,10 @@ pub struct DocView {
     cut_pages: std::collections::BTreeSet<usize>,
     /// Cut pages whose notice the reader dismissed: a page cut later shows it again.
     cut_notice_dismissed: std::collections::BTreeSet<usize>,
+    /// What was typed here and could not stay, as the page, field or comment it was for was
+    /// removed through another view of the document ([`Self::follow_document`]). It was not
+    /// applied; the notice bar shows it until it is copied or dismissed.
+    pub(crate) stranded: Vec<crate::page_moves::Stranded>,
     /// When each still-missing page was first shown, to flag unusually slow renders.
     waiting_since: HashMap<usize, f64>,
     thumbs: HashMap<usize, PageTex>,
@@ -1105,6 +1109,7 @@ impl DocView {
             errors: HashMap::new(),
             cut_pages: Default::default(),
             cut_notice_dismissed: Default::default(),
+            stranded: Vec::new(),
             waiting_since: HashMap::new(),
             thumbs: HashMap::new(),
             thumb_demand: HashMap::new(),
@@ -1287,6 +1292,8 @@ impl DocView {
         fresh.highlight_fields = self.highlight_fields;
         fresh.notice_dismissed = self.notice_dismissed;
         fresh.cut_notice_dismissed = std::mem::take(&mut self.cut_notice_dismissed);
+        // Typing set aside earlier is still the person's, whatever the document is now.
+        fresh.stranded = std::mem::take(&mut self.stranded);
         fresh.snapshot = self.snapshot.clone();
         fresh.close_requested = self.close_requested;
         fresh.cover = self.cover;
@@ -1325,7 +1332,15 @@ impl DocView {
     /// it opened on, Fill & Sign's text box while its page exists, and the comment notes and
     /// pop-ups (`CommentView::follow_document`). Selections, drags and everything else that
     /// names a place in the old version still start afresh.
-    pub(crate) fn follow_document(&mut self, doc: &pdfcraft_engine::Document) {
+    ///
+    /// Each of them names its page by index, and the change may have deleted, inserted or
+    /// moved pages: `moves` says where the pages this view knew are now, by their objects, and
+    /// every editor goes with its page. Kept at its old index, a draft was written to whatever
+    /// page had that index by then. One whose page is gone (or whose field, paragraph or
+    /// comment is) has nowhere to go: what was typed in it is not applied anywhere and not
+    /// dropped either, but set aside in `stranded`, which the notice bar shows.
+    pub(crate) fn follow_document(&mut self, doc: &pdfcraft_engine::Document, moves: &crate::page_moves::PageMoves) {
+        use crate::page_moves::strand;
         let info = &doc.info;
         let continuous = self.continuous;
         let forms = std::mem::take(&mut self.forms);
@@ -1340,20 +1355,47 @@ impl DocView {
         let mut comments = std::mem::take(&mut self.comments);
         self.document_replaced(info);
         self.continuous = continuous;
+        let mut stranded = std::mem::take(&mut self.stranded);
         if queued.is_some() {
             self.pending_edit = queued;
             self.forms.committed = forms.committed;
         }
         if let Some(focus) = forms.focus {
-            crate::forms_ui::follow_draft(self, focus, forms.focused, doc);
+            crate::forms_ui::follow_draft(self, focus, forms.focused, doc, &mut stranded);
         }
-        self.line_editor = line_editor.filter(|ed| ed.page < self.page_count && ed.still_on(doc));
-        if let Some(draft) = draft {
-            self.content.follow_draft(draft, self.page_count, doc.added());
+        if let Some(mut ed) = line_editor {
+            let page = moves.of(ed.page).filter(|p| *p < self.page_count);
+            if let Some(page) = page {
+                ed.page = page;
+            }
+            if page.is_some() && ed.still_on(doc) {
+                self.line_editor = Some(ed);
+            } else if let Some(typed) = ed.typed() {
+                strand(&mut stranded, typed);
+            }
         }
-        self.fill_text = fill_text.filter(|t| t.page < self.page_count);
-        comments.follow_document(info);
+        if let Some(mut draft) = draft {
+            match moves.of(draft.page).filter(|p| *p < self.page_count) {
+                Some(page) => {
+                    draft.page = page;
+                    self.content.follow_draft(draft, doc.added());
+                }
+                None if draft.has_unapplied_typing() => strand(&mut stranded, &draft.text),
+                None => {}
+            }
+        }
+        if let Some(mut text) = fill_text {
+            match moves.of(text.page).filter(|p| *p < self.page_count) {
+                Some(page) => {
+                    text.page = page;
+                    self.fill_text = Some(text);
+                }
+                None => strand(&mut stranded, &text.text),
+            }
+        }
+        comments.follow_document(info, moves, &mut stranded);
         self.comments = comments;
+        self.stranded = stranded;
     }
 
     /// A second view of this document (split view), showing what this one shows.

@@ -114,6 +114,43 @@ impl LineEditor {
     pub(crate) fn still_on(&self, doc: &pdfcraft_engine::Document) -> bool {
         self.source.as_ref().is_some_and(|(block, _)| doc.text_blocks(self.page).get(self.block) == Some(block))
     }
+
+    /// An editor as it opens on paragraph `block` of `page`, with `text` typed over it.
+    #[cfg(test)]
+    pub(crate) fn typing_on(doc: &pdfcraft_engine::Document, page: usize, block: usize, text: &str) -> Option<Self> {
+        let source = doc.text_blocks(page).get(block)?.clone();
+        Some(Self {
+            selection: None,
+            font_resource: None,
+            page,
+            block,
+            text: text.into(),
+            original: source.editor_text.clone(),
+            rect: Rect::NOTHING,
+            source_rect: source.rect.map(|v| v as f32),
+            multiline: source.rows.len() > 1,
+            fonts: BTreeMap::new(),
+            overflow: false,
+            max_width: 400.0,
+            size: source.size as f32,
+            focus: false,
+            had_focus: false,
+            look: look_of(&source),
+            look0: look_of(&source),
+            family_chosen: false,
+            size_chosen: false,
+            extras: Extras::default(),
+            extras0: Extras::default(),
+            typing_from: None,
+            source: Some((source, doc.text_lines(page))),
+        })
+    }
+
+    /// What was typed here and is not in the document: the editor's text, when it is no longer
+    /// the paragraph's own.
+    pub(crate) fn typed(&self) -> Option<&str> {
+        (self.text != self.original).then_some(self.text.as_str())
+    }
 }
 
 /// The paragraph editor's text box: one for the tabs of a pane (they share it), and one for each pane

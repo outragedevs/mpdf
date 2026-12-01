@@ -423,6 +423,14 @@ impl Document {
         }
     }
 
+    /// The document's page objects, in page order. An index names another page once a page
+    /// is inserted, deleted or moved; its object stays the page's own, so a caller that holds
+    /// a place on a page across edits (a view's unfinished typing, while another view of the
+    /// document changes it) keeps the object and finds the page's index again here.
+    pub fn page_objects(&self) -> Vec<pdfcraft_cos::ObjRef> {
+        self.editor.as_ref().map(|e| pdfcraft_forms::page_objects(&e.cos)).unwrap_or_default()
+    }
+
     /// A counter that changes with every edit (for caches of derived data).
     pub fn edit_generation(&self) -> u64 {
         self.generation

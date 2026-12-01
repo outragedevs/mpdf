@@ -102,6 +102,10 @@ pub struct Panes {
     pub(crate) page_rect: Option<Rect>,
     /// Each open document's edit generation as last seen.
     generations: HashMap<DocId, u64>,
+    /// The page objects, in page order, of each document shown in more than one view, as those
+    /// views last saw it: where its pages went is read off this when it changes
+    /// ([`Self::page_moves`]).
+    pages: HashMap<DocId, Vec<pdfcraft_cos::ObjRef>>,
     /// Each open document's layers generation as its scripts' views last saw it
     /// ([`PdfCraftApp::layers_turned`]).
     layer_generations: HashMap<DocId, u64>,
@@ -112,6 +116,28 @@ pub struct Panes {
 }
 
 impl Panes {
+    /// Document `doc` is another version than its views last saw: where the pages they knew
+    /// are now, for the views that follow the change with something being typed in them
+    /// (`DocView::follow_document`). The pages are followed by their objects, as kept here from
+    /// the version before; without that record the indexes stand.
+    fn page_moves(&mut self, id: DocId, doc: &pdfcraft_engine::Document) -> crate::page_moves::PageMoves {
+        let now = doc.page_objects();
+        let moves = crate::page_moves::PageMoves::between(self.pages.get(&id).map(Vec::as_slice), &now);
+        self.pages.insert(id, now);
+        moves
+    }
+
+    /// Keeps the record [`Self::page_moves`] reads for a document as its views see it now:
+    /// taken when a second view of it appears (`shared`), and let go with that view, so a
+    /// document in one tab never has its page tree walked for this.
+    fn watch_pages(&mut self, id: DocId, doc: &pdfcraft_engine::Document, shared: bool) {
+        if !shared {
+            self.pages.remove(&id);
+        } else {
+            self.pages.entry(id).or_insert_with(|| doc.page_objects());
+        }
+    }
+
     /// An egui id for something drawn once per pane (the floating tools bar): the main pane keeps
     /// the plain id.
     pub(crate) fn area_id(&self, name: &'static str) -> egui::Id {
@@ -250,14 +276,16 @@ impl PdfCraftApp {
         let Some(doc) = self.session.get(id) else { return };
         let generation = doc.edit_generation();
         let edited = self.panes.generations.insert(id, generation).is_none_or(|g| g != generation);
+        let shared = self.views.iter().filter(|v| v.id == id).count() > 1;
+        let moves = (edited && shared).then(|| self.panes.page_moves(id, doc));
         for (j, v) in self.views.iter_mut().enumerate() {
             if v.id != id {
                 continue;
             }
             if Some(j) == source {
                 v.document_changed(&doc.info);
-            } else if edited {
-                v.follow_document(doc);
+            } else if let Some(moves) = &moves {
+                v.follow_document(doc, moves);
             }
         }
     }
@@ -312,19 +340,23 @@ impl PdfCraftApp {
             let Some(doc) = self.session.get(id) else { continue };
             let generation = doc.edit_generation();
             let before = self.panes.generations.insert(id, generation);
-            if before.is_none_or(|g| g == generation) {
+            let shared = self.views.iter().filter(|v| v.id == id).count() > 1;
+            if before.is_none_or(|g| g == generation) || !shared {
+                self.panes.watch_pages(id, doc, shared);
                 continue;
             }
+            let moves = self.panes.page_moves(id, doc);
             // The view the change came through: the active one, else the first (as the code that
             // made the change finds a document's tab).
             let acting = self.active.filter(|&a| self.views.get(a).is_some_and(|v| v.id == id)).unwrap_or(k);
             for (j, v) in self.views.iter_mut().enumerate() {
                 if j != acting && v.id == id {
-                    v.follow_document(doc);
+                    v.follow_document(doc, &moves);
                 }
             }
         }
         self.panes.generations.retain(|id, _| seen.contains(id));
+        self.panes.pages.retain(|id, _| seen.contains(id));
         self.panes.layer_generations.retain(|id, _| seen.contains(id));
     }
 
@@ -870,5 +902,197 @@ mod tests {
             app.settle_panes();
             assert_eq!(app.views[0].pending_edit.is_some(), typed, "typed: {typed}");
         }
+    }
+
+    /// Three pages, each with a paragraph ("Page 1"…), a text field (`f1`…) and a note with no
+    /// name of its own, the second thing in the page's `/Annots`: by their places the three
+    /// notes are alike, as the three paragraphs are. The field `both` has a widget on each of
+    /// the first two pages.
+    fn three_pages() -> Vec<u8> {
+        let mut objs = vec![
+            "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [9 0 R 10 0 R 11 0 R 16 0 R] /DA (/Helv 0 Tf 0 g) /DR << /Font << /Helv 12 0 R >> >> >> >>"
+                .to_string(),
+            "<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R] /Count 3 /MediaBox [0 0 200 300] >>".into(),
+        ];
+        for k in 0..3 {
+            let more = match k {
+                0 => " 17 0 R",
+                1 => " 18 0 R",
+                _ => "",
+            };
+            objs.push(format!(
+                "<< /Type /Page /Parent 2 0 R /Contents {} 0 R /Resources << /Font << /Helv 12 0 R >> >> /Annots [{} 0 R {} 0 R{more}] >>",
+                6 + k,
+                9 + k,
+                13 + k
+            ));
+        }
+        for k in 1..=3 {
+            let text = format!("BT /Helv 12 Tf 20 150 Td (Page {k}) Tj ET");
+            objs.push(format!("<< /Length {} >>\nstream\n{text}\nendstream", text.len()));
+        }
+        for k in 1..=3 {
+            objs.push(format!("<< /Type /Annot /Subtype /Widget /FT /Tx /T (f{k}) /V (v{k}) /Rect [20 250 180 270] /P {} 0 R /F 4 >>", 2 + k));
+        }
+        objs.push("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".into());
+        for k in 1..=3 {
+            objs.push(format!("<< /Type /Annot /Subtype /Text /Contents (note {k}) /Rect [20 50 40 70] /P {} 0 R /F 4 >>", 2 + k));
+        }
+        objs.push("<< /FT /Tx /T (both) /V (same) /Kids [17 0 R 18 0 R] >>".into());
+        objs.push("<< /Type /Annot /Subtype /Widget /Parent 16 0 R /Rect [20 200 180 220] /P 3 0 R /F 4 >>".into());
+        objs.push("<< /Type /Annot /Subtype /Widget /Parent 16 0 R /Rect [20 200 180 220] /P 4 0 R /F 4 >>".into());
+        pdf(&objs)
+    }
+
+    /// What the first pane of [`three_pages`] in split view holds unfinished, each thing on the
+    /// second page: a field's draft, a paragraph being rewritten, new page text, Fill & Sign's
+    /// text box, a note being edited in the panel and a reply typed in its pop-up.
+    const TYPED: [&str; 6] = ["typed field", "typed paragraph", "typed text", "typed fill", "typed note", "typed reply"];
+
+    fn typing_on_the_second_page() -> (crate::PdfCraftApp, pdfcraft_engine::DocId) {
+        let mut app = crate::PdfCraftApp::new();
+        app.open_bytes("three.pdf", None, three_pages()).unwrap();
+        let id = app.views[0].id;
+        app.split_tab(0, false);
+        app.settle_panes();
+        assert_eq!((app.views.len(), app.active), (2, Some(1)), "the second pane is in front");
+        let doc = app.session.get(id).unwrap();
+        assert_eq!(doc.info.annotations.iter().map(|a| (a.page, a.index)).collect::<Vec<_>>(), [(0, 1), (1, 1), (2, 1)]);
+        let editor = crate::edit_text_ui::LineEditor::typing_on(doc, 1, 0, TYPED[1]).expect("the second page has a paragraph");
+        edit_field(&mut app, 0, "f2", Some(TYPED[0]));
+        let view = &mut app.views[0];
+        view.line_editor = Some(editor);
+        view.content.draft = Some(crate::content_ui::TextDraft {
+            page: 1,
+            index: None,
+            rect: [10.0, 10.0, 100.0, 30.0],
+            text: TYPED[2].into(),
+            style: crate::content_ui::default_style(),
+            focus: false,
+            selection: None,
+            typing_from: None,
+        });
+        view.fill_text = Some(crate::fill_sign::TypeBox {
+            page: 1,
+            at: [10.0, 10.0],
+            text: TYPED[3].into(),
+            size: crate::fill_sign::TEXT_SIZE,
+            color: [0.0; 3],
+            border: crate::fill_sign::TextBorder::NONE,
+            focus: false,
+        });
+        view.comments.editing = Some((1, 1, TYPED[4].into()));
+        view.comments.popup_reply = Some((1, 1, TYPED[5].into()));
+        (app, id)
+    }
+
+    /// The page each of the first pane's editors is on, in the order of [`TYPED`]; `None`: closed.
+    fn pages_typed_on(app: &crate::PdfCraftApp, id: pdfcraft_engine::DocId) -> [Option<usize>; 6] {
+        let view = &app.views[0];
+        let form = &app.session.get(id).unwrap().form;
+        let field = view.forms.focus.as_ref().and_then(|focus| {
+            let f = crate::forms_ui::focused_field(focus, form)?;
+            assert_eq!(focus.text, TYPED[0]);
+            f.widgets.get(focus.widget)?.page
+        });
+        [
+            field,
+            view.line_editor.as_ref().map(|ed| ed.page),
+            view.content.draft.as_ref().map(|d| d.page),
+            view.fill_text.as_ref().map(|t| t.page),
+            view.comments.editing.as_ref().map(|(p, ..)| *p),
+            view.comments.popup_reply.as_ref().map(|(p, ..)| *p),
+        ]
+    }
+
+    /// While something is typed on the second page in one pane, the other pane deletes the page
+    /// before it, inserts one before it, or moves it: everything typed goes with its page, found
+    /// by the page's object. Each editor kept its page's index, which named the page that
+    /// followed (or the one before): Fill & Sign's text and the new page text would have been
+    /// written there, and the note saved into that page's note, which has the same place.
+    #[test]
+    fn what_is_typed_follows_its_page_when_the_other_pane_changes_the_pages() {
+        use pdfcraft_engine::Edit;
+        let changes = [
+            ("the page before deleted", Edit::DeletePages { pages: vec![0] }),
+            ("a page inserted before", Edit::InsertBlankPage { at: 0, width: 200.0, height: 300.0 }),
+            ("the page moved to the front", Edit::MovePages { pages: vec![1], to: 0 }),
+            ("the page before moved behind it", Edit::MovePages { pages: vec![0], to: 3 }),
+        ];
+        for (what, change) in changes {
+            let (mut app, id) = typing_on_the_second_page();
+            let second = app.session.get(id).unwrap().page_objects()[1];
+            assert!(app.apply_edit(change), "{what}");
+            app.settle_panes();
+            let now = app.session.get(id).unwrap().page_objects().iter().position(|p| *p == second);
+            assert!(now.is_some_and(|p| p != 1), "{what}: the page is at another index now ({now:?})");
+            assert_eq!(pages_typed_on(&app, id), [now; 6], "{what}");
+            assert!(app.views[0].stranded.is_empty(), "{what}: nothing lost its place");
+            let ed = app.views[0].line_editor.as_ref().unwrap();
+            assert!(ed.still_on(app.session.get(id).unwrap()), "{what}: the editor is on its own paragraph");
+        }
+    }
+
+    /// The other pane deletes the very page that is typed on. Nothing typed is written to the
+    /// page that takes its index, and nothing is dropped unseen: every editor closes, and what
+    /// was typed in each is set aside for the notice bar, with the document left as the
+    /// deletion made it.
+    #[test]
+    fn what_is_typed_on_a_page_the_other_pane_deletes_is_set_aside_not_applied() {
+        use pdfcraft_engine::Edit;
+        let (mut app, id) = typing_on_the_second_page();
+        assert!(app.apply_edit(Edit::DeletePages { pages: vec![1] }));
+        app.settle_panes();
+        assert_eq!(pages_typed_on(&app, id), [None; 6]);
+        let mut aside: Vec<&str> = app.views[0].stranded.iter().map(|s| s.text.as_str()).collect();
+        aside.sort_unstable();
+        let mut typed = TYPED.to_vec();
+        typed.sort_unstable();
+        assert_eq!(aside, typed);
+        assert!(app.views[0].pending_edit.is_none(), "nothing typed is on its way into the document");
+        let doc = app.session.get(id).unwrap();
+        assert_eq!(doc.info.annotations.iter().map(|a| a.contents.as_deref()).collect::<Vec<_>>(), [Some("note 1"), Some("note 3")]);
+        // A further change through the other pane leaves what was set aside where it is.
+        assert!(app.apply_edit(Edit::DeletePages { pages: vec![1] }));
+        app.settle_panes();
+        assert_eq!(app.views[0].stranded.len(), TYPED.len());
+    }
+
+    /// A field with a widget on each of two pages, typed into on the second: the editor names
+    /// its widget by its place among the field's widgets. With the first page deleted through
+    /// the other pane that place is gone, and the editor stays on its own widget, found by its
+    /// object; with the second page deleted the widget is gone, and what was typed is set
+    /// aside rather than written to the field through the widget left on another page.
+    #[test]
+    fn a_field_editor_follows_its_widget_when_the_other_pane_deletes_a_page() {
+        use pdfcraft_engine::Edit;
+        let open = || {
+            let mut app = crate::PdfCraftApp::new();
+            app.open_bytes("three.pdf", None, three_pages()).unwrap();
+            let id = app.views[0].id;
+            app.split_tab(0, false);
+            app.settle_panes();
+            let both = app.session.get(id).unwrap().form.iter().find(|f| f.name == "both").unwrap();
+            assert_eq!(both.widgets.iter().map(|w| w.page).collect::<Vec<_>>(), [Some(0), Some(1)]);
+            let mut focus = crate::forms_ui::open_focus(both, 1);
+            focus.text = "typed".into();
+            app.views[0].forms.focused = Some((focus.name.clone(), focus.obj, focus.widget));
+            app.views[0].forms.focus = Some(focus);
+            (app, id)
+        };
+        let (mut app, id) = open();
+        assert!(app.apply_edit(Edit::DeletePages { pages: vec![0] }));
+        app.settle_panes();
+        let focus = app.views[0].forms.focus.as_ref().expect("the editor stays open");
+        let both = app.session.get(id).unwrap().form.iter().find(|f| f.name == "both").unwrap();
+        assert_eq!((focus.text.as_str(), both.widgets.get(focus.widget).map(|w| w.page)), ("typed", Some(Some(0))));
+        assert_eq!(app.views[0].forms.focused.as_ref().map(|f| f.2), Some(focus.widget));
+
+        let (mut app, id) = open();
+        assert!(app.apply_edit(Edit::DeletePages { pages: vec![1] }));
+        app.settle_panes();
+        assert_eq!((draft(&app, 0), app.views[0].pending_edit.is_some()), (None, false));
+        assert_eq!(app.views[0].stranded.iter().map(|s| s.text.as_str()).collect::<Vec<_>>(), ["typed"]);
+        assert_eq!(value(&app, id, "both"), "same");
     }
 }

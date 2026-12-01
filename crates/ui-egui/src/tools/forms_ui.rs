@@ -60,6 +60,11 @@ pub struct Focus {
     /// anything else is the person's typing ([`follow_draft`]). `None`: not known, so the draft
     /// counts as typed and is never replaced.
     pub(crate) base: Option<(String, Vec<String>)>,
+    /// The object of the widget the editor opened on. `widget` is its place among the field's
+    /// widgets, which names another one (on another page) once the widget's page was deleted
+    /// through another view: [`follow_draft`] finds the widget again by this. `None`: not
+    /// known, and `widget` stands.
+    pub(crate) at: Option<ObjRef>,
 }
 
 /// A drop-down's open list: the first item shown, the item the keys or the pointer are on, and
@@ -388,6 +393,7 @@ pub(crate) fn open_focus(f: &FormField, widget: usize) -> Focus {
         list: ChoiceList::default(),
         had_focus: false,
         base: Some((draft_text(f), f.value.clone())),
+        at: f.widgets.get(widget).map(|w| w.obj),
     }
 }
 
@@ -412,14 +418,38 @@ pub(crate) fn refresh_draft(focus: &mut Focus, before: (&str, &[String]), after:
 /// into is kept as it is, and an untouched one shows the field's value as it is now (the rule
 /// of [`refresh_draft`], by the draft's own record of what it was set from). A field that is
 /// hidden or read-only by now closes as it does when it loses the focus, queueing what was
-/// typed; one that is gone closes, as there is nothing left to write to.
-pub(crate) fn follow_draft(view: &mut DocView, mut focus: Focus, focused: Option<(String, Option<ObjRef>, usize)>, doc: &pdfcraft_engine::Document) {
+/// typed. One that is gone closes, as there is nothing left to write to, and so does one whose
+/// widget is gone (its page was deleted) though the field has others: what was typed there is
+/// not written anywhere, and is set aside in `stranded` for the person to see.
+///
+/// The editor names its widget by its place among the field's widgets, which is another widget
+/// once one before it went with its page: the widget is found again by its object.
+pub(crate) fn follow_draft(
+    view: &mut DocView,
+    mut focus: Focus,
+    focused: Option<(String, Option<ObjRef>, usize)>,
+    doc: &pdfcraft_engine::Document,
+    stranded: &mut Vec<crate::page_moves::Stranded>,
+) {
     let form = &doc.form;
-    let Some(f) = focused_field(&focus, form) else { return };
-    // The field is still there: leaving it later runs its exit, and staying runs no second enter.
-    view.forms.focused = focused;
-    let now = (draft_text(f), f.value.clone());
     let typed = focus.base.as_ref().is_none_or(|(text, picked)| *text != focus.text || *picked != focus.picked);
+    let field = focused_field(&focus, form);
+    let widget = field.and_then(|f| match focus.at {
+        Some(at) => f.widgets.iter().position(|w| w.obj == at),
+        None => Some(focus.widget),
+    });
+    let (Some(f), Some(widget)) = (field, widget) else {
+        if typed {
+            // A list box's draft is its picks; the others' is their text.
+            let picks = focus.picked.join(", ");
+            crate::page_moves::strand(stranded, if focus.text.is_empty() { &picks } else { &focus.text });
+        }
+        return;
+    };
+    // The field is still there: leaving it later runs its exit, and staying runs no second enter.
+    view.forms.focused = focused.map(|(name, obj, was)| (name, obj, if was == focus.widget { widget } else { was }));
+    focus.widget = widget;
+    let now = (draft_text(f), f.value.clone());
     // Shown as the viewer shows it: as the document's page actions and timers left the field,
     // else by the widget's own flags (`Document::widget_shown`).
     let open = f.widgets.get(focus.widget).is_some_and(|w| doc.widget_shown(f, w) && !w.read_only) && !f.read_only();
@@ -1762,6 +1792,7 @@ mod tests {
             list: ChoiceList::default(),
             had_focus: false,
             base: None,
+            at: None,
         }
     }
 

@@ -49,6 +49,7 @@ pub use edit_text_ui::{CropMode, DragTarget, ImageDrag, ImageHandle, ImageSelect
 mod editing;
 mod home;
 mod hotbar;
+mod page_moves;
 mod panels;
 pub mod panes;
 pub use print_ui::{

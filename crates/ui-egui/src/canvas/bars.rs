@@ -136,6 +136,11 @@ pub(super) fn notices(
     if view.cut_pages.iter().any(|p| !view.cut_notice_dismissed.contains(p)) {
         cut_pages_bar(view, ui, t);
     }
+    // Typing that lost its place to a change made through the other view: shown until the
+    // person has copied or dismissed it, ahead of the bars that return below.
+    if !view.stranded.is_empty() {
+        stranded_bar(view, ui, t);
+    }
     // A signature just placed with Fill & Sign is a comment others can move (#2149): offer to
     // lock it into the page now. `lock_offer` is false for a digitally signed document.
     if lock_offer && !view.lock_offer_dismissed {
@@ -310,6 +315,34 @@ fn cut_pages_bar(view: &mut DocView, ui: &mut egui::Ui, t: &Tokens) {
     });
     if dismiss {
         view.cut_notice_dismissed.extend(view.cut_pages.iter().copied());
+    }
+}
+
+/// What was typed in this view and could not stay where it was typed (`DocView::stranded`):
+/// the oldest first, with its text, which Copy text puts on the clipboard. It is in no
+/// document, so the bar stays until it is dismissed.
+fn stranded_bar(view: &mut DocView, ui: &mut egui::Ui, t: &Tokens) {
+    /// As much of the text as the bar quotes; Copy text takes all of it.
+    const SHOWN: usize = 120;
+    let Some(first) = view.stranded.first() else { return };
+    let mut shown: String = first.text.chars().take(SHOWN).collect();
+    if shown.len() < first.text.len() {
+        shown.push('…');
+    }
+    let text = crate::i18n::fmt(
+        tl!("What you were typing on was removed through the other view of this document, so your text was not added to the document: “{text}”"),
+        &[("text", &shown)],
+    );
+    let (mut copy, mut dismiss) = (false, false);
+    notice_bar(ui, t, "triangle-alert", t.accent_text, text, |ui| {
+        dismiss = icons::button(ui, "x", 22.0, false, tl!("Dismiss")).clicked();
+        copy = crate::widgets::pill_button(ui, tl!("Copy text"), false).clicked();
+    });
+    if copy {
+        ui.ctx().copy_text(first.text.clone());
+    }
+    if dismiss {
+        view.stranded.remove(0);
     }
 }
 

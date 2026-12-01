@@ -2342,6 +2342,40 @@ fn a_page_found_cut_after_a_dismissal_is_still_named() {
     h.get_by_label_contains("2 pages hold more content than PdfCraft can read, page 1 first");
 }
 
+/// Typing that lost its place to a change made through the other view is shown in a bar of its
+/// own, with its text; the bar stays until it is dismissed, and then
+/// shows the next one.
+#[test]
+fn typing_that_lost_its_place_is_shown_until_it_is_dismissed() {
+    use egui_kittest::kittest::Queryable;
+
+    let mut h = egui_kittest::Harness::builder().with_size(vec2(1400.0, 900.0)).build_eframe(|_cc| {
+        let mut app = PdfCraftApp::new();
+        app.set_option("language", "en").unwrap();
+        let bytes = app.session.create_blank(300.0, 400.0, 2).unwrap();
+        app.open_bytes("blank.pdf", None, bytes.as_ref().clone()).unwrap();
+        app
+    });
+    h.run_steps(3);
+    assert!(h.query_by_label_contains("was not added to the document").is_none());
+    let long = "long ".repeat(60);
+    for text in ["a first note", long.as_str()] {
+        crate::page_moves::strand(&mut h.state_mut().views[0].stranded, text);
+    }
+    h.run_steps(2);
+    h.get_by_label_contains("your text was not added to the document: “a first note”");
+    h.get_by_label("Copy text");
+    h.get_by_label("Dismiss").click();
+    h.run_steps(2);
+    // A long text is quoted in part.
+    h.get_by_label_contains("long long long");
+    assert!(h.query_by_label_contains(&long).is_none());
+    h.get_by_label("Dismiss").click();
+    h.run_steps(2);
+    assert!(h.query_by_label_contains("was not added to the document").is_none());
+    assert!(h.state().views[0].stranded.is_empty());
+}
+
 /// Ctrl+wheel zooms a visible window that another application has focus over, as plain
 /// wheel scrolling does; the palette still blocks it.
 #[test]
@@ -2905,6 +2939,7 @@ fn esc_with_a_field_being_filled_leaves_the_selection() {
         list: Default::default(),
         had_focus: true,
         base: None,
+        at: None,
     });
     let ctx = egui::Context::default();
     ctx.input_mut(|i| {

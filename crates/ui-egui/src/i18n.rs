@@ -617,6 +617,11 @@ fn named_as<'a>(name: &str, s: &'a str) -> &'a str {
 
 /// German for the strings this fork adds, which the shared catalogs don't have.
 const LOCAL_DE: &[(&str, &str)] = &[
+    (
+        "What you were typing on was removed through the other view of this document, so your text was not added to the document: “{text}”",
+        "Das, worauf Sie geschrieben haben, wurde über die andere Ansicht dieses Dokuments entfernt; Ihr Text wurde deshalb nicht in das Dokument übernommen: „{text}“",
+    ),
+    ("Copy text", "Text kopieren"),
     ("Run scripts in documents automatically", "Skripte in Dokumenten automatisch ausführen"),
     (
         "Off: a document's scripts run only when you ask for them, with a button, a link or a field you fill in. On: documents also run scripts by themselves when they are opened, when you turn their pages, when the pointer passes over a form field, on timers (animations), and before and after saving and printing. One exception: an XFA form still runs the scripts that lay it out and fill it in when it is opened; only the JavaScript switch above stops those. Reopen a document after changing this.",

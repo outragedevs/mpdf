@@ -1472,6 +1472,7 @@ mod revert_draft_tests {
             list: Default::default(),
             had_focus: false,
             base: None,
+            at: None,
         }
     }
 

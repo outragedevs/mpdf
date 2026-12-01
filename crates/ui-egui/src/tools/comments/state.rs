@@ -223,6 +223,15 @@ pub(crate) struct CommentSlot {
     name: Option<String>,
     page_ord: usize,
     page_count: usize,
+    /// A hash of the comment's text, to tell an editor still holding that text from one typed in.
+    text: u64,
+}
+
+fn text_hash(text: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut h);
+    h.finish()
 }
 
 /// A one-off change to the keyboard focus of the Comments panel's inline editor. The editor
@@ -257,7 +266,8 @@ impl CommentView {
             let indices = by_page.get(&a.page).map(Vec::as_slice).unwrap_or_default();
             let page_ord = indices.binary_search(&a.index).unwrap_or(0);
             let page_count = indices.len();
-            slots.insert((a.page, a.index), CommentSlot { subtype: a.subtype.clone(), name: a.name.clone(), page_ord, page_count });
+            let text = text_hash(a.contents.as_deref().unwrap_or_default());
+            slots.insert((a.page, a.index), CommentSlot { subtype: a.subtype.clone(), name: a.name.clone(), page_ord, page_count, text });
         }
         slots
     }
@@ -268,19 +278,90 @@ impl CommentView {
     /// is still the one it was at its place, as [`Self::document_changed`] judges it. What a
     /// press holds (a drag, a window being moved or resized) ends, as the press's page is drawn
     /// anew.
-    pub(crate) fn follow_document(&mut self, info: &DocInfo) {
+    ///
+    /// Everything here names its comment by page index and place on the page. The change may
+    /// have deleted, inserted or moved pages, so each goes with its page first (`moves`, which
+    /// follows pages by their objects): judged at its old index, a note was kept for whatever
+    /// comment had the same place on the page that took the index, and saved into that one.
+    /// Text typed for a comment that is gone, with its page or without, is not applied to
+    /// another and not dropped: it is set aside in `stranded`.
+    pub(crate) fn follow_document(&mut self, info: &DocInfo, moves: &crate::page_moves::PageMoves, stranded: &mut Vec<crate::page_moves::Stranded>) {
+        use crate::page_moves::strand;
         let next = Self::snapshot_slots(info);
-        let gone = |k: (usize, usize)| -> bool {
-            let (Some(cur), Some(old)) = (next.get(&k), self.slots.get(&k)) else { return true };
-            cur.subtype != old.subtype || cur.name != old.name || cur.page_ord != old.page_ord || cur.page_count < old.page_count
+        let old = std::mem::take(&mut self.slots);
+        // Where the comment this view knew at `k` is now: its page's new index, when the same
+        // comment is at the same place on it.
+        let place = |k: (usize, usize)| -> Option<(usize, usize)> {
+            let page = moves.of(k.0)?;
+            let (cur, was) = (next.get(&(page, k.1))?, old.get(&k)?);
+            (cur.subtype == was.subtype && cur.name == was.name && cur.page_ord == was.page_ord && cur.page_count >= was.page_count)
+                .then_some((page, k.1))
         };
-        if self.popup_text.as_ref().is_some_and(|(p, i, _)| gone((*p, *i))) {
-            self.popup_text = None;
+        // Whether `text`, in an editor opened on the comment at `k`, is no longer that comment's.
+        let typed = |k: (usize, usize), text: &str| old.get(&k).is_none_or(|was| was.text != text_hash(text));
+        let moved = |k: (usize, usize)| moves.of(k.0).map(|page| (page, k.1));
+
+        if let Some((p, i, text)) = self.editing.take() {
+            match place((p, i)) {
+                Some((p, i)) => self.editing = Some((p, i, text)),
+                None => {
+                    self.editor_focus = None;
+                    if typed((p, i), &text) {
+                        strand(stranded, &text);
+                    }
+                }
+            }
         }
-        if self.popup_reply.as_ref().is_some_and(|(p, i, _)| gone((*p, *i))) {
-            self.popup_reply = None;
+        // A pop-up's text is recorded only once it was typed in.
+        if let Some((p, i, text)) = self.popup_text.take() {
+            match place((p, i)) {
+                Some((p, i)) => self.popup_text = Some((p, i, text)),
+                None => strand(stranded, &text),
+            }
         }
+        if let Some((p, i, text)) = self.popup_reply.take() {
+            match place((p, i)) {
+                Some((p, i)) => self.popup_reply = Some((p, i, text)),
+                None => strand(stranded, &text),
+            }
+        }
+        if let Some(mut c) = self.composer.take() {
+            let page = match c.kind {
+                ComposerKind::Edit(i) => place((c.page, i)).map(|(page, _)| page),
+                _ => moves.of(c.page).filter(|page| *page < info.pages.len()),
+            };
+            match page {
+                Some(page) => {
+                    c.page = page;
+                    self.composer = Some(c);
+                }
+                None => {
+                    let untouched = matches!(c.kind, ComposerKind::Edit(i) if !typed((c.page, i), &c.text));
+                    if !untouched {
+                        strand(stranded, &c.text);
+                    }
+                }
+            }
+        }
+        // The selection and the rest go with their pages; `document_changed` then judges each
+        // against the comment at its place, by the slots as they were, moved the same way.
+        self.selected = self.selected.and_then(moved);
+        self.also = self.also.iter().copied().filter_map(moved).collect();
+        self.member = self.member.and_then(|(m, g)| moved(m).zip(moved(g)));
+        self.collapsed_pages = self.collapsed_pages.iter().filter_map(|p| moves.of(*p)).collect();
+        self.props_request = self.props_request.and_then(moved);
+        self.default_request = self.default_request.and_then(moved);
+        self.attachment_request = self.attachment_request.and_then(|(p, i, open)| moves.of(p).map(|p| (p, i, open)));
+        self.attach_at = self.attach_at.and_then(|(p, at)| moves.of(p).map(|p| (p, at)));
+        self.context_at = self.context_at.and_then(|(p, at)| moves.of(p).map(|p| (p, at)));
+        self.slots = old.into_iter().filter_map(|(k, slot)| moved(k).map(|k| (k, slot))).collect();
+        // The reply under the selected card is for that comment: once it is not selected any
+        // more, the box would open under the next card selected with this text in it.
+        let replying_to = self.selected.filter(|_| !self.reply.trim().is_empty());
         self.document_changed(info);
+        if replying_to.is_some_and(|k| self.selected != Some(k)) {
+            strand(stranded, &std::mem::take(&mut self.reply));
+        }
         self.gesture = None;
         self.popup_drag = None;
         self.popup_resize = None;

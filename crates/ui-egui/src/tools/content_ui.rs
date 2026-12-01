@@ -138,10 +138,10 @@ impl ContentView {
     /// on; when it is not (removed, moved or rewritten there), what was typed and not yet
     /// applied becomes new text in the same place, so it is on the page to keep or delete
     /// rather than lost, and a box with nothing typed closes.
-    pub(crate) fn follow_draft(&mut self, mut draft: TextDraft, pages: usize, added: &[Added]) {
-        if draft.page >= pages {
-            return;
-        }
+    ///
+    /// `draft.page` is the page's index as it is now (`DocView::follow_document` follows the
+    /// page by its object and sets aside a draft whose page is gone).
+    pub(crate) fn follow_draft(&mut self, mut draft: TextDraft, added: &[Added]) {
         if let Some(i) = draft.index {
             let same = on_page(added, draft.page).into_iter().find(|(k, _)| *k == i).is_some_and(|(_, a)| match &a.content {
                 AddedContent::Text(old) => old.text == draft.style.text && old.rect == draft.style.rect,
