@@ -105,12 +105,121 @@ fn shared(a: &[[f32; 2]; 4], b: &[[f32; 2]; 4]) -> f32 {
 pub(crate) fn same_word(a: &[[f32; 2]; 4], b: &[[f32; 2]; 4]) -> bool {
     let smaller = area(a).abs().min(area(b).abs());
     // Boxes whose bounds are apart share nothing.
-    let bounds = |c: &[[f32; 2]; 4], axis: usize| c.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), p| (lo.min(p[axis]), hi.max(p[axis])));
     let apart = (0..2).any(|axis| {
-        let ((a0, a1), (b0, b1)) = (bounds(a, axis), bounds(b, axis));
+        let ((a0, a1), (b0, b1)) = (span(a, axis), span(b, axis));
         a1 < b0 || b1 < a0
     });
     smaller > 0.0 && !apart && shared(a, b) >= SAME_WORD * smaller
+}
+
+/// From where to where a box reaches along `axis` (0: across, 1: down): its upright bounds.
+fn span(c: &[[f32; 2]; 4], axis: usize) -> (f32, f32) {
+    c.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), p| (lo.min(p[axis]), hi.max(p[axis])))
+}
+
+/// How many cells of [`Near`] a box may cover along an axis and still be filed by cell. A box
+/// longer than that (a rule across the page, a whole column found as one word) is compared
+/// with every box instead, which a page has few of: the cells are as large as its average box.
+const WIDE: i64 = 8;
+
+/// The boxes kept so far, filed by where they lie, so that a box is compared only with the
+/// kept ones its upright bounds touch. [`same_word`] is never true of two boxes whose bounds
+/// are apart, so leaving those out changes no answer; a page of words far from one another
+/// costs one look-up a word, where comparing each with every kept box cost the square of
+/// their number.
+///
+/// The page is divided into square cells, and a kept box is listed in each cell its bounds
+/// touch. Two boxes whose bounds touch share a point, and the cell holding it lists both.
+/// Boxes this cannot be said of are compared with every box, as before: a box over more than
+/// [`WIDE`] cells, and a kept box with a corner that is no number.
+struct Near<'a> {
+    seen: &'a [Seen],
+    /// The side of a cell, in page pixels: the average longer side of the boxes' bounds.
+    cell: f64,
+    cells: std::collections::HashMap<(i64, i64), Vec<usize>>,
+    /// Kept boxes compared with every box.
+    everywhere: Vec<usize>,
+    /// Every kept box, for a box that is compared with all of them.
+    all: Vec<usize>,
+    /// For each box, the box it was last compared with, so that a pair listed in several
+    /// cells is compared once.
+    last: Vec<usize>,
+    /// How many pairs were compared ([`same_word`]).
+    compared: usize,
+}
+
+impl<'a> Near<'a> {
+    fn new(seen: &'a [Seen]) -> Self {
+        let sides = seen.iter().filter(|s| finite(s)).map(|s| {
+            let ((x0, x1), (y0, y1)) = (span(&s.corners, 0), span(&s.corners, 1));
+            (f64::from(x1) - f64::from(x0)).max(f64::from(y1) - f64::from(y0))
+        });
+        let (sum, n) = sides.fold((0.0f64, 0usize), |(sum, n), side| (sum + side, n.saturating_add(1)));
+        let mean = if n == 0 { 1.0 } else { sum / n as f64 };
+        // Never zero and always a number: every cell index below is a division by it.
+        let cell = if mean.is_finite() && mean >= 1.0 { mean } else { 1.0 };
+        Self { seen, cell, cells: Default::default(), everywhere: Vec::new(), all: Vec::new(), last: vec![usize::MAX; seen.len()], compared: 0 }
+    }
+
+    /// The cells the box's bounds touch, `(first, last)` along each axis; `None` for a box with
+    /// a corner that is no number or over more than [`WIDE`] cells.
+    fn range(&self, s: &Seen) -> Option<[(i64, i64); 2]> {
+        if !finite(s) {
+            return None;
+        }
+        let along = |axis: usize| {
+            let (lo, hi) = span(&s.corners, axis);
+            // `as` saturates for floats and never goes down as its operand goes up, so a point
+            // two spans share lies in a cell of both, however far out.
+            let (lo, hi) = ((f64::from(lo) / self.cell).floor() as i64, (f64::from(hi) / self.cell).floor() as i64);
+            (hi.saturating_sub(lo) < WIDE).then_some((lo, hi))
+        };
+        Some([along(0)?, along(1)?])
+    }
+
+    /// Lists box `at` as kept.
+    fn keep(&mut self, at: usize) {
+        let Some(s) = self.seen.get(at) else { return };
+        self.all.push(at);
+        match self.range(s) {
+            Some([(x0, x1), (y0, y1)]) => {
+                for x in x0..=x1 {
+                    for y in y0..=y1 {
+                        self.cells.entry((x, y)).or_default().push(at);
+                    }
+                }
+            }
+            None => self.everywhere.push(at),
+        }
+    }
+
+    /// Whether a kept box that `counts` is the same word as box `at`.
+    fn known(&mut self, at: usize, counts: impl Fn(&Seen) -> bool) -> bool {
+        let Some(this) = self.seen.get(at) else { return false };
+        let range = self.range(this);
+        let (seen, last, compared) = (self.seen, &mut self.last, &mut self.compared);
+        let mut same = |other: &usize| {
+            let (Some(o), Some(mark)) = (seen.get(*other), last.get_mut(*other)) else { return false };
+            if *mark == at || !counts(o) {
+                return false;
+            }
+            *mark = at;
+            *compared = compared.saturating_add(1);
+            same_word(&this.corners, &o.corners)
+        };
+        match range {
+            Some([(x0, x1), (y0, y1)]) => {
+                self.everywhere.iter().any(&mut same)
+                    || (x0..=x1).any(|x| (y0..=y1).any(|y| self.cells.get(&(x, y)).is_some_and(|listed| listed.iter().any(&mut same))))
+            }
+            None => self.all.iter().any(&mut same),
+        }
+    }
+}
+
+/// Whether every corner of the box is a number.
+fn finite(s: &Seen) -> bool {
+    s.corners.iter().flatten().all(|v| v.is_finite())
 }
 
 /// Which of the boxes the tiles of a page found are kept, one answer for each of `seen`.
@@ -131,30 +240,43 @@ pub(crate) fn same_word(a: &[[f32; 2]; 4], b: &[[f32; 2]; 4]) -> bool {
 /// word. Of two candidates for one word (two tiles reach into a third at a corner of the
 /// page's cuts) the larger is kept. A candidate with a corner that is no number is dropped.
 pub(crate) fn kept(seen: &[Seen]) -> Vec<bool> {
+    kept_counting(seen).0
+}
+
+/// [`kept`], with how many pairs of boxes were compared for it.
+///
+/// A box is compared only with the kept boxes its bounds touch ([`Near`]), which gives the
+/// answers comparing it with every kept box gives.
+fn kept_counting(seen: &[Seen]) -> (Vec<bool>, usize) {
     // Largest first, then by tile; the sort is stable, so the boxes of one size that one tile
     // found stay in the order of `seen`.
     let largest_first = |owned: bool| {
-        let mut boxes: Vec<(usize, &Seen)> =
-            seen.iter().enumerate().filter(|(_, s)| s.owned == owned && s.corners.iter().flatten().all(|v| v.is_finite())).collect();
+        let mut boxes: Vec<(usize, &Seen)> = seen.iter().enumerate().filter(|(_, s)| s.owned == owned && finite(s)).collect();
         boxes.sort_by(|a, b| area(&b.1.corners).abs().total_cmp(&area(&a.1.corners).abs()).then(a.1.tile.cmp(&b.1.tile)));
         boxes
     };
     // An owned box with a corner that is no number is the same word as nothing, and is kept as
     // it was: the lines formed from the words leave it out.
-    let mut keep: Vec<bool> = seen.iter().map(|s| s.owned && !s.corners.iter().flatten().all(|v| v.is_finite())).collect();
+    let mut keep: Vec<bool> = seen.iter().map(|s| s.owned && !finite(s)).collect();
+    let mut near = Near::new(seen);
+    for (at, _) in keep.iter().enumerate().filter(|(_, kept)| **kept) {
+        near.keep(at);
+    }
     for (at, owned) in largest_first(true) {
-        let known = seen.iter().zip(&keep).any(|(other, &kept)| kept && other.tile != owned.tile && same_word(&owned.corners, &other.corners));
+        let known = near.known(at, |other| other.tile != owned.tile);
         if let (false, Some(keep)) = (known, keep.get_mut(at)) {
             *keep = true;
+            near.keep(at);
         }
     }
-    for (at, candidate) in largest_first(false) {
-        let known = seen.iter().zip(&keep).any(|(other, &kept)| kept && same_word(&candidate.corners, &other.corners));
+    for (at, _) in largest_first(false) {
+        let known = near.known(at, |_| true);
         if let (false, Some(keep)) = (known, keep.get_mut(at)) {
             *keep = true;
+            near.keep(at);
         }
     }
-    keep
+    (keep, near.compared)
 }
 
 /// How many pieces an axis of `len` pixels is cut into for a detector that reads `input` pixels
@@ -403,6 +525,163 @@ mod tests {
         let broken = Seen { corners: [[0.0, 0.0], [f32::NAN, 0.0], [10.0, 10.0], [0.0, f32::INFINITY]], tile: 0, owned: false };
         assert_eq!(kept(&[broken, upright(0.0, 0.0, 100.0, 20.0, true)]), [false, true]);
         assert!(kept(&[]).is_empty());
+    }
+
+    /// [`kept`] as it was before boxes were filed by place: each box compared with every box
+    /// kept so far. What [`kept`] answers is measured against this.
+    fn kept_comparing_all(seen: &[Seen]) -> (Vec<bool>, usize) {
+        let finite = |s: &Seen| s.corners.iter().flatten().all(|v| v.is_finite());
+        let largest_first = |owned: bool| {
+            let mut boxes: Vec<(usize, &Seen)> = seen.iter().enumerate().filter(|(_, s)| s.owned == owned && finite(s)).collect();
+            boxes.sort_by(|a, b| area(&b.1.corners).abs().total_cmp(&area(&a.1.corners).abs()).then(a.1.tile.cmp(&b.1.tile)));
+            boxes
+        };
+        let mut keep: Vec<bool> = seen.iter().map(|s| s.owned && !finite(s)).collect();
+        let mut compared = 0;
+        for (at, owned) in largest_first(true) {
+            compared += seen.len();
+            let known = seen.iter().zip(&keep).any(|(other, &kept)| kept && other.tile != owned.tile && same_word(&owned.corners, &other.corners));
+            keep[at] |= !known;
+        }
+        for (at, candidate) in largest_first(false) {
+            compared += seen.len();
+            let known = seen.iter().zip(&keep).any(|(other, &kept)| kept && same_word(&candidate.corners, &other.corners));
+            keep[at] |= !known;
+        }
+        (keep, compared)
+    }
+
+    /// Numbers that look random and are the same on every run (xorshift).
+    struct Dice(u64);
+
+    impl Dice {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+
+        /// A number from 0 up to, not including, `n`.
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n.max(1)
+        }
+
+        /// A number from `lo` to `hi`.
+        fn between(&mut self, lo: f32, hi: f32) -> f32 {
+            lo + (hi - lo) * (self.below(10_001) as f32 / 10_000.0)
+        }
+    }
+
+    /// The boxes four tiles might find on a page `side` pixels square: words of every size and
+    /// at every angle, the same word again from another tile a little off, exactly the same
+    /// box twice (the tie-breaks), boxes on one spot, boxes across the page, boxes without an
+    /// area, far outside the page, and with corners that are no numbers.
+    fn boxes(dice: &mut Dice, count: usize, side: f32) -> Vec<Seen> {
+        let mut out: Vec<Seen> = Vec::new();
+        while out.len() < count {
+            let (tile, owned) = (dice.below(4) as usize, dice.below(3) > 0);
+            let (x, y) = (dice.between(0.0, side), dice.between(0.0, side));
+            let (w, h) = (dice.between(4.0, 120.0), dice.between(4.0, 40.0));
+            let upright = |x: f32, y: f32, w: f32, h: f32| [[x, y], [x + w, y], [x + w, y + h], [x, y + h]];
+            let corners = match dice.below(20) {
+                // The word another tile found, moved and resized a little, or not at all.
+                0..=5 if !out.is_empty() => {
+                    let of = out[dice.below(out.len() as u64) as usize].corners;
+                    let (dx, dy, grow) = match dice.below(3) {
+                        0 => (0.0, 0.0, 1.0),
+                        1 => (dice.between(-6.0, 6.0), dice.between(-3.0, 3.0), 1.0),
+                        _ => (dice.between(-6.0, 6.0), dice.between(-3.0, 3.0), dice.between(0.4, 1.6)),
+                    };
+                    of.map(|[px, py]| [of[0][0] + (px - of[0][0]) * grow + dx, of[0][1] + (py - of[0][1]) * grow + dy])
+                }
+                // At an angle, its corners in either order.
+                6 | 7 => {
+                    let (sin, cos) = dice.between(0.0, 6.3).sin_cos();
+                    let mut c = upright(0.0, 0.0, w, h).map(|[px, py]| [x + px * cos - py * sin, y + px * sin + py * cos]);
+                    if dice.below(2) == 0 {
+                        c.reverse();
+                    }
+                    c
+                }
+                // On one spot.
+                8 => upright(side / 2.0 + dice.between(-2.0, 2.0), side / 2.0 + dice.between(-2.0, 2.0), w, h),
+                // Across the page.
+                9 => upright(dice.between(0.0, 50.0), y, side * dice.between(0.5, 1.0), h),
+                10 => match dice.below(6) {
+                    0 => upright(x, y, w, 0.0),
+                    1 => upright(x, y, 0.0, 0.0),
+                    2 => upright(x * 1e30, y, w, h),
+                    3 => upright(x, y, f32::MAX, f32::MAX),
+                    4 => [[x, y], [f32::NAN, y], [x + w, y + h], [x, y + h]],
+                    _ => [[x, y], [x + w, y], [f32::INFINITY, y + h], [x, f32::NEG_INFINITY]],
+                },
+                _ => upright(x, y, w, h),
+            };
+            out.push(Seen { corners, tile, owned });
+        }
+        out
+    }
+
+    /// Filing the kept boxes by place changes no answer: on thousands of made-up pages, sparse
+    /// and crowded, [`kept`] keeps exactly the boxes that comparing each box with every kept
+    /// one keeps.
+    #[test]
+    fn boxes_filed_by_place_are_kept_as_when_all_are_compared() {
+        let mut dice = Dice(0x9E37_79B9_7F4A_7C15);
+        for round in 0..3000 {
+            let count = dice.below(if round % 50 == 0 { 400 } else { 40 }) as usize;
+            // From boxes piled on one another to boxes far apart.
+            let side = [60.0, 300.0, 2500.0, 40_000.0][dice.below(4) as usize];
+            let seen = boxes(&mut dice, count, side);
+            assert_eq!(kept(&seen), kept_comparing_all(&seen).0, "round {round}: {seen:?}");
+        }
+    }
+
+    /// The words of a dense page, four tiles of `across` × `down` words each (30 × 12 pixels,
+    /// a gap between them). The last two columns of the left tiles are the first two of the
+    /// right ones, and so with the rows: every word there is found by two tiles or by all four.
+    fn dense_page(across: usize, down: usize) -> Vec<Seen> {
+        let mut seen = Vec::new();
+        // Where the right and the lower tiles start, and the cuts, in the middle of the reach.
+        let (left, top) = ((across - 2) as f32 * 40.0, (down - 2) as f32 * 20.0);
+        let (cut_x, cut_y) = (left + 40.0, top + 20.0);
+        for tile in 0..4 {
+            let (right, lower) = (tile % 2 == 1, tile / 2 == 1);
+            for row in 0..down {
+                for column in 0..across {
+                    let (x, y) = (column as f32 * 40.0 + if right { left } else { 0.0 }, row as f32 * 20.0 + if lower { top } else { 0.0 });
+                    let owned = (x + 15.0 >= cut_x) == right && (y + 6.0 >= cut_y) == lower;
+                    seen.push(Seen { corners: [[x, y], [x + 30.0, y], [x + 30.0, y + 12.0], [x, y + 12.0]], tile, owned });
+                }
+            }
+        }
+        seen
+    }
+
+    /// Merging what the tiles found costs a few comparisons a word, however many words the
+    /// page has. Each word was compared with every word kept so far, the square of their
+    /// number: 250 million comparisons for the 16,000 words of a page of small print, nearly
+    /// all of them between words nowhere near each other.
+    #[test]
+    fn merging_the_tiles_of_a_dense_page_does_not_compare_every_pair() {
+        let compared = |across: usize, down: usize| {
+            let seen = dense_page(across, down);
+            let (keep, compared) = kept_counting(&seen);
+            let (plainly, all_pairs) = kept_comparing_all(&seen);
+            assert_eq!(keep, plainly, "{across} × {down}");
+            // Words in two tiles' reach are there twice and kept once.
+            assert!(keep.iter().any(|k| !k) && keep.iter().filter(|k| **k).count() > seen.len() * 3 / 4, "{across} × {down}");
+            (seen.len(), compared, all_pairs)
+        };
+        let (words, small, all_pairs) = compared(20, 20);
+        assert_eq!(words, 1600);
+        assert!(small <= 4 * words, "{small} comparisons for {words} words");
+        assert!(all_pairs > 1000 * words, "comparing all pairs: {all_pairs}");
+        // Ten times the words, ten times the comparisons (a hundred times, were it every pair).
+        let (words, large, _) = compared(200, 20);
+        assert_eq!(words, 16_000);
+        assert!(large <= 4 * words && large <= 12 * small, "{large} comparisons for {words} words, {small} for a tenth of them");
     }
 
     #[test]
