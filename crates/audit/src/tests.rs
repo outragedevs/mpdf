@@ -2069,3 +2069,135 @@ fn what_main_reports_is_still_reported() {
     }
     assert!(dropped.is_empty(), "{dropped:#?}");
 }
+
+/// A page (or an appearance stream) for the walk alone: `content` as its stream, with `/GS1`
+/// in its resources as `state` and `/X` as a form drawing `form`.
+fn walk_fixture(content: String, state: pdfcraft_cos::Dict, form: Option<&str>) -> (Document, pdfcraft_cos::Dict) {
+    use pdfcraft_cos::{Dict, Object, Stream};
+    let name = |n: &str| Object::Name(n.as_bytes().to_vec());
+    let mut doc = Document::new_empty();
+    let mut resources: Dict =
+        [(b"ExtGState".to_vec(), Object::Dict([(b"GS1".to_vec(), Object::Dict(state))].into_iter().collect()))].into_iter().collect();
+    if let Some(form) = form {
+        let dict: Dict = [(b"Subtype".to_vec(), name("Form"))].into_iter().collect();
+        let form = doc.add(Stream::from_raw(dict, form.as_bytes().to_vec()));
+        resources.set(b"XObject".to_vec(), Object::Dict([(b"X".to_vec(), Object::Ref(form))].into_iter().collect()));
+    }
+    let stream = doc.add(Stream::from_raw(Dict::new(), content.into_bytes()));
+    let page: Dict = [(b"Contents".to_vec(), Object::Ref(stream)), (b"Resources".to_vec(), Object::Dict(resources))].into_iter().collect();
+    (doc, page)
+}
+
+/// The walk of a page under a bound of `limit` operators: what it found, and the work it
+/// counted. That count is the seam the tests below look through: everything the walk keeps is
+/// charged before it is kept, so a walk that fails has never held more than `limit` of anything.
+fn walked(doc: &Document, page: &pdfcraft_cos::Dict, limit: usize) -> (Result<usize, crate::AuditError>, usize) {
+    let mut work = crate::cover::Work { seen: 0, limit };
+    let found = crate::cover::filled_rects_within(doc, page, &mut work).map(|rects| rects.len());
+    (found, work.seen)
+}
+
+/// One stroke of many dashed subpaths followed every dash of every subpath, and kept them all,
+/// before the page's bound was looked at: the dashes of each subpath were capped, their sum
+/// was not. Each dash is now charged as it is followed, so the walk stops at the bound.
+#[test]
+fn the_dashes_of_a_stroke_of_many_subpaths_stop_at_the_bound() {
+    use crate::AuditError::TooManyOps;
+    // 100 segments of 200 dashes each in one path: 40,000 lengths to go through.
+    let content = format!("[3 3] 0 d {} S\n", "0 0 m 1200 0 l\n".repeat(100));
+    let (doc, page) = walk_fixture(content.clone(), Default::default(), None);
+    let (found, seen) = walked(&doc, &page, 5000);
+    assert!(matches!(found, Err(TooManyOps)), "{found:?}");
+    assert_eq!(seen, 5001, "the walk stops at the first dash past the bound");
+    // Within the bound every dash is a shape, and each was charged.
+    let (found, seen) = walked(&doc, &page, 100_000);
+    assert_eq!(found.ok(), Some(20_000));
+    assert!(seen >= 40_000, "{seen}");
+    // The same inside a form, and in a filled and stroked path.
+    for content in [format!("[3 3] 0 d {} B\n", "0 0 m 1200 0 l\n".repeat(100)), "/X Do\n".to_owned()] {
+        let (doc, page) = walk_fixture(content.clone(), Default::default(), Some(&format!("[3 3] 0 d {} S\n", "0 0 m 1200 0 l\n".repeat(100))));
+        let (found, seen) = walked(&doc, &page, 5000);
+        assert!(matches!(found, Err(TooManyOps)) && seen == 5001, "{content:.20}: {found:?}, {seen}");
+    }
+    // And at the page's real bound: 600 subpaths of 4096 lengths each.
+    let content = format!("[3 3] 0 d 0 G {} S\n", "0 0 m 24000 0 l\n".repeat(600));
+    assert!(matches!(audit_redactions(&open(one_page(&[IBAN_LINE, content.as_bytes()].concat(), ""))), Err(TooManyOps)));
+}
+
+/// Sixteen rectangles lying over each other paint, by the fill rule, far more rectangles than
+/// the operators that drew them: the grid between their edges and each rectangle found in it
+/// were worked out and kept at no cost. Both are charged now.
+#[test]
+fn the_rectangles_a_fill_rule_works_out_count_against_the_bound() {
+    use crate::AuditError::TooManyOps;
+    // Eight upright strips across eight level ones, filled by the even-odd rule: every stretch
+    // of a strip between two crossings is a rectangle of its own, 144 of them from 17 operators.
+    let strips: String = (0..8).map(|i| format!("{} 0 10 330 re 0 {} 330 10 re\n", 10 + 40 * i, 10 + 40 * i)).collect();
+    let fill = format!("{strips}f*\n");
+    let (doc, page) = walk_fixture(fill.clone(), Default::default(), None);
+    let (found, seen) = walked(&doc, &page, 100_000);
+    assert_eq!(found.ok(), Some(144));
+    assert!(seen >= 17 + 144, "each rectangle kept is charged: {seen}");
+    // Forty such fills are 680 operators and 5,760 rectangles.
+    let (doc, page) = walk_fixture(fill.repeat(40), Default::default(), None);
+    let (found, seen) = walked(&doc, &page, 5000);
+    assert!(matches!(found, Err(TooManyOps)), "{found:?}");
+    // A grid of sixteen rectangles is charged whole before it is laid out: 31 by 31 cells at
+    // most, each asking 16 rectangles and swept in 31 runs of rows, 64 to an operator.
+    assert!(seen <= 5000 + 31 * 31 * (16 + 31) / 64 + 1, "{seen}");
+}
+
+/// A graphics state parameter dictionary is read each time `gs` names it: a long `/D` array or
+/// a long `/BM` array of names no viewer knows was gone through once per operator, at the cost
+/// of one. Their lengths are charged now.
+#[test]
+fn a_long_array_in_a_graphics_state_counts_each_time_it_is_set() {
+    use crate::AuditError::TooManyOps;
+    use pdfcraft_cos::{Dict, Object};
+    let dashes = Object::Array(vec![Object::Array(vec![Object::Int(3); 500]), Object::Int(0)]);
+    let modes = Object::Array(vec![Object::Name(b"Unheard".to_vec()); 500]);
+    for (key, value) in [("D", dashes), ("BM", modes)] {
+        let state: Dict = [(key.as_bytes().to_vec(), value)].into_iter().collect();
+        let (doc, page) = walk_fixture("/GS1 gs\n".repeat(100), state, None);
+        let (found, seen) = walked(&doc, &page, 5000);
+        assert!(matches!(found, Err(TooManyOps)), "/{key}: {found:?}");
+        assert!(seen <= 5000 + 501, "/{key}: {seen}");
+        // Set once, it is read.
+        let (found, seen) = walked(&doc, &page, 100_000);
+        assert_eq!((found.ok(), seen), (Some(0), 100 * 501), "/{key}");
+    }
+    // In the content, a `d` costs its array too.
+    let (doc, page) = walk_fixture(format!("[{}] 0 d\n", "3 ".repeat(500)).repeat(100), Dict::new(), None);
+    assert!(matches!(walked(&doc, &page, 5000).0, Err(TooManyOps)));
+}
+
+/// The appearance streams of a page's annotations share one bound, and the forms they draw
+/// count against it; one that draws itself fails the audit and does not recurse without end.
+#[test]
+fn appearance_streams_are_walked_within_the_bound() {
+    use crate::AuditError::{TooDeep, TooManyOps};
+    use pdfcraft_cos::{Dict, Object, Stream};
+    let name = |n: &str| Object::Name(n.as_bytes().to_vec());
+    let bbox = || Object::Array(vec![Object::Int(0), Object::Int(0), Object::Int(100), Object::Int(100)]);
+    let mut doc = Document::new_empty();
+    let dashed = format!("[3 3] 0 d {} S\n", "0 0 m 1200 0 l\n".repeat(20));
+    let form = doc.add(Stream::from_raw([(b"Subtype".to_vec(), name("Form"))].into_iter().collect(), dashed.into_bytes()));
+    let resources: Dict = [(b"XObject".to_vec(), Object::Dict([(b"X".to_vec(), Object::Ref(form))].into_iter().collect()))].into_iter().collect();
+    let dict: Dict = [(b"BBox".to_vec(), bbox()), (b"Resources".to_vec(), Object::Dict(resources))].into_iter().collect();
+    let appearance = doc.add(Stream::from_raw(dict, b"/X Do\n".to_vec()));
+    // Ten annotations, each drawing 4,000 dashes through a form: one bound for all of them.
+    let appearances = vec![(Object::Ref(appearance), [0.0, 0.0, 100.0, 100.0]); 10];
+    let mut work = crate::cover::Work { seen: 0, limit: 5000 };
+    let found = crate::cover::appearance_rects_within(&doc, &appearances, &mut work);
+    assert!(matches!(found, Err(TooManyOps)), "{:?}", found.map(|r| r.len()));
+    assert_eq!(work.seen, 5001);
+    // An appearance stream that draws itself.
+    let mut doc = Document::new_empty();
+    let own = doc.add(Stream::from_raw(Dict::new(), Vec::new()));
+    let resources: Dict = [(b"XObject".to_vec(), Object::Dict([(b"X".to_vec(), Object::Ref(own))].into_iter().collect()))].into_iter().collect();
+    let dict: Dict =
+        [(b"Subtype".to_vec(), name("Form")), (b"BBox".to_vec(), bbox()), (b"Resources".to_vec(), Object::Dict(resources))].into_iter().collect();
+    doc.set(own, Stream::from_raw(dict, b"/X Do\n".to_vec()));
+    let found = crate::cover::appearance_rects(&doc, &[(Object::Ref(own), [0.0, 0.0, 100.0, 100.0])]);
+    assert!(matches!(found, Err(TooDeep)), "{:?}", found.map(|r| r.len()));
+}
