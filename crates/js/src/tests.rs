@@ -2728,13 +2728,14 @@ fn hiding_and_showing_a_template_is_asked_for() {
 /// templates known: the hidden `More` is 50 by 60 and turned, and the run may change the pages.
 fn paged() -> DocInfo {
     let boxes = |w: f64, h: f64| [[0.0, 0.0, w, h]; 5];
+    let media = |w: f64, h: f64| [Some([0.0, 0.0, w, h]), None, None, None, None];
     DocInfo {
         num_pages: 2,
         page_boxes: vec![boxes(200.0, 300.0), boxes(210.0, 310.0)],
         page_rotations: vec![0, 0],
         template_pages: vec![
-            Some(crate::TemplatePage { hidden: true, at: None, boxes: boxes(50.0, 60.0), rotation: 90 }),
-            Some(crate::TemplatePage { hidden: false, at: Some(1), boxes: boxes(210.0, 310.0), rotation: 0 }),
+            Some(crate::TemplatePage { page: 5, at: None, written: media(50.0, 60.0), rotation: 90 }),
+            Some(crate::TemplatePage { page: 4, at: Some(1), written: media(210.0, 310.0), rotation: 0 }),
         ],
         template_edits: 3,
         ..templated()
@@ -2776,6 +2777,29 @@ fn the_pages_follow_the_template_requests_the_document_will_carry_out() {
     let mut one = one;
     one.template_pages[1].as_mut().unwrap().at = Some(0);
     assert_eq!(pages_seen(&one, &format!("{more} cover.hidden = true; see();")), "210@0");
+}
+
+/// A page with several names is shown and hidden under all of them, found by its object, and a
+/// request the document refuses (the other list has one of the names for another page) changes
+/// nothing the script reads.
+#[test]
+fn a_template_page_moves_under_every_name_it_has() {
+    let mut doc = paged();
+    let (more, cover) = (doc.template_pages[0].clone(), doc.template_pages[1].clone());
+    doc.templates = vec![("Less".into(), true), ("More".into(), true), ("Cover".into(), false), ("Front".into(), false)];
+    doc.template_pages = vec![more.clone(), more.clone(), cover.clone(), cover.clone()];
+    doc.template_edits = 9;
+    let read = "function hidden() { seen.push(['Less', 'More', 'Cover', 'Front'].map(function (n) { return getTemplate(n).hidden; }).join()); }";
+    let steps = "hidden(); getTemplate('More').hidden = false; hidden(); see(); getTemplate('Front').hidden = true; hidden(); see(); \
+        getTemplate('Less').hidden = false; getTemplate('Less').hidden = true; hidden(); see(); getTemplate('Cover').hidden = false; hidden();";
+    assert_eq!(
+        pages_seen(&doc, &format!("{read} {steps}")),
+        "true,true,false,false false,false,false,false 200,210,60@0 false,false,true,true 200,60@0 true,true,true,true 200@0 true,true,false,false"
+    );
+    // `Cover` names the hidden page too: neither page takes the name from the other.
+    doc.templates = vec![("Cover".into(), true), ("More".into(), true), ("Cover".into(), false), ("Front".into(), false)];
+    let steps = "getTemplate('More').hidden = false; hidden(); getTemplate('Front').hidden = true; hidden(); see();";
+    assert_eq!(pages_seen(&doc, &format!("{}{steps}", read.replace("'Less'", "'Cover'"))), "true,true,true,false true,true,true,false 200,210@0");
 }
 
 /// Only what the document will do is followed: nothing for a run that may not change the pages,

@@ -48,11 +48,14 @@ pub fn templates(doc: &Document) -> Vec<Template> {
 /// The page of a template: where it is among the document's pages, and what it measures as one.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TemplatePage {
+    /// The page itself: names with the same page are shown and hidden together.
+    pub page: ObjRef,
     /// Its 0-based place in the page tree, when it is there.
     pub at: Option<usize>,
-    /// Its effective boxes as a page of the document: media, crop, bleed, trim, art. A page kept
-    /// out of the tree is measured as it will be when shown or copied in ([`fallback_attributes`]).
-    pub boxes: [[f64; 4]; 5],
+    /// The boxes it has, or inherits where it stands: media, crop, bleed, trim, art. A page kept
+    /// out of the tree has its own only; without a media box it takes the first page's when it
+    /// is shown or copied in ([`fallback_attributes`]).
+    pub written: [Option<[f64; 4]>; 5],
     /// Its clockwise rotation: 0, 90, 180 or 270.
     pub rotation: i64,
 }
@@ -62,7 +65,7 @@ pub struct TemplatePage {
 /// to know the pages it will have (`this.numPages`, `getPageBox`) before it ends.
 pub fn template_pages(doc: &Document) -> Vec<Option<TemplatePage>> {
     let order = walk(doc).unwrap_or_default();
-    let fallback = fallback_attributes(&order);
+    let none = Dict::new();
     // Where each page is: looked up once for each name, whatever the pages are.
     let mut places: HashMap<ObjRef, usize> = HashMap::with_capacity(order.len());
     for (at, (page, _)) in order.iter().enumerate() {
@@ -71,12 +74,17 @@ pub fn template_pages(doc: &Document) -> Vec<Option<TemplatePage>> {
     let page = |page: ObjRef| {
         doc.get(page).as_dict()?;
         let at = places.get(&page).copied();
-        let inherited = at.and_then(|at| order.get(at)).map_or(&fallback, |(_, inherited)| inherited);
+        let inherited = at.and_then(|at| order.get(at)).map_or(&none, |(_, inherited)| inherited);
         let own = doc.get(page);
         let rotate = own.as_dict().and_then(|d| d.get(b"Rotate")).or_else(|| inherited.get(b"Rotate"));
         // As `pdfcraft_model::Page::rotation` reads it: a turn that is no multiple of 90 is none.
         let rotation = rotate.and_then(|o| look(doc, o).as_int()).unwrap_or(0).rem_euclid(360);
-        Some(TemplatePage { at, boxes: crate::boxes::effective_boxes(doc, page, inherited), rotation: if rotation % 90 == 0 { rotation } else { 0 } })
+        Some(TemplatePage {
+            page,
+            at,
+            written: crate::boxes::written_boxes(doc, page, inherited),
+            rotation: if rotation % 90 == 0 { rotation } else { 0 },
+        })
     };
     [&b"Templates"[..], b"Pages"].iter().flat_map(|tree| entries(doc, tree)).map(|(_, v)| page(v)).collect()
 }
@@ -327,10 +335,22 @@ fn template_page(doc: &Document, name: &str) -> Result<ObjRef, OrganizeError> {
         .ok_or_else(|| OrganizeError::Invalid(format!("the document has no template named {name}")))
 }
 
-/// What a page added to the tree inherits when it has no attributes of its own: those of the
-/// first page, so a template written without a media box still has one.
+/// What a page added to the tree takes when it has none of its own: the media box and the
+/// resources of the first page, so a template written without a media box still has one.
+///
+/// Guard: not the first page's rotation or crop box. A page without them is not turned and not
+/// cropped, and a page kept out of the tree inherits nothing: a page that was hidden came back
+/// turned, or cropped, when the first page was.
 fn fallback_attributes(order: &[(ObjRef, Dict)]) -> Dict {
-    order.first().map(|(_, inherited)| inherited.clone()).unwrap_or_default()
+    let mut attributes = Dict::new();
+    if let Some((_, first)) = order.first() {
+        for k in [&b"Resources"[..], b"MediaBox"] {
+            if let Some(v) = first.get(k) {
+                attributes.set(k.to_vec(), v.clone());
+            }
+        }
+    }
+    attributes
 }
 
 /// Put the fields of the widgets on `page` under a new field `outer`, holding one named

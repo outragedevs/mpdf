@@ -638,8 +638,7 @@ impl JsRunner {
         // And the page of each, for the pages a script sees after it has asked for one.
         let template_pages = pdfcraft_organize::template_pages(cos)
             .into_iter()
-            .zip(&templates)
-            .map(|(page, (_, hidden))| page.map(|p| pdfcraft_js::TemplatePage { hidden: *hidden, at: p.at, boxes: p.boxes, rotation: p.rotation }))
+            .map(|page| page.map(|p| pdfcraft_js::TemplatePage { page: field_object_id(p.page), at: p.at, written: p.written, rotation: p.rotation }))
             .collect();
         let doc = pdfcraft_js::DocInfo {
             file_name: file_name.to_string(),

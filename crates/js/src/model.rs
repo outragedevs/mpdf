@@ -200,18 +200,41 @@ pub struct DocInfo {
     pub layers: Vec<crate::Layer>,
 }
 
-/// The page of a page template (#1429), as the document has it when the script starts.
+/// The page of a page template (#1429), as the document has it when the script starts, and
+/// after that as the script's requests leave it ([`DocInfo::template_request`]).
 #[derive(Clone, Debug, PartialEq)]
 pub struct TemplatePage {
-    /// Whether the document lists the template as hidden.
-    pub hidden: bool,
+    /// The page object ([`FieldState::object_id`] names fields the same way). Two names with
+    /// the same object are names of one page, which is shown and hidden under all of them.
+    pub page: u64,
     /// The page's 0-based place among the document's pages, when it is one of them.
     pub at: Option<usize>,
-    /// Its effective boxes as a page of the document, ordered as [`DocInfo::page_boxes`].
-    pub boxes: [[f64; 4]; 5],
+    /// The boxes it has of its own, or inherits where it stands: media, crop, bleed, trim, art.
+    pub written: [Option<[f64; 4]>; 5],
     /// Its clockwise rotation: 0, 90, 180 or 270.
     pub rotation: i64,
 }
+
+impl TemplatePage {
+    /// Its effective boxes as a page of a document whose first page has the media box `first`:
+    /// a page without one takes that. Ordered as [`DocInfo::page_boxes`], and worked out as the
+    /// document does (`pdfcraft_organize::page_boxes`): the crop box is the media box unless it
+    /// has one, the others the crop box, and none reaches out of the media box.
+    fn boxes(&self, first: [f64; 4]) -> [[f64; 4]; 5] {
+        let [media, crop, bleed, trim, art] = self.written;
+        let media = media.unwrap_or(first);
+        let within = |b: Option<[f64; 4]>| {
+            let b = b?;
+            let r = [b[0].max(media[0]), b[1].max(media[1]), b[2].min(media[2]), b[3].min(media[3])];
+            (r[2] > r[0] && r[3] > r[1]).then_some(r)
+        };
+        let crop = within(crop).unwrap_or(media);
+        [media, crop, within(bleed).unwrap_or(crop), within(trim).unwrap_or(crop), within(art).unwrap_or(crop)]
+    }
+}
+
+/// The media box of a page that has none, and no first page to take one from.
+const DEFAULT_MEDIA: [f64; 4] = [0.0, 0.0, 612.0, 792.0];
 
 impl DocInfo {
     /// Make the pages what they will be once the document has carried out `request`, a
@@ -224,63 +247,116 @@ impl DocInfo {
     /// supported and adds none; showing what is shown, hiding what is hidden and hiding the last
     /// page change nothing. The current page keeps its number, held to the last page.
     ///
-    /// `Template.hidden` follows the same way: it reads what the script set only where the
-    /// document will show or hide the page, and stays as it was for a request that is refused,
-    /// past the limit, or for a page the document cannot show or hide.
+    /// A page is shown or hidden under every name it has, as in the document: the names move
+    /// with the page, found by its object. `Template.hidden` follows the same way: it reads what
+    /// the script set only where the document will show or hide the page, and stays as it was
+    /// for a request that is refused (a name of the page that the other list has for another
+    /// page), past the limit, or for a page the document cannot show or hide.
     pub(crate) fn template_request(&mut self, request: &Request) {
-        let (name, hidden) = match request {
-            Request::SpawnTemplate { overlay: true, .. } => return,
-            Request::SpawnTemplate { name, .. } => (name, None),
-            Request::SetTemplateHidden { name, hidden } => (name, Some(*hidden)),
-            _ => return,
-        };
+        if !matches!(request, Request::SpawnTemplate { overlay: false, .. } | Request::SetTemplateHidden { .. }) {
+            return;
+        }
         // Every such request counts against the limit, whether or not it changes anything.
         let Some(left) = self.template_edits.checked_sub(1) else { return };
         self.template_edits = left;
-        let Some(index) = self.templates.iter().position(|(n, _)| n == name) else { return };
-        let Some(Some(template)) = self.template_pages.get(index).cloned() else { return };
-        // Whether the page lists run alongside the count (a document read without them has none).
-        let listed = self.page_boxes.len() == self.num_pages && self.page_rotations.len() == self.num_pages;
-        let (added, removed) = match (request, hidden) {
-            (Request::SpawnTemplate { page, .. }, _) => (Some((*page).min(self.num_pages)), None),
-            (_, Some(false)) if template.hidden && template.at.is_none() => (Some(self.num_pages), None),
-            (_, Some(true)) if !template.hidden && self.num_pages > 1 => (None, template.at.filter(|at| *at < self.num_pages)),
-            _ => (None, None),
-        };
-        if let Some(at) = added {
-            if listed {
-                self.page_boxes.insert(at, template.boxes);
-                self.page_rotations.insert(at, template.rotation);
+        match request {
+            Request::SpawnTemplate { name, page, .. } => {
+                // A hidden template of the name before a visible page of it, as they are listed.
+                let Some(Some(template)) = self.templates.iter().position(|(n, _)| n == name).and_then(|i| self.template_pages.get(i)).cloned()
+                else {
+                    return;
+                };
+                self.add_page((*page).min(self.num_pages), &template);
             }
-            self.num_pages = self.num_pages.saturating_add(1);
-            for other in self.template_pages.iter_mut().flatten() {
-                other.at = other.at.map(|p| if p >= at { p.saturating_add(1) } else { p });
-            }
-            if hidden.is_some()
-                && let Some(Some(shown)) = self.template_pages.get_mut(index)
-            {
-                (shown.hidden, shown.at) = (false, Some(at));
-                if let Some(listed) = self.templates.get_mut(index) {
-                    listed.1 = false;
-                }
+            Request::SetTemplateHidden { name, hidden } => self.show_template(name, *hidden),
+            _ => {}
+        }
+    }
+
+    /// Whether the page lists run alongside the count (a document read without them has none).
+    fn pages_listed(&self) -> bool {
+        self.page_boxes.len() == self.num_pages && self.page_rotations.len() == self.num_pages
+    }
+
+    /// A page like `template`'s stands at `at` (at most the page count) from here on.
+    fn add_page(&mut self, at: usize, template: &TemplatePage) {
+        if self.pages_listed() {
+            let first = self.page_boxes.first().map_or(DEFAULT_MEDIA, |boxes| boxes[0]);
+            self.page_boxes.insert(at, template.boxes(first));
+            self.page_rotations.insert(at, template.rotation);
+        }
+        self.num_pages = self.num_pages.saturating_add(1);
+        for other in self.template_pages.iter_mut().flatten() {
+            other.at = other.at.map(|p| if p >= at { p.saturating_add(1) } else { p });
+        }
+    }
+
+    /// Show or hide the page of the template `name`, if the document will.
+    fn show_template(&mut self, name: &str, hidden: bool) {
+        if self.templates.len() != self.template_pages.len() {
+            return;
+        }
+        // Looked for where the document looks: among the names it would move from. A name in
+        // the other list only is shown (or hidden) already.
+        let asked = self.templates.iter().position(|(n, was)| *was != hidden && n == name);
+        let Some(Some(template)) = asked.and_then(|i| self.template_pages.get(i)).cloned() else { return };
+        if hidden != template.at.is_some() || (hidden && self.num_pages <= 1) {
+            return;
+        }
+        // All of the page's names move, or none: one the other list has for another page is
+        // not taken over.
+        let same = |page: &Option<TemplatePage>| page.as_ref().is_some_and(|p| p.page == template.page);
+        let mut moving = std::collections::HashSet::new();
+        let mut there = std::collections::HashSet::new();
+        let listed = || self.templates.iter().zip(&self.template_pages);
+        for ((alias, was), page) in listed() {
+            if *was != hidden && same(page) {
+                moving.insert(alias.as_str());
             }
         }
-        if let Some(at) = removed {
-            if listed {
+        for ((alias, was), page) in listed() {
+            if *was == hidden && moving.contains(alias.as_str()) {
+                if !same(page) {
+                    return;
+                }
+                there.insert(alias.clone());
+            }
+        }
+        // The names as they will be listed: the hidden ones first, and each once.
+        let (mut first, mut last) = (Vec::new(), Vec::new());
+        for ((alias, was), page) in std::mem::take(&mut self.templates).into_iter().zip(std::mem::take(&mut self.template_pages)) {
+            let moves = was != hidden && same(&page);
+            if moves && !there.insert(alias.clone()) {
+                continue;
+            }
+            let now = if moves { hidden } else { was };
+            if now { &mut first } else { &mut last }.push(((alias, now), page));
+        }
+        (self.templates, self.template_pages) = first.into_iter().chain(last).unzip();
+        let gone = template.at.filter(|at| *at < self.num_pages);
+        let shown = if let (true, Some(at)) = (hidden, gone) {
+            if self.pages_listed() {
                 self.page_boxes.remove(at);
                 self.page_rotations.remove(at);
             }
             self.num_pages = self.num_pages.saturating_sub(1);
-            if let Some(Some(gone)) = self.template_pages.get_mut(index) {
-                (gone.hidden, gone.at) = (true, None);
-            }
-            if let Some(listed) = self.templates.get_mut(index) {
-                listed.1 = true;
-            }
             for other in self.template_pages.iter_mut().flatten() {
                 other.at = other.at.map(|p| if p > at { p.saturating_sub(1) } else { p });
             }
             self.page = self.page.min(self.num_pages.saturating_sub(1));
+            None
+        } else {
+            let at = self.num_pages;
+            // It keeps the media box it takes now when it is hidden again.
+            let first = self.pages_listed().then(|| self.page_boxes.first()).flatten().map(|boxes| boxes[0]);
+            self.add_page(at, &template);
+            for page in self.template_pages.iter_mut().flatten().filter(|p| p.page == template.page) {
+                page.written[0] = page.written[0].or(first);
+            }
+            Some(at)
+        };
+        for page in self.template_pages.iter_mut().flatten().filter(|p| p.page == template.page) {
+            page.at = shown;
         }
     }
 }

@@ -77,6 +77,9 @@ fn clip(a: [f64; 4], b: [f64; 4]) -> Option<[f64; 4]> {
     (r[2] > r[0] && r[3] > r[1]).then_some(r)
 }
 
+/// The media box of a page that has none that can be read.
+const DEFAULT_MEDIA: [f64; 4] = [0.0, 0.0, 612.0, 792.0];
+
 /// The effective boxes of every page: media, crop, bleed, trim, art.
 pub fn page_boxes(doc: &Document) -> Result<Vec<[[f64; 4]; 5]>, OrganizeError> {
     Ok(walk(doc)?.iter().map(|(page, inherited)| effective_boxes(doc, *page, inherited)).collect())
@@ -87,10 +90,26 @@ pub(crate) fn effective_boxes(doc: &Document, page: pdfcraft_cos::ObjRef, inheri
     let obj = doc.get(page);
     let d = obj.as_dict().cloned().unwrap_or_default();
     let own = |k: &[u8]| rect_of(d.get(k).or_else(|| inherited.get(k)), doc);
-    let media = own(b"MediaBox").unwrap_or([0.0, 0.0, 612.0, 792.0]);
+    let media = own(b"MediaBox").unwrap_or(DEFAULT_MEDIA);
     let crop = own(b"CropBox").and_then(|c| clip(c, media)).unwrap_or(media);
     let child = |k: &[u8]| rect_of(d.get(k), doc).and_then(|c| clip(c, media)).unwrap_or(crop);
     [media, crop, child(b"BleedBox"), child(b"TrimBox"), child(b"ArtBox")]
+}
+
+/// The boxes `page` is written with (media, crop, bleed, trim, art), or inherits from
+/// `inherited`: not clipped, and none where it has none. A media box that can't be read counts
+/// as the default one, as [`effective_boxes`] reads it.
+pub(crate) fn written_boxes(doc: &Document, page: pdfcraft_cos::ObjRef, inherited: &pdfcraft_cos::Dict) -> [Option<[f64; 4]>; 5] {
+    let obj = doc.get(page);
+    let own = |k: &[u8]| obj.as_dict().and_then(|d| d.get(k));
+    let media = own(b"MediaBox").or_else(|| inherited.get(b"MediaBox"));
+    [
+        media.map(|_| rect_of(media, doc).unwrap_or(DEFAULT_MEDIA)),
+        rect_of(own(b"CropBox").or_else(|| inherited.get(b"CropBox")), doc),
+        rect_of(own(b"BleedBox"), doc),
+        rect_of(own(b"TrimBox"), doc),
+        rect_of(own(b"ArtBox"), doc),
+    ]
 }
 
 /// Set a box on `pages` (0-based). Margins apply to each page's own media box.

@@ -240,6 +240,28 @@ fn a_hidden_page_keeps_what_it_inherited() {
     assert_eq!(templates(&doc), [Template { name: "Cover".into(), hidden: true }]);
 }
 
+/// A page that is hidden and shown again looks as it did: the first page's rotation and crop
+/// box are not its own, though a page without a media box takes the first page's.
+#[test]
+fn a_shown_page_is_not_turned_or_cropped_like_the_first() {
+    let mut doc = build(&[
+        "<< /Type /Catalog /Pages 2 0 R /Names << /Pages << /Names [(Cover) 4 0 R] >> /Templates << /Names [(Bare) 5 0 R] >> >> >>",
+        "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 /MediaBox [0 0 200 300] >>",
+        "<< /Type /Page /Parent 2 0 R /Rotate 90 /CropBox [10 10 110 210] >>",
+        "<< /Type /Page /Parent 2 0 R >>",
+        "<< /Type /Template >>",
+    ]);
+    let as_first = crate::page_boxes(&doc).unwrap()[1];
+    set_template_hidden(&mut doc, "Cover", true).unwrap();
+    set_template_hidden(&mut doc, "Cover", false).unwrap();
+    assert_eq!(spawn_template(&mut doc, "Bare", 9, true).unwrap(), 2);
+    for page in [1, 2] {
+        assert_eq!(crate::page_boxes(&doc).unwrap()[page], as_first);
+        let turned = pdfcraft_model::pages(&doc)[page].rotation(&doc);
+        assert_eq!(turned, 0);
+    }
+}
+
 /// Hiding a visible page takes it out of the page tree, so the page labels (ranges of page
 /// indices) move up with the pages after it, as when a page is deleted: of `i, ii, A-1, A-2`
 /// without the second page, the first body page is still `A-1`. Showing it again puts it last,

@@ -354,3 +354,73 @@ fn the_document_scripts_get_none_of_the_rights_of_the_script_that_started_them()
     assert_eq!(out.alerts.iter().map(|a| a.text.as_str()).collect::<Vec<_>>(), ["Hello"]);
     assert_eq!(out.requests, [pdfcraft_engine::js::Request::Zoom(200.0)]);
 }
+
+/// Three pages, the first turned and cropped: the first named `Alpha`, the second `Cover`,
+/// `Front` and (in UTF-16) `Title`. Hidden: `More` and `Less`, one page without any box, and
+/// `Own`, a page with its own media and crop box. `Twice` names the third page in both lists,
+/// `Taken` a hidden page in one and the first page in the other, and `Taking` the same hidden page.
+fn aliases() -> Vec<u8> {
+    pdf(&[
+        "<< /Type /Catalog /Pages 2 0 R /Names << /Pages 6 0 R /Templates 7 0 R >> >>",
+        "<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R] /Count 3 /MediaBox [0 0 200 300] >>",
+        "<< /Type /Page /Parent 2 0 R /Rotate 90 /CropBox [10 10 110 210] >>",
+        "<< /Type /Page /Parent 2 0 R >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 500] >>",
+        "<< /Names [(Alpha) 3 0 R (Cover) 4 0 R (Front) 4 0 R (Taken) 3 0 R <FEFF005400690074006C0065> 4 0 R (Twice) 5 0 R] >>",
+        "<< /Names [(Less) 8 0 R (More) 8 0 R (Own) 9 0 R (Taken) 10 0 R (Taking) 10 0 R (Twice) 5 0 R] >>",
+        "<< /Type /Template >>",
+        "<< /Type /Template /MediaBox [0 0 50 60] /CropBox [5 5 70 40] >>",
+        "<< /Type /Template /MediaBox [0 0 80 90] >>",
+    ])
+}
+
+/// What a script reads of the pages and templates after it asked for changes is what the
+/// document has once they are made: for a page under each of its names, for pages that move
+/// through others' requests, and for what the document leaves as it is. It used to change only
+/// the one name that was asked for.
+#[test]
+fn what_a_script_reads_after_its_requests_is_what_the_document_then_has() {
+    let see = "var w = []; for (var i = 0; i < numPages; i++) w.push(getPageBox('Media', i) + '/' + getPageBox('Crop', i)); \
+        var h = []; ['Alpha', 'Cover', 'Front', 'Title', 'More', 'Less', 'Own', 'Taken', 'Taking', 'Twice'].forEach(function (n) { \
+        var t = getTemplate(n); h.push(n + '=' + (t === null ? null : t.hidden)); }); \
+        console.println(numPages + ' | ' + w.join(' ') + ' | ' + h.join(' '));";
+    let hide = |name: &str| format!("getTemplate('{name}').hidden = true;");
+    let show = |name: &str| format!("getTemplate('{name}').hidden = false;");
+    let spawn = |name: &str, at: usize| format!("getTemplate('{name}').spawn({at}, true, false);");
+    let runs: Vec<Vec<String>> = vec![
+        vec![hide("Cover")],
+        vec![hide("Front")],
+        vec![hide("Title"), hide("Cover")],
+        // Hidden by one name and shown again by another: last, and not turned or cropped.
+        vec![hide("Cover"), show("Title")],
+        vec![hide("Cover"), show("Front"), hide("Title")],
+        vec![show("More")],
+        vec![show("Less"), hide("More"), show("More")],
+        // A page without a box takes the first page's as it is then.
+        vec![spawn("Own", 0), show("More"), spawn("Less", 0)],
+        vec![hide("Twice"), show("Twice")],
+        vec![hide("Twice"), hide("Cover"), spawn("Front", 1), spawn("Twice", 9)],
+        // Where the pages stand follows the copies and the pages that left before them.
+        vec![spawn("More", 0), hide("Cover"), spawn("Own", 1), show("Own"), hide("Own")],
+        // Refused alone by nothing: shown already, hidden already.
+        vec![show("Cover"), hide("More")],
+    ];
+    for steps in runs {
+        let mut s = Session::new();
+        let id = s.open("aliases.pdf", None, Arc::new(aliases()), None).expect("opens");
+        let steps = steps.concat();
+        let o = s.run_javascript(id, &format!("{steps} {see}"), None).unwrap_or_else(|e| panic!("{steps}: {e}"));
+        assert_eq!(o.error, None, "{steps}");
+        let after = s.run_javascript(id, see, None).unwrap();
+        assert_eq!(o.console, after.console, "{steps}");
+    }
+    // A name of the page that the other list has for another page: the document refuses it.
+    let mut s = Session::new();
+    let id = s.open("aliases.pdf", None, Arc::new(aliases()), None).expect("opens");
+    let before = s.run_javascript(id, see, None).unwrap().console;
+    for refused in [hide("Alpha"), show("Taking")] {
+        let said = s.run_javascript(id, &refused, None);
+        assert!(said.is_err_and(|e| e.to_string().contains("Taken")), "{refused}");
+        assert_eq!(s.run_javascript(id, see, None).unwrap().console, before, "{refused}");
+    }
+}
