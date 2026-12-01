@@ -1788,6 +1788,40 @@ fn a_tiff_transparency_mask_is_not_a_page() {
     assert!(matches!(from_images(&[("mask.tif".into(), only_mask)]), Err(CreateError::Image(_, m)) if m.contains("no full-resolution image")));
 }
 
+/// A picture kept in a SubIFD goes with the page that lists it (a preview, an original) and is
+/// not a page, even when nothing flags it as reduced or as a mask: the pages are the main
+/// chain's, which is also what the codec's own page count says.
+#[test]
+fn a_picture_in_an_unflagged_tiff_sub_ifd_is_not_a_page() {
+    let mut aux = craft_tiff::IfdBuilder::new()
+        .with(craft_tiff::tags::IMAGE_WIDTH, craft_tiff::Value::Long(vec![8]))
+        .with(craft_tiff::tags::IMAGE_LENGTH, craft_tiff::Value::Long(vec![8]))
+        .with(craft_tiff::tags::BITS_PER_SAMPLE, craft_tiff::Value::Short(vec![8]))
+        .with(craft_tiff::tags::COMPRESSION, craft_tiff::Value::Short(vec![1]))
+        .with(craft_tiff::tags::PHOTOMETRIC, craft_tiff::Value::Short(vec![1]))
+        .with(craft_tiff::tags::SAMPLES_PER_PIXEL, craft_tiff::Value::Short(vec![1]));
+    aux.set_image(craft_tiff::ImageData::Strips { rows_per_strip: 8, strips: vec![vec![7; 8 * 8]] });
+    let mut first = gray_tiff_ifd();
+    first.add_sub_ifd(aux);
+    let tif = craft_tiff::TiffWriter::new(craft_tiff::ByteOrder::Little, false).write(&[first, gray_tiff_ifd()]).unwrap();
+    let info = craft_image_codecs::tiff_info(&tif).unwrap();
+    assert_eq!(info.pages.len(), 3, "the fixture has the SubIFD");
+    assert!(
+        info.pages[1].parent == Some(0) && info.pages[1].kind == craft_image_codecs::TiffPageKind::Page,
+        "unflagged, so it reads as full resolution"
+    );
+    assert_eq!(tiff_document_pages(&info).count(), info.page_count(), "one count, the codec's");
+    let doc = reopen(&from_images(&[("aux.tif".into(), tif)]).unwrap());
+    assert_eq!(pages(&doc).len(), 2, "the two pages of the main chain");
+    for page in 0..2 {
+        assert_eq!(
+            (image_of(&doc, page).int(b"Width"), image_of(&doc, page).int(b"Height")),
+            (Some(64), Some(64)),
+            "page {page}, not the 8×8 picture"
+        );
+    }
+}
+
 /// A one-pixel GIF on a `w`×`h` logical screen: the decoder paints it on a canvas that size.
 fn gif_on_screen(w: u16, h: u16) -> Vec<u8> {
     let mut gif = b"GIF89a".to_vec();

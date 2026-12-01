@@ -563,6 +563,17 @@ fn tiff_page_is_bilevel(bytes: &[u8], ifd_offset: u64) -> bool {
     bits.len() == 1 && bits[0] == 1
 }
 
+/// The directories of a TIFF that are pages of the document, each with its index in
+/// `info.pages`: the full-resolution images of the main chain, which is what
+/// [`craft_image_codecs::TiffInfo::page_count`] counts. A reduced-resolution copy repeats a page,
+/// a transparency mask (NewSubfileType bit 2) belongs to another image (it is not applied to
+/// that image yet), and a SubIFD holds something that goes with the directory listing it (a
+/// preview, a raw original), whatever its subfile type says: none of them is a page. Counting
+/// the pages and converting them both go through here, so the two can't disagree.
+fn tiff_document_pages(info: &craft_image_codecs::TiffInfo) -> impl Iterator<Item = (usize, &craft_image_codecs::TiffPage)> {
+    info.pages.iter().enumerate().filter(|(_, p)| p.parent.is_none() && p.kind == craft_image_codecs::TiffPageKind::Page)
+}
+
 /// The first `wanted` pages of a TIFF (multi-page scans become multi-page PDFs).
 fn tiff_pages(name: &str, bytes: &[u8], wanted: usize) -> Result<Vec<Embedded>, CreateError> {
     tiff_pages_within(name, bytes, wanted, MAX_DECODED_TOTAL)
@@ -580,7 +591,7 @@ fn tiff_pages_within(name: &str, bytes: &[u8], wanted: usize, budget: usize) -> 
     // A directory list that ends early (an unreadable directory, a cycle, a limit) holds only the
     // pages before the damage. Converting those as if they were the whole file would drop the rest
     // without a word, so that is refused unless fewer pages than the readable ones are asked for.
-    let readable = info.pages.iter().filter(|p| p.kind == craft_image_codecs::TiffPageKind::Page).count();
+    let readable = tiff_document_pages(&info).count();
     if !info.complete && wanted > readable {
         return Err(bad(format!(
             "the TIFF's list of pages is damaged: only {readable} page{} could be read, so the file was not converted",
@@ -589,15 +600,9 @@ fn tiff_pages_within(name: &str, bytes: &[u8], wanted: usize, budget: usize) -> 
     }
     let mut out = Vec::new();
     let mut kept = 0usize;
-    for (idx, p) in info.pages.iter().enumerate() {
+    for (idx, p) in tiff_document_pages(&info) {
         if out.len() >= wanted {
             break;
-        }
-        // Only full-resolution images are pages: a reduced-resolution copy repeats one, and a
-        // transparency mask (NewSubfileType bit 2) belongs to another image and has no page of
-        // its own (it is not applied to that image yet).
-        if p.kind != craft_image_codecs::TiffPageKind::Page {
-            continue;
         }
         let img = craft_image_codecs::decode_tiff_page(bytes, idx, &opts).map_err(|e| bad(e.to_string()))?;
         let (w, h) = (img.width(), img.height());
