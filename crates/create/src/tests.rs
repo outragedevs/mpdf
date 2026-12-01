@@ -3415,6 +3415,41 @@ fn a_jpeg_leaves_its_metadata_behind_and_keeps_its_picture() {
     assert_eq!(scan(&embedded.data), scan(&photo[..photo.len() - b"Erika Mustermann's video".len()]));
 }
 
+/// A JPEG's ICC chunks can hold more than the profile: the profile says how long it is, and what
+/// follows that end inside the last chunk is read by nothing. It stays out of both copies the
+/// PDF has of the profile, the chunks in the embedded JPEG and the image's colour space, for a
+/// photo embedded as stored and for one that is encoded again.
+#[test]
+fn bytes_behind_a_jpegs_icc_profile_stay_out_of_both_copies_in_the_pdf() {
+    const MARKER: &[u8] = b"Erika Mustermann, Am Obermarkt 1, Freiberg";
+    let profile = icc_profile(b"RGB ");
+    let ridden = [&profile[..], MARKER].concat();
+    let turned = {
+        let plain = oriented_jpeg(craft_image_codecs::ChannelLayout::Rgb, 6, 144);
+        let icc = jpeg_segment(0xE2, &[b"ICC_PROFILE\0\x01\x01".as_slice(), &ridden].concat());
+        // oriented_jpeg: SOI, an 18-byte JFIF APP0, its Exif APP1 (the turn), the rest.
+        let after_exif = 22 + usize::from(u16::from_be_bytes([plain[22], plain[23]]));
+        [&plain[..after_exif], &icc, &plain[after_exif..]].concat()
+    };
+    assert!(matches!(crate::upright_image::upright(&turned).0, std::borrow::Cow::Owned(_)), "the fixture is turned");
+    for (what, photo) in [("as stored", private_jpeg(&ridden)), ("encoded again", turned)] {
+        assert!(has(&photo, MARKER), "{what}: the fixture carries the marker");
+        assert_eq!(probe_jpeg(&photo).unwrap().icc, Some(ridden.clone()), "{what}: inside the profile's chunk");
+        let doc = reopen(&from_images(&[("photo.jpg".into(), photo)]).unwrap());
+        let image = image_of(&doc, 0);
+        let (_, _, colour_space, _) = icc_of(&doc, &image).unwrap();
+        assert_eq!(colour_space, profile, "{what}: the colour space is the profile as long as it says it is");
+        let embedded = &extract_images(&doc, &[0], 0).images[0];
+        assert!(!has(&embedded.data, MARKER), "{what}: the marker is in the embedded JPEG");
+        // The JPEG's stream is stored as it is, so a marker in it would show in the file.
+        let saved = write_full(&doc, &SaveOptions::default()).unwrap();
+        assert!(!has(&saved, MARKER), "{what}: the marker is in the PDF");
+    }
+    // As stored, the JPEG still carries the profile, now ending where it says.
+    let doc = reopen(&from_images(&[("photo.jpg".into(), private_jpeg(&ridden))]).unwrap());
+    assert_eq!(probe_jpeg(&extract_images(&doc, &[0], 0).images[0].data).unwrap().icc, Some(profile));
+}
+
 /// A turned photo is encoded again, and the encoder writes no profile: the page showed a
 /// wide-gamut RGB or a press CMYK photo in device colours. EXIF and XMP still stay behind.
 #[test]

@@ -143,9 +143,12 @@ struct Embedded {
 }
 
 /// `profile` when it can tag an image of `n` colour components: an ICC header (`acsp`) whose
-/// colour space is grey, RGB or CMYK to match. Anything else is left out, and the image keeps
-/// its device colour space.
+/// colour space is grey, RGB or CMYK to match, as long as the profile says it is
+/// ([`jpeg_metadata::declared_profile`]: what a file holds behind its profile's end is no part
+/// of the profile and stays out of the PDF). Anything else is left out, and the image keeps its
+/// device colour space.
 fn icc_for(profile: Vec<u8>, n: usize) -> Option<Vec<u8>> {
+    let profile = jpeg_metadata::declared_profile(profile)?;
     let space: &[u8] = match n {
         1 => b"GRAY",
         3 => b"RGB ",
