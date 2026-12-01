@@ -330,7 +330,7 @@ fn stranded_bar(view: &mut DocView, ui: &mut egui::Ui, t: &Tokens) {
         shown.push('…');
     }
     let text = crate::i18n::fmt(
-        tl!("What you were typing on was removed through the other view of this document, so your text was not added to the document: “{text}”"),
+        tl!("What you were typing on was removed or could no longer be identified, so your text was not added to the document: “{text}”"),
         &[("text", &shown)],
     );
     let (mut copy, mut dismiss) = (false, false);

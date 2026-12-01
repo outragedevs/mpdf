@@ -912,6 +912,7 @@ impl PdfCraftApp {
                 self.session.set_reading_colors(id, self.reading_colors);
                 let Some(doc) = self.session.get(id) else { return };
                 let mut view = crate::DocView::new(id, &doc.info, self.view_defaults);
+                view.know_pages(doc);
                 if self.full_screen {
                     view.enter_presentation();
                 }

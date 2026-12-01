@@ -433,6 +433,7 @@ impl Session {
             js_zoom: 100.0,
             js_page: 0,
             js_view_told: false,
+            numbering: Default::default(),
             live: Default::default(),
             xfa,
             xfa_template: None,

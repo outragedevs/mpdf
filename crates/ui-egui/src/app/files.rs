@@ -399,7 +399,8 @@ impl PdfCraftApp {
                 None
             };
         }
-        let view = DocView::new(id, &doc.info, self.view_defaults);
+        let mut view = DocView::new(id, &doc.info, self.view_defaults);
+        view.know_pages(doc);
         self.views.push(view);
         if activate {
             self.active = Some(self.views.len() - 1);

@@ -30,16 +30,6 @@ fn new_text_typed(v: &crate::DocView) -> bool {
     v.content.draft.as_ref().is_some_and(|d| d.index.is_none() && !d.text.trim().is_empty())
 }
 
-/// Clear an unfinished page-anchored drawing or composer when a page edit shifts or removes `page`.
-fn clear_shifted_page_comment_state(view: &mut crate::DocView, shifted_from: usize) {
-    if matches!(view.comments.gesture, Some(crate::comments::Gesture::Draw { page, .. }) if page >= shifted_from) {
-        view.comments.gesture = None;
-    }
-    if view.comments.composer.as_ref().is_some_and(|c| !matches!(c.kind, crate::comments::ComposerKind::Edit(_)) && c.page >= shifted_from) {
-        view.comments.composer = None;
-    }
-}
-
 /// Keeps the pages (or comment) the user acted on selected, where they now are. `annots_before`
 /// is the page's annotations before a delete or a paste of comments (empty for other edits);
 /// `across_pages`, for markup on a text selection across pages, the page that selection ends on.
@@ -53,25 +43,19 @@ fn select_after_edit(
 ) {
     match edit {
         Edit::MovePages { pages, to } => {
-            clear_shifted_page_comment_state(view, 0);
             let n = pages.iter().collect::<std::collections::BTreeSet<_>>().len();
             let to = (*to).min(info.pages.len() - n);
             view.select_pages(&(to..to + n).collect::<Vec<_>>());
         }
         Edit::DuplicatePages { pages, at: Some(at) } => {
-            clear_shifted_page_comment_state(view, *at);
             let n = pages.iter().collect::<std::collections::BTreeSet<_>>().len();
             let at = (*at).min(info.pages.len().saturating_sub(n));
             view.select_pages(&(at..at + n).collect::<Vec<_>>());
         }
         Edit::InsertBlankPage { at, .. } => {
-            clear_shifted_page_comment_state(view, *at);
             view.select_pages(&[(*at).min(info.pages.len() - 1)]);
         }
-        Edit::DeletePages { pages } => {
-            if let Some(&first) = pages.iter().min() {
-                clear_shifted_page_comment_state(view, first);
-            }
+        Edit::DeletePages { .. } => {
             view.select_pages(&[]);
         }
         // A stroke drawn with the pen stays unselected, so the selection box and
@@ -250,8 +234,12 @@ impl PdfCraftApp {
                     .filter(|_| doc.info.pages.len() == page_count_before && doc.xfa.is_some() == had_xfa && doc.xfa.is_none() && is_form_edit(&edit))
                     .map(|before| form_edit_pages(&before, &doc.form));
                 let one_page = comment_page(&edit).or_else(|| content_page(&edit));
-                if signatures_before.is_some_and(|before| crate::canvas::signature_states_changed(&before, &doc.signatures)) {
-                    signatures_changed_after_edit(view, &edit, info, &annots_before, form_edit.map(|(_, u)| u), one_page);
+                // Whether pages moved, and everything the view holds with them ([`crate::DocView::adopt`]).
+                let moved = view.catch_up(doc);
+                if moved {
+                    // Every page is drawn again, and what the view holds went with its page.
+                } else if signatures_before.is_some_and(|before| crate::canvas::signature_states_changed(&before, &doc.signatures)) {
+                    signatures_changed_after_edit(view, &edit, doc, &annots_before, form_edit.map(|(_, u)| u), one_page);
                 } else if let Some(page) = one_page {
                     // Comment and content edits change one page: keep every other raster.
                     one_page_changed(view, &edit, page, &annots_before, info);
@@ -267,14 +255,15 @@ impl PdfCraftApp {
                     }
                     view.comments.document_changed(info);
                 } else {
-                    view.document_changed(info);
+                    view.adopt(doc);
                 }
                 if matches!(edit, Edit::AddAnnotation(_)) || across_pages.is_some() {
                     view.comments.comment_added();
                 }
                 // A deletion moves the pop-ups' state with its comments (`annotation_deleted`).
-                if !matches!(edit, Edit::DeleteAnnotation { .. }) {
-                    view.comments.popups_after_edit(&popups_before, &info.annotations);
+                // With the pages moved they went with their pages.
+                if !moved && !matches!(edit, Edit::DeleteAnnotation { .. }) {
+                    view.comments.popups_after_edit(&popups_before, &info.annotations, &mut view.stranded);
                 }
                 // Keep the pages the user acted on selected, where they now are.
                 select_after_edit(view, &edit, info, &annots_before, self.quick_tool, across_pages);
@@ -426,9 +415,11 @@ impl PdfCraftApp {
                 if let Some(doc) = self.session.get(id)
                     && let Some(view) = self.views.get_mut(i)
                 {
-                    view.document_changed(&doc.info);
+                    view.adopt(doc);
                     view.picked_image = None;
                     if let Some((page, target, ambiguous_before)) = target_image {
+                        // The step may have moved the page, and the selection with it.
+                        let page = view.image_selection.as_ref().map_or(page, |s| s.page);
                         let page_images = doc.page_images(page);
                         re_resolve_image_selection(view, page, &target, ambiguous_before, &page_images);
                     } else if had_selection {
@@ -437,7 +428,7 @@ impl PdfCraftApp {
                 }
                 if let Some(view) = self.views.get_mut(i) {
                     view.comments.selected = None;
-                    view.comments.history_stepped();
+                    view.comments.history_stepped(&mut view.stranded);
                 }
                 if label == (Edit::ApplyRedactions { pages: None }).label() {
                     // Counted for the document: the step may be undone in another tab of it than
@@ -660,7 +651,7 @@ impl PdfCraftApp {
         {
             for (j, v) in self.views.iter_mut().enumerate() {
                 if j != k && v.id == id {
-                    v.document_changed(&doc.info);
+                    v.adopt(doc);
                 }
             }
         }
@@ -704,7 +695,7 @@ impl PdfCraftApp {
             if turn == 0 { Ok(1) } else { self.session.apply(id, Edit::RotatePages { pages: vec![done.page], degrees: turn }).map(|()| 2) }
         });
         if let (Some(doc), Some(view)) = (self.session.get(id), self.views.get_mut(i)) {
-            view.document_changed(&doc.info);
+            view.adopt(doc);
             if let Some(d) = view.camera_done.as_mut() {
                 match result {
                     Ok(steps) => {
@@ -748,7 +739,7 @@ impl PdfCraftApp {
             Ok(()) => {
                 // The tool stays open with the clean-up slider, rotate, crop and organize.
                 if let (Some(doc), Some(view)) = (self.session.get(id), self.views.get_mut(i)) {
-                    view.document_changed(&doc.info);
+                    view.adopt(doc);
                     view.camera = None;
                     view.camera_done =
                         Some(crate::camera_ui::CameraDone { page: q.page, corners, look, level, applied: (look, level), turns: 0, steps: 1 });
@@ -1145,7 +1136,7 @@ impl PdfCraftApp {
             && let Some(view) = self.asking_tab(id).and_then(|i| self.views.get_mut(i))
         {
             // The tab in use: `sync_views` brings any other tab of the document up to date.
-            view.document_changed(&doc.info);
+            view.adopt(doc);
         }
         true
     }
@@ -1247,7 +1238,7 @@ fn content_page(edit: &Edit) -> Option<usize> {
 fn signatures_changed_after_edit(
     view: &mut crate::DocView,
     edit: &Edit,
-    info: &pdfcraft_render::DocInfo,
+    doc: &pdfcraft_engine::Document,
     annots_before: &[pdfcraft_render::Annotation],
     form_unbaked: Option<Vec<(String, usize)>>,
     one_page: Option<usize>,
@@ -1255,9 +1246,9 @@ fn signatures_changed_after_edit(
     let waiting = (form_unbaked.is_some() || one_page.is_some()).then(|| std::mem::take(&mut view.forms.unbaked));
     if let Edit::DeleteAnnotation { page, index } = edit {
         // Remap surviving comments before generic slot pruning loses their state.
-        view.comments.annotation_deleted(annots_before, info, (*page, *index));
+        view.comments.annotation_deleted(annots_before, &doc.info, (*page, *index));
     }
-    view.document_changed(info);
+    view.adopt(doc);
     if let Some(waiting) = waiting {
         view.forms.unbaked = waiting;
     }

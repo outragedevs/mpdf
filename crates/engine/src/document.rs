@@ -63,6 +63,9 @@ pub struct Document {
     /// A viewer has said how the document is looked at ([`Session::set_javascript_view`](crate::Session::set_javascript_view)):
     /// `js_page` is the page its pane shows now, and only the viewer changes it.
     pub(crate) js_view_told: bool,
+    /// How the working graph numbers its objects, for callers that follow its pages
+    /// ([`Document::page_record`]).
+    pub(crate) numbering: crate::page_record::Numbering,
     /// How its page actions and timers show it while it is read (see [`Session::show_page`](crate::Session::show_page)).
     pub(crate) live: crate::live_scripts::LiveView,
     /// Dynamic XFA forms: what laying the template out produced (pages and fields are

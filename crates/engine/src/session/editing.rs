@@ -412,6 +412,7 @@ impl Session {
         let (label, prev, keys, scope) = editor.undo.pop().ok_or(EditError::NothingToUndo)?;
         let renumbered = !crate::live_scripts::same_numbering(&editor.cos, &prev);
         let current = std::mem::replace(&mut editor.cos, prev);
+        doc.numbering.stepped(&current, &editor.cos, renumbered, doc.generation);
         let current_keys = std::mem::replace(&mut editor.keys, keys);
         editor.redo.push((label.clone(), current, current_keys, scope));
         Self::adopt_keys(doc);
@@ -452,6 +453,7 @@ impl Session {
         let (label, next, keys, scope) = editor.redo.pop().ok_or(EditError::NothingToRedo)?;
         let renumbered = !crate::live_scripts::same_numbering(&editor.cos, &next);
         let current = std::mem::replace(&mut editor.cos, next);
+        doc.numbering.stepped(&current, &editor.cos, renumbered, doc.generation);
         let current_keys = std::mem::replace(&mut editor.keys, keys);
         editor.undo.push((label.clone(), current, current_keys, scope));
         Self::adopt_keys(doc);

@@ -157,7 +157,7 @@ impl PdfCraftApp {
                     if let Some(doc) = self.session.get(id)
                         && let Some(view) = self.views.get_mut(index)
                     {
-                        view.document_changed(&doc.info);
+                        view.adopt(doc);
                     }
                     // `Redactions::applied` stays set: the document keeps its name here, so
                     // later downloads are named after the redacted copy too.
@@ -337,7 +337,7 @@ impl PdfCraftApp {
                 if let Some(doc) = self.session.get(id)
                     && let Some(view) = self.asking_tab(id).and_then(|i| self.views.get_mut(i))
                 {
-                    view.document_changed(&doc.info);
+                    view.adopt(doc);
                 }
                 // Saving over a version that changed on disk keeps this one: nothing to ask.
                 for view in self.views.iter_mut().filter(|v| v.id == id) {

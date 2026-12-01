@@ -618,8 +618,16 @@ fn named_as<'a>(name: &str, s: &'a str) -> &'a str {
 /// German for the strings this fork adds, which the shared catalogs don't have.
 const LOCAL_DE: &[(&str, &str)] = &[
     (
-        "What you were typing on was removed through the other view of this document, so your text was not added to the document: “{text}”",
-        "Das, worauf Sie geschrieben haben, wurde über die andere Ansicht dieses Dokuments entfernt; Ihr Text wurde deshalb nicht in das Dokument übernommen: „{text}“",
+        "What you were typing on was removed or could no longer be identified, so your text was not added to the document: “{text}”",
+        "Das, worauf Sie geschrieben haben, wurde entfernt oder ließ sich nicht mehr eindeutig zuordnen; Ihr Text wurde deshalb nicht in das Dokument übernommen: „{text}“",
+    ),
+    (
+        "The drawing was not finished: the page it was on was removed or could no longer be identified.",
+        "Die Zeichnung wurde nicht fertiggestellt: Ihre Seite wurde entfernt oder ließ sich nicht mehr eindeutig zuordnen.",
+    ),
+    (
+        "The document's pages changed before this could be done. Please do it again.",
+        "Die Seiten des Dokuments haben sich geändert, bevor dies ausgeführt werden konnte. Bitte führen Sie es erneut aus.",
     ),
     ("Copy text", "Text kopieren"),
     ("the document has no file yet: save it first", "das Dokument hat noch keine Datei: Speichern Sie es zuerst"),

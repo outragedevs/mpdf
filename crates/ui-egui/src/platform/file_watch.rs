@@ -520,7 +520,7 @@ impl PdfCraftApp {
                 // second was in use left the one in use showing the old version.
                 let i = self.asking_tab(id).unwrap_or(i);
                 if let (Some(view), Some(doc)) = (self.views.get_mut(i), self.session.get(id)) {
-                    view.document_replaced(&doc.info);
+                    view.reloaded(doc);
                 }
                 // Answered for every tab of the document.
                 for view in self.views.iter_mut().filter(|v| v.id == id) {
@@ -664,6 +664,38 @@ mod tests {
         assert_eq!(app.session.get(id).unwrap().info.pages.len(), 3, "reloaded");
         assert_eq!((app.views[0].page_count(), app.views[1].page_count()), (3, 3), "both tabs show the new version");
         assert!(!app.redactions.contains_key(&id), "the file's version has no redaction applied in it");
+    }
+
+    /// A note being written (on the page, in the panel or in a pop-up) is not unsaved work that
+    /// holds a reload back, but it is the person's: with the page it was on replaced, it is set
+    /// aside in the tab that was in use and in the other one. The tab in use dropped it. The
+    /// same holds for a drawing of clicks, whose end is said.
+    #[test]
+    fn a_new_version_sets_a_note_being_written_aside() {
+        use crate::comments::{CommentTool, Composer, ComposerKind, Gesture};
+        for (split, at) in [(false, 0), (true, 0), (true, 1)] {
+            let (_dir, path) = TempDir::new("note-reload", &fixture(2));
+            let mut h = harness(&path);
+            let app = h.state_mut();
+            if split {
+                app.split_tab(0, false);
+                app.settle_panes();
+            }
+            let comments = &mut app.views[at].comments;
+            comments.composer = Some(Composer { page: 1, at: [10.0, 10.0], kind: ComposerKind::Note, text: "a note".into(), focus: false });
+            comments.popup_reply = Some((1, 0, "a reply".into()));
+            comments.gesture = Some(Gesture::Draw { page: 1, tool: CommentTool::Polygon, points: vec![[1.0, 1.0]] });
+            for c in find_new_version(app, &path, &fixture(3)) {
+                app.file_changed(c);
+            }
+            app.settle_panes();
+            let view = &app.views[at];
+            assert_eq!(view.page_count(), 3, "reloaded");
+            let mut aside: Vec<&str> = view.stranded.iter().map(|s| s.text.as_str()).collect();
+            aside.sort_unstable();
+            assert_eq!(aside, ["a note", "a reply"], "split: {split}, tab {at}");
+            assert!(view.comments.composer.is_none() && view.comments.gesture.is_none() && view.comments.notice.is_some());
+        }
     }
 
     /// Split view: each tab of a document holds typing of its own. A new version of the file

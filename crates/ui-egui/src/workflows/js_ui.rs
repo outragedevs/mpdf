@@ -553,8 +553,8 @@ impl PdfCraftApp {
         match self.session.auto_detect_fields(id, &[]) {
             Ok(names) if names.is_empty() => self.notify_tr("No form fields were detected"),
             Ok(names) => {
-                if let Some(info) = self.session.get(id).map(|d| d.info.clone()) {
-                    self.views[i].document_changed(&info);
+                if let (Some(doc), Some(view)) = (self.session.get(id), self.views.get_mut(i)) {
+                    view.adopt(doc);
                 }
                 if names.len() == 1 {
                     self.notify_tr("Detected 1 form field");

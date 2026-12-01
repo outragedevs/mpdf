@@ -409,10 +409,16 @@ pub(crate) fn refresh_draft(focus: &mut Focus, before: (&str, &[String]), after:
     }
 }
 
-/// The document changed under `view`'s open field editor through another pane of split view (a
-/// script there, an edit, Undo), and the view was rebuilt around it: `focus` is the editor it
-/// held and `focused` the field its focus scripts last saw. The typing is the person's work and
-/// is not dropped with the rest of the view.
+/// The one field called `name`, when there is just one.
+fn only_field<'a>(form: &'a [FormField], name: &str) -> Option<&'a FormField> {
+    let mut named = form.iter().filter(|f| f.name == name);
+    named.next().filter(|_| named.next().is_none())
+}
+
+/// The document changed under `view`'s open field editor, through another pane of split view (a
+/// script there, an edit, Undo; the view was rebuilt around it) or in this one with its pages
+/// moved: `focus` is the editor it held and `focused` the field its focus scripts last saw. The
+/// typing is the person's work and is not dropped with the rest of the view.
 ///
 /// While the field can still be typed into, the editor stays open: a draft the person typed
 /// into is kept as it is, and an untouched one shows the field's value as it is now (the rule
@@ -423,18 +429,25 @@ pub(crate) fn refresh_draft(focus: &mut Focus, before: (&str, &[String]), after:
 /// not written anywhere, and is set aside in `stranded` for the person to see.
 ///
 /// The editor names its widget by its place among the field's widgets, which is another widget
-/// once one before it went with its page: the widget is found again by its object.
+/// once one before it went with its page: the widget is found again by its object. With the
+/// objects numbered anew (`renumbered`: a full save, or undo or redo across one) an object's
+/// number may be another field's or widget's, and so it may in a dynamic XFA form, whose pages
+/// and widgets are made again whenever a field changes. The field is then the one with its
+/// name, when only one has it and it has a single widget.
 pub(crate) fn follow_draft(
     view: &mut DocView,
     mut focus: Focus,
     focused: Option<(String, Option<ObjRef>, usize)>,
     doc: &pdfcraft_engine::Document,
+    renumbered: bool,
     stranded: &mut Vec<crate::page_moves::Stranded>,
 ) {
     let form = &doc.form;
+    let by_name = renumbered || doc.xfa.is_some();
     let typed = focus.base.as_ref().is_none_or(|(text, picked)| *text != focus.text || *picked != focus.picked);
-    let field = focused_field(&focus, form);
+    let field = if by_name { only_field(form, &focus.name).filter(|f| f.widgets.len() == 1) } else { focused_field(&focus, form) };
     let widget = field.and_then(|f| match focus.at {
+        _ if by_name => Some(0),
         Some(at) => f.widgets.iter().position(|w| w.obj == at),
         None => Some(focus.widget),
     });
@@ -447,8 +460,13 @@ pub(crate) fn follow_draft(
         return;
     };
     // The field is still there: leaving it later runs its exit, and staying runs no second enter.
-    view.forms.focused = focused.map(|(name, obj, was)| (name, obj, if was == focus.widget { widget } else { was }));
+    view.forms.focused = focused.map(|(name, obj, was)| {
+        let here = name == focus.name && was == focus.widget;
+        (name, if here && by_name { Some(f.obj) } else { obj }, if here { widget } else { was })
+    });
     focus.widget = widget;
+    focus.obj = focus.obj.map(|_| f.obj);
+    focus.at = focus.at.and_then(|_| f.widgets.get(widget).map(|w| w.obj));
     let now = (draft_text(f), f.value.clone());
     // Shown as the viewer shows it: as the document's page actions and timers left the field,
     // else by the widget's own flags (`Document::widget_shown`).

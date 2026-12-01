@@ -25,6 +25,7 @@ mod cache;
 pub(super) mod crop;
 mod find;
 pub(super) mod fling;
+mod follow;
 pub(super) mod image_pick;
 mod navigation;
 mod organize;
@@ -578,9 +579,11 @@ pub struct DocView {
     /// Cut pages whose notice the reader dismissed: a page cut later shows it again.
     cut_notice_dismissed: std::collections::BTreeSet<usize>,
     /// What was typed here and could not stay, as the page, field or comment it was for was
-    /// removed through another view of the document ([`Self::follow_document`]). It was not
-    /// applied; the notice bar shows it until it is copied or dismissed.
+    /// removed or can't be told any more ([`follow`]). It was not applied; the notice bar shows it until it is copied or dismissed.
     pub(crate) stranded: Vec<crate::page_moves::Stranded>,
+    /// The document's pages as this view last saw them: where they went is read off this when
+    /// the document changed ([`follow`]). `None` only until the view is first looked at.
+    known_pages: Option<pdfcraft_engine::PageRecord>,
     /// When each still-missing page was first shown, to flag unusually slow renders.
     waiting_since: HashMap<usize, f64>,
     thumbs: HashMap<usize, PageTex>,
@@ -1092,6 +1095,7 @@ impl DocView {
             cut_pages: Default::default(),
             cut_notice_dismissed: Default::default(),
             stranded: Vec::new(),
+            known_pages: None,
             waiting_since: HashMap::new(),
             thumbs: HashMap::new(),
             thumb_demand: HashMap::new(),
@@ -1215,7 +1219,9 @@ impl DocView {
     }
 
     /// The document's content or page list changed (an edit, undo or redo): drop caches and
-    /// adopt the new page geometry, keeping the reader's place where possible.
+    /// adopt the new page geometry, keeping the reader's place where possible. What this view
+    /// holds about a page stays at the page's index: [`Self::adopt`] takes it along with its page
+    /// first, and is what a change to the document calls.
     pub fn document_changed(&mut self, info: &DocInfo) {
         self.invalidate_content();
         self.frame_geometry_changed = true;
@@ -1224,9 +1230,11 @@ impl DocView {
         let last = self.page_count.saturating_sub(1);
         self.current = self.current.min(last);
         self.selected.retain(|p| *p <= last);
-        // Text being typed on a page that no longer exists goes with the page.
-        if self.content.draft.as_ref().is_some_and(|d| d.page > last || self.page_count == 0) {
-            self.content.draft = None;
+        // Text being typed on a page that no longer exists goes with the page, set aside.
+        if let Some(draft) = self.content.draft.take_if(|d| d.page > last || self.page_count == 0)
+            && draft.has_unapplied_typing()
+        {
+            crate::page_moves::strand(&mut self.stranded, &draft.text);
         }
         if self.select_anchor.is_some_and(|a| a > last) {
             self.select_anchor = None;
@@ -1272,6 +1280,7 @@ impl DocView {
         fresh.cut_notice_dismissed = std::mem::take(&mut self.cut_notice_dismissed);
         // Typing set aside earlier is still the person's, whatever the document is now.
         fresh.stranded = std::mem::take(&mut self.stranded);
+        fresh.known_pages = self.known_pages.take();
         fresh.snapshot = self.snapshot.clone();
         fresh.close_requested = self.close_requested;
         fresh.cover = self.cover;
@@ -1296,84 +1305,6 @@ impl DocView {
         self.document_changed(info);
         self.page_input = self.current_page_label(info.pages.get(self.current).map(|page| page.label.as_str()));
         self.page_input_reselect = true;
-    }
-
-    /// Another view of this document changed it (split view: a script, an edit, Undo,
-    /// a reload): start afresh as a reload does, keeping the reader's place, so nothing here
-    /// points into the old version.
-    ///
-    /// What the person was typing here is their work, and stays (the rebuild used to drop it,
-    /// even when the change was to something else): each editor is looked at against `doc` as
-    /// it is now and kept where what it writes to is still there. Those are a form field's
-    /// draft and its typing waiting to be applied (`forms_ui::follow_draft`), the page text
-    /// box (`ContentView::follow_draft`), the paragraph editor while its paragraph is the one
-    /// it opened on, Fill & Sign's text box while its page exists, and the comment notes and
-    /// pop-ups (`CommentView::follow_document`). Selections, drags and everything else that
-    /// names a place in the old version still start afresh.
-    ///
-    /// Each of them names its page by index, and the change may have deleted, inserted or
-    /// moved pages: `moves` says where the pages this view knew are now, by their objects, and
-    /// every editor goes with its page. Kept at its old index, a draft was written to whatever
-    /// page had that index by then. One whose page is gone (or whose field, paragraph or
-    /// comment is) has nowhere to go: what was typed in it is not applied anywhere and not
-    /// dropped either, but set aside in `stranded`, which the notice bar shows.
-    pub(crate) fn follow_document(&mut self, doc: &pdfcraft_engine::Document, moves: &crate::page_moves::PageMoves) {
-        use crate::page_moves::strand;
-        let info = &doc.info;
-        let continuous = self.continuous;
-        let forms = std::mem::take(&mut self.forms);
-        // A field's typing on its way into the document: the edit and the draft it came from.
-        let queued = match (&self.pending_edit, &forms.committed) {
-            (Some(Edit::SetFieldValue { name, .. }), Some(draft)) if *name == draft.name => self.pending_edit.take(),
-            _ => None,
-        };
-        let line_editor = self.line_editor.take();
-        let draft = self.content.draft.take();
-        let fill_text = self.fill_text.take();
-        let mut comments = std::mem::take(&mut self.comments);
-        self.document_replaced(info);
-        self.continuous = continuous;
-        let mut stranded = std::mem::take(&mut self.stranded);
-        if queued.is_some() {
-            self.pending_edit = queued;
-            self.forms.committed = forms.committed;
-        }
-        if let Some(focus) = forms.focus {
-            crate::forms_ui::follow_draft(self, focus, forms.focused, doc, &mut stranded);
-        }
-        if let Some(mut ed) = line_editor {
-            let page = moves.of(ed.page).filter(|p| *p < self.page_count);
-            if let Some(page) = page {
-                ed.page = page;
-            }
-            if page.is_some() && ed.still_on(doc) {
-                self.line_editor = Some(ed);
-            } else if let Some(typed) = ed.typed() {
-                strand(&mut stranded, typed);
-            }
-        }
-        if let Some(mut draft) = draft {
-            match moves.of(draft.page).filter(|p| *p < self.page_count) {
-                Some(page) => {
-                    draft.page = page;
-                    self.content.follow_draft(draft, doc.added());
-                }
-                None if draft.has_unapplied_typing() => strand(&mut stranded, &draft.text),
-                None => {}
-            }
-        }
-        if let Some(mut text) = fill_text {
-            match moves.of(text.page).filter(|p| *p < self.page_count) {
-                Some(page) => {
-                    text.page = page;
-                    self.fill_text = Some(text);
-                }
-                None => strand(&mut stranded, &text.text),
-            }
-        }
-        comments.follow_document(info, moves, &mut stranded);
-        self.comments = comments;
-        self.stranded = stranded;
     }
 
     /// A second view of this document (split view), showing what this one shows.

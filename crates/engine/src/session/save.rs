@@ -80,6 +80,7 @@ impl Session {
             if !preserves_objects {
                 renumbered = true;
                 crate::js::replace_runtime(&mut doc.js_runtime);
+                doc.numbering.rewritten(&editor.cos, &reopened);
             }
             editor.cos = reopened;
             pdfcraft_forms::restore_password_values(&mut editor.cos, &typed).map_err(|e| EditError::Reopen(e.to_string()))?;
@@ -157,7 +158,8 @@ impl Session {
             .ok_or_else(|| EditError::Reopen("the saved file can't be opened".into()))?;
         // The graph left behind may be from the other side of a full save (undo past it).
         let renumbered = !crate::live_scripts::same_numbering(&editor.cos, &cos);
-        editor.cos = cos;
+        let left = std::mem::replace(&mut editor.cos, cos);
+        doc.numbering.stepped(&left, &editor.cos, renumbered, doc.generation);
         editor.keys = keys;
         editor.undo.clear();
         editor.redo.clear();

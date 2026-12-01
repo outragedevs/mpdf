@@ -87,7 +87,7 @@ impl PdfCraftApp {
                     && let Some(d) = self.session.get(id)
                 {
                     let view = &mut self.views[i];
-                    view.document_changed(&d.info);
+                    view.adopt(d);
                     // Revert discards this source's uncommitted typing as well as model edits.
                     // Otherwise a later Save could write a rejected draft back into the file.
                     view.forms.focus = None;

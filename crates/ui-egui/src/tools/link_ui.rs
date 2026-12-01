@@ -34,6 +34,20 @@ pub struct LinkView {
     last_click: Option<(f64, usize, usize)>,
 }
 
+impl LinkView {
+    /// The pages moved: what this holds of a link goes with its page, whose links keep their
+    /// places. A rectangle being drawn and the last click end.
+    pub(crate) fn follow_pages(&mut self, moves: &crate::page_moves::PageMoves) {
+        let pair = |k: (usize, usize)| moves.of(k.0).map(|page| (page, k.1));
+        self.drag = None;
+        self.last_click = None;
+        self.selected = self.selected.and_then(pair);
+        self.context = self.context.and_then(pair);
+        self.open_existing = self.open_existing.and_then(pair);
+        self.open_new = self.open_new.and_then(|(page, rect)| moves.of(page).map(|page| (page, rect)));
+    }
+}
+
 /// Link Properties' working copy.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LinkDraft {

@@ -168,6 +168,19 @@ pub(crate) fn set_ratio(state: &mut MeasureView, n: f64) -> bool {
     true
 }
 impl MeasureView {
+    /// The pages moved: the points clicked so far go with their page, and go when it did.
+    pub(crate) fn follow_pages(&mut self, moves: &crate::page_moves::PageMoves) {
+        match self.page.map(|page| moves.of(page)) {
+            Some(Some(page)) => self.page = Some(page),
+            Some(None) => self.cancel(),
+            None => {}
+        }
+        self.seeded_page = self.seeded_page.and_then(|page| moves.of(page));
+        // Both are of a page by its old index.
+        self.paths = None;
+        self.pending_paths = None;
+    }
+
     pub fn cancel(&mut self) {
         self.points.clear();
         self.page = None;

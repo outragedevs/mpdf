@@ -4453,10 +4453,10 @@ fn posting_from_the_composer_keeps_a_pop_ups_unsaved_text() {
 }
 
 /// #2137 review: what a pop-up holds for a comment (a reply being typed, unsaved text) follows
-/// that comment when a deletion moves it, and is dropped when an undo or a page edit leaves its
-/// (page, index) naming another; other edits keep it.
+/// that comment when a deletion moves it or a page edit moves its page, and is taken out of it
+/// (and set aside) when an undo may leave its (page, index) naming another; other edits keep it.
 #[test]
-fn a_pop_ups_unsaved_work_follows_its_comment_or_is_dropped() {
+fn a_pop_ups_unsaved_work_follows_its_comment_or_is_set_aside() {
     use pdfcraft_engine::Edit;
     let mut h = harness_with_bytes(NOTE_WITH_A_THREAD.to_vec(), |_| {});
     let key = |h: &Harness<'static, PdfCraftApp>, text: &str| {
@@ -4477,17 +4477,19 @@ fn a_pop_ups_unsaved_work_follows_its_comment_or_is_dropped() {
     assert_ne!(moved, third, "Third moved up");
     assert_eq!(h.state().views[0].comments.popup_reply, Some((moved.0, moved.1, "draft".into())), "the draft is still Third's");
 
-    // Undo puts the thread back: the draft is dropped rather than left on another reply.
+    // Undo puts the thread back: the draft is set aside rather than left on another reply.
     h.state_mut().undo();
     h.run_steps(2);
     assert_eq!(h.state().views[0].comments.popup_reply, None);
 
-    // A page inserted before it: the comment's (page, index) now names nothing of it.
+    // A page inserted before it: the text stays with its comment, on its page as it is now.
     let note = key(&h, "First");
     h.state_mut().views[0].comments.popup_text = Some((note.0, note.1, "unsaved".into()));
     assert!(h.state_mut().apply_edit(Edit::InsertBlankPage { at: 0, width: 300.0, height: 200.0 }));
     h.run_steps(2);
-    assert_eq!(h.state().views[0].comments.popup_text, None);
+    let moved = key(&h, "First");
+    assert_eq!(moved, (note.0 + 1, note.1));
+    assert_eq!(h.state().views[0].comments.popup_text, Some((moved.0, moved.1, "unsaved".into())));
 }
 
 /// #2137 review: text typed into a pop-up and not yet saved is saved when × closes the window:
