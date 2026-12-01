@@ -524,6 +524,11 @@ pub struct JsRunner {
     /// the document-level scripts may show and ask for when a field's script starts the realm
     /// ([`settle_initializer`]).
     pub(crate) automatic_scripts: bool,
+    /// The timers the realm had after the last field script of this edit ran, if one ran: a
+    /// keystroke, validate, format or calculate script may set or clear a timer like any
+    /// other. The session keeps them when the edit is kept; an edit that fails keeps none, as
+    /// it keeps nothing else its scripts did.
+    pub(crate) timers: Option<Vec<pdfcraft_js::Timer>>,
     pub(crate) callbacks_touched_realm: bool,
     #[cfg(not(target_arch = "wasm32"))]
     callback_started: Option<std::time::Instant>,
@@ -666,6 +671,7 @@ impl JsRunner {
             output: JsOutput::default(),
             refused: None,
             automatic_scripts: false,
+            timers: None,
             callbacks_touched_realm: false,
             #[cfg(not(target_arch = "wasm32"))]
             callback_started: None,
@@ -775,6 +781,11 @@ impl Scripts for JsRunner {
         let mut o = o;
         settle_initializer(&mut o, self.automatic_scripts);
         self.callbacks_touched_realm |= !o.realm_untouched;
+        // A run that was refused never asked the realm, and reports no timers: that is not the
+        // realm having none.
+        if !o.execution_refused {
+            self.timers = Some(std::mem::take(&mut o.timers));
+        }
         self.output.absorb(&o);
         if o.execution_refused || o.reset_limit_exceeded || o.calculation_limit_exceeded {
             self.refused = Some(o.error.clone().unwrap_or_else(|| "form script exceeded its execution budget".into()));
@@ -1532,10 +1543,16 @@ impl Session {
             edits.push(Edit::ApplyScriptChanges { changes });
         }
         edits.extend(pages);
+        let reports = self.timer_reports(id);
         if !edits.is_empty() {
             self.apply(id, Edit::Batch { label: "Run JavaScript".into(), edits })?;
         }
-        // The timers the script left, the layers it turned, and how fields show (#169).
+        // The timers the script left, unless a field script its edits ran (a calculation, a
+        // validation) reported the realm's timers after it: that report is the later one.
+        if self.timer_reports(id) == reports {
+            self.keep_timers(id, &o.timers);
+        }
+        // The layers it turned, and how fields show (#169).
         self.after_script(id, &o, &displays, &icons);
         Ok(o)
     }

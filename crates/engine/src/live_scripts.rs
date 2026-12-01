@@ -124,6 +124,9 @@ pub(crate) struct LiveView {
     /// ([`Session::runs_unasked`]): what the viewer tells the reader.
     kept_off: bool,
     timers: Vec<Due>,
+    /// How many timer reports were kept ([`LiveView::schedule`]): a script's own report gives
+    /// way to one a field script of its edits made after it.
+    reports: u64,
     /// The realm the timers were set in: a fresh realm (an edit's reset, Revert, a full
     /// save) starts without them.
     timers_of: Option<std::sync::Weak<std::sync::Mutex<pdfcraft_js::session::ScriptSession>>>,
@@ -168,7 +171,8 @@ impl LiveView {
 
     /// Keep the timers realm `runtime` reported after a run: new ones count from the clock,
     /// cleared ones go.
-    fn schedule(&mut self, runtime: &Runtime, reported: &[pdfcraft_js::Timer]) {
+    pub(crate) fn schedule(&mut self, runtime: &Runtime, reported: &[pdfcraft_js::Timer]) {
+        self.reports = self.reports.wrapping_add(1);
         let clock = self.clock;
         let timers = self.timers(runtime);
         timers.retain(|d| reported.iter().any(|t| t.id == d.id));
@@ -493,16 +497,27 @@ impl Session {
         false
     }
 
+    /// Keep the timers the realm of document `id` reported after a run of one of its scripts.
+    pub(crate) fn keep_timers(&mut self, id: DocId, reported: &[pdfcraft_js::Timer]) {
+        let Some(doc) = self.docs.iter_mut().find(|d| d.id == id) else { return };
+        let runtime = doc.js_runtime.clone();
+        doc.live.schedule(&runtime, reported);
+    }
+
+    /// How many timer reports document `id` has kept ([`Session::keep_timers`]): two readings
+    /// that differ had a report between them.
+    pub(crate) fn timer_reports(&self, id: DocId) -> u64 {
+        self.get(id).map_or(0, |d| d.live.reports)
+    }
+
     /// After any script of document `id` ran (a button, the console, a page action, a timer):
-    /// keep the timers its realm has, turn layers as it asked, and let what was written into
+    /// turn layers as it asked, and let what was written into
     /// the document win over how page actions and timers showed that field: a `display` over
     /// whether they showed it (`displays`: the objects of the fields it was written to), an
     /// icon over the icon they gave it (`icons`). Each on its own: a field they hid stays
     /// hidden when only its icon is written.
     pub(crate) fn after_script(&mut self, id: DocId, o: &Outcome, displays: &[u64], icons: &[u64]) {
         let Some(doc) = self.docs.iter_mut().find(|d| d.id == id) else { return };
-        let runtime = doc.js_runtime.clone();
-        doc.live.schedule(&runtime, &o.timers);
         let before = (doc.live.shown.len(), doc.live.icons.len());
         doc.live.shown.retain(|field, _| !displays.contains(field));
         doc.live.icons.retain(|field, _| !icons.contains(field));

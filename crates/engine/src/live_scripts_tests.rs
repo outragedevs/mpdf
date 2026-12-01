@@ -1033,3 +1033,57 @@ fn a_widgets_page_action_targets_its_own_field_among_fields_of_one_name() {
     let doc = s.get(id).unwrap();
     assert_eq!((doc.shown_by_scripts(&dup[0]), doc.shown_by_scripts(&dup[1])), (None, Some(false)));
 }
+
+/// A field's own scripts (validate, calculate, format, keystroke) run while an edit is applied,
+/// and may set or clear a timer like any other script. The realm has that timer from then on,
+/// so the session must know of it when the edit is kept: the edit used to take only what those
+/// scripts showed, and the timer never ran. A script whose own edits run such a field script
+/// keeps the later report, not its own from before them.
+#[test]
+fn a_timer_a_field_script_sets_during_an_edit_is_kept() {
+    use crate::{Edit, FieldValue};
+    let validate = "if (event.value == 'stop') app.clearTimeOut(t); else if (event.value == 'bad') { app.setTimeOut('1', 70); event.rc = false; } \
+                    else t = app.setTimeOut('getField(\"log\").value = \"late\";', 100);";
+    let out = pdf(&[
+        "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R 5 0 R 7 0 R] /CO [7 0 R] >> >>".into(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 200 300] >>".into(),
+        "<< /Type /Page /Parent 2 0 R /Annots [4 0 R 5 0 R 7 0 R] >>".into(),
+        "<< /Type /Annot /Subtype /Widget /FT /Tx /T (in) /DV (reset) /Rect [50 100 150 120] /P 3 0 R /AA << /V << /S /JavaScript /JS 6 0 R >> >> >>"
+            .into(),
+        "<< /Type /Annot /Subtype /Widget /FT /Tx /T (log) /Rect [50 200 150 220] /P 3 0 R >>".into(),
+        format!("<< /Length {} >>\nstream\n{validate}\nendstream", validate.len()),
+        // A calculation that sets a time-out once the form was reset.
+        "<< /Type /Annot /Subtype /Widget /FT /Tx /T (sum) /Rect [50 150 150 170] /P 3 0 R \
+         /AA << /C << /S /JavaScript /JS (if \\(getField\\('in'\\).value == 'reset'\\) app.setTimeOut\\('1', 100\\);) >> >> >>"
+            .into(),
+    ]);
+    let set = |s: &mut Session, id, value: &str| s.apply(id, Edit::SetFieldValue { name: "in".into(), value: FieldValue::Text(value.into()) });
+    let log = |s: &Session, id: DocId| s.get(id).unwrap().form.iter().find(|f| f.name == "log").unwrap().value.clone();
+    let mut s = Session::new().with_automatic_scripts(true);
+    let id = s.open("field-timer.pdf", None, Arc::new(out), None).unwrap();
+    s.show_page(id, 0, 1000.0);
+    assert_eq!(s.next_timer(id), None);
+    // The validate script sets a time-out as the value is committed.
+    set(&mut s, id, "go").unwrap();
+    assert_eq!(s.next_timer(id), Some(1100.0), "the timer the validate script set");
+    assert_eq!(s.run_timers(id, 1100.0).ran, 1);
+    assert_eq!(log(&s, id), ["late"]);
+    assert_eq!(s.next_timer(id), None);
+    // It clears one too.
+    set(&mut s, id, "again").unwrap();
+    assert_eq!(s.next_timer(id), Some(1200.0));
+    set(&mut s, id, "stop").unwrap();
+    assert_eq!(s.next_timer(id), None, "cleared by the validate script");
+    // A script that sets a timer and resets the form: the calculation its edit runs reports
+    // after it, and both timers are the realm's.
+    s.run_javascript(id, "app.setTimeOut('1', 30); this.resetForm();", None).unwrap();
+    assert_eq!(s.next_timer(id), Some(1130.0));
+    assert_eq!(s.run_timers(id, 1130.0).ran, 1);
+    assert_eq!(s.next_timer(id), Some(1200.0), "the calculation's, set during the console script's edit");
+    assert_eq!(s.run_timers(id, 1200.0).ran, 1);
+    assert_eq!(s.next_timer(id), None);
+    // A script with no edits still keeps its own.
+    s.run_javascript(id, "app.setTimeOut('1', 40);", None).unwrap();
+    assert_eq!(s.next_timer(id), Some(1240.0));
+    assert_eq!(s.run_timers(id, 1240.0).ran, 1);
+}

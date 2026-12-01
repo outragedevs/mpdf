@@ -383,6 +383,12 @@ impl Session {
         let notes = doc.xfa_warnings.clone();
         note_warnings(&mut doc.info.warnings, &notes);
         if let Some(js) = cx.js {
+            // The edit is kept, and so are the timers its field scripts set or cleared: the
+            // realm has them either way, and a timer the session does not know never runs.
+            if let Some(timers) = &js.timers {
+                let runtime = doc.js_runtime.clone();
+                doc.live.schedule(&runtime, timers);
+            }
             doc.js_output.append(js.output);
         }
         take_xfa_output(doc, cx.xfa_out, cx.xfa_ran_away);
