@@ -1964,6 +1964,7 @@ impl Session {
             doc.js_zoom = if zoom.is_finite() { zoom.clamp(1.0, 6400.0) } else { 100.0 };
 
             doc.js_page = page;
+            doc.js_view_told = true;
         }
     }
 }

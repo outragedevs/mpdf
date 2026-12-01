@@ -669,6 +669,34 @@ fn a_frame_runs_a_share_of_the_page_actions_and_the_rest_wait_in_order() {
     assert_eq!(s.show_page_frame(id, 1, 10.0).actions, 0, "nothing runs twice");
 }
 
+/// A viewer runs a page's actions one at a time and tells the pane's page before each. When the
+/// first goes to another page, the ones still waiting read that page as `this.pageNum`, not the
+/// page whose opening queued them. A caller that tells no view (a tool) reads the page it asked
+/// to have read.
+#[test]
+fn a_waiting_page_action_reads_the_page_the_pane_shows_now() {
+    let bytes = many_actions_pdf(2, "var seen = []; this.pageNum = 1;", |_| "seen.push(this.pageNum);".into());
+    let seen = |s: &mut Session, id| s.run_javascript(id, "seen.join(' ')", None).unwrap().result.unwrap_or_default();
+    let mut s = Session::new().with_automatic_scripts(true);
+    let id = s.open("many.pdf", None, Arc::new(bytes.clone()), None).unwrap();
+    let mut share = super::PageShare::default();
+    s.set_javascript_view(id, 100.0, false, 0);
+    let run = s.show_page_step(id, 0, 0.0, &mut share);
+    assert_eq!((run.actions, run.waiting), (1, 2));
+    assert!(run.output.requests.iter().any(|r| matches!(r, crate::js::Request::GoToPage(1))), "{:?}", run.output.requests);
+    // The viewer went there, and says so before the next action; the frame's page is unchanged.
+    s.set_javascript_view(id, 100.0, false, 1);
+    assert_eq!(s.show_page_step(id, 0, 0.0, &mut share).actions, 1);
+    s.set_javascript_view(id, 100.0, false, 1);
+    assert_eq!(s.show_page_step(id, 0, 0.0, &mut share).waiting, 0);
+    assert_eq!(seen(&mut s, id), "1 1", "the page the first action went to");
+
+    let mut s = Session::new().with_automatic_scripts(true);
+    let id = s.open("many.pdf", None, Arc::new(bytes), None).unwrap();
+    assert_eq!(s.show_page(id, 0, 0.0).actions, 3);
+    assert_eq!(seen(&mut s, id), "0 0", "no viewer: the page that was asked for");
+}
+
 /// A caller that draws no frames gets every action run before the call returns.
 #[test]
 fn show_page_runs_every_page_action_before_it_returns() {

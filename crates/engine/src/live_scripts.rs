@@ -514,7 +514,11 @@ impl Session {
         let cos = doc.editor.as_ref().map(|e| e.cos.clone()).ok_or_else(|| EditError::ReadOnly(doc.read_only_reason.clone().unwrap_or_default()))?;
         let mut runner = crate::js::JsRunner::new(&cos, &doc.name, self.field_highlight);
         runner.doc.zoom = doc.js_zoom;
-        runner.doc.page = doc.live.page.unwrap_or(doc.js_page);
+        // `this.pageNum` is the page the pane shows now, which a viewer tells before every
+        // action: an action that waited reads where an earlier one went, not the page whose
+        // change queued it (`live.page`, which only orders the changes). A caller without a
+        // viewer (a tool) tells no page, and reads the one it asked to have read.
+        runner.doc.page = if doc.js_view_told { doc.js_page } else { doc.live.page.unwrap_or(doc.js_page) };
         runner.doc.layers = js_layers(&doc.info);
         let fields = pdfcraft_forms::fields(&cos);
         let states: Vec<_> = fields.iter().map(|f| live_state(doc, &cos, f, &runner.doc)).collect();

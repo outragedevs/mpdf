@@ -57,6 +57,10 @@ pub struct Document {
     pub(crate) js_runtime: js::Runtime,
     pub(crate) js_zoom: f64,
     pub(crate) js_page: usize,
+    /// A viewer has said how the document is looked at ([`Session::set_javascript_view`](crate::Session::set_javascript_view)):
+    /// `js_page` is the page its pane shows now. Without one (tools) page actions and timers
+    /// read the page the document was last read at.
+    pub(crate) js_view_told: bool,
     /// How its page actions and timers show it while it is read (see [`Session::show_page`](crate::Session::show_page)).
     pub(crate) live: crate::live_scripts::LiveView,
     /// Dynamic XFA forms: what laying the template out produced (pages and fields are
