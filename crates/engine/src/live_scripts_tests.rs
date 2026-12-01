@@ -900,6 +900,55 @@ fn the_pages_open_actions_run_again_after_javascript_is_turned_off_and_on() {
     assert!(s.get(id).unwrap().automatic_scripts_kept_off());
 }
 
+/// Setting the scripts to what they already are changes nothing: the page stays read and the
+/// actions still waiting stay queued. Turning the automatic scripts on while they were on
+/// dropped the queue and forgot the page, so the next look ran the page's open actions again
+/// (a form edit repeated, an animation started twice); turning them off while they were off
+/// dropped actions a tool had asked for by name.
+#[test]
+fn setting_scripts_to_what_they_are_keeps_the_page_and_its_waiting_actions() {
+    let bytes = many_actions_pdf(40, "var order = [];", |i| format!("order.push({i});"));
+    let mut s = Session::new().with_automatic_scripts(true);
+    let id = s.open("many.pdf", None, Arc::new(bytes.clone()), None).unwrap();
+    let order = |s: &mut Session, id: DocId| s.run_javascript(id, "order.join(' ')", None).unwrap().result.unwrap_or_default();
+    let expected = (0..40).map(|i| i.to_string()).collect::<Vec<_>>().join(" ");
+
+    let first = s.show_page_frame(id, 0, 0.0);
+    assert!(first.waiting > 0, "{first:?}");
+    s.set_automatic_scripts(true);
+    s.set_javascript(true);
+    assert_eq!(s.page_actions_waiting(id), first.waiting, "the waiting actions are kept");
+    let mut frames = 0;
+    while s.page_actions_waiting(id) > 0 {
+        s.set_automatic_scripts(true);
+        s.show_page_frame(id, 0, 0.0);
+        frames += 1;
+        assert!(frames < 100);
+    }
+    assert_eq!(order(&mut s, id), expected, "each once");
+    s.set_automatic_scripts(true);
+    s.set_javascript(true);
+    assert_eq!(s.show_page_frame(id, 0, 0.0).actions, 0, "the page is not read again");
+    assert_eq!(order(&mut s, id), expected);
+
+    // Off and set to off: what a caller asked for by name still waits.
+    let mut s = Session::new();
+    let id = s.open("many.pdf", None, Arc::new(bytes), None).unwrap();
+    let asked = s.asking_for_automatic_scripts(|s| s.show_page_frame(id, 0, 0.0));
+    assert!(asked.actions > 0 && asked.waiting > 0, "{asked:?}");
+    s.set_automatic_scripts(false);
+    assert_eq!(s.page_actions_waiting(id), asked.waiting);
+    // JavaScript off and set to off again, then on: the page is read once more, as after any
+    // turn of that switch, and not twice.
+    s.set_javascript(false);
+    s.set_javascript(false);
+    s.set_javascript(true);
+    s.set_javascript(true);
+    assert_eq!(s.page_actions_waiting(id), 0, "the realm, and what waited for it, went with the switch");
+    let again = s.asking_for_automatic_scripts(|s| s.show_page(id, 0, 0.0));
+    assert_eq!((again.actions, order(&mut s, id)), (41, expected));
+}
+
 /// One page; the document has an open action, a will-save action and a document-level script,
 /// and the page an open action that sets a time-out.
 fn automatic_pdf() -> Vec<u8> {

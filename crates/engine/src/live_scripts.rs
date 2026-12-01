@@ -458,7 +458,16 @@ impl Session {
     /// and what scripts showed or asked the viewer for that still waits to be taken (a
     /// document in a background tab keeps what it ran as it opened until its tab is looked
     /// at) goes to the console instead ([`hold_waiting_effects`]).
+    ///
+    /// Set to what it is, it changes nothing.
     pub fn set_automatic_scripts(&mut self, on: bool) {
+        // Guard: a caller that states the setting again (a tool call naming it, the saved
+        // preferences read once more) turned nothing. Without this the page of every open
+        // document counted as not read, so its open actions ran a second time at the next
+        // look, and actions still waiting to run were dropped.
+        if self.automatic_scripts == on {
+            return;
+        }
         self.automatic_scripts = on;
         for doc in &mut self.docs {
             doc.live.queue.clear();

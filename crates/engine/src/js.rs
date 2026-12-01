@@ -1019,8 +1019,12 @@ pub(crate) fn settle_initializer(o: &mut Outcome, automatic: bool) {
 }
 
 impl Session {
-    /// Preferences ▸ JavaScript ▸ Enable Acrobat JavaScript (on by default).
+    /// Preferences ▸ JavaScript ▸ Enable Acrobat JavaScript (on by default). Set to what it
+    /// is, it changes nothing: the realms and the pages read are left as they are.
     pub fn set_javascript(&mut self, on: bool) {
+        if self.js_off != on {
+            return;
+        }
         self.js_off = !on;
         if !on {
             for doc in &mut self.docs {

@@ -249,3 +249,34 @@ fn js_enabled_refused_for_one_argument_changes_nothing() {
     assert_eq!(tool(&mut a, "js_run", json!({ "doc": id, "script": "typeof kept" }))["result"], json!("number"));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// `js_enabled` given the setting it already has changes nothing. With `automatic: true` while
+/// it was on, the page every open document is at was forgotten, so the next `js_page` for the
+/// same page ran its open actions again.
+#[test]
+fn js_enabled_with_the_setting_it_has_runs_no_page_action_again() {
+    let pdf = "%PDF-1.7\n1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n\
+               2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 300 400] >> endobj\n\
+               3 0 obj << /Type /Page /Parent 2 0 R /AA << /O << /S /JavaScript /JS (if \\(typeof n == 'undefined'\\) var n = 0; n++;) >> >> >> endobj\n\
+               trailer << /Root 1 0 R >>\n%%EOF";
+    let dir = std::env::temp_dir().join(format!("pdfcraft-js-enabled-same-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("count.pdf"), pdf).unwrap();
+    let mut a = Automation::new().with_root(&dir).unwrap();
+    let id = tool(&mut a, "doc_open", json!({ "path": "count.pdf" }))["doc"].as_u64().unwrap();
+    let opened = |a: &mut Automation| tool(a, "js_run", json!({ "doc": id, "script": "n" }))["result"].clone();
+    assert_eq!(tool(&mut a, "js_enabled", json!({ "automatic": true })), json!({ "enabled": true, "automatic": true }));
+    tool(&mut a, "js_page", json!({ "doc": id, "page": 1 }));
+    assert_eq!(opened(&mut a), json!("1"));
+    for same in [json!({ "automatic": true }), json!({ "enabled": true }), json!({ "enabled": true, "automatic": true }), json!({})] {
+        assert_eq!(tool(&mut a, "js_enabled", same.clone()), json!({ "enabled": true, "automatic": true }));
+        tool(&mut a, "js_page", json!({ "doc": id, "page": 1 }));
+        assert_eq!(opened(&mut a), json!("1"), "{same}: the page was open, and is not opened again");
+    }
+    // Turned off and on, the setting did change: the page counts as not read, as documented.
+    tool(&mut a, "js_enabled", json!({ "automatic": false }));
+    tool(&mut a, "js_enabled", json!({ "automatic": true }));
+    tool(&mut a, "js_page", json!({ "doc": id, "page": 1 }));
+    assert_eq!(opened(&mut a), json!("2"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
