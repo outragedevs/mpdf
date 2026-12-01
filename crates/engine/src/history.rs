@@ -121,8 +121,9 @@ pub(crate) fn scope_of(edit: &Edit) -> Scope {
     }
 }
 
-/// One undo/redo step: its label, the document state, its passwords, and what it changed.
-pub(crate) type Snapshot = (Label, pdfcraft_cos::Document, Keys, Scope);
+/// One undo/redo step: its label, the document state, its passwords, what it changed, and which
+/// pages its object numbers mean.
+pub(crate) type Snapshot = (Label, pdfcraft_cos::Document, Keys, Scope, crate::page_record::PageIds);
 
 /// Editing state of a document (absent when the document cannot be edited yet, e.g. encrypted).
 #[derive(Clone)]

@@ -1,14 +1,15 @@
 //! Where the pages a caller knew are now.
 //!
 //! A page index names another page once a page before it is inserted, deleted or moved, so a
-//! caller that holds a place on a page across changes follows the page by its object
-//! ([`PageRecord`]). An object's number says which page it is only while the graph numbers its
-//! objects the same way: a full save (or undo, redo or Revert across one) numbers them anew, a
-//! reload opens another file, and undo of an insertion gives the number free for the next page
-//! that is inserted. [`Document::page_places`] knows of all three, and names no place for a page
-//! it cannot tell is still the one that was meant.
+//! caller that holds a place on a page across changes follows the page itself ([`PageRecord`]).
+//! An object's number alone does not say which page it is: a full save numbers the objects anew,
+//! undo goes back to the numbers before one, a reload opens another file, and undo of an insertion
+//! gives the number free for the next page that is inserted. So every state of the graph says what
+//! its numbers mean ([`PageIds`]), the states undo, redo and Revert bring back included, and a page
+//! keeps one identity through all of them. [`Document::page_places`] names a place only for a page
+//! of the same identity.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -16,28 +17,104 @@ use pdfcraft_cos::ObjRef;
 
 use crate::Document;
 
-/// A number no other numbering of any document has.
+/// A number no other state of any document has.
 fn fresh() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
-/// How a document's working graph numbers its objects, as far as its pages go.
-pub(crate) struct Numbering {
-    /// Tells this numbering from every other one.
-    id: u64,
-    /// The numbering a full save rewrote into this one, and what each of its pages is called now
-    /// (the save keeps the pages and their order). `None` when this one came about otherwise:
-    /// no page can then be told from the numbers before.
-    from: Option<(u64, HashMap<ObjRef, ObjRef>)>,
-    /// Pages that undo, redo or Revert took away, with the generation from which on they were
-    /// gone: their numbers may be given to other pages since.
-    gone: HashMap<ObjRef, u64>,
+/// Which page it is: the object it was when it was first known, and the line of states (no undo
+/// and no save in between, so that no number was given away twice) it was known in.
+type PageId = (u64, ObjRef);
+
+/// What the object numbers of one state of a document's working graph mean, as far as its pages
+/// go. Kept with each undo and redo step, as the numbers are those of its own graph.
+#[derive(Clone, Debug)]
+pub(crate) struct PageIds {
+    /// The numbering of the objects: another one after a full save.
+    numbering: u64,
+    /// The line of states the pages not in `known` came to be in.
+    line: u64,
+    /// The pages that came from another line.
+    known: Arc<HashMap<ObjRef, PageId>>,
 }
 
-impl Default for Numbering {
+impl Default for PageIds {
     fn default() -> Self {
-        Self { id: fresh(), from: None, gone: HashMap::new() }
+        Self { numbering: fresh(), line: fresh(), known: Arc::default() }
+    }
+}
+
+impl PageIds {
+    fn of(&self, page: ObjRef) -> PageId {
+        self.known.get(&page).copied().unwrap_or((self.line, page))
+    }
+
+    /// Whether both number the same objects by the same numbers.
+    pub(crate) fn same_numbering(&self, other: &Self) -> bool {
+        self.numbering == other.numbering
+    }
+
+    /// The state goes on from here by other numbers: its pages `now` are `ids`, and whatever else
+    /// becomes a page later is none that was known.
+    fn going_on(&self, now: Vec<ObjRef>, ids: impl Iterator<Item = PageId>, numbering: u64) -> Self {
+        let known: HashMap<ObjRef, PageId> = now.into_iter().zip(ids).collect();
+        // Undoing many steps that left the pages alone keeps one map.
+        let known = if known == *self.known { self.known.clone() } else { Arc::new(known) };
+        Self { numbering, line: fresh(), known }
+    }
+}
+
+/// What the object numbers mean in the working graph, and in the file as last opened or saved.
+#[derive(Default)]
+pub(crate) struct Numbering {
+    pub(crate) now: PageIds,
+    saved: Option<PageIds>,
+}
+
+impl Numbering {
+    /// A full save rewrote the graph `before` as `now`: the file has the same pages in the same
+    /// order, by other numbers.
+    pub(crate) fn rewritten(&mut self, before: &pdfcraft_cos::Document, now: &pdfcraft_cos::Document) {
+        let (before, now) = (pdfcraft_forms::page_objects(before), pdfcraft_forms::page_objects(now));
+        self.now = if now.len() == before.len() {
+            let ids: Vec<PageId> = before.into_iter().map(|page| self.now.of(page)).collect();
+            self.now.going_on(now, ids.into_iter(), fresh())
+        } else {
+            PageIds::default()
+        };
+    }
+
+    /// An incremental save kept the numbers of the working graph, which is `now` the file. What
+    /// was added and removed again before it is not in the file, and its number may be free.
+    pub(crate) fn kept(&mut self, now: &pdfcraft_cos::Document) {
+        let pages = pdfcraft_forms::page_objects(now);
+        let ids: Vec<PageId> = pages.iter().map(|page| self.now.of(*page)).collect();
+        self.now = self.now.going_on(pages, ids.into_iter(), self.now.numbering);
+    }
+
+    /// The working graph is the file that Revert goes back to.
+    pub(crate) fn saved(&mut self) {
+        self.saved = Some(self.now.clone());
+    }
+
+    /// What the numbers of that file mean.
+    pub(crate) fn of_saved(&mut self) -> PageIds {
+        // Nothing was saved or stepped yet, so `now` is still what the file's numbers meant as it
+        // was opened.
+        self.saved.get_or_insert_with(|| self.now.clone()).clone()
+    }
+
+    /// Undo, redo or Revert brought back the graph `now`, whose numbers meant `ids`. Returns
+    /// what those of the graph left behind mean. The numbers that are free in `now` may have been
+    /// given to pages since, and will be given to others.
+    pub(crate) fn stepped(&mut self, now: &pdfcraft_cos::Document, ids: PageIds) -> PageIds {
+        // Before `now` is another line than the one that began with the file.
+        self.of_saved();
+        let pages = pdfcraft_forms::page_objects(now);
+        let known: Vec<PageId> = pages.iter().map(|page| ids.of(*page)).collect();
+        let restored = self.now.going_on(pages, known.into_iter(), ids.numbering);
+        std::mem::replace(&mut self.now, restored)
     }
 }
 
@@ -48,8 +125,8 @@ pub struct PageRecord {
     generation: u64,
     /// How many pages the document showed.
     count: usize,
-    /// The page objects, in page order.
-    pages: Arc<[ObjRef]>,
+    /// Which pages, in page order.
+    pages: Arc<[PageId]>,
 }
 
 impl PageRecord {
@@ -75,79 +152,33 @@ fn pages_of(doc: &Document) -> Vec<ObjRef> {
     doc.editor.as_ref().map(|e| pdfcraft_forms::page_objects(&e.cos)).unwrap_or_default()
 }
 
-impl Numbering {
-    /// A full save rewrote the graph `before` as `now`: the file has the same pages in the same
-    /// order, by other numbers.
-    pub(crate) fn rewritten(&mut self, before: &pdfcraft_cos::Document, now: &pdfcraft_cos::Document) {
-        let (before, now) = (pdfcraft_forms::page_objects(before), pdfcraft_forms::page_objects(now));
-        let old = std::mem::take(self);
-        if now.len() == before.len() {
-            // A number that was given to another page is not carried: a record may mean the
-            // earlier one.
-            let names = before.into_iter().zip(now).filter(|(page, _)| !old.gone.contains_key(page)).collect();
-            self.from = Some((old.id, names));
-        }
-    }
-
-    /// Undo, redo or Revert brought back the graph `now` in place of `before`, in `generation`.
-    /// It numbers its objects anew (`renumbered`, and nothing says what its pages were called
-    /// before), or the pages it does not have are gone from the next generation on.
-    pub(crate) fn stepped(&mut self, before: &pdfcraft_cos::Document, now: &pdfcraft_cos::Document, renumbered: bool, generation: u64) {
-        if renumbered {
-            *self = Self::default();
-            return;
-        }
-        let now: HashSet<ObjRef> = pdfcraft_forms::page_objects(now).into_iter().collect();
-        for page in pdfcraft_forms::page_objects(before) {
-            if !now.contains(&page) {
-                self.gone.insert(page, generation.saturating_add(1));
-            }
-        }
-    }
-}
-
 impl Document {
     /// The document's pages as they are now, to be found again later with
     /// [`Document::page_places`]. Walks the page tree.
     pub fn page_record(&self) -> PageRecord {
-        PageRecord { numbering: self.numbering.id, generation: self.generation, count: self.info.pages.len(), pages: pages_of(self).into() }
+        let ids = &self.numbering.now;
+        let pages = pages_of(self).into_iter().map(|page| ids.of(page)).collect();
+        PageRecord { numbering: ids.numbering, generation: self.generation, count: self.info.pages.len(), pages }
     }
 
     /// Whether the pages can't have changed since `record` was made.
     pub fn is_recorded(&self, record: &PageRecord) -> bool {
-        record.generation == self.generation && record.numbering == self.numbering.id
+        record.generation == self.generation && record.numbering == self.numbering.now.numbering
     }
 
     /// Where the pages of `before` are in `now` (a record just made of this document). A page
     /// is named a place only when it is known to be the same page.
     pub fn page_places(&self, before: &PageRecord, now: &PageRecord) -> PagePlaces {
-        let renumbered = before.numbering != now.numbering;
-        let carried = match &self.numbering.from {
-            Some((id, names)) if renumbered && *id == before.numbering => Some(names),
-            _ => None,
-        };
-        if renumbered && carried.is_none() {
-            return PagePlaces { places: vec![None; before.count], renumbered };
-        }
-        // What the pages of the record are called now.
-        let names: Vec<Option<ObjRef>> = before
-            .pages
-            .iter()
-            .map(|page| match carried {
-                Some(names) => names.get(page).copied(),
-                None => self.numbering.gone.get(page).is_none_or(|gone| *gone <= before.generation).then_some(*page),
-            })
-            .collect();
-        let unchanged = before.count == now.count && names.iter().copied().eq(now.pages.iter().copied().map(Some));
+        let unchanged = before.count == now.count && before.pages == now.pages && (!before.pages.is_empty() || before.numbering == now.numbering);
         let places = if unchanged {
             (0..before.count).map(Some).collect()
         } else if before.lists_every_page() && now.lists_every_page() {
-            let at: HashMap<ObjRef, usize> = now.pages.iter().enumerate().map(|(i, page)| (*page, i)).collect();
-            names.iter().map(|page| page.and_then(|page| at.get(&page).copied())).collect()
+            let at: HashMap<PageId, usize> = now.pages.iter().enumerate().map(|(i, page)| (*page, i)).collect();
+            before.pages.iter().map(|page| at.get(page).copied()).collect()
         } else {
             vec![None; before.count]
         };
-        PagePlaces { places, renumbered }
+        PagePlaces { places, renumbered: before.numbering != now.numbering }
     }
 }
 
@@ -192,6 +223,11 @@ mod tests {
         places
     }
 
+    fn renumbered(s: &Session, id: DocId, record: &PageRecord) -> bool {
+        let doc = s.get(id).unwrap();
+        doc.page_places(record, &doc.page_record()).renumbered
+    }
+
     fn save_full(s: &mut Session, id: DocId) {
         let bytes = s.save_full_bytes(id).unwrap();
         s.mark_saved(id, bytes, None).unwrap();
@@ -233,41 +269,65 @@ mod tests {
     }
 
     /// Undo across a full save brings back a graph with the numbers from before it, where a
-    /// page's number is another page's. No page is named a place from the numbers alone.
+    /// page's number is another page's. The pages are followed as what they are, and the numbers
+    /// count as others.
     #[test]
     fn numbers_are_not_compared_across_a_renumbering() {
         let (mut s, id) = open();
         s.apply(id, Edit::DeletePages { pages: vec![0] }).unwrap();
         save_full(&mut s, id);
         let (record, were) = (s.get(id).unwrap().page_record(), widths(&s, id));
+        let numbers = s.get(id).unwrap().page_objects();
         s.undo(id).unwrap();
         let reused = s.get(id).unwrap().page_objects();
-        assert!(record.pages.iter().any(|p| reused.contains(p)), "the two graphs use one number for two pages");
-        assert_eq!(places(&s, id, &record, &were), [None, None]);
-        assert!(s.get(id).unwrap().page_places(&record, &s.get(id).unwrap().page_record()).renumbered);
+        assert!(numbers.iter().any(|p| reused.contains(p)), "the two graphs use one number for two pages");
+        assert_eq!(places(&s, id, &record, &were), [Some(1), Some(2)]);
+        assert!(renumbered(&s, id, &record));
         // Redo is across it once more.
         let (record, were) = (s.get(id).unwrap().page_record(), widths(&s, id));
         s.redo(id).unwrap();
-        assert_eq!(places(&s, id, &record, &were), [None; 3]);
-        // And so are Revert (from the other side of the save) and a reload.
+        assert_eq!(places(&s, id, &record, &were), [None, Some(0), Some(1)]);
+        assert!(renumbered(&s, id, &record));
+        // And so is Revert (from the other side of the save).
         s.undo(id).unwrap();
         let (record, were) = (s.get(id).unwrap().page_record(), widths(&s, id));
         s.revert(id).unwrap();
-        assert_eq!(places(&s, id, &record, &were), [None; 3]);
+        assert_eq!(places(&s, id, &record, &were), [None, Some(0), Some(1)]);
+        assert!(renumbered(&s, id, &record));
+        // A reload opens another file.
         let (record, were) = (s.get(id).unwrap().page_record(), widths(&s, id));
         s.reload(id, three_pages().into()).unwrap();
         assert_eq!(places(&s, id, &record, &were), [None; 2]);
+        assert!(renumbered(&s, id, &record));
     }
 
-    /// Two saves since the record: what the first one called the pages is not known any more.
+    /// Saved on from before a full save, the file still continues that save's bytes: the numbers
+    /// in it are the earlier ones all the same.
     #[test]
-    fn pages_are_not_followed_across_two_renumberings() {
+    fn a_file_saved_from_before_a_renumbering_has_the_earlier_numbers() {
+        let (mut s, id) = open();
+        s.apply(id, Edit::MovePages { pages: vec![2], to: 0 }).unwrap();
+        save_full(&mut s, id);
+        let (record, were) = (s.get(id).unwrap().page_record(), widths(&s, id));
+        s.undo(id).unwrap();
+        let bytes = s.save_bytes(id).unwrap();
+        s.mark_saved(id, bytes, None).unwrap();
+        assert_eq!(places(&s, id, &record, &were), [Some(2), Some(0), Some(1)]);
+        let (record, were) = (s.get(id).unwrap().page_record(), widths(&s, id));
+        s.redo(id).unwrap();
+        assert_eq!(places(&s, id, &record, &were), [Some(1), Some(2), Some(0)]);
+        assert!(renumbered(&s, id, &record));
+    }
+
+    /// Two saves since the record.
+    #[test]
+    fn pages_are_followed_across_two_renumberings() {
         let (mut s, id) = open();
         let (record, were) = (s.get(id).unwrap().page_record(), widths(&s, id));
         save_full(&mut s, id);
         s.apply(id, blank(0)).unwrap();
         save_full(&mut s, id);
-        assert_eq!(places(&s, id, &record, &were), [None; 3]);
+        assert_eq!(places(&s, id, &record, &were), [Some(1), Some(2), Some(3)]);
     }
 
     /// Undo of an insertion frees the page's number, and the next page inserted takes it.
@@ -278,11 +338,82 @@ mod tests {
         let (record, were) = (s.get(id).unwrap().page_record(), widths(&s, id));
         s.undo(id).unwrap();
         s.apply(id, blank(0)).unwrap();
-        assert!(s.get(id).unwrap().page_objects().contains(&record.pages[1]), "the new page has the number");
+        assert!(s.get(id).unwrap().page_objects().contains(&record.pages[1].1), "the new page has the number");
         assert_eq!(places(&s, id, &record, &were), [Some(1), None, Some(2), Some(3)]);
         // A record made since knows the page that has the number now, across a save too.
         let (record, were) = (s.get(id).unwrap().page_record(), widths(&s, id));
         s.apply(id, Edit::MovePages { pages: vec![0], to: 4 }).unwrap();
         assert_eq!(places(&s, id, &record, &were), [Some(3), Some(0), Some(1), Some(2)]);
+    }
+
+    /// A number the page has that took it from an undone one: a record of either is followed
+    /// across a full save as the page it means.
+    #[test]
+    fn a_reused_number_is_carried_for_the_page_that_has_it() {
+        let (mut s, id) = open();
+        s.apply(id, Edit::InsertBlankPage { at: 1, width: 150.0, height: 300.0 }).unwrap();
+        let earlier = (s.get(id).unwrap().page_record(), widths(&s, id));
+        s.undo(id).unwrap();
+        s.apply(id, blank(0)).unwrap();
+        let later = (s.get(id).unwrap().page_record(), widths(&s, id));
+        assert!(later.0.pages.iter().any(|(_, page)| *page == earlier.0.pages[1].1), "the number is given twice");
+        save_full(&mut s, id);
+        assert_eq!(places(&s, id, &later.0, &later.1), [Some(0), Some(1), Some(2), Some(3)]);
+        assert_eq!(places(&s, id, &earlier.0, &earlier.1), [Some(1), None, Some(2), Some(3)]);
+    }
+
+    /// Any order of changes, saves, undo, redo and Revert, against what is true: every page has a
+    /// width no other page ever has. A record made at any time names each page's place, and none
+    /// for a page that is not there.
+    #[test]
+    fn every_record_says_where_its_pages_are() {
+        let mut steps = [0_usize; 10];
+        for seed in 1..=120_u64 {
+            let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            let mut random = |below: usize| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state >> 33) as usize % below.max(1)
+            };
+            let (mut s, id) = open();
+            let mut records: Vec<(PageRecord, Vec<f32>)> = Vec::new();
+            let mut width = 110.0;
+            let mut history = Vec::new();
+            for _ in 0..30 {
+                let count = s.get(id).unwrap().info.pages.len();
+                let step = random(10);
+                match step {
+                    0 | 1 => {
+                        width += 1.0;
+                        s.apply(id, Edit::InsertBlankPage { at: random(count + 1), width, height: 300.0 }).unwrap();
+                    }
+                    2 if count > 1 => s.apply(id, Edit::DeletePages { pages: vec![random(count)] }).unwrap(),
+                    3 => s.apply(id, Edit::MovePages { pages: vec![random(count)], to: random(count + 1) }).unwrap_or_default(),
+                    4 | 5 if s.get(id).unwrap().can_undo().is_some() => drop(s.undo(id).unwrap()),
+                    6 if s.get(id).unwrap().can_redo().is_some() => drop(s.redo(id).unwrap()),
+                    7 => save_full(&mut s, id),
+                    8 => {
+                        let bytes = s.save_bytes(id).unwrap();
+                        s.mark_saved(id, bytes, None).unwrap();
+                    }
+                    9 if random(3) == 0 => s.revert(id).unwrap(),
+                    _ => continue,
+                }
+                steps[step] += 1;
+                history.push(step);
+                let now = widths(&s, id);
+                for (record, were) in &records {
+                    let expected: Vec<Option<usize>> = were.iter().map(|w| now.iter().position(|n| n == w)).collect();
+                    let doc = s.get(id).unwrap();
+                    let got = doc.page_places(record, &doc.page_record()).places;
+                    assert_eq!(got, expected, "seed {seed}, steps {history:?}: {were:?} -> {now:?}");
+                }
+                if random(2) == 0 {
+                    records.push((s.get(id).unwrap().page_record(), now));
+                }
+            }
+        }
+        assert!(steps.iter().all(|n| *n > 20), "{steps:?}");
     }
 }

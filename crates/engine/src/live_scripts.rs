@@ -349,14 +349,6 @@ impl LiveView {
     }
 }
 
-/// Whether graphs `a` and `b` name their objects by the same numbers: both read from one file,
-/// or one from a file that continues the other's with incremental saves (which keep the earlier
-/// bytes, and with them every object's number). A full rewrite numbers the objects anew.
-pub(crate) fn same_numbering(a: &pdfcraft_cos::Document, b: &pdfcraft_cos::Document) -> bool {
-    let (a, b) = (a.bytes(), b.bytes());
-    std::sync::Arc::ptr_eq(a, b) || a.starts_with(b) || b.starts_with(a)
-}
-
 /// What the console is told when a renumbering took the scripts' view changes away.
 pub(crate) const VIEW_RESET_NOTE: &str = "The document's objects were renumbered (a full save, or undo or redo across one): what its page actions and timers showed, hid or gave another icon is shown as the document has it again";
 

@@ -1316,11 +1316,11 @@ mod tests {
     }
 
     /// An edit is undone across a full save, which numbered every object anew: the numbers of
-    /// the pages are other pages' by then. What is held on them can't be told where to go, so
-    /// it is set aside; matched by the numbers it was written to another page. A field with a
-    /// name of its own is still that field.
+    /// the pages are other pages' by then. What is held stays on its page, which the document
+    /// knows whatever its number is; matched by the numbers it was written to another page. A
+    /// field with a name of its own is still that field.
     #[test]
-    fn what_is_held_across_a_renumbering_is_set_aside() {
+    fn what_is_held_stays_on_its_page_across_a_renumbering() {
         use pdfcraft_engine::Edit;
         for (split, through) in [(false, 0), (true, 0), (true, 1)] {
             let what = format!("split: {split}, through view {through}");
@@ -1353,15 +1353,10 @@ mod tests {
             let now = app.session.get(id).unwrap().page_objects();
             let at = now.iter().position(|p| *p == before[1]);
             assert!(at.is_some() && at != second_page(&app, id), "{what}: the number is another page's now ({at:?})");
-            assert_eq!(pages_typed_on(&app, id)[1..], [None; 5], "{what}");
-            let (held, selected) = pages_held_on(&app.views[0]);
-            assert_eq!((held, selected), (vec![None; 4], vec![None; 5]), "{what}");
-            let mut aside: Vec<&str> = app.views[0].stranded.iter().map(|s| s.text.as_str()).collect();
-            aside.sort_unstable();
-            let mut typed = TYPED[1..].to_vec();
-            typed.push("typed composer");
-            typed.sort_unstable();
-            assert_eq!(aside, typed, "{what}");
+            // Everything is on the page it was typed on, and nothing is on that other page.
+            assert_eq!(pages_typed_on(&app, id), [second_page(&app, id); 6], "{what}");
+            assert_eq!(pages_held_on(&app.views[0]).0, [second_page(&app, id); 4], "{what}");
+            assert!(app.views[0].stranded.is_empty(), "{what}");
             // The field is the one called `f2`, on its own page.
             assert_eq!((draft(&app, 0), pages_typed_on(&app, id)[0]), (Some(TYPED[0]), second_page(&app, id)), "{what}");
         }
