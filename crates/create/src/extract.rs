@@ -314,7 +314,7 @@ thread_local! {
 /// What a JPEG's frame header gives, which is what decoding it goes by, whatever its dictionary
 /// says: its width, its height and the number of its components. An image of one pixel can hold
 /// a header of 500 megapixels.
-fn jpeg_frame(data: &[u8]) -> Option<(usize, usize, u8)> {
+pub(crate) fn jpeg_frame(data: &[u8]) -> Option<(usize, usize, u8)> {
     let mut frame = None;
     let _ = craft_image_codecs::jpeg_probe::walk_jpeg_segments(data, |marker, _span, seg| {
         if craft_image_codecs::jpeg_probe::is_sof_marker(marker) {

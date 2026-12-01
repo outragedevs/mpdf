@@ -136,6 +136,7 @@ fn scans_are_whole(bytes: &[u8]) -> bool {
     ended.extend_from_slice(&[0xFF, 0xD9]);
     let mut limits = craft_jpeg::Limits::default();
     limits.max_pixels = MAX_PIXELS;
+    limits.max_alloc = limits.max_alloc.min(decoder_room(&ended));
     craft_jpeg::decode(&ended, &limits, None).is_ok_and(|decoded| !decoded.damaged)
 }
 
@@ -224,6 +225,17 @@ fn scans_end(bytes: &[u8]) -> Option<usize> {
     (!components.is_empty() && components.iter().all(|(_, coded)| coded.iter().all(|bit| *bit == 0))).then_some(end)
 }
 
+/// The memory decoding JPEG `bytes` may take: what the frame in its header needs
+/// ([`crate::extract::jpeg_limits`]), with room for what comes with a small picture. A file whose
+/// frame can't be read from here (a segment before it is broken, see [`pixels_only`]) may still
+/// decode: it gets what the largest frame allowed ([`MAX_PIXELS`]) needs, not the decoder's 8 GiB.
+fn decoder_room(bytes: &[u8]) -> u64 {
+    const LEAST: u64 = 64 << 20;
+    const SIDE: usize = 8 << 10; // squared, MAX_PIXELS
+    let (w, h, n) = crate::extract::jpeg_frame(bytes).unwrap_or((SIDE, SIDE, 4));
+    crate::extract::jpeg_limits(w, h, n).max_alloc.max(LEAST)
+}
+
 /// JPEG `bytes` decoded, turned as `orientation` says and encoded again, with their resolution
 /// and the ICC profile `bytes` carry.
 ///
@@ -236,7 +248,7 @@ fn encoded_again(bytes: &[u8], orientation: u16, whole: Option<fn(&[u8]) -> bool
     DECODES.with(|c| c.set(c.get().saturating_add(1)));
     let opts = craft_image_codecs::DecodeOptions {
         keep_orientation: false,
-        limits: craft_image_codecs::Limits { max_pixels: MAX_PIXELS, ..Default::default() },
+        limits: craft_image_codecs::Limits { max_pixels: MAX_PIXELS, max_alloc: decoder_room(bytes), ..Default::default() },
     };
     let mut img = craft_image_codecs::decode_as_with(craft_image_codecs::Format::Jpeg, bytes, &opts).map_err(|_| Undecoded::Unreadable)?;
     if whole.map_or_else(|| crate::cut_off(&img), |whole| !whole(bytes)) {
@@ -347,6 +359,21 @@ fn jfif_density_dpi(bytes: &[u8]) -> Option<(f32, f32)> {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    /// The decoder gets memory for the frame the header names, and where that can't be read for
+    /// the largest one that is decoded; never the gigabytes it allows itself.
+    #[test]
+    fn a_jpeg_is_decoded_in_the_memory_its_frame_needs() {
+        let frame = |w: u16, h: u16| {
+            let ([w0, w1], [h0, h1]) = (w.to_be_bytes(), h.to_be_bytes());
+            vec![0xFF, 0xD8, 0xFF, 0xC0, 0, 17, 8, h0, h1, w0, w1, 3, 1, 0x11, 0, 2, 0x11, 0, 3, 0x11, 0, 0xFF, 0xD9]
+        };
+        assert_eq!(super::decoder_room(&frame(64, 64)), 64 << 20);
+        let large = super::decoder_room(&frame(4000, 3000));
+        assert!((4000 * 3000 * 3 * 8..4000 * 3000 * 3 * 11).contains(&large), "{large}");
+        let unread = super::decoder_room(b"\xFF\xD8\xFF");
+        assert!((super::MAX_PIXELS * 4 * 8..8 << 30).contains(&unread), "{unread}");
+    }
+
     use super::*;
     use crate::tests::phone_jpeg;
 

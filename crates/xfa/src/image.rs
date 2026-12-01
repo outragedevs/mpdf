@@ -168,6 +168,46 @@ fn cut_off(img: &craft_image_codecs::Image) -> bool {
 
 const CUT_OFF: &str = "its data ends early (the picture is cut off or damaged), so part of it is missing";
 
+/// PNG `data` without the chunks `dropped` names (by their kind and data): what nobody here
+/// reads, or what would inflate past a limit of its own while the pixels are decoded.
+/// `Borrowed` when there is none; `None` when there is no memory for the copy. Reading stops at
+/// the first chunk that is not all there: the decoder sees the rest as it is.
+pub fn png_without(data: &[u8], dropped: impl FnMut(&[u8; 4], &[u8]) -> bool) -> Option<std::borrow::Cow<'_, [u8]>> {
+    /// Length, kind and checksum, around a chunk's data.
+    const AROUND: usize = 12;
+    let mut dropped = dropped;
+    let mut out: Option<Vec<u8>> = None;
+    let mut at = 8usize;
+    let mut kept_to = 0usize;
+    while let Some((head, rest)) = data.get(at..).and_then(|rest| rest.split_first_chunk::<8>()) {
+        let [l0, l1, l2, l3, kind @ ..] = head;
+        let len = usize::try_from(u32::from_be_bytes([*l0, *l1, *l2, *l3])).ok();
+        let Some((len, chunk)) = len.and_then(|len| Some((len, rest.get(..len)?))) else { break };
+        let Some(next) = len.checked_add(AROUND).and_then(|n| at.checked_add(n)).filter(|next| *next <= data.len()) else { break };
+        if dropped(kind, chunk) {
+            let mut kept = match out.take() {
+                Some(kept) => kept,
+                None => {
+                    let mut kept = Vec::new();
+                    kept.try_reserve_exact(data.len()).ok()?;
+                    kept
+                }
+            };
+            kept.extend_from_slice(data.get(kept_to..at).unwrap_or_default());
+            out = Some(kept);
+            kept_to = next;
+        }
+        at = next;
+    }
+    Some(match out {
+        Some(mut kept) => {
+            kept.extend_from_slice(data.get(kept_to..).unwrap_or_default());
+            std::borrow::Cow::Owned(kept)
+        }
+        None => std::borrow::Cow::Borrowed(data),
+    })
+}
+
 /// Decode a PNG, GIF (its first frame), BMP or TIFF (its first page). JPEGs are embedded as they
 /// are and are not decoded here. The error is the warning to show.
 pub fn decode(data: &[u8]) -> Result<Decoded, String> {
@@ -179,7 +219,10 @@ pub fn decode(data: &[u8]) -> Result<Decoded, String> {
     match kind(data) {
         Some(Kind::Png) => {
             let opts = craft_image_codecs::DecodeOptions { keep_orientation: true, limits: decode_limits() };
-            let img = craft_image_codecs::decode_as_with(craft_image_codecs::Format::Png, data, &opts).map_err(|e| match e {
+            // Only the pixels are taken: text and a colour profile could each inflate to the
+            // limit the pixels have, only to be thrown away.
+            let data = png_without(data, |kind, _| matches!(kind, b"iCCP" | b"tEXt" | b"zTXt" | b"iTXt")).ok_or_else(too_big)?;
+            let img = craft_image_codecs::decode_as_with(craft_image_codecs::Format::Png, &data, &opts).map_err(|e| match e {
                 craft_image_codecs::CodecError::LimitExceeded(_) => too_big(),
                 other => bad(other.to_string()),
             })?;
@@ -249,6 +292,28 @@ pub fn decode(data: &[u8]) -> Result<Decoded, String> {
 
 #[cfg(test)]
 mod tests {
+    /// A chunk with its checksum left zero, which dropping it does not look at.
+    fn chunk(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
+        [&u32::try_from(data.len()).unwrap().to_be_bytes()[..], kind, data, &[0; 4]].concat()
+    }
+
+    #[test]
+    fn chunks_are_dropped_from_a_png_wherever_they_are() {
+        let sign = b"\x89PNG\r\n\x1a\n".to_vec();
+        let (a, b, text) = (chunk(b"IHDR", &[1; 13]), chunk(b"IDAT", b"pixels"), chunk(b"zTXt", b"x\0\0words"));
+        let end = chunk(b"IEND", &[]);
+        let without = |data: &[u8]| super::png_without(data, |kind, _| kind == b"zTXt").unwrap().into_owned();
+        let plain = [&sign[..], &a, &b, &end].concat();
+        assert!(matches!(super::png_without(&plain, |kind, _| kind == b"zTXt"), Some(std::borrow::Cow::Borrowed(_))));
+        assert_eq!(without(&[&sign[..], &a, &text, &text, &b, &text, &end].concat()), plain);
+        // A chunk that is not all there is left as it is, with everything from it on.
+        let cut = [&sign[..], &a, &text, &b, &text[..text.len() - 1]].concat();
+        assert_eq!(without(&cut), [&sign[..], &a, &b, &text[..text.len() - 1]].concat());
+        for data in [&b""[..], b"\x89PNG\r\n\x1a\n", b"\x89PNG\r\n\x1a\n\xff\xff\xff\xffzTXt"] {
+            assert_eq!(without(data), data);
+        }
+    }
+
     /// A 1 × 2 grey TIFF of two one-row strips; with `cut`, the second strip lies past the end of
     /// the file.
     fn two_strip_tiff(cut: bool) -> Vec<u8> {

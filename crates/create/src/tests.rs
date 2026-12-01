@@ -4097,3 +4097,81 @@ fn a_decoded_jpeg_is_read_in_the_colours_its_transform_says() {
     let (_, rgba) = exported_rgba(&doc);
     assert!(rgba.as_chunks::<4>().0.iter().all(|p| p[0] <= 6 && p[1] >= 249 && p[2] >= 249), "YCCK by /ColorTransform: {:?}", &rgba[..4]);
 }
+
+/// An RLE8 BMP of `side` × `side` pixels that has only its header, `data` bytes nobody reads and
+/// the end of the picture: everything it is is in its header.
+fn sparse_bmp(side: i32, data: usize) -> Vec<u8> {
+    let offset = 14 + 40 + 4;
+    let mut bmp = b"BM".to_vec();
+    bmp.extend_from_slice(&u32::try_from(offset + data + 2).unwrap().to_le_bytes());
+    bmp.extend_from_slice(&[0; 4]);
+    bmp.extend_from_slice(&u32::try_from(offset).unwrap().to_le_bytes());
+    bmp.extend_from_slice(&40u32.to_le_bytes());
+    bmp.extend_from_slice(&side.to_le_bytes());
+    bmp.extend_from_slice(&side.to_le_bytes());
+    bmp.extend_from_slice(&1u16.to_le_bytes());
+    bmp.extend_from_slice(&8u16.to_le_bytes());
+    for field in [1u32, 0, 2835, 2835, 1, 0] {
+        bmp.extend_from_slice(&field.to_le_bytes());
+    }
+    bmp.extend_from_slice(&[10, 20, 30, 0]); // the palette's one colour
+    bmp.extend_from_slice(&[0, 1]); // end of the picture
+    bmp.resize(bmp.len() + data, 0);
+    bmp
+}
+
+/// A BMP's header alone says how large it is, and the decoder makes room for all of it. More than
+/// 512 MiB is refused before that, as it was by the decoder before this one; with the decoder's
+/// own limit a file of 64 KB got gigabytes.
+#[test]
+fn a_bmp_that_decodes_to_more_than_512_mib_is_refused() {
+    let (over, under) = (sparse_bmp(13_400, 1 << 16), sparse_bmp(300, 0));
+    const { assert!(13_400 * 13_400 * 3 > MAX_DECODED_SMALL) };
+    match embed("over.bmp", &over, 1) {
+        Err(CreateError::Image(_, why)) => assert!(why.contains("too large"), "{why}"),
+        Err(other) => panic!("{other:?}"),
+        Ok(pages) => panic!("decoded {} bytes", pages[0].data.len()),
+    }
+    assert_eq!(embed("under.bmp", &under, 1).unwrap()[0].px, (300, 300));
+}
+
+/// What is made of decoded pixels is at most as large as they are: one byte for a gray pixel,
+/// three for a coloured one, and one more for its opacity.
+#[test]
+fn an_image_takes_no_more_than_its_decoded_pixels() {
+    let image = |made: Option<Embedded>| made.map(|e| (e.data, e.smask.map(|(_, alpha)| alpha))).unwrap();
+    assert_eq!(image(coloured_image::<3>(&[1, 2, 3, 4, 4, 4], (2, 1), (72.0, 72.0))), (vec![1, 2, 3, 4, 4, 4], None));
+    assert_eq!(image(coloured_image::<3>(&[7, 7, 7, 4, 4, 4], (2, 1), (72.0, 72.0))), (vec![7, 4], None));
+    assert_eq!(image(coloured_image::<4>(&[1, 2, 3, 255, 4, 4, 4, 9], (2, 1), (72.0, 72.0))), (vec![1, 2, 3, 4, 4, 4], Some(vec![255, 9])));
+    assert_eq!(image(coloured_image::<4>(&[5, 5, 5, 255], (1, 1), (72.0, 72.0))), (vec![5], None));
+    assert_eq!(image(coloured_image::<2>(&[5, 255, 6, 0], (2, 1), (72.0, 72.0))), (vec![5, 6], Some(vec![255, 0])));
+}
+
+/// A PNG's colour profile and text may inflate to 64 MiB, as with the decoder before this one,
+/// not to the gigabytes its pixels may take. A profile past that is left out, as one that can't
+/// be read is; the picture is kept.
+#[test]
+fn a_png_profile_or_text_that_inflates_past_its_limit_is_left_out() {
+    let chunk = |kind: &[u8; 4], data: &[u8]| {
+        let body = [&kind[..], data].concat();
+        [&u32::try_from(data.len()).unwrap().to_be_bytes()[..], &body, &png_crc32(&body).to_be_bytes()].concat()
+    };
+    let img = craft_image_codecs::Image::from_u8(2, 1, craft_image_codecs::ChannelLayout::Rgb, vec![1, 2, 3, 4, 5, 6]).unwrap();
+    let plain = craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap();
+    // After the signature and the header.
+    let with = |extra: &[u8]| [&plain[..33], extra, &plain[33..]].concat();
+    let zeros = |mib: usize| pdfcraft_filters::encode_flate(&vec![0u8; mib << 20]);
+    let profile = |mib: usize| chunk(b"iCCP", &[b"p\0\0".as_slice(), &zeros(mib)].concat());
+    let icc = |png: &[u8]| {
+        let page = embed("a.png", png, 1).unwrap().remove(0);
+        assert_eq!(page.data, [1, 2, 3, 4, 5, 6], "the picture is kept");
+        page.icc.map(|icc| icc.len())
+    };
+    assert_eq!(icc(&with(&profile(2))), Some(2 << 20), "a large profile is the picture's");
+    assert_eq!(icc(&with(&profile(70))), None, "one past the limit is not read");
+    let text = chunk(b"zTXt", &[b"words\0\0".as_slice(), &zeros(70)].concat());
+    assert!(matches!(png_metadata_bounded(&with(&text)), Some(std::borrow::Cow::Owned(kept)) if kept == plain));
+    let small = chunk(b"tEXt", b"words\0a few");
+    assert!(matches!(png_metadata_bounded(&with(&small)), Some(std::borrow::Cow::Borrowed(_))));
+    assert_eq!(icc(&with(&[text, small].concat())), None);
+}

@@ -360,13 +360,53 @@ fn high_bytes(samples: &[u8]) -> Result<Vec<u8>, SampleError> {
     Ok(out)
 }
 
+/// PNG `bytes` without the metadata that could inflate past [`MAX_PNG_METADATA`]: the decoder
+/// holds a colour profile and the text only to the limit of the pixels ([`MAX_DECODED_BYTES`]),
+/// and a few megabytes of zlib would ask for all of it. A profile that does inflate past it is
+/// not the picture's colours: the picture is embedded without one, as it is with one that can't
+/// be read. Text is kept as long as all of it together can't (a resolution may be in it).
+/// `None`: no memory for the copy.
+fn png_metadata_bounded(bytes: &[u8]) -> Option<std::borrow::Cow<'_, [u8]>> {
+    let mut text = 0usize;
+    pdfcraft_xfa::image::png_without(bytes, |kind, data| match kind {
+        b"iCCP" => data.len().saturating_mul(MAX_INFLATION) > MAX_PNG_METADATA && !png_profile_fits(data),
+        b"tEXt" | b"zTXt" | b"iTXt" => {
+            // At most what the chunk inflates to (or takes as it is, Latin-1 as UTF-8).
+            text =
+                text.saturating_add(data.len().saturating_mul(if kind == b"tEXt" || !png_text_compressed(kind, data) { 2 } else { MAX_INFLATION }));
+            text > MAX_PNG_METADATA
+        }
+        _ => false,
+    })
+}
+
+/// Whether a text chunk's value is compressed: an iTXt chunk says so after its keyword.
+fn png_text_compressed(kind: &[u8; 4], data: &[u8]) -> bool {
+    kind == b"zTXt" || data.iter().position(|b| *b == 0).and_then(|nul| data.get(nul.saturating_add(1))) != Some(&0)
+}
+
+/// Whether the profile in iCCP chunk `data` (its name, NUL, the compression method, zlib)
+/// inflates to no more than [`MAX_PNG_METADATA`].
+fn png_profile_fits(data: &[u8]) -> bool {
+    let Some(zlib) = data.iter().position(|b| *b == 0).and_then(|nul| data.get(nul.saturating_add(2)..)) else { return false };
+    pdfcraft_filters::decode(&[(pdfcraft_filters::Filter::Flate, Default::default())], zlib, MAX_PNG_METADATA).is_ok()
+}
+
+/// Most bytes a PNG's colour profile, or its text, may inflate to: the limit the decoder before
+/// `craft-image-codecs` had.
+const MAX_PNG_METADATA: usize = 64 << 20;
+
+/// Most that Flate expands by.
+const MAX_INFLATION: usize = 1032;
+
 fn png_image(name: &str, bytes: &[u8]) -> Result<Embedded, CreateError> {
     let bad = |m: String| CreateError::Image(name.into(), m);
     let opts = craft_image_codecs::DecodeOptions {
         keep_orientation: true,
         limits: craft_image_codecs::Limits { max_alloc: MAX_DECODED_BYTES as u64, ..Default::default() },
     };
-    let img = craft_image_codecs::decode_as_with(craft_image_codecs::Format::Png, bytes, &opts).map_err(|e| match e {
+    let bytes = png_metadata_bounded(bytes).ok_or_else(|| bad("not enough memory for this image".into()))?;
+    let img = craft_image_codecs::decode_as_with(craft_image_codecs::Format::Png, &bytes, &opts).map_err(|e| match e {
         craft_image_codecs::CodecError::LimitExceeded(m) => bad(format!("image too large: {m}")),
         other => bad(other.to_string()),
     })?;
@@ -422,20 +462,40 @@ fn png_image(name: &str, bytes: &[u8]) -> Result<Embedded, CreateError> {
     Ok(Embedded { dict: d, data: colour, filtered: false, smask, icc, px: (w, h), dpi })
 }
 
-/// 8-bit RGBA pixels → an image (gray when every pixel is, with a soft mask when any pixel is
-/// not opaque).
-fn rgba_image(rgba: &[u8], (w, h): (u32, u32), dpi: (f64, f64)) -> Embedded {
-    let gray = rgba.as_chunks::<4>().0.iter().all(|p| p[0] == p[1] && p[1] == p[2]);
-    let opaque = rgba.as_chunks::<4>().0.iter().all(|p| p[3] == 255);
-    let colour: Vec<u8> = if gray {
-        rgba.as_chunks::<4>().0.iter().map(|p| p[0]).collect()
+/// A copy of `data`, asked for fallibly.
+fn copied(data: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(data.len()).ok()?;
+    out.extend_from_slice(data);
+    Some(out)
+}
+
+/// 8-bit pixels of `N` bytes → an image (gray when every pixel is, with a soft mask when any
+/// pixel is not opaque): gray and opacity (2), red, green and blue (3), or with opacity (4). Its
+/// buffers are the ones that are kept, asked for fallibly, and take no more than `pixels` does.
+/// `None`: no memory for them.
+fn coloured_image<const N: usize>(pixels: &[u8], (w, h): (u32, u32), dpi: (f64, f64)) -> Option<Embedded> {
+    let px = pixels.as_chunks::<N>().0;
+    let at = |p: &[u8; N], i: usize| p.get(i).copied();
+    let opacity = if N == 2 { 1 } else { 3 };
+    let gray = N == 2 || px.iter().all(|p| at(p, 0) == at(p, 1) && at(p, 1) == at(p, 2));
+    let opaque = px.iter().all(|p| at(p, opacity).is_none_or(|a| a == 255));
+    let mut colour: Vec<u8> = Vec::new();
+    colour.try_reserve_exact(px.len().checked_mul(if gray { 1 } else { 3 })?).ok()?;
+    if gray {
+        colour.extend(px.iter().filter_map(|p| at(p, 0)));
     } else {
-        rgba.as_chunks::<4>().0.iter().flat_map(|p| [p[0], p[1], p[2]]).collect()
-    };
+        px.iter().for_each(|p| colour.extend_from_slice(p.get(..3).unwrap_or_default()));
+    }
     let mut d = Dict::new();
     d.set(b"ColorSpace".to_vec(), Object::name(if gray { "DeviceGray" } else { "DeviceRGB" }));
     d.set(b"BitsPerComponent".to_vec(), Object::Int(8));
-    let smask = (!opaque).then(|| {
+    let smask = if opaque {
+        None
+    } else {
+        let mut alpha: Vec<u8> = Vec::new();
+        alpha.try_reserve_exact(px.len()).ok()?;
+        alpha.extend(px.iter().filter_map(|p| at(p, opacity)));
         let mut m = Dict::new();
         m.set(b"Type".to_vec(), Object::name("XObject"));
         m.set(b"Subtype".to_vec(), Object::name("Image"));
@@ -443,9 +503,9 @@ fn rgba_image(rgba: &[u8], (w, h): (u32, u32), dpi: (f64, f64)) -> Embedded {
         m.set(b"Height".to_vec(), Object::Int(h as i64));
         m.set(b"ColorSpace".to_vec(), Object::name("DeviceGray"));
         m.set(b"BitsPerComponent".to_vec(), Object::Int(8));
-        (m, rgba.as_chunks::<4>().0.iter().map(|p| p[3]).collect())
-    });
-    Embedded { dict: d, data: colour, filtered: false, smask, icc: None, px: (w, h), dpi }
+        Some((m, alpha))
+    };
+    Some(Embedded { dict: d, data: colour, filtered: false, smask, icc: None, px: (w, h), dpi })
 }
 
 /// BMP and GIF (the first frame), through `craft-image-codecs`. Their resolution is not read:
@@ -459,15 +519,37 @@ fn decoded(name: &str, bytes: &[u8], format: craft_image_codecs::Format) -> Resu
     {
         return Err(CreateError::Image(name.into(), "the GIF's screen is larger than 4096×4096 pixels".into()));
     }
-    let img = craft_image_codecs::decode_as_with(format, bytes, &craft_image_codecs::DecodeOptions::default())
-        .map_err(|e| CreateError::Image(name.into(), e.to_string()))?;
+    let bad = |m: String| CreateError::Image(name.into(), m);
+    let img = craft_image_codecs::decode_as_with(format, bytes, &decoded_options()).map_err(|e| match e {
+        craft_image_codecs::CodecError::LimitExceeded(m) => bad(format!("image too large: {m}")),
+        other => bad(other.to_string()),
+    })?;
     if cut_off(&img) {
-        return Err(CreateError::Image(name.into(), INCOMPLETE.into()));
+        return Err(bad(INCOMPLETE.into()));
     }
-    let dims = (img.width(), img.height());
-    let raw = img.to_rgba8();
-    Ok(rgba_image(&raw, dims, (72.0, 72.0)))
+    let (px, dpi) = ((img.width(), img.height()), (72.0, 72.0));
+    // From the decoder's own buffer: what is made of it is what is kept, and no larger
+    // (`Image::to_rgba8` is a third buffer, larger than an opaque picture's own, that can't fail).
+    let made = match (img.layout(), img.as_u8()) {
+        (craft_image_codecs::ChannelLayout::Rgb, Some(rgb)) => coloured_image::<3>(rgb, px, dpi),
+        (craft_image_codecs::ChannelLayout::Rgba, Some(rgba)) => coloured_image::<4>(rgba, px, dpi),
+        _ => return Err(bad("unexpected pixel layout".into())),
+    };
+    made.ok_or_else(|| bad("not enough memory for this image".into()))
 }
+
+/// How a BMP or a GIF is decoded: to no more than [`MAX_DECODED_SMALL`]. With what
+/// [`coloured_image`] makes of it, no more than twice that is held.
+fn decoded_options() -> craft_image_codecs::DecodeOptions {
+    craft_image_codecs::DecodeOptions {
+        limits: craft_image_codecs::Limits { max_alloc: MAX_DECODED_SMALL, ..Default::default() },
+        ..Default::default()
+    }
+}
+
+/// Most decoded bytes a BMP or a GIF may take (512 MiB, as before `craft-image-codecs`, whose own
+/// limit is 8 GiB): its header alone says how large it is.
+const MAX_DECODED_SMALL: u64 = 512 << 20;
 
 fn le16(b: &[u8], at: usize) -> Option<u16> {
     b.get(at..at + 2).map(|x| u16::from_le_bytes([x[0], x[1]]))
@@ -737,6 +819,7 @@ fn tiff_pages_within(name: &str, bytes: &[u8], wanted: usize, budget: usize) -> 
             .into())
         })?;
         let data = data_buf.as_ref();
+        let no_memory = || bad("not enough memory for this image".into());
         let page = match img.layout() {
             L::Gray if tiff_page_is_bilevel(tags.as_ref()) => {
                 // Bilevel scans stay 1 bit per pixel (0 = black).
@@ -758,25 +841,22 @@ fn tiff_pages_within(name: &str, bytes: &[u8], wanted: usize, budget: usize) -> 
                 let mut d = Dict::new();
                 d.set(b"ColorSpace".to_vec(), Object::name("DeviceGray"));
                 d.set(b"BitsPerComponent".to_vec(), Object::Int(8));
-                Embedded { dict: d, data: data.to_vec(), filtered: false, smask: None, icc: None, px: (w, h), dpi }
+                Embedded { dict: d, data: copied(data).ok_or_else(no_memory)?, filtered: false, smask: None, icc: None, px: (w, h), dpi }
             }
             L::Rgb => {
                 let mut d = Dict::new();
                 d.set(b"ColorSpace".to_vec(), Object::name("DeviceRGB"));
                 d.set(b"BitsPerComponent".to_vec(), Object::Int(8));
-                Embedded { dict: d, data: data.to_vec(), filtered: false, smask: None, icc: None, px: (w, h), dpi }
+                Embedded { dict: d, data: copied(data).ok_or_else(no_memory)?, filtered: false, smask: None, icc: None, px: (w, h), dpi }
             }
             L::Cmyk => {
                 let mut d = Dict::new();
                 d.set(b"ColorSpace".to_vec(), Object::name("DeviceCMYK"));
                 d.set(b"BitsPerComponent".to_vec(), Object::Int(8));
-                Embedded { dict: d, data: data.to_vec(), filtered: false, smask: None, icc: None, px: (w, h), dpi }
+                Embedded { dict: d, data: copied(data).ok_or_else(no_memory)?, filtered: false, smask: None, icc: None, px: (w, h), dpi }
             }
-            L::Rgba => rgba_image(data, (w, h), dpi),
-            L::GrayA => {
-                let rgba: Vec<u8> = data.as_chunks::<2>().0.iter().flat_map(|p| [p[0], p[0], p[0], p[1]]).collect();
-                rgba_image(&rgba, (w, h), dpi)
-            }
+            L::Rgba => coloured_image::<4>(data, (w, h), dpi).ok_or_else(no_memory)?,
+            L::GrayA => coloured_image::<2>(data, (w, h), dpi).ok_or_else(no_memory)?,
             other => return Err(bad(format!("{other:?} TIFF images aren't supported yet"))),
         };
         kept = kept.saturating_add(page.data.len()).saturating_add(page.smask.as_ref().map_or(0, |(_, alpha)| alpha.len()));

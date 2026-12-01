@@ -120,6 +120,27 @@ fn picture_file(cos: &Cos, image: ObjRef) -> Result<(&'static str, Vec<u8>), Str
     }
 }
 
+/// The size a PNG's or JPEG's header gives, as stored: what [`picture_file`] writes is one of
+/// these, and anything else is not its file. Nothing is decoded or inflated for it.
+fn header_size(file: &[u8]) -> Option<(u32, u32)> {
+    if file.starts_with(b"\x89PNG\r\n\x1a\n") {
+        let (w, h) = file.get(16..24)?.split_first_chunk::<4>()?;
+        return (file.get(12..16)? == b"IHDR").then_some((u32::from_be_bytes(*w), u32::from_be_bytes(h.try_into().ok()?)));
+    }
+    let mut size = None;
+    let _ = craft_image_codecs::jpeg_probe::walk_jpeg_segments(file, |marker, _span, seg| {
+        use craft_image_codecs::jpeg_probe::JpegVisit;
+        if !craft_image_codecs::jpeg_probe::is_sof_marker(marker) {
+            return Ok(JpegVisit::Continue);
+        }
+        if let Some(&[_, h0, h1, w0, w1]) = seg.get(..5) {
+            size = Some((u32::from(u16::from_be_bytes([w0, w1])), u32::from(u16::from_be_bytes([h0, h1]))));
+        }
+        Ok(JpegVisit::Stop)
+    });
+    size
+}
+
 /// Whether image object `image` in `cos` is the picture `file` (as [`picture_file`] writes it).
 /// The sizes are compared first, so an unrelated image is not re-encoded to find out.
 pub(crate) fn is_picture(cos: &Cos, image: ObjRef, file: &[u8]) -> bool {
@@ -134,7 +155,7 @@ pub(crate) fn is_picture(cos: &Cos, image: ObjRef, file: &[u8]) -> bool {
         Object::Stream(s) if s.dict.name(b"Subtype") == Some(b"Image") => size(s),
         _ => return false,
     };
-    let given = craft_image_codecs::probe_size(file).ok().or_else(|| craft_image_codecs::decode(file).ok().map(|img| (img.width(), img.height())));
+    let given = header_size(file);
     stored.is_some() && stored == given && picture_file(cos, image).is_ok_and(|(_, data)| data == file)
 }
 
@@ -191,5 +212,33 @@ fn collect(cos: &Cos, res: &Dict, depth: usize, seen: &mut HashSet<ObjRef>, best
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod size_tests {
+    use super::header_size;
+
+    /// Only a PNG's or a JPEG's header is looked at: a picture of another kind, however large
+    /// what it claims, is not decoded to find that it is not the stored one.
+    #[test]
+    fn the_size_comes_from_the_header_alone() {
+        let img = craft_image_codecs::Image::from_u8(3, 2, craft_image_codecs::ChannelLayout::Rgb, vec![9; 18]).unwrap();
+        let encode = |format| craft_image_codecs::encode(&img, format, &craft_image_codecs::EncodeOptions::default()).unwrap();
+        for format in [craft_image_codecs::Format::Png, craft_image_codecs::Format::Jpeg] {
+            assert_eq!(header_size(&encode(format)), Some((3, 2)), "{format:?}");
+        }
+        for file in [
+            &b""[..],
+            b"\x89PNG\r\n\x1a\n",
+            b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0",
+            b"\xFF\xD8",
+            b"\xFF\xD8\xFF\xC0\0\x04\x08\0",
+            b"GIF89a\x01\0\x01\0",
+        ] {
+            assert_eq!(header_size(file), None);
+        }
+        assert_eq!(header_size(&encode(craft_image_codecs::Format::Bmp)), None);
     }
 }
