@@ -237,8 +237,12 @@ fn finite(s: &Seen) -> bool {
 /// A box found in a tile's reach into its neighbour was dropped, on the grounds that the
 /// neighbour finds the word too. It does not always, and a word that only the reaching tile
 /// found was lost. So such a box is a candidate, and dropped only if a kept box is the same
-/// word. Of two candidates for one word (two tiles reach into a third at a corner of the
-/// page's cuts) the larger is kept. A candidate with a corner that is no number is dropped.
+/// word and of another tile. Of two candidates for one word (two tiles reach into a third at a
+/// corner of the page's cuts) the larger is kept. A candidate with a corner that is no number
+/// is dropped.
+///
+/// In one sentence, for owned boxes and candidates alike: a box is dropped only when a kept
+/// box from a different tile is the same word.
 pub(crate) fn kept(seen: &[Seen]) -> Vec<bool> {
     kept_counting(seen).0
 }
@@ -269,8 +273,10 @@ fn kept_counting(seen: &[Seen]) -> (Vec<bool>, usize) {
             near.keep(at);
         }
     }
-    for (at, _) in largest_first(false) {
-        let known = near.known(at, |_| true);
+    // Of another tile here too: a tile's reach and its cell are one picture, and a box in the
+    // reach that lies on a kept box of the same tile is what the detector found there.
+    for (at, candidate) in largest_first(false) {
+        let known = near.known(at, |other| other.tile != candidate.tile);
         if let (false, Some(keep)) = (known, keep.get_mut(at)) {
             *keep = true;
             near.keep(at);
@@ -453,6 +459,26 @@ mod tests {
         assert_eq!(kept(&[left, broken]), [true, true]);
     }
 
+    /// What one tile found stays as the detector found it, in its reach as in its cell: a box
+    /// in the reach was dropped against a kept box of its own tile that it lies on, which a
+    /// page read whole never does.
+    #[test]
+    fn a_box_in_a_tiles_reach_is_not_dropped_for_a_box_of_the_same_tile() {
+        // Tile 0 finds a line's last word (its centre left of the cut at 1240) and, lying on
+        // it, a box centred right of the cut. Nothing of tile 1 is near.
+        let own = Seen { tile: 0, ..upright(1180.0, 100.0, 1290.0, 130.0, true) };
+        let reach = Seen { tile: 0, ..upright(1196.0, 100.0, 1300.0, 130.0, false) };
+        assert!(same_word(&own.corners, &reach.corners));
+        assert_eq!(kept(&[own, reach]), [true, true]);
+        assert_eq!(kept(&[reach, own]), [true, true]);
+        // Two boxes of one tile, both in its reach: both stay.
+        let other = Seen { tile: 0, ..upright(1250.0, 100.0, 1330.0, 130.0, false) };
+        let again = Seen { tile: 0, ..upright(1254.0, 100.0, 1334.0, 130.0, false) };
+        assert_eq!(kept(&[other, again]), [true, true]);
+        // The same box from another tile is still one word.
+        assert_eq!(kept(&[own, Seen { tile: 2, ..reach }]), [true, false]);
+    }
+
     /// A word only the tile reaching over the cut found was dropped, because its centre lies in
     /// the neighbour's cell: it is kept unless the neighbour found the same word.
     #[test]
@@ -499,7 +525,9 @@ mod tests {
     /// word the third missed, the larger box is kept, whichever comes first.
     #[test]
     fn two_neighbours_finding_one_word_keep_it_once() {
-        let (piece, whole) = (upright(1240.0, 1700.0, 1290.0, 1730.0, false), upright(1200.0, 1700.0, 1290.0, 1730.0, false));
+        // Of two tiles, as the case is: `upright` gives every box no tile owns the same tile,
+        // and two boxes of one tile are not compared.
+        let (piece, whole) = (upright(1240.0, 1700.0, 1290.0, 1730.0, false), Seen { tile: 1, ..upright(1200.0, 1700.0, 1290.0, 1730.0, false) });
         assert_eq!(kept(&[piece, whole]), [false, true]);
         assert_eq!(kept(&[whole, piece]), [true, false]);
     }
@@ -527,28 +555,29 @@ mod tests {
         assert!(kept(&[]).is_empty());
     }
 
-    /// [`kept`] as it was before boxes were filed by place: each box compared with every box
-    /// kept so far. What [`kept`] answers is measured against this.
-    fn kept_comparing_all(seen: &[Seen]) -> (Vec<bool>, usize) {
-        let finite = |s: &Seen| s.corners.iter().flatten().all(|v| v.is_finite());
-        let largest_first = |owned: bool| {
-            let mut boxes: Vec<(usize, &Seen)> = seen.iter().enumerate().filter(|(_, s)| s.owned == owned && finite(s)).collect();
-            boxes.sort_by(|a, b| area(&b.1.corners).abs().total_cmp(&area(&a.1.corners).abs()).then(a.1.tile.cmp(&b.1.tile)));
-            boxes
-        };
-        let mut keep: Vec<bool> = seen.iter().map(|s| s.owned && !finite(s)).collect();
-        let mut compared = 0;
-        for (at, owned) in largest_first(true) {
-            compared += seen.len();
-            let known = seen.iter().zip(&keep).any(|(other, &kept)| kept && other.tile != owned.tile && same_word(&owned.corners, &other.corners));
-            keep[at] |= !known;
+    /// The rule of [`kept`] as it reads, with nothing of how [`kept`] goes about it: the boxes
+    /// are decided in order (those their tile owns first, then the others; in each group the
+    /// largest first, then by tile, then as found), and a box is dropped only when a kept box
+    /// from a different tile is the same word. A box with a corner that is no number is kept
+    /// when its tile owns it and dropped when not. What [`kept`] answers is measured against
+    /// this.
+    ///
+    /// It used to be a copy of [`kept`]'s two loops from before boxes were filed by place, and
+    /// so shared their mistake (the second loop let a box of the same tile count).
+    fn kept_by_the_rule(seen: &[Seen]) -> Vec<bool> {
+        let whole = |s: &Seen| s.corners.iter().flatten().all(|v| v.is_finite());
+        let mut order: Vec<usize> = (0..seen.len()).filter(|&i| whole(&seen[i])).collect();
+        order.sort_by(|&a, &b| {
+            let (a, b) = (&seen[a], &seen[b]);
+            b.owned.cmp(&a.owned).then(area(&b.corners).abs().total_cmp(&area(&a.corners).abs())).then(a.tile.cmp(&b.tile))
+        });
+        let mut keep: Vec<bool> = seen.iter().map(|s| s.owned && !whole(s)).collect();
+        for at in order {
+            let this = &seen[at];
+            let dropped = seen.iter().zip(&keep).any(|(other, &kept)| kept && other.tile != this.tile && same_word(&this.corners, &other.corners));
+            keep[at] = !dropped;
         }
-        for (at, candidate) in largest_first(false) {
-            compared += seen.len();
-            let known = seen.iter().zip(&keep).any(|(other, &kept)| kept && same_word(&candidate.corners, &other.corners));
-            keep[at] |= !known;
-        }
-        (keep, compared)
+        keep
     }
 
     /// Numbers that look random and are the same on every run (xorshift).
@@ -634,7 +663,7 @@ mod tests {
             // From boxes piled on one another to boxes far apart.
             let side = [60.0, 300.0, 2500.0, 40_000.0][dice.below(4) as usize];
             let seen = boxes(&mut dice, count, side);
-            assert_eq!(kept(&seen), kept_comparing_all(&seen).0, "round {round}: {seen:?}");
+            assert_eq!(kept(&seen), kept_by_the_rule(&seen), "round {round}: {seen:?}");
         }
     }
 
@@ -668,7 +697,8 @@ mod tests {
         let compared = |across: usize, down: usize| {
             let seen = dense_page(across, down);
             let (keep, compared) = kept_counting(&seen);
-            let (plainly, all_pairs) = kept_comparing_all(&seen);
+            // Comparing each box with every other is the square of their number.
+            let (plainly, all_pairs) = (kept_by_the_rule(&seen), seen.len() * seen.len());
             assert_eq!(keep, plainly, "{across} × {down}");
             // Words in two tiles' reach are there twice and kept once.
             assert!(keep.iter().any(|k| !k) && keep.iter().filter(|k| **k).count() > seen.len() * 3 / 4, "{across} × {down}");
