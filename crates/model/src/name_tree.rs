@@ -18,8 +18,15 @@ use std::collections::{HashMap, HashSet};
 
 use pdfcraft_cos::{CosError, Dict, Document, ObjRef, Object, PdfString};
 
-/// How deep a tree is followed. A deeper branch is left alone, pairs and all.
-const MAX_DEPTH: usize = 32;
+/// How deep a tree is followed unless the caller names a depth: the root is at 0, and a node
+/// at this depth is still gone through. A deeper branch is left alone, pairs and all.
+///
+/// Guard: an edit has to reach what its caller's reader reads. A reader that goes deeper than
+/// the edit sees pairs the edit can't take out, and what the caller then does (a name it
+/// thinks is gone, a count of what was removed) is wrong. Readers that pair with the edits
+/// here use this constant; one that reads deeper passes its own depth
+/// ([`remove_all_to_depth`]).
+pub const MAX_DEPTH: usize = 32;
 
 /// The least and the greatest key of a node.
 type Span = (Vec<u8>, Vec<u8>);
@@ -55,7 +62,18 @@ impl From<CosError> for NameTreeError {
 /// own leaf, and return them in tree order. A leaf left with nothing leaves its parent's
 /// `/Kids`; a root left with nothing leaves the name dictionary, unless it has keys of its own
 /// to keep. Pairs in a part that can't be read are not offered and stay.
-pub fn remove_all(doc: &mut Document, tree: &[u8], mut take: impl FnMut(&[u8], &Object) -> bool) -> Result<Vec<(Vec<u8>, Object)>, CosError> {
+pub fn remove_all(doc: &mut Document, tree: &[u8], take: impl FnMut(&[u8], &Object) -> bool) -> Result<Vec<(Vec<u8>, Object)>, CosError> {
+    remove_all_to_depth(doc, tree, MAX_DEPTH, take)
+}
+
+/// [`remove_all`] for a caller whose reader follows the tree to another depth than
+/// [`MAX_DEPTH`]: nodes down to `depth` (the root is at 0) are gone through.
+pub fn remove_all_to_depth(
+    doc: &mut Document,
+    tree: &[u8],
+    depth: usize,
+    mut take: impl FnMut(&[u8], &Object) -> bool,
+) -> Result<Vec<(Vec<u8>, Object)>, CosError> {
     let Some(slot) = tree_slot(doc, tree) else { return Ok(Vec::new()) };
     let mut out = Vec::new();
     let mut taking = |key: &[u8], value: &Object| {
@@ -65,7 +83,7 @@ pub fn remove_all(doc: &mut Document, tree: &[u8], mut take: impl FnMut(&[u8], &
         }
         Visit::Keep
     };
-    walk(doc, tree, &slot, MAX_DEPTH, &mut taking)?;
+    walk(doc, tree, &slot, depth, &mut taking)?;
     Ok(out)
 }
 

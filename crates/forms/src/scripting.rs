@@ -783,6 +783,15 @@ pub fn set_document_script(doc: &mut Document, name: &str, js: Option<&str>) -> 
     // In a copy: a tree with no place for the new script keeps the old one.
     let mut with = doc.clone();
     name_tree::remove_all(&mut with, b"JavaScript", |key, _| PdfString::literal(key.to_vec()).to_text() == name)?;
+    // Guard: the reader of this tree ([`document_scripts_named`]) is bounded by the nodes it
+    // visits, not by depth, so it lists a script in a branch deeper than the edit goes. Such a
+    // script stays where it is; reporting it removed, or adding a second one of its name,
+    // would leave the old one to run.
+    if document_scripts_named(&with).iter().any(|(listed, _)| listed == name) {
+        return Err(FormError::Invalid(format!(
+            "script {name} is in a part of the document's list of scripts that is nested too deep to be changed, so it can't be replaced or removed"
+        )));
+    }
     if let Some(js) = js {
         let mut action = pdfcraft_cos::Dict::new();
         action.set(b"S".to_vec(), Object::name("JavaScript"));

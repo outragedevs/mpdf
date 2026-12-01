@@ -7800,6 +7800,35 @@ fn page_scripts_are_the_pages_own_then_each_annotations_in_order() {
     assert!(page_scripts(&doc, 1, PageEvent::Open).is_empty(), "no such page");
 }
 
+/// The list of document scripts is read however deep it is nested, and edited no deeper than
+/// name trees are. A script below that was reported removed and was still listed (and run),
+/// and replacing it added a second script of its name. Both are refused, and the tree stays.
+#[test]
+fn a_document_script_nested_deeper_than_the_edit_goes_is_not_reported_changed() {
+    let mut objs = vec![
+        "<< /Type /Catalog /Pages 2 0 R /Names << /JavaScript 5 0 R >> >>".to_string(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 100 100] >>".into(),
+        "<< /Type /Page /Parent 2 0 R >>".into(),
+        "<< /S /JavaScript /JS (var deep = 1;) >>".into(),
+    ];
+    // Objects 5 to 44: forty branches, each the only kid of the one before; 45 is the leaf.
+    for n in 5..45 {
+        objs.push(format!("<< /Kids [{} 0 R] >>", n + 1));
+    }
+    objs.push("<< /Limits [(deep) (deep)] /Names [(deep) 4 0 R] >>".into());
+    let mut doc = document(&objs);
+    let listed = |doc: &Document| document_scripts_named(doc);
+    assert_eq!(listed(&doc), [("deep".to_string(), "var deep = 1;".to_string())]);
+    for js in [None, Some("var other = 2;")] {
+        let refused = set_document_script(&mut doc, "deep", js).unwrap_err();
+        assert!(matches!(&refused, FormError::Invalid(why) if why.contains("nested too deep")), "{refused:?}");
+        assert_eq!(listed(&doc), [("deep".to_string(), "var deep = 1;".to_string())]);
+        assert!(!doc.is_modified());
+    }
+    // Another script still goes into the tree: by the root's own pairs it has a place.
+    assert!(set_document_script(&mut doc, "other", None).is_ok());
+}
+
 /// Setting a document script wrote the `/JavaScript` tree again as one leaf, in a name
 /// dictionary written into the catalog: the tree's nodes, the keys of their own and the
 /// reference to the name dictionary were gone, and a tree of more than one node was refused

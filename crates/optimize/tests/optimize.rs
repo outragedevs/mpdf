@@ -5927,6 +5927,26 @@ fn unused_destinations_leave_a_tree_that_stays_as_it_is() {
         assert_eq!(doc.resolve(&far), unread, "{what}: the part that can't be read is as it was");
         assert_eq!(links(&doc, p), 2, "{what}: both links stay");
     }
+    // The removal goes as deep as the reader does (64 levels under the root): a destination
+    // nothing refers to in a leaf that deep goes as well. It stayed below 32 levels, where the
+    // removal stopped while the reader went on.
+    for levels in [33, 63] {
+        let deep_unused = |doc: &mut Document, mut pairs: Vec<Object>| {
+            pairs.extend([s("unused too"), Object::Null]);
+            nested(levels)(doc, pairs)
+        };
+        let (mut doc, p, tree, near, far) = fixture(&deep_unused);
+        let report = optimize(&mut doc, &Settings::default()).unwrap();
+        assert_eq!((report.invalid_links, report.unreferenced_dests), (0, 2), "{levels} levels down");
+        let mut leaf = far.clone();
+        while let Some(kid) =
+            doc.resolve(&leaf).as_dict().and_then(|d| d.get(b"Kids")).and_then(Object::as_array).and_then(|kids| kids.first().cloned())
+        {
+            leaf = kid;
+        }
+        assert_eq!((names_of(&doc, &leaf), names_of(&doc, &near)), (vec![b"far".to_vec()], vec![b"near".to_vec()]), "{levels} levels down");
+        assert_eq!((slot(&doc), links(&doc, p)), (Some(tree.clone()), 2));
+    }
     // Nested within the reader's depth: `unused` goes, `far` and both links stay, and the tree
     // is still the one it was, node for node.
     let (mut doc, p, tree, near, far) = fixture(&nested(20));

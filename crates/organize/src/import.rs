@@ -451,7 +451,8 @@ pub(crate) fn name_tree_entries(src: &Document, node: &Object, depth: u8, seen: 
 /// twice is read once, and a kid that isn't in the file holds nothing; neither is a loss.
 #[must_use]
 pub(crate) fn name_tree_read(src: &Document, node: &Object, depth: u8, seen: &mut HashSet<ObjRef>, out: &mut Vec<(Vec<u8>, Object)>) -> bool {
-    if depth > 32 {
+    // As deep as the edits of these trees go, which pair with this reader.
+    if usize::from(depth) > pdfcraft_model::name_tree::MAX_DEPTH {
         return false;
     }
     if node.as_ref().is_some_and(|r| !seen.insert(r)) {

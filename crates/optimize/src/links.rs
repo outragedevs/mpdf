@@ -29,6 +29,11 @@ fn named_dests(doc: &Document, pages: &HashSet<ObjRef>, count: usize) -> Option<
     Some(out)
 }
 
+/// How deep the tree of named destinations is followed, the root at 0: by the reader
+/// ([`tree_entries`]) and by the removal of unused ones alike, so that what one reads the
+/// other reaches.
+const TREE_DEPTH: usize = 64;
+
 fn names_tree(doc: &Document, cat: &Dict) -> Option<Object> {
     let names = cat.get(b"Names").map(|n| doc.resolve(n)).and_then(|n| n.as_dict().cloned())?;
     names.get(b"Dests").cloned()
@@ -46,7 +51,7 @@ fn tree_entries(doc: &Document, node: &Object) -> (Vec<(Vec<u8>, Object)>, bool)
     let mut queue = VecDeque::from([(node.clone(), 0usize)]);
     let mut seen = HashSet::new();
     while let Some((n, depth)) = queue.pop_front() {
-        if depth > 64 {
+        if depth > TREE_DEPTH {
             whole = false;
             continue;
         }
@@ -247,7 +252,7 @@ pub(crate) fn remove_unreferenced_dests(doc: &mut Document) -> Result<usize, pdf
     let mut removed = 0;
     // Each destination nothing refers to leaves the leaf it is in: the tree is not written
     // again, so its nodes, their own keys and a part that can't be read stay as they are.
-    removed += pdfcraft_model::name_tree::remove_all(doc, b"Dests", |name, _| !used.contains(name))?.len();
+    removed += pdfcraft_model::name_tree::remove_all_to_depth(doc, b"Dests", TREE_DEPTH, |name, _| !used.contains(name))?.len();
     if let Some(old) = cat.get(b"Dests") {
         let d = doc.resolve(old).as_dict().cloned().unwrap_or_default();
         let mut keep = Dict::new();
