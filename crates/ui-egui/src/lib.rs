@@ -300,6 +300,38 @@ struct PendingDestination {
     receiver: std::sync::mpsc::Receiver<Option<(usize, pdfcraft_render::DestView)>>,
 }
 
+/// What Apply redactions did to a document since its last save, which decides the name Save
+/// proposes and whether it asks where.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Redactions {
+    /// How many Apply redactions steps are in effect. While it is above 0, Save proposes the
+    /// name with `_Redacted` ([`pdfcraft_engine::redacted_file_name`]), and while it is above
+    /// `downloaded`, Save asks where. Undo of an Apply redactions step takes one off and Redo
+    /// adds it back. Reload and a desktop save set it to 0, and Revert sets it to `downloaded`;
+    /// after a desktop save the document has the name it was saved under. A web download keeps
+    /// it, so later downloads carry the `_Redacted` name.
+    pub applied: usize,
+    /// How many Apply redactions steps saved into the document's file are undone. While it is
+    /// above 0, Save asks where, so the restored content is not written over the redacted file.
+    /// Redo takes one off. Revert, Reload and a desktop save set it to 0.
+    pub undone_after_save: usize,
+    /// Set when Apply redactions runs while saved Apply redactions steps are undone: Redo can no
+    /// longer bring those steps back, so Save asks where until a desktop save or Revert clears it.
+    pub saved_cut_off: bool,
+    /// `applied` at the last web download, which Revert restores. While `applied` is below it,
+    /// a delivered step is undone and Save asks where. A desktop save leaves it at 0.
+    pub downloaded: usize,
+}
+
+impl Redactions {
+    /// Whether the document holds content that a saved or delivered Apply redactions removed: a
+    /// saved step is undone, cannot be redone, or (in the web build) fewer steps are in effect
+    /// than were delivered.
+    pub fn restores_saved(&self) -> bool {
+        self.undone_after_save > 0 || self.saved_cut_off || self.applied < self.downloaded
+    }
+}
+
 pub struct PdfCraftApp {
     /// Split view (`panes`); which pane shows each tab is its view's.
     pub panes: panes::Panes,
@@ -417,6 +449,11 @@ pub struct PdfCraftApp {
     /// Documents with a Fill & Sign signature placed since their last save, asked about on
     /// saving (#2149). Not part of the recovery data: a recovered document isn't asked.
     pub(crate) placed_signatures: std::collections::HashSet<pdfcraft_engine::DocId>,
+    /// What Apply redactions did to each document since its last save ([`Redactions`]). Kept by
+    /// document, not by tab: a split view shows one document in several tabs, and Save, Rename
+    /// and Close ask about the document whichever of them they are started from. A document
+    /// with no entry has had no redaction applied or undone.
+    pub redactions: std::collections::HashMap<pdfcraft_engine::DocId, Redactions>,
     /// A save waiting behind [`Dialog::LockSignatures`], and its Don't ask again box.
     pub(crate) pending_lock: Option<editing::PendingLock>,
     /// The document whose lock question was just answered: the save that follows the answer

@@ -1156,13 +1156,8 @@ impl crate::PdfCraftApp {
                     None => Edit::SetFieldImage { name, image },
                 };
                 match app.session.apply(id, edit) {
-                    Ok(_) => {
-                        if let Some(view) = app.views.iter_mut().find(|v| v.id == id)
-                            && let Some(doc) = app.session.get(id)
-                        {
-                            view.document_changed(&doc.info);
-                        }
-                    }
+                    // Every view of the document shows the picture (split view shows it twice).
+                    Ok(_) => app.document_changed_through(id, app.asking_tab(id)),
                     Err(e) => app.notify(e.to_string()),
                 }
             });

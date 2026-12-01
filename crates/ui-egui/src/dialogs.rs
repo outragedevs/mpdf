@@ -2001,13 +2001,14 @@ fn finish_redactions_and_fields(app: &mut PdfCraftApp, req: &mut Pending) {
         Some(Dialog::RedactApply) => {
             let marks = app.active_ids().and_then(|(_, id)| app.session.get(id)).map_or(0, |d| d.redaction_marks());
             if app.apply_edit(Edit::ApplyRedactions { pages: None }) {
-                if let Some(view) = app.active.and_then(|i| app.views.get_mut(i)) {
-                    let delivered_undone = view.redactions_applied < view.redactions_downloaded;
-                    view.redactions_applied = view.redactions_applied.saturating_add(1);
+                if let Some((_, id)) = app.active_ids() {
+                    let redactions = app.redactions.entry(id).or_default();
+                    let delivered_undone = redactions.applied < redactions.downloaded;
+                    redactions.applied = redactions.applied.saturating_add(1);
                     // A new step clears the redo history, so the undone saved steps can't come back.
-                    if view.redactions_undone_after_save > 0 || delivered_undone {
-                        view.redactions_undone_after_save = 0;
-                        view.saved_redactions_cut_off = true;
+                    if redactions.undone_after_save > 0 || delivered_undone {
+                        redactions.undone_after_save = 0;
+                        redactions.saved_cut_off = true;
                     }
                 }
                 if let Some((_, id)) = app.active_ids() {

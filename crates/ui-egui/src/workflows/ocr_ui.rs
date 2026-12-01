@@ -941,7 +941,8 @@ impl PdfCraftApp {
         if let Some(a) = auto
             && self.session.get(doc).map(|d| d.edit_generation()) != Some(a.generation)
         {
-            if let Some(view) = self.views.iter_mut().find(|v| v.id == doc) {
+            // In whichever view of the document the run was started (split view shows it twice).
+            for view in self.views.iter_mut().filter(|v| v.id == doc) {
                 view.auto_ocr_tried.remove(&a.page);
             }
             return;
@@ -968,11 +969,8 @@ impl PdfCraftApp {
         // redacted, while the worker was out); its reason says so.
         match self.session.apply_ocr_checked(doc, &found, &guard) {
             Ok(words) => {
-                if let Some(info) = self.session.get(doc).map(|d| d.info.clone())
-                    && let Some(view) = self.views.iter_mut().find(|v| v.id == doc)
-                {
-                    view.document_changed(&info);
-                }
+                // Every view of the document has the text now (split view shows it twice).
+                self.document_changed_through(doc, self.asking_tab(doc));
                 // An automatic run that found nothing (a page that has text of its own) says nothing.
                 if automatic && words == 0 {
                     return;

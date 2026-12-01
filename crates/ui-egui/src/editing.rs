@@ -440,14 +440,16 @@ impl PdfCraftApp {
                     view.comments.history_stepped();
                 }
                 if label == (Edit::ApplyRedactions { pages: None }).label() {
-                    let view = &mut self.views[i];
-                    let (applied, undone) = (view.redactions_applied, view.redactions_undone_after_save);
+                    // Counted for the document: the step may be undone in another tab of it than
+                    // the one it was applied in (split view).
+                    let redactions = self.redactions.entry(id).or_default();
+                    let (applied, undone) = (redactions.applied, redactions.undone_after_save);
                     // Undo past the last save counts as undone; Redo first takes those back.
                     match (undo, applied, undone) {
-                        (true, 0, _) => view.redactions_undone_after_save = undone.saturating_add(1),
-                        (true, _, _) => view.redactions_applied = applied.saturating_sub(1),
-                        (false, _, 0) => view.redactions_applied = applied.saturating_add(1),
-                        (false, _, _) => view.redactions_undone_after_save = undone.saturating_sub(1),
+                        (true, 0, _) => redactions.undone_after_save = undone.saturating_add(1),
+                        (true, _, _) => redactions.applied = applied.saturating_sub(1),
+                        (false, _, 0) => redactions.applied = applied.saturating_add(1),
+                        (false, _, _) => redactions.undone_after_save = undone.saturating_sub(1),
                     }
                 }
                 let label = crate::i18n::edit_label(&label);
@@ -821,8 +823,37 @@ impl PdfCraftApp {
     /// Returns false when the field rejects the value (a validation script or format; the user
     /// is told why). The editor stays open with the text, and the caller must stop: nothing is
     /// saved, printed or exported without it.
+    ///
+    /// Every tab of the active document is committed, not only the one in use: in a split view
+    /// each tab holds typing of its own, and what is printed, exported or signed is the
+    /// document. The tab in use stays active; a tab whose field rejects its value is brought
+    /// forward instead, with its editor open.
     pub(crate) fn commit_form_typing(&mut self) -> bool {
-        let Some((i, id)) = self.active_ids() else { return true };
+        let Some((active, id)) = self.active_ids() else { return true };
+        let keep = self.views.get(active).map(|v| v.pane.key);
+        // The other tabs first, the one in use last, as it was before there were others.
+        let mut tabs: Vec<u64> = self.views.iter().enumerate().filter(|(i, v)| v.id == id && *i != active).map(|(_, v)| v.pane.key).collect();
+        tabs.extend(keep);
+        for key in tabs {
+            let Some(i) = self.tab_with_key(key) else { continue };
+            // An edit is applied to the active tab's document and selection: a tab with one to
+            // apply is the active one while it is.
+            if self.views.get(i).is_some_and(|v| v.pending_edit.is_some() || v.forms.focus.is_some()) {
+                self.active = Some(i);
+            }
+            if !self.commit_form_typing_of(i, id) {
+                return false;
+            }
+        }
+        if let Some(i) = keep.and_then(|k| self.tab_with_key(k)) {
+            self.active = Some(i);
+        }
+        true
+    }
+
+    /// [`Self::commit_form_typing`] for tab `i` of document `id`, which is the active tab when
+    /// it has an edit to apply.
+    fn commit_form_typing_of(&mut self, i: usize, id: pdfcraft_engine::DocId) -> bool {
         if !self.apply_queued_edit(i) {
             return false;
         }
@@ -948,8 +979,9 @@ impl PdfCraftApp {
                 && let Some(id) = doc_id
             {
                 self.placed_signatures.insert(id);
-                // A new signature shows the Lock now notice again, even if the last was dismissed.
-                if let Some(view) = self.views.get_mut(i) {
+                // A new signature shows the Lock now notice again, even if the last was dismissed,
+                // in every view of the document.
+                for view in self.views.iter_mut().filter(|v| v.id == id) {
                     view.lock_offer_dismissed = false;
                 }
             }
@@ -1044,7 +1076,7 @@ impl PdfCraftApp {
             }
             self.active = Some(i);
         }
-        self.commit_form_typing() && self.commit_open_fill_text(i, id) && self.commit_open_text_edits(i, id)
+        self.commit_form_typing_of(i, id) && self.commit_open_fill_text(i, id) && self.commit_open_text_edits(i, id)
     }
 
     /// The Edit a PDF ▸ Text boxes (new text, and a paragraph open for editing) commit on
@@ -1681,6 +1713,30 @@ mod revert_draft_tests {
         assert_eq!(hint(&app), "", "hint's enter ran before the document is read");
         assert_eq!(app.views[0].forms.focus.as_ref().map(|f| f.text.as_str()), Some(""), "and its editor shows it");
     }
+
+    /// Split view: what is typed in the document's other tab is committed too, for whatever reads
+    /// the document next (Print, Export, Optimize, Sign, Extract, Create, a script). Only the tab
+    /// in use was asked, and the other tab's typing was left out of what was printed or exported.
+    #[test]
+    fn committing_the_form_takes_the_typing_of_every_tab_of_the_document() {
+        let mut app = PdfCraftApp::new();
+        app.open_bytes("form.pdf", None, include_bytes!("../tests/data/form.pdf").to_vec()).unwrap();
+        let id = app.views[0].id;
+        app.split_tab(0, false);
+        app.settle_panes();
+        assert_eq!((app.views.len(), app.active), (2, Some(1)), "the second pane is in front");
+        let mut typing = crate::forms_ui::open_focus(app.session.get(id).unwrap().form.iter().find(|f| f.name == "name").unwrap(), 0);
+        typing.text = "Typed in the second pane".into();
+        app.views[1].forms.focus = Some(typing);
+        // A command given with the first pane in use.
+        app.active = Some(0);
+        assert!(app.commit_form_typing());
+        let value = app.session.get(id).unwrap().form.iter().find(|f| f.name == "name").unwrap().value.clone();
+        assert_eq!(value, ["Typed in the second pane"]);
+        assert!(app.views[1].forms.focus.is_none(), "its editor closed");
+        assert_eq!(app.active, Some(0), "the pane in use stays in use");
+    }
+
     /// A pointer trigger whose script changes the field being edited shows the change in its
     /// editor, unless the user already typed there: then the typed draft is kept.
     #[test]

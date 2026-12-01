@@ -361,13 +361,9 @@ impl PdfCraftApp {
         }
     }
 
-    /// Show document `doc`'s changed form in its view.
+    /// Show document `doc`'s changed form in every view of it (split view shows it twice).
     fn refresh_view_of(&mut self, doc: pdfcraft_engine::DocId) {
-        if let Some(i) = self.views.iter().position(|v| v.id == doc)
-            && let Some(info) = self.session.get(doc).map(|d| d.info.clone())
-        {
-            self.views[i].document_changed(&info);
-        }
+        self.document_changed_through(doc, self.asking_tab(doc));
     }
 
     /// List OS key store signing identities (after the file-based IDs).
@@ -576,9 +572,8 @@ impl PdfCraftApp {
             #[cfg(target_os = "macos")]
             crate::macos_association::repair(&path);
             app.sign_graphic = choice;
-            if let Some(view) = app.views.iter_mut().find(|v| v.id == doc_id) {
-                view.invalidate_content();
-            }
+            // Every view of the document draws the signed pages (split view shows it twice).
+            app.views.iter_mut().filter(|v| v.id == doc_id).for_each(|v| v.invalidate_content());
             app.right = Some(crate::RightPanel::Signatures);
             app.notify_fmt("Signed and saved to {path}", &[("path", &path.display().to_string())]);
             app.handle_js(doc_id, said);

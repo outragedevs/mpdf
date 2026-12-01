@@ -79,14 +79,17 @@ impl PdfCraftApp {
         // After Apply redactions, Save asks where and proposes the name with `_Redacted`.
         // In the web build a delivered step stays counted, so only the steps applied since the
         // last delivery make Save ask where.
-        let redacted = self.views.get(index).is_some_and(|v| v.redactions_applied > 0);
-        let not_delivered = self.views.get(index).is_some_and(|v| v.redactions_applied > v.redactions_downloaded);
+        // Asked of the document, not of the tab the save was started from: in a split view the
+        // redactions may have been applied, or undone, in another tab of it.
+        let redactions = self.redactions.get(&id).copied().unwrap_or_default();
+        let redacted = redactions.applied > 0;
+        let not_delivered = redactions.applied > redactions.downloaded;
         let name = if redacted { pdfcraft_engine::redacted_file_name(&name) } else { name };
         // Undo past a saved Apply redactions brings back content that the file on disk has
         // redacted: ask where instead of writing it over that file. In the web build a delivered
-        // step stays counted in `redactions_applied`, so fewer steps than were delivered means one
-        // was undone.
-        let unredacted = self.views.get(index).is_some_and(restores_saved_redactions);
+        // step stays counted in `Redactions::applied`, so fewer steps than were delivered means
+        // one was undone.
+        let unredacted = redactions.restores_saved();
         // The restored content is not a redacted copy: propose the name without `_Redacted`, so
         // the dialog's default is not the redacted file.
         let name = if unredacted && !redacted { unredacted_file_name(&name) } else { name };
@@ -110,8 +113,10 @@ impl PdfCraftApp {
                         // An Apply redactions or an Undo of one while the dialog was open makes the
                         // name it proposed wrong: ask again with the name for the current content.
                         let asked = (redacted, unredacted);
-                        let changed = |v: &crate::DocView| v.id == id && (v.redactions_applied > 0, restores_saved_redactions(v)) != asked;
-                        if let Some(index) = app.views.iter().position(changed) {
+                        let now = app.redactions.get(&id).copied().unwrap_or_default();
+                        if (now.applied > 0, now.restores_saved()) != asked
+                            && let Some(index) = app.asking_tab(id)
+                        {
                             app.save_then(index, SaveTarget::As, after);
                             return;
                         }
@@ -153,9 +158,11 @@ impl PdfCraftApp {
                         && let Some(view) = self.views.get_mut(index)
                     {
                         view.document_changed(&doc.info);
-                        // `redactions_applied` stays set: the document keeps its name here, so
-                        // later downloads are named after the redacted copy too.
-                        view.redactions_downloaded = view.redactions_applied;
+                    }
+                    // `Redactions::applied` stays set: the document keeps its name here, so
+                    // later downloads are named after the redacted copy too.
+                    if let Some(redactions) = self.redactions.get_mut(&id) {
+                        redactions.downloaded = redactions.applied;
                     }
                     // The host reports where the file went (and any failure) itself.
                     if !to_host {
@@ -209,7 +216,7 @@ impl PdfCraftApp {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn save_changed_file_elsewhere(&mut self) {
         let Some(p) = self.pending_overwrite.take() else { return };
-        if let Some(index) = self.views.iter().position(|v| v.id == p.id) {
+        if let Some(index) = self.asking_tab(p.id) {
             self.save_then(index, SaveTarget::As, p.after);
         }
     }
@@ -233,7 +240,7 @@ impl PdfCraftApp {
                 self.ask_to_lock_signatures = false;
             }
         }
-        if let Some(index) = self.views.iter().position(|v| v.id == p.id) {
+        if let Some(index) = self.asking_tab(p.id) {
             self.save_then(index, p.target, p.after);
         }
     }
@@ -260,14 +267,14 @@ impl PdfCraftApp {
             self.notify_error(e);
             return false;
         }
-        if before != self.session.get(id).map(|d| d.edit_generation())
-            && let Some(doc) = self.session.get(id)
-            && let Some(view) = self.views.iter_mut().find(|v| v.id == id)
-        {
-            view.document_changed(&doc.info);
+        if before != self.session.get(id).map(|d| d.edit_generation()) {
+            // Every view of the document shows the locked pages (split view shows it twice).
+            self.document_changed_through(id, self.asking_tab(id));
             // The marks left the comments: a selected one is gone, and its (page, index) could
             // now name another comment.
-            view.comments.selected = None;
+            for view in self.views.iter_mut().filter(|v| v.id == id) {
+                view.comments.selected = None;
+            }
         }
         true
     }
@@ -322,9 +329,9 @@ impl PdfCraftApp {
                 // Saving over a version that changed on disk keeps this one: nothing to ask.
                 for view in self.views.iter_mut().filter(|v| v.id == id) {
                     view.disk_changed = false;
-                    view.redactions_applied = 0;
-                    view.redactions_undone_after_save = 0;
-                    view.saved_redactions_cut_off = false;
+                }
+                if let Some(redactions) = self.redactions.get_mut(&id) {
+                    *redactions = crate::Redactions { downloaded: redactions.downloaded, ..Default::default() };
                 }
                 self.notify_fmt("Saved {name}", &[("name", &short_name(dest))]);
                 #[cfg(target_os = "macos")]
@@ -361,13 +368,6 @@ pub(crate) fn is_mail_temp_copy(path: &str) -> bool {
         || in_outlook_cache("/temporary internet files/content.outlook/")
         || p.contains("/packages/microsoft.outlookforwindows_")
         || p.contains("/library/containers/com.apple.mail/data/library/mail downloads/")
-}
-
-/// Whether `view` holds content that a saved or delivered Apply redactions removed: a saved step
-/// is undone, cannot be redone, or (in the web build) fewer steps are in effect than were
-/// delivered.
-fn restores_saved_redactions(view: &crate::DocView) -> bool {
-    view.redactions_undone_after_save > 0 || view.saved_redactions_cut_off || view.redactions_applied < view.redactions_downloaded
 }
 
 /// `name` without the `_Redacted` that [`pdfcraft_engine::redacted_file_name`] adds before the

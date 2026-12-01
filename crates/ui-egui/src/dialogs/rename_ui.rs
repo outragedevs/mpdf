@@ -70,7 +70,10 @@ impl PdfCraftApp {
     /// The dialog's Rename (or Save and Rename).
     pub(crate) fn rename_with_draft(&mut self) {
         let Some(draft) = self.rename_draft.take() else { return };
-        let Some(index) = self.views.iter().position(|v| v.id == draft.id) else { return };
+        // The tab the save is shown in: the one in use when it shows this document (split view).
+        // What the save asks (a redacted copy's name, where to write) is the document's, whichever
+        // tab that is.
+        let Some(index) = self.asking_tab(draft.id) else { return };
         // Any tab of the document may hold typing that is not in it yet (split view); the save
         // commits what every one of them holds.
         if self.document_has_unsaved_work(draft.id) {
@@ -283,6 +286,46 @@ mod tests {
         assert_eq!(h.state().session.get(id).unwrap().name, "first.pdf");
         let said = h.state().toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
         assert_eq!(said, "Couldn't rename first.pdf: the same file is open in another tab. Close that tab, then rename.");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Save and Rename with the document in two panes, after Apply redactions in the second: the
+    /// save asks where, as Save does after a redaction, and the opened file is left as it was.
+    /// The redaction was noted on the tab it was applied in and the save was started for the
+    /// document's first tab, so the redacted pages were written over the opened file, which was
+    /// then renamed.
+    #[test]
+    fn save_and_rename_does_not_write_redactions_made_in_the_other_pane_over_the_file() {
+        let dir = std::env::temp_dir().join(format!("pdfcraft-rename-ui-redacted-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut h = harness(&dir);
+        let id = h.state().views[0].id;
+        assert!(h.state_mut().execute("view.split"));
+        h.run_steps(4);
+        assert_eq!(h.state().views.iter().filter(|v| v.id == id).count(), 2, "the document shows in both panes");
+        assert_eq!(h.state().active, Some(1), "the second pane is in use");
+        assert!(h.state_mut().execute("redact.pages"));
+        h.run_steps(2);
+        h.get_by_label("OK").click();
+        h.run_steps(3);
+        assert!(h.state_mut().execute("redact.apply"));
+        h.run_steps(2);
+        h.get_by_label("Apply").click();
+        h.run_steps(4);
+        assert_eq!(h.state().session.get(id).unwrap().can_undo(), Some("Apply redactions"));
+        // The first pane is in use when the name is typed.
+        h.state_mut().active = Some(0);
+        let copy = dir.join("first_Redacted.pdf");
+        h.state_mut().pick_override = Some(vec![copy.to_string_lossy().into_owned()]);
+        h.state_mut().start_rename(id);
+        type_name(&mut h, "second");
+        h.get_by_label("Save and Rename").click();
+        h.run_steps(6);
+        let opened = std::fs::read(dir.join("first.pdf")).expect("the opened file is still there");
+        assert_eq!(opened, include_bytes!("../../tests/data/form.pdf"), "and is as it was");
+        assert!(!copy.exists() && dir.join("second.pdf").exists(), "the redacted copy has the typed name");
+        assert_eq!(h.state().session.get(id).unwrap().name, "second.pdf");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

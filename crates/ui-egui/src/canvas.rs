@@ -736,24 +736,6 @@ pub struct DocView {
     /// frame (Escape back to Select) must not turn an area highlight into a redaction.
     /// The last field is the page the marks are followed up on (where a selection ended).
     pub pending_redaction: Option<(QuickTool, PageMarks, usize)>,
-    /// How many Apply redactions steps are in effect in this view. While it is above 0, Save
-    /// proposes the name with `_Redacted` ([`pdfcraft_engine::redacted_file_name`]), and while it is
-    /// above `redactions_downloaded`, Save asks where.
-    /// Undo of an Apply redactions step takes one off and Redo adds it back. Reload and a desktop
-    /// save set it to 0, and Revert sets it to `redactions_downloaded`; after a desktop save the document has the name it was saved
-    /// under. A web download keeps it, so later downloads carry the `_Redacted` name.
-    pub redactions_applied: usize,
-    /// How many Apply redactions steps saved into the document's file are undone in this view.
-    /// While it is above 0, Save asks where, so the restored content is not written over the
-    /// redacted file. Redo takes one off. Revert, Reload and a desktop save set it to 0.
-    pub redactions_undone_after_save: usize,
-    /// Set when Apply redactions runs while saved Apply redactions steps are undone: Redo can no
-    /// longer bring those steps back, so Save asks where until a desktop save or Revert clears it.
-    pub saved_redactions_cut_off: bool,
-    /// `redactions_applied` at the last web download, which Revert restores. While
-    /// `redactions_applied` is below it, a delivered step is undone and Save asks where. A desktop
-    /// save leaves it at 0.
-    pub redactions_downloaded: usize,
     /// A text selection Redact did not mark: it covers a page whose text could not be read
     /// ([`ToolMarks::Unreadable`]). The app says so.
     pub(crate) redaction_refused: bool,
@@ -1207,10 +1189,6 @@ impl DocView {
             links: Default::default(),
             redact_drag: None,
             pending_redaction: None,
-            redactions_applied: 0,
-            redactions_undone_after_save: 0,
-            saved_redactions_cut_off: false,
-            redactions_downloaded: 0,
             redaction_refused: false,
             marks_across_pages: None,
             marks_waiting: None,
@@ -1413,6 +1391,10 @@ impl DocView {
         v.highlight_fields = self.highlight_fields;
         v.notice_dismissed = self.notice_dismissed;
         v.scripts_off_noted = self.scripts_off_noted;
+        // What is true of the document, not of the view it was noted in.
+        v.from_attachment = self.from_attachment.clone();
+        v.disk_changed = self.disk_changed;
+        v.lock_offer_dismissed = self.lock_offer_dismissed;
         v.full_screen_fill = self.full_screen_fill;
         v.goto = Some((self.current, 0.0));
         v

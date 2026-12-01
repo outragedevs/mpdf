@@ -512,6 +512,13 @@ impl PdfCraftApp {
                 // signature placed since the last save is left to ask about locking (#2149).
                 self.forget_recovery(id);
                 self.placed_signatures.remove(&id);
+                // Nor a redaction applied or undone in it: the document is the file's again.
+                self.redactions.remove(&id);
+                // The tab that is replaced is the one the per-frame pass takes the change to have
+                // come through (`sync_views`: the active one when it shows this document), so
+                // the document's other tabs follow it there. Replacing the first tab while the
+                // second was in use left the one in use showing the old version.
+                let i = self.asking_tab(id).unwrap_or(i);
                 if let (Some(view), Some(doc)) = (self.views.get_mut(i), self.session.get(id)) {
                     view.document_replaced(&doc.info);
                 }
@@ -633,6 +640,30 @@ mod tests {
         assert!(h.state().placed_signatures.contains(&id), "a failed reload keeps the mark");
         h.state_mut().reload_view(0, Arc::new(fixture(2)));
         assert!(!h.state().placed_signatures.contains(&id), "the reloaded document has no placed signature");
+    }
+
+    /// Split view with the second pane in use: a new version of the file shows in both tabs,
+    /// and what Apply redactions noted for the replaced document is forgotten. The document's
+    /// first tab was replaced by hand and the tab in use was taken for the one the change came
+    /// through, so it went on showing the old version's pages.
+    #[test]
+    fn a_new_version_shows_in_both_panes_when_the_second_is_in_use() {
+        let (_dir, path) = TempDir::new("twin-reload", &fixture(2));
+        let mut h = harness(&path);
+        let app = h.state_mut();
+        app.split_tab(0, false);
+        app.settle_panes();
+        assert_eq!((app.views.len(), app.active), (2, Some(1)), "the second pane is in use");
+        let id = app.views[0].id;
+        app.redactions.insert(id, crate::Redactions { applied: 1, ..Default::default() });
+        for c in find_new_version(app, &path, &fixture(3)) {
+            app.file_changed(c);
+        }
+        h.run_steps(2);
+        let app = h.state();
+        assert_eq!(app.session.get(id).unwrap().info.pages.len(), 3, "reloaded");
+        assert_eq!((app.views[0].page_count(), app.views[1].page_count()), (3, 3), "both tabs show the new version");
+        assert!(!app.redactions.contains_key(&id), "the file's version has no redaction applied in it");
     }
 
     /// Split view: each tab of a document holds typing of its own. A new version of the file

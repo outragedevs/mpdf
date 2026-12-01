@@ -97,11 +97,11 @@ impl PdfCraftApp {
                     view.forms.committed = None;
                     view.forms.unbaked.clear();
                     view.pending_edit = None;
-                    // The redactions applied since the last save are discarded too. Those in the
-                    // last web download stay, so later downloads keep the `_Redacted` name.
-                    view.redactions_applied = view.redactions_downloaded;
-                    view.redactions_undone_after_save = 0;
-                    view.saved_redactions_cut_off = false;
+                }
+                // The redactions applied since the last save are discarded too. Those in the
+                // last web download stay, so later downloads keep the `_Redacted` name.
+                if let Some(redactions) = self.redactions.get_mut(&id) {
+                    *redactions = crate::Redactions { applied: redactions.downloaded, downloaded: redactions.downloaded, ..Default::default() };
                 }
                 // A signature placed since the last save is gone with the rest: the next save
                 // doesn't ask to lock it (#2149).

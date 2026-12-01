@@ -89,6 +89,7 @@ mod side_panels;
 mod signing;
 mod snapshot_tabs;
 mod split_view;
+mod split_view_document;
 mod split_view_edits;
 mod split_view_find;
 mod split_view_render;
