@@ -4211,20 +4211,20 @@ fn attachments_are_added_listed_and_deleted() {
     assert!(doc.get(doc.root().unwrap()).as_dict().unwrap().get(b"Names").is_none());
 }
 
-/// Adding or deleting an attachment writes the `/EmbeddedFiles` tree again as one list of what
-/// was read of it, and the reader leaves out what it can't take in (a branch deeper than it
-/// goes, a key that is no string): those attachments were gone from the file afterwards. Such
-/// a tree is not rewritten now. Changing a description in a file specification of its own
-/// touches no tree and still works.
+/// Adding or deleting an attachment wrote the `/EmbeddedFiles` tree again as one list of what
+/// was read of it: what the reader can't take in (a branch deeper than it goes, a key that is
+/// no string) was gone from the file, and so was every node of the tree with the keys of its
+/// own. The pair is now put into, or taken out of, the leaf it belongs to, and the rest of the
+/// tree stays as it is. Only a name that belongs in a leaf that can't be read is refused.
 #[test]
-fn an_attachment_tree_that_cant_be_read_whole_is_not_rewritten() {
+fn an_attachment_tree_is_edited_where_it_stands() {
     let with_tree = |hard: &[&str]| {
         let mut bodies: Vec<String> = vec![
             "<< /Type /Catalog /Pages 2 0 R /Names << /EmbeddedFiles 4 0 R >> >>".into(),
             "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 100 100] >>".into(),
             "<< /Type /Page /Parent 2 0 R >>".into(),
-            "<< /Kids [5 0 R 7 0 R] >>".into(),
-            "<< /Names [(a.txt) 6 0 R] >>".into(),
+            "<< /Kids [5 0 R 7 0 R] /Vendor (root) >>".into(),
+            "<< /Limits [(a.txt) (a.txt)] /Names [(a.txt) 6 0 R] /Vendor (leaf) >>".into(),
             "<< /Type /Filespec /F (a.txt) >>".into(),
         ];
         bodies.extend(hard.iter().map(|b| b.to_string()));
@@ -4233,23 +4233,59 @@ fn an_attachment_tree_that_cant_be_read_whole_is_not_rewritten() {
     let deep: Vec<String> = (0..39).map(|i| format!("<< /Kids [{} 0 R] >>", 8 + i)).chain(["<< /Names [(deep.txt) 6 0 R] >>".to_string()]).collect();
     let deep: Vec<&str> = deep.iter().map(String::as_str).collect();
     let slot = |doc: &Document| doc.get(doc.root().unwrap()).as_dict().unwrap().get(b"Names").cloned();
-    for (what, hard) in
-        [("a branch deeper than the reader goes", &deep[..]), ("a key that is no string", &["<< /Names [(b.txt) 6 0 R /Odd 6 0 R] >>"][..])]
-    {
+    let objects = |doc: &Document, from: usize, count: usize| -> Vec<Object> {
+        (from..from + count).map(|n| doc.get(ObjRef::new(n as u32, 0)).as_ref().clone()).collect()
+    };
+    let vendor = |doc: &Document, n: u32| {
+        doc.get(ObjRef::new(n, 0)).as_dict().and_then(|d| d.get(b"Vendor").and_then(Object::as_string).map(pdfcraft_cos::PdfString::to_text))
+    };
+    let limits = |doc: &Document, n: u32| -> Vec<String> {
+        let node = doc.get(ObjRef::new(n, 0));
+        let stated = node.as_dict().and_then(|d| d.get(b"Limits")).and_then(Object::as_array).cloned().unwrap_or_default();
+        stated.iter().filter_map(|s| s.as_string().map(pdfcraft_cos::PdfString::to_text)).collect()
+    };
+    for (what, hard) in [
+        ("a branch deeper than the reader goes", &deep[..]),
+        ("a key that is no string", &["<< /Limits [(m.txt) (z.txt)] /Names [(m.txt) 6 0 R /Odd 6 0 R (z.txt) 6 0 R] >>"][..]),
+    ] {
         let mut doc = with_tree(hard);
-        let before = slot(&doc);
-        for refused in [add_attachment(&mut doc, "new.txt", b"x", None, None, None).map(|_| ()), delete_attachment(&mut doc, "a.txt")] {
-            assert!(matches!(&refused, Err(OrganizeError::Invalid(why)) if why.contains("can't be read")), "{what}: {refused:?}");
-        }
+        let (before, unread) = (slot(&doc), objects(&doc, 7, hard.len()));
+        assert_eq!(add_attachment(&mut doc, "b.txt", b"x", None, None, None).unwrap(), "b.txt", "{what}");
         assert_eq!(slot(&doc), before, "{what}: the tree is the one it was");
-        assert_eq!(doc.get(ObjRef::new(4, 0)).as_dict().unwrap().get(b"Kids").and_then(Object::as_array).map(Vec::len), Some(2), "{what}");
-        set_attachment_description(&mut doc, "a.txt", Some("kept")).unwrap();
+        assert_eq!(
+            (limits(&doc, 5), vendor(&doc, 5), vendor(&doc, 4)),
+            (vec!["a.txt".to_string(), "b.txt".into()], Some("leaf".into()), Some("root".into())),
+            "{what}"
+        );
+        assert_eq!(objects(&doc, 7, hard.len()), unread, "{what}: the part that can't be read is as it was");
+        delete_attachment(&mut doc, "a.txt").unwrap();
+        assert_eq!((limits(&doc, 5), vendor(&doc, 5)), (vec!["b.txt".to_string(), "b.txt".into()], Some("leaf".into())), "{what}");
+        set_attachment_description(&mut doc, "b.txt", Some("kept")).unwrap();
+        delete_attachment(&mut doc, "b.txt").unwrap();
+        // The emptied leaf has a key of its own and stays; the part that can't be read is
+        // still the root's second kid.
         assert_eq!(slot(&doc), before, "{what}");
+        assert_eq!(doc.get(ObjRef::new(4, 0)).as_dict().unwrap().get(b"Kids").and_then(Object::as_array).map(Vec::len), Some(2), "{what}");
+        assert_eq!((limits(&doc, 5), vendor(&doc, 5), vendor(&doc, 4)), (Vec::new(), Some("leaf".into()), Some("root".into())), "{what}");
+        assert_eq!(objects(&doc, 7, hard.len()), unread, "{what}");
     }
-    // A tree of several levels the reader takes in whole is rewritten with every attachment.
-    let mut doc = with_tree(&["<< /Kids [8 0 R] >>", "<< /Names [(b.txt) 6 0 R] >>"]);
+    // A name that belongs in the leaf whose pairs can't be told apart has no place: refused,
+    // with nothing added to the document.
+    let mut doc = with_tree(&["<< /Limits [(m.txt) (z.txt)] /Names [(m.txt) 6 0 R /Odd 6 0 R (z.txt) 6 0 R] >>"]);
+    let before = (objects(&doc, 1, 7), doc.object_numbers().len());
+    let refused = add_attachment(&mut doc, "new.txt", b"x", None, None, None);
+    assert!(matches!(&refused, Err(OrganizeError::Invalid(why)) if why.contains("nothing can be added")), "{refused:?}");
+    assert_eq!((objects(&doc, 1, 7), doc.object_numbers().len()), before);
+    // A tree of several levels: the new pair goes into its leaf, and every attachment is there.
+    let mut doc =
+        with_tree(&["<< /Limits [(b.txt) (b.txt)] /Kids [8 0 R] /Vendor (branch) >>", "<< /Limits [(b.txt) (b.txt)] /Names [(b.txt) 6 0 R] >>"]);
     add_attachment(&mut doc, "new.txt", b"x", None, None, None).unwrap();
-    assert_eq!(attachment_keys(&save_and_reopen(&doc)), ["a.txt", "b.txt", "new.txt"]);
+    let doc = save_and_reopen(&doc);
+    assert_eq!(attachment_keys(&doc), ["a.txt", "b.txt", "new.txt"]);
+    assert_eq!(
+        (limits(&doc, 7), limits(&doc, 8), vendor(&doc, 7)),
+        (vec!["b.txt".to_string(), "new.txt".into()], vec!["b.txt".to_string(), "new.txt".into()], Some("branch".into()))
+    );
 }
 
 #[test]

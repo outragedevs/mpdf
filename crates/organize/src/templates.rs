@@ -6,6 +6,7 @@
 use std::collections::HashSet;
 
 use pdfcraft_cos::{Dict, Document, ObjRef, Object, PdfString};
+use pdfcraft_model::name_tree::{self, NameTreeError};
 
 use crate::{INHERITABLE, OrganizeError, page_count, rebuild, walk};
 
@@ -104,25 +105,15 @@ pub fn spawn_template(doc: &mut Document, name: &str, at: usize, rename: bool) -
 /// visible page, or hiding a hidden one, changes nothing.
 pub fn set_template_hidden(doc: &mut Document, name: &str, hidden: bool) -> Result<(), OrganizeError> {
     let (from, to): (&[u8], &[u8]) = if hidden { (b"Pages", b"Templates") } else { (b"Templates", b"Pages") };
-    // Rewritten from every entry, not the listing's first [`MAX_NAMES`], so no name is lost.
-    let (mut source, source_whole) = all_entries(doc, from);
-    let (mut target, target_whole) = all_entries(doc, to);
-    let Some(k) = source.iter().position(|(key, _)| text(key) == name) else {
-        return if target.iter().any(|(key, _)| text(key) == name) {
+    // Looked for among every entry, not the listing's first [`MAX_NAMES`].
+    let (source, _) = all_entries(doc, from);
+    let Some((_, value)) = source.iter().find(|(key, _)| text(key) == name) else {
+        return if all_entries(doc, to).0.iter().any(|(key, _)| text(key) == name) {
             Ok(())
         } else {
             Err(OrganizeError::Invalid(format!("the document has no template named {name}")))
         };
     };
-    // Both trees are written again from what was read of them. A tree with a part that can't
-    // be read (a branch too deep, a key that is no string) would come back without it, the
-    // names in it gone with no word of it: nothing is changed then. Before anything else is.
-    if !(source_whole && target_whole) {
-        return Err(OrganizeError::Invalid(format!(
-            "the document's list of templates has a part that can't be read, so template {name} can't be shown or hidden without losing other names"
-        )));
-    }
-    let (key, value) = source.remove(k);
     let page = value.as_ref().ok_or_else(|| OrganizeError::Invalid(format!("template {name} is not a page")))?;
     let mut order = walk(doc)?;
     // Where the page left the page tree (0-based), when it is hidden.
@@ -135,6 +126,7 @@ pub fn set_template_hidden(doc: &mut Document, name: &str, hidden: bool) -> Resu
         if order.len() == 1 {
             return Err(OrganizeError::WouldRemoveAllPages);
         }
+        move_name(doc, name, from, to)?;
         // Out of the tree, the page no longer inherits: it keeps what it showed with.
         let (_, inherited) = order.remove(at);
         doc.update_dict(page, |d| {
@@ -152,6 +144,7 @@ pub fn set_template_hidden(doc: &mut Document, name: &str, hidden: bool) -> Resu
         if order.iter().any(|(r, _)| *r == page) {
             return Err(OrganizeError::Invalid(format!("template {name} is already a page of the document")));
         }
+        move_name(doc, name, from, to)?;
         doc.update_dict(page, |d| d.set(b"Type".to_vec(), Object::name("Page")))?;
         let attributes = fallback_attributes(&order);
         order.push((page, attributes));
@@ -163,9 +156,26 @@ pub fn set_template_hidden(doc: &mut Document, name: &str, hidden: bool) -> Resu
         // the label of the page before it. (A shown page goes last, where no range moves.)
         crate::labels::drop_deleted_pages(doc, &[at])?;
     }
-    target.push((key, value));
-    write_tree(doc, from, source)?;
-    write_tree(doc, to, target)
+    Ok(())
+}
+
+/// Move the pair naming template `name` from the name dictionary's tree `from` to its tree
+/// `to`, both edited where they stand ([`name_tree`]): every other name, every node and every
+/// key a node has stays, also in a part of a tree that can't be read. The pair goes into `to`
+/// first, which is refused when that tree has no one place for it; then nothing is changed.
+fn move_name(doc: &mut Document, name: &str, from: &[u8], to: &[u8]) -> Result<(), OrganizeError> {
+    let is = |key: &[u8]| text(key) == name;
+    let Some((key, value)) = all_entries(doc, from).0.into_iter().find(|(key, _)| is(key)) else {
+        return Err(OrganizeError::Invalid(format!("the document has no template named {name}")));
+    };
+    name_tree::insert(doc, to, key, value).map_err(|e| match e {
+        NameTreeError::Cos(e) => OrganizeError::Cos(e),
+        NameTreeError::Shape(what) => {
+            OrganizeError::Invalid(format!("the document's list of templates has {what}, so template {name} can't be shown or hidden"))
+        }
+    })?;
+    name_tree::remove(doc, from, is)?;
+    Ok(())
 }
 
 /// The page template `name` names, hidden or visible.
@@ -246,9 +256,8 @@ fn entries(doc: &Document, key: &[u8]) -> Vec<(Vec<u8>, Object)> {
     out
 }
 
-/// Every (key, value) pair of the name dictionary's tree `key`, for rewriting it, and whether
-/// those are all it holds ([`crate::import::name_tree_read`]): a tree is rewritten only when
-/// they are. The walk is bounded by the tree reader's depth limit and seen-set; the entries are
+/// Every (key, value) pair of the name dictionary's tree `key` that can be read, and whether
+/// those are all it holds ([`crate::import::name_tree_read`]). The walk is bounded by the tree reader's depth limit and seen-set; the entries are
 /// already in memory.
 fn all_entries(doc: &Document, key: &[u8]) -> (Vec<(Vec<u8>, Object)>, bool) {
     let Some(tree) = names(doc).and_then(|n| n.get(key).cloned()) else { return (Vec::new(), true) };
@@ -266,45 +275,6 @@ fn names(doc: &Document) -> Option<Dict> {
 /// A tree key as text (keys are PDF text strings).
 fn text(key: &[u8]) -> String {
     PdfString::literal(key.to_vec()).to_text()
-}
-
-/// Write the name dictionary's tree `key` as one sorted leaf holding `entries`, or leave it out
-/// when there are none. The dictionary's other trees stay where they are.
-fn write_tree(doc: &mut Document, key: &[u8], mut entries: Vec<(Vec<u8>, Object)>) -> Result<(), OrganizeError> {
-    entries.sort_by(|a, b| a.0.cmp(&b.0));
-    let tree = (!entries.is_empty()).then(|| {
-        let mut names = Vec::with_capacity(entries.len().saturating_mul(2));
-        for (k, v) in entries {
-            names.push(Object::String(PdfString::literal(k)));
-            names.push(v);
-        }
-        let mut leaf = Dict::new();
-        leaf.set(b"Names".to_vec(), Object::Array(names));
-        doc.add(leaf)
-    });
-    let set = |n: &mut Dict| match tree {
-        Some(t) => n.set(key.to_vec(), Object::Ref(t)),
-        None => {
-            n.remove(key);
-        }
-    };
-    let root = doc.root().ok_or(OrganizeError::NoPageTree)?;
-    // `/Names` may be an indirect dictionary: update it where it is.
-    if let Some(Object::Ref(names)) = doc.get(root).as_dict().and_then(|c| c.get(b"Names").cloned())
-        && doc.get(names).as_dict().is_some()
-    {
-        doc.update_dict(names, set)?;
-        return Ok(());
-    }
-    doc.update_dict(root, |c| {
-        let mut n = match c.get(b"Names") {
-            Some(Object::Dict(d)) => d.clone(),
-            _ => Dict::new(),
-        };
-        set(&mut n);
-        c.set(b"Names".to_vec(), Object::Dict(n));
-    })?;
-    Ok(())
 }
 
 #[cfg(test)]

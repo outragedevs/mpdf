@@ -773,40 +773,29 @@ fn javascript(doc: &Document, action: &Object, budget: &mut pdfcraft_cos::Decode
     crate::script(doc, action, budget)
 }
 
-/// Add (or replace) a document-level JavaScript named `name`.
+/// Add (or replace, or with `None` remove) a document-level JavaScript named `name`. The
+/// `/JavaScript` name tree is edited where it stands (`pdfcraft_model::name_tree`): the old
+/// script's pair leaves its leaf and the new one goes into the leaf its name belongs to, so the
+/// other scripts, the tree's nodes and whatever else they hold stay as they are.
 pub fn set_document_script(doc: &mut Document, name: &str, js: Option<&str>) -> Result<(), FormError> {
-    let root = doc.root().ok_or(FormError::NoForm)?;
-    let cat = doc.get(root).as_dict().cloned().unwrap_or_default();
-    let mut names = cat.get(b"Names").map(|n| doc.resolve(n)).and_then(|n| n.as_dict().cloned()).unwrap_or_default();
-    let tree = names.get(b"JavaScript").map(|t| doc.resolve(t)).and_then(|t| t.as_dict().cloned()).unwrap_or_default();
-    if tree.contains(b"Kids") {
-        return Err(FormError::Invalid("the document's JavaScript name tree has kids; edit it with a full editor".into()));
-    }
-    let mut pairs: Vec<Object> = tree.get(b"Names").map(|n| doc.resolve(n)).and_then(|n| n.as_array().cloned()).unwrap_or_default();
-    let mut kept = Vec::new();
-    for pair in pairs.chunks(2) {
-        if let [k, v] = pair
-            && !matches!(&*doc.resolve(k), Object::String(s) if s.to_text() == name)
-        {
-            kept.push((k.clone(), v.clone()));
-        }
-    }
+    use pdfcraft_model::name_tree::{self, NameTreeError};
+    doc.root().ok_or(FormError::NoForm)?;
+    // In a copy: a tree with no place for the new script keeps the old one.
+    let mut with = doc.clone();
+    name_tree::remove_all(&mut with, b"JavaScript", |key, _| PdfString::literal(key.to_vec()).to_text() == name)?;
     if let Some(js) = js {
         let mut action = pdfcraft_cos::Dict::new();
         action.set(b"S".to_vec(), Object::name("JavaScript"));
         action.set(b"JS".to_vec(), PdfString::text(js));
-        let a = doc.add(Object::Dict(action));
-        kept.push((Object::String(PdfString::text(name)), Object::Ref(a)));
+        let action = with.add(Object::Dict(action));
+        name_tree::insert(&mut with, b"JavaScript", PdfString::text(name).bytes, Object::Ref(action)).map_err(|e| match e {
+            NameTreeError::Cos(e) => FormError::Cos(e),
+            NameTreeError::Shape(what) => {
+                FormError::Invalid(format!("the document's list of scripts has {what}, so script {name} can't be added to it"))
+            }
+        })?;
     }
-    kept.sort_by_key(|(k, _)| match k {
-        Object::String(s) => s.to_text(),
-        _ => String::new(),
-    });
-    pairs = kept.into_iter().flat_map(|(k, v)| [k, v]).collect();
-    let mut t = pdfcraft_cos::Dict::new();
-    t.set(b"Names".to_vec(), Object::Array(pairs));
-    names.set(b"JavaScript".to_vec(), Object::Dict(t));
-    doc.update_dict(root, |c| c.set(b"Names".to_vec(), Object::Dict(names)))?;
+    *doc = with;
     Ok(())
 }
 

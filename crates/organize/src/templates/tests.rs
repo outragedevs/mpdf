@@ -263,8 +263,8 @@ fn hiding_a_page_keeps_the_labels_of_the_pages_after_it() {
     assert_eq!(crate::page_labels(&doc).unwrap(), ["i", "A-1", "A-2", "A-3"], "shown again it goes last");
 }
 
-/// Showing or hiding a template rewrites both name trees from every entry, not from the first
-/// [`MAX_NAMES`] the listing reads, so a long `/Pages` tree loses no name.
+/// Showing or hiding a template finds its name among every entry, not among the first
+/// [`MAX_NAMES`] the listing reads, and a long `/Pages` tree loses no name by it.
 #[test]
 fn showing_and_hiding_keep_every_name_of_a_long_tree() {
     let names: String = (0..MAX_NAMES + 10).map(|i| format!("(N{i:05}) 3 0 R ")).collect();
@@ -333,62 +333,93 @@ fn a_widget_that_joins_its_original_leaves_the_copied_group() {
     every_kid_names_its_parent(&reopen(&doc));
 }
 
-/// Showing or hiding a template writes both name trees again from what was read of them, and
-/// what the reader can't take in it leaves out: a branch deeper than it goes, a key that is no
-/// string, a list that is no array. Those names were gone from the file after the edit, with no
-/// word of it. A tree that can't be read whole is now not rewritten: the edit is refused and
-/// the document is as it was. A tree nested within the reader's depth is rewritten as before.
+/// Showing or hiding a template wrote both name trees again as one list of what was read of
+/// them: what the reader can't take in was gone from the file (a branch deeper than it goes, a
+/// key that is no string, a list that is no array), and so was every node of the tree with the
+/// keys of its own. The pair now leaves the leaf it is in and goes into the leaf it belongs
+/// to; the rest of both trees is not touched, readable or not. Only a pair that belongs in a
+/// leaf that can't be read is refused, with the document as it was.
 #[test]
-fn a_tree_that_cant_be_read_whole_is_not_rewritten() {
+fn a_template_moves_between_trees_that_stay_as_they_are() {
     // The `/Pages` tree, from object 10 on: a leaf the reader takes in, and beside it `hard`.
     let with_pages_tree = |hard: &[String]| {
         let mut bodies =
             vec!["<< /Type /Catalog /Pages 2 0 R /Names << /Templates 6 0 R /Pages 10 0 R >> /AcroForm << /Fields [7 0 R] >> >>".to_string()];
         bodies.extend(form_bodies().iter().skip(1).map(|b| b.to_string()));
-        bodies.push("<< /Kids [11 0 R 12 0 R] >>".into());
-        bodies.push("<< /Names [(Cover) 3 0 R] >>".into());
+        bodies.push("<< /Kids [11 0 R 12 0 R] /Vendor (root) >>".into());
+        bodies.push("<< /Limits [(Cover) (Cover)] /Names [(Cover) 3 0 R] /Vendor (leaf) >>".into());
         bodies.extend(hard.iter().cloned());
         build(&bodies.iter().map(String::as_str).collect::<Vec<_>>())
     };
-    // A chain of `levels` nodes from object 12 on, the name `Deep` in the last.
+    // A chain of `levels` nodes from object 12 on, the name `Zebra` in the last.
     let chain = |levels: usize| {
-        let mut nodes: Vec<String> = (0..levels - 1).map(|i| format!("<< /Kids [{} 0 R] >>", 13 + i)).collect();
-        nodes.push("<< /Names [(Deep) 3 0 R] >>".into());
+        let mut nodes: Vec<String> = (0..levels - 1).map(|i| format!("<< /Kids [{} 0 R] /Vendor (chain) >>", 13 + i)).collect();
+        nodes.push("<< /Names [(Zebra) 3 0 R] >>".into());
         nodes
+    };
+    let objects = |doc: &Document, from: usize, count: usize| -> Vec<Object> {
+        (from..from + count).map(|n| doc.get(ObjRef::new(n as u32, 0)).as_ref().clone()).collect()
     };
     let slots = |doc: &Document| {
         let names = names(doc).unwrap();
         (names.get(b"Templates").cloned(), names.get(b"Pages").cloned())
     };
+    let vendor = |doc: &Document, n: u32| doc.get(ObjRef::new(n, 0)).as_dict().and_then(|d| d.get(b"Vendor").cloned());
+    let listed = |doc: &Document, tree: &[u8]| -> Vec<String> { all_entries(doc, tree).0.iter().map(|(k, _)| text(k)).collect() };
     for (what, hard) in [
         ("a branch deeper than the reader goes", chain(40)),
-        ("a key that is no string", vec!["<< /Names [(Back) 3 0 R /Odd 3 0 R] >>".into()]),
-        ("a key without a value", vec!["<< /Names [(Back) 3 0 R (Last)] >>".into()]),
-        ("names that are no array", vec!["<< /Names << /Back 3 0 R >> >>".into()]),
+        ("a key that is no string", vec!["<< /Limits [(Yak) (Zebra)] /Names [(Yak) 3 0 R /Odd 3 0 R (Zebra) 3 0 R] >>".into()]),
+        ("a key without a value", vec!["<< /Limits [(Yak) (Zebra)] /Names [(Yak) 3 0 R (Zebra)] >>".into()]),
+        ("names that are no array", vec!["<< /Names << /Yak 3 0 R >> >>".into()]),
         ("kids that are no array", vec!["<< /Kids 3 0 R >>".into()]),
-        ("a node that is no dictionary", vec!["[(Back) 3 0 R]".into()]),
+        ("a node that is no dictionary", vec!["[(Yak) 3 0 R]".into()]),
     ] {
         let mut doc = with_pages_tree(&hard);
-        let before = (slots(&doc), page_count(&doc).unwrap(), doc.get(ObjRef::new(5, 0)).as_ref().clone());
-        let refused = set_template_hidden(&mut doc, "More", false).unwrap_err();
-        assert!(matches!(&refused, OrganizeError::Invalid(why) if why.contains("can't be read")), "{what}: {refused:?}");
-        assert_eq!((slots(&doc), page_count(&doc).unwrap(), doc.get(ObjRef::new(5, 0)).as_ref().clone()), before, "{what}: nothing changed");
-        // The tree read is the one being left, too: hiding a named page out of it.
-        let hiding = set_template_hidden(&mut doc, "Cover", true).unwrap_err();
-        assert!(matches!(&hiding, OrganizeError::Invalid(why) if why.contains("can't be read")), "{what}: {hiding:?}");
-        assert_eq!(slots(&doc), before.0, "{what}");
+        let unread = objects(&doc, 12, hard.len());
+        set_template_hidden(&mut doc, "More", false).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!(page_count(&doc).unwrap(), 2, "{what}");
+        // `More` is in the leaf it belongs to, which is the object it was, as is the root.
+        assert_eq!(slots(&doc), (None, Some(Object::Ref(ObjRef::new(10, 0)))), "{what}: the emptied tree is gone, the other is where it was");
+        let leaf = doc.get(ObjRef::new(11, 0)).as_dict().cloned().unwrap();
+        let s = |t: &str| Object::String(PdfString::literal(t.as_bytes().to_vec()));
+        let (cover, more) = (Object::Ref(ObjRef::new(3, 0)), Object::Ref(ObjRef::new(5, 0)));
+        assert_eq!(leaf.get(b"Names"), Some(&Object::Array(vec![s("Cover"), cover, s("More"), more])), "{what}");
+        assert_eq!(leaf.get(b"Limits"), Some(&Object::Array(vec![s("Cover"), s("More")])), "{what}");
+        assert_eq!([vendor(&doc, 10), vendor(&doc, 11)], [Some(s("root")), Some(s("leaf"))], "{what}: each node keeps its own key");
+        assert_eq!(objects(&doc, 12, hard.len()), unread, "{what}: the part that can't be read is as it was");
+        // And out of that tree again: a named page is hidden.
+        set_template_hidden(&mut doc, "Cover", true).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!(listed(&doc, b"Templates"), ["Cover"], "{what}");
+        assert_eq!(leaf_names(&doc, 11), ["More"], "{what}");
+        assert_eq!([vendor(&doc, 10), vendor(&doc, 11)], [Some(s("root")), Some(s("leaf"))], "{what}");
+        assert_eq!(objects(&doc, 12, hard.len()), unread, "{what}");
+        let doc = reopen(&doc);
+        assert_eq!(page_count(&doc).unwrap(), 1, "{what}");
     }
+    // A name that belongs in a leaf whose pairs can't be told apart has no place: refused, and
+    // the document is as it was.
+    let mut doc = with_pages_tree(&["<< /Limits [(Dog) (Zebra)] /Names [(Dog) 3 0 R /Odd 3 0 R (Zebra) 3 0 R] >>".into()]);
+    let before = (slots(&doc), page_count(&doc).unwrap(), objects(&doc, 1, 12));
+    let refused = set_template_hidden(&mut doc, "More", false).unwrap_err();
+    assert!(matches!(&refused, OrganizeError::Invalid(why) if why.contains("can't be shown or hidden")), "{refused:?}");
+    assert_eq!((slots(&doc), page_count(&doc).unwrap(), objects(&doc, 1, 12)), before, "nothing changed");
     // Within the reader's depth every name is read, and all of them are there afterwards.
     let mut doc = with_pages_tree(&chain(20));
     set_template_hidden(&mut doc, "More", false).unwrap();
+    assert!((12..31).all(|n| vendor(&doc, n).is_some()), "every node of the chain is there with its key");
     let doc = reopen(&doc);
-    let mut named: Vec<String> = all_entries(&doc, b"Pages").0.iter().map(|(k, _)| text(k)).collect();
-    named.sort();
-    assert_eq!(named, ["Cover", "Deep", "More"]);
-    // A kid that isn't in the file holds no names: nothing is lost by leaving it out.
+    assert_eq!(listed(&doc, b"Pages"), ["Cover", "More", "Zebra"]);
+    // A kid that isn't in the file holds no names.
     let mut doc = with_pages_tree(&[]);
     set_template_hidden(&mut doc, "More", false).unwrap();
     assert_eq!(all_entries(&doc, b"Pages").0.len(), 2);
+}
+
+/// The names in the `/Names` of leaf `n`.
+fn leaf_names(doc: &Document, n: u32) -> Vec<String> {
+    let leaf = doc.get(ObjRef::new(n, 0));
+    let pairs = leaf.as_dict().and_then(|d| d.get(b"Names")).and_then(Object::as_array).cloned().unwrap_or_default();
+    pairs.chunks(2).filter_map(|p| p[0].as_string().map(PdfString::to_text)).collect()
 }
 
 /// A template's field that calculates, and is its own widget, is split when a copy joins it:

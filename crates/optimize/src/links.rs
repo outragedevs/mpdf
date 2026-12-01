@@ -4,7 +4,7 @@
 use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
 
-use pdfcraft_cos::{Dict, Document, ObjRef, Object, PdfString};
+use pdfcraft_cos::{Dict, Document, ObjRef, Object};
 
 /// Named destinations whose target page exists: the `/Names /Dests` tree and the old `/Dests`
 /// dictionary. `None` when the tree has a part that can't be read ([`tree_entries`]): which
@@ -245,34 +245,9 @@ pub(crate) fn remove_unreferenced_dests(doc: &mut Document) -> Result<usize, pdf
     let cat = doc.get(root).as_dict().cloned().unwrap_or_default();
     let used = referenced_names(doc);
     let mut removed = 0;
-    if let Some(tree) = names_tree(doc, &cat) {
-        // The tree is written again from its entries: one with a part that can't be read stays
-        // as it is, with the destinations nothing refers to, rather than lose that part.
-        let (entries, whole) = tree_entries(doc, &tree);
-        let keep: Vec<(Vec<u8>, Object)> = entries.iter().filter(|(k, _)| used.contains(k)).cloned().collect();
-        if whole && keep.len() != entries.len() {
-            removed += entries.len() - keep.len();
-            let mut keep = keep;
-            keep.sort_by(|a, b| a.0.cmp(&b.0));
-            let mut arr = Vec::with_capacity(keep.len() * 2);
-            for (k, v) in keep {
-                arr.push(Object::String(PdfString::literal(k)));
-                arr.push(v);
-            }
-            let mut node = Dict::new();
-            node.set(b"Names".to_vec(), Object::Array(arr));
-            let node = doc.add(Object::Dict(node));
-            let names_obj = cat.get(b"Names").cloned();
-            match names_obj {
-                Some(Object::Ref(r)) => doc.update_dict(r, |n| n.set(b"Dests".to_vec(), Object::Ref(node)))?,
-                _ => doc.update_dict(root, |c| {
-                    if let Some(Object::Dict(n)) = c.get_mut(b"Names") {
-                        n.set(b"Dests".to_vec(), Object::Ref(node));
-                    }
-                })?,
-            }
-        }
-    }
+    // Each destination nothing refers to leaves the leaf it is in: the tree is not written
+    // again, so its nodes, their own keys and a part that can't be read stay as they are.
+    removed += pdfcraft_model::name_tree::remove_all(doc, b"Dests", |name, _| !used.contains(name))?.len();
     if let Some(old) = cat.get(b"Dests") {
         let d = doc.resolve(old).as_dict().cloned().unwrap_or_default();
         let mut keep = Dict::new();

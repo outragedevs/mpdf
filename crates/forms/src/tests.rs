@@ -7799,3 +7799,75 @@ fn page_scripts_are_the_pages_own_then_each_annotations_in_order() {
     assert_eq!(got, [(None, "close()"), (Some("anim"), "stop();")], "a URI action is not a script");
     assert!(page_scripts(&doc, 1, PageEvent::Open).is_empty(), "no such page");
 }
+
+/// Setting a document script wrote the `/JavaScript` tree again as one leaf, in a name
+/// dictionary written into the catalog: the tree's nodes, the keys of their own and the
+/// reference to the name dictionary were gone, and a tree of more than one node was refused
+/// outright. The old script's pair now leaves its leaf and the new one goes into the leaf its
+/// name belongs to; nothing else of the tree is written.
+#[test]
+fn a_document_script_is_set_in_the_tree_as_it_stands() {
+    let objs = [
+        "<< /Type /Catalog /Pages 2 0 R /Names 4 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 100 100] >>",
+        "<< /Type /Page /Parent 2 0 R >>",
+        "<< /JavaScript 5 0 R /Dests 12 0 R >>",
+        "<< /Kids [6 0 R 7 0 R] /Vendor (root) >>",
+        "<< /Limits [(alpha) (delta)] /Kids [8 0 R] /Vendor (branch) >>",
+        "<< /Limits [(mid) (omega)] /Names [(mid) 10 0 R (omega) 11 0 R] /Vendor (right) >>",
+        "<< /Limits [(alpha) (delta)] /Names [(alpha) 9 0 R (delta) 9 0 R] /Vendor (left) >>",
+        "<< /S /JavaScript /JS (var a = 1;) >>",
+        "<< /S /JavaScript /JS (var m = 1;) >>",
+        "<< /S /JavaScript /JS (var o = 1;) >>",
+        "<< /Names [(somewhere) [3 0 R /Fit]] >>",
+    ]
+    .map(String::from);
+    let mut doc = document(&objs);
+    let node = |doc: &Document, n: u32| doc.get(ObjRef::new(n, 0)).as_dict().cloned().unwrap();
+    let texts = |o: Option<&Object>| -> Vec<String> {
+        o.and_then(Object::as_array).map(|a| a.iter().filter_map(|s| s.as_string().map(PdfString::to_text)).collect()).unwrap_or_default()
+    };
+    let names = |doc: &Document| -> Vec<String> { document_scripts_named(doc).into_iter().map(|(name, _)| name).collect() };
+    let untouched = |doc: &Document| {
+        assert_eq!(node(doc, 1).reference(b"Names"), Some(ObjRef::new(4, 0)), "the name dictionary is still referred to");
+        assert_eq!((node(doc, 4).reference(b"JavaScript"), node(doc, 4).reference(b"Dests")), (Some(ObjRef::new(5, 0)), Some(ObjRef::new(12, 0))));
+        assert_eq!(
+            [5, 6, 7, 8].map(|n| texts(Some(&Object::Array(vec![node(doc, n).get(b"Vendor").cloned().unwrap()])))),
+            [["root"], ["branch"], ["right"], ["left"]]
+        );
+        assert!(!node(doc, 5).contains(b"Limits"));
+    };
+    // A new first script, a new last one, one between two leaves, and one that replaces.
+    set_document_script(&mut doc, "aardvark", Some("var first = 1;")).unwrap();
+    set_document_script(&mut doc, "zulu", Some("var last = 1;")).unwrap();
+    set_document_script(&mut doc, "echo", Some("var between = 1;")).unwrap();
+    set_document_script(&mut doc, "mid", Some("var m = 2;")).unwrap();
+    untouched(&doc);
+    assert_eq!(names(&doc), ["aardvark", "alpha", "delta", "echo", "mid", "omega", "zulu"]);
+    assert_eq!(document_scripts_named(&doc).iter().find(|(n, _)| n == "mid").map(|(_, js)| js.as_str()), Some("var m = 2;"));
+    // `mid` left the right leaf and, lying between the two, went to the end of the left one.
+    assert_eq!(texts(node(&doc, 8).get(b"Limits")), ["aardvark", "mid"]);
+    assert_eq!(texts(node(&doc, 6).get(b"Limits")), ["aardvark", "mid"]);
+    assert_eq!(texts(node(&doc, 7).get(b"Limits")), ["omega", "zulu"]);
+    // Removing: the first of the tree, the last, and then a whole leaf.
+    for name in ["aardvark", "zulu", "mid", "omega"] {
+        set_document_script(&mut doc, name, None).unwrap();
+    }
+    untouched(&doc);
+    assert_eq!(names(&reopen(&doc)), ["alpha", "delta", "echo"]);
+    assert_eq!(texts(node(&doc, 6).get(b"Limits")), ["alpha", "echo"]);
+    assert_eq!(
+        (texts(node(&doc, 7).get(b"Limits")), texts(node(&doc, 7).get(b"Names"))),
+        (Vec::new(), Vec::new()),
+        "the emptied leaf states no limits"
+    );
+    // A tree with no place for the name keeps the script it has.
+    let mut odd = objs.clone();
+    odd[7] = "<< /Limits [(alpha) (delta)] /Names [(alpha) 9 0 R /Odd 9 0 R (delta) 9 0 R] >>".into();
+    let mut doc = document(&odd);
+    let before = node(&doc, 8);
+    let refused = set_document_script(&mut doc, "alpha", Some("var changed = 1;")).unwrap_err();
+    assert!(matches!(&refused, FormError::Invalid(why) if why.contains("can't be added")), "{refused:?}");
+    assert_eq!(node(&doc, 8), before);
+    assert_eq!(document_scripts_named(&doc).iter().find(|(n, _)| n == "alpha").map(|(_, js)| js.as_str()), Some("var a = 1;"));
+}

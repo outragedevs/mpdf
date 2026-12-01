@@ -1,0 +1,319 @@
+use std::sync::Arc;
+
+use super::*;
+
+const TREE: &[u8] = b"Templates";
+
+/// A document whose objects 1, 2, … are `objs`, object 1 its catalog.
+fn build(objs: &[&str]) -> Document {
+    let mut out = b"%PDF-1.7\n".to_vec();
+    let mut offsets = Vec::new();
+    for (i, o) in objs.iter().enumerate() {
+        offsets.push(out.len());
+        out.extend_from_slice(format!("{} 0 obj\n{o}\nendobj\n", i + 1).as_bytes());
+    }
+    let xref = out.len();
+    out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes());
+    for o in offsets {
+        out.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+    }
+    out.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objs.len() + 1).as_bytes());
+    Document::open(Arc::new(out)).unwrap()
+}
+
+/// A tree of three levels, every node with a key of its own that no name tree has:
+/// root 2 ▸ branch 3 ▸ leaves 5 (b, d) and 6 (f, h), and leaf 4 (m, p) under the root.
+fn deep() -> Document {
+    build(&[
+        "<< /Type /Catalog /Names << /Templates 2 0 R /Dests 7 0 R >> >>",
+        "<< /Kids [3 0 R 4 0 R] /Note (root) >>",
+        "<< /Limits [(b) (h)] /Kids [5 0 R 6 0 R] /Note (branch) >>",
+        "<< /Limits [(m) (p)] /Names [(m) 5 (p) 6] /Note (right) >>",
+        "<< /Limits [(b) (d)] /Names [(b) 1 (d) 2] /Note (left) >>",
+        "<< /Limits [(f) (h)] /Names [(f) 3 (h) 4] /Note (middle) >>",
+        "<< /Names [(elsewhere) 9] >>",
+    ])
+}
+
+fn dict(doc: &Document, n: u32) -> Dict {
+    doc.get(ObjRef::new(n, 0)).as_dict().cloned().unwrap()
+}
+
+fn note(doc: &Document, n: u32) -> String {
+    dict(doc, n).get(b"Note").and_then(Object::as_string).map(PdfString::to_text).unwrap_or_default()
+}
+
+fn stated(doc: &Document, node: &Dict) -> Option<(String, String)> {
+    limits(doc, node).map(|(l, h)| (String::from_utf8(l).unwrap(), String::from_utf8(h).unwrap()))
+}
+
+fn limits_of(doc: &Document, n: u32) -> Option<(String, String)> {
+    stated(doc, &dict(doc, n))
+}
+
+fn pair(low: &str, high: &str) -> Option<(String, String)> {
+    Some((low.into(), high.into()))
+}
+
+/// Every pair of the tree in order, checked as a strict reader needs it: the keys ascend, and
+/// every node under the root that holds a key states exactly its least and greatest one.
+fn pairs(doc: &Document) -> Vec<(String, i64)> {
+    fn walk(doc: &Document, node: &Dict, root: bool, out: &mut Vec<(String, i64)>) {
+        let from = out.len();
+        for p in array(doc, node, b"Names").unwrap_or_default().chunks(2) {
+            out.push((String::from_utf8(key_of(doc, &p[0]).unwrap()).unwrap(), doc.resolve(&p[1]).as_int().unwrap_or(-1)));
+        }
+        for kid in array(doc, node, b"Kids").unwrap_or_default() {
+            walk(doc, doc.resolve(&kid).as_dict().unwrap(), false, out);
+        }
+        let held = &out[from..];
+        if !root {
+            let truth = held.first().zip(held.last()).map(|(l, h)| (l.0.clone(), h.0.clone()));
+            assert_eq!(stated(doc, node), truth, "the limits of a node holding {held:?}");
+        }
+    }
+    let mut out = Vec::new();
+    let slot = tree_slot(doc, TREE);
+    if let Some(root) = slot.as_ref().and_then(|s| doc.resolve(s).as_dict().cloned()) {
+        walk(doc, &root, true, &mut out);
+    }
+    assert!(out.windows(2).all(|w| w[0].0 < w[1].0), "keys out of order: {out:?}");
+    out
+}
+
+/// What a reader that trusts `/Limits` finds for `key`: it enters only the kids whose limits
+/// hold it.
+fn lookup(doc: &Document, key: &str) -> Option<i64> {
+    let mut node = doc.resolve(&tree_slot(doc, TREE)?).as_dict()?.clone();
+    loop {
+        for p in array(doc, &node, b"Names").unwrap_or_default().chunks(2) {
+            if key_of(doc, &p[0]).unwrap() == key.as_bytes() {
+                return doc.resolve(&p[1]).as_int();
+            }
+        }
+        let kids = array(doc, &node, b"Kids")?;
+        node = kids
+            .iter()
+            .filter_map(|k| doc.resolve(k).as_dict().cloned())
+            .find(|k| limits(doc, k).is_some_and(|(l, h)| l.as_slice() <= key.as_bytes() && key.as_bytes() <= h.as_slice()))?;
+    }
+}
+
+fn keys(doc: &Document) -> String {
+    pairs(doc).iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>().join(" ")
+}
+
+fn is(key: &'static str) -> impl Fn(&[u8]) -> bool {
+    move |k| k == key.as_bytes()
+}
+
+/// The nodes are the objects they were and have the keys of their own; the other tree of the
+/// name dictionary is where it was.
+fn every_node_is_kept(doc: &Document) {
+    assert_eq!([2, 3, 4, 5, 6].map(|n| note(doc, n)), ["root", "branch", "right", "left", "middle"]);
+    let names = dict(doc, 1).get(b"Names").and_then(Object::as_dict).cloned().unwrap();
+    assert_eq!(names.reference(TREE), Some(ObjRef::new(2, 0)));
+    assert_eq!(names.reference(b"Dests"), Some(ObjRef::new(7, 0)));
+    assert_eq!(dict(doc, 2).get(b"Kids"), Some(&Object::Array(vec![Object::Ref(ObjRef::new(3, 0)), Object::Ref(ObjRef::new(4, 0))])));
+    assert!(!dict(doc, 2).contains(b"Limits"), "the root states no limits");
+}
+
+#[test]
+fn a_pair_leaves_its_own_leaf_and_the_limits_follow() {
+    // From the middle of nothing: the last key of a leaf, the first of the whole tree, the
+    // last of the whole tree.
+    let mut doc = deep();
+    assert_eq!(remove(&mut doc, TREE, is("d")).unwrap(), Some((b"d".to_vec(), Object::Int(2))));
+    assert_eq!(keys(&doc), "b f h m p");
+    assert_eq!([limits_of(&doc, 5), limits_of(&doc, 3)], [pair("b", "b"), pair("b", "h")]);
+    every_node_is_kept(&doc);
+
+    assert!(remove(&mut doc, TREE, is("b")).unwrap().is_some());
+    assert_eq!(keys(&doc), "f h m p");
+    // The emptied leaf has a key of its own: it stays, and states no limits any more.
+    assert_eq!(dict(&doc, 5).get(b"Names"), Some(&Object::Array(Vec::new())));
+    assert_eq!([limits_of(&doc, 5), limits_of(&doc, 3)], [None, pair("f", "h")]);
+    every_node_is_kept(&doc);
+
+    assert!(remove(&mut doc, TREE, is("p")).unwrap().is_some());
+    assert_eq!(keys(&doc), "f h m");
+    assert_eq!(limits_of(&doc, 4), pair("m", "m"));
+    assert_eq!(["f", "h", "m", "b", "p"].map(|k| lookup(&doc, k)), [Some(3), Some(4), Some(5), None, None]);
+    assert_eq!(remove(&mut doc, TREE, is("nothing")).unwrap(), None);
+    every_node_is_kept(&doc);
+}
+
+#[test]
+fn a_pair_goes_into_the_leaf_its_key_belongs_to() {
+    let mut doc = deep();
+    // Before every key, between two leaves, inside a leaf, after every key.
+    for (key, value) in [("a", 10), ("e", 11), ("g", 12), ("z", 13)] {
+        insert(&mut doc, TREE, key.as_bytes().to_vec(), Object::Int(value)).unwrap();
+    }
+    assert_eq!(keys(&doc), "a b d e f g h m p z");
+    assert_eq!(
+        [5, 6, 4, 3].map(|n| limits_of(&doc, n)),
+        [pair("a", "e"), pair("f", "h"), pair("m", "z"), pair("a", "h")],
+        "each key in the leaf before whose next neighbour it lies",
+    );
+    assert_eq!(["a", "e", "g", "z", "d"].map(|k| lookup(&doc, k)), [Some(10), Some(11), Some(12), Some(13), Some(2)]);
+    every_node_is_kept(&doc);
+    // A key the leaf has gets the value; there is still one of it.
+    insert(&mut doc, TREE, b"g".to_vec(), Object::Int(99)).unwrap();
+    assert_eq!((keys(&doc).as_str(), lookup(&doc, "g")), ("a b d e f g h m p z", Some(99)));
+    assert!(replace(&mut doc, TREE, is("m"), Object::Int(77)).unwrap());
+    assert!(!replace(&mut doc, TREE, is("nothing"), Object::Int(0)).unwrap());
+    assert_eq!(lookup(&doc, "m"), Some(77));
+    every_node_is_kept(&doc);
+}
+
+#[test]
+fn an_emptied_leaf_is_passed_over_and_can_be_filled_again() {
+    let mut doc = deep();
+    let taken = remove_all(&mut doc, TREE, |k, _| k == b"b" || k == b"d").unwrap();
+    assert_eq!(taken, [(b"b".to_vec(), Object::Int(1)), (b"d".to_vec(), Object::Int(2))]);
+    assert_eq!((keys(&doc).as_str(), limits_of(&doc, 3)), ("f h m p", pair("f", "h")));
+    // A key before every other goes into the first leaf that holds one, not the empty one.
+    insert(&mut doc, TREE, b"a".to_vec(), Object::Int(1)).unwrap();
+    assert_eq!((keys(&doc).as_str(), limits_of(&doc, 6), limits_of(&doc, 5)), ("a f h m p", pair("a", "h"), None));
+    assert_eq!(lookup(&doc, "a"), Some(1));
+    every_node_is_kept(&doc);
+    // With every pair gone the nodes are still there, for the keys of their own.
+    remove_all(&mut doc, TREE, |_, _| true).unwrap();
+    assert_eq!(keys(&doc), "");
+    every_node_is_kept(&doc);
+    // And the tree takes a pair again.
+    insert(&mut doc, TREE, b"k".to_vec(), Object::Int(5)).unwrap();
+    assert_eq!((keys(&doc).as_str(), lookup(&doc, "k")), ("k", Some(5)));
+    every_node_is_kept(&doc);
+}
+
+#[test]
+fn nodes_with_nothing_of_their_own_leave_with_their_last_pair() {
+    let mut doc = build(&[
+        "<< /Type /Catalog /Names 2 0 R >>",
+        "<< /Templates 3 0 R >>",
+        "<< /Kids [4 0 R 5 0 R] >>",
+        "<< /Limits [(a) (a)] /Names [(a) 1] >>",
+        "<< /Limits [(c) (c)] /Names [(c) 2] >>",
+    ]);
+    remove(&mut doc, TREE, is("a")).unwrap();
+    assert_eq!(dict(&doc, 3).get(b"Kids"), Some(&Object::Array(vec![Object::Ref(ObjRef::new(5, 0))])));
+    assert_eq!(keys(&doc), "c");
+    remove(&mut doc, TREE, is("c")).unwrap();
+    // The tree is gone, and the name dictionary with it: nothing was left in either.
+    assert!(!dict(&doc, 1).contains(b"Names"));
+    // A document with no tree gets one.
+    insert(&mut doc, TREE, b"n".to_vec(), Object::Int(3)).unwrap();
+    assert_eq!((keys(&doc).as_str(), lookup(&doc, "n")), ("n", Some(3)));
+}
+
+#[test]
+fn nodes_written_into_their_parents_stay_there() {
+    // The name dictionary, the root, a branch and the arrays of a leaf: each written where a
+    // reference would stand, or behind a reference where it would be written.
+    let mut doc = build(&[
+        "<< /Type /Catalog /Names << /Templates << /Note (root) /Kids [<< /Limits [(b) (d)] /Note (inline) /Names [(b) 1 (d) 2] >> 2 0 R] >> >> >>",
+        "<< /Limits [(m) (p)] /Names 3 0 R /Note (leaf) >>",
+        "[(m) 5 (p) 6]",
+    ]);
+    insert(&mut doc, TREE, b"a".to_vec(), Object::Int(7)).unwrap();
+    insert(&mut doc, TREE, b"z".to_vec(), Object::Int(8)).unwrap();
+    remove(&mut doc, TREE, is("d")).unwrap();
+    assert!(replace(&mut doc, TREE, is("b"), Object::Int(9)).unwrap());
+    assert_eq!(pairs(&doc), [("a".into(), 7), ("b".into(), 9), ("m".into(), 5), ("p".into(), 6), ("z".into(), 8)]);
+    assert_eq!(["a", "b", "z"].map(|k| lookup(&doc, k)), [Some(7), Some(9), Some(8)]);
+    let root = dict(&doc, 1).get(b"Names").and_then(Object::as_dict).and_then(|n| n.get(TREE)).and_then(Object::as_dict).cloned().unwrap();
+    assert_eq!(root.get(b"Note").and_then(Object::as_string).map(PdfString::to_text).as_deref(), Some("root"));
+    let kids = root.get(b"Kids").and_then(Object::as_array).cloned().unwrap();
+    let inline = kids[0].as_dict().unwrap();
+    assert_eq!(inline.get(b"Note").and_then(Object::as_string).map(PdfString::to_text).as_deref(), Some("inline"));
+    assert_eq!(kids[1], Object::Ref(ObjRef::new(2, 0)));
+    assert_eq!((note(&doc, 2), dict(&doc, 2).reference(b"Names")), ("leaf".into(), Some(ObjRef::new(3, 0))), "the array is still referred to");
+}
+
+#[test]
+fn what_cant_be_read_stays_and_a_tree_with_no_place_for_a_key_is_left_alone() {
+    // A leaf with a key that is no string, and a kid that is no node, next to a good leaf.
+    let odd = [
+        "<< /Type /Catalog /Names << /Templates 2 0 R >> >>",
+        "<< /Kids [3 0 R 4 0 R 5 0 R] >>",
+        "<< /Limits [(b) (d)] /Names [(b) 1 /NoString 2 (d) 3] /Note (odd) >>",
+        "<< /Limits [(m) (p)] /Names [(m) 5 (p) 6] >>",
+        "42",
+    ];
+    let mut doc = build(&odd);
+    assert!(remove(&mut doc, TREE, is("d")).unwrap().is_some());
+    assert!(remove(&mut doc, TREE, is("p")).unwrap().is_some());
+    insert(&mut doc, TREE, b"n".to_vec(), Object::Int(8)).unwrap();
+    assert_eq!(
+        dict(&doc, 3).get(b"Names"),
+        Some(&Object::Array(vec![Object::String(PdfString::literal(b"b".to_vec())), Object::Int(1), Object::name("NoString"), Object::Int(2)])),
+        "the pair that can't be read is where it was",
+    );
+    assert_eq!(dict(&doc, 2).get(b"Kids").and_then(Object::as_array).map(Vec::len), Some(3), "and so is the kid that is no node");
+    assert_eq!((lookup(&doc, "n"), lookup(&doc, "m"), limits_of(&doc, 4)), (Some(8), Some(5), pair("m", "n")));
+
+    // No one place for the key: nothing at all is changed, and the caller hears why.
+    let refused: [(&[&str], &str); 4] = [
+        (&odd, "a"),
+        (&["<< /Type /Catalog /Names << /Templates 2 0 R >> >>", "<< /Kids 7 >>"], "a"),
+        (&["<< /Type /Catalog /Names << /Templates 2 0 R >> >>", "<< /Kids [3 0 R] >>", "<< /Limits [(a) (z)] /Kids [2 0 R] >>"], "k"),
+        (&["<< /Type /Catalog /Names << /Templates 2 0 R >> >>", "<< /Names [(a) 1 (b)] >>"], "c"),
+    ];
+    for (objs, key) in refused {
+        let mut doc = build(objs);
+        let before: Vec<_> = (1..=objs.len() as u32).map(|n| doc.get(ObjRef::new(n, 0))).collect();
+        let error = insert(&mut doc, TREE, key.as_bytes().to_vec(), Object::Int(0)).unwrap_err();
+        assert!(matches!(error, NameTreeError::Shape(_)), "{error}");
+        let after: Vec<_> = (1..=objs.len() as u32).map(|n| doc.get(ObjRef::new(n, 0))).collect();
+        assert_eq!(before, after, "{objs:?}");
+    }
+}
+
+#[test]
+fn trees_that_never_end_are_left_and_many_pairs_go_in_one_pass() {
+    // A branch that is its own kid: the walk ends, and the pair beside it can still go.
+    let mut doc = build(&[
+        "<< /Type /Catalog /Names << /Templates 2 0 R >> >>",
+        "<< /Kids [2 0 R 3 0 R] >>",
+        "<< /Limits [(a) (a)] /Names [(a) 1] /Note (x) >>",
+    ]);
+    assert!(remove(&mut doc, TREE, is("a")).unwrap().is_some());
+    assert_eq!(remove(&mut doc, TREE, is("a")).unwrap(), None);
+
+    // Forty leaves of fifty pairs; every second pair is taken in one walk.
+    let mut objs = vec!["<< /Type /Catalog /Names << /Templates 2 0 R >> >>".to_string()];
+    let key = |n: usize| format!("k{n:05}");
+    objs.push(format!("<< /Kids [{}] >>", (0..40).map(|l| format!("{} 0 R", l + 3)).collect::<Vec<_>>().join(" ")));
+    for leaf in 0..40 {
+        let names: String = (0..50).map(|i| format!("({}) {} ", key(leaf * 50 + i), leaf * 50 + i)).collect();
+        objs.push(format!("<< /Limits [({}) ({})] /Names [{names}] >>", key(leaf * 50), key(leaf * 50 + 49)));
+    }
+    let mut doc = build(&objs.iter().map(String::as_str).collect::<Vec<_>>());
+    let taken = remove_all(&mut doc, TREE, |_, v| v.as_int().is_some_and(|n| n % 2 == 0)).unwrap();
+    assert_eq!(taken.len(), 1000);
+    let left = pairs(&doc);
+    assert_eq!(left.len(), 1000);
+    assert!(left.iter().all(|(_, n)| n % 2 == 1));
+    assert_eq!((lookup(&doc, &key(1999)), lookup(&doc, &key(0))), (Some(1999), None));
+}
+
+#[test]
+fn limits_over_a_part_that_cant_be_read_are_not_made_narrower() {
+    // The branch states (a)…(z); one of its leaves has a pair whose key is no string, so what
+    // it holds is not known. Taking (c) out must not pull the branch's limits in to (a)…(x).
+    let mut doc = build(&[
+        "<< /Type /Catalog /Names << /Templates 2 0 R >> >>",
+        "<< /Kids [3 0 R] >>",
+        "<< /Limits [(a) (z)] /Kids [4 0 R 5 0 R] >>",
+        "<< /Limits [(a) (c)] /Names [(a) 1 (c) 2] >>",
+        "<< /Names [/Odd 3 (x) 4] >>",
+    ]);
+    assert!(remove(&mut doc, TREE, is("c")).unwrap().is_some());
+    assert_eq!([limits_of(&doc, 3), limits_of(&doc, 4)], [pair("a", "z"), pair("a", "a")]);
+    // A key outside them widens them.
+    assert!(remove(&mut doc, TREE, is("a")).unwrap().is_some());
+    assert_eq!(dict(&doc, 3).get(b"Kids").and_then(Object::as_array).map(Vec::len), Some(1), "the emptied leaf left");
+    assert_eq!(limits_of(&doc, 3), pair("a", "z"));
+}

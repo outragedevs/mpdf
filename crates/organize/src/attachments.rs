@@ -5,9 +5,10 @@
 //! crate; this is the document level only.
 
 use pdfcraft_cos::{Dict, Document, Object, PdfString, Stream};
+use pdfcraft_model::name_tree::{self, NameTreeError};
 
 use crate::OrganizeError;
-use crate::import::{name_tree_read, set_attachments, set_attachments_exact};
+use crate::import::name_tree_read;
 
 /// The keys of the document-level attachments, in name-tree order.
 pub fn attachment_keys(doc: &Document) -> Vec<String> {
@@ -30,8 +31,8 @@ pub fn add_attachment(
     if name.is_empty() {
         return Err(OrganizeError::Invalid("the attachment needs a file name".into()));
     }
-    let mut all = whole_entries(doc)?;
-    let taken: Vec<String> = all.iter().map(|(k, _)| PdfString::literal(k.clone()).to_text()).collect();
+    // The names that can be read: a part of the tree that can't be stays as it is.
+    let taken: Vec<String> = entries(doc).0.iter().map(|(k, _)| PdfString::literal(k.clone()).to_text()).collect();
     let mut key = name.clone();
     let mut n = 2;
     while taken.contains(&key) {
@@ -39,6 +40,28 @@ pub fn add_attachment(
         n += 1;
     }
 
+    // The pair goes into the leaf its key belongs to, the tree staying as it is around it
+    // ([`name_tree`]). Made in a copy, so a tree that has no place for it leaves the document
+    // without the file's objects too.
+    let mut with = doc.clone();
+    let spec = file_specification(&mut with, &key, bytes, description, mime, date);
+    name_tree::insert(&mut with, b"EmbeddedFiles", PdfString::text(&key).bytes, Object::Ref(spec)).map_err(|e| match e {
+        NameTreeError::Cos(e) => OrganizeError::Cos(e),
+        NameTreeError::Shape(what) => OrganizeError::Invalid(format!("the document's list of attachments has {what}, so nothing can be added to it")),
+    })?;
+    *doc = with;
+    Ok(key)
+}
+
+/// The file specification of a new attachment named `key`, with its embedded stream.
+fn file_specification(
+    doc: &mut Document,
+    key: &str,
+    bytes: &[u8],
+    description: Option<&str>,
+    mime: Option<&str>,
+    date: Option<&str>,
+) -> pdfcraft_cos::ObjRef {
     let mut params = Dict::new();
     params.set(b"Size".to_vec(), Object::Int(bytes.len() as i64));
     if let Some(d) = date {
@@ -54,8 +77,8 @@ pub fn add_attachment(
 
     let mut spec = Dict::new();
     spec.set(b"Type".to_vec(), Object::name("Filespec"));
-    spec.set(b"F".to_vec(), Object::String(PdfString::text(&key)));
-    spec.set(b"UF".to_vec(), Object::String(PdfString::text(&key)));
+    spec.set(b"F".to_vec(), Object::String(PdfString::text(key)));
+    spec.set(b"UF".to_vec(), Object::String(PdfString::text(key)));
     if let Some(d) = description.map(str::trim).filter(|d| !d.is_empty()) {
         spec.set(b"Desc".to_vec(), Object::String(PdfString::text(d)));
     }
@@ -63,75 +86,50 @@ pub fn add_attachment(
     files.set(b"F".to_vec(), Object::Ref(stream));
     files.set(b"UF".to_vec(), Object::Ref(stream));
     spec.set(b"EF".to_vec(), Object::Dict(files));
-    let spec = doc.add(spec);
-
-    all.push((PdfString::text(&key).bytes, Object::Ref(spec)));
-    set_attachments(doc, all)?;
-    Ok(key)
+    doc.add(spec)
 }
 
 /// Remove the document-level attachment whose name-tree key is `key`. The embedded stream is
 /// left for the writer's garbage collection, as with every other removal.
 pub fn delete_attachment(doc: &mut Document, key: &str) -> Result<(), OrganizeError> {
-    let mut all = whole_entries(doc)?;
-    let before = all.len();
-    all.retain(|(k, _)| PdfString::literal(k.clone()).to_text() != key);
-    if all.len() == before {
+    // Each pair of that name leaves its own leaf; the rest of the tree is not written again.
+    let gone = name_tree::remove_all(doc, b"EmbeddedFiles", |k, _| PdfString::literal(k.to_vec()).to_text() == key)?;
+    if gone.is_empty() {
         return Err(OrganizeError::Invalid(format!("there is no attachment named {key}")));
     }
-    if all.is_empty() { clear_embedded_files(doc) } else { set_attachments(doc, all) }
+    Ok(())
 }
 
 /// Set or clear the description of a document-level attachment without replacing its file
 /// specification or embedded stream.
 pub fn set_attachment_description(doc: &mut Document, key: &str, description: Option<&str>) -> Result<(), OrganizeError> {
-    // Only a file specification written into the tree itself has the tree written again.
-    let (mut all, whole) = entries(doc);
-    let Some((_, value)) = all.iter_mut().find(|(name, _)| PdfString::literal(name.clone()).to_text() == key) else {
+    let is = |name: &[u8]| PdfString::literal(name.to_vec()).to_text() == key;
+    let Some((_, value)) = entries(doc).0.into_iter().find(|(name, _)| is(name)) else {
         return Err(OrganizeError::Invalid(format!("there is no attachment named {key}")));
     };
     let description = description.map(str::trim).filter(|s| !s.is_empty()).map(PdfString::text).map(Object::String);
     match value {
         Object::Ref(reference) => {
-            doc.update_dict(*reference, |spec| match description {
+            doc.update_dict(reference, |spec| match description {
                 Some(description) => spec.set(b"Desc".to_vec(), description),
                 None => {
                     spec.remove(b"Desc");
                 }
             })?;
         }
-        Object::Dict(spec) => {
-            if !whole {
-                return Err(unreadable());
-            }
+        // A file specification written into the tree itself is changed in the leaf it is in.
+        Object::Dict(mut spec) => {
             match description {
                 Some(description) => spec.set(b"Desc".to_vec(), description),
                 None => {
                     spec.remove(b"Desc");
                 }
             }
-            set_attachments_exact(doc, all)?;
+            name_tree::replace(doc, b"EmbeddedFiles", is, Object::Dict(spec))?;
         }
         _ => return Err(OrganizeError::Invalid(format!("attachment {key} has an invalid file specification"))),
     }
     Ok(())
-}
-
-/// [`entries`] for writing the tree again from them: an error if they are not all it holds.
-/// The tree is written as one flat list of what was read, so a part that can't be read (a
-/// branch too deep, a key that is no string) would be gone from the file, attachments and all,
-/// with no word of it.
-fn whole_entries(doc: &Document) -> Result<Vec<(Vec<u8>, Object)>, OrganizeError> {
-    match entries(doc) {
-        (all, true) => Ok(all),
-        _ => Err(unreadable()),
-    }
-}
-
-fn unreadable() -> OrganizeError {
-    OrganizeError::Invalid(
-        "the document's list of attachments has a part that can't be read, so it can't be changed without losing attachments".into(),
-    )
 }
 
 /// The `/EmbeddedFiles` entries (key, file specification), in tree order, and whether those are
@@ -148,38 +146,6 @@ fn entries(doc: &Document) -> (Vec<(Vec<u8>, Object)>, bool) {
     let mut out = Vec::new();
     let whole = name_tree_read(doc, &tree, 0, &mut std::collections::HashSet::new(), &mut out);
     (out, whole)
-}
-
-/// Drop `/EmbeddedFiles` from the catalog's `/Names` (and `/Names` itself when nothing is left).
-fn clear_embedded_files(doc: &mut Document) -> Result<(), OrganizeError> {
-    let root = doc.root().ok_or(OrganizeError::NoPageTree)?;
-    let names = doc.get(root).as_dict().and_then(|c| c.get(b"Names").cloned());
-    match names {
-        Some(Object::Ref(r)) => {
-            let mut empty = false;
-            doc.update_dict(r, |n| {
-                n.remove(b"EmbeddedFiles");
-                empty = n.is_empty();
-            })?;
-            if empty {
-                doc.update_dict(root, |c| {
-                    c.remove(b"Names");
-                })?;
-            }
-        }
-        Some(Object::Dict(mut n)) => {
-            n.remove(b"EmbeddedFiles");
-            doc.update_dict(root, |c| {
-                if n.is_empty() {
-                    c.remove(b"Names");
-                } else {
-                    c.set(b"Names".to_vec(), Object::Dict(n));
-                }
-            })?;
-        }
-        _ => {}
-    }
-    Ok(())
 }
 
 /// The last path component of `name`, trimmed: a dragged-in path or a folder part never becomes

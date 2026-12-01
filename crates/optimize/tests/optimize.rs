@@ -5841,22 +5841,26 @@ fn the_fewest_strips_that_make_a_picture_are_merged() {
     assert_eq!((r.merged_images, r.fragments_merged), (0, 0), "{r:?}");
 }
 
-/// Clean Up writes the tree of named destinations again from the entries it read, and the
+/// Clean Up wrote the tree of named destinations again from the entries it read, and the
 /// reader leaves out what it can't take in: a branch deeper than it goes, a key that is no
 /// string. The destinations there were gone from the file, and the links to them, which looked
-/// broken, were removed too. A tree that can't be read whole now stays as it is, with every
-/// link to a name. One that can is cleaned as before, however it is nested.
+/// broken, were removed too; so was every node of the tree, with the keys of its own. A
+/// destination nothing refers to now leaves the leaf it is in and nothing else is written: the
+/// tree is the one it was, with the part that can't be read and every link to a name.
 #[test]
-fn a_destination_tree_that_cant_be_read_whole_is_left_as_it_is() {
+fn unused_destinations_leave_a_tree_that_stays_as_it_is() {
     let s = |t: &str| Object::String(pdfcraft_cos::PdfString::literal(t.as_bytes().to_vec()));
+    // Every node has a key of its own, which no name tree has.
     let leaf = |doc: &mut Document, pairs: Vec<Object>| {
         let mut d = Dict::new();
         d.set(b"Names".to_vec(), Object::Array(pairs));
+        d.set(b"Vendor".to_vec(), Object::name("Leaf"));
         Object::Ref(doc.add(Object::Dict(d)))
     };
     let above = |doc: &mut Document, kids: Vec<Object>| {
         let mut d = Dict::new();
         d.set(b"Kids".to_vec(), Object::Array(kids));
+        d.set(b"Vendor".to_vec(), Object::name("Branch"));
         Object::Ref(doc.add(Object::Dict(d)))
     };
     // A page with links to `near` and `far`; destinations `near` and `unused` in a leaf the
@@ -5876,12 +5880,17 @@ fn a_destination_tree_that_cant_be_read_whole_is_left_as_it_is() {
         doc.update_dict(p, |d| d.set(b"Annots".to_vec(), Object::Array(links))).unwrap();
         let near = leaf(&mut doc, vec![s("near"), fit.clone(), s("unused"), fit.clone()]);
         let far = hard(&mut doc, vec![s("far"), fit]);
-        let tree = above(&mut doc, vec![near, far]);
+        let tree = above(&mut doc, vec![near.clone(), far.clone()]);
         let mut names = Dict::new();
         names.set(b"Dests".to_vec(), tree.clone());
         let root = doc.root().unwrap();
         doc.update_dict(root, |c| c.set(b"Names".to_vec(), Object::Dict(names))).unwrap();
-        (doc, p, tree)
+        (doc, p, tree, near, far)
+    };
+    let vendor = |doc: &Document, node: &Object| doc.resolve(node).as_dict().and_then(|d| d.get(b"Vendor").cloned());
+    let names_of = |doc: &Document, node: &Object| -> Vec<Vec<u8>> {
+        let pairs = doc.resolve(node).as_dict().and_then(|d| d.get(b"Names")).and_then(Object::as_array).cloned().unwrap_or_default();
+        pairs.chunks(2).filter_map(|p| p[0].as_string().map(|s| s.bytes.clone())).collect()
     };
     let slot = |doc: &Document| {
         doc.get(doc.root().unwrap()).as_dict().unwrap().get(b"Names").and_then(Object::as_dict).and_then(|n| n.get(b"Dests").cloned())
@@ -5904,16 +5913,28 @@ fn a_destination_tree_that_cant_be_read_whole_is_left_as_it_is() {
         ("a branch deeper than the reader goes", &nested(80) as &dyn Fn(&mut Document, Vec<Object>) -> Object),
         ("a key that is no string", &odd_key),
     ] {
-        let (mut doc, p, tree) = fixture(hard);
+        let (mut doc, p, tree, near, far) = fixture(hard);
+        let unread = doc.resolve(&far);
         let report = optimize(&mut doc, &Settings::default()).unwrap();
-        assert_eq!((report.invalid_links, report.unreferenced_dests), (0, 0), "{what}");
-        assert_eq!(slot(&doc), Some(tree), "{what}: the tree is the one it was");
+        assert_eq!((report.invalid_links, report.unreferenced_dests), (0, 1), "{what}: `unused` goes from its leaf");
+        assert_eq!(slot(&doc), Some(tree.clone()), "{what}: the tree is the one it was");
+        assert_eq!(names_of(&doc, &near), [b"near".to_vec()], "{what}");
+        assert_eq!(
+            [vendor(&doc, &tree), vendor(&doc, &near)],
+            [Some(Object::name("Branch")), Some(Object::name("Leaf"))],
+            "{what}: each node keeps its own key"
+        );
+        assert_eq!(doc.resolve(&far), unread, "{what}: the part that can't be read is as it was");
         assert_eq!(links(&doc, p), 2, "{what}: both links stay");
     }
-    // Nested within the reader's depth: `unused` goes, `far` and both links stay.
-    let (mut doc, p, tree) = fixture(&nested(20));
+    // Nested within the reader's depth: `unused` goes, `far` and both links stay, and the tree
+    // is still the one it was, node for node.
+    let (mut doc, p, tree, near, far) = fixture(&nested(20));
+    let unread = doc.resolve(&far);
     let report = optimize(&mut doc, &Settings::default()).unwrap();
     assert_eq!((report.invalid_links, report.unreferenced_dests), (0, 1));
-    assert_ne!(slot(&doc), Some(tree));
+    assert_eq!(slot(&doc), Some(tree.clone()));
+    assert_eq!((names_of(&doc, &near), vendor(&doc, &tree)), (vec![b"near".to_vec()], Some(Object::name("Branch"))));
+    assert_eq!(doc.resolve(&far), unread);
     assert_eq!(links(&doc, p), 2);
 }
