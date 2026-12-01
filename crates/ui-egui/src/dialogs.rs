@@ -1369,6 +1369,11 @@ fn dialog_revert(ui: &mut egui::Ui, app: &mut PdfCraftApp, req: &mut Pending) ->
         tl!("Revert to the previously saved version of “{name}”? Changes since then can't be undone afterwards."),
         &[("name", &name)],
     ));
+    let typing = app.active_ids().is_some_and(|(_, id)| app.views.iter().enumerate().any(|(i, v)| v.id == id && app.has_unsaved_typing(i)));
+    if typing {
+        ui.add_space(6.0);
+        ui.label(tl!("What you are typing into its fields and text boxes is discarded as well."));
+    }
     ui.add_space(12.0);
     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
         if widgets::pill_button(ui, tl!("Revert"), true).clicked() {

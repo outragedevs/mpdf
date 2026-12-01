@@ -48,19 +48,36 @@ impl PageMoves {
 
 /// Text a person typed that could not stay where it was typed, because the page, field or
 /// comment it was for was removed, or can't be told from others any more. It was not applied.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Stranded {
     pub text: String,
+    /// The person has put it on the clipboard: closing its view does not ask about it.
+    pub copied: bool,
+    /// Dismiss was pressed and it was not copied: the notice bar asks whether to discard it.
+    pub discard_asked: bool,
 }
 
-/// Sets `text` aside in `out`, when there is any.
+/// Sets `text` aside in `out`, when there is any. It is never left out for want of room: it is
+/// the only copy, and what is set aside was typed or pasted by the person, so it takes no more
+/// memory than the editors it came from did. Once there is [`PLENTY`] of it, what would set
+/// more aside waits until some was copied or discarded (`PdfCraftApp::too_much_set_aside`).
 pub(crate) fn strand(out: &mut Vec<Stranded>, text: &str) {
-    /// As many as are kept: further ones would not be shown before these are dismissed, and the
-    /// list must not grow without end under a script that keeps deleting pages.
-    const MOST: usize = 16;
-    if !text.trim().is_empty() && out.len() < MOST && !out.iter().any(|s| s.text == text) {
-        out.push(Stranded { text: text.to_owned() });
+    if text.trim().is_empty() {
+        return;
     }
+    match out.iter_mut().find(|s| s.text == text) {
+        // Typed once more since it was copied: the clipboard may have something else by now.
+        Some(known) => *known = Stranded { text: std::mem::take(&mut known.text), ..Default::default() },
+        None => out.push(Stranded { text: text.to_owned(), ..Default::default() }),
+    }
+}
+
+/// As many bytes of text as a view sets aside before it asks the person to deal with them.
+pub(crate) const PLENTY: usize = 1 << 20;
+
+/// Whether `list` holds [`PLENTY`] that was not copied.
+pub(crate) fn is_plenty(list: &[Stranded]) -> bool {
+    list.iter().filter(|s| !s.copied).fold(0_usize, |sum, s| sum.saturating_add(s.text.len())) >= PLENTY
 }
 
 #[cfg(test)]

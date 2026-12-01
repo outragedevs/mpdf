@@ -415,6 +415,11 @@ fn only_field<'a>(form: &'a [FormField], name: &str) -> Option<&'a FormField> {
     named.next().filter(|_| named.next().is_none())
 }
 
+/// What a draft says: a list box's is its picks, the others' is their text.
+pub(crate) fn typed_text(focus: &Focus) -> String {
+    if focus.text.is_empty() { focus.picked.join(", ") } else { focus.text.clone() }
+}
+
 /// The document changed under `view`'s open field editor, through another pane of split view (a
 /// script there, an edit, Undo; the view was rebuilt around it) or in this one with its pages
 /// moved: `focus` is the editor it held and `focused` the field its focus scripts last saw. The
@@ -453,9 +458,7 @@ pub(crate) fn follow_draft(
     });
     let (Some(f), Some(widget)) = (field, widget) else {
         if typed {
-            // A list box's draft is its picks; the others' is their text.
-            let picks = focus.picked.join(", ");
-            crate::page_moves::strand(stranded, if focus.text.is_empty() { &picks } else { &focus.text });
+            crate::page_moves::strand(stranded, &typed_text(&focus));
         }
         return;
     };

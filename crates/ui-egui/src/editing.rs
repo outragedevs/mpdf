@@ -7,6 +7,9 @@ use pdfcraft_platform::staging::{StagingName, staging_suffixes};
 use crate::PdfCraftApp;
 
 mod close;
+pub(crate) mod loose;
+#[cfg(test)]
+mod loose_tests;
 mod save;
 
 pub use close::CloseRequest;
@@ -155,7 +158,7 @@ fn form_edit_pages(
 impl PdfCraftApp {
     /// Apply an edit to the active document. Returns `true` on success; failures are shown.
     pub fn apply_edit(&mut self, edit: Edit) -> bool {
-        let Some((i, id)) = self.active_ids() else { return false };
+        let Some((i, id)) = self.edit_target(&edit) else { return false };
         // Taken whatever happens to this edit, so it never carries over to another.
         let across_pages = std::mem::take(&mut self.views[i].marks_across_pages).filter(|_| annotated_pages(&edit).is_some());
         let label = edit.label();
@@ -397,7 +400,7 @@ impl PdfCraftApp {
 
     fn history_step(&mut self, undo: bool) {
         let Some((i, id)) = self.active_ids() else { return };
-        if !self.close_text_editors(i, id) {
+        if self.too_much_set_aside(id) || !self.close_text_editors(i, id) {
             return;
         }
         let target_image = self.views.get(i).and_then(|v| v.image_selection.as_ref()).and_then(|s| {
@@ -1166,6 +1169,7 @@ impl PdfCraftApp {
             || v.forms.focus.as_ref().is_some_and(|f| crate::forms_ui::draft_edit(f, &doc.form).is_some())
             || v.fill_text.as_ref().is_some_and(|t| !t.text.trim().is_empty())
             || new_text_typed(v)
+            || v.content.draft.as_ref().is_some_and(|d| d.index.is_some() && d.has_unapplied_typing())
             || v.line_editor.as_ref().map_or_else(|| false, |ed| ed.has_unsaved_text())
     }
 }

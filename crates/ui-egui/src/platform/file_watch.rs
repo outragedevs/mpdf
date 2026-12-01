@@ -514,14 +514,12 @@ impl PdfCraftApp {
                 self.placed_signatures.remove(&id);
                 // Nor a redaction applied or undone in it: the document is the file's again.
                 self.redactions.remove(&id);
-                // The tab that is replaced is the one the per-frame pass takes the change to have
-                // come through (`sync_views`: the active one when it shows this document), so
-                // the document's other tabs follow it there. Replacing the first tab while the
-                // second was in use left the one in use showing the old version.
-                let i = self.asking_tab(id).unwrap_or(i);
-                if let (Some(view), Some(doc)) = (self.views.get_mut(i), self.session.get(id)) {
-                    view.reloaded(doc);
+                // In every tab of the document: each one's form typing is an unsaved change of
+                // the old version, which a later Save from any tab would have committed.
+                if let Some(doc) = self.session.get(id) {
+                    self.views.iter_mut().filter(|v| v.id == id).for_each(|view| view.reloaded(doc));
                 }
+                self.views_know(id);
                 // Answered for every tab of the document.
                 for view in self.views.iter_mut().filter(|v| v.id == id) {
                     view.disk_changed = false;
@@ -722,6 +720,35 @@ mod tests {
         app.reload_view(0, Arc::new(fixture(3)));
         assert_eq!(doc(&h).info.pages.len(), 3);
         assert!(h.state().views.iter().all(|v| !v.disk_changed));
+    }
+
+    /// Reload was confirmed to drop the unsaved changes: form typing is one in either tab. The
+    /// tab not in use kept its own, and a later Save from any tab wrote it into the new version.
+    #[test]
+    fn a_confirmed_reload_drops_the_form_typing_of_both_panes() {
+        let form = include_bytes!("../../tests/data/form.pdf").to_vec();
+        for active in [0, 1] {
+            let (_dir, path) = TempDir::new("twin-typing", &form);
+            let mut h = harness(&path);
+            let app = h.state_mut();
+            app.split_tab(0, false);
+            app.settle_panes();
+            let id = app.views[0].id;
+            for tab in [0, 1] {
+                let field = app.session.get(id).unwrap().form.iter().find(|f| f.name == "name").unwrap();
+                let mut focus = crate::forms_ui::open_focus(field, 0);
+                focus.text = "a draft".into();
+                app.views[tab].forms.focus = Some(focus);
+            }
+            app.active = Some(active);
+            app.reload_from_disk(id);
+            app.settle_panes();
+            for tab in [0, 1] {
+                assert!(app.views[tab].forms.focus.is_none(), "tab {tab} with {active} in use");
+            }
+            assert!(app.commit_typing_in(id));
+            assert!(!app.session.get(id).unwrap().dirty, "a Save has nothing of it to write");
+        }
     }
 
     /// A dialog about the active document holds its new version back (#3917), also when the

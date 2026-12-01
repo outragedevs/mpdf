@@ -262,6 +262,14 @@ impl PdfCraftApp {
         }
     }
 
+    /// Every view of document `id` was just brought up to date: [`Self::sync_views`] has nothing
+    /// left to do for this version.
+    pub(crate) fn views_know(&mut self, id: pdfcraft_engine::DocId) {
+        if let Some(doc) = self.session.get(id) {
+            self.panes.generations.insert(id, doc.edit_generation());
+        }
+    }
+
     /// Whether a layer of document `id` was turned on or off since this was last asked
     /// (`Document::layers_generation`): the document is drawn another way in every view,
     /// and its edit generation, which [`Self::sync_views`] goes by, has not moved.
@@ -369,11 +377,13 @@ impl PdfCraftApp {
     }
 
     /// Remove tab `index` but not its document, which another tab still shows. When it was the
-    /// active tab, that other tab of the document becomes active.
+    /// active tab, that other tab of the document becomes active. Nobody asks about what was
+    /// typed in it, so that is set aside in the other one.
     fn drop_view(&mut self, index: usize) {
         let Some((key, id)) = self.views.get(index).map(|v| (v.pane.key, v.id)) else { return };
         let active = self.active_key();
-        self.views.remove(index);
+        let view = self.views.remove(index);
+        self.hand_over_texts(&view);
         self.active = if active == Some(key) { self.views.iter().position(|v| v.id == id) } else { active.and_then(|k| self.tab_with_key(k)) };
     }
 
@@ -482,7 +492,7 @@ impl PdfCraftApp {
     fn one_tab_per_document(&mut self) {
         for i in (0..self.views.len()).rev() {
             let Some(id) = self.views.get(i).map(|v| v.id) else { continue };
-            if self.views.iter().take(i).any(|v| v.id == id) && !self.has_unsaved_typing(i) {
+            if self.views.iter().take(i).any(|v| v.id == id) && !self.has_unsaved_typing(i) && !self.has_comment_typing(i) {
                 self.drop_view(i);
             }
         }
@@ -495,9 +505,10 @@ impl PdfCraftApp {
 
     /// Whether closing tab `index` asks about unsaved changes first: the document's changes are
     /// asked about by its last tab only (another tab of it keeps them open); typing a tab holds
-    /// of its own, by that tab.
+    /// of its own, by that tab. So is text that is in no document.
     pub(crate) fn asks_before_closing(&self, index: usize) -> bool {
-        if self.has_twin(index) { self.has_unsaved_typing(index) } else { self.has_unsaved_work(index) }
+        let unsaved = if self.has_twin(index) { self.has_unsaved_typing(index) } else { self.has_unsaved_work(index) };
+        unsaved || !self.texts_lost_with(index).is_empty()
     }
 
     /// The tab that comes forward when the active tab closes (it was at `index`, in `place`, and

@@ -579,7 +579,8 @@ pub struct DocView {
     /// Cut pages whose notice the reader dismissed: a page cut later shows it again.
     cut_notice_dismissed: std::collections::BTreeSet<usize>,
     /// What was typed here and could not stay, as the page, field or comment it was for was
-    /// removed or can't be told any more ([`follow`]). It was not applied; the notice bar shows it until it is copied or dismissed.
+    /// removed or can't be told any more ([`follow`]). It was not applied; the notice bar shows it until it is
+    /// copied or discarded, and closing the view asks about it.
     pub(crate) stranded: Vec<crate::page_moves::Stranded>,
     /// The document's pages as this view last saw them: where they went is read off this when
     /// the document changed ([`follow`]). `None` only until the view is first looked at.

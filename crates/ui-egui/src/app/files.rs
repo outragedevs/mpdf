@@ -1070,7 +1070,13 @@ impl PdfCraftApp {
         self.remember_view(index);
         let view = self.views.remove(index);
         let (id, place) = (view.id, view.place());
-        // Another tab showing the same document (split view) keeps it open.
+        // Another tab showing the same document (split view) keeps it open, and takes over text
+        // that is in no document. (Typing a Save writes was asked about, and "Don't save" chosen.)
+        for text in view.loose_texts() {
+            if let Some(stays) = self.views.iter_mut().find(|v| v.id == id) {
+                crate::page_moves::strand(&mut stays.stranded, text);
+            }
+        }
         if !self.views.iter().any(|v| v.id == id) {
             #[cfg(not(target_arch = "wasm32"))]
             if let Some(path) = self.session.get(id).and_then(|d| d.path.clone()) {

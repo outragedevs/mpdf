@@ -618,8 +618,26 @@ fn named_as<'a>(name: &str, s: &'a str) -> &'a str {
 /// German for the strings this fork adds, which the shared catalogs don't have.
 const LOCAL_DE: &[(&str, &str)] = &[
     (
-        "What you were typing on was removed or could no longer be identified, so your text was not added to the document: “{text}”",
-        "Das, worauf Sie geschrieben haben, wurde entfernt oder ließ sich nicht mehr eindeutig zuordnen; Ihr Text wurde deshalb nicht in das Dokument übernommen: „{text}“",
+        "What you were typing on was removed, closed or could no longer be identified, so your text was not added to the document: “{text}”",
+        "Das, worauf Sie geschrieben haben, wurde entfernt, geschlossen oder ließ sich nicht mehr eindeutig zuordnen; Ihr Text wurde deshalb nicht in das Dokument übernommen: „{text}“",
+    ),
+    ("(1 of {n})", "(1 von {n})"),
+    ("Keep", "Behalten"),
+    ("Discard text", "Text verwerfen"),
+    ("Copy and close", "Kopieren und schließen"),
+    ("and {n} more", "und {n} weitere"),
+    ("Text you typed is not in any document", "Von Ihnen eingegebener Text steht in keinem Dokument"),
+    (
+        "Closing would lose it. It can't be saved with a document or recovered later: copy it, or discard it.",
+        "Beim Schließen ginge er verloren. Er lässt sich weder mit einem Dokument speichern noch später wiederherstellen: Kopieren Sie ihn, oder verwerfen Sie ihn.",
+    ),
+    (
+        "Copy or discard the text that was set aside before pages are removed or steps undone.",
+        "Kopieren oder verwerfen Sie den zurückgestellten Text, bevor Seiten entfernt oder Schritte rückgängig gemacht werden.",
+    ),
+    (
+        "What you are typing into its fields and text boxes is discarded as well.",
+        "Auch was Sie gerade in seine Felder und Textfelder eingeben, wird verworfen.",
     ),
     (
         "The drawing was not finished: the page it was on was removed or could no longer be identified.",

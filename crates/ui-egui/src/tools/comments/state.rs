@@ -583,6 +583,34 @@ impl CommentView {
         self.popup_resize = popup_resize;
     }
 
+    /// What is being written here and is in no comment yet: a note, a card's or a pop-up's text,
+    /// a reply, the panel's new comment. Saving the document does not save it.
+    pub(crate) fn typed_texts(&self) -> Vec<&str> {
+        let typed = |k: (usize, usize), text: &str| self.slots.get(&k).is_none_or(|was| was.text != text_hash(text));
+        let editing = self.editing.as_ref().filter(|(p, i, text)| typed((*p, *i), text)).map(|(_, _, text)| text);
+        let composer = self.composer.as_ref().filter(|c| !matches!(c.kind, ComposerKind::Edit(i) if !typed((c.page, i), &c.text))).map(|c| &c.text);
+        let popups = [&self.popup_text, &self.popup_reply].into_iter().flatten().map(|(_, _, text)| text);
+        [editing, composer, Some(&self.reply), Some(&self.add_box)]
+            .into_iter()
+            .flatten()
+            .chain(popups)
+            .map(String::as_str)
+            .filter(|text| !text.trim().is_empty())
+            .collect()
+    }
+
+    /// Closes what [`Self::typed_texts`] are written in.
+    pub(crate) fn drop_texts(&mut self) {
+        self.editing = None;
+        self.editor_focus = None;
+        self.composer = None;
+        self.replace = None;
+        self.reply.clear();
+        self.add_box.clear();
+        self.popup_text = None;
+        self.popup_reply = None;
+    }
+
     /// Undo or Redo just ran. Either may have put annotations back or taken them away, on any
     /// page, so a (page, index) held here may now name another one. The selection and the inline
     /// editor close, rather than Save writing its unsaved text over whatever took its place, and

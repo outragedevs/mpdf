@@ -2364,12 +2364,25 @@ fn typing_that_lost_its_place_is_shown_until_it_is_dismissed() {
     }
     h.run_steps(2);
     h.get_by_label_contains("your text was not added to the document: “a first note”");
+    h.get_by_label_contains("(1 of 2)");
     h.get_by_label("Copy text");
+    // It was not copied: Dismiss asks first, and Keep keeps it.
     h.get_by_label("Dismiss").click();
+    h.run_steps(2);
+    h.get_by_label("Keep").click();
+    h.run_steps(2);
+    assert_eq!(h.state().views[0].stranded.len(), 2);
+    h.get_by_label("Dismiss").click();
+    h.run_steps(2);
+    assert_eq!(h.state().views[0].stranded.len(), 2, "Dismiss alone discards nothing");
+    h.get_by_label("Discard text").click();
     h.run_steps(2);
     // A long text is quoted in part.
     h.get_by_label_contains("long long long");
     assert!(h.query_by_label_contains(&long).is_none());
+    // Copied, it needs no question.
+    h.get_by_label("Copy text").click();
+    h.run_steps(2);
     h.get_by_label("Dismiss").click();
     h.run_steps(2);
     assert!(h.query_by_label_contains("was not added to the document").is_none());

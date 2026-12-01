@@ -157,6 +157,54 @@ impl DocView {
         self.stranded = stranded;
     }
 
+    /// What is typed here that a Save of `doc` would write: fields, page text, Fill & Sign's text,
+    /// and an edit waiting to be made.
+    pub(crate) fn typing_to_save(&self, doc: &Document) -> Vec<String> {
+        let field = self.forms.focus.as_ref().filter(|f| crate::forms_ui::draft_edit(f, &doc.form).is_some());
+        let queued = match (&self.forms.committed, &self.pending_edit) {
+            (Some(draft), Some(Edit::SetFieldValue { name, .. })) if *name == draft.name => Some(crate::forms_ui::typed_text(draft)),
+            (_, Some(edit)) => edit_text(edit).map(str::to_owned),
+            _ => None,
+        };
+        let texts = [
+            field.map(crate::forms_ui::typed_text),
+            queued,
+            self.content.draft.as_ref().filter(|d| d.has_unapplied_typing()).map(|d| d.text.clone()),
+            self.line_editor.as_ref().and_then(|ed| ed.typed()).map(str::to_owned),
+            self.fill_text.as_ref().map(|t| t.text.clone()),
+        ];
+        texts.into_iter().flatten().filter(|text| !text.trim().is_empty()).collect()
+    }
+
+    /// Drops what [`Self::typing_to_save`] says, as Revert was confirmed to: a later Save would
+    /// write it into the reverted document. No exit of the field that had the focus runs: a
+    /// script changing the document just reverted would only make it unsaved again.
+    pub(crate) fn discard_typing(&mut self) {
+        self.forms.focus = None;
+        self.forms.focused = None;
+        self.forms.committed = None;
+        self.forms.unbaked.clear();
+        self.pending_edit = None;
+        self.content.draft = None;
+        self.content.select_added = None;
+        self.line_editor = None;
+        self.fill_text = None;
+    }
+
+    /// What was typed here, is in no document and would not be written by a Save either: what was
+    /// set aside and not copied, and comments being written.
+    pub(crate) fn loose_texts(&self) -> Vec<&str> {
+        let aside = self.stranded.iter().filter(|s| !s.copied).map(|s| s.text.as_str());
+        aside.chain(self.comments.typed_texts()).collect()
+    }
+
+    /// Everything typed here that is in no document, as this view goes and another one of `doc`
+    /// stays.
+    pub(crate) fn texts_to_hand_over(&self, doc: Option<&Document>) -> Vec<String> {
+        let typing = doc.map(|doc| self.typing_to_save(doc)).unwrap_or_default();
+        self.loose_texts().into_iter().map(str::to_owned).chain(typing).collect()
+    }
+
     /// The editors on a page go with their pages, or what was typed in them is set aside.
     fn follow_editors(
         &mut self,

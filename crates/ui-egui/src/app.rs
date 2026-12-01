@@ -41,7 +41,9 @@ impl PdfCraftApp {
         // what closing would ask about, so a draft not yet applied counts too.
         // In split view it names the main pane's document, whichever tab of it holds the work.
         let front = self.pane_front(panes::Place::Main);
-        let dirty = front.and_then(|i| self.views.get(i)).is_some_and(|v| self.document_has_unsaved_work(v.id));
+        let dirty = front.and_then(|i| self.views.get(i)).is_some_and(|front| {
+            self.document_has_unsaved_work(front.id) || self.views.iter().any(|v| v.id == front.id && !v.loose_texts().is_empty())
+        });
         let mark = if dirty { " •" } else { "" };
         let titled = |name: Option<String>| {
             name.or_else(|| self.combine_showing().then(|| tl!("Combine files").to_owned()))

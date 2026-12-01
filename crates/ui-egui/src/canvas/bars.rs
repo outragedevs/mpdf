@@ -320,29 +320,59 @@ fn cut_pages_bar(view: &mut DocView, ui: &mut egui::Ui, t: &Tokens) {
 
 /// What was typed in this view and could not stay where it was typed (`DocView::stranded`):
 /// the oldest first, with its text, which Copy text puts on the clipboard. It is in no
-/// document, so the bar stays until it is dismissed.
+/// document, so the bar stays until it is dismissed, and Dismiss asks first when it was not
+/// copied.
 fn stranded_bar(view: &mut DocView, ui: &mut egui::Ui, t: &Tokens) {
     /// As much of the text as the bar quotes; Copy text takes all of it.
     const SHOWN: usize = 120;
-    let Some(first) = view.stranded.first() else { return };
+    let waiting = view.stranded.len();
+    let plenty = crate::page_moves::is_plenty(&view.stranded);
+    let Some(first) = view.stranded.first_mut() else { return };
     let mut shown: String = first.text.chars().take(SHOWN).collect();
     if shown.len() < first.text.len() {
         shown.push('…');
     }
-    let text = crate::i18n::fmt(
-        tl!("What you were typing on was removed or could no longer be identified, so your text was not added to the document: “{text}”"),
+    let mut text = crate::i18n::fmt(
+        tl!("What you were typing on was removed, closed or could no longer be identified, so your text was not added to the document: “{text}”"),
         &[("text", &shown)],
     );
+    if waiting > 1 {
+        text.push(' ');
+        text.push_str(&crate::i18n::fmt(tl!("(1 of {n})"), &[("n", &waiting.to_string())]));
+    }
+    if plenty {
+        text.push(' ');
+        text.push_str(crate::i18n::t(crate::editing::loose::TOO_MUCH));
+    }
     let (mut copy, mut dismiss) = (false, false);
+    if first.discard_asked {
+        let mut keep = false;
+        notice_bar(ui, t, "triangle-alert", t.accent_text, text, |ui| {
+            dismiss = crate::widgets::pill_button(ui, tl!("Discard text"), false).clicked();
+            keep = crate::widgets::pill_button(ui, tl!("Keep"), false).clicked();
+        });
+        if keep {
+            first.discard_asked = false;
+        }
+        if dismiss {
+            view.stranded.remove(0);
+        }
+        return;
+    }
     notice_bar(ui, t, "triangle-alert", t.accent_text, text, |ui| {
         dismiss = icons::button(ui, "x", 22.0, false, tl!("Dismiss")).clicked();
         copy = crate::widgets::pill_button(ui, tl!("Copy text"), false).clicked();
     });
     if copy {
         ui.ctx().copy_text(first.text.clone());
+        first.copied = true;
     }
     if dismiss {
-        view.stranded.remove(0);
+        if first.copied {
+            view.stranded.remove(0);
+        } else {
+            first.discard_asked = true;
+        }
     }
 }
 
