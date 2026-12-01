@@ -87,6 +87,9 @@ pub fn spawn_template(doc: &mut Document, name: &str, at: usize, rename: bool) -
             order.len().saturating_sub(1)
         }
     };
+    // The names the template's actions mean when they name a field by text, read before the
+    // copy's fields get theirs.
+    let named = rename.then(|| crate::import::field_names(&src));
     if rename {
         rename_fields(&mut src, page, &format!("P{at}"), name)?;
     }
@@ -95,7 +98,7 @@ pub fn spawn_template(doc: &mut Document, name: &str, at: usize, rename: bool) -
     // `P<at>` is taken, gets the first free `P<at>-1`… rather than a name the form already has.
     let conflicts = if rename { crate::import::FieldConflicts::Rename } else { crate::import::FieldConflicts::Merge };
     let had: HashSet<u32> = doc.object_numbers().into_iter().collect();
-    let copied = crate::import::copy_pages_within(doc, &src, &[index], at, conflicts)?.pages;
+    let copied = crate::import::copy_pages_within(doc, &src, &[index], at, conflicts, named.as_ref())?.pages;
     if !rename && let Some(&copy) = copied.first() {
         let added = crate::import::added_objects(doc, &had);
         crate::import::share_fields_with_originals(doc, copy, &before, &added)?;

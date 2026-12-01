@@ -494,7 +494,12 @@ fn drop_widgets(doc: &mut Document, mut widgets: Vec<ObjRef>) -> Result<(), Orga
         let list = list.and_then(Object::as_array)?;
         list.iter().any(|o| o.as_ref() == Some(w)).then(|| list.iter().filter(|o| o.as_ref() != Some(w)).cloned().collect())
     };
+    // The fields that leave the form with their last widget.
+    let mut fields: std::collections::HashSet<ObjRef> = std::collections::HashSet::new();
     while let Some(w) = widgets.pop() {
+        if doc.get(w).as_dict().is_some_and(|d| d.contains(b"T")) {
+            fields.insert(w);
+        }
         if let Some(parent) = doc.get(w).as_dict().and_then(|d| d.reference(b"Parent")) {
             let kids = doc.get(parent).as_dict().and_then(|d| unlink(d.get(b"Kids").map(|k| doc.resolve(k)).as_deref(), w));
             if let Some(kids) = kids {
@@ -521,7 +526,8 @@ fn drop_widgets(doc: &mut Document, mut widgets: Vec<ObjRef>) -> Result<(), Orga
             _ => {}
         }
     }
-    Ok(())
+    // A field that is gone calculates nothing: the calculation order no longer names it.
+    import::remove_calculated(doc, &fields)
 }
 
 /// Move the pages at `indices` (kept in their relative order) so they start at position `to`
@@ -585,7 +591,7 @@ pub fn duplicate_pages(doc: &mut Document, indices: &[usize], at: Option<usize>)
     order.sort_unstable();
     order.dedup();
     let src = doc.clone();
-    import::copy_pages_within(doc, &src, &order, at.unwrap_or(last + 1), FieldConflicts::Merge).map(|_| ())
+    import::copy_pages_within(doc, &src, &order, at.unwrap_or(last + 1), FieldConflicts::Merge, None).map(|_| ())
 }
 
 /// Replace Pages: the content of `targets` (in order) is replaced by that of `src_pages` of

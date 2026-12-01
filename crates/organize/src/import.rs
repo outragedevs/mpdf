@@ -31,6 +31,8 @@ mod carry;
 mod combine;
 mod copy;
 mod fields;
+#[cfg(test)]
+mod named_tests;
 
 use carry::{Mark, source_outline, write_outline_level};
 pub use combine::{
@@ -41,7 +43,7 @@ pub(crate) use copy::{Copier, copy_object};
 use copy::{MAX_COPY_DEPTH, SKIP_ON_PAGE};
 use fields::{add_kid, field_and_widget, register_fields, resolve_field_conflicts, split_own_field};
 pub use fields::{combine_field_conflicts, field_name_conflicts};
-pub(crate) use fields::{listed_fields, share_fields_with_originals};
+pub(crate) use fields::{field_names, listed_fields, remove_calculated, share_fields_with_originals};
 
 /// How colliding fully-qualified field names are resolved when pages are imported.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -76,7 +78,7 @@ pub fn import_pages_with(
     at: usize,
     conflicts: FieldConflicts,
 ) -> Result<ImportOutcome, OrganizeError> {
-    import_pages_from(dst, src, src_pages, at, conflicts, false)
+    import_pages_from(dst, src, src_pages, at, conflicts, None)
 }
 
 /// [`import_pages_with`] for copies of a document's own pages (Duplicate, a page spawned from a
@@ -91,6 +93,11 @@ pub fn import_pages_with(
 ///   gets that destination written out, to the page's copy, as one given by page does;
 /// - an action that lists fields goes on listing the ones on other pages.
 ///
+/// `named` is each field's fully-qualified name as the copied actions mean it, when that is
+/// not the name it has in `src` (a spawned page's fields are put under a new name in `src`
+/// before they are copied): a copied action that names a field by text then names the copy
+/// ([`fields::rename_named_targets`]).
+///
 /// The structure tree and article threads are still not carried to the copy (its
 /// `/StructParents` and `/B` are left out): a copy that kept them would claim the original's
 /// structure elements and beads.
@@ -100,8 +107,16 @@ pub(crate) fn copy_pages_within(
     src_pages: &[usize],
     at: usize,
     conflicts: FieldConflicts,
+    named: Option<&HashMap<ObjRef, String>>,
 ) -> Result<ImportOutcome, OrganizeError> {
-    import_pages_from(dst, src, src_pages, at, conflicts, true)
+    import_pages_from(dst, src, src_pages, at, conflicts, Some(Within { named }))
+}
+
+/// A copy of a document's own pages ([`copy_pages_within`]).
+#[derive(Clone, Copy)]
+struct Within<'a> {
+    /// The names the copied actions mean, when they are not `src`'s.
+    named: Option<&'a HashMap<ObjRef, String>>,
 }
 
 fn import_pages_from(
@@ -110,7 +125,7 @@ fn import_pages_from(
     src_pages: &[usize],
     at: usize,
     conflicts: FieldConflicts,
-    within: bool,
+    within: Option<Within<'_>>,
 ) -> Result<ImportOutcome, OrganizeError> {
     let before: HashSet<u32> = dst.object_numbers().into_iter().collect();
     let imported = match import_pages_mapped(dst, src, src_pages, at, conflicts, within) {
@@ -151,7 +166,7 @@ pub fn insert_file_pages(
     conflicts: FieldConflicts,
 ) -> Result<ImportOutcome, OrganizeError> {
     let before: HashSet<u32> = dst.object_numbers().into_iter().collect();
-    let imported = import_pages_mapped(dst, src, src_pages, at, conflicts, false)?;
+    let imported = import_pages_mapped(dst, src, src_pages, at, conflicts, None)?;
     let created = added_objects(dst, &before);
     crate::dedupe::dedupe_resources(dst, &created, true);
     let outline = source_outline(src, imported.page_map);
@@ -239,7 +254,7 @@ fn import_pages_mapped(
     src_pages: &[usize],
     at: usize,
     conflicts: FieldConflicts,
-    within: bool,
+    within: Option<Within<'_>>,
 ) -> Result<Imported, OrganizeError> {
     let source = walk(src)?;
     if let Some(bad) = src_pages.iter().find(|i| **i >= source.len()) {
@@ -251,7 +266,7 @@ fn import_pages_mapped(
     // The copied widgets that were their own fields, each with the field it was split into.
     let mut split: HashMap<ObjRef, ObjRef> = HashMap::new();
     let mut copier = Copier::new(src, HashMap::new(), HashMap::new());
-    if within {
+    if within.is_some() {
         copier.within = Some(Rc::new(source.iter().map(|(page, _)| *page).collect()));
     }
     // Allocate every destination page first, so destinations between copied pages resolve.
@@ -283,6 +298,7 @@ fn import_pages_mapped(
             let mut c = Copier::new(src, HashMap::new(), copier.pages.clone());
             c.kept = copier.kept.clone();
             c.within = copier.within.clone();
+            c.named_fields = copier.named_fields.clone();
             c
         });
         let src_dict = src.get(page).as_dict().cloned().unwrap_or_default();
@@ -391,13 +407,37 @@ fn import_pages_mapped(
     // A copied action that lists a field which was its own widget names the widget's copy,
     // and the field is the parent that copy was given: the lists name that.
     if !split.is_empty() {
-        fields::name_split_fields(dst, split, &added_objects(dst, &had));
+        fields::name_split_fields(dst, split.clone(), &added_objects(dst, &had));
     }
+    // The names the destination's own fields have: a copy that keeps such a name is one field
+    // with the one there (`FieldConflicts::Merge`), and has that field's place in the
+    // calculation order. Read only where the source has an order to bring.
+    let order = fields::calculation_order(src);
+    let merged = match conflicts {
+        FieldConflicts::Merge if !order.is_empty() => Some(fields::taken_names_before(dst)?),
+        _ => None,
+    };
     let renamed_fields = match conflicts {
         FieldConflicts::Rename => resolve_field_conflicts(dst, &copier.fields)?,
         FieldConflicts::Merge => Vec::new(),
     };
+    // What the copied actions say of a field by its name, they say of the copy, whatever it
+    // is called now. Only renamed copies have another name: the ones `Rename` gave a free
+    // one, and the ones the caller renamed in `src` before the copy (`named`).
+    let named = within.and_then(|within| within.named);
+    if named.is_some() || !renamed_fields.is_empty() {
+        let read;
+        let was = match named {
+            Some(named) => named,
+            None => {
+                read = fields::field_names(src);
+                &read
+            }
+        };
+        fields::rename_named_targets(dst, was, &copier.map, &added_objects(dst, &had));
+    }
     register_fields(dst, &copier.fields)?;
+    fields::carry_calculation_order(dst, &order, &copier.map, &split, merged.as_ref())?;
     register_layers(dst, src, &copier.ocgs)?;
     let at = at.min(existing.len());
     let inserted: Vec<(ObjRef, Dict)> = new_pages.iter().map(|r| (*r, Dict::new())).collect();

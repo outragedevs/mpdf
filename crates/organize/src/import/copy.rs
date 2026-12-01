@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::rc::Rc;
 
 use super::{Dict, Document, HashMap, HashSet, ObjRef, Object, OrganizeError, named_dest};
@@ -69,6 +69,9 @@ pub(crate) struct Copier<'a> {
     pub(super) within: Option<Rc<HashSet<ObjRef>>>,
     /// The named destinations looked up for `named_within`, each with what it becomes.
     names: RefCell<HashMap<Vec<u8>, Option<Object>>>,
+    /// The source's fields by fully-qualified name, read when the first action names a field
+    /// by text ([`Copier::left_behind`]). Shared, as `kept` is.
+    pub(super) named_fields: Rc<OnceCell<HashMap<String, Vec<ObjRef>>>>,
 }
 
 impl<'a> Copier<'a> {
@@ -84,7 +87,38 @@ impl<'a> Copier<'a> {
             kept: None,
             within: None,
             names: RefCell::default(),
+            named_fields: Rc::default(),
         }
+    }
+
+    /// Whether entry `e` of a list of fields names a field that stays behind (see `kept`): a
+    /// reference to one, or the name, as text, of fields none of which is copied. The name of
+    /// no field of the source stays: what it means is not known here.
+    ///
+    /// Guard: a name left in the copy names nothing of the copied pages, and in the document
+    /// it is copied into it names that document's own field of the same name, when there is
+    /// one: the copied button would reset or submit a field it never had to do with.
+    fn left_behind(&self, e: &Object, kept: &HashSet<ObjRef>) -> bool {
+        let held;
+        let text = match e {
+            Object::Ref(r) => {
+                held = self.src.get(*r);
+                match held.as_string() {
+                    Some(text) => text,
+                    None => return !kept.contains(r),
+                }
+            }
+            Object::String(text) => text,
+            _ => return false,
+        };
+        let fields = self.named_fields.get_or_init(|| {
+            let mut by_name: HashMap<String, Vec<ObjRef>> = HashMap::new();
+            for (field, name) in super::fields::field_names(self.src) {
+                by_name.entry(name).or_default().push(field);
+            }
+            by_name
+        });
+        fields.get(&text.to_text()).is_some_and(|named| named.iter().all(|field| !kept.contains(field)))
     }
 
     /// Copy an indirect object (once), returning its destination reference.
@@ -195,7 +229,8 @@ impl<'a> Copier<'a> {
                 continue;
             }
             // Of some of the pages, an action lists only the fields on them: one left behind would
-            // come along with its value. Fields named by text stay.
+            // come along with its value, and one named by text would be whatever field of that
+            // name the destination has (`left_behind`).
             if lists_fields
                 && matches!(k.as_slice(), b"Fields" | b"T")
                 && let Some(kept) = &self.kept
@@ -205,12 +240,12 @@ impl<'a> Copier<'a> {
                 let kept = kept.clone();
                 let mut copied = Vec::with_capacity(entries.len());
                 for e in entries {
-                    match e.as_ref().filter(|r| !kept.contains(r)) {
-                        // Within one document the field is not left behind: the action goes on
-                        // naming it, as it is.
-                        Some(_) if self.within.is_some() => copied.push(e),
-                        Some(_) => {}
-                        None => copied.push(self.copy_value(dst, &e, None)?),
+                    // Within one document the field is not left behind: the action goes on
+                    // naming it, as it is.
+                    if self.within.is_some() && e.as_ref().is_some_and(|r| !kept.contains(&r)) {
+                        copied.push(e);
+                    } else if self.within.is_some() || !self.left_behind(&e, &kept) {
+                        copied.push(self.copy_value(dst, &e, None)?);
                     }
                 }
                 out.set(k.clone(), Object::Array(copied));
@@ -268,7 +303,7 @@ impl<'a> Copier<'a> {
         let listed = self.src.resolve(v);
         // As `copy_dict` reads the list: a lone entry stands for a list of one.
         let entries = listed.as_array().map_or(std::slice::from_ref(v), Vec::as_slice);
-        !entries.is_empty() && entries.iter().all(|e| e.as_ref().is_some_and(|r| !kept.contains(&r)))
+        !entries.is_empty() && entries.iter().all(|e| self.left_behind(e, kept))
     }
 
     /// Map a source destination (explicit array or reference to one) to the destination
@@ -390,7 +425,11 @@ impl<'a> Copier<'a> {
                         // Other actions (URI, Launch, JavaScript…) carry no page references. The
                         // copier lends its map out and takes it back with the new copies in it,
                         // so actions sharing an object share its one copy.
-                        let mut c = Copier { kept: self.kept.clone(), ..Copier::new(self.src, std::mem::take(&mut self.map), HashMap::new()) };
+                        let mut c = Copier {
+                            kept: self.kept.clone(),
+                            named_fields: self.named_fields.clone(),
+                            ..Copier::new(self.src, std::mem::take(&mut self.map), HashMap::new())
+                        };
                         let copied = c.copy_value(dst, &Object::Dict(ad.clone()), None);
                         self.map = c.map;
                         d.set(b"A".to_vec(), copied?);

@@ -471,8 +471,10 @@ pub(crate) fn share_fields_with_originals(dst: &mut Document, page: ObjRef, befo
 /// How deep [`Renamed`] reads into one object's arrays and dictionaries.
 const MAX_RENAME_DEPTH: u8 = 64;
 
-/// Field objects that stand for other ones after copied widgets joined their originals
-/// ([`share_fields_with_originals`]): what refers to one is made to refer to the other.
+/// What a copy says about fields that are other fields now, by their objects (copied widgets
+/// that joined their originals, [`share_fields_with_originals`]; a widget split into a field
+/// and its widget) or by their names (copies that were renamed, [`rename_named_targets`]):
+/// what refers to one is made to refer to the other.
 #[derive(Default)]
 struct Renamed {
     /// A copied field → the original its widgets joined; an original that was its own widget
@@ -483,6 +485,26 @@ struct Renamed {
     /// else it means the annotation (a page's `/Annots`, a pop-up's `/Parent`, the widget a
     /// Hide action hides), and stays.
     widgets: HashSet<ObjRef>,
+    /// A fully-qualified field name as the copied actions wrote it → the names the copies of
+    /// the fields of that name have now, in order. A name stands for every field of it, and
+    /// for the fields below it, so each name of a field tree's nodes is here on its own.
+    names: HashMap<String, Vec<String>>,
+}
+
+/// Where a value stands, for what a reference or a string in it means.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Naming {
+    /// Nowhere that names fields: a string is no field name, and a widget is the annotation.
+    Nothing,
+    /// The `/Fields` of a reset or submit action: references to fields and field names.
+    Fields,
+    /// The `/T` of a Hide action: annotations (a widget stays the widget) and field names.
+    Hidden,
+    /// A signature field's lock dictionary (`/Lock`), or the parameters a signature records
+    /// it with (`/TransformParams`): its `/Fields` are field names.
+    Lock,
+    /// The `/Fields` of such a dictionary.
+    Locked,
 }
 
 /// Make the lists of fields in the objects `added` name the field each widget of `split` (a
@@ -490,14 +512,80 @@ struct Renamed {
 /// lists of fields change: anywhere else the widget is meant.
 pub(super) fn name_split_fields(dst: &mut Document, split: HashMap<ObjRef, ObjRef>, added: &[ObjRef]) {
     let widgets = split.keys().copied().collect();
-    Renamed { fields: split, widgets }.apply(dst, added, false);
+    Renamed { fields: split, widgets, names: HashMap::new() }.apply(dst, added, false);
+}
+
+/// The fully-qualified name of every field of `doc` that has one, by the field's object: the
+/// fields of its form and the ones behind its pages' widgets ([`field_roots`]), each tree
+/// read once and no deeper than a name is read anywhere here.
+pub(crate) fn field_names(doc: &Document) -> HashMap<ObjRef, String> {
+    let mut names = HashMap::new();
+    let mut pending: Vec<(ObjRef, String, u8)> =
+        field_roots(doc).unwrap_or_default().into_iter().rev().map(|root| (root, String::new(), 0)).collect();
+    let mut seen = HashSet::new();
+    while let Some((node, prefix, depth)) = pending.pop() {
+        if depth > 32 || seen.len() >= MAX_FIELD_NODES || !seen.insert(node) {
+            continue;
+        }
+        #[cfg(test)]
+        crate::work(1);
+        let Some(d) = doc.get(node).as_dict().cloned() else { continue };
+        let name = d.get(b"T").and_then(|t| doc.resolve(t).as_string().map(|s| s.to_text())).unwrap_or_default();
+        let prefix = qualified_optional(&prefix, &name);
+        if !name.is_empty() {
+            names.insert(node, prefix.clone());
+        }
+        let kids = d.get(b"Kids").map(|k| doc.resolve(k)).and_then(|k| k.as_array().cloned()).unwrap_or_default();
+        pending.extend(kids.iter().rev().filter_map(Object::as_ref).map(|kid| (kid, prefix.clone(), depth.saturating_add(1))));
+    }
+    names
+}
+
+/// Make what the objects `added` (a copy of pages) say about fields by name say it of the
+/// copies. `was` is each source field's fully-qualified name as the copied actions mean it,
+/// and `copies` each source object's copy in `dst`: where a copy has another name now (it
+/// was renamed to stay a field of its own, or put under `P<n>.<template>` as a spawned
+/// page's fields are), a text that names the field names the copy. Left as it was, the
+/// copied button would reset, submit, hide or lock the field of that name the document
+/// already had, and leave its own page's field alone.
+///
+/// What is renamed: the names in a reset or submit action's `/Fields` (alone, or among
+/// references to fields; the list of fields to leave out too, which then leaves out the
+/// copies as the original leaves out its own), in what a Hide action hides (`/T`: one name or
+/// a list), and in a signature field's `/Lock` and a signature's `/TransformParams`; wherever
+/// the action is (`/A`, a `/Next` chain, `/AA` of a widget, a field or the page), in lists
+/// written in place or held in objects of their own. A name is compared as text, whatever
+/// its encoding, and written back as a text string. The name of a field above others
+/// (`Group` for `Group.Item`) is the name of that node's copy. A name whose fields were not
+/// copied stays: within one document it names the field that is still there.
+///
+/// Not renamed: field names inside JavaScript (`this.getField("Extra")`). A script is a
+/// program, and a name in it may be built at run time or mean something else; its text is
+/// copied as it is.
+pub(super) fn rename_named_targets(dst: &mut Document, was: &HashMap<ObjRef, String>, copies: &HashMap<ObjRef, ObjRef>, added: &[ObjRef]) {
+    // In the order of the source's objects, so the names a text becomes are in one order.
+    let mut fields: Vec<(&ObjRef, &String)> = was.iter().filter(|(field, _)| copies.contains_key(field)).collect();
+    fields.sort_unstable();
+    let mut names: HashMap<String, Vec<String>> = HashMap::new();
+    for (field, old) in fields {
+        #[cfg(test)]
+        crate::work(1);
+        let Some((new, _)) = copies.get(field).and_then(|copy| name_and_top(dst, *copy)) else { continue };
+        let now = names.entry(old.clone()).or_default();
+        if !now.contains(&new) {
+            now.push(new);
+        }
+    }
+    // A name all of whose copies kept it needs no change.
+    names.retain(|old, now| now.as_slice() != std::slice::from_ref(old));
+    Renamed { names, ..Renamed::default() }.apply(dst, added, false);
 }
 
 impl Renamed {
     /// Rewrite the objects `added`, and every object of the document when `everywhere`. An
     /// object that names none of the fields is not written.
     fn apply(&self, dst: &mut Document, added: &[ObjRef], everywhere: bool) {
-        if self.fields.is_empty() {
+        if self.fields.is_empty() && self.names.is_empty() {
             return;
         }
         let all: Vec<ObjRef>;
@@ -507,8 +595,9 @@ impl Renamed {
         } else {
             added
         };
-        // Lists of fields held in array objects of their own, found from the actions.
-        let mut lists: Vec<ObjRef> = Vec::new();
+        // Lists of fields (and lock dictionaries) held in objects of their own, found from
+        // what refers to them, each with what it is there.
+        let mut lists: Vec<(ObjRef, Naming)> = Vec::new();
         for &object in objects {
             #[cfg(test)]
             crate::work(1);
@@ -517,36 +606,69 @@ impl Renamed {
             if !matches!(held.as_ref(), Object::Dict(_) | Object::Array(_)) {
                 continue;
             }
-            if let Some(changed) = self.value(&held, false, 0, &mut lists) {
+            if let Some(changed) = self.value(dst, &held, Naming::Nothing, 0, &mut lists) {
                 dst.set(object, changed);
             }
         }
         let known: HashSet<ObjRef> = objects.iter().copied().collect();
-        lists.sort_unstable();
-        lists.dedup();
-        for list in lists.into_iter().filter(|list| known.contains(list)) {
+        // Each such object once for each thing it is: one read as a list of fields may hold
+        // further lists, which are found in turn. Ends: a pair is gone through once.
+        let mut done: HashSet<(ObjRef, Naming)> = HashSet::new();
+        while let Some((list, naming)) = lists.pop() {
+            if !known.contains(&list) || !done.insert((list, naming)) {
+                continue;
+            }
+            #[cfg(test)]
+            crate::work(1);
             let held = dst.get(list);
-            if let Object::Array(_) = held.as_ref()
-                && let Some(changed) = self.value(&held, true, 0, &mut Vec::new())
+            if matches!(held.as_ref(), Object::Dict(_) | Object::Array(_))
+                && let Some(changed) = self.value(dst, &held, naming, 0, &mut lists)
             {
                 dst.set(list, changed);
             }
         }
     }
 
-    /// `value` with the fields renamed, or `None` when it names none of them. `listed` says
-    /// the value is a list of fields, or one entry of it.
-    fn value(&self, value: &Object, listed: bool, depth: u8, lists: &mut Vec<ObjRef>) -> Option<Object> {
+    /// The names the field name in `value` (a text string, written there or in an object of
+    /// its own) is to be now, when it is one that changed.
+    fn named(&self, doc: &Document, value: &Object, naming: Naming) -> Option<&[String]> {
+        if self.names.is_empty() || !matches!(naming, Naming::Fields | Naming::Hidden | Naming::Locked) {
+            return None;
+        }
+        let held;
+        let text = match value {
+            Object::String(text) => text,
+            Object::Ref(_) => {
+                held = doc.resolve(value);
+                held.as_string()?
+            }
+            _ => return None,
+        };
+        self.names.get(&text.to_text()).map(Vec::as_slice)
+    }
+
+    /// `value` with the fields renamed, or `None` when it names none of them. `naming` says
+    /// what the value is where it stands.
+    fn value(&self, doc: &Document, value: &Object, naming: Naming, depth: u8, lists: &mut Vec<(ObjRef, Naming)>) -> Option<Object> {
         if depth > MAX_RENAME_DEPTH {
             return None;
         }
+        let text = |name: &String| Object::String(pdfcraft_cos::PdfString::text(name));
+        // One name where one stood; a name that is several fields now needs a list.
+        if let Some(names) = self.named(doc, value, naming) {
+            return Some(match names {
+                [name] => text(name),
+                names => Object::Array(names.iter().map(text).collect()),
+            });
+        }
+        let listed = naming == Naming::Fields;
         match value {
             Object::Ref(r) => match self.fields.get(r) {
                 Some(field) if listed || !self.widgets.contains(r) => Some(Object::Ref(*field)),
                 Some(_) => None,
                 None => {
-                    if listed {
-                        lists.push(*r);
+                    if naming != Naming::Nothing {
+                        lists.push((*r, naming));
                     }
                     None
                 }
@@ -554,16 +676,27 @@ impl Renamed {
             Object::Array(entries) => {
                 let mut changed: Option<Vec<Object>> = None;
                 for (at, entry) in entries.iter().enumerate() {
-                    if let Some(new) = self.value(entry, listed, depth.saturating_add(1), lists)
-                        && let Some(slot) = changed.get_or_insert_with(|| entries.clone()).get_mut(at)
-                    {
-                        *slot = new;
+                    // In a list, the names one name became stand where it stood.
+                    let new = match self.named(doc, entry, naming) {
+                        Some(names) => Some(names.iter().map(text).collect::<Vec<_>>()),
+                        None => self.value(doc, entry, naming, depth.saturating_add(1), lists).map(|new| vec![new]),
+                    };
+                    match (&mut changed, new) {
+                        (Some(list), Some(new)) => list.extend(new),
+                        (Some(list), None) => list.push(entry.clone()),
+                        (None, Some(new)) => {
+                            let mut list: Vec<Object> = entries.get(..at).unwrap_or_default().to_vec();
+                            list.extend(new);
+                            changed = Some(list);
+                        }
+                        (None, None) => {}
                     }
                 }
                 changed.map(Object::Array)
             }
             Object::Dict(d) => {
-                let lists_fields = matches!(d.name(b"S"), Some(b"ResetForm" | b"SubmitForm"));
+                let action = d.name(b"S");
+                let lock = naming == Naming::Lock || matches!(d.name(b"Type"), Some(b"SigFieldLock" | b"TransformParams"));
                 let mut changed: Option<Dict> = None;
                 for (key, entry) in d.iter() {
                     // The field tree and a widget's page are not what an object says about a
@@ -571,8 +704,14 @@ impl Renamed {
                     if matches!(key.as_slice(), b"Parent" | b"Kids" | b"P") {
                         continue;
                     }
-                    let listed = lists_fields && key.as_slice() == b"Fields";
-                    if let Some(new) = self.value(entry, listed, depth.saturating_add(1), lists) {
+                    let naming = match key.as_slice() {
+                        b"Fields" if matches!(action, Some(b"ResetForm" | b"SubmitForm")) => Naming::Fields,
+                        b"Fields" if lock => Naming::Locked,
+                        b"T" if action == Some(b"Hide") => Naming::Hidden,
+                        b"Lock" | b"TransformParams" => Naming::Lock,
+                        _ => Naming::Nothing,
+                    };
+                    if let Some(new) = self.value(doc, entry, naming, depth.saturating_add(1), lists) {
                         changed.get_or_insert_with(|| d.clone()).set(key.clone(), new);
                     }
                 }
@@ -677,6 +816,145 @@ fn replace_calculated(dst: &mut Document, old: ObjRef, new: ObjRef) -> Result<()
                         c.set(b"AcroForm".to_vec(), Object::Dict(f));
                     }
                 })?,
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// The document's form as written, and where it is: an object of its own, or `None` for one
+/// written in the catalog. `None` when the document has no form dictionary.
+fn form_of(doc: &Document) -> Option<(Option<ObjRef>, Dict)> {
+    let catalog = doc.get(doc.root()?);
+    match catalog.as_dict()?.get(b"AcroForm")? {
+        Object::Ref(form) => Some((Some(*form), doc.get(*form).as_dict()?.clone())),
+        Object::Dict(form) => Some((None, form.clone())),
+        _ => None,
+    }
+}
+
+/// Change the form dictionary where it stands ([`form_of`]).
+fn update_form(doc: &mut Document, change: impl FnOnce(&mut Dict)) -> Result<(), OrganizeError> {
+    let Some((at, mut form)) = form_of(doc) else { return Ok(()) };
+    match at {
+        Some(form) => doc.update_dict(form, change)?,
+        None => {
+            let Some(catalog) = doc.root() else { return Ok(()) };
+            change(&mut form);
+            doc.update_dict(catalog, |c| c.set(b"AcroForm".to_vec(), Object::Dict(form)))?;
+        }
+    }
+    Ok(())
+}
+
+/// The fields the form's calculation order (`/AcroForm /CO`) names, in order. Entries that
+/// are no references are not among them.
+pub(super) fn calculation_order(doc: &Document) -> Vec<ObjRef> {
+    let Some((_, form)) = form_of(doc) else { return Vec::new() };
+    let Some(order) = form.get(b"CO").map(|order| doc.resolve(order)) else { return Vec::new() };
+    order.as_array().into_iter().flatten().filter_map(Object::as_ref).collect()
+}
+
+/// The names of the fields `dst` had before the pages being imported brought theirs: called
+/// before the copied fields join the form and the copied pages the page tree, so neither is
+/// read yet.
+pub(super) fn taken_names_before(dst: &Document) -> Result<HashSet<String>, OrganizeError> {
+    taken_field_names(dst)
+}
+
+/// Bring the calculation order of copied fields along: the copies of the fields the source's
+/// order names (`order`, [`calculation_order`] of the source), in that order, go to the end
+/// of `dst`'s `/AcroForm /CO`, after the entries it has, which stay as they are (also ones
+/// that name no field, or nothing). A form calculates the fields `/CO` leaves out last, in the
+/// order of the field tree: without this a copied total that reads a copied price ran before
+/// it wherever the tree has the total first, and showed the price's old value.
+///
+/// `copies` is each source object's copy, and `split` each copied widget that was its own
+/// field with the field it was split into, which is what the order names. Only fields join
+/// the order, each once (a page copied twice has one field), and none that it lists already.
+/// A copy that is one field with a field `dst` had (`merged`: the names `dst` had, when
+/// copies keep their names) is left out: that field has its place in the order already, or
+/// was deliberately not given one.
+pub(super) fn carry_calculation_order(
+    dst: &mut Document,
+    order: &[ObjRef],
+    copies: &HashMap<ObjRef, ObjRef>,
+    split: &HashMap<ObjRef, ObjRef>,
+    merged: Option<&HashSet<String>>,
+) -> Result<(), OrganizeError> {
+    let mut add: Vec<ObjRef> = Vec::new();
+    let mut seen: HashSet<ObjRef> = HashSet::new();
+    for field in order {
+        #[cfg(test)]
+        crate::work(1);
+        let Some(copy) = copies.get(field) else { continue };
+        let copy = split.get(copy).copied().unwrap_or(*copy);
+        if !dst.get(copy).as_dict().is_some_and(|d| d.contains(b"T")) || !seen.insert(copy) {
+            continue;
+        }
+        if let Some(merged) = merged
+            && name_and_top(dst, copy).is_none_or(|(name, _)| merged.contains(&name))
+        {
+            continue;
+        }
+        add.push(copy);
+    }
+    if add.is_empty() {
+        return Ok(());
+    }
+    let Some((_, form)) = form_of(dst) else { return Ok(()) };
+    let extended = |listed: &[Object]| {
+        let has: HashSet<ObjRef> = listed.iter().filter_map(Object::as_ref).collect();
+        let mut all = listed.to_vec();
+        all.extend(add.iter().filter(|field| !has.contains(field)).map(|field| Object::Ref(*field)));
+        all
+    };
+    match form.get(b"CO") {
+        // An order held in an array object of its own is extended there.
+        Some(Object::Ref(list)) => match dst.get(*list).as_ref() {
+            Object::Array(listed) => {
+                let all = extended(listed);
+                dst.set(*list, Object::Array(all));
+            }
+            // A reference to nothing is no order: the form gets one.
+            Object::Null => update_form(dst, |f| f.set(b"CO".to_vec(), Object::Array(extended(&[]))))?,
+            // Anything else is not ours to read as an order, nor to replace.
+            _ => {}
+        },
+        Some(Object::Array(listed)) => {
+            let all = extended(listed);
+            update_form(dst, |f| f.set(b"CO".to_vec(), Object::Array(all)))?;
+        }
+        Some(Object::Null) | None => update_form(dst, |f| f.set(b"CO".to_vec(), Object::Array(extended(&[]))))?,
+        Some(_) => {}
+    }
+    Ok(())
+}
+
+/// Take the fields `gone`, which left the form, out of its calculation order (`/AcroForm
+/// /CO`, written in the form or held in an array object of its own). Every other entry stays,
+/// whatever it is. Left in, an entry would name a field the form no longer has.
+pub(crate) fn remove_calculated(doc: &mut Document, gone: &HashSet<ObjRef>) -> Result<(), OrganizeError> {
+    if gone.is_empty() {
+        return Ok(());
+    }
+    let Some((_, form)) = form_of(doc) else { return Ok(()) };
+    let without = |listed: &[Object]| {
+        listed
+            .iter()
+            .any(|entry| entry.as_ref().is_some_and(|field| gone.contains(&field)))
+            .then(|| listed.iter().filter(|entry| entry.as_ref().is_none_or(|field| !gone.contains(&field))).cloned().collect::<Vec<_>>())
+    };
+    match form.get(b"CO") {
+        Some(Object::Ref(list)) => {
+            if let Some(left) = doc.get(*list).as_array().and_then(|listed| without(listed)) {
+                doc.set(*list, Object::Array(left));
+            }
+        }
+        Some(Object::Array(listed)) => {
+            if let Some(left) = without(listed) {
+                update_form(doc, |f| f.set(b"CO".to_vec(), Object::Array(left)))?;
             }
         }
         _ => {}
