@@ -217,6 +217,11 @@ impl Budget {
                 covered.push(' ');
             }
             covered_words(&over, line, &mut covered);
+            // Looked at while the text is put together, not once it is whole: a cover over every
+            // line of a page must not copy all of them before the report bound is asked.
+            if self.covered_text.saturating_add(covered.len()) > self.limits.covered_text {
+                return Err(AuditError::TooMuchOutput);
+            }
         }
         Ok((!covered.trim().is_empty()).then_some(covered))
     }
@@ -255,7 +260,7 @@ fn audit(doc: &Document, limits: Limits) -> Result<Vec<AuditFinding>, AuditError
         // 1. Opaque rectangles (filled, or painted by a thick stroke) over extractable text.
         // Annotations are drawn over the page's content: what their appearance streams paint
         // comes after every rectangle of the page.
-        let (marks, appearances) = annots(doc, &page.dict)?;
+        let (marks, appearances) = annots(doc, &page.dict, &mut cover::Work::page())?;
         let mut rects = cover::filled_rects(doc, &page.dict)?;
         rects.extend(cover::appearance_rects(doc, &appearances)?);
         for r in rects {
@@ -434,32 +439,33 @@ type Appearance = (pdfcraft_cos::Object, [f64; 4]);
 ///
 /// A missing `/Annots` means neither; a malformed one fails the audit rather than silently
 /// passing.
-fn annots(doc: &Document, page: &Dict) -> Result<(Vec<Annot>, Vec<Appearance>), AuditError> {
+///
+/// Everything kept or read here whose size the file decides is charged to `work` before it is:
+/// each annotation listed, each array read for a rectangle or a color, and every number of a
+/// highlight's `/QuadPoints`. One long array that many annotations share is charged each time it
+/// is read, so the audit fails at the bound and never holds a copy of it for each of them.
+fn annots(doc: &Document, page: &Dict, work: &mut cover::Work) -> Result<(Vec<Annot>, Vec<Appearance>), AuditError> {
     let Some(a) = page.get(b"Annots") else { return Ok((Vec::new(), Vec::new())) };
     let resolved = doc.resolve(a);
     // A missing /Annots means no marks; a malformed one fails the audit.
     let Some(items) = resolved.as_array() else { return Err(AuditError::BadAnnots) };
     let (mut out, mut appearances) = (Vec::new(), Vec::new());
     for a in items {
+        work.spend(1)?;
         // Borrowed from the resolved object: one large dictionary listed many times is not
         // copied once per listing.
         let resolved = doc.resolve(a);
         let Some(dict) = resolved.as_dict() else { continue };
-        let nums = |key: &[u8]| -> Vec<f64> {
-            dict.get(key)
-                .map(|r| doc.resolve(r))
-                .and_then(|r| r.as_array().map(|arr| arr.iter().filter_map(|o| doc.resolve(o).as_f64()).collect()))
-                .unwrap_or_default()
-        };
+        let mut nums = |key: &[u8]| numbers(doc, dict, key, work);
         // Hidden or NoView: not drawn, so a cover hides nothing. A `/Redact` mark is audited
         // whatever its flags: hiding the mark does not apply the redaction.
         let flags = dict.get(b"F").and_then(|f| doc.resolve(f).as_int()).unwrap_or(0);
         let drawn = flags & (2 | 32) == 0;
         // The color the annotation paints opaquely: a highlight's `/C`, a square's interior `/IC`.
         // `None`: no color (drawn transparent), or `/CA` below 1.
-        let opaque = |key: &[u8]| -> Option<[f64; 3]> {
+        let opaque = |components: Vec<f64>| -> Option<[f64; 3]> {
             let alpha = dict.get(b"CA").and_then(|a| doc.resolve(a).as_f64()).unwrap_or(1.0);
-            let rgb = match nums(key).as_slice() {
+            let rgb = match components.as_slice() {
                 [g] => [*g, *g, *g],
                 [r, g, b] => [*r, *g, *b],
                 [c, m, y, k] => [(1.0 - c) * (1.0 - k), (1.0 - m) * (1.0 - k), (1.0 - y) * (1.0 - k)],
@@ -471,7 +477,7 @@ fn annots(doc: &Document, page: &Dict) -> Result<(Vec<Annot>, Vec<Appearance>), 
             Some(rgb.map(|v| v.clamp(0.0, 1.0)))
         };
         let subtype = subtype(doc, dict)?;
-        let v = nums(b"Rect");
+        let v = nums(b"Rect")?;
         let rect = (v.len() == 4 && v.iter().all(|x| x.is_finite())).then(|| [v[0].min(v[2]), v[1].min(v[3]), v[0].max(v[2]), v[1].max(v[3])]);
         // A pop-up is a window of the viewer, not something on the page.
         if !matches!(subtype.as_deref(), Some(b"Redact" | b"Popup"))
@@ -484,52 +490,86 @@ fn annots(doc: &Document, page: &Dict) -> Result<(Vec<Annot>, Vec<Appearance>), 
         }
         let kind = match subtype.as_deref() {
             Some(b"Redact") => Mark::Redact,
-            Some(b"Highlight") => match opaque(b"C") {
+            Some(b"Highlight") => match opaque(nums(b"C")?) {
                 Some(rgb) if drawn => Mark::Highlight(rgb),
                 _ => continue,
             },
-            Some(b"Square") => match opaque(b"IC") {
+            Some(b"Square") => match opaque(nums(b"IC")?) {
                 Some(rgb) if drawn => Mark::Square(rgb),
                 _ => continue,
             },
             _ => continue,
         };
         if let Some(rect) = rect {
-            // Only a highlight paints quads, and only a whole number of them is read: the length
-            // is checked before any number is collected.
+            // Only a highlight paints quads.
             let quads = if matches!(kind, Mark::Highlight(_)) { dict.get(b"QuadPoints").map(|q| doc.resolve(q)) } else { None };
-            let q: Vec<f64> = quads
-                .as_ref()
-                .and_then(|q| q.as_array())
-                .filter(|arr| !arr.is_empty() && arr.len() % 8 == 0)
-                .and_then(|arr| arr.iter().map(|o| doc.resolve(o).as_f64()).collect())
-                .unwrap_or_default();
-            let areas = if !q.is_empty() && q.iter().all(|x| x.is_finite()) {
-                q.chunks(8)
-                    .map(|c| {
-                        [
-                            c[0].min(c[2]).min(c[4]).min(c[6]),
-                            c[1].min(c[3]).min(c[5]).min(c[7]),
-                            c[0].max(c[2]).max(c[4]).max(c[6]),
-                            c[1].max(c[3]).max(c[5]).max(c[7]),
-                        ]
-                    })
-                    .collect()
-            } else {
-                vec![rect]
+            let areas = match quads.as_ref().and_then(|q| q.as_array()) {
+                Some(quads) => quad_areas(doc, quads, work)?,
+                None => None,
             };
+            let areas = areas.unwrap_or_else(|| vec![rect]);
             out.push(Annot { rect, areas, kind });
         }
     }
     Ok((out, appearances))
 }
 
+/// The numbers of the array under `key` in an annotation's dictionary, what is no number left
+/// out; none when it has no such array. The array's length is charged to `work` before any of
+/// it is read: a `/Rect` of a million numbers, shared by every annotation of a page, would
+/// otherwise be gone through and copied once for each of them at no cost.
+fn numbers(doc: &Document, dict: &Dict, key: &[u8], work: &mut cover::Work) -> Result<Vec<f64>, AuditError> {
+    let Some(value) = dict.get(key).map(|r| doc.resolve(r)) else { return Ok(Vec::new()) };
+    let Some(array) = value.as_array() else { return Ok(Vec::new()) };
+    work.spend(array.len())?;
+    Ok(array.iter().filter_map(|o| doc.resolve(o).as_f64()).collect())
+}
+
+/// The areas a highlight's `/QuadPoints` paint, each quadrilateral as the box around it; `None`
+/// (the `/Rect` is used) when the array is empty, is not a whole number of quadrilaterals, or
+/// holds something that is no finite number.
+///
+/// Every number is charged to `work` before the first is read, and the boxes are made one at a
+/// time with no copy of the numbers in between: highlights that share one long array, on a page
+/// with or without text, stop the audit at the bound, and never hold more boxes between them
+/// than the bound has numbers for.
+fn quad_areas(doc: &Document, quads: &[pdfcraft_cos::Object], work: &mut cover::Work) -> Result<Option<Vec<[f64; 4]>>, AuditError> {
+    if quads.is_empty() || !quads.len().is_multiple_of(8) {
+        return Ok(None);
+    }
+    work.spend(quads.len())?;
+    let mut areas = Vec::new();
+    for quad in quads.as_chunks::<8>().0 {
+        let mut c = [0.0; 8];
+        for (slot, o) in c.iter_mut().zip(quad) {
+            match doc.resolve(o).as_f64().filter(|v| v.is_finite()) {
+                Some(v) => *slot = v,
+                None => return Ok(None),
+            }
+        }
+        areas.push([
+            c[0].min(c[2]).min(c[4]).min(c[6]),
+            c[1].min(c[3]).min(c[5]).min(c[7]),
+            c[0].max(c[2]).max(c[4]).max(c[6]),
+            c[1].max(c[3]).max(c[5]).max(c[7]),
+        ]);
+    }
+    Ok(Some(areas))
+}
+
+/// The longest `/Subtype` name the audit tells apart from any other (`Highlight`); a longer one
+/// is no subtype it knows.
+const MAX_SUBTYPE: usize = 16;
+
 /// The `/Subtype` name of `dict`, following an indirect reference. A reference that cannot be
-/// loaded fails the audit: the subtype decides whether the object is checked at all.
+/// loaded fails the audit: the subtype decides whether the object is checked at all. A name
+/// longer than any the audit looks for is none: it is not copied, so a long name that every
+/// annotation of a page shares costs nothing each time.
 fn subtype(doc: &Document, dict: &Dict) -> Result<Option<Vec<u8>>, AuditError> {
+    let known = |name: &[u8]| (name.len() <= MAX_SUBTYPE).then(|| name.to_vec());
     let name = match dict.get(b"Subtype") {
-        Some(pdfcraft_cos::Object::Ref(r)) => doc.try_get(r.num)?.as_name().map(<[u8]>::to_vec),
-        other => other.and_then(pdfcraft_cos::Object::as_name).map(<[u8]>::to_vec),
+        Some(pdfcraft_cos::Object::Ref(r)) => doc.try_get(r.num)?.as_name().and_then(known),
+        other => other.and_then(pdfcraft_cos::Object::as_name).and_then(known),
     };
     Ok(name)
 }

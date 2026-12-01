@@ -69,13 +69,13 @@ pub(crate) struct Work {
 }
 
 impl Work {
-    fn page() -> Work {
+    pub(crate) fn page() -> Work {
         Work { seen: 0, limit: MAX_OPS }
     }
 
     /// Count `steps` more, or fail the audit when that is past the bound: a walk that is cut
     /// short must never report "clean".
-    fn spend(&mut self, steps: usize) -> Result<(), AuditError> {
+    pub(crate) fn spend(&mut self, steps: usize) -> Result<(), AuditError> {
         self.seen = self.seen.saturating_add(steps);
         if self.seen > self.limit {
             return Err(AuditError::TooManyOps);
@@ -1190,17 +1190,27 @@ pub fn filled_rects(doc: &Document, page: &Dict) -> Result<Vec<FilledRect>, Audi
 
 /// [`filled_rects`], with the work counted in `work`.
 pub(crate) fn filled_rects_within(doc: &Document, page: &Dict, work: &mut Work) -> Result<Vec<FilledRect>, AuditError> {
-    let resources = page.get(b"Resources").map(|o| doc.resolve(o)).and_then(|o| o.as_dict().cloned()).unwrap_or_default();
-    let contents: Vec<Object> = match page.get(b"Contents") {
-        None => Vec::new(),
-        Some(c) => match &*doc.resolve(c) {
-            Object::Array(a) => a.clone(),
-            _ => vec![c.clone()],
+    // Borrowed, not copied: a resource dictionary that every page shares is not copied once
+    // for each of them.
+    let (resources, empty) = (page.get(b"Resources").map(|o| doc.resolve(o)), Dict::new());
+    let resources = resources.as_deref().and_then(Object::as_dict).unwrap_or(&empty);
+    let contents = page.get(b"Contents").map(|c| (c, doc.resolve(c)));
+    // The entries of an array are charged before any is looked at, and nothing is set aside
+    // by their number: a long `/Contents` array of entries that are no streams, shared by
+    // every page, would otherwise be gone through once for each page at no cost.
+    let contents: &[Object] = match &contents {
+        None => &[],
+        Some((c, resolved)) => match &**resolved {
+            Object::Array(a) => {
+                work.spend(a.len())?;
+                a
+            }
+            _ => std::slice::from_ref(*c),
         },
     };
     let mut budget = DecodeBudget::page();
-    let mut streams = Vec::with_capacity(contents.len());
-    for c in &contents {
+    let mut streams = Vec::new();
+    for c in contents {
         if let Object::Stream(s) = &*doc.resolve(c) {
             streams.push(budget.decode_strict(doc, s)?);
         }
@@ -1211,7 +1221,7 @@ pub(crate) fn filled_rects_within(doc: &Document, page: &Dict, work: &mut Work) 
     let mut stack = Vec::new();
     // Read one operator at a time: the joined stream can hold millions of them within the
     // decode budget, and the walk only ever needs the current one.
-    w.walk_ops(ops(pieces.data()), &mut gs, &mut stack, &resources, 0, None)?;
+    w.walk_ops(ops(pieces.data()), &mut gs, &mut stack, resources, 0, None)?;
     Ok(w.out)
 }
 

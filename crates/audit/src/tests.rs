@@ -2201,3 +2201,77 @@ fn appearance_streams_are_walked_within_the_bound() {
     let found = crate::cover::appearance_rects(&doc, &[(Object::Ref(own), [0.0, 0.0, 100.0, 100.0])]);
     assert!(matches!(found, Err(TooDeep)), "{:?}", found.map(|r| r.len()));
 }
+
+/// A page of `count` black highlights that all name one `/QuadPoints` array of `quads`
+/// quadrilaterals and one `/Rect` array of `rect` numbers, with no text on it.
+fn shared_highlights(count: usize, quads: usize, rect: usize) -> Document {
+    let mut b = Builder::new();
+    b.add("<< /Type /Catalog /Pages 2 0 R >>");
+    b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    b.add(&format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Annots [{}] >>", "4 0 R ".repeat(count)));
+    b.add("<< /Type /Annot /Subtype /Highlight /Rect 6 0 R /C [0 0 0] /QuadPoints 5 0 R >>");
+    b.add(&format!("[{}]", "0 10 10 10 0 0 10 0 ".repeat(quads)));
+    b.add(&format!("[{}]", "0 ".repeat(rect)));
+    open(b.build())
+}
+
+/// What a page's annotations are read as under a bound of `limit`: how many marks and areas
+/// were kept, and the work counted. The count is the seam: what is kept was charged first.
+fn annots_read(doc: &Document, limit: usize) -> (Result<(usize, usize), crate::AuditError>, usize) {
+    let pages = pdfcraft_model::pages(doc);
+    let mut work = crate::cover::Work { seen: 0, limit };
+    let read = crate::annots(doc, &pages[0].dict, &mut work).map(|(marks, _)| (marks.len(), marks.iter().map(|m| m.areas.len()).sum()));
+    (read, work.seen)
+}
+
+/// Highlights that share one long `/QuadPoints` array each had it copied, and a box kept for
+/// every quadrilateral, before anything was charged: on a page without text nothing ever was.
+/// The numbers are charged before they are read now, each time the array is.
+#[test]
+fn quad_points_shared_by_many_highlights_stop_at_the_bound() {
+    use crate::AuditError::TooManyOps;
+    // 50 highlights of 100 quadrilaterals: 40,000 numbers between them.
+    let doc = shared_highlights(50, 100, 4);
+    let (read, seen) = annots_read(&doc, 5000);
+    assert!(matches!(read, Err(TooManyOps)), "{read:?}");
+    // No more than the array that went past the bound was charged, and none of it was read.
+    assert!(seen > 5000 && seen <= 5000 + 800, "{seen}");
+    // Within the bound each highlight costs itself, its `/Rect`, its `/C` and its numbers.
+    let (read, seen) = annots_read(&doc, 100_000);
+    assert_eq!((read.ok(), seen), (Some((50, 5000)), 50 * (1 + 4 + 3 + 800)));
+    // At the audit's own bound, with no text on the page: 250,000 numbers, nine times.
+    let found = audit_redactions(&shared_highlights(9, 31_250, 4));
+    assert!(matches!(found, Err(TooManyOps)), "{:?}", found.map(|f| f.len()));
+    assert!(audit_redactions(&shared_highlights(7, 31_250, 4)).expect("within the bound").is_empty());
+}
+
+/// A `/Rect` (or color) array far longer than a rectangle was gone through and copied for every
+/// annotation that named it, at no cost. Its length is charged before it is read.
+#[test]
+fn a_long_array_shared_by_many_annotations_counts_each_time_it_is_read() {
+    use crate::AuditError::TooManyOps;
+    let doc = shared_highlights(50, 1, 1000);
+    let (read, seen) = annots_read(&doc, 5000);
+    assert!(matches!(read, Err(TooManyOps)), "{read:?}");
+    assert!(seen > 5000 && seen <= 5000 + 1000, "{seen}");
+    // Read whole, it is no rectangle, and the highlights are no marks.
+    let (read, seen) = annots_read(&doc, 100_000);
+    assert_eq!((read.ok(), seen), (Some((0, 0)), 50 * (1 + 1000 + 3)));
+    // A subtype longer than any the audit knows is not copied to be compared.
+    let long: pdfcraft_cos::Dict = [(b"Subtype".to_vec(), pdfcraft_cos::Object::Name(vec![b'H'; 4096]))].into_iter().collect();
+    assert_eq!(crate::subtype(&doc, &long).ok(), Some(None));
+}
+
+/// A `/Contents` array of entries that are no streams was copied, and room set aside for each
+/// entry, at no cost to the page's bound. Each entry is charged before it is looked at.
+#[test]
+fn the_entries_of_a_contents_array_count_against_the_bound() {
+    use crate::AuditError::TooManyOps;
+    use pdfcraft_cos::{Dict, Object};
+    let doc = Document::new_empty();
+    let page: Dict = [(b"Contents".to_vec(), Object::Array(vec![Object::Int(0); 6000]))].into_iter().collect();
+    let (found, seen) = walked(&doc, &page, 5000);
+    assert!(matches!(found, Err(TooManyOps)), "{found:?}");
+    assert_eq!(seen, 6000);
+    assert_eq!(walked(&doc, &page, 6000).0.ok(), Some(0));
+}
