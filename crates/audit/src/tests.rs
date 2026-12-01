@@ -1261,9 +1261,11 @@ fn a_blended_or_masked_paint_is_not_a_cover() {
 }
 
 /// A paint shows inside the clipping path only. Under a rectangular clip the cover is the part
-/// of the rectangle inside it; under a clip of any other shape (a path that is no rectangle,
-/// text drawn as a clip) it is not counted, since how much of it shows is not known. The
-/// rectangle used to be reported whole, however little of it the clip let through.
+/// of the rectangle inside it. A clip of any other shape (a path that is no rectangle, text
+/// drawn as a clip) is not followed: the cover is the part inside the box around the clip, or
+/// all of it when that box is not known, so that a cover which shows is never left out for the
+/// clip around it. (For a while such a cover was not counted at all; see
+/// `a_clip_that_is_no_rectangle_does_not_switch_the_audit_off`.)
 #[test]
 fn a_clipped_paint_covers_only_what_the_clip_leaves() {
     let none = ["<< >>", "<< >>"];
@@ -1279,10 +1281,10 @@ fn a_clipped_paint_covers_only_what_the_clip_leaves() {
         assert_eq!(covers_found(&format!("0 0 612 792 re W n {cover}"), none), whole);
         assert_eq!(covers_found(&format!("0 0 200 792 re W n {cover}"), none), [[70.0, 695.0, 200.0, 715.0]]);
         assert_eq!(covers_found(&format!("0 0 200 792 re W n 100 0 512 792 re W n {cover}"), none), [[100.0, 695.0, 200.0, 715.0]]);
-        // A shape that is no rectangle: not counted, though its box holds the cover.
-        assert!(covers_found(&format!("0 600 m 612 600 l 612 792 l h W n {cover}"), none).is_empty());
-        assert!(covers_found(&format!("0 600 m 612 600 l 612 792 l h W n 0 0 612 792 re W n {cover}"), none).is_empty());
-        assert!(covers_found(&format!("BT /F1 14 Tf 7 Tr 72 700 Td (X) Tj ET {cover}"), none).is_empty());
+        // A shape that is no rectangle: counted by the box around it, which holds the cover.
+        assert_eq!(covers_found(&format!("0 600 m 612 600 l 612 792 l h W n {cover}"), none), whole);
+        assert_eq!(covers_found(&format!("0 600 m 612 600 l 612 792 l h W n 0 0 612 792 re W n {cover}"), none), whole);
+        assert_eq!(covers_found(&format!("BT /F1 14 Tf 7 Tr 72 700 Td (X) Tj ET {cover}"), none), whole);
         // The clip goes with the state it was set in, and is in force only once its path ends.
         assert_eq!(covers_found(&format!("q 10 10 5 5 re W n Q {cover}"), none), whole);
         assert!(covers_found(&format!("q 10 10 5 5 re W n {cover} Q"), none).is_empty());
@@ -1378,4 +1380,46 @@ fn a_round_cap_does_not_cover_the_corners_of_its_box() {
     assert_eq!(rects(b"0 G 2 J 60 w 200 705 m 400 705 l S\n"), [[170.0, 675.0, 430.0, 735.0]], "a square cap paints it");
     // Under the body of the round-capped stroke the word is hidden as before.
     assert_eq!(rects(b"0 G 1 J 60 w 100 705 m 400 705 l S\n"), [[100.0, 675.0, 400.0, 735.0]]);
+}
+
+/// A clip the walk does not follow (a path that is no rectangle, glyphs) may let a cover
+/// through whole, so it must not switch the audit off: the cover is counted inside the box
+/// around the clip. A clip whose box misses the cover still paints none of it, and a clip that
+/// changes nothing (the page, more than the page, one left again with `Q`) changes nothing.
+#[test]
+fn a_clip_that_is_no_rectangle_does_not_switch_the_audit_off() {
+    let none = ["<< >>", "<< >>"];
+    let whole = [[70.0, 695.0, 400.0, 715.0]];
+    for cover in [BOX, MARKER] {
+        for (clip, found) in [
+            // A six-sided shape and a curved one, both all around the cover.
+            ("50 690 m 420 690 l 430 705 l 420 720 l 50 720 l 40 705 l h W n", &whole[..]),
+            ("0 600 m 0 900 612 900 612 600 c h W* n", &whole),
+            ("0 600 m 612 900 612 600 v h W n", &whole),
+            ("0 600 m 0 900 612 600 y h W n", &whole),
+            // The box around the shape cuts the cover, or misses it.
+            ("0 600 m 200 600 l 200 792 l h W n", &[[70.0, 695.0, 200.0, 715.0]]),
+            ("10 10 m 20 10 l 20 20 l h W n", &[]),
+            ("10 10 m 10 30 30 30 30 10 c h W n", &[]),
+            // Clips that change nothing.
+            ("0 0 612 792 re W n", &whole),
+            ("-1000 -1000 5000 5000 re W* n", &whole),
+            ("70 695 330 20 re W n", &whole),
+            ("W n", &whole),
+            ("q 10 10 5 5 re W n q 0 0 612 792 re W n Q Q", &whole),
+            ("q 10 10 m 20 10 l 20 20 l h W n Q", &whole),
+            // An empty clip, and one that is narrowed again inside a `q`.
+            ("0 0 0 0 re W n", &[]),
+            ("0 0 612 792 re W n q 10 10 5 5 re W n", &[]),
+        ] {
+            assert_eq!(covers_found(&format!("{clip} {cover}"), none), found, "{clip}");
+        }
+    }
+    // A path that is clipped to is still painted by the operator that ends it, under the clip
+    // in force until then (ISO 32000-2 §8.5.4); the new clip holds for what follows.
+    assert_eq!(covers_found("0 g 70 695 330 20 re W f\n", none), whole);
+    assert_eq!(covers_found("0 g 70 695 330 20 re W* f*\n", none), whole);
+    assert_eq!(covers_found("0 G 20 w 70 705 m 400 705 l W S\n", none), whole);
+    assert!(covers_found(&format!("0 g 10 10 5 5 re W f {BOX}"), none).is_empty());
+    assert!(covers_found("0 g 10 10 5 5 re W n 70 695 330 20 re W f\n", none).is_empty(), "painted under the first clip");
 }

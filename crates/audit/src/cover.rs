@@ -77,32 +77,60 @@ struct Gs {
     clip: Clip,
 }
 
-/// The clipping path, as far as it decides how much of a rectangle is painted.
+/// The clipping path, as far as it decides how much of a rectangle is painted: the box that
+/// holds it, or `None` for the page. For a rectangular clip that is the clip itself. For any
+/// other shape (a path that is no rectangle, a turned form `/BBox`) it is more than the clip,
+/// and a paint inside the box may be cut down by a clip the walk does not follow: it is counted
+/// all the same, so a cover that shows is never left out because of the clip around it. A clip
+/// whose box is not known (glyphs drawn as a clip, a path the walk could not read) leaves the
+/// box as it was.
 #[derive(Clone, Copy)]
-enum Clip {
-    /// None set here: the page.
-    Open,
-    /// An axis-aligned rectangle, in user space.
-    Rect([f64; 4]),
-    /// Any other shape: how much of a paint shows is not known.
-    Other,
-}
+struct Clip(Option<[f64; 4]>);
 
 impl Clip {
-    /// This clip narrowed by a further clipping path, a rectangle or (`None`) another shape.
+    /// This clip narrowed by a further clipping path with the box `by` (`None`: not known).
     fn narrowed(self, by: Option<[f64; 4]>) -> Clip {
-        match (self, by) {
-            (Clip::Other, _) | (_, None) => Clip::Other,
-            (Clip::Open, Some(r)) => Clip::Rect(r),
-            (Clip::Rect(c), Some(r)) => Clip::Rect([c[0].max(r[0]), c[1].max(r[1]), c[2].min(r[2]), c[3].min(r[3])]),
+        match (self.0, by) {
+            (c, None) => Clip(c),
+            (None, Some(r)) => Clip(Some(r)),
+            (Some(c), Some(r)) => Clip(Some([c[0].max(r[0]), c[1].max(r[1]), c[2].min(r[2]), c[3].min(r[3])])),
         }
     }
 
-    /// The part of `rect` painted under this clip, when that is a rectangle.
+    /// The part of `rect` inside this clip's box, if any.
     fn painted(self, rect: [f64; 4]) -> Option<[f64; 4]> {
-        let Clip::Rect(_) = self else { return matches!(self, Clip::Open).then_some(rect) };
-        let Clip::Rect(r) = self.narrowed(Some(rect)) else { return None };
+        let Clip(Some(r)) = self.narrowed(Some(rect)) else { return None };
         (r[2] > r[0] && r[3] > r[1]).then_some(r)
+    }
+}
+
+/// The box that holds every point of the path under construction, for a clip made of it.
+#[derive(Clone, Copy)]
+enum PathBox {
+    Empty,
+    Box([f64; 4]),
+    /// A point could not be read: the path's extent is not known.
+    Unknown,
+}
+
+impl PathBox {
+    /// This box grown to hold the `points` (in the space the path is drawn in) under `ctm`;
+    /// `None`, or a point that is no finite number, leaves the extent unknown.
+    fn with(self, ctm: &Matrix, points: Option<&[[f64; 2]]>) -> PathBox {
+        let Some(points) = points else { return PathBox::Unknown };
+        let mut grown = self;
+        for [x, y] in points {
+            let (x, y) = ctm.apply(*x, *y);
+            if !(x.is_finite() && y.is_finite()) {
+                return PathBox::Unknown;
+            }
+            grown = match grown {
+                PathBox::Empty => PathBox::Box([x, y, x, y]),
+                PathBox::Box(b) => PathBox::Box([b[0].min(x), b[1].min(y), b[2].max(x), b[3].max(y)]),
+                PathBox::Unknown => return PathBox::Unknown,
+            };
+        }
+        grown
     }
 }
 
@@ -207,7 +235,7 @@ impl Default for Gs {
             blended: false,
             masked: false,
             text_clips: false,
-            clip: Clip::Open,
+            clip: Clip(None),
         }
     }
 }
@@ -245,8 +273,10 @@ impl<'a> Walker<'a> {
         at_do: Option<(usize, usize)>,
     ) -> Result<(), AuditError> {
         let mut path = Path::Empty;
-        // A clipping path asked for by `W`/`W*`: it takes effect once the path is painted or
-        // ended (ISO 32000-2 §8.5.4). `None` inside: a shape that is no rectangle.
+        // The box of the path under construction, and a clipping path asked for by `W`/`W*`,
+        // by its box (`None` inside: not known): it takes effect once the path is painted or
+        // ended (ISO 32000-2 §8.5.4).
+        let mut path_box = PathBox::Empty;
         let mut clip_next: Option<Option<[f64; 4]>> = None;
         // Glyphs were shown in a clipping mode in the text object being walked.
         let mut glyphs_clip = false;
@@ -331,9 +361,10 @@ impl<'a> Walker<'a> {
                 }
                 b"BT" => glyphs_clip = false,
                 b"Tj" | b"TJ" | b"'" | b"\"" => glyphs_clip |= gs.text_clips && shows_glyphs(op),
+                // The glyphs' extent is not followed: the clip's box stays as it was.
                 b"ET" => {
                     if std::mem::take(&mut glyphs_clip) {
-                        gs.clip = Clip::Other;
+                        gs.clip = gs.clip.narrowed(None);
                     }
                 }
                 b"w" => {
@@ -352,6 +383,8 @@ impl<'a> Walker<'a> {
                     }
                 }
                 b"re" => {
+                    let corners = op.nums::<4>().map(|[x, y, w, h]| [[x, y], [x + w, y], [x + w, y + h], [x, y + h]]);
+                    path_box = path_box.with(&gs.ctm, corners.as_ref().map(|c| &c[..]));
                     let rect = op.nums::<4>().and_then(|[x, y, w, h]| {
                         if [x, y, w, h].iter().all(|v| v.is_finite()) && w != 0.0 && h != 0.0 {
                             // By its corners, as a path drawn with `m`/`l` is: under a CTM that
@@ -366,12 +399,14 @@ impl<'a> Walker<'a> {
                     path = rect.map_or(Path::Other, Path::Rect);
                 }
                 b"m" => {
+                    path_box = path_box.with(&gs.ctm, op.nums::<2>().as_ref().map(std::slice::from_ref));
                     path = match (path, user_point(gs, op)) {
                         (Path::Empty, Some(p)) => Path::Lines(vec![p], false),
                         _ => Path::Other,
                     };
                 }
                 b"l" => {
+                    path_box = path_box.with(&gs.ctm, op.nums::<2>().as_ref().map(std::slice::from_ref));
                     path = match (path, user_point(gs, op)) {
                         // Past a repeated start point it can no longer be a rectangle.
                         (Path::Lines(mut pts, false), Some(p)) if pts.len() < 5 => {
@@ -400,34 +435,34 @@ impl<'a> Walker<'a> {
                     if let Some(r) = done.rect().and_then(|r| gs.filled(r)) {
                         self.out.push(FilledRect { rect: r, rgb: gs.fill, pos });
                     }
+                    path_box = PathBox::Empty;
                     gs.clip_to(&mut clip_next);
                 }
                 b"S" | b"s" => {
                     if let Some(r) = std::mem::replace(&mut path, Path::Empty).stroked_rect(gs).and_then(|r| gs.stroked(r)) {
                         self.out.push(FilledRect { rect: r, rgb: gs.stroke, pos });
                     }
+                    path_box = PathBox::Empty;
                     gs.clip_to(&mut clip_next);
                 }
                 b"n" => {
                     path = Path::Empty;
+                    path_box = PathBox::Empty;
                     gs.clip_to(&mut clip_next);
                 }
-                b"W" | b"W*" => {
-                    // The clip is the path as it stands, closed: a rectangle, or another shape.
-                    // A path both clipped to and painted is not counted as a cover, as before.
-                    let shape = match &path {
-                        Path::Empty => None,
-                        Path::Rect(r) => Some(Some(*r)),
-                        Path::Lines(pts, _) => Some(lines_rect(pts.clone())),
-                        Path::Other => Some(None),
-                    };
-                    if let Some(shape) = shape {
-                        // Two `W` on one path clip to the same path.
-                        clip_next = Some(shape);
-                        path = Path::Other;
-                    }
+                // The clip is the path as it stands, which the operator that ends it still
+                // paints under the clip in force until then: `re W f` fills the rectangle.
+                b"W" | b"W*" => match path_box {
+                    PathBox::Empty => {}
+                    PathBox::Box(b) => clip_next = Some(Some(b)),
+                    PathBox::Unknown => clip_next = Some(None),
+                },
+                b"c" | b"v" | b"y" => {
+                    // The control points hold the curve between them.
+                    let points: Option<Vec<[f64; 2]>> = op.operands.chunks(2).map(|p| Some([p.first()?.as_f64()?, p.get(1)?.as_f64()?])).collect();
+                    path_box = path_box.with(&gs.ctm, points.as_deref());
+                    path = Path::Other;
                 }
-                b"c" | b"v" | b"y" => path = Path::Other,
                 b"Do" => {
                     if let Some(name) = op.name(0) {
                         if depth >= MAX_DEPTH {
@@ -436,6 +471,7 @@ impl<'a> Walker<'a> {
                         self.walk_xobject(name, gs, resources, depth, pos)?;
                     }
                     path = Path::Empty;
+                    path_box = PathBox::Empty;
                 }
                 _ => {}
             }
@@ -476,14 +512,15 @@ impl<'a> Walker<'a> {
         let mut sub_gs = gs.clone();
         sub_gs.ctm = matrix.then(&gs.ctm);
         // A form paints inside its `/BBox` only (ISO 32000-2 §8.10.2): a rectangle of the page
-        // unless the matrix turns or shears it.
+        // unless the matrix turns or shears it, and then inside the box around it.
         let bbox = dict.get(b"BBox").map(|o| self.doc.resolve(o)).and_then(|o| {
             let v: Vec<f64> = o.as_array()?.iter().filter_map(|n| self.doc.resolve(n).as_f64()).filter(|n| n.is_finite()).collect();
             <[f64; 4]>::try_from(v).ok()
         });
-        if let Some([x0, y0, x1, y1]) = bbox {
-            let corner = |x, y| <[f64; 2]>::from(sub_gs.ctm.apply(x, y));
-            sub_gs.clip = sub_gs.clip.narrowed(lines_rect(vec![corner(x0, y0), corner(x1, y0), corner(x1, y1), corner(x0, y1)]));
+        if let Some([x0, y0, x1, y1]) = bbox
+            && let PathBox::Box(b) = PathBox::Empty.with(&sub_gs.ctm, Some(&[[x0, y0], [x1, y0], [x1, y1], [x0, y1]]))
+        {
+            sub_gs.clip = sub_gs.clip.narrowed(Some(b));
         }
         let mut sub_stack = Vec::new();
         self.walk_ops(ops(&data), &mut sub_gs, &mut sub_stack, sub_resources, depth + 1, Some(pos))
