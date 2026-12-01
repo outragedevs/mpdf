@@ -392,6 +392,7 @@ pub(crate) fn share_fields_with_originals(dst: &mut Document, page: ObjRef, befo
             split_own_field(dst, &mut slot, original);
             let [parent] = slot;
             replace_kid(dst, &mut list, original, parent)?;
+            replace_calculated(dst, original, parent)?;
             originals.insert(name, parent);
             parent
         } else {
@@ -477,6 +478,48 @@ fn replace_kid(dst: &mut Document, fields: &mut [Object], old: ObjRef, new: ObjR
                 }
             }
         }
+    }
+    Ok(())
+}
+
+/// Put `new` where `old` stands in the form's calculation order (`/AcroForm /CO`, direct or
+/// held in an array object of its own), at the same place. A field that was its own widget and
+/// is split keeps its calculation in the new parent, and `/CO` names the field: left naming
+/// the widget, the entry calculates nothing, and the field runs after every listed one, so a
+/// total that reads it is worked out from its old value.
+fn replace_calculated(dst: &mut Document, old: ObjRef, new: ObjRef) -> Result<(), OrganizeError> {
+    // The order with `new` in the place of `old`, when it names `old` at all.
+    let swapped = |order: &[Object]| {
+        order
+            .iter()
+            .any(|o| o.as_ref() == Some(old))
+            .then(|| order.iter().map(|o| if o.as_ref() == Some(old) { Object::Ref(new) } else { o.clone() }).collect::<Vec<_>>())
+    };
+    let Some(catalog) = dst.root() else { return Ok(()) };
+    let form_ref = dst.get(catalog).as_dict().and_then(|c| c.reference(b"AcroForm"));
+    let form = match form_ref {
+        Some(form) => dst.get(form).as_dict().cloned(),
+        None => dst.get(catalog).as_dict().and_then(|c| c.get(b"AcroForm")).and_then(Object::as_dict).cloned(),
+    };
+    match form.as_ref().and_then(|f| f.get(b"CO")) {
+        Some(Object::Ref(list)) => {
+            if let Some(order) = dst.get(*list).as_array().and_then(|order| swapped(order)) {
+                dst.set(*list, Object::Array(order));
+            }
+        }
+        Some(Object::Array(order)) => {
+            let Some(order) = swapped(order) else { return Ok(()) };
+            match form_ref {
+                Some(form) => dst.update_dict(form, |f| f.set(b"CO".to_vec(), Object::Array(order)))?,
+                None => dst.update_dict(catalog, |c| {
+                    if let Some(Object::Dict(mut f)) = c.get(b"AcroForm").cloned() {
+                        f.set(b"CO".to_vec(), Object::Array(order));
+                        c.set(b"AcroForm".to_vec(), Object::Dict(f));
+                    }
+                })?,
+            }
+        }
+        _ => {}
     }
     Ok(())
 }

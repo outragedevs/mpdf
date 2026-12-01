@@ -390,3 +390,42 @@ fn a_tree_that_cant_be_read_whole_is_not_rewritten() {
     set_template_hidden(&mut doc, "More", false).unwrap();
     assert_eq!(all_entries(&doc, b"Pages").0.len(), 2);
 }
+
+/// A template's field that calculates, and is its own widget, is split when a copy joins it:
+/// the calculation goes to the new parent field, and `/CO` went on naming the widget, which
+/// calculates nothing, so the field ran after every listed calculation and a total reading it
+/// used its old value. `/CO` names the field now, at the place it had, however it is held.
+#[test]
+fn a_calculated_field_that_is_split_keeps_its_place_in_the_order() {
+    let calculated = "<< /FT /Tx /T (Extra) /V (x) /Subtype /Widget /Rect [20 100 180 120] /P 5 0 R /AA << /C 12 0 R >> >>";
+    for (form, order) in [
+        ("<< /Fields [10 0 R 7 0 R 11 0 R] /CO [10 0 R 7 0 R 11 0 R] >>", "null"),
+        ("<< /Fields [10 0 R 7 0 R 11 0 R] /CO 14 0 R >>", "[10 0 R 7 0 R 11 0 R]"),
+    ] {
+        for form_object in [false, true] {
+            let mut bodies: Vec<String> = form_bodies().iter().map(|b| b.to_string()).collect();
+            let entry = if form_object { "13 0 R".to_owned() } else { form.to_owned() };
+            bodies[0] = format!("<< /Type /Catalog /Pages 2 0 R /Names << /Templates 6 0 R >> /AcroForm {entry} >>");
+            bodies[6] = calculated.to_owned();
+            bodies.push("<< /FT /Tx /T (First) /AA << /C 12 0 R >> >>".to_owned());
+            bodies.push("<< /FT /Tx /T (Total) /AA << /C 12 0 R >> >>".to_owned());
+            bodies.push("<< /S /JavaScript /JS (event.value = 1;) >>".to_owned());
+            bodies.push(form.to_owned());
+            bodies.push(order.to_owned());
+            let bodies: Vec<&str> = bodies.iter().map(String::as_str).collect();
+            let mut doc = build(&bodies);
+            spawn_template(&mut doc, "More", 1, false).unwrap();
+            let doc = reopen(&doc);
+            let catalog = doc.get(doc.root().unwrap()).as_dict().cloned().unwrap();
+            let form = doc.resolve(catalog.get(b"AcroForm").unwrap()).as_dict().cloned().unwrap();
+            let order = doc.resolve(form.get(b"CO").unwrap()).as_array().cloned().unwrap();
+            let names: Vec<String> = order.iter().filter_map(Object::as_ref).map(|r| full_name(&doc, r)).collect();
+            assert_eq!(names, ["First", "Extra", "Total"], "form object: {form_object}");
+            // The entry is the field that holds the calculation, not the widget left of it.
+            let field = doc.get(order[1].as_ref().unwrap()).as_dict().cloned().unwrap();
+            assert!(field.contains(b"AA") && field.contains(b"Kids") && !field.contains(b"Subtype"), "form object: {form_object}: {field:?}");
+            let fields = doc.resolve(form.get(b"Fields").unwrap()).as_array().cloned().unwrap();
+            assert_eq!(fields, order, "the form lists the same three fields");
+        }
+    }
+}
