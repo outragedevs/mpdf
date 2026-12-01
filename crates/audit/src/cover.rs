@@ -11,6 +11,15 @@
 //! (other filled paths, slanted or bent strokes, shadings, patterns) is out of scope and
 //! documented as such.
 //!
+//! A rectangle is only reported when all of it is known to be painted solid: what is reported
+//! is read as hidden text, so a paint the walk can't vouch for is left out rather than counted.
+//! That is why the state also holds what can thin a paint out or cut it down, each only as far
+//! as telling "plain" from "not": a dash pattern (`d`, `/D`), a pattern color space
+//! (`cs`/`scn`), a blend mode or soft mask (`/BM`, `/SMask`), and the clipping path (`W`, a
+//! form's `/BBox`, text drawn as a clip). A dashed stroke, a pattern paint and a blended or
+//! masked one are never covers; a paint under a rectangular clip is the part inside it, and
+//! under any other clip it is not counted.
+//!
 //! Paint order: a page's content streams are one stream in pieces (ISO 32000-2 §7.8.2), so they
 //! are parsed joined and walked once with a single graphics state — state set in an earlier
 //! stream (a `cm`, a fill color) is still in force in the later ones. Each rectangle records the
@@ -53,6 +62,46 @@ struct Gs {
     width: f64,
     /// Line cap (`J`, `/LC`): 0 butt, 1 round, 2 projecting square.
     cap: i64,
+    /// A dash pattern is set (`d`, `/D`): a stroke paints its dashes and leaves the gaps.
+    dashed: bool,
+    /// The non-stroking and the stroking color are patterns (or nothing yet, in a pattern
+    /// space), which paint as much of the shape as the pattern does.
+    fill_pattern: bool,
+    stroke_pattern: bool,
+    /// A blend mode other than Normal is set (`/BM`), or a soft mask (`/SMask`): what is painted
+    /// lets what lies under it through.
+    blended: bool,
+    masked: bool,
+    clip: Clip,
+}
+
+/// The clipping path, as far as it decides how much of a rectangle is painted.
+#[derive(Clone, Copy)]
+enum Clip {
+    /// None set here: the page.
+    Open,
+    /// An axis-aligned rectangle, in user space.
+    Rect([f64; 4]),
+    /// Any other shape: how much of a paint shows is not known.
+    Other,
+}
+
+impl Clip {
+    /// This clip narrowed by a further clipping path, a rectangle or (`None`) another shape.
+    fn narrowed(self, by: Option<[f64; 4]>) -> Clip {
+        match (self, by) {
+            (Clip::Other, _) | (_, None) => Clip::Other,
+            (Clip::Open, Some(r)) => Clip::Rect(r),
+            (Clip::Rect(c), Some(r)) => Clip::Rect([c[0].max(r[0]), c[1].max(r[1]), c[2].min(r[2]), c[3].min(r[3])]),
+        }
+    }
+
+    /// The part of `rect` painted under this clip, when that is a rectangle.
+    fn painted(self, rect: [f64; 4]) -> Option<[f64; 4]> {
+        let Clip::Rect(_) = self else { return matches!(self, Clip::Open).then_some(rect) };
+        let Clip::Rect(r) = self.narrowed(Some(rect)) else { return None };
+        (r[2] > r[0] && r[3] > r[1]).then_some(r)
+    }
 }
 
 /// The path under construction, as far as the audit cares about it.
@@ -139,7 +188,21 @@ fn lines_rect(mut pts: Vec<[f64; 2]>) -> Option<[f64; 4]> {
 
 impl Default for Gs {
     fn default() -> Self {
-        Gs { ctm: Matrix::IDENTITY, fill: [0.0, 0.0, 0.0], alpha: 1.0, stroke: [0.0, 0.0, 0.0], stroke_alpha: 1.0, width: 1.0, cap: 0 }
+        Gs {
+            ctm: Matrix::IDENTITY,
+            fill: [0.0, 0.0, 0.0],
+            alpha: 1.0,
+            stroke: [0.0, 0.0, 0.0],
+            stroke_alpha: 1.0,
+            width: 1.0,
+            cap: 0,
+            dashed: false,
+            fill_pattern: false,
+            stroke_pattern: false,
+            blended: false,
+            masked: false,
+            clip: Clip::Open,
+        }
     }
 }
 
@@ -176,6 +239,9 @@ impl<'a> Walker<'a> {
         at_do: Option<(usize, usize)>,
     ) -> Result<(), AuditError> {
         let mut path = Path::Empty;
+        // A clipping path asked for by `W`/`W*`: it takes effect once the path is painted or
+        // ended (ISO 32000-2 §8.5.4). `None` inside: a shape that is no rectangle.
+        let mut clip_next: Option<Option<[f64; 4]>> = None;
         for (i, op) in ops.enumerate() {
             self.bump()?;
             let op = &op;
@@ -211,6 +277,7 @@ impl<'a> Walker<'a> {
                     if let Some(v) = op.num(0).filter(|v| v.is_finite()) {
                         let v = v.clamp(0.0, 1.0);
                         *gs.color(op.op[0] == b'G') = [v, v, v];
+                        *gs.pattern(op.op[0] == b'G') = false;
                     }
                 }
                 b"rg" | b"RG" => {
@@ -218,6 +285,7 @@ impl<'a> Walker<'a> {
                         && [r, g, b].iter().all(|v| v.is_finite())
                     {
                         *gs.color(op.op[0] == b'R') = [r.clamp(0.0, 1.0), g.clamp(0.0, 1.0), b.clamp(0.0, 1.0)];
+                        *gs.pattern(op.op[0] == b'R') = false;
                     }
                 }
                 b"k" | b"K" => {
@@ -227,6 +295,28 @@ impl<'a> Walker<'a> {
                         // Naive CMYK -> RGB; good enough to tell black from white.
                         let (c, m, y, k) = (c.clamp(0.0, 1.0), m.clamp(0.0, 1.0), y.clamp(0.0, 1.0), k.clamp(0.0, 1.0));
                         *gs.color(op.op[0] == b'K') = [(1.0 - c) * (1.0 - k), (1.0 - m) * (1.0 - k), (1.0 - y) * (1.0 - k)];
+                        *gs.pattern(op.op[0] == b'K') = false;
+                    }
+                }
+                // A pattern space paints nothing until a pattern is named, and then what the
+                // pattern paints; any other space paints the shape whole (its color is not
+                // read here: the last `g`/`rg`/`k` stands in).
+                b"cs" | b"CS" => {
+                    let pattern = op.name(0).is_none_or(|name| pattern_space(self.doc, resources, name));
+                    *gs.pattern(op.op[0] == b'C') = pattern;
+                }
+                b"scn" | b"SCN" => {
+                    if op.operands.last().is_some_and(|o| o.as_name().is_some()) {
+                        *gs.pattern(op.op[0] == b'S') = true;
+                    }
+                }
+                // Only `[] phase d` is a solid line. A pattern is not followed along the stroke:
+                // whatever it is, the stroke has gaps, or may have.
+                b"d" => gs.dashed = !op.operands.first().and_then(Object::as_array).is_some_and(|dashes| dashes.is_empty()),
+                // Text drawn as a clip (modes 4 to 7) narrows the clip to its glyphs.
+                b"Tr" => {
+                    if op.num(0).is_some_and(|mode| mode >= 4.0) {
+                        gs.clip = Clip::Other;
                     }
                 }
                 b"w" => {
@@ -247,8 +337,11 @@ impl<'a> Walker<'a> {
                 b"re" => {
                     let rect = op.nums::<4>().and_then(|[x, y, w, h]| {
                         if [x, y, w, h].iter().all(|v| v.is_finite()) && w != 0.0 && h != 0.0 {
-                            let r = gs.ctm.bbox([x.min(x + w), y.min(y + h), x.max(x + w), y.max(y + h)]);
-                            (r[2] > r[0] && r[3] > r[1]).then_some(r)
+                            // By its corners, as a path drawn with `m`/`l` is: under a CTM that
+                            // turns or shears it, it is no rectangle of the page, and its
+                            // bounding box would count the corners it leaves bare.
+                            let corner = |x, y| <[f64; 2]>::from(gs.ctm.apply(x, y));
+                            lines_rect(vec![corner(x, y), corner(x + w, y), corner(x + w, y + h), corner(x, y + h)])
                         } else {
                             None
                         }
@@ -283,26 +376,41 @@ impl<'a> Walker<'a> {
                 b"f" | b"F" | b"f*" | b"B" | b"B*" | b"b" | b"b*" => {
                     let done = std::mem::replace(&mut path, Path::Empty);
                     if matches!(op.op.as_slice(), b"B" | b"B*" | b"b" | b"b*")
-                        && let Some(r) = done.stroked_rect(gs)
-                        && gs.stroke_alpha >= 1.0
+                        && let Some(r) = done.stroked_rect(gs).and_then(|r| gs.stroked(r))
                     {
                         self.out.push(FilledRect { rect: r, rgb: gs.stroke, pos });
                     }
-                    if let Some(r) = done.rect()
-                        && gs.alpha >= 1.0
-                    {
+                    if let Some(r) = done.rect().and_then(|r| gs.filled(r)) {
                         self.out.push(FilledRect { rect: r, rgb: gs.fill, pos });
                     }
+                    gs.clip_to(&mut clip_next);
                 }
                 b"S" | b"s" => {
-                    if let Some(r) = std::mem::replace(&mut path, Path::Empty).stroked_rect(gs)
-                        && gs.stroke_alpha >= 1.0
-                    {
+                    if let Some(r) = std::mem::replace(&mut path, Path::Empty).stroked_rect(gs).and_then(|r| gs.stroked(r)) {
                         self.out.push(FilledRect { rect: r, rgb: gs.stroke, pos });
                     }
+                    gs.clip_to(&mut clip_next);
                 }
-                b"n" => path = Path::Empty,
-                b"c" | b"v" | b"y" | b"W" | b"W*" => path = Path::Other,
+                b"n" => {
+                    path = Path::Empty;
+                    gs.clip_to(&mut clip_next);
+                }
+                b"W" | b"W*" => {
+                    // The clip is the path as it stands, closed: a rectangle, or another shape.
+                    // A path both clipped to and painted is not counted as a cover, as before.
+                    let shape = match &path {
+                        Path::Empty => None,
+                        Path::Rect(r) => Some(Some(*r)),
+                        Path::Lines(pts, _) => Some(lines_rect(pts.clone())),
+                        Path::Other => Some(None),
+                    };
+                    if let Some(shape) = shape {
+                        // Two `W` on one path clip to the same path.
+                        clip_next = Some(shape);
+                        path = Path::Other;
+                    }
+                }
+                b"c" | b"v" | b"y" => path = Path::Other,
                 b"Do" => {
                     if let Some(name) = op.name(0) {
                         if depth >= MAX_DEPTH {
@@ -350,6 +458,16 @@ impl<'a> Walker<'a> {
         // The XObject matrix maps form space into the user space active at `Do`.
         let mut sub_gs = gs.clone();
         sub_gs.ctm = matrix.then(&gs.ctm);
+        // A form paints inside its `/BBox` only (ISO 32000-2 §8.10.2): a rectangle of the page
+        // unless the matrix turns or shears it.
+        let bbox = dict.get(b"BBox").map(|o| self.doc.resolve(o)).and_then(|o| {
+            let v: Vec<f64> = o.as_array()?.iter().filter_map(|n| self.doc.resolve(n).as_f64()).filter(|n| n.is_finite()).collect();
+            <[f64; 4]>::try_from(v).ok()
+        });
+        if let Some([x0, y0, x1, y1]) = bbox {
+            let corner = |x, y| <[f64; 2]>::from(sub_gs.ctm.apply(x, y));
+            sub_gs.clip = sub_gs.clip.narrowed(lines_rect(vec![corner(x0, y0), corner(x1, y0), corner(x1, y1), corner(x0, y1)]));
+        }
         let mut sub_stack = Vec::new();
         self.walk_ops(ops(&data), &mut sub_gs, &mut sub_stack, sub_resources, depth + 1, Some(pos))
     }
@@ -367,11 +485,54 @@ impl Gs {
     fn color(&mut self, stroking: bool) -> &mut [f64; 3] {
         if stroking { &mut self.stroke } else { &mut self.fill }
     }
+
+    /// Whether the stroking or the non-stroking color is a pattern.
+    fn pattern(&mut self, stroking: bool) -> &mut bool {
+        if stroking { &mut self.stroke_pattern } else { &mut self.fill_pattern }
+    }
+
+    /// The part of `rect` a fill of it paints solid, if any: all of what the clip leaves, when
+    /// the paint is an opaque plain color laid over what is under it, and none of it otherwise.
+    fn filled(&self, rect: [f64; 4]) -> Option<[f64; 4]> {
+        if self.alpha >= 1.0 && !self.fill_pattern && !self.blended && !self.masked { self.clip.painted(rect) } else { None }
+    }
+
+    /// The part of `rect` a stroke that spans it paints solid, if any: as [`Gs::filled`], and
+    /// none of it under a dash pattern, whose gaps leave the text in them to be read. The
+    /// pattern is not followed to find the dashes: a stroke with one is never a cover, so no
+    /// text that shows through a gap is ever reported as hidden.
+    fn stroked(&self, rect: [f64; 4]) -> Option<[f64; 4]> {
+        let plain = self.stroke_alpha >= 1.0 && !self.stroke_pattern && !self.blended && !self.masked && !self.dashed;
+        if plain { self.clip.painted(rect) } else { None }
+    }
+
+    /// Put a clipping path asked for by `W` into force, now that its path is ended.
+    fn clip_to(&mut self, asked: &mut Option<Option<[f64; 4]>>) {
+        if let Some(shape) = asked.take() {
+            self.clip = self.clip.narrowed(shape);
+        }
+    }
+}
+
+/// Whether the color space `name` (of `cs`/`CS`) is a pattern space: `/Pattern` itself, or a
+/// resource that is one (`/Pattern`, or `[/Pattern base]` for uncolored patterns).
+fn pattern_space(doc: &Document, resources: &Dict, name: &[u8]) -> bool {
+    if name == b"Pattern" {
+        return true;
+    }
+    let spaces = resources.get(b"ColorSpace").map(|o| doc.resolve(o));
+    let space = spaces.as_deref().and_then(Object::as_dict).and_then(|d| d.get(name)).map(|o| doc.resolve(o));
+    match space.as_deref() {
+        Some(Object::Array(a)) => a.first().map(|o| doc.resolve(o)).is_some_and(|o| o.as_name() == Some(b"Pattern")),
+        Some(o) => o.as_name() == Some(b"Pattern"),
+        None => false,
+    }
 }
 
 /// Apply what a named ExtGState sets of the state tracked here: the non-stroking and stroking
-/// alphas (`/ca`, `/CA`), the line width (`/LW`) and the line cap (`/LC`). A key it leaves out
-/// keeps its value.
+/// alphas (`/ca`, `/CA`), the line width (`/LW`), the line cap (`/LC`), the dash pattern (`/D`)
+/// and whether paints are blended or masked (`/BM`, `/SMask`). A key it leaves out keeps its
+/// value.
 fn ext_state(doc: &Document, resources: &Dict, name: &[u8], gs: &mut Gs) {
     // Borrowed, not copied: a `gs` must not cost the size of the whole ExtGState table.
     let states = resources.get(b"ExtGState").map(|o| doc.resolve(o));
@@ -389,6 +550,20 @@ fn ext_state(doc: &Document, resources: &Dict, name: &[u8], gs: &mut Gs) {
     }
     if let Some(c) = num(b"LC").filter(|c| [0.0, 1.0, 2.0].contains(c)) {
         gs.cap = c as i64;
+    }
+    let entry = |key: &[u8]| state.get(key).map(|o| doc.resolve(o));
+    // `[dashes phase]`: solid only when the dashes are an empty array, as for `d`.
+    if let Some(d) = entry(b"D") {
+        let dashes = d.as_array().and_then(|a| a.first()).map(|o| doc.resolve(o));
+        gs.dashed = !dashes.as_deref().and_then(Object::as_array).is_some_and(|dashes| dashes.is_empty());
+    }
+    // Normal (and its old name) lays the paint over what is under it; every other mode, and a
+    // list of modes, mixes the two. A soft mask thins the paint out wherever it is not white.
+    if let Some(mode) = entry(b"BM") {
+        gs.blended = !mode.as_name().is_some_and(|n| n == b"Normal" || n == b"Compatible");
+    }
+    if let Some(mask) = entry(b"SMask") {
+        gs.masked = mask.as_name() != Some(b"None");
     }
 }
 

@@ -1164,3 +1164,157 @@ fn every_finding_record_counts_against_the_output_bound() {
     let short = crate::Limits { covered_text: 3 * one - 1, ..exact };
     assert!(matches!(crate::audit(&doc, short), Err(crate::AuditError::TooMuchOutput)));
 }
+
+const IBAN_LINE: &[u8] = b"BT /F1 14 Tf 72 700 Td (IBAN IT60X0542811101000000123456) Tj ET\n";
+/// A thick black stroke along [`IBAN_LINE`], and a black rectangle on it: each a cover.
+const MARKER: &str = "0 G 20 w 70 705 m 400 705 l S\n";
+const BOX: &str = "0 g 70 695 330 20 re f\n";
+
+/// The rectangles reported on a page of [`IBAN_LINE`] followed by `cover`, with `states` as
+/// `/GS1` and `/GS2`.
+fn covers_found(cover: &str, states: [&str; 2]) -> Vec<[f64; 4]> {
+    let content = [IBAN_LINE, cover.as_bytes()].concat();
+    audit_redactions(&open(page_with_states(&content, states))).expect("audit must run").into_iter().map(|f| f.rect).collect()
+}
+
+/// A dashed stroke paints its dashes and leaves the gaps: the text in them is read, so the
+/// stroke is no cover. It used to count as the solid rectangle of its whole length, and text
+/// anyone could read was reported as hidden. The pattern is not followed: a stroke with any
+/// dash pattern is not a cover; only the solid line (`[] 0 d`, the default) is.
+#[test]
+fn a_dashed_stroke_is_not_a_cover() {
+    let none = ["<< >>", "<< >>"];
+    let whole = [[70.0, 695.0, 400.0, 715.0]];
+    assert_eq!(covers_found(MARKER, none), whole);
+    for dashed in ["[3 30] 0 d", "[1] 0 d", "[40 2] 7 d", "[0 0] 0 d"] {
+        assert!(covers_found(&format!("{dashed} {MARKER}"), none).is_empty(), "{dashed}");
+        assert!(covers_found(&format!("{dashed} 0 G 20 w 70 705 m 400 705 l B\n"), none).is_empty(), "{dashed}, filled and stroked");
+        // Solid again, by `d` or by leaving the state the dashes were set in.
+        assert_eq!(covers_found(&format!("{dashed} [] 0 d {MARKER}"), none), whole, "{dashed}");
+        assert_eq!(covers_found(&format!("q {dashed} Q {MARKER}"), none), whole, "{dashed}");
+        // A fill has no dashes.
+        assert_eq!(covers_found(&format!("{dashed} {BOX}"), none), whole, "{dashed}");
+    }
+    // The same from an ExtGState's `/D`, which a later one without `/D` leaves in force.
+    assert!(covers_found(&format!("/GS1 gs /GS2 gs {MARKER}"), ["<< /D [[3 30] 0] >>", "<< /LW 20 >>"]).is_empty());
+    assert_eq!(covers_found(&format!("/GS1 gs /GS2 gs {MARKER}"), ["<< /D [[3 30] 0] >>", "<< /D [[] 0] >>"]), whole);
+    // Inside a form the dashes of the page are still set.
+    let mut b = Builder::new();
+    b.add("<< /Type /Catalog /Pages 2 0 R >>");
+    b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> /XObject << /X 6 0 R >> >> >>");
+    b.add_stream(&[IBAN_LINE, b"[3 30] 0 d /X Do\n"].concat());
+    b.add(FONT);
+    b.add_stream_with(MARKER.as_bytes(), "/Type /XObject /Subtype /Form /BBox [0 0 612 792]");
+    assert!(audit_redactions(&open(b.build())).expect("audit must run").is_empty());
+}
+
+/// A pattern paints as much of a shape as the pattern does (a hatch leaves most of it bare), so
+/// a fill or a stroke with one is no cover: its color was never read, and the last plain color
+/// stood in for it.
+#[test]
+fn a_pattern_paint_is_not_a_cover() {
+    let none = ["<< >>", "<< >>"];
+    let whole = [[70.0, 695.0, 400.0, 715.0]];
+    for (pattern, shape) in [
+        ("/Pattern cs /P1 scn", "70 695 330 20 re f"),
+        ("/Pattern cs", "70 695 330 20 re f"),
+        ("0 g /Pattern cs 0.2 0.2 0.2 /P1 scn", "70 695 330 20 re f"),
+        ("/Pattern CS /P1 SCN", "20 w 70 705 m 400 705 l S"),
+    ] {
+        assert!(covers_found(&format!("{pattern} {shape}\n"), none).is_empty(), "{pattern}");
+        // A plain color set after it paints the shape whole again; the other paint is its own.
+        assert_eq!(covers_found(&format!("{pattern} 0 g 0 G {shape}\n"), none), whole, "{pattern}");
+        assert_eq!(covers_found(&format!("q {pattern} Q {shape}\n"), none), whole, "{pattern}");
+    }
+    assert_eq!(covers_found(&format!("/Pattern CS /P1 SCN {BOX}"), none), whole, "a stroking pattern does not thin a fill");
+    assert_eq!(covers_found(&format!("/Pattern cs /P1 scn {MARKER}"), none), whole, "nor a fill pattern a stroke");
+    // A pattern space named through the resources.
+    let mut b = Builder::new();
+    b.add("<< /Type /Catalog /Pages 2 0 R >>");
+    b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    b.add(
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> /ColorSpace << /Hatch [/Pattern /DeviceGray] /Plain /DeviceGray >> >> >>",
+    );
+    b.add_stream(&[IBAN_LINE, b"/Hatch cs 70 695 330 20 re f /Plain cs 70 695 330 20 re f\n"].concat());
+    b.add(FONT);
+    assert_eq!(audit_redactions(&open(b.build())).expect("audit must run").len(), 1, "the plain one alone");
+}
+
+/// A paint that is blended with what is under it (any `/BM` but Normal) or thinned by a soft
+/// mask (`/SMask`) lets the text through, at full `/ca` too: it is no cover.
+#[test]
+fn a_blended_or_masked_paint_is_not_a_cover() {
+    let whole = [[70.0, 695.0, 400.0, 715.0]];
+    for state in ["<< /BM /Screen >>", "<< /BM /Multiply >>", "<< /BM [/Darken /Normal] >>", "<< /SMask << /Type /Mask /S /Alpha >> >>"] {
+        for cover in [BOX, MARKER] {
+            assert!(covers_found(&format!("/GS1 gs {cover}"), [state, "<< >>"]).is_empty(), "{state}");
+            // A later ExtGState that names neither leaves it set; one that resets it clears it.
+            assert!(covers_found(&format!("/GS1 gs /GS2 gs {cover}"), [state, "<< /LW 20 >>"]).is_empty(), "{state}");
+            assert_eq!(covers_found(&format!("/GS1 gs /GS2 gs {cover}"), [state, "<< /BM /Normal /SMask /None >>"]), whole, "{state}");
+            assert_eq!(covers_found(&format!("q /GS1 gs Q {cover}"), [state, "<< >>"]), whole, "{state}");
+        }
+    }
+    assert_eq!(covers_found(&format!("/GS1 gs {BOX}"), ["<< /BM /Compatible /SMask /None >>", "<< >>"]), whole);
+}
+
+/// A paint shows inside the clipping path only. Under a rectangular clip the cover is the part
+/// of the rectangle inside it; under a clip of any other shape (a path that is no rectangle,
+/// text drawn as a clip) it is not counted, since how much of it shows is not known. The
+/// rectangle used to be reported whole, however little of it the clip let through.
+#[test]
+fn a_clipped_paint_covers_only_what_the_clip_leaves() {
+    let none = ["<< >>", "<< >>"];
+    let whole = [[70.0, 695.0, 400.0, 715.0]];
+    for cover in [BOX, MARKER] {
+        // A clip well away from the text: nothing is painted over it.
+        assert!(covers_found(&format!("10 10 5 5 re W n {cover}"), none).is_empty());
+        assert!(covers_found(&format!("10 10 m 15 10 l 15 15 l 10 15 l h W* n {cover}"), none).is_empty());
+        // A sliver of the first letter, and two clips that meet nowhere.
+        assert!(covers_found(&format!("70 695 3 20 re W n {cover}"), none).is_empty());
+        assert!(covers_found(&format!("0 0 300 792 re W n 310 0 300 792 re W n {cover}"), none).is_empty());
+        // A clip around it changes nothing; one across it leaves the part inside.
+        assert_eq!(covers_found(&format!("0 0 612 792 re W n {cover}"), none), whole);
+        assert_eq!(covers_found(&format!("0 0 200 792 re W n {cover}"), none), [[70.0, 695.0, 200.0, 715.0]]);
+        assert_eq!(covers_found(&format!("0 0 200 792 re W n 100 0 512 792 re W n {cover}"), none), [[100.0, 695.0, 200.0, 715.0]]);
+        // A shape that is no rectangle: not counted, though its box holds the cover.
+        assert!(covers_found(&format!("0 600 m 612 600 l 612 792 l h W n {cover}"), none).is_empty());
+        assert!(covers_found(&format!("0 600 m 612 600 l 612 792 l h W n 0 0 612 792 re W n {cover}"), none).is_empty());
+        assert!(covers_found(&format!("BT /F1 14 Tf 7 Tr 72 700 Td (X) Tj ET {cover}"), none).is_empty());
+        // The clip goes with the state it was set in, and is in force only once its path ends.
+        assert_eq!(covers_found(&format!("q 10 10 5 5 re W n Q {cover}"), none), whole);
+        assert!(covers_found(&format!("q 10 10 5 5 re W n {cover} Q"), none).is_empty());
+    }
+    // A form paints inside its `/BBox` only, placed by its matrix and the CTM.
+    let form = |bbox: &str, call: &str| {
+        let mut b = Builder::new();
+        b.add("<< /Type /Catalog /Pages 2 0 R >>");
+        b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+        b.add(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> /XObject << /X 6 0 R >> >> >>",
+        );
+        b.add_stream(&[IBAN_LINE, call.as_bytes()].concat());
+        b.add(FONT);
+        b.add_stream_with(BOX.as_bytes(), &format!("/Type /XObject /Subtype /Form /BBox {bbox}"));
+        audit_redactions(&open(b.build())).expect("audit must run").into_iter().map(|f| f.rect).collect::<Vec<_>>()
+    };
+    assert_eq!(form("[0 0 612 792]", "/X Do\n"), whole);
+    assert!(form("[0 0 5 5]", "/X Do\n").is_empty());
+    assert_eq!(form("[0 0 200 792]", "/X Do\n"), [[70.0, 695.0, 200.0, 715.0]]);
+    assert_eq!(form("[0 0 200 792]", "q 1 0 0 1 10 0 cm /X Do Q\n"), [[80.0, 695.0, 210.0, 715.0]]);
+    assert!(form("[0 0 612 792]", "10 10 5 5 re W n /X Do\n").is_empty(), "the page's clip holds inside the form");
+}
+
+/// `re` under a CTM that turns it is no rectangle of the page: it used to count as its bounding
+/// box, bare corners and all, where the same shape drawn with `m`/`l` did not count.
+#[test]
+fn a_turned_re_rectangle_is_not_a_cover() {
+    let content = |cover: &str| [&b"BT /F1 24 Tf 100 700 Td (SECRET DATA 123) Tj ET\n0 g\n"[..], cover.as_bytes()].concat();
+    let found = |cover: &str| audit_redactions(&open(one_page(&content(cover), ""))).expect("audit must run").len();
+    assert_eq!(found("100 688 220 32 re f\n"), 1);
+    assert_eq!(found("q 0.9962 0.0872 -0.0872 0.9962 62.15 -15.63 cm 100 688 220 32 re f Q\n"), 0, "turned 5 degrees");
+    assert_eq!(found("q 0.7071 0.7071 -0.7071 0.7071 0 0 cm 500 300 400 400 re f Q\n"), 0, "turned 45 degrees");
+    // A quarter turn and a mirror still make a rectangle of the page.
+    assert_eq!(found("q 0 1 -1 0 0 0 cm 688 -320 32 220 re f Q\n"), 1);
+    assert_eq!(found("q -1 0 0 1 0 0 cm -320 688 220 32 re f Q\n"), 1);
+}
