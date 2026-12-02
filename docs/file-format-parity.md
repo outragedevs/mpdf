@@ -42,7 +42,7 @@ features total).
 | XDP opened as a document | R | none | none | Acrobat opens `.xdp` as a document type |
 | CSV / tab-delimited form data | W (merge to spreadsheet) | R W; merge to spreadsheet | good | `form.merge-to-spreadsheet` |
 | Comment summary (PDF) | W | W (comments only layout) | basic | `comment.summarize` partial |
-| Measurement CSV | W | W | good | `comment.measure-export` |
+| Measurement CSV | W | no | none | removed from mPDF on purpose (`why/removed-features.md`) |
 | Compare report (PDF) | W | W | good | `misc.compare-report` |
 | Action Wizard sequences (`.sequ`) | R W | own JSON actions; no `.sequ` | none for `.sequ` | `misc.action-wizard-*` |
 | Security settings (`.acrobatsecuritysettings`), `.apf` profiles, `.secstore` | R W | none | none | out of scope unless asked |

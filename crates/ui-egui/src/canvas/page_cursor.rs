@@ -152,7 +152,6 @@ mod tests {
             QuickTool::Hand,
             QuickTool::Comment(CommentTool::Rectangle),
             QuickTool::Comment(CommentTool::Highlight),
-            QuickTool::Measure(crate::measure_ui::Tool::Distance),
             QuickTool::Crop,
             QuickTool::EnhanceCamera,
             QuickTool::Fill(FillTool::Signature),
@@ -173,7 +172,6 @@ mod tests {
                 QuickTool::Select
                 | QuickTool::Hand
                 | QuickTool::Comment(_)
-                | QuickTool::Measure(_)
                 | QuickTool::Crop
                 | QuickTool::EnhanceCamera
                 | QuickTool::Fill(_)

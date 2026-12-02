@@ -11,7 +11,6 @@ workspace = true
 [dependencies]
 craft-docpath = { workspace = true }
 craft-image-codecs = { workspace = true }
-pdfcraft-measure = { workspace = true }
 image = { version = "0.25", default-features = false }
 pdfcraft-render = { workspace = true }
 pdfcraft-cos = { workspace = true }

@@ -61,7 +61,6 @@ pub enum QuickTool {
     Hand,
     /// A commenting tool (Add comments).
     Comment(comments::CommentTool),
-    Measure(measure_ui::Tool),
     /// Crop pages by dragging a rectangle.
     Crop,
     /// Scan & OCR ▸ Enhance ▸ Camera image: drag four corners, then Enhance page.

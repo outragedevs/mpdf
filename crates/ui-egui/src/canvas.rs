@@ -731,7 +731,6 @@ pub struct DocView {
     pub block_drag: Option<crate::edit_text_ui::BlockDrag>,
     /// Commenting state: selected comment, gestures, composer.
     pub comments: crate::comments::CommentView,
-    pub measure: crate::measure_ui::MeasureView,
     /// Form filling state: the focused field.
     pub forms: crate::forms_ui::FormView,
     /// Prepare a form: the selected field and the gesture in progress.
@@ -1199,7 +1198,6 @@ impl DocView {
             pan_hold_until: 0.0,
             slow_pages: HashSet::new(),
             comments: crate::comments::CommentView::from_info(info),
-            measure: Default::default(),
             forms: Default::default(),
             prepare: Default::default(),
             calc_order: Default::default(),
@@ -3182,7 +3180,6 @@ fn tool_selects_text(tool: QuickTool, preparing: bool) -> bool {
         QuickTool::Select => !preparing,
         QuickTool::Redact | QuickTool::ColumnSelect => true,
         QuickTool::Hand
-        | QuickTool::Measure(_)
         | QuickTool::Crop
         | QuickTool::EnhanceCamera
         | QuickTool::Fill(_)

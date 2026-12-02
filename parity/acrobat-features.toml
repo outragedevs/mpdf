@@ -4142,7 +4142,7 @@ milestone = "M5"
 status = "shipped"
 commands = []
 tools = ["comment_add"]
-evidence = ["crates/measure/src/tests.rs::ortho_holds_a_vertex_level_or_plumb_with_the_last", "crates/ui-egui/tests/it/comments.rs::shift_holds_new_lines_and_sides_level_or_plumb", "crates/ui-egui/tests/it/comments.rs::the_rubber_band_shows_the_closing_side_with_shift_held", "crates/ui-egui/tests/it/comments.rs::line_ends_are_dragged_to_change_length_and_angle", "crates/automation/tests/it/automation.rs::lines_and_corners_are_held_level_or_plumb_through_the_tool"]
+evidence = ["crates/annot/src/tests.rs::ortho_holds_a_vertex_level_or_plumb_with_the_last", "crates/ui-egui/tests/it/comments.rs::shift_holds_new_lines_and_sides_level_or_plumb", "crates/ui-egui/tests/it/comments.rs::the_rubber_band_shows_the_closing_side_with_shift_held", "crates/ui-egui/tests/it/comments.rs::line_ends_are_dragged_to_change_length_and_angle", "crates/automation/tests/it/automation.rs::lines_and_corners_are_held_level_or_plumb_through_the_tool"]
 notes = "With Shift held, a new line or arrow runs level or plumb from where it starts, whichever is nearer to the pointer (a CAD drawing's ortho mode), and each new side of connected lines, a polygon or a cloud from the corner before, the rubber band included. Over the first corner, where a click closes a polygon or cloud, the closing side runs straight to that corner, Shift or not. A dragged end or corner of a drawn one is held the same way (comment.reshape). Acrobat holds lines to 45° steps instead; on drawings and plans the level and plumb lines are the ones wanted. Headless: comment_add `ortho`. Measuring tools keep their 45° steps."
 
 [[feature]]
@@ -4451,11 +4451,11 @@ title = "Distance measuring tool"
 area = "E"
 tier = "P2"
 milestone = "M12"
-status = "partial"
-commands = ["measure.distance"]
-tools = ["measure_distance"]
-evidence = ["crates/automation/tests/it/automation.rs::measurements_calibrate_draw_save_reopen_and_export", "crates/measure/src/tests.rs::calibrated_lengths_concave_areas_and_axis_scales", "crates/ui-egui/tests/it/control.rs::measurement_tools_draw_live_calibrate_save_and_export", "crates/ui-egui/tests/it/control.rs::a_plan_scale_picked_or_typed_applies_at_once", "crates/ui-egui/src/tools/measure_ui.rs::typed_ratios_are_read_leniently"]
-notes = "Two-point distance annotations with saved numeric captions and rectilinear scales. Partial: only single-unit decimal formats; compound (ft-in) and fractional formats are not supported (listed as unsupported, data kept), no leader lines or caption placement options, geospatial scales unsupported, and interop with Acrobat-authored measurements (reading theirs, Acrobat reading ours) is untested."
+status = "na"
+commands = []
+tools = []
+evidence = []
+notes = "Removed from mPDF on purpose (owner's decision, 2026-12-01; why/removed-features.md): the measuring tools are gone; measurement annotations in a PDF still show and are saved unchanged."
 
 [[feature]]
 id = "comment.measure-perimeter"
@@ -4463,11 +4463,11 @@ title = "Perimeter measuring tool"
 area = "E"
 tier = "P2"
 milestone = "M12"
-status = "shipped"
-commands = ["measure.perimeter"]
-tools = ["measure_perimeter"]
-evidence = ["crates/automation/tests/it/automation.rs::measurements_calibrate_draw_save_reopen_and_export", "crates/measure/src/tests.rs::calibrated_lengths_concave_areas_and_axis_scales", "crates/ui-egui/tests/it/control.rs::measurement_tools_draw_live_calibrate_save_and_export"]
-notes = "Connected-line lengths with click vertices and double-click/Enter finish. Repeat the first point to include a closing edge. Saved standard PolyLineDimension annotations."
+status = "na"
+commands = []
+tools = []
+evidence = []
+notes = "Removed from mPDF on purpose (owner's decision, 2026-12-01; why/removed-features.md): the measuring tools are gone; measurement annotations in a PDF still show and are saved unchanged."
 
 [[feature]]
 id = "comment.measure-area"
@@ -4475,11 +4475,11 @@ title = "Area measuring tool"
 area = "E"
 tier = "P2"
 milestone = "M12"
-status = "shipped"
-commands = ["measure.area"]
-tools = ["measure_area"]
-evidence = ["crates/automation/tests/it/automation.rs::measurements_calibrate_draw_save_reopen_and_export", "crates/measure/src/tests.rs::calibrated_lengths_concave_areas_and_axis_scales", "crates/ui-egui/tests/it/control.rs::measurement_tools_draw_live_calibrate_save_and_export"]
-notes = "Simple polygon areas, including concave boundaries and either winding. Self-intersecting boundaries are refused. Saved PolygonDimension annotations; no 3D surface measurement."
+status = "na"
+commands = []
+tools = []
+evidence = []
+notes = "Removed from mPDF on purpose (owner's decision, 2026-12-01; why/removed-features.md): the measuring tools are gone; measurement annotations in a PDF still show and are saved unchanged."
 
 [[feature]]
 id = "comment.measure-scale"
@@ -4487,11 +4487,11 @@ title = "Scale ratio and calibration per viewport"
 area = "E"
 tier = "P2"
 milestone = "M12"
-status = "partial"
-commands = ["measure.scale"]
-tools = ["measure_scale"]
-evidence = ["crates/measure/src/tests.rs::viewport_precedence_first_point_user_unit_and_roundtrip", "crates/measure/src/tests.rs::coordinates_roundtrip_for_crop_rotation_and_user_unit", "crates/automation/tests/it/automation.rs::measurements_calibrate_draw_save_reopen_and_export", "crates/ui-egui/tests/it/control.rs::measurement_tools_draw_live_calibrate_save_and_export"]
-notes = "Persistent rectangular viewports with last-containing-viewport precedence, numeric scale and two-point calibration. First vertex selects the scale; prior annotations retain theirs. Partial: single-unit decimal rectilinear scales only; compound (ft-in), fractional and differing distance units can't be authored or imported, no viewport editing/removal UI, and interop with Acrobat's scale ratio dialog and its saved viewports is untested."
+status = "na"
+commands = []
+tools = []
+evidence = []
+notes = "Removed from mPDF on purpose (owner's decision, 2026-12-01; why/removed-features.md): the measuring tools are gone; measurement annotations in a PDF still show and are saved unchanged."
 
 [[feature]]
 id = "comment.measure-snap"
@@ -4499,11 +4499,11 @@ title = "Snap to paths, endpoints, midpoints and intersections"
 area = "E"
 tier = "P2"
 milestone = "M12"
-status = "shipped"
-commands = ["measure.snap"]
-tools = ["measure_snap"]
-evidence = ["crates/automation/tests/it/automation.rs::measurement_snap_tool_covers_all_targets", "crates/measure/src/tests.rs::nested_forms_transforms_curves_and_cycles_are_bounded", "crates/measure/src/tests.rs::snap_paths_endpoints_midpoints_and_intersections"]
-notes = "Paths, endpoints, midpoints and intersections of painted vector geometry, including transformed Form XObjects. Cubics flattened to 0.2 user units. Bounded extraction and dense-intersection limits are reported. Raster/text outlines, clipping and optional-content visibility are not interpreted."
+status = "na"
+commands = []
+tools = []
+evidence = []
+notes = "Removed from mPDF on purpose (owner's decision, 2026-12-01; why/removed-features.md): the measuring tools are gone; measurement annotations in a PDF still show and are saved unchanged."
 
 [[feature]]
 id = "comment.measure-info-panel"
@@ -4511,11 +4511,11 @@ title = "Measurement info panel"
 area = "E"
 tier = "P2"
 milestone = "M12"
-status = "shipped"
-commands = ["measure.info"]
-tools = ["measure_info", "measure_list"]
-evidence = ["crates/automation/tests/it/automation.rs::measurements_calibrate_draw_save_reopen_and_export", "crates/ui-egui/tests/it/control.rs::measurement_tools_draw_live_calibrate_save_and_export"]
-notes = "Live value, units, X/Y deltas, angle and selected scale while drawing; saved measurements can be selected from the panel. Rectilinear 2D readings only."
+status = "na"
+commands = []
+tools = []
+evidence = []
+notes = "Removed from mPDF on purpose (owner's decision, 2026-12-01; why/removed-features.md): the measuring tools are gone; measurement annotations in a PDF still show and are saved unchanged."
 
 [[feature]]
 id = "comment.measure-export"
@@ -4523,11 +4523,11 @@ title = "Export measurements as CSV"
 area = "E"
 tier = "P3"
 milestone = "M12"
-status = "shipped"
-commands = ["measure.export"]
-tools = ["measure_export"]
-evidence = ["crates/automation/tests/it/automation.rs::measurements_calibrate_draw_save_reopen_and_export", "crates/measure/src/tests.rs::measurement_csv_quotes_newlines_and_blocks_formula_cells", "crates/ui-egui/tests/it/control.rs::measurement_tools_draw_live_calibrate_save_and_export"]
-notes = "Atomic CSV export of page, annotation index, type, numeric value, unit, label, author and scale. Quotes embedded delimiters and prefixes spreadsheet formula triggers."
+status = "na"
+commands = []
+tools = []
+evidence = []
+notes = "Removed from mPDF on purpose (owner's decision, 2026-12-01; why/removed-features.md): the measuring tools are gone; measurement annotations in a PDF still show and are saved unchanged."
 
 [[feature]]
 id = "comment.geospatial"

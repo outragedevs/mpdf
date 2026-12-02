@@ -63,7 +63,6 @@ const PICKERS: &[&str] = &[
     "form.merge_data",
     "export.docx",
     "export.rtf",
-    "measure.export",
 ];
 
 #[test]

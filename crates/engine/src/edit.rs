@@ -6,7 +6,7 @@ use crate::{
     AddedContent, AddedText, Background, BorderShape, BoxSpec, EditError, FieldProps, FieldValue, FillMark, Hairlines, HeaderFooter, Hidden,
     ImageEdit, InitialView, Label, LineEnding, LinkAction, LinkStyle, MarkFile, MarkKind, Markup, NewAnnotation, NewField, NoteIcon, ObjectTarget,
     PageBox, PrinterMarks, Protection, ReviewState, Rgb, Shape, Standard, Style, TabOrder, Watermark, a11y, copy_image, decode_data_file,
-    embed_image, field_table, fit_picture, image_content_type, is_xfa_data_file, js, mark_source, measure, strip_xfa, unrestricted, xfa,
+    embed_image, field_table, fit_picture, image_content_type, is_xfa_data_file, js, mark_source, strip_xfa, unrestricted, xfa,
     xfa_after_data_change,
 };
 
@@ -152,15 +152,6 @@ pub enum Edit {
         style: pdfcraft_organize::LabelStyle,
         prefix: String,
         first: u32,
-    },
-    /// Add a calibrated distance, perimeter or area annotation.
-    AddMeasurement(measure::NewMeasurement),
-    /// Store a drawing scale for a rectangular viewport (PDF user space).
-    SetMeasurementScale {
-        page: usize,
-        bbox: [f64; 4],
-        name: String,
-        scale: measure::Scale,
     },
     /// Add a comment (sticky note, highlight, shape, drawing, text box…).
     AddAnnotation(NewAnnotation),

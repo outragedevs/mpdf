@@ -23,6 +23,11 @@ the automation tools, the tests and the parity claims. Removed so far:
   mPDF can't convert. Images of these kinds inside a PDF still show, print and save unchanged, and
   an XFA form still shows a GIF its data holds. A JPEG 2000 picture PdfCraft added earlier still
   copies and pastes within its own document, but not into another.
+- **Measuring.** The distance, perimeter and area tools, drawing scales, snapping, the
+  measurement panel, CSV export and the `measure_*` tools are gone, with the `pdfcraft-measure`
+  crate. Measurement annotations another program made still show, can be moved, restyled or
+  deleted like other comments, and are saved unchanged. Shift still holds a line or polygon level
+  or plumb while drawing a comment.
 
 **Why:** every feature is code to review, dependencies to update and behaviour to keep working on
 the office's servers. A feature nobody uses only costs that.

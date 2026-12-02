@@ -1090,8 +1090,8 @@ mod tests {
             .into_bytes()
     }
 
-    /// What else a view holds on the second page: a note being written, a cloud begun, points
-    /// being measured, Camera image's corners, the page selected in the grid, and a link and an
+    /// What else a view holds on the second page: a note being written, a cloud begun, Camera
+    /// image's corners, the page selected in the grid, and a link and an
     /// added item selected.
     fn hold_more(view: &mut crate::DocView) {
         use crate::comments::{CommentTool, Composer, ComposerKind, Gesture};
@@ -1099,8 +1099,6 @@ mod tests {
         view.comments.gesture = Some(Gesture::Draw { page: 1, tool: CommentTool::Cloud, points: vec![[10.0, 10.0], [30.0, 20.0]] });
         view.comments.paste_request = Some((1, [5.0, 5.0]));
         view.comments.selected = Some((1, 1));
-        view.measure.page = Some(1);
-        view.measure.points = vec![[1.0, 2.0]];
         view.camera = Some(crate::camera_ui::CameraQuad::inset(1, 200.0, 300.0));
         view.selected = [1].into();
         view.links.selected = Some((1, 0));
@@ -1115,12 +1113,7 @@ mod tests {
             _ => None,
         };
         (
-            vec![
-                view.comments.composer.as_ref().filter(|c| c.text == "typed composer").map(|c| c.page),
-                drawn,
-                view.measure.page.filter(|_| view.measure.points.len() == 1),
-                view.camera.map(|q| q.page),
-            ],
+            vec![view.comments.composer.as_ref().filter(|c| c.text == "typed composer").map(|c| c.page), drawn, view.camera.map(|q| q.page)],
             vec![
                 view.comments.paste_request.map(|r| r.0),
                 view.comments.selected.map(|k| k.0),
@@ -1242,7 +1235,7 @@ mod tests {
                 assert!(view.stranded.is_empty(), "{what}: nothing lost its place: {:?}", view.stranded);
                 assert_eq!(pages_typed_on(&app, id), [now; 6], "{what}");
                 let (held, selected) = pages_held_on(view);
-                assert_eq!(held, [now; 4], "{what}");
+                assert_eq!(held, [now; 3], "{what}");
                 // A selection is made anew by the edit, or goes; it is never on another page.
                 if what.contains("script") || what.contains("tool") {
                     let expected = if through == 0 { [now; 5] } else { [None; 5].map(|_: Option<()>| None) };
@@ -1280,7 +1273,7 @@ mod tests {
                 assert_eq!(second_page(&app, id), None, "{what}");
                 assert_eq!(pages_typed_on(&app, id), [None; 6], "{what}");
                 let (held, selected) = pages_held_on(&app.views[0]);
-                assert_eq!((held, selected), (vec![None; 4], vec![None; 5]), "{what}");
+                assert_eq!((held, selected), (vec![None; 3], vec![None; 5]), "{what}");
                 let mut aside: Vec<&str> = app.views[0].stranded.iter().map(|s| s.text.as_str()).collect();
                 aside.sort_unstable();
                 // A hidden page's field is still in the form, and is what its typing goes to.
@@ -1352,7 +1345,7 @@ mod tests {
             assert!(at.is_some() && at != second_page(&app, id), "{what}: the number is another page's now ({at:?})");
             // Everything is on the page it was typed on, and nothing is on that other page.
             assert_eq!(pages_typed_on(&app, id), [second_page(&app, id); 6], "{what}");
-            assert_eq!(pages_held_on(&app.views[0]).0, [second_page(&app, id); 4], "{what}");
+            assert_eq!(pages_held_on(&app.views[0]).0, [second_page(&app, id); 3], "{what}");
             assert!(app.views[0].stranded.is_empty(), "{what}");
             // The field is the one called `f2`, on its own page.
             assert_eq!((draft(&app, 0), pages_typed_on(&app, id)[0]), (Some(TYPED[0]), second_page(&app, id)), "{what}");
@@ -1378,7 +1371,7 @@ mod tests {
                 let now = second_page(&app, id);
                 assert_eq!(now, Some(usize::from(!moved)), "{what}");
                 assert_eq!(pages_typed_on(&app, id), [now; 6], "{what}");
-                assert_eq!(pages_held_on(&app.views[0]).0, [now; 4], "{what}");
+                assert_eq!(pages_held_on(&app.views[0]).0, [now; 3], "{what}");
                 assert!(app.views[0].stranded.is_empty(), "{what}");
             }
         }

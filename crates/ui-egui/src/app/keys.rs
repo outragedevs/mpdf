@@ -122,8 +122,7 @@ impl PdfCraftApp {
     /// - a press held on the pages, which Escape cancels with whatever it was dragging, drawing,
     ///   moving or selecting (`canvas::cancel_on_escape`);
     /// - the fields selected in Prepare a form and its area selection (`prepare::keys`), the
-    ///   selected added text or image (`content_ui::keys`), a measurement begun
-    ///   (`measure_ui::page_input`);
+    ///   selected added text or image (`content_ui::keys`);
     /// - a comment or Fill & Sign tool, which Escape drops for Select (`comments::keys`).
     ///
     /// The page grid (Organize) has its own keys and none of the above: there Escape drops the
@@ -156,13 +155,10 @@ impl PdfCraftApp {
             && view.content.draft.is_none()
             && !(self.quick_tool == QuickTool::EditText && view.image_selection.is_some())
             && !canvas::waiting(&view.pending_edit).iter().any(|e| matches!(e, pdfcraft_engine::Edit::EditPageImage { .. }));
-        let measuring =
-            matches!(self.quick_tool, QuickTool::Measure(_)) && !view.measure.points.is_empty() && doc.is_some_and(|d| d.allows_annotation());
         view.escape_ends_page_work()
             || held
             || self.is_preparing() && view.prepare.escape_ends_something()
             || content
-            || measuring
             || matches!(self.quick_tool, QuickTool::Comment(_) | QuickTool::Fill(_))
     }
 

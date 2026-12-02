@@ -1,7 +1,5 @@
 //! The errors editing and combining report.
 
-use crate::measure;
-
 /// Why a file can't be a source for Combine Files (or Insert / Replace pages).
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum SourceProblem {
@@ -29,8 +27,6 @@ pub enum EditError {
     Bookmark(#[from] pdfcraft_organize::OutlineError),
     #[error("{0}")]
     Comment(#[from] pdfcraft_annot::AnnotError),
-    #[error(transparent)]
-    Measure(#[from] measure::MeasureError),
     #[error("{0}")]
     Protection(String),
     #[error("the password is incorrect")]

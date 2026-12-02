@@ -56,8 +56,7 @@ pub(crate) fn scope_of(edit: &Edit) -> Scope {
         Edit::AddAttachment { .. } | Edit::DeleteAttachment { .. } | Edit::EditAttachmentDescription { .. } => Scope::Full,
         // A file attachment also changes the Attachments list.
         Edit::AddAnnotation(a) if matches!(a.shape, Shape::Attachment { .. }) => Scope::Full,
-        Edit::AddMeasurement(_)
-        | Edit::AddAnnotation(_)
+        Edit::AddAnnotation(_)
         | Edit::PasteComments { .. }
         | Edit::AddCustomStamp { .. }
         | Edit::DeleteAnnotation { .. }

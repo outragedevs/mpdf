@@ -414,27 +414,6 @@ pub static TOOL_GROUPS: &[ToolGroup] = &[
         }],
     },
     ToolGroup {
-        id: "measure",
-        label: "Measure objects",
-        icon: "ruler",
-        hue: PINK,
-        badge: None,
-        availability: Ready,
-        sections: &[ToolSection {
-            title: "Measure",
-            items: &[
-                item("Distance", "ruler", "measure.distance", Ready),
-                item("Perimeter", "ruler", "measure.perimeter", Ready),
-                item("Area", "ruler", "measure.area", Ready),
-                item("Drawing scale", "ruler", "measure.scale", Ready),
-                item("Measurement information", "ruler", "measure.info", Ready),
-                item("Snapping", "ruler", "measure.snap", Ready),
-                item("Export measurements", "file-output", "measure.export", Ready),
-                item("Geospatial location", "compass", "measure.geo", Planned("M12")),
-            ],
-        }],
-    },
-    ToolGroup {
         id: "compare",
         label: "Compare files",
         icon: "git-compare",
@@ -558,7 +537,7 @@ pub struct ToolCategory {
 
 pub static TOOL_CATEGORIES: &[ToolCategory] = &[
     ToolCategory { label: "Create & Edit", groups: &["create", "edit", "export", "combine", "organize", "scan", "compress"] },
-    ToolCategory { label: "Review & Compare", groups: &["comment", "stamp", "compare", "measure"] },
+    ToolCategory { label: "Review & Compare", groups: &["comment", "stamp", "compare"] },
     ToolCategory { label: "Forms & Signatures", groups: &["fill_sign", "form", "certificate"] },
     ToolCategory { label: "Protect & Standardize", groups: &["protect", "redact", "accessibility", "standards", "print_production"] },
     ToolCategory { label: "Customize & Automate", groups: &["actions", "javascript", "search_index", "ai"] },

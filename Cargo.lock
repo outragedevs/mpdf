@@ -4987,7 +4987,6 @@ dependencies = [
  "pdfcraft-forms",
  "pdfcraft-geom",
  "pdfcraft-js",
- "pdfcraft-measure",
  "pdfcraft-model",
  "pdfcraft-ocr",
  "pdfcraft-optimize",
@@ -5062,19 +5061,6 @@ version = "0.22.0"
 dependencies = [
  "boa_engine",
  "chrono",
-]
-
-[[package]]
-name = "pdfcraft-measure"
-version = "0.22.0"
-dependencies = [
- "pdfcraft-annot",
- "pdfcraft-content",
- "pdfcraft-cos",
- "pdfcraft-model",
- "pdfcraft-testkit",
- "serde",
- "thiserror 2.0.21",
 ]
 
 [[package]]

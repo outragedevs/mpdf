@@ -287,7 +287,7 @@ impl DocView {
         ]
         .into_iter()
         .map(usize::from)
-        .chain([self.measure.points.len(), self.selected.len(), self.presses_cancelled])
+        .chain([self.selected.len(), self.presses_cancelled])
         .collect()
     }
 

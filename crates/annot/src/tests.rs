@@ -5570,3 +5570,14 @@ endstream",
     assert!(list(&doc, 0)[0].contains(b"AAPL:AKExtras"));
     assert!(doc.repair_log().is_empty(), "{:?}", doc.repair_log());
 }
+
+#[test]
+fn ortho_holds_a_vertex_level_or_plumb_with_the_last() {
+    let last = [10.0, 20.0];
+    assert_eq!(ortho(last, [50.0, 27.0]), [50.0, 20.0], "mostly across: level");
+    assert_eq!(ortho(last, [-30.0, 13.0]), [-30.0, 20.0], "to the left too");
+    assert_eq!(ortho(last, [14.0, 80.0]), [10.0, 80.0], "mostly up: plumb");
+    assert_eq!(ortho(last, [8.0, -40.0]), [10.0, -40.0], "and down");
+    assert_eq!(ortho(last, [30.0, 40.0]), [30.0, 20.0], "a tie stays level");
+    assert_eq!(ortho(last, last), last);
+}

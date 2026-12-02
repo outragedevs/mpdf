@@ -38,9 +38,7 @@ enum On {
 fn on_page(edit: &mut Edit) -> Option<(&mut usize, On)> {
     Some(match edit {
         Edit::AddAnnotation(a) => (&mut a.page, On::Page),
-        Edit::AddMeasurement(m) => (&mut m.page, On::Page),
-        Edit::SetMeasurementScale { page, .. }
-        | Edit::AddCustomStamp { page, .. }
+        Edit::AddCustomStamp { page, .. }
         | Edit::ReplaceText { page, .. }
         | Edit::AddField { page, .. }
         | Edit::PrepareText { page, .. }

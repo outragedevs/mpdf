@@ -8,8 +8,8 @@ use pdfcraft_render::{DocInfo, RenderConfig, RenderPool};
 use crate::history::Editor;
 use crate::{
     CalculationOrder, CheckStyle, DocId, Edit, EditError, EditableObject, FormFieldKind, Hidden, InitialView, Label, MarkKind, SecuritySummary,
-    SignatureInfo, StatusCaptions, TabOrder, TrustStore, XfaLayout, a11y, form_appearance, guard, js, measure, optimize, renderer_password,
-    signatures_of, unrestricted,
+    SignatureInfo, StatusCaptions, TabOrder, TrustStore, XfaLayout, a11y, form_appearance, guard, js, optimize, renderer_password, signatures_of,
+    unrestricted,
 };
 #[cfg(test)]
 use crate::{record_link_scan, record_marker_scan};
@@ -380,51 +380,6 @@ impl Document {
     /// Edit a PDF ▸ Edit text: the paragraphs on `page` (0-based).
     pub fn text_blocks(&self, page: usize) -> Vec<pdfcraft_edit::TextBlock> {
         self.editor.as_ref().and_then(|e| e.text_blocks(page).ok()).map(|b| b.as_ref().clone()).unwrap_or_default()
-    }
-
-    /// Saved measurement annotations, calculated from their geometry and PDF scales, plus
-    /// the ones that couldn't be read (unsupported formats are skipped, not fatal).
-    pub fn measurements(&self) -> Result<measure::Listing, String> {
-        let e = self.editor.as_ref().ok_or("the document can't be read")?;
-        Ok(measure::list(&e.cos))
-    }
-    pub fn measurement_scale(&self, page: usize, at: measure::Point) -> Result<measure::Scale, String> {
-        let e = self.editor.as_ref().ok_or("the document can't be read")?;
-        measure::scale_at(&e.cos, page, at).map_err(|e| e.to_string())
-    }
-    /// [`Self::measurement_scale`], measuring true size in `unit` (`per_point` of them in a
-    /// point) where the page sets no scale.
-    pub fn measurement_scale_or(&self, page: usize, at: measure::Point, per_point: f64, unit: &str) -> Result<measure::Scale, String> {
-        let e = self.editor.as_ref().ok_or("the document can't be read")?;
-        measure::scale_at_or(&e.cos, page, at, per_point, unit).map_err(|e| e.to_string())
-    }
-    pub fn measurement_to_user(&self, page: usize, point: measure::Point) -> Result<measure::Point, String> {
-        let e = self.editor.as_ref().ok_or("the document can't be read")?;
-        measure::view_to_user(&e.cos, page, point).map_err(|e| e.to_string())
-    }
-    pub fn measurement_to_view(&self, page: usize, point: measure::Point) -> Result<measure::Point, String> {
-        let e = self.editor.as_ref().ok_or("the document can't be read")?;
-        measure::user_to_view(&e.cos, page, point).map_err(|e| e.to_string())
-    }
-    pub fn measurement_paths(&self, page: usize) -> Result<measure::snap::Geometry, String> {
-        let e = self.editor.as_ref().ok_or("the document can't be read")?;
-        measure::snap::geometry(&e.cos, page).map_err(|e| e.to_string())
-    }
-
-    /// [`Self::measurement_paths`] within `limits`.
-    pub fn measurement_paths_within(&self, page: usize, limits: measure::snap::Limits) -> Result<measure::snap::Geometry, String> {
-        let e = self.editor.as_ref().ok_or("the document can't be read")?;
-        measure::snap::geometry_with_limits(&e.cos, page, limits).map_err(|e| e.to_string())
-    }
-
-    /// [`Self::measurement_paths`] as work to run away from the UI: a heavy drawing takes
-    /// seconds to read (millions of segments). It works on a copy of the document as it is now.
-    pub fn measurement_paths_job(&self, page: usize) -> impl FnOnce() -> Result<measure::snap::Geometry, String> + Send + 'static {
-        let cos = self.editor.as_ref().map(|e| e.cos.clone());
-        move || {
-            let cos = cos.ok_or("the document can't be read")?;
-            measure::snap::geometry(&cos, page).map_err(|e| e.to_string())
-        }
     }
 
     /// The document's page objects, in page order. An index names another page once a page

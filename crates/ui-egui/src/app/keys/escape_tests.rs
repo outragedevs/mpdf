@@ -195,19 +195,6 @@ const CASES: &[Case] = &[
     },
     Case {
         doc: Doc::Form,
-        name: "a measurement begun",
-        set: |h| {
-            let app = h.state_mut();
-            app.quick_tool = QuickTool::Measure(crate::measure_ui::Tool::Distance);
-            let measure = &mut app.views[0].measure;
-            measure.tool = Some(crate::measure_ui::Tool::Distance);
-            measure.page = Some(0);
-            measure.points = vec![[100.0, 100.0]];
-        },
-        held: |app| !app.views[0].measure.points.is_empty(),
-    },
-    Case {
-        doc: Doc::Form,
         name: "a press held on the page",
         // The Hand tool's, which selects nothing for Esc to drop instead.
         set: |h| {

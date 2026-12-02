@@ -503,6 +503,13 @@ pub fn rect_quad(r: [f64; 4]) -> [f64; 8] {
     [x0, y1, x1, y1, x0, y0, x1, y0]
 }
 
+/// Hold a proposed vertex level or plumb with the last vertex, whichever is nearer (Shift while
+/// drawing a line or polygon): the vertex slides onto that axis rather than turning onto it.
+pub fn ortho(last: [f64; 2], point: [f64; 2]) -> [f64; 2] {
+    let v = [point[0] - last[0], point[1] - last[1]];
+    if v[0].abs() >= v[1].abs() { [point[0], last[1]] } else { [last[0], point[1]] }
+}
+
 impl Shape {
     /// Return the PDF `/Subtype` name for this annotation shape.
     pub fn subtype(&self) -> &'static str {
