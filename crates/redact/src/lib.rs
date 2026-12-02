@@ -769,10 +769,10 @@ fn apply_within(doc: &mut Document, pages: Option<&[usize]>, images: pdfcraft_co
     // rebuilds fields and pages from that packet, so deleting the AcroForm field alone leaves the
     // redacted value in the file and lets a later relayout put it back. Once redactions are
     // applied the form stops being XFA: the packets, /NeedsRendering, the layout mark and the
-    // rest go (pdfcraft_xfa::strip), leaving a plain already-laid-out AcroForm that neither the
+    // rest go (pdfcraft_forms::xfa::strip), leaving a plain already-laid-out AcroForm that neither the
     // saved file nor a relayout can restore from.
-    if pdfcraft_xfa::xfa_shape(doc).is_some() {
-        let r = pdfcraft_xfa::strip(doc).map_err(|e| pdfcraft_edit::EditError::Invalid(e.to_string()))?;
+    if pdfcraft_forms::xfa::xfa_shape(doc).is_some() {
+        let r = pdfcraft_forms::xfa::strip(doc).map_err(|e| pdfcraft_edit::EditError::Invalid(e.to_string()))?;
         report.xfa_removed = !r.packets.is_empty();
     }
 

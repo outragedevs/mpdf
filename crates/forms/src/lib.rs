@@ -24,6 +24,7 @@ mod calc_order;
 pub mod detect;
 mod scripting;
 pub mod table;
+pub mod xfa;
 pub use actions::{FieldAction, Trigger, field_action_chains, field_actions, set_field_actions, widget_scripts};
 pub use author::{
     BorderStyle, CheckStyle, FieldFont, FieldProps, Look, LookPatch, MIN_FIELD_SIDE, NewField, add_field, check_style, delete_field,

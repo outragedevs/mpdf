@@ -367,7 +367,7 @@ fn a_survivor_in_a_form_field_value_is_found() {
 #[test]
 fn a_survivor_in_an_xfa_packet_is_found() {
     // An XFA form mirrors its field values in the /XFA packets, XML of their own. Redaction
-    // strips an XFA form outright (crates/xfa does that, not this machinery); the proof must
+    // strips an XFA form outright (`pdfcraft_forms::xfa::strip` does that, not this machinery); the proof must
     // not take the stripper on trust: whatever it left (a shape it refused, a leftover
     // packet) is swept like any stream, and what the packet holds is reported.
     let xfa = stream("", b"<xdp:xdp><xfa:datasets><form>SECRETVALUE</form></xfa:datasets></xdp:xdp>");

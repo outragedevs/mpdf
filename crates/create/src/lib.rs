@@ -5,6 +5,7 @@
 use pdfcraft_cos::{Dict, Document, ObjRef, Object, PdfString, Stream, serialize};
 
 mod extract;
+pub mod image_bytes;
 mod jpeg_metadata;
 mod text_font;
 mod upright_image;
@@ -370,7 +371,7 @@ fn high_bytes(samples: &[u8]) -> Result<Vec<u8>, SampleError> {
 /// `None`: no memory for the copy.
 fn png_metadata_bounded(bytes: &[u8]) -> Option<std::borrow::Cow<'_, [u8]>> {
     let mut text = 0usize;
-    pdfcraft_xfa::image::png_without(bytes, |kind, data| match kind {
+    crate::image_bytes::png_without(bytes, |kind, data| match kind {
         b"iCCP" => data.len().saturating_mul(MAX_INFLATION) > MAX_PNG_METADATA && !png_profile_fits(data),
         b"tEXt" | b"zTXt" | b"iTXt" => {
             // At most what the chunk inflates to (or takes as it is, Latin-1 as UTF-8).
@@ -950,7 +951,7 @@ fn embed(name: &str, bytes: &[u8], wanted: usize) -> Result<Vec<Embedded>, Creat
     } else if is_tiff(bytes) {
         tiff_pages(name, bytes, wanted)
     } else if bytes.starts_with(b"BM") {
-        Ok(vec![decoded(name, &pdfcraft_xfa::image::bmp_with_pixel_offset(bytes), craft_image_codecs::Format::Bmp)?])
+        Ok(vec![decoded(name, &crate::image_bytes::bmp_with_pixel_offset(bytes), craft_image_codecs::Format::Bmp)?])
     } else if is_gif(bytes) {
         Ok(vec![decoded(name, bytes, craft_image_codecs::Format::Gif)?])
     } else if is_pcx(bytes) {

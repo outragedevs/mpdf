@@ -96,7 +96,7 @@ pub fn image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
             (w > 0 && h > 0).then_some((w, h))
         }
         craft_image_codecs::Format::Jpeg => {
-            let (w, h) = pdfcraft_xfa::image::size(bytes)?;
+            let (w, h) = pdfcraft_create::image_bytes::jpeg_size(bytes)?;
             if (5..=8).contains(&pdfcraft_create::jpeg_exif_orientation(bytes)) { Some((h, w)) } else { Some((w, h)) }
         }
         _ => craft_image_codecs::probe_size(bytes).ok(),
