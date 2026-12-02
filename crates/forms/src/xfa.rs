@@ -130,29 +130,9 @@ pub fn strip(doc: &mut Document) -> Result<Stripped, CosError> {
     let Some(xfa) = acro.get(b"XFA").cloned() else { return Ok(out) };
     out.layout_warnings = layout_warnings(doc, &acro);
     let mut streams: Vec<ObjRef> = Vec::new();
-    match &*doc.resolve(&xfa) {
-        Object::Array(items) => {
-            let mut i = 0;
-            while i < items.len() {
-                let name = items.get(i).and_then(|n| n.as_string()).map(|s| s.to_text());
-                let stream = if name.is_some() { items.get(i + 1) } else { items.get(i) };
-                if let Some(n) = &name {
-                    out.packets.push(n.clone());
-                }
-                if let Some(r) = stream.and_then(Object::as_ref) {
-                    streams.push(r);
-                }
-                i += if name.is_some() { 2 } else { 1 };
-            }
-        }
-        Object::Stream(_) => {
-            if let Some(r) = xfa.as_ref() {
-                streams.push(r);
-            }
-            // One XML Data Package holding every packet.
-            out.packets.push("xdp".into());
-        }
-        _ => {}
+    for (name, entry) in xfa_packets(doc, &xfa) {
+        out.packets.extend(name);
+        streams.extend(entry.as_ref().and_then(Object::as_ref));
     }
     for key in [b"XFA".as_slice(), b"NeedsRendering", LAYOUT_KEY, OVERRIDES_KEY] {
         acro.remove(key);
@@ -215,6 +195,33 @@ pub fn strip(doc: &mut Document) -> Result<Stripped, CosError> {
     }
     doc.require_full_save();
     Ok(out)
+}
+
+/// The packets of an `/XFA` entry, in order: each one's name, resolved when the file stores it as
+/// an indirect string (`xdp` for a form given as one stream, `None` for a stream without a name
+/// before it), and its entry as stored (usually a reference to the packet's stream). The one walk
+/// of the packet array every reader and the strip use.
+pub fn xfa_packets(doc: &Document, xfa: &Object) -> Vec<(Option<String>, Option<Object>)> {
+    match &*doc.resolve(xfa) {
+        Object::Array(items) => {
+            let mut out = Vec::new();
+            let mut i = 0;
+            while i < items.len() {
+                let name = items.get(i).and_then(|n| doc.resolve(n).as_string().map(|s| s.to_text()));
+                if name.is_some() {
+                    out.push((name, items.get(i + 1).cloned()));
+                    i += 2;
+                } else {
+                    out.push((None, items.get(i).cloned()));
+                    i += 1;
+                }
+            }
+            out
+        }
+        // One XML Data Package holding every packet.
+        Object::Stream(_) => vec![(Some("xdp".into()), Some(xfa.clone()))],
+        _ => Vec::new(),
+    }
 }
 
 /// The warnings an earlier PdfCraft layout recorded in its mark on the AcroForm (what it left

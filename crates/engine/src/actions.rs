@@ -144,6 +144,11 @@ pub struct FileResult {
     pub bytes: Arc<Vec<u8>>,
     /// One line per step.
     pub log: Vec<String>,
+    /// The file had an XFA form and the run took it out (sanitizing, removing the form fields as
+    /// hidden information), its XFA data with it.
+    pub xfa_removed: bool,
+    /// A Flatten form fields step left the file's XFA form alone ([`XFA_FLATTEN_SKIPPED`]).
+    pub xfa_flatten_skipped: bool,
 }
 
 /// What an action's log says of the images a Reduce File Size step left, if there are any.
@@ -249,6 +254,7 @@ pub fn run_on(
     if let Some(why) = s.get(id).and_then(|d| d.read_only_reason.clone()) {
         return Err(why);
     }
+    let had_xfa = s.get(id).is_some_and(|d| d.xfa_form().is_some());
     let mut log = Vec::new();
     for (i, step) in action.steps.iter().enumerate() {
         progress(i, action.steps.len());
@@ -259,7 +265,9 @@ pub fn run_on(
     let d = s.get(id).ok_or("the document was lost")?;
     // A signed file keeps its signatures: incremental. Otherwise a clean full rewrite.
     let bytes = if d.is_signed() { s.save_bytes(id) } else { s.save_full_bytes(id) }.map_err(|e| e.to_string())?;
-    Ok(FileResult { name: name.to_string(), bytes, log })
+    let xfa_removed = had_xfa && d.xfa_form().is_none();
+    let xfa_flatten_skipped = log.iter().any(|l| l.contains(XFA_FLATTEN_SKIPPED));
+    Ok(FileResult { name: name.to_string(), bytes, log, xfa_removed, xfa_flatten_skipped })
 }
 
 #[cfg(test)]
@@ -282,7 +290,7 @@ mod tests {
         let action = super::Action { name: "Flatten".into(), description: String::new(), steps: vec![super::Step::FlattenFields], builtin: false };
         let xfa = Arc::new(pdfcraft_testkit::xfa::static_form("<form1><page1><name>Ada</name></page1></form1>"));
         let r = super::run_on(&action, "xfa.pdf", xfa, false, |_, _| {}).unwrap();
-        assert!(r.log.iter().any(|l| l.contains(super::XFA_FLATTEN_SKIPPED)), "{:?}", r.log);
+        assert!(r.log.iter().any(|l| l.contains(super::XFA_FLATTEN_SKIPPED)) && r.xfa_flatten_skipped, "{:?}", r.log);
         let mut s = crate::Session::new();
         let id = s.open("out.pdf", None, r.bytes, None).unwrap();
         assert_eq!(s.get(id).unwrap().xfa_form(), Some(crate::XfaForm::Static), "the XFA is kept");
@@ -291,5 +299,11 @@ mod tests {
         let dynamic = Arc::new(pdfcraft_testkit::xfa::dynamic_form_with_fallback(""));
         let r = super::run_on(&action, "dynamic.pdf", dynamic, false, |_, _| {}).unwrap();
         assert!(r.log.iter().any(|l| l.contains("The XFA was kept")), "{:?}", r.log);
+        assert!(!r.xfa_removed && !r.xfa_flatten_skipped);
+        // Sanitizing takes the XFA out with the form fields: the file's result says so.
+        let sanitize = super::Action { name: "Sanitize".into(), description: String::new(), steps: vec![super::Step::Sanitize], builtin: false };
+        let r = super::run_on(&sanitize, "xfa.pdf", Arc::new(pdfcraft_testkit::xfa::static_form("")), false, |_, _| {}).unwrap();
+        assert!(r.xfa_removed, "{:?}", r.log);
+        assert!(r.log.iter().any(|l| l.contains("took the XFA out")), "{:?}", r.log);
     }
 }

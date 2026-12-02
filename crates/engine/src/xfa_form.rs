@@ -49,13 +49,10 @@ fn config_dynamic_render(cos: &pdfcraft_cos::Document) -> Option<String> {
     let catalog = cos.get(root);
     let acro = cos.resolve(catalog.as_dict()?.get(b"AcroForm")?);
     let xfa = acro.as_dict()?.get(b"XFA")?.clone();
-    let packet = match &*cos.resolve(&xfa) {
-        Object::Array(items) => {
-            items.chunks(2).find(|p| p.first().and_then(Object::as_string).is_some_and(|n| n.to_text() == "config")).and_then(|p| p.get(1)).cloned()
-        }
-        Object::Stream(_) => Some(xfa),
-        _ => None,
-    }?;
+    // The config packet of an array (its name resolved when indirect), or the one XDP stream.
+    let packets = pdfcraft_forms::xfa::xfa_packets(cos, &xfa);
+    let wanted = if matches!(&*cos.resolve(&xfa), Object::Stream(_)) { "xdp" } else { "config" };
+    let packet = packets.into_iter().find(|(name, _)| name.as_deref() == Some(wanted)).and_then(|(_, entry)| entry)?;
     let bytes = match &*cos.resolve(&packet) {
         Object::Stream(s) => pdfcraft_render::xfa_config_bytes(&s.raw, s.dict.contains(b"Filter"), |max| s.decoded_within(max).ok())?,
         _ => return None,
@@ -85,13 +82,14 @@ fn reading(cos: &pdfcraft_cos::Document) -> Option<Reading> {
     })
 }
 
-/// What `cos`'s XFA form gives, if it has one. Static: nothing says it is dynamic, and its pages
-/// are the form (fields of its own, an earlier PdfCraft layout, or Designer's static config).
-/// Otherwise dynamic when the app has fields to show (fallback widgets, adopted from the pages
-/// too), else only a placeholder.
+/// What `cos`'s XFA form gives, if it has one. Static: an earlier PdfCraft layout is saved in the
+/// file (its pages are the form, even where it kept `/NeedsRendering` for Adobe's viewers), or
+/// nothing says the form is dynamic and its pages are the form (fields of its own, or Designer's
+/// static config). Otherwise dynamic when the app has fields to show (fallback widgets, adopted
+/// from the pages too), else only a placeholder.
 pub(crate) fn xfa_form_of(cos: &pdfcraft_cos::Document) -> Option<XfaForm> {
     let r = reading(cos)?;
-    Some(if !r.explicitly_dynamic && (r.shape.own_fields || r.shape.laid_out || r.config_static) {
+    Some(if r.shape.laid_out || (!r.explicitly_dynamic && (r.shape.own_fields || r.config_static)) {
         XfaForm::Static
     } else if r.shape.has_fields {
         XfaForm::Dynamic
@@ -115,14 +113,16 @@ pub enum XfaFlatten {
 
 /// Whether `cos`'s XFA may be taken out, and what flattening its fields would do: the one
 /// decision every caller goes by (Flatten fields on the desktop and in a batch, `doc_flatten`,
-/// `xfa_to_static`). The XFA never goes when anything says the form is dynamic
-/// (`/NeedsRendering`, `dynamicRender` required), and only for a form with fields of its own in
-/// `/AcroForm /Fields` or an earlier PdfCraft layout: widgets adopted from the pages alone never
-/// let it go. Flattening takes it out only when it bakes the form's own fields in; an earlier
-/// layout with no fields left is not flattened at all. `None` without XFA.
+/// `xfa_to_static`). The XFA may go for a form an earlier PdfCraft laid out (a saved layout,
+/// whatever `/NeedsRendering` still says), or for one nothing marks as dynamic
+/// (`/NeedsRendering`, `dynamicRender` required) with fields of its own in `/AcroForm /Fields`:
+/// widgets adopted from the pages alone never let it go. An unlaid dynamic form keeps it.
+/// Flattening is expected to take it out when it bakes the form's own fields in (the edit decides
+/// from what was drawn); an earlier layout with no fields left has nothing to flatten. `None`
+/// without XFA.
 pub(crate) fn xfa_strip(cos: &pdfcraft_cos::Document) -> Option<XfaStrip> {
     let r = reading(cos)?;
-    let may_strip = !r.explicitly_dynamic && (r.shape.own_fields || r.shape.laid_out);
+    let may_strip = r.shape.laid_out || (!r.explicitly_dynamic && r.shape.own_fields);
     let flatten = if may_strip && r.shape.own_fields {
         XfaFlatten::TakesXfaOut
     } else if r.shape.has_fields {
@@ -254,6 +254,13 @@ pub(crate) fn sync_xfa_state(doc: &mut Document) {
 pub(crate) fn is_xfa_note(w: &str) -> bool {
     [XFA_STATIC_NOTICE, XFA_DYNAMIC_NOTICE, XFA_PLACEHOLDER_NOTICE].contains(&w)
         || [XFA_REMOVED_PREFIX, XFA_LAYOUT_PREFIX].iter().any(|p| w.starts_with(p))
+}
+
+/// After an undo or redo, forget what the last edit said about the XFA (as its other notes are
+/// forgotten): it described an edit that is no longer the document's latest.
+pub(crate) fn forget_edit_xfa_notes(doc: &mut Document) {
+    doc.xfa_warnings.retain(|w| !w.starts_with(XFA_REMOVED_PREFIX));
+    publish_xfa_warnings(doc);
 }
 
 /// How the warnings of a strip start, so they can be told from the notice.
@@ -618,10 +625,25 @@ mod tests {
                 .stream("", xdp)
                 .build()
         };
+        // A config packet saying dynamicRender is required, named by an indirect string, with a
+        // fallback field of the form's own and no /NeedsRendering: dynamic all the same.
+        let indirect_config_name = {
+            let config = pdfcraft_testkit::xfa::STATIC_CONFIG.replace("forbidden", "required");
+            pdfcraft_testkit::Pdf::new()
+                .obj("<< /Type /Catalog /Pages 2 0 R /AcroForm << /XFA [7 0 R 5 0 R] /Fields [6 0 R] /DA (/Helv 0 Tf 0 g) /DR << /Font << /Helv << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> >> >> >>")
+                .obj("<< /Type /Pages /Kids [3 0 R] /Count 1 >>")
+                .obj("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Annots [6 0 R] >>")
+                .stream("", "")
+                .stream("", config)
+                .obj("<< /Type /Annot /Subtype /Widget /FT /Tx /T (fallback) /V (Ada) /Rect [72 700 300 720] /P 3 0 R /DA (/Helv 10 Tf 0 g) /AP << /N 8 0 R >> >>")
+                .obj("(config)")
+                .stream("/Type /XObject /Subtype /Form /BBox [0 0 228 20]", "BT 2 6 Td (Ada) Tj ET")
+                .build()
+        };
         // (case, file, kind, what flattening is expected to do, batch skips, flattening takes the
         // XFA out, xfa_to_static allowed)
         type Case = (&'static str, Vec<u8>, XfaForm, crate::XfaFlatten, bool, bool, bool);
-        let cases: [Case; 9] = [
+        let cases: [Case; 11] = [
             ("static", pdfcraft_testkit::xfa::static_form("<form1/>"), XfaForm::Static, TakesXfaOut, true, true, true),
             (
                 "static, no fields, dynamicRender forbidden",
@@ -639,6 +661,16 @@ mod tests {
             ("static, a valued field without an appearance", valued_without_appearance, XfaForm::Static, TakesXfaOut, true, false, true),
             ("dynamic, an empty fallback field without an appearance", empty_fallback, XfaForm::Dynamic, KeepsXfa, false, false, false),
             ("static, one large unfiltered XDP stream", large_xdp, XfaForm::Static, NothingToBake, false, false, false),
+            ("config named by an indirect string, dynamicRender required", indirect_config_name, XfaForm::Dynamic, KeepsXfa, false, false, false),
+            (
+                "an earlier layout saved with /NeedsRendering kept",
+                pdfcraft_testkit::xfa::laid_out_form_needing_rendering("<form1/>"),
+                XfaForm::Static,
+                TakesXfaOut,
+                true,
+                true,
+                true,
+            ),
         ];
         let flatten = crate::actions::Action {
             name: "Flatten".into(),
@@ -694,6 +726,11 @@ mod tests {
         let said = xfa_notices(&s, id).join(" | ");
         assert!(said.contains("1 of the form's own field widget(s) were drawn") && said.contains("1 field widget(s) could not be drawn"), "{said}");
         assert!(said.contains("some of the form's own fields are still there"), "{said}");
+        // What the flatten said goes with it on undo, from the notes and the document's warnings.
+        s.undo(id).unwrap();
+        let d = s.get(id).unwrap();
+        assert!(!d.xfa_warnings.iter().chain(&d.info.warnings).any(|w| w.contains("The XFA was kept")), "{:?}", d.info.warnings);
+        assert!(d.xfa_warnings.iter().any(|w| w == XFA_STATIC_NOTICE), "the notice stays");
         let empty = String::from_utf8_lossy(&pdfcraft_testkit::xfa::dynamic_form_with_fallback(""))
             .replacen(" /V (Ada)", "         ", 1)
             .replacen(" /AP << /N 7 0 R >>", "                   ", 1)

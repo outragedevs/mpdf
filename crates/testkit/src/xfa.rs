@@ -26,6 +26,12 @@ pub fn laid_out_form(data: &str, warnings: &[&str]) -> Vec<u8> {
     static_form_with(data, &format!("/PCXfaLayout << /Warnings [{}] >>", warnings.join(" ")))
 }
 
+/// [`laid_out_form`] as an earlier PdfCraft saved it for Adobe's viewers: the layout's mark and
+/// `/NeedsRendering true` on the AcroForm together.
+pub fn laid_out_form_needing_rendering(data: &str) -> Vec<u8> {
+    static_form_with(data, "/PCXfaLayout << /Warnings [] >> /NeedsRendering true")
+}
+
 /// [`static_form`] with `extra` entries in its AcroForm dictionary.
 fn static_form_with(data: &str, extra: &str) -> Vec<u8> {
     let datasets = datasets(data);

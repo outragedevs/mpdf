@@ -416,6 +416,7 @@ impl Session {
             return Err(e);
         }
         doc.edit_notices.clear();
+        crate::xfa_form::forget_edit_xfa_notes(doc);
         Self::sync_dirty(doc);
         if let Some(editor) = doc.editor.as_ref()
             && let Some((_, previous, ..)) = editor.redo.last()
@@ -455,6 +456,7 @@ impl Session {
             return Err(e);
         }
         doc.edit_notices.clear();
+        crate::xfa_form::forget_edit_xfa_notes(doc);
         Self::sync_dirty(doc);
         if let Some(editor) = doc.editor.as_ref()
             && let Some((_, previous, ..)) = editor.undo.last()

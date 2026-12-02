@@ -34,10 +34,12 @@ be fixed to stay safe.
 - Only an edit that has to removes the XFA, and says what went: applying redactions
   (`pdfcraft_redact`), flattening the fields of a form that has fields of its own, and
   `Edit::XfaToStatic` (`xfa_to_static`). One engine function (`xfa_strip`, behind
-  `Document::xfa_flatten`) decides for every flatten and convert path: the XFA never goes when
-  `/NeedsRendering` or a config with `dynamicRender` required says the form is dynamic, and only
-  for a form with fields of its own in `/AcroForm /Fields` or an earlier PdfCraft layout
-  (widgets adopted from the pages alone never count). Flattening decides afterwards, from what
+  `Document::xfa_flatten`) decides for every flatten and convert path: the XFA may go for a form
+  an earlier PdfCraft laid out (a saved layout, even where `/NeedsRendering true` was kept for
+  Adobe's viewers), or for one with fields of its own in `/AcroForm /Fields` that neither
+  `/NeedsRendering` nor a config with `dynamicRender` required marks as dynamic (widgets adopted
+  from the pages alone never count). An unlaid dynamic form keeps it. Packet names are resolved
+  when stored indirectly (`pdfcraft_forms::xfa::xfa_packets`). Flattening decides afterwards, from what
   the flattener reports it drew (`pdfcraft_edit::flatten_counted`): the XFA goes only when at
   least one of those own fields was drawn into the page and none was left behind; otherwise it
   stays and the note counts what was drawn, removed and left. Applying redactions, sanitizing and

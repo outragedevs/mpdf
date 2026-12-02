@@ -102,7 +102,7 @@ impl PdfCraftApp {
         let javascript = self.session.javascript();
         let work = move || {
             crate::i18n::set_current(lang);
-            let (mut ok, mut failed, mut xfa_kept) = (0, Vec::new(), Vec::new());
+            let (mut ok, mut failed, mut xfa_kept, mut xfa_gone) = (0, Vec::new(), Vec::new(), Vec::new());
             for (i, (name, bytes)) in files.into_iter().enumerate() {
                 if let Ok(mut s) = p.lock() {
                     s.done = i;
@@ -112,15 +112,19 @@ impl PdfCraftApp {
                     write_result(&dir, &name, &r.bytes).map_err(|e| e.to_string())?;
                     #[cfg(target_arch = "wasm32")]
                     crate::editing::download(&name, &r.bytes)?;
-                    // A Flatten form fields step left a static XFA form alone (no one to ask
-                    // whether its XFA data may go): said in the run's message below.
-                    Ok(r.log.iter().any(|l| l.contains(pdfcraft_engine::actions::XFA_FLATTEN_SKIPPED)))
+                    // What the run did to an XFA form, said in the run's message below as the
+                    // commands say it: a Flatten form fields step left it alone (no one to ask
+                    // whether its XFA data may go), or a step took it out, its data with it.
+                    Ok((r.xfa_flatten_skipped, r.xfa_removed))
                 });
                 match r {
-                    Ok(skipped) => {
+                    Ok((skipped, removed)) => {
                         ok += 1;
                         if skipped {
                             xfa_kept.push(name.clone());
+                        }
+                        if removed {
+                            xfa_gone.push(name.clone());
                         }
                     }
                     Err(e) => failed.push(format!("{name}: {}", e)),
@@ -131,6 +135,12 @@ impl PdfCraftApp {
             let mut msg = format!("{}: {done}", action.name);
             if !failed.is_empty() {
                 msg.push_str(&crate::i18n::fmt(tl!("; failed: {list}"), &[("list", &failed.join("; "))]));
+            }
+            if !xfa_gone.is_empty() {
+                msg.push_str(&crate::i18n::fmt(
+                    tl!("; XFA data removed from these forms, with any values in it that differed from the visible fields: {list}"),
+                    &[("list", &xfa_gone.join("; "))],
+                ));
             }
             if !xfa_kept.is_empty() {
                 msg.push_str(&crate::i18n::fmt(
