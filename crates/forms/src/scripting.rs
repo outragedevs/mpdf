@@ -267,6 +267,34 @@ pub(crate) fn formatted_in_english(doc: &Document, f: &Field, value: &str, scrip
     scripts.rerun_with_english_dates(FieldEvent::Format, js, f, value, &fields(doc), doc).map(|r| r.value)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many fields [`changes_field`] looked at, for the tests that keep lookups linear.
+    pub(crate) static FIELDS_LOOKED_AT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The places in `all` of the fields of each name, to look a change's field up rather than scan
+/// the form for it: the document scripts' reset of a large form is a change to every field.
+fn by_name(all: &[Field]) -> std::collections::HashMap<&str, Vec<usize>> {
+    let mut named: std::collections::HashMap<&str, Vec<usize>> = std::collections::HashMap::new();
+    for (i, f) in all.iter().enumerate() {
+        named.entry(f.name.as_str()).or_default().push(i);
+    }
+    named
+}
+
+/// The field of `all` that script change `c` is to, found through `named` ([`by_name`]).
+fn changed_field<'a>(all: &'a [Field], named: &std::collections::HashMap<&str, Vec<usize>>, c: &FieldChange) -> Option<&'a Field> {
+    named.get(c.name.as_str()).into_iter().flatten().filter_map(|&i| all.get(i)).find(|f| changes_field(c, f))
+}
+
+/// Whether script change `c` is to field `f`: of its name, and the object it names if it names one.
+fn changes_field(c: &FieldChange, f: &Field) -> bool {
+    #[cfg(test)]
+    FIELDS_LOOKED_AT.with(|n| n.set(n.get() + 1));
+    f.name == c.name && c.object.is_none_or(|obj| f.obj == obj)
+}
+
 /// Apply script changes to other fields (values written without re-running their scripts;
 /// read-only, required and visibility as flags; button captions). `except` is the event's own
 /// field, whose value the event sets.
@@ -298,8 +326,9 @@ pub(crate) fn apply_changes(
         }
     }
 
+    let named = by_name(&all);
     for c in changes {
-        let Some(f) = all.iter().find(|f| f.name == c.name && c.object.is_none_or(|obj| f.obj == obj)) else { continue };
+        let Some(f) = changed_field(&all, &named, c) else { continue };
         // New items go first, so a value among them is written against them.
         let reread;
         let f = match &c.options {

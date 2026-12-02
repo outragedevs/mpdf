@@ -7901,3 +7901,45 @@ fn a_password_is_put_into_a_password_field_alone_and_never_said() {
     assert_eq!(refused("Four digits, please"), "Four digits, please");
     assert_eq!(refused("hunter2 is no PIN"), "\"pin\" doesn't take what was typed");
 }
+
+/// Script changes to every field of a large form (the document scripts' reset) find each field
+/// by its name, not by a scan of the form per change.
+#[test]
+fn script_changes_to_a_large_form_look_each_field_up() {
+    let n = 20_000usize;
+    let mut doc = Document::new_empty();
+    let pages = doc.get(doc.root().unwrap()).as_dict().unwrap().reference(b"Pages").unwrap();
+    let mut page = pdfcraft_cos::Dict::new();
+    page.set(b"Type".to_vec(), Object::name("Page"));
+    page.set(b"Parent".to_vec(), Object::Ref(pages));
+    page.set(b"MediaBox".to_vec(), Object::Array(vec![0.into(), 0.into(), 600.into(), 800.into()]));
+    let page = doc.add(page);
+    doc.update_dict(pages, |d| {
+        d.set(b"Count".to_vec(), Object::Int(1));
+        d.set(b"Kids".to_vec(), Object::Array(vec![Object::Ref(page)]));
+    })
+    .unwrap();
+    let widgets: Vec<Object> = (0..n)
+        .map(|i| {
+            let mut w = pdfcraft_cos::Dict::new();
+            w.set(b"Type".to_vec(), Object::name("Annot"));
+            w.set(b"Subtype".to_vec(), Object::name("Widget"));
+            w.set(b"FT".to_vec(), Object::name("Tx"));
+            w.set(b"T".to_vec(), pdfcraft_cos::PdfString::text(&format!("f{i}")));
+            w.set(b"Rect".to_vec(), Object::Array(vec![0.into(), 0.into(), 10.into(), 10.into()]));
+            w.set(b"P".to_vec(), Object::Ref(page));
+            Object::Ref(doc.add(w))
+        })
+        .collect();
+    let mut form = pdfcraft_cos::Dict::new();
+    form.set(b"Fields".to_vec(), Object::Array(widgets));
+    let root = doc.root().unwrap();
+    doc.update_dict(root, |d| d.set(b"AcroForm".to_vec(), Object::Dict(form))).unwrap();
+    let changes: Vec<FieldChange> =
+        (0..n).rev().map(|i| FieldChange { name: format!("f{i}"), read_only: Some(true), ..Default::default() }).collect();
+    scripting::FIELDS_LOOKED_AT.with(|c| c.set(0));
+    scripting::apply_changes(&mut doc, &changes, "", None, &mut NoScripts).unwrap();
+    let looked = scripting::FIELDS_LOOKED_AT.with(std::cell::Cell::get);
+    assert!(looked <= 2 * n, "{looked} fields looked at for {n} changes");
+    assert!(fields(&doc).iter().all(Field::read_only));
+}

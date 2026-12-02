@@ -813,13 +813,7 @@ impl Scripts for JsRunner {
             {
                 left = own.value.first().cloned().unwrap_or_default();
             }
-            let mut states = baseline.as_ref().clone();
-            for state in &mut states {
-                if let Some(now) = changed.iter().find(|f| same_field(f, state)) {
-                    *state = now.clone();
-                }
-            }
-            initialized = Some(states);
+            initialized = Some(initialized_states(&baseline, &changed));
             self.initial.extend(made);
             o.requests.splice(0..0, requests);
         }
@@ -1021,19 +1015,74 @@ pub(crate) fn fold_initializer(o: &mut Outcome) {
     let pdfcraft_js::Initial { mut requests, changed, mut formatted, .. } = *initial;
     requests.append(&mut o.requests);
     o.requests = requests;
-    for field in changed {
-        if !o.changed.iter().any(|f| same_field(f, &field)) {
-            o.changed.push(field);
-        }
-    }
+    // Looked up, not scanned: a reset in the document scripts touches every field of the form.
+    let index = FieldIndex::new(&o.changed);
+    let theirs: Vec<_> = changed.into_iter().filter(|field| index.find(&o.changed, field).is_none()).collect();
+    o.changed.extend(theirs);
     o.formatted.append(&mut formatted);
+}
+
+/// The field states `baseline` as the document scripts left them, which `changed` holds the
+/// fields of that they changed: each looked up, not scanned, as they can be every field of a
+/// large form.
+fn initialized_states(baseline: &[pdfcraft_js::FieldState], changed: &[pdfcraft_js::FieldState]) -> Vec<pdfcraft_js::FieldState> {
+    let index = FieldIndex::new(changed);
+    baseline.iter().map(|state| index.find(changed, state).unwrap_or(state).clone()).collect()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many times [`same_field`] compared two states, for the tests that keep lookups linear.
+    pub(crate) static FIELD_COMPARISONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Whether two field states are of the same field: by object where both know it, else by name.
 fn same_field(a: &pdfcraft_js::FieldState, b: &pdfcraft_js::FieldState) -> bool {
+    #[cfg(test)]
+    FIELD_COMPARISONS.with(|n| n.set(n.get() + 1));
     match (a.object_id, b.object_id) {
         (Some(x), Some(y)) => x == y,
         _ => a.name == b.name,
+    }
+}
+
+/// Field states by identity, to find the state of a field ([`same_field`]) in constant time:
+/// by object, and by name for the states that know no object (or for a field that knows none).
+struct FieldIndex<'a> {
+    by_object: std::collections::HashMap<u64, usize>,
+    by_name: std::collections::HashMap<&'a str, usize>,
+    by_name_without_object: std::collections::HashMap<&'a str, usize>,
+}
+
+impl<'a> FieldIndex<'a> {
+    /// The index of `states`, each identity at its first place.
+    fn new(states: &'a [pdfcraft_js::FieldState]) -> Self {
+        let mut index = FieldIndex { by_object: Default::default(), by_name: Default::default(), by_name_without_object: Default::default() };
+        for (i, state) in states.iter().enumerate() {
+            index.by_name.entry(state.name.as_str()).or_insert(i);
+            match state.object_id {
+                Some(id) => {
+                    index.by_object.entry(id).or_insert(i);
+                }
+                None => {
+                    index.by_name_without_object.entry(state.name.as_str()).or_insert(i);
+                }
+            }
+        }
+        index
+    }
+
+    /// The first of `states` (those the index was made of) that is the field `of`, as a scan
+    /// with [`same_field`] would find it.
+    fn find<'s>(&self, states: &'s [pdfcraft_js::FieldState], of: &pdfcraft_js::FieldState) -> Option<&'s pdfcraft_js::FieldState> {
+        let first = match of.object_id {
+            Some(id) => match (self.by_object.get(&id), self.by_name_without_object.get(of.name.as_str())) {
+                (Some(a), Some(b)) => Some(*a.min(b)),
+                (a, b) => a.or(b).copied(),
+            },
+            None => self.by_name.get(of.name.as_str()).copied(),
+        };
+        first.and_then(|i| states.get(i)).filter(|state| same_field(state, of))
     }
 }
 
@@ -2433,5 +2482,42 @@ mod icon_mixed_review_tests {
             assert_eq!(changes(&[before.clone()], &out.changed, &out.formatted)[0].icon, Some(icon));
             assert!(changes(&[before.clone()], &[before], &Default::default()).is_empty());
         }
+    }
+}
+
+#[cfg(test)]
+mod initializer_merge_tests {
+    use super::*;
+
+    /// Merging what the document scripts changed with a script's own changes, and reading the
+    /// form as they left it, looks each field up: a reset in them touches every field of a large
+    /// form, and a scan per field was quadratic on the thread that applies the outcome.
+    #[test]
+    fn initializer_changes_are_merged_by_lookup_in_a_large_form() {
+        let n = 20_000u64;
+        let state = |i: u64, value: &str| {
+            let mut s = pdfcraft_js::FieldState::new(format!("f{i}"), pdfcraft_js::FieldType::Text, vec![value.to_string()]);
+            s.object_id = Some(i << 16);
+            s
+        };
+        let theirs: Vec<_> = (0..n).map(|i| state(i, "theirs")).collect();
+        let own: Vec<_> = (0..n).step_by(2).map(|i| state(i, "own")).collect();
+        let mut o = Outcome {
+            changed: own,
+            initial: Some(Box::new(pdfcraft_js::Initial { changed: theirs.clone(), ..Default::default() })),
+            ..Default::default()
+        };
+        FIELD_COMPARISONS.with(|c| c.set(0));
+        fold_initializer(&mut o);
+        assert!(FIELD_COMPARISONS.with(std::cell::Cell::get) <= 2 * n as usize, "{}", FIELD_COMPARISONS.with(std::cell::Cell::get));
+        assert_eq!(o.changed.len(), n as usize, "every field once");
+        assert_eq!(o.changed.iter().filter(|f| f.value == ["own"]).count(), n as usize / 2, "the script's own change wins");
+
+        let baseline: Vec<_> = (0..n).map(|i| state(i, "before")).collect();
+        FIELD_COMPARISONS.with(|c| c.set(0));
+        let now = initialized_states(&baseline, &theirs[..n as usize / 2]);
+        assert!(FIELD_COMPARISONS.with(std::cell::Cell::get) <= 2 * n as usize, "{}", FIELD_COMPARISONS.with(std::cell::Cell::get));
+        assert_eq!(now.iter().filter(|f| f.value == ["theirs"]).count(), n as usize / 2);
+        assert_eq!(now.iter().filter(|f| f.value == ["before"]).count(), n as usize / 2);
     }
 }
