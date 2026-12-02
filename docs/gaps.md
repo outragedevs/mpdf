@@ -190,29 +190,20 @@ update the numbers.
 - **Estimate:** 40–75 h, partly blocked on openly licensed models. **Doc:**
   [file-format-parity.md](file-format-parity.md).
 
-### 8. Office export weak, Office import basic
+### 8. Office export weak, no Office import
 
-- **Missing:** Word export that keeps layout; Excel and PowerPoint export; creating PDFs from HTML,
-  web pages and PostScript; SVG/XML/EPS/PS/JPEG 2000 export. Office documents open from File ▸ Open
-  through an installed LibreOffice, but Insert pages, Combine files and Create ▸ Multiple files
-  don't take them yet.
+- **Missing:** Word export that keeps layout; Excel export; creating PDFs from HTML, web pages and
+  PostScript; SVG/XML/EPS/PS/JPEG 2000 export. Creating PDFs from Office documents through
+  LibreOffice was removed from mPDF on purpose (`why/removed-features.md`).
 - **Evidence:** `create.export-docx` partial; the synthetic invoice regression for
   [#773](https://github.com/storytold/pdfcraft/issues/773) now covers absent inferred borders,
   floating watermark text and per-page section sizes. Exact font matching, vector rules and
   broader layout fidelity remain incomplete;
-  `create.from-office` partial (LibreOffice sidecar; Writer and Calc never update linked content,
-  but Impress has no such setting and the process's network access isn't sandboxed);
   `create.export-xlsx`,
   `create.from-html` planned.
-- **Known residual risk:** conversion runs the user's installed LibreOffice. PdfCraft
-  opens no connection itself. Macros are disabled, untrusted referer links are blocked,
-  and Writer and Calc never update links. Impress has no link-update setting, and the
-  `soffice` process isn't network-sandboxed, so linked content in presentations could be
-  fetched. Sandboxing the converter is [#6953](https://github.com/storytold/pdfcraft/issues/6953).
 - **Impact:** "Export PDF" and "Create PDF" are two of Acrobat's most used tools.
 - **Gate:** lossy or missing sub-cases of the convert-and-share workflow (partial, not blocking).
-  First beta items: the rest of Create PDF from Office (Insert, Combine and Create ▸ Multiple files
-  on a worker, a Create ▸ From Office command; 5–10 h) and a Word export that keeps layout (20–35 h).
+  First beta item: a Word export that keeps layout (20–35 h).
 - **Estimate:** 55–100 h. **Doc:** [file-format-parity.md](file-format-parity.md).
 
 ### 9. No Preflight; PDF/A partial; PDF/X and PDF/UA absent

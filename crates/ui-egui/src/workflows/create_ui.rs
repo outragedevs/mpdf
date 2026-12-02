@@ -96,13 +96,11 @@ fn stem(name: &str) -> &str {
 }
 
 impl PdfCraftApp {
-    /// Convert a non-PDF file (image, text, Office document) into a new tab. Returns `None` when
-    /// `bytes` is not something Create understands (the caller then tries to open it as a PDF).
-    /// An Office document blocks while LibreOffice runs: File ▸ Open converts it on the open
-    /// worker instead ([`Self::open_converted_pdf`]), leaving this for startup and inline opens.
+    /// Convert a non-PDF file (image, text) into a new tab. Returns `None` when `bytes` is not
+    /// something Create understands (the caller then tries to open it as a PDF).
     pub(crate) fn open_converted(&mut self, name: &str, bytes: &[u8]) -> Option<Result<(), String>> {
         use pdfcraft_engine::SourceKind;
-        if !matches!(pdfcraft_engine::source_kind(name, bytes), Some(SourceKind::Image | SourceKind::Text | SourceKind::Office)) {
+        if !matches!(pdfcraft_engine::source_kind(name, bytes), Some(SourceKind::Image | SourceKind::Text)) {
             return None;
         }
         let created = self.session.convert_to_pdf(name, &Arc::new(bytes.to_vec())).map(|(_, pdf)| pdf);

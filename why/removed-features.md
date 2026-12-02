@@ -6,6 +6,9 @@ the automation tools, the tests and the parity claims. Removed so far:
 
 - **Export to PowerPoint, HTML and Markdown.** Export to Word and RTF stay. Copy with formatting
   still puts an HTML fragment on the clipboard (`crates/export/src/clip.rs`).
+- **Creating PDFs from Office documents through LibreOffice.** Word, Excel, PowerPoint,
+  OpenDocument and RTF files are refused like any file mPDF can't convert; Word and Excel save
+  PDFs themselves. mPDF no longer starts another program on a file it was given.
 
 **Why:** every feature is code to review, dependencies to update and behaviour to keep working on
 the office's servers. A feature nobody uses only costs that.
