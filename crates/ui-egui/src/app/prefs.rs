@@ -412,8 +412,7 @@ impl PdfCraftApp {
         if let Some(closed) = v["right_panel_closed"].as_bool() {
             self.right_panel_closed = closed;
         }
-        // Scan & OCR choices (language, engine, strategy, output mode, preprocessing and skip
-        // flags); unknown or malformed values keep the defaults.
+        // Scan & OCR choices (language, output mode, preprocessing and skip flags); unknown or malformed values keep the defaults.
         self.ocr_draft.apply_pref(&v["ocr"]);
         if let Some(defaults) = v["default_zoom"].as_str().and_then(|zoom| self.view_defaults.with_zoom(zoom)) {
             self.view_defaults = defaults;

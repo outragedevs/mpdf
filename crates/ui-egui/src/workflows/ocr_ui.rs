@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use egui::{Align, Layout};
 use pdfcraft_engine::DocId;
-use pdfcraft_engine::ocr::{EngineChoice, LANGUAGES, MergeStrategy, OcrPage, OcrSettings, OutputMode};
+use pdfcraft_engine::ocr::{LANGUAGES, OcrPage, OcrSettings, OutputMode};
 
 use crate::theme::{self, Tokens};
 use crate::{PdfCraftApp, widgets};
@@ -21,8 +21,8 @@ pub enum OcrPages {
 
 /// The dialog's choices (kept between runs, as in Acrobat). The Recognize Text dialog, the OCR
 /// Verify screen and the batch options all read and write this one draft, and it is what the
-/// preferences persist: language, output mode, the four preprocessing flags, engine, strategy
-/// and the three skip flags — never review edits, verified flags or the selection.
+/// preferences persist: language, output mode, the four preprocessing flags and the three skip
+/// flags — never review edits, verified flags or the selection.
 #[derive(Clone, Debug, PartialEq)]
 pub struct OcrDraft {
     pub pages: OcrPages,
@@ -33,10 +33,6 @@ pub struct OcrDraft {
     pub dpi: u32,
     /// Also recognize pages that already have text (pictures on them; their text isn't added again).
     pub text_pages: bool,
-    /// Which engine reads the pages.
-    pub engine: EngineChoice,
-    /// How two engines' readings combine.
-    pub strategy: MergeStrategy,
     /// Preprocessing flags, all off by default.
     pub auto_rotate: bool,
     pub deskew: bool,
@@ -64,8 +60,6 @@ impl Default for OcrDraft {
             language: "en".into(),
             dpi: 300,
             text_pages: false,
-            engine: EngineChoice::default(),
-            strategy: MergeStrategy::default(),
             auto_rotate: false,
             deskew: false,
             denoise: false,
@@ -85,8 +79,6 @@ impl OcrDraft {
         OcrSettings {
             dpi: self.dpi as f32,
             language: self.language.clone(),
-            engine: self.engine,
-            strategy: self.strategy,
             auto_rotate: self.auto_rotate,
             deskew: self.deskew,
             denoise: self.denoise,
@@ -104,21 +96,6 @@ impl OcrDraft {
     pub fn apply_pref(&mut self, v: &serde_json::Value) {
         if let Some(l) = v["language"].as_str().filter(|l| LANGUAGES.iter().any(|x| x.0 == *l)) {
             self.language = l.to_string();
-        }
-        if let Some(e) = v["engine"].as_str() {
-            self.engine = EngineChoice::parse(e);
-        }
-        if let Some(s) = v["strategy"].as_str() {
-            self.strategy = match s.trim().to_ascii_lowercase().as_str() {
-                "confidence" | "confidence-weighted" | "confidence_weighted" => MergeStrategy::ConfidenceWeighted,
-                "rover" | "rover-vote" | "vote" => MergeStrategy::RoverVote,
-                "primary" | "primary-only" => MergeStrategy::PrimaryOnly,
-                _ => MergeStrategy::PrimaryOnly,
-            };
-        } else if self.engine == EngineChoice::Auto {
-            // No strategy was saved with "Automatic": it reads the way Automatic reads by
-            // default, not as "Primary only" (which would never bring in the second engine).
-            self.strategy = self.engine.default_strategy();
         }
         if let Some(m) = v["output_mode"].as_str() {
             self.output_mode = OutputMode::parse(m);
@@ -146,12 +123,6 @@ impl OcrDraft {
     pub fn to_pref(&self) -> serde_json::Value {
         serde_json::json!({
             "language": self.language,
-            "engine": self.engine.name(),
-            "strategy": match self.strategy {
-                MergeStrategy::PrimaryOnly => "primary",
-                MergeStrategy::ConfidenceWeighted => "confidence",
-                MergeStrategy::RoverVote => "rover",
-            },
             "output_mode": self.output_mode.name(),
             "auto_rotate": self.auto_rotate,
             "deskew": self.deskew,
@@ -225,14 +196,6 @@ pub struct AutoOcr {
     pub generation: u64,
 }
 
-/// The Tesseract probe runs in the background (the interface never waits on a process): while
-/// it runs, an engine choice reads as "still checking", so look again soon.
-pub(crate) fn keep_asking_while_probing(ctx: &egui::Context) {
-    if pdfcraft_engine::ocr::engine_probe_running() {
-        ctx.request_repaint_after(std::time::Duration::from_millis(200));
-    }
-}
-
 /// The dialog's height outside its scrolling settings: the title, a notice of up to two lines,
 /// the Cancel / Recognize text row and the modal's own margins.
 const OCR_DIALOG_RESERVE: f32 = 220.0;
@@ -287,37 +250,6 @@ pub(crate) fn body(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: &Tokens) -> (boo
                     craft_ui::ComboBox::from_id_salt("ocr-language").selected_text(tl!(name)).width(220.0).show_ui(ui, |ui| {
                         for (code, name) in LANGUAGES {
                             ui.selectable_value(&mut d.language, (*code).to_string(), tl!(*name));
-                        }
-                    });
-                    ui.end_row();
-                    ui.label(tl!("Engine"));
-                    let engine_name = match d.engine {
-                        EngineChoice::Auto => tl!("Automatic"),
-                        EngineChoice::Ocrs => tl!("Built-in"),
-                        EngineChoice::Tesseract => tl!("Tesseract"),
-                    };
-                    craft_ui::ComboBox::from_id_salt("ocr-engine").selected_text(engine_name).width(220.0).show_ui(ui, |ui| {
-                        let choices: [(EngineChoice, &str); 3] =
-                            [(EngineChoice::Auto, "Automatic"), (EngineChoice::Ocrs, "Built-in"), (EngineChoice::Tesseract, "Tesseract")];
-                        for (choice, name) in choices {
-                            ui.selectable_value(&mut d.engine, choice, tl!(name));
-                        }
-                    });
-                    ui.end_row();
-                    ui.label(tl!("Combine engines"));
-                    let strategy_name = match d.strategy {
-                        MergeStrategy::PrimaryOnly => tl!("Primary only"),
-                        MergeStrategy::ConfidenceWeighted => tl!("Confidence weighted"),
-                        MergeStrategy::RoverVote => tl!("ROVER vote"),
-                    };
-                    craft_ui::ComboBox::from_id_salt("ocr-strategy").selected_text(strategy_name).width(220.0).show_ui(ui, |ui| {
-                        let choices: [(MergeStrategy, &str); 3] = [
-                            (MergeStrategy::PrimaryOnly, "Primary only"),
-                            (MergeStrategy::ConfidenceWeighted, "Confidence weighted"),
-                            (MergeStrategy::RoverVote, "ROVER vote"),
-                        ];
-                        for (choice, name) in choices {
-                            ui.selectable_value(&mut d.strategy, choice, tl!(name));
                         }
                     });
                     ui.end_row();
@@ -379,10 +311,9 @@ pub(crate) fn body(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: &Tokens) -> (boo
                 });
             });
         });
-    keep_asking_while_probing(ui.ctx());
     // The web build has no model files: it downloads the models the first time they're needed.
     #[cfg(target_arch = "wasm32")]
-    let downloading = d.engine != EngineChoice::Tesseract && pdfcraft_engine::ocr::engine_unavailable_reason(EngineChoice::Ocrs).is_some();
+    let downloading = pdfcraft_engine::ocr::engine_unavailable_reason().is_some();
     #[cfg(not(target_arch = "wasm32"))]
     let downloading = false;
     #[cfg(target_arch = "wasm32")]
@@ -409,20 +340,17 @@ pub(crate) fn body(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: &Tokens) -> (boo
         }
         ui.add_space(6.0);
     }
-    if let Some(why) = pdfcraft_engine::ocr::engine_unavailable_reason(d.engine).filter(|_| !downloading) {
-        // Said in the interface's language: the built-in engine's missing models get the
-        // notice users know; Tesseract's reasons are catalog keys of their own.
-        let text = match d.engine {
-            pdfcraft_engine::ocr::EngineChoice::Tesseract => crate::i18n::t(&why).to_string(),
-            _ => tl!("Text recognition isn't installed: its model files are missing. Reinstall PdfCraft, or set PDFCRAFT_MODELS to the folder that holds them.")
-                .to_string(),
-        };
+    if pdfcraft_engine::ocr::engine_unavailable_reason().is_some() && !downloading {
+        // Said in the interface's language: the notice users know for the missing models.
+        let text = tl!(
+            "Text recognition isn't installed: its model files are missing. Reinstall PdfCraft, or set PDFCRAFT_MODELS to the folder that holds them."
+        );
         ui.label(egui::RichText::new(text).small().color(t.text_muted));
         ui.add_space(6.0);
     }
     ui.add_space(6.0);
     let (mut go, mut cancel) = (false, false);
-    let can_run = pdfcraft_engine::ocr::engine_unavailable_reason(d.engine).is_none();
+    let can_run = pdfcraft_engine::ocr::engine_unavailable_reason().is_none();
     ui.horizontal(|ui| {
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if ui.add_enabled_ui(can_run, |ui| widgets::pill_button(ui, tl!("Recognize text"), true)).inner.clicked() {
@@ -449,7 +377,7 @@ impl PdfCraftApp {
             return;
         }
         #[cfg(target_arch = "wasm32")]
-        if self.web_models_missing(self.ocr_draft.engine) {
+        if self.web_models_missing() {
             return;
         }
         let d = &self.ocr_draft;
@@ -473,9 +401,8 @@ impl PdfCraftApp {
     /// Without an engine the page waits for one (see [`Self::await_ocr_models`]).
     pub(crate) fn auto_ocr_scanned_page(&mut self) {
         let Some(scan) = self.scan_to_read() else { return };
-        // the engine this run will use, not always the built-in one
         let mut settings = self.ocr_draft.settings();
-        if pdfcraft_engine::ocr::engine_unavailable_reason(settings.engine).is_some() {
+        if pdfcraft_engine::ocr::engine_unavailable_reason().is_some() {
             self.await_ocr_models(&scan);
             return;
         }
@@ -577,7 +504,7 @@ impl PdfCraftApp {
             self.poll_ocr();
         }
         #[cfg(not(target_arch = "wasm32"))]
-        self.run_ocr_job(id, job, settings, progress, guard, auto, editable);
+        self.run_ocr_job(id, job, progress, guard, auto, editable);
     }
 
     /// Read the pages on a worker thread (inline in tests).
@@ -587,7 +514,6 @@ impl PdfCraftApp {
         &mut self,
         id: DocId,
         job: pdfcraft_engine::ocr::OcrJob,
-        settings: OcrSettings,
         progress: Arc<Mutex<OcrProgress>>,
         guard: pdfcraft_engine::ocr::OcrGuard,
         auto: Option<AutoOcr>,
@@ -599,7 +525,7 @@ impl PdfCraftApp {
         let work = move || {
             crate::i18n::set_current(lang);
             let result = recognize_guarded(|| {
-                pdfcraft_engine::ocr::recognizers(&settings).map(|r| {
+                pdfcraft_engine::ocr::recognizers().map(|r| {
                     job.run(&r, |done, total| {
                         let Ok(mut s) = p.lock() else { return false };
                         s.done = done;
@@ -688,7 +614,7 @@ impl PdfCraftApp {
         #[cfg(target_arch = "wasm32")]
         {
             // The files wait for the models rather than having to be chosen again.
-            if self.web_models_missing(settings.engine) {
+            if self.web_models_missing() {
                 self.ocr_web_waiting = Some((files, settings));
                 return;
             }
@@ -723,7 +649,7 @@ impl PdfCraftApp {
     #[cfg(target_arch = "wasm32")]
     fn start_waiting_web_batch(&mut self) {
         let Some((_, settings)) = &self.ocr_web_waiting else { return };
-        if pdfcraft_engine::ocr::engine_unavailable_reason(settings.engine).is_none() {
+        if pdfcraft_engine::ocr::engine_unavailable_reason().is_none() {
             if let Some((files, settings)) = self.ocr_web_waiting.take() {
                 self.start_web_batch(files, settings);
             }
@@ -748,7 +674,7 @@ impl PdfCraftApp {
     #[cfg(not(target_arch = "wasm32"))]
     fn run_ocr_files(&mut self, files: Vec<(String, Vec<u8>)>, settings: OcrSettings, dir: std::path::PathBuf) {
         // The engines are built (and named if they cannot be) before anything starts.
-        let recognizers = match pdfcraft_engine::ocr::recognizers(&settings) {
+        let recognizers = match pdfcraft_engine::ocr::recognizers() {
             Ok(r) => r,
             Err(why) => {
                 self.notify_error(why);
@@ -802,11 +728,11 @@ impl PdfCraftApp {
         }
     }
 
-    /// The web build downloads the models the first time they're needed: while `engine` can't
-    /// run for want of them, start (or retry) the download, say so and return `true`.
+    /// The web build downloads the models the first time they're needed: while recognition
+    /// can't run for want of them, start (or retry) the download, say so and return `true`.
     #[cfg(target_arch = "wasm32")]
-    pub(crate) fn web_models_missing(&mut self, engine: EngineChoice) -> bool {
-        if pdfcraft_engine::ocr::engine_unavailable_reason(engine).is_none() {
+    pub(crate) fn web_models_missing(&mut self) -> bool {
+        if pdfcraft_engine::ocr::engine_unavailable_reason().is_none() {
             return false;
         }
         if crate::ocr_web::state() != crate::ocr_web::State::Loading
@@ -822,9 +748,7 @@ impl PdfCraftApp {
     #[cfg(target_arch = "wasm32")]
     fn pump_web_ocr(&mut self) {
         self.start_waiting_web_batch();
-        if self.views.iter().any(|v| !v.auto_ocr_awaiting_models.is_empty())
-            && pdfcraft_engine::ocr::engine_unavailable_reason(EngineChoice::Ocrs).is_none()
-        {
+        if self.views.iter().any(|v| !v.auto_ocr_awaiting_models.is_empty()) && pdfcraft_engine::ocr::engine_unavailable_reason().is_none() {
             self.ocr_models_loaded();
         }
         let Some(ctx) = self.ctx.clone() else { return };
@@ -1345,7 +1269,7 @@ mod tests {
         let pdf = s.create_from_text("t", "Already typed here").expect("fixture");
         let files = vec![("a.pdf".into(), pdf.to_vec()), ("b.pdf".into(), pdf.to_vec())];
         let progress = Mutex::new(BatchProgress { total: files.len(), cancel: true, ..Default::default() });
-        let recognizers = Recognizers { primary: Arc::new(Fake { confidence: 95.0 }), secondary: None };
+        let recognizers = Recognizers { primary: Arc::new(Fake { confidence: 95.0 }) };
         let writes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let w = writes.clone();
         let msg = run_batch_files(files, OcrSettings { skip_text_files: true, ..Default::default() }, &recognizers, true, &progress, move |_, _| {
@@ -1375,7 +1299,7 @@ mod tests {
         let pdf = s.create_from_text("t", "fake scan").expect("fixture");
         let files = vec![("scan.pdf".into(), pdf.to_vec()), ("clean.pdf".into(), pdf.to_vec())];
         let progress = Mutex::new(BatchProgress { total: files.len(), ..Default::default() });
-        let recognizers = Recognizers { primary: Arc::new(Fake { confidence: 40.0 }), secondary: None };
+        let recognizers = Recognizers { primary: Arc::new(Fake { confidence: 40.0 }) };
         // The fixtures are text PDFs standing in for scans; the default skip-text-pages option
         // would (correctly) leave them alone, so the batch here reads everything.
         let settings = OcrSettings { skip_text_pages: false, ..Default::default() };
@@ -1395,7 +1319,7 @@ mod tests {
     fn the_batch_note_uses_the_settings_threshold() {
         let s = pdfcraft_engine::Session::new();
         let pdf = s.create_from_text("t", "fake scan").expect("fixture");
-        let recognizers = Recognizers { primary: Arc::new(Fake { confidence: 40.0 }), secondary: None };
+        let recognizers = Recognizers { primary: Arc::new(Fake { confidence: 40.0 }) };
         let run = |threshold: f32| {
             let files = vec![("scan.pdf".into(), pdf.to_vec())];
             let progress = Mutex::new(BatchProgress { total: files.len(), ..Default::default() });
@@ -1423,21 +1347,6 @@ mod tests {
         e.output_folder = Some("kept".into());
         e.apply_pref(&serde_json::json!({ "output_folder": "" }));
         assert_eq!(e.output_folder.as_deref(), Some("kept"), "an empty value is not a folder");
-    }
-
-    /// "Automatic" saved without a strategy reads the way Automatic reads by default (the
-    /// second engine joins when the first is unsure); an explicit choice always stands.
-    #[test]
-    fn an_automatic_engine_without_a_saved_strategy_is_confidence_weighted() {
-        let mut d = OcrDraft::default();
-        d.apply_pref(&serde_json::json!({ "engine": "auto" }));
-        assert_eq!((d.engine, d.strategy), (EngineChoice::Auto, MergeStrategy::ConfidenceWeighted));
-        let mut named = OcrDraft::default();
-        named.apply_pref(&serde_json::json!({ "engine": "tesseract" }));
-        assert_eq!(named.strategy, MergeStrategy::PrimaryOnly, "a named engine reads alone");
-        let mut explicit = OcrDraft::default();
-        explicit.apply_pref(&serde_json::json!({ "engine": "auto", "strategy": "primary" }));
-        assert_eq!((explicit.engine, explicit.strategy), (EngineChoice::Auto, MergeStrategy::PrimaryOnly));
     }
 
     /// Two inputs of one file name (from different folders, or differing only in case) would

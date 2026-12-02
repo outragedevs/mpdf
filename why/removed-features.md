@@ -37,6 +37,11 @@ the automation tools, the tests and the parity claims. Removed so far:
   Korean font a PDF does not embed with an installed face (that text draws nothing on screen, as it
   already did in exports and printing). `PDFCRAFT_SYSTEM_FONTS` is gone. Embedded fonts and the
   craft-fonts faces stay, Japanese included.
+- **Tesseract as a second OCR engine.** Recognize text no longer runs an installed `tesseract`
+  program or merges two engines' readings (Automatic, ROVER, confidence weighted); the Engine and
+  Combine engines choices, the `engine` and `strategy` tool arguments and `PDFCRAFT_TESSERACT` are
+  gone. The built-in ocrs engine reads alone, as it did by default. If another engine is ever
+  needed, it is to be attached through an API (owner's note).
 
 **Why:** every feature is code to review, dependencies to update and behaviour to keep working on
 the office's servers. A feature nobody uses only costs that.

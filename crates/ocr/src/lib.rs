@@ -1,10 +1,8 @@
 //! pdfcraft-ocr — Scan & OCR ▸ Recognize text (L4).
 //!
-//! The caller renders a page to pixels ([`OcrImage`]) and hands it to a [`Recognizer`]. Two
-//! engines exist: the pure-Rust `OcrsRecognizer` (ocrs, MIT/Apache-2.0, with its pre-trained
-//! models, CC-BY-SA-4.0, fetched by `cargo xtask models`; see ATTRIBUTION.toml) and — off the
-//! web — `tesseract::TesseractCli`, which drives an installed `tesseract` binary as an external
-//! process. `merge` combines two engines' readings (ROVER), `preprocess` cleans the raster up
+//! The caller renders a page to pixels ([`OcrImage`]) and hands it to a [`Recognizer`]: the
+//! pure-Rust `OcrsRecognizer` (ocrs, MIT/Apache-2.0, with its pre-trained models, CC-BY-SA-4.0,
+//! fetched by `cargo xtask models`; see ATTRIBUTION.toml). `preprocess` cleans the raster up
 //! between rendering and recognition, and [`text_layer`] turns words placed in user space into
 //! page content: invisible text (rendering mode 3) over each word, so the page becomes a
 //! searchable image (Acrobat's "Searchable Image (Exact)": the image is left untouched).
@@ -15,22 +13,17 @@
 //! display fonts. WinAnsi-only invisible text keeps the standard Helvetica layout here.
 //!
 //! The ocrs models read the Latin alphabet (English and other languages written without
-//! accents); Tesseract (the `tesseract` module, off the web build) reads whatever its installed
-//! language packs cover.
+//! accents).
 
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 pub mod confidence;
-pub mod merge;
 mod ocrs;
 mod pitch;
 pub mod preprocess;
-#[cfg(not(target_arch = "wasm32"))]
-pub mod tesseract;
 mod tiles;
 
 pub use confidence::{ConfidenceBand, band_for, is_suspect, low_confidence};
-pub use merge::{MergeStrategy, StrategyOutcome, mean_confidence, recognize_with_strategy, rover_merge};
 pub use ocrs::{
     ALPHABET, DETECTION_MODEL, DETECTION_MODEL_SHA256, LANGUAGES, Models, Ocr, OcrsRecognizer, RECOGNITION_MODEL, RECOGNITION_MODEL_SHA256,
 };
@@ -61,14 +54,6 @@ pub enum OcrError {
     ImageTooLarge,
     #[error("the image buffer holds {got} bytes, expected {want} for {width}x{height} RGBA")]
     ImageSize { got: usize, want: usize, width: u32, height: u32 },
-    #[error("the tesseract program is not available: {0}")]
-    NoTesseract(String),
-    #[error("tesseract did not finish within {0} seconds")]
-    Timeout(u64),
-    #[error("tesseract produced more than {0} bytes of output")]
-    OutputTooLarge(u64),
-    #[error("tesseract failed: {0}")]
-    Process(String),
 }
 
 /// An RGBA8 raster, row-major, top-left origin: what the engines read. The fields are private
@@ -155,8 +140,7 @@ pub struct Word {
     /// How sure the engine is, 0–100, when it reports a confidence at all (`None`: the ocrs
     /// engine does not).
     pub confidence: Option<f32>,
-    /// Which engine read this word: the recogniser's [`Recognizer::id`], or `"ROVER"` when two
-    /// engines were merged and the surviving text is the merged choice.
+    /// Which engine read this word: the recogniser's [`Recognizer::id`].
     pub source: String,
 }
 
@@ -189,8 +173,7 @@ impl Line {
 /// What a recogniser needs to know beyond the pixels.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RecognizeOptions {
-    /// Language code from [`LANGUAGES`] (`"en"`, `"de"`, …). Engines map it to their own codes
-    /// (Tesseract: `tesseract::language_code`, allow-listed before anything reaches a process);
+    /// Language code from [`LANGUAGES`] (`"en"`, `"de"`, …). Engines map it to their own codes;
     /// unknown codes fall back to the engine's default.
     pub language: String,
 }
@@ -202,10 +185,9 @@ impl Default for RecognizeOptions {
 }
 
 /// One text-recognition engine. Implementations are shared across threads
-/// (`Arc<dyn Recognizer>`); `available` and `recognize` may spawn processes only off the web
-/// build (see the `tesseract` module).
+/// (`Arc<dyn Recognizer>`) and never start another program.
 pub trait Recognizer: Send + Sync {
-    /// The engine's short name (`"ocrs"`, `"tesseract"`): what [`Word::source`] carries and
+    /// The engine's short name (`"ocrs"`): what [`Word::source`] carries and
     /// what settings and tools name it by.
     fn id(&self) -> &'static str;
     /// Whether this engine can run right now (models installed, binary found).

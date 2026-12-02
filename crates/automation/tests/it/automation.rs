@@ -9310,7 +9310,7 @@ fn ocr_tools_make_a_scan_searchable() {
     let status = ok(&mut a, "ocr_status", json!({}));
     assert_eq!(status["languages"][0]["code"], "en");
     assert_eq!(status["engines"][0]["id"], "ocrs", "{status}");
-    assert!(status["engines"][1]["id"] == "tesseract" && status["engines"][1]["available"].is_boolean(), "{status}");
+    assert_eq!(status["engines"].as_array().map(Vec::len), Some(1), "only the built-in engine: {status}");
     if status["available"] != true {
         eprintln!("skipped: OCR models not installed");
         return;
@@ -9325,37 +9325,15 @@ fn ocr_tools_make_a_scan_searchable() {
     let again = ok(&mut a, "ocr_recognize", json!({ "doc": scan, "pages": [1] }));
     assert!(again["pages"][0]["skipped"].is_string(), "{again}");
     assert!(matches!(a.call("ocr_recognize", &json!({ "doc": scan, "language": "xx" })), Err(ToolError::InvalidArgs(_))));
-    // An engine that cannot run is named up front, before anything is read.
-    if status["engines"][1]["available"] != true {
-        let why = a.call("ocr_recognize", &json!({ "doc": scan, "engine": "tesseract", "skip_text_pages": false })).unwrap_err();
-        assert!(matches!(why, ToolError::Failed(_)), "{why}");
-        assert!(why.to_string().contains("tesseract"), "{why}");
-    }
     // ocr_words: the recognition's words with confidence, band and suspects, changing nothing.
-    // ocrs reports no confidences, so `auto` + a confidence merge is asked for when the second
-    // engine is there to supply them; without it confidence and band are honestly null.
+    // ocrs reports no confidences, so confidence and band are honestly null.
     ok(&mut a, "doc_close", json!({ "doc": scan, "discard_changes": true }));
     let scan = ok(&mut a, "doc_create", json!({ "from": "images", "paths": [png.to_string_lossy()] }))["doc"].as_u64().unwrap();
-    let mut args = json!({ "doc": scan });
-    if status["engines"][1]["available"] == true {
-        args["engine"] = json!("auto");
-        args["strategy"] = json!("confidence");
-    }
-    let words = ok(&mut a, "ocr_words", args);
+    let words = ok(&mut a, "ocr_words", json!({ "doc": scan }));
     assert!(words["words"].as_u64().unwrap() >= 4, "{words}");
     let first = &words["pages"][0]["words"][0];
     assert!(first["text"].is_string() && first["box"].as_array().is_some_and(|b| b.len() == 4), "{words}");
-    if status["engines"][1]["available"] == true {
-        let with_confidence = words["pages"][0]["words"]
-            .as_array()
-            .expect("words")
-            .iter()
-            .filter(|w| w["confidence"].is_number() && w["band"].as_str().is_some())
-            .count();
-        assert!(with_confidence >= 4, "the second engine's confidences arrive: {words}");
-    } else {
-        assert!(first["confidence"].is_null() && first["band"].is_null() && first["suspect"] == false, "{words}");
-    }
+    assert!(first["confidence"].is_null() && first["band"].is_null() && first["suspect"] == false, "{words}");
     assert!(a.call("edit_undo", &json!({ "doc": scan })).is_err(), "ocr_words changes nothing, so there is no undo");
 }
 

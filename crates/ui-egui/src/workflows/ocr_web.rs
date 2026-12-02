@@ -14,9 +14,7 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 use crate::ocr_route::{Inbox, Router};
-use pdfcraft_engine::ocr::{
-    DETECTION_MODEL, FileJob, Line, Ocr, OcrImage, OcrPage, OcrSettings, OcrShot, OcrSteps, Opened, RECOGNITION_MODEL, StrategyOutcome,
-};
+use pdfcraft_engine::ocr::{DETECTION_MODEL, FileJob, Line, Ocr, OcrImage, OcrPage, OcrSettings, OcrShot, OcrSteps, Opened, RECOGNITION_MODEL};
 use wasm_bindgen::{JsCast, JsValue, closure::Closure};
 
 /// The models are about 12 MB together; a response far larger isn't one of them.
@@ -407,9 +405,9 @@ impl Pages {
                                 shot.take_image();
                                 self.reading.push((id, order, shot));
                             }
-                            // No worker can take it: read it here, with the job's engines.
+                            // No worker can take it: read it here.
                             None => {
-                                let page = match pdfcraft_engine::ocr::recognizers(self.steps.settings()) {
+                                let page = match pdfcraft_engine::ocr::recognizers() {
                                     Ok(r) => shot.read(&r),
                                     Err(e) => shot.place(Err(e)),
                                 };
@@ -435,10 +433,9 @@ impl Pages {
     }
 }
 
-/// Place what a worker read: its one engine's reading (every strategy reads that way without a
-/// second engine, and the web build has only ocrs).
+/// Place what a worker read.
 fn place(shot: &OcrShot, lines: Result<Vec<Line>, String>) -> OcrPage {
-    shot.place(lines.map(|lines| StrategyOutcome { lines, ..Default::default() }))
+    shot.place(lines)
 }
 
 /// Recognize text in multiple files, one file at a time through [`Pages`]; each searchable copy

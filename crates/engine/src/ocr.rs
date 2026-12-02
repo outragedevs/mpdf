@@ -15,8 +15,8 @@ use pdfcraft_render::text::TextFilter;
 use pdfcraft_render::{PageInfo, PageRenderer, RenderConfig, RenderRequest, RequestKind};
 
 pub use pdfcraft_ocr::{
-    ConfidenceBand, DETECTION_MODEL, LANGUAGES, Line, MergeStrategy, Models, Ocr, OcrError, OcrImage, PlacedWord, RECOGNITION_MODEL, Recognizer,
-    StrategyOutcome, Word, band_for, is_suspect, lines_from_json, low_confidence,
+    ConfidenceBand, DETECTION_MODEL, LANGUAGES, Line, Models, Ocr, OcrError, OcrImage, PlacedWord, RECOGNITION_MODEL, Recognizer, Word, band_for,
+    is_suspect, lines_from_json, low_confidence,
 };
 
 use crate::{DocId, Edit, EditError, Session};
@@ -27,51 +27,6 @@ pub(crate) mod layer;
 /// Bound recognition/review inputs before cloning or planning glyphs.
 pub fn validate_ocr_words<'a>(words: impl IntoIterator<Item = &'a PlacedWord>) -> Result<usize, String> {
     layer::validate_words(words).map_err(|e| e.to_string())
-}
-
-/// Which recognition engine to use. The default is ocrs, the pure-Rust engine; "Automatic" is
-/// an ensemble — ocrs reading first, Tesseract as a second opinion, merged per the strategy —
-/// when both are available.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum EngineChoice {
-    /// The pure-Rust ocrs engine (the default).
-    #[default]
-    Ocrs,
-    /// The installed `tesseract` binary, as an external process.
-    Tesseract,
-    /// Ensemble: the default engine first, the other one as a secondary when available.
-    Auto,
-}
-
-impl EngineChoice {
-    /// Parse a choice; unknown names fall back to the default (ocrs), like Acrobat's dialogs
-    /// fall back for unknown persisted values.
-    pub fn parse(s: &str) -> EngineChoice {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "tesseract" => EngineChoice::Tesseract,
-            "auto" | "automatic" | "ensemble" => EngineChoice::Auto,
-            _ => EngineChoice::Ocrs,
-        }
-    }
-
-    /// The strategy this choice reads with when none was chosen. Automatic exists to bring in
-    /// the second engine, so it asks it when the first reading is weak or of unknown
-    /// confidence ([`MergeStrategy::ConfidenceWeighted`]); a single named engine reads alone.
-    pub fn default_strategy(self) -> MergeStrategy {
-        match self {
-            EngineChoice::Auto => MergeStrategy::ConfidenceWeighted,
-            EngineChoice::Ocrs | EngineChoice::Tesseract => MergeStrategy::PrimaryOnly,
-        }
-    }
-
-    /// The name settings and tools use for this choice.
-    pub fn name(self) -> &'static str {
-        match self {
-            EngineChoice::Ocrs => "ocrs",
-            EngineChoice::Tesseract => "tesseract",
-            EngineChoice::Auto => "auto",
-        }
-    }
 }
 
 /// What to produce from a recognition. **Searchable** (the default) adds the existing
@@ -125,10 +80,6 @@ pub struct OcrSettings {
     /// Read pages even when the skip options would leave them alone ("Force OCR (override
     /// skip options)").
     pub force_ocr: bool,
-    /// Which engine reads the pages.
-    pub engine: EngineChoice,
-    /// How the engines' readings combine (see [`MergeStrategy`]).
-    pub strategy: MergeStrategy,
     /// Preprocessing, all off by default (a scan is passed through as rendered):
     /// straighten pages scanned at 90°/180°/270°.
     pub auto_rotate: bool,
@@ -147,12 +98,6 @@ pub struct OcrSettings {
     /// counted for "N low-confidence word(s) on page(s) …" (see [`low_confidence`]; unrelated
     /// to the review overlay's bands, which use [`band_for`]).
     pub low_confidence_threshold: f32,
-    /// Where the Tesseract program lives, when the user configured it (a preference — the
-    /// `PDFCRAFT_TESSERACT` environment variable is the fallback in the engine; never taken
-    /// from document data). A configured path must be absolute to an existing, executable
-    /// file; an invalid configuration makes the engine unavailable rather than silently
-    /// searching the PATH. `None` means the PATH search decides.
-    pub tesseract_path: Option<String>,
 }
 
 /// A recognised word whose box is at least this much covered by the page's own text is that
@@ -199,8 +144,6 @@ impl Default for OcrSettings {
             native_text_only: false,
             skip_text_files: false,
             force_ocr: false,
-            engine: EngineChoice::default(),
-            strategy: MergeStrategy::default(),
             auto_rotate: false,
             deskew: false,
             denoise: false,
@@ -208,7 +151,6 @@ impl Default for OcrSettings {
             output_mode: OutputMode::default(),
             region: None,
             low_confidence_threshold: 60.0,
-            tesseract_path: None,
         }
     }
 }
@@ -222,8 +164,8 @@ pub struct OcrPage {
     pub already_on_page: usize,
     /// Why the page was not read, if it was skipped.
     pub skipped: Option<String>,
-    /// Notes about a partial reading: the words stand, but something on the way did not (an
-    /// ensemble partner failed and the page keeps the primary engine's reading alone).
+    /// Notes about a partial reading: the words stand, but something on the way did not (such
+    /// as characters no font could show in editable output).
     pub notes: Vec<String>,
 }
 
@@ -247,11 +189,9 @@ impl OcrPage {
     }
 }
 
-/// The engines a job reads with: one primary and, for ensemble strategies, an optional
-/// secondary.
+/// The engine a job reads with: the built-in ocrs recogniser.
 pub struct Recognizers {
     pub primary: Arc<dyn Recognizer>,
-    pub secondary: Option<Arc<dyn Recognizer>>,
 }
 
 struct EngineCache {
@@ -275,20 +215,10 @@ fn ocrs_loaded() -> bool {
     ENGINES.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|c| c.ocrs.is_some())
 }
 
-/// How long a negative engine probe (no program there) is remembered. A short TTL, not
-/// forever: a tesseract installed while the app runs is found by the next job, without a
-/// restart. An engine that was found is remembered for the session.
+/// How long a negative probe (models not there) is remembered: models installed while the app
+/// runs are found without a restart. Models that were found are remembered for the session.
 #[cfg(not(target_arch = "wasm32"))]
 const NEGATIVE_TTL: Duration = Duration::from_secs(30);
-
-/// The remembered Tesseract probe: the configured location it answers for, the engine it
-/// found (`None` for a probe that failed), and when that probe happened.
-#[cfg(not(target_arch = "wasm32"))]
-struct CachedTesseract {
-    key: Option<String>,
-    found: Option<Arc<dyn Recognizer>>,
-    at: Instant,
-}
 
 /// Whether a probe result still counts: a found engine for the session, a failed probe until
 /// [`NEGATIVE_TTL`] passes (split out so tests can pass the clock).
@@ -297,120 +227,7 @@ fn probe_fresh(found: bool, at: Instant, now: Instant) -> bool {
     found || now.duration_since(at) < NEGATIVE_TTL
 }
 
-/// The remembered Tesseract probe (one slot: the last location asked about).
-#[cfg(not(target_arch = "wasm32"))]
-static TESSERACT_PROBE: Mutex<Option<CachedTesseract>> = Mutex::new(None);
-
-/// Whether a background probe, started for the UI by [`tesseract_engine_now`], is running now.
-/// At most one runs at a time.
-#[cfg(not(target_arch = "wasm32"))]
-static PROBING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// The Tesseract engine: found once (it answers `--list-langs` through a process) and then
-/// remembered, per configured path; a failed probe is retried after [`NEGATIVE_TTL`]. No
-/// static mutex is held while the discovery process runs: the cache is read under the lock,
-/// released for the probe, and the result is written back when it arrives (concurrent probes
-/// of the same location may both run; the last write wins and both answers are valid). A
-/// user-configured path (`settings.tesseract_path`, else the `PDFCRAFT_TESSERACT`
-/// environment variable) is validated before any process starts; an invalid configuration is
-/// unavailable rather than a PATH fallback. This waits for the probe: the UI thread uses
-/// [`tesseract_engine_now`].
-#[cfg(not(target_arch = "wasm32"))]
-fn tesseract_engine(configured: Option<&str>) -> Option<Arc<dyn Recognizer>> {
-    if let Cached::Fresh(found) = cached_tesseract(configured) {
-        return found;
-    }
-    let key = configured.map(str::to_string);
-    // The probe (a `--list-langs` process, up to the timeout) runs outside every static mutex.
-    let found = match configured {
-        Some(path) => pdfcraft_ocr::tesseract::TesseractCli::at(std::path::PathBuf::from(path)).map(|t| Arc::new(t) as Arc<dyn Recognizer>),
-        None => pdfcraft_ocr::tesseract::TesseractCli::find().map(|t| Arc::new(t) as Arc<dyn Recognizer>),
-    };
-    *TESSERACT_PROBE.lock().unwrap_or_else(|e| e.into_inner()) = Some(CachedTesseract { key, found: found.clone(), at: Instant::now() });
-    found
-}
-
-/// What the UI may know about the Tesseract probe without waiting for it.
-#[cfg(not(target_arch = "wasm32"))]
-enum Probe {
-    /// An answer: the engine, or `None` when there is none. It may be an old one that a
-    /// background probe is refreshing.
-    Known(Option<Arc<dyn Recognizer>>),
-    /// No answer yet: the first background probe is running (or could not be started).
-    Pending,
-}
-
-/// What the cache holds for a location.
-#[cfg(not(target_arch = "wasm32"))]
-enum Cached {
-    /// A usable answer (see [`probe_fresh`]).
-    Fresh(Option<Arc<dyn Recognizer>>),
-    /// A failed probe older than [`NEGATIVE_TTL`]: still the best known answer, but due again.
-    Stale(Option<Arc<dyn Recognizer>>),
-    /// Nothing for this location.
-    Missing,
-}
-
-/// [`tesseract_engine`] for the UI thread, which must never wait on a process: the cached
-/// answer is returned at once, and when it is missing or due for a retry one background thread
-/// runs the probe (it fills the cache). The answer is [`Probe::Pending`] only until the first
-/// probe of a location lands, so a retry never makes the choice flicker.
-#[cfg(not(target_arch = "wasm32"))]
-fn tesseract_engine_now(configured: Option<&str>) -> Probe {
-    let known = match cached_tesseract(configured) {
-        Cached::Fresh(found) => return Probe::Known(found),
-        Cached::Stale(found) => Some(found),
-        Cached::Missing => None,
-    };
-    if !PROBING.swap(true, std::sync::atomic::Ordering::AcqRel) {
-        let configured = configured.map(str::to_string);
-        let started = std::thread::Builder::new().name("pdfcraft-tesseract-probe".into()).spawn(move || {
-            let _ = tesseract_engine(configured.as_deref());
-            PROBING.store(false, std::sync::atomic::Ordering::Release);
-        });
-        if started.is_err() {
-            PROBING.store(false, std::sync::atomic::Ordering::Release);
-        }
-    }
-    known.map_or(Probe::Pending, Probe::Known)
-}
-
-/// Whether the Tesseract probe is running in the background right now. The interface asks it
-/// while it shows an engine choice that read as "still checking", to look again soon.
-pub fn engine_probe_running() -> bool {
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        PROBING.load(std::sync::atomic::Ordering::Acquire)
-    }
-    #[cfg(target_arch = "wasm32")]
-    {
-        false
-    }
-}
-
-/// What the cache holds for `configured`. Never starts a process.
-#[cfg(not(target_arch = "wasm32"))]
-fn cached_tesseract(configured: Option<&str>) -> Cached {
-    let slot = TESSERACT_PROBE.lock().unwrap_or_else(|e| e.into_inner());
-    cache_lookup(slot.as_ref(), configured, Instant::now())
-}
-
-/// [`cached_tesseract`] over an explicit slot and clock (so tests can pass both).
-#[cfg(not(target_arch = "wasm32"))]
-fn cache_lookup(slot: Option<&CachedTesseract>, configured: Option<&str>, now: Instant) -> Cached {
-    match slot {
-        Some(c) if c.key.as_deref() == configured => {
-            if probe_fresh(c.found.is_some(), c.at, now) {
-                Cached::Fresh(c.found.clone())
-            } else {
-                Cached::Stale(c.found.clone())
-            }
-        }
-        _ => Cached::Missing,
-    }
-}
-
-/// Whether the ocrs models are installed, remembered like the Tesseract probe (found: for the
+/// Whether the ocrs models are installed, remembered (found: for the
 /// session; missing: for [`NEGATIVE_TTL`]), so per-frame UI checks do not search the disk.
 #[cfg(not(target_arch = "wasm32"))]
 fn models_installed_cached() -> bool {
@@ -433,144 +250,29 @@ fn models_installed_cached() -> bool {
     ocrs_loaded()
 }
 
-/// The program's `--version` line, remembered per program path for the session (`ocr_status`
-/// asks every time it is called; the version of an installed binary does not change under a
-/// running app often enough to start a process each time).
-#[cfg(not(target_arch = "wasm32"))]
-fn tesseract_version(program: &str) -> Option<String> {
-    static VERSIONS: Mutex<Vec<(String, Option<String>)>> = Mutex::new(Vec::new());
-    if let Some((_, v)) = VERSIONS.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(p, _)| p == program) {
-        return v.clone();
-    }
-    // Validated (absolute, existing, executable) before the process starts; run outside the lock.
-    let path = std::path::PathBuf::from(program);
-    let version = pdfcraft_ocr::tesseract::program_is_usable(&path).then(|| pdfcraft_ocr::tesseract::TesseractCli::new(path).version()).flatten();
-    let mut cache = VERSIONS.lock().unwrap_or_else(|e| e.into_inner());
-    if cache.len() < 16 && !cache.iter().any(|(p, _)| p == program) {
-        cache.push((program.to_string(), version.clone()));
-    }
-    version
-}
-
-/// The Tesseract program the engine would run, named for `ocr_status`: the user-configured
-/// location when one is set, else what the PATH search resolves to. This function itself
-/// starts no process (the PATH search only looks at files), so a path here says where the
-/// engine looks, not that a program answers there; [`engines_status`], which reports it, does
-/// run the cached `--list-langs` probe and a cached `--version`. `None` when nothing is
-/// configured and the PATH holds no `tesseract` (or, on the web, when there is no process to
-/// run).
-#[cfg(not(target_arch = "wasm32"))]
-pub fn tesseract_program_path(configured: Option<&str>) -> Option<String> {
-    match configured {
-        Some(p) => Some(p.to_string()),
-        None => pdfcraft_ocr::tesseract::path_search().map(|p| p.to_string_lossy().into_owned()),
-    }
-}
-
-/// One engine's status, for `ocr_status`: whether it can run, why not when it cannot, and for
-/// Tesseract the program it would run and that program's version (both `None` on the web).
+/// The engine's status, for `ocr_status`: whether it can run, and why not when it cannot.
 #[derive(Clone, Debug, PartialEq)]
 pub struct EngineStatus {
     pub id: &'static str,
     pub available: bool,
     pub why_not: Option<String>,
-    pub program: Option<String>,
-    pub version: Option<String>,
 }
 
-/// The engines' status, in the order the Engine dropdown lists them: ocrs (built in), then
-/// tesseract (the external program). Tesseract's availability is judged the same way
-/// [`recognizers`] judges it under the default settings: the `PDFCRAFT_TESSERACT` environment
-/// variable when set, else the PATH. This waits for the (cached) Tesseract probe; the tools
-/// and tests call it, never the UI thread.
+/// The engine's status: ocrs, the built-in engine.
 pub fn engines_status() -> Vec<EngineStatus> {
-    engines_status_for(&OcrSettings::default())
-}
-
-/// [`engines_status`] for the location a job's `settings` name: `settings.tesseract_path` when
-/// set, else the environment variable, else the PATH, as [`recognizers`] decides it. (No tool
-/// takes a location, because an agent must not choose which program runs; the tools report the
-/// default settings.)
-pub fn engines_status_for(settings: &OcrSettings) -> Vec<EngineStatus> {
     let ocrs = ocrs_loaded() || Models::find().is_some();
-    let mut out = vec![EngineStatus { id: "ocrs", available: ocrs, why_not: (!ocrs).then(models_missing), program: None, version: None }];
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        let configured = configured_tesseract(settings);
-        let configured = configured.as_deref();
-        let available = tesseract_engine(configured).is_some();
-        let program = tesseract_program_path(configured);
-        // The version is a `--version` run against the validated program path, remembered per
-        // path; a program that answers `--list-langs` but not `--version` still counts as
-        // available.
-        let version = if available { program.as_deref().and_then(tesseract_version) } else { None };
-        let why_not = (!available).then(|| match configured {
-            Some(p) => format!("the configured tesseract location is not an absolute path to an existing, executable file: {p}"),
-            None => tesseract_unavailable(),
-        });
-        out.push(EngineStatus { id: "tesseract", available, why_not, program, version });
-    }
-    #[cfg(target_arch = "wasm32")]
-    {
-        let _ = settings;
-        out.push(EngineStatus { id: "tesseract", available: false, why_not: Some(tesseract_unavailable()), program: None, version: None });
-    }
-    out
+    vec![EngineStatus { id: "ocrs", available: ocrs, why_not: (!ocrs).then(models_missing) }]
 }
 
-/// The web build never spawns processes, so it never has Tesseract.
-#[cfg(target_arch = "wasm32")]
-fn tesseract_engine(configured: Option<&str>) -> Option<Arc<dyn Recognizer>> {
-    let _ = configured;
-    None
-}
-
-/// The configured Tesseract location: the user preference wins; the environment variable is
-/// the fallback (a preference file rarely survives onto another machine). Both are user
-/// choices — this is never taken from document data.
-fn configured_tesseract(settings: &OcrSettings) -> Option<String> {
-    settings.tesseract_path.clone().or_else(|| std::env::var_os("PDFCRAFT_TESSERACT").map(|v| v.to_string_lossy().into_owned()))
-}
-
-/// The engine selector: builds each engine once and hands out the pair `settings.engine`
-/// asks for. "Automatic" is an ensemble when both engines are available; a named engine that
-/// cannot start fails with its cause named.
-pub fn recognizers(settings: &OcrSettings) -> Result<Recognizers, String> {
-    // The Tesseract probe (a `--list-langs` process) runs before any static mutex is taken, so
-    // recognition on other threads is never blocked behind someone's discovery. A job that
-    // names its engines never starts it: only Tesseract and Automatic read anything from it,
-    // so an ocrs-only job pays no process and no wait.
-    let configured = configured_tesseract(settings);
-    let tesseract =
-        if matches!(settings.engine, EngineChoice::Tesseract | EngineChoice::Auto) { tesseract_engine(configured.as_deref()) } else { None };
+/// The engine a job reads with: built once and then handed out.
+pub fn recognizers() -> Result<Recognizers, String> {
     let mut slot = ENGINES.lock().unwrap_or_else(|e| e.into_inner());
     let cache = slot.get_or_insert_with(|| EngineCache { ocrs: None });
     if cache.ocrs.is_none() {
         // Cheap to re-attempt while the models are missing; expensive work is cached forever.
         cache.ocrs = pdfcraft_ocr::OcrsRecognizer::find().ok().map(|r| Arc::new(r) as Arc<dyn Recognizer>);
     }
-    let ocrs = cache.ocrs.clone();
-    match settings.engine {
-        EngineChoice::Ocrs => Ok(Recognizers { primary: ocrs.ok_or_else(models_missing)?, secondary: None }),
-        EngineChoice::Tesseract => Ok(Recognizers { primary: tesseract.ok_or_else(tesseract_unavailable)?, secondary: None }),
-        EngineChoice::Auto => match (ocrs, tesseract) {
-            (Some(p), s) => Ok(Recognizers { primary: p, secondary: s }),
-            (None, Some(p)) => Ok(Recognizers { primary: p, secondary: None }),
-            (None, None) => Err(models_missing()),
-        },
-    }
-}
-
-/// Why Tesseract cannot run, named for the user.
-#[cfg(not(target_arch = "wasm32"))]
-fn tesseract_unavailable() -> String {
-    "the tesseract program was not found (install it, or add it to the PATH)".into()
-}
-
-/// Why Tesseract cannot run, named for the user (the web build has no processes).
-#[cfg(target_arch = "wasm32")]
-fn tesseract_unavailable() -> String {
-    "the tesseract engine is not available in the web build".into()
+    Ok(Recognizers { primary: cache.ocrs.clone().ok_or_else(models_missing)? })
 }
 
 /// Why the ocrs engine cannot run, in the end-user wording the UI catalogs translate (the
@@ -579,52 +281,16 @@ fn models_missing() -> String {
     pdfcraft_ocr::OcrError::NoModels.to_string()
 }
 
-/// Whether recognition can run at all: the ocrs models are installed, or (off the web) a
-/// Tesseract program is found. This may run the Tesseract probe (a process, cached) and so
-/// waits for it: tools and tests call it; the UI asks [`engine_unavailable_reason`], which
-/// never waits.
+/// Whether recognition can run at all: the ocrs models are installed (or were loaded).
 pub fn available() -> bool {
-    let configured = std::env::var_os("PDFCRAFT_TESSERACT").map(|v| v.to_string_lossy().into_owned());
-    ocrs_loaded() || Models::find().is_some() || tesseract_engine(configured.as_deref()).is_some()
+    ocrs_loaded() || Models::find().is_some()
 }
 
-/// Why `engine` cannot run right now, named for the UI's tooltips (the Engine dropdown
-/// disables the choice with this text); `None` when it can. The app UI has no Tesseract
-/// location field of its own, so this judges the environment variable, exactly like
-/// [`available`] (no tool takes a per-job location either; `OcrSettings::tesseract_path` is
-/// for library callers, and [`recognizers`] validates it on its own).
-///
-/// Called on the UI thread every frame, so it never waits on a process: the answers are
-/// cached ([`NEGATIVE_TTL`] for a missing engine, refreshed in the background), and until the
-/// first Tesseract probe lands the choice reads as "still checking" (see
-/// [`engine_probe_running`], to ask for another frame meanwhile).
-pub fn engine_unavailable_reason(engine: EngineChoice) -> Option<String> {
-    let ocrs = models_installed_cached();
-    #[cfg(not(target_arch = "wasm32"))]
-    let tesseract = {
-        let configured = std::env::var_os("PDFCRAFT_TESSERACT").map(|v| v.to_string_lossy().into_owned());
-        match tesseract_engine_now(configured.as_deref()) {
-            Probe::Known(Some(_)) => Ok(()),
-            Probe::Known(None) => Err(tesseract_unavailable()),
-            Probe::Pending => Err(tesseract_checking()),
-        }
-    };
-    #[cfg(target_arch = "wasm32")]
-    let tesseract: Result<(), String> = Err(tesseract_unavailable());
-    match engine {
-        EngineChoice::Ocrs => (!ocrs).then(models_missing),
-        EngineChoice::Tesseract => tesseract.err(),
-        EngineChoice::Auto => match (ocrs, tesseract) {
-            (true, _) | (false, Ok(())) => None,
-            (false, Err(why)) => Some(format!("{}; {why}", models_missing())),
-        },
-    }
-}
-
-/// Why Tesseract cannot be chosen yet: its probe is still running in the background.
-#[cfg(not(target_arch = "wasm32"))]
-fn tesseract_checking() -> String {
-    "still checking whether the tesseract program can run; try again in a moment".into()
+/// Why recognition cannot run right now, named for the UI; `None` when it can. Called on the
+/// UI thread every frame, so the answer is cached ([`NEGATIVE_TTL`] while the models are
+/// missing).
+pub fn engine_unavailable_reason() -> Option<String> {
+    (!models_installed_cached()).then(models_missing)
 }
 
 /// What a started job expects of the document when its result is applied: the same open
@@ -839,7 +505,6 @@ impl OcrSteps {
             pixels_per_point: shot.width as f32 / info.width.max(1e-3),
             info,
             existing,
-            strategy: settings.strategy,
             options: pdfcraft_ocr::RecognizeOptions { language: settings.language.clone() },
             output_mode: settings.output_mode,
         })
@@ -862,7 +527,6 @@ pub struct OcrShot {
     info: PageInfo,
     /// The boxes of the page's own text, in view space.
     existing: Vec<[f32; 4]>,
-    strategy: MergeStrategy,
     options: pdfcraft_ocr::RecognizeOptions,
     output_mode: OutputMode,
 }
@@ -879,27 +543,18 @@ impl OcrShot {
         self.image.take()
     }
 
-    /// Recognise the image with `recognizers` (per the job's strategy) and place the words.
+    /// Recognise the image with `recognizers` and place the words.
     pub fn read(&self, recognizers: &Recognizers) -> OcrPage {
         let Some(image) = &self.image else { return self.place(Err("the page's image was handed to another reader".into())) };
-        let outcome = pdfcraft_ocr::recognize_with_strategy(
-            recognizers.primary.as_ref(),
-            recognizers.secondary.as_deref(),
-            self.strategy,
-            image,
-            &self.options,
-        );
-        self.place(outcome.map_err(|e| e.to_string()))
+        self.place(recognizers.primary.recognize(image, &self.options).map_err(|e| e.to_string()))
     }
 
     /// Put the lines recognised in [`Self::image`] on the page (or skip the page with the
-    /// error). A single engine's reading, which is all the web build's workers run, is
-    /// `StrategyOutcome { lines, ..Default::default() }`: every strategy reads that way when
-    /// there is no second engine.
-    pub fn place(&self, outcome: Result<StrategyOutcome, String>) -> OcrPage {
+    /// error).
+    pub fn place(&self, lines: Result<Vec<Line>, String>) -> OcrPage {
         let page = self.page;
-        let outcome = match outcome {
-            Ok(o) => o,
+        let lines = match lines {
+            Ok(lines) => lines,
             Err(e) => return OcrPage { page, words: Vec::new(), already_on_page: 0, skipped: Some(e), notes: Vec::new() },
         };
         let (info, inverse, offset, scale) = (&self.info, self.inverse, self.offset, self.pixels_per_point);
@@ -912,7 +567,7 @@ impl OcrShot {
         };
         // Validate recognition geometry and compare against existing text in view space,
         // undoing preprocessing and region offsets before testing overlap.
-        let (fresh, already): (Vec<_>, Vec<_>) = outcome.lines.iter().flat_map(|l| &l.words).filter(|w| box_writable(w)).partition(|w| {
+        let (fresh, already): (Vec<_>, Vec<_>) = lines.iter().flat_map(|l| &l.words).filter(|w| box_writable(w)).partition(|w| {
             let [l, t, r, b] = w.rect;
             let bounds = [(l, t), (r, t), (r, b), (l, b)].into_iter().fold(
                 [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY],
@@ -930,7 +585,7 @@ impl OcrShot {
             covered(bounds, &self.existing) < ALREADY_ON_PAGE
         });
         let words = fresh.into_iter().map(|w| PlacedWord::place(w, to_user)).collect::<Vec<_>>();
-        let mut notes = outcome.notes;
+        let mut notes = Vec::new();
         // Only visible editable output needs display glyphs. Searchable output preserves
         // every Unicode character with empty Type3 programs and ToUnicode maps.
         if self.output_mode == OutputMode::EditableText && !words.is_empty() {
@@ -1137,7 +792,7 @@ impl Session {
         if let Some(why) = self.get(id).and_then(|d| d.read_only_reason.clone()) {
             return Err(why);
         }
-        let recognizers = recognizers(&job.settings)?;
+        let recognizers = recognizers()?;
         let found = job.run(&recognizers, |_, _| true);
         self.apply_ocr(id, &found).map_err(|e| e.to_string())?;
         Ok(found)
@@ -1399,51 +1054,18 @@ mod tests {
         assert_eq!(OutputMode::parse(""), OutputMode::Searchable);
     }
 
-    #[test]
-    fn engine_choice_parsing() {
-        assert_eq!(EngineChoice::parse("tesseract"), EngineChoice::Tesseract);
-        assert_eq!(EngineChoice::parse(" AUTO "), EngineChoice::Auto);
-        assert_eq!(EngineChoice::parse("ocrs"), EngineChoice::Ocrs);
-        assert_eq!(EngineChoice::parse("wat"), EngineChoice::Ocrs, "unknown names fall back to the default");
-        assert_eq!(EngineChoice::default().name(), "ocrs");
-    }
-
-    /// Automatic reads with the second engine when the first is unsure unless a strategy was
-    /// chosen: "Primary only" would never run it. A named engine reads alone.
-    #[test]
-    fn automatic_defaults_to_the_confidence_weighted_strategy() {
-        assert_eq!(EngineChoice::Auto.default_strategy(), MergeStrategy::ConfidenceWeighted);
-        assert_eq!(EngineChoice::Ocrs.default_strategy(), MergeStrategy::PrimaryOnly);
-        assert_eq!(EngineChoice::Tesseract.default_strategy(), MergeStrategy::PrimaryOnly);
-    }
-
-    /// Settings default to today's behavior: ocrs, PrimaryOnly, no preprocessing, searchable.
+    /// Settings default to today's behavior: no preprocessing, searchable.
     #[test]
     fn settings_default_to_the_ocrs_status_quo() {
         let s = OcrSettings::default();
-        assert_eq!(s.engine, EngineChoice::Ocrs);
-        assert_eq!(s.strategy, MergeStrategy::PrimaryOnly);
         assert_eq!(s.output_mode, OutputMode::Searchable);
         assert!(!s.auto_rotate && !s.deskew && !s.denoise && !s.binarize);
         assert_eq!(s.region, None);
         assert_eq!(s.low_confidence_threshold, 60.0);
-        assert_eq!(s.tesseract_path, None, "no configured tesseract path by default: the PATH decides");
     }
 
-    /// A configured tesseract path that is not an absolute, existing, executable file makes
-    /// the Tesseract choice unavailable — the explicit setting is never silently replaced by
-    /// a PATH search (and this holds whatever this machine has installed).
-    #[test]
-    fn an_invalid_configured_tesseract_path_is_unavailable_not_a_fallback() {
-        let bogus = OcrSettings { engine: EngineChoice::Tesseract, tesseract_path: Some("not/a/program".into()), ..Default::default() };
-        match recognizers(&bogus) {
-            Ok(r) => panic!("a bogus configured path must not resolve: {:?}", r.primary.id()),
-            Err(e) => assert!(e.contains("tesseract"), "{e}"),
-        }
-    }
-
-    /// A failed engine probe is remembered only for the negative TTL — a program installed
-    /// while the app runs is found by a later job, without a restart — while a found engine is
+    /// A failed models probe is remembered only for the negative TTL — models installed while
+    /// the app runs are found by a later job, without a restart — while found ones are
     /// remembered for the session.
     #[test]
     fn a_negative_probe_expires_a_found_engine_does_not() {
@@ -1452,52 +1074,6 @@ mod tests {
         assert!(!probe_fresh(false, old, now), "past the TTL the probe is retried");
         assert!(probe_fresh(false, now - Duration::from_secs(5), now), "a fresh failure is not re-probed");
         assert!(probe_fresh(true, old, now), "a found engine is kept");
-    }
-
-    /// `ocr_status` and a job judge the same location: one named by the job's settings is the
-    /// one reported (here an invalid one, so no process starts and the answer is the same on
-    /// every machine).
-    #[test]
-    fn the_status_follows_the_location_a_job_names() {
-        let bogus = OcrSettings { tesseract_path: Some("not/a/program".into()), ..Default::default() };
-        let tesseract = engines_status_for(&bogus).into_iter().find(|e| e.id == "tesseract").expect("tesseract is always listed");
-        assert!(!tesseract.available, "{tesseract:?}");
-        assert!(tesseract.why_not.as_deref().is_some_and(|why| why.contains("not/a/program")), "{tesseract:?}");
-        assert_eq!(tesseract.program.as_deref(), Some("not/a/program"));
-    }
-
-    /// What the interface sees of the cache: a fresh answer as is, an expired failed probe as
-    /// the best known answer (shown while it is retried, so the choice does not flicker), and
-    /// nothing for a location nobody asked about.
-    #[test]
-    fn the_cache_lookup_keeps_a_stale_answer_and_knows_its_location() {
-        let now = Instant::now();
-        let old = now.checked_sub(Duration::from_secs(31)).unwrap();
-        let failed = |key: Option<&str>, at| CachedTesseract { key: key.map(str::to_string), found: None, at };
-        assert!(matches!(cache_lookup(None, None, now), Cached::Missing));
-        assert!(matches!(cache_lookup(Some(&failed(None, now)), None, now), Cached::Fresh(None)));
-        assert!(matches!(cache_lookup(Some(&failed(None, old)), None, now), Cached::Stale(None)));
-        assert!(matches!(cache_lookup(Some(&failed(Some("/x"), now)), None, now), Cached::Missing), "another location is another question");
-        let found = CachedTesseract { key: None, found: Some(Arc::new(Fake::new())), at: old };
-        assert!(matches!(cache_lookup(Some(&found), None, now), Cached::Fresh(Some(_))), "a found engine stays fresh");
-    }
-
-    /// Engine discovery never deadlocks or corrupts the cache: concurrent lookups with
-    /// different configured locations (all invalid, so they are refused before any process
-    /// starts) all finish.
-    #[test]
-    fn concurrent_engine_lookups_all_finish() {
-        let handles: Vec<_> = (0..8)
-            .map(|i| {
-                std::thread::spawn(move || {
-                    let configured = if i % 2 == 0 { Some(format!("not/a/program-{i}")) } else { None };
-                    let _ = tesseract_engine(configured.as_deref());
-                })
-            })
-            .collect();
-        for h in handles {
-            h.join().expect("no panic, no deadlock");
-        }
     }
 
     /// The preprocessing flags are not just plumbing: a page read with all four on still
@@ -1648,7 +1224,7 @@ mod tests {
         // Recognize: the job (carrying its guard) is captured first, then the reading runs.
         let job = s.ocr_job(id, &[], OcrSettings::default()).unwrap();
         let guard = job.guard.clone();
-        let r = recognizers(&job.settings).unwrap();
+        let r = recognizers().unwrap();
         let found = job.run(&r, |_, _| true);
         assert!(!found[0].words.is_empty(), "the scan was read: {:?}", found[0].skipped);
 
@@ -1676,52 +1252,13 @@ mod tests {
         assert!(text.contains("fox"), "{text}");
     }
 
-    /// The selector refuses an unusable engine with its cause named, and resolves the ensemble
-    /// when both engines exist (here: whatever this machine has for ocrs and tesseract).
+    /// The selector refuses an unusable engine with its cause named.
     #[test]
     fn selector_names_the_missing_engine() {
-        let tesseract = OcrSettings { engine: EngineChoice::Tesseract, ..Default::default() };
-        match recognizers(&tesseract) {
-            Ok(r) => assert_eq!(r.primary.id(), "tesseract"),
-            Err(e) => assert!(e.contains("tesseract"), "{e}"),
-        }
-        let ocrs = OcrSettings { engine: EngineChoice::Ocrs, ..Default::default() };
-        match recognizers(&ocrs) {
+        match recognizers() {
             Ok(r) => assert_eq!(r.primary.id(), "ocrs"),
             Err(e) => assert!(e.contains("models"), "{e}"),
         }
-    }
-
-    /// An ocrs-only choice never starts the Tesseract probe: the probe is a `--list-langs`
-    /// process, and a job that names its engine needs no reading from Tesseract. The test's
-    /// fake program touches a marker file when it runs, so the probe's start is observable;
-    /// it needs a Unix shell, like the other process fixtures.
-    #[cfg(unix)]
-    #[test]
-    fn an_ocrs_only_choice_never_probes_tesseract() {
-        use std::os::unix::fs::PermissionsExt;
-        let probe = |name: &str| {
-            let dir = std::env::temp_dir().join(format!("pdfcraft-ocr-probe-{}-{name}", std::process::id()));
-            std::fs::create_dir_all(&dir).unwrap();
-            let program = dir.join("fake-tesseract");
-            std::fs::write(&program, "#!/bin/sh\ntouch \"$0.probed\"\nexit 1\n").unwrap();
-            let mut perms = std::fs::metadata(&program).unwrap().permissions();
-            perms.set_mode(0o755);
-            std::fs::set_permissions(&program, perms).unwrap();
-            (dir.join("fake-tesseract.probed"), program.to_string_lossy().into_owned())
-        };
-        // An ocrs-only job: the configured location stays untouched.
-        let (marker, program) = probe("ocrs-only");
-        let ocrs_only = OcrSettings { engine: EngineChoice::Ocrs, tesseract_path: Some(program), ..Default::default() };
-        let _ = recognizers(&ocrs_only);
-        assert!(!marker.exists(), "an ocrs-only job must not start the tesseract probe");
-        std::fs::remove_file(marker.parent().unwrap().join("fake-tesseract")).ok();
-
-        // A Tesseract job does validate its program (that is how it is found usable).
-        let (marker, program) = probe("tesseract");
-        let wants = OcrSettings { engine: EngineChoice::Tesseract, tesseract_path: Some(program), ..Default::default() };
-        let _ = recognizers(&wants);
-        assert!(marker.exists(), "a tesseract job probes its program");
     }
 
     /// A fake engine for the batch skip logic: reads one confident word from anything, counts
@@ -1757,7 +1294,7 @@ mod tests {
 
     fn fake_recognizers() -> (Recognizers, Arc<Fake>) {
         let fake = Arc::new(Fake::new());
-        (Recognizers { primary: fake.clone(), secondary: None }, fake)
+        (Recognizers { primary: fake.clone() }, fake)
     }
 
     /// Skip-files: a file that already has text is passed over entirely — the engine never
@@ -1838,7 +1375,7 @@ mod tests {
             let shot = next.unwrap();
             let json = pdfcraft_ocr::lines_to_json(&fake.recognize(shot.image().unwrap(), &pdfcraft_ocr::RecognizeOptions::default()).unwrap());
             let lines = lines_from_json(&json, "fake").map_err(|e| e.to_string());
-            stepped.push(shot.place(lines.map(|lines| StrategyOutcome { lines, ..Default::default() })));
+            stepped.push(shot.place(lines));
         }
         assert_eq!(steps.done(), run.len());
         assert_eq!(stepped, run);
@@ -1877,7 +1414,7 @@ mod tests {
         let installed = install(ocr);
         assert!(installed.available());
         assert!(available());
-        let r = recognizers(&OcrSettings::default()).unwrap();
+        let r = recognizers().unwrap();
         assert!(Arc::ptr_eq(&r.primary, &installed), "the installed recogniser is the one handed out");
         assert!(engines_status().iter().any(|e| e.id == "ocrs" && e.available));
     }
@@ -2354,7 +1891,6 @@ mod tests {
     /// Needs the OCR models (`cargo xtask models`).
     #[test]
     fn the_first_and_last_letters_of_a_line_are_read() {
-        // The default engine is ocrs: Tesseract alone makes `available()` true but cannot run it.
         if Models::find().is_none() {
             eprintln!("skipped: OCR models not installed");
             return;

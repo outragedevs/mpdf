@@ -92,7 +92,7 @@ impl<'a> Recipe<'a> {
             match *step {
                 "convert" => bytes = session.convert_to_pdf(name, &bytes)?.1,
                 "ocr" => {
-                    let recognizers = ocr::recognizers(&self.ocr).map_err(failed)?;
+                    let recognizers = ocr::recognizers().map_err(failed)?;
                     let result =
                         ocr::recognize_file(name, bytes, None, self.ocr.clone(), &recognizers, self.javascript, |_, _| true).map_err(failed)?;
                     log.push(

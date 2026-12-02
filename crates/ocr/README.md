@@ -19,41 +19,17 @@ let layer = visible_text_layer(&placed, &plan);          // visible text: the ed
 ```
 
 - **Engines behind one trait.** A [`Recognizer`] reports its `id`, whether it is `available`,
-  the languages it reads, and reads `Vec<Line>` from an image. Two exist: the pure-Rust
+  the languages it reads, and reads `Vec<Line>` from an image. One exists: the pure-Rust
   `OcrsRecognizer` (the `ocrs` crate, MIT/Apache-2.0, with its pre-trained models,
   CC-BY-SA-4.0, fetched by `cargo xtask models`; found via `$PDFCRAFT_MODELS` or `models/`
-  beside the executable — see ATTRIBUTION.toml), and — off the web build —
-  `tesseract::TesseractCli`, which drives an installed `tesseract` binary as an external
-  process: never linked, bundled or downloaded. Implementations are shared across threads
-  (`Send + Sync`); nothing spawns on wasm32.
-- **The tesseract process is fenced in.** The program comes from a user-configured location or
-  the PATH, never from document data (the engine validates a configured path as an absolute
-  path to an existing executable file before it is used). The language code is allow-listed
-  (`tesseract::language_code`, 12 codes) before anything reaches a process; the page image
-  goes to a private temp file (a fresh 0700 directory holding a 0600 file on Unix) that is
-  deleted afterwards; the run has a 120 s timeout, a 64 MiB output cap and a 50 000-word
-  reading cap (an incomplete reading is rejected rather than applied); every failure comes back through `OcrError` with its cause named. A configured
-  location that is invalid fails closed (it is never replaced by the PATH search). Availability
-  is probed with `--list-langs` (its list is read from stdout, or from stderr where older
-  versions print it); a failed probe is remembered for 30 s, so an install that appears later
-  is found without a restart. Known limit: at the timeout or the output cap only the direct
-  child is killed; a wrapper script's own children may outlive it.
+  beside the executable — see ATTRIBUTION.toml). Implementations are shared across threads
+  (`Send + Sync`) and never start another program. The external Tesseract engine and merging
+  two engines' readings were removed from mPDF on purpose (`why/removed-features.md`).
 - **Confidence drives review.** One classifier (`band_for`) puts a word in the High
   (≥ 90), Medium (70–89) or Low (< 70) band — the review overlay's colours, the legend and the
   counts; the batch flag rule (`low_confidence`, default threshold 60) is deliberately a
   separate threshold. The `ocrs` models report no confidence (its words carry `None`);
   a reading whose confidence is unknown is treated as unknown, never as good.
-- **Two engines can be merged (ROVER).** Strategies: `PrimaryOnly` (the default), and two
-  ensembles — `ConfidenceWeighted` (the secondary engine joins when the primary's mean
-  confidence is under 70 or unknown; an empty primary keeps the fast path) and `RoverVote`
-  (both engines always run). The merge lets every primary word adopt the best-overlapping
-  unused secondary word at IoU ≥ 0.5; the higher confidence wins text, box and confidence (a
-  tie keeps the primary; against a primary word of unknown confidence — ocrs — the secondary
-  wins only at 70 or more, `UNKNOWN_CONFIDENCE_BAR`), the survivor is named `"ROVER"`, and
-  unclaimed secondary words are
-  appended under their engine's name. A merge is capped at 100 M word-pair comparisons (over
-  it, the primary reading stands alone), and a failing partner degrades to the primary with a
-  recorded note — a page is never skipped because a partner could not read it.
 - **Preprocessing between the raster and recognition**, a pure function in fixed order: DPI
   normalization to 300 (only when one of the steps below is on, since they are calibrated for
   it; with all of them off the raster is read exactly as rendered, and a scan at or above 300
@@ -97,8 +73,7 @@ or discards the result. Empty corrections remove words. Searchable acceptance is
 step; editable acceptance writes a separate file. `ocr_dictionary` reads or atomically
 updates the UI's per-language dictionary format through an explicitly root-confined path.
 
-Not yet: languages beyond the tested set (the `ocrs` models read only unaccented Latin; the
-Tesseract side is bounded by its allow-list and whatever its installed language packs cover),
-OCR in the browser (the tesseract module is compiled out for wasm32), the deep scan-cleanup
+Not yet: languages beyond the tested set (the `ocrs` models read only unaccented Latin), the
+deep scan-cleanup
 options (descreen, background removal, edge-shadow removal), and editable glyph coverage
 beyond the available attributed faces.

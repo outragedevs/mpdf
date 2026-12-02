@@ -1,12 +1,12 @@
 use super::{Args, Automation, Result, ToolError, Value, child, failed, json, with_warnings, write_atomic};
 
 impl Automation {
-    /// The settings every OCR tool shares: dpi, language, the engine/strategy choice, the four
-    /// preprocessing flags, the skip flags and the output mode — each named exactly as its tool
-    /// schema says. An unknown engine, strategy or mode is an honest error, never a silent
+    /// The settings every OCR tool shares: dpi, language, the four preprocessing flags, the skip
+    /// flags and the output mode — each named exactly as its tool schema says. An unknown mode
+    /// is an honest error, never a silent
     /// fallback: a tool run must not quietly do something other than what it was asked.
     pub(crate) fn ocr_settings(&self, a: &Args) -> Result<pdfcraft_engine::ocr::OcrSettings> {
-        use pdfcraft_engine::ocr::{EngineChoice, MergeStrategy, OutputMode};
+        use pdfcraft_engine::ocr::OutputMode;
         let mut settings = pdfcraft_engine::ocr::OcrSettings::default();
         if let Some(d) = a.opt_num("dpi")? {
             settings.dpi = d.clamp(72.0, 600.0) as f32;
@@ -20,25 +20,6 @@ impl Automation {
             }
             settings.language = l.into();
         }
-        if let Some(e) = a.opt_str("engine")? {
-            settings.engine = match e.trim().to_ascii_lowercase().as_str() {
-                "ocrs" => EngineChoice::Ocrs,
-                "tesseract" => EngineChoice::Tesseract,
-                "auto" | "automatic" | "ensemble" => EngineChoice::Auto,
-                other => return Err(ToolError::InvalidArgs(format!("unsupported engine {other:?} (ocrs, tesseract or auto)"))),
-            };
-        }
-        settings.strategy = match a.opt_str("strategy")? {
-            Some(s) => match s.trim().to_ascii_lowercase().as_str() {
-                "primary" | "primary-only" | "primary_only" => MergeStrategy::PrimaryOnly,
-                "confidence" | "confidence-weighted" | "confidence_weighted" => MergeStrategy::ConfidenceWeighted,
-                "rover" | "rover-vote" | "rover_vote" | "vote" => MergeStrategy::RoverVote,
-                other => return Err(ToolError::InvalidArgs(format!("unsupported strategy {other:?} (primary, confidence or rover)"))),
-            },
-            // Unset: the engine choice decides (auto brings in the second engine when the
-            // first reading is weak; a named engine reads alone).
-            None => settings.engine.default_strategy(),
-        };
         if let Some(m) = a.opt_str("output_mode")? {
             settings.output_mode = match m.trim().to_ascii_lowercase().as_str() {
                 "searchable" | "searchable-image" | "searchable_image" => OutputMode::Searchable,
@@ -163,7 +144,7 @@ impl Automation {
             )));
         }
         // The engines are built (and named if they cannot be) before the first file is read.
-        let recognizers = pdfcraft_engine::ocr::recognizers(&settings).map_err(failed)?;
+        let recognizers = pdfcraft_engine::ocr::recognizers().map_err(failed)?;
         // Each file opens in its own session; it keeps this one's JavaScript preference.
         let javascript = self.session.javascript();
         let mut out = Vec::new();
@@ -265,7 +246,7 @@ impl Automation {
         };
         // Honest up front: the engines are built (and named if they cannot be) before anything
         // is read or written.
-        let recognizers = pdfcraft_engine::ocr::recognizers(&settings).map_err(failed)?;
+        let recognizers = pdfcraft_engine::ocr::recognizers().map_err(failed)?;
         match out {
             None => {
                 let (found, out) = self.session.with_own_js_output(id, |s| s.recognize_text(id, &pages, settings)).map_err(failed)?;
@@ -310,7 +291,7 @@ impl Automation {
         if retain && !self.ocr_reviews.contains_key(&id) && self.ocr_reviews.len() >= 8 {
             return Err(failed("at most 8 OCR reviews may be retained; discard one first"));
         }
-        let recognizers = pdfcraft_engine::ocr::recognizers(&settings).map_err(failed)?;
+        let recognizers = pdfcraft_engine::ocr::recognizers().map_err(failed)?;
         let job = self.session.ocr_job(id, &pages, settings.clone()).ok_or_else(|| failed("the document could not be read"))?;
         let infos: std::collections::HashMap<usize, pdfcraft_render::PageInfo> =
             self.session.get(id).map(|d| d.info.pages.clone()).unwrap_or_default().into_iter().enumerate().collect();
@@ -527,12 +508,6 @@ impl Automation {
             .iter()
             .map(|e| {
                 let mut v = json!({ "id": e.id, "available": e.available });
-                if let Some(p) = &e.program {
-                    v["path"] = json!(p);
-                }
-                if let Some(vv) = &e.version {
-                    v["version"] = json!(vv);
-                }
                 if let Some(why) = &e.why_not {
                     v["unavailable"] = json!(why);
                 }

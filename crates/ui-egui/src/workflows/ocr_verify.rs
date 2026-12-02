@@ -16,9 +16,7 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use pdfcraft_engine::ocr::{
-    ConfidenceBand, EngineChoice, MergeStrategy, OcrGuard, OcrPage, OcrSettings, OutputMode, PlacedWord, band_for, clamp_region,
-};
+use pdfcraft_engine::ocr::{ConfidenceBand, OcrGuard, OcrPage, OcrSettings, OutputMode, PlacedWord, band_for, clamp_region};
 use pdfcraft_engine::{DocId, Session};
 
 use super::ocr_ui;
@@ -922,8 +920,8 @@ impl OcrVerify {
 
     /// Start re-reading a whole page (`region` `None`) or a drawn region on a WORKER THREAD:
     /// the UI thread only builds the job and refuses an empty or out-of-page region BEFORE
-    /// anything runs — the render, the recognition and the engine probe (a `--list-langs`
-    /// process for Tesseract) happen off it, with the status line and a Cancel while they run.
+    /// anything runs — the render and the recognition happen off it, with the status line and a
+    /// Cancel while they run.
     /// The reading is applied by [`Self::poll_reread`] when it lands.
     pub fn start_reread(&mut self, app: &mut PdfCraftApp, page: usize, region: Option<[f32; 4]>) {
         if self.phase != Phase::ReviewReady || self.reread.is_some() {
@@ -932,7 +930,7 @@ impl OcrVerify {
         let Some(doc) = self.doc else { return };
         let settings = self.reread_settings(&app.ocr_draft);
         #[cfg(target_arch = "wasm32")]
-        if app.web_models_missing(settings.engine) {
+        if app.web_models_missing() {
             self.wait_for_models(AwaitingModels::Reread { page, region });
             return;
         }
@@ -964,7 +962,7 @@ impl OcrVerify {
         self.message = if is_region { tl!("Re-reading the region…").to_string() } else { tl!("Re-reading the page…").to_string() };
         let p = progress.clone();
         let work = move || {
-            let result = pdfcraft_engine::ocr::recognizers(&job.settings).and_then(|r| {
+            let result = pdfcraft_engine::ocr::recognizers().and_then(|r| {
                 let found = job.run(&r, |_, _| !p.lock().map(|s| s.cancel).unwrap_or(false));
                 let words: Vec<PlacedWord> = found.into_iter().flat_map(|pg| pg.words).collect();
                 if words.is_empty() {
@@ -1005,12 +1003,9 @@ impl OcrVerify {
         if self.awaiting_models.is_none() {
             return;
         }
-        use pdfcraft_engine::ocr::{EngineChoice, engine_unavailable_reason};
-        if engine_unavailable_reason(EngineChoice::Ocrs).is_none() {
-            // The models are in. An engine the browser can never run (Tesseract) says why
-            // rather than waiting for ever.
-            let outcome = engine_unavailable_reason(app.ocr_draft.engine).map_or(Ok(()), Err);
-            self.models_landed(app, outcome);
+        if pdfcraft_engine::ocr::engine_unavailable_reason().is_none() {
+            // The models are in.
+            self.models_landed(app, Ok(()));
         } else if let crate::ocr_web::State::Failed(e) = crate::ocr_web::state() {
             self.models_landed(app, Err(e));
         }
@@ -1221,7 +1216,7 @@ impl OcrVerify {
         };
         let settings = d.settings();
         #[cfg(target_arch = "wasm32")]
-        if app.web_models_missing(settings.engine) {
+        if app.web_models_missing() {
             self.wait_for_models(AwaitingModels::Run);
             return;
         }
@@ -1233,7 +1228,7 @@ impl OcrVerify {
         let progress = Arc::new(Mutex::new(ocr_ui::OcrProgress { total: job.pages.len(), ..Default::default() }));
         let p = progress.clone();
         let work = move || {
-            let result = pdfcraft_engine::ocr::recognizers(&settings).map(|r| {
+            let result = pdfcraft_engine::ocr::recognizers().map(|r| {
                 job.run(&r, |done, total| {
                     let Ok(mut s) = p.lock() else { return false };
                     s.done = done;
@@ -1459,8 +1454,6 @@ fn toolbar(app: &mut PdfCraftApp, ui: &mut egui::Ui, n: &mut Intents) {
                 ui.selectable_value(&mut d.language, (*code).to_string(), *name);
             }
         });
-        engine_combo(ui, &mut d.engine, &mut d.strategy);
-        strategy_combo(ui, &mut d.strategy);
         output_combo(ui, &mut d.output_mode);
         for (flag, label, why) in [
             (&mut d.auto_rotate, tl!("Auto-rotate"), tl!("Turns pages scanned sideways or upside down upright before reading")),
@@ -1536,75 +1529,6 @@ fn language_name(code: &str) -> String {
     pdfcraft_engine::ocr::LANGUAGES.iter().find(|l| l.0 == code).map_or_else(|| code.to_owned(), |l| format!("{} ({})", l.1, l.0))
 }
 
-/// The Engine dropdown's text.
-fn engine_label(engine: EngineChoice) -> &'static str {
-    match engine {
-        EngineChoice::Auto => tl!("Automatic"),
-        EngineChoice::Ocrs => "ocrs",
-        EngineChoice::Tesseract => "Tesseract",
-    }
-}
-
-/// The Strategy dropdown's text.
-fn strategy_label(strategy: MergeStrategy) -> &'static str {
-    match strategy {
-        MergeStrategy::PrimaryOnly => tl!("Primary only"),
-        MergeStrategy::ConfidenceWeighted => tl!("Confidence weighted"),
-        MergeStrategy::RoverVote => tl!("ROVER vote"),
-    }
-}
-
-/// The Engine dropdown: Automatic, ocrs, Tesseract. An engine that cannot run is disabled and
-/// says why (a tooltip names the missing models or program). The choice feeds the next run.
-/// Choosing Automatic while the strategy is "Primary only" (which would never run the second
-/// engine) moves the strategy to Automatic's own default, Confidence weighted.
-fn engine_combo(ui: &mut egui::Ui, engine: &mut EngineChoice, strategy: &mut MergeStrategy) {
-    ocr_ui::keep_asking_while_probing(ui.ctx());
-    craft_ui::ComboBox::from_id_salt("ocr-verify-engine").width(120.0).selected_text(engine_label(*engine)).show_ui(ui, |ui| {
-        for (choice, label) in [(EngineChoice::Auto, tl!("Automatic")), (EngineChoice::Ocrs, "ocrs"), (EngineChoice::Tesseract, "Tesseract")] {
-            let why = pdfcraft_engine::ocr::engine_unavailable_reason(choice);
-            let resp = ui.add_enabled(why.is_none(), egui::Button::selectable(*engine == choice, label));
-            let clicked = resp.clicked();
-            match why {
-                Some(reason) => {
-                    resp.on_disabled_hover_text(crate::i18n::t(&reason));
-                }
-                None => {
-                    resp.on_hover_text(match choice {
-                        EngineChoice::Auto => tl!("Both engines, combined as the Strategy says"),
-                        EngineChoice::Ocrs => tl!("The built-in engine (pure Rust)"),
-                        EngineChoice::Tesseract => tl!("The tesseract program, run as an external process"),
-                    });
-                }
-            }
-            if clicked {
-                *engine = choice;
-                if choice == EngineChoice::Auto && *strategy == MergeStrategy::PrimaryOnly {
-                    *strategy = choice.default_strategy();
-                }
-            }
-        }
-    });
-}
-
-/// The Strategy dropdown: how two engines' readings combine. With a single named engine the
-/// ensemble strategies still run — they just degrade to the primary reading (the tooltip says
-/// so), because only one engine was asked to read.
-fn strategy_combo(ui: &mut egui::Ui, strategy: &mut MergeStrategy) {
-    craft_ui::ComboBox::from_id_salt("ocr-verify-strategy").width(150.0).selected_text(strategy_label(*strategy)).show_ui(ui, |ui| {
-        for (s, label, hint) in [
-            (MergeStrategy::PrimaryOnly, tl!("Primary only"), tl!("Use the chosen engine's reading alone")),
-            (MergeStrategy::ConfidenceWeighted, tl!("Confidence weighted"), tl!("Add a second engine's reading when the first is unsure")),
-            (MergeStrategy::RoverVote, tl!("ROVER vote"), tl!("Always read with both engines and merge the words")),
-        ] {
-            let resp = ui.add(egui::Button::selectable(*strategy == s, label)).on_hover_text(hint);
-            if resp.clicked() {
-                *strategy = s;
-            }
-        }
-    });
-}
-
 /// The Output mode dropdown: what Accept produces, with tooltips that say what each mode
 /// changes (searchable: the open page gains an invisible text layer; editable: a new file).
 fn output_combo(ui: &mut egui::Ui, mode: &mut OutputMode) {
@@ -1629,20 +1553,15 @@ fn output_combo(ui: &mut egui::Ui, mode: &mut OutputMode) {
 }
 
 /// The info strip: where the review stands, in facts — page, average confidence, how many
-/// words ask for review, the share verified, and the engine · strategy that read it.
+/// words ask for review and the share verified.
 fn info_strip(app: &PdfCraftApp, ui: &mut egui::Ui, t: &Tokens) {
     let v = &app.ocr_verify;
-    let read = v.pages.iter().filter(|p| p.skipped.is_none()).count();
     let avg = v.page(v.current).and_then(pdfcraft_engine::ocr::OcrPage::mean_confidence);
     let cells = [
         (tl!("PAGE"), v.page_indicator(v.doc.and_then(|d| app.session.get(d)).map(|d| d.info.pages.len()))),
         (tl!("AVG CONFIDENCE"), avg.map_or_else(|| "—".into(), |c| format!("{c:.0}%"))),
         (tl!("LOW-CONFIDENCE WORDS"), v.suspect_count().to_string()),
         (tl!("VERIFIED %"), format!("{}%", (v.verified_fraction() * 100.0).round() as i64)),
-        (
-            tl!("ENGINE · STRATEGY"),
-            if read == 0 { "—".into() } else { format!("{} · {}", engine_label(app.ocr_draft.engine), strategy_label(app.ocr_draft.strategy)) },
-        ),
     ];
     ui.horizontal(|ui| {
         for (k, val) in cells {
@@ -2621,7 +2540,6 @@ mod tests {
     #[test]
     fn a_page_reread_runs_off_the_ui_thread_and_poll_applies_it() {
         let (mut app, _) = app_review(vec![vec![word("one", Some(95.0))]]);
-        app.ocr_draft.engine = EngineChoice::Ocrs; // an ocrs-only job never probes tesseract
         app.run_inline = false; // the point of the test: a real worker thread
         with_state(&mut app, |v, app| v.start_reread(app, 0, None));
         assert!(app.ocr_verify.reread.is_some(), "the reading is in flight");

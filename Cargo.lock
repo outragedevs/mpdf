@@ -5065,7 +5065,6 @@ dependencies = [
 name = "pdfcraft-ocr"
 version = "0.22.0"
 dependencies = [
- "craft-image-codecs",
  "ocrs",
  "pdfcraft-fonts",
  "rten",

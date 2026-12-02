@@ -6768,7 +6768,7 @@ fn backgrounds_and_watermarks_from_files() {
 #[test]
 fn reading_a_page_at_a_time_finds_the_same_words() {
     let settings = ocr::OcrSettings::default();
-    let Ok(engines) = ocr::recognizers(&settings) else {
+    let Ok(engines) = ocr::recognizers() else {
         eprintln!("skipped: OCR models not installed");
         return;
     };
@@ -6785,7 +6785,7 @@ fn reading_a_page_at_a_time_finds_the_same_words() {
         let shot = next.unwrap();
         let lines = engines.primary.recognize(shot.image().unwrap(), &pdfcraft_ocr::RecognizeOptions::default()).unwrap();
         let sent = ocr::lines_from_json(&pdfcraft_ocr::lines_to_json(&lines), engines.primary.id()).map_err(|e| e.to_string());
-        one_by_one.push(shot.place(sent.map(|lines| ocr::StrategyOutcome { lines, ..Default::default() })));
+        one_by_one.push(shot.place(sent));
     }
     assert_eq!(one_by_one, at_once);
     assert!(at_once.len() == 2 && at_once.iter().all(|p| p.skipped.is_none() && !p.words.is_empty()), "{at_once:?}");
