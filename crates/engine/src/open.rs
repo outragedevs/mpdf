@@ -7,20 +7,16 @@ use pdfcraft_render::{DocInfo, OpenError, RenderConfig, RenderPool, inspect};
 
 use crate::history::{Editor, Keys, TextBlocksCache};
 use crate::{
-    AppearanceCache, DocId, Document, Session, StatusCaptions, TrustStore, XFA_SCRIPTS_OFF, XfaLayout, display_bytes, display_config, guard,
-    info_fields, js, note_warnings, print_preview_layers, recovered_render_password, render_threads, same_pages, signatures_of, xfa, xfa_layout,
-    xfa_values_from_datasets,
+    AppearanceCache, DocId, Document, Session, StatusCaptions, TrustStore, display_bytes, display_config, guard, info_fields, note_warnings,
+    print_preview_layers, recovered_render_password, render_threads, same_pages, signatures_of, xfa_notice,
 };
 
 /// Immutable session state needed while a document is prepared away from its owning thread.
 #[derive(Clone)]
 pub struct OpenContext {
     now: Option<i64>,
-    js_off: bool,
     trust: Arc<TrustStore>,
-    highlight: bool,
     captions: Arc<StatusCaptions>,
-    xfa_time_scale: u32,
 }
 
 /// A fully prepared document that has not yet been registered in a session.
@@ -36,37 +32,9 @@ struct DocumentOpenData<'a> {
     structure: Result<Result<pdfcraft_cos::Document, pdfcraft_cos::CosError>, Box<dyn std::any::Any + Send>>,
     render_password: Option<String>,
     password: Option<&'a str>,
-    xfa: Option<XfaLayout>,
-}
-
-/// What an XFA form's opening scripts asked of the viewer, kept from it: the form is initialised
-/// (see the call), but nothing is shown, sounded or set in the viewer merely because a file was
-/// opened. Each message box becomes a console line, and the requests (a beep, the field-highlight
-/// setting; the others are refused outside a click already) are dropped with one line saying so.
-/// Errors and console output stay.
-fn hold_opening_effects(out: &mut js::JsOutput) {
-    let alerts = std::mem::take(&mut out.alerts);
-    let requests = std::mem::take(&mut out.requests);
-    out.say(
-        alerts.into_iter().map(|a| format!("The form's opening scripts asked to show a message (not shown, as nobody asked for them): {}", a.text)),
-    );
-    if !requests.is_empty() {
-        out.say([format!(
-            "The form's opening scripts asked the viewer for {} thing(s) such as a beep or the field highlight; ignored, as nobody asked for them",
-            requests.len()
-        )]);
-    }
 }
 
 impl OpenContext {
-    /// This context with Highlight fields `on`, which the document's scripts read as
-    /// `app.runtimeHighlight` while it opens. A new document opens with the remembered setting
-    /// while the session keeps the one of the document in front, which its scripts read.
-    pub fn with_highlight(mut self, on: bool) -> Self {
-        self.highlight = on;
-        self
-    }
-
     /// Prepare a document without mutating the session that supplied this context.
     pub fn prepare_open(
         &self,
@@ -82,16 +50,9 @@ impl OpenContext {
 }
 
 impl Session {
-    /// Snapshot the session state that affects open-time scripts, dates and signature trust.
+    /// Snapshot the session state that affects dates and signature trust while a document opens.
     pub fn open_context(&self) -> OpenContext {
-        OpenContext {
-            now: self.now(),
-            js_off: self.js_off,
-            trust: self.trust.clone(),
-            highlight: self.field_highlight,
-            captions: self.captions.clone(),
-            xfa_time_scale: self.xfa_time_scale.unwrap_or(1),
-        }
+        OpenContext { now: self.now(), trust: self.trust.clone(), captions: self.captions.clone() }
     }
 
     /// Prepare a document without adding it to this session.
@@ -129,8 +90,9 @@ impl Session {
         Ok(self.commit_open(prepared))
     }
 
-    /// What [`OpenContext::prepare_open`] runs inside its panic guard: read, decrypt and lay out
-    /// the document, and run an XFA form's opening scripts.
+    /// What [`OpenContext::prepare_open`] runs inside its panic guard: read and decrypt the
+    /// document. An XFA form is neither laid out nor run: it is opened as the file is, and told
+    /// about ([`crate::XfaForm`]).
     fn prepare_open_unguarded(
         context: &OpenContext,
         name: String,
@@ -153,9 +115,6 @@ impl Session {
             }
             Err(e) => return Err(e),
         };
-        // A dynamic XFA form is a shell around an XML template; lay the template out into real
-        // pages and fields so the rest of the engine works on it. The original bytes stay: the
-        // laid-out form is one appended revision.
         let opts = SaveOptions { mod_date: context.now.map(pdfcraft_cos::pdf_date), ..SaveOptions::default() };
         // Write `work` as one more revision and reopen it: what the document then is. The notes
         // about damage repaired while reading the file stay with it (Document Properties), once.
@@ -169,126 +128,6 @@ impl Session {
                 }
             }
             Ok((new_bytes, new_info, new_cos))
-        };
-        let (bytes, info, cos, xfa) = match (info.xfa, cos) {
-            (Some(pdfcraft_render::Xfa::Dynamic), Ok(Ok(cos))) if pdfcraft_xfa::existing_layout(&cos).is_none() => {
-                let mut work = cos.clone();
-                let laid_out = guard(|| xfa_layout(&mut work))
-                    .unwrap_or_else(|m| Err(format!("laying it out failed unexpectedly ({m})")))
-                    .and_then(|report| rebase(&work).map(|(b, i, c)| (b, i, c, report)));
-                match laid_out {
-                    Ok((b, i, c, report)) => (b, i, Ok(Ok(c)), Some(report)),
-                    Err(e) => {
-                        let mut info = info;
-                        info.warnings.push(format!("This dynamic XFA form could not be laid out: {e}"));
-                        (bytes, info, Ok(Ok(cos)), None)
-                    }
-                }
-            }
-            // A static XFA form, or a dynamic one laid out earlier: its datasets may hold values
-            // filled in by another viewer since; give the fields those values.
-            (Some(_), Ok(Ok(cos))) => {
-                let report = pdfcraft_xfa::existing_layout(&cos);
-                let mut work = cos.clone();
-                let synced =
-                    guard(|| xfa_values_from_datasets(&mut work)).unwrap_or_else(|m| Err(format!("reading its data failed unexpectedly ({m})")));
-                match synced {
-                    Ok(names) if names.is_empty() => (bytes, info, Ok(Ok(cos)), report),
-                    Ok(names) => match rebase(&work) {
-                        Ok((b, mut i, c)) => {
-                            // The fields were rewritten from the XFA data: say so, and which.
-                            let shown: Vec<&str> = names.iter().take(5).map(String::as_str).collect();
-                            let more = if names.len() > shown.len() { format!(" and {} more", names.len() - shown.len()) } else { String::new() };
-                            i.warnings.push(format!(
-                                "{} form field value{} were taken from this form's XFA data (filled in by another viewer): {}{more}",
-                                names.len(),
-                                if names.len() == 1 { "" } else { "s" },
-                                shown.join(", ")
-                            ));
-                            (b, i, Ok(Ok(c)), report)
-                        }
-                        Err(e) => {
-                            let mut info = info;
-                            info.warnings.push(format!("The values in this form's XFA data could not be applied: {e}"));
-                            (bytes, info, Ok(Ok(cos)), report)
-                        }
-                    },
-                    Err(e) => {
-                        let mut info = info;
-                        info.warnings.push(format!("The values in this form's XFA data could not be applied: {e}"));
-                        (bytes, info, Ok(Ok(cos)), report)
-                    }
-                }
-            }
-            (_, cos) => (bytes, info, cos, None),
-        };
-        // A laid-out XFA form: its initialize and calculate scripts run now, as on opening in
-        // Acrobat; what they change is one more revision, still nothing to save.
-        //
-        // The one exception to "a document's scripts never run on their own"
-        // (why/live-scripts-off.md): only the main JavaScript switch (`context.js_off`) stops
-        // these. They are part of reading an XFA form, not something it does afterwards: without
-        // them it opens with its default and calculated values missing, the sections its
-        // initialize scripts hide open to typing, and its repeating rows not laid out. What the
-        // scripts may do is narrow instead: they change the form's own values, visibility and
-        // rows inside the limits of `xfa::on_open`, never print, save, open a link or a file or
-        // move the focus (`xfa::click_only`), and what is left for the viewer (message boxes, a
-        // beep, the field-highlight setting) goes to the console (`hold_opening_effects`).
-        let mut script_output = js::JsOutput::default();
-        let mut ran_away = false;
-        let xfa_template = match (&xfa, &cos) {
-            (Some(_), Ok(Ok(c))) => xfa::template(c),
-            _ => None,
-        };
-        let (bytes, info, cos) = match (&xfa, cos) {
-            (Some(_), Ok(Ok(cos))) if !context.js_off => match xfa_template.clone() {
-                Some(tpl) => {
-                    let mut work = cos.clone();
-                    let pages = info.pages.len();
-                    let ran = guard(|| {
-                        let mut run = xfa::XfaRun {
-                            page_count: pages,
-                            out: &mut script_output,
-                            datasets: None,
-                            ran_away: false,
-                            highlight: context.highlight,
-                            time_scale: context.xfa_time_scale,
-                        };
-                        let changes = xfa::on_open(&mut work, &tpl, &mut run);
-                        if run.ran_away {
-                            ran_away = true;
-                        }
-                        changes
-                    })
-                    .unwrap_or_else(|m| Err(format!("its scripts failed unexpectedly ({m})")));
-                    hold_opening_effects(&mut script_output);
-                    match ran {
-                        Ok(changes) if work.is_modified() => match rebase(&work) {
-                            Ok((b, mut i, c)) => {
-                                // The file as saved differs from what opening shows: say so.
-                                if !changes.is_empty() {
-                                    i.warnings.push(format!(
-                                        "This form's scripts changed it on opening ({}); saving keeps those changes",
-                                        changes.describe()
-                                    ));
-                                }
-                                (b, i, Ok(Ok(c)))
-                            }
-                            Err(e) => {
-                                script_output.errors.push(format!("The form's scripts could not be applied: {e}"));
-                                (bytes, info, Ok(Ok(cos)))
-                            }
-                        },
-                        Ok(_) => (bytes, info, Ok(Ok(cos))),
-                        Err(e) => {
-                            script_output.errors.push(format!("The form's scripts could not run: {e}"));
-                            (bytes, info, Ok(Ok(cos)))
-                        }
-                    }
-                }
-                None => (bytes, info, Ok(Ok(cos))),
-            },
-            (_, cos) => (bytes, info, cos),
         };
         // The catalog leads to no page, but the reader found pages by scanning: gather the page
         // objects into a page tree as one more revision, or page edits address none of them
@@ -312,24 +151,20 @@ impl Session {
             }
             cos => (bytes, info, cos),
         };
-        // XFA notes survive the document being re-read after edits.
-        let xfa_warnings: Vec<String> = if info.xfa.is_some() { info.warnings.clone() } else { Vec::new() };
-        let mut document =
-            Self::build_document(context, DocumentOpenData { name, path, bytes, info, structure: cos, render_password, password, xfa });
-        // A script that ran away on open turns the form's scripts off for this document.
-        document.xfa_template = if ran_away { None } else { xfa_template };
-        document.js_output.append(script_output);
-        if ran_away {
-            document.xfa_scripts_off = true;
-            document.js_output.errors.push(XFA_SCRIPTS_OFF.into());
+        let mut document = Self::build_document(context, DocumentOpenData { name, path, bytes, info, structure: cos, render_password, password });
+        // An XFA form is not supported: say so, in Document Properties and to the tools. The
+        // notice survives the document being re-read after edits.
+        if let Some(form) = document.xfa_form() {
+            let notice = [xfa_notice(form).to_string()];
+            note_warnings(&mut document.xfa_warnings, &notice);
+            note_warnings(&mut document.info.warnings, &notice);
         }
-        note_warnings(&mut document.xfa_warnings, &xfa_warnings);
         Ok(PreparedDocument { document })
     }
 
     /// The last step of opening: build the document record and register it.
     fn build_document(context: &OpenContext, data: DocumentOpenData<'_>) -> Document {
-        let DocumentOpenData { name, path, bytes, mut info, structure: cos, render_password, password, xfa } = data;
+        let DocumentOpenData { name, path, bytes, mut info, structure: cos, render_password, password } = data;
         let mut config = RenderConfig { password: render_password.as_deref().map(Arc::from), ..Default::default() };
         let (mut editor, read_only_reason) = match cos {
             Ok(Ok(cos)) => {
@@ -372,8 +207,7 @@ impl Session {
         let (form, adopted) = editor
             .as_ref()
             .map(|e| {
-                let mut fields = pdfcraft_forms::fields_with_adopted(&e.cos);
-                xfa::mark_script_buttons(&e.cos, &mut fields.items);
+                let fields = pdfcraft_forms::fields_with_adopted(&e.cos);
                 (fields.items, fields.adopted_page_fields)
             })
             .unwrap_or_default();
@@ -417,10 +251,6 @@ impl Session {
             js_page: 0,
             js_view_told: false,
             numbering: Default::default(),
-            xfa,
-            xfa_template: None,
-            xfa_scripts_off: false,
-            xfa_exited: Default::default(),
             fonts_stale: false,
             xfa_warnings: Vec::new(),
             edit_notices: Vec::new(),

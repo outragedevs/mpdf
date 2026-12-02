@@ -14,17 +14,6 @@ impl Session {
         self
     }
 
-    /// Multiply the time an XFA form's scripts may take by `factor` (tests): the 3 s the
-    /// scripts of an opening or a change share, the 5 s of a click's, the 10 s the script
-    /// engine has to start, and each script's own 1 s or 3 s. A test that checks what the
-    /// scripts do passes a large factor, so that a busy machine does not stop them. On native
-    /// builds, 0 stops every script before it starts; the wasm build has no wall clock, so
-    /// there the factor has no effect.
-    pub fn with_xfa_time_scale(mut self, factor: u32) -> Self {
-        self.xfa_time_scale = Some(factor);
-        self
-    }
-
     /// A real clock for a host that has neither a clock nor a time zone of its own (a
     /// `wasm32-unknown-unknown` build: `now()` would be empty and `local_utc_offset()` is 0, so
     /// Fill & Sign stamps 1 Jan 1970 and `/ModDate` is never written). `clock` is the UTC time in

@@ -223,23 +223,9 @@ impl Document {
         before.ids.of(was) == self.numbering.now.of(now)
     }
 
-    /// Whether the document is a form laid out from its XFA template. Its pages, fields and
-    /// widgets are made again whenever a field changes, and only their names and places stay.
-    fn relays(&self, before: &PageRecord) -> bool {
-        self.xfa.is_some() && before.xfa
-    }
-
     /// The field of this document that `was`, a field of `before`, is now, under the name it had.
     pub fn field_now<'a>(&'a self, before: &PageRecord, was: &Field) -> Option<&'a Field> {
-        if let Some(same) = self.named(&was.name).find(|now| now.kind == was.kind && self.is_same(before, was.obj, now.obj)) {
-            return Some(same);
-        }
-        if !self.relays(before) || before.named(&was.name).count() != 1 {
-            return None;
-        }
-        // The one field of the name.
-        let mut now = self.named(&was.name);
-        now.next().filter(|f| now.next().is_none() && f.kind == was.kind && f.widgets.len() == was.widgets.len())
+        self.named(&was.name).find(|now| now.kind == was.kind && self.is_same(before, was.obj, now.obj))
     }
 
     /// The place among the widgets of `now` ([`Document::field_now`] of `was`) of the widget of
@@ -255,7 +241,7 @@ impl Document {
             let (i, _) = placed.next().filter(|_| was_merged)?;
             placed.next().is_none().then_some(i)
         };
-        same.or_else(split).or_else(|| (self.relays(before) && now.widgets.len() == was.widgets.len()).then_some(at))
+        same.or_else(split)
     }
 
     /// Whether a text typed at `at` for the field `name` can still be put into it: its widget is

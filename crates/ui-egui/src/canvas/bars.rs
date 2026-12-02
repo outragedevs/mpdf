@@ -48,8 +48,6 @@ pub(super) enum Notice {
     Repairs,
     /// Highlight fields was turned on or off.
     FieldHighlights(bool),
-    /// Open the JavaScript console (the form's scripts were turned off; the error is there).
-    Console,
     /// Unlock… (enter the permissions password).
     Unlock,
     /// Close this historical snapshot tab (View signed version / View revision).
@@ -81,7 +79,6 @@ pub(super) fn notices(
         return None;
     }
     let info = &doc.info;
-    let xfa = doc.xfa.as_ref();
     // The file changed on disk while this document has unsaved changes (#431): ask before
     // replacing it, ahead of every other notice.
     if view.disk_changed {
@@ -182,38 +179,20 @@ pub(super) fn notices(
     let mut unlock = false;
     let mut hide_secured = false;
     let mut open_repairs = false;
-    let mut open_console = false;
     let mut toggled = None;
-    // A form whose scripts were turned off no longer calculates or answers its buttons: that
-    // comes before what else there is to say about the document.
-    let scripts_off = doc.xfa_scripts_off();
-    // What the document is as a form, if it is one: what the bar says first, secured or not.
-    let form = if let Some(x) = xfa {
-        let lang = crate::i18n::current();
-        let pages = crate::i18n::trn(lang, x.pages as u64, "{n} page", "{n} pages");
-        let fields = crate::i18n::trn(lang, x.fields as u64, "{n} field", "{n} fields");
-        let mut text =
-            crate::i18n::fmt(tl!("Dynamic XFA form laid out from its template: {pages}, {fields}."), &[("pages", &pages), ("fields", &fields)]);
-        if !x.warnings.is_empty() {
-            // The notes are clauses ("a picture is left out"); the first starts a sentence here.
-            let notes = x.warnings.join("; ");
-            let mut chars = notes.chars();
-            text.push(' ');
-            text.extend(chars.next().into_iter().flat_map(char::to_uppercase));
-            text.push_str(chars.as_str());
-            text.push('.');
-        }
-        Some(("text-cursor-input", text, true))
-    } else if info.xfa == Some(pdfcraft_render::Xfa::Dynamic) {
+    // What the document is as a form, if it is one: what the bar says first, secured or not. An
+    // XFA form is not supported: a dynamic one shows only the file's placeholder page, a static
+    // one fills as an ordinary form while its XFA data stays as it was.
+    let form = if doc.xfa_form() == Some(pdfcraft_engine::XfaForm::Dynamic) {
         Some((
             "triangle-alert",
-            tl!("This is a dynamic XFA form, which PdfCraft can't display yet. What you see is the file's placeholder page.").to_string(),
+            tl!("This is a dynamic XFA form. mPDF does not support XFA forms, so what you see is the file's placeholder page.").to_string(),
             false,
         ))
-    } else if info.xfa == Some(pdfcraft_render::Xfa::Static) {
+    } else if doc.xfa_form() == Some(pdfcraft_engine::XfaForm::Static) {
         Some((
             "text-cursor-input",
-            tl!("XFA form: its fields and its XFA data are kept in step, so other viewers show what you fill in.").to_string(),
+            tl!("This form also holds XFA data, which mPDF does not support. Its fields work as an ordinary form; other viewers may show the XFA data instead of what you fill in.").to_string(),
             true,
         ))
     } else if info.fields.iter().any(|f| f.kind != pdfcraft_render::FieldKind::PushButton) {
@@ -226,9 +205,7 @@ pub(super) fn notices(
     } else {
         None
     };
-    let msg = if scripts_off {
-        Some(("triangle-alert", crate::js_ui::scripts_off_notice(), true))
-    } else if secured {
+    let msg = if secured {
         // A secured form still says what it is, and keeps Highlight fields: the security
         // sentence follows the form's.
         let security = tl!("This document is secured. Some changes are restricted by its security settings.");
@@ -257,17 +234,13 @@ pub(super) fn notices(
                 toggled = Some(Notice::FieldHighlights(view.highlight_fields));
             }
         }
-        if scripts_off && crate::widgets::pill_button(ui, tl!("JavaScript Console"), false).clicked() {
-            open_console = true;
-        }
         if secured && crate::widgets::pill_button(ui, tl!("Security settings"), false).clicked() {
             open_security = true;
         }
         if secured && doc.can_unlock() && crate::widgets::pill_button(ui, tl!("Unlock…"), true).clicked() {
             unlock = true;
         }
-        // Only when the bar shows the security message: a form's stopped scripts come first.
-        if secured && !scripts_off && crate::widgets::pill_button(ui, tl!("Don't show again"), false).clicked() {
+        if secured && crate::widgets::pill_button(ui, tl!("Don't show again"), false).clicked() {
             hide_secured = true;
         }
         if repaired && !secured && info.fields.is_empty() && crate::widgets::pill_button(ui, tl!("Details"), false).clicked() {
@@ -276,9 +249,6 @@ pub(super) fn notices(
     });
     if open_repairs {
         return Some(Notice::Repairs);
-    }
-    if open_console {
-        return Some(Notice::Console);
     }
     if unlock {
         return Some(Notice::Unlock);

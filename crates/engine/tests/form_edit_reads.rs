@@ -83,25 +83,3 @@ fn a_form_edit_reads_the_fields_once_however_many_the_form_holds() {
         assert!(fill(&mut s, id, "f2", "value 2") <= 1);
     }
 }
-
-/// A laid-out XFA form keeps its data in step with the fields as well: the edit reads them
-/// once to fill and once after its data is written (its scripts read the fields), however many
-/// fields the form holds.
-#[test]
-fn an_xfa_form_edit_reads_the_fields_a_fixed_number_of_times() {
-    let mut counts = Vec::new();
-    for rows in [2, 60] {
-        let mut s = Session::new();
-        let xdp = pdfcraft_xfa::fixtures::template(rows);
-        let id = s.open("form.pdf", None, Arc::new(pdfcraft_xfa::fixtures::shell(&xdp)), None).unwrap();
-        let name = s.get(id).unwrap().form.iter().find(|f| f.name.contains("familyName")).unwrap().name.clone();
-        let fields = s.get(id).unwrap().form.len();
-        let reads: Vec<usize> = (0..3).map(|k| fill(&mut s, id, &name, &format!("Name {k}"))).collect();
-        assert_eq!(value(&s, id, &name), ["Name 2"]);
-        counts.push((fields, reads));
-    }
-    let [(small, a), (large, b)] = counts.as_slice() else { panic!("{counts:?}") };
-    assert!(large > small, "{counts:?}");
-    assert_eq!(a, b, "{counts:?}");
-    assert!(a.iter().all(|&r| r <= 2), "{counts:?}");
-}

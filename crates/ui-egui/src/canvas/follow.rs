@@ -136,9 +136,7 @@ impl DocView {
         let at = TypedAt { field: focus.obj, widget: focus.at };
         if doc.typed_field_now(before, &focus.name, at).is_some() {
             self.forms.focus = self.forms.focus.take().map(|focus| now_on(focus, doc, before));
-        } else if doc.xfa.is_none()
-            && let Some(focus) = self.forms.focus.take()
-        {
+        } else if let Some(focus) = self.forms.focus.take() {
             let focused = self.forms.focused.take();
             let mut stranded = std::mem::take(&mut self.stranded);
             self.close_gone(focus, focused, doc, changed, &mut stranded);
@@ -434,21 +432,13 @@ impl DocView {
         self.follow_waiting(doc, changed);
         let moves = &changed.moves;
         let mut stranded = std::mem::take(&mut self.stranded);
-        // A field change lays a dynamic XFA form out again, as pages of new objects, in the
-        // middle of the click that left the field: that click and the fields are the form's, by
-        // name, and stay.
-        let relaid = doc.xfa.is_some();
-        if !relaid {
-            // What the button is holding was pressed on the page as it was.
-            let gesture = self.comments.gesture.take();
-            self.cancel_pointer_gestures();
-            self.comments.gesture = gesture;
-            if let Some(focus) = self.forms.focus.take() {
-                let focused = self.forms.focused.take();
-                self.close_gone(focus, focused, doc, changed, &mut stranded);
-            }
-        } else {
-            self.follow_focus(doc, changed);
+        // What the button is holding was pressed on the page as it was.
+        let gesture = self.comments.gesture.take();
+        self.cancel_pointer_gestures();
+        self.comments.gesture = gesture;
+        if let Some(focus) = self.forms.focus.take() {
+            let focused = self.forms.focused.take();
+            self.close_gone(focus, focused, doc, changed, &mut stranded);
         }
         // What was typed.
         let (line_editor, draft, fill_text) = (self.line_editor.take(), self.content.draft.take(), self.fill_text.take());

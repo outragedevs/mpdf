@@ -121,7 +121,7 @@ pub struct FormView {
     /// whether it takes the arrows (radio buttons). The page keys still work around it.
     pub(crate) keys: Option<(egui::Id, bool)>,
     /// The field and widget that had focus when it was last looked at: when the focus moves, the
-    /// one it left runs its XFA exit scripts and the one it reached its enter scripts
+    /// one it left runs its On Blur script and the one it reached its On Focus script
     /// (`PdfCraftApp::run_focus_scripts`).
     pub(crate) focused: Option<(String, Option<ObjRef>, usize)>,
     /// The list box row clicked last, without Shift: (its field name, the row). A Shift-click picks

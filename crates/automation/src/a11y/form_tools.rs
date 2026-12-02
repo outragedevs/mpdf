@@ -149,8 +149,8 @@ impl Automation {
     }
 
     /// `form_focus`: field `field` (its 1-based `widget`) gains (`enter`) or loses (`exit`)
-    /// focus, running its XFA scripts for that event; returns whether the form changed and what
-    /// the scripts showed or asked for.
+    /// focus, running the widget's On Focus or On Blur JavaScript; returns whether the form
+    /// changed and what the scripts showed or asked for.
     pub(crate) fn form_focus(&mut self, a: &Args) -> Result<Value> {
         use pdfcraft_engine::js::FieldFocus;
         let focus = match a.str("event")? {

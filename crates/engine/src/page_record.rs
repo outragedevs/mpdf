@@ -156,8 +156,6 @@ pub struct PageRecord {
     pub(crate) form: Arc<Vec<pdfcraft_forms::Field>>,
     /// The graph, for what is on the pages; `None` for a document that can't be edited.
     pub(crate) graph: Option<pdfcraft_cos::Document>,
-    /// Whether the document was laid out from its XFA template.
-    pub(crate) xfa: bool,
 }
 
 /// The form's values are not shown: one may be a password.
@@ -214,7 +212,6 @@ impl Document {
             ids: ids.clone(),
             form: self.form.clone(),
             graph: self.editor.as_ref().map(|e| e.cos.clone()),
-            xfa: self.xfa.is_some(),
         }
     }
 

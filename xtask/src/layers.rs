@@ -50,7 +50,6 @@ pub const TABLE: &[(&str, Class)] = &[
     ("annot", Class::Layer(3)),
     ("forms", Class::Layer(3)),
     ("js", Class::Layer(3)),
-    ("xfa", Class::Layer(3)),
     ("ml", Class::Layer(3)),
     // L4 features
     ("edit", Class::Layer(4)),

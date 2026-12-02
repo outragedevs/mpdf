@@ -191,10 +191,10 @@ impl PdfCraftApp {
             }
             _ => None,
         };
-        let (form_before, page_count_before, had_xfa, signatures_before) = if let Some(d) = self.session.get(id) {
-            (Some(std::sync::Arc::clone(&d.form)), d.info.pages.len(), d.xfa.is_some(), Some(std::sync::Arc::clone(&d.signatures)))
+        let (form_before, page_count_before, signatures_before) = if let Some(d) = self.session.get(id) {
+            (Some(std::sync::Arc::clone(&d.form)), d.info.pages.len(), Some(std::sync::Arc::clone(&d.signatures)))
         } else {
-            (None, 0, false, None)
+            (None, 0, None)
         };
         // A deletion moves the comments after it on the page: these say where the selected one,
         // and the one open in the panel's editor, went.
@@ -241,10 +241,10 @@ impl PdfCraftApp {
                 view.signature_drag.committed(&edit, doc.edit_generation());
                 view.move_background.committed(&edit, doc.edit_generation());
                 view.text_background.committed(&edit);
-                // A form edit that leaves the pages and XFA as they were: the pages its fields are
-                // on, and the values that show over them until those pages' rasters have them.
+                // A form edit that leaves the pages as they were: the pages its fields are on, and
+                // the values that show over them until those pages' rasters have them.
                 let form_edit = form_before
-                    .filter(|_| doc.info.pages.len() == page_count_before && doc.xfa.is_some() == had_xfa && doc.xfa.is_none() && is_form_edit(&edit))
+                    .filter(|_| doc.info.pages.len() == page_count_before && is_form_edit(&edit))
                     .map(|before| form_edit_pages(&before, &doc.form));
                 let one_page = comment_page(&edit).or_else(|| content_page(&edit));
                 // Whether pages moved, and everything the view holds with them ([`crate::DocView::adopt`]).
@@ -821,7 +821,7 @@ impl PdfCraftApp {
     /// Make the active document say what its form shows (#166): apply an edit still queued on
     /// its tab, then commit the text in a field's open editor, which otherwise commits only on
     /// Enter, Tab or clicking away (the editor closes, as clicking away would), then run the
-    /// XFA enter and exit scripts of a focus move whose scripts haven't run yet (closing the
+    /// On Focus and On Blur scripts of a focus move whose scripts haven't run yet (closing the
     /// editor is one; so is a move made in the same frame), so the document has what they
     /// change too. Run before anything reads the document: Save, Print, Export, Optimize, Sign,
     /// Extract, Split, Copy pages and button scripts.
@@ -890,7 +890,7 @@ impl PdfCraftApp {
             view.forms.focus = None;
         }
         if self.apply_edit(edit) {
-            // The editor closed: the field's exit runs now, unless its change just ran it.
+            // The editor closed: the field's On Blur script runs now.
             self.run_focus_scripts(i);
             return true;
         }
@@ -908,12 +908,11 @@ impl PdfCraftApp {
         }
     }
 
-    /// XFA enter and exit scripts for where the focus went on tab `i` since it was last looked at,
-    /// however it moved (a click, Tab or Shift+Tab, Escape, a click on the page): the
-    /// field it left runs its exit, then the field it reached runs its enter. The engine skips an
-    /// exit the field's committed change already ran. A tab that closes runs nothing: its
+    /// On Focus and On Blur scripts for where the focus went on tab `i` since it was last looked
+    /// at, however it moved (a click, Tab or Shift+Tab, Escape, a click on the page): the field it
+    /// left runs its On Blur script, then the field it reached its On Focus. A tab that closes runs nothing: its
     /// document is going away, and a script changing it then would only ask to save it. A script
-    /// that changes the field being edited (an enter clearing a placeholder) shows in its editor
+    /// that changes the field being edited (a focus script clearing a placeholder) shows in its editor
     /// ([`crate::forms_ui::refresh_draft`]), so leaving the field doesn't write the old value back.
     fn run_focus_scripts(&mut self, i: usize) {
         let Some(view) = self.views.get_mut(i) else { return };
@@ -928,7 +927,7 @@ impl PdfCraftApp {
         use pdfcraft_engine::js::FieldFocus;
         for ((name, obj, widget), focus) in [left.map(|l| (l, FieldFocus::Exit)), now.map(|n| (n, FieldFocus::Enter))].into_iter().flatten() {
             // The edited field's value before this script, to tell its untouched draft from typing:
-            // the exit of the field left may have changed it already, and the draft with it.
+            // the script of the field left may have changed it already, and the draft with it.
             let before: Option<(String, Vec<String>)> = edited.as_ref().and_then(|e| {
                 crate::forms_ui::focused_field(e, &self.session.get(id)?.form).map(|f| (crate::forms_ui::draft_text(f), f.value.clone()))
             });
@@ -1723,32 +1722,56 @@ mod revert_draft_tests {
         }
     }
 
-    /// Revert drops the focus without running the exit of the field that had it: the document
-    /// is the saved one again, and nothing changes it after.
+    /// Fields whose On Focus and On Blur scripts count in `enters` and `exits` (`probe`), and one
+    /// whose On Focus clears its "Type here" (`hint`).
+    fn focus_form() -> Vec<u8> {
+        let count = |field: &str| format!("this.getField('{field}').value = String(Number(this.getField('{field}').value) + 1);");
+        let widget = |name: &str, y: u32, rest: &str| {
+            format!("<< /Type /Annot /Subtype /Widget /FT /Tx /T ({name}) /Rect [72 {y} 300 {}] /P 3 0 R /DA (/Helv 10 Tf 0 g) {rest} >>", y + 20)
+        };
+        pdfcraft_testkit::Pdf::new()
+            .obj("<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [5 0 R 6 0 R 7 0 R 8 0 R] /DA (/Helv 0 Tf 0 g) /DR << /Font << /Helv 9 0 R >> >> >> >>")
+            .obj("<< /Type /Pages /Kids [3 0 R] /Count 1 >>")
+            .obj("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Annots [5 0 R 6 0 R 7 0 R 8 0 R] >>")
+            .stream("", "")
+            .obj(widget(
+                "probe",
+                700,
+                &format!("/AA << /Fo << /S /JavaScript /JS ({}) >> /Bl << /S /JavaScript /JS ({}) >> >>", count("enters"), count("exits")),
+            ))
+            .obj(widget("enters", 660, "/V (0)"))
+            .obj(widget("exits", 620, "/V (0)"))
+            .obj(widget("hint", 580, "/V (Type here) /AA << /Fo << /S /JavaScript /JS (if (event.target.value == 'Type here') event.target.value = '';) >> >>"))
+            .obj("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>")
+            .build()
+    }
+
+    /// Revert drops the focus without running the On Blur script of the field that had it: the
+    /// document is the saved one again, and nothing changes it after.
     #[test]
-    fn revert_runs_no_exit_for_the_field_that_had_the_focus() {
+    fn revert_runs_no_blur_script_for_the_field_that_had_the_focus() {
         let mut app = PdfCraftApp::new();
-        app.open_bytes("focus.pdf", None, pdfcraft_xfa::fixtures::shell(&pdfcraft_xfa::fixtures::focus_template())).unwrap();
+        app.open_bytes("focus.pdf", None, focus_form()).unwrap();
         let id = app.views[0].id;
         let count = |app: &PdfCraftApp, name: &str| {
             app.session.get(id).unwrap().form.iter().find(|f| f.name == name).and_then(|f| f.value.first().cloned()).unwrap_or_default()
         };
         app.views[0].forms.focus = Some(Focus { name: "probe".into(), ..focus("") });
         assert!(app.process_pending_edits());
-        assert_eq!(count(&app, "enters"), "1", "reaching probe ran its enter");
+        assert_eq!(count(&app, "enters"), "1", "reaching probe ran its On Focus script");
         app.revert_active();
         assert_eq!(count(&app, "enters"), "0");
         assert!(app.process_pending_edits());
-        assert_eq!(count(&app, "exits"), "0", "no exit ran on the reverted document");
+        assert_eq!(count(&app, "exits"), "0", "no On Blur script ran on the reverted document");
         assert!(!app.session.get(id).unwrap().dirty);
     }
 
     /// A focus move whose scripts the frame hasn't run yet (Save pressed as the focus reaches a
-    /// field) runs them before anything reads the document: `hint`'s enter clears its "Type here".
+    /// field) runs them before anything reads the document: `hint`'s On Focus clears its "Type here".
     #[test]
     fn committing_the_form_runs_the_focus_scripts_of_a_move_not_yet_run() {
         let mut app = PdfCraftApp::new();
-        app.open_bytes("focus.pdf", None, pdfcraft_xfa::fixtures::shell(&pdfcraft_xfa::fixtures::focus_template())).unwrap();
+        app.open_bytes("focus.pdf", None, focus_form()).unwrap();
         let hint = |app: &PdfCraftApp| {
             app.session
                 .get(app.views[0].id)
@@ -1763,7 +1786,7 @@ mod revert_draft_tests {
         // As the editor opens on it: its text and value.
         app.views[0].forms.focus = Some(Focus { name: "hint".into(), text: "Type here".into(), picked: vec!["Type here".into()], ..focus("") });
         assert!(app.commit_form_typing());
-        assert_eq!(hint(&app), "", "hint's enter ran before the document is read");
+        assert_eq!(hint(&app), "", "hint's On Focus script ran before the document is read");
         assert_eq!(app.views[0].forms.focus.as_ref().map(|f| f.text.as_str()), Some(""), "and its editor shows it");
     }
 

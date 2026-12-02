@@ -66,17 +66,6 @@ pub(crate) fn alert_message(args: &[JsValue], ctx: &mut Context) -> JsResult<Mes
     })
 }
 
-/// `xfa.host.messageBox`'s message: `(message, title, icon, buttons)`, as the XFA
-/// specification orders them.
-pub(crate) fn message_box_message(args: &[JsValue], ctx: &mut Context) -> JsResult<Message> {
-    Ok(Message {
-        text: text_line(&arg(args, 0), ctx)?,
-        title: title(&arg(args, 1), ctx)?,
-        icon: MessageIcon::from_code(code(&arg(args, 2), ctx)),
-        buttons: MessageButtons::from_code(code(&arg(args, 3), ctx)),
-    })
-}
-
 /// `app.alert(cMsg, nIcon, nType, cTitle)`: records the message with its title, icon and buttons,
 /// given in that order or as one object with those keys, and returns 1 (the OK button).
 fn alert(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
@@ -577,7 +566,6 @@ pub(crate) fn install(ctx: &mut Context) -> JsResult<()> {
     let nf = function(ctx, NativeFunction::from_fn_ptr(num_fields));
     let pg = function(ctx, NativeFunction::from_fn_ptr(page_num_get));
     let ps = function(ctx, NativeFunction::from_fn_ptr(page_num_set));
-    let xfa = host(ctx)?.borrow().doc.xfa;
     use boa_engine::property::PropertyDescriptor;
     global.define_property_or_throw(js_string!("numFields"), PropertyDescriptor::builder().get(nf).configurable(true), ctx)?;
     global.define_property_or_throw(js_string!("pageNum"), PropertyDescriptor::builder().get(pg).set(ps).configurable(true), ctx)?;
@@ -594,12 +582,9 @@ pub(crate) fn install(ctx: &mut Context) -> JsResult<()> {
     let templates: Vec<JsValue> = names.iter().map(|n| template_object(ctx, n).into()).collect();
     let templates = JsArray::from_iter(templates, ctx);
     ctx.register_global_property(js_string!("templates"), templates, rw)?;
-    // XFA forms check both before they run: every document sees the XFA version, and only an
-    // XFA form sees `xfa_installed`.
+    // XFA forms check both before they run: every document sees the XFA version, and none sees
+    // `xfa_installed`, as mPDF neither lays XFA forms out nor runs their scripts.
     ctx.register_global_property(js_string!("xfa_version"), JsValue::from(XFA_VERSION), rw)?;
-    if xfa {
-        ctx.register_global_property(js_string!("xfa_installed"), JsValue::from(true), rw)?;
-    }
 
     let highlight_get = function(ctx, NativeFunction::from_fn_ptr(runtime_highlight));
     let highlight_set = function(ctx, NativeFunction::from_fn_ptr(set_runtime_highlight));

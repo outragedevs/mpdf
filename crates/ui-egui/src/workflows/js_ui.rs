@@ -97,12 +97,6 @@ pub(crate) fn message_icon(icon: MessageIcon) -> &'static str {
     }
 }
 
-/// What the user is told when a form's scripts were turned off: in a toast as it happens, then
-/// on the notice bar for as long as the document is open.
-pub(crate) fn scripts_off_notice() -> String {
-    tl!("This form's scripts are turned off because one ran too long. Reopen the document to run them again.").to_string()
-}
-
 impl PdfCraftApp {
     /// Act on what scripts produced in document `id`: alerts are shown, console output goes to
     /// the console, print and page requests are carried out, links wait for the user's permission
@@ -118,18 +112,6 @@ impl PdfCraftApp {
     /// has closed meanwhile (a script that waited at a question), those requests go with it;
     /// printing and Save As are about the document, and use its view in front then.
     pub(crate) fn handle_js_from(&mut self, pane: ScriptPane, id: DocId, out: JsOutput) {
-        // A script that ran away turned the form's scripts off: calculations and buttons stop
-        // working, and the error is only in the console. Say so once, and bring the notice bar
-        // (which keeps saying so) back if it was closed. A message of the form's own, below,
-        // takes the toast's place.
-        if let Some(v) = self.script_document_view(id, pane).and_then(|v| self.views.get_mut(v.index()))
-            && !v.scripts_off_noted
-            && self.session.get(id).is_some_and(|d| d.xfa_scripts_off())
-        {
-            v.scripts_off_noted = true;
-            v.notice_dismissed = false;
-            self.notify(scripts_off_notice());
-        }
         if out.is_empty() {
             return;
         }
@@ -338,7 +320,7 @@ impl PdfCraftApp {
             _ => identity,
         };
         #[cfg(not(target_arch = "wasm32"))]
-        if self.session.get(id).is_some_and(|d| d.info.xfa.is_none()) {
+        if self.session.get(id).is_some() {
             self.start_ui_script(pane, id, script, Some(field), identity);
             return;
         }
@@ -397,9 +379,7 @@ impl PdfCraftApp {
         // The link clicked, not what is in its place by now.
         let (page, index) = match (&clicked, self.session.get(id)) {
             (Some((before, link)), Some(doc)) if !doc.is_recorded(before) => {
-                // The pages of a form laid out from XFA are made again as a field changes.
-                let now =
-                    if doc.xfa.is_some() { Some(page) } else { doc.page_places(before, &doc.page_record()).places.get(page).copied().flatten() };
+                let now = doc.page_places(before, &doc.page_record()).places.get(page).copied().flatten();
                 let same = |l: &&pdfcraft_render::Link| {
                     Some(l.page) == now && link.as_ref().is_some_and(|link| (&l.rect, &l.target) == (&link.rect, &link.target))
                 };

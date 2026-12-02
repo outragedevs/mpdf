@@ -927,43 +927,6 @@ fn a_late_startup_text_file_is_still_converted_without_stealing_focus() {
     assert_eq!(pages(h.state(), 1), 1);
 }
 
-/// What an XFA form's opening scripts ask of the viewer goes to the console, when its tab is
-/// selected: neither the form behind the current document nor its tab shows a message.
-#[test]
-fn a_background_startup_forms_message_goes_to_the_console_once_its_tab_is_selected() {
-    let template = pdfcraft_xfa::fixtures::scripted_template()
-        .replace("if (qty.rawValue === null) qty.rawValue = 2;", r#"xfa.host.messageBox("Late form opened");"#);
-    let mut h = harness(&[3]);
-    deliver_startup(&h, "late-form.pdf", pdfcraft_xfa::fixtures::shell(&template));
-    h.run_steps(2);
-    assert_eq!(h.state().active, Some(0));
-    assert!(h.state().toast.is_none(), "the background form must not interrupt the current document");
-    let said = |h: &Harness<'static, PdfCraftApp>| h.state().js_console.log.iter().filter(|l| l.contains("Late form opened")).count();
-    assert_eq!(said(&h), 0);
-    h.get_by_label("late-form.pdf").click();
-    h.run_steps(2);
-    assert!(h.state().toast.is_none(), "no message for opening a file");
-    assert_eq!(said(&h), 1, "in the console");
-    h.run_steps(2);
-    assert_eq!(said(&h), 1, "once");
-}
-
-/// A form that turns field highlighting on as it opens changes no setting of the viewer's.
-#[test]
-fn an_opening_forms_highlight_request_is_not_done() {
-    let mut h = harness(&[3]);
-    // Highlighting is on by default: start from a user who turned it off.
-    h.state_mut().view_defaults.highlight_fields = false;
-    h.state_mut().views[0].highlight_fields = false;
-    h.run_steps(1);
-    deliver_startup(&h, "late-form.pdf", pdfcraft_xfa::fixtures::shell(&pdfcraft_xfa::fixtures::layout_ready_template()));
-    h.run_steps(2);
-    h.get_by_label("late-form.pdf").click();
-    h.run_steps(2);
-    assert!(h.state().views.iter().all(|v| !v.highlight_fields));
-    assert!(!h.state().view_defaults.highlight_fields);
-}
-
 /// Embedded bytes and the PDF's original /UF name stay independent of the Save suggestion.
 fn attachment_fixture() -> Vec<u8> {
     attachment_pdf("invoice\u{202e}fdp.exe", b"hello notes")

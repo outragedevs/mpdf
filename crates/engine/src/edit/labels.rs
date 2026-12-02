@@ -111,7 +111,6 @@ pub const EDIT_LABELS: &[&str] = &[
     "Recognize text",
     "Enhance scanned file",
     "Run JavaScript",
-    "Run form script",
     "Save as {level}",
     "Remove {standard} identification",
     "Edit script of {name}",
@@ -287,7 +286,6 @@ impl Edit {
             Edit::AddOcrText { .. } => Label::of("Recognize text"),
             Edit::EnhanceScan { .. } => Label::of("Enhance scanned file"),
             Edit::ApplyScriptChanges { .. } => Label::of("Run JavaScript"),
-            Edit::XfaEvent { .. } => Label::of("Run form script"),
             // The level is the standard's own name ("PDF/A-2b"), so it goes in as it stands.
             Edit::ConvertPdfA { level } => Label::with("Save as {level}", level.label()),
             Edit::RemoveStandardId { standard } => Label::with("Remove {standard} identification", standard.label()),

@@ -164,27 +164,6 @@ impl HostHooks for NoCodeFromStrings {
     }
 }
 
-/// Host hooks that hold code compiled from strings to the checks a script passes ([`refuse`]),
-/// for runners that start the script itself through `eval`.
-pub(crate) struct CheckedCodeFromStrings;
-
-impl HostHooks for CheckedCodeFromStrings {
-    fn ensure_can_compile_strings(&self, _: Realm, parameters: &[JsString], body: &JsString, _: bool, _: &mut Context) -> JsResult<()> {
-        let units = parameters.iter().chain(std::iter::once(body)).fold(0usize, |n, s| n.saturating_add(s.len()));
-        if units > MAX_SCRIPT_BYTES {
-            return Err(JsNativeError::range().with_message("the code is too long to compile").into());
-        }
-        // As one text: brackets left open in one parameter carry into the next.
-        let mut source = parameters.iter().map(JsString::to_std_string_lossy).collect::<Vec<_>>().join(",");
-        source.push('\n');
-        source.push_str(&body.to_std_string_lossy());
-        match refuse(&source) {
-            Some(why) => Err(JsNativeError::range().with_message(why).into()),
-            None => Ok(()),
-        }
-    }
-}
-
 /// How [`Outcome::doc_errors`] names a failing document script: by its 1-based place.
 fn doc_error(index: usize, error: &dyn std::fmt::Display) -> String {
     format!("document script {}: {error}", index.saturating_add(1))

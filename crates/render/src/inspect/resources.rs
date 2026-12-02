@@ -421,7 +421,7 @@ pub fn attachment_data(bytes: &[u8], password: Option<&str>, att: &Attachment) -
 }
 
 /// An XFA packet's bytes as text: UTF-16 (little- or big-endian, told by a byte order mark or by
-/// how `<` is written) or UTF-8, as `pdfcraft_xfa::packets::decode` reads them. Lossy: only one
+/// how `<` is written) or UTF-8, as XFA processors read them. Lossy: only one
 /// element is looked for.
 pub(super) fn xfa_packet_text(bytes: &[u8]) -> String {
     let utf16 = |b: &[u8], from: fn([u8; 2]) -> u16| {

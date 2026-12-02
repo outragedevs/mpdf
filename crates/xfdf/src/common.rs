@@ -2,9 +2,8 @@ use super::{DataError, Dict, Document, Object};
 
 // ── names ───────────────────────────────────────────────────────────────────────────────────
 
-/// Form data files are attacker-supplied. Refuse a DTD and bound the node count, exactly as the
-/// XFA template parser does (`crates/xfa/src/parse.rs`), and bound how deep a nested field tree
-/// may go: the walk below recurses once per nesting level.
+/// Form data files are attacker-supplied. Refuse a DTD and bound the node count, and bound how
+/// deep a nested field tree may go: the walk below recurses once per nesting level.
 const MAX_NODES: u32 = 2_000_000;
 
 pub(crate) const MAX_DEPTH: usize = 64;

@@ -201,7 +201,7 @@ fn exact_image_field_tool_targets_duplicates_and_rejects_invalid_ids() {
         cos.update_dict(field.obj, |d| d.set(b"T".to_vec(), pdfcraft_cos::PdfString::text("same"))).unwrap();
     }
     std::fs::write(dir.join("synthetic.pdf"), write_full(&cos, &Default::default()).unwrap()).unwrap();
-    std::fs::write(dir.join("picture.gif"), pdfcraft_xfa::fixtures::TINY_GIF).unwrap();
+    std::fs::write(dir.join("picture.gif"), TINY_GIF).unwrap();
     let mut a = Automation::new().with_root(&dir).unwrap();
     let id = call(&mut a, "doc_open", json!({"path":"synthetic.pdf"}))["doc"].as_u64().unwrap();
     let fields = call(&mut a, "form_fields", json!({"doc":id}));
@@ -241,3 +241,6 @@ fn exact_image_field_tool_targets_duplicates_and_rejects_invalid_ids() {
     assert_eq!(tool.input_schema["properties"]["field_id"]["maximum"], 281474976710655u64);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// A 1 × 1 GIF.
+const TINY_GIF: &[u8] = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\xff\xff\xff\x00\x00\x00,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02D\x01\x00;";

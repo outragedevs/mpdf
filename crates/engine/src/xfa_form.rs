@@ -1,75 +1,40 @@
-//! A document's XFA form: laying it out, keeping its datasets and fields in step, and taking it out.
+//! A document's XFA form (`/AcroForm /XFA`), which mPDF does not support: it neither lays the
+//! form out nor runs its scripts, and keeps its packets as they are. What is left here is telling
+//! the user so, and taking the XFA out where an edit has to (flattening the fields, making the
+//! form static).
 
 use crate::edit::EditCtx;
-use crate::{Document, EditError, FieldValue, XfaLayout, guard, xfa};
+use crate::{Document, EditError};
 
-/// Lay a dynamic XFA form out (pages and fields) and give its widgets appearances.
-pub(crate) fn xfa_layout(doc: &mut pdfcraft_cos::Document) -> Result<XfaLayout, String> {
-    let mut report = pdfcraft_xfa::render_into(doc).map_err(|e| e.to_string())?;
-    xfa_redraw(doc)?;
-    // The form's own values: one its field's font can't draw is drawn with `?` and reported.
-    report.warnings.extend(undrawn_field_warnings(doc));
-    Ok(report)
+/// What a document's XFA form gives in mPDF.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum XfaForm {
+    /// The form has pages and AcroForm fields of its own (a static form, or one an earlier
+    /// PdfCraft laid out): they work as an ordinary form, and the XFA data is kept as it is.
+    Static,
+    /// Only the XFA template holds the form (a dynamic form): what shows is the file's
+    /// placeholder page.
+    Dynamic,
 }
 
-/// Give the fields of a laid-out XFA form their appearances. A signed signature box keeps the
-/// picture its signer's application drew.
-pub(crate) fn xfa_redraw(doc: &mut pdfcraft_cos::Document) -> Result<(), String> {
-    let signed = |doc: &pdfcraft_cos::Document, f: &pdfcraft_forms::Field| {
-        f.kind == pdfcraft_forms::FieldKind::Signature && doc.get(f.obj).as_dict().is_some_and(|d| d.contains(b"V"))
-    };
-    pdfcraft_forms::redraw_fields(doc, |doc, f| !signed(doc, f)).map_err(|e| e.to_string())
+/// What a document whose form is a dynamic XFA form is told ([`XfaForm::Dynamic`]).
+pub const XFA_DYNAMIC_NOTICE: &str = "This is a dynamic XFA form, and mPDF does not support XFA forms: its pages and fields are in its XFA template, which mPDF does not read, so what you see is the file's placeholder page. Saving keeps the form's XFA data unchanged.";
+
+/// What a document whose form also holds XFA data is told ([`XfaForm::Static`]).
+pub const XFA_STATIC_NOTICE: &str = "This form also holds XFA data, which mPDF does not support: its fields work as an ordinary form, and saving keeps the XFA data unchanged, so a viewer that reads XFA may show the values that data holds rather than what you fill in here.";
+
+/// What `cos`'s XFA form gives, if it has one.
+pub(crate) fn xfa_form_of(cos: &pdfcraft_cos::Document) -> Option<XfaForm> {
+    pdfcraft_forms::xfa::xfa_shape(cos).map(|shape| if shape.strippable() { XfaForm::Static } else { XfaForm::Dynamic })
 }
 
-/// A warning for each field whose appearance PdfCraft drew with `?` for a character its font
-/// can't draw (laying out an XFA form's own values).
-pub(crate) fn undrawn_field_warnings(doc: &pdfcraft_cos::Document) -> Vec<String> {
-    pdfcraft_forms::undrawn_fields(doc)
-        .into_iter()
-        .map(|(name, c)| {
-            format!("form field {name:?} holds \"{}\" (U+{:04X}), which its font can't draw: it shows ? in its place", c.escape_debug(), u32::from(c))
-        })
-        .collect()
-}
-
-/// The form's fields as the XFA data layer wants them.
-fn xfa_field_data(doc: &pdfcraft_cos::Document) -> Vec<pdfcraft_xfa::FieldDatum> {
-    use pdfcraft_forms::FieldKind as K;
-    pdfcraft_forms::fields(doc)
-        .into_iter()
-        .map(|f| {
-            let data = match f.kind {
-                K::Text | K::Combo | K::List => pdfcraft_xfa::FieldData::Text(f.value.join("\n")),
-                K::CheckBox => pdfcraft_xfa::FieldData::Check(!f.value.is_empty()),
-                K::Radio => pdfcraft_xfa::FieldData::Radio(f.value.first().cloned()),
-                K::PushButton | K::Signature => pdfcraft_xfa::FieldData::None,
-            };
-            pdfcraft_xfa::FieldDatum { obj: f.obj, name: f.name, data }
-        })
-        .collect()
-}
-
-/// Keep the XFA datasets packet in step with the fields after an edit. Returns what could not
-/// be written.
-/// `datasets`: the stream this edit already wrote, replaced in place rather than added again
-/// (and set to the one written).
-/// `tpl`: the form's parsed template when the document has one cached (else it is parsed).
-pub(crate) fn xfa_sync_datasets(
-    doc: &mut pdfcraft_cos::Document,
-    tpl: Option<&pdfcraft_xfa::model::Template>,
-    datasets: &mut Option<pdfcraft_cos::ObjRef>,
-) -> Result<Vec<String>, String> {
-    let data = xfa_field_data(doc);
-    let r = pdfcraft_xfa::write_datasets_with(doc, tpl, &data, *datasets).map_err(|e| e.to_string())?;
-    if r.stream.is_some() {
-        *datasets = r.stream;
+/// The notice for an XFA form of kind `form`.
+pub(crate) fn xfa_notice(form: XfaForm) -> &'static str {
+    match form {
+        XfaForm::Static => XFA_STATIC_NOTICE,
+        XfaForm::Dynamic => XFA_DYNAMIC_NOTICE,
     }
-    Ok(r.warnings)
 }
-
-/// What a document whose form script ran away is told.
-pub(crate) const XFA_SCRIPTS_OFF: &str =
-    "A script of this form ran too long and was abandoned; the form's scripts are off for this document (reopen it to run them again)";
 
 /// Most XFA warnings kept per document.
 const MAX_XFA_WARNINGS: usize = 50;
@@ -83,249 +48,186 @@ pub(crate) fn note_warnings(list: &mut Vec<String>, new: &[String]) {
     }
 }
 
-/// A data file's text: UTF-8 or UTF-16 (by a byte order mark, or how `<` is written), or
-/// Latin-1 when its XML declaration says so. `None`: not text at all (FDF); `Err`: an
-/// encoding this can't read.
-pub(crate) fn decode_data_file(bytes: &[u8]) -> Option<Result<String, String>> {
-    if bytes.starts_with(b"%FDF") {
-        return None;
-    }
-    let declared = |text: &str| -> Option<String> {
-        let head = text.get(..text.len().min(256))?;
-        let decl = head.strip_prefix('\u{feff}').unwrap_or(head).trim_start().strip_prefix("<?xml")?;
-        let decl = decl.split_once("?>")?.0;
-        let enc = decl.split_once("encoding=")?.1;
-        let quote = enc.chars().next()?;
-        Some(enc.get(1..)?.split(quote).next()?.trim().to_ascii_lowercase())
-    };
-    if let Some((text, _)) = pdfcraft_xfa::packets::decode(bytes) {
-        match declared(&text).as_deref() {
-            None | Some("utf-8" | "utf8" | "utf-16" | "utf-16le" | "utf-16be" | "us-ascii" | "ascii") => return Some(Ok(text)),
-            Some("iso-8859-1" | "latin1" | "latin-1" | "windows-1252" | "cp1252") if !bytes.starts_with(&[0xEF, 0xBB, 0xBF]) => {
-                // Each byte is the character it names (the 0x80–0x9F block of Windows-1252
-                // differs, and is rare in form data).
-                return Some(Ok(bytes.iter().map(|b| char::from(*b)).collect()));
-            }
-            Some(other) => return Some(Err(format!("the data file's encoding {other:?} is not supported (UTF-8, UTF-16 and ISO-8859-1 are)"))),
-        }
-    }
-    // Not valid UTF-8/UTF-16: Latin-1 by declaration, else refused.
-    let latin1: String = bytes.iter().map(|b| char::from(*b)).collect();
-    match declared(&latin1).as_deref() {
-        Some("iso-8859-1" | "latin1" | "latin-1" | "windows-1252" | "cp1252") => Some(Ok(latin1)),
-        _ => Some(Err("the data file is not UTF-8, UTF-16 or ISO-8859-1 text".into())),
-    }
-}
-
-/// The on state a radio group's XFA data `item` selects: the button saving writes `item` for
-/// (`/PCOn`, else its `/Opt` entry, else its state; `pdfcraft_xfa::radio_state_for_item`), so a
-/// saved selection reopens on the same button; else `item` read as an export value, then as an
-/// on-state name ([`pdfcraft_forms::Field::state_for_export`]), as data from elsewhere is; else
-/// `item` itself.
-fn radio_button(doc: &pdfcraft_cos::Document, f: &pdfcraft_forms::Field, datum: Option<&pdfcraft_xfa::FieldDatum>, item: &str) -> String {
-    datum
-        .and_then(|d| pdfcraft_xfa::radio_state_for_item(doc, d, item))
-        .or_else(|| f.state_for_export(item).map(str::to_owned))
-        .unwrap_or_else(|| item.to_owned())
-}
-
-/// Take the XFA out of `doc` and note what went with it: the packets, data no field showed,
-/// buttons that did nothing but run scripts, and fields whose value differs from the form's
-/// data (data PdfCraft could not read into them, now lost).
+/// Take the XFA out of `doc` and note what went with it: the packets, the data no field shows,
+/// buttons an earlier layout made that did nothing but run scripts.
 pub(crate) fn strip_xfa(doc: &mut pdfcraft_cos::Document, cx: &mut EditCtx) -> Result<(), EditError> {
-    let fields = pdfcraft_forms::fields(doc);
-    let data = xfa_field_data(doc);
-    let differ = pdfcraft_xfa::read_values(doc, &data)
-        .into_iter()
-        .filter(|(name, value)| {
-            let Some(f) = fields.iter().find(|f| f.name == *name) else { return false };
-            match value {
-                pdfcraft_xfa::FieldData::Text(t) => f.value.join("\n") != *t && !t.trim().is_empty(),
-                pdfcraft_xfa::FieldData::Check(on) => f.value.is_empty() == *on,
-                // The field holds an on-state name; the data names a button by its item. They agree
-                // when the data holds what saving writes (`/PCOn`, the `/Opt` entry or the state
-                // name), or names the same button as opening reads it ([`radio_button`]).
-                pdfcraft_xfa::FieldData::Radio(sel) => {
-                    let state = f.value.first().map(String::as_str);
-                    let datum = data.iter().find(|d| d.name == *name);
-                    let same_button = sel.as_deref().map(|s| radio_button(doc, f, datum, s)).as_deref() == state;
-                    let written = datum.map(|d| pdfcraft_xfa::radio_dataset_value(doc, d, &f.value.first().cloned()));
-                    !same_button && written.as_deref() != Some(sel.as_deref().unwrap_or_default())
-                }
-                pdfcraft_xfa::FieldData::None => false,
-            }
-        })
-        .count();
-    let r = pdfcraft_xfa::strip(doc).map_err(|e| EditError::Write(e.to_string()))?;
+    let r = pdfcraft_forms::xfa::strip(doc).map_err(|e| EditError::Write(e.to_string()))?;
     cx.xfa_removed.extend(r.notes());
-    if differ > 0 {
-        cx.xfa_removed.push(format!(
-            "{differ} field(s) held a value other than the form's XFA data (data PdfCraft could not read into them); the data's version is gone"
-        ));
-    }
     Ok(())
 }
 
-/// Keep the document's XFA state in step with its file after an edit: a script may have laid
-/// the form out again (rows added, subforms shown), an edit may have taken the XFA out
-/// (flattened, or made static), or an undo put it back.
+/// Keep the document's XFA notes in step with its file after an edit: an edit may have taken the
+/// XFA out (flattened, or made static), or an undo put it back.
 pub(crate) fn sync_xfa_state(doc: &mut Document) {
     let Some(cos) = doc.editor.as_ref().map(|e| &e.cos) else { return };
-    match pdfcraft_xfa::existing_layout(cos) {
-        Some(report) => {
-            if doc.xfa.is_none() {
-                // Back after an undo: the XFA's own warnings apply again, the strip's don't.
-                doc.xfa_warnings.retain(|w| !w.starts_with(XFA_REMOVED_PREFIX));
-                if doc.xfa_template.is_none() && !doc.xfa_scripts_off {
-                    doc.xfa_template = xfa::template(cos);
-                }
-            }
-            doc.xfa = Some(report);
+    match xfa_form_of(cos) {
+        Some(form) => {
+            // Back after an undo: the notice applies again, what the strip said doesn't.
+            doc.xfa_warnings.retain(|w| !w.starts_with(XFA_REMOVED_PREFIX) && w != XFA_STATIC_NOTICE && w != XFA_DYNAMIC_NOTICE);
+            doc.xfa_warnings.insert(0, xfa_notice(form).to_string());
         }
-        None => {
-            doc.xfa = None;
-            doc.xfa_template = None;
-            // Only what the strip said stays (the XFA's own warnings no longer apply).
-            doc.xfa_warnings.retain(|w| w.starts_with(XFA_REMOVED_PREFIX));
-        }
+        // Only what the strip said stays.
+        None => doc.xfa_warnings.retain(|w| w.starts_with(XFA_REMOVED_PREFIX)),
     }
 }
 
-/// How the warnings of a strip start, so they can be told from the XFA's own.
+/// How the warnings of a strip start, so they can be told from the notice.
 pub(crate) const XFA_REMOVED_PREFIX: &str = "XFA removed: ";
 
-/// Is this an XFA data file (an XDP, a datasets document, a data element or a data document),
-/// rather than XFDF, Acrobat's `<fields>` XML or a table? By its root element.
-pub(crate) fn is_xfa_data_file(text: &str) -> bool {
-    let text = text.get(..text.len().min(65_536)).unwrap_or(text);
-    let mut rest = text.trim_start_matches('\u{feff}').trim_start();
-    // Past the XML declaration, comments and processing instructions.
-    let mut guard = 0;
-    while guard < 100 {
-        guard += 1;
-        if let Some(r) = rest.strip_prefix("<?") {
-            rest = r.split_once("?>").map_or("", |(_, r)| r).trim_start();
-        } else if let Some(r) = rest.strip_prefix("<!--") {
-            rest = r.split_once("-->").map_or("", |(_, r)| r).trim_start();
-        } else if let Some(r) = rest.strip_prefix("<!") {
-            rest = r.split_once('>').map_or("", |(_, r)| r).trim_start();
-        } else {
-            break;
-        }
-    }
-    let Some(tag) = rest.strip_prefix('<') else { return false };
-    let name = tag.split(|c: char| c.is_whitespace() || c == '>' || c == '/').next().unwrap_or("");
-    let local = name.rsplit(':').next().unwrap_or(name);
-    !local.is_empty() && !matches!(local, "xfdf" | "fields" | "html" | "body")
-}
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
 
-/// The content type a picture is saved under, from its bytes: the kinds a laid-out form shows.
-pub(crate) fn image_content_type(bytes: &[u8]) -> Option<&'static str> {
-    match pdfcraft_xfa::image::kind(bytes)? {
-        pdfcraft_xfa::image::Kind::Jpeg => Some("image/jpeg"),
-        pdfcraft_xfa::image::Kind::Png => Some("image/png"),
-        pdfcraft_xfa::image::Kind::Gif => Some("image/gif"),
-        pdfcraft_xfa::image::Kind::Bmp => Some("image/bmp"),
-        pdfcraft_xfa::image::Kind::Tiff => Some("image/tiff"),
-    }
-}
+    use crate::{DocId, Edit, FieldValue, Session, XFA_DYNAMIC_NOTICE, XFA_STATIC_NOTICE, XfaForm};
 
-/// After the XFA data changed outside the fields (an import, a picture): a laid-out form is
-/// laid out again from the data (then, when `calculate`, its calculations run), and the
-/// fields take the data's values.
-pub(crate) fn xfa_after_data_change(doc: &mut pdfcraft_cos::Document, cx: &mut EditCtx, calculate: bool) -> Result<(), EditError> {
-    if let Some(tpl) = cx.xfa.clone() {
-        let highlight = cx.highlight();
-        let mut run = xfa::XfaRun {
-            page_count: cx.pages,
-            out: &mut cx.xfa_out,
-            datasets: cx.xfa_datasets,
-            ran_away: false,
-            highlight,
-            time_scale: cx.xfa_time_scale,
+    /// The packets the latest revision of `bytes` lists in its `/XFA` entry, by name, each with
+    /// its decoded bytes; empty without XFA.
+    fn packets(bytes: &Arc<Vec<u8>>) -> Vec<(String, Vec<u8>)> {
+        let cos = pdfcraft_cos::Document::open(bytes.clone()).unwrap();
+        let catalog = cos.get(cos.root().unwrap());
+        let Some(acro) = catalog.as_dict().unwrap().get(b"AcroForm").map(|a| cos.resolve(a)) else { return Vec::new() };
+        let Some(xfa) = acro.as_dict().unwrap().get(b"XFA").map(|x| cos.resolve(x)) else { return Vec::new() };
+        let decoded = |o: &pdfcraft_cos::Object| match &*cos.resolve(o) {
+            pdfcraft_cos::Object::Stream(s) => s.decoded_within(1 << 24).unwrap(),
+            other => panic!("not a stream: {other:?}"),
         };
-        let r = guard(|| xfa::on_data_replaced(doc, &tpl, calculate, &mut run))
-            .unwrap_or_else(|m| Err(format!("laying the form out again failed unexpectedly ({m})")));
-        cx.xfa_datasets = run.datasets;
-        cx.xfa_ran_away |= run.ran_away;
-        // The next edit of a batch reads the highlight this one's scripts set.
-        let on = run.highlight;
-        cx.set_highlight(on);
-        if let Err(e) = r {
-            cx.xfa_out.errors.push(e);
+        match &*xfa {
+            pdfcraft_cos::Object::Array(items) => items.chunks(2).map(|pair| (pair[0].as_string().unwrap().to_text(), decoded(&pair[1]))).collect(),
+            _ => vec![("xdp".into(), decoded(acro.as_dict().unwrap().get(b"XFA").unwrap()))],
         }
     }
-    let taken = xfa_values_from_datasets(doc).map_err(EditError::Write)?;
-    if !taken.is_empty() {
-        cx.xfa_out.console.push(format!("{} field value(s) taken from the imported data", taken.len()));
-    }
-    // Not laid out again (a static form, or scripts off): fields the data no longer holds are
-    // emptied, so the data replaced is the data shown.
-    if cx.xfa.is_none() && calculate {
-        let data = xfa_field_data(doc);
-        let present: std::collections::HashSet<String> = pdfcraft_xfa::read_values(doc, &data).into_iter().map(|(n, _)| n).collect();
-        for f in pdfcraft_forms::fields(doc) {
-            if present.contains(&f.name) || f.value.is_empty() {
-                continue;
-            }
-            use pdfcraft_forms::FieldKind as K;
-            let empty = match f.kind {
-                K::Text => FieldValue::Text(String::new()),
-                K::CheckBox => FieldValue::Check(false),
-                K::Radio => FieldValue::Radio(None),
-                K::Combo | K::List => FieldValue::Choice(Vec::new()),
-                K::PushButton | K::Signature => continue,
-            };
-            if let Err(e) = pdfcraft_forms::set_value(doc, &f.name, &empty) {
-                cx.xfa_out.errors.push(format!("{}: not emptied by the import: {e}", f.name));
-            }
-        }
-    }
-    Ok(())
-}
 
-/// Give the fields the values the XFA datasets hold (a form filled in another viewer). Returns
-/// the names of the fields that changed.
-pub(crate) fn xfa_values_from_datasets(doc: &mut pdfcraft_cos::Document) -> Result<Vec<String>, String> {
-    let data = xfa_field_data(doc);
-    let fields = pdfcraft_forms::fields(doc);
-    // The first field of each name, as a lookup by name would find it.
-    let mut by_name = std::collections::HashMap::new();
-    for f in &fields {
-        by_name.entry(f.name.as_str()).or_insert(f);
+    fn value(s: &Session, id: DocId, name: &str) -> Vec<String> {
+        s.get(id).unwrap().form.iter().find(|f| f.name == name).map(|f| f.value.clone()).unwrap_or_default()
     }
-    let mut updates = Vec::new();
-    for (name, value) in pdfcraft_xfa::read_values(doc, &data) {
-        let Some(f) = by_name.get(name.as_str()) else { continue };
-        let new = match value {
-            pdfcraft_xfa::FieldData::Text(t) if matches!(f.kind, pdfcraft_forms::FieldKind::Combo | pdfcraft_forms::FieldKind::List) => {
-                // Saved values, one per line for a multi-select list; shown text stands for
-                // its saved value (an older viewer may have written it).
-                let saved = |v: &str| f.options.iter().find(|(e, s)| e == v || s == v).map_or(v.to_string(), |(e, _)| e.clone());
-                let picked: Vec<String> = if f.has(pdfcraft_forms::flags::MULTI_SELECT) {
-                    t.lines().map(str::trim).filter(|l| !l.is_empty()).map(saved).collect()
-                } else {
-                    vec![saved(t.trim())]
-                };
-                (f.value != picked).then_some(FieldValue::Choice(picked))
-            }
-            pdfcraft_xfa::FieldData::Text(t) => (f.value.join("\n") != t).then_some(FieldValue::Text(t)),
-            pdfcraft_xfa::FieldData::Check(on) => (f.value.is_empty() == on).then_some(FieldValue::Check(on)),
-            // The data holds the item; the field takes the on state of the button saving writes it
-            // for ([`radio_button`]), which with `/Opt` may be a position (`1` is the state `/0`).
-            pdfcraft_xfa::FieldData::Radio(sel) => {
-                let datum = data.iter().find(|d| d.name == name);
-                let state = sel.map(|v| radio_button(doc, f, datum, &v));
-                (f.value.first() != state.as_ref()).then_some(FieldValue::Radio(state))
-            }
-            pdfcraft_xfa::FieldData::None => None,
-        };
-        if let Some(v) = new {
-            updates.push((name, v));
+
+    const NAME: &str = "form1[0].page1[0].name[0]";
+
+    /// A dynamic XFA form opens as the file is: its placeholder page, no fields, and the notice
+    /// that mPDF does not support it, in Document Properties and for the tools. Nothing runs and
+    /// nothing changes.
+    #[test]
+    fn a_dynamic_xfa_form_opens_with_its_placeholder_page_and_the_notice() {
+        let bytes = Arc::new(pdfcraft_testkit::xfa::dynamic_form("<form1><name>Ada</name></form1>"));
+        let mut s = Session::new();
+        let id = s.open("dynamic.pdf", None, bytes.clone(), None).unwrap();
+        let d = s.get(id).unwrap();
+        assert_eq!(d.xfa_form(), Some(XfaForm::Dynamic));
+        assert_eq!(d.info.pages.len(), 1);
+        assert!(d.form.is_empty());
+        assert!(!d.dirty);
+        assert!(d.info.warnings.iter().any(|w| w == XFA_DYNAMIC_NOTICE), "{:?}", d.info.warnings);
+        assert!(d.xfa_warnings.iter().any(|w| w == XFA_DYNAMIC_NOTICE), "{:?}", d.xfa_warnings);
+        assert!(s.take_js_output(id).is_empty(), "no script ran");
+        assert_eq!(s.save_bytes(id).unwrap(), bytes, "nothing to write");
+    }
+
+    /// A dynamic form has nothing to keep without its XFA: making it static is refused, and
+    /// flattening its fields keeps the XFA and says so. Saving keeps its packets as they were.
+    #[test]
+    fn a_dynamic_xfa_form_keeps_its_xfa_through_flattening_and_saving() {
+        let bytes = Arc::new(pdfcraft_testkit::xfa::dynamic_form("<form1><name>Ada</name></form1>"));
+        let mut s = Session::new().with_clock(|| 1_700_000_000);
+        let id = s.open("dynamic.pdf", None, bytes.clone(), None).unwrap();
+        assert!(s.apply(id, Edit::XfaToStatic).is_err(), "only the placeholder page would stay");
+        s.apply(id, Edit::Flatten { comments: false, fields: true }).unwrap();
+        let d = s.get(id).unwrap();
+        assert_eq!(d.xfa_form(), Some(XfaForm::Dynamic));
+        assert!(d.info.warnings.iter().any(|w| w.contains("The XFA was kept")), "{:?}", d.info.warnings);
+        assert!(d.info.warnings.iter().any(|w| w == XFA_DYNAMIC_NOTICE), "the notice stays: {:?}", d.info.warnings);
+        for saved in [s.save_bytes(id).unwrap(), s.save_full_bytes(id).unwrap()] {
+            assert_eq!(packets(&saved), packets(&bytes));
         }
     }
-    // All at once: one by one, each value would read the whole form again, which took minutes
-    // on a form with thousands of fields.
-    let Ok(results) = pdfcraft_forms::set_values(doc, &updates) else { return Ok(Vec::new()) };
-    Ok(updates.into_iter().zip(results).filter(|(_, r)| r.is_ok()).map(|((name, _), _)| name).collect())
+
+    /// A static XFA form fills as an ordinary form: its XFA data is not read into the fields, nor
+    /// written from them, and saving, incrementally or in full, keeps every packet byte for byte.
+    #[test]
+    fn a_static_xfa_form_fills_as_an_ordinary_form_and_saving_keeps_its_xfa_data() {
+        let bytes = Arc::new(pdfcraft_testkit::xfa::static_form("<form1><page1><name>Ada</name><agree>1</agree></page1></form1>"));
+        let original = packets(&bytes);
+        assert_eq!(original.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), ["template", "datasets"]);
+        let mut s = Session::new().with_clock(|| 1_700_000_000);
+        let id = s.open("static.pdf", None, bytes, None).unwrap();
+        assert_eq!(s.get(id).unwrap().xfa_form(), Some(XfaForm::Static));
+        assert!(s.get(id).unwrap().info.warnings.iter().any(|w| w == XFA_STATIC_NOTICE));
+        assert!(value(&s, id, NAME).is_empty(), "the XFA data is not read into the field");
+        s.apply(id, Edit::SetFieldValue { name: NAME.into(), value: FieldValue::Text("Grace".into()) }).unwrap();
+        assert_eq!(value(&s, id, NAME), ["Grace"]);
+        assert!(s.get(id).unwrap().info.warnings.iter().any(|w| w == XFA_STATIC_NOTICE), "the notice stays after an edit");
+        for saved in [s.save_bytes(id).unwrap(), s.save_full_bytes(id).unwrap()] {
+            assert_eq!(packets(&saved), original, "the XFA packets are kept as they were");
+            let mut again = Session::new();
+            let reopened = again.open("saved.pdf", None, saved, None).unwrap();
+            assert_eq!(value(&again, reopened, NAME), ["Grace"]);
+            assert_eq!(again.get(reopened).unwrap().xfa_form(), Some(XfaForm::Static));
+        }
+    }
+
+    /// Making a static form static for every viewer takes its XFA out and says what went; the
+    /// notice goes with it. Undo brings the XFA and the notice back.
+    #[test]
+    fn an_xfa_form_made_static_loses_its_packets_and_keeps_its_fields() {
+        let bytes = Arc::new(pdfcraft_testkit::xfa::static_form("<form1><page1><name>Ada</name></page1></form1>"));
+        let mut s = Session::new().with_clock(|| 1_700_000_000);
+        let id = s.open("static.pdf", None, bytes, None).unwrap();
+        s.apply(id, Edit::SetFieldValue { name: NAME.into(), value: FieldValue::Text("Grace".into()) }).unwrap();
+        let fields = s.get(id).unwrap().form.len();
+        s.apply(id, Edit::XfaToStatic).unwrap();
+        let d = s.get(id).unwrap();
+        assert_eq!(d.xfa_form(), None);
+        assert_eq!(d.info.xfa, None);
+        assert_eq!(d.form.len(), fields, "the fields stay");
+        assert_eq!(d.can_undo(), Some("Convert to a static form"));
+        let w = &d.info.warnings;
+        assert!(w.iter().any(|n| n.starts_with("XFA removed: The XFA was taken out") && n.contains("template, datasets")), "{w:?}");
+        assert!(!w.iter().any(|n| n == XFA_STATIC_NOTICE), "{w:?}");
+        assert_eq!(value(&s, id, NAME), ["Grace"]);
+        let saved = s.save_bytes(id).unwrap();
+        assert!(packets(&saved).is_empty());
+        assert!(s.apply(id, Edit::XfaToStatic).is_err(), "not an XFA form any more");
+        s.undo(id).unwrap();
+        let d = s.get(id).unwrap();
+        assert_eq!(d.xfa_form(), Some(XfaForm::Static));
+        assert!(d.info.warnings.iter().any(|n| n == XFA_STATIC_NOTICE), "{:?}", d.info.warnings);
+        assert!(!d.info.warnings.iter().any(|n| n.starts_with("XFA removed")), "{:?}", d.info.warnings);
+    }
+
+    /// Flattening a static form's fields bakes them into the page and takes the XFA out, or a
+    /// viewer reading XFA would draw the form over the baked page.
+    #[test]
+    fn flattening_a_static_xfa_form_takes_the_xfa_out() {
+        let bytes = Arc::new(pdfcraft_testkit::xfa::static_form(""));
+        let mut s = Session::new().with_clock(|| 1_700_000_000);
+        let id = s.open("static.pdf", None, bytes, None).unwrap();
+        s.apply(id, Edit::SetFieldValue { name: NAME.into(), value: FieldValue::Text("Grace".into()) }).unwrap();
+        s.apply(id, Edit::Flatten { comments: false, fields: true }).unwrap();
+        let d = s.get(id).unwrap();
+        assert!(d.form.is_empty());
+        assert_eq!(d.xfa_form(), None);
+        assert!(packets(&s.save_bytes(id).unwrap()).is_empty());
+        // Flattening comments alone leaves the XFA as it is.
+        let other = s.open("other.pdf", None, Arc::new(pdfcraft_testkit::xfa::static_form("")), None).unwrap();
+        s.apply(other, Edit::Flatten { comments: true, fields: false }).unwrap();
+        assert_eq!(s.get(other).unwrap().xfa_form(), Some(XfaForm::Static));
+    }
+
+    /// A form an earlier PdfCraft laid out from its XFA template keeps the PDF container's
+    /// document scripts out of its script realm (they were for viewers without XFA), as it did.
+    #[test]
+    fn a_form_laid_out_earlier_keeps_its_container_scripts_out_of_the_realm() {
+        let bytes = Arc::new(pdfcraft_testkit::xfa::static_form(""));
+        let mut cos = pdfcraft_cos::Document::open(bytes).unwrap();
+        pdfcraft_forms::set_document_script(&mut cos, "fallback", Some("app.alert('needs a newer viewer');")).unwrap();
+        assert_eq!(crate::js::JsRunner::new(&cos, "form.pdf", false).doc_scripts.len(), 1);
+        let root = cos.root().unwrap();
+        let catalog = cos.get(root).as_dict().cloned().unwrap();
+        let acro_ref = catalog.get(b"AcroForm").unwrap().clone();
+        let mut acro = cos.resolve(&acro_ref).as_dict().cloned().unwrap();
+        acro.set(pdfcraft_forms::xfa::LAYOUT_KEY.to_vec(), pdfcraft_cos::Object::Dict(pdfcraft_cos::Dict::new()));
+        let mut catalog = catalog;
+        catalog.set(b"AcroForm".to_vec(), pdfcraft_cos::Object::Dict(acro));
+        cos.set(root, pdfcraft_cos::Object::Dict(catalog));
+        assert!(crate::js::JsRunner::new(&cos, "form.pdf", false).doc_scripts.is_empty());
+    }
 }

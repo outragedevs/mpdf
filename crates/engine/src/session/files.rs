@@ -170,17 +170,10 @@ impl Session {
                 pdfcraft_cos::Document::open_with_password(doc.bytes.clone(), doc.password.as_deref()).map_err(|e| EditError::Write(e.to_string()))?
             }
         };
-        // An XFA form's data is its datasets, as Acrobat exports it: XML or an XDP.
-        let xfa = doc.info.xfa.is_some();
-        if format == DataFormat::Xdp && !xfa {
-            return Err(EditError::Invalid("XDP holds XFA form data; this document is not an XFA form (use .xml, .csv or .txt)".into()));
-        }
+        // An XFA form's own data (its datasets) is not exported: mPDF does not read XFA.
         guard(|| match format {
             DataFormat::Xfdf => Ok(pdfcraft_xfdf::export_xfdf(&cos, comments, fields, &doc.name).into_bytes()),
             DataFormat::Fdf => pdfcraft_xfdf::export_fdf(&cos, comments, fields, &doc.name).map_err(|e| e.to_string()),
-            DataFormat::Xml | DataFormat::Xdp if xfa => {
-                pdfcraft_xfa::export_data(&cos, format == DataFormat::Xdp, &doc.name).map(String::into_bytes).map_err(|e| e.to_string())
-            }
             other => Ok(pdfcraft_xfdf::export_data(&cos, other).into_bytes()),
         })
         .map_err(EditError::Write)?

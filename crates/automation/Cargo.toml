@@ -39,7 +39,7 @@ craft-wordmodel = { workspace = true }
 pdfcraft-fonts = { workspace = true }
 flate2.workspace = true
 pdfcraft-model = { workspace = true }
-pdfcraft-xfa = { workspace = true }
+pdfcraft-testkit = { workspace = true }
 # mPDF's backdrop tests write and read PNGs directly; already in the tree through image.
 png = "0.18"
 

@@ -50,24 +50,18 @@ mod source;
 
 #[cfg(test)]
 pub(crate) use format::PRINTD_SCANNED;
-use format::{printd, printf, printx, scand};
 pub use format::{set_date_names, with_english_printd};
-pub(crate) use globals::menu_item;
-use globals::platform;
-use host::{arg, as_number, error, function, s, text};
 pub use model::{
     DISPLAY_HIDDEN, DISPLAY_NO_PRINT, DISPLAY_NO_VIEW, DISPLAY_VISIBLE, DocInfo, Event, FieldState, FieldType, Initial, Limits, Message,
     MessageButtons, MessageIcon, Outcome, Panel, Request, TemplatePage,
 };
-#[cfg(not(target_arch = "wasm32"))]
-use run::SCRIPT_STACK;
+#[cfg(test)]
+use run::MAX_SCRIPT_BYTES;
 use run::refuse;
-pub(crate) use run::{CheckedCodeFromStrings, MAX_SCRIPT_BYTES};
 pub use run::{run, run_shared, run_shared_calculations};
 
-pub mod formcalc;
-pub mod xfa;
-pub mod xfa_session;
+mod limits;
+pub use limits::{MAX_ALERTS, MAX_CONSOLE, MAX_EFFECTS};
 
 #[cfg(test)]
 mod tests;

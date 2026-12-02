@@ -521,8 +521,6 @@ pub struct DocView {
     /// Select the replacement page label once if its editor remains focused.
     pub(crate) page_input_reselect: bool,
     pub notice_dismissed: bool,
-    /// The user has been told that the form's scripts were turned off (it is said once).
-    pub scripts_off_noted: bool,
     /// The file changed on disk while this document had unsaved changes: the notice bar asks
     /// before replacing it (#431).
     pub disk_changed: bool,
@@ -1082,7 +1080,6 @@ impl DocView {
             page_input: "1".into(),
             page_input_reselect: false,
             notice_dismissed: false,
-            scripts_off_noted: false,
             disk_changed: false,
             close_requested: false,
             snapshot: None,
@@ -1337,7 +1334,6 @@ impl DocView {
         v.page_input = self.page_input.clone();
         v.highlight_fields = self.highlight_fields;
         v.notice_dismissed = self.notice_dismissed;
-        v.scripts_off_noted = self.scripts_off_noted;
         // What is true of the document, not of the view it was noted in.
         v.from_attachment = self.from_attachment.clone();
         v.disk_changed = self.disk_changed;
@@ -2703,7 +2699,6 @@ fn apply_notice(app: &mut PdfCraftApp, index: usize, notice: Option<Notice>) {
         }
         Some(Notice::Signatures) => app.right = Some(RightPanel::Signatures),
         Some(Notice::FieldHighlights(on)) => app.view_defaults.highlight_fields = on,
-        Some(Notice::Console) => app.dialog = Some(crate::Dialog::JsConsole),
         // Back on in Preferences ▸ General.
         Some(Notice::HideSecured) => app.show_secured_notice = false,
         // Handled by the app with the other view actions (`ViewAction`).

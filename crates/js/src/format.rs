@@ -1,6 +1,6 @@
 use super::host::{arg, error, s, text};
 use super::run::{MAX_PRINTF_OUTPUT_BYTES, MAX_PRINTF_WIDTH_PRECISION};
-use super::{Context, JsDate, JsResult, JsString, JsValue, formcalc};
+use super::{Context, JsDate, JsResult, JsString, JsValue};
 
 /// `util.printf(cFormat, …)`: `%[,n][+ 0#][width][.prec](d|f|s|x)`, where `,0` groups
 /// thousands with commas (the default), `,1` doesn't, `,2` uses `.` and `,`, `,3` uses `.`
@@ -665,7 +665,7 @@ fn scan_date(fmt: &str, text: &str, this_year: i32) -> Option<Scanned> {
     let y = v.y.unwrap_or(this_year);
     let mo = v.mo.unwrap_or(1).max(1);
     let d = v.d.unwrap_or(1).max(1);
-    if mo > 12 || i64::from(d) > i64::from(formcalc::days_in(i64::from(y), mo)) {
+    if mo > 12 || i64::from(d) > i64::from(days_in(i64::from(y), mo)) {
         return None;
     }
     let mut h = v.h.unwrap_or(0);
@@ -795,3 +795,16 @@ pub(crate) fn printx(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResu
 /// Bytes `util.printd` has scanned for runs of a format character, for tests that bound its work.
 #[cfg(test)]
 pub(crate) static PRINTD_SCANNED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Days in month `m` of year `y`, from chrono (the first of the next month, less the first of
+/// this one). An invalid month keeps a 31-day default. Month lengths repeat every 400 years, so
+/// the year within its cycle is enough (and always in chrono's range, whatever `y` is).
+fn days_in(y: i64, m: u32) -> u32 {
+    let y = y.rem_euclid(400);
+    let first = |y: i64, m: u32| i32::try_from(y).ok().and_then(|y| chrono::NaiveDate::from_ymd_opt(y, m, 1));
+    let next = if m == 12 { first(y + 1, 1) } else { first(y, m + 1) };
+    match (first(y, m), next) {
+        (Some(a), Some(b)) => u32::try_from((b - a).num_days()).unwrap_or(31),
+        _ => 31,
+    }
+}

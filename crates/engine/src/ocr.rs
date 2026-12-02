@@ -1284,7 +1284,7 @@ impl FileJob {
 /// JavaScript preference; a file that cannot be changed is refused with the reason.
 fn open_file(name: &str, bytes: Arc<Vec<u8>>, password: Option<&str>, javascript: bool) -> Result<(Session, DocId), String> {
     let mut s = Session::new();
-    // Before the open: open-time (XFA) scripts read it there.
+    // The scripts the file's edits run (field calculations, say) read it.
     s.set_javascript(javascript);
     let id = s.open(name, None, bytes, password).map_err(|e| e.to_string())?;
     if let Some(why) = s.get(id).and_then(|d| d.read_only_reason.clone()) {
@@ -1298,18 +1298,15 @@ mod tests {
     use super::*;
     use crate::export;
 
-    /// #5080: [`recognize_file`] opens each file with the caller's JavaScript preference, so an
-    /// XFA initialize script (it sets an empty `qty` to 2) runs only when that is on. This checks
-    /// the open path without the recognition models, which the end-to-end test needs.
+    /// #5080: [`recognize_file`] opens each file with the caller's JavaScript preference, which
+    /// the scripts its edits run read. This checks the open path without the recognition models,
+    /// which the end-to-end test needs.
     #[test]
     fn files_open_for_recognition_with_the_callers_javascript_preference() {
-        let bytes = Arc::new(pdfcraft_xfa::fixtures::shell(&pdfcraft_xfa::fixtures::scripted_template()));
-        let qty = |javascript| {
-            let (s, id) = open_file("scripted.pdf", bytes.clone(), None, javascript).unwrap();
-            s.get(id).unwrap().form.iter().find(|f| f.name == "qty").unwrap().value.clone()
-        };
-        assert!(qty(false).is_empty(), "the initialize script ran with JavaScript off");
-        assert_eq!(qty(true), ["2"], "the initialize script did not run with JavaScript on");
+        for javascript in [false, true] {
+            let (s, _) = open_file("page.pdf", page("BT /F1 12 Tf 20 150 Td (Total) Tj ET"), None, javascript).unwrap();
+            assert_eq!(s.js_off, !javascript, "JavaScript {javascript}");
+        }
     }
 
     /// One 300 × 300 page drawing `content`, with Helvetica as `/F1`.

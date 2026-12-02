@@ -8,7 +8,7 @@ use pdfcraft_render::{DocInfo, RenderConfig, RenderPool};
 use crate::history::Editor;
 use crate::{
     CalculationOrder, CheckStyle, DocId, Edit, EditError, EditableObject, FormFieldKind, Hidden, InitialView, Label, MarkKind, SecuritySummary,
-    SignatureInfo, StatusCaptions, TabOrder, TrustStore, XfaLayout, a11y, form_appearance, guard, js, measure, optimize, renderer_password,
+    SignatureInfo, StatusCaptions, TabOrder, TrustStore, XfaForm, a11y, form_appearance, guard, js, measure, optimize, renderer_password,
     signatures_of, unrestricted,
 };
 #[cfg(test)]
@@ -66,22 +66,11 @@ pub struct Document {
     /// How the working graph numbers its objects, for callers that follow its pages
     /// ([`Document::page_record`]).
     pub(crate) numbering: crate::page_record::Numbering,
-    /// Dynamic XFA forms: what laying the template out produced (pages and fields are
-    /// PdfCraft's; Adobe's viewers draw the form from the XFA packets themselves).
-    pub xfa: Option<XfaLayout>,
-    /// The parsed template of a laid-out XFA form, for its scripts.
-    pub(crate) xfa_template: Option<Arc<pdfcraft_xfa::model::Template>>,
-    /// A script of the XFA form ran away, so its scripts are off (see [`Document::xfa_scripts_off`]).
-    pub(crate) xfa_scripts_off: bool,
-    /// SOM paths of the XFA fields whose exit scripts ran with a value change ([`xfa::on_changes`])
-    /// since they last gained focus: their exit on losing focus has run already
-    /// ([`Session::field_focus`]).
-    pub(crate) xfa_exited: std::collections::HashSet<String>,
     /// A content-only refresh keeps `info` from before the edit; an edit may have added or
     /// embedded fonts, so the font list is read again on demand ([`Session::refresh_fonts`]).
     pub(crate) fonts_stale: bool,
-    /// XFA forms: what was approximated, rewritten or could not be written to the XFA data
-    /// (also in `info.warnings`, kept there when the document is re-read).
+    /// XFA forms: the notice that mPDF does not support them ([`XfaForm`]), and what taking the
+    /// XFA out removed (also in `info.warnings`, kept there when the document is re-read).
     pub xfa_warnings: Vec<String>,
     /// What the last successful [`Session::apply`](crate::Session::apply) wants said (see
     /// [`EditNotice`]): text its fonts can't draw, pages whose own backdrop stays off, places
@@ -299,11 +288,17 @@ impl Document {
         self.editor.as_ref().map(|e| a11y::check(&e.cos, options))
     }
 
-    /// A script of this XFA form ran past its time limit and was abandoned, so the form's
-    /// scripts no longer run in this document (reopening it runs them again). The script's
-    /// error is in the JavaScript output; this is the state, for a viewer to show.
-    pub fn xfa_scripts_off(&self) -> bool {
-        self.xfa_scripts_off
+    /// The document's XFA form, which mPDF does not support, if it has one: whether its AcroForm
+    /// part works as an ordinary form ([`XfaForm::Static`]) or only a placeholder page shows
+    /// ([`XfaForm::Dynamic`]). Either way the XFA packets are kept as they are.
+    pub fn xfa_form(&self) -> Option<XfaForm> {
+        match self.editor.as_ref() {
+            Some(e) => crate::xfa_form_of(&e.cos),
+            None => self.info.xfa.map(|x| match x {
+                pdfcraft_render::Xfa::Static => XfaForm::Static,
+                pdfcraft_render::Xfa::Dynamic => XfaForm::Dynamic,
+            }),
+        }
     }
 
     /// PDF Optimizer ▸ Audit space usage.

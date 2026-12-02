@@ -131,9 +131,7 @@ impl PdfCraftApp {
         if let Some(ctx) = &self.ctx {
             worker.set_context(ctx);
         }
-        // A new document opens with the remembered Highlight fields, which its scripts read; the
-        // session keeps the document in front's.
-        let context = self.session.open_context().with_highlight(self.view_defaults.highlight_fields);
+        let context = self.session.open_context();
         let receiver = if priority {
             worker.submit_priority(token, context, request.name.clone(), request.path.clone(), request.password, request.input)?
         } else {
@@ -322,9 +320,7 @@ impl PdfCraftApp {
         activate: bool,
     ) -> Result<(), String> {
         use pdfcraft_render::OpenError;
-        // A new document opens with the remembered Highlight fields, which its scripts read; the
-        // session keeps the document in front's.
-        let context = self.session.open_context().with_highlight(self.view_defaults.highlight_fields);
+        let context = self.session.open_context();
         let prepared = match context.prepare_open(name, path.clone(), bytes.clone(), password) {
             Ok(prepared) => prepared,
             Err(e @ (OpenError::NeedsPassword | OpenError::WrongPassword)) => {

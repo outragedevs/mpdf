@@ -944,7 +944,7 @@ impl PdfCraftApp {
     fn import_dialog(&mut self, pdf: bool) {
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let mut extensions = vec!["xfdf", "fdf", "xml", "xdp", "csv", "txt"];
+            let mut extensions = vec!["xfdf", "fdf", "xml", "csv", "txt"];
             if pdf {
                 extensions.insert(2, "pdf");
             }
@@ -1087,7 +1087,6 @@ impl PdfCraftApp {
         #[cfg(not(target_arch = "wasm32"))]
         {
             let folder = doc.path.clone();
-            let xfa = doc.info.xfa.is_some();
             let write = move |app: &mut Self, path: std::path::PathBuf| {
                 // Include what was typed while the save panel was open (#166).
                 if !app.commit_typing_in(id) {
@@ -1110,15 +1109,6 @@ impl PdfCraftApp {
                     let d = rfd::AsyncFileDialog::new().set_title(title).set_file_name(format!("{stem}.xfdf"));
                     let d = if comments {
                         d.add_filter_any_case("XFDF", &["xfdf"]).add_filter_any_case("FDF", &["fdf"])
-                    } else if xfa {
-                        // An XFA form's data, as Acrobat exports it, first.
-                        d.set_file_name(format!("{stem}.xml"))
-                            .add_filter_any_case("XML", &["xml"])
-                            .add_filter_any_case("XDP", &["xdp"])
-                            .add_filter_any_case("XFDF", &["xfdf"])
-                            .add_filter_any_case("FDF", &["fdf"])
-                            .add_filter_any_case("CSV", &["csv"])
-                            .add_filter_any_case(tl!("Text").to_string(), &["txt"])
                     } else {
                         d.add_filter_any_case("XFDF", &["xfdf"])
                             .add_filter_any_case("FDF", &["fdf"])

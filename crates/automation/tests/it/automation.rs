@@ -8335,133 +8335,6 @@ fn signing_with_an_image_typed_or_drawn_graphic_through_tools() {
     assert!(inked(60, 110), "the strokes are drawn");
 }
 
-/// Signing a dynamic form's signature box through sign_document runs its XFA signing scripts only
-/// when asked (run_form_scripts): preSign first, so what it changes is signed, listed field by field,
-/// and postSign after, left as unsaved changes; the result carries their messages. Not asked, they
-/// don't run and the result says the box has them; a box without them reports nothing.
-#[test]
-fn signing_an_xfa_box_runs_its_signing_scripts_through_tools() {
-    let dir = workdir("xfa-sign-events");
-    std::fs::write(dir.join("form.pdf"), pdfcraft_xfa::fixtures::shell(&pdfcraft_xfa::fixtures::signing_events_template())).unwrap();
-    let mut a = auto(&dir);
-    ok(&mut a, "sign_id_create", json!({ "name": "Ada Lovelace", "key": "p256", "password": "secret12", "path": "ada.p12" }));
-    let doc = ok(&mut a, "doc_open", json!({ "path": "form.pdf" }))["doc"].as_u64().unwrap();
-    let fields = ok(&mut a, "form_fields", json!({ "doc": doc }));
-    let name = |n: &str| {
-        fields["fields"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|f| f["name"].as_str())
-            .find(|f| *f == n || f.ends_with(&format!(".{n}[0]")))
-            .unwrap()
-            .to_string()
-    };
-    // Not asked: the scripts don't run, and the result says the box has them.
-    let r = ok(&mut a, "sign_document", json!({ "doc": doc, "id": "ada.p12", "password": "secret12", "field": name("sign"), "out": "unasked.pdf" }));
-    assert_eq!(r["form_scripts"]["skipped"], json!(true), "{r}");
-    let unasked = ok(&mut a, "doc_open", json!({ "path": "unasked.pdf" }))["doc"].as_u64().unwrap();
-    let unasked = ok(&mut a, "form_fields", json!({ "doc": unasked }));
-    assert!(
-        unasked["fields"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|f| f["name"].as_str().is_some_and(|n| n == "when" || n.ends_with(".when[0]")) && f["value"].is_null()),
-        "{unasked}"
-    );
-    let doc = ok(&mut a, "doc_open", json!({ "path": "form.pdf" }))["doc"].as_u64().unwrap();
-    // A bad argument is refused before the preSign scripts run.
-    let bad = a.call(
-        "sign_document",
-        &json!({ "doc": doc, "id": "ada.p12", "password": "secret12", "field": name("sign"), "out": "bad.pdf", "run_form_scripts": true, "reason": 5 }),
-    );
-    assert!(matches!(bad, Err(ToolError::InvalidArgs(_))), "{bad:?}");
-    let now = ok(&mut a, "form_fields", json!({ "doc": doc }));
-    assert!(
-        now["fields"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|f| f["name"].as_str().is_some_and(|n| n == "when" || n.ends_with(".when[0]")) && f["value"].is_null()),
-        "{now}"
-    );
-    // A signed file that can't be written (`out` is a folder): not signed, and what preSign did
-    // is taken back.
-    std::fs::create_dir_all(dir.join("taken")).unwrap();
-    let failed = a.call(
-        "sign_document",
-        &json!({ "doc": doc, "id": "ada.p12", "password": "secret12", "field": name("sign"), "out": "taken", "run_form_scripts": true }),
-    );
-    assert!(failed.is_err(), "{failed:?}");
-    let now = ok(&mut a, "form_fields", json!({ "doc": doc }));
-    assert!(
-        now["fields"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|f| f["name"].as_str().is_some_and(|n| n == "when" || n.ends_with(".when[0]")) && f["value"].is_null()),
-        "{now}"
-    );
-    let r = ok(
-        &mut a,
-        "sign_document",
-        json!({ "doc": doc, "id": "ada.p12", "password": "secret12", "field": name("sign"), "out": "signed.pdf", "run_form_scripts": true }),
-    );
-    let scripts = &r["form_scripts"];
-    let changed = scripts["changed"].as_array().unwrap();
-    assert_eq!(changed.len(), 1, "only what preSign changed: {r}");
-    assert_eq!((&changed[0]["after"], &changed[0]["read_only"]), (&json!(["signed"]), &json!(true)), "{r}");
-    assert_eq!((scripts["before_signing"].as_bool(), scripts["after_signing"].as_bool()), (Some(true), Some(true)), "{r}");
-    assert_eq!(scripts["alerts"], json!([{ "message": "Signing notice", "title": null, "icon": "error", "buttons": "ok" }]), "{r}");
-    assert_eq!(scripts["unsaved_changes"], json!(true), "the postSign change isn't in the signed file: {r}");
-    // The signed file holds what the preSign script did, not what the postSign one did.
-    let signed = ok(&mut a, "doc_open", json!({ "path": "signed.pdf" }))["doc"].as_u64().unwrap();
-    let values = ok(&mut a, "form_fields", json!({ "doc": signed }));
-    let value = |n: &str| {
-        values["fields"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|f| f["name"].as_str().is_some_and(|f| f == n || f.ends_with(&format!(".{n}[0]"))))
-            .map(|f| f["value"].clone())
-    };
-    assert_eq!(value("when"), Some(json!("signed")), "{values}");
-    assert_eq!(value("after"), Some(json!(null)), "{values}");
-    let list = ok(&mut a, "sign_list", json!({ "doc": signed }));
-    assert!(list["signatures"].as_array().unwrap().iter().any(|s| s["signed"] == true && s["status"] == "unknown"), "intact: {list}");
-    // A box without signing scripts: nothing reported.
-    let r = ok(
-        &mut a,
-        "sign_document",
-        json!({ "doc": signed, "id": "ada.p12", "password": "secret12", "field": name("plain"), "out": "both.pdf", "run_form_scripts": true }),
-    );
-    assert!(r.get("form_scripts").is_none(), "{r}");
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// Signing a laid-out XFA form's signature box through the tools signs the field named by its
-/// SOM path, which is how another viewer, laying the form out again, finds the signature; the
-/// signed file reopens with the signature intact and on that field.
-#[test]
-fn a_dynamic_xfa_forms_signature_box_is_signed_under_its_som_path() {
-    let dir = workdir("xfa-sign");
-    std::fs::write(dir.join("form.pdf"), pdfcraft_xfa::fixtures::shell(&pdfcraft_xfa::fixtures::fields_template(""))).unwrap();
-    let mut a = auto(&dir);
-    ok(&mut a, "sign_id_create", json!({ "name": "Ada Lovelace", "key": "p256", "password": "secret12", "path": "ada.p12" }));
-    let doc = ok(&mut a, "doc_open", json!({ "path": "form.pdf" }))["doc"].as_u64().unwrap();
-    let som = "form[0].page1[0].sign[0]";
-    let fields = ok(&mut a, "form_fields", json!({ "doc": doc }));
-    assert!(fields["fields"].as_array().unwrap().iter().any(|f| f["name"] == som), "{fields}");
-    ok(&mut a, "sign_document", json!({ "doc": doc, "id": "ada.p12", "password": "secret12", "field": som, "out": "signed.pdf" }));
-    let signed = ok(&mut a, "doc_open", json!({ "path": "signed.pdf" }))["doc"].as_u64().unwrap();
-    let list = ok(&mut a, "sign_list", json!({ "doc": signed }));
-    let s = list["signatures"].as_array().unwrap().iter().find(|s| s["signed"] == true).cloned().unwrap_or_else(|| panic!("{list}"));
-    assert_eq!(s["field"], som, "{s}");
-    assert_eq!(s["status"], "unknown", "intact, the signer not trusted: {s}");
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
 /// Digital IDs are created and opened, documents signed with them and their signatures validated,
 /// all through the tools.
 #[test]
@@ -9939,71 +9812,6 @@ fn actions_through_tools() {
     assert!(a.call("action_run", &json!({ "steps": [{ "step": "fly" }], "paths": ["a.pdf"], "folder": "x" })).is_err());
 }
 
-/// JavaScript stays off in the short-lived sessions used by the three file-processing entry
-/// points (#5080). The input's initialize script changes `qty` to 42, which is visible in the
-/// saved XFA data if any entry point opens it with JavaScript enabled.
-#[test]
-fn file_processing_keeps_javascript_off_for_xfa_open_scripts() {
-    let dir = workdir("batch-javascript-off-xfa");
-    let mut seed = 0x1234_5678_u32;
-    let padding: String = (0..32_000)
-        .map(|_| {
-            seed ^= seed << 13;
-            seed ^= seed >> 17;
-            seed ^= seed << 5;
-            char::from(b'a' + (seed % 26) as u8)
-        })
-        .collect();
-    let template = pdfcraft_xfa::fixtures::scripted_template()
-        .replace("if (qty.rawValue === null) qty.rawValue = 2;", "qty.rawValue = 42; pad.rawValue = '';")
-        .replace(
-            "<field name=\"qty\"",
-            &format!(
-                "<field name=\"pad\" w=\"2in\" h=\"0.3in\"><ui><textEdit/></ui><value><text>{padding}</text></value></field>\n  <field name=\"qty\""
-            ),
-        );
-    let mut source = pdfcraft_xfa::fixtures::shell(&template);
-    // Give the optimizer an unreferenced stream to discard so the optimized output is saved,
-    // carrying any XFA script mutation along with it if JavaScript was accidentally enabled.
-    let previous_xref =
-        std::str::from_utf8(&source).unwrap().rsplit_once("startxref\n").unwrap().1.split_whitespace().next().unwrap().parse::<usize>().unwrap();
-    let orphan = "x".repeat(64_000);
-    let orphan_offset = source.len();
-    source.extend_from_slice(format!("999 0 obj\n<< /Length {} >>\nstream\n{orphan}\nendstream\nendobj\n", orphan.len()).as_bytes());
-    let xref = source.len();
-    source.extend_from_slice(
-        format!("xref\n999 1\n{orphan_offset:010} 00000 n \ntrailer\n<< /Size 1000 /Root 1 0 R /Prev {previous_xref} >>\nstartxref\n{xref}\n%%EOF\n")
-            .as_bytes(),
-    );
-    std::fs::write(dir.join("scripted.pdf"), &source).unwrap();
-
-    let mut a = auto(&dir);
-    ok(&mut a, "js_enabled", json!({ "enabled": false }));
-
-    ok(&mut a, "action_run", json!({ "steps": [{ "step": "set_title", "arg": "Processed" }], "paths": ["scripted.pdf"], "folder": "actions" }));
-    ok(&mut a, "doc_batch", json!({ "paths": ["scripted.pdf"], "steps": ["optimize"], "out_dir": "batch" }));
-
-    // Open each result through the same JavaScript-off session and inspect the field data.
-    for path in ["actions/scripted.pdf", "batch/scripted.pdf"] {
-        let doc = ok(&mut a, "doc_open", json!({ "path": path }))["doc"].as_u64().unwrap();
-        let fields = ok(&mut a, "form_fields", json!({ "doc": doc }));
-        let qty = fields["fields"].as_array().unwrap().iter().find(|field| field["name"] == "qty").unwrap();
-        assert_ne!(qty["value"], "42", "{path} ran the XFA initialize script");
-    }
-
-    // OCR needs its language models. When present, it uses the same per-file open path and must
-    // also keep the script from changing the saved field value. Without them, the engine's
-    // `ocr::tests::files_open_for_recognition_with_the_callers_javascript_preference` still
-    // checks the preference `recognize_file` opens each file with.
-    if ok(&mut a, "ocr_status", json!({}))["available"] == true {
-        ok(&mut a, "ocr_recognize_files", json!({ "paths": ["scripted.pdf"], "folder": "ocr", "skip_text_pages": false }));
-        let doc = ok(&mut a, "doc_open", json!({ "path": "ocr/scripted.pdf" }))["doc"].as_u64().unwrap();
-        let fields = ok(&mut a, "form_fields", json!({ "doc": doc }));
-        let qty = fields["fields"].as_array().unwrap().iter().find(|field| field["name"] == "qty").unwrap();
-        assert_ne!(qty["value"], "42", "OCR ran the XFA initialize script");
-    }
-}
-
 #[test]
 fn action_run_keeps_outputs_with_duplicate_input_basenames() {
     let dir = workdir("action-duplicate-basenames");
@@ -10465,227 +10273,49 @@ fn exporting_to_word_keeps_a_bulleted_list_as_paragraphs() {
     );
 }
 
-/// Hundreds of calculations run on opening and again after a change through the tools. The
-/// time limits are raised so that a busy machine does not stop them (the engine's tests check
-/// that the limits stop them).
-#[test]
-fn hundreds_of_xfa_calculations_open_and_recalculate_through_tools() {
-    let dir = workdir("xfa-many");
-    let (sections, rows) = (10, 20);
-    std::fs::write(dir.join("many.pdf"), pdfcraft_xfa::fixtures::shell(&pdfcraft_xfa::fixtures::many_calculations_template(sections, rows))).unwrap();
-    let mut a = auto(&dir).with_xfa_time_scale(100);
-    let started = std::time::Instant::now();
-    let opened = ok(&mut a, "doc_open", json!({ "path": "many.pdf" }));
-    let open_took = started.elapsed();
-    let doc = opened["doc"].as_u64().unwrap();
-    let warnings = opened["warnings"].to_string();
-    assert!(!warnings.contains("were skipped") && !warnings.contains("stopped"), "{warnings}");
-    let fields = ok(&mut a, "form_fields", json!({ "doc": doc }));
-    let totals: Vec<&serde_json::Value> =
-        fields["fields"].as_array().unwrap().iter().filter(|f| f["name"].as_str().is_some_and(|n| n.starts_with("total"))).collect();
-    assert_eq!(totals.len(), sections * rows);
-    assert!(totals.iter().all(|f| !f["value"].as_str().unwrap_or("").is_empty()), "every total calculated");
-    let started = std::time::Instant::now();
-    let r = ok(&mut a, "form_fill", json!({ "doc": doc, "values": { "qty": "100" } }));
-    let change_took = started.elapsed();
-    assert!(!r.to_string().contains("were skipped"), "{r}");
-    let fields = ok(&mut a, "form_fields", json!({ "doc": doc }));
-    let total = fields["fields"].as_array().unwrap().iter().find(|f| f["name"] == "total").unwrap();
-    assert_eq!(total["value"], "200");
-    eprintln!("{} calculate scripts: open {open_took:?}, recalculation after a change {change_took:?}", sections * rows + sections);
-}
-
+/// An XFA form, which mPDF does not support, opens through the tools with the notice; a static
+/// one converts to an ordinary form and flattens, while a dynamic one keeps its XFA either way.
 #[test]
 fn xfa_forms_flatten_and_convert_to_static_through_tools() {
     let dir = workdir("xfa-flat");
-    let data = "<form><page1><country>JP</country></page1></form>";
-    std::fs::write(dir.join("fields.pdf"), pdfcraft_xfa::fixtures::shell(&pdfcraft_xfa::fixtures::fields_template(data))).unwrap();
+    std::fs::write(dir.join("static.pdf"), pdfcraft_testkit::xfa::static_form("<form1><page1><name>Ada</name></page1></form1>")).unwrap();
+    std::fs::write(dir.join("dynamic.pdf"), pdfcraft_testkit::xfa::dynamic_form("")).unwrap();
     let mut a = auto(&dir);
+    // A dynamic form: the placeholder page and the notice; nothing to convert, nothing to flatten.
+    let dynamic = ok(&mut a, "doc_open", json!({ "path": "dynamic.pdf" }))["doc"].as_u64().unwrap();
+    let info = ok(&mut a, "doc_info", json!({ "doc": dynamic }));
+    assert_eq!(info["xfa"], "dynamic", "{info}");
+    assert!(info["xfa_warnings"].to_string().contains("mPDF does not support XFA forms"), "{info}");
+    assert!(info["warnings"].to_string().contains("mPDF does not support XFA forms"), "{info}");
+    assert!(a.call("xfa_to_static", &json!({ "doc": dynamic })).is_err(), "only a placeholder page would stay");
+    ok(&mut a, "doc_flatten", json!({ "doc": dynamic, "comments": false, "fields": true }));
+    let info = ok(&mut a, "doc_info", json!({ "doc": dynamic }));
+    assert_eq!(info["xfa"], "dynamic", "the XFA stays: {info}");
+    assert!(info["warnings"].to_string().contains("The XFA was kept"), "{info}");
     // Convert to static: the fields stay, the XFA goes.
-    let doc = ok(&mut a, "doc_open", json!({ "path": "fields.pdf" }))["doc"].as_u64().unwrap();
-    assert_eq!(ok(&mut a, "doc_info", json!({ "doc": doc }))["xfa"], "dynamic");
+    let doc = ok(&mut a, "doc_open", json!({ "path": "static.pdf" }))["doc"].as_u64().unwrap();
+    let info = ok(&mut a, "doc_info", json!({ "doc": doc }));
+    assert_eq!(info["xfa"], "static", "{info}");
+    assert!(info["xfa_warnings"].to_string().contains("This form also holds XFA data"), "{info}");
+    ok(&mut a, "form_fill", json!({ "doc": doc, "values": { "form1[0].page1[0].name[0]": "Grace" } }));
     let before = ok(&mut a, "form_fields", json!({ "doc": doc }))["fields"].as_array().unwrap().len();
     ok(&mut a, "xfa_to_static", json!({ "doc": doc }));
     let info = ok(&mut a, "doc_info", json!({ "doc": doc }));
     assert!(info["xfa"].is_null(), "{info}");
+    assert!(info["xfa_warnings"].to_string().contains("template, datasets"), "{info}");
     assert_eq!(ok(&mut a, "form_fields", json!({ "doc": doc }))["fields"].as_array().unwrap().len(), before);
-    ok(&mut a, "doc_save", json!({ "doc": doc, "path": "static.pdf" }));
-    let again = ok(&mut a, "doc_open", json!({ "path": "static.pdf" }))["doc"].as_u64().unwrap();
+    ok(&mut a, "doc_save", json!({ "doc": doc, "path": "converted.pdf" }));
+    let again = ok(&mut a, "doc_open", json!({ "path": "converted.pdf" }))["doc"].as_u64().unwrap();
     assert!(ok(&mut a, "doc_info", json!({ "doc": again }))["xfa"].is_null());
     assert!(a.call("xfa_to_static", &json!({ "doc": again })).is_err(), "not an XFA form");
     // Flatten the fields: a plain PDF with the values as page content.
-    let doc = ok(&mut a, "doc_open", json!({ "path": "fields.pdf" }))["doc"].as_u64().unwrap();
+    let doc = ok(&mut a, "doc_open", json!({ "path": "static.pdf" }))["doc"].as_u64().unwrap();
+    ok(&mut a, "form_fill", json!({ "doc": doc, "values": { "form1[0].page1[0].name[0]": "Grace" } }));
     ok(&mut a, "doc_flatten", json!({ "doc": doc, "comments": false, "fields": true }));
     assert!(ok(&mut a, "doc_info", json!({ "doc": doc }))["xfa"].is_null());
     assert_eq!(ok(&mut a, "form_fields", json!({ "doc": doc }))["fields"].as_array().unwrap().len(), 0);
     let text = ok(&mut a, "text_extract", json!({ "doc": doc, "pages": [1] }));
-    assert!(text.to_string().contains("Japan"), "{text}");
-}
-
-#[test]
-fn xfa_data_files_export_and_import_through_tools() {
-    let dir = workdir("xfa-data");
-    let data = "<form><page1><country>JP</country></page1></form>";
-    std::fs::write(dir.join("fields.pdf"), pdfcraft_xfa::fixtures::shell(&pdfcraft_xfa::fixtures::fields_template(data))).unwrap();
-    let mut a = auto(&dir);
-    let doc = ok(&mut a, "doc_open", json!({ "path": "fields.pdf" }))["doc"].as_u64().unwrap();
-    ok(&mut a, "doc_export_data", json!({ "doc": doc, "path": "data.xml", "what": "fields" }));
-    ok(&mut a, "doc_export_data", json!({ "doc": doc, "path": "data.xdp", "what": "fields" }));
-    let xml = std::fs::read_to_string(dir.join("data.xml")).unwrap();
-    let xdp = std::fs::read_to_string(dir.join("data.xdp")).unwrap();
-    assert!(xml.contains("<form") && xml.contains("<country>JP</country>"), "{xml}");
-    assert!(xdp.contains("<xdp:xdp") && xdp.contains("<country>JP</country>"), "{xdp}");
-    // Edit the exported data and import it back.
-    std::fs::write(dir.join("edited.xdp"), xdp.replace("<country>JP</country>", "<country>CA</country>")).unwrap();
-    let r = ok(&mut a, "doc_import_data", json!({ "doc": doc, "path": "edited.xdp" }));
-    assert!(r["filled_fields"].as_u64().unwrap() >= 1);
-    let fields = ok(&mut a, "form_fields", json!({ "doc": doc }));
-    let country = fields["fields"].as_array().unwrap().iter().find(|f| f["name"] == "country").unwrap();
-    assert_eq!(country["value"], json!("CA"));
-    // A picture for the image field, through form_set_image, lands in the data.
-    std::fs::write(dir.join("pic.gif"), pdfcraft_xfa::fixtures::TINY_GIF).unwrap();
-    ok(&mut a, "form_set_image", json!({ "doc": doc, "field": "photo", "path": "pic.gif" }));
-    ok(&mut a, "doc_export_data", json!({ "doc": doc, "path": "after.xml", "what": "fields" }));
-    let after = std::fs::read_to_string(dir.join("after.xml")).unwrap();
-    assert!(after.contains("<photo xfa:contentType=\"image/gif\">R0lGODlh"), "{after}");
-    // XDP is for XFA forms only.
-    std::fs::write(dir.join("plain.pdf"), pdfcraft_xfa::fixtures::static_shell("<form1><page1><name>Ada</name></page1></form1>")).unwrap();
-    let plain = ok(&mut a, "doc_open", json!({ "path": "plain.pdf" }))["doc"].as_u64().unwrap();
-    ok(&mut a, "doc_export_data", json!({ "doc": plain, "path": "static.xml", "what": "fields" }));
-    assert!(std::fs::read_to_string(dir.join("static.xml")).unwrap().contains("<name>Ada</name>"), "a static XFA form exports its data too");
-}
-
-#[test]
-fn xfa_rich_text_max_length_is_reported_and_enforced_through_tools() {
-    let dir = workdir("xfa-rich-limit");
-    let template = pdfcraft_xfa::fixtures::template_with_data(0, "<form><head><familyName>Old</familyName></head></form>")
-        .replace(r#"<text maxChars="30"/>"#, r#"<exData contentType="text/html" maxLength="5"/>"#)
-        .replace("<textEdit>", "<textEdit allowRichText=\"1\">");
-    std::fs::write(dir.join("rich.pdf"), pdfcraft_xfa::fixtures::shell(&template)).unwrap();
-    let mut a = auto(&dir);
-    let doc = ok(&mut a, "doc_open", json!({ "path": "rich.pdf" }))["doc"].as_u64().unwrap();
-    let fields = ok(&mut a, "form_fields", json!({ "doc": doc }));
-    let family = fields["fields"].as_array().unwrap().iter().find(|f| f["name"] == "familyName").unwrap();
-    assert_eq!(family["max_length"], 5);
-
-    // The boundary counts Unicode characters, not UTF-8 bytes.
-    ok(&mut a, "form_fill", json!({ "doc": doc, "values": { "familyName": "éàöüñ" } }));
-    ok(&mut a, "doc_export_data", json!({ "doc": doc, "path": "before.xml", "what": "fields" }));
-    let before = std::fs::read(dir.join("before.xml")).unwrap();
-    assert!(std::str::from_utf8(&before).unwrap().contains("<familyName>éàöüñ</familyName>"));
-    let error = a.call("form_fill", &json!({ "doc": doc, "values": { "familyName": "éàöüñX" } })).unwrap_err();
-    assert!(error.to_string().contains("at most 5 characters"), "{error}");
-    ok(&mut a, "doc_export_data", json!({ "doc": doc, "path": "after.xml", "what": "fields" }));
-    assert_eq!(std::fs::read(dir.join("after.xml")).unwrap(), before, "refused edits leave the XFA data unchanged");
-
-    ok(&mut a, "doc_save", json!({ "doc": doc, "path": "out.pdf" }));
-    ok(&mut a, "doc_close", json!({ "doc": doc }));
-    let doc = ok(&mut a, "doc_open", json!({ "path": "out.pdf" }))["doc"].as_u64().unwrap();
-    let fields = ok(&mut a, "form_fields", json!({ "doc": doc }));
-    let family = fields["fields"].as_array().unwrap().iter().find(|f| f["name"] == "familyName").unwrap();
-    assert_eq!(family["max_length"], 5);
-    assert_eq!(family["value"], "éàöüñ");
-}
-
-/// A link in a dynamic XFA form's rich text is a link on the laid-out page, as link_list reports
-/// it, and stays one after a save and a fresh open.
-#[test]
-fn links_in_xfa_rich_text_are_listed_through_tools() {
-    let dir = workdir("xfa-links");
-    let xdp = r##"<?xml version="1.0" encoding="UTF-8"?>
-<xdp:xdp xmlns:xdp="http://ns.adobe.com/xdp/"><template xmlns="http://www.xfa.org/schema/xfa-template/3.3/"><subform name="form" layout="tb">
- <pageSet><pageArea name="page"><contentArea x="0.5in" y="0.5in" w="7.5in" h="10in"/><medium short="8.5in" long="11in"/></pageArea></pageSet>
- <draw name="help" w="6in"><font typeface="Arial" size="10pt"/><value><exData contentType="text/html"><body xmlns="http://www.w3.org/1999/xhtml"><p>Questions? Email <a href="mailto:forms@example.com">forms@example.com</a>.</p></body></exData></value></draw>
- <field name="name" w="3in" h="0.3in"><ui><textEdit/></ui></field>
-</subform></template></xdp:xdp>"##;
-    std::fs::write(dir.join("links.pdf"), pdfcraft_xfa::fixtures::shell(xdp)).unwrap();
-    let mut a = auto(&dir);
-    let doc = ok(&mut a, "doc_open", json!({ "path": "links.pdf" }))["doc"].as_u64().unwrap();
-    let urls = |a: &mut Automation, doc: u64| -> Vec<String> {
-        let listed = ok(a, "link_list", json!({ "doc": doc }));
-        let links = listed["links"].as_array().cloned().unwrap_or_default();
-        links.iter().filter_map(|l| l["url"].as_str().map(str::to_string)).collect()
-    };
-    assert_eq!(urls(&mut a, doc), ["mailto:forms@example.com"]);
-    ok(&mut a, "form_fill", json!({ "doc": doc, "values": { "name": "Ada" } }));
-    ok(&mut a, "doc_save", json!({ "doc": doc, "path": "saved.pdf" }));
-    ok(&mut a, "doc_close", json!({ "doc": doc }));
-    let doc = ok(&mut a, "doc_open", json!({ "path": "saved.pdf" }))["doc"].as_u64().unwrap();
-    assert_eq!(urls(&mut a, doc), ["mailto:forms@example.com"], "one link after a save and a fresh open, not two");
-}
-
-/// What a date typed into an XFA date field leaves in the form's data, for each kind of picture:
-/// what another viewer kept for the same typing on a synthetic form. A date one of the edit
-/// picture's patterns reads is kept as an ISO date; anything else, ISO text included, as typed,
-/// and nothing is refused.
-#[test]
-fn xfa_date_fields_keep_typed_dates_as_another_viewer_does() {
-    let dir = workdir("xfa-typed-dates");
-    std::fs::write(dir.join("dates.pdf"), pdfcraft_xfa::fixtures::shell(&pdfcraft_xfa::fixtures::date_pictures_template())).unwrap();
-    let mut a = auto(&dir);
-    // typed, then the data for display, edit, either and bare.
-    let seen = [
-        ("2016-10-18", ["2016-10-18", "2016-10-18", "2016-10-18", "2016-10-18"]),
-        ("10/18/2016", ["10/18/2016", "2016-10-18", "10/18/2016", "10/18/2016"]),
-        ("20161018", ["20161018", "20161018", "2016-10-18", "20161018"]),
-        ("18OCT16", ["18OCT16", "18OCT16", "2016-10-18", "18OCT16"]),
-        ("26 10 18", ["26 10 18", "26 10 18", "26 10 18", "26 10 18"]),
-        ("xyz", ["xyz", "xyz", "xyz", "xyz"]),
-    ];
-    for (typed, kept) in seen {
-        for (field, want) in ["display", "edit", "either", "bare"].into_iter().zip(kept) {
-            let doc = ok(&mut a, "doc_open", json!({ "path": "dates.pdf" }))["doc"].as_u64().unwrap();
-            ok(&mut a, "form_fill", json!({ "doc": doc, "values": { field: typed } }));
-            ok(&mut a, "doc_export_data", json!({ "doc": doc, "path": "data.xml", "what": "fields" }));
-            let xml = std::fs::read_to_string(dir.join("data.xml")).unwrap();
-            assert!(xml.contains(&format!("<{field}>{want}</{field}>")), "{typed} in {field}: want {want}, got {xml}");
-            ok(&mut a, "doc_close", json!({ "doc": doc, "discard_changes": true }));
-        }
-    }
-    // What the fields show: an ISO date in the field's own date pattern (MM/DD/YYYY, YYYYMMDD),
-    // read from the appearances flattening draws into the page.
-    let doc = ok(&mut a, "doc_open", json!({ "path": "dates.pdf" }))["doc"].as_u64().unwrap();
-    ok(&mut a, "form_fill", json!({ "doc": doc, "values": { "edit": "2016-10-18", "either": "2016-10-18" } }));
-    ok(&mut a, "doc_flatten", json!({ "doc": doc, "comments": false, "fields": true }));
-    let text = ok(&mut a, "text_extract", json!({ "doc": doc }))["pages"][0]["text"].as_str().unwrap().to_string();
-    assert!(text.contains("10/18/2016") && text.contains("20161018") && !text.contains("2016-10-18"), "{text}");
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// A dynamic XFA form opens laid out from its template through the tools, renders, takes values
-/// and saves them.
-#[test]
-fn dynamic_xfa_forms_open_render_fill_and_save_through_tools() {
-    let dir = workdir("xfa");
-    std::fs::write(dir.join("xfa.pdf"), pdfcraft_xfa::fixtures::shell(&pdfcraft_xfa::fixtures::template(2))).unwrap();
-    let mut a = auto(&dir);
-    let opened = ok(&mut a, "doc_open", json!({ "path": "xfa.pdf" }));
-    assert_eq!(opened["pages"], 2, "laid out from the template, not the placeholder page");
-    let doc = opened["doc"].as_u64().unwrap();
-    let info = ok(&mut a, "doc_info", json!({ "doc": doc }));
-    assert_eq!(info["xfa"], "dynamic");
-    assert_eq!(info["xfa_layout"]["pages"], 2);
-    assert_eq!(info["xfa_layout"]["fields"], 11);
-    let fields = ok(&mut a, "form_fields", json!({ "doc": doc }));
-    let family = fields["fields"].as_array().unwrap().iter().find(|f| f["name"] == "familyName").expect("familyName");
-    assert_eq!((family["type"].as_str(), family["tooltip"].as_str(), family["page"].as_u64()), (Some("text"), Some("Your family name"), Some(1)));
-    let answer = fields["fields"].as_array().unwrap().iter().find(|f| f["name"] == "answer").expect("radio group");
-    assert_eq!(answer["options"], json!(["Y", "N"]));
-    // The page renders with the widgets' own appearances: the check box's border is drawn.
-    let png = a.call("page_render", &json!({ "doc": doc, "page": 1, "dpi": 36 })).unwrap();
-    let Content::Png { data, .. } = &png[0] else { panic!("expected an image") };
-    let buf = craft_image_codecs::decode(data).unwrap().into_data();
-    assert!(buf.iter().filter(|b| **b < 128).count() > 200, "the page is not blank");
-    ok(&mut a, "form_fill", json!({ "doc": doc, "values": { "familyName": "Singh", "agree": true, "answer": "N", "born": "2001-02-03" } }));
-    ok(&mut a, "doc_save", json!({ "doc": doc, "path": "out.pdf" }));
-    ok(&mut a, "doc_close", json!({ "doc": doc }));
-    let reopened = ok(&mut a, "doc_open", json!({ "path": "out.pdf" }));
-    assert_eq!(reopened["pages"], 2, "not laid out twice");
-    let doc2 = reopened["doc"].as_u64().unwrap();
-    let fields = ok(&mut a, "form_fields", json!({ "doc": doc2 }));
-    let by = |n: &str| fields["fields"].as_array().unwrap().iter().find(|f| f["name"] == n).unwrap()["value"].clone();
-    assert_eq!((by("familyName"), by("agree"), by("answer"), by("born")), (json!("Singh"), json!(true), json!("N"), json!("2001-02-03")));
-    assert_eq!(ok(&mut a, "doc_info", json!({ "doc": doc2 }))["xfa_layout"]["pages"], 2);
+    assert!(text.to_string().contains("Grace"), "{text}");
 }
 
 #[test]
@@ -10939,21 +10569,6 @@ fn measurement_snap_tool_covers_all_targets() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// An XFA button click through js_run returns only what the click produced, not the
-/// alerts of an earlier fill.
-#[test]
-fn an_xfa_click_through_js_run_does_not_return_an_earlier_fills_alerts() {
-    let dir = workdir("xfa-click-output");
-    std::fs::write(dir.join("scripted.pdf"), pdfcraft_xfa::fixtures::shell(&pdfcraft_xfa::fixtures::scripted_template())).unwrap();
-    let mut a = auto(&dir);
-    let doc = ok(&mut a, "doc_open", json!({ "path": "scripted.pdf" }))["doc"].as_u64().unwrap();
-    // 500 fails qty's validation, which shows its message.
-    ok(&mut a, "form_fill", json!({ "doc": doc, "values": { "qty": "500" } }));
-    let r = ok(&mut a, "js_run", json!({ "doc": doc, "script": "", "field": "hello" }));
-    assert_eq!(r["alerts"], json!([{ "message": "Hello 500", "title": null, "icon": "error", "buttons": "ok" }]), "{r}");
-    let _ = std::fs::remove_dir_all(dir);
-}
-
 /// form_set_script returns only the console lines its own edit produced, not those of an
 /// earlier fill.
 #[test]
@@ -10991,149 +10606,6 @@ fn js_run_returns_the_output_of_the_calculations_its_changes_ran() {
     assert!(console.first().is_some_and(|l| l.starts_with("set")), "{r}");
     assert!(console.iter().any(|l| l.starts_with("calculated 4")), "{r}");
     let _ = std::fs::remove_dir_all(dir);
-}
-
-/// The tools that edit a document without going through form_fill's path report the values of
-/// an XFA form that could not be written to its data in `warnings`, once, and leave nothing for
-/// the next tool to report as its own.
-#[test]
-fn edits_report_the_xfa_data_they_could_not_write_once() {
-    let dir = workdir("xfa-data-warnings");
-    // The data holds structured content where the price goes, so its value can't be written.
-    let tpl = pdfcraft_xfa::fixtures::scripted_template().replace(
-        "</xdp:xdp>",
-        "<xfa:datasets xmlns:xfa=\"http://www.xfa.org/schema/xfa-data/1.0/\"><xfa:data><form><page1><price><p>7</p></price></page1></form></xfa:data></xfa:datasets>\n</xdp:xdp>",
-    );
-    std::fs::write(dir.join("data.pdf"), pdfcraft_xfa::fixtures::shell(&tpl)).unwrap();
-    let mut a = auto(&dir);
-    let doc = ok(&mut a, "doc_open", json!({ "path": "data.pdf" }))["doc"].as_u64().unwrap();
-    let structured = |out: &Value, key: &str| {
-        out[key].as_array().map_or(0, |w| w.iter().filter(|w| w.as_str().is_some_and(|w| w.contains("structured content"))).count())
-    };
-    let r = ok(&mut a, "js_set_document_script", json!({ "doc": doc, "name": "init", "script": "var ready = true;" }));
-    assert_eq!(structured(&r, "warnings"), 1, "{r}");
-    assert_eq!(r["scripts"][0]["name"], "init", "{r}");
-    let r = ok(
-        &mut a,
-        "form_set_actions",
-        json!({ "doc": doc, "field": "hello", "actions": [{ "trigger": "mouse_enter", "javascript": "var entered = true;" }] }),
-    );
-    assert_eq!(structured(&r, "warnings"), 1, "{r}");
-    let r = ok(&mut a, "js_run", json!({ "doc": doc, "script": "getField('qty').value = 3;" }));
-    assert_eq!(structured(&r, "warnings"), 1, "{r}");
-    // form_set_script lists its edit's own warning in errors, and the earlier tools' are not repeated.
-    let r = ok(&mut a, "form_set_script", json!({ "doc": doc, "field": "qty", "event": "format", "script": "event.value = event.value;" }));
-    assert_eq!(structured(&r, "errors"), 1, "{r}");
-    let _ = std::fs::remove_dir_all(dir);
-}
-
-#[test]
-fn growable_xfa_text_paginates_after_fill_save_and_print() {
-    let dir = workdir("xfa-growable-text");
-    let text: String = (0..150).map(|i| format!("Row{i:03} {}sample\n", "sample ".repeat(8))).collect();
-    assert_eq!(text.len(), 10_500);
-    for scripted in [false, true] {
-        let template = pdfcraft_xfa::fixtures::growable_text_template(scripted);
-        std::fs::write(dir.join("growing.pdf"), pdfcraft_xfa::fixtures::shell(&template)).unwrap();
-        let mut a = auto(&dir);
-        let opened = ok(&mut a, "doc_open", json!({ "path": "growing.pdf" }));
-        let doc = opened["doc"].as_u64().unwrap();
-        assert_eq!(opened["pages"], 2);
-        let filled = ok(&mut a, "form_fill", json!({ "doc": doc, "values": { "ACTIVIDADES": text } }));
-        assert_eq!(filled["pages"], 3, "scripted={scripted}: {filled}");
-        ok(&mut a, "doc_export_data", json!({ "doc": doc, "path": "data.xml", "what": "fields" }));
-        let data = std::fs::read_to_string(dir.join("data.xml")).unwrap();
-        assert!(data.contains(text.trim_end()), "the full value remains in the datasets");
-        ok(&mut a, "doc_save", json!({ "doc": doc, "path": "saved.pdf" }));
-        ok(&mut a, "doc_close", json!({ "doc": doc }));
-        let reopened = ok(&mut a, "doc_open", json!({ "path": "saved.pdf" }));
-        assert_eq!(reopened["pages"], 3);
-        let doc = reopened["doc"].as_u64().unwrap();
-        ok(&mut a, "doc_print", json!({ "doc": doc, "path": "printed.pdf" }));
-        let printed = ok(&mut a, "doc_open", json!({ "path": "printed.pdf" }));
-        assert_eq!(printed["pages"], 3);
-        let output = ok(&mut a, "text_extract", json!({ "doc": printed["doc"] }));
-        let printed_text = output["pages"].as_array().unwrap().iter().map(|p| p["text"].as_str().unwrap()).collect::<Vec<_>>().join("\n");
-        let expected = format!("{text}\nFollowing section");
-        assert_eq!(printed_text.split_whitespace().collect::<Vec<_>>(), expected.split_whitespace().collect::<Vec<_>>(), "scripted={scripted}");
-    }
-    let _ = std::fs::remove_dir_all(dir);
-}
-
-/// A print button repeated on every page of an XFA form runs its own XFA click script (a print
-/// request) through js_run, from each copy, before and after saving and reopening.
-#[test]
-fn repeated_xfa_print_buttons_work_through_tools_and_after_reopen() {
-    let dir = workdir("xfa-print-buttons");
-    let template = pdfcraft_xfa::fixtures::repeated_print_button_template();
-    std::fs::write(dir.join("print.pdf"), pdfcraft_xfa::fixtures::shell(&template)).unwrap();
-    // Raised time limits: a busy machine does not stop the click scripts this checks.
-    let mut a = auto(&dir).with_xfa_time_scale(100);
-    let doc = ok(&mut a, "doc_open", json!({ "path": "print.pdf" }))["doc"].as_u64().unwrap();
-    let check = |a: &mut Automation, doc| {
-        let fields = ok(a, "form_fields", json!({ "doc": doc }));
-        let buttons: Vec<_> = fields["fields"].as_array().unwrap().iter().filter(|f| f["type"] == "button").collect();
-        assert_eq!(buttons.len(), 3);
-        for (index, field) in buttons.iter().enumerate() {
-            assert_eq!(field["page"], index + 1);
-            let out = ok(a, "js_run", json!({ "doc": doc, "field": field["name"], "script": "throw new Error('AcroForm fallback ran')" }));
-            assert!(out["error"].is_null(), "{out}");
-            assert_eq!(out["requests"], json!([{ "print": true }]), "{out}");
-            assert_eq!(out["alerts"], json!([]));
-        }
-    };
-    check(&mut a, doc);
-    ok(&mut a, "doc_save", json!({ "doc": doc, "path": "saved.pdf" }));
-    ok(&mut a, "doc_close", json!({ "doc": doc }));
-    let doc = ok(&mut a, "doc_open", json!({ "path": "saved.pdf" }))["doc"].as_u64().unwrap();
-    check(&mut a, doc);
-}
-
-/// form_focus runs a field's XFA enter and exit scripts on every focus change; scripts that
-/// change nothing leave no edit, a radio button's own scripts run for its widget, and unknown
-/// fields, widgets and events are refused.
-#[test]
-fn xfa_focus_scripts_run_through_form_focus() {
-    let dir = workdir("xfa-focus");
-    std::fs::write(dir.join("focus.pdf"), pdfcraft_xfa::fixtures::shell(&pdfcraft_xfa::fixtures::focus_template())).unwrap();
-    let mut a = auto(&dir);
-    let doc = ok(&mut a, "doc_open", json!({ "path": "focus.pdf" }))["doc"].as_u64().unwrap();
-    let value = |a: &mut Automation, n: &str| {
-        let f = ok(a, "form_fields", json!({ "doc": doc }));
-        f["fields"].as_array().unwrap().iter().find(|f| f["name"] == n).map(|f| f["value"].clone()).unwrap()
-    };
-    for _ in 0..3 {
-        assert_eq!(ok(&mut a, "form_focus", json!({ "doc": doc, "field": "probe", "event": "enter" }))["changed"], true);
-        assert_eq!(ok(&mut a, "form_focus", json!({ "doc": doc, "field": "probe", "event": "exit" }))["changed"], true);
-    }
-    assert_eq!((value(&mut a, "enters"), value(&mut a, "exits")), (json!("3"), json!("3")));
-    ok(&mut a, "edit_undo", json!({ "doc": doc }));
-    assert_eq!(value(&mut a, "exits"), "2", "each run is one undo step");
-    // A script that only shows a message changes nothing: no edit (the document stays saved and
-    // what was undone can still be redone), and the message comes back.
-    ok(&mut a, "doc_save", json!({ "doc": doc, "path": "saved.pdf" }));
-    let quiet = ok(&mut a, "form_focus", json!({ "doc": doc, "field": "quiet", "event": "exit" }));
-    assert_eq!(
-        (quiet["changed"].clone(), quiet["alerts"].clone()),
-        (json!(false), json!([{ "message": "left quiet", "title": null, "icon": "error", "buttons": "ok" }])),
-        "{quiet}"
-    );
-    let state = &ok(&mut a, "doc_info", json!({ "doc": doc }))["document"];
-    assert_eq!((state["dirty"].clone(), state["redo"].clone()), (json!(false), json!("Run form script")), "{state}");
-    // The second radio button has an enter script of its own.
-    let fields = ok(&mut a, "form_fields", json!({ "doc": doc }));
-    let group = fields["fields"].as_array().unwrap().iter().find(|f| f["type"] == "radio").unwrap()["name"].clone();
-    assert_eq!(ok(&mut a, "form_focus", json!({ "doc": doc, "field": group, "event": "enter" }))["changed"], false);
-    assert_eq!(ok(&mut a, "form_focus", json!({ "doc": doc, "field": group, "event": "enter", "widget": 2 }))["changed"], true);
-    assert_eq!(value(&mut a, "picks"), "1");
-    for bad in [
-        json!({ "doc": doc, "field": "nowhere", "event": "enter" }),
-        json!({ "doc": doc, "field": group, "event": "enter", "widget": 3 }),
-        json!({ "doc": doc, "field": "probe", "event": "enter", "widget": 0 }),
-        json!({ "doc": doc, "field": "probe", "event": "click" }),
-    ] {
-        assert!(a.call("form_focus", &bad).is_err(), "{bad}");
-    }
 }
 
 /// form_focus refuses a field with no widget, which nothing can focus, instead of reporting a
@@ -11174,91 +10646,6 @@ fn form_focus_refuses_a_field_with_no_widget() {
         false,
         "a field with a widget still takes it"
     );
-}
-
-/// A dynamic XFA form's scripts run on open, on fills and for buttons through the tools, with undo,
-/// and `js_run` reports their messages.
-#[test]
-fn xfa_scripts_run_for_buttons_and_field_changes_through_tools() {
-    let dir = workdir("xfa-scripts");
-    std::fs::write(dir.join("scripted.pdf"), pdfcraft_xfa::fixtures::shell(&pdfcraft_xfa::fixtures::scripted_template())).unwrap();
-    // Raised time limits: a busy machine does not stop the scripts this checks.
-    let mut a = auto(&dir).with_xfa_time_scale(100);
-    let doc = ok(&mut a, "doc_open", json!({ "path": "scripted.pdf" }))["doc"].as_u64().unwrap();
-    let field = |a: &mut Automation, n: &str| {
-        let f = ok(a, "form_fields", json!({ "doc": doc }));
-        f["fields"].as_array().unwrap().iter().find(|f| f["name"] == n).cloned()
-    };
-    // Opening ran the initialize and calculate scripts.
-    assert_eq!(field(&mut a, "qty").unwrap()["value"], "2");
-    assert_eq!(field(&mut a, "total").unwrap()["value"], "10");
-    // Filling recalculates; a bad value shows its message (the tool reports alerts in js output? no: it is applied, the value stays).
-    ok(&mut a, "form_fill", json!({ "doc": doc, "values": { "qty": "4" } }));
-    assert_eq!(field(&mut a, "total").unwrap()["value"], "20");
-    assert_eq!(ok(&mut a, "doc_info", json!({ "doc": doc }))["xfa_scripts_off"], false);
-    // A button's XFA click script runs through js_run, like any button.
-    let before = ok(&mut a, "doc_info", json!({ "doc": doc }))["xfa_layout"]["fields"].as_u64().unwrap();
-    let r = ok(&mut a, "js_run", json!({ "doc": doc, "script": "", "field": "addRow" }));
-    assert!(r["error"].is_null(), "{r}");
-    assert!(field(&mut a, "amount_2").is_some());
-    assert_eq!(ok(&mut a, "doc_info", json!({ "doc": doc }))["xfa_layout"]["fields"].as_u64().unwrap(), before + 2);
-    // Undo takes the row away again.
-    ok(&mut a, "edit_undo", json!({ "doc": doc }));
-    assert!(field(&mut a, "amount_2").is_none());
-    let r = ok(&mut a, "js_run", json!({ "doc": doc, "script": "", "field": "hello" }));
-    assert_eq!(r["alerts"], json!([{ "message": "Hello 4", "title": null, "icon": "error", "buttons": "ok" }]));
-}
-
-#[test]
-fn active_xfa_skips_container_fallback_scripts_after_save_and_reopen() {
-    let dir = workdir("xfa-container-scripts");
-    std::fs::write(dir.join("form.pdf"), pdfcraft_xfa::fixtures::shell(&pdfcraft_xfa::fixtures::scripted_template())).unwrap();
-    let mut a = auto(&dir);
-    let doc = ok(&mut a, "doc_open", json!({"path": "form.pdf"}))["doc"].as_u64().unwrap();
-    let fallback = "app.alert('This PDF form requires a newer version of Adobe Acrobat');";
-    ok(&mut a, "js_set_document_script", json!({"doc":doc,"name":"viewerFallback","script":fallback}));
-    let out = ok(&mut a, "js_run", json!({"doc":doc,"script":"app.alert('Console message');"}));
-    assert!(out["error"].is_null(), "{out}");
-    assert_eq!(out["alerts"], json!([{ "message": "Console message", "title": null, "icon": "error", "buttons": "ok" }]));
-    ok(&mut a, "doc_save", json!({"doc":doc,"path":"saved.pdf"}));
-    ok(&mut a, "doc_close", json!({"doc":doc}));
-    let doc = ok(&mut a, "doc_open", json!({"path":"saved.pdf"}))["doc"].as_u64().unwrap();
-    assert_eq!(ok(&mut a, "js_document_scripts", json!({"doc":doc}))["scripts"], json!([{"name":"viewerFallback","script":fallback}]));
-    let out = ok(&mut a, "js_run", json!({"doc":doc,"script":""}));
-    assert!(out["error"].is_null(), "{out}");
-    assert_eq!(out["alerts"], json!([]));
-    let out = ok(&mut a, "js_run", json!({"doc":doc,"script":"","field":"hello"}));
-    assert!(out["error"].is_null(), "{out}");
-    assert_eq!(out["alerts"], json!([{ "message": "Hello 2", "title": null, "icon": "error", "buttons": "ok" }]));
-    ok(&mut a, "xfa_to_static", json!({"doc":doc}));
-    // Static, the form is the container's again and its document script runs. Nobody asked for
-    // that script, so its message is noted on the console, not shown
-    // among the alerts of the script that was asked for (`settle_initializer`).
-    let ran =
-        |out: &Value| out["console"].as_array().is_some_and(|c| c.iter().any(|l| l.as_str().is_some_and(|l| l.contains("requires a newer version"))));
-    let out = ok(&mut a, "js_run", json!({"doc":doc,"script":""}));
-    assert!(ran(&out), "{out}");
-    assert_eq!(out["alerts"], json!([]));
-    ok(&mut a, "edit_undo", json!({"doc":doc}));
-    let out = ok(&mut a, "js_run", json!({"doc":doc,"script":""}));
-    assert!(!ran(&out), "{out}");
-    assert_eq!(out["alerts"], json!([]));
-    let _ = std::fs::remove_dir_all(dir);
-}
-
-#[test]
-fn doc_info_says_when_a_runaway_script_turned_the_forms_scripts_off() {
-    let dir = workdir("xfa-scripts-off");
-    // An initialize script whose loops are in nested calls runs until it is abandoned.
-    let tpl = pdfcraft_xfa::fixtures::scripted_template().replace(
-        "if (qty.rawValue === null) qty.rawValue = 2;",
-        "function f() { for (var j = 0; j &lt; 99999; j++) {} } for (var k = 0; k &lt; 5000; k++) f();",
-    );
-    std::fs::write(dir.join("runaway.pdf"), pdfcraft_xfa::fixtures::shell(&tpl)).unwrap();
-    let mut a = auto(&dir);
-    let doc = ok(&mut a, "doc_open", json!({ "path": "runaway.pdf" }))["doc"].as_u64().unwrap();
-    assert_eq!(ok(&mut a, "doc_info", json!({ "doc": doc }))["xfa_scripts_off"], true);
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// doc_info describes a link's set-layer-visibility action by layer name, and each layer's

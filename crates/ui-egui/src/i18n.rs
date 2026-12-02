@@ -715,6 +715,14 @@ const LOCAL_DE: &[(&str, &str)] = &[
         "Couldn't save {name} as {file}: a document open in another tab saves under that name. Close that tab or choose another name.",
         "{name} konnte nicht als {file} gespeichert werden: Ein Dokument in einem anderen Tab wird unter diesem Namen gespeichert. Schließen Sie diesen Tab oder wählen Sie einen anderen Namen.",
     ),
+    (
+        "This is a dynamic XFA form. mPDF does not support XFA forms, so what you see is the file's placeholder page.",
+        "Dies ist ein dynamisches XFA-Formular. mPDF unterstützt keine XFA-Formulare; was Sie sehen, ist die Platzhalterseite der Datei.",
+    ),
+    (
+        "This form also holds XFA data, which mPDF does not support. Its fields work as an ordinary form; other viewers may show the XFA data instead of what you fill in.",
+        "Dieses Formular enthält zusätzlich XFA-Daten, die mPDF nicht unterstützt. Seine Felder funktionieren wie ein gewöhnliches Formular; andere Programme zeigen möglicherweise die XFA-Daten statt Ihrer Eingaben an.",
+    ),
 ];
 
 /// This fork's own translation of `s`, for a string the catalogs returned untranslated.

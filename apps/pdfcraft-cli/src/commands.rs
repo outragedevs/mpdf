@@ -33,21 +33,18 @@ pub(crate) fn info(args: &[String]) -> Result<(), CliError> {
     let pdf_pages = info.pages.len();
     let acroform_fields = info.fields.len();
     // The document as the app opens it: the notes about damage repaired while opening, which the
-    // app shows in Document Properties, and for a dynamic XFA form the laid-out pages and fields.
-    // Inspection runs none of the document's scripts: an XFA form's initialize and calculate
-    // scripts, which the app runs on opening, are left alone, as with JavaScript turned off.
+    // app shows in Document Properties. Inspection runs none of the document's scripts.
     let mut session = pdfcraft_engine::Session::new();
     session.set_javascript(false);
     let opened = session.open("info.pdf", None, bytes.clone(), password).ok().and_then(|id| session.get(id));
-    // Dynamic XFA forms: say what laying the template out gives (what the app shows).
-    let xfa_layout = opened.filter(|_| info.xfa == Some(pdfcraft_render::Xfa::Dynamic)).and_then(|d| {
-        d.xfa.as_ref().map(|x| {
-            info = d.info.clone();
-            // The in-memory layout is an appended revision, not the file being inspected.
-            info.file_size = bytes.len();
-            serde_json::json!({ "pages": x.pages, "fields": x.fields, "warnings": x.warnings })
-        })
-    });
+    // An XFA form, which mPDF does not support, is told about as Document Properties tells it.
+    if let Some(d) = opened {
+        for w in &d.xfa_warnings {
+            if !info.warnings.contains(w) {
+                info.warnings.push(w.clone());
+            }
+        }
+    }
     // What the document declares as a standard, as the Standards panel reads it, and the notes
     // Document Properties shows, which include what the app repaired after reading the objects (a
     // page tree rebuilt from the pages found by scanning), both from the session's own reading. A
@@ -72,7 +69,6 @@ pub(crate) fn info(args: &[String]) -> Result<(), CliError> {
         "pdfua": declared.pdfua,
         "output_intents": declared.output_intents,
         "xfa": info.xfa.map(|x| match x { pdfcraft_render::Xfa::Static => "static", pdfcraft_render::Xfa::Dynamic => "dynamic" }),
-        "xfa_layout": xfa_layout,
         "bookmarks": info.outline.len(), "annotations": info.annotations.len(), "fields": info.fields.len(),
         "links": info.links.len(), "layers": info.layers.len(), "attachments": info.attachments.len(),
         "transitions": info.transitions.len(),
@@ -105,9 +101,8 @@ pub(crate) fn text(args: &[String]) -> Result<(), CliError> {
         }
     }
     let password = flag(args, "--password");
-    let mut bytes = read(path)?;
+    let bytes = read(path)?;
     // The renderer takes only the user password of R2–R4 files; `Session::open` takes either.
-    // Worked out from the file as read: `bytes` may become the session's display copy below.
     let render_password = pdfcraft_engine::render_password_for(bytes.clone(), password);
     // Printing the text is copying it, so ask what `text_extract` asks (#1645): without the
     // permissions password, a document that doesn't allow copying gives no text.
@@ -117,9 +112,6 @@ pub(crate) fn text(args: &[String]) -> Result<(), CliError> {
         // `--password`.
         doc.check_copying()
             .map_err(|_| "text: the document's permissions don't allow copying its text; pass the owner password with --password to extract it")?;
-        if doc.xfa.is_some() {
-            bytes = doc.display.clone();
-        }
     }
     let mut r = PageRenderer::new(bytes.clone(), RenderConfig { password: render_password.as_deref().map(Arc::from), ..Default::default() });
     // A document the renderer could not open (wrong or missing password, unparseable file) has
@@ -406,13 +398,7 @@ pub(crate) fn render(args: &[String]) -> Result<(), CliError> {
             |_| "render: the document's permissions don't allow copying its pages as images; pass the owner password with --password to render it",
         )?;
     }
-    let display = if inspect(bytes.clone(), render_password.as_deref()).is_ok_and(|info| info.xfa == Some(pdfcraft_render::Xfa::Dynamic)) {
-        let mut session = pdfcraft_engine::Session::new();
-        let id = session.open(path, None, bytes, password).map_err(|e| e.to_string())?;
-        session.get(id).ok_or("render: the document could not be opened")?.display.clone()
-    } else {
-        pdfcraft_engine::display_bytes_for(bytes, password)
-    };
+    let display = pdfcraft_engine::display_bytes_for(bytes, password);
     let mut r =
         PageRenderer::new(display, RenderConfig { password: render_password.as_deref().map(Arc::from), reject_oversize: true, ..Default::default() });
     let p = r.render(RenderRequest { page: page_index, kind: RequestKind::Pixels, tile: None, scale: dpi / 72.0, tag: 0, preview: false });

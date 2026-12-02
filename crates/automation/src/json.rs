@@ -302,14 +302,11 @@ pub(crate) fn info(d: &Document) -> Value {
         // Where the document opens (/OpenAction, named destinations resolved): 1-based page and
         // destination, null without one.
         "open_destination": i.open_dest.as_ref().map(|(p, view)| json!({ "page": page1(*p), "destination": i.pages.get(*p).and_then(|pg| destination(view, pg)) })),
-        // XFA forms: "static" (the PDF's own fields work; the XFA data is ignored) or "dynamic"
-        // (laid out from the template by PdfCraft, see xfa_layout; placeholder pages when that failed).
-        "xfa": i.xfa.map(|x| match x { pdfcraft_render::Xfa::Static => "static", pdfcraft_render::Xfa::Dynamic => "dynamic" }),
-        "xfa_layout": d.xfa.as_ref().map(|x| json!({ "pages": x.pages, "fields": x.fields, "warnings": x.warnings })),
-        // A script of the form ran too long and was abandoned: its scripts no longer run in this
-        // document (calculations, buttons) until it is opened again.
-        "xfa_scripts_off": d.xfa_scripts_off(),
-        // What was rewritten from, or could not be written to, the XFA data.
+        // XFA forms, which mPDF does not support: "static" (the PDF's own fields work as an
+        // ordinary form; the XFA data is kept as it is) or "dynamic" (only the XFA template holds
+        // the form, so the file's placeholder page shows).
+        "xfa": d.xfa_form().map(|x| match x { pdfcraft_engine::XfaForm::Static => "static", pdfcraft_engine::XfaForm::Dynamic => "dynamic" }),
+        // The notice that XFA is not supported, and what taking the XFA out removed.
         "xfa_warnings": d.xfa_warnings,
         "security": security,
         "pages": i.pages.iter().enumerate().map(|(n, p)| json!({

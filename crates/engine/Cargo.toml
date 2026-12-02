@@ -18,7 +18,6 @@ pdfcraft-cos = { workspace = true }
 pdfcraft-organize = { workspace = true }
 pdfcraft-annot = { workspace = true }
 pdfcraft-forms = { workspace = true }
-pdfcraft-xfa = { workspace = true }
 pdfcraft-edit = { workspace = true }
 pdfcraft-content = { workspace = true }
 pdfcraft-audit = { workspace = true }

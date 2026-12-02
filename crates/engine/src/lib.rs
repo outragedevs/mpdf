@@ -70,7 +70,6 @@ mod text_preview;
 pub mod text_script;
 pub mod text_style_bookmarks;
 pub mod word_count;
-pub mod xfa;
 mod xfa_form;
 
 use std::sync::Arc;
@@ -119,7 +118,6 @@ pub use pdfcraft_forms::{
 pub use pdfcraft_a11y as a11y;
 pub use pdfcraft_edit::{Backdrop, BlockKey, BlockStyle, PageImage, RangeStyle, TextBlock, TextLine, block_overlapping, first_undrawable};
 pub use pdfcraft_measure as measure;
-pub use pdfcraft_xfa::Report as XfaLayout;
 
 pub use object_clip::{ObjectClip, ObjectClipboard};
 pub use pdfcraft_edit::{EditableObject, MAX_MOVE_OBJECTS, ObjectKind, ObjectTarget};
@@ -183,10 +181,8 @@ use test_hooks::{
     check_refresh_panic, panic_on_refresh, record_full_refresh, record_link_scan, record_marker_scan, reset_secondary_scan_counts,
     secondary_scan_counts, take_full_refreshes,
 };
-use xfa_form::{
-    XFA_REMOVED_PREFIX, XFA_SCRIPTS_OFF, decode_data_file, image_content_type, is_xfa_data_file, note_warnings, strip_xfa, sync_xfa_state,
-    undrawn_field_warnings, xfa_after_data_change, xfa_layout, xfa_redraw, xfa_sync_datasets, xfa_values_from_datasets,
-};
+pub use xfa_form::{XFA_DYNAMIC_NOTICE, XFA_STATIC_NOTICE, XfaForm};
+use xfa_form::{XFA_REMOVED_PREFIX, note_warnings, strip_xfa, sync_xfa_state, xfa_form_of, xfa_notice};
 
 mod clock;
 mod doc_state;

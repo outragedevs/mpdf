@@ -183,8 +183,6 @@ pub struct DocInfo {
     pub page_boxes: Vec<[[f64; 4]; 5]>,
     /// Clockwise page rotations, normalized to 0, 90, 180 or 270 degrees.
     pub page_rotations: Vec<i64>,
-    /// The document has an XFA form, so scripts see `xfa_installed`.
-    pub xfa: bool,
     /// The page templates, with whether each is hidden (`this.templates`, #1429).
     pub templates: Vec<(String, bool)>,
     /// The page of each of `templates`, in the same order (`None`: it has none), for the pages

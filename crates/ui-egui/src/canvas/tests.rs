@@ -2298,16 +2298,16 @@ fn a_cut_page_is_named_beside_an_xfa_form_notice() {
     let mut h = egui_kittest::Harness::builder().with_size(vec2(1400.0, 900.0)).build_eframe(|_cc| {
         let mut app = PdfCraftApp::new();
         app.set_option("language", "en").unwrap();
-        let bytes = pdfcraft_xfa::fixtures::static_shell("<form1><page1><name>Ada</name></page1></form1>");
+        let bytes = pdfcraft_testkit::xfa::static_form("<form1><page1><name>Ada</name></page1></form1>");
         app.open_bytes("form.pdf", None, bytes).unwrap();
         app
     });
     h.run_steps(4);
-    h.get_by_label_contains("XFA data are kept in step");
+    h.get_by_label_contains("This form also holds XFA data");
     h.state_mut().views[0].cut_pages.insert(0);
     h.run_steps(2);
     h.get_by_label_contains("Page 1 holds more content than PdfCraft can read");
-    h.get_by_label_contains("XFA data are kept in step");
+    h.get_by_label_contains("This form also holds XFA data");
 }
 
 /// Dismissing another notice doesn't hide a page found cut later (#623), and dismissing the

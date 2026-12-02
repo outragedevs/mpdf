@@ -2,7 +2,7 @@ use super::model::{DocInfo, FieldState, FieldType, Request};
 use super::run::MAX_ARRAY_LENGTH;
 use super::{
     Arc, BTreeSet, Context, FunctionObjectBuilder, JsArray, JsError, JsFunction, JsNativeError, JsResult, JsString, JsValue, Message, NativeFunction,
-    RefCell, xfa,
+    RefCell, limits,
 };
 
 pub(crate) struct Host {
@@ -25,10 +25,10 @@ pub(crate) struct Host {
     pub(crate) current_event: JsValue,
     pub(crate) reset_calls: usize,
     pub(crate) reset_limit_exceeded: bool,
-    /// Bytes of text kept in alerts, console lines and requests, against [`xfa::MAX_PAYLOAD`].
+    /// Bytes of text kept in alerts, console lines and requests, against [`limits::MAX_PAYLOAD`].
     pub(crate) kept: usize,
     /// Bytes of text the script has added to the fields' values and colours, net of what it
-    /// replaced, against [`xfa::MAX_PAYLOAD`]: each assignment alone is capped, so without this
+    /// replaced, against [`limits::MAX_PAYLOAD`]: each assignment alone is capped, so without this
     /// many fields could each hold a maximal array.
     pub(crate) retained: usize,
     /// Alerts, console lines and requests the limits left out.
@@ -40,7 +40,7 @@ pub(crate) struct Host {
 impl Host {
     /// Room for `bytes` more bytes of kept text: charged when there is, a drop counted when not.
     fn room(&mut self, bytes: usize) -> bool {
-        match self.kept.checked_add(bytes).filter(|k| *k <= xfa::MAX_PAYLOAD) {
+        match self.kept.checked_add(bytes).filter(|k| *k <= limits::MAX_PAYLOAD) {
             Some(k) => {
                 self.kept = k;
                 true
@@ -53,9 +53,9 @@ impl Host {
     }
 
     /// Keep message `m`, its text and title charged to the run's byte budget, up to
-    /// [`xfa::MAX_ALERTS`] messages.
+    /// [`limits::MAX_ALERTS`] messages.
     pub(crate) fn alert(&mut self, m: Message) {
-        if self.alerts.len() >= xfa::MAX_ALERTS {
+        if self.alerts.len() >= limits::MAX_ALERTS {
             self.dropped = self.dropped.saturating_add(1);
         } else if self.room(m.bytes()) {
             self.alerts.push(m);
@@ -63,29 +63,29 @@ impl Host {
     }
 
     pub(crate) fn print(&mut self, m: String) {
-        if self.console.len() >= xfa::MAX_CONSOLE {
+        if self.console.len() >= limits::MAX_CONSOLE {
             self.dropped = self.dropped.saturating_add(1);
         } else if self.room(m.len()) {
             self.console.push(m);
         }
     }
 
-    /// Record `r`, its names and URLs cut to a message's length, up to [`xfa::MAX_EFFECTS`]
+    /// Record `r`, its names and URLs cut to a message's length, up to [`limits::MAX_EFFECTS`]
     /// requests and the run's byte budget.
     pub(crate) fn request(&mut self, r: Request) -> bool {
-        if self.requests.len() >= xfa::MAX_EFFECTS {
+        if self.requests.len() >= limits::MAX_EFFECTS {
             self.dropped = self.dropped.saturating_add(1);
             return false;
         }
         let r = match r {
-            Request::Reset(names) => Request::Reset(names.into_iter().map(xfa::clip).collect()),
-            Request::LaunchUrl(u) => Request::LaunchUrl(xfa::clip(u)),
-            Request::Submit(u) => Request::Submit(xfa::clip(u)),
-            Request::Focus(n) => Request::Focus(xfa::clip(n)),
-            Request::OpenDoc(p) => Request::OpenDoc(xfa::clip(p)),
+            Request::Reset(names) => Request::Reset(names.into_iter().map(limits::clip).collect()),
+            Request::LaunchUrl(u) => Request::LaunchUrl(limits::clip(u)),
+            Request::Submit(u) => Request::Submit(limits::clip(u)),
+            Request::Focus(n) => Request::Focus(limits::clip(n)),
+            Request::OpenDoc(p) => Request::OpenDoc(limits::clip(p)),
             // Template names are looked up exactly, so they are never clipped: a cut name could
             // name another template. Their whole length is charged below.
-            Request::FocusField { name, object_id } => Request::FocusField { name: xfa::clip(name), object_id },
+            Request::FocusField { name, object_id } => Request::FocusField { name: limits::clip(name), object_id },
             other => other,
         };
         let bytes = match &r {
@@ -121,7 +121,7 @@ pub(crate) fn text(v: &JsValue, ctx: &mut Context) -> JsResult<String> {
     Ok(v.to_string(ctx)?.to_std_string_escaped())
 }
 
-/// [`text`] cut to a message's length ([`xfa::clip`]), without first copying all of a longer
+/// [`text`] cut to a message's length ([`limits::clip`]), without first copying all of a longer
 /// string.
 pub(crate) fn text_line(v: &JsValue, ctx: &mut Context) -> JsResult<String> {
     if v.is_undefined() || v.is_null() {
@@ -129,9 +129,9 @@ pub(crate) fn text_line(v: &JsValue, ctx: &mut Context) -> JsResult<String> {
     }
     let js = v.to_string(ctx)?;
     // Two UTF-16 units per character at most: the clip still sees more than a line's worth.
-    let keep = xfa::MAX_LINE.saturating_add(1).saturating_mul(2);
+    let keep = limits::MAX_LINE.saturating_add(1).saturating_mul(2);
     let js = if js.len() > keep { js.get(..keep).unwrap_or_default() } else { js };
-    Ok(xfa::clip(js.to_std_string_escaped()))
+    Ok(limits::clip(js.to_std_string_escaped()))
 }
 
 pub(crate) fn arg(args: &[JsValue], i: usize) -> JsValue {
@@ -197,7 +197,7 @@ pub(crate) fn strings(v: &JsValue, ctx: &mut Context) -> JsResult<Vec<String>> {
             return Err(error(format!("array length exceeds {MAX_ARRAY_LENGTH}")));
         }
         let mut out = Vec::new();
-        let mut remaining = xfa::MAX_PAYLOAD;
+        let mut remaining = limits::MAX_PAYLOAD;
         for i in 0..n {
             let x = a.get(i, ctx)?;
             let value = text_with_budget(&x, ctx, remaining, "string array byte limit exceeded")?;
@@ -209,7 +209,7 @@ pub(crate) fn strings(v: &JsValue, ctx: &mut Context) -> JsResult<Vec<String>> {
     Ok(if v.is_undefined() || v.is_null() {
         Vec::new()
     } else {
-        vec![text_with_budget(v, ctx, xfa::MAX_PAYLOAD, "string array byte limit exceeded")?]
+        vec![text_with_budget(v, ctx, limits::MAX_PAYLOAD, "string array byte limit exceeded")?]
     })
 }
 
@@ -284,8 +284,8 @@ pub(crate) fn charge(ctx: &Context, name: &FieldKey, old: impl FnOnce(&FieldStat
     let mut h = host(ctx)?.borrow_mut();
     let freed = old(&h.fields[i]);
     let total = h.retained.saturating_sub(freed).saturating_add(new_bytes);
-    if total > xfa::MAX_PAYLOAD {
-        return Err(error(format!("the fields' values and colours hold more than {} bytes of text", xfa::MAX_PAYLOAD)));
+    if total > limits::MAX_PAYLOAD {
+        return Err(error(format!("the fields' values and colours hold more than {} bytes of text", limits::MAX_PAYLOAD)));
     }
     h.retained = total;
     Ok(())

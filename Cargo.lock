@@ -1810,14 +1810,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "craft-xfa"
-version = "0.1.0"
-source = "git+https://github.com/storytold/craft-libs?rev=23acc704933a9a5619a5cd1cddc9bb1fb5a9b2d3#23acc704933a9a5619a5cd1cddc9bb1fb5a9b2d3"
-dependencies = [
- "craft-xml 0.1.0 (git+https://github.com/storytold/craft-libs?rev=23acc704933a9a5619a5cd1cddc9bb1fb5a9b2d3)",
-]
-
-[[package]]
 name = "craft-xfdf"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=1546550b0d4b79b8156a1fefaac8b3b317a4aee0#1546550b0d4b79b8156a1fefaac8b3b317a4aee0"
@@ -1840,16 +1832,6 @@ dependencies = [
 name = "craft-xml"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=1546550b0d4b79b8156a1fefaac8b3b317a4aee0#1546550b0d4b79b8156a1fefaac8b3b317a4aee0"
-dependencies = [
- "quick-xml 0.41.0",
- "serde",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "craft-xml"
-version = "0.1.0"
-source = "git+https://github.com/storytold/craft-libs?rev=23acc704933a9a5619a5cd1cddc9bb1fb5a9b2d3#23acc704933a9a5619a5cd1cddc9bb1fb5a9b2d3"
 dependencies = [
  "quick-xml 0.41.0",
  "serde",
@@ -4998,7 +4980,7 @@ dependencies = [
  "pdfcraft-platform",
  "pdfcraft-prc-render",
  "pdfcraft-render",
- "pdfcraft-xfa",
+ "pdfcraft-testkit",
  "png 0.18.1",
  "rustix 1.1.6",
  "serde_json",
@@ -5135,7 +5117,6 @@ dependencies = [
  "pdfcraft-render",
  "pdfcraft-sign",
  "pdfcraft-testkit",
- "pdfcraft-xfa",
  "pdfcraft-xfdf",
  "rustix 1.1.6",
  "thiserror 2.0.21",
@@ -5463,7 +5444,7 @@ dependencies = [
  "pdfcraft-ocr",
  "pdfcraft-platform",
  "pdfcraft-render",
- "pdfcraft-xfa",
+ "pdfcraft-testkit",
  "plist",
  "png 0.18.1",
  "pollster 1.0.1",
@@ -5499,20 +5480,6 @@ dependencies = [
  "serde_json",
  "wasm-bindgen-futures",
  "web-sys",
-]
-
-[[package]]
-name = "pdfcraft-xfa"
-version = "0.22.0"
-dependencies = [
- "base64 0.23.1",
- "craft-image-codecs",
- "craft-xfa",
- "craft-xml 0.1.0 (git+https://github.com/storytold/craft-libs?rev=1546550b0d4b79b8156a1fefaac8b3b317a4aee0)",
- "pdfcraft-cos",
- "pdfcraft-fonts",
- "sha2 0.11.1",
- "thiserror 2.0.21",
 ]
 
 [[package]]

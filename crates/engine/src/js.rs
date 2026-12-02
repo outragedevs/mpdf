@@ -166,7 +166,7 @@ pub struct JsOutput {
 }
 
 /// Console lines one output keeps, from every script an edit runs together (a form's
-/// calculations, say): each run's own cap ([`pdfcraft_js::xfa::MAX_CONSOLE`]) would otherwise
+/// calculations, say): each run's own cap ([`pdfcraft_js::MAX_CONSOLE`]) would otherwise
 /// be multiplied by the number of fields a document declares.
 pub const MAX_CONSOLE_LINES: usize = 10_000;
 /// Bytes of console text one output keeps, for the same reason.
@@ -615,11 +615,10 @@ impl JsRunner {
         self.invalidate_field_snapshots();
     }
 
-    /// A runner for `cos`: what scripts read about the document (pages, info, whether it is
-    /// an XFA form) and its document-level scripts, read once. `highlight`: whether the viewer
+    /// A runner for `cos`: what scripts read about the document (pages, info) and its
+    /// document-level scripts, read once. `highlight`: whether the viewer
     /// highlights form fields (`app.runtimeHighlight`).
     pub fn new(cos: &pdfcraft_cos::Document, file_name: &str, highlight: bool) -> JsRunner {
-        let xfa = pdfcraft_xfa::xfa_shape(cos).is_some();
         #[cfg(test)]
         SNAPSHOT_WORK.with(|c| {
             let (g, p) = c.get();
@@ -640,7 +639,6 @@ impl JsRunner {
             info: info(cos),
             page_boxes: pdfcraft_organize::page_boxes(cos).unwrap_or_default(),
             page_rotations: pages.iter().map(|page| page.rotation(cos)).collect(),
-            xfa,
             templates,
             template_pages,
             // Set for the runs that may change the pages ([`PageEdits::template_edits`]).
@@ -651,12 +649,11 @@ impl JsRunner {
             icon_versions: Default::default(),
             layers: Vec::new(),
         };
-        // Once XFA owns the form, the PDF container's scripts belong to its fallback view.
-        // Keep them in the file and in Document JavaScripts, but do not initialize an
-        // AcroForm context with them: a viewer-compatibility alert would be misleading.
-        // Packets alone are not enough: static XFA and an unlaid-out shell keep their scripts.
-        let xfa_active = xfa && pdfcraft_xfa::existing_layout(cos).is_some();
-        let doc_scripts = if xfa_active { Vec::new() } else { pdfcraft_forms::document_scripts(cos) };
+        // A form an earlier PdfCraft laid out from its XFA template keeps the PDF container's
+        // scripts for the fallback view (a viewer-compatibility alert, say): they stay in the
+        // file and in Document JavaScripts, but do not initialize the realm of the laid-out form.
+        let laid_out = pdfcraft_forms::xfa::xfa_shape(cos).is_some_and(|s| s.laid_out);
+        let doc_scripts = if laid_out { Vec::new() } else { pdfcraft_forms::document_scripts(cos) };
         JsRunner {
             doc,
             doc_scripts,
@@ -938,25 +935,6 @@ impl crate::Document {
     }
 }
 
-/// When a signature field's XFA signing scripts run ([`Session::run_sign_event`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SignEvent {
-    /// Just before the field is signed (`preSign`): what it changes is signed too.
-    Before,
-    /// Once the field is signed (`postSign`).
-    After,
-}
-
-impl SignEvent {
-    /// The template's name for the event.
-    pub fn activity(self) -> &'static str {
-        match self {
-            SignEvent::Before => "preSign",
-            SignEvent::After => "postSign",
-        }
-    }
-}
-
 /// Decide what becomes of what the document-level scripts showed and asked for when they ran
 /// inside another script's run ([`Outcome::initial`]): a
 /// retained realm runs them in the first script after it starts, which is the first script the
@@ -1118,11 +1096,10 @@ impl Session {
         self.docs.iter_mut().find(|d| d.id == id).map(|d| std::mem::take(&mut d.js_output)).unwrap_or_default()
     }
 
-    /// Widget `widget` of field `name` in document `id` gained or lost focus: on a laid-out XFA form,
-    /// run the field's `enter` or `exit` scripts, as one undoable edit when they change something
-    /// (and none when they don't). An exit that the field's new value already ran (the value's
-    /// change runs it) isn't run a second time. Returns whether the document changed; what the
-    /// scripts showed or asked for is in [`Session::take_js_output`].
+    /// Widget `widget` of field `name` in document `id` gained or lost focus: run the widget's
+    /// On Focus or On Blur JavaScript ([`Session::field_trigger`]), as one undoable edit when it
+    /// changes something (and none when it doesn't). Returns whether the document changed; what
+    /// the scripts showed or asked for is in [`Session::take_js_output`].
     pub fn field_focus(&mut self, id: DocId, name: &str, widget: usize, focus: FieldFocus) -> Result<bool, EditError> {
         self.field_focus_target(id, name, None, widget, focus)
     }
@@ -1133,39 +1110,12 @@ impl Session {
         if self.js_off {
             return Ok(false);
         }
-        let doc = self.doc_mut(id)?;
-        let Some(tpl) = doc.xfa_template.clone().filter(|t| pdfcraft_xfa::has_focus_scripts(t)) else {
-            // An AcroForm widget's own On Focus / On Blur JavaScript (#269).
-            let trigger = match focus {
-                FieldFocus::Enter => pdfcraft_forms::Trigger::OnFocus,
-                FieldFocus::Exit => pdfcraft_forms::Trigger::OnBlur,
-            };
-            return self.field_trigger_target(id, name, target, widget, trigger);
+        // An AcroForm widget's own On Focus / On Blur JavaScript (#269).
+        let trigger = match focus {
+            FieldFocus::Enter => pdfcraft_forms::Trigger::OnFocus,
+            FieldFocus::Exit => pdfcraft_forms::Trigger::OnBlur,
         };
-        let Some(cos) = doc.editor.as_ref().map(|e| &e.cos) else { return Ok(false) };
-        let Some(som) = doc
-            .form
-            .iter()
-            .find(|f| f.name == name && target.is_none_or(|t| field_object_id(f.obj) == t))
-            .and_then(|f| crate::xfa::widget_som(cos, f, widget))
-        else {
-            return Ok(false);
-        };
-        let activity = match focus {
-            FieldFocus::Enter => "enter",
-            FieldFocus::Exit => "exit",
-        };
-        if !crate::xfa::has_event(cos, &tpl, &som, activity) {
-            doc.xfa_exited.remove(&som);
-            return Ok(false);
-        }
-        // Gaining focus starts afresh; losing it runs the exit unless the change just did.
-        if doc.xfa_exited.remove(&som) && focus == FieldFocus::Exit {
-            return Ok(false);
-        }
-        let before = doc.generation;
-        self.apply(id, Edit::XfaEvent { som, activity: activity.into() })?;
-        Ok(self.get(id).is_some_and(|d| d.generation != before))
+        self.field_trigger_target(id, name, target, widget, trigger)
     }
 
     /// Widget `widget` (0-based) of AcroForm field `name` in document `id` saw `trigger`: the
@@ -1177,8 +1127,7 @@ impl Session {
     /// Returns whether the document changed; what the script showed or asked for is in
     /// [`Session::take_js_output`]. Focus scripts run around what the reader does, so they may not
     /// print, open Save As or show a panel; Mouse Down and Mouse Up come from a click and may.
-    /// Nothing runs on an XFA form (its own events run instead), with JavaScript off, or for a
-    /// widget with no JavaScript for the trigger.
+    /// Nothing runs with JavaScript off, or for a widget with no JavaScript for the trigger.
     ///
     /// Mouse Enter and Mouse Exit are refused: the pointer passing over a widget asks for
     /// nothing, and a document's scripts never run on their own (`why/live-scripts-off.md`).
@@ -1204,9 +1153,6 @@ impl Session {
             return Ok(false);
         }
         let doc = self.get(id).ok_or(EditError::NoDocument)?;
-        if doc.info.xfa.is_some() {
-            return Ok(false);
-        }
         let Some(cos) = doc.editor.as_ref().map(|e| &e.cos) else { return Ok(false) };
         let field = doc
             .form
@@ -1257,37 +1203,6 @@ impl Session {
         Ok(doc.generation != before)
     }
 
-    /// Run signature field `field`'s XFA signing scripts for `event` in document `id`: `preSign`
-    /// before it is signed, `postSign` after, as one undoable step, as a form's signing events run
-    /// (DA 31's dates the signature and locks the date). `Ok(false)`, with nothing changed, when
-    /// there are none: not a laid-out XFA form, JavaScript off, no such field, or no such script.
-    /// What the scripts said or asked for is in [`Session::take_js_output`].
-    pub fn run_sign_event(&mut self, id: DocId, field: &str, event: SignEvent) -> Result<bool, EditError> {
-        if self.get(id).is_none() {
-            return Err(EditError::NoDocument);
-        }
-        let Some(som) = self.sign_event_som(id, field, event) else { return Ok(false) };
-        self.apply(id, Edit::XfaEvent { som, activity: event.activity().into() })?;
-        Ok(true)
-    }
-
-    /// Whether signature field `field` of document `id` has XFA signing scripts for `event` that
-    /// [`Session::run_sign_event`] would run, without running them.
-    pub fn sign_event_scripted(&self, id: DocId, field: &str, event: SignEvent) -> bool {
-        self.sign_event_som(id, field, event).is_some()
-    }
-
-    /// The SOM path of signature field `field` when it has scripts for `event` to run.
-    fn sign_event_som(&self, id: DocId, field: &str, event: SignEvent) -> Option<String> {
-        if self.js_off {
-            return None;
-        }
-        let doc = self.get(id)?;
-        let (tpl, editor) = (doc.xfa_template.as_ref()?, doc.editor.as_ref()?);
-        let f = doc.form.iter().find(|f| f.name == field)?;
-        crate::xfa::scripted_som(&editor.cos, tpl, f, event.activity())
-    }
-
     /// Run `script` in document `id`, for a button (`target`: the field, event "Mouse Up") or
     /// the console (no target). Field changes and `resetForm` are applied as one undoable step;
     /// everything else the script asked for is returned.
@@ -1328,7 +1243,7 @@ impl Session {
         refused.map_or(Ok(outcome), Err)
     }
 
-    /// Route generated XFA clicks to the XFA engine, or run a synchronous AcroForm job and apply its outcome.
+    /// Run a synchronous AcroForm job and apply its outcome.
     fn run_javascript_job(
         &mut self,
         id: DocId,
@@ -1344,26 +1259,6 @@ impl Session {
         let doc = self.get(id).ok_or(EditError::NoDocument)?;
         let cos = doc.editor.as_ref().map(|e| e.cos.clone()).ok_or_else(|| EditError::ReadOnly(doc.read_only_reason.clone().unwrap_or_default()))?;
         validate_script_target(target, target_id, &doc.form)?;
-        // A button PdfCraft generated from an XFA template runs its XFA click script.
-        if let Some(t) = target
-            && event_name.is_none_or(|n| n == "Mouse Up")
-            && let Some(tpl) = doc.xfa_template.clone()
-            && let Some(field) = doc.form.iter().find(|f| f.name == t && target_id.is_none_or(|id| field_object_id(f.obj) == id))
-            && field.kind == crate::FormFieldKind::PushButton
-            && let Some(som) = crate::xfa::clickable_som(&cos, &tpl, field)
-        {
-            // The click returns only the output of its own edit; output from opening or from earlier edits stays.
-            let ((), out) = self.with_own_js_output(id, |s| s.apply(id, Edit::XfaEvent { som, activity: "click".into() }))?;
-            let outcome = Outcome {
-                rc: true,
-                alerts: out.alerts,
-                console: out.console,
-                requests: out.requests,
-                error: out.errors.first().cloned(),
-                ..Default::default()
-            };
-            return Ok(Applied { outcome, refused: None });
-        }
         let mut runner = JsRunner::new(&cos, &doc.name, self.field_highlight);
         crate::script_view::tell_view(doc, &mut runner.doc);
         let fields = pdfcraft_forms::fields(&cos);
@@ -1763,16 +1658,26 @@ impl Session {
 mod review_tests {
     use super::*;
 
-    /// A click returns its own alert when the output waiting in the document is full, and the
+    /// One blank page.
+    fn page() -> std::sync::Arc<Vec<u8>> {
+        std::sync::Arc::new(
+            pdfcraft_testkit::Pdf::new()
+                .obj("<< /Type /Catalog /Pages 2 0 R >>")
+                .obj("<< /Type /Pages /Kids [3 0 R] /Count 1 >>")
+                .obj("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>")
+                .build(),
+        )
+    }
+
+    /// A script returns its own alert when the output waiting in the document is full, and the
     /// waiting output stays.
     #[test]
-    fn a_click_returns_its_alert_when_the_waiting_output_is_full() {
+    fn a_script_returns_its_alert_when_the_waiting_output_is_full() {
         let mut s = Session::new();
-        let pdf = pdfcraft_xfa::fixtures::shell(&pdfcraft_xfa::fixtures::scripted_template());
-        let id = s.open("xfa.pdf", None, std::sync::Arc::new(pdf), None).unwrap();
+        let id = s.open("page.pdf", None, page(), None).unwrap();
         s.take_js_output(id);
         s.docs.iter_mut().find(|d| d.id == id).unwrap().js_output.alert(vec![Message::plain("waiting"); MAX_ALERTS]);
-        let o = s.run_javascript(id, "", Some("hello")).unwrap();
+        let o = s.run_javascript(id, "app.alert('Hello 2');", None).unwrap();
         assert_eq!(o.alerts.iter().map(|a| a.text.as_str()).collect::<Vec<_>>(), ["Hello 2"]);
         let out = s.take_js_output(id);
         assert_eq!(out.alerts, vec![Message::plain("waiting"); MAX_ALERTS]);
@@ -1783,8 +1688,7 @@ mod review_tests {
     #[test]
     fn output_limits_count_only_the_operations_own_output() {
         let mut s = Session::new();
-        let pdf = pdfcraft_xfa::fixtures::shell(&pdfcraft_xfa::fixtures::scripted_template());
-        let id = s.open("xfa.pdf", None, std::sync::Arc::new(pdf), None).unwrap();
+        let id = s.open("page.pdf", None, page(), None).unwrap();
         s.take_js_output(id);
         fn output(s: &mut Session, id: DocId) -> &mut JsOutput {
             &mut s.docs.iter_mut().find(|d| d.id == id).unwrap().js_output
@@ -1937,7 +1841,7 @@ mod caption_tests {
         let outcome = pdfcraft_js::run(
             "getField('go').buttonSetCaption('First');",
             &pdfcraft_js::Event::field("Mouse Up", "go", ""),
-            &pdfcraft_js::DocInfo { file_name: "buttons.pdf".into(), num_pages: 1, page: 0, info: vec![], xfa: false, ..Default::default() },
+            &pdfcraft_js::DocInfo { file_name: "buttons.pdf".into(), num_pages: 1, page: 0, info: vec![], ..Default::default() },
             &before,
             &[],
             Limits::default(),
