@@ -152,7 +152,6 @@ pub use platform::perf;
 #[cfg(not(target_arch = "wasm32"))]
 use platform::pickers;
 pub use platform::portable;
-#[cfg(not(target_arch = "wasm32"))]
 pub use platform::ui_scale;
 pub use platform::window_controls;
 #[cfg(test)]

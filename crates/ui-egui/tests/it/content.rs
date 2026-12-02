@@ -21,7 +21,17 @@ fn harness_bytes(bytes: Vec<u8>) -> Harness<'static, PdfCraftApp> {
 }
 
 fn harness_bytes_with_step_dt(bytes: Vec<u8>, step_dt: f32) -> Harness<'static, PdfCraftApp> {
-    let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).with_step_dt(step_dt).build_eframe(move |_cc| {
+    build(Harness::builder(), bytes, step_dt)
+}
+
+/// For text in a script no interface font has (Arabic without craft-fonts): mPDF reads no font
+/// installed on the machine, so such text is drawn as boxes, which this harness allows.
+fn harness_allowing_boxes() -> Harness<'static, PdfCraftApp> {
+    build(Harness::builder().allow_missing_glyphs(), include_bytes!("../data/form.pdf").to_vec(), 0.25)
+}
+
+fn build(builder: egui_kittest::HarnessBuilder<PdfCraftApp>, bytes: Vec<u8>, step_dt: f32) -> Harness<'static, PdfCraftApp> {
+    let mut h = builder.with_size(egui::vec2(1400.0, 900.0)).with_step_dt(step_dt).build_eframe(move |_cc| {
         let mut app = PdfCraftApp::new();
         app.set_option("language", "en").unwrap();
         app.open_bytes("form.pdf", None, bytes.clone()).unwrap();
@@ -76,7 +86,7 @@ fn texts(h: &Harness<'static, PdfCraftApp>) -> Vec<String> {
 fn text_tool_drafts_grow_for_latin_and_arabic() {
     let _gpu = gpu();
     for text in ["Wide words ".repeat(8), "سلام عليكم ".repeat(8)] {
-        let mut h = harness();
+        let mut h = harness_allowing_boxes();
         assert!(h.state_mut().execute("edit.text"));
         h.run_steps(2);
         let point = at(&h, 40.0, 300.0);

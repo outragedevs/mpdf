@@ -20,7 +20,17 @@ trailer << /Root 1 0 R >>
 %%EOF";
 
 fn harness(setup: impl FnOnce(&mut PdfCraftApp) + 'static) -> Harness<'static, PdfCraftApp> {
-    let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_eframe(move |_cc| {
+    build(Harness::builder(), setup)
+}
+
+/// For text in a script no interface font has (Arabic): mPDF reads no font installed on the
+/// machine, so such text is drawn as boxes, which this harness allows.
+fn harness_allowing_boxes(setup: impl FnOnce(&mut PdfCraftApp) + 'static) -> Harness<'static, PdfCraftApp> {
+    build(Harness::builder().allow_missing_glyphs(), setup)
+}
+
+fn build(builder: egui_kittest::HarnessBuilder<PdfCraftApp>, setup: impl FnOnce(&mut PdfCraftApp) + 'static) -> Harness<'static, PdfCraftApp> {
+    let mut h = builder.with_size(egui::vec2(1400.0, 900.0)).build_eframe(move |_cc| {
         let mut app = PdfCraftApp::new();
         app.set_option("language", "en").unwrap();
         setup(&mut app);
@@ -580,7 +590,7 @@ fn a_pane_closed_in_read_mode_stays_closed_when_leaving_it() {
 #[test]
 fn a_tab_with_an_arabic_file_name_keeps_its_logical_accessible_name() {
     let name = "واحد اثنين.pdf";
-    let mut h = harness(move |app| app.open_bytes(name, None, FIXTURE.to_vec()).expect("fixture opens"));
+    let mut h = harness_allowing_boxes(move |app| app.open_bytes(name, None, FIXTURE.to_vec()).expect("fixture opens"));
     let tab = h.get_by_label(name).rect();
     assert!(tab.width() > 64.0 && tab.height() > 0.0, "{tab:?}");
     // A name longer than the tab's 28-character limit is cut on a character boundary.

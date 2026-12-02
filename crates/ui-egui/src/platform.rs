@@ -12,6 +12,5 @@ pub mod perf;
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) mod pickers;
 pub mod portable;
-#[cfg(not(target_arch = "wasm32"))]
 pub mod ui_scale;
 pub mod window_controls;

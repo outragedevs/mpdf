@@ -6,7 +6,17 @@ use egui_kittest::Harness;
 use pdfcraft_ui_egui::PdfCraftApp;
 
 fn harness() -> Harness<'static, PdfCraftApp> {
-    let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_eframe(|_cc| {
+    build(Harness::builder())
+}
+
+/// For Japanese text without craft-fonts: mPDF reads no font installed on the machine, so such
+/// text is drawn as boxes, which this harness allows.
+fn harness_allowing_boxes() -> Harness<'static, PdfCraftApp> {
+    build(Harness::builder().allow_missing_glyphs())
+}
+
+fn build(builder: egui_kittest::HarnessBuilder<PdfCraftApp>) -> Harness<'static, PdfCraftApp> {
+    let mut h = builder.with_size(egui::vec2(1400.0, 900.0)).build_eframe(|_cc| {
         let mut app = PdfCraftApp::new();
         app.run_inline = true;
         app.set_option("language", "en").unwrap();
@@ -74,7 +84,7 @@ fn find_again_while_the_field_has_the_keyboard_selects_the_query() {
 #[test]
 fn find_again_while_composing_keeps_the_query() {
     for (field, open) in fields() {
-        let mut h = harness();
+        let mut h = harness_allowing_boxes();
         open(&mut h);
         h.run_steps(2);
         h.event(egui::Event::Text("cat".into()));
