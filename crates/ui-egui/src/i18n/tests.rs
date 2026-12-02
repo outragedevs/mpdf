@@ -810,3 +810,29 @@ fn every_reason_a_rename_is_refused_for_has_german_here() {
     let outside = dialog.split("mod tests {").next().unwrap_or_default();
     assert!(!outside.contains("RichText::new(e.to_string())") && !outside.contains("&e.to_string()"), "an engine error shown as it is");
 }
+
+/// A saved language mPDF no longer offers follows the operating system when mPDF offers its
+/// language, and otherwise Auto, which starts in the build's own language (German in mPDF); an
+/// unknown value is left to the caller.
+#[test]
+fn a_removed_saved_language_follows_the_operating_system() {
+    let env = |vars: &'static [(&'static str, &'static str)]| {
+        move || env_lang(move |name: &str| vars.iter().find(|(k, _)| *k == name).map(|(_, v)| v.to_string()))
+    };
+    assert_eq!(migrate_removed("ja", env(&[("LANG", "ja_JP.UTF-8")])), Some(AUTO), "an OS language mPDF doesn't offer: Auto");
+    assert_eq!(migrate_removed("FR", env(&[])), Some(AUTO));
+    assert_eq!(migrate_removed("ja", env(&[("LANG", "en_US.UTF-8")])), Some("en"));
+    assert_eq!(migrate_removed("xx", env(&[("LANG", "en_US.UTF-8")])), None, "not a language PdfCraft offered");
+    assert_eq!(migrate_removed("de", env(&[("LANG", "en_US.UTF-8")])), None, "still offered");
+    // Under unit tests the OS language is unknown, so restoring gives Auto.
+    let mut app = crate::PdfCraftApp::default();
+    app.set_option("language", "en").unwrap();
+    app.restore(r#"{"language":"ja"}"#);
+    assert_eq!(app.language, AUTO);
+    app.set_option("language", "en").unwrap();
+    app.restore(r#"{"language":"xx"}"#);
+    assert_eq!(app.language, "en", "an unknown value keeps the current setting");
+    needs_catalogs!();
+    assert_eq!(migrate_removed("ja", env(&[("LANG", "pl_PL.UTF-8")])), Some("pl"), "a Polish system gets Polish");
+    assert_eq!(migrate_removed("zh-hans", env(&[("LC_ALL", "de_AT.UTF-8")])), Some("de"));
+}

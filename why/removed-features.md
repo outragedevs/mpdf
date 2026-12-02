@@ -67,8 +67,9 @@ the automation tools, the tests and the parity claims. Removed so far:
   reworked.
 - **Interface languages other than English, German and Polish.** The build embeds only the
   German and Polish catalogs of craft-i18n, and Preferences offers Auto, English, Deutsch and
-  Polski. A settings file that names another language (one PdfCraft wrote) follows the system
-  language; setting one through the control channel is refused with the list of codes. Right-to-left
+  Polski. A settings file that names another language (one PdfCraft wrote) changes to the
+  operating system's language when that is English, German or Polish, and otherwise to Auto,
+  which starts in German; setting one through the control channel is refused with the list of codes. Right-to-left
   interface handling for Arabic, Kurdish and Persian labels and the Turkish case rules went with
   them. Dates in form fields keep all their languages (Preferences ▸ Date format ▸ Language), and
   right-to-left file names and document text still lay out correctly.

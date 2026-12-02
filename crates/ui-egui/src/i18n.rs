@@ -269,8 +269,45 @@ pub fn system_lang() -> Lang {
 }
 
 fn detect_system_lang() -> Lang {
+    detect_os_lang().unwrap_or(Lang::EN)
+}
+
+/// The interface languages PdfCraft offered that mPDF doesn't (why/removed-features.md): a
+/// settings file can still name one.
+const REMOVED_LANGUAGES: [&str; 33] = [
+    "ja", "zh-hans", "zh-hant", "cs", "pt-br", "es", "fr", "ru", "kk", "bg", "te", "hu", "uk", "it", "ar", "ckb", "fa", "sl", "bs", "el", "tr", "lt",
+    "id", "vi", "fi", "nb", "sq", "th", "ca", "ro", "lo", "hi", "ko",
+];
+
+/// The `language` preference that replaces a saved language mPDF no longer offers: the
+/// operating system's language when it is one mPDF offers, else [`AUTO`], which starts in the
+/// build's own language (German in mPDF). `None` when `saved` isn't such a language, so the
+/// caller keeps the current setting as for any unknown value.
+pub fn migrated_pref(saved: &str) -> Option<&'static str> {
+    migrate_removed(saved, || {
+        // Under unit tests the system language is English, whatever the developer's locale is.
+        if cfg!(test) {
+            return None;
+        }
+        static OS: OnceLock<Option<Lang>> = OnceLock::new();
+        *OS.get_or_init(detect_os_lang)
+    })
+}
+
+/// [`migrated_pref`] with the operating system's language from `os`.
+fn migrate_removed(saved: &str, os: impl FnOnce() -> Option<Lang>) -> Option<&'static str> {
+    let saved = saved.trim();
+    if !REMOVED_LANGUAGES.iter().any(|code| code.eq_ignore_ascii_case(saved)) {
+        return None;
+    }
+    Some(os().map_or(AUTO, Lang::code))
+}
+
+/// The operating system's language when mPDF offers it: the locale variables, then the macOS
+/// preferred-languages list or the Windows display languages.
+fn detect_os_lang() -> Option<Lang> {
     if let Some(l) = env_lang(|var| std::env::var(var).ok()) {
-        return l;
+        return Some(l);
     }
     // Apps started from the Finder don't inherit LANG: use the macOS preferred-languages list.
     // The absolute path keeps a `defaults` earlier on PATH from running; any failure means English.
@@ -279,13 +316,13 @@ fn detect_system_lang() -> Lang {
         && out.status.success()
         && let Some(l) = first_supported(&String::from_utf8_lossy(&out.stdout))
     {
-        return l;
+        return Some(l);
     }
     #[cfg(target_os = "windows")]
     if let Some(l) = windows_ui_language().as_deref().and_then(first_supported) {
-        return l;
+        return Some(l);
     }
-    Lang::EN
+    None
 }
 
 /// The language the locale variables name, `LC_ALL` first, then `LC_MESSAGES`, then `LANG`;
