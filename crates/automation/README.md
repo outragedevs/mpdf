@@ -188,9 +188,10 @@ runs that command through its existing headless tool: include `doc` and other to
 ignored with a `warnings` array; required values and paths still go through the original validation. An
 option mPDF removed (an OCR `engine` other than the built-in one or a `strategy` that combines
 engines, `doc_print`'s app-managed colour options, `doc_export_office`'s `html_mode` other than
-`rich` or for an HTML file) is refused by name before anything runs (an old default that meant
-what mPDF still does, such as `strategy "primary"` or `rendering_intent "relative"`, is accepted
-and left out), through `command_run`, MCP `tools/call` and a direct call alike (`src/retired.rs`); `engine
+`rich` or for an HTML file) is refused by name before anything runs (exactly the values the old
+parsers read as what mPDF still does are accepted and left out, compared as they compared them:
+`engine "ocrs"` and `strategy "primary"`, `"primary-only"` or `"primary_only"` trimmed in any case,
+`color_management "printer"` and `html_mode "rich"` as written), through `command_run`, MCP `tools/call` and a direct call alike (`src/retired.rs`); `engine
 "auto"` is refused too, as Automatic used Tesseract to check weak text.
 
 `command_batch {steps: [{id, params?}], stop_on_error?}` returns `completed`, `failed`, and per-step

@@ -320,7 +320,7 @@ pub(crate) fn body(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: &Tokens) -> bool
 }
 
 /// Draw the custom-action editor: name, description and ordered steps; Save stays disabled until the name is
-/// unique and non-empty and at least one step exists.
+/// unique and non-empty and, for a new action, at least one step exists.
 fn edit_body(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: &Tokens) -> bool {
     let Some((original, a)) = app.wizard.editing.as_mut() else { return false };
     ui.label(egui::RichText::new(if original.is_some() { tl!("Edit Action") } else { tl!("New Action") }).font(theme::semibold(18.0)));
@@ -394,9 +394,10 @@ fn edit_body(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: &Tokens) -> bool {
         ui.label(egui::RichText::new(tl!("An action with this name already exists.")).small().color(t.text_muted));
     }
     let (mut done, mut cancel) = (false, false);
-    // A saved action holding only steps mPDF no longer has saves too, so removing one of them
-    // sticks; it stays unable to start until it has a step to run.
-    let ok = !name.is_empty() && !taken && !a.steps.is_empty();
+    // A saved action holding only steps mPDF no longer has saves too, even once the last of them
+    // is removed, so removing one sticks; it stays unable to start until it has a step to run.
+    // A new action needs a step.
+    let ok = !name.is_empty() && !taken && (!a.steps.is_empty() || original.is_some());
     ui.horizontal(|ui| {
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if ui.add_enabled_ui(ok, |ui| widgets::pill_button(ui, tl!("Save"), true)).inner.clicked() {

@@ -267,6 +267,44 @@ fn an_action_of_removed_steps_saves_when_one_is_removed() {
     assert_eq!(old.steps, [Step::Dropped { id: "future_step".into(), arg: "x".into() }]);
 }
 
+/// A saved action whose only step mPDF no longer has saves once that step is removed, empty, and
+/// still doesn't start; a new action still needs a step before it saves.
+#[test]
+fn an_action_saves_empty_after_its_last_removed_step_goes() {
+    let mut app = PdfCraftApp::new();
+    let mut saved: serde_json::Value = serde_json::from_str(&app.persist()).unwrap();
+    saved["actions"] = serde_json::json!([{ "name": "Old form", "description": "", "steps": [["detect_form_fields", ""]] }]);
+    app.restore(&saved.to_string());
+    let restored = app.persist();
+    let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_eframe(move |_cc| {
+        let mut app = PdfCraftApp::new();
+        app.restore(&restored);
+        app.set_option("language", "en").unwrap();
+        app
+    });
+    h.run_steps(2);
+    assert!(h.state_mut().execute("actions.wizard"));
+    h.state_mut().wizard.selected = Some("Old form".into());
+    h.run_steps(3);
+    h.get_by_label("Edit…").click();
+    h.run_steps(3);
+    h.get_by_label("Remove").click();
+    h.run_steps(3);
+    assert!(!h.get_by_label("Save").accesskit_node().is_disabled(), "the removal can be saved");
+    h.get_by_label("Save").click();
+    h.run_steps(3);
+    assert!(h.state().wizard.editing.is_none(), "saved");
+    assert!(h.get_by_label("Start").accesskit_node().is_disabled(), "nothing to run");
+    let mut fresh = PdfCraftApp::new();
+    fresh.restore(&h.state().persist());
+    assert!(fresh.custom_actions[0].steps.is_empty(), "{:?}", fresh.custom_actions[0].steps);
+    // A new action with no steps can't be saved.
+    h.state_mut().wizard.editing =
+        Some((None, pdfcraft_engine::actions::Action { name: "Fresh".into(), description: String::new(), steps: Vec::new(), builtin: false }));
+    h.run_steps(3);
+    assert!(h.get_by_label("Save").accesskit_node().is_disabled());
+}
+
 /// The summary of a run of an action that lost a step names the step it skipped.
 #[test]
 fn the_run_summary_names_skipped_steps() {

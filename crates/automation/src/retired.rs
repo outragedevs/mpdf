@@ -10,12 +10,15 @@ use crate::ToolError;
 type Condition = fn(&Map<String, Value>) -> bool;
 
 /// A removed argument of a tool: its name, the values that still mean what mPDF does (accepted
-/// and left out; empty when no value is), and why it went. `still` holds strings as written
-/// (compared trimmed, in any case) and `true`/`false` for a boolean.
+/// and left out; empty when no value is), and why it went. `still` is exactly the string values
+/// the tool's parser before the removal read as what mPDF still does, compared as that parser
+/// compared them (`exact`, or trimmed in any case); any other value or JSON type is refused.
 struct Retired {
     tools: &'static [&'static str],
     arg: &'static str,
     still: &'static [&'static str],
+    /// The old parser compared the value as written, not trimmed and lowercased.
+    exact: bool,
     /// Whether the call's other arguments let a `still` value pass (`None`: always).
     when: Option<Condition>,
     why: &'static str,
@@ -35,21 +38,26 @@ const RETIRED: &[Retired] = &[
         tools: OCR_TOOLS,
         arg: "engine",
         still: &["ocrs"],
+        exact: false,
         when: None,
         why: "the Tesseract engine was removed from mPDF, and with it Automatic (auto), which used Tesseract to check text the built-in engine read poorly; text is recognized with the built-in engine alone: pass engine \"ocrs\" or leave engine out",
     },
     Retired {
         tools: OCR_TOOLS,
         arg: "strategy",
-        // The first engine alone, the default with the built-in engine.
-        still: &["primary"],
+        // The first engine alone, the default with the built-in engine, under each name the old
+        // parser took for it (trimmed, any case).
+        still: &["primary", "primary-only", "primary_only"],
+        exact: false,
         when: None,
         why: "combining OCR engines was removed from mPDF with the Tesseract engine; pass strategy \"primary\" or leave strategy out",
     },
     Retired {
         tools: &["doc_print"],
         arg: "color_management",
+        // The old parser matched "printer" as written.
         still: &["printer"],
+        exact: true,
         when: None,
         why: "app-managed print colour was removed from mPDF; the printer manages colour, so leave color_management out",
     },
@@ -57,38 +65,43 @@ const RETIRED: &[Retired] = &[
         tools: &["doc_print"],
         arg: "color_profile",
         still: &[],
+        exact: false,
         when: None,
         why: "app-managed print colour was removed from mPDF; leave color_profile out",
     },
     Retired {
         tools: &["doc_print"],
         arg: "rendering_intent",
-        // The old default, which applied only to app-managed colour.
-        still: &["relative"],
+        // Refused with the printer managing colour already ("needs color_management app").
+        still: &[],
+        exact: false,
         when: None,
         why: "app-managed print colour was removed from mPDF; leave rendering_intent out",
     },
     Retired {
         tools: &["doc_print"],
         arg: "black_point_compensation",
-        // The old default, which applied only to app-managed colour.
-        still: &["true"],
+        // Refused with the printer managing colour already ("needs color_management app").
+        still: &[],
+        exact: false,
         when: None,
         why: "app-managed print colour was removed from mPDF; leave black_point_compensation out",
     },
     Retired {
         tools: &["doc_print"],
         arg: "driver_color_off",
-        // Unset meant false; it mattered only with app-managed colour.
-        still: &["false"],
+        // Refused with the printer managing colour already ("needs color_management app").
+        still: &[],
+        exact: false,
         when: None,
         why: "app-managed print colour was removed from mPDF; leave driver_color_off out",
     },
     Retired {
         tools: &["doc_export_office"],
         arg: "html_mode",
-        // The old default, which Word and RTF exports ignored.
+        // The old default, which Word and RTF exports ignored; matched as written.
         still: &["rich"],
+        exact: true,
         when: Some(not_html),
         why: "export to HTML was removed from mPDF; export to a .docx or .rtf file, with html_mode \"rich\" or left out",
     },
@@ -100,15 +113,10 @@ pub(crate) fn check(tool: &str, args: &mut Map<String, Value>) -> Result<bool, T
     let mut removed = false;
     for r in RETIRED.iter().filter(|r| r.tools.contains(&tool)) {
         let Some(value) = args.get(r.arg) else { continue };
-        // Read as the tools read it before the removal: spaces around it trimmed, any case
-        // (" OCRS "); a boolean as `true` or `false`.
-        let text = match value {
-            Value::String(v) => Some(v.trim()),
-            Value::Bool(true) => Some("true"),
-            Value::Bool(false) => Some("false"),
-            _ => None,
-        };
-        if text.is_some_and(|v| r.still.iter().any(|s| v.eq_ignore_ascii_case(s))) && r.when.is_none_or(|when| when(args)) {
+        // Read as the tool read it before the removal: as written, or trimmed in any case
+        // (" OCRS "). Only a string can pass: the old parsers took no other type.
+        let still = value.as_str().is_some_and(|v| r.still.iter().any(|s| if r.exact { v == *s } else { v.trim().eq_ignore_ascii_case(s) }));
+        if still && r.when.is_none_or(|when| when(args)) {
             args.remove(r.arg);
             removed = true;
             continue;
@@ -156,25 +164,42 @@ mod tests {
         assert_eq!(args.len(), 2);
     }
 
-    /// The old defaults of removed arguments still mean what mPDF does: accepted and left out,
-    /// written any way the tools read them; every other value is refused.
+    /// Exactly the values the parsers before the removals read as what mPDF still does are
+    /// accepted and left out, compared as those parsers compared them (OCR: trimmed, any case;
+    /// colour management and the HTML mode: as written); every other value or JSON type is
+    /// refused, including the print-colour options the old parser refused without app colour.
     #[test]
-    fn old_defaults_of_removed_arguments_are_accepted() {
+    fn the_old_parsers_accepted_values_are_accepted_and_nothing_else() {
         for (tool, args, accepted) in [
+            ("ocr_recognize", json!({"engine": "ocrs"}), true),
+            ("ocr_recognize", json!({"engine": " OcRs\t"}), true),
+            ("ocr_recognize", json!({"engine": "automatic"}), false),
+            ("ocr_recognize", json!({"engine": "ensemble"}), false),
+            ("ocr_recognize", json!({"engine": true}), false),
+            ("ocr_words", json!({"strategy": "primary"}), true),
+            ("ocr_words", json!({"strategy": " Primary-Only "}), true),
+            ("ocr_words", json!({"strategy": "PRIMARY_ONLY"}), true),
+            ("ocr_words", json!({"strategy": "primary only"}), false),
+            ("ocr_words", json!({"strategy": "confidence-weighted"}), false),
+            ("ocr_words", json!({"strategy": "vote"}), false),
+            ("ocr_words", json!({"strategy": 1}), false),
+            ("doc_print", json!({"color_management": "printer"}), true),
+            ("doc_print", json!({"color_management": " printer"}), false),
+            ("doc_print", json!({"color_management": "Printer"}), false),
+            ("doc_print", json!({"color_management": "app"}), false),
+            ("doc_print", json!({"color_profile": "sRGB"}), false),
+            ("doc_print", json!({"rendering_intent": "relative"}), false),
+            ("doc_print", json!({"black_point_compensation": true}), false),
+            ("doc_print", json!({"black_point_compensation": "true"}), false),
+            ("doc_print", json!({"driver_color_off": false}), false),
+            ("doc_print", json!({"driver_color_off": "false"}), false),
             ("doc_export_office", json!({"path": "out.docx", "html_mode": "rich"}), true),
-            ("doc_export_office", json!({"path": "out.RTF", "html_mode": " RICH "}), true),
+            ("doc_export_office", json!({"path": "out.RTF", "html_mode": "rich"}), true),
+            ("doc_export_office", json!({"path": "out.docx", "html_mode": " rich"}), false),
+            ("doc_export_office", json!({"path": "out.docx", "html_mode": "Rich"}), false),
             ("doc_export_office", json!({"path": "out.docx", "html_mode": "simple"}), false),
             ("doc_export_office", json!({"path": "out.html", "html_mode": "rich"}), false),
             ("doc_export_office", json!({"path": "out.HTM", "html_mode": "rich"}), false),
-            ("doc_print", json!({"rendering_intent": "Relative"}), true),
-            ("doc_print", json!({"rendering_intent": "perceptual"}), false),
-            ("doc_print", json!({"black_point_compensation": true}), true),
-            ("doc_print", json!({"black_point_compensation": false}), false),
-            ("doc_print", json!({"driver_color_off": false}), true),
-            ("doc_print", json!({"driver_color_off": true}), false),
-            ("doc_print", json!({"color_management": " Printer "}), true),
-            ("doc_print", json!({"color_management": "app"}), false),
-            ("doc_print", json!({"color_profile": "sRGB"}), false),
         ] {
             let mut map = args.as_object().cloned().unwrap_or_default();
             let result = check(tool, &mut map);

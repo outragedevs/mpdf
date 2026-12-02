@@ -14339,14 +14339,15 @@ fn removed_options_are_refused_before_running() {
     std::fs::remove_file(dir.join("a.docx")).unwrap();
     let exported = ok(&mut a, "command_run", run("export.docx", json!({"doc": doc, "path": "a.docx", "html_mode": "rich"})));
     assert!(dir.join("a.docx").exists() && exported.get("warnings").is_none(), "{exported}");
-    ok(&mut a, "doc_export_office", json!({"doc": doc, "path": "a.rtf", "html_mode": " Rich "}));
+    ok(&mut a, "doc_export_office", json!({"doc": doc, "path": "a.rtf", "html_mode": "rich"}));
     assert!(dir.join("a.rtf").exists());
-    ok(
-        &mut a,
-        "doc_print",
-        json!({"doc": doc, "path": "q.pdf", "rendering_intent": "relative", "black_point_compensation": true, "driver_color_off": false}),
-    );
-    assert!(dir.join("q.pdf").exists());
+    // What the old parsers refused stays refused: a colour option without app colour, a value
+    // written differently from how they matched it.
+    says(err(&mut a, "doc_print", json!({"doc": doc, "path": "q.pdf", "rendering_intent": "relative"})), "rendering_intent");
+    says(err(&mut a, "doc_print", json!({"doc": doc, "path": "q.pdf", "driver_color_off": false})), "driver_color_off");
+    says(err(&mut a, "doc_print", json!({"doc": doc, "path": "q.pdf", "color_management": "Printer"})), "color_management");
+    says(err(&mut a, "doc_export_office", json!({"doc": doc, "path": "b.docx", "html_mode": " Rich "})), "html_mode");
+    assert!(!dir.join("q.pdf").exists() && !dir.join("b.docx").exists());
 }
 
 /// Over MCP's own tools/call, as in every other route: a removed option is refused by name as a
@@ -14364,7 +14365,7 @@ fn mcp_refuses_removed_options_by_name_and_keeps_unknown_keys_invalid() {
     let auto_engine = rpc(&mut s, 3, "tools/call", json!({"name": "ocr_recognize", "arguments": {"doc": doc, "engine": "auto"}}));
     assert!(auto_engine["result"]["content"][0]["text"].as_str().unwrap().contains("Automatic"), "{auto_engine}");
     let printed =
-        rpc(&mut s, 4, "tools/call", json!({"name": "doc_print", "arguments": {"doc": doc, "path": "p.pdf", "color_management": "Printer"}}));
+        rpc(&mut s, 4, "tools/call", json!({"name": "doc_print", "arguments": {"doc": doc, "path": "p.pdf", "color_management": "printer"}}));
     assert_eq!(printed["result"]["isError"], false, "{printed}");
     let unknown = rpc(&mut s, 5, "tools/call", json!({"name": "doc_print", "arguments": {"doc": doc, "path": "p.pdf", "colour": 1}}));
     assert_eq!(unknown["error"]["code"], -32602, "{unknown}");
