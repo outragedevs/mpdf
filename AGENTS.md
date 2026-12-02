@@ -33,11 +33,9 @@ disagree, this section wins.
   console, the `js_*` tools) run. The document-level scripts run inside the first of those,
   because buttons and calculations call what they define; they get none of that script's rights:
   they may change the form and nothing else, and what they show or ask of the viewer goes to the
-  console (`settle_initializer` in `crates/engine/src/js.rs`). The one deliberate exception is an
-  XFA form's opening scripts (`xfa::on_open` in `crates/engine/src/open.rs`), because the form is
-  not laid out or filled correctly without them: only the main JavaScript switch stops them, they
-  change the form alone, and their message boxes, beep and highlight setting go to the console
-  (`why/live-scripts-off.md`).
+  console (`settle_initializer` in `crates/engine/src/js.rs`). There is no exception: mPDF does
+  not support XFA forms, so it neither lays one out nor runs its scripts, and keeps its packets as
+  they are (`why/live-scripts-off.md`, `why/xfa-forms-cut.md`).
 
 ## House rules
 
