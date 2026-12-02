@@ -364,7 +364,8 @@ impl Document {
         if img.is_form {
             return Err("grouped Form artwork is not a bitmap; Save Image As is only available for raster images".into());
         }
-        pdfcraft_create::image_file(&editor.cos, img.object.ok_or("the image has no object")?)
+        let object = img.object.ok_or("the image has no object")?;
+        pdfcraft_create::page_image_file_within(&editor.cos, page, object, &mut pdfcraft_cos::ImageBudget::new(&editor.cos))
     }
 
     /// Edit text: whether grouped artwork `index` on `page` (0-based, as [`Self::page_images`]

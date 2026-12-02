@@ -61,9 +61,9 @@ pub(crate) fn extract_images_within(doc: &Document, pages: &[usize], min_side: u
         let Some(page) = all.get(p) else { continue };
         let mut refs = Vec::new();
         if let Some(res) = page.dict.get(b"Resources").map(|r| doc.resolve(r)).and_then(|r| r.as_dict().cloned()) {
-            collect(doc, &res, 0, &mut HashSet::new(), &mut refs);
+            collect(doc, &res, &[], 0, &mut HashSet::new(), &mut refs);
         }
-        for r in refs {
+        for (r, context) in refs {
             if !seen.insert(r) {
                 continue;
             }
@@ -77,7 +77,7 @@ pub(crate) fn extract_images_within(doc: &Document, pages: &[usize], min_side: u
                 out.skipped.push((p, r, "more images than one export can hold".into()));
                 continue;
             }
-            match image(doc, s, budget) {
+            match image(doc, s, &context, budget) {
                 Ok((extension, data)) => {
                     held = held.saturating_add(data.len());
                     out.images.push(ExtractedImage { page: p, object: r, width: w as u32, height: h as u32, extension, data });
@@ -89,39 +89,79 @@ pub(crate) fn extract_images_within(doc: &Document, pages: &[usize], min_side: u
     out
 }
 
-/// One image XObject as a file: JPEG as is, else PNG ("Save image as").
+/// One image XObject as a file: JPEG as is, else PNG ("Save image as"). Its named colour space
+/// and the default colour spaces are read in the resources of the first page that draws it.
 pub fn image_file(doc: &Document, image: ObjRef) -> Result<(&'static str, Vec<u8>), String> {
     image_file_within(doc, image, &mut ImageBudget::new(doc))
 }
 
 /// [`image_file`] within `budget`, for a caller making a file of many images.
 pub fn image_file_within(doc: &Document, image: ObjRef, budget: &mut ImageBudget) -> Result<(&'static str, Vec<u8>), String> {
+    image_file_drawn(doc, None, image, budget)
+}
+
+/// [`image_file`] for the image as page `page` (0-based) draws it: its colour space read in that
+/// page's resources.
+pub fn page_image_file_within(doc: &Document, page: usize, image: ObjRef, budget: &mut ImageBudget) -> Result<(&'static str, Vec<u8>), String> {
+    image_file_drawn(doc, Some(page), image, budget)
+}
+
+/// The file of `image` as drawn on `page` (the first page that draws it: `None`).
+fn image_file_drawn(doc: &Document, page: Option<usize>, image: ObjRef, budget: &mut ImageBudget) -> Result<(&'static str, Vec<u8>), String> {
     match &*doc.get(image) {
-        Object::Stream(s) if s.dict.name(b"Subtype") == Some(b"Image") => self::image(doc, s, budget),
+        Object::Stream(s) if s.dict.name(b"Subtype") == Some(b"Image") => {
+            // The resources matter only to a device space, which their default replaces.
+            let named = s.dict.get(b"ColorSpace").map(|c| doc.resolve(c)).is_some_and(|c| device_family(&c).is_some());
+            let context = if named { context_of(doc, page, image) } else { Vec::new() };
+            self::image(doc, s, &context, budget)
+        }
         _ => Err("not an image".into()),
     }
 }
 
-/// The image XObjects reachable from `res`, through form XObjects, in resource order.
-fn collect(doc: &Document, res: &Dict, depth: usize, forms: &mut HashSet<ObjRef>, out: &mut Vec<ObjRef>) {
+/// The image XObjects reachable from `res`, through form XObjects, in resource order, each with
+/// the resources it is drawn with ([`Context`]); `outer` holds those of what draws `res`.
+fn collect(doc: &Document, res: &Dict, outer: &[Dict], depth: usize, forms: &mut HashSet<ObjRef>, out: &mut Vec<(ObjRef, Vec<Dict>)>) {
     if depth > 12 {
         return;
     }
+    let mut context = Vec::with_capacity(outer.len() + 1);
+    context.push(res.clone());
+    context.extend_from_slice(outer);
     let Some(xobjects) = res.get(b"XObject").map(|x| doc.resolve(x)).and_then(|x| x.as_dict().cloned()) else { return };
     for (_, v) in xobjects.iter() {
         let Some(r) = v.as_ref() else { continue };
         let obj = doc.get(r);
         let Object::Stream(s) = &*obj else { continue };
         match s.dict.name(b"Subtype") {
-            Some(b"Image") => out.push(r),
-            Some(b"Form") if forms.insert(r) => {
-                if let Some(inner) = s.dict.get(b"Resources").map(|x| doc.resolve(x)).and_then(|x| x.as_dict().cloned()) {
-                    collect(doc, &inner, depth + 1, forms, out);
-                }
-            }
+            Some(b"Image") => out.push((r, context.clone())),
+            Some(b"Form") if forms.insert(r) => match s.dict.get(b"Resources").map(|x| doc.resolve(x)).and_then(|x| x.as_dict().cloned()) {
+                Some(inner) => collect(doc, &inner, &context, depth + 1, forms, out),
+                // A form without resources of its own draws with those of what draws it.
+                None => collect(doc, &Dict::new(), &context, depth + 1, forms, out),
+            },
             _ => {}
         }
     }
+}
+
+/// The resources image `image` is drawn with on page `page`, or on the first page that draws it
+/// when `page` is `None` (none: it is drawn by no page's content, nor a form of it).
+fn context_of(doc: &Document, page: Option<usize>, image: ObjRef) -> Vec<Dict> {
+    let all = pdfcraft_model::pages(doc);
+    let pages: Vec<_> = match page {
+        Some(p) => all.get(p).into_iter().collect(),
+        None => all.iter().collect(),
+    };
+    for page in pages {
+        let Some(res) = page.dict.get(b"Resources").map(|r| doc.resolve(r)).and_then(|r| r.as_dict().cloned()) else { continue };
+        let mut found = Vec::new();
+        collect(doc, &res, &[], 0, &mut HashSet::new(), &mut found);
+        if let Some((_, context)) = found.into_iter().find(|(r, _)| *r == image) {
+            return context;
+        }
+    }
+    Vec::new()
 }
 
 fn filters(s: &Stream) -> Vec<Vec<u8>> {
@@ -148,7 +188,7 @@ fn decoded(doc: &Document, s: &Stream, budget: &mut ImageBudget) -> Result<Vec<u
 /// written as is only where a decoder reading the file by itself shows what the page shows
 /// ([`jpeg_reads_as_the_page`]); otherwise it is decoded as the page reads it, or left out when
 /// it can't be.
-fn image(doc: &Document, s: &Stream, budget: &mut ImageBudget) -> Result<(&'static str, Vec<u8>), String> {
+fn image(doc: &Document, s: &Stream, context: &Context, budget: &mut ImageBudget) -> Result<(&'static str, Vec<u8>), String> {
     let f = filters(s);
     let jpeg = matches!(f.last().map(Vec::as_slice), Some(b"DCTDecode" | b"DCT"));
     if matches!(f.last().map(Vec::as_slice), Some(b"JPXDecode")) {
@@ -172,12 +212,15 @@ fn image(doc: &Document, s: &Stream, budget: &mut ImageBudget) -> Result<(&'stat
             })
             .unwrap_or(false);
     let entry = if jpeg { colour_transform(doc, s) } else { None };
+    let colour_space = image_space(doc, s);
     // Written as is, a file has no transparency: an image with a mask is never written so, even
     // where its mask can't be read (it is then drawn opaque, as other images are).
     let masked = !mask && has_mask(doc, s);
-    let faithful = |read: Option<&Result<Space, String>>| jpeg && !masked && jpeg_reads_as_the_page(doc, s, &jpeg_data, read, inverted, entry);
+    let faithful = |read: Option<&Result<Space, String>>| {
+        jpeg && !masked && jpeg_reads_as_the_page(doc, s, colour_space.is_none(), &jpeg_data, read, inverted, entry)
+    };
     let Some((w, h)) = size(w, h) else {
-        let read = jpeg.then(|| space(doc, s.dict.get(b"ColorSpace"), budget));
+        let read = jpeg.then(|| space(doc, colour_space.as_ref(), context, budget));
         return match () {
             _ if faithful(read.as_ref()) => as_is(),
             _ if w <= 0 || h <= 0 => Err("the image has no size".into()),
@@ -193,15 +236,27 @@ fn image(doc: &Document, s: &Stream, budget: &mut ImageBudget) -> Result<(&'stat
     }
     let key = if mask { None } else { colour_key(doc, s) };
     // Read after the mask, and once: an indexed space's lookup table is paid for each time.
-    let read = jpeg.then(|| space(doc, s.dict.get(b"ColorSpace"), budget));
+    let read = jpeg.then(|| space(doc, colour_space.as_ref(), context, budget));
     let faithful = faithful(read.as_ref());
     if faithful && alpha.is_none() && key.is_none() {
         return as_is();
     }
     let mut space = match read {
         _ if mask => Space::Gray,
+        // In no colour space, the renderer draws a JPEG in the colours of its own file.
+        Some(Err(_)) if colour_space.is_none() => match jpeg_frame(&jpeg_data).map(|(_, _, n)| n) {
+            Some(1) => Space::Gray,
+            Some(3) => Space::Rgb,
+            Some(4) => Space::Cmyk,
+            _ => return Err("the image has no colour space".into()),
+        },
         Some(read) => read?,
-        None => space(doc, s.dict.get(b"ColorSpace"), budget)?,
+        // A lossless image the renderer reads in no colour space it names is drawn in grey.
+        None if colour_space.is_none() && s.dict.get(b"ColorSpace").is_some() => {
+            let name = s.dict.get(b"ColorSpace").map(|c| doc.resolve(c)).and_then(|c| c.as_name().map(|n| String::from_utf8_lossy(n).into_owned()));
+            return Err(format!("images in the colour space named {} can't be exported yet", name.unwrap_or_default()));
+        }
+        None => space(doc, colour_space.as_ref(), context, budget)?,
     };
     let (samples, bpc) = if jpeg {
         if !budget.pay_jpeg((w as u64).saturating_mul(h as u64).saturating_mul(space.components() as u64), &jpeg_data) {
@@ -343,10 +398,18 @@ fn has_mask(doc: &Document, s: &Stream) -> bool {
 ///
 /// `read` is the image's colour space as read, `inverted` whether its `/Decode` inverts the
 /// first component, `entry` its `/ColorTransform`.
-fn jpeg_reads_as_the_page(doc: &Document, s: &Stream, data: &[u8], read: Option<&Result<Space, String>>, inverted: bool, entry: Option<i64>) -> bool {
+fn jpeg_reads_as_the_page(
+    doc: &Document,
+    s: &Stream,
+    no_space: bool,
+    data: &[u8],
+    read: Option<&Result<Space, String>>,
+    inverted: bool,
+    entry: Option<i64>,
+) -> bool {
     let cmyk = match read {
         Some(Ok(space)) => matches!(space, Space::Cmyk),
-        Some(Err(_)) if s.dict.get(b"ColorSpace").is_none() => false,
+        Some(Err(_)) if no_space => false,
         _ => return false,
     };
     if cmyk != inverted {
@@ -720,12 +783,92 @@ impl Space {
 /// A lookup table holds at most 256 entries of 4 bytes; decoding stops well past that.
 const MAX_LOOKUP: usize = 64 << 10;
 
-/// The colour space `cs` names; an indexed one's lookup table is read within `budget`, as the
-/// image's samples are, since each image reads it again and its filters can do work that makes
-/// nothing.
-fn space(doc: &Document, cs: Option<&Object>, budget: &mut ImageBudget) -> Result<Space, String> {
+/// The resources an image is drawn with, innermost first: a form XObject's, then those of what
+/// draws the form, out to its page's. The default colour spaces (`/DefaultGray`, `/DefaultRGB`,
+/// `/DefaultCMYK`) are looked up in them in that order, as the page renderer looks a named
+/// resource up through the resources a form inherits.
+type Context = [Dict];
+
+/// What colour space resource `name` is in `context` ([`Context`]), if any.
+fn named_space(doc: &Document, context: &Context, name: &[u8]) -> Option<Object> {
+    context.iter().find_map(|res| {
+        let spaces = res.get(b"ColorSpace").map(|c| doc.resolve(c))?;
+        spaces.as_dict()?.get(name).cloned()
+    })
+}
+
+/// The device space `cs` selects (DeviceGray, DeviceRGB or DeviceCMYK, by its name or as the
+/// first name of an array) and the key of its default colour space.
+fn device_family(cs: &Object) -> Option<(Space, &'static [u8])> {
+    let name = match cs {
+        Object::Name(n) => n.as_slice(),
+        Object::Array(a) => a.first().and_then(Object::as_name)?,
+        _ => return None,
+    };
+    match name {
+        b"DeviceGray" | b"G" => Some((Space::Gray, b"DefaultGray")),
+        b"DeviceRGB" | b"RGB" => Some((Space::Rgb, b"DefaultRGB")),
+        b"DeviceCMYK" | b"CMYK" => Some((Space::Cmyk, b"DefaultCMYK")),
+        _ => None,
+    }
+}
+
+/// Whether the page renderer reads image colour space `cs` as no colour space at all: a name
+/// that is no colour space family. An image XObject names its space directly (ISO 32000-2
+/// §8.9.5.1; a resource name is for inline images), so the renderer does not look such a name
+/// up in the resources (`hayro-interpret`'s `x_object.rs`) and draws a JPEG in the colours of
+/// its own file, as one without a colour space.
+fn no_family(cs: &Object) -> bool {
+    matches!(cs, Object::Name(n) if !matches!(n.as_slice(), b"DeviceGray" | b"G" | b"CalGray" | b"DeviceRGB" | b"RGB" | b"CalRGB" | b"DeviceCMYK" | b"CMYK" | b"CalCMYK" | b"Indexed" | b"I" | b"Pattern" | b"Lab" | b"ICCBased" | b"Separation" | b"DeviceN"))
+}
+
+/// The colour space image `s` gives, as the page renderer reads it: none for a name that is no
+/// colour space family ([`no_family`]).
+fn image_space(doc: &Document, s: &Stream) -> Option<Object> {
+    let cs = s.dict.get(b"ColorSpace")?;
+    let resolved = doc.resolve(cs);
+    (!no_family(&resolved)).then(|| resolved.as_ref().clone())
+}
+
+/// The colour space `cs` names, read as the page renderer reads an image's (`hayro-interpret`'s
+/// `x_object.rs`): a device space is replaced by the default colour space of the resources it is
+/// drawn with ([`Context`]) when they give one that can stand in for it (of as many components,
+/// and not a device, Lab, indexed or pattern space). An indexed one's lookup table is read
+/// within `budget`, as the image's samples are, since each image reads it again and its filters
+/// can do work that makes nothing.
+fn space(doc: &Document, cs: Option<&Object>, context: &Context, budget: &mut ImageBudget) -> Result<Space, String> {
     let Some(cs) = cs else { return Err("the image has no colour space".into()) };
     let cs = doc.resolve(cs);
+    if let Some((device, key)) = device_family(&cs)
+        && let Some(default) = named_space(doc, context, key)
+    {
+        let default = doc.resolve(&default);
+        let family = match &*default {
+            Object::Name(n) => Some(n.as_slice()),
+            Object::Array(a) => a.first().and_then(Object::as_name),
+            _ => None,
+        };
+        let stands_in = match family {
+            Some(b"Separation") => device.components() == 1,
+            Some(b"DeviceN") => match &*default {
+                Object::Array(a) => a.get(1).map(|n| doc.resolve(n)).and_then(|n| n.as_array().map(|n| n.len())) == Some(device.components()),
+                _ => false,
+            },
+            Some(b"ICCBased" | b"CalGray" | b"CalRGB") => {
+                matches!(space(doc, Some(&default), &[], budget), Ok(other) if other.components() == device.components())
+            }
+            _ => false,
+        };
+        return match family {
+            // The renderer draws through it, a tint transform this export doesn't apply.
+            Some(family @ (b"Separation" | b"DeviceN")) if stands_in => {
+                Err(format!("{} images can't be exported yet", String::from_utf8_lossy(family)))
+            }
+            // An ICC or calibrated space of as many components reads the samples as the device
+            // space does here.
+            _ => Ok(device),
+        };
+    }
     let unsupported = |n: &[u8]| Err(format!("{} images can't be exported yet", String::from_utf8_lossy(n)));
     match &*cs {
         Object::Name(n) => match n.as_slice() {
@@ -757,7 +900,9 @@ fn space(doc: &Document, cs: Option<&Object>, budget: &mut ImageBudget) -> Resul
                 if nested {
                     return Err("nested indexed colour spaces aren't valid".into());
                 }
-                let base = space(doc, a.get(1), budget)?;
+                // The renderer replaces a device space by its default only where the image names
+                // it, not as a base.
+                let base = space(doc, a.get(1), &[], budget)?;
                 let hival = match a.get(2).map(|value| doc.resolve(value)).as_deref() {
                     Some(Object::Int(value)) if (0..=255).contains(value) => *value as u8,
                     _ => return Err("an indexed colour space with an invalid hival".into()),

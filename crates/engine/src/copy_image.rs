@@ -72,7 +72,7 @@ impl Document {
         let img = self.page_images(page).into_iter().nth(index).ok_or_else(|| format!("page {} has no image {}", page + 1, index + 1))?;
         let object = img.object.ok_or("the image has no object")?;
         let picture = if img.is_form { picture_in_form(&editor.cos, object).ok_or("this artwork holds no picture")? } else { object };
-        pdfcraft_create::image_file(&editor.cos, picture)
+        pdfcraft_create::page_image_file_within(&editor.cos, page, picture, &mut pdfcraft_cos::ImageBudget::new(&editor.cos))
     }
 
     /// Copy Image: picture `index` on `page` at its own resolution, as straight (unpremultiplied)

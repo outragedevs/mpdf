@@ -3149,7 +3149,8 @@ fn a_jpegs_lookup_table_is_paid_for_once() {
         &craft_image_codecs::EncodeOptions::default(),
     )
     .unwrap();
-    // `given`: None leaves the colour space out, Some(true) gives the table as a stream.
+    // `given`: None gives a colour space that reads nothing (Pattern, not valid for an image),
+    // Some(true) gives the table as a stream.
     let exported = |given: Option<bool>, work: u64| {
         let mut doc = Document::new_empty();
         let table = given.map(|as_stream| {
@@ -3169,8 +3170,11 @@ fn a_jpegs_lookup_table_is_paid_for_once() {
         {
             dict.set(k.as_bytes().to_vec(), v);
         }
-        if let Some(table) = table {
-            dict.set(b"ColorSpace".to_vec(), Object::Array(vec![Object::name("Indexed"), Object::name("DeviceRGB"), Object::Int(1), table]));
+        match table {
+            Some(table) => {
+                dict.set(b"ColorSpace".to_vec(), Object::Array(vec![Object::name("Indexed"), Object::name("DeviceRGB"), Object::Int(1), table]))
+            }
+            None => dict.set(b"ColorSpace".to_vec(), Object::name("Pattern")),
         }
         dict.set(b"Filter".to_vec(), Object::name("DCTDecode"));
         dict.set(b"SMask".to_vec(), Object::Ref(mask));
@@ -3188,9 +3192,10 @@ fn a_jpegs_lookup_table_is_paid_for_once() {
     let read = (lookup.raw.len() + table.len()) as u64 + pdfcraft_filters::FLATE_READ_WORK * lookup.raw.len() as u64;
     assert_eq!(streamed_cost, direct_cost + read, "one reading of the table");
 
-    // Without a colour space nothing is read after the soft mask, so this is what the mask costs.
+    // With a colour space that reads nothing, nothing is read after the soft mask, so this is
+    // what the mask costs. (Without one, the JPEG is drawn and exported in its own colours.)
     let (none, mask, _) = exported(None, u64::MAX);
-    assert_eq!(none.unwrap_err(), "the image has no colour space");
+    assert_eq!(none.unwrap_err(), "Pattern images can't be exported yet");
     // Read first, the table would be refused a step short of the mask too, and the mask after it.
     assert!(read >= mask, "the table costs at least what the mask does");
     assert_eq!(exported(Some(true), mask - 1).2, 1, "the mask is read first, and refused alone");

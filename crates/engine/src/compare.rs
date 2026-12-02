@@ -295,8 +295,8 @@ impl crate::Document {
                         let object = im.object?;
                         let prepared = encoded.entry(object).or_insert_with(|| {
                             let refused = image_work.refused();
-                            let (ext, bytes) =
-                                pdfcraft_create::image_file_within(cos, object, &mut *image_work).map_err(|_| image_work.refused() > refused)?;
+                            let (ext, bytes) = pdfcraft_create::page_image_file_within(cos, i, object, &mut *image_work)
+                                .map_err(|_| image_work.refused() > refused)?;
                             image_bytes = image_bytes.checked_sub(bytes.len()).ok_or(true)?;
                             Ok((if ext == "jpg" { "jpg" } else { "png" }, Arc::from(bytes)))
                         });

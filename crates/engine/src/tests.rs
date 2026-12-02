@@ -16454,3 +16454,124 @@ fn the_document_scripts_come_first_and_the_first_script_on_top() {
         }
     }
 }
+
+/// A 16 × 16 point page filled by the 8 × 8 image `image` (dictionary entries) of stream `data`,
+/// with `spaces` as the page's `/ColorSpace` resources, drawn by a form XObject whose resources
+/// have no colour spaces of their own when `in_form`.
+fn page_of_image(image: &str, data: &[u8], spaces: &str, in_form: bool) -> Vec<u8> {
+    let draw = "q 16 0 0 16 0 0 cm /Im Do Q";
+    let content = if in_form { "/Fm Do" } else { draw };
+    let mut out = b"%PDF-1.7\n".to_vec();
+    let mut offsets = Vec::new();
+    let objs: Vec<Vec<u8>> = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 16 16] /Resources << /XObject << /Im 4 0 R /Fm 6 0 R >> /ColorSpace << {spaces} >> >> /Contents 5 0 R >>")
+            .into_bytes(),
+        [
+            format!("<< /Type /XObject /Subtype /Image /Width 8 /Height 8 /BitsPerComponent 8 {image} /Length {} >>\nstream\n", data.len()).into_bytes(),
+            data.to_vec(),
+            b"\nendstream".to_vec(),
+        ]
+        .concat(),
+        format!("<< /Length {} >>\nstream\n{content}\nendstream", content.len()).into_bytes(),
+        format!("<< /Type /XObject /Subtype /Form /BBox [0 0 16 16] /Resources << /XObject << /Im 4 0 R >> >> /Length {} >>\nstream\n{draw}\nendstream", draw.len())
+            .into_bytes(),
+        b"<< /N 3 /Alternate /DeviceRGB /Length 4 >>\nstream\nnone\nendstream".to_vec(),
+        b"<< /N 1 /Alternate /DeviceGray /Length 4 >>\nstream\nnone\nendstream".to_vec(),
+        b"<< /N 4 /Alternate /DeviceCMYK /Length 4 >>\nstream\nnone\nendstream".to_vec(),
+    ];
+    for (i, o) in objs.iter().enumerate() {
+        offsets.push(out.len());
+        out.extend_from_slice(format!("{} 0 obj\n", i + 1).as_bytes());
+        out.extend_from_slice(o);
+        out.extend_from_slice(b"\nendobj\n");
+    }
+    let xref = out.len();
+    out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes());
+    for o in offsets {
+        out.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+    }
+    out.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objs.len() + 1).as_bytes());
+    out
+}
+
+/// An image exports in the colours the page shows it in when its colour space is a name of the
+/// resources (an alias of a device space, an ICC space: the renderer, like ISO 32000-2 §8.9.5.1
+/// for an image XObject, reads no such name and draws a JPEG in its own file's colours), or a
+/// device space the resources it is drawn with replace by a default colour space, drawn by the
+/// page or by a form that inherits the page's resources; Save Image As (Copy Image in Original
+/// Format for the form's) writes the same. One the export can't show as the page does (a
+/// lossless image in no colour space the renderer reads, or a default that is a separation) is
+/// left out with the reason. A JPEG naming an alias of `/DeviceRGB` was left out.
+#[test]
+fn named_colour_spaces_export_as_the_page_shows() {
+    let spaces = "/CS0 /DeviceRGB /CSG /DeviceGray /CSK /DeviceCMYK /ICC [/ICCBased 7 0 R] /Pal [/Indexed /DeviceRGB 1 <c83232 3232c8>]";
+    let defaults = "/DefaultRGB [/ICCBased 7 0 R] /DefaultGray [/ICCBased 8 0 R] /DefaultCMYK [/ICCBased 9 0 R]";
+    let separation = "/DefaultGray [/Separation /Spot /DeviceRGB << /FunctionType 2 /Domain [0 1] /C0 [1 1 1] /C1 [0 0 1] /N 1 >>]";
+    let rgb = flat_jpeg(&[200, 50, 50], Some(0));
+    let gray = flat_jpeg(&[200], None);
+    let cmyk = flat_jpeg(&[179, 171, 1, 0], Some(2));
+    let index = pdfcraft_filters::encode_flate(&[1u8; 64]);
+    let cases: Vec<(&str, String, Vec<u8>, String, bool)> = vec![
+        ("alias of DeviceRGB", "/Filter /DCTDecode /ColorSpace /CS0".into(), rgb.clone(), spaces.into(), true),
+        ("alias of DeviceGray", "/Filter /DCTDecode /ColorSpace /CSG".into(), gray.clone(), spaces.into(), true),
+        ("alias of DeviceCMYK", "/Filter /DCTDecode /ColorSpace /CSK /Decode [1 0 1 0 1 0 1 0]".into(), cmyk.clone(), spaces.into(), true),
+        ("named ICC space", "/Filter /DCTDecode /ColorSpace /ICC".into(), rgb.clone(), spaces.into(), true),
+        ("indexed space", "/Filter /FlateDecode /ColorSpace [/Indexed /DeviceRGB 1 <c83232 3232c8>]".into(), index.clone(), spaces.into(), true),
+        ("named indexed space", "/Filter /FlateDecode /ColorSpace /Pal".into(), index.clone(), spaces.into(), false),
+        (
+            "indexed space with a named base",
+            "/Filter /FlateDecode /ColorSpace [/Indexed /CS0 1 <c83232 3232c8>]".into(),
+            index.clone(),
+            spaces.into(),
+            false,
+        ),
+        ("DeviceRGB under DefaultRGB", "/Filter /DCTDecode /ColorSpace /DeviceRGB".into(), rgb.clone(), format!("{spaces} {defaults}"), true),
+        ("DeviceGray under DefaultGray", "/Filter /DCTDecode /ColorSpace /DeviceGray".into(), gray.clone(), format!("{spaces} {defaults}"), true),
+        (
+            "DeviceCMYK under DefaultCMYK",
+            "/Filter /DCTDecode /ColorSpace /DeviceCMYK /Decode [1 0 1 0 1 0 1 0]".into(),
+            cmyk.clone(),
+            format!("{spaces} {defaults}"),
+            true,
+        ),
+        ("alias under DefaultRGB", "/Filter /DCTDecode /ColorSpace /CS0".into(), rgb.clone(), format!("{spaces} {defaults}"), true),
+        ("DeviceGray under a separation", "/Filter /DCTDecode /ColorSpace /DeviceGray".into(), gray.clone(), format!("{spaces} {separation}"), false),
+    ];
+    for (what, image, data, spaces, exports) in cases {
+        for in_form in [false, true] {
+            let case = format!("{what}, in a form {in_form}");
+            let cmyk_like = what.contains("CMYK");
+            let pdf = page_of_image(&image, &data, &spaces, in_form);
+            let mut s = Session::new();
+            let id = s.open("named.pdf", None, Arc::new(pdf.clone()), None).unwrap();
+            let page = stamp_pixel(&render_page(&s, id), 16, 16);
+            let cos = pdfcraft_cos::Document::open(Arc::new(pdf)).unwrap();
+            let out = pdfcraft_create::extract_images(&cos, &[0], 0);
+            assert_ne!(page, [255; 4], "{case}: the page shows nothing");
+            let Some(exported) = out.images.first() else {
+                assert!(!exports, "{case}: left out ({:?}), though the page shows it", out.skipped);
+                assert!(out.skipped.first().is_some_and(|(_, _, why)| why.contains("can't be exported")), "{case}: {:?}", out.skipped);
+                continue;
+            };
+            assert!(exports, "{case}: exported, though not as the page shows it");
+            let rgba = craft_image_codecs::decode(&exported.data).unwrap_or_else(|e| panic!("{case}: {e}")).to_rgba8();
+            let tolerance = if cmyk_like { 90 } else { 3 };
+            assert!(
+                rgba.as_chunks::<4>().0.iter().all(|p| p.iter().zip(&page).take(3).all(|(a, b)| a.abs_diff(*b) <= tolerance)),
+                "{case}: exported {:?} ({}), page {:?}",
+                &rgba[..4],
+                exported.extension,
+                page
+            );
+            let doc = s.get(id).unwrap();
+            let saved = if in_form { doc.page_image_copy_file(0, 0) } else { doc.page_image_file(0, 0) };
+            assert_eq!(
+                saved.unwrap_or_else(|e| panic!("{case}: {e}")),
+                (exported.extension, exported.data.clone()),
+                "{case}: Save Image As writes the same file"
+            );
+        }
+    }
+}
