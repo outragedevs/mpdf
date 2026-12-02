@@ -45,14 +45,7 @@ asked for apart from the asked-for script's own (`Outcome::initial`). Pinned by
 `a_document_runs_none_of_its_scripts_by_itself` in the interface and
 `a_document_runs_none_of_its_scripts_by_itself_and_keeps_them` in the engine.
 
-**One exception, on purpose:** the opening scripts of an XFA form (initialize, layout:ready and
-its calculations) run, and stop only with the main JavaScript switch. They are part of reading
-such a form, as v0.21.1 already did: without them it opens with its default and calculated values
-missing, the sections its scripts hide left open to typing, and its repeating rows not laid out
-(18 of the engine's XFA tests fail when the call is skipped). They can change only the form's own
-values, visibility and rows, inside fixed limits; they cannot print, save, open a link or a file,
-or move the focus, and they have no timers and no page actions. The message boxes, the beep and
-the field-highlight setting they ask the viewer for go to the console and are not shown. The call
-is in `crates/engine/src/open.rs` (`xfa::on_open`), pinned by the test
-`xfa_opening_scripts_run_and_reach_only_the_form`. Do not gate it, and do not widen what it may
-reach.
+**No exception any more.** Until 2026-12-02 an XFA form's opening scripts (initialize,
+layout:ready and its calculations) ran, because the form was not laid out or filled correctly
+without them. XFA support was cut on that day (`why/xfa-forms-cut.md`): no XFA script runs at all,
+so a document runs no script by itself, whatever it is.

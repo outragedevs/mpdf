@@ -16,13 +16,12 @@ Two frontends exist on top of it today: `pdfcraft-ui-egui` (desktop and web) and
 `pdfcraft-automation` (headless tools, the CLI and MCP). Anything one can do, the other must be
 able to do — see app-agents.md rule 14.
 
-When dynamic XFA layout is active, `JsRunner` does not initialize Acrobat JavaScript with
-scripts from the PDF container's `/Names /JavaScript` tree. Those scripts belong to the
-fallback PDF view and can otherwise show a misleading viewer-compatibility warning.
-They remain in the document and in `Document::document_scripts`. Requested console scripts,
-field actions and XFA events can still show messages; ordinary PDFs, static XFA and shells
-without an active layout keep their document scripts. Converting XFA to a static form and
-undoing that conversion switches the context with the document state.
+mPDF does not support XFA forms (`why/xfa-forms-cut.md`): an XFA form opens with a notice
+(`Document::xfa_form`, `XFA_STATIC_NOTICE`, `XFA_DYNAMIC_NOTICE`), its packets are kept on save,
+and only redaction, flattening fields and `Edit::XfaToStatic` take them out. On a form an earlier
+PdfCraft laid out from its XFA template, `JsRunner` does not initialize Acrobat JavaScript with the
+PDF container's `/Names /JavaScript` scripts, which belong to the fallback view; they remain in the
+document and in `Document::document_scripts`.
 
 ## The editing model
 
@@ -80,7 +79,7 @@ family (`sign`, `sign_with_timestamp`, `timestamp_document`, `embed_ltv`).
 | `links` | Link creation, properties, and finding URLs in page text |
 | `open_parameters` | A path's PDF open parameters (`manual.pdf#nameddest=Intro`, `#page=12`): the file to open and where to show it. The app and `doc_open` both read them |
 | `js` | The bridge to `pdfcraft-js`. `forms` never depends on `js` directly; the engine injects it, so a build without JavaScript is possible |
-| `xfa`, `ocr`, `compare`, `export` | Façades over the L3/L4 crates of the same names |
+| `ocr`, `compare`, `export` | Façades over the L3/L4 crates of the same names |
 
 AcroForm Keystroke, Validate, Calculate and Format scripts run automatically. Their Print,
 ShowPanel and SaveAs requests are ignored with a JavaScript console diagnostic; field values,

@@ -1,0 +1,30 @@
+# Why mPDF does not support XFA forms
+
+**Decision:** mPDF neither lays out XFA forms (`/AcroForm /XFA`, static or dynamic) nor runs their
+scripts (XFA JavaScript or FormCalc), and it does not read, write, import or export their data. The
+owner decided on 2026-12-01 to cut the feature; it went on 2026-12-02 (`pdfcraft-xfa`, the XFA and
+FormCalc parts of `pdfcraft-js`, and their engine, tool and interface code, about 34,000 lines).
+
+**Why:** the office rarely receives XFA forms, Adobe has deprecated XFA and PDF 2.0 dropped it,
+and the code was large, ran scripts from documents, and kept producing review findings that had to
+be fixed to stay safe.
+
+**So, for a PDF with an XFA form:**
+
+- It opens as the file is; nothing is laid out and nothing runs. A notice says that XFA forms are
+  not supported (the notice bar, in German too, Document Properties, `doc_info` `xfa_warnings`).
+- A static form (AcroForm fields of its own) fills as an ordinary form. Its XFA data is not read
+  into the fields nor written from them, so a viewer that reads XFA may show the old data; the
+  notice says so.
+- A dynamic form shows the file's placeholder page.
+- Saving keeps every XFA packet as it was (fidelity: unknown data is preserved).
+- Only an edit that has to removes the XFA, and says what went: applying redactions
+  (`pdfcraft_redact`), flattening the fields of a form that has fields of its own, and
+  `Edit::XfaToStatic` (`xfa_to_static`). The function is `pdfcraft_forms::xfa::strip`.
+- Files an earlier PdfCraft laid out keep their pages and fields; the forms layer still reads the
+  private keys it wrote there (round check boxes, date fields, image buttons), and `strip` removes
+  them.
+
+Do not bring XFA layout, scripts or data handling back, and do not carry over an upstream change
+that does. The behaviour is pinned by the tests in `crates/engine/src/xfa_form.rs`,
+`crates/forms/src/xfa.rs` and `crates/ui-egui/tests/it/xfa.rs`.

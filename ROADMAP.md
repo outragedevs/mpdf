@@ -265,6 +265,7 @@ Ranked; detail and the full milestone table in [docs/roadmap.md](docs/roadmap.md
 
 ## Progress log
 
+- **2026-12-02 (mPDF, owner's decision):** XFA forms are no longer supported (`why/xfa-forms-cut.md`): the `pdfcraft-xfa` crate, the XFA and FormCalc script engines and their tools (`form_focus` keeps only AcroForm focus scripts; XDP export and import, signing scripts and the XFA layout are gone) were removed. An XFA form opens with a notice (German too), a static one fills as an ordinary form, a dynamic one shows its placeholder page, and saving keeps the packets; redaction, flattening fields and `xfa_to_static` still take them out. `form.xfa-dynamic`, `form.xfa-formcalc` and `form.xfa-data` are now na.
 - **2026-11-16 (M5, #3741):** Ctrl+M opens Comments on Windows/Linux and repeated activation keeps it open. macOS leaves Command+M unbound for Minimize. Dispatch, menus, palette, shortcut help and control/headless metadata resolve the platform-specific registry binding. Mapping and real-input regressions are retained through the rebase; estimates unchanged.
 - **2026-11-03 (M3, #3669):** A drag across a table selects its rows, as Preview does, instead of reading order's detour down each column; a cell padded with spaces reads with the next cell of its row. Synthetic render and UI drag regressions; estimates unchanged.
 

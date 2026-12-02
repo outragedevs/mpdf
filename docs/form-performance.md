@@ -19,7 +19,7 @@ not fresh measurements on upstream main. No private document is needed for the b
   then converts changed JavaScript field states into form updates.
 - `crates/js/src/lib.rs::run_shared` starts a scoped worker per script. `run_here` builds a fresh Boa
   context, installs the API, evaluates document scripts and evaluates the action. No script or
-  bytecode cache is present in this AcroForm path. XFA uses a separate session implementation.
+  bytecode cache is present in this AcroForm path.
 - `crates/forms/src/scripting.rs::apply_changes` applies script side effects before the next
   calculation. It rereads the field snapshot when side effects occur. Calculation results
   equal to the existing value already skip value writes and appearance generation.

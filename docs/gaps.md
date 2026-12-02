@@ -352,10 +352,10 @@ update the numbers.
 
 - **Missing:** the wider Acrobat JavaScript object model (annotations, layers, dialogs), document
   actions, the Actions tab triggers that run JavaScript, form submission, the debugger, barcode
-  fields, rich-text values; XFA flattening and complete dynamic-form fidelity.
+  fields, rich-text values. XFA forms are not supported in mPDF, on purpose (`why/xfa-forms-cut.md`).
 - **Evidence:** `form.js-host` partial, `form.document-actions`, `form.submit-form`,
-  `edit.action-javascript`, `form.js-debugger`, `form.xfa-flatten` planned; XFA layout, FormCalc
-  and data partial.
+  `edit.action-javascript`, `form.js-debugger` planned; `form.xfa-dynamic`, `form.xfa-formcalc`
+  and `form.xfa-data` na.
 - **Estimate:** 40–75 h. **Doc:** [pdf-spec-parity.md](pdf-spec-parity.md).
 
 ### 16. UI precision gaps

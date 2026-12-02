@@ -29,7 +29,7 @@ features total).
 | PDF/A-1, 2, 3, 4 | R W, verify | R; verify/convert 2b and 3b (partial) | basic | `optimize.pdfa-*`; veraPDF not yet used as oracle |
 | PDF/X, PDF/UA, PDF/E, PDF/VT | R W, verify | R only | none | [pdf-spec-parity.md](pdf-spec-parity.md) |
 | PDF Portfolio (collection) | R W | R as a PDF with attachments; no portfolio view | none | `organize.portfolio-*` planned |
-| XFA forms (in PDF) | R W (fill) | R, lay out dynamic forms, fill, save datasets (partial) | basic | `form.xfa-*` partial; `crates/xfa` tests |
+| XFA forms (in PDF) | R W (fill) | not supported in mPDF (`why/xfa-forms-cut.md`): opened with a notice, a static form's AcroForm fields filled, the XFA packets kept as they are | none | `form.xfa-static` partial, `form.xfa-dynamic` na; `crates/engine/src/xfa_form.rs` tests |
 
 ## Data and interchange formats
 
@@ -38,7 +38,7 @@ features total).
 | FDF (`.fdf`) comments and form data | R W | R W | good | `crates/xfdf`; comment-exchange fixes for popups, polygon vertices and callouts (#807, #809, #819) |
 | XFDF (`.xfdf`, ISO 19444-1) | R W | R W | good | as above |
 | XML form data | R W | R W | good | `form.data-xml-csv-txt` |
-| XDP data (`.xdp`) for XFA forms | R W | R W: Export Data writes the whole datasets as an XDP; Import Data takes an XDP, datasets or data XML | good | `form.xfa-data` (`data_exports_as_datasets_xml_or_an_xdp_and_imports_from_any_of_them`, `xfa_data_files_export_and_import_through_tools`) |
+| XDP data (`.xdp`) for XFA forms | R W | none: mPDF does not support XFA forms (`why/xfa-forms-cut.md`) | none | `form.xfa-data` na |
 | XDP opened as a document | R | none | none | Acrobat opens `.xdp` as a document type |
 | CSV / tab-delimited form data | W (merge to spreadsheet) | R W; merge to spreadsheet | good | `form.merge-to-spreadsheet` |
 | Comment summary (PDF) | W | W (comments only layout) | basic | `comment.summarize` partial |

@@ -42,9 +42,8 @@ let cells: Vec<table::Cell> = grid.cells_for(names)?;      // "Table1_1", "Table
 - `fields` and `fields_with_adopted` keep their last reading on each thread with the state of the
   document it read (`pdfcraft_cos::ReadState`, which any change to the document replaces), and
   give a copy of it to a document that still reads as that state. A form edit reads the fields in
-  several steps (filling, recalculating, the XFA data, the view), most with nothing changed in
-  between, so it walks a form once (twice on a laid-out XFA form, whose data is written in
-  between); `form_reads_on_this_thread` counts the walks, for tests.
+  several steps (filling, recalculating, the view), most with nothing changed in between, so it
+  walks a form once; `form_reads_on_this_thread` counts the walks, for tests.
 - Automatic field detection considers the first 2,000 drawn rectangles in input order for
   combs, check boxes and empty text boxes. Check-box label detection considers at most 2,000
   drawn/existing widget rectangles combined, before filtering or deduplication. Unusually
