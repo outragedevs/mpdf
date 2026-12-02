@@ -773,7 +773,7 @@ fn apply_within(doc: &mut Document, pages: Option<&[usize]>, images: pdfcraft_co
     // saved file nor a relayout can restore from.
     if pdfcraft_forms::xfa::xfa_shape(doc).is_some() {
         let r = pdfcraft_forms::xfa::strip(doc).map_err(|e| pdfcraft_edit::EditError::Invalid(e.to_string()))?;
-        report.xfa_removed = !r.packets.is_empty();
+        report.xfa_removed = r.xfa_removed;
     }
 
     // 4. The boxes.

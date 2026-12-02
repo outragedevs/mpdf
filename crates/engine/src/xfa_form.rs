@@ -517,6 +517,26 @@ mod tests {
         assert!(said.iter().any(|n| n.starts_with("Applying redactions took the XFA out") && n.contains("values in that data")), "{said:?}");
         assert_eq!(s.get(id).unwrap().xfa_form(), None);
         one_source(&s, id);
+        // Packets without names are the form's XFA data all the same: redaction says it went.
+        let unnamed = String::from_utf8_lossy(&pdfcraft_testkit::xfa::static_form(""))
+            .replacen("[(template) 5 0 R (datasets) 6 0 R]", "[5 0 R 6 0 R]                      ", 1)
+            .into_bytes();
+        let id = s.open("unnamed.pdf", None, Arc::new(unnamed), None).unwrap();
+        let shape = crate::Shape::Redact {
+            quads: vec![pdfcraft_annot::rect_quad([72.0, 650.0, 300.0, 725.0])],
+            overlay: String::new(),
+            look: Default::default(),
+        };
+        let mark = Edit::AddAnnotation(crate::NewAnnotation {
+            page: 0,
+            style: crate::Style::default_for(&shape),
+            shape,
+            contents: String::new(),
+            author: "Ada".into(),
+        });
+        s.apply(id, mark).unwrap();
+        s.apply(id, Edit::ApplyRedactions { pages: None }).unwrap();
+        assert!(xfa_notices(&s, id).iter().any(|n| n.starts_with("Applying redactions took the XFA out")), "{:?}", xfa_notices(&s, id));
         // Sanitizing removes the form fields, and the XFA with the AcroForm.
         let id = s.open("sanitize.pdf", None, Arc::new(pdfcraft_testkit::xfa::static_form("")), None).unwrap();
         s.apply(id, Edit::Sanitize).unwrap();
@@ -642,8 +662,17 @@ mod tests {
         };
         // (case, file, kind, what flattening is expected to do, batch skips, flattening takes the
         // XFA out, xfa_to_static allowed)
+        // A layout mark that is no dictionary (null) on an unlaid form with /NeedsRendering: no
+        // saved layout, so a dynamic form whose fields are its fallback.
+        let null_mark =
+            same_length(pdfcraft_testkit::xfa::laid_out_form_needing_rendering("<form1/>"), &[("<< /Warnings [] >>", "null              ")]);
+        // A packet array of streams without names.
+        let unnamed = same_length(
+            pdfcraft_testkit::xfa::static_form("<form1/>"),
+            &[("[(template) 5 0 R (datasets) 6 0 R]", "[5 0 R 6 0 R]                      ")],
+        );
         type Case = (&'static str, Vec<u8>, XfaForm, crate::XfaFlatten, bool, bool, bool);
-        let cases: [Case; 11] = [
+        let cases: [Case; 13] = [
             ("static", pdfcraft_testkit::xfa::static_form("<form1/>"), XfaForm::Static, TakesXfaOut, true, true, true),
             (
                 "static, no fields, dynamicRender forbidden",
@@ -662,6 +691,8 @@ mod tests {
             ("dynamic, an empty fallback field without an appearance", empty_fallback, XfaForm::Dynamic, KeepsXfa, false, false, false),
             ("static, one large unfiltered XDP stream", large_xdp, XfaForm::Static, NothingToBake, false, false, false),
             ("config named by an indirect string, dynamicRender required", indirect_config_name, XfaForm::Dynamic, KeepsXfa, false, false, false),
+            ("a null layout mark with /NeedsRendering", null_mark, XfaForm::Dynamic, KeepsXfa, false, false, false),
+            ("packets without names", unnamed, XfaForm::Static, TakesXfaOut, true, true, true),
             (
                 "an earlier layout saved with /NeedsRendering kept",
                 pdfcraft_testkit::xfa::laid_out_form_needing_rendering("<form1/>"),
@@ -705,6 +736,10 @@ mod tests {
             let id = s.open("form.pdf", None, bytes.clone(), None).unwrap();
             assert_eq!(s.apply(id, Edit::XfaToStatic).is_ok(), converts, "{case}: xfa_to_static");
             assert_eq!(s.get(id).unwrap().xfa_form().is_none(), converts, "{case}: the XFA after xfa_to_static");
+            if converts {
+                let said = xfa_notices(&s, id);
+                assert!(said.iter().any(|n| n == pdfcraft_forms::xfa::XFA_DATA_GONE), "{case}: the data loss is said: {said:?}");
+            }
             // A batch's Flatten form fields.
             let r = crate::actions::run_on(&flatten, "form.pdf", bytes, false, |_, _| {}).unwrap();
             assert_eq!(r.log.iter().any(|l| l.contains(crate::actions::XFA_FLATTEN_SKIPPED)), batch_skips, "{case}: {:?}", r.log);

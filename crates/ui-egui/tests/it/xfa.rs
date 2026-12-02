@@ -157,7 +157,7 @@ fn flattening_a_static_xfa_form_asks_first_that_its_xfa_data_is_lost() {
     let mut h = open(pdfcraft_testkit::xfa::static_form("<form1><page1><name>Ada</name></page1></form1>"));
     assert!(h.state_mut().execute("form.flatten"));
     h.run_steps(2);
-    assert!(matches!(h.state().dialog, Some(pdfcraft_ui_egui::Dialog::FlattenXfa { takes_xfa_out: true })));
+    assert!(matches!(h.state().dialog, Some(pdfcraft_ui_egui::Dialog::FlattenXfa { takes_xfa_out: true, .. })));
     h.get_by_label_contains("Any values in it that differ from the visible fields are lost");
     h.get_by_label("Cancel").click();
     h.run_steps(2);
@@ -209,4 +209,33 @@ fn applying_redactions_to_an_xfa_form_says_its_xfa_data_went() {
     h.run_steps(4);
     assert_eq!(xfa(&h), None, "the XFA went with the redaction");
     h.get_by_label_contains("The form's XFA data was removed too");
+}
+
+/// The Flatten fields question is bound to the document it was asked of, as it was then: when
+/// the document changed before Flatten is clicked (or another tab is active, or it was closed),
+/// nothing is flattened and a short notice says so.
+#[test]
+fn a_stale_flatten_confirmation_flattens_nothing() {
+    let mut h = open(pdfcraft_testkit::xfa::static_form("<form1><page1><name>Ada</name></page1></form1>"));
+    assert!(h.state_mut().execute("form.flatten"));
+    h.run_steps(2);
+    assert!(matches!(h.state().dialog, Some(pdfcraft_ui_egui::Dialog::FlattenXfa { takes_xfa_out: true, .. })));
+    let id = h.state().views[0].id;
+    // The document changes while the question is open.
+    let name = "form1[0].page1[0].name[0]";
+    h.state_mut()
+        .session
+        .apply(id, pdfcraft_engine::Edit::SetFieldValue { name: name.into(), value: pdfcraft_engine::FieldValue::Text("Grace".into()) })
+        .unwrap();
+    h.get_by_label("Flatten form fields").click();
+    h.run_steps(3);
+    assert_eq!(xfa(&h), Some(pdfcraft_engine::XfaForm::Static), "nothing flattened");
+    assert!(!h.state().session.get(id).unwrap().form.is_empty());
+    h.get_by_label_contains("nothing was flattened");
+    // Asked again, on the document as it is now, it flattens.
+    assert!(h.state_mut().execute("form.flatten"));
+    h.run_steps(2);
+    h.get_by_label("Flatten form fields").click();
+    h.run_steps(3);
+    assert_eq!(xfa(&h), None);
 }

@@ -666,9 +666,11 @@ impl PdfCraftApp {
                     // XFA (its data lost, or kept with only the fallback fields baked) can't be
                     // seen on the page.
                     // The engine's own decision says which (`Document::xfa_flatten`).
-                    let plan = self.active_ids().and_then(|(_, id)| self.session.get(id)).and_then(pdfcraft_engine::Document::xfa_flatten);
-                    if let Some(takes_xfa_out @ (pdfcraft_engine::XfaFlatten::TakesXfaOut | pdfcraft_engine::XfaFlatten::KeepsXfa)) = plan {
-                        self.dialog = Some(crate::Dialog::FlattenXfa { takes_xfa_out: takes_xfa_out == pdfcraft_engine::XfaFlatten::TakesXfaOut });
+                    let doc = self.active_ids().and_then(|(_, id)| self.session.get(id));
+                    let plan = doc.and_then(|d| d.xfa_flatten().map(|p| (p, d.id, d.edit_generation())));
+                    if let Some((plan @ (pdfcraft_engine::XfaFlatten::TakesXfaOut | pdfcraft_engine::XfaFlatten::KeepsXfa), doc, generation)) = plan {
+                        let takes_xfa_out = plan == pdfcraft_engine::XfaFlatten::TakesXfaOut;
+                        self.dialog = Some(crate::Dialog::FlattenXfa { takes_xfa_out, doc, generation });
                     } else {
                         self.apply_edit(Edit::Flatten { comments: false, fields: true });
                     }

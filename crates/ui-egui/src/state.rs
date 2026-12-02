@@ -149,9 +149,13 @@ pub enum Dialog {
     /// File ▸ Revert confirmation.
     Revert,
     /// Forms ▸ Flatten fields of an XFA form: what happens to its XFA, asked before the edit.
-    /// `takes_xfa_out`: the XFA and its data go (else only fallback fields are baked in).
+    /// `takes_xfa_out`: the XFA and its data go (else only fallback fields are baked in). Asked
+    /// of document `doc` as it was at `generation` ([`pdfcraft_engine::Document::edit_generation`]):
+    /// confirming flattens it only while it is still the active document, unchanged.
     FlattenXfa {
         takes_xfa_out: bool,
+        doc: pdfcraft_engine::DocId,
+        generation: u64,
     },
     /// Save over a file that changed on disk since the document came from it (#2166).
     OverwriteChanged,

@@ -25,6 +25,8 @@ be fixed to stay safe.
 - A dynamic form shows its fallback form, or only the file's placeholder page.
 - What an earlier PdfCraft layout recorded it left out (`/PCXfaLayout /Warnings`) is shown on
   opening.
+- The desktop's Flatten fields question is bound to the document and edit it was asked for: a
+  stale confirmation flattens nothing and says so.
 - Saving keeps every XFA packet as it was (fidelity: unknown data is preserved).
 - Import data refuses an XDP or XFA datasets file with an error before any field changes
   (`pdfcraft_xfdf::DataError::XfaData`): read as plain XML, its element names would be taken
@@ -35,8 +37,8 @@ be fixed to stay safe.
   (`pdfcraft_redact`), flattening the fields of a form that has fields of its own, and
   `Edit::XfaToStatic` (`xfa_to_static`). One engine function (`xfa_strip`, behind
   `Document::xfa_flatten`) decides for every flatten and convert path: the XFA may go for a form
-  an earlier PdfCraft laid out (a saved layout, even where `/NeedsRendering true` was kept for
-  Adobe's viewers), or for one with fields of its own in `/AcroForm /Fields` that neither
+  an earlier PdfCraft laid out (a saved layout, its `/PCXfaLayout` mark a dictionary, even where
+  `/NeedsRendering true` was kept for Adobe's viewers), or for one with fields of its own in `/AcroForm /Fields` that neither
   `/NeedsRendering` nor a config with `dynamicRender` required marks as dynamic (widgets adopted
   from the pages alone never count). An unlaid dynamic form keeps it. Packet names are resolved
   when stored indirectly (`pdfcraft_forms::xfa::xfa_packets`). Flattening decides afterwards, from what

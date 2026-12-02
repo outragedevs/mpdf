@@ -68,7 +68,10 @@ pub fn xfa_shape(doc: &Document) -> Option<XfaShape> {
     let needs_rendering = bool_of(catalog.get(b"NeedsRendering")) || bool_of(acro.get(b"NeedsRendering"));
     let has_fields = !crate::fields(doc).is_empty();
     let own_fields = acro.get(b"Fields").map(|f| doc.resolve(f)).and_then(|f| f.as_array().map(|a| !a.is_empty())).unwrap_or(false);
-    Some(XfaShape { needs_rendering, has_fields, own_fields, laid_out: acro.contains(LAYOUT_KEY) })
+    // A saved layout's mark is a dictionary, as the layout wrote it; anything else (null, a
+    // number) is not one.
+    let laid_out = acro.get(LAYOUT_KEY).is_some_and(|m| doc.resolve(m).as_dict().is_some());
+    Some(XfaShape { needs_rendering, has_fields, own_fields, laid_out })
 }
 
 /// What a strip says of the form's data: it went with the packets, whatever it held. mPDF does
@@ -91,14 +94,21 @@ pub struct Stripped {
     pub usage_rights: bool,
     /// Private keys removed from field dictionaries (`/PCSom`, `/PCXfaClick`, …).
     pub field_keys: usize,
+    /// The `/XFA` entry was taken out, and the form's XFA data with it, whether or not its
+    /// packets had names ([`Stripped::packets`] lists only the named ones).
+    pub xfa_removed: bool,
 }
 
 impl Stripped {
     /// What was dropped, as lines for the user (empty when nothing worth saying).
     pub fn notes(&self) -> Vec<String> {
         let mut out = Vec::new();
-        if !self.packets.is_empty() {
-            out.push(format!("The XFA was taken out of the form: its {} packet(s) are gone from the saved file", self.packets.join(", ")));
+        if self.xfa_removed {
+            out.push(if self.packets.is_empty() {
+                "The XFA was taken out of the form: its packets are gone from the saved file".to_string()
+            } else {
+                format!("The XFA was taken out of the form: its {} packet(s) are gone from the saved file", self.packets.join(", "))
+            });
             out.push(XFA_DATA_GONE.into());
         }
         if self.script_buttons + self.image_fields > 0 {
@@ -129,6 +139,7 @@ pub fn strip(doc: &mut Document) -> Result<Stripped, CosError> {
     let Some(mut acro) = doc.resolve(&acro_obj).as_dict().cloned() else { return Ok(out) };
     let Some(xfa) = acro.get(b"XFA").cloned() else { return Ok(out) };
     out.layout_warnings = layout_warnings(doc, &acro);
+    out.xfa_removed = true;
     let mut streams: Vec<ObjRef> = Vec::new();
     for (name, entry) in xfa_packets(doc, &xfa) {
         out.packets.extend(name);

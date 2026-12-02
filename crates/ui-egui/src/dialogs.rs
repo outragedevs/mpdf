@@ -70,7 +70,8 @@ struct Pending {
     import_words: bool,
     print_go: bool,
     revert_now: bool,
-    flatten_xfa_now: bool,
+    /// Flatten fields confirmed, for this document at this edit generation.
+    flatten_xfa_now: Option<(pdfcraft_engine::DocId, u64)>,
     rename_now: bool,
     overwrite_now: bool,
     overwrite_elsewhere: bool,
@@ -324,8 +325,8 @@ fn dialog_body(ui: &mut egui::Ui, app: &mut PdfCraftApp, dialog: Dialog, req: &m
                 return false;
             }
         }
-        Dialog::FlattenXfa { takes_xfa_out } => {
-            if !dialog_flatten_xfa(ui, takes_xfa_out, req) {
+        Dialog::FlattenXfa { takes_xfa_out, doc, generation } => {
+            if !dialog_flatten_xfa(ui, takes_xfa_out, (doc, generation), req) {
                 return false;
             }
         }
@@ -1381,7 +1382,7 @@ fn xfa_loss_note(app: &PdfCraftApp) -> Option<String> {
 /// to the XFA. A static form loses its XFA data, and with it any value that differs from the
 /// visible fields (mPDF does not read the data, so it can't say which); a dynamic form keeps its
 /// XFA and only its fallback fields are baked in. Returns `false`: it has its own buttons.
-fn dialog_flatten_xfa(ui: &mut egui::Ui, takes_xfa_out: bool, req: &mut Pending) -> bool {
+fn dialog_flatten_xfa(ui: &mut egui::Ui, takes_xfa_out: bool, asked: (pdfcraft_engine::DocId, u64), req: &mut Pending) -> bool {
     ui.label(egui::RichText::new(tl!("Flatten the fields of this XFA form?")).font(theme::semibold(18.0)));
     ui.add_space(8.0);
     let dynamic = tl!("Only this dynamic XFA form's fallback fields are baked in. Fields only its XFA template holds stay, as does its XFA data.");
@@ -1390,7 +1391,7 @@ fn dialog_flatten_xfa(ui: &mut egui::Ui, takes_xfa_out: bool, req: &mut Pending)
     ui.add_space(12.0);
     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
         if widgets::pill_button(ui, tl!("Flatten form fields"), true).clicked() {
-            req.flatten_xfa_now = true;
+            req.flatten_xfa_now = Some(asked);
             req.close = true;
         }
         if widgets::pill_button(ui, tl!("Cancel"), false).clicked() {
@@ -1945,8 +1946,15 @@ fn finish_requests(app: &mut PdfCraftApp, dialog: Dialog, modal_closed: bool, re
     if req.revert_now {
         app.revert_active();
     }
-    if req.flatten_xfa_now {
-        app.apply_edit(Edit::Flatten { comments: false, fields: true });
+    if let Some((doc, generation)) = req.flatten_xfa_now {
+        // What the question said holds for the document it was asked of, as it was then: another
+        // tab made active, the document changed or closed meanwhile, and nothing is flattened.
+        let same = app.active_ids().is_some_and(|(_, id)| id == doc) && app.session.get(doc).is_some_and(|d| d.edit_generation() == generation);
+        if same {
+            app.apply_edit(Edit::Flatten { comments: false, fields: true });
+        } else {
+            app.notify_tr("The document changed while Flatten fields was asking, so nothing was flattened. Choose Flatten fields again.");
+        }
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
