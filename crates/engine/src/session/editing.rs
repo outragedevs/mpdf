@@ -115,7 +115,8 @@ fn icon_changed(previous: &pdfcraft_cos::Document, restored: &pdfcraft_cos::Docu
 /// first, as an edit's copy shares every object it does not touch, then by value), the same
 /// trailer and the same need for a full save (and a new identifier). Such an edit is no edit: it leaves undo, redo and
 /// the unsaved mark alone, whoever asked for it (a script hiding a hidden template, a batch of
-/// such requests, a reset of fields already at their defaults).
+/// such requests, a reset of fields already at their defaults). What it said in its copy's repair
+/// log is kept all the same ([`keep_reports`]).
 fn unchanged(before: &pdfcraft_cos::Document, after: &pdfcraft_cos::Document) -> bool {
     if before.full_save_required() != after.full_save_required()
         || before.new_id_required() != after.new_id_required()
@@ -134,6 +135,24 @@ fn unchanged(before: &pdfcraft_cos::Document, after: &pdfcraft_cos::Document) ->
         let (was, is) = (before.get(object), after.get(object));
         Arc::ptr_eq(&was, &is) || was == is
     })
+}
+
+/// Keep in the document `cos` what an edit that changed nothing wrote in the repair log of its
+/// copy `next` (the values an import refused, the comments it took without their appearance, the
+/// repairs it made notes of), which is reported, not undone: [`unchanged`] leaves the log out.
+fn keep_reports(cos: &mut pdfcraft_cos::Document, next: &pdfcraft_cos::Document) {
+    let (kept, said) = (cos.repair_log(), next.repair_log());
+    // The copy's log starts with the document's, as the copy was made from it.
+    let new: Vec<String> = match said.get(..kept.len()) {
+        Some(start) if start == kept => said.get(kept.len()..).unwrap_or_default().to_vec(),
+        _ => {
+            let known: std::collections::HashSet<&String> = kept.iter().collect();
+            said.iter().filter(|line| !known.contains(line)).cloned().collect()
+        }
+    };
+    for line in new {
+        cos.note_repair(line);
+    }
 }
 
 fn sync_script_history(doc: &Document, previous: &pdfcraft_cos::Document, restored: &pdfcraft_cos::Document) {
@@ -231,6 +250,7 @@ impl Session {
         // nothing unsaved); what they showed or asked for still goes out. Only an event on its own:
         // a batch keeps the other edits it holds.
         if cx.xfa_unchanged && matches!(edit, Edit::XfaEvent { .. }) {
+            keep_reports(&mut editor.cos, &next);
             take_xfa_output(doc, cx.xfa_out, cx.xfa_ran_away);
             return Ok(None);
         }
@@ -378,6 +398,10 @@ impl Session {
         }
         if changed {
             Self::record_edit(doc, next, &edit, label, scope, &cx)?;
+        } else {
+            // No undo step, but what the edit said is said: the values an import refused, the
+            // repairs it made notes of.
+            keep_reports(&mut editor.cos, &next);
         }
         doc.edit_notices = notices;
         // Only this edit's exits are skipped on the next focus loss: one an earlier change ran is

@@ -529,3 +529,28 @@ fn an_edit_that_changes_nothing_leaves_history_and_the_unsaved_mark_alone() {
     s.apply(id, Edit::Batch { label: "Both".into(), edits: vec![hide(), hide()] }).unwrap();
     untouched(&s, id, Some("Fill in log"), "a batch");
 }
+
+/// An edit that leaves every object as it was still says what it left out: an import whose one
+/// accepted value is the box's own and whose other value the form refuses makes no undo step and
+/// leaves the document unsaved as it was, and its refusal is in the repair log.
+#[test]
+fn an_edit_that_changes_nothing_keeps_what_it_reports() {
+    let ap = "<< /Length 0 >>\nstream\n\nendstream";
+    let objs = [
+        "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R 5 0 R] /DA (/Helv 0 Tf 0 g) /DR << /Font << /Helv 8 0 R >> >> >> >>".to_string(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 200 300] >>".into(),
+        "<< /Type /Page /Parent 2 0 R /Annots [4 0 R 5 0 R] >>".into(),
+        "<< /Type /Annot /Subtype /Widget /FT /Btn /T (box) /V /Yes /AS /Yes /Rect [20 250 40 270] /P 3 0 R /F 4 /AP << /N << /Yes 6 0 R /Off 7 0 R >> >> >>".into(),
+        "<< /Type /Annot /Subtype /Widget /FT /Tx /T (m) /MaxLen 2 /Rect [20 200 180 220] /P 3 0 R /F 4 >>".into(),
+        ap.into(),
+        ap.into(),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".into(),
+    ];
+    let (mut s, id) = open_pdf(pdf_of(&objs));
+    let before = s.get(id).unwrap().repair_log().len();
+    s.apply(id, Edit::ImportData { name: "data.csv".into(), bytes: Arc::new(b"box,m\nYes,toolong\n".to_vec()) }).unwrap();
+    let doc = s.get(id).unwrap();
+    assert_eq!((doc.dirty, doc.can_undo()), (false, None), "nothing changed");
+    let said = doc.repair_log().into_iter().skip(before).collect::<Vec<_>>();
+    assert!(said.iter().any(|l| l.contains("refused") && l.contains('m')), "{said:?}");
+}
