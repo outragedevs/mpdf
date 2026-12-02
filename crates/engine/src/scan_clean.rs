@@ -146,7 +146,7 @@ impl Session {
             let Some(info) = doc.info.pages.get(page) else { continue };
             // Ordinary images and scan-holding Forms are classified together, so a page that
             // mixes them gets its images cleaned and its Forms reported.
-            let Some((images, forms, own_scan)) = crate::scan_fields::scan_parts(doc, page, info) else {
+            let Some((images, forms, own_scan)) = crate::scan_pages::scan_parts(doc, page, info) else {
                 report.not_scanned.push(page);
                 continue;
             };

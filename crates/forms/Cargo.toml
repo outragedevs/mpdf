@@ -11,10 +11,10 @@ workspace = true
 [dependencies]
 pdfcraft-cos = { workspace = true }
 pdfcraft-fonts = { workspace = true }
-pdfcraft-content = { workspace = true }
 pdfcraft-model = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
+pdfcraft-content = { workspace = true }
 hayro-syntax = { workspace = true }
 proptest = { workspace = true }

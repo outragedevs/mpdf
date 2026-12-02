@@ -26,8 +26,6 @@ pub enum Step {
     AddHeader(String),
     /// Set the document title.
     SetTitle(String),
-    /// Prepare a form: detect fields.
-    DetectFormFields,
     /// Run a JavaScript (console context).
     RunJavaScript(String),
 }
@@ -46,7 +44,6 @@ impl Step {
             Step::AddHeader(String::new()),
             Step::AddFooter(String::new()),
             Step::SetTitle(String::new()),
-            Step::DetectFormFields,
             Step::RunJavaScript(String::new()),
         ]
     }
@@ -64,7 +61,6 @@ impl Step {
             Step::AddHeader(_) => "add_header",
             Step::AddFooter(_) => "add_footer",
             Step::SetTitle(_) => "set_title",
-            Step::DetectFormFields => "detect_form_fields",
             Step::RunJavaScript(_) => "run_javascript",
         }
     }
@@ -81,7 +77,6 @@ impl Step {
             Step::AddHeader(_) => "Add header",
             Step::AddFooter(_) => "Add footer",
             Step::SetTitle(_) => "Set document title",
-            Step::DetectFormFields => "Detect form fields",
             Step::RunJavaScript(_) => "Run a JavaScript",
         }
     }
@@ -185,11 +180,6 @@ fn apply_step(s: &mut Session, id: DocId, step: &Step, log: &mut Vec<String>) ->
             Edit::AddHeaderFooter { pages: all, settings, replace: false }
         }
         Step::SetTitle(t) => Edit::SetInfo { key: "Title".into(), value: t.clone() },
-        Step::DetectFormFields => {
-            let n = s.auto_detect_fields(id, &[])?.len();
-            log.push(format!("Detect form fields: {n}"));
-            return Ok(None);
-        }
         Step::RunJavaScript(js) => {
             // A change the document refuses fails the file, as any other step's would (below).
             let o = s.run_javascript_whole(id, js)?;

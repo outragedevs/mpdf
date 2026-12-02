@@ -1047,7 +1047,7 @@ fn aligning_distributing_and_sizing_several_fields() {
 }
 
 #[test]
-fn deleting_several_selected_fields_and_detecting_fields_from_the_panel() {
+fn deleting_several_selected_fields_from_the_panel() {
     let mut h = harness();
     for (name, x) in [("a", 20.0), ("b", 120.0), ("c", 220.0)] {
         h.state_mut().apply_edit(pdfcraft_engine::Edit::AddField {
@@ -1059,8 +1059,6 @@ fn deleting_several_selected_fields_and_detecting_fields_from_the_panel() {
     }
     assert!(h.state_mut().execute("form.prepare"));
     h.run_steps(2);
-    // #93: field detection is in the panel, not only run when a form has no fields.
-    h.get_by_label("Detect form fields");
     // #95: Delete removes every selected field, as one undoable step.
     {
         let p = &mut h.state_mut().views[0].prepare;

@@ -436,25 +436,6 @@ impl PdfCraftApp {
         }
     }
 
-    /// Prepare a form ▸ detect fields from the page's blanks, lines and boxes.
-    pub fn detect_fields(&mut self) {
-        let Some((i, id)) = self.active_ids() else { return };
-        match self.session.auto_detect_fields(id, &[]) {
-            Ok(names) if names.is_empty() => self.notify_tr("No form fields were detected"),
-            Ok(names) => {
-                if let (Some(doc), Some(view)) = (self.session.get(id), self.views.get_mut(i)) {
-                    view.adopt(doc);
-                }
-                if names.len() == 1 {
-                    self.notify_tr("Detected 1 form field");
-                } else {
-                    self.notify_fmt("Detected {n} form fields", &[("n", &names.len().to_string())]);
-                }
-            }
-            Err(e) => self.notify_error(e),
-        }
-    }
-
     /// The console's Run: evaluate the input in the active document.
     pub fn run_console(&mut self) {
         let Some((i, id)) = self.active_ids() else { return };

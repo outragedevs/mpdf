@@ -53,7 +53,7 @@ mod rename;
 mod rich_copy;
 pub mod scan_clean;
 mod scan_colours;
-mod scan_fields;
+mod scan_pages;
 mod script_view;
 mod session;
 pub mod signature_image;
@@ -130,7 +130,6 @@ pub use pdfcraft_annot::{
     OverlayLook, Props as CommentProps, ReviewState, Rgb, Shape, Side as CalloutSide, StampGroup, StampKind, Style, callout_attach, callout_knee,
     callout_side, ortho, rect_quad,
 };
-pub use pdfcraft_forms::detect;
 pub use pdfcraft_optimize as optimize;
 pub use pdfcraft_preflight as pdfa;
 pub use pdfcraft_print as print;

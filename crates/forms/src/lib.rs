@@ -21,7 +21,6 @@ pub mod af;
 pub mod appearance;
 mod author;
 mod calc_order;
-pub mod detect;
 mod scripting;
 pub mod table;
 pub use actions::{FieldAction, Trigger, field_action_chains, field_actions, set_field_actions, widget_scripts};

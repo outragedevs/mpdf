@@ -28,6 +28,10 @@ the automation tools, the tests and the parity claims. Removed so far:
   crate. Measurement annotations another program made still show, can be moved, restyled or
   deleted like other comments, and are saved unchanged. Shift still holds a line or polygon level
   or plumb while drawing a comment.
+- **Form field detection.** Prepare a form no longer finds the blanks, lines and boxes of a
+  printed or scanned form and adds fields there (`form_detect_fields`, the Action Wizard step
+  Detect form fields); fields are added by hand. A saved action that had that step loads without
+  it.
 
 **Why:** every feature is code to review, dependencies to update and behaviour to keep working on
 the office's servers. A feature nobody uses only costs that.
