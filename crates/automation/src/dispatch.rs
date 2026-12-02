@@ -431,8 +431,21 @@ impl Automation {
                         // root, so that would land outside it.
                         return Err(failed(format!("{}: is a folder, not a file", path.display())));
                     }
-                    if path.extension().is_none() {
-                        path.set_extension(ext);
+                    match path.extension() {
+                        None => {
+                            path.set_extension(ext);
+                        }
+                        // The file is written as it is: a name saying another format would send
+                        // a reader that picks its decoder by the extension the wrong way.
+                        Some(given) if !extension_names(&given.to_string_lossy(), ext) => {
+                            let kind = if ext == "jpg" { "JPEG" } else { "PNG" };
+                            return Err(ToolError::InvalidArgs(format!(
+                                "{}: this image is saved as a {kind} file, which a .{} name doesn't describe; end the path in .{ext}, or leave the extension off and it is added",
+                                path.display(),
+                                given.to_string_lossy()
+                            )));
+                        }
+                        Some(_) => {}
                     }
                     write_atomic(&path, &bytes)?;
                     json!({ "path": path.to_string_lossy(), "format": ext, "bytes": bytes.len() })
@@ -1028,5 +1041,15 @@ impl Automation {
         out["not_scanned"] = json!(numbered(&report.not_scanned));
         out["skipped"] = json!(skipped);
         Ok(out)
+    }
+}
+
+/// Whether file extension `given` names format `ext` ("jpg" or "png"), in any case: a JPEG file
+/// is also called .jpeg, .jpe or .jfif.
+fn extension_names(given: &str, ext: &str) -> bool {
+    let given = given.to_ascii_lowercase();
+    match ext {
+        "jpg" => matches!(given.as_str(), "jpg" | "jpeg" | "jpe" | "jfif"),
+        other => given == other,
     }
 }

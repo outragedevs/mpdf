@@ -1588,6 +1588,15 @@ fn writing_to_a_folder_touches_nothing_beside_it() {
     assert!(!base.join("root.png").exists() && !root.join("folder.png").exists());
     ok(&mut a, "image_save", json!({ "doc": pic, "page": 1, "image": 1, "path": "folder/picture" }));
     assert!(root.join("folder/picture.png").is_file());
+    // A PNG is not written under a name that says it is another format: a reader choosing its
+    // decoder by the extension would fail on it.
+    for p in ["folder/picture.jpg", "folder/picture.JPEG", "folder/picture.tif", "folder/picture.png.jpg"] {
+        let e = a.call("image_save", &json!({ "doc": pic, "page": 1, "image": 1, "path": p })).unwrap_err();
+        assert!(matches!(&e, ToolError::InvalidArgs(m) if m.contains("PNG") && m.contains(".png")), "{p:?}: {e:?}");
+        assert!(!root.join(p).exists(), "{p:?}");
+    }
+    let saved = ok(&mut a, "image_save", json!({ "doc": pic, "page": 1, "image": 1, "path": "folder/upper.PNG" }));
+    assert_eq!(saved["format"], "png");
     // Folder outputs may still name the root.
     ok(&mut a, "doc_split", json!({ "doc": doc, "every": 1, "out_dir": "." }));
     let _ = std::fs::remove_dir_all(&base);
@@ -4945,6 +4954,11 @@ fn enhance_scanned_file_cleans_the_scan_in_place_through_tools() {
     let mut a = auto(&dir);
     let scan = ok(&mut a, "doc_create", json!({ "from": "images", "paths": ["scan.jpg"] }))["doc"].as_u64().unwrap();
     ok(&mut a, "image_save", json!({ "doc": scan, "page": 1, "image": 1, "path": "before.jpg" }));
+    // Any usual name of a JPEG file takes a JPEG; a PNG name doesn't.
+    ok(&mut a, "image_save", json!({ "doc": scan, "page": 1, "image": 1, "path": "before.JPEG" }));
+    let e = a.call("image_save", &json!({ "doc": scan, "page": 1, "image": 1, "path": "before.png" })).unwrap_err();
+    assert!(matches!(&e, ToolError::InvalidArgs(m) if m.contains("JPEG") && m.contains(".jpg")), "{e:?}");
+    assert!(!dir.join("before.png").exists());
 
     let r = ok(&mut a, "page_enhance_scan", json!({ "doc": scan, "level": 100 }));
     assert_eq!(r["undo"], "Enhance scanned file");
