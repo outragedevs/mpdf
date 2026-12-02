@@ -721,6 +721,7 @@ const LOCAL_DE: &[(&str, &str)] = &[
     ),
     ("Steps mPDF no longer has were left out: {steps}.", "Schritte, die mPDF nicht mehr hat, wurden ausgelassen: {steps}."),
     ("Detect form fields", "Formularfelder erkennen"),
+    ("{step} (removed from mPDF)", "{step} (aus mPDF entfernt)"),
     ("This action has no steps to run.", "Diese Aktion hat keine Schritte, die ausgeführt werden können."),
 ];
 

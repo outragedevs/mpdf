@@ -788,6 +788,19 @@ fn is_image(bytes: &[u8]) -> bool {
             && bytes.get(14..18).and_then(|h| <[u8; 4]>::try_from(h).ok()).is_some_and(|h| matches!(u32::from_le_bytes(h), 12 | 40 | 52 | 56 | 108 | 124)))
 }
 
+/// A GIF, PCX or JPEG 2000 image, by its signature alone: formats mPDF removed
+/// (why/removed-features.md), recognised only so such a file named `.txt` is refused like one
+/// with its own name, not read as text.
+fn is_removed_image(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"GIF87a")
+        || bytes.starts_with(b"GIF89a")
+        // JPEG 2000: the JP2 signature box, or a bare codestream (SOC then SIZ).
+        || bytes.starts_with(&[0, 0, 0, 0x0C, b'j', b'P', b' ', b' ', 0x0D, 0x0A, 0x87, 0x0A])
+        || bytes.starts_with(&[0xFF, 0x4F, 0xFF, 0x51])
+        // PCX: manufacturer 10, a known version, RLE encoding and a known bit depth.
+        || matches!(bytes, [0x0A, 0 | 2 | 3 | 4 | 5, 1, 1 | 2 | 4 | 8, ..])
+}
+
 /// Whether `bytes` named `name` is a PDF, an image Create can embed or plain text (a `.txt` or
 /// `.text` file). `None` for anything else.
 pub fn source_kind(name: &str, bytes: &[u8]) -> Option<SourceKind> {
@@ -797,6 +810,9 @@ pub fn source_kind(name: &str, bytes: &[u8]) -> Option<SourceKind> {
     }
     if is_image(bytes) {
         return Some(SourceKind::Image);
+    }
+    if is_removed_image(bytes) {
+        return None;
     }
     let lower = name.to_ascii_lowercase();
     (lower.ends_with(".txt") || lower.ends_with(".text")).then_some(SourceKind::Text)

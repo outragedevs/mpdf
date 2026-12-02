@@ -355,12 +355,33 @@ fn edit_body(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: &Tokens) -> bool {
     ui.add_space(6.0);
     ui.label(egui::RichText::new(tl!("Steps")).font(theme::semibold(13.0)));
     let mut remove = None;
+    let mut remove_dropped = None;
     egui::Frame::new().fill(t.hover).corner_radius(egui::CornerRadius::same(6)).inner_margin(egui::Margin::same(8)).show(ui, |ui| {
         ui.set_width(ui.available_width());
         if a.steps.is_empty() {
             ui.label(egui::RichText::new(tl!("Add the steps this action runs, in order.")).color(t.text_muted));
         }
-        for (i, s) in a.steps.iter_mut().enumerate() {
+        let count = a.steps.len();
+        let Action { steps, dropped, .. } = &mut *a;
+        // Each step in order, with the steps mPDF no longer has in their places: kept unless
+        // removed here, and never run.
+        let mut gone = dropped.iter().enumerate().peekable();
+        for i in 0..=count {
+            while let Some((j, d)) = gone.next_if(|(_, d)| d.before <= i || i == count) {
+                ui.push_id(("dropped", j), |ui| {
+                    ui.horizontal(|ui| {
+                        let name = tl!(pdfcraft_engine::actions::dropped_step_name(&d.id));
+                        let text = crate::i18n::fmt(tl!("{step} (removed from mPDF)"), &[("step", name)]);
+                        ui.label(egui::RichText::new(text).color(t.text_muted));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.button(tl!("Remove")).clicked() {
+                                remove_dropped = Some(j);
+                            }
+                        });
+                    });
+                });
+            }
+            let Some(s) = steps.get_mut(i) else { continue };
             ui.push_id(i, |ui| {
                 ui.horizontal(|ui| {
                     let step_label = ui.label(format!("{}. {}", i + 1, tl!(s.label())));
@@ -378,6 +399,11 @@ fn edit_body(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: &Tokens) -> bool {
     });
     if let Some(i) = remove {
         a.remove_step(i);
+    }
+    if let Some(j) = remove_dropped
+        && j < a.dropped.len()
+    {
+        a.dropped.remove(j);
     }
     let all = Step::all();
     let add = &mut app.wizard.add;

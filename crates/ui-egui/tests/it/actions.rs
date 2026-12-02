@@ -166,11 +166,53 @@ fn actions_with_removed_steps_say_so_and_do_not_run_empty() {
     h.run_steps(2);
     h.state_mut().wizard.editing.as_mut().unwrap().1.steps.push(Step::FlattenComments);
     h.run_steps(2);
-    // The first step's Remove: the top one.
-    h.get_all_by_label("Remove").min_by(|a, b| a.rect().top().total_cmp(&b.rect().top())).unwrap().click();
+    // The first step's Remove: the one on its row.
+    let first = h.get_by_label("1. Set document title").rect();
+    h.get_all_by_label("Remove").find(|b| (b.rect().center().y - first.center().y).abs() < 8.0).unwrap().click();
     h.run_steps(2);
     let edited = &h.state().wizard.editing.as_ref().unwrap().1;
     let stored: Vec<(String, String)> =
         [("detect_form_fields", ""), ("flatten_comments", "")].iter().map(|(i, a)| (i.to_string(), a.to_string())).collect();
     assert_eq!(edited.stored(), stored);
+}
+
+/// Edit lists a step mPDF removed in its place, marked as removed, and keeps it unless it is
+/// removed there; removed and saved, the action loses its warning and keeps its other steps in
+/// order.
+#[test]
+fn a_removed_step_is_shown_in_edit_and_can_be_removed() {
+    let mut app = PdfCraftApp::new();
+    let mut saved: serde_json::Value = serde_json::from_str(&app.persist()).unwrap();
+    saved["actions"] = serde_json::json!([{ "name": "Mixed", "description": "", "steps": [["flatten_fields", ""], ["detect_form_fields", ""], ["set_title", "Q3"]] }]);
+    app.restore(&saved.to_string());
+    let restored = app.persist();
+    let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_eframe(move |_cc| {
+        let mut app = PdfCraftApp::new();
+        app.restore(&restored);
+        app.set_option("language", "en").unwrap();
+        app
+    });
+    h.run_steps(2);
+    assert!(h.state_mut().execute("actions.wizard"));
+    h.state_mut().wizard.selected = Some("Mixed".into());
+    h.run_steps(3);
+    h.get_by_label("Edit…").click();
+    h.run_steps(3);
+    let removed = h.get_by_label("Detect form fields (removed from mPDF)").rect();
+    // Its row sits between the two steps around it.
+    assert!(h.get_by_label("1. Flatten form fields").rect().top() < removed.top());
+    assert!(removed.top() < h.get_by_label("2. Set document title").rect().top());
+    // Its own Remove: the one on its row.
+    h.get_all_by_label("Remove").find(|b| (b.rect().center().y - removed.center().y).abs() < 8.0).unwrap().click();
+    h.run_steps(3);
+    assert!(h.query_by_label("Detect form fields (removed from mPDF)").is_none());
+    h.get_by_label("Save").click();
+    h.run_steps(3);
+    assert!(h.state().wizard.editing.is_none(), "saved");
+    assert!(h.query_by_label("Steps mPDF no longer has were left out: Detect form fields.").is_none(), "no warning left");
+    let mut fresh = PdfCraftApp::new();
+    fresh.restore(&h.state().persist());
+    let mixed = &fresh.custom_actions[0];
+    assert!(mixed.dropped.is_empty());
+    assert_eq!(mixed.steps, [Step::FlattenFields, Step::SetTitle("Q3".into())]);
 }

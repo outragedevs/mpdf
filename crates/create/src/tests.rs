@@ -594,6 +594,13 @@ fn source_kind_tells_pdfs_images_and_text_apart() {
     assert_eq!(source_kind("a.pcx", &[0x0A, 5, 1, 8]), None);
     assert_eq!(source_kind("a.jp2", &[0, 0, 0, 0x0C, b'j', b'P', b' ', b' ', 0x0D, 0x0A, 0x87, 0x0A]), None);
     assert_eq!(source_kind("notes.txt", b"GIF8 is a word here"), Some(SourceKind::Text));
+    // Named as text, they are still refused, not read as text.
+    assert_eq!(source_kind("scan.txt", b"GIF89a\x01\x00\x01\x00"), None);
+    assert_eq!(source_kind("scan.txt", b"GIF87a\x01\x00\x01\x00"), None);
+    assert_eq!(source_kind("scan.txt", &[0x0A, 5, 1, 8, 0, 0]), None);
+    assert_eq!(source_kind("scan.text", &[0, 0, 0, 0x0C, b'j', b'P', b' ', b' ', 0x0D, 0x0A, 0x87, 0x0A]), None);
+    assert_eq!(source_kind("scan.txt", &[0xFF, 0x4F, 0xFF, 0x51, 0]), None);
+    assert_eq!(source_kind("notes.txt", b"\nnew paragraph"), Some(SourceKind::Text));
 }
 
 /// BigTIFF (version 43, used for large scans) is detected and converted like a classic TIFF.

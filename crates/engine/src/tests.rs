@@ -1554,6 +1554,12 @@ fn files_that_cannot_be_converted_are_refused_clearly() {
     let err = s.convert_to_pdf("archive.zip", &Arc::new(b"PK\x03\x04".to_vec())).unwrap_err();
     assert_eq!(err, EditError::Source("archive.zip: this file type can't be converted; use a PDF, an image or a .txt file".into()));
     assert!(matches!(s.convert_to_pdf("empty", &Arc::new(Vec::new())), Err(EditError::Source(_))));
+    // A GIF (a format mPDF removed) named as text is refused as one named .gif is, not read as text.
+    let gif = Arc::new(b"GIF89a\x01\x00\x01\x00\x80\x00\x00".to_vec());
+    let named_gif = s.convert_to_pdf("scan.gif", &gif).unwrap_err();
+    assert_eq!(named_gif, EditError::Source("scan.gif: this file type can't be converted; use a PDF, an image or a .txt file".into()));
+    let named_txt = s.convert_to_pdf("scan.txt", &gif).unwrap_err();
+    assert_eq!(named_txt, EditError::Source("scan.txt: this file type can't be converted; use a PDF, an image or a .txt file".into()));
     // Damaged inputs of a known type fail with an error, not a panic.
     assert!(s.convert_to_pdf("bad.png", &Arc::new(b"\x89PNG\r\n\x1a\nnope".to_vec())).is_err());
     assert!(s.convert_to_pdf("bad.jpg", &Arc::new(vec![0xFF, 0xD8, 0xFF])).is_err());
