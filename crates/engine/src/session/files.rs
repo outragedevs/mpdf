@@ -80,12 +80,13 @@ impl Session {
 
     /// A file for Combine as PDF bytes: an image or text file is converted; a PDF is returned as
     /// it is, unchecked (Combine reads it itself, with its password), as is a file named .pdf
-    /// without a `%PDF-` header, which the reader may still open.
+    /// without a `%PDF-` header, which the reader may still open, unless its bytes are a format
+    /// mPDF removed (a GIF named `.pdf`, say), which is refused as unconvertible.
     pub fn as_pdf(&self, name: &str, bytes: &Arc<Vec<u8>>) -> Result<Arc<Vec<u8>>, EditError> {
         let pdf = match source_kind(name, bytes) {
             Some(SourceKind::Pdf) => true,
             Some(SourceKind::Image | SourceKind::Text) => false,
-            None => name.to_ascii_lowercase().ends_with(".pdf"),
+            None => name.to_ascii_lowercase().ends_with(".pdf") && !pdfcraft_create::removed_format(name, bytes),
         };
         if pdf { Ok(bytes.clone()) } else { self.convert_to_pdf(name, bytes).map(|(_, pdf)| pdf) }
     }

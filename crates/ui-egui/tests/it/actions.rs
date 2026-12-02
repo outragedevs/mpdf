@@ -131,16 +131,17 @@ fn actions_with_removed_steps_say_so_and_do_not_run_empty() {
     saved["actions"] = serde_json::json!([
         { "name": "Old form", "description": "", "steps": [["detect_form_fields", ""]] },
         { "name": "Mixed", "description": "", "steps": [["detect_form_fields", ""], ["set_title", "Q3"]] },
+        { "name": "Tail", "description": "", "steps": [["set_title", "Q3"], ["detect_form_fields", ""]] },
     ]);
     app.restore(&saved.to_string());
-    assert_eq!(app.custom_actions[0].steps, []);
-    assert_eq!(app.custom_actions[0].dropped.len(), 1);
-    assert_eq!(app.custom_actions[0].dropped[0].id, "detect_form_fields");
-    assert_eq!(app.custom_actions[1].steps, [Step::SetTitle("Q3".into())]);
+    let gone = Step::Dropped { id: "detect_form_fields".into(), arg: String::new() };
+    assert_eq!(app.custom_actions[0].steps, std::slice::from_ref(&gone));
+    assert_eq!(app.custom_actions[1].steps, [gone.clone(), Step::SetTitle("Q3".into())]);
     // Saving the settings writes the stored step back as it was.
     let again: serde_json::Value = serde_json::from_str(&app.persist()).unwrap();
     assert_eq!(again["actions"][0]["steps"], serde_json::json!([["detect_form_fields", ""]]));
     assert_eq!(again["actions"][1]["steps"], saved["actions"][1]["steps"], "the removed step stays where it was");
+    assert_eq!(again["actions"][2]["steps"], saved["actions"][2]["steps"]);
     let restored = app.persist();
 
     let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_eframe(move |_cc| {
@@ -161,19 +162,34 @@ fn actions_with_removed_steps_say_so_and_do_not_run_empty() {
     h.get_by_label("Steps mPDF no longer has were left out: Detect form fields.");
     assert!(!h.get_by_label("Start").accesskit_node().is_disabled());
 
-    // Edited, the removed step stays ahead of the steps that followed it.
-    h.get_by_label("Edit…").click();
+    // Edited: Add Step appends at the end of the whole list, Remove takes the row it is on,
+    // and the removed step keeps its place among the others. Buttons are pressed by the widget,
+    // not at a point: the dialog moves to fit a new row over a few frames.
+    h.get_by_label("Edit…").click_accesskit();
     h.run_steps(2);
-    h.state_mut().wizard.editing.as_mut().unwrap().1.steps.push(Step::FlattenComments);
+    h.get_by_label("Add Step").click_accesskit();
     h.run_steps(2);
-    // The first step's Remove: the one on its row.
     let first = h.get_by_label("1. Set document title").rect();
-    h.get_all_by_label("Remove").find(|b| (b.rect().center().y - first.center().y).abs() < 8.0).unwrap().click();
+    h.get_all_by_label("Remove").find(|b| (b.rect().center().y - first.center().y).abs() < 8.0).unwrap().click_accesskit();
     h.run_steps(2);
-    let edited = &h.state().wizard.editing.as_ref().unwrap().1;
-    let stored: Vec<(String, String)> =
-        [("detect_form_fields", ""), ("flatten_comments", "")].iter().map(|(i, a)| (i.to_string(), a.to_string())).collect();
-    assert_eq!(edited.stored(), stored);
+    h.get_by_label("Save").click_accesskit();
+    h.run_steps(3);
+    let mut fresh = PdfCraftApp::new();
+    fresh.restore(&h.state().persist());
+    assert_eq!(fresh.custom_actions[1].steps, [gone.clone(), Step::RecognizeText]);
+
+    // An action ending in a removed step: a new step goes after it, not before.
+    h.state_mut().wizard.selected = Some("Tail".into());
+    h.run_steps(3);
+    h.get_by_label("Edit…").click_accesskit();
+    h.run_steps(2);
+    h.get_by_label("Add Step").click_accesskit();
+    h.run_steps(2);
+    h.get_by_label("Save").click_accesskit();
+    h.run_steps(3);
+    let mut fresh = PdfCraftApp::new();
+    fresh.restore(&h.state().persist());
+    assert_eq!(fresh.custom_actions[2].steps, [Step::SetTitle("Q3".into()), gone, Step::RecognizeText]);
 }
 
 /// Edit lists a step mPDF removed in its place, marked as removed, and keeps it unless it is
@@ -213,7 +229,7 @@ fn a_removed_step_is_shown_in_edit_and_can_be_removed() {
     let mut fresh = PdfCraftApp::new();
     fresh.restore(&h.state().persist());
     let mixed = &fresh.custom_actions[0];
-    assert!(mixed.dropped.is_empty());
+    assert!(mixed.steps.iter().all(Step::runs));
     assert_eq!(mixed.steps, [Step::FlattenFields, Step::SetTitle("Q3".into())]);
 }
 
@@ -248,8 +264,7 @@ fn an_action_of_removed_steps_saves_when_one_is_removed() {
     let mut fresh = PdfCraftApp::new();
     fresh.restore(&h.state().persist());
     let old = &fresh.custom_actions[0];
-    assert!(old.steps.is_empty());
-    assert_eq!(old.stored(), [("future_step".to_string(), "x".to_string())]);
+    assert_eq!(old.steps, [Step::Dropped { id: "future_step".into(), arg: "x".into() }]);
 }
 
 /// The summary of a run of an action that lost a step names the step it skipped.

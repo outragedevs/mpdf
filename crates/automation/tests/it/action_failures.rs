@@ -13,7 +13,7 @@ fn pdf() -> Vec<u8> {
 }
 
 fn one_step(step: Step) -> Action {
-    Action { name: "Custom".into(), description: String::new(), steps: vec![step], builtin: false, dropped: Vec::new() }
+    Action { name: "Custom".into(), description: String::new(), steps: vec![step], builtin: false }
 }
 
 /// The standard fonts can't draw the character, so the watermark step fails and no file is produced.

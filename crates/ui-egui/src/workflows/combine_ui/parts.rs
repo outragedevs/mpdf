@@ -43,7 +43,9 @@ fn combinable(ext: &str) -> bool {
 pub(super) fn takes(name: &str, bytes: &[u8]) -> bool {
     match pdfcraft_engine::source_kind(name, bytes) {
         Some(_) => true,
-        None => name.to_ascii_lowercase().ends_with(".pdf"),
+        // Named .pdf with no PDF header: the reader may still open it, unless its bytes are a
+        // format mPDF removed (a GIF named .pdf).
+        None => name.to_ascii_lowercase().ends_with(".pdf") && !pdfcraft_engine::removed_format(name, bytes),
     }
 }
 
@@ -283,4 +285,21 @@ pub(super) fn utc_stamp(time: SystemTime) -> String {
 fn civil_from_days(days: u64) -> (i64, u32, u32) {
     // The fallback is unreachable: `days` is at most `u64::MAX / 86_400`, far below `i64::MAX`.
     pdfcraft_cos::civil_from_days(i64::try_from(days).unwrap_or(i64::MAX))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::takes;
+
+    /// A drop takes PDFs (by header, or by name when the bytes aren't a format mPDF removed),
+    /// images and text files, and refuses a GIF named .pdf.
+    #[test]
+    fn a_drop_takes_pdfs_by_name_unless_the_bytes_are_a_removed_format() {
+        assert!(takes("a.pdf", b"%PDF-1.7"));
+        assert!(takes("old.pdf", b"1 0 obj << >> endobj"), "a .pdf with no header may still open");
+        assert!(takes("scan.gif.pdf", b"%PDF-1.7 GIF89a"), "a PDF header wins");
+        assert!(!takes("scan.pdf", b"GIF89a\x01\x00\x01\x00"));
+        assert!(!takes("archive.zip", b"PK\x03\x04"));
+        assert!(takes("notes.txt", b"hello"));
+    }
 }

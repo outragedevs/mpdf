@@ -90,7 +90,7 @@ impl Automation {
             if steps.is_empty() {
                 return Err(ToolError::InvalidArgs("steps is empty: give at least one step (action_list lists them)".into()));
             }
-            Action { name: "Custom".into(), description: String::new(), steps, builtin: false, dropped: Vec::new() }
+            Action { name: "Custom".into(), description: String::new(), steps, builtin: false }
         };
         let folder = self.resolve(a.str("folder")?, true)?;
         std::fs::create_dir_all(&folder).map_err(|e| failed(e.to_string()))?;

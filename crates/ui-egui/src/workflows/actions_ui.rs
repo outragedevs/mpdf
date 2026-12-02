@@ -127,8 +127,8 @@ impl PdfCraftApp {
             }
             // Steps mPDF no longer has ran on none of the files: say so, or the result reads as
             // if the action had done all it once did.
-            if !action.dropped.is_empty() {
-                let skipped: Vec<&str> = action.dropped.iter().map(|d| tl!(pdfcraft_engine::actions::dropped_step_name(&d.id))).collect();
+            let skipped: Vec<&str> = action.skipped().into_iter().map(|name| tl!(name)).collect();
+            if !skipped.is_empty() {
                 msg.push_str(&crate::i18n::fmt(tl!("; skipped: {list}"), &[("list", &skipped.join(", "))]));
             }
             if let Ok(mut s) = p.lock() {
@@ -177,7 +177,7 @@ impl PdfCraftApp {
     fn start_selected_action(&mut self) {
         let Some(action) = self.wizard.selected.as_ref().and_then(|n| self.all_actions().into_iter().find(|a| &a.name == n)) else { return };
         // An action with no steps would only copy the files (Start is disabled for it too).
-        if action.steps.is_empty() {
+        if !action.steps.iter().any(Step::runs) {
             let note = dropped_note(&action).unwrap_or_else(|| tl!("This action has no steps to run.").to_string());
             return self.notify(note);
         }
@@ -223,8 +223,8 @@ pub fn encode(actions: &[Action]) -> serde_json::Value {
         actions
             .iter()
             .map(|a| {
-                // Steps this build doesn't have are written back as stored, in their places.
-                let steps: Vec<serde_json::Value> = a.stored().into_iter().map(|(id, arg)| serde_json::json!([id, arg])).collect();
+                // Steps this build doesn't have are written back as they were read, in their places.
+                let steps: Vec<serde_json::Value> = a.steps.iter().map(|s| serde_json::json!([s.id(), s.arg().unwrap_or("")])).collect();
                 serde_json::json!({ "name": a.name, "description": a.description, "steps": steps })
             })
             .collect(),
@@ -237,14 +237,11 @@ pub fn decode(v: &serde_json::Value) -> Vec<Action> {
             list.iter()
                 .filter_map(|a| {
                     let name = a["name"].as_str()?.to_string();
-                    let stored: Vec<(String, String)> = a["steps"]
-                        .as_array()?
-                        .iter()
-                        .filter_map(|s| Some((s[0].as_str()?.to_string(), s[1].as_str().unwrap_or("").to_string())))
-                        .collect();
-                    // A step mPDF no longer has (Detect form fields, say) is kept aside in its place,
-                    // named in the wizard, and never run.
-                    Some(Action::from_stored(name, a["description"].as_str().unwrap_or("").to_string(), &stored))
+                    // A step mPDF no longer has (Detect form fields, say) stays in its place as a
+                    // dropped step: named in the wizard, never run.
+                    let steps =
+                        a["steps"].as_array()?.iter().filter_map(|s| Some(Step::from_stored(s[0].as_str()?, s[1].as_str().unwrap_or("")))).collect();
+                    Some(Action { name, description: a["description"].as_str().unwrap_or("").to_string(), steps, builtin: false })
                 })
                 .collect()
         })
@@ -253,12 +250,12 @@ pub fn decode(v: &serde_json::Value) -> Vec<Action> {
 
 /// What the wizard says of the steps `a` lost when it was loaded, if it lost any.
 pub fn dropped_note(a: &Action) -> Option<String> {
-    if a.dropped.is_empty() {
+    let names: Vec<&str> = a.skipped().into_iter().map(|name| tl!(name)).collect();
+    if names.is_empty() {
         return None;
     }
-    let names: Vec<&str> = a.dropped.iter().map(|d| tl!(pdfcraft_engine::actions::dropped_step_name(&d.id))).collect();
     let steps = names.join(", ");
-    Some(if a.steps.is_empty() {
+    Some(if !a.steps.iter().any(Step::runs) {
         crate::i18n::fmt(tl!("This action can't run: mPDF no longer has its steps ({steps}). Edit it to add steps."), &[("steps", &steps)])
     } else {
         crate::i18n::fmt(tl!("Steps mPDF no longer has were left out: {steps}."), &[("steps", &steps)])
@@ -301,7 +298,8 @@ pub(crate) fn body(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: &Tokens) -> bool
             }
             ui.add_space(6.0);
             ui.label(egui::RichText::new(tl!("Steps")).font(theme::semibold(13.0)));
-            for (i, s) in a.steps.iter().enumerate() {
+            // The steps that run, numbered; the note below names the others.
+            for (i, s) in a.steps.iter().filter(|s| s.runs()).enumerate() {
                 let arg = s.arg().filter(|x| !x.is_empty()).map(|x| format!(": {x}")).unwrap_or_default();
                 ui.label(format!("{}. {}{arg}", i + 1, tl!(s.label())));
             }
@@ -316,8 +314,7 @@ pub(crate) fn body(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: &Tokens) -> bool
     let mut close = false;
     ui.horizontal(|ui| {
         if ui.button(tl!("New Action…")).clicked() {
-            app.wizard.editing =
-                Some((None, Action { name: String::new(), description: String::new(), steps: Vec::new(), builtin: false, dropped: Vec::new() }));
+            app.wizard.editing = Some((None, Action { name: String::new(), description: String::new(), steps: Vec::new(), builtin: false }));
         }
         if let Some(i) = selected_custom {
             if ui.button(tl!("Edit…")).clicked() {
@@ -331,7 +328,8 @@ pub(crate) fn body(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: &Tokens) -> bool
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             // An action with no steps would only copy the files.
-            let runnable = actions.iter().find(|a| app.wizard.selected.as_deref() == Some(a.name.as_str())).is_some_and(|a| !a.steps.is_empty());
+            let runnable =
+                actions.iter().find(|a| app.wizard.selected.as_deref() == Some(a.name.as_str())).is_some_and(|a| a.steps.iter().any(Step::runs));
             if ui.add_enabled_ui(runnable, |ui| widgets::pill_button(ui, tl_ctx!("action wizard", "Start"), true)).inner.clicked() {
                 close = true;
                 app.start_selected_action();
@@ -361,38 +359,26 @@ fn edit_body(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: &Tokens) -> bool {
     ui.add_space(6.0);
     ui.label(egui::RichText::new(tl!("Steps")).font(theme::semibold(13.0)));
     let mut remove = None;
-    let mut remove_dropped = None;
     egui::Frame::new().fill(t.hover).corner_radius(egui::CornerRadius::same(6)).inner_margin(egui::Margin::same(8)).show(ui, |ui| {
         ui.set_width(ui.available_width());
         if a.steps.is_empty() {
             ui.label(egui::RichText::new(tl!("Add the steps this action runs, in order.")).color(t.text_muted));
         }
-        let count = a.steps.len();
-        let Action { steps, dropped, .. } = &mut *a;
-        // Each step in order, with the steps mPDF no longer has in their places: kept unless
-        // removed here, and never run.
-        let mut gone = dropped.iter().enumerate().peekable();
-        for i in 0..=count {
-            while let Some((j, d)) = gone.next_if(|(_, d)| d.before <= i || i == count) {
-                ui.push_id(("dropped", j), |ui| {
-                    ui.horizontal(|ui| {
-                        let name = tl!(pdfcraft_engine::actions::dropped_step_name(&d.id));
-                        let text = crate::i18n::fmt(tl!("{step} (removed from mPDF)"), &[("step", name)]);
-                        ui.label(egui::RichText::new(text).color(t.text_muted));
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui.button(tl!("Remove")).clicked() {
-                                remove_dropped = Some(j);
-                            }
-                        });
-                    });
-                });
-            }
-            let Some(s) = steps.get_mut(i) else { continue };
+        // Each step in order; one mPDF no longer has is shown in its place, kept unless removed
+        // here, and never run. Only the steps that run are numbered.
+        let mut number = 0;
+        for (i, s) in a.steps.iter_mut().enumerate() {
             ui.push_id(i, |ui| {
                 ui.horizontal(|ui| {
-                    let step_label = ui.label(format!("{}. {}", i + 1, tl!(s.label())));
-                    if let Some(arg) = s.arg_mut() {
-                        ui.add(crate::widgets::line(arg).desired_width(220.0)).labelled_by(step_label.id);
+                    if s.runs() {
+                        number += 1;
+                        let step_label = ui.label(format!("{number}. {}", tl!(s.label())));
+                        if let Some(arg) = s.arg_mut() {
+                            ui.add(crate::widgets::line(arg).desired_width(220.0)).labelled_by(step_label.id);
+                        }
+                    } else {
+                        let text = crate::i18n::fmt(tl!("{step} (removed from mPDF)"), &[("step", tl!(s.label()))]);
+                        ui.label(egui::RichText::new(text).color(t.text_muted));
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui.button(tl!("Remove")).clicked() {
@@ -403,13 +389,10 @@ fn edit_body(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: &Tokens) -> bool {
             });
         }
     });
-    if let Some(i) = remove {
-        a.remove_step(i);
-    }
-    if let Some(j) = remove_dropped
-        && j < a.dropped.len()
+    if let Some(i) = remove
+        && i < a.steps.len()
     {
-        a.dropped.remove(j);
+        a.steps.remove(i);
     }
     let all = Step::all();
     let add = &mut app.wizard.add;
@@ -434,10 +417,9 @@ fn edit_body(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: &Tokens) -> bool {
         ui.label(egui::RichText::new(tl!("An action with this name already exists.")).small().color(t.text_muted));
     }
     let (mut done, mut cancel) = (false, false);
-    // A saved action still holding steps mPDF no longer has saves too, so removing one of them
+    // A saved action holding only steps mPDF no longer has saves too, so removing one of them
     // sticks; it stays unable to start until it has a step to run.
-    let has_steps = !a.steps.is_empty() || (original.is_some() && !a.dropped.is_empty());
-    let ok = !name.is_empty() && !taken && has_steps;
+    let ok = !name.is_empty() && !taken && !a.steps.is_empty();
     ui.horizontal(|ui| {
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if ui.add_enabled_ui(ok, |ui| widgets::pill_button(ui, tl!("Save"), true)).inner.clicked() {

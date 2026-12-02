@@ -1581,6 +1581,15 @@ fn files_for_combine_are_made_into_pdfs_and_pdfs_pass_through() {
     assert!(s.as_pdf("notes.txt", &Arc::new(b"hello".to_vec())).unwrap().starts_with(b"%PDF-"));
     let err = s.as_pdf("archive.zip", &Arc::new(b"PK\x03\x04".to_vec())).unwrap_err();
     assert!(matches!(&err, EditError::Unconvertible(m) if m == "archive.zip"), "{err:?}");
+    // A format mPDF removed, named .pdf, is refused as unconvertible, not passed on as a PDF; a
+    // real PDF header always wins, and so does Insert's own check.
+    let gif = Arc::new(b"GIF89a\x01\x00\x01\x00".to_vec());
+    assert_eq!(s.as_pdf("scan.pdf", &gif).unwrap_err(), EditError::Unconvertible("scan.pdf".into()));
+    let pdf_as_gif = Arc::new(b"%PDF-1.7 GIF89a".to_vec());
+    assert!(Arc::ptr_eq(&s.as_pdf("scan.pdf", &pdf_as_gif).unwrap(), &pdf_as_gif));
+    let mut d = Session::new();
+    let dest = d.open("dest.pdf", None, Arc::new(fixture(1)), None).unwrap();
+    assert_eq!(d.insert_source(dest, "scan.pdf", &gif).map(|_| ()).unwrap_err(), EditError::Unconvertible("scan.pdf".into()));
 }
 
 fn protected(user: &str, owner: &str, permissions: i32) -> Arc<Vec<u8>> {
@@ -7767,7 +7776,6 @@ fn actions_run_their_steps_on_files() {
             actions::Step::FlattenComments,
         ],
         builtin: false,
-        dropped: Vec::new(),
     };
     let mut steps = Vec::new();
     let r = actions::run_on(&custom, "q.pdf", src, true, |i, n| steps.push((i, n))).unwrap();
@@ -7786,14 +7794,11 @@ fn actions_run_their_steps_on_files() {
 fn an_action_with_no_steps_refuses_to_run() {
     let s = Session::new();
     let src = s.create_from_text("t", "Quarterly numbers").unwrap();
-    let mut action = actions::Action { name: "Old".into(), description: String::new(), steps: Vec::new(), builtin: false, dropped: Vec::new() };
+    let mut action = actions::Action { name: "Old".into(), description: String::new(), steps: Vec::new(), builtin: false };
     let mut called = false;
     let err = actions::run_on(&action, "q.pdf", src.clone(), true, |_, _| called = true).unwrap_err();
     assert!(err.contains("no steps"), "{err}");
-    action.dropped = vec![
-        actions::DroppedStep { before: 0, id: "detect_form_fields".into(), arg: String::new() },
-        actions::DroppedStep { before: 0, id: "some_future_step".into(), arg: "x".into() },
-    ];
+    action.steps = vec![actions::Step::from_stored("detect_form_fields", ""), actions::Step::from_stored("some_future_step", "x")];
     let err = actions::run_on(&action, "q.pdf", src, true, |_, _| called = true).unwrap_err();
     assert!(err.contains("Detect form fields") && err.contains("some_future_step"), "{err}");
     assert!(!called, "no step started");
@@ -7804,28 +7809,25 @@ fn an_action_with_no_steps_refuses_to_run() {
 fn an_action_names_its_skipped_steps_in_the_log() {
     let s = Session::new();
     let src = s.create_from_text("t", "Quarterly numbers").unwrap();
-    let stored = [("detect_form_fields".to_string(), String::new()), ("set_title".to_string(), "Q3".to_string())];
-    let action = actions::Action::from_stored("Mixed".into(), String::new(), &stored);
+    let steps = vec![actions::Step::from_stored("detect_form_fields", ""), actions::Step::from_stored("set_title", "Q3")];
+    let action = actions::Action { name: "Mixed".into(), description: String::new(), steps, builtin: false };
+    assert_eq!(action.skipped(), ["Detect form fields"]);
     let r = actions::run_on(&action, "q.pdf", src, true, |_, _| {}).unwrap();
     assert_eq!(r.log, ["Detect form fields: skipped, mPDF no longer has it", "Set document title"]);
 }
 
-/// Steps this build doesn't have keep their places: read and written back unchanged they come
-/// out in the stored order, and removing a step keeps them among the steps around them.
+/// A stored step this build doesn't have is a step of its own in the list: it keeps its id
+/// and argument, never runs, and has a name to show.
 #[test]
-fn dropped_steps_keep_their_places() {
-    let stored = |list: &[(&str, &str)]| list.iter().map(|(i, a)| (i.to_string(), a.to_string())).collect::<Vec<_>>();
-    let order = stored(&[("detect_form_fields", ""), ("flatten_fields", ""), ("set_title", "Q3"), ("future", "x"), ("sanitize", "")]);
-    let mut a = actions::Action::from_stored("Mixed".into(), String::new(), &order);
-    assert_eq!(a.steps, [actions::Step::FlattenFields, actions::Step::SetTitle("Q3".into()), actions::Step::Sanitize]);
-    assert_eq!(a.stored(), order, "read and written back in the same order");
-    a.remove_step(1);
-    assert_eq!(a.stored(), stored(&[("detect_form_fields", ""), ("flatten_fields", ""), ("future", "x"), ("sanitize", "")]));
-    a.remove_step(0);
-    a.steps.push(actions::Step::FlattenComments);
-    assert_eq!(a.stored(), stored(&[("detect_form_fields", ""), ("future", "x"), ("sanitize", ""), ("flatten_comments", "")]));
-    a.remove_step(9);
-    assert_eq!(a.stored().len(), 4, "a step that isn't there changes nothing");
+fn a_stored_step_this_build_lacks_is_kept_as_dropped() {
+    let gone = actions::Step::from_stored("detect_form_fields", "");
+    assert_eq!(gone, actions::Step::Dropped { id: "detect_form_fields".into(), arg: String::new() });
+    assert!(!gone.runs());
+    assert_eq!((gone.id(), gone.arg(), gone.label()), ("detect_form_fields", Some(""), "Detect form fields"));
+    let future = actions::Step::from_stored("future", "x");
+    assert_eq!((future.id(), future.arg(), future.label()), ("future", Some("x"), "future"));
+    assert_eq!(actions::Step::from_stored("set_title", "Q3"), actions::Step::SetTitle("Q3".into()));
+    assert!(!actions::Step::all().iter().any(|s| !s.runs()), "the step picker offers no dropped step");
 }
 
 /// #5080: a "Run a JavaScript" step honours the caller's JavaScript preference. With it on, the
@@ -7839,7 +7841,6 @@ fn an_action_runs_a_javascript_step_only_when_javascript_is_on() {
         description: String::new(),
         steps: vec![actions::Step::RunJavaScript("getField('price').value = 3;".into())],
         builtin: false,
-        dropped: Vec::new(),
     };
     let src = Arc::new(scripted_form());
     // JavaScript on: the step runs, so the saved file has price = 3.
@@ -11389,7 +11390,7 @@ fn a_rewriting_edit_is_refused_when_the_field_walk_passes_a_signature_over() {
 fn an_action_appends_to_a_file_whose_field_walk_passes_a_signature_over() {
     let bytes = Arc::new(signed_field_named(64 << 10));
     let steps = vec![actions::Step::from_id("set_title", "Checked").unwrap()];
-    let title = actions::Action { name: "Title".into(), description: String::new(), steps, builtin: false, dropped: Vec::new() };
+    let title = actions::Action { name: "Title".into(), description: String::new(), steps, builtin: false };
     let r = actions::run_on(&title, "form.pdf", bytes.clone(), true, |_, _| {}).unwrap();
     assert!(r.bytes.starts_with(&bytes[..]), "the action rewrote the file instead of appending to it");
     let mut s = Session::new();

@@ -28,6 +28,13 @@ pub enum Step {
     SetTitle(String),
     /// Run a JavaScript (console context).
     RunJavaScript(String),
+    /// A stored step this build doesn't have (one mPDF removed, such as Detect form fields, or
+    /// one from a newer version): kept in its place in the action, saved as it was read, named
+    /// where the action is shown, and never run.
+    Dropped {
+        id: String,
+        arg: String,
+    },
 }
 
 impl Step {
@@ -49,7 +56,7 @@ impl Step {
     }
 
     /// A stable id (agents, saved actions).
-    pub fn id(&self) -> &'static str {
+    pub fn id(&self) -> &str {
         match self {
             Step::RecognizeText => "recognize_text",
             Step::ReduceFileSize => "reduce_file_size",
@@ -62,10 +69,11 @@ impl Step {
             Step::AddFooter(_) => "add_footer",
             Step::SetTitle(_) => "set_title",
             Step::RunJavaScript(_) => "run_javascript",
+            Step::Dropped { id, .. } => id,
         }
     }
 
-    pub fn label(&self) -> &'static str {
+    pub fn label(&self) -> &str {
         match self {
             Step::RecognizeText => "Recognize text",
             Step::ReduceFileSize => "Reduce file size",
@@ -78,13 +86,15 @@ impl Step {
             Step::AddFooter(_) => "Add footer",
             Step::SetTitle(_) => "Set document title",
             Step::RunJavaScript(_) => "Run a JavaScript",
+            Step::Dropped { id, .. } => dropped_step_name(id),
         }
     }
 
-    /// The step's text argument, if it takes one.
+    /// The step's text argument, if it takes one (a dropped step's as it was stored).
     pub fn arg(&self) -> Option<&str> {
         match self {
             Step::AddWatermark(s) | Step::AddHeader(s) | Step::AddFooter(s) | Step::SetTitle(s) | Step::RunJavaScript(s) => Some(s),
+            Step::Dropped { arg, .. } => Some(arg),
             _ => None,
         }
     }
@@ -103,6 +113,16 @@ impl Step {
             *a = arg.to_string();
         }
         Some(s)
+    }
+
+    /// A stored step: the step with that id, or [`Step::Dropped`] when this build has none.
+    pub fn from_stored(id: &str, arg: &str) -> Step {
+        Step::from_id(id, arg).unwrap_or_else(|| Step::Dropped { id: id.to_string(), arg: arg.to_string() })
+    }
+
+    /// Whether this build runs the step (every step but [`Step::Dropped`]).
+    pub fn runs(&self) -> bool {
+        !matches!(self, Step::Dropped { .. })
     }
 }
 
@@ -123,73 +143,18 @@ pub struct Action {
     pub steps: Vec<Step>,
     /// One of PdfCraft's own actions (can't be edited or deleted).
     pub builtin: bool,
-    /// Stored steps this build doesn't have, left out of `steps` when a saved action was loaded
-    /// and kept, in their place, so saving it again doesn't lose or move them.
-    pub dropped: Vec<DroppedStep>,
-}
-
-/// A stored step this build doesn't have.
-#[derive(Clone, Debug, PartialEq)]
-pub struct DroppedStep {
-    /// How many of the action's `steps` come before it.
-    pub before: usize,
-    pub id: String,
-    pub arg: String,
 }
 
 impl Action {
-    /// Build an action from its stored steps (`[id, argument]` in order), keeping the ones this
-    /// build doesn't have aside, each in its place.
-    pub fn from_stored(name: String, description: String, stored: &[(String, String)]) -> Action {
-        let mut steps = Vec::new();
-        let mut dropped = Vec::new();
-        for (id, arg) in stored {
-            match Step::from_id(id, arg) {
-                Some(step) => steps.push(step),
-                None => dropped.push(DroppedStep { before: steps.len(), id: id.clone(), arg: arg.clone() }),
-            }
-        }
-        Action { name, description, steps, builtin: false, dropped }
-    }
-
-    /// The steps as stored (`[id, argument]`), the dropped ones back in their places: an action
-    /// read with [`Action::from_stored`] and not changed is written back as it was read.
-    pub fn stored(&self) -> Vec<(String, String)> {
-        let mut out = Vec::with_capacity(self.steps.len() + self.dropped.len());
-        let mut dropped = self.dropped.iter().peekable();
-        for (i, step) in self.steps.iter().enumerate() {
-            while let Some(d) = dropped.next_if(|d| d.before <= i) {
-                out.push((d.id.clone(), d.arg.clone()));
-            }
-            out.push((step.id().to_string(), step.arg().unwrap_or("").to_string()));
-        }
-        out.extend(dropped.map(|d| (d.id.clone(), d.arg.clone())));
-        out
-    }
-
-    /// Remove step `i`; the dropped steps after it stay after the steps they followed.
-    pub fn remove_step(&mut self, i: usize) {
-        if i >= self.steps.len() {
-            return;
-        }
-        self.steps.remove(i);
-        for d in &mut self.dropped {
-            if d.before > i {
-                d.before -= 1;
-            }
-        }
+    /// The names of the steps this build doesn't have, in order.
+    pub fn skipped(&self) -> Vec<&str> {
+        self.steps.iter().filter(|s| !s.runs()).map(Step::label).collect()
     }
 }
 
 /// The built-in actions.
 pub fn builtin() -> Vec<Action> {
-    let a = |name: &str, description: &str, steps: Vec<Step>| Action {
-        name: name.into(),
-        description: description.into(),
-        steps,
-        builtin: true,
-        dropped: Vec::new(),
-    };
+    let a = |name: &str, description: &str, steps: Vec<Step>| Action { name: name.into(), description: description.into(), steps, builtin: true };
     vec![
         a(
             "Prepare for Distribution",
@@ -251,6 +216,11 @@ fn apply_step(s: &mut Session, id: DocId, step: &Step, log: &mut Vec<String>) ->
             Edit::AddHeaderFooter { pages: all, settings, replace: false }
         }
         Step::SetTitle(t) => Edit::SetInfo { key: "Title".into(), value: t.clone() },
+        // Named in the log, so a result doesn't read as complete.
+        Step::Dropped { .. } => {
+            log.push(format!("{}: skipped, mPDF no longer has it", step.label()));
+            return Ok(None);
+        }
         Step::RunJavaScript(js) => {
             // A change the document refuses fails the file, as any other step's would (below).
             let o = s.run_javascript_whole(id, js)?;
@@ -284,13 +254,11 @@ pub fn run_on(
     mut progress: impl FnMut(usize, usize),
 ) -> Result<FileResult, String> {
     // An action with no step would only copy the files and call that a success.
-    if action.steps.is_empty() {
-        return Err(match action.dropped.is_empty() {
+    if !action.steps.iter().any(Step::runs) {
+        let skipped = action.skipped();
+        return Err(match skipped.is_empty() {
             true => "the action has no steps to run".to_string(),
-            false => {
-                let names: Vec<&str> = action.dropped.iter().map(|d| dropped_step_name(&d.id)).collect();
-                format!("the action has no steps to run: mPDF no longer has {}", names.join(", "))
-            }
+            false => format!("the action has no steps to run: mPDF no longer has {}", skipped.join(", ")),
         });
     }
     let mut s = Session::new();
@@ -300,8 +268,7 @@ pub fn run_on(
     if let Some(why) = s.get(id).and_then(|d| d.read_only_reason.clone()) {
         return Err(why);
     }
-    // Steps mPDF no longer has are named in the log, so a result doesn't read as complete.
-    let mut log: Vec<String> = action.dropped.iter().map(|d| format!("{}: skipped, mPDF no longer has it", dropped_step_name(&d.id))).collect();
+    let mut log = Vec::new();
     for (i, step) in action.steps.iter().enumerate() {
         progress(i, action.steps.len());
         if let Some(new) = apply_step(&mut s, id, step, &mut log).map_err(|e| format!("{}: {e}", step.label()))? {
