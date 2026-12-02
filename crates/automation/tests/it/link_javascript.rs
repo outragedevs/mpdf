@@ -89,3 +89,47 @@ fn nothing_the_scripts_of_a_run_said_is_left_out() {
     assert!(out["requests"].to_string().contains("125"), "{out}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// What the document's security settings refuse of a script is said; what else it did and asked
+/// for is reported as ever, for a link, the console and a button.
+#[test]
+fn what_a_document_refuses_of_a_script_takes_nothing_else_of_it() {
+    let script = "getField\\('log'\\).value = 'x'; this.getTemplate\\('T'\\).hidden = true; console.println\\('said'\\); this.pageNum = 1;";
+    let pdf = pdf_of(&[
+        "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R 8 0 R] /DA (/Helv 0 Tf 0 g) /DR << /Font << /Helv 5 0 R >> >> >> /Names << /Templates << /Names [(T) 7 0 R] >> >> >>".into(),
+        "<< /Type /Pages /Kids [3 0 R 7 0 R] /Count 2 /MediaBox [0 0 200 300] >>".into(),
+        "<< /Type /Page /Parent 2 0 R /Annots [4 0 R 6 0 R 8 0 R] >>".into(),
+        "<< /Type /Annot /Subtype /Widget /FT /Tx /T (log) /V () /Rect [20 250 180 270] /P 3 0 R /F 4 >>".into(),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".into(),
+        format!("<< /Type /Annot /Subtype /Link /Rect [20 20 180 60] /Border [0 0 0] /A << /S /JavaScript /JS ({script}) >> >>"),
+        "<< /Type /Page /Parent 2 0 R >>".into(),
+        "<< /Type /Annot /Subtype /Widget /FT /Btn /Ff 65536 /T (go) /Rect [20 100 180 120] /P 3 0 R /F 4 >>".into(),
+    ]);
+    let dir = std::env::temp_dir().join(format!("pdfcraft-link-js-refused-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("plain.pdf"), pdf).unwrap();
+    let mut a = Automation::new().with_root(&dir).unwrap();
+    let doc = tool(&mut a, "doc_open", json!({ "path": "plain.pdf" }))["doc"].as_u64().unwrap();
+    tool(&mut a, "doc_protect", json!({ "doc": doc, "permissions_password": "owner", "changes": "none" }));
+    tool(&mut a, "doc_save", json!({ "doc": doc, "path": "locked.pdf" }));
+    let doc = tool(&mut a, "doc_open", json!({ "path": "locked.pdf" }))["doc"].as_u64().unwrap();
+    let plain = script.replace("\\(", "(").replace("\\)", ")");
+    for (name, args) in [
+        ("link_run_javascript", json!({ "doc": doc, "page": 1, "index": 2 })),
+        ("js_run", json!({ "doc": doc, "script": plain })),
+        ("js_run", json!({ "doc": doc, "script": plain, "field": "go" })),
+    ] {
+        let out = tool(&mut a, name, args.clone());
+        // Each refusal is said, one as the error and the other in the console.
+        let said = format!("{} {}", out["error"], out["console"]);
+        assert!(out["error"].is_string() && out["console"].to_string().contains("said"), "{args}: {out}");
+        assert!(said.contains("filling in form fields") && said.contains("page changes"), "{args}: {out}");
+        assert!(out["requests"].to_string().contains("page"), "{args}: {out}");
+        let info = tool(&mut a, "doc_info", json!({ "doc": doc }));
+        // Nothing of it was made.
+        assert_eq!((info["document"]["pages"].as_u64(), info["document"]["dirty"].as_bool()), (Some(2), Some(false)), "{args}: {info}");
+    }
+    // Nothing but a refused change is an error of the tool, as before.
+    assert!(a.call("js_run", &json!({ "doc": doc, "script": "getField('log').value = 'x';" })).is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+}
