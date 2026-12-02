@@ -335,8 +335,7 @@ pub(crate) fn safe_name(s: &str) -> String {
 /// The per-user folder that holds the file of the last Copy Image in Original Format: `Clipboard`
 /// in the portable data folder in portable mode ([`crate::portable`]), otherwise the platform's
 /// per-user cache folder: `~/Library/Caches/mPDF/Clipboard` (macOS),
-/// `%LOCALAPPDATA%\mPDF\Clipboard` (Windows), or `$XDG_CACHE_HOME/pdfcraft/clipboard` /
-/// `~/.cache/pdfcraft/clipboard` (others). Never the shared temporary folder, where another user
+/// `%LOCALAPPDATA%\mPDF\Clipboard` (Windows). Never the shared temporary folder, where another user
 /// could plant a link or a folder of their own.
 fn clipboard_dir() -> Option<std::path::PathBuf> {
     use std::path::PathBuf;
@@ -346,10 +345,8 @@ fn clipboard_dir() -> Option<std::path::PathBuf> {
     let env = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from).filter(|p| p.is_absolute());
     if cfg!(target_os = "macos") {
         env("HOME").map(|h| h.join("Library/Caches/mPDF/Clipboard"))
-    } else if cfg!(windows) {
-        env("LOCALAPPDATA").map(|d| d.join("mPDF").join("Clipboard"))
     } else {
-        env("XDG_CACHE_HOME").or_else(|| env("HOME").map(|h| h.join(".cache"))).map(|d| d.join("mpdf/clipboard"))
+        env("LOCALAPPDATA").map(|d| d.join("mPDF").join("Clipboard"))
     }
 }
 

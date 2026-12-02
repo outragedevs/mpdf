@@ -203,8 +203,8 @@ pub fn read_remote_document(path: &Path) -> Result<Vec<u8>, RemoteDocumentPathEr
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
-        // O_NONBLOCK: Linux 0o4000, macOS and the BSDs 0x4.
-        options.custom_flags(if cfg!(target_os = "linux") { 0o4000 } else { 0x4 });
+        // O_NONBLOCK on macOS.
+        options.custom_flags(0x4);
     }
     let file = options.open(path).map_err(|e| RemoteDocumentPathError::Read(e.to_string()))?;
     let meta = file.metadata().map_err(|e| RemoteDocumentPathError::Read(e.to_string()))?;

@@ -61,13 +61,6 @@ impl PdfCraftApp {
         }
     }
 
-    /// Enable the Linux desktop portal in a native window. Headless contexts keep
-    /// their supplied input and never connect to the user's session bus.
-    #[cfg(target_os = "linux")]
-    pub fn enable_desktop_theme(&mut self) {
-        self.desktop_theme_enabled = true;
-    }
-
     /// Today in `fmt` (or Preferences ▸ Date format), with month and weekday names in the date
     /// language, or the interface language when it follows that.
     pub fn date_text(&self, fmt: Option<&str>) -> Result<String, String> {

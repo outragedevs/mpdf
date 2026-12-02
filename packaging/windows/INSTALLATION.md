@@ -32,4 +32,4 @@ does not prove real installation, elevation, legacy-version upgrades, registry w
 shortcut/menu behaviour, cancellation, rollback or uninstall. Those still require the real
 payload in an authorised clean Windows test environment. Cross-architecture metadata is not
 execution evidence on those architectures. Existing open installer/association PRs must be
-reconciled before publication. Nothing here changes macOS/Linux native packaging conventions.
+reconciled before publication. Nothing here changes macOS native packaging conventions.

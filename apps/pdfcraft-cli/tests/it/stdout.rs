@@ -64,16 +64,6 @@ fn a_closed_stdout_does_not_hide_command_errors() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("info: missing file"));
 }
 
-#[cfg(target_os = "linux")]
-#[test]
-fn other_stdout_errors_fail_without_panicking() {
-    let full = std::fs::OpenOptions::new().write(true).open("/dev/full").unwrap();
-    let out = Command::new(BIN).arg("--version").stdout(full).stderr(Stdio::piped()).spawn().unwrap().wait_with_output().unwrap();
-    assert_eq!(out.status.code(), Some(1));
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("stdout") && !stderr.contains("panicked"), "{stderr}");
-}
-
 #[test]
 fn ordinary_output_keeps_its_format() {
     let out = Command::new(BIN).arg("tools").output().unwrap();

@@ -1,18 +1,15 @@
-//! One PdfCraft per Windows sign-in or Linux/BSD display: a launch that only names files hands them
+//! One PdfCraft per Windows sign-in: a launch that only names files hands them
 //! to the PdfCraft that is already running, where they open as tabs, and exits (#282, #317, #1726).
 //!
-//! Outlook attachments, Explorer double-clicks and Open With all start `mpdf.exe "<file>"`, and
-//! a file manager or `xdg-open` starts `pdfcraft <file>` the same way, so until now every file got
+//! Outlook attachments, Explorer double-clicks and Open With all start `mpdf.exe "<file>"`, so
+//! until now every file got
 //! its own process and window. The first PdfCraft listens on a Unix domain socket. On Windows (10
 //! 1803 and later) it is in `%LOCALAPPDATA%\mPDF` (a portable copy's too, as
 //! `portable-instance-…` and never in its own folder, #889) and is named after the Windows
 //! session (`instance-s1.sock` for session 1), so two sign-ins of the same
-//! user never open files in each other's windows. On Linux and the BSDs it is in
-//! `$XDG_RUNTIME_DIR/mpdf` and is named after the display (`instance-wayland-0.sock`), so a
-//! launch on another display or seat opens its own window there. Either way it lives in a folder
-//! only the user can reach, so other accounts can't create, replace or reach it: nobody else can
-//! intercept a launch or open files in this user's window. Inside a Flatpak, `$XDG_RUNTIME_DIR` is
-//! the app's own and is shared by every run of it, so the handoff works there too. The exchange is
+//! user never open files in each other's windows. It lives in a folder only the user can reach,
+//! so other accounts can't create, replace or reach it: nobody else can intercept a launch or
+//! open files in this user's window. The exchange is
 //! one line each way, a JSON request naming absolute paths and `ok`, and the running app opens the
 //! paths exactly as File ▸ Open would. A `--combine` launch (File Explorer's "Combine files in
 //! PdfCraft", #585, one launch per selected file) hands them over the same way with
@@ -28,26 +25,24 @@
 //! workspace forbids.
 
 use std::sync::{Arc, Mutex, PoisonError};
-#[cfg(any(windows, all(unix, not(target_os = "macos"))))]
+#[cfg(windows)]
 use std::time::Duration;
 
-#[cfg(all(unix, not(target_os = "macos")))]
-use std::os::unix::net::{UnixListener, UnixStream};
 #[cfg(windows)]
 use uds_windows::{UnixListener, UnixStream};
 
 use pdfcraft_ui_egui::{OsEvent, OsEventsFn};
 
 /// Longest request read: one line of JSON, far longer than any real list of paths.
-#[cfg_attr(not(any(windows, all(unix, not(target_os = "macos")))), allow(dead_code))]
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 const MAX_REQUEST: u64 = 1 << 20;
 
 /// How long either side waits for the other before giving up.
-#[cfg(any(windows, all(unix, not(target_os = "macos"))))]
+#[cfg(windows)]
 const TIMEOUT: Duration = Duration::from_secs(5);
 
 /// What this launch should do.
-#[cfg_attr(not(any(windows, all(unix, not(target_os = "macos")))), allow(dead_code))]
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub enum Claim {
     /// The running PdfCraft took the files: exit without a window.
     HandedOff,
@@ -74,13 +69,13 @@ pub struct Server {
 }
 
 impl Server {
-    #[cfg_attr(not(any(windows, all(unix, not(target_os = "macos")))), allow(dead_code))]
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     fn new() -> Self {
         Self { inbox: Arc::default() }
     }
 
     /// Queue files from another launch (to open, or to combine) and wake the UI.
-    #[cfg_attr(not(any(windows, all(unix, not(target_os = "macos")))), allow(dead_code))]
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     fn deliver(&self, paths: Vec<String>, combine: bool) {
         if paths.is_empty() {
             return;
@@ -100,10 +95,8 @@ impl Server {
 
     /// The queue the UI drains every frame (`PdfCraftApp::os_events`). Files that arrived before
     /// the window existed are in the first batch. A batch also brings the window forward, as the
-    /// new window it replaces would have been. A Wayland window can't bring itself forward (winit
-    /// ignores `Focus` there), so on `native_wayland` it asks for the user's attention instead,
-    /// which desktops show by highlighting it in the taskbar.
-    pub fn connect(&self, ctx: &egui::Context, native_wayland: bool) -> OsEventsFn {
+    /// new window it replaces would have been.
+    pub fn connect(&self, ctx: &egui::Context) -> OsEventsFn {
         let wake = ctx.clone();
         self.inbox.lock().unwrap_or_else(PoisonError::into_inner).wake = Some(Box::new(move || wake.request_repaint()));
         let inbox = Arc::clone(&self.inbox);
@@ -115,9 +108,6 @@ impl Server {
             }
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-            if native_wayland {
-                ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Informational));
-            }
             events
         })
     }
@@ -125,7 +115,7 @@ impl Server {
 
 /// The request a launch sends: `{"open":[…]}` (with `"combine":true` for `--combine`) and a
 /// newline.
-#[cfg_attr(not(any(windows, all(unix, not(target_os = "macos")))), allow(dead_code))]
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub fn request(paths: &[String], combine: bool) -> String {
     let mut value = serde_json::json!({ "open": paths });
     if combine {
@@ -139,7 +129,7 @@ pub fn request(paths: &[String], combine: bool) -> String {
 /// The paths a request names and whether they are for Combine files, or `None` when it isn't a
 /// request: anything but one JSON object whose `open` is a non-empty list of non-empty strings
 /// (`combine`, when there, must be a boolean).
-#[cfg_attr(not(any(windows, all(unix, not(target_os = "macos")))), allow(dead_code))]
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub fn parse_request(line: &str) -> Option<(Vec<String>, bool)> {
     let value: serde_json::Value = serde_json::from_str(line.trim_end()).ok()?;
     let open = value.get("open")?.as_array()?;
@@ -172,14 +162,14 @@ pub fn absolute(paths: &[String]) -> Vec<String> {
 /// when the launch asked for anything besides opening (or, with `combine`, combining) files, so
 /// it gets its own window.
 pub fn claim(files: &[String], may_hand_off: bool, combine: bool) -> Claim {
-    #[cfg(any(windows, all(unix, not(target_os = "macos"))))]
+    #[cfg(windows)]
     {
         match socket_path() {
             Some(path) => claim_at(&path, files, may_hand_off, combine),
             None => Claim::Alone,
         }
     }
-    #[cfg(not(any(windows, all(unix, not(target_os = "macos")))))]
+    #[cfg(target_os = "macos")]
     {
         let _ = (files, may_hand_off, combine);
         Claim::Alone
@@ -197,28 +187,6 @@ fn socket_path() -> Option<std::path::PathBuf> {
     // Never the portable folder itself: it may sit where other accounts can write (`C:\Tools`).
     let name = if pdfcraft_ui_egui::portable::data_dir().is_some() { format!("portable-{name}") } else { name };
     std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()).map(|d| std::path::PathBuf::from(d).join("mPDF").join(name))
-}
-
-/// The socket in `$XDG_RUNTIME_DIR/mpdf`; none when `$XDG_RUNTIME_DIR` is unset. Never `/tmp`
-/// instead: other accounts can create files there, and so could listen in this user's place.
-#[cfg(all(unix, not(target_os = "macos")))]
-fn socket_path() -> Option<std::path::PathBuf> {
-    let var = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
-    let name = display_socket_name(var("WAYLAND_DISPLAY").or_else(|| var("DISPLAY")).as_deref());
-    // The XDG base directory spec makes it the user's own (mode 0700), so the folder inside it is
-    // out of other accounts' reach whatever the umask.
-    var("XDG_RUNTIME_DIR").map(|d| std::path::PathBuf::from(d).join("mpdf").join(name))
-}
-
-/// The socket's file name for a display (`WAYLAND_DISPLAY`, else `DISPLAY`): a launch opens its
-/// files on the display it was started on, never in a window on another seat, a nested
-/// compositor or a remote X display. Letters, digits, `-`, `_` and `.` are kept, and of those the
-/// last 32, where an absolute `WAYLAND_DISPLAY` (`/run/user/1000/wayland-1`) differs.
-#[cfg_attr(not(all(unix, not(target_os = "macos"))), allow(dead_code))]
-fn display_socket_name(display: Option<&str>) -> String {
-    let kept: Vec<char> = display.unwrap_or_default().chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')).collect();
-    let display: String = kept.get(kept.len().saturating_sub(32)..).unwrap_or_default().iter().collect();
-    if display.is_empty() { "instance.sock".to_string() } else { format!("instance-{display}.sock") }
 }
 
 /// The Windows session this process runs in, from its access token: the console, each Remote
@@ -254,7 +222,7 @@ fn socket_name(session: Option<u32>, session_name: Option<&str>) -> String {
 /// fail to clear it ("Access is denied") and open a window of its own. The lock is on a file
 /// beside the socket, which is never deleted; the system releases it when the process ends,
 /// however it ends. Best effort: without the lock the launch goes on as before.
-#[cfg(any(windows, all(unix, not(target_os = "macos"))))]
+#[cfg(windows)]
 fn election(socket: &std::path::Path) -> Option<std::fs::File> {
     if let Some(dir) = socket.parent() {
         let _ = std::fs::create_dir_all(dir);
@@ -274,7 +242,7 @@ fn election(socket: &std::path::Path) -> Option<std::fs::File> {
 }
 
 /// [`claim`] with the socket at `path`.
-#[cfg(any(windows, all(unix, not(target_os = "macos"))))]
+#[cfg(windows)]
 fn claim_at(path: &std::path::Path, files: &[String], may_hand_off: bool, combine: bool) -> Claim {
     // Released when this function returns: by then this launch listens, or has handed over.
     let _election = election(path);
@@ -331,7 +299,7 @@ fn claim_at(path: &std::path::Path, files: &[String], may_hand_off: bool, combin
 }
 
 /// Send `files` over `stream` and wait for the running app's `ok`.
-#[cfg(any(windows, all(unix, not(target_os = "macos"))))]
+#[cfg(windows)]
 fn hand_off(stream: &UnixStream, files: &[String], combine: bool) -> std::io::Result<()> {
     use std::io::{BufRead, Read, Write};
     stream.set_read_timeout(Some(TIMEOUT))?;
@@ -344,7 +312,7 @@ fn hand_off(stream: &UnixStream, files: &[String], combine: bool) -> std::io::Re
 }
 
 /// Accept launches on a background thread for as long as the process runs.
-#[cfg(any(windows, all(unix, not(target_os = "macos"))))]
+#[cfg(windows)]
 fn serve(listener: UnixListener) -> Claim {
     let server = Server::new();
     let inbox = Server { inbox: Arc::clone(&server.inbox) };
@@ -368,7 +336,7 @@ fn serve(listener: UnixListener) -> Claim {
 }
 
 /// Read one launch's request, queue its files and confirm.
-#[cfg(any(windows, all(unix, not(target_os = "macos"))))]
+#[cfg(windows)]
 fn receive(stream: &UnixStream, server: &Server) -> std::io::Result<()> {
     use std::io::{BufRead, Read, Write};
     stream.set_read_timeout(Some(TIMEOUT))?;
@@ -471,7 +439,7 @@ mod tests {
         // Before the window exists: queued, nothing to wake yet.
         server.deliver(vec!["a.pdf".into()], false);
         let ctx = egui::Context::default();
-        let mut poll = server.connect(&ctx, false);
+        let mut poll = server.connect(&ctx);
         server.deliver(vec!["b.pdf".into()], false);
         let events = poll();
         assert!(matches!(events.as_slice(), [OsEvent::Open(p)] if p == &["a.pdf", "b.pdf"]));
@@ -496,20 +464,6 @@ mod tests {
         assert!(poll().is_empty());
     }
 
-    #[test]
-    fn each_display_gets_its_own_socket_name() {
-        assert_eq!(display_socket_name(Some("wayland-0")), "instance-wayland-0.sock");
-        assert_eq!(display_socket_name(Some(":0")), "instance-0.sock");
-        assert_ne!(display_socket_name(Some(":1.0")), display_socket_name(Some(":10")));
-        assert_ne!(display_socket_name(Some("wayland-0")), display_socket_name(Some("wayland-1")));
-        // An absolute WAYLAND_DISPLAY keeps the end of its path, where nested compositors differ.
-        let nested = display_socket_name(Some("/home/someone/.cache/nested-compositor/run/wayland-1"));
-        assert!(nested.ends_with("wayland-1.sock") && !nested.contains('/'), "{nested}");
-        assert_eq!(display_socket_name(Some("../../x/y")), "instance-....xy.sock", "never a path");
-        assert_eq!(display_socket_name(None), "instance.sock");
-        assert_eq!(display_socket_name(Some("")), "instance.sock");
-    }
-
     /// The socket is named by the session the process runs in, which Windows always gives.
     #[cfg(windows)]
     #[test]
@@ -520,14 +474,14 @@ mod tests {
         assert!(socket_path().is_none_or(|p| p.file_name().is_some_and(|f| f.to_string_lossy().ends_with(&name))), "{name}");
     }
 
-    #[cfg(any(windows, all(unix, not(target_os = "macos"))))]
+    #[cfg(windows)]
     fn socket(test: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("pdfcraft-instance-{}-{test}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         dir.join(socket_name(None, None))
     }
 
-    #[cfg(any(windows, all(unix, not(target_os = "macos"))))]
+    #[cfg(windows)]
     #[test]
     fn a_second_launch_hands_its_files_to_the_first() {
         let path = socket("hand-off");
@@ -543,7 +497,7 @@ mod tests {
         assert!(poll().is_empty());
     }
 
-    #[cfg(any(windows, all(unix, not(target_os = "macos"))))]
+    #[cfg(windows)]
     #[test]
     fn launches_started_together_share_one_window() {
         // Several files selected in Explorer or a file manager and opened at once: one process per file.
@@ -564,7 +518,7 @@ mod tests {
         assert_eq!(claims.iter().filter(|c| matches!(c, Claim::HandedOff)).count(), 7, "the rest hand over");
     }
 
-    #[cfg(any(windows, all(unix, not(target_os = "macos"))))]
+    #[cfg(windows)]
     #[test]
     fn a_socket_left_by_a_crashed_instance_is_replaced() {
         let path = socket("stale");

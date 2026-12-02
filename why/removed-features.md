@@ -57,6 +57,14 @@ the automation tools, the tests and the parity claims. Removed so far:
   browser, the host-page hooks, `packaging/web`, `cargo xtask wasm` and `cargo xtask
   web-worker-link` are gone, and so are the code paths that existed only for that build. The
   browser build fetched files and models over the network, which mPDF does not do.
+- **Linux and the BSDs.** mPDF is built for macOS and Windows only (owner: "Tylko macOS i
+  Windows"). The Linux and FreeBSD packages (AppImage, Flatpak, deb, rpm, tarballs, desktop entry,
+  metainfo, hicolor icons) and the code that ran only there are gone: the XDG settings and
+  appearance portal, the Wayland GPU and title-bar detection, GNOME text scaling, the
+  per-display single-instance socket, the dbus/xdg-open reveal, latched middle-button
+  auto-scroll and case-insensitive picker globs. Code shared by all Unix systems stays, because
+  macOS uses it. The app-drawn title bar in the interface stays, unused, until the tab strip is
+  reworked.
 
 **Why:** every feature is code to review, dependencies to update and behaviour to keep working on
 the office's servers. A feature nobody uses only costs that.

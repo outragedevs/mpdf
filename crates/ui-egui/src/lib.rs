@@ -136,7 +136,6 @@ pub use persist::units;
 pub use persist::window_state;
 use platform::drag_pointer;
 pub use platform::effects;
-use platform::file_filter;
 pub use platform::file_watch;
 #[cfg(target_os = "macos")]
 use platform::macos_association;
@@ -381,11 +380,6 @@ pub struct PdfCraftApp {
     /// What the passes cost, for the diagnostics log (`platform/perf.rs`); off unless the
     /// desktop app turns it on.
     pub perf: perf::Perf,
-    /// The Linux portal is enabled only by the native host, and starts on the first System choice.
-    #[cfg(target_os = "linux")]
-    desktop_theme: Option<pdfcraft_platform::desktop_theme::DesktopTheme>,
-    #[cfg(target_os = "linux")]
-    desktop_theme_enabled: bool,
     /// How far a mouse-wheel notch scrolls.
     pub scroll_speed: scroll_speed::ScrollSpeed,
     /// Preferences ▸ Invert middle-button drag: the middle button's pan or auto-scroll moves the

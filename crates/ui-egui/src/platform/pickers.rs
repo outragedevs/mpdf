@@ -13,8 +13,6 @@
 //!   blocking `runModal`, which is why this only runs inside the running eframe app.
 //! - Windows: the panel runs on a thread rfd starts when the future is first polled (here, by
 //!   the worker), not inside winit's callback.
-//! - Linux and the BSDs: the XDG portal backend (with a Zenity fallback) also works off the UI
-//!   thread; the optional GTK3 backend shows the panel on rfd's own GTK thread.
 //!
 //! Every native picker goes through [`PdfCraftApp::ask`]: open, save, folder and multi-file
 //! panels alike. What happens with the choice is a closure that runs on that later frame, so

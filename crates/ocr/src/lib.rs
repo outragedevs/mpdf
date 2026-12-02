@@ -789,19 +789,12 @@ mod tests {
     }
 
     /// #103: every release package's layout puts the models where the installed app looks.
-    /// Mirrors packaging/{windows/package.ps1,macos/package.sh,linux/package.sh,freebsd/package.sh}.
+    /// Mirrors packaging/{windows/package.ps1,macos/package.sh}.
     #[test]
     fn finds_the_models_in_every_release_package_layout() {
         let base = std::env::temp_dir().join(format!("pdfcraft-ocr-layouts-{}", std::process::id()));
-        let layouts = [
-            ("windows", "PdfCraft", "PdfCraft/models"),
-            ("macos", "PdfCraft.app/Contents/MacOS", "PdfCraft.app/Contents/Resources/models"),
-            ("linux-deb-rpm", "usr/bin", "usr/share/pdfcraft/models"),
-            ("linux-tar", "pdfcraft-1.0.0-linux-x86_64/bin", "pdfcraft-1.0.0-linux-x86_64/share/pdfcraft/models"),
-            ("appimage", "PdfCraft.AppDir/usr/bin", "PdfCraft.AppDir/usr/share/pdfcraft/models"),
-            ("flatpak", "app/bin", "app/share/pdfcraft/models"),
-            ("freebsd", "usr/local/bin", "usr/local/share/pdfcraft/models"),
-        ];
+        let layouts =
+            [("windows", "PdfCraft", "PdfCraft/models"), ("macos", "PdfCraft.app/Contents/MacOS", "PdfCraft.app/Contents/Resources/models")];
         for (name, exe_dir, models_dir) in layouts {
             let root = base.join(name);
             let (exe_dir, models_dir) = (root.join(exe_dir), root.join(models_dir));

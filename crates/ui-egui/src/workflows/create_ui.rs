@@ -1,7 +1,6 @@
 //! Create a PDF (blank, from images, from text) and Reduce File Size (execution plan M10.2,
 //! M11.1). Opening an image or a text file converts it to a new, unsaved PDF, as Acrobat does.
 
-use crate::file_filter::AddFilterAnyCase as _;
 use std::sync::Arc;
 
 use crate::PdfCraftApp;
@@ -166,9 +165,8 @@ impl PdfCraftApp {
 
     /// Create ▸ Images: several images, one page each, in one new document.
     pub(crate) fn create_from_images_dialog(&mut self) {
-        let dialog = rfd::AsyncFileDialog::new()
-            .add_filter_any_case(tl!("Images"), &["png", "jpg", "jpeg", "tif", "tiff", "bmp"])
-            .set_title(tl!("Choose images"));
+        let dialog =
+            rfd::AsyncFileDialog::new().add_filter(tl!("Images"), &["png", "jpg", "jpeg", "tif", "tiff", "bmp"]).set_title(tl!("Choose images"));
         self.ask(crate::pickers::Ask::Files(dialog), None, |app, files| {
             let mut images = Vec::new();
             for f in files {
@@ -258,7 +256,7 @@ impl PdfCraftApp {
             return self.run_optimize(id, Reduce, &settings, &[], Some(path));
         }
         let Some(doc) = self.session.get(id) else { return };
-        let dialog = rfd::AsyncFileDialog::new().add_filter_any_case("PDF", &["pdf"]).set_file_name(optimized_name(&doc.name, Reduce));
+        let dialog = rfd::AsyncFileDialog::new().add_filter("PDF", &["pdf"]).set_file_name(optimized_name(&doc.name, Reduce));
         let dialog = crate::editing::in_document_folder(dialog, doc.path.as_deref());
         // With the target, a document closed, switched from or edited meanwhile isn't compressed.
         self.ask_one(crate::pickers::Ask::Save(dialog), Some(id), move |app, path| {
@@ -335,7 +333,7 @@ impl PdfCraftApp {
         bytes: Arc<Vec<u8>>,
         saved: impl FnOnce(&mut Self, String) + Send + 'static,
     ) {
-        let dialog = rfd::AsyncFileDialog::new().add_filter_any_case("PDF", &["pdf"]).set_file_name(&name);
+        let dialog = rfd::AsyncFileDialog::new().add_filter("PDF", &["pdf"]).set_file_name(&name);
         let dialog = crate::editing::in_document_folder(dialog, folder.as_deref());
         self.ask_one(crate::pickers::Ask::Save(dialog), None, move |app, p| {
             let path = p.to_string_lossy().into_owned();

@@ -53,7 +53,8 @@ impl AutoScroll {
     /// once started, moving outside that viewport still controls the speed. `invert` is
     /// Preferences ▸ Invert middle-button drag: the returned delta scrolls the other way.
     pub(crate) fn update(&mut self, ui: &egui::Ui, viewport: egui::Rect, organize: bool, invert: bool) -> Vec2 {
-        self.update_for_platform(ui, viewport, organize, cfg!(target_os = "linux"), invert)
+        // Latched auto-scroll was the Linux behaviour; mPDF pans while the button is held.
+        self.update_for_platform(ui, viewport, organize, false, invert)
     }
 
     fn update_for_platform(&mut self, ui: &egui::Ui, viewport: egui::Rect, organize: bool, supported: bool, invert: bool) -> Vec2 {

@@ -736,39 +736,6 @@ mod tests {
         assert_eq!(session.run(removed, &[]).result.as_deref(), Some("true"));
     }
 
-    /// Observe real address-space growth for four simultaneously live document workers.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn persistent_workers_do_not_reserve_a_gibibyte_per_document() {
-        const CHILD: &str = "PDFCRAFT_WORKER_RESERVATION_TEST_CHILD";
-        if std::env::var_os(CHILD).is_none() {
-            let result = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "session::tests::persistent_workers_do_not_reserve_a_gibibyte_per_document", "--nocapture"])
-                .env(CHILD, "1")
-                .output()
-                .unwrap();
-            assert!(result.status.success(), "reservation child failed: {}", String::from_utf8_lossy(&result.stderr));
-            eprintln!("{}", String::from_utf8_lossy(&result.stderr));
-            return;
-        }
-        /// Read the kernel's virtual-size metric, in bytes, for this isolated test process.
-        fn virtual_bytes() -> u64 {
-            let status = std::fs::read_to_string("/proc/self/status").unwrap();
-            status.lines().find_map(|line| line.strip_prefix("VmSize:")?.split_whitespace().next()?.parse::<u64>().ok()).unwrap() * 1024
-        }
-        let before = virtual_bytes();
-        let mut workers: Vec<_> = (0..4).map(|_| ScriptSession::default()).collect();
-        for worker in &mut workers {
-            assert_eq!(worker.run(job("digit('1');"), &[]).result.as_deref(), Some("1"));
-        }
-        let growth = virtual_bytes().saturating_sub(before);
-        eprintln!("four live document workers: virtual address-space growth {growth} bytes");
-        assert!(growth < 768 * 1024 * 1024, "four workers reserved {growth} bytes");
-        for worker in &mut workers {
-            assert_eq!(worker.run(job("digit('2');"), &[]).result.as_deref(), Some("12"));
-        }
-    }
-
     /// Run parser/compiler boundary cases in a child process so a stack abort is observable.
     #[test]
     fn document_worker_contains_hostile_and_boundary_scripts() {

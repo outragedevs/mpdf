@@ -103,10 +103,6 @@ impl PdfCraftApp {
             show_page_edge_shadows: true,
             effects: Default::default(),
             perf: Default::default(),
-            #[cfg(target_os = "linux")]
-            desktop_theme: None,
-            #[cfg(target_os = "linux")]
-            desktop_theme_enabled: false,
             scroll_speed: scroll_speed::ScrollSpeed::default(),
             invert_middle_drag: false,
             animation_effects: motion::AnimationEffects::default(),

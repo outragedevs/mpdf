@@ -3,7 +3,6 @@
 //! page the range selects, with the marks laid out on it. "Update" opens the same dialog in
 //! replace mode.
 
-use crate::file_filter::AddFilterAnyCase as _;
 use std::collections::{HashMap, HashSet};
 
 use egui::{Align, Color32, CornerRadius, Layout, Rect, Stroke, pos2, vec2};
@@ -789,7 +788,7 @@ pub(crate) fn body(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: &Tokens, kind: M
     });
     // Browse…: the picker answers on a later frame, into the draft.
     if browse {
-        let dialog = rfd::AsyncFileDialog::new().add_filter_any_case(tl!("PDF or image"), &["pdf", "png", "jpg", "jpeg", "tif", "tiff", "bmp"]);
+        let dialog = rfd::AsyncFileDialog::new().add_filter(tl!("PDF or image"), &["pdf", "png", "jpg", "jpeg", "tif", "tiff", "bmp"]);
         let epoch = app.dialog_epoch();
         app.ask_one(crate::pickers::Ask::File(dialog), None, move |app, p| {
             // Only into the dialog that asked: not one closed meanwhile, or opened again since.

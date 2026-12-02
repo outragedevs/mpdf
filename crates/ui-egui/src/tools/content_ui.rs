@@ -3,7 +3,6 @@
 //! (images keep their proportions), double-click text to retype it, format it from the panel,
 //! Delete to remove it. Each change is one undoable engine edit.
 
-use crate::file_filter::AddFilterAnyCase as _;
 use egui::{Color32, CornerRadius, Pos2, Rect, Stroke};
 use pdfcraft_engine::{Added, AddedContent, AddedText, Edit};
 use pdfcraft_render::DocInfo;
@@ -983,8 +982,7 @@ impl crate::PdfCraftApp {
             Some(p) if p.ends_with(".png") || p.ends_with(".jpg") => read(self, p.into()),
             Some(_) => {}
             None => {
-                let dialog =
-                    rfd::AsyncFileDialog::new().add_filter_any_case(tl!("Images"), &["png", "jpg", "jpeg", "tif", "tiff", "bmp"]).set_title(title);
+                let dialog = rfd::AsyncFileDialog::new().add_filter(tl!("Images"), &["png", "jpg", "jpeg", "tif", "tiff", "bmp"]).set_title(title);
                 let target = self.active_ids().map(|(_, id)| id);
                 self.ask_one(crate::pickers::Ask::File(dialog), target, read);
             }

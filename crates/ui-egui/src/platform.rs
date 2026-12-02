@@ -1,6 +1,5 @@
 pub(super) mod drag_pointer;
 pub mod effects;
-pub(super) mod file_filter;
 pub mod file_watch;
 #[cfg(target_os = "macos")]
 pub(super) mod macos_association;

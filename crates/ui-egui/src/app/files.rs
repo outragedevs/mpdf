@@ -1,5 +1,4 @@
 use super::*;
-use crate::file_filter::AddFilterAnyCase as _;
 
 /// Whether an open's reply asks for a password: the file is encrypted and none, or a wrong one,
 /// was given.
@@ -981,7 +980,7 @@ impl PdfCraftApp {
 
     /// The File ▸ Open picker ([`Self::open_filters`]), each type matched in any letter case.
     pub(super) fn open_picker() -> rfd::AsyncFileDialog {
-        Self::open_filters().into_iter().fold(rfd::AsyncFileDialog::new(), |dialog, (name, extensions)| dialog.add_filter_any_case(name, &extensions))
+        Self::open_filters().into_iter().fold(rfd::AsyncFileDialog::new(), |dialog, (name, extensions)| dialog.add_filter(name, &extensions))
     }
 
     pub fn open_dialog(&mut self) {

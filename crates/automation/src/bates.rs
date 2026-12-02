@@ -368,17 +368,6 @@ mod tests {
 
     // Not on macOS: APFS keeps only UTF-8 file names, so no output there can have such a name, and
     // creating the probe fails before the check runs.
-    #[cfg(all(unix, not(target_os = "macos")))]
-    #[test]
-    fn output_probe_paths_preserve_non_utf8_names() {
-        use std::os::unix::ffi::OsStringExt;
-        let dir = tempfile::tempdir().unwrap();
-        let first = dir.path().join(std::ffi::OsString::from_vec(vec![b'o', 0xff]));
-        let second = dir.path().join(std::ffi::OsString::from_vec(vec![b'o', 0xfe]));
-        let targets = vec![("first.pdf".into(), first), ("second.pdf".into(), second)];
-        assert!(check_unique_outputs(&targets, false).is_ok());
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
-    }
 
     #[cfg(windows)]
     #[test]

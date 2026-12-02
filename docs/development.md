@@ -53,26 +53,13 @@ installations still default to Light. System follows native appearance events on
 Windows. The native window keeps its inherited appearance in every mode; both egui style branches
 use the selected application palette, so desktop changes cannot override a manual choice.
 
-On Linux the native app starts an XDG Settings portal subscription when System is first selected.
-It reads `org.freedesktop.appearance` / `color-scheme`, where numeric `1` requests Dark, `2` requests
-Light, and `0` means no preference. When that states no preference or is missing, it falls back to
-`org.gnome.desktop.interface` / `color-scheme` (`prefer-dark`, `prefer-light`, `default`), which
-XFCE's portal answers instead of the freedesktop namespace; KDE answers only the freedesktop one. The subscription is installed before the initial read. Initial
-results and later `SettingChanged` signals wake an idle window. There is no periodic desktop
-polling, and signals received in a manual mode update the cache without requesting frames.
-
-System falls back to Light if no appearance is available, including an absent portal, an
-unsupported appearance backend, no preference, an unknown value or a failed connection. This
-does not rewrite the saved System choice. The watcher cancels when its window closes; it does not
-reconnect after a session-bus disconnection. Headless UI contexts use their supplied egui input and
-do not contact a desktop session bus. Page and document colours retain their existing behavior.
-
+System falls back to Light if no appearance is available. This does not rewrite the saved
+System choice. Page and document colours retain their existing behavior.
 
 ## Logs
 
 The desktop app writes its `log` records to standard error and to `logs/pdfcraft.log` in its
-data folder: Linux and FreeBSD `~/.local/share/pdfcraft/logs/` (or
-`$XDG_DATA_HOME/pdfcraft/logs/`), macOS `~/Library/Application Support/PdfCraft/logs/`, Windows
+data folder: macOS `~/Library/Application Support/PdfCraft/logs/`, Windows
 `%APPDATA%\PdfCraft\data\logs\`. In portable mode (a `portable.txt` file next to the executable, as
 the Windows portable zip ships) the settings folder is `PdfCraftData\` beside the executable, and
 crash recovery and new digital IDs go there too. A start from a desktop menu, Finder or the Start
@@ -167,15 +154,8 @@ apply.
 
 ## Preferences
 
-Linux and FreeBSD store `app.ron` in `$XDG_CONFIG_HOME/pdfcraft/`, or
-`~/.config/pdfcraft/` when that variable is unset, empty or relative. This follows the
-[XDG Base Directory Specification](https://specifications.freedesktop.org/basedir/latest/).
-On first launch after upgrading, existing `app.ron` preferences are copied from the old
-data folder without replacing an existing configuration file. The old copy is retained;
-logs, crash recovery and digital IDs stay in their data locations. If migration fails,
-the app logs the failure and continues using the original preferences folder.
-The existing PrintCraft-to-PdfCraft migration runs first. macOS, Windows and portable
-copies retain their current preferences locations.
+The PrintCraft-to-PdfCraft migration runs first. macOS, Windows and portable copies keep their
+preferences in their usual locations.
 
 ## Environment variables
 
@@ -183,17 +163,14 @@ copies retain their current preferences locations.
 |---|---|
 | `RUST_LOG` | Log levels for standard error and the log file (see [Logs](#logs)) |
 | `RUST_BACKTRACE` | `1` adds a backtrace to the report of an internal error |
-| `XDG_CONFIG_HOME` | Linux/FreeBSD: absolute configuration base for `pdfcraft/app.ron`; defaults to `~/.config` |
-| `XDG_DATA_HOME` | Linux/FreeBSD: base of the log folder and crash recovery; previous preferences are migrated from here |
-| `WGPU_POWER_PREF` | GPU choice; by default PdfCraft draws on the GPU the Wayland compositor draws with (it says so through linux-dmabuf feedback), else the GPU that drives the primary display (Windows) or the built-in panel (Linux), else the low-power (integrated) GPU. The log says which one was chosen |
+| `WGPU_POWER_PREF` | GPU choice; by default PdfCraft draws on the GPU that drives the primary display (Windows), else the low-power (integrated) GPU. The log says which one was chosen |
 | `WGPU_BACKEND` | Graphics backend; by default Windows uses Direct3D 12, falling back to OpenGL |
 | `WGPU_DX12_PRESENTATION_SYSTEM` | Windows, Direct3D 12: `hwnd` presents through a swap chain on the window itself, which Windows stretches while the window is resized (#2738); unset or `visual`, PdfCraft presents through a DirectComposition visual |
 | `WGPU_VALIDATION_INDIRECT_CALL` | `1` turns wgpu's check of indirect draw arguments back on. PdfCraft draws nothing indirectly and turns it off, since the compute shader the check needs fails to compile on some drivers (Metal on an Intel Iris Pro), which lost the device at start-up |
 | `PDFCRAFT_REDUCED_EFFECTS` | `1` reduces effects (no shadows, fades, paper under loaded pages, caret blink, system-following animations or dithering) on any adapter; `0` never does; unset, they are reduced while wgpu draws on a CPU (see [Software renderers](#software-renderers)) |
 | `PDFCRAFT_MAX_FPS` | Frames a second while effects are reduced: `1` to `240`, `0` for no cap; unset or anything else, 30 (see [Software renderers](#software-renderers)) |
 | `PDFCRAFT_RENDERER` | `gl` starts with OpenGL (glow) and never loads wgpu; `wgpu` reports a wgpu failure instead of retrying with OpenGL; unset, wgpu is retried with OpenGL when it can't start (see [Renderer fallback](#renderer-fallback)) |
-| `PDFCRAFT_TITLEBAR` | Linux: `app` draws PdfCraft's own title bar (window buttons in the tab strip, in the order of GNOME's `button-layout`, and resize edges); `system` keeps the frame winit or the desktop draws; unset, PdfCraft draws its own when the Wayland compositor draws no frames (GNOME), and leaves it to the desktop otherwise (KDE, Sway, Hyprland, X11). Where PdfCraft draws it, Preferences ▸ Use system title bar switches back to winit's frame without a restart; `system` also hides that option |
-| `PDFCRAFT_BUILD_LABEL` | Build time: a label for a local or patched build (letters, digits, inner dots), shown after the version in `--version`, About and the log (`0.7.1 (titlebar)`). `packaging/linux/package.sh` also puts it in the file names and the .rpm/.deb release (`1.titlebar`), which upgrades over the release of the same version |
+| `PDFCRAFT_BUILD_LABEL` | Build time: a label for a local or patched build (letters, digits, inner dots), shown after the version in `--version`, About and the log (`0.7.1 (titlebar)`). |
 | `CRAFT_FONTS_DIR` | Build time: a [craft-fonts](https://github.com/storytold/craft-fonts) checkout to embed (Japanese fonts) |
 
 ## Fonts and attribution

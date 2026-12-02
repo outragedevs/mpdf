@@ -169,8 +169,7 @@ impl RecoveryStore {
 
     /// `Recovery` in the portable data folder in portable mode ([`crate::portable`]), otherwise
     /// the platform's per-user data folder: `~/Library/Application Support/mPDF/Recovery`
-    /// (macOS), `%LOCALAPPDATA%\mPDF\Recovery` (Windows), or
-    /// `$XDG_DATA_HOME/mpdf/recovery` / `~/.local/share/mpdf/recovery` (others).
+    /// (macOS) or `%LOCALAPPDATA%\mPDF\Recovery` (Windows).
     pub fn default_dir() -> Option<PathBuf> {
         if let Some(dir) = crate::portable::data_dir() {
             return Some(dir.join("Recovery"));
@@ -178,10 +177,8 @@ impl RecoveryStore {
         let env = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
         if cfg!(target_os = "macos") {
             env("HOME").map(|h| h.join("Library/Application Support/mPDF/Recovery"))
-        } else if cfg!(windows) {
-            env("LOCALAPPDATA").map(|d| d.join("mPDF").join("Recovery"))
         } else {
-            env("XDG_DATA_HOME").or_else(|| env("HOME").map(|h| h.join(".local/share"))).map(|d| d.join("mpdf/recovery"))
+            env("LOCALAPPDATA").map(|d| d.join("mPDF").join("Recovery"))
         }
     }
 
@@ -200,10 +197,8 @@ pub fn default_dictionary_dir() -> Option<PathBuf> {
     let env = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
     if cfg!(target_os = "macos") {
         env("HOME").map(|h| h.join("Library/Application Support/mPDF/Dictionary"))
-    } else if cfg!(windows) {
-        env("LOCALAPPDATA").map(|d| d.join("mPDF").join("Dictionary"))
     } else {
-        env("XDG_DATA_HOME").or_else(|| env("HOME").map(|h| h.join(".local/share"))).map(|d| d.join("mpdf/dictionary"))
+        env("LOCALAPPDATA").map(|d| d.join("mPDF").join("Dictionary"))
     }
 }
 

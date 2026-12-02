@@ -3,7 +3,7 @@ only inside the macOS DMG background (packaging/macos/dmg/). The icon files in t
 now the mPDF icon and are NOT covered by it: see docs/brand/LICENSE-brand.txt.
 
 PdfCraft app icon (pdfcraft.svg, pdfcraft-small.svg and every file derived from them in this
-directory: pdfcraft-1024.png, pdfcraft.icns, pdfcraft.ico, hicolor/).
+directory: pdfcraft-1024.png, pdfcraft-256.png, pdfcraft.icns, pdfcraft.ico).
 
 Original artwork made for this project by the project owner, drawn in ArtCraft and vectorised for
 PdfCraft (no third-party material). Licensed like the rest of PdfCraft, under either of

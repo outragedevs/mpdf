@@ -19,7 +19,6 @@ mod root_arguments;
 mod run_report;
 mod run_root;
 mod split;
-mod stderr;
 mod stdout;
 mod text;
 mod ui_control;

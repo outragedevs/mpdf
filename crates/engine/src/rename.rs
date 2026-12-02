@@ -186,10 +186,6 @@ const DEVICE_NAMES: [&str; 33] = [
 const MAX_PATH_LEN: Option<usize> = Some(259);
 #[cfg(target_os = "macos")]
 const MAX_PATH_LEN: Option<usize> = Some(1023);
-#[cfg(target_os = "linux")]
-const MAX_PATH_LEN: Option<usize> = Some(4095);
-#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
-const MAX_PATH_LEN: Option<usize> = None;
 
 /// The length of `path` in the unit this system limits it in.
 fn path_len(path: &Path) -> usize {
@@ -482,7 +478,6 @@ thread_local! {
 }
 
 /// Note that a move was made by `step` (tests only).
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 #[cfg_attr(not(test), allow(unused_variables))]
 fn made_by(step: &'static str) {
     #[cfg(test)]
@@ -500,7 +495,7 @@ fn no_safe_move() -> std::io::Error {
 /// `renameat2(RENAME_NOREPLACE)` and macOS's `renameatx_np(RENAME_EXCL)`. A file system that does
 /// not take them (FAT and exFAT on macOS, some network file systems) has no such step at all:
 /// [`without_exclusive_rename`].
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(target_os = "macos")]
 fn rename_exclusive(old: &Path, new: &Path, strict: bool) -> std::io::Result<()> {
     use rustix::fs::{CWD, RenameFlags, renameat_with};
     use rustix::io::Errno;
@@ -530,12 +525,6 @@ fn rename_exclusive(old: &Path, new: &Path, _strict: bool) -> std::io::Result<()
     Ok(())
 }
 
-/// No no-replace rename is known for other systems: refused.
-#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-fn rename_exclusive(_old: &Path, _new: &Path, _strict: bool) -> std::io::Result<()> {
-    Err(no_safe_move())
-}
-
 /// The move on a file system without a no-replace rename. Nothing there moves a file in one
 /// step that can't replace another, so a `strict` caller is refused. The app's own dialog goes
 /// on: with a hard link, which fails by itself when `new` is taken, and then the removal of
@@ -543,7 +532,7 @@ fn rename_exclusive(_old: &Path, _new: &Path, _strict: bool) -> std::io::Result<
 /// lives through never leaves both; one it does not live through can, which is why this is not
 /// for strict callers); and where no hard link can be made (FAT and exFAT, or any other error
 /// that means the link can't be made), over a name it claimed first ([`rename_over_placeholder`]).
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(target_os = "macos")]
 fn without_exclusive_rename(old: &Path, new: &Path, strict: bool) -> std::io::Result<()> {
     if strict {
         return Err(no_safe_move());
@@ -573,7 +562,7 @@ fn without_exclusive_rename(old: &Path, new: &Path, strict: bool) -> std::io::Re
 /// our placeholder and made its own empty file has a file of its own there. While `claim` is
 /// open its inode can't be given to another file, so the comparison can't be fooled by a reused
 /// number.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(target_os = "macos")]
 fn claim_is_untouched(claim: &std::fs::File, new: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
     let (Ok(ours), Ok(named)) = (claim.metadata(), new.symlink_metadata()) else { return false };
@@ -599,7 +588,7 @@ fn claim_is_untouched(claim: &std::fs::File, new: &Path) -> bool {
 /// file systems have no rename that names the file it expects to replace, so this can't be
 /// closed, only kept to those two system calls; a program that creates its file only where
 /// there is none (as this one does) never gets there, because the name is ours from the claim on.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(target_os = "macos")]
 fn rename_over_placeholder(old: &Path, new: &Path) -> std::io::Result<()> {
     let claim = std::fs::OpenOptions::new().write(true).create_new(true).open(new)?;
     rename_onto_claim(old, new, &claim)
@@ -612,7 +601,7 @@ fn rename_over_placeholder(old: &Path, new: &Path) -> std::io::Result<()> {
 /// right before the removal: a failure leaves no stray name and does not delete a file another
 /// program put there. (The file system removes by name only, so a file swapped in between that
 /// look and the removal is not safe from it; that is the same pair of calls as above.)
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(target_os = "macos")]
 fn rename_onto_claim(old: &Path, new: &Path, claim: &std::fs::File) -> std::io::Result<()> {
     if !claim_is_untouched(claim, new) {
         return Err(std::io::ErrorKind::AlreadyExists.into());
@@ -621,7 +610,7 @@ fn rename_onto_claim(old: &Path, new: &Path, claim: &std::fs::File) -> std::io::
 }
 
 /// Take the placeholder `claim` away again, if the name `new` still is it.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(target_os = "macos")]
 fn remove_claim(claim: &std::fs::File, new: &Path) {
     if claim_is_untouched(claim, new) {
         let _ = std::fs::remove_file(new);
@@ -630,14 +619,14 @@ fn remove_claim(claim: &std::fs::File, new: &Path) {
 
 /// Why a move that has to stay inside a folder is refused on a system without a move that can
 /// be kept there (Windows).
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(windows)]
 fn no_rooted_move() -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::Unsupported, RenameFailure::NoRootedMove)
 }
 
 /// The move made below a folder, without following a link (Linux and macOS; see
 /// [`Session::rename_file_in`]).
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(target_os = "macos")]
 mod rooted {
     use rustix::fs::{AtFlags, Mode, OFlags, RenameFlags, openat, renameat, renameat_with, statat};
     use rustix::io::Errno;
@@ -827,9 +816,9 @@ impl Session {
         // move (a sync client, another program): `move_no_replace` refuses to replace it.
         let step = |from: &Path, to: &Path| -> std::io::Result<()> {
             if let Some(_root) = root {
-                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                #[cfg(target_os = "macos")]
                 return rooted::move_no_replace(_root, from, to);
-                #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+                #[cfg(windows)]
                 return Err(no_rooted_move());
             }
             move_no_replace(from, to, strict)
@@ -1124,7 +1113,6 @@ mod tests {
 
     /// Where hard links can't be made the move is the system's no-replace rename: it refuses a
     /// taken name by itself, with no check before it that a file could slip in after.
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     #[test]
     fn the_move_without_hard_links_refuses_a_taken_name_itself() {
         let dir = std::env::temp_dir().join(format!("pdfcraft-rename-exclusive-{}", std::process::id()));
@@ -1211,7 +1199,7 @@ mod tests {
     /// The app's own move where there is no no-replace rename: a hard link and the removal of
     /// the old name where links can be made, a claimed name where they can't; either way a
     /// taken name is refused and one name is left.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(target_os = "macos")]
     #[test]
     fn the_move_without_a_no_replace_rename_links_or_claims() {
         let dir = placeholder_dir("fallback");
@@ -1251,7 +1239,7 @@ mod tests {
 
     /// The move for drives with neither hard links nor a no-replace rename, for a caller that
     /// is not strict: a free name is taken, and exactly one name is left.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(target_os = "macos")]
     #[test]
     fn the_move_over_a_placeholder_takes_a_free_name() {
         let dir = placeholder_dir("free");
@@ -1264,7 +1252,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(target_os = "macos")]
     #[test]
     fn the_move_over_a_placeholder_refuses_a_taken_name() {
         let dir = placeholder_dir("taken");
@@ -1295,7 +1283,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(target_os = "macos")]
     #[test]
     fn a_failed_move_over_a_placeholder_leaves_no_name_behind() {
         let dir = placeholder_dir("failed");
@@ -1317,7 +1305,7 @@ mod tests {
     /// A caller that promises never to replace a file (automation) is refused on a drive with
     /// neither hard links nor a no-replace rename, and nothing is claimed or moved; the app's
     /// own rename goes ahead there.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(target_os = "macos")]
     #[test]
     fn a_strict_move_is_refused_where_no_step_refuses_a_taken_name() {
         let dir = placeholder_dir("strict");
@@ -1338,7 +1326,7 @@ mod tests {
     }
 
     /// The device and inode of the entry `path` itself.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(target_os = "macos")]
     fn entry_id(path: &Path) -> (u64, u64) {
         use std::os::unix::fs::MetadataExt;
         let meta = path.symlink_metadata().unwrap();
@@ -1347,7 +1335,7 @@ mod tests {
 
     /// Another program takes our placeholder away and puts its own file under the name, an
     /// empty one too, before we rename: the name is theirs, and their file is not replaced.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(target_os = "macos")]
     #[test]
     fn a_file_swapped_in_for_the_placeholder_is_not_replaced() {
         let dir = placeholder_dir("swapped");
@@ -1373,7 +1361,7 @@ mod tests {
 
     /// A rename that failed takes our placeholder away again, and only ours: an empty file
     /// another program put in its place meanwhile is theirs and stays.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(target_os = "macos")]
     #[test]
     fn the_cleanup_after_a_failed_move_removes_only_our_placeholder() {
         let dir = placeholder_dir("cleanup");
@@ -1400,7 +1388,7 @@ mod tests {
         let (old, new) = (dir.join("report.pdf"), dir.join("Report.pdf"));
         std::fs::write(&old, b"mine").unwrap();
         // Where case is told apart the two names are two files, and this is an ordinary move.
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(target_os = "macos")]
         if new.exists() {
             let err = rename_over_placeholder(&old, &new).unwrap_err();
             assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists, "{err}");
@@ -1566,7 +1554,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(target_os = "macos")]
     #[test]
     fn a_folder_swapped_for_a_link_out_of_the_root_is_refused() {
         let base = std::env::temp_dir().join(format!("pdfcraft-rename-root-{}", std::process::id()));
@@ -1620,7 +1608,7 @@ mod tests {
         assert_eq!(session.rename_file_in(id, "", Some(&root)), Err(RenameError::Empty));
         assert_eq!(session.rename_file_in(id, "a", Some(&root)), Ok(file.to_string_lossy().into_owned()), "the name it has");
         let confined = session.rename_file_in(id, "b", Some(&root));
-        if cfg!(any(target_os = "linux", target_os = "macos")) {
+        if cfg!(target_os = "macos") {
             assert!(confined.is_ok_and(|to| to.ends_with("b.pdf")));
             assert_eq!(names_in(&root.join("sub")), ["b.pdf"]);
         } else {
@@ -1653,7 +1641,7 @@ mod tests {
         assert_eq!(kind(Error::other("disk error")), RenameFailure::Other("disk error".into()));
         #[cfg(not(windows))]
         assert_eq!(kind(no_safe_move()), RenameFailure::NoSafeMove);
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        #[cfg(windows)]
         assert_eq!(kind(no_rooted_move()), RenameFailure::NoRootedMove);
         assert_eq!(
             RenameError::Failed(RenameFailure::NoSafeMove).to_string(),
