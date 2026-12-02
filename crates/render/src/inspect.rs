@@ -35,7 +35,7 @@ use core::{inspect_structure, spend};
 pub use model::{
     Annotation, Attachment, AttachmentSource, DestView, Field, FieldKind, FontInfo, Layer, LayerItem, LayerOp, LayerRow, Link, LinkTarget,
     MAX_GROUP_DEPTH, OutlineItem, PageInfo, PageTransition, Popup, Portfolio, PortfolioView, RemoteDestination, ReviewStates, TransitionStyle, Xfa,
-    fill_group_text, group_primaries, link_replies, thread_tops,
+    XfaSignals, fill_group_text, group_primaries, link_replies, thread_tops,
 };
 pub use navigation::named_destination;
 #[cfg(test)]
@@ -64,6 +64,8 @@ pub struct DocInfo {
     pub has_javascript: bool,
     /// The form is (also) an XFA form, which isn't read yet (`form.xfa-*` in the parity list).
     pub xfa: Option<Xfa>,
+    /// What the XFA entry says of the form's kind, for a caller that classifies it itself.
+    pub xfa_signals: Option<XfaSignals>,
     pub pages: Vec<PageInfo>,
     pub outline: Vec<OutlineItem>,
     /// The outline has bookmarks that `outline` leaves out (see `OUTLINE_WINDOW`, `OUTLINE_DEPTH`).

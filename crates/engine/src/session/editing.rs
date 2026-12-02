@@ -415,8 +415,7 @@ impl Session {
             }
             return Err(e);
         }
-        doc.edit_notices.clear();
-        crate::xfa_form::forget_edit_xfa_notes(doc);
+        Self::forget_last_edit(doc);
         Self::sync_dirty(doc);
         if let Some(editor) = doc.editor.as_ref()
             && let Some((_, previous, ..)) = editor.redo.last()
@@ -425,6 +424,14 @@ impl Session {
         }
         doc.generation += 1;
         Ok(label)
+    }
+
+    /// What the last edit said (its notices, its XFA notes) no longer describes the document after
+    /// a history transition: undo, redo, revert. Reload opens the file afresh, which starts empty.
+    /// The one place they are forgotten.
+    pub(crate) fn forget_last_edit(doc: &mut Document) {
+        doc.edit_notices.clear();
+        crate::xfa_form::forget_edit_xfa_notes(doc);
     }
 
     /// Redo the last edit of document `id` that [`Session::undo`] took back. Returns its label.
@@ -455,8 +462,7 @@ impl Session {
             }
             return Err(e);
         }
-        doc.edit_notices.clear();
-        crate::xfa_form::forget_edit_xfa_notes(doc);
+        Self::forget_last_edit(doc);
         Self::sync_dirty(doc);
         if let Some(editor) = doc.editor.as_ref()
             && let Some((_, previous, ..)) = editor.undo.last()

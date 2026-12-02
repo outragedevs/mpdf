@@ -256,3 +256,16 @@ fn flattening_that_keeps_the_xfa_says_so_after_the_question() {
     assert_eq!(xfa(&h), Some(pdfcraft_engine::XfaForm::Static), "the field without an appearance stays, and so does the XFA");
     h.get_by_label_contains("Flattening kept this form's XFA data");
 }
+
+/// What an earlier layout of the form left out shows in the notice bar (the first few) and, with
+/// the support notice, in Document Properties.
+#[test]
+fn an_earlier_layouts_warnings_show_in_the_bar_and_document_properties() {
+    let mut h = open(pdfcraft_testkit::xfa::laid_out_form("", &["an image in the logo field", "rows past 500 in the table"]));
+    h.get_by_label_contains("An earlier layout of this form left out: an image in the logo field; rows past 500 in the table");
+    h.state_mut().dialog = Some(pdfcraft_ui_egui::Dialog::Properties(pdfcraft_ui_egui::PropsTab::Advanced));
+    h.run_steps(3);
+    assert!(h.query_all_by_label_contains("XFA form notes").count() >= 1);
+    h.get_by_label_contains("An earlier layout of this XFA form left out: rows past 500 in the table");
+    h.get_by_label_contains("This form also holds XFA data, which mPDF does not support: its fields work");
+}

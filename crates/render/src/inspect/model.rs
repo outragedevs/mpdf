@@ -11,6 +11,20 @@ pub enum Xfa {
     Dynamic,
 }
 
+/// What a document's XFA entry says about the kind of form it is, as read from its dictionaries
+/// and config packet: what a caller that can't open the document for editing classifies by.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct XfaSignals {
+    /// `/NeedsRendering true` on the catalog or the AcroForm.
+    pub needs_rendering: bool,
+    /// What the config packet says of dynamic rendering (`forbidden`, `required`), if anything.
+    pub dynamic_render: Option<String>,
+    /// The AcroForm's own `/Fields` array lists fields.
+    pub own_fields: bool,
+    /// An earlier PdfCraft layout's mark (`/PCXfaLayout`, a dictionary) is on the AcroForm.
+    pub laid_out: bool,
+}
+
 /// A page's presentation transition and display time (ISO 32000-2 §12.4.4): how the page comes
 /// into view in a full-screen presentation, and how long it stays before advancing. Only pages
 /// carrying `/Trans` or `/Dur` are listed. Values outside the spec's ranges fall back to the

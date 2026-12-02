@@ -144,11 +144,10 @@ pub struct FileResult {
     pub bytes: Arc<Vec<u8>>,
     /// One line per step.
     pub log: Vec<String>,
-    /// The file had an XFA form and the run took it out (sanitizing, removing the form fields as
-    /// hidden information), its XFA data with it.
-    pub xfa_removed: bool,
-    /// A Flatten form fields step left the file's XFA form alone ([`XFA_FLATTEN_SKIPPED`]).
-    pub xfa_flatten_skipped: bool,
+    /// What the run did to the file's XFA form, one line each as the log has it: a Flatten form
+    /// fields step that left it alone ([`XFA_FLATTEN_SKIPPED`]), a step that took it out (its
+    /// data with it), a flatten that kept it (fallback fields baked, the template's left).
+    pub xfa: Vec<String>,
 }
 
 /// What an action's log says of the images a Reduce File Size step left, if there are any.
@@ -161,7 +160,7 @@ pub const XFA_FLATTEN_SKIPPED: &str = "skipped: this is an XFA form, and flatten
 
 /// Apply one action step to document `id`, adding what it did to `log`; returns the new
 /// document when the step replaced it.
-fn apply_step(s: &mut Session, id: DocId, step: &Step, log: &mut Vec<String>) -> Result<Option<DocId>, EditError> {
+fn apply_step(s: &mut Session, id: DocId, step: &Step, log: &mut Vec<String>, xfa: &mut Vec<String>) -> Result<Option<DocId>, EditError> {
     let pages = s.get(id).map_or(0, |d| d.info.pages.len());
     let all: Vec<usize> = (0..pages).collect();
     let edit = match step {
@@ -188,7 +187,9 @@ fn apply_step(s: &mut Session, id: DocId, step: &Step, log: &mut Vec<String>) ->
             // that differs from the visible fields. A batch has no one to ask, so the step skips
             // such a file and says why; Flatten form fields on the open document asks first.
             if s.get(id).and_then(crate::Document::xfa_flatten) == Some(crate::XfaFlatten::TakesXfaOut) {
-                log.push(format!("{}: {XFA_FLATTEN_SKIPPED}", step.label()));
+                let line = format!("{}: {XFA_FLATTEN_SKIPPED}", step.label());
+                xfa.push(line.clone());
+                log.push(line);
                 return Ok(None);
             }
             Edit::Flatten { comments: false, fields: true }
@@ -228,7 +229,11 @@ fn apply_step(s: &mut Session, id: DocId, step: &Step, log: &mut Vec<String>) ->
             let notes = s
                 .get(id)
                 .map(|d| d.edit_notices.iter().filter(|n| matches!(n, crate::EditNotice::Xfa(_))).map(ToString::to_string).collect::<Vec<_>>());
-            log.extend(notes.unwrap_or_default().into_iter().map(|n| format!("{}: {n}", step.label())));
+            for n in notes.unwrap_or_default() {
+                let line = format!("{}: {n}", step.label());
+                xfa.push(line.clone());
+                log.push(line);
+            }
         }
         Err(EditError::Redact(pdfcraft_redact::RedactError::NothingToApply)) if removes => log.push(format!("{}: nothing to remove", step.label())),
         Err(EditError::Redact(pdfcraft_redact::RedactError::NothingToApply)) => log.push(format!("{}: nothing to do", step.label())),
@@ -254,20 +259,17 @@ pub fn run_on(
     if let Some(why) = s.get(id).and_then(|d| d.read_only_reason.clone()) {
         return Err(why);
     }
-    let had_xfa = s.get(id).is_some_and(|d| d.xfa_form().is_some());
-    let mut log = Vec::new();
+    let (mut log, mut xfa) = (Vec::new(), Vec::new());
     for (i, step) in action.steps.iter().enumerate() {
         progress(i, action.steps.len());
-        if let Some(new) = apply_step(&mut s, id, step, &mut log).map_err(|e| format!("{}: {e}", step.label()))? {
+        if let Some(new) = apply_step(&mut s, id, step, &mut log, &mut xfa).map_err(|e| format!("{}: {e}", step.label()))? {
             id = new;
         }
     }
     let d = s.get(id).ok_or("the document was lost")?;
     // A signed file keeps its signatures: incremental. Otherwise a clean full rewrite.
     let bytes = if d.is_signed() { s.save_bytes(id) } else { s.save_full_bytes(id) }.map_err(|e| e.to_string())?;
-    let xfa_removed = had_xfa && d.xfa_form().is_none();
-    let xfa_flatten_skipped = log.iter().any(|l| l.contains(XFA_FLATTEN_SKIPPED));
-    Ok(FileResult { name: name.to_string(), bytes, log, xfa_removed, xfa_flatten_skipped })
+    Ok(FileResult { name: name.to_string(), bytes, log, xfa })
 }
 
 #[cfg(test)]
@@ -290,7 +292,7 @@ mod tests {
         let action = super::Action { name: "Flatten".into(), description: String::new(), steps: vec![super::Step::FlattenFields], builtin: false };
         let xfa = Arc::new(pdfcraft_testkit::xfa::static_form("<form1><page1><name>Ada</name></page1></form1>"));
         let r = super::run_on(&action, "xfa.pdf", xfa, false, |_, _| {}).unwrap();
-        assert!(r.log.iter().any(|l| l.contains(super::XFA_FLATTEN_SKIPPED)) && r.xfa_flatten_skipped, "{:?}", r.log);
+        assert!(r.xfa.iter().any(|l| l.contains(super::XFA_FLATTEN_SKIPPED)), "{:?}", r.log);
         let mut s = crate::Session::new();
         let id = s.open("out.pdf", None, r.bytes, None).unwrap();
         assert_eq!(s.get(id).unwrap().xfa_form(), Some(crate::XfaForm::Static), "the XFA is kept");
@@ -299,11 +301,15 @@ mod tests {
         let dynamic = Arc::new(pdfcraft_testkit::xfa::dynamic_form_with_fallback(""));
         let r = super::run_on(&action, "dynamic.pdf", dynamic, false, |_, _| {}).unwrap();
         assert!(r.log.iter().any(|l| l.contains("The XFA was kept")), "{:?}", r.log);
-        assert!(!r.xfa_removed && !r.xfa_flatten_skipped);
+        assert!(
+            r.xfa.iter().any(|l| l.contains("The XFA was kept")) && !r.xfa.iter().any(|l| l.contains(super::XFA_FLATTEN_SKIPPED)),
+            "the template kept is in the file's XFA lines: {:?}",
+            r.xfa
+        );
         // Sanitizing takes the XFA out with the form fields: the file's result says so.
         let sanitize = super::Action { name: "Sanitize".into(), description: String::new(), steps: vec![super::Step::Sanitize], builtin: false };
         let r = super::run_on(&sanitize, "xfa.pdf", Arc::new(pdfcraft_testkit::xfa::static_form("")), false, |_, _| {}).unwrap();
-        assert!(r.xfa_removed, "{:?}", r.log);
+        assert!(r.xfa.iter().any(|l| l.contains("took the XFA out")), "{:?}", r.xfa);
         assert!(r.log.iter().any(|l| l.contains("took the XFA out")), "{:?}", r.log);
     }
 }

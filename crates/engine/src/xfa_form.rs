@@ -59,13 +59,19 @@ fn config_dynamic_render(cos: &pdfcraft_cos::Document) -> Option<String> {
     pdfcraft_render::xfa_config_dynamic_render_of(&bytes)
 }
 
-/// What `cos`'s XFA form is, read once for both questions below.
+/// What `cos`'s XFA form is, read once for both questions below: the signals its XFA entry gives
+/// (as the page inspector reports them for a document that can't be edited), and whether the app
+/// has fields to show.
 struct Reading {
-    shape: pdfcraft_forms::xfa::XfaShape,
+    signals: pdfcraft_render::XfaSignals,
+    has_fields: bool,
+}
+
+impl Reading {
     /// `/NeedsRendering true`, or a config saying `dynamicRender` is `required`.
-    explicitly_dynamic: bool,
-    /// A config saying `dynamicRender` is `forbidden` (Designer's static form).
-    config_static: bool,
+    fn explicitly_dynamic(&self) -> bool {
+        self.signals.needs_rendering || self.signals.dynamic_render.as_deref() == Some("required")
+    }
 }
 
 /// The XFA form of `cos`, if any, as [`xfa_form_of`] and [`xfa_strip`] read it. The config packet
@@ -73,28 +79,35 @@ struct Reading {
 /// when the kind is (re)computed: on opening, after an edit and before a strip, never while drawing.
 fn reading(cos: &pdfcraft_cos::Document) -> Option<Reading> {
     let shape = pdfcraft_forms::xfa::xfa_shape(cos)?;
-    let config = if shape.needs_rendering { None } else { config_dynamic_render(cos) };
-    Some(Reading {
-        shape,
-        explicitly_dynamic: shape.needs_rendering || config.as_deref() == Some("required"),
-        config_static: config.as_deref() == Some("forbidden"),
-    })
+    let dynamic_render = if shape.needs_rendering { None } else { config_dynamic_render(cos) };
+    let signals = pdfcraft_render::XfaSignals {
+        needs_rendering: shape.needs_rendering,
+        dynamic_render,
+        own_fields: shape.own_fields,
+        laid_out: shape.laid_out,
+    };
+    Some(Reading { signals, has_fields: shape.has_fields })
 }
 
-/// What `cos`'s XFA form gives, if it has one. Static: an earlier PdfCraft layout is saved in the
-/// file (its pages are the form, even where it kept `/NeedsRendering` for Adobe's viewers), or
-/// nothing says the form is dynamic and its pages are the form (fields of its own, or Designer's
-/// static config). Otherwise dynamic when the app has fields to show (fallback widgets, adopted
-/// from the pages too), else only a placeholder.
-pub(crate) fn xfa_form_of(cos: &pdfcraft_cos::Document) -> Option<XfaForm> {
-    let r = reading(cos)?;
-    Some(if r.shape.laid_out || (!r.explicitly_dynamic && (r.shape.own_fields || r.config_static)) {
+/// The one classification ([`XfaForm`]). Static: an earlier PdfCraft layout is saved in the file
+/// (its pages are the form, even where it kept `/NeedsRendering` for Adobe's viewers), or nothing
+/// says the form is dynamic and its pages are the form (fields of its own, or Designer's static
+/// config). Otherwise dynamic when the app has fields to show (fallback widgets, adopted from the
+/// pages too), else only a placeholder.
+fn classify(r: &Reading) -> XfaForm {
+    let config_static = r.signals.dynamic_render.as_deref() == Some("forbidden");
+    if r.signals.laid_out || (!r.explicitly_dynamic() && (r.signals.own_fields || config_static)) {
         XfaForm::Static
-    } else if r.shape.has_fields {
+    } else if r.has_fields {
         XfaForm::Dynamic
     } else {
         XfaForm::Placeholder
-    })
+    }
+}
+
+/// What `cos`'s XFA form gives, if it has one ([`classify`]).
+pub(crate) fn xfa_form_of(cos: &pdfcraft_cos::Document) -> Option<XfaForm> {
+    reading(cos).map(|r| classify(&r))
 }
 
 /// What flattening a document's form fields would do to its XFA form ([`Document::xfa_flatten`]).
@@ -121,15 +134,15 @@ pub enum XfaFlatten {
 /// without XFA.
 pub(crate) fn xfa_strip(cos: &pdfcraft_cos::Document) -> Option<XfaStrip> {
     let r = reading(cos)?;
-    let may_strip = r.shape.laid_out || (!r.explicitly_dynamic && r.shape.own_fields);
-    let flatten = if may_strip && r.shape.own_fields {
+    let may_strip = r.signals.laid_out || (!r.explicitly_dynamic() && r.signals.own_fields);
+    let flatten = if may_strip && r.signals.own_fields {
         XfaFlatten::TakesXfaOut
-    } else if r.shape.has_fields {
+    } else if r.has_fields {
         XfaFlatten::KeepsXfa
     } else {
         XfaFlatten::NothingToBake
     };
-    let refusal = match (may_strip, r.explicitly_dynamic) {
+    let refusal = match (may_strip, r.explicitly_dynamic()) {
         (true, _) => None,
         (false, true) => Some("this is a dynamic XFA form (it asks to be laid out from its XFA template), so there is no static form to keep"),
         (false, false) => Some("this XFA form has no AcroForm fields of its own, so making it static would leave no form to fill"),
@@ -169,15 +182,13 @@ pub(crate) fn xfa_notes(cos: &pdfcraft_cos::Document, form: XfaForm) -> Vec<Stri
 }
 
 /// How a warning an earlier layout recorded starts.
-const XFA_LAYOUT_PREFIX: &str = "An earlier layout of this XFA form left out: ";
+pub(crate) const XFA_LAYOUT_PREFIX: &str = "An earlier layout of this XFA form left out: ";
 
 /// What the page inspector's reading says of a document that can't be read for editing.
-fn xfa_form_of_info(info: &pdfcraft_render::DocInfo) -> Option<XfaForm> {
-    info.xfa.map(|x| match x {
-        pdfcraft_render::Xfa::Static => XfaForm::Static,
-        pdfcraft_render::Xfa::Dynamic if info.fields.is_empty() => XfaForm::Placeholder,
-        pdfcraft_render::Xfa::Dynamic => XfaForm::Dynamic,
-    })
+/// The signals the inspector reported go through the same [`classify`] as an editable document's.
+pub(crate) fn xfa_form_of_info(info: &pdfcraft_render::DocInfo) -> Option<XfaForm> {
+    let signals = info.xfa_signals.clone()?;
+    Some(classify(&Reading { signals, has_fields: !info.fields.is_empty() }))
 }
 
 /// Classify an opening document's XFA form once and note what it is told; [`Document::xfa_form`]
@@ -773,5 +784,35 @@ mod tests {
         s.apply(id, Edit::Flatten { comments: false, fields: true }).unwrap();
         let said = xfa_notices(&s, id).join(" | ");
         assert!(said.contains("1 empty field widget(s) without an appearance were removed") && !said.contains("drawn into"), "{said}");
+    }
+
+    /// Revert forgets what the last edit said about the XFA, as undo does.
+    #[test]
+    fn revert_forgets_the_last_edits_xfa_notes() {
+        let valued = String::from_utf8_lossy(&pdfcraft_testkit::xfa::static_form("<form1/>"))
+            .replacen("/MK << /BC [0 0 0] >>", "/V (Ada)             ", 1)
+            .into_bytes();
+        let mut s = Session::new().with_clock(|| 1_700_000_000);
+        let id = s.open("valued.pdf", None, Arc::new(valued), None).unwrap();
+        s.apply(id, Edit::Flatten { comments: false, fields: true }).unwrap();
+        assert!(s.get(id).unwrap().xfa_warnings.iter().any(|w| w.contains("The XFA was kept")));
+        s.revert(id).unwrap();
+        let d = s.get(id).unwrap();
+        assert!(!d.xfa_warnings.iter().chain(&d.info.warnings).any(|w| w.contains("The XFA was kept")), "{:?}", d.info.warnings);
+        assert!(d.xfa_warnings.iter().any(|w| w == XFA_STATIC_NOTICE));
+    }
+
+    /// A document that can't be opened for editing is classified by the same rules from what the
+    /// page inspector reports: a config saying dynamicRender is required makes a form with
+    /// fields of its own dynamic, an earlier layout's mark makes one static.
+    #[test]
+    fn a_read_only_document_is_classified_by_the_same_rules() {
+        let info = |bytes: Vec<u8>| pdfcraft_render::inspect(Arc::new(bytes), None).unwrap();
+        let dynamic = info(pdfcraft_testkit::xfa::dynamic_config_form());
+        assert_eq!(dynamic.xfa, Some(pdfcraft_render::Xfa::Static), "the inspector's own reading has no word for it");
+        assert_eq!(super::xfa_form_of_info(&dynamic), Some(XfaForm::Dynamic));
+        let laid_out = info(pdfcraft_testkit::xfa::laid_out_form_needing_rendering(""));
+        assert_eq!(super::xfa_form_of_info(&laid_out), Some(XfaForm::Static));
+        assert_eq!(super::xfa_form_of_info(&info(pdfcraft_testkit::xfa::dynamic_form(""))), Some(XfaForm::Placeholder));
     }
 }

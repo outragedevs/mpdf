@@ -202,6 +202,19 @@ pub(super) fn notices(
         )),
         None => None,
     };
+    // What an earlier PdfCraft layout of the form recorded it left out: the first few, after the
+    // notice (Document Properties lists them all).
+    let form = form.map(|(icon, text, fields)| {
+        let left_out: Vec<&str> = doc.xfa_layout_warnings().collect();
+        if left_out.is_empty() {
+            return (icon, text, fields);
+        }
+        let mut list = left_out.iter().take(3).copied().collect::<Vec<_>>().join("; ");
+        if left_out.len() > 3 {
+            list.push_str("; …");
+        }
+        (icon, format!("{text} {}", crate::i18n::fmt(tl!("An earlier layout of this form left out: {list}"), &[("list", &list)])), fields)
+    });
     let form = if form.is_some() {
         form
     } else if info.fields.iter().any(|f| f.kind != pdfcraft_render::FieldKind::PushButton) {

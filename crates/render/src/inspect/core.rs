@@ -1,5 +1,5 @@
 use super::annotations::{FieldWalk, MAX_LINK_ATTACHMENT_TEXT_BYTES};
-use super::model::{Attachment, AttachmentSource, PageInfo, Portfolio, PortfolioView, Xfa};
+use super::model::{Attachment, AttachmentSource, PageInfo, Portfolio, PortfolioView, Xfa, XfaSignals};
 use super::navigation::text_string;
 use super::{
     Arc, AssertUnwindSafe, Dictionary, DocInfo, Document, HashMap, HashSet, LazyStructure, LoadOptions, Object, ObjectId, OnceCell, OpenError,
@@ -256,11 +256,20 @@ impl<'a> Inspector<'a> {
         }
         info.has_javascript |= info.fields.iter().any(|f| f.has_actions) || self.field_actions.get();
         let needs_rendering = catalog.get(b"NeedsRendering").ok().and_then(|o| self.resolve(o).as_bool().ok()).unwrap_or(false);
-        if let Some(xfa) = catalog.get(b"AcroForm").ok().and_then(|o| self.dict(o)).and_then(|form| form.get(b"XFA").ok()) {
+        let form = catalog.get(b"AcroForm").ok().and_then(|o| self.dict(o));
+        if let Some((form, xfa)) = form.and_then(|form| form.get(b"XFA").ok().map(|x| (form, x))) {
             // A form with no fields is taken to be laid out from its template, unless its
             // configuration says it is a static form (#3180): Designer writes
             // `<dynamicRender>forbidden</dynamicRender>` for one, whose pages are the form.
-            let static_form = self.xfa_dynamic_render(xfa).as_deref() == Some("forbidden");
+            let dynamic_render = self.xfa_dynamic_render(xfa);
+            let static_form = dynamic_render.as_deref() == Some("forbidden");
+            let form_needs_rendering = form.get(b"NeedsRendering").ok().and_then(|o| self.resolve(o).as_bool().ok()).unwrap_or(false);
+            info.xfa_signals = Some(XfaSignals {
+                needs_rendering: needs_rendering || form_needs_rendering,
+                dynamic_render,
+                own_fields: form.get(b"Fields").ok().and_then(|o| self.resolve(o).as_array().ok()).is_some_and(|a| !a.is_empty()),
+                laid_out: form.get(b"PCXfaLayout").ok().is_some_and(|o| self.resolve(o).as_dict().is_ok()),
+            });
             info.xfa = Some(if needs_rendering || (info.fields.is_empty() && !static_form) { Xfa::Dynamic } else { Xfa::Static });
         }
         self.layers(catalog, &mut info.layers);

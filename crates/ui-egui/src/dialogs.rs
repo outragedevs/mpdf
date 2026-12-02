@@ -975,6 +975,18 @@ fn dialog_properties(ui: &mut egui::Ui, app: &mut PdfCraftApp, req: &mut Pending
                     });
                     ui.end_row();
                 }
+                // An XFA form, which mPDF does not support: the notice, what an earlier layout
+                // left out, what the last edit did to it (the engine keeps at most 50 notes).
+                if !doc.xfa_warnings.is_empty() {
+                    row(ui, "XFA form notes", doc.xfa_warnings.len().to_string());
+                    ui.label("");
+                    egui::CollapsingHeader::new(tl!("XFA form notes")).default_open(true).show(ui, |ui| {
+                        for w in &doc.xfa_warnings {
+                            ui.add(egui::Label::new(egui::RichText::new(w).small()).wrap());
+                        }
+                    });
+                    ui.end_row();
+                }
             }
             // Laid out above, outside the two-column grid.
             PropsTab::SpaceAudit => {}

@@ -728,6 +728,9 @@ const LOCAL_DE: &[(&str, &str)] = &[
         "Dieses Formular enthält zusätzlich XFA-Daten, die mPDF nicht unterstützt. Seine Felder funktionieren wie ein gewöhnliches Formular; andere Programme zeigen möglicherweise die XFA-Daten statt Ihrer Eingaben an.",
     ),
     ("Flatten the fields of this XFA form?", "Felder dieses XFA-Formulars reduzieren?"),
+    ("XFA form notes", "Hinweise zum XFA-Formular"),
+    ("An earlier layout of this form left out: {list}", "Ein früheres Layout dieses Formulars hat ausgelassen: {list}"),
+    ("; what happened to the XFA forms: {list}", "; was mit den XFA-Formularen geschah: {list}"),
     (
         "Flattening kept this form's XFA data. What it did: {note}",
         "Beim Reduzieren blieben die XFA-Daten dieses Formulars erhalten. Was geschah: {note}",
@@ -737,16 +740,8 @@ const LOCAL_DE: &[(&str, &str)] = &[
         "Das Dokument hat sich während der Rückfrage zum Reduzieren geändert, daher wurde nichts reduziert. Wählen Sie „Felder reduzieren“ erneut.",
     ),
     (
-        "; XFA data removed from these forms, with any values in it that differed from the visible fields: {list}",
-        "; XFA-Daten aus diesen Formularen entfernt, samt Werten, die von den sichtbaren Feldern abwichen: {list}",
-    ),
-    (
         "The form's XFA data was removed too: any values in it that differed from the visible fields are lost.",
         "Die XFA-Daten des Formulars wurden ebenfalls entfernt: Werte darin, die von den sichtbaren Feldern abwichen, sind verloren.",
-    ),
-    (
-        "; fields not flattened in these XFA forms, which would lose their XFA data (flatten them in the open document): {list}",
-        "; Felder in diesen XFA-Formularen nicht reduziert, weil dabei ihre XFA-Daten verloren gingen (im geöffneten Dokument reduzieren): {list}",
     ),
     (
         "Flattening removes this form's XFA data. Any values in it that differ from the visible fields are lost.",

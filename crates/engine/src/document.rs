@@ -307,6 +307,12 @@ impl Document {
         self.xfa_kind
     }
 
+    /// What an earlier PdfCraft layout of the document's XFA form recorded it left out, as stored
+    /// in the file (bounded when read), for the notice bar.
+    pub fn xfa_layout_warnings(&self) -> impl Iterator<Item = &str> {
+        self.xfa_warnings.iter().filter_map(|w| w.strip_prefix(crate::xfa_form::XFA_LAYOUT_PREFIX))
+    }
+
     /// What flattening the form fields would do to the document's XFA form, if it has one: the
     /// decision the edit itself goes by, for the desktop's question and a batch's skip. Read
     /// when asked (it may decode the config packet): ask on a command, not on every frame.

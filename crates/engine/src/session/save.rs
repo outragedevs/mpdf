@@ -162,7 +162,9 @@ impl Session {
         Self::adopt_keys(doc);
         Self::sync_dirty(doc);
         doc.generation += 1;
-        Self::refresh(doc).inspect_err(|_| Self::show_released(doc))
+        Self::refresh(doc).inspect_err(|_| Self::show_released(doc))?;
+        Self::forget_last_edit(doc);
+        Ok(())
     }
 
     /// The document's file changed on disk (a LaTeX or Typst build rewrote it, #431): open

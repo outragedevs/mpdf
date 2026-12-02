@@ -102,7 +102,7 @@ impl PdfCraftApp {
         let javascript = self.session.javascript();
         let work = move || {
             crate::i18n::set_current(lang);
-            let (mut ok, mut failed, mut xfa_kept, mut xfa_gone) = (0, Vec::new(), Vec::new(), Vec::new());
+            let (mut ok, mut failed, mut xfa) = (0, Vec::new(), Vec::new());
             for (i, (name, bytes)) in files.into_iter().enumerate() {
                 if let Ok(mut s) = p.lock() {
                     s.done = i;
@@ -112,19 +112,17 @@ impl PdfCraftApp {
                     write_result(&dir, &name, &r.bytes).map_err(|e| e.to_string())?;
                     #[cfg(target_arch = "wasm32")]
                     crate::editing::download(&name, &r.bytes)?;
-                    // What the run did to an XFA form, said in the run's message below as the
-                    // commands say it: a Flatten form fields step left it alone (no one to ask
-                    // whether its XFA data may go), or a step took it out, its data with it.
-                    Ok((r.xfa_flatten_skipped, r.xfa_removed))
+                    // What the run did to the file's XFA form, said in the run's message below as
+                    // the commands say it: left alone by Flatten form fields (no one to ask
+                    // whether its XFA data may go), taken out with its data, or kept with only
+                    // the fallback fields baked in.
+                    Ok(r.xfa)
                 });
                 match r {
-                    Ok((skipped, removed)) => {
+                    Ok(notes) => {
                         ok += 1;
-                        if skipped {
-                            xfa_kept.push(name.clone());
-                        }
-                        if removed {
-                            xfa_gone.push(name.clone());
+                        if !notes.is_empty() {
+                            xfa.push(format!("{name}: {}", notes.join(" ")));
                         }
                     }
                     Err(e) => failed.push(format!("{name}: {}", e)),
@@ -136,17 +134,8 @@ impl PdfCraftApp {
             if !failed.is_empty() {
                 msg.push_str(&crate::i18n::fmt(tl!("; failed: {list}"), &[("list", &failed.join("; "))]));
             }
-            if !xfa_gone.is_empty() {
-                msg.push_str(&crate::i18n::fmt(
-                    tl!("; XFA data removed from these forms, with any values in it that differed from the visible fields: {list}"),
-                    &[("list", &xfa_gone.join("; "))],
-                ));
-            }
-            if !xfa_kept.is_empty() {
-                msg.push_str(&crate::i18n::fmt(
-                    tl!("; fields not flattened in these XFA forms, which would lose their XFA data (flatten them in the open document): {list}"),
-                    &[("list", &xfa_kept.join("; "))],
-                ));
+            if !xfa.is_empty() {
+                msg.push_str(&crate::i18n::fmt(tl!("; what happened to the XFA forms: {list}"), &[("list", &xfa.join("; "))]));
             }
             if let Ok(mut s) = p.lock() {
                 s.done = s.total;
