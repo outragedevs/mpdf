@@ -60,7 +60,6 @@ pub(crate) fn scope_of(edit: &Edit) -> Scope {
         | Edit::AddAnnotation(_)
         | Edit::PasteComments { .. }
         | Edit::AddCustomStamp { .. }
-        | Edit::AddModel3d { .. }
         | Edit::DeleteAnnotation { .. }
         | Edit::SetAnnotationContents { .. }
         | Edit::ReplyToAnnotation { .. }

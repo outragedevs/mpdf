@@ -9,6 +9,8 @@ the automation tools, the tests and the parity claims. Removed so far:
 - **Creating PDFs from Office documents through LibreOffice.** Word, Excel, PowerPoint,
   OpenDocument and RTF files are refused like any file mPDF can't convert; Word and Excel save
   PDFs themselves. mPDF no longer starts another program on a file it was given.
+- **3D models.** Adding a U3D or PRC model and drawing one headlessly (`model_add`,
+  `model_render`) are gone. A 3D annotation in a PDF shows its poster and is saved unchanged.
 
 **Why:** every feature is code to review, dependencies to update and behaviour to keep working on
 the office's servers. A feature nobody uses only costs that.

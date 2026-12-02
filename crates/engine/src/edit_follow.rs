@@ -41,7 +41,6 @@ fn on_page(edit: &mut Edit) -> Option<(&mut usize, On)> {
         Edit::AddMeasurement(m) => (&mut m.page, On::Page),
         Edit::SetMeasurementScale { page, .. }
         | Edit::AddCustomStamp { page, .. }
-        | Edit::AddModel3d { page, .. }
         | Edit::ReplaceText { page, .. }
         | Edit::AddField { page, .. }
         | Edit::PrepareText { page, .. }

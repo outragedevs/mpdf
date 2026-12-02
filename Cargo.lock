@@ -1586,15 +1586,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "craft-prc"
-version = "0.1.0"
-source = "git+https://github.com/storytold/craft-libs?rev=e2dc681a3#e2dc681a3ad8a47038da2f11ddd2c5e1c0454991"
-dependencies = [
- "flate2",
- "thiserror 2.0.21",
-]
-
-[[package]]
 name = "craft-print"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=e2dc681a3#e2dc681a3ad8a47038da2f11ddd2c5e1c0454991"
@@ -4861,7 +4852,6 @@ dependencies = [
  "craft-image-codecs",
  "craft-jsonrpc",
  "craft-mcp-server",
- "craft-prc",
  "craft-wordmodel",
  "flate2",
  "pdfcraft-cos",
@@ -4870,7 +4860,6 @@ dependencies = [
  "pdfcraft-model",
  "pdfcraft-organize",
  "pdfcraft-platform",
- "pdfcraft-prc-render",
  "pdfcraft-render",
  "pdfcraft-xfa",
  "png 0.18.1",
@@ -5164,15 +5153,6 @@ dependencies = [
  "log",
  "rustix 1.1.6",
  "zbus",
-]
-
-[[package]]
-name = "pdfcraft-prc-render"
-version = "0.22.0"
-dependencies = [
- "craft-prc",
- "flate2",
- "thiserror 2.0.21",
 ]
 
 [[package]]
