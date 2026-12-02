@@ -168,14 +168,7 @@ impl Lang {
     /// The language's name in English, used by [`picker_name`](Self::picker_name) when this
     /// build's fonts cannot draw [`name`](Self::name).
     pub fn english_name(self) -> &'static str {
-        match self.code() {
-            "en" => "English",
-            "de" => "German",
-            "pl" => "Polish",
-            // Only reached if a language is added to `LANGUAGES` without an English name; the
-            // code still tells the reader which entry it is.
-            code => code,
-        }
+        english_language_name(self.code())
     }
 
     /// The name to show in the language picker: the native name when the current fonts can draw
@@ -732,6 +725,53 @@ fn name_sort_key(name: &str) -> String {
             c => c,
         })
         .collect()
+}
+
+/// A language's name in English, by code: the interface languages and every date language
+/// (`pdfcraft_engine::dates::DATE_LANGUAGES`), whose pickers show it when the build's fonts cannot
+/// draw the native name.
+pub fn english_language_name(code: &str) -> &str {
+    match code {
+        "en" => "English",
+        "ja" => "Japanese",
+        "zh-hans" => "Simplified Chinese",
+        "zh-hant" => "Traditional Chinese",
+        "cs" => "Czech",
+        "pt-br" => "Portuguese (Brazil)",
+        "de" => "German",
+        "es" => "Spanish",
+        "fr" => "French",
+        "ru" => "Russian",
+        "kk" => "Kazakh",
+        "bg" => "Bulgarian",
+        "te" => "Telugu",
+        "hu" => "Hungarian",
+        "uk" => "Ukrainian",
+        "it" => "Italian",
+        "ar" => "Arabic",
+        "ckb" => "Central Kurdish",
+        "fa" => "Persian",
+        "pl" => "Polish",
+        "sl" => "Slovenian",
+        "bs" => "Bosnian",
+        "el" => "Greek",
+        "tr" => "Turkish",
+        "lt" => "Lithuanian",
+        "id" => "Indonesian",
+        "vi" => "Vietnamese",
+        "fi" => "Finnish",
+        "nb" => "Norwegian Bokmål",
+        "sq" => "Albanian",
+        "th" => "Thai",
+        "ca" => "Catalan",
+        "ro" => "Romanian",
+        "lo" => "Lao",
+        "hi" => "Hindi",
+        "ko" => "Korean",
+        // Only reached if a language is added without an English name; the code still tells the
+        // reader which entry it is.
+        code => code,
+    }
 }
 
 /// A test language whose PdfCraft catalog is `source` (catalog format), so tests of lookup code

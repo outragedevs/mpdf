@@ -2155,6 +2155,8 @@ fn an_unconvertible_file_is_explained_in_german() {
     }
     let mut h = combine_of(&[("one.pdf", 2)]);
     h.state_mut().set_option("language", "de").unwrap();
+    // The language applies from the next frame on.
+    h.run_steps(1);
     h.state_mut().use_files(pdfcraft_ui_egui::FilePurpose::Combine, vec![("archive.zip".to_string(), b"PK\x03\x04".to_vec())]);
     h.run_steps(3);
     let why = h.state().combine_draft[1].problem.clone().expect("why it can't be combined");

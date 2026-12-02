@@ -403,6 +403,9 @@ fn creating_from_an_unsupported_image_names_the_images_that_work() {
         return;
     }
     app.set_option("language", "de").unwrap();
+    // The shell sets the drawing language at the start of each frame; without one, directly.
+    pdfcraft_ui_egui::i18n::set_current(pdfcraft_ui_egui::i18n::Lang::from_code("de").expect("de registered"));
     app.create_from_images_with_resolution(vec![("scan.gif".into(), b"GIF89a\x01\x00\x01\x00".to_vec())], pdfcraft_engine::ImageResolution::Embedded);
+    pdfcraft_ui_egui::i18n::set_current(pdfcraft_ui_egui::i18n::Lang::EN);
     assert!(app.toast.clone().expect("a notice").0.contains("scan.gif: Verwenden Sie ein PNG-, JPEG-, TIFF- oder BMP-Bild"));
 }

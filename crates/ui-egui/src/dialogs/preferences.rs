@@ -383,7 +383,10 @@ fn picker_text_is_drawable(ui: &egui::Ui, text: &str) -> bool {
 pub(crate) fn date_language_picker_name(l: &pdfcraft_engine::dates::DateLanguage, drawable: impl FnOnce(&str) -> bool) -> &'static str {
     match crate::i18n::Lang::from_code(l.code) {
         Some(language) => language.picker_name(drawable),
-        None => l.name,
+        // A date language that is not an interface language: its native name when it can be
+        // drawn, else its English name, as the interface languages do.
+        None if drawable(l.name) => l.name,
+        None => crate::i18n::english_language_name(l.code),
     }
 }
 
