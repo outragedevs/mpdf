@@ -723,8 +723,8 @@ const LOCAL_DE: &[(&str, &str)] = &[
     ("Detect form fields", "Formularfelder erkennen"),
     ("{step} (removed from mPDF)", "{step} (aus mPDF entfernt)"),
     (
-        "this file type can't be converted; use a PDF, an image or a .txt file",
-        "dieser Dateityp lässt sich nicht umwandeln; verwenden Sie ein PDF, ein Bild oder eine .txt-Datei",
+        "this file type can't be converted; use a PDF, a PNG, JPEG, TIFF or BMP image, or a .txt file",
+        "dieser Dateityp lässt sich nicht umwandeln; verwenden Sie ein PDF, ein PNG-, JPEG-, TIFF- oder BMP-Bild oder eine .txt-Datei",
     ),
     ("Couldn't use {name}: {why}", "{name} konnte nicht verwendet werden: {why}"),
     ("; skipped: {list}", "; übersprungen: {list}"),

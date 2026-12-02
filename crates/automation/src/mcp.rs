@@ -164,6 +164,13 @@ impl McpServer {
                         Err(e) => tool_error(&e.to_string()),
                     });
                 }
+                // A removed option is refused by name and one asking for what mPDF still does is
+                // left out, as in every other route (`retired.rs`), before unknown keys are checked.
+                let cleaned = match crate::retired::cleaned(name, &args) {
+                    Ok(cleaned) => cleaned,
+                    Err(e) => return Ok(tool_error(&e.to_string())),
+                };
+                let args = cleaned.unwrap_or(args);
                 if let Some(def) = crate::tools::find(name) {
                     let keys: Vec<&str> = def
                         .input_schema

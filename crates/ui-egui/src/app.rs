@@ -985,7 +985,7 @@ impl PdfCraftApp {
 
 /// Why a file can't be used because Create doesn't convert its type, in the interface language.
 pub(crate) fn unconvertible_reason() -> &'static str {
-    tl!("this file type can't be converted; use a PDF, an image or a .txt file")
+    tl!("this file type can't be converted; use a PDF, a PNG, JPEG, TIFF or BMP image, or a .txt file")
 }
 
 /// An engine error as the interface says it: in its language where the engine names the kind,

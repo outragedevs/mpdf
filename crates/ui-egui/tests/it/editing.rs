@@ -2150,7 +2150,7 @@ fn an_unconvertible_file_is_explained_in_german() {
     h.state_mut().use_files(pdfcraft_ui_egui::FilePurpose::InsertPages, vec![("archive.zip".into(), b"PK\x03\x04".to_vec())]);
     h.run_steps(2);
     let notice = h.state().toast.clone().expect("a notice").0;
-    assert_eq!(notice, "Couldn't use archive.zip: this file type can't be converted; use a PDF, an image or a .txt file");
+    assert_eq!(notice, "Couldn't use archive.zip: this file type can't be converted; use a PDF, a PNG, JPEG, TIFF or BMP image, or a .txt file");
     if crate::support::skip_without_catalogs("an_unconvertible_file_is_explained_in_german") {
         return;
     }
@@ -2167,7 +2167,7 @@ fn an_unconvertible_file_is_explained_in_german() {
     let notice = h.state().toast.clone().expect("a notice").0;
     assert_eq!(
         notice,
-        "archive.zip konnte nicht verwendet werden: dieser Dateityp lässt sich nicht umwandeln; verwenden Sie ein PDF, ein Bild oder eine .txt-Datei"
+        "archive.zip konnte nicht verwendet werden: dieser Dateityp lässt sich nicht umwandeln; verwenden Sie ein PDF, ein PNG-, JPEG-, TIFF- oder BMP-Bild oder eine .txt-Datei"
     );
 }
 

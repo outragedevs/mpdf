@@ -1022,7 +1022,7 @@ fn the_open_picker_defaults_to_pdf_and_offers_images_text_and_all_files() {
 /// goes to the PDF reader whatever its name.
 #[test]
 fn file_open_refuses_removed_formats_as_unconvertible() {
-    let says = "this file type can't be converted; use a PDF, an image or a .txt file";
+    let says = "this file type can't be converted; use a PDF, a PNG, JPEG, TIFF or BMP image, or a .txt file";
     for (case, extension, bytes, refused) in [
         ("word", "docx", b"PK\x03\x04 not really a package".to_vec(), true),
         ("gif", "gif", b"GIF89a\x01\x00\x01\x00".to_vec(), true),

@@ -15610,7 +15610,10 @@ fn office_documents_are_refused_as_files_that_cannot_be_converted() {
     let docx = Arc::new(s.get(id).unwrap().export_office(compare::OfficeFormat::Docx));
     assert_eq!(source_kind("Report.docx", &docx), None);
     let refused = EditError::Unconvertible("Report.docx".into());
-    assert_eq!(refused.to_string(), "couldn't use Report.docx: this file type can't be converted; use a PDF, an image or a .txt file");
+    assert_eq!(
+        refused.to_string(),
+        "couldn't use Report.docx: this file type can't be converted; use a PDF, a PNG, JPEG, TIFF or BMP image, or a .txt file"
+    );
     assert_eq!(s.convert_to_pdf("Report.docx", &docx).map(|_| ()).unwrap_err(), refused);
     assert_eq!(s.as_pdf("Report.docx", &docx).map(|_| ()).unwrap_err(), refused);
     assert_eq!(s.insert_source(id, "Report.docx", &docx).map(|_| ()).unwrap_err(), refused);

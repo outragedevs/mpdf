@@ -14335,3 +14335,24 @@ fn removed_options_are_refused_before_running() {
     assert!(dir.join("a.docx").exists(), "{exported}");
     assert!(exported["warnings"].to_string().contains("colour"), "{exported}");
 }
+
+/// Over MCP's own tools/call, as in every other route: a removed option is refused by name as a
+/// tool error, the built-in engine's value is accepted, and a key nobody knows is still -32602.
+#[cfg(feature = "mcp")]
+#[test]
+fn mcp_refuses_removed_options_by_name_and_keeps_unknown_keys_invalid() {
+    let dir = workdir("retired-options-mcp");
+    let mut s = McpServer::new(auto(&dir));
+    let opened = rpc(&mut s, 1, "tools/call", json!({"name": "doc_open", "arguments": {"path": "a.pdf"}}));
+    let doc = opened["result"]["structuredContent"]["doc"].as_u64().expect("doc");
+    let refused = rpc(&mut s, 2, "tools/call", json!({"name": "ocr_recognize", "arguments": {"doc": doc, "engine": "tesseract"}}));
+    assert_eq!(refused["result"]["isError"], true, "{refused}");
+    assert!(refused["result"]["content"][0]["text"].as_str().unwrap().contains("Tesseract engine was removed"), "{refused}");
+    let auto_engine = rpc(&mut s, 3, "tools/call", json!({"name": "ocr_recognize", "arguments": {"doc": doc, "engine": "auto"}}));
+    assert!(auto_engine["result"]["content"][0]["text"].as_str().unwrap().contains("Automatic"), "{auto_engine}");
+    let printed =
+        rpc(&mut s, 4, "tools/call", json!({"name": "doc_print", "arguments": {"doc": doc, "path": "p.pdf", "color_management": "Printer"}}));
+    assert_eq!(printed["result"]["isError"], false, "{printed}");
+    let unknown = rpc(&mut s, 5, "tools/call", json!({"name": "doc_print", "arguments": {"doc": doc, "path": "p.pdf", "colour": 1}}));
+    assert_eq!(unknown["error"]["code"], -32602, "{unknown}");
+}
