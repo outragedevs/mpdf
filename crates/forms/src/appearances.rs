@@ -23,8 +23,56 @@ pub fn with_field_appearances(doc: &Document) -> Option<Document> {
 /// [`with_field_appearances`], reusing the appearances `cache` drew for widgets whose inputs are
 /// the same objects as then (see [`FieldAppearanceCache`]).
 pub fn with_field_appearances_cached(doc: &Document, cache: &mut FieldAppearanceCache) -> Option<Document> {
-    let all = need_appearances(doc);
     let mut copy: Option<Document> = None;
+    shown_appearances(doc, cache, |w, state, stream, _| {
+        let target = copy.get_or_insert_with(|| doc.clone());
+        let mut stream = stream;
+        // Thai glyphs are streams of their own.
+        pdfcraft_fonts::shaped_text::store_streams(target, &mut stream.dict);
+        let ap = target.add(Object::Stream(stream));
+        let mut fresh = Dict::new();
+        match &state {
+            // The drawn look under its state's name, and that state as the widget's own.
+            Some(s) => {
+                let mut states = Dict::new();
+                states.set(name_bytes(s), Object::Ref(ap));
+                fresh.set(b"N".to_vec(), Object::Dict(states));
+            }
+            None => fresh.set(b"N".to_vec(), Object::Ref(ap)),
+        }
+        let apd = merged_appearance(target, w.obj, &fresh);
+        // Fails only when the widget isn't a dictionary; that widget then keeps its own look.
+        target
+            .update_dict(w.obj, |d| {
+                d.set(b"AP".to_vec(), Object::Dict(apd));
+                if let Some(s) = &state {
+                    d.set(b"AS".to_vec(), Object::Name(name_bytes(s)));
+                }
+            })
+            .ok();
+    });
+    copy
+}
+
+/// The appearance a viewer shows for each widget whose look the file leaves to it (see
+/// [`with_field_appearances`]), as flattening bakes it in: the drawn stream, and the first
+/// character it had to show as `?` (the field's font can't draw it), if any. `doc` is not
+/// changed; a widget the file draws itself is not listed.
+pub fn appearances_to_bake(doc: &Document) -> Vec<(ObjRef, pdfcraft_cos::Stream, Option<char>)> {
+    let mut out = Vec::new();
+    shown_appearances(doc, &mut FieldAppearanceCache::default(), |w, _, stream, missing| out.push((w.obj, stream, missing)));
+    out
+}
+
+/// Each widget whose look the file leaves to the viewer, with the appearance drawn for it: its
+/// state (a check box's or radio button's), the stream, and the first character drawn as `?`
+/// (known only when drawn now, not when `cache` had it).
+fn shown_appearances(
+    doc: &Document,
+    cache: &mut FieldAppearanceCache,
+    mut each: impl FnMut(&Widget, Option<String>, pdfcraft_cos::Stream, Option<char>),
+) {
+    let all = need_appearances(doc);
     for f in fields(doc) {
         for w in &f.widgets {
             let widget = doc.get(w.obj);
@@ -63,46 +111,21 @@ pub fn with_field_appearances_cached(doc: &Document, cache: &mut FieldAppearance
                 continue;
             }
             let inputs = appearance_inputs(doc, w);
-            let stream = match cache.get(w.obj, &inputs) {
-                Some(stream) => stream,
+            let (stream, missing) = match cache.get(w.obj, &inputs) {
+                Some(stream) => (stream, None),
                 None => {
-                    let stream = match f.kind {
-                        FieldKind::CheckBox | FieldKind::Radio => appearance::button_state_shown(doc, &f, w, state.as_deref() != Some("Off")),
-                        FieldKind::PushButton => appearance::push_button_shown(doc, &f, w),
-                        _ => appearance::field_appearance_drawn(doc, &f, w, &f.value, true).0,
+                    let (stream, missing) = match f.kind {
+                        FieldKind::CheckBox | FieldKind::Radio => (appearance::button_state_shown(doc, &f, w, state.as_deref() != Some("Off")), None),
+                        FieldKind::PushButton => (appearance::push_button_shown(doc, &f, w), None),
+                        _ => appearance::field_appearance_drawn(doc, &f, w, &f.value, true),
                     };
                     cache.insert(w.obj, inputs, &stream);
-                    stream
+                    (stream, missing)
                 }
             };
-            let target = copy.get_or_insert_with(|| doc.clone());
-            let mut stream = stream;
-            // Thai glyphs are streams of their own.
-            pdfcraft_fonts::shaped_text::store_streams(target, &mut stream.dict);
-            let ap = target.add(Object::Stream(stream));
-            let mut fresh = Dict::new();
-            match &state {
-                // The drawn look under its state's name, and that state as the widget's own.
-                Some(s) => {
-                    let mut states = Dict::new();
-                    states.set(name_bytes(s), Object::Ref(ap));
-                    fresh.set(b"N".to_vec(), Object::Dict(states));
-                }
-                None => fresh.set(b"N".to_vec(), Object::Ref(ap)),
-            }
-            let apd = merged_appearance(target, w.obj, &fresh);
-            // Fails only when the widget isn't a dictionary; that widget then keeps its own look.
-            target
-                .update_dict(w.obj, |d| {
-                    d.set(b"AP".to_vec(), Object::Dict(apd));
-                    if let Some(s) = &state {
-                        d.set(b"AS".to_vec(), Object::Name(name_bytes(s)));
-                    }
-                })
-                .ok();
+            each(w, state, stream, missing);
         }
     }
-    copy
 }
 
 /// Whether a widget's normal appearance `normal` (`/AP /N`, resolved) gives a stream to draw: the
