@@ -72,28 +72,28 @@ impl Document {
         let img = self.page_images(page).into_iter().nth(index).ok_or_else(|| format!("page {} has no image {}", page + 1, index + 1))?;
         let object = img.object.ok_or("the image has no object")?;
         let picture = if img.is_form { picture_in_form(&editor.cos, object).ok_or("this artwork holds no picture")? } else { object };
-        pdfcraft_create::image_file(&editor.cos, picture)
+        pdfcraft_create::page_image_file_within(&editor.cos, page, picture, &mut pdfcraft_cos::ImageBudget::new(&editor.cos))
     }
 
     /// Copy Image: picture `index` on `page` at its own resolution, as straight (unpremultiplied)
     /// RGBA pixels (width, height, pixels) for the clipboard. Soft masks become alpha.
     pub fn page_image_rgba(&self, page: usize, index: usize) -> Result<(u32, u32, Vec<u8>), String> {
         let (_, bytes) = self.page_image_copy_file(page, index)?;
-        let format = image::guess_format(&bytes).map_err(|e| e.to_string())?;
-        let mut reader = image::ImageReader::with_format(std::io::Cursor::new(bytes.as_slice()), format);
-        let mut limits = image::Limits::default();
-        limits.max_alloc = Some(MAX_COPY_PIXELS * 4);
-        reader.limits(limits);
-        let decoder = reader.into_decoder().map_err(|e| e.to_string())?;
-        let (w, h) = image::ImageDecoder::dimensions(&decoder);
-        if w == 0 || h == 0 {
-            return Err("the image is empty".into());
-        }
-        if u64::from(w) * u64::from(h) > MAX_COPY_PIXELS {
-            return Err(format!("the image is too large to copy ({w} × {h} pixels); use Save Image As"));
-        }
-        let rgba = image::DynamicImage::from_decoder(decoder).map_err(|e| e.to_string())?.into_rgba8();
-        Ok((rgba.width(), rgba.height(), rgba.into_raw()))
+        // As stored: a PDF draws an image's samples in the order of its stream, turned only by
+        // the matrix it is drawn with, and never reads an Orientation tag a photo's JPEG still
+        // carries (ISO 32000-2 §8.9.5). Turning the copy for the tag would give a picture the
+        // page does not show.
+        let opts = craft_image_codecs::DecodeOptions {
+            keep_orientation: true,
+            limits: craft_image_codecs::Limits { max_pixels: MAX_COPY_PIXELS, max_alloc: MAX_COPY_PIXELS * 4, ..Default::default() },
+        };
+        let img = craft_image_codecs::decode_with(&bytes, &opts).map_err(|e| match e {
+            craft_image_codecs::CodecError::LimitExceeded(_) => "the image is too large to copy; use Save Image As".to_string(),
+            other => other.to_string(),
+        })?;
+        let (w, h) = (img.width(), img.height());
+        let raw = img.to_rgba8();
+        Ok((w, h, raw))
     }
 
     /// Edit ▸ Copy of an added image (`index` among `page`'s added items): its picture as a file
@@ -120,6 +120,27 @@ fn picture_file(cos: &Cos, image: ObjRef) -> Result<(&'static str, Vec<u8>), Str
     }
 }
 
+/// The size a PNG's or JPEG's header gives, as stored: what [`picture_file`] writes is one of
+/// these, and anything else is not its file. Nothing is decoded or inflated for it.
+fn header_size(file: &[u8]) -> Option<(u32, u32)> {
+    if file.starts_with(b"\x89PNG\r\n\x1a\n") {
+        let (w, h) = file.get(16..24)?.split_first_chunk::<4>()?;
+        return (file.get(12..16)? == b"IHDR").then_some((u32::from_be_bytes(*w), u32::from_be_bytes(h.try_into().ok()?)));
+    }
+    let mut size = None;
+    let _ = craft_image_codecs::jpeg_probe::walk_jpeg_segments(file, |marker, _span, seg| {
+        use craft_image_codecs::jpeg_probe::JpegVisit;
+        if !craft_image_codecs::jpeg_probe::is_sof_marker(marker) {
+            return Ok(JpegVisit::Continue);
+        }
+        if let Some(&[_, h0, h1, w0, w1]) = seg.get(..5) {
+            size = Some((u32::from(u16::from_be_bytes([w0, w1])), u32::from(u16::from_be_bytes([h0, h1]))));
+        }
+        Ok(JpegVisit::Stop)
+    });
+    size
+}
+
 /// Whether image object `image` in `cos` is the picture `file` (as [`picture_file`] writes it).
 /// The sizes are compared first, so an unrelated image is not re-encoded to find out.
 pub(crate) fn is_picture(cos: &Cos, image: ObjRef, file: &[u8]) -> bool {
@@ -134,7 +155,7 @@ pub(crate) fn is_picture(cos: &Cos, image: ObjRef, file: &[u8]) -> bool {
         Object::Stream(s) if s.dict.name(b"Subtype") == Some(b"Image") => size(s),
         _ => return false,
     };
-    let given = image::ImageReader::new(std::io::Cursor::new(file)).with_guessed_format().ok().and_then(|r| r.into_dimensions().ok());
+    let given = header_size(file);
     stored.is_some() && stored == given && picture_file(cos, image).is_ok_and(|(_, data)| data == file)
 }
 
@@ -191,5 +212,33 @@ fn collect(cos: &Cos, res: &Dict, depth: usize, seen: &mut HashSet<ObjRef>, best
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod size_tests {
+    use super::header_size;
+
+    /// Only a PNG's or a JPEG's header is looked at: a picture of another kind, however large
+    /// what it claims, is not decoded to find that it is not the stored one.
+    #[test]
+    fn the_size_comes_from_the_header_alone() {
+        let img = craft_image_codecs::Image::from_u8(3, 2, craft_image_codecs::ChannelLayout::Rgb, vec![9; 18]).unwrap();
+        let encode = |format| craft_image_codecs::encode(&img, format, &craft_image_codecs::EncodeOptions::default()).unwrap();
+        for format in [craft_image_codecs::Format::Png, craft_image_codecs::Format::Jpeg] {
+            assert_eq!(header_size(&encode(format)), Some((3, 2)), "{format:?}");
+        }
+        for file in [
+            &b""[..],
+            b"\x89PNG\r\n\x1a\n",
+            b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0",
+            b"\xFF\xD8",
+            b"\xFF\xD8\xFF\xC0\0\x04\x08\0",
+            b"GIF89a\x01\0\x01\0",
+        ] {
+            assert_eq!(header_size(file), None);
+        }
+        assert_eq!(header_size(&encode(craft_image_codecs::Format::Bmp)), None);
     }
 }

@@ -168,6 +168,19 @@ pub(crate) fn set_ratio(state: &mut MeasureView, n: f64) -> bool {
     true
 }
 impl MeasureView {
+    /// The pages moved: the points clicked so far go with their page, and go when it did.
+    pub(crate) fn follow_pages(&mut self, moves: &crate::page_moves::PageMoves) {
+        match self.page.map(|page| moves.of(page)) {
+            Some(Some(page)) => self.page = Some(page),
+            Some(None) => self.cancel(),
+            None => {}
+        }
+        self.seeded_page = self.seeded_page.and_then(|page| moves.of(page));
+        // Both are of a page by its old index.
+        self.paths = None;
+        self.pending_paths = None;
+    }
+
     pub fn cancel(&mut self) {
         self.points.clear();
         self.page = None;
@@ -308,6 +321,14 @@ impl Clicks {
     }
 }
 
+/// Escape drops the points clicked so far, unless a text field has the keyboard. Once a frame and
+/// not with a page's input, which waits while full screen has a page still coming in.
+pub(crate) fn escape(ctx: &egui::Context, keys: crate::page_keys::PageKeys, view: &mut DocView, doc: &Document) {
+    if doc.allows_annotation() && !ctx.egui_wants_keyboard_input() && keys.pressed(ctx, egui::Key::Escape) {
+        view.measure.cancel();
+    }
+}
+
 pub(crate) fn page_input(
     ui: &egui::Ui,
     clicks: Clicks,
@@ -331,9 +352,6 @@ pub(crate) fn page_input(
     }
     // Keys belong to a focused text field (the label, unit or viewport name) when there is one.
     let typing = ui.ctx().egui_wants_keyboard_input();
-    if !typing && cx.keys.pressed(ui.ctx(), egui::Key::Escape) {
-        state.cancel();
-    }
     let screen = |p: Point| {
         let v = info.user_to_view(p[0] as f32, p[1] as f32);
         xf.norm_to_screen(v[0] / xf.pw, v[1] / xf.ph)
@@ -462,7 +480,7 @@ fn finish(state: &mut MeasureView, pending: &mut Option<Edit>, doc: &Document, p
         return;
     }
     if let Some(scale) = state.scale.clone() {
-        *pending = Some(Edit::AddMeasurement(NewMeasurement {
+        let edit = Edit::AddMeasurement(NewMeasurement {
             page,
             kind: tool.kind(),
             points: state.points.clone(),
@@ -470,7 +488,8 @@ fn finish(state: &mut MeasureView, pending: &mut Option<Edit>, doc: &Document, p
             style: Style { color: [0.0, 0.47, 0.84], ..Style::default() },
             label: state.label.clone(),
             author: author.into(),
-        }));
+        });
+        crate::canvas::queue(pending, edit);
         state.cancel();
     }
 }
@@ -657,12 +676,13 @@ fn panel_body(app: &mut PdfCraftApp, ui: &mut egui::Ui, _t: &Tokens) {
                 let [x, y, w, h] = if state.whole_page { [0.0, 0.0, f64::from(info.width), f64::from(info.height)] } else { state.rect };
                 let a = info.view_to_user(x as f32, y as f32);
                 let b = info.view_to_user((x + w) as f32, (y + h) as f32);
-                app.views[index].pending_edit = Some(Edit::SetMeasurementScale {
+                let edit = Edit::SetMeasurementScale {
                     page,
                     bbox: [f64::from(a[0].min(b[0])), f64::from(a[1].min(b[1])), f64::from(a[0].max(b[0])), f64::from(a[1].max(b[1]))],
                     name: state.name.clone(),
                     scale,
-                });
+                };
+                crate::canvas::queue(&mut app.views[index].pending_edit, edit);
             }
             Err(e) => state.error = Some(e.to_string()),
         }

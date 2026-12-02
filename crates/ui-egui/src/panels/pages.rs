@@ -277,7 +277,7 @@ fn delete_pages(view: &mut crate::DocView, n: usize) {
     let before = pages.iter().filter(|p| **p < view.current).count();
     view.current = view.current.saturating_sub(before).min(n.saturating_sub(pages.len() + 1));
     view.clear_page_selection(None);
-    view.pending_edit = Some(pdfcraft_engine::Edit::DeletePages { pages });
+    crate::canvas::queue(&mut view.pending_edit, pdfcraft_engine::Edit::DeletePages { pages });
 }
 
 /// The gap (0 = before the first page, n = after the last) the pointer points at in the Pages
@@ -342,7 +342,7 @@ fn page_drag(ui: &mut egui::Ui, t: &Tokens, view: &mut crate::DocView, rows: &[R
     }
     view.current = moved_index(view.current, &moving, to);
     view.selected = (to..to + moving.len()).collect();
-    view.pending_edit = Some(pdfcraft_engine::Edit::MovePages { pages: moving, to });
+    crate::canvas::queue(&mut view.pending_edit, pdfcraft_engine::Edit::MovePages { pages: moving, to });
 }
 
 #[cfg(test)]

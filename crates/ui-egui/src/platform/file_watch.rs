@@ -322,6 +322,35 @@ impl FileWatch {
         }
     }
 
+    /// The file of `doc` was renamed to `new`, and `was` is what stood under its old name just
+    /// before (its stamp, and whether it was another version than the one the document came
+    /// from: [`Self::disk_differs`], asked before the move). Returns whether the renamed file is
+    /// the version the document came from, having been checked: only then is it recorded as that
+    /// version, so the rename is not taken for a change on disk.
+    ///
+    /// Otherwise another program wrote the file and PdfCraft never read what it holds. Nothing
+    /// is recorded: Save still finds the file changed and asks before writing over it, and the
+    /// watcher, which is told the new name with the version it knew, still finds the new
+    /// version there and reloads it or says so (#2166). Recording the renamed file here made
+    /// those unread bytes the document's own version, and the next Save wrote over them unasked.
+    ///
+    /// A rename changes the stamp on Unix (the change time), so the same stamp is not enough
+    /// there: the file is then read once and compared with `saved`, the bytes the document came
+    /// from, as [`Self::disk_differs`] does for a stamp that differs in the change time alone.
+    pub fn renamed(&mut self, doc: DocId, was: (Option<Stamp>, bool), new: &str, saved: Option<Arc<Vec<u8>>>) -> bool {
+        let (before, differed) = was;
+        let after = Stamp::at(new);
+        let same = !differed
+            && match (before, after) {
+                (Some(before), Some(after)) => after == before || saved.is_some_and(|bytes| contents_match(new, after, &bytes)),
+                _ => false,
+            };
+        if same {
+            self.known_as(doc, after);
+        }
+        same
+    }
+
     fn bump(&mut self, doc: DocId) {
         let epoch = self.epoch.entry(doc).or_default();
         *epoch = epoch.wrapping_add(1);
@@ -421,7 +450,8 @@ impl PdfCraftApp {
         // A dialog acts on the active document when its OK is pressed: replacing the document
         // under it would apply the dialog to another version (#3917). Keep the newest version
         // found until the dialog closes; the checks below run then.
-        if self.holds_reload() && self.active == Some(i) {
+        // The active tab may be another tab of the document than its first (split view).
+        if self.holds_reload() && self.active.and_then(|a| self.views.get(a)).is_some_and(|v| v.id == c.doc) {
             self.watch.held = Some(c);
             return;
         }
@@ -443,8 +473,10 @@ impl PdfCraftApp {
             return;
         }
         self.watch.known.insert(c.doc, c.stamp);
-        if self.has_unsaved_work(i) {
-            if let Some(view) = self.views.get_mut(i) {
+        // Unsaved work in any tab of the document (in split view each holds typing of its own)
+        // is asked about, in each of them.
+        if self.document_has_unsaved_work(c.doc) {
+            for view in self.views.iter_mut().filter(|v| v.id == c.doc) {
                 view.disk_changed = true;
             }
             return;
@@ -480,8 +512,17 @@ impl PdfCraftApp {
                 // signature placed since the last save is left to ask about locking (#2149).
                 self.forget_recovery(id);
                 self.placed_signatures.remove(&id);
-                if let (Some(view), Some(doc)) = (self.views.get_mut(i), self.session.get(id)) {
-                    view.document_replaced(&doc.info);
+                // Nor a redaction applied or undone in it: the document is the file's again.
+                self.redactions.remove(&id);
+                // In every tab of the document: each one's form typing is an unsaved change of
+                // the old version, which a later Save from any tab would have committed.
+                if let Some(doc) = self.session.get(id) {
+                    self.views.iter_mut().filter(|v| v.id == id).for_each(|view| view.reloaded(doc));
+                }
+                self.views_know(id);
+                // Answered for every tab of the document.
+                for view in self.views.iter_mut().filter(|v| v.id == id) {
+                    view.disk_changed = false;
                 }
                 // What the form's scripts said while it opened, as on opening.
                 let out = self.session.take_js_output(id);
@@ -599,6 +640,134 @@ mod tests {
         assert!(!h.state().placed_signatures.contains(&id), "the reloaded document has no placed signature");
     }
 
+    /// Split view with the second pane in use: a new version of the file shows in both tabs,
+    /// and what Apply redactions noted for the replaced document is forgotten. The document's
+    /// first tab was replaced by hand and the tab in use was taken for the one the change came
+    /// through, so it went on showing the old version's pages.
+    #[test]
+    fn a_new_version_shows_in_both_panes_when_the_second_is_in_use() {
+        let (_dir, path) = TempDir::new("twin-reload", &fixture(2));
+        let mut h = harness(&path);
+        let app = h.state_mut();
+        app.split_tab(0, false);
+        app.settle_panes();
+        assert_eq!((app.views.len(), app.active), (2, Some(1)), "the second pane is in use");
+        let id = app.views[0].id;
+        app.redactions.insert(id, crate::Redactions { applied: 1, ..Default::default() });
+        for c in find_new_version(app, &path, &fixture(3)) {
+            app.file_changed(c);
+        }
+        h.run_steps(2);
+        let app = h.state();
+        assert_eq!(app.session.get(id).unwrap().info.pages.len(), 3, "reloaded");
+        assert_eq!((app.views[0].page_count(), app.views[1].page_count()), (3, 3), "both tabs show the new version");
+        assert!(!app.redactions.contains_key(&id), "the file's version has no redaction applied in it");
+    }
+
+    /// A note being written (on the page, in the panel or in a pop-up) is not unsaved work that
+    /// holds a reload back, but it is the person's: with the page it was on replaced, it is set
+    /// aside in the tab that was in use and in the other one. The tab in use dropped it. The
+    /// same holds for a drawing of clicks, whose end is said.
+    #[test]
+    fn a_new_version_sets_a_note_being_written_aside() {
+        use crate::comments::{CommentTool, Composer, ComposerKind, Gesture};
+        for (split, at) in [(false, 0), (true, 0), (true, 1)] {
+            let (_dir, path) = TempDir::new("note-reload", &fixture(2));
+            let mut h = harness(&path);
+            let app = h.state_mut();
+            if split {
+                app.split_tab(0, false);
+                app.settle_panes();
+            }
+            let comments = &mut app.views[at].comments;
+            comments.composer = Some(Composer { page: 1, at: [10.0, 10.0], kind: ComposerKind::Note, text: "a note".into(), focus: false });
+            comments.popup_reply = Some((1, 0, "a reply".into()));
+            comments.gesture = Some(Gesture::Draw { page: 1, tool: CommentTool::Polygon, points: vec![[1.0, 1.0]] });
+            for c in find_new_version(app, &path, &fixture(3)) {
+                app.file_changed(c);
+            }
+            app.settle_panes();
+            let view = &app.views[at];
+            assert_eq!(view.page_count(), 3, "reloaded");
+            let mut aside: Vec<&str> = view.stranded.iter().map(|s| s.text.as_str()).collect();
+            aside.sort_unstable();
+            assert_eq!(aside, ["a note", "a reply"], "split: {split}, tab {at}");
+            assert!(view.comments.composer.is_none() && view.comments.gesture.is_none() && view.comments.notice.is_some());
+        }
+    }
+
+    /// Split view: each tab of a document holds typing of its own. A new version of the file
+    /// is not put in the document's place while its second tab alone holds unsaved work: both
+    /// tabs say the file changed, and the work stays. The document's first tab used to answer
+    /// for it, and the reload went through under the typing.
+    #[test]
+    fn a_new_version_asks_first_when_only_the_second_pane_holds_work() {
+        let (_dir, path) = TempDir::new("twin-work", &fixture(2));
+        let mut h = harness(&path);
+        let app = h.state_mut();
+        app.split_tab(0, false);
+        assert_eq!(app.views.len(), 2, "the document shows in both panes");
+        app.views[1].pending_edit = Some(pdfcraft_engine::Edit::SetInfo { key: "Title".into(), value: "typed".into() });
+        assert!(!app.has_unsaved_work(0) && app.has_unsaved_work(1));
+        for c in find_new_version(app, &path, &fixture(3)) {
+            app.file_changed(c);
+        }
+        assert_eq!(doc(&h).info.pages.len(), 2, "the document was not replaced under the work");
+        let app = h.state_mut();
+        assert!(app.views.iter().all(|v| v.disk_changed), "both tabs say the file changed on disk");
+        assert!(app.views[1].pending_edit.is_some(), "the work is still there");
+        // Reload answers for both tabs.
+        app.reload_view(0, Arc::new(fixture(3)));
+        assert_eq!(doc(&h).info.pages.len(), 3);
+        assert!(h.state().views.iter().all(|v| !v.disk_changed));
+    }
+
+    /// Reload was confirmed to drop the unsaved changes: form typing is one in either tab. The
+    /// tab not in use kept its own, and a later Save from any tab wrote it into the new version.
+    #[test]
+    fn a_confirmed_reload_drops_the_form_typing_of_both_panes() {
+        let form = include_bytes!("../../tests/data/form.pdf").to_vec();
+        for active in [0, 1] {
+            let (_dir, path) = TempDir::new("twin-typing", &form);
+            let mut h = harness(&path);
+            let app = h.state_mut();
+            app.split_tab(0, false);
+            app.settle_panes();
+            let id = app.views[0].id;
+            for tab in [0, 1] {
+                let field = app.session.get(id).unwrap().form.iter().find(|f| f.name == "name").unwrap();
+                let mut focus = crate::forms_ui::open_focus(field, 0);
+                focus.text = "a draft".into();
+                app.views[tab].forms.focus = Some(focus);
+            }
+            app.active = Some(active);
+            app.reload_from_disk(id);
+            app.settle_panes();
+            for tab in [0, 1] {
+                assert!(app.views[tab].forms.focus.is_none(), "tab {tab} with {active} in use");
+            }
+            assert!(app.commit_typing_in(id));
+            assert!(!app.session.get(id).unwrap().dirty, "a Save has nothing of it to write");
+        }
+    }
+
+    /// A dialog about the active document holds its new version back (#3917), also when the
+    /// active tab is the document's second one.
+    #[test]
+    fn a_dialog_over_the_second_pane_holds_the_new_version_back() {
+        let (_dir, path) = TempDir::new("twin-dialog", &fixture(2));
+        let mut h = harness(&path);
+        let app = h.state_mut();
+        app.split_tab(0, false);
+        assert_eq!((app.views.len(), app.active), (2, Some(1)), "the second tab is the active one");
+        app.dialog = Some(crate::Dialog::RenameFile);
+        for c in find_new_version(app, &path, &fixture(3)) {
+            app.file_changed(c);
+        }
+        assert!(app.watch.held.is_some(), "kept until the dialog closes");
+        assert_eq!(doc(&h).info.pages.len(), 2, "the document was not replaced under the dialog");
+    }
+
     /// Association recovery changes ctime without replacing PDF contents. It must neither
     /// discard undo history nor make the next Save ask to overwrite our own metadata change.
     #[cfg(target_os = "macos")]
@@ -623,14 +792,18 @@ mod tests {
     #[test]
     fn a_large_binding_does_not_block_a_document_save() {
         let (_dir, path) = TempDir::new("large-binding-save", &fixture(2));
-        xattr::set(&path, "com.apple.LaunchServices.OpenWith", &vec![b'x'; 65537]).unwrap();
+        let binding = vec![b'x'; 65537];
+        xattr::set(&path, "com.apple.LaunchServices.OpenWith", &binding).unwrap();
         xattr::set(&path, "com.apple.quarantine", b"0082;1234;Preview;").unwrap();
         let mut h = harness(&path);
         let app = h.state_mut();
         app.views[0].select_pages(&[0]);
         app.apply_edit(pdfcraft_engine::Edit::RotatePages { pages: vec![0], degrees: 90 });
         assert!(app.save_active(SaveTarget::InPlace), "the document save uses upstream preservation limits");
-        assert_eq!(xattr::get(&path, "com.apple.LaunchServices.OpenWith").unwrap().unwrap().len(), 65537);
+        let mut saved = vec![0; binding.len()];
+        let count = rustix::fs::lgetxattr(&path, "com.apple.LaunchServices.OpenWith", saved.as_mut_slice()).unwrap();
+        assert_eq!(count, binding.len());
+        assert_eq!(saved, binding);
         assert_eq!(xattr::get(&path, "com.apple.quarantine").unwrap(), Some(b"0082;1234;Preview;".to_vec()));
     }
 

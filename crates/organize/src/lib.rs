@@ -23,6 +23,7 @@ mod outline;
 mod outline_io;
 mod pdfx;
 mod prune;
+mod templates;
 mod transition;
 pub mod view;
 mod xmp;
@@ -42,6 +43,7 @@ pub use outline::{
     move_bookmark, rename_bookmark, set_bookmark_color, set_bookmark_open, set_bookmark_page, set_bookmark_style, top_level_bookmarks,
 };
 pub use outline_io::{MAX_IMPORT_BOOKMARKS, OutlineNode, OutlineTree, import_outline, outline_tree, unmapped, view_arity};
+pub use templates::{Template, TemplatePage, set_template_hidden, spawn_template, template_pages, templates};
 pub use transition::{TRANSITION_DIRECTIONS, TRANSITION_STYLES, Transition, TransitionSpec, set_transition};
 pub use view::{InitialView, displays_doc_title, initial_view, set_initial_view};
 
@@ -160,6 +162,12 @@ pub fn page_rotation(doc: &Document, index: usize) -> Result<i64, OrganizeError>
     Ok(resolved_rotation(doc, attrs).rem_euclid(360))
 }
 
+/// Effective inherited rotation of every leaf page, clockwise in degrees, from one walk of the
+/// page tree (what [`page_rotation`] gives per page).
+pub fn page_rotations(doc: &Document) -> Result<Vec<i64>, OrganizeError> {
+    Ok(walk(doc)?.iter().map(|(_, attrs)| resolved_rotation(doc, attrs).rem_euclid(360)).collect())
+}
+
 pub fn page_count(doc: &Document) -> Result<usize, OrganizeError> {
     Ok(walk(doc)?.len())
 }
@@ -274,7 +282,7 @@ pub fn delete_pages(doc: &mut Document, indices: &[usize]) -> Result<(), Organiz
         return Err(OrganizeError::WouldRemoveAllPages);
     }
     rebuild(doc, &keep)?;
-    labels::drop_deleted_pages(doc, indices)?;
+    labels::follow_pages(doc, labels::PageChange::Removed(indices))?;
     // The deleted pages go for good: bookmarks, links and widgets that still point at one would
     // otherwise keep it, with its content, in the saved file. Their form widgets leave the form,
     // and bookmarks and links that went to them lose that destination.
@@ -289,6 +297,11 @@ pub fn delete_pages(doc: &mut Document, indices: &[usize]) -> Result<(), Organiz
         }
     }
     drop_widgets(doc, widgets)?;
+    // A name the name dictionary's `/Pages` has for a deleted page goes with it (§7.7.4): it
+    // would name a visible page that is none, and keep the page in the saved file. A hidden
+    // template (`/Templates`) is no page of the document and is not touched.
+    let named: std::collections::HashSet<ObjRef> = gone.iter().copied().collect();
+    pdfcraft_model::name_tree::remove_all(doc, b"Pages", |_, value| value.as_ref().is_some_and(|page| named.contains(&page)))?;
     drop_destinations_to(doc, &gone, &keep)?;
     for r in gone {
         doc.free(r);
@@ -486,7 +499,12 @@ fn drop_widgets(doc: &mut Document, mut widgets: Vec<ObjRef>) -> Result<(), Orga
         let list = list.and_then(Object::as_array)?;
         list.iter().any(|o| o.as_ref() == Some(w)).then(|| list.iter().filter(|o| o.as_ref() != Some(w)).cloned().collect())
     };
+    // The fields that leave the form with their last widget.
+    let mut fields: std::collections::HashSet<ObjRef> = std::collections::HashSet::new();
     while let Some(w) = widgets.pop() {
+        if doc.get(w).as_dict().is_some_and(|d| d.contains(b"T")) {
+            fields.insert(w);
+        }
         if let Some(parent) = doc.get(w).as_dict().and_then(|d| d.reference(b"Parent")) {
             let kids = doc.get(parent).as_dict().and_then(|d| unlink(d.get(b"Kids").map(|k| doc.resolve(k)).as_deref(), w));
             if let Some(kids) = kids {
@@ -513,28 +531,43 @@ fn drop_widgets(doc: &mut Document, mut widgets: Vec<ObjRef>) -> Result<(), Orga
             _ => {}
         }
     }
-    Ok(())
+    // A field that is gone calculates nothing: the calculation order no longer names it.
+    import::remove_calculated(doc, &fields)
 }
 
 /// Move the pages at `indices` (kept in their relative order) so they start at position `to`
-/// in the resulting document.
+/// in the resulting document. Every page keeps the page label it shows (`labels::keep_labels`);
+/// a move that leaves the order as it is changes nothing.
 pub fn move_pages(doc: &mut Document, indices: &[usize], to: usize) -> Result<(), OrganizeError> {
     let all = walk(doc)?;
     check(indices, all.len())?;
     let mut sorted = indices.to_vec();
     sorted.sort_unstable();
     sorted.dedup();
-    let moving: Vec<(ObjRef, Dict)> = sorted.iter().map(|i| all[*i].clone()).collect();
-    let mut rest: Vec<(ObjRef, Dict)> = all.iter().enumerate().filter(|(i, _)| !sorted.contains(i)).map(|(_, p)| p.clone()).collect();
-    let at = to.min(rest.len());
-    rest.splice(at..at, moving);
-    rebuild(doc, &rest)
+    // The places the pages hold now, in the order they will stand in.
+    let mut order: Vec<usize> = (0..all.len()).filter(|i| sorted.binary_search(i).is_err()).collect();
+    let at = to.min(order.len());
+    order.splice(at..at, sorted);
+    reorder(doc, &all, &order)
+}
+
+/// Put the pages `all` in `order` (`order[i]` is the place the page to be page `i` holds now),
+/// each keeping the page label it shows.
+fn reorder(doc: &mut Document, all: &[(ObjRef, Dict)], order: &[usize]) -> Result<(), OrganizeError> {
+    // The labels first: when they can't be kept, the pages stay as they are.
+    labels::keep_labels(doc, order)?;
+    let pages: Vec<(ObjRef, Dict)> = order.iter().filter_map(|was| all.get(*was).cloned()).collect();
+    rebuild(doc, &pages)
 }
 
 /// Reverse the order of the pages at `indices` among the positions they occupy; every other
 /// page stays where it is. Fewer than two distinct pages is refused, since nothing would change.
+///
+/// Every page keeps the page label it shows, as when pages are moved: a run numbered 1, 2, 3
+/// reads 3, 2, 1 afterwards, each number with the page it was on. (A document without page
+/// labels has none to keep, and its pages go on showing their place.)
 pub fn reverse_pages(doc: &mut Document, indices: &[usize]) -> Result<(), OrganizeError> {
-    let mut all = walk(doc)?;
+    let all = walk(doc)?;
     check(indices, all.len())?;
     let mut slots = indices.to_vec();
     slots.sort_unstable();
@@ -542,18 +575,19 @@ pub fn reverse_pages(doc: &mut Document, indices: &[usize]) -> Result<(), Organi
     if slots.len() < 2 {
         return Err(OrganizeError::Invalid("reversing needs at least two pages".into()));
     }
-    let pages: Vec<(ObjRef, Dict)> = slots.iter().filter_map(|i| all.get(*i).cloned()).collect();
-    for (slot, page) in slots.iter().zip(pages.into_iter().rev()) {
-        if let Some(entry) = all.get_mut(*slot) {
-            *entry = page;
+    let mut order: Vec<usize> = (0..all.len()).collect();
+    for (slot, page) in slots.iter().zip(slots.iter().rev()) {
+        if let Some(entry) = order.get_mut(*slot) {
+            *entry = *page;
         }
     }
-    rebuild(doc, &all)
+    reorder(doc, &all, &order)
 }
 
 /// Duplicate pages: copies of `indices` (in order) are inserted at `at` in the page order
 /// (clamped to the document's end), or after the last of them when `at` is `None`, sharing
-/// fonts and images with the originals.
+/// fonts and images with the originals. A copy's links and actions go where the original's go;
+/// one from a page to itself, or to a page copied with it, goes to the copy.
 pub fn duplicate_pages(doc: &mut Document, indices: &[usize], at: Option<usize>) -> Result<(), OrganizeError> {
     let n = page_count(doc)?;
     check(indices, n)?;
@@ -562,12 +596,13 @@ pub fn duplicate_pages(doc: &mut Document, indices: &[usize], at: Option<usize>)
     order.sort_unstable();
     order.dedup();
     let src = doc.clone();
-    import_pages(doc, &src, &order, at.unwrap_or(last + 1)).map(|_| ())
+    import::copy_pages_within(doc, &src, &order, at.unwrap_or(last + 1), FieldConflicts::Merge, None).map(|_| ())
 }
 
 /// Replace Pages: the content of `targets` (in order) is replaced by that of `src_pages` of
 /// `src`. As in Acrobat, only what the page shows changes (contents, resources and page boxes);
-/// the original pages' links, comments, form widgets and the bookmarks pointing at them stay.
+/// the original pages' links, comments, form widgets and the bookmarks pointing at them stay,
+/// and so do the page labels: no page is added or leaves.
 pub fn replace_pages(doc: &mut Document, targets: &[usize], src: &Document, src_pages: &[usize]) -> Result<(), OrganizeError> {
     let n = page_count(doc)?;
     check(targets, n)?;
@@ -610,6 +645,7 @@ pub fn insert_blank_page(doc: &mut Document, at: usize, width: f64, height: f64)
     let at = at.min(all.len());
     all.insert(at, (r, Dict::new()));
     rebuild(doc, &all)?;
+    labels::follow_pages(doc, labels::PageChange::Inserted { at, count: 1 })?;
     Ok(r)
 }
 

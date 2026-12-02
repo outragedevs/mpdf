@@ -63,7 +63,7 @@ pub(super) enum Notice {
 /// The notice bar above the pages: a file changed on disk first, then what a historical
 /// snapshot is, then pages cut at the renderer's limits, then the offer to lock a signature just
 /// placed, then the signature status bar, a form's scripts having been turned off, security,
-/// forms and warnings.
+/// forms and warnings. None in full screen.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn notices(
     view: &mut DocView,
@@ -75,6 +75,11 @@ pub(super) fn notices(
     ui: &mut egui::Ui,
     t: &Tokens,
 ) -> Option<Notice> {
+    // Full screen shows the page and nothing else (#1459), so the notice bar above the pages waits
+    // until it is left; filling the screen, a bar would push the page past its bottom (#576).
+    if view.presentation.is_some() {
+        return None;
+    }
     let info = &doc.info;
     let xfa = doc.xfa.as_ref();
     // The file changed on disk while this document has unsaved changes (#431): ask before
@@ -130,6 +135,20 @@ pub(super) fn notices(
     // page found cut later shows it again.
     if view.cut_pages.iter().any(|p| !view.cut_notice_dismissed.contains(p)) {
         cut_pages_bar(view, ui, t);
+    }
+    // Typing that lost its place to a change made through the other view: shown until the
+    // person has copied or dismissed it, ahead of the bars that return below.
+    if !view.stranded.is_empty() {
+        stranded_bar(view, ui, t);
+    }
+    if view.password_discarded {
+        let text =
+            tl!("What was typed in a password field was discarded, as the field was removed, closed or locked, or could no longer be identified.");
+        notice_bar(ui, t, "triangle-alert", t.accent_text, text.to_string(), |ui| {
+            if icons::button(ui, "x", 22.0, false, tl!("Dismiss")).clicked() {
+                view.password_discarded = false;
+            }
+        });
     }
     // A signature just placed with Fill & Sign is a comment others can move (#2149): offer to
     // lock it into the page now. `lock_offer` is false for a digitally signed document.
@@ -294,6 +313,66 @@ fn cut_pages_bar(view: &mut DocView, ui: &mut egui::Ui, t: &Tokens) {
     });
     if dismiss {
         view.cut_notice_dismissed.extend(view.cut_pages.iter().copied());
+    }
+}
+
+/// What was typed in this view and could not stay where it was typed (`DocView::stranded`):
+/// the oldest first, with its text, which Copy text puts on the clipboard. It is in no
+/// document, so the bar stays until it is dismissed, and Dismiss asks first when it was not
+/// copied.
+fn stranded_bar(view: &mut DocView, ui: &mut egui::Ui, t: &Tokens) {
+    /// As much of the text as the bar quotes; Copy text takes all of it.
+    const SHOWN: usize = 120;
+    let waiting = view.stranded.len();
+    let plenty = crate::page_moves::is_plenty(&view.stranded);
+    let Some(first) = view.stranded.first_mut() else { return };
+    let mut shown: String = first.text.chars().take(SHOWN).collect();
+    if shown.len() < first.text.len() {
+        shown.push('…');
+    }
+    let mut text = crate::i18n::fmt(
+        tl!(
+            "What you were typing on was removed, closed or locked, or could no longer be identified, so your text was not added to the document: “{text}”"
+        ),
+        &[("text", &shown)],
+    );
+    if waiting > 1 {
+        text.push(' ');
+        text.push_str(&crate::i18n::fmt(tl!("(1 of {n})"), &[("n", &waiting.to_string())]));
+    }
+    if plenty {
+        text.push(' ');
+        text.push_str(crate::i18n::t(crate::editing::loose::TOO_MUCH));
+    }
+    let (mut copy, mut dismiss) = (false, false);
+    if first.discard_asked {
+        let mut keep = false;
+        notice_bar(ui, t, "triangle-alert", t.accent_text, text, |ui| {
+            dismiss = crate::widgets::pill_button(ui, tl!("Discard text"), false).clicked();
+            keep = crate::widgets::pill_button(ui, tl!("Keep"), false).clicked();
+        });
+        if keep {
+            first.discard_asked = false;
+        }
+        if dismiss {
+            view.stranded.remove(0);
+        }
+        return;
+    }
+    notice_bar(ui, t, "triangle-alert", t.accent_text, text, |ui| {
+        dismiss = icons::button(ui, "x", 22.0, false, tl!("Dismiss")).clicked();
+        copy = crate::widgets::pill_button(ui, tl!("Copy text"), false).clicked();
+    });
+    if copy {
+        ui.ctx().copy_text(first.text.clone());
+        first.copied = true;
+    }
+    if dismiss {
+        if first.copied {
+            view.stranded.remove(0);
+        } else {
+            first.discard_asked = true;
+        }
     }
 }
 

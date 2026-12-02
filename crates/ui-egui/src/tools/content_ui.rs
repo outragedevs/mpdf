@@ -132,6 +132,32 @@ impl ContentView {
         self.grab.is_some_and(|(p, ..)| p == page)
     }
 
+    /// The document changed under the text box `draft` through another pane of split view, and
+    /// its view was rebuilt: the typing is kept. New text stays where it is while its page
+    /// does. Text being retyped stays on its item while that item is the text the box opened
+    /// on; when it is not (removed, moved or rewritten there), what was typed and not yet
+    /// applied becomes new text in the same place, so it is on the page to keep or delete
+    /// rather than lost, and a box with nothing typed closes.
+    ///
+    /// `draft.page` is the page's index as it is now (`DocView::follow_document` follows the
+    /// page by its object and sets aside a draft whose page is gone).
+    pub(crate) fn follow_draft(&mut self, mut draft: TextDraft, added: &[Added]) {
+        if let Some(i) = draft.index {
+            let same = on_page(added, draft.page).into_iter().find(|(k, _)| *k == i).is_some_and(|(_, a)| match &a.content {
+                AddedContent::Text(old) => old.text == draft.style.text && old.rect == draft.style.rect,
+                _ => false,
+            });
+            if !same {
+                if !draft.has_unapplied_typing() {
+                    return;
+                }
+                draft.index = None;
+                draft.style.text.clear();
+            }
+        }
+        self.draft = Some(draft);
+    }
+
     pub(crate) fn finish_draft(&mut self, added: &[Added]) -> Option<Edit> {
         self.draft.take().and_then(|d| finish(self, d, added))
     }
@@ -444,7 +470,7 @@ pub(crate) fn page_input(cx: PageToolContext<'_>, ccx: ContentCx<'_>, view: &mut
                     // Text height follows its lines: keep the top edge's offset only.
                     rect = [rect[0], rect[3] - (t.rect[3] - t.rect[1]), rect[2], rect[3]];
                 }
-                view.pending_edit = Some(Edit::UpdateContent { page, index: si, content: a.content.with_rect(rect) });
+                crate::canvas::queue(&mut view.pending_edit, Edit::UpdateContent { page, index: si, content: a.content.with_rect(rect) });
             }
         }
         return consumed;
@@ -490,8 +516,8 @@ pub(crate) fn page_input(cx: PageToolContext<'_>, ccx: ContentCx<'_>, view: &mut
             style.rect = rect;
             cv.draft = Some(TextDraft { page, index: None, rect, text: String::new(), style, focus: true, selection: None, typing_from: None });
             consumed = true;
-            if typed.is_some() {
-                view.pending_edit = typed;
+            if let Some(typed) = typed {
+                crate::canvas::queue(&mut view.pending_edit, typed);
             }
             return consumed;
         }
@@ -527,7 +553,7 @@ pub(crate) fn page_input(cx: PageToolContext<'_>, ccx: ContentCx<'_>, view: &mut
             return true;
         }
         if let Some(edit) = cv.finish_draft(added) {
-            view.pending_edit = Some(edit);
+            crate::canvas::queue(&mut view.pending_edit, edit);
         }
         cv.draft = Some(TextDraft {
             page,
@@ -640,7 +666,7 @@ pub(crate) fn release_image_selection(view: &mut DocView, added: &[Added]) {
 /// pages.
 pub(crate) fn keys(ctx: &egui::Context, keys: PageKeys, view: &mut DocView, image_controller_active: bool) {
     if image_controller_active && view.image_selection.is_some()
-        || matches!(view.pending_edit.as_ref(), Some(Edit::EditPageImage { .. }))
+        || crate::canvas::waiting(&view.pending_edit).iter().any(|e| matches!(e, Edit::EditPageImage { .. }))
         || view.content.selected.is_none()
         || view.content.draft.is_some()
         || ctx.egui_wants_keyboard_input()
@@ -654,7 +680,7 @@ pub(crate) fn keys(ctx: &egui::Context, keys: PageKeys, view: &mut DocView, imag
         && !view.content.held
         && let Some((page, index)) = view.content.selected.take()
     {
-        view.pending_edit = Some(Edit::DeleteContent { page, index });
+        crate::canvas::queue(&mut view.pending_edit, Edit::DeleteContent { page, index });
     } else if esc {
         view.content.selected = None;
     }
@@ -780,6 +806,7 @@ pub(crate) fn editor(ctx: &egui::Context, keys: PageKeys, view: &mut DocView, in
                     .hint_text(tl!("Type text"))
                     .id(input)
                     .show(ui);
+                crate::edit_text_ui::narrow_double_click(ui, input, &t.text, &output);
                 let resp = output.response;
                 if let Some(cursor) = output.cursor_range {
                     let chars = cursor.as_sorted_char_range();
@@ -1129,13 +1156,8 @@ impl crate::PdfCraftApp {
                     None => Edit::SetFieldImage { name, image },
                 };
                 match app.session.apply(id, edit) {
-                    Ok(_) => {
-                        if let Some(view) = app.views.iter_mut().find(|v| v.id == id)
-                            && let Some(doc) = app.session.get(id)
-                        {
-                            view.document_changed(&doc.info);
-                        }
-                    }
+                    // Every view of the document shows the picture (split view shows it twice).
+                    Ok(_) => app.document_changed_through(id, app.asking_tab(id)),
                     Err(e) => app.notify(e.to_string()),
                 }
             });

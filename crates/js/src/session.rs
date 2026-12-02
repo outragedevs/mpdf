@@ -172,11 +172,15 @@ impl Realm {
             .collect();
         let Some(ctx) = self.context.as_mut() else { return failed("script realm unavailable".into()) };
         if initialize {
+            // Nobody asked for the document scripts: they show no dialog and wait for no
+            // answer, here as when they run on opening, whatever script this run is for.
+            let muted = crate::interaction::mute();
             let mut initial = crate::run::run_in_context(
                 ctx,
                 "",
                 &Event::doc("Open"),
-                &job.doc,
+                // The document scripts get no page from a template, so they see none.
+                &DocInfo { template_edits: 0, ..job.doc.clone() },
                 job.fields.clone(),
                 crate::run::ScriptSetup {
                     doc_scripts: &scripts,
@@ -189,19 +193,40 @@ impl Realm {
                 },
                 Limits::default(),
             );
+            drop(muted);
             if initial.execution_refused {
                 return initial;
             }
-            let (fields, reset_calls, calculation_evaluations) = crate::host::host(ctx)
+            let (mut fields, reset_calls, calculation_evaluations) = crate::host::host(ctx)
                 .map(|h| {
                     let h = h.borrow();
                     (h.fields.clone(), h.reset_calls, h.calculation_evaluations)
                 })
                 .unwrap_or((job.fields, 0, 0));
+            // A calculation's `event.value` is its field's value, which the document scripts may
+            // have just changed: it starts from theirs.
+            let mut event = job.event.clone();
+            let own = event.target_id.and_then(|id| initial.changed.iter().position(|f| f.object_id == Some(id)));
+            if event.name == "Calculate"
+                && let Some(own) = own.and_then(|i| initial.changed.get(i))
+            {
+                event.value = own.value.first().cloned().unwrap_or_default();
+            }
+            // A Format script draws its field's value, which the field holds already (the reader
+            // typed it, or a calculation wrote it): that comes after the document scripts, so the
+            // field reads it to the script too, not what they wrote to it, as the caller keeps
+            // the value it draws.
+            if event.name == "Format"
+                && own.is_some()
+                && let Some(target) = event.target_id
+                && let Some(field) = std::sync::Arc::make_mut(&mut fields).iter_mut().find(|f| f.object_id == Some(target))
+            {
+                field.value = vec![event.value.clone()];
+            }
             let mut out = crate::run::run_in_context(
                 ctx,
                 &job.script,
-                &job.event,
+                &event,
                 &job.doc,
                 fields,
                 crate::run::ScriptSetup {
@@ -217,20 +242,24 @@ impl Realm {
             );
             out.reset_limit_exceeded |= initial.reset_limit_exceeded;
             out.calculation_limit_exceeded |= initial.calculation_limit_exceeded;
-            for field in initial.changed {
-                if !out.changed.iter().any(|f| match (f.object_id, field.object_id) {
-                    (Some(a), Some(b)) => a == b,
-                    _ => f.name == field.name,
-                }) {
-                    out.changed.push(field);
-                }
+            // The layers they turned stay as they were, for the viewer and for the script that
+            // follows: `initial.layers` is left out on purpose.
+            // What the document scripts showed, asked for and changed stays apart from the
+            // script's own: merged, it would be done with the rights of the script the reader
+            // asked for (a template page shown by `1+1` in the console), and lost with the
+            // script's own changes where those are not applied (a Format script's, a failing
+            // one's), though the realm is started and will not run them again.
+            let apart = crate::Initial {
+                alerts: std::mem::take(&mut initial.alerts),
+                requests: std::mem::take(&mut initial.requests),
+                changed: std::mem::take(&mut initial.changed),
+                formatted: std::mem::take(&mut initial.formatted),
+            };
+            if !apart.is_empty() {
+                out.initial = Some(Box::new(apart));
             }
-            initial.alerts.append(&mut out.alerts);
-            out.alerts = initial.alerts;
             initial.console.append(&mut out.console);
             out.console = initial.console;
-            initial.requests.append(&mut out.requests);
-            out.requests = initial.requests;
             out.doc_errors = initial.doc_errors;
             if out.error.is_none() {
                 out.error = initial.error;
@@ -258,25 +287,43 @@ impl Realm {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), not(test)))]
 static LIVE_WORKERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_DOCUMENT_WORKERS: usize = if usize::BITS == 32 { 4 } else { 16 };
+/// The count of live document workers that the cap applies to: one per process.
+#[cfg(all(not(target_arch = "wasm32"), not(test)))]
+fn live_workers() -> &'static std::sync::atomic::AtomicUsize {
+    &LIVE_WORKERS
+}
+/// Unit tests run in parallel threads of one process, so one process-wide count lets
+/// unrelated tests exhaust the cap together. Each test thread counts its own workers
+/// instead, against the same cap; the leak is one counter per test thread.
+#[cfg(all(not(target_arch = "wasm32"), test))]
+fn live_workers() -> &'static std::sync::atomic::AtomicUsize {
+    thread_local! {
+        static LIVE_WORKERS: &'static std::sync::atomic::AtomicUsize =
+            Box::leak(Box::new(std::sync::atomic::AtomicUsize::new(0)));
+    }
+    LIVE_WORKERS.with(|count| *count)
+}
 /// A reservation is released only when its worker exits, including detached timed-out workers.
+/// It releases the count it was taken from, whichever thread drops it.
 #[cfg(not(target_arch = "wasm32"))]
-struct WorkerPermit;
+struct WorkerPermit(&'static std::sync::atomic::AtomicUsize);
 #[cfg(not(target_arch = "wasm32"))]
 impl WorkerPermit {
     /// Reserve bounded address space without evicting another document's retained state.
     fn acquire() -> Result<Self, String> {
         use std::sync::atomic::Ordering::SeqCst;
-        let mut live = LIVE_WORKERS.load(SeqCst);
+        let count = live_workers();
+        let mut live = count.load(SeqCst);
         loop {
             if live >= MAX_DOCUMENT_WORKERS {
                 return Err("document script worker limit reached; close a scripted document and retry".into());
             }
-            match LIVE_WORKERS.compare_exchange(live, live.saturating_add(1), SeqCst, SeqCst) {
-                Ok(_) => return Ok(Self),
+            match count.compare_exchange(live, live.saturating_add(1), SeqCst, SeqCst) {
+                Ok(_) => return Ok(Self(count)),
                 Err(current) => live = current,
             }
         }
@@ -285,7 +332,7 @@ impl WorkerPermit {
 #[cfg(not(target_arch = "wasm32"))]
 impl Drop for WorkerPermit {
     fn drop(&mut self) {
-        LIVE_WORKERS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -578,6 +625,88 @@ mod tests {
             doc_scripts: vec!["var buffer='', init=1, opened=event.name;var held=getField('go');function digit(v){buffer+=v;return buffer;}".into()],
             calculations: Vec::new(),
         }
+    }
+    /// The document scripts run inside the first script of a realm, and nobody asked for them:
+    /// the layers they turn (`ocg.state`) are turned neither for the viewer nor for the script
+    /// that started them.
+    #[test]
+    fn layers_the_document_scripts_turn_stay_as_they_were() {
+        let layer = |name: &str| crate::Layer { name: name.into(), on: true, initial: true };
+        let with = |script: &str| Job {
+            doc: DocInfo { layers: vec![layer("a"), layer("b"), layer("c")], ..Default::default() },
+            doc_scripts: vec!["var l = this.getOCGs(); l[0].state = false; l[1].state = false;".into()],
+            ..job(script)
+        };
+        let read = "var l = this.getOCGs(); var seen = [l[0].state, l[1].state, l[2].state].join();";
+        let out = ScriptSession::default().run(with(&format!("{read} l[2].state = false; seen")), &[]);
+        assert_eq!((out.error.clone(), out.result.as_deref()), (None, Some("true,true,true")));
+        assert_eq!(out.layers, [(2, false)]);
+    }
+
+    /// A field a calculation of the document scripts filled in is reported as calculated, like
+    /// one the script's own calculations filled in: the caller redraws it with its Format
+    /// script. The document scripts' run used to keep the value and lose that. It is reported
+    /// apart from the script's own changes ([`crate::Initial`]), which a caller may not apply.
+    #[test]
+    fn fields_the_document_scripts_calculate_are_reported_as_calculated() {
+        let fields = vec![FieldState::new("go", crate::FieldType::Button, vec![]), FieldState::new("total", crate::FieldType::Text, vec![])];
+        let with = |script: &str| Job {
+            fields: Arc::new(fields.clone()),
+            doc_scripts: vec!["calculateNow();".into()],
+            calculations: vec![(1, "event.value = 5;".into())],
+            ..job(script)
+        };
+        let out = ScriptSession::default().run(with("1"), &[]);
+        assert_eq!(out.error, None);
+        assert!(out.changed.is_empty() && out.formatted.is_empty(), "{out:?}");
+        let initial = out.initial.unwrap();
+        assert_eq!(initial.changed.iter().map(|f| (f.name.as_str(), f.value.clone())).collect::<Vec<_>>(), [("total", vec!["5".to_string()])]);
+        assert!(initial.formatted.contains("total"), "{:?}", initial.formatted);
+    }
+
+    #[test]
+    /// The document scripts run inside the first job of a realm. What they showed and asked for
+    /// is reported apart from the job's own, and they show no dialog: nobody asked for them.
+    fn document_scripts_requests_and_messages_stay_apart_from_the_jobs() {
+        let mut s = ScriptSession::default();
+        let mut first = job("app.beep(); app.alert('mine'); answered;");
+        first.doc_scripts = vec!["var answered = app.alert('theirs', 0, 2); this.print(); app.response('name?');".into()];
+        let rx = s.start(first.clone()).unwrap();
+        let mut prompts = Vec::new();
+        let out = loop {
+            match rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap() {
+                InteractiveEvent::Prompt(p, reply) => {
+                    prompts.push(p);
+                    let _ = reply.send(Some("1".into()));
+                }
+                InteractiveEvent::Complete(out) => break out,
+            }
+        };
+        s.acknowledge_completion();
+        assert_eq!(out.error, None);
+        assert_eq!(prompts.len(), 1, "only the job's own alert is asked: {prompts:?}");
+        assert_eq!(out.result.as_deref(), Some("3"), "the document scripts' Yes/No answered itself");
+        assert_eq!(out.requests, [crate::Request::Beep]);
+        assert_eq!(out.alerts.iter().map(|a| a.text.as_str()).collect::<Vec<_>>(), ["mine"]);
+        let initial = out.initial.unwrap();
+        assert_eq!(initial.requests, [crate::Request::Print]);
+        assert_eq!(initial.alerts.iter().map(|a| a.text.as_str()).collect::<Vec<_>>(), ["theirs"]);
+        // The realm is started: the next job has nothing of theirs.
+        let next = s.run(Job { script: "app.beep();".into(), ..first }, &[]);
+        assert_eq!(next.initial, None);
+    }
+    #[test]
+    /// `app.setTimeOut` and `app.setInterval` give an object and nothing else: no timer is kept,
+    /// however many a script sets, and nothing of them ever runs.
+    fn timer_functions_give_an_object_and_keep_nothing() {
+        let mut s = ScriptSession::default();
+        let set = s.run(
+            job("var n = 0, t; for (var i = 0; i < 1000; i++) { t = app.setInterval('n++', 1); app.setTimeOut(function () { n++; }, 0); } typeof t;"),
+            &[],
+        );
+        assert_eq!((set.error, set.result.as_deref()), (None, Some("object")));
+        let cleared = s.run(job("app.clearInterval(t); app.clearTimeOut(t); app.clearTimeOut(); n;"), &[]);
+        assert_eq!((cleared.error, cleared.result.as_deref()), (None, Some("0")));
     }
     #[test]
     /// Retained Field identity, custom properties and keypad buffers persist locally while separate documents stay isolated.
@@ -915,7 +1044,7 @@ mod tests {
         assert_eq!(session.run(capture, &[]).result.as_deref(), Some("retained"));
     }
 
-    /// Exercise the actual process-wide cap in isolation, then recover a slot without resetting other documents.
+    /// Exercise the cap in isolation, then recover a slot without resetting other documents.
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn document_worker_capacity_is_bounded_and_reusable() {
@@ -939,7 +1068,7 @@ mod tests {
         assert!(extra.start(job("1")).unwrap_err().contains("worker limit"));
         drop(workers.pop());
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        while LIVE_WORKERS.load(std::sync::atomic::Ordering::SeqCst) == MAX_DOCUMENT_WORKERS {
+        while live_workers().load(std::sync::atomic::Ordering::SeqCst) == MAX_DOCUMENT_WORKERS {
             assert!(std::time::Instant::now() < deadline);
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
@@ -983,7 +1112,9 @@ mod reset_budget_tests {
         };
         let out = runtime.run(job.clone(), &[]);
         assert!(out.reset_limit_exceeded);
-        assert_eq!(out.requests.iter().filter(|r| matches!(r, crate::Request::Reset(_))).count(), 64);
+        // The document scripts' resets are theirs, the job's own was one too many.
+        assert_eq!(out.initial.iter().flat_map(|i| &i.requests).filter(|r| matches!(r, crate::Request::Reset(_))).count(), 64);
+        assert!(out.requests.is_empty(), "{:?}", out.requests);
         job.script = "resetForm();true;".into();
         let out = runtime.run(job, &[]);
         assert!(!out.reset_limit_exceeded);

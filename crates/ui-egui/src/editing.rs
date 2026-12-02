@@ -7,6 +7,11 @@ use pdfcraft_platform::staging::{StagingName, staging_suffixes};
 use crate::PdfCraftApp;
 
 mod close;
+pub(crate) mod loose;
+#[cfg(test)]
+mod loose_tests;
+#[cfg(test)]
+mod queue_tests;
 mod save;
 
 pub use close::CloseRequest;
@@ -30,46 +35,32 @@ fn new_text_typed(v: &crate::DocView) -> bool {
     v.content.draft.as_ref().is_some_and(|d| d.index.is_none() && !d.text.trim().is_empty())
 }
 
-/// Clear an unfinished page-anchored drawing or composer when a page edit shifts or removes `page`.
-fn clear_shifted_page_comment_state(view: &mut crate::DocView, shifted_from: usize) {
-    if matches!(view.comments.gesture, Some(crate::comments::Gesture::Draw { page, .. }) if page >= shifted_from) {
-        view.comments.gesture = None;
-    }
-    if view.comments.composer.as_ref().is_some_and(|c| !matches!(c.kind, crate::comments::ComposerKind::Edit(_)) && c.page >= shifted_from) {
-        view.comments.composer = None;
-    }
-}
-
 /// Keeps the pages (or comment) the user acted on selected, where they now are. `annots_before`
-/// is the page's annotations before a delete or a paste of comments (empty for other edits).
+/// is the page's annotations before a delete or a paste of comments (empty for other edits);
+/// `across_pages`, for markup on a text selection across pages, the page that selection ends on.
 fn select_after_edit(
     view: &mut crate::DocView,
     edit: &Edit,
     info: &pdfcraft_render::DocInfo,
     annots_before: &[pdfcraft_render::Annotation],
     quick_tool: crate::QuickTool,
+    across_pages: Option<usize>,
 ) {
     match edit {
         Edit::MovePages { pages, to } => {
-            clear_shifted_page_comment_state(view, 0);
             let n = pages.iter().collect::<std::collections::BTreeSet<_>>().len();
             let to = (*to).min(info.pages.len() - n);
             view.select_pages(&(to..to + n).collect::<Vec<_>>());
         }
         Edit::DuplicatePages { pages, at: Some(at) } => {
-            clear_shifted_page_comment_state(view, *at);
             let n = pages.iter().collect::<std::collections::BTreeSet<_>>().len();
             let at = (*at).min(info.pages.len().saturating_sub(n));
             view.select_pages(&(at..at + n).collect::<Vec<_>>());
         }
         Edit::InsertBlankPage { at, .. } => {
-            clear_shifted_page_comment_state(view, *at);
             view.select_pages(&[(*at).min(info.pages.len() - 1)]);
         }
-        Edit::DeletePages { pages } => {
-            if let Some(&first) = pages.iter().min() {
-                clear_shifted_page_comment_state(view, first);
-            }
+        Edit::DeletePages { .. } => {
             view.select_pages(&[]);
         }
         // A stroke drawn with the pen stays unselected, so the selection box and
@@ -98,9 +89,23 @@ fn select_after_edit(
                 view.comments.open_editor(a.page, n, String::new());
             }
         }
+        // Markup on a text selection across pages (marked so when it was made,
+        // [`crate::DocView::selection_marks_edit`]; other batches of comments, such as Redact's
+        // page range or search, are not) is followed up as one markup is: on the page the
+        // selection ends, where the drag finished and is on screen, its comment selected and, for
+        // a highlight, its note open. One level: the batch holds only `AddAnnotation`s.
+        Edit::Batch { edits, .. } if across_pages.is_some() && edits.iter().all(|e| matches!(e, Edit::AddAnnotation(_))) => {
+            // The selection's pages are in page order: dragged back up, it ends on the first.
+            let on_head = edits.iter().find(|e| matches!(e, Edit::AddAnnotation(a) if Some(a.page) == across_pages));
+            if let Some(head) = on_head.or(edits.last()) {
+                select_after_edit(view, head, info, &[], quick_tool, None);
+            }
+        }
         // A group moved together stays selected (its positions don't change), so it
         // can be moved or copied again; anything else in a batch clears the selection.
         Edit::Batch { edits, .. } if edits.iter().all(|e| matches!(e, Edit::MoveAnnotation { .. })) => {}
+        // Set Page Boxes over pages with different /UserUnit is a batch too; like one SetPageBox it keeps the selection.
+        Edit::Batch { edits, .. } if edits.iter().all(|e| matches!(e, Edit::SetPageBox { .. })) => {}
         Edit::Batch { .. } => view.comments.clear_selection(),
         // The copies the paste added (and nothing that was there before): select them all.
         Edit::PasteComments { page, .. } => {
@@ -152,10 +157,20 @@ fn form_edit_pages(
     (changed_pages, unbaked)
 }
 
+/// The page a selection across pages that `edit` marks ends on. Taken whatever happens to the
+/// edit, so it never carries over to another, but for the edits waiting in the queue before the
+/// one that is its markup.
+fn marks_across_pages(view: &mut crate::DocView, edit: &Edit) -> Option<usize> {
+    let marks = annotated_pages(edit).is_some();
+    let theirs = marks || crate::canvas::waiting(&view.pending_edit).is_empty();
+    if theirs { view.marks_across_pages.take().filter(|_| marks) } else { None }
+}
+
 impl PdfCraftApp {
     /// Apply an edit to the active document. Returns `true` on success; failures are shown.
     pub fn apply_edit(&mut self, edit: Edit) -> bool {
-        let Some((i, id)) = self.active_ids() else { return false };
+        let Some((i, id)) = self.edit_target(&edit) else { return false };
+        let across_pages = marks_across_pages(&mut self.views[i], &edit);
         let label = edit.label();
         let target_arrange_image = match &edit {
             Edit::EditPageImage { page, index, change: pdfcraft_engine::ImageEdit::Arrange(_) } => {
@@ -199,6 +214,11 @@ impl PdfCraftApp {
             }
             _ => Vec::new(),
         };
+        // The scripts the edit sets off (a calculation, a validation) read the pane it is made
+        // in, as it is now: the frame's start told them the pane in front then, which a click
+        // into the other pane of split view has changed since.
+        let pane = self.script_pane_of(i);
+        self.script_view(id, pane);
         match self.session.apply(id, edit.clone()) {
             Ok(()) => {
                 let Some(doc) = self.session.get(id) else { return true };
@@ -227,10 +247,20 @@ impl PdfCraftApp {
                     .filter(|_| doc.info.pages.len() == page_count_before && doc.xfa.is_some() == had_xfa && doc.xfa.is_none() && is_form_edit(&edit))
                     .map(|before| form_edit_pages(&before, &doc.form));
                 let one_page = comment_page(&edit).or_else(|| content_page(&edit));
-                if signatures_before.is_some_and(|before| crate::canvas::signature_states_changed(&before, &doc.signatures)) {
-                    signatures_changed_after_edit(view, &edit, info, &annots_before, form_edit.map(|(_, u)| u), one_page);
+                // Whether pages moved, and everything the view holds with them ([`crate::DocView::adopt`]).
+                let moved = view.catch_up(doc);
+                if moved {
+                    // Every page is drawn again, and what the view holds went with its page.
+                } else if signatures_before.is_some_and(|before| crate::canvas::signature_states_changed(&before, &doc.signatures)) {
+                    signatures_changed_after_edit(view, &edit, doc, &annots_before, form_edit.map(|(_, u)| u), one_page);
                 } else if let Some(page) = one_page {
+                    // Comment and content edits change one page: keep every other raster.
                     one_page_changed(view, &edit, page, &annots_before, info);
+                } else if let Some(pages) = annotated_pages(&edit) {
+                    // Markup on a selection across pages adds one comment on each of them: those
+                    // pages' rasters, then the comments once, however many pages.
+                    pages.into_iter().for_each(|page| view.page_changed(page));
+                    view.comments.document_changed(info);
                 } else if let Some((changed_pages, unbaked)) = form_edit {
                     view.forms.unbaked.extend(unbaked);
                     for page in changed_pages {
@@ -238,17 +268,18 @@ impl PdfCraftApp {
                     }
                     view.comments.document_changed(info);
                 } else {
-                    view.document_changed(info);
+                    view.adopt(doc);
                 }
-                if matches!(edit, Edit::AddAnnotation(_)) {
+                if matches!(edit, Edit::AddAnnotation(_)) || across_pages.is_some() {
                     view.comments.comment_added();
                 }
                 // A deletion moves the pop-ups' state with its comments (`annotation_deleted`).
-                if !matches!(edit, Edit::DeleteAnnotation { .. }) {
-                    view.comments.popups_after_edit(&popups_before, &info.annotations);
+                // With the pages moved they went with their pages.
+                if !moved && !matches!(edit, Edit::DeleteAnnotation { .. }) {
+                    view.comments.popups_after_edit(&popups_before, &info.annotations, &mut view.stranded);
                 }
                 // Keep the pages the user acted on selected, where they now are.
-                select_after_edit(view, &edit, info, &annots_before, self.quick_tool);
+                select_after_edit(view, &edit, info, &annots_before, self.quick_tool, across_pages);
                 if let (Some((target, ambiguous_before)), Edit::EditPageImage { page, .. }) = (target_arrange_image, &edit) {
                     let page_images = doc.page_images(*page);
                     re_resolve_image_selection(view, *page, &target, ambiguous_before, &page_images);
@@ -272,7 +303,9 @@ impl PdfCraftApp {
                     });
                 }
                 let out = self.session.take_js_output(id);
-                self.handle_js(id, out);
+                // A field's scripts may have turned layers.
+                self.show_layers(id);
+                self.handle_js_from(pane, id, out);
                 true
             }
             Err(e) => {
@@ -379,7 +412,7 @@ impl PdfCraftApp {
 
     fn history_step(&mut self, undo: bool) {
         let Some((i, id)) = self.active_ids() else { return };
-        if !self.close_text_editors(i, id) {
+        if self.too_much_set_aside(id) || !self.close_text_editors(i, id) {
             return;
         }
         let target_image = self.views.get(i).and_then(|v| v.image_selection.as_ref()).and_then(|s| {
@@ -397,9 +430,11 @@ impl PdfCraftApp {
                 if let Some(doc) = self.session.get(id)
                     && let Some(view) = self.views.get_mut(i)
                 {
-                    view.document_changed(&doc.info);
+                    view.adopt(doc);
                     view.picked_image = None;
                     if let Some((page, target, ambiguous_before)) = target_image {
+                        // The step may have moved the page, and the selection with it.
+                        let page = view.image_selection.as_ref().map_or(page, |s| s.page);
                         let page_images = doc.page_images(page);
                         re_resolve_image_selection(view, page, &target, ambiguous_before, &page_images);
                     } else if had_selection {
@@ -408,17 +443,19 @@ impl PdfCraftApp {
                 }
                 if let Some(view) = self.views.get_mut(i) {
                     view.comments.selected = None;
-                    view.comments.history_stepped();
+                    view.comments.history_stepped(&mut view.stranded);
                 }
                 if label == (Edit::ApplyRedactions { pages: None }).label() {
-                    let view = &mut self.views[i];
-                    let (applied, undone) = (view.redactions_applied, view.redactions_undone_after_save);
+                    // Counted for the document: the step may be undone in another tab of it than
+                    // the one it was applied in (split view).
+                    let redactions = self.redactions.entry(id).or_default();
+                    let (applied, undone) = (redactions.applied, redactions.undone_after_save);
                     // Undo past the last save counts as undone; Redo first takes those back.
                     match (undo, applied, undone) {
-                        (true, 0, _) => view.redactions_undone_after_save = undone.saturating_add(1),
-                        (true, _, _) => view.redactions_applied = applied.saturating_sub(1),
-                        (false, _, 0) => view.redactions_applied = applied.saturating_add(1),
-                        (false, _, _) => view.redactions_undone_after_save = undone.saturating_sub(1),
+                        (true, 0, _) => redactions.undone_after_save = undone.saturating_add(1),
+                        (true, _, _) => redactions.applied = applied.saturating_sub(1),
+                        (false, _, 0) => redactions.applied = applied.saturating_add(1),
+                        (false, _, _) => redactions.undone_after_save = undone.saturating_sub(1),
                     }
                 }
                 let label = crate::i18n::edit_label(&label);
@@ -629,7 +666,7 @@ impl PdfCraftApp {
         {
             for (j, v) in self.views.iter_mut().enumerate() {
                 if j != k && v.id == id {
-                    v.document_changed(&doc.info);
+                    v.adopt(doc);
                 }
             }
         }
@@ -673,7 +710,7 @@ impl PdfCraftApp {
             if turn == 0 { Ok(1) } else { self.session.apply(id, Edit::RotatePages { pages: vec![done.page], degrees: turn }).map(|()| 2) }
         });
         if let (Some(doc), Some(view)) = (self.session.get(id), self.views.get_mut(i)) {
-            view.document_changed(&doc.info);
+            view.adopt(doc);
             if let Some(d) = view.camera_done.as_mut() {
                 match result {
                     Ok(steps) => {
@@ -717,7 +754,7 @@ impl PdfCraftApp {
             Ok(()) => {
                 // The tool stays open with the clean-up slider, rotate, crop and organize.
                 if let (Some(doc), Some(view)) = (self.session.get(id), self.views.get_mut(i)) {
-                    view.document_changed(&doc.info);
+                    view.adopt(doc);
                     view.camera = None;
                     view.camera_done =
                         Some(crate::camera_ui::CameraDone { page: q.page, corners, look, level, applied: (look, level), turns: 0, steps: 1 });
@@ -792,8 +829,37 @@ impl PdfCraftApp {
     /// Returns false when the field rejects the value (a validation script or format; the user
     /// is told why). The editor stays open with the text, and the caller must stop: nothing is
     /// saved, printed or exported without it.
+    ///
+    /// Every tab of the active document is committed, not only the one in use: in a split view
+    /// each tab holds typing of its own, and what is printed, exported or signed is the
+    /// document. The tab in use stays active; a tab whose field rejects its value is brought
+    /// forward instead, with its editor open.
     pub(crate) fn commit_form_typing(&mut self) -> bool {
-        let Some((i, id)) = self.active_ids() else { return true };
+        let Some((active, id)) = self.active_ids() else { return true };
+        let keep = self.views.get(active).map(|v| v.pane.key);
+        // The other tabs first, the one in use last, as it was before there were others.
+        let mut tabs: Vec<u64> = self.views.iter().enumerate().filter(|(i, v)| v.id == id && *i != active).map(|(_, v)| v.pane.key).collect();
+        tabs.extend(keep);
+        for key in tabs {
+            let Some(i) = self.tab_with_key(key) else { continue };
+            // An edit is applied to the active tab's document and selection: a tab with one to
+            // apply is the active one while it is.
+            if self.views.get(i).is_some_and(|v| v.pending_edit.is_some() || v.forms.focus.is_some()) {
+                self.active = Some(i);
+            }
+            if !self.commit_form_typing_of(i, id) {
+                return false;
+            }
+        }
+        if let Some(i) = keep.and_then(|k| self.tab_with_key(k)) {
+            self.active = Some(i);
+        }
+        true
+    }
+
+    /// [`Self::commit_form_typing`] for tab `i` of document `id`, which is the active tab when
+    /// it has an edit to apply.
+    fn commit_form_typing_of(&mut self, i: usize, id: pdfcraft_engine::DocId) -> bool {
         if !self.apply_queued_edit(i) {
             return false;
         }
@@ -801,10 +867,24 @@ impl PdfCraftApp {
             self.run_focus_scripts(i);
             return true;
         };
-        let Some(edit) = self.session.get(id).and_then(|d| crate::forms_ui::draft_edit(&draft, &d.form)) else {
+        let form = self.session.get(id).map(|d| std::sync::Arc::clone(&d.form)).unwrap_or_default();
+        let edit = match crate::forms_ui::draft_end(&draft, &form) {
+            crate::forms_ui::DraftEnd::Edit(edit) => *edit,
             // Nothing typed that the document doesn't already have.
-            self.run_focus_scripts(i);
-            return true;
+            crate::forms_ui::DraftEnd::Unchanged => {
+                self.run_focus_scripts(i);
+                return true;
+            }
+            // The field doesn't take it any more: it is set aside, which is seen before the
+            // document is saved, printed or exported without it.
+            crate::forms_ui::DraftEnd::Refused => {
+                if let Some(view) = self.views.get_mut(i) {
+                    crate::forms_ui::commit(view, &form);
+                }
+                self.run_focus_scripts(i);
+                // Nothing but blanks is not set aside, so there is nothing to see.
+                return if draft.password { draft.text.is_empty() } else { draft.text.trim().is_empty() };
+            }
         };
         if let Some(view) = self.views.get_mut(i) {
             view.forms.focus = None;
@@ -814,12 +894,18 @@ impl PdfCraftApp {
             self.run_focus_scripts(i);
             return true;
         }
-        if let Some(view) = self.views.get_mut(i) {
-            let mut draft = draft;
-            draft.request_focus = true;
-            view.forms.focus = Some(draft);
-        }
+        self.reopen_draft(i, draft);
         false
+    }
+
+    /// The field of `draft` refused it: its editor opens again on tab `i`, or what was typed is
+    /// set aside ([`crate::forms_ui::reopen`]).
+    fn reopen_draft(&mut self, i: usize, draft: crate::forms_ui::Focus) {
+        if let Some(view) = self.views.get_mut(i)
+            && let Some(doc) = self.session.get(view.id)
+        {
+            crate::forms_ui::reopen(view, draft, &doc.form);
+        }
     }
 
     /// XFA enter and exit scripts for where the focus went on tab `i` since it was last looked at,
@@ -846,30 +932,29 @@ impl PdfCraftApp {
             let before: Option<(String, Vec<String>)> = edited.as_ref().and_then(|e| {
                 crate::forms_ui::focused_field(e, &self.session.get(id)?.form).map(|f| (crate::forms_ui::draft_text(f), f.value.clone()))
             });
+            let pane = self.script_pane_of(i);
+            self.script_view(id, pane);
             match self.session.field_focus_target(id, &name, obj.map(pdfcraft_engine::js::field_object_id), widget, focus) {
                 Ok(changed) => {
+                    self.script_ran(id, pane, changed);
                     if changed
-                        && let Some(info) = self.session.get(id).map(|d| d.info.clone())
                         && let Some(view) = self.views.get_mut(i)
+                        && let Some(before) = &before
+                        && let Some(draft) = view.forms.focus.as_mut()
+                        && let Some(f) = self.session.get(id).and_then(|d| crate::forms_ui::focused_field(draft, &d.form))
                     {
-                        view.document_changed(&info);
-                        if let Some(before) = &before
-                            && let Some(draft) = view.forms.focus.as_mut()
-                            && let Some(f) = self.session.get(id).and_then(|d| crate::forms_ui::focused_field(draft, &d.form))
-                        {
-                            crate::forms_ui::refresh_draft(draft, (&before.0, &before.1), (crate::forms_ui::draft_text(f), &f.value));
-                        }
+                        crate::forms_ui::refresh_draft(draft, (&before.0, &before.1), (crate::forms_ui::draft_text(f), &f.value));
                     }
                     let out = self.session.take_js_output(id);
-                    self.handle_js(id, out);
+                    self.handle_js_from(pane, id, out);
                 }
                 Err(e) => self.notify_error(e),
             }
         }
     }
 
-    /// The pointer triggers tab `i` queued (Mouse Enter, Exit, Down, and a check box's Mouse Up
-    /// after its toggle), each running its widget's JavaScript in the document's realm (#269).
+    /// The pointer triggers tab `i` queued (Mouse Down, and a check box's Mouse Up after its
+    /// toggle), each running its widget's JavaScript in the document's realm (#269).
     fn run_field_triggers(&mut self, i: usize) {
         let Some(view) = self.views.get_mut(i) else { return };
         let triggers = std::mem::take(&mut view.forms.triggers);
@@ -880,23 +965,22 @@ impl PdfCraftApp {
             let before: Option<(String, Vec<String>)> = self.views.get(i).and_then(|v| v.forms.focus.as_ref()).and_then(|e| {
                 crate::forms_ui::focused_field(e, &self.session.get(id)?.form).map(|f| (crate::forms_ui::draft_text(f), f.value.clone()))
             });
+            let pane = self.script_pane_of(i);
+            self.script_view(id, pane);
             match self.session.field_trigger_target(id, &name, Some(object), widget, trigger) {
                 Ok(changed) => {
+                    self.script_ran(id, pane, changed);
                     if changed
-                        && let Some(info) = self.session.get(id).map(|d| d.info.clone())
                         && let Some(view) = self.views.get_mut(i)
+                        && let Some(before) = &before
+                        && let Some(draft) = view.forms.focus.as_mut()
+                        && let Some(f) = self.session.get(id).and_then(|d| crate::forms_ui::focused_field(draft, &d.form))
                     {
-                        view.document_changed(&info);
-                        if let Some(before) = &before
-                            && let Some(draft) = view.forms.focus.as_mut()
-                            && let Some(f) = self.session.get(id).and_then(|d| crate::forms_ui::focused_field(draft, &d.form))
-                        {
-                            crate::forms_ui::refresh_draft(draft, (&before.0, &before.1), (crate::forms_ui::draft_text(f), &f.value));
-                        }
+                        crate::forms_ui::refresh_draft(draft, (&before.0, &before.1), (crate::forms_ui::draft_text(f), &f.value));
                     }
                     let out = self.session.take_js_output(id);
                     if !out.is_empty() {
-                        self.handle_js(id, out);
+                        self.handle_js_from(pane, id, out);
                     }
                 }
                 Err(e) => self.notify_error(e),
@@ -904,14 +988,40 @@ impl PdfCraftApp {
         }
     }
 
-    /// Apply the edit queued on tab `i` (the active one). Returns false only when it was a
-    /// field's typing and the field refused it (#166): the editor reopens with the text, and the
-    /// user has been told why, so the typing isn't lost and the caller can stop.
+    /// Apply the edit queued on tab `i` (the active one), or each of several in turn
+    /// ([`crate::canvas::queue`]). Returns false only when one was a field's typing and the field
+    /// refused it (#166): the editor reopens with the text, and the user has been told why, so the
+    /// typing isn't lost and the caller can stop.
     fn apply_queued_edit(&mut self, i: usize) -> bool {
-        let Some(edit) = self.views.get_mut(i).and_then(|v| v.pending_edit.take()) else { return true };
-        let signature_page = self.views.get_mut(i).and_then(|v| v.fill_signature_page.take());
+        let count = self.views.get(i).map_or(0, |v| crate::canvas::waiting(&v.pending_edit).len());
+        if let Some(view) = self.views.get_mut(i) {
+            view.typing_lost = false;
+            // Also with nothing queued: a field clicked may wait on this.
+            if let Some(doc) = self.session.get(view.id) {
+                view.catch_up(doc);
+            }
+        }
+        // Those after the first wait in the queue, where they follow what it does to what they are for.
+        let taken = (0..count).fold(true, |taken, _| self.apply_first_queued_edit(i) && taken);
+        taken && !self.views.get_mut(i).is_some_and(|v| std::mem::take(&mut v.typing_lost))
+    }
+
+    fn apply_first_queued_edit(&mut self, i: usize) -> bool {
+        let Some(edit) = self.views.get_mut(i).and_then(|v| crate::canvas::take_queued(&mut v.pending_edit)) else { return true };
+        let is_value = matches!(edit, Edit::SetFieldValue { .. });
+        // The signature's own edit, of those that wait: what it puts on the page it was put on.
+        let puts = |page: usize| {
+            crate::canvas::single_edits(&edit)
+                .iter()
+                .any(|e| matches!(e, Edit::AddAnnotation(a) if a.page == page) || matches!(e, Edit::AddCustomStamp { page: p, .. } if *p == page))
+        };
+        let signature_page = self.views.get_mut(i).filter(|_| !is_value).and_then(|v| v.fill_signature_page.take_if(|page| puts(*page)));
         let doc_id = self.views.get(i).map(|v| v.id);
-        let committed = self.views.get_mut(i).and_then(|v| v.forms.committed.take());
+        let committed = self.views.get_mut(i).and_then(|v| {
+            // The draft of an edit that waits behind this one stays with it.
+            let last = v.pending_edit.is_none();
+            v.forms.committed.take_if(|draft| last || matches!(&edit, Edit::SetFieldValue { name, .. } if *name == draft.name))
+        });
         let typed = match (&edit, &committed) {
             (Edit::SetFieldValue { name, .. }, Some(draft)) => *name == draft.name,
             _ => false,
@@ -921,8 +1031,9 @@ impl PdfCraftApp {
                 && let Some(id) = doc_id
             {
                 self.placed_signatures.insert(id);
-                // A new signature shows the Lock now notice again, even if the last was dismissed.
-                if let Some(view) = self.views.get_mut(i) {
+                // A new signature shows the Lock now notice again, even if the last was dismissed,
+                // in every view of the document.
+                for view in self.views.iter_mut().filter(|v| v.id == id) {
                     view.lock_offer_dismissed = false;
                 }
             }
@@ -938,6 +1049,7 @@ impl PdfCraftApp {
             {
                 focus.text = crate::forms_ui::draft_text(field);
                 focus.picked = field.value.clone();
+                focus.base = Some((focus.text.clone(), focus.picked.clone()));
             }
             if let Some(page) = signature_page
                 && let Some(view) = self.views.get_mut(i)
@@ -957,9 +1069,8 @@ impl PdfCraftApp {
         if !typed {
             return true;
         }
-        if let (Some(mut draft), Some(view)) = (committed, self.views.get_mut(i)) {
-            draft.request_focus = true;
-            view.forms.focus = Some(draft);
+        if let Some(draft) = committed {
+            self.reopen_draft(i, draft);
         }
         false
     }
@@ -1016,7 +1127,7 @@ impl PdfCraftApp {
             }
             self.active = Some(i);
         }
-        self.commit_form_typing() && self.commit_open_fill_text(i, id) && self.commit_open_text_edits(i, id)
+        self.commit_form_typing_of(i, id) && self.commit_open_fill_text(i, id) && self.commit_open_text_edits(i, id)
     }
 
     /// The Edit a PDF ▸ Text boxes (new text, and a paragraph open for editing) commit on
@@ -1085,7 +1196,7 @@ impl PdfCraftApp {
             && let Some(view) = self.asking_tab(id).and_then(|i| self.views.get_mut(i))
         {
             // The tab in use: `sync_views` brings any other tab of the document up to date.
-            view.document_changed(&doc.info);
+            view.adopt(doc);
         }
         true
     }
@@ -1093,6 +1204,15 @@ impl PdfCraftApp {
     /// Whether tab `index` has work that isn't saved: edits, or form typing not committed yet.
     pub(crate) fn has_unsaved_work(&self, index: usize) -> bool {
         self.views.get(index).and_then(|v| self.session.get(v.id)).is_some_and(|doc| doc.dirty) || self.has_unsaved_typing(index)
+    }
+
+    /// Whether document `id` has work that isn't saved, in any tab of it: in split view each
+    /// tab holds typing of its own, so one tab of the document does not answer for it. What
+    /// acts on the document as a whole (renaming its file, replacing it with the file's new
+    /// version, the mark in the window's title) asks this, not [`Self::has_unsaved_work`] of
+    /// its first tab.
+    pub(crate) fn document_has_unsaved_work(&self, id: pdfcraft_engine::DocId) -> bool {
+        self.views.iter().enumerate().any(|(i, v)| v.id == id && self.has_unsaved_work(i))
     }
 
     /// Whether tab `index` holds work of its own that isn't in its document yet: form typing not
@@ -1103,9 +1223,10 @@ impl PdfCraftApp {
         let Some(doc) = self.session.get(v.id) else { return false };
         v.pending_edit.is_some()
             || v.content.blocked().is_some()
-            || v.forms.focus.as_ref().is_some_and(|f| crate::forms_ui::draft_edit(f, &doc.form).is_some())
+            || v.forms.focus.as_ref().is_some_and(|f| crate::forms_ui::draft_end(f, &doc.form) != crate::forms_ui::DraftEnd::Unchanged)
             || v.fill_text.as_ref().is_some_and(|t| !t.text.trim().is_empty())
             || new_text_typed(v)
+            || v.content.draft.as_ref().is_some_and(|d| d.index.is_some() && d.has_unapplied_typing())
             || v.line_editor.as_ref().map_or_else(|| false, |ed| ed.has_unsaved_text())
     }
 }
@@ -1178,7 +1299,7 @@ fn content_page(edit: &Edit) -> Option<usize> {
 fn signatures_changed_after_edit(
     view: &mut crate::DocView,
     edit: &Edit,
-    info: &pdfcraft_render::DocInfo,
+    doc: &pdfcraft_engine::Document,
     annots_before: &[pdfcraft_render::Annotation],
     form_unbaked: Option<Vec<(String, usize)>>,
     one_page: Option<usize>,
@@ -1186,9 +1307,9 @@ fn signatures_changed_after_edit(
     let waiting = (form_unbaked.is_some() || one_page.is_some()).then(|| std::mem::take(&mut view.forms.unbaked));
     if let Edit::DeleteAnnotation { page, index } = edit {
         // Remap surviving comments before generic slot pruning loses their state.
-        view.comments.annotation_deleted(annots_before, info, (*page, *index));
+        view.comments.annotation_deleted(annots_before, &doc.info, (*page, *index));
     }
-    view.document_changed(info);
+    view.adopt(doc);
     if let Some(waiting) = waiting {
         view.forms.unbaked = waiting;
     }
@@ -1238,6 +1359,20 @@ fn comment_page(edit: &Edit) -> Option<usize> {
         | Edit::SetAnnotationInfo { page, .. } => Some(*page),
         _ => None,
     }
+}
+
+/// The pages of a batch that only adds annotations (markup on a text selection across pages),
+/// each of which changes only its own page; `None` for anything else.
+fn annotated_pages(edit: &Edit) -> Option<Vec<usize>> {
+    let Edit::Batch { edits, .. } = edit else { return None };
+    let pages: Vec<usize> = edits
+        .iter()
+        .map(|e| match e {
+            Edit::AddAnnotation(a) => Some(a.page),
+            _ => None,
+        })
+        .collect::<Option<_>>()?;
+    (!pages.is_empty()).then_some(pages)
 }
 
 /// Whether `edit` is a form-related modification.
@@ -1429,6 +1564,9 @@ mod revert_draft_tests {
             calendar_text: None,
             list: Default::default(),
             had_focus: false,
+            base: None,
+            at: None,
+            password: false,
         }
     }
 
@@ -1628,6 +1766,30 @@ mod revert_draft_tests {
         assert_eq!(hint(&app), "", "hint's enter ran before the document is read");
         assert_eq!(app.views[0].forms.focus.as_ref().map(|f| f.text.as_str()), Some(""), "and its editor shows it");
     }
+
+    /// Split view: what is typed in the document's other tab is committed too, for whatever reads
+    /// the document next (Print, Export, Optimize, Sign, Extract, Create, a script). Only the tab
+    /// in use was asked, and the other tab's typing was left out of what was printed or exported.
+    #[test]
+    fn committing_the_form_takes_the_typing_of_every_tab_of_the_document() {
+        let mut app = PdfCraftApp::new();
+        app.open_bytes("form.pdf", None, include_bytes!("../tests/data/form.pdf").to_vec()).unwrap();
+        let id = app.views[0].id;
+        app.split_tab(0, false);
+        app.settle_panes();
+        assert_eq!((app.views.len(), app.active), (2, Some(1)), "the second pane is in front");
+        let mut typing = crate::forms_ui::open_focus(app.session.get(id).unwrap().form.iter().find(|f| f.name == "name").unwrap(), 0);
+        typing.text = "Typed in the second pane".into();
+        app.views[1].forms.focus = Some(typing);
+        // A command given with the first pane in use.
+        app.active = Some(0);
+        assert!(app.commit_form_typing());
+        let value = app.session.get(id).unwrap().form.iter().find(|f| f.name == "name").unwrap().value.clone();
+        assert_eq!(value, ["Typed in the second pane"]);
+        assert!(app.views[1].forms.focus.is_none(), "its editor closed");
+        assert_eq!(app.active, Some(0), "the pane in use stays in use");
+    }
+
     /// A pointer trigger whose script changes the field being edited shows the change in its
     /// editor, unless the user already typed there: then the typed draft is kept.
     #[test]
@@ -1638,7 +1800,7 @@ mod revert_draft_tests {
             "<< /Type /Page /Parent 2 0 R /Annots [4 0 R 6 0 R] >>".into(),
             "<< /Type /Annot /Subtype /Widget /FT /Tx /T (name) /V (old) /Rect [20 250 180 270] /P 3 0 R /F 4 >>".into(),
             "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".into(),
-            "<< /Type /Annot /Subtype /Widget /FT /Tx /T (hot) /V () /Rect [20 200 180 220] /P 3 0 R /F 4 /AA << /E << /S /JavaScript /JS (getField\\('name'\\).value = 'new';) >> >> >>".into(),
+            "<< /Type /Annot /Subtype /Widget /FT /Tx /T (hot) /V () /Rect [20 200 180 220] /P 3 0 R /F 4 /AA << /D << /S /JavaScript /JS (getField\\('name'\\).value = 'new';) >> >> >>".into(),
         ];
         let mut pdf = b"%PDF-1.7\n".to_vec();
         let mut offsets = Vec::new();
@@ -1659,7 +1821,7 @@ mod revert_draft_tests {
             let text = if typed { "typed" } else { "old" };
             app.views[0].forms.focus = Some(Focus { text: text.into(), picked: vec!["old".into()], ..focus("") });
             let hot = ("hot".to_string(), pdfcraft_engine::js::field_object_id(hot), 0);
-            app.views[0].forms.triggers.push((hot, pdfcraft_engine::FieldTrigger::MouseEnter));
+            app.views[0].forms.triggers.push((hot, pdfcraft_engine::FieldTrigger::MouseDown));
             app.run_field_triggers(0);
             assert_eq!(app.views[0].forms.focus.as_ref().map(|f| f.text.as_str()), Some(shown), "typed: {typed}");
         }

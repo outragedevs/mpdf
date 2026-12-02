@@ -80,8 +80,48 @@ synchronous field callback behind an unanswered dialog.
 
 The native prompt UI is not implemented for the web build. The existing headless/unsupported
 host path cancels unanswered popups and response dialogs; no web-interaction parity is claimed.
-This work does not add timer execution, PDF annotations/layers to the JS object model, or the
-remaining document action triggers.
+This work does not add PDF annotations to the JS object model. Timers and the document's own
+actions are left out on purpose (see [Scripts that would run by themselves](#scripts-that-would-run-by-themselves)).
+
+## Link actions
+
+A link annotation whose action is JavaScript (`/S /JavaScript`) runs it when clicked. The script
+runs in the document's realm, so document scripts and earlier button or field scripts are in
+scope. `event.type` is `Link`, `event.name` is `Mouse Up`, `event.target` is the document
+(`this`; not enumerable on the event, so `JSON.stringify(event)` works), and `this.pageNum` is
+the link's page. Its menus, questions and alerts use the same worker prompts as a button's. A
+script that fails commits nothing: its field changes and requests are dropped, and what it
+printed to the console and its error are kept. A read-only document's links run too, but a
+field change there fails to commit as any edit does. The link's tip reads "JavaScript action".
+A script is read up to 256 KiB per link and 4 MiB per document. Longer ones are rejected and
+reported once.
+
+`app.openDoc(cPath)` and `app.openDoc({cPath, oDoc, cFS})` only queue a request, then return
+null. The base may only be this document, and only the local file system (`cFS` empty) is
+supported; other options are refused with a script error. The path resolves against the
+document's folder as a link to another PDF does (`/C/dir/file.pdf` reads as `C:/dir/file.pdf`
+on Windows). The viewer always asks before opening it. A request that arrives while another
+link is waiting for an answer is dropped. Field scripts (format, keystroke, validate,
+calculate) may not open documents; the request is noted on the console. The web build says
+local cross-PDF links need the desktop app. A popup menu with no items returns null without
+asking, but it still counts toward the 32-prompt limit.
+
+`link_run_javascript` (doc, 1-based page and annotation index from `link_list`, and optional
+ordered `answers`) runs a link's action headlessly. It returns alerts, console output,
+requests (including `open_doc`) and the error, and never carries requests out. `doc_info`
+shows such links as `{ "javascript": … }`.
+
+## Scripts that would run by themselves
+
+None runs (`why/live-scripts-off.md`): no open action, no document action around saving, printing
+or closing, no page open or close action, no Mouse Enter or Mouse Exit script, no timer.
+`app.setInterval` and `app.setTimeOut` return an object and keep nothing; `app.clearInterval` and
+`app.clearTimeOut` do nothing. All of them stay in the file.
+
+## Layers
+
+`this.getOCGs()` lists the document's layers (`name`, `state`, `initState`); setting
+`ocg.state` turns a layer as the Layers panel does.
 
 ## Automation
 
@@ -114,20 +154,12 @@ The prompt channel and default menu renderer support interactive form scripts. #
 supply an anchored renderer through the UI menu callback when it adds link actions. Once
 the shared parser lands upstream, this integration can use it directly.
 
-`ScriptSession::run_host_task` gives future timer and page actions (#4751) access to the
-retained realm on its own worker.
-
-Document actions and widget triggers (ported from #344 by @DWAA1660) run through the same
-realm. On opening, the document scripts run, then the catalog `/OpenAction`'s JavaScript
-and its `/Next` chain (event `Doc/Open`); Revert runs them again in a fresh realm.
-`Session::run_document_actions` runs `/AA /WS` before a save and `/AA /WP` before printing:
-the app's Save and Print and the `doc_save` and `doc_print` tools call it first. A failing
-action is reported and never stops the save or print. `Session::field_trigger` runs a
-widget's Mouse Enter, Mouse Exit, Mouse Down, Mouse Up, Focus or Blur JavaScript; the app
-queues them from the pointer and the focus, and `js_event` runs them headlessly. A check
-box's or radio button's Mouse Up runs after its click has stored the new value (#247).
-Scripts that run unasked (open, Will Save, Will Print, pointer over, focus) may only ask for
-highlighting, zoom, focus or a page.
+Widget triggers (ported from #344 by @DWAA1660) run through the same realm.
+`Session::field_trigger` runs a widget's Mouse Down, Mouse Up, Focus or Blur JavaScript; the app
+queues them from the press and the focus, and `js_event` runs them headlessly. A check box's or
+radio button's Mouse Up runs after its click has stored the new value (#247). Scripts of the
+focus, which the reader did not ask for by name, may only ask for highlighting, zoom, focus or a
+page.
 
 The lexical preflight recognizes unambiguous top-level and block-body ASI boundaries before identifiers, including declarations and assignments separated by line breaks or comments. It preserves counters after operators and member access, and across binary keyword operators. It distinguishes control-statement parentheses for regexp literals; inside expression parentheses, array/object literals and template interpolations it remains conservative; this is not a complete ECMAScript parser or ASI implementation.
 
@@ -137,7 +169,7 @@ Synchronous runs have one ten-second host deadline covering startup and every pr
 
 An asynchronous completion stays reserved until the engine accepts it. An intervening edit forks a fresh realm before any field calculation, including when the edit later fails. Pending results carry runtime identity as well as generation, so discarding an old result never clears a newer realm. Script prompts render last and explicitly raise their retained egui layer, including when another app dialog opens later. Null prompt answers cancel popup/response input; alert answers instead select the button set's default (OK, Cancel or No).
 
-`resetForm()` updates the live field shadow synchronously, including retained Field references and named parent groups. Reset requests still reach the PDF engine for default-value and appearance semantics; the atomic writeback performs resets before applying the final script delta. Delta comparison uses the reset baseline, so a later script assignment restoring the original pre-reset value is preserved. Doc Open and the first button/console event share this ordering, including after JavaScript is disabled and re-enabled. PDF Undo/Redo and save/reopen preserve the final values.
+`resetForm()` updates the live field shadow synchronously, including retained Field references and named parent groups. Reset requests still reach the PDF engine for default-value and appearance semantics; the atomic writeback performs resets before applying the final script delta. Delta comparison uses the reset baseline, so a later script assignment restoring the original pre-reset value is preserved. The document scripts and the first button/console event share this ordering, including after JavaScript is disabled and re-enabled. PDF Undo/Redo and save/reopen preserve the final values.
 
 The reset comparison baseline is obtained by running the existing forms reset path on an isolated document copy. It therefore includes unnamed built-in Calculate text/combo dependents, without executing custom Calculate scripts during the preview. Normal automatic calculation after script value writes remains in force; this does not establish a policy that explicit formula-field writes override their formulas. Tests cover saved defaults left untouched by the event and a non-default typed native response as well as existing default/cancellation paths.
 

@@ -596,7 +596,7 @@ fn pdfcraft_plural_rule(code: &str) -> fn(u64) -> usize {
         "ja" | "zh-hans" | "zh-hant" | "tr" | "id" | "vi" | "th" | "lo" | "hi" | "ko" => none,
         "cs" => cs,
         "pt-br" | "fr" | "fa" => zero_one_other,
-        "ru" | "uk" => ru_uk,
+        "ru" | "uk" | "bs" => ru_uk,
         "ar" => ar,
         "pl" => pl,
         "sl" => sl,
@@ -1067,6 +1067,42 @@ fn catalan_is_registered_and_persists() {
     assert_eq!(restored.language, "ca");
     assert!(restored.set_option("language", "xx").is_err());
     assert_eq!(restored.language, "ca");
+}
+
+/// Bosnian locales select it, its picker falls back to "Bosnian", and the choice persists.
+#[test]
+fn bosnian_is_registered_and_persists() {
+    needs_catalogs!();
+    let bs = Lang::from_code("bs").expect("bs registered");
+    assert_eq!(bs.name(), "Bosanski");
+    assert_eq!(bs.picker_name(|_| false), "Bosnian");
+    assert_eq!(normalize_pref("BS"), Some("bs"));
+    for tag in ["bs", "bs-BA", "bs_BA.UTF-8", "BS-ba", "bs-Latn-BA"] {
+        assert_eq!(lang_from_tag(tag), Some(bs), "{tag}");
+    }
+    assert_eq!(first_supported("bs-BA\r\nen-US"), Some(bs));
+    let mut app = crate::PdfCraftApp::default();
+    app.set_option("language", "BS").unwrap();
+    assert_eq!(app.language, "bs");
+    let mut restored = crate::PdfCraftApp::default();
+    restored.restore(&app.persist());
+    assert_eq!(restored.language, "bs");
+}
+
+/// Bosnian counts (CLDR `bs`): one for 1, 21, 101 but not 11; few for 2–4, 22–24 but not 12–14;
+/// other for the rest.
+#[test]
+fn bosnian_plurals_cover_teens_and_compound_counts() {
+    let form = plural_fixture("bs", 3);
+    for (counts, f) in [
+        (vec![1, 21, 31, 101, 1001], 0),
+        (vec![2, 3, 4, 22, 24, 102, 104], 1),
+        (vec![0, 5, 10, 11, 12, 13, 14, 15, 20, 25, 100, 111, 112, 114, 1000], 2),
+    ] {
+        for n in counts {
+            assert_eq!(form(n), f, "{n}");
+        }
+    }
 }
 
 #[test]
@@ -1610,4 +1646,32 @@ fn the_forks_own_strings_are_in_german() {
         assert_eq!(english.contains("{pages}"), german.contains("{pages}"), "{english}: the page list");
     }
     assert_eq!(local(Lang::EN, "Behind text and images"), None);
+}
+
+/// What the rename dialog says when another tab is in the way is the text that has German here:
+/// one for the same file open twice, one for a name another tab saves under.
+#[test]
+fn the_rename_refusals_about_another_tab_are_in_german() {
+    let dialog = include_str!("../dialogs/rename_ui.rs");
+    let said: Vec<_> = LOCAL_DE.iter().filter(|(english, _)| english.starts_with("Couldn't rename {name}:")).collect();
+    assert_eq!(said.len(), 2);
+    for (english, german) in said {
+        assert!(dialog.contains(&format!("\"{english}\"")), "the dialog shows another text than the one translated: {english}");
+        assert!(german.starts_with("{name} konnte nicht umbenannt werden:"), "{german}");
+    }
+}
+
+/// Every reason the rename dialog gives is a text that has German here, and none is the engine's
+/// own text, which is English in every language.
+#[test]
+fn every_reason_a_rename_is_refused_for_has_german_here() {
+    let dialog = include_str!("../dialogs/rename_ui.rs");
+    let body = dialog.split("\nfn refusal(").nth(1).and_then(|rest| rest.split("\n}\n").next()).expect("the function that gives the reasons");
+    let texts: Vec<&str> = body.split("tl!(").skip(1).filter_map(|call| call.split('"').nth(1)).collect();
+    assert_eq!(texts.len(), 16, "{texts:?}");
+    for text in texts {
+        assert!(LOCAL_DE.iter().any(|(english, _)| *english == text), "no German for {text:?}");
+    }
+    let outside = dialog.split("mod tests {").next().unwrap_or_default();
+    assert!(!outside.contains("RichText::new(e.to_string())") && !outside.contains("&e.to_string()"), "an engine error shown as it is");
 }

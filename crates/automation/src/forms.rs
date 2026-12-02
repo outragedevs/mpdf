@@ -2,7 +2,7 @@
 //! prepare a form (add fields one at a time or as a table, change and delete them).
 
 use pdfcraft_engine::form_scripts::{CalcOp, Calculate, Format, NOTATION_NOT_STORABLE, Validate, notation_storable};
-use pdfcraft_engine::{CalculationIssue, Edit, FieldProps, FieldValue, FormField, FormFieldKind, NewField, field_flags};
+use pdfcraft_engine::{CalculationIssue, Edit, FieldProps, FieldValue, FormField, FormFieldKind, NewField, Secret, field_flags};
 use serde_json::{Value, json};
 
 use crate::{Args, Automation, Result, ToolError, failed};
@@ -264,6 +264,7 @@ fn value_for(f: &FormField, v: &Value) -> Result<FieldValue> {
             a.iter().map(|x| x.as_str().map(str::to_owned).ok_or_else(|| wrong("list values must be strings"))).collect::<Result<_>>()?,
         ),
         (FormFieldKind::Combo | FormFieldKind::List, Value::String(s)) => FieldValue::Choice(if s.is_empty() { Vec::new() } else { vec![s.clone()] }),
+        (FormFieldKind::Text, Value::String(s)) if f.has(field_flags::PASSWORD) => FieldValue::Secret(Secret::new(s.as_str())),
         (_, Value::String(s)) => FieldValue::Text(s.clone()),
         (_, Value::Number(n)) => FieldValue::Text(n.to_string()),
         (_, Value::Bool(b)) => FieldValue::Text(b.to_string()),
@@ -901,8 +902,12 @@ impl Automation {
         let bytes = crate::read_input(&path)?;
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let before = (self.doc(a)?.info.annotations.len(), self.doc(a)?.form.iter().filter(|f| !f.value.is_empty()).count());
+        let repairs_before = self.doc(a)?.repair_log().len();
         let mut out = self.apply(a, Edit::ImportData { name, bytes: std::sync::Arc::new(bytes) })?;
         let doc = self.doc(a)?;
+        // What this import added to the repair log (values the form refused, comments taken
+        // without their appearance): the log is otherwise only in `doc_info`.
+        out["import_repairs"] = json!(doc.repair_log().into_iter().skip(repairs_before).collect::<Vec<_>>());
         out["comments"] = json!(doc.info.annotations.len() as i64 - before.0 as i64);
         out["filled_fields"] = json!(doc.form.iter().filter(|f| !f.value.is_empty()).count());
         Ok(out)

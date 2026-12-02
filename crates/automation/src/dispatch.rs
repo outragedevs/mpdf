@@ -64,6 +64,7 @@ impl Automation {
             }
             "doc_close" => self.doc_close(&a)?,
             "doc_save" => self.doc_save(&a)?,
+            "doc_rename" => self.doc_rename(&a)?,
             "doc_set_info" => {
                 let edit = Edit::SetInfo { key: a.str("key")?.into(), value: a.str("value")?.into() };
                 self.apply(&a, edit)?
@@ -315,6 +316,22 @@ impl Automation {
                 let at = self.opt_position(&a, "at")?;
                 self.apply(&a, Edit::DuplicatePages { pages, at })?
             }
+            "page_templates" => {
+                let templates: Vec<Value> = self.doc(&a)?.templates().into_iter().map(|t| json!({ "name": t.name, "hidden": t.hidden })).collect();
+                json!({ "templates": templates })
+            }
+            "page_template_spawn" => {
+                let at = self.opt_position(&a, "at")?.unwrap_or(self.doc(&a)?.info.pages.len());
+                let edit = Edit::SpawnTemplate { name: a.str("name")?.into(), at, rename: a.opt_bool("rename")?.unwrap_or(true) };
+                self.apply(&a, edit)?
+            }
+            "page_template_set_hidden" => self.apply(
+                &a,
+                Edit::SetTemplateHidden {
+                    name: a.str("name")?.into(),
+                    hidden: a.opt_bool("hidden")?.ok_or_else(|| ToolError::InvalidArgs("hidden is required".into()))?,
+                },
+            )?,
             "page_set_box" => self.page_set_box(&a)?,
             "page_transition_set" => self.page_transition_set(&a)?,
             "doc_create" => self.doc_create(&a)?,
@@ -414,8 +431,21 @@ impl Automation {
                         // root, so that would land outside it.
                         return Err(failed(format!("{}: is a folder, not a file", path.display())));
                     }
-                    if path.extension().is_none() {
-                        path.set_extension(ext);
+                    match path.extension() {
+                        None => {
+                            path.set_extension(ext);
+                        }
+                        // The file is written as it is: a name saying another format would send
+                        // a reader that picks its decoder by the extension the wrong way.
+                        Some(given) if !extension_names(&given.to_string_lossy(), ext) => {
+                            let kind = if ext == "jpg" { "JPEG" } else { "PNG" };
+                            return Err(ToolError::InvalidArgs(format!(
+                                "{}: this image is saved as a {kind} file, which a .{} name doesn't describe; end the path in .{ext}, or leave the extension off and it is added",
+                                path.display(),
+                                given.to_string_lossy()
+                            )));
+                        }
+                        Some(_) => {}
                     }
                     write_atomic(&path, &bytes)?;
                     json!({ "path": path.to_string_lossy(), "format": ext, "bytes": bytes.len() })
@@ -614,6 +644,7 @@ impl Automation {
                     size: a.opt_num("size")?,
                     underline: a.opt_bool("underline")?,
                     line_spacing: a.opt_num("line_spacing")?,
+                    paragraph_spacing: a.opt_num("paragraph_spacing")?,
                     char_spacing: a.opt_num("char_spacing")?,
                     scale: a.opt_num("scale")?,
                     width,
@@ -726,6 +757,7 @@ impl Automation {
             "redact_clear" => self.redact_clear(&a)?,
             "doc_hidden_info" => self.doc_hidden_info(&a)?,
             "printers" => self.printers()?,
+            "print_color_profiles" => self.print_color_profiles()?,
             "printer_options" => self.printer_options(&a)?,
             "printer_papers" => self.printer_papers(&a)?,
             "link_list" => self.link_list(&a)?,
@@ -733,6 +765,7 @@ impl Automation {
             "link_add" => self.link_add(&a)?,
             "link_edit" => self.link_edit(&a)?,
             "link_delete" => self.link_delete(&a)?,
+            "link_run_javascript" => self.link_run_javascript(&a)?,
             "links_from_urls" => self.links_from_urls(&a)?,
             "links_remove" => self.links_remove(&a)?,
             "object_list" => self.object_list(&a)?,
@@ -1008,5 +1041,15 @@ impl Automation {
         out["not_scanned"] = json!(numbered(&report.not_scanned));
         out["skipped"] = json!(skipped);
         Ok(out)
+    }
+}
+
+/// Whether file extension `given` names format `ext` ("jpg" or "png"), in any case: a JPEG file
+/// is also called .jpeg, .jpe or .jfif.
+fn extension_names(given: &str, ext: &str) -> bool {
+    let given = given.to_ascii_lowercase();
+    match ext {
+        "jpg" => matches!(given.as_str(), "jpg" | "jpeg" | "jpe" | "jfif"),
+        other => given == other,
     }
 }

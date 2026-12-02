@@ -75,6 +75,30 @@ fn console_runs_scripts_against_the_document() {
     assert!(h.state().js_console.log.is_empty(), "{:?} {:?}", h.state().js_console.log, h.state().dialog);
 }
 
+/// A document's field scripts can write to the console for as long as it is read, also while
+/// the console is closed: the console keeps the newest output, within a limit, and says that
+/// older output was left out.
+#[test]
+fn output_arriving_without_end_does_not_grow_the_console_without_end() {
+    let mut h = harness();
+    let id = h.state().active_ids().unwrap().1;
+    for i in 0..10_000 {
+        let out = pdfcraft_engine::js::JsOutput { console: vec![format!("tick {i}")], errors: vec![format!("failed {i}")], ..Default::default() };
+        h.state_mut().handle_js(id, out);
+    }
+    let console = &h.state().js_console;
+    assert_eq!(console.log.len(), 2_000, "the limit, not all 20,000 lines");
+    assert_eq!(console.log.last().map(String::as_str), Some("Error: failed 9999"), "the newest stay");
+    assert!(console.truncated);
+    assert!(h.state_mut().execute("tools.js_console"));
+    h.run_steps(2);
+    h.get_by_label("Earlier output was left out to keep the console small.");
+    h.get_by_label("Clear").click();
+    h.run_steps(2);
+    assert!(h.query_by_label("Earlier output was left out to keep the console small.").is_none());
+    assert!(h.state().js_console.log.is_empty());
+}
+
 /// A button's script fills a field and its message takes the toast.
 #[test]
 fn button_scripts_run_and_alert() {
@@ -332,7 +356,10 @@ fn native_script_prompt_uses_the_german_catalog_when_available() {
     h.state_mut().run_button_script(id, "hello", "app.response({cQuestion:'Test',bPassword:true});");
     wait_for(&mut h, heading);
     assert!(h.query_by_label("Dokument: form.pdf").is_some());
-    assert!(h.query_by_label("Diese Aufforderung stammt aus dem Dokument und wird von dessen Skript angezeigt. Gib ein Passwort nur ein, wenn du diesem Dokument vertraust.").is_some());
+    // The warning in the catalog's words, which translators may reword, and never the English.
+    let warning = "This request comes from the document, not PdfCraft. Only enter a password if you trust this document.";
+    assert_ne!(tr(german, warning), warning, "the German catalog translates the password warning");
+    assert!(h.query_by_label(tr(german, warning)).is_some());
 }
 
 #[test]
@@ -642,13 +669,8 @@ fn clicking_duplicate_image_buttons_imports_only_into_the_clicked_field() {
     let dir = std::env::temp_dir().join(format!("pdfcraft-exact-image-click-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("synthetic.png");
-    let mut png = vec![];
-    {
-        let mut encoder = png::Encoder::new(&mut png, 2, 2);
-        encoder.set_color(png::ColorType::Rgb);
-        encoder.set_depth(png::BitDepth::Eight);
-        encoder.write_header().unwrap().write_image_data(&[120u8; 12]).unwrap();
-    }
+    let img = craft_image_codecs::Image::from_u8(2, 2, craft_image_codecs::ChannelLayout::Rgb, vec![120u8; 12]).unwrap();
+    let png = craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap();
     std::fs::write(&path, png).unwrap();
     let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_eframe(|_cc| {
         let mut app = PdfCraftApp::new();

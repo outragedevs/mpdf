@@ -223,6 +223,15 @@ pub(crate) struct CommentSlot {
     name: Option<String>,
     page_ord: usize,
     page_count: usize,
+    /// A hash of the comment's text, to tell an editor still holding that text from one typed in.
+    text: u64,
+}
+
+fn text_hash(text: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut h);
+    h.finish()
 }
 
 /// A one-off change to the keyboard focus of the Comments panel's inline editor. The editor
@@ -235,6 +244,9 @@ pub(crate) enum EditorFocus {
     /// Another comment was added: the editor keeps its text but gives the keyboard back.
     Release,
 }
+
+/// What is said when the page under a drawing begun is gone, or can't be told any more.
+const DRAWING_LOST: &str = "The drawing was not finished: the page it was on was removed or could no longer be identified.";
 
 impl CommentView {
     /// Initial commenting state for `info`, recording its current annotation slots.
@@ -257,9 +269,130 @@ impl CommentView {
             let indices = by_page.get(&a.page).map(Vec::as_slice).unwrap_or_default();
             let page_ord = indices.binary_search(&a.index).unwrap_or(0);
             let page_count = indices.len();
-            slots.insert((a.page, a.index), CommentSlot { subtype: a.subtype.clone(), name: a.name.clone(), page_ord, page_count });
+            let text = text_hash(a.contents.as_deref().unwrap_or_default());
+            slots.insert((a.page, a.index), CommentSlot { subtype: a.subtype.clone(), name: a.name.clone(), page_ord, page_count, text });
         }
         slots
+    }
+
+    /// The document changed, through this view or another one of it: what was typed here and not
+    /// saved (a note being written or edited, a pop-up's text and its reply, the panel's reply and
+    /// new-comment boxes) stays, wherever its comment is still the one it was at its place, as
+    /// [`Self::document_changed`] judges it. So does a polygon, a cloud or a run of connected
+    /// lines begun, and the copied comments hanging on the pointer. Unless the pages are where
+    /// they were in the view the change came through (`in_place`), what a press holds ends (a
+    /// drag, a window being moved or resized), as the press's page is drawn anew.
+    ///
+    /// Everything here names its comment by page index and place on the page. The change may
+    /// have deleted, inserted or moved pages, so each goes with its page first (`moves`, which
+    /// follows the pages): judged at its old index, a note was kept for whatever
+    /// comment had the same place on the page that took the index, and saved into that one.
+    /// Text typed for a comment that is gone, with its page or without, is not applied to
+    /// another and not dropped: it is set aside in `stranded`.
+    pub(crate) fn follow_change(
+        &mut self,
+        info: &DocInfo,
+        moves: &crate::page_moves::PageMoves,
+        stranded: &mut Vec<crate::page_moves::Stranded>,
+        in_place: bool,
+    ) {
+        use crate::page_moves::strand;
+        let next = Self::snapshot_slots(info);
+        let old = std::mem::take(&mut self.slots);
+        // Where the comment this view knew at `k` is now: its page's new index, when the same
+        // comment is at the same place on it.
+        let place = |k: (usize, usize)| -> Option<(usize, usize)> {
+            let page = moves.of(k.0)?;
+            let (cur, was) = (next.get(&(page, k.1))?, old.get(&k)?);
+            (cur.subtype == was.subtype && cur.name == was.name && cur.page_ord == was.page_ord && cur.page_count >= was.page_count)
+                .then_some((page, k.1))
+        };
+        // Whether `text`, in an editor opened on the comment at `k`, is no longer that comment's.
+        let typed = |k: (usize, usize), text: &str| old.get(&k).is_none_or(|was| was.text != text_hash(text));
+        let moved = |k: (usize, usize)| moves.of(k.0).map(|page| (page, k.1));
+
+        if let Some((p, i, text)) = self.editing.take() {
+            match place((p, i)) {
+                Some((p, i)) => self.editing = Some((p, i, text)),
+                None => {
+                    self.editor_focus = None;
+                    if typed((p, i), &text) {
+                        strand(stranded, &text);
+                    }
+                }
+            }
+        }
+        // A pop-up's text is recorded only once it was typed in.
+        if let Some((p, i, text)) = self.popup_text.take() {
+            match place((p, i)) {
+                Some((p, i)) => self.popup_text = Some((p, i, text)),
+                None => strand(stranded, &text),
+            }
+        }
+        if let Some((p, i, text)) = self.popup_reply.take() {
+            match place((p, i)) {
+                Some((p, i)) => self.popup_reply = Some((p, i, text)),
+                None => strand(stranded, &text),
+            }
+        }
+        if let Some(mut c) = self.composer.take() {
+            let page = match c.kind {
+                ComposerKind::Edit(i) => place((c.page, i)).map(|(page, _)| page),
+                _ => moves.of(c.page).filter(|page| *page < info.pages.len()),
+            };
+            match page {
+                Some(page) => {
+                    c.page = page;
+                    self.composer = Some(c);
+                }
+                None => {
+                    let untouched = matches!(c.kind, ComposerKind::Edit(i) if !typed((c.page, i), &c.text));
+                    if !untouched {
+                        strand(stranded, &c.text);
+                    }
+                    self.replace = None;
+                }
+            }
+        }
+        // The selection and the rest go with their pages; `document_changed` then judges each
+        // against the comment at its place, by the slots as they were, moved the same way.
+        self.selected = self.selected.and_then(moved);
+        self.also = self.also.iter().copied().filter_map(moved).collect();
+        self.member = self.member.and_then(|(m, g)| moved(m).zip(moved(g)));
+        self.collapsed_pages = self.collapsed_pages.iter().filter_map(|p| moves.of(*p)).collect();
+        self.props_request = self.props_request.and_then(moved);
+        self.default_request = self.default_request.and_then(moved);
+        self.attachment_request = self.attachment_request.and_then(|(p, i, open)| moves.of(p).map(|p| (p, i, open)));
+        self.attach_at = self.attach_at.and_then(|(p, at)| moves.of(p).map(|p| (p, at)));
+        self.context_at = self.context_at.and_then(|(p, at)| moves.of(p).map(|p| (p, at)));
+        self.paste_request = self.paste_request.and_then(|(p, at)| moves.of(p).map(|p| (p, at)));
+        self.slots = old.into_iter().filter_map(|(k, slot)| moved(k).map(|k| (k, slot))).collect();
+        // The reply under the selected card is for that comment: once it is not selected any
+        // more, the box would open under the next card selected with this text in it.
+        let replying_to = self.selected.filter(|_| !self.reply.trim().is_empty());
+        self.document_changed(info);
+        if replying_to.is_some_and(|k| self.selected != Some(k)) {
+            strand(stranded, &std::mem::take(&mut self.reply));
+        }
+        if in_place {
+            return;
+        }
+        self.gesture = match self.gesture.take() {
+            Some(Gesture::Draw { page, tool, points }) if tool.clicks_points() => {
+                let page = moves.of(page).filter(|page| *page < info.pages.len());
+                if page.is_none() && !points.is_empty() {
+                    self.notice = Some(DRAWING_LOST);
+                }
+                page.map(|page| Gesture::Draw { page, tool, points })
+            }
+            Some(place @ Gesture::Place { .. }) => Some(place),
+            _ => None,
+        };
+        self.popup_drag = None;
+        self.popup_resize = None;
+        self.settling.clear();
+        self.popup_rects.clear();
+        self.popup_hovered = None;
     }
 
     /// Prunes comment state whose `(page, index)` slot was removed or shifted by a document change.
@@ -450,16 +583,52 @@ impl CommentView {
         self.popup_resize = popup_resize;
     }
 
-    /// Undo or Redo just ran. Either may have put annotations back or taken them away, on any
-    /// page, so a (page, index) held here may now name another one. The selection and the inline
-    /// editor close, its unsaved text with it, rather than Save writing that text over whatever
-    /// took its place; so do the pop-ups' unsaved text and drags.
-    pub(crate) fn history_stepped(&mut self) {
-        self.clear_selection();
+    /// What is being written here and is in no comment yet: a note, a card's or a pop-up's text,
+    /// a reply, the panel's new comment. Saving the document does not save it.
+    pub(crate) fn typed_texts(&self) -> Vec<&str> {
+        let typed = |k: (usize, usize), text: &str| self.slots.get(&k).is_none_or(|was| was.text != text_hash(text));
+        let editing = self.editing.as_ref().filter(|(p, i, text)| typed((*p, *i), text)).map(|(_, _, text)| text);
+        let composer = self.composer.as_ref().filter(|c| !matches!(c.kind, ComposerKind::Edit(i) if !typed((c.page, i), &c.text))).map(|c| &c.text);
+        let popups = [&self.popup_text, &self.popup_reply].into_iter().flatten().map(|(_, _, text)| text);
+        [editing, composer, Some(&self.reply), Some(&self.add_box)]
+            .into_iter()
+            .flatten()
+            .chain(popups)
+            .map(String::as_str)
+            .filter(|text| !text.trim().is_empty())
+            .collect()
+    }
+
+    /// Closes what [`Self::typed_texts`] are written in.
+    pub(crate) fn drop_texts(&mut self) {
         self.editing = None;
         self.editor_focus = None;
+        self.composer = None;
+        self.replace = None;
+        self.reply.clear();
+        self.add_box.clear();
         self.popup_text = None;
         self.popup_reply = None;
+    }
+
+    /// Undo or Redo just ran. Either may have put annotations back or taken them away, on any
+    /// page, so a (page, index) held here may now name another one. The selection and the inline
+    /// editor close, rather than Save writing its unsaved text over whatever took its place, and
+    /// the text is set aside in `stranded`; so it is with the pop-ups' unsaved text and the reply
+    /// under the selected card. Drags end.
+    pub(crate) fn history_stepped(&mut self, stranded: &mut Vec<crate::page_moves::Stranded>) {
+        use crate::page_moves::strand;
+        self.clear_selection();
+        strand(stranded, &std::mem::take(&mut self.reply));
+        if let Some((p, i, text)) = self.editing.take()
+            && self.slots.get(&(p, i)).is_none_or(|slot| slot.text != text_hash(&text))
+        {
+            strand(stranded, &text);
+        }
+        self.editor_focus = None;
+        for (_, _, text) in [self.popup_text.take(), self.popup_reply.take()].into_iter().flatten() {
+            strand(stranded, &text);
+        }
         self.popup_drag = None;
         self.popup_resize = None;
     }
@@ -474,20 +643,22 @@ impl CommentView {
     }
 
     /// An edit other than a deletion just ran: `before` are the comments at [`Self::popup_keys`]
-    /// until then, `after` the document's annotations now. When pages moved, came or went, a pop-up's (page, index)
-    /// may now name another comment: what was typed in that pop-up and not saved, and a window
-    /// being dragged or resized, are dropped rather than written to whatever took its place.
-    pub(crate) fn popups_after_edit(&mut self, before: &[Annotation], after: &[Annotation]) {
+    /// until then, `after` the document's annotations now; the pages are where they were. A
+    /// pop-up's (page, index) may now name another comment: what was typed in that pop-up and not
+    /// saved is set aside in `stranded` rather than written to whatever took its place, and a
+    /// window being dragged or resized is let go.
+    pub(crate) fn popups_after_edit(&mut self, before: &[Annotation], after: &[Annotation], stranded: &mut Vec<crate::page_moves::Stranded>) {
+        use crate::page_moves::strand;
         // The same comment: its kind, author and `/NM`, at that place before and after.
         let who = |list: &[Annotation], k: (usize, usize)| {
             list.iter().find(|a| (a.page, a.index) == k).map(|a| (a.subtype.clone(), a.author.clone(), a.name.clone()))
         };
         let kept = |p: usize, i: usize| who(before, (p, i)).is_some_and(|w| who(after, (p, i)) == Some(w));
-        if self.popup_text.as_ref().is_some_and(|(p, i, _)| !kept(*p, *i)) {
-            self.popup_text = None;
+        if let Some((_, _, text)) = self.popup_text.take_if(|(p, i, _)| !kept(*p, *i)) {
+            strand(stranded, &text);
         }
-        if self.popup_reply.as_ref().is_some_and(|(p, i, _)| !kept(*p, *i)) {
-            self.popup_reply = None;
+        if let Some((_, _, text)) = self.popup_reply.take_if(|(p, i, _)| !kept(*p, *i)) {
+            strand(stranded, &text);
         }
         if self.popup_drag.is_some_and(|(p, i, _)| !kept(p, i)) {
             self.popup_drag = None;

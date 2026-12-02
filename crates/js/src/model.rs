@@ -152,7 +152,7 @@ impl Event {
         }
     }
 
-    /// A document event (`event.type` = "Doc"), e.g. Open or WillSave.
+    /// A document event (`event.type` = "Doc"), e.g. Open.
     pub fn doc(name: &str) -> Event {
         Event {
             name: name.into(),
@@ -185,8 +185,180 @@ pub struct DocInfo {
     pub page_rotations: Vec<i64>,
     /// The document has an XFA form, so scripts see `xfa_installed`.
     pub xfa: bool,
+    /// The page templates, with whether each is hidden (`this.templates`, #1429).
+    pub templates: Vec<(String, bool)>,
+    /// The page of each of `templates`, in the same order (`None`: it has none), for the pages
+    /// the script sees once it has shown, hidden or copied one ([`DocInfo::template_request`]).
+    pub template_pages: Vec<Option<TemplatePage>>,
+    /// How many requests to show, hide or copy a template's page the document will carry out
+    /// for this run: none for a script that may not change the pages, whose pages then stay as
+    /// they are.
+    pub template_edits: usize,
     pub zoom: f64,
     pub runtime_highlight: bool,
+    /// The document's layers (optional content groups), for `getOCGs`, in the viewer's order.
+    pub layers: Vec<crate::Layer>,
+}
+
+/// The page of a page template (#1429), as the document has it when the script starts, and
+/// after that as the script's requests leave it ([`DocInfo::template_request`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct TemplatePage {
+    /// The page object ([`FieldState::object_id`] names fields the same way). Two names with
+    /// the same object are names of one page, which is shown and hidden under all of them.
+    pub page: u64,
+    /// The page's 0-based place among the document's pages, when it is one of them.
+    pub at: Option<usize>,
+    /// The boxes it has of its own, or inherits where it stands: media, crop, bleed, trim, art.
+    pub written: [Option<[f64; 4]>; 5],
+    /// Its clockwise rotation: 0, 90, 180 or 270.
+    pub rotation: i64,
+}
+
+impl TemplatePage {
+    /// Its effective boxes as a page of a document whose first page has the media box `first`:
+    /// a page without one takes that. Ordered as [`DocInfo::page_boxes`], and worked out as the
+    /// document does (`pdfcraft_organize::page_boxes`): the crop box is the media box unless it
+    /// has one, the others the crop box, and none reaches out of the media box.
+    fn boxes(&self, first: [f64; 4]) -> [[f64; 4]; 5] {
+        let [media, crop, bleed, trim, art] = self.written;
+        let media = media.unwrap_or(first);
+        let within = |b: Option<[f64; 4]>| {
+            let b = b?;
+            let r = [b[0].max(media[0]), b[1].max(media[1]), b[2].min(media[2]), b[3].min(media[3])];
+            (r[2] > r[0] && r[3] > r[1]).then_some(r)
+        };
+        let crop = within(crop).unwrap_or(media);
+        [media, crop, within(bleed).unwrap_or(crop), within(trim).unwrap_or(crop), within(art).unwrap_or(crop)]
+    }
+}
+
+/// The media box of a page that has none, and no first page to take one from.
+const DEFAULT_MEDIA: [f64; 4] = [0.0, 0.0, 612.0, 792.0];
+
+impl DocInfo {
+    /// Make the pages what they will be once the document has carried out `request`, a
+    /// request to show, hide or copy a template's page: the script that asked sees the page
+    /// count, the page boxes and the bounds of `pageNum` it will leave behind, where it used to
+    /// see the old ones until it ended and could not go to the page it had just added.
+    ///
+    /// Only what the document will do is followed. A run that may not change the pages has no
+    /// `template_edits`, nor has one past its limit; laying a template over a page is not
+    /// supported and adds none; showing what is shown, hiding what is hidden and hiding the last
+    /// page change nothing. The current page keeps its number, held to the last page.
+    ///
+    /// A page is shown or hidden under every name it has, as in the document: the names move
+    /// with the page, found by its object. `Template.hidden` follows the same way: it reads what
+    /// the script set only where the document will show or hide the page, and stays as it was
+    /// for a request that is refused (a name of the page that the other list has for another
+    /// page), past the limit, or for a page the document cannot show or hide.
+    pub(crate) fn template_request(&mut self, request: &Request) {
+        if !matches!(request, Request::SpawnTemplate { overlay: false, .. } | Request::SetTemplateHidden { .. }) {
+            return;
+        }
+        // Every such request counts against the limit, whether or not it changes anything.
+        let Some(left) = self.template_edits.checked_sub(1) else { return };
+        self.template_edits = left;
+        match request {
+            Request::SpawnTemplate { name, page, .. } => {
+                // A hidden template of the name before a visible page of it, as they are listed.
+                let Some(Some(template)) = self.templates.iter().position(|(n, _)| n == name).and_then(|i| self.template_pages.get(i)).cloned()
+                else {
+                    return;
+                };
+                self.add_page((*page).min(self.num_pages), &template);
+            }
+            Request::SetTemplateHidden { name, hidden } => self.show_template(name, *hidden),
+            _ => {}
+        }
+    }
+
+    /// Whether the page lists run alongside the count (a document read without them has none).
+    fn pages_listed(&self) -> bool {
+        self.page_boxes.len() == self.num_pages && self.page_rotations.len() == self.num_pages
+    }
+
+    /// A page like `template`'s stands at `at` (at most the page count) from here on.
+    fn add_page(&mut self, at: usize, template: &TemplatePage) {
+        if self.pages_listed() {
+            let first = self.page_boxes.first().map_or(DEFAULT_MEDIA, |boxes| boxes[0]);
+            self.page_boxes.insert(at, template.boxes(first));
+            self.page_rotations.insert(at, template.rotation);
+        }
+        self.num_pages = self.num_pages.saturating_add(1);
+        for other in self.template_pages.iter_mut().flatten() {
+            other.at = other.at.map(|p| if p >= at { p.saturating_add(1) } else { p });
+        }
+    }
+
+    /// Show or hide the page of the template `name`, if the document will.
+    fn show_template(&mut self, name: &str, hidden: bool) {
+        if self.templates.len() != self.template_pages.len() {
+            return;
+        }
+        // Looked for where the document looks: among the names it would move from. A name in
+        // the other list only is shown (or hidden) already.
+        let asked = self.templates.iter().position(|(n, was)| *was != hidden && n == name);
+        let Some(Some(template)) = asked.and_then(|i| self.template_pages.get(i)).cloned() else { return };
+        if hidden != template.at.is_some() || (hidden && self.num_pages <= 1) {
+            return;
+        }
+        // All of the page's names move, or none: one the other list has for another page is
+        // not taken over.
+        let same = |page: &Option<TemplatePage>| page.as_ref().is_some_and(|p| p.page == template.page);
+        let mut moving = std::collections::HashSet::new();
+        let mut there = std::collections::HashSet::new();
+        let listed = || self.templates.iter().zip(&self.template_pages);
+        for ((alias, was), page) in listed() {
+            if *was != hidden && same(page) {
+                moving.insert(alias.as_str());
+            }
+        }
+        for ((alias, was), page) in listed() {
+            if *was == hidden && moving.contains(alias.as_str()) {
+                if !same(page) {
+                    return;
+                }
+                there.insert(alias.clone());
+            }
+        }
+        // The names as they will be listed: the hidden ones first, and each once.
+        let (mut first, mut last) = (Vec::new(), Vec::new());
+        for ((alias, was), page) in std::mem::take(&mut self.templates).into_iter().zip(std::mem::take(&mut self.template_pages)) {
+            let moves = was != hidden && same(&page);
+            if moves && !there.insert(alias.clone()) {
+                continue;
+            }
+            let now = if moves { hidden } else { was };
+            if now { &mut first } else { &mut last }.push(((alias, now), page));
+        }
+        (self.templates, self.template_pages) = first.into_iter().chain(last).unzip();
+        let gone = template.at.filter(|at| *at < self.num_pages);
+        let shown = if let (true, Some(at)) = (hidden, gone) {
+            if self.pages_listed() {
+                self.page_boxes.remove(at);
+                self.page_rotations.remove(at);
+            }
+            self.num_pages = self.num_pages.saturating_sub(1);
+            for other in self.template_pages.iter_mut().flatten() {
+                other.at = other.at.map(|p| if p > at { p.saturating_sub(1) } else { p });
+            }
+            self.page = self.page.min(self.num_pages.saturating_sub(1));
+            None
+        } else {
+            let at = self.num_pages;
+            // It keeps the media box it takes now when it is hidden again.
+            let first = self.pages_listed().then(|| self.page_boxes.first()).flatten().map(|boxes| boxes[0]);
+            self.add_page(at, &template);
+            for page in self.template_pages.iter_mut().flatten().filter(|p| p.page == template.page) {
+                page.written[0] = page.written[0].or(first);
+            }
+            Some(at)
+        };
+        for page in self.template_pages.iter_mut().flatten().filter(|p| p.page == template.page) {
+            page.at = shown;
+        }
+    }
 }
 
 /// The icon a script's message shows: `app.alert`'s `nIcon` and `xfa.host.messageBox`'s
@@ -317,6 +489,9 @@ pub enum Request {
     Highlight(bool),
     /// `app.execMenuItem("SaveAs")` (XFA forms' Save buttons).
     SaveAs,
+    /// `app.openDoc(cPath)`: the path as the script gave it (relative to this document's
+    /// folder). A request only: the viewer asks the user before opening any file.
+    OpenDoc(String),
     /// `this.exportDataObject(cName, …, nLaunch)`: the attached file `name`, to open (`nLaunch`
     /// 1 or 2) or to save (0).
     OpenAttachment {
@@ -325,6 +500,19 @@ pub enum Request {
     },
     /// `app.execMenuItem("ShowHide…")`: show the side panel, or hide it when it is showing.
     ShowPanel(Panel),
+    /// `template.spawn(nPage, bRename, bOverlay)` or `this.spawnPageFromTemplate(…)`: a page from
+    /// template `name` at `page` (0-based), with its fields renamed or not, or laid over `page`.
+    SpawnTemplate {
+        name: String,
+        page: usize,
+        rename: bool,
+        overlay: bool,
+    },
+    /// `template.hidden = hidden`.
+    SetTemplateHidden {
+        name: String,
+        hidden: bool,
+    },
 }
 
 /// A side panel a script can show or hide (`app.execMenuItem("ShowHideFileAttachment")`, …).
@@ -355,6 +543,35 @@ impl Panel {
     }
 }
 
+/// What the document-level scripts showed and asked the viewer for when a run had to run them
+/// first (a retained realm runs them inside the first script after it starts). Nobody asked
+/// for those scripts, whatever script the run was for, so this is kept apart from
+/// [`Outcome::alerts`] and [`Outcome::requests`]: the caller decides what an unasked script may
+/// have of it, and must not give it the rights of the script that was asked for. The fields
+/// they changed are kept apart too, because what becomes of the script's own changes (a Format
+/// script's are not applied, a failing script's are dropped) must not become of theirs. Their
+/// console lines are in [`Outcome::console`]; the layers they turned are not turned and so are
+/// nowhere.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Initial {
+    /// The messages they showed, in order.
+    pub alerts: Vec<Message>,
+    pub requests: Vec<Request>,
+    /// Fields whose value or properties they changed, as they left them (the script that
+    /// followed started from these, and its own [`Outcome::changed`] shows a field it changed
+    /// again as it left it).
+    pub changed: Vec<FieldState>,
+    /// Of those, the ones their calculations filled in, which their Format scripts redraw.
+    pub formatted: std::collections::BTreeSet<String>,
+}
+
+impl Initial {
+    /// Whether they did nothing a caller must decide about.
+    pub fn is_empty(&self) -> bool {
+        self.alerts.is_empty() && self.requests.is_empty() && self.changed.is_empty() && self.formatted.is_empty()
+    }
+}
+
 /// What running a script did.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Outcome {
@@ -381,6 +598,9 @@ pub struct Outcome {
     pub alerts: Vec<Message>,
     pub console: Vec<String>,
     pub requests: Vec<Request>,
+    /// What the document-level scripts showed and asked for when this run had to run them
+    /// first, if anything ([`Initial`]).
+    pub initial: Option<Box<Initial>>,
     /// The script's error (syntax error, exception, or a limit reached), if it failed.
     pub error: Option<String>,
     /// Errors in the document-level scripts that ran first. Each is a script of its own: one
@@ -388,6 +608,9 @@ pub struct Outcome {
     pub doc_errors: Vec<String>,
     /// The script's completion value (what the console prints), unless undefined.
     pub result: Option<String>,
+    /// Layers the script turned on or off (`ocg.state`), as they are now: their places in
+    /// [`DocInfo::layers`], and whether each is on.
+    pub layers: Vec<(usize, bool)>,
 }
 
 /// Bounds that keep a script from hanging the viewer.

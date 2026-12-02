@@ -16,8 +16,30 @@ fn request_json(r: &pdfcraft_engine::js::Request) -> Value {
         R::Beep => json!({ "beep": true }),
         R::Highlight(on) => json!({ "highlight": on }),
         R::SaveAs => json!({ "save_as": true }),
+        R::OpenDoc(path) => json!({ "open_doc": path }),
         R::OpenAttachment { name, open } => json!({ "attachment": name, "open": open }),
         R::ShowPanel(p) => json!({ "panel": p.id() }),
+        // Applied by the engine with the script's field changes; listed only if one is left over.
+        R::SpawnTemplate { name, page, rename, overlay } => {
+            json!({ "spawn_template": name, "page": page.saturating_add(1), "rename": rename, "overlay": overlay })
+        }
+        R::SetTemplateHidden { name, hidden } => json!({ "template": name, "hidden": hidden }),
+    }
+}
+
+/// The optional `answers` argument: the prompts' answers in order (null cancels one).
+fn answers(a: &Args) -> Result<Vec<Option<String>>> {
+    match a.0.get("answers") {
+        None => Ok(Vec::new()),
+        Some(Value::Array(values)) if values.len() <= 32 => values
+            .iter()
+            .map(|v| match v {
+                Value::Null => Ok(None),
+                Value::String(s) if s.len() <= 4096 => Ok(Some(s.clone())),
+                _ => Err(ToolError::InvalidArgs("answers must contain strings or null".into())),
+            })
+            .collect(),
+        _ => Err(ToolError::InvalidArgs("answers must be an array of at most 32 strings or null".into())),
     }
 }
 
@@ -39,9 +61,8 @@ pub(crate) fn alert_json(m: &pdfcraft_engine::js::Message) -> Value {
     json!({ "message": m.text, "title": m.title, "icon": m.icon.name(), "buttons": m.buttons.name() })
 }
 
-/// What scripts that ran unasked (a document's Will Save or Will Print actions) showed, said
-/// or asked for, as tools report it.
-pub(crate) fn js_output_json(out: &pdfcraft_engine::js::JsOutput) -> Value {
+/// What an event's scripts showed, said or asked for, as tools report it.
+fn js_output_json(out: &pdfcraft_engine::js::JsOutput) -> Value {
     json!({
         "alerts": out.alerts.iter().map(alert_json).collect::<Vec<_>>(),
         "console": out.console,
@@ -55,18 +76,7 @@ impl Automation {
     /// messages, console lines, requests, error, the failing document scripts' errors and result.
     pub(crate) fn js_run(&mut self, a: &Args) -> Result<Value> {
         let id = self.doc(a)?.id;
-        let answers = match a.0.get("answers") {
-            None => Vec::new(),
-            Some(Value::Array(values)) if values.len() <= 32 => values
-                .iter()
-                .map(|v| match v {
-                    Value::Null => Ok(None),
-                    Value::String(s) if s.len() <= 4096 => Ok(Some(s.clone())),
-                    _ => Err(ToolError::InvalidArgs("answers must contain strings or null".into())),
-                })
-                .collect::<Result<Vec<_>>>()?,
-            _ => return Err(ToolError::InvalidArgs("answers must be an array of at most 32 strings or null".into())),
-        };
+        let answers = answers(a)?;
         let identity = field_id(a)?;
         let (script, field) = (a.str("script")?, a.opt_str("field")?);
         let (mut o, edit) =
@@ -78,6 +88,31 @@ impl Automation {
         let alerts: Vec<Value> = o.alerts.iter().map(alert_json).collect();
         Ok(with_warnings(
             json!({ "alerts": alerts, "console": o.console, "requests": reqs, "error": o.error, "document_errors": o.doc_errors, "result": o.result }),
+            edit.errors,
+        ))
+    }
+
+    /// `link_run_javascript`: run the JavaScript action of link `index` on page `page` (both
+    /// 1-based, as link_list gives them), answering its prompts from `answers`, and report what
+    /// it showed and asked for. A failed script commits nothing (#2081).
+    pub(crate) fn link_run_javascript(&mut self, a: &Args) -> Result<Value> {
+        let answers = answers(a)?;
+        let one_based = |key: &str| -> Result<usize> {
+            let n = a.int(key)?;
+            usize::try_from(n).ok().and_then(|n| n.checked_sub(1)).ok_or_else(|| ToolError::InvalidArgs(format!("{key} must be 1 or more")))
+        };
+        let (page, index) = (one_based("page")?, one_based("index")?);
+        let doc = self.doc(a)?;
+        let id = doc.id;
+        if !doc.info.links.iter().any(|l| l.page == page && l.index == index && matches!(l.target, pdfcraft_render::LinkTarget::JavaScript(_))) {
+            return Err(failed(format!("page {} has no JavaScript link {} (see link_list)", page + 1, index + 1)));
+        }
+        let (o, edit) = self.session.with_own_js_output(id, |s| s.run_link_javascript(id, page, index, &answers)).map_err(failed)?;
+        let reqs: Vec<Value> = o.requests.iter().chain(&edit.requests).map(request_json).collect();
+        let alerts: Vec<Value> = o.alerts.iter().chain(&edit.alerts).map(alert_json).collect();
+        let console: Vec<&String> = o.console.iter().chain(&edit.console).collect();
+        Ok(with_warnings(
+            json!({ "alerts": alerts, "console": console, "requests": reqs, "error": o.error, "document_errors": o.doc_errors, "result": o.result }),
             edit.errors,
         ))
     }
@@ -97,7 +132,8 @@ impl Automation {
     }
 
     /// `form_set_script`: set field `field`'s JavaScript for `event` to `script`, or remove it when
-    /// `script` is left out, as one undoable edit; returns the console output and errors.
+    /// `script` is left out, as one undoable edit; returns what the recalculation's scripts showed,
+    /// said and asked for, and their errors.
     pub(crate) fn form_set_script(&mut self, a: &Args) -> Result<Value> {
         let edit = pdfcraft_engine::Edit::SetFieldScript {
             name: a.str("field")?.into(),
@@ -106,7 +142,10 @@ impl Automation {
         };
         let id = self.doc(a)?.id;
         let ((), out) = self.session.with_own_js_output(id, |s| s.apply(id, edit)).map_err(failed)?;
-        Ok(json!({ "field": a.str("field")?, "event": a.str("event")?, "console": out.console, "errors": out.errors }))
+        let mut result = js_output_json(&out);
+        result["field"] = json!(a.str("field")?);
+        result["event"] = json!(a.str("event")?);
+        Ok(result)
     }
 
     /// `form_focus`: field `field` (its 1-based `widget`) gains (`enter`) or loses (`exit`)
@@ -139,13 +178,21 @@ impl Automation {
     }
 
     /// `js_event`: run the JavaScript widget `widget` (1-based) of field `field` has for `event`
-    /// (a trigger id: mouse_enter, mouse_exit, mouse_down, mouse_up, on_focus, on_blur); returns
-    /// whether the form changed and what the script showed or asked for.
+    /// (a trigger id: mouse_down, mouse_up, on_focus, on_blur); returns whether the form changed
+    /// and what the script showed or asked for. The hover events are refused, as hovering runs
+    /// nothing.
     pub(crate) fn js_event(&mut self, a: &Args) -> Result<Value> {
+        use pdfcraft_engine::FieldTrigger as T;
         let event = a.str("event")?;
-        let trigger = pdfcraft_engine::FieldTrigger::from_id(event).ok_or_else(|| {
-            ToolError::InvalidArgs(format!("event must be mouse_enter, mouse_exit, mouse_down, mouse_up, on_focus or on_blur, not {event:?}"))
-        })?;
+        let trigger = match T::from_id(event) {
+            Some(T::MouseEnter | T::MouseExit) => {
+                return Err(ToolError::InvalidArgs(format!(
+                    "{event} scripts don't run: a document's scripts never run merely because the pointer passes over a field; event must be mouse_down, mouse_up, on_focus or on_blur"
+                )));
+            }
+            Some(trigger) => trigger,
+            None => return Err(ToolError::InvalidArgs(format!("event must be mouse_down, mouse_up, on_focus or on_blur, not {event:?}"))),
+        };
         let name = a.str("field")?;
         let identity = field_id(a)?;
         let doc = self.doc(a)?;

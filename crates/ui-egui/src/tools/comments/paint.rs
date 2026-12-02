@@ -85,7 +85,7 @@ pub(crate) fn paint_page(ui: &egui::Ui, painter: &egui::Painter, cx: &PageCx<'_>
         if points && !is_callout(a) {
             return paint_points(painter, cx, view, a, pointer, shift);
         }
-        let r = cx.adjusted_rect(a, cv.gesture.as_ref(), pointer, shift, view.pending_edit.as_ref()).expand(2.0);
+        let r = cx.adjusted_rect(a, cv.gesture.as_ref(), pointer, shift, crate::canvas::waiting(&view.pending_edit).last()).expand(2.0);
         painter.rect_stroke(r, CornerRadius::ZERO, Stroke::new(1.0, SELECT_BLUE), egui::StrokeKind::Middle);
         if cx.allowed && resizable(a) {
             for h in HANDLES {
@@ -154,7 +154,15 @@ fn paint_points(painter: &egui::Painter, cx: &PageCx<'_>, view: &DocView, a: &An
     let cv = &view.comments;
     let points: Vec<[f64; 2]> = a.points.iter().map(|q| [f64::from(q[0]), f64::from(q[1])]).collect();
     let reshape = |from: &[[f64; 2]], i: usize, to: [f64; 2]| reshape_for(a, from, i, to, shift);
-    let changing = changing_points(cv.gesture.as_ref(), view.pending_edit.as_ref(), (cx.page, a.index), &points, |p| cx.to_user(p), pointer, reshape);
+    let changing = changing_points(
+        cv.gesture.as_ref(),
+        crate::canvas::waiting(&view.pending_edit).last(),
+        (cx.page, a.index),
+        &points,
+        |p| cx.to_user(p),
+        pointer,
+        reshape,
+    );
     let changed = changing.is_some();
     let mut points = changing.unwrap_or(points);
     // A callout's box moved alone leaves its arrow point where it is.
@@ -166,7 +174,8 @@ fn paint_points(painter: &egui::Painter, cx: &PageCx<'_>, view: &DocView, a: &An
         *p = [f64::from(first[0]), f64::from(first[1])];
     }
     // A callout's box moved alone and released: its knee came along, as while it was dragged.
-    if let (Some(Edit::ResizeAnnotation { page, index, rect }), Some(tb)) = (view.pending_edit.as_ref(), a.text_box.filter(|_| is_callout(a)))
+    if let (Some(Edit::ResizeAnnotation { page, index, rect }), Some(tb)) =
+        (crate::canvas::waiting(&view.pending_edit).last(), a.text_box.filter(|_| is_callout(a)))
         && (*page, *index) == (cx.page, a.index)
     {
         let tb = tb.map(f64::from);
@@ -186,7 +195,7 @@ fn paint_points(painter: &egui::Painter, cx: &PageCx<'_>, view: &DocView, a: &An
         if is_callout(a)
             && let Some(toward) = points.last()
         {
-            let tb = cx.rect_to_user(cx.adjusted_rect(a, cv.gesture.as_ref(), pointer, shift, view.pending_edit.as_ref()));
+            let tb = cx.rect_to_user(cx.adjusted_rect(a, cv.gesture.as_ref(), pointer, shift, crate::canvas::waiting(&view.pending_edit).last()));
             line.push(cx.to_screen(pdfcraft_engine::callout_attach(tb, *toward)));
         }
         painter.add(if a.subtype == "Polygon" { egui::Shape::closed_line(line, stroke) } else { egui::Shape::line(line, stroke) });

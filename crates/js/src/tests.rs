@@ -541,6 +541,7 @@ fn app_alert_titles_are_clipped_and_charged() {
         kept: 0,
         retained: 0,
         dropped: 0,
+        layers_changed: Default::default(),
     };
     h.alert(Message { title: Some("Order form".into()), ..Message::plain("Saved") });
     assert_eq!(h.kept, "Saved".len() + "Order form".len());
@@ -2675,6 +2676,214 @@ fn a_plain_form_sees_the_xfa_version_but_not_installed() {
     assert_eq!(o.alerts, [Message::plain("old viewer")]);
 }
 
+/// A document with a hidden template `More` and a visible named page `Cover` (#1429).
+fn templated() -> DocInfo {
+    DocInfo { templates: vec![("More".into(), true), ("Cover".into(), false)], ..doc() }
+}
+
+fn run_templated(script: &str) -> Outcome {
+    run(script, &Event::field("Mouse Up", "agree", ""), &templated(), &fields(), &[], Limits::default())
+}
+
+#[test]
+fn templates_are_listed_and_found_by_name() {
+    let o = run_templated(
+        "var t = this.getTemplate('More'); \
+         console.println(this.templates.length + ' ' + this.templates[1].name + ' ' + t.name + ' ' + t.hidden + ' ' + this.getTemplate('Cover').hidden + ' ' + this.getTemplate('Nope'));",
+    );
+    assert_eq!(o.error, None);
+    assert_eq!(o.console, ["2 Cover More true false null"]);
+}
+
+#[test]
+fn spawn_asks_for_a_page_from_the_template() {
+    let o = run_templated("getTemplate('More').spawn(2, false, false);");
+    assert_eq!(o.requests, [Request::SpawnTemplate { name: "More".into(), page: 2, rename: false, overlay: false }]);
+    // As in Acrobat: page 0, renamed and laid over unless asked otherwise.
+    let o = run_templated("getTemplate('More').spawn();");
+    assert_eq!(o.requests, [Request::SpawnTemplate { name: "More".into(), page: 0, rename: true, overlay: true }]);
+    // The arguments by name.
+    let o = run_templated("getTemplate('More').spawn({ nPage: 1, bOverlay: false });");
+    assert_eq!(o.requests, [Request::SpawnTemplate { name: "More".into(), page: 1, rename: true, overlay: false }]);
+}
+
+#[test]
+fn spawn_page_from_template_takes_its_arguments_both_ways() {
+    let o = run_templated("this.spawnPageFromTemplate('More', 3, false, false);");
+    assert_eq!(o.requests, [Request::SpawnTemplate { name: "More".into(), page: 3, rename: false, overlay: false }]);
+    let o = run_templated("this.spawnPageFromTemplate({ cTemplate: 'More', nPage: 1, bRename: false, bOverlay: false });");
+    assert_eq!(o.requests, [Request::SpawnTemplate { name: "More".into(), page: 1, rename: false, overlay: false }]);
+    let o = run_templated("this.spawnPageFromTemplate('Nope', 1);");
+    assert!(o.error.as_deref().is_some_and(|e| e.contains("Nope")), "{o:?}");
+    assert!(o.requests.is_empty());
+}
+
+#[test]
+fn hiding_and_showing_a_template_is_asked_for() {
+    let o = run_templated("var t = getTemplate('More'); t.hidden = false;");
+    assert_eq!(o.requests, [Request::SetTemplateHidden { name: "More".into(), hidden: false }]);
+}
+
+/// [`templated`] with two pages, the second the visible `Cover`, and the pages of both
+/// templates known: the hidden `More` is 50 by 60 and turned, and the run may change the pages.
+fn paged() -> DocInfo {
+    let boxes = |w: f64, h: f64| [[0.0, 0.0, w, h]; 5];
+    let media = |w: f64, h: f64| [Some([0.0, 0.0, w, h]), None, None, None, None];
+    DocInfo {
+        num_pages: 2,
+        page_boxes: vec![boxes(200.0, 300.0), boxes(210.0, 310.0)],
+        page_rotations: vec![0, 0],
+        template_pages: vec![
+            Some(crate::TemplatePage { page: 5, at: None, written: media(50.0, 60.0), rotation: 90 }),
+            Some(crate::TemplatePage { page: 4, at: Some(1), written: media(210.0, 310.0), rotation: 0 }),
+        ],
+        template_edits: 3,
+        ..templated()
+    }
+}
+
+/// What a script reads of the pages after each thing it does to them.
+fn pages_seen(doc: &DocInfo, steps: &str) -> String {
+    let see = "var seen = []; function see() { var w = []; for (var i = 0; i < numPages; i++) w.push(getPageBox('Media', i)[2]); seen.push(w.join(',') + '@' + pageNum); }";
+    let script = format!("{see} {steps} console.println(seen.join(' '));");
+    let o = run(&script, &Event::field("Mouse Up", "agree", ""), doc, &fields(), &[], Limits::default());
+    assert_eq!(o.error, None);
+    o.console.concat()
+}
+
+/// A request the document will carry out changes the pages the script reads at once: the count,
+/// each page's box and the pages `pageNum` reaches. They used to stay as they were until the
+/// script ended, so a script could not go to the page it had just added.
+#[test]
+fn the_pages_follow_the_template_requests_the_document_will_carry_out() {
+    let more = "var more = getTemplate('More'), cover = getTemplate('Cover');";
+    // Shown, the template's page goes last, as tall as it is wide once turned; the script goes to it.
+    assert_eq!(pages_seen(&paged(), &format!("{more} see(); more.hidden = false; pageNum = 2; see();")), "200,210@0 200,210,60@2");
+    // A copy goes where it was asked for, or last when that is past the end.
+    assert_eq!(
+        pages_seen(&paged(), &format!("{more} more.spawn(1, true, false); see(); cover.spawn(99, true, false); see();")),
+        "200,60,210@0 200,60,210,210@0"
+    );
+    // Hidden, the page leaves from where it is, also after pages were added before it, and the
+    // current page is held to the last.
+    assert_eq!(
+        pages_seen(&paged(), &format!("{more} pageNum = 1; more.spawn(0, true, false); pageNum = 2; cover.hidden = true; see();")),
+        "60,200@1"
+    );
+    // Showing what is shown and hiding what is hidden change nothing, nor does an overlay.
+    assert_eq!(pages_seen(&paged(), &format!("{more} cover.hidden = false; more.hidden = true; more.spawn(); see();")), "200,210@0");
+    // The last page can't be hidden.
+    let one = DocInfo { num_pages: 1, page_boxes: vec![[[0.0, 0.0, 210.0, 310.0]; 5]], page_rotations: vec![0], ..paged() };
+    let mut one = one;
+    one.template_pages[1].as_mut().unwrap().at = Some(0);
+    assert_eq!(pages_seen(&one, &format!("{more} cover.hidden = true; see();")), "210@0");
+}
+
+/// A page with several names is shown and hidden under all of them, found by its object, and a
+/// request the document refuses (the other list has one of the names for another page) changes
+/// nothing the script reads.
+#[test]
+fn a_template_page_moves_under_every_name_it_has() {
+    let mut doc = paged();
+    let (more, cover) = (doc.template_pages[0].clone(), doc.template_pages[1].clone());
+    doc.templates = vec![("Less".into(), true), ("More".into(), true), ("Cover".into(), false), ("Front".into(), false)];
+    doc.template_pages = vec![more.clone(), more.clone(), cover.clone(), cover.clone()];
+    doc.template_edits = 9;
+    let read = "function hidden() { seen.push(['Less', 'More', 'Cover', 'Front'].map(function (n) { return getTemplate(n).hidden; }).join()); }";
+    let steps = "hidden(); getTemplate('More').hidden = false; hidden(); see(); getTemplate('Front').hidden = true; hidden(); see(); \
+        getTemplate('Less').hidden = false; getTemplate('Less').hidden = true; hidden(); see(); getTemplate('Cover').hidden = false; hidden();";
+    assert_eq!(
+        pages_seen(&doc, &format!("{read} {steps}")),
+        "true,true,false,false false,false,false,false 200,210,60@0 false,false,true,true 200,60@0 true,true,true,true 200@0 true,true,false,false"
+    );
+    // `Cover` names the hidden page too: neither page takes the name from the other.
+    doc.templates = vec![("Cover".into(), true), ("More".into(), true), ("Cover".into(), false), ("Front".into(), false)];
+    let steps = "getTemplate('More').hidden = false; hidden(); getTemplate('Front').hidden = true; hidden(); see();";
+    assert_eq!(pages_seen(&doc, &format!("{}{steps}", read.replace("'Less'", "'Cover'"))), "true,true,true,false true,true,true,false 200,210@0");
+}
+
+/// Only what the document will do is followed: nothing for a run that may not change the pages,
+/// and nothing past the run's limit, though every request is still made.
+#[test]
+fn the_pages_stay_for_requests_the_document_will_refuse() {
+    let steps = "var more = getTemplate('More'); more.hidden = false; more.spawn(0, true, false); pageNum = 3; see();";
+    assert_eq!(pages_seen(&DocInfo { template_edits: 0, ..paged() }, steps), "200,210@1");
+    // Three are carried out (the overlay is none of them), the fourth is not.
+    let steps = "var more = getTemplate('More'); more.spawn(); for (var i = 0; i < 4; i++) more.spawn(0, true, false); see();";
+    assert_eq!(pages_seen(&paged(), steps), "60,60,60,200,210@0");
+    // A template whose page the document does not know adds none.
+    let unknown = DocInfo { template_pages: vec![], ..paged() };
+    assert_eq!(pages_seen(&unknown, "getTemplate('More').hidden = false; see();"), "200,210@0");
+}
+
+/// `Template.hidden` reads back what the document will have: the value the script set when the
+/// document will show or hide the page, and the old one when it will not (a run that may not
+/// change the pages, a request past the run's limit, the last page, a template whose page the
+/// document does not know). It used to read back whatever was set, so a script that was
+/// refused went on as if its page were there.
+#[test]
+fn template_hidden_reads_back_only_what_the_document_will_do() {
+    let hidden = |doc: &DocInfo, steps: &str| {
+        let script = format!(
+            "var more = getTemplate('More'), cover = getTemplate('Cover'); {steps} console.println(more.hidden + ' ' + cover.hidden + ' ' + numPages);"
+        );
+        let o = run(&script, &Event::field("Mouse Up", "agree", ""), doc, &fields(), &[], Limits::default());
+        assert_eq!(o.error, None);
+        o.console.concat()
+    };
+    assert_eq!(hidden(&paged(), ""), "true false 2");
+    // Carried out: shown and hidden again, and read by another Template object of that name.
+    assert_eq!(hidden(&paged(), "more.hidden = false;"), "false false 3");
+    assert_eq!(hidden(&paged(), "more.hidden = false; more.hidden = true;"), "true false 2");
+    assert_eq!(hidden(&paged(), "cover.hidden = true;"), "true true 1");
+    assert_eq!(hidden(&paged(), "getTemplate('More').hidden = false; this.templates[1].hidden = true;"), "false true 2");
+    // Setting what it is changes nothing, and stays.
+    assert_eq!(hidden(&paged(), "more.hidden = true; cover.hidden = false;"), "true false 2");
+    // A run that may not change the pages: the request is made and refused by the document.
+    let refused = DocInfo { template_edits: 0, ..paged() };
+    assert_eq!(hidden(&refused, "more.hidden = false; cover.hidden = true;"), "true false 2");
+    // Past the run's limit of three: the fourth is not carried out.
+    assert_eq!(hidden(&paged(), "more.hidden = false; more.hidden = true; more.hidden = false; cover.hidden = true;"), "false false 3");
+    // The last page can't be hidden.
+    let mut one = DocInfo { num_pages: 1, page_boxes: vec![[[0.0, 0.0, 210.0, 310.0]; 5]], page_rotations: vec![0], ..paged() };
+    one.template_pages[1].as_mut().unwrap().at = Some(0);
+    assert_eq!(hidden(&one, "cover.hidden = true;"), "true false 1");
+    // A template whose page the document does not know is neither shown nor hidden.
+    let unknown = DocInfo { template_pages: vec![], ..paged() };
+    assert_eq!(hidden(&unknown, "more.hidden = false; cover.hidden = true;"), "true false 2");
+    // A request dropped for the run's request limit was never made.
+    let many = format!("for (var i = 0; i < {}; i++) this.pageNum = 0; more.hidden = false;", crate::xfa::MAX_EFFECTS);
+    assert!(hidden(&paged(), &many).starts_with("true false 2"));
+}
+
+/// Page numbers that aren't one land on the first page or past the last, where the document
+/// clamps them.
+#[test]
+fn spawn_pages_that_are_not_numbers_are_clamped() {
+    for (arg, page) in [("NaN", 0), ("-5", 0), ("Infinity", usize::MAX), ("-Infinity", 0), ("1e300", usize::MAX), ("'2'", 2)] {
+        let o = run_templated(&format!("getTemplate('More').spawn({arg}, true, false);"));
+        assert_eq!(o.requests, [Request::SpawnTemplate { name: "More".into(), page, rename: true, overlay: false }], "{arg}");
+    }
+}
+
+/// A template name longer than a console line is asked for whole, never clipped: a cut name
+/// could name another template.
+#[test]
+fn long_template_names_are_asked_for_whole() {
+    let long = "T".repeat(5000);
+    let doc = DocInfo { templates: vec![(long.clone(), true)], ..doc() };
+    let script = "var t = this.templates[0]; t.spawn(0, false, false); t.hidden = false;";
+    let o = run(script, &Event::field("Mouse Up", "agree", ""), &doc, &fields(), &[], Limits::default());
+    assert_eq!(o.error, None);
+    assert_eq!(
+        o.requests,
+        [
+            Request::SpawnTemplate { name: long.clone(), page: 0, rename: false, overlay: false },
+            Request::SetTemplateHidden { name: long, hidden: false },
+        ]
+    );
+}
+
 /// Arrays assigned to several fields are held to one run-wide budget, and replacing a field's
 /// array frees its charge.
 #[test]
@@ -2747,6 +2956,99 @@ fn af_simple_calculate_bounds_selector_work_before_expansion() {
     let out =
         run("AFSimple_Calculate('SUM',new Array(4096).fill('n'));", &Event::doc("Console"), &Default::default(), &fields, &[], Default::default());
     assert!(out.error.as_deref().is_some_and(|e| e.contains("calculation field lookup exceeds")));
+}
+
+/// A link action's `event.target` is the document (#2081, ported), and the event can still be
+/// serialized: the target isn't enumerable, so `JSON.stringify` doesn't walk back into it.
+#[test]
+fn a_link_events_target_is_the_document() {
+    let link = Event { kind: "Link".into(), ..Event::doc("Mouse Up") };
+    let o = go("JSON.stringify(event); JSON.stringify(this); (event.target === this) + ':' + event.type + ':' + event.name", &link);
+    assert_eq!(o.error, None);
+    assert_eq!(o.result.as_deref(), Some("true:Link:Mouse Up"));
+    assert_eq!(go("event.target === null", &Event::doc("Console")).result.as_deref(), Some("true"), "other document events keep none");
+}
+
+/// `app.openDoc` only queues a request (the viewer asks before opening a file) and answers null;
+/// another document as the base, another file system or extra options are refused (#2081).
+#[test]
+fn open_doc_queues_a_request_for_the_current_documents_folder_only() {
+    let link = Event { kind: "Link".into(), ..Event::doc("Mouse Up") };
+    for call in [
+        "app.openDoc({cPath:'other.pdf',oDoc:this})",
+        "app.openDoc('other.pdf',this)",
+        "app.openDoc('other.pdf',event.target)",
+        "app.openDoc({cPath:'other.pdf',oDoc:this,cFS:''})",
+        "app.openDoc('other.pdf',null)",
+        "app.openDoc({cPath:'other.pdf'},null,undefined)",
+    ] {
+        let o = go(&format!("getField('price').value='17'; {call} === null"), &link);
+        assert_eq!(o.error, None, "{call}");
+        assert_eq!(o.result.as_deref(), Some("true"), "{call}");
+        assert_eq!(o.requests, [Request::OpenDoc("other.pdf".into())], "{call}");
+    }
+    for call in [
+        "app.openDoc({cPath:'other.pdf',oDoc:{}})",
+        "app.openDoc('other.pdf',{})",
+        "app.openDoc('other.pdf',Object.create(this))",
+        "app.openDoc('other.pdf',new Proxy(this,{}))",
+        "app.openDoc('other.pdf',getField('price'))",
+        "app.openDoc('other.pdf',this,true)",
+        "app.openDoc({cPath:'other.pdf',oDoc:this,cFS:'CHTTP'})",
+        "app.openDoc({cPath:'other.pdf'},this)",
+        "app.openDoc('')",
+    ] {
+        let o = go(call, &link);
+        assert!(o.error.as_deref().is_some_and(|e| e.contains("openDoc")), "{call}: {:?}", o.error);
+        assert!(o.requests.is_empty(), "{call}");
+    }
+}
+
+/// A popup menu with no items answers null without asking, so the next menu still gets its own
+/// answer, and empty menus count toward the prompt limit (#2081).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn an_empty_popup_menu_answers_null_without_asking() {
+    let job = |script: &str| crate::session::Job {
+        script: script.into(),
+        event: Event { kind: "Link".into(), ..Event::doc("Mouse Up") },
+        doc: doc(),
+        fields: Arc::new(Vec::new()),
+        doc_scripts: Vec::new(),
+        calculations: Vec::new(),
+    };
+    let mut s = crate::session::ScriptSession::default();
+    let o = s.run(
+        job("var a = app.popUpMenuEx(); var b = app.popUpMenuEx({cName:'B', cReturn:'b'}); app.popUpMenuEx.apply(app, []); String(a) + ':' + b"),
+        &[Some("b".into())],
+    );
+    assert_eq!(o.error, None);
+    assert_eq!(o.result.as_deref(), Some("null:b"));
+    let o = s.run(job("for (var i = 0; i < 33; i++) app.popUpMenuEx();"), &[]);
+    assert!(o.error.as_deref().is_some_and(|e| e.contains("too many interactive prompts")), "{:?}", o.error);
+}
+
+/// `getOCGs` lists the document's layers; setting `state` turns one, which the run reports, and
+/// a document without layers gives `null` (#169, from #4751).
+#[test]
+fn get_ocgs_lists_layers_and_reports_the_ones_a_script_turns() {
+    let layers =
+        vec![crate::Layer { name: "Frame 1".into(), on: true, initial: true }, crate::Layer { name: "Frame 2".into(), on: false, initial: false }];
+    let layered = DocInfo { layers, ..doc() };
+    let out = run(
+        "var o = this.getOCGs(); var before = o.map(function (l) { return l.name + '=' + l.state + '/' + l.initState; }).join(','); \
+         o[0].state = false; o[1].state = true; before + ' ' + o[1].state;",
+        &Event::doc("Console"),
+        &layered,
+        &[],
+        &[],
+        Default::default(),
+    );
+    assert_eq!(out.error, None);
+    assert_eq!(out.result.as_deref(), Some("Frame 1=true/true,Frame 2=false/false true"));
+    assert_eq!(out.layers, [(0, false), (1, true)]);
+    let none = run("this.getOCGs() === null;", &Event::doc("Console"), &doc(), &[], &[], Default::default());
+    assert_eq!(none.result.as_deref(), Some("true"));
 }
 
 /// `toSource` writes plain state as a JavaScript literal of the same value (#269, from #344).

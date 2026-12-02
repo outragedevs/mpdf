@@ -5,14 +5,16 @@
 //! - for `shipped` and `partial` features, every listed command exists in the engine registry and
 //!   every tool exists in the automation table (so the claim is reachable from the UI and
 //!   headlessly);
-//! - `shipped` features cite at least one test, and every cited `path::fn` exists.
+//! - `shipped` features cite at least one test, and every cited `path::fn` exists: in this
+//!   repository, or (`package::path::fn`) in the sources of a craft-libs package the workspace is
+//!   pinned to, read from cargo's own checkout without the network.
 //!
 //! The report gives the shipped share per tier and per area (partial counts half in the
 //! weighted figure). `--json` prints the numbers for STATUS.md; `--partial` lists partial
 //! features with their notes. Fails on any validation error.
 
 use std::collections::{BTreeMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
@@ -104,20 +106,106 @@ fn valid_milestone(m: &str) -> bool {
     m == "none" || m.strip_prefix('M').and_then(|n| n.parse::<u32>().ok()).is_some_and(|n| n <= 14)
 }
 
-/// Why an `evidence` entry (`path.rs::test_fn`) does not resolve to a test in the source tree, if it doesn't.
-fn evidence_error(ev: &str, repo: &Path) -> Option<String> {
-    let Some((path, func)) = ev.split_once("::") else {
-        return Some(format!("evidence {ev:?} must be `path.rs::test_fn`"));
-    };
-    match std::fs::read_to_string(repo.join(path)) {
-        Ok(src) if src.contains(&format!("fn {func}(")) => None,
-        Ok(_) => Some(format!("evidence: no `fn {func}` in {path}")),
-        Err(_) => Some(format!("evidence: {path} does not exist")),
+/// How to get the sources [`SharedPackages`] reads when they are not on this machine.
+const FETCH: &str = "run `cargo fetch --locked` once (it downloads the pinned dependencies), then again";
+
+/// The craft-libs packages the workspace is pinned to, and where cargo keeps the sources of each:
+/// what a `package::path.rs::test_fn` evidence entry is resolved against.
+///
+/// A package is one of them when cargo resolved it from a git repository named `craft-libs`:
+/// storytold's, and mPDF's fork of it for the packages it patches. One name has several roots when
+/// the workspace pins it at more than one commit.
+#[derive(Debug, Default)]
+pub struct SharedPackages(BTreeMap<String, Vec<PathBuf>>);
+
+impl SharedPackages {
+    /// From the output of `cargo metadata` with dependencies.
+    pub fn from_metadata(metadata: &serde_json::Value) -> Result<Self> {
+        let packages = metadata.get("packages").and_then(serde_json::Value::as_array).context("cargo metadata has no packages")?;
+        let mut out = BTreeMap::<String, Vec<PathBuf>>::new();
+        for p in packages {
+            let text = |key: &str| p.get(key).and_then(serde_json::Value::as_str);
+            let shared = text("source").and_then(|s| s.strip_prefix("git+")).is_some_and(|url| {
+                let repository = url.split(['?', '#']).next().unwrap_or_default().trim_end_matches('/');
+                repository.trim_end_matches(".git").ends_with("/craft-libs")
+            });
+            if let (true, Some(name), Some(root)) = (shared, text("name"), text("manifest_path").and_then(|m| Path::new(m).parent())) {
+                out.entry(name.to_string()).or_default().push(root.to_path_buf());
+            }
+        }
+        Ok(Self(out))
+    }
+
+    /// As the lock file of the repository at `repo` resolves them. Never touches the network
+    /// (`--offline`): sources that are not on this machine are an error that says how to get
+    /// them, not a check that is skipped.
+    pub fn resolved(repo: &Path) -> Result<Self> {
+        let out = std::process::Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
+            .current_dir(repo)
+            .args(["metadata", "--locked", "--offline", "--format-version", "1"])
+            .output()
+            .context("cargo metadata")?;
+        if !out.status.success() {
+            bail!(
+                "the pinned craft-libs sources can't be located, so evidence in them can't be checked; {FETCH}:\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        Self::from_metadata(&serde_json::from_slice(&out.stdout).context("cargo metadata")?)
+    }
+
+    /// Why `path::func` does not name a test of `package`, if it doesn't. `path` is read under
+    /// the package's `src`, else under its root (its `tests`).
+    fn evidence_error(&self, package: &str, path: &str, func: &str) -> Option<String> {
+        let Some(roots) = self.0.get(package) else {
+            return Some(format!("evidence: {package:?} is not a craft-libs package this workspace is pinned to"));
+        };
+        // Stay inside the package: a path is cited, not walked.
+        if Path::new(path).components().any(|c| !matches!(c, std::path::Component::Normal(_))) {
+            return Some(format!("evidence: {path:?} must be a path inside {package}"));
+        }
+        let (mut fetched, mut found) = (false, false);
+        for root in roots {
+            fetched |= root.is_dir();
+            for file in [root.join("src").join(path), root.join(path)] {
+                if let Ok(src) = std::fs::read_to_string(file) {
+                    if src.contains(&format!("fn {func}(")) {
+                        return None;
+                    }
+                    found = true;
+                }
+            }
+        }
+        Some(match (fetched, found) {
+            (false, _) => format!("evidence: the sources of {package} are not on this machine; {FETCH}"),
+            (true, false) => format!("evidence: {package} has no {path}"),
+            (true, true) => format!("evidence: no `fn {func}` in {path} of {package}"),
+        })
     }
 }
 
+/// Why an `evidence` entry does not resolve to a test, if it doesn't: `path.rs::test_fn` in the
+/// source tree at `repo`, or `package::path.rs::test_fn` in a pinned craft-libs package.
+fn evidence_error(ev: &str, repo: &Path, shared: &SharedPackages) -> Option<String> {
+    let parts: Vec<&str> = ev.split("::").collect();
+    match parts.as_slice() {
+        [path, func] => match std::fs::read_to_string(repo.join(path)) {
+            Ok(src) if src.contains(&format!("fn {func}(")) => None,
+            Ok(_) => Some(format!("evidence: no `fn {func}` in {path}")),
+            Err(_) => Some(format!("evidence: {path} does not exist")),
+        },
+        [package, path, func] => shared.evidence_error(package, path, func),
+        _ => Some(format!("evidence {ev:?} must be `path.rs::test_fn` or `package::path.rs::test_fn`")),
+    }
+}
+
+/// Whether any evidence of `features` cites a pinned package ([`SharedPackages`]).
+fn cites_shared_packages(features: &[Feature]) -> bool {
+    features.iter().flat_map(|f| &f.evidence).any(|ev| ev.split("::").count() == 3)
+}
+
 /// Validate features against the registry, tool table and source tree; returns the errors.
-pub fn validate(features: &[Feature], commands: &HashSet<String>, tools: &HashSet<String>, repo: &Path) -> Vec<String> {
+pub fn validate(features: &[Feature], commands: &HashSet<String>, tools: &HashSet<String>, repo: &Path, shared: &SharedPackages) -> Vec<String> {
     let mut errors = Vec::new();
     let mut ids = HashSet::new();
     for f in features {
@@ -155,7 +243,7 @@ pub fn validate(features: &[Feature], commands: &HashSet<String>, tools: &HashSe
             errors.push(e("shipped features must cite at least one test in `evidence`".into()));
         }
         for ev in &f.evidence {
-            if let Some(m) = evidence_error(ev, repo) {
+            if let Some(m) = evidence_error(ev, repo, shared) {
                 errors.push(e(m));
             }
         }
@@ -173,7 +261,9 @@ pub fn run(args: &[String]) -> Result<()> {
     }
     let commands = quoted_after(&std::fs::read_to_string(repo.join("crates/engine/src/commands.rs"))?, &["c", "ct"]);
     let tools = quoted_after(&std::fs::read_to_string(repo.join("crates/automation/src/tools.rs"))?, &["t"]);
-    let errors = validate(&file.features, &commands, &tools, &repo);
+    // Cargo is asked where the pinned packages are only when some evidence cites one.
+    let shared = if cites_shared_packages(&file.features) { SharedPackages::resolved(&repo)? } else { SharedPackages::default() };
+    let errors = validate(&file.features, &commands, &tools, &repo, &shared);
 
     // Progress: per tier and per area. N/A tier and `na` status are excluded from percentages.
     let counted: Vec<&Feature> = file.features.iter().filter(|f| f.status != "na" && f.tier != "N/A").collect();
@@ -281,16 +371,81 @@ mod tests {
         ok.commands = vec!["page.rotate".into()];
         ok.tools = vec!["page_rotate".into()];
         ok.evidence = vec!["xtask/src/parity.rs::validation_catches_false_claims".into()];
-        assert!(validate(&[ok], &cmds, &tools, &repo).is_empty());
+        let shared = SharedPackages::default();
+        assert!(validate(&[ok], &cmds, &tools, &repo, &shared).is_empty());
 
         let mut bad = f("organize.Rotate", "shipped");
         bad.commands = vec!["page.spin".into()];
         bad.evidence = vec!["xtask/src/parity.rs::no_such_test".into(), "nowhere.rs::x".into(), "nopath".into()];
-        let errs = validate(&[bad, f("organize.x", "planned"), f("organize.x", "bogus")], &cmds, &tools, &repo);
+        let errs = validate(&[bad, f("organize.x", "planned"), f("organize.x", "bogus")], &cmds, &tools, &repo, &shared);
         let all = errs.join("\n");
         for needle in ["kebab", "registry", "no `fn no_such_test`", "does not exist", "path.rs::test_fn", "duplicate id", "unknown status"] {
             assert!(all.contains(needle), "missing {needle:?} in:\n{all}");
         }
-        assert!(validate(&[f("organize.y", "shipped")], &cmds, &tools, &repo)[0].contains("at least one test"));
+        assert!(validate(&[f("organize.y", "shipped")], &cmds, &tools, &repo, &shared)[0].contains("at least one test"));
+    }
+
+    /// Two packages as cargo would report them: this crate standing in for a craft-libs package
+    /// whose sources are here, and one whose checkout is missing.
+    fn shared() -> SharedPackages {
+        let package = |name: &str, source: Option<&str>, root: PathBuf| serde_json::json!({ "name": name, "source": source, "manifest_path": root.join("Cargo.toml") });
+        let libs = "git+https://github.com/storytold/craft-libs?rev=0123#0123";
+        let metadata = serde_json::json!({ "packages": [
+            package("craft-here", Some(libs), root().join("xtask")),
+            package("craft-fork", Some("git+https://github.com/outragedevs/craft-libs.git?rev=4567#4567"), root().join("xtask")),
+            package("craft-absent", Some(libs), root().join("xtask/no-such-checkout")),
+            // Not craft-libs: a registry crate, a workspace member, and a repository of another name.
+            package("serde", Some("registry+https://github.com/rust-lang/crates.io-index"), root().join("xtask")),
+            package("xtask", None, root().join("xtask")),
+            package("craft-other", Some("git+https://github.com/storytold/not-craft-libs?rev=0123#0123"), root().join("xtask")),
+        ] });
+        SharedPackages::from_metadata(&metadata).unwrap()
+    }
+
+    #[test]
+    fn evidence_in_a_pinned_package_is_resolved_in_its_sources() {
+        let (repo, shared) = (root(), shared());
+        assert_eq!(shared.0.keys().collect::<Vec<_>>(), ["craft-absent", "craft-fork", "craft-here"]);
+        let error = |ev: &str| evidence_error(ev, &repo, &shared);
+        // A test that exists: under the package's `src`, under its root, and in the fork.
+        assert_eq!(error("craft-here::parity.rs::evidence_in_a_pinned_package_is_resolved_in_its_sources"), None);
+        assert_eq!(error("craft-here::src/parity.rs::evidence_in_a_pinned_package_is_resolved_in_its_sources"), None);
+        assert_eq!(error("craft-fork::parity.rs::validation_catches_false_claims"), None);
+        // A file the package does not have, and one it has without that test.
+        assert_eq!(error("craft-here::filters/lzw.rs::spec_example").as_deref(), Some("evidence: craft-here has no filters/lzw.rs"));
+        assert_eq!(error("craft-here::parity.rs::no_such_test").as_deref(), Some("evidence: no `fn no_such_test` in parity.rs of craft-here"));
+        // A package that is not one of them, whatever else cargo knows by that name.
+        for package in ["craft-pdf", "serde", "xtask", "craft-other"] {
+            let said = error(&format!("{package}::parity.rs::validation_catches_false_claims")).unwrap();
+            assert!(said.contains("is not a craft-libs package this workspace is pinned to"), "{said}");
+        }
+        // Sources that are not on this machine fail and say how to get them.
+        let said = error("craft-absent::parity.rs::validation_catches_false_claims").unwrap();
+        assert!(said.contains("not on this machine") && said.contains("cargo fetch --locked"), "{said}");
+        // A path is cited, never walked out of the package.
+        assert!(error("craft-here::../xtask/src/parity.rs::validation_catches_false_claims").unwrap().contains("inside craft-here"));
+        // Neither form.
+        assert!(error("a::b::c::d").unwrap().contains("package::path.rs::test_fn"));
+
+        // Through `validate`: the false claim is an error of its feature.
+        let mut claim = f("core.lzw", "shipped");
+        claim.evidence = vec!["craft-here::filters/lzw.rs::spec_example".into()];
+        assert!(cites_shared_packages(std::slice::from_ref(&claim)));
+        assert_eq!(validate(&[claim], &HashSet::new(), &HashSet::new(), &repo, &shared), ["core.lzw: evidence: craft-here has no filters/lzw.rs"]);
+        assert!(!cites_shared_packages(&[f("core.x", "planned")]));
+    }
+
+    /// The committed manifest against the sources the lock file pins, as `cargo xtask parity`
+    /// checks it: every test cited in a shared library is where the entry says.
+    #[test]
+    fn the_committed_evidence_in_pinned_packages_resolves() {
+        let repo = root();
+        let text = std::fs::read_to_string(repo.join("parity/acrobat-features.toml")).unwrap();
+        let file: File = toml::from_str(&text).unwrap();
+        let shared = SharedPackages::resolved(&repo).expect("the pinned sources are fetched");
+        let cited: Vec<&String> = file.features.iter().flat_map(|f| &f.evidence).filter(|ev| ev.split("::").count() == 3).collect();
+        assert!(!cited.is_empty());
+        let wrong: Vec<String> = cited.iter().filter_map(|ev| evidence_error(ev, &repo, &shared).map(|e| format!("{ev}: {e}"))).collect();
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 }

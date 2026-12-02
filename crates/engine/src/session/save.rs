@@ -65,6 +65,7 @@ impl Session {
     /// so the next save appends only newer edits. Undo history is kept.
     pub fn mark_saved(&mut self, id: DocId, bytes: Arc<Vec<u8>>, path: Option<String>) -> Result<(), EditError> {
         let doc = self.doc_mut(id)?;
+        let mut renumbered = false;
         if let Some(editor) = doc.editor.as_mut() {
             // An encrypted file needs the password it is protected with now (the owner
             // password when known, so saving never downgrades this session's rights).
@@ -72,13 +73,21 @@ impl Session {
             // The saved file carries no Password-field values (#3943, #3944); the open document keeps them.
             let typed = pdfcraft_forms::password_values(&editor.cos);
             // An incremental save keeps the old byte prefix and its object identities. A
-            // rewrite can reuse the same numbers for unrelated fields and icons.
-            let preserves_objects = bytes.starts_with(editor.saved.as_slice()) || bytes.starts_with(editor.cos.bytes().as_slice());
+            // rewrite can reuse the same numbers for unrelated fields and icons, also one that comes
+            // out as the very bytes of the file before (what was added is gone again).
+            let appended_to = |base: &[u8]| bytes.starts_with(base) && bytes.len() > base.len();
+            let unchanged = !editor.cos.is_modified() && **editor.cos.bytes() == *bytes;
+            let preserves_objects = unchanged || appended_to(&editor.saved) || appended_to(editor.cos.bytes());
             let reopened =
                 pdfcraft_cos::Document::open_with_password(bytes.clone(), keys.reopen.as_deref()).map_err(|e| EditError::Reopen(e.to_string()))?;
             if !preserves_objects {
+                renumbered = true;
                 crate::js::replace_runtime(&mut doc.js_runtime);
+                doc.numbering.rewritten(&editor.cos, &reopened);
+            } else {
+                doc.numbering.kept(&reopened);
             }
+            doc.numbering.saved();
             editor.cos = reopened;
             pdfcraft_forms::restore_password_values(&mut editor.cos, &typed).map_err(|e| EditError::Reopen(e.to_string()))?;
             if !typed.is_empty() && doc.info.xfa.is_some() {
@@ -95,7 +104,8 @@ impl Session {
         }
         doc.dirty = false;
         doc.generation += 1;
-        Self::refresh(doc).inspect_err(|_| Self::show_released(doc))
+        let refreshed = if renumbered { Self::refresh_renumbered(doc) } else { Self::refresh(doc) };
+        refreshed.inspect_err(|_| Self::show_released(doc))
     }
 
     /// Enter the permissions (owner) password of a document opened with its user password,
@@ -123,7 +133,7 @@ impl Session {
         reopen_as_owner(&editor.cos, &mut editor.keys);
         // Other states with the same restricted access are unlocked too; states opened with
         // other passwords (protection changed and saved since) stay as they are.
-        for (_, cos, keys, _) in editor.undo.iter_mut().chain(editor.redo.iter_mut()) {
+        for (_, cos, keys, ..) in editor.undo.iter_mut().chain(editor.redo.iter_mut()) {
             if cos.permissions().is_some_and(|p| !p.owner) && cos.unlock(password).is_ok() {
                 reopen_as_owner(cos, keys);
             }
@@ -132,7 +142,7 @@ impl Session {
     }
 
     /// File ▸ Revert: back to the last saved version (or the file as opened). Undo history is
-    /// cleared, as in Acrobat, and the document's opening scripts run again.
+    /// cleared, as in Acrobat, and its scripts start afresh.
     pub fn revert(&mut self, id: DocId) -> Result<(), EditError> {
         self.invalidate_javascript(id);
         let doc = self.doc_mut(id)?;
@@ -147,7 +157,9 @@ impl Session {
             .into_iter()
             .find_map(|k| pdfcraft_cos::Document::open_with_password(base.clone(), k.reopen.as_deref()).ok().map(|c| (c, k)))
             .ok_or_else(|| EditError::Reopen("the saved file can't be opened".into()))?;
+        let ids = doc.numbering.of_saved();
         editor.cos = cos;
+        doc.numbering.stepped(&editor.cos, ids);
         editor.keys = keys;
         editor.undo.clear();
         editor.redo.clear();
@@ -156,11 +168,7 @@ impl Session {
         // The changes whose exits ran are gone with the rest: skip no exit.
         doc.xfa_exited.clear();
         doc.generation += 1;
-        Self::refresh(doc).inspect_err(|_| Self::show_released(doc))?;
-        // Reverting reopens the saved file, in a fresh realm: its opening scripts run again,
-        // as they do on opening it (#269).
-        self.run_open_scripts(id);
-        Ok(())
+        Self::refresh(doc).inspect_err(|_| Self::show_released(doc))
     }
 
     /// The document's file changed on disk (a LaTeX or Typst build rewrote it, #431): open

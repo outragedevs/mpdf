@@ -1880,6 +1880,260 @@ fn highlight_fields_leaves_a_groups_read_only_button_alone() {
     assert_eq!(tinted, 1, "only the button that can be chosen is tinted");
 }
 
+/// A push button and a text field, with fields highlighted.
+const BUTTON_AND_TEXT: &[u8] = b"%PDF-1.7
+1 0 obj << /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R 5 0 R] >> >> endobj
+2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 300 400] >> endobj
+3 0 obj << /Type /Page /Parent 2 0 R /Annots [4 0 R 5 0 R] >> endobj
+4 0 obj << /Type /Annot /Subtype /Widget /FT /Btn /Ff 65536 /T (frame) /Rect [50 200 250 340] /P 3 0 R >> endobj
+5 0 obj << /Type /Annot /Subtype /Widget /FT /Tx /T (name) /Rect [50 100 250 130] /P 3 0 R >> endobj
+trailer << /Root 1 0 R >>
+%%EOF";
+
+/// A push button holds no value, so Highlight fields leaves it as drawn (an `animate`
+/// animation's frames are push buttons); the text field beside it is tinted.
+#[test]
+fn highlight_fields_leaves_push_buttons_alone() {
+    let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_eframe(|_cc| {
+        let mut app = PdfCraftApp::new();
+        app.set_option("language", "en").unwrap();
+        app.open_bytes("button.pdf", None, BUTTON_AND_TEXT.to_vec()).expect("opens");
+        app.set_option("left", "closed").unwrap();
+        app.set_option("panel", "none").unwrap();
+        app.set_option("fields", "on").unwrap();
+        app
+    });
+    h.run_steps(6);
+    let tint = egui::Color32::from_rgba_unmultiplied(0x6E, 0x8E, 0xF5, 48);
+    let tinted = h.output().shapes.iter().filter(|c| matches!(&c.shape, egui::Shape::Rect(r) if r.fill == tint)).count();
+    assert_eq!(tinted, 1, "only the text field is tinted");
+}
+
+/// A document full of scripts that would run by themselves: as it opens, as a page is shown or
+/// left, around saving and printing, as the pointer passes over a field, and on timers.
+const SELF_RUNNING: &[u8] = b"%PDF-1.7
+1 0 obj << /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [6 0 R] /DA (/Helv 10 Tf 0 g) >> /OpenAction 7 0 R /Names << /JavaScript << /Names [(init) 7 0 R] >> >> /AA << /WC 7 0 R /WS 7 0 R /DS 7 0 R /WP 7 0 R /DP 7 0 R >> >> endobj
+2 0 obj << /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 /MediaBox [0 0 300 400] >> endobj
+3 0 obj << /Type /Page /Parent 2 0 R /Annots [6 0 R] /AA << /O 7 0 R /C 7 0 R >> >> endobj
+4 0 obj << /Type /Page /Parent 2 0 R /Annots [5 0 R] /AA << /O 7 0 R /C 7 0 R >> >> endobj
+5 0 obj << /Type /Annot /Subtype /Link /Rect [50 100 250 130] /Border [0 0 0] /Dest [3 0 R /Fit] /AA << /E 7 0 R /X 7 0 R /PO 7 0 R /PC 7 0 R /PV 7 0 R /PI 7 0 R >> >> endobj
+6 0 obj << /Type /Annot /Subtype /Widget /FT /Tx /T (log) /V () /Rect [50 200 250 300] /P 3 0 R /F 4 /AA << /E 7 0 R /X 7 0 R /PO 7 0 R /PC 7 0 R /PV 7 0 R /PI 7 0 R >> >> endobj
+7 0 obj << /S /JavaScript /JS (getField\\('log'\\).value += 'ran;'; app.alert\\('ran'\\); console.println\\('ran'\\); this.zoom = 250; this.print\\(\\); app.setInterval\\('1', 10\\);) >> endobj
+trailer << /Root 1 0 R >>
+%%EOF";
+
+/// The document is opened, its pages are turned, the pointer passes over its field, time goes
+/// by, and its tab is closed: no script runs. Nothing is shown or said, the view stays, the
+/// document is not changed, no frame is asked for, and nothing is asked on closing. Filling in a
+/// field and the console work as ever.
+#[test]
+fn a_document_runs_none_of_its_scripts_by_itself() {
+    let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_eframe(|_cc| {
+        let mut app = PdfCraftApp::new();
+        app.set_option("language", "en").unwrap();
+        app.open_bytes("full.pdf", None, SELF_RUNNING.to_vec()).expect("opens");
+        app.set_option("left", "closed").unwrap();
+        app
+    });
+    for _ in 0..20 {
+        h.run_steps(2);
+    }
+    let id = h.state().views[0].id;
+    let zoom = h.state().views[0].zoom;
+    let untouched = |h: &Harness<'static, PdfCraftApp>, when: &str| {
+        let s = h.state();
+        let doc = s.session.get(id).unwrap();
+        assert_eq!(doc.form[0].value.join(""), "", "{when}");
+        assert!(!doc.dirty && doc.edit_generation() == 0, "{when}");
+        assert!(s.js_console.log.is_empty() && s.toast.is_none() && s.dialog.is_none(), "{when}: {:?}", s.js_console.log);
+        assert!((s.views[0].zoom - zoom).abs() < f32::EPSILON, "{when}");
+    };
+    untouched(&h, "opened");
+    let field = {
+        let s = h.state();
+        let doc = s.session.get(id).unwrap();
+        pdfcraft_ui_egui::forms_ui::field_screen_rect(&s.views[0], &doc.info, &doc.form[0], 0).expect("on screen").center()
+    };
+    for at in [field, field + egui::vec2(20.0, 0.0), field + egui::vec2(0.0, 300.0)] {
+        h.hover_at(at);
+        h.run_steps(4);
+    }
+    untouched(&h, "hovered");
+    h.hover_at(egui::pos2(1.0, 1.0));
+    for page in [1, 0, 1] {
+        h.state_mut().views[0].go_to_page(page);
+        for _ in 0..20 {
+            h.run_steps(2);
+        }
+        assert_eq!(h.state().views[0].current, page);
+        untouched(&h, "turned a page");
+    }
+    // Long after any timer would have fallen due, the window is at rest.
+    std::thread::sleep(std::time::Duration::from_millis(60));
+    let mut delay = std::time::Duration::ZERO;
+    for _ in 0..400 {
+        h.run_steps(1);
+        delay = h.output().viewport_output.get(&egui::ViewportId::ROOT).map_or(std::time::Duration::MAX, |v| v.repaint_delay);
+        if delay >= std::time::Duration::from_millis(500) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(delay >= std::time::Duration::from_millis(500), "no frame is asked for: {delay:?}");
+    untouched(&h, "waited");
+    h.state_mut().request_close_tab(0);
+    h.run_steps(2);
+    assert!(h.state().views.is_empty() && h.state().session.get(id).is_none(), "nothing to ask about");
+    assert!(h.state().js_console.log.is_empty() && h.state().toast.is_none());
+}
+
+/// Settings written by a version that had the preference for scripts documents run by themselves
+/// still load: the key is ignored, whatever it holds, and is not written again.
+#[test]
+fn settings_with_the_removed_script_preference_still_load() {
+    for value in ["true", "false", "null", "\"true\"", "1"] {
+        let mut app = PdfCraftApp::new();
+        app.restore(&format!("{{\"automatic_scripts\":{value},\"javascript\":false,\"default_page_gaps\":false}}"));
+        assert!(!app.session.javascript() && !app.view_defaults.show_page_gaps, "the other settings are read: {value}");
+        let saved = serde_json::from_str::<serde_json::Value>(&app.persist()).unwrap();
+        assert!(saved.get("automatic_scripts").is_none());
+        app.open_bytes("full.pdf", None, SELF_RUNNING.to_vec()).expect("opens");
+        app.session.set_javascript(true);
+        let id = app.views[0].id;
+        assert!(!app.session.get(id).unwrap().dirty && app.session.take_js_output(id).is_empty());
+    }
+}
+
+/// Press field `name`'s first widget, wherever the document has it.
+fn press_field(h: &mut Harness<'static, PdfCraftApp>, name: &str) {
+    let p = {
+        let s = h.state();
+        let doc = s.session.get(s.views[0].id).unwrap();
+        let f = doc.form.iter().find(|f| f.name == name).unwrap();
+        pdfcraft_ui_egui::forms_ui::field_screen_rect(&s.views[0], &doc.info, f, 0).expect("on screen").center()
+    };
+    h.hover_at(p);
+    h.run_steps(1);
+    h.drag_at(p);
+    h.run_steps(1);
+    h.drop_at(p);
+    h.run_steps(3);
+}
+
+/// A text field and a check box, with a default appearance for the editor.
+const FIELDS_TO_HIDE: &[u8] = b"%PDF-1.7
+1 0 obj << /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R 6 0 R] /DA (/Helv 10 Tf 0 g) /DR << /Font << /Helv 5 0 R >> >> >> >> endobj
+2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 300 400] >> endobj
+3 0 obj << /Type /Page /Parent 2 0 R /Annots [4 0 R 6 0 R] >> endobj
+4 0 obj << /Type /Annot /Subtype /Widget /FT /Tx /T (note) /Rect [50 100 250 130] /P 3 0 R /F 4 >> endobj
+5 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >> endobj
+6 0 obj << /Type /Annot /Subtype /Widget /FT /Btn /T (tick) /V /Off /AS /Off /Rect [50 200 80 230] /P 3 0 R /F 4 /MK << /CA (4) >> /AP << /N << /Yes 7 0 R /Off 7 0 R >> >> >> endobj
+7 0 obj << /Type /XObject /Subtype /Form /BBox [0 0 30 30] /Length 0 >>
+stream
+
+endstream
+endobj
+trailer << /Root 1 0 R >>
+%%EOF";
+
+/// A script the reader runs hides the field that has the keyboard. The page no longer shows it and a press no
+/// longer reaches it, so the keyboard must not either: the text field's editor closes, keeping
+/// what was typed as a click elsewhere would, and Space no longer toggles the check box.
+#[test]
+fn a_field_a_script_hides_while_it_is_focused_is_no_longer_edited() {
+    let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_eframe(|_cc| {
+        let mut app = PdfCraftApp::new();
+        app.set_option("language", "en").unwrap();
+        app.open_bytes("hide.pdf", None, FIELDS_TO_HIDE.to_vec()).expect("opens");
+        app.set_option("left", "closed").unwrap();
+        app.set_option("zoom", "150").unwrap();
+        app
+    });
+    for _ in 0..30 {
+        h.run_steps(2);
+    }
+    let value = |h: &Harness<'static, PdfCraftApp>, name: &str| {
+        let s = h.state();
+        s.session.get(s.views[0].id).unwrap().form.iter().find(|f| f.name == name).unwrap().value.clone()
+    };
+    let focused = |h: &Harness<'static, PdfCraftApp>| h.state().views[0].forms.focus.as_ref().map(|f| f.name.clone());
+    // Hide field `name` from the console, with the field focused.
+    let hide = |h: &mut Harness<'static, PdfCraftApp>, name: &str| {
+        h.state_mut().js_console.input = format!("getField('{name}').display = display.hidden;");
+        h.state_mut().run_console();
+        h.run_steps(3);
+    };
+
+    press_field(&mut h, "note");
+    h.event(egui::Event::Text("draft".into()));
+    h.run_steps(2);
+    assert_eq!(h.state().views[0].forms.focus.as_ref().map(|f| (f.name.as_str(), f.text.as_str())), Some(("note", "draft")));
+    assert!(value(&h, "note").iter().all(String::is_empty), "nothing is stored while typing");
+    hide(&mut h, "note");
+    assert_eq!(focused(&h), None, "the hidden field let go of the keyboard");
+    assert_eq!(value(&h, "note"), ["draft"], "what was typed is kept, as when clicking elsewhere");
+    h.event(egui::Event::Text(" more".into()));
+    h.run_steps(3);
+    assert_eq!(value(&h, "note"), ["draft"], "typing no longer reaches the hidden field");
+
+    press_field(&mut h, "tick");
+    assert_eq!(focused(&h).as_deref(), Some("tick"));
+    assert_eq!(value(&h, "tick"), ["Yes"], "the click ticked the box");
+    hide(&mut h, "tick");
+    assert_eq!(focused(&h), None, "the hidden check box let go of the keyboard");
+    h.key_press(Key::Space);
+    h.run_steps(3);
+    assert_eq!(value(&h, "tick"), ["Yes"], "Space no longer toggles the hidden box");
+}
+
+/// Two push buttons: "shown" hidden in the document and "gone" not. Each one's mouse-up action says it was pressed.
+const SHOWN_BY_SCRIPT: &[u8] = b"%PDF-1.7
+1 0 obj << /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R 5 0 R] >> >> endobj
+2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 300 400] >> endobj
+3 0 obj << /Type /Page /Parent 2 0 R /Annots [4 0 R 5 0 R] >> endobj
+4 0 obj << /Type /Annot /Subtype /Widget /FT /Btn /Ff 65536 /T (shown) /F 6 /Rect [50 200 250 240] /P 3 0 R /AA << /U << /S /JavaScript /JS (pressed += 'shown';) >> >> >> endobj
+5 0 obj << /Type /Annot /Subtype /Widget /FT /Btn /Ff 65536 /T (gone) /F 4 /Rect [50 100 250 140] /P 3 0 R /AA << /U << /S /JavaScript /JS (pressed += 'gone';) >> >> >> endobj
+trailer << /Root 1 0 R >>
+%%EOF";
+
+/// A button a script showed takes presses, and one it hid takes none.
+#[test]
+fn buttons_take_presses_as_the_scripts_show_them() {
+    let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_eframe(|_cc| {
+        let mut app = PdfCraftApp::new();
+        app.set_option("language", "en").unwrap();
+        app.open_bytes("frames.pdf", None, SHOWN_BY_SCRIPT.to_vec()).expect("opens");
+        app
+    });
+    h.run_steps(2);
+    let id = h.state().views[0].id;
+    h.state_mut().js_console.input =
+        "var pressed = ''; getField('shown').display = display.visible; getField('gone').display = display.hidden;".into();
+    h.state_mut().run_console();
+    h.run_steps(2);
+    // Native button actions run on a worker. Frames alone do not ensure it has finished;
+    // wait for the UI to accept its completion before inspecting the retained realm.
+    let pressed = |h: &mut Harness<'static, PdfCraftApp>| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(12);
+        loop {
+            h.run_steps(1);
+            let out = h.state_mut().session.run_javascript(id, "pressed", None).expect("runs");
+            if out.error.as_deref() != Some("another script is active in this document") {
+                assert_eq!(out.error, None, "reading the completed button's result");
+                return out.result;
+            }
+            assert!(out.execution_refused && out.realm_untouched, "a busy probe must not change the realm");
+            assert!(std::time::Instant::now() < deadline, "button script did not complete");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    };
+    press_field(&mut h, "shown");
+    assert_eq!(pressed(&mut h).as_deref(), Some("shown"));
+    // Do not let a still-busy first click reject the second and conceal a hit-test bug.
+    press_field(&mut h, "gone");
+    assert_eq!(pressed(&mut h).as_deref(), Some("shown"));
+}
+
 /// A radio group's read-only button can't be chosen by a click, while the group's other button
 /// can.
 #[test]
@@ -2772,6 +3026,228 @@ fn a_document_press_releases_pages_keyboard_focus_without_escape() {
     assert_ne!(h.ctx.memory(|m| m.focused()), focused, "pressing the document relinquishes Pages focus without Escape");
     sidebar_key(&mut h, Key::A, Modifiers::COMMAND);
     assert!(h.state().views[0].selected.is_empty(), "Ctrl+A now belongs to the viewer, not page thumbnails");
+}
+
+/// #576: full screen fills the screen with the page: a portrait page fits the screen's height
+/// edge to edge, with no margin above or below it, and sits centred across.
+#[test]
+fn full_screen_fills_the_screen_edge_to_edge() {
+    let mut h = harness(&[]);
+    h.key_press_modifiers(Modifiers::COMMAND, Key::L);
+    h.run_steps(6);
+    assert!(h.state().full_screen && h.state().views[0].fills_screen());
+    let vp = h.state().views[0].viewport_rect();
+    let r = rect(&h, 0).expect("page 1 on screen");
+    assert!((r.height() - vp.height()).abs() <= 1.0, "the page {r:?} spans the screen's height {vp:?}");
+    assert!((r.top() - vp.top()).abs() <= 1.0 && (r.bottom() - vp.bottom()).abs() <= 1.0, "no margin: {r:?} in {vp:?}");
+    assert!((r.center().x - vp.center().x).abs() <= 1.0, "centred across: {r:?} in {vp:?}");
+}
+
+/// With the page filling the screen there is no margin above it, and ↑ and the wheel still go
+/// back a page from its top, as ↓ and the wheel go forward from its bottom.
+#[test]
+fn full_screen_filling_the_screen_goes_back_with_up_and_the_wheel() {
+    let mut h = harness(&[]);
+    h.key_press_modifiers(Modifiers::COMMAND, Key::L);
+    h.run_steps(6);
+    assert!(h.state().views[0].fills_screen());
+    h.key_press(Key::End);
+    h.run_steps(6);
+    assert_eq!(h.state().views[0].current, 2);
+    h.key_press(Key::ArrowUp);
+    h.run_steps(6);
+    assert_eq!(h.state().views[0].current, 1, "↑ goes back a page");
+    let vp = h.state().views[0].viewport_rect();
+    h.hover_at(vp.center());
+    h.run_steps(2);
+    h.event(wheel(MouseWheelUnit::Line, 1.0, TouchPhase::Move));
+    h.run_steps(6);
+    assert_eq!(h.state().views[0].current, 0, "the wheel goes back a page");
+}
+
+/// #4273: with the "Full screen fills the screen with one page at a time" preference off, full
+/// screen keeps the page display it was entered from (continuous scrolling here), and Esc
+/// brings the window's display back.
+#[test]
+fn full_screen_keeps_continuous_scrolling_when_fill_is_off() {
+    let mut h = harness(&[("layout", "continuous"), ("zoom", "50"), ("full-screen-fill", "off")]);
+    h.run_steps(4);
+    h.key_press_modifiers(Modifiers::COMMAND, Key::L);
+    h.run_steps(6);
+    let v = &h.state().views[0];
+    assert!(h.state().full_screen && v.presenting() && !v.fills_screen());
+    assert!(v.continuous(), "still scrolling continuously");
+    assert!(rect(&h, 0).is_some() && rect(&h, 1).is_some(), "more than one page on screen");
+    assert!((v.zoom - 0.5).abs() < 1e-3, "the zoom stays: {}", v.zoom);
+    h.key_press(Key::Escape);
+    h.run_steps(4);
+    assert!(!h.state().full_screen && h.state().views[0].continuous());
+}
+
+/// #5302: Esc closes one thing at a time. In full screen with the find bar open, the first Esc
+/// closes the find bar and full screen stays; the next one leaves full screen (*Adobe Acrobat
+/// Help*, 2019, p. 248: in a form field, "Esc" deselects it and "Esc (press twice)" exits Full
+/// Screen mode).
+#[test]
+fn full_screen_esc_closes_the_find_bar_before_leaving() {
+    let mut h = harness(&[]);
+    h.key_press_modifiers(Modifiers::COMMAND, Key::L);
+    h.run_steps(6);
+    assert!(h.state().full_screen);
+    h.state_mut().views[0].open_find();
+    h.run_steps(2);
+    assert!(h.state().views[0].find.is_some());
+    h.key_press(Key::Escape);
+    h.run_steps(2);
+    assert!(h.state().views[0].find.is_none(), "the first Esc closes the find bar");
+    assert!(h.state().full_screen, "and full screen stays");
+    h.key_press(Key::Escape);
+    h.run_steps(2);
+    assert!(!h.state().full_screen, "the next Esc leaves full screen");
+}
+
+/// Full screen hides the Search panel, and a search shown there isn't the find bar: the first
+/// Esc leaves full screen, and the panel's search is still there afterwards.
+#[test]
+fn full_screen_esc_leaves_and_keeps_the_search_panels_search() {
+    let mut h = harness(&[]);
+    h.state_mut().set_option("panel", "search").unwrap();
+    h.state_mut().views[0].open_find();
+    h.state_mut().views[0].find.as_mut().expect("find opened").in_panel = true;
+    h.run_steps(2);
+    h.key_press_modifiers(Modifiers::COMMAND, Key::L);
+    h.run_steps(6);
+    assert!(h.state().full_screen);
+    h.key_press(Key::Escape);
+    h.run_steps(2);
+    assert!(!h.state().full_screen, "the first Esc leaves full screen");
+    assert!(h.state().views[0].find.is_some(), "and the Search panel's search stays");
+}
+
+/// When Esc doesn't leave full screen, it doesn't close the hidden Search panel's search either.
+#[test]
+fn full_screen_esc_that_stays_keeps_the_search_panels_search() {
+    let mut h = harness(&[("full-screen-escape", "off")]);
+    h.state_mut().set_option("panel", "search").unwrap();
+    h.state_mut().views[0].open_find();
+    h.state_mut().views[0].find.as_mut().expect("find opened").in_panel = true;
+    h.run_steps(2);
+    h.key_press_modifiers(Modifiers::COMMAND, Key::L);
+    h.run_steps(6);
+    h.key_press(Key::Escape);
+    h.run_steps(2);
+    assert!(h.state().full_screen, "Esc doesn't leave full screen");
+    assert!(h.state().views[0].find.is_some(), "and the Search panel's search stays");
+}
+
+/// With the Fill screen preference off, full screen keeps the reading position: half way down
+/// page 2, it is still half way down page 2 in full screen and again after leaving.
+#[test]
+fn full_screen_keeps_the_reading_position_when_fill_is_off() {
+    let mut h = harness(&[("layout", "continuous"), ("zoom", "200"), ("full-screen-fill", "off")]);
+    h.run_steps(4);
+    h.state_mut().views[0].goto = Some((1, 0.5));
+    h.run_steps(4);
+    let above = |h: &Harness<'static, PdfCraftApp>| {
+        let v = &h.state().views[0];
+        v.viewport_rect().top() - rect(h, 1).expect("page 2 on screen").top()
+    };
+    let before = above(&h);
+    assert!(before > 300.0, "page 2 starts well above the window's top: {before}");
+    h.key_press_modifiers(Modifiers::COMMAND, Key::L);
+    h.run_steps(6);
+    assert!(h.state().full_screen);
+    let full = above(&h);
+    assert!((full - before).abs() < 40.0, "full screen keeps the position: {full} vs {before}");
+    h.key_press(Key::Escape);
+    h.run_steps(6);
+    assert!(!h.state().full_screen);
+    let after = above(&h);
+    assert!((after - before).abs() < 40.0, "and so does leaving it: {after} vs {before}");
+}
+
+/// With the "Esc leaves full screen" preference off, Esc doesn't leave full screen and only
+/// Ctrl+L (⌘L) does (*Adobe Acrobat Help*, 2019, "Full Screen preferences", p. 69: "Escape Key
+/// Exits: Lets you exit Full-Screen mode by pressing the Esc key. If this option is not selected,
+/// you can exit by pressing Ctrl+L").
+#[test]
+fn full_screen_stays_on_esc_when_esc_does_not_leave_it() {
+    let mut h = harness(&[("full-screen-escape", "off")]);
+    h.key_press_modifiers(Modifiers::COMMAND, Key::L);
+    h.run_steps(6);
+    assert!(h.state().full_screen);
+    h.key_press(Key::Escape);
+    h.run_steps(2);
+    assert!(h.state().full_screen, "Esc doesn't leave full screen");
+    h.key_press_modifiers(Modifiers::COMMAND, Key::L);
+    h.run_steps(4);
+    assert!(!h.state().full_screen, "Ctrl+L / ⌘L leaves it");
+}
+
+/// From a form field being filled, the first Esc closes the field and the second leaves full
+/// screen: "Esc (press twice)" (*Adobe Acrobat Help*, 2019, "Options for working in forms",
+/// p. 248).
+#[test]
+fn full_screen_esc_from_a_field_closes_the_field_first() {
+    const FIELD: &[u8] = b"%PDF-1.7
+1 0 obj << /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R] >> >> endobj
+2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 300 400] >> endobj
+3 0 obj << /Type /Page /Parent 2 0 R /Annots [4 0 R] >> endobj
+4 0 obj << /Type /Annot /Subtype /Widget /FT /Tx /T (name) /Rect [50 100 250 140] /P 3 0 R /F 4 >> endobj
+trailer << /Root 1 0 R >>
+%%EOF";
+    let mut h = harness(&[]);
+    h.state_mut().open_bytes("field.pdf", None, FIELD.to_vec()).expect("opens");
+    h.run_steps(8);
+    h.key_press_modifiers(Modifiers::COMMAND, Key::L);
+    h.run_steps(6);
+    let n = h.state().views.len() - 1;
+    // Until page 1's raster is in, full screen veils it and the click reaches no field; on a slow
+    // machine that takes more frames than the six above.
+    for _ in 0..600 {
+        if h.state().views[n].presentation_settled() {
+            break;
+        }
+        h.run_steps(1);
+    }
+    assert!(h.state().views[n].presentation_settled(), "page 1 is shown");
+    let r = h.state().views[n].page_screen_rect(0).expect("page 1 on screen");
+    // One page only: the click can't turn away from the field.
+    click_with(&mut h, egui::pos2(r.left() + r.width() * 0.5, r.top() + r.height() * (400.0 - 120.0) / 400.0), Modifiers::NONE);
+    assert!(h.ctx.egui_wants_keyboard_input(), "the field is open for typing");
+    h.key_press(Key::Escape);
+    h.run_steps(4);
+    assert!(h.state().full_screen, "the first Esc closes the field only");
+    assert!(!h.ctx.egui_wants_keyboard_input(), "the field is closed");
+    h.key_press(Key::Escape);
+    h.run_steps(4);
+    assert!(!h.state().full_screen, "the second Esc leaves full screen");
+}
+
+/// Full screen shows no notice bar above the page (a form's "interactive form fields" notice, here),
+/// so a page filling the screen is whole on it; the bar is back on leaving.
+#[test]
+fn full_screen_hides_the_notice_bar_and_the_page_fits_whole() {
+    let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_eframe(|_cc| {
+        let mut app = PdfCraftApp::new();
+        app.set_option("language", "en").unwrap();
+        app.open_bytes("form.pdf", None, include_bytes!("../data/form.pdf").to_vec()).expect("opens");
+        app.set_option("left", "closed").unwrap();
+        app.set_option("panel", "none").unwrap();
+        app
+    });
+    h.run_steps(8);
+    let notice = |h: &Harness<'static, PdfCraftApp>| h.query_by_label_contains("interactive form fields").is_some();
+    assert!(notice(&h), "the form notice shows in the window");
+    h.key_press_modifiers(Modifiers::COMMAND, Key::L);
+    h.run_steps(6);
+    assert!(h.state().full_screen && !notice(&h), "no notice bar in full screen");
+    let vp = h.state().views[0].viewport_rect();
+    let r = rect(&h, 0).expect("page 1 on screen");
+    assert!(r.top() >= vp.top() - 1.0 && r.bottom() <= vp.bottom() + 1.0, "the page {r:?} is whole in {vp:?}");
+    h.key_press(Key::Escape);
+    h.run_steps(4);
+    assert!(notice(&h), "the notice is back after full screen");
 }
 
 /// Delete over the Pages panel with a menu of the menu bar open is the menu's, and the Escape that

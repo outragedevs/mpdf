@@ -22,21 +22,63 @@ fn media(d: &Dict) -> Vec<f64> {
 
 /// A tiny PNG: 4×2 RGBA with one transparent pixel, 144 dpi.
 fn png_bytes(alpha: bool) -> Vec<u8> {
-    let mut out = Vec::new();
-    {
-        let mut enc = png::Encoder::new(&mut out, 4, 2);
-        enc.set_color(if alpha { png::ColorType::Rgba } else { png::ColorType::Rgb });
-        enc.set_depth(png::BitDepth::Eight);
-        enc.set_pixel_dims(Some(png::PixelDimensions { xppu: 5669, yppu: 5669, unit: png::Unit::Meter }));
-        let mut w = enc.write_header().unwrap();
-        let n = if alpha { 4 } else { 3 };
-        let mut data = vec![200u8; 8 * n];
-        if alpha {
-            data[3] = 0;
-        }
-        w.write_image_data(&data).unwrap();
+    let layout = if alpha { craft_image_codecs::ChannelLayout::Rgba } else { craft_image_codecs::ChannelLayout::Rgb };
+    let n = if alpha { 4 } else { 3 };
+    let mut data = vec![200u8; 8 * n];
+    if alpha {
+        data[3] = 0;
     }
-    out
+    let mut img = craft_image_codecs::Image::from_u8(4, 2, layout, data).unwrap();
+    img.meta.dpi = Some((144.0, 144.0));
+    craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap()
+}
+
+/// A 16-bit PNG is embedded at eight bits, its samples' high bytes, colour and transparency
+/// alike, and so is a 16-bit TIFF.
+#[test]
+fn sixteen_bit_images_are_embedded_as_their_high_bytes() {
+    use craft_image_codecs::{ChannelLayout, EncodeOptions, Format, Image, SampleType};
+    // Two pixels: the high and low bytes differ, so taking the wrong one shows.
+    let rgba: [u16; 8] = [0x1234, 0x5678, 0x9ABC, 0x00FF, 0xFEDC, 0xBA98, 0x7654, 0xFF00];
+    let png =
+        craft_image_codecs::encode(&Image::from_u16(2, 1, ChannelLayout::Rgba, &rgba).unwrap(), Format::Png, &EncodeOptions::default()).unwrap();
+    // The fixture is what it is meant to be: the decoder hands out 16-bit samples.
+    assert_eq!(craft_image_codecs::decode(&png).unwrap().sample_type(), SampleType::U16);
+    let grey: [u16; 2] = [0x1234, 0xFEDC];
+    let tiff =
+        craft_image_codecs::encode(&Image::from_u16(2, 1, ChannelLayout::Gray, &grey).unwrap(), Format::Tiff, &EncodeOptions::default()).unwrap();
+    assert_eq!(craft_image_codecs::decode(&tiff).unwrap().sample_type(), SampleType::U16);
+
+    let doc = reopen(&from_images(&[("deep.png".into(), png), ("deep.tif".into(), tiff)]).unwrap());
+    let image = image_stream(&doc, 0);
+    assert_eq!(image.dict.int(b"BitsPerComponent"), Some(8));
+    assert_eq!(image.decoded().unwrap(), [0x12, 0x56, 0x9A, 0xFE, 0xBA, 0x76]);
+    let Object::Stream(mask) = (*doc.resolve(image.dict.get(b"SMask").unwrap())).clone() else { panic!("no soft mask") };
+    assert_eq!(mask.decoded().unwrap(), [0x00, 0xFF]);
+    let image = image_stream(&doc, 1);
+    assert_eq!((image.dict.int(b"BitsPerComponent"), image.decoded().unwrap()), (Some(8), vec![0x12, 0xFE]));
+}
+
+/// Sixteen-bit samples become eight-bit ones in one buffer of exactly their number, asked for
+/// fallibly and filled from the decoder's own. They were copied whole first (a second buffer
+/// as large as the decoded picture) and the eight-bit buffer was collected after that, both
+/// past the decoder's limit and both aborting the process when the memory isn't there.
+#[test]
+fn sixteen_bit_samples_are_narrowed_without_a_copy_of_them() {
+    use craft_image_codecs::{ChannelLayout, Image};
+    let deep = Image::from_u16(3, 1, ChannelLayout::Gray, &[0x0102, 0xA0B0, 0xFFFF]).unwrap();
+    let Ok(std::borrow::Cow::Owned(narrow)) = eight_bit_samples(&deep) else { panic!("16-bit samples are narrowed") };
+    assert_eq!((narrow.as_slice(), narrow.capacity()), (&[0x01, 0xA0, 0xFF][..], 3), "the high bytes, in a buffer of their size");
+    // Eight-bit samples are the decoder's own, not a copy.
+    let plain = Image::from_u8(3, 1, ChannelLayout::Gray, vec![1, 2, 3]).unwrap();
+    assert!(matches!(eight_bit_samples(&plain), Ok(std::borrow::Cow::Borrowed([1, 2, 3]))));
+    // Other samples are refused, not misread.
+    let float = Image::from_f32(1, 1, ChannelLayout::Gray, &[0.5]).unwrap();
+    assert_eq!(eight_bit_samples(&float).err(), Some(SampleError::Unsupported));
+    // No import path copies the decoded samples out before narrowing them: the accessor that
+    // does allocates a second buffer of the decoded size, infallibly.
+    let code = include_str!("lib.rs");
+    assert!(!code.contains(".to_u16_samples()"), "16-bit samples are read through `eight_bit_samples`");
 }
 
 /// A minimal baseline JPEG header (SOI, JFIF at 300 dpi, SOF0 3×2 RGB, EOI). Only the headers
@@ -288,28 +330,43 @@ fn image_of(doc: &Document, page: usize) -> Dict {
 
 #[test]
 fn bmp_gif_and_multi_page_tiff_images() {
-    use image::{ImageEncoder, Rgba, RgbaImage};
     // BMP: 3×2 opaque colour.
-    let mut bmp = Vec::new();
-    image::codecs::bmp::BmpEncoder::new(&mut bmp).write_image(&[10, 20, 30].repeat(6), 3, 2, image::ExtendedColorType::Rgb8).unwrap();
+    let bmp_img = craft_image_codecs::Image::from_u8(3, 2, craft_image_codecs::ChannelLayout::Rgb, [10, 20, 30].repeat(6)).unwrap();
+    let bmp = craft_image_codecs::encode(&bmp_img, craft_image_codecs::Format::Bmp, &craft_image_codecs::EncodeOptions::default()).unwrap();
     // GIF: 2×2 with a transparent pixel.
-    let mut gif = Vec::new();
-    {
-        let mut img = RgbaImage::from_pixel(2, 2, Rgba([255, 0, 0, 255]));
-        img.put_pixel(0, 0, Rgba([0, 0, 0, 0]));
-        let mut enc = image::codecs::gif::GifEncoder::new(&mut gif);
-        enc.encode(img.as_raw(), 2, 2, image::ExtendedColorType::Rgba8).unwrap();
-    }
+    let gif_img = craft_image_codecs::Image::from_u8(
+        2,
+        2,
+        craft_image_codecs::ChannelLayout::Rgba,
+        vec![0, 0, 0, 0, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255],
+    )
+    .unwrap();
+    let gif = craft_image_codecs::encode(&gif_img, craft_image_codecs::Format::Gif, &craft_image_codecs::EncodeOptions::default()).unwrap();
     // TIFF: two 8-bit gray pages, one at 144 dpi and one of only black and white.
-    let mut tif = std::io::Cursor::new(Vec::new());
-    {
-        let mut enc = tiff::encoder::TiffEncoder::new(&mut tif).unwrap();
-        let mut im = enc.new_image::<tiff::encoder::colortype::Gray8>(4, 2).unwrap();
-        im.resolution(tiff::tags::ResolutionUnit::Inch, tiff::encoder::Rational { n: 144, d: 1 });
-        im.write_data(&[128; 8]).unwrap();
-        enc.write_image::<tiff::encoder::colortype::Gray8>(2, 2, &[0, 255, 255, 0]).unwrap();
-    }
-    let doc = from_images(&[("a.bmp".into(), bmp), ("b.gif".into(), gif), ("scan.tif".into(), tif.into_inner())]).unwrap();
+    let tif = {
+        let w = craft_tiff::TiffWriter::new(craft_tiff::ByteOrder::Little, false);
+        let mut p1 = craft_tiff::IfdBuilder::new()
+            .with(craft_tiff::tags::IMAGE_WIDTH, craft_tiff::Value::Long(vec![4]))
+            .with(craft_tiff::tags::IMAGE_LENGTH, craft_tiff::Value::Long(vec![2]))
+            .with(craft_tiff::tags::BITS_PER_SAMPLE, craft_tiff::Value::Short(vec![8]))
+            .with(craft_tiff::tags::COMPRESSION, craft_tiff::Value::Short(vec![1]))
+            .with(craft_tiff::tags::PHOTOMETRIC, craft_tiff::Value::Short(vec![1]))
+            .with(craft_tiff::tags::SAMPLES_PER_PIXEL, craft_tiff::Value::Short(vec![1]))
+            .with(craft_tiff::tags::RESOLUTION_UNIT, craft_tiff::Value::Short(vec![2]))
+            .with(craft_tiff::tags::X_RESOLUTION, craft_tiff::Value::Rational(vec![(144, 1)]))
+            .with(craft_tiff::tags::Y_RESOLUTION, craft_tiff::Value::Rational(vec![(144, 1)]));
+        p1.set_image(craft_tiff::ImageData::Strips { rows_per_strip: 2, strips: vec![vec![128; 8]] });
+        let mut p2 = craft_tiff::IfdBuilder::new()
+            .with(craft_tiff::tags::IMAGE_WIDTH, craft_tiff::Value::Long(vec![2]))
+            .with(craft_tiff::tags::IMAGE_LENGTH, craft_tiff::Value::Long(vec![2]))
+            .with(craft_tiff::tags::BITS_PER_SAMPLE, craft_tiff::Value::Short(vec![8]))
+            .with(craft_tiff::tags::COMPRESSION, craft_tiff::Value::Short(vec![1]))
+            .with(craft_tiff::tags::PHOTOMETRIC, craft_tiff::Value::Short(vec![1]))
+            .with(craft_tiff::tags::SAMPLES_PER_PIXEL, craft_tiff::Value::Short(vec![1]));
+        p2.set_image(craft_tiff::ImageData::Strips { rows_per_strip: 2, strips: vec![vec![0, 255, 255, 0]] });
+        w.write(&[p1, p2]).unwrap()
+    };
+    let doc = from_images(&[("a.bmp".into(), bmp), ("b.gif".into(), gif), ("scan.tif".into(), tif)]).unwrap();
     let doc = reopen(&doc);
     assert_eq!(pages(&doc).len(), 4, "one page per BMP and GIF, two for the TIFF");
     assert_eq!(media(&pages(&doc)[0]), [0.0, 0.0, 3.0, 2.0]);
@@ -324,10 +381,9 @@ fn bmp_gif_and_multi_page_tiff_images() {
 /// the intact file, not shifted by the header bytes.
 #[test]
 fn a_bmp_with_a_zero_pixel_offset_is_placed_like_the_intact_file() {
-    use image::ImageEncoder;
-    let mut bmp = Vec::new();
     let pixels: Vec<u8> = (0..18).map(|i| i * 13).collect();
-    image::codecs::bmp::BmpEncoder::new(&mut bmp).write_image(&pixels, 3, 2, image::ExtendedColorType::Rgb8).unwrap();
+    let bmp_img = craft_image_codecs::Image::from_u8(3, 2, craft_image_codecs::ChannelLayout::Rgb, pixels).unwrap();
+    let bmp = craft_image_codecs::encode(&bmp_img, craft_image_codecs::Format::Bmp, &craft_image_codecs::EncodeOptions::default()).unwrap();
     let mut zero = bmp.clone();
     zero[10..14].copy_from_slice(&0u32.to_le_bytes());
     let samples = |data: Vec<u8>| {
@@ -417,18 +473,39 @@ fn a_small_png_claiming_a_large_frame_is_refused_before_zero_filling() {
 }
 
 /// Likewise a PNG: the png crate's limits don't cover the frame buffer, which its header sizes
+fn png_crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in data {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+fn push_png_chunk(out: &mut Vec<u8>, kind: [u8; 4], data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    let start = out.len();
+    out.extend_from_slice(&kind);
+    out.extend_from_slice(data);
+    let crc = png_crc32(&out[start..]);
+    out.extend_from_slice(&crc.to_be_bytes());
+}
+
 /// (60000x60000 RGBA is 14.4 GB). Refused before anything is allocated, not after.
 #[test]
 fn a_png_claiming_enormous_dimensions_is_refused() {
-    let mut png = Vec::new();
-    {
-        let mut enc = png::Encoder::new(&mut png, 60_000, 60_000);
-        enc.set_color(png::ColorType::Rgba);
-        enc.set_depth(png::BitDepth::Eight);
-        let mut w = enc.write_header().unwrap();
-        // A zlib stream holding one zero byte: far too little data, but a well-formed start.
-        w.write_chunk(png::chunk::IDAT, &[0x78, 0x01, 0x01, 0x01, 0x00, 0xFE, 0xFF, 0x00, 0x00, 0x01, 0x00, 0x01]).unwrap();
-    }
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&60_000u32.to_be_bytes());
+    ihdr.extend_from_slice(&60_000u32.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+    push_png_chunk(&mut png, *b"IHDR", &ihdr);
+    // A zlib stream holding one zero byte: far too little data, but a well-formed start.
+    push_png_chunk(&mut png, *b"IDAT", &[0x78, 0x01, 0x01, 0x01, 0x00, 0xFE, 0xFF, 0x00, 0x00, 0x01, 0x00, 0x01]);
+    push_png_chunk(&mut png, *b"IEND", &[]);
     match from_images(&[("huge.png".into(), png)]) {
         Err(CreateError::Image(_, m)) => assert!(m.contains("too large"), "{m}"),
         other => panic!("expected a refusal, got {:?}", other.map(|_| ())),
@@ -446,11 +523,10 @@ fn images_export_as_jpeg_unchanged_and_others_as_png() {
     assert_eq!(kinds, [(0, "png", 4, 2), (1, "jpg", 3, 2), (2, "png", 4, 2)]);
     assert_eq!(out.images[1].data, jpeg_bytes(), "JPEG data is written as is");
     // The PNG round-trips the pixels, with the soft mask as alpha.
-    let dec = png::Decoder::new(std::io::Cursor::new(out.images[0].data.clone()));
-    let mut r = dec.read_info().unwrap();
-    let mut buf = vec![0; r.output_buffer_size().unwrap()];
-    let info = r.next_frame(&mut buf).unwrap();
-    assert_eq!(info.color_type, png::ColorType::Rgba);
+    let img = craft_image_codecs::decode_as_with(craft_image_codecs::Format::Png, &out.images[0].data, &craft_image_codecs::DecodeOptions::default())
+        .unwrap();
+    assert_eq!(img.layout(), craft_image_codecs::ChannelLayout::Rgba);
+    let buf = img.as_u8().unwrap();
     assert_eq!(&buf[..8], &[200, 200, 200, 0, 200, 200, 200, 200]);
     // Pages filter; small images can be left out.
     assert_eq!(extract_images(&doc, &[2], 0).images.len(), 1);
@@ -482,10 +558,9 @@ fn indexed_and_one_bit_images_decode() {
     );
     doc.set(r, Object::Stream(Stream::from_raw(d, vec![0b0101_0000])));
     let out = extract_images(&doc, &[0], 0);
-    let dec = png::Decoder::new(std::io::Cursor::new(out.images[0].data.clone()));
-    let mut rd = dec.read_info().unwrap();
-    let mut buf = vec![0; rd.output_buffer_size().unwrap()];
-    rd.next_frame(&mut buf).unwrap();
+    let img = craft_image_codecs::decode_as_with(craft_image_codecs::Format::Png, &out.images[0].data, &craft_image_codecs::DecodeOptions::default())
+        .unwrap();
+    let buf = img.as_u8().unwrap();
     assert_eq!(&buf[..12], &[255, 0, 0, 0, 0, 255, 255, 0, 0, 0, 0, 255]);
 }
 
@@ -570,14 +645,10 @@ fn source_kind_tells_pdfs_images_and_text_apart() {
 /// BigTIFF (version 43, used for large scans) is detected and converted like a classic TIFF.
 #[test]
 fn bigtiff_images_become_pages() {
-    let mut tif = std::io::Cursor::new(Vec::new());
-    {
-        let mut enc = tiff::encoder::TiffEncoder::new_big(&mut tif).unwrap();
-        let mut im = enc.new_image::<tiff::encoder::colortype::Gray8>(4, 2).unwrap();
-        im.resolution(tiff::tags::ResolutionUnit::Inch, tiff::encoder::Rational { n: 144, d: 1 });
-        im.write_data(&[128; 8]).unwrap();
-    }
-    let tif = tif.into_inner();
+    let mut img = craft_image_codecs::Image::from_u8(4, 2, craft_image_codecs::ChannelLayout::Gray, vec![128; 8]).unwrap();
+    img.meta.dpi = Some((144.0, 144.0));
+    let opts = craft_image_codecs::EncodeOptions { tiff_bigtiff: true, ..Default::default() };
+    let tif = craft_image_codecs::encode(&img, craft_image_codecs::Format::Tiff, &opts).unwrap();
     assert!(tif.starts_with(b"II+\0"), "the encoder wrote a BigTIFF");
     assert_eq!(source_kind("scan.tif", &tif), Some(SourceKind::Image));
     let doc = reopen(&from_images(&[("scan.tif".into(), tif)]).unwrap());
@@ -726,7 +797,7 @@ fn jpeg_fill_bytes_and_metadata_after_frame_are_preserved() {
     assert!(image.contains(b"Decode"), "APP14 after SOF still inverts CMYK");
     assert_eq!(extract_images(&doc, &[0], 0).images[0].data, bytes);
 
-    let embedded = jpeg("density.jpg", &jpeg_frame_first(jpeg_bytes())).unwrap();
+    let embedded = jpeg("density.jpg", &jpeg_frame_first(jpeg_bytes()), Default::default()).unwrap();
     assert_eq!(embedded.px, (3, 2));
     assert_eq!(embedded.dpi, (300.0, 300.0), "JFIF after SOF is read");
 
@@ -745,9 +816,20 @@ fn jpeg_segment_scan_stops_at_sos_or_eoi() {
         // Neither marker needs a segment length to stop metadata scanning. The trailing
         // invalid APP2 would fail if entropy data or bytes after EOI were walked.
         bytes.extend_from_slice(&[0xFF, 0xFF, marker, 0xFF, 0xE2, 0, 1]);
-        let embedded = jpeg("boundary.jpg", &bytes).unwrap();
-        assert_eq!(embedded.icc, Some(profile.clone()));
-        assert_eq!(embedded.px, (3, 2));
+        let probe = probe_jpeg(&bytes).unwrap();
+        assert_eq!(probe.icc, Some(profile.clone()));
+        assert_eq!((probe.width, probe.height), (3, 2));
+        let embedded = jpeg("boundary.jpg", &bytes, Default::default());
+        if marker == 0xD9 {
+            // What follows the end of the image is left behind, whatever it is.
+            let embedded = embedded.unwrap();
+            assert_eq!((embedded.icc, embedded.px), (Some(profile.clone()), (3, 2)));
+            assert!(embedded.data.ends_with(&[0xFF, 0xFF, 0xD9]));
+        } else {
+            // A scan header that runs past the end of the file has no picture after it, and
+            // nobody can say what its bytes are: they are not embedded.
+            assert!(embedded.is_err());
+        }
     }
 }
 
@@ -757,7 +839,7 @@ fn jpeg_segment_scan_rejects_truncated_or_invalid_lengths() {
         let mut bytes = jpeg_bytes();
         bytes.truncate(bytes.len() - 2);
         bytes.extend_from_slice(tail);
-        assert!(jpeg("truncated.jpg", &bytes).is_err(), "tail: {tail:?}");
+        assert!(jpeg("truncated.jpg", &bytes, Default::default()).is_err(), "tail: {tail:?}");
     }
 }
 
@@ -768,15 +850,9 @@ fn embedded_icc_profiles_tag_the_image_colour_space() {
     let jpeg = cmyk_jpeg_bytes(&cmyk);
     let rgb = icc_profile(b"RGB ");
     let png = {
-        let mut out = Vec::new();
-        let mut info = png::Info::with_size(2, 1);
-        info.color_type = png::ColorType::Rgb;
-        info.bit_depth = png::BitDepth::Eight;
-        info.icc_profile = Some(rgb.clone().into());
-        let mut w = png::Encoder::with_info(&mut out, info).unwrap().write_header().unwrap();
-        w.write_image_data(&[10, 20, 30, 40, 50, 60]).unwrap();
-        w.finish().unwrap();
-        out
+        let mut img = craft_image_codecs::Image::from_u8(2, 1, craft_image_codecs::ChannelLayout::Rgb, vec![10, 20, 30, 40, 50, 60]).unwrap();
+        img.icc = Some(rgb.clone());
+        craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap()
     };
     let doc = reopen(&from_images(&[("a.jpg".into(), jpeg.clone()), ("b.jpg".into(), jpeg.clone()), ("c.png".into(), png)]).unwrap());
     let (n, alt, data, first) = icc_of(&doc, &image_of(&doc, 0)).expect("the CMYK JPEG is ICC-tagged");
@@ -845,20 +921,9 @@ fn exported_rgba(doc: &Document) -> (&'static str, Vec<u8>) {
     let out = extract_images(doc, &[0], 0);
     assert!(out.skipped.is_empty(), "{:?}", out.skipped);
     let img = &out.images[0];
-    if img.extension == "jpg" {
-        return ("jpg", image::load_from_memory(&img.data).unwrap().into_rgba8().into_raw());
-    }
-    let dec = png::Decoder::new(std::io::Cursor::new(img.data.clone()));
-    let mut r = dec.read_info().unwrap();
-    let mut buf = vec![0; r.output_buffer_size().unwrap()];
-    let info = r.next_frame(&mut buf).unwrap();
-    buf.truncate(info.buffer_size());
-    let rgba = match info.color_type {
-        png::ColorType::Rgba => buf,
-        png::ColorType::Rgb => buf.as_chunks::<3>().0.iter().flat_map(|c| [c[0], c[1], c[2], 255]).collect(),
-        other => panic!("unexpected {other:?}"),
-    };
-    ("png", rgba)
+    let ext = if img.extension == "jpg" { "jpg" } else { "png" };
+    let decoded = craft_image_codecs::decode(&img.data).unwrap().to_rgba8();
+    (ext, decoded)
 }
 
 fn alphas(rgba: &[u8]) -> Vec<u8> {
@@ -867,9 +932,9 @@ fn alphas(rgba: &[u8]) -> Vec<u8> {
 
 /// A 4×2 grey JPEG (mid grey).
 fn real_jpeg() -> Vec<u8> {
-    let mut out = Vec::new();
-    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 95).encode(&[128u8; 8], 4, 2, image::ExtendedColorType::L8).unwrap();
-    out
+    let img = craft_image_codecs::Image::from_u8(4, 2, craft_image_codecs::ChannelLayout::Gray, vec![128u8; 8]).unwrap();
+    let opts = craft_image_codecs::EncodeOptions { jpeg_quality: 95, ..Default::default() };
+    craft_image_codecs::encode(&img, craft_image_codecs::Format::Jpeg, &opts).unwrap()
 }
 
 #[test]
@@ -1106,12 +1171,8 @@ fn indexed_image_export_clamps_samples_to_hival() {
 }
 
 fn exported_png_pixels(bytes: &[u8]) -> Vec<u8> {
-    let decoder = png::Decoder::new(std::io::Cursor::new(bytes));
-    let mut reader = decoder.read_info().unwrap();
-    let mut pixels = vec![0; reader.output_buffer_size().unwrap()];
-    let info = reader.next_frame(&mut pixels).unwrap();
-    pixels.truncate(info.buffer_size());
-    pixels
+    let img = craft_image_codecs::decode_as_with(craft_image_codecs::Format::Png, bytes, &craft_image_codecs::DecodeOptions::default()).unwrap();
+    img.as_u8().unwrap().to_vec()
 }
 
 fn indexed_export_fixture(
@@ -1408,24 +1469,37 @@ fn lossless_decode_falls_back_to_the_default_mapping_when_malformed() {
 /// An 8×8 baseline JPEG of one flat colour with four components, stored as `samples`, and an
 /// Adobe APP14 segment with `transform` (0: CMYK, 2: YCCK).
 fn flat_four_component_jpeg(samples: [u8; 4], transform: u8) -> Vec<u8> {
+    flat_jpeg(&samples, Some(transform))
+}
+
+/// An 8×8 baseline JPEG of one flat colour, stored as `samples` (one for each component, which
+/// are numbered from 1), with an Adobe APP14 segment with the transform `adobe` if any.
+fn flat_jpeg(samples: &[u8], adobe: Option<u8>) -> Vec<u8> {
     fn put(bits: &mut Vec<bool>, value: u32, n: u32) {
         bits.extend((0..n).rev().map(|i| value >> i & 1 == 1));
     }
+    let n = samples.len() as u8;
     let mut v = vec![0xFF, 0xD8];
-    v.extend_from_slice(&[0xFF, 0xEE, 0, 14, b'A', b'd', b'o', b'b', b'e', 0, 100, 0, 0, 0, 0, transform]);
+    if let Some(transform) = adobe {
+        v.extend_from_slice(&[0xFF, 0xEE, 0, 14, b'A', b'd', b'o', b'b', b'e', 0, 100, 0, 0, 0, 0, transform]);
+    }
     v.extend_from_slice(&[0xFF, 0xDB, 0, 67, 0]);
     v.extend_from_slice(&[1; 64]);
-    v.extend_from_slice(&[0xFF, 0xC0, 0, 20, 8, 0, 8, 0, 8, 4]);
-    for id in 1..=4 {
+    v.extend_from_slice(&[0xFF, 0xC0, 0, 8 + 3 * n, 8, 0, 8, 0, 8, n]);
+    for id in 1..=n {
         v.extend_from_slice(&[id, 0x11, 0]);
     }
     // DC table: categories 0 to 11 with four-bit codes equal to the category. AC table: EOB, "0".
     v.extend_from_slice(&[0xFF, 0xC4, 0, 31, 0x00, 0, 0, 0, 12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
     v.extend(0..12u8);
     v.extend_from_slice(&[0xFF, 0xC4, 0, 20, 0x10, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
-    v.extend_from_slice(&[0xFF, 0xDA, 0, 14, 4, 1, 0, 2, 0, 3, 0, 4, 0, 0, 63, 0]);
+    v.extend_from_slice(&[0xFF, 0xDA, 0, 6 + 2 * n, n]);
+    for id in 1..=n {
+        v.extend_from_slice(&[id, 0]);
+    }
+    v.extend_from_slice(&[0, 63, 0]);
     let mut bits = Vec::new();
-    for s in samples {
+    for &s in samples {
         // With every quantiser 1, a flat block's DC coefficient is 8 × (sample − 128).
         let dc = (i32::from(s) - 128) * 8;
         let category = 32 - dc.unsigned_abs().leading_zeros();
@@ -1483,19 +1557,49 @@ fn cmyk_and_ycck_jpegs_export_in_the_colours_the_page_shows() {
 /// A 60 x 20 JPEG at `dpi` x 72 dpi, tagged with EXIF `orientation` (6: shown turned 90 degrees
 /// clockwise).
 pub(crate) fn phone_jpeg(orientation: u8, dpi: u16) -> Vec<u8> {
-    use image::codecs::jpeg::{JpegEncoder, PixelDensity, PixelDensityUnit};
-    let mut jpeg = Vec::new();
-    let mut encoder = JpegEncoder::new(&mut jpeg);
-    encoder.set_pixel_density(PixelDensity { density: (dpi, 72), unit: PixelDensityUnit::Inches });
-    encoder.encode_image(&image::RgbImage::from_pixel(60, 20, image::Rgb([20, 20, 20]))).unwrap();
+    oriented_jpeg(craft_image_codecs::ChannelLayout::Rgb, orientation, dpi)
+}
+
+/// [`phone_jpeg`] with the samples of `layout` (grey, RGB or CMYK).
+pub(crate) fn oriented_jpeg(layout: craft_image_codecs::ChannelLayout, orientation: u8, dpi: u16) -> Vec<u8> {
+    let image = craft_image_codecs::Image::from_u8(60, 20, layout, vec![20; 60 * 20 * layout.channels()]).unwrap();
+    let jpeg = craft_image_codecs::encode(&image, craft_image_codecs::Format::Jpeg, &craft_image_codecs::EncodeOptions::default()).unwrap();
     let mut exif = b"Exif\0\0II\x2a\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0".to_vec();
     exif.extend_from_slice(&[orientation, 0, 0, 0, 0, 0, 0, 0]);
     let mut out = jpeg[..2].to_vec();
+    // JFIF APP0 with pixel density in inches (`dpi` x 72 dpi).
+    out.extend_from_slice(&[0xff, 0xe0, 0x00, 0x10]);
+    out.extend_from_slice(b"JFIF\0\x01\x01\x01");
+    out.extend_from_slice(&dpi.to_be_bytes());
+    out.extend_from_slice(&72u16.to_be_bytes());
+    out.extend_from_slice(&[0, 0]);
     out.extend_from_slice(&[0xff, 0xe1]);
     out.extend_from_slice(&((exif.len() + 2) as u16).to_be_bytes());
     out.extend_from_slice(&exif);
     out.extend_from_slice(&jpeg[2..]);
     out
+}
+
+#[test]
+fn a_turned_jpeg_keeps_its_size_on_the_page_in_every_colour_model() {
+    // A four-component JPEG has no JFIF header, so the turned bytes cannot say their density:
+    // the page came out at 72 dpi, 20 x 60 pt instead of 20 x 30 pt.
+    use craft_image_codecs::ChannelLayout::{Cmyk, Gray, Rgb};
+    for (layout, space) in [(Gray, "DeviceGray"), (Rgb, "DeviceRGB"), (Cmyk, "DeviceCMYK")] {
+        let photo = oriented_jpeg(layout, 6, 144);
+        let doc = reopen(&from_images(&[("photo.jpg".into(), photo)]).unwrap());
+        let m = media(&pages(&doc)[0]);
+        assert!((m[2] - 20.0).abs() < 0.01 && (m[3] - 30.0).abs() < 0.01, "{space}: {m:?}");
+        let img = image_of(&doc, 0);
+        assert_eq!((img.int(b"Width"), img.int(b"Height")), (Some(20), Some(60)), "{space}");
+        assert_eq!(img.name(b"ColorSpace"), Some(space.as_bytes()), "{space}");
+        // Nothing but the pixels came along: no EXIF block, not even one made for the density.
+        let saved = write_full(&doc, &SaveOptions::default()).unwrap();
+        assert!(saved.windows(4).any(|w| w == [0xFF, 0xD8, 0xFF, if layout == Cmyk { 0xEE } else { 0xE0 }]), "{space}: the JPEG is stored as it is");
+        for private in [&b"Exif\0\0"[..], b"http://ns.adobe.com/xap/1.0/"] {
+            assert!(!saved.windows(private.len()).any(|w| w == private), "{space}: {private:?}");
+        }
+    }
 }
 
 #[test]
@@ -1573,15 +1677,34 @@ fn a_one_bit_tiff_is_stored_as_group_4() {
 
 /// A TIFF of `pages` 64×64 gray pages, then (with `unreadable`) one whose samples Create can't read.
 fn gray_tiff(pages: usize, unreadable: bool) -> Vec<u8> {
-    let mut tif = std::io::Cursor::new(Vec::new());
-    let mut enc = tiff::encoder::TiffEncoder::new(&mut tif).unwrap();
+    let mut ifds = Vec::with_capacity(pages + usize::from(unreadable));
     for _ in 0..pages {
-        enc.write_image::<tiff::encoder::colortype::Gray8>(64, 64, &[128; 64 * 64]).unwrap();
+        let mut ifd = craft_tiff::IfdBuilder::new()
+            .with(craft_tiff::tags::IMAGE_WIDTH, craft_tiff::Value::Long(vec![64]))
+            .with(craft_tiff::tags::IMAGE_LENGTH, craft_tiff::Value::Long(vec![64]))
+            .with(craft_tiff::tags::BITS_PER_SAMPLE, craft_tiff::Value::Short(vec![8]))
+            .with(craft_tiff::tags::COMPRESSION, craft_tiff::Value::Short(vec![1]))
+            .with(craft_tiff::tags::PHOTOMETRIC, craft_tiff::Value::Short(vec![1]))
+            .with(craft_tiff::tags::SAMPLES_PER_PIXEL, craft_tiff::Value::Short(vec![1]));
+        ifd.set_image(craft_tiff::ImageData::Strips { rows_per_strip: 64, strips: vec![vec![128; 64 * 64]] });
+        ifds.push(ifd);
     }
     if unreadable {
-        enc.write_image::<tiff::encoder::colortype::RGB32Float>(1, 1, &[0.5; 3]).unwrap();
+        // 32-bit IEEE float RGB (SampleFormat = 3), unreadable by Create.
+        let mut ifd = craft_tiff::IfdBuilder::new()
+            .with(craft_tiff::tags::IMAGE_WIDTH, craft_tiff::Value::Long(vec![1]))
+            .with(craft_tiff::tags::IMAGE_LENGTH, craft_tiff::Value::Long(vec![1]))
+            .with(craft_tiff::tags::BITS_PER_SAMPLE, craft_tiff::Value::Short(vec![32, 32, 32]))
+            .with(craft_tiff::tags::COMPRESSION, craft_tiff::Value::Short(vec![1]))
+            .with(craft_tiff::tags::PHOTOMETRIC, craft_tiff::Value::Short(vec![2]))
+            .with(craft_tiff::tags::SAMPLES_PER_PIXEL, craft_tiff::Value::Short(vec![3]))
+            .with(craft_tiff::tags::SAMPLE_FORMAT, craft_tiff::Value::Short(vec![3, 3, 3]));
+        let f = 0.5f32.to_le_bytes();
+        let px: Vec<u8> = [f, f, f].concat();
+        ifd.set_image(craft_tiff::ImageData::Strips { rows_per_strip: 1, strips: vec![px] });
+        ifds.push(ifd);
     }
-    tif.into_inner()
+    craft_tiff::TiffWriter::new(craft_tiff::ByteOrder::Little, false).write(&ifds).unwrap()
 }
 
 /// Many small IFDs can each decode to a large page: the pages a TIFF keeps in memory together
@@ -1594,6 +1717,378 @@ fn tiff_pages_are_decoded_within_a_total_budget() {
     let tif = gray_tiff(1, true);
     let mut doc = Document::new_empty();
     assert!(image_xobject(&mut doc, "t.tif", &tif).is_ok(), "the unreadable last page is never decoded");
+}
+
+/// A TIFF whose list of directories ends in damage (the last directory's link points past the end
+/// of the file, or back at the first directory) still lists its leading pages. Converting only
+/// those would lose the rest silently: the whole file is refused, with the count that was read.
+/// Placing it as one picture reads only the first page, which is intact.
+#[test]
+fn a_tiff_with_a_damaged_page_list_is_refused_instead_of_cut_short() {
+    let intact = gray_tiff(2, false);
+    let info = craft_image_codecs::tiff_info(&intact).unwrap();
+    assert!(info.complete);
+    let (first, last) = (info.pages[0].ifd_offset, info.pages[1].ifd_offset as usize);
+    let entries = usize::from(u16::from_le_bytes([intact[last], intact[last + 1]]));
+    let link = last + 2 + 12 * entries;
+    assert_eq!(intact[link..link + 4], [0; 4], "the last directory ends the chain");
+    for (target, what) in [(intact.len() as u32 + 4096, "past the end"), (first as u32, "a cycle")] {
+        let mut tif = intact.clone();
+        tif[link..link + 4].copy_from_slice(&target.to_le_bytes());
+        let info = craft_image_codecs::tiff_info(&tif).unwrap();
+        assert!(!info.complete && info.pages.len() == 2, "{what}: two readable pages, then damage");
+        match from_images(&[("cut.tif".into(), tif.clone())]) {
+            Err(CreateError::Image(name, m)) => {
+                assert_eq!(name, "cut.tif");
+                assert!(m.contains("only 2 pages could be read"), "{what}: {m}");
+            }
+            other => panic!("{what}: converted a damaged page list: {:?}", other.map(|d| pages(&reopen(&d)).len())),
+        }
+        let mut doc = Document::new_empty();
+        assert!(image_xobject(&mut doc, "cut.tif", &tif).is_ok(), "{what}: the first page alone is readable");
+    }
+    assert_eq!(pages(&reopen(&from_images(&[("whole.tif".into(), intact)]).unwrap())).len(), 2);
+}
+
+/// A 1-bit TIFF transparency mask directory (NewSubfileType bit 2, PhotometricInterpretation 4),
+/// with bit 0 as well when `reduced`.
+fn tiff_mask_ifd(reduced: bool) -> craft_tiff::IfdBuilder {
+    let mut ifd = craft_tiff::IfdBuilder::new()
+        .with(craft_tiff::tags::NEW_SUBFILE_TYPE, craft_tiff::Value::Long(vec![4 | u32::from(reduced)]))
+        .with(craft_tiff::tags::IMAGE_WIDTH, craft_tiff::Value::Long(vec![64]))
+        .with(craft_tiff::tags::IMAGE_LENGTH, craft_tiff::Value::Long(vec![64]))
+        .with(craft_tiff::tags::BITS_PER_SAMPLE, craft_tiff::Value::Short(vec![1]))
+        .with(craft_tiff::tags::COMPRESSION, craft_tiff::Value::Short(vec![1]))
+        .with(craft_tiff::tags::PHOTOMETRIC, craft_tiff::Value::Short(vec![4]))
+        .with(craft_tiff::tags::SAMPLES_PER_PIXEL, craft_tiff::Value::Short(vec![1]));
+    ifd.set_image(craft_tiff::ImageData::Strips { rows_per_strip: 64, strips: vec![vec![0xF0; 8 * 64]] });
+    ifd
+}
+
+/// One 64×64 gray page, as [`gray_tiff`] writes them.
+fn gray_tiff_ifd() -> craft_tiff::IfdBuilder {
+    let mut ifd = craft_tiff::IfdBuilder::new()
+        .with(craft_tiff::tags::IMAGE_WIDTH, craft_tiff::Value::Long(vec![64]))
+        .with(craft_tiff::tags::IMAGE_LENGTH, craft_tiff::Value::Long(vec![64]))
+        .with(craft_tiff::tags::BITS_PER_SAMPLE, craft_tiff::Value::Short(vec![8]))
+        .with(craft_tiff::tags::COMPRESSION, craft_tiff::Value::Short(vec![1]))
+        .with(craft_tiff::tags::PHOTOMETRIC, craft_tiff::Value::Short(vec![1]))
+        .with(craft_tiff::tags::SAMPLES_PER_PIXEL, craft_tiff::Value::Short(vec![1]));
+    ifd.set_image(craft_tiff::ImageData::Strips { rows_per_strip: 64, strips: vec![vec![128; 64 * 64]] });
+    ifd
+}
+
+/// A PNG's `pHYs` chunk and a JPEG's JFIF density size the page as they did before the codecs
+/// were changed: both axes or none. Pixels per metre and per centimetre are converted, a unit
+/// that gives only the aspect ratio is no resolution, and a zero on either axis leaves both at
+/// 72 dpi.
+#[test]
+fn png_and_jpeg_resolutions_count_for_both_axes_or_none() {
+    let near = |got: (f64, f64), want: (f64, f64), what: &str| {
+        // A whole number of dpi stored as pixels per metre is read as that whole number.
+        assert!((got.0 - want.0).abs() < 0.02 && (got.1 - want.1).abs() < 0.02, "{what}: {got:?}, expected {want:?}");
+    };
+    let png = |phys: Option<(u32, u32, u8)>| {
+        let mut bytes = png_of(2, 1, TestPngColor::Grayscale, TestPngDepth::Eight, &[0, 255], None, None);
+        if let Some((x, y, unit)) = phys {
+            let mut chunk = Vec::new();
+            push_png_chunk(&mut chunk, *b"pHYs", &[&x.to_be_bytes()[..], &y.to_be_bytes()[..], &[unit]].concat());
+            // After the signature (8 bytes) and the header chunk (25).
+            bytes.splice(33..33, chunk);
+        }
+        png_image("scan.png", &bytes).unwrap().dpi
+    };
+    near(png(None), (72.0, 72.0), "PNG without pHYs");
+    near(png(Some((11811, 5906, 1))), (11811.0 * 0.0254, 5906.0 * 0.0254), "PNG, per metre");
+    near(png(Some((11811, 5906, 0))), (72.0, 72.0), "PNG, aspect ratio only");
+    near(png(Some((11811, 0, 1))), (72.0, 72.0), "PNG, no vertical value");
+    near(png(Some((0, 11811, 1))), (72.0, 72.0), "PNG, no horizontal value");
+
+    let jpg = |unit: u8, x: u16, y: u16| {
+        let mut bytes = jpeg_bytes();
+        // SOI, the APP0 marker and length, "JFIF\0", the version: the unit is at 13.
+        bytes[13] = unit;
+        bytes[14..16].copy_from_slice(&x.to_be_bytes());
+        bytes[16..18].copy_from_slice(&y.to_be_bytes());
+        jpeg("scan.jpg", &bytes, Default::default()).unwrap().dpi
+    };
+    near(jpg(1, 300, 150), (300.0, 150.0), "JPEG, per inch");
+    near(jpg(2, 118, 59), (118.0 * 2.54, 59.0 * 2.54), "JPEG, per centimetre");
+    near(jpg(0, 300, 150), (72.0, 72.0), "JPEG, aspect ratio only");
+    near(jpg(1, 300, 0), (72.0, 72.0), "JPEG, no vertical value");
+    near(jpg(1, 0, 300), (72.0, 72.0), "JPEG, no horizontal value");
+}
+
+/// A TIFF page is sized by each axis's own resolution tag. A scan tagged on one axis only keeps
+/// that side's physical size and takes 72 dpi for the other; when the codec's resolution pair,
+/// which needs both tags, sized the page, the tagged side fell back to 72 dpi too, and a 300 px
+/// side scanned at 300 dpi came out 300 pt long instead of 72.
+#[test]
+fn a_tiff_resolution_counts_for_each_axis_on_its_own() {
+    use craft_tiff::{Value, tags};
+    let rational = |n: u32, d: u32| Value::Rational(vec![(n, d)]);
+    let dpi_of = |unit: Option<u16>, x: Option<Value>, y: Option<Value>| {
+        let mut ifd = gray_tiff_ifd();
+        if let Some(unit) = unit {
+            ifd.set(tags::RESOLUTION_UNIT, Value::Short(vec![unit]));
+        }
+        if let Some(x) = x {
+            ifd.set(tags::X_RESOLUTION, x);
+        }
+        if let Some(y) = y {
+            ifd.set(tags::Y_RESOLUTION, y);
+        }
+        let tif = craft_tiff::TiffWriter::new(craft_tiff::ByteOrder::Little, false).write(&[ifd]).unwrap();
+        (tiff_pages("scan.tif", &tif, 1).unwrap().remove(0).dpi, tif)
+    };
+    let near = |got: (f64, f64), want: (f64, f64), what: &str| {
+        assert!((got.0 - want.0).abs() < 1e-6 && (got.1 - want.1).abs() < 1e-6, "{what}: {got:?}, expected {want:?}");
+    };
+    // One tag only, with the unit given or left to its default (inches).
+    for unit in [None, Some(2)] {
+        near(dpi_of(unit, Some(rational(300, 1)), None).0, (300.0, 72.0), "only XResolution");
+        near(dpi_of(unit, None, Some(rational(300, 1))).0, (72.0, 300.0), "only YResolution");
+    }
+    // The page itself: 64 px at 300 dpi are 15.36 pt, the untagged side 64 pt.
+    let (_, tif) = dpi_of(None, Some(rational(300, 1)), None);
+    let doc = reopen(&from_images(&[("scan.tif".into(), tif)]).unwrap());
+    let size = media(&pages(&doc)[0]);
+    assert!((size[2] - 15.36).abs() < 1e-3 && (size[3] - 64.0).abs() < 1e-3, "{size:?}");
+    // Both tags, in each unit: per centimetre is converted, "no absolute unit" counts as given.
+    near(dpi_of(Some(2), Some(rational(300, 1)), Some(rational(150, 1))).0, (300.0, 150.0), "inches");
+    near(dpi_of(Some(3), Some(rational(100, 1)), Some(rational(50, 1))).0, (254.0, 127.0), "centimetres");
+    near(dpi_of(Some(3), Some(rational(100, 1)), None).0, (254.0, 72.0), "centimetres, one tag");
+    near(dpi_of(Some(1), Some(rational(200, 1)), Some(rational(100, 1))).0, (200.0, 100.0), "no absolute unit");
+    // A value that is no resolution leaves its own axis at 72 and the other as tagged.
+    near(dpi_of(Some(2), Some(rational(0, 1)), Some(rational(300, 1))).0, (72.0, 300.0), "zero");
+    near(dpi_of(Some(2), Some(rational(300, 0)), Some(rational(300, 1))).0, (72.0, 300.0), "a zero denominator");
+    near(dpi_of(Some(2), Some(rational(1, 2)), Some(rational(300, 1))).0, (72.0, 300.0), "below 1");
+    near(dpi_of(Some(2), Some(Value::Short(vec![300])), Some(Value::Double(vec![f64::NAN]))).0, (300.0, 72.0), "not a number");
+    near(dpi_of(None, None, None).0, (72.0, 72.0), "no tags");
+}
+
+/// A transparency mask is another image's mask, not a page: whether it hangs off a page as a
+/// SubIFD or sits in the main chain, the TIFF converts and the mask gets no page of its own.
+#[test]
+fn a_tiff_transparency_mask_is_not_a_page() {
+    let writer = craft_tiff::TiffWriter::new(craft_tiff::ByteOrder::Little, false);
+    for reduced in [false, true] {
+        let mut page = gray_tiff_ifd();
+        page.add_sub_ifd(tiff_mask_ifd(reduced));
+        let tif = writer.write(&[page, tiff_mask_ifd(reduced), gray_tiff_ifd()]).unwrap();
+        let info = craft_image_codecs::tiff_info(&tif).unwrap();
+        assert_eq!(info.pages.iter().filter(|p| p.kind == craft_image_codecs::TiffPageKind::Mask).count(), 2, "the fixture has both masks");
+        let doc = reopen(&from_images(&[("masked.tif".into(), tif)]).unwrap());
+        assert_eq!(pages(&doc).len(), 2, "two pages, no page for either mask (reduced: {reduced})");
+        for page in 0..2 {
+            assert_eq!(image_of(&doc, page).name(b"ColorSpace"), Some(&b"DeviceGray"[..]));
+            assert_eq!(image_of(&doc, page).int(b"BitsPerComponent"), Some(8), "the page, not the 1-bit mask");
+        }
+    }
+    // Nothing but a mask is no document: say so instead of returning one without pages.
+    let only_mask = writer.write(&[tiff_mask_ifd(false)]).unwrap();
+    assert!(matches!(from_images(&[("mask.tif".into(), only_mask)]), Err(CreateError::Image(_, m)) if m.contains("no full-resolution image")));
+}
+
+/// A picture kept in a SubIFD goes with the page that lists it (a preview, an original) and is
+/// not a page, even when nothing flags it as reduced or as a mask: the pages are the main
+/// chain's, which is also what the codec's own page count says.
+#[test]
+fn a_picture_in_an_unflagged_tiff_sub_ifd_is_not_a_page() {
+    let mut aux = craft_tiff::IfdBuilder::new()
+        .with(craft_tiff::tags::IMAGE_WIDTH, craft_tiff::Value::Long(vec![8]))
+        .with(craft_tiff::tags::IMAGE_LENGTH, craft_tiff::Value::Long(vec![8]))
+        .with(craft_tiff::tags::BITS_PER_SAMPLE, craft_tiff::Value::Short(vec![8]))
+        .with(craft_tiff::tags::COMPRESSION, craft_tiff::Value::Short(vec![1]))
+        .with(craft_tiff::tags::PHOTOMETRIC, craft_tiff::Value::Short(vec![1]))
+        .with(craft_tiff::tags::SAMPLES_PER_PIXEL, craft_tiff::Value::Short(vec![1]));
+    aux.set_image(craft_tiff::ImageData::Strips { rows_per_strip: 8, strips: vec![vec![7; 8 * 8]] });
+    let mut first = gray_tiff_ifd();
+    first.add_sub_ifd(aux);
+    let tif = craft_tiff::TiffWriter::new(craft_tiff::ByteOrder::Little, false).write(&[first, gray_tiff_ifd()]).unwrap();
+    let info = craft_image_codecs::tiff_info(&tif).unwrap();
+    assert_eq!(info.pages.len(), 3, "the fixture has the SubIFD");
+    assert!(
+        info.pages[1].parent == Some(0) && info.pages[1].kind == craft_image_codecs::TiffPageKind::Page,
+        "unflagged, so it reads as full resolution"
+    );
+    assert_eq!(tiff_document_pages(&info).count(), info.page_count(), "one count, the codec's");
+    let doc = reopen(&from_images(&[("aux.tif".into(), tif)]).unwrap());
+    assert_eq!(pages(&doc).len(), 2, "the two pages of the main chain");
+    for page in 0..2 {
+        assert_eq!(
+            (image_of(&doc, page).int(b"Width"), image_of(&doc, page).int(b"Height")),
+            (Some(64), Some(64)),
+            "page {page}, not the 8×8 picture"
+        );
+    }
+}
+
+/// `tif` (little-endian, classic) with strip `strip` of the directory at `ifd` moved past the end
+/// of the file: the directory list stays whole, and that strip's rows are in no file.
+fn without_strip(mut tif: Vec<u8>, ifd: usize, strip: usize) -> Vec<u8> {
+    let u16_at = |b: &[u8], at: usize| u16::from_le_bytes([b[at], b[at + 1]]);
+    let u32_at = |b: &[u8], at: usize| u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]]);
+    let gone = u32::try_from(tif.len()).unwrap() + 4096;
+    for entry in (0..usize::from(u16_at(&tif, ifd))).map(|i| ifd + 2 + 12 * i) {
+        if u16_at(&tif, entry) != craft_tiff::tags::STRIP_OFFSETS {
+            continue;
+        }
+        let (kind, count) = (u16_at(&tif, entry + 2), u32_at(&tif, entry + 4) as usize);
+        assert!(kind == 4 && strip < count, "StripOffsets are LONGs, one a strip");
+        let values = if count == 1 { entry + 8 } else { u32_at(&tif, entry + 8) as usize };
+        tif[values + 4 * strip..values + 4 * strip + 4].copy_from_slice(&gone.to_le_bytes());
+        return tif;
+    }
+    panic!("the directory has no StripOffsets");
+}
+
+/// A TIFF whose directories are all there but whose second page lacks one of its two strips
+/// decodes to a page half empty. Embedding it would pass a damaged scan off as a whole one: the
+/// file is refused, and the message names the page. The first page alone is still a picture.
+#[test]
+fn a_tiff_page_missing_part_of_its_image_data_is_refused() {
+    let page = || {
+        let mut ifd = craft_tiff::IfdBuilder::new()
+            .with(craft_tiff::tags::IMAGE_WIDTH, craft_tiff::Value::Long(vec![64]))
+            .with(craft_tiff::tags::IMAGE_LENGTH, craft_tiff::Value::Long(vec![64]))
+            .with(craft_tiff::tags::BITS_PER_SAMPLE, craft_tiff::Value::Short(vec![8]))
+            .with(craft_tiff::tags::COMPRESSION, craft_tiff::Value::Short(vec![1]))
+            .with(craft_tiff::tags::PHOTOMETRIC, craft_tiff::Value::Short(vec![1]))
+            .with(craft_tiff::tags::SAMPLES_PER_PIXEL, craft_tiff::Value::Short(vec![1]));
+        ifd.set_image(craft_tiff::ImageData::Strips { rows_per_strip: 32, strips: vec![vec![128; 64 * 32], vec![128; 64 * 32]] });
+        ifd
+    };
+    let whole = craft_tiff::TiffWriter::new(craft_tiff::ByteOrder::Little, false).write(&[page(), page()]).unwrap();
+    let info = craft_image_codecs::tiff_info(&whole).unwrap();
+    let (first, second) = (info.pages[0].ifd_offset as usize, info.pages[1].ifd_offset as usize);
+    let damaged = without_strip(whole.clone(), second, 1);
+    let info = craft_image_codecs::tiff_info(&damaged).unwrap();
+    assert!(info.complete && info.page_count() == 2, "the list of pages is whole");
+    let decoded = craft_image_codecs::decode_tiff_page(&damaged, 1, &craft_image_codecs::DecodeOptions::default()).unwrap();
+    assert!(cut_off(&decoded), "the decoder fills the page in and says so: {:?}", decoded.warnings);
+    match from_images(&[("scan.tif".into(), damaged.clone())]) {
+        Err(CreateError::Image(name, m)) => {
+            assert_eq!(name, "scan.tif");
+            assert!(m.contains("page 2 of the TIFF is incomplete"), "{m}");
+        }
+        other => panic!("converted a page with half its rows missing: {:?}", other.map(|d| pages(&reopen(&d)).len())),
+    }
+    let mut doc = Document::new_empty();
+    assert!(image_xobject(&mut doc, "scan.tif", &damaged).is_ok(), "the first page is whole, and it is all a picture reads");
+    match image_xobject(&mut doc, "scan.tif", &without_strip(whole.clone(), first, 1)) {
+        Err(CreateError::Image(_, m)) => assert!(m.contains("page 1 of the TIFF is incomplete"), "{m}"),
+        other => panic!("placed a picture with half its rows missing: {:?}", other.map(|(_, size)| size)),
+    }
+    assert_eq!(pages(&reopen(&from_images(&[("whole.tif".into(), whole)]).unwrap())).len(), 2);
+}
+
+/// A sideways photo is decoded, turned and encoded again. One whose data ends early decodes with
+/// the missing rows made up, and encoding that again would make a whole-looking photo of it: it
+/// is refused instead, by Create and wherever a picture is placed.
+#[test]
+fn a_sideways_jpeg_cut_off_in_its_data_is_not_encoded_again() {
+    // Noise, so the scan is long enough to cut in the middle.
+    let mut seed = 0x2545_f491u32;
+    let noise: Vec<u8> = (0..96 * 96 * 3)
+        .map(|_| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            (seed >> 24) as u8
+        })
+        .collect();
+    let image = craft_image_codecs::Image::from_u8(96, 96, craft_image_codecs::ChannelLayout::Rgb, noise).unwrap();
+    let jpeg = craft_image_codecs::encode(&image, craft_image_codecs::Format::Jpeg, &craft_image_codecs::EncodeOptions::default()).unwrap();
+    let mut exif = b"Exif\0\0II\x2a\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0".to_vec();
+    exif.extend_from_slice(&[6, 0, 0, 0, 0, 0, 0, 0]);
+    let mut photo = jpeg[..2].to_vec();
+    photo.extend_from_slice(&[0xff, 0xe1]);
+    photo.extend_from_slice(&((exif.len() + 2) as u16).to_be_bytes());
+    photo.extend_from_slice(&exif);
+    photo.extend_from_slice(&jpeg[2..]);
+    assert!(from_images(&[("whole.jpg".into(), photo.clone())]).is_ok(), "the whole photo converts");
+    // The file stops in the middle of the scan, as a broken download does.
+    let cut = photo[..photo.len() - jpeg.len() / 2].to_vec();
+    let decoded = craft_image_codecs::decode(&cut).unwrap();
+    assert!(cut_off(&decoded), "the decoder fills the photo in and says so: {:?}", decoded.warnings);
+    assert_eq!(upright_image::upright(&cut).map(|_| ()), Err(upright_image::CutOff));
+    match from_images(&[("cut.jpg".into(), cut.clone())]) {
+        Err(CreateError::Image(name, m)) => {
+            assert_eq!(name, "cut.jpg");
+            assert!(m.contains("ends early"), "{m}");
+        }
+        other => panic!("encoded a cut-off photo again: {:?}", other.map(|d| pages(&reopen(&d)).len())),
+    }
+    let mut doc = Document::new_empty();
+    assert!(matches!(image_xobject(&mut doc, "cut.jpg", &cut), Err(CreateError::Image(..))));
+}
+
+/// A TIFF of `pages` one-pixel grey pages: all directories, next to no pixels.
+fn one_pixel_pages_tiff(pages: usize) -> Vec<u8> {
+    let page = || {
+        let mut ifd = craft_tiff::IfdBuilder::new()
+            .with(craft_tiff::tags::IMAGE_WIDTH, craft_tiff::Value::Long(vec![1]))
+            .with(craft_tiff::tags::IMAGE_LENGTH, craft_tiff::Value::Long(vec![1]))
+            .with(craft_tiff::tags::BITS_PER_SAMPLE, craft_tiff::Value::Short(vec![8]))
+            .with(craft_tiff::tags::COMPRESSION, craft_tiff::Value::Short(vec![1]))
+            .with(craft_tiff::tags::PHOTOMETRIC, craft_tiff::Value::Short(vec![1]))
+            .with(craft_tiff::tags::SAMPLES_PER_PIXEL, craft_tiff::Value::Short(vec![1]));
+        ifd.set_image(craft_tiff::ImageData::Strips { rows_per_strip: 1, strips: vec![vec![128]] });
+        ifd
+    };
+    let ifds: Vec<_> = (0..pages).map(|_| page()).collect();
+    craft_tiff::TiffWriter::new(craft_tiff::ByteOrder::Little, false).write(&ifds).unwrap()
+}
+
+/// Converting a TIFF of n pages reads its directories a number of times that grows with n, not
+/// with n²: the list of them is made once, and each page is opened from it. Each page used to be
+/// opened by its number, for which the codec lists every directory of the file again: 600
+/// pages read 360,600 directories, 4,000 pages 16 million, and a file of a few hundred
+/// kilobytes took seconds. The count is of what this crate asks of the codec
+/// (`TIFF_DIRECTORY_VISITS`), which reads the directories itself; that a page opened from a list
+/// does not list them again, nor count the list again for its `MorePages` warning, is the
+/// codec's to pin: nothing here can count inside it (`open_counted` in mPDF's fork of
+/// craft-libs, whose test `pages_opened_with_their_count_given_do_not_count_the_list_again`
+/// counts the list entries looked at). What is pinned here is that the page count is taken once
+/// and handed to it.
+#[test]
+fn a_tiff_of_many_pages_is_converted_in_one_pass_over_its_directories() {
+    let visits = |tif: &[u8], wanted: usize, pages: usize| {
+        TIFF_DIRECTORY_VISITS.with(|c| c.set(0));
+        assert_eq!(tiff_pages("many.tif", tif, wanted).unwrap().len(), pages);
+        TIFF_DIRECTORY_VISITS.with(std::cell::Cell::get)
+    };
+    let tif = one_pixel_pages_tiff(600);
+    // One walk over the 600, and each page's own directory.
+    assert_eq!(visits(&tif, usize::MAX, 600), 600 + 600);
+    // A page that is not wanted is not read.
+    assert_eq!(visits(&tif, 7, 7), 600 + 7);
+    // Twice the pages, twice the visits.
+    assert_eq!(visits(&one_pixel_pages_tiff(1200), usize::MAX, 1200), 2 * (600 + 600));
+
+    // The page is the one the codec's own page decoder gives.
+    let info = craft_image_codecs::tiff_info(&tif).unwrap();
+    assert_eq!(info.page_count(), 600);
+    let opts = craft_image_codecs::DecodeOptions { keep_orientation: true, ..Default::default() };
+    let twice = craft_image_codecs::decode_tiff_page(&tif, 599, &opts).unwrap();
+    let once = tiff_page_as_stored(&tif, &info, 600, 599, &opts.limits).unwrap();
+    assert_eq!((once.dimensions(), once.layout(), once.data()), (twice.dimensions(), twice.layout(), twice.data()));
+    assert_eq!(once.warnings, twice.warnings, "the same notice that the file holds more pages");
+
+    // Nothing in the crate reaches a page's pixels by a way that lists the directories again:
+    // the list is made in one place, and a page is opened from it in one place.
+    // (Assembled here so that this test's own text is not what it finds.)
+    let code: String = [include_str!("lib.rs"), include_str!("upright_image.rs"), include_str!("extract.rs")].concat();
+    let calls = |function: &str| code.matches(&format!("{function}(")).count();
+    assert_eq!(calls("TiffBands::open"), 0, "opening a page by its number lists every directory of the file");
+    assert_eq!(calls("decode_tiff_page"), 0, "the codec's page decoder lists the directories twice");
+    assert_eq!(calls("TiffBands::open_listed"), 0, "opening a page from the list alone counts the whole list for each page");
+    assert_eq!(calls("TiffBands::open_counted"), 1, "a page is opened in `tiff_page_as_stored` alone");
+    assert_eq!(calls("page_count"), 0, "the pages are counted by `tiff_document_pages`, once a conversion");
+    assert_eq!(calls("tiff_document_pages(&info).count"), 1, "which is the count the pages are opened with");
+    assert_eq!(calls("craft_image_codecs::tiff_info"), 1, "the directories are listed in `tiff_directories` alone");
+    assert_eq!(calls(" tiff_directories"), 2, "which the conversion calls once");
 }
 
 /// A one-pixel GIF on a `w`×`h` logical screen: the decoder paints it on a canvas that size.
@@ -1615,18 +2110,79 @@ fn a_tiny_gif_on_a_huge_screen_is_refused() {
     assert_eq!(media(&pages(&doc)[0]), [0.0, 0.0, 40.0, 30.0]);
 }
 
-/// A PNG of `w` × `h` samples `data` in `color` at `depth`, with a palette or an ICC profile.
-fn png_of(w: u32, h: u32, color: png::ColorType, depth: png::BitDepth, data: &[u8], palette: Option<Vec<u8>>, icc: Option<Vec<u8>>) -> Vec<u8> {
-    let mut out = Vec::new();
-    {
-        let mut info = png::Info::with_size(w, h);
-        info.color_type = color;
-        info.bit_depth = depth;
-        info.palette = palette.map(Into::into);
-        info.icc_profile = icc.map(Into::into);
-        let mut writer = png::Encoder::with_info(&mut out, info).unwrap().write_header().unwrap();
-        writer.write_image_data(data).unwrap();
+#[derive(Clone, Copy)]
+enum TestPngColor {
+    Grayscale,
+    Rgb,
+    Indexed,
+}
+
+#[derive(Clone, Copy)]
+enum TestPngDepth {
+    One,
+    Eight,
+}
+
+fn zlib_uncompressed(data: &[u8]) -> Vec<u8> {
+    let mut out = vec![0x78, 0x01];
+    let chunks: Vec<&[u8]> = if data.is_empty() { vec![&[][..]] } else { data.chunks(65_535).collect() };
+    for (i, chunk) in chunks.iter().enumerate() {
+        let last = u8::from(i + 1 == chunks.len());
+        let len = chunk.len() as u16;
+        out.push(last);
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&(!len).to_le_bytes());
+        out.extend_from_slice(chunk);
     }
+    let (mut s1, mut s2) = (1u32, 0u32);
+    for &b in data {
+        s1 = (s1 + u32::from(b)) % 65_521;
+        s2 = (s2 + s1) % 65_521;
+    }
+    out.extend_from_slice(&((s2 << 16) | s1).to_be_bytes());
+    out
+}
+
+/// A PNG of `w` × `h` samples `data` in `color` at `depth`, with a palette or an ICC profile.
+fn png_of(w: u32, h: u32, color: TestPngColor, depth: TestPngDepth, data: &[u8], palette: Option<Vec<u8>>, icc: Option<Vec<u8>>) -> Vec<u8> {
+    let color_byte = match color {
+        TestPngColor::Grayscale => 0u8,
+        TestPngColor::Rgb => 2,
+        TestPngColor::Indexed => 3,
+    };
+    let bit_depth = match depth {
+        TestPngDepth::One => 1u8,
+        TestPngDepth::Eight => 8,
+    };
+    let row_bytes = match (color, depth) {
+        (TestPngColor::Grayscale | TestPngColor::Indexed, TestPngDepth::One) => (w as usize).div_ceil(8),
+        (TestPngColor::Grayscale | TestPngColor::Indexed, TestPngDepth::Eight) => w as usize,
+        (TestPngColor::Rgb, TestPngDepth::Eight) => w as usize * 3,
+        (TestPngColor::Rgb, TestPngDepth::One) => panic!("one-bit RGB is not a valid PNG test fixture"),
+    };
+    let mut raw = Vec::with_capacity((1 + row_bytes) * h as usize);
+    for row in data.chunks_exact(row_bytes) {
+        raw.push(0); // filter type None
+        raw.extend_from_slice(row);
+    }
+    let idat = zlib_uncompressed(&raw);
+    let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&w.to_be_bytes());
+    ihdr.extend_from_slice(&h.to_be_bytes());
+    ihdr.extend_from_slice(&[bit_depth, color_byte, 0, 0, 0]);
+    push_png_chunk(&mut out, *b"IHDR", &ihdr);
+    if let Some(icc) = icc {
+        let compressed = zlib_uncompressed(&icc);
+        let mut iccp = b"test\0\0".to_vec();
+        iccp.extend_from_slice(&compressed);
+        push_png_chunk(&mut out, *b"iCCP", &iccp);
+    }
+    if let Some(palette) = palette {
+        push_png_chunk(&mut out, *b"PLTE", &palette);
+    }
+    push_png_chunk(&mut out, *b"IDAT", &idat);
+    push_png_chunk(&mut out, *b"IEND", &[]);
     out
 }
 
@@ -1735,7 +2291,8 @@ fn image_stream(doc: &Document, page: usize) -> Stream {
 /// stored as before.
 #[test]
 fn black_and_white_images_are_stored_at_one_bit() {
-    use png::{BitDepth, ColorType};
+    use TestPngColor as ColorType;
+    use TestPngDepth as BitDepth;
     let (w, h) = (1200u32, 240u32);
     let bits = strokes(w, h);
     let stride = (w as usize).div_ceil(8);
@@ -1785,11 +2342,9 @@ fn black_and_white_images_are_stored_at_one_bit() {
 
 /// The pixels of an exported PNG (RGB), as true for white.
 fn exported_white(png_data: &[u8]) -> Vec<bool> {
-    let mut reader = png::Decoder::new(std::io::Cursor::new(png_data.to_vec())).read_info().unwrap();
-    let mut buf = vec![0; reader.output_buffer_size().unwrap()];
-    let frame = reader.next_frame(&mut buf).unwrap();
-    assert_eq!(frame.color_type, png::ColorType::Rgb);
-    buf[..frame.buffer_size()].as_chunks::<3>().0.iter().map(|p| *p == [255, 255, 255]).collect()
+    let img = craft_image_codecs::decode_as_with(craft_image_codecs::Format::Png, png_data, &craft_image_codecs::DecodeOptions::default()).unwrap();
+    assert_eq!(img.layout(), craft_image_codecs::ChannelLayout::Rgb);
+    img.as_u8().unwrap().as_chunks::<3>().0.iter().map(|p| *p == [255, 255, 255]).collect()
 }
 
 /// Export ▸ Images reads CCITT fax images: a page created from a 1-bit PNG (Group 4 now) exports as
@@ -1799,7 +2354,8 @@ fn exported_white(png_data: &[u8]) -> Vec<bool> {
 /// its width is skipped, not misread.
 #[test]
 fn ccitt_fax_images_export_as_their_picture() {
-    use png::{BitDepth, ColorType};
+    use TestPngColor as ColorType;
+    use TestPngDepth as BitDepth;
     let (w, h) = (1200u32, 240u32);
     let bits = strokes(w, h);
     let stride = (w as usize).div_ceil(8);
@@ -1994,7 +2550,8 @@ enum Fill {
 /// the same with their `/DecodeParms` given by reference as direct.
 #[test]
 fn group_3_ccitt_masks_and_parameters_by_reference_export_as_their_picture() {
-    use png::{BitDepth, ColorType};
+    use TestPngColor as ColorType;
+    use TestPngDepth as BitDepth;
     let (w, h) = (64u32, 16u32);
     let rows: Vec<&[u32]> = (0..h).map(|y| if y % 2 == 0 { &[32u32, 32][..] } else { &[16, 16, 32][..] }).collect();
     let mut bits = vec![0u8; 8 * h as usize];
@@ -2538,12 +3095,68 @@ fn flate_images_past_the_exports_allowance_are_left_out_with_the_reason() {
     assert!(refused.contains("more image decoding than"), "{refused}");
     assert_eq!(budget.refused(), 1);
 
-    let jpeg = image::RgbImage::from_pixel(2, 2, image::Rgb([9, 9, 9]));
-    let mut bytes = Vec::new();
-    jpeg.write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Jpeg).unwrap();
+    let jpeg_img = craft_image_codecs::Image::from_u8(2, 2, craft_image_codecs::ChannelLayout::Rgb, vec![9; 2 * 2 * 3]).unwrap();
+    let bytes = craft_image_codecs::encode(&jpeg_img, craft_image_codecs::Format::Jpeg, &craft_image_codecs::EncodeOptions::default()).unwrap();
     let jpeg = doc.add(Object::Stream(image("DCTDecode", bytes)));
     assert!(crate::extract::image_file_within(&doc, jpeg, &mut budget).is_ok(), "nothing charged");
     assert_eq!(budget.refused(), 1);
+}
+
+/// A page of many pictures in a device space, whose default would be read in the page's
+/// resources, is exported within the allowance in seconds: the resources each picture is drawn
+/// with are found once for the page and shared, not found again, or copied, for each picture
+/// before the allowance can refuse it, which on this page is hours and gigabytes.
+#[test]
+fn a_page_of_many_pictures_finds_their_resources_once() {
+    use pdfcraft_cos::{Document, ImageBudget};
+    const COUNT: usize = 10_000;
+    const SECONDS: u64 = 120;
+    let data = pdfcraft_filters::encode_flate(&[0x80; 4]);
+    let names: String = (0..COUNT).map(|i| format!("/Im{i} {} 0 R ", 5 + i)).collect();
+    let mut pdf = format!(
+        "%PDF-1.7\n1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n\
+         2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 200 300] >> endobj\n\
+         3 0 obj << /Type /Page /Parent 2 0 R /Contents 4 0 R /Resources << /XObject << {names}>> >> >> endobj\n\
+         4 0 obj << /Length 0 >> stream\n\nendstream endobj\n"
+    )
+    .into_bytes();
+    for i in 0..COUNT {
+        let dict = format!(
+            "{} 0 obj << /Type /XObject /Subtype /Image /Width 2 /Height 2 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /FlateDecode /Length {} >> stream\n",
+            5 + i,
+            data.len()
+        );
+        pdf.extend_from_slice(dict.as_bytes());
+        pdf.extend_from_slice(&data);
+        pdf.extend_from_slice(b"\nendstream endobj\n");
+    }
+    pdf.extend_from_slice(b"trailer << /Root 1 0 R >>\n%%EOF");
+    let doc = Document::open(Arc::new(pdf)).unwrap();
+    let mut one = ImageBudget::with_work(u64::MAX);
+    let first = pdfcraft_cos::ObjRef { num: 5, generation: 0 };
+    crate::extract::page_image_file_within(&doc, 0, first, &mut one).unwrap();
+    let cost = u64::MAX - one.work_left();
+
+    assert_eq!(crate::PageImages::of(&doc, 0).copies(), 1, "the pictures of one resource dictionary share one copy of it");
+
+    // On a thread of its own, so that a regression fails here instead of running for hours.
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let export = crate::extract::extract_images_within(&doc, &[0], 0, &mut ImageBudget::with_work(100 * cost), usize::MAX);
+        let page = crate::PageImages::of(&doc, 0);
+        let mut budget = ImageBudget::with_work(100 * cost);
+        let files = (0..COUNT)
+            .filter(|i| {
+                let image = pdfcraft_cos::ObjRef { num: 5 + *i as u32, generation: 0 };
+                crate::page_image_file_in(&doc, &page, image, &mut budget).is_ok()
+            })
+            .count();
+        let _ = tx.send((export.images.len(), export.skipped.len(), files, budget.refused()));
+    });
+    let (images, skipped, files, refused) =
+        rx.recv_timeout(std::time::Duration::from_secs(SECONDS)).unwrap_or_else(|e| panic!("{COUNT} pictures did not finish in {SECONDS} s: {e}"));
+    assert_eq!((images, skipped), (100, COUNT - 100));
+    assert_eq!((files, refused), (100, COUNT - 100));
 }
 
 /// An indexed image's lookup table, given as a stream, is read within the export's allowance as
@@ -2587,9 +3200,14 @@ fn a_jpegs_lookup_table_is_paid_for_once() {
     use pdfcraft_cos::{Dict, Document, ImageBudget, Object, PdfString, Stream};
     let table = [255, 0, 0, 0, 0, 255];
     let lookup = Stream::flate(Dict::new(), &table);
-    let mut jpeg = Vec::new();
-    image::GrayImage::from_pixel(2, 1, image::Luma([1])).write_to(&mut std::io::Cursor::new(&mut jpeg), image::ImageFormat::Jpeg).unwrap();
-    // `given`: None leaves the colour space out, Some(true) gives the table as a stream.
+    let jpeg = craft_image_codecs::encode(
+        &craft_image_codecs::Image::from_u8(2, 1, craft_image_codecs::ChannelLayout::Gray, vec![1, 1]).unwrap(),
+        craft_image_codecs::Format::Jpeg,
+        &craft_image_codecs::EncodeOptions::default(),
+    )
+    .unwrap();
+    // `given`: None gives a colour space that reads nothing (Pattern, not valid for an image),
+    // Some(true) gives the table as a stream.
     let exported = |given: Option<bool>, work: u64| {
         let mut doc = Document::new_empty();
         let table = given.map(|as_stream| {
@@ -2609,8 +3227,11 @@ fn a_jpegs_lookup_table_is_paid_for_once() {
         {
             dict.set(k.as_bytes().to_vec(), v);
         }
-        if let Some(table) = table {
-            dict.set(b"ColorSpace".to_vec(), Object::Array(vec![Object::name("Indexed"), Object::name("DeviceRGB"), Object::Int(1), table]));
+        match table {
+            Some(table) => {
+                dict.set(b"ColorSpace".to_vec(), Object::Array(vec![Object::name("Indexed"), Object::name("DeviceRGB"), Object::Int(1), table]))
+            }
+            None => dict.set(b"ColorSpace".to_vec(), Object::name("Pattern")),
         }
         dict.set(b"Filter".to_vec(), Object::name("DCTDecode"));
         dict.set(b"SMask".to_vec(), Object::Ref(mask));
@@ -2621,14 +3242,17 @@ fn a_jpegs_lookup_table_is_paid_for_once() {
     };
     let (direct, direct_cost, _) = exported(Some(false), u64::MAX);
     let (streamed, streamed_cost, _) = exported(Some(true), u64::MAX);
-    assert_eq!(direct, Ok(("jpg", jpeg.clone())), "written as it is");
+    // An indexed JPEG (not valid) doesn't decode; with a soft mask it is left out, not written as
+    // it is without its transparency.
+    assert!(direct.as_ref().is_err_and(|e| e.contains("transparency")), "{direct:?}");
     assert_eq!(streamed, direct);
     let read = (lookup.raw.len() + table.len()) as u64 + pdfcraft_filters::FLATE_READ_WORK * lookup.raw.len() as u64;
     assert_eq!(streamed_cost, direct_cost + read, "one reading of the table");
 
-    // Without a colour space nothing is read after the soft mask, so this is what the mask costs.
+    // With a colour space that reads nothing, nothing is read after the soft mask, so this is
+    // what the mask costs. (Without one, the JPEG is drawn and exported in its own colours.)
     let (none, mask, _) = exported(None, u64::MAX);
-    assert_eq!(none.unwrap_err(), "the image has no colour space");
+    assert_eq!(none.unwrap_err(), "Pattern images can't be exported yet");
     // Read first, the table would be refused a step short of the mask too, and the mask after it.
     assert!(read >= mask, "the table costs at least what the mask does");
     assert_eq!(exported(Some(true), mask - 1).2, 1, "the mask is read first, and refused alone");
@@ -2644,8 +3268,12 @@ fn a_jpegs_lookup_table_is_paid_for_once() {
 #[test]
 fn a_jpeg_that_has_to_be_decoded_shares_the_allowance() {
     use pdfcraft_cos::{Dict, Document, ImageBudget, Object, Stream};
-    let mut jpeg = Vec::new();
-    image::RgbImage::from_pixel(4, 4, image::Rgb([9, 9, 9])).write_to(&mut std::io::Cursor::new(&mut jpeg), image::ImageFormat::Jpeg).unwrap();
+    let jpeg = craft_image_codecs::encode(
+        &craft_image_codecs::Image::from_u8(4, 4, craft_image_codecs::ChannelLayout::Rgb, vec![9; 4 * 4 * 3]).unwrap(),
+        craft_image_codecs::Format::Jpeg,
+        &craft_image_codecs::EncodeOptions::default(),
+    )
+    .unwrap();
     let image_dict = |extra: Option<(&[u8], Object)>| {
         let mut d = Dict::new();
         d.set(b"Subtype".to_vec(), Object::name("Image"));
@@ -2690,8 +3318,12 @@ fn a_jpeg_that_has_to_be_decoded_shares_the_allowance() {
 #[test]
 fn a_jpeg_mask_pays_for_its_samples() {
     use pdfcraft_cos::{Dict, Document, ImageBudget, Object, Stream};
-    let mut jpeg = Vec::new();
-    image::GrayImage::from_pixel(4, 4, image::Luma([90])).write_to(&mut std::io::Cursor::new(&mut jpeg), image::ImageFormat::Jpeg).unwrap();
+    let jpeg = craft_image_codecs::encode(
+        &craft_image_codecs::Image::from_u8(4, 4, craft_image_codecs::ChannelLayout::Gray, vec![90; 4 * 4]).unwrap(),
+        craft_image_codecs::Format::Jpeg,
+        &craft_image_codecs::EncodeOptions::default(),
+    )
+    .unwrap();
     let mut mask = Dict::new();
     mask.set(b"Subtype".to_vec(), Object::name("Image"));
     mask.set(b"Width".to_vec(), Object::Int(4));
@@ -2726,8 +3358,12 @@ fn a_jpeg_mask_pays_for_its_samples() {
 #[test]
 fn a_jpeg_larger_than_its_dictionary_says_isnt_decoded() {
     use pdfcraft_cos::{Dict, Document, ImageBudget, Object, Stream};
-    let mut jpeg = Vec::new();
-    image::RgbImage::from_pixel(4, 4, image::Rgb([9, 9, 9])).write_to(&mut std::io::Cursor::new(&mut jpeg), image::ImageFormat::Jpeg).unwrap();
+    let jpeg = craft_image_codecs::encode(
+        &craft_image_codecs::Image::from_u8(4, 4, craft_image_codecs::ChannelLayout::Rgb, vec![9; 4 * 4 * 3]).unwrap(),
+        craft_image_codecs::Format::Jpeg,
+        &craft_image_codecs::EncodeOptions::default(),
+    )
+    .unwrap();
     // A colour key means decoding it, to find the pixels it hides.
     let keyed = |side: i64| {
         let mut d = Dict::new();
@@ -2740,15 +3376,22 @@ fn a_jpeg_larger_than_its_dictionary_says_isnt_decoded() {
         d.set(b"Mask".to_vec(), Object::Array(vec![Object::Int(0); 6]));
         Stream::from_raw(d, jpeg.clone())
     };
-    let decodes = |doc: &Document, image: pdfcraft_cos::ObjRef| {
+    // Whether the file was made, and how many JPEGs that decoded.
+    let made = |doc: &Document, image: pdfcraft_cos::ObjRef| {
         crate::extract::JPEGS_DECODED.with(|n| n.set(0));
-        assert!(crate::extract::image_file_within(doc, image, &mut ImageBudget::with_work(u64::MAX)).is_ok());
-        crate::extract::JPEGS_DECODED.with(std::cell::Cell::get)
+        let file = crate::extract::image_file_within(doc, image, &mut ImageBudget::with_work(u64::MAX));
+        (file.is_ok(), crate::extract::JPEGS_DECODED.with(std::cell::Cell::get))
+    };
+    let decodes = |doc: &Document, image: pdfcraft_cos::ObjRef| {
+        let (ok, decoded) = made(doc, image);
+        assert!(ok);
+        decoded
     };
     let mut doc = Document::new_empty();
     let (honest, lying) = (doc.add(Object::Stream(keyed(4))), doc.add(Object::Stream(keyed(1))));
     assert_eq!(decodes(&doc, honest), 1);
-    assert_eq!(decodes(&doc, lying), 0);
+    // Not decoded, and left out: written as is, it would lose its colour key.
+    assert_eq!(made(&doc, lying), (false, 0));
     // The same as a mask: read as none, without being decoded.
     let mut mask = keyed(1);
     mask.dict.remove(b"Mask");
@@ -2787,8 +3430,12 @@ fn an_image_whose_jbig2_mask_is_past_the_allowance_is_left_out() {
     let mut doc = Document::new_empty();
     let mask = doc.add(Object::Stream(Stream::from_raw(mask, pdfcraft_filters::encode_jbig2_generic(&[0xFF; 4], 16, 2).unwrap())));
     // A JPEG, read for nothing until its mask is, so only the mask can be what stops it.
-    let mut jpeg = Vec::new();
-    image::RgbImage::from_pixel(1, 1, image::Rgb([9, 9, 9])).write_to(&mut std::io::Cursor::new(&mut jpeg), image::ImageFormat::Jpeg).unwrap();
+    let jpeg = craft_image_codecs::encode(
+        &craft_image_codecs::Image::from_u8(1, 1, craft_image_codecs::ChannelLayout::Rgb, vec![9, 9, 9]).unwrap(),
+        craft_image_codecs::Format::Jpeg,
+        &craft_image_codecs::EncodeOptions::default(),
+    )
+    .unwrap();
     let mut image = Dict::new();
     image.set(b"Subtype".to_vec(), Object::name("Image"));
     image.set(b"Width".to_vec(), Object::Int(1));
@@ -2886,11 +3533,11 @@ fn a_mask_of_other_proportions_than_its_image_is_scaled_without_the_memory_of_bo
         let image = doc.add(Object::Stream(image));
         let (name, png) = crate::image_file(&doc, image).unwrap_or_else(|e| panic!("{mask_w} × {mask_h} on {w} × {h}: {e}"));
         assert_eq!(name, "png");
-        let mut reader = ::png::Decoder::new(std::io::Cursor::new(&png)).read_info().unwrap();
-        let mut rgba = vec![0; reader.output_buffer_size().unwrap()];
-        let info = reader.next_frame(&mut rgba).unwrap();
-        assert_eq!((info.width as usize, info.height as usize, info.color_type), (w, h, ::png::ColorType::Rgba));
-        assert!(rgba.as_chunks::<4>().0.iter().all(|p| p[3].abs_diff(0x80) <= 1), "{mask_w} × {mask_h} on {w} × {h}");
+        let decoded =
+            craft_image_codecs::decode_as_with(craft_image_codecs::Format::Png, &png, &craft_image_codecs::DecodeOptions::default()).unwrap();
+        assert_eq!((decoded.width() as usize, decoded.height() as usize, decoded.layout()), (w, h, craft_image_codecs::ChannelLayout::Rgba));
+        let rgba = decoded.as_u8().unwrap();
+        assert!(rgba.as_chunks::<4>().0.iter().all(|p| p[3].abs_diff(0x80u8) <= 1), "{mask_w} × {mask_h} on {w} × {h}");
     }
 }
 
@@ -2967,4 +3614,833 @@ fn office_documents_are_their_own_kind() {
     // A PDF saved with a Word name is still a PDF; a ZIP that isn't named like Office is nothing.
     assert_eq!(source_kind("Report.docx", b"%PDF-1.7\n"), Some(SourceKind::Pdf));
     assert_eq!(source_kind("photos.zip", b"PK\x03\x04\x14\x00"), None);
+}
+
+#[test]
+fn flate_wrapped_jpeg_exports_with_and_without_a_soft_mask() {
+    for masked in [false, true] {
+        let jpeg = real_jpeg();
+        let mut doc = from_images(&[("flat.png".into(), png_bytes(false))]).unwrap();
+        with_image(&mut doc, |doc| {
+            let mut d = image_dict(4, 2, "DeviceGray", 8);
+            d.set(b"Filter".to_vec(), Object::Array(vec![Object::name("FlateDecode"), Object::name("DCTDecode")]));
+            if masked {
+                let mask = Stream::from_raw(image_dict(4, 2, "DeviceGray", 8), vec![0, 255, 0, 255, 255, 0, 255, 0]);
+                d.set(b"SMask".to_vec(), Object::Ref(doc.add(Object::Stream(mask))));
+            }
+            Stream::from_raw(d, pdfcraft_filters::encode_flate(&jpeg))
+        });
+        let doc = reopen(&doc);
+        let out = crate::extract::extract_images(&doc, &[0], 0);
+        assert!(out.skipped.is_empty(), "{:?}", out.skipped);
+        assert_eq!(out.images.len(), 1);
+        if masked {
+            assert_eq!(out.images[0].extension, "png");
+            assert_eq!(alphas(&exported_png_pixels(&out.images[0].data)), vec![0, 255, 0, 255, 255, 0, 255, 0]);
+        } else {
+            assert_eq!(out.images[0].extension, "jpg");
+            assert_eq!(out.images[0].data, jpeg);
+        }
+    }
+}
+
+#[test]
+fn flate_wrapped_jpeg_rejects_corruption_and_spent_budget() {
+    for corrupt in [false, true] {
+        let mut doc = from_images(&[("flat.png".into(), png_bytes(false))]).unwrap();
+        with_image(&mut doc, |_| {
+            let mut d = image_dict(4, 2, "DeviceGray", 8);
+            d.set(b"Filter".to_vec(), Object::Array(vec![Object::name("FlateDecode"), Object::name("DCTDecode")]));
+            let bytes = if corrupt { vec![1, 2, 3] } else { pdfcraft_filters::encode_flate(&real_jpeg()) };
+            Stream::from_raw(d, bytes)
+        });
+        let doc = reopen(&doc);
+        let mut budget = pdfcraft_cos::ImageBudget::with_work(if corrupt { u64::MAX } else { 0 });
+        let out = crate::extract::extract_images_within(&doc, &[0], 0, &mut budget, usize::MAX);
+        assert!(out.images.is_empty());
+        assert_eq!(out.skipped.len(), 1, "{:?}", out.skipped);
+    }
+}
+
+#[test]
+fn shared_pcx_keeps_monochrome_policy_and_resolution() {
+    let mut bytes = pcx_header(2, 1, 1, 2, 2, 1);
+    bytes[16..22].copy_from_slice(&[100, 20, 30, 10, 200, 40]);
+    bytes[12..14].copy_from_slice(&144u16.to_le_bytes());
+    bytes[14..16].copy_from_slice(&288u16.to_le_bytes());
+    bytes.extend_from_slice(&[0x80, 0]);
+    let image = super::pcx("legacy.pcx", &bytes).unwrap();
+    assert_eq!(image.data, [255, 255, 255, 0, 0, 0]);
+    assert_eq!(image.dpi, (144.0, 288.0));
+    bytes[12..14].fill(0);
+    assert_eq!(super::pcx("legacy.pcx", &bytes).unwrap().dpi, (72.0, 72.0));
+}
+
+#[test]
+fn shared_pcx_rejects_zero_length_runs_and_oversized_planes() {
+    let mut zero = pcx_header(5, 8, 3, 1, 1, 1);
+    zero.extend_from_slice(&[0xC0, 9, 1, 2, 3]);
+    assert!(super::pcx("zero.pcx", &zero).is_err());
+    let oversized = pcx_header(5, 8, 3, u16::MAX, 1, u16::MAX);
+    assert!(super::pcx("large.pcx", &oversized).is_err());
+    let rgba = pcx_header(5, 8, 4, 1, 1, 1);
+    assert!(super::pcx("rgba.pcx", &rgba).is_err(), "do not silently expand accepted layouts");
+}
+
+#[test]
+fn shared_pcx_keeps_version_four_rgb_and_palette_pixels() {
+    let mut rgb = pcx_header(4, 8, 3, 1, 1, 1);
+    rgb.extend_from_slice(&[10, 20, 30]);
+    assert!(super::is_image(&rgb));
+    assert_eq!(super::pcx("windows.pcx", &rgb).unwrap().data, [10, 20, 30]);
+    let mut palette = pcx_header(4, 1, 2, 1, 1, 1);
+    palette[25..28].copy_from_slice(&[4, 5, 6]);
+    palette.extend_from_slice(&[0x80, 0x80]);
+    assert_eq!(super::pcx("windows.pcx", &palette).unwrap().data, [4, 5, 6]);
+    assert!(from_images(&[("windows.pcx".into(), rgb)]).is_ok());
+}
+
+fn jpeg_segment(marker: u8, payload: &[u8]) -> Vec<u8> {
+    let mut seg = vec![0xFF, marker];
+    seg.extend_from_slice(&u16::try_from(payload.len() + 2).unwrap().to_be_bytes());
+    seg.extend_from_slice(payload);
+    seg
+}
+
+/// What a photo says about where it comes from: EXIF with its author and a GPS position, an XMP
+/// packet, IPTC in Photoshop's resources, and a comment.
+const PRIVATE: [&[u8]; 6] =
+    [b"Erika Mustermann", b"\x32\0\0\0\x01\0\0\0\x36\0\0\0\x01\0\0\0", b"GPSLatitude", b"Freiberg", b"taken at home", b"Exif\0\0"];
+
+fn private_segments() -> Vec<u8> {
+    let artist = b"Erika Mustermann\0";
+    // IFD0: Artist and the GPS directory. GPS: latitude north, 50 degrees 54 minutes.
+    let mut tiff = b"II\x2a\0\x08\0\0\0\x02\0".to_vec();
+    tiff.extend_from_slice(b"\x3b\x01\x02\0\x11\0\0\0\x26\0\0\0");
+    tiff.extend_from_slice(b"\x25\x88\x04\0\x01\0\0\0\x37\0\0\0");
+    tiff.extend_from_slice(&[0; 4]);
+    tiff.extend_from_slice(artist);
+    tiff.extend_from_slice(b"\x02\0\x01\0\x02\0\x02\0\0\0N\0\0\0\x02\0\x05\0\x03\0\0\0\x55\0\0\0");
+    tiff.extend_from_slice(&[0; 4]);
+    tiff.extend_from_slice(b"\x32\0\0\0\x01\0\0\0\x36\0\0\0\x01\0\0\0\0\0\0\0\x01\0\0\0");
+    let xmp = [
+        b"http://ns.adobe.com/xap/1.0/\0".as_slice(),
+        b"<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">",
+        b"<rdf:Description xmlns:exif=\"http://ns.adobe.com/exif/1.0/\" exif:GPSLatitude=\"50,54.6N\"/></rdf:RDF></x:xmpmeta>",
+    ]
+    .concat();
+    // IPTC record 2, data set 90 (city), in Photoshop's image resource 0x0404.
+    let iptc = b"Photoshop 3.0\08BIM\x04\x04\0\0\0\0\0\x0d\x1c\x02\x5a\0\x08Freiberg\0";
+    [
+        jpeg_segment(0xE1, &[b"Exif\0\0".as_slice(), &tiff].concat()),
+        jpeg_segment(0xE1, &xmp),
+        jpeg_segment(0xED, iptc),
+        jpeg_segment(0xFE, b"taken at home"),
+    ]
+    .concat()
+}
+
+/// A 60 x 20 RGB JPEG at 144 x 72 dpi, as stored (no turn), with an ICC profile, everything in
+/// [`PRIVATE`] and another file after its end.
+fn private_jpeg(profile: &[u8]) -> Vec<u8> {
+    let plain = phone_jpeg(1, 144);
+    // phone_jpeg: SOI, an 18-byte JFIF APP0, then its own 30-byte Exif APP1, replaced here.
+    let icc = jpeg_segment(0xE2, &[b"ICC_PROFILE\0\x01\x01".as_slice(), profile].concat());
+    [&plain[..20], &private_segments(), &icc, &plain[50..], b"Erika Mustermann's video"].concat()
+}
+
+fn has(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+#[test]
+fn a_jpeg_leaves_its_metadata_behind_and_keeps_its_picture() {
+    let profile = icc_profile(b"RGB ");
+    let photo = private_jpeg(&profile);
+    // The fixture is read as intended: it is embedded as stored, and it says all of it.
+    assert!(matches!(crate::upright_image::upright(&photo).unwrap().0, std::borrow::Cow::Borrowed(_)));
+    for private in PRIVATE {
+        assert!(has(&photo, private), "{private:?}");
+    }
+    let source = craft_image_codecs::decode(&photo).unwrap();
+    assert!(source.meta.exif.as_deref().is_some_and(|e| has(e, b"Erika Mustermann")));
+    assert!(source.meta.xmp.as_deref().is_some_and(|x| x.contains("GPSLatitude")));
+
+    let doc = reopen(&from_images(&[("photo.jpg".into(), photo.clone())]).unwrap());
+    let saved = write_full(&doc, &SaveOptions::default()).unwrap();
+    for private in PRIVATE {
+        assert!(!has(&saved, private), "{private:?} is in the PDF");
+    }
+    // The resolution was read before: 60 x 20 px at 144 x 72 dpi are 30 x 20 pt.
+    let m = media(&pages(&doc)[0]);
+    assert!((m[2] - 30.0).abs() < 0.01 && (m[3] - 20.0).abs() < 0.01, "{m:?}");
+    // So was the profile, and both are still in the image itself.
+    let image = image_of(&doc, 0);
+    let (n, alt, data, _) = icc_of(&doc, &image).unwrap();
+    assert_eq!((n, alt.as_slice(), data), (3, &b"DeviceRGB"[..], profile.clone()));
+    let embedded = &extract_images(&doc, &[0], 0).images[0];
+    assert_eq!(embedded.extension, "jpg");
+    let probe = probe_jpeg(&embedded.data).unwrap();
+    assert_eq!((probe.dpi, probe.icc), ((144.0, 72.0), Some(profile)));
+    // The picture is the same, sample for sample: its compressed data was copied, not encoded again.
+    let shown = craft_image_codecs::decode(&embedded.data).unwrap();
+    assert_eq!((shown.width(), shown.height(), shown.as_u8()), (60, 20, source.as_u8()));
+    let scan = |bytes: &[u8]| bytes[bytes.windows(2).position(|w| w == [0xFF, 0xDA]).unwrap()..].to_vec();
+    assert_eq!(scan(&embedded.data), scan(&photo[..photo.len() - b"Erika Mustermann's video".len()]));
+}
+
+/// A JPEG's ICC chunks can hold more than the profile: the profile says how long it is, and what
+/// follows that end inside the last chunk is read by nothing. It stays out of both copies the
+/// PDF has of the profile, the chunks in the embedded JPEG and the image's colour space, for a
+/// photo embedded as stored and for one that is encoded again.
+#[test]
+fn bytes_behind_a_jpegs_icc_profile_stay_out_of_both_copies_in_the_pdf() {
+    const MARKER: &[u8] = b"Erika Mustermann, Am Obermarkt 1, Freiberg";
+    let profile = icc_profile(b"RGB ");
+    let ridden = [&profile[..], MARKER].concat();
+    let turned = {
+        let plain = oriented_jpeg(craft_image_codecs::ChannelLayout::Rgb, 6, 144);
+        let icc = jpeg_segment(0xE2, &[b"ICC_PROFILE\0\x01\x01".as_slice(), &ridden].concat());
+        // oriented_jpeg: SOI, an 18-byte JFIF APP0, its Exif APP1 (the turn), the rest.
+        let after_exif = 22 + usize::from(u16::from_be_bytes([plain[22], plain[23]]));
+        [&plain[..after_exif], &icc, &plain[after_exif..]].concat()
+    };
+    assert!(matches!(crate::upright_image::upright(&turned).unwrap().0, std::borrow::Cow::Owned(_)), "the fixture is turned");
+    for (what, photo) in [("as stored", private_jpeg(&ridden)), ("encoded again", turned)] {
+        assert!(has(&photo, MARKER), "{what}: the fixture carries the marker");
+        assert_eq!(probe_jpeg(&photo).unwrap().icc, Some(ridden.clone()), "{what}: inside the profile's chunk");
+        let doc = reopen(&from_images(&[("photo.jpg".into(), photo)]).unwrap());
+        let image = image_of(&doc, 0);
+        let (_, _, colour_space, _) = icc_of(&doc, &image).unwrap();
+        assert_eq!(colour_space, profile, "{what}: the colour space is the profile as long as it says it is");
+        let embedded = &extract_images(&doc, &[0], 0).images[0];
+        assert!(!has(&embedded.data, MARKER), "{what}: the marker is in the embedded JPEG");
+        // The JPEG's stream is stored as it is, so a marker in it would show in the file.
+        let saved = write_full(&doc, &SaveOptions::default()).unwrap();
+        assert!(!has(&saved, MARKER), "{what}: the marker is in the PDF");
+    }
+    // As stored, the JPEG still carries the profile, now ending where it says.
+    let doc = reopen(&from_images(&[("photo.jpg".into(), private_jpeg(&ridden))]).unwrap());
+    assert_eq!(probe_jpeg(&extract_images(&doc, &[0], 0).images[0].data).unwrap().icc, Some(profile));
+}
+
+/// A turned photo is encoded again, and the encoder writes no profile: the page showed a
+/// wide-gamut RGB or a press CMYK photo in device colours. EXIF and XMP still stay behind.
+#[test]
+fn a_turned_jpeg_keeps_its_colour_profile_and_leaves_its_metadata_behind() {
+    use craft_image_codecs::ChannelLayout::{Cmyk, Rgb};
+    for (layout, space, n, device) in [(Rgb, b"RGB ", 3, &b"DeviceRGB"[..]), (Cmyk, b"CMYK", 4, &b"DeviceCMYK"[..])] {
+        let profile = icc_profile(space);
+        let plain = oriented_jpeg(layout, 6, 144);
+        // oriented_jpeg: SOI, an 18-byte JFIF APP0, its 30-byte Exif APP1 (the turn), the rest.
+        let icc = jpeg_segment(0xE2, &[b"ICC_PROFILE\0\x01\x01".as_slice(), &profile].concat());
+        let photo = [&plain[..50], &private_segments(), &icc, &plain[50..]].concat();
+        // The fixture is read as intended: it is turned, tagged, and says who took it where.
+        assert!(matches!(crate::upright_image::upright(&photo).unwrap().0, std::borrow::Cow::Owned(_)), "{device:?}");
+        assert_eq!(probe_jpeg(&photo).unwrap().icc, Some(profile.clone()), "{device:?}");
+        for private in PRIVATE {
+            assert!(has(&photo, private), "{device:?}: {private:?}");
+        }
+
+        let doc = reopen(&from_images(&[("photo.jpg".into(), photo)]).unwrap());
+        let image = image_of(&doc, 0);
+        assert_eq!((image.int(b"Width"), image.int(b"Height")), (Some(20), Some(60)), "{device:?}: the pixels are turned");
+        let (components, alternate, data, _) = icc_of(&doc, &image).unwrap_or_else(|| panic!("{device:?}: the profile is gone"));
+        assert_eq!((components, alternate.as_slice()), (n, device));
+        assert_eq!(data, profile, "{device:?}: the profile is the file's, byte for byte");
+        let saved = write_full(&doc, &SaveOptions::default()).unwrap();
+        for private in PRIVATE.iter().copied().chain([&b"Exif\0\0"[..], b"http://ns.adobe.com/xap/1.0/"]) {
+            assert!(!has(&saved, private), "{device:?}: {private:?} is in the PDF");
+        }
+    }
+}
+
+/// Bytes between two segments belong to neither, and a decoder skips them: copied with the file
+/// they would be in the PDF where no reader shows them. The picture is embedded without them.
+#[test]
+fn a_jpeg_with_bytes_between_its_segments_is_embedded_without_them() {
+    let note = b"a note no reader shows";
+    let plain = phone_jpeg(1, 144);
+    // phone_jpeg: SOI, an 18-byte JFIF APP0, its 30-byte Exif APP1, then the encoder's segments.
+    for at in [2, 20, 50] {
+        let photo = [&plain[..at], note, &plain[at..]].concat();
+        let doc = reopen(&from_images(&[("photo.jpg".into(), photo)]).unwrap());
+        let saved = write_full(&doc, &SaveOptions::default()).unwrap();
+        assert!(!has(&saved, note), "after byte {at}: the note is in the PDF");
+        let image = image_of(&doc, 0);
+        assert_eq!((image.int(b"Width"), image.int(b"Height")), (Some(60), Some(20)), "after byte {at}");
+        // The size on the page is the file's: 60 x 20 px at 144 x 72 dpi are 30 x 20 pt.
+        let m = media(&pages(&doc)[0]);
+        assert!((m[2] - 30.0).abs() < 0.01 && (m[3] - 20.0).abs() < 0.01, "after byte {at}: {m:?}");
+    }
+}
+
+#[test]
+fn a_cmyk_jpeg_without_its_metadata_decodes_to_the_same_inks() {
+    for (samples, transform) in [([255, 0, 0, 0], 0), ([179, 171, 1, 0], 2)] {
+        let plain = flat_four_component_jpeg(samples, transform);
+        // After Adobe's APP14, which says how the four components are stored.
+        let photo = [&plain[..18], &private_segments(), &plain[18..]].concat();
+        let doc = reopen(&from_images(&[("print.jpg".into(), photo.clone())]).unwrap());
+        let image = image_of(&doc, 0);
+        assert_eq!(image.name(b"ColorSpace"), Some(&b"DeviceCMYK"[..]));
+        assert!(image.contains(b"Decode"), "Adobe's inversion is still declared");
+        let saved = write_full(&doc, &SaveOptions::default()).unwrap();
+        for private in PRIVATE {
+            assert!(!has(&saved, private), "{private:?} is in the PDF");
+        }
+        // What is left is the file as it was before the metadata went in.
+        assert!(has(&saved, &plain), "transform {transform}");
+        let embedded = crate::jpeg_metadata::without_metadata(&photo).unwrap();
+        assert_eq!(embedded, plain);
+        let (before, after) = (craft_image_codecs::decode(&photo).unwrap(), craft_image_codecs::decode(&embedded).unwrap());
+        assert_eq!((after.layout(), after.as_u8()), (craft_image_codecs::ChannelLayout::Cmyk, before.as_u8()));
+    }
+}
+
+/// What a segment holds behind the bytes it is kept for, and what a segment under a marker no
+/// decoder reads holds, stays out of the PDF: the picture is embedded without it, or encoded
+/// again where the segment that decides its colours can't be checked.
+#[test]
+fn a_jpeg_segment_carries_nothing_past_what_it_is_kept_for() {
+    const RIDER: &[u8] = b"Dear diary, nobody reads this";
+    let plain = flat_four_component_jpeg([179, 171, 1, 0], 2);
+    let inks = craft_image_codecs::decode(&plain).unwrap();
+    // SOI, then Adobe's APP14: two bytes of marker, two of length, twelve of payload.
+    let (adobe, rest) = (&plain[6..18], &plain[18..]);
+    let with = |segments: &[Vec<u8>]| [&plain[..2], &segments.concat(), rest].concat();
+    let chunk = |number: u8, count: u8| jpeg_segment(0xE2, &[&b"ICC_PROFILE\0"[..], &[number, count], RIDER].concat());
+    let jfif = jpeg_segment(0xE0, &[&b"JFIF\0\x01\x02\x01\x01\x2c\x01\x2c\0\0"[..], RIDER].concat());
+    let copied: [(&str, Vec<u8>); 5] = [
+        ("behind Adobe's APP14", with(&[jpeg_segment(0xEE, &[adobe, RIDER].concat())])),
+        ("behind a JFIF header", with(&[jfif, plain[2..18].to_vec()])),
+        ("in an ICC chunk of no profile", with(&[plain[2..18].to_vec(), chunk(1, 2)])),
+        ("under a reserved marker", with(&[plain[2..18].to_vec(), jpeg_segment(0xF0, RIDER)])),
+        ("under a marker of another coding", with(&[jpeg_segment(0x51, RIDER), plain[2..18].to_vec()])),
+    ];
+    for (place, photo) in copied {
+        assert!(has(&photo, RIDER));
+        let doc = reopen(&from_images(&[("print.jpg".into(), photo.clone())]).unwrap());
+        let image = image_of(&doc, 0);
+        assert_eq!(image.name(b"ColorSpace"), Some(&b"DeviceCMYK"[..]), "{place}");
+        assert!(image.contains(b"Decode"), "{place}: Adobe's inversion is still declared");
+        let saved = write_full(&doc, &SaveOptions::default()).unwrap();
+        assert!(!has(&saved, RIDER), "what was {place} is in the PDF");
+        // The compressed picture is the file's own, and decodes to the same inks.
+        let embedded = image_stream(&doc, 0).raw.to_vec();
+        assert!(embedded.ends_with(rest), "{place}");
+        let after = craft_image_codecs::decode(&embedded).unwrap();
+        assert_eq!((after.layout(), after.as_u8()), (inks.layout(), inks.as_u8()), "{place}");
+    }
+    // An Adobe segment that can't be checked: the picture is encoded again or refused, and
+    // what the segment held is in no PDF either way.
+    let unchecked: [(&str, Vec<u8>); 2] = [
+        ("an unknown transform", with(&[jpeg_segment(0xEE, &[&adobe[..11], &[9], RIDER].concat())])),
+        ("a second Adobe segment", with(&[plain[2..18].to_vec(), jpeg_segment(0xEE, &[adobe, RIDER].concat())])),
+    ];
+    for (what, photo) in unchecked {
+        assert_eq!(crate::jpeg_metadata::without_metadata(&photo).err(), Some(crate::jpeg_metadata::Unreadable), "{what}");
+        if let Ok(doc) = from_images(&[("print.jpg".into(), photo)]) {
+            let saved = write_full(&reopen(&doc), &SaveOptions::default()).unwrap();
+            assert!(!has(&saved, RIDER), "{what}: what the segment held is in the PDF");
+        }
+    }
+}
+
+#[test]
+fn a_jpeg_cut_off_anywhere_is_a_clean_image_or_an_error() {
+    let photo = private_jpeg(&icc_profile(b"RGB "));
+    for len in 0..photo.len() {
+        let cut = &photo[..len];
+        if let Ok(stripped) = crate::jpeg_metadata::without_metadata(cut) {
+            assert!(stripped.len() <= cut.len());
+        }
+        // Cut off inside its headers it is refused, as before. Past them it is an image or an
+        // error, and the image is only what was read to its end: nothing private, and nothing
+        // that a second look would still leave out.
+        let made = embed("cut.jpg", cut, 1);
+        assert!(probe_jpeg(cut).is_ok() || made.is_err(), "{len} bytes");
+        if let Ok(images) = made {
+            let data = &images[0].data;
+            for private in PRIVATE {
+                assert!(!has(data, private), "{private:?} after {len} bytes");
+            }
+            assert!(matches!(crate::jpeg_metadata::without_metadata(data), Ok(std::borrow::Cow::Borrowed(_))), "{len} bytes");
+        }
+    }
+    // Lengths that lie: under two, and past the end of the file.
+    for lie in [[0, 0], [0, 1], [0xFF, 0xFF]] {
+        let mut lying = photo.clone();
+        lying[22..24].copy_from_slice(&lie);
+        assert!(crate::jpeg_metadata::without_metadata(&lying).is_err(), "{lie:?}");
+        assert!(embed("lying.jpg", &lying, 1).is_err(), "{lie:?}");
+    }
+}
+
+/// A file that can't be read to its end is embedded as its pixels alone, and the decoder warns
+/// of every such file that its data ends early, since no end marker stands where one belongs.
+/// That warning used to be waived for all of them, so a picture really cut short, with a broken
+/// segment after what was left of it, was encoded again with the rows the decoder made up and
+/// read as whole in the PDF. Only a picture whose scan is all there is kept, whatever the
+/// decoder warns of.
+#[test]
+fn a_picture_cut_short_before_a_broken_segment_is_refused() {
+    const DIARY: &[u8] = b"Dear diary, nobody reads this";
+    // Noise, so that the scan is long and every part of it carries picture.
+    let mut seed = 0x2545_F491u32;
+    let noise: Vec<u8> = (0..96 * 96 * 3)
+        .map(|_| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 24) as u8
+        })
+        .collect();
+    let image = craft_image_codecs::Image::from_u8(96, 96, craft_image_codecs::ChannelLayout::Rgb, noise).unwrap();
+    let whole = craft_image_codecs::encode(&image, craft_image_codecs::Format::Jpeg, &craft_image_codecs::EncodeOptions::default()).unwrap();
+    let scan = whole.windows(2).position(|w| w == [0xFF, 0xDA]).unwrap();
+    let data = scan + 2 + usize::from(u16::from_be_bytes([whole[scan + 2], whole[scan + 3]]));
+    let end = whole.len() - 2;
+    assert!(end - data > 4096, "a scan of {} bytes", end - data);
+    for broken in [[0xFF, 0xF0, 0x40, 0], [0xFF, 0xF0, 0, 1]] {
+        let tail = [&broken[..], DIARY, &[0xFF, 0xD9]].concat();
+        // All of the scan, then the broken segment: the picture is there, and is embedded.
+        let photo = [&whole[..end], &tail[..]].concat();
+        assert_eq!(crate::jpeg_metadata::without_metadata(&photo).err(), Some(crate::jpeg_metadata::Unreadable));
+        let doc = reopen(&from_images(&[("photo.jpg".into(), photo)]).unwrap());
+        assert!(!has(&write_full(&doc, &SaveOptions::default()).unwrap(), DIARY));
+        // Half, a tenth or all but a few bytes of it, then the same segment: refused, and said why.
+        for kept in [(end - data) / 2, (end - data) / 10, end - data - 64] {
+            let photo = [&whole[..data + kept], &tail[..]].concat();
+            assert_eq!(crate::jpeg_metadata::without_metadata(&photo).err(), Some(crate::jpeg_metadata::Unreadable));
+            // The decoder fills in the rest. It says so where the segment hides the end marker,
+            // and not where it skips the segment and finds the marker.
+            let cut = craft_image_codecs::decode(&photo).unwrap();
+            assert_eq!(crate::cut_off(&cut), broken[2] != 0, "{broken:?}");
+            let refused = from_images(&[("photo.jpg".into(), photo)]).err().map(|e| e.to_string());
+            assert_eq!(refused, Some(format!("photo.jpg: {INCOMPLETE}")), "{kept} of {} bytes, before {broken:?}", end - data);
+        }
+    }
+}
+
+#[test]
+fn what_follows_a_broken_segment_does_not_reach_the_pdf() {
+    const DIARY: &[u8] = b"Dear diary, nobody reads this";
+    let profile = icc_profile(b"RGB ");
+    let whole = private_jpeg(&profile);
+    let whole = &whole[..whole.len() - b"Erika Mustermann's video".len()];
+    let source = craft_image_codecs::decode(whole).unwrap();
+    // After the picture's data, where its end should be: a segment whose length runs past the
+    // end of the file or is under two. Nobody can say what the bytes after
+    // it are.
+    for broken in [[0xFF, 0xF0, 0x40, 0], [0xFF, 0xC8, 0xFF, 0xFF], [0xFF, 0xF0, 0, 1]] {
+        let photo = [&whole[..whole.len() - 2], &broken, DIARY, &[0xFF, 0xD9]].concat();
+        assert!(probe_jpeg(&photo).is_ok());
+        assert_eq!(crate::jpeg_metadata::without_metadata(&photo).err(), Some(crate::jpeg_metadata::Unreadable));
+        // The picture decodes, so it is embedded: its pixels alone, encoded again.
+        let doc = reopen(&from_images(&[("photo.jpg".into(), photo.clone())]).unwrap());
+        let saved = write_full(&doc, &SaveOptions::default()).unwrap();
+        assert!(!has(&saved, DIARY), "the bytes after {broken:?} are in the PDF");
+        for private in PRIVATE {
+            assert!(!has(&saved, private), "{private:?} is in the PDF");
+        }
+        // It is the same picture, at the size its resolution gives it and in its own colours.
+        let m = media(&pages(&doc)[0]);
+        assert!((m[2] - 30.0).abs() < 0.01 && (m[3] - 20.0).abs() < 0.01, "{m:?}");
+        let (n, _, data, _) = icc_of(&doc, &image_of(&doc, 0)).unwrap();
+        assert_eq!((n, data), (3, profile.clone()));
+        let embedded = &extract_images(&doc, &[0], 0).images[0];
+        let shown = craft_image_codecs::decode(&embedded.data).unwrap();
+        assert_eq!((shown.width(), shown.height()), (60, 20));
+        let off = shown.as_u8().unwrap().iter().zip(source.as_u8().unwrap()).map(|(a, b)| a.abs_diff(*b)).max();
+        assert!(off.is_some_and(|off| off <= 2), "{off:?}");
+    }
+    // A table with a length under two is one the decoder gives up on: the file is refused, and
+    // nothing of it is embedded. Before the picture's data the headers don't even read.
+    let photo = [&whole[..whole.len() - 2], &[0xFF, 0xDB, 0, 1], DIARY, &[0xFF, 0xD9]].concat();
+    assert!(probe_jpeg(&photo).is_ok());
+    let refused = from_images(&[("photo.jpg".into(), photo)]).err().map(|e| e.to_string());
+    assert_eq!(refused.as_deref(), Some("photo.jpg: the JPEG is damaged: its data can't be read to the end and the picture doesn't decode"));
+    let scan = whole.windows(2).position(|w| w == [0xFF, 0xDA]).unwrap();
+    let photo = [&whole[..scan], &[0xFF, 0xDB, 0, 1], DIARY, &whole[scan..]].concat();
+    assert!(from_images(&[("photo.jpg".into(), photo)]).is_err());
+}
+
+/// A CMYK JPEG has to be decoded to come out in the page's colours, and what decoding it takes
+/// goes by its own header: the frame was made room for before its size was compared with the
+/// dictionary's, which is what had been paid for. It is compared first now, and the decoder is
+/// held to the size that was checked. Not decoded, it is left out with the reason: written as
+/// it is, it would show as a negative.
+#[test]
+fn a_cmyk_jpeg_larger_than_its_dictionary_says_isnt_decoded() {
+    use pdfcraft_cos::{Document, ImageBudget};
+    let jpeg = flat_four_component_jpeg([255, 0, 0, 0], 0);
+    let image = |side: i64| {
+        let mut d = image_dict(side, side, "DeviceCMYK", 8);
+        d.set(b"Filter".to_vec(), Object::name("DCTDecode"));
+        Stream::from_raw(d, jpeg.clone())
+    };
+    let decodes = |doc: &Document, image: pdfcraft_cos::ObjRef| {
+        crate::extract::JPEGS_DECODED.with(|n| n.set(0));
+        let file = crate::extract::image_file_within(doc, image, &mut ImageBudget::with_work(u64::MAX)).map(|f| f.0);
+        (crate::extract::JPEGS_DECODED.with(std::cell::Cell::get), file)
+    };
+    let mut doc = Document::new_empty();
+    let (honest, lying) = (doc.add(Object::Stream(image(8))), doc.add(Object::Stream(image(1))));
+    assert_eq!(decodes(&doc, honest), (1, Ok("png")));
+    let (decoded, file) = decodes(&doc, lying);
+    assert_eq!(decoded, 0, "not decoded");
+    assert!(file.is_err(), "left out, not written as a negative: {file:?}");
+    // The decoder refuses a frame of another size than the one it is given the room for, and
+    // has the room for one of that size, whatever its components are sampled at.
+    assert!(matches!(craft_jpeg::decode(&jpeg, &crate::extract::jpeg_limits(1, 1, 4), Some(0)), Err(craft_jpeg::Error::LimitExceeded(_))));
+    assert!(craft_jpeg::decode(&jpeg, &crate::extract::jpeg_limits(8, 8, 4), Some(0)).is_ok());
+    let photo = phone_jpeg(1, 72);
+    assert!(craft_jpeg::decode(&photo, &crate::extract::jpeg_limits(60, 20, 3), None).is_ok());
+    assert!(craft_jpeg::decode(&photo, &crate::extract::jpeg_limits(20, 20, 3), None).is_err());
+}
+
+/// A three-component JPEG that has to be decoded (here for its soft mask) was decoded without
+/// its Adobe segment being read, so samples stored as RGB (transform 0) came out converted from
+/// YCbCr, in other colours than the page shows. It is decoded as the page renderer decodes it:
+/// the segment decides, then the filter's `/ColorTransform`, then the default, except that
+/// `/ColorTransform 0` leaves samples the segment calls YCbCr as they are, and that four
+/// components are not read by `/ColorTransform`.
+#[test]
+fn a_decoded_jpeg_is_read_in_the_colours_its_transform_says() {
+    // Stored as they are these samples are a red; read as YCbCr they are a green.
+    let stored = [200, 50, 50];
+    let as_stored = |p: &[u8]| p[0].abs_diff(200) <= 2 && p[1].abs_diff(50) <= 2 && p[2].abs_diff(50) <= 2;
+    let converted = |p: &[u8]| p[0].abs_diff(91) <= 3 && p[1] >= 250 && p[2].abs_diff(62) <= 3;
+    let parms = |transform: i64| Object::Dict([(b"ColorTransform".to_vec(), Object::Int(transform))].into_iter().collect());
+    #[derive(Clone, Copy, Debug)]
+    enum Given {
+        Direct,
+        ByReference,
+        /// Behind a Flate filter, in the array of both filters' parameters.
+        InAChain,
+    }
+    for (what, adobe, entry, given, shown) in [
+        ("an Adobe segment saying none", Some(0), None, Given::Direct, true),
+        ("an Adobe segment saying YCbCr", Some(1), None, Given::Direct, false),
+        ("nothing: the default", None, None, Given::Direct, false),
+        ("/ColorTransform 0", None, Some(0), Given::Direct, true),
+        ("/ColorTransform 0 by reference", None, Some(0), Given::ByReference, true),
+        ("/ColorTransform 0 behind another filter", None, Some(0), Given::InAChain, true),
+        ("/ColorTransform 1", None, Some(1), Given::Direct, false),
+        ("nothing, behind another filter", None, None, Given::InAChain, false),
+        // The segment is what counts where both are given, for none.
+        ("an Adobe segment saying none and /ColorTransform 1", Some(0), Some(1), Given::Direct, true),
+        // Not where `/ColorTransform 0` is given too: the page renderer leaves the samples as
+        // they are, and so does the export.
+        ("an Adobe segment saying YCbCr and /ColorTransform 0", Some(1), Some(0), Given::Direct, true),
+    ] {
+        let jpeg = flat_jpeg(&stored, adobe);
+        let mut doc = from_images(&[("flat.png".into(), png_bytes(false))]).unwrap();
+        with_image(&mut doc, |doc| {
+            let mut d = image_dict(8, 8, "DeviceRGB", 8);
+            let m = doc.add(Object::Stream(Stream::from_raw(image_dict(8, 8, "DeviceGray", 8), vec![255; 64])));
+            d.set(b"SMask".to_vec(), Object::Ref(m));
+            let entry = entry.map(parms);
+            match given {
+                Given::Direct | Given::ByReference => {
+                    d.set(b"Filter".to_vec(), Object::name("DCTDecode"));
+                    if let Some(entry) = entry {
+                        let entry = if matches!(given, Given::ByReference) { Object::Ref(doc.add(entry)) } else { entry };
+                        d.set(b"DecodeParms".to_vec(), entry);
+                    }
+                    Stream::from_raw(d, jpeg.clone())
+                }
+                Given::InAChain => {
+                    d.set(b"Filter".to_vec(), Object::Array(vec![Object::name("FlateDecode"), Object::name("DCTDecode")]));
+                    if let Some(entry) = entry {
+                        d.set(b"DecodeParms".to_vec(), Object::Array(vec![Object::Null, entry]));
+                    }
+                    Stream::from_raw(d, pdfcraft_filters::encode_flate(&jpeg))
+                }
+            }
+        });
+        let (ext, rgba) = exported_rgba(&doc);
+        assert_eq!(ext, "png", "{what}");
+        let right = |p: &[u8; 4]| if shown { as_stored(p) } else { converted(p) };
+        assert!(rgba.as_chunks::<4>().0.iter().all(right), "{what}: {:?}", &rgba[..4]);
+    }
+    // Four components without an Adobe segment: the page renderer doesn't read `/ColorTransform`
+    // for them, so `/ColorTransform 1` leaves the inks as stored, not YCCK (which is cyan here).
+    let jpeg = flat_jpeg(&[179, 171, 1, 0], None);
+    let mut doc = from_images(&[("flat.png".into(), png_bytes(false))]).unwrap();
+    with_image(&mut doc, |_| {
+        let mut d = image_dict(8, 8, "DeviceCMYK", 8);
+        d.set(b"Filter".to_vec(), Object::name("DCTDecode"));
+        d.set(b"DecodeParms".to_vec(), parms(1));
+        Stream::from_raw(d, jpeg.clone())
+    });
+    let (_, rgba) = exported_rgba(&doc);
+    assert!(
+        rgba.as_chunks::<4>().0.iter().all(|p| p[0].abs_diff(76) <= 3 && p[1].abs_diff(84) <= 3 && p[2] >= 250),
+        "CMYK as stored despite /ColorTransform 1: {:?}",
+        &rgba[..4]
+    );
+}
+
+/// A JPEG is written as is only where a decoder reading the file by itself shows what the page
+/// shows. One the PDF reads otherwise (its `/ColorTransform` against what the file says or
+/// leaves to the default, its `/Decode`) is decoded the way the page reads it and written as a
+/// PNG: as is, a red stored untransformed under `/ColorTransform 0` came out green.
+#[test]
+fn a_jpeg_is_written_as_is_only_when_a_decoder_reads_it_as_the_page_does() {
+    let red = [200u8, 50, 50];
+    let parms = |transform: i64| Object::Dict([(b"ColorTransform".to_vec(), Object::Int(transform))].into_iter().collect());
+    let near = |p: &[u8], want: [u8; 3]| p.iter().zip(want).all(|(a, b)| a.abs_diff(b) <= 3);
+    let real = |n: f64| Object::Real(n);
+    let ints = |v: &[i64]| Object::Array(v.iter().map(|&i| Object::Int(i)).collect());
+    // (what, samples, Adobe segment, colour space, /ColorTransform, behind Flate, /Decode, written as is, colour shown)
+    #[allow(clippy::type_complexity)]
+    let cases: Vec<(&str, Vec<u8>, Option<u8>, &str, Option<i64>, bool, Option<Object>, bool, [u8; 3])> = vec![
+        ("RGB, nothing said", red.to_vec(), None, "DeviceRGB", None, false, None, true, [91, 255, 62]),
+        ("RGB, /ColorTransform 0", red.to_vec(), None, "DeviceRGB", Some(0), false, None, false, red),
+        ("RGB, /ColorTransform 0 behind Flate", red.to_vec(), None, "DeviceRGB", Some(0), true, None, false, red),
+        ("RGB, /ColorTransform 1", red.to_vec(), None, "DeviceRGB", Some(1), false, None, true, [91, 255, 62]),
+        ("RGB, Adobe none", red.to_vec(), Some(0), "DeviceRGB", None, false, None, false, red),
+        ("RGB, Adobe none and /ColorTransform 1", red.to_vec(), Some(0), "DeviceRGB", Some(1), false, None, false, red),
+        ("RGB, Adobe YCbCr and /ColorTransform 0", red.to_vec(), Some(1), "DeviceRGB", Some(0), false, None, false, red),
+        ("RGB, default /Decode", red.to_vec(), None, "DeviceRGB", None, false, Some(ints(&[0, 1, 0, 1, 0, 1])), true, [91, 255, 62]),
+        ("RGB, inverting /Decode", red.to_vec(), Some(0), "DeviceRGB", None, false, Some(ints(&[1, 0, 1, 0, 1, 0])), false, [55, 205, 205]),
+        (
+            "RGB, /Decode halving red",
+            red.to_vec(),
+            Some(0),
+            "DeviceRGB",
+            None,
+            false,
+            Some(Object::Array(vec![real(0.0), real(0.5), real(0.0), real(1.0), real(0.0), real(1.0)])),
+            false,
+            [100, 50, 50],
+        ),
+        ("grey, inverting /Decode", vec![200], None, "DeviceGray", None, false, Some(ints(&[1, 0])), false, [55, 55, 55]),
+        ("grey, /ColorTransform 0", vec![200], None, "DeviceGray", Some(0), false, None, true, [200, 200, 200]),
+    ];
+    for (what, samples, adobe, space, entry, chained, decode, as_is, shown) in cases {
+        let jpeg = flat_jpeg(&samples, adobe);
+        let mut doc = from_images(&[("flat.png".into(), png_bytes(false))]).unwrap();
+        with_image(&mut doc, |_| {
+            let mut d = image_dict(8, 8, space, 8);
+            if let Some(decode) = decode.clone() {
+                d.set(b"Decode".to_vec(), decode);
+            }
+            if chained {
+                d.set(b"Filter".to_vec(), Object::Array(vec![Object::name("FlateDecode"), Object::name("DCTDecode")]));
+                if let Some(entry) = entry {
+                    d.set(b"DecodeParms".to_vec(), Object::Array(vec![Object::Null, parms(entry)]));
+                }
+                Stream::from_raw(d, pdfcraft_filters::encode_flate(&jpeg))
+            } else {
+                d.set(b"Filter".to_vec(), Object::name("DCTDecode"));
+                if let Some(entry) = entry {
+                    d.set(b"DecodeParms".to_vec(), parms(entry));
+                }
+                Stream::from_raw(d, jpeg.clone())
+            }
+        });
+        let doc = reopen(&doc);
+        let out = extract_images(&doc, &[0], 0);
+        assert!(out.skipped.is_empty(), "{what}: {:?}", out.skipped);
+        let image = &out.images[0];
+        assert_eq!(image.extension == "jpg", as_is, "{what}");
+        if as_is {
+            // What a decoder shows of the file is what the JPEG itself says.
+            assert_eq!(image.data, jpeg, "{what}");
+        } else {
+            let rgba = craft_image_codecs::decode(&image.data).unwrap().to_rgba8();
+            assert!(rgba.as_chunks::<4>().0.iter().all(|p| near(p, shown)), "{what}: {:?}", &rgba[..4]);
+        }
+        // Save image as writes the same file.
+        let page = pdfcraft_model::pages(&doc)[0].clone();
+        let res = doc.resolve(page.dict.get(b"Resources").unwrap()).as_dict().cloned().unwrap();
+        let xo = doc.resolve(res.get(b"XObject").unwrap()).as_dict().cloned().unwrap();
+        let r = xo.iter().next().map(|(_, v)| v.as_ref().unwrap()).unwrap();
+        assert_eq!(image_file(&doc, r).unwrap(), (image.extension, image.data.clone()), "{what}");
+    }
+}
+
+/// A JPEG that can't be decoded the way the page reads it (too large to decode, or not the size
+/// its dictionary says) is left out with the reason where a file of it would show other colours
+/// than the page, and written as is, as before, where it would show the same.
+#[test]
+fn a_jpeg_that_cant_be_read_as_the_page_does_is_left_out_not_miscoloured() {
+    let parms = Object::Dict([(b"ColorTransform".to_vec(), Object::Int(0))].into_iter().collect());
+    for (what, w, transform) in [
+        ("too large, /ColorTransform 0", 20_000, true),
+        ("too large", 20_000, false),
+        ("not its size, /ColorTransform 0", 4, true),
+        ("not its size", 4, false),
+    ] {
+        let jpeg = flat_jpeg(&[200, 50, 50], None);
+        let mut doc = from_images(&[("flat.png".into(), png_bytes(false))]).unwrap();
+        with_image(&mut doc, |_| {
+            let mut d = image_dict(w, w, "DeviceRGB", 8);
+            d.set(b"Filter".to_vec(), Object::name("DCTDecode"));
+            if transform {
+                d.set(b"DecodeParms".to_vec(), parms.clone());
+            }
+            Stream::from_raw(d, jpeg.clone())
+        });
+        let out = extract_images(&doc, &[0], 0);
+        if transform {
+            assert!(out.images.is_empty() && out.skipped.len() == 1, "{what}: {:?}", out.skipped);
+        } else {
+            assert_eq!((out.images.len(), out.images.first().map(|i| &i.data)), (1, Some(&jpeg)), "{what}");
+        }
+    }
+}
+
+/// A JPEG that can't be decoded (too large to, or not the size its dictionary says) is written
+/// as is only when it has no transparency: with a soft mask, a stencil mask or a colour key, the
+/// file would show what the mask hides, so it is left out with the reason instead. Behind
+/// another filter too, where the JPEG is unwrapped first. (Not compared with the rendered page:
+/// the renderer makes room for the dictionary's size, gigabytes for these.)
+#[test]
+fn a_masked_jpeg_that_cant_be_decoded_is_left_out_not_written_opaque() {
+    for side in [20_000, 4] {
+        for wrapped in [false, true] {
+            for mask in ["none", "soft mask", "stencil mask", "colour key"] {
+                let what = format!("{side} × {side}, wrapped {wrapped}, {mask}");
+                let jpeg = flat_jpeg(&[200, 50, 50], None);
+                let mut doc = from_images(&[("flat.png".into(), png_bytes(false))]).unwrap();
+                with_image(&mut doc, |doc| {
+                    let mut d = image_dict(side, side, "DeviceRGB", 8);
+                    match mask {
+                        "soft mask" => {
+                            let m = doc.add(Object::Stream(Stream::from_raw(image_dict(8, 8, "DeviceGray", 8), vec![0; 64])));
+                            d.set(b"SMask".to_vec(), Object::Ref(m));
+                        }
+                        "stencil mask" => {
+                            let mut md = image_dict(8, 8, "DeviceGray", 1);
+                            md.remove(b"ColorSpace");
+                            md.set(b"ImageMask".to_vec(), Object::Bool(true));
+                            let m = doc.add(Object::Stream(Stream::from_raw(md, vec![0xFF; 8])));
+                            d.set(b"Mask".to_vec(), Object::Ref(m));
+                        }
+                        "colour key" => d.set(b"Mask".to_vec(), Object::Array([190, 210, 40, 60, 40, 60].map(Object::Int).to_vec())),
+                        _ => {}
+                    }
+                    if wrapped {
+                        d.set(b"Filter".to_vec(), Object::Array(vec![Object::name("FlateDecode"), Object::name("DCTDecode")]));
+                        Stream::from_raw(d, pdfcraft_filters::encode_flate(&jpeg))
+                    } else {
+                        d.set(b"Filter".to_vec(), Object::name("DCTDecode"));
+                        Stream::from_raw(d, jpeg.clone())
+                    }
+                });
+                let doc = reopen(&doc);
+                let out = extract_images(&doc, &[0], 0);
+                if mask == "none" {
+                    assert_eq!((out.images.len(), out.images.first().map(|i| &i.data)), (1, Some(&jpeg)), "{what}: written as is");
+                } else {
+                    assert!(
+                        out.images.is_empty() && out.skipped.len() == 1,
+                        "{what}: {:?}",
+                        out.images.iter().map(|i| i.extension).collect::<Vec<_>>()
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// A soft mask that is a JPEG behind another filter is read, as the image itself is: it was
+/// left out, and the image exported without its transparency.
+#[test]
+fn a_flate_wrapped_jpeg_soft_mask_is_kept() {
+    let mask = flat_jpeg(&[0], None);
+    let mut doc = from_images(&[("flat.png".into(), png_bytes(false))]).unwrap();
+    with_image(&mut doc, |doc| {
+        let mut m = image_dict(8, 8, "DeviceGray", 8);
+        m.set(b"Filter".to_vec(), Object::Array(vec![Object::name("FlateDecode"), Object::name("DCTDecode")]));
+        let m = doc.add(Object::Stream(Stream::from_raw(m, pdfcraft_filters::encode_flate(&mask))));
+        let mut d = image_dict(8, 8, "DeviceRGB", 8);
+        d.set(b"Filter".to_vec(), Object::name("DCTDecode"));
+        d.set(b"SMask".to_vec(), Object::Ref(m));
+        Stream::from_raw(d, flat_jpeg(&[200, 50, 50], Some(0)))
+    });
+    let doc = reopen(&doc);
+    let (ext, rgba) = exported_rgba(&doc);
+    assert_eq!(ext, "png");
+    assert!(alphas(&rgba).iter().all(|&a| a <= 3), "{:?}", alphas(&rgba));
+}
+
+/// An RLE8 BMP of `side` × `side` pixels that has only its header, `data` bytes nobody reads and
+/// the end of the picture: everything it is is in its header.
+fn sparse_bmp(side: i32, data: usize) -> Vec<u8> {
+    let offset = 14 + 40 + 4;
+    let mut bmp = b"BM".to_vec();
+    bmp.extend_from_slice(&u32::try_from(offset + data + 2).unwrap().to_le_bytes());
+    bmp.extend_from_slice(&[0; 4]);
+    bmp.extend_from_slice(&u32::try_from(offset).unwrap().to_le_bytes());
+    bmp.extend_from_slice(&40u32.to_le_bytes());
+    bmp.extend_from_slice(&side.to_le_bytes());
+    bmp.extend_from_slice(&side.to_le_bytes());
+    bmp.extend_from_slice(&1u16.to_le_bytes());
+    bmp.extend_from_slice(&8u16.to_le_bytes());
+    for field in [1u32, 0, 2835, 2835, 1, 0] {
+        bmp.extend_from_slice(&field.to_le_bytes());
+    }
+    bmp.extend_from_slice(&[10, 20, 30, 0]); // the palette's one colour
+    bmp.extend_from_slice(&[0, 1]); // end of the picture
+    bmp.resize(bmp.len() + data, 0);
+    bmp
+}
+
+/// A BMP's header alone says how large it is, and the decoder makes room for all of it. More than
+/// 512 MiB is refused before that, as it was by the decoder before this one; with the decoder's
+/// own limit a file of 64 KB got gigabytes.
+#[test]
+fn a_bmp_that_decodes_to_more_than_512_mib_is_refused() {
+    let (over, under) = (sparse_bmp(13_400, 1 << 16), sparse_bmp(300, 0));
+    const { assert!(13_400 * 13_400 * 3 > MAX_DECODED_SMALL) };
+    match embed("over.bmp", &over, 1) {
+        Err(CreateError::Image(_, why)) => assert!(why.contains("too large"), "{why}"),
+        Err(other) => panic!("{other:?}"),
+        Ok(pages) => panic!("decoded {} bytes", pages[0].data.len()),
+    }
+    assert_eq!(embed("under.bmp", &under, 1).unwrap()[0].px, (300, 300));
+}
+
+/// What is made of decoded pixels is at most as large as they are: one byte for a gray pixel,
+/// three for a coloured one, and one more for its opacity.
+#[test]
+fn an_image_takes_no_more_than_its_decoded_pixels() {
+    let image = |made: Option<Embedded>| made.map(|e| (e.data, e.smask.map(|(_, alpha)| alpha))).unwrap();
+    assert_eq!(image(coloured_image::<3>(&[1, 2, 3, 4, 4, 4], (2, 1), (72.0, 72.0))), (vec![1, 2, 3, 4, 4, 4], None));
+    assert_eq!(image(coloured_image::<3>(&[7, 7, 7, 4, 4, 4], (2, 1), (72.0, 72.0))), (vec![7, 4], None));
+    assert_eq!(image(coloured_image::<4>(&[1, 2, 3, 255, 4, 4, 4, 9], (2, 1), (72.0, 72.0))), (vec![1, 2, 3, 4, 4, 4], Some(vec![255, 9])));
+    assert_eq!(image(coloured_image::<4>(&[5, 5, 5, 255], (1, 1), (72.0, 72.0))), (vec![5], None));
+    assert_eq!(image(coloured_image::<2>(&[5, 255, 6, 0], (2, 1), (72.0, 72.0))), (vec![5, 6], Some(vec![255, 0])));
+}
+
+/// A PNG's colour profile and text may inflate to 64 MiB, as with the decoder before this one,
+/// not to the gigabytes its pixels may take. A profile past that is left out, as one that can't
+/// be read is; the picture is kept.
+#[test]
+fn a_png_profile_or_text_that_inflates_past_its_limit_is_left_out() {
+    let chunk = |kind: &[u8; 4], data: &[u8]| {
+        let body = [&kind[..], data].concat();
+        [&u32::try_from(data.len()).unwrap().to_be_bytes()[..], &body, &png_crc32(&body).to_be_bytes()].concat()
+    };
+    let img = craft_image_codecs::Image::from_u8(2, 1, craft_image_codecs::ChannelLayout::Rgb, vec![1, 2, 3, 4, 5, 6]).unwrap();
+    let plain = craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap();
+    // After the signature and the header.
+    let with = |extra: &[u8]| [&plain[..33], extra, &plain[33..]].concat();
+    let zeros = |mib: usize| pdfcraft_filters::encode_flate(&vec![0u8; mib << 20]);
+    let profile = |mib: usize| chunk(b"iCCP", &[b"p\0\0".as_slice(), &zeros(mib)].concat());
+    let icc = |png: &[u8]| {
+        let page = embed("a.png", png, 1).unwrap().remove(0);
+        assert_eq!(page.data, [1, 2, 3, 4, 5, 6], "the picture is kept");
+        page.icc.map(|icc| icc.len())
+    };
+    assert_eq!(icc(&with(&profile(2))), Some(2 << 20), "a large profile is the picture's");
+    assert_eq!(icc(&with(&profile(70))), None, "one past the limit is not read");
+    let text = chunk(b"zTXt", &[b"words\0\0".as_slice(), &zeros(70)].concat());
+    assert!(matches!(png_metadata_bounded(&with(&text)), Some(std::borrow::Cow::Owned(kept)) if kept == plain));
+    let small = chunk(b"tEXt", b"words\0a few");
+    assert!(matches!(png_metadata_bounded(&with(&small)), Some(std::borrow::Cow::Borrowed(_))));
+    assert_eq!(icc(&with(&[text, small].concat())), None);
 }

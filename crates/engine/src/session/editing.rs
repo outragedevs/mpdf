@@ -111,6 +111,50 @@ fn icon_changed(previous: &pdfcraft_cos::Document, restored: &pdfcraft_cos::Docu
     false
 }
 
+/// Whether an edit left the document as `before` was: the same objects (compared by pointer
+/// first, as an edit's copy shares every object it does not touch, then by value), the same
+/// trailer and the same need for a full save (and a new identifier). Such an edit is no edit: it leaves undo, redo and
+/// the unsaved mark alone, whoever asked for it (a script hiding a hidden template, a batch of
+/// such requests, a reset of fields already at their defaults). What it said in its copy's repair
+/// log is kept all the same ([`keep_reports`]).
+fn unchanged(before: &pdfcraft_cos::Document, after: &pdfcraft_cos::Document) -> bool {
+    if before.full_save_required() != after.full_save_required()
+        || before.new_id_required() != after.new_id_required()
+        || before.encryption_changed() != after.encryption_changed()
+        || before.trailer() != after.trailer()
+    {
+        return false;
+    }
+    let edited: std::collections::BTreeSet<u32> = before.modified_objects().into_iter().chain(after.modified_objects()).collect();
+    edited.into_iter().all(|num| {
+        let generation = after.generation(num);
+        if generation != before.generation(num) {
+            return false;
+        }
+        let object = pdfcraft_cos::ObjRef::new(num, generation);
+        let (was, is) = (before.get(object), after.get(object));
+        Arc::ptr_eq(&was, &is) || was == is
+    })
+}
+
+/// Keep in the document `cos` what an edit that changed nothing wrote in the repair log of its
+/// copy `next` (the values an import refused, the comments it took without their appearance, the
+/// repairs it made notes of), which is reported, not undone: [`unchanged`] leaves the log out.
+fn keep_reports(cos: &mut pdfcraft_cos::Document, next: &pdfcraft_cos::Document) {
+    let (kept, said) = (cos.repair_log(), next.repair_log());
+    // The copy's log starts with the document's, as the copy was made from it.
+    let new: Vec<String> = match said.get(..kept.len()) {
+        Some(start) if start == kept => said.get(kept.len()..).unwrap_or_default().to_vec(),
+        _ => {
+            let known: std::collections::HashSet<&String> = kept.iter().collect();
+            said.iter().filter(|line| !known.contains(line)).cloned().collect()
+        }
+    };
+    for line in new {
+        cos.note_repair(line);
+    }
+}
+
 fn sync_script_history(doc: &Document, previous: &pdfcraft_cos::Document, restored: &pdfcraft_cos::Document) {
     if let Ok(mut runtime) = doc.js_runtime.lock() {
         let mut budget = 250_000;
@@ -125,19 +169,31 @@ fn sync_script_history(doc: &Document, previous: &pdfcraft_cos::Document, restor
 impl Session {
     /// Apply an edit. On success the previous state is undoable and the view data is refreshed.
     pub fn apply(&mut self, id: DocId, edit: Edit) -> Result<(), EditError> {
-        self.apply_reporting(id, edit).map(|_| ())
+        self.apply_reporting(id, edit, &[]).map(|_| ())
+    }
+
+    /// [`Session::apply`] for what a script did that also turned `layers`: they are turned with
+    /// the edit, and the scripts it sets off read them so.
+    pub(crate) fn apply_turning(&mut self, id: DocId, edit: Edit, layers: &[(usize, bool)]) -> Result<(), EditError> {
+        self.apply_reporting(id, edit, layers).map(|_| ())
     }
 
     /// Edit a PDF ▸ Edit text: make the grouped text on `page` (0-based) editable, as one undoable
     /// [`Edit::PrepareText`], and say what it prepared, which fonts' maps it repaired and which
     /// groups it left as they were (and why). The counts are this edit's own, not a preview's.
     pub fn prepare_text(&mut self, id: DocId, page: usize) -> Result<pdfcraft_edit::text::forms::Preparation, EditError> {
-        self.apply_reporting(id, Edit::PrepareText { page })?
+        self.apply_reporting(id, Edit::PrepareText { page }, &[])?
             .ok_or_else(|| EditError::Invalid("preparing grouped text gave no result; the document was not changed".into()))
     }
 
-    /// [`Session::apply`], giving back what an [`Edit::PrepareText`] did (`None` for other edits).
-    fn apply_reporting(&mut self, id: DocId, edit: Edit) -> Result<Option<pdfcraft_edit::text::forms::Preparation>, EditError> {
+    /// [`Session::apply_turning`], giving back what an [`Edit::PrepareText`] did (`None` for other
+    /// edits).
+    fn apply_reporting(
+        &mut self,
+        id: DocId,
+        edit: Edit,
+        layers: &[(usize, bool)],
+    ) -> Result<Option<pdfcraft_edit::text::forms::Preparation>, EditError> {
         let now = self.now();
         let today = self.today();
         let js_off = self.js_off;
@@ -164,6 +220,8 @@ impl Session {
         cx.today = today;
         let reason = doc.read_only_reason.clone().unwrap_or_default();
         let signed = doc.is_signed();
+        let view = crate::script_view::ScriptView::of(doc);
+        let places = crate::script_view::layer_places(doc);
         let editor = doc.editor.as_mut().ok_or(EditError::ReadOnly(reason))?;
         if let Some(p) = editor.cos.permissions() {
             check_permission(&edit, &p)?;
@@ -179,8 +237,8 @@ impl Session {
         if !js_off && uses_scripts(&edit) {
             let mut runner = js::JsRunner::new(&next, &name, highlight);
             runner.runtime = doc.js_runtime.clone();
-            runner.doc.zoom = doc.js_zoom;
-            runner.doc.page = doc.js_page;
+            view.tell(&doc.info, &mut runner.doc);
+            runner.turn_layers(layers);
             cx.js = Some(runner);
         }
         cx.renamed_fields.clear();
@@ -192,6 +250,7 @@ impl Session {
         // nothing unsaved); what they showed or asked for still goes out. Only an event on its own:
         // a batch keeps the other edits it holds.
         if cx.xfa_unchanged && matches!(edit, Edit::XfaEvent { .. }) {
+            keep_reports(&mut editor.cos, &next);
             take_xfa_output(doc, cx.xfa_out, cx.xfa_ran_away);
             return Ok(None);
         }
@@ -204,13 +263,16 @@ impl Session {
             // Fail closed.
             let before: std::collections::HashSet<_> = pdfcraft_model::pages(&editor.cos).iter().map(|p| p.obj).collect();
             let after: std::collections::HashSet<_> = pdfcraft_model::pages(&next).iter().map(|p| p.obj).collect();
+            // Either refusal also discards what the batch's field scripts left in the realm.
             if cx.redaction_marks.iter().any(|(o, _)| !after.contains(o)) && after.iter().any(|o| !before.contains(o)) {
+                discard_edit_callbacks(&cx);
                 return Err(EditError::Invalid(
                     "a batch that deletes a page with a redaction mark and adds pages can't be verified; the document was not changed".into(),
                 ));
             }
             guard(|| shown_under_redactions(&next, &cx.redaction_marks, &cx.redaction_overlays, doc.password.as_deref()))
-                .unwrap_or_else(|m| Err(EditError::Invalid(format!("{} failed unexpectedly ({m}); the document was not changed", edit.label()))))?;
+                .unwrap_or_else(|m| Err(EditError::Invalid(format!("{} failed unexpectedly ({m}); the document was not changed", edit.label()))))
+                .inspect_err(|_| discard_edit_callbacks(&cx))?;
         }
         // Renamed fields are said, not slipped in: a repair-log note (with the caveat that
         // scripts were left alone) and a count in the undo step's label.
@@ -324,6 +386,9 @@ impl Session {
             discard_edit_callbacks(&cx);
             return Err(EditError::SignedRewrite(edit.label().to_string()));
         }
+        // An edit that changed nothing makes no undo step and leaves the document as saved; what
+        // its scripts said, the layers they turned and where they went still count.
+        let changed = keys_after(&edit).is_some() || !unchanged(&editor.cos, &next);
         let mut notices = edit_notices(&edit, &editor.cos, &next);
         // Places applied redactions left that still hold the removed text, and what became of
         // the PDF/A or PDF/UA identification in the XMP they removed: said, not silent.
@@ -331,37 +396,13 @@ impl Session {
         if cx.redaction_identification != pdfcraft_redact::Identification::default() {
             notices.push(EditNotice::RedactionIdentification(cx.redaction_identification));
         }
-        let previous = std::mem::replace(&mut editor.cos, next);
-        let keys = keys_after(&edit).unwrap_or_else(|| editor.keys.clone());
-        let previous_keys = std::mem::replace(&mut editor.keys, keys);
-        editor.undo.push((label, previous, previous_keys, scope));
-        if editor.undo.len() > MAX_UNDO {
-            editor.undo.remove(0);
+        if changed {
+            Self::record_edit(doc, next, &edit, label, scope, &cx)?;
+        } else {
+            // No undo step, but what the edit said is said: the values an import refused, the
+            // repairs it made notes of.
+            keep_reports(&mut editor.cos, &next);
         }
-        editor.redo.clear();
-        Self::adopt_keys(doc);
-        let refreshed = guard(|| if scope == Scope::Content { Self::refresh_content(doc, Some(&edit)) } else { Self::refresh_scoped(doc, scope) })
-            .unwrap_or_else(|m| Err(EditError::Reopen(m)));
-        if let Err(e) = refreshed {
-            discard_edit_callbacks(&cx);
-            // Roll back: the edit produced something we cannot display.
-            if let Some(ed) = doc.editor.as_mut()
-                && let Some((_, prev, keys, _)) = ed.undo.pop()
-            {
-                ed.cos = prev;
-                ed.keys = keys;
-            }
-            Self::adopt_keys(doc);
-            if !matches!(guard(|| Self::refresh(doc)), Ok(Ok(()))) {
-                Self::show_released(doc);
-            }
-            return Err(e);
-        }
-        doc.dirty = true;
-        if let Ok(mut runtime) = doc.js_runtime.lock() {
-            runtime.sync_field_ids(doc.form.iter().map(|f| crate::js::field_object_id(f.obj)));
-        }
-        doc.generation += 1;
         doc.edit_notices = notices;
         // Only this edit's exits are skipped on the next focus loss: one an earlier change ran is
         // no reason to skip a later one.
@@ -376,30 +417,86 @@ impl Session {
         note_warnings(&mut doc.xfa_warnings, &xfa_notes);
         let notes = doc.xfa_warnings.clone();
         note_warnings(&mut doc.info.warnings, &notes);
+        // The field highlight the edit's scripts set is what the next script reads.
+        let shown = cx.highlight();
+        let turned = cx.js.as_ref().map_or_else(|| layers.to_vec(), js::JsRunner::layers_turned);
+        crate::script_view::set_layers(doc, &places, &turned);
         if let Some(js) = cx.js {
+            // The page a field script went to is the one the next script reads, when no viewer
+            // goes there and tells.
+            if !doc.js_view_told {
+                doc.js_page = js.doc.page;
+            }
             doc.js_output.append(js.output);
         }
         take_xfa_output(doc, cx.xfa_out, cx.xfa_ran_away);
+        if shown != highlight {
+            self.field_highlight = shown;
+        }
         Ok(cx.prepared)
+    }
+
+    /// Make `next` the document's state as edit `edit`'s undo step: the view refreshed for
+    /// `scope`, the document unsaved. A state that can't be shown is rolled back, and the edit's
+    /// script callbacks discarded.
+    fn record_edit(doc: &mut Document, next: pdfcraft_cos::Document, edit: &Edit, label: Label, scope: Scope, cx: &EditCtx) -> Result<(), EditError> {
+        let Some(editor) = doc.editor.as_mut() else { return Err(EditError::ReadOnly(String::new())) };
+        let previous = std::mem::replace(&mut editor.cos, next);
+        let keys = keys_after(edit).unwrap_or_else(|| editor.keys.clone());
+        let previous_keys = std::mem::replace(&mut editor.keys, keys);
+        editor.undo.push((label, previous, previous_keys, scope, doc.numbering.now.clone()));
+        if editor.undo.len() > MAX_UNDO {
+            editor.undo.remove(0);
+        }
+        editor.redo.clear();
+        Self::adopt_keys(doc);
+        let refreshed = guard(|| if scope == Scope::Content { Self::refresh_content(doc, Some(edit)) } else { Self::refresh_scoped(doc, scope) })
+            .unwrap_or_else(|m| Err(EditError::Reopen(m)));
+        if let Err(e) = refreshed {
+            discard_edit_callbacks(cx);
+            // Roll back: the edit produced something we cannot display.
+            if let Some(ed) = doc.editor.as_mut()
+                && let Some((_, prev, keys, _, ids)) = ed.undo.pop()
+            {
+                ed.cos = prev;
+                doc.numbering.now = ids;
+                ed.keys = keys;
+            }
+            Self::adopt_keys(doc);
+            if !matches!(guard(|| Self::refresh(doc)), Ok(Ok(()))) {
+                Self::show_released(doc);
+            }
+            return Err(e);
+        }
+        doc.dirty = true;
+        if let Ok(mut runtime) = doc.js_runtime.lock() {
+            runtime.sync_field_ids(doc.form.iter().map(|f| crate::js::field_object_id(f.obj)));
+        }
+        doc.generation += 1;
+        Ok(())
     }
 
     /// Undo the last edit of document `id`, keeping it for [`Session::redo`]. Returns its label.
     pub fn undo(&mut self, id: DocId) -> Result<Label, EditError> {
         let doc = self.doc_mut(id)?;
         let editor = doc.editor.as_mut().ok_or(EditError::NothingToUndo)?;
-        let (label, prev, keys, scope) = editor.undo.pop().ok_or(EditError::NothingToUndo)?;
+        let (label, prev, keys, scope, ids) = editor.undo.pop().ok_or(EditError::NothingToUndo)?;
+        let renumbered = !doc.numbering.now.same_numbering(&ids);
         let current = std::mem::replace(&mut editor.cos, prev);
+        let current_ids = doc.numbering.stepped(&editor.cos, ids);
         let current_keys = std::mem::replace(&mut editor.keys, keys);
-        editor.redo.push((label.clone(), current, current_keys, scope));
+        editor.redo.push((label.clone(), current, current_keys, scope, current_ids));
         Self::adopt_keys(doc);
-        let refreshed = guard(|| Self::refresh_scoped(doc, scope)).unwrap_or_else(|m| Err(EditError::Reopen(m)));
+        Self::restored_renumbered(doc, renumbered);
+        let refreshed = guard(|| Self::refresh_restored(doc, scope)).unwrap_or_else(|m| Err(EditError::Reopen(m)));
         if let Err(e) = refreshed {
             if let Some(ed) = doc.editor.as_mut()
-                && let Some((label, current, current_keys, scope)) = ed.redo.pop()
+                && let Some((label, current, current_keys, scope, ids)) = ed.redo.pop()
             {
                 let prev = std::mem::replace(&mut ed.cos, current);
                 let keys = std::mem::replace(&mut ed.keys, current_keys);
-                ed.undo.push((label, prev, keys, scope));
+                let ids = std::mem::replace(&mut doc.numbering.now, ids);
+                ed.undo.push((label, prev, keys, scope, ids));
             }
             Self::adopt_keys(doc);
             if !matches!(guard(|| Self::refresh(doc)), Ok(Ok(()))) {
@@ -410,7 +507,7 @@ impl Session {
         doc.edit_notices.clear();
         Self::sync_dirty(doc);
         if let Some(editor) = doc.editor.as_ref()
-            && let Some((_, previous, _, _)) = editor.redo.last()
+            && let Some((_, previous, ..)) = editor.redo.last()
         {
             sync_script_history(doc, previous, &editor.cos);
         }
@@ -424,19 +521,23 @@ impl Session {
     pub fn redo(&mut self, id: DocId) -> Result<Label, EditError> {
         let doc = self.doc_mut(id)?;
         let editor = doc.editor.as_mut().ok_or(EditError::NothingToRedo)?;
-        let (label, next, keys, scope) = editor.redo.pop().ok_or(EditError::NothingToRedo)?;
+        let (label, next, keys, scope, ids) = editor.redo.pop().ok_or(EditError::NothingToRedo)?;
+        let renumbered = !doc.numbering.now.same_numbering(&ids);
         let current = std::mem::replace(&mut editor.cos, next);
+        let current_ids = doc.numbering.stepped(&editor.cos, ids);
         let current_keys = std::mem::replace(&mut editor.keys, keys);
-        editor.undo.push((label.clone(), current, current_keys, scope));
+        editor.undo.push((label.clone(), current, current_keys, scope, current_ids));
         Self::adopt_keys(doc);
-        let refreshed = guard(|| Self::refresh_scoped(doc, scope)).unwrap_or_else(|m| Err(EditError::Reopen(m)));
+        Self::restored_renumbered(doc, renumbered);
+        let refreshed = guard(|| Self::refresh_restored(doc, scope)).unwrap_or_else(|m| Err(EditError::Reopen(m)));
         if let Err(e) = refreshed {
             if let Some(ed) = doc.editor.as_mut()
-                && let Some((label, current, current_keys, scope)) = ed.undo.pop()
+                && let Some((label, current, current_keys, scope, ids)) = ed.undo.pop()
             {
                 let next = std::mem::replace(&mut ed.cos, current);
                 let keys = std::mem::replace(&mut ed.keys, current_keys);
-                ed.redo.push((label, next, keys, scope));
+                let ids = std::mem::replace(&mut doc.numbering.now, ids);
+                ed.redo.push((label, next, keys, scope, ids));
             }
             Self::adopt_keys(doc);
             if !matches!(guard(|| Self::refresh(doc)), Ok(Ok(()))) {
@@ -447,7 +548,7 @@ impl Session {
         doc.edit_notices.clear();
         Self::sync_dirty(doc);
         if let Some(editor) = doc.editor.as_ref()
-            && let Some((_, previous, _, _)) = editor.undo.last()
+            && let Some((_, previous, ..)) = editor.undo.last()
         {
             sync_script_history(doc, previous, &editor.cos);
         }
@@ -455,6 +556,16 @@ impl Session {
         doc.xfa_exited.clear();
         doc.generation += 1;
         Ok(label)
+    }
+
+    /// Undo or redo brought back a graph. The history survives a full save, which numbers the
+    /// objects anew, so the graph may be from the other side of one (`renumbered`): then the
+    /// script realm, which knows fields and icons by their numbers, starts afresh, as after the
+    /// save itself ([`Session::mark_saved`]).
+    fn restored_renumbered(doc: &mut Document, renumbered: bool) {
+        if renumbered {
+            js::replace_runtime(&mut doc.js_runtime);
+        }
     }
 
     /// Unsaved when the working graph is not the last opened or saved file. Undo back to that
@@ -470,6 +581,16 @@ impl Session {
             doc.password = e.keys.render.clone();
             doc.config.password = e.keys.render.as_deref().map(Arc::from);
         }
+    }
+
+    /// [`Self::refresh_scoped`] for a graph undo or redo just brought back. The history survives a
+    /// full save, which renumbers the objects, so the graph may name the layers by other numbers
+    /// than the open document's: the user's layer choices then follow their layers by name, as
+    /// after the save itself, and the layer list is read again whatever `scope` was.
+    fn refresh_restored(doc: &mut Document, scope: Scope) -> Result<(), EditError> {
+        let renumbered =
+            !doc.info.layers.is_empty() && doc.editor.as_ref().is_some_and(|e| layer_ids(&e.cos).iter().ne(doc.info.layers.iter().map(|l| &l.id)));
+        if renumbered { Self::refresh_renumbered(doc) } else { Self::refresh_scoped(doc, scope) }
     }
 
     /// Rebuild the working bytes and the view data that `scope` may have changed. Metadata edits
@@ -668,15 +789,21 @@ impl Session {
 
     /// Rebuild working bytes, inspection and renderer from the current edit state.
     pub(crate) fn refresh(doc: &mut Document) -> Result<(), EditError> {
-        Self::refresh_with_indexes(doc, true, true)
+        Self::refresh_with_indexes(doc, true, true, false)
+    }
+
+    /// [`Self::refresh`] after a full rewrite renumbered the objects: the user's layer choices
+    /// follow their layers to the new numbers instead of being looked up by the old ones.
+    pub(super) fn refresh_renumbered(doc: &mut Document) -> Result<(), EditError> {
+        Self::refresh_with_indexes(doc, true, true, true)
     }
 
     /// Reinspect a link edit while preserving the page-content marker scan cache.
     fn refresh_links(doc: &mut Document) -> Result<(), EditError> {
-        Self::refresh_with_indexes(doc, false, true)
+        Self::refresh_with_indexes(doc, false, true, false)
     }
 
-    fn refresh_with_indexes(doc: &mut Document, invalidate_markers: bool, invalidate_links: bool) -> Result<(), EditError> {
+    fn refresh_with_indexes(doc: &mut Document, invalidate_markers: bool, invalidate_links: bool, renumbered: bool) -> Result<(), EditError> {
         #[cfg(test)]
         crate::record_full_refresh();
         // A full refresh may follow structural or annotation changes: cached appearances
@@ -695,9 +822,17 @@ impl Session {
         let info = inspect(bytes.clone(), doc.password.as_deref()).map_err(|e| EditError::Reopen(e.to_string()))?;
         // Keep the user's layer choices where the layers still exist.
         let mut info = info;
-        for l in &mut info.layers {
-            if let Some(old) = doc.info.layers.iter().find(|o| o.id == l.id) {
-                l.visible = old.visible;
+        if renumbered {
+            carry_renumbered_layer_choices(&doc.info.layers, &mut info.layers);
+            // The renderer's overrides name the layers by their numbers too.
+            if !doc.config.layers.is_empty() || info.layers.iter().any(|l| l.visible != l.initial) {
+                doc.config.layers = Arc::new(info.layers.iter().map(|l| (l.id.0 as i32, l.id.1 as i32, l.visible)).collect());
+            }
+        } else {
+            for l in &mut info.layers {
+                if let Some(old) = doc.info.layers.iter().find(|o| o.id == l.id) {
+                    l.visible = old.visible;
+                }
             }
         }
         note_warnings(&mut info.warnings, &doc.xfa_warnings);
@@ -726,6 +861,36 @@ impl Session {
         doc.renderer = RenderPool::new(doc.display.clone(), render_threads(), display_config(&doc.config));
         doc.bytes = bytes;
         Ok(())
+    }
+}
+
+/// The optional content groups `cos` lists as layers, in order (what the inspection reads: a group
+/// listed twice is one layer, and one that is not a dictionary is none).
+fn layer_ids(cos: &pdfcraft_cos::Document) -> Vec<(u32, u16)> {
+    let props =
+        cos.trailer().get(b"Root").map(|r| cos.resolve(r)).and_then(|r| r.as_dict().and_then(|r| r.get(b"OCProperties").map(|p| cos.resolve(p))));
+    let groups = props.as_deref().and_then(|p| p.as_dict()).and_then(|p| p.get(b"OCGs").map(|g| cos.resolve(g)));
+    let mut ids: Vec<(u32, u16)> = Vec::new();
+    for group in groups.as_deref().and_then(|g| g.as_array()).into_iter().flatten() {
+        let Some(id) = group.as_ref().map(|id| (id.num, id.generation)) else { continue };
+        if cos.resolve(group).as_dict().is_some() && !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    ids
+}
+
+/// Give `new`, the layers of a file whose objects were renumbered, the visibility the user chose on
+/// `old`. The numbers say nothing across a rewrite (one may now belong to another layer), so each
+/// layer is matched by name: the nth layer called so in `new` is the nth one called so in `old`
+/// (the writer keeps the `/OCGs` order). A layer with no counterpart keeps the file's own default.
+fn carry_renumbered_layer_choices(old: &[pdfcraft_render::Layer], new: &mut [pdfcraft_render::Layer]) {
+    let mut seen: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for layer in new {
+        let nth = seen.entry(layer.name.as_str()).or_insert(0);
+        let counterpart = old.iter().filter(|o| o.name == layer.name).nth(*nth);
+        *nth += 1;
+        layer.visible = counterpart.map_or(layer.initial, |o| o.visible);
     }
 }
 

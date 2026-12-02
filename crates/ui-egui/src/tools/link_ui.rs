@@ -34,6 +34,20 @@ pub struct LinkView {
     last_click: Option<(f64, usize, usize)>,
 }
 
+impl LinkView {
+    /// The pages moved: what this holds of a link goes with its page, whose links keep their
+    /// places. A rectangle being drawn and the last click end.
+    pub(crate) fn follow_pages(&mut self, moves: &crate::page_moves::PageMoves) {
+        let pair = |k: (usize, usize)| moves.of(k.0).map(|page| (page, k.1));
+        self.drag = None;
+        self.last_click = None;
+        self.selected = self.selected.and_then(pair);
+        self.context = self.context.and_then(pair);
+        self.open_existing = self.open_existing.and_then(pair);
+        self.open_new = self.open_new.and_then(|(page, rect)| moves.of(page).map(|page| (page, rect)));
+    }
+}
+
 /// Link Properties' working copy.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LinkDraft {
@@ -133,6 +147,7 @@ fn target_label(info: &DocInfo, target: &LinkTarget) -> String {
         LinkTarget::Uri(u) => u.clone(),
         LinkTarget::SetLayers { .. } => tl!("Set layer visibility").to_string(),
         LinkTarget::RemoteGoTo { file, .. } => file.clone(),
+        LinkTarget::JavaScript(_) => crate::i18n::fmt(tl!("{s} action"), &[("s", "JavaScript")]),
         LinkTarget::Other(s) => crate::i18n::fmt(tl!("{s} action"), &[("s", s)]),
     }
 }
@@ -225,7 +240,7 @@ pub(crate) fn keys(ctx: &egui::Context, keys: PageKeys, view: &mut DocView) {
     let del = keys.pressed(ctx, egui::Key::Delete) || keys.pressed(ctx, egui::Key::Backspace);
     let esc = keys.pressed(ctx, egui::Key::Escape);
     if del && let Some((page, index)) = view.links.selected.take() {
-        view.pending_edit = Some(Edit::DeleteLink { page, index });
+        crate::canvas::queue(&mut view.pending_edit, Edit::DeleteLink { page, index });
     } else if esc {
         view.links.selected = None;
     }

@@ -22,6 +22,7 @@ pub(crate) use clipboard::{ObjectClipMark, copy_refused, print_refused};
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use files::same_file;
 use frame::migrate_panel_state;
+pub(crate) use keys::EscapeWork;
 pub(crate) use prefs::{MAX_AUTHOR_CHARS, date_text_for_pdf};
 
 impl Default for PdfCraftApp {
@@ -38,9 +39,11 @@ impl PdfCraftApp {
         // The window shows the active document's name (or title, if it asks for that), with •
         // while it has unsaved changes, as the other Craft apps write it (#3640). Unsaved means
         // what closing would ask about, so a draft not yet applied counts too.
-        // In split view it names the main pane's document.
+        // In split view it names the main pane's document, whichever tab of it holds the work.
         let front = self.pane_front(panes::Place::Main);
-        let dirty = front.is_some_and(|i| self.has_unsaved_work(i));
+        let dirty = front.and_then(|i| self.views.get(i)).is_some_and(|front| {
+            self.document_has_unsaved_work(front.id) || self.views.iter().any(|v| v.id == front.id && !v.loose_texts().is_empty())
+        });
         let mark = if dirty { " •" } else { "" };
         let titled = |name: Option<String>| {
             name.or_else(|| self.combine_showing().then(|| tl!("Combine files").to_owned()))
@@ -72,6 +75,8 @@ impl PdfCraftApp {
             status_captions_lang: None,
             views: Vec::new(),
             closed_tabs: Vec::new(),
+            rename_draft: None,
+            rename_returned: rename_ui::Returned::default(),
             active: None,
             mode: Mode::AllTools,
             default_mode: Mode::AllTools,
@@ -96,6 +101,8 @@ impl PdfCraftApp {
             quick_tool: QuickTool::Select,
             space_hand: None,
             full_screen_tool: None,
+            escape_left_to_pages: None,
+            keyboard_at_pass_end: None,
             comment_prefs: Default::default(),
             hotbar: Default::default(),
             theme: ThemeKind::Light,
@@ -112,6 +119,7 @@ impl PdfCraftApp {
             scroll_speed: scroll_speed::ScrollSpeed::default(),
             invert_middle_drag: false,
             animation_effects: motion::AnimationEffects::default(),
+            full_screen_escape_exits: true,
             motion: motion::Motion::default(),
             language: i18n::AUTO.to_string(),
             ui_scale: None,
@@ -120,6 +128,7 @@ impl PdfCraftApp {
             flatten_fill_sign_on_save: false,
             ask_to_lock_signatures: true,
             placed_signatures: Default::default(),
+            redactions: Default::default(),
             pending_lock: None,
             lock_answered: None,
             lock_remember: false,
@@ -177,6 +186,8 @@ impl PdfCraftApp {
             open_prepare_gate: None,
             pinned: Default::default(),
             recent_check: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            reveal_errors: Default::default(),
             pinned_tools: Vec::new(),
             pin_tool_search: String::new(),
             toast: None,
@@ -185,6 +196,7 @@ impl PdfCraftApp {
             script_messages_dropped: 0,
             toast_dropped: 0,
             integrated_titlebar: false,
+            titlebar_lights_right: None,
             window_controls: None,
             system_title_bar: false,
             app_frame_shown: None,
@@ -595,7 +607,7 @@ impl eframe::App for PdfCraftApp {
     /// Each frame's work before drawing: opens, operating-system and control-channel requests,
     /// the quit guard, shortcuts, and the background jobs' results.
     ///
-    /// Last-resort guard (AGENTS.md §4, #3914): a panic in a frame is reported and the app, with
+    /// Last-resort guard (app-agents.md rule 13, #3914): a panic in a frame is reported and the app, with
     /// every open tab, keeps running; see `frame_guard`.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.begin_logic();
@@ -641,6 +653,7 @@ impl PdfCraftApp {
                 worker.set_context(ctx);
             }
             self.poll_pending_opens();
+            self.show_reveal_errors();
             self.poll_pending_destinations();
         }
         self.check_restored_recent();
@@ -762,6 +775,7 @@ impl PdfCraftApp {
             let out = self.session.take_js_output(id);
             self.handle_js(id, out);
         }
+        self.tell_scripts_the_view();
         if let Some(mut control) = self.control.take() {
             control.tick(ctx, self);
             self.control = Some(control);
@@ -840,6 +854,7 @@ impl PdfCraftApp {
         self.process_file_requests();
         #[cfg(not(target_arch = "wasm32"))]
         self.process_picked();
+        self.reopen_returned_rename();
         self.settle_presign();
         // Last, after everything that can open or answer the "save changes?" question.
         self.attend_save_prompt(ctx);
@@ -963,5 +978,28 @@ impl PdfCraftApp {
             control.finish_frame(&ctx, self);
             self.control = Some(control);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The mark in the window's title is the document's, whichever tab of it holds the work: in
+    /// split view each tab holds typing of its own, and the main pane's tab used to answer alone.
+    #[test]
+    fn the_title_marks_work_held_by_the_second_pane() {
+        let mut app = PdfCraftApp::new();
+        app.set_option("language", "en").unwrap();
+        app.open_bytes("form.pdf", None, include_bytes!("../tests/data/form.pdf").to_vec()).unwrap();
+        app.split_tab(0, false);
+        let ctx = egui::Context::default();
+        app.sync_titles(&ctx);
+        assert!(app.window_title.starts_with("form.pdf — "), "{}", app.window_title);
+        let typed = pdfcraft_engine::FieldValue::Text("typed in the second pane".into());
+        app.views[1].pending_edit = Some(pdfcraft_engine::Edit::SetFieldValue { name: "name".into(), value: typed });
+        assert!(!app.has_unsaved_work(0) && app.has_unsaved_work(1), "only the second tab holds work");
+        app.sync_titles(&ctx);
+        assert!(app.window_title.starts_with("form.pdf • — "), "{}", app.window_title);
     }
 }

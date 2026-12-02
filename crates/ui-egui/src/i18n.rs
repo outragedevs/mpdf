@@ -66,7 +66,7 @@ pub struct LangInfo {
 }
 
 /// How many languages [`LANGUAGES`] lists.
-const LANGUAGE_COUNT: usize = 35;
+const LANGUAGE_COUNT: usize = 36;
 
 /// The languages PdfCraft offers. English first: it is the fallback and the source language.
 pub static LANGUAGES: [LangInfo; LANGUAGE_COUNT] = [
@@ -114,6 +114,9 @@ pub static LANGUAGES: [LangInfo; LANGUAGE_COUNT] = [
     LangInfo { code: "pl", rtl: false },
     // Slovene; every `sl-*` locale (`sl-SI`) resolves here. Four plural forms (one, two, few, other).
     LangInfo { code: "sl", rtl: false },
+    // Bosnian (Latin script, Ijekavian); every `bs-*` locale (`bs-BA`, `bs_BA.UTF-8`, `bs-Latn-BA`)
+    // resolves here. Three plural forms (one, few, other).
+    LangInfo { code: "bs", rtl: false },
     LangInfo { code: "el", rtl: false },
     // Turkish; every `tr-*` locale (`tr-TR`, `tr_TR.UTF-8`) resolves here. CLDR `tr` has two forms
     // (one, other); the catalog's counted nouns read the same in both, so its `@plural` rows repeat
@@ -263,6 +266,7 @@ impl Lang {
             "fa" => "Persian",
             "pl" => "Polish",
             "sl" => "Slovenian",
+            "bs" => "Bosnian",
             "el" => "Greek",
             "tr" => "Turkish",
             "lt" => "Lithuanian",
@@ -614,6 +618,73 @@ fn named_as<'a>(name: &str, s: &'a str) -> &'a str {
 /// German for the strings this fork adds, which the shared catalogs don't have.
 const LOCAL_DE: &[(&str, &str)] = &[
     (
+        "What you were typing on was removed, closed or locked, or could no longer be identified, so your text was not added to the document: “{text}”",
+        "Das, worauf Sie geschrieben haben, wurde entfernt, geschlossen oder gesperrt oder ließ sich nicht mehr eindeutig zuordnen; Ihr Text wurde deshalb nicht in das Dokument übernommen: „{text}“",
+    ),
+    (
+        "PdfCraft keeps this action in the file, but doesn't run it: nothing runs because the pointer passes over a field.",
+        "PdfCraft behält diese Aktion in der Datei, führt sie aber nicht aus: Wenn der Mauszeiger nur über ein Feld fährt, läuft nichts ab.",
+    ),
+    ("(1 of {n})", "(1 von {n})"),
+    ("Keep", "Behalten"),
+    ("Discard text", "Text verwerfen"),
+    ("Copy and close", "Kopieren und schließen"),
+    ("and {n} more", "und {n} weitere"),
+    ("Text you typed is not in any document", "Von Ihnen eingegebener Text steht in keinem Dokument"),
+    (
+        "Closing would lose it. It can't be saved with a document or recovered later: copy it, or discard it.",
+        "Beim Schließen ginge er verloren. Er lässt sich weder mit einem Dokument speichern noch später wiederherstellen: Kopieren Sie ihn, oder verwerfen Sie ihn.",
+    ),
+    (
+        "Copy or discard the text that was set aside before pages are removed or steps undone.",
+        "Kopieren oder verwerfen Sie den zurückgestellten Text, bevor Seiten entfernt oder Schritte rückgängig gemacht werden.",
+    ),
+    (
+        "What you are typing into its fields and text boxes is discarded as well.",
+        "Auch was Sie gerade in seine Felder und Textfelder eingeben, wird verworfen.",
+    ),
+    (
+        "The drawing was not finished: the page it was on was removed or could no longer be identified.",
+        "Die Zeichnung wurde nicht fertiggestellt: Ihre Seite wurde entfernt oder ließ sich nicht mehr eindeutig zuordnen.",
+    ),
+    (
+        "The document changed before this could be done. Please do it again.",
+        "Das Dokument hat sich geändert, bevor dies ausgeführt werden konnte. Bitte führen Sie es erneut aus.",
+    ),
+    ("Copy text", "Text kopieren"),
+    ("the document has no file yet: save it first", "das Dokument hat noch keine Datei: Speichern Sie es zuerst"),
+    (
+        "the document has unsaved changes: save them before renaming",
+        "das Dokument hat nicht gespeicherte Änderungen: Speichern Sie es vor dem Umbenennen",
+    ),
+    ("the name is empty", "der Name ist leer"),
+    ("a file name can't contain {c}", "ein Dateiname darf {c} nicht enthalten"),
+    ("a file name can't contain control characters", "ein Dateiname darf keine Steuerzeichen enthalten"),
+    ("a file name can't end with a dot", "ein Dateiname darf nicht mit einem Punkt enden"),
+    ("{stem} is a name Windows reserves for a device", "{stem} ist ein Name, den Windows für ein Gerät reserviert"),
+    ("a file name can be at most {limit} bytes", "ein Dateiname darf höchstens {limit} Byte lang sein"),
+    (
+        "the full path would be over this system's limit of {limit} characters: use a shorter name",
+        "der vollständige Pfad wäre länger als die {limit} Zeichen, die dieses System zulässt: Wählen Sie einen kürzeren Namen",
+    ),
+    ("a file named {name} already exists in that folder", "in diesem Ordner gibt es bereits eine Datei mit dem Namen {name}"),
+    ("the document is no longer open", "das Dokument ist nicht mehr geöffnet"),
+    (
+        "the file is open in another program, or you don't have permission",
+        "die Datei ist in einem anderen Programm geöffnet, oder Ihnen fehlt die Berechtigung",
+    ),
+    ("the file is no longer where it was opened from", "die Datei ist nicht mehr dort, wo sie geöffnet wurde"),
+    (
+        "this drive can't rename the file safely: rename it in the file manager, then open it again",
+        "auf diesem Laufwerk lässt sich die Datei nicht sicher umbenennen: Benennen Sie sie im Dateimanager um und öffnen Sie sie dann erneut",
+    ),
+    ("the same file is open in another tab", "dieselbe Datei ist in einem anderen Tab geöffnet"),
+    ("a document open in another tab saves under that name", "ein Dokument in einem anderen Tab wird unter diesem Namen gespeichert"),
+    (
+        "What was typed in a password field was discarded, as the field was removed, closed or locked, or could no longer be identified.",
+        "Die Eingabe in einem Passwortfeld wurde verworfen, weil das Feld entfernt, geschlossen oder gesperrt wurde oder nicht mehr eindeutig erkannt werden konnte.",
+    ),
+    (
         "PdfCraft works offline. No telemetry, no account, and no cloud processing.",
         "PdfCraft funktioniert offline. Keine Telemetrie, kein Konto und keine Cloud-Verarbeitung.",
     ),
@@ -630,6 +701,19 @@ const LOCAL_DE: &[(&str, &str)] = &[
     (
         "Pages {pages} changed after an image was put behind their text, so their own white backdrops stay off. They look the same on white paper.",
         "Die Seiten {pages} wurden geändert, nachdem ein Bild hinter den Text gelegt wurde; ihre eigenen weißen Hintergründe bleiben deshalb aus. Auf weißem Papier sehen sie gleich aus.",
+    ),
+    ("Earlier output was left out to keep the console small.", "Ältere Ausgaben wurden ausgelassen, damit die Konsole klein bleibt."),
+    (
+        "Couldn't rename {name}: the same file is open in another tab. Close that tab, then rename.",
+        "{name} konnte nicht umbenannt werden: Dieselbe Datei ist in einem anderen Tab geöffnet. Schließen Sie diesen Tab und benennen Sie die Datei dann um.",
+    ),
+    (
+        "Couldn't rename {name}: a document open in another tab saves under that name. Close that tab or save it under another name, then rename.",
+        "{name} konnte nicht umbenannt werden: Ein Dokument in einem anderen Tab wird unter diesem Namen gespeichert. Schließen Sie diesen Tab oder speichern Sie das Dokument unter einem anderen Namen und benennen Sie die Datei dann um.",
+    ),
+    (
+        "Couldn't save {name} as {file}: a document open in another tab saves under that name. Close that tab or choose another name.",
+        "{name} konnte nicht als {file} gespeichert werden: Ein Dokument in einem anderen Tab wird unter diesem Namen gespeichert. Schließen Sie diesen Tab oder wählen Sie einen anderen Namen.",
     ),
 ];
 

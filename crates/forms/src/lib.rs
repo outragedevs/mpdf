@@ -31,8 +31,8 @@ pub use author::{
 };
 pub use calc_order::{CalculatedField, CalculationIssue, CalculationOrder, calculation_order, set_calculation_order};
 pub use scripting::{
-    DocumentTrigger, FieldChange, FieldEvent, NoScripts, ScriptResult, Scripts, apply_script_changes, document_action_scripts, document_scripts,
-    document_scripts_named, set_document_script, set_field_script,
+    FieldChange, FieldEvent, NoScripts, ScriptResult, Scripts, apply_script_changes, document_scripts, document_scripts_named, page_objects,
+    set_document_script, set_field_script,
 };
 
 mod appearances;
@@ -43,9 +43,9 @@ mod values;
 pub use appearances::{FieldAppearanceCache, declares_pdfa, need_appearances, undrawn_fields, with_field_appearances, with_field_appearances_cached};
 pub(crate) use read::page_refs;
 pub use read::selected_options;
-pub use read::{Fields, acroform, adopted_page_fields, fields, fields_with_adopted};
+pub use read::{Fields, acroform, adopted_page_fields, fields, fields_with_adopted, form_reads_on_this_thread};
 #[cfg(test)]
-use read::{MAX_SCRIPT_BYTES, PageWalk, enumerate, form_reads};
+use read::{MAX_SCRIPT_BYTES, PageWalk, enumerate, form_reads_on_this_thread as form_reads};
 use read::{first_by_export, script, script_budget};
 pub use tab_order::{TabOrder, move_in_tab_order, set_tab_order, tab_orders};
 #[cfg(test)]
@@ -140,6 +140,9 @@ pub struct Widget {
     pub caption: Option<String>,
     /// Text widget JavaScript to run on a mouse-up click.
     pub mouse_up_script: Option<String>,
+    /// The widget has a mouse-down action (`/AA /D`): a press runs it (the LaTeX `animate`
+    /// package's controls act on mouse down), so a push button with only that still takes a press.
+    pub mouse_down: bool,
     /// List boxes: where the options are drawn, so a click can pick the one under the pointer.
     pub list: Option<appearance::ListRows>,
     /// Drawn round: a radio button, or a check box laid out for a round XFA check button
@@ -365,10 +368,40 @@ impl Field {
     }
 }
 
+/// Text typed as a password. It says so wherever it goes (a draft, an edit waiting to be made):
+/// what a field is now need not be what it was while the text was typed. There is no `Display`,
+/// and `Debug` doesn't show it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Secret(String);
+
+impl Secret {
+    pub fn new(text: impl Into<String>) -> Self {
+        Self(text.into())
+    }
+
+    /// The text, for the field's value and nothing else.
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Secret(…)")
+    }
+}
+
 /// A value to put in a field.
 #[derive(Clone, Debug, PartialEq)]
 pub enum FieldValue {
     Text(String),
+    /// Password field: what was typed. Only a field that is a password field when it is written
+    /// takes it, and nothing an error says has it.
+    Secret(Secret),
     /// Check box: checked or not.
     Check(bool),
     /// Radio group: the on-state to select (`None`: none selected). Of radio buttons sharing that

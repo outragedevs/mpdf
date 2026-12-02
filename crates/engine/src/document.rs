@@ -32,6 +32,8 @@ pub struct Document {
     pub dirty: bool,
     /// Bumped on every change to the working file (edit, undo, redo, save); autosave compares it.
     pub(crate) generation: u64,
+    /// Bumped whenever the layers shown change ([`Document::layers_generation`]).
+    pub(crate) layers_generation: u64,
     /// The generation last handed out by `autosave_snapshots`, or another one when storing that
     /// snapshot failed (`autosave_failed`), so it is due again.
     pub(crate) snapshot_generation: u64,
@@ -54,7 +56,16 @@ pub struct Document {
     pub(crate) js_output: js::JsOutput,
     pub(crate) js_runtime: js::Runtime,
     pub(crate) js_zoom: f64,
+    /// The page being read (0-based), which every script reads as `this.pageNum`
+    /// (`script_view::tell_view`). A viewer tells it; without one it is where a tool last ran a
+    /// link or a script last went (`Session::read_at`).
     pub(crate) js_page: usize,
+    /// A viewer has said how the document is looked at ([`Session::set_javascript_view`](crate::Session::set_javascript_view)):
+    /// `js_page` is the page its pane shows now, and only the viewer changes it.
+    pub(crate) js_view_told: bool,
+    /// How the working graph numbers its objects, for callers that follow its pages
+    /// ([`Document::page_record`]).
+    pub(crate) numbering: crate::page_record::Numbering,
     /// Dynamic XFA forms: what laying the template out produced (pages and fields are
     /// PdfCraft's; Adobe's viewers draw the form from the XFA packets themselves).
     pub xfa: Option<XfaLayout>,
@@ -80,7 +91,7 @@ pub struct Document {
 }
 
 /// Something the last successful edit did that the user should hear about, never left silent
-/// (AGENTS.md §4).
+/// (app-agents.md rule 13).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EditNotice {
     /// Text stored as typed but drawn with `?`.
@@ -353,7 +364,8 @@ impl Document {
         if img.is_form {
             return Err("grouped Form artwork is not a bitmap; Save Image As is only available for raster images".into());
         }
-        pdfcraft_create::image_file(&editor.cos, img.object.ok_or("the image has no object")?)
+        let object = img.object.ok_or("the image has no object")?;
+        pdfcraft_create::page_image_file_within(&editor.cos, page, object, &mut pdfcraft_cos::ImageBudget::new(&editor.cos))
     }
 
     /// Edit text: whether grouped artwork `index` on `page` (0-based, as [`Self::page_images`]
@@ -415,9 +427,25 @@ impl Document {
         }
     }
 
+    /// The document's page objects, in page order. An index names another page once a page
+    /// is inserted, deleted or moved; its object stays the page's own, so a caller that holds
+    /// a place on a page across edits (a view's unfinished typing, while another view of the
+    /// document changes it) keeps the object and finds the page's index again here.
+    pub fn page_objects(&self) -> Vec<pdfcraft_cos::ObjRef> {
+        self.editor.as_ref().map(|e| pdfcraft_forms::page_objects(&e.cos)).unwrap_or_default()
+    }
+
     /// A counter that changes with every edit (for caches of derived data).
     pub fn edit_generation(&self) -> u64 {
         self.generation
+    }
+
+    /// A counter that changes whenever a layer is turned on or off for viewing (the Layers
+    /// panel, a link's action, a script's `ocg.state`): the document is drawn another way,
+    /// though it was not edited, so [`Self::edit_generation`] has not moved. Every view of the
+    /// document draws its pages again when this changes.
+    pub fn layers_generation(&self) -> u64 {
+        self.layers_generation
     }
 
     /// The styles the document's text is set in, the largest first, for bookmarks from text
@@ -738,6 +766,17 @@ impl Document {
         self.editor.as_ref().and_then(|e| pdfcraft_organize::page_boxes(&e.cos).ok()).unwrap_or_default()
     }
 
+    /// Every page's `/UserUnit`: points per user-space unit, read as Acrobat reads it (1 when absent or invalid).
+    pub fn page_user_units(&self) -> Vec<f64> {
+        self.editor.as_ref().map(|e| pdfcraft_model::pages(&e.cos).iter().map(|p| p.user_unit(&e.cos)).collect()).unwrap_or_default()
+    }
+
+    /// Page `page`'s `/UserUnit` (see [`Self::page_user_units`]); 1 when there is no such page.
+    pub fn page_user_unit(&self, page: usize) -> f64 {
+        let Some(e) = self.editor.as_ref() else { return 1.0 };
+        pdfcraft_model::page_at(&e.cos, page).map_or(1.0, |p| p.user_unit(&e.cos))
+    }
+
     /// Current value of a document-information entry (Title, Author, …).
     pub fn info_value(&self, key: &str) -> Option<String> {
         self.editor.as_ref().and_then(|e| pdfcraft_organize::info(&e.cos, key))
@@ -751,6 +790,11 @@ impl Document {
     /// The custom document properties as they are now (name, text), Document Properties ▸ Custom.
     pub fn custom_info(&self) -> Vec<(String, String)> {
         self.editor.as_ref().map(|e| pdfcraft_organize::custom_info(&e.cos)).unwrap_or_default()
+    }
+
+    /// The page templates as they are now: the hidden ones, then the named visible pages (#1429).
+    pub fn templates(&self) -> Vec<pdfcraft_organize::Template> {
+        self.editor.as_ref().map(|e| pdfcraft_organize::templates(&e.cos)).unwrap_or_default()
     }
 
     /// The name shown on the tab and window: the document title when the document asks for it

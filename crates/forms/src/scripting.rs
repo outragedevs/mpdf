@@ -88,6 +88,15 @@ pub trait Scripts {
     /// Run `script` for `event` on `target`, whose value is `value`; `fields` is the whole form.
     fn run(&mut self, event: FieldEvent, script: &str, target: &Field, value: &str, fields: &[Field], doc: &Document) -> ScriptResult;
 
+    /// Changes that scripts run before the last [`Self::run`]'s own made to the form (the
+    /// document-level scripts, which a retained realm runs inside the first script it is asked
+    /// to run), taken out so they are applied once. They are applied whatever becomes of that
+    /// script's [`ScriptResult`]: it may have failed, or be a Format script, whose own changes
+    /// are not applied.
+    fn take_initial(&mut self) -> Vec<FieldChange> {
+        Vec::new()
+    }
+
     /// [`Self::run`] again for an appearance, with dates written in English names (`util.printd`)
     /// because no font of the field can draw the date language's (#5303); what it logs was
     /// already logged by the first run. `None` when it can't: no English dates here, or the
@@ -127,7 +136,9 @@ pub(crate) fn accept(doc: &mut Document, f: &Field, value: &str, scripts: &mut d
         let Some(js) = script else { continue };
         let all = fields(doc);
         let r = scripts.run(event, js, f, &v, &all, doc);
-        refresh_field |= r.changes.iter().any(|change| change.name == f.name && change.object.is_none_or(|id| id == f.obj));
+        let initial = scripts.take_initial();
+        refresh_field |= r.changes.iter().chain(&initial).any(|change| change.name == f.name && change.object.is_none_or(|id| id == f.obj));
+        apply_changes(doc, &initial, &f.name, Some(f.obj), scripts)?;
         apply_changes(doc, &r.changes, &f.name, Some(f.obj), scripts)?;
         if !r.rc {
             return Err(FormError::Invalid(r.message.unwrap_or_else(|| format!("{default} [ {} ]", f.name))));
@@ -137,11 +148,17 @@ pub(crate) fn accept(doc: &mut Document, f: &Field, value: &str, scripts: &mut d
     Ok((v, refresh_field))
 }
 
-/// The text a custom Format script shows for `value`, if the field has one.
-pub(crate) fn formatted(doc: &Document, f: &Field, value: &str, scripts: &mut dyn Scripts) -> Option<String> {
-    let js = f.actions.scripts.format.as_ref()?;
+/// The text a custom Format script shows for `value`, if the field has one. The script's own
+/// changes to other fields are not applied; those of the scripts that ran before it in the same
+/// run ([`Scripts::take_initial`]) are, and whether any was to `f` itself comes back with it, so
+/// the caller draws `f` as it now is.
+pub(crate) fn formatted(doc: &mut Document, f: &Field, value: &str, scripts: &mut dyn Scripts) -> Result<(Option<String>, bool), FormError> {
+    let Some(js) = f.actions.scripts.format.as_ref() else { return Ok((None, false)) };
     let r = scripts.run(FieldEvent::Format, js, f, value, &fields(doc), doc);
-    Some(r.value)
+    let initial = scripts.take_initial();
+    let own = initial.iter().any(|change| change.name == f.name && change.object.is_none_or(|id| id == f.obj));
+    apply_changes(doc, &initial, &f.name, Some(f.obj), scripts)?;
+    Ok((Some(r.value), own))
 }
 
 /// Immediate and aliased MK references of one widget; cycles and depth are bounded.
@@ -250,6 +267,34 @@ pub(crate) fn formatted_in_english(doc: &Document, f: &Field, value: &str, scrip
     scripts.rerun_with_english_dates(FieldEvent::Format, js, f, value, &fields(doc), doc).map(|r| r.value)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many fields [`changes_field`] looked at, for the tests that keep lookups linear.
+    pub(crate) static FIELDS_LOOKED_AT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The places in `all` of the fields of each name, to look a change's field up rather than scan
+/// the form for it: the document scripts' reset of a large form is a change to every field.
+fn by_name(all: &[Field]) -> std::collections::HashMap<&str, Vec<usize>> {
+    let mut named: std::collections::HashMap<&str, Vec<usize>> = std::collections::HashMap::new();
+    for (i, f) in all.iter().enumerate() {
+        named.entry(f.name.as_str()).or_default().push(i);
+    }
+    named
+}
+
+/// The field of `all` that script change `c` is to, found through `named` ([`by_name`]).
+fn changed_field<'a>(all: &'a [Field], named: &std::collections::HashMap<&str, Vec<usize>>, c: &FieldChange) -> Option<&'a Field> {
+    named.get(c.name.as_str()).into_iter().flatten().filter_map(|&i| all.get(i)).find(|f| changes_field(c, f))
+}
+
+/// Whether script change `c` is to field `f`: of its name, and the object it names if it names one.
+fn changes_field(c: &FieldChange, f: &Field) -> bool {
+    #[cfg(test)]
+    FIELDS_LOOKED_AT.with(|n| n.set(n.get() + 1));
+    f.name == c.name && c.object.is_none_or(|obj| f.obj == obj)
+}
+
 /// Apply script changes to other fields (values written without re-running their scripts;
 /// read-only, required and visibility as flags; button captions). `except` is the event's own
 /// field, whose value the event sets.
@@ -281,8 +326,9 @@ pub(crate) fn apply_changes(
         }
     }
 
+    let named = by_name(&all);
     for c in changes {
-        let Some(f) = all.iter().find(|f| f.name == c.name && c.object.is_none_or(|obj| f.obj == obj)) else { continue };
+        let Some(f) = changed_field(&all, &named, c) else { continue };
         // New items go first, so a value among them is written against them.
         let reread;
         let f = match &c.options {
@@ -539,39 +585,9 @@ pub fn document_scripts_named(doc: &Document) -> Vec<(String, String)> {
     out
 }
 
-/// A document-level action trigger whose JavaScript the viewer runs (ISO 32000-2 §12.6.3,
-/// Table 199): the catalog's `/OpenAction`, or its `/AA` entries.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DocumentTrigger {
-    /// The catalog `/OpenAction`, once the document has opened.
-    Open,
-    /// `/AA /WS`, before the document is saved.
-    WillSave,
-    /// `/AA /WP`, before the document is printed.
-    WillPrint,
-}
-
-/// Most actions read for one document trigger, along its `/Next` chain. A chain can be cyclic
+/// Most actions read for one trigger, along its `/Next` chain. A chain can be cyclic
 /// or arbitrarily long; the rest are ignored.
 const MAX_CHAINED_ACTIONS: usize = 256;
-
-/// The JavaScript of the catalog actions for `trigger`, in the order a viewer runs them: the
-/// action, then its `/Next` actions depth first (§12.6.2). Actions of other types (a `/GoTo`
-/// open action, say) are skipped; their `/Next` chains are still followed. Bounded: each object
-/// is read once and at most [`MAX_CHAINED_ACTIONS`] actions are visited.
-pub fn document_action_scripts(doc: &Document, trigger: DocumentTrigger) -> Vec<String> {
-    let Some(root) = doc.root() else { return Vec::new() };
-    let cat = doc.get(root);
-    let Some(cat) = cat.as_dict() else { return Vec::new() };
-    let first = match trigger {
-        DocumentTrigger::Open => cat.get(b"OpenAction").cloned(),
-        DocumentTrigger::WillSave | DocumentTrigger::WillPrint => {
-            let key: &[u8] = if trigger == DocumentTrigger::WillSave { b"WS" } else { b"WP" };
-            cat.get(b"AA").map(|a| doc.resolve(a)).and_then(|a| a.as_dict().and_then(|d| d.get(key)).cloned())
-        }
-    };
-    chained_scripts(doc, first)
-}
 
 /// The JavaScript of action `first` and of the actions chained after it, in the order they run:
 /// the action, then its `/Next` actions depth first (ISO 32000-2 §12.6.2). Actions of other
@@ -626,40 +642,50 @@ fn in_array(doc: &Document, o: &Object, f: impl FnOnce(&[Object])) {
     }
 }
 
-/// Add (or replace) a document-level JavaScript named `name`.
+/// The document's page objects in page order. For a caller that follows a page by its object
+/// while the page tree is edited under it (an index names another page once one is inserted,
+/// deleted or moved).
+pub fn page_objects(doc: &Document) -> Vec<pdfcraft_cos::ObjRef> {
+    crate::page_refs(doc)
+}
+
+/// Add (or replace, or with `None` remove) a document-level JavaScript named `name`. The
+/// `/JavaScript` name tree is edited where it stands (`pdfcraft_model::name_tree`): the old
+/// script's pair leaves its leaf and the new one goes into the leaf its name belongs to, so the
+/// other scripts, the tree's nodes and whatever else they hold stay as they are.
 pub fn set_document_script(doc: &mut Document, name: &str, js: Option<&str>) -> Result<(), FormError> {
-    let root = doc.root().ok_or(FormError::NoForm)?;
-    let cat = doc.get(root).as_dict().cloned().unwrap_or_default();
-    let mut names = cat.get(b"Names").map(|n| doc.resolve(n)).and_then(|n| n.as_dict().cloned()).unwrap_or_default();
-    let tree = names.get(b"JavaScript").map(|t| doc.resolve(t)).and_then(|t| t.as_dict().cloned()).unwrap_or_default();
-    if tree.contains(b"Kids") {
-        return Err(FormError::Invalid("the document's JavaScript name tree has kids; edit it with a full editor".into()));
-    }
-    let mut pairs: Vec<Object> = tree.get(b"Names").map(|n| doc.resolve(n)).and_then(|n| n.as_array().cloned()).unwrap_or_default();
-    let mut kept = Vec::new();
-    for pair in pairs.chunks(2) {
-        if let [k, v] = pair
-            && !matches!(&*doc.resolve(k), Object::String(s) if s.to_text() == name)
-        {
-            kept.push((k.clone(), v.clone()));
-        }
+    use pdfcraft_model::name_tree::{self, NameTreeError};
+    doc.root().ok_or(FormError::NoForm)?;
+    // In a copy: a tree with no place for the new script keeps the old one.
+    let mut with = doc.clone();
+    name_tree::remove_all(&mut with, b"JavaScript", |key, _| PdfString::literal(key.to_vec()).to_text() == name)?;
+    // Guard: the reader of this tree ([`document_scripts_named`]) is bounded by the nodes it
+    // visits, not by depth, so it lists a script in a branch deeper than the edit goes. Such a
+    // script stays where it is; reporting it removed, or adding a second one of its name,
+    // would leave the old one to run.
+    if document_scripts_named(&with).iter().any(|(listed, _)| listed == name) {
+        return Err(FormError::Invalid(format!(
+            "script {name} is in a part of the document's list of scripts that is nested too deep to be changed, so it can't be replaced or removed"
+        )));
     }
     if let Some(js) = js {
         let mut action = pdfcraft_cos::Dict::new();
         action.set(b"S".to_vec(), Object::name("JavaScript"));
         action.set(b"JS".to_vec(), PdfString::text(js));
-        let a = doc.add(Object::Dict(action));
-        kept.push((Object::String(PdfString::text(name)), Object::Ref(a)));
+        let action = with.add(Object::Dict(action));
+        // Replacing is what the caller asked for, and is done above: every script of the name
+        // left the tree. One that is still there is one the listing does not show.
+        name_tree::insert_new(&mut with, b"JavaScript", PdfString::text(name).bytes, Object::Ref(action)).map_err(|e| match e {
+            NameTreeError::Cos(e) => FormError::Cos(e),
+            NameTreeError::Shape(what) => {
+                FormError::Invalid(format!("the document's list of scripts has {what}, so script {name} can't be added to it"))
+            }
+            NameTreeError::Taken => FormError::Invalid(format!(
+                "the document's list of scripts still has a script named {name} that could not be removed, so it can't be replaced"
+            )),
+        })?;
     }
-    kept.sort_by_key(|(k, _)| match k {
-        Object::String(s) => s.to_text(),
-        _ => String::new(),
-    });
-    pairs = kept.into_iter().flat_map(|(k, v)| [k, v]).collect();
-    let mut t = pdfcraft_cos::Dict::new();
-    t.set(b"Names".to_vec(), Object::Array(pairs));
-    names.set(b"JavaScript".to_vec(), Object::Dict(t));
-    doc.update_dict(root, |c| c.set(b"Names".to_vec(), Object::Dict(names)))?;
+    *doc = with;
     Ok(())
 }
 

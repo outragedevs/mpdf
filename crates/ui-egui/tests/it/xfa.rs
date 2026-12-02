@@ -224,17 +224,22 @@ fn an_enter_script_that_changes_its_field_shows_in_the_editor() {
     assert_eq!(value(&h), "");
 }
 
-/// A message an initialize script shows on opening appears at once, and a print request from it
-/// is refused (only a click may print).
+/// The form is initialised on opening, but the message its initialize script asks for is not
+/// shown: it is in the script console. A print request from it is refused.
 #[test]
-fn messages_from_scripts_run_on_open_show_right_away() {
-    let tpl = pdfcraft_xfa::fixtures::scripted_template()
-        .replace("if (qty.rawValue === null) qty.rawValue = 2;", r#"xfa.host.messageBox("Welcome to the form"); xfa.host.print();"#);
+fn messages_from_opening_scripts_wait_in_the_console() {
+    let tpl = pdfcraft_xfa::fixtures::scripted_template().replace(
+        "if (qty.rawValue === null) qty.rawValue = 2;",
+        r#"xfa.host.messageBox("Welcome to the form"); xfa.host.print(); qty.rawValue = 2;"#,
+    );
     let mut h = open(pdfcraft_xfa::fixtures::shell(&tpl));
     h.run_steps(2);
-    assert!(h.query_by_label_contains("Welcome to the form").is_some(), "script console: {:?}", h.state().js_console.log);
     assert_eq!(h.state().dialog, None, "an initialize script can't open the Print dialog");
+    assert!(h.query_by_label_contains("Welcome to the form").is_none(), "no message box for opening a file");
+    assert!(h.state().js_console.log.iter().any(|l| format!("{l:?}").contains("Welcome to the form")), "{:?}", h.state().js_console.log);
     let id = h.state().views[0].id;
+    let doc = h.state().session.get(id).unwrap();
+    assert_eq!(doc.form.iter().find(|f| f.name == "qty").map(|f| f.value.clone()), Some(vec!["2".to_string()]), "the form is initialised");
     assert!(h.state_mut().session.take_js_output(id).is_empty(), "nothing waits for the next edit");
 }
 
@@ -360,4 +365,29 @@ fn a_form_that_turns_field_highlighting_on_gets_it() {
     h.state_mut().open_bytes("next.pdf", None, pdfcraft_xfa::fixtures::shell(&pdfcraft_xfa::fixtures::template(1))).unwrap();
     h.run_steps(4);
     assert!(h.state().views[1].highlight_fields, "the next document opens highlighted");
+}
+
+/// A dynamic form is laid out again, by other objects, whenever a field changes: what was typed
+/// goes into its field all the same, the editor of the field clicked stays on it, and what is
+/// typed there goes in too.
+#[test]
+fn typing_in_a_dynamic_form_goes_into_its_fields_as_it_is_laid_out_again() {
+    use egui::{Key, Modifiers};
+    let mut h = open(pdfcraft_xfa::fixtures::shell(&pdfcraft_xfa::fixtures::focus_template()));
+    crate::support::settle(&mut h);
+    let value = |h: &Harness<'static, PdfCraftApp>, name: &str| {
+        let s = h.state();
+        s.session.get(s.views[0].id).unwrap().form.iter().find(|f| f.name == name).and_then(|f| f.value.first().cloned()).unwrap_or_default()
+    };
+    click_field(&mut h, "probe");
+    h.event(egui::Event::Text("one".into()));
+    h.run_steps(2);
+    click_field(&mut h, "quiet");
+    assert_eq!(value(&h, "probe"), "one");
+    assert_eq!(h.state().views[0].forms.focus.as_ref().map(|f| f.name.clone()).as_deref(), Some("quiet"));
+    h.event(egui::Event::Text("two".into()));
+    h.run_steps(2);
+    h.key_press_modifiers(Modifiers::NONE, Key::Tab);
+    h.run_steps(4);
+    assert_eq!((value(&h, "probe"), value(&h, "quiet")), ("one".to_owned(), "two".to_owned()));
 }

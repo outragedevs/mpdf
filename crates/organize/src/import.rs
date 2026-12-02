@@ -8,7 +8,8 @@
 //! document:
 //! - an annotation's `/P` points at its new page;
 //! - link and GoTo destinations that target a copied page point at the copy. Links to pages that
-//!   were not copied are dropped, so they don't dangle;
+//!   were not copied are dropped, so they don't dangle. A copy of a document's own pages
+//!   (`copy_pages_within`) drops none: the pages they go to are in the document;
 //! - form-field widgets keep their field hierarchy, and the top-level fields are registered in the
 //!   destination `/AcroForm`. When only some of a document's pages are copied, a field brings only
 //!   the kids that lead to a widget on those pages: the rest of the form stays behind with its
@@ -23,6 +24,7 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use pdfcraft_cos::{Dict, Document, ObjRef, Object};
+use pdfcraft_model::number_tree::{Bytes, Work, look};
 
 use crate::{INHERITABLE, OrganizeError, pages_root, rebuild, walk};
 
@@ -30,9 +32,10 @@ mod carry;
 mod combine;
 mod copy;
 mod fields;
+#[cfg(test)]
+mod named_tests;
 
 use carry::{Mark, source_outline, write_outline_level};
-pub(crate) use carry::{set_attachments, set_attachments_exact};
 pub use combine::{
     CombineOutcome, Combiner, Run, SplitBy, combine, combine_grouped, combine_grouped_with, combine_selected, combine_selected_with, combine_with,
     extract_pages, split, split_ranges,
@@ -41,6 +44,7 @@ pub(crate) use copy::{Copier, copy_object};
 use copy::{MAX_COPY_DEPTH, SKIP_ON_PAGE};
 use fields::{add_kid, field_and_widget, register_fields, resolve_field_conflicts, split_own_field};
 pub use fields::{combine_field_conflicts, field_name_conflicts};
+pub(crate) use fields::{field_names, listed_fields, remove_calculated, share_fields_with_originals};
 
 /// How colliding fully-qualified field names are resolved when pages are imported.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -75,8 +79,57 @@ pub fn import_pages_with(
     at: usize,
     conflicts: FieldConflicts,
 ) -> Result<ImportOutcome, OrganizeError> {
+    import_pages_from(dst, src, src_pages, at, conflicts, None)
+}
+
+/// [`import_pages_with`] for copies of a document's own pages (Duplicate, a page spawned from a
+/// template): `src` is `dst` as it was, or that with pages added to its page tree, so every
+/// object of `src` is in `dst` under the same number. Nothing is left behind then, and what a
+/// copied page refers to in the document keeps referring to it:
+/// - a link's `/Dest` and the pages its actions go to (`/A`, with its `/Next` chain, and an
+///   annotation's or field's `/AA`) stay as they are, and one to a page copied with it goes to
+///   that page's copy;
+/// - a named destination stays a name, and goes where the document's name tree says, unless
+///   the page it names is copied too: then the copy's link (or GoTo action, wherever it is)
+///   gets that destination written out, to the page's copy, as one given by page does;
+/// - an action that lists fields goes on listing the ones on other pages.
+///
+/// `named` is each field's fully-qualified name as the copied actions mean it, when that is
+/// not the name it has in `src` (a spawned page's fields are put under a new name in `src`
+/// before they are copied): a copied action that names a field by text then names the copy
+/// ([`fields::rename_named_targets`]).
+///
+/// The structure tree and article threads are still not carried to the copy (its
+/// `/StructParents` and `/B` are left out): a copy that kept them would claim the original's
+/// structure elements and beads.
+pub(crate) fn copy_pages_within(
+    dst: &mut Document,
+    src: &Document,
+    src_pages: &[usize],
+    at: usize,
+    conflicts: FieldConflicts,
+    named: Option<&HashMap<ObjRef, String>>,
+) -> Result<ImportOutcome, OrganizeError> {
+    import_pages_from(dst, src, src_pages, at, conflicts, Some(Within { named }))
+}
+
+/// A copy of a document's own pages ([`copy_pages_within`]).
+#[derive(Clone, Copy)]
+struct Within<'a> {
+    /// The names the copied actions mean, when they are not `src`'s.
+    named: Option<&'a HashMap<ObjRef, String>>,
+}
+
+fn import_pages_from(
+    dst: &mut Document,
+    src: &Document,
+    src_pages: &[usize],
+    at: usize,
+    conflicts: FieldConflicts,
+    within: Option<Within<'_>>,
+) -> Result<ImportOutcome, OrganizeError> {
     let before: HashSet<u32> = dst.object_numbers().into_iter().collect();
-    let imported = match import_pages_mapped(dst, src, src_pages, at, conflicts) {
+    let imported = match import_pages_mapped(dst, src, src_pages, at, conflicts, within) {
         Ok(imported) => imported,
         Err(e) => {
             // A refusal while copying (a source too deep to follow) has only added objects:
@@ -96,7 +149,7 @@ pub fn import_pages_with(
 /// ones the import added. They are not always numbered above the others: when no number is left
 /// above the highest (the document holds object 4294967295, or its `/Size` is exhausted),
 /// [`Document::add`] fills free numbers below it.
-fn added_objects(dst: &Document, before: &HashSet<u32>) -> Vec<ObjRef> {
+pub(crate) fn added_objects(dst: &Document, before: &HashSet<u32>) -> Vec<ObjRef> {
     dst.object_numbers().into_iter().filter(|n| !before.contains(n)).map(|n| ObjRef::new(n, dst.generation(n))).collect()
 }
 
@@ -114,7 +167,7 @@ pub fn insert_file_pages(
     conflicts: FieldConflicts,
 ) -> Result<ImportOutcome, OrganizeError> {
     let before: HashSet<u32> = dst.object_numbers().into_iter().collect();
-    let imported = import_pages_mapped(dst, src, src_pages, at, conflicts)?;
+    let imported = import_pages_mapped(dst, src, src_pages, at, conflicts, None)?;
     let created = added_objects(dst, &before);
     crate::dedupe::dedupe_resources(dst, &created, true);
     let outline = source_outline(src, imported.page_map);
@@ -151,9 +204,9 @@ fn insert_file_bookmark(doc: &mut Document, mark: &Mark, after: usize) -> Result
 /// Copy pages `src_pages` (0-based, in the given order) of `src` into `dst`, inserting them at
 /// position `at`. Returns the new page references in order.
 ///
-/// Fields keep their names ([`FieldConflicts::Merge`]): this is what Duplicate and Replace
-/// Pages use, where the incoming fields are copies of the document's own and renaming them
-/// would silently change what the form exports. Combine and Insert from File, which bring in
+/// Fields keep their names ([`FieldConflicts::Merge`]): this is what Replace Pages uses (and
+/// Duplicate, through `copy_pages_within`), where the incoming fields are copies of the
+/// document's own and renaming them would silently change what the form exports. Combine and Insert from File, which bring in
 /// another document's fields, use [`import_pages_with`] and [`FieldConflicts::Rename`].
 ///
 /// Resources identical to ones already in `dst` (the same fonts, images, colour profiles) are
@@ -202,6 +255,7 @@ fn import_pages_mapped(
     src_pages: &[usize],
     at: usize,
     conflicts: FieldConflicts,
+    within: Option<Within<'_>>,
 ) -> Result<Imported, OrganizeError> {
     let source = walk(src)?;
     if let Some(bad) = src_pages.iter().find(|i| **i >= source.len()) {
@@ -209,7 +263,13 @@ fn import_pages_mapped(
     }
     let mut existing = walk(dst)?;
     let root = pages_root(dst)?;
+    let had: HashSet<u32> = dst.object_numbers().into_iter().collect();
+    // The copied widgets that were their own fields, each with the field it was split into.
+    let mut split: HashMap<ObjRef, ObjRef> = HashMap::new();
     let mut copier = Copier::new(src, HashMap::new(), HashMap::new());
+    if within.is_some() {
+        copier.within = Some(Rc::new(source.iter().map(|(page, _)| *page).collect()));
+    }
     // Allocate every destination page first, so destinations between copied pages resolve.
     let targets: Vec<(ObjRef, ObjRef, Dict)> = src_pages
         .iter()
@@ -238,6 +298,8 @@ fn import_pages_mapped(
         let mut own = repeat.then(|| {
             let mut c = Copier::new(src, HashMap::new(), copier.pages.clone());
             c.kept = copier.kept.clone();
+            c.within = copier.within.clone();
+            c.named_fields = copier.named_fields.clone();
             c
         });
         let src_dict = src.get(page).as_dict().cloned().unwrap_or_default();
@@ -306,6 +368,9 @@ fn import_pages_mapped(
                     };
                     if own_field && copier.fields.contains(&r) {
                         split_own_field(dst, &mut copier.fields, r);
+                        if let Some(field) = dst.get(r).as_dict().and_then(|widget| widget.reference(b"Parent")) {
+                            split.insert(r, field);
+                        }
                     }
                     annot_pages.insert(r, new);
                     out.push(Object::Ref(r));
@@ -340,16 +405,47 @@ fn import_pages_mapped(
         new_pages.push(new);
     }
     copier.fix_annotations(dst, &annot_pages)?;
+    // A copied action that lists a field which was its own widget names the widget's copy,
+    // and the field is the parent that copy was given: the lists name that.
+    if !split.is_empty() {
+        fields::name_split_fields(dst, split.clone(), &added_objects(dst, &had));
+    }
+    // The names the destination's own fields have: a copy that keeps such a name is one field
+    // with the one there (`FieldConflicts::Merge`), and has that field's place in the
+    // calculation order. Read only where the source has an order to bring.
+    let order = fields::calculation_order(src);
+    let merged = match conflicts {
+        FieldConflicts::Merge if !order.is_empty() => Some(fields::taken_names_before(dst)?),
+        _ => None,
+    };
     let renamed_fields = match conflicts {
         FieldConflicts::Rename => resolve_field_conflicts(dst, &copier.fields)?,
         FieldConflicts::Merge => Vec::new(),
     };
+    // What the copied actions say of a field by its name, they say of the copy, whatever it
+    // is called now. Only renamed copies have another name: the ones `Rename` gave a free
+    // one, and the ones the caller renamed in `src` before the copy (`named`).
+    let named = within.and_then(|within| within.named);
+    if named.is_some() || !renamed_fields.is_empty() {
+        let read;
+        let was = match named {
+            Some(named) => named,
+            None => {
+                read = fields::field_names(src);
+                &read
+            }
+        };
+        fields::rename_named_targets(dst, was, &copier.map, &added_objects(dst, &had));
+    }
     register_fields(dst, &copier.fields)?;
+    fields::carry_calculation_order(dst, &order, &copier.map, &split, merged.as_ref())?;
     register_layers(dst, src, &copier.ocgs)?;
     let at = at.min(existing.len());
     let inserted: Vec<(ObjRef, Dict)> = new_pages.iter().map(|r| (*r, Dict::new())).collect();
     existing.splice(at..at, inserted);
     rebuild(dst, &existing)?;
+    // The new pages join the label range they land in, and the ranges after them move on.
+    crate::labels::follow_pages(dst, crate::labels::PageChange::Inserted { at, count: new_pages.len() })?;
     Ok(Imported { pages: new_pages, page_map: copier.pages, objects: copier.map, renamed_fields })
 }
 
@@ -438,27 +534,100 @@ fn name_tree_lookup(src: &Document, node: &Object, key: &[u8], depth: u8, seen: 
     kids.iter().find_map(|k| name_tree_lookup(src, k, key, depth + 1, seen))
 }
 
-/// All (key, value) pairs of a name tree, in order, each node read once.
+/// All (key, value) pairs of a name tree, in order, each node read once. What can't be read is
+/// left out: use [`name_tree_read`] where the pairs are written back.
 pub(crate) fn name_tree_entries(src: &Document, node: &Object, depth: u8, seen: &mut HashSet<ObjRef>, out: &mut Vec<(Vec<u8>, Object)>) {
-    if depth > 32 || node.as_ref().is_some_and(|r| !seen.insert(r)) {
-        return;
+    let _ = name_tree_read(src, node, depth, seen, out);
+}
+
+/// At most this much of a name tree is read into memory at once, counted as [`Work`] counts a
+/// tree (a node, a pair, an entry of `/Kids`) and as [`Bytes`] counts what is copied.
+///
+/// Guard: the seen-set knows objects. A node written inside an array is read once for every
+/// holder of that array, and an array of pairs may be given to many nodes, so without these a
+/// small file asks for 2^32 visits or for its names copied once per node.
+const MAX_NAME_TREE_READ_WORK: usize = 1 << 22;
+const MAX_NAME_TREE_READ_BYTES: usize = 256 << 20;
+
+/// [`name_tree_entries`], saying whether `out` got all the tree holds. It did not if a branch
+/// lies deeper than the walk goes, a node is no dictionary, its `/Names` or `/Kids` is no
+/// array, a key is no string (or has no value), or the tree is more than is read at once
+/// ([`MAX_NAME_TREE_READ_WORK`], [`MAX_NAME_TREE_READ_BYTES`]): a tree written again from
+/// `out` would then be without those, so whoever rewrites one must refuse to when this is
+/// false. A node listed twice is read once, and a kid that isn't in the file holds nothing;
+/// neither is a loss.
+#[must_use]
+pub(crate) fn name_tree_read(src: &Document, node: &Object, depth: u8, seen: &mut HashSet<ObjRef>, out: &mut Vec<(Vec<u8>, Object)>) -> bool {
+    let mut left = (Work::new(MAX_NAME_TREE_READ_WORK), Bytes::new(MAX_NAME_TREE_READ_BYTES));
+    name_tree_read_within(src, node, depth, seen, out, &mut left)
+}
+
+fn name_tree_read_within(
+    src: &Document,
+    node: &Object,
+    depth: u8,
+    seen: &mut HashSet<ObjRef>,
+    out: &mut Vec<(Vec<u8>, Object)>,
+    left: &mut (Work, Bytes),
+) -> bool {
+    // As deep as the edits of these trees go, which pair with this reader.
+    if usize::from(depth) > pdfcraft_model::name_tree::MAX_DEPTH {
+        return false;
+    }
+    if node.as_ref().is_some_and(|r| !seen.insert(r)) {
+        return true;
     }
     #[cfg(test)]
     crate::work(1);
-    let node = src.resolve(node);
-    let Some(d) = node.as_dict() else { return };
-    if let Some(names) = d.get(b"Names").map(|n| src.resolve(n)).and_then(|n| n.as_array().cloned()) {
-        for pair in names.chunks(2) {
-            if let [k, v] = pair
-                && let Some(k) = src.resolve(k).as_string()
-            {
-                out.push((k.bytes.clone(), v.clone()));
+    // Looked at where it is: nothing is copied but the pairs that are kept, each counted first.
+    let node = look(src, node);
+    let Some(d) = node.as_dict() else { return matches!(&*node, Object::Null) };
+    if left.0.node().is_err() {
+        return false;
+    }
+    let mut whole = true;
+    if let Some(names) = d.get(b"Names") {
+        let names = look(src, names);
+        match names.as_array() {
+            Some(names) => {
+                if left.0.pairs(names.len()).is_err() {
+                    return false;
+                }
+                let (pairs, left_over) = names.as_chunks::<2>();
+                whole &= left_over.is_empty();
+                for [k, v] in pairs {
+                    let key = look(src, k);
+                    let Some(text) = key.as_string() else {
+                        whole = false;
+                        continue;
+                    };
+                    if left.1.object(&key).is_err() || left.1.object(v).is_err() {
+                        return false;
+                    }
+                    out.push((text.bytes.clone(), v.clone()));
+                }
             }
+            None => whole &= matches!(&*names, Object::Null),
         }
     }
-    for k in d.get(b"Kids").map(|k| src.resolve(k)).and_then(|k| k.as_array().cloned()).unwrap_or_default() {
-        name_tree_entries(src, &k, depth + 1, seen, out);
+    if let Some(kids) = d.get(b"Kids") {
+        let kids = look(src, kids);
+        match kids.as_array() {
+            Some(kids) => {
+                if left.0.kids(kids.len()).is_err() {
+                    return false;
+                }
+                for kid in kids {
+                    whole &= name_tree_read_within(src, kid, depth + 1, seen, out, left);
+                    if left.0.left() == 0 || left.1.left() == 0 {
+                        return false;
+                    }
+                }
+            }
+            None => whole &= matches!(&*kids, Object::Null),
+        }
     }
+    whole
 }
 
 /// Register copied optional content groups in the destination's `/OCProperties`, keeping each

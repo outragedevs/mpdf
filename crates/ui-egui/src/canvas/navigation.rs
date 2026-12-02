@@ -14,15 +14,19 @@ impl DocView {
         if self.organize {
             return None;
         }
+        // Across pages, the corner is on the selection's first page.
+        let first = self.selection.map(|s| *s.pages().start());
         if let Some(sel) = self.selection
-            && let Some(text) = self.texts.get(&sel.page)
-            && let Some(p) = info.pages.get(sel.page)
+            && let Some(first) = first
+            && let Some(text) = self.texts.get(&first)
+            && let Some(p) = info.pages.get(first)
         {
             // The selection's bounds in view space, which View ▸ Rotate View leaves unturned: the
             // corner at the screen's top-left is a different one for each quarter turn.
-            let [x0, y0, x1, y1] = sel.rects(text).iter().fold([f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY], |b, r| {
-                [b[0].min(r[0]), b[1].min(r[1]), b[2].max(r[2]), b[3].max(r[3])]
-            });
+            let [x0, y0, x1, y1] =
+                sel.rects_on(first, text).iter().fold([f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY], |b, r| {
+                    [b[0].min(r[0]), b[1].min(r[1]), b[2].max(r[2]), b[3].max(r[3])]
+                });
             let (x, y) = match self.rotation {
                 90 => (x0, y1),
                 180 => (x1, y1),
@@ -30,7 +34,7 @@ impl DocView {
                 _ => (x0, y0),
             };
             if x.is_finite() && y.is_finite() {
-                return Some((sel.page, p.xyz_for_view(Some(x), Some(y))));
+                return Some((first, p.xyz_for_view(Some(x), Some(y))));
             }
         }
         // The page showing at the window's top edge: one that crosses it (the first, in a spread
@@ -201,6 +205,90 @@ impl DocView {
         if fx.is_some() || fy.is_some() {
             self.goto_point = Some((page, fx, fy, rel));
         }
+    }
+
+    /// Whether Esc has something on the page to close: the camera, a form field being filled (its
+    /// editor closes it), a selection or the find bar ([`shortcuts`] closes the others in that
+    /// order). Esc closes one thing at a time, so full screen leaves only on an Esc that finds none
+    /// of them (#5302): from a field, "Esc (press twice)" leaves (*Adobe Acrobat Help*, 2019,
+    /// p. 248). A search shown in the Search panel isn't on the page: full screen hides the panel,
+    /// and keeps its search.
+    pub fn escape_closes_something(&self) -> bool {
+        self.camera.is_some()
+            || self.camera_done.is_some()
+            || self.forms.focus.is_some()
+            || self.selection.is_some()
+            || self.all_text
+            || self.find.as_ref().is_some_and(|f| !f.in_panel)
+    }
+
+    /// Whether Esc has work on the page to end, besides what [`Self::escape_closes_something`]
+    /// names: what the page tools' own Escape handling cancels, closes or deselects whichever
+    /// tool is in use. What depends on the tool is asked by the app
+    /// ([`PdfCraftApp::pages_take_escape`](crate::PdfCraftApp)), which is the one check full
+    /// screen's Esc makes.
+    ///
+    /// Each line names a state its handler acts on whenever it is set, and no more: a state
+    /// named here that no Escape ended would keep full screen from being left by Esc at all.
+    ///
+    /// - Comments on the pointer or being drawn, and the selected comment (`comments::keys`).
+    /// - A text being typed on a page that is on screen: a note, text box or comment
+    ///   (`comments::composer`), Fill & Sign's text, added text (`content_ui::editor`), a line of
+    ///   the page's own text. One on a page scrolled away keeps its draft and is not asked.
+    /// - The selected link (`link_ui::keys`; another tool than Link drops it by itself), the
+    ///   objects Edit text has selected (`ObjectView::prepare`, which drops them for another
+    ///   tool), a picture's crop mode (`picture_keys`), and a picture picked to copy
+    ///   (`image_pick_keys`).
+    pub(crate) fn escape_ends_page_work(&self) -> bool {
+        let shown = |page: usize| self.page_xform(page).is_some();
+        self.comments.gesture.is_some()
+            || self.comments.selected.is_some()
+            || self.comments.composer.as_ref().is_some_and(|c| shown(c.page))
+            || self.fill_text.as_ref().is_some_and(|t| shown(t.page))
+            || self.content.draft.as_ref().is_some_and(|d| shown(d.page))
+            || self.line_editor.as_ref().is_some_and(|e| shown(e.page))
+            || self.links.selected.is_some()
+            || self.objects.selection().is_some()
+            || self.image_selection.as_ref().is_some_and(|s| s.crop.is_some() && self.page_screen_rect(s.page).is_some())
+            || self.picked_image.is_some()
+            || self.pending_pick.is_some()
+    }
+
+    /// Everything on this view that an Escape ends, each as a number that changes when it ends:
+    /// what [`Self::escape_closes_something`] and [`Self::escape_ends_page_work`] name and what
+    /// the app asks by the tool, without their conditions, and an edit or action queued (the
+    /// camera leaves through one). Two of these are equal when an Esc between them ended nothing
+    /// here (`PdfCraftApp::leave_full_screen_on_unanswered_escape`).
+    pub(crate) fn escape_work(&self) -> Vec<usize> {
+        let (marquee, fields) = self.prepare.escape_work();
+        [
+            self.camera.is_some(),
+            self.camera_done.is_some(),
+            self.forms.focus.is_some(),
+            self.selection.is_some(),
+            self.all_text,
+            self.find.is_some(),
+            self.comments.gesture.is_some(),
+            self.comments.selected.is_some(),
+            self.comments.composer.is_some(),
+            self.fill_text.is_some(),
+            self.content.draft.is_some(),
+            self.content.selected.is_some(),
+            self.line_editor.is_some(),
+            self.links.selected.is_some(),
+            self.objects.selection().is_some(),
+            self.image_selection.as_ref().is_some_and(|s| s.crop.is_some()),
+            self.picked_image.is_some(),
+            self.pending_pick.is_some(),
+            marquee,
+            fields,
+            self.pending_edit.is_some(),
+            self.pending_action.is_some(),
+        ]
+        .into_iter()
+        .map(usize::from)
+        .chain([self.measure.points.len(), self.selected.len(), self.presses_cancelled])
+        .collect()
     }
 
     /// Next page (`true`) or previous page. In two-page view this moves a whole spread: the other
@@ -379,6 +467,23 @@ fn zoom_shortcuts(view: &mut DocView, pressed: &impl Fn(egui::KeyboardShortcut) 
     }
 }
 
+/// Esc on the page closes one thing: the camera, then a form field being filled, then a
+/// selection, then the find bar ([`DocView::escape_closes_something`] says whether there is one).
+fn escape_closes_one(view: &mut DocView) {
+    if view.camera.is_some() || view.camera_done.is_some() {
+        view.pending_action = Some(ViewAction::CancelCamera);
+    } else if view.forms.focus.is_some() {
+        // A form field being filled takes this Esc: its editor closes it, and nothing else on
+        // the page closes with it (a selection stays for the next Esc).
+    } else if view.selection.is_some() || view.all_text {
+        view.selection = None;
+        view.all_text = false;
+    } else if view.presentation.is_none() || view.find.as_ref().is_some_and(|f| !f.in_panel) {
+        // Full screen hides the Search panel: its search stays for when the panel is back.
+        view.find = None;
+    }
+}
+
 /// The view's keys: its chords, then its plain keys. `chords`: no menu of the menu bar has the
 /// keyboard and nothing covers the pages, so chords may run (they wait for a menu, as the
 /// registered commands' do). An open form field keeps the paging and scrolling keys for itself.
@@ -458,14 +563,7 @@ fn view_keys(
     // An open menu takes Escape first and closes; the selection stays for the next one (#3535).
     // So does an open field, whose list closes.
     if key(Key::Escape) && !egui::Popup::is_any_open(ctx) && !field_open {
-        if view.camera.is_some() || view.camera_done.is_some() {
-            view.pending_action = Some(ViewAction::CancelCamera);
-        } else if view.selection.is_some() || view.all_text {
-            view.selection = None;
-            view.all_text = false;
-        } else {
-            view.find = None;
-        }
+        escape_closes_one(view);
     }
     // The open field's keys leave the page under it where it is.
     if field_open {

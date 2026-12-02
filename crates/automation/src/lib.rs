@@ -30,6 +30,7 @@ pub mod mcp;
 mod measure;
 mod model3d;
 mod model_render;
+mod print_colour;
 mod printing;
 mod reading;
 mod redact;
@@ -88,8 +89,9 @@ pub struct Automation {
     root: Option<PathBuf>,
     /// The read and write folders of `--automation-read-root` / `--automation-write-root`.
     roots: Option<Arc<file_access::AutomationRoots>>,
-    /// Synchronous renderers, rebuilt when a document's working bytes change.
-    renderers: HashMap<DocId, (Arc<Vec<u8>>, PageRenderer)>,
+    /// Synchronous renderers, each with the bytes and the view settings it draws: rebuilt when
+    /// the document's working bytes or its render configuration change ([`Automation::renderer`]).
+    renderers: HashMap<DocId, (Arc<Vec<u8>>, RenderConfig, PageRenderer)>,
     /// Extracted page text, under one memory budget across all open documents.
     texts: TextCache,
     /// The paragraphs of the last `text_paragraphs` listing of each page, so a paragraph number

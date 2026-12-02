@@ -2,39 +2,57 @@
 //! refers to.
 
 use std::collections::{HashSet, VecDeque};
+use std::sync::Arc;
 
-use pdfcraft_cos::{Dict, Document, ObjRef, Object, PdfString};
+use pdfcraft_cos::{Dict, Document, ObjRef, Object};
 
 /// Named destinations whose target page exists: the `/Names /Dests` tree and the old `/Dests`
-/// dictionary.
-fn named_dests(doc: &Document, pages: &HashSet<ObjRef>, count: usize) -> HashSet<Vec<u8>> {
+/// dictionary. `None` when the tree has a part that can't be read ([`tree_entries`]): which
+/// names exist is then not known, and a name not found is not a missing one.
+fn named_dests(doc: &Document, pages: &HashSet<ObjRef>, count: usize) -> Option<HashSet<Vec<u8>>> {
     let mut out = HashSet::new();
-    let Some(cat) = doc.root().and_then(|r| doc.get(r).as_dict().cloned()) else { return out };
+    let Some(cat) = doc.root().and_then(|r| doc.get(r).as_dict().cloned()) else { return Some(out) };
     if let Some(d) = cat.get(b"Dests").map(|d| doc.resolve(d)).and_then(|d| d.as_dict().cloned()) {
         out.extend(d.iter().filter(|(_, v)| valid_explicit(doc, v, pages, count)).map(|(k, _)| k.clone()));
     }
     if let Some(tree) = names_tree(doc, &cat) {
-        for (k, v) in tree_entries(doc, &tree) {
+        let (entries, whole) = tree_entries(doc, &tree);
+        if !whole {
+            return None;
+        }
+        for (k, v) in entries {
             if valid_explicit(doc, &v, pages, count) {
                 out.insert(k);
             }
         }
     }
-    out
+    Some(out)
 }
+
+/// How deep the tree of named destinations is followed, the root at 0: by the reader
+/// ([`tree_entries`]) and by the removal of unused ones alike, so that what one reads the
+/// other reaches.
+const TREE_DEPTH: usize = 64;
 
 fn names_tree(doc: &Document, cat: &Dict) -> Option<Object> {
     let names = cat.get(b"Names").map(|n| doc.resolve(n)).and_then(|n| n.as_dict().cloned())?;
     names.get(b"Dests").cloned()
 }
 
-/// A name tree's entries (key bytes, value), flattened.
-fn tree_entries(doc: &Document, node: &Object) -> Vec<(Vec<u8>, Object)> {
+/// A name tree's entries (key bytes, value), flattened, and whether those are all it holds.
+/// They are not if a branch lies deeper than this goes, a node is no dictionary, its `/Names`
+/// or `/Kids` is no array, or a key is no string (or has no value). What is decided from the
+/// entries then has to leave the document alone: a tree written again from them would be
+/// without the rest, and a link to a name among the rest would look broken.
+fn tree_entries(doc: &Document, node: &Object) -> (Vec<(Vec<u8>, Object)>, bool) {
     let mut out = Vec::new();
+    let mut whole = true;
+    let absent = |o: &Object| matches!(o, Object::Null);
     let mut queue = VecDeque::from([(node.clone(), 0usize)]);
     let mut seen = HashSet::new();
     while let Some((n, depth)) = queue.pop_front() {
-        if depth > 64 {
+        if depth > TREE_DEPTH {
+            whole = false;
             continue;
         }
         if let Object::Ref(r) = n
@@ -42,13 +60,22 @@ fn tree_entries(doc: &Document, node: &Object) -> Vec<(Vec<u8>, Object)> {
         {
             continue;
         }
-        let Some(d) = doc.resolve(&n).as_dict().cloned() else { continue };
+        let node = doc.resolve(&n);
+        let Some(d) = node.as_dict().cloned() else {
+            whole &= absent(&node);
+            continue;
+        };
+        for key in [&b"Names"[..], b"Kids"] {
+            whole &= d.get(key).map(|x| doc.resolve(x)).is_none_or(|x| x.as_array().is_some() || absent(&x));
+        }
         if let Some(a) = d.get(b"Names").map(|x| doc.resolve(x)).and_then(|x| x.as_array().cloned()) {
             for pair in a.chunks(2) {
                 if let [k, v] = pair
                     && let Some(s) = doc.resolve(k).as_string()
                 {
                     out.push((s.bytes.clone(), v.clone()));
+                } else {
+                    whole = false;
                 }
             }
         }
@@ -60,7 +87,7 @@ fn tree_entries(doc: &Document, node: &Object) -> Vec<(Vec<u8>, Object)> {
             queue.extend(kids.into_iter().filter(|k| !matches!(k, Object::Ref(r) if seen.contains(r))).map(|k| (k, depth + 1)));
         }
     }
-    out
+    (out, whole)
 }
 
 /// The destination of a link, bookmark or action dictionary: `/Dest`, or a GoTo's `/D`.
@@ -99,8 +126,9 @@ fn valid_explicit(doc: &Document, o: &Object, pages: &HashSet<ObjRef>, count: us
     })
 }
 
-fn valid(doc: &Document, o: &Object, pages: &HashSet<ObjRef>, count: usize, names: &HashSet<Vec<u8>>) -> bool {
-    valid_explicit(doc, o, pages, count) || dest_name(o).is_some_and(|n| names.contains(&n))
+/// `names` are [`named_dests`]: without them a named destination is taken to exist.
+fn valid(doc: &Document, o: &Object, pages: &HashSet<ObjRef>, count: usize, names: Option<&HashSet<Vec<u8>>>) -> bool {
+    valid_explicit(doc, o, pages, count) || dest_name(o).is_some_and(|n| names.is_none_or(|names| names.contains(&n)))
 }
 
 /// Remove links whose destination is missing, and clear the destination of such bookmarks
@@ -108,6 +136,7 @@ fn valid(doc: &Document, o: &Object, pages: &HashSet<ObjRef>, count: usize, name
 pub(crate) fn remove_invalid(doc: &mut Document, pages: &[ObjRef]) -> Result<(usize, usize), pdfcraft_cos::CosError> {
     let set: HashSet<ObjRef> = pages.iter().copied().collect();
     let names = named_dests(doc, &set, pages.len());
+    let names = names.as_ref();
     let mut links = 0;
     for p in pages {
         let Some(pd) = doc.get(*p).as_dict().cloned() else { continue };
@@ -119,7 +148,7 @@ pub(crate) fn remove_invalid(doc: &mut Document, pages: &[ObjRef]) -> Result<(us
                 if d.name(b"Subtype") != Some(b"Link") {
                     return true;
                 }
-                destination(doc, &d).is_none_or(|dest| valid(doc, &dest, &set, pages.len(), &names))
+                destination(doc, &d).is_none_or(|dest| valid(doc, &dest, &set, pages.len(), names))
             })
             .cloned()
             .collect();
@@ -148,7 +177,7 @@ pub(crate) fn remove_invalid(doc: &mut Document, pages: &[ObjRef]) -> Result<(us
             stack.push(f);
         }
         if let Some(dest) = destination(doc, &d)
-            && !valid(doc, &dest, &set, pages.len(), &names)
+            && !valid(doc, &dest, &set, pages.len(), names)
         {
             doc.update_dict(r, |d| {
                 d.remove(b"Dest");
@@ -164,6 +193,8 @@ pub(crate) fn remove_invalid(doc: &mut Document, pages: &[ObjRef]) -> Result<(us
 fn referenced_names(doc: &Document) -> HashSet<Vec<u8>> {
     let mut out = HashSet::new();
     let mut seen = HashSet::new();
+    let mut named_refs = HashSet::new();
+    let mut named_held: std::collections::HashMap<*const Object, Arc<Object>> = std::collections::HashMap::new();
     let mut stack = vec![Object::Dict(doc.trailer().clone())];
     if let Some(r) = doc.root() {
         stack.push(Object::Ref(r));
@@ -180,11 +211,26 @@ fn referenced_names(doc: &Document) -> HashSet<Vec<u8>> {
                 // string, and an unresolved ref has no name, so the destination it uses would
                 // look unreferenced and be removed. A GoToR or GoToE /D names a destination in
                 // another document, so it does not count as a use of this one's.
-                if let Some(n) = d.get(b"Dest").and_then(|x| dest_name(doc.resolve(x).as_ref())) {
+                // A name given by reference is copied once, however many dictionaries (or aliases
+                // of the object) name it. The objects are kept so an address is never reused.
+                let mut named = |x: Option<&Object>| {
+                    let x = x?;
+                    if let Object::Ref(r) = x
+                        && !named_refs.insert(*r)
+                    {
+                        return None;
+                    }
+                    let held = doc.resolve(x);
+                    if matches!(x, Object::Ref(_)) && named_held.insert(Arc::as_ptr(&held), held.clone()).is_some() {
+                        return None;
+                    }
+                    dest_name(held.as_ref())
+                };
+                if let Some(n) = named(d.get(b"Dest")) {
                     out.insert(n);
                 }
                 if d.name(b"S") == Some(b"GoTo")
-                    && let Some(n) = d.get(b"D").and_then(|x| dest_name(doc.resolve(x).as_ref()))
+                    && let Some(n) = named(d.get(b"D"))
                 {
                     out.insert(n);
                 }
@@ -204,32 +250,9 @@ pub(crate) fn remove_unreferenced_dests(doc: &mut Document) -> Result<usize, pdf
     let cat = doc.get(root).as_dict().cloned().unwrap_or_default();
     let used = referenced_names(doc);
     let mut removed = 0;
-    if let Some(tree) = names_tree(doc, &cat) {
-        let entries = tree_entries(doc, &tree);
-        let keep: Vec<(Vec<u8>, Object)> = entries.iter().filter(|(k, _)| used.contains(k)).cloned().collect();
-        if keep.len() != entries.len() {
-            removed += entries.len() - keep.len();
-            let mut keep = keep;
-            keep.sort_by(|a, b| a.0.cmp(&b.0));
-            let mut arr = Vec::with_capacity(keep.len() * 2);
-            for (k, v) in keep {
-                arr.push(Object::String(PdfString::literal(k)));
-                arr.push(v);
-            }
-            let mut node = Dict::new();
-            node.set(b"Names".to_vec(), Object::Array(arr));
-            let node = doc.add(Object::Dict(node));
-            let names_obj = cat.get(b"Names").cloned();
-            match names_obj {
-                Some(Object::Ref(r)) => doc.update_dict(r, |n| n.set(b"Dests".to_vec(), Object::Ref(node)))?,
-                _ => doc.update_dict(root, |c| {
-                    if let Some(Object::Dict(n)) = c.get_mut(b"Names") {
-                        n.set(b"Dests".to_vec(), Object::Ref(node));
-                    }
-                })?,
-            }
-        }
-    }
+    // Each destination nothing refers to leaves the leaf it is in: the tree is not written
+    // again, so its nodes, their own keys and a part that can't be read stay as they are.
+    removed += pdfcraft_model::name_tree::remove_all_to_depth(doc, b"Dests", TREE_DEPTH, |name, _| !used.contains(name))?.len();
     if let Some(old) = cat.get(b"Dests") {
         let d = doc.resolve(old).as_dict().cloned().unwrap_or_default();
         let mut keep = Dict::new();

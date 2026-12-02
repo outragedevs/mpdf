@@ -42,11 +42,11 @@ impl PdfCraftApp {
             return;
         }
         for i in (0..self.views.len()).rev() {
-            if !self.has_unsaved_work(i) {
+            if !self.has_unsaved_work(i) && self.views.get(i).is_some_and(|v| v.loose_texts().is_empty()) {
                 self.close_tab(i);
             }
         }
-        if self.first_dirty().is_some() {
+        if self.asks_before_closing_all() {
             self.close_request = Some(CloseRequest::All);
         }
     }
@@ -83,25 +83,19 @@ impl PdfCraftApp {
         let Some((_, id)) = self.active_ids() else { return };
         match self.session.revert(id) {
             Ok(()) => {
-                if let Some(i) = self.active
-                    && let Some(d) = self.session.get(id)
-                {
-                    let view = &mut self.views[i];
-                    view.document_changed(&d.info);
-                    // Revert discards this source's uncommitted typing as well as model edits.
-                    // Otherwise a later Save could write a rejected draft back into the file.
-                    view.forms.focus = None;
-                    // The focus goes with them, running no exit: a script changing the document
-                    // just reverted would only make it unsaved again.
-                    view.forms.focused = None;
-                    view.forms.committed = None;
-                    view.forms.unbaked.clear();
-                    view.pending_edit = None;
-                    // The redactions applied since the last save are discarded too. Those in the
-                    // last web download stay, so later downloads keep the `_Redacted` name.
-                    view.redactions_applied = view.redactions_downloaded;
-                    view.redactions_undone_after_save = 0;
-                    view.saved_redactions_cut_off = false;
+                // Revert discards the document's uncommitted typing as well as model edits, in
+                // every tab of it: a later Save from any of them commits what all of them hold,
+                // and would write a rejected draft back into the file. A comment being written
+                // is not written by a Save, and text set aside is in no version of the document:
+                // the confirmation is about neither, and both stay.
+                for view in self.views.iter_mut().filter(|v| v.id == id) {
+                    view.discard_typing();
+                }
+                self.document_changed_through(id, self.active);
+                // The redactions applied since the last save are discarded too. Those in the
+                // last web download stay, so later downloads keep the `_Redacted` name.
+                if let Some(redactions) = self.redactions.get_mut(&id) {
+                    *redactions = crate::Redactions { applied: redactions.downloaded, downloaded: redactions.downloaded, ..Default::default() };
                 }
                 // A signature placed since the last save is gone with the rest: the next save
                 // doesn't ask to lock it (#2149).
@@ -120,6 +114,10 @@ impl PdfCraftApp {
     /// Answer the save prompt: `Some(true)` save, `Some(false)` discard, `None` cancel.
     pub fn resolve_close(&mut self, ctx: &egui::Context, choice: Option<bool>) {
         let Some(req) = self.close_request.take() else { return };
+        if let Some(asked) = self.loose_texts_of(req) {
+            self.resolve_loose_texts(ctx, req, &asked, choice);
+            return;
+        }
         // The next question (another dirty document) starts on Save again.
         self.save_prompt_button = Default::default();
         let index = match req {
@@ -166,6 +164,32 @@ impl PdfCraftApp {
         }
     }
 
+    /// The answer to the question that comes before "save changes?" (`LooseTexts`): `Some(true)`
+    /// copy, `Some(false)` discard, `None` cancel. The close then goes on as if just asked for.
+    fn resolve_loose_texts(&mut self, ctx: &egui::Context, req: CloseRequest, asked: &super::loose::LooseTexts, choice: Option<bool>) {
+        self.save_prompt_button = Default::default();
+        let Some(copy) = choice else {
+            if req == CloseRequest::Quit {
+                self.forget_quit_session();
+            }
+            return;
+        };
+        self.answer_loose_texts(ctx, asked, copy);
+        // The question that may follow is a new one.
+        self.save_prompt_seen = false;
+        match req {
+            CloseRequest::Tab(id) => {
+                if let Some(i) = self.asking_tab(id) {
+                    self.request_close_tab(i);
+                }
+            }
+            CloseRequest::All => self.close_all(),
+            CloseRequest::Quit => {
+                self.request_quit(ctx);
+            }
+        }
+    }
+
     /// The tab a close question about document `id` is about: the active one when it shows `id`
     /// (in split view two tabs can), else the document's first.
     pub(crate) fn asking_tab(&self, id: pdfcraft_engine::DocId) -> Option<usize> {
@@ -184,18 +208,26 @@ impl PdfCraftApp {
             }
             return;
         }
+        // Text set aside since the question (by the save's scripts, or while the user chose where
+        // to save) is asked about before its tab goes.
+        if !self.texts_lost_with(index).is_empty() {
+            if self.close_request.is_none() {
+                self.active = Some(index);
+                self.save_prompt_seen = false;
+                self.close_request = Some(req);
+            }
+            return;
+        }
         self.close_tab(index);
         // A newer prompt wins: the user may have started another close while a save was pending,
         // and seen its question, which keeps counting as seen.
         if whole && self.close_request.is_none() {
-            match self.first_dirty() {
-                Some(_) => {
-                    // A question about the next document is a new one.
-                    self.save_prompt_seen = false;
-                    self.close_request = Some(req);
-                }
-                None if req == CloseRequest::Quit => self.quit(ctx),
-                None => {}
+            if self.asks_before_closing_all() {
+                // A question about the next document is a new one.
+                self.save_prompt_seen = false;
+                self.close_request = Some(req);
+            } else if req == CloseRequest::Quit {
+                self.quit(ctx);
             }
         }
     }
@@ -207,7 +239,7 @@ impl PdfCraftApp {
         if self.hold_for_any_ocr_review() {
             ctx.request_repaint();
             false
-        } else if self.first_dirty().is_some() {
+        } else if self.asks_before_closing_all() {
             self.close_request = Some(CloseRequest::Quit);
             ctx.request_repaint();
             false
@@ -224,7 +256,7 @@ impl PdfCraftApp {
     }
 
     /// Publish whether leaving would lose work, for the browser's reload warning (#812): a
-    /// document with unsaved changes, or an OCR review not yet accepted or rejected, which holds
+    /// document with unsaved changes, text in no document, or an OCR review not yet accepted or rejected, which holds
     /// Close and Quit the same way.
     pub(crate) fn sync_unsaved_flag(&self) {
         self.unsaved_flag.store(self.work_at_risk(), std::sync::atomic::Ordering::Relaxed);
@@ -234,7 +266,7 @@ impl PdfCraftApp {
     /// accepted or rejected. The browser's reload warning and the embedding page (`host_dirty`)
     /// both hear this.
     pub(crate) fn work_at_risk(&self) -> bool {
-        self.first_dirty().is_some() || self.ocr_review_index().is_some()
+        self.asks_before_closing_all() || self.ocr_review_index().is_some()
     }
 
     /// Intercept window close while documents have unsaved changes or an OCR review is open.
@@ -262,7 +294,7 @@ impl PdfCraftApp {
         }
         if !self.allow_quit && self.hold_for_any_ocr_review() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-        } else if !self.allow_quit && self.first_dirty().is_some() {
+        } else if !self.allow_quit && self.asks_before_closing_all() {
             // `first_dirty` counts text typed into a field as an unsaved change.
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.close_request = Some(CloseRequest::Quit);

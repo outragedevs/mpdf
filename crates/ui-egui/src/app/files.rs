@@ -399,7 +399,8 @@ impl PdfCraftApp {
                 None
             };
         }
-        let view = DocView::new(id, &doc.info, self.view_defaults);
+        let mut view = DocView::new(id, &doc.info, self.view_defaults);
+        view.know_pages(doc);
         self.views.push(view);
         if activate {
             self.active = Some(self.views.len() - 1);
@@ -466,9 +467,6 @@ impl PdfCraftApp {
         if activate {
             let out = self.session.take_js_output(id);
             self.handle_js(id, out);
-        } else if let Some(on) = self.session.take_js_highlight(id) {
-            // The field highlight a form asks for isn't about the current document: now.
-            self.script_highlight(id, on);
         }
         Ok(id)
     }
@@ -1069,7 +1067,13 @@ impl PdfCraftApp {
         self.remember_view(index);
         let view = self.views.remove(index);
         let (id, place) = (view.id, view.place());
-        // Another tab showing the same document (split view) keeps it open.
+        // Another tab showing the same document (split view) keeps it open, and takes over text
+        // that is in no document. (Typing a Save writes was asked about, and "Don't save" chosen.)
+        for text in view.loose_texts() {
+            if let Some(stays) = self.views.iter_mut().find(|v| v.id == id) {
+                crate::page_moves::strand(&mut stays.stranded, text);
+            }
+        }
         if !self.views.iter().any(|v| v.id == id) {
             #[cfg(not(target_arch = "wasm32"))]
             if let Some(path) = self.session.get(id).and_then(|d| d.path.clone()) {
@@ -1079,6 +1083,7 @@ impl PdfCraftApp {
                 self.closed_tabs.push(path);
             }
             self.placed_signatures.remove(&id);
+            self.redactions.remove(&id);
             self.forget_recovery(id);
             self.session.close(id);
         }

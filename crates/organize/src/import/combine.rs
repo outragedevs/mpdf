@@ -12,7 +12,7 @@ pub fn extract_pages(src: &Document, pages: &[usize]) -> Result<Document, Organi
     crate::labels::collect_page_labels(src, pages, 0, &mut labels, &mut has_labels)?;
     // One source: nothing to deduplicate. Its fields keep their names (a source with two
     // same-named field roots stays one field, as it was), so Extract and Split never rename.
-    let imported = import_pages_mapped(&mut out, src, pages, 0, FieldConflicts::Merge)?;
+    let imported = import_pages_mapped(&mut out, src, pages, 0, FieldConflicts::Merge, None)?;
     crate::labels::finish_page_labels(&mut out, &labels, has_labels)?;
     // The bookmarks of these pages come along, mapped to the copies (#4020).
     let outline = kept_bookmarks(source_outline(src, imported.page_map));
@@ -193,7 +193,7 @@ impl Combiner {
         let mut labels = self.labels.clone();
         let mut has_labels = self.has_labels;
         crate::labels::collect_page_labels(src, &pages, at, &mut labels, &mut has_labels)?;
-        let imported = import_pages_mapped(&mut self.out, src, &pages, at, self.field_conflicts)?;
+        let imported = import_pages_mapped(&mut self.out, src, &pages, at, self.field_conflicts, None)?;
         self.labels = labels;
         self.has_labels = has_labels;
         self.renamed_fields.extend(imported.renamed_fields);
@@ -294,7 +294,7 @@ pub fn combine_grouped_with(runs: &[Run<'_>], conflicts: FieldConflicts) -> Resu
     let mut agreed = true;
     for (_, file) in &files {
         let at = crate::page_count(&out)?;
-        let imported = import_pages_mapped(&mut out, file.src, &file.pages, at, conflicts)?;
+        let imported = import_pages_mapped(&mut out, file.src, &file.pages, at, conflicts, None)?;
         copies.push(imported.pages.clone());
         renamed_fields.extend(imported.renamed_fields);
         if let Some(first) = imported.pages.first() {

@@ -1,3 +1,4 @@
+use std::cell::{OnceCell, RefCell};
 use std::rc::Rc;
 
 use super::{Dict, Document, HashMap, HashSet, ObjRef, Object, OrganizeError, named_dest};
@@ -62,17 +63,71 @@ pub(crate) struct Copier<'a> {
     /// only kids a copied field keeps (see `fields_on`). `None` keeps every kid. Shared, so the
     /// copiers made for a repeated page or an action don't each copy it.
     pub(super) kept: Option<Rc<HashSet<ObjRef>>>,
+    /// Set when the source is the destination's own document ([`super::copy_pages_within`]): its
+    /// pages. Nothing is left behind then: a page that is not copied is still there, under the
+    /// number it has, and so is a field on it. `None` for a copy from another document.
+    pub(super) within: Option<Rc<HashSet<ObjRef>>>,
+    /// The named destinations looked up for `named_within`, each with what it becomes.
+    names: RefCell<HashMap<Vec<u8>, Option<Object>>>,
+    /// The source's fields by fully-qualified name, read when the first action names a field
+    /// by text ([`Copier::left_behind`]). Shared, as `kept` is.
+    pub(super) named_fields: Rc<OnceCell<HashMap<String, Vec<ObjRef>>>>,
 }
 
 impl<'a> Copier<'a> {
     pub(crate) fn new(src: &'a Document, map: HashMap<ObjRef, ObjRef>, pages: HashMap<ObjRef, ObjRef>) -> Self {
-        Copier { src, depth: 0, map, pages, annots: Vec::new(), fields: Vec::new(), ocgs: Vec::new(), kept: None }
+        Copier {
+            src,
+            depth: 0,
+            map,
+            pages,
+            annots: Vec::new(),
+            fields: Vec::new(),
+            ocgs: Vec::new(),
+            kept: None,
+            within: None,
+            names: RefCell::default(),
+            named_fields: Rc::default(),
+        }
+    }
+
+    /// Whether entry `e` of a list of fields names a field that stays behind (see `kept`): a
+    /// reference to one, or the name, as text, of fields none of which is copied. The name of
+    /// no field of the source stays: what it means is not known here.
+    ///
+    /// Guard: a name left in the copy names nothing of the copied pages, and in the document
+    /// it is copied into it names that document's own field of the same name, when there is
+    /// one: the copied button would reset or submit a field it never had to do with.
+    fn left_behind(&self, e: &Object, kept: &HashSet<ObjRef>) -> bool {
+        let held;
+        let text = match e {
+            Object::Ref(r) => {
+                held = self.src.get(*r);
+                match held.as_string() {
+                    Some(text) => text,
+                    None => return !kept.contains(r),
+                }
+            }
+            Object::String(text) => text,
+            _ => return false,
+        };
+        let fields = self.named_fields.get_or_init(|| {
+            let mut by_name: HashMap<String, Vec<ObjRef>> = HashMap::new();
+            for (field, name) in super::fields::field_names(self.src) {
+                by_name.entry(name).or_default().push(field);
+            }
+            by_name
+        });
+        fields.get(&text.to_text()).is_some_and(|named| named.iter().all(|field| !kept.contains(field)))
     }
 
     /// Copy an indirect object (once), returning its destination reference.
     pub(super) fn copy_ref(&mut self, dst: &mut Document, r: ObjRef) -> Result<ObjRef, OrganizeError> {
         if let Some(d) = self.map.get(&r) {
             return Ok(*d);
+        }
+        if let Some(page) = self.page_within(r) {
+            return Ok(page);
         }
         // Reserve the number first so cycles (field ↔ widget) terminate.
         let new = dst.add(Object::Null);
@@ -84,6 +139,25 @@ impl<'a> Copier<'a> {
         let copied = self.copy_value(dst, &obj, Some(new))?;
         dst.set(new, copied);
         Ok(new)
+    }
+
+    /// In a copy within one document, what a reference to page `r` becomes: the copy of a page
+    /// that is copied (a link from a page to itself goes to the copy), and `r` itself for any
+    /// other page, which is in the document already. So a destination, a GoTo action anywhere
+    /// in a chain, or a field's action that names a page keeps going there, where a copy into
+    /// another document has to drop it. `None` when `r` is no page, or the copy is not one
+    /// within a document.
+    ///
+    /// Guard: without this a reference to a page that is not copied is followed like any
+    /// other, and the page comes along a second time with the page tree above it.
+    fn page_within(&self, r: ObjRef) -> Option<ObjRef> {
+        let pages = self.within.as_ref()?;
+        if let Some(copy) = self.pages.get(&r) {
+            return Some(*copy);
+        }
+        // A template's page is kept out of the page tree, and is a page all the same.
+        let is_page = pages.contains(&r) || self.src.get(r).as_dict().is_some_and(|d| matches!(d.name(b"Type"), Some(b"Page" | b"Template")));
+        is_page.then_some(r)
     }
 
     /// One level deeper into the object graph, or the refusal when there are too many.
@@ -155,15 +229,35 @@ impl<'a> Copier<'a> {
                 continue;
             }
             // Of some of the pages, an action lists only the fields on them: one left behind would
-            // come along with its value. Fields named by text stay.
+            // come along with its value, and one named by text would be whatever field of that
+            // name the destination has (`left_behind`).
             if lists_fields
                 && matches!(k.as_slice(), b"Fields" | b"T")
                 && let Some(kept) = &self.kept
             {
                 let listed = self.src.resolve(v);
                 let entries = listed.as_array().cloned().unwrap_or_else(|| vec![v.clone()]);
-                let entries: Vec<Object> = entries.into_iter().filter(|e| e.as_ref().is_none_or(|r| kept.contains(&r))).collect();
-                out.set(k.clone(), self.copy_value(dst, &Object::Array(entries), None)?);
+                let kept = kept.clone();
+                let mut copied = Vec::with_capacity(entries.len());
+                for e in entries {
+                    // Within one document the field is not left behind: the action goes on
+                    // naming it, as it is.
+                    if self.within.is_some() && e.as_ref().is_some_and(|r| !kept.contains(&r)) {
+                        copied.push(e);
+                    } else if self.within.is_some() || !self.left_behind(&e, &kept) {
+                        copied.push(self.copy_value(dst, &e, None)?);
+                    }
+                }
+                out.set(k.clone(), Object::Array(copied));
+                continue;
+            }
+            // A GoTo action anywhere (a link's, one in a `/Next` chain, a field's or a page's
+            // `/AA`) that names a page copied with it goes to the copy.
+            if k.as_slice() == b"D"
+                && d.name(b"S") == Some(b"GoTo")
+                && let Some(written_out) = self.named_within(v)
+            {
+                out.set(k.clone(), written_out);
                 continue;
             }
             out.set(k.clone(), self.copy_value(dst, v, None)?);
@@ -187,6 +281,10 @@ impl<'a> Copier<'a> {
     /// (Include/Exclude flag set) loses nothing.
     fn acts_on_none(&self, o: &Object) -> bool {
         let Some(kept) = &self.kept else { return false };
+        // Within one document no field is left behind.
+        if self.within.is_some() {
+            return false;
+        }
         let held;
         let action = match o {
             // One copied already is not such an action, and needn't be fetched again.
@@ -205,7 +303,7 @@ impl<'a> Copier<'a> {
         let listed = self.src.resolve(v);
         // As `copy_dict` reads the list: a lone entry stands for a list of one.
         let entries = listed.as_array().map_or(std::slice::from_ref(v), Vec::as_slice);
-        !entries.is_empty() && entries.iter().all(|e| e.as_ref().is_some_and(|r| !kept.contains(&r)))
+        !entries.is_empty() && entries.iter().all(|e| self.left_behind(e, kept))
     }
 
     /// Map a source destination (explicit array or reference to one) to the destination
@@ -234,6 +332,40 @@ impl<'a> Copier<'a> {
         }
     }
 
+    /// In a copy within one document, what the named destination `dest` (a name or a string,
+    /// or a reference to one) becomes when the page it names is copied too: that destination
+    /// written out, to the page's copy, with its fit and coordinates. So a link from a copied
+    /// page to a copied page by name goes to the copy, as one by an explicit destination does
+    /// (`page_within`). `None` for a name that leads to a page that is not copied, which stays
+    /// the name it is, and for anything that is not a named destination.
+    ///
+    /// Guard: without this the copies of two pages that link to each other by name both go
+    /// back to the originals.
+    fn named_within(&self, dest: &Object) -> Option<Object> {
+        self.within.as_ref()?;
+        let held;
+        let dest = match dest {
+            Object::Ref(_) => {
+                held = self.src.resolve(dest);
+                held.as_ref()
+            }
+            written => written,
+        };
+        let name = match dest {
+            Object::Name(n) => n.as_slice(),
+            Object::String(s) => s.bytes.as_slice(),
+            _ => return None,
+        };
+        // A page full of links often names one destination many times: each name is looked up
+        // in the document's name tree once.
+        if let Some(known) = self.names.borrow().get(name) {
+            return known.clone();
+        }
+        let found = self.map_dest(dest);
+        self.names.borrow_mut().insert(name.to_vec(), found.clone());
+        found
+    }
+
     /// Rewrite `/P`, `/Dest` and GoTo actions on copied annotations.
     pub(crate) fn fix_annotations(&mut self, dst: &mut Document, annot_pages: &HashMap<ObjRef, ObjRef>) -> Result<(), OrganizeError> {
         for &a in &std::mem::take(&mut self.annots) {
@@ -242,6 +374,25 @@ impl<'a> Copier<'a> {
             let mut d = d;
             if let Some(p) = annot_pages.get(&a) {
                 d.set(b"P".to_vec(), Object::Ref(*p));
+            }
+            if self.within.is_some() {
+                // Within one document every page a link goes to is there: a destination and an
+                // action are copied whole (a GoTo's `/Next` chain too), their pages as
+                // `page_within` gives them. A named destination stays a name, which the
+                // document resolves as it does for the original link, unless it names a page
+                // copied with the link (see `named_within`).
+                for key in [&b"Dest"[..], b"A"] {
+                    if let Some(value) = d.get(key).cloned() {
+                        let named = if key == b"Dest" { self.named_within(&value) } else { None };
+                        let copied = match named {
+                            Some(written_out) => written_out,
+                            None => self.copy_value(dst, &value, None)?,
+                        };
+                        d.set(key.to_vec(), copied);
+                    }
+                }
+                dst.set(a, Object::Dict(d));
+                continue;
             }
             if let Some(dest) = d.get(b"Dest").cloned() {
                 let resolved = self.src.resolve(&dest);
@@ -274,7 +425,11 @@ impl<'a> Copier<'a> {
                         // Other actions (URI, Launch, JavaScript…) carry no page references. The
                         // copier lends its map out and takes it back with the new copies in it,
                         // so actions sharing an object share its one copy.
-                        let mut c = Copier { kept: self.kept.clone(), ..Copier::new(self.src, std::mem::take(&mut self.map), HashMap::new()) };
+                        let mut c = Copier {
+                            kept: self.kept.clone(),
+                            named_fields: self.named_fields.clone(),
+                            ..Copier::new(self.src, std::mem::take(&mut self.map), HashMap::new())
+                        };
                         let copied = c.copy_value(dst, &Object::Dict(ad.clone()), None);
                         self.map = c.map;
                         d.set(b"A".to_vec(), copied?);

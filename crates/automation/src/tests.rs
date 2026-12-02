@@ -548,6 +548,106 @@ fn invalid_save_bytes_never_reach_publication_or_mark_saved() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// A session that may rename files in `dir`: confined to it, except on Windows, where a
+/// confined rename is refused ([`a_confined_rename_moves_inside_the_folder_or_is_refused`]).
+fn renaming_in(dir: &Path) -> Automation {
+    if cfg!(windows) { Automation::new() } else { Automation::new().with_root(dir).unwrap() }
+}
+
+/// Where a move can't be kept inside the folder the session is confined to (Windows), doc_rename
+/// says so and moves nothing; elsewhere it moves the file.
+#[test]
+fn a_confined_rename_moves_inside_the_folder_or_is_refused() {
+    let dir = staging_dir("rename-confined");
+    let mut a = Automation::new().with_root(&dir).unwrap();
+    let id = search_document(&mut a, 2);
+    json(&mut a, "doc_save", json!({"doc": id.0, "path": "first.pdf"}));
+    let renamed = a.call("doc_rename", &json!({"doc": id.0, "name": "second"}));
+    if cfg!(any(target_os = "linux", target_os = "macos")) {
+        assert!(renamed.is_ok());
+        assert_eq!(listing(&dir), ["second.pdf"]);
+    } else {
+        assert!(renamed.is_err_and(|e| e.to_string().contains("allowed folder")));
+        assert_eq!(listing(&dir), ["first.pdf"]);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn doc_rename_moves_the_file_and_refuses_with_reasons() {
+    let dir = staging_dir("rename");
+    let mut a = renaming_in(&dir);
+    let id = search_document(&mut a, 2);
+    let err = |a: &mut Automation, args: Value| a.call("doc_rename", &args).err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(err(&mut a, json!({"doc": id.0, "name": "x"})).contains("no file yet"), "never saved");
+    json(&mut a, "doc_save", json!({"doc": id.0, "path": dir.join("first.pdf")}));
+    std::fs::write(dir.join("taken.pdf"), b"other").unwrap();
+    assert!(err(&mut a, json!({"doc": id.0, "name": "taken"})).contains("already exists"));
+    assert!(err(&mut a, json!({"doc": id.0, "name": "CON"})).contains("reserves"));
+    assert!(err(&mut a, json!({"doc": id.0, "name": "a/b"})).contains("can't contain"));
+    let out = json(&mut a, "doc_rename", json!({"doc": id.0, "name": "Second"}));
+    assert_eq!(out["name"], "Second.pdf");
+    assert!(dir.join("Second.pdf").exists() && !dir.join("first.pdf").exists());
+    assert_eq!(listing(&dir), ["Second.pdf", "taken.pdf"]);
+    // Unsaved changes are never left behind in a renamed file.
+    json(&mut a, "page_rotate", json!({"doc": id.0, "pages": [1], "degrees": 90}));
+    assert!(err(&mut a, json!({"doc": id.0, "name": "third"})).contains("unsaved changes"));
+    json(&mut a, "doc_save", json!({"doc": id.0}));
+    json(&mut a, "doc_rename", json!({"doc": id.0, "name": "third.pdf"}));
+    assert_eq!(
+        a.session.get(id).unwrap().path.as_deref().map(Path::new).and_then(Path::file_name).map(|n| n.to_string_lossy().into_owned()).as_deref(),
+        Some("third.pdf")
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// doc_open gives one file a document id each time it is called, and each saves in place to
+/// its path. Renaming through one left the other to write the old name again, the file under
+/// two names. The rename is refused, naming the other document and doc_close, and goes through
+/// once that one is closed.
+#[test]
+fn a_file_another_document_holds_is_not_renamed() {
+    let dir = staging_dir("rename-twice");
+    let mut a = renaming_in(&dir);
+    let id = search_document(&mut a, 2);
+    let err = |a: &mut Automation, tool: &str, args: Value| a.call(tool, &args).err().map(|e| e.to_string()).unwrap_or_default();
+    json(&mut a, "doc_save", json!({"doc": id.0, "path": dir.join("first.pdf")}));
+    let second = json(&mut a, "doc_open", json!({"path": dir.join("first.pdf")}))["doc"].as_u64().unwrap();
+    assert_ne!(second, id.0, "the same file, a second document");
+    let said = err(&mut a, "doc_rename", json!({"doc": id.0, "name": "second"}));
+    assert!(said.contains(&format!("document {second}")) && said.contains("doc_close"), "{said}");
+    assert_eq!(listing(&dir), ["first.pdf"], "nothing moved");
+    // Each still saves its own file in place, by its path too.
+    json(&mut a, "doc_save", json!({"doc": second, "path": dir.join("first.pdf")}));
+    assert!(err(&mut a, "doc_rename", json!({"doc": second, "name": "second"})).contains(&format!("document {}", id.0)));
+    json(&mut a, "doc_close", json!({"doc": second}));
+    json(&mut a, "doc_rename", json!({"doc": id.0, "name": "second"}));
+    assert_eq!(listing(&dir), ["second.pdf"]);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A document whose file was deleted outside still saves in place to its path. doc_rename gave
+/// that name, free on disk, to a second document, and each doc_save then replaced the other's
+/// file. Refused, naming the document that saves there and what to do.
+#[test]
+fn a_name_another_document_saves_to_is_refused() {
+    let dir = staging_dir("rename-owned");
+    let mut a = renaming_in(&dir);
+    let id = search_document(&mut a, 2);
+    let err = |a: &mut Automation, tool: &str, args: Value| a.call(tool, &args).err().map(|e| e.to_string()).unwrap_or_default();
+    json(&mut a, "doc_save", json!({"doc": id.0, "path": dir.join("first.pdf")}));
+    let other = search_document(&mut a, 1);
+    json(&mut a, "doc_save", json!({"doc": other.0, "path": dir.join("gone.pdf")}));
+    std::fs::remove_file(dir.join("gone.pdf")).unwrap();
+    let said = err(&mut a, "doc_rename", json!({"doc": id.0, "name": "gone"}));
+    assert!(said.contains(&format!("document {}", other.0)) && said.contains("doc_close") && said.contains("doc_save"), "{said}");
+    assert_eq!(listing(&dir), ["first.pdf"], "nothing moved");
+    json(&mut a, "doc_close", json!({"doc": other.0}));
+    json(&mut a, "doc_rename", json!({"doc": id.0, "name": "gone"}));
+    assert_eq!(listing(&dir), ["gone.pdf"]);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn a_failed_save_sync_keeps_the_document_dirty_and_can_be_retried() {
     let dir = staging_dir("sync-dirty");
@@ -753,4 +853,103 @@ fn replace_all_reports_a_page_whose_text_cannot_be_read() {
         a.text_replace_with(&Args(&json!({ "doc": id.0, "find": "Page", "replace": "Sheet", "all": false, "pages": [2, 3] })), &mut extract).unwrap();
     assert_eq!((r["replaced"].clone(), r["changed"].clone(), r["skipped_by"]["refused"].clone()), (json!(0), json!(false), json!(1)), "{r}");
     assert!(r["refusals"][0].as_str().unwrap().starts_with("page 2:"), "{r}");
+}
+
+/// The tools that run a document's scripts start its realm as the viewer does: the document
+/// scripts first, changing the form once, and the script asked for on top of what they left
+/// (`the_document_scripts_come_first_and_the_first_script_on_top` in the engine, here through
+/// `form_fill` for Keystroke, Validate, Format and Calculate, `js_event` and `form_focus` for the
+/// focus and pointer actions, and `js_run` for a button and the console).
+#[test]
+fn tools_put_the_first_script_on_top_of_the_document_scripts() {
+    // (tool, how its script is installed: a `form_set_script` event or a `form_set_actions` trigger)
+    let tools = [
+        ("form_fill", "keystroke"),
+        ("form_fill", "validate"),
+        ("form_fill", "format"),
+        ("form_fill", "calculate"),
+        ("js_event", "mouse_down"),
+        ("js_event", "mouse_up"),
+        ("js_event", "on_focus"),
+        ("js_event", "on_blur"),
+        ("form_focus", "on_focus"),
+        ("form_focus", "on_blur"),
+        ("js_run", "button"),
+        ("js_run", "console"),
+    ];
+    for (tool, event) in tools {
+        for touched in [&["a"][..], &["b"], &["a", "b"]] {
+            for what in ["restores", "sets", "nothing", "throws"] {
+                let case = format!("{tool} {event}, document scripts touching {touched:?}, first script {what}");
+                let init: String = std::iter::once("var c = getField('n'); c.value = c.value + 'i';".to_string())
+                    .chain(touched.iter().map(|f| format!("getField('{f}').value = 'I{}';", f.to_uppercase())))
+                    .collect();
+                let callback: String = match what {
+                    "restores" => touched.iter().map(|f| format!("getField('{f}').value = '{}0';", f.to_uppercase())).collect(),
+                    "sets" => touched.iter().map(|f| format!("getField('{f}').value = 'N{}';", f.to_uppercase())).collect(),
+                    "nothing" => "1;".into(),
+                    _ => "throw new Error('boom');".into(),
+                };
+                // A Format script shows its field's value as the script reads it, so the
+                // appearance tells what it saw.
+                let callback = if event == "format" { format!("event.value = event.target.value; {callback}") } else { callback };
+                let mut a = Automation::new();
+                let doc = search_document(&mut a, 1).0;
+                for (i, name) in ["a", "b", "n", "x"].into_iter().enumerate() {
+                    let y = 20 + 30 * i as i64;
+                    json(&mut a, "form_add_field", json!({ "doc": doc, "page": 1, "type": "text", "rect": [20, y, 180, y + 22], "name": name }));
+                }
+                json(&mut a, "form_fill", json!({ "doc": doc, "values": { "a": "A0", "b": "B0" } }));
+                match event {
+                    "keystroke" | "validate" | "format" | "calculate" => {
+                        json(&mut a, "form_set_script", json!({ "doc": doc, "field": "a", "event": event, "script": callback }));
+                    }
+                    "button" | "console" => {}
+                    trigger => {
+                        json(
+                            &mut a,
+                            "form_set_actions",
+                            json!({ "doc": doc, "field": "a", "actions": [{ "trigger": trigger, "javascript": callback }] }),
+                        );
+                    }
+                }
+                // Last, so that nothing before the event asked for starts the realm with them.
+                json(&mut a, "js_set_document_script", json!({ "doc": doc, "name": "init", "script": init }));
+                let args = match (tool, event) {
+                    ("form_fill", "calculate") => json!({ "doc": doc, "values": { "x": "1" } }),
+                    ("form_fill", _) => json!({ "doc": doc, "values": { "a": "T" } }),
+                    ("js_event", trigger) => json!({ "doc": doc, "field": "a", "event": trigger }),
+                    ("form_focus", trigger) => json!({ "doc": doc, "field": "a", "event": if trigger == "on_focus" { "enter" } else { "exit" } }),
+                    (_, "button") => json!({ "doc": doc, "field": "a", "script": callback }),
+                    _ => json!({ "doc": doc, "script": callback }),
+                };
+                json(&mut a, tool, args);
+                let value = |a: &Automation, f: &str| a.session.get(DocId(doc)).unwrap().form.iter().find(|x| x.name == f).unwrap().value.join(",");
+                let expected = |f: &str| {
+                    let up = f.to_uppercase();
+                    match what {
+                        _ if !touched.contains(&f) => format!("{up}0"),
+                        "restores" => format!("{up}0"),
+                        "sets" => format!("N{up}"),
+                        _ => format!("I{up}"),
+                    }
+                };
+                let typed = tool == "form_fill" && event != "calculate";
+                let a_now = if typed { "T".to_string() } else { expected("a") };
+                // A Format script's own changes to other fields are not applied.
+                let b_now =
+                    if event == "format" && touched.contains(&"b") && matches!(what, "restores" | "sets") { "IB".to_string() } else { expected("b") };
+                assert_eq!((value(&a, "a"), value(&a, "b"), value(&a, "n")), (a_now.clone(), b_now, "i".to_string()), "{case}");
+                // What `a` shows is what it holds (and, for Format, what its script saw).
+                let d = a.session.get(DocId(doc)).unwrap();
+                let widget = d.form.iter().find(|x| x.name == "a").unwrap().widgets[0].obj;
+                let cos = pdfcraft_cos::Document::open(d.bytes.clone()).unwrap();
+                let ap = cos.get(widget).as_dict().unwrap().get(b"AP").map(|ap| cos.resolve(ap)).unwrap();
+                let normal = ap.as_dict().unwrap().get(b"N").map(|n| cos.resolve(n)).unwrap();
+                let pdfcraft_cos::Object::Stream(stream) = normal.as_ref() else { panic!("{case}: no appearance stream") };
+                let drawn = String::from_utf8_lossy(&stream.decoded().unwrap()).into_owned();
+                assert!(drawn.contains(&format!("({a_now})")), "{case}: shows {drawn:?}, holds {a_now}");
+            }
+        }
+    }
 }

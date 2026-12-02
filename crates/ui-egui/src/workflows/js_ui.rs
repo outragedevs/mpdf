@@ -5,14 +5,74 @@ use egui::{Align, Layout};
 use pdfcraft_engine::js::{JsOutput, Message, MessageIcon, Panel, Request};
 use pdfcraft_engine::{DocId, Edit};
 
+use crate::script_pane::ScriptPane;
 use crate::theme::{self, Tokens};
 use crate::{PdfCraftApp, widgets};
+
+/// Most lines of output the JavaScript console keeps, and most bytes of them. A field's scripts can
+/// write lines (or fail with an error) at every change for as long as the document is read, also
+/// while the console is closed, and the console lays out every line it has: without these limits
+/// a document left open would grow the app's memory, and the console's frame time, without end.
+/// Past either limit the oldest lines go.
+const MAX_CONSOLE_LINES: usize = 2_000;
+const MAX_CONSOLE_BYTES: usize = 512 * 1024;
 
 /// The JavaScript console: the input and the output so far.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct JsConsole {
     pub input: String,
+    /// The output, oldest first. Added to with [`JsConsole::say`], which keeps it within
+    /// [`MAX_CONSOLE_LINES`] and [`MAX_CONSOLE_BYTES`].
     pub log: Vec<String>,
+    /// Older lines were dropped to stay within the limits; the console says so above the rest.
+    pub truncated: bool,
+}
+
+impl JsConsole {
+    /// Add one line of output.
+    pub fn say(&mut self, line: String) {
+        self.say_all([line]);
+    }
+
+    /// Add lines of output, then drop the oldest lines past the limits.
+    pub fn say_all(&mut self, lines: impl IntoIterator<Item = String>) {
+        self.log.extend(lines);
+        // A single line over the byte limit is cut (at a character), so the newest line always
+        // stays and the limit holds all the same.
+        if let Some(last) = self.log.last_mut()
+            && last.len() > MAX_CONSOLE_BYTES
+        {
+            let mut end = MAX_CONSOLE_BYTES;
+            while !last.is_char_boundary(end) {
+                end = end.saturating_sub(1);
+            }
+            last.truncate(end);
+            self.truncated = true;
+        }
+        // The newest lines that fit both limits stay.
+        let mut bytes = 0usize;
+        let kept = self
+            .log
+            .iter()
+            .rev()
+            .take(MAX_CONSOLE_LINES)
+            .take_while(|line| {
+                bytes = bytes.saturating_add(line.len());
+                bytes <= MAX_CONSOLE_BYTES
+            })
+            .count();
+        let dropped = self.log.len().saturating_sub(kept);
+        if dropped > 0 {
+            self.log.drain(..dropped);
+            self.truncated = true;
+        }
+    }
+
+    /// Empty the output (the console's Clear).
+    pub fn clear(&mut self) {
+        self.log.clear();
+        self.truncated = false;
+    }
 }
 
 /// Document JavaScripts: the script being edited.
@@ -48,12 +108,21 @@ impl PdfCraftApp {
     /// the console, print and page requests are carried out, links wait for the user's permission
     /// (form submissions are reported, never sent).
     pub fn handle_js(&mut self, id: DocId, out: JsOutput) {
-        let view = self.views.iter().position(|v| v.id == id);
+        self.handle_js_from(ScriptPane::Document, id, out);
+    }
+
+    /// As [`Self::handle_js`], for scripts set off in `pane`. What they ask of that pane (a
+    /// page to go to, a zoom, a field to focus) is done in it, the pane whose state they read
+    /// ([`Self::script_pane`]): split view shows one document in two panes, and a script
+    /// setting `this.pageNum` moved the first of them, not the one it ran in. When that pane
+    /// has closed meanwhile (a script that waited at a question), those requests go with it;
+    /// printing and Save As are about the document, and use its view in front then.
+    pub(crate) fn handle_js_from(&mut self, pane: ScriptPane, id: DocId, out: JsOutput) {
         // A script that ran away turned the form's scripts off: calculations and buttons stop
         // working, and the error is only in the console. Say so once, and bring the notice bar
         // (which keeps saying so) back if it was closed. A message of the form's own, below,
         // takes the toast's place.
-        if let Some(v) = view.and_then(|i| self.views.get_mut(i))
+        if let Some(v) = self.script_document_view(id, pane).and_then(|v| self.views.get_mut(v.index()))
             && !v.scripts_off_noted
             && self.session.get(id).is_some_and(|d| d.xfa_scripts_off())
         {
@@ -64,33 +133,34 @@ impl PdfCraftApp {
         if out.is_empty() {
             return;
         }
-        self.js_console.log.extend(out.console.iter().cloned());
-        for e in &out.errors {
-            self.js_console.log.push(format!("Error: {e}"));
-        }
+        self.js_console.say_all(out.console.iter().cloned().chain(out.errors.iter().map(|e| format!("Error: {e}"))));
         for r in out.requests {
+            // Found for each request: one before it may have opened or moved a tab.
+            let view = self.script_pane(id, pane);
+            let of_document = self.script_document_view(id, pane);
             match r {
                 Request::Print => {
-                    if let Some(i) = view {
+                    if let Some(v) = of_document {
                         // The print dialog reads the active document throughout its lifetime.
                         // Keep the source selected; restoring the comparison tab would retarget it.
-                        self.active = Some(i);
+                        self.active = Some(v.index());
                         self.open_print();
                     }
                 }
                 Request::GoToPage(p) => {
-                    if let Some(i) = view {
-                        self.views[i].go_to_page(p);
+                    if let Some(v) = view.and_then(|v| self.views.get_mut(v.index())) {
+                        v.go_to_page(p);
                     }
                 }
+                Request::OpenDoc(path) => self.request_script_document(id, &path),
                 Request::LaunchUrl(u) => self.request_document_url(&u, crate::LinkOrigin::Script),
                 Request::Submit(u) => self.notify_fmt(
                     "The form asks to be submitted to {u}; PdfCraft doesn't send form data. Save the document to keep your entries.",
                     &[("u", &u)],
                 ),
                 Request::SaveAs => {
-                    if let Some(i) = view {
-                        self.save_view(i, crate::SaveTarget::As);
+                    if let Some(v) = of_document {
+                        self.save_view(v.index(), crate::SaveTarget::As);
                     }
                 }
                 Request::OpenAttachment { name, open } => self.open_script_attachment(id, &name, open),
@@ -106,32 +176,43 @@ impl PdfCraftApp {
                     self.right = (self.right != Some(panel)).then_some(panel);
                 }
                 Request::Zoom(z) => {
-                    if let Some(i) = view {
-                        self.views[i].zoom = (z / 100.0) as f32;
-                        self.views[i].fit = crate::canvas::Fit::None;
+                    if let Some(v) = view.and_then(|v| self.views.get_mut(v.index())) {
+                        v.zoom = (z / 100.0) as f32;
+                        v.fit = crate::canvas::Fit::None;
                     }
                 }
-                Request::Highlight(on) => self.script_highlight(id, on),
+                Request::Highlight(on) => self.script_highlight(view, on),
                 Request::Focus(name) => self.focus_script_field(id, view, &name, None),
                 Request::FocusField { name, object_id } => self.focus_script_field(id, view, &name, Some(object_id)),
-                Request::Beep | Request::Reset(_) => {}
+                // The engine applies these with the script's other changes (resets, templates).
+                Request::Beep | Request::Reset(_) | Request::SpawnTemplate { .. } | Request::SetTemplateHidden { .. } => {}
             }
         }
         self.show_script_messages(out.alerts);
     }
 
-    fn focus_script_field(&mut self, id: DocId, view: Option<usize>, name: &str, object_id: Option<u64>) {
-        if let Some(i) = view
-            && let Some(f) = self.session.get(id).and_then(|d| {
+    fn focus_script_field(&mut self, id: DocId, view: Option<crate::script_pane::ScriptView>, name: &str, object_id: Option<u64>) {
+        if let Some(i) = view.map(|v| v.index())
+            && i < self.views.len()
+            && let Some(d) = self.session.get(id)
+            && let Some(f) =
                 d.form.iter().find(|f| object_id.map_or_else(|| f.name == name, |key| pdfcraft_engine::js::field_object_id(f.obj) == key))
-            })
             && let Some((wi, widget)) = f.widgets.iter().enumerate().find(|(_, w)| !w.hidden && w.page.is_some())
         {
             let page = widget.page.unwrap_or(0);
             if self.views[i].page_screen_rect(page).is_none() {
                 self.views[i].go_to_page(page);
             }
-            self.views[i].forms.focus = Some(crate::forms_ui::open_focus(f, wi));
+            let (open, view) = (crate::forms_ui::open_focus(f, wi), &mut self.views[i]);
+            match view.forms.focus.as_mut().filter(|draft| draft.is_on(f, wi)) {
+                // What is being typed there stays.
+                Some(draft) => draft.request_focus = true,
+                None => {
+                    // The field left closes as it does for a click elsewhere.
+                    crate::forms_ui::commit(view, &d.form);
+                    view.forms.focus = Some(open);
+                }
+            }
         }
     }
 
@@ -167,9 +248,11 @@ impl PdfCraftApp {
     }
 
     /// A form's script turned field highlighting on or off (`app.runtimeHighlight`): as the
-    /// Highlight fields button does, for document `id` and the next ones.
-    pub(crate) fn script_highlight(&mut self, id: DocId, on: bool) {
-        if let Some(v) = self.views.iter_mut().find(|v| v.id == id) {
+    /// Highlight fields button does, for the pane the script ran in (`view`: the pane whose
+    /// setting the script reads, so the next one there reads this) and for the documents
+    /// opened next. A pane that has closed is not there to change; the rest still applies.
+    pub(crate) fn script_highlight(&mut self, view: Option<crate::script_pane::ScriptView>, on: bool) {
+        if let Some(v) = view.and_then(|v| self.views.get_mut(v.index())) {
             v.highlight_fields = on;
         }
         self.view_defaults.highlight_fields = on;
@@ -200,20 +283,28 @@ impl PdfCraftApp {
         true
     }
 
-    /// Run document `id`'s catalog JavaScript for `event` (Will Save before a save, Will Print
-    /// before printing) and show what it said. What it changed is part of what is saved or
-    /// printed. A failing script is reported and the save or print still goes ahead.
-    pub(crate) fn run_document_actions(&mut self, id: DocId, event: pdfcraft_engine::js::DocumentScriptEvent) {
-        let before = self.session.get(id).map(|d| d.edit_generation());
-        let out = self.session.run_document_actions(id, event);
-        if self.session.get(id).map(|d| d.edit_generation()) != before
-            && let Some(i) = self.views.iter().position(|v| v.id == id)
-            && let Some(info) = self.session.get(id).map(|d| d.info.clone())
-        {
-            self.views[i].document_changed(&info);
-        }
-        if !out.is_empty() {
-            self.handle_js(id, out);
+    /// Tell the session how document `id` is being looked at, for what its scripts read of the
+    /// viewer (`this.zoom`, `this.pageNum`, `app.runtimeHighlight`): its view's zoom, page and
+    /// field highlight. The one place that state is gathered. Every entry to a document's
+    /// scripts calls it first (a click, a link, the console, focus and pointer triggers, an edit),
+    /// and [`Self::tell_scripts_the_view`] calls it each frame for the document in front. A new
+    /// entry point calls this; it never passes the fields itself, where one is easily left out.
+    ///
+    /// `pane` is the pane the script was set off in, where there is one (a click, a focus or
+    /// pointer trigger, the console): split view shows one document in
+    /// two panes, each with its own zoom, page and highlight ([`Self::script_pane`]). What
+    /// belongs to the document and no pane reads the pane in front.
+    pub(crate) fn script_view(&mut self, id: DocId, pane: ScriptPane) {
+        let Some(view) = self.script_document_view(id, pane).and_then(|v| self.views.get(v.index())) else { return };
+        let (zoom, page, highlight) = (view.zoom, view.current, view.highlight_fields);
+        self.session.set_javascript_view(id, f64::from(zoom) * 100.0, highlight, page);
+    }
+
+    /// Each frame: how the document in front is looked at now, for any script an edit sets off
+    /// before the next frame ([`Self::script_view`]). Nothing runs here and no frame is asked for.
+    pub(crate) fn tell_scripts_the_view(&mut self) {
+        if let Some((i, id)) = self.active_ids() {
+            self.script_view(id, self.script_pane_of(i));
         }
     }
 
@@ -223,32 +314,125 @@ impl PdfCraftApp {
     }
     /// Run the action of the exact clicked button, preserving legacy name-only entry points.
     pub fn run_button_script_target(&mut self, id: DocId, field: &str, identity: Option<u64>, script: &str) {
+        self.run_button_script_from(ScriptPane::Document, id, field, identity, script);
+    }
+    /// As [`Self::run_button_script_target`], for a button clicked in `pane`: its script
+    /// reads that pane's zoom, page and field highlight.
+    pub(crate) fn run_button_script_from(&mut self, pane: ScriptPane, id: DocId, field: &str, identity: Option<u64>, script: &str) {
+        let clicked = self.session.get(id).map(|d| d.page_record());
         // A script reads the fields: include what's still being typed in one (#166).
         if !self.commit_form_typing() {
             return;
         }
+        // The button clicked, not one that has its name by now.
+        let identity = match (&clicked, self.session.get(id)) {
+            (Some(before), Some(doc)) if !doc.is_recorded(before) => {
+                let is_it =
+                    |f: &&pdfcraft_engine::FormField| f.name == field && identity.is_none_or(|id| pdfcraft_engine::js::field_object_id(f.obj) == id);
+                let Some(now) = before.form().iter().find(is_it).and_then(|was| doc.field_now(before, was)) else {
+                    self.notify_tr(crate::canvas::NOT_DONE);
+                    return;
+                };
+                Some(pdfcraft_engine::js::field_object_id(now.obj))
+            }
+            _ => identity,
+        };
         #[cfg(not(target_arch = "wasm32"))]
         if self.session.get(id).is_some_and(|d| d.info.xfa.is_none()) {
-            self.start_ui_script(id, script, Some(field), identity);
+            self.start_ui_script(pane, id, script, Some(field), identity);
             return;
         }
+        self.script_view(id, pane);
         match self.session.run_javascript_target(id, script, Some(field), identity) {
             Ok(o) => {
-                if let Some(i) = self.views.iter().position(|v| v.id == id)
-                    && let Some(info) = self.session.get(id).map(|d| d.info.clone())
-                {
-                    self.views[i].document_changed(&info);
-                }
+                self.script_ran(id, pane, true);
                 let out = JsOutput {
                     alerts: o.alerts,
                     console: o.console,
                     requests: o.requests,
-                    errors: o.error.into_iter().collect(),
+                    errors: o.error.into_iter().chain(o.doc_errors).collect(),
                     doc_errors: Vec::new(),
                 };
-                self.handle_js(id, out);
+                self.handle_js_from(pane, id, out);
             }
             Err(e) => self.notify_fmt("{field}: {e}", &[("field", field), ("e", &e.to_string())]),
+        }
+    }
+
+    /// `app.openDoc(path)`: resolve the path against document `id`'s folder (no file is touched)
+    /// and ask before opening it, as for a link to another PDF given by an absolute path; a script
+    /// never opens a file unasked. A request while another link waits for an answer is dropped,
+    /// as a link's is (#2081).
+    #[cfg(not(target_arch = "wasm32"))]
+    fn request_script_document(&mut self, id: DocId, path: &str) {
+        if self.pending_remote_link.is_some() || self.pending_link.is_some() {
+            return;
+        }
+        let source = self.session.get(id).and_then(|d| d.path.clone());
+        match pdfcraft_engine::js::resolve_javascript_document_path(source.as_deref().map(std::path::Path::new), path) {
+            Ok(path) => {
+                self.pending_remote_link =
+                    Some(crate::PendingRemoteLink { source: id, path, destination: pdfcraft_render::RemoteDestination::Default })
+            }
+            Err(e) => self.notify_fmt("Couldn't follow linked PDF: {reason}", &[("reason", &e.to_string())]),
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    fn request_script_document(&mut self, _id: DocId, _path: &str) {
+        self.notify_tr("Local cross-PDF links require the desktop app");
+    }
+
+    /// Run the JavaScript action of link `index` on page `page` (0-based; its place in the page's
+    /// annotations), clicked in document `id` (#2081). A failed script changes nothing.
+    pub fn run_link_script(&mut self, id: DocId, page: usize, index: usize) {
+        self.run_link_script_from(ScriptPane::Document, id, page, index);
+    }
+    /// As [`Self::run_link_script`], for a link clicked in `pane`: its script reads that
+    /// pane's zoom, page and field highlight.
+    pub(crate) fn run_link_script_from(&mut self, pane: ScriptPane, id: DocId, page: usize, index: usize) {
+        let clicked = self.session.get(id).map(|d| (d.page_record(), d.info.links.iter().find(|l| (l.page, l.index) == (page, index)).cloned()));
+        if !self.commit_form_typing() {
+            return;
+        }
+        // The link clicked, not what is in its place by now.
+        let (page, index) = match (&clicked, self.session.get(id)) {
+            (Some((before, link)), Some(doc)) if !doc.is_recorded(before) => {
+                // The pages of a form laid out from XFA are made again as a field changes.
+                let now =
+                    if doc.xfa.is_some() { Some(page) } else { doc.page_places(before, &doc.page_record()).places.get(page).copied().flatten() };
+                let same = |l: &&pdfcraft_render::Link| {
+                    Some(l.page) == now && link.as_ref().is_some_and(|link| (&l.rect, &l.target) == (&link.rect, &link.target))
+                };
+                let Some(now) = doc.info.links.iter().find(same) else {
+                    self.notify_tr(crate::canvas::NOT_DONE);
+                    return;
+                };
+                (now.page, now.index)
+            }
+            _ => (page, index),
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.start_link_script(pane, id, page, index);
+        }
+        // Script getters read the clicked view's zoom, page and field highlight, as on the
+        // desktop, where starting the script sets them.
+        #[cfg(target_arch = "wasm32")]
+        self.script_view(id, pane);
+        #[cfg(target_arch = "wasm32")]
+        match self.session.run_link_javascript(id, page, index, &[]) {
+            Ok(o) => {
+                self.script_ran(id, pane, true);
+                let out = JsOutput {
+                    alerts: o.alerts,
+                    console: o.console,
+                    requests: o.requests,
+                    errors: o.error.into_iter().chain(o.doc_errors).collect(),
+                    doc_errors: Vec::new(),
+                };
+                self.handle_js_from(pane, id, out);
+            }
+            Err(e) => self.notify(e.to_string()),
         }
     }
 
@@ -258,8 +442,8 @@ impl PdfCraftApp {
         match self.session.auto_detect_fields(id, &[]) {
             Ok(names) if names.is_empty() => self.notify_tr("No form fields were detected"),
             Ok(names) => {
-                if let Some(info) = self.session.get(id).map(|d| d.info.clone()) {
-                    self.views[i].document_changed(&info);
+                if let (Some(doc), Some(view)) = (self.session.get(id), self.views.get_mut(i)) {
+                    view.adopt(doc);
                 }
                 if names.len() == 1 {
                     self.notify_tr("Detected 1 form field");
@@ -278,21 +462,21 @@ impl PdfCraftApp {
         if script.trim().is_empty() {
             return;
         }
-        self.js_console.log.push(format!("> {}", script.trim()));
+        self.js_console.say(format!("> {}", script.trim()));
+        let pane = self.script_pane_of(i);
+        self.script_view(id, pane);
         match self.session.run_javascript(id, &script, None) {
             Ok(o) => {
-                if let Some(info) = self.session.get(id).map(|d| d.info.clone()) {
-                    self.views[i].document_changed(&info);
-                }
+                self.script_ran(id, pane, true);
                 let (error, result) = (o.error.clone(), o.result.clone());
-                let out = JsOutput { alerts: o.alerts, console: o.console, requests: o.requests, errors: Vec::new(), doc_errors: Vec::new() };
-                self.handle_js(id, out);
+                let out = JsOutput { alerts: o.alerts, console: o.console, requests: o.requests, errors: o.doc_errors, doc_errors: Vec::new() };
+                self.handle_js_from(pane, id, out);
                 match error {
-                    Some(e) => self.js_console.log.push(format!("Error: {e}")),
-                    None => self.js_console.log.extend(result),
+                    Some(e) => self.js_console.say(format!("Error: {e}")),
+                    None => self.js_console.say_all(result),
                 }
             }
-            Err(e) => self.js_console.log.push(format!("Error: {e}")),
+            Err(e) => self.js_console.say(format!("Error: {e}")),
         }
     }
 }
@@ -331,6 +515,9 @@ pub(crate) fn console_body(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: &Tokens)
             if app.js_console.log.is_empty() {
                 ui.label(egui::RichText::new(tl!("Output appears here.")).color(t.text_muted));
             }
+            if app.js_console.truncated {
+                ui.label(egui::RichText::new(tl!("Earlier output was left out to keep the console small.")).small().color(t.text_muted));
+            }
             for line in &app.js_console.log {
                 ui.label(egui::RichText::new(line).monospace());
             }
@@ -349,7 +536,7 @@ pub(crate) fn console_body(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: &Tokens)
     ui.add_space(8.0);
     match buttons(ui, "Run", &["Close", "Clear"]).as_deref() {
         Some("Run") => app.run_console(),
-        Some("Clear") => app.js_console.log.clear(),
+        Some("Clear") => app.js_console.clear(),
         Some("Close") => return true,
         _ if run_key => app.run_console(),
         _ => {}
@@ -413,6 +600,102 @@ pub(crate) use crate::dialogs::preferences::{
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The console keeps the newest output within its limits of lines and of bytes, and says
+    /// that older output went; Clear starts over.
+    #[test]
+    fn the_console_keeps_the_newest_output_within_its_limits() {
+        let mut console = JsConsole::default();
+        for i in 0..MAX_CONSOLE_LINES + 500 {
+            console.say(format!("tick {i}"));
+            assert!(console.log.len() <= MAX_CONSOLE_LINES);
+        }
+        assert_eq!(console.log.len(), MAX_CONSOLE_LINES);
+        assert_eq!(console.log.first().map(String::as_str), Some("tick 500"));
+        assert_eq!(console.log.last().map(String::as_str), Some(format!("tick {}", MAX_CONSOLE_LINES + 499).as_str()));
+        assert!(console.truncated);
+        console.clear();
+        assert!(console.log.is_empty() && !console.truncated);
+
+        // Few lines, but long ones: the bytes are limited too.
+        console.say_all((0..10).map(|i| format!("{i}{}", "x".repeat(100 * 1024))));
+        let bytes: usize = console.log.iter().map(String::len).sum();
+        assert!(bytes <= MAX_CONSOLE_BYTES, "{bytes}");
+        assert_eq!(console.log.len(), 5);
+        assert!(console.log.last().is_some_and(|l| l.starts_with('9')), "the newest stay");
+        assert!(console.truncated);
+
+        // One line over the limit by itself is cut at a character, not dropped.
+        console.clear();
+        console.say("é".repeat(MAX_CONSOLE_BYTES));
+        assert_eq!(console.log.len(), 1);
+        assert!(console.log[0].len() <= MAX_CONSOLE_BYTES && console.log[0].chars().all(|c| c == 'é'));
+        assert!(console.truncated);
+
+        // Output within the limits is all kept, and nothing is said to be missing.
+        console.clear();
+        console.say_all(["a".to_string(), "b".to_string()]);
+        assert_eq!((console.log.as_slice(), console.truncated), (["a".to_string(), "b".to_string()].as_slice(), false));
+    }
+
+    /// One page with a field `log`, and every kind of script the document would run by itself.
+    fn full_of_scripts() -> Vec<u8> {
+        let js =
+            "<< /S /JavaScript /JS (getField\\('log'\\).value += 'ran;'; app.alert\\('ran'\\); this.zoom = 250; app.setInterval\\('1', 10\\);) >>";
+        let objs = [
+            format!(
+                "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R] >> /OpenAction {js} /Names << /JavaScript << /Names [(init) {js}] >> >> /AA << /WC {js} /WS {js} /DS {js} /WP {js} /DP {js} >> >>"
+            ),
+            "<< /Type /Pages /Kids [3 0 R 5 0 R] /Count 2 /MediaBox [0 0 200 300] >>".into(),
+            format!("<< /Type /Page /Parent 2 0 R /Annots [4 0 R] /AA << /O {js} /C {js} >> >>"),
+            format!(
+                "<< /Type /Annot /Subtype /Widget /FT /Tx /T (log) /V () /Rect [20 250 180 270] /P 3 0 R /F 4 /AA << /PO {js} /PC {js} /PV {js} /PI {js} /E {js} /X {js} >> >>"
+            ),
+            format!("<< /Type /Page /Parent 2 0 R /AA << /O {js} /C {js} >> >>"),
+        ];
+        let mut pdf = b"%PDF-1.7\n".to_vec();
+        for (i, o) in objs.iter().enumerate() {
+            pdf.extend_from_slice(format!("{} 0 obj\n{o}\nendobj\n", i + 1).as_bytes());
+        }
+        pdf.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\n%%EOF\n", objs.len() + 1).as_bytes());
+        pdf
+    }
+
+    /// When the frame at `seconds` that tells the scripts the view asks for the next one, after
+    /// the frames a new context asks for by itself.
+    fn next_frame(app: &mut PdfCraftApp, ctx: &egui::Context, seconds: f64) -> std::time::Duration {
+        for _ in 0..4 {
+            let mut frame = ctx.run_ui(egui::RawInput { time: Some(seconds), ..Default::default() }, |_| {});
+            frame.textures_delta.clear();
+        }
+        let mut frame = ctx.run_ui(egui::RawInput { time: Some(seconds), ..Default::default() }, |_| app.tell_scripts_the_view());
+        frame.textures_delta.clear();
+        frame.viewport_output.get(&egui::ViewportId::ROOT).map_or(std::time::Duration::MAX, |v| v.repaint_delay)
+    }
+
+    /// A document full of scripts that would run by themselves is opened, its pages are turned,
+    /// time passes, and it is closed: no frame runs any of them or asks for another frame, the
+    /// document is not changed, nothing is shown and the view is left alone.
+    #[test]
+    fn a_frame_runs_no_script_and_asks_for_no_other() {
+        let mut app = PdfCraftApp::new();
+        app.open_bytes("full.pdf", None, full_of_scripts()).unwrap();
+        let id = app.active_ids().unwrap().1;
+        let (zoom, generation) = (app.views[0].zoom, app.session.get(id).unwrap().edit_generation());
+        let ctx = egui::Context::default();
+        for (page, seconds) in [(0, 1.0), (1, 2.0), (0, 30.0)] {
+            app.views[0].current = page;
+            assert_eq!(next_frame(&mut app, &ctx, seconds), std::time::Duration::MAX, "page {page}");
+            let doc = app.session.get(id).unwrap();
+            assert!(!doc.dirty && doc.edit_generation() == generation);
+            assert_eq!(doc.form[0].value.join(""), "");
+        }
+        assert!((app.views[0].zoom - zoom).abs() < f32::EPSILON);
+        assert!(app.toast.is_none() && app.script_messages.is_empty() && app.js_console.log.is_empty(), "{:?}", app.js_console.log);
+        app.request_close_tab(0);
+        assert!(app.views.is_empty() && app.session.get(id).is_none(), "nothing to ask about: it closes");
+        assert!(app.js_console.log.is_empty());
+    }
 
     #[test]
     fn date_language_names_fall_back_when_the_native_name_cannot_be_drawn() {

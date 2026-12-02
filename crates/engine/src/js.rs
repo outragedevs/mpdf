@@ -11,6 +11,65 @@ pub use pdfcraft_js::{Limits, Message, MessageButtons, MessageIcon, Outcome, Pan
 
 use crate::{DocId, Edit, EditError, Session};
 
+/// At most this many pages a script adds or shows from templates in one run: each one copies
+/// the document, so a script looping over `spawn` must not hold the app on a large file (#1429).
+const MAX_TEMPLATE_PAGES: usize = 100;
+
+/// How a script came to run. It decides what the script may do to the pages: the field it runs
+/// for does not, since a push button has scripts nobody asks for too (its Focus and Blur
+/// actions).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Invocation {
+    /// The reader asked for this script: a push button released (its Mouse Up action, or its
+    /// script run by name as a click runs it), a link clicked, or a script run from the console
+    /// or by a tool.
+    Asked,
+    /// The script runs around what the reader does: a field gaining or losing the focus, the
+    /// pointer pressed on it.
+    Unasked,
+}
+
+/// Whether a script may add or show pages from templates (#1429), and when not, why.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PageEdits {
+    Allowed,
+    /// The reader asked for the script, but it runs for a field that is no push button.
+    NotAButton,
+    /// Nobody asked for the script ([`Invocation::Unasked`]).
+    Unasked,
+}
+
+impl PageEdits {
+    /// How many pages from templates a run with this right gets: the limit
+    /// [`Session::apply_script_outcome`] has, and none without the right.
+    fn template_edits(self) -> usize {
+        if self == PageEdits::Allowed { MAX_TEMPLATE_PAGES } else { 0 }
+    }
+}
+
+/// Whether a script that came to run as `invocation` for `target` may add or show pages from
+/// templates (#1429). Only a script the reader asked for may: a page that appears or goes while
+/// the reader tabs through a form, moves the pointer or opens the file is the document acting by
+/// itself (`why/live-scripts-off.md`). Of those, a push button's may, as for field scripts
+/// (`JsOutput`), and one with no target (the console, a link); a target naming another field is
+/// refused that (CodeRabbit on #5332).
+///
+/// The field asked about is the one the script runs for, its `event.target`: the field object
+/// `target_id` names ([`field_object_id`]), or without one the first field of the name, as the
+/// script realm resolves it. Not any field of the name: a text field sharing its name with a
+/// push button would borrow the button's right.
+fn page_edits(invocation: Invocation, target: Option<&str>, target_id: Option<u64>, fields: &[pdfcraft_forms::Field]) -> PageEdits {
+    if invocation != Invocation::Asked {
+        return PageEdits::Unasked;
+    }
+    let Some(name) = target else { return PageEdits::Allowed };
+    let button = fields
+        .iter()
+        .find(|f| f.name == name && target_id.is_none_or(|id| field_object_id(f.obj) == id))
+        .is_some_and(|f| f.kind == pdfcraft_forms::FieldKind::PushButton);
+    if button { PageEdits::Allowed } else { PageEdits::NotAButton }
+}
+
 /// Reset writeback does two full passes (preview and commit); reject amplification before either.
 const MAX_SCRIPT_RESETS: usize = pdfcraft_js::MAX_RESET_CALLS;
 const MAX_SCRIPT_RESET_SELECTORS: usize = 4096;
@@ -123,7 +182,7 @@ impl JsOutput {
 
     /// Adds `lines` to the console within [`MAX_CONSOLE_LINES`] and [`MAX_CONSOLE_BYTES`]; what
     /// is past them is left out, which one closing line says.
-    fn say(&mut self, lines: impl IntoIterator<Item = String>) {
+    pub(crate) fn say(&mut self, lines: impl IntoIterator<Item = String>) {
         let note = format!("more console lines were left out: the scripts printed more than {MAX_CONSOLE_LINES} lines or {MAX_CONSOLE_BYTES} bytes");
         // Once the notice is written the console is closed: nothing may follow it, and a later
         // rejection must not add a second copy.
@@ -154,7 +213,7 @@ impl JsOutput {
     /// Adds what a field's own script produced: its alerts, console lines, errors and requests,
     /// except a request to print, show a side panel, open Save As, or open or save an attached
     /// file, which is noted on the console and dropped.
-    fn absorb(&mut self, o: &Outcome) {
+    pub(crate) fn absorb(&mut self, o: &Outcome) {
         self.alert(o.alerts.iter().cloned());
         self.say(o.console.iter().cloned());
         // A field's own scripts (keystroke, format, validate, calculate) run unasked: only a
@@ -172,6 +231,12 @@ impl JsOutput {
                 Request::OpenAttachment { name, .. } => {
                     notes.push(format!("A field script asked to open the attached file {name}; only a button may open an attached file"))
                 }
+                Request::SpawnTemplate { .. } | Request::SetTemplateHidden { .. } => {
+                    notes.push("A field script asked to add or show a page from a template; only a button may change the pages".into())
+                }
+                Request::OpenDoc(path) => notes.push(format!(
+                    "A field script asked to open the document {path}; only a button, a link or the console may open another document"
+                )),
                 r => self.requests.push(r.clone()),
             }
         }
@@ -187,7 +252,8 @@ impl JsOutput {
         }
     }
 
-    pub(crate) fn append(&mut self, other: JsOutput) {
+    /// Adds what other scripts produced, telling a document script's error once.
+    pub fn append(&mut self, other: JsOutput) {
         self.alert(other.alerts);
         self.say(other.console);
         self.requests.extend(other.requests);
@@ -450,6 +516,13 @@ pub struct JsRunner {
     pub output: JsOutput,
     pub(crate) refused: Option<String>,
     pub(crate) callbacks_touched_realm: bool,
+    /// What the document scripts changed when a callback of this edit started the realm, until
+    /// the form takes it ([`Scripts::take_initial`]).
+    initial: Vec<FieldChange>,
+    /// The layers this edit's callbacks turned (`ocg.state`), by their places in
+    /// [`pdfcraft_js::DocInfo::layers`], each as the last one left it. They are turned in the
+    /// viewer when the edit is made ([`Session::apply`]), and not at all when it is refused.
+    turned: std::collections::BTreeMap<usize, bool>,
     #[cfg(not(target_arch = "wasm32"))]
     callback_started: Option<std::time::Instant>,
     /// Source/order cache for this edit only; each callback still snapshots current field values.
@@ -535,6 +608,7 @@ impl JsRunner {
         let mut current = Self::new(cos, &self.doc.file_name, self.doc.runtime_highlight);
         current.doc.zoom = self.doc.zoom;
         current.doc.page = self.doc.page;
+        current.doc.layers = std::mem::take(&mut self.doc.layers);
         self.doc = current.doc;
         self.doc_scripts = current.doc_scripts;
         self.calculations = None;
@@ -552,6 +626,13 @@ impl JsRunner {
             c.set((g + 1, p));
         });
         let pages = pdfcraft_model::pages(cos);
+        // The page templates a script can show or add a page from (#1429).
+        let templates: Vec<(String, bool)> = pdfcraft_organize::templates(cos).into_iter().map(|t| (t.name, t.hidden)).collect();
+        // And the page of each, for the pages a script sees after it has asked for one.
+        let template_pages = pdfcraft_organize::template_pages(cos)
+            .into_iter()
+            .map(|page| page.map(|p| pdfcraft_js::TemplatePage { page: field_object_id(p.page), at: p.at, written: p.written, rotation: p.rotation }))
+            .collect();
         let doc = pdfcraft_js::DocInfo {
             file_name: file_name.to_string(),
             num_pages: pages.len(),
@@ -560,10 +641,15 @@ impl JsRunner {
             page_boxes: pdfcraft_organize::page_boxes(cos).unwrap_or_default(),
             page_rotations: pages.iter().map(|page| page.rotation(cos)).collect(),
             xfa,
+            templates,
+            template_pages,
+            // Set for the runs that may change the pages ([`PageEdits::template_edits`]).
+            template_edits: 0,
             zoom: 100.0,
             runtime_highlight: highlight,
             icon_epoch: 0,
             icon_versions: Default::default(),
+            layers: Vec::new(),
         };
         // Once XFA owns the form, the PDF container's scripts belong to its fallback view.
         // Keep them in the file and in Document JavaScripts, but do not initialize an
@@ -577,6 +663,8 @@ impl JsRunner {
             output: JsOutput::default(),
             refused: None,
             callbacks_touched_realm: false,
+            initial: Vec::new(),
+            turned: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             callback_started: None,
             runtime: Default::default(),
@@ -586,6 +674,21 @@ impl JsRunner {
         }
     }
 
+    /// A script turned these layers: the edit's later scripts read them so.
+    pub(crate) fn turn_layers(&mut self, layers: &[(usize, bool)]) {
+        for &(place, on) in layers {
+            if let Some(layer) = self.doc.layers.get_mut(place) {
+                layer.on = on;
+                self.turned.insert(place, on);
+            }
+        }
+    }
+
+    /// The layers the edit's scripts turned.
+    pub(crate) fn layers_turned(&self) -> Vec<(usize, bool)> {
+        self.turned.iter().map(|(place, on)| (*place, *on)).collect()
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     fn callback_time_left(&mut self) -> std::time::Duration {
         std::time::Duration::from_secs(10).saturating_sub(self.callback_started.get_or_insert_with(std::time::Instant::now).elapsed())
@@ -593,7 +696,7 @@ impl JsRunner {
 }
 
 /// Index calculation sources by PDF object identity, retaining their matching snapshot positions.
-fn calculation_scripts(cos: &pdfcraft_cos::Document, fields: &[Field]) -> Vec<(usize, String)> {
+pub(crate) fn calculation_scripts(cos: &pdfcraft_cos::Document, fields: &[Field]) -> Vec<(usize, String)> {
     #[cfg(test)]
     SNAPSHOT_WORK.with(|c| {
         let (g, p) = c.get();
@@ -641,6 +744,10 @@ impl Scripts for JsRunner {
         self.refused.is_some()
     }
 
+    fn take_initial(&mut self) -> Vec<FieldChange> {
+        std::mem::take(&mut self.initial)
+    }
+
     /// Run field `target`'s script for `event` over the form's fields, keeping what it showed and
     /// asked for; a refusal carries its last message.
     fn run(&mut self, event: FieldEvent, script: &str, target: &Field, value: &str, fields: &[Field], doc: &pdfcraft_cos::Document) -> ScriptResult {
@@ -681,27 +788,62 @@ impl Scripts for JsRunner {
             Ok(mut runtime) => runtime.run(job, &[]),
             Err(_) => Outcome { execution_refused: true, error: Some("document script runtime is unavailable".into()), ..Default::default() },
         };
+        let mut o = o;
+        settle_initializer(&mut o);
         self.callbacks_touched_realm |= !o.realm_untouched;
+        // What the document scripts changed, if this callback started the realm, is applied
+        // whatever becomes of the callback's own result ([`Scripts::take_initial`]); their
+        // resets go out with the callback's own requests, as a field script's do.
+        // The callback ran on the form as they left it, so its own changes are told against that
+        // ([`initialized`]): one restoring a value they changed is a change too.
+        let mut initialized: Option<Vec<pdfcraft_js::FieldState>> = None;
+        // A calculation that fails, or sets nothing, leaves its field as they left it.
+        let mut left = value.to_string();
+        if let Some(initial) = o.initial.take() {
+            let pdfcraft_js::Initial { requests, changed, formatted, .. } = *initial;
+            let baseline = self.callback_fields(doc, fields);
+            let made = changes(&baseline, &changed, &formatted);
+            if made.iter().any(|change| {
+                *change != FieldChange { name: change.name.clone(), object: change.object, value: change.value.clone(), ..Default::default() }
+            }) {
+                self.invalidate_field_snapshots();
+            }
+            if event == FieldEvent::Calculate
+                && let Some(own) = changed.iter().find(|f| f.object_id == Some(field_object_id(target.obj)))
+            {
+                left = own.value.first().cloned().unwrap_or_default();
+            }
+            initialized = Some(initialized_states(&baseline, &changed));
+            self.initial.extend(made);
+            o.requests.splice(0..0, requests);
+        }
         self.output.absorb(&o);
         if o.execution_refused || o.reset_limit_exceeded || o.calculation_limit_exceeded {
             self.refused = Some(o.error.clone().unwrap_or_else(|| "form script exceeded its execution budget".into()));
         }
         if o.error.is_some() || o.reset_limit_exceeded || o.calculation_limit_exceeded {
             // As in Acrobat, a failing script leaves the value alone (the error goes to the console).
-            return unchanged();
+            return ScriptResult { value: left, ..unchanged() };
         }
-        // The edit's later scripts read the field highlight this one set.
+        // The edit's later scripts read the field highlight this one set, the layers it turned,
+        // and the page it went to.
+        self.turn_layers(&o.layers);
         if let Some(on) = last_highlight(&o.requests) {
             self.doc.runtime_highlight = on;
+        }
+        if let Some(page) = crate::script_view::last_page(&o.requests) {
+            self.doc.page = page.min(self.doc.num_pages.saturating_sub(1));
         }
         // Most field callbacks only set event.value. Hand the unique snapshot to the
         // session so stamping field identities does not clone every field. Reconstruct
         // the baseline only for a callback that also wrote to Field objects.
-        let changes = if o.changed.is_empty() {
-            Vec::new()
-        } else {
-            let baseline = self.callback_fields(doc, fields);
-            changes(&baseline, &o.changed, &o.formatted)
+        let changes = match &initialized {
+            _ if o.changed.is_empty() => Vec::new(),
+            Some(states) => changes(states, &o.changed, &o.formatted),
+            None => {
+                let baseline = self.callback_fields(doc, fields);
+                changes(&baseline, &o.changed, &o.formatted)
+            }
         };
         if changes.iter().any(|change| {
             *change != FieldChange { name: change.name.clone(), object: change.object, value: change.value.clone(), ..Default::default() }
@@ -815,44 +957,142 @@ impl SignEvent {
     }
 }
 
-/// A PDF document action dispatched by the host through its existing AcroForm session.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum DocumentScriptEvent {
-    CatalogOpen,
-    WillSave,
-    WillPrint,
-}
-
-impl DocumentScriptEvent {
-    fn name(self) -> &'static str {
-        match self {
-            Self::CatalogOpen => "Open",
-            Self::WillSave => "WillSave",
-            Self::WillPrint => "WillPrint",
+/// Decide what becomes of what the document-level scripts showed and asked for when they ran
+/// inside another script's run ([`Outcome::initial`]): a
+/// retained realm runs them in the first script after it starts, which is the first script the
+/// reader asks for. Nobody asked for *them*, so they get none of that script's rights
+/// (`why/live-scripts-off.md`):
+///
+/// - they never add or show a page from a template, as no unasked script does;
+/// - a `resetForm` stays, as do the fields they changed: the form alone. Both stay in
+///   [`Outcome::initial`], apart from the script's own, so that what becomes of the script's
+///   changes (a failing link's are dropped, a Format script's are not applied) does not become
+///   of theirs: [`fold_initializer`] or [`JsRunner`] applies them, once;
+/// - their messages and everything else they asked the viewer for go to the console and are not
+///   done; the layers they turned are not turned (the script realm leaves them out of
+///   [`Outcome::layers`]).
+///
+/// What they define stays in the realm either way: a button's script calls it.
+///
+/// Called again, it does nothing more. A refused run keeps nothing of them: the realm that ran
+/// them is discarded, and they run again in the next.
+pub(crate) fn settle_initializer(o: &mut Outcome) {
+    let Some(initial) = o.initial.as_mut() else { return };
+    if o.execution_refused {
+        o.initial = None;
+        return;
+    }
+    let mut notes: Vec<String> = std::mem::take(&mut initial.alerts)
+        .into_iter()
+        .map(|a| format!("The document's opening scripts' message, not shown as nobody asked for them: {}", a.text))
+        .collect();
+    let mut kept = Vec::new();
+    let mut pages = false;
+    for r in std::mem::take(&mut initial.requests) {
+        match r {
+            Request::Reset(_) => kept.push(r),
+            Request::SpawnTemplate { .. } | Request::SetTemplateHidden { .. } => pages = true,
+            r => notes.push(format!("The document's opening scripts, which nobody asked for, asked for {r:?}; they may only change the form")),
         }
     }
+    if pages {
+        notes.push(
+            "The document's opening scripts, which nobody asked for, asked to add or show a page from a template; only a button's click, a link or the console may change the pages"
+                .into(),
+        );
+    }
+    initial.requests = kept;
+    o.console.extend(notes);
+}
 
-    /// Where the catalog keeps this event's actions.
-    fn trigger(self) -> pdfcraft_forms::DocumentTrigger {
-        match self {
-            Self::CatalogOpen => pdfcraft_forms::DocumentTrigger::Open,
-            Self::WillSave => pdfcraft_forms::DocumentTrigger::WillSave,
-            Self::WillPrint => pdfcraft_forms::DocumentTrigger::WillPrint,
-        }
+/// The fields the document scripts changed and the resets they asked for ([`settle_initializer`]),
+/// put with the script's own for a run whose changes are applied as one edit: their resets
+/// first, as they ran first, and each field they changed that the script did not change again
+/// as they left it (one it did shows their change already).
+pub(crate) fn fold_initializer(o: &mut Outcome) {
+    settle_initializer(o);
+    let Some(initial) = o.initial.take() else { return };
+    let pdfcraft_js::Initial { mut requests, changed, mut formatted, .. } = *initial;
+    requests.append(&mut o.requests);
+    o.requests = requests;
+    // Looked up, not scanned: a reset in the document scripts touches every field of the form.
+    let index = FieldIndex::new(&o.changed);
+    let theirs: Vec<_> = changed.into_iter().filter(|field| index.find(&o.changed, field).is_none()).collect();
+    o.changed.extend(theirs);
+    o.formatted.append(&mut formatted);
+}
+
+/// The field states `baseline` as the document scripts left them, which `changed` holds the
+/// fields of that they changed: each looked up, not scanned, as they can be every field of a
+/// large form.
+fn initialized_states(baseline: &[pdfcraft_js::FieldState], changed: &[pdfcraft_js::FieldState]) -> Vec<pdfcraft_js::FieldState> {
+    let index = FieldIndex::new(changed);
+    baseline.iter().map(|state| index.find(changed, state).unwrap_or(state).clone()).collect()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many times [`same_field`] compared two states, for the tests that keep lookups linear.
+    pub(crate) static FIELD_COMPARISONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Whether two field states are of the same field: by object where both know it, else by name.
+fn same_field(a: &pdfcraft_js::FieldState, b: &pdfcraft_js::FieldState) -> bool {
+    #[cfg(test)]
+    FIELD_COMPARISONS.with(|n| n.set(n.get() + 1));
+    match (a.object_id, b.object_id) {
+        (Some(x), Some(y)) => x == y,
+        _ => a.name == b.name,
     }
 }
 
-/// Keep only what a script that ran unasked (on opening, before saving or printing) may ask
-/// the viewer for: highlighting, zoom, focus and the page shown. Opening a URL, a file, mail or
-/// a dialog needs a click.
-fn unasked_requests(requests: &mut Vec<Request>) {
-    requests
-        .retain(|r| matches!(r, Request::Highlight(_) | Request::Zoom(_) | Request::Focus(_) | Request::FocusField { .. } | Request::GoToPage(_)));
+/// Field states by identity, to find the state of a field ([`same_field`]) in constant time:
+/// by object, and by name for the states that know no object (or for a field that knows none).
+struct FieldIndex<'a> {
+    by_object: std::collections::HashMap<u64, usize>,
+    by_name: std::collections::HashMap<&'a str, usize>,
+    by_name_without_object: std::collections::HashMap<&'a str, usize>,
+}
+
+impl<'a> FieldIndex<'a> {
+    /// The index of `states`, each identity at its first place.
+    fn new(states: &'a [pdfcraft_js::FieldState]) -> Self {
+        let mut index = FieldIndex { by_object: Default::default(), by_name: Default::default(), by_name_without_object: Default::default() };
+        for (i, state) in states.iter().enumerate() {
+            index.by_name.entry(state.name.as_str()).or_insert(i);
+            match state.object_id {
+                Some(id) => {
+                    index.by_object.entry(id).or_insert(i);
+                }
+                None => {
+                    index.by_name_without_object.entry(state.name.as_str()).or_insert(i);
+                }
+            }
+        }
+        index
+    }
+
+    /// The first of `states` (those the index was made of) that is the field `of`, as a scan
+    /// with [`same_field`] would find it.
+    fn find<'s>(&self, states: &'s [pdfcraft_js::FieldState], of: &pdfcraft_js::FieldState) -> Option<&'s pdfcraft_js::FieldState> {
+        let first = match of.object_id {
+            Some(id) => match (self.by_object.get(&id), self.by_name_without_object.get(of.name.as_str())) {
+                (Some(a), Some(b)) => Some(*a.min(b)),
+                (a, b) => a.or(b).copied(),
+            },
+            None => self.by_name.get(of.name.as_str()).copied(),
+        };
+        first.and_then(|i| states.get(i)).filter(|state| same_field(state, of))
+    }
 }
 
 impl Session {
-    /// Preferences ▸ JavaScript ▸ Enable Acrobat JavaScript (on by default).
+    /// Preferences ▸ JavaScript ▸ Enable Acrobat JavaScript (on by default). Set to what it
+    /// is, it changes nothing: the realms are left as they are.
     pub fn set_javascript(&mut self, on: bool) {
+        if self.js_off != on {
+            return;
+        }
         self.js_off = !on;
         if !on {
             for doc in &mut self.docs {
@@ -876,21 +1116,6 @@ impl Session {
     /// What scripts printed or asked for since the last call (alerts, console, print, …).
     pub fn take_js_output(&mut self, id: DocId) -> JsOutput {
         self.docs.iter_mut().find(|d| d.id == id).map(|d| std::mem::take(&mut d.js_output)).unwrap_or_default()
-    }
-
-    /// The last field-highlight change (`app.runtimeHighlight`) scripts asked for in document
-    /// `id`, taken out of its waiting output; the rest stays for [`Session::take_js_output`].
-    pub fn take_js_highlight(&mut self, id: DocId) -> Option<bool> {
-        let doc = self.docs.iter_mut().find(|d| d.id == id)?;
-        let mut last = None;
-        doc.js_output.requests.retain(|r| match r {
-            Request::Highlight(on) => {
-                last = Some(*on);
-                false
-            }
-            _ => true,
-        });
-        last
     }
 
     /// Widget `widget` of field `name` in document `id` gained or lost focus: on a laid-out XFA form,
@@ -944,16 +1169,19 @@ impl Session {
     }
 
     /// Widget `widget` (0-based) of AcroForm field `name` in document `id` saw `trigger`: the
-    /// pointer entered, left, pressed or released it, or it gained or lost the focus. Run that
-    /// widget's JavaScript action for the trigger, if it has one, in the document's realm, with
-    /// `event.type` "Field" and `event.name` "Mouse Enter", "Mouse Exit", "Mouse Down", "Mouse
-    /// Up", "Focus" or "Blur" (#269, ported from #344), then those of the actions chained after
-    /// it (`/Next`). What each action changes is one undoable edit.
+    /// pointer pressed or released it, or it gained or lost the focus. Run that widget's
+    /// JavaScript action for the trigger, if it has one, in the document's realm, with
+    /// `event.type` "Field" and `event.name` "Mouse Down", "Mouse Up", "Focus" or "Blur" (#269,
+    /// ported from #344), then those of the actions chained after it (`/Next`). What each action
+    /// changes is one undoable edit.
     /// Returns whether the document changed; what the script showed or asked for is in
-    /// [`Session::take_js_output`]. Pointer and focus scripts run unasked, so they may not
+    /// [`Session::take_js_output`]. Focus scripts run around what the reader does, so they may not
     /// print, open Save As or show a panel; Mouse Down and Mouse Up come from a click and may.
     /// Nothing runs on an XFA form (its own events run instead), with JavaScript off, or for a
     /// widget with no JavaScript for the trigger.
+    ///
+    /// Mouse Enter and Mouse Exit are refused: the pointer passing over a widget asks for
+    /// nothing, and a document's scripts never run on their own (`why/live-scripts-off.md`).
     pub fn field_trigger(&mut self, id: DocId, name: &str, widget: usize, trigger: pdfcraft_forms::Trigger) -> Result<bool, EditError> {
         self.field_trigger_target(id, name, None, widget, trigger)
     }
@@ -969,6 +1197,9 @@ impl Session {
         trigger: pdfcraft_forms::Trigger,
     ) -> Result<bool, EditError> {
         use pdfcraft_forms::Trigger;
+        if matches!(trigger, Trigger::MouseEnter | Trigger::MouseExit) {
+            return Err(EditError::Invalid(format!("{} scripts don't run: the pointer passing over a field asks for nothing", trigger.label())));
+        }
         if self.js_off {
             return Ok(false);
         }
@@ -998,8 +1229,12 @@ impl Session {
         // Each action of a /Next chain runs on its own, as Acrobat runs them: one that fails
         // doesn't stop the next.
         for script in scripts {
-            let o = match self.run_javascript_job(id, &script, (Some(name), target_id), &[], Some(event), false) {
-                Ok(o) => o,
+            // Releasing the button on a widget is what activates it. Its other actions run around
+            // that (the press, the focus a click or Tab gives and takes).
+            let invocation = if trigger == Trigger::MouseUp { Invocation::Asked } else { Invocation::Unasked };
+            let o = match self.run_javascript_job(id, &script, (Some(name), target_id), &[], Some(event), invocation) {
+                // What the document refused of it is in the outcome's error.
+                Ok(applied) => applied.outcome,
                 Err(e) => {
                     out.errors.push(e.to_string());
                     continue;
@@ -1083,73 +1318,14 @@ impl Session {
         target_id: Option<u64>,
         answers: &[Option<String>],
     ) -> Result<Outcome, EditError> {
-        self.run_javascript_job(id, script, (target, target_id), answers, None, false)
+        self.run_javascript_job(id, script, (target, target_id), answers, None, Invocation::Asked)?.delivered()
     }
 
-    pub(crate) fn run_opening_javascript(&mut self, id: DocId) -> Result<Outcome, EditError> {
-        self.run_javascript_job(id, "", (None, None), &[], None, true)
-    }
-
-    /// Opening document `id`: its document-level scripts run once, then the catalog
-    /// `/OpenAction`'s JavaScript, in the document's retained realm (#269). Not on an XFA form
-    /// (its own opening scripts run instead) or with JavaScript off. What they showed or asked
-    /// for waits in [`Session::take_js_output`].
-    pub(crate) fn run_open_scripts(&mut self, id: DocId) {
-        if self.js_off {
-            return;
-        }
-        let Some(doc) = self.get(id).filter(|d| d.info.xfa.is_none()) else { return };
-        let has_document_scripts = !doc.document_scripts().is_empty();
-        let opens =
-            doc.editor.as_ref().map(|e| pdfcraft_forms::document_action_scripts(&e.cos, pdfcraft_forms::DocumentTrigger::Open)).unwrap_or_default();
-        if !has_document_scripts && opens.is_empty() {
-            return;
-        }
-        let mut out = JsOutput::default();
-        if has_document_scripts && opens.is_empty() {
-            match self.run_opening_javascript(id) {
-                Ok(o) => out.absorb(&o),
-                Err(e) => out.errors.push(e.to_string()),
-            }
-        }
-        // The first open action initializes the realm with the document scripts too.
-        out.append(self.run_actions(id, DocumentScriptEvent::CatalogOpen, &opens));
-        unasked_requests(&mut out.requests);
-        if let Some(doc) = self.docs.iter_mut().find(|d| d.id == id) {
-            doc.js_output.append(out);
-        }
-    }
-
-    /// Run the catalog's JavaScript actions for document event `event` (`/AA /WS` before a save,
-    /// `/AA /WP` before printing, `/OpenAction` on opening) in document `id`'s retained realm.
-    /// Each action's field changes are one undoable edit. A failing action is reported in the
-    /// output and the next one still runs; it never stops the save or print, which must not
-    /// lose the user's work. Requests are limited to what an unasked script may make. With
-    /// JavaScript off, on an XFA form, or with no such action, nothing runs.
-    pub fn run_document_actions(&mut self, id: DocId, event: DocumentScriptEvent) -> JsOutput {
-        if self.js_off {
-            return JsOutput::default();
-        }
-        let Some(doc) = self.get(id).filter(|d| d.info.xfa.is_none()) else { return JsOutput::default() };
-        let scripts = doc.editor.as_ref().map(|e| pdfcraft_forms::document_action_scripts(&e.cos, event.trigger())).unwrap_or_default();
-        self.run_actions(id, event, &scripts)
-    }
-
-    fn run_actions(&mut self, id: DocId, event: DocumentScriptEvent, scripts: &[String]) -> JsOutput {
-        let mut out = JsOutput::default();
-        for script in scripts {
-            match self.run_javascript_job(id, script, (None, None), &[], Some(event.name()), event == DocumentScriptEvent::CatalogOpen) {
-                Ok(o) => out.absorb(&o),
-                Err(e) => out.errors.push(format!("{} script: {e}", event.name())),
-            }
-        }
-        unasked_requests(&mut out.requests);
-        out
-    }
-
-    /// Run an explicitly dispatched PDF document action in the document's retained runtime.
-    pub fn run_document_script_event(&mut self, id: DocId, event: DocumentScriptEvent, script: &str) -> Result<Outcome, EditError> {
-        self.run_javascript_job(id, script, (None, None), &[], Some(event.name()), false)
+    /// [`Session::run_javascript`] for a caller that can do nothing with a script the document
+    /// refused part of.
+    pub(crate) fn run_javascript_whole(&mut self, id: DocId, script: &str) -> Result<Outcome, EditError> {
+        let Applied { outcome, refused } = self.run_javascript_job(id, script, (None, None), &[], None, Invocation::Asked)?;
+        refused.map_or(Ok(outcome), Err)
     }
 
     /// Route generated XFA clicks to the XFA engine, or run a synchronous AcroForm job and apply its outcome.
@@ -1160,8 +1336,8 @@ impl Session {
         (target, target_id): (Option<&str>, Option<u64>),
         answers: &[Option<String>],
         event_name: Option<&'static str>,
-        opening: bool,
-    ) -> Result<Outcome, EditError> {
+        invocation: Invocation,
+    ) -> Result<Applied, EditError> {
         if self.js_off {
             return Err(EditError::Invalid("JavaScript is turned off (Preferences ▸ JavaScript)".into()));
         }
@@ -1178,18 +1354,18 @@ impl Session {
         {
             // The click returns only the output of its own edit; output from opening or from earlier edits stays.
             let ((), out) = self.with_own_js_output(id, |s| s.apply(id, Edit::XfaEvent { som, activity: "click".into() }))?;
-            return Ok(Outcome {
+            let outcome = Outcome {
                 rc: true,
                 alerts: out.alerts,
                 console: out.console,
                 requests: out.requests,
                 error: out.errors.first().cloned(),
                 ..Default::default()
-            });
+            };
+            return Ok(Applied { outcome, refused: None });
         }
         let mut runner = JsRunner::new(&cos, &doc.name, self.field_highlight);
-        runner.doc.zoom = doc.js_zoom;
-        runner.doc.page = doc.js_page;
+        crate::script_view::tell_view(doc, &mut runner.doc);
         let fields = pdfcraft_forms::fields(&cos);
         let states = std::sync::Arc::new(fields.iter().map(|f| field_state(&cos, f, &runner.doc)).collect::<Vec<_>>());
         let event = match target {
@@ -1197,6 +1373,8 @@ impl Session {
             None => pdfcraft_js::Event::doc(event_name.unwrap_or("Console")),
         };
         let calculations = calculation_scripts(&cos, &fields);
+        let page_edits = page_edits(invocation, target, target_id, &fields);
+        runner.doc.template_edits = self.template_edits(id, page_edits);
         let runtime = doc.js_runtime.clone();
         let o = runtime.lock().map_err(|_| EditError::Invalid("document script runtime is unavailable".into()))?.run(
             pdfcraft_js::session::Job {
@@ -1210,19 +1388,73 @@ impl Session {
             answers,
         );
         let discard = o.execution_refused && !o.realm_untouched;
-        let result = self.apply_script_outcome(id, &states, o, opening);
-        if discard || result.is_err() {
+        self.apply_run_outcome(id, &states, o, page_edits, discard)
+    }
+
+    /// [`Session::apply_script_outcome`] for a script that ran in the document's realm, which
+    /// starts afresh when the realm is to be discarded, or holds changes the document did not get.
+    fn apply_run_outcome(
+        &mut self,
+        id: DocId,
+        states: &[pdfcraft_js::FieldState],
+        o: Outcome,
+        page_edits: PageEdits,
+        discard: bool,
+    ) -> Result<Applied, EditError> {
+        let result = self.apply_script_outcome(id, states, o, page_edits);
+        // A document nothing can be changed in has no changes a later script could read.
+        let unapplied = match &result {
+            Ok(applied) => applied.refused.as_ref().is_some_and(|e| !matches!(e, EditError::ReadOnly(_))),
+            Err(_) => true,
+        };
+        if discard || unapplied {
             self.invalidate_javascript(id);
         }
         result
     }
 
+    /// Why document `id` takes no edit such as `edit`, whatever is in it: it can't be edited at
+    /// all, its security settings don't allow such a change, or it is signed and can't be
+    /// appended to (a file rebuilt from its object headers).
+    fn refusal(&self, id: DocId, edit: &Edit) -> Option<EditError> {
+        let doc = self.get(id)?;
+        match doc.editor.as_ref() {
+            None => Some(EditError::ReadOnly(doc.read_only_reason.clone().unwrap_or_default())),
+            Some(editor) if doc.is_signed() && editor.cos.revisions().is_empty() => Some(EditError::SignedRewrite(edit.label().to_string())),
+            Some(editor) => crate::edit::check_permission(edit, &editor.cos.permissions()?).err(),
+        }
+    }
+
+    /// How many pages from templates a run with the right `page_edits` gets in document `id`,
+    /// which is what the script is told (`DocInfo::template_edits`) so that the pages it reads
+    /// while it runs are the ones [`Session::apply_script_outcome`] will make: none in a document
+    /// that refuses them.
+    fn template_edits(&self, id: DocId, page_edits: PageEdits) -> usize {
+        let edit = Edit::SetTemplateHidden { name: String::new(), hidden: false };
+        if self.refusal(id, &edit).is_some() { 0 } else { page_edits.template_edits() }
+    }
+
     /// Convert the worker snapshot delta and reset requests into permission-checked atomic document edits.
-    fn apply_script_outcome(&mut self, id: DocId, states: &[pdfcraft_js::FieldState], mut o: Outcome, opening: bool) -> Result<Outcome, EditError> {
+    ///
+    /// What the document refuses (it is read-only, its security settings don't allow the change,
+    /// or it is signed and the change would rewrite it) is left out, and the outcome's error says
+    /// why. Everything else the script did is delivered all the same: the changes of other kinds,
+    /// what it said, the layers it turned and what it asked the viewer for.
+    pub(crate) fn apply_script_outcome(
+        &mut self,
+        id: DocId,
+        states: &[pdfcraft_js::FieldState],
+        mut o: Outcome,
+        page_edits: PageEdits,
+    ) -> Result<Applied, EditError> {
+        // First of all: what the document scripts asked for, if this run started the realm, has
+        // none of this script's rights; what they changed goes in this script's edit.
+        fold_initializer(&mut o);
         if o.execution_refused {
             o.changed.clear();
             o.requests.clear();
-            return Ok(o);
+            o.layers.clear();
+            return Ok(Applied { outcome: o, refused: None });
         }
         if o.calculation_limit_exceeded {
             return Err(EditError::Invalid(o.error.unwrap_or_else(|| "script calculation work limit exceeded".into())));
@@ -1230,7 +1462,12 @@ impl Session {
         if o.reset_limit_exceeded {
             return Err(EditError::Invalid("script reset call limit exceeded; no script edits were committed".into()));
         }
+        let mut refused: Vec<EditError> = Vec::new();
         if o.requests.iter().any(|r| matches!(r, Request::Reset(_))) {
+            if let Some(e) = self.refusal(id, &Edit::ResetForm { names: None }) {
+                o.requests.retain(|r| !matches!(r, Request::Reset(_)));
+                refused.push(e);
+            }
             let doc = self.get(id).ok_or(EditError::NoDocument)?;
             validate_reset_work(&doc.form, states, &o.requests)?;
         }
@@ -1253,9 +1490,54 @@ impl Session {
             let editor = doc.editor.as_ref().ok_or_else(|| EditError::ReadOnly(doc.read_only_reason.clone().unwrap_or_default()))?;
             Some(editor.cos.clone())
         };
+        // Pages from templates go in the same undo step, after the field changes (#1429). Only a
+        // script the reader asked for may change the pages, and of those only a push button's or
+        // one with no field ([`page_edits`]).
+        let button = page_edits == PageEdits::Allowed;
+        let mut pages = Vec::new();
+        let (mut over, mut overlaid, mut not_button) = (false, None, false);
+        for r in std::mem::take(&mut o.requests) {
+            match r {
+                Request::SpawnTemplate { .. } | Request::SetTemplateHidden { .. } if !button => not_button = true,
+                Request::SpawnTemplate { .. } | Request::SetTemplateHidden { .. } if pages.len() >= MAX_TEMPLATE_PAGES => over = true,
+                Request::SpawnTemplate { overlay: true, name, .. } => overlaid = overlaid.or(Some(name)),
+                Request::SpawnTemplate { name, page, rename, overlay: false } => pages.push(Edit::SpawnTemplate { name, at: page, rename }),
+                Request::SetTemplateHidden { name, hidden } => pages.push(Edit::SetTemplateHidden { name, hidden }),
+                r => o.requests.push(r),
+            }
+        }
+        if let Some(e) = pages.first().and_then(|edit| self.refusal(id, edit)) {
+            pages.clear();
+            refused.push(e);
+        }
+        // Said once, however many overlays the script asked for.
+        if let Some(name) = overlaid {
+            o.console.push(format!("Laying template {name} over an existing page isn't supported yet; ask for a new page (bOverlay false)"));
+        }
+        if not_button {
+            o.console.push(
+                match page_edits {
+                    PageEdits::Unasked => {
+                        "A script nobody asked for (a focus or pointer action) asked to add or show a page from a template; only a button's click, a link or the console may change the pages"
+                    }
+                    PageEdits::NotAButton | PageEdits::Allowed => {
+                        "A field script asked to add or show a page from a template; only a button may change the pages"
+                    }
+                }
+                .into(),
+            );
+        }
+        if over {
+            o.console.push(format!("A script may add or show at most {MAX_TEMPLATE_PAGES} pages from templates at a time; the rest were left out"));
+        }
         // The calculations the script's changes set off read the field highlight it asked for.
         if let Some(on) = last_highlight(&o.requests) {
             self.field_highlight = on;
+        }
+        // And the page it went to is the one the next script reads, when no viewer goes there
+        // and tells: a tool only reports the request.
+        if let Some(page) = crate::script_view::last_page(&o.requests) {
+            self.read_at(id, page);
         }
         let mut edits = Vec::new();
         for names in resets {
@@ -1263,10 +1545,8 @@ impl Session {
                 .then(|| states.iter().filter(|field| reset_name_matches(&field.name, &names)).map(|field| field.name.clone()).collect::<Vec<_>>());
             if let Some(doc) = reset_document.as_mut() {
                 // The preview includes dependent calculation writes as well as direct resets.
-                let (reset, recalculated) = pdfcraft_forms::reset_with_counts(doc, names.as_deref())?;
-                if !opening || reset != 0 || recalculated != 0 {
-                    edits.push(Edit::ResetForm { names });
-                }
+                pdfcraft_forms::reset_with_counts(doc, names.as_deref())?;
+                edits.push(Edit::ResetForm { names });
             }
         }
         if let Some(doc) = reset_document {
@@ -1282,12 +1562,55 @@ impl Session {
         }
         let changes = changes(&baseline, &o.changed, &o.formatted);
         if !changes.is_empty() {
-            edits.push(Edit::ApplyScriptChanges { changes });
+            let edit = Edit::ApplyScriptChanges { changes };
+            match self.refusal(id, &edit) {
+                Some(e) => refused.push(e),
+                None => edits.push(edit),
+            }
         }
+        edits.extend(pages);
+        let mut applied = false;
         if !edits.is_empty() {
-            self.apply(id, Edit::Batch { label: "Run JavaScript".into(), edits })?;
+            // The layers it turned, which the calculations its changes set off read (and may turn).
+            match self.apply_turning(id, Edit::Batch { label: "Run JavaScript".into(), edits }, &o.layers) {
+                Ok(()) => applied = true,
+                // Only the edit itself tells.
+                Err(e @ (EditError::SignedRewrite(_) | EditError::Signed)) => refused.push(e),
+                Err(e) => return Err(e),
+            }
         }
-        Ok(o)
+        if !applied && let Some(doc) = self.docs.iter_mut().find(|d| d.id == id) {
+            let places = crate::script_view::layer_places(doc);
+            crate::script_view::set_layers(doc, &places, &o.layers);
+        }
+        refused.dedup();
+        for e in &refused {
+            match &o.error {
+                None => o.error = Some(e.to_string()),
+                Some(_) => o.console.push(e.to_string()),
+            }
+        }
+        Ok(Applied { outcome: o, refused: refused.into_iter().next() })
+    }
+}
+
+/// A script's outcome with the edits it made applied to the document.
+#[derive(Debug)]
+pub(crate) struct Applied {
+    pub(crate) outcome: Outcome,
+    /// Why the document refused edits of it, when it refused any: the outcome's error says so too.
+    pub(crate) refused: Option<EditError>,
+}
+
+impl Applied {
+    /// The outcome; or the refusal, when there is nothing in the outcome besides.
+    fn delivered(self) -> Result<Outcome, EditError> {
+        let Self { outcome: o, refused } = self;
+        let nothing = o.alerts.is_empty() && o.console.is_empty() && o.requests.is_empty() && o.layers.is_empty() && o.doc_errors.is_empty();
+        match refused {
+            Some(e) if nothing && o.error.as_ref().is_some_and(|said| *said == e.to_string()) => Err(e),
+            _ => Ok(o),
+        }
     }
 }
 
@@ -1626,12 +1949,113 @@ mod caption_tests {
     }
 }
 
+/// A failed link action commits nothing of its own: its field changes, requests and layer
+/// changes are dropped, its alerts, console lines and error kept (#2081). What the document
+/// scripts that ran first changed is not its own ([`Outcome::initial`]) and stays.
+fn drop_failed_link_effects(o: &mut Outcome) {
+    if o.error.is_some() {
+        o.changed.clear();
+        o.formatted.clear();
+        o.requests.clear();
+        o.layers.clear();
+    }
+}
+
+impl Session {
+    /// The job for link `index` (its raw annotation index) on page `page` (both 0-based) when
+    /// its action is JavaScript: event "Link"/"Mouse Up" with the document as its target, on
+    /// the link's page.
+    fn link_job(
+        &self,
+        id: DocId,
+        page: usize,
+        index: usize,
+    ) -> Result<(pdfcraft_js::session::Job, std::sync::Arc<Vec<pdfcraft_js::FieldState>>), EditError> {
+        if self.js_off {
+            return Err(EditError::Invalid("JavaScript is turned off (Preferences ▸ JavaScript)".into()));
+        }
+        let doc = self.get(id).ok_or(EditError::NoDocument)?;
+        let link = doc.info.links.iter().find(|l| l.page == page && l.index == index).ok_or_else(|| EditError::Invalid("link not found".into()))?;
+        let pdfcraft_render::LinkTarget::JavaScript(script) = &link.target else {
+            return Err(EditError::Invalid("the link has no JavaScript action".into()));
+        };
+        // A read-only document's links run too (#2081): a script that changes a field then fails
+        // to commit, as an edit there does, while its requests (go to a page, say) still apply.
+        let cos = match &doc.editor {
+            Some(editor) => editor.cos.clone(),
+            None => pdfcraft_cos::Document::open_with_password(doc.bytes.clone(), doc.password.as_deref())
+                .map_err(|e| EditError::Invalid(e.to_string()))?,
+        };
+        let cos = &cos;
+        let mut runner = JsRunner::new(cos, &doc.name, self.field_highlight);
+        // As a button's script: the viewer's zoom and the document's layers. The page is the
+        // link's own, where the reader clicked it.
+        crate::script_view::tell_view(doc, &mut runner.doc);
+        runner.doc.page = page;
+        // A link the reader clicked may change the pages, as both ways of running it allow.
+        runner.doc.template_edits = self.template_edits(id, page_edits(Invocation::Asked, None, None, &[]));
+        let fields = pdfcraft_forms::fields(cos);
+        let states = std::sync::Arc::new(fields.iter().map(|f| field_state(cos, f, &runner.doc)).collect::<Vec<_>>());
+        let job = pdfcraft_js::session::Job {
+            script: script.clone(),
+            event: pdfcraft_js::Event { kind: "Link".into(), ..pdfcraft_js::Event::doc("Mouse Up") },
+            doc: runner.doc,
+            fields: states.clone(),
+            doc_scripts: runner.doc_scripts,
+            calculations: calculation_scripts(cos, &fields),
+        };
+        Ok((job, states))
+    }
+
+    /// Run link `index` on page `page` (0-based; the index is the link's place in the page's
+    /// annotations) in the document's script realm, answering its prompts from `answers` in
+    /// order (none: cancelled). Field changes and `resetForm` are applied as one undoable step,
+    /// unless the script failed: then nothing of its own is committed and its requests are
+    /// dropped (the document scripts' changes, if it started the realm, still are). What the
+    /// document refuses is left out and said in the outcome's error; the rest applies.
+    pub fn run_link_javascript(&mut self, id: DocId, page: usize, index: usize, answers: &[Option<String>]) -> Result<Outcome, EditError> {
+        let (job, states) = self.link_job(id, page, index)?;
+        // The reader is where the link is: the next script reads that page too.
+        self.read_at(id, page);
+        let runtime = self.get(id).ok_or(EditError::NoDocument)?.js_runtime.clone();
+        let mut o = runtime.lock().map_err(|_| EditError::Invalid("document script runtime is unavailable".into()))?.run(job, answers);
+        settle_initializer(&mut o);
+        drop_failed_link_effects(&mut o);
+        let discard = o.execution_refused && !o.realm_untouched;
+        // A link the reader clicked: its script has the document as its target, as the console's does.
+        self.apply_run_outcome(id, &states, o, page_edits(Invocation::Asked, None, None, &[]), discard).map(|applied| applied.outcome)
+    }
+}
+
+/// The local file `app.openDoc` names, resolved as a link to another PDF is
+/// ([`crate::resolve_remote_document_path`], relative to the document `source`'s folder). No
+/// file is touched. On Windows, Acrobat's device-independent `/C/dir/file.pdf` (and `/C:/…`)
+/// reads as `C:/dir/file.pdf` (#2081).
+pub fn resolve_javascript_document_path(source: Option<&std::path::Path>, raw: &str) -> Result<std::path::PathBuf, crate::RemoteDocumentPathError> {
+    #[cfg(windows)]
+    let normalized = {
+        let b = raw.as_bytes();
+        match (b.first(), b.get(1), b.get(2), b.get(3)) {
+            (Some(b'/'), Some(d), Some(b'/'), _) if d.is_ascii_alphabetic() => raw.get(2..).map(|rest| format!("{}:{rest}", char::from(*d))),
+            (Some(b'/'), Some(d), Some(b':'), Some(b'/')) if d.is_ascii_alphabetic() => raw.get(1..).map(str::to_string),
+            _ => None,
+        }
+    };
+    #[cfg(windows)]
+    let raw = normalized.as_deref().unwrap_or(raw);
+    crate::resolve_remote_document_path(source, raw)
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 pub struct PendingScript {
     pub id: DocId,
+    /// A link action's: a failed one commits nothing.
+    link: bool,
     generation: u64,
     runtime: Runtime,
     states: std::sync::Arc<Vec<pdfcraft_js::FieldState>>,
+    /// Whether the script may add or show pages from templates ([`page_edits`]).
+    page_edits: PageEdits,
     pub receiver: std::sync::mpsc::Receiver<pdfcraft_js::interaction::InteractiveEvent>,
 }
 #[cfg(not(target_arch = "wasm32"))]
@@ -1658,11 +2082,13 @@ impl Session {
         let doc = self.get(id).ok_or(EditError::NoDocument)?;
         let cos = &doc.editor.as_ref().ok_or_else(|| EditError::ReadOnly(doc.read_only_reason.clone().unwrap_or_default()))?.cos;
         let mut runner = JsRunner::new(cos, &doc.name, self.field_highlight);
-        runner.doc.zoom = doc.js_zoom;
-        runner.doc.page = doc.js_page;
+        crate::script_view::tell_view(doc, &mut runner.doc);
         let fields = pdfcraft_forms::fields(cos);
         validate_script_target(target, target_id, &fields)?;
         let states = std::sync::Arc::new(fields.iter().map(|f| field_state(cos, f, &runner.doc)).collect::<Vec<_>>());
+        // Started for a click on a button, or from the console: what the reader asked for.
+        let page_edits = page_edits(Invocation::Asked, target, target_id, &fields);
+        runner.doc.template_edits = self.template_edits(id, page_edits);
         let job = pdfcraft_js::session::Job {
             script: script.into(),
             event: target.map_or_else(
@@ -1676,7 +2102,19 @@ impl Session {
         };
         let receiver =
             doc.js_runtime.lock().map_err(|_| EditError::Invalid("script runtime unavailable".into()))?.start(job).map_err(EditError::Invalid)?;
-        Ok(PendingScript { id, generation: doc.generation, runtime: doc.js_runtime.clone(), states, receiver })
+        Ok(PendingScript { id, link: false, generation: doc.generation, runtime: doc.js_runtime.clone(), states, page_edits, receiver })
+    }
+    /// Start link `index` on page `page` as [`Session::run_link_javascript`] runs it, without
+    /// blocking on its prompts; [`Session::finish_javascript`] commits nothing if it failed.
+    pub fn start_link_javascript(&mut self, id: DocId, page: usize, index: usize) -> Result<PendingScript, EditError> {
+        let (job, states) = self.link_job(id, page, index)?;
+        self.read_at(id, page);
+        let doc = self.get(id).ok_or(EditError::NoDocument)?;
+        let receiver =
+            doc.js_runtime.lock().map_err(|_| EditError::Invalid("script runtime unavailable".into()))?.start(job).map_err(EditError::Invalid)?;
+        // A link the reader clicked: its script has the document as its target, as the console's does.
+        let page_edits = page_edits(Invocation::Asked, None, None, &[]);
+        Ok(PendingScript { id, link: true, generation: doc.generation, runtime: doc.js_runtime.clone(), states, page_edits, receiver })
     }
     /// Discard only the captured runtime, preserving a newer realm created by an intervening edit.
     pub fn discard_javascript(&mut self, p: &PendingScript) {
@@ -1698,18 +2136,19 @@ impl Session {
     }
 
     /// Apply a current worker result, or discard it and reset the realm when the document changed.
-    pub fn finish_javascript(&mut self, p: PendingScript, out: Outcome) -> Result<Outcome, EditError> {
+    pub fn finish_javascript(&mut self, p: PendingScript, mut out: Outcome) -> Result<Outcome, EditError> {
+        settle_initializer(&mut out);
+        if p.link {
+            drop_failed_link_effects(&mut out);
+        }
         if !self.script_pending_current(&p) {
             self.discard_javascript(&p);
             return Err(EditError::Invalid("document changed while the script was running".into()));
         }
         p.runtime.lock().map_err(|_| EditError::Invalid("script runtime unavailable".into()))?.acknowledge_completion();
         let discard = out.execution_refused && !out.realm_untouched;
-        let result = self.apply_script_outcome(p.id, &p.states, out, false);
-        if discard || result.is_err() {
-            self.invalidate_javascript(p.id);
-        }
-        result
+        let applied = self.apply_run_outcome(p.id, &p.states, out, p.page_edits, discard)?;
+        if p.link { Ok(applied.outcome) } else { applied.delivered() }
     }
 }
 pub use pdfcraft_js::interaction::{InteractiveEvent, MenuItem, Prompt};
@@ -1721,6 +2160,7 @@ impl Session {
             doc.js_zoom = if zoom.is_finite() { zoom.clamp(1.0, 6400.0) } else { 100.0 };
 
             doc.js_page = page;
+            doc.js_view_told = true;
         }
     }
 }
@@ -1743,26 +2183,6 @@ thread_local! {
 #[cfg(test)]
 mod snapshot_review_tests {
     use super::*;
-
-    #[test]
-    fn document_actions_use_the_document_realm_and_obey_javascript_setting() {
-        let mut session = Session::new();
-        let bytes = session.create_blank(200.0, 300.0, 1).unwrap();
-        let first = session.open("first.pdf", None, bytes.clone(), None).unwrap();
-        let second = session.open("second.pdf", None, bytes, None).unwrap();
-        session.run_javascript(first, "var counter = 4;", None).unwrap();
-
-        for (event, name) in
-            [(DocumentScriptEvent::CatalogOpen, "Open"), (DocumentScriptEvent::WillSave, "WillSave"), (DocumentScriptEvent::WillPrint, "WillPrint")]
-        {
-            let result = session.run_document_script_event(first, event, "[event.name,counter].join('/');").unwrap();
-            assert_eq!(result.result, Some(format!("{name}/4")));
-        }
-        let result = session.run_document_script_event(second, DocumentScriptEvent::WillSave, "typeof counter;").unwrap();
-        assert_eq!(result.result.as_deref(), Some("undefined"));
-        session.set_javascript(false);
-        assert!(session.run_document_script_event(first, DocumentScriptEvent::WillPrint, "counter++;").is_err());
-    }
 
     /// Real page/info edits and completed Save As refresh metadata without losing script state.
     #[test]
@@ -2008,6 +2428,7 @@ mod widget_budget_review_tests {
             rotation: 0,
             caption: None,
             mouse_up_script: None,
+            mouse_down: false,
             list: None,
             round: false,
         };
@@ -2061,5 +2482,42 @@ mod icon_mixed_review_tests {
             assert_eq!(changes(&[before.clone()], &out.changed, &out.formatted)[0].icon, Some(icon));
             assert!(changes(&[before.clone()], &[before], &Default::default()).is_empty());
         }
+    }
+}
+
+#[cfg(test)]
+mod initializer_merge_tests {
+    use super::*;
+
+    /// Merging what the document scripts changed with a script's own changes, and reading the
+    /// form as they left it, looks each field up: a reset in them touches every field of a large
+    /// form, and a scan per field was quadratic on the thread that applies the outcome.
+    #[test]
+    fn initializer_changes_are_merged_by_lookup_in_a_large_form() {
+        let n = 20_000u64;
+        let state = |i: u64, value: &str| {
+            let mut s = pdfcraft_js::FieldState::new(format!("f{i}"), pdfcraft_js::FieldType::Text, vec![value.to_string()]);
+            s.object_id = Some(i << 16);
+            s
+        };
+        let theirs: Vec<_> = (0..n).map(|i| state(i, "theirs")).collect();
+        let own: Vec<_> = (0..n).step_by(2).map(|i| state(i, "own")).collect();
+        let mut o = Outcome {
+            changed: own,
+            initial: Some(Box::new(pdfcraft_js::Initial { changed: theirs.clone(), ..Default::default() })),
+            ..Default::default()
+        };
+        FIELD_COMPARISONS.with(|c| c.set(0));
+        fold_initializer(&mut o);
+        assert!(FIELD_COMPARISONS.with(std::cell::Cell::get) <= 2 * n as usize, "{}", FIELD_COMPARISONS.with(std::cell::Cell::get));
+        assert_eq!(o.changed.len(), n as usize, "every field once");
+        assert_eq!(o.changed.iter().filter(|f| f.value == ["own"]).count(), n as usize / 2, "the script's own change wins");
+
+        let baseline: Vec<_> = (0..n).map(|i| state(i, "before")).collect();
+        FIELD_COMPARISONS.with(|c| c.set(0));
+        let now = initialized_states(&baseline, &theirs[..n as usize / 2]);
+        assert!(FIELD_COMPARISONS.with(std::cell::Cell::get) <= 2 * n as usize, "{}", FIELD_COMPARISONS.with(std::cell::Cell::get));
+        assert_eq!(now.iter().filter(|f| f.value == ["theirs"]).count(), n as usize / 2);
+        assert_eq!(now.iter().filter(|f| f.value == ["before"]).count(), n as usize / 2);
     }
 }

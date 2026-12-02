@@ -6,6 +6,7 @@ use super::{
     Arc, AssertUnwindSafe, BTreeMap, Dictionary, Document, HashMap, HashSet, Inspector, LazyStructure, MAX_LABEL_BYTES, MAX_LABEL_TOTAL_BYTES,
     MAX_LABEL_TREE_DEPTH, MAX_LABEL_TREE_WORK, MAX_PREFIX_BYTES, MAX_PREFIX_TOTAL_BYTES, Object, ObjectId, Structure, alpha, catch_unwind, roman,
 };
+use pdfcraft_model::number_tree::Work;
 
 /// `DocInfo::outline` holds the first this many bookmarks in outline order. Opening a document
 /// reads only this window; the rest are listed by page through `pdfcraft_organize`.
@@ -286,9 +287,11 @@ impl<'a> Inspector<'a> {
         let mut ranges: BTreeMap<usize, &Dictionary> = BTreeMap::new();
         let mut stack = vec![(tree, 0usize)];
         let mut seen = HashSet::new();
-        let mut left = MAX_LABEL_TREE_WORK;
+        // Counted as every reader and the writer of this tree count it ([`Work`]).
+        let mut left = Work::new(MAX_LABEL_TREE_WORK);
+        let too_many = |_| "the number tree has too many entries";
         while let Some((node, depth)) = stack.pop() {
-            label_work(&mut left, 1)?;
+            left.node().map_err(too_many)?;
             if depth > MAX_LABEL_TREE_DEPTH {
                 return Err("the number tree is too deep");
             }
@@ -298,7 +301,7 @@ impl<'a> Inspector<'a> {
             if let Ok(nums) = node.get(b"Nums")
                 && let Object::Array(nums) = self.label_object(nums)?
             {
-                label_work(&mut left, nums.len().div_ceil(2))?;
+                left.pairs(nums.len()).map_err(too_many)?;
                 for pair in nums.chunks(2) {
                     if let [k, v] = pair
                         && let (Ok(start), Some(d)) = (self.label_object(k)?.as_i64(), self.label_dict(v)?)
@@ -313,7 +316,7 @@ impl<'a> Inspector<'a> {
             if let Ok(kids) = node.get(b"Kids")
                 && let Object::Array(kids) = self.label_object(kids)?
             {
-                label_work(&mut left, kids.len())?;
+                left.kids(kids.len()).map_err(too_many)?;
                 if kids.len() > MAX_LABEL_TREE_WORK.saturating_sub(stack.len()) {
                     return Err("the number tree has too many pending nodes");
                 }
@@ -464,11 +467,6 @@ fn close_outline(open: &mut Vec<(usize, OutlineItem)>, roots: &mut Vec<OutlineIt
             None => roots.push(item),
         }
     }
-}
-
-fn label_work(left: &mut usize, count: usize) -> Result<(), &'static str> {
-    *left = left.checked_sub(count).ok_or("the number tree has too many entries")?;
-    Ok(())
 }
 
 /// The (0-based page, view) of the named destination `name` (ISO 32000-2 §12.3.2.4): a key of

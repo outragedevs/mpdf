@@ -1,12 +1,13 @@
-//! `cargo xtask assets`: enforce the asset policy (AGENTS.md §1).
+//! `cargo xtask assets`: enforce the asset policy (clean-room.md and licences.md).
 //!
 //! `ATTRIBUTION.toml` lists every asset: committed or vendored files (`[[asset]]`), files that
 //! Cargo dependencies compile into PdfCraft (`[[bundled]]`), and files xtask downloads at build
 //! time (`[[fetched]]`). This gate fails when:
 //! - an asset-like file in the repository has no entry, or its SHA-256 is missing or differs;
-//! - a licence is not on the allowlist, or a declared licence file is missing;
+//! - a licence is not on the allowlist, or an entry's licence file is not named or is missing
+//!   (`[[asset]]` and `[[bundled]]` alike: AGENTS.md §1.3);
 //! - an icon, image or font names Adobe as author or source, or an `adobe_data` entry is not on
-//!   the closed list approved in AGENTS.md §1.1;
+//!   the closed list approved in clean-room.md;
 //! - a `[[bundled]]` crate version is not the one in Cargo.lock;
 //! - `ATTRIBUTION.md` is out of date (`--write` regenerates it).
 
@@ -19,7 +20,7 @@ use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
-/// Licences allowed by AGENTS.md §1.2 (SPDX identifiers).
+/// Licences allowed by licences.md (SPDX identifiers).
 pub const ALLOWED_LICENCES: &[&str] = &[
     "ISC",
     "MIT",
@@ -51,7 +52,7 @@ pub const ADOBE_DATA_ALLOWED: &[(&str, &str)] = &[("hayro-cmap", "assets/cmaps.b
 /// technical data we hold ourselves rather than through a dependency. Each still needs an
 /// `[[asset]]` entry with `adobe_data = true`, so its SHA-256 is checked and any change to the
 /// table has to be re-attested deliberately.
-pub const ADOBE_DATA_FILES: &[&str] = &["crates/fonts/src/std14_metrics.rs", "vendor/hayro-cmap/assets/cmaps.brotli"];
+pub const ADOBE_DATA_FILES: &[&str] = &[];
 
 /// File extensions that count as assets wherever they appear in the repository.
 const ASSET_EXTENSIONS: &[&str] = &[
@@ -119,6 +120,12 @@ pub struct Bundled {
     pub author: String,
     pub source: String,
     pub licence: String,
+    /// The licence's text in this repository, as for an `[[asset]]` (AGENTS.md §1.3): the
+    /// dependency's file is not in the repository, its licence still is. With more than one
+    /// text (`MIT OR Apache-2.0`), one of those `LICENSES.toml` maps to the entry. Optional
+    /// only to the parser, so that [`check`] can name the entry that lacks it.
+    #[serde(default)]
+    pub licence_file: String,
     pub kind: String,
     pub usage: String,
     pub sha256: String,
@@ -233,10 +240,10 @@ fn mentions_adobe(s: &str) -> bool {
 pub fn check(root: &Path, m: &Manifest, repo_files: &[String], lock: &BTreeSet<(String, String)>) -> Vec<String> {
     let mut problems = Vec::new();
     let mut seen = BTreeSet::new();
-    // Kinds that may never come from Adobe (AGENTS.md §1.1): visual design, and UI translations
+    // Kinds that may never come from Adobe (clean-room.md): visual design, and UI translations
     // (which must be clean-room, never taken from a product's string tables).
     let visual = |kind: &str| matches!(kind, "icon" | "image" | "font" | "logo" | "cursor" | "video" | "translation");
-    // Typefaces under the SIL Open Font License are allowed whoever designed them (AGENTS.md §1.1).
+    // Typefaces under the SIL Open Font License are allowed whoever designed them (clean-room.md).
     let ofl_font =
         |kind: &str, licence: &str| kind == "font" && licence_ids(licence).next().is_some() && licence_ids(licence).all(|id| id == "OFL-1.1");
     let licence_ok = |what: &str, licence: &str, problems: &mut Vec<String>| {
@@ -280,6 +287,14 @@ pub fn check(root: &Path, m: &Manifest, repo_files: &[String], lock: &BTreeSet<(
     for b in &m.bundled {
         let what = format!("{}@{} {}", b.krate, b.version, b.path);
         licence_ok(&what, &b.licence, &mut problems);
+        // A bundled file's licence text is kept here like a committed asset's. Entries that
+        // came over from `[[asset]]` when a dependency stopped being vendored lost the field,
+        // and nothing noticed.
+        if b.licence_file.is_empty() {
+            problems.push(format!("{what}: licence_file is missing (AGENTS.md §1.3)"));
+        } else if !root.join(&b.licence_file).is_file() {
+            problems.push(format!("{what}: licence file {} is missing", b.licence_file));
+        }
         if !lock.contains(&(b.krate.clone(), b.version.clone())) {
             problems.push(format!("{what}: crate version not in Cargo.lock (dependency changed: re-audit its bundled assets)"));
         }
@@ -486,6 +501,7 @@ mod tests {
             author: author.into(),
             source: "s".into(),
             licence: "BSD-3-Clause".into(),
+            licence_file: "Cargo.toml".into(),
             kind: kind.into(),
             usage: "u".into(),
             sha256: "0".repeat(64),
@@ -598,29 +614,55 @@ mod tests {
     #[test]
     fn first_party_adobe_data_only_on_the_closed_list() {
         let l = lock(&[]);
-        // The generated standard-14 table is on the list, as `kind = "data"`.
-        let mut ok = asset("crates/fonts/src/std14_metrics.rs", "Adobe (Core14 AFM metrics); tables by the PdfCraft contributors", "data", "MIT");
-        ok.adobe_data = true;
-        let m = Manifest { asset: vec![ok], ..Default::default() };
-        assert!(check(&root(), &m, &[], &l).is_empty(), "{:?}", check(&root(), &m, &[], &l));
+        assert!(ADOBE_DATA_FILES.is_empty());
 
-        // Any other first-party file claiming it is refused.
+        // Any first-party file claiming adobe_data is refused now that the closed list is empty.
         let mut sneaky = asset("Cargo.toml", "Adobe", "data", "MIT");
         sneaky.adobe_data = true;
         let m = Manifest { asset: vec![sneaky], ..Default::default() };
         assert!(check(&root(), &m, &[], &l).iter().any(|p| p.contains("closed list")));
 
-        // Even on the list, it may only be data — never a typeface.
-        let mut wrong_kind = asset("crates/fonts/src/std14_metrics.rs", "Adobe", "font", "MIT");
+        // A visual asset from Adobe is also forbidden.
+        let mut wrong_kind = asset("Cargo.toml", "Adobe", "font", "MIT");
         wrong_kind.adobe_data = true;
         let m = Manifest { asset: vec![wrong_kind], ..Default::default() };
-        assert!(!check(&root(), &m, &[], &l).is_empty());
+        let problems = check(&root(), &m, &[], &l);
+        assert!(problems.iter().any(|p| p.contains("forbidden")));
+        assert!(problems.iter().any(|p| p.contains("closed list")));
     }
 
     #[test]
     fn dependency_upgrade_forces_reaudit() {
         let m = Manifest { bundled: vec![bundled("other", "a.ttf", "Someone", "font", false)], ..Default::default() };
         assert!(check(&root(), &m, &[], &lock(&[("other", "2.0.0")])).iter().any(|p| p.contains("not in Cargo.lock")));
+    }
+
+    /// A bundled file names its licence text in the repository, and the text is there: it was
+    /// asked of `[[asset]]` entries alone, so the fonts of a dependency that stopped being
+    /// vendored lost theirs unnoticed.
+    #[test]
+    fn bundled_entries_need_a_licence_file_that_exists() {
+        let l = lock(&[("other", "1.0.0")]);
+        let with = |file: &str| {
+            let mut b = bundled("other", "a.ttf", "Someone", "font", false);
+            b.licence_file = file.into();
+            check(&root(), &Manifest { bundled: vec![b], ..Default::default() }, &[], &l)
+        };
+        assert!(with("Cargo.toml").is_empty(), "{:?}", with("Cargo.toml"));
+        assert_eq!(with(""), ["other@1.0.0 a.ttf: licence_file is missing (AGENTS.md §1.3)"]);
+        assert_eq!(with("licenses/no-such-file.txt"), ["other@1.0.0 a.ttf: licence file licenses/no-such-file.txt is missing"]);
+        // A folder is no licence text.
+        assert_eq!(with("licenses"), ["other@1.0.0 a.ttf: licence file licenses is missing"]);
+        // An entry written without the field parses, and is reported by name.
+        let entry = "[[bundled]]\ncrate = \"other\"\nversion = \"1.0.0\"\npath = \"a.ttf\"\ntitle = \"t\"\nauthor = \"Someone\"\nsource = \"s\"\nlicence = \"MIT\"\nkind = \"font\"\nusage = \"u\"\nsha256 = \"0000000000000000000000000000000000000000000000000000000000000000\"\n";
+        let m: Manifest = toml::from_str(entry).unwrap();
+        assert!(check(&root(), &m, &[], &l).iter().any(|p| p.contains("a.ttf: licence_file is missing")));
+        // Every bundled entry of the real manifest has one.
+        let real = load(&root()).unwrap();
+        assert!(!real.bundled.is_empty());
+        for b in &real.bundled {
+            assert!(root().join(&b.licence_file).is_file() && !b.licence_file.is_empty(), "{} {}", b.krate, b.path);
+        }
     }
 
     #[test]

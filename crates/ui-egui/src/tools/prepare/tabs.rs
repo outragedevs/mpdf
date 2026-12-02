@@ -253,6 +253,13 @@ pub(super) fn actions_tab(ui: &mut egui::Ui, d: &mut FieldDraft, t: &crate::them
         }
         ui.end_row();
     });
+    // Guard: the pointer passing over a field asks for nothing, so a document does nothing then
+    // (`why/live-scripts-off.md`, `Session::field_trigger`). Said where such an action is made:
+    // it is written to the file, for other viewers.
+    if matches!(d.new_action.trigger, T::MouseEnter | T::MouseExit) {
+        let text = tl!("PdfCraft keeps this action in the file, but doesn't run it: nothing runs because the pointer passes over a field.");
+        ui.label(egui::RichText::new(text).small().color(t.text_muted));
+    }
     let mut error = None;
     let (mut commit, mut discard) = (false, false);
     ui.horizontal(|ui| {

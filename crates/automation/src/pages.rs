@@ -57,16 +57,18 @@ impl Automation {
 
     pub(crate) fn renderer(&mut self, id: DocId) -> Result<&mut PageRenderer> {
         let doc = self.session.get(id).ok_or_else(|| failed("no such document"))?;
-        // The document's own view settings: layer visibility, hidden comments, reading colours
-        // (tools that change one drop this cache so the next render reads it again).
+        // The document's own view settings: layer visibility, hidden comments, reading colours.
         let config =
             self.session.render_config(id).unwrap_or_else(|| RenderConfig { password: doc.password.as_deref().map(Arc::from), ..Default::default() });
-        let fresh = || (doc.display.clone(), PageRenderer::new(doc.display.clone(), config.clone()));
+        let fresh = || (doc.display.clone(), config.clone(), PageRenderer::new(doc.display.clone(), config.clone()));
         let entry = self.renderers.entry(id).or_insert_with(fresh);
-        if !Arc::ptr_eq(&entry.0, &doc.display) {
+        // The whole configuration is compared, not what a tool remembered to drop the cache for:
+        // a script that only turns a layer changes no byte of the document, and whatever a later
+        // kind of script outcome changes in how the document is shown is part of `config` too.
+        if !Arc::ptr_eq(&entry.0, &doc.display) || entry.1 != config {
             *entry = fresh();
         }
-        Ok(&mut entry.1)
+        Ok(&mut entry.2)
     }
 
     /// The page as a PNG, followed by a JSON part listing the render warnings when there are any,
@@ -467,7 +469,7 @@ impl Automation {
                     "id": c.id,
                     "label": commands::current_label(c, &self.session, active),
                     "menu": c.menu,
-                    "shortcut": c.shortcut.map(|s| s.label(cfg!(target_os = "macos"))),
+                    "shortcut": c.shortcut_for(cfg!(target_os = "macos")).map(|s| s.label(cfg!(target_os = "macos"))),
                     "enabled": commands::is_enabled(c, &self.session, active),
                     "tool": tools::tool_for_command(c.id),
                     "params": tools::tool_for_command(c.id).and_then(tools::find).map(|t| &t.input_schema),

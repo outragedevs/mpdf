@@ -315,3 +315,119 @@ fn closing_the_second_panes_tab_from_its_strip_keeps_the_program_running() {
     assert!(h.state().panes.split.is_none());
     assert_eq!(h.state().views.len(), 1);
 }
+
+/// The line marking the active pane sits under the menus (#7010). It was painted on a layer of
+/// its own at the menus' order, and egui draws such a layer after every menu and popup of that
+/// order, so the line crossed an open menu.
+#[test]
+fn the_active_panes_line_is_drawn_under_an_open_menu() {
+    let mut h = harness(&["right.pdf", "left.pdf"]);
+    // With the tools pane closed, the main pane starts under the tabs.
+    h.state_mut().set_option("left", "closed").unwrap();
+    let right = index(&h, "right.pdf");
+    h.state_mut().split_tab(right, false);
+    h.run_steps(4);
+    let left = index(&h, "left.pdf");
+    let at = h.state().views[left].viewport_rect().center();
+    click_at(&mut h, at);
+    assert_eq!(h.state().active, Some(left), "the main pane is the active one");
+    let top = h.state().views[left].viewport_rect();
+    // The menu of the main strip's tab drops down across the main pane's top edge.
+    h.get_by_role_and_label(Role::Tab, "left.pdf").click_secondary();
+    h.run_steps(2);
+    let item = h.get_by_label("Split right").rect();
+    fn flat(shape: &egui::Shape, out: &mut Vec<egui::epaint::RectShape>) {
+        match shape {
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| flat(s, out)),
+            egui::Shape::Rect(r) => out.push(r.clone()),
+            _ => {}
+        }
+    }
+    let mut rects = Vec::new();
+    for clipped in &h.output().shapes {
+        flat(&clipped.shape, &mut rects);
+    }
+    let line = rects
+        .iter()
+        .position(|r| (r.rect.height() - 2.0).abs() < 0.01 && (r.rect.top() - top.top()).abs() < 1.0 && (r.rect.left() - top.left()).abs() < 1.0)
+        .expect("the active pane's line is painted");
+    let line_rect = rects[line].rect;
+    let menu = rects
+        .iter()
+        .rposition(|r| r.fill.a() == 255 && r.rect.contains_rect(item) && r.rect.width() < line_rect.width())
+        .expect("the tab's menu is painted");
+    assert!(rects[menu].rect.intersects(line_rect), "the menu crosses the line: {:?} {line_rect:?}", rects[menu].rect);
+    assert!(line < menu, "the line was painted over the open menu");
+}
+
+/// One document in both panes, each at its own page: a script reads the page of the pane it
+/// runs in (the console's, the active one) and, started for the document and no pane, of the
+/// pane in front, not of whichever view of the document comes first.
+#[test]
+fn a_script_reads_the_view_state_of_its_own_pane() {
+    let mut h = harness(&["contract.pdf"]);
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Backslash);
+    h.run_steps(4);
+    let (first, second) = (0, 1);
+    assert_eq!(h.state().views[first].id, h.state().views[second].id, "one document");
+    h.state_mut().views[second].go_to_page(2);
+    h.run_steps(4);
+    assert_eq!((h.state().views[first].current, h.state().views[second].current), (0, 2));
+    let id = h.state().views[second].id;
+    let said = |h: &Harness<'static, PdfCraftApp>| h.state().js_console.log.last().cloned().unwrap_or_default();
+    for (active, page) in [(second, "2"), (first, "0")] {
+        h.state_mut().active = Some(active);
+        // The console runs in the active pane.
+        h.state_mut().js_console.input = "console.println('console ' + this.pageNum)".into();
+        h.state_mut().run_console();
+        assert!(h.state().js_console.log.iter().any(|l| l == &format!("console {page}")), "{:?}", h.state().js_console.log);
+        // A script started for the document alone reads the pane in front.
+        h.state_mut().run_button_script(id, "", "console.println('button ' + this.pageNum)");
+        wait(&mut h, "the button's script", |s| s.js_console.log.iter().any(|l| l.starts_with("button ")));
+        assert_eq!(said(&h), format!("button {page}"));
+        h.state_mut().js_console.log.clear();
+    }
+}
+
+/// Three pages.
+const THREE_PAGES: &[u8] = b"%PDF-1.7
+1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj
+2 0 obj << /Type /Pages /Kids [3 0 R 4 0 R 5 0 R] /Count 3 /MediaBox [0 0 300 400] >> endobj
+3 0 obj << /Type /Page /Parent 2 0 R >> endobj
+4 0 obj << /Type /Page /Parent 2 0 R >> endobj
+5 0 obj << /Type /Page /Parent 2 0 R >> endobj
+trailer << /Root 1 0 R >>
+%%EOF";
+
+/// One document in both panes, the second in front. What a script asks of the viewer is done in
+/// the pane it ran in, whose page and zoom it read, and the other pane is left alone.
+#[test]
+fn a_script_moves_the_pane_it_ran_in() {
+    let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_eframe(move |_cc| {
+        let mut app = PdfCraftApp::new();
+        app.run_inline = true;
+        app.set_option("language", "en").unwrap();
+        app.open_bytes("three.pdf", None, THREE_PAGES.to_vec()).unwrap();
+        app
+    });
+    h.run_steps(4);
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Backslash);
+    h.run_steps(4);
+    assert_eq!(places(&h), [Place::Main, Place::Second]);
+    let (first, second) = (0, 1);
+    assert_eq!(h.state().views[first].id, h.state().views[second].id, "one document");
+    h.state_mut().active = Some(second);
+    h.run_steps(2);
+    let before = h.state().views[first].zoom;
+    assert!((before - 1.25).abs() > 0.01, "the first pane's zoom is not the one the script asks for");
+    assert_eq!((h.state().views[first].current, h.state().views[second].current), (0, 0));
+    let state = |h: &Harness<'static, PdfCraftApp>, i: usize| (h.state().views[i].current, h.state().views[i].zoom);
+
+    // The console runs in the active pane, and what its script asks for is done there.
+    h.state_mut().active = Some(second);
+    h.state_mut().js_console.input = "this.pageNum = 2; this.zoom = 125;".into();
+    h.state_mut().run_console();
+    h.run_steps(4);
+    assert_eq!(state(&h, second), (2, 1.25), "the console's pane");
+    assert_eq!(state(&h, first), (0, before), "the other pane is where the reader left it");
+}

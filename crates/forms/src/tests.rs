@@ -1260,6 +1260,83 @@ fn thai_a_field_font_cannot_hold_is_drawn_from_the_thai_face() {
     }
 }
 
+/// #6822: Greek typed into a field whose font (Helvetica, WinAnsi) can't hold it is stored as typed
+/// (a UTF-16BE text string) and drawn from the bundled Inter face, beside the field's font, rather
+/// than as `?`: nothing is marked and other viewers aren't asked to redraw. Latin beside it stays
+/// in the field's font, and text WinAnsi holds is drawn in it alone, as before.
+#[test]
+fn greek_a_field_font_cannot_hold_is_drawn_from_the_bundled_face() {
+    let objs: Vec<String> = vec![
+        "<< /Type /Catalog /Pages 2 0 R /AcroForm 4 0 R >>".into(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 600 800] >>".into(),
+        "<< /Type /Page /Parent 2 0 R /Annots [6 0 R 7 0 R 8 0 R] >>".into(),
+        "<< /Fields [6 0 R 7 0 R 8 0 R] /DA (/Helv 0 Tf 0 g) /DR << /Font << /Helv 5 0 R >> >> >>".into(),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".into(),
+        "<< /Type /Annot /Subtype /Widget /FT /Tx /T (greek) /DA (/Helv 10 Tf 0 g) /Rect [50 700 250 720] /P 3 0 R >>".into(),
+        "<< /Type /Annot /Subtype /Widget /FT /Tx /T (mixed) /Ff 4096 /DA (/Helv 10 Tf 0 g) /Rect [50 600 350 660] /P 3 0 R >>".into(),
+        "<< /Type /Annot /Subtype /Widget /FT /Tx /T (western) /DA (/Helv 10 Tf 0 g) /Rect [50 500 250 520] /P 3 0 R >>".into(),
+    ];
+    let mut doc = document(&objs);
+    let greek = "Γειά σου";
+    let mixed = "Name: Γειά\nσου ok";
+    let western = "Café (±)";
+    set_value(&mut doc, "greek", &FieldValue::Text(greek.into())).unwrap();
+    set_value(&mut doc, "mixed", &FieldValue::Text(mixed.into())).unwrap();
+    set_value(&mut doc, "western", &FieldValue::Text(western.into())).unwrap();
+    let doc = reopen(&doc);
+    // The values, as typed: /V is UTF-16BE behind its byte order mark.
+    for (name, typed) in [("greek", greek), ("mixed", mixed), ("western", western)] {
+        let all = fields(&doc);
+        let f = field(&all, name);
+        assert_eq!(f.value, [typed]);
+        let v = doc.get(f.obj).as_dict().unwrap().get(b"V").unwrap().as_string().unwrap().bytes.clone();
+        let utf16: Vec<u8> = [0xFE, 0xFF].into_iter().chain(typed.encode_utf16().flat_map(u16::to_be_bytes)).collect();
+        assert_eq!(v, utf16, "{name}");
+    }
+    assert!(undrawn_fields(&doc).is_empty(), "{:?}", undrawn_fields(&doc));
+    assert!(!need_appearances(&doc), "no viewer needs to redraw what is drawn");
+    // The normal appearance's content and its font resources.
+    let drawn = |name: &str| {
+        let all = fields(&doc);
+        let w = &field(&all, name).widgets[0];
+        let wd = doc.get(w.obj).as_dict().unwrap().clone();
+        assert_eq!(pdfcraft_fonts::undrawn_mark(&wd), None, "{name}");
+        assert!(wd.get(b"DA").and_then(|o| o.as_string()).is_some_and(|s| s.to_text().starts_with("/Helv ")), "the /DA is kept");
+        let n = wd.get(b"AP").unwrap().as_dict().unwrap().reference(b"N").unwrap();
+        let Object::Stream(s) = &*doc.get(n) else { panic!() };
+        let fonts = s.dict.get(b"Resources").and_then(|r| r.as_dict()).and_then(|r| r.get(b"Font")).and_then(|f| f.as_dict()).unwrap().clone();
+        (s.decoded().unwrap(), fonts)
+    };
+    fn has(hay: &[u8], needle: &[u8]) -> bool {
+        hay.windows(needle.len()).any(|w| w == needle)
+    }
+    for name in ["greek", "mixed"] {
+        let (ap, fonts) = drawn(name);
+        assert!(!ap.contains(&b'?'), "{name}: {}", String::from_utf8_lossy(&ap));
+        let (key, font) = fonts.iter().find(|(k, _)| k.starts_with(b"PCLa")).expect("a font from the bundled face");
+        assert!(has(&ap, &[&b"/"[..], key.as_slice(), &b" "[..]].concat()), "{name} shows it");
+        let font = font.as_dict().unwrap();
+        assert_eq!(font.name(b"Subtype"), Some(&b"Type3"[..]));
+        let Object::Stream(cmap) = &*doc.get(font.reference(b"ToUnicode").unwrap()) else { panic!("ToUnicode is a stream object") };
+        let cmap = String::from_utf8_lossy(&cmap.decoded().unwrap()).into_owned();
+        assert!(cmap.contains("<03C3>") && cmap.contains("<03BF>") && cmap.contains("<03C5>"), "σου copies as typed: {cmap}");
+    }
+    let (greek_ap, _) = drawn("greek");
+    assert!(has(&greek_ap, b"( ) Tj"), "the space between the words is Helvetica's");
+    let (mixed_ap, _) = drawn("mixed");
+    assert!(has(&mixed_ap, b"(Name: ) Tj") && has(&mixed_ap, b"( ok) Tj"), "{}", String::from_utf8_lossy(&mixed_ap));
+    // Text WinAnsi holds: Helvetica alone, with the bytes it always had.
+    let (ap, fonts) = drawn("western");
+    assert_eq!(fonts.iter().map(|(k, _)| k.clone()).collect::<Vec<_>>(), [b"Helv".to_vec()]);
+    let shown = [pdfcraft_fonts::literal(&pdfcraft_fonts::win_ansi(western)), b" Tj".to_vec()].concat();
+    assert!(has(&ap, &shown), "{}", String::from_utf8_lossy(&ap));
+    // A character the bundled face lacks is still drawn as `?` and reported, beside drawn Greek.
+    let mut doc = doc;
+    set_value(&mut doc, "greek", &FieldValue::Text("Γειά 北".into())).unwrap();
+    assert_eq!(undrawn_fields(&doc), [("greek".to_string(), '北')]);
+    assert!(need_appearances(&doc));
+}
+
 /// A document that declares PDF/A can't ask other viewers to redraw its fields (PDF/A forbids
 /// `/NeedAppearances`): the value is still kept and its widget marked, and the flag stays off.
 #[test]
@@ -4317,6 +4394,132 @@ fn document_scripts_read_each_name_tree_node_once() {
 }
 
 #[test]
+fn detection_names_check_boxes_from_the_nearer_neighbouring_label() {
+    use crate::detect::*;
+    let w = |t: &str, x0: f64, y0: f64, x1: f64| Word { text: t.into(), rect: [x0, y0, x1, y0 + 10.0] };
+    let names_of = |words: &[Word], boxes: &[[f64; 4]]| -> Vec<String> {
+        detect(words, &Shapes { boxes: boxes.to_vec(), rules: Vec::new() }, &[], &[])
+            .into_iter()
+            .map(|c| {
+                assert_eq!(c.kind, Kind::CheckBox);
+                c.name
+            })
+            .collect()
+    };
+
+    // #2943: "Monsieur [box]   Madame [box]" — each label ends ~4-5 pt before its box, while
+    // the next label begins 23 pt after the first box. Drawing order does not change the names.
+    let french_words = [w("Monsieur", 100.0, 532.0, 141.0), w("Madame", 180.0, 532.0, 218.0)];
+    let french_boxes = [[146.0, 532.0, 157.0, 542.0], [222.0, 532.0, 233.0, 542.0]];
+    assert_eq!(names_of(&french_words, &french_boxes), ["Monsieur", "Madame"]);
+    assert_eq!(names_of(&french_words, &[french_boxes[1], french_boxes[0]]), ["Monsieur", "Madame"]);
+
+    // Two filers on the same form ("Monsieur [ ] Madame [ ]" repeated) number the second pair.
+    let two_filers_words =
+        [w("Monsieur", 100.0, 532.0, 141.0), w("Madame", 180.0, 532.0, 218.0), w("Monsieur", 320.0, 532.0, 361.0), w("Madame", 400.0, 532.0, 438.0)];
+    let two_filers_boxes = [[146.0, 532.0, 157.0, 542.0], [222.0, 532.0, 233.0, 542.0], [366.0, 532.0, 377.0, 542.0], [442.0, 532.0, 453.0, 542.0]];
+    assert_eq!(names_of(&two_filers_words, &two_filers_boxes), ["Monsieur", "Madame", "Monsieur2", "Madame2"]);
+
+    // Even with equal 5 pt gaps ("Label [ ] Label [ ]" vs "[ ] Label [ ] Label"), each box pairs
+    // with its own neighbour rather than leaving an outer box or label orphaned.
+    let tight_left_words = [w("Monsieur", 100.0, 400.0, 140.0), w("Madame", 160.0, 400.0, 200.0)];
+    let tight_left_boxes = [[145.0, 400.0, 155.0, 410.0], [205.0, 400.0, 215.0, 410.0]];
+    assert_eq!(names_of(&tight_left_words, &tight_left_boxes), ["Monsieur", "Madame"]);
+
+    let tight_right_words = [w("Monsieur", 115.0, 400.0, 155.0), w("Madame", 175.0, 400.0, 215.0)];
+    let tight_right_boxes = [[100.0, 400.0, 110.0, 410.0], [160.0, 400.0, 170.0, 410.0]];
+    assert_eq!(names_of(&tight_right_words, &tight_right_boxes), ["Monsieur", "Madame"]);
+
+    // An unlabelled box does not steal a label that sits closer to the adjacent box.
+    assert_eq!(names_of(&[w("Madame", 180.0, 532.0, 218.0)], &french_boxes), ["Check Box1", "Madame"]);
+    assert_eq!(
+        names_of(&[w("Monsieur", 115.0, 400.0, 155.0)], &[[100.0, 400.0, 110.0, 410.0], [178.0, 400.0, 188.0, 410.0]]),
+        ["Monsieur", "Check Box1"]
+    );
+
+    // Deliberate ambiguity: "[ ] 4pt Yes 3pt [ ] No" gives Yes to the closer box.
+    assert_eq!(
+        names_of(&[w("Yes", 114.0, 400.0, 134.0), w("No", 151.0, 400.0, 166.0)], &[[100.0, 400.0, 110.0, 410.0], [137.0, 400.0, 147.0, 410.0]]),
+        ["Check Box1", "Yes"]
+    );
+
+    // A row heading ending with a colon ("Status: [ ] Single [ ] Married" or French
+    // "Civilité : Monsieur [ ] Madame [ ]") does not beat or merge into the option label,
+    // while a standalone "Married: [ ]" or "Date of birth : [ ]" still uses its prompt.
+    let prompt_words = [w("Status:", 50.0, 300.0, 96.0), w("Single", 115.0, 300.0, 145.0), w("Married", 185.0, 300.0, 225.0)];
+    let prompt_boxes = [[100.0, 300.0, 110.0, 310.0], [170.0, 300.0, 180.0, 310.0]];
+    assert_eq!(names_of(&prompt_words, &prompt_boxes), ["Single", "Married"]);
+    let civilite_words =
+        [w("Civilité", 30.0, 532.0, 72.0), w(":", 75.0, 532.0, 78.0), w("Monsieur", 100.0, 532.0, 141.0), w("Madame", 180.0, 532.0, 218.0)];
+    assert_eq!(names_of(&civilite_words, &french_boxes), ["Monsieur", "Madame"]);
+    assert_eq!(names_of(&[w("Married:", 50.0, 300.0, 95.0)], &[[100.0, 300.0, 110.0, 310.0]]), ["Married"]);
+    assert_eq!(
+        names_of(
+            &[w("Date", 30.0, 300.0, 52.0), w("of", 55.0, 300.0, 65.0), w("birth", 68.0, 300.0, 90.0), w(":", 92.0, 300.0, 95.0)],
+            &[[100.0, 300.0, 110.0, 310.0]]
+        ),
+        ["Date of birth"]
+    );
+
+    // "[ ] Oui   Non [ ]" with an 18 pt gap between "Oui" and "Non" splits the two labels
+    // between their respective boxes instead of merging "Oui Non".
+    let mixed_words = [w("Oui", 115.0, 300.0, 135.0), w("Non", 153.0, 300.0, 175.0)];
+    let mixed_boxes = [[100.0, 300.0, 110.0, 310.0], [180.0, 300.0, 190.0, 310.0]];
+    assert_eq!(names_of(&mixed_words, &mixed_boxes), ["Oui", "Non"]);
+
+    // An existing check-box widget still claims its own label so a neighbouring unlabelled box
+    // does not steal it.
+    let existing = [[100.0, 400.0, 110.0, 410.0]];
+    let remaining =
+        detect(&[w("Monsieur", 115.0, 400.0, 155.0)], &Shapes { boxes: vec![[178.0, 400.0, 188.0, 410.0]], rules: Vec::new() }, &existing, &[]);
+    assert_eq!(remaining.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["Check Box1"]);
+
+    // A stray punctuation token right after the first box does not pull the next box's label in.
+    assert_eq!(names_of(&[w(".", 158.0, 532.0, 160.0), w("Madame", 180.0, 532.0, 218.0)], &french_boxes), ["Check Box1", "Madame"]);
+}
+
+/// A hostile vector page can contain arbitrarily many small squares; detection must not run
+/// pairwise comb/overlap/neighbor work on all of them, nor cubic default-name lookup.
+#[test]
+fn detection_bounds_many_small_squares_before_pairwise_work() {
+    use crate::detect::*;
+    let boxes = (0..MAX_DETECTION_BOXES * 50)
+        .map(|i| {
+            let x = (i % 100) as f64 * 30.0;
+            let y = (i / 100) as f64 * 30.0;
+            [x, y, x + 10.0, y + 10.0]
+        })
+        .collect();
+    let shapes = Shapes { boxes, rules: Vec::new() };
+    let found = detect(&[], &shapes, &[], &["Check Box1".into(), "Check Box3".into()]);
+    assert_eq!(found.len(), MAX_DETECTION_BOXES);
+    assert!(found.iter().all(|c| c.kind == Kind::CheckBox));
+    assert_eq!(found.first().unwrap().name, "Check Box2");
+    assert_eq!(found.get(1).unwrap().name, "Check Box4");
+    assert_eq!(found.last().unwrap().name, format!("Check Box{}", MAX_DETECTION_BOXES + 2));
+    assert_eq!(found.iter().map(|c| &c.name).collect::<std::collections::HashSet<_>>().len(), found.len());
+    let prefix = Shapes { boxes: shapes.boxes.iter().take(MAX_DETECTION_BOXES).copied().collect(), rules: Vec::new() };
+    assert_eq!(found, detect(&[], &prefix, &[], &["Check Box1".into(), "Check Box3".into()]));
+}
+
+#[test]
+fn detection_box_budget_counts_rejected_inputs_and_keeps_existing_exclusions() {
+    use crate::detect::*;
+    let first = [0.0, 0.0, 10.0, 10.0];
+    let last = [30.0, 0.0, 40.0, 10.0];
+    // The final input at the limit is included; the next is not, even if earlier inputs are
+    // duplicates. A later input higher on the page stays outside the budget despite reading first.
+    let mut boxes = vec![first; MAX_DETECTION_BOXES - 1];
+    boxes.push(last);
+    boxes.push([60.0, 30.0, 70.0, 40.0]);
+    let shapes = Shapes { boxes, rules: Vec::new() };
+    assert_eq!(detect(&[], &shapes, &[], &[]).iter().map(|c| c.rect).collect::<Vec<_>>(), [first, last]);
+    let mut existing = vec![[90.0, 0.0, 100.0, 10.0]; MAX_DETECTION_BOXES];
+    existing.push(last);
+    assert_eq!(detect(&[], &shapes, &existing, &[]).iter().map(|c| c.rect).collect::<Vec<_>>(), [first]);
+}
+
+#[test]
 fn name_tree_nodes_sharing_one_long_kids_array_queue_it_a_bounded_number_of_times() {
     // 10,000 nodes share one /Kids array of 210,001 entries: the leaf, every node, and the leaf
     // 200,000 times more. Queuing that array once per node would hold two billion entries.
@@ -6098,7 +6301,8 @@ fn set_values_reads_the_form_once_not_per_value() {
     let before = form_reads();
     assert!(set_values(&mut doc, &again).unwrap().iter().all(Result::is_ok));
     let reads = form_reads() - before;
-    assert_eq!(reads, 3, "one to fill, one when f0 comes again, one to recalculate");
+    // Filling starts from the reading the check above made, nothing having changed since.
+    assert_eq!(reads, 2, "one when f0 comes again, one to recalculate");
 }
 
 /// Redrawing every field of a large form reads the form once, not once per field: a laid out XFA
@@ -6127,6 +6331,45 @@ fn redraw_fields_reads_the_form_once_however_many_fields_it_holds() {
         assert!((1..n).all(|i| has_ap(&format!("f{i}"))), "{n} fields");
         assert!(ap(&doc, &field(&all, &format!("f{}", n - 1)).widgets[0]).contains(&format!("(v{})", n - 1)));
     }
+}
+
+/// The fields of a document that has not changed since they were last read are not read again,
+/// and any change, a clone's state or another document reads afresh: a form edit reads them in
+/// several steps, most with nothing changed in between.
+#[test]
+fn fields_are_read_again_only_after_the_document_changes() {
+    let objs: Vec<String> = vec![
+        "<< /Type /Catalog /Pages 2 0 R /AcroForm 4 0 R >>".into(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 600 800] >>".into(),
+        "<< /Type /Page /Parent 2 0 R /Annots [5 0 R] >>".into(),
+        "<< /Fields [5 0 R] /DA (/Helv 10 Tf 0 g) >>".into(),
+        "<< /Type /Annot /Subtype /Widget /FT /Tx /T (name) /V (old) /Rect [50 10 250 30] /P 3 0 R >>".into(),
+    ];
+    let value = |doc: &Document| field(&fields(doc), "name").value.clone();
+    let mut doc = document(&objs);
+    let before = form_reads();
+    assert_eq!(value(&doc), ["old"]);
+    assert_eq!(value(&doc), ["old"]);
+    assert_eq!(fields_with_adopted(&doc).items, fields(&doc));
+    assert_eq!(form_reads() - before, 1, "nothing changed: read once");
+    let unchanged = doc.clone();
+    doc.update_dict(ObjRef::new(5, 0), |d| d.set(b"V".to_vec(), Object::String(PdfString::text("new")))).unwrap();
+    let before = form_reads();
+    assert_eq!(value(&doc), ["new"], "an edit is read");
+    assert_eq!(value(&unchanged), ["old"], "a copy kept from before it is read as it is");
+    assert_eq!(value(&doc), ["new"]);
+    assert_eq!(form_reads() - before, 3);
+    // An object another field's value refers to counts as a change too.
+    let r = doc.add(Object::String(PdfString::text("indirect")));
+    doc.update_dict(ObjRef::new(5, 0), |d| d.set(b"V".to_vec(), Object::Ref(r))).unwrap();
+    assert_eq!(value(&doc), ["indirect"]);
+    doc.set(r, Object::String(PdfString::text("changed in place")));
+    assert_eq!(value(&doc), ["changed in place"]);
+    // Another document with the same bytes is read, not given this one's fields.
+    let other = document(&objs);
+    let before = form_reads();
+    assert_eq!(value(&other), ["old"]);
+    assert_eq!(form_reads() - before, 1);
 }
 
 /// A radio group `size` with the buttons Small (on), Medium and Large, a per-widget `/Opt`, and
@@ -7495,4 +7738,208 @@ fn simple_calculation_counts_the_first_value_of_a_multiple_selection_list() {
     assert_eq!(field(&fields(&doc), "picks").value, ["4", "6"]);
     recalculate(&mut doc).unwrap();
     assert_eq!(field(&fields(&doc), "total").value, ["4"]);
+}
+
+/// The list of document scripts is read however deep it is nested, and edited no deeper than
+/// name trees are. A script below that was reported removed and was still listed (and run),
+/// and replacing it added a second script of its name. Both are refused, and the tree stays.
+#[test]
+fn a_document_script_nested_deeper_than_the_edit_goes_is_not_reported_changed() {
+    let mut objs = vec![
+        "<< /Type /Catalog /Pages 2 0 R /Names << /JavaScript 5 0 R >> >>".to_string(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 100 100] >>".into(),
+        "<< /Type /Page /Parent 2 0 R >>".into(),
+        "<< /S /JavaScript /JS (var deep = 1;) >>".into(),
+    ];
+    // Objects 5 to 44: forty branches, each the only kid of the one before; 45 is the leaf.
+    for n in 5..45 {
+        objs.push(format!("<< /Kids [{} 0 R] >>", n + 1));
+    }
+    objs.push("<< /Limits [(deep) (deep)] /Names [(deep) 4 0 R] >>".into());
+    let mut doc = document(&objs);
+    let listed = |doc: &Document| document_scripts_named(doc);
+    assert_eq!(listed(&doc), [("deep".to_string(), "var deep = 1;".to_string())]);
+    for js in [None, Some("var other = 2;")] {
+        let refused = set_document_script(&mut doc, "deep", js).unwrap_err();
+        assert!(matches!(&refused, FormError::Invalid(why) if why.contains("nested too deep")), "{refused:?}");
+        assert_eq!(listed(&doc), [("deep".to_string(), "var deep = 1;".to_string())]);
+        assert!(!doc.is_modified());
+    }
+    // Another script still goes into the tree: by the root's own pairs it has a place.
+    assert!(set_document_script(&mut doc, "other", None).is_ok());
+}
+
+/// Setting a document script wrote the `/JavaScript` tree again as one leaf, in a name
+/// dictionary written into the catalog: the tree's nodes, the keys of their own and the
+/// reference to the name dictionary were gone, and a tree of more than one node was refused
+/// outright. The old script's pair now leaves its leaf and the new one goes into the leaf its
+/// name belongs to; nothing else of the tree is written.
+#[test]
+fn a_document_script_is_set_in_the_tree_as_it_stands() {
+    let objs = [
+        "<< /Type /Catalog /Pages 2 0 R /Names 4 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 100 100] >>",
+        "<< /Type /Page /Parent 2 0 R >>",
+        "<< /JavaScript 5 0 R /Dests 12 0 R >>",
+        "<< /Kids [6 0 R 7 0 R] /Vendor (root) >>",
+        "<< /Limits [(alpha) (delta)] /Kids [8 0 R] /Vendor (branch) >>",
+        "<< /Limits [(mid) (omega)] /Names [(mid) 10 0 R (omega) 11 0 R] /Vendor (right) >>",
+        "<< /Limits [(alpha) (delta)] /Names [(alpha) 9 0 R (delta) 9 0 R] /Vendor (left) >>",
+        "<< /S /JavaScript /JS (var a = 1;) >>",
+        "<< /S /JavaScript /JS (var m = 1;) >>",
+        "<< /S /JavaScript /JS (var o = 1;) >>",
+        "<< /Names [(somewhere) [3 0 R /Fit]] >>",
+    ]
+    .map(String::from);
+    let mut doc = document(&objs);
+    let node = |doc: &Document, n: u32| doc.get(ObjRef::new(n, 0)).as_dict().cloned().unwrap();
+    let texts = |o: Option<&Object>| -> Vec<String> {
+        o.and_then(Object::as_array).map(|a| a.iter().filter_map(|s| s.as_string().map(PdfString::to_text)).collect()).unwrap_or_default()
+    };
+    let names = |doc: &Document| -> Vec<String> { document_scripts_named(doc).into_iter().map(|(name, _)| name).collect() };
+    let untouched = |doc: &Document| {
+        assert_eq!(node(doc, 1).reference(b"Names"), Some(ObjRef::new(4, 0)), "the name dictionary is still referred to");
+        assert_eq!((node(doc, 4).reference(b"JavaScript"), node(doc, 4).reference(b"Dests")), (Some(ObjRef::new(5, 0)), Some(ObjRef::new(12, 0))));
+        assert_eq!(
+            [5, 6, 7, 8].map(|n| texts(Some(&Object::Array(vec![node(doc, n).get(b"Vendor").cloned().unwrap()])))),
+            [["root"], ["branch"], ["right"], ["left"]]
+        );
+        assert!(!node(doc, 5).contains(b"Limits"));
+    };
+    // A new first script, a new last one, one between two leaves, and one that replaces.
+    set_document_script(&mut doc, "aardvark", Some("var first = 1;")).unwrap();
+    set_document_script(&mut doc, "zulu", Some("var last = 1;")).unwrap();
+    set_document_script(&mut doc, "echo", Some("var between = 1;")).unwrap();
+    set_document_script(&mut doc, "mid", Some("var m = 2;")).unwrap();
+    untouched(&doc);
+    assert_eq!(names(&doc), ["aardvark", "alpha", "delta", "echo", "mid", "omega", "zulu"]);
+    assert_eq!(document_scripts_named(&doc).iter().find(|(n, _)| n == "mid").map(|(_, js)| js.as_str()), Some("var m = 2;"));
+    // `mid` left the right leaf and, lying between the two, went to the end of the left one.
+    assert_eq!(texts(node(&doc, 8).get(b"Limits")), ["aardvark", "mid"]);
+    assert_eq!(texts(node(&doc, 6).get(b"Limits")), ["aardvark", "mid"]);
+    assert_eq!(texts(node(&doc, 7).get(b"Limits")), ["omega", "zulu"]);
+    // Removing: the first of the tree, the last, and then a whole leaf.
+    for name in ["aardvark", "zulu", "mid", "omega"] {
+        set_document_script(&mut doc, name, None).unwrap();
+    }
+    untouched(&doc);
+    assert_eq!(names(&reopen(&doc)), ["alpha", "delta", "echo"]);
+    assert_eq!(texts(node(&doc, 6).get(b"Limits")), ["alpha", "echo"]);
+    assert_eq!(
+        (texts(node(&doc, 7).get(b"Limits")), texts(node(&doc, 7).get(b"Names"))),
+        (Vec::new(), Vec::new()),
+        "the emptied leaf states no limits"
+    );
+    // A tree with no place for the name keeps the script it has.
+    let mut odd = objs.clone();
+    odd[7] = "<< /Limits [(alpha) (delta)] /Names [(alpha) 9 0 R /Odd 9 0 R (delta) 9 0 R] >>".into();
+    let mut doc = document(&odd);
+    let before = node(&doc, 8);
+    let refused = set_document_script(&mut doc, "alpha", Some("var changed = 1;")).unwrap_err();
+    assert!(matches!(&refused, FormError::Invalid(why) if why.contains("can't be added")), "{refused:?}");
+    assert_eq!(node(&doc, 8), before);
+    assert_eq!(document_scripts_named(&doc).iter().find(|(n, _)| n == "alpha").map(|(_, js)| js.as_str()), Some("var a = 1;"));
+}
+
+/// A password says so wherever it goes: no error, and no `Debug` of the value, says it; and only
+/// a field that is a password field when it is written takes it, whatever it was before.
+#[test]
+fn a_password_is_put_into_a_password_field_alone_and_never_said() {
+    use crate::{Secret, set_value};
+    const SECRET: &str = "hunter\"2";
+    let form = || {
+        let tx = |name: &str, ff: u32, more: &str, y: i64| {
+            format!("<< /Type /Annot /Subtype /Widget /FT /Tx /Ff {ff} /T ({name}) /Rect [50 {y} 150 {}] /P 3 0 R {more} >>", y + 20)
+        };
+        let keystroke = "/AA << /K << /S /JavaScript /JS (AFNumber_Keystroke\\(2, 0, 0, 0, \"\", true\\);) >> /F << /S /JavaScript /JS (AFNumber_Format\\(2, 0, 0, 0, \"\", true\\);) >> >>";
+        document(&[
+            "<< /Type /Catalog /Pages 2 0 R /AcroForm 4 0 R >>".into(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 600 800] >>".into(),
+            "<< /Type /Page /Parent 2 0 R /Annots [5 0 R 6 0 R 7 0 R 8 0 R 9 0 R 10 0 R 11 0 R 12 0 R] >>".into(),
+            "<< /Fields [5 0 R 6 0 R 7 0 R 8 0 R 9 0 R 10 0 R 11 0 R 12 0 R] /DA (/Helv 0 Tf 0 g) >>".into(),
+            tx("pin", flags::PASSWORD, "", 700),
+            tx("plain", 0, "", 670),
+            tx("short", flags::PASSWORD, "/MaxLen 3", 640),
+            tx("number", flags::PASSWORD, keystroke, 610),
+            tx("twins", flags::PASSWORD, "", 580),
+            tx("twins", 0, "", 550),
+            "<< /Type /Annot /Subtype /Widget /FT /Sig /T (sig) /Rect [50 500 150 520] /P 3 0 R >>".into(),
+            "<< /Type /Annot /Subtype /Widget /FT /Ch /Ff 131072 /T (combo) /Opt [(a)] /Rect [50 470 150 490] /P 3 0 R >>".into(),
+        ])
+    };
+    let secret = FieldValue::Secret(Secret::new(SECRET));
+    assert_eq!(format!("{secret:?}"), "Secret(Secret(…))");
+    let mut doc = form();
+    set_value(&mut doc, "pin", &secret).unwrap();
+    assert_eq!(field(&fields(&doc), "pin").value, [SECRET]);
+    for name in ["plain", "short", "number", "twins", "sig", "combo", "missing"] {
+        let mut doc = form();
+        let Err(e) = set_value(&mut doc, name, &secret) else { panic!("{name} took it") };
+        for said in [e.to_string(), format!("{e:?}")] {
+            assert!(!said.contains("hunter"), "{name}: {said}");
+        }
+        assert!(fields(&doc).iter().all(|f| f.value.is_empty()), "{name}");
+    }
+    // A text given as plain text (a form data file's) is not said either when a password field
+    // refuses it, and a script's own words are kept when they don't show it.
+    struct Refuse(&'static str);
+    impl crate::Scripts for Refuse {
+        fn run(&mut self, _: crate::FieldEvent, _: &str, _: &Field, value: &str, _: &[Field], _: &Document) -> crate::ScriptResult {
+            crate::ScriptResult { rc: false, value: value.into(), value_set: false, changes: Vec::new(), message: Some(self.0.into()) }
+        }
+    }
+    let refused = |words: &'static str| {
+        let mut doc = document(&[
+            "<< /Type /Catalog /Pages 2 0 R /AcroForm 4 0 R >>".into(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 600 800] >>".into(),
+            "<< /Type /Page /Parent 2 0 R /Annots [5 0 R] >>".into(),
+            "<< /Fields [5 0 R] /DA (/Helv 0 Tf 0 g) >>".into(),
+            "<< /Type /Annot /Subtype /Widget /FT /Tx /Ff 8192 /T (pin) /Rect [50 700 150 720] /P 3 0 R /AA << /V << /S /JavaScript /JS (no) >> >> >>".into(),
+        ]);
+        crate::set_value_with(&mut doc, "pin", &FieldValue::Text("hunter2".into()), &mut Refuse(words)).unwrap_err().to_string()
+    };
+    assert_eq!(refused("Four digits, please"), "Four digits, please");
+    assert_eq!(refused("hunter2 is no PIN"), "\"pin\" doesn't take what was typed");
+}
+
+/// Script changes to every field of a large form (the document scripts' reset) find each field
+/// by its name, not by a scan of the form per change.
+#[test]
+fn script_changes_to_a_large_form_look_each_field_up() {
+    let n = 20_000usize;
+    let mut doc = Document::new_empty();
+    let pages = doc.get(doc.root().unwrap()).as_dict().unwrap().reference(b"Pages").unwrap();
+    let mut page = pdfcraft_cos::Dict::new();
+    page.set(b"Type".to_vec(), Object::name("Page"));
+    page.set(b"Parent".to_vec(), Object::Ref(pages));
+    page.set(b"MediaBox".to_vec(), Object::Array(vec![0.into(), 0.into(), 600.into(), 800.into()]));
+    let page = doc.add(page);
+    doc.update_dict(pages, |d| {
+        d.set(b"Count".to_vec(), Object::Int(1));
+        d.set(b"Kids".to_vec(), Object::Array(vec![Object::Ref(page)]));
+    })
+    .unwrap();
+    let widgets: Vec<Object> = (0..n)
+        .map(|i| {
+            let mut w = pdfcraft_cos::Dict::new();
+            w.set(b"Type".to_vec(), Object::name("Annot"));
+            w.set(b"Subtype".to_vec(), Object::name("Widget"));
+            w.set(b"FT".to_vec(), Object::name("Tx"));
+            w.set(b"T".to_vec(), pdfcraft_cos::PdfString::text(&format!("f{i}")));
+            w.set(b"Rect".to_vec(), Object::Array(vec![0.into(), 0.into(), 10.into(), 10.into()]));
+            w.set(b"P".to_vec(), Object::Ref(page));
+            Object::Ref(doc.add(w))
+        })
+        .collect();
+    let mut form = pdfcraft_cos::Dict::new();
+    form.set(b"Fields".to_vec(), Object::Array(widgets));
+    let root = doc.root().unwrap();
+    doc.update_dict(root, |d| d.set(b"AcroForm".to_vec(), Object::Dict(form))).unwrap();
+    let changes: Vec<FieldChange> =
+        (0..n).rev().map(|i| FieldChange { name: format!("f{i}"), read_only: Some(true), ..Default::default() }).collect();
+    scripting::FIELDS_LOOKED_AT.with(|c| c.set(0));
+    scripting::apply_changes(&mut doc, &changes, "", None, &mut NoScripts).unwrap();
+    let looked = scripting::FIELDS_LOOKED_AT.with(std::cell::Cell::get);
+    assert!(looked <= 2 * n, "{looked} fields looked at for {n} changes");
+    assert!(fields(&doc).iter().all(Field::read_only));
 }

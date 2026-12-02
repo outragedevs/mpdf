@@ -28,6 +28,7 @@ pub use copy_image::{PagePicture, picture_at};
 pub mod dates;
 mod document;
 mod edit;
+mod edit_follow;
 mod error;
 pub mod export;
 pub mod field_table;
@@ -44,14 +45,17 @@ mod open;
 pub mod open_parameters;
 pub mod optimizer;
 mod page_filter;
+mod page_record;
 mod pictures;
 pub mod print_raster;
 pub mod printcheck;
 mod protection;
+mod rename;
 mod rich_copy;
 pub mod scan_clean;
 mod scan_colours;
 mod scan_fields;
+mod script_view;
 mod session;
 pub mod signature_image;
 pub mod signature_scan;
@@ -106,9 +110,10 @@ pub use pdfcraft_edit::{
 };
 pub use pdfcraft_forms::{
     BorderStyle, CalculatedField, CalculationIssue, CalculationOrder, CheckStyle, Field as FormField, FieldAction, FieldChange, FieldFont,
-    FieldKind as FormFieldKind, FieldProps, FieldValue, Look as FieldLook, LookPatch as FieldLookPatch, NewField, TabOrder, Trigger as FieldTrigger,
-    Widget as FormWidget, af as form_scripts, appearance as form_appearance, appearance::auto_text_size_by as field_auto_text_size_by,
-    appearance::comb_auto_text_size as field_comb_auto_text_size, calculations_changed as form_calculations_changed, flags as field_flags,
+    FieldKind as FormFieldKind, FieldProps, FieldValue, Look as FieldLook, LookPatch as FieldLookPatch, NewField, Secret, TabOrder,
+    Trigger as FieldTrigger, Widget as FormWidget, af as form_scripts, appearance as form_appearance,
+    appearance::auto_text_size_by as field_auto_text_size_by, appearance::comb_auto_text_size as field_comb_auto_text_size,
+    calculations_changed as form_calculations_changed, flags as field_flags,
 };
 
 pub use pdfcraft_a11y as a11y;
@@ -157,16 +162,19 @@ use document::page_runs;
 pub use document::{Document, EditNotice, TextNotice, display_bytes_for, render_password_for};
 use document::{carry_verdict_marks, display_bytes, info_fields, recovered_render_password, same_pages, shown_under_redactions, undrawn_notices};
 pub use edit::{BATCH_LABELS, EDIT_LABELS, Edit};
+pub use edit_follow::TypedAt;
 pub use error::{EditError, SourceProblem};
 pub use fill_sign::{displayed_offset, text_box_at, typed_signature_graphic, typed_signature_shape};
 pub use history::Label;
 use layers::{apply_layer_state, print_layer_states, print_preview_layers, set_default_layer_state, use_layer_choices};
 pub use open::{OpenContext, PreparedDocument};
 pub use page_filter::{PageOrientation, PageParity, filter_pages};
+pub use page_record::{PagePlaces, PageRecord};
 pub use pictures::{MarkFile, check_picture, image_dimensions};
 use pictures::{embed_image, fit_picture, mark_source, model_poster};
 use protection::unrestricted;
 pub use protection::{Changes, Printing, Protection, SecuritySummary};
+pub use rename::{InvalidName, RenameError, RenameFailure, kept_extension, new_file_name, rename_target};
 pub use session::Session;
 pub use sources::{CombineSource, Combined, combine_source_check, office_to_pdf, source_page_count};
 use sources::{open_source, open_source_with};
@@ -194,7 +202,7 @@ use doc_state::{LOW_RESOLUTION_PRINT_DPI, render_threads, renderer_password, sig
 /// The configuration of the pool that draws the viewer: the document's own, plus installed CJK
 /// fonts for fonts a PDF does not embed (`pdfcraft_render::RenderConfig::system_fonts`). Exports,
 /// printing, OCR and automation use the document configuration itself, so nothing drawn with an
-/// installed font is saved or printed (AGENTS.md §1.2, §1.4).
+/// installed font is saved or printed (licences.md; docs/development.md "Fonts and attribution").
 fn display_config(config: &pdfcraft_render::RenderConfig) -> pdfcraft_render::RenderConfig {
     config.clone().on_screen()
 }
@@ -204,5 +212,9 @@ pub const MAX_STAMP_LINE: usize = 200;
 
 #[cfg(test)]
 mod document_actions_tests;
+#[cfg(test)]
+mod link_javascript_tests;
+#[cfg(test)]
+mod page_label_tests;
 #[cfg(test)]
 mod tests;

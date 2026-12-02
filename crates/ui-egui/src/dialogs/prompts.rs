@@ -74,6 +74,10 @@ pub(crate) fn save_prompt_key(ctx: &egui::Context, chosen: &mut PromptButton) ->
 /// "Save changes?" when closing a tab or quitting with unsaved edits.
 pub(super) fn save_prompt(app: &mut PdfCraftApp, ctx: &egui::Context) {
     let Some(req) = app.close_request else { return };
+    if let Some(asked) = app.loose_texts_of(req) {
+        loose_texts_prompt(app, ctx, &asked.texts);
+        return;
+    }
     let index = match req {
         CloseRequest::Tab(id) => app.asking_tab(id),
         CloseRequest::Quit | CloseRequest::All => app.first_dirty(),
@@ -116,6 +120,61 @@ pub(super) fn save_prompt(app: &mut PdfCraftApp, ctx: &egui::Context) {
             }
             ui.add_space(24.0);
             if widgets::pill_button_marked(ui, tl!("Don't save"), false, chosen == PromptButton::DontSave).clicked() {
+                choice = Some(Some(false));
+            }
+        });
+    });
+    if choice.is_none() && modal.should_close() {
+        choice = Some(None);
+    }
+    if let Some(c) = choice {
+        app.resolve_close(ctx, c);
+    }
+}
+
+/// Before "Save changes?": text the close would lose that is in no document
+/// (`crate::editing::loose`). Its buttons stand where that question's do, and have its keys: copying is
+/// the choice Enter makes.
+fn loose_texts_prompt(app: &mut PdfCraftApp, ctx: &egui::Context, texts: &[String]) {
+    /// As many texts as are quoted, and as much of each; Copy takes all of them.
+    const SHOWN: usize = 5;
+    const CHARS: usize = 120;
+    let t = Tokens::get(ctx);
+    let mut choice: Option<Option<bool>> = None;
+    let modal = widgets::show_modal(ctx, "loose_texts_prompt", |ui| {
+        ui.set_width(460.0);
+        ui.horizontal(|ui| {
+            ui.add(crate::icons::image("triangle-alert", 22.0, t.accent));
+            ui.add(egui::Label::new(egui::RichText::new(tl!("Text you typed is not in any document")).font(theme::semibold(16.0))).wrap());
+        });
+        ui.add_space(6.0);
+        ui.label(
+            egui::RichText::new(tl!("Closing would lose it. It can't be saved with a document or recovered later: copy it, or discard it."))
+                .color(t.text_muted),
+        );
+        for text in texts.iter().take(SHOWN) {
+            let mut quoted: String = text.chars().take(CHARS).collect();
+            if quoted.len() < text.len() {
+                quoted.push('…');
+            }
+            ui.add_space(4.0);
+            ui.add(egui::Label::new(format!("“{quoted}”")).wrap());
+        }
+        if let Some(more) = texts.len().checked_sub(SHOWN).filter(|n| *n > 0) {
+            ui.add_space(4.0);
+            ui.label(crate::i18n::fmt(tl!("and {n} more"), &[("n", &more.to_string())]));
+        }
+        ui.add_space(14.0);
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let chosen = app.save_prompt_button;
+            if widgets::pill_button_marked(ui, tl!("Copy and close"), true, chosen == PromptButton::Save).clicked() {
+                choice = Some(Some(true));
+            }
+            if widgets::pill_button_marked(ui, tl!("Cancel"), false, chosen == PromptButton::Cancel).clicked() {
+                choice = Some(None);
+            }
+            ui.add_space(24.0);
+            if widgets::pill_button_marked(ui, tl!("Discard text"), false, chosen == PromptButton::DontSave).clicked() {
                 choice = Some(Some(false));
             }
         });

@@ -49,6 +49,7 @@ pub use edit_text_ui::{CropMode, DragTarget, ImageDrag, ImageHandle, ImageSelect
 mod editing;
 mod home;
 mod hotbar;
+mod page_moves;
 mod panels;
 pub mod panes;
 pub use print_ui::{
@@ -85,6 +86,7 @@ mod persist;
 mod platform;
 #[cfg(not(target_arch = "wasm32"))]
 mod script_dialog;
+mod script_pane;
 mod state;
 mod tools;
 mod workflows;
@@ -119,6 +121,7 @@ use dialogs::pageboxes;
 use dialogs::palette;
 use dialogs::printer_marks_ui;
 use dialogs::protect;
+use dialogs::rename_ui;
 use dialogs::standards_ui;
 use dialogs::word_count_ui;
 pub use home::folders_ui;
@@ -297,6 +300,38 @@ struct PendingDestination {
     receiver: std::sync::mpsc::Receiver<Option<(usize, pdfcraft_render::DestView)>>,
 }
 
+/// What Apply redactions did to a document since its last save, which decides the name Save
+/// proposes and whether it asks where.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Redactions {
+    /// How many Apply redactions steps are in effect. While it is above 0, Save proposes the
+    /// name with `_Redacted` ([`pdfcraft_engine::redacted_file_name`]), and while it is above
+    /// `downloaded`, Save asks where. Undo of an Apply redactions step takes one off and Redo
+    /// adds it back. Reload and a desktop save set it to 0, and Revert sets it to `downloaded`;
+    /// after a desktop save the document has the name it was saved under. A web download keeps
+    /// it, so later downloads carry the `_Redacted` name.
+    pub applied: usize,
+    /// How many Apply redactions steps saved into the document's file are undone. While it is
+    /// above 0, Save asks where, so the restored content is not written over the redacted file.
+    /// Redo takes one off. Revert, Reload and a desktop save set it to 0.
+    pub undone_after_save: usize,
+    /// Set when Apply redactions runs while saved Apply redactions steps are undone: Redo can no
+    /// longer bring those steps back, so Save asks where until a desktop save or Revert clears it.
+    pub saved_cut_off: bool,
+    /// `applied` at the last web download, which Revert restores. While `applied` is below it,
+    /// a delivered step is undone and Save asks where. A desktop save leaves it at 0.
+    pub downloaded: usize,
+}
+
+impl Redactions {
+    /// Whether the document holds content that a saved or delivered Apply redactions removed: a
+    /// saved step is undone, cannot be redone, or (in the web build) fewer steps are in effect
+    /// than were delivered.
+    pub fn restores_saved(&self) -> bool {
+        self.undone_after_save > 0 || self.saved_cut_off || self.applied < self.downloaded
+    }
+}
+
 pub struct PdfCraftApp {
     /// Split view (`panes`); which pane shows each tab is its view's.
     pub panes: panes::Panes,
@@ -307,6 +342,11 @@ pub struct PdfCraftApp {
     pub(crate) status_captions_lang: Option<i18n::Lang>,
     pub views: Vec<DocView>,
     pub(crate) closed_tabs: Vec<String>,
+    /// The Rename dialog's name being typed.
+    pub(crate) rename_draft: Option<rename_ui::RenameDraft>,
+    /// A name typed in Rename whose "Save and Rename" save did not go through; the dialog opens
+    /// again with it on the next frame.
+    pub(crate) rename_returned: rename_ui::Returned,
     /// `None` shows the Home tab.
     pub active: Option<usize>,
     pub mode: Mode,
@@ -358,6 +398,11 @@ pub struct PdfCraftApp {
     space_hand: Option<QuickTool>,
     /// The tool before full screen, given back on leaving it (see [`Self::apply_full_screen`]).
     full_screen_tool: Option<QuickTool>,
+    /// An Esc in full screen that was left to the pages this pass, with what they held then
+    /// (see [`Self::leave_full_screen_on_unanswered_escape`]).
+    escape_left_to_pages: Option<app::EscapeWork>,
+    /// The widget that had the keyboard at the end of the last pass.
+    keyboard_at_pass_end: Option<egui::Id>,
     /// Comment author, per-tool colours and widths, pin.
     pub comment_prefs: comments::CommentPrefs,
     pub(crate) hotbar: hotbar::Hotbar,
@@ -387,6 +432,9 @@ pub struct PdfCraftApp {
     pub invert_middle_drag: bool,
     /// Preferences ▸ Animation effects: on, off, or as the system's animation setting says.
     pub animation_effects: motion::AnimationEffects,
+    /// Preferences ▸ Esc leaves full screen (on by default). Off, only ⌘L / Ctrl+L leaves it, as
+    /// for a kiosk display; Esc still closes the find bar and the like.
+    pub full_screen_escape_exits: bool,
     /// Whether the system asked for no animations, and how the desktop app asks it.
     pub motion: motion::Motion,
     /// Interface language preference: `auto` (follow the system) or a code from [`i18n::LANGUAGES`].
@@ -406,6 +454,11 @@ pub struct PdfCraftApp {
     /// Documents with a Fill & Sign signature placed since their last save, asked about on
     /// saving (#2149). Not part of the recovery data: a recovered document isn't asked.
     pub(crate) placed_signatures: std::collections::HashSet<pdfcraft_engine::DocId>,
+    /// What Apply redactions did to each document since its last save ([`Redactions`]). Kept by
+    /// document, not by tab: a split view shows one document in several tabs, and Save, Rename
+    /// and Close ask about the document whichever of them they are started from. A document
+    /// with no entry has had no redaction applied or undone.
+    pub redactions: std::collections::HashMap<pdfcraft_engine::DocId, Redactions>,
     /// A save waiting behind [`Dialog::LockSignatures`], and its Don't ask again box.
     pub(crate) pending_lock: Option<editing::PendingLock>,
     /// The document whose lock question was just answered: the save that follows the answer
@@ -511,6 +564,9 @@ pub struct PdfCraftApp {
     pub pinned: folders_ui::PinnedFolders,
     /// The recent files restored from settings, checked off the UI thread (#5682).
     recent_check: persist::recent_check::RecentCheck,
+    /// Failures of the Reveal worker, taken each frame and shown as a notification.
+    #[cfg(not(target_arch = "wasm32"))]
+    reveal_errors: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     /// Tools pinned to Home, in user-defined order.
     pub pinned_tools: Vec<String>,
     /// Search query for the Pin a tool selection dialog.
@@ -529,6 +585,9 @@ pub struct PdfCraftApp {
     pub toast_dropped: u64,
     /// Whether the macOS title bar is drawn by us (traffic lights over our tab strip).
     pub integrated_titlebar: bool,
+    /// Whether AppKit put those traffic lights at the right end of the title bar, as it does when
+    /// the system language is right-to-left (`None` until a window has said).
+    pub titlebar_lights_right: Option<bool>,
     /// Set when the desktop leaves the window frame to the app (GNOME on Wayland): the tab strip
     /// carries these window buttons and the window's edges resize it.
     pub window_controls: Option<window_controls::Layout>,

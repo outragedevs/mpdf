@@ -2274,10 +2274,10 @@ fn write_editable(app: &mut PdfCraftApp, target: &std::path::Path, bytes: Arc<Ve
 
 /// Pull the document's changed appearance into its view after an apply.
 fn refresh_view(app: &mut PdfCraftApp, doc: DocId) {
-    if let Some(info) = app.session.get(doc).map(|d| d.info.clone())
-        && let Some(view) = app.views.iter_mut().find(|view| view.id == doc)
+    if let Some(doc) = app.session.get(doc)
+        && let Some(view) = app.views.iter_mut().find(|view| view.id == doc.id)
     {
-        view.document_changed(&info);
+        view.adopt(doc);
     }
 }
 

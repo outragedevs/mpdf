@@ -4,6 +4,9 @@
 
 use pdfcraft_cos::{Dict, Document, ObjRef, Object};
 
+pub mod name_tree;
+pub mod number_tree;
+
 /// Attributes a page inherits from its ancestors (ISO 32000-2 §7.7.3.4).
 pub const INHERITABLE: [&[u8]; 4] = [b"Resources", b"MediaBox", b"CropBox", b"Rotate"];
 
@@ -98,6 +101,11 @@ pub fn view_matrix_for(rotation: i64, crop: [f64; 4]) -> [f64; 6] {
 /// than [`MAX_INHERITED_COPIES`] bytes to copy into its leaves.
 pub fn pages(doc: &Document) -> Vec<Page> {
     PageTree::new(doc).collect()
+}
+
+/// Leaf page `index` (0-based), walking the page tree only as far as it.
+pub fn page_at(doc: &Document, index: usize) -> Option<Page> {
+    PageTree::new(doc).nth(index)
 }
 
 /// Approximate bytes of inherited values copied into leaf dictionaries by one page walk.
