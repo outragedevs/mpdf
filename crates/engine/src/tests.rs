@@ -16267,3 +16267,177 @@ fn jpeg_exports_show_what_the_page_shows() {
         }
     }
 }
+
+/// When the document scripts run first, inside which script, and what they and it write.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum FirstScript {
+    Keystroke,
+    Validate,
+    Format,
+    Calculate,
+    Focus,
+    Blur,
+    MouseDown,
+    MouseUp,
+    Button,
+    Console,
+    Link,
+}
+
+impl FirstScript {
+    const ALL: [FirstScript; 11] = [
+        Self::Keystroke,
+        Self::Validate,
+        Self::Format,
+        Self::Calculate,
+        Self::Focus,
+        Self::Blur,
+        Self::MouseDown,
+        Self::MouseUp,
+        Self::Button,
+        Self::Console,
+        Self::Link,
+    ];
+
+    /// Whether the event gives field `a` its value (the reader typed `T` into it), which comes
+    /// on top of whatever the scripts wrote to it.
+    fn types_into_a(self) -> bool {
+        matches!(self, Self::Keystroke | Self::Validate | Self::Format)
+    }
+}
+
+/// A PDF literal string of `s`.
+fn pdf_literal(s: &str) -> String {
+    format!("({})", s.replace('\\', "\\\\").replace('(', "\\(").replace(')', "\\)"))
+}
+
+/// A one-page form: text fields `a` (`A0`), `b` (`B0`), `n` (empty, counting the document scripts'
+/// runs) and `x` (empty), a link, the document script `init`, and `callback` as `a`'s script for
+/// `first` (the link's for [`FirstScript::Link`]; none for the console and the button, which run it
+/// themselves).
+fn first_script_form(init: &str, first: FirstScript, callback: &str) -> Vec<u8> {
+    let js = |s: &str| format!("<< /S /JavaScript /JS {} >>", pdf_literal(s));
+    let key = match first {
+        FirstScript::Keystroke => Some("K"),
+        FirstScript::Validate => Some("V"),
+        FirstScript::Format => Some("F"),
+        FirstScript::Calculate => Some("C"),
+        FirstScript::Focus => Some("Fo"),
+        FirstScript::Blur => Some("Bl"),
+        FirstScript::MouseDown => Some("D"),
+        _ => None,
+    };
+    let aa = key.map_or(String::new(), |k| format!("/AA << /{k} {} >>", js(callback)));
+    let up = if first == FirstScript::MouseUp { format!("/A {}", js(callback)) } else { String::new() };
+    let co = if first == FirstScript::Calculate { "/CO [4 0 R]" } else { "" };
+    let link = if first == FirstScript::Link { js(callback) } else { js("1;") };
+    let text = |name: &str, y: u32, rest: &str| {
+        format!("<< /Type /Annot /Subtype /Widget /FT /Tx /T ({name}) /Rect [20 {y} 180 {}] /P 3 0 R /F 4 {rest} >>", y + 20)
+    };
+    let objs = [
+        format!(
+            "<< /Type /Catalog /Pages 2 0 R /Names << /JavaScript << /Names [(init) 10 0 R] >> >> /AcroForm << /Fields [4 0 R 5 0 R 6 0 R 7 0 R] {co} /DA (/Helv 0 Tf 0 g) /DR << /Font << /Helv 8 0 R >> >> >> >>"
+        ),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 200 300] >>".to_string(),
+        "<< /Type /Page /Parent 2 0 R /Annots [4 0 R 5 0 R 6 0 R 7 0 R 9 0 R] >>".to_string(),
+        text("a", 250, &format!("/V (A0) {aa} {up}")),
+        text("b", 220, "/V (B0)"),
+        text("n", 190, ""),
+        text("x", 160, ""),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".to_string(),
+        format!("<< /Type /Annot /Subtype /Link /Rect [20 20 180 60] /Border [0 0 0] /A {link} >>"),
+        js(init),
+    ];
+    let mut out = b"%PDF-1.7\n".to_vec();
+    let mut offsets = Vec::new();
+    for (i, o) in objs.iter().enumerate() {
+        offsets.push(out.len());
+        out.extend_from_slice(format!("{} 0 obj\n{o}\nendobj\n", i + 1).as_bytes());
+    }
+    let xref = out.len();
+    out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes());
+    for o in offsets {
+        out.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+    }
+    out.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objs.len() + 1).as_bytes());
+    out
+}
+
+/// The scripts of the matrix of [`the_document_scripts_come_first_and_the_first_script_on_top`]:
+/// the document script for `touched` fields (`a`, `b` or both), and the first script doing `what`
+/// to them. Returns (document script, first script).
+fn first_script_pair(touched: &[&str], what: &str) -> (String, String) {
+    let init: String = std::iter::once("var c = getField('n'); c.value = c.value + 'i';".to_string())
+        .chain(touched.iter().map(|f| format!("getField('{f}').value = 'I{}';", f.to_uppercase())))
+        .collect();
+    let callback: String = match what {
+        "restores" => touched.iter().map(|f| format!("getField('{f}').value = '{}0';", f.to_uppercase())).collect(),
+        "sets" => touched.iter().map(|f| format!("getField('{f}').value = 'N{}';", f.to_uppercase())).collect(),
+        "nothing" => "1;".into(),
+        _ => "throw new Error('boom');".into(),
+    };
+    (init, callback)
+}
+
+/// What field `f` holds once the document scripts touched `touched` and the first script did
+/// `what` to them: theirs first, then the first script's on top (a failing or idle one leaves
+/// theirs).
+fn first_script_expected(f: &str, touched: &[&str], what: &str) -> String {
+    let up = f.to_uppercase();
+    if !touched.contains(&f) {
+        return format!("{up}0");
+    }
+    match what {
+        "restores" => format!("{up}0"),
+        "sets" => format!("N{up}"),
+        _ => format!("I{up}"),
+    }
+}
+
+/// Whichever script starts the realm — a field's Keystroke, Validate, Format or Calculate script,
+/// its focus, blur or pointer actions, a button, the console or a link — the document scripts
+/// run first and change the form once, and the script goes on top of what they left: restoring a
+/// value they changed restores it, a new value replaces theirs, and a script that does nothing or
+/// fails leaves theirs. A Validate script restoring a value they changed used to be compared
+/// with the form before them and dropped; a Calculate script that set nothing put back its
+/// field's value from before them.
+///
+/// Where the reader typed into `a`, what was typed is `a`'s value whatever the scripts wrote to
+/// it; a Format script's own changes to other fields are not applied, as ever.
+#[test]
+fn the_document_scripts_come_first_and_the_first_script_on_top() {
+    for first in FirstScript::ALL {
+        for touched in [&["a"][..], &["b"], &["a", "b"]] {
+            for what in ["restores", "sets", "nothing", "throws"] {
+                let case = format!("{first:?}, document scripts touching {touched:?}, first script {what}");
+                let (init, callback) = first_script_pair(touched, what);
+                let pdf = first_script_form(&init, first, &callback);
+                let mut s = Session::new().with_clock(|| 1_700_000_000);
+                let id = s.open("first.pdf", None, Arc::new(pdf), None).unwrap();
+                use pdfcraft_forms::Trigger;
+                let ran = match first {
+                    FirstScript::Keystroke | FirstScript::Validate | FirstScript::Format => {
+                        s.apply(id, Edit::SetFieldValue { name: "a".into(), value: FieldValue::Text("T".into()) }).map(|_| ())
+                    }
+                    FirstScript::Calculate => s.apply(id, Edit::SetFieldValue { name: "x".into(), value: FieldValue::Text("1".into()) }).map(|_| ()),
+                    FirstScript::Focus => s.field_trigger(id, "a", 0, Trigger::OnFocus).map(|_| ()),
+                    FirstScript::Blur => s.field_trigger(id, "a", 0, Trigger::OnBlur).map(|_| ()),
+                    FirstScript::MouseDown => s.field_trigger(id, "a", 0, Trigger::MouseDown).map(|_| ()),
+                    FirstScript::MouseUp => s.field_trigger(id, "a", 0, Trigger::MouseUp).map(|_| ()),
+                    FirstScript::Button => s.run_javascript(id, &callback, Some("a")).map(|_| ()),
+                    FirstScript::Console => s.run_javascript(id, &callback, None).map(|_| ()),
+                    FirstScript::Link => s.run_link_javascript(id, 0, 4, &[]).map(|_| ()),
+                };
+                ran.unwrap_or_else(|e| panic!("{case}: {e}"));
+                let value = |f: &str| s.get(id).unwrap().form.iter().find(|x| x.name == f).unwrap().value.join(",");
+                let a = if first.types_into_a() { "T".to_string() } else { first_script_expected("a", touched, what) };
+                let b = if first == FirstScript::Format && touched.contains(&"b") && matches!(what, "restores" | "sets") {
+                    "IB".to_string()
+                } else {
+                    first_script_expected("b", touched, what)
+                };
+                assert_eq!((value("a"), value("b"), value("n")), (a, b, "i".to_string()), "{case}");
+            }
+        }
+    }
+}

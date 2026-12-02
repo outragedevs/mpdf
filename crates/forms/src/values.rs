@@ -241,13 +241,19 @@ fn recalculate_values(
             let prefix = format!("{n}.");
             all.iter().filter(|x| x.name == n || x.name.starts_with(&prefix)).flat_map(|x| x.value.first().cloned()).collect()
         };
-        let current = f.value.first().cloned().unwrap_or_default();
+        let mut current = f.value.first().cloned().unwrap_or_default();
         let v = if let Some(js) = &f.actions.scripts.calculate {
             let r = scripts.run(FieldEvent::Calculate, js, &f, &current, &all, doc);
+            // The scripts that ran before this one (the document's, when it started the realm)
+            // changed the form first, this field's value too: the calculation goes on top of
+            // that, and a calculation that sets nothing leaves it.
             let initial = scripts.take_initial();
-            scripting::apply_changes(doc, &initial, &f.name, Some(f.obj), scripts)?;
             if !initial.is_empty() {
+                scripting::apply_changes(doc, &initial, "", None, scripts)?;
                 all = fields(doc);
+                if let Some(now) = all.iter().find(|x| x.obj == obj) {
+                    current = now.value.first().cloned().unwrap_or_default();
+                }
             }
             // A script may set its own field through the field object (`getField("Total").value
             // = …`) rather than through `event.value`. `apply_changes` leaves the event's own

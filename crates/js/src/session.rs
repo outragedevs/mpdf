@@ -203,10 +203,18 @@ impl Realm {
                     (h.fields.clone(), h.reset_calls, h.calculation_evaluations)
                 })
                 .unwrap_or((job.fields, 0, 0));
+            // A calculation's `event.value` is its field's value, which the document scripts may
+            // have just changed: it starts from theirs.
+            let mut event = job.event.clone();
+            if event.name == "Calculate"
+                && let Some(own) = event.target_id.and_then(|id| initial.changed.iter().find(|f| f.object_id == Some(id)))
+            {
+                event.value = own.value.first().cloned().unwrap_or_default();
+            }
             let mut out = crate::run::run_in_context(
                 ctx,
                 &job.script,
-                &job.event,
+                &event,
                 &job.doc,
                 fields,
                 crate::run::ScriptSetup {

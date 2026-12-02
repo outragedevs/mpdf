@@ -854,3 +854,90 @@ fn replace_all_reports_a_page_whose_text_cannot_be_read() {
     assert_eq!((r["replaced"].clone(), r["changed"].clone(), r["skipped_by"]["refused"].clone()), (json!(0), json!(false), json!(1)), "{r}");
     assert!(r["refusals"][0].as_str().unwrap().starts_with("page 2:"), "{r}");
 }
+
+/// The tools that run a document's scripts start its realm as the viewer does: the document
+/// scripts first, changing the form once, and the script asked for on top of what they left
+/// (`the_document_scripts_come_first_and_the_first_script_on_top` in the engine, here through
+/// `form_fill` for Keystroke, Validate, Format and Calculate, `js_event` and `form_focus` for the
+/// focus and pointer actions, and `js_run` for a button and the console).
+#[test]
+fn tools_put_the_first_script_on_top_of_the_document_scripts() {
+    // (tool, how its script is installed: a `form_set_script` event or a `form_set_actions` trigger)
+    let tools = [
+        ("form_fill", "keystroke"),
+        ("form_fill", "validate"),
+        ("form_fill", "format"),
+        ("form_fill", "calculate"),
+        ("js_event", "mouse_down"),
+        ("js_event", "mouse_up"),
+        ("js_event", "on_focus"),
+        ("js_event", "on_blur"),
+        ("form_focus", "on_focus"),
+        ("form_focus", "on_blur"),
+        ("js_run", "button"),
+        ("js_run", "console"),
+    ];
+    for (tool, event) in tools {
+        for touched in [&["a"][..], &["b"], &["a", "b"]] {
+            for what in ["restores", "sets", "nothing", "throws"] {
+                let case = format!("{tool} {event}, document scripts touching {touched:?}, first script {what}");
+                let init: String = std::iter::once("var c = getField('n'); c.value = c.value + 'i';".to_string())
+                    .chain(touched.iter().map(|f| format!("getField('{f}').value = 'I{}';", f.to_uppercase())))
+                    .collect();
+                let callback: String = match what {
+                    "restores" => touched.iter().map(|f| format!("getField('{f}').value = '{}0';", f.to_uppercase())).collect(),
+                    "sets" => touched.iter().map(|f| format!("getField('{f}').value = 'N{}';", f.to_uppercase())).collect(),
+                    "nothing" => "1;".into(),
+                    _ => "throw new Error('boom');".into(),
+                };
+                let mut a = Automation::new();
+                let doc = search_document(&mut a, 1).0;
+                for (i, name) in ["a", "b", "n", "x"].into_iter().enumerate() {
+                    let y = 20 + 30 * i as i64;
+                    json(&mut a, "form_add_field", json!({ "doc": doc, "page": 1, "type": "text", "rect": [20, y, 180, y + 22], "name": name }));
+                }
+                json(&mut a, "form_fill", json!({ "doc": doc, "values": { "a": "A0", "b": "B0" } }));
+                match event {
+                    "keystroke" | "validate" | "format" | "calculate" => {
+                        json(&mut a, "form_set_script", json!({ "doc": doc, "field": "a", "event": event, "script": callback }));
+                    }
+                    "button" | "console" => {}
+                    trigger => {
+                        json(
+                            &mut a,
+                            "form_set_actions",
+                            json!({ "doc": doc, "field": "a", "actions": [{ "trigger": trigger, "javascript": callback }] }),
+                        );
+                    }
+                }
+                // Last, so that nothing before the event asked for starts the realm with them.
+                json(&mut a, "js_set_document_script", json!({ "doc": doc, "name": "init", "script": init }));
+                let args = match (tool, event) {
+                    ("form_fill", "calculate") => json!({ "doc": doc, "values": { "x": "1" } }),
+                    ("form_fill", _) => json!({ "doc": doc, "values": { "a": "T" } }),
+                    ("js_event", trigger) => json!({ "doc": doc, "field": "a", "event": trigger }),
+                    ("form_focus", trigger) => json!({ "doc": doc, "field": "a", "event": if trigger == "on_focus" { "enter" } else { "exit" } }),
+                    (_, "button") => json!({ "doc": doc, "field": "a", "script": callback }),
+                    _ => json!({ "doc": doc, "script": callback }),
+                };
+                json(&mut a, tool, args);
+                let value = |a: &Automation, f: &str| a.session.get(DocId(doc)).unwrap().form.iter().find(|x| x.name == f).unwrap().value.join(",");
+                let expected = |f: &str| {
+                    let up = f.to_uppercase();
+                    match what {
+                        _ if !touched.contains(&f) => format!("{up}0"),
+                        "restores" => format!("{up}0"),
+                        "sets" => format!("N{up}"),
+                        _ => format!("I{up}"),
+                    }
+                };
+                let typed = tool == "form_fill" && event != "calculate";
+                let a_now = if typed { "T".to_string() } else { expected("a") };
+                // A Format script's own changes to other fields are not applied.
+                let b_now =
+                    if event == "format" && touched.contains(&"b") && matches!(what, "restores" | "sets") { "IB".to_string() } else { expected("b") };
+                assert_eq!((value(&a, "a"), value(&a, "b"), value(&a, "n")), (a_now, b_now, "i".to_string()), "{case}");
+            }
+        }
+    }
+}

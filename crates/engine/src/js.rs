@@ -794,6 +794,11 @@ impl Scripts for JsRunner {
         // What the document scripts changed, if this callback started the realm, is applied
         // whatever becomes of the callback's own result ([`Scripts::take_initial`]); their
         // resets go out with the callback's own requests, as a field script's do.
+        // The callback ran on the form as they left it, so its own changes are told against that
+        // ([`initialized`]): one restoring a value they changed is a change too.
+        let mut initialized: Option<Vec<pdfcraft_js::FieldState>> = None;
+        // A calculation that fails, or sets nothing, leaves its field as they left it.
+        let mut left = value.to_string();
         if let Some(initial) = o.initial.take() {
             let pdfcraft_js::Initial { requests, changed, formatted, .. } = *initial;
             let baseline = self.callback_fields(doc, fields);
@@ -803,6 +808,18 @@ impl Scripts for JsRunner {
             }) {
                 self.invalidate_field_snapshots();
             }
+            if event == FieldEvent::Calculate
+                && let Some(own) = changed.iter().find(|f| f.object_id == Some(field_object_id(target.obj)))
+            {
+                left = own.value.first().cloned().unwrap_or_default();
+            }
+            let mut states = baseline.as_ref().clone();
+            for state in &mut states {
+                if let Some(now) = changed.iter().find(|f| same_field(f, state)) {
+                    *state = now.clone();
+                }
+            }
+            initialized = Some(states);
             self.initial.extend(made);
             o.requests.splice(0..0, requests);
         }
@@ -812,7 +829,7 @@ impl Scripts for JsRunner {
         }
         if o.error.is_some() || o.reset_limit_exceeded || o.calculation_limit_exceeded {
             // As in Acrobat, a failing script leaves the value alone (the error goes to the console).
-            return unchanged();
+            return ScriptResult { value: left, ..unchanged() };
         }
         // The edit's later scripts read the field highlight this one set, the layers it turned,
         // and the page it went to.
@@ -826,11 +843,13 @@ impl Scripts for JsRunner {
         // Most field callbacks only set event.value. Hand the unique snapshot to the
         // session so stamping field identities does not clone every field. Reconstruct
         // the baseline only for a callback that also wrote to Field objects.
-        let changes = if o.changed.is_empty() {
-            Vec::new()
-        } else {
-            let baseline = self.callback_fields(doc, fields);
-            changes(&baseline, &o.changed, &o.formatted)
+        let changes = match &initialized {
+            _ if o.changed.is_empty() => Vec::new(),
+            Some(states) => changes(states, &o.changed, &o.formatted),
+            None => {
+                let baseline = self.callback_fields(doc, fields);
+                changes(&baseline, &o.changed, &o.formatted)
+            }
         };
         if changes.iter().any(|change| {
             *change != FieldChange { name: change.name.clone(), object: change.object, value: change.value.clone(), ..Default::default() }
