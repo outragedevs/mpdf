@@ -715,6 +715,13 @@ const LOCAL_DE: &[(&str, &str)] = &[
         "Couldn't save {name} as {file}: a document open in another tab saves under that name. Close that tab or choose another name.",
         "{name} konnte nicht als {file} gespeichert werden: Ein Dokument in einem anderen Tab wird unter diesem Namen gespeichert. Schließen Sie diesen Tab oder wählen Sie einen anderen Namen.",
     ),
+    (
+        "This action can't run: mPDF no longer has its steps ({steps}). Edit it to add steps.",
+        "Diese Aktion kann nicht ausgeführt werden: mPDF hat ihre Schritte ({steps}) nicht mehr. Bearbeiten Sie sie, um Schritte hinzuzufügen.",
+    ),
+    ("Steps mPDF no longer has were left out: {steps}.", "Schritte, die mPDF nicht mehr hat, wurden ausgelassen: {steps}."),
+    ("Detect form fields", "Formularfelder erkennen"),
+    ("This action has no steps to run.", "Diese Aktion hat keine Schritte, die ausgeführt werden können."),
 ];
 
 /// This fork's own translation of `s`, for a string the catalogs returned untranslated.

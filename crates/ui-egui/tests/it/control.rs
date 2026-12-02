@@ -1217,6 +1217,7 @@ fn japanese_dialogs_errors_and_custom_action_names() {
         description: "Print".to_string(),
         steps: Vec::new(),
         builtin: false,
+        dropped: Vec::new(),
     });
     h.state_mut().wizard.selected = Some("Save".to_string());
     ok(&mut h, &c, "ui.set", json!({"key": "dialog", "value": "action-wizard"}));

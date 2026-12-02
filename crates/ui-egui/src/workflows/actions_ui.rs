@@ -170,6 +170,11 @@ impl PdfCraftApp {
     /// Start: ask for the files, then run the selected action on them.
     fn start_selected_action(&mut self) {
         let Some(action) = self.wizard.selected.as_ref().and_then(|n| self.all_actions().into_iter().find(|a| &a.name == n)) else { return };
+        // An action with no steps would only copy the files (Start is disabled for it too).
+        if action.steps.is_empty() {
+            let note = dropped_note(&action).unwrap_or_else(|| tl!("This action has no steps to run.").to_string());
+            return self.notify(note);
+        }
         #[cfg(not(target_arch = "wasm32"))]
         {
             let title = crate::i18n::fmt(tl!("Files for {name}"), &[("name", &action.name)]);
@@ -212,7 +217,10 @@ pub fn encode(actions: &[Action]) -> serde_json::Value {
         actions
             .iter()
             .map(|a| {
-                let steps: Vec<serde_json::Value> = a.steps.iter().map(|s| serde_json::json!([s.id(), s.arg().unwrap_or("")])).collect();
+                // Steps this build doesn't have are written back as they were stored.
+                let dropped = a.dropped.iter().map(|(id, arg)| serde_json::json!([id, arg]));
+                let steps: Vec<serde_json::Value> =
+                    a.steps.iter().map(|s| serde_json::json!([s.id(), s.arg().unwrap_or("")])).chain(dropped).collect();
                 serde_json::json!({ "name": a.name, "description": a.description, "steps": steps })
             })
             .collect(),
@@ -225,12 +233,37 @@ pub fn decode(v: &serde_json::Value) -> Vec<Action> {
             list.iter()
                 .filter_map(|a| {
                     let name = a["name"].as_str()?.to_string();
-                    let steps = a["steps"].as_array()?.iter().filter_map(|s| Step::from_id(s[0].as_str()?, s[1].as_str().unwrap_or(""))).collect();
-                    Some(Action { name, description: a["description"].as_str().unwrap_or("").to_string(), steps, builtin: false })
+                    let mut steps = Vec::new();
+                    let mut dropped = Vec::new();
+                    for s in a["steps"].as_array()? {
+                        let Some(id) = s[0].as_str() else { continue };
+                        let arg = s[1].as_str().unwrap_or("");
+                        match Step::from_id(id, arg) {
+                            Some(step) => steps.push(step),
+                            // A step mPDF no longer has (Detect form fields, say): kept aside, named
+                            // in the wizard, and never run.
+                            None => dropped.push((id.to_string(), arg.to_string())),
+                        }
+                    }
+                    Some(Action { name, description: a["description"].as_str().unwrap_or("").to_string(), steps, builtin: false, dropped })
                 })
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// What the wizard says of the steps `a` lost when it was loaded, if it lost any.
+pub fn dropped_note(a: &Action) -> Option<String> {
+    if a.dropped.is_empty() {
+        return None;
+    }
+    let names: Vec<&str> = a.dropped.iter().map(|(id, _)| tl!(pdfcraft_engine::actions::dropped_step_name(id))).collect();
+    let steps = names.join(", ");
+    Some(if a.steps.is_empty() {
+        crate::i18n::fmt(tl!("This action can't run: mPDF no longer has its steps ({steps}). Edit it to add steps."), &[("steps", &steps)])
+    } else {
+        crate::i18n::fmt(tl!("Steps mPDF no longer has were left out: {steps}."), &[("steps", &steps)])
+    })
 }
 
 /// The Action Wizard dialog. Returns `true` to close.
@@ -273,6 +306,10 @@ pub(crate) fn body(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: &Tokens) -> bool
                 let arg = s.arg().filter(|x| !x.is_empty()).map(|x| format!(": {x}")).unwrap_or_default();
                 ui.label(format!("{}. {}{arg}", i + 1, tl!(s.label())));
             }
+            if let Some(note) = dropped_note(a) {
+                ui.add_space(4.0);
+                ui.label(egui::RichText::new(note).color(t.text_muted));
+            }
         });
     });
     ui.add_space(10.0);
@@ -280,7 +317,8 @@ pub(crate) fn body(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: &Tokens) -> bool
     let mut close = false;
     ui.horizontal(|ui| {
         if ui.button(tl!("New Action…")).clicked() {
-            app.wizard.editing = Some((None, Action { name: String::new(), description: String::new(), steps: Vec::new(), builtin: false }));
+            app.wizard.editing =
+                Some((None, Action { name: String::new(), description: String::new(), steps: Vec::new(), builtin: false, dropped: Vec::new() }));
         }
         if let Some(i) = selected_custom {
             if ui.button(tl!("Edit…")).clicked() {
@@ -293,7 +331,9 @@ pub(crate) fn body(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: &Tokens) -> bool
             }
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if widgets::pill_button(ui, tl_ctx!("action wizard", "Start"), true).clicked() {
+            // An action with no steps would only copy the files.
+            let runnable = actions.iter().find(|a| app.wizard.selected.as_deref() == Some(a.name.as_str())).is_some_and(|a| !a.steps.is_empty());
+            if ui.add_enabled_ui(runnable, |ui| widgets::pill_button(ui, tl_ctx!("action wizard", "Start"), true)).inner.clicked() {
                 close = true;
                 app.start_selected_action();
             }

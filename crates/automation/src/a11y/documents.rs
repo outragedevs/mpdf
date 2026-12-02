@@ -77,10 +77,20 @@ impl Automation {
                 .iter()
                 .map(|it| {
                     let id = it["step"].as_str().unwrap_or("");
-                    Step::from_id(id, it["arg"].as_str().unwrap_or("")).ok_or_else(|| ToolError::InvalidArgs(format!("unknown step {id:?}")))
+                    Step::from_id(id, it["arg"].as_str().unwrap_or("")).ok_or_else(|| {
+                        let removed = pdfcraft_engine::actions::REMOVED_STEPS.iter().any(|(r, _)| *r == id);
+                        ToolError::InvalidArgs(if removed {
+                            format!("step {id:?} was removed from mPDF; action_list lists the steps there are")
+                        } else {
+                            format!("unknown step {id:?}")
+                        })
+                    })
                 })
                 .collect::<Result<Vec<_>>>()?;
-            Action { name: "Custom".into(), description: String::new(), steps, builtin: false }
+            if steps.is_empty() {
+                return Err(ToolError::InvalidArgs("steps is empty: give at least one step (action_list lists them)".into()));
+            }
+            Action { name: "Custom".into(), description: String::new(), steps, builtin: false, dropped: Vec::new() }
         };
         let folder = self.resolve(a.str("folder")?, true)?;
         std::fs::create_dir_all(&folder).map_err(|e| failed(e.to_string()))?;

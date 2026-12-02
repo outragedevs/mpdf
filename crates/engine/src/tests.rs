@@ -7761,6 +7761,7 @@ fn actions_run_their_steps_on_files() {
             actions::Step::FlattenComments,
         ],
         builtin: false,
+        dropped: Vec::new(),
     };
     let mut steps = Vec::new();
     let r = actions::run_on(&custom, "q.pdf", src, true, |i, n| steps.push((i, n))).unwrap();
@@ -7771,6 +7772,22 @@ fn actions_run_their_steps_on_files() {
     assert_eq!(d.info.title.as_deref(), Some("Q3"));
     assert!(page_texts(&s2, id)[0].contains("DRAFT"));
     assert!(actions::run_on(&custom, "bad.pdf", Arc::new(b"nope".to_vec()), true, |_, _| {}).is_err());
+}
+
+/// An action left with no steps (its only step was one mPDF removed) refuses to run, naming the
+/// removed step, instead of copying the files and reporting success.
+#[test]
+fn an_action_with_no_steps_refuses_to_run() {
+    let s = Session::new();
+    let src = s.create_from_text("t", "Quarterly numbers").unwrap();
+    let mut action = actions::Action { name: "Old".into(), description: String::new(), steps: Vec::new(), builtin: false, dropped: Vec::new() };
+    let mut called = false;
+    let err = actions::run_on(&action, "q.pdf", src.clone(), true, |_, _| called = true).unwrap_err();
+    assert!(err.contains("no steps"), "{err}");
+    action.dropped = vec![("detect_form_fields".into(), String::new()), ("some_future_step".into(), "x".into())];
+    let err = actions::run_on(&action, "q.pdf", src, true, |_, _| called = true).unwrap_err();
+    assert!(err.contains("Detect form fields") && err.contains("some_future_step"), "{err}");
+    assert!(!called, "no step started");
 }
 
 /// #5080: a "Run a JavaScript" step honours the caller's JavaScript preference. With it on, the
@@ -7784,6 +7801,7 @@ fn an_action_runs_a_javascript_step_only_when_javascript_is_on() {
         description: String::new(),
         steps: vec![actions::Step::RunJavaScript("getField('price').value = 3;".into())],
         builtin: false,
+        dropped: Vec::new(),
     };
     let src = Arc::new(scripted_form());
     // JavaScript on: the step runs, so the saved file has price = 3.
@@ -11333,7 +11351,7 @@ fn a_rewriting_edit_is_refused_when_the_field_walk_passes_a_signature_over() {
 fn an_action_appends_to_a_file_whose_field_walk_passes_a_signature_over() {
     let bytes = Arc::new(signed_field_named(64 << 10));
     let steps = vec![actions::Step::from_id("set_title", "Checked").unwrap()];
-    let title = actions::Action { name: "Title".into(), description: String::new(), steps, builtin: false };
+    let title = actions::Action { name: "Title".into(), description: String::new(), steps, builtin: false, dropped: Vec::new() };
     let r = actions::run_on(&title, "form.pdf", bytes.clone(), true, |_, _| {}).unwrap();
     assert!(r.bytes.starts_with(&bytes[..]), "the action rewrote the file instead of appending to it");
     let mut s = Session::new();

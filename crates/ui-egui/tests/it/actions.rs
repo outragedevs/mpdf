@@ -3,7 +3,7 @@
 
 use egui::accesskit::Role;
 use egui_kittest::Harness;
-use egui_kittest::kittest::Queryable;
+use egui_kittest::kittest::{NodeT, Queryable};
 use pdfcraft_engine::Session;
 use pdfcraft_engine::actions::Step;
 use pdfcraft_ui_egui::PdfCraftApp;
@@ -119,4 +119,43 @@ fn desktop_actions_preserve_duplicate_names_and_results_from_earlier_runs() {
     assert_eq!(std::fs::read(dir.join("first/report.PDF")).unwrap(), *three_pages);
     assert_eq!(std::fs::read(dir.join("second/report.PDF")).unwrap(), *one_page);
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A saved action whose only step mPDF removed (Detect form fields) loads with no steps: the
+/// wizard names the step, Start is disabled, and saving the settings again keeps the stored
+/// step. One that keeps other steps runs them and says which step was left out.
+#[test]
+fn actions_with_removed_steps_say_so_and_do_not_run_empty() {
+    let mut app = PdfCraftApp::new();
+    let mut saved: serde_json::Value = serde_json::from_str(&app.persist()).unwrap();
+    saved["actions"] = serde_json::json!([
+        { "name": "Old form", "description": "", "steps": [["detect_form_fields", ""]] },
+        { "name": "Mixed", "description": "", "steps": [["detect_form_fields", ""], ["set_title", "Q3"]] },
+    ]);
+    app.restore(&saved.to_string());
+    assert_eq!(app.custom_actions[0].steps, []);
+    assert_eq!(app.custom_actions[0].dropped, [("detect_form_fields".to_string(), String::new())]);
+    assert_eq!(app.custom_actions[1].steps, [Step::SetTitle("Q3".into())]);
+    // Saving the settings writes the stored step back as it was.
+    let again: serde_json::Value = serde_json::from_str(&app.persist()).unwrap();
+    assert_eq!(again["actions"][0]["steps"], serde_json::json!([["detect_form_fields", ""]]));
+    let restored = app.persist();
+
+    let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_eframe(move |_cc| {
+        let mut app = PdfCraftApp::new();
+        app.restore(&restored);
+        app.set_option("language", "en").unwrap();
+        app
+    });
+    h.run_steps(2);
+    assert!(h.state_mut().execute("actions.wizard"));
+    h.state_mut().wizard.selected = Some("Old form".into());
+    h.run_steps(3);
+    h.get_by_label("This action can't run: mPDF no longer has its steps (Detect form fields). Edit it to add steps.");
+    assert!(h.get_by_label("Start").accesskit_node().is_disabled(), "an action with no steps doesn't start");
+
+    h.state_mut().wizard.selected = Some("Mixed".into());
+    h.run_steps(3);
+    h.get_by_label("Steps mPDF no longer has were left out: Detect form fields.");
+    assert!(!h.get_by_label("Start").accesskit_node().is_disabled());
 }

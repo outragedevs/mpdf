@@ -13,7 +13,7 @@ fn pdf() -> Vec<u8> {
 }
 
 fn one_step(step: Step) -> Action {
-    Action { name: "Custom".into(), description: String::new(), steps: vec![step], builtin: false }
+    Action { name: "Custom".into(), description: String::new(), steps: vec![step], builtin: false, dropped: Vec::new() }
 }
 
 /// The standard fonts can't draw the character, so the watermark step fails and no file is produced.
@@ -63,4 +63,21 @@ fn action_run_marks_the_failing_file_as_error_without_output() {
 fn removal_step_with_nothing_to_remove_still_succeeds() {
     let r = run_on(&one_step(Step::RemoveHiddenInformation), "one.pdf", Arc::new(pdf()), true, |_, _| {});
     assert!(r.is_ok(), "nothing to remove is not a failure: {r:?}");
+}
+
+/// A step mPDF removed is refused by name, and so is an empty list of steps: neither copies the
+/// files and calls that a success.
+#[test]
+fn action_run_refuses_removed_and_missing_steps() {
+    let dir = tempfile::tempdir().unwrap();
+    let in_file = dir.path().join("one.pdf");
+    std::fs::write(&in_file, pdf()).unwrap();
+    let out = dir.path().join("out");
+    let mut auto = Automation::new().with_root(dir.path()).unwrap();
+    for (steps, says) in [(json!([{ "step": "detect_form_fields" }]), "was removed from mPDF"), (json!([]), "steps is empty")] {
+        let err =
+            auto.call("action_run", &json!({ "paths": [in_file.to_string_lossy()], "folder": out.to_string_lossy(), "steps": steps })).unwrap_err();
+        assert!(err.to_string().contains(says), "{err}");
+    }
+    assert!(!out.exists(), "nothing is written");
 }

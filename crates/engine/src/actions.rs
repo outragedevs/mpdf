@@ -106,6 +106,15 @@ impl Step {
     }
 }
 
+/// Steps mPDF had and removed on purpose (why/removed-features.md), by stored id, with the
+/// label they had. A saved action keeps them, and says so, rather than running without them.
+pub const REMOVED_STEPS: &[(&str, &str)] = &[("detect_form_fields", "Detect form fields")];
+
+/// What to call a step this build doesn't have: its old label if mPDF removed it, else its stored id.
+pub fn dropped_step_name(id: &str) -> &str {
+    REMOVED_STEPS.iter().find(|(removed, _)| *removed == id).map_or(id, |(_, label)| label)
+}
+
 /// A named action.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Action {
@@ -114,11 +123,20 @@ pub struct Action {
     pub steps: Vec<Step>,
     /// One of PdfCraft's own actions (can't be edited or deleted).
     pub builtin: bool,
+    /// Stored steps this build doesn't have (id and argument), left out of `steps` when a saved
+    /// action was loaded and kept so saving it again doesn't lose them.
+    pub dropped: Vec<(String, String)>,
 }
 
 /// The built-in actions.
 pub fn builtin() -> Vec<Action> {
-    let a = |name: &str, description: &str, steps: Vec<Step>| Action { name: name.into(), description: description.into(), steps, builtin: true };
+    let a = |name: &str, description: &str, steps: Vec<Step>| Action {
+        name: name.into(),
+        description: description.into(),
+        steps,
+        builtin: true,
+        dropped: Vec::new(),
+    };
     vec![
         a(
             "Prepare for Distribution",
@@ -212,6 +230,16 @@ pub fn run_on(
     javascript: bool,
     mut progress: impl FnMut(usize, usize),
 ) -> Result<FileResult, String> {
+    // An action with no step would only copy the files and call that a success.
+    if action.steps.is_empty() {
+        return Err(match action.dropped.is_empty() {
+            true => "the action has no steps to run".to_string(),
+            false => {
+                let names: Vec<&str> = action.dropped.iter().map(|(id, _)| dropped_step_name(id)).collect();
+                format!("the action has no steps to run: mPDF no longer has {}", names.join(", "))
+            }
+        });
+    }
     let mut s = Session::new();
     // Before the open: open-time (XFA) scripts read it there.
     s.set_javascript(javascript);
