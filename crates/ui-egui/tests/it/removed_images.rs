@@ -1,0 +1,134 @@
+//! Every place a person picks or drops an image refuses a GIF, PCX or JPEG 2000 file (formats
+//! mPDF removed, why/removed-features.md) by its bytes, whatever its name, before using it, and
+//! says so in the interface language. Create from images, Combine, Insert and opening are
+//! covered in create.rs, editing.rs and the open worker's tests.
+
+use egui_kittest::Harness;
+use egui_kittest::kittest::Queryable;
+use pdfcraft_ui_egui::PdfCraftApp;
+
+/// A one-pixel GIF.
+const GIF: &[u8] = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02D\x01\x00;";
+
+/// What every entry point says for `name`.
+fn refusal(name: &str) -> String {
+    format!("{name}: use a PNG, JPEG, TIFF or BMP image")
+}
+
+/// The GIF written under `name` (an allowed extension) in a fresh folder.
+fn gif_named(name: &str) -> std::path::PathBuf {
+    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("mpdf-removed-images-{}-{n}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(name);
+    std::fs::write(&path, GIF).unwrap();
+    path
+}
+
+fn harness() -> Harness<'static, PdfCraftApp> {
+    let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_eframe(|_cc| {
+        let mut app = PdfCraftApp::new();
+        app.set_option("language", "en").unwrap();
+        app.open_bytes("form.pdf", None, include_bytes!("../data/form.pdf").to_vec()).unwrap();
+        app
+    });
+    h.run_steps(4);
+    h
+}
+
+fn toast(h: &Harness<'static, PdfCraftApp>) -> String {
+    h.state().toast.clone().expect("a notice").0
+}
+
+fn unchanged(h: &Harness<'static, PdfCraftApp>) -> bool {
+    let s = h.state();
+    s.session.get(s.views[0].id).unwrap().can_undo().is_none()
+}
+
+/// Add image, Add image behind the text and an image field's picture share one picker, which
+/// refuses before the edit.
+#[test]
+fn the_image_picker_refuses_a_removed_format_before_editing() {
+    let mut h = harness();
+    let gif = gif_named("photo.png");
+    h.state_mut().save_override = Some(gif.to_string_lossy().into_owned());
+    h.state_mut().add_image_dialog();
+    h.run_steps(2);
+    assert_eq!(toast(&h), refusal("photo.png"));
+    assert!(unchanged(&h));
+    h.state_mut().toast = None;
+    h.state_mut().add_image_behind_dialog();
+    h.run_steps(2);
+    assert_eq!(toast(&h), refusal("photo.png"));
+    h.state_mut().toast = None;
+    h.state_mut().choose_field_image("anything");
+    h.run_steps(2);
+    assert_eq!(toast(&h), refusal("photo.png"));
+    assert!(unchanged(&h));
+}
+
+/// Create custom stamp: the dialog doesn't open for a GIF, whatever it is called.
+#[test]
+fn a_new_custom_stamp_refuses_a_removed_format() {
+    let mut h = harness();
+    h.state_mut().start_custom_stamp("logo.png".into(), GIF.to_vec());
+    h.run_steps(2);
+    assert_eq!(toast(&h), refusal("logo.png"));
+    assert_eq!(h.state().dialog, None);
+    assert!(h.state().custom_stamps.is_empty());
+}
+
+/// Watermark, background and header & footer ▸ Browse… keep no file the marks can't use.
+#[test]
+fn a_watermark_file_refuses_a_removed_format() {
+    let mut h = harness();
+    h.state_mut().execute("edit.watermark");
+    h.run_steps(2);
+    crate::support::outside_menus(&h, "File").click();
+    h.run_steps(2);
+    let gif = gif_named("logo.jpg");
+    h.state_mut().pick_override = Some(vec![gif.to_string_lossy().into_owned()]);
+    h.get_by_label("Browse…").click();
+    h.run_steps(3);
+    assert_eq!(toast(&h), refusal("logo.jpg"));
+    assert!(h.state().marks_draft.file.is_none());
+}
+
+/// A file dropped on the window, as the windowing layer hands it over.
+#[derive(Debug)]
+struct Dropped(std::path::PathBuf, Vec<u8>);
+
+impl egui::DroppedFile for Dropped {
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+    fn bytes(&self) -> Result<Vec<u8>, String> {
+        Ok(self.1.clone())
+    }
+}
+
+/// The signature pad's Image and Scan tabs, picked or dropped, refuse a GIF in words, not with
+/// the decoder's English.
+#[test]
+fn the_signature_pad_refuses_a_removed_format() {
+    let mut h = harness();
+    h.state_mut().execute("sign.fill.signature");
+    h.run_steps(2);
+    for tab in ["Image", "Scan"] {
+        h.get_by_label(tab).click();
+        h.run_steps(2);
+        let gif = gif_named("signature.png");
+        h.state_mut().pick_override = Some(vec![gif.to_string_lossy().into_owned()]);
+        h.get_by_label(if tab == "Image" { "Browse…" } else { "Choose photo…" }).click();
+        h.run_steps(3);
+        assert_eq!(toast(&h), refusal("signature.png"), "{tab}: picked");
+        h.state_mut().toast = None;
+        h.input_mut().dropped_files.push(std::sync::Arc::new(Dropped("dropped.png".into(), GIF.to_vec())));
+        h.run_steps(3);
+        assert_eq!(toast(&h), refusal("dropped.png"), "{tab}: dropped");
+        h.state_mut().toast = None;
+        assert!(h.state().signature_draft.image.is_none() && h.state().signature_draft.scan.is_none());
+    }
+}

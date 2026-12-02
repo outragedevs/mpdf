@@ -974,6 +974,9 @@ impl crate::PdfCraftApp {
         let read = |app: &mut Self, path: std::path::PathBuf| match std::fs::read(&path) {
             Ok(bytes) => {
                 let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                if app.refuse_removed_image(&name, &bytes) {
+                    return;
+                }
                 then(app, name, bytes);
             }
             Err(e) => app.notify_fmt("Couldn't read {name}: {e}", &[("name", &path.display().to_string()), ("e", &e.to_string())]),
@@ -1134,7 +1137,7 @@ impl crate::PdfCraftApp {
             match app.session.apply(id, edit) {
                 // Every view of the document shows the picture (split view shows it twice).
                 Ok(_) => app.document_changed_through(id, app.asking_tab(id)),
-                Err(e) => app.notify(e.to_string()),
+                Err(e) => app.notify_edit_error(&e),
             }
         });
     }

@@ -81,6 +81,7 @@ mod recent_files;
 mod recovery;
 mod redact;
 mod reload;
+mod removed_images;
 mod scan_clean;
 mod script_noop;
 mod scroll_prefetch;

@@ -795,8 +795,13 @@ pub(crate) fn body(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: &Tokens, kind: M
             if app.dialog_epoch() != epoch {
                 return;
             }
-            app.marks_draft.file =
-                std::fs::read(&p).ok().map(|b| (p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), std::sync::Arc::new(b)));
+            let file = std::fs::read(&p).ok().map(|b| (p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), b));
+            if let Some((name, bytes)) = &file
+                && app.refuse_removed_image(name, bytes)
+            {
+                return;
+            }
+            app.marks_draft.file = file.map(|(name, bytes)| (name, std::sync::Arc::new(bytes)));
         });
     }
     (apply, cancel)

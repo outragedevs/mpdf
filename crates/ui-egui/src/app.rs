@@ -462,6 +462,28 @@ impl PdfCraftApp {
         self.notify(error.to_string());
     }
 
+    /// Refuse a GIF, PCX or JPEG 2000 image (formats mPDF removed, recognised by signature alone)
+    /// before it is used, saying so in the interface language. `true` when refused.
+    pub(crate) fn refuse_removed_image(&mut self, name: &str, bytes: &[u8]) -> bool {
+        if !pdfcraft_engine::removed_image(bytes) {
+            return false;
+        }
+        self.notify_edit_error(&pdfcraft_engine::EditError::Create(pdfcraft_engine::CreateError::Unsupported(name.into())));
+        true
+    }
+
+    /// [`refuse_removed_image`](Self::refuse_removed_image) for a file a picker named, by its
+    /// first bytes; a file that can't be read is left to the caller's own read.
+    pub(crate) fn refuse_removed_image_file(&mut self, path: &std::path::Path) -> bool {
+        use std::io::Read as _;
+        let mut head = Vec::new();
+        if std::fs::File::open(path).and_then(|f| f.take(16).read_to_end(&mut head)).is_err() {
+            return false;
+        }
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        self.refuse_removed_image(&name, &head)
+    }
+
     /// Notify an engine error, in the interface language where the engine names it by kind.
     pub fn notify_edit_error(&mut self, error: &pdfcraft_engine::EditError) {
         self.notify(edit_error_text(error));

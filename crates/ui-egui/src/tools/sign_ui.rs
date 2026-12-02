@@ -611,6 +611,9 @@ impl PdfCraftApp {
             if app.dialog_epoch() != epoch || app.dialog != Some(crate::Dialog::Sign) {
                 return;
             }
+            if app.refuse_removed_image_file(&path) {
+                return;
+            }
             // Scanned paper becomes transparent, as for Fill & Sign image signatures.
             let image = std::fs::File::open(path)
                 .map_err(pdfcraft_engine::signature_image::SignatureImageError::from)
@@ -769,6 +772,24 @@ impl PdfCraftApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Sign ▸ Choose image… refuses a GIF (a format mPDF removed) by its bytes, whatever its
+    /// name, in the interface language, and keeps the dialog's graphic.
+    #[test]
+    fn the_signing_graphic_refuses_a_removed_image_format() {
+        let gif = scratch().join("seal.png");
+        std::fs::write(&gif, b"GIF89a\x01\x00\x01\x00\x80\x00\x00").unwrap();
+        let mut app = PdfCraftApp::new();
+        app.set_option("language", "en").unwrap();
+        app.open_bytes("doc.pdf", None, include_bytes!("../../tests/data/form.pdf").to_vec()).unwrap();
+        app.start_signing(0, Some([10.0, 10.0, 110.0, 60.0]), None, None);
+        app.pick_override = Some(vec![gif.to_string_lossy().into_owned()]);
+        app.pick_sign_graphic_image();
+        app.process_picked();
+        assert_eq!(app.toast.as_ref().map(|t| t.0.as_str()), Some("seal.png: use a PNG, JPEG, TIFF or BMP image"));
+        let d = app.sign_draft.as_ref().expect("still signing");
+        assert!(d.image.is_none() && !matches!(d.graphic, SignGraphic::Image(_)));
+    }
 
     /// A fresh folder per call: tests run in parallel.
     fn scratch() -> PathBuf {
