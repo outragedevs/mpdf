@@ -1074,8 +1074,7 @@ fn save_prompt_stays_inside_the_screen_for_a_long_filename() {
 #[test]
 fn save_prompt_fits_the_smallest_window_whatever_the_name() {
     // Issue #236: wrapping (#161) kept the prompt narrow, but a long enough name still grew it
-    // taller than the window and pushed the buttons off-screen. On the web a `?file=` URL names
-    // the document, so the name has no length limit. Long names now give way in the middle.
+    // taller than the window and pushed the buttons off-screen. Long names now give way in the middle.
     let names = [
         format!("{}.pdf", "a".repeat(400)),
         format!("{}.pdf", "Quarterly_Report_FY2026_Final_v3_".repeat(12)),
@@ -3381,8 +3380,7 @@ fn copy_drag(h: &mut Harness<'static, PdfCraftApp>, from: egui::Pos2, to: egui::
 }
 
 /// The copy modifier of the OS the app reports: Option on macOS, Ctrl elsewhere. That is the OS
-/// the gesture itself reads, so a Mac browser — a wasm build, where `cfg!(target_os = "macos")` is
-/// false — is covered by asking the context rather than the target.
+/// the gesture itself reads, so the context is asked rather than the target.
 fn copy_modifiers(h: &Harness<'static, PdfCraftApp>) -> Modifiers {
     if h.ctx.os() == egui::os::OperatingSystem::Mac { Modifiers::ALT } else { Modifiers::CTRL }
 }
@@ -3420,9 +3418,8 @@ fn dragging_with_the_copy_modifier_copies_the_pages_into_the_gap() {
     assert_eq!(sel, vec![3], "the copy is selected");
 }
 
-/// macOS is not only `cfg!(target_os = "macos")`: the wasm build runs in a Mac browser, where the
-/// cfg is false but the context says Mac. The gesture must follow the context, or Option-drag
-/// there moves the pages instead of copying them (#3092 review).
+/// The gesture follows the OS the context reports, or Option-drag on a Mac moves the pages
+/// instead of copying them (#3092 review).
 #[test]
 fn option_copies_and_ctrl_moves_when_the_context_reports_macos() {
     let grab = |h: &Harness<'static, PdfCraftApp>, label: &str| h.get_by_label(label).rect();
@@ -6424,27 +6421,6 @@ fn the_delete_key_deletes_pages_picked_in_the_pages_panel_but_never_every_page()
     h.run_steps(4);
     assert_eq!(page_texts(h.state()), ["Page 1"]);
     assert_eq!(h.state().views[0].current, 0);
-}
-
-#[test]
-fn host_dirty_hears_when_unsaved_work_appears_and_goes() {
-    let reports = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    let sink = reports.clone();
-    let mut h = harness(2, move |app| {
-        app.set_option("organize", "on").unwrap();
-        app.host_dirty = Some(Box::new(move |dirty| sink.lock().unwrap().push(dirty)));
-    });
-    assert_eq!(reports.lock().unwrap().last(), Some(&false), "a freshly opened document has nothing unsaved");
-    h.get_by_label("Rotate clockwise").click();
-    h.run_steps(3);
-    assert_eq!(reports.lock().unwrap().last(), Some(&true), "an edit is unsaved work");
-
-    let out = temp_path("host-dirty.pdf");
-    h.state_mut().save_override = Some(out.to_string_lossy().into_owned());
-    h.key_press_modifiers(Modifiers::COMMAND, Key::S);
-    h.run_steps(3);
-    assert_eq!(reports.lock().unwrap().last(), Some(&false), "saving clears it");
-    let _ = std::fs::remove_file(out);
 }
 
 #[test]

@@ -41,7 +41,7 @@ pub(crate) struct Fling {
 
 impl Default for Fling {
     fn default() -> Self {
-        Self::new(!cfg!(any(target_os = "macos", target_arch = "wasm32")))
+        Self::new(!cfg!(target_os = "macos"))
     }
 }
 

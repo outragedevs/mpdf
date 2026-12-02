@@ -587,32 +587,25 @@ fn empty_state(app: &mut PdfCraftApp, ui: &mut egui::Ui, t: &Tokens, files_hover
         ui.add_space(4.0);
         ui.label(egui::RichText::new(tl!("Drop PDFs, images, text files or folders here, or choose them.")).color(t.text_faint));
         ui.add_space(12.0);
-        let folders = cfg!(not(target_arch = "wasm32"));
         // Centre the buttons: measure them first.
         let font = theme::medium(12.5);
         let width = |s: &str| ui.fonts_mut(|f| f.layout_no_wrap(s.to_owned(), font.clone(), t.text).size().x);
-        let total = width(tl!("Add files…")) + 26.0 + if folders { width(tl!("Add folder…")) + 46.0 + 8.0 } else { 0.0 };
+        let total = width(tl!("Add files…")) + 26.0 + width(tl!("Add folder…")) + 46.0 + 8.0;
         ui.horizontal(|ui| {
             ui.add_space(((ui.available_width() - total) / 2.0).max(0.0));
             ui.spacing_mut().item_spacing.x = 8.0;
             if widgets::pill_button(ui, tl!("Add files…"), true).clicked() {
                 app.combine_dialog();
             }
-            if folders && widgets::icon_pill(ui, "folder", tl!("Add folder…"), false).clicked() {
+            if widgets::icon_pill(ui, "folder", tl!("Add folder…"), false).clicked() {
                 app.combine_add_folder(false);
             }
         });
     });
 }
 
-/// "Add files…" with a menu of the other ways to add: folders (desktop).
+/// "Add files…" with a menu of the other ways to add: folders.
 fn add_menu(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
-    if !cfg!(not(target_arch = "wasm32")) {
-        if widgets::icon_pill(ui, "plus", tl!("Add files…"), false).clicked() {
-            app.combine_dialog();
-        }
-        return;
-    }
     let (main, more) = widgets::split_pill(ui, "plus", tl!("Add files…"), tl!("More ways to add files"));
     if main.clicked() {
         app.combine_dialog();

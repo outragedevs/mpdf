@@ -88,7 +88,7 @@ pub(super) fn save_prompt(app: &mut PdfCraftApp, ctx: &egui::Context) {
         return;
     };
     let t = Tokens::get(ctx);
-    // Wrapping alone (#161) still let a long enough name (a web `?file=` URL has no limit) grow
+    // Wrapping alone (#161) still let a long enough name grow
     // the prompt taller than the window (#236); 80 characters wrap to a few lines.
     let shown = shorten_middle(&name, 80);
     let mut choice: Option<Option<bool>> = None;

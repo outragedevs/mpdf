@@ -1,7 +1,7 @@
 //! Restore last view settings when reopening documents (Acrobat's Preferences ▸ Documents
 //! option; #1767): the page, zoom and page display (with the two-page cover setting) a file was
 //! last shown with, remembered by its path when its tab is closed or settings are saved, and
-//! applied when the file is opened again. Desktop only: a document without a file has nothing to be found by.
+//! applied when the file is opened again. A document without a file has nothing to be found by.
 
 use serde::Serialize;
 
@@ -28,14 +28,8 @@ pub struct LastView {
 }
 
 /// As `last_session` keys files (and the web has no paths to remember).
-#[cfg(not(target_arch = "wasm32"))]
 fn absolute(path: &str) -> String {
     std::path::absolute(path).map_or_else(|_| path.to_string(), |p| p.to_string_lossy().into_owned())
-}
-
-#[cfg(target_arch = "wasm32")]
-fn absolute(path: &str) -> String {
-    path.to_string()
 }
 
 impl PdfCraftApp {

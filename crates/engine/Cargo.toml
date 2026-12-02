@@ -43,8 +43,6 @@ url = "2.5"
 idna = "1.1"
 icu_properties = "2.3"
 unicode-segmentation = "1.13"
-
-[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 # Already in the graph through lopdf; used only for the local UTC offset ("today"). The workspace
 # entry is std-only; this target adds `clock` for `chrono::Local::now`.
 chrono = { workspace = true, features = ["clock"] }
@@ -63,9 +61,6 @@ rustix = { version = "1", features = ["fs"] }
 # own dependencies (tempfile, windows-sys 0.52) are already in the graph. On Windows
 # `move_atomic` is that one call, with no fallback; it opens no connection.
 atomicwrites = "0.4.4"
-
-[target.'cfg(target_arch = "wasm32")'.dependencies]
-getrandom = { version = "0.4", features = ["wasm_js"] }
 
 [dev-dependencies]
 craft-tiff = { workspace = true }

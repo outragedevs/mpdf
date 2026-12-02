@@ -2,7 +2,6 @@
 //! click an empty signature field), the Sign with a Digital ID / Configure New Digital ID /
 //! Sign as dialogs, the Signatures panel, and the signature message bar.
 
-#[cfg(not(target_arch = "wasm32"))]
 use crate::file_filter::AddFilterAnyCase as _;
 use std::path::PathBuf;
 
@@ -348,7 +347,6 @@ impl PdfCraftApp {
     /// back. Called every frame.
     pub(crate) fn settle_presign(&mut self) {
         let Some((doc, depth)) = self.presign else { return };
-        #[cfg(not(target_arch = "wasm32"))]
         if self.pickers.pending() {
             return;
         }
@@ -535,7 +533,6 @@ impl PdfCraftApp {
         // Signing saves, as in Acrobat: choose where (a cancelled save cancels signing). The
         // document is signed once the user has chosen.
         let name = self.session.get(doc_id).map(|d| d.name.clone()).unwrap_or_default();
-        #[cfg(not(target_arch = "wasm32"))]
         let folder = self.session.get(doc_id).and_then(|d| d.path.clone());
         let stem = name.trim_end_matches(".pdf").trim_end_matches(".PDF").to_string();
         let sign_and_save = move |app: &mut Self, path: PathBuf| -> Result<(), String> {
@@ -561,7 +558,6 @@ impl PdfCraftApp {
                 return Err(format!("Could not save: {e}"));
             }
             // Our own write is not a change on disk to reload (#431).
-            #[cfg(not(target_arch = "wasm32"))]
             app.watch.known_now(doc_id, &path.to_string_lossy());
             app.session.mark_signed(doc_id, signed, Some(path.to_string_lossy().into_owned())).map_err(|e| e.to_string())?;
             // Then its postSign scripts; what they change is a change after signing, to save.
@@ -584,7 +580,6 @@ impl PdfCraftApp {
         };
         match self.save_override.clone() {
             Some(p) => sign_and_save(self, PathBuf::from(p)),
-            #[cfg(not(target_arch = "wasm32"))]
             None => {
                 let dialog = rfd::AsyncFileDialog::new().add_filter_any_case("PDF", &["pdf"]).set_file_name(format!("{stem}_signed.pdf"));
                 let dialog = crate::editing::in_document_folder(dialog, folder.as_deref());
@@ -601,11 +596,6 @@ impl PdfCraftApp {
                 });
                 if asked { Ok(()) } else { Err(String::new()) }
             }
-            #[cfg(target_arch = "wasm32")]
-            None => {
-                let _ = (stem, sign_and_save);
-                Err(String::new())
-            }
         }
     }
 
@@ -615,7 +605,6 @@ impl PdfCraftApp {
     }
 
     /// Sign as ▸ Choose image…: answered only into the signing dialog that asked.
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn pick_sign_graphic_image(&mut self) {
         let epoch = self.dialog_epoch();
         let dialog = rfd::AsyncFileDialog::new().add_filter_any_case(tl!("Image"), &["png", "jpg", "jpeg"]);

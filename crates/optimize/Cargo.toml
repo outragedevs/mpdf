@@ -22,9 +22,7 @@ image = { version = "0.25", default-features = false }
 # JPEG decoding and encoding via craft-libs.
 craft-jpeg = { workspace = true }
 craft-image-codecs = { workspace = true }
-
 # Lets other programs go first while a copy is being made.
-[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 thread-priority = "3.1"
 
 [dev-dependencies]

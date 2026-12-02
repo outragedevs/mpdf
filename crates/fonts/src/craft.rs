@@ -329,7 +329,6 @@ mod tests {
         for face in &other {
             let len = face.bytes.len();
             let native_ui = NATIVE_UI_CJK_FAMILIES.contains(&face.family);
-            assert!(!cfg!(target_arch = "wasm32") || !native_ui, "native UI face in web payload");
             let cap = if native_ui { MAX_NATIVE_UI_CJK_BYTES } else { MAX_OTHER_CJK_BYTES };
             assert!(u64::try_from(len).is_ok_and(|n| n <= cap), "{} is embedded at {len} bytes", face.name());
         }

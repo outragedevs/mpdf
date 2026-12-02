@@ -451,8 +451,7 @@ pub fn text_layer(words: &[PlacedWord], plan: &pdfcraft_fonts::TextPlan) -> Vec<
 }
 
 /// The recognised lines as JSON, `[[["word", left, top, right, bottom], …], …]`, with the
-/// word's confidence as a sixth item when it has one: how the web build's OCR workers send what
-/// they found back to the page.
+/// word's confidence as a sixth item when it has one.
 pub fn lines_to_json(lines: &[Line]) -> String {
     let word = |w: &Word| {
         let mut items = vec![serde_json::json!(w.text), w.rect[0].into(), w.rect[1].into(), w.rect[2].into(), w.rect[3].into()];
@@ -924,7 +923,7 @@ mod tests {
         assert_eq!(ok.gray(-1, -1), Some(255));
     }
 
-    /// The web build loads the models from downloaded bytes; they read the same text.
+    /// Models loaded from bytes read the same text.
     #[test]
     fn reads_rendered_text_with_models_from_bytes() {
         let Some(models) = Models::find().filter(|m| m.detection.ends_with(DETECTION_MODEL)) else {
@@ -940,8 +939,7 @@ mod tests {
         assert!(text.iter().any(|t| t.contains("HELL") && t.contains("WOR")), "{text:?}");
     }
 
-    /// The web build's workers send lines back as JSON; they arrive unchanged, credited to the
-    /// engine the worker ran.
+    /// Lines sent as JSON arrive unchanged, credited to the engine that read them.
     #[test]
     fn lines_survive_json() {
         let lines = vec![

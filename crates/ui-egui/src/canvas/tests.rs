@@ -2029,7 +2029,7 @@ fn rasters_on_screen_size_the_allowance_for_arriving_pages() {
     for req in v.last_queue.clone() {
         assert!(v.receive_result(&ctx, solid_result(req, 2980, 3850)) > 0, "on-screen page {} uploaded", req.page);
     }
-    assert!(v.admit_texture(off_screen, 150 * mib), "two 43.8 MiB pages on screen allow 350 MiB, or 256 MiB on the web");
+    assert!(v.admit_texture(off_screen, 150 * mib), "two 43.8 MiB pages on screen allow 350 MiB");
     assert!(!v.admit_texture(off_screen, 400 * mib), "past the largest allowance");
     ctx.end_pass().textures_delta.clear();
 }
@@ -2060,7 +2060,7 @@ fn the_page_allowance_is_eight_on_screen_rasters_within_its_limits() {
     assert_eq!(cache::page_budget(20 * mib), 160 * mib);
     let ceiling = cache::page_budget(usize::MAX);
     assert_eq!(cache::page_budget(64 * mib), ceiling);
-    assert_eq!(ceiling, if cfg!(target_arch = "wasm32") { 256 * mib } else { 384 * mib });
+    assert_eq!(ceiling, 384 * mib);
 }
 
 #[test]

@@ -92,7 +92,7 @@ fn a_stale_synthetic_batch_is_dropped_and_reported() {
             request: 41,
             epoch: 1,
             started: false,
-            since: web_time::Instant::now(),
+            since: std::time::Instant::now(),
             release: Vec::new(),
             batches: VecDeque::from([vec![egui::Event::PointerMoved(egui::pos2(1.0, 1.0))]]),
         });
@@ -118,7 +118,7 @@ fn a_stale_request_does_not_drop_a_later_current_one() {
             request: 41,
             epoch: 1,
             started: false,
-            since: web_time::Instant::now(),
+            since: std::time::Instant::now(),
             release: Vec::new(),
             batches: VecDeque::from([vec![egui::Event::PointerMoved(egui::pos2(1.0, 1.0))]]),
         });
@@ -126,7 +126,7 @@ fn a_stale_request_does_not_drop_a_later_current_one() {
             request: 42,
             epoch: 2,
             started: false,
-            since: web_time::Instant::now(),
+            since: std::time::Instant::now(),
             release: Vec::new(),
             batches: VecDeque::from([vec![egui::Event::PointerMoved(egui::pos2(2.0, 2.0))]]),
         });
@@ -156,7 +156,7 @@ fn a_started_request_finishes_its_batches_after_focus_moves() {
             request: 9,
             epoch: 7,
             started: false,
-            since: web_time::Instant::now(),
+            since: std::time::Instant::now(),
             release: Vec::new(),
             batches: VecDeque::from([
                 vec![egui::Event::Key { key: egui::Key::Tab, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }],
@@ -251,7 +251,7 @@ impl Host for ReadinessHost {
 }
 
 /// The admission timestamp of the one pending request, whichever kind it is.
-fn pending_since(control: &Control) -> Option<web_time::Instant> {
+fn pending_since(control: &Control) -> Option<std::time::Instant> {
     let first = control.pending.first()?;
     match first {
         Pending::Frames { since, .. } | Pending::Screenshot { since, .. } => Some(*since),
@@ -265,7 +265,7 @@ fn a_request_expired_in_the_channel_is_never_dispatched_or_deferred() {
         let (mut control, client) = attach(&ctx);
         let mut host = ReadinessHost::new(ready);
         let (reply, waiting) = channel();
-        let since = web_time::Instant::now().checked_sub(std::time::Duration::from_secs(10)).unwrap();
+        let since = std::time::Instant::now().checked_sub(std::time::Duration::from_secs(10)).unwrap();
         client.tx.send(ControlRequest { since, method: "ui.state".into(), params: json!({}), reply }).unwrap();
         control.tick(&ctx, &mut host);
         let error = waiting.try_recv().expect("expired channel request replies on the first tick").expect_err("expired request cannot dispatch");
@@ -286,7 +286,7 @@ fn a_deferred_request_expires_instead_of_dispatching_after_the_deadline() {
     control.tick(&ctx, &mut host);
     assert_eq!(control.deferred.len(), 1, "unready host defers the request");
     assert!(waiting.try_recv().is_err(), "it is not answered while starting");
-    let past = web_time::Instant::now().checked_sub(std::time::Duration::from_secs(10)).unwrap();
+    let past = std::time::Instant::now().checked_sub(std::time::Duration::from_secs(10)).unwrap();
     for deferred in &mut control.deferred {
         deferred.since = past;
     }
@@ -324,10 +324,6 @@ fn a_fresh_deferred_request_still_dispatches_when_the_app_becomes_ready() {
 fn a_startup_wait_counts_against_one_admission_deadline_in_every_phase() {
     let params = [("ui.type", json!({ "text": "x" })), ("ui.resize", json!({ "width": 800, "height": 600 })), ("ui.screenshot", json!({}))];
     for (method, params) in params {
-        // `ui.resize` needs a native window; the other phases are checked on every target.
-        if method == "ui.resize" && cfg!(target_arch = "wasm32") {
-            continue;
-        }
         let ctx = egui::Context::default();
         // A real window size, so an admitted screenshot has capturable geometry.
         ctx.run_ui(
@@ -342,7 +338,7 @@ fn a_startup_wait_counts_against_one_admission_deadline_in_every_phase() {
         assert_eq!(control.deferred.len(), 1, "{method}: deferred while starting");
         // Three of the five seconds were spent starting: the request is still inside its
         // deadline, but only just.
-        let arrived = web_time::Instant::now().checked_sub(std::time::Duration::from_secs(3)).unwrap();
+        let arrived = std::time::Instant::now().checked_sub(std::time::Duration::from_secs(3)).unwrap();
         for deferred in &mut control.deferred {
             deferred.since = arrived;
         }
@@ -404,7 +400,7 @@ fn a_request_that_outlasted_startup_reports_that_the_app_finished_starting() {
     let waiting = client.send("ui.state", json!({}));
     control.tick(&ctx, &mut host);
     assert_eq!(control.deferred.len(), 1);
-    let past = web_time::Instant::now().checked_sub(std::time::Duration::from_secs(10)).unwrap();
+    let past = std::time::Instant::now().checked_sub(std::time::Duration::from_secs(10)).unwrap();
     for deferred in &mut control.deferred {
         deferred.since = past;
     }
@@ -437,17 +433,17 @@ fn a_timed_out_started_request_cancels_pointer_and_releases_keys() {
                 vec![egui::Event::PointerMoved(egui::pos2(40.0, 48.0))],
                 vec![key(false), egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: held }],
             ],
-            web_time::Instant::now(),
+            std::time::Instant::now(),
         )
         .unwrap();
     let (reply, rx) = channel();
-    control.pending.push(Pending::Frames { until_pass: u64::MAX, batches: ids, since: web_time::Instant::now(), reply, value: json!({}) });
+    control.pending.push(Pending::Frames { until_pass: u64::MAX, batches: ids, since: std::time::Instant::now(), reply, value: json!({}) });
     ctx.run_ui(egui::RawInput::default(), |_| {}).drop_without_applying_deltas();
     assert!(ctx.input(|i| i.keys_down.contains(&egui::Key::Enter) && i.pointer.primary_down()));
     assert_eq!(ctx.input(|i| i.modifiers), held);
     age_input(&mut control);
     let next = egui::pos2(80.0, 90.0);
-    control.inject(vec![vec![egui::Event::PointerMoved(next)]], web_time::Instant::now()).unwrap();
+    control.inject(vec![vec![egui::Event::PointerMoved(next)]], std::time::Instant::now()).unwrap();
     control.finish_pending(&ctx, &mut NoopHost);
     assert!(rx.try_recv().unwrap().unwrap_err().contains("not being drawn"));
     assert!(control.pending.is_empty());
@@ -477,11 +473,11 @@ fn a_deadline_crossing_inside_an_admitted_pass_cancels_before_the_next_interacti
                 ],
                 vec![egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE }],
             ],
-            web_time::Instant::now(),
+            std::time::Instant::now(),
         )
         .unwrap();
     let (reply, rx) = channel();
-    control.pending.push(Pending::Frames { until_pass: u64::MAX, batches: ids, since: web_time::Instant::now(), reply, value: json!({}) });
+    control.pending.push(Pending::Frames { until_pass: u64::MAX, batches: ids, since: std::time::Instant::now(), reply, value: json!({}) });
     ctx.run_ui(egui::RawInput::default(), |ui| {
         assert!(ui.input(|i| i.pointer.primary_down()), "the press was admitted before expiry");
         age_input(&mut control);
@@ -502,7 +498,7 @@ fn a_deadline_crossing_inside_an_admitted_pass_cancels_before_the_next_interacti
 /// Deterministic elapsed-time input: age the same admission in both halves, without sleeping
 /// or fabricating any egui pointer/widget state.
 fn age_input(control: &mut Control) {
-    let past = web_time::Instant::now().checked_sub(std::time::Duration::from_secs(10)).unwrap();
+    let past = std::time::Instant::now().checked_sub(std::time::Duration::from_secs(10)).unwrap();
     for request in &mut control.shared.lock().unwrap().inject {
         request.since = past;
     }
@@ -763,7 +759,7 @@ fn a_timed_out_screenshot_releases_its_slot_and_budget() {
         callback: Some(callback),
         region: None,
         reply,
-        since: web_time::Instant::now().checked_sub(std::time::Duration::from_secs(10)).unwrap_or_else(web_time::Instant::now),
+        since: std::time::Instant::now().checked_sub(std::time::Duration::from_secs(10)).unwrap_or_else(std::time::Instant::now),
         geometry: Geometry { size: egui::vec2(800.0, 600.0), pixels_per_point: 1.0, epoch: 0 },
         reserved: 800 * 600 * 4,
         attempts: 0,
@@ -799,7 +795,11 @@ fn completed_screenshots_obey_the_admission_deadline_before_success_or_retry() {
             callback: None,
             region: None,
             reply,
-            since: if expired { web_time::Instant::now().checked_sub(std::time::Duration::from_secs(10)).unwrap() } else { web_time::Instant::now() },
+            since: if expired {
+                std::time::Instant::now().checked_sub(std::time::Duration::from_secs(10)).unwrap()
+            } else {
+                std::time::Instant::now()
+            },
             geometry,
             reserved: geometry.image_bytes().unwrap(),
             attempts: 0,
@@ -844,7 +844,7 @@ fn expired_unissued_screenshots_are_not_issued_and_late_callbacks_are_harmless()
         callback: Some(callback),
         region: None,
         reply,
-        since: web_time::Instant::now().checked_sub(std::time::Duration::from_secs(10)).unwrap(),
+        since: std::time::Instant::now().checked_sub(std::time::Duration::from_secs(10)).unwrap(),
         geometry,
         reserved: 64 * 32 * 4,
         attempts: 0,
@@ -880,7 +880,7 @@ fn one_batch_is_consumed_by_one_pass() {
             request: 1,
             epoch: 3,
             started: false,
-            since: web_time::Instant::now(),
+            since: std::time::Instant::now(),
             release: Vec::new(),
             batches: VecDeque::from([vec![egui::Event::PointerMoved(egui::pos2(2.0, 3.0))]]),
         });
@@ -888,7 +888,7 @@ fn one_batch_is_consumed_by_one_pass() {
             request: 2,
             epoch: 3,
             started: false,
-            since: web_time::Instant::now(),
+            since: std::time::Instant::now(),
             release: Vec::new(),
             batches: VecDeque::from([vec![egui::Event::PointerMoved(egui::pos2(4.0, 5.0))]]),
         });

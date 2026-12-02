@@ -10,7 +10,7 @@
 //! asks where, starting at that path, and later saves write where the user chose (#3923).
 //!
 //! Encrypted documents are stored encrypted (the working file is), so recovery never writes
-//! plaintext of a protected document to disk. The web build has no recovery store yet.
+//! plaintext of a protected document to disk.
 //!
 //! On Unix the folder is owner-only (`0o700`), so other accounts on the machine can't read the
 //! snapshots of documents that aren't encrypted.
@@ -192,8 +192,7 @@ impl RecoveryStore {
 
 /// The OCR Verify screen's per-language user dictionary folder, next to the recovery store:
 /// the portable data folder's `Dictionary` in portable mode ([`crate::portable`]), otherwise
-/// `…/mPDF/Dictionary` in the platform's per-user data folder. `None` where files are not
-/// kept (the web build).
+/// `…/mPDF/Dictionary` in the platform's per-user data folder. `None` where there is none.
 pub fn default_dictionary_dir() -> Option<PathBuf> {
     if let Some(dir) = crate::portable::data_dir() {
         return Some(dir.join("Dictionary"));
@@ -383,9 +382,9 @@ impl PdfCraftApp {
 
     /// Autosave when the interval has passed (called by `logic`, which also runs while hidden).
     ///
-    /// The deadline is monotonic (`web_time::Instant`): egui's input clock does not advance
+    /// The deadline is monotonic (`std::time::Instant`): egui's input clock does not advance
     /// during a hidden `run_logic`, so using it would stall autosave or restart its interval.
-    pub(crate) fn autosave_tick(&mut self, ctx: &egui::Context, now: web_time::Instant) {
+    pub(crate) fn autosave_tick(&mut self, ctx: &egui::Context, now: std::time::Instant) {
         if self.recovery.is_none() {
             return;
         }
@@ -415,7 +414,6 @@ impl PdfCraftApp {
         let Some(store) = self.recovery.clone() else { return };
         for key in keys {
             let Some(meta) = self.recoverable.iter().find(|m| &m.key == key).cloned() else { continue };
-            #[cfg(not(target_arch = "wasm32"))]
             if self.ctx.is_some() && !self.run_inline {
                 self.startup_superseded = true;
                 let result = self.schedule_open(crate::OpenRequest {
@@ -552,7 +550,7 @@ mod idle_tests {
         assert_eq!(distinct.len(), 200);
     }
 
-    fn frame(app: &mut PdfCraftApp, ctx: &egui::Context, now: web_time::Instant) -> Duration {
+    fn frame(app: &mut PdfCraftApp, ctx: &egui::Context, now: std::time::Instant) -> Duration {
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             app.autosave_tick(ui.ctx(), now);
         });
@@ -597,7 +595,7 @@ mod idle_tests {
         let bytes = app.session.create_blank(200.0, 300.0, 1).unwrap();
         let id = app.session.open_new("Untitled.pdf", bytes).unwrap();
         let ctx = egui::Context::default();
-        let base = web_time::Instant::now();
+        let base = std::time::Instant::now();
         frame(&mut app, &ctx, base);
         let mut delay = Duration::ZERO;
         for _ in 0..4 {
@@ -626,7 +624,7 @@ mod idle_tests {
         let bytes = app.session.create_blank(200.0, 300.0, 1).unwrap();
         let id = app.session.open_new("Untitled.pdf", bytes).unwrap();
         let ctx = egui::Context::default();
-        let base = web_time::Instant::now();
+        let base = std::time::Instant::now();
         frame(&mut app, &ctx, base);
         frame(&mut app, &ctx, base + Duration::from_secs(60));
         let entries = store.list();
@@ -682,7 +680,7 @@ mod idle_tests {
                 app.session.open_new("Unsaved.pdf", bytes).unwrap();
             }
             let ctx = egui::Context::default();
-            let base = web_time::Instant::now();
+            let base = std::time::Instant::now();
             let mut delay = Duration::ZERO;
             for _ in 0..4 {
                 delay = frame(&mut app, &ctx, base + Duration::from_secs(15));

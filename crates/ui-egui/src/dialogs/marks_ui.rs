@@ -3,7 +3,6 @@
 //! page the range selects, with the marks laid out on it. "Update" opens the same dialog in
 //! replace mode.
 
-#[cfg(not(target_arch = "wasm32"))]
 use crate::file_filter::AddFilterAnyCase as _;
 use std::collections::{HashMap, HashSet};
 
@@ -337,15 +336,14 @@ fn background_tint(d: &MarksDraft, found: Option<Backdrop>) -> Color32 {
 /// would tint the old one. The document without them is made once per dialog (it costs about a
 /// save). The page shown is drawn from it straight away, at the preview's small size, so neither
 /// a blank sheet nor the old marks show while it renders; the pages a step goes to next render
-/// ahead, off the UI thread (not on the web, where the pool renders on it), so stepping rarely
+/// ahead, off the UI thread, so stepping rarely
 /// waits.
 #[derive(Default)]
 pub(crate) struct UnmarkedPage {
     /// The document, its edit generation and the kind of mark taken away.
     key: Option<(pdfcraft_engine::DocId, u64, MarkKind)>,
     pages: Option<pdfcraft_engine::UnmarkedPages>,
-    /// Renders the pages next to the one shown, ahead. None on the web, where the pool renders on
-    /// the UI thread inside `try_recv`: it would draw them in the same frame too.
+    /// Renders the pages next to the one shown, ahead.
     renderer: Option<pdfcraft_render::RenderPool>,
     /// The pages rendered, with the scale (×1000) they were rendered at: the page shown and the
     /// pages next to it.
@@ -380,7 +378,7 @@ impl UnmarkedPage {
             *self = Self { key, ..Default::default() };
             if replace {
                 self.pages = doc.without_marks(kind).ok().flatten();
-                self.renderer = self.pages.as_ref().filter(|_| !cfg!(target_arch = "wasm32")).map(|p| p.renderer());
+                self.renderer = self.pages.as_ref().map(|p| p.renderer());
             }
         }
         self.pages.as_ref()?;
@@ -790,7 +788,6 @@ pub(crate) fn body(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: &Tokens, kind: M
         }
     });
     // Browse…: the picker answers on a later frame, into the draft.
-    #[cfg(not(target_arch = "wasm32"))]
     if browse {
         let dialog = rfd::AsyncFileDialog::new().add_filter_any_case(tl!("PDF or image"), &["pdf", "png", "jpg", "jpeg", "tif", "tiff", "bmp"]);
         let epoch = app.dialog_epoch();
@@ -803,8 +800,6 @@ pub(crate) fn body(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: &Tokens, kind: M
                 std::fs::read(&p).ok().map(|b| (p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), std::sync::Arc::new(b)));
         });
     }
-    #[cfg(target_arch = "wasm32")]
-    let _ = browse;
     (apply, cancel)
 }
 
@@ -826,11 +821,8 @@ fn mark_file(d: &MarksDraft) -> Option<pdfcraft_engine::MarkFile> {
 /// Source ▸ File: Browse…, the page of a PDF, and the size relative to the page. Returns true
 /// when Browse… was clicked (the caller shows the picker once it no longer borrows the draft).
 fn file_source(ui: &mut egui::Ui, d: &mut MarksDraft, kind: MarkKind) -> bool {
-    // Browse… is desktop-only.
-    #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
     let mut browse = false;
     ui.horizontal(|ui| {
-        #[cfg(not(target_arch = "wasm32"))]
         if ui.button(tl!("Browse…")).clicked() {
             browse = true;
         }

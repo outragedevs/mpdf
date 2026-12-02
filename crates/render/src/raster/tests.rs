@@ -1,4 +1,3 @@
-#[cfg(not(target_arch = "wasm32"))]
 fn render_gate(page: usize, shared_generation: bool) -> super::RenderGate {
     let barrier = || std::sync::Arc::new(std::sync::Barrier::new(2));
     super::RenderGate {
@@ -11,13 +10,11 @@ fn render_gate(page: usize, shared_generation: bool) -> super::RenderGate {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 fn parse_gate() -> super::ParseGate {
     let barrier = || std::sync::Arc::new(std::sync::Barrier::new(2));
     super::ParseGate { entered: barrier(), release: barrier() }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 fn receive_before_deadline(pool: &RenderPool) -> RenderedPage {
     // Generous: a loaded CI machine runs many render tests at once.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
@@ -30,7 +27,6 @@ fn receive_before_deadline(pool: &RenderPool) -> RenderedPage {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn shared_parser_is_lazy_and_initializes_once_under_contention() {
     use std::sync::{Barrier, atomic::AtomicUsize};
@@ -61,7 +57,6 @@ fn shared_parser_is_lazy_and_initializes_once_under_contention() {
     assert!(pdfs.iter().all(|pdf| Arc::ptr_eq(pdf, &pdfs[0])));
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn initializer_panic_publishes_one_failure_and_wakes_waiters() {
     use std::sync::{Barrier, atomic::AtomicUsize};
@@ -99,7 +94,6 @@ fn initializer_panic_publishes_one_failure_and_wakes_waiters() {
 /// held until the end of the test, so a waiter that can't cancel waits forever and fails the
 /// guard however long it is, and a correct one returns as soon as its thread runs. Two
 /// seconds was too short for a busy FreeBSD VM in CI to start the threads (#1970).
-#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn waiting_worker_can_cancel_before_initializer_returns() {
     use std::{
@@ -154,7 +148,6 @@ fn waiting_worker_can_cancel_before_initializer_returns() {
     assert!(initializer.join().unwrap().unwrap().is_some());
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn a_retired_pool_counts_its_threads_until_they_exit() {
     // Idle: its thread leaves as soon as the pool is gone.
@@ -179,7 +172,6 @@ fn a_retired_pool_counts_its_threads_until_they_exit() {
     assert_eq!(busy.running(), 0, "and the thread exits when it returns");
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn a_pool_without_replacements_never_runs_a_second_thread() {
     // The watchdog gives up on a render stuck in one long step; with no replacement, the
@@ -206,7 +198,6 @@ fn a_pool_without_replacements_never_runs_a_second_thread() {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn page_panic_retires_shared_generation_and_healthy_pages_use_private_parsers() {
     let pool = RenderPool::new(Arc::new(ONE_PAGE_TWICE.to_vec()), 3, RenderConfig::default());
@@ -236,7 +227,6 @@ fn page_panic_retires_shared_generation_and_healthy_pages_use_private_parsers() 
     assert_eq!(pool.shared.parses.load(Ordering::Relaxed), before, "a failed page does not trigger repeated parsing");
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn results_queued_before_invalidation_are_retried_privately() {
     let pool = RenderPool::new(Arc::new(ONE_PAGE.to_vec()), 1, RenderConfig::default());
@@ -251,7 +241,6 @@ fn results_queued_before_invalidation_are_retried_privately() {
     assert_eq!(pool.shared.parses.load(Ordering::Relaxed), 2);
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn a_slow_parse_is_not_a_timeout_and_its_pages_render() {
     use std::time::Duration;
@@ -295,7 +284,6 @@ fn a_slow_parse_is_not_a_timeout_and_its_pages_render() {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn shared_timeouts_retry_healthy_pages_privately_before_blacklisting() {
     use std::time::Duration;
@@ -343,7 +331,6 @@ fn shared_timeouts_retry_healthy_pages_privately_before_blacklisting() {
     assert!(lock(&pool._workers).len() <= 4, "the existing replacement cap is unchanged");
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn exhausted_private_retry_budget_reports_pending_and_future_requests() {
     use std::time::Duration;
@@ -385,7 +372,6 @@ fn exhausted_private_retry_budget_reports_pending_and_future_requests() {
     assert!(pool.try_recv().is_none());
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn a_failed_page_stays_refused_at_every_scale_and_generation_but_other_pages_render() {
     let pool = RenderPool::new(Arc::new(ONE_PAGE_TWICE.to_vec()), 1, RenderConfig::default());
@@ -404,7 +390,6 @@ fn a_failed_page_stays_refused_at_every_scale_and_generation_but_other_pages_ren
     assert!(rendered.error.is_none(), "another page still renders: {:?}", rendered.error);
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn replacing_a_request_during_initialization_skips_its_obsolete_render() {
     use std::time::Duration;
@@ -426,7 +411,6 @@ fn replacing_a_request_during_initialization_skips_its_obsolete_render() {
     assert_eq!(pool.shared.render_started.load(Ordering::Relaxed), 1, "obsolete page was skipped before rendering");
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn idle_and_skipped_workers_release_source_without_parsing() {
     for skipped in [false, true] {
@@ -454,7 +438,6 @@ fn idle_and_skipped_workers_release_source_without_parsing() {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn worker_reuses_parser_and_releases_source_after_rendering() {
     let bytes = Arc::new(ONE_PAGE.to_vec());
@@ -1323,7 +1306,6 @@ fn a_request_being_rendered_is_not_rendered_again() {
     assert_eq!(pool.shared.render_started.load(Ordering::Relaxed), 2, "each page rendered once");
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn replacing_an_in_flight_request_does_not_delay_the_replacement() {
     use super::*;
@@ -1358,7 +1340,6 @@ fn replacing_an_in_flight_request_does_not_delay_the_replacement() {
 
 /// A request cancelled while its worker waited for the shared parse must not leave that
 /// worker unable to render: the abort is not a parse result.
-#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn a_request_cancelled_while_waiting_for_the_parse_leaves_its_worker_usable() {
     use super::*;
@@ -1387,7 +1368,6 @@ fn a_request_cancelled_while_waiting_for_the_parse_leaves_its_worker_usable() {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 fn check_cancelled_parse_request_requeue(renew_before_abort: bool) {
     use super::*;
     use std::{sync::mpsc, time::Duration};
@@ -1431,19 +1411,16 @@ fn check_cancelled_parse_request_requeue(renew_before_abort: bool) {
     assert!(page.text.is_some(), "the exact cancelled text request completed");
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn cancelled_parse_request_can_be_requested_again() {
     check_cancelled_parse_request_requeue(false);
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn cancelled_parse_request_renewed_before_abort_is_requeued() {
     check_cancelled_parse_request_requeue(true);
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn request_removed_before_busy_publication_skips_parser_acquisition() {
     use std::{sync::mpsc, time::Duration};
@@ -1896,7 +1873,6 @@ fn renders_a_blue_rectangle() {
     assert_eq!(px(80, 5), &[255, 255, 255, 255]);
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn page_pixels_are_invariant_to_render_worker_count() {
     let blue = "0 0 1 rg 10 10 30 20 re f";
@@ -4234,7 +4210,6 @@ fn dictionaries_nested_without_keys_are_read_up_to_the_nesting_cap() {
 /// format (`{:?}`) the deepest nesting it admits, of arrays, dictionaries, both and
 /// dictionaries without keys, on a 512 KiB thread in a debug build. Measured when this was
 /// written (macOS arm64, dev profile): at most about 100 KiB, for `{:?}` of 128 dictionaries.
-#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn nesting_at_the_cap_fits_a_512_kib_stack() {
     use hayro_syntax::object::{FromBytes, Object};
@@ -9211,7 +9186,6 @@ trailer << /Root 1 0 R >>
 /// the document's config carries reading colours: a preview's job is fidelity to the
 /// printout, which is imposed from the uncoloured document. Covers both render paths —
 /// the inline `PageRenderer` and a pool worker.
-#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn print_preview_requests_render_with_reading_colors_off() {
     let content = "0 0 0 rg 10 10 30 20 re f";
@@ -10731,8 +10705,7 @@ mod isolated_cmyk_groups;
 ///
 /// And a later header for the same object number replaces the stand-in, so `N 0 R` cannot be left
 /// pointing at a body the exact key no longer names.
-#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
-#[cfg_attr(not(target_arch = "wasm32"), test)]
+#[test]
 fn a_rebuilt_tables_generation_0_stand_in_is_not_a_second_object() {
     // No table, no `startxref`, and no readable page tree: the pages are recovered by looking for
     // objects that are pages, which is where a doubled object shows up as a doubled page.
@@ -10777,8 +10750,7 @@ fn a_rebuilt_tables_generation_0_stand_in_is_not_a_second_object() {
 /// already files objects found in object streams under generation 0 -- so the object number is
 /// what identifies one. A readable generation that simply is not the one referenced
 /// (`3 99999 obj`) was lost the same way, and is covered here too.
-#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
-#[cfg_attr(not(target_arch = "wasm32"), test)]
+#[test]
 fn a_rebuilt_table_finds_an_object_whose_header_names_another_generation() {
     for generation in [
         // The generation the reference names, which always worked.

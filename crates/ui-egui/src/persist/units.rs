@@ -85,7 +85,6 @@ pub(crate) fn region_of(tag: &str) -> Option<String> {
     Some(region.to_ascii_uppercase())
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 fn detect() -> Option<Unit> {
     // The system's own measurement setting first: a terminal's LANG is often en_US whatever the region.
     #[cfg(target_os = "macos")]
@@ -136,11 +135,6 @@ fn windows_measure() -> Option<String> {
         RegistryValue::Sz(v) => Some(v),
         _ => None,
     }
-}
-
-#[cfg(target_arch = "wasm32")]
-fn detect() -> Option<Unit> {
-    None
 }
 
 #[cfg(test)]

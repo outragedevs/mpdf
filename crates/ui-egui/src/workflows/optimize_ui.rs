@@ -423,7 +423,6 @@ impl PdfCraftApp {
                 s.result = Some(result);
             }
         };
-        #[cfg(not(target_arch = "wasm32"))]
         if self.run_inline {
             work();
         } else if let Err(e) = std::thread::Builder::new().name("pdfcraft-optimize".into()).spawn(move || {
@@ -435,8 +434,6 @@ impl PdfCraftApp {
                 s.result = Some(Err(EditError::Optimize(e.to_string())));
             }
         }
-        #[cfg(target_arch = "wasm32")]
-        work();
         self.optimize_run = Some(OptimizeRun { doc: id, kind, destination, progress });
         self.poll_optimize();
     }

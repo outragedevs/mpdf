@@ -217,15 +217,6 @@ pub struct Reread {
     pub(crate) progress: Arc<Mutex<RereadProgress>>,
 }
 
-/// What the Verify screen was asked to read while the web build was still downloading the
-/// models ([`OcrVerify::models_landed`] starts it once they are in).
-#[derive(Clone, Copy, Debug, PartialEq)]
-#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-pub(crate) enum AwaitingModels {
-    Run,
-    Reread { page: usize, region: Option<[f32; 4]> },
-}
-
 /// A re-read's progress: the replacement words once the worker is done, and a cancel request.
 /// A cancelled re-read is discarded when it lands: the page's words stay as they were.
 #[derive(Default)]
@@ -262,11 +253,9 @@ pub struct OcrVerify {
     /// A page or region re-read running on a worker thread: the screen stays live (the review
     /// edits and navigation work) and the reading is applied by [`Self::poll_reread`].
     pub reread: Option<Reread>,
-    /// A run or re-read waiting for the web build's model download.
-    pub(crate) awaiting_models: Option<AwaitingModels>,
     /// The correction text field's current contents.
     pub correction: String,
-    /// Where the per-language dictionary files live (`None`: off, e.g. the web build).
+    /// Where the per-language dictionary files live (`None`: off).
     pub dictionary_dir: Option<PathBuf>,
     /// Language of the captured recognition, independent of the interface locale.
     pub dictionary_language: String,
@@ -316,7 +305,6 @@ impl Default for OcrVerify {
             cancelled: false,
             progress: None,
             reread: None,
-            awaiting_models: None,
             correction: String::new(),
             dictionary_dir: None,
             dictionary_language: "en".into(),
@@ -929,11 +917,6 @@ impl OcrVerify {
         }
         let Some(doc) = self.doc else { return };
         let settings = self.reread_settings(&app.ocr_draft);
-        #[cfg(target_arch = "wasm32")]
-        if app.web_models_missing() {
-            self.wait_for_models(AwaitingModels::Reread { page, region });
-            return;
-        }
         if let Some(region) = region {
             let Some(info) = app.session.get(doc).and_then(|d| d.info.pages.get(page)) else {
                 app.notify_error("the page is gone");
@@ -986,48 +969,6 @@ impl OcrVerify {
             return;
         }
         self.reread = Some(Reread { page, region, progress });
-    }
-
-    /// The web build is downloading the models: remember what was asked for and say so; it
-    /// starts when they land ([`Self::poll_models`]). Before, the read ran at once and failed
-    /// with the desktop's "set PDFCRAFT_MODELS" message, which means nothing in a browser.
-    #[cfg(target_arch = "wasm32")]
-    fn wait_for_models(&mut self, what: AwaitingModels) {
-        self.awaiting_models = Some(what);
-        self.message = tl!("Downloading the text recognition models…").to_string();
-    }
-
-    /// The web build: start what waited for the models once the download is over.
-    #[cfg(target_arch = "wasm32")]
-    pub(crate) fn poll_models(&mut self, app: &mut PdfCraftApp) {
-        if self.awaiting_models.is_none() {
-            return;
-        }
-        if pdfcraft_engine::ocr::engine_unavailable_reason().is_none() {
-            // The models are in.
-            self.models_landed(app, Ok(()));
-        } else if let crate::ocr_web::State::Failed(e) = crate::ocr_web::state() {
-            self.models_landed(app, Err(e));
-        }
-    }
-
-    /// The model download is over: run what waited for it, or say why it can't. Nothing runs
-    /// once the screen is closed.
-    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-    pub(crate) fn models_landed(&mut self, app: &mut PdfCraftApp, outcome: Result<(), String>) {
-        let Some(what) = self.awaiting_models.take() else { return };
-        self.message.clear();
-        if let Err(e) = outcome {
-            self.message = crate::i18n::fmt(tl!("Couldn't download the text recognition models: {e}"), &[("e", &e)]);
-            return;
-        }
-        if !self.open {
-            return;
-        }
-        match what {
-            AwaitingModels::Run => self.start_run(app),
-            AwaitingModels::Reread { page, region } => self.start_reread(app, page, region),
-        }
     }
 
     /// Ask a running re-read to stop and be discarded: when the worker lands, its reading is
@@ -1215,11 +1156,6 @@ impl OcrVerify {
             super::ocr_ui::OcrPages::Range => (d.from.saturating_sub(1)..d.to).collect(),
         };
         let settings = d.settings();
-        #[cfg(target_arch = "wasm32")]
-        if app.web_models_missing() {
-            self.wait_for_models(AwaitingModels::Run);
-            return;
-        }
         let Some(job) = app.session.ocr_job(id, &pages, settings.clone()) else { return };
         let language = job.settings.language.clone();
         let guard = job.guard.clone();
@@ -1290,19 +1226,16 @@ impl OcrVerify {
     }
 }
 
-/// Run `work` on a worker thread named `name` (inline under `run_inline` and on the web).
+/// Run `work` on a worker thread named `name` (inline under `run_inline`).
 /// Whether it started: the OS can refuse a new thread.
 fn launch(app: &PdfCraftApp, name: &str, work: impl FnOnce() + Send + 'static) -> std::io::Result<()> {
     #[cfg(test)]
     if tests::FAIL_LAUNCH.with(std::cell::Cell::get) {
         return Err(std::io::Error::other("no thread for this test"));
     }
-    #[cfg(not(target_arch = "wasm32"))]
     if !app.run_inline {
         return std::thread::Builder::new().name(name.to_string()).spawn(work).map(drop);
     }
-    #[cfg(target_arch = "wasm32")]
-    let _ = (app, name);
     work();
     Ok(())
 }
@@ -2133,7 +2066,6 @@ fn save_editable(app: &mut PdfCraftApp, bytes: Arc<Vec<u8>>, name: String, doc: 
             .is_some_and(|(s, parent)| s.parent().is_some_and(|p| p == parent));
         same_name && same_folder
     };
-    #[cfg(not(target_arch = "wasm32"))]
     if let Some(dir) = app.export_dir_override.clone() {
         let target = std::path::Path::new(&dir).join(&name);
         if is_source(&target, &source) {
@@ -2143,7 +2075,6 @@ fn save_editable(app: &mut PdfCraftApp, bytes: Arc<Vec<u8>>, name: String, doc: 
         write_editable(app, &target, bytes);
         return;
     }
-    #[cfg(not(target_arch = "wasm32"))]
     {
         let dialog = rfd::AsyncFileDialog::new().add_filter("PDF", &["pdf"]).set_file_name(&name);
         app.ask_one(crate::pickers::Ask::Save(dialog), None, move |app, picked: std::path::PathBuf| {
@@ -2154,29 +2085,11 @@ fn save_editable(app: &mut PdfCraftApp, bytes: Arc<Vec<u8>>, name: String, doc: 
             write_editable(app, &picked, bytes);
         });
     }
-    // The web build has no file system to write into: the new document downloads under its
-    // `<name>_ocr.pdf` name, so it never lands on the source either.
-    #[cfg(target_arch = "wasm32")]
-    {
-        let _ = (&source, doc, is_source);
-        let saved = crate::editing::download(&name, &bytes);
-        with_state(app, |v, _| {
-            if saved.is_ok() {
-                v.finish();
-            } else {
-                v.phase = Phase::ReviewReady;
-            }
-        });
-        if let Err(e) = saved {
-            app.notify_error(e);
-        }
-    }
 }
 
 /// The editable write itself: [`Phase::Saving`] while it runs, Idle once the file lands (the
 /// review is done), back to ReviewReady when it fails — the reviewer sees the error and can
-/// accept again without re-reading the document. Desktop only: the web build downloads instead.
-#[cfg(not(target_arch = "wasm32"))]
+/// accept again without re-reading the document.
 fn write_editable(app: &mut PdfCraftApp, target: &std::path::Path, bytes: Arc<Vec<u8>>) {
     with_state(app, |v, _| v.phase = Phase::Saving);
     match crate::editing::write_atomically(&target.to_string_lossy(), &bytes) {
@@ -2559,57 +2472,6 @@ mod tests {
         assert_eq!(app.ocr_verify.phase, Phase::ReviewReady, "the review survives a failed re-read");
         assert_eq!(app.ocr_verify.page(0).expect("page").words.len(), 1, "the words survive");
         assert!(!toast(&mut app).is_empty(), "the failure is said");
-    }
-
-    /// The web build: a Run OCR asked for while the models download runs once they land, rather
-    /// than failing at once with the desktop's "set PDFCRAFT_MODELS" message.
-    #[test]
-    fn a_run_that_waited_for_the_models_starts_when_they_land() {
-        let (mut app, _) = app_review(vec![vec![word("one", Some(95.0))]]);
-        app.ocr_verify.open = true;
-        app.ocr_verify.awaiting_models = Some(AwaitingModels::Run);
-        with_state(&mut app, |v, app| v.models_landed(app, Ok(())));
-        assert_eq!(app.ocr_verify.awaiting_models, None);
-        // The run is inline here: it either read the blank page (no words) or failed for want
-        // of models on this machine. Either way the old review was replaced by a run.
-        let ran = app.ocr_verify.phase == Phase::RecoverableError || app.ocr_verify.page(0).is_some_and(|p| p.words.is_empty());
-        assert!(ran, "the run started: {:?} {}", app.ocr_verify.phase, app.ocr_verify.message);
-    }
-
-    /// The same for a page or region re-read.
-    #[test]
-    fn a_reread_that_waited_for_the_models_starts_when_they_land() {
-        let (mut app, _) = app_review(vec![vec![word("one", Some(95.0))]]);
-        app.ocr_verify.open = true;
-        app.ocr_verify.awaiting_models = Some(AwaitingModels::Reread { page: 0, region: None });
-        with_state(&mut app, |v, app| v.models_landed(app, Ok(())));
-        assert_eq!(app.ocr_verify.awaiting_models, None);
-        assert!(app.ocr_verify.reread.is_some(), "the re-read started");
-    }
-
-    /// A failed download is said in the status line, and nothing runs or changes.
-    #[test]
-    fn a_failed_model_download_is_said_and_nothing_runs() {
-        let (mut app, _) = app_review(vec![vec![word("one", Some(95.0))]]);
-        app.ocr_verify.open = true;
-        app.ocr_verify.awaiting_models = Some(AwaitingModels::Run);
-        with_state(&mut app, |v, app| v.models_landed(app, Err("models/text-detection.onnx: HTTP 404".into())));
-        assert_eq!(app.ocr_verify.awaiting_models, None);
-        assert!(app.ocr_verify.message.contains("Couldn't download") && app.ocr_verify.message.contains("HTTP 404"), "{}", app.ocr_verify.message);
-        assert_eq!(app.ocr_verify.phase, Phase::ReviewReady);
-        assert_eq!(app.ocr_verify.page(0).expect("page").words.len(), 1, "the words are untouched");
-    }
-
-    /// Closing the screen while the models download drops what waited: nothing runs behind it.
-    #[test]
-    fn nothing_waiting_for_the_models_runs_once_the_screen_is_closed() {
-        let (mut app, _) = app_review(vec![vec![word("one", Some(95.0))]]);
-        app.ocr_verify.open = false;
-        app.ocr_verify.awaiting_models = Some(AwaitingModels::Reread { page: 0, region: None });
-        with_state(&mut app, |v, app| v.models_landed(app, Ok(())));
-        assert_eq!(app.ocr_verify.awaiting_models, None);
-        assert!(app.ocr_verify.reread.is_none());
-        assert_eq!(app.ocr_verify.page(0).expect("page").words.len(), 1);
     }
 
     /// A re-read that finds nothing is a typed failure: the words stay, the review stays.
@@ -3190,22 +3052,6 @@ mod tests {
         assert_eq!(app.ocr_verify.text_of((0, 0)), Some("Edited"));
     }
 
-    /// The embedding page hears an open review as work it would lose, as the reload warning does,
-    /// and hears it go once the review is rejected.
-    #[test]
-    fn the_embedding_page_hears_an_open_review() {
-        let (mut app, _) = reviewing_the_first_of_three();
-        let reports = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let sink = reports.clone();
-        app.host_dirty = Some(Box::new(move |dirty| sink.lock().expect("not poisoned").push(dirty)));
-        let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(1200.0, 800.0)).build_eframe(move |_cc| app);
-        h.run_steps(2);
-        assert_eq!(reports.lock().expect("not poisoned").last(), Some(&true), "an open review is work at risk");
-        assert!(h.state_mut().ocr_verify.reject());
-        h.run_steps(2);
-        assert_eq!(reports.lock().expect("not poisoned").last(), Some(&false), "rejected, nothing is at risk");
-    }
-
     /// A run of one page shows that page when its reading lands, not page 1.
     #[test]
     fn a_finished_run_shows_a_page_it_read() {
@@ -3268,30 +3114,6 @@ mod tests {
         failed.failed("no engine");
         assert!(!failed.can_reject());
         assert!(!failed.reject(), "a failed run that read nothing has nothing to reject");
-    }
-
-    /// The web build cannot hold a reload or a closed tab the way Quit is held, so the browser's
-    /// leave warning asks while a reading is under review, even when nothing is unsaved, and
-    /// stops asking once the review is rejected.
-    #[test]
-    fn the_web_leave_warning_asks_while_a_review_is_open() {
-        use std::sync::atomic::Ordering;
-        let mut app = PdfCraftApp::new();
-        let bytes = Session::new().create_from_text("t", "Recognize these scanned words").expect("fixture").to_vec();
-        app.open_bytes("a.pdf", None, bytes).expect("fixture");
-        let a = app.views[0].id;
-        let ctx = egui::Context::default();
-        app.guard_quit(&ctx);
-        assert!(!app.unsaved_flag.load(Ordering::Relaxed), "nothing to lose yet");
-        let job = app.session.ocr_job(a, &[0], OcrSettings::default()).expect("fixture");
-        let page = OcrPage { already_on_page: 0, page: 0, words: vec![word("w", Some(95.0))], skipped: None, notes: Vec::new() };
-        app.ocr_verify.load(a, job.guard.clone(), vec![page]);
-        assert!(app.first_dirty().is_none(), "nothing is unsaved");
-        app.guard_quit(&ctx);
-        assert!(app.unsaved_flag.load(Ordering::Relaxed), "the open review is work a reload would lose");
-        assert!(app.ocr_verify.reject());
-        app.guard_quit(&ctx);
-        assert!(!app.unsaved_flag.load(Ordering::Relaxed), "after Reject there is nothing to lose");
     }
 
     /// Quitting, from Quit or by closing the window, while a reading is under review keeps the

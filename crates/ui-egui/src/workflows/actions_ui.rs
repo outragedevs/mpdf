@@ -1,7 +1,6 @@
 //! Action Wizard: the actions (PdfCraft's and your own), running one over files in the
 //! background, and creating or editing an action's steps. Your actions are remembered.
 
-#[cfg(not(target_arch = "wasm32"))]
 use crate::file_filter::AddFilterAnyCase as _;
 use std::sync::{Arc, Mutex};
 
@@ -32,7 +31,6 @@ pub struct RunProgress {
 
 /// Keep each desktop result, including when input basenames repeat or an earlier run already
 /// used the name. The search is bounded and never falls back to an occupied destination.
-#[cfg(not(target_arch = "wasm32"))]
 fn write_result(dir: &std::path::Path, name: &str, bytes: &[u8]) -> std::io::Result<std::path::PathBuf> {
     use std::io::{Error, ErrorKind};
     let source = std::path::Path::new(name);
@@ -75,7 +73,6 @@ impl PdfCraftApp {
             self.notify_tr("An action is already running");
             return;
         }
-        #[cfg(not(target_arch = "wasm32"))]
         match self.export_dir_override.clone() {
             Some(d) => self.run_action_into(action, files, d.into()),
             None => {
@@ -83,12 +80,10 @@ impl PdfCraftApp {
                 self.ask_one(crate::pickers::Ask::Folder(dialog), None, move |app, dir| app.run_action_into(action, files, dir));
             }
         }
-        #[cfg(target_arch = "wasm32")]
-        self.run_action_into(action, files);
     }
 
     /// [`Self::run_action_on`] once the folder for the results is known.
-    fn run_action_into(&mut self, action: Action, files: Vec<(String, Vec<u8>)>, #[cfg(not(target_arch = "wasm32"))] dir: std::path::PathBuf) {
+    fn run_action_into(&mut self, action: Action, files: Vec<(String, Vec<u8>)>, dir: std::path::PathBuf) {
         // Another run may have started while the folder picker was open.
         if self.action_run.is_some() {
             self.notify_tr("An action is already running");
@@ -108,10 +103,7 @@ impl PdfCraftApp {
                     s.done = i;
                 }
                 let r = pdfcraft_engine::actions::run_on(&action, &name, Arc::new(bytes), javascript, |_, _| {}).and_then(|r| {
-                    #[cfg(not(target_arch = "wasm32"))]
                     write_result(&dir, &name, &r.bytes).map_err(|e| e.to_string())?;
-                    #[cfg(target_arch = "wasm32")]
-                    crate::editing::download(&name, &r.bytes)?;
                     Ok(())
                 });
                 match r {
@@ -136,14 +128,11 @@ impl PdfCraftApp {
                 s.message = Some(msg);
             }
         };
-        #[cfg(not(target_arch = "wasm32"))]
         if self.run_inline {
             work();
         } else {
             std::thread::Builder::new().name("pdfcraft-action".into()).spawn(work).ok();
         }
-        #[cfg(target_arch = "wasm32")]
-        work();
         self.action_run = Some(progress);
         self.poll_action();
     }
@@ -181,37 +170,26 @@ impl PdfCraftApp {
             let note = dropped_note(&action).unwrap_or_else(|| tl!("This action has no steps to run.").to_string());
             return self.notify(note);
         }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            let title = crate::i18n::fmt(tl!("Files for {name}"), &[("name", &action.name)]);
-            let run = move |app: &mut Self, paths: Vec<std::path::PathBuf>| {
-                let mut files = Vec::new();
-                for p in paths {
-                    let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                    match std::fs::read(&p) {
-                        Ok(b) => files.push((name, b)),
-                        Err(e) => return app.notify_fmt("Couldn't read {name}: {e}", &[("name", &name), ("e", &e.to_string())]),
-                    }
-                }
-                if !files.is_empty() {
-                    // Asks for the results folder: a second picker, now that this one has closed.
-                    app.run_action_on(action, files);
-                }
-            };
-            match self.action_files_override.clone() {
-                Some(p) => run(self, p.into_iter().map(std::path::PathBuf::from).collect()),
-                None => {
-                    let dialog = rfd::AsyncFileDialog::new().set_title(title).add_filter_any_case("PDF", &["pdf"]);
-                    self.ask(crate::pickers::Ask::Files(dialog), None, run);
+        let title = crate::i18n::fmt(tl!("Files for {name}"), &[("name", &action.name)]);
+        let run = move |app: &mut Self, paths: Vec<std::path::PathBuf>| {
+            let mut files = Vec::new();
+            for p in paths {
+                let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                match std::fs::read(&p) {
+                    Ok(b) => files.push((name, b)),
+                    Err(e) => return app.notify_fmt("Couldn't read {name}: {e}", &[("name", &name), ("e", &e.to_string())]),
                 }
             }
-        }
-        #[cfg(target_arch = "wasm32")]
-        {
-            // The open document stands in for a file picker.
-            if let Some(doc) = self.active_ids().and_then(|(_, id)| self.session.get(id)) {
-                let files = vec![(doc.name.clone(), doc.bytes.to_vec())];
-                self.run_action_on(action, files);
+            if !files.is_empty() {
+                // Asks for the results folder: a second picker, now that this one has closed.
+                app.run_action_on(action, files);
+            }
+        };
+        match self.action_files_override.clone() {
+            Some(p) => run(self, p.into_iter().map(std::path::PathBuf::from).collect()),
+            None => {
+                let dialog = rfd::AsyncFileDialog::new().set_title(title).add_filter_any_case("PDF", &["pdf"]);
+                self.ask(crate::pickers::Ask::Files(dialog), None, run);
             }
         }
     }

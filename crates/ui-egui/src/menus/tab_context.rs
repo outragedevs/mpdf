@@ -20,7 +20,6 @@ impl crate::PdfCraftApp {
     /// check and the file manager call can block (a disconnected network mount, a slow `dbus-send`
     /// or `explorer.exe`), so they run on a worker; a failure is shown by
     /// [`Self::show_reveal_errors`]. Tests run it inline ([`PdfCraftApp::run_inline`]).
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn reveal_path(&mut self, path: &std::path::Path) {
         let path = path.to_path_buf();
         let errors = self.reveal_errors.clone();
@@ -41,7 +40,6 @@ impl crate::PdfCraftApp {
     }
 
     /// Show the failures the reveal worker has reported (called each frame).
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn show_reveal_errors(&mut self) {
         let errors = std::mem::take(&mut *self.reveal_errors.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
         for e in errors {
@@ -62,7 +60,6 @@ impl crate::PdfCraftApp {
                 }
             }
             Action::Reopen => {
-                #[cfg(not(target_arch = "wasm32"))]
                 if let Some(path) = self.closed_tabs.last().cloned() {
                     // A tab may already have been reopened through File > Open.
                     if let Some(index) = self.views.iter().position(|v| self.session.get(v.id).is_some_and(|d| d.path.as_deref() == Some(&path))) {
@@ -80,19 +77,15 @@ impl crate::PdfCraftApp {
                 }
             }
             Action::Reveal(id) => {
-                #[cfg(not(target_arch = "wasm32"))]
                 if let Some(path) = self.session.get(id).and_then(|d| d.path.clone()) {
                     self.reveal_path(std::path::Path::new(&path));
                 }
-                #[cfg(target_arch = "wasm32")]
-                let _ = id;
             }
             Action::Rename(id) => self.start_rename(id),
         }
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 /// Blocking: call it from a worker thread ([`crate::PdfCraftApp::reveal_path`]).
 fn reveal(path: &std::path::Path) -> Result<(), String> {
     // Absolute paths also prevent a filename starting with '-' becoming an option.
@@ -109,7 +102,6 @@ fn reveal(path: &std::path::Path) -> Result<(), String> {
 /// The process that runs `program` with `args`. Windows: `reveal_command` already quotes what
 /// Explorer needs quoted, and Rust's own quoting of an argument with a space breaks `/select,`
 /// (#2579), so the arguments go on the command line as written.
-#[cfg(not(target_arch = "wasm32"))]
 fn reveal_process(program: &str, args: &[std::ffi::OsString]) -> std::process::Command {
     let mut command = std::process::Command::new(program);
     #[cfg(windows)]
@@ -124,7 +116,6 @@ fn reveal_process(program: &str, args: &[std::ffi::OsString]) -> std::process::C
     command
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 fn reveal_via(
     platform: &str,
     path: &std::path::Path,
@@ -144,7 +135,6 @@ fn reveal_via(
     Err("Could not reveal the file in the system file manager".into())
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 fn reveal_command(platform: &str, path: &std::path::Path) -> Result<(&'static str, Vec<std::ffi::OsString>), String> {
     match platform {
         "windows" => {
@@ -189,7 +179,7 @@ fn reveal_command(platform: &str, path: &std::path::Path) -> Result<(&'static st
     }
 }
 
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(test)]
 mod tests {
     use super::*;
     const PDF: &[u8] = include_bytes!("../../tests/data/form.pdf");
@@ -329,7 +319,7 @@ mod tests {
     }
 }
 
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(test)]
 mod ui_tests {
     use crate::PdfCraftApp;
     use egui_kittest::{

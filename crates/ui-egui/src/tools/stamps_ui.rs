@@ -1,7 +1,6 @@
 //! Custom stamps (Add a stamp ▸ Custom stamps ▸ Create): a PDF page or an image saved in the
 //! user's stamp library under a category and a name, then placed like any stamp.
 
-#[cfg(not(target_arch = "wasm32"))]
 use crate::file_filter::AddFilterAnyCase as _;
 use std::sync::Arc;
 
@@ -215,28 +214,23 @@ pub(crate) fn palette_section(app: &mut PdfCraftApp, ui: &mut egui::Ui, t: &Toke
 impl PdfCraftApp {
     /// Create ▸ choose a PDF or an image for a new custom stamp.
     pub(crate) fn pick_stamp_file(&mut self) {
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            let read = |app: &mut Self, path: std::path::PathBuf| match std::fs::read(&path) {
-                Ok(bytes) => {
-                    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                    app.start_custom_stamp(name, bytes);
-                }
-                Err(e) => app.notify_fmt("Couldn't read {name}: {e}", &[("name", &path.display().to_string()), ("e", &e.to_string())]),
-            };
-            match self.save_override.clone() {
-                Some(p) if [".png", ".jpg", ".pdf"].iter().any(|e| p.ends_with(e)) => read(self, p.into()),
-                Some(_) => {}
-                None => {
-                    let dialog = rfd::AsyncFileDialog::new()
-                        .add_filter_any_case(tl!("PDF or image"), &["pdf", "png", "jpg", "jpeg", "tif", "tiff", "bmp"])
-                        .set_title(tl!("Select a file for the stamp"));
-                    self.ask_one(crate::pickers::Ask::File(dialog), None, read);
-                }
+        let read = |app: &mut Self, path: std::path::PathBuf| match std::fs::read(&path) {
+            Ok(bytes) => {
+                let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                app.start_custom_stamp(name, bytes);
+            }
+            Err(e) => app.notify_fmt("Couldn't read {name}: {e}", &[("name", &path.display().to_string()), ("e", &e.to_string())]),
+        };
+        match self.save_override.clone() {
+            Some(p) if [".png", ".jpg", ".pdf"].iter().any(|e| p.ends_with(e)) => read(self, p.into()),
+            Some(_) => {}
+            None => {
+                let dialog = rfd::AsyncFileDialog::new()
+                    .add_filter_any_case(tl!("PDF or image"), &["pdf", "png", "jpg", "jpeg", "tif", "tiff", "bmp"])
+                    .set_title(tl!("Select a file for the stamp"));
+                self.ask_one(crate::pickers::Ask::File(dialog), None, read);
             }
         }
-        #[cfg(target_arch = "wasm32")]
-        self.notify_tr("Custom stamps arrive on the web with file pickers for images");
     }
 
     /// Open the Create Custom Stamp dialog for a file.

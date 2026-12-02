@@ -52,6 +52,11 @@ the automation tools, the tests and the parity claims. Removed so far:
   `black_point_compensation`, `driver_color_off`), and `print_color_profiles` is gone with
   `crates/print/src/colour.rs`. The print dialog never offered it. The printer manages colour.
   craft-cms stays for PDF/A, through `pdfcraft-preflight`'s own pin.
+- **The browser build.** mPDF no longer builds for WebAssembly: the web front end
+  (`apps/pdfcraft-web`), its OCR worker (`apps/pdfcraft-ocr-worker`), printing and OCR through the
+  browser, the host-page hooks, `packaging/web`, `cargo xtask wasm` and `cargo xtask
+  web-worker-link` are gone, and so are the code paths that existed only for that build. The
+  browser build fetched files and models over the network, which mPDF does not do.
 
 **Why:** every feature is code to review, dependencies to update and behaviour to keep working on
 the office's servers. A feature nobody uses only costs that.

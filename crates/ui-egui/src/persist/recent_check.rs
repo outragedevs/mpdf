@@ -48,8 +48,7 @@ impl PdfCraftApp {
     /// ([`PdfCraftApp::run_inline`]).
     pub(crate) fn check_restored_recent(&mut self) {
         let paths = std::mem::take(&mut self.recent_check.unchecked);
-        // The web build's recent files aren't paths on a file system.
-        if !paths.is_empty() && !cfg!(target_arch = "wasm32") {
+        if !paths.is_empty() {
             let slot = Arc::new(Mutex::new(Vec::new()));
             let out = slot.clone();
             let ctx = self.ctx.clone();

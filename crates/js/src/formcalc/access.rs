@@ -1,4 +1,3 @@
-#[cfg(not(target_arch = "wasm32"))]
 use super::CLOCK_EVERY;
 use super::ast::{Expr, Idx};
 use super::value::{Val, num_text, parse_num};
@@ -20,7 +19,6 @@ impl Interp<'_> {
         if self.steps > MAX_STEPS {
             return Err(RAN_TOO_LONG.into());
         }
-        #[cfg(not(target_arch = "wasm32"))]
         if self.steps / CLOCK_EVERY != before / CLOCK_EVERY
             && let Some(d) = self.deadline
             && std::time::Instant::now() > d
@@ -28,8 +26,6 @@ impl Interp<'_> {
             self.out_of_time = true;
             return Err(RAN_TOO_LONG.into());
         }
-        #[cfg(target_arch = "wasm32")]
-        let _ = before;
         Ok(())
     }
 
@@ -76,8 +72,7 @@ impl Interp<'_> {
     }
 
     /// What copying `v` (or the values it stands for) costs, in steps: one per 256 bytes, so
-    /// copying long strings over and over runs out of steps even where there is no clock
-    /// (wasm). A form object counts its value; a list its items too.
+    /// copying long strings over and over runs out of steps even before the clock stops it. A form object counts its value; a list its items too.
     pub(super) fn cost(&self, v: &Val) -> u64 {
         let mut bytes = 0usize;
         let mut todo = vec![v];

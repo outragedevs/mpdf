@@ -65,7 +65,6 @@ fn is_limit(e: &str) -> bool {
 }
 
 /// Steps between looks at the clock.
-#[cfg(not(target_arch = "wasm32"))]
 const CLOCK_EVERY: u64 = 256;
 
 // ── the evaluator ───────────────────────────────────────────────────────────────────────────
@@ -98,10 +97,8 @@ struct Interp<'h> {
     exited: bool,
     /// When the caller stops waiting: the script stops itself soon after (no thread is left
     /// burning a core to the loop limit).
-    #[cfg(not(target_arch = "wasm32"))]
     deadline: Option<std::time::Instant>,
     /// `deadline` passed and stopped the script: the run reports as abandoned.
-    #[cfg(not(target_arch = "wasm32"))]
     out_of_time: bool,
 }
 
@@ -116,7 +113,7 @@ pub fn run_formcalc(script: &str, event: &XfaEvent, doc: &XfaDoc, root: &XfaNode
 }
 
 /// [`run_formcalc`] on an owned form, giving up at `deadline` (the clock is read every
-/// [`CLOCK_EVERY`] steps; unused on wasm, which has no clock).
+/// [`CLOCK_EVERY`] steps).
 pub(crate) fn run_formcalc_at(
     script: &str,
     event: &XfaEvent,
@@ -138,8 +135,6 @@ pub(crate) fn run_formcalc_at(
         Err(e) => return XfaOutcome { error: Some(e), ..Default::default() },
     };
     let mut host = XHost::new(root, reuse, &event.target, doc);
-    #[cfg(target_arch = "wasm32")]
-    let _ = deadline;
     let mut interp = Interp {
         h: &mut host,
         scopes: vec![HashMap::new()],
@@ -152,9 +147,7 @@ pub(crate) fn run_formcalc_at(
         // too, and the interpreter's frames are large.
         max_depth: limits.recursion.clamp(8, 128),
         exited: false,
-        #[cfg(not(target_arch = "wasm32"))]
         deadline: deadline.and_then(|d| std::time::Instant::now().checked_add(d)),
-        #[cfg(not(target_arch = "wasm32"))]
         out_of_time: false,
     };
     let mut out = XfaOutcome::default();
@@ -175,7 +168,6 @@ pub(crate) fn run_formcalc_at(
     // reports what an abandoned one does, the error and no changes. Keeping the changes made
     // it a race: a loop adding rows until the clock stopped it left the form unchanged on one
     // run and 1000 rows longer on the next (each laid out again, tens of seconds).
-    #[cfg(not(target_arch = "wasm32"))]
     if let (true, Some(d)) = (interp.out_of_time, deadline) {
         return XfaOutcome {
             error: Some(format!("the script ran longer than {:.1} s and was abandoned", d.as_secs_f64())),

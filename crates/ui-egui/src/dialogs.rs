@@ -97,7 +97,6 @@ pub fn show(app: &mut PdfCraftApp, ctx: &egui::Context) {
     dialogs(app, ctx);
     // Above Document Properties when Security's Unlock… asked for it; script prompts stay on top.
     unlock(app, ctx);
-    #[cfg(not(target_arch = "wasm32"))]
     app.show_script_dialog(ctx);
 }
 
@@ -1365,10 +1364,7 @@ fn dialog_revert(ui: &mut egui::Ui, app: &mut PdfCraftApp, req: &mut Pending) ->
 
 /// `Dialog::OverwriteChanged` content. Returns `false` when it has its own buttons and no footer is wanted.
 fn dialog_overwrite_changed(ui: &mut egui::Ui, app: &mut PdfCraftApp, req: &mut Pending) -> bool {
-    #[cfg(not(target_arch = "wasm32"))]
     let name = app.pending_overwrite.as_ref().and_then(|p| app.session.get(p.id)).map(|d| d.name.clone()).unwrap_or_default();
-    #[cfg(target_arch = "wasm32")]
-    let name = String::new();
     ui.label(egui::RichText::new(tl!("Save over the changed file?")).font(theme::semibold(18.0)));
     ui.add_space(8.0);
     ui.label(crate::i18n::fmt(
@@ -1881,19 +1877,13 @@ fn finish_requests(app: &mut PdfCraftApp, dialog: Dialog, modal_closed: bool, re
     if req.revert_now {
         app.revert_active();
     }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        if req.overwrite_now {
-            app.overwrite_changed_file();
-        }
-        if req.overwrite_elsewhere {
-            app.save_changed_file_elsewhere();
-        }
+    if req.overwrite_now {
+        app.overwrite_changed_file();
     }
-    #[cfg(target_arch = "wasm32")]
-    let _ = (req.overwrite_now, req.overwrite_elsewhere);
+    if req.overwrite_elsewhere {
+        app.save_changed_file_elsewhere();
+    }
     // Cancelled or dismissed: the save is dropped.
-    #[cfg(not(target_arch = "wasm32"))]
     if dialog == Dialog::OverwriteChanged && (modal_closed || req.close) {
         app.pending_overwrite = None;
     }
@@ -1984,10 +1974,9 @@ fn finish_redactions_and_fields(app: &mut PdfCraftApp, req: &mut Pending) {
             if app.apply_edit(Edit::ApplyRedactions { pages: None }) {
                 if let Some((_, id)) = app.active_ids() {
                     let redactions = app.redactions.entry(id).or_default();
-                    let delivered_undone = redactions.applied < redactions.downloaded;
                     redactions.applied = redactions.applied.saturating_add(1);
                     // A new step clears the redo history, so the undone saved steps can't come back.
-                    if redactions.undone_after_save > 0 || delivered_undone {
+                    if redactions.undone_after_save > 0 {
                         redactions.undone_after_save = 0;
                         redactions.saved_cut_off = true;
                     }

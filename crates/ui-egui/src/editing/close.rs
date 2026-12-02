@@ -92,10 +92,9 @@ impl PdfCraftApp {
                     view.discard_typing();
                 }
                 self.document_changed_through(id, self.active);
-                // The redactions applied since the last save are discarded too. Those in the
-                // last web download stay, so later downloads keep the `_Redacted` name.
+                // The redactions applied since the last save are discarded too.
                 if let Some(redactions) = self.redactions.get_mut(&id) {
-                    *redactions = crate::Redactions { applied: redactions.downloaded, downloaded: redactions.downloaded, ..Default::default() };
+                    *redactions = crate::Redactions::default();
                 }
                 // A signature placed since the last save is gone with the rest: the next save
                 // doesn't ask to lock it (#2149).
@@ -255,20 +254,6 @@ impl PdfCraftApp {
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
 
-    /// Publish whether leaving would lose work, for the browser's reload warning (#812): a
-    /// document with unsaved changes, text in no document, or an OCR review not yet accepted or rejected, which holds
-    /// Close and Quit the same way.
-    pub(crate) fn sync_unsaved_flag(&self) {
-        self.unsaved_flag.store(self.work_at_risk(), std::sync::atomic::Ordering::Relaxed);
-    }
-
-    /// Whether leaving would lose work: a document with unsaved changes, or an OCR review not yet
-    /// accepted or rejected. The browser's reload warning and the embedding page (`host_dirty`)
-    /// both hear this.
-    pub(crate) fn work_at_risk(&self) -> bool {
-        self.asks_before_closing_all() || self.ocr_review_index().is_some()
-    }
-
     /// Intercept window close while documents have unsaved changes or an OCR review is open.
     pub(crate) fn guard_quit(&mut self, ctx: &egui::Context) {
         // egui's default quit shortcut ignores extra Alt/Shift, including Ctrl+Alt+Q for '@'.
@@ -288,7 +273,6 @@ impl PdfCraftApp {
     /// The window's close: held back with the "save changes?" question while something is
     /// unsaved. Also run after a frame whose logic panicked before `guard_quit` (#3914).
     pub(crate) fn hold_close_for_unsaved(&mut self, ctx: &egui::Context) {
-        self.sync_unsaved_flag();
         if !ctx.input(|i| i.viewport().close_requested()) {
             return;
         }

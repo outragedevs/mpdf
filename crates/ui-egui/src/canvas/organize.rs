@@ -186,8 +186,7 @@ pub(crate) fn drop_gap(cells: &[(usize, Rect)], p: Pos2) -> Option<usize> {
 /// Ctrl (Option on macOS) held when a page drag drops copies the dragged pages into the gap
 /// instead of moving them, as Acrobat's Organize Pages does.
 ///
-/// The OS comes from the context, not `cfg!`: the wasm build runs on macOS too, where
-/// `cfg!(target_os = "macos")` is false, so Option has to copy there as well (#3092 review).
+/// The OS comes from the context, as everywhere else the gesture is read (#3092 review).
 fn copy_modifier(ctx: &egui::Context, m: &egui::Modifiers) -> bool {
     if crate::commands::mac_shortcuts(ctx) { m.alt } else { m.ctrl }
 }

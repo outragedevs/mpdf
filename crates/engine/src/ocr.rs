@@ -8,7 +8,6 @@
 //! stale result with a named reason instead of writing into a changed document.
 
 use std::sync::{Arc, Mutex};
-#[cfg(not(target_arch = "wasm32"))]
 use std::time::{Duration, Instant};
 
 use pdfcraft_render::text::TextFilter;
@@ -202,8 +201,7 @@ struct EngineCache {
 static ENGINES: Mutex<Option<EngineCache>> = Mutex::new(None);
 
 /// Share an ocrs recogniser loaded some other way than from the model files [`Models::find`]
-/// looks for: the web build downloads the models and loads them with [`Ocr::from_bytes`]. From
-/// then on [`recognizers`] hands it out and the engine counts as available.
+/// looks for, such as with [`Ocr::from_bytes`]. From then on [`recognizers`] hands it out and the engine counts as available.
 pub fn install(ocr: Ocr) -> Arc<dyn Recognizer> {
     let ocrs: Arc<dyn Recognizer> = Arc::new(pdfcraft_ocr::OcrsRecognizer::from_ocr(ocr));
     ENGINES.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(|| EngineCache { ocrs: None }).ocrs = Some(ocrs.clone());
@@ -217,19 +215,16 @@ fn ocrs_loaded() -> bool {
 
 /// How long a negative probe (models not there) is remembered: models installed while the app
 /// runs are found without a restart. Models that were found are remembered for the session.
-#[cfg(not(target_arch = "wasm32"))]
 const NEGATIVE_TTL: Duration = Duration::from_secs(30);
 
 /// Whether a probe result still counts: a found engine for the session, a failed probe until
 /// [`NEGATIVE_TTL`] passes (split out so tests can pass the clock).
-#[cfg(not(target_arch = "wasm32"))]
 fn probe_fresh(found: bool, at: Instant, now: Instant) -> bool {
     found || now.duration_since(at) < NEGATIVE_TTL
 }
 
 /// Whether the ocrs models are installed, remembered (found: for the
 /// session; missing: for [`NEGATIVE_TTL`]), so per-frame UI checks do not search the disk.
-#[cfg(not(target_arch = "wasm32"))]
 fn models_installed_cached() -> bool {
     static MODELS: Mutex<Option<(bool, Instant)>> = Mutex::new(None);
     let mut slot = MODELS.lock().unwrap_or_else(|e| e.into_inner());
@@ -241,13 +236,6 @@ fn models_installed_cached() -> bool {
     let found = Models::find().is_some();
     *slot = Some((found, Instant::now()));
     found
-}
-
-/// The web build has no model files: the models count as installed once [`install`] has
-/// loaded the ones it downloaded.
-#[cfg(target_arch = "wasm32")]
-fn models_installed_cached() -> bool {
-    ocrs_loaded()
 }
 
 /// The engine's status, for `ocr_status`: whether it can run, and why not when it cannot.
@@ -401,8 +389,7 @@ impl OcrJob {
         out
     }
 
-    /// Read the pages one at a time, preparing each page's image and recognising it separately:
-    /// the web build prepares pages on the page and recognises them in Web Workers.
+    /// Read the pages one at a time, preparing each page's image and recognising it separately.
     pub fn steps(self) -> OcrSteps {
         let config =
             RenderConfig { password: self.password.as_deref().map(Arc::from), hide_comments: self.settings.native_text_only, ..Default::default() };
@@ -537,8 +524,8 @@ impl OcrShot {
         self.image.as_ref()
     }
 
-    /// Hand the image on (the web build sends it to a worker), keeping what placing the words
-    /// needs: the page's pixels need not stay in memory while the worker reads them.
+    /// Hand the image on, keeping what placing the words needs: the page's pixels need not stay
+    /// in memory while another reader reads them.
     pub fn take_image(&mut self) -> Option<OcrImage> {
         self.image.take()
     }
@@ -882,8 +869,8 @@ pub fn recognize_file(
     }
 }
 
-/// [`recognize_file`] in two halves, for callers that read the pages themselves (the web build
-/// reads them in Web Workers): [`FileJob::open`], read `job`, then [`FileJob::finish`].
+/// [`recognize_file`] in two halves, for callers that read the pages themselves:
+/// [`FileJob::open`], read `job`, then [`FileJob::finish`].
 pub struct FileJob {
     session: Session,
     id: DocId,
@@ -1356,8 +1343,8 @@ mod tests {
         assert_eq!(again.pages[0].skipped.as_deref(), Some("the page already contains text"));
     }
 
-    /// The web build prepares pages with [`OcrJob::steps`] and has a worker read each image,
-    /// its lines coming back as JSON: the pages it ends with are the ones [`OcrJob::run`] gives,
+    /// Pages prepared with [`OcrJob::steps`] and each image read separately, its lines coming
+    /// back as JSON: the pages it ends with are the ones [`OcrJob::run`] gives,
     /// with a region crop and preprocessing between the render and the engine.
     #[test]
     fn reading_page_by_page_matches_a_run() {
@@ -1402,8 +1389,7 @@ mod tests {
         assert_eq!(page.skipped.as_deref(), Some("the page already contains text"));
     }
 
-    /// The web build has no model files: a recogniser loaded from downloaded bytes is installed
-    /// and from then on is the engine every job reads with.
+    /// A recogniser loaded from bytes is installed and from then on is the engine every job reads with.
     #[test]
     fn an_installed_recognizer_is_available_and_handed_out() {
         let Some(models) = Models::find().filter(|m| m.detection.ends_with(DETECTION_MODEL)) else {

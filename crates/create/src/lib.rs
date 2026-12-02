@@ -536,7 +536,7 @@ const MAX_DECODED_BYTES: usize = 2 << 30;
 
 /// Most decoded bytes all the pages of one TIFF may take together: its pages stay in memory until
 /// they are embedded, and many small directories can share one compressed strip. Saturates to the
-/// whole address space on 32-bit targets (wasm32), where 4 GiB doesn't fit in `usize`.
+/// whole address space on 32-bit targets, where 4 GiB doesn't fit in `usize`.
 const MAX_DECODED_TOTAL: usize = MAX_DECODED_BYTES.saturating_mul(2);
 
 /// The tags of the TIFF directory at `ifd_offset`, for what the codec's page does not carry (the

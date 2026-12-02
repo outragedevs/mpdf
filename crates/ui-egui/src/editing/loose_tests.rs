@@ -114,15 +114,15 @@ fn the_same_text_in_two_panes_is_asked_about_once() {
 }
 
 /// The question comes before the save question, which still comes. The window's close is held,
-/// and the browser and the window's title hear of it.
+/// and the window's title hears of it.
 #[test]
 fn leaving_is_held_for_text_that_is_in_no_document() {
     let ctx = egui::Context::default();
     let (mut app, id) = split();
     app.unsplit();
-    assert!(!app.work_at_risk());
+    assert!(!app.asks_before_closing_all());
     strand(&mut app.views[0].stranded, "aside");
-    assert!(app.work_at_risk());
+    assert!(app.asks_before_closing_all());
     app.session.apply(id, Edit::SetFieldValue { name: "name".into(), value: FieldValue::Text("changed".into()) }).unwrap();
     app.request_close_tab(0);
     app.resolve_close(&ctx, Some(false));

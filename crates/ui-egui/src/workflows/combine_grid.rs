@@ -10,7 +10,7 @@
 //! count until they have actually exited ([`RenderPool::retire`]), so a render the watchdog gave
 //! up on, or one whose file left the list, holds its place until its thread is gone. A thread
 //! stuck for good in one step that can't be interrupted keeps its place for good: threads can't
-//! be killed safely. On the web the pool renders on the UI thread inside `try_recv`, with no
+//! be killed safely. A pool that renders on the UI thread inside `try_recv` (tests) has no
 //! watchdog: there, at most one thumbnail per frame, only one waits at a time (its pool holds the
 //! parsed document), and a very slow page still stalls that frame (as in the document view).
 

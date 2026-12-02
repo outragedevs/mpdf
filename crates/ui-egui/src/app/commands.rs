@@ -35,7 +35,6 @@ impl PdfCraftApp {
 
     /// Ask for a file to open, then run `spec` on it once it is open (or unlocked). Nothing runs
     /// when the picker is cancelled or the file doesn't open.
-    #[cfg(not(target_arch = "wasm32"))]
     fn open_then_run(&mut self, spec: &'static pdfcraft_engine::commands::CommandSpec) {
         self.startup_superseded = true;
         let dialog = Self::open_picker().set_title(tl!(spec.label).trim_end_matches('…'));
@@ -44,12 +43,6 @@ impl PdfCraftApp {
             let path = path.to_string_lossy().into_owned();
             app.open_path_then(&path, Some(command));
         });
-    }
-
-    /// Browsers read the picked file asynchronously; it opens, and the tool can be chosen again.
-    #[cfg(target_arch = "wasm32")]
-    fn open_then_run(&mut self, _spec: &'static pdfcraft_engine::commands::CommandSpec) {
-        self.open_dialog();
     }
 
     pub(crate) fn reveal_tools(&mut self) {

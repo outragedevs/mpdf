@@ -134,11 +134,11 @@ pub fn printer_options(printer: &str) -> Vec<PrinterOption> {
 /// `pt-br` or `zh-hans`) where its PPD has them (`*bg.Translation`, `*bg.InputSlot Tray2/…`);
 /// the driver's default names otherwise.
 pub fn printer_options_in(printer: &str, lang: &str) -> Vec<PrinterOption> {
-    #[cfg(all(unix, not(target_arch = "wasm32")))]
+    #[cfg(unix)]
     {
         printer_options_via_within(printer, std::path::Path::new("/etc/cups/ppd"), std::process::Command::new("lpoptions"), LPOPTIONS_LIMIT, lang)
     }
-    #[cfg(not(all(unix, not(target_arch = "wasm32"))))]
+    #[cfg(not(unix))]
     {
         let _ = lang;
         craft_print::printer_options(printer)
@@ -147,18 +147,18 @@ pub fn printer_options_in(printer: &str, lang: &str) -> Vec<PrinterOption> {
 
 /// How long `lpoptions` may take: a CUPS that has stopped answering must not hold whoever asked
 /// (#1818). After this the PPD's own defaults stand.
-#[cfg(all(unix, not(target_arch = "wasm32")))]
+#[cfg(unix)]
 const LPOPTIONS_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// The most of a command's output that is kept (`lpoptions -l` is a few kilobytes).
-#[cfg(any(test, all(unix, not(target_arch = "wasm32"))))]
+#[cfg(any(test, unix))]
 const OUTPUT_CAP: u64 = 4 << 20;
 
 /// Run `command` and collect its standard output, giving it `limit`: a command still running
 /// then is killed and reaped, and the error is `TimedOut`. Standard input and error are not
 /// connected. The exit status is not checked, as `Command::output` leaves it to the caller.
 /// Only CUPS runs a command today; the tests cover every desktop platform.
-#[cfg(any(test, all(unix, not(target_arch = "wasm32"))))]
+#[cfg(any(test, unix))]
 pub(crate) fn output_within(command: &mut std::process::Command, limit: std::time::Duration) -> std::io::Result<Vec<u8>> {
     use std::io::Read as _;
     use std::process::Stdio;
@@ -219,7 +219,7 @@ pub(crate) fn output_within(command: &mut std::process::Command, limit: std::tim
 /// are refused before I/O. A leading `-` is refused too: `lpoptions` parses its argv with getopt,
 /// so `-p -E -l` would read `-E` as an option rather than as the destination, and `--` cannot
 /// help because it ends option parsing before the `-p` that names the queue.
-#[cfg(all(unix, not(target_arch = "wasm32")))]
+#[cfg(unix)]
 fn queue_of(printer: &str) -> Option<&str> {
     let (queue, instance) = printer.split_once('/').map_or((printer, None), |(q, i)| (q, Some(i)));
     let valid = |name: &str| {
@@ -233,7 +233,7 @@ fn queue_of(printer: &str) -> Option<&str> {
 }
 
 /// The queue's PPD in `ppd_dir`, at most 16 MiB of it; `None` when the queue has none.
-#[cfg(all(unix, not(target_arch = "wasm32")))]
+#[cfg(unix)]
 fn read_ppd(ppd_dir: &std::path::Path, queue: &str) -> Option<Vec<u8>> {
     use std::io::Read as _;
     const PPD_CAP: u64 = 16 << 20;
@@ -247,7 +247,7 @@ fn read_ppd(ppd_dir: &std::path::Path, queue: &str) -> Option<Vec<u8>> {
 /// neither a system queue nor a physical printer. CUPS instances share their queue's PPD but
 /// have their own defaults, queried with the complete `queue/instance` destination. `limit` is
 /// how long the command may take before the PPD's defaults stand on their own.
-#[cfg(all(unix, not(target_arch = "wasm32")))]
+#[cfg(unix)]
 pub(crate) fn printer_options_via_within(
     printer: &str,
     ppd_dir: &std::path::Path,
@@ -281,15 +281,15 @@ pub(crate) fn printer_options_via_within(
 
 /// Caps that match [`craft_print::parse_ppd`]: a malformed spooler answer is not allowed to
 /// dominate memory or the dialog.
-#[cfg(all(unix, not(target_arch = "wasm32")))]
+#[cfg(unix)]
 const MAX_LPOPTIONS_OPTIONS: usize = 400;
-#[cfg(all(unix, not(target_arch = "wasm32")))]
+#[cfg(unix)]
 const MAX_LPOPTIONS_CHOICES: usize = 400;
-#[cfg(all(unix, not(target_arch = "wasm32")))]
+#[cfg(unix)]
 const MAX_LPOPTIONS_LABEL: usize = 256;
 
 /// A PPD keyword: printable ASCII without spaces, `/`, `:`, `=` or `"`.
-#[cfg(all(unix, not(target_arch = "wasm32")))]
+#[cfg(unix)]
 // The three name helpers below mirror `is_ppd_keyword`, `name_label` and `ppd_label` in craft-print,
 // which are private there: keep them in step with that crate, or they will accept in one reader what
 // the other refuses.
@@ -298,7 +298,7 @@ fn is_lpoptions_keyword(s: &str) -> bool {
 }
 
 /// `Name/Label` → (`Name`, `Label`), the label falling back to the name.
-#[cfg(all(unix, not(target_arch = "wasm32")))]
+#[cfg(unix)]
 fn lpoptions_name_label(s: &str) -> (&str, &str) {
     match s.split_once('/') {
         Some((n, l)) if !l.trim().is_empty() => (n.trim(), l.trim()),
@@ -308,7 +308,7 @@ fn lpoptions_name_label(s: &str) -> (&str, &str) {
 }
 
 /// `label`, cut to [`MAX_LPOPTIONS_LABEL`] characters.
-#[cfg(all(unix, not(target_arch = "wasm32")))]
+#[cfg(unix)]
 fn lpoptions_label(label: &str) -> String {
     label.chars().take(MAX_LPOPTIONS_LABEL).collect()
 }
@@ -317,7 +317,7 @@ fn lpoptions_label(label: &str) -> String {
 /// prints `Custom`, `Custom.<TYPE>` (`Custom.PASSCODE`, `Custom.STRING`, …) or `Custom.WIDTHxHEIGHT`
 /// in place of the choices, and the value is not something Craft can collect: it would be sent to
 /// the driver as the literal text. The prefix is reserved by CUPS, case-insensitively.
-#[cfg(all(unix, not(target_arch = "wasm32")))]
+#[cfg(unix)]
 fn is_lpoptions_custom_template(choice: &str) -> bool {
     match choice.split_once('.') {
         Some((name, _)) => name.eq_ignore_ascii_case("Custom"),
@@ -336,7 +336,7 @@ fn is_lpoptions_custom_template(choice: &str) -> bool {
 /// `"%s/%s:"` from the PPD's keyword and translated text, then every choice as a bare `" %s"`, so
 /// text such as `Supporto: Tipo` carries colons while a choice keyword cannot. Splitting at the
 /// first colon would turn the rest of the label into invented choices.
-#[cfg(all(unix, not(target_arch = "wasm32")))]
+#[cfg(unix)]
 fn parse_lpoptions_list(out: &str) -> Vec<PrinterOption> {
     let mut options = Vec::new();
     for line in out.lines() {
@@ -419,7 +419,7 @@ pub(crate) fn with_job_info(job: &Job, owner: Option<&str>) -> Job {
 
 /// The job as the system spooler takes it.
 fn spooled(job: &Job) -> Job {
-    #[cfg(all(unix, not(target_arch = "wasm32")))]
+    #[cfg(unix)]
     let job = &with_ppd_media(job, |printer| ppd_papers_in(printer, std::path::Path::new("/etc/cups/ppd")));
     #[cfg(target_os = "macos")]
     {
@@ -532,15 +532,15 @@ pub fn printer_papers(printer: &str) -> Vec<Paper> {
 
 /// CUPS: the papers of the queue's PPD, each named by the driver's label, and its
 /// `*DefaultPageSize` one (the stock a label printer is set up for, an office printer's tray
-/// paper); none for a queue without a PPD and on the web. A job on one of them is fed it under
+/// paper); none for a queue without a PPD. A job on one of them is fed it under
 /// the PPD's own keyword ([`with_ppd_media`]).
 #[cfg(not(windows))]
 fn cups_paper_info(printer: &str) -> (Vec<Paper>, Option<Paper>) {
-    #[cfg(all(unix, not(target_arch = "wasm32")))]
+    #[cfg(unix)]
     {
         cups_paper_info_in(printer, std::path::Path::new("/etc/cups/ppd"))
     }
-    #[cfg(not(all(unix, not(target_arch = "wasm32"))))]
+    #[cfg(not(unix))]
     {
         let _ = printer;
         (Vec::new(), None)
@@ -548,7 +548,7 @@ fn cups_paper_info(printer: &str) -> (Vec<Paper>, Option<Paper>) {
 }
 
 /// [`cups_paper_info`] with the PPD directory supplied, so tests need no system queue.
-#[cfg(all(unix, not(target_arch = "wasm32")))]
+#[cfg(unix)]
 pub(crate) fn cups_paper_info_in(printer: &str, ppd_dir: &std::path::Path) -> (Vec<Paper>, Option<Paper>) {
     let papers = ppd_papers_in(printer, ppd_dir);
     let default = papers.iter().find(|p| p.default).map(|p| (p.label.clone(), p.size));
@@ -556,7 +556,7 @@ pub(crate) fn cups_paper_info_in(printer: &str, ppd_dir: &std::path::Path) -> (V
 }
 
 /// A paper of a PPD: one `*PaperDimension` entry.
-#[cfg(any(test, all(unix, not(target_arch = "wasm32"))))]
+#[cfg(any(test, unix))]
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct PpdPaper {
     /// The driver's keyword for it (`Letter`, `w288h432`), which a job's `media` names.
@@ -572,16 +572,16 @@ pub(crate) struct PpdPaper {
 
 /// The papers of the queue's PPD in `ppd_dir`; none when the destination is not a plain name or
 /// its queue has no PPD.
-#[cfg(all(unix, not(target_arch = "wasm32")))]
+#[cfg(unix)]
 fn ppd_papers_in(printer: &str, ppd_dir: &std::path::Path) -> Vec<PpdPaper> {
     queue_of(printer).and_then(|queue| read_ppd(ppd_dir, queue)).map(|ppd| parse_ppd_papers(&ppd_text(&ppd))).unwrap_or_default()
 }
 
 /// The largest side a PPD paper may have, in points: PDF's own page limit (200 inches).
-#[cfg(any(test, all(unix, not(target_arch = "wasm32"))))]
+#[cfg(any(test, unix))]
 const MAX_PAPER_SIDE: f64 = 14_400.0;
 /// How many papers a PPD may list (PPDs are text files from the printer vendor).
-#[cfg(any(test, all(unix, not(target_arch = "wasm32"))))]
+#[cfg(any(test, unix))]
 const MAX_PAPERS: usize = 400;
 
 /// The paper sizes a PPD offers: its `*PaperDimension key/label: "width height"` entries in
@@ -590,7 +590,7 @@ const MAX_PAPERS: usize = 400;
 /// translations (`*fr.PaperDimension`), repeated keywords, keywords that could not be passed as
 /// a CUPS option value, and sizes outside 1 pt to 200 in are left out. Lenient: malformed lines
 /// are skipped.
-#[cfg(any(test, all(unix, not(target_arch = "wasm32"))))]
+#[cfg(any(test, unix))]
 pub(crate) fn parse_ppd_papers(ppd: &str) -> Vec<PpdPaper> {
     // A keyword goes to `lp -o media=<keyword>`: no space, quote, separator or `=`.
     let keyword = |s: &str| {
@@ -644,7 +644,7 @@ pub(crate) fn parse_ppd_papers(ppd: &str) -> Vec<PpdPaper> {
 
 /// The paper of `papers` of this size, within half a point a side: the one fed that way round
 /// first (a label's width is its width across the feed), else the one fed the other way round.
-#[cfg(any(test, all(unix, not(target_arch = "wasm32"))))]
+#[cfg(any(test, unix))]
 pub(crate) fn ppd_paper_of_size(papers: &[PpdPaper], (w, h): (f64, f64)) -> Option<&PpdPaper> {
     let same = |p: &&PpdPaper, (w, h): (f64, f64)| (p.size.0 - w).abs() <= 0.5 && (p.size.1 - h).abs() <= 0.5;
     papers.iter().find(|p| same(p, (w, h))).or_else(|| papers.iter().find(|p| same(p, (h, w))))
@@ -654,12 +654,12 @@ pub(crate) fn ppd_paper_of_size(papers: &[PpdPaper], (w, h): (f64, f64)) -> Opti
 /// paper: Adobe's 5 points, which CUPS also uses to find the PPD size for a media name. A driver
 /// may measure a stock in millimetres (a "4 × 6 in" label of 102 × 152 mm is 1.1 pt off), and
 /// neighbouring label sizes differ by more.
-#[cfg(any(test, all(unix, not(target_arch = "wasm32"))))]
+#[cfg(any(test, unix))]
 const NOMINAL_SIZE_EPSILON: f64 = 5.0;
 
 /// The paper of `papers` nearest a nominal size, within [`NOMINAL_SIZE_EPSILON`] a side, fed
 /// either way round; on a tie the one fed that way round, then the first.
-#[cfg(any(test, all(unix, not(target_arch = "wasm32"))))]
+#[cfg(any(test, unix))]
 pub(crate) fn ppd_paper_near_size(papers: &[PpdPaper], (w, h): (f64, f64)) -> Option<&PpdPaper> {
     let off = |p: &PpdPaper, (w, h): (f64, f64)| {
         let (dw, dh) = ((p.size.0 - w).abs(), (p.size.1 - h).abs());
@@ -673,7 +673,7 @@ pub(crate) fn ppd_paper_near_size(papers: &[PpdPaper], (w, h): (f64, f64)) -> Op
 /// The size in points that a standard media name stands for: one of [`crate::cups_media`]'s
 /// names, a PPD-style `w<width>h<height>` in points, or a PWG 5101.1 self-describing name
 /// (`na_index-4x6_4x6in`, `iso_a6_105x148mm`). `None` for any other name.
-#[cfg(any(test, all(unix, not(target_arch = "wasm32"))))]
+#[cfg(any(test, unix))]
 pub(crate) fn nominal_media_size(media: &str) -> Option<(f64, f64)> {
     let sides = |s: &str, x: char, scale: f64| {
         let (w, h) = s.split_once(x)?;
@@ -703,7 +703,7 @@ pub(crate) fn nominal_media_size(media: &str) -> Option<(f64, f64)> {
 /// PPD's keyword, the paper is the driver's own: a driver may take no custom sizes, and a label
 /// printer's stock is set up under its keyword. A keyword the PPD has, any other value, a job
 /// without `media` and one for the default destination go as they are.
-#[cfg(any(test, all(unix, not(target_arch = "wasm32"))))]
+#[cfg(any(test, unix))]
 pub(crate) fn with_ppd_media(job: &Job, papers: impl FnOnce(&str) -> Vec<PpdPaper>) -> Job {
     let mut job = job.clone();
     let Some(printer) = job.printer.clone() else { return job };
@@ -800,7 +800,7 @@ pub fn show_printer_properties(printer: &str, parent: Option<isize>) -> Result<O
 /// The PPD language codes (`*cupsLanguages`, the `ll` of `*ll.Translation`) to try for a UI
 /// language code, most specific first: `pt-br` → `pt_BR`, `pt`; `zh-hans` → `zh_CN`, `zh`.
 // Read only by the CUPS path; the tests exercise it everywhere.
-#[cfg_attr(not(all(unix, not(target_arch = "wasm32"))), allow(dead_code))]
+#[cfg_attr(not(unix), allow(dead_code))]
 fn ppd_languages(lang: &str) -> Vec<String> {
     let lang = lang.to_ascii_lowercase();
     let mut parts = lang.split(['-', '_']).filter(|p| !p.is_empty());
@@ -821,7 +821,7 @@ fn ppd_languages(lang: &str) -> Vec<String> {
 /// choices). Each line is read as UTF-8 on its own: drivers write them so in files whose other
 /// text is Latin-1. Names with no translation, or an empty one, stay as they are.
 // Read only by the CUPS path; the tests exercise it everywhere.
-#[cfg_attr(not(all(unix, not(target_arch = "wasm32"))), allow(dead_code))]
+#[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) fn localize(options: &mut [PrinterOption], ppd: &[u8], lang: &str) {
     use std::collections::HashMap;
     let Some(code) = ppd_languages(lang).into_iter().find(|code| {

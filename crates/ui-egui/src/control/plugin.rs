@@ -39,7 +39,7 @@ fn note_pressed(release: &mut Vec<egui::Event>, events: &[egui::Event]) {
 
 /// Cancel expired requests before egui computes interaction. Hidden logic calls this too, so
 /// replies do not wait for a visible frame. Never complete an abandoned pointer gesture.
-pub(super) fn expire_input(shared: &mut Shared, now: web_time::Instant) {
+pub(super) fn expire_input(shared: &mut Shared, now: std::time::Instant) {
     shared.inject.retain_mut(|request| {
         if now.duration_since(request.since) <= timeout() {
             return true;
@@ -75,7 +75,7 @@ impl egui::Plugin for ControlPlugin {
     /// and scheduling repaints.
     fn input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
         let Ok(mut s) = self.shared.lock() else { return };
-        expire_input(&mut s, web_time::Instant::now());
+        expire_input(&mut s, std::time::Instant::now());
         if std::mem::take(&mut s.cancel_pointer) {
             // input_hook precedes Context::begin_pass. stop_dragging sets the OLD snapshot's
             // drag_stopped; begin_pass replaces that snapshot without a release/click/drop.
@@ -150,7 +150,7 @@ impl Control {
     /// generation and the caller's single arrival deadline (`since`), so a deferred startup wait
     /// is not restarted here. A poisoned mutex or a full queue is an error, never a silently empty
     /// queue that would let the caller answer `Ok` for input that never happened.
-    pub(super) fn inject(&self, batches: Vec<Vec<egui::Event>>, since: web_time::Instant) -> Result<Vec<u64>, String> {
+    pub(super) fn inject(&self, batches: Vec<Vec<egui::Event>>, since: std::time::Instant) -> Result<Vec<u64>, String> {
         let mut s = self.shared.lock().map_err(|_| "control state poisoned".to_string())?;
         let queued: usize = s.inject.iter().map(|request| request.batches.len()).sum();
         if queued.saturating_add(batches.len()) > MAX_QUEUED_BATCHES {
@@ -164,7 +164,7 @@ impl Control {
     }
 
     /// Queue synthetic input batches and reply only after the requested number of frames has been presented.
-    pub(super) fn after_input(&self, batches: Vec<Vec<egui::Event>>, value: Value, since: web_time::Instant) -> Result<Handled, String> {
+    pub(super) fn after_input(&self, batches: Vec<Vec<egui::Event>>, value: Value, since: std::time::Instant) -> Result<Handled, String> {
         let frames = batches.len() as u32;
         let batches = self.inject(batches, since)?;
         Ok(Handled::AfterInput { batches, frames, value })

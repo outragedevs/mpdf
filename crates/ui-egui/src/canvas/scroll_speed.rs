@@ -1,6 +1,6 @@
 //! How far a mouse-wheel notch scrolls (#444, #186), and ↓ / ↑ with it (#985).
 //!
-//! egui scrolls `line_scroll_speed` points per wheel line: 40 on the desktop, 8 on the web.
+//! egui scrolls `line_scroll_speed` points per wheel line: 40.
 //! macOS already accelerates line deltas, and browsers there scroll about that far per line,
 //! but on Windows and Linux winit reports one line per notch, where browsers scroll about
 //! 100 pixels, so 40 felt slow. Wheel input reported in points (most trackpads) keeps its own
@@ -18,17 +18,10 @@ pub enum ScrollSpeed {
 }
 
 /// egui's own `line_scroll_speed`, which its wheel zoom rate is tuned against.
-pub(crate) const EGUI_LINE_POINTS: f32 = if cfg!(target_arch = "wasm32") { 8.0 } else { 40.0 };
+pub(crate) const EGUI_LINE_POINTS: f32 = 40.0;
 
 /// Points one wheel line scrolls at Normal speed.
-const NORMAL_LINE_POINTS: f32 = if cfg!(target_arch = "wasm32") {
-    // The browser's line deltas, which egui already scales for the web.
-    8.0
-} else if cfg!(target_os = "macos") {
-    40.0
-} else {
-    100.0
-};
+const NORMAL_LINE_POINTS: f32 = if cfg!(target_os = "macos") { 40.0 } else { 100.0 };
 
 impl ScrollSpeed {
     pub const ALL: [Self; 3] = [Self::Slow, Self::Normal, Self::Fast];

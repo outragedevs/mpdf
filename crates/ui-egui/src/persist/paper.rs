@@ -36,7 +36,6 @@ pub(crate) fn paper_for_tag(tag: &str) -> Option<Paper> {
     })
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 fn detect() -> Option<Paper> {
     // A Finder-started app gets no LANG, so the system locale's region decides first.
     #[cfg(target_os = "macos")]
@@ -57,7 +56,6 @@ fn detect() -> Option<Paper> {
 /// The locale that decides the paper, as POSIX picks it: the first of `LC_ALL`, `LC_PAPER` and
 /// `LANG` that is set and not empty, read through `var`. A later one never stands in for it, so
 /// `LC_ALL=C` with `LANG=de_DE` has no paper from the locale (CodeRabbit on #5651).
-#[cfg(any(test, not(target_arch = "wasm32")))]
 pub(crate) fn locale_for_paper(var: impl Fn(&str) -> Option<String>) -> Option<String> {
     ["LC_ALL", "LC_PAPER", "LANG"].iter().find_map(|name| var(name).filter(|v| !v.is_empty()))
 }
@@ -82,11 +80,6 @@ fn windows_paper() -> Option<String> {
         RegistryValue::Sz(v) => Some(v),
         _ => None,
     }
-}
-
-#[cfg(target_arch = "wasm32")]
-fn detect() -> Option<Paper> {
-    None
 }
 
 #[cfg(test)]

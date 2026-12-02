@@ -4,7 +4,7 @@ use super::{Action, Control, Host, NodeId, Reply, Value, accesskit, json};
 impl Control {
     /// Validate and dispatch one control method, rejecting unknown methods and malformed parameters with
     /// actionable errors.
-    pub(super) fn handle(&mut self, ctx: &egui::Context, host: &mut impl Host, method: &str, p: &Value, since: web_time::Instant) -> Handled {
+    pub(super) fn handle(&mut self, ctx: &egui::Context, host: &mut impl Host, method: &str, p: &Value, since: std::time::Instant) -> Handled {
         let str_param = |k: &str| p.get(k).and_then(Value::as_str).ok_or_else(|| format!("{method}: missing string parameter {k}"));
         let r: Result<Handled, String> = (|| match method {
             "ui.state" => {
@@ -41,18 +41,12 @@ impl Control {
                         .ok_or_else(|| format!("ui.resize: {key} must be between 320 and 8192 logical points"))
                 };
                 let size = egui::vec2(dimension("width")?, dimension("height")?);
-                if cfg!(target_arch = "wasm32") {
-                    return Err("ui.resize needs a native window".into());
-                }
                 ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
                 ctx.request_repaint();
                 Ok(Handled::AfterFrames(2, json!({ "requested": [size.x, size.y] })))
             }
             "ui.quit" => {
                 only_params(p, method, &[])?;
-                if cfg!(target_arch = "wasm32") {
-                    return Err("ui.quit needs a native window".into());
-                }
                 let quitting = host.quit(ctx);
                 Ok(Handled::Now(Ok(json!({ "quitting": quitting, "needs_confirmation": !quitting }))))
             }
@@ -126,7 +120,7 @@ impl Control {
     }
 
     /// Press at `from`, move to `to` in `steps` frames, release (drawing, selecting text, moving).
-    fn drag(&mut self, p: &Value, since: web_time::Instant) -> Result<Handled, String> {
+    fn drag(&mut self, p: &Value, since: std::time::Instant) -> Result<Handled, String> {
         let point = |k: &str| -> Result<egui::Pos2, String> {
             match p.get(k).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_f64).collect::<Vec<_>>()).as_deref() {
                 Some([x, y]) => Some(egui::pos2(*x as f32, *y as f32))
@@ -163,7 +157,7 @@ impl Control {
     }
 
     /// Click at a point, or on an accesskit widget by id or unique enabled label.
-    fn click(&mut self, p: &Value, since: web_time::Instant) -> Result<Handled, String> {
+    fn click(&mut self, p: &Value, since: std::time::Instant) -> Result<Handled, String> {
         if let (Some(x), Some(y)) = (p.get("x").and_then(Value::as_f64), p.get("y").and_then(Value::as_f64)) {
             let point = |key: &str, n: f64| {
                 Some(n as f32).filter(|n| n.is_finite()).ok_or_else(|| format!("ui.click: {key} must be a finite coordinate in points"))
@@ -214,7 +208,7 @@ impl Control {
     }
 
     /// Focus an accesskit widget by id or unique enabled label.
-    fn focus(&mut self, p: &Value, since: web_time::Instant) -> Result<Handled, String> {
+    fn focus(&mut self, p: &Value, since: std::time::Instant) -> Result<Handled, String> {
         only_params(p, "ui.focus", &["id", "label"])?;
         let s = self.shared.lock().map_err(|_| "control state poisoned")?;
         let id = match (p.get("id"), p.get("label")) {

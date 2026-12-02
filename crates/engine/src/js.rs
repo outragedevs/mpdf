@@ -523,7 +523,6 @@ pub struct JsRunner {
     /// [`pdfcraft_js::DocInfo::layers`], each as the last one left it. They are turned in the
     /// viewer when the edit is made ([`Session::apply`]), and not at all when it is refused.
     turned: std::collections::BTreeMap<usize, bool>,
-    #[cfg(not(target_arch = "wasm32"))]
     callback_started: Option<std::time::Instant>,
     /// Source/order cache for this edit only; each callback still snapshots current field values.
     calculations: Option<Vec<(usize, String)>>,
@@ -665,7 +664,6 @@ impl JsRunner {
             callbacks_touched_realm: false,
             initial: Vec::new(),
             turned: Default::default(),
-            #[cfg(not(target_arch = "wasm32"))]
             callback_started: None,
             runtime: Default::default(),
             calculations: None,
@@ -689,7 +687,6 @@ impl JsRunner {
         self.turned.iter().map(|(place, on)| (*place, *on)).collect()
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     fn callback_time_left(&mut self) -> std::time::Duration {
         std::time::Duration::from_secs(10).saturating_sub(self.callback_started.get_or_insert_with(std::time::Instant::now).elapsed())
     }
@@ -755,7 +752,6 @@ impl Scripts for JsRunner {
         if self.stopped() {
             return unchanged();
         }
-        #[cfg(not(target_arch = "wasm32"))]
         if self.callback_time_left().is_zero() {
             self.refused = Some("form script callbacks exceeded their shared execution budget".into());
             return unchanged();
@@ -772,20 +768,15 @@ impl Scripts for JsRunner {
             doc_scripts: self.doc_scripts.clone(),
             calculations,
         };
-        #[cfg(not(target_arch = "wasm32"))]
         let remaining = self.callback_time_left();
         let o = match self.runtime.lock() {
-            #[cfg(not(target_arch = "wasm32"))]
             Ok(mut runtime) if !remaining.is_zero() => runtime.run_with_limit(job, &[], remaining),
-            #[cfg(not(target_arch = "wasm32"))]
             Ok(_) => Outcome {
                 execution_refused: true,
                 realm_untouched: true,
                 error: Some("form script callbacks exceeded their shared execution budget".into()),
                 ..Default::default()
             },
-            #[cfg(target_arch = "wasm32")]
-            Ok(mut runtime) => runtime.run(job, &[]),
             Err(_) => Outcome { execution_refused: true, error: Some("document script runtime is unavailable".into()), ..Default::default() },
         };
         let mut o = o;
@@ -872,7 +863,6 @@ impl Scripts for JsRunner {
         if self.stopped() {
             return None;
         }
-        #[cfg(not(target_arch = "wasm32"))]
         if self.callback_time_left().is_zero() {
             self.refused = Some("form script callbacks exceeded their shared execution budget".into());
             return None;
@@ -881,11 +871,6 @@ impl Scripts for JsRunner {
         let mut ev = pdfcraft_js::Event::field(event.name(), &target.name, value);
         ev.target_id = Some(field_object_id(target.obj));
         let calculations = self.calculations.get_or_insert_with(|| calculation_scripts(doc, fields));
-        #[cfg(target_arch = "wasm32")]
-        let o = pdfcraft_js::with_english_printd(true, || {
-            pdfcraft_js::run_shared_calculations(script, &ev, &self.doc, states, &self.doc_scripts, calculations, Limits::default())
-        });
-        #[cfg(not(target_arch = "wasm32"))]
         let o = {
             let job = pdfcraft_js::session::Job {
                 script: script.into(),
@@ -1961,7 +1946,6 @@ pub fn resolve_javascript_document_path(source: Option<&std::path::Path>, raw: &
     crate::resolve_remote_document_path(source, raw)
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 pub struct PendingScript {
     pub id: DocId,
     /// A link action's: a failed one commits nothing.
@@ -1973,7 +1957,6 @@ pub struct PendingScript {
     page_edits: PageEdits,
     pub receiver: std::sync::mpsc::Receiver<pdfcraft_js::interaction::InteractiveEvent>,
 }
-#[cfg(not(target_arch = "wasm32"))]
 impl Session {
     /// Check document identity/generation and the JavaScript preference before accepting a worker completion.
     pub fn script_pending_current(&self, p: &PendingScript) -> bool {

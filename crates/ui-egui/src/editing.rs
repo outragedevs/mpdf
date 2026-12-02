@@ -16,13 +16,9 @@ mod save;
 
 pub use close::CloseRequest;
 pub use save::PendingLock;
-#[cfg(not(target_arch = "wasm32"))]
 pub use save::PendingOverwrite;
-#[cfg(target_arch = "wasm32")]
-pub(crate) use save::download;
 #[doc(hidden)]
 pub use save::download_mime_type;
-#[cfg(not(target_arch = "wasm32"))]
 pub(crate) use save::in_document_folder;
 pub use save::{SaveTarget, write_atomically};
 #[cfg(test)]
@@ -1641,19 +1637,6 @@ mod revert_draft_tests {
         app.toast = None;
         assert!(fill(&mut app, "Ada"));
         assert!(app.toast.is_none(), "{:?}", app.toast);
-    }
-
-    #[test]
-    fn unsaved_flag_follows_dirty_state() {
-        use std::sync::atomic::Ordering;
-        // `guard_quit` runs every frame, also on the web, where no close request ever arrives.
-        let ctx = egui::Context::default();
-        let mut app = app();
-        app.guard_quit(&ctx);
-        assert!(!app.unsaved_flag.load(Ordering::Relaxed));
-        assert!(app.apply_edit(Edit::SetFieldValue { name: "name".into(), value: FieldValue::Text("Changed".into()) }));
-        app.guard_quit(&ctx);
-        assert!(app.unsaved_flag.load(Ordering::Relaxed));
     }
 
     /// Text typed into a new text box is lost on close unless the save prompt appears; an empty

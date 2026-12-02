@@ -7,7 +7,7 @@ struct PendingCapture {
     callback: Option<egui::ScreenshotCallback>,
     region: Option<egui::Rect>,
     reply: Sender<Reply>,
-    since: web_time::Instant,
+    since: std::time::Instant,
     geometry: Geometry,
     reserved: usize,
     attempts: u8,
@@ -31,7 +31,7 @@ impl PendingCapture {
 
 /// The state one `finish_pending` pass needs while resolving pending replies.
 struct PendingFinisher {
-    now: web_time::Instant,
+    now: std::time::Instant,
     passes: u64,
     current: Geometry,
     in_pass: bool,
@@ -42,7 +42,7 @@ struct PendingFinisher {
 
 impl PendingFinisher {
     /// Answer or keep one queued-input request, preserving its one arrival deadline.
-    fn resolve_frames(&self, until_pass: u64, batches: Vec<u64>, since: web_time::Instant, reply: Sender<Reply>, value: Value) -> Option<Pending> {
+    fn resolve_frames(&self, until_pass: u64, batches: Vec<u64>, since: std::time::Instant, reply: Sender<Reply>, value: Value) -> Option<Pending> {
         if batches.iter().any(|id| self.expired.contains(id)) {
             let _ = reply.send(Err(not_drawn("handling the input")));
             return None;
@@ -148,7 +148,7 @@ impl Control {
     /// Resolve completed frame and screenshot requests while retaining those that still need a pass or a
     /// retry.
     pub(super) fn finish_pending(&mut self, ctx: &egui::Context, host: &mut impl Host) {
-        let now = web_time::Instant::now();
+        let now = std::time::Instant::now();
         let (dropped, expired, in_pass) = self.take_finished_shared(ctx, host, now);
         let mut finisher = PendingFinisher {
             now,

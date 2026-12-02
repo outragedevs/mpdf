@@ -12,7 +12,6 @@ impl PdfCraftApp {
         if self.close_request.is_some() {
             // These dialogs are drawn after the save prompt and own the keyboard while open.
             // Don't let Escape or Return resolve unsaved work underneath one.
-            #[cfg(not(target_arch = "wasm32"))]
             if self.script_pending.as_ref().is_some_and(|pending| pending.has_prompt()) {
                 return;
             }
@@ -270,6 +269,6 @@ impl PdfCraftApp {
     }
 }
 
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod escape_tests;

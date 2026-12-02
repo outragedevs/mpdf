@@ -164,10 +164,6 @@ struct ScanToRead {
     generation: u64,
 }
 
-/// Files to recognize, by name, and the settings they were chosen with.
-#[cfg(target_arch = "wasm32")]
-pub type WaitingFiles = (Vec<(String, Vec<u8>)>, OcrSettings);
-
 pub struct OcrRun {
     pub doc: DocId,
     pub progress: Arc<Mutex<OcrProgress>>,
@@ -181,9 +177,6 @@ pub struct OcrRun {
     /// The dialog promised an editable document: the result goes to the OCR Verify screen
     /// (whose Accept produces the editable document), not to an invisible layer.
     pub editable: bool,
-    /// The web build reads the pages in Web Workers, pumped by [`PdfCraftApp::poll_ocr`].
-    #[cfg(target_arch = "wasm32")]
-    pub web: Option<crate::ocr_web::Pages>,
 }
 
 /// What an Edit-started run needs to know to refuse a result that no longer fits its document.
@@ -311,36 +304,7 @@ pub(crate) fn body(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: &Tokens) -> (boo
                 });
             });
         });
-    // The web build has no model files: it downloads the models the first time they're needed.
-    #[cfg(target_arch = "wasm32")]
-    let downloading = pdfcraft_engine::ocr::engine_unavailable_reason().is_some();
-    #[cfg(not(target_arch = "wasm32"))]
-    let downloading = false;
-    #[cfg(target_arch = "wasm32")]
-    if downloading {
-        match crate::ocr_web::state() {
-            crate::ocr_web::State::Failed(e) => {
-                ui.horizontal_wrapped(|ui| {
-                    let msg = crate::i18n::fmt(tl!("Couldn't download the text recognition models: {e}"), &[("e", &e)]);
-                    ui.label(egui::RichText::new(msg).small().color(t.text_muted));
-                    if widgets::pill_button(ui, tl!("Download"), false).clicked() {
-                        crate::ocr_web::start(ui.ctx().clone());
-                    }
-                });
-            }
-            state => {
-                if state == crate::ocr_web::State::NotStarted {
-                    crate::ocr_web::start(ui.ctx().clone());
-                }
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label(egui::RichText::new(tl!("Downloading the text recognition models…")).small().color(t.text_muted));
-                });
-            }
-        }
-        ui.add_space(6.0);
-    }
-    if pdfcraft_engine::ocr::engine_unavailable_reason().is_some() && !downloading {
+    if pdfcraft_engine::ocr::engine_unavailable_reason().is_some() {
         // Said in the interface's language: the notice users know for the missing models.
         let text = tl!(
             "Text recognition isn't installed: its model files are missing. Reinstall PdfCraft, or set PDFCRAFT_MODELS to the folder that holds them."
@@ -374,10 +338,6 @@ impl PdfCraftApp {
         }
         if let Some(why) = self.session.get(id).and_then(|d| d.read_only_reason.clone()) {
             self.notify(why);
-            return;
-        }
-        #[cfg(target_arch = "wasm32")]
-        if self.web_models_missing() {
             return;
         }
         let d = &self.ocr_draft;
@@ -416,27 +376,9 @@ impl PdfCraftApp {
     }
 
     /// Edit found a scan but no engine can read it. The page is set aside until one can (rather
-    /// than judged again every frame), and the web build starts downloading the models, as
-    /// Recognize Text does. After a failed download it doesn't try again by itself: Recognize
-    /// Text does, and the page is read once the models are in.
+    /// than judged again every frame) until the document changes.
     fn await_ocr_models(&mut self, scan: &ScanToRead) {
         self.views[scan.view].auto_ocr_awaiting_models.insert(scan.page, scan.generation);
-        #[cfg(target_arch = "wasm32")]
-        if crate::ocr_web::state() == crate::ocr_web::State::NotStarted
-            && let Some(ctx) = self.ctx.clone()
-        {
-            crate::ocr_web::start(ctx);
-            self.notify(tl!("Downloading the text recognition models…"));
-        }
-    }
-
-    /// The OCR models have just loaded: the scans Edit set aside for want of them may be read.
-    /// Only the web build loads them while running.
-    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-    pub(crate) fn ocr_models_loaded(&mut self) {
-        for view in &mut self.views {
-            view.auto_ocr_awaiting_models.clear();
-        }
     }
 
     /// The page Edit should read now, if there is one: Edit is on outside Read mode with no dialog
@@ -497,18 +439,10 @@ impl PdfCraftApp {
         let guard = job.guard.clone();
         let editable = settings.output_mode == OutputMode::EditableText;
         let progress = Arc::new(Mutex::new(OcrProgress { total: job.pages.len(), ..Default::default() }));
-        #[cfg(target_arch = "wasm32")]
-        {
-            let web = Some(crate::ocr_web::Pages::new(job.steps()));
-            self.ocr_run = Some(OcrRun { doc: id, progress, guard, automatic: auto, editable, web });
-            self.poll_ocr();
-        }
-        #[cfg(not(target_arch = "wasm32"))]
         self.run_ocr_job(id, job, progress, guard, auto, editable);
     }
 
     /// Read the pages on a worker thread (inline in tests).
-    #[cfg(not(target_arch = "wasm32"))]
     #[allow(clippy::too_many_arguments)]
     fn run_ocr_job(
         &mut self,
@@ -557,7 +491,6 @@ impl PdfCraftApp {
         // The settings showing now, not when the folder arrives. A remembered folder (the last
         // batch's pick, persisted with the preferences) is reused; otherwise the user is asked.
         let settings = self.ocr_draft.settings();
-        #[cfg(not(target_arch = "wasm32"))]
         match self.export_dir_override.clone().or_else(|| self.ocr_draft.output_folder.clone()) {
             Some(d) => self.ocr_files_into(files, settings, d.into()),
             None => {
@@ -565,22 +498,17 @@ impl PdfCraftApp {
                 self.ask_one(crate::pickers::Ask::Folder(dialog), None, move |app, dir| app.ocr_files_into(files, settings, dir));
             }
         }
-        #[cfg(target_arch = "wasm32")]
-        self.ocr_files_into(files, settings);
     }
 
     /// [`Self::ocr_files`] once the folder for the searchable files is known.
-    fn ocr_files_into(&mut self, files: Vec<(String, Vec<u8>)>, settings: OcrSettings, #[cfg(not(target_arch = "wasm32"))] dir: std::path::PathBuf) {
+    fn ocr_files_into(&mut self, files: Vec<(String, Vec<u8>)>, settings: OcrSettings, dir: std::path::PathBuf) {
         // Another batch may have started while the folder picker was open.
         if self.ocr_batch_running() {
             self.notify_tr("Text recognition is already running");
             return;
         }
         // The folder is remembered (the next batch reuses it; the dialog's Clear un-remembers).
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            self.ocr_draft.output_folder = Some(dir.to_string_lossy().into_owned());
-        }
+        self.ocr_draft.output_folder = Some(dir.to_string_lossy().into_owned());
         // Two inputs of one file name (from different folders) would write the same output
         // (or download under the same name): refused before anything is read.
         let twice = pdfcraft_engine::ocr::duplicate_output_names(files.iter().map(|(name, _)| name.as_str()));
@@ -593,7 +521,6 @@ impl PdfCraftApp {
         }
         // Collision pre-flight: a searchable copy never silently overwrites. Every target is
         // checked before the first page is read; a collision stops the batch here.
-        #[cfg(not(target_arch = "wasm32"))]
         {
             let hits: Vec<String> = files
                 .iter()
@@ -611,69 +538,15 @@ impl PdfCraftApp {
                 return;
             }
         }
-        #[cfg(target_arch = "wasm32")]
-        {
-            // The files wait for the models rather than having to be chosen again.
-            if self.web_models_missing() {
-                self.ocr_web_waiting = Some((files, settings));
-                return;
-            }
-            self.start_web_batch(files, settings);
-            self.poll_ocr();
-        }
-        #[cfg(not(target_arch = "wasm32"))]
         self.run_ocr_files(files, settings, dir);
     }
 
-    /// Whether Recognize Text in Multiple Files is running (on the web, or waiting for the
-    /// models to download).
+    /// Whether Recognize Text in Multiple Files is running.
     fn ocr_batch_running(&self) -> bool {
-        #[cfg(target_arch = "wasm32")]
-        if self.ocr_web_waiting.is_some() {
-            return true;
-        }
         self.ocr_batch.is_some()
     }
 
-    /// The web build: read the files in Web Workers (advanced by [`Self::poll_ocr`]).
-    #[cfg(target_arch = "wasm32")]
-    fn start_web_batch(&mut self, files: Vec<(String, Vec<u8>)>, settings: OcrSettings) {
-        let progress = Arc::new(Mutex::new(BatchProgress { total: files.len(), ..Default::default() }));
-        // Each file opens in its own session; it keeps this one's JavaScript preference.
-        self.ocr_web_batch = Some(crate::ocr_web::Batch::new(files, settings, self.session.javascript()));
-        self.ocr_batch = Some(progress);
-    }
-
-    /// The web build: start the files that waited for the models once they are loaded, or give
-    /// them up with the reason when the download failed.
-    #[cfg(target_arch = "wasm32")]
-    fn start_waiting_web_batch(&mut self) {
-        if self.ocr_web_waiting.is_none() {
-            return;
-        }
-        if pdfcraft_engine::ocr::engine_unavailable_reason().is_none() {
-            if let Some((files, settings)) = self.ocr_web_waiting.take() {
-                self.start_web_batch(files, settings);
-            }
-            return;
-        }
-        match crate::ocr_web::state() {
-            crate::ocr_web::State::Loading => {}
-            crate::ocr_web::State::Failed(e) => {
-                self.ocr_web_waiting = None;
-                self.notify(failed(&e));
-            }
-            // Not loading and not loaded (nothing has started the download): start it.
-            crate::ocr_web::State::NotStarted => {
-                if let Some(ctx) = self.ctx.clone() {
-                    crate::ocr_web::start(ctx);
-                }
-            }
-        }
-    }
-
     /// Recognize text in the files on a worker thread (inline in tests).
-    #[cfg(not(target_arch = "wasm32"))]
     fn run_ocr_files(&mut self, files: Vec<(String, Vec<u8>)>, settings: OcrSettings, dir: std::path::PathBuf) {
         // The engines are built (and named if they cannot be) before anything starts.
         let recognizers = match pdfcraft_engine::ocr::recognizers() {
@@ -730,72 +603,8 @@ impl PdfCraftApp {
         }
     }
 
-    /// The web build downloads the models the first time they're needed: while recognition
-    /// can't run for want of them, start (or retry) the download, say so and return `true`.
-    #[cfg(target_arch = "wasm32")]
-    pub(crate) fn web_models_missing(&mut self) -> bool {
-        if pdfcraft_engine::ocr::engine_unavailable_reason().is_none() {
-            return false;
-        }
-        if crate::ocr_web::state() != crate::ocr_web::State::Loading
-            && let Some(ctx) = self.ctx.clone()
-        {
-            crate::ocr_web::start(ctx);
-        }
-        self.notify(tl!("Downloading the text recognition models…"));
-        true
-    }
-
-    /// The web build: advance the pages being read in Web Workers.
-    #[cfg(target_arch = "wasm32")]
-    fn pump_web_ocr(&mut self) {
-        self.start_waiting_web_batch();
-        if self.views.iter().any(|v| !v.auto_ocr_awaiting_models.is_empty()) && pdfcraft_engine::ocr::engine_unavailable_reason().is_none() {
-            self.ocr_models_loaded();
-        }
-        let Some(ctx) = self.ctx.clone() else { return };
-        let mut busy = false;
-        if let Some(run) = self.ocr_run.as_mut()
-            && let Some(pages) = run.web.as_mut()
-        {
-            busy = true;
-            let cancel = run.progress.lock().map_or(true, |s| s.cancel);
-            let found = pages.pump(cancel, &ctx);
-            let finished = found.is_some();
-            if let Ok(mut s) = run.progress.lock() {
-                (s.done, s.total) = (pages.done(), pages.total());
-                if let Some(found) = found {
-                    s.result = Some(Ok(found));
-                }
-            }
-            if finished {
-                run.web = None;
-            }
-        }
-        if let Some(batch) = self.ocr_web_batch.as_mut() {
-            busy = true;
-            let progress = self.ocr_batch.clone();
-            let cancel = progress.as_ref().is_some_and(|b| b.lock().map_or(true, |s| s.cancel));
-            let finished = batch.pump(cancel, &ctx);
-            if let Some(Ok(mut s)) = progress.as_ref().map(|b| b.lock()) {
-                s.done = batch.done();
-                if finished {
-                    s.message = Some(batch_summary(batch.ok, batch.words, batch.skipped, &batch.failed, &batch.notes, batch.not_run));
-                }
-            }
-            if finished {
-                self.ocr_web_batch = None;
-            }
-        }
-        if !busy {
-            crate::ocr_web::close_idle_workers(&ctx);
-        }
-    }
-
     /// Show progress; apply the result once the worker is done.
     pub(crate) fn poll_ocr(&mut self) {
-        #[cfg(target_arch = "wasm32")]
-        self.pump_web_ocr();
         if let Some(b) = self.ocr_batch.clone() {
             let msg = b.lock().map(|mut s| s.message.take().ok_or((s.done, s.total))).map_err(|e| e.to_string());
             match msg {
@@ -933,7 +742,6 @@ impl PdfCraftApp {
 /// option passes over is its own bucket and `write` is never called for it. A cancel is asked
 /// for between files: the file in flight finishes, the rest are counted as not run. `javascript`
 /// is the app session's preference, for each file's own session.
-#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn run_batch_files(
     files: Vec<(String, Vec<u8>)>,
     settings: OcrSettings,
@@ -1011,7 +819,6 @@ fn failed(e: &str) -> String {
 
 /// `recognize`, with a panic in it (a damaged model, a page the recognizer can't take) turned into
 /// the run's error: the run has to end either way, or it refuses every later one (#3919).
-#[cfg(not(target_arch = "wasm32"))]
 fn recognize_guarded<T>(recognize: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
     pdfcraft_engine::guard(recognize).unwrap_or_else(|panic| Err(failed(&panic)))
 }
@@ -1094,18 +901,6 @@ mod tests {
         let add = Edit::AddImage { page: 0, rect: Some([0.0, 0.0, 595.0, 842.0]), name: "scan.png".into(), bytes: Arc::new(png), behind: false };
         app.session.apply(id, add).unwrap();
         assert_eq!(found(&mut app), Some(0), "a picture over the page makes it a scan");
-    }
-    /// A scan found while no engine could read it waits for one, and is read once the models
-    /// load, though the document has not changed. Before, it was taken for no scan and left unread.
-    #[test]
-    fn a_scan_found_without_the_models_is_read_once_they_load() {
-        let mut app = app_with(scan());
-        let scan = app.scan_to_read().unwrap();
-        app.await_ocr_models(&scan);
-        assert_eq!(found(&mut app), None, "it waits for the models, not judged every frame");
-        app.ocr_models_loaded();
-        assert_eq!(found(&mut app), Some(0), "read once they are in");
-        assert!(app.views[0].auto_ocr_skipped.is_empty(), "never taken for no scan");
     }
     /// A finished run Edit started is applied only once Read mode and dialogs are gone; one the user
     /// asked for is applied at once. The result is made up, so no OCR models are needed.

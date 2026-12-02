@@ -84,17 +84,14 @@ mod frame_guard;
 mod hooks;
 mod persist;
 mod platform;
-#[cfg(not(target_arch = "wasm32"))]
 mod script_dialog;
 mod script_pane;
 mod state;
 mod tools;
 mod workflows;
 
-#[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod os_clipboard;
 
-#[cfg(not(target_arch = "wasm32"))]
 pub(crate) use app::same_file;
 pub(crate) use app::{MAX_AUTHOR_CHARS, copy_refused, date_text_for_pdf, print_refused};
 use canvas::autoscroll;
@@ -122,7 +119,7 @@ use dialogs::rename_ui;
 use dialogs::standards_ui;
 use dialogs::word_count_ui;
 pub use home::folders_ui;
-pub use hooks::{FailedInbox, HostDirtyFn, HostSaveFn, Inbox, OsEvent, OsEventsFn};
+pub use hooks::{FailedInbox, Inbox, OsEvent, OsEventsFn};
 use menus::tab_context;
 use panels::all_tools_ui;
 use panels::comments_panel;
@@ -136,27 +133,22 @@ pub use persist::last_view;
 pub use persist::paper;
 use persist::recovery;
 pub use persist::units;
-#[cfg(not(target_arch = "wasm32"))]
 pub use persist::window_state;
 use platform::drag_pointer;
 pub use platform::effects;
 use platform::file_filter;
-#[cfg(not(target_arch = "wasm32"))]
 pub use platform::file_watch;
 #[cfg(target_os = "macos")]
 use platform::macos_association;
 pub use platform::motion;
-#[cfg(not(target_arch = "wasm32"))]
 use platform::open_worker;
 pub use platform::perf;
-#[cfg(not(target_arch = "wasm32"))]
 use platform::pickers;
 pub use platform::portable;
 pub use platform::ui_scale;
 pub use platform::window_controls;
 #[cfg(test)]
 use state::CopyPage;
-#[cfg(not(target_arch = "wasm32"))]
 use state::OpenRequest;
 pub use state::{
     CommentClip, CustomDraft, Dialog, DuplicateDraft, LeftPanel, LinkOrigin, Mode, NumberDraft, OpenOutcome, PageClip, PagePropsDraft,
@@ -191,17 +183,12 @@ use workflows::create_ui;
 use workflows::export_ui;
 use workflows::files;
 use workflows::js_ui;
-#[cfg(target_arch = "wasm32")]
-use workflows::ocr_route;
 use workflows::ocr_ui;
 use workflows::ocr_verify;
-#[cfg(target_arch = "wasm32")]
-use workflows::ocr_web;
 use workflows::optimize_ui;
 use workflows::print_paper;
 use workflows::print_ui;
 use workflows::scan_clean_ui;
-use workflows::web_print;
 
 /// Files dropped on a document's page grid or its Pages panel.
 struct GridDrop {
@@ -210,11 +197,10 @@ struct GridDrop {
     panel: bool,
     files: Vec<GridFile>,
     /// When to stop waiting for the pointer (monotonic: `logic` may run without a UI pass).
-    deadline: web_time::Instant,
+    deadline: std::time::Instant,
 }
 
-/// A whole-document copy reading its pages off the UI thread (in place on the web, which has no
-/// threads). Dropping it (a new copy, the document closed) stops the reading.
+/// A whole-document copy reading its pages off the UI thread. Dropping it (a new copy, the document closed) stops the reading.
 struct DocumentCopy {
     doc: DocId,
     rx: std::sync::mpsc::Receiver<String>,
@@ -225,7 +211,6 @@ impl DocumentCopy {
     fn start(doc: DocId, job: DocumentCopyJob, ctx: &egui::Context) -> DocumentCopy {
         let (tx, rx) = std::sync::mpsc::channel();
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        #[cfg(not(target_arch = "wasm32"))]
         {
             let (stop, ctx) = (cancel.clone(), ctx.clone());
             let spawned = std::thread::Builder::new().name("copy-document-text".into()).spawn(move || {
@@ -238,13 +223,6 @@ impl DocumentCopy {
                 log::warn!("copying the document's text: {e}");
             }
         }
-        #[cfg(target_arch = "wasm32")]
-        {
-            let _ = ctx;
-            if let Some(text) = job.text(&cancel) {
-                let _ = tx.send(text);
-            }
-        }
         DocumentCopy { doc, rx, cancel }
     }
 }
@@ -255,7 +233,6 @@ impl Drop for DocumentCopy {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 struct PendingOpen {
     token: u64,
     receiver: std::sync::mpsc::Receiver<open_worker::ResultMessage>,
@@ -273,7 +250,6 @@ struct PendingOpen {
 }
 
 /// A file named while the worker's queue was full: submitted once it has room.
-#[cfg(not(target_arch = "wasm32"))]
 struct DeferredOpen {
     path: String,
     after_open: Option<pdfcraft_render::RemoteDestination>,
@@ -287,7 +263,6 @@ pub type HtmlClipboard = Box<dyn FnMut(&str, &str) -> bool>;
 
 /// A named destination being looked up off the UI thread: reading a large document's name tree
 /// takes a noticeable moment.
-#[cfg(not(target_arch = "wasm32"))]
 struct PendingDestination {
     doc: DocId,
     name: String,
@@ -307,22 +282,18 @@ pub struct Redactions {
     pub applied: usize,
     /// How many Apply redactions steps saved into the document's file are undone. While it is
     /// above 0, Save asks where, so the restored content is not written over the redacted file.
-    /// Redo takes one off. Revert, Reload and a desktop save set it to 0.
+    /// Redo takes one off. Revert, Reload and a save set it to 0.
     pub undone_after_save: usize,
     /// Set when Apply redactions runs while saved Apply redactions steps are undone: Redo can no
-    /// longer bring those steps back, so Save asks where until a desktop save or Revert clears it.
+    /// longer bring those steps back, so Save asks where until a save or Revert clears it.
     pub saved_cut_off: bool,
-    /// `applied` at the last web download, which Revert restores. While `applied` is below it,
-    /// a delivered step is undone and Save asks where. A desktop save leaves it at 0.
-    pub downloaded: usize,
 }
 
 impl Redactions {
-    /// Whether the document holds content that a saved or delivered Apply redactions removed: a
-    /// saved step is undone, cannot be redone, or (in the web build) fewer steps are in effect
-    /// than were delivered.
+    /// Whether the document holds content that a saved Apply redactions removed: a saved step is
+    /// undone or cannot be redone.
     pub fn restores_saved(&self) -> bool {
-        self.undone_after_save > 0 || self.saved_cut_off || self.applied < self.downloaded
+        self.undone_after_save > 0 || self.saved_cut_off
     }
 }
 
@@ -380,10 +351,6 @@ pub struct PdfCraftApp {
     portfolio_initial: Option<(DocId, String)>,
     /// The document whose tab [`Self::present_portfolios`] last saw active.
     portfolio_seen: Option<DocId>,
-    /// Browser file reads still under way (drops, the web file picker): each file opens in front
-    /// when it arrives.
-    #[cfg(target_arch = "wasm32")]
-    web_reads: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     /// A portfolio's file list is showing in place of this panel (`None`: the panel was
     /// closed), given back when its tab is left.
     portfolio_panel: Option<Option<RightPanel>>,
@@ -491,7 +458,6 @@ pub struct PdfCraftApp {
     /// see [`TwoSidedSource`]). Without one the dialog goes by the printer list alone.
     pub two_sided_source: Option<TwoSidedSource>,
     // A browser has no background print work: the type is empty there.
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) print_tasks: print_ui::PrintTasks,
     pub palette_open: bool,
     pub palette_query: String,
@@ -529,37 +495,27 @@ pub struct PdfCraftApp {
     /// layout or zoom it asks for (#1618).
     pub always_default_view: bool,
     /// Open documents' files, watched for changes on disk.
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) watch: file_watch::FileWatch,
     /// One native worker prepares opened documents without owning app or session state.
-    #[cfg(not(target_arch = "wasm32"))]
     open_worker: Option<open_worker::OpenWorker>,
-    #[cfg(not(target_arch = "wasm32"))]
     pending_opens: Vec<PendingOpen>,
     /// Files waiting for room in the worker's bounded queue, in the order they were named.
-    #[cfg(not(target_arch = "wasm32"))]
     deferred_opens: std::collections::VecDeque<DeferredOpen>,
     /// The open retrying a closed password prompt's file with its password: replies behind it
     /// wait for it.
-    #[cfg(not(target_arch = "wasm32"))]
     password_retry: Option<u64>,
-    #[cfg(not(target_arch = "wasm32"))]
     pending_destinations: Vec<PendingDestination>,
-    #[cfg(not(target_arch = "wasm32"))]
     next_open_token: u64,
     /// Explicit CLI layout waits for flagged launch opens, never targeting restored tabs.
-    #[cfg(not(target_arch = "wasm32"))]
     launch_layout: Option<(canvas::PageLayout, bool)>,
-    #[cfg(not(target_arch = "wasm32"))]
     launch_display_target: Option<DocId>,
-    #[cfg(all(test, not(target_arch = "wasm32")))]
+    #[cfg(test)]
     open_prepare_gate: Option<std::sync::Arc<open_worker::PrepareGate>>,
     /// Folders pinned to Home, and what they held when last listed.
     pub pinned: folders_ui::PinnedFolders,
     /// The recent files restored from settings, checked off the UI thread (#5682).
     recent_check: persist::recent_check::RecentCheck,
     /// Failures of the Reveal worker, taken each frame and shown as a notification.
-    #[cfg(not(target_arch = "wasm32"))]
     reveal_errors: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     /// Tools pinned to Home, in user-defined order.
     pub pinned_tools: Vec<String>,
@@ -595,22 +551,16 @@ pub struct PdfCraftApp {
     document_copy: Option<DocumentCopy>,
     pub unlock_prompt: Option<UnlockPrompt>,
     pub full_screen: bool,
-    /// Files delivered asynchronously (web drag-and-drop, web file picker).
+    /// Files delivered asynchronously.
     pub inbox: Inbox,
-    /// The browser's startup `?file=` download. Unlike a deliberate Open or drop, a late
+    /// Files delivered asynchronously at startup. Unlike a deliberate Open or drop, a late
     /// arrival opens in the background once the user has started working (#171).
     pub startup_inbox: Inbox,
     startup_superseded: bool,
-    /// Asynchronous opens that failed (web `?file=` fetches), shown as a notice.
+    /// Asynchronous opens that failed, shown as a notice.
     pub failed_inbox: FailedInbox,
-    /// Mirrors "some document has unsaved work, or an OCR review is open" each frame, so the web page's `beforeunload` handler can read it (#812).
-    pub unsaved_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Requests from the operating system, polled every frame (macOS Apple events).
     pub os_events: Option<OsEventsFn>,
-    /// Save delivers to the embedding page instead of downloading (web, see [`HostSaveFn`]).
-    pub host_save: Option<HostSaveFn>,
-    /// Reports unsaved work, or an open OCR review, to the embedding page (web, see [`HostDirtyFn`]).
-    pub host_dirty: Option<HostDirtyFn>,
     /// A pending "save changes?" question (closing a dirty tab or quitting).
     pub close_request: Option<CloseRequest>,
     /// The button of the "save changes?" question the keyboard has chosen; Save when it opens.
@@ -621,8 +571,7 @@ pub struct PdfCraftApp {
     /// The "save changes?" question asked for the user's attention and the request still stands
     /// (see `attend_save_prompt`).
     save_prompt_attention: bool,
-    /// A save waiting behind [`Dialog::OverwriteChanged`] (the web build has no files to check).
-    #[cfg(not(target_arch = "wasm32"))]
+    /// A save waiting behind [`Dialog::OverwriteChanged`].
     pub pending_overwrite: Option<editing::PendingOverwrite>,
     /// Save to this path instead of asking (tests and automation).
     pub save_override: Option<String>,
@@ -639,10 +588,8 @@ pub struct PdfCraftApp {
     /// Files picked asynchronously for combine / insert (web).
     pub requests: files::Requests,
     /// Native file pickers in flight (they never block the frame; see `pickers`).
-    #[cfg(not(target_arch = "wasm32"))]
     pickers: pickers::Pickers,
     /// Pick these files instead of showing a picker (tests and automation).
-    #[cfg(not(target_arch = "wasm32"))]
     pub pick_override: Option<Vec<String>>,
     /// Write exported files (split) here instead of asking (tests and automation).
     pub export_dir_override: Option<String>,
@@ -667,13 +614,6 @@ pub struct PdfCraftApp {
     pub ocr_draft: ocr_ui::OcrDraft,
     pub ocr_run: Option<ocr_ui::OcrRun>,
     pub ocr_batch: Option<std::sync::Arc<std::sync::Mutex<ocr_ui::BatchProgress>>>,
-    /// The web build's files being read in Web Workers (progress in `ocr_batch`).
-    #[cfg(target_arch = "wasm32")]
-    ocr_web_batch: Option<ocr_web::Batch>,
-    /// The web build's files chosen before the text recognition models were downloaded, with
-    /// the settings they were chosen with: read once the models are ready.
-    #[cfg(target_arch = "wasm32")]
-    ocr_web_waiting: Option<ocr_ui::WaitingFiles>,
     /// Scan & OCR ▸ Correct recognized text: the OCR Verify screen (its state, never persisted).
     pub ocr_verify: ocr_verify::OcrVerify,
     /// Background jobs (OCR, actions, listing pinned folders) run inline instead (tests).
@@ -703,7 +643,6 @@ pub struct PdfCraftApp {
     pub compare: Option<compare_ui::CompareState>,
     /// The JavaScript console and the Document JavaScripts draft.
     pub js_console: js_ui::JsConsole,
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) script_pending: Option<script_dialog::Pending>,
     pub doc_js: js_ui::DocJsDraft,
     pub a11y: a11y_ui::A11yState,
@@ -777,7 +716,6 @@ pub struct PdfCraftApp {
     pub html_clipboard_override: Option<HtmlClipboard>,
     /// The system clipboard Copy with formatting writes to, kept open so that X11 goes on
     /// serving the copy after the frame.
-    #[cfg(not(target_arch = "wasm32"))]
     os_clipboard: Option<arboard::Clipboard>,
     /// What ⌘V reads instead of the system clipboard (tests).
     pub clipboard_override: Option<create_ui::Clip>,
@@ -791,7 +729,7 @@ pub struct PdfCraftApp {
     pub field_table_draft: Option<field_table_ui::FieldTableDraft>,
     /// Prepare a form ▸ Preview: fill the form instead of editing its fields.
     pub form_preview: bool,
-    /// Where autosaves go (`None`: autosave off, e.g. on the web and in tests).
+    /// Where autosaves go (`None`: autosave off, e.g. in tests).
     pub recovery: Option<RecoveryStore>,
     /// Entries left by a previous session, offered in the Recovery dialog.
     pub recoverable: Vec<RecoveryMeta>,
@@ -799,7 +737,7 @@ pub struct PdfCraftApp {
     /// Recovered documents whose path came from a recovery sidecar and no save has confirmed
     /// yet: their first Save asks where, starting at that path, instead of writing it (#3923).
     recovered_paths: std::collections::HashSet<DocId>,
-    last_autosave: Option<web_time::Instant>,
+    last_autosave: Option<std::time::Instant>,
     allow_quit: bool,
     /// Shortcuts pressed while a text field had the keyboard, run on the next frame (see
     /// `registry_shortcuts`).
@@ -820,8 +758,7 @@ pub struct PdfCraftApp {
     dialog_epoch: u64,
     /// The egui context, for commands that change window or theme state.
     ctx: Option<egui::Context>,
-    /// The window's size and place kept across a minimized close (desktop).
-    #[cfg(not(target_arch = "wasm32"))]
+    /// The window's size and place kept across a minimized close.
     pub window_state: window_state::WindowState,
     styled: bool,
     fonts_ready: bool,
@@ -867,8 +804,6 @@ pub struct PdfCraftApp {
     /// What visible digital signatures show on their left, and its preview in Sign as.
     pub sign_graphic: sign_ui::SignGraphic,
     pub(crate) sign_graphic_preview: Option<(fill_sign::SavedSig, egui::TextureHandle)>,
-    #[cfg(target_arch = "wasm32")]
-    pub(crate) signature_images: fill_sign::ImageInbox,
     /// The Comment Properties dialog's state.
     pub comment_props: Option<comment_props::PropsDraft>,
     pub field_props: Option<prepare::FieldDraft>,

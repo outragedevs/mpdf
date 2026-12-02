@@ -305,7 +305,6 @@ impl EditCtx {
         if let Some(t) = now {
             seed ^= (t as u64).rotate_left(17);
         }
-        #[cfg(not(target_arch = "wasm32"))]
         if now.is_some() {
             // Real clock: mix in sub-second time so ids from two sessions don't collide.
             seed ^= std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos() as u64).unwrap_or(0) << 32;

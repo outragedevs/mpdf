@@ -44,12 +44,6 @@ thread_local! {
     static BASE: std::cell::RefCell<Option<(Arc<XfaNode>, Vec<HNode>)>> = const { std::cell::RefCell::new(None) };
 }
 
-/// Let go of the form the scripts on this thread started from.
-#[cfg(target_arch = "wasm32")]
-pub(crate) fn forget_base() {
-    BASE.with(|b| b.borrow_mut().take());
-}
-
 /// `root` flattened under a synthetic `form` node (index 0).
 fn flattened(root: &XfaNode) -> Vec<HNode> {
     let mut nodes = vec![HNode {

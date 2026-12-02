@@ -66,7 +66,6 @@ impl Host for crate::PdfCraftApp {
                 Some(json!({ "tab": i, "doc": v.id.0, "name": d.name, "path": d.path, "pages": d.info.pages.len(), "dirty": d.dirty, "set_aside": v.stranded.len(), "active": self.active == Some(i) }))
             })
             .collect();
-        #[cfg(not(target_arch = "wasm32"))]
         let pending_opens: Vec<Value> = self
             .pending_opens
             .iter()
@@ -76,8 +75,6 @@ impl Host for crate::PdfCraftApp {
                 json!({ "token": null, "name": name, "path": deferred.path })
             }))
             .collect();
-        #[cfg(target_arch = "wasm32")]
-        let pending_opens: Vec<Value> = Vec::new();
         json!({
             "side_panels": crate::side_panels::state(self),
             "documents": docs,
@@ -193,7 +190,6 @@ impl Host for crate::PdfCraftApp {
         self.set_option(key, value).map(|()| json!({ "set": key, "value": value }))
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     fn open(&mut self, path: &str) -> Reply {
         match self.open_path(path) {
             crate::OpenOutcome::Opened => Ok(json!({ "opened": path, "password_prompt": self.password_prompt.is_some() })),
@@ -201,10 +197,5 @@ impl Host for crate::PdfCraftApp {
             crate::OpenOutcome::Pending => Ok(json!({ "accepted": path, "pending": true })),
             crate::OpenOutcome::Failed => Err(self.toast.as_ref().map(|t| t.0.clone()).unwrap_or_else(|| format!("couldn't open {path}"))),
         }
-    }
-
-    #[cfg(target_arch = "wasm32")]
-    fn open(&mut self, _path: &str) -> Reply {
-        Err("ui.open needs a file system; on the web, drop the file on the page".into())
     }
 }

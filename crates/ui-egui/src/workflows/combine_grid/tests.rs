@@ -253,7 +253,7 @@ fn render_threads_never_exceed_three_while_files_come_and_go() {
 }
 
 #[test]
-fn on_the_web_one_thumbnail_waits_at_a_time() {
+fn an_inline_pool_waits_for_one_thumbnail_at_a_time() {
     // Regression: pools that render on the UI thread have no threads to count, so three
     // started every frame while one finished, each holding its parsed document.
     let ctx = egui::Context::default();

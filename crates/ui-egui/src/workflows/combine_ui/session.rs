@@ -1,7 +1,5 @@
-#[cfg(not(target_arch = "wasm32"))]
 use super::MAX_FOLDER_FILES;
 use super::files::{AssessError, Assessed, CombineFile, Incoming, Secret, Snapshot, SortKey, UnlockPrompt, assess};
-#[cfg(not(target_arch = "wasm32"))]
 use super::parts::combinable_in;
 use super::parts::{Part, items_of, moved_order, natural, parts_of, range_of, takes, title_of};
 use super::{Arc, BTreeSet, CombineTab, HISTORY, Modifiers, PdfCraftApp};
@@ -392,21 +390,15 @@ impl PdfCraftApp {
     /// Add every PDF, image and text file in a folder the user picks (and its subfolders, if
     /// `recursive`).
     pub fn combine_add_folder(&mut self, recursive: bool) {
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            let title = if recursive { tl!("Add folder and subfolders") } else { tl!("Add folder") };
-            let dialog = rfd::AsyncFileDialog::new().set_title(title);
-            self.ask_one(crate::pickers::Ask::Folder(dialog), None, move |app, dir| app.add_folder_to_combine(&dir, recursive));
-        }
-        #[cfg(target_arch = "wasm32")]
-        let _ = recursive;
+        let title = if recursive { tl!("Add folder and subfolders") } else { tl!("Add folder") };
+        let dialog = rfd::AsyncFileDialog::new().set_title(title);
+        self.ask_one(crate::pickers::Ask::Folder(dialog), None, move |app, dir| app.add_folder_to_combine(&dir, recursive));
     }
 
     /// Add the files at `paths` to the Combine files list and show it: `pdfcraft --combine` and
     /// File Explorer's "Combine files in PdfCraft" (#585), where each selected file arrives as a
     /// launch of its own and the running PdfCraft collects them here. Nothing to add shows the
     /// tab all the same.
-    #[cfg(not(target_arch = "wasm32"))]
     pub fn combine_paths(&mut self, paths: &[String]) {
         // A file still opening from before (another launch's Open), or waiting for its password,
         // opens in the background, so finishing doesn't hide the tab shown here; a later Open
@@ -430,7 +422,6 @@ impl PdfCraftApp {
     }
 
     /// Add the PDFs, images and text files in `dir` to the Combine files list, as one undo step.
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn add_folder_to_combine(&mut self, dir: &std::path::Path, recursive: bool) {
         let (paths, more) = combinable_in(dir, recursive);
         let folder = dir.file_name().map_or_else(|| dir.to_string_lossy().into_owned(), |n| n.to_string_lossy().into_owned());
@@ -454,10 +445,7 @@ impl PdfCraftApp {
             if self.combine_draft.iter().any(|f| f.open_doc == Some(doc.id)) {
                 continue;
             }
-            #[cfg(not(target_arch = "wasm32"))]
             let modified = if doc.dirty { None } else { doc.path.as_ref().and_then(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok()) };
-            #[cfg(target_arch = "wasm32")]
-            let modified = None;
             let note = doc.dirty.then(|| tl!("Includes unsaved changes").to_string());
             let name = if doc.name.to_ascii_lowercase().ends_with(".pdf") { doc.name.clone() } else { format!("{}.pdf", doc.name) };
             incoming.push(Incoming { name, bytes: doc.bytes.clone(), modified, note, open_doc: Some(doc.id) });

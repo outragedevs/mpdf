@@ -6754,8 +6754,7 @@ fn backgrounds_and_watermarks_from_files() {
     assert!(s.apply(id, Edit::AddBackground { pages: vec![0], settings: Background::default(), replace: true, file: Some(junk) }).is_err());
 }
 
-/// The web build reads a page at a time (prepared on the page, recognised in a worker, the
-/// lines sent back as JSON); with the real ocrs engine that finds the same words as reading in
+/// Reading a page at a time (prepared, recognised separately, the lines sent back as JSON); with the real ocrs engine that finds the same words as reading in
 /// one go (needs the models: `cargo xtask models`; skipped without them).
 #[test]
 fn reading_a_page_at_a_time_finds_the_same_words() {
@@ -14270,7 +14269,6 @@ fn fill_sign_multiline_text_survives_engine_save_reopen_and_render() {
 }
 
 /// An intervening edit gets a fresh realm before calculation, even after the worker has completed.
-#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn pending_button_globals_cannot_leak_into_intervening_edits() {
     use crate::js::InteractiveEvent;
@@ -14437,7 +14435,6 @@ fn validation_rejection_discards_callback_side_effects() {
 }
 
 /// Replacing a document realm while a prompt is outstanding cannot spawn a second worker.
-#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn invalidated_prompt_retains_the_documents_worker_until_completion() {
     use crate::js::InteractiveEvent;
@@ -14500,7 +14497,6 @@ fn a_batch_a_redaction_check_refuses_discards_callback_globals() {
     assert_eq!(s.run_javascript(id, "typeof fromRefusedBatch;", None).unwrap().result.as_deref(), Some("undefined"));
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn timeout_after_undo_releases_the_stale_script_runtime() {
     let (mut s, id) = reset_order_session("");
@@ -14616,7 +14612,6 @@ fn reset_baseline_includes_builtin_dependents_without_custom_preview_runs() {
 }
 
 /// Native completions preserve reset/default/restore ordering and persist the resulting values.
-#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn native_reset_completion_preserves_values_and_atomic_undo() {
     use crate::js::InteractiveEvent;
@@ -14652,7 +14647,6 @@ fn native_reset_completion_preserves_values_and_atomic_undo() {
 }
 
 /// Over-budget native results are rejected before resetting or committing any PDF edits.
-#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn native_reset_flood_is_rejected_without_changing_the_document() {
     use crate::js::InteractiveEvent;
@@ -14678,7 +14672,6 @@ fn native_reset_flood_is_rejected_without_changing_the_document() {
 }
 
 /// The aggregate budget also rejects expensive batches below the reset-count cap.
-#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn native_reset_aggregate_work_is_bounded() {
     use crate::js::InteractiveEvent;
@@ -14697,7 +14690,6 @@ fn native_reset_aggregate_work_is_bounded() {
 }
 
 /// A huge selector list must be rejected before copying requests or expanding names against fields.
-#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn native_reset_selector_count_is_bounded() {
     use crate::js::InteractiveEvent;
@@ -14714,7 +14706,6 @@ fn native_reset_selector_count_is_bounded() {
 }
 
 /// An unread default is preserved by both reset paths; explicit script assignments still win.
-#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn javascript_reset_preserves_unknown_default_like_native_reset() {
     for inherited in [false, true] {
@@ -14863,7 +14854,6 @@ fn calculate_now_after_reset_reads_and_persists_recalculated_dependents() {
 }
 
 /// Duplicate names retain distinct Calculate scripts, targets and persisted values.
-#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn calculate_now_preserves_duplicate_field_object_identity() {
     for (native, reverse) in [(false, false), (false, true), (true, false), (true, true)] {
@@ -14940,7 +14930,6 @@ fn calculate_now_preserves_duplicate_field_object_identity() {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn script_colors_do_not_mutate_another_fields_shared_mk() {
     for native in [false, true] {
@@ -15058,7 +15047,6 @@ fn script_colors_do_not_mutate_another_fields_shared_mk() {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn exact_button_target_ids_are_validated_before_script_execution() {
     for native in [false, true] {
@@ -15126,7 +15114,6 @@ fn imported_bookmarks_undo_in_one_step() {
 }
 
 /// Rejected host writeback must invalidate globals for both synchronous and native completion.
-#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn refused_script_writeback_retires_the_runtime() {
     for native in [false, true] {
@@ -15247,7 +15234,6 @@ fn multiselect_calculation_matches_explicit_script_and_saved_result() {
 }
 
 /// Real mixed widgets converge even when buttonSetIcon repeats widget zero's existing icon.
-#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn mixed_widget_icons_are_normalized_with_history_and_save() {
     for native in [false, true] {
@@ -15481,7 +15467,6 @@ fn a_document_encrypting_only_its_embedded_files_opens_and_saves_without_a_passw
     assert!(reopened.embedded_files_locked(), "the attachment stays encrypted");
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn script_objects_survive_incremental_save_but_not_a_full_rewrite() {
     let mut session = Session::new();

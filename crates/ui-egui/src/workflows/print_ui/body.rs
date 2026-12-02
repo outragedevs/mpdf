@@ -152,11 +152,7 @@ fn printer_picker(ui: &mut egui::Ui, d: &mut PrintDraft) -> egui::Response {
                         continue;
                     }
                     matched = true;
-                    let label = if p.default && p.name != crate::web_print::BROWSER_PRINTER {
-                        crate::i18n::fmt(tl!("{name} (default)"), &[("name", &name)])
-                    } else {
-                        name
-                    };
+                    let label = if p.default { crate::i18n::fmt(tl!("{name} (default)"), &[("name", &name)]) } else { name };
                     let selected = d.printer.as_deref() == Some(p.name.as_str());
                     let choice = ui.selectable_value(&mut d.printer, Some(p.name.clone()), label);
                     if opening && selected {
@@ -228,8 +224,6 @@ pub(crate) fn body(
             egui::Grid::new("print-top").num_columns(2).spacing([10.0, 8.0]).show(ui, |ui| {
                 let printer_caption = ui.label(tl!("Printer:"));
                 let before = d.printer.clone();
-                // The browser's print dialog sets copies, two-sided printing and colour itself.
-                let browser = d.printer.as_deref() == Some(crate::web_print::BROWSER_PRINTER);
                 ui.horizontal(|ui| {
                     printer_picker(ui, d).labelled_by(printer_caption.id);
                     let tip = if spool::HAS_PRINTER_PREFERENCES {
@@ -237,7 +231,7 @@ pub(crate) fn body(
                     } else {
                         tl!("The printer driver's own settings for this print: paper tray, paper type, finishing and more.")
                     };
-                    let properties = ui.add_enabled(d.printer.is_some() && !browser, egui::Button::new(tl!("Properties…"))).on_hover_text(tip);
+                    let properties = ui.add_enabled(d.printer.is_some(), egui::Button::new(tl!("Properties…"))).on_hover_text(tip);
                     if properties.clicked()
                         && let Some(p) = d.printer.clone()
                     {
@@ -280,33 +274,29 @@ pub(crate) fn body(
                     ui.end_row();
                 }
                 let copies_label = ui.label(tl!("Copies:"));
-                ui.add_enabled_ui(!browser, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.add(egui::DragValue::new(&mut d.copies).range(1..=999)).labelled_by(copies_label.id);
-                        ui.add(widgets::checkbox(&mut d.collate, tl!("Collate")));
-                        ui.add(widgets::checkbox(&mut d.grayscale, tl!("Print in grayscale")));
-                    });
+                ui.horizontal(|ui| {
+                    ui.add(egui::DragValue::new(&mut d.copies).range(1..=999)).labelled_by(copies_label.id);
+                    ui.add(widgets::checkbox(&mut d.collate, tl!("Collate")));
+                    ui.add(widgets::checkbox(&mut d.grayscale, tl!("Print in grayscale")));
                 });
                 ui.end_row();
                 // A booklet decides two-sided itself (#2707), so the choice is hidden meanwhile, as
                 // in Acrobat's Print dialog; it is kept for the other layouts.
                 if d.handling != Handling::Booklet {
                     ui.label(tl!("Two-sided:"));
-                    ui.add_enabled_ui(!browser, |ui| {
-                        combo(
-                            ui,
-                            "duplex",
-                            tl!("Two-sided:"),
-                            &mut d.duplex,
-                            &[
-                                (None, tl!("Printer default")),
-                                (Some(spool::Duplex::Off), tl!("Off")),
-                                (Some(spool::Duplex::LongEdge), tl!("Flip on long edge")),
-                                (Some(spool::Duplex::ShortEdge), tl!("Flip on short edge")),
-                            ],
-                            160.0,
-                        );
-                    });
+                    combo(
+                        ui,
+                        "duplex",
+                        tl!("Two-sided:"),
+                        &mut d.duplex,
+                        &[
+                            (None, tl!("Printer default")),
+                            (Some(spool::Duplex::Off), tl!("Off")),
+                            (Some(spool::Duplex::LongEdge), tl!("Flip on long edge")),
+                            (Some(spool::Duplex::ShortEdge), tl!("Flip on short edge")),
+                        ],
+                        160.0,
+                    );
                     ui.end_row();
                 }
                 let paper_label = ui.label(tl!("Paper:"));
@@ -357,7 +347,7 @@ pub(crate) fn body(
                         tl!("Page setup dialog is not available on this system.")
                     };
                     let page_setup = ui
-                        .add_enabled(d.printer.is_some() && !browser && spool::HAS_PRINTER_PREFERENCES, egui::Button::new(tl!("Page Setup…")))
+                        .add_enabled(d.printer.is_some() && spool::HAS_PRINTER_PREFERENCES, egui::Button::new(tl!("Page Setup…")))
                         .on_hover_text(page_setup_tip);
                     if page_setup.clicked()
                         && let Some(p) = d.printer.clone()
@@ -396,9 +386,6 @@ pub(crate) fn body(
             // own setting, even when Two-sided is Off, and for a booklet's both sides.
             if d.printer_two_sided() == Some(false) {
                 ui.label(egui::RichText::new(tl!("This printer's driver doesn't take two-sided settings from other programs, so its own setting applies. Change it in Properties…")).small().color(t.text_muted));
-            }
-            if d.printer.as_deref() == Some(crate::web_print::BROWSER_PRINTER) {
-                ui.label(egui::RichText::new(tl!("Copies, two-sided printing and colour are chosen in the browser's print dialog.")).small().color(t.text_muted));
             }
             if let Some(e) = &d.driver_error {
                 ui.label(egui::RichText::new(crate::i18n::fmt(tl!("Couldn't open the printer's preferences: {e}"), &[("e", e)])).small().color(t.text_muted));

@@ -204,7 +204,6 @@ fn manual(test: &str) -> String {
     path.to_string_lossy().into_owned()
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn a_file_named_with_open_parameters_opens_at_their_destination() {
     // #3425: a help system starts PdfCraft with `manual.pdf#nameddest=…`. Files named at launch
@@ -232,7 +231,6 @@ fn a_file_named_with_open_parameters_opens_at_their_destination() {
     assert!(app.views.is_empty());
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn open_parameters_handed_to_the_running_app_show_their_destination() {
     // A second launch hands `manual.pdf#…` to the running app, which opens it in the background.
@@ -264,7 +262,6 @@ fn open_parameters_handed_to_the_running_app_show_their_destination() {
     assert_eq!(h.state().views[0].current, 4);
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn open_parameters_wait_with_their_file_behind_a_password_prompt_and_a_full_queue() {
     // Launched with a protected file first and more files than the open worker queues at once:

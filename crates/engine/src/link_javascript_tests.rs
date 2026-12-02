@@ -137,7 +137,6 @@ fn a_link_menu_is_answered_and_open_doc_is_only_requested() {
 
 /// The interactive start commits through `finish_javascript` with the same failure policy, and
 /// a result for a document that changed meanwhile is refused.
-#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn a_started_link_script_finishes_like_a_run_one() {
     let wait = |p: &js::PendingScript| loop {
@@ -293,15 +292,12 @@ fn locked(pdf: Vec<u8>, permissions: i32) -> Vec<u8> {
 enum Way {
     Link,
     Console,
-    #[cfg(not(target_arch = "wasm32"))]
     StartedLink,
-    #[cfg(not(target_arch = "wasm32"))]
     StartedConsole,
 }
 
 fn run(s: &mut Session, id: DocId, way: Way, script: &str) -> Result<js::Outcome, crate::EditError> {
     let script = script.replace("\\(", "(").replace("\\)", ")");
-    #[cfg(not(target_arch = "wasm32"))]
     let wait = |s: &mut Session, p: js::PendingScript| {
         let o = match p.receiver.recv_timeout(std::time::Duration::from_secs(10)).unwrap() {
             js::InteractiveEvent::Complete(o) => o,
@@ -312,12 +308,10 @@ fn run(s: &mut Session, id: DocId, way: Way, script: &str) -> Result<js::Outcome
     match way {
         Way::Link => s.run_link_javascript(id, 1, 1, &[]),
         Way::Console => s.run_javascript(id, &script, None),
-        #[cfg(not(target_arch = "wasm32"))]
         Way::StartedLink => {
             let p = s.start_link_javascript(id, 1, 1)?;
             wait(s, p)
         }
-        #[cfg(not(target_arch = "wasm32"))]
         Way::StartedConsole => {
             let p = s.start_javascript(id, &script, None)?;
             wait(s, p)
@@ -325,10 +319,7 @@ fn run(s: &mut Session, id: DocId, way: Way, script: &str) -> Result<js::Outcome
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 const WAYS: [Way; 4] = [Way::Link, Way::Console, Way::StartedLink, Way::StartedConsole];
-#[cfg(target_arch = "wasm32")]
-const WAYS: [Way; 2] = [Way::Link, Way::Console];
 
 /// What asking for a change does not take from a script: where it goes, what it says, what it
 /// asks of the viewer, the layers it turns.

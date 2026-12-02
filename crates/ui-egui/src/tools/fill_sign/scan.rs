@@ -30,7 +30,7 @@ struct ScanRequest {
 
 type ScanAnswer = Result<Result<SignatureImage, ScanError>, String>;
 
-/// The scan running on a worker thread (desktop) and the newest request made meanwhile, which
+/// The scan running on a worker thread and the newest request made meanwhile, which
 /// starts when it answers; requests in between are skipped. It is not part of the draft's value:
 /// a clone has nothing running and comparisons ignore it.
 #[derive(Default)]
@@ -105,14 +105,11 @@ impl ScanDraft {
         self.apply(image, req, answer);
     }
 
-    /// Like [`Self::rescan`], but on a worker thread on desktop, so the frame that asked doesn't
+    /// Like [`Self::rescan`], but on a worker thread, so the frame that asked doesn't
     /// wait (a scan of a large frame takes a noticeable fraction of a second). The draft isn't
     /// ready until the answer for the current frame and sensitivity arrives; [`Self::poll`]
-    /// picks it up. Where threads are unavailable (the web) it scans at once.
+    /// picks it up.
     pub fn rescan_in_background(&mut self, image: &mut Option<SignatureImage>, full: bool, ctx: Option<&egui::Context>) {
-        if cfg!(target_arch = "wasm32") {
-            return self.rescan(image, full);
-        }
         let req = self.request(full);
         self.full = false;
         if self.worker.running.is_some() {

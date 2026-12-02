@@ -177,7 +177,6 @@ pub(crate) fn panel(
                     if ui.selectable_label(false, tl!("Load font…")).clicked() {
                         out.font = Some(FontChoice::Load);
                     }
-                    #[cfg(not(target_arch = "wasm32"))]
                     ui.menu_button(tl!("Installed fonts…"), |ui| {
                         ui.set_min_width(260.0);
                         let reload = ui.button(tl!("Reload")).clicked();

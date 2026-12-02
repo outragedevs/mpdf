@@ -181,7 +181,6 @@ impl Session {
         let doc = &self.docs[old];
         // Opening the replacement can initialize a new worker. Wait for the old
         // invocation to finish before allowing repeated reloads of this document.
-        #[cfg(not(target_arch = "wasm32"))]
         if doc.js_runtime.lock().map_err(|_| OpenError::Invalid("script runtime unavailable".into()))?.is_executing() {
             return Err(OpenError::Invalid("a script is still running in this document; retry the reload once it finishes".into()));
         }

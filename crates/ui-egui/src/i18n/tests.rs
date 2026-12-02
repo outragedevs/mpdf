@@ -119,7 +119,6 @@ fn candidates_walk_from_specific_to_general() {
 /// The locale variables, the first detection step: `LC_ALL` over `LC_MESSAGES` over `LANG`, an
 /// unsupported value passed over, and PdfCraft's own mappings (`no`/`nn` → Bokmål, Portuguese →
 /// Brazilian, Chinese by region), which the crate's matching doesn't all make.
-#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn locale_variables_pick_the_language_with_pdfcraft_mappings() {
     let env = |vars: &'static [(&'static str, &'static str)]| move |name: &str| vars.iter().find(|(k, _)| *k == name).map(|(_, v)| v.to_string());
@@ -148,22 +147,6 @@ fn macos_language_list_is_parsed() {
     assert_eq!(first_supported("(\n    \"xx-YY\",\n    \"zh-HK\"\n)\n"), Lang::from_code("zh-hant"));
     assert_eq!(first_supported("(\n    \"pt-PT\",\n    \"en-US\"\n)\n"), Lang::from_code("pt-br"));
     assert_eq!(first_supported("(\n    \"nn-NO\",\n    \"en-US\"\n)\n"), Lang::from_code("nb"));
-}
-
-/// #2954: the web build's Auto language follows the browser's preferred languages in order,
-/// skipping ones without a catalog, and is English only when none is supported.
-#[test]
-fn browser_language_list_is_followed_in_order() {
-    assert_eq!(first_supported_tag(["", "xx"]), None);
-    assert_eq!(first_supported_tag(Vec::<String>::new()), None);
-    needs_catalogs!();
-    assert_eq!(first_supported_tag(["it-IT", "en-US"]), Lang::from_code("it"));
-    assert_eq!(first_supported_tag(["xx-YY", "ja", "fr-FR"]), Some(JA()));
-    assert_eq!(first_supported_tag(["zh-TW"]), Lang::from_code("zh-hant"));
-    assert_eq!(first_supported_tag(["en-GB", "fr-FR"]), Some(Lang::EN));
-    assert_eq!(first_supported_tag([" pt-PT "]), Lang::from_code("pt-br"));
-    let long = std::iter::repeat_n("xx", 10_000).chain(["fr"]);
-    assert_eq!(first_supported_tag(long), None, "only the first tags are read");
 }
 
 /// The Windows display languages (`sys_locale`), the last step: one tag per line, with the same
@@ -396,8 +379,8 @@ fn signature_appearance_labels_keep_their_separator() {
     }
 }
 
-/// With craft-fonts, every Japanese translation has glyphs: with all interface faces (desktop)
-/// and with BIZ UDPGothic Regular alone (the web build's only Japanese face).
+/// With craft-fonts, every Japanese translation has glyphs: with all interface faces and with
+/// BIZ UDPGothic Regular alone.
 #[test]
 fn japanese_labels_have_glyphs() {
     let craft = pdfcraft_fonts::ui_japanese_fonts();
@@ -787,8 +770,8 @@ fn contextual_labels_fall_back_to_the_plain_translation() {
 }
 
 /// With a craft-fonts Telugu face, every Telugu translation has glyphs: with all interface
-/// faces (desktop) and with the Telugu face as the only craft-fonts face (the web build keeps
-/// it; Telugu labels must not need a Japanese or Arabic face).
+/// faces and with the Telugu face as the only craft-fonts face (Telugu labels must not need a
+/// Japanese or Arabic face).
 #[test]
 fn telugu_labels_have_glyphs() {
     let telugu: Vec<String> = pdfcraft_fonts::ui_telugu_fonts().iter().map(|f| f.name()).collect();
@@ -1404,8 +1387,8 @@ fn plural_fixture(code: &'static str, forms: usize) -> impl Fn(u64) -> usize {
 }
 
 /// With a craft-fonts Arabic face, every Arabic translation has glyphs: with all interface
-/// faces (desktop) and with the Arabic face as the only craft-fonts face (the web build keeps
-/// it; Arabic labels must not need a Japanese face).
+/// faces and with the Arabic face as the only craft-fonts face (Arabic labels must not need a
+/// Japanese face).
 #[test]
 fn arabic_labels_have_glyphs() {
     let faces: Vec<String> = pdfcraft_fonts::ui_arabic_fonts().iter().map(|f| f.name()).collect();

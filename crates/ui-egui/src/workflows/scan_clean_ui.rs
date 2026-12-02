@@ -172,7 +172,6 @@ impl PdfCraftApp {
                 s.result = Some(result);
             }
         };
-        #[cfg(not(target_arch = "wasm32"))]
         if self.run_inline {
             work();
         } else if let Err(e) = std::thread::Builder::new().name("pdfcraft-scan-clean".into()).spawn(work) {
@@ -181,8 +180,6 @@ impl PdfCraftApp {
                 s.result = Some(Err(EditError::Invalid(e.to_string())));
             }
         }
-        #[cfg(target_arch = "wasm32")]
-        work();
         self.scan_clean_run = Some(ScanCleanRun { doc: id, progress });
         self.poll_scan_clean();
     }

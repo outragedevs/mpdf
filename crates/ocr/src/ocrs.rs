@@ -303,8 +303,7 @@ impl OcrsRecognizer {
         Ok(OcrsRecognizer { engine: Ocr::load(models)?, in_memory: false })
     }
 
-    /// A recogniser loaded some other way than from model files: the web build downloads the
-    /// models and loads them with [`Ocr::from_bytes`].
+    /// A recogniser loaded some other way than from model files, such as with [`Ocr::from_bytes`].
     pub fn from_ocr(engine: Ocr) -> OcrsRecognizer {
         OcrsRecognizer { engine, in_memory: true }
     }

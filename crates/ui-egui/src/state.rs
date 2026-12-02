@@ -356,7 +356,6 @@ pub struct PasswordPrompt {
     pub name: String,
     pub path: Option<String>,
     pub bytes: std::sync::Arc<Vec<u8>>,
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) stamp: Option<file_watch::Stamp>,
     pub input: String,
     pub error: Option<String>,
@@ -380,7 +379,6 @@ impl Drop for PasswordPrompt {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 pub(crate) struct OpenRequest {
     pub(crate) name: String,
     pub(crate) path: Option<String>,

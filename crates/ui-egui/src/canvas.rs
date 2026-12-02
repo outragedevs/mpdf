@@ -675,8 +675,7 @@ pub struct DocView {
     /// they are looked at again only after the document changes (an image added, say).
     pub(crate) auto_ocr_skipped: std::collections::HashMap<usize, u64>,
     /// Scans Edit found while no engine could read them, with the document's edit generation
-    /// then: they wait for one (the web build downloads the models when first needed), and are
-    /// read once the models are in (see `PdfCraftApp::ocr_models_loaded`) or the document changes.
+    /// then: they are judged again once the document changes.
     pub(crate) auto_ocr_awaiting_models: std::collections::HashMap<usize, u64>,
     /// Turns wheel input into page turns in single-page view.
     wheel: crate::wheel_pager::WheelPager,
@@ -2471,10 +2470,9 @@ fn read_wheel(ui: &mut egui::Ui, view: &mut DocView, avail: Rect, single_paging:
 const PREFETCH_ROWS: usize = 2;
 
 /// The pages continuous view prefetches past the window: the next [`PREFETCH_ROWS`] rows the way
-/// it last moved, nearest first, and none before it moves. The web build renders on the UI
-/// thread, so it prefetches none.
+/// it last moved, nearest first, and none before it moves.
 fn scroll_prefetch(view: &DocView, visible_now: &[usize]) -> Vec<usize> {
-    if !view.continuous || cfg!(target_arch = "wasm32") {
+    if !view.continuous {
         return Vec::new();
     }
     let n = PREFETCH_ROWS * if view.layout == PageLayout::Single { 1 } else { 2 };
@@ -2678,10 +2676,7 @@ fn plan_renders(ui: &egui::Ui, view: &mut DocView, info: &DocInfo, renders: Page
 /// Acts on the notice bar button that was clicked.
 fn apply_notice(app: &mut PdfCraftApp, index: usize, notice: Option<Notice>) {
     match notice {
-        #[cfg(not(target_arch = "wasm32"))]
         Some(Notice::Reload) => app.watch.reload_request = app.views.get(index).map(|view| view.id),
-        #[cfg(target_arch = "wasm32")]
-        Some(Notice::Reload) => {}
         Some(Notice::Repairs) => app.dialog = Some(crate::Dialog::Properties(crate::PropsTab::Advanced)),
         Some(Notice::Security) => app.dialog = Some(crate::Dialog::Properties(crate::PropsTab::Security)),
         Some(Notice::Unlock) => {

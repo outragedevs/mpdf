@@ -337,7 +337,6 @@ impl PdfCraftApp {
             }
             _ => identity,
         };
-        #[cfg(not(target_arch = "wasm32"))]
         if self.session.get(id).is_some_and(|d| d.info.xfa.is_none()) {
             self.start_ui_script(pane, id, script, Some(field), identity);
             return;
@@ -363,7 +362,6 @@ impl PdfCraftApp {
     /// and ask before opening it, as for a link to another PDF given by an absolute path; a script
     /// never opens a file unasked. A request while another link waits for an answer is dropped,
     /// as a link's is (#2081).
-    #[cfg(not(target_arch = "wasm32"))]
     fn request_script_document(&mut self, id: DocId, path: &str) {
         if self.pending_remote_link.is_some() || self.pending_link.is_some() {
             return;
@@ -376,10 +374,6 @@ impl PdfCraftApp {
             }
             Err(e) => self.notify_fmt("Couldn't follow linked PDF: {reason}", &[("reason", &e.to_string())]),
         }
-    }
-    #[cfg(target_arch = "wasm32")]
-    fn request_script_document(&mut self, _id: DocId, _path: &str) {
-        self.notify_tr("Local cross-PDF links require the desktop app");
     }
 
     /// Run the JavaScript action of link `index` on page `page` (0-based; its place in the page's
@@ -411,29 +405,9 @@ impl PdfCraftApp {
             }
             _ => (page, index),
         };
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            self.start_link_script(pane, id, page, index);
-        }
+        self.start_link_script(pane, id, page, index);
         // Script getters read the clicked view's zoom, page and field highlight, as on the
         // desktop, where starting the script sets them.
-        #[cfg(target_arch = "wasm32")]
-        self.script_view(id, pane);
-        #[cfg(target_arch = "wasm32")]
-        match self.session.run_link_javascript(id, page, index, &[]) {
-            Ok(o) => {
-                self.script_ran(id, pane, true);
-                let out = JsOutput {
-                    alerts: o.alerts,
-                    console: o.console,
-                    requests: o.requests,
-                    errors: o.error.into_iter().chain(o.doc_errors).collect(),
-                    doc_errors: Vec::new(),
-                };
-                self.handle_js_from(pane, id, out);
-            }
-            Err(e) => self.notify(e.to_string()),
-        }
     }
 
     /// The console's Run: evaluate the input in the active document.

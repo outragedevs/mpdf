@@ -9,11 +9,9 @@
 //! rebuild loop, and a timed-out shared initialization is never started again in that pool.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
-#[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::SyncSender;
-#[cfg(not(target_arch = "wasm32"))]
 use std::sync::mpsc::{Receiver, sync_channel};
 
 #[cfg(test)]
@@ -42,22 +40,16 @@ use pool::lock;
 use pool::{BusyPublishGate, ParseGate, ParserState, PoolParser, RenderGate, Shared, same_request, worker, worker_settings};
 pub use pool::{RenderPool, Retiring};
 
-/// Monotonic-ish timer that is safe on wasm32 (where `std::time::Instant` panics).
+/// Milliseconds since a start.
 #[derive(Clone, Copy)]
-struct Stopwatch(#[cfg(not(target_arch = "wasm32"))] std::time::Instant);
+struct Stopwatch(std::time::Instant);
 
 impl Stopwatch {
     fn start() -> Self {
-        #[cfg(not(target_arch = "wasm32"))]
-        return Self(std::time::Instant::now());
-        #[cfg(target_arch = "wasm32")]
-        return Self();
+        Self(std::time::Instant::now())
     }
     fn millis(self) -> u32 {
-        #[cfg(not(target_arch = "wasm32"))]
-        return self.0.elapsed().as_millis() as u32;
-        #[cfg(target_arch = "wasm32")]
-        return 0;
+        self.0.elapsed().as_millis() as u32
     }
 }
 

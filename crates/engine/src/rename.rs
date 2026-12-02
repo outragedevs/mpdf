@@ -202,7 +202,7 @@ fn path_len(path: &Path) -> usize {
         use std::os::unix::ffi::OsStrExt;
         path.as_os_str().as_bytes().len()
     }
-    // Neither (the browser build): the encoded length, which only its tests see.
+    // Neither: the encoded length.
     #[cfg(not(any(unix, windows)))]
     {
         path.as_os_str().len()
@@ -530,7 +530,7 @@ fn rename_exclusive(old: &Path, new: &Path, _strict: bool) -> std::io::Result<()
     Ok(())
 }
 
-/// No no-replace rename is known for other systems (and the browser build has no files): refused.
+/// No no-replace rename is known for other systems: refused.
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 fn rename_exclusive(_old: &Path, _new: &Path, _strict: bool) -> std::io::Result<()> {
     Err(no_safe_move())

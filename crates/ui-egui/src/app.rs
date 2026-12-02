@@ -3,7 +3,6 @@ use super::state::{
     Dialog, DocumentCopyJob, GridFile, LeftPanel, LinkOrigin, Mode, NumberDraft, PasswordPrompt, PendingLink, PropsTab, QuickTool, RecentFile,
     RightPanel, UnlockPrompt,
 };
-#[cfg(not(target_arch = "wasm32"))]
 use super::state::{OpenOutcome, OpenRequest, PendingRemoteLink};
 use super::*;
 
@@ -19,7 +18,6 @@ mod prefs;
 mod window;
 
 pub(crate) use clipboard::{ObjectClipMark, copy_refused, print_refused};
-#[cfg(not(target_arch = "wasm32"))]
 pub(crate) use files::same_file;
 use frame::migrate_panel_state;
 pub(crate) use keys::EscapeWork;
@@ -32,9 +30,8 @@ impl Default for PdfCraftApp {
 }
 
 impl PdfCraftApp {
-    /// The window's title and, on the web, the page's, from the active document (#3640). Done in
-    /// `logic` too, which also runs while the window or browser tab is hidden: a document opened
-    /// then (a `?file=` download finishing) still names the page an embedding host reads.
+    /// The window's title from the active document (#3640). Done in `logic` too, which also runs
+    /// while the window is hidden.
     fn sync_titles(&mut self, ctx: &egui::Context) {
         // The window shows the active document's name (or title, if it asks for that), with •
         // while it has unsaved changes, as the other Craft apps write it (#3640). Unsaved means
@@ -50,7 +47,7 @@ impl PdfCraftApp {
                 .map_or_else(|| crate::i18n::product_name().to_owned(), |name| format!("{name}{mark} — {}", crate::i18n::product_name()))
         };
         let title = titled(front.and_then(|i| crate::canvas::tab_label(self, i)));
-        // The web page's title is what an embedding host reads to tell which file opened, so it
+        // The window's title is what tells which file opened, so it
         // names the file even when the document asks to show its own title.
         let page_title = titled(front.and_then(|i| self.views.get(i)).and_then(|v| self.session.get(v.id)).map(|d| d.name.clone()));
         if title != self.window_title {
@@ -59,10 +56,6 @@ impl PdfCraftApp {
         }
         if page_title != self.page_title {
             // eframe's web runner ignores Title: set the page's own.
-            #[cfg(target_arch = "wasm32")]
-            if let Some(document) = web_sys::window().and_then(|w| w.document()) {
-                document.set_title(&page_title);
-            }
             self.page_title = page_title;
         }
     }
@@ -95,8 +88,6 @@ impl PdfCraftApp {
             right_panel_closed: false,
             portfolio_initial: None,
             portfolio_seen: None,
-            #[cfg(target_arch = "wasm32")]
-            web_reads: Default::default(),
             portfolio_panel: None,
             quick_tool: QuickTool::Select,
             space_hand: None,
@@ -164,29 +155,19 @@ impl PdfCraftApp {
             show_secured_notice: true,
             text_links: true,
             always_default_view: false,
-            #[cfg(not(target_arch = "wasm32"))]
             watch: Default::default(),
-            #[cfg(not(target_arch = "wasm32"))]
             open_worker: None,
-            #[cfg(not(target_arch = "wasm32"))]
             pending_opens: Vec::new(),
-            #[cfg(not(target_arch = "wasm32"))]
             deferred_opens: Default::default(),
-            #[cfg(not(target_arch = "wasm32"))]
             password_retry: None,
-            #[cfg(not(target_arch = "wasm32"))]
             pending_destinations: Vec::new(),
-            #[cfg(not(target_arch = "wasm32"))]
             next_open_token: 0,
-            #[cfg(not(target_arch = "wasm32"))]
             launch_layout: None,
-            #[cfg(not(target_arch = "wasm32"))]
             launch_display_target: None,
-            #[cfg(all(test, not(target_arch = "wasm32")))]
+            #[cfg(test)]
             open_prepare_gate: None,
             pinned: Default::default(),
             recent_check: Default::default(),
-            #[cfg(not(target_arch = "wasm32"))]
             reveal_errors: Default::default(),
             pinned_tools: Vec::new(),
             pin_tool_search: String::new(),
@@ -208,15 +189,11 @@ impl PdfCraftApp {
             startup_inbox: Default::default(),
             startup_superseded: false,
             failed_inbox: Default::default(),
-            unsaved_flag: Default::default(),
             os_events: None,
-            host_save: None,
-            host_dirty: None,
             close_request: None,
             save_prompt_button: Default::default(),
             save_prompt_seen: false,
             save_prompt_attention: false,
-            #[cfg(not(target_arch = "wasm32"))]
             pending_overwrite: None,
             save_override: None,
             props_draft: None,
@@ -225,9 +202,7 @@ impl PdfCraftApp {
             custom_draft: None,
             props_session: None,
             requests: Default::default(),
-            #[cfg(not(target_arch = "wasm32"))]
             pickers: Default::default(),
-            #[cfg(not(target_arch = "wasm32"))]
             pick_override: None,
             export_dir_override: None,
             split_draft: SplitDraft::default(),
@@ -242,10 +217,6 @@ impl PdfCraftApp {
             ocr_draft: ocr_ui::OcrDraft::default(),
             ocr_run: None,
             ocr_batch: None,
-            #[cfg(target_arch = "wasm32")]
-            ocr_web_batch: None,
-            #[cfg(target_arch = "wasm32")]
-            ocr_web_waiting: None,
             ocr_verify: ocr_verify::OcrVerify::default(),
             run_inline: false,
             panicking_frames: 0,
@@ -262,7 +233,6 @@ impl PdfCraftApp {
             compare_pages: String::new(),
             compare: None,
             js_console: Default::default(),
-            #[cfg(not(target_arch = "wasm32"))]
             script_pending: None,
             doc_js: Default::default(),
             a11y: a11y_ui::A11yState::default(),
@@ -300,7 +270,6 @@ impl PdfCraftApp {
             last_copied_file: None,
             system_clipboard: true,
             html_clipboard_override: None,
-            #[cfg(not(target_arch = "wasm32"))]
             os_clipboard: None,
             clipboard_override: None,
             attach_override: None,
@@ -324,7 +293,6 @@ impl PdfCraftApp {
             dialog_seen: None,
             dialog_epoch: 0,
             ctx: None,
-            #[cfg(not(target_arch = "wasm32"))]
             window_state: Default::default(),
             styled: false,
             fonts_ready: false,
@@ -352,8 +320,6 @@ impl PdfCraftApp {
             saved_signature_previews: [None, None],
             sign_graphic: sign_ui::SignGraphic::Name,
             sign_graphic_preview: None,
-            #[cfg(target_arch = "wasm32")]
-            signature_images: Default::default(),
             comment_props: None,
             field_props: None,
             bulk_field_props: None,
@@ -453,7 +419,6 @@ impl PdfCraftApp {
     /// A dialog or prompt is open over the window: the keyboard is its own, and nothing may act
     /// on the document underneath it.
     pub(crate) fn modal_open(&self) -> bool {
-        #[cfg(not(target_arch = "wasm32"))]
         if self.script_pending.as_ref().is_some_and(|pending| pending.has_prompt()) {
             return true;
         }
@@ -574,12 +539,11 @@ impl eframe::App for PdfCraftApp {
         // wait is at most one frame's interval; input meanwhile queues for the next frame.
         // Scrolling frames change most of the window, so they come less often still.
         let scrolled = effects::take_scrolled(ctx);
-        let wait = self.effects.frame_wait(web_time::Instant::now(), raw.screen_rect.map_or(egui::Vec2::ZERO, |r| r.size()), scrolled);
-        #[cfg(not(target_arch = "wasm32"))]
+        let wait = self.effects.frame_wait(std::time::Instant::now(), raw.screen_rect.map_or(egui::Vec2::ZERO, |r| r.size()), scrolled);
         if let Some(wait) = wait {
             std::thread::sleep(wait);
         }
-        self.perf.begin_pass(web_time::Instant::now(), wait, scrolled, &raw.events);
+        self.perf.begin_pass(std::time::Instant::now(), wait, scrolled, &raw.events);
         // The button's release a window move or resize kept from egui.
         window_controls::release_after_desktop_grab(ctx, raw);
         // The wheel after Alt+Tab back, before the mouse has moved (#1518).
@@ -598,11 +562,8 @@ impl eframe::App for PdfCraftApp {
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         // eframe has just stored the window as it is now: not while it is minimized.
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            let minimized = self.ctx.as_ref().is_some_and(|c| c.input(|i| i.viewport().minimized == Some(true)));
-            self.window_state.keep(storage, minimized);
-        }
+        let minimized = self.ctx.as_ref().is_some_and(|c| c.input(|i| i.viewport().minimized == Some(true)));
+        self.window_state.keep(storage, minimized);
         storage.set_string("pdfcraft", self.persist());
     }
 
@@ -625,7 +586,7 @@ impl eframe::App for PdfCraftApp {
         self.end_ui();
         if self.perf.enabled() {
             let window = (ui.ctx().content_rect().size(), ui.ctx().pixels_per_point());
-            for record in self.perf.end_pass(web_time::Instant::now(), window) {
+            for record in self.perf.end_pass(std::time::Instant::now(), window) {
                 log::debug!(target: perf::TARGET, "{record}");
             }
         }
@@ -637,9 +598,7 @@ impl PdfCraftApp {
         #[cfg(test)]
         self.injected_panic(crate::frame_guard::FramePart::Logic);
         self.ctx = Some(ctx.clone());
-        #[cfg(not(target_arch = "wasm32"))]
         self.poll_script_dialog(ctx);
-        #[cfg(not(target_arch = "wasm32"))]
         self.window_state.repair(ctx);
         self.dialog_epoch();
         // Notices raised outside `ui` (opened files, OS events, the control channel) translate too.
@@ -649,15 +608,12 @@ impl PdfCraftApp {
         // Form date fields name months in the date language (Preferences ▸ Date format), which
         // follows the interface language until one is picked (#5303).
         pdfcraft_engine::dates::use_form_date_language(self.session.date_language().unwrap_or(lang.code()));
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            if let Some(worker) = &self.open_worker {
-                worker.set_context(ctx);
-            }
-            self.poll_pending_opens();
-            self.show_reveal_errors();
-            self.poll_pending_destinations();
+        if let Some(worker) = &self.open_worker {
+            worker.set_context(ctx);
         }
+        self.poll_pending_opens();
+        self.show_reveal_errors();
+        self.poll_pending_destinations();
         self.check_restored_recent();
         // Chinese wants its own faces before the Japanese ones (one baseline per line).
         let cjk = theme::CjkPreference::for_language(lang.code());
@@ -698,12 +654,8 @@ impl PdfCraftApp {
         if self.active.is_some() {
             self.combine_tab.focused = false;
         }
-        #[cfg(target_arch = "wasm32")]
-        self.process_signature_images();
         let dropped = ctx.input(|i| i.raw.dropped_files.clone());
-        #[cfg(not(target_arch = "wasm32"))]
         let dropped = self.drop_on_signature_pad(dropped);
-        #[cfg(not(target_arch = "wasm32"))]
         let dropped = self.drop_on_grid(dropped, ctx);
         // Files dropped on the Combine files tab join its list, all at once, instead of opening.
         if self.combine_showing() && !dropped.is_empty() {
@@ -721,10 +673,7 @@ impl PdfCraftApp {
         }
         // Don't replace a pending prompt or import. A startup file may need its own password
         // prompt, so its bytes stay queued until the current interaction finishes.
-        #[cfg(not(target_arch = "wasm32"))]
         let opening = !self.pending_opens.is_empty() || !self.deferred_opens.is_empty();
-        #[cfg(target_arch = "wasm32")]
-        let opening = false;
         if !opening
             && self.password_prompt.is_none()
             && self.image_import.is_none()
@@ -748,7 +697,6 @@ impl PdfCraftApp {
         let os_events = self.os_events.as_mut().map(|poll| poll()).unwrap_or_default();
         for e in os_events {
             match e {
-                #[cfg(not(target_arch = "wasm32"))]
                 OsEvent::Open(paths) => {
                     paths.iter().for_each(|p| {
                         self.open_path(p);
@@ -760,14 +708,11 @@ impl PdfCraftApp {
                 }
                 // Combine from File Explorer's PDF menu, also handed to the running app: the dialog
                 // it opens has to be seen, so the window comes to the front as for Open.
-                #[cfg(not(target_arch = "wasm32"))]
                 OsEvent::Combine(paths) => {
                     self.combine_paths(&paths);
                     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 }
-                #[cfg(target_arch = "wasm32")]
-                OsEvent::Open(_) | OsEvent::Combine(_) => {}
                 // Like closing the window: `guard_quit` asks about unsaved changes.
                 OsEvent::Quit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
             }
@@ -786,17 +731,9 @@ impl PdfCraftApp {
         // macOS: quit through `terminate:` instead of dropping the window (Touch Bar crash, #1136).
         #[cfg(target_os = "macos")]
         craft_quit::on_close_request(ctx);
-        self.autosave_tick(ctx, web_time::Instant::now());
+        self.autosave_tick(ctx, std::time::Instant::now());
         // Reload documents whose files a build rewrote (#431).
-        #[cfg(not(target_arch = "wasm32"))]
         self.watch_files();
-        if self.host_dirty.is_some() {
-            // An OCR review not yet accepted or rejected is work the page would lose, too.
-            let dirty = self.work_at_risk();
-            if let Some(report) = self.host_dirty.as_mut() {
-                report(dirty);
-            }
-        }
         self.poll_print();
         // Shortcuts deferred last frame: the text field has taken that frame's typing since.
         let deferred = std::mem::take(&mut self.deferred_commands);
@@ -844,17 +781,11 @@ impl PdfCraftApp {
         if self.ocr_verify.phase == workflows::ocr_verify::Phase::Running {
             workflows::ocr_verify::with_state(self, workflows::ocr_verify::OcrVerify::poll);
         }
-        // A run or re-read asked for while the web build downloaded the models starts when they land.
-        #[cfg(target_arch = "wasm32")]
-        if self.ocr_verify.awaiting_models.is_some() {
-            workflows::ocr_verify::with_state(self, workflows::ocr_verify::OcrVerify::poll_models);
-        }
-        // So may a page or region re-read's worker.
+        // A page or region re-read's worker may have finished.
         if self.ocr_verify.reread.is_some() {
             workflows::ocr_verify::with_state(self, workflows::ocr_verify::OcrVerify::poll_reread);
         }
         self.process_file_requests();
-        #[cfg(not(target_arch = "wasm32"))]
         self.process_picked();
         self.reopen_returned_rename();
         self.settle_presign();

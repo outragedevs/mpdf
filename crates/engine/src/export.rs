@@ -263,9 +263,9 @@ impl Exporter {
 
     /// How many pages [`Exporter::images`] draws at once: one per core but one, up to
     /// [`MAX_IMAGE_WORKERS`], as many as [`IMAGE_MEMORY`] holds of the largest page, and one
-    /// when there is nothing to share or no threads (wasm).
+    /// when there is nothing to share.
     fn image_workers(&self, pages: &[usize], dpi: f64) -> usize {
-        if cfg!(target_arch = "wasm32") || pages.len() < 2 {
+        if pages.len() < 2 {
             return 1;
         }
         // One core is left for the interface, which keeps drawing while an export runs.
