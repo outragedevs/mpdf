@@ -316,9 +316,8 @@ fn jpeg_bytes<'a>(doc: &Document, s: &'a Stream, budget: &mut ImageBudget) -> Re
 /// Whether a decoder reading JPEG `data` as a file by itself shows what the page shows of image
 /// `s`, so that the file can be written as is:
 ///
-/// - the transform the PDF undoes ([`jpeg_transform`], its `/ColorTransform` where the file has no
-///   Adobe segment) is the one such a decoder undoes (the segment's, else YCbCr for three
-///   components and none otherwise);
+/// - the transform the page renderer undoes ([`page_transform`]) is the one such a decoder
+///   undoes ([`file_transform`]);
 /// - its `/Decode` maps the samples as they are, or, for CMYK, inverts every one of them, which
 ///   is how image files hold CMYK (Adobe's convention): the page's ink amounts are stored
 ///   inverted in the file, and a viewer reads them so. A CMYK JPEG without an inverting
@@ -344,10 +343,10 @@ fn jpeg_reads_as_the_page(doc: &Document, s: &Stream, data: &[u8], read: Option<
         return false;
     }
     // A file whose frame can't be read decodes nowhere, here as well: as is, as before.
-    let Some((_, _, n)) = jpeg_frame(data) else { return true };
-    let undone = |transform: Option<u8>| transform.unwrap_or(if n == 3 { 1 } else { 0 });
-    let marker = adobe_transform(data);
-    undone(jpeg_transform(marker, entry, n)) == undone(marker)
+    if jpeg_frame(data).is_none() {
+        return true;
+    }
+    page_transform(data, entry).is_some_and(|page| Some(page) == file_transform(data))
 }
 
 /// Width and height as sizes, when both are positive and the image is at most `MAX_PIXELS`.
@@ -395,23 +394,109 @@ pub(crate) fn jpeg_limits(w: usize, h: usize, n: u8) -> craft_jpeg::Limits {
     limits
 }
 
-/// The transform a JPEG decoder is to undo (the value of an Adobe APP14 segment: 0 none,
-/// 1 YCbCr, 2 YCCK; `None`: the decoder's default, YCbCr for three components and none
-/// otherwise), by ISO 32000-2 Table 13: the JPEG's own Adobe segment decides (`marker`); without
-/// one the filter's `/ColorTransform` does (`entry`), where 1 is YCbCr for three components and
-/// YCCK for four; without either, the default.
-///
-/// The page viewer agrees except where both are given and differ: it leaves the samples of a
-/// JPEG marked as YCbCr untransformed under `/ColorTransform 0`, and reads `/ColorTransform`
-/// for three components only.
-fn jpeg_transform(marker: Option<u8>, entry: Option<i64>, components: u8) -> Option<u8> {
-    match (marker, entry, components) {
-        (Some(marker), ..) => Some(marker),
-        (None, Some(0), _) => Some(0),
-        (None, Some(1), 3) => Some(1),
-        (None, Some(1), 4) => Some(2),
-        _ => None,
+/// How the page renderer's JPEG decoder (zune-jpeg, read by `hayro-syntax`'s DCT filter) sees a
+/// JPEG's colour before the PDF's `/ColorTransform` is read: what its Adobe APP14 segment and its
+/// frame say, in the order they come.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum JpegInput {
+    YCbCr,
+    Rgb,
+    Gray,
+    Cmyk,
+    Ycck,
+}
+
+/// What a JPEG's header says of its colour: the number of components, whether they are named R,
+/// G and B, the Adobe segment's transform, and what the page renderer's decoder takes the samples
+/// for ([`JpegInput`]); `None` for that last when it refuses the header (an Adobe segment too
+/// short, or with a transform it doesn't know).
+struct JpegColour {
+    components: u8,
+    rgb_names: bool,
+    adobe: Option<u8>,
+    input: Option<JpegInput>,
+}
+
+/// [`JpegColour`] of JPEG `data`, read as the page renderer's decoder reads it: it starts from
+/// YCbCr; an Adobe segment says CMYK (0), YCbCr (1) or YCCK (2); a frame of one component is
+/// grey, and one of four that is still YCbCr is CMYK; three components named R, G and B are RGB.
+fn jpeg_colour(data: &[u8]) -> Option<JpegColour> {
+    use craft_image_codecs::jpeg_probe::{JpegVisit, is_sof_marker, walk_jpeg_segments};
+    let (mut input, mut refused, mut adobe, mut frame) = (Some(JpegInput::YCbCr), false, None, None);
+    let _ = walk_jpeg_segments(data, |marker, _span, seg| {
+        if marker == 0xEE && seg.starts_with(b"Adobe") {
+            let transform = seg.get(11).copied();
+            adobe = adobe.or(transform);
+            input = match transform {
+                Some(0) => Some(JpegInput::Cmyk),
+                Some(1) => Some(JpegInput::YCbCr),
+                Some(2) => Some(JpegInput::Ycck),
+                _ => {
+                    refused = true;
+                    None
+                }
+            };
+        } else if is_sof_marker(marker) {
+            let n = seg.get(5).copied().unwrap_or(0);
+            let names: Vec<u8> = (0..usize::from(n)).filter_map(|i| seg.get(6 + 3 * i).copied()).collect();
+            frame = Some((n, names == b"RGB"));
+            if n == 1 {
+                input = Some(JpegInput::Gray);
+            } else if n == 4 && input == Some(JpegInput::YCbCr) {
+                input = Some(JpegInput::Cmyk);
+            }
+        } else if marker == 0xDA {
+            return Ok(JpegVisit::Stop);
+        }
+        Ok(JpegVisit::Continue)
+    });
+    let (components, rgb_names) = frame?;
+    if rgb_names && !refused {
+        input = Some(JpegInput::Rgb);
     }
+    Some(JpegColour { components, rgb_names, adobe, input: input.filter(|_| !refused) })
+}
+
+/// The transform the page renderer undoes for JPEG `data` under the DCT filter's
+/// `/ColorTransform` `entry` (0 none, 1 YCbCr, 2 YCCK), which is what the export decodes it
+/// with, so that a file and the page show the same colours: YCbCr samples are converted unless
+/// `/ColorTransform` is given and is not 1 (it wins over an Adobe segment saying YCbCr), YCCK
+/// ones always (`/ColorTransform` is not read for four components), and nothing else. `None` when
+/// the renderer can't decode the JPEG (YCCK of other than four components, an Adobe segment it
+/// refuses).
+///
+/// This mirrors `hayro-syntax`'s DCT filter (`filter/dct.rs`) and zune-jpeg's reading of the
+/// header; `jpeg_exports_show_what_the_page_shows` in the engine compares the two for every
+/// combination of Adobe segment, `/ColorTransform` and component count, so they can't drift apart
+/// unnoticed.
+fn page_transform(data: &[u8], entry: Option<i64>) -> Option<u8> {
+    let entry = entry.and_then(|e| u8::try_from(e).ok());
+    let colour = jpeg_colour(data)?;
+    Some(match colour.input? {
+        JpegInput::YCbCr if entry.is_none_or(|e| e == 1) => 1,
+        // The decoder converts YCCK from four components only.
+        JpegInput::Ycck if colour.components == 4 => 2,
+        JpegInput::Ycck => return None,
+        _ => 0,
+    })
+}
+
+/// The transform a decoder reading JPEG `data` as a file by itself undoes (libjpeg's reading,
+/// which image viewers share): for three components the Adobe segment's, else none for
+/// components named R, G and B, else YCbCr; for four, YCCK where the Adobe segment says so; for
+/// one, none.
+///
+/// `None` for three components with an Adobe segment saying none: libjpeg reads them as RGB, but
+/// zune-jpeg, which this program's own image codecs use, refuses the file, so it isn't one every
+/// viewer shows alike.
+fn file_transform(data: &[u8]) -> Option<u8> {
+    let colour = jpeg_colour(data)?;
+    Some(match colour.components {
+        3 if colour.adobe == Some(0) => return None,
+        3 => colour.adobe.unwrap_or(if colour.rgb_names { 0 } else { 1 }),
+        4 if colour.adobe == Some(2) => 2,
+        _ => 0,
+    })
 }
 
 /// The `/ColorTransform` of the DCT filter's parameters (ISO 32000-2 Table 13), the last filter
@@ -431,7 +516,8 @@ fn colour_transform(doc: &Document, s: &Stream) -> Option<i64> {
 /// room for the frame, and the decoder is held to that size ([`jpeg_limits`]). `None` as well,
 /// as for a JPEG that can't be read, when its metadata would take the decoder quadratic time
 /// ([`decodable_metadata`](crate::upright_image::decodable_metadata)). `entry` is the filter's
-/// `/ColorTransform` ([`jpeg_transform`]).
+/// `/ColorTransform`; the samples are decoded with the transform the page renderer undoes
+/// ([`page_transform`]).
 fn jpeg_of_size(data: &[u8], w: usize, h: usize, entry: Option<i64>) -> Option<craft_jpeg::Decoded> {
     if !crate::upright_image::decodable_metadata(data) {
         return None;
@@ -440,9 +526,10 @@ fn jpeg_of_size(data: &[u8], w: usize, h: usize, entry: Option<i64>) -> Option<c
     if (fw, fh) != (w, h) {
         return None;
     }
+    let transform = page_transform(data, entry)?;
     #[cfg(test)]
     JPEGS_DECODED.with(|n| n.set(n.get() + 1));
-    craft_jpeg::decode(data, &jpeg_limits(w, h, n), jpeg_transform(adobe_transform(data), entry, n)).ok()
+    craft_jpeg::decode(data, &jpeg_limits(w, h, n), Some(transform)).ok()
 }
 
 /// A JPEG's samples (8 bits): grey for a grey image, CMYK as stored for a CMYK one, else RGB,
@@ -506,19 +593,6 @@ fn jpeg_samples(data: &[u8], space: &Space, w: usize, h: usize, entry: Option<i6
             (rgb, Space::Rgb)
         }
     })
-}
-
-/// The transform flag of a JPEG's Adobe APP14 segment, if it has one.
-fn adobe_transform(data: &[u8]) -> Option<u8> {
-    let mut transform = None;
-    let _ = craft_image_codecs::jpeg_probe::walk_jpeg_segments(data, |marker, _span, seg| {
-        if marker == 0xEE && seg.starts_with(b"Adobe") && seg.len() >= 12 {
-            transform = Some(seg[11]);
-            return Ok(craft_image_codecs::jpeg_probe::JpegVisit::Stop);
-        }
-        Ok(craft_image_codecs::jpeg_probe::JpegVisit::Continue)
-    });
-    transform
 }
 
 /// A four-component JPEG's CMYK samples as the page reads them: as stored, not inverted the way

@@ -4029,8 +4029,10 @@ fn a_cmyk_jpeg_larger_than_its_dictionary_says_isnt_decoded() {
 
 /// A three-component JPEG that has to be decoded (here for its soft mask) was decoded without
 /// its Adobe segment being read, so samples stored as RGB (transform 0) came out converted from
-/// YCbCr, in other colours than the page shows. The segment decides, then the filter's
-/// `/ColorTransform`, then the default (ISO 32000-2 Table 13).
+/// YCbCr, in other colours than the page shows. It is decoded as the page renderer decodes it:
+/// the segment decides, then the filter's `/ColorTransform`, then the default, except that
+/// `/ColorTransform 0` leaves samples the segment calls YCbCr as they are, and that four
+/// components are not read by `/ColorTransform`.
 #[test]
 fn a_decoded_jpeg_is_read_in_the_colours_its_transform_says() {
     // Stored as they are these samples are a red; read as YCbCr they are a green.
@@ -4054,9 +4056,11 @@ fn a_decoded_jpeg_is_read_in_the_colours_its_transform_says() {
         ("/ColorTransform 0 behind another filter", None, Some(0), Given::InAChain, true),
         ("/ColorTransform 1", None, Some(1), Given::Direct, false),
         ("nothing, behind another filter", None, None, Given::InAChain, false),
-        // The segment is what counts where both are given.
+        // The segment is what counts where both are given, for none.
         ("an Adobe segment saying none and /ColorTransform 1", Some(0), Some(1), Given::Direct, true),
-        ("an Adobe segment saying YCbCr and /ColorTransform 0", Some(1), Some(0), Given::Direct, false),
+        // Not where `/ColorTransform 0` is given too: the page renderer leaves the samples as
+        // they are, and so does the export.
+        ("an Adobe segment saying YCbCr and /ColorTransform 0", Some(1), Some(0), Given::Direct, true),
     ] {
         let jpeg = flat_jpeg(&stored, adobe);
         let mut doc = from_images(&[("flat.png".into(), png_bytes(false))]).unwrap();
@@ -4088,7 +4092,8 @@ fn a_decoded_jpeg_is_read_in_the_colours_its_transform_says() {
         let right = |p: &[u8; 4]| if shown { as_stored(p) } else { converted(p) };
         assert!(rgba.as_chunks::<4>().0.iter().all(right), "{what}: {:?}", &rgba[..4]);
     }
-    // Four components without an Adobe segment: `/ColorTransform 1` says YCCK (cyan ink here).
+    // Four components without an Adobe segment: the page renderer doesn't read `/ColorTransform`
+    // for them, so `/ColorTransform 1` leaves the inks as stored, not YCCK (which is cyan here).
     let jpeg = flat_jpeg(&[179, 171, 1, 0], None);
     let mut doc = from_images(&[("flat.png".into(), png_bytes(false))]).unwrap();
     with_image(&mut doc, |_| {
@@ -4098,7 +4103,11 @@ fn a_decoded_jpeg_is_read_in_the_colours_its_transform_says() {
         Stream::from_raw(d, jpeg.clone())
     });
     let (_, rgba) = exported_rgba(&doc);
-    assert!(rgba.as_chunks::<4>().0.iter().all(|p| p[0] <= 6 && p[1] >= 249 && p[2] >= 249), "YCCK by /ColorTransform: {:?}", &rgba[..4]);
+    assert!(
+        rgba.as_chunks::<4>().0.iter().all(|p| p[0].abs_diff(76) <= 3 && p[1].abs_diff(84) <= 3 && p[2] >= 250),
+        "CMYK as stored despite /ColorTransform 1: {:?}",
+        &rgba[..4]
+    );
 }
 
 /// A JPEG is written as is only where a decoder reading the file by itself shows what the page
@@ -4119,10 +4128,10 @@ fn a_jpeg_is_written_as_is_only_when_a_decoder_reads_it_as_the_page_does() {
         ("RGB, /ColorTransform 0", red.to_vec(), None, "DeviceRGB", Some(0), false, None, false, red),
         ("RGB, /ColorTransform 0 behind Flate", red.to_vec(), None, "DeviceRGB", Some(0), true, None, false, red),
         ("RGB, /ColorTransform 1", red.to_vec(), None, "DeviceRGB", Some(1), false, None, true, [91, 255, 62]),
-        ("RGB, Adobe none", red.to_vec(), Some(0), "DeviceRGB", None, false, None, true, red),
-        ("RGB, Adobe none and /ColorTransform 1", red.to_vec(), Some(0), "DeviceRGB", Some(1), false, None, true, red),
-        ("RGB, Adobe YCbCr and /ColorTransform 0", red.to_vec(), Some(1), "DeviceRGB", Some(0), false, None, true, [91, 255, 62]),
-        ("RGB, default /Decode", red.to_vec(), Some(0), "DeviceRGB", None, false, Some(ints(&[0, 1, 0, 1, 0, 1])), true, red),
+        ("RGB, Adobe none", red.to_vec(), Some(0), "DeviceRGB", None, false, None, false, red),
+        ("RGB, Adobe none and /ColorTransform 1", red.to_vec(), Some(0), "DeviceRGB", Some(1), false, None, false, red),
+        ("RGB, Adobe YCbCr and /ColorTransform 0", red.to_vec(), Some(1), "DeviceRGB", Some(0), false, None, false, red),
+        ("RGB, default /Decode", red.to_vec(), None, "DeviceRGB", None, false, Some(ints(&[0, 1, 0, 1, 0, 1])), true, [91, 255, 62]),
         ("RGB, inverting /Decode", red.to_vec(), Some(0), "DeviceRGB", None, false, Some(ints(&[1, 0, 1, 0, 1, 0])), false, [55, 205, 205]),
         (
             "RGB, /Decode halving red",

@@ -16129,3 +16129,141 @@ fn the_apps_limit_decides_how_many_threads_draw_pages() {
     assert_eq!(render_threads_for(64, 2), 2);
     assert_eq!(render_threads_for(1, 3), 3);
 }
+
+/// An 8×8 baseline JPEG of one flat colour, stored as `samples` (one for each component), with
+/// an Adobe APP14 segment with the transform `adobe` if any.
+fn flat_jpeg(samples: &[u8], adobe: Option<u8>) -> Vec<u8> {
+    fn put(bits: &mut Vec<bool>, value: u32, n: u32) {
+        bits.extend((0..n).rev().map(|i| value >> i & 1 == 1));
+    }
+    let n = samples.len() as u8;
+    let mut v = vec![0xFF, 0xD8];
+    if let Some(transform) = adobe {
+        v.extend_from_slice(&[0xFF, 0xEE, 0, 14, b'A', b'd', b'o', b'b', b'e', 0, 100, 0, 0, 0, 0, transform]);
+    }
+    v.extend_from_slice(&[0xFF, 0xDB, 0, 67, 0]);
+    v.extend_from_slice(&[1; 64]);
+    v.extend_from_slice(&[0xFF, 0xC0, 0, 8 + 3 * n, 8, 0, 8, 0, 8, n]);
+    for id in 1..=n {
+        v.extend_from_slice(&[id, 0x11, 0]);
+    }
+    v.extend_from_slice(&[0xFF, 0xC4, 0, 31, 0x00, 0, 0, 0, 12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    v.extend(0..12u8);
+    v.extend_from_slice(&[0xFF, 0xC4, 0, 20, 0x10, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    v.extend_from_slice(&[0xFF, 0xDA, 0, 6 + 2 * n, n]);
+    for id in 1..=n {
+        v.extend_from_slice(&[id, 0]);
+    }
+    v.extend_from_slice(&[0, 63, 0]);
+    let mut bits = Vec::new();
+    for &s in samples {
+        // With every quantiser 1, a flat block's DC coefficient is 8 × (sample − 128).
+        let dc = (i32::from(s) - 128) * 8;
+        let category = 32 - dc.unsigned_abs().leading_zeros();
+        put(&mut bits, category, 4);
+        put(&mut bits, if dc < 0 { (dc + (1 << category) - 1) as u32 } else { dc as u32 }, category);
+        put(&mut bits, 0, 1);
+    }
+    bits.resize(bits.len().div_ceil(8) * 8, true);
+    for byte in bits.chunks(8).map(|b| b.iter().fold(0u8, |a, &x| a << 1 | u8::from(x))) {
+        v.push(byte);
+        if byte == 0xFF {
+            v.push(0);
+        }
+    }
+    v.extend_from_slice(&[0xFF, 0xD9]);
+    v
+}
+
+/// A 16 × 16 point page filled by the 8 × 8 image `image` (a dictionary's entries) of JPEG `jpeg`,
+/// with an opaque soft mask when `masked`.
+fn page_of_jpeg(image: &str, jpeg: &[u8], masked: bool) -> Vec<u8> {
+    let content = "q 16 0 0 16 0 0 cm /Im Do Q";
+    let mask = if masked { "/SMask 6 0 R" } else { "" };
+    let mut out = b"%PDF-1.7\n".to_vec();
+    let mut offsets = Vec::new();
+    let objs: Vec<Vec<u8>> = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 16 16] /Resources << /XObject << /Im 4 0 R >> >> /Contents 5 0 R >>".to_vec(),
+        [
+            format!(
+                "<< /Type /XObject /Subtype /Image /Width 8 /Height 8 /BitsPerComponent 8 /Filter /DCTDecode {image} {mask} /Length {} >>\nstream\n",
+                jpeg.len()
+            )
+            .into_bytes(),
+            jpeg.to_vec(),
+            b"\nendstream".to_vec(),
+        ]
+        .concat(),
+        format!("<< /Length {} >>\nstream\n{content}\nendstream", content.len()).into_bytes(),
+        [
+            b"<< /Type /XObject /Subtype /Image /Width 8 /Height 8 /BitsPerComponent 8 /ColorSpace /DeviceGray /Length 64 >>\nstream\n".to_vec(),
+            vec![255; 64],
+            b"\nendstream".to_vec(),
+        ]
+        .concat(),
+    ];
+    for (i, o) in objs.iter().enumerate() {
+        offsets.push(out.len());
+        out.extend_from_slice(format!("{} 0 obj\n", i + 1).as_bytes());
+        out.extend_from_slice(o);
+        out.extend_from_slice(b"\nendobj\n");
+    }
+    let xref = out.len();
+    out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes());
+    for o in offsets {
+        out.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+    }
+    out.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objs.len() + 1).as_bytes());
+    out
+}
+
+/// Export a PDF ▸ Images writes a JPEG in the colours the page shows it in, whatever its Adobe
+/// segment, its `/ColorTransform` and its number of components say, written as is (where a
+/// decoder of the file shows the same) or decoded to a PNG (always, with a soft mask): decoded as
+/// the page renderer decodes it, and left out only where the page shows nothing of it either.
+/// Every combination is compared with the rendered page, so the export's reading of the
+/// transform (`pdfcraft_create`'s `page_transform`) can't drift from the renderer's. A red stored
+/// untransformed under an Adobe segment saying YCbCr and `/ColorTransform 0` was exported as is,
+/// where a viewer converts it, and showed green beside the page's red.
+///
+/// CMYK is turned into RGB by a simpler formula on export than on the page, so its colours are
+/// compared loosely: close enough to tell the inks of one reading of the samples from the other's.
+#[test]
+fn jpeg_exports_show_what_the_page_shows() {
+    for (n, space, samples) in [(1, "/DeviceGray", vec![200u8]), (3, "/DeviceRGB", vec![200, 50, 50]), (4, "/DeviceCMYK", vec![179, 171, 1, 0])] {
+        for adobe in [None, Some(0u8), Some(1), Some(2)] {
+            for entry in [None, Some(0), Some(1)] {
+                for masked in [false, true] {
+                    let what = format!("{n} components, Adobe {adobe:?}, /ColorTransform {entry:?}, masked {masked}");
+                    let jpeg = flat_jpeg(&samples, adobe);
+                    let parms = entry.map_or(String::new(), |e| format!("/DecodeParms << /ColorTransform {e} >>"));
+                    let pdf = page_of_jpeg(&format!("/ColorSpace {space} {parms}"), &jpeg, masked);
+                    let mut s = Session::new();
+                    let id = s.open("jpeg.pdf", None, Arc::new(pdf.clone()), None).unwrap();
+                    let page = stamp_pixel(&render_page(&s, id), 16, 16);
+                    let cos = pdfcraft_cos::Document::open(Arc::new(pdf)).unwrap();
+                    let out = pdfcraft_create::extract_images(&cos, &[0], 0);
+                    let Some(image) = out.images.first() else {
+                        assert_eq!(page, [255; 4], "{what}: left out ({:?}), though the page shows it", out.skipped);
+                        continue;
+                    };
+                    assert_ne!(page, [255; 4], "{what}: exported, though the page shows nothing");
+                    if masked {
+                        assert_eq!(image.extension, "png", "{what}");
+                    }
+                    let rgba = craft_image_codecs::decode(&image.data).unwrap_or_else(|e| panic!("{what}: {e}")).to_rgba8();
+                    let tolerance = if n == 4 { 90 } else { 3 };
+                    assert!(
+                        rgba.as_chunks::<4>().0.iter().all(|p| p.iter().zip(&page).take(3).all(|(a, b)| a.abs_diff(*b) <= tolerance)),
+                        "{what}: exported {:?} ({}), page {:?}",
+                        &rgba[..4],
+                        image.extension,
+                        page
+                    );
+                }
+            }
+        }
+    }
+}
