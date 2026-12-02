@@ -4,7 +4,8 @@
 //! form static).
 
 use crate::edit::EditCtx;
-use crate::{Document, EditError};
+use crate::xfa_note::{XFA_LAYOUT_PREFIX, XFA_REMOVED_PREFIX};
+use crate::{Document, EditError, XfaEdit, XfaNote};
 
 /// What a document's XFA form gives in mPDF: the one classification the notices, Document
 /// Properties, the tools and the command line all go by. Whether the XFA can be taken out
@@ -174,15 +175,12 @@ pub const XFA_DATA_LOSS_WARNING: &str =
 
 /// What a document with an XFA form of kind `form` is told: the notice, and what an earlier
 /// PdfCraft layout recorded it left out. Only the layout's mark is read: no packet, no script.
-pub(crate) fn xfa_notes(cos: &pdfcraft_cos::Document, form: XfaForm) -> Vec<String> {
-    let mut out = vec![xfa_notice(form).to_string()];
-    out.extend(pdfcraft_forms::xfa::stored_layout_warnings(cos).into_iter().map(|w| format!("{XFA_LAYOUT_PREFIX}{w}")));
+pub(crate) fn xfa_notes(cos: &pdfcraft_cos::Document, form: XfaForm) -> Vec<XfaNote> {
+    let mut out = vec![XfaNote::Notice(form)];
+    out.extend(pdfcraft_forms::xfa::stored_layout_warnings(cos).into_iter().map(XfaNote::LayoutLeftOut));
     out.truncate(MAX_XFA_WARNINGS);
     out
 }
-
-/// How a warning an earlier layout recorded starts.
-pub(crate) const XFA_LAYOUT_PREFIX: &str = "An earlier layout of this XFA form left out: ";
 
 /// What the page inspector's reading says of a document that can't be read for editing.
 /// The signals the inspector reported go through the same [`classify`] as an editable document's.
@@ -201,7 +199,7 @@ pub(crate) fn open_xfa(doc: &mut Document) {
         }
         None => {
             let kind = xfa_form_of_info(&doc.info);
-            (kind, kind.map(|form| vec![xfa_notice(form).to_string()]).unwrap_or_default())
+            (kind, kind.map(|form| vec![XfaNote::Notice(form)]).unwrap_or_default())
         }
     };
     doc.xfa_kind = kind;
@@ -213,7 +211,7 @@ pub(crate) fn open_xfa(doc: &mut Document) {
 const MAX_XFA_WARNINGS: usize = 50;
 
 /// Add `new` to `list` (no repeats, at most [`MAX_XFA_WARNINGS`]).
-pub(crate) fn note_warnings(list: &mut Vec<String>, new: &[String]) {
+pub(crate) fn note_warnings<T: PartialEq + Clone>(list: &mut Vec<T>, new: &[T]) {
     for w in new {
         if !list.contains(w) && list.len() < MAX_XFA_WARNINGS {
             list.push(w.clone());
@@ -224,7 +222,7 @@ pub(crate) fn note_warnings(list: &mut Vec<String>, new: &[String]) {
 /// Make the document's warnings carry its XFA notes as they are now: the one list of them is
 /// `xfa_warnings`, and `info.warnings` follows it (stale notes out, current ones in).
 pub(crate) fn publish_xfa_warnings(doc: &mut Document) {
-    let notes = doc.xfa_warnings.clone();
+    let notes: Vec<String> = doc.xfa_warnings.iter().map(ToString::to_string).collect();
     doc.info.warnings.retain(|w| !is_xfa_note(w) || notes.contains(w));
     note_warnings(&mut doc.info.warnings, &notes);
 }
@@ -234,7 +232,7 @@ pub(crate) fn publish_xfa_warnings(doc: &mut Document) {
 /// nothing but run scripts.
 pub(crate) fn strip_xfa(doc: &mut pdfcraft_cos::Document, cx: &mut EditCtx) -> Result<(), EditError> {
     let r = pdfcraft_forms::xfa::strip(doc).map_err(|e| EditError::Write(e.to_string()))?;
-    cx.xfa_removed.extend(r.notes());
+    cx.xfa_removed.extend(XfaEdit::of_strip(&r));
     Ok(())
 }
 
@@ -248,12 +246,12 @@ pub(crate) fn sync_xfa_state(doc: &mut Document) {
         // Back after an undo, or another kind now: the notes apply afresh, what a strip said
         // doesn't. While the kind stays, the notes do (an edit's own note is added after).
         Some(form) => {
-            if kind != doc.xfa_kind || doc.xfa_warnings.first().map(String::as_str) != Some(xfa_notice(form)) {
+            if kind != doc.xfa_kind || doc.xfa_warnings.first() != Some(&XfaNote::Notice(form)) {
                 doc.xfa_warnings = xfa_notes(cos, form);
             }
         }
         // Only what the strip said stays.
-        None => doc.xfa_warnings.retain(|w| w.starts_with(XFA_REMOVED_PREFIX)),
+        None => doc.xfa_warnings.retain(|w| matches!(w, XfaNote::Edit(_))),
     }
     doc.xfa_kind = kind;
     publish_xfa_warnings(doc);
@@ -269,15 +267,17 @@ pub(crate) fn is_xfa_note(w: &str) -> bool {
 /// After an undo or redo, forget what the last edit said about the XFA (as its other notes are
 /// forgotten): it described an edit that is no longer the document's latest.
 pub(crate) fn forget_edit_xfa_notes(doc: &mut Document) {
-    doc.xfa_warnings.retain(|w| !w.starts_with(XFA_REMOVED_PREFIX));
+    doc.xfa_warnings.retain(|w| !matches!(w, XfaNote::Edit(_)));
     publish_xfa_warnings(doc);
 }
 
-/// How the warnings of a strip start, so they can be told from the notice.
-pub(crate) const XFA_REMOVED_PREFIX: &str = "XFA removed: ";
-
 #[cfg(test)]
 mod tests {
+    /// The document's XFA notes in their English form.
+    fn notes(d: &crate::Document) -> Vec<String> {
+        d.xfa_warnings.iter().map(ToString::to_string).collect()
+    }
+
     use std::sync::Arc;
 
     use crate::{DocId, Edit, FieldValue, Session, XFA_DYNAMIC_NOTICE, XFA_PLACEHOLDER_NOTICE, XFA_STATIC_NOTICE, XfaForm};
@@ -319,7 +319,7 @@ mod tests {
         assert!(d.form.is_empty());
         assert!(!d.dirty);
         assert!(d.info.warnings.iter().any(|w| w == XFA_PLACEHOLDER_NOTICE), "{:?}", d.info.warnings);
-        assert!(d.xfa_warnings.iter().any(|w| w == XFA_PLACEHOLDER_NOTICE), "{:?}", d.xfa_warnings);
+        assert!(notes(d).iter().any(|w| w == XFA_PLACEHOLDER_NOTICE), "{:?}", d.xfa_warnings);
         assert!(s.take_js_output(id).is_empty(), "no script ran");
         assert_eq!(s.save_bytes(id).unwrap(), bytes, "nothing to write");
     }
@@ -485,8 +485,8 @@ mod tests {
     /// Whether the XFA notes of `id`'s warnings are exactly its XFA warnings: one source.
     fn one_source(s: &Session, id: DocId) {
         let d = s.get(id).unwrap();
-        let in_info: Vec<&String> = d.info.warnings.iter().filter(|w| crate::xfa_form::is_xfa_note(w)).collect();
-        assert_eq!(in_info, d.xfa_warnings.iter().collect::<Vec<_>>());
+        let in_info: Vec<String> = d.info.warnings.iter().filter(|w| crate::xfa_form::is_xfa_note(w)).cloned().collect();
+        assert_eq!(in_info, notes(d));
     }
 
     /// Flattening a static form's fields, or making it static, says in the edit's own result that
@@ -593,7 +593,7 @@ mod tests {
         let id = s.open("laid-out.pdf", None, bytes, None).unwrap();
         let d = s.get(id).unwrap();
         assert_eq!(d.xfa_form(), Some(XfaForm::Static));
-        for warned in [&d.info.warnings, &d.xfa_warnings] {
+        for warned in [&d.info.warnings, &notes(d)] {
             assert!(warned.iter().any(|w| w == "An earlier layout of this XFA form left out: an image in the logo field"), "{warned:?}");
             assert!(warned.iter().any(|w| w == "An earlier layout of this XFA form left out: rows past 500 in the table"), "{warned:?}");
         }
@@ -774,8 +774,8 @@ mod tests {
         // What the flatten said goes with it on undo, from the notes and the document's warnings.
         s.undo(id).unwrap();
         let d = s.get(id).unwrap();
-        assert!(!d.xfa_warnings.iter().chain(&d.info.warnings).any(|w| w.contains("The XFA was kept")), "{:?}", d.info.warnings);
-        assert!(d.xfa_warnings.iter().any(|w| w == XFA_STATIC_NOTICE), "the notice stays");
+        assert!(!notes(d).iter().chain(&d.info.warnings).any(|w| w.contains("The XFA was kept")), "{:?}", d.info.warnings);
+        assert!(notes(d).iter().any(|w| w == XFA_STATIC_NOTICE), "the notice stays");
         let empty = String::from_utf8_lossy(&pdfcraft_testkit::xfa::dynamic_form_with_fallback(""))
             .replacen(" /V (Ada)", "         ", 1)
             .replacen(" /AP << /N 7 0 R >>", "                   ", 1)
@@ -784,6 +784,16 @@ mod tests {
         s.apply(id, Edit::Flatten { comments: false, fields: true }).unwrap();
         let said = xfa_notices(&s, id).join(" | ");
         assert!(said.contains("1 empty field widget(s) without an appearance were removed") && !said.contains("drawn into"), "{said}");
+        // A valued fallback field whose appearance can't be placed (a degenerate /BBox) stays a
+        // field: removing it would lose its value.
+        let degenerate = String::from_utf8_lossy(&pdfcraft_testkit::xfa::dynamic_form_with_fallback(""))
+            .replacen("/BBox [0 0 228 20]", "/BBox [0 0 0 0]   ", 1)
+            .into_bytes();
+        let id = s.open("degenerate.pdf", None, Arc::new(degenerate), None).unwrap();
+        s.apply(id, Edit::Flatten { comments: false, fields: true }).unwrap();
+        assert_eq!(s.get(id).unwrap().form.len(), 1, "the valued field stays");
+        let said = xfa_notices(&s, id).join(" | ");
+        assert!(said.contains("1 field widget(s) could not be drawn") && !said.contains("removed"), "{said}");
     }
 
     /// Revert forgets what the last edit said about the XFA, as undo does.
@@ -795,11 +805,11 @@ mod tests {
         let mut s = Session::new().with_clock(|| 1_700_000_000);
         let id = s.open("valued.pdf", None, Arc::new(valued), None).unwrap();
         s.apply(id, Edit::Flatten { comments: false, fields: true }).unwrap();
-        assert!(s.get(id).unwrap().xfa_warnings.iter().any(|w| w.contains("The XFA was kept")));
+        assert!(notes(s.get(id).unwrap()).iter().any(|w| w.contains("The XFA was kept")));
         s.revert(id).unwrap();
         let d = s.get(id).unwrap();
-        assert!(!d.xfa_warnings.iter().chain(&d.info.warnings).any(|w| w.contains("The XFA was kept")), "{:?}", d.info.warnings);
-        assert!(d.xfa_warnings.iter().any(|w| w == XFA_STATIC_NOTICE));
+        assert!(!notes(d).iter().chain(&d.info.warnings).any(|w| w.contains("The XFA was kept")), "{:?}", d.info.warnings);
+        assert!(notes(d).iter().any(|w| w == XFA_STATIC_NOTICE));
     }
 
     /// A document that can't be opened for editing is classified by the same rules from what the

@@ -731,7 +731,7 @@ status = "planned"
 commands = []
 tools = []
 evidence = []
-notes = "preserve only. A dynamic XFA form PdfCraft lays out loses them: the layout voids them, so they are taken off with a note (form.xfa-dynamic)"
+notes = "preserve only. Taking an XFA form's XFA out (flattening its fields, xfa_to_static) removes them with a note: changing the form voids them"
 
 # ==================================================================================================
 # B. Viewing and navigation
@@ -4903,7 +4903,7 @@ status = "shipped"
 commands = ["form.import_data"]
 tools = ["doc_import_data"]
 evidence = ["crates/xfdf/src/tests.rs::xfdf_import_keeps_text_around_xml_comments_and_instructions", "crates/xfdf/src/tests.rs::xfdf_round_trips_comments_and_values", "crates/xfdf/src/tests.rs::fdf_round_trips_values_and_comments", "crates/automation/tests/it/automation.rs::comments_and_form_data_travel_as_xfdf_fdf_and_text"]
-notes = "XFDF, FDF; XFDF text survives XML comments and processing instructions; values go through formats and validation; read-only fields take data; XFA forms also take XDP/XML data files (form.xfa-data)"
+notes = "XFDF, FDF; XFDF text survives XML comments and processing instructions; values go through formats and validation; read-only fields take data; an XDP or XFA datasets file is refused, as mPDF does not support XFA forms (why/xfa-forms-cut.md)"
 
 [[feature]]
 id = "form.export-data"
@@ -4915,7 +4915,7 @@ status = "shipped"
 commands = ["form.export_data"]
 tools = ["doc_export_data"]
 evidence = ["crates/xfdf/src/tests.rs::fdf_export_counts_emitted_field_values_before_allocating_lists", "crates/xfdf/src/tests.rs::xfdf_round_trips_comments_and_values", "crates/automation/tests/it/automation.rs::comments_and_form_data_travel_as_xfdf_fdf_and_text", "crates/xfdf/src/tests.rs::xml_exports_preserve_whitespace_in_field_names"]
-notes = "XFDF, FDF; FDF counts emitted field values, including every multi-select list entry, before allocating the output list and refuses exports beyond its shared 100,000-value budget. Existing source-field parsing limits remain unchanged. XFA forms also export their data as XML or XDP (form.xfa-data). XML/XFDF exports retain tabs and line breaks in field identities through character references."
+notes = "XFDF, FDF; FDF counts emitted field values, including every multi-select list entry, before allocating the output list and refuses exports beyond its shared 100,000-value budget. Existing source-field parsing limits remain unchanged. XML/XFDF exports retain tabs and line breaks in field identities through character references."
 
 [[feature]]
 id = "form.data-xml-csv-txt"
@@ -5435,8 +5435,8 @@ milestone = "M12"
 status = "partial"
 commands = ["file.open"]
 tools = ["doc_open", "doc_info", "form_fill"]
-evidence = ["crates/engine/src/xfa_form.rs::a_static_xfa_form_fills_as_an_ordinary_form_and_saving_keeps_its_xfa_data", "crates/ui-egui/tests/it/xfa.rs::a_static_xfa_form_fills_as_an_ordinary_form_and_says_its_xfa_data_stays", "crates/automation/tests/it/automation.rs::xfa_forms_flatten_and_convert_to_static_through_tools", "crates/engine/src/xfa_form.rs::a_static_form_without_fields_is_static_and_not_a_placeholder", "crates/engine/src/xfa_form.rs::taking_the_xfa_out_says_in_the_result_that_its_data_is_lost", "crates/engine/src/xfa_form.rs::fallback_widgets_adopted_from_the_page_make_a_dynamic_form", "crates/engine/src/xfa_form.rs::a_form_laid_out_earlier_opens_with_the_warnings_its_layout_stored", "apps/pdfcraft-cli/tests/it/xfa.rs::info_calls_a_static_form_without_fields_static", "crates/ui-egui/tests/it/xfa.rs::an_earlier_layouts_warnings_show_in_the_bar_and_document_properties", "crates/engine/src/xfa_form.rs::a_read_only_document_is_classified_by_the_same_rules", "crates/engine/src/xfa_form.rs::revert_forgets_the_last_edits_xfa_notes"]
-notes = "mPDF does not support XFA forms, on purpose (why/xfa-forms-cut.md). A static XFA form (AcroForm fields of its own, or pages that are the form by Designer's dynamicRender forbidden) is called static everywhere (doc_info and mpdf-cli info xfa, the notice bar, Document Properties). Its AcroForm fields are shown and filled as in any form; its XFA data is neither read into them nor written from them, saving keeps every XFA packet as it was, and a notice (doc_info xfa_warnings, the notice bar, in German too) says that a viewer reading XFA may show the XFA data instead. Before Flatten fields takes the XFA out, the desktop asks and says that the XFA data, with any values in it that differ from the visible fields, is lost; doc_flatten, xfa_to_static, redaction and sanitizing say so in their result. mPDF does not read the data to compare it. What an earlier PdfCraft layout stored that it left out is shown on opening. xfa_to_static takes the XFA out."
+evidence = ["crates/engine/src/xfa_form.rs::a_static_xfa_form_fills_as_an_ordinary_form_and_saving_keeps_its_xfa_data", "crates/ui-egui/tests/it/xfa.rs::a_static_xfa_form_fills_as_an_ordinary_form_and_says_its_xfa_data_stays", "crates/automation/tests/it/automation.rs::xfa_forms_flatten_and_convert_to_static_through_tools", "crates/engine/src/xfa_form.rs::a_static_form_without_fields_is_static_and_not_a_placeholder", "crates/engine/src/xfa_form.rs::taking_the_xfa_out_says_in_the_result_that_its_data_is_lost", "crates/engine/src/xfa_form.rs::fallback_widgets_adopted_from_the_page_make_a_dynamic_form", "crates/engine/src/xfa_form.rs::a_form_laid_out_earlier_opens_with_the_warnings_its_layout_stored", "apps/pdfcraft-cli/tests/it/xfa.rs::info_calls_a_static_form_without_fields_static", "crates/ui-egui/tests/it/xfa.rs::an_earlier_layouts_warnings_show_in_the_bar_and_document_properties", "crates/engine/src/xfa_form.rs::a_read_only_document_is_classified_by_the_same_rules", "crates/engine/src/xfa_form.rs::revert_forgets_the_last_edits_xfa_notes", "crates/ui-egui/src/canvas/tests.rs::the_xfa_notice_shows_beside_the_signature_status_and_a_changed_file", "crates/ui-egui/src/i18n/tests.rs::every_xfa_note_text_has_german_here", "crates/engine/src/xfa_form.rs::a_kept_xfa_note_counts_what_was_drawn_removed_and_left"]
+notes = "mPDF does not support XFA forms, on purpose (why/xfa-forms-cut.md). A static XFA form (AcroForm fields of its own, or pages that are the form by Designer's dynamicRender forbidden) is called static everywhere (doc_info and mpdf-cli info xfa, the notice bar, Document Properties). Its AcroForm fields are shown and filled as in any form; its XFA data is neither read into them nor written from them, saving keeps every XFA packet as it was, and a notice (doc_info xfa_warnings, the notice bar, in German too) says that a viewer reading XFA may show the XFA data instead. Before Flatten fields takes the XFA out, the desktop asks and says that the XFA data, with any values in it that differ from the visible fields, is lost; doc_flatten, xfa_to_static, redaction and sanitizing say so in their result. mPDF does not read the data to compare it. What an earlier PdfCraft layout stored that it left out is shown on opening. The notice shows beside a signature's status too, and the desktop words every XFA note in its own language. xfa_to_static takes the XFA out."
 
 [[feature]]
 id = "form.xfa-dynamic"

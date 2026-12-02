@@ -982,7 +982,7 @@ fn dialog_properties(ui: &mut egui::Ui, app: &mut PdfCraftApp, req: &mut Pending
                     ui.label("");
                     egui::CollapsingHeader::new(tl!("XFA form notes")).default_open(true).show(ui, |ui| {
                         for w in &doc.xfa_warnings {
-                            ui.add(egui::Label::new(egui::RichText::new(w).small()).wrap());
+                            ui.add(egui::Label::new(egui::RichText::new(crate::xfa_text::note(w)).small()).wrap());
                         }
                     });
                     ui.end_row();
@@ -1386,7 +1386,7 @@ fn xfa_loss_note(app: &PdfCraftApp) -> Option<String> {
     let doc = app.active_ids().and_then(|(_, id)| app.session.get(id))?;
     doc.edit_notices
         .iter()
-        .any(|n| matches!(n, pdfcraft_engine::EditNotice::Xfa(note) if !note.starts_with("The XFA was kept")))
+        .any(|n| matches!(n, pdfcraft_engine::EditNotice::Xfa(note) if !matches!(note, pdfcraft_engine::XfaEdit::Kept { .. })))
         .then(|| tl!("The form's XFA data was removed too: any values in it that differed from the visible fields are lost.").to_string())
 }
 

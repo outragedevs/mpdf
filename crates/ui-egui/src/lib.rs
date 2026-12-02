@@ -90,6 +90,7 @@ mod script_pane;
 mod state;
 mod tools;
 mod workflows;
+mod xfa_text;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod os_clipboard;

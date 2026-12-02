@@ -55,14 +55,19 @@ fn appearance(doc: &Document, d: &Dict) -> Option<ObjRef> {
 }
 
 /// Whether a widget's field has a value: its `/V`, or the nearest one inherited through `/Parent`
-/// (ISO 32000-2 §12.7.4.1). An empty string or array is no value. Past the depth limit the answer
-/// is yes: a value that wasn't checked must not be removed.
+/// (ISO 32000-2 §12.7.4.1). An empty string or array is no value, nor is a button's `/Off` (an
+/// unchecked box shows nothing to lose). Past the depth limit the answer is yes: a value that
+/// wasn't checked must not be removed.
 fn has_value(doc: &Document, widget: &Dict) -> bool {
     let mut d = widget.clone();
     let mut seen = HashSet::new();
     for _ in 0..64 {
         if let Some(v) = d.get(b"V") {
-            return match &*doc.resolve(v) {
+            let v = doc.resolve(v);
+            if v.as_name() == Some(b"Off") {
+                return false;
+            }
+            return match &*v {
                 Object::Null => false,
                 Object::String(s) => !s.to_text().is_empty(),
                 Object::Array(a) => !a.is_empty(),
@@ -559,11 +564,13 @@ fn flatten_in(doc: &mut Document, pages: &[usize], which: Which) -> Result<Flatt
             // the annotation (a cloudy square this builder cannot draw, for example) with nothing
             // left on the page. A widget stays when it has no appearance to draw at all (none
             // stored, or none for its selected state): removing it would lose the field's value
-            // with nothing in its place (#1794). One whose appearance draws nothing (an empty
-            // stream) shows nothing anywhere, so flattening still removes it, and so does one whose
-            // field has no value: there is nothing to lose (#4017).
+            // with nothing in its place (#1794), and so does one whose appearance can't be placed
+            // (a missing or degenerate /BBox) while its field has a value: removing it would lose
+            // the value just the same. One whose appearance draws nothing (an empty stream) is
+            // drawn, as nothing, and goes; one whose field has no value goes without drawing:
+            // there is nothing to lose (#4017).
             if !drew {
-                let keep = appearance(doc, d).is_none() && (!widget || has_value(doc, d));
+                let keep = if widget { has_value(doc, d) } else { appearance(doc, d).is_none() };
                 if keep && let Some(r) = entry.as_ref() {
                     undrawn.insert(r);
                 }

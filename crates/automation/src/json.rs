@@ -307,7 +307,7 @@ pub(crate) fn info(d: &Document) -> Value {
         // the form, so the file's placeholder page shows).
         "xfa": d.xfa_form().map(pdfcraft_engine::XfaForm::name),
         // The notice that XFA is not supported, and what taking the XFA out removed.
-        "xfa_warnings": d.xfa_warnings,
+        "xfa_warnings": d.xfa_warnings.iter().map(ToString::to_string).collect::<Vec<_>>(),
         "security": security,
         "pages": i.pages.iter().enumerate().map(|(n, p)| json!({
             "page": n + 1, "label": p.label, "width": p.width, "height": p.height, "rotation": p.rotation,

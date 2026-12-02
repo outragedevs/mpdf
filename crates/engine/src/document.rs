@@ -72,7 +72,7 @@ pub struct Document {
     /// XFA forms: the notice that mPDF does not support them ([`XfaForm`]), what an earlier
     /// layout left out, and what taking the XFA out removed. The one list of these notes:
     /// `info.warnings` carries the same ones, re-published whenever this list changes.
-    pub xfa_warnings: Vec<String>,
+    pub xfa_warnings: Vec<crate::XfaNote>,
     /// The document's XFA form, classified on opening and after edits that may change its shape
     /// ([`Document::xfa_form`] reads it, so drawing decodes nothing).
     pub(crate) xfa_kind: Option<XfaForm>,
@@ -109,8 +109,9 @@ pub enum EditNotice {
     RedactionIdentification(pdfcraft_redact::Identification),
     /// What the edit did to the document's XFA form: took it out (and with it the form's XFA
     /// data), or kept it while baking in a dynamic form's fallback fields. English, as the
-    /// engine's other notes; the desktop asked before the edit.
-    Xfa(String),
+    /// engine's other notes in its `Display` form, typed so the desktop says it in its own
+    /// language; the desktop asked before the edit.
+    Xfa(crate::XfaEdit),
 }
 
 /// The standards whose identification `id` has as `claim`: "PDF/A", "PDF/UA" or both, joined.
@@ -140,7 +141,7 @@ impl std::fmt::Display for EditNotice {
                 )
             }
             EditNotice::RedactionElsewhere(e) => elsewhere_text(e, f),
-            EditNotice::Xfa(note) => f.write_str(note),
+            EditNotice::Xfa(note) => note.fmt(f),
             EditNotice::RedactionIdentification(id) => {
                 use pdfcraft_redact::Claim;
                 write!(f, "the document's XMP metadata held the redacted text and was removed")?;
@@ -310,7 +311,10 @@ impl Document {
     /// What an earlier PdfCraft layout of the document's XFA form recorded it left out, as stored
     /// in the file (bounded when read), for the notice bar.
     pub fn xfa_layout_warnings(&self) -> impl Iterator<Item = &str> {
-        self.xfa_warnings.iter().filter_map(|w| w.strip_prefix(crate::xfa_form::XFA_LAYOUT_PREFIX))
+        self.xfa_warnings.iter().filter_map(|w| match w {
+            crate::XfaNote::LayoutLeftOut(w) => Some(w.as_str()),
+            _ => None,
+        })
     }
 
     /// What flattening the form fields would do to the document's XFA form, if it has one: the

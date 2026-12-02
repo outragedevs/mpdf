@@ -154,7 +154,7 @@ impl Automation {
             out.push(match result {
                 Ok(r) => {
                     let target = crate::batch::publish(&child(&folder, &name), &r.bytes)?;
-                    json!({ "path": p, "output": target.to_string_lossy(), "log": r.log, "xfa": r.xfa })
+                    json!({ "path": p, "output": target.to_string_lossy(), "log": r.log, "xfa": r.xfa.iter().map(ToString::to_string).collect::<Vec<_>>() })
                 }
                 Err(e) => json!({ "path": p, "error": e }),
             });

@@ -39,9 +39,9 @@ pub(crate) fn info(args: &[String]) -> Result<(), CliError> {
     let opened = session.open("info.pdf", None, bytes.clone(), password).ok().and_then(|id| session.get(id));
     // An XFA form, which mPDF does not support, is told about as Document Properties tells it.
     if let Some(d) = opened {
-        for w in &d.xfa_warnings {
-            if !info.warnings.contains(w) {
-                info.warnings.push(w.clone());
+        for w in d.xfa_warnings.iter().map(ToString::to_string) {
+            if !info.warnings.contains(&w) {
+                info.warnings.push(w);
             }
         }
     }

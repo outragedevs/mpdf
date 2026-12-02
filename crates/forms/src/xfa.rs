@@ -109,32 +109,6 @@ pub struct Stripped {
     pub xfa_removed: bool,
 }
 
-impl Stripped {
-    /// What was dropped, as lines for the user (empty when nothing worth saying).
-    pub fn notes(&self) -> Vec<String> {
-        let mut out = Vec::new();
-        if self.xfa_removed {
-            out.push(if self.packets.is_empty() {
-                "The XFA was taken out of the form: its packets are gone from the saved file".to_string()
-            } else {
-                let more = if self.more_packets > 0 { format!(" and {} more", self.more_packets) } else { String::new() };
-                format!("The XFA was taken out of the form: its {}{more} packet(s) are gone from the saved file", self.packets.join(", "))
-            });
-            out.push(XFA_DATA_GONE.into());
-        }
-        if self.script_buttons + self.image_fields > 0 {
-            out.push(format!("{} button(s) that ran XFA scripts and {} image field(s) do nothing now", self.script_buttons, self.image_fields));
-        }
-        for w in &self.layout_warnings {
-            out.push(format!("Kept as laid out: {w}"));
-        }
-        if self.usage_rights {
-            out.push("Adobe Reader extended features were removed (changing the form voids them)".into());
-        }
-        out
-    }
-}
-
 /// Take the XFA out of a document, leaving what every viewer shows: the pages and, when the
 /// fields were kept, an ordinary AcroForm. The packets (template, data and all),
 /// `/NeedsRendering`, an earlier layout's mark and overrides, and Reader usage rights go, and the
@@ -389,7 +363,7 @@ mod tests {
         let kept: usize = out.packets.iter().map(String::len).sum();
         assert!(out.packets.len() <= MAX_NAMES_KEPT && kept <= MAX_NAME_BYTES, "{} names, {kept} bytes", out.packets.len());
         assert_eq!(out.packets.len() + out.more_packets, 10_101, "every named packet is kept or counted");
-        assert!(out.notes().iter().any(|n| n.contains(" more packet(s) are gone")), "{:?}", out.notes().first());
+        assert!(out.xfa_removed && out.more_packets > 0);
     }
 
     #[test]
@@ -461,7 +435,7 @@ mod tests {
         assert_eq!(out.layout_warnings, ["a picture was left out"]);
         assert_eq!(out.field_keys, 2);
         assert!(out.usage_rights);
-        assert!(out.notes().iter().any(|n| n.contains("template, datasets")), "{:?}", out.notes());
+        assert!(out.xfa_removed);
 
         let acro = acroform(&doc);
         assert!(acro.get(b"XFA").is_none() && acro.get(LAYOUT_KEY).is_none());

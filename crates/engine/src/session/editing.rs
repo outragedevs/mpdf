@@ -2,9 +2,9 @@
 use super::check_refresh_panic;
 use super::{
     Arc, DocId, Document, Edit, EditCtx, EditError, Label, MAX_UNDO, ObjectKind, OnceLock, RenderPool, SaveOptions, Scope, Session,
-    XFA_REMOVED_PREFIX, carry_verdict_marks, check_permission, comment_list, display_bytes, display_config, guard, info_fields, inspect, js,
-    keys_after, note_warnings, render_threads, run_edit, scan_colours, scope_of, shown_under_redactions, signatures_of, sync_xfa_state,
-    undrawn_notices, uses_scripts, write_incremental,
+    carry_verdict_marks, check_permission, comment_list, display_bytes, display_config, guard, info_fields, inspect, js, keys_after, note_warnings,
+    render_threads, run_edit, scan_colours, scope_of, shown_under_redactions, signatures_of, sync_xfa_state, undrawn_notices, uses_scripts,
+    write_incremental,
 };
 use crate::{EditNotice, MarkKind, print_preview_layers};
 
@@ -322,10 +322,10 @@ impl Session {
         notices.extend(cx.xfa_removed.iter().cloned().map(EditNotice::Xfa));
         doc.edit_notices = notices;
         if !cx.xfa_removed.is_empty() {
-            let removed: Vec<String> = cx.xfa_removed.iter().map(|n| format!("{XFA_REMOVED_PREFIX}{n}")).collect();
+            let removed: Vec<crate::XfaNote> = cx.xfa_removed.iter().cloned().map(crate::XfaNote::Edit).collect();
             // What the strip said replaces what an earlier strip said; the other notes stay while
             // the XFA does (the refresh above already dropped them when it went).
-            doc.xfa_warnings.retain(|w| !w.starts_with(XFA_REMOVED_PREFIX));
+            doc.xfa_warnings.retain(|w| !matches!(w, crate::XfaNote::Edit(_)));
             note_warnings(&mut doc.xfa_warnings, &removed);
         }
         crate::publish_xfa_warnings(doc);
@@ -752,7 +752,7 @@ impl Session {
                 }
             }
         }
-        note_warnings(&mut info.warnings, &doc.xfa_warnings);
+        note_warnings(&mut info.warnings, &doc.xfa_warnings.iter().map(ToString::to_string).collect::<Vec<_>>());
         // As in `build_document`: the inspection reads only `/Info`, so fields stated only in XMP
         // are filled in again after every full refresh.
         for (field, value) in info_fields(&mut info, &editor.cos) {

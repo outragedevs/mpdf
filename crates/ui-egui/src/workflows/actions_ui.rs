@@ -122,7 +122,8 @@ impl PdfCraftApp {
                     Ok(notes) => {
                         ok += 1;
                         if !notes.is_empty() {
-                            xfa.push(format!("{name}: {}", notes.join(" ")));
+                            let said: Vec<String> = notes.iter().map(crate::xfa_text::step).collect();
+                            xfa.push(format!("{name}: {}", said.join(" ")));
                         }
                     }
                     Err(e) => failed.push(format!("{name}: {}", e)),

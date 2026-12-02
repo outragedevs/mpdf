@@ -254,7 +254,30 @@ fn flattening_that_keeps_the_xfa_says_so_after_the_question() {
     h.get_by_label("Flatten form fields").click();
     h.run_steps(3);
     assert_eq!(xfa(&h), Some(pdfcraft_engine::XfaForm::Static), "the field without an appearance stays, and so does the XFA");
-    h.get_by_label_contains("Flattening kept this form's XFA data");
+    h.get_by_label_contains("The XFA was kept: 1 of the form's own field widget(s) were drawn into the pages; 1 field widget(s) could not be drawn");
+}
+
+/// What the engine says of the XFA is worded in the interface's language: the toast after a
+/// flatten that kept it, and the notes Document Properties lists. What the document itself
+/// recorded (an earlier layout's warnings) stays as the file has it.
+#[test]
+fn the_xfa_notes_are_said_in_german() {
+    if crate::support::skip_without_catalogs("the_xfa_notes_are_said_in_german") {
+        return;
+    }
+    let bytes = String::from_utf8_lossy(&pdfcraft_testkit::xfa::laid_out_form("", &["rows past 500 in the table"]))
+        .replacen("/MK << /BC [0 0 0] >>", "/V (Ada)             ", 1)
+        .into_bytes();
+    let mut h = open_in("de", bytes);
+    assert!(h.state_mut().apply_edit(pdfcraft_engine::Edit::Flatten { comments: false, fields: true }));
+    h.run_steps(3);
+    h.get_by_label_contains("XFA blieb erhalten: 1 eigene Feldelement(e) des Formulars wurden in die Seiten übernommen; 1 Feldelement(e) konnten nicht übernommen werden");
+    h.state_mut().dialog = Some(pdfcraft_ui_egui::Dialog::Properties(pdfcraft_ui_egui::PropsTab::Advanced));
+    h.run_steps(3);
+    assert!(h.query_all_by_label_contains("Hinweise zum XFA-Formular").count() >= 1);
+    h.get_by_label_contains("hat ausgelassen: rows past 500 in the table");
+    assert!(h.query_all_by_label_contains("XFA blieb erhalten").count() >= 1);
+    assert!(h.query_all_by_label_contains("The XFA was kept").next().is_none(), "no English note is shown");
 }
 
 /// What an earlier layout of the form left out shows in the notice bar (the first few) and, with
@@ -266,6 +289,7 @@ fn an_earlier_layouts_warnings_show_in_the_bar_and_document_properties() {
     h.state_mut().dialog = Some(pdfcraft_ui_egui::Dialog::Properties(pdfcraft_ui_egui::PropsTab::Advanced));
     h.run_steps(3);
     assert!(h.query_all_by_label_contains("XFA form notes").count() >= 1);
-    h.get_by_label_contains("An earlier layout of this XFA form left out: rows past 500 in the table");
-    h.get_by_label_contains("This form also holds XFA data, which mPDF does not support: its fields work");
+    h.get_by_label_contains("left out: rows past 500 in the table");
+    // The notice, in the bar and in the list.
+    assert!(h.query_all_by_label_contains("This form also holds XFA data, which mPDF does not support. Its fields work").count() >= 2);
 }

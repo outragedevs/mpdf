@@ -1648,18 +1648,36 @@ fn the_forks_own_strings_are_in_german() {
     assert_eq!(local(Lang::EN, "Behind text and images"), None);
 }
 
+/// `src` with every `tl!(` call's text right after its parenthesis, as rustfmt may break it.
+fn tl_calls_joined(src: &str) -> String {
+    let mut parts = src.split("tl!(");
+    let mut out = parts.next().unwrap_or_default().to_string();
+    for p in parts {
+        out.push_str("tl!(");
+        out.push_str(p.trim_start());
+    }
+    out
+}
+
 /// The notice bar's sentences about XFA forms, which mPDF does not support, what Flatten fields
-/// asks before it bakes an XFA form's fields in, and what an action run says of XFA forms it left
-/// alone, are the texts that have German here.
+/// asks before it bakes an XFA form's fields in, and what the desktop says of the engine's XFA
+/// notes (Document Properties, the flatten toast, an action run's summary), are the texts that
+/// have German here.
 #[test]
 fn the_xfa_notices_are_in_german() {
-    let shown =
-        [include_str!("../canvas/bars.rs"), include_str!("../dialogs.rs"), include_str!("../workflows/actions_ui.rs"), include_str!("../editing.rs")];
+    let shown = [
+        include_str!("../canvas/bars.rs"),
+        include_str!("../dialogs.rs"),
+        include_str!("../workflows/actions_ui.rs"),
+        include_str!("../editing.rs"),
+        include_str!("../xfa_text.rs"),
+    ]
+    .map(tl_calls_joined);
     let said: Vec<_> = LOCAL_DE.iter().filter(|(english, _)| english.contains("XFA")).collect();
-    assert_eq!(said.len(), 10);
+    assert_eq!(said.len(), 20);
     for (english, german) in said {
         assert!(
-            shown.iter().any(|s| s.contains(&format!("tl!(\"{english}\")"))),
+            shown.iter().any(|s| s.contains(&format!("tl!(\"{english}\""))),
             "the interface shows another text than the one translated: {english}"
         );
         assert!(german.contains("XFA"), "{german}");
@@ -1668,6 +1686,20 @@ fn the_xfa_notices_are_in_german() {
     let de = Lang::from_code("de").expect("de registered");
     for (english, german) in LOCAL_DE.iter().filter(|(english, _)| english.contains("XFA")) {
         assert_eq!(local(de, english), Some(*german));
+    }
+}
+
+/// Every text the desktop puts the engine's XFA notes into words with has German here, those
+/// without "XFA" in them too (the parts of a kept flatten's note, the reasons it gives); the
+/// engine's English is never shown in their place.
+#[test]
+fn every_xfa_note_text_has_german_here() {
+    let src = tl_calls_joined(include_str!("../xfa_text.rs"));
+    let texts: Vec<&str> = src.split("tl!(\"").skip(1).filter_map(|call| call.split('"').next()).filter(|t| !t.is_empty()).collect();
+    assert_eq!(texts.len(), 24, "{texts:?}");
+    for text in texts {
+        // `tl!(s.step)` names an action step, which the catalogs translate.
+        assert!(LOCAL_DE.iter().any(|(english, _)| *english == text), "no German for: {text}");
     }
 }
 

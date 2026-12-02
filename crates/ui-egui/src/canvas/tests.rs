@@ -2310,6 +2310,39 @@ fn a_cut_page_is_named_beside_an_xfa_form_notice() {
     h.get_by_label_contains("This form also holds XFA data");
 }
 
+/// A signed XFA form, or one whose file changed on disk, still says it is an XFA form: the
+/// signature status and the file's question take the notice bar's place, the XFA notice shows
+/// beside them (filling a signed static form changes only its AcroForm).
+#[test]
+fn the_xfa_notice_shows_beside_the_signature_status_and_a_changed_file() {
+    use egui_kittest::kittest::Queryable;
+
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = PdfCraftApp::new();
+    let bytes = pdfcraft_testkit::xfa::static_form("<form1><page1><name>Ada</name></page1></form1>");
+    app.open_bytes("form.pdf", None, bytes).unwrap();
+    let mut fonts = false;
+    let signed = Some(("circle-check", Color32::GREEN, "Signed and all signatures are valid.", String::new()));
+    let mut h = egui_kittest::Harness::builder().with_size(vec2(1400.0, 400.0)).build_ui_state(
+        move |ui, app: &mut PdfCraftApp| {
+            if !std::mem::replace(&mut fonts, true) {
+                ui.ctx().set_fonts(crate::theme::font_definitions());
+            }
+            let t = Tokens::get(ui.ctx());
+            let Some(doc) = app.session.get(app.views[0].id) else { return };
+            notices(&mut app.views[0], doc, false, false, false, signed.clone(), ui, &t);
+        },
+        app,
+    );
+    h.run_steps(2);
+    h.get_by_label_contains("Signed and all signatures are valid.");
+    h.get_by_label_contains("This form also holds XFA data");
+    h.state_mut().views[0].disk_changed = true;
+    h.run_steps(2);
+    h.get_by_label_contains("This file changed on disk.");
+    h.get_by_label_contains("This form also holds XFA data");
+}
+
 /// Dismissing another notice doesn't hide a page found cut later (#623), and dismissing the
 /// cut-page notice lasts until another page is found cut (review on #2113).
 #[test]

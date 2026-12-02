@@ -249,7 +249,7 @@ pub(crate) struct EditCtx {
     pub(crate) js: Option<js::JsRunner>,
     defer_reset_callbacks: bool,
     /// The edit took the XFA out of the form: what went with it, for the document's warnings.
-    pub(crate) xfa_removed: Vec<String>,
+    pub(crate) xfa_removed: Vec<crate::XfaEdit>,
     /// Whether the viewer highlights form fields, for `app.runtimeHighlight`.
     pub(crate) highlight: bool,
     pub(crate) date: Option<String>,
@@ -974,10 +974,7 @@ pub(crate) fn run_edit(doc: &mut pdfcraft_cos::Document, edit: &Edit, cx: &mut E
             cx.redaction_identification = report.identification;
             if report.xfa_removed {
                 // Redaction takes an XFA form's packets out (they mirror the redacted values).
-                cx.xfa_removed.push(
-                    "Applying redactions took the XFA out of the form: its packets and the form's XFA data are gone, and any values in that data that differed from the visible fields are lost"
-                        .into(),
-                );
+                cx.xfa_removed.push(crate::XfaEdit::RedactionTookOut);
             }
         }
         Edit::ClearRedactions => {
@@ -1145,10 +1142,7 @@ fn run_batch(doc: &mut pdfcraft_cos::Document, edits: &[Edit], cx: &mut EditCtx)
 /// XFA form out with the AcroForm (`had_xfa`): its XFA data went with it.
 fn note_form_removed(doc: &pdfcraft_cos::Document, cx: &mut EditCtx, had_xfa: bool) {
     if had_xfa && pdfcraft_forms::xfa::xfa_shape(doc).is_none() {
-        cx.xfa_removed.push(
-            "Removing the form fields took the XFA out of the form: the form's XFA data is gone, and any values in it that differed from the visible fields are lost"
-                .into(),
-        );
+        cx.xfa_removed.push(crate::XfaEdit::FormFieldsTookOut);
     }
 }
 
@@ -1165,33 +1159,28 @@ fn own_widgets(doc: &pdfcraft_cos::Document) -> std::collections::HashSet<pdfcra
 /// removed with nothing to draw (empty, without an appearance), and widgets still there (a value
 /// but no appearance to draw it with; `own_left` of them the form's own), then why the XFA
 /// stayed. `may_strip`: the XFA could have gone at all.
-fn kept_xfa_note(done: &pdfcraft_edit::Flattened, own_drawn: usize, own_left: usize, may_strip: bool, doc: &pdfcraft_cos::Document) -> String {
-    let fallback_drawn = done.widgets_drawn.len().saturating_sub(own_drawn);
-    let left = pdfcraft_forms::fields(doc).iter().map(|f| f.widgets.len()).sum::<usize>();
-    let mut parts = Vec::new();
-    if own_drawn > 0 {
-        parts.push(format!("{own_drawn} of the form's own field widget(s) were drawn into the pages"));
-    }
-    if fallback_drawn > 0 {
-        parts.push(format!("{fallback_drawn} fallback field widget(s) were drawn into the pages"));
-    }
-    if !done.widgets_removed.is_empty() {
-        parts.push(format!("{} empty field widget(s) without an appearance were removed, with nothing to draw", done.widgets_removed.len()));
-    }
-    if left > 0 {
-        parts.push(format!("{left} field widget(s) could not be drawn (a value but no usable appearance) and are still fields"));
-    }
-    if parts.is_empty() {
-        parts.push("no field was flattened".into());
-    }
+fn kept_xfa_note(
+    done: &pdfcraft_edit::Flattened,
+    own_drawn: usize,
+    own_left: usize,
+    may_strip: bool,
+    doc: &pdfcraft_cos::Document,
+) -> crate::XfaEdit {
+    use crate::KeptWhy;
     let why = if own_left > 0 {
-        "some of the form's own fields are still there, and other viewers show its XFA data for them"
+        KeptWhy::OwnFieldsLeft
     } else if !may_strip && crate::xfa_form_of(doc).is_some_and(|k| k != crate::XfaForm::Static) {
-        "the fields only its XFA template holds were not baked in, and a viewer that reads XFA still lays them out"
+        KeptWhy::TemplateOnly
     } else if !may_strip {
-        "the form has no fields of its own in its AcroForm whose flattening could stand in for its XFA"
+        KeptWhy::NoOwnFields
     } else {
-        "none of the form's own fields was drawn into the pages"
+        KeptWhy::NoneDrawn
     };
-    format!("The XFA was kept: {}; {why}", parts.join("; "))
+    crate::XfaEdit::Kept {
+        own_drawn,
+        fallback_drawn: done.widgets_drawn.len().saturating_sub(own_drawn),
+        removed: done.widgets_removed.len(),
+        left: pdfcraft_forms::fields(doc).iter().map(|f| f.widgets.len()).sum::<usize>(),
+        why,
+    }
 }

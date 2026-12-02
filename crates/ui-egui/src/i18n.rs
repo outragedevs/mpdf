@@ -732,10 +732,6 @@ const LOCAL_DE: &[(&str, &str)] = &[
     ("An earlier layout of this form left out: {list}", "Ein früheres Layout dieses Formulars hat ausgelassen: {list}"),
     ("; what happened to the XFA forms: {list}", "; was mit den XFA-Formularen geschah: {list}"),
     (
-        "Flattening kept this form's XFA data. What it did: {note}",
-        "Beim Reduzieren blieben die XFA-Daten dieses Formulars erhalten. Was geschah: {note}",
-    ),
-    (
         "The document changed while Flatten fields was asking, so nothing was flattened. Choose Flatten fields again.",
         "Das Dokument hat sich während der Rückfrage zum Reduzieren geändert, daher wurde nichts reduziert. Wählen Sie „Felder reduzieren“ erneut.",
     ),
@@ -751,6 +747,65 @@ const LOCAL_DE: &[(&str, &str)] = &[
         "Only this dynamic XFA form's fallback fields are baked in. Fields only its XFA template holds stay, as does its XFA data.",
         "Nur die Ersatzfelder dieses dynamischen XFA-Formulars werden übernommen. Felder, die nur in der XFA-Vorlage stehen, bleiben erhalten, ebenso die XFA-Daten.",
     ),
+    (
+        "The XFA was taken out of the form: its packets are gone from the saved file",
+        "XFA wurde aus dem Formular entfernt: Seine Pakete sind nicht mehr in der gespeicherten Datei",
+    ),
+    (
+        "The XFA was taken out of the form: its {names} packet(s) are gone from the saved file",
+        "XFA wurde aus dem Formular entfernt: Seine Pakete {names} sind nicht mehr in der gespeicherten Datei",
+    ),
+    ("{names} and {n} more", "{names} und {n} weitere"),
+    (
+        "The form's XFA data is gone with them: any values in it that differed from the visible fields are lost",
+        "Die XFA-Daten des Formulars sind mit ihnen entfernt: Werte darin, die von den sichtbaren Feldern abwichen, sind verloren",
+    ),
+    (
+        "{buttons} button(s) that ran XFA scripts and {images} image field(s) do nothing now",
+        "{buttons} Schaltfläche(n), die XFA-Skripte ausführten, und {images} Bildfeld(er) sind jetzt ohne Funktion",
+    ),
+    ("Kept as laid out: {item}", "So belassen, wie es angeordnet war: {item}"),
+    (
+        "Adobe Reader extended features were removed (changing the form voids them)",
+        "Die erweiterten Funktionen für Adobe Reader wurden entfernt (eine Änderung des Formulars macht sie ungültig)",
+    ),
+    (
+        "Applying redactions took the XFA out of the form: its packets and the form's XFA data are gone, and any values in that data that differed from the visible fields are lost",
+        "Beim Anwenden der Schwärzungen wurde XFA aus dem Formular entfernt: Seine Pakete und die XFA-Daten des Formulars sind entfernt, und Werte in diesen Daten, die von den sichtbaren Feldern abwichen, sind verloren",
+    ),
+    (
+        "Removing the form fields took the XFA out of the form: the form's XFA data is gone, and any values in it that differed from the visible fields are lost",
+        "Beim Entfernen der Formularfelder wurde XFA aus dem Formular entfernt: Die XFA-Daten des Formulars sind entfernt, und Werte darin, die von den sichtbaren Feldern abwichen, sind verloren",
+    ),
+    (
+        "skipped: this is an XFA form, and flattening its fields would remove its XFA data and lose any values in it that differ from the visible fields (Flatten form fields on the open document asks first)",
+        "übersprungen: Dies ist ein XFA-Formular; das Reduzieren seiner Felder würde seine XFA-Daten entfernen, und Werte darin, die von den sichtbaren Feldern abweichen, gingen verloren (beim geöffneten Dokument fragt „Formularfelder reduzieren“ vorher nach)",
+    ),
+    ("The XFA was kept: {parts}; {why}", "XFA blieb erhalten: {parts}; {why}"),
+    ("{n} of the form's own field widget(s) were drawn into the pages", "{n} eigene Feldelement(e) des Formulars wurden in die Seiten übernommen"),
+    ("{n} fallback field widget(s) were drawn into the pages", "{n} Ersatzfeldelement(e) wurden in die Seiten übernommen"),
+    (
+        "{n} empty field widget(s) without an appearance were removed, with nothing to draw",
+        "{n} leere Feldelement(e) ohne Darstellung wurden entfernt, ohne dass etwas zu übernehmen war",
+    ),
+    (
+        "{n} field widget(s) could not be drawn (a value but no usable appearance) and are still fields",
+        "{n} Feldelement(e) konnten nicht übernommen werden (ein Wert, aber keine verwendbare Darstellung) und bleiben Felder",
+    ),
+    ("no field was flattened", "kein Feld wurde reduziert"),
+    (
+        "some of the form's own fields are still there, and other viewers show its XFA data for them",
+        "einige eigene Felder des Formulars sind noch vorhanden, und andere Programme zeigen für sie seine XFA-Daten an",
+    ),
+    (
+        "the fields only its XFA template holds were not baked in, and a viewer that reads XFA still lays them out",
+        "die Felder, die nur in seiner XFA-Vorlage stehen, wurden nicht übernommen, und ein Programm, das XFA liest, ordnet sie weiterhin an",
+    ),
+    (
+        "the form has no fields of its own in its AcroForm whose flattening could stand in for its XFA",
+        "das Formular hat in seinem AcroForm keine eigenen Felder, deren Reduzieren XFA ersetzen könnte",
+    ),
+    ("none of the form's own fields was drawn into the pages", "keines der eigenen Felder des Formulars wurde in die Seiten übernommen"),
 ];
 
 /// This fork's own translation of `s`, for a string the catalogs returned untranslated.

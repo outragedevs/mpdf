@@ -13,6 +13,12 @@ be fixed to stay safe.
 
 - It opens as the file is; nothing is laid out and nothing runs. A notice says that XFA forms are
   not supported (the notice bar, in German too, Document Properties, `doc_info` `xfa_warnings`).
+  The notice shows beside the bars that take the notice bar's place (a signature's status, a
+  file changed on disk): filling a signed static form changes only its AcroForm.
+- The engine's XFA notes are typed (`pdfcraft_engine::XfaNote`, `XfaEdit`): the tools and the
+  command line read their English `Display` form, and the desktop words them in its own language
+  (`crates/ui-egui/src/xfa_text.rs`, German in `LOCAL_DE`). Text the document supplies (packet
+  names, what an earlier layout left out) is passed on as it is.
 - One classification, `pdfcraft_engine::XfaForm`, decides what the notice bar, Document
   Properties, `doc_info` and `mpdf-cli info` call the form: `static` (the pages are the form:
   AcroForm fields of its own, or Designer's `dynamicRender` forbidden), `dynamic` (a dynamic form
@@ -45,7 +51,9 @@ be fixed to stay safe.
   when stored indirectly (`pdfcraft_forms::xfa::xfa_packets`). Flattening decides afterwards, from what
   the flattener reports it drew (`pdfcraft_edit::flatten_counted`): the XFA goes only when at
   least one of those own fields was drawn into the page and none was left behind; otherwise it
-  stays and the note counts what was drawn, removed and left. Applying redactions, sanitizing and
+  stays and the note counts what was drawn, removed and left. A widget whose field has a value
+  but whose appearance can't be drawn (none, or a missing or degenerate `/BBox`) stays a field
+  and counts as left; only a widget without a value goes without drawing. Applying redactions, sanitizing and
   removing the form fields as hidden information say the XFA loss in their desktop summary. The function is `pdfcraft_forms::xfa::strip`.
 - Files an earlier PdfCraft laid out keep their pages and fields; the forms layer still reads the
   private keys it wrote there (round check boxes, date fields, image buttons), and `strip` removes

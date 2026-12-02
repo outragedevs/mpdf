@@ -71,6 +71,7 @@ pub mod text_script;
 pub mod text_style_bookmarks;
 pub mod word_count;
 mod xfa_form;
+mod xfa_note;
 
 use std::sync::Arc;
 
@@ -183,7 +184,8 @@ use test_hooks::{
 };
 pub(crate) use xfa_form::note_warnings;
 pub use xfa_form::{XFA_DATA_LOSS_WARNING, XFA_DYNAMIC_NOTICE, XFA_PLACEHOLDER_NOTICE, XFA_STATIC_NOTICE, XfaFlatten, XfaForm};
-use xfa_form::{XFA_REMOVED_PREFIX, open_xfa, publish_xfa_warnings, strip_xfa, sync_xfa_state, xfa_form_of};
+use xfa_form::{open_xfa, publish_xfa_warnings, strip_xfa, sync_xfa_state, xfa_form_of};
+pub use xfa_note::{KeptWhy, XfaEdit, XfaNote, XfaStep};
 
 mod clock;
 mod doc_state;

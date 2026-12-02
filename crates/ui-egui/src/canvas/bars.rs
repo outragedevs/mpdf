@@ -100,6 +100,8 @@ pub(super) fn notices(
                 });
             });
         });
+        // An XFA form still says it is one while the file's question waits.
+        xfa_beside(view, doc, ui, t);
         return reload.then_some(Notice::Reload);
     }
     // A historical snapshot (View signed version / View revision): what it is, above the
@@ -164,6 +166,8 @@ pub(super) fn notices(
         }
     }
     if let Some((icon, color, template, arg)) = signed {
+        // A signed XFA form still says it is one: filling it changes only its AcroForm.
+        xfa_beside(view, doc, ui, t);
         let mut open = false;
         notice_bar(ui, t, icon, color, crate::i18n::fmt(tl!(template), &[("by", &arg)]), |ui| {
             if crate::widgets::pill_button(ui, tl!("Signature panel"), false).clicked() {
@@ -180,41 +184,7 @@ pub(super) fn notices(
     let mut hide_secured = false;
     let mut open_repairs = false;
     let mut toggled = None;
-    // What the document is as a form, if it is one: what the bar says first, secured or not. An
-    // XFA form is not supported: a dynamic one shows the file's placeholder page or its fallback
-    // AcroForm, a static one fills as an ordinary form while its XFA data stays as it was.
-    let form = match doc.xfa_form() {
-        Some(pdfcraft_engine::XfaForm::Placeholder) => Some((
-            "triangle-alert",
-            tl!("This is a dynamic XFA form. mPDF does not support XFA forms, so what you see is the file's placeholder page.").to_string(),
-            false,
-        )),
-        Some(pdfcraft_engine::XfaForm::Dynamic) => Some((
-            "triangle-alert",
-            tl!("This is a dynamic XFA form. mPDF does not support XFA forms, so what you see is the file's fallback form: pages and fields only its XFA template holds are missing.").to_string(),
-            true,
-        )),
-        Some(pdfcraft_engine::XfaForm::Static) => Some((
-            "text-cursor-input",
-            tl!("This form also holds XFA data, which mPDF does not support. Its fields work as an ordinary form; other viewers may show the XFA data instead of what you fill in.").to_string(),
-            // A static form whose pages alone are the form has no fields to highlight.
-            !info.fields.is_empty(),
-        )),
-        None => None,
-    };
-    // What an earlier PdfCraft layout of the form recorded it left out: the first few, after the
-    // notice (Document Properties lists them all).
-    let form = form.map(|(icon, text, fields)| {
-        let left_out: Vec<&str> = doc.xfa_layout_warnings().collect();
-        if left_out.is_empty() {
-            return (icon, text, fields);
-        }
-        let mut list = left_out.iter().take(3).copied().collect::<Vec<_>>().join("; ");
-        if left_out.len() > 3 {
-            list.push_str("; …");
-        }
-        (icon, format!("{text} {}", crate::i18n::fmt(tl!("An earlier layout of this form left out: {list}"), &[("list", &list)])), fields)
-    });
+    let form = xfa_bar(doc);
     let form = if form.is_some() {
         form
     } else if info.fields.iter().any(|f| f.kind != pdfcraft_render::FieldKind::PushButton) {
@@ -279,6 +249,50 @@ pub(super) fn notices(
         return Some(Notice::HideSecured);
     }
     open_security.then_some(Notice::Security).or(toggled)
+}
+
+/// The XFA form's notice in a bar of its own, beside a bar that takes the notice bar's place (the
+/// signature status, a file changed on disk): what mPDF does not support is said whatever else
+/// is. Dismissing it is dismissing the document's notice.
+fn xfa_beside(view: &mut DocView, doc: &pdfcraft_engine::Document, ui: &mut egui::Ui, t: &Tokens) {
+    if view.notice_dismissed {
+        return;
+    }
+    let Some((icon, text, _)) = xfa_bar(doc) else { return };
+    notice_bar(ui, t, icon, t.accent_text, text, |ui| {
+        if icons::button(ui, "x", 22.0, false, tl!("Dismiss")).clicked() {
+            view.notice_dismissed = true;
+        }
+    });
+}
+
+/// What the notice bar says of the document's XFA form, if it has one: an icon, the sentence
+/// (with the first few things an earlier layout left out) and whether the form has fields to
+/// highlight. Shown whatever else the bar shows (a signature's status too).
+fn xfa_bar(doc: &pdfcraft_engine::Document) -> Option<(&'static str, String, bool)> {
+    // What the document is as a form, if it is one: what the bar says first, secured or not. An
+    // XFA form is not supported: a dynamic one shows the file's placeholder page or its fallback
+    // AcroForm, a static one fills as an ordinary form while its XFA data stays as it was.
+    let form = doc.xfa_form().map(|form| {
+        let icon = if form == pdfcraft_engine::XfaForm::Static { "text-cursor-input" } else { "triangle-alert" };
+        // A placeholder page has no fields; a static form whose pages alone are the form has
+        // none to highlight either.
+        let fields = form != pdfcraft_engine::XfaForm::Placeholder && !doc.info.fields.is_empty();
+        (icon, crate::xfa_text::notice(form).to_string(), fields)
+    });
+    // What an earlier PdfCraft layout of the form recorded it left out: the first few, after the
+    // notice (Document Properties lists them all).
+    form.map(|(icon, text, fields)| {
+        let left_out: Vec<&str> = doc.xfa_layout_warnings().collect();
+        if left_out.is_empty() {
+            return (icon, text, fields);
+        }
+        let mut list = left_out.iter().take(3).copied().collect::<Vec<_>>().join("; ");
+        if left_out.len() > 3 {
+            list.push_str("; …");
+        }
+        (icon, format!("{text} {}", crate::xfa_text::layout_left_out(&list)), fields)
+    })
 }
 
 /// The bar naming the pages whose content was cut at the renderer's limits (#623).
