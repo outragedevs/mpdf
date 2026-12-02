@@ -727,6 +727,7 @@ const LOCAL_DE: &[(&str, &str)] = &[
         "dieser Dateityp lässt sich nicht umwandeln; verwenden Sie ein PDF, ein PNG-, JPEG-, TIFF- oder BMP-Bild oder eine .txt-Datei",
     ),
     ("Couldn't use {name}: {why}", "{name} konnte nicht verwendet werden: {why}"),
+    ("{name}: use a PNG, JPEG, TIFF or BMP image", "{name}: Verwenden Sie ein PNG-, JPEG-, TIFF- oder BMP-Bild"),
     ("; skipped: {list}", "; übersprungen: {list}"),
     ("This action has no steps to run.", "Diese Aktion hat keine Schritte, die ausgeführt werden können."),
 ];

@@ -22,6 +22,10 @@ pub enum CreateError {
     Image(String, String),
     #[error("{0}")]
     Invalid(String),
+    /// The file (named) is no image Create embeds; its own variant, so the interface says it in
+    /// its language.
+    #[error("{0}: use a PNG, JPEG, TIFF or BMP image")]
+    Unsupported(String),
 }
 
 /// US Letter in points.
@@ -852,7 +856,7 @@ fn embed(name: &str, bytes: &[u8], wanted: usize) -> Result<Vec<Embedded>, Creat
     } else if bytes.starts_with(b"BM") {
         Ok(vec![decoded(name, &pdfcraft_xfa::image::bmp_with_pixel_offset(bytes), craft_image_codecs::Format::Bmp)?])
     } else {
-        Err(CreateError::Image(name.into(), "use a PNG, JPEG, TIFF or BMP image".into()))
+        Err(CreateError::Unsupported(name.into()))
     }
 }
 

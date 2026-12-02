@@ -69,8 +69,9 @@ pub(crate) fn check(tool: &str, args: &mut Map<String, Value>) -> Result<bool, T
     let mut removed = false;
     for r in RETIRED.iter().filter(|r| r.tools.contains(&tool)) {
         let Some(value) = args.get(r.arg) else { continue };
-        // As before the removal, a value is matched whatever its case ("OCRS").
-        if value.as_str().is_some_and(|v| r.still.iter().any(|s| v.eq_ignore_ascii_case(s))) {
+        // Read as the tools read it before the removal: spaces around it trimmed, any case
+        // (" OCRS ").
+        if value.as_str().is_some_and(|v| r.still.iter().any(|s| v.trim().eq_ignore_ascii_case(s))) {
             args.remove(r.arg);
             removed = true;
             continue;
@@ -97,13 +98,13 @@ mod tests {
     /// argument is refused; other tools and arguments are untouched.
     #[test]
     fn removed_arguments_are_refused_unless_they_ask_for_what_stays() {
-        for engine in ["ocrs", "OCRS", "Ocrs"] {
+        for engine in ["ocrs", "OCRS", "Ocrs", " OCRS ", "\tocrs\n"] {
             let mut args = json!({"doc": 1, "engine": engine}).as_object().cloned().unwrap_or_default();
             assert!(matches!(check("ocr_recognize", &mut args), Ok(true)));
             assert!(!args.contains_key("engine"));
         }
         // Automatic used Tesseract as a checker: refused, saying so.
-        let mut args = json!({"engine": "auto"}).as_object().cloned().unwrap_or_default();
+        let mut args = json!({"engine": " Auto "}).as_object().cloned().unwrap_or_default();
         assert!(matches!(check("ocr_recognize", &mut args), Err(crate::ToolError::InvalidArgs(m)) if m.contains("Automatic")));
         let mut args = json!({"engine": "tesseract"}).as_object().cloned().unwrap_or_default();
         assert!(check("ocr_recognize_files", &mut args).is_err());

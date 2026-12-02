@@ -389,3 +389,20 @@ fn a_blank_page_is_on_the_system_regions_paper() {
         );
     }
 }
+
+/// Create a PDF from an image mPDF doesn't embed (a GIF, as `--create-images` passes it) says
+/// which images it takes, from a typed error the interface words in its own language.
+#[test]
+fn creating_from_an_unsupported_image_names_the_images_that_work() {
+    let mut app = PdfCraftApp::new();
+    app.set_option("language", "en").unwrap();
+    app.create_from_images_with_resolution(vec![("scan.gif".into(), b"GIF89a\x01\x00\x01\x00".to_vec())], pdfcraft_engine::ImageResolution::Embedded);
+    assert!(app.views.is_empty());
+    assert_eq!(app.toast.clone().expect("a notice").0, "Couldn't create a PDF: scan.gif: use a PNG, JPEG, TIFF or BMP image");
+    if crate::support::skip_without_catalogs("creating_from_an_unsupported_image_names_the_images_that_work") {
+        return;
+    }
+    app.set_option("language", "de").unwrap();
+    app.create_from_images_with_resolution(vec![("scan.gif".into(), b"GIF89a\x01\x00\x01\x00".to_vec())], pdfcraft_engine::ImageResolution::Embedded);
+    assert!(app.toast.clone().expect("a notice").0.contains("scan.gif: Verwenden Sie ein PNG-, JPEG-, TIFF- oder BMP-Bild"));
+}

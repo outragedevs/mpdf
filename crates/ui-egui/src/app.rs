@@ -995,6 +995,9 @@ pub(crate) fn edit_error_text(error: &pdfcraft_engine::EditError) -> String {
         pdfcraft_engine::EditError::Unconvertible(name) => {
             i18n::fmt(tl!("Couldn't use {name}: {why}"), &[("name", name), ("why", unconvertible_reason())])
         }
+        pdfcraft_engine::EditError::Create(pdfcraft_engine::CreateError::Unsupported(name)) => {
+            i18n::fmt(tl!("{name}: use a PNG, JPEG, TIFF or BMP image"), &[("name", name)])
+        }
         other => other.to_string(),
     }
 }

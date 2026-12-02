@@ -325,7 +325,8 @@ impl PdfCraftApp {
                         view.pending_text_open = None;
                     }
                 }
-                let message = if matches!(edit, Edit::MoveObjects { .. }) { crate::object_ui::move_error(&e) } else { e.to_string() };
+                let message =
+                    if matches!(edit, Edit::MoveObjects { .. }) { crate::object_ui::move_error(&e) } else { crate::app::edit_error_text(&e) };
                 self.notify_fmt("{label} failed: {e}", &[("label", &crate::i18n::edit_label(&label)), ("e", &message)]);
                 false
             }

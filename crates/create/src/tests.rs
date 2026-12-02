@@ -122,7 +122,7 @@ fn images_become_pages_at_their_resolution() {
     assert_eq!(img(&p[1]).name(b"ColorSpace"), Some(&b"DeviceRGB"[..]));
     let title = doc.resolve(doc.trailer().get(b"Info").unwrap());
     assert_eq!(title.as_dict().unwrap().get(b"Title").unwrap().as_string().unwrap().to_text(), "photo");
-    assert!(matches!(from_images(&[("x.gif".into(), b"GIF89a".to_vec())]), Err(CreateError::Image(..))));
+    assert!(matches!(from_images(&[("x.gif".into(), b"GIF89a".to_vec())]), Err(CreateError::Unsupported(n)) if n == "x.gif"));
 }
 
 #[test]
@@ -364,7 +364,7 @@ fn bmp_and_multi_page_tiff_images() {
     assert_eq!(image_of(&doc, 0).name(b"ColorSpace"), Some(&b"DeviceRGB"[..]));
     assert_eq!(media(&pages(&doc)[1]), [0.0, 0.0, 2.0, 1.0], "4×2 px at 144 dpi");
     assert_eq!(image_of(&doc, 1).name(b"ColorSpace"), Some(&b"DeviceGray"[..]));
-    assert!(matches!(from_images(&[("x.webp".into(), b"RIFF0000WEBP".to_vec())]), Err(CreateError::Image(..))));
+    assert!(matches!(from_images(&[("x.webp".into(), b"RIFF0000WEBP".to_vec())]), Err(CreateError::Unsupported(..))));
 }
 
 /// #4937: a BMP whose header gives the pixel data's offset as 0 is placed as the same image as
