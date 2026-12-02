@@ -60,7 +60,7 @@ pub enum DataError {
     /// writes: it may be the form's own XFA data, exported bare by an earlier version, whose
     /// element names would be taken for field names.
     #[error(
-        "this document is an XFA form, so plain XML is imported into it only inside a <fields> element (as mPDF exports it); this file may be the form's own XFA data and was not imported; nothing was changed"
+        "this document is an XFA form, so plain XML is imported into it only as mPDF's XML export writes it (a <fields> element declaring the xfdf-transition namespace); this file may be the form's own XFA data and was not imported; nothing was changed"
     )]
     XfaFormXml,
     /// Every value the file gave for this document's fields was refused ([`Report::rejected`]):
@@ -123,7 +123,7 @@ pub fn export_data(doc: &Document, format: Format) -> String {
         .collect();
     match format {
         Format::Xml => {
-            let mut out = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<fields xmlns:xfdf=\"http://ns.adobe.com/xfdf-transition/\">\n");
+            let mut out = format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<fields xmlns:xfdf=\"{XML_EXPORT_NS}\">\n");
             for (k, v) in &fields {
                 let tag = xml_name(k);
                 let orig = if tag == *k { String::new() } else { format!(" xfdf:original=\"{}\"", esc(k)) };
@@ -408,9 +408,15 @@ fn is_xfa_data(text: &str) -> bool {
     declared || matches!((root.prefix(), root.local()), ("xdp", "xdp") | ("xfa", "datasets") | ("xfa", "data"))
 }
 
-/// Whether `text`'s root element is `<fields>`, the one plain XML an XFA form takes ([`DataError::XfaFormXml`]).
-fn has_fields_root(text: &str) -> bool {
-    common::parse_form_xml(text).is_ok_and(|root| root.local() == "fields")
+/// The namespace the XML export ([`export_data`], [`Format::Xml`]) declares on its `<fields>`
+/// root, as Acrobat's XML form data does: the mark of a plain XML export.
+const XML_EXPORT_NS: &str = "http://ns.adobe.com/xfdf-transition/";
+
+/// Whether `text` is the plain XML an XFA form takes ([`DataError::XfaFormXml`]): a `<fields>`
+/// root declaring [`XML_EXPORT_NS`], as the XML export writes it. A bare `<fields>` root may be an
+/// XFA data export whose data group was called `fields`, so it is not enough.
+fn is_xml_export(text: &str) -> bool {
+    common::parse_form_xml(text).is_ok_and(|root| root.local() == "fields" && root.ns_decls().any(|(_, uri)| uri == XML_EXPORT_NS))
 }
 
 fn import_into(doc: &mut Document, bytes: &[u8]) -> Result<Report, DataError> {
@@ -422,7 +428,7 @@ fn import_into(doc: &mut Document, bytes: &[u8]) -> Result<Report, DataError> {
         if t.starts_with("<?xml") || t.starts_with("<xfdf") || t.starts_with('<') {
             match import_xfdf(doc, t) {
                 Err(DataError::UnknownFormat) if is_xfa_data(t) => return Err(DataError::XfaData),
-                Err(DataError::UnknownFormat) if pdfcraft_forms::xfa::xfa_shape(doc).is_some() && !has_fields_root(t) => {
+                Err(DataError::UnknownFormat) if pdfcraft_forms::xfa::xfa_shape(doc).is_some() && !is_xml_export(t) => {
                     return Err(DataError::XfaFormXml);
                 }
                 Err(DataError::UnknownFormat) => import_table(doc, t)?,

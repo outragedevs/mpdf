@@ -729,6 +729,10 @@ const LOCAL_DE: &[(&str, &str)] = &[
     ),
     ("Flatten the fields of this XFA form?", "Felder dieses XFA-Formulars reduzieren?"),
     (
+        "Flattening kept this form's XFA data. What it did: {note}",
+        "Beim Reduzieren blieben die XFA-Daten dieses Formulars erhalten. Was geschah: {note}",
+    ),
+    (
         "The document changed while Flatten fields was asking, so nothing was flattened. Choose Flatten fields again.",
         "Das Dokument hat sich während der Rückfrage zum Reduzieren geändert, daher wurde nichts reduziert. Wählen Sie „Felder reduzieren“ erneut.",
     ),

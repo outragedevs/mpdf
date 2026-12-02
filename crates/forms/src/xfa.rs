@@ -7,7 +7,7 @@
 //! on their AcroForm, fields, widgets and layers. The forms layer still reads a few of them
 //! (round check boxes, date fields, image buttons), and [`strip`] removes them all.
 
-use pdfcraft_cos::{CosError, Dict, Document, ObjRef, Object};
+use pdfcraft_cos::{CosError, Dict, Document, ObjRef, Object, PdfString};
 
 /// Private key on fields PdfCraft generated from a template: the template's SOM path.
 pub const SOM_KEY: &[u8] = b"PCSom";
@@ -36,6 +36,13 @@ const MAX_GROUPS_SEARCHED: usize = 10_000;
 
 /// Most field dictionaries walked for their private keys.
 const MAX_STRIP_FIELDS: usize = 1_000_000;
+
+/// Most packet names a strip keeps for its report, and most bytes of them in all.
+pub const MAX_NAMES_KEPT: usize = 64;
+pub const MAX_NAME_BYTES: usize = 4096;
+
+/// Most bytes of one stored layout warning read.
+const MAX_WARNING_BYTES: usize = 512;
 
 /// Most warnings read back from an earlier layout's mark.
 const MAX_LAYOUT_WARNINGS: usize = 100;
@@ -82,8 +89,11 @@ pub const XFA_DATA_GONE: &str = "The form's XFA data is gone with them: any valu
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Stripped {
     /// The packets removed, by name (`template`, `datasets`, `config`, …; `xdp` for a form
-    /// given as one stream).
+    /// given as one stream): at most [`MAX_NAMES_KEPT`] names and [`MAX_NAME_BYTES`] bytes of
+    /// them, the rest counted in `more_packets`.
     pub packets: Vec<String>,
+    /// Named packets removed past what `packets` keeps.
+    pub more_packets: usize,
     /// Buttons whose click ran an XFA script, and image fields an earlier layout made: they do
     /// nothing from now on.
     pub script_buttons: usize,
@@ -107,7 +117,8 @@ impl Stripped {
             out.push(if self.packets.is_empty() {
                 "The XFA was taken out of the form: its packets are gone from the saved file".to_string()
             } else {
-                format!("The XFA was taken out of the form: its {} packet(s) are gone from the saved file", self.packets.join(", "))
+                let more = if self.more_packets > 0 { format!(" and {} more", self.more_packets) } else { String::new() };
+                format!("The XFA was taken out of the form: its {}{more} packet(s) are gone from the saved file", self.packets.join(", "))
             });
             out.push(XFA_DATA_GONE.into());
         }
@@ -140,11 +151,23 @@ pub fn strip(doc: &mut Document) -> Result<Stripped, CosError> {
     let Some(xfa) = acro.get(b"XFA").cloned() else { return Ok(out) };
     out.layout_warnings = layout_warnings(doc, &acro);
     out.xfa_removed = true;
+    // The streams to free, one reference each, and the packet names for the report, bounded:
+    // at most MAX_NAMES_KEPT of them and MAX_NAME_BYTES in all, the rest only counted.
     let mut streams: Vec<ObjRef> = Vec::new();
-    for (name, entry) in xfa_packets(doc, &xfa) {
-        out.packets.extend(name);
-        streams.extend(entry.as_ref().and_then(Object::as_ref));
-    }
+    let mut name_bytes = 0usize;
+    walk_packets(doc, &xfa, |name, entry| {
+        if let Some(name) = name {
+            let fits = out.packets.len() < MAX_NAMES_KEPT && name_bytes.saturating_add(name.len()) <= MAX_NAME_BYTES;
+            if fits {
+                name_bytes += name.len();
+                out.packets.push(PdfString::literal(name.to_vec()).to_text());
+            } else {
+                out.more_packets += 1;
+            }
+        }
+        streams.extend(entry.and_then(Object::as_ref));
+        true
+    });
     for key in [b"XFA".as_slice(), b"NeedsRendering", LAYOUT_KEY, OVERRIDES_KEY] {
         acro.remove(key);
     }
@@ -208,31 +231,45 @@ pub fn strip(doc: &mut Document) -> Result<Stripped, CosError> {
     Ok(out)
 }
 
-/// The packets of an `/XFA` entry, in order: each one's name, resolved when the file stores it as
-/// an indirect string (`xdp` for a form given as one stream, `None` for a stream without a name
-/// before it), and its entry as stored (usually a reference to the packet's stream). The one walk
-/// of the packet array every reader and the strip use.
-pub fn xfa_packets(doc: &Document, xfa: &Object) -> Vec<(Option<String>, Option<Object>)> {
+/// Walk the packets of an `/XFA` entry in order, without collecting them: `visit` gets each
+/// packet's name as stored bytes (resolved when the file stores it as an indirect string; `xdp`
+/// for a form given as one stream; `None` for a stream without a name before it) and its entry as
+/// stored (usually a reference to the packet's stream), and returns whether to go on. Nothing is
+/// copied: one long indirect name that many entries share costs nothing per entry.
+fn walk_packets(doc: &Document, xfa: &Object, mut visit: impl FnMut(Option<&[u8]>, Option<&Object>) -> bool) {
     match &*doc.resolve(xfa) {
         Object::Array(items) => {
-            let mut out = Vec::new();
             let mut i = 0;
             while i < items.len() {
-                let name = items.get(i).and_then(|n| doc.resolve(n).as_string().map(|s| s.to_text()));
-                if name.is_some() {
-                    out.push((name, items.get(i + 1).cloned()));
-                    i += 2;
-                } else {
-                    out.push((None, items.get(i).cloned()));
-                    i += 1;
+                let name_obj = items.get(i).map(|n| doc.resolve(n));
+                let name = name_obj.as_deref().and_then(Object::as_string).map(|s| s.bytes.as_slice());
+                let (entry, step) = if name.is_some() { (items.get(i + 1), 2) } else { (items.get(i), 1) };
+                if !visit(name, entry) {
+                    return;
                 }
+                i += step;
             }
-            out
         }
         // One XML Data Package holding every packet.
-        Object::Stream(_) => vec![(Some("xdp".into()), Some(xfa.clone()))],
-        _ => Vec::new(),
+        Object::Stream(_) => {
+            visit(Some(b"xdp"), Some(xfa));
+        }
+        _ => {}
     }
+}
+
+/// The entry of the first packet of an `/XFA` entry named `name` (its name resolved when stored
+/// indirectly, compared as bytes; `xdp` is the one stream of a form given as one), stopping there.
+pub fn xfa_packet(doc: &Document, xfa: &Object, name: &[u8]) -> Option<Object> {
+    let mut found = None;
+    walk_packets(doc, xfa, |n, entry| {
+        if n == Some(name) {
+            found = entry.cloned();
+            return false;
+        }
+        true
+    });
+    found
 }
 
 /// The warnings an earlier PdfCraft layout recorded in its mark on the AcroForm (what it left
@@ -248,12 +285,16 @@ pub fn stored_layout_warnings(doc: &Document) -> Vec<String> {
 fn layout_warnings(doc: &Document, acro: &Dict) -> Vec<String> {
     let Some(mark) = acro.get(LAYOUT_KEY).map(|m| doc.resolve(m)) else { return Vec::new() };
     let Some(mark) = mark.as_dict() else { return Vec::new() };
-    mark.get(b"Warnings")
-        .map(|w| doc.resolve(w))
-        .and_then(|w| w.as_array().cloned())
-        .unwrap_or_default()
-        .iter()
-        .filter_map(|w| w.as_string().map(|s| s.to_text()))
+    let Some(list) = mark.get(b"Warnings").map(|w| doc.resolve(w)) else { return Vec::new() };
+    let Some(list) = list.as_array() else { return Vec::new() };
+    // Each warning read from at most MAX_WARNING_BYTES of its string: a file can make one long
+    // string many warnings share.
+    list.iter()
+        .filter_map(|w| {
+            let w = doc.resolve(w);
+            let s = w.as_string()?;
+            Some(PdfString::literal(s.bytes.get(..s.bytes.len().min(MAX_WARNING_BYTES)).unwrap_or_default().to_vec()).to_text())
+        })
         .take(MAX_LAYOUT_WARNINGS)
         .collect()
 }
@@ -316,6 +357,39 @@ mod tests {
         let root = doc.root().unwrap();
         let catalog = doc.get(root).as_dict().cloned().unwrap();
         doc.resolve(catalog.get(b"AcroForm").unwrap()).as_dict().cloned().unwrap()
+    }
+
+    /// Many packet entries named by one long indirect string: finding `config` stops at it
+    /// without copying the names before it, and the strip's report keeps at most
+    /// MAX_NAMES_KEPT names and MAX_NAME_BYTES bytes of them, counting the rest.
+    #[test]
+    fn many_entries_sharing_one_long_name_keep_the_report_bounded() {
+        let mut doc = Document::new_empty();
+        let long = doc.add(Object::String(PdfString::literal(vec![b'n'; 100_000])));
+        let stream = doc.add(Object::Stream(Stream::from_raw(Dict::new(), b"<x/>".to_vec())));
+        let config = doc.add(Object::Stream(Stream::from_raw(Dict::new(), b"<config/>".to_vec())));
+        let short = doc.add(Object::String(PdfString::literal(b"datasets".to_vec())));
+        let mut items = Vec::new();
+        for _ in 0..10_000 {
+            items.push(Object::Ref(long));
+            items.push(Object::Ref(stream));
+        }
+        for _ in 0..100 {
+            items.push(Object::Ref(short));
+            items.push(Object::Ref(stream));
+        }
+        items.push(Object::String(PdfString::literal(b"config".to_vec())));
+        items.push(Object::Ref(config));
+        let mut acro = Dict::new();
+        acro.set(b"XFA".to_vec(), Object::Array(items));
+        with_acroform(&mut doc, acro, &[]);
+        let xfa = acroform(&doc).get(b"XFA").cloned().unwrap();
+        assert_eq!(xfa_packet(&doc, &xfa, b"config"), Some(Object::Ref(config)));
+        let out = strip(&mut doc).unwrap();
+        let kept: usize = out.packets.iter().map(String::len).sum();
+        assert!(out.packets.len() <= MAX_NAMES_KEPT && kept <= MAX_NAME_BYTES, "{} names, {kept} bytes", out.packets.len());
+        assert_eq!(out.packets.len() + out.more_packets, 10_101, "every named packet is kept or counted");
+        assert!(out.notes().iter().any(|n| n.contains(" more packet(s) are gone")), "{:?}", out.notes().first());
     }
 
     #[test]

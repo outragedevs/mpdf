@@ -6,6 +6,9 @@ use pdfcraft_platform::staging::{StagingName, staging_suffixes};
 
 use crate::PdfCraftApp;
 
+/// How the engine's note on a flatten that kept the XFA starts.
+const XFA_KEPT: &str = "The XFA was kept: ";
+
 mod close;
 pub(crate) mod loose;
 #[cfg(test)]
@@ -291,12 +294,13 @@ impl PdfCraftApp {
                 // own backdrop stays off, or places applied redactions left holding the removed text
                 // (the Apply redactions dialog then says it after its count): said, not silent.
                 // Before the scripts' output, so an alert they raise still shows.
-                // An edit's XFA notes are not repeated here: Flatten fields asked about them
-                // before, and applying redactions, sanitizing and removing hidden information say
-                // the XFA loss in their own summary (`dialogs::xfa_loss_note`).
-                if let Some(n) =
-                    self.session.get(id).and_then(|d| d.edit_notices.iter().find(|n| !matches!(n, pdfcraft_engine::EditNotice::Xfa(_)))).cloned()
-                {
+                // That an edit took the XFA out is not repeated here: Flatten fields asked about
+                // it before, and applying redactions, sanitizing and removing hidden information
+                // say it in their own summary (`dialogs::xfa_loss_note`). That flattening kept
+                // the XFA (fields it could not flatten, a dynamic form) is said: it may not be
+                // what the question promised.
+                let taken_out = |n: &pdfcraft_engine::EditNotice| matches!(n, pdfcraft_engine::EditNotice::Xfa(note) if !note.starts_with(XFA_KEPT));
+                if let Some(n) = self.session.get(id).and_then(|d| d.edit_notices.iter().find(|n| !taken_out(n))).cloned() {
                     self.notify(match &n {
                         pdfcraft_engine::EditNotice::Undrawn(t) => crate::content_ui::undrawn_message(t),
                         pdfcraft_engine::EditNotice::BackdropsLeftOff { pages } => crate::marks_ui::backdrops_left_off_message(pages),
@@ -305,7 +309,10 @@ impl PdfCraftApp {
                         pdfcraft_engine::EditNotice::RedactionIdentification(id) => {
                             crate::dialogs::identification_note(id).unwrap_or_else(|| n.to_string())
                         }
-                        pdfcraft_engine::EditNotice::Xfa(_) => n.to_string(),
+                        pdfcraft_engine::EditNotice::Xfa(note) => crate::i18n::fmt(
+                            tl!("Flattening kept this form's XFA data. What it did: {note}"),
+                            &[("note", note.strip_prefix(XFA_KEPT).unwrap_or(note))],
+                        ),
                     });
                 }
                 let out = self.session.take_js_output(id);

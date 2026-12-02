@@ -50,9 +50,8 @@ fn config_dynamic_render(cos: &pdfcraft_cos::Document) -> Option<String> {
     let acro = cos.resolve(catalog.as_dict()?.get(b"AcroForm")?);
     let xfa = acro.as_dict()?.get(b"XFA")?.clone();
     // The config packet of an array (its name resolved when indirect), or the one XDP stream.
-    let packets = pdfcraft_forms::xfa::xfa_packets(cos, &xfa);
-    let wanted = if matches!(&*cos.resolve(&xfa), Object::Stream(_)) { "xdp" } else { "config" };
-    let packet = packets.into_iter().find(|(name, _)| name.as_deref() == Some(wanted)).and_then(|(_, entry)| entry)?;
+    let wanted: &[u8] = if matches!(&*cos.resolve(&xfa), Object::Stream(_)) { b"xdp" } else { b"config" };
+    let packet = pdfcraft_forms::xfa::xfa_packet(cos, &xfa, wanted)?;
     let bytes = match &*cos.resolve(&packet) {
         Object::Stream(s) => pdfcraft_render::xfa_config_bytes(&s.raw, s.dict.contains(b"Filter"), |max| s.decoded_within(max).ok())?,
         _ => return None,

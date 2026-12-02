@@ -30,7 +30,8 @@ be fixed to stay safe.
 - Saving keeps every XFA packet as it was (fidelity: unknown data is preserved).
 - Import data refuses an XDP or XFA datasets file with an error before any field changes
   (`pdfcraft_xfdf::DataError::XfaData`): read as plain XML, its element names would be taken
-  for field names.
+  for field names. Into an XFA form, plain XML is taken only as the XML export writes it (a
+  `<fields>` root declaring the xfdf-transition namespace).
 - An Action Wizard run does not flatten a static XFA form's fields (nobody is there to confirm
   the data loss): the step skips the file and the run says so.
 - Only an edit that has to removes the XFA, and says what went: applying redactions

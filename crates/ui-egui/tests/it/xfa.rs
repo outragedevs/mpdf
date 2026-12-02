@@ -239,3 +239,20 @@ fn a_stale_flatten_confirmation_flattens_nothing() {
     h.run_steps(3);
     assert_eq!(xfa(&h), None);
 }
+
+/// When flattening keeps the XFA after the question said it would go (a field with a value but
+/// no appearance stays a field), the desktop says what it actually did.
+#[test]
+fn flattening_that_keeps_the_xfa_says_so_after_the_question() {
+    let bytes = String::from_utf8_lossy(&pdfcraft_testkit::xfa::static_form("<form1/>"))
+        .replacen("/MK << /BC [0 0 0] >>", "/V (Ada)             ", 1)
+        .into_bytes();
+    let mut h = open(bytes);
+    assert!(h.state_mut().execute("form.flatten"));
+    h.run_steps(2);
+    assert!(matches!(h.state().dialog, Some(pdfcraft_ui_egui::Dialog::FlattenXfa { takes_xfa_out: true, .. })));
+    h.get_by_label("Flatten form fields").click();
+    h.run_steps(3);
+    assert_eq!(xfa(&h), Some(pdfcraft_engine::XfaForm::Static), "the field without an appearance stays, and so does the XFA");
+    h.get_by_label_contains("Flattening kept this form's XFA data");
+}

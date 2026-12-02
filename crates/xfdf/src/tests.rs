@@ -2895,9 +2895,10 @@ fn xfa_data_files_are_refused_before_any_field_changes() {
     assert!(values(&doc).iter().any(|(n, v)| n == "Name" && v == &["Bo".to_string()]));
 }
 
-/// Into an XFA form, plain XML is taken only inside `<fields>`, as mPDF exports it: a bare data
-/// node, which an earlier version wrote as the form's XFA data export, is refused before any
-/// field changes. A document without XFA takes it as before.
+/// Into an XFA form, plain XML is taken only as the XML export writes it (`<fields>` declaring
+/// the xfdf-transition namespace): a bare data node or a bare `<fields>`, which an earlier version
+/// could write as the form's XFA data export, is refused before any field changes. A document
+/// without XFA takes either as before.
 #[test]
 fn an_xfa_form_takes_plain_xml_only_inside_fields() {
     let mut doc = blank();
@@ -2912,8 +2913,16 @@ fn an_xfa_form_takes_plain_xml_only_inside_fields() {
     let err = import(&mut doc, b"<form1><Name>Ada</Name></form1>").unwrap_err();
     assert!(matches!(err, DataError::XfaFormXml), "{err}");
     assert_eq!(values(&doc), before, "nothing changed");
-    import(&mut doc, b"<fields><Name>Ada</Name></fields>").unwrap();
+    // A bare <fields> root may be an XFA data export whose data group was called fields.
+    assert!(matches!(import(&mut doc, b"<fields><Name>Ada</Name></fields>").unwrap_err(), DataError::XfaFormXml));
+    assert_eq!(values(&doc), before, "nothing changed");
+    // What the XML export writes is taken.
+    let exported = export_data(&plain, Format::Xml);
+    assert!(exported.contains("xmlns:xfdf=\"http://ns.adobe.com/xfdf-transition/\""), "{exported}");
+    import(&mut doc, br#"<fields xmlns:xfdf="http://ns.adobe.com/xfdf-transition/"><Name>Ada</Name></fields>"#).unwrap();
     assert!(values(&doc).iter().any(|(n, v)| n == "Name" && v == &["Ada".to_string()]));
+    import(&mut plain, b"<fields><Name>Cy</Name></fields>").unwrap();
+    assert!(values(&plain).iter().any(|(n, v)| n == "Name" && v == &["Cy".to_string()]), "no XFA: a bare <fields> as before");
     import(&mut plain, b"<form1><Name>Bo</Name></form1>").unwrap();
     assert!(values(&plain).iter().any(|(n, v)| n == "Name" && v == &["Bo".to_string()]), "no XFA: as before");
 }
