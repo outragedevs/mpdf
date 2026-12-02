@@ -102,7 +102,7 @@ impl PdfCraftApp {
         let javascript = self.session.javascript();
         let work = move || {
             crate::i18n::set_current(lang);
-            let (mut ok, mut failed) = (0, Vec::new());
+            let (mut ok, mut failed, mut xfa_kept) = (0, Vec::new(), Vec::new());
             for (i, (name, bytes)) in files.into_iter().enumerate() {
                 if let Ok(mut s) = p.lock() {
                     s.done = i;
@@ -112,10 +112,17 @@ impl PdfCraftApp {
                     write_result(&dir, &name, &r.bytes).map_err(|e| e.to_string())?;
                     #[cfg(target_arch = "wasm32")]
                     crate::editing::download(&name, &r.bytes)?;
-                    Ok(())
+                    // A Flatten form fields step left a static XFA form alone (no one to ask
+                    // whether its XFA data may go): said in the run's message below.
+                    Ok(r.log.iter().any(|l| l.contains(pdfcraft_engine::actions::XFA_FLATTEN_SKIPPED)))
                 });
                 match r {
-                    Ok(()) => ok += 1,
+                    Ok(skipped) => {
+                        ok += 1;
+                        if skipped {
+                            xfa_kept.push(name.clone());
+                        }
+                    }
                     Err(e) => failed.push(format!("{name}: {}", e)),
                 }
             }
@@ -124,6 +131,12 @@ impl PdfCraftApp {
             let mut msg = format!("{}: {done}", action.name);
             if !failed.is_empty() {
                 msg.push_str(&crate::i18n::fmt(tl!("; failed: {list}"), &[("list", &failed.join("; "))]));
+            }
+            if !xfa_kept.is_empty() {
+                msg.push_str(&crate::i18n::fmt(
+                    tl!("; fields not flattened in these XFA forms, which would lose their XFA data (flatten them in the open document): {list}"),
+                    &[("list", &xfa_kept.join("; "))],
+                ));
             }
             if let Ok(mut s) = p.lock() {
                 s.done = s.total;

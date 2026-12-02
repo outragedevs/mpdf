@@ -1004,7 +1004,7 @@ pub(crate) fn run_edit(doc: &mut pdfcraft_cos::Document, edit: &Edit, cx: &mut E
         }
         Edit::ImportData { name, bytes } => {
             // XFDF, FDF, Acrobat's XML and tables: an XFA form's own data files (an XDP, its
-            // datasets) are not read.
+            // datasets) are refused by the importer before any field changes.
             // A PDF with bytes before its header, within the 1,024 the reader allows, is read
             // as a PDF when it is not a data file. A file the PDF reader cannot open keeps
             // the data importer's error.
@@ -1052,14 +1052,8 @@ pub(crate) fn run_edit(doc: &mut pdfcraft_cos::Document, edit: &Edit, cx: &mut E
             match shape {
                 Some(_) if strippable => strip_xfa(doc, cx)?,
                 Some(_) => {
-                    let baked = before.saturating_sub(pdfcraft_forms::fields(doc).len());
-                    cx.xfa_removed.push(if baked == 0 {
-                        "The XFA was kept: this form's fields are only in its XFA template, so none were baked in".into()
-                    } else {
-                        format!(
-                            "The XFA was kept: {baked} field(s) of this dynamic form's fallback AcroForm were baked into the pages, but the fields only its XFA template holds were not, and a viewer that reads XFA still lays them out"
-                        )
-                    })
+                    let left = pdfcraft_forms::fields(doc).len();
+                    cx.xfa_removed.push(kept_xfa_note(doc, before.saturating_sub(left), left));
                 }
                 None => {}
             }
@@ -1158,4 +1152,23 @@ fn note_form_removed(doc: &pdfcraft_cos::Document, cx: &mut EditCtx, had_xfa: bo
                 .into(),
         );
     }
+}
+
+/// What flattening the fields of an XFA form that keeps its XFA did: `baked` fallback fields went
+/// into the pages, `left` stayed fields (the flattener had no usable appearance to bake), and
+/// the fields only the XFA template holds were never there to bake.
+fn kept_xfa_note(doc: &pdfcraft_cos::Document, baked: usize, left: usize) -> String {
+    let mut note = String::from("The XFA was kept: ");
+    if baked > 0 {
+        note.push_str(&format!("{baked} field(s) of the form's fallback AcroForm were baked into the pages; "));
+    }
+    if left > 0 {
+        note.push_str(&format!("{left} fallback field(s) could not be baked in (no usable appearance) and are still fields; "));
+    }
+    if crate::xfa_form_of(doc) == Some(crate::XfaForm::Static) && baked + left == 0 {
+        note.push_str("this static form has no fields to bake in");
+    } else {
+        note.push_str("the fields only its XFA template holds were not baked in, and a viewer that reads XFA still lays them out");
+    }
+    note
 }

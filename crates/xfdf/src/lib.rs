@@ -52,6 +52,10 @@ pub enum DataError {
     Malformed(String),
     #[error("nothing in the file matches this document")]
     NothingImported,
+    /// The file is an XFA form's own data (an XML Data Package, or its datasets), which mPDF
+    /// does not import: read as ordinary XML, its element names could overwrite fields.
+    #[error("this file is XFA form data (an XDP or XFA datasets), which mPDF does not import; nothing was changed")]
+    XfaData,
     /// Every value the file gave for this document's fields was refused ([`Report::rejected`]):
     /// the names, as the caller wants them said.
     #[error("the form refused every value in the file, so nothing was imported: {0}")]
@@ -386,6 +390,16 @@ pub fn import(doc: &mut Document, bytes: &[u8]) -> Result<Report, DataError> {
     Ok(report)
 }
 
+/// Whether `text`'s root element is an XFA form's data: an XML Data Package (`xdp:xdp`), an XFA
+/// datasets packet (`xfa:datasets`) or its data element (`xfa:data`), by name or by the XDP or
+/// XFA data namespace it declares. Only the root is looked at; what can't be parsed is not.
+fn is_xfa_data(text: &str) -> bool {
+    const NAMESPACES: [&str; 2] = ["http://ns.adobe.com/xdp/", "http://www.xfa.org/schema/xfa-data/"];
+    let Ok(root) = common::parse_form_xml(text) else { return false };
+    let declared = root.ns_decls().any(|(prefix, uri)| prefix == root.prefix() && NAMESPACES.iter().any(|ns| uri.starts_with(ns)));
+    declared || matches!(root.local(), "xdp" | "datasets") || (root.local() == "data" && root.prefix() == "xfa")
+}
+
 fn import_into(doc: &mut Document, bytes: &[u8]) -> Result<Report, DataError> {
     let report = if bytes.starts_with(b"%FDF") {
         import_fdf(doc, bytes)?
@@ -394,6 +408,7 @@ fn import_into(doc: &mut Document, bytes: &[u8]) -> Result<Report, DataError> {
         let t = text.trim_start_matches('\u{feff}').trim_start();
         if t.starts_with("<?xml") || t.starts_with("<xfdf") || t.starts_with('<') {
             match import_xfdf(doc, t) {
+                Err(DataError::UnknownFormat) if is_xfa_data(t) => return Err(DataError::XfaData),
                 Err(DataError::UnknownFormat) => import_table(doc, t)?,
                 other => other?,
             }

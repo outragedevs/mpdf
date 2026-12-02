@@ -1648,13 +1648,14 @@ fn the_forks_own_strings_are_in_german() {
     assert_eq!(local(Lang::EN, "Behind text and images"), None);
 }
 
-/// The notice bar's sentences about XFA forms, which mPDF does not support, and what Flatten
-/// fields asks before it bakes an XFA form's fields in, are the texts that have German here.
+/// The notice bar's sentences about XFA forms, which mPDF does not support, what Flatten fields
+/// asks before it bakes an XFA form's fields in, and what an action run says of XFA forms it left
+/// alone, are the texts that have German here.
 #[test]
 fn the_xfa_notices_are_in_german() {
-    let shown = [include_str!("../canvas/bars.rs"), include_str!("../dialogs.rs")];
+    let shown = [include_str!("../canvas/bars.rs"), include_str!("../dialogs.rs"), include_str!("../workflows/actions_ui.rs")];
     let said: Vec<_> = LOCAL_DE.iter().filter(|(english, _)| english.contains("XFA")).collect();
-    assert_eq!(said.len(), 6);
+    assert_eq!(said.len(), 7);
     for (english, german) in said {
         assert!(
             shown.iter().any(|s| s.contains(&format!("tl!(\"{english}\")"))),

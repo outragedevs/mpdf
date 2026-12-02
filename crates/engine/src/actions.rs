@@ -151,6 +151,9 @@ fn images_refused_note(images: usize) -> Option<String> {
     (images > 0).then(|| format!("Reduce file size: {images} image(s) stayed as they were, past what one run may decode"))
 }
 
+/// What the report says of a Flatten form fields step that left a static XFA form alone.
+pub const XFA_FLATTEN_SKIPPED: &str = "skipped: this is an XFA form, and flattening its fields would remove its XFA data and lose any values in it that differ from the visible fields (Flatten form fields on the open document asks first)";
+
 /// Apply one action step to document `id`, adding what it did to `log`; returns the new
 /// document when the step replaced it.
 fn apply_step(s: &mut Session, id: DocId, step: &Step, log: &mut Vec<String>) -> Result<Option<DocId>, EditError> {
@@ -175,7 +178,16 @@ fn apply_step(s: &mut Session, id: DocId, step: &Step, log: &mut Vec<String>) ->
         Step::RemoveHiddenInformation => Edit::RemoveHidden { which: crate::HIDDEN.to_vec() },
         Step::Sanitize => Edit::Sanitize,
         Step::FlattenComments => Edit::Flatten { comments: true, fields: false },
-        Step::FlattenFields => Edit::Flatten { comments: false, fields: true },
+        Step::FlattenFields => {
+            // Flattening a static XFA form's fields takes its XFA data out, and with it any value
+            // that differs from the visible fields. A batch has no one to ask, so the step skips
+            // such a file and says why; Flatten form fields on the open document asks first.
+            if s.get(id).is_some_and(|d| d.xfa_form() == Some(crate::XfaForm::Static) && !d.form.is_empty()) {
+                log.push(format!("{}: {XFA_FLATTEN_SKIPPED}", step.label()));
+                return Ok(None);
+            }
+            Edit::Flatten { comments: false, fields: true }
+        }
         Step::AddWatermark(t) => {
             Edit::AddWatermark { pages: all, settings: crate::Watermark { text: t.clone(), ..Default::default() }, replace: false, file: None }
         }
@@ -204,7 +216,15 @@ fn apply_step(s: &mut Session, id: DocId, step: &Step, log: &mut Vec<String>) ->
     // published for it: the file would otherwise be passed on without the step it was asked to apply.
     let removes = matches!(step, Step::RemoveHiddenInformation | Step::Sanitize);
     match s.apply(id, edit) {
-        Ok(()) => log.push(step.label().to_string()),
+        Ok(()) => {
+            log.push(step.label().to_string());
+            // What the step did to an XFA form (taken out with the form fields, or kept with
+            // fallback fields baked in) is said in the file's report too.
+            let notes = s
+                .get(id)
+                .map(|d| d.edit_notices.iter().filter(|n| matches!(n, crate::EditNotice::Xfa(_))).map(ToString::to_string).collect::<Vec<_>>());
+            log.extend(notes.unwrap_or_default().into_iter().map(|n| format!("{}: {n}", step.label())));
+        }
         Err(EditError::Redact(pdfcraft_redact::RedactError::NothingToApply)) if removes => log.push(format!("{}: nothing to remove", step.label())),
         Err(EditError::Redact(pdfcraft_redact::RedactError::NothingToApply)) => log.push(format!("{}: nothing to do", step.label())),
         Err(e) => return Err(e),
@@ -223,7 +243,7 @@ pub fn run_on(
     mut progress: impl FnMut(usize, usize),
 ) -> Result<FileResult, String> {
     let mut s = Session::new();
-    // Before the open: open-time (XFA) scripts read it there.
+    // Before the open, where the session reads it.
     s.set_javascript(javascript);
     let mut id = s.open(name, None, bytes, None).map_err(|e| e.to_string())?;
     if let Some(why) = s.get(id).and_then(|d| d.read_only_reason.clone()) {
@@ -252,5 +272,24 @@ mod tests {
         assert_eq!(images_refused_note(0), None);
         assert!(images_refused_note(1).is_some_and(|note| note.contains("1 image(s)")));
         assert!(images_refused_note(3).is_some_and(|note| note.contains("3 image(s)")));
+    }
+
+    /// A Flatten form fields step leaves a static XFA form alone and says why in the file's
+    /// report: no one is there to confirm that its XFA data is lost. An ordinary form flattens.
+    #[test]
+    fn flattening_fields_in_a_batch_skips_a_static_xfa_form_and_says_why() {
+        use std::sync::Arc;
+        let action = super::Action { name: "Flatten".into(), description: String::new(), steps: vec![super::Step::FlattenFields], builtin: false };
+        let xfa = Arc::new(pdfcraft_testkit::xfa::static_form("<form1><page1><name>Ada</name></page1></form1>"));
+        let r = super::run_on(&action, "xfa.pdf", xfa, false, |_, _| {}).unwrap();
+        assert!(r.log.iter().any(|l| l.contains(super::XFA_FLATTEN_SKIPPED)), "{:?}", r.log);
+        let mut s = crate::Session::new();
+        let id = s.open("out.pdf", None, r.bytes, None).unwrap();
+        assert_eq!(s.get(id).unwrap().xfa_form(), Some(crate::XfaForm::Static), "the XFA is kept");
+        assert!(!s.get(id).unwrap().form.is_empty(), "nothing flattened");
+        // A dynamic form keeps its XFA anyway: its fallback fields are baked in, and the report says so.
+        let dynamic = Arc::new(pdfcraft_testkit::xfa::dynamic_form_with_fallback(""));
+        let r = super::run_on(&action, "dynamic.pdf", dynamic, false, |_, _| {}).unwrap();
+        assert!(r.log.iter().any(|l| l.contains("The XFA was kept")), "{:?}", r.log);
     }
 }

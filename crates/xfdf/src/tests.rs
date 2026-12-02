@@ -2869,3 +2869,28 @@ fn unmarked_tables_keep_their_apostrophes() {
         }
     }
 }
+
+/// An XFA form's own data (an XML Data Package, its datasets packet, or the data element alone)
+/// is refused before any field changes: read as ordinary XML its element names would be taken
+/// for field names, so a field called `data` would be overwritten. Plain XML still imports.
+#[test]
+fn xfa_data_files_are_refused_before_any_field_changes() {
+    let mut doc = blank();
+    add_field(&mut doc, 0, [50.0, 500.0, 250.0, 520.0], &NewField::Text { multiline: false }, Some("data")).unwrap();
+    set_value(&mut doc, "data", &FieldValue::Text("kept".into())).unwrap();
+    set_value(&mut doc, "Name", &FieldValue::Text("Ada".into())).unwrap();
+    let before = values(&doc);
+    for file in [
+        r#"<?xml version="1.0"?><xdp:xdp xmlns:xdp="http://ns.adobe.com/xdp/"><xfa:datasets xmlns:xfa="http://www.xfa.org/schema/xfa-data/1.0/"><xfa:data><Name>Bo</Name></xfa:data></xfa:datasets></xdp:xdp>"#,
+        r#"<xfa:datasets xmlns:xfa="http://www.xfa.org/schema/xfa-data/1.0/"><xfa:data><Name>Bo</Name></xfa:data></xfa:datasets>"#,
+        r#"<xfa:data xmlns:xfa="http://www.xfa.org/schema/xfa-data/1.0/"><Name>Bo</Name></xfa:data>"#,
+        r#"<d:root xmlns:d="http://www.xfa.org/schema/xfa-data/1.0/"><data>Bo</data></d:root>"#,
+    ] {
+        let err = import(&mut doc, file.as_bytes()).unwrap_err();
+        assert!(matches!(err, DataError::XfaData), "{file}: {err}");
+        assert!(err.to_string().contains("XFA form data"), "{err}");
+        assert_eq!(values(&doc), before, "nothing changed: {file}");
+    }
+    import(&mut doc, b"<fields><Name>Bo</Name></fields>").unwrap();
+    assert!(values(&doc).iter().any(|(n, v)| n == "Name" && v == &["Bo".to_string()]));
+}

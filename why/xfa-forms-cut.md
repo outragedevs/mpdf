@@ -26,6 +26,11 @@ be fixed to stay safe.
 - What an earlier PdfCraft layout recorded it left out (`/PCXfaLayout /Warnings`) is shown on
   opening.
 - Saving keeps every XFA packet as it was (fidelity: unknown data is preserved).
+- Import data refuses an XDP or XFA datasets file with an error before any field changes
+  (`pdfcraft_xfdf::DataError::XfaData`): read as plain XML, its element names would be taken
+  for field names.
+- An Action Wizard run does not flatten a static XFA form's fields (nobody is there to confirm
+  the data loss): the step skips the file and the run says so.
 - Only an edit that has to removes the XFA, and says what went: applying redactions
   (`pdfcraft_redact`), flattening the fields of a form that has fields of its own, and
   `Edit::XfaToStatic` (`xfa_to_static`). Flattening a dynamic form bakes in its fallback fields,

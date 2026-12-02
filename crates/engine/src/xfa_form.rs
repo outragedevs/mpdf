@@ -389,8 +389,8 @@ mod tests {
         let d = s.get(id).unwrap();
         assert!(d.form.is_empty(), "the fallback field was baked in");
         let w = &d.info.warnings;
-        assert!(w.iter().any(|n| n.contains("1 field(s) of this dynamic form's fallback AcroForm were baked into the pages")), "{w:?}");
-        assert!(!w.iter().any(|n| n.contains("none were baked in")), "{w:?}");
+        assert!(w.iter().any(|n| n.contains("1 field(s) of the form's fallback AcroForm were baked into the pages")), "{w:?}");
+        assert!(!w.iter().any(|n| n.contains("could not be baked in")), "{w:?}");
         assert_eq!(d.xfa_form(), Some(XfaForm::Placeholder));
         assert!(w.iter().any(|n| n == XFA_PLACEHOLDER_NOTICE) && !w.iter().any(|n| n == XFA_DYNAMIC_NOTICE), "the notice follows the form: {w:?}");
         for saved in [s.save_bytes(id).unwrap(), s.save_full_bytes(id).unwrap()] {
@@ -455,6 +455,21 @@ mod tests {
         assert!(said.iter().any(|n| n.starts_with("Removing the form fields took the XFA out")), "{said:?}");
         assert_eq!(s.get(id).unwrap().xfa_form(), None);
         one_source(&s, id);
+    }
+
+    /// A fallback field without an appearance to bake stays a field when the rest is flattened,
+    /// and the result says so rather than calling the form's fields template-only.
+    #[test]
+    fn a_fallback_field_that_cannot_be_baked_in_is_said_to_stay() {
+        let bytes =
+            String::from_utf8_lossy(&pdfcraft_testkit::xfa::dynamic_form_with_fallback("")).replace(" /AP << /N 7 0 R >>", "                   ");
+        let mut s = Session::new().with_clock(|| 1_700_000_000);
+        let id = s.open("no-appearance.pdf", None, Arc::new(bytes.into_bytes()), None).unwrap();
+        assert_eq!(s.get(id).unwrap().xfa_form(), Some(XfaForm::Dynamic));
+        s.apply(id, Edit::Flatten { comments: false, fields: true }).unwrap();
+        assert_eq!(s.get(id).unwrap().form.len(), 1, "the field without an appearance stays a field");
+        let said = xfa_notices(&s, id);
+        assert!(said.iter().any(|n| n.contains("1 fallback field(s) could not be baked in") && !n.contains("were baked into")), "{said:?}");
     }
 
     /// Fallback widgets a dynamic form lists only on its page (not in `/AcroForm /Fields`) are
