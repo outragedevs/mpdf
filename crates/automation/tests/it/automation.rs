@@ -9827,29 +9827,6 @@ fn pdfa_through_tools() {
 }
 
 #[test]
-fn print_readiness_through_tools() {
-    let dir = workdir("print-readiness");
-    let mut a = auto(&dir);
-    let doc = ok(&mut a, "doc_create", json!({ "from": "text", "text": "Proof me" }))["doc"].as_u64().unwrap();
-    let before = ok(&mut a, "doc_info", json!({ "doc": doc }));
-    let r = ok(&mut a, "print_readiness", json!({ "doc": doc }));
-    assert!(r["text"].as_str().unwrap().contains("verification only"), "{r}");
-    assert_eq!(r["pages"].as_array().unwrap().len(), 1, "{r}");
-    assert_eq!(r["pages"][0]["trim_set"], false, "{r}");
-    assert_eq!(r["resolution_unknown"], 0, "{r}");
-    let findings = r["findings"].as_array().unwrap();
-    // A page without a TrimBox is one informational note for the document, not a bleed warning.
-    assert!(!findings.iter().any(|f| f["id"] == "page-bleed"), "{r}");
-    let trim: Vec<_> = findings.iter().filter(|f| f["id"] == "page-trim").collect();
-    assert_eq!(trim.len(), 1, "{r}");
-    assert_eq!(trim[0]["severity"], "info");
-    assert!(trim[0]["page"].is_null(), "{r}");
-    assert_eq!(ok(&mut a, "doc_info", json!({ "doc": doc })), before, "verification doesn't change the document");
-    assert!(a.call("print_readiness", &json!({ "doc": 999 })).is_err());
-    assert!(pdfcraft_automation::tools().iter().any(|t| t.name == "print_readiness" && t.read_only));
-}
-
-#[test]
 fn exporting_to_word_and_rtf() {
     let dir = workdir("office");
     let mut a = auto(&dir);
@@ -12343,84 +12320,6 @@ fn doc_print_a_selected_area() {
             Err(ToolError::InvalidArgs(m)) => assert!(m.contains(why), "{why}: {m}"),
             other => panic!("{why}: {other:?}"),
         }
-    }
-}
-
-/// Printer marks through the tools: added around the trim box (the page widened to make room),
-/// removable by kind.
-#[test]
-fn printer_marks_through_tools() {
-    let dir = workdir("printer-marks");
-    let mut a = auto(&dir);
-    let doc = ok(&mut a, "doc_open", json!({ "path": "a.pdf" }))["doc"].as_u64().unwrap();
-    let width_before = ok(&mut a, "doc_info", json!({ "doc": doc }))["pages"][0]["width"].as_f64().unwrap_or(0.0);
-    let r = ok(&mut a, "doc_printer_marks", json!({ "doc": doc, "pages": [1], "color_bars": false, "line_weight": 0.5 }));
-    assert_eq!(r["undo"], "Add printer marks");
-    let info = ok(&mut a, "doc_info", json!({ "doc": doc }));
-    let width_after = info["pages"][0]["width"].as_f64().unwrap_or(0.0);
-    assert!(width_after > width_before + 70.0 || width_before == 0.0, "widened to make room: {width_before} → {width_after}; {info}");
-    let r = ok(&mut a, "doc_remove_marks", json!({ "doc": doc, "kind": "printer_marks" }));
-    assert_eq!(r["undo"], "Remove printer marks");
-    for bad in [json!({ "line_weight": -1 }), json!({ "line_weight": 0 }), json!({ "line_weight": 10000 }), json!({ "make_room": 1000000 })] {
-        let mut args = bad.clone();
-        args["doc"] = json!(doc);
-        assert!(matches!(a.call("doc_printer_marks", &args), Err(ToolError::Failed(_) | ToolError::InvalidArgs(_))), "{bad}");
-    }
-    assert!(matches!(
-        a.call(
-            "doc_printer_marks",
-            &json!({ "doc": doc, "trim": false, "bleed": false, "registration": false, "color_bars": false, "page_info": false })
-        ),
-        Err(ToolError::Failed(_) | ToolError::InvalidArgs(_))
-    ));
-}
-
-/// Convert colours through the tools: counts, converts, reports nothing to do.
-#[test]
-fn convert_colours_through_tools() {
-    let dir = workdir("convert-colours");
-    let mut a = auto(&dir);
-    let doc = ok(&mut a, "doc_open", json!({ "path": "a.pdf" }))["doc"].as_u64().unwrap();
-    // The fixture sets no colour of its own: nothing to convert yet.
-    let r = ok(&mut a, "doc_convert_colours", json!({ "doc": doc, "to": "gray" }));
-    assert_eq!((r["colours"].as_u64(), r["undo"].is_null()), (Some(0), true), "{r}");
-    // Red text added as page content converts.
-    ok(&mut a, "page_add_text", json!({ "doc": doc, "page": 1, "text": "Red", "at": [20, 20], "color": "#FF0000" }));
-    let r = ok(&mut a, "doc_convert_colours", json!({ "doc": doc, "to": "gray", "pages": [1] }));
-    assert!(r["colours"].as_u64().unwrap_or(0) >= 1 && r["pages"].as_u64() == Some(1), "{r}");
-    assert_eq!(r["undo"], "Convert colours");
-    assert_eq!(r["loses_conformance"], json!([]), "{r}");
-    assert!(matches!(a.call("doc_convert_colours", &json!({ "doc": doc, "to": "lab" })), Err(ToolError::InvalidArgs(_))));
-    // A file that declares a standard is told what it may have lost.
-    ok(&mut a, "pdfa_convert", json!({ "doc": doc, "level": "3b" }));
-    ok(&mut a, "page_add_text", json!({ "doc": doc, "page": 1, "text": "Blue", "at": [20, 40], "color": "#0000FF" }));
-    let r = ok(&mut a, "doc_convert_colours", json!({ "doc": doc, "to": "cmyk", "pages": [1] }));
-    let loses = r["loses_conformance"].as_array().unwrap();
-    assert_eq!(loses[0], "PDF/A-3b", "{r}");
-    assert!(loses[1].as_str().unwrap().starts_with("output intent "), "{r}");
-}
-
-/// Fix hairlines through the tools: counts what changed, and reports zero without an edit.
-#[test]
-fn fix_hairlines_through_tools() {
-    let dir = workdir("hairlines");
-    let mut a = auto(&dir);
-    let doc = ok(&mut a, "doc_open", json!({ "path": "a.pdf" }))["doc"].as_u64().unwrap();
-    // The fixture's text pages have no strokes.
-    let r = ok(&mut a, "doc_fix_hairlines", json!({ "doc": doc }));
-    assert_eq!((r["fixed"].as_u64(), r["undo"].is_null()), (Some(0), true));
-    // A zero-width rule drawn by the page content tools counts as a hairline.
-    ok(&mut a, "comment_add", json!({ "doc": doc, "page": 1, "type": "line", "from": [10, 10], "to": [100, 10], "width": 0 }));
-    let r = ok(&mut a, "doc_fix_hairlines", json!({ "doc": doc, "pages": [1] }));
-    // Comments are annotations, not page content: still nothing in the page's own content.
-    assert_eq!(r["fixed"].as_u64(), Some(0), "{r}");
-    assert_eq!(r["elsewhere"].as_u64(), Some(0), "{r}");
-    for bad in
-        [json!({ "width": 0 }), json!({ "width": -1 }), json!({ "width": 10000 }), json!({ "narrower_than": -1 }), json!({ "narrower_than": 10000 })]
-    {
-        let mut args = bad.clone();
-        args["doc"] = json!(doc);
-        assert!(matches!(a.call("doc_fix_hairlines", &args), Err(ToolError::InvalidArgs(_))), "{bad}");
     }
 }
 

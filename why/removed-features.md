@@ -42,6 +42,11 @@ the automation tools, the tests and the parity claims. Removed so far:
   Combine engines choices, the `engine` and `strategy` tool arguments and `PDFCRAFT_TESSERACT` are
   gone. The built-in ocrs engine reads alone, as it did by default. If another engine is ever
   needed, it is to be attached through an API (owner's note).
+- **Print-production tools.** Fix hairlines, Convert colours, Add printer marks (and Remove
+  printer marks) and the print readiness report are gone, with `doc_fix_hairlines`,
+  `doc_convert_colours`, `doc_printer_marks` and `print_readiness`. Printer marks already in a
+  file stay as page content. Printing in grey still converts the copy sent to the printer
+  (`crates/engine/src/spooler.rs`), so the colour conversion code in `crates/edit` stays for that.
 
 **Why:** every feature is code to review, dependencies to update and behaviour to keep working on
 the office's servers. A feature nobody uses only costs that.

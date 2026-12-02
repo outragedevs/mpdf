@@ -116,7 +116,6 @@ impl PdfCraftApp {
                     "header-footer" => Some(Dialog::Marks(pdfcraft_engine::MarkKind::HeaderFooter)),
                     "watermark" => Some(Dialog::Marks(pdfcraft_engine::MarkKind::Watermark)),
                     "background" => Some(Dialog::Marks(pdfcraft_engine::MarkKind::Background)),
-                    "printer-marks" => Some(Dialog::PrinterMarks),
                     "export-image" => Some(Dialog::Export(export_ui::ExportKind::Image)),
                     "word-count" => Some(Dialog::WordCount),
                     "export-text" => Some(Dialog::Export(export_ui::ExportKind::Text)),
@@ -142,13 +141,6 @@ impl PdfCraftApp {
                         // Same path as the menu, so the page range is seeded.
                         self.execute("page.number");
                         Some(Dialog::NumberPages)
-                    }
-                    "convert-colours" => Some(Dialog::ConvertColours),
-                    "fix-hairlines" => {
-                        // Through the command, so it is refused with no document or none that
-                        // can be modified, as the menu is.
-                        self.execute("prepress.hairlines");
-                        return Ok(());
                     }
                     "page-properties" => {
                         // Same path as the panel, so the selected pages and their order are seeded.
