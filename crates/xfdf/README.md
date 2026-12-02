@@ -64,8 +64,10 @@ including CDATA and character references. Nested-element and XFA interpretation 
 CSV export and spreadsheet merging quote tabs, and import distinguishes quoted tabs from TSV
 delimiters without changing field identities. Automatic detection of externally authored, ambiguous
 tables remains heuristic. Both write a cell that a spreadsheet would run as a formula (`=` or `@`,
-or `+` or `-` when it isn't a plain number) with a leading `'`; CSV import takes off the `'` that
-export added, so exported data imports back unchanged.
+or `+` or `-` when it isn't a plain number) with a leading `'`. An export that guards a cell
+says so in a last column named `#mPDF formula guard` (empty value); CSV and tab-delimited import
+take the `'` off again only in a file with that column, so exported data imports back unchanged and
+a file from anywhere else keeps its own leading apostrophes.
 
 Import replaces comments with the same `/NM` (and drops the replaced comment's pop-up), keeps the
 appearance the file carries or draws one where PdfCraft can, and sets values through the form's own checks (formats,

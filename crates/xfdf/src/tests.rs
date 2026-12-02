@@ -755,25 +755,26 @@ fn csv_exports_preserve_carriage_returns_in_names_and_values() {
 }
 
 /// Export Data as CSV writes a name or value that a spreadsheet would run as a formula with a
-/// leading `'`, by the same rule as Merge Data Files, and Import Data gives it back unchanged.
+/// leading `'`, by the same rule as Merge Data Files, says so in a last column, and Import Data
+/// gives it back unchanged.
 #[test]
 fn exported_csv_cells_never_start_a_formula_and_import_back_unchanged() {
     for (name, value, expected) in [
-        ("Name", "=1+1", "Name\n'=1+1\n"),
-        ("Name", "@SUM(A1:A2)", "Name\n'@SUM(A1:A2)\n"),
-        ("Name", "+1 555 0100", "Name\n'+1 555 0100\n"),
-        ("Name", "-A1", "Name\n'-A1\n"),
-        ("Name", " =1+1", "Name\n' =1+1\n"),
-        ("Name", "\t=1+1", "Name\n\"'\t=1+1\"\n"),
-        ("Name", "\r=1+1", "Name\n\"'\r=1+1\"\n"),
-        ("Name", "=1,2", "Name\n\"'=1,2\"\n"),
-        ("Name", "'=1+1", "Name\n''=1+1\n"),
+        ("Name", "=1+1", "Name,#mPDF formula guard\n'=1+1,\n"),
+        ("Name", "@SUM(A1:A2)", "Name,#mPDF formula guard\n'@SUM(A1:A2),\n"),
+        ("Name", "+1 555 0100", "Name,#mPDF formula guard\n'+1 555 0100,\n"),
+        ("Name", "-A1", "Name,#mPDF formula guard\n'-A1,\n"),
+        ("Name", " =1+1", "Name,#mPDF formula guard\n' =1+1,\n"),
+        ("Name", "\t=1+1", "Name,#mPDF formula guard\n\"'\t=1+1\",\n"),
+        ("Name", "\r=1+1", "Name,#mPDF formula guard\n\"'\r=1+1\",\n"),
+        ("Name", "=1,2", "Name,#mPDF formula guard\n\"'=1,2\",\n"),
+        ("Name", "'=1+1", "Name,#mPDF formula guard\n''=1+1,\n"),
         ("Name", "-12.5", "Name\n-12.5\n"),
         ("Name", "+1", "Name\n+1\n"),
         ("Name", "'-5", "Name\n'-5\n"),
         ("Name", "'plain", "Name\n'plain\n"),
         ("Name", "a=b", "Name\na=b\n"),
-        ("=Name", "Ada", "'=Name\nAda\n"),
+        ("=Name", "Ada", "'=Name,#mPDF formula guard\nAda,\n"),
     ] {
         let mut src = one_field();
         let field = fields(&src)[0].obj;
@@ -2832,4 +2833,39 @@ fn xfdf_annotation_formatting_round_trips_via_shared_grammar() {
     let dst_bs = dst_bs.as_dict().unwrap();
     assert_eq!(dst_bs.name(b"S"), Some(b"D".as_slice()));
     assert_eq!(dst_bs.get(b"W").and_then(|w| dst.resolve(w).as_f64()), Some(2.5));
+}
+
+/// A CSV or tab-delimited file that Export Data didn't mark as guarded is imported as it is:
+/// a leading `'` in front of formula-like text is the file's own (`'@home`), in a value and in a
+/// field name alike. Only a file marked as written with the guard (its last column) has it
+/// taken off again, so mPDF's own exports still come back unchanged.
+#[test]
+fn unmarked_tables_keep_their_apostrophes() {
+    for (what, file) in
+        [("tab-delimited value", "Name\tOther\n'@home\tx\n"), ("CSV value", "Name,Other\n'@home,x\n"), ("one-field text value", "Name\n'@home\n")]
+    {
+        let mut doc = one_field();
+        import(&mut doc, file.as_bytes()).unwrap();
+        assert_eq!(values(&doc), [("Name".to_string(), vec!["'@home".to_string()])], "{what}");
+    }
+    for (what, file) in [("tab-delimited name", "'=Name\tOther\nAda\tx\n"), ("CSV name", "'=Name,Other\nAda,x\n")] {
+        let mut doc = one_field();
+        let field = fields(&doc)[0].obj;
+        doc.update_dict(field, |d| d.set(b"T".to_vec(), PdfString::text("'=Name"))).unwrap();
+        let report = import(&mut doc, file.as_bytes()).unwrap();
+        assert_eq!(report.fields, 1, "{what}: {report:?}");
+        assert_eq!(values(&doc), [("'=Name".to_string(), vec!["Ada".to_string()])], "{what}");
+    }
+    // mPDF's own exports come back unchanged, the file's own apostrophes included.
+    for format in [Format::Csv, Format::Txt] {
+        for value in ["'@home", "=1+1", "plain", "'plain"] {
+            let mut src = one_field();
+            set_value(&mut src, "Name", &FieldValue::Text(value.into())).unwrap();
+            let text = export_data(&src, format);
+            assert_eq!(text.lines().next().is_some_and(|l| l.ends_with(GUARD_MARKER)), value.contains(['=', '@']), "{format:?} {value}: {text:?}");
+            let mut dst = one_field();
+            import(&mut dst, text.as_bytes()).unwrap();
+            assert_eq!(values(&dst), [("Name".to_string(), vec![value.to_string()])], "{format:?} {value}: {text:?}");
+        }
+    }
 }

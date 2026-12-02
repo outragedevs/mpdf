@@ -126,7 +126,9 @@ pub fn export_data(doc: &Document, format: Format) -> String {
             out
         }
         Format::Csv => {
-            // A formula-like cell gets a leading `'`, as in `merge_csv`; import takes it off again.
+            // A formula-like cell gets a leading `'`, as in `merge_csv`; the file says so in a last
+            // column ([`GUARD_MARKER`]), and import takes it off again only then.
+            let fields = guard_marked(fields);
             let q = |s: &str| {
                 let s = if csv_guarded(s) { format!("'{s}") } else { s.to_string() };
                 if s.contains('\t') {
@@ -144,7 +146,8 @@ pub fn export_data(doc: &Document, format: Format) -> String {
             )
         }
         _ => {
-            // A formula-like cell gets a leading `'`, as in CSV; `tab_delimited` takes it off.
+            // A formula-like cell gets a leading `'`, as in CSV, and the file is marked so.
+            let fields = guard_marked(fields);
             let clean = |s: &str| {
                 let s = if csv_guarded(s) { format!("'{s}") } else { s.to_string() };
                 s.replace(['\t', '\n', '\r'], " ")
@@ -156,6 +159,34 @@ pub fn export_data(doc: &Document, format: Format) -> String {
             )
         }
     }
+}
+
+/// The name of the last column of a CSV or tab-delimited export in which some cell has the `'`
+/// that keeps a spreadsheet from running it as a formula ([`csv_guarded`]); its value is empty.
+/// Import takes the `'` off again only in a file with this column, so a file from anywhere else
+/// is read exactly as it is: a leading `'` there (`'@home`) is the file's own. An export with no
+/// such cell has no such column, and is the plain table Acrobat writes.
+pub const GUARD_MARKER: &str = "#mPDF formula guard";
+
+/// `fields` with the [`GUARD_MARKER`] column after them when a name or value of theirs is
+/// written with a guard.
+fn guard_marked(mut fields: Vec<(String, String)>) -> Vec<(String, String)> {
+    if fields.iter().any(|(k, v)| csv_guarded(k) || csv_guarded(v)) {
+        fields.push((GUARD_MARKER.to_string(), String::new()));
+    }
+    fields
+}
+
+/// A table's names and values as Export Data wrote them: with the guard taken off where its last
+/// column is [`GUARD_MARKER`] (and that column left out), else exactly as they are.
+fn unguarded(names: Vec<String>, values: Vec<String>) -> Vec<(String, Vec<String>)> {
+    let marked = names.last().is_some_and(|n| n == GUARD_MARKER);
+    let mut pairs: Vec<(String, String)> = names.into_iter().zip(values).collect();
+    if marked {
+        pairs.retain(|(k, _)| k != GUARD_MARKER);
+    }
+    let cell = |s: String| if marked { csv_text(s) } else { s };
+    pairs.into_iter().map(|(k, v)| (cell(k), vec![cell(v)])).collect()
 }
 
 /// The field values in a form data file (FDF or XFDF) or a filled-in PDF form, in file order.
@@ -251,7 +282,8 @@ fn csv_guarded(s: &str) -> bool {
     runs_as_formula(s.trim_start_matches('\''))
 }
 
-/// A CSV cell's text without the `'` that Export Data added (see [`csv_guarded`]).
+/// A cell's text without the `'` that Export Data added (see [`csv_guarded`]), in a file marked
+/// as guarded ([`GUARD_MARKER`]).
 fn csv_text(cell: String) -> String {
     match cell.strip_prefix('\'') {
         Some(rest) if csv_guarded(rest) => rest.to_string(),
@@ -336,11 +368,7 @@ fn import_table(doc: &mut Document, text: &str) -> Result<Report, DataError> {
         let (Some(head), Some(row)) = (records.next(), records.next()) else { return Err(DataError::UnknownFormat) };
         // Text exported from a one-field form has no tab to show for it (#1321). CSV quotes a
         // value with a comma, so one name over several unquoted cells is that text, not CSV.
-        if head.len() == 1 && row.len() > 1 {
-            tab_delimited(t)?
-        } else {
-            head.into_iter().zip(row).map(|(k, v)| (csv_text(k), vec![csv_text(v)])).collect()
-        }
+        if head.len() == 1 && row.len() > 1 { tab_delimited(t)? } else { unguarded(head, row) }
     };
     apply_values(doc, &values, &mut report);
     Ok(report)
@@ -350,7 +378,7 @@ fn import_table(doc: &mut Document, text: &str) -> Result<Report, DataError> {
 fn tab_delimited(t: &str) -> Result<Vec<(String, Vec<String>)>, DataError> {
     let mut lines = t.lines();
     let (Some(head), Some(row)) = (lines.next(), lines.next()) else { return Err(DataError::UnknownFormat) };
-    Ok(head.split('\t').map(|k| csv_text(k.to_string())).zip(row.split('\t')).map(|(k, v)| (k, vec![csv_text(v.to_string())])).collect())
+    Ok(unguarded(head.split('\t').map(str::to_string).collect(), row.split('\t').map(str::to_string).collect()))
 }
 
 /// Import comments and/or field values from XFDF, FDF, XML, CSV or tab-delimited text
