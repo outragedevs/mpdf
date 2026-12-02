@@ -195,7 +195,7 @@ copies retain their current preferences locations.
 | `PDFCRAFT_TITLEBAR` | Linux: `app` draws PdfCraft's own title bar (window buttons in the tab strip, in the order of GNOME's `button-layout`, and resize edges); `system` keeps the frame winit or the desktop draws; unset, PdfCraft draws its own when the Wayland compositor draws no frames (GNOME), and leaves it to the desktop otherwise (KDE, Sway, Hyprland, X11). Where PdfCraft draws it, Preferences ▸ Use system title bar switches back to winit's frame without a restart; `system` also hides that option |
 | `PDFCRAFT_BUILD_LABEL` | Build time: a label for a local or patched build (letters, digits, inner dots), shown after the version in `--version`, About and the log (`0.7.1 (titlebar)`). `packaging/linux/package.sh` also puts it in the file names and the .rpm/.deb release (`1.titlebar`), which upgrades over the release of the same version |
 | `CRAFT_FONTS_DIR` | Build time: a [craft-fonts](https://github.com/storytold/craft-fonts) checkout to embed (Japanese fonts) |
-| `PDFCRAFT_SYSTEM_FONTS` | `0` disables installed-font fallback for both interface text and non-embedded CJK page text in the desktop viewer, Combine thumbnails and accessibility figure previews (`cargo xtask screenshots` sets it). Document fallback is display-only: exports, printing, OCR and automation retain the bundled-font path. |
+| `PDFCRAFT_SYSTEM_FONTS` | `0` disables installed-font fallback for both interface text and non-embedded CJK page text in the desktop viewer, Combine thumbnails and accessibility figure previews. Document fallback is display-only: exports, printing, OCR and automation retain the bundled-font path. |
 | `FONTCONFIG_FILE` | On Linux/Unix, the Fontconfig configuration file used to discover installed UI fallback fonts (default: `/etc/fonts/fonts.conf`); relative filenames are resolved under `FONTCONFIG_PATH` |
 | `FONTCONFIG_PATH` | Directory for a relative `FONTCONFIG_FILE` (default: `/etc/fonts`; the first entry of a search path is used) |
 
@@ -223,12 +223,10 @@ to 16 and directory entries to 32,768. Cyclic includes are skipped.
   collection that a PDF does not embed with an installed face, on screen only
   (`crates/render/src/system_font.rs`; `RenderConfig::system_fonts` is off by default and set by
   `RenderConfig::on_screen`). Neither font is embedded, shipped, committed or copied, and nothing drawn
-  with them is saved or printed. `PDFCRAFT_SYSTEM_FONTS=0` turns both off; `cargo xtask screenshots`
-  sets it.
+  with them is saved or printed. `PDFCRAFT_SYSTEM_FONTS=0` turns both off.
 - `cargo xtask assets` fails when an asset file has no `ATTRIBUTION.toml` entry, an entry's hash is
   missing or wrong, a licence is not on the allowlist or its file is missing, or an image, icon or font
   names Adobe as author, except a font under OFL-1.1 alone. The Adobe non-visual data allowed is the
-  closed list in `xtask/src/assets.rs` (`adobe_data = true`). `cargo xtask demo-pdf` fails if the PDF
-  embeds a font that is not an `ATTRIBUTION.toml` entry.
+  closed list in `xtask/src/assets.rs` (`adobe_data = true`).
 - The ArtCraft name, wordmark and logos in `docs/brand/` are trademarks of the ArtCraft Team, not open
   source (terms in `docs/brand/LICENSE-brand.txt`); they stay in PdfCraft, unmodified.

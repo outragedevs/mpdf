@@ -15,6 +15,9 @@ the automation tools, the tests and the parity claims. Removed so far:
   by their display time (`/Dur`), and transitions can't be set (`page_transition_set`) or listed
   by `doc_info`. Full screen itself stays: one fitted page at a time, keys and clicks turn pages,
   a still pointer hides. The entries stay in the file.
+- **Showcase PDF and README screenshots.** `cargo xtask demo-pdf` (which downloaded fonts and ran a
+  browser), `cargo xtask screenshots`, the `shot` example, `assets/demo/` and `docs/images/` are
+  gone. Screenshots for checking a change come from the control channel (`--control`).
 
 **Why:** every feature is code to review, dependencies to update and behaviour to keep working on
 the office's servers. A feature nobody uses only costs that.

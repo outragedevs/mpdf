@@ -88,10 +88,6 @@ Required notices:
     advertising or otherwise to promote the sale, use or other dealings in these Data Files or
     Software without prior written authorization of the copyright holder.
 
-Showcase PDF (built by `cargo xtask demo-pdf`, not committed): fonts are downloaded at build time from
-google/fonts at a pinned commit, verified by SHA-256, all under the SIL Open Font License 1.1 — see the
-"Downloaded at build time" table in ATTRIBUTION.md.
-
 Asset licences are not visible to cargo-deny; keep this file current whenever assets or asset-bundling
 dependencies change (plan/adr/0002, 0006).
 

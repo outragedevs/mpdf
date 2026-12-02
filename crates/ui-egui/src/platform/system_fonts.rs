@@ -512,8 +512,8 @@ mod tests {
 
     /// `script_fallback` honours the documented installed-font switch, under which it returns
     /// nothing before order is ever consulted — so both loader tests and the macOS oracle skip when
-    /// it is off, the way `tests/it/fonts.rs` skips for the same reason. Without this the suite goes red in exactly the
-    /// mode `cargo xtask screenshots` uses.
+    /// it is off, the way `tests/it/fonts.rs` skips for the same reason. Without this the suite goes red when
+    /// `PDFCRAFT_SYSTEM_FONTS=0` is set.
     fn installed_faces_switched_off() -> bool {
         std::env::var_os("PDFCRAFT_SYSTEM_FONTS").is_some_and(|v| v == "0")
     }
