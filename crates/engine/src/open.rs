@@ -251,6 +251,7 @@ impl Session {
             xfa_warnings: Vec::new(),
             xfa_kind: None,
             xfa_placeholder_page: false,
+            xfa_config: Default::default(),
             edit_notices: Vec::new(),
         }
     }

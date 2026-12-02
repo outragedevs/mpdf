@@ -4857,6 +4857,28 @@ fn flattening_keeps_the_look_and_drops_the_objects() {
     assert_eq!(s.get(id).unwrap().form.len(), 2);
 }
 
+/// A form that leaves its fields to the viewer (`/NeedAppearances true`) with a stale stored
+/// appearance (an empty stream) shows the field's value, drawn from it; flattening bakes that
+/// look into the page, not the stored one, so the value shown stays shown.
+#[test]
+fn flattening_bakes_the_look_the_viewer_shows_under_need_appearances() {
+    let objs: Vec<String> = [
+        "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R] /NeedAppearances true /DA (/Helv 0 Tf 0 g) /DR << /Font << /Helv 5 0 R >> >> >> >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 200 300] >>",
+        "<< /Type /Page /Parent 2 0 R /Annots [4 0 R] >>",
+        "<< /Type /Annot /Subtype /Widget /FT /Tx /T (name) /V (Ada) /DA (/Helv 10 Tf 0 g) /Rect [20 250 180 270] /P 3 0 R /AP << /N 6 0 R >> >>",
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>",
+        "<< /Type /XObject /Subtype /Form /BBox [0 0 160 20] /Length 0 >>\nstream\n\nendstream",
+    ]
+    .map(String::from)
+    .to_vec();
+    let mut s = Session::new().with_clock(|| 1_700_000_000);
+    let id = s.open("form.pdf", None, Arc::new(pdf_of(&objs)), None).unwrap();
+    s.apply(id, Edit::Flatten { comments: false, fields: true }).unwrap();
+    assert!(s.get(id).unwrap().form.is_empty(), "the field was baked in");
+    assert_eq!(page_texts(&s, id), ["Ada"], "the value the viewer showed is now page content");
+}
+
 fn fill_item(shape: Shape, contents: &str) -> Edit {
     let style = Style::default_for(&shape);
     Edit::AddAnnotation(NewAnnotation { page: 0, shape, style, contents: contents.into(), author: "Ada".into() })

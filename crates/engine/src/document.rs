@@ -80,6 +80,9 @@ pub struct Document {
     /// then is it called a placeholder later (a dynamic form whose fallback fields were flattened
     /// shows them baked into its pages, not a placeholder).
     pub(crate) xfa_placeholder_page: bool,
+    /// The XFA config packet's dynamic-rendering signal, read once per packet
+    /// ([`crate::xfa_form::XfaConfigCache`]).
+    pub(crate) xfa_config: crate::xfa_form::XfaConfigCache,
     /// What the last successful [`Session::apply`](crate::Session::apply) wants said (see
     /// [`EditNotice`]): text its fonts can't draw, pages whose own backdrop stays off, places
     /// applied redactions left that still hold the removed text. The interface shows it; tools

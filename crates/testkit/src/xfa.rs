@@ -44,9 +44,10 @@ fn static_form_with(data: &str, extra: &str) -> Vec<u8> {
         .stream("", datasets)
         .obj("<< /T (form1[0]) /Kids [8 0 R] >>")
         .obj("<< /T (page1[0]) /Parent 7 0 R /Kids [9 0 R 10 0 R] >>")
-        .obj("<< /Type /Annot /Subtype /Widget /FT /Tx /T (name[0]) /Parent 8 0 R /Rect [72 700 300 720] /P 3 0 R /DA (/Helv 10 Tf 0 g) /MK << /BC [0 0 0] >> /AP << /N 11 0 R >> >>")
+        .obj("<< /Type /Annot /Subtype /Widget /FT /Tx /T (name[0]) /Parent 8 0 R /Rect [72 700 300 720] /P 3 0 R /DA (/Helv 10 Tf 0 g) /MK << /BC [0 0 0] >> /AP << /N 12 0 R >> >>")
         .obj("<< /Type /Annot /Subtype /Widget /FT /Btn /T (agree[0]) /Parent 8 0 R /Rect [72 660 84 672] /P 3 0 R /V /Off /AS /Off /MK << /BC [0 0 0] >> /AP << /N << /1 11 0 R /Off 11 0 R >> >> >>")
         .stream("/Type /XObject /Subtype /Form /BBox [0 0 12 12]", "")
+        .stream("/Type /XObject /Subtype /Form /BBox [0 0 228 20]", "")
         .build()
 }
 

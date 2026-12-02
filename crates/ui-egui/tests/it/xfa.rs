@@ -248,7 +248,8 @@ fn a_stale_flatten_confirmation_flattens_nothing() {
 #[test]
 fn flattening_that_keeps_the_xfa_says_so_after_the_question() {
     let bytes = String::from_utf8_lossy(&pdfcraft_testkit::xfa::static_form("<form1/>"))
-        .replacen("/AP << /N 11 0 R >>", "/V (Ada)           ", 1)
+        .replacen("/MK << /BC [0 0 0] >>", "/V (Ada)             ", 1)
+        .replacen("/BBox [0 0 228 20]", "/BBox [0 0 0 0]   ", 1)
         .into_bytes();
     let mut h = open(bytes);
     assert!(h.state_mut().execute("form.flatten"));
@@ -269,7 +270,8 @@ fn the_xfa_notes_are_said_in_german() {
         return;
     }
     let bytes = String::from_utf8_lossy(&pdfcraft_testkit::xfa::laid_out_form("", &["rows past 500 in the table"]))
-        .replacen("/AP << /N 11 0 R >>", "/V (Ada)           ", 1)
+        .replacen("/MK << /BC [0 0 0] >>", "/V (Ada)             ", 1)
+        .replacen("/BBox [0 0 228 20]", "/BBox [0 0 0 0]   ", 1)
         .into_bytes();
     let mut h = open_in("de", bytes);
     assert!(h.state_mut().apply_edit(pdfcraft_engine::Edit::Flatten { comments: false, fields: true }));

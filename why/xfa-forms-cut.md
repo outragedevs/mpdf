@@ -53,7 +53,10 @@ be fixed to stay safe.
   least one of those own fields was drawn into the page and none was left behind; otherwise it
   stays and the note counts what was drawn and left. Flattening removes a widget only when its
   appearance was drawn into the page; every other one stays a field, whatever its value, and
-  counts as left. A note on an edit that kept the XFA starts "XFA form, last edit:", not "XFA
+  counts as left. What is baked in is what the viewer shows: fields left to the viewer
+  (`/NeedAppearances`, or no stored appearance for their value) are drawn first, as the display
+  draws them. The config packet's `dynamicRender` is read once per packet and cached on the
+  document, so field edits decode nothing. A note on an edit that kept the XFA starts "XFA form, last edit:", not "XFA
   removed:". Applying redactions, sanitizing and
   removing the form fields as hidden information say the XFA loss in their desktop summary. The function is `pdfcraft_forms::xfa::strip`.
 - Files an earlier PdfCraft laid out keep their pages and fields; the forms layer still reads the

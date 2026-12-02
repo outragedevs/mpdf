@@ -43,8 +43,16 @@ pub const XFA_PLACEHOLDER_NOTICE: &str = "This is a dynamic XFA form, and mPDF d
 /// What a document whose form also holds XFA data is told ([`XfaForm::Static`]).
 pub const XFA_STATIC_NOTICE: &str = "This form also holds XFA data, which mPDF does not support: its fields work as an ordinary form, and saving keeps the XFA data unchanged, so a viewer that reads XFA may show the values that data holds rather than what you fill in here.";
 
-/// What `cos`'s XFA config packet says of dynamic rendering (`forbidden`, `required`), if anything.
-fn config_dynamic_render(cos: &pdfcraft_cos::Document) -> Option<String> {
+/// What a document's XFA config packet said of dynamic rendering, kept with what it was read from
+/// (the `/XFA` entry and the packet object, its stream bytes still compressed), so an edit that
+/// leaves both alone (a field value, a widget's appearance) decodes nothing.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct XfaConfigCache(Option<(pdfcraft_cos::Object, std::sync::Arc<pdfcraft_cos::Object>, Option<String>)>);
+
+/// What `cos`'s XFA config packet says of dynamic rendering (`forbidden`, `required`), if
+/// anything: from `cache` while the `/XFA` entry and the packet object are the same as when it
+/// was read, decoded again otherwise.
+fn config_dynamic_render(cos: &pdfcraft_cos::Document, cache: &mut XfaConfigCache) -> Option<String> {
     use pdfcraft_cos::Object;
     let root = cos.root()?;
     let catalog = cos.get(root);
@@ -53,11 +61,20 @@ fn config_dynamic_render(cos: &pdfcraft_cos::Document) -> Option<String> {
     // The config packet of an array (its name resolved when indirect), or the one XDP stream.
     let wanted: &[u8] = if matches!(&*cos.resolve(&xfa), Object::Stream(_)) { b"xdp" } else { b"config" };
     let packet = pdfcraft_forms::xfa::xfa_packet(cos, &xfa, wanted)?;
-    let bytes = match &*cos.resolve(&packet) {
-        Object::Stream(s) => pdfcraft_render::xfa_config_bytes(&s.raw, s.dict.contains(b"Filter"), |max| s.decoded_within(max).ok())?,
-        _ => return None,
+    let packet = cos.resolve(&packet);
+    if let Some((entry, read, said)) = &cache.0
+        && *entry == xfa
+        && (std::sync::Arc::ptr_eq(read, &packet) || **read == *packet)
+    {
+        return said.clone();
+    }
+    let said = match &*packet {
+        Object::Stream(s) => pdfcraft_render::xfa_config_bytes(&s.raw, s.dict.contains(b"Filter"), |max| s.decoded_within(max).ok())
+            .and_then(|bytes| pdfcraft_render::xfa_config_dynamic_render_of(&bytes)),
+        _ => None,
     };
-    pdfcraft_render::xfa_config_dynamic_render_of(&bytes)
+    cache.0 = Some((xfa, packet, said.clone()));
+    said
 }
 
 /// What `cos`'s XFA form is, read once for both questions below: the signals its XFA entry gives
@@ -79,8 +96,13 @@ impl Reading {
 /// is decoded only without `/NeedsRendering` (which already says the form is dynamic), and only
 /// when the kind is (re)computed: on opening, after an edit and before a strip, never while drawing.
 fn reading(cos: &pdfcraft_cos::Document) -> Option<Reading> {
+    reading_cached(cos, &mut XfaConfigCache::default())
+}
+
+/// [`reading`], the config packet read through `cache` ([`XfaConfigCache`]).
+fn reading_cached(cos: &pdfcraft_cos::Document, cache: &mut XfaConfigCache) -> Option<Reading> {
     let shape = pdfcraft_forms::xfa::xfa_shape(cos)?;
-    let dynamic_render = if shape.needs_rendering { None } else { config_dynamic_render(cos) };
+    let dynamic_render = if shape.needs_rendering { None } else { config_dynamic_render(cos, cache) };
     let signals = pdfcraft_render::XfaSignals {
         needs_rendering: shape.needs_rendering,
         dynamic_render,
@@ -194,7 +216,7 @@ pub(crate) fn xfa_form_of_info(info: &pdfcraft_render::DocInfo) -> Option<XfaFor
 pub(crate) fn open_xfa(doc: &mut Document) {
     let (kind, notes) = match doc.editor.as_ref() {
         Some(e) => {
-            let kind = xfa_form_of(&e.cos);
+            let kind = reading_cached(&e.cos, &mut doc.xfa_config).map(|r| classify(&r));
             (kind, kind.map(|form| xfa_notes(&e.cos, form)).unwrap_or_default())
         }
         None => {
@@ -242,7 +264,7 @@ pub(crate) fn strip_xfa(doc: &mut pdfcraft_cos::Document, cx: &mut EditCtx) -> R
 /// removed fields, or an undo put the XFA back. The kind is classified again here and kept.
 pub(crate) fn sync_xfa_state(doc: &mut Document) {
     let Some(cos) = doc.editor.as_ref().map(|e| &e.cos) else { return };
-    let kind = xfa_form_of(cos).map(|k| settled(k, doc.xfa_placeholder_page));
+    let kind = reading_cached(cos, &mut doc.xfa_config).map(|r| settled(classify(&r), doc.xfa_placeholder_page));
     match kind {
         // Back after an undo, or another kind now: the notes apply afresh, what a strip said
         // doesn't. While the kind stays, the notes do (an edit's own note is added after).
@@ -575,7 +597,7 @@ mod tests {
     #[test]
     fn a_fallback_field_that_cannot_be_baked_in_is_said_to_stay() {
         let bytes =
-            String::from_utf8_lossy(&pdfcraft_testkit::xfa::dynamic_form_with_fallback("")).replace(" /AP << /N 7 0 R >>", "                   ");
+            String::from_utf8_lossy(&pdfcraft_testkit::xfa::dynamic_form_with_fallback("")).replace("/BBox [0 0 228 20]", "/BBox [0 0 0 0]   ");
         let mut s = Session::new().with_clock(|| 1_700_000_000);
         let id = s.open("no-appearance.pdf", None, Arc::new(bytes.into_bytes()), None).unwrap();
         assert_eq!(s.get(id).unwrap().xfa_form(), Some(XfaForm::Dynamic));
@@ -643,14 +665,18 @@ mod tests {
             pdfcraft_testkit::xfa::laid_out_form("", &[]),
             &[("/Fields [7 0 R]", "/Fields []     "), ("/Annots [9 0 R 10 0 R]", "                      ")],
         );
-        // A static form whose text field holds a value but has no appearance: the check box is
-        // drawn, the text field can't be, so it stays and so does the XFA.
-        let valued_without_appearance =
-            same_length(pdfcraft_testkit::xfa::static_form("<form1/>"), &[("/AP << /N 11 0 R >>", "/V (Ada)           ")]);
-        // A dynamic form's fallback field, empty and without an appearance: removed, nothing drawn.
+        // A static form whose text field holds a value but whose appearance can't be placed (a
+        // degenerate /BBox): the check box is drawn, the text field can't be, so it stays and so
+        // does the XFA.
+        let valued_unplaceable = same_length(
+            pdfcraft_testkit::xfa::static_form("<form1/>"),
+            &[("/MK << /BC [0 0 0] >>", "/V (Ada)             "), ("/BBox [0 0 228 20]", "/BBox [0 0 0 0]   ")],
+        );
+        // A dynamic form's fallback field, empty and with an appearance that can't be placed: it
+        // stays, nothing drawn.
         let empty_fallback = same_length(
             pdfcraft_testkit::xfa::dynamic_form_with_fallback(""),
-            &[(" /V (Ada)", "         "), (" /AP << /N 7 0 R >>", "                   ")],
+            &[(" /V (Ada)", "         "), ("/BBox [0 0 228 20]", "/BBox [0 0 0 0]   ")],
         );
         // A fieldless static form given as one unfiltered XDP stream past the 16 MiB read cap,
         // its config (dynamicRender forbidden) near the start: read from the stream's first bytes.
@@ -711,8 +737,8 @@ mod tests {
             ("NeedsRendering", pdfcraft_testkit::xfa::dynamic_form_with_fallback(""), XfaForm::Dynamic, KeepsXfa, false, false, false),
             ("empty /Fields, adopted widget", adopted, XfaForm::Dynamic, KeepsXfa, false, false, false),
             ("earlier layout's mark only", marker_only, XfaForm::Static, NothingToBake, false, false, true),
-            ("static, a valued field without an appearance", valued_without_appearance, XfaForm::Static, TakesXfaOut, true, false, true),
-            ("dynamic, an empty fallback field without an appearance", empty_fallback, XfaForm::Dynamic, KeepsXfa, false, false, false),
+            ("static, a valued field whose appearance can't be placed", valued_unplaceable, XfaForm::Static, TakesXfaOut, true, false, true),
+            ("dynamic, an empty fallback field whose appearance can't be placed", empty_fallback, XfaForm::Dynamic, KeepsXfa, false, false, false),
             ("static, one large unfiltered XDP stream", large_xdp, XfaForm::Static, NothingToBake, false, false, false),
             ("config named by an indirect string, dynamicRender required", indirect_config_name, XfaForm::Dynamic, KeepsXfa, false, false, false),
             ("a null layout mark with /NeedsRendering", null_mark, XfaForm::Dynamic, KeepsXfa, false, false, false),
@@ -780,7 +806,11 @@ mod tests {
     fn a_kept_xfa_note_counts_what_was_drawn_and_left() {
         let same_length = |bytes: Vec<u8>, from: &str, to: &str| String::from_utf8_lossy(&bytes).replacen(from, to, 1).into_bytes();
         let mut s = Session::new().with_clock(|| 1_700_000_000);
-        let valued = same_length(pdfcraft_testkit::xfa::static_form("<form1/>"), "/AP << /N 11 0 R >>", "/V (Ada)           ");
+        let valued = same_length(
+            same_length(pdfcraft_testkit::xfa::static_form("<form1/>"), "/MK << /BC [0 0 0] >>", "/V (Ada)             "),
+            "/BBox [0 0 228 20]",
+            "/BBox [0 0 0 0]   ",
+        );
         let id = s.open("valued.pdf", None, Arc::new(valued), None).unwrap();
         s.apply(id, Edit::Flatten { comments: false, fields: true }).unwrap();
         let said = xfa_notices(&s, id).join(" | ");
@@ -796,7 +826,7 @@ mod tests {
         assert!(notes(d).iter().any(|w| w == XFA_STATIC_NOTICE), "the notice stays");
         let empty = String::from_utf8_lossy(&pdfcraft_testkit::xfa::dynamic_form_with_fallback(""))
             .replacen(" /V (Ada)", "         ", 1)
-            .replacen(" /AP << /N 7 0 R >>", "                   ", 1)
+            .replacen("/BBox [0 0 228 20]", "/BBox [0 0 0 0]   ", 1)
             .into_bytes();
         let id = s.open("empty.pdf", None, Arc::new(empty), None).unwrap();
         s.apply(id, Edit::Flatten { comments: false, fields: true }).unwrap();
@@ -814,11 +844,40 @@ mod tests {
         assert!(said.contains("1 field widget(s) could not be drawn") && !said.contains("removed"), "{said}");
     }
 
+    /// The config packet is read once per packet: a field edit leaves the `/XFA` entry and the
+    /// packet alone, so the cached answer stands (here a planted one, which a fresh read would
+    /// overwrite); a changed packet is read again.
+    #[test]
+    fn the_config_signal_is_cached_until_the_xfa_packet_changes() {
+        let mut s = Session::new().with_clock(|| 1_700_000_000);
+        let id = s.open("config.pdf", None, Arc::new(pdfcraft_testkit::xfa::dynamic_config_form()), None).unwrap();
+        let cos = |s: &Session| s.get(id).unwrap().editor.as_ref().unwrap().cos.clone();
+        let mut cache = s.get(id).unwrap().xfa_config.clone();
+        assert_eq!(super::config_dynamic_render(&cos(&s), &mut cache).as_deref(), Some("required"));
+        if let Some((_, _, said)) = cache.0.as_mut() {
+            *said = Some("planted".into());
+        }
+        s.apply(id, Edit::SetFieldValue { name: NAME.into(), value: FieldValue::Text("Grace".into()) }).unwrap();
+        assert_eq!(super::config_dynamic_render(&cos(&s), &mut cache).as_deref(), Some("planted"), "a field edit reads no packet");
+        let mut changed = cos(&s);
+        let packet = pdfcraft_forms::xfa::xfa_packet(&changed, &acro_xfa(&changed), b"config").and_then(|p| p.as_ref()).unwrap();
+        let raw = pdfcraft_testkit::xfa::STATIC_CONFIG.as_bytes().to_vec();
+        changed.set(packet, pdfcraft_cos::Object::Stream(pdfcraft_cos::Stream { dict: pdfcraft_cos::Dict::new(), raw: raw.into() }));
+        assert_eq!(super::config_dynamic_render(&changed, &mut cache).as_deref(), Some("forbidden"), "a changed packet is read again");
+    }
+
+    /// The `/XFA` entry of `cos`'s AcroForm.
+    fn acro_xfa(cos: &pdfcraft_cos::Document) -> pdfcraft_cos::Object {
+        let catalog = cos.get(cos.root().unwrap());
+        cos.resolve(catalog.as_dict().unwrap().get(b"AcroForm").unwrap()).as_dict().unwrap().get(b"XFA").unwrap().clone()
+    }
+
     /// Revert forgets what the last edit said about the XFA, as undo does.
     #[test]
     fn revert_forgets_the_last_edits_xfa_notes() {
         let valued = String::from_utf8_lossy(&pdfcraft_testkit::xfa::static_form("<form1/>"))
-            .replacen("/AP << /N 11 0 R >>", "/V (Ada)           ", 1)
+            .replacen("/MK << /BC [0 0 0] >>", "/V (Ada)             ", 1)
+            .replacen("/BBox [0 0 228 20]", "/BBox [0 0 0 0]   ", 1)
             .into_bytes();
         let mut s = Session::new().with_clock(|| 1_700_000_000);
         let id = s.open("valued.pdf", None, Arc::new(valued), None).unwrap();

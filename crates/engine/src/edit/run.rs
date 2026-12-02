@@ -1043,6 +1043,14 @@ pub(crate) fn run_edit(doc: &mut pdfcraft_cos::Document, edit: &Edit, cx: &mut E
             // all (`xfa_strip`), at least one of the form's own fields was drawn into the page and
             // none of them was left behind. Otherwise the XFA stays and the note says what the
             // flatten did.
+            // What is baked in is what the viewer shows: fields the file leaves to the viewer to
+            // draw (every one under `/NeedAppearances`, any whose stored appearance shows no
+            // stream for its value or state) are drawn first, as the display draws them
+            // (`pdfcraft_forms::with_field_appearances`). Baking the stored appearance instead
+            // would put a stale or empty look into the page and drop the value shown.
+            if *fields && let Some(drawn) = pdfcraft_forms::with_field_appearances(doc) {
+                *doc = drawn;
+            }
             let xfa = if *fields { crate::xfa_form::xfa_strip(doc) } else { None };
             let own = xfa.as_ref().map(|_| own_widgets(doc)).unwrap_or_default();
             let n = pdfcraft_model::pages(doc).len();
