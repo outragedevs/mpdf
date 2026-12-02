@@ -474,6 +474,7 @@ fn named_as<'a>(name: &str, s: &'a str) -> &'a str {
 
 /// German for the strings this fork adds, which the shared catalogs don't have.
 const LOCAL_DE: &[(&str, &str)] = &[
+    ("{name}: use a PNG or JPEG image", "{name}: Verwenden Sie ein PNG- oder JPEG-Bild"),
     (
         "This stamp is a GIF, PCX or JPEG 2000 image, which mPDF no longer reads. Create it again from a PNG, JPEG, TIFF or BMP image, or delete it.",
         "Dieser Stempel ist ein GIF-, PCX- oder JPEG-2000-Bild, das mPDF nicht mehr liest. Erstellen Sie ihn erneut aus einem PNG-, JPEG-, TIFF- oder BMP-Bild, oder löschen Sie ihn.",

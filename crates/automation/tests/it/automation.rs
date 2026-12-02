@@ -14319,11 +14319,12 @@ fn removed_options_are_refused_before_running() {
     says(err(&mut a, "ocr_words", json!({"doc": doc, "page": 1, "strategy": "rover"})), "strategy");
     let run = |id: &str, params: Value| json!({"id": id, "params": params});
     says(err(&mut a, "command_run", run("ocr.recognize", json!({"doc": doc, "engine": "tesseract"}))), "Tesseract engine was removed");
-    says(err(&mut a, "command_run", run("ocr.recognize", json!({"doc": doc, "strategy": "primary"}))), "strategy");
+    says(err(&mut a, "command_run", run("ocr.recognize", json!({"doc": doc, "strategy": "confidence"}))), "strategy");
     // doc_print has no command id: called directly.
     says(err(&mut a, "doc_print", json!({"doc": doc, "path": "p.pdf", "color_management": "app"})), "print colour");
     says(err(&mut a, "doc_print", json!({"doc": doc, "path": "p.pdf", "color_profile": "wide.icc"})), "color_profile");
-    says(err(&mut a, "command_run", run("export.docx", json!({"doc": doc, "path": "a.docx", "html_mode": "rich"}))), "HTML");
+    says(err(&mut a, "command_run", run("export.docx", json!({"doc": doc, "path": "a.docx", "html_mode": "simple"}))), "HTML");
+    says(err(&mut a, "doc_export_office", json!({"doc": doc, "path": "a.html", "html_mode": "rich"})), "HTML");
     assert!(!dir.join("p.pdf").exists() && !dir.join("a.docx").exists(), "nothing ran");
     // A batch reports the refusal as its step's error.
     let batch = ok(&mut a, "command_batch", json!({"steps": [run("ocr.recognize", json!({"doc": doc, "engine": "tesseract"}))]}));
@@ -14334,6 +14335,18 @@ fn removed_options_are_refused_before_running() {
     let exported = ok(&mut a, "command_run", run("export.docx", json!({"doc": doc, "path": "a.docx", "colour": 1})));
     assert!(dir.join("a.docx").exists(), "{exported}");
     assert!(exported["warnings"].to_string().contains("colour"), "{exported}");
+    // The old defaults meant what mPDF does: accepted, without a warning.
+    std::fs::remove_file(dir.join("a.docx")).unwrap();
+    let exported = ok(&mut a, "command_run", run("export.docx", json!({"doc": doc, "path": "a.docx", "html_mode": "rich"})));
+    assert!(dir.join("a.docx").exists() && exported.get("warnings").is_none(), "{exported}");
+    ok(&mut a, "doc_export_office", json!({"doc": doc, "path": "a.rtf", "html_mode": " Rich "}));
+    assert!(dir.join("a.rtf").exists());
+    ok(
+        &mut a,
+        "doc_print",
+        json!({"doc": doc, "path": "q.pdf", "rendering_intent": "relative", "black_point_compensation": true, "driver_color_off": false}),
+    );
+    assert!(dir.join("q.pdf").exists());
 }
 
 /// Over MCP's own tools/call, as in every other route: a removed option is refused by name as a

@@ -878,7 +878,7 @@ impl crate::PdfCraftApp {
             {
                 return;
             }
-            if app.refuse_removed_image_file(&path) {
+            if app.refuse_removed_signature_image_file(&path) {
                 return;
             }
             if scan {
@@ -922,7 +922,7 @@ impl crate::PdfCraftApp {
             file.bytes().map_err(|e| e.to_string())
         };
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        if bytes.as_ref().is_ok_and(|b| self.refuse_removed_image(&name, b)) {
+        if bytes.as_ref().is_ok_and(|b| self.refuse_removed_signature_image(&name, b)) {
             return Vec::new();
         }
         if scan {

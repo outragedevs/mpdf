@@ -472,16 +472,27 @@ impl PdfCraftApp {
         true
     }
 
-    /// [`refuse_removed_image`](Self::refuse_removed_image) for a file a picker named, by its
-    /// first bytes; a file that can't be read is left to the caller's own read.
-    pub(crate) fn refuse_removed_image_file(&mut self, path: &std::path::Path) -> bool {
+    /// [`refuse_removed_image`](Self::refuse_removed_image) for a signature or initials image,
+    /// which is a PNG or a JPEG only, so the notice names those two.
+    pub(crate) fn refuse_removed_signature_image(&mut self, name: &str, bytes: &[u8]) -> bool {
+        if !pdfcraft_engine::removed_image(bytes) {
+            return false;
+        }
+        self.notify_fmt("{name}: use a PNG or JPEG image", &[("name", name)]);
+        true
+    }
+
+    /// [`refuse_removed_signature_image`](Self::refuse_removed_signature_image) for a file a
+    /// picker named, by its first bytes; a file that can't be read is left to the caller's own
+    /// read.
+    pub(crate) fn refuse_removed_signature_image_file(&mut self, path: &std::path::Path) -> bool {
         use std::io::Read as _;
         let mut head = Vec::new();
         if std::fs::File::open(path).and_then(|f| f.take(16).read_to_end(&mut head)).is_err() {
             return false;
         }
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        self.refuse_removed_image(&name, &head)
+        self.refuse_removed_signature_image(&name, &head)
     }
 
     /// Notify an engine error, in the interface language where the engine names it by kind.

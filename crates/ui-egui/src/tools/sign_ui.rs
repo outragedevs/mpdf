@@ -611,7 +611,7 @@ impl PdfCraftApp {
             if app.dialog_epoch() != epoch || app.dialog != Some(crate::Dialog::Sign) {
                 return;
             }
-            if app.refuse_removed_image_file(&path) {
+            if app.refuse_removed_signature_image_file(&path) {
                 return;
             }
             // Scanned paper becomes transparent, as for Fill & Sign image signatures.
@@ -786,7 +786,7 @@ mod tests {
         app.pick_override = Some(vec![gif.to_string_lossy().into_owned()]);
         app.pick_sign_graphic_image();
         app.process_picked();
-        assert_eq!(app.toast.as_ref().map(|t| t.0.as_str()), Some("seal.png: use a PNG, JPEG, TIFF or BMP image"));
+        assert_eq!(app.toast.as_ref().map(|t| t.0.as_str()), Some("seal.png: use a PNG or JPEG image"));
         let d = app.sign_draft.as_ref().expect("still signing");
         assert!(d.image.is_none() && !matches!(d.graphic, SignGraphic::Image(_)));
     }

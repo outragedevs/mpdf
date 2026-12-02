@@ -110,7 +110,7 @@ impl egui::DroppedFile for Dropped {
 }
 
 /// The signature pad's Image and Scan tabs, picked or dropped, refuse a GIF in words, not with
-/// the decoder's English.
+/// the decoder's English, naming the two formats a signature image can be.
 #[test]
 fn the_signature_pad_refuses_a_removed_format() {
     let mut h = harness();
@@ -123,11 +123,11 @@ fn the_signature_pad_refuses_a_removed_format() {
         h.state_mut().pick_override = Some(vec![gif.to_string_lossy().into_owned()]);
         h.get_by_label(if tab == "Image" { "Browse…" } else { "Choose photo…" }).click();
         h.run_steps(3);
-        assert_eq!(toast(&h), refusal("signature.png"), "{tab}: picked");
+        assert_eq!(toast(&h), "signature.png: use a PNG or JPEG image", "{tab}: picked");
         h.state_mut().toast = None;
         h.input_mut().dropped_files.push(std::sync::Arc::new(Dropped("dropped.png".into(), GIF.to_vec())));
         h.run_steps(3);
-        assert_eq!(toast(&h), refusal("dropped.png"), "{tab}: dropped");
+        assert_eq!(toast(&h), "dropped.png: use a PNG or JPEG image", "{tab}: dropped");
         h.state_mut().toast = None;
         assert!(h.state().signature_draft.image.is_none() && h.state().signature_draft.scan.is_none());
     }
