@@ -51,6 +51,10 @@ pub enum EditError {
     Reopen(String),
     #[error("couldn't use {0}")]
     Source(String),
+    /// The file (named) is not a PDF, nor an image or text file Create converts. Its own variant,
+    /// so the interface says it in its language.
+    #[error("couldn't use {0}: this file type can't be converted; use a PDF, an image or a .txt file")]
+    Unconvertible(String),
     #[error("nothing to undo")]
     NothingToUndo,
     #[error("nothing to redo")]

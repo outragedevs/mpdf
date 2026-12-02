@@ -501,6 +501,11 @@ impl PdfCraftApp {
         self.notify(error.to_string());
     }
 
+    /// Notify an engine error, in the interface language where the engine names it by kind.
+    pub fn notify_edit_error(&mut self, error: &pdfcraft_engine::EditError) {
+        self.notify(edit_error_text(error));
+    }
+
     /// Notify with a `{name}`-style template in the UI language (placeholders filled once).
     pub fn notify_fmt(&mut self, template: &str, args: &[(&str, &str)]) {
         self.notify(i18n::fmt(tl!(template), args));
@@ -975,6 +980,22 @@ impl PdfCraftApp {
             control.finish_frame(&ctx, self);
             self.control = Some(control);
         }
+    }
+}
+
+/// Why a file can't be used because Create doesn't convert its type, in the interface language.
+pub(crate) fn unconvertible_reason() -> &'static str {
+    tl!("this file type can't be converted; use a PDF, an image or a .txt file")
+}
+
+/// An engine error as the interface says it: in its language where the engine names the kind,
+/// otherwise the engine's own words.
+pub(crate) fn edit_error_text(error: &pdfcraft_engine::EditError) -> String {
+    match error {
+        pdfcraft_engine::EditError::Unconvertible(name) => {
+            i18n::fmt(tl!("Couldn't use {name}: {why}"), &[("name", name), ("why", unconvertible_reason())])
+        }
+        other => other.to_string(),
     }
 }
 

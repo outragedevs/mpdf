@@ -1552,14 +1552,14 @@ fn a_page_with_a_form_field_shown_twice_keeps_one_field() {
 fn files_that_cannot_be_converted_are_refused_clearly() {
     let s = Session::new();
     let err = s.convert_to_pdf("archive.zip", &Arc::new(b"PK\x03\x04".to_vec())).unwrap_err();
-    assert_eq!(err, EditError::Source("archive.zip: this file type can't be converted; use a PDF, an image or a .txt file".into()));
-    assert!(matches!(s.convert_to_pdf("empty", &Arc::new(Vec::new())), Err(EditError::Source(_))));
+    assert_eq!(err, EditError::Unconvertible("archive.zip".into()));
+    assert!(matches!(s.convert_to_pdf("empty", &Arc::new(Vec::new())), Err(EditError::Unconvertible(_))));
     // A GIF (a format mPDF removed) named as text is refused as one named .gif is, not read as text.
     let gif = Arc::new(b"GIF89a\x01\x00\x01\x00\x80\x00\x00".to_vec());
     let named_gif = s.convert_to_pdf("scan.gif", &gif).unwrap_err();
-    assert_eq!(named_gif, EditError::Source("scan.gif: this file type can't be converted; use a PDF, an image or a .txt file".into()));
+    assert_eq!(named_gif, EditError::Unconvertible("scan.gif".into()));
     let named_txt = s.convert_to_pdf("scan.txt", &gif).unwrap_err();
-    assert_eq!(named_txt, EditError::Source("scan.txt: this file type can't be converted; use a PDF, an image or a .txt file".into()));
+    assert_eq!(named_txt, EditError::Unconvertible("scan.txt".into()));
     // Damaged inputs of a known type fail with an error, not a panic.
     assert!(s.convert_to_pdf("bad.png", &Arc::new(b"\x89PNG\r\n\x1a\nnope".to_vec())).is_err());
     assert!(s.convert_to_pdf("bad.jpg", &Arc::new(vec![0xFF, 0xD8, 0xFF])).is_err());
@@ -1580,7 +1580,7 @@ fn files_for_combine_are_made_into_pdfs_and_pdfs_pass_through() {
     assert!(s.as_pdf("scan.jpg", &Arc::new(jpeg_bytes())).unwrap().starts_with(b"%PDF-"));
     assert!(s.as_pdf("notes.txt", &Arc::new(b"hello".to_vec())).unwrap().starts_with(b"%PDF-"));
     let err = s.as_pdf("archive.zip", &Arc::new(b"PK\x03\x04".to_vec())).unwrap_err();
-    assert!(matches!(err, EditError::Source(m) if m.starts_with("archive.zip: this file type can't be converted")));
+    assert!(matches!(&err, EditError::Unconvertible(m) if m == "archive.zip"), "{err:?}");
 }
 
 fn protected(user: &str, owner: &str, permissions: i32) -> Arc<Vec<u8>> {
@@ -15597,7 +15597,8 @@ fn office_documents_are_refused_as_files_that_cannot_be_converted() {
     let id = s.open("t.pdf", None, text, None).unwrap();
     let docx = Arc::new(s.get(id).unwrap().export_office(compare::OfficeFormat::Docx));
     assert_eq!(source_kind("Report.docx", &docx), None);
-    let refused = EditError::Source("Report.docx: this file type can't be converted; use a PDF, an image or a .txt file".into());
+    let refused = EditError::Unconvertible("Report.docx".into());
+    assert_eq!(refused.to_string(), "couldn't use Report.docx: this file type can't be converted; use a PDF, an image or a .txt file");
     assert_eq!(s.convert_to_pdf("Report.docx", &docx).map(|_| ()).unwrap_err(), refused);
     assert_eq!(s.as_pdf("Report.docx", &docx).map(|_| ()).unwrap_err(), refused);
     assert_eq!(s.insert_source(id, "Report.docx", &docx).map(|_| ()).unwrap_err(), refused);

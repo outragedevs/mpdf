@@ -104,7 +104,7 @@ impl PdfCraftApp {
             return None;
         }
         let created = self.session.convert_to_pdf(name, &Arc::new(bytes.to_vec())).map(|(_, pdf)| pdf);
-        Some(self.open_converted_pdf(name, created.map_err(|e| e.to_string())))
+        Some(self.open_converted_pdf(name, created.map_err(|e| crate::app::edit_error_text(&e))))
     }
 
     /// Open `created`, the PDF converted from the file `name`, as a new, unsaved tab named after

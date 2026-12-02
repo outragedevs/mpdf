@@ -2141,6 +2141,36 @@ fn plus_between_pages_inserts_picked_files_there_in_order() {
     assert_eq!(texts_of(h.state(), 0), before);
 }
 
+/// Combine and Insert say why a file of a type mPDF doesn't convert can't be used in the
+/// interface language.
+#[test]
+fn an_unconvertible_file_is_explained_in_german() {
+    // In English everywhere: the Insert notice says it as the engine does.
+    let mut h = harness(1, |_| {});
+    h.state_mut().use_files(pdfcraft_ui_egui::FilePurpose::InsertPages, vec![("archive.zip".into(), b"PK\x03\x04".to_vec())]);
+    h.run_steps(2);
+    let notice = h.state().toast.clone().expect("a notice").0;
+    assert_eq!(notice, "Couldn't use archive.zip: this file type can't be converted; use a PDF, an image or a .txt file");
+    if crate::support::skip_without_catalogs("an_unconvertible_file_is_explained_in_german") {
+        return;
+    }
+    let mut h = combine_of(&[("one.pdf", 2)]);
+    h.state_mut().set_option("language", "de").unwrap();
+    h.state_mut().use_files(pdfcraft_ui_egui::FilePurpose::Combine, vec![("archive.zip".to_string(), b"PK\x03\x04".to_vec())]);
+    h.run_steps(3);
+    let why = h.state().combine_draft[1].problem.clone().expect("why it can't be combined");
+    assert!(why.contains("dieser Dateityp lässt sich nicht umwandeln"), "{why}");
+
+    let mut h = harness(1, |app| app.set_option("language", "de").unwrap());
+    h.state_mut().use_files(pdfcraft_ui_egui::FilePurpose::InsertPages, vec![("archive.zip".into(), b"PK\x03\x04".to_vec())]);
+    h.run_steps(2);
+    let notice = h.state().toast.clone().expect("a notice").0;
+    assert_eq!(
+        notice,
+        "archive.zip konnte nicht verwendet werden: dieser Dateityp lässt sich nicht umwandeln; verwenden Sie ein PDF, ein Bild oder eine .txt-Datei"
+    );
+}
+
 /// A file dropped on the window, as the windowing layer hands it over.
 #[derive(Debug)]
 struct Dropped(&'static str, Vec<u8>);

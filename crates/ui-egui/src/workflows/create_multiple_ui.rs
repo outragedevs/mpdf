@@ -45,6 +45,10 @@ impl PdfCraftApp {
             };
             let (kind, pdf) = match self.session.convert_to_pdf(&name, &Arc::new(bytes)) {
                 Ok(converted) => converted,
+                Err(pdfcraft_engine::EditError::Unconvertible(_)) => {
+                    refused.push(format!("{name} ({})", crate::app::unconvertible_reason()));
+                    continue;
+                }
                 Err(error) => {
                     refused.push(format!("{name} ({error})"));
                     continue;

@@ -288,6 +288,7 @@ impl PdfCraftApp {
                     // (The engine's message names the file, which the row already shows.)
                     let e = match e {
                         pdfcraft_engine::EditError::Source(m) => m,
+                        pdfcraft_engine::EditError::Unconvertible(_) => crate::app::unconvertible_reason().to_string(),
                         other => other.to_string(),
                     };
                     let why = e.strip_prefix(&format!("{name}: ")).unwrap_or(&e).to_string();

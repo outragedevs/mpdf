@@ -216,3 +216,38 @@ fn a_removed_step_is_shown_in_edit_and_can_be_removed() {
     assert!(mixed.dropped.is_empty());
     assert_eq!(mixed.steps, [Step::FlattenFields, Step::SetTitle("Q3".into())]);
 }
+
+/// An action holding only steps mPDF no longer has can still be edited and saved: removing one
+/// of them sticks, and it still doesn't start.
+#[test]
+fn an_action_of_removed_steps_saves_when_one_is_removed() {
+    let mut app = PdfCraftApp::new();
+    let mut saved: serde_json::Value = serde_json::from_str(&app.persist()).unwrap();
+    saved["actions"] = serde_json::json!([{ "name": "Old", "description": "", "steps": [["detect_form_fields", ""], ["future_step", "x"]] }]);
+    app.restore(&saved.to_string());
+    let restored = app.persist();
+    let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_eframe(move |_cc| {
+        let mut app = PdfCraftApp::new();
+        app.restore(&restored);
+        app.set_option("language", "en").unwrap();
+        app
+    });
+    h.run_steps(2);
+    assert!(h.state_mut().execute("actions.wizard"));
+    h.state_mut().wizard.selected = Some("Old".into());
+    h.run_steps(3);
+    h.get_by_label("Edit…").click();
+    h.run_steps(3);
+    let row = h.get_by_label("Detect form fields (removed from mPDF)").rect();
+    h.get_all_by_label("Remove").find(|b| (b.rect().center().y - row.center().y).abs() < 8.0).unwrap().click();
+    h.run_steps(3);
+    h.get_by_label("Save").click();
+    h.run_steps(3);
+    assert!(h.state().wizard.editing.is_none(), "saved");
+    assert!(h.get_by_label("Start").accesskit_node().is_disabled(), "still nothing to run");
+    let mut fresh = PdfCraftApp::new();
+    fresh.restore(&h.state().persist());
+    let old = &fresh.custom_actions[0];
+    assert!(old.steps.is_empty());
+    assert_eq!(old.stored(), [("future_step".to_string(), "x".to_string())]);
+}

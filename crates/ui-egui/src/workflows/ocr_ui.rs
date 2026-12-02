@@ -648,7 +648,9 @@ impl PdfCraftApp {
     /// them up with the reason when the download failed.
     #[cfg(target_arch = "wasm32")]
     fn start_waiting_web_batch(&mut self) {
-        let Some((_, settings)) = &self.ocr_web_waiting else { return };
+        if self.ocr_web_waiting.is_none() {
+            return;
+        }
         if pdfcraft_engine::ocr::engine_unavailable_reason().is_none() {
             if let Some((files, settings)) = self.ocr_web_waiting.take() {
                 self.start_web_batch(files, settings);

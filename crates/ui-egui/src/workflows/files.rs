@@ -678,7 +678,7 @@ impl PdfCraftApp {
                         at = at.saturating_add(pages);
                     }
                 }
-                Err(e) => self.notify_error(e),
+                Err(e) => self.notify_edit_error(&e),
             }
         }
         if at > start
