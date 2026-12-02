@@ -756,53 +756,37 @@ fn flattening_keeps_a_valued_widget_it_cannot_draw() {
     assert_eq!(value(6), Some(Object::name("Yes")));
 }
 
-/// #4017: a widget with no appearance whose field has no value (none, or an empty string) has
-/// nothing to lose, so flattening removes it instead of leaving a fillable field behind. One whose
-/// value it inherits from its parent field still stays (#1794).
+/// A widget is removed only when its appearance was drawn into the page: one that couldn't be
+/// drawn stays a field whatever its value (none, an empty string, an unchecked box a viewer draws
+/// from `/MK`, one inherited from a parent), and so does one whose appearance can't be placed (a
+/// degenerate /BBox). Whether a value is worth keeping is not guessed (this replaces #4017, which
+/// removed undrawable widgets without a value).
 #[test]
-fn flattening_removes_an_empty_widget_it_cannot_draw() {
+fn flattening_keeps_every_widget_it_cannot_draw() {
     let page = stream("", " ");
     let mut doc = build(&[
-        "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [5 0 R 6 0 R 7 0 R 8 0 R] >> >>",
+        "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [5 0 R 6 0 R 7 0 R 8 0 R 10 0 R 11 0 R] >> >>",
         "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
-        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << >> /Contents 4 0 R /Annots [5 0 R 6 0 R 7 0 R 9 0 R] >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << >> /Contents 4 0 R /Annots [5 0 R 6 0 R 7 0 R 9 0 R 10 0 R 11 0 R] >>",
         &page,
         "<< /Type /Annot /Subtype /Widget /FT /Tx /T (no_value) /Rect [10 10 150 40] /F 4 >>",
         "<< /Type /Annot /Subtype /Widget /FT /Tx /T (empty) /V () /Rect [10 50 150 80] /F 4 >>",
-        "<< /Type /Annot /Subtype /Widget /FT /Tx /T (drawn) /Rect [10 90 150 120] /F 4 /AP << /N 10 0 R >> >>",
+        "<< /Type /Annot /Subtype /Widget /FT /Tx /T (drawn) /Rect [10 90 150 120] /F 4 /AP << /N 12 0 R >> >>",
         "<< /FT /Tx /T (parent) /V (Ada) /Kids [9 0 R] >>",
         "<< /Type /Annot /Subtype /Widget /Parent 8 0 R /Rect [10 130 150 160] /F 4 >>",
+        "<< /Type /Annot /Subtype /Widget /FT /Btn /T (box) /V /Off /AS /Off /Rect [10 165 25 180] /F 4 /MK << /BC [0 0 0] >> >>",
+        "<< /Type /Annot /Subtype /Widget /FT /Tx /T (flat) /V (Bo) /Rect [30 165 150 180] /F 4 /AP << /N 13 0 R >> >>",
         "<< /Type /XObject /Subtype /Form /BBox [0 0 140 30] /Length 0 >>\nstream\n\nendstream",
+        "<< /Type /XObject /Subtype /Form /BBox [0 0 0 0] /Length 0 >>\nstream\n\nendstream",
     ]);
-    assert_eq!(flatten(&mut doc, &[0], false, true).unwrap(), 1, "only the field with an appearance is drawn");
+    assert_eq!(flatten(&mut doc, &[0], false, true).unwrap(), 1, "only the field with a placeable appearance is drawn");
     let doc = reopen(&doc);
     let refs = |o: &Object| -> Vec<u32> { doc.resolve(o).as_array().unwrap().iter().filter_map(|f| f.as_ref()).map(|r| r.num).collect() };
     let p = &pdfcraft_model::pages(&doc)[0];
-    assert_eq!(refs(p.dict.get(b"Annots").unwrap()), [9], "only the widget with an inherited value stays on the page");
+    assert_eq!(refs(p.dict.get(b"Annots").unwrap()), [5, 6, 9, 10, 11], "every undrawn widget stays on the page");
     let root = doc.root().unwrap();
     let af = doc.resolve(doc.get(root).as_dict().unwrap().get(b"AcroForm").unwrap());
-    assert_eq!(refs(af.as_dict().unwrap().get(b"Fields").unwrap()), [8], "and its field in the form");
-}
-
-/// #4017: when the walk up the parent fields reaches its limit before finding a value, the widget
-/// stays: an unverified value must not be removed. Here `/V` sits on the 64th ancestor.
-#[test]
-fn flattening_keeps_a_widget_whose_value_is_past_the_parent_limit() {
-    let page = stream("", " ");
-    let mut objs: Vec<String> = vec![
-        "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [69 0 R] >> >>".into(),
-        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
-        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << >> /Contents 4 0 R /Annots [5 0 R] >>".into(),
-        page,
-        "<< /Type /Annot /Subtype /Widget /Parent 6 0 R /Rect [10 10 150 40] /F 4 >>".into(),
-    ];
-    objs.extend((6..69).map(|n| format!("<< /Parent {} 0 R /Kids [{} 0 R] >>", n + 1, n - 1)));
-    objs.push("<< /FT /Tx /T (deep) /V (Ada) /Kids [68 0 R] >>".into());
-    let mut doc = build(&objs.iter().map(String::as_str).collect::<Vec<_>>());
-    flatten(&mut doc, &[0], false, true).unwrap();
-    let doc = reopen(&doc);
-    let annots = pdfcraft_model::pages(&doc)[0].dict.get(b"Annots").map(|a| doc.resolve(a).as_array().map_or(0, Vec::len));
-    assert_eq!(annots, Some(1), "the widget stays");
+    assert_eq!(refs(af.as_dict().unwrap().get(b"Fields").unwrap()), [5, 6, 8, 10, 11], "and its field in the form");
 }
 
 /// #1794, #5631: a reply this builder cannot draw goes with the comment it replies to, as its

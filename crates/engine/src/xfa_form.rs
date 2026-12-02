@@ -4,7 +4,7 @@
 //! form static).
 
 use crate::edit::EditCtx;
-use crate::xfa_note::{XFA_LAYOUT_PREFIX, XFA_REMOVED_PREFIX};
+use crate::xfa_note::{XFA_EDIT_PREFIX, XFA_LAYOUT_PREFIX, XFA_REMOVED_PREFIX};
 use crate::{Document, EditError, XfaEdit, XfaNote};
 
 /// What a document's XFA form gives in mPDF: the one classification the notices, Document
@@ -203,6 +203,7 @@ pub(crate) fn open_xfa(doc: &mut Document) {
         }
     };
     doc.xfa_kind = kind;
+    doc.xfa_placeholder_page = kind == Some(XfaForm::Placeholder);
     doc.xfa_warnings = notes;
     publish_xfa_warnings(doc);
 }
@@ -241,7 +242,7 @@ pub(crate) fn strip_xfa(doc: &mut pdfcraft_cos::Document, cx: &mut EditCtx) -> R
 /// removed fields, or an undo put the XFA back. The kind is classified again here and kept.
 pub(crate) fn sync_xfa_state(doc: &mut Document) {
     let Some(cos) = doc.editor.as_ref().map(|e| &e.cos) else { return };
-    let kind = xfa_form_of(cos);
+    let kind = xfa_form_of(cos).map(|k| settled(k, doc.xfa_placeholder_page));
     match kind {
         // Back after an undo, or another kind now: the notes apply afresh, what a strip said
         // doesn't. While the kind stays, the notes do (an edit's own note is added after).
@@ -257,11 +258,20 @@ pub(crate) fn sync_xfa_state(doc: &mut Document) {
     publish_xfa_warnings(doc);
 }
 
+/// What an edited document's form is called, from what [`classify`] says of its file now and
+/// whether it opened showing the file's placeholder page: a dynamic form left without fields by an
+/// edit (its fallback fields flattened into the pages, or deleted) shows the pages it had, so it
+/// stays dynamic; only one that opened as a placeholder is called one. A file opened afresh has
+/// no history and is classified from what it holds.
+fn settled(kind: XfaForm, placeholder_page: bool) -> XfaForm {
+    if kind == XfaForm::Placeholder && !placeholder_page { XfaForm::Dynamic } else { kind }
+}
+
 /// Whether `w` is one of the notes this module gives (a notice, what a strip said, a note on an
 /// earlier layout), so a stale one can be told from other warnings.
 pub(crate) fn is_xfa_note(w: &str) -> bool {
     [XFA_STATIC_NOTICE, XFA_DYNAMIC_NOTICE, XFA_PLACEHOLDER_NOTICE].contains(&w)
-        || [XFA_REMOVED_PREFIX, XFA_LAYOUT_PREFIX].iter().any(|p| w.starts_with(p))
+        || [XFA_REMOVED_PREFIX, XFA_EDIT_PREFIX, XFA_LAYOUT_PREFIX].iter().any(|p| w.starts_with(p))
 }
 
 /// After an undo or redo, forget what the last edit said about the XFA (as its other notes are
@@ -453,7 +463,7 @@ mod tests {
 
     /// A dynamic form with a fallback AcroForm says its fields are that fallback. Flattening bakes
     /// the fallback fields in and says how many, and that the template's fields were not; the XFA
-    /// packets stay, and the form is now only its template.
+    /// packets stay, and the form, its fallback baked into the pages, is still called dynamic.
     #[test]
     fn flattening_a_dynamic_forms_fallback_fields_says_what_was_baked_and_keeps_the_xfa() {
         let bytes = Arc::new(pdfcraft_testkit::xfa::dynamic_form_with_fallback("<form1><name>Ada</name></form1>"));
@@ -470,11 +480,15 @@ mod tests {
         let w = &d.info.warnings;
         assert!(w.iter().any(|n| n.contains("1 fallback field widget(s) were drawn into the pages")), "{w:?}");
         assert!(!w.iter().any(|n| n.contains("could not be drawn")), "{w:?}");
-        assert_eq!(d.xfa_form(), Some(XfaForm::Placeholder));
-        assert!(w.iter().any(|n| n == XFA_PLACEHOLDER_NOTICE) && !w.iter().any(|n| n == XFA_DYNAMIC_NOTICE), "the notice follows the form: {w:?}");
+        // The baked fallback form shows: still dynamic, never a placeholder, which only a form
+        // that opened showing the file's placeholder page is.
+        assert_eq!(d.xfa_form(), Some(XfaForm::Dynamic));
+        assert!(w.iter().any(|n| n == XFA_DYNAMIC_NOTICE) && !w.iter().any(|n| n == XFA_PLACEHOLDER_NOTICE), "{w:?}");
         for saved in [s.save_bytes(id).unwrap(), s.save_full_bytes(id).unwrap()] {
             assert_eq!(packets(&saved), packets(&bytes));
         }
+        s.undo(id).unwrap();
+        assert_eq!(s.get(id).unwrap().xfa_form(), Some(XfaForm::Dynamic));
     }
 
     /// The XFA notes of the edit's result (what a tool returns with the edit), for `id`.
@@ -632,7 +646,7 @@ mod tests {
         // A static form whose text field holds a value but has no appearance: the check box is
         // drawn, the text field can't be, so it stays and so does the XFA.
         let valued_without_appearance =
-            same_length(pdfcraft_testkit::xfa::static_form("<form1/>"), &[("/MK << /BC [0 0 0] >>", "/V (Ada)             ")]);
+            same_length(pdfcraft_testkit::xfa::static_form("<form1/>"), &[("/AP << /N 11 0 R >>", "/V (Ada)           ")]);
         // A dynamic form's fallback field, empty and without an appearance: removed, nothing drawn.
         let empty_fallback = same_length(
             pdfcraft_testkit::xfa::dynamic_form_with_fallback(""),
@@ -760,17 +774,21 @@ mod tests {
     }
 
     /// The notes come from what the flattener did, not from how many fields went: a drawn check
-    /// box, a valued text field left as a field, an empty fallback field removed with nothing drawn.
+    /// box, a text field without an appearance left as a field, whatever its value, and so is one
+    /// whose appearance can't be placed. Its note is not called a removal.
     #[test]
-    fn a_kept_xfa_note_counts_what_was_drawn_removed_and_left() {
+    fn a_kept_xfa_note_counts_what_was_drawn_and_left() {
         let same_length = |bytes: Vec<u8>, from: &str, to: &str| String::from_utf8_lossy(&bytes).replacen(from, to, 1).into_bytes();
         let mut s = Session::new().with_clock(|| 1_700_000_000);
-        let valued = same_length(pdfcraft_testkit::xfa::static_form("<form1/>"), "/MK << /BC [0 0 0] >>", "/V (Ada)             ");
+        let valued = same_length(pdfcraft_testkit::xfa::static_form("<form1/>"), "/AP << /N 11 0 R >>", "/V (Ada)           ");
         let id = s.open("valued.pdf", None, Arc::new(valued), None).unwrap();
         s.apply(id, Edit::Flatten { comments: false, fields: true }).unwrap();
         let said = xfa_notices(&s, id).join(" | ");
         assert!(said.contains("1 of the form's own field widget(s) were drawn") && said.contains("1 field widget(s) could not be drawn"), "{said}");
         assert!(said.contains("some of the form's own fields are still there"), "{said}");
+        let warned = notes(s.get(id).unwrap());
+        assert!(warned.iter().any(|w| w.starts_with("XFA form, last edit: The XFA was kept")), "{warned:?}");
+        assert!(!warned.iter().any(|w| w.starts_with("XFA removed:")), "the XFA was not removed: {warned:?}");
         // What the flatten said goes with it on undo, from the notes and the document's warnings.
         s.undo(id).unwrap();
         let d = s.get(id).unwrap();
@@ -783,15 +801,15 @@ mod tests {
         let id = s.open("empty.pdf", None, Arc::new(empty), None).unwrap();
         s.apply(id, Edit::Flatten { comments: false, fields: true }).unwrap();
         let said = xfa_notices(&s, id).join(" | ");
-        assert!(said.contains("1 empty field widget(s) without an appearance were removed") && !said.contains("drawn into"), "{said}");
-        // A valued fallback field whose appearance can't be placed (a degenerate /BBox) stays a
-        // field: removing it would lose its value.
+        assert_eq!(s.get(id).unwrap().form.len(), 1, "the empty field stays: nothing was drawn for it");
+        assert!(said.contains("1 field widget(s) could not be drawn") && !said.contains("drawn into"), "{said}");
+        // A fallback field whose appearance can't be placed (a degenerate /BBox) stays a field.
         let degenerate = String::from_utf8_lossy(&pdfcraft_testkit::xfa::dynamic_form_with_fallback(""))
             .replacen("/BBox [0 0 228 20]", "/BBox [0 0 0 0]   ", 1)
             .into_bytes();
         let id = s.open("degenerate.pdf", None, Arc::new(degenerate), None).unwrap();
         s.apply(id, Edit::Flatten { comments: false, fields: true }).unwrap();
-        assert_eq!(s.get(id).unwrap().form.len(), 1, "the valued field stays");
+        assert_eq!(s.get(id).unwrap().form.len(), 1, "the field stays");
         let said = xfa_notices(&s, id).join(" | ");
         assert!(said.contains("1 field widget(s) could not be drawn") && !said.contains("removed"), "{said}");
     }
@@ -800,7 +818,7 @@ mod tests {
     #[test]
     fn revert_forgets_the_last_edits_xfa_notes() {
         let valued = String::from_utf8_lossy(&pdfcraft_testkit::xfa::static_form("<form1/>"))
-            .replacen("/MK << /BC [0 0 0] >>", "/V (Ada)             ", 1)
+            .replacen("/AP << /N 11 0 R >>", "/V (Ada)           ", 1)
             .into_bytes();
         let mut s = Session::new().with_clock(|| 1_700_000_000);
         let id = s.open("valued.pdf", None, Arc::new(valued), None).unwrap();

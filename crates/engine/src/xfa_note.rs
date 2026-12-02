@@ -38,9 +38,9 @@ pub enum XfaEdit {
     /// A batch's Flatten form fields step left the form alone: nobody was there to confirm the
     /// data loss.
     FlattenSkipped,
-    /// Flattening kept the XFA: widgets drawn (the form's own, fallback ones), removed with
-    /// nothing to draw, and left as fields, and why it stayed.
-    Kept { own_drawn: usize, fallback_drawn: usize, removed: usize, left: usize, why: KeptWhy },
+    /// Flattening kept the XFA: widgets drawn (the form's own, fallback ones) and left as fields,
+    /// and why it stayed.
+    Kept { own_drawn: usize, fallback_drawn: usize, left: usize, why: KeptWhy },
 }
 
 /// What one action step did to a file's XFA form: the step's label (English, as
@@ -70,8 +70,11 @@ pub enum KeptWhy {
     NoneDrawn,
 }
 
-/// How the English of a strip's or flatten's note starts in the document's warnings.
+/// How the English of a note on an edit that took the XFA out starts in the document's warnings.
 pub(crate) const XFA_REMOVED_PREFIX: &str = "XFA removed: ";
+
+/// How the English of a note on an edit that kept the XFA starts.
+pub(crate) const XFA_EDIT_PREFIX: &str = "XFA form, last edit: ";
 
 /// How the English of a stored layout warning starts.
 pub(crate) const XFA_LAYOUT_PREFIX: &str = "An earlier layout of this XFA form left out: ";
@@ -81,6 +84,7 @@ impl std::fmt::Display for XfaNote {
         match self {
             XfaNote::Notice(form) => f.write_str(crate::xfa_form::xfa_notice(*form)),
             XfaNote::LayoutLeftOut(w) => write!(f, "{XFA_LAYOUT_PREFIX}{w}"),
+            XfaNote::Edit(e @ (XfaEdit::Kept { .. } | XfaEdit::FlattenSkipped)) => write!(f, "{XFA_EDIT_PREFIX}{e}"),
             XfaNote::Edit(e) => write!(f, "{XFA_REMOVED_PREFIX}{e}"),
         }
     }
@@ -107,7 +111,7 @@ impl std::fmt::Display for XfaEdit {
                 "Removing the form fields took the XFA out of the form: the form's XFA data is gone, and any values in it that differed from the visible fields are lost",
             ),
             XfaEdit::FlattenSkipped => f.write_str(crate::actions::XFA_FLATTEN_SKIPPED),
-            XfaEdit::Kept { own_drawn, fallback_drawn, removed, left, why } => {
+            XfaEdit::Kept { own_drawn, fallback_drawn, left, why } => {
                 let mut parts = Vec::new();
                 if *own_drawn > 0 {
                     parts.push(format!("{own_drawn} of the form's own field widget(s) were drawn into the pages"));
@@ -115,11 +119,8 @@ impl std::fmt::Display for XfaEdit {
                 if *fallback_drawn > 0 {
                     parts.push(format!("{fallback_drawn} fallback field widget(s) were drawn into the pages"));
                 }
-                if *removed > 0 {
-                    parts.push(format!("{removed} empty field widget(s) without an appearance were removed, with nothing to draw"));
-                }
                 if *left > 0 {
-                    parts.push(format!("{left} field widget(s) could not be drawn (a value but no usable appearance) and are still fields"));
+                    parts.push(format!("{left} field widget(s) could not be drawn (no usable appearance) and are still fields"));
                 }
                 if parts.is_empty() {
                     parts.push("no field was flattened".into());

@@ -1696,7 +1696,7 @@ fn the_xfa_notices_are_in_german() {
 fn every_xfa_note_text_has_german_here() {
     let src = tl_calls_joined(include_str!("../xfa_text.rs"));
     let texts: Vec<&str> = src.split("tl!(\"").skip(1).filter_map(|call| call.split('"').next()).filter(|t| !t.is_empty()).collect();
-    assert_eq!(texts.len(), 24, "{texts:?}");
+    assert_eq!(texts.len(), 23, "{texts:?}");
     for text in texts {
         // `tl!(s.step)` names an action step, which the catalogs translate.
         assert!(LOCAL_DE.iter().any(|(english, _)| *english == text), "no German for: {text}");

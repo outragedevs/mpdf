@@ -250,6 +250,7 @@ impl Session {
             fonts_stale: false,
             xfa_warnings: Vec::new(),
             xfa_kind: None,
+            xfa_placeholder_page: false,
             edit_notices: Vec::new(),
         }
     }

@@ -54,33 +54,6 @@ fn appearance(doc: &Document, d: &Dict) -> Option<ObjRef> {
     }
 }
 
-/// Whether a widget's field has a value: its `/V`, or the nearest one inherited through `/Parent`
-/// (ISO 32000-2 §12.7.4.1). An empty string or array is no value, nor is a button's `/Off` (an
-/// unchecked box shows nothing to lose). Past the depth limit the answer is yes: a value that
-/// wasn't checked must not be removed.
-fn has_value(doc: &Document, widget: &Dict) -> bool {
-    let mut d = widget.clone();
-    let mut seen = HashSet::new();
-    for _ in 0..64 {
-        if let Some(v) = d.get(b"V") {
-            let v = doc.resolve(v);
-            if v.as_name() == Some(b"Off") {
-                return false;
-            }
-            return match &*v {
-                Object::Null => false,
-                Object::String(s) => !s.to_text().is_empty(),
-                Object::Array(a) => !a.is_empty(),
-                _ => true,
-            };
-        }
-        let Some(parent) = d.reference(b"Parent").filter(|p| seen.insert(*p)) else { return false };
-        let Some(next) = doc.get(parent).as_dict().cloned() else { return false };
-        d = next;
-    }
-    true
-}
-
 /// Algorithm 8.1: the matrix that maps the form's bounding box onto the annotation rectangle.
 fn placement(doc: &Document, form: &Dict, rect: [f64; 4]) -> Option<[f64; 6]> {
     let bbox = nums(doc, form.get(b"BBox")).filter(|b| b.len() == 4)?;
@@ -437,17 +410,14 @@ fn flatten_which(doc: &mut Document, pages: &[usize], which: Which) -> Result<Fl
     Ok(done)
 }
 
-/// What a flatten did, counted apart: comments drawn into the pages, and form field widgets
-/// drawn or removed without drawing (an empty field with no appearance: nothing to lose).
-/// Widgets that stayed (a value but no appearance to draw it with) are in neither set.
+/// What a flatten did, counted apart: comments drawn into the pages, and form field widgets drawn
+/// into them. A widget is removed only when it was drawn; every other one stays a field.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Flattened {
     /// Comments (and Fill & Sign marks) whose appearance was drawn into a page.
     pub comments_drawn: usize,
     /// Widgets whose appearance was drawn into a page (each then removed).
     pub widgets_drawn: HashSet<ObjRef>,
-    /// Widgets removed without anything drawn for them.
-    pub widgets_removed: HashSet<ObjRef>,
 }
 
 impl Flattened {
@@ -560,32 +530,23 @@ fn flatten_in(doc: &mut Document, pages: &[usize], which: Which) -> Result<Flatt
                     drew = true;
                 }
             }
-            // A comment whose ink was not written into the page stays. Removing it would drop
-            // the annotation (a cloudy square this builder cannot draw, for example) with nothing
-            // left on the page. A widget stays when it has no appearance to draw at all (none
-            // stored, or none for its selected state): removing it would lose the field's value
-            // with nothing in its place (#1794), and so does one whose appearance can't be placed
-            // (a missing or degenerate /BBox) while its field has a value: removing it would lose
-            // the value just the same. One whose appearance draws nothing (an empty stream) is
-            // drawn, as nothing, and goes; one whose field has no value goes without drawing:
-            // there is nothing to lose (#4017).
+            // What was not written into the page stays, whatever the reason: no appearance (none
+            // stored, or none for the selected state), one that can't be placed (a missing or
+            // degenerate /BBox), no /Rect. Removing it would drop the annotation, or a field and
+            // whatever it holds or shows (a viewer may draw a box from /MK), with nothing in its
+            // place (#1794). Whether a field's value is worth keeping is not guessed. One whose
+            // appearance draws nothing (an empty stream) is drawn, as nothing, and goes.
             if !drew {
-                let keep = if widget { has_value(doc, d) } else { appearance(doc, d).is_none() };
-                if keep && let Some(r) = entry.as_ref() {
+                if let Some(r) = entry.as_ref() {
                     undrawn.insert(r);
                 }
-                if !widget || keep {
-                    continue;
-                }
+                continue;
             }
             match entry.as_ref() {
                 Some(r) => {
                     gone.insert(r);
                     if widget {
                         removed_widgets.insert(r);
-                        if !drew {
-                            done.widgets_removed.insert(r);
-                        }
                     }
                 }
                 None => {

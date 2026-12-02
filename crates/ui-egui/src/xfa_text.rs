@@ -70,7 +70,7 @@ pub(crate) fn edit(e: &XfaEdit) -> String {
             "skipped: this is an XFA form, and flattening its fields would remove its XFA data and lose any values in it that differ from the visible fields (Flatten form fields on the open document asks first)"
         )
         .to_string(),
-        XfaEdit::Kept { own_drawn, fallback_drawn, removed, left, why } => {
+        XfaEdit::Kept { own_drawn, fallback_drawn, left, why } => {
             let mut parts = Vec::new();
             if *own_drawn > 0 {
                 parts.push(crate::i18n::fmt(tl!("{n} of the form's own field widget(s) were drawn into the pages"), &[("n", &n(own_drawn))]));
@@ -78,15 +78,9 @@ pub(crate) fn edit(e: &XfaEdit) -> String {
             if *fallback_drawn > 0 {
                 parts.push(crate::i18n::fmt(tl!("{n} fallback field widget(s) were drawn into the pages"), &[("n", &n(fallback_drawn))]));
             }
-            if *removed > 0 {
-                parts.push(crate::i18n::fmt(
-                    tl!("{n} empty field widget(s) without an appearance were removed, with nothing to draw"),
-                    &[("n", &n(removed))],
-                ));
-            }
             if *left > 0 {
                 parts.push(crate::i18n::fmt(
-                    tl!("{n} field widget(s) could not be drawn (a value but no usable appearance) and are still fields"),
+                    tl!("{n} field widget(s) could not be drawn (no usable appearance) and are still fields"),
                     &[("n", &n(left))],
                 ));
             }

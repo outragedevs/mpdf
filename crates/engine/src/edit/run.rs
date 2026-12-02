@@ -1155,10 +1155,9 @@ fn own_widgets(doc: &pdfcraft_cos::Document) -> std::collections::HashSet<pdfcra
 }
 
 /// What flattening the fields of an XFA form that keeps its XFA did, from the flattener's own
-/// counts: widgets drawn into the pages (the form's own, `own_drawn`, and fallback ones), widgets
-/// removed with nothing to draw (empty, without an appearance), and widgets still there (a value
-/// but no appearance to draw it with; `own_left` of them the form's own), then why the XFA
-/// stayed. `may_strip`: the XFA could have gone at all.
+/// counts: widgets drawn into the pages (the form's own, `own_drawn`, and fallback ones) and
+/// widgets still there (not drawn; `own_left` of them the form's own), then why the XFA stayed.
+/// `may_strip`: the XFA could have gone at all.
 fn kept_xfa_note(
     done: &pdfcraft_edit::Flattened,
     own_drawn: usize,
@@ -1179,7 +1178,6 @@ fn kept_xfa_note(
     crate::XfaEdit::Kept {
         own_drawn,
         fallback_drawn: done.widgets_drawn.len().saturating_sub(own_drawn),
-        removed: done.widgets_removed.len(),
         left: pdfcraft_forms::fields(doc).iter().map(|f| f.widgets.len()).sum::<usize>(),
         why,
     }

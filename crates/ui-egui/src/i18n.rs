@@ -785,12 +785,8 @@ const LOCAL_DE: &[(&str, &str)] = &[
     ("{n} of the form's own field widget(s) were drawn into the pages", "{n} eigene Feldelement(e) des Formulars wurden in die Seiten übernommen"),
     ("{n} fallback field widget(s) were drawn into the pages", "{n} Ersatzfeldelement(e) wurden in die Seiten übernommen"),
     (
-        "{n} empty field widget(s) without an appearance were removed, with nothing to draw",
-        "{n} leere Feldelement(e) ohne Darstellung wurden entfernt, ohne dass etwas zu übernehmen war",
-    ),
-    (
-        "{n} field widget(s) could not be drawn (a value but no usable appearance) and are still fields",
-        "{n} Feldelement(e) konnten nicht übernommen werden (ein Wert, aber keine verwendbare Darstellung) und bleiben Felder",
+        "{n} field widget(s) could not be drawn (no usable appearance) and are still fields",
+        "{n} Feldelement(e) konnten nicht übernommen werden (keine verwendbare Darstellung) und bleiben Felder",
     ),
     ("no field was flattened", "kein Feld wurde reduziert"),
     (

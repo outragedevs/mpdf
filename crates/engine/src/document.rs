@@ -76,6 +76,10 @@ pub struct Document {
     /// The document's XFA form, classified on opening and after edits that may change its shape
     /// ([`Document::xfa_form`] reads it, so drawing decodes nothing).
     pub(crate) xfa_kind: Option<XfaForm>,
+    /// The document opened as a dynamic XFA form showing only the file's placeholder page: only
+    /// then is it called a placeholder later (a dynamic form whose fallback fields were flattened
+    /// shows them baked into its pages, not a placeholder).
+    pub(crate) xfa_placeholder_page: bool,
     /// What the last successful [`Session::apply`](crate::Session::apply) wants said (see
     /// [`EditNotice`]): text its fonts can't draw, pages whose own backdrop stays off, places
     /// applied redactions left that still hold the removed text. The interface shows it; tools

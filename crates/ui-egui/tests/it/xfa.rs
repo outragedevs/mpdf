@@ -182,7 +182,10 @@ fn flattening_a_dynamic_xfa_forms_fallback_fields_asks_first() {
     h.get_by_label_contains("Only this dynamic XFA form's fallback fields are baked in");
     h.get_by_label("Flatten form fields").click();
     h.run_steps(3);
-    assert_eq!(xfa(&h), Some(pdfcraft_engine::XfaForm::Placeholder), "the XFA stays");
+    // The XFA stays, and the form, its fallback baked into the page, is still dynamic: it is
+    // not called a placeholder.
+    assert_eq!(xfa(&h), Some(pdfcraft_engine::XfaForm::Dynamic), "the XFA stays");
+    h.get_by_label_contains("what you see is the file's fallback form");
 }
 
 /// Applying redactions to an XFA form takes its XFA out (its data mirrors the redacted values),
@@ -245,7 +248,7 @@ fn a_stale_flatten_confirmation_flattens_nothing() {
 #[test]
 fn flattening_that_keeps_the_xfa_says_so_after_the_question() {
     let bytes = String::from_utf8_lossy(&pdfcraft_testkit::xfa::static_form("<form1/>"))
-        .replacen("/MK << /BC [0 0 0] >>", "/V (Ada)             ", 1)
+        .replacen("/AP << /N 11 0 R >>", "/V (Ada)           ", 1)
         .into_bytes();
     let mut h = open(bytes);
     assert!(h.state_mut().execute("form.flatten"));
@@ -266,12 +269,14 @@ fn the_xfa_notes_are_said_in_german() {
         return;
     }
     let bytes = String::from_utf8_lossy(&pdfcraft_testkit::xfa::laid_out_form("", &["rows past 500 in the table"]))
-        .replacen("/MK << /BC [0 0 0] >>", "/V (Ada)             ", 1)
+        .replacen("/AP << /N 11 0 R >>", "/V (Ada)           ", 1)
         .into_bytes();
     let mut h = open_in("de", bytes);
     assert!(h.state_mut().apply_edit(pdfcraft_engine::Edit::Flatten { comments: false, fields: true }));
     h.run_steps(3);
-    h.get_by_label_contains("XFA blieb erhalten: 1 eigene Feldelement(e) des Formulars wurden in die Seiten übernommen; 1 Feldelement(e) konnten nicht übernommen werden");
+    h.get_by_label_contains(
+        "XFA blieb erhalten: 1 eigene Feldelement(e) des Formulars wurden in die Seiten übernommen; 1 Feldelement(e) konnten nicht übernommen werden",
+    );
     h.state_mut().dialog = Some(pdfcraft_ui_egui::Dialog::Properties(pdfcraft_ui_egui::PropsTab::Advanced));
     h.run_steps(3);
     assert!(h.query_all_by_label_contains("Hinweise zum XFA-Formular").count() >= 1);

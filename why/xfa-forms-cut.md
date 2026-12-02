@@ -51,9 +51,10 @@ be fixed to stay safe.
   when stored indirectly (`pdfcraft_forms::xfa::xfa_packets`). Flattening decides afterwards, from what
   the flattener reports it drew (`pdfcraft_edit::flatten_counted`): the XFA goes only when at
   least one of those own fields was drawn into the page and none was left behind; otherwise it
-  stays and the note counts what was drawn, removed and left. A widget whose field has a value
-  but whose appearance can't be drawn (none, or a missing or degenerate `/BBox`) stays a field
-  and counts as left; only a widget without a value goes without drawing. Applying redactions, sanitizing and
+  stays and the note counts what was drawn and left. Flattening removes a widget only when its
+  appearance was drawn into the page; every other one stays a field, whatever its value, and
+  counts as left. A note on an edit that kept the XFA starts "XFA form, last edit:", not "XFA
+  removed:". Applying redactions, sanitizing and
   removing the form fields as hidden information say the XFA loss in their desktop summary. The function is `pdfcraft_forms::xfa::strip`.
 - Files an earlier PdfCraft laid out keep their pages and fields; the forms layer still reads the
   private keys it wrote there (round check boxes, date fields, image buttons), and `strip` removes
