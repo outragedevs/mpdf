@@ -18,6 +18,11 @@ the automation tools, the tests and the parity claims. Removed so far:
 - **Showcase PDF and README screenshots.** `cargo xtask demo-pdf` (which downloaded fonts and ran a
   browser), `cargo xtask screenshots`, the `shot` example, `assets/demo/` and `docs/images/` are
   gone. Screenshots for checking a change come from the control channel (`--control`).
+- **GIF, PCX and JPEG 2000 files.** Create PDF, Combine files, Add Image, stamps, watermarks and
+  image fields take PNG, JPEG, TIFF and BMP; a GIF, PCX or JPEG 2000 file is refused like any file
+  mPDF can't convert. Images of these kinds inside a PDF still show, print and save unchanged, and
+  an XFA form still shows a GIF its data holds. A JPEG 2000 picture PdfCraft added earlier still
+  copies and pastes within its own document, but not into another.
 
 **Why:** every feature is code to review, dependencies to update and behaviour to keep working on
 the office's servers. A feature nobody uses only costs that.

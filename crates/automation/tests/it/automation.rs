@@ -10427,11 +10427,11 @@ fn xfa_data_files_export_and_import_through_tools() {
     let country = fields["fields"].as_array().unwrap().iter().find(|f| f["name"] == "country").unwrap();
     assert_eq!(country["value"], json!("CA"));
     // A picture for the image field, through form_set_image, lands in the data.
-    std::fs::write(dir.join("pic.gif"), pdfcraft_xfa::fixtures::TINY_GIF).unwrap();
-    ok(&mut a, "form_set_image", json!({ "doc": doc, "field": "photo", "path": "pic.gif" }));
+    std::fs::write(dir.join("pic.bmp"), pdfcraft_xfa::fixtures::tiny_bmp(false)).unwrap();
+    ok(&mut a, "form_set_image", json!({ "doc": doc, "field": "photo", "path": "pic.bmp" }));
     ok(&mut a, "doc_export_data", json!({ "doc": doc, "path": "after.xml", "what": "fields" }));
     let after = std::fs::read_to_string(dir.join("after.xml")).unwrap();
-    assert!(after.contains("<photo xfa:contentType=\"image/gif\">R0lGODlh"), "{after}");
+    assert!(after.contains("<photo xfa:contentType=\"image/bmp\">Qk"), "{after}");
     // XDP is for XFA forms only.
     std::fs::write(dir.join("plain.pdf"), pdfcraft_xfa::fixtures::static_shell("<form1><page1><name>Ada</name></page1></form1>")).unwrap();
     let plain = ok(&mut a, "doc_open", json!({ "path": "plain.pdf" }))["doc"].as_u64().unwrap();

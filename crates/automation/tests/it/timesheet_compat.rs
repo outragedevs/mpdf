@@ -201,12 +201,12 @@ fn exact_image_field_tool_targets_duplicates_and_rejects_invalid_ids() {
         cos.update_dict(field.obj, |d| d.set(b"T".to_vec(), pdfcraft_cos::PdfString::text("same"))).unwrap();
     }
     std::fs::write(dir.join("synthetic.pdf"), write_full(&cos, &Default::default()).unwrap()).unwrap();
-    std::fs::write(dir.join("picture.gif"), pdfcraft_xfa::fixtures::TINY_GIF).unwrap();
+    std::fs::write(dir.join("picture.png"), pdfcraft_xfa::fixtures::tiny_png()).unwrap();
     let mut a = Automation::new().with_root(&dir).unwrap();
     let id = call(&mut a, "doc_open", json!({"path":"synthetic.pdf"}))["doc"].as_u64().unwrap();
     let fields = call(&mut a, "form_fields", json!({"doc":id}));
     let second = fields["fields"][1]["field_id"].as_u64().unwrap();
-    call(&mut a, "form_set_image", json!({"doc":id,"field":"same","field_id":second,"path":"picture.gif"}));
+    call(&mut a, "form_set_image", json!({"doc":id,"field":"same","field_id":second,"path":"picture.png"}));
     let icons = |a: &mut Automation| {
         call(a, "doc_save", json!({"doc":id,"path":"saved.pdf"}));
         let cos = Document::open(Arc::new(std::fs::read(dir.join("saved.pdf")).unwrap())).unwrap();
@@ -229,13 +229,13 @@ fn exact_image_field_tool_targets_duplicates_and_rejects_invalid_ids() {
     };
     assert_eq!(icons(&mut a), [false, true]);
     for invalid in [json!(-1), json!(1.5), json!("bad"), json!(281474976710656u64)] {
-        assert!(a.call("form_set_image", &json!({"doc":id,"field":"same","field_id":invalid,"path":"picture.gif"})).is_err());
+        assert!(a.call("form_set_image", &json!({"doc":id,"field":"same","field_id":invalid,"path":"picture.png"})).is_err());
     }
-    assert!(a.call("form_set_image", &json!({"doc":id,"field":"missing","field_id":second,"path":"picture.gif"})).is_err());
+    assert!(a.call("form_set_image", &json!({"doc":id,"field":"missing","field_id":second,"path":"picture.png"})).is_err());
     assert_eq!(icons(&mut a), [false, true]);
     call(&mut a, "edit_undo", json!({"doc":id}));
     assert_eq!(icons(&mut a), [false, false]);
-    call(&mut a, "form_set_image", json!({"doc":id,"field":"same","path":"picture.gif"}));
+    call(&mut a, "form_set_image", json!({"doc":id,"field":"same","path":"picture.png"}));
     assert_eq!(icons(&mut a), [true, false]);
     let tool = pdfcraft_automation::tools().into_iter().find(|t| t.name == "form_set_image").unwrap();
     assert_eq!(tool.input_schema["properties"]["field_id"]["maximum"], 281474976710655u64);

@@ -330,7 +330,7 @@ pub enum Edit {
         name: String,
         props: Box<FieldProps>,
     },
-    /// An image field (or any button): show this image file (PNG, JPEG, TIFF, GIF, BMP).
+    /// An image field (or any button): show this image file (PNG, JPEG, TIFF, BMP).
     SetFieldImage {
         name: String,
         image: Arc<Vec<u8>>,

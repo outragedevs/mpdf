@@ -8,9 +8,6 @@ mod extract;
 mod jpeg_metadata;
 mod text_font;
 mod upright_image;
-#[cfg(test)]
-use craft_image_codecs::jp2_probe::JP2_SIGNATURE;
-use craft_image_codecs::jp2_probe::{is_jpx, probe_jpx};
 use craft_image_codecs::jpeg_probe::probe_jpeg;
 pub use extract::{
     ExtractedImage, ImageExport, PageImages, extract_images, image_file, image_file_within, page_image_file_in, page_image_file_within,
@@ -260,15 +257,6 @@ fn add_image(doc: &mut Document, img: Embedded, profiles: &mut Vec<(Vec<u8>, Obj
     doc.add(Object::Stream(stream))
 }
 
-/// A JPEG 2000 image (JP2 file or raw codestream), embedded as is (`/JPXDecode`; the colour
-/// space comes from the file).
-fn jpx(name: &str, bytes: &[u8]) -> Result<Embedded, CreateError> {
-    let probe = probe_jpx(bytes).map_err(|e| CreateError::Image(name.into(), e.message().into()))?;
-    let mut d = Dict::new();
-    d.set(b"Filter".to_vec(), Object::name("JPXDecode"));
-    Ok(Embedded { dict: d, data: bytes.to_vec(), filtered: true, smask: None, icc: None, px: (probe.width, probe.height), dpi: probe.dpi })
-}
-
 /// A JPEG embedded as it is, without its metadata. `carried` is what the caller knows of bytes
 /// that were encoded again from a file: their resolution, whatever the bytes' own headers say
 /// (without one the JFIF density counts), and the file's ICC profile, which the bytes' own comes
@@ -503,17 +491,9 @@ fn coloured_image<const N: usize>(pixels: &[u8], (w, h): (u32, u32), dpi: (f64, 
     Some(Embedded { dict: d, data: colour, filtered: false, smask, icc: None, px: (w, h), dpi })
 }
 
-/// BMP and GIF (the first frame), through `craft-image-codecs`. Their resolution is not read:
-/// 72 dpi, as for images without one.
+/// BMP, through `craft-image-codecs`. Its resolution is not read: 72 dpi, as for images
+/// without one.
 fn decoded(name: &str, bytes: &[u8], format: craft_image_codecs::Format) -> Result<Embedded, CreateError> {
-    // A GIF's first frame is painted on a canvas the size of its logical screen, however small
-    // the frame: a few bytes can ask for hundreds of MB.
-    if format == craft_image_codecs::Format::Gif
-        && let Some(&[w0, w1, h0, h1]) = bytes.get(6..10)
-        && u64::from(u16::from_le_bytes([w0, w1])) * u64::from(u16::from_le_bytes([h0, h1])) > MAX_GIF_PIXELS
-    {
-        return Err(CreateError::Image(name.into(), "the GIF's screen is larger than 4096×4096 pixels".into()));
-    }
     let bad = |m: String| CreateError::Image(name.into(), m);
     let img = craft_image_codecs::decode_as_with(format, bytes, &decoded_options()).map_err(|e| match e {
         craft_image_codecs::CodecError::LimitExceeded(m) => bad(format!("image too large: {m}")),
@@ -533,7 +513,7 @@ fn decoded(name: &str, bytes: &[u8], format: craft_image_codecs::Format) -> Resu
     made.ok_or_else(|| bad("not enough memory for this image".into()))
 }
 
-/// How a BMP or a GIF is decoded: to no more than [`MAX_DECODED_SMALL`]. With what
+/// How a BMP is decoded: to no more than [`MAX_DECODED_SMALL`]. With what
 /// [`coloured_image`] makes of it, no more than twice that is held.
 fn decoded_options() -> craft_image_codecs::DecodeOptions {
     craft_image_codecs::DecodeOptions {
@@ -542,98 +522,9 @@ fn decoded_options() -> craft_image_codecs::DecodeOptions {
     }
 }
 
-/// Most decoded bytes a BMP or a GIF may take (512 MiB, as before `craft-image-codecs`, whose own
+/// Most decoded bytes a BMP may take (512 MiB, as before `craft-image-codecs`, whose own
 /// limit is 8 GiB): its header alone says how large it is.
 const MAX_DECODED_SMALL: u64 = 512 << 20;
-
-fn le16(b: &[u8], at: usize) -> Option<u16> {
-    b.get(at..at + 2).map(|x| u16::from_le_bytes([x[0], x[1]]))
-}
-
-/// A PCX image: a 128-byte header (size at 4-11, resolution at 12 and 14, plane count at 65, bytes
-/// per plane row at 66), then run-length coded scanlines, each holding one row of every plane.
-fn pcx(name: &str, bytes: &[u8]) -> Result<Embedded, CreateError> {
-    let bad = |m: &str| CreateError::Image(name.into(), m.into());
-    let header = bytes.get(..128).ok_or_else(|| bad("a damaged PCX header"))?;
-    let word = |at: usize| le16(header, at).unwrap_or(0);
-    let byte = |at: usize| header.get(at).copied().unwrap_or(0);
-    let (bits, planes, stride) = (byte(3), usize::from(byte(65)), usize::from(word(66)));
-    let (Some(w), Some(h)) = (word(8).checked_sub(word(4)), word(10).checked_sub(word(6))) else {
-        return Err(bad("a damaged PCX header"));
-    };
-    let (w, h) = (usize::from(w) + 1, usize::from(h) + 1);
-    if planes == 0 || stride == 0 {
-        return Err(bad("a damaged PCX header"));
-    }
-    if !matches!((bits, planes), (8, 1 | 3) | (1, 1..=4)) {
-        return Err(bad("this PCX plane layout is not supported"));
-    }
-    if stride < (w * usize::from(bits)).div_ceil(8) {
-        return Err(bad("a damaged PCX header"));
-    }
-    let line = planes * stride;
-    if line.saturating_mul(h) > MAX_DECODED_BYTES || w.saturating_mul(h).saturating_mul(3) > MAX_DECODED_BYTES {
-        return Err(bad("unusual PCX image size"));
-    }
-    // Preserve Create PDF's legacy palette policy, not a second pixel decoder: monochrome
-    // is black/white and an indexed file without its VGA palette is interpreted as gray.
-    // The shared reader owns all RLE, plane unpacking and palette application.
-    let has_vga = bytes.len().checked_sub(769).is_some_and(|at| at >= 128 && bytes.get(at) == Some(&0x0C));
-    // The pinned decoder predates shared version-4 recognition. Its version byte is
-    // only a header acceptance check, not a switch for pixel or palette semantics.
-    // Keep this app's existing version-4 acceptance without replacing the shared pin.
-    let version_four = byte(1) == 4;
-    let normalize = version_four || (bits == 1 && planes == 1) || (bits == 8 && planes == 1 && !has_vga);
-    let mut input = std::borrow::Cow::Borrowed(bytes);
-    if normalize {
-        // Normalization must not add an unbounded copy of hostile compressed input.
-        if bytes.len() > MAX_DECODED_BYTES {
-            return Err(bad("unusual PCX input size"));
-        }
-        let mut copy = Vec::new();
-        copy.try_reserve_exact(bytes.len()).map_err(|_| bad("not enough memory for this image"))?;
-        copy.extend_from_slice(bytes);
-        if version_four && let Some(version) = copy.get_mut(1) {
-            *version = 5;
-        }
-        if bits == 1 && planes == 1 {
-            if let Some(palette) = copy.get_mut(16..22) {
-                palette.copy_from_slice(&[0, 0, 0, 255, 255, 255]);
-            }
-        } else if bits == 8
-            && planes == 1
-            && !has_vga
-            && let Some(info) = copy.get_mut(68..70)
-        {
-            info.copy_from_slice(&2u16.to_le_bytes());
-        }
-        input = std::borrow::Cow::Owned(copy);
-    }
-    let opts = craft_image_codecs::DecodeOptions {
-        limits: craft_image_codecs::Limits { max_alloc: MAX_DECODED_BYTES as u64, ..Default::default() },
-        ..Default::default()
-    };
-    let image = craft_image_codecs::decode_as_with(craft_image_codecs::Format::Pcx, &input, &opts).map_err(|e| bad(&e.to_string()))?;
-    if cut_off(&image) {
-        return Err(bad(INCOMPLETE));
-    }
-    // The accepted layouts above are RGB8 in the pinned shared decoder. Refuse an unexpected
-    // contract rather than interpreting alpha or high-depth bytes as DeviceRGB samples.
-    if image.layout() != craft_image_codecs::ChannelLayout::Rgb || image.sample_type() != craft_image_codecs::SampleType::U8 {
-        return Err(bad("unexpected PCX pixel layout"));
-    }
-    let data = image.into_data();
-    let dpi = (f64::from(word(12)), f64::from(word(14)));
-    let dpi = if dpi.0 > 0.0 && dpi.1 > 0.0 { dpi } else { (72.0, 72.0) };
-    let mut d = Dict::new();
-    d.set(b"ColorSpace".to_vec(), Object::name("DeviceRGB"));
-    d.set(b"BitsPerComponent".to_vec(), Object::Int(8));
-    let px = (u32::try_from(w).unwrap_or(0), u32::try_from(h).unwrap_or(0));
-    Ok(Embedded { dict: d, data, filtered: false, smask: None, icc: None, px, dpi })
-}
-
-/// Largest GIF logical screen, in pixels (4096×4096).
-const MAX_GIF_PIXELS: u64 = 1 << 24;
 
 /// Most decoded bytes one TIFF page or PNG may take: room for the 768 MiB CMYK poster in #665,
 /// twice over.
@@ -875,38 +766,23 @@ pub enum SourceKind {
 }
 
 /// File extensions of the images Create converts to PDF.
-pub const IMAGE_EXTENSIONS: [&str; 11] = ["png", "jpg", "jpeg", "tif", "tiff", "gif", "bmp", "jp2", "j2k", "jpx", "pcx"];
+pub const IMAGE_EXTENSIONS: [&str; 6] = ["png", "jpg", "jpeg", "tif", "tiff", "bmp"];
 
 /// File extensions of the plain-text files Create converts to PDF.
 pub const TEXT_EXTENSIONS: [&str; 2] = ["txt", "text"];
 
 /// File extensions Create converts to PDF: [`IMAGE_EXTENSIONS`] and [`TEXT_EXTENSIONS`].
-pub const CONVERTIBLE: [&str; 13] = ["png", "jpg", "jpeg", "tif", "tiff", "gif", "bmp", "jp2", "j2k", "jpx", "pcx", "txt", "text"];
-
-/// A PCX file: its manufacturer byte, a version (1 was never used), run-length coding and 1 or 8
-/// bits per plane. `pcx` says when the rest of the header isn't one it can read.
-fn is_pcx(bytes: &[u8]) -> bool {
-    bytes.first() == Some(&0x0A) && matches!(bytes.get(1), Some(0 | 2..=5)) && bytes.get(2) == Some(&1) && matches!(bytes.get(3), Some(1 | 8))
-}
+pub const CONVERTIBLE: [&str; 8] = ["png", "jpg", "jpeg", "tif", "tiff", "bmp", "txt", "text"];
 
 /// A classic TIFF or a BigTIFF (version 43), in either byte order.
 fn is_tiff(bytes: &[u8]) -> bool {
     [b"II*\0", b"MM\0*", b"II+\0", b"MM\0+"].iter().any(|m| bytes.starts_with(*m))
 }
 
-/// The GIF headers `embed` decodes, so detection and conversion agree.
-fn is_gif(bytes: &[u8]) -> bool {
-    bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")
-}
-
 fn is_image(bytes: &[u8]) -> bool {
     bytes.starts_with(&[0xFF, 0xD8])
         || bytes.starts_with(b"\x89PNG\r\n\x1a\n")
         || is_tiff(bytes)
-        || is_gif(bytes)
-        || is_pcx(bytes)
-        // JPEG 2000: a JP2 file or a raw codestream.
-        || is_jpx(bytes)
         // BMP: "BM" and a known header size (so text starting with "BM" stays text).
         || (bytes.starts_with(b"BM")
             && bytes.get(14..18).and_then(|h| <[u8; 4]>::try_from(h).ok()).is_some_and(|h| matches!(u32::from_le_bytes(h), 12 | 40 | 52 | 56 | 108 | 124)))
@@ -938,14 +814,8 @@ fn embed(name: &str, bytes: &[u8], wanted: usize) -> Result<Vec<Embedded>, Creat
         tiff_pages(name, bytes, wanted)
     } else if bytes.starts_with(b"BM") {
         Ok(vec![decoded(name, &pdfcraft_xfa::image::bmp_with_pixel_offset(bytes), craft_image_codecs::Format::Bmp)?])
-    } else if is_gif(bytes) {
-        Ok(vec![decoded(name, bytes, craft_image_codecs::Format::Gif)?])
-    } else if is_pcx(bytes) {
-        Ok(vec![pcx(name, bytes)?])
-    } else if is_jpx(bytes) {
-        Ok(vec![jpx(name, bytes)?])
     } else {
-        Err(CreateError::Image(name.into(), "use a PNG, JPEG, JPEG 2000, TIFF, GIF or BMP image".into()))
+        Err(CreateError::Image(name.into(), "use a PNG, JPEG, TIFF or BMP image".into()))
     }
 }
 

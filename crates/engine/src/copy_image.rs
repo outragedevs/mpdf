@@ -112,7 +112,8 @@ impl Document {
 }
 
 /// An added image's picture as a file: [`pdfcraft_create::image_file`], except that a JPEG 2000
-/// picture, which Add Image stores as the file it was given, is that file.
+/// picture, which PdfCraft's Add Image stored as the file it was given, is that file. mPDF no
+/// longer reads JPEG 2000 files, so such a picture pastes into its own document only.
 fn picture_file(cos: &Cos, image: ObjRef) -> Result<(&'static str, Vec<u8>), String> {
     match &*cos.get(image) {
         Object::Stream(s) if s.dict.name(b"Subtype") == Some(b"Image") && s.dict.name(b"Filter") == Some(b"JPXDecode") => Ok(("jp2", s.raw.to_vec())),
