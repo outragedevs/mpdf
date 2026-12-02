@@ -197,7 +197,7 @@ impl Realm {
             if initial.execution_refused {
                 return initial;
             }
-            let (fields, reset_calls, calculation_evaluations) = crate::host::host(ctx)
+            let (mut fields, reset_calls, calculation_evaluations) = crate::host::host(ctx)
                 .map(|h| {
                     let h = h.borrow();
                     (h.fields.clone(), h.reset_calls, h.calculation_evaluations)
@@ -206,10 +206,22 @@ impl Realm {
             // A calculation's `event.value` is its field's value, which the document scripts may
             // have just changed: it starts from theirs.
             let mut event = job.event.clone();
+            let own = event.target_id.and_then(|id| initial.changed.iter().position(|f| f.object_id == Some(id)));
             if event.name == "Calculate"
-                && let Some(own) = event.target_id.and_then(|id| initial.changed.iter().find(|f| f.object_id == Some(id)))
+                && let Some(own) = own.and_then(|i| initial.changed.get(i))
             {
                 event.value = own.value.first().cloned().unwrap_or_default();
+            }
+            // A Format script draws its field's value, which the field holds already (the reader
+            // typed it, or a calculation wrote it): that comes after the document scripts, so the
+            // field reads it to the script too, not what they wrote to it, as the caller keeps
+            // the value it draws.
+            if event.name == "Format"
+                && own.is_some()
+                && let Some(target) = event.target_id
+                && let Some(field) = std::sync::Arc::make_mut(&mut fields).iter_mut().find(|f| f.object_id == Some(target))
+            {
+                field.value = vec![event.value.clone()];
             }
             let mut out = crate::run::run_in_context(
                 ctx,

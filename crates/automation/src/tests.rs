@@ -890,6 +890,9 @@ fn tools_put_the_first_script_on_top_of_the_document_scripts() {
                     "nothing" => "1;".into(),
                     _ => "throw new Error('boom');".into(),
                 };
+                // A Format script shows its field's value as the script reads it, so the
+                // appearance tells what it saw.
+                let callback = if event == "format" { format!("event.value = event.target.value; {callback}") } else { callback };
                 let mut a = Automation::new();
                 let doc = search_document(&mut a, 1).0;
                 for (i, name) in ["a", "b", "n", "x"].into_iter().enumerate() {
@@ -936,7 +939,16 @@ fn tools_put_the_first_script_on_top_of_the_document_scripts() {
                 // A Format script's own changes to other fields are not applied.
                 let b_now =
                     if event == "format" && touched.contains(&"b") && matches!(what, "restores" | "sets") { "IB".to_string() } else { expected("b") };
-                assert_eq!((value(&a, "a"), value(&a, "b"), value(&a, "n")), (a_now, b_now, "i".to_string()), "{case}");
+                assert_eq!((value(&a, "a"), value(&a, "b"), value(&a, "n")), (a_now.clone(), b_now, "i".to_string()), "{case}");
+                // What `a` shows is what it holds (and, for Format, what its script saw).
+                let d = a.session.get(DocId(doc)).unwrap();
+                let widget = d.form.iter().find(|x| x.name == "a").unwrap().widgets[0].obj;
+                let cos = pdfcraft_cos::Document::open(d.bytes.clone()).unwrap();
+                let ap = cos.get(widget).as_dict().unwrap().get(b"AP").map(|ap| cos.resolve(ap)).unwrap();
+                let normal = ap.as_dict().unwrap().get(b"N").map(|n| cos.resolve(n)).unwrap();
+                let pdfcraft_cos::Object::Stream(stream) = normal.as_ref() else { panic!("{case}: no appearance stream") };
+                let drawn = String::from_utf8_lossy(&stream.decoded().unwrap()).into_owned();
+                assert!(drawn.contains(&format!("({a_now})")), "{case}: shows {drawn:?}, holds {a_now}");
             }
         }
     }

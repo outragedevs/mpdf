@@ -16340,13 +16340,14 @@ fn first_script_form(init: &str, first: FirstScript, callback: &str) -> Vec<u8> 
         ),
         "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 200 300] >>".to_string(),
         "<< /Type /Page /Parent 2 0 R /Annots [4 0 R 5 0 R 6 0 R 7 0 R 9 0 R] >>".to_string(),
-        text("a", 250, &format!("/V (A0) {aa} {up}")),
+        text("a", 250, &format!("/V (A0) /AP << /N 11 0 R >> {aa} {up}")),
         text("b", 220, "/V (B0)"),
         text("n", 190, ""),
         text("x", 160, ""),
         "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".to_string(),
         format!("<< /Type /Annot /Subtype /Link /Rect [20 20 180 60] /Border [0 0 0] /A {link} >>"),
         js(init),
+        "<< /Type /XObject /Subtype /Form /BBox [0 0 160 20] /Resources << /Font << /Helv 8 0 R >> >> /Length 33 >>\nstream\nBT /Helv 12 Tf 2 4 Td (A0) Tj ET\nendstream".to_string(),
     ];
     let mut out = b"%PDF-1.7\n".to_vec();
     let mut offsets = Vec::new();
@@ -16411,6 +16412,9 @@ fn the_document_scripts_come_first_and_the_first_script_on_top() {
             for what in ["restores", "sets", "nothing", "throws"] {
                 let case = format!("{first:?}, document scripts touching {touched:?}, first script {what}");
                 let (init, callback) = first_script_pair(touched, what);
+                // A Format script shows the value its field holds as the script reads it, so the
+                // appearance tells what it saw.
+                let callback = if first == FirstScript::Format { format!("event.value = event.target.value; {callback}") } else { callback };
                 let pdf = first_script_form(&init, first, &callback);
                 let mut s = Session::new().with_clock(|| 1_700_000_000);
                 let id = s.open("first.pdf", None, Arc::new(pdf), None).unwrap();
@@ -16436,7 +16440,16 @@ fn the_document_scripts_come_first_and_the_first_script_on_top() {
                 } else {
                     first_script_expected("b", touched, what)
                 };
-                assert_eq!((value("a"), value("b"), value("n")), (a, b, "i".to_string()), "{case}");
+                assert_eq!((value("a"), value("b"), value("n")), (a.clone(), b, "i".to_string()), "{case}");
+                // What `a` shows is what it holds, which is what its Format script saw.
+                let doc = s.get(id).unwrap();
+                let editor = doc.editor.as_ref().unwrap();
+                let widget = doc.form.iter().find(|x| x.name == "a").unwrap().widgets[0].obj;
+                let normal = editor.cos.get(widget).as_dict().unwrap().get(b"AP").map(|ap| editor.cos.resolve(ap)).unwrap();
+                let normal = normal.as_dict().unwrap().get(b"N").map(|n| editor.cos.resolve(n)).unwrap();
+                let pdfcraft_cos::Object::Stream(stream) = normal.as_ref() else { panic!("{case}: no appearance stream") };
+                let drawn = String::from_utf8_lossy(&stream.decoded().unwrap()).into_owned();
+                assert!(drawn.contains(&format!("({a})")), "{case}: shows {drawn:?}, holds {a}");
             }
         }
     }
