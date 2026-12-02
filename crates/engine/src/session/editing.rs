@@ -111,6 +111,31 @@ fn icon_changed(previous: &pdfcraft_cos::Document, restored: &pdfcraft_cos::Docu
     false
 }
 
+/// Whether an edit left the document as `before` was: the same objects (compared by pointer
+/// first, as an edit's copy shares every object it does not touch, then by value), the same
+/// trailer and the same need for a full save (and a new identifier). Such an edit is no edit: it leaves undo, redo and
+/// the unsaved mark alone, whoever asked for it (a script hiding a hidden template, a batch of
+/// such requests, a reset of fields already at their defaults).
+fn unchanged(before: &pdfcraft_cos::Document, after: &pdfcraft_cos::Document) -> bool {
+    if before.full_save_required() != after.full_save_required()
+        || before.new_id_required() != after.new_id_required()
+        || before.encryption_changed() != after.encryption_changed()
+        || before.trailer() != after.trailer()
+    {
+        return false;
+    }
+    let edited: std::collections::BTreeSet<u32> = before.modified_objects().into_iter().chain(after.modified_objects()).collect();
+    edited.into_iter().all(|num| {
+        let generation = after.generation(num);
+        if generation != before.generation(num) {
+            return false;
+        }
+        let object = pdfcraft_cos::ObjRef::new(num, generation);
+        let (was, is) = (before.get(object), after.get(object));
+        Arc::ptr_eq(&was, &is) || was == is
+    })
+}
+
 fn sync_script_history(doc: &Document, previous: &pdfcraft_cos::Document, restored: &pdfcraft_cos::Document) {
     if let Ok(mut runtime) = doc.js_runtime.lock() {
         let mut budget = 250_000;
@@ -341,6 +366,9 @@ impl Session {
             discard_edit_callbacks(&cx);
             return Err(EditError::SignedRewrite(edit.label().to_string()));
         }
+        // An edit that changed nothing makes no undo step and leaves the document as saved; what
+        // its scripts said, the layers they turned and where they went still count.
+        let changed = keys_after(&edit).is_some() || !unchanged(&editor.cos, &next);
         let mut notices = edit_notices(&edit, &editor.cos, &next);
         // Places applied redactions left that still hold the removed text, and what became of
         // the PDF/A or PDF/UA identification in the XMP they removed: said, not silent.
@@ -348,38 +376,9 @@ impl Session {
         if cx.redaction_identification != pdfcraft_redact::Identification::default() {
             notices.push(EditNotice::RedactionIdentification(cx.redaction_identification));
         }
-        let previous = std::mem::replace(&mut editor.cos, next);
-        let keys = keys_after(&edit).unwrap_or_else(|| editor.keys.clone());
-        let previous_keys = std::mem::replace(&mut editor.keys, keys);
-        editor.undo.push((label, previous, previous_keys, scope, doc.numbering.now.clone()));
-        if editor.undo.len() > MAX_UNDO {
-            editor.undo.remove(0);
+        if changed {
+            Self::record_edit(doc, next, &edit, label, scope, &cx)?;
         }
-        editor.redo.clear();
-        Self::adopt_keys(doc);
-        let refreshed = guard(|| if scope == Scope::Content { Self::refresh_content(doc, Some(&edit)) } else { Self::refresh_scoped(doc, scope) })
-            .unwrap_or_else(|m| Err(EditError::Reopen(m)));
-        if let Err(e) = refreshed {
-            discard_edit_callbacks(&cx);
-            // Roll back: the edit produced something we cannot display.
-            if let Some(ed) = doc.editor.as_mut()
-                && let Some((_, prev, keys, _, ids)) = ed.undo.pop()
-            {
-                ed.cos = prev;
-                doc.numbering.now = ids;
-                ed.keys = keys;
-            }
-            Self::adopt_keys(doc);
-            if !matches!(guard(|| Self::refresh(doc)), Ok(Ok(()))) {
-                Self::show_released(doc);
-            }
-            return Err(e);
-        }
-        doc.dirty = true;
-        if let Ok(mut runtime) = doc.js_runtime.lock() {
-            runtime.sync_field_ids(doc.form.iter().map(|f| crate::js::field_object_id(f.obj)));
-        }
-        doc.generation += 1;
         doc.edit_notices = notices;
         // Only this edit's exits are skipped on the next focus loss: one an earlier change ran is
         // no reason to skip a later one.
@@ -411,6 +410,46 @@ impl Session {
             self.field_highlight = shown;
         }
         Ok(cx.prepared)
+    }
+
+    /// Make `next` the document's state as edit `edit`'s undo step: the view refreshed for
+    /// `scope`, the document unsaved. A state that can't be shown is rolled back, and the edit's
+    /// script callbacks discarded.
+    fn record_edit(doc: &mut Document, next: pdfcraft_cos::Document, edit: &Edit, label: Label, scope: Scope, cx: &EditCtx) -> Result<(), EditError> {
+        let Some(editor) = doc.editor.as_mut() else { return Err(EditError::ReadOnly(String::new())) };
+        let previous = std::mem::replace(&mut editor.cos, next);
+        let keys = keys_after(edit).unwrap_or_else(|| editor.keys.clone());
+        let previous_keys = std::mem::replace(&mut editor.keys, keys);
+        editor.undo.push((label, previous, previous_keys, scope, doc.numbering.now.clone()));
+        if editor.undo.len() > MAX_UNDO {
+            editor.undo.remove(0);
+        }
+        editor.redo.clear();
+        Self::adopt_keys(doc);
+        let refreshed = guard(|| if scope == Scope::Content { Self::refresh_content(doc, Some(edit)) } else { Self::refresh_scoped(doc, scope) })
+            .unwrap_or_else(|m| Err(EditError::Reopen(m)));
+        if let Err(e) = refreshed {
+            discard_edit_callbacks(cx);
+            // Roll back: the edit produced something we cannot display.
+            if let Some(ed) = doc.editor.as_mut()
+                && let Some((_, prev, keys, _, ids)) = ed.undo.pop()
+            {
+                ed.cos = prev;
+                doc.numbering.now = ids;
+                ed.keys = keys;
+            }
+            Self::adopt_keys(doc);
+            if !matches!(guard(|| Self::refresh(doc)), Ok(Ok(()))) {
+                Self::show_released(doc);
+            }
+            return Err(e);
+        }
+        doc.dirty = true;
+        if let Ok(mut runtime) = doc.js_runtime.lock() {
+            runtime.sync_field_ids(doc.form.iter().map(|f| crate::js::field_object_id(f.obj)));
+        }
+        doc.generation += 1;
+        Ok(())
     }
 
     /// Undo the last edit of document `id`, keeping it for [`Session::redo`]. Returns its label.

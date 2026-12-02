@@ -6692,9 +6692,15 @@ fn large_added_image_rotations_keep_orientation_and_undo() {
         );
         let before = image(&a, doc);
         for degrees in [largest, largest - 90, largest - 180, smallest, smallest + 90, smallest + 180, -450, -90, 0, 90, 450] {
+            let depth = a.session().get(pdfcraft_engine::DocId(doc)).unwrap().undo_depth();
             ok(&mut a, "content_update", json!({ "doc": doc, "page": 1, "index": 1, "rotate": degrees }));
             let expected = pdfcraft_engine::AddedImage { rotation: (initial + (degrees / 90).rem_euclid(4)).rem_euclid(4) as u8, ..before.clone() };
             assert_eq!(image(&a, doc), expected, "initial quarter turn {initial}, degrees {degrees}");
+            if expected == before {
+                // Whole turns change nothing, and an edit that changes nothing is no undo step.
+                assert_eq!(a.session().get(pdfcraft_engine::DocId(doc)).unwrap().undo_depth(), depth, "degrees {degrees}");
+                continue;
+            }
             ok(&mut a, "edit_undo", json!({ "doc": doc }));
             assert_eq!(image(&a, doc), before, "Undo restores the image and its properties");
             ok(&mut a, "edit_redo", json!({ "doc": doc }));

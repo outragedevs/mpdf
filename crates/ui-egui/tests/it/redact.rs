@@ -682,12 +682,20 @@ fn removing_hidden_information_and_sanitizing() {
         assert!(doc.form.is_empty());
         assert_eq!(doc.can_undo(), Some("Remove hidden information"));
     }
-    h.state_mut().execute("redact.sanitize");
+    // With everything hidden already removed and the rewrite already asked for, sanitizing
+    // changes nothing, which is no undo step.
+    let sanitize = |h: &mut Harness<'_, PdfCraftApp>| {
+        h.state_mut().execute("redact.sanitize");
+        h.run_steps(2);
+        h.get_by_label("Sanitize").click();
+        h.run_steps(3);
+        let s = h.state();
+        s.session.get(s.views[0].id).unwrap().can_undo().map(str::to_string)
+    };
+    assert_eq!(sanitize(&mut h).as_deref(), Some("Remove hidden information"));
+    h.state_mut().execute("edit.undo");
     h.run_steps(2);
-    h.get_by_label("Sanitize").click();
-    h.run_steps(3);
-    let s = h.state();
-    assert_eq!(s.session.get(s.views[0].id).unwrap().can_undo(), Some("Sanitize document"));
+    assert_eq!(sanitize(&mut h).as_deref(), Some("Sanitize document"));
 }
 
 /// A one-page PDF showing "Codename BLUEFIN report", with bookmarks "Bluefin plans" and

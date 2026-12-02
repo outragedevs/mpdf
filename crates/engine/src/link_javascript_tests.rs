@@ -448,3 +448,84 @@ fn a_refused_run_leaves_no_realm_behind() {
     s.run_javascript(id, "var kept = 1; getField('log').value = 'x'; this.pageNum = 0;", None).unwrap();
     assert_eq!(s.run_javascript(id, "typeof kept", None).unwrap().result.as_deref(), Some("undefined"));
 }
+
+/// Whether document `id` is as it was: not unsaved, nothing to undo, and Redo still holding
+/// `redo`.
+fn untouched(s: &Session, id: DocId, redo: Option<&str>, what: &str) {
+    let doc = s.get(id).unwrap();
+    assert_eq!((doc.dirty, doc.can_undo(), doc.can_redo()), (false, None, redo), "{what}");
+}
+
+/// A script that asks for what already is (a template hidden that is hidden, a field given its
+/// own value or properties, a layer turned the way it is, the page it is on) changes nothing: the
+/// document is not unsaved, gains no undo step and keeps what Redo would redo. For a link, a
+/// button and the console, run and started.
+#[test]
+fn a_script_asking_for_what_already_is_changes_nothing() {
+    for script in [
+        "this.getTemplate\\('T'\\).hidden = true;",
+        "this.getTemplate\\('T'\\).hidden = true; this.getTemplate\\('T'\\).hidden = true;",
+        "getField\\('log'\\).value = 'as it was';",
+        "getField\\('log'\\).readonly = false; getField\\('log'\\).display = display.visible;",
+        "this.getOCGs\\(\\)[0].state = true;",
+        "this.pageNum = this.pageNum;",
+        "this.resetForm\\(['log']\\);",
+    ] {
+        for way in WAYS {
+            let pdf = linked_with(
+                script,
+                Extra {
+                    catalog: "/OCProperties << /OCGs [9 0 R] /D << /Order [9 0 R] >> >>",
+                    names: "/Templates << /Names [(T) 6 0 R] >>",
+                    field: "/V (as it was) /DV (as it was)",
+                    objects: &["<< /Type /OCG /Name (Red) >>"],
+                    ..Extra::default()
+                },
+            );
+            let (mut s, id) = open_pdf(pdf);
+            // Something to redo, which a change would clear.
+            s.apply(id, Edit::SetFieldValue { name: "log".into(), value: crate::FieldValue::Text("typed".into()) }).unwrap();
+            s.undo(id).unwrap();
+            s.doc_mut(id).unwrap().dirty = false;
+            let redo = s.get(id).unwrap().can_redo().map(str::to_string);
+            assert!(redo.is_some());
+            let o = run(&mut s, id, way, script).unwrap();
+            assert_eq!(o.error, None, "{way:?} {script}");
+            untouched(&s, id, redo.as_deref(), &format!("{way:?} {script}"));
+            assert_eq!(log(&s, id), "as it was");
+        }
+    }
+}
+
+/// A script that asks for what already is and changes something else makes one undo step of
+/// the change alone.
+#[test]
+fn a_script_asking_for_what_already_is_and_more_records_the_change_alone() {
+    let script = "this.getTemplate\\('T'\\).hidden = true; getField\\('log'\\).value = 'x';";
+    for way in WAYS {
+        let (mut s, id) = open_pdf(with_template(script));
+        let pages = s.get(id).unwrap().info.pages.len();
+        run(&mut s, id, way, script).unwrap();
+        assert_eq!(log(&s, id), "x", "{way:?}");
+        assert!(s.get(id).unwrap().dirty, "{way:?}");
+        s.undo(id).unwrap();
+        assert_eq!(log(&s, id), "as it was", "{way:?}");
+        assert_eq!(s.get(id).unwrap().info.pages.len(), pages, "{way:?}");
+        assert_eq!(s.get(id).unwrap().can_undo(), None, "{way:?}: one step");
+    }
+}
+
+/// Any edit that leaves the document as it was, a batch of them too, is no edit: hiding a
+/// hidden template asked for directly.
+#[test]
+fn an_edit_that_changes_nothing_leaves_history_and_the_unsaved_mark_alone() {
+    let (mut s, id) = open_pdf(with_template(""));
+    s.apply(id, Edit::SetFieldValue { name: "log".into(), value: crate::FieldValue::Text("typed".into()) }).unwrap();
+    s.undo(id).unwrap();
+    s.doc_mut(id).unwrap().dirty = false;
+    let hide = || Edit::SetTemplateHidden { name: "T".into(), hidden: true };
+    s.apply(id, hide()).unwrap();
+    untouched(&s, id, Some("Fill in log"), "one edit");
+    s.apply(id, Edit::Batch { label: "Both".into(), edits: vec![hide(), hide()] }).unwrap();
+    untouched(&s, id, Some("Fill in log"), "a batch");
+}
