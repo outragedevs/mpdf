@@ -153,18 +153,6 @@ fn caption_strip(h: &mut Harness<'static, PdfCraftApp>) -> Vec<u8> {
     (y0..y1.min(image.height())).flat_map(|y| (x0..x1.min(image.width())).map(move |x| (x, y))).flat_map(|(x, y)| image.get_pixel(x, y).0).collect()
 }
 
-/// Redraw the open document with `captions`, invalidate every view's page cache, and return the
-/// caption's rendered pixels.
-fn redraw_captions(h: &mut Harness<'static, PdfCraftApp>, captions: pdfcraft_engine::sign::StatusCaptions) -> Vec<u8> {
-    let app = h.state_mut();
-    app.session.set_signature_captions(captions);
-    for view in &mut app.views {
-        view.invalidate_content();
-    }
-    settle(h);
-    caption_strip(h)
-}
-
 /// How many nodes read `label` while the pointer rests on the signature: the badge's tooltip adds
 /// one, a widget without a badge none.
 fn hovered(h: &mut Harness<'static, PdfCraftApp>, label: &str) -> usize {
@@ -259,51 +247,6 @@ fn a_badge_tip_stays_off_where_a_comment_tip_would() {
         h.run_steps(2);
         assert_eq!(hovered(&mut h, label) > h.query_all_by_label(label).count(), tip, "{tool:?}");
     }
-}
-
-#[test]
-fn arabic_caption_keeps_logical_word_order_on_page_and_in_extracted_text() {
-    let _gpu = gpu();
-    if pdfcraft_fonts::document_arabic_font().is_none() {
-        eprintln!("skipping Arabic status-caption rendering: build without a craft-fonts Arab face");
-        return;
-    }
-    if crate::support::skip_without_catalogs("arabic_caption_keeps_logical_word_order_on_page_and_in_extracted_text") {
-        return;
-    }
-    let p12 = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../sign/tests/data/ec-p256.p12")).unwrap();
-    let id = pdfcraft_engine::sign::pkcs12::open(&p12, "test").unwrap();
-    let anchor = id.chain.first().cloned().unwrap_or_else(|| id.certificate.clone());
-    let mut h = harness(signed(&id), "ar");
-    h.state_mut().apply_trusted_certificates(vec![anchor]);
-    settle(&mut h);
-
-    let from_interface = caption_strip(&mut h);
-    let logical = pdfcraft_engine::sign::StatusCaptions {
-        valid: "التوقيع صالح".into(),
-        unknown: "الصلاحية غير معروفة".into(),
-        invalid: "التوقيع غير صالح".into(),
-    };
-    // The same words in display order, as a catalogue preordered for the screen would hold them.
-    let reversed = |s: &str| s.split(' ').rev().collect::<Vec<_>>().join(" ");
-    let display_order = pdfcraft_engine::sign::StatusCaptions {
-        valid: reversed(&logical.valid),
-        unknown: reversed(&logical.unknown),
-        invalid: reversed(&logical.invalid),
-    };
-    assert_ne!(logical.valid, display_order.valid, "the regression needs a multiword caption");
-    let doc_id = h.state().views[0].id;
-    let doc = h.state().session.get(doc_id).unwrap();
-    // The caption is drawn as outlines; text extraction reads it from its /ActualText.
-    let text = pdfcraft_engine::export::Exporter::new(doc).text_of(&[0]).unwrap();
-    assert!(text.contains(&logical.valid), "text extraction reads the caption in logical order: {text:?}");
-    assert!(!text.contains(&display_order.valid), "{text:?}");
-
-    let logical_render = redraw_captions(&mut h, logical);
-    let double_reordered_render = redraw_captions(&mut h, display_order);
-    // Compared whole: assert_eq! would print both strips, byte by byte.
-    assert!(from_interface == logical_render, "the interface path renders the logical-order caption");
-    assert!(from_interface != double_reordered_render, "display-order input reverses the rendered word order a second time");
 }
 
 #[test]

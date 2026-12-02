@@ -179,7 +179,7 @@ fn ui_fonts_work_without_craft_fonts() {
     theme::install_fonts(&ctx);
 }
 
-/// Latin- and Cyrillic-script catalogs (Czech, Brazilian Portuguese, German, Spanish, French, Russian, Bulgarian, Kazakh, Hungarian, Ukrainian, Italian, Slovene, Lithuanian, Greek, Turkish, Indonesian, Vietnamese, Albanian, Catalan) are drawn entirely by the app's own faces
+/// The Latin-script catalogs (German, Polish) are drawn entirely by the app's own faces
 /// (Inter, JetBrains Mono with Inter fallback): no letter falls through to egui's defaults or a CJK fallback. (egui's
 /// `has_glyphs` can't answer this: with only the primary face it is also the replacement face.)
 #[test]
@@ -193,30 +193,7 @@ fn primary_ui_fonts_cover_latin_and_cyrillic_catalogs() {
     let fallback = &defs.font_data["Inter"];
     let fallback_font = skrifa::FontRef::from_index(fallback.font.as_ref().as_ref(), fallback.index).unwrap();
     let fallback_charmap = fallback_font.charmap();
-    for (code, catalog) in [
-        ("cs", &catalog("cs")),
-        ("el", &catalog("el")),
-        ("pt-br", &catalog("pt-br")),
-        ("de", &catalog("de")),
-        ("es", &catalog("es")),
-        ("fr", &catalog("fr")),
-        ("ru", &catalog("ru")),
-        ("kk", &catalog("kk")),
-        ("bg", &catalog("bg")),
-        ("hu", &catalog("hu")),
-        ("uk", &catalog("uk")),
-        ("it", &catalog("it")),
-        ("tr", &catalog("tr")),
-        ("sl", &catalog("sl")),
-        ("lt", &catalog("lt")),
-        ("id", &catalog("id")),
-        ("vi", &catalog("vi")),
-        ("fi", &catalog("fi")),
-        ("sq", &catalog("sq")),
-        ("ca", &catalog("ca")),
-        ("ro", &catalog("ro")),
-        ("nb", &catalog("nb")),
-    ] {
+    for (code, catalog) in [("de", &catalog("de")), ("pl", &catalog("pl"))] {
         // Vietnamese stacks its diacritics: the precomposed letters and the base letters they
         // combine with, including `đ` and the tone marks `ạ ả ấ ầ ẩ ẫ ậ ắ ằ ẳ ẵ ặ ế ề ể ễ ệ`.
         let mut text = String::from(

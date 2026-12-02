@@ -1,23 +1,5 @@
 use super::*;
 
-/// Arabic and Kurdish switch stock chrome to mirror from the right; English switches it
-/// back. This is the `Style::right_to_left` half of the explicit RTL policy.
-#[test]
-fn arabic_chrome_is_right_to_left_after_the_language_changes() {
-    if !crate::i18n::needs_catalogs() {
-        return;
-    }
-    let previous = crate::i18n::current();
-    let ctx = egui::Context::default();
-    crate::i18n::set_current(crate::i18n::Lang::from_code("ar").expect("registered language"));
-    apply(&ctx, ThemeKind::Light);
-    assert!(ctx.global_style().right_to_left);
-    crate::i18n::set_current(crate::i18n::Lang::EN);
-    sync_direction(&ctx);
-    assert!(!ctx.global_style().right_to_left);
-    crate::i18n::set_current(previous);
-}
-
 /// #3193: a bookmark's own colour is kept where it reads on the panel, and moved towards the
 /// theme's text colour where it doesn't (dark blue on the dark panel), never past it.
 #[test]

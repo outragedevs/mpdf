@@ -1342,7 +1342,7 @@ fn the_panel_keeps_its_width_with_a_reply_box_open() {
     if crate::support::skip_without_catalogs("the_panel_keeps_its_width_with_a_reply_box_open") {
         return;
     }
-    // The reply row reserved 48 px for "Post"; Russian's wider button overflowed it, and a
+    // The reply row reserved 48 px for "Post"; a wider translated button overflowed it, and a
     // resizable panel keeps the width its content used, so every repaint widened the panel.
     let mut h = harness(|app| app.set_option("panel", "comments").unwrap());
     field(&h, "Add a comment").click();
@@ -1355,10 +1355,11 @@ fn the_panel_keeps_its_width_with_a_reply_box_open() {
     h.run_steps(2);
     field(&h, "Add a reply").type_text("Agreed");
     h.run_steps(1);
-    h.state_mut().set_option("language", "ru").unwrap();
+    h.state_mut().set_option("language", "de").unwrap();
     h.run_steps(3);
     let before = panel_width(&h);
-    h.get_by_label("Опубликовать").hover();
+    let de = pdfcraft_ui_egui::i18n::Lang::from_code("de").unwrap();
+    h.get_by_label(pdfcraft_ui_egui::i18n::tr(de, "Post")).hover();
     for _ in 0..30 {
         h.run_steps(1);
     }
@@ -4683,30 +4684,6 @@ fn hotbar_settings_button_shows_one_tooltip() {
     }
     assert_eq!(h.query_all_by_label("Hotbar settings / add tools").count(), 1, "the tooltip shows");
     assert_eq!(names(&h), 1, "the button's name, and no second tooltip");
-}
-
-#[test]
-fn hotbar_picker_searches_translated_tool_labels() {
-    if crate::support::skip_without_catalogs("hotbar_picker_searches_translated_tool_labels") {
-        return;
-    }
-    use pdfcraft_ui_egui::i18n::{Lang, tr};
-    let french = Lang::from_code("fr").unwrap();
-    let mut h = harness(|app| {
-        app.set_option("language", "fr").unwrap();
-    });
-    // The button and the search field are in French too, in the catalog's words.
-    h.get_by_label(tr(french, "Hotbar settings")).click();
-    h.run_steps(3);
-    let search = tr(french, "Search all tools…");
-    field(&h, search).click();
-    h.run_steps(2);
-    field(&h, search).type_text("Dessiner");
-    h.run_steps(3);
-    h.get_by_role_and_label(Role::CheckBox, "Dessiner à main levée").click();
-    h.run_steps(3);
-    let saved: serde_json::Value = serde_json::from_str(&h.state().persist()).unwrap();
-    assert_eq!(saved["hotbar"]["tools"], serde_json::json!(["comment.ink"]));
 }
 
 #[test]

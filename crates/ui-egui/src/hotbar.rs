@@ -1164,13 +1164,11 @@ mod tests {
 
     #[test]
     fn hotbar_search_matches_translated_and_canonical_labels() {
-        if !crate::i18n::needs_catalogs() {
-            return;
-        }
         let ink = command("comment.ink").unwrap();
-        crate::i18n::set_current(crate::i18n::lang_from_tag("fr").unwrap());
+        let catalog: &'static str = Box::leak(format!("\t{}\tDessiner à main levée\n", ink.label).into_boxed_str());
+        crate::i18n::set_current(crate::i18n::fixture_lang("x-hotbar", catalog));
         assert_eq!(tl!(ink.label), "Dessiner à main levée");
-        assert!(matches_search(ink, "dessiner"), "translated French label must match");
+        assert!(matches_search(ink, "dessiner"), "translated label must match");
         assert!(matches_search(ink, "freehand"), "canonical English label must still match");
         assert!(matches_search(ink, "comment.ink"), "command ID must still match");
         assert!(!matches_search(ink, "introuvable"));

@@ -65,6 +65,13 @@ the automation tools, the tests and the parity claims. Removed so far:
   auto-scroll and case-insensitive picker globs. Code shared by all Unix systems stays, because
   macOS uses it. The app-drawn title bar in the interface stays, unused, until the tab strip is
   reworked.
+- **Interface languages other than English, German and Polish.** The build embeds only the
+  German and Polish catalogs of craft-i18n, and Preferences offers Auto, English, Deutsch and
+  Polski. A settings file that names another language (one PdfCraft wrote) follows the system
+  language; setting one through the control channel is refused with the list of codes. Right-to-left
+  interface handling for Arabic, Kurdish and Persian labels and the Turkish case rules went with
+  them. Dates in form fields keep all their languages (Preferences ▸ Date format ▸ Language), and
+  right-to-left file names and document text still lay out correctly.
 
 **Why:** every feature is code to review, dependencies to update and behaviour to keep working on
 the office's servers. A feature nobody uses only costs that.

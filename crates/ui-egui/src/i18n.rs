@@ -57,7 +57,7 @@ pub const AUTO: &str = "auto";
 /// One UI language PdfCraft offers, when its catalogs are embedded: what the app needs beyond
 /// them. Its name and translations come from craft-i18n.
 pub struct LangInfo {
-    /// BCP 47 code, lowercase (`ja`, `zh-hans`, `pt-br`). Also the `language` preference value and
+    /// BCP 47 code, lowercase (`de`, `pl`). Also the `language` preference value and
     /// the craft-i18n locale.
     pub code: &'static str,
     /// The language is written right to left. Catalogs stay in logical order: the egui 0.37 fork
@@ -66,93 +66,17 @@ pub struct LangInfo {
 }
 
 /// How many languages [`LANGUAGES`] lists.
-const LANGUAGE_COUNT: usize = 36;
+const LANGUAGE_COUNT: usize = 3;
 
-/// The languages PdfCraft offers. English first: it is the fallback and the source language.
+/// The languages mPDF offers: English, German and Polish (the other catalogs of craft-i18n are
+/// not embedded, why/removed-features.md). English first: it is the fallback and the source
+/// language.
 pub static LANGUAGES: [LangInfo; LANGUAGE_COUNT] = [
     LangInfo { code: "en", rtl: false },
-    LangInfo { code: "ja", rtl: false },
-    // Simplified Chinese; `zh`, `zh-CN`, `zh-SG` and `zh-Hans-*` locales resolve here (see `candidates`).
-    LangInfo { code: "zh-hans", rtl: false },
-    // Traditional Chinese in the vocabulary used in Taiwan; `zh-TW`, `zh-HK`, `zh-MO` and `zh-Hant-*`
-    // locales all resolve here (see `candidates`).
-    LangInfo { code: "zh-hant", rtl: false },
-    LangInfo { code: "cs", rtl: false },
-    // Brazilian Portuguese; `pt`, `pt-BR` and `pt-PT` locales all resolve here (see `candidates`).
-    LangInfo { code: "pt-br", rtl: false },
     // German (informal "du"); every `de-*` locale (`de-DE`, `de-AT`, `de-CH` ...) resolves here.
     LangInfo { code: "de", rtl: false },
-    // Spanish (European vocabulary); every `es-*` locale (`es-ES`, `es-MX`, `es-419` ...) resolves here.
-    LangInfo { code: "es", rtl: false },
-    // French; every `fr-*` locale (`fr-FR`, `fr-CA`, `fr-BE` ...) resolves here.
-    LangInfo { code: "fr", rtl: false },
-    // Russian; every `ru-*` locale (`ru-RU`, `ru-BY`, `ru-KZ` ...) resolves here.
-    LangInfo { code: "ru", rtl: false },
-    // Kazakh; every `kk-*` locale (`kk-KZ`, `kk-KZ.UTF-8`) resolves here.
-    LangInfo { code: "kk", rtl: false },
-    // Bulgarian; every `bg-*` locale (`bg-BG`) resolves here.
-    LangInfo { code: "bg", rtl: false },
-    // Telugu; every `te-*` locale (`te-IN`) resolves here.
-    LangInfo { code: "te", rtl: false },
-    // Hungarian; every `hu-*` locale (`hu-HU`) resolves here.
-    LangInfo { code: "hu", rtl: false },
-    // Ukrainian; every `uk-*` locale (`uk-UA`, `uk_UA.UTF-8`) resolves here.
-    LangInfo { code: "uk", rtl: false },
-    // Italian; every `it-*` locale (`it-IT`) resolves here.
-    LangInfo { code: "it", rtl: false },
-    // Arabic (Modern Standard, Western digits); every `ar-*` locale (`ar-MA`, `ar-EG`, `ar-SA` ...)
-    // resolves here. Right to left: see `LangInfo::rtl`.
-    LangInfo { code: "ar", rtl: true },
-    // Central Kurdish (Sorani); every `ckb-*` locale (`ckb-IQ`, `ckb-IR`) resolves here. Right to
-    // left like Arabic: see `LangInfo::rtl`. CLDR `ckb` counts have two forms (one, other).
-    LangInfo { code: "ckb", rtl: true },
-    // Persian (Farsi); every `fa-*` locale (`fa-IR`, `fa_IR.UTF-8`, `fa-AF` ...) resolves here. Right
-    // to left like Arabic: see `LangInfo::rtl`. CLDR `fa` counts have two forms (one: i = 0 or n = 1,
-    // other), which for whole counts is the French rule, so `@plural` entries list two forms.
-    LangInfo { code: "fa", rtl: true },
     // Polish; every `pl-*` locale (`pl-pl`, `pl_pl.UTF-8`) resolves here.
     LangInfo { code: "pl", rtl: false },
-    // Slovene; every `sl-*` locale (`sl-SI`) resolves here. Four plural forms (one, two, few, other).
-    LangInfo { code: "sl", rtl: false },
-    // Bosnian (Latin script, Ijekavian); every `bs-*` locale (`bs-BA`, `bs_BA.UTF-8`, `bs-Latn-BA`)
-    // resolves here. Three plural forms (one, few, other).
-    LangInfo { code: "bs", rtl: false },
-    LangInfo { code: "el", rtl: false },
-    // Turkish; every `tr-*` locale (`tr-TR`, `tr_TR.UTF-8`) resolves here. CLDR `tr` has two forms
-    // (one, other); the catalog's counted nouns read the same in both, so its `@plural` rows repeat
-    // the one form.
-    LangInfo { code: "tr", rtl: false },
-    // Lithuanian; every `lt-*` locale (`lt-LT`, `lt_LT.UTF-8`) resolves here. Three plural forms (one, few, other).
-    LangInfo { code: "lt", rtl: false },
-    // Indonesian; every `id-*` locale (`id-ID`, `id_ID.UTF-8`) resolves here. CLDR `id` counts have
-    // one form ("other"), so `@plural` entries list a single form.
-    LangInfo { code: "id", rtl: false },
-    // Vietnamese; every `vi-*` locale (`vi-VN`, `vi_VN.UTF-8`) resolves here. CLDR `vi` counts have
-    // one form ("other"), so `@plural` entries list a single form.
-    LangInfo { code: "vi", rtl: false },
-    // Finnish; every `fi-*` locale (`fi-FI`, `fi_FI.UTF-8`) resolves here. Two plural forms (one, other):
-    // the partitive singular follows any number but 1 (`1 sivu`, `2 sivua`).
-    LangInfo { code: "fi", rtl: false },
-    // Albanian; every `sq-*` locale (`sq-AL`, `sq_AL.UTF-8`, `sq-XK`) resolves here. One/other plural, like English.
-    LangInfo { code: "sq", rtl: false },
-    // Thai; every `th-*` locale (`th-TH`, `th_TH.UTF-8`) resolves here. No grammatical plural.
-    LangInfo { code: "th", rtl: false },
-    // Catalan; every `ca-*` locale (`ca-ES`, `ca_ES.UTF-8`, `ca_ES@valencia`) resolves here.
-    LangInfo { code: "ca", rtl: false },
-    // Romanian; every `ro-*` locale (`ro-RO`, `ro_RO.UTF-8`, `ro-MD`) resolves here. Three plural forms (one, few, other).
-    LangInfo { code: "ro", rtl: false },
-    // Lao; every `lo-*` locale (`lo-LA`, `lo_LA.UTF-8` ...) resolves here.
-    LangInfo { code: "lo", rtl: false },
-    // Hindi; every `hi-*` locale (`hi-IN`, `hi_IN.UTF-8`) resolves here. CLDR `hi` has "one"
-    // (0 and 1) and "other", but the catalog's nouns are the same in both ("{n} पृष्ठ"), so its
-    // `@plural` rows repeat the one form.
-    LangInfo { code: "hi", rtl: false },
-    // Korean; every `ko-*` locale (`ko-KR`, `ko_KR.UTF-8`) resolves here. CLDR `ko` counts have
-    // one form ("other"), so `@plural` entries list a single form.
-    LangInfo { code: "ko", rtl: false },
-    // Norwegian Bokmål; every `nb-*` locale resolves here, and so do general Norwegian (`no-*`) and
-    // Nynorsk (`nn-*`), which have no catalog of their own (see `candidates`).
-    LangInfo { code: "nb", rtl: false },
 ];
 
 /// Per language of [`LANGUAGES`], the (context, source) keys of PdfCraft's own catalog as written
@@ -246,41 +170,8 @@ impl Lang {
     pub fn english_name(self) -> &'static str {
         match self.code() {
             "en" => "English",
-            "ja" => "Japanese",
-            "zh-hans" => "Simplified Chinese",
-            "zh-hant" => "Traditional Chinese",
-            "cs" => "Czech",
-            "pt-br" => "Portuguese (Brazil)",
             "de" => "German",
-            "es" => "Spanish",
-            "fr" => "French",
-            "ru" => "Russian",
-            "kk" => "Kazakh",
-            "bg" => "Bulgarian",
-            "te" => "Telugu",
-            "hu" => "Hungarian",
-            "uk" => "Ukrainian",
-            "it" => "Italian",
-            "ar" => "Arabic",
-            "ckb" => "Central Kurdish",
-            "fa" => "Persian",
             "pl" => "Polish",
-            "sl" => "Slovenian",
-            "bs" => "Bosnian",
-            "el" => "Greek",
-            "tr" => "Turkish",
-            "lt" => "Lithuanian",
-            "id" => "Indonesian",
-            "vi" => "Vietnamese",
-            "fi" => "Finnish",
-            "nb" => "Norwegian Bokmål",
-            "sq" => "Albanian",
-            "th" => "Thai",
-            "ca" => "Catalan",
-            "ro" => "Romanian",
-            "lo" => "Lao",
-            "hi" => "Hindi",
-            "ko" => "Korean",
             // Only reached if a language is added to `LANGUAGES` without an English name; the
             // code still tells the reader which entry it is.
             code => code,
@@ -349,34 +240,15 @@ pub fn normalize_pref(pref: &str) -> Option<&'static str> {
     Lang::from_code(pref).map(Lang::code)
 }
 
-/// Candidate language codes for a locale tag, most specific first: `zh_TW.UTF-8` →
-/// `zh-tw`, `zh-hant`, `zh`.
+/// Candidate language codes for a locale tag, most specific first: `de_AT.UTF-8` → `de-at`,
+/// `de`.
 fn candidates(tag: &str) -> Vec<String> {
     let base = tag.split(['.', '@']).next().unwrap_or("").replace('_', "-").to_ascii_lowercase();
     let parts: Vec<&str> = base.split('-').filter(|p| !p.is_empty()).collect();
-    let Some(&primary) = parts.first() else { return Vec::new() };
-    let mut out = Vec::new();
-    for n in (1..=parts.len()).rev() {
-        out.push(parts.get(..n).unwrap_or_default().join("-"));
-    }
-    if primary == "zh" && !parts.iter().any(|p| matches!(*p, "hans" | "hant")) {
-        // Chinese by region when no script is given.
-        let script = if parts.iter().any(|p| matches!(*p, "tw" | "hk" | "mo")) { "zh-hant" } else { "zh-hans" };
-        out.insert(out.len().saturating_sub(1), script.to_string());
-    }
-    if primary == "pt" && !out.iter().any(|c| c == "pt-br") {
-        // The only Portuguese catalog is Brazilian; other regions use it rather than English.
-        out.insert(out.len().saturating_sub(1), "pt-br".to_string());
-    }
-    if matches!(primary, "no" | "nn") {
-        // The only Norwegian catalog is Bokmål. `no` (Norwegian in general) and Nynorsk readers use
-        // it rather than English; last, so a catalog of their own would win.
-        out.push("nb".to_string());
-    }
-    out
+    (1..=parts.len()).rev().map(|n| parts.get(..n).unwrap_or_default().join("-")).collect()
 }
 
-/// The registered language for a locale tag such as `ja_JP.UTF-8`, `ja-JP`; `None` if the
+/// The registered language for a locale tag such as `de_DE.UTF-8`, `de-DE`; `None` if the
 /// language isn't supported. `C`/`POSIX` mean English.
 pub fn lang_from_tag(tag: &str) -> Option<Lang> {
     let cands = candidates(tag);
@@ -472,36 +344,13 @@ pub fn set_current(lang: Lang) {
 pub fn in_sentence(label: &str) -> std::borrow::Cow<'_, str> {
     match current().code() {
         "de" => std::borrow::Cow::Borrowed(label),
-        "tr" => std::borrow::Cow::Owned(label.chars().flat_map(lower_turkish).collect()),
         _ => std::borrow::Cow::Owned(label.to_lowercase()),
     }
 }
 
-/// The translation of `english` in upper case, for section titles. Rust's case mapping knows no
-/// language, and Turkish has a dotted and a dotless i (`i` ↔ `İ`, `ı` ↔ `I`): "Gelişmiş" must
-/// become "GELİŞMİŞ", not "GELIŞMIŞ". A label without a Turkish row is still English and keeps
-/// the English rule.
+/// The translation of `english` in upper case, for section titles.
 pub fn upper_label(english: &str) -> String {
-    let lang = current();
-    let shown = tr(lang, english);
-    if lang.code() == "tr" && has(lang, english) { shown.chars().flat_map(upper_turkish).collect() } else { shown.to_uppercase() }
-}
-
-fn upper_turkish(c: char) -> std::char::ToUppercase {
-    match c {
-        'i' => 'İ'.to_uppercase(),
-        'ı' => 'I'.to_uppercase(),
-        c => c.to_uppercase(),
-    }
-}
-
-fn lower_turkish(c: char) -> std::char::ToLowercase {
-    match c {
-        // `İ`.to_lowercase() is "i" plus a combining dot above.
-        'İ' => 'i'.to_lowercase(),
-        'I' => 'ı'.to_lowercase(),
-        c => c.to_lowercase(),
-    }
+    tr(current(), english).to_uppercase()
 }
 
 pub fn current() -> Lang {
