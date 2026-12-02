@@ -2894,3 +2894,26 @@ fn xfa_data_files_are_refused_before_any_field_changes() {
     import(&mut doc, b"<fields><Name>Bo</Name></fields>").unwrap();
     assert!(values(&doc).iter().any(|(n, v)| n == "Name" && v == &["Bo".to_string()]));
 }
+
+/// Into an XFA form, plain XML is taken only inside `<fields>`, as mPDF exports it: a bare data
+/// node, which an earlier version wrote as the form's XFA data export, is refused before any
+/// field changes. A document without XFA takes it as before.
+#[test]
+fn an_xfa_form_takes_plain_xml_only_inside_fields() {
+    let mut doc = blank();
+    set_value(&mut doc, "Name", &FieldValue::Text("kept".into())).unwrap();
+    let catalog = doc.root().unwrap();
+    let template = doc.add(Object::Stream(pdfcraft_cos::Stream::from_raw(Dict::new(), b"<template/>".to_vec())));
+    let mut plain = doc.clone();
+    let acro = doc.get(catalog).as_dict().unwrap().get(b"AcroForm").cloned().unwrap();
+    let acro_ref = acro.as_ref().unwrap();
+    doc.update_dict(acro_ref, |d| d.set(b"XFA".to_vec(), Object::Ref(template))).unwrap();
+    let before = values(&doc);
+    let err = import(&mut doc, b"<form1><Name>Ada</Name></form1>").unwrap_err();
+    assert!(matches!(err, DataError::XfaFormXml), "{err}");
+    assert_eq!(values(&doc), before, "nothing changed");
+    import(&mut doc, b"<fields><Name>Ada</Name></fields>").unwrap();
+    assert!(values(&doc).iter().any(|(n, v)| n == "Name" && v == &["Ada".to_string()]));
+    import(&mut plain, b"<form1><Name>Bo</Name></form1>").unwrap();
+    assert!(values(&plain).iter().any(|(n, v)| n == "Name" && v == &["Bo".to_string()]), "no XFA: as before");
+}

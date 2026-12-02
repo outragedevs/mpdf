@@ -157,7 +157,7 @@ fn flattening_a_static_xfa_form_asks_first_that_its_xfa_data_is_lost() {
     let mut h = open(pdfcraft_testkit::xfa::static_form("<form1><page1><name>Ada</name></page1></form1>"));
     assert!(h.state_mut().execute("form.flatten"));
     h.run_steps(2);
-    assert!(matches!(h.state().dialog, Some(pdfcraft_ui_egui::Dialog::FlattenXfa)));
+    assert!(matches!(h.state().dialog, Some(pdfcraft_ui_egui::Dialog::FlattenXfa { takes_xfa_out: true })));
     h.get_by_label_contains("Any values in it that differ from the visible fields are lost");
     h.get_by_label("Cancel").click();
     h.run_steps(2);

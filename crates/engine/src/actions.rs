@@ -182,7 +182,7 @@ fn apply_step(s: &mut Session, id: DocId, step: &Step, log: &mut Vec<String>) ->
             // Flattening a static XFA form's fields takes its XFA data out, and with it any value
             // that differs from the visible fields. A batch has no one to ask, so the step skips
             // such a file and says why; Flatten form fields on the open document asks first.
-            if s.get(id).is_some_and(|d| d.xfa_form() == Some(crate::XfaForm::Static) && !d.form.is_empty()) {
+            if s.get(id).and_then(crate::Document::xfa_flatten) == Some(crate::XfaFlatten::TakesXfaOut) {
                 log.push(format!("{}: {XFA_FLATTEN_SKIPPED}", step.label()));
                 return Ok(None);
             }

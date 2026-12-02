@@ -149,7 +149,10 @@ pub enum Dialog {
     /// File ▸ Revert confirmation.
     Revert,
     /// Forms ▸ Flatten fields of an XFA form: what happens to its XFA, asked before the edit.
-    FlattenXfa,
+    /// `takes_xfa_out`: the XFA and its data go (else only fallback fields are baked in).
+    FlattenXfa {
+        takes_xfa_out: bool,
+    },
     /// Save over a file that changed on disk since the document came from it (#2166).
     OverwriteChanged,
     /// Saving a document with a signature just placed by Fill & Sign: lock it into the page

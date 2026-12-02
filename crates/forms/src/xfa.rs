@@ -46,19 +46,13 @@ pub struct XfaShape {
     /// `/NeedsRendering true`: the form expects to be laid out from the template.
     pub needs_rendering: bool,
     /// The document has fields the app shows and fills: the AcroForm's own, or widgets adopted
-    /// from the page annotations ([`crate::fields`]).
+    /// from the page annotations ([`crate::fields`]). For telling what kind of form it is, not
+    /// whether its XFA may go: adopted widgets alone never decide that.
     pub has_fields: bool,
+    /// The AcroForm's own `/Fields` array lists fields.
+    pub own_fields: bool,
     /// PdfCraft laid the form out in an earlier version (the layout mark is there).
     pub laid_out: bool,
-}
-
-impl XfaShape {
-    /// Whether taking the XFA out leaves a form every viewer shows: pages PdfCraft laid out
-    /// earlier (with their fields), or a static form's own pages and fields. A dynamic form that
-    /// was never laid out has only placeholder pages: stripping it would leave nothing.
-    pub fn strippable(self) -> bool {
-        self.laid_out || (!self.needs_rendering && self.has_fields)
-    }
 }
 
 /// The document's XFA entry, if any, without decoding a packet (the fields are read as the form
@@ -73,7 +67,8 @@ pub fn xfa_shape(doc: &Document) -> Option<XfaShape> {
     let bool_of = |v: Option<&Object>| matches!(v.map(|v| doc.resolve(v)).as_deref(), Some(Object::Bool(true)));
     let needs_rendering = bool_of(catalog.get(b"NeedsRendering")) || bool_of(acro.get(b"NeedsRendering"));
     let has_fields = !crate::fields(doc).is_empty();
-    Some(XfaShape { needs_rendering, has_fields, laid_out: acro.contains(LAYOUT_KEY) })
+    let own_fields = acro.get(b"Fields").map(|f| doc.resolve(f)).and_then(|f| f.as_array().map(|a| !a.is_empty())).unwrap_or(false);
+    Some(XfaShape { needs_rendering, has_fields, own_fields, laid_out: acro.contains(LAYOUT_KEY) })
 }
 
 /// What a strip says of the form's data: it went with the packets, whatever it held. mPDF does
@@ -124,7 +119,7 @@ impl Stripped {
 /// `/NeedsRendering`, an earlier layout's mark and overrides, and Reader usage rights go, and the
 /// fields lose the private keys an earlier PdfCraft gave them. A flattened form (no fields left)
 /// becomes a plain PDF; one with its fields becomes a static form that Adobe's viewers no longer
-/// lay out. The caller decides whether the form is one to strip ([`XfaShape::strippable`]). A
+/// lay out. The caller decides whether the form is one to strip (the engine's `xfa_strip`). A
 /// document without XFA is left as it is.
 pub fn strip(doc: &mut Document) -> Result<Stripped, CosError> {
     let mut out = Stripped::default();
@@ -367,7 +362,7 @@ mod tests {
             &[(b"NeedsRendering", Object::Bool(true)), (b"OCProperties", Object::Dict(oc)), (b"Perms", Object::Dict(perms))],
         );
         let shape = xfa_shape(&doc).unwrap();
-        assert!(shape.laid_out && shape.has_fields && shape.needs_rendering && shape.strippable(), "{shape:?}");
+        assert!(shape.laid_out && shape.has_fields && shape.own_fields && shape.needs_rendering, "{shape:?}");
 
         let out = strip(&mut doc).unwrap();
         assert_eq!(out.packets, ["template", "datasets"]);
@@ -396,7 +391,7 @@ mod tests {
         acro.set(b"XFA".to_vec(), Object::Ref(xdp));
         with_acroform(&mut doc, acro, &[]);
         let shape = xfa_shape(&doc).unwrap();
-        assert!(!shape.strippable(), "no fields and no layout: only placeholders would stay");
+        assert!(!shape.own_fields && !shape.has_fields && !shape.laid_out, "no fields and no layout: only placeholders: {shape:?}");
         assert_eq!(strip(&mut doc).unwrap().packets, ["xdp"]);
         assert!(xfa_shape(&doc).is_none());
 

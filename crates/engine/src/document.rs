@@ -307,6 +307,13 @@ impl Document {
         self.xfa_kind
     }
 
+    /// What flattening the form fields would do to the document's XFA form, if it has one: the
+    /// decision the edit itself goes by, for the desktop's question and a batch's skip. Read
+    /// when asked (it may decode the config packet): ask on a command, not on every frame.
+    pub fn xfa_flatten(&self) -> Option<crate::XfaFlatten> {
+        self.editor.as_ref().and_then(|e| crate::xfa_form::xfa_strip(&e.cos)).map(|s| s.flatten)
+    }
+
     /// PDF Optimizer ▸ Audit space usage.
     pub fn audit_space(&self) -> Vec<optimize::SpaceUse> {
         self.editor.as_ref().map(|e| optimize::audit_space(&e.cos, self.bytes.len() as u64)).unwrap_or_default()

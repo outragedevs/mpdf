@@ -33,8 +33,13 @@ be fixed to stay safe.
   the data loss): the step skips the file and the run says so.
 - Only an edit that has to removes the XFA, and says what went: applying redactions
   (`pdfcraft_redact`), flattening the fields of a form that has fields of its own, and
-  `Edit::XfaToStatic` (`xfa_to_static`). Flattening a dynamic form bakes in its fallback fields,
-  says how many, and keeps the XFA. The function is `pdfcraft_forms::xfa::strip`.
+  `Edit::XfaToStatic` (`xfa_to_static`). One engine function (`xfa_strip`, behind
+  `Document::xfa_flatten`) decides for every flatten and convert path: the XFA never goes when
+  `/NeedsRendering` or a config with `dynamicRender` required says the form is dynamic, and only
+  for a form with fields of its own in `/AcroForm /Fields` or an earlier PdfCraft layout
+  (widgets adopted from the pages alone never count). Flattening takes it out only when it bakes
+  those own fields in; otherwise it bakes the fallback fields, says how many, and keeps the XFA,
+  or, with nothing to bake, changes nothing. The function is `pdfcraft_forms::xfa::strip`.
 - Files an earlier PdfCraft laid out keep their pages and fields; the forms layer still reads the
   private keys it wrote there (round check boxes, date fields, image buttons), and `strip` removes
   them.

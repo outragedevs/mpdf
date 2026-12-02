@@ -8,9 +8,7 @@ use crate::{Document, EditError};
 
 /// What a document's XFA form gives in mPDF: the one classification the notices, Document
 /// Properties, the tools and the command line all go by. Whether the XFA can be taken out
-/// (flattening, making the form static) is a question of its own ([`XfaShape::strippable`]).
-///
-/// [`XfaShape::strippable`]: pdfcraft_forms::xfa::XfaShape::strippable
+/// (flattening, making the form static) is a question of its own ([`XfaFlatten`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum XfaForm {
     /// The file's pages are the form (a static form, or one an earlier PdfCraft laid out), and
@@ -47,41 +45,108 @@ pub const XFA_STATIC_NOTICE: &str = "This form also holds XFA data, which mPDF d
 /// Most decoded bytes of an XFA config packet read.
 const MAX_CONFIG_BYTES: usize = 16 << 20;
 
-/// Whether `cos`'s XFA config packet says the form is static (`dynamicRender` forbidden).
-fn config_says_static(cos: &pdfcraft_cos::Document) -> bool {
+/// What `cos`'s XFA config packet says of dynamic rendering (`forbidden`, `required`), if anything.
+fn config_dynamic_render(cos: &pdfcraft_cos::Document) -> Option<String> {
     use pdfcraft_cos::Object;
-    let Some(root) = cos.root() else { return false };
+    let root = cos.root()?;
     let catalog = cos.get(root);
-    let Some(acro) = catalog.as_dict().and_then(|c| c.get(b"AcroForm")).map(|a| cos.resolve(a)) else { return false };
-    let Some(xfa) = acro.as_dict().and_then(|a| a.get(b"XFA")).cloned() else { return false };
+    let acro = cos.resolve(catalog.as_dict()?.get(b"AcroForm")?);
+    let xfa = acro.as_dict()?.get(b"XFA")?.clone();
     let packet = match &*cos.resolve(&xfa) {
         Object::Array(items) => {
             items.chunks(2).find(|p| p.first().and_then(Object::as_string).is_some_and(|n| n.to_text() == "config")).and_then(|p| p.get(1)).cloned()
         }
         Object::Stream(_) => Some(xfa),
         _ => None,
+    }?;
+    let bytes = match &*cos.resolve(&packet) {
+        Object::Stream(s) => s.decoded_within(MAX_CONFIG_BYTES).ok()?,
+        _ => return None,
     };
-    let bytes = packet.and_then(|p| match &*cos.resolve(&p) {
-        Object::Stream(s) => s.decoded_within(MAX_CONFIG_BYTES).ok(),
-        _ => None,
-    });
-    bytes.is_some_and(|b| pdfcraft_render::xfa_config_says_static(&b))
+    pdfcraft_render::xfa_config_dynamic_render_of(&bytes)
 }
 
-/// What `cos`'s XFA form gives, if it has one: the same reading as the page inspector's
-/// ([`pdfcraft_render::Xfa`]), with a dynamic form told apart by whether it has fallback fields
-/// (the fields the app shows, widgets adopted from the pages included). The config packet is
-/// decoded only for a form with neither fields nor `/NeedsRendering`, and only when the kind is
-/// (re)computed: on opening and after an edit, never while drawing.
-pub(crate) fn xfa_form_of(cos: &pdfcraft_cos::Document) -> Option<XfaForm> {
+/// What `cos`'s XFA form is, read once for both questions below.
+struct Reading {
+    shape: pdfcraft_forms::xfa::XfaShape,
+    /// `/NeedsRendering true`, or a config saying `dynamicRender` is `required`.
+    explicitly_dynamic: bool,
+    /// A config saying `dynamicRender` is `forbidden` (Designer's static form).
+    config_static: bool,
+}
+
+/// The XFA form of `cos`, if any, as [`xfa_form_of`] and [`xfa_strip`] read it. The config packet
+/// is decoded only without `/NeedsRendering` (which already says the form is dynamic), and only
+/// when the kind is (re)computed: on opening, after an edit and before a strip, never while drawing.
+fn reading(cos: &pdfcraft_cos::Document) -> Option<Reading> {
     let shape = pdfcraft_forms::xfa::xfa_shape(cos)?;
-    Some(if shape.laid_out || (!shape.needs_rendering && (shape.has_fields || config_says_static(cos))) {
+    let config = if shape.needs_rendering { None } else { config_dynamic_render(cos) };
+    Some(Reading {
+        shape,
+        explicitly_dynamic: shape.needs_rendering || config.as_deref() == Some("required"),
+        config_static: config.as_deref() == Some("forbidden"),
+    })
+}
+
+/// What `cos`'s XFA form gives, if it has one. Static: nothing says it is dynamic, and its pages
+/// are the form (fields of its own, an earlier PdfCraft layout, or Designer's static config).
+/// Otherwise dynamic when the app has fields to show (fallback widgets, adopted from the pages
+/// too), else only a placeholder.
+pub(crate) fn xfa_form_of(cos: &pdfcraft_cos::Document) -> Option<XfaForm> {
+    let r = reading(cos)?;
+    Some(if !r.explicitly_dynamic && (r.shape.own_fields || r.shape.laid_out || r.config_static) {
         XfaForm::Static
-    } else if shape.has_fields {
+    } else if r.shape.has_fields {
         XfaForm::Dynamic
     } else {
         XfaForm::Placeholder
     })
+}
+
+/// What flattening a document's form fields would do to its XFA form ([`Document::xfa_flatten`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum XfaFlatten {
+    /// The fields are baked in and the XFA taken out, its data (and any value in it that
+    /// differs from the fields) with it: the desktop asks first, a batch leaves the file alone.
+    TakesXfaOut,
+    /// Fallback fields are baked in and the XFA stays (the form is dynamic, or its fields are
+    /// only adopted from the pages).
+    KeepsXfa,
+    /// There is nothing to bake in: the edit changes nothing and says so.
+    NothingToBake,
+}
+
+/// Whether `cos`'s XFA may be taken out, and what flattening its fields would do: the one
+/// decision every caller goes by (Flatten fields on the desktop and in a batch, `doc_flatten`,
+/// `xfa_to_static`). The XFA never goes when anything says the form is dynamic
+/// (`/NeedsRendering`, `dynamicRender` required), and only for a form with fields of its own in
+/// `/AcroForm /Fields` or an earlier PdfCraft layout: widgets adopted from the pages alone never
+/// let it go. Flattening takes it out only when it bakes the form's own fields in; an earlier
+/// layout with no fields left is not flattened at all. `None` without XFA.
+pub(crate) fn xfa_strip(cos: &pdfcraft_cos::Document) -> Option<XfaStrip> {
+    let r = reading(cos)?;
+    let may_strip = !r.explicitly_dynamic && (r.shape.own_fields || r.shape.laid_out);
+    let flatten = if may_strip && r.shape.own_fields {
+        XfaFlatten::TakesXfaOut
+    } else if r.shape.has_fields {
+        XfaFlatten::KeepsXfa
+    } else {
+        XfaFlatten::NothingToBake
+    };
+    let refusal = match (may_strip, r.explicitly_dynamic) {
+        (true, _) => None,
+        (false, true) => Some("this is a dynamic XFA form (it asks to be laid out from its XFA template), so there is no static form to keep"),
+        (false, false) => Some("this XFA form has no AcroForm fields of its own, so making it static would leave no form to fill"),
+    };
+    Some(XfaStrip { flatten, refusal })
+}
+
+/// [`xfa_strip`]'s answer.
+pub(crate) struct XfaStrip {
+    /// What flattening the fields does to the XFA.
+    pub(crate) flatten: XfaFlatten,
+    /// Why the XFA may not be taken out (making the form static is refused), if it may not.
+    pub(crate) refusal: Option<&'static str>,
 }
 
 /// The notice for an XFA form of kind `form`.
@@ -384,7 +449,7 @@ mod tests {
         assert_eq!(d.xfa_form(), Some(XfaForm::Dynamic));
         assert_eq!(d.form.len(), 1);
         assert!(d.info.warnings.iter().any(|w| w == XFA_DYNAMIC_NOTICE), "{:?}", d.info.warnings);
-        assert!(s.apply(id, Edit::XfaToStatic).unwrap_err().to_string().contains("fallback AcroForm"));
+        assert!(s.apply(id, Edit::XfaToStatic).unwrap_err().to_string().contains("dynamic XFA form"));
         s.apply(id, Edit::Flatten { comments: false, fields: true }).unwrap();
         let d = s.get(id).unwrap();
         assert!(d.form.is_empty(), "the fallback field was baked in");
@@ -476,7 +541,7 @@ mod tests {
     /// fields the app shows and fills, so the form is dynamic, not a placeholder.
     #[test]
     fn fallback_widgets_adopted_from_the_page_make_a_dynamic_form() {
-        let bytes = String::from_utf8_lossy(&pdfcraft_testkit::xfa::dynamic_form_with_fallback("")).replace("/Fields [6 0 R]", "/Fields []    ");
+        let bytes = String::from_utf8_lossy(&pdfcraft_testkit::xfa::dynamic_form_with_fallback("")).replace("/Fields [6 0 R]", "/Fields []     ");
         let mut s = Session::new();
         let id = s.open("adopted.pdf", None, Arc::new(bytes.into_bytes()), None).unwrap();
         let d = s.get(id).unwrap();
@@ -503,5 +568,82 @@ mod tests {
         let w = &s.get(id).unwrap().info.warnings;
         assert!(w.iter().any(|n| n == "XFA removed: Kept as laid out: an image in the logo field"), "{w:?}");
         assert!(!w.iter().any(|n| n.starts_with("An earlier layout")), "{w:?}");
+    }
+
+    /// Every way to flatten or convert an XFA form, over every kind of XFA form, goes by the one
+    /// decision (`xfa_strip`): the desktop's question (`Document::xfa_flatten`: asks before taking
+    /// the XFA out or before baking fallback fields in, not at all when there is nothing to bake),
+    /// a batch's Flatten form fields (skips a file whose XFA it would take out), `xfa_to_static`
+    /// and `doc_flatten` (`Edit::Flatten`).
+    #[test]
+    fn every_flatten_and_convert_path_takes_the_xfa_out_only_when_allowed() {
+        use crate::XfaFlatten::{KeepsXfa, NothingToBake, TakesXfaOut};
+        let same_length = |bytes: Vec<u8>, pairs: &[(&str, &str)]| {
+            let mut text = String::from_utf8_lossy(&bytes).into_owned();
+            for (from, to) in pairs {
+                assert_eq!(from.len(), to.len());
+                assert!(text.contains(from), "{from}");
+                text = text.replacen(from, to, 1);
+            }
+            text.into_bytes()
+        };
+        let adopted = same_length(
+            pdfcraft_testkit::xfa::dynamic_form_with_fallback(""),
+            &[("/NeedsRendering true", "                    "), ("/Fields [6 0 R]", "/Fields []     ")],
+        );
+        let marker_only = same_length(
+            pdfcraft_testkit::xfa::laid_out_form("", &[]),
+            &[("/Fields [7 0 R]", "/Fields []     "), ("/Annots [9 0 R 10 0 R]", "                      ")],
+        );
+        // (case, file, kind, what flattening does, batch skips, xfa_to_static allowed)
+        type Case = (&'static str, Vec<u8>, XfaForm, crate::XfaFlatten, bool, bool);
+        let cases: [Case; 6] = [
+            ("static", pdfcraft_testkit::xfa::static_form("<form1/>"), XfaForm::Static, TakesXfaOut, true, true),
+            (
+                "static, no fields, dynamicRender forbidden",
+                pdfcraft_testkit::xfa::static_form_without_fields(),
+                XfaForm::Static,
+                NothingToBake,
+                false,
+                false,
+            ),
+            ("dynamicRender required", pdfcraft_testkit::xfa::dynamic_config_form(), XfaForm::Dynamic, KeepsXfa, false, false),
+            ("NeedsRendering", pdfcraft_testkit::xfa::dynamic_form_with_fallback(""), XfaForm::Dynamic, KeepsXfa, false, false),
+            ("empty /Fields, adopted widget", adopted, XfaForm::Dynamic, KeepsXfa, false, false),
+            ("earlier layout's mark only", marker_only, XfaForm::Static, NothingToBake, false, true),
+        ];
+        let flatten = crate::actions::Action {
+            name: "Flatten".into(),
+            description: String::new(),
+            steps: vec![crate::actions::Step::FlattenFields],
+            builtin: false,
+        };
+        for (case, bytes, kind, plan, batch_skips, converts) in cases {
+            let bytes = Arc::new(bytes);
+            let mut s = Session::new().with_clock(|| 1_700_000_000);
+            let id = s.open("form.pdf", None, bytes.clone(), None).unwrap();
+            let d = s.get(id).unwrap();
+            assert_eq!(d.xfa_form(), Some(kind), "{case}: kind");
+            // Desktop: Flatten fields asks first unless there is nothing to bake.
+            assert_eq!(d.xfa_flatten(), Some(plan), "{case}: what flattening does");
+            // doc_flatten.
+            s.apply(id, Edit::Flatten { comments: false, fields: true }).unwrap();
+            let after = s.get(id).unwrap();
+            assert_eq!(after.xfa_form().is_none(), plan == TakesXfaOut, "{case}: flattening takes the XFA out only when allowed");
+            if plan == NothingToBake {
+                assert!(!after.dirty, "{case}: nothing to bake, nothing changed");
+                assert!(xfa_notices(&s, id).iter().any(|n| n.starts_with("The XFA was kept")), "{case}: {:?}", xfa_notices(&s, id));
+            }
+            // xfa_to_static.
+            let id = s.open("form.pdf", None, bytes.clone(), None).unwrap();
+            assert_eq!(s.apply(id, Edit::XfaToStatic).is_ok(), converts, "{case}: xfa_to_static");
+            assert_eq!(s.get(id).unwrap().xfa_form().is_none(), converts, "{case}: the XFA after xfa_to_static");
+            // A batch's Flatten form fields.
+            let r = crate::actions::run_on(&flatten, "form.pdf", bytes, false, |_, _| {}).unwrap();
+            assert_eq!(r.log.iter().any(|l| l.contains(crate::actions::XFA_FLATTEN_SKIPPED)), batch_skips, "{case}: {:?}", r.log);
+            let mut again = Session::new();
+            let out = again.open("out.pdf", None, r.bytes, None).unwrap();
+            assert!(again.get(out).unwrap().xfa_form().is_some(), "{case}: a batch never takes the XFA out");
+        }
     }
 }

@@ -56,6 +56,13 @@ pub enum DataError {
     /// does not import: read as ordinary XML, its element names could overwrite fields.
     #[error("this file is XFA form data (an XDP or XFA datasets), which mPDF does not import; nothing was changed")]
     XfaData,
+    /// Plain XML given to an XFA form whose root is not the `<fields>` element mPDF's XML export
+    /// writes: it may be the form's own XFA data, exported bare by an earlier version, whose
+    /// element names would be taken for field names.
+    #[error(
+        "this document is an XFA form, so plain XML is imported into it only inside a <fields> element (as mPDF exports it); this file may be the form's own XFA data and was not imported; nothing was changed"
+    )]
+    XfaFormXml,
     /// Every value the file gave for this document's fields was refused ([`Report::rejected`]):
     /// the names, as the caller wants them said.
     #[error("the form refused every value in the file, so nothing was imported: {0}")]
@@ -400,6 +407,11 @@ fn is_xfa_data(text: &str) -> bool {
     declared || matches!(root.local(), "xdp" | "datasets") || (root.local() == "data" && root.prefix() == "xfa")
 }
 
+/// Whether `text`'s root element is `<fields>`, the one plain XML an XFA form takes ([`DataError::XfaFormXml`]).
+fn has_fields_root(text: &str) -> bool {
+    common::parse_form_xml(text).is_ok_and(|root| root.local() == "fields")
+}
+
 fn import_into(doc: &mut Document, bytes: &[u8]) -> Result<Report, DataError> {
     let report = if bytes.starts_with(b"%FDF") {
         import_fdf(doc, bytes)?
@@ -409,6 +421,9 @@ fn import_into(doc: &mut Document, bytes: &[u8]) -> Result<Report, DataError> {
         if t.starts_with("<?xml") || t.starts_with("<xfdf") || t.starts_with('<') {
             match import_xfdf(doc, t) {
                 Err(DataError::UnknownFormat) if is_xfa_data(t) => return Err(DataError::XfaData),
+                Err(DataError::UnknownFormat) if pdfcraft_forms::xfa::xfa_shape(doc).is_some() && !has_fields_root(t) => {
+                    return Err(DataError::XfaFormXml);
+                }
                 Err(DataError::UnknownFormat) => import_table(doc, t)?,
                 other => other?,
             }

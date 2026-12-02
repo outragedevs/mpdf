@@ -665,11 +665,10 @@ impl PdfCraftApp {
                     // An XFA form with fields to bake in asks first: what flattening does to its
                     // XFA (its data lost, or kept with only the fallback fields baked) can't be
                     // seen on the page.
-                    let asks = self.active_ids().and_then(|(_, id)| self.session.get(id)).is_some_and(|d| {
-                        !d.form.is_empty() && matches!(d.xfa_form(), Some(pdfcraft_engine::XfaForm::Static | pdfcraft_engine::XfaForm::Dynamic))
-                    });
-                    if asks {
-                        self.dialog = Some(crate::Dialog::FlattenXfa);
+                    // The engine's own decision says which (`Document::xfa_flatten`).
+                    let plan = self.active_ids().and_then(|(_, id)| self.session.get(id)).and_then(pdfcraft_engine::Document::xfa_flatten);
+                    if let Some(takes_xfa_out @ (pdfcraft_engine::XfaFlatten::TakesXfaOut | pdfcraft_engine::XfaFlatten::KeepsXfa)) = plan {
+                        self.dialog = Some(crate::Dialog::FlattenXfa { takes_xfa_out: takes_xfa_out == pdfcraft_engine::XfaFlatten::TakesXfaOut });
                     } else {
                         self.apply_edit(Edit::Flatten { comments: false, fields: true });
                     }

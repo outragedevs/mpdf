@@ -324,8 +324,8 @@ fn dialog_body(ui: &mut egui::Ui, app: &mut PdfCraftApp, dialog: Dialog, req: &m
                 return false;
             }
         }
-        Dialog::FlattenXfa => {
-            if !dialog_flatten_xfa(ui, app, req) {
+        Dialog::FlattenXfa { takes_xfa_out } => {
+            if !dialog_flatten_xfa(ui, takes_xfa_out, req) {
                 return false;
             }
         }
@@ -1370,13 +1370,12 @@ fn dialog_lock_signatures(ui: &mut egui::Ui, app: &mut PdfCraftApp, req: &mut Pe
 /// to the XFA. A static form loses its XFA data, and with it any value that differs from the
 /// visible fields (mPDF does not read the data, so it can't say which); a dynamic form keeps its
 /// XFA and only its fallback fields are baked in. Returns `false`: it has its own buttons.
-fn dialog_flatten_xfa(ui: &mut egui::Ui, app: &mut PdfCraftApp, req: &mut Pending) -> bool {
-    let kind = app.active_ids().and_then(|(_, id)| app.session.get(id)).and_then(|d| d.xfa_form());
+fn dialog_flatten_xfa(ui: &mut egui::Ui, takes_xfa_out: bool, req: &mut Pending) -> bool {
     ui.label(egui::RichText::new(tl!("Flatten the fields of this XFA form?")).font(theme::semibold(18.0)));
     ui.add_space(8.0);
     let dynamic = tl!("Only this dynamic XFA form's fallback fields are baked in. Fields only its XFA template holds stay, as does its XFA data.");
     let static_form = tl!("Flattening removes this form's XFA data. Any values in it that differ from the visible fields are lost.");
-    ui.label(if kind == Some(pdfcraft_engine::XfaForm::Dynamic) { dynamic } else { static_form });
+    ui.label(if takes_xfa_out { static_form } else { dynamic });
     ui.add_space(12.0);
     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
         if widgets::pill_button(ui, tl!("Flatten form fields"), true).clicked() {

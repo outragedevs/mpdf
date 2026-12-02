@@ -95,3 +95,17 @@ pub fn dynamic_form_with_fallback(data: &str) -> Vec<u8> {
         .stream("/Type /XObject /Subtype /Form /BBox [0 0 228 20]", "BT 2 6 Td (Ada) Tj ET")
         .build()
 }
+
+/// [`static_form`] whose `/XFA` array holds a config packet saying `dynamicRender` is `required`
+/// (Designer's dynamic form) in place of the template, without `/NeedsRendering`: fields of its
+/// own, but a form that asks to be laid out from its template.
+pub fn dynamic_config_form() -> Vec<u8> {
+    let bytes = static_form("");
+    let config = STATIC_CONFIG.replace("forbidden", "required");
+    let template = STATIC_TEMPLATE;
+    // Same length keeps the stream length and cross-reference offsets right: the config, the
+    // shorter packet, is padded with spaces.
+    let padded = format!("{config:<width$}", width = template.len());
+    let text = String::from_utf8_lossy(&bytes).replacen(template, &padded, 1).replacen("(template) 5 0 R", "(config)   5 0 R", 1);
+    text.into_bytes()
+}
