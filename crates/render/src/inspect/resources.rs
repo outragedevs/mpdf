@@ -1,9 +1,9 @@
 #[cfg(test)]
 use super::core::inspect;
 use super::core::{Inspector, load_options};
-use super::model::{Attachment, AttachmentSource, FontInfo, Layer, LayerItem, LayerRow, PageTransition, TransitionStyle};
+use super::model::{Attachment, AttachmentSource, FontInfo, Layer, LayerItem, LayerRow};
 use super::navigation::{NameTreeSeen, text_string};
-use super::{AssertUnwindSafe, Dictionary, DocInfo, Document, HashMap, HashSet, Object, ObjectId, catch_unwind};
+use super::{AssertUnwindSafe, Dictionary, Document, HashMap, HashSet, Object, ObjectId, catch_unwind};
 
 /// Decoded bytes read from an XFA form's configuration packet (or a whole-XDP `/XFA` stream) to
 /// find `dynamicRender`. Designer's packets are a few kilobytes; a whole XDP can hold the template.
@@ -33,53 +33,6 @@ thread_local! {
 
 impl<'a> Inspector<'a> {
     // ── object helpers ──────────────────────────────────────────────────────────────────────
-
-    /// `/Trans` and `/Dur` of every page (ISO 32000-2 §12.4.4), in page order. Lenient: a value
-    /// outside the spec's choices takes that entry's default, and a page with neither entry is
-    /// not listed. Bounded by the page count.
-    pub(super) fn transitions(&self, info: &mut DocInfo) {
-        for (page, &pid) in self.page_ids.iter().enumerate() {
-            let Ok(d) = self.doc.get_dictionary(pid) else { continue };
-            let display = d.get(b"Dur").ok().and_then(|o| self.resolve(o).as_float().ok()).filter(|s| s.is_finite() && *s >= 0.0);
-            let trans = d.get(b"Trans").ok().and_then(|o| self.dict(o));
-            if trans.is_none() && display.is_none() {
-                continue;
-            }
-            let mut t = PageTransition {
-                page,
-                style: None,
-                duration: 1.0,
-                horizontal: true,
-                inward: true,
-                direction: Some(0),
-                scale: 1.0,
-                opaque: false,
-                display,
-            };
-            if let Some(tr) = trans {
-                t.style = Some(self.name(tr, b"S").map_or(TransitionStyle::Replace, |n| TransitionStyle::from_name(&n)));
-                let num = |key: &[u8]| tr.get(key).ok().and_then(|o| self.resolve(o).as_float().ok()).filter(|v| v.is_finite());
-                t.duration = num(b"D").filter(|d| *d >= 0.0).unwrap_or(1.0);
-                t.horizontal = self.name(tr, b"Dm").as_deref() != Some("V");
-                t.inward = self.name(tr, b"M").as_deref() != Some("O");
-                t.direction = match tr.get(b"Di").map(|o| self.resolve(o)) {
-                    Ok(Object::Name(n)) if n.as_slice() == b"None" => None,
-                    Ok(o) => match o.as_i64().ok() {
-                        Some(0) => Some(0),
-                        Some(90) => Some(90),
-                        Some(180) => Some(180),
-                        Some(270) => Some(270),
-                        Some(315) => Some(315),
-                        _ => Some(0),
-                    },
-                    Err(_) => Some(0),
-                };
-                t.scale = num(b"SS").filter(|s| *s > 0.0).unwrap_or(1.0);
-                t.opaque = matches!(tr.get(b"B").map(|o| self.resolve(o)), Ok(Object::Boolean(true)));
-            }
-            info.transitions.push(t);
-        }
-    }
 
     /// The value of `dynamicRender` in an XFA form's configuration packet (`config`, under
     /// `acrobat/acrobat7`): `required` for a dynamic form, `forbidden` for a static one. `/XFA` is

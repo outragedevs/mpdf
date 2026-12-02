@@ -11,6 +11,10 @@ the automation tools, the tests and the parity claims. Removed so far:
   PDFs themselves. mPDF no longer starts another program on a file it was given.
 - **3D models.** Adding a U3D or PRC model and drawing one headlessly (`model_add`,
   `model_render`) are gone. A 3D annotation in a PDF shows its poster and is saved unchanged.
+- **Presentation mode.** Full screen no longer plays page transitions (`/Trans`) or turns pages
+  by their display time (`/Dur`), and transitions can't be set (`page_transition_set`) or listed
+  by `doc_info`. Full screen itself stays: one fitted page at a time, keys and clicks turn pages,
+  a still pointer hides. The entries stay in the file.
 
 **Why:** every feature is code to review, dependencies to update and behaviour to keep working on
 the office's servers. A feature nobody uses only costs that.

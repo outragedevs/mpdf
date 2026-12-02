@@ -952,8 +952,8 @@ pub(super) fn finish_text_selection(view: &mut DocView, frame: &PageFrame<'_>) {
     }
 }
 
-/// Full screen is turning to the current page, or waiting for it to render: the page under the
-/// pointer isn't the one on screen, so its links, fields, text and comments take no input.
+/// Full screen is waiting for the current page to render: the page under the pointer isn't on
+/// screen yet, so its links, fields, text and comments take no input.
 /// Turning the page (a click, a key) is handled apart and still works.
 pub(super) fn veiled(view: &DocView) -> bool {
     view.presentation.is_some() && !view.presenter.settled_on(view.current)

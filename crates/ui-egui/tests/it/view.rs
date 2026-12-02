@@ -3310,8 +3310,8 @@ fn escape_leaves_full_screen_entered_over_the_ocr_verify_screen() {
     assert!(h.state().ocr_verify.open, "the OCR Verify screen is back");
 }
 
-/// Three 300×400 pt pages; the second comes in with a one-second Wipe and stays one second
-/// (`/Trans`, `/Dur`), the others have neither.
+/// Three 300×400 pt pages; the second asks for a one-second Wipe and a one-second display time
+/// (`/Trans`, `/Dur`), which full screen does not play.
 const PRESENTATION: &[u8] = b"%PDF-1.7
 1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj
 2 0 obj << /Type /Pages /Kids [3 0 R 4 0 R 5 0 R] /Count 3 /MediaBox [0 0 300 400] >> endobj
@@ -3323,11 +3323,7 @@ trailer << /Root 1 0 R >>
 
 /// The presentation document in full screen, frames a tenth of a second apart, every raster in.
 fn presenting(options: &'static [(&'static str, &'static str)]) -> Harness<'static, PdfCraftApp> {
-    presenting_pdf(PRESENTATION, options)
-}
-
-/// [`presenting`] with another document.
-fn presenting_pdf(pdf: &'static [u8], options: &'static [(&'static str, &'static str)]) -> Harness<'static, PdfCraftApp> {
+    let pdf = PRESENTATION;
     let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).with_step_dt(0.1).build_eframe(move |_cc| {
         let mut app = PdfCraftApp::new();
         app.set_option("language", "en").unwrap();
@@ -3360,79 +3356,18 @@ fn settle(h: &mut Harness<'static, PdfCraftApp>) {
     }
 }
 
-/// Run frames until `done` holds (bounded), returning the number of frames it took.
-fn frames_until(h: &mut Harness<'static, PdfCraftApp>, done: impl Fn(&PdfCraftApp) -> bool) -> usize {
-    for n in 0..300 {
-        if done(h.state()) {
-            return n;
-        }
-        h.run_steps(1);
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
-    panic!("never happened");
-}
-
-/// #379: in full screen, a page's /Trans plays when it comes into view (from the page before,
-/// once the new one has rendered), and its /Dur turns to the next page once it is up; the last
-/// page, with no display time, stays.
+/// Full screen plays no page transition and waits for no display time (`why/removed-features.md`):
+/// a page with `/Trans` and `/Dur` comes in at once and stays until it is turned.
 #[test]
-fn full_screen_plays_a_page_transition_and_honours_the_display_time() {
+fn full_screen_plays_no_transition_and_waits_for_no_display_time() {
     let mut h = presenting(&[]);
-    assert!(!h.state().views[0].presenting_a_transition(), "page 1 just shows");
     h.key_press(Key::ArrowRight);
     h.run_steps(1);
     assert_eq!(h.state().views[0].current, 1);
-    assert!(h.state().views[0].presenting_a_transition(), "page 2 comes in with its Wipe");
-    // The Wipe is painted, not only timed: once page 2 has rendered, a frame shows a strip of it as
-    // tall as the page and only part of its width.
-    let wipe_strip = |h: &Harness<'static, PdfCraftApp>| {
-        h.state().views[0].page_screen_rect(1).is_some_and(|page| {
-            h.output().shapes.iter().any(|clipped| {
-                let egui::Shape::Mesh(mesh) = &clipped.shape else { return false };
-                let b = mesh.calc_bounds();
-                mesh.texture_id != egui::TextureId::default()
-                    && (b.min.x - page.min.x).abs() < 1.0
-                    && (b.min.y - page.min.y).abs() < 1.0
-                    && (b.max.y - page.max.y).abs() < 1.0
-                    && b.width() > 1.0
-                    && b.width() < page.width() - 1.0
-            })
-        })
-    };
-    let mut steps = 0;
-    while !wipe_strip(&h) && steps < 300 {
-        h.run_steps(1);
-        steps += 1;
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
-    assert!(wipe_strip(&h), "the Wipe paints part of page 2 ({steps} frames)");
-    // Counted from the first painted strip, when page 2's raster is in and the Wipe is under way:
-    // the frames spent waiting for the raster don't count toward its second.
-    let frames = frames_until(&mut h, |a| !a.views[0].presenting_a_transition());
-    assert!(frames >= 8, "the Wipe takes its second ({frames} frames of 0.1 s after the first strip)");
-    assert_eq!(h.state().views[0].current, 1, "still page 2 when the transition ends");
-    h.run_steps(5);
-    assert_eq!(h.state().views[0].current, 1, "half of its display time");
-    h.run_steps(7);
-    assert_eq!(h.state().views[0].current, 2, "its one-second display time is up");
-    assert!(!h.state().views[0].presenting_a_transition(), "page 3 has no transition");
+    settle(&mut h);
+    assert!(h.state().views[0].presentation_settled(), "page 2 is in at once");
     h.run_steps(30);
-    assert_eq!(h.state().views[0].current, 2, "the last page stays");
-    h.key_press(Key::Escape);
-    h.run_steps(2);
-    assert!(!h.state().views[0].presenting_a_transition());
-}
-
-/// The page changes at once where a transition can't or shouldn't play: with the Animation
-/// effects preference off, and with two-page spreads.
-#[test]
-fn full_screen_turns_at_once_without_animations_or_in_spreads() {
-    for options in [&[("animation_effects", "off")][..], &[("layout", "two-up")][..]] {
-        let mut h = presenting(options);
-        h.key_press(Key::ArrowRight);
-        h.run_steps(1);
-        assert!(!h.state().views[0].presenting_a_transition(), "{options:?}");
-    }
+    assert_eq!(h.state().views[0].current, 1, "page 2 stays past its display time");
 }
 
 /// In full screen the pointer hides after three still seconds, and shows again when it moves.
@@ -3489,22 +3424,6 @@ fn full_screen_shift_enter_goes_back_a_page() {
     h.key_press_modifiers(Modifiers::SHIFT, Key::Enter);
     h.run_steps(4);
     assert_eq!(h.state().views[0].current, 0, "Shift+Enter goes back");
-}
-
-/// A document replaced while full screen plays a transition (a reload) starts afresh: none of the
-/// old document's transition, page or timer carries over.
-#[test]
-fn full_screen_starts_afresh_when_the_document_is_replaced() {
-    let mut h = presenting(&[]);
-    h.key_press(Key::ArrowRight);
-    h.run_steps(1);
-    assert!(h.state().views[0].presenting_a_transition(), "page 2 comes in with its Wipe");
-    {
-        let app = h.state_mut();
-        let info = app.session.get(app.views[0].id).unwrap().info.clone();
-        app.views[0].document_replaced(&info);
-    }
-    assert!(!h.state().views[0].presenting_a_transition(), "the old transition is dropped");
 }
 
 /// A still pointer hides over a link too: the page's own cursor (the hand over a link) is chosen
@@ -3587,74 +3506,6 @@ fn shift_ctrl_page_keys_and_arrows_go_to_the_first_and_last_page() {
     }
 }
 
-/// Two pages, the second with a text field and a five-second Wipe.
-const FIELD_BEHIND_TRANSITION: &[u8] = b"%PDF-1.7
-1 0 obj << /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [5 0 R] >> >> endobj
-2 0 obj << /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 /MediaBox [0 0 300 400] >> endobj
-3 0 obj << /Type /Page /Parent 2 0 R >> endobj
-4 0 obj << /Type /Page /Parent 2 0 R /Annots [5 0 R] /Trans << /S /Wipe /D 5 >> >> endobj
-5 0 obj << /Type /Annot /Subtype /Widget /FT /Tx /T (name) /Rect [50 100 250 140] /P 4 0 R /F 4 >> endobj
-trailer << /Root 1 0 R >>
-%%EOF";
-
-/// #5316 review: while full screen turns to a page (its transition playing, or its raster on the
-/// way), the page isn't the one on screen yet, so a click there opens none of its fields; once
-/// the page is in, the same click does.
-#[test]
-fn full_screen_takes_no_page_input_until_the_page_is_on_screen() {
-    let mut h = presenting_pdf(FIELD_BEHIND_TRANSITION, &[]);
-    h.key_press(Key::ArrowRight);
-    h.run_steps(1);
-    assert_eq!(h.state().views[0].current, 1);
-    assert!(h.state().views[0].presenting_a_transition(), "page 2 comes in with its Wipe");
-    let r = h.state().views[0].page_screen_rect(1).expect("page 2 on screen");
-    let on_field = egui::pos2(r.left() + r.width() * 0.5, r.top() + r.height() * (400.0 - 120.0) / 400.0);
-    click_with(&mut h, on_field, Modifiers::NONE);
-    h.run_steps(2);
-    assert!(h.state().views[0].presenting_a_transition(), "the Wipe is still playing");
-    assert!(!h.ctx.egui_wants_keyboard_input(), "the field behind the transition isn't opened");
-    frames_until(&mut h, |a| !a.views[0].presenting_a_transition());
-    h.run_steps(1);
-    click_with(&mut h, on_field, Modifiers::NONE);
-    h.run_steps(4);
-    assert!(h.ctx.egui_wants_keyboard_input(), "once page 2 is in, the field opens");
-}
-
-/// [`FIELD_BEHIND_TRANSITION`] with a Wipe of 0.3 s, shorter than a click may be held.
-const FIELD_BEHIND_SHORT_TRANSITION: &[u8] = b"%PDF-1.7
-1 0 obj << /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [5 0 R] >> >> endobj
-2 0 obj << /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 /MediaBox [0 0 300 400] >> endobj
-3 0 obj << /Type /Page /Parent 2 0 R >> endobj
-4 0 obj << /Type /Page /Parent 2 0 R /Annots [5 0 R] /Trans << /S /Wipe /D 0.3 >> >> endobj
-5 0 obj << /Type /Annot /Subtype /Widget /FT /Tx /T (name) /Rect [50 100 250 140] /P 4 0 R /F 4 >> endobj
-trailer << /Root 1 0 R >>
-%%EOF";
-
-/// #5316 review: a press made while full screen turns to a page belongs to nothing on it, through
-/// its release: let go on the field just after the transition ends, within a click's time, it
-/// still opens nothing.
-#[test]
-fn full_screen_press_made_during_a_transition_opens_nothing_when_released() {
-    let mut h = presenting_pdf(FIELD_BEHIND_SHORT_TRANSITION, &[]);
-    let r = h.state().views[0].page_screen_rect(0).expect("page 1 on screen");
-    let on_field = egui::pos2(r.left() + r.width() * 0.5, r.top() + r.height() * (400.0 - 120.0) / 400.0);
-    h.hover_at(on_field);
-    h.run_steps(1);
-    // Page 2 renders ahead: once nothing is left to render, its Wipe starts with the key.
-    settle(&mut h);
-    h.key_press(Key::ArrowRight);
-    h.run_steps(1);
-    assert!(h.state().views[0].presenting_a_transition(), "page 2 comes in with its Wipe");
-    h.event(egui::Event::PointerButton { pos: on_field, button: egui::PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
-    h.run_steps(1);
-    assert!(h.state().views[0].presenting_a_transition(), "pressed while the Wipe plays");
-    let frames = frames_until(&mut h, |a| !a.views[0].presenting_a_transition());
-    assert!(frames <= 4, "the Wipe ends within a click's time ({frames} frames of 0.1 s)");
-    h.event(egui::Event::PointerButton { pos: on_field, button: egui::PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
-    h.run_steps(4);
-    assert!(!h.ctx.egui_wants_keyboard_input(), "released on the field once page 2 is in: nothing opens");
-}
-
 /// In full screen a double-click on a note opens its pop-up, and turns no page: the pointer stays
 /// active "so that you can click links and open notes" (*Adobe Acrobat Help*, 2019, p. 65).
 #[test]
@@ -3692,71 +3543,6 @@ trailer << /Root 1 0 R >>
     let note =
         h.state().session.get(h.state().views[n].id).unwrap().info.annotations.iter().find(|a| a.subtype == "Text").cloned().expect("the note");
     assert_eq!(note.popup.map(|w| w.open), Some(true), "the note's pop-up is open");
-}
-
-/// With Animation effects following the system and the system asking for no animations (Windows'
-/// Animation effects off, or another system's Reduce motion), full screen changes pages at once
-/// and still keeps the page's display time; with the system not asking, the same transition plays.
-#[test]
-fn full_screen_cuts_transitions_when_the_system_asks_for_no_animations() {
-    for reduced in [true, false] {
-        let mut h = presenting(&[("animation_effects", "system")]);
-        h.state_mut().motion.reduced = reduced;
-        h.run_steps(1);
-        h.key_press(Key::ArrowRight);
-        h.run_steps(1);
-        assert_eq!(h.state().views[0].current, 1);
-        assert_eq!(h.state().views[0].presenting_a_transition(), !reduced, "system asks for no animations: {reduced}");
-        if reduced {
-            settle(&mut h);
-            let frames = frames_until(&mut h, |a| a.views[0].current == 2);
-            assert!(frames <= 20, "page 2's one-second display time still turns it ({frames} frames of 0.1 s)");
-        }
-    }
-}
-
-/// Escape leaves full screen while a transition plays and while a display time counts, and the
-/// display time stops with it: the page reached stays.
-#[test]
-fn escape_leaves_full_screen_mid_transition_and_stops_the_display_time() {
-    for mid_transition in [true, false] {
-        let mut h = presenting(&[]);
-        h.key_press(Key::ArrowRight);
-        h.run_steps(1);
-        assert!(h.state().views[0].presenting_a_transition(), "page 2 comes in with its Wipe");
-        if !mid_transition {
-            frames_until(&mut h, |a| !a.views[0].presenting_a_transition());
-            h.run_steps(3);
-            assert_eq!(h.state().views[0].current, 1, "page 2's display time is counting");
-        }
-        h.key_press(Key::Escape);
-        h.run_steps(1);
-        assert!(!h.state().full_screen, "Escape leaves full screen (mid-transition: {mid_transition})");
-        assert!(!h.state().views[0].presenting_a_transition());
-        h.run_steps(30);
-        assert_eq!(h.state().views[0].current, 1, "no page turns by itself after leaving (mid-transition: {mid_transition})");
-    }
-}
-
-/// While a page's display time counts, the keys still turn pages at once (ISO 32000-2 §12.4.4.1,
-/// NOTE 1: "The user can advance the page manually before the specified time has expired"):
-/// → goes on before the time is up, and ← back to a page with no display time, which then stays.
-#[test]
-fn full_screen_keys_take_over_from_a_display_time() {
-    let mut h = presenting(&[("animation_effects", "off")]);
-    h.key_press(Key::ArrowRight);
-    h.run_steps(1);
-    assert_eq!(h.state().views[0].current, 1, "page 2, with its one-second display time");
-    h.key_press(Key::ArrowLeft);
-    h.run_steps(1);
-    assert_eq!(h.state().views[0].current, 0, "← goes back before the time is up");
-    h.run_steps(30);
-    assert_eq!(h.state().views[0].current, 0, "page 1 has no display time: it stays");
-    h.key_press(Key::ArrowRight);
-    h.run_steps(2);
-    h.key_press(Key::ArrowRight);
-    h.run_steps(1);
-    assert_eq!(h.state().views[0].current, 2, "→ goes on before page 2's time is up");
 }
 
 /// Every way full screen moves: forward (→, Space, Enter, Page Down, a click), back (←, Backspace,
@@ -3829,29 +3615,6 @@ fn full_screen_every_key_and_click_goes_where_it_says() {
         h.run_steps(4);
         assert!(!h.state().full_screen, "{key:?} leaves full screen");
     }
-}
-
-/// A transition style the spec doesn't name (here `/Spiral`, with a five-second `/D`) is the
-/// default, Replace (ISO 32000-2 Table 164, `S`: "Default value: R"): the page changes at once, and
-/// its display time still turns it.
-#[test]
-fn full_screen_cuts_an_unknown_transition_style_and_keeps_its_display_time() {
-    const SPIRAL: &[u8] = b"%PDF-1.7
-1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj
-2 0 obj << /Type /Pages /Kids [3 0 R 4 0 R 5 0 R] /Count 3 /MediaBox [0 0 300 400] >> endobj
-3 0 obj << /Type /Page /Parent 2 0 R >> endobj
-4 0 obj << /Type /Page /Parent 2 0 R /Trans << /S /Spiral /D 5 >> /Dur 1 >> endobj
-5 0 obj << /Type /Page /Parent 2 0 R >> endobj
-trailer << /Root 1 0 R >>
-%%EOF";
-    let mut h = presenting_pdf(SPIRAL, &[]);
-    h.key_press(Key::ArrowRight);
-    h.run_steps(1);
-    assert_eq!(h.state().views[0].current, 1);
-    assert!(!h.state().views[0].presenting_a_transition(), "no effect for an unknown style");
-    settle(&mut h);
-    let frames = frames_until(&mut h, |a| a.views[0].current == 2);
-    assert!(frames <= 20, "its one-second display time turns it ({frames} frames of 0.1 s)");
 }
 
 /// A one-page PDF whose content inflates past the renderer's per-stream limit (#623): a window

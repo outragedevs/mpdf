@@ -572,7 +572,7 @@ pub struct DocView {
     /// default); off, it keeps the page display it was entered from. Set from the app's
     /// preference before full screen is entered.
     pub full_screen_fill: bool,
-    /// Full screen's transitions, display times and pointer (see [`presenter`]).
+    /// Full screen's page on screen and pointer (see [`presenter`]).
     pub(crate) presenter: presenter::Presenter,
     pages: HashMap<usize, PageTex>,
     /// Pages the renderer could not draw, with the reason (never re-requested).
@@ -1411,8 +1411,6 @@ struct PageEnv<'a> {
     glide: Vec2,
     hand: bool,
     info: &'a DocInfo,
-    /// The Animation effects preference as it applies now (full screen's transitions follow it).
-    animates: bool,
     initials: &'a Option<crate::fill_sign::SavedSig>,
     key_scroll: f32,
     key_side: f32,
@@ -1910,7 +1908,6 @@ fn draw_pages(
         y_shift,
         ..
     } = *env;
-    let animates = env.animates;
     // egui's drag responses accept every pointer button. Keep a wheel gesture from also
     // selecting text, drawing a mark, or panning with the Hand tool.
     if middle_gesture {
@@ -2059,11 +2056,11 @@ fn draw_pages(
         let selected = view.prepare.selected.as_ref().map(|(name, _)| name.as_str());
         crate::calc_order_ui::paint_trace(ui, painter, visible, &view.calc_order, generation, selected);
     }
-    // Full screen plays transitions over the page just drawn, and keeps time (#379).
+    // Full screen notes when its page is on screen, and hides a still pointer (#379).
     let mut hide_pointer = false;
     if view.presentation.is_some() {
         let now = ui.input(|i| i.time);
-        hide_pointer = presenter::frame(view, info, painter, ui.ctx(), now, animates, pointer);
+        hide_pointer = presenter::frame(view, ui.ctx(), now, pointer);
     }
     // Read before the claims are spent below, and before the pointer hides, which claims the top layer.
     let on_object = view.cursor.over_object(tool);
@@ -3465,7 +3462,6 @@ pub fn document_area(app: &mut PdfCraftApp, index: usize, ui: &mut egui::Ui) {
     let env = PageEnv {
         added: &added,
         allowed,
-        animates,
         author: &author,
         auto_delta,
         avail,

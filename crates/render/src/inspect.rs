@@ -34,8 +34,8 @@ pub use core::{check_pages, inspect, pretty_date};
 use core::{inspect_structure, spend};
 pub use model::{
     Annotation, Attachment, AttachmentSource, DestView, Field, FieldKind, FontInfo, Layer, LayerItem, LayerOp, LayerRow, Link, LinkTarget,
-    MAX_GROUP_DEPTH, OutlineItem, PageInfo, PageTransition, Popup, Portfolio, PortfolioView, RemoteDestination, ReviewStates, TransitionStyle, Xfa,
-    fill_group_text, group_primaries, link_replies, thread_tops,
+    MAX_GROUP_DEPTH, OutlineItem, PageInfo, Popup, Portfolio, PortfolioView, RemoteDestination, ReviewStates, Xfa, fill_group_text, group_primaries,
+    link_replies, thread_tops,
 };
 pub use navigation::named_destination;
 #[cfg(test)]
@@ -86,8 +86,6 @@ pub struct DocInfo {
     pub attachments: Vec<Attachment>,
     /// The document is a PDF portfolio (`/Collection`): its documents are `attachments`.
     pub portfolio: Option<Portfolio>,
-    /// Pages with a presentation transition (`/Trans`) or display time (`/Dur`), in page order.
-    pub transitions: Vec<PageTransition>,
     /// Where the document opens (`/OpenAction`): the (0-based page, view) of its destination,
     /// named destinations resolved. `None` without one, for an action that goes nowhere in this
     /// document (a script, say), or for one that doesn't resolve to a page of it.

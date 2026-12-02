@@ -280,7 +280,7 @@ pub(crate) fn summary(d: &Document) -> Value {
 }
 
 /// What `doc_info` returns for an open document: its metadata, security, pages, bookmarks,
-/// comments, fields, links, layers, transitions, attachments, fonts, warnings and repairs.
+/// comments, fields, links, layers, attachments, fonts, warnings and repairs.
 pub(crate) fn info(d: &Document) -> Value {
     let i = &d.info;
     let page1 = |p: usize| p + 1;
@@ -340,13 +340,6 @@ pub(crate) fn info(d: &Document) -> Value {
             pdfcraft_render::LayerItem::Layer(n) => json!({ "depth": r.depth, "layer": n.saturating_add(1), "name": i.layers.get(*n).map(|l| l.name.as_str()) }),
             pdfcraft_render::LayerItem::Label(s) => json!({ "depth": r.depth, "label": s }),
         }).collect::<Vec<_>>(),
-        // Full-screen presentation settings a page carries (ISO 32000-2 §12.4.4): only pages with
-        // a `/Trans` or `/Dur` appear; `style` is null for a display time alone.
-        "transitions": i.transitions.iter().map(|t| json!({
-            "page": page1(t.page), "style": t.style.map(pdfcraft_render::TransitionStyle::name), "duration": t.duration,
-            "horizontal": t.horizontal, "inward": t.inward, "direction": t.direction, "scale": t.scale, "opaque": t.opaque,
-            "display": t.display,
-        })).collect::<Vec<_>>(),
         "attachments": i.attachments.iter().map(|a| json!({ "name": a.name, "key": match &a.source { pdfcraft_render::AttachmentSource::Document { key } => Some(key), pdfcraft_render::AttachmentSource::Annotation { .. } => None }, "description": a.description, "size": a.size })).collect::<Vec<_>>(),
         // A PDF portfolio (`/Collection`, ISO 32000-2 §7.11.6): its pages are a cover sheet and its
         // documents are `attachments`; `initial` names the one presented first, null for the cover.
