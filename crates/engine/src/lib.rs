@@ -182,8 +182,8 @@ use test_hooks::{
     secondary_scan_counts, take_full_refreshes,
 };
 pub(crate) use xfa_form::note_warnings;
-pub use xfa_form::{XFA_DYNAMIC_NOTICE, XFA_PLACEHOLDER_NOTICE, XFA_STATIC_NOTICE, XfaForm};
-use xfa_form::{XFA_REMOVED_PREFIX, is_xfa_note, opening_xfa_notes, strip_xfa, sync_xfa_state, xfa_form_of};
+pub use xfa_form::{XFA_DATA_LOSS_WARNING, XFA_DYNAMIC_NOTICE, XFA_PLACEHOLDER_NOTICE, XFA_STATIC_NOTICE, XfaForm};
+use xfa_form::{XFA_REMOVED_PREFIX, open_xfa, publish_xfa_warnings, strip_xfa, sync_xfa_state, xfa_form_of};
 
 mod clock;
 mod doc_state;

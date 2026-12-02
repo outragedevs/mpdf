@@ -291,7 +291,11 @@ impl PdfCraftApp {
                 // own backdrop stays off, or places applied redactions left holding the removed text
                 // (the Apply redactions dialog then says it after its count): said, not silent.
                 // Before the scripts' output, so an alert they raise still shows.
-                if let Some(n) = self.session.get(id).and_then(|d| d.edit_notices.first()).cloned() {
+                // An edit's XFA notes are not repeated here: Flatten fields asked about them
+                // before, and the notice bar shows what the form is now.
+                if let Some(n) =
+                    self.session.get(id).and_then(|d| d.edit_notices.iter().find(|n| !matches!(n, pdfcraft_engine::EditNotice::Xfa(_)))).cloned()
+                {
                     self.notify(match &n {
                         pdfcraft_engine::EditNotice::Undrawn(t) => crate::content_ui::undrawn_message(t),
                         pdfcraft_engine::EditNotice::BackdropsLeftOff { pages } => crate::marks_ui::backdrops_left_off_message(pages),
@@ -300,6 +304,7 @@ impl PdfCraftApp {
                         pdfcraft_engine::EditNotice::RedactionIdentification(id) => {
                             crate::dialogs::identification_note(id).unwrap_or_else(|| n.to_string())
                         }
+                        pdfcraft_engine::EditNotice::Xfa(_) => n.to_string(),
                     });
                 }
                 let out = self.session.take_js_output(id);

@@ -69,9 +69,13 @@ pub struct Document {
     /// A content-only refresh keeps `info` from before the edit; an edit may have added or
     /// embedded fonts, so the font list is read again on demand ([`Session::refresh_fonts`]).
     pub(crate) fonts_stale: bool,
-    /// XFA forms: the notice that mPDF does not support them ([`XfaForm`]), and what taking the
-    /// XFA out removed (also in `info.warnings`, kept there when the document is re-read).
+    /// XFA forms: the notice that mPDF does not support them ([`XfaForm`]), what an earlier
+    /// layout left out, and what taking the XFA out removed. The one list of these notes:
+    /// `info.warnings` carries the same ones, re-published whenever this list changes.
     pub xfa_warnings: Vec<String>,
+    /// The document's XFA form, classified on opening and after edits that may change its shape
+    /// ([`Document::xfa_form`] reads it, so drawing decodes nothing).
+    pub(crate) xfa_kind: Option<XfaForm>,
     /// What the last successful [`Session::apply`](crate::Session::apply) wants said (see
     /// [`EditNotice`]): text its fonts can't draw, pages whose own backdrop stays off, places
     /// applied redactions left that still hold the removed text. The interface shows it; tools
@@ -103,6 +107,10 @@ pub enum EditNotice {
     /// said the file conforms to PDF/A or PDF/UA: each claim was written back in a packet of its
     /// own, or lost (see [`RedactionIdentification`](crate::RedactionIdentification)).
     RedactionIdentification(pdfcraft_redact::Identification),
+    /// What the edit did to the document's XFA form: took it out (and with it the form's XFA
+    /// data), or kept it while baking in a dynamic form's fallback fields. English, as the
+    /// engine's other notes; the desktop asked before the edit.
+    Xfa(String),
 }
 
 /// The standards whose identification `id` has as `claim`: "PDF/A", "PDF/UA" or both, joined.
@@ -132,6 +140,7 @@ impl std::fmt::Display for EditNotice {
                 )
             }
             EditNotice::RedactionElsewhere(e) => elsewhere_text(e, f),
+            EditNotice::Xfa(note) => f.write_str(note),
             EditNotice::RedactionIdentification(id) => {
                 use pdfcraft_redact::Claim;
                 write!(f, "the document's XMP metadata held the redacted text and was removed")?;
@@ -292,15 +301,10 @@ impl Document {
     /// pages are the form ([`XfaForm::Static`]), a dynamic form shows its fallback AcroForm
     /// ([`XfaForm::Dynamic`]) or only a placeholder page ([`XfaForm::Placeholder`]). Whatever
     /// it is, the XFA packets are kept as they are.
+    /// The kind is the one kept since the document was opened or last edited: reading it costs
+    /// nothing, so the canvas may ask on every frame.
     pub fn xfa_form(&self) -> Option<XfaForm> {
-        match self.editor.as_ref() {
-            Some(e) => crate::xfa_form_of(&e.cos),
-            None => self.info.xfa.map(|x| match x {
-                pdfcraft_render::Xfa::Static => XfaForm::Static,
-                pdfcraft_render::Xfa::Dynamic if self.info.fields.is_empty() => XfaForm::Placeholder,
-                pdfcraft_render::Xfa::Dynamic => XfaForm::Dynamic,
-            }),
-        }
+        self.xfa_kind
     }
 
     /// PDF Optimizer ▸ Audit space usage.

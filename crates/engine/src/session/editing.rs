@@ -317,6 +317,9 @@ impl Session {
             // repairs it made notes of.
             keep_reports(&mut editor.cos, &next);
         }
+        // What the edit did to an XFA form (taken out, or kept with fallback fields baked in) is
+        // the edit's own result too, so a tool returns it with the edit.
+        notices.extend(cx.xfa_removed.iter().cloned().map(EditNotice::Xfa));
         doc.edit_notices = notices;
         if !cx.xfa_removed.is_empty() {
             let removed: Vec<String> = cx.xfa_removed.iter().map(|n| format!("{XFA_REMOVED_PREFIX}{n}")).collect();
@@ -325,10 +328,7 @@ impl Session {
             doc.xfa_warnings.retain(|w| !w.starts_with(XFA_REMOVED_PREFIX));
             note_warnings(&mut doc.xfa_warnings, &removed);
         }
-        // The document's warnings carry the XFA notes as they are now, not as they were.
-        let notes = doc.xfa_warnings.clone();
-        doc.info.warnings.retain(|w| !crate::is_xfa_note(w) || notes.contains(w));
-        note_warnings(&mut doc.info.warnings, &notes);
+        crate::publish_xfa_warnings(doc);
         // The field highlight the edit's scripts set is what the next script reads.
         let shown = cx.highlight();
         let turned = cx.js.as_ref().map_or_else(|| layers.to_vec(), js::JsRunner::layers_turned);
@@ -592,8 +592,10 @@ impl Session {
         doc.signatures = Arc::new(signatures);
         doc.renderer = RenderPool::new(doc.display.clone(), render_threads(), display_config(&doc.config));
         doc.bytes = bytes;
-        // A form edit can make a field differ from the form's XFA data, or agree with it again.
-        sync_xfa_state(doc);
+        // A form edit can add or remove fields, which changes what kind of XFA form it is.
+        if scope == Scope::Form {
+            sync_xfa_state(doc);
+        }
         Ok(())
     }
 

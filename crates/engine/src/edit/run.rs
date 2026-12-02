@@ -972,6 +972,13 @@ pub(crate) fn run_edit(doc: &mut pdfcraft_cos::Document, edit: &Edit, cx: &mut E
             cx.redaction_overlays.extend(report.overlays);
             cx.redaction_elsewhere = Some(report.still_holding);
             cx.redaction_identification = report.identification;
+            if report.xfa_removed {
+                // Redaction takes an XFA form's packets out (they mirror the redacted values).
+                cx.xfa_removed.push(
+                    "Applying redactions took the XFA out of the form: its packets and the form's XFA data are gone, and any values in that data that differed from the visible fields are lost"
+                        .into(),
+                );
+            }
         }
         Edit::ClearRedactions => {
             pdfcraft_redact::clear_marks(doc, None)?;
@@ -1023,10 +1030,14 @@ pub(crate) fn run_edit(doc: &mut pdfcraft_cos::Document, edit: &Edit, cx: &mut E
             }
         }
         Edit::RemoveHidden { which } => {
+            let had_xfa = pdfcraft_forms::xfa::xfa_shape(doc).is_some();
             pdfcraft_redact::sanitize::remove_hidden(doc, which)?;
+            note_form_removed(doc, cx, had_xfa);
         }
         Edit::Sanitize => {
+            let had_xfa = pdfcraft_forms::xfa::xfa_shape(doc).is_some();
             pdfcraft_redact::sanitize::sanitize(doc)?;
+            note_form_removed(doc, cx, had_xfa);
         }
         Edit::Flatten { comments, fields } => {
             // An XFA form's fields baked into the pages: the XFA goes too, or Adobe's viewers
@@ -1035,17 +1046,13 @@ pub(crate) fn run_edit(doc: &mut pdfcraft_cos::Document, edit: &Edit, cx: &mut E
             // AcroForm fields it has are baked in, the fields only its template holds are not.
             let shape = (*fields).then(|| pdfcraft_forms::xfa::xfa_shape(doc)).flatten();
             let strippable = shape.is_some_and(|s| s.strippable());
-            let before = match shape {
-                Some(_) if strippable => (0, Some(pdfcraft_forms::xfa::differing_values(doc))),
-                Some(_) => (pdfcraft_forms::fields(doc).len(), None),
-                None => (0, None),
-            };
+            let before = if shape.is_some() && !strippable { pdfcraft_forms::fields(doc).len() } else { 0 };
             let n = pdfcraft_model::pages(doc).len();
             pdfcraft_edit::flatten(doc, &(0..n).collect::<Vec<_>>(), *comments, *fields)?;
             match shape {
-                Some(_) if strippable => strip_xfa(doc, cx, before.1)?,
+                Some(_) if strippable => strip_xfa(doc, cx)?,
                 Some(_) => {
-                    let baked = before.0.saturating_sub(pdfcraft_forms::fields(doc).len());
+                    let baked = before.saturating_sub(pdfcraft_forms::fields(doc).len());
                     cx.xfa_removed.push(if baked == 0 {
                         "The XFA was kept: this form's fields are only in its XFA template, so none were baked in".into()
                     } else {
@@ -1071,7 +1078,7 @@ pub(crate) fn run_edit(doc: &mut pdfcraft_cos::Document, edit: &Edit, cx: &mut E
                 };
                 return Err(EditError::Invalid(why.into()));
             }
-            strip_xfa(doc, cx, None)?;
+            strip_xfa(doc, cx)?;
         }
         Edit::FlattenFillSign => {
             let n = pdfcraft_model::pages(doc).len();
@@ -1140,4 +1147,15 @@ fn run_batch(doc: &mut pdfcraft_cos::Document, edits: &[Edit], cx: &mut EditCtx)
         }
     }
     Ok(())
+}
+
+/// After removing the form fields as hidden information (or sanitizing), say so when that took an
+/// XFA form out with the AcroForm (`had_xfa`): its XFA data went with it.
+fn note_form_removed(doc: &pdfcraft_cos::Document, cx: &mut EditCtx, had_xfa: bool) {
+    if had_xfa && pdfcraft_forms::xfa::xfa_shape(doc).is_none() {
+        cx.xfa_removed.push(
+            "Removing the form fields took the XFA out of the form: the form's XFA data is gone, and any values in it that differed from the visible fields are lost"
+                .into(),
+        );
+    }
 }

@@ -7,8 +7,8 @@ use pdfcraft_render::{DocInfo, OpenError, RenderConfig, RenderPool, inspect};
 
 use crate::history::{Editor, Keys, TextBlocksCache};
 use crate::{
-    AppearanceCache, DocId, Document, Session, StatusCaptions, TrustStore, display_bytes, display_config, guard, info_fields, note_warnings,
-    opening_xfa_notes, print_preview_layers, recovered_render_password, render_threads, same_pages, signatures_of,
+    AppearanceCache, DocId, Document, Session, StatusCaptions, TrustStore, display_bytes, display_config, guard, info_fields, open_xfa,
+    print_preview_layers, recovered_render_password, render_threads, same_pages, signatures_of,
 };
 
 /// Immutable session state needed while a document is prepared away from its owning thread.
@@ -152,13 +152,9 @@ impl Session {
             cos => (bytes, info, cos),
         };
         let mut document = Self::build_document(context, DocumentOpenData { name, path, bytes, info, structure: cos, render_password, password });
-        // An XFA form is not supported: say so, in Document Properties and to the tools. The
-        // notice survives the document being re-read after edits.
-        // Alongside it: the fields of a static form that show something other than its XFA data,
-        // and what an earlier PdfCraft layout recorded it left out.
-        let notes = opening_xfa_notes(&document);
-        note_warnings(&mut document.xfa_warnings, &notes);
-        note_warnings(&mut document.info.warnings, &notes);
+        // An XFA form is not supported: say so, in Document Properties and to the tools, with
+        // what an earlier PdfCraft layout recorded it left out. The kind is classified once here.
+        open_xfa(&mut document);
         Ok(PreparedDocument { document })
     }
 
@@ -253,6 +249,7 @@ impl Session {
             numbering: Default::default(),
             fonts_stale: false,
             xfa_warnings: Vec::new(),
+            xfa_kind: None,
             edit_notices: Vec::new(),
         }
     }

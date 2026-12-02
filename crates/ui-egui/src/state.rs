@@ -148,6 +148,8 @@ pub enum Dialog {
     Print,
     /// File ▸ Revert confirmation.
     Revert,
+    /// Forms ▸ Flatten fields of an XFA form: what happens to its XFA, asked before the edit.
+    FlattenXfa,
     /// Save over a file that changed on disk since the document came from it (#2166).
     OverwriteChanged,
     /// Saving a document with a signature just placed by Fill & Sign: lock it into the page

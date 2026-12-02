@@ -727,6 +727,15 @@ const LOCAL_DE: &[(&str, &str)] = &[
         "This form also holds XFA data, which mPDF does not support. Its fields work as an ordinary form; other viewers may show the XFA data instead of what you fill in.",
         "Dieses Formular enthält zusätzlich XFA-Daten, die mPDF nicht unterstützt. Seine Felder funktionieren wie ein gewöhnliches Formular; andere Programme zeigen möglicherweise die XFA-Daten statt Ihrer Eingaben an.",
     ),
+    ("Flatten the fields of this XFA form?", "Felder dieses XFA-Formulars reduzieren?"),
+    (
+        "Flattening removes this form's XFA data. Any values in it that differ from the visible fields are lost.",
+        "Beim Reduzieren werden die XFA-Daten dieses Formulars entfernt. Werte darin, die von den sichtbaren Feldern abweichen, gehen verloren.",
+    ),
+    (
+        "Only this dynamic XFA form's fallback fields are baked in. Fields only its XFA template holds stay, as does its XFA data.",
+        "Nur die Ersatzfelder dieses dynamischen XFA-Formulars werden übernommen. Felder, die nur in der XFA-Vorlage stehen, bleiben erhalten, ebenso die XFA-Daten.",
+    ),
 ];
 
 /// This fork's own translation of `s`, for a string the catalogs returned untranslated.

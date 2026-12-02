@@ -70,6 +70,7 @@ struct Pending {
     import_words: bool,
     print_go: bool,
     revert_now: bool,
+    flatten_xfa_now: bool,
     rename_now: bool,
     overwrite_now: bool,
     overwrite_elsewhere: bool,
@@ -320,6 +321,11 @@ fn dialog_body(ui: &mut egui::Ui, app: &mut PdfCraftApp, dialog: Dialog, req: &m
         }
         Dialog::Revert => {
             if !dialog_revert(ui, app, req) {
+                return false;
+            }
+        }
+        Dialog::FlattenXfa => {
+            if !dialog_flatten_xfa(ui, app, req) {
                 return false;
             }
         }
@@ -1360,6 +1366,30 @@ fn dialog_lock_signatures(ui: &mut egui::Ui, app: &mut PdfCraftApp, req: &mut Pe
     false
 }
 
+/// `Dialog::FlattenXfa` content: before Flatten fields bakes an XFA form's fields in, what it does
+/// to the XFA. A static form loses its XFA data, and with it any value that differs from the
+/// visible fields (mPDF does not read the data, so it can't say which); a dynamic form keeps its
+/// XFA and only its fallback fields are baked in. Returns `false`: it has its own buttons.
+fn dialog_flatten_xfa(ui: &mut egui::Ui, app: &mut PdfCraftApp, req: &mut Pending) -> bool {
+    let kind = app.active_ids().and_then(|(_, id)| app.session.get(id)).and_then(|d| d.xfa_form());
+    ui.label(egui::RichText::new(tl!("Flatten the fields of this XFA form?")).font(theme::semibold(18.0)));
+    ui.add_space(8.0);
+    let dynamic = tl!("Only this dynamic XFA form's fallback fields are baked in. Fields only its XFA template holds stay, as does its XFA data.");
+    let static_form = tl!("Flattening removes this form's XFA data. Any values in it that differ from the visible fields are lost.");
+    ui.label(if kind == Some(pdfcraft_engine::XfaForm::Dynamic) { dynamic } else { static_form });
+    ui.add_space(12.0);
+    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        if widgets::pill_button(ui, tl!("Flatten form fields"), true).clicked() {
+            req.flatten_xfa_now = true;
+            req.close = true;
+        }
+        if widgets::pill_button(ui, tl!("Cancel"), false).clicked() {
+            req.close = true;
+        }
+    });
+    false
+}
+
 /// `Dialog::Revert` content. Returns `false` when it has its own buttons and no footer is wanted.
 fn dialog_revert(ui: &mut egui::Ui, app: &mut PdfCraftApp, req: &mut Pending) -> bool {
     let name = app.active_ids().and_then(|(_, id)| app.session.get(id)).map(|d| d.name.clone()).unwrap_or_default();
@@ -1904,6 +1934,9 @@ fn finish_requests(app: &mut PdfCraftApp, dialog: Dialog, modal_closed: bool, re
     }
     if req.revert_now {
         app.revert_active();
+    }
+    if req.flatten_xfa_now {
+        app.apply_edit(Edit::Flatten { comments: false, fields: true });
     }
     #[cfg(not(target_arch = "wasm32"))]
     {

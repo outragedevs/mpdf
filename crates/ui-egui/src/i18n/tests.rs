@@ -1648,16 +1648,19 @@ fn the_forks_own_strings_are_in_german() {
     assert_eq!(local(Lang::EN, "Behind text and images"), None);
 }
 
-/// The notice bar's two sentences about XFA forms, which mPDF does not support, are the texts that
-/// have German here.
+/// The notice bar's sentences about XFA forms, which mPDF does not support, and what Flatten
+/// fields asks before it bakes an XFA form's fields in, are the texts that have German here.
 #[test]
 fn the_xfa_notices_are_in_german() {
-    let bar = include_str!("../canvas/bars.rs");
+    let shown = [include_str!("../canvas/bars.rs"), include_str!("../dialogs.rs")];
     let said: Vec<_> = LOCAL_DE.iter().filter(|(english, _)| english.contains("XFA")).collect();
-    assert_eq!(said.len(), 3);
+    assert_eq!(said.len(), 6);
     for (english, german) in said {
-        assert!(bar.contains(&format!("tl!(\"{english}\")")), "the bar shows another text than the one translated: {english}");
-        assert!(german.contains("XFA") && german.contains("mPDF"), "{german}");
+        assert!(
+            shown.iter().any(|s| s.contains(&format!("tl!(\"{english}\")"))),
+            "the interface shows another text than the one translated: {english}"
+        );
+        assert!(german.contains("XFA"), "{german}");
     }
     needs_catalogs!();
     let de = Lang::from_code("de").expect("de registered");

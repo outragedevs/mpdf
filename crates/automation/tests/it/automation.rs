@@ -10288,7 +10288,8 @@ fn xfa_forms_flatten_and_convert_to_static_through_tools() {
     assert!(info["xfa_warnings"].to_string().contains("mPDF does not support XFA forms"), "{info}");
     assert!(info["warnings"].to_string().contains("mPDF does not support XFA forms"), "{info}");
     assert!(a.call("xfa_to_static", &json!({ "doc": dynamic })).is_err(), "only a placeholder page would stay");
-    ok(&mut a, "doc_flatten", json!({ "doc": dynamic, "comments": false, "fields": true }));
+    let flattened = ok(&mut a, "doc_flatten", json!({ "doc": dynamic, "comments": false, "fields": true }));
+    assert!(flattened["warnings"].to_string().contains("The XFA was kept"), "the result says it: {flattened}");
     let info = ok(&mut a, "doc_info", json!({ "doc": dynamic }));
     assert_eq!(info["xfa"], "placeholder", "the XFA stays: {info}");
     assert!(info["warnings"].to_string().contains("The XFA was kept"), "{info}");
@@ -10299,7 +10300,8 @@ fn xfa_forms_flatten_and_convert_to_static_through_tools() {
     assert!(info["xfa_warnings"].to_string().contains("This form also holds XFA data"), "{info}");
     ok(&mut a, "form_fill", json!({ "doc": doc, "values": { "form1[0].page1[0].name[0]": "Grace" } }));
     let before = ok(&mut a, "form_fields", json!({ "doc": doc }))["fields"].as_array().unwrap().len();
-    ok(&mut a, "xfa_to_static", json!({ "doc": doc }));
+    let converted = ok(&mut a, "xfa_to_static", json!({ "doc": doc }));
+    assert!(converted["warnings"].to_string().contains("differed from the visible fields are lost"), "the result says it: {converted}");
     let info = ok(&mut a, "doc_info", json!({ "doc": doc }));
     assert!(info["xfa"].is_null(), "{info}");
     assert!(info["xfa_warnings"].to_string().contains("template, datasets"), "{info}");
@@ -10311,7 +10313,8 @@ fn xfa_forms_flatten_and_convert_to_static_through_tools() {
     // Flatten the fields: a plain PDF with the values as page content.
     let doc = ok(&mut a, "doc_open", json!({ "path": "static.pdf" }))["doc"].as_u64().unwrap();
     ok(&mut a, "form_fill", json!({ "doc": doc, "values": { "form1[0].page1[0].name[0]": "Grace" } }));
-    ok(&mut a, "doc_flatten", json!({ "doc": doc, "comments": false, "fields": true }));
+    let flattened = ok(&mut a, "doc_flatten", json!({ "doc": doc, "comments": false, "fields": true }));
+    assert!(flattened["warnings"].to_string().contains("The form's XFA data is gone"), "the result says it: {flattened}");
     assert!(ok(&mut a, "doc_info", json!({ "doc": doc }))["xfa"].is_null());
     assert_eq!(ok(&mut a, "form_fields", json!({ "doc": doc }))["fields"].as_array().unwrap().len(), 0);
     let text = ok(&mut a, "text_extract", json!({ "doc": doc, "pages": [1] }));

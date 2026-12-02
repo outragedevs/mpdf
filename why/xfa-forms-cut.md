@@ -18,9 +18,10 @@ be fixed to stay safe.
   AcroForm fields of its own, or Designer's `dynamicRender` forbidden), `dynamic` (a dynamic form
   that carries a fallback AcroForm) or `placeholder` (nothing but the template).
 - A static form fills as an ordinary form. Its XFA data is not read into the fields nor written
-  from them, so a viewer that reads XFA may show the old data; the notice says so, and the fields
-  whose value differs from the data (matched by name in the datasets packet) are named before
-  flattening or `xfa_to_static` would lose the data's value.
+  from them, so a viewer that reads XFA may show the old data; the notice says so. Before Flatten
+  fields takes the XFA out, the desktop asks, saying that the XFA data goes and any values in it
+  that differ from the visible fields are lost; the tools say it in their result. mPDF does not
+  read the data to compare it (an attempt to do so was dropped: it was XFA reading again).
 - A dynamic form shows its fallback form, or only the file's placeholder page.
 - What an earlier PdfCraft layout recorded it left out (`/PCXfaLayout /Warnings`) is shown on
   opening.

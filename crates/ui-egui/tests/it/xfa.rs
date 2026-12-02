@@ -148,3 +148,39 @@ fn a_static_xfa_form_without_fields_is_not_called_a_placeholder() {
     // Its pages are the form: no fields to highlight.
     assert!(h.query_by_label("Hide field highlights").is_none());
 }
+
+/// Flatten fields on a static XFA form asks first: the form's XFA data goes, and any values in
+/// it that differ from the visible fields are lost. Cancel changes nothing; Flatten bakes the
+/// fields in and takes the XFA out.
+#[test]
+fn flattening_a_static_xfa_form_asks_first_that_its_xfa_data_is_lost() {
+    let mut h = open(pdfcraft_testkit::xfa::static_form("<form1><page1><name>Ada</name></page1></form1>"));
+    assert!(h.state_mut().execute("form.flatten"));
+    h.run_steps(2);
+    assert!(matches!(h.state().dialog, Some(pdfcraft_ui_egui::Dialog::FlattenXfa)));
+    h.get_by_label_contains("Any values in it that differ from the visible fields are lost");
+    h.get_by_label("Cancel").click();
+    h.run_steps(2);
+    assert!(h.state().dialog.is_none());
+    assert_eq!(xfa(&h), Some(pdfcraft_engine::XfaForm::Static), "nothing flattened");
+    assert!(h.state_mut().execute("form.flatten"));
+    h.run_steps(2);
+    h.get_by_label("Flatten form fields").click();
+    h.run_steps(3);
+    assert_eq!(xfa(&h), None, "the XFA went with the flattened fields");
+    let s = h.state();
+    assert!(s.session.get(s.views[0].id).unwrap().form.is_empty());
+}
+
+/// On a dynamic form with a fallback form, Flatten fields asks first too: only the fallback
+/// fields are baked in, the template's fields and the XFA data stay.
+#[test]
+fn flattening_a_dynamic_xfa_forms_fallback_fields_asks_first() {
+    let mut h = open(pdfcraft_testkit::xfa::dynamic_form_with_fallback(""));
+    assert!(h.state_mut().execute("form.flatten"));
+    h.run_steps(2);
+    h.get_by_label_contains("Only this dynamic XFA form's fallback fields are baked in");
+    h.get_by_label("Flatten form fields").click();
+    h.run_steps(3);
+    assert_eq!(xfa(&h), Some(pdfcraft_engine::XfaForm::Placeholder), "the XFA stays");
+}
