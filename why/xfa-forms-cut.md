@@ -37,9 +37,11 @@ be fixed to stay safe.
   `Document::xfa_flatten`) decides for every flatten and convert path: the XFA never goes when
   `/NeedsRendering` or a config with `dynamicRender` required says the form is dynamic, and only
   for a form with fields of its own in `/AcroForm /Fields` or an earlier PdfCraft layout
-  (widgets adopted from the pages alone never count). Flattening takes it out only when it bakes
-  those own fields in; otherwise it bakes the fallback fields, says how many, and keeps the XFA,
-  or, with nothing to bake, changes nothing. The function is `pdfcraft_forms::xfa::strip`.
+  (widgets adopted from the pages alone never count). Flattening decides afterwards, from what
+  the flattener reports it drew (`pdfcraft_edit::flatten_counted`): the XFA goes only when at
+  least one of those own fields was drawn into the page and none was left behind; otherwise it
+  stays and the note counts what was drawn, removed and left. Applying redactions, sanitizing and
+  removing the form fields as hidden information say the XFA loss in their desktop summary. The function is `pdfcraft_forms::xfa::strip`.
 - Files an earlier PdfCraft laid out keep their pages and fields; the forms layer still reads the
   private keys it wrote there (round check boxes, date fields, image buttons), and `strip` removes
   them.

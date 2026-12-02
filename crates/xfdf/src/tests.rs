@@ -2917,3 +2917,12 @@ fn an_xfa_form_takes_plain_xml_only_inside_fields() {
     import(&mut plain, b"<form1><Name>Bo</Name></form1>").unwrap();
     assert!(values(&plain).iter().any(|(n, v)| n == "Name" && v == &["Bo".to_string()]), "no XFA: as before");
 }
+
+/// A bare `<datasets>` root, without an XFA namespace or prefix, is ordinary XML: into a document
+/// without XFA its children are field names, as before.
+#[test]
+fn a_bare_datasets_root_imports_into_a_document_without_xfa() {
+    let mut doc = blank();
+    import(&mut doc, b"<datasets><Name>Ada</Name></datasets>").unwrap();
+    assert!(values(&doc).iter().any(|(n, v)| n == "Name" && v == &["Ada".to_string()]));
+}

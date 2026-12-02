@@ -397,14 +397,15 @@ pub fn import(doc: &mut Document, bytes: &[u8]) -> Result<Report, DataError> {
     Ok(report)
 }
 
-/// Whether `text`'s root element is an XFA form's data: an XML Data Package (`xdp:xdp`), an XFA
-/// datasets packet (`xfa:datasets`) or its data element (`xfa:data`), by name or by the XDP or
-/// XFA data namespace it declares. Only the root is looked at; what can't be parsed is not.
+/// Whether `text`'s root element is an XFA form's data, by its namespace or its qualified name: in
+/// the XDP or XFA data namespace, or written `xdp:xdp`, `xfa:datasets` or `xfa:data`. A bare
+/// `<datasets>` or `<xdp>` is ordinary XML (its children are field names, as for any root). Only
+/// the root is looked at; what can't be parsed is not.
 fn is_xfa_data(text: &str) -> bool {
     const NAMESPACES: [&str; 2] = ["http://ns.adobe.com/xdp/", "http://www.xfa.org/schema/xfa-data/"];
     let Ok(root) = common::parse_form_xml(text) else { return false };
     let declared = root.ns_decls().any(|(prefix, uri)| prefix == root.prefix() && NAMESPACES.iter().any(|ns| uri.starts_with(ns)));
-    declared || matches!(root.local(), "xdp" | "datasets") || (root.local() == "data" && root.prefix() == "xfa")
+    declared || matches!((root.prefix(), root.local()), ("xdp", "xdp") | ("xfa", "datasets") | ("xfa", "data"))
 }
 
 /// Whether `text`'s root element is `<fields>`, the one plain XML an XFA form takes ([`DataError::XfaFormXml`]).

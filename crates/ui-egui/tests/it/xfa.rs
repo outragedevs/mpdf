@@ -184,3 +184,29 @@ fn flattening_a_dynamic_xfa_forms_fallback_fields_asks_first() {
     h.run_steps(3);
     assert_eq!(xfa(&h), Some(pdfcraft_engine::XfaForm::Placeholder), "the XFA stays");
 }
+
+/// Applying redactions to an XFA form takes its XFA out (its data mirrors the redacted values),
+/// and the summary after Apply says so: the form's XFA data went too.
+#[test]
+fn applying_redactions_to_an_xfa_form_says_its_xfa_data_went() {
+    let mut h = open(pdfcraft_testkit::xfa::static_form("<form1><page1><name>Ada</name></page1></form1>"));
+    let shape = pdfcraft_engine::Shape::Redact {
+        quads: vec![pdfcraft_engine::rect_quad([72.0, 650.0, 300.0, 725.0])],
+        overlay: String::new(),
+        look: Default::default(),
+    };
+    let mark = pdfcraft_engine::Edit::AddAnnotation(pdfcraft_engine::NewAnnotation {
+        page: 0,
+        style: pdfcraft_engine::Style::default_for(&shape),
+        shape,
+        contents: String::new(),
+        author: "Ada".into(),
+    });
+    assert!(h.state_mut().apply_edit(mark));
+    h.state_mut().dialog = Some(pdfcraft_ui_egui::Dialog::RedactApply);
+    h.run_steps(2);
+    h.get_by_label("Apply").click();
+    h.run_steps(4);
+    assert_eq!(xfa(&h), None, "the XFA went with the redaction");
+    h.get_by_label_contains("The form's XFA data was removed too");
+}

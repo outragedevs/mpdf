@@ -292,7 +292,8 @@ impl PdfCraftApp {
                 // (the Apply redactions dialog then says it after its count): said, not silent.
                 // Before the scripts' output, so an alert they raise still shows.
                 // An edit's XFA notes are not repeated here: Flatten fields asked about them
-                // before, and the notice bar shows what the form is now.
+                // before, and applying redactions, sanitizing and removing hidden information say
+                // the XFA loss in their own summary (`dialogs::xfa_loss_note`).
                 if let Some(n) =
                     self.session.get(id).and_then(|d| d.edit_notices.iter().find(|n| !matches!(n, pdfcraft_engine::EditNotice::Xfa(_)))).cloned()
                 {

@@ -1366,6 +1366,17 @@ fn dialog_lock_signatures(ui: &mut egui::Ui, app: &mut PdfCraftApp, req: &mut Pe
     false
 }
 
+/// When the edit just applied took the active document's XFA form out (applying redactions,
+/// sanitizing, removing the form fields as hidden information), what its summary adds: the form's
+/// XFA data went too. Flatten fields asks before it does this instead.
+fn xfa_loss_note(app: &PdfCraftApp) -> Option<String> {
+    let doc = app.active_ids().and_then(|(_, id)| app.session.get(id))?;
+    doc.edit_notices
+        .iter()
+        .any(|n| matches!(n, pdfcraft_engine::EditNotice::Xfa(note) if !note.starts_with("The XFA was kept")))
+        .then(|| tl!("The form's XFA data was removed too: any values in it that differed from the visible fields are lost.").to_string())
+}
+
 /// `Dialog::FlattenXfa` content: before Flatten fields bakes an XFA form's fields in, what it does
 /// to the XFA. A static form loses its XFA data, and with it any value that differs from the
 /// visible fields (mPDF does not read the data, so it can't say which); a dynamic form keeps its
@@ -2022,18 +2033,22 @@ fn finish_redactions_and_fields(app: &mut PdfCraftApp, req: &mut Pending) {
                 if let Some((_, id)) = app.active_ids() {
                     app.renew_recovery(id);
                 }
-                if n == 1 {
-                    app.notify_tr("Removed 1 hidden item. Save to remove them from the file.");
+                let removed = if n == 1 {
+                    tl!("Removed 1 hidden item. Save to remove them from the file.").to_string()
                 } else {
-                    app.notify_fmt("Removed {n} hidden items. Save to remove them from the file.", &[("n", &n.to_string())]);
-                }
+                    crate::i18n::fmt(tl!("Removed {n} hidden items. Save to remove them from the file."), &[("n", &n.to_string())])
+                };
+                let message = [Some(removed), xfa_loss_note(app)].into_iter().flatten().collect::<Vec<_>>().join(" ");
+                app.notify(message);
             }
         }
         Some(Dialog::Sanitize) if app.apply_edit(Edit::Sanitize) => {
             if let Some((_, id)) = app.active_ids() {
                 app.renew_recovery(id);
             }
-            app.notify_tr("Document sanitized. Save to finish: saving rewrites the whole file.");
+            let done = tl!("Document sanitized. Save to finish: saving rewrites the whole file.").to_string();
+            let message = [Some(done), xfa_loss_note(app)].into_iter().flatten().collect::<Vec<_>>().join(" ");
+            app.notify(message);
         }
         Some(Dialog::RedactApply) => {
             let marks = app.active_ids().and_then(|(_, id)| app.session.get(id)).map_or(0, |d| d.redaction_marks());
@@ -2062,7 +2077,7 @@ fn finish_redactions_and_fields(app: &mut PdfCraftApp, req: &mut Pending) {
                 let doc = app.active_ids().and_then(|(_, id)| app.session.get(id));
                 let left = doc.and_then(|d| d.redaction_elsewhere()).and_then(|e| still_holding_note(&e));
                 let id = doc.and_then(|d| d.redaction_identification()).and_then(|id| identification_note(&id));
-                let message = [Some(applied), left, id].into_iter().flatten().collect::<Vec<_>>().join(" ");
+                let message = [Some(applied), left, id, xfa_loss_note(app)].into_iter().flatten().collect::<Vec<_>>().join(" ");
                 app.notify(message);
             }
         }

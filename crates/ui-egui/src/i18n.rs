@@ -729,6 +729,10 @@ const LOCAL_DE: &[(&str, &str)] = &[
     ),
     ("Flatten the fields of this XFA form?", "Felder dieses XFA-Formulars reduzieren?"),
     (
+        "The form's XFA data was removed too: any values in it that differed from the visible fields are lost.",
+        "Die XFA-Daten des Formulars wurden ebenfalls entfernt: Werte darin, die von den sichtbaren Feldern abwichen, sind verloren.",
+    ),
+    (
         "; fields not flattened in these XFA forms, which would lose their XFA data (flatten them in the open document): {list}",
         "; Felder in diesen XFA-Formularen nicht reduziert, weil dabei ihre XFA-Daten verloren gingen (im geöffneten Dokument reduzieren): {list}",
     ),

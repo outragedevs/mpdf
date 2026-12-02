@@ -1655,7 +1655,7 @@ fn the_forks_own_strings_are_in_german() {
 fn the_xfa_notices_are_in_german() {
     let shown = [include_str!("../canvas/bars.rs"), include_str!("../dialogs.rs"), include_str!("../workflows/actions_ui.rs")];
     let said: Vec<_> = LOCAL_DE.iter().filter(|(english, _)| english.contains("XFA")).collect();
-    assert_eq!(said.len(), 7);
+    assert_eq!(said.len(), 8);
     for (english, german) in said {
         assert!(
             shown.iter().any(|s| s.contains(&format!("tl!(\"{english}\")"))),

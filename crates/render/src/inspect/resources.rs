@@ -95,11 +95,7 @@ impl<'a> Inspector<'a> {
             whole => whole,
         };
         let stream = stream.as_stream().ok()?;
-        let bytes = if stream.dict.get(b"Filter").is_ok() {
-            stream.decompressed_content_with_limit(MAX_XFA_CONFIG_BYTES).ok()?
-        } else {
-            stream.content.get(..stream.content.len().min(MAX_XFA_CONFIG_BYTES))?.to_vec()
-        };
+        let bytes = xfa_config_bytes(&stream.content, stream.dict.get(b"Filter").is_ok(), |max| stream.decompressed_content_with_limit(max).ok())?;
         xfa_config_dynamic_render(&xfa_packet_text(&bytes))
     }
 
@@ -522,9 +518,14 @@ fn xml_path_text(xml: &str, path: &[&str]) -> Option<String> {
     (!text.is_empty() && !text.contains('<')).then(|| text.to_owned())
 }
 
-/// `dynamicRender` at `config/acrobat/acrobat7` in the configuration packet: the `config` child
-/// of the `xdp` root in a whole-XDP stream, or the `config` packet itself. The same names inside
-/// the form data or the template are not the configuration.
+/// The bytes of the stream holding an XFA form's config to read it from, at most 16 MiB: an
+/// unfiltered stream's first bytes as stored (a whole-XDP stream can be far larger than the
+/// config near its start, and the rest is not needed), a filtered one decoded within the cap by
+/// `decode_within`. Shared by every reader of the config, so they read the same bytes.
+pub fn xfa_config_bytes(raw: &[u8], filtered: bool, decode_within: impl FnOnce(usize) -> Option<Vec<u8>>) -> Option<Vec<u8>> {
+    if filtered { decode_within(MAX_XFA_CONFIG_BYTES) } else { raw.get(..raw.len().min(MAX_XFA_CONFIG_BYTES)).map(<[u8]>::to_vec) }
+}
+
 /// What an XFA form's config packet (its raw, decoded bytes) says of dynamic rendering, if
 /// anything: Designer writes `<dynamicRender>forbidden</dynamicRender>` for a static form, whose
 /// pages are the form, and `required` for a dynamic one. At most the first 16 MiB are read.
@@ -533,9 +534,19 @@ pub fn xfa_config_dynamic_render_of(bytes: &[u8]) -> Option<String> {
     xfa_config_dynamic_render(&xfa_packet_text(bytes))
 }
 
+/// `dynamicRender` at `config/acrobat/acrobat7` in the configuration packet: the `config` child
+/// of the `xdp` root in a whole-XDP stream, or the `config` packet itself. The same names inside
+/// the form data or the template are not the configuration. A whole-XDP stream read only in part (past
+/// the cap) has no closing `xdp` tag: its children are read up to where the bytes end.
 pub(super) fn xfa_config_dynamic_render(packet: &str) -> Option<String> {
     const IN_CONFIG: [&str; 4] = ["config", "acrobat", "acrobat7", "dynamicRender"];
-    xml_path_text(packet, &["xdp", IN_CONFIG[0], IN_CONFIG[1], IN_CONFIG[2], IN_CONFIG[3]]).or_else(|| xml_path_text(packet, &IN_CONFIG))
+    xml_path_text(packet, &["xdp", IN_CONFIG[0], IN_CONFIG[1], IN_CONFIG[2], IN_CONFIG[3]]).or_else(|| xml_path_text(packet, &IN_CONFIG)).or_else(
+        || {
+            // The root's opening tag, and what follows it, unclosed.
+            let root = next_tag(packet, 0).filter(|t| !t.close && !t.empty && t.local == "xdp")?;
+            xml_path_text(packet.get(root.end..)?, &IN_CONFIG)
+        },
+    )
 }
 
 #[cfg(test)]

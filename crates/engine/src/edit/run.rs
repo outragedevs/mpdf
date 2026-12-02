@@ -1041,24 +1041,26 @@ pub(crate) fn run_edit(doc: &mut pdfcraft_cos::Document, edit: &Edit, cx: &mut E
         }
         Edit::Flatten { comments, fields } => {
             // An XFA form's fields baked into the pages: the XFA goes too, or Adobe's viewers
-            // would lay the form out again from its template over the baked pages, but only when
-            // `xfa_strip` allows it (the one decision for every caller). Otherwise whatever
-            // fallback fields it has are baked in and the XFA stays, or, with nothing to bake,
-            // the fields are left as they are.
-            let plan = if *fields { crate::xfa_form::xfa_strip(doc).map(|s| s.flatten) } else { None };
-            let before = pdfcraft_forms::fields(doc).len();
+            // would lay the form out again from its template over the baked pages. Whether it
+            // goes is decided after flattening, from what was drawn: only when the XFA may go at
+            // all (`xfa_strip`), at least one of the form's own fields was drawn into the page and
+            // none of them was left behind. Otherwise the XFA stays and the note says what the
+            // flatten did.
+            let xfa = if *fields { crate::xfa_form::xfa_strip(doc) } else { None };
+            let own = xfa.as_ref().map(|_| own_widgets(doc)).unwrap_or_default();
             let n = pdfcraft_model::pages(doc).len();
-            let bake_fields = *fields && plan != Some(crate::XfaFlatten::NothingToBake);
-            if *comments || bake_fields {
-                pdfcraft_edit::flatten(doc, &(0..n).collect::<Vec<_>>(), *comments, bake_fields)?;
-            }
-            match plan {
-                Some(crate::XfaFlatten::TakesXfaOut) => strip_xfa(doc, cx)?,
-                Some(_) => {
-                    let left = pdfcraft_forms::fields(doc).len();
-                    cx.xfa_removed.push(kept_xfa_note(doc, before.saturating_sub(left), left));
+            let done = pdfcraft_edit::flatten_counted(doc, &(0..n).collect::<Vec<_>>(), *comments, *fields)?;
+            if let Some(plan) = xfa {
+                let may_strip = plan.refusal.is_none();
+                // Only a form whose XFA may go has fields of its own in this sense; a dynamic
+                // form's listed fields are its fallback.
+                let own_drawn = if may_strip { done.widgets_drawn.intersection(&own).count() } else { 0 };
+                let own_left = if may_strip { own_widgets(doc).intersection(&own).count() } else { 0 };
+                if may_strip && own_drawn > 0 && own_left == 0 {
+                    strip_xfa(doc, cx)?;
+                } else {
+                    cx.xfa_removed.push(kept_xfa_note(&done, own_drawn, own_left, may_strip, doc));
                 }
-                None => {}
             }
         }
         Edit::XfaToStatic => {
@@ -1150,21 +1152,46 @@ fn note_form_removed(doc: &pdfcraft_cos::Document, cx: &mut EditCtx, had_xfa: bo
     }
 }
 
-/// What flattening the fields of an XFA form that keeps its XFA did: `baked` fallback fields went
-/// into the pages, `left` stayed fields (the flattener had no usable appearance to bake), and
-/// the fields only the XFA template holds were never there to bake.
-fn kept_xfa_note(doc: &pdfcraft_cos::Document, baked: usize, left: usize) -> String {
-    let mut note = String::from("The XFA was kept: ");
-    if baked > 0 {
-        note.push_str(&format!("{baked} field(s) of the form's fallback AcroForm were baked into the pages; "));
+/// The widgets of the form's own fields (those `/AcroForm /Fields` lists, not the ones adopted
+/// from the pages).
+fn own_widgets(doc: &pdfcraft_cos::Document) -> std::collections::HashSet<pdfcraft_cos::ObjRef> {
+    let all = pdfcraft_forms::fields_with_adopted(doc);
+    let own = all.items.len().saturating_sub(all.adopted_page_fields);
+    all.items.iter().take(own).flat_map(|f| f.widgets.iter().map(|w| w.obj)).collect()
+}
+
+/// What flattening the fields of an XFA form that keeps its XFA did, from the flattener's own
+/// counts: widgets drawn into the pages (the form's own, `own_drawn`, and fallback ones), widgets
+/// removed with nothing to draw (empty, without an appearance), and widgets still there (a value
+/// but no appearance to draw it with; `own_left` of them the form's own), then why the XFA
+/// stayed. `may_strip`: the XFA could have gone at all.
+fn kept_xfa_note(done: &pdfcraft_edit::Flattened, own_drawn: usize, own_left: usize, may_strip: bool, doc: &pdfcraft_cos::Document) -> String {
+    let fallback_drawn = done.widgets_drawn.len().saturating_sub(own_drawn);
+    let left = pdfcraft_forms::fields(doc).iter().map(|f| f.widgets.len()).sum::<usize>();
+    let mut parts = Vec::new();
+    if own_drawn > 0 {
+        parts.push(format!("{own_drawn} of the form's own field widget(s) were drawn into the pages"));
+    }
+    if fallback_drawn > 0 {
+        parts.push(format!("{fallback_drawn} fallback field widget(s) were drawn into the pages"));
+    }
+    if !done.widgets_removed.is_empty() {
+        parts.push(format!("{} empty field widget(s) without an appearance were removed, with nothing to draw", done.widgets_removed.len()));
     }
     if left > 0 {
-        note.push_str(&format!("{left} fallback field(s) could not be baked in (no usable appearance) and are still fields; "));
+        parts.push(format!("{left} field widget(s) could not be drawn (a value but no usable appearance) and are still fields"));
     }
-    if crate::xfa_form_of(doc) == Some(crate::XfaForm::Static) && baked + left == 0 {
-        note.push_str("this form has no fields of its own to bake in, so nothing was flattened");
+    if parts.is_empty() {
+        parts.push("no field was flattened".into());
+    }
+    let why = if own_left > 0 {
+        "some of the form's own fields are still there, and other viewers show its XFA data for them"
+    } else if !may_strip && crate::xfa_form_of(doc).is_some_and(|k| k != crate::XfaForm::Static) {
+        "the fields only its XFA template holds were not baked in, and a viewer that reads XFA still lays them out"
+    } else if !may_strip {
+        "the form has no fields of its own in its AcroForm whose flattening could stand in for its XFA"
     } else {
-        note.push_str("the fields only its XFA template holds were not baked in, and a viewer that reads XFA still lays them out");
-    }
-    note
+        "none of the form's own fields was drawn into the pages"
+    };
+    format!("The XFA was kept: {}; {why}", parts.join("; "))
 }

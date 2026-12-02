@@ -42,9 +42,6 @@ pub const XFA_PLACEHOLDER_NOTICE: &str = "This is a dynamic XFA form, and mPDF d
 /// What a document whose form also holds XFA data is told ([`XfaForm::Static`]).
 pub const XFA_STATIC_NOTICE: &str = "This form also holds XFA data, which mPDF does not support: its fields work as an ordinary form, and saving keeps the XFA data unchanged, so a viewer that reads XFA may show the values that data holds rather than what you fill in here.";
 
-/// Most decoded bytes of an XFA config packet read.
-const MAX_CONFIG_BYTES: usize = 16 << 20;
-
 /// What `cos`'s XFA config packet says of dynamic rendering (`forbidden`, `required`), if anything.
 fn config_dynamic_render(cos: &pdfcraft_cos::Document) -> Option<String> {
     use pdfcraft_cos::Object;
@@ -60,7 +57,7 @@ fn config_dynamic_render(cos: &pdfcraft_cos::Document) -> Option<String> {
         _ => None,
     }?;
     let bytes = match &*cos.resolve(&packet) {
-        Object::Stream(s) => s.decoded_within(MAX_CONFIG_BYTES).ok()?,
+        Object::Stream(s) => pdfcraft_render::xfa_config_bytes(&s.raw, s.dict.contains(b"Filter"), |max| s.decoded_within(max).ok())?,
         _ => return None,
     };
     pdfcraft_render::xfa_config_dynamic_render_of(&bytes)
@@ -454,8 +451,8 @@ mod tests {
         let d = s.get(id).unwrap();
         assert!(d.form.is_empty(), "the fallback field was baked in");
         let w = &d.info.warnings;
-        assert!(w.iter().any(|n| n.contains("1 field(s) of the form's fallback AcroForm were baked into the pages")), "{w:?}");
-        assert!(!w.iter().any(|n| n.contains("could not be baked in")), "{w:?}");
+        assert!(w.iter().any(|n| n.contains("1 fallback field widget(s) were drawn into the pages")), "{w:?}");
+        assert!(!w.iter().any(|n| n.contains("could not be drawn")), "{w:?}");
         assert_eq!(d.xfa_form(), Some(XfaForm::Placeholder));
         assert!(w.iter().any(|n| n == XFA_PLACEHOLDER_NOTICE) && !w.iter().any(|n| n == XFA_DYNAMIC_NOTICE), "the notice follows the form: {w:?}");
         for saved in [s.save_bytes(id).unwrap(), s.save_full_bytes(id).unwrap()] {
@@ -534,7 +531,7 @@ mod tests {
         s.apply(id, Edit::Flatten { comments: false, fields: true }).unwrap();
         assert_eq!(s.get(id).unwrap().form.len(), 1, "the field without an appearance stays a field");
         let said = xfa_notices(&s, id);
-        assert!(said.iter().any(|n| n.contains("1 fallback field(s) could not be baked in") && !n.contains("were baked into")), "{said:?}");
+        assert!(said.iter().any(|n| n.contains("1 field widget(s) could not be drawn") && !n.contains("were drawn into")), "{said:?}");
     }
 
     /// Fallback widgets a dynamic form lists only on its page (not in `/AcroForm /Fields`) are
@@ -595,10 +592,37 @@ mod tests {
             pdfcraft_testkit::xfa::laid_out_form("", &[]),
             &[("/Fields [7 0 R]", "/Fields []     "), ("/Annots [9 0 R 10 0 R]", "                      ")],
         );
-        // (case, file, kind, what flattening does, batch skips, xfa_to_static allowed)
-        type Case = (&'static str, Vec<u8>, XfaForm, crate::XfaFlatten, bool, bool);
-        let cases: [Case; 6] = [
-            ("static", pdfcraft_testkit::xfa::static_form("<form1/>"), XfaForm::Static, TakesXfaOut, true, true),
+        // A static form whose text field holds a value but has no appearance: the check box is
+        // drawn, the text field can't be, so it stays and so does the XFA.
+        let valued_without_appearance =
+            same_length(pdfcraft_testkit::xfa::static_form("<form1/>"), &[("/MK << /BC [0 0 0] >>", "/V (Ada)             ")]);
+        // A dynamic form's fallback field, empty and without an appearance: removed, nothing drawn.
+        let empty_fallback = same_length(
+            pdfcraft_testkit::xfa::dynamic_form_with_fallback(""),
+            &[(" /V (Ada)", "         "), (" /AP << /N 7 0 R >>", "                   ")],
+        );
+        // A fieldless static form given as one unfiltered XDP stream past the 16 MiB read cap,
+        // its config (dynamicRender forbidden) near the start: read from the stream's first bytes.
+        let large_xdp = {
+            let xdp = format!(
+                "<xdp:xdp xmlns:xdp=\"http://ns.adobe.com/xdp/\">{}{}{}</xdp:xdp>",
+                pdfcraft_testkit::xfa::STATIC_CONFIG,
+                " ".repeat(17 << 20),
+                pdfcraft_testkit::xfa::STATIC_TEMPLATE
+            );
+            pdfcraft_testkit::Pdf::new()
+                .obj("<< /Type /Catalog /Pages 2 0 R /AcroForm << /XFA 5 0 R /Fields [] >> >>")
+                .obj("<< /Type /Pages /Kids [3 0 R] /Count 1 >>")
+                .obj("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R >>")
+                .stream("", "BT /F1 12 Tf 72 700 Td (Name:) Tj ET")
+                .stream("", xdp)
+                .build()
+        };
+        // (case, file, kind, what flattening is expected to do, batch skips, flattening takes the
+        // XFA out, xfa_to_static allowed)
+        type Case = (&'static str, Vec<u8>, XfaForm, crate::XfaFlatten, bool, bool, bool);
+        let cases: [Case; 9] = [
+            ("static", pdfcraft_testkit::xfa::static_form("<form1/>"), XfaForm::Static, TakesXfaOut, true, true, true),
             (
                 "static, no fields, dynamicRender forbidden",
                 pdfcraft_testkit::xfa::static_form_without_fields(),
@@ -606,11 +630,15 @@ mod tests {
                 NothingToBake,
                 false,
                 false,
+                false,
             ),
-            ("dynamicRender required", pdfcraft_testkit::xfa::dynamic_config_form(), XfaForm::Dynamic, KeepsXfa, false, false),
-            ("NeedsRendering", pdfcraft_testkit::xfa::dynamic_form_with_fallback(""), XfaForm::Dynamic, KeepsXfa, false, false),
-            ("empty /Fields, adopted widget", adopted, XfaForm::Dynamic, KeepsXfa, false, false),
-            ("earlier layout's mark only", marker_only, XfaForm::Static, NothingToBake, false, true),
+            ("dynamicRender required", pdfcraft_testkit::xfa::dynamic_config_form(), XfaForm::Dynamic, KeepsXfa, false, false, false),
+            ("NeedsRendering", pdfcraft_testkit::xfa::dynamic_form_with_fallback(""), XfaForm::Dynamic, KeepsXfa, false, false, false),
+            ("empty /Fields, adopted widget", adopted, XfaForm::Dynamic, KeepsXfa, false, false, false),
+            ("earlier layout's mark only", marker_only, XfaForm::Static, NothingToBake, false, false, true),
+            ("static, a valued field without an appearance", valued_without_appearance, XfaForm::Static, TakesXfaOut, true, false, true),
+            ("dynamic, an empty fallback field without an appearance", empty_fallback, XfaForm::Dynamic, KeepsXfa, false, false, false),
+            ("static, one large unfiltered XDP stream", large_xdp, XfaForm::Static, NothingToBake, false, false, false),
         ];
         let flatten = crate::actions::Action {
             name: "Flatten".into(),
@@ -618,7 +646,7 @@ mod tests {
             steps: vec![crate::actions::Step::FlattenFields],
             builtin: false,
         };
-        for (case, bytes, kind, plan, batch_skips, converts) in cases {
+        for (case, bytes, kind, plan, batch_skips, flatten_strips, converts) in cases {
             let bytes = Arc::new(bytes);
             let mut s = Session::new().with_clock(|| 1_700_000_000);
             let id = s.open("form.pdf", None, bytes.clone(), None).unwrap();
@@ -629,10 +657,17 @@ mod tests {
             // doc_flatten.
             s.apply(id, Edit::Flatten { comments: false, fields: true }).unwrap();
             let after = s.get(id).unwrap();
-            assert_eq!(after.xfa_form().is_none(), plan == TakesXfaOut, "{case}: flattening takes the XFA out only when allowed");
+            assert_eq!(
+                after.xfa_form().is_none(),
+                flatten_strips,
+                "{case}: flattening takes the XFA out only when allowed: {:?}",
+                xfa_notices(&s, id)
+            );
+            if !flatten_strips {
+                assert!(xfa_notices(&s, id).iter().any(|n| n.starts_with("The XFA was kept")), "{case}: {:?}", xfa_notices(&s, id));
+            }
             if plan == NothingToBake {
                 assert!(!after.dirty, "{case}: nothing to bake, nothing changed");
-                assert!(xfa_notices(&s, id).iter().any(|n| n.starts_with("The XFA was kept")), "{case}: {:?}", xfa_notices(&s, id));
             }
             // xfa_to_static.
             let id = s.open("form.pdf", None, bytes.clone(), None).unwrap();
@@ -645,5 +680,27 @@ mod tests {
             let out = again.open("out.pdf", None, r.bytes, None).unwrap();
             assert!(again.get(out).unwrap().xfa_form().is_some(), "{case}: a batch never takes the XFA out");
         }
+    }
+
+    /// The notes come from what the flattener did, not from how many fields went: a drawn check
+    /// box, a valued text field left as a field, an empty fallback field removed with nothing drawn.
+    #[test]
+    fn a_kept_xfa_note_counts_what_was_drawn_removed_and_left() {
+        let same_length = |bytes: Vec<u8>, from: &str, to: &str| String::from_utf8_lossy(&bytes).replacen(from, to, 1).into_bytes();
+        let mut s = Session::new().with_clock(|| 1_700_000_000);
+        let valued = same_length(pdfcraft_testkit::xfa::static_form("<form1/>"), "/MK << /BC [0 0 0] >>", "/V (Ada)             ");
+        let id = s.open("valued.pdf", None, Arc::new(valued), None).unwrap();
+        s.apply(id, Edit::Flatten { comments: false, fields: true }).unwrap();
+        let said = xfa_notices(&s, id).join(" | ");
+        assert!(said.contains("1 of the form's own field widget(s) were drawn") && said.contains("1 field widget(s) could not be drawn"), "{said}");
+        assert!(said.contains("some of the form's own fields are still there"), "{said}");
+        let empty = String::from_utf8_lossy(&pdfcraft_testkit::xfa::dynamic_form_with_fallback(""))
+            .replacen(" /V (Ada)", "         ", 1)
+            .replacen(" /AP << /N 7 0 R >>", "                   ", 1)
+            .into_bytes();
+        let id = s.open("empty.pdf", None, Arc::new(empty), None).unwrap();
+        s.apply(id, Edit::Flatten { comments: false, fields: true }).unwrap();
+        let said = xfa_notices(&s, id).join(" | ");
+        assert!(said.contains("1 empty field widget(s) without an appearance were removed") && !said.contains("drawn into"), "{said}");
     }
 }
