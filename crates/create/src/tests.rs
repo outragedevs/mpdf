@@ -3996,7 +3996,8 @@ fn what_follows_a_broken_segment_does_not_reach_the_pdf() {
 /// A CMYK JPEG has to be decoded to come out in the page's colours, and what decoding it takes
 /// goes by its own header: the frame was made room for before its size was compared with the
 /// dictionary's, which is what had been paid for. It is compared first now, and the decoder is
-/// held to the size that was checked.
+/// held to the size that was checked. Not decoded, it is left out with the reason: written as
+/// it is, it would show as a negative.
 #[test]
 fn a_cmyk_jpeg_larger_than_its_dictionary_says_isnt_decoded() {
     use pdfcraft_cos::{Document, ImageBudget};
@@ -4008,13 +4009,15 @@ fn a_cmyk_jpeg_larger_than_its_dictionary_says_isnt_decoded() {
     };
     let decodes = |doc: &Document, image: pdfcraft_cos::ObjRef| {
         crate::extract::JPEGS_DECODED.with(|n| n.set(0));
-        let file = crate::extract::image_file_within(doc, image, &mut ImageBudget::with_work(u64::MAX)).unwrap();
-        (crate::extract::JPEGS_DECODED.with(std::cell::Cell::get), file.0)
+        let file = crate::extract::image_file_within(doc, image, &mut ImageBudget::with_work(u64::MAX)).map(|f| f.0);
+        (crate::extract::JPEGS_DECODED.with(std::cell::Cell::get), file)
     };
     let mut doc = Document::new_empty();
     let (honest, lying) = (doc.add(Object::Stream(image(8))), doc.add(Object::Stream(image(1))));
-    assert_eq!(decodes(&doc, honest), (1, "png"));
-    assert_eq!(decodes(&doc, lying), (0, "jpg"), "written as it is, without being decoded");
+    assert_eq!(decodes(&doc, honest), (1, Ok("png")));
+    let (decoded, file) = decodes(&doc, lying);
+    assert_eq!(decoded, 0, "not decoded");
+    assert!(file.is_err(), "left out, not written as a negative: {file:?}");
     // The decoder refuses a frame of another size than the one it is given the room for, and
     // has the room for one of that size, whatever its components are sampled at.
     assert!(matches!(craft_jpeg::decode(&jpeg, &crate::extract::jpeg_limits(1, 1, 4), Some(0)), Err(craft_jpeg::Error::LimitExceeded(_))));
@@ -4096,6 +4099,138 @@ fn a_decoded_jpeg_is_read_in_the_colours_its_transform_says() {
     });
     let (_, rgba) = exported_rgba(&doc);
     assert!(rgba.as_chunks::<4>().0.iter().all(|p| p[0] <= 6 && p[1] >= 249 && p[2] >= 249), "YCCK by /ColorTransform: {:?}", &rgba[..4]);
+}
+
+/// A JPEG is written as is only where a decoder reading the file by itself shows what the page
+/// shows. One the PDF reads otherwise (its `/ColorTransform` against what the file says or
+/// leaves to the default, its `/Decode`) is decoded the way the page reads it and written as a
+/// PNG: as is, a red stored untransformed under `/ColorTransform 0` came out green.
+#[test]
+fn a_jpeg_is_written_as_is_only_when_a_decoder_reads_it_as_the_page_does() {
+    let red = [200u8, 50, 50];
+    let parms = |transform: i64| Object::Dict([(b"ColorTransform".to_vec(), Object::Int(transform))].into_iter().collect());
+    let near = |p: &[u8], want: [u8; 3]| p.iter().zip(want).all(|(a, b)| a.abs_diff(b) <= 3);
+    let real = |n: f64| Object::Real(n);
+    let ints = |v: &[i64]| Object::Array(v.iter().map(|&i| Object::Int(i)).collect());
+    // (what, samples, Adobe segment, colour space, /ColorTransform, behind Flate, /Decode, written as is, colour shown)
+    #[allow(clippy::type_complexity)]
+    let cases: Vec<(&str, Vec<u8>, Option<u8>, &str, Option<i64>, bool, Option<Object>, bool, [u8; 3])> = vec![
+        ("RGB, nothing said", red.to_vec(), None, "DeviceRGB", None, false, None, true, [91, 255, 62]),
+        ("RGB, /ColorTransform 0", red.to_vec(), None, "DeviceRGB", Some(0), false, None, false, red),
+        ("RGB, /ColorTransform 0 behind Flate", red.to_vec(), None, "DeviceRGB", Some(0), true, None, false, red),
+        ("RGB, /ColorTransform 1", red.to_vec(), None, "DeviceRGB", Some(1), false, None, true, [91, 255, 62]),
+        ("RGB, Adobe none", red.to_vec(), Some(0), "DeviceRGB", None, false, None, true, red),
+        ("RGB, Adobe none and /ColorTransform 1", red.to_vec(), Some(0), "DeviceRGB", Some(1), false, None, true, red),
+        ("RGB, Adobe YCbCr and /ColorTransform 0", red.to_vec(), Some(1), "DeviceRGB", Some(0), false, None, true, [91, 255, 62]),
+        ("RGB, default /Decode", red.to_vec(), Some(0), "DeviceRGB", None, false, Some(ints(&[0, 1, 0, 1, 0, 1])), true, red),
+        ("RGB, inverting /Decode", red.to_vec(), Some(0), "DeviceRGB", None, false, Some(ints(&[1, 0, 1, 0, 1, 0])), false, [55, 205, 205]),
+        (
+            "RGB, /Decode halving red",
+            red.to_vec(),
+            Some(0),
+            "DeviceRGB",
+            None,
+            false,
+            Some(Object::Array(vec![real(0.0), real(0.5), real(0.0), real(1.0), real(0.0), real(1.0)])),
+            false,
+            [100, 50, 50],
+        ),
+        ("grey, inverting /Decode", vec![200], None, "DeviceGray", None, false, Some(ints(&[1, 0])), false, [55, 55, 55]),
+        ("grey, /ColorTransform 0", vec![200], None, "DeviceGray", Some(0), false, None, true, [200, 200, 200]),
+    ];
+    for (what, samples, adobe, space, entry, chained, decode, as_is, shown) in cases {
+        let jpeg = flat_jpeg(&samples, adobe);
+        let mut doc = from_images(&[("flat.png".into(), png_bytes(false))]).unwrap();
+        with_image(&mut doc, |_| {
+            let mut d = image_dict(8, 8, space, 8);
+            if let Some(decode) = decode.clone() {
+                d.set(b"Decode".to_vec(), decode);
+            }
+            if chained {
+                d.set(b"Filter".to_vec(), Object::Array(vec![Object::name("FlateDecode"), Object::name("DCTDecode")]));
+                if let Some(entry) = entry {
+                    d.set(b"DecodeParms".to_vec(), Object::Array(vec![Object::Null, parms(entry)]));
+                }
+                Stream::from_raw(d, pdfcraft_filters::encode_flate(&jpeg))
+            } else {
+                d.set(b"Filter".to_vec(), Object::name("DCTDecode"));
+                if let Some(entry) = entry {
+                    d.set(b"DecodeParms".to_vec(), parms(entry));
+                }
+                Stream::from_raw(d, jpeg.clone())
+            }
+        });
+        let doc = reopen(&doc);
+        let out = extract_images(&doc, &[0], 0);
+        assert!(out.skipped.is_empty(), "{what}: {:?}", out.skipped);
+        let image = &out.images[0];
+        assert_eq!(image.extension == "jpg", as_is, "{what}");
+        if as_is {
+            // What a decoder shows of the file is what the JPEG itself says.
+            assert_eq!(image.data, jpeg, "{what}");
+        } else {
+            let rgba = craft_image_codecs::decode(&image.data).unwrap().to_rgba8();
+            assert!(rgba.as_chunks::<4>().0.iter().all(|p| near(p, shown)), "{what}: {:?}", &rgba[..4]);
+        }
+        // Save image as writes the same file.
+        let page = pdfcraft_model::pages(&doc)[0].clone();
+        let res = doc.resolve(page.dict.get(b"Resources").unwrap()).as_dict().cloned().unwrap();
+        let xo = doc.resolve(res.get(b"XObject").unwrap()).as_dict().cloned().unwrap();
+        let r = xo.iter().next().map(|(_, v)| v.as_ref().unwrap()).unwrap();
+        assert_eq!(image_file(&doc, r).unwrap(), (image.extension, image.data.clone()), "{what}");
+    }
+}
+
+/// A JPEG that can't be decoded the way the page reads it (too large to decode, or not the size
+/// its dictionary says) is left out with the reason where a file of it would show other colours
+/// than the page, and written as is, as before, where it would show the same.
+#[test]
+fn a_jpeg_that_cant_be_read_as_the_page_does_is_left_out_not_miscoloured() {
+    let parms = Object::Dict([(b"ColorTransform".to_vec(), Object::Int(0))].into_iter().collect());
+    for (what, w, transform) in [
+        ("too large, /ColorTransform 0", 20_000, true),
+        ("too large", 20_000, false),
+        ("not its size, /ColorTransform 0", 4, true),
+        ("not its size", 4, false),
+    ] {
+        let jpeg = flat_jpeg(&[200, 50, 50], None);
+        let mut doc = from_images(&[("flat.png".into(), png_bytes(false))]).unwrap();
+        with_image(&mut doc, |_| {
+            let mut d = image_dict(w, w, "DeviceRGB", 8);
+            d.set(b"Filter".to_vec(), Object::name("DCTDecode"));
+            if transform {
+                d.set(b"DecodeParms".to_vec(), parms.clone());
+            }
+            Stream::from_raw(d, jpeg.clone())
+        });
+        let out = extract_images(&doc, &[0], 0);
+        if transform {
+            assert!(out.images.is_empty() && out.skipped.len() == 1, "{what}: {:?}", out.skipped);
+        } else {
+            assert_eq!((out.images.len(), out.images.first().map(|i| &i.data)), (1, Some(&jpeg)), "{what}");
+        }
+    }
+}
+
+/// A soft mask that is a JPEG behind another filter is read, as the image itself is: it was
+/// left out, and the image exported without its transparency.
+#[test]
+fn a_flate_wrapped_jpeg_soft_mask_is_kept() {
+    let mask = flat_jpeg(&[0], None);
+    let mut doc = from_images(&[("flat.png".into(), png_bytes(false))]).unwrap();
+    with_image(&mut doc, |doc| {
+        let mut m = image_dict(8, 8, "DeviceGray", 8);
+        m.set(b"Filter".to_vec(), Object::Array(vec![Object::name("FlateDecode"), Object::name("DCTDecode")]));
+        let m = doc.add(Object::Stream(Stream::from_raw(m, pdfcraft_filters::encode_flate(&mask))));
+        let mut d = image_dict(8, 8, "DeviceRGB", 8);
+        d.set(b"Filter".to_vec(), Object::name("DCTDecode"));
+        d.set(b"SMask".to_vec(), Object::Ref(m));
+        Stream::from_raw(d, flat_jpeg(&[200, 50, 50], Some(0)))
+    });
+    let doc = reopen(&doc);
+    let (ext, rgba) = exported_rgba(&doc);
+    assert_eq!(ext, "png");
+    assert!(alphas(&rgba).iter().all(|&a| a <= 3), "{:?}", alphas(&rgba));
 }
 
 /// An RLE8 BMP of `side` × `side` pixels that has only its header, `data` bytes nobody reads and

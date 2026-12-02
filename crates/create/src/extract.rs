@@ -1,8 +1,10 @@
 //! Export a PDF ▸ Image ▸ Export all images, and Edit ▸ Save image as: the images that pages
-//! use, as files. JPEG images are written unchanged; other images, and JPEG images with
-//! transparency or with CMYK samples a viewer would read inverted, are decoded and written as PNG with their soft mask, stencil mask or colour
-//! key as alpha. Images PdfCraft can't decode yet (JPEG 2000, separations) are
-//! reported, never silently left out.
+//! use, as files. JPEG images are written unchanged where a viewer of the file shows what the
+//! page shows; other images, and JPEG images with transparency or that the page reads otherwise
+//! than a viewer of the file would (CMYK samples, a colour transform or `/Decode` of the PDF's
+//! own), are decoded and written as PNG with their soft mask, stencil mask or colour key as
+//! alpha. Images PdfCraft can't decode yet (JPEG 2000, separations) are reported, never
+//! silently left out.
 
 use std::collections::HashSet;
 
@@ -142,43 +144,21 @@ fn decoded(doc: &Document, s: &Stream, budget: &mut ImageBudget) -> Result<Vec<u
 
 /// The file for one image: its JPEG data as is, or a PNG. An image with transparency (a soft
 /// mask, a stencil `/Mask` or a colour-key `/Mask`) is always a PNG with that transparency as
-/// alpha, JPEG images included, so cut-out images keep their transparent background.
+/// alpha, JPEG images included, so cut-out images keep their transparent background. A JPEG is
+/// written as is only where a decoder reading the file by itself shows what the page shows
+/// ([`jpeg_reads_as_the_page`]); otherwise it is decoded as the page reads it, or left out when
+/// it can't be.
 fn image(doc: &Document, s: &Stream, budget: &mut ImageBudget) -> Result<(&'static str, Vec<u8>), String> {
     let f = filters(s);
     let jpeg = matches!(f.last().map(Vec::as_slice), Some(b"DCTDecode" | b"DCT"));
     if matches!(f.last().map(Vec::as_slice), Some(b"JPXDecode")) {
         return Err("JPEG 2000 images can't be exported yet".into());
     }
-    // Decode only the stages before DCT, within the same work budget as other image filters.
     // The JPEG decoder and as-is export below both need the unwrapped JPEG bytes.
-    let jpeg_data = if jpeg && f.len() > 1 {
-        let direct = doc.with_direct_parms(s);
-        let chain = direct.filters();
-        let Some(((pdfcraft_filters::Filter::Dct, _), prefix)) = chain.split_last() else {
-            return Err("invalid JPEG filter chain".into());
-        };
-        std::borrow::Cow::Owned(budget.decode_chain(prefix, &s.raw, MAX_DECODED).map_err(|e| e.to_string())?)
-    } else {
-        std::borrow::Cow::Borrowed(s.raw.as_ref())
-    };
+    let jpeg_data = if jpeg { jpeg_bytes(doc, s, budget)? } else { std::borrow::Cow::Borrowed(s.raw.as_ref()) };
     let as_is = || Ok(("jpg", jpeg_data.to_vec()));
     let (w, h) = (s.dict.int(b"Width").unwrap_or(0), s.dict.int(b"Height").unwrap_or(0));
-    let Some((w, h)) = size(w, h) else {
-        return match () {
-            _ if jpeg => as_is(),
-            _ if w <= 0 || h <= 0 => Err("the image has no size".into()),
-            _ => Err(format!("{w} × {h} is too large to export")),
-        };
-    };
     let mask = s.dict.get(b"ImageMask").is_some_and(|m| matches!(&*doc.resolve(m), Object::Bool(true)));
-    // A stencil mask (`ImageMask true`) has no /SMask or /Mask of its own (8.9.6.2).
-    let refused = budget.refused();
-    let mut alpha = if mask { None } else { soft_mask(doc, s, w, h, budget).or_else(|| stencil_mask(doc, s, w, h, budget)) };
-    // Without its mask the image would come out opaque, showing what the mask hides.
-    if budget.refused() > refused {
-        return Err(FilterError::Spent.to_string());
-    }
-    let key = if mask { None } else { colour_key(doc, s) };
     // Keep the existing JPEG and stencil-mask Decode handling separate from lossless colour images.
     let endpoint = |value: Option<&Object>| value.map(|v| doc.resolve(v)).and_then(|v| v.as_f64()).filter(|v| v.is_finite());
     let inverted = (jpeg || mask)
@@ -191,12 +171,28 @@ fn image(doc: &Document, s: &Stream, budget: &mut ImageBudget) -> Result<(&'stat
                 Some(endpoint(a.first())? > endpoint(a.get(1))?)
             })
             .unwrap_or(false);
-    // In a PDF a CMYK JPEG's samples are ink amounts unless /Decode inverts them, while image
-    // viewers read a CMYK JPEG file as inverted (Adobe's convention): as is, it would show as
-    // a negative. The space is read once: an indexed one's lookup table is paid for each time.
-    let read = (jpeg && !inverted).then(|| space(doc, s.dict.get(b"ColorSpace"), budget));
-    let as_is_negative = matches!(read, Some(Ok(Space::Cmyk)));
-    if jpeg && alpha.is_none() && key.is_none() && !as_is_negative {
+    let entry = if jpeg { colour_transform(doc, s) } else { None };
+    let faithful = |read: Option<&Result<Space, String>>| jpeg && jpeg_reads_as_the_page(doc, s, &jpeg_data, read, inverted, entry);
+    let Some((w, h)) = size(w, h) else {
+        let read = jpeg.then(|| space(doc, s.dict.get(b"ColorSpace"), budget));
+        return match () {
+            _ if faithful(read.as_ref()) => as_is(),
+            _ if w <= 0 || h <= 0 => Err("the image has no size".into()),
+            _ => Err(format!("{w} × {h} is too large to export")),
+        };
+    };
+    // A stencil mask (`ImageMask true`) has no /SMask or /Mask of its own (8.9.6.2).
+    let refused = budget.refused();
+    let mut alpha = if mask { None } else { soft_mask(doc, s, w, h, budget).or_else(|| stencil_mask(doc, s, w, h, budget)) };
+    // Without its mask the image would come out opaque, showing what the mask hides.
+    if budget.refused() > refused {
+        return Err(FilterError::Spent.to_string());
+    }
+    let key = if mask { None } else { colour_key(doc, s) };
+    // Read after the mask, and once: an indexed space's lookup table is paid for each time.
+    let read = jpeg.then(|| space(doc, s.dict.get(b"ColorSpace"), budget));
+    let faithful = faithful(read.as_ref());
+    if faithful && alpha.is_none() && key.is_none() {
         return as_is();
     }
     let mut space = match read {
@@ -208,9 +204,12 @@ fn image(doc: &Document, s: &Stream, budget: &mut ImageBudget) -> Result<(&'stat
         if !budget.pay_jpeg((w as u64).saturating_mul(h as u64).saturating_mul(space.components() as u64), &jpeg_data) {
             return Err(FilterError::Spent.to_string());
         }
-        // Grey, RGB or CMYK samples (YCCK is converted); a JPEG that doesn't decode, or an
-        // indexed one (not valid), is written as is, without its transparency.
-        let Some((samples, decoded)) = jpeg_samples(&jpeg_data, &space, w, h, colour_transform(doc, s)) else { return as_is() };
+        // Grey, RGB or CMYK samples (YCCK is converted). A JPEG that doesn't decode, or an
+        // indexed one (not valid), is written as is, without its transparency, where a file of
+        // it shows the page's colours; else it is left out.
+        let Some((samples, decoded)) = jpeg_samples(&jpeg_data, &space, w, h, entry) else {
+            return if faithful { as_is() } else { Err("the JPEG image can't be decoded the way the page reads it".into()) };
+        };
         space = decoded;
         (samples, 8)
     } else {
@@ -227,11 +226,13 @@ fn image(doc: &Document, s: &Stream, budget: &mut ImageBudget) -> Result<(&'stat
         (unpack(&data, w, h, space.components(), bpc).ok_or("the image data is shorter than its size says")?, bpc)
     };
     let n = space.components();
-    let decode = if jpeg || mask { None } else { decode(doc, s, n) };
+    // A JPEG's samples are in its colour space as a lossless image's are, so its /Decode maps them
+    // the same way; one that is not well formed leaves the inversion read above.
+    let decode = if mask { None } else { decode(doc, s, n) };
     if alpha.is_none() {
         alpha = key.and_then(|k| keyed_alpha(&samples, n, bpc, &k));
     }
-    if jpeg && alpha.is_none() && !as_is_negative {
+    if faithful && alpha.is_none() {
         return as_is();
     }
     let invert = inverted ^ mask; // a stencil mask paints its 0 samples
@@ -296,6 +297,57 @@ fn decode(doc: &Document, s: &Stream, n: usize) -> Option<Vec<[f64; 2]>> {
         pairs.push([endpoint(lo)?, endpoint(hi)?]);
     }
     Some(pairs)
+}
+
+/// The JPEG data of image `s`, whose last filter is DCT: its stream as stored, or what the
+/// filters before DCT make of it, decoded within `budget` as other image filters are.
+fn jpeg_bytes<'a>(doc: &Document, s: &'a Stream, budget: &mut ImageBudget) -> Result<std::borrow::Cow<'a, [u8]>, String> {
+    if filters(s).len() < 2 {
+        return Ok(std::borrow::Cow::Borrowed(s.raw.as_ref()));
+    }
+    let direct = doc.with_direct_parms(s);
+    let chain = direct.filters();
+    let Some(((pdfcraft_filters::Filter::Dct, _), prefix)) = chain.split_last() else {
+        return Err("invalid JPEG filter chain".into());
+    };
+    Ok(std::borrow::Cow::Owned(budget.decode_chain(prefix, &s.raw, MAX_DECODED).map_err(|e| e.to_string())?))
+}
+
+/// Whether a decoder reading JPEG `data` as a file by itself shows what the page shows of image
+/// `s`, so that the file can be written as is:
+///
+/// - the transform the PDF undoes ([`jpeg_transform`], its `/ColorTransform` where the file has no
+///   Adobe segment) is the one such a decoder undoes (the segment's, else YCbCr for three
+///   components and none otherwise);
+/// - its `/Decode` maps the samples as they are, or, for CMYK, inverts every one of them, which
+///   is how image files hold CMYK (Adobe's convention): the page's ink amounts are stored
+///   inverted in the file, and a viewer reads them so. A CMYK JPEG without an inverting
+///   `/Decode` would show as a negative;
+/// - its colour space is one the file can say (grey, RGB or CMYK, or none given, where viewers
+///   go by the JPEG's own). A separation or Lab image as is would show other colours.
+///
+/// `read` is the image's colour space as read, `inverted` whether its `/Decode` inverts the
+/// first component, `entry` its `/ColorTransform`.
+fn jpeg_reads_as_the_page(doc: &Document, s: &Stream, data: &[u8], read: Option<&Result<Space, String>>, inverted: bool, entry: Option<i64>) -> bool {
+    let cmyk = match read {
+        Some(Ok(space)) => matches!(space, Space::Cmyk),
+        Some(Err(_)) if s.dict.get(b"ColorSpace").is_none() => false,
+        _ => return false,
+    };
+    if cmyk != inverted {
+        return false;
+    }
+    if let Some(Ok(space)) = read
+        && let Some(pairs) = decode(doc, s, space.components())
+        && !pairs.iter().all(|&pair| pair == if cmyk { [1.0, 0.0] } else { [0.0, 1.0] })
+    {
+        return false;
+    }
+    // A file whose frame can't be read decodes nowhere, here as well: as is, as before.
+    let Some((_, _, n)) = jpeg_frame(data) else { return true };
+    let undone = |transform: Option<u8>| transform.unwrap_or(if n == 3 { 1 } else { 0 });
+    let marker = adobe_transform(data);
+    undone(jpeg_transform(marker, entry, n)) == undone(marker)
 }
 
 /// Width and height as sizes, when both are positive and the image is at most `MAX_PIXELS`.
@@ -697,12 +749,14 @@ fn gray_plane(doc: &Document, m: &Stream, w: usize, h: usize, budget: &mut Image
     let stencil = m.dict.get(b"ImageMask").is_some_and(|v| matches!(&*doc.resolve(v), Object::Bool(true)));
     let f = filters(m);
     let mut px = match f.last().map(Vec::as_slice) {
-        Some(b"DCTDecode" | b"DCT") if f.len() == 1 => {
+        Some(b"DCTDecode" | b"DCT") => {
+            // Behind other filters as well, as the image itself.
+            let data = jpeg_bytes(doc, m, budget).ok()?;
             // Past the allowance the image goes too: `image` sees this one refused.
-            if !budget.pay_jpeg((mw as u64).saturating_mul(mh as u64), &m.raw) {
+            if !budget.pay_jpeg((mw as u64).saturating_mul(mh as u64), &data) {
                 return None;
             }
-            let dec = jpeg_of_size(&m.raw, mw, mh, colour_transform(doc, m))?;
+            let dec = jpeg_of_size(&data, mw, mh, colour_transform(doc, m))?;
             let craft_jpeg::Samples::U8(px) = dec.samples else {
                 return None;
             };
@@ -717,7 +771,7 @@ fn gray_plane(doc: &Document, m: &Stream, w: usize, h: usize, budget: &mut Image
                 _ => return None,
             }
         }
-        Some(b"DCTDecode" | b"DCT" | b"JPXDecode") => return None,
+        Some(b"JPXDecode") => return None,
         _ => {
             let bpc = if stencil { 1 } else { m.dict.int(b"BitsPerComponent").unwrap_or(8) };
             let bpc = match bpc {
