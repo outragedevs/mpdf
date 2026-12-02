@@ -6,7 +6,8 @@
 //! alpha. Images PdfCraft can't decode yet (JPEG 2000, separations) are reported, never
 //! silently left out.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use pdfcraft_cos::{Dict, Document, ImageBudget, MAX_DECODED, ObjRef, Object, Stream};
 use pdfcraft_filters::FilterError;
@@ -59,11 +60,7 @@ pub(crate) fn extract_images_within(doc: &Document, pages: &[usize], min_side: u
     let mut held = 0usize;
     for &p in pages {
         let Some(page) = all.get(p) else { continue };
-        let mut refs = Vec::new();
-        if let Some(res) = page.dict.get(b"Resources").map(|r| doc.resolve(r)).and_then(|r| r.as_dict().cloned()) {
-            collect(doc, &res, &[], 0, &mut HashSet::new(), &mut refs);
-        }
-        for (r, context) in refs {
+        for (r, context) in drawn(doc, &page.dict) {
             if !seen.insert(r) {
                 continue;
             }
@@ -97,44 +94,93 @@ pub fn image_file(doc: &Document, image: ObjRef) -> Result<(&'static str, Vec<u8
 
 /// [`image_file`] within `budget`, for a caller making a file of many images.
 pub fn image_file_within(doc: &Document, image: ObjRef, budget: &mut ImageBudget) -> Result<(&'static str, Vec<u8>), String> {
-    image_file_drawn(doc, None, image, budget)
+    image_file_drawn(doc, image, budget, || first_context(doc, image))
 }
 
 /// [`image_file`] for the image as page `page` (0-based) draws it: its colour space read in that
 /// page's resources.
 pub fn page_image_file_within(doc: &Document, page: usize, image: ObjRef, budget: &mut ImageBudget) -> Result<(&'static str, Vec<u8>), String> {
-    image_file_drawn(doc, Some(page), image, budget)
+    image_file_drawn(doc, image, budget, || PageImages::of(doc, page).contexts.remove(&image))
 }
 
-/// The file of `image` as drawn on `page` (the first page that draws it: `None`).
-fn image_file_drawn(doc: &Document, page: Option<usize>, image: ObjRef, budget: &mut ImageBudget) -> Result<(&'static str, Vec<u8>), String> {
+/// The images a page draws, each with the resources it is drawn with there, found once for a
+/// caller making files of many of them ([`page_image_file_in`]). Finding them for each image
+/// instead goes through the page's resources once an image, which on a page of thousands of
+/// images is millions of steps that no image allowance pays for.
+#[derive(Debug, Default)]
+pub struct PageImages {
+    contexts: HashMap<ObjRef, Arc<Context>>,
+}
+
+impl PageImages {
+    /// The images page `page` (0-based) draws; none for a page that isn't there.
+    pub fn of(doc: &Document, page: usize) -> Self {
+        let mut contexts = HashMap::new();
+        if let Some(page) = pdfcraft_model::page_at(doc, page) {
+            for (image, context) in drawn(doc, &page.dict) {
+                // Where it is drawn first, as the page's resources list it.
+                contexts.entry(image).or_insert(context);
+            }
+        }
+        Self { contexts }
+    }
+
+    /// How many copies of resources the images hold between them.
+    #[cfg(test)]
+    pub(crate) fn copies(&self) -> usize {
+        self.contexts.values().map(|c| Arc::as_ptr(c).cast::<Dict>() as usize).collect::<HashSet<_>>().len()
+    }
+}
+
+/// [`page_image_file_within`] for an image of the page `page` holds.
+pub fn page_image_file_in(doc: &Document, page: &PageImages, image: ObjRef, budget: &mut ImageBudget) -> Result<(&'static str, Vec<u8>), String> {
+    image_file_drawn(doc, image, budget, || page.contexts.get(&image).cloned())
+}
+
+/// The file of `image`, its device colour space read in the resources `context` gives (none: it
+/// is drawn with none).
+fn image_file_drawn(
+    doc: &Document,
+    image: ObjRef,
+    budget: &mut ImageBudget,
+    context: impl FnOnce() -> Option<Arc<Context>>,
+) -> Result<(&'static str, Vec<u8>), String> {
     match &*doc.get(image) {
         Object::Stream(s) if s.dict.name(b"Subtype") == Some(b"Image") => {
             // The resources matter only to a device space, which their default replaces.
             let named = s.dict.get(b"ColorSpace").map(|c| doc.resolve(c)).is_some_and(|c| device_family(&c).is_some());
-            let context = if named { context_of(doc, page, image) } else { Vec::new() };
-            self::image(doc, s, &context, budget)
+            let context = if named { context() } else { None };
+            self::image(doc, s, context.as_deref().unwrap_or(&[]), budget)
         }
         _ => Err("not an image".into()),
     }
 }
 
+/// The image XObjects page dictionary `page` draws, through form XObjects, as [`collect`] finds them.
+fn drawn(doc: &Document, page: &Dict) -> Vec<(ObjRef, Arc<Context>)> {
+    let mut out = Vec::new();
+    if let Some(res) = page.get(b"Resources").map(|r| doc.resolve(r)).and_then(|r| r.as_dict().cloned()) {
+        collect(doc, &res, &[], 0, &mut HashSet::new(), &mut out);
+    }
+    out
+}
+
 /// The image XObjects reachable from `res`, through form XObjects, in resource order, each with
-/// the resources it is drawn with ([`Context`]); `outer` holds those of what draws `res`.
-fn collect(doc: &Document, res: &Dict, outer: &[Dict], depth: usize, forms: &mut HashSet<ObjRef>, out: &mut Vec<(ObjRef, Vec<Dict>)>) {
+/// the resources it is drawn with ([`Context`]); `outer` holds those of what draws `res`. The
+/// images of one resource dictionary share one copy of them: a copy for each would be as many
+/// copies of a dictionary naming every image, which on a page of thousands is gigabytes.
+fn collect(doc: &Document, res: &Dict, outer: &Context, depth: usize, forms: &mut HashSet<ObjRef>, out: &mut Vec<(ObjRef, Arc<Context>)>) {
     if depth > 12 {
         return;
     }
-    let mut context = Vec::with_capacity(outer.len() + 1);
-    context.push(res.clone());
-    context.extend_from_slice(outer);
+    let context: Arc<Context> = std::iter::once(res.clone()).chain(outer.iter().cloned()).collect();
     let Some(xobjects) = res.get(b"XObject").map(|x| doc.resolve(x)).and_then(|x| x.as_dict().cloned()) else { return };
     for (_, v) in xobjects.iter() {
         let Some(r) = v.as_ref() else { continue };
         let obj = doc.get(r);
         let Object::Stream(s) = &*obj else { continue };
         match s.dict.name(b"Subtype") {
-            Some(b"Image") => out.push((r, context.clone())),
+            Some(b"Image") => out.push((r, Arc::clone(&context))),
             Some(b"Form") if forms.insert(r) => match s.dict.get(b"Resources").map(|x| doc.resolve(x)).and_then(|x| x.as_dict().cloned()) {
                 Some(inner) => collect(doc, &inner, &context, depth + 1, forms, out),
                 // A form without resources of its own draws with those of what draws it.
@@ -145,23 +191,10 @@ fn collect(doc: &Document, res: &Dict, outer: &[Dict], depth: usize, forms: &mut
     }
 }
 
-/// The resources image `image` is drawn with on page `page`, or on the first page that draws it
-/// when `page` is `None` (none: it is drawn by no page's content, nor a form of it).
-fn context_of(doc: &Document, page: Option<usize>, image: ObjRef) -> Vec<Dict> {
-    let all = pdfcraft_model::pages(doc);
-    let pages: Vec<_> = match page {
-        Some(p) => all.get(p).into_iter().collect(),
-        None => all.iter().collect(),
-    };
-    for page in pages {
-        let Some(res) = page.dict.get(b"Resources").map(|r| doc.resolve(r)).and_then(|r| r.as_dict().cloned()) else { continue };
-        let mut found = Vec::new();
-        collect(doc, &res, &[], 0, &mut HashSet::new(), &mut found);
-        if let Some((_, context)) = found.into_iter().find(|(r, _)| *r == image) {
-            return context;
-        }
-    }
-    Vec::new()
+/// The resources image `image` is drawn with on the first page that draws it (none: it is drawn
+/// by no page's content, nor a form of it).
+fn first_context(doc: &Document, image: ObjRef) -> Option<Arc<Context>> {
+    pdfcraft_model::pages(doc).iter().find_map(|page| drawn(doc, &page.dict).into_iter().find(|(r, _)| *r == image).map(|(_, c)| c))
 }
 
 fn filters(s: &Stream) -> Vec<Vec<u8>> {
@@ -791,9 +824,10 @@ type Context = [Dict];
 
 /// What colour space resource `name` is in `context` ([`Context`]), if any.
 fn named_space(doc: &Document, context: &Context, name: &[u8]) -> Option<Object> {
-    context.iter().find_map(|res| {
-        let spaces = res.get(b"ColorSpace").map(|c| doc.resolve(c))?;
-        spaces.as_dict()?.get(name).cloned()
+    context.iter().find_map(|res| match res.get(b"ColorSpace")? {
+        // Read in place: resolving a direct dictionary copies it, for every image drawn with it.
+        Object::Dict(spaces) => spaces.get(name).cloned(),
+        other => doc.resolve(other).as_dict()?.get(name).cloned(),
     })
 }
 

@@ -289,13 +289,16 @@ impl crate::Document {
                     .collect();
                 let placed = if images { pdfcraft_edit::reading_images(cos, i).unwrap_or_default() } else { Vec::new() };
                 let mut over_budget = false;
+                // Found once for the page, not for each picture before the allowance can refuse it.
+                let mut drawn = None;
                 let images = placed
                     .iter()
                     .filter_map(|im| {
                         let object = im.object?;
                         let prepared = encoded.entry(object).or_insert_with(|| {
                             let refused = image_work.refused();
-                            let (ext, bytes) = pdfcraft_create::page_image_file_within(cos, i, object, &mut *image_work)
+                            let drawn = drawn.get_or_insert_with(|| pdfcraft_create::PageImages::of(cos, i));
+                            let (ext, bytes) = pdfcraft_create::page_image_file_in(cos, drawn, object, &mut *image_work)
                                 .map_err(|_| image_work.refused() > refused)?;
                             image_bytes = image_bytes.checked_sub(bytes.len()).ok_or(true)?;
                             Ok((if ext == "jpg" { "jpg" } else { "png" }, Arc::from(bytes)))

@@ -3102,6 +3102,63 @@ fn flate_images_past_the_exports_allowance_are_left_out_with_the_reason() {
     assert_eq!(budget.refused(), 1);
 }
 
+/// A page of many pictures in a device space, whose default would be read in the page's
+/// resources, is exported within the allowance in seconds: the resources each picture is drawn
+/// with are found once for the page and shared, not found again, or copied, for each picture
+/// before the allowance can refuse it, which on this page is hours and gigabytes.
+#[test]
+fn a_page_of_many_pictures_finds_their_resources_once() {
+    use pdfcraft_cos::{Document, ImageBudget};
+    const COUNT: usize = 10_000;
+    const SECONDS: u64 = 120;
+    let data = pdfcraft_filters::encode_flate(&[0x80; 4]);
+    let names: String = (0..COUNT).map(|i| format!("/Im{i} {} 0 R ", 5 + i)).collect();
+    let mut pdf = format!(
+        "%PDF-1.7\n1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n\
+         2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 200 300] >> endobj\n\
+         3 0 obj << /Type /Page /Parent 2 0 R /Contents 4 0 R /Resources << /XObject << {names}>> >> >> endobj\n\
+         4 0 obj << /Length 0 >> stream\n\nendstream endobj\n"
+    )
+    .into_bytes();
+    for i in 0..COUNT {
+        let dict = format!(
+            "{} 0 obj << /Type /XObject /Subtype /Image /Width 2 /Height 2 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /FlateDecode /Length {} >> stream\n",
+            5 + i,
+            data.len()
+        );
+        pdf.extend_from_slice(dict.as_bytes());
+        pdf.extend_from_slice(&data);
+        pdf.extend_from_slice(b"\nendstream endobj\n");
+    }
+    pdf.extend_from_slice(b"trailer << /Root 1 0 R >>\n%%EOF");
+    let doc = Document::open(Arc::new(pdf)).unwrap();
+    let mut one = ImageBudget::with_work(u64::MAX);
+    let first = pdfcraft_cos::ObjRef { num: 5, generation: 0 };
+    crate::extract::page_image_file_within(&doc, 0, first, &mut one).unwrap();
+    let cost = u64::MAX - one.work_left();
+
+    assert_eq!(crate::PageImages::of(&doc, 0).copies(), 1, "the pictures of one resource dictionary share one copy of it");
+
+    // On a thread of its own, so that a regression fails here instead of running for hours.
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let export = crate::extract::extract_images_within(&doc, &[0], 0, &mut ImageBudget::with_work(100 * cost), usize::MAX);
+        let page = crate::PageImages::of(&doc, 0);
+        let mut budget = ImageBudget::with_work(100 * cost);
+        let files = (0..COUNT)
+            .filter(|i| {
+                let image = pdfcraft_cos::ObjRef { num: 5 + *i as u32, generation: 0 };
+                crate::page_image_file_in(&doc, &page, image, &mut budget).is_ok()
+            })
+            .count();
+        let _ = tx.send((export.images.len(), export.skipped.len(), files, budget.refused()));
+    });
+    let (images, skipped, files, refused) =
+        rx.recv_timeout(std::time::Duration::from_secs(SECONDS)).unwrap_or_else(|e| panic!("{COUNT} pictures did not finish in {SECONDS} s: {e}"));
+    assert_eq!((images, skipped), (100, COUNT - 100));
+    assert_eq!((files, refused), (100, COUNT - 100));
+}
+
 /// An indexed image's lookup table, given as a stream, is read within the export's allowance as
 /// the image's samples are: each image reads it again, and its filters can do work that makes
 /// nothing (Flate over empty blocks). Past the allowance the image is left out with the reason.

@@ -13196,6 +13196,8 @@ fn page_of_pictures(count: usize, side: usize) -> Vec<u8> {
 /// warning goes by. A few large pictures are well within it, and all come through.
 #[test]
 fn a_page_of_many_pictures_stops_at_the_exports_allowance() {
+    // It takes well under a second; more is work the allowance doesn't pay for.
+    const MANY_PICTURES_SECONDS: u64 = 120;
     let export = |pdf: Vec<u8>, work: &mut pdfcraft_cos::ImageBudget| {
         let mut s = Session::new();
         let id = s.open("pictures.pdf", None, Arc::new(pdf), None).unwrap();
@@ -13206,11 +13208,20 @@ fn a_page_of_many_pictures_stops_at_the_exports_allowance() {
     let cost = u64::MAX - one.work_left();
     assert!(cost > 0);
 
-    let mut work = pdfcraft_cos::ImageBudget::with_work(100 * cost);
-    let (pages, truncated) = export(page_of_pictures(10_000, 2), &mut work);
-    assert_eq!(pages[0].images.len(), 100);
+    // On a thread of its own, so that an export doing work for each picture before the allowance
+    // can refuse it, which on this page runs for hours, fails here instead.
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut work = pdfcraft_cos::ImageBudget::with_work(100 * cost);
+        let (pages, truncated) = export(page_of_pictures(10_000, 2), &mut work);
+        let _ = tx.send((pages[0].images.len(), truncated, work.refused()));
+    });
+    let (images, truncated, refused) = rx
+        .recv_timeout(std::time::Duration::from_secs(MANY_PICTURES_SECONDS))
+        .unwrap_or_else(|e| panic!("the export of 10,000 pictures did not finish in {MANY_PICTURES_SECONDS} s: {e}"));
+    assert_eq!(images, 100);
     assert_eq!(truncated, vec![0]);
-    assert_eq!(work.refused(), 9_900);
+    assert_eq!(refused, 9_900);
 
     let mut s = Session::new();
     let id = s.open("large.pdf", None, Arc::new(page_of_pictures(3, 1_000)), None).unwrap();
