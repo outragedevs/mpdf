@@ -491,8 +491,8 @@ fn native_options(
     let persistence_path = settings_dir().map(|d| d.join("app.ron"));
     // Set explicitly, so the renderer never depends on which one eframe defaults to.
     let mut native = eframe::NativeOptions { viewport, persistence_path, renderer, ..Default::default() };
-    // PdfCraft installs its own last-resort system face (`PDFCRAFT_SYSTEM_FONTS`); eframe's
-    // provider would read every installed face, including proprietary ones, into every UI pass.
+    // mPDF draws its interface with embedded faces only; eframe's provider would read every
+    // installed face, including proprietary ones, into every UI pass.
     native.system_font_fallback = false;
     // Noise in every pixel against banding in gradients; a software rasterizer computes it on
     // the CPU, so it is left out after a start that drew in software (`effects`).

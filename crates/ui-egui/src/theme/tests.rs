@@ -166,19 +166,6 @@ fn fallback_faces_share_the_interface_baseline() {
     assert_eq!(on_interface_baseline(FontData::from_static(dancing)).tweak.fallback_align, FallbackAlign::Baseline);
 }
 
-/// The policy only exists on native platforms (`installed_font_definitions` has no installed
-/// faces on wasm), so the test must not use it in a wasm test build.
-#[cfg(not(target_arch = "wasm32"))]
-#[test]
-fn traditional_chinese_keeps_an_installed_face_when_hans_is_embedded() {
-    use crate::system_fonts::Need;
-    assert_eq!(installed_fallback_need(CjkPreference::SimplifiedChinese, true), Need::Other);
-    assert_eq!(installed_fallback_need(CjkPreference::SimplifiedChinese, false), Need::Hans);
-    assert_eq!(installed_fallback_need(CjkPreference::TraditionalChinese, true), Need::Hant);
-    assert_eq!(installed_fallback_need(CjkPreference::TraditionalChinese, false), Need::Hant);
-    assert_eq!(installed_fallback_need(CjkPreference::Default, true), Need::Other);
-}
-
 #[test]
 fn windows_hinting_changes_only_the_jetbrains_symmetric_rendering_field() {
     let baseline = font_definitions_for_platform(false, FontPolicyPlatform::Other);

@@ -571,11 +571,9 @@ impl PdfCraftApp {
     }
 }
 
-/// The render configuration of a Combine thumbnail. Thumbnails are only shown on screen, so
-/// installed CJK faces may draw fonts a PDF doesn't embed, as in the viewer; the combined file
-/// itself is written from the original bytes and never from these rasters (docs/development.md "Fonts and attribution").
+/// The render configuration of a Combine thumbnail: the file's password.
 fn thumbnail_config(password: Option<Arc<str>>) -> RenderConfig {
-    RenderConfig { password, ..Default::default() }.on_screen()
+    RenderConfig { password, ..Default::default() }
 }
 
 #[cfg(test)]

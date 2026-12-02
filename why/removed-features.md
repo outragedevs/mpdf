@@ -32,6 +32,11 @@ the automation tools, the tests and the parity claims. Removed so far:
   printed or scanned form and adds fields there (`form_detect_fields`, the Action Wizard step
   Detect form fields); fields are added by hand. A saved action that had that step loads without
   it.
+- **Fonts installed on the machine.** The interface no longer falls back to an installed font for
+  characters no embedded face has (they show as boxes), and the viewer no longer draws a Chinese or
+  Korean font a PDF does not embed with an installed face (that text draws nothing on screen, as it
+  already did in exports and printing). `PDFCRAFT_SYSTEM_FONTS` is gone. Embedded fonts and the
+  craft-fonts faces stay, Japanese included.
 
 **Why:** every feature is code to review, dependencies to update and behaviour to keep working on
 the office's servers. A feature nobody uses only costs that.

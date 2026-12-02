@@ -77,8 +77,7 @@ pub fn document_thai_font() -> Option<&'static CraftFont> {
 
 /// The `Deva` craft-fonts faces for Devanagari interface text (the Hindi catalog, file names,
 /// document titles), in manifest order. Empty when built without craft-fonts or when its revision
-/// has no Devanagari face; a desktop build then falls back to one font already installed on the
-/// machine (`SYSTEM_DEVANAGARI_FALLBACK`), and the web build shows replacement boxes.
+/// has no Devanagari face; Devanagari text then shows replacement boxes.
 pub fn ui_devanagari_fonts() -> Vec<&'static CraftFont> {
     CRAFT_FONTS.iter().filter(|f| f.covers("Deva")).collect()
 }

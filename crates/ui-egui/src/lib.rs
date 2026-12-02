@@ -156,7 +156,6 @@ pub use platform::perf;
 use platform::pickers;
 pub use platform::portable;
 #[cfg(not(target_arch = "wasm32"))]
-use platform::system_fonts;
 pub use platform::ui_scale;
 pub use platform::window_controls;
 #[cfg(test)]
@@ -830,7 +829,7 @@ pub struct PdfCraftApp {
     pub window_state: window_state::WindowState,
     styled: bool,
     fonts_ready: bool,
-    /// The CJK fallback order the installed fonts follow (see `theme::installed_font_definitions`).
+    /// The CJK fallback order the interface fonts follow (see `theme::install_fonts_for`).
     fonts_cjk: theme::CjkPreference,
     /// The window title last sent to the platform.
     pub window_title: String,
