@@ -181,8 +181,9 @@ use test_hooks::{
     check_refresh_panic, panic_on_refresh, record_full_refresh, record_link_scan, record_marker_scan, reset_secondary_scan_counts,
     secondary_scan_counts, take_full_refreshes,
 };
-pub use xfa_form::{XFA_DYNAMIC_NOTICE, XFA_STATIC_NOTICE, XfaForm};
-use xfa_form::{XFA_REMOVED_PREFIX, note_warnings, strip_xfa, sync_xfa_state, xfa_form_of, xfa_notice};
+pub(crate) use xfa_form::note_warnings;
+pub use xfa_form::{XFA_DYNAMIC_NOTICE, XFA_PLACEHOLDER_NOTICE, XFA_STATIC_NOTICE, XfaForm};
+use xfa_form::{XFA_REMOVED_PREFIX, is_xfa_note, opening_xfa_notes, strip_xfa, sync_xfa_state, xfa_form_of};
 
 mod clock;
 mod doc_state;

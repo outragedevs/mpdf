@@ -288,14 +288,16 @@ impl Document {
         self.editor.as_ref().map(|e| a11y::check(&e.cos, options))
     }
 
-    /// The document's XFA form, which mPDF does not support, if it has one: whether its AcroForm
-    /// part works as an ordinary form ([`XfaForm::Static`]) or only a placeholder page shows
-    /// ([`XfaForm::Dynamic`]). Either way the XFA packets are kept as they are.
+    /// The document's XFA form, which mPDF does not support, if it has one: whether the file's
+    /// pages are the form ([`XfaForm::Static`]), a dynamic form shows its fallback AcroForm
+    /// ([`XfaForm::Dynamic`]) or only a placeholder page ([`XfaForm::Placeholder`]). Whatever
+    /// it is, the XFA packets are kept as they are.
     pub fn xfa_form(&self) -> Option<XfaForm> {
         match self.editor.as_ref() {
             Some(e) => crate::xfa_form_of(&e.cos),
             None => self.info.xfa.map(|x| match x {
                 pdfcraft_render::Xfa::Static => XfaForm::Static,
+                pdfcraft_render::Xfa::Dynamic if self.info.fields.is_empty() => XfaForm::Placeholder,
                 pdfcraft_render::Xfa::Dynamic => XfaForm::Dynamic,
             }),
         }

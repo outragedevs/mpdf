@@ -41,7 +41,7 @@ are borrowed; PDF 2.0 additions and most subset standards are missing. **150–2
 | §12.5 | Annotations | 28 types | see table below | |
 | §12.6 | Actions | 19 types | see table below | |
 | §12.7 | Interactive forms (AcroForm): fields, appearances, calculation order, JavaScript actions | full | **own**: all field types, regenerated appearances, Acrobat's AF functions and event order, sandboxed JavaScript (boa) | `form.js-host` partial (object-model subset); submit planned |
-| §12.7.8 | XFA (deprecated in PDF 2.0; Acrobat still fills XFA) | static and dynamic | **not supported in mPDF**, on purpose (`why/xfa-forms-cut.md`): a static form's AcroForm fields fill as an ordinary form, a dynamic one shows its placeholder page, both with a notice; the packets are kept on save, and taken out only by redaction, flattening fields or `xfa_to_static` | `form.xfa-static` partial, `form.xfa-flatten` shipped, `form.xfa-dynamic`, `form.xfa-formcalc`, `form.xfa-data` na |
+| §12.7.8 | XFA (deprecated in PDF 2.0; Acrobat still fills XFA) | static and dynamic | **not supported in mPDF**, on purpose (`why/xfa-forms-cut.md`): a static form's AcroForm fields fill as an ordinary form, a dynamic one shows its fallback form or only its placeholder page, each with a notice; the packets are kept on save, and taken out only by redaction, flattening fields or `xfa_to_static` | `form.xfa-static` partial, `form.xfa-flatten` shipped, `form.xfa-dynamic`, `form.xfa-formcalc`, `form.xfa-data` na |
 | §12.8 | Digital signatures | see table below | | |
 | §12.9 | Measurement and geospatial | full | 2D measuring with viewports and calibration; no geospatial | `comment.geospatial` planned |
 | §12.10 | Document requirements | yes | none | |

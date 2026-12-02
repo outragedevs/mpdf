@@ -8,7 +8,7 @@ use pdfcraft_render::{DocInfo, OpenError, RenderConfig, RenderPool, inspect};
 use crate::history::{Editor, Keys, TextBlocksCache};
 use crate::{
     AppearanceCache, DocId, Document, Session, StatusCaptions, TrustStore, display_bytes, display_config, guard, info_fields, note_warnings,
-    print_preview_layers, recovered_render_password, render_threads, same_pages, signatures_of, xfa_notice,
+    opening_xfa_notes, print_preview_layers, recovered_render_password, render_threads, same_pages, signatures_of,
 };
 
 /// Immutable session state needed while a document is prepared away from its owning thread.
@@ -154,11 +154,11 @@ impl Session {
         let mut document = Self::build_document(context, DocumentOpenData { name, path, bytes, info, structure: cos, render_password, password });
         // An XFA form is not supported: say so, in Document Properties and to the tools. The
         // notice survives the document being re-read after edits.
-        if let Some(form) = document.xfa_form() {
-            let notice = [xfa_notice(form).to_string()];
-            note_warnings(&mut document.xfa_warnings, &notice);
-            note_warnings(&mut document.info.warnings, &notice);
-        }
+        // Alongside it: the fields of a static form that show something other than its XFA data,
+        // and what an earlier PdfCraft layout recorded it left out.
+        let notes = opening_xfa_notes(&document);
+        note_warnings(&mut document.xfa_warnings, &notes);
+        note_warnings(&mut document.info.warnings, &notes);
         Ok(PreparedDocument { document })
     }
 

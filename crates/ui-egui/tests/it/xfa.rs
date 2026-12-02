@@ -1,5 +1,6 @@
-//! XFA forms, which mPDF does not support: a dynamic form shows the file's placeholder page and
-//! says why; a static one fills as an ordinary form and says that its XFA data stays as it was.
+//! XFA forms, which mPDF does not support: a dynamic form shows the file's placeholder page, or
+//! its fallback form, and says why; a static one fills as an ordinary form and says that its XFA
+//! data stays as it was.
 
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
@@ -55,7 +56,7 @@ fn xfa(h: &Harness<'static, PdfCraftApp>) -> Option<pdfcraft_engine::XfaForm> {
 #[test]
 fn a_dynamic_xfa_form_says_it_is_not_supported_and_shows_its_placeholder() {
     let h = open(pdfcraft_testkit::xfa::dynamic_form("<form1><name>Ada</name></form1>"));
-    assert_eq!(xfa(&h), Some(pdfcraft_engine::XfaForm::Dynamic));
+    assert_eq!(xfa(&h), Some(pdfcraft_engine::XfaForm::Placeholder));
     h.get_by_label_contains("mPDF does not support XFA forms, so what you see is the file's placeholder page");
     let s = h.state();
     let doc = s.session.get(s.views[0].id).unwrap();
@@ -80,11 +81,11 @@ fn a_dynamic_xfa_form_without_a_template_says_the_same() {
     // No fields, the form lives in the XFA packets (an array of name/stream pairs here), but
     // the packets hold no template: the placeholder page stays, with the notice.
     let h = open(pdf("/AcroForm << /Fields [] /XFA [(template) 5 0 R] >>", "/NeedsRendering true", &[XFA_PACKET]));
-    assert_eq!(xfa(&h), Some(pdfcraft_engine::XfaForm::Dynamic));
+    assert_eq!(xfa(&h), Some(pdfcraft_engine::XfaForm::Placeholder));
     h.get_by_label_contains("dynamic XFA form");
     // Without /NeedsRendering, no fields still means nothing to fill but the placeholder.
     let h = open(pdf("/AcroForm << /Fields [] /XFA 5 0 R >>", "", &[XFA_PACKET]));
-    assert_eq!(xfa(&h), Some(pdfcraft_engine::XfaForm::Dynamic));
+    assert_eq!(xfa(&h), Some(pdfcraft_engine::XfaForm::Placeholder));
 }
 
 #[test]
@@ -124,5 +125,26 @@ fn ordinary_forms_and_documents_have_no_xfa_notice() {
     h.get_by_label_contains("interactive form fields");
     // A malformed /XFA (a number) still counts as XFA; it never crashes the open.
     let h = open(pdf("/AcroForm << /Fields [] /XFA 42 >>", "", &[]));
+    assert_eq!(xfa(&h), Some(pdfcraft_engine::XfaForm::Placeholder));
+}
+
+#[test]
+fn a_dynamic_xfa_form_with_a_fallback_form_says_its_fields_are_the_fallback() {
+    let h = open(pdfcraft_testkit::xfa::dynamic_form_with_fallback(""));
     assert_eq!(xfa(&h), Some(pdfcraft_engine::XfaForm::Dynamic));
+    h.get_by_label_contains("what you see is the file's fallback form: pages and fields only its XFA template holds are missing");
+    assert!(h.query_by_label_contains("placeholder page").is_none());
+    // Its fallback fields fill in, so the highlight toggle is there.
+    h.get_by_label("Hide field highlights");
+}
+
+#[test]
+fn a_static_xfa_form_without_fields_is_not_called_a_placeholder() {
+    let h = open(pdfcraft_testkit::xfa::static_form_without_fields());
+    assert_eq!(xfa(&h), Some(pdfcraft_engine::XfaForm::Static));
+    h.get_by_label_contains("This form also holds XFA data, which mPDF does not support");
+    assert!(h.query_by_label_contains("placeholder page").is_none());
+    assert!(h.query_by_label_contains("dynamic XFA form").is_none());
+    // Its pages are the form: no fields to highlight.
+    assert!(h.query_by_label("Hide field highlights").is_none());
 }

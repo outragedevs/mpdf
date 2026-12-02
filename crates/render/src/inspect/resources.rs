@@ -525,6 +525,14 @@ fn xml_path_text(xml: &str, path: &[&str]) -> Option<String> {
 /// `dynamicRender` at `config/acrobat/acrobat7` in the configuration packet: the `config` child
 /// of the `xdp` root in a whole-XDP stream, or the `config` packet itself. The same names inside
 /// the form data or the template are not the configuration.
+/// Whether an XFA form's config packet (its raw, decoded bytes) says the form is a static one:
+/// Designer writes `<dynamicRender>forbidden</dynamicRender>` for a form whose pages are the
+/// form. At most the first 16 MiB are read.
+pub fn xfa_config_says_static(bytes: &[u8]) -> bool {
+    let bytes = bytes.get(..bytes.len().min(MAX_XFA_CONFIG_BYTES)).unwrap_or_default();
+    xfa_config_dynamic_render(&xfa_packet_text(bytes)).as_deref() == Some("forbidden")
+}
+
 pub(super) fn xfa_config_dynamic_render(packet: &str) -> Option<String> {
     const IN_CONFIG: [&str; 4] = ["config", "acrobat", "acrobat7", "dynamicRender"];
     xml_path_text(packet, &["xdp", IN_CONFIG[0], IN_CONFIG[1], IN_CONFIG[2], IN_CONFIG[3]]).or_else(|| xml_path_text(packet, &IN_CONFIG))

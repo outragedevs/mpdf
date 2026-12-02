@@ -10284,13 +10284,13 @@ fn xfa_forms_flatten_and_convert_to_static_through_tools() {
     // A dynamic form: the placeholder page and the notice; nothing to convert, nothing to flatten.
     let dynamic = ok(&mut a, "doc_open", json!({ "path": "dynamic.pdf" }))["doc"].as_u64().unwrap();
     let info = ok(&mut a, "doc_info", json!({ "doc": dynamic }));
-    assert_eq!(info["xfa"], "dynamic", "{info}");
+    assert_eq!(info["xfa"], "placeholder", "{info}");
     assert!(info["xfa_warnings"].to_string().contains("mPDF does not support XFA forms"), "{info}");
     assert!(info["warnings"].to_string().contains("mPDF does not support XFA forms"), "{info}");
     assert!(a.call("xfa_to_static", &json!({ "doc": dynamic })).is_err(), "only a placeholder page would stay");
     ok(&mut a, "doc_flatten", json!({ "doc": dynamic, "comments": false, "fields": true }));
     let info = ok(&mut a, "doc_info", json!({ "doc": dynamic }));
-    assert_eq!(info["xfa"], "dynamic", "the XFA stays: {info}");
+    assert_eq!(info["xfa"], "placeholder", "the XFA stays: {info}");
     assert!(info["warnings"].to_string().contains("The XFA was kept"), "{info}");
     // Convert to static: the fields stay, the XFA goes.
     let doc = ok(&mut a, "doc_open", json!({ "path": "static.pdf" }))["doc"].as_u64().unwrap();

@@ -720,6 +720,10 @@ const LOCAL_DE: &[(&str, &str)] = &[
         "Dies ist ein dynamisches XFA-Formular. mPDF unterstützt keine XFA-Formulare; was Sie sehen, ist die Platzhalterseite der Datei.",
     ),
     (
+        "This is a dynamic XFA form. mPDF does not support XFA forms, so what you see is the file's fallback form: pages and fields only its XFA template holds are missing.",
+        "Dies ist ein dynamisches XFA-Formular. mPDF unterstützt keine XFA-Formulare; was Sie sehen, ist das Ersatzformular der Datei. Seiten und Felder, die nur in der XFA-Vorlage stehen, fehlen.",
+    ),
+    (
         "This form also holds XFA data, which mPDF does not support. Its fields work as an ordinary form; other viewers may show the XFA data instead of what you fill in.",
         "Dieses Formular enthält zusätzlich XFA-Daten, die mPDF nicht unterstützt. Seine Felder funktionieren wie ein gewöhnliches Formular; andere Programme zeigen möglicherweise die XFA-Daten statt Ihrer Eingaben an.",
     ),

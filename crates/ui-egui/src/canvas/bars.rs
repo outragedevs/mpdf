@@ -181,20 +181,29 @@ pub(super) fn notices(
     let mut open_repairs = false;
     let mut toggled = None;
     // What the document is as a form, if it is one: what the bar says first, secured or not. An
-    // XFA form is not supported: a dynamic one shows only the file's placeholder page, a static
-    // one fills as an ordinary form while its XFA data stays as it was.
-    let form = if doc.xfa_form() == Some(pdfcraft_engine::XfaForm::Dynamic) {
-        Some((
+    // XFA form is not supported: a dynamic one shows the file's placeholder page or its fallback
+    // AcroForm, a static one fills as an ordinary form while its XFA data stays as it was.
+    let form = match doc.xfa_form() {
+        Some(pdfcraft_engine::XfaForm::Placeholder) => Some((
             "triangle-alert",
             tl!("This is a dynamic XFA form. mPDF does not support XFA forms, so what you see is the file's placeholder page.").to_string(),
             false,
-        ))
-    } else if doc.xfa_form() == Some(pdfcraft_engine::XfaForm::Static) {
-        Some((
+        )),
+        Some(pdfcraft_engine::XfaForm::Dynamic) => Some((
+            "triangle-alert",
+            tl!("This is a dynamic XFA form. mPDF does not support XFA forms, so what you see is the file's fallback form: pages and fields only its XFA template holds are missing.").to_string(),
+            true,
+        )),
+        Some(pdfcraft_engine::XfaForm::Static) => Some((
             "text-cursor-input",
             tl!("This form also holds XFA data, which mPDF does not support. Its fields work as an ordinary form; other viewers may show the XFA data instead of what you fill in.").to_string(),
-            true,
-        ))
+            // A static form whose pages alone are the form has no fields to highlight.
+            !info.fields.is_empty(),
+        )),
+        None => None,
+    };
+    let form = if form.is_some() {
+        form
     } else if info.fields.iter().any(|f| f.kind != pdfcraft_render::FieldKind::PushButton) {
         // Push buttons alone (LaTeX `animate` frames, navigation buttons) leave nothing to fill in.
         Some((

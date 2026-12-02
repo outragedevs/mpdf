@@ -6,26 +6,79 @@
 use crate::edit::EditCtx;
 use crate::{Document, EditError};
 
-/// What a document's XFA form gives in mPDF.
+/// What a document's XFA form gives in mPDF: the one classification the notices, Document
+/// Properties, the tools and the command line all go by. Whether the XFA can be taken out
+/// (flattening, making the form static) is a question of its own ([`XfaShape::strippable`]).
+///
+/// [`XfaShape::strippable`]: pdfcraft_forms::xfa::XfaShape::strippable
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum XfaForm {
-    /// The form has pages and AcroForm fields of its own (a static form, or one an earlier
-    /// PdfCraft laid out): they work as an ordinary form, and the XFA data is kept as it is.
+    /// The file's pages are the form (a static form, or one an earlier PdfCraft laid out), and
+    /// its AcroForm fields, if it has any, work as an ordinary form. The XFA data is kept as it is.
     Static,
-    /// Only the XFA template holds the form (a dynamic form): what shows is the file's
-    /// placeholder page.
+    /// A dynamic form that also carries a fallback AcroForm: its fields work, but the form its
+    /// XFA template lays out (pages, fields) may hold more.
     Dynamic,
+    /// A dynamic form with nothing but its template: what shows is the file's placeholder page.
+    Placeholder,
 }
 
-/// What a document whose form is a dynamic XFA form is told ([`XfaForm::Dynamic`]).
-pub const XFA_DYNAMIC_NOTICE: &str = "This is a dynamic XFA form, and mPDF does not support XFA forms: its pages and fields are in its XFA template, which mPDF does not read, so what you see is the file's placeholder page. Saving keeps the form's XFA data unchanged.";
+impl XfaForm {
+    /// The name the tools and the command line give it.
+    pub fn name(self) -> &'static str {
+        match self {
+            XfaForm::Static => "static",
+            XfaForm::Dynamic => "dynamic",
+            XfaForm::Placeholder => "placeholder",
+        }
+    }
+}
+
+/// What a document whose form is a dynamic XFA form with a fallback AcroForm is told
+/// ([`XfaForm::Dynamic`]).
+pub const XFA_DYNAMIC_NOTICE: &str = "This is a dynamic XFA form, and mPDF does not support XFA forms: the fields here are the file's fallback form, not the form its XFA template lays out, so pages and fields only the template holds are missing. Saving keeps the form's XFA data unchanged.";
+
+/// What a document whose form is only a dynamic XFA template is told ([`XfaForm::Placeholder`]).
+pub const XFA_PLACEHOLDER_NOTICE: &str = "This is a dynamic XFA form, and mPDF does not support XFA forms: its pages and fields are in its XFA template, which mPDF does not read, so what you see is the file's placeholder page. Saving keeps the form's XFA data unchanged.";
 
 /// What a document whose form also holds XFA data is told ([`XfaForm::Static`]).
 pub const XFA_STATIC_NOTICE: &str = "This form also holds XFA data, which mPDF does not support: its fields work as an ordinary form, and saving keeps the XFA data unchanged, so a viewer that reads XFA may show the values that data holds rather than what you fill in here.";
 
-/// What `cos`'s XFA form gives, if it has one.
+/// Most decoded bytes of an XFA config packet read.
+const MAX_CONFIG_BYTES: usize = 16 << 20;
+
+/// Whether `cos`'s XFA config packet says the form is static (`dynamicRender` forbidden).
+fn config_says_static(cos: &pdfcraft_cos::Document) -> bool {
+    use pdfcraft_cos::Object;
+    let Some(root) = cos.root() else { return false };
+    let catalog = cos.get(root);
+    let Some(acro) = catalog.as_dict().and_then(|c| c.get(b"AcroForm")).map(|a| cos.resolve(a)) else { return false };
+    let Some(xfa) = acro.as_dict().and_then(|a| a.get(b"XFA")).cloned() else { return false };
+    let packet = match &*cos.resolve(&xfa) {
+        Object::Array(items) => {
+            items.chunks(2).find(|p| p.first().and_then(Object::as_string).is_some_and(|n| n.to_text() == "config")).and_then(|p| p.get(1)).cloned()
+        }
+        Object::Stream(_) => Some(xfa),
+        _ => None,
+    };
+    let bytes = packet.and_then(|p| match &*cos.resolve(&p) {
+        Object::Stream(s) => s.decoded_within(MAX_CONFIG_BYTES).ok(),
+        _ => None,
+    });
+    bytes.is_some_and(|b| pdfcraft_render::xfa_config_says_static(&b))
+}
+
+/// What `cos`'s XFA form gives, if it has one: the same reading as the page inspector's
+/// ([`pdfcraft_render::Xfa`]), with a dynamic form told apart by whether it has fallback fields.
 pub(crate) fn xfa_form_of(cos: &pdfcraft_cos::Document) -> Option<XfaForm> {
-    pdfcraft_forms::xfa::xfa_shape(cos).map(|shape| if shape.strippable() { XfaForm::Static } else { XfaForm::Dynamic })
+    let shape = pdfcraft_forms::xfa::xfa_shape(cos)?;
+    Some(if shape.laid_out || (!shape.needs_rendering && (shape.has_fields || config_says_static(cos))) {
+        XfaForm::Static
+    } else if shape.has_fields {
+        XfaForm::Dynamic
+    } else {
+        XfaForm::Placeholder
+    })
 }
 
 /// The notice for an XFA form of kind `form`.
@@ -33,6 +86,49 @@ pub(crate) fn xfa_notice(form: XfaForm) -> &'static str {
     match form {
         XfaForm::Static => XFA_STATIC_NOTICE,
         XfaForm::Dynamic => XFA_DYNAMIC_NOTICE,
+        XfaForm::Placeholder => XFA_PLACEHOLDER_NOTICE,
+    }
+}
+
+/// What a document with an XFA form of kind `form` is told: the notice; for a static form, the
+/// fields that show something other than the XFA data (flattening or making the form static
+/// keeps only what they show); and what an earlier PdfCraft layout recorded it left out. Only the
+/// datasets packet and the layout's mark are read: no template, no script.
+pub(crate) fn xfa_notes(cos: &pdfcraft_cos::Document, form: XfaForm) -> Vec<String> {
+    let mut out = vec![xfa_notice(form).to_string()];
+    out.extend(differing_note(cos, form));
+    out.extend(pdfcraft_forms::xfa::stored_layout_warnings(cos).into_iter().map(|w| format!("{XFA_LAYOUT_PREFIX}{w}")));
+    out.truncate(MAX_XFA_WARNINGS);
+    out
+}
+
+/// For a static form, the note that some fields show something other than the XFA data holds
+/// for them, which flattening or making the form static would lose for good.
+fn differing_note(cos: &pdfcraft_cos::Document, form: XfaForm) -> Option<String> {
+    if form != XfaForm::Static {
+        return None;
+    }
+    let differing = pdfcraft_forms::xfa::differing_values(cos);
+    (!differing.is_empty()).then(|| {
+        format!(
+            "{XFA_DIFFERING_PREFIX}{} field(s) ({}): flattening the fields or making the form static keeps only what the fields show, and the XFA data's values are lost",
+            differing.len(),
+            pdfcraft_forms::xfa::listed_names(&differing)
+        )
+    })
+}
+
+/// How the note of [`differing_note`] starts.
+const XFA_DIFFERING_PREFIX: &str = "Values differ from the form's XFA data in ";
+
+/// How a warning an earlier layout recorded starts.
+const XFA_LAYOUT_PREFIX: &str = "An earlier layout of this XFA form left out: ";
+
+/// What an opening document is told about its XFA form, if it has one.
+pub(crate) fn opening_xfa_notes(doc: &Document) -> Vec<String> {
+    match doc.editor.as_ref() {
+        Some(e) => xfa_form_of(&e.cos).map(|form| xfa_notes(&e.cos, form)).unwrap_or_default(),
+        None => doc.xfa_form().map(|form| vec![xfa_notice(form).to_string()]).unwrap_or_default(),
     }
 }
 
@@ -49,26 +145,46 @@ pub(crate) fn note_warnings(list: &mut Vec<String>, new: &[String]) {
 }
 
 /// Take the XFA out of `doc` and note what went with it: the packets, the data no field shows,
-/// buttons an earlier layout made that did nothing but run scripts.
-pub(crate) fn strip_xfa(doc: &mut pdfcraft_cos::Document, cx: &mut EditCtx) -> Result<(), EditError> {
-    let r = pdfcraft_forms::xfa::strip(doc).map_err(|e| EditError::Write(e.to_string()))?;
+/// the values the fields showed otherwise (`differing`, when the caller found them before an
+/// edit that removed the fields; else found now), buttons an earlier layout made that did
+/// nothing but run scripts.
+pub(crate) fn strip_xfa(doc: &mut pdfcraft_cos::Document, cx: &mut EditCtx, differing: Option<Vec<String>>) -> Result<(), EditError> {
+    let mut r = pdfcraft_forms::xfa::strip(doc).map_err(|e| EditError::Write(e.to_string()))?;
+    if let Some(differing) = differing {
+        r.differing_fields = differing;
+    }
     cx.xfa_removed.extend(r.notes());
     Ok(())
 }
 
 /// Keep the document's XFA notes in step with its file after an edit: an edit may have taken the
-/// XFA out (flattened, or made static), or an undo put it back.
+/// XFA out (flattened, or made static) or changed what kind of form it is, or an undo put it back.
 pub(crate) fn sync_xfa_state(doc: &mut Document) {
     let Some(cos) = doc.editor.as_ref().map(|e| &e.cos) else { return };
     match xfa_form_of(cos) {
+        // Back after an undo, or another kind now: the notes apply afresh, what a strip said
+        // doesn't. While the kind stays, the notes do (an edit's own note is added after).
         Some(form) => {
-            // Back after an undo: the notice applies again, what the strip said doesn't.
-            doc.xfa_warnings.retain(|w| !w.starts_with(XFA_REMOVED_PREFIX) && w != XFA_STATIC_NOTICE && w != XFA_DYNAMIC_NOTICE);
-            doc.xfa_warnings.insert(0, xfa_notice(form).to_string());
+            if doc.xfa_warnings.first().map(String::as_str) != Some(xfa_notice(form)) {
+                doc.xfa_warnings = xfa_notes(cos, form);
+            } else if form == XfaForm::Static {
+                // Filling a field can make it differ from the XFA data, or agree with it again.
+                doc.xfa_warnings.retain(|w| !w.starts_with(XFA_DIFFERING_PREFIX));
+                if let Some(note) = differing_note(cos, form) {
+                    doc.xfa_warnings.insert(1.min(doc.xfa_warnings.len()), note);
+                }
+            }
         }
         // Only what the strip said stays.
         None => doc.xfa_warnings.retain(|w| w.starts_with(XFA_REMOVED_PREFIX)),
     }
+}
+
+/// Whether `w` is one of the notes this module gives (a notice, what a strip said, a note on the
+/// XFA data or an earlier layout), so a stale one can be told from other warnings.
+pub(crate) fn is_xfa_note(w: &str) -> bool {
+    [XFA_STATIC_NOTICE, XFA_DYNAMIC_NOTICE, XFA_PLACEHOLDER_NOTICE].contains(&w)
+        || [XFA_REMOVED_PREFIX, XFA_DIFFERING_PREFIX, XFA_LAYOUT_PREFIX].iter().any(|p| w.starts_with(p))
 }
 
 /// How the warnings of a strip start, so they can be told from the notice.
@@ -78,7 +194,7 @@ pub(crate) const XFA_REMOVED_PREFIX: &str = "XFA removed: ";
 mod tests {
     use std::sync::Arc;
 
-    use crate::{DocId, Edit, FieldValue, Session, XFA_DYNAMIC_NOTICE, XFA_STATIC_NOTICE, XfaForm};
+    use crate::{DocId, Edit, FieldValue, Session, XFA_DYNAMIC_NOTICE, XFA_PLACEHOLDER_NOTICE, XFA_STATIC_NOTICE, XfaForm};
 
     /// The packets the latest revision of `bytes` lists in its `/XFA` entry, by name, each with
     /// its decoded bytes; empty without XFA.
@@ -112,12 +228,12 @@ mod tests {
         let mut s = Session::new();
         let id = s.open("dynamic.pdf", None, bytes.clone(), None).unwrap();
         let d = s.get(id).unwrap();
-        assert_eq!(d.xfa_form(), Some(XfaForm::Dynamic));
+        assert_eq!(d.xfa_form(), Some(XfaForm::Placeholder));
         assert_eq!(d.info.pages.len(), 1);
         assert!(d.form.is_empty());
         assert!(!d.dirty);
-        assert!(d.info.warnings.iter().any(|w| w == XFA_DYNAMIC_NOTICE), "{:?}", d.info.warnings);
-        assert!(d.xfa_warnings.iter().any(|w| w == XFA_DYNAMIC_NOTICE), "{:?}", d.xfa_warnings);
+        assert!(d.info.warnings.iter().any(|w| w == XFA_PLACEHOLDER_NOTICE), "{:?}", d.info.warnings);
+        assert!(d.xfa_warnings.iter().any(|w| w == XFA_PLACEHOLDER_NOTICE), "{:?}", d.xfa_warnings);
         assert!(s.take_js_output(id).is_empty(), "no script ran");
         assert_eq!(s.save_bytes(id).unwrap(), bytes, "nothing to write");
     }
@@ -132,9 +248,9 @@ mod tests {
         assert!(s.apply(id, Edit::XfaToStatic).is_err(), "only the placeholder page would stay");
         s.apply(id, Edit::Flatten { comments: false, fields: true }).unwrap();
         let d = s.get(id).unwrap();
-        assert_eq!(d.xfa_form(), Some(XfaForm::Dynamic));
+        assert_eq!(d.xfa_form(), Some(XfaForm::Placeholder));
         assert!(d.info.warnings.iter().any(|w| w.contains("The XFA was kept")), "{:?}", d.info.warnings);
-        assert!(d.info.warnings.iter().any(|w| w == XFA_DYNAMIC_NOTICE), "the notice stays: {:?}", d.info.warnings);
+        assert!(d.info.warnings.iter().any(|w| w == XFA_PLACEHOLDER_NOTICE), "the notice stays: {:?}", d.info.warnings);
         for saved in [s.save_bytes(id).unwrap(), s.save_full_bytes(id).unwrap()] {
             assert_eq!(packets(&saved), packets(&bytes));
         }
@@ -229,5 +345,109 @@ mod tests {
         catalog.set(b"AcroForm".to_vec(), pdfcraft_cos::Object::Dict(acro));
         cos.set(root, pdfcraft_cos::Object::Dict(catalog));
         assert!(crate::js::JsRunner::new(&cos, "form.pdf", false).doc_scripts.is_empty());
+    }
+
+    /// A static form without AcroForm fields, its pages alone being the form (Designer's
+    /// `dynamicRender` forbidden), is a static form everywhere: the kind, the notice, and no word
+    /// of a placeholder page. Making it static is refused for what it is: no fields to keep.
+    #[test]
+    fn a_static_form_without_fields_is_static_and_not_a_placeholder() {
+        let bytes = Arc::new(pdfcraft_testkit::xfa::static_form_without_fields());
+        let mut s = Session::new();
+        let id = s.open("designer.pdf", None, bytes.clone(), None).unwrap();
+        let d = s.get(id).unwrap();
+        assert_eq!(d.xfa_form(), Some(XfaForm::Static));
+        assert_eq!(d.info.xfa, Some(pdfcraft_render::Xfa::Static), "the page inspector reads it the same way");
+        assert!(d.info.warnings.iter().any(|w| w == XFA_STATIC_NOTICE), "{:?}", d.info.warnings);
+        assert!(!d.info.warnings.iter().any(|w| w == XFA_PLACEHOLDER_NOTICE || w == XFA_DYNAMIC_NOTICE), "{:?}", d.info.warnings);
+        let e = s.apply(id, Edit::XfaToStatic).unwrap_err().to_string();
+        assert!(e.contains("no AcroForm fields"), "{e}");
+        assert_eq!(s.save_bytes(id).unwrap(), bytes);
+    }
+
+    /// A dynamic form with a fallback AcroForm says its fields are that fallback. Flattening bakes
+    /// the fallback fields in and says how many, and that the template's fields were not; the XFA
+    /// packets stay, and the form is now only its template.
+    #[test]
+    fn flattening_a_dynamic_forms_fallback_fields_says_what_was_baked_and_keeps_the_xfa() {
+        let bytes = Arc::new(pdfcraft_testkit::xfa::dynamic_form_with_fallback("<form1><name>Ada</name></form1>"));
+        let mut s = Session::new().with_clock(|| 1_700_000_000);
+        let id = s.open("dynamic.pdf", None, bytes.clone(), None).unwrap();
+        let d = s.get(id).unwrap();
+        assert_eq!(d.xfa_form(), Some(XfaForm::Dynamic));
+        assert_eq!(d.form.len(), 1);
+        assert!(d.info.warnings.iter().any(|w| w == XFA_DYNAMIC_NOTICE), "{:?}", d.info.warnings);
+        assert!(s.apply(id, Edit::XfaToStatic).unwrap_err().to_string().contains("fallback AcroForm"));
+        s.apply(id, Edit::Flatten { comments: false, fields: true }).unwrap();
+        let d = s.get(id).unwrap();
+        assert!(d.form.is_empty(), "the fallback field was baked in");
+        let w = &d.info.warnings;
+        assert!(w.iter().any(|n| n.contains("1 field(s) of this dynamic form's fallback AcroForm were baked into the pages")), "{w:?}");
+        assert!(!w.iter().any(|n| n.contains("none were baked in")), "{w:?}");
+        assert_eq!(d.xfa_form(), Some(XfaForm::Placeholder));
+        assert!(w.iter().any(|n| n == XFA_PLACEHOLDER_NOTICE) && !w.iter().any(|n| n == XFA_DYNAMIC_NOTICE), "the notice follows the form: {w:?}");
+        for saved in [s.save_bytes(id).unwrap(), s.save_full_bytes(id).unwrap()] {
+            assert_eq!(packets(&saved), packets(&bytes));
+        }
+    }
+
+    /// A static form whose field shows something other than its XFA data says so on opening,
+    /// before anything takes the XFA out, and keeps saying it while the values differ. Making the
+    /// form static then says which field's XFA value went; flattening does too.
+    #[test]
+    fn values_that_differ_from_the_xfa_data_are_warned_about_before_and_after_a_strip() {
+        let bytes = Arc::new(pdfcraft_testkit::xfa::static_form("<form1><page1><name>Ada</name></page1></form1>"));
+        let differs = |s: &Session, id: DocId| {
+            s.get(id)
+                .unwrap()
+                .info
+                .warnings
+                .iter()
+                .filter(|w| w.starts_with("Values differ from the form's XFA data in 1 field(s)") && w.contains(NAME))
+                .count()
+        };
+        let mut s = Session::new().with_clock(|| 1_700_000_000);
+        let id = s.open("static.pdf", None, bytes.clone(), None).unwrap();
+        assert_eq!(differs(&s, id), 1, "{:?}", s.get(id).unwrap().info.warnings);
+        assert!(s.get(id).unwrap().xfa_warnings.iter().any(|w| w.contains("keeps only what the fields show")));
+        s.apply(id, Edit::SetFieldValue { name: NAME.into(), value: FieldValue::Text("Ada".into()) }).unwrap();
+        assert_eq!(differs(&s, id), 0, "the field agrees with the data now: {:?}", s.get(id).unwrap().info.warnings);
+        s.apply(id, Edit::SetFieldValue { name: NAME.into(), value: FieldValue::Text("Grace".into()) }).unwrap();
+        assert_eq!(differs(&s, id), 1, "{:?}", s.get(id).unwrap().info.warnings);
+        s.apply(id, Edit::XfaToStatic).unwrap();
+        let w = &s.get(id).unwrap().info.warnings;
+        assert_eq!(differs(&s, id), 0, "the warning before goes with the XFA: {w:?}");
+        assert!(
+            w.iter().any(|n| n.starts_with("XFA removed: 1 field(s) showed a value other than the one the XFA data held") && n.contains(NAME)),
+            "{w:?}"
+        );
+
+        let id = s.open("again.pdf", None, bytes, None).unwrap();
+        s.apply(id, Edit::Flatten { comments: false, fields: true }).unwrap();
+        let w = &s.get(id).unwrap().info.warnings;
+        assert!(
+            w.iter().any(|n| n.starts_with("XFA removed: 1 field(s) showed a value other than") && n.contains(NAME)),
+            "found before the fields were baked in: {w:?}"
+        );
+    }
+
+    /// A form an earlier PdfCraft laid out opens with what that layout recorded it left out,
+    /// read from its mark alone, beside the notice; taking the XFA out says them as kept for good.
+    #[test]
+    fn a_form_laid_out_earlier_opens_with_the_warnings_its_layout_stored() {
+        let bytes = Arc::new(pdfcraft_testkit::xfa::laid_out_form("", &["an image in the logo field", "rows past 500 in the table"]));
+        let mut s = Session::new().with_clock(|| 1_700_000_000);
+        let id = s.open("laid-out.pdf", None, bytes, None).unwrap();
+        let d = s.get(id).unwrap();
+        assert_eq!(d.xfa_form(), Some(XfaForm::Static));
+        for warned in [&d.info.warnings, &d.xfa_warnings] {
+            assert!(warned.iter().any(|w| w == "An earlier layout of this XFA form left out: an image in the logo field"), "{warned:?}");
+            assert!(warned.iter().any(|w| w == "An earlier layout of this XFA form left out: rows past 500 in the table"), "{warned:?}");
+        }
+        assert!(s.take_js_output(id).is_empty(), "no script ran");
+        s.apply(id, Edit::XfaToStatic).unwrap();
+        let w = &s.get(id).unwrap().info.warnings;
+        assert!(w.iter().any(|n| n == "XFA removed: Kept as laid out: an image in the logo field"), "{w:?}");
+        assert!(!w.iter().any(|n| n.starts_with("An earlier layout")), "{w:?}");
     }
 }

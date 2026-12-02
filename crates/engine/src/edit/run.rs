@@ -1030,15 +1030,29 @@ pub(crate) fn run_edit(doc: &mut pdfcraft_cos::Document, edit: &Edit, cx: &mut E
         }
         Edit::Flatten { comments, fields } => {
             // An XFA form's fields baked into the pages: the XFA goes too, or Adobe's viewers
-            // would lay the form out again from its template over the baked pages. A dynamic
-            // form keeps its XFA: its fields are only in its template, so nothing was baked.
+            // would lay the form out again from its template over the baked pages. A form with
+            // nothing to keep without its XFA (a dynamic form) keeps it: whatever fallback
+            // AcroForm fields it has are baked in, the fields only its template holds are not.
             let shape = (*fields).then(|| pdfcraft_forms::xfa::xfa_shape(doc)).flatten();
+            let strippable = shape.is_some_and(|s| s.strippable());
+            let before = match shape {
+                Some(_) if strippable => (0, Some(pdfcraft_forms::xfa::differing_values(doc))),
+                Some(_) => (pdfcraft_forms::fields(doc).len(), None),
+                None => (0, None),
+            };
             let n = pdfcraft_model::pages(doc).len();
             pdfcraft_edit::flatten(doc, &(0..n).collect::<Vec<_>>(), *comments, *fields)?;
             match shape {
-                Some(shape) if shape.strippable() => strip_xfa(doc, cx)?,
+                Some(_) if strippable => strip_xfa(doc, cx, before.1)?,
                 Some(_) => {
-                    cx.xfa_removed.push("The XFA was kept: this dynamic form's fields are only in its XFA template, so none were baked in".into())
+                    let baked = before.0.saturating_sub(pdfcraft_forms::fields(doc).len());
+                    cx.xfa_removed.push(if baked == 0 {
+                        "The XFA was kept: this form's fields are only in its XFA template, so none were baked in".into()
+                    } else {
+                        format!(
+                            "The XFA was kept: {baked} field(s) of this dynamic form's fallback AcroForm were baked into the pages, but the fields only its XFA template holds were not, and a viewer that reads XFA still lays them out"
+                        )
+                    })
                 }
                 None => {}
             }
@@ -1048,11 +1062,16 @@ pub(crate) fn run_edit(doc: &mut pdfcraft_cos::Document, edit: &Edit, cx: &mut E
                 return Err(EditError::Invalid("this document is not an XFA form".into()));
             };
             if !shape.strippable() {
-                return Err(EditError::Invalid(
-                    "this is a dynamic XFA form: its pages and fields are only in its XFA template, so there is no static form to keep".into(),
-                ));
+                let why = match crate::xfa_form_of(doc) {
+                    Some(crate::XfaForm::Static) => "this XFA form has no AcroForm fields, so making it static would leave no form to fill",
+                    Some(crate::XfaForm::Dynamic) => {
+                        "this is a dynamic XFA form: its fallback AcroForm is not the form its XFA template lays out, so there is no static form to keep"
+                    }
+                    _ => "this is a dynamic XFA form: its pages and fields are only in its XFA template, so there is no static form to keep",
+                };
+                return Err(EditError::Invalid(why.into()));
             }
-            strip_xfa(doc, cx)?;
+            strip_xfa(doc, cx, None)?;
         }
         Edit::FlattenFillSign => {
             let n = pdfcraft_model::pages(doc).len();

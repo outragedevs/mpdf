@@ -305,7 +305,7 @@ pub(crate) fn info(d: &Document) -> Value {
         // XFA forms, which mPDF does not support: "static" (the PDF's own fields work as an
         // ordinary form; the XFA data is kept as it is) or "dynamic" (only the XFA template holds
         // the form, so the file's placeholder page shows).
-        "xfa": d.xfa_form().map(|x| match x { pdfcraft_engine::XfaForm::Static => "static", pdfcraft_engine::XfaForm::Dynamic => "dynamic" }),
+        "xfa": d.xfa_form().map(pdfcraft_engine::XfaForm::name),
         // The notice that XFA is not supported, and what taking the XFA out removed.
         "xfa_warnings": d.xfa_warnings,
         "security": security,

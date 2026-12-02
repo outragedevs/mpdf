@@ -2,9 +2,9 @@
 use super::check_refresh_panic;
 use super::{
     Arc, DocId, Document, Edit, EditCtx, EditError, Label, MAX_UNDO, ObjectKind, OnceLock, RenderPool, SaveOptions, Scope, Session,
-    XFA_DYNAMIC_NOTICE, XFA_REMOVED_PREFIX, XFA_STATIC_NOTICE, carry_verdict_marks, check_permission, comment_list, display_bytes, display_config,
-    guard, info_fields, inspect, js, keys_after, note_warnings, render_threads, run_edit, scan_colours, scope_of, shown_under_redactions,
-    signatures_of, sync_xfa_state, undrawn_notices, uses_scripts, write_incremental,
+    XFA_REMOVED_PREFIX, carry_verdict_marks, check_permission, comment_list, display_bytes, display_config, guard, info_fields, inspect, js,
+    keys_after, note_warnings, render_threads, run_edit, scan_colours, scope_of, shown_under_redactions, signatures_of, sync_xfa_state,
+    undrawn_notices, uses_scripts, write_incremental,
 };
 use crate::{EditNotice, MarkKind, print_preview_layers};
 
@@ -320,13 +320,14 @@ impl Session {
         doc.edit_notices = notices;
         if !cx.xfa_removed.is_empty() {
             let removed: Vec<String> = cx.xfa_removed.iter().map(|n| format!("{XFA_REMOVED_PREFIX}{n}")).collect();
-            // What the strip said replaces what an earlier strip said; the notice stays while the
-            // XFA does (the refresh above already dropped it when it went).
-            doc.xfa_warnings.retain(|w| w.starts_with(XFA_REMOVED_PREFIX) || w == XFA_STATIC_NOTICE || w == XFA_DYNAMIC_NOTICE);
+            // What the strip said replaces what an earlier strip said; the other notes stay while
+            // the XFA does (the refresh above already dropped them when it went).
+            doc.xfa_warnings.retain(|w| !w.starts_with(XFA_REMOVED_PREFIX));
             note_warnings(&mut doc.xfa_warnings, &removed);
-            note_warnings(&mut doc.info.warnings, &removed);
         }
+        // The document's warnings carry the XFA notes as they are now, not as they were.
         let notes = doc.xfa_warnings.clone();
+        doc.info.warnings.retain(|w| !crate::is_xfa_note(w) || notes.contains(w));
         note_warnings(&mut doc.info.warnings, &notes);
         // The field highlight the edit's scripts set is what the next script reads.
         let shown = cx.highlight();
@@ -591,6 +592,8 @@ impl Session {
         doc.signatures = Arc::new(signatures);
         doc.renderer = RenderPool::new(doc.display.clone(), render_threads(), display_config(&doc.config));
         doc.bytes = bytes;
+        // A form edit can make a field differ from the form's XFA data, or agree with it again.
+        sync_xfa_state(doc);
         Ok(())
     }
 

@@ -9,6 +9,10 @@
 
 use pdfcraft_cos::{CosError, Dict, Document, ObjRef, Object};
 
+mod data;
+
+pub use data::differing_values;
+
 /// Private key on fields PdfCraft generated from a template: the template's SOM path.
 pub const SOM_KEY: &[u8] = b"PCSom";
 /// Private key on the AcroForm of a form PdfCraft laid out: what the layout produced.
@@ -90,6 +94,21 @@ pub struct Stripped {
     pub usage_rights: bool,
     /// Private keys removed from field dictionaries (`/PCSom`, `/PCXfaClick`, …).
     pub field_keys: usize,
+    /// Fields whose value differed from what the XFA data held for them ([`differing_values`]):
+    /// the data's value went with the packets, the field keeps what it showed.
+    pub differing_fields: Vec<String>,
+}
+
+/// Most field names a note lists before it only counts the rest.
+const MAX_NAMES_LISTED: usize = 5;
+
+/// `names` for a note: the first few, then how many more.
+pub fn listed_names(names: &[String]) -> String {
+    let shown = names.iter().take(MAX_NAMES_LISTED).map(String::as_str).collect::<Vec<_>>().join(", ");
+    match names.len().saturating_sub(MAX_NAMES_LISTED) {
+        0 => shown,
+        more => format!("{shown} and {more} more"),
+    }
 }
 
 impl Stripped {
@@ -99,6 +118,13 @@ impl Stripped {
         if !self.packets.is_empty() {
             out.push(format!("The XFA was taken out of the form: its {} packet(s) are gone from the saved file", self.packets.join(", ")));
             out.push("Data the XFA packets held that no field shows is gone with them".into());
+        }
+        if !self.differing_fields.is_empty() {
+            out.push(format!(
+                "{} field(s) showed a value other than the one the XFA data held, and the XFA data's value is gone: {}",
+                self.differing_fields.len(),
+                listed_names(&self.differing_fields)
+            ));
         }
         if self.script_buttons + self.image_fields > 0 {
             out.push(format!("{} button(s) that ran XFA scripts and {} image field(s) do nothing now", self.script_buttons, self.image_fields));
@@ -128,6 +154,7 @@ pub fn strip(doc: &mut Document) -> Result<Stripped, CosError> {
     let Some(mut acro) = doc.resolve(&acro_obj).as_dict().cloned() else { return Ok(out) };
     let Some(xfa) = acro.get(b"XFA").cloned() else { return Ok(out) };
     out.layout_warnings = layout_warnings(doc, &acro);
+    out.differing_fields = differing_values(doc);
     let mut streams: Vec<ObjRef> = Vec::new();
     match &*doc.resolve(&xfa) {
         Object::Array(items) => {
@@ -214,6 +241,15 @@ pub fn strip(doc: &mut Document) -> Result<Stripped, CosError> {
     }
     doc.require_full_save();
     Ok(out)
+}
+
+/// The warnings an earlier PdfCraft layout recorded in its mark on the AcroForm (what it left
+/// out: pictures, rows past a cap), at most [`MAX_LAYOUT_WARNINGS`]. Only the mark is read.
+pub fn stored_layout_warnings(doc: &Document) -> Vec<String> {
+    let Some(root) = doc.root() else { return Vec::new() };
+    let catalog = doc.get(root);
+    let Some(acro) = catalog.as_dict().and_then(|c| c.get(b"AcroForm")).map(|a| doc.resolve(a)) else { return Vec::new() };
+    acro.as_dict().map(|acro| layout_warnings(doc, acro)).unwrap_or_default()
 }
 
 /// The warnings an earlier layout recorded in its mark on the AcroForm, if any.

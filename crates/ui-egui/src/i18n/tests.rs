@@ -1654,7 +1654,7 @@ fn the_forks_own_strings_are_in_german() {
 fn the_xfa_notices_are_in_german() {
     let bar = include_str!("../canvas/bars.rs");
     let said: Vec<_> = LOCAL_DE.iter().filter(|(english, _)| english.contains("XFA")).collect();
-    assert_eq!(said.len(), 2);
+    assert_eq!(said.len(), 3);
     for (english, german) in said {
         assert!(bar.contains(&format!("tl!(\"{english}\")")), "the bar shows another text than the one translated: {english}");
         assert!(german.contains("XFA") && german.contains("mPDF"), "{german}");

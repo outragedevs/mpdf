@@ -68,7 +68,12 @@ pub(crate) fn info(args: &[String]) -> Result<(), CliError> {
         "pdfa": declared.pdfa.as_ref().map(|(part, conformance)| format!("PDF/A-{part}{}", conformance.to_lowercase())),
         "pdfua": declared.pdfua,
         "output_intents": declared.output_intents,
-        "xfa": info.xfa.map(|x| match x { pdfcraft_render::Xfa::Static => "static", pdfcraft_render::Xfa::Dynamic => "dynamic" }),
+        // The app's own reading (static, dynamic or placeholder) when it opens the file, so the
+        // kind agrees with the warning; the page inspector's otherwise.
+        "xfa": match opened {
+            Some(d) => d.xfa_form().map(pdfcraft_engine::XfaForm::name),
+            None => info.xfa.map(|x| match x { pdfcraft_render::Xfa::Static => "static", pdfcraft_render::Xfa::Dynamic => "dynamic" }),
+        },
         "bookmarks": info.outline.len(), "annotations": info.annotations.len(), "fields": info.fields.len(),
         "links": info.links.len(), "layers": info.layers.len(), "attachments": info.attachments.len(),
         "transitions": info.transitions.len(),
