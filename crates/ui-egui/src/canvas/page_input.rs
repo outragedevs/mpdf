@@ -394,9 +394,9 @@ fn tool_input(
             date_text,
         };
         match crate::fill_sign::page_input(cx, input, free, view) {
-            Some(crate::fill_sign::FillAction::Edit(e)) => view.pending_edit = Some(*e),
+            Some(crate::fill_sign::FillAction::Edit(e)) => crate::canvas::queue(&mut view.pending_edit, *e),
             Some(crate::fill_sign::FillAction::Signature(e)) => {
-                view.pending_edit = Some(*e);
+                crate::canvas::queue(&mut view.pending_edit, *e);
                 view.fill_signature_page = Some(i);
             }
             Some(crate::fill_sign::FillAction::CreateSignature) => frame.out.open_signature = true,

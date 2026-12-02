@@ -535,7 +535,8 @@ pub(super) fn selection_actions(
                     author: prefs.author.clone(),
                 })
             });
-            view.pending_edit = view.selection_marks_edit(edits.collect(), selection.head_page());
+            let edit = view.selection_marks_edit(edits.collect(), selection.head_page());
+            crate::canvas::queue(&mut view.pending_edit, edit);
         }
         // Copy is dispatched through the app after the view borrow ends.
         SelectionAction::Copy => {}

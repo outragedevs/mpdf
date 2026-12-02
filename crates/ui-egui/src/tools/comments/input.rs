@@ -62,7 +62,7 @@ pub(crate) fn page_input(ui: &egui::Ui, resp: &egui::Response, cx: &PageCx<'_>, 
                 }
             }
             cv.gesture = None;
-            view.pending_edit = Some(Edit::PasteComments { xfdf, page: cx.page, offset: Some(offset) });
+            crate::canvas::queue(&mut view.pending_edit, Edit::PasteComments { xfdf, page: cx.page, offset: Some(offset) });
         }
         return true;
     }
@@ -352,7 +352,10 @@ fn select_input(
         // text is the comment itself, is edited in place.
         if has_popup(a) {
             if !a.popup.is_some_and(|p| p.open) {
-                view.pending_edit = Some(Edit::SetAnnotationPopup { page: cx.page, index: a.index, rect: None, open: Some(true) });
+                crate::canvas::queue(
+                    &mut view.pending_edit,
+                    Edit::SetAnnotationPopup { page: cx.page, index: a.index, rect: None, open: Some(true) },
+                );
             }
             return true;
         }
@@ -380,7 +383,10 @@ fn finish_select_gesture(ui: &egui::Ui, cx: &PageCx<'_>, view: &mut DocView, p: 
                 // A callout dragged by its text box moves the box alone: its arrow point stays.
                 if let Some(a) = cx.get(index).filter(|a| moves_box_only(cx, a, from)) {
                     let f = frame(a, cx.rotation()).map(f64::from);
-                    view.pending_edit = Some(Edit::ResizeAnnotation { page, index, rect: [f[0] + dx, f[1] + dy, f[2] + dx, f[3] + dy] });
+                    crate::canvas::queue(
+                        &mut view.pending_edit,
+                        Edit::ResizeAnnotation { page, index, rect: [f[0] + dx, f[1] + dy, f[2] + dx, f[3] + dy] },
+                    );
                     return;
                 }
                 // The other selected comments on this page (not text markup or a Replace Text
@@ -393,12 +399,15 @@ fn finish_select_gesture(ui: &egui::Ui, cx: &PageCx<'_>, view: &mut DocView, p: 
                     .filter(|(p, i)| *p == page && *i != index && cx.get(*i).is_some_and(|a| !on_text(a) && !a.locked))
                     .map(|(_, i)| *i)
                     .collect();
-                view.pending_edit = Some(if others.is_empty() {
-                    Edit::MoveAnnotation { page, index, dx, dy }
-                } else {
-                    let edits = std::iter::once(index).chain(others).map(|index| Edit::MoveAnnotation { page, index, dx, dy }).collect();
-                    Edit::Batch { label: tl!("Move comments").to_owned(), edits }
-                });
+                crate::canvas::queue(
+                    &mut view.pending_edit,
+                    if others.is_empty() {
+                        Edit::MoveAnnotation { page, index, dx, dy }
+                    } else {
+                        let edits = std::iter::once(index).chain(others).map(|index| Edit::MoveAnnotation { page, index, dx, dy }).collect();
+                        Edit::Batch { label: tl!("Move comments").to_owned(), edits }
+                    },
+                );
             }
         }
         Some(Gesture::Resize { page, index, handle, from, aspect_ratio }) if page == cx.page => {
@@ -409,7 +418,7 @@ fn finish_select_gesture(ui: &egui::Ui, cx: &PageCx<'_>, view: &mut DocView, p: 
                 let r = resized(from_rect, handle, p - from, corner_ratio(from_rect, aspect_ratio, shift));
                 let rect = a.rect_for_shown(cx.rect_to_user(r), cx.rotation());
                 if r.width() >= 4.0 && r.height() >= 4.0 {
-                    view.pending_edit = Some(Edit::ResizeAnnotation { page, index, rect });
+                    crate::canvas::queue(&mut view.pending_edit, Edit::ResizeAnnotation { page, index, rect });
                 }
             }
         }
@@ -418,7 +427,10 @@ fn finish_select_gesture(ui: &egui::Ui, cx: &PageCx<'_>, view: &mut DocView, p: 
             let shift = ui.input(|i| i.modifiers.shift);
             let moved = points.get(point).is_some_and(|q| cx.to_screen(*q).distance(p) >= 2.0);
             if moved && let Some(a) = cx.get(index) {
-                view.pending_edit = Some(Edit::ReshapeAnnotation { page, index, points: reshape_for(a, &points, point, cx.to_user(p), shift) });
+                crate::canvas::queue(
+                    &mut view.pending_edit,
+                    Edit::ReshapeAnnotation { page, index, points: reshape_for(a, &points, point, cx.to_user(p), shift) },
+                );
             }
         }
         _ => {}
@@ -459,7 +471,8 @@ pub(crate) fn page_after_text(resp: &egui::Response, cx: &PageCx<'_>, view: &mut
                 author: cx.prefs.author.clone(),
             })
         });
-        view.pending_edit = view.selection_marks_edit(edits.collect(), head);
+        let edit = view.selection_marks_edit(edits.collect(), head);
+        crate::canvas::queue(&mut view.pending_edit, edit);
     }
 }
 
@@ -526,11 +539,11 @@ impl Gestures<'_> {
         {
             cv.gesture = None;
             if tool == CommentTool::Eraser {
-                view.pending_edit = erase(cx, &points);
+                crate::canvas::queue(&mut view.pending_edit, erase(cx, &points));
             } else if let Some(shape) = drawn_shape(tool, &points) {
                 let now = ui.input(|i| i.time);
                 cv.settle(now, page, tool, &points);
-                view.pending_edit = Some(new_comment(cx, tool, shape, String::new()));
+                crate::canvas::queue(&mut view.pending_edit, new_comment(cx, tool, shape, String::new()));
             }
         }
         // A quick press/release does not start an egui drag, but Acrobat's Draw tool treats
@@ -545,7 +558,7 @@ impl Gestures<'_> {
             cv.select(None);
             let now = ui.input(|i| i.time);
             cv.settle(now, cx.page, tool, &[cx.to_user(p)]);
-            view.pending_edit = Some(new_comment(cx, tool, shape, String::new()));
+            crate::canvas::queue(&mut view.pending_edit, new_comment(cx, tool, shape, String::new()));
         }
         true
     }
@@ -596,7 +609,7 @@ impl Gestures<'_> {
                         let pts = std::mem::take(points);
                         cv.gesture = None;
                         if let Some(shape) = drawn_shape(tool, &pts) {
-                            view.pending_edit = Some(new_comment(cx, tool, shape, String::new()));
+                            crate::canvas::queue(&mut view.pending_edit, new_comment(cx, tool, shape, String::new()));
                         }
                         return true;
                     }
@@ -617,7 +630,7 @@ impl Gestures<'_> {
         {
             cv.gesture = None;
             if let Some(shape) = drawn_shape(tool, &points) {
-                view.pending_edit = Some(new_comment(cx, tool, shape, String::new()));
+                crate::canvas::queue(&mut view.pending_edit, new_comment(cx, tool, shape, String::new()));
             }
         }
         true
@@ -774,7 +787,7 @@ pub(crate) fn keys(ctx: &egui::Context, keys: PageKeys, view: &mut DocView, info
         }
     }
     if allowed && cv.selected.is_some() && (keys.pressed(ctx, egui::Key::Delete) || keys.pressed(ctx, egui::Key::Backspace)) {
-        view.pending_edit = delete_selected(cv, info);
+        crate::canvas::queue(&mut view.pending_edit, delete_selected(cv, info));
     }
 }
 
@@ -860,14 +873,17 @@ pub(crate) fn nudge_keys(ctx: &egui::Context, keys: PageKeys, view: &mut DocView
                 indices.push(other_index);
             }
         }
-        view.pending_edit = Some(if indices.len() == 1 {
-            Edit::MoveAnnotation { page, index, dx, dy }
-        } else {
-            Edit::Batch {
-                label: tl!("Move comments").to_owned(),
-                edits: indices.into_iter().map(|index| Edit::MoveAnnotation { page, index, dx, dy }).collect(),
-            }
-        });
+        crate::canvas::queue(
+            &mut view.pending_edit,
+            if indices.len() == 1 {
+                Edit::MoveAnnotation { page, index, dx, dy }
+            } else {
+                Edit::Batch {
+                    label: tl!("Move comments").to_owned(),
+                    edits: indices.into_iter().map(|index| Edit::MoveAnnotation { page, index, dx, dy }).collect(),
+                }
+            },
+        );
     }
 }
 

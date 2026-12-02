@@ -475,10 +475,10 @@ fn apply_crop_mode(view: &mut DocView, image: &pdfcraft_engine::PageImage) {
     let (page, index) = (s.page, s.index);
     if same_rect(keep, image.rect) {
         if image.has_editor_crop() {
-            view.pending_edit = Some(Edit::EditPageImage { page, index, change: pdfcraft_engine::ImageEdit::RemoveCrop });
+            crate::canvas::queue(&mut view.pending_edit, Edit::EditPageImage { page, index, change: pdfcraft_engine::ImageEdit::RemoveCrop });
         }
     } else if image.visible_rect != Some(keep) {
-        view.pending_edit = Some(Edit::EditPageImage { page, index, change: pdfcraft_engine::ImageEdit::Crop(keep) });
+        crate::canvas::queue(&mut view.pending_edit, Edit::EditPageImage { page, index, change: pdfcraft_engine::ImageEdit::Crop(keep) });
     }
 }
 
@@ -526,7 +526,7 @@ pub(crate) fn picture_keys(ctx: &egui::Context, keys: PageKeys, view: &mut DocVi
         // Added content's selection follows the picture's (`content_ui::sync_image_selection`), and
         // goes with it: once the picture is gone it would be the next added item's.
         view.content.selected = None;
-        view.pending_edit = Some(Edit::EditPageImage { page, index, change: pdfcraft_engine::ImageEdit::Delete });
+        crate::canvas::queue(&mut view.pending_edit, Edit::EditPageImage { page, index, change: pdfcraft_engine::ImageEdit::Delete });
     }
 }
 
@@ -1008,10 +1008,16 @@ pub(crate) fn image_input(cx: &ImageCx<'_>, images: &[pdfcraft_engine::PageImage
                     if matches!(drag.target, DragTarget::Move) {
                         let (dx, dy) = (px - sx, py - sy);
                         let new_rect = [image.rect[0] + dx, image.rect[1] + dy, image.rect[2] + dx, image.rect[3] + dy];
-                        view.pending_edit = Some(Edit::EditPageImage { page, index: i, change: pdfcraft_engine::ImageEdit::Move(new_rect) });
+                        crate::canvas::queue(
+                            &mut view.pending_edit,
+                            Edit::EditPageImage { page, index: i, change: pdfcraft_engine::ImageEdit::Move(new_rect) },
+                        );
                     } else if let Some(inv) = Matrix(drag.initial_matrix).invert() {
                         let t = inv.then(&m_new);
-                        view.pending_edit = Some(Edit::EditPageImage { page, index: i, change: pdfcraft_engine::ImageEdit::Transform(t.0) });
+                        crate::canvas::queue(
+                            &mut view.pending_edit,
+                            Edit::EditPageImage { page, index: i, change: pdfcraft_engine::ImageEdit::Transform(t.0) },
+                        );
                     }
                 }
             }
@@ -1039,7 +1045,7 @@ pub(crate) fn image_input(cx: &ImageCx<'_>, images: &[pdfcraft_engine::PageImage
             (_, Some((_, at))) => {
                 let (x, y) = screen_to_user(xf, info, page, at);
                 view.image_selection = None;
-                view.pending_edit = Some(Edit::PrepareText { page });
+                crate::canvas::queue(&mut view.pending_edit, Edit::PrepareText { page });
                 view.grouped_text_click = Some((page, [x, y]));
             }
             (Some(index), None) => view.image_selection = Some(ImageSelection::at(page, index)),
@@ -1112,10 +1118,10 @@ pub(crate) fn image_context_menu(
             s.crop = Some(CropMode::new(img.visible_rect.unwrap_or(img.rect)));
         }
         if icon(ui, "rotate-ccw", tl!("Rotate Counterclockwise")) {
-            view.pending_edit = edit(E::Rotate(3));
+            crate::canvas::queue(&mut view.pending_edit, edit(E::Rotate(3)));
         }
         if icon(ui, "rotate-cw", tl!("Rotate Clockwise")) {
-            view.pending_edit = edit(E::Rotate(1));
+            crate::canvas::queue(&mut view.pending_edit, edit(E::Rotate(1)));
         }
     });
 
@@ -1134,13 +1140,13 @@ pub(crate) fn image_context_menu(
     ui.separator();
 
     if raster && img.has_editor_crop() && item(ui, true, tl!("Remove crop")) {
-        view.pending_edit = edit(E::RemoveCrop);
+        crate::canvas::queue(&mut view.pending_edit, edit(E::RemoveCrop));
     }
     if item(ui, true, tl!("Flip horizontal")) {
-        view.pending_edit = edit(E::Flip { horizontal: flip_user_axis(true, rotation) });
+        crate::canvas::queue(&mut view.pending_edit, edit(E::Flip { horizontal: flip_user_axis(true, rotation) }));
     }
     if item(ui, true, tl!("Flip vertical")) {
-        view.pending_edit = edit(E::Flip { horizontal: flip_user_axis(false, rotation) });
+        crate::canvas::queue(&mut view.pending_edit, edit(E::Flip { horizontal: flip_user_axis(false, rotation) }));
     }
 
     ui.menu_button(tl!("Arrange image"), |ui| {
@@ -1152,7 +1158,7 @@ pub(crate) fn image_context_menu(
             (A::SendBackward, tl!("Send backward")),
         ] {
             if item(ui, true, label) {
-                view.pending_edit = edit(E::Arrange(order));
+                crate::canvas::queue(&mut view.pending_edit, edit(E::Arrange(order)));
             }
         }
     });
@@ -1161,7 +1167,7 @@ pub(crate) fn image_context_menu(
     // one (#2964, #3005).
     if img.is_form && item(ui, true, tl!("Ungroup")) {
         view.image_selection = None;
-        view.pending_edit = edit(E::Ungroup);
+        crate::canvas::queue(&mut view.pending_edit, edit(E::Ungroup));
     }
     if item(ui, raster, tl!("Replace image")) {
         *action = Some(ImageAction::Replace(page, hit));
@@ -1192,7 +1198,7 @@ pub(crate) fn image_context_menu(
 
     if item(ui, true, tl!("Delete")) {
         view.image_selection = None;
-        view.pending_edit = edit(E::Delete);
+        crate::canvas::queue(&mut view.pending_edit, edit(E::Delete));
     }
 }
 

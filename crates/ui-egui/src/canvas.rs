@@ -62,6 +62,7 @@ use cache::{
 use cache::{OLD_TILES, PageTex, STALE_TAG, TEXT_TAG, TILE_BYTES, scale_tag, tag_scale, texture_bytes, tile_side};
 pub use find::Find;
 use find::find_bar;
+pub(crate) use follow::NOT_DONE;
 pub(crate) use navigation::shortcuts;
 pub(crate) use organize::drop_gap;
 #[cfg(test)]
@@ -71,7 +72,7 @@ use organize::organize_grid;
 use organize::sharp_enough;
 pub(crate) use page_input::PageToolContext;
 use page_input::{PageInput, cancel_on_escape, page_overlays, page_tool_input, text_layer};
-pub(crate) use queue::{QUEUED, all_queued, queue, queue_of, queued_count, single_edits, take_queued};
+pub(crate) use queue::{all_queued, queue, queue_of, single_edits, take_queued, waiting};
 use selection::{Selection, Span, click_unit, selection_actions, start_selection_drag};
 pub(crate) use selection::{TextSpan, ToolMarks};
 pub use xform::PageXform;
@@ -696,6 +697,9 @@ pub struct DocView {
     select_anchor: Option<usize>,
     /// An edit requested by the view (organize toolbar, keys), applied by the app this frame.
     pub pending_edit: Option<Edit>,
+    /// Text typed was set aside, as its field is gone or is another now, since this was last
+    /// looked at: what would go on without it stops.
+    pub(crate) typing_lost: bool,
     /// Edit text: the lines per page (with the document generation they were read at), and the
     /// line being edited.
     pub(crate) edit_lines: HashMap<usize, (u64, Vec<pdfcraft_engine::TextBlock>)>,
@@ -1158,6 +1162,7 @@ impl DocView {
             select_anchor: None,
             organize_range: Default::default(),
             pending_edit: None,
+            typing_lost: false,
             edit_lines: HashMap::new(),
             grouped_text_click: None,
             line_editor: None,
@@ -1845,12 +1850,12 @@ fn draw_page(ui: &mut egui::Ui, view: &mut DocView, frame: &mut PageFrame<'_>, i
     let painter = ui.painter();
     let preview_target = (matches!(tool, QuickTool::Select | QuickTool::Fill(_)) && !comments_hidden).then_some(view.comments.selected).flatten();
     view.signature_drag.prepare(ui.ctx(), doc, preview_target, scale);
-    view.signature_drag.paint(painter, &pcx, &view.comments, view.pending_edit.as_ref());
+    view.signature_drag.paint(painter, &pcx, &view.comments, waiting(&view.pending_edit).last());
     // Any other comment being moved: drawn where it goes, over the page that still shows it
     // where it was.
     let stale = view.signature_drag.moving_page().is_some_and(|p| view.page_out_of_date(p));
-    view.signature_drag.prepare_move(ui.ctx(), doc, &view.comments, view.pending_edit.as_ref(), stale, scale);
-    view.signature_drag.paint_move(painter, &pcx, &view.comments, view.pending_edit.as_ref());
+    view.signature_drag.prepare_move(ui.ctx(), doc, &view.comments, waiting(&view.pending_edit).last(), stale, scale);
+    view.signature_drag.paint_move(painter, &pcx, &view.comments, waiting(&view.pending_edit).last());
 
     // Any press on the page ends Select All of the document: text read or not, any tool,
     // on a link too.
@@ -2146,7 +2151,7 @@ fn draw_pages(
                 let anchor = (name.clone(), wi);
                 let mut pick = |ui: &mut egui::Ui, op: A, label: &str| {
                     if ui.add_enabled(can_modify, egui::Button::new(tl!(label))).clicked() {
-                        view.pending_edit = crate::prepare::arrange(form, &anchor, &others, op);
+                        crate::canvas::queue(&mut view.pending_edit, crate::prepare::arrange(form, &anchor, &others, op));
                         ui.close();
                     }
                 };
@@ -2180,7 +2185,8 @@ fn draw_pages(
             ui.separator();
             let delete = if view.prepare.also.is_empty() { "Delete" } else { "Delete selected fields" };
             if ui.add_enabled(can_modify, egui::Button::new(tl!(delete))).clicked() {
-                view.pending_edit = crate::prepare::delete_selected(view);
+                let edit = crate::prepare::delete_selected(view);
+                queue(&mut view.pending_edit, edit);
                 ui.close();
             }
             return;
@@ -2193,14 +2199,14 @@ fn draw_pages(
                 ui.close();
             }
             if ui.add_enabled(can_modify, egui::Button::new(tl!("Delete"))).clicked() {
-                view.pending_edit = Some(Edit::DeleteLink { page, index });
+                crate::canvas::queue(&mut view.pending_edit, Edit::DeleteLink { page, index });
                 view.links.selected = None;
                 view.links.context = None;
                 ui.close();
             }
             ui.separator();
             if ui.add_enabled(can_modify, egui::Button::new(tl!("Remove all links"))).clicked() {
-                view.pending_edit = Some(Edit::RemoveLinks { pages: None });
+                crate::canvas::queue(&mut view.pending_edit, Edit::RemoveLinks { pages: None });
                 view.links.selected = None;
                 view.links.context = None;
                 ui.close();
@@ -2912,17 +2918,15 @@ fn frame_overlays(ui: &mut egui::Ui, view: &mut DocView, env: &PageEnv<'_>, prim
     if tool == QuickTool::EnhanceCamera {
         crate::camera_ui::bar(ui.ctx(), view, avail, t, can_modify);
     }
-    if let Some(e) = comments::composer(ui.ctx(), keys, view, info, prefs) {
-        queue(&mut view.pending_edit, e);
-    }
-    if let Some(e) = comments::popups(ui.ctx(), view, info, prefs, comments_hidden, allowed) {
-        // A click on the composer's Post also takes the focus from a pop-up's box, saving what
-        // was typed there: both edits land in this frame, so both are kept, in one batch.
-        view.pending_edit = Some(match view.pending_edit.take() {
-            Some(first) => Edit::Batch { label: "Edit comment".into(), edits: vec![first, e] },
-            None => e,
-        });
-    }
+    let posted = comments::composer(ui.ctx(), keys, view, info, prefs);
+    let typed = comments::popups(ui.ctx(), view, info, prefs, comments_hidden, allowed);
+    // A click on the composer's Post also takes the focus from a pop-up's box, saving what was
+    // typed there: both edits land in this frame, so both are kept, in one batch.
+    let edit = match (posted, typed) {
+        (Some(first), Some(e)) => Some(Edit::Batch { label: "Edit comment".into(), edits: vec![first, e] }),
+        (posted, typed) => posted.or(typed),
+    };
+    queue(&mut view.pending_edit, edit);
     if let Some(e) = crate::edit_text_ui::overlay(ui.ctx(), keys, view, info) {
         queue(&mut view.pending_edit, e);
     }
@@ -3600,7 +3604,7 @@ pub fn document_area(app: &mut PdfCraftApp, index: usize, ui: &mut egui::Ui) {
     }
     let form_notice = view.forms.notice.take();
     // One crop, then back to selecting (as Acrobat does).
-    let cropped = view.pending_edit.as_ref().is_some_and(|e| matches!(e, pdfcraft_engine::Edit::SetPageBox { .. }));
+    let cropped = waiting(&view.pending_edit).iter().any(|e| matches!(e, pdfcraft_engine::Edit::SetPageBox { .. }));
     let mut tool = app.quick_tool;
     comments::keys(ui.ctx(), keys, view, info, &mut tool, allowed);
     if preparing {
@@ -3634,7 +3638,7 @@ pub fn document_area(app: &mut PdfCraftApp, index: usize, ui: &mut egui::Ui) {
     }
     let field_props = field_props.then(|| view.prepare.selected.clone()).flatten();
     match canvas_action {
-        Some(comments::CanvasAction::Edit(e)) => view.pending_edit = Some(*e),
+        Some(comments::CanvasAction::Edit(e)) => crate::canvas::queue(&mut view.pending_edit, *e),
         // `choose_right_panel` would borrow all of `app` while `view` is held; same effect.
         Some(comments::CanvasAction::OpenComments) => {
             app.right = Some(RightPanel::Comments);

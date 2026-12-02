@@ -480,7 +480,7 @@ fn finish(state: &mut MeasureView, pending: &mut Option<Edit>, doc: &Document, p
         return;
     }
     if let Some(scale) = state.scale.clone() {
-        *pending = Some(Edit::AddMeasurement(NewMeasurement {
+        let edit = Edit::AddMeasurement(NewMeasurement {
             page,
             kind: tool.kind(),
             points: state.points.clone(),
@@ -488,7 +488,8 @@ fn finish(state: &mut MeasureView, pending: &mut Option<Edit>, doc: &Document, p
             style: Style { color: [0.0, 0.47, 0.84], ..Style::default() },
             label: state.label.clone(),
             author: author.into(),
-        }));
+        });
+        crate::canvas::queue(pending, edit);
         state.cancel();
     }
 }
@@ -675,12 +676,13 @@ fn panel_body(app: &mut PdfCraftApp, ui: &mut egui::Ui, _t: &Tokens) {
                 let [x, y, w, h] = if state.whole_page { [0.0, 0.0, f64::from(info.width), f64::from(info.height)] } else { state.rect };
                 let a = info.view_to_user(x as f32, y as f32);
                 let b = info.view_to_user((x + w) as f32, (y + h) as f32);
-                app.views[index].pending_edit = Some(Edit::SetMeasurementScale {
+                let edit = Edit::SetMeasurementScale {
                     page,
                     bbox: [f64::from(a[0].min(b[0])), f64::from(a[1].min(b[1])), f64::from(a[0].max(b[0])), f64::from(a[1].max(b[1]))],
                     name: state.name.clone(),
                     scale,
-                });
+                };
+                crate::canvas::queue(&mut app.views[index].pending_edit, edit);
             }
             Err(e) => state.error = Some(e.to_string()),
         }

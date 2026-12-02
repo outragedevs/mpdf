@@ -648,8 +648,8 @@ const LOCAL_DE: &[(&str, &str)] = &[
         "Die Zeichnung wurde nicht fertiggestellt: Ihre Seite wurde entfernt oder ließ sich nicht mehr eindeutig zuordnen.",
     ),
     (
-        "The document's pages changed before this could be done. Please do it again.",
-        "Die Seiten des Dokuments haben sich geändert, bevor dies ausgeführt werden konnte. Bitte führen Sie es erneut aus.",
+        "The document changed before this could be done. Please do it again.",
+        "Das Dokument hat sich geändert, bevor dies ausgeführt werden konnte. Bitte führen Sie es erneut aus.",
     ),
     ("Copy text", "Text kopieren"),
     ("the document has no file yet: save it first", "das Dokument hat noch keine Datei: Speichern Sie es zuerst"),

@@ -155,7 +155,7 @@ impl PdfCraftApp {
             && view.content.selected.is_some()
             && view.content.draft.is_none()
             && !(self.quick_tool == QuickTool::EditText && view.image_selection.is_some())
-            && !matches!(view.pending_edit.as_ref(), Some(pdfcraft_engine::Edit::EditPageImage { .. }));
+            && !canvas::waiting(&view.pending_edit).iter().any(|e| matches!(e, pdfcraft_engine::Edit::EditPageImage { .. }));
         let measuring =
             matches!(self.quick_tool, QuickTool::Measure(_)) && !view.measure.points.is_empty() && doc.is_some_and(|d| d.allows_annotation());
         view.escape_ends_page_work()

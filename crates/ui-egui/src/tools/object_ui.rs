@@ -340,7 +340,7 @@ pub(crate) fn page_input(cx: PageToolContext<'_>, press: PagePress, view: &mut D
     {
         let deleted = cx.keys.take(ui.ctx(), egui::Key::Delete) || cx.keys.take(ui.ctx(), egui::Key::Backspace);
         if deleted {
-            view.pending_edit = Edit::delete_objects(page, view.objects.selected.iter().map(|o| o.target).collect());
+            crate::canvas::queue(&mut view.pending_edit, Edit::delete_objects(page, view.objects.selected.iter().map(|o| o.target).collect()));
             return true;
         }
     }
@@ -395,7 +395,7 @@ fn input(s: &mut ObjectSelection, cx: PageToolContext<'_>, press: PagePress, vie
             } else if gesture.start.distance(gesture.now) > 3.0 && view.pending_edit.is_none() {
                 let (a, b) = (xf.screen_to_view(gesture.start), xf.screen_to_view(gesture.now));
                 match doc.object_move_offset(page, [f64::from(b.0 - a.0), f64::from(b.1 - a.1)]) {
-                    Ok(offset) => view.pending_edit = Some(s.move_by(page, offset)),
+                    Ok(offset) => crate::canvas::queue(&mut view.pending_edit, s.move_by(page, offset)),
                     Err(_) => s.notice = Some(tl!("These objects could not be moved. Select them again and try a smaller move.").into()),
                 }
             }
@@ -529,12 +529,12 @@ pub(crate) fn nudge_keys(ctx: &egui::Context, keys: PageKeys, view: &mut DocView
     let delta = unit(egui::vec2(1.0, 0.0)) * step.x + unit(egui::vec2(0.0, 1.0)) * step.y;
     let Ok(offset) = doc.object_move_offset(page, [f64::from(delta.x), f64::from(delta.y)]) else { return };
     if objects.is_some() {
-        view.pending_edit = Some(view.objects.move_by(page, offset));
+        crate::canvas::queue(&mut view.pending_edit, view.objects.move_by(page, offset));
     } else if let Some((page, index)) = image
         && let Some(r) = doc.page_images(page).get(index).map(|im| im.rect)
     {
         let rect = [r[0] + offset[0], r[1] + offset[1], r[2] + offset[0], r[3] + offset[1]];
-        view.pending_edit = Some(Edit::EditPageImage { page, index, change: pdfcraft_engine::ImageEdit::Move(rect) });
+        crate::canvas::queue(&mut view.pending_edit, Edit::EditPageImage { page, index, change: pdfcraft_engine::ImageEdit::Move(rect) });
     }
 }
 
@@ -552,7 +552,7 @@ pub(crate) fn delete_keys(ctx: &egui::Context, keys: PageKeys, view: &mut DocVie
     }
     // The selection stays until the edit applies: `prepare` clears it when the document changes,
     // and a refused delete (text used as a clipping path) leaves it selected.
-    view.pending_edit = Edit::delete_objects(page, view.objects.selected.iter().map(|o| o.target).collect());
+    crate::canvas::queue(&mut view.pending_edit, Edit::delete_objects(page, view.objects.selected.iter().map(|o| o.target).collect()));
 }
 
 pub(crate) fn paint(painter: &egui::Painter, xf: &PageXform, page: usize, info: &DocInfo, selection: &ObjectSelection) {

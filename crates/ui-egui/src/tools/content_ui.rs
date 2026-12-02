@@ -470,7 +470,7 @@ pub(crate) fn page_input(cx: PageToolContext<'_>, ccx: ContentCx<'_>, view: &mut
                     // Text height follows its lines: keep the top edge's offset only.
                     rect = [rect[0], rect[3] - (t.rect[3] - t.rect[1]), rect[2], rect[3]];
                 }
-                view.pending_edit = Some(Edit::UpdateContent { page, index: si, content: a.content.with_rect(rect) });
+                crate::canvas::queue(&mut view.pending_edit, Edit::UpdateContent { page, index: si, content: a.content.with_rect(rect) });
             }
         }
         return consumed;
@@ -666,7 +666,7 @@ pub(crate) fn release_image_selection(view: &mut DocView, added: &[Added]) {
 /// pages.
 pub(crate) fn keys(ctx: &egui::Context, keys: PageKeys, view: &mut DocView, image_controller_active: bool) {
     if image_controller_active && view.image_selection.is_some()
-        || matches!(view.pending_edit.as_ref(), Some(Edit::EditPageImage { .. }))
+        || crate::canvas::waiting(&view.pending_edit).iter().any(|e| matches!(e, Edit::EditPageImage { .. }))
         || view.content.selected.is_none()
         || view.content.draft.is_some()
         || ctx.egui_wants_keyboard_input()
@@ -680,7 +680,7 @@ pub(crate) fn keys(ctx: &egui::Context, keys: PageKeys, view: &mut DocView, imag
         && !view.content.held
         && let Some((page, index)) = view.content.selected.take()
     {
-        view.pending_edit = Some(Edit::DeleteContent { page, index });
+        crate::canvas::queue(&mut view.pending_edit, Edit::DeleteContent { page, index });
     } else if esc {
         view.content.selected = None;
     }

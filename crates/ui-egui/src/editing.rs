@@ -10,6 +10,8 @@ mod close;
 pub(crate) mod loose;
 #[cfg(test)]
 mod loose_tests;
+#[cfg(test)]
+mod queue_tests;
 mod save;
 
 pub use close::CloseRequest;
@@ -155,12 +157,20 @@ fn form_edit_pages(
     (changed_pages, unbaked)
 }
 
+/// The page a selection across pages that `edit` marks ends on. Taken whatever happens to the
+/// edit, so it never carries over to another, but for the edits waiting in the queue before the
+/// one that is its markup.
+fn marks_across_pages(view: &mut crate::DocView, edit: &Edit) -> Option<usize> {
+    let marks = annotated_pages(edit).is_some();
+    let theirs = marks || crate::canvas::waiting(&view.pending_edit).is_empty();
+    if theirs { view.marks_across_pages.take().filter(|_| marks) } else { None }
+}
+
 impl PdfCraftApp {
     /// Apply an edit to the active document. Returns `true` on success; failures are shown.
     pub fn apply_edit(&mut self, edit: Edit) -> bool {
         let Some((i, id)) = self.edit_target(&edit) else { return false };
-        // Taken whatever happens to this edit, so it never carries over to another.
-        let across_pages = std::mem::take(&mut self.views[i].marks_across_pages).filter(|_| annotated_pages(&edit).is_some());
+        let across_pages = marks_across_pages(&mut self.views[i], &edit);
         let label = edit.label();
         let target_arrange_image = match &edit {
             Edit::EditPageImage { page, index, change: pdfcraft_engine::ImageEdit::Arrange(_) } => {
@@ -983,15 +993,29 @@ impl PdfCraftApp {
     /// refused it (#166): the editor reopens with the text, and the user has been told why, so the
     /// typing isn't lost and the caller can stop.
     fn apply_queued_edit(&mut self, i: usize) -> bool {
-        let count = self.views.get(i).and_then(|v| v.pending_edit.as_ref()).map_or(0, crate::canvas::queued_count);
-        // Those after the first wait in the queue, where they follow what it does to the pages.
-        (0..count).fold(true, |taken, _| self.apply_first_queued_edit(i) && taken)
+        let count = self.views.get(i).map_or(0, |v| crate::canvas::waiting(&v.pending_edit).len());
+        if let Some(view) = self.views.get_mut(i) {
+            view.typing_lost = false;
+            // Also with nothing queued: a field clicked may wait on this.
+            if let Some(doc) = self.session.get(view.id) {
+                view.catch_up(doc);
+            }
+        }
+        // Those after the first wait in the queue, where they follow what it does to what they are for.
+        let taken = (0..count).fold(true, |taken, _| self.apply_first_queued_edit(i) && taken);
+        taken && !self.views.get_mut(i).is_some_and(|v| std::mem::take(&mut v.typing_lost))
     }
 
     fn apply_first_queued_edit(&mut self, i: usize) -> bool {
         let Some(edit) = self.views.get_mut(i).and_then(|v| crate::canvas::take_queued(&mut v.pending_edit)) else { return true };
         let is_value = matches!(edit, Edit::SetFieldValue { .. });
-        let signature_page = self.views.get_mut(i).filter(|_| !is_value).and_then(|v| v.fill_signature_page.take());
+        // The signature's own edit, of those that wait: what it puts on the page it was put on.
+        let puts = |page: usize| {
+            crate::canvas::single_edits(&edit)
+                .iter()
+                .any(|e| matches!(e, Edit::AddAnnotation(a) if a.page == page) || matches!(e, Edit::AddCustomStamp { page: p, .. } if *p == page))
+        };
+        let signature_page = self.views.get_mut(i).filter(|_| !is_value).and_then(|v| v.fill_signature_page.take_if(|page| puts(*page)));
         let doc_id = self.views.get(i).map(|v| v.id);
         let committed = self.views.get_mut(i).and_then(|v| {
             // The draft of an edit that waits behind this one stays with it.

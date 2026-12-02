@@ -10,14 +10,30 @@
 //!   The view keeps what it holds.
 //! - [`DocView::follow_document`]: it came through another view of the document. The view is
 //!   rebuilt, and keeps what the person is working on.
+//!
+//! An edit that waits in the queue ([`super::queue`]), and what else waits on a click (a trigger,
+//! a toggle) is for something of the document as the view last knew it. Each time the view learns
+//! of another version, which is the last thing before every queued edit is applied, it is looked
+//! at whether that is still there, by its identity and not its name or place
+//! ([`Document::follow_edit`]). What is not is not done: text a person typed for it is set
+//! aside, and a click is said not to have been done.
 
-use pdfcraft_engine::{Document, Edit, FieldValue, FormField};
+use pdfcraft_engine::{Document, Edit, FieldValue, FormField, PagePlaces, PageRecord, TypedAt};
 
-use super::{DocView, QUEUED, all_queued, queue_of};
+use super::{DocView, all_queued, queue_of};
+use crate::forms_ui::Focus;
 use crate::page_moves::{PageMoves, Stranded, strand};
 
 /// What is said when something queued was not done.
-const NOT_DONE: &str = "The document's pages changed before this could be done. Please do it again.";
+pub(crate) const NOT_DONE: &str = "The document changed before this could be done. Please do it again.";
+
+/// A change of the document as a view learns of it.
+pub(crate) struct Changed {
+    moves: PageMoves,
+    /// The document as the view knew it and where its pages are now; `None` when the view knows
+    /// this version, or knew none.
+    from: Option<(PageRecord, PagePlaces)>,
+}
 
 impl DocView {
     /// The pages of `doc` as this view shows them from now on: where they are after a change is
@@ -28,22 +44,121 @@ impl DocView {
         }
     }
 
-    /// Where the pages this view knew are in `doc`, which it knows from now on. The page tree is
-    /// walked only when the document is another version than the view last saw.
-    fn page_moves(&mut self, doc: &Document) -> PageMoves {
-        let count = doc.info.pages.len();
-        match &self.known_pages {
-            Some(known) if doc.is_recorded(known) => PageMoves::still(count),
-            None => {
-                self.known_pages = Some(doc.page_record());
-                PageMoves::still(count)
+    /// What changed in `doc` since the view knew it, which it knows as it is from now on. The page
+    /// tree is walked only when the document is another version than the view last saw.
+    fn changed(&mut self, doc: &Document) -> Changed {
+        if self.known_pages.as_ref().is_some_and(|known| doc.is_recorded(known)) {
+            return Changed { moves: PageMoves::still(doc.info.pages.len()), from: None };
+        }
+        let now = doc.page_record();
+        let from = self.known_pages.take().map(|known| {
+            let places = doc.page_places(&known, &now);
+            (known, places)
+        });
+        self.known_pages = Some(now);
+        let moves = from.as_ref().map_or_else(|| PageMoves::still(doc.info.pages.len()), |(_, places)| PageMoves::from(places.clone()));
+        Changed { moves, from }
+    }
+
+    /// What waits on the form or on the queue goes with what it is for, or is not done
+    /// (module docs). Everywhere a change is told to the view.
+    fn follow_waiting(&mut self, doc: &Document, changed: &Changed) {
+        // The document is as the view knows it: an edit waiting may still be for what is not in it.
+        let known = || {
+            let known = self.known_pages.clone().filter(|_| self.pending_edit.is_some())?;
+            let places = doc.page_places(&known, &known);
+            Some((known, places))
+        };
+        let known = if changed.from.is_none() { known() } else { None };
+        let Some((before, places)) = changed.from.as_ref().or(known.as_ref()) else { return };
+        let mut stranded = std::mem::take(&mut self.stranded);
+        let mut not_done = false;
+        let mut kept = Vec::new();
+        let mut taken = false;
+        for edit in self.pending_edit.take().map(all_queued).unwrap_or_default() {
+            let draft = self.forms.committed.as_ref().filter(|draft| is_typed_for(&edit, draft));
+            let typed = draft.map(|draft| TypedAt { field: draft.obj, widget: draft.at });
+            match doc.follow_edit(before, places, edit.clone(), typed) {
+                Some(edit) => {
+                    taken |= typed.is_some();
+                    kept.push(edit);
+                }
+                None => {
+                    // The click that made it did nothing, and neither does its release.
+                    if let Edit::SetFieldValue { name, .. } = &edit {
+                        self.forms.triggers.retain(|((field, ..), t)| field != name || *t != pdfcraft_engine::FieldTrigger::MouseUp);
+                    }
+                    let said = self.strand_edit(&edit, before.form(), &mut stranded);
+                    self.typing_lost |= said;
+                    not_done |= !said;
+                }
             }
-            Some(known) => {
-                let now = doc.page_record();
-                let moves = PageMoves::from(doc.page_places(known, &now));
-                self.known_pages = Some(now);
-                moves
+        }
+        self.pending_edit = queue_of(kept);
+        self.forms.committed = self.forms.committed.take().filter(|_| taken).map(|draft| now_on(draft, doc, before));
+        not_done |= self.follow_triggers(doc, before);
+        // A list's row says nothing in another list of options.
+        let same_options = |name: &String| {
+            let options = |form: &[FormField]| form.iter().find(|f| f.name == *name).map(|f| f.options.clone());
+            options(before.form()) == options(&doc.form)
+        };
+        self.forms.list_anchor = self.forms.list_anchor.take().filter(|(name, _)| same_options(name));
+        self.stranded = stranded;
+        if not_done {
+            self.comments.notice = Some(NOT_DONE);
+        }
+    }
+
+    /// The pointer triggers waiting to run are for the widgets they were for. Returns whether one
+    /// was dropped that a click asked for.
+    fn follow_triggers(&mut self, doc: &Document, before: &PageRecord) -> bool {
+        let mut dropped = false;
+        self.forms.triggers.retain_mut(|((name, object, widget), _)| {
+            let was = before.form().iter().find(|f| f.name == *name && pdfcraft_engine::js::field_object_id(f.obj) == *object);
+            let now = was.and_then(|was| {
+                let now = doc.field_now(before, was)?;
+                Some((pdfcraft_engine::js::field_object_id(now.obj), doc.widget_now(before, was, now, *widget)?))
+            });
+            dropped |= now.is_none();
+            if let Some(now) = now {
+                (*object, *widget) = now;
             }
+            now.is_some()
+        });
+        dropped
+    }
+
+    /// The field being edited, when its pages are where they were: the editor stays on its field
+    /// and widget, and closes when they are gone or are others by now.
+    fn follow_focus(&mut self, doc: &Document, changed: &Changed) {
+        let Some((before, _)) = &changed.from else { return };
+        let Some(focus) = self.forms.focus.as_ref() else { return };
+        let at = TypedAt { field: focus.obj, widget: focus.at };
+        if doc.typed_field_now(before, &focus.name, at).is_some() {
+            self.forms.focus = self.forms.focus.take().map(|focus| now_on(focus, doc, before));
+        } else if doc.xfa.is_none()
+            && let Some(focus) = self.forms.focus.take()
+        {
+            let focused = self.forms.focused.take();
+            let mut stranded = std::mem::take(&mut self.stranded);
+            self.close_gone(focus, focused, doc, changed, &mut stranded);
+            self.stranded = stranded;
+        }
+    }
+
+    /// [`crate::forms_ui::follow_draft`], and the toggle a click on the field asked for, which
+    /// can't be made when its field is gone.
+    fn close_gone(
+        &mut self,
+        focus: Focus,
+        focused: Option<(String, Option<pdfcraft_cos::ObjRef>, usize)>,
+        doc: &Document,
+        changed: &Changed,
+        stranded: &mut Vec<Stranded>,
+    ) {
+        crate::forms_ui::follow_draft(self, focus, focused, doc, changed.from.as_ref().map(|(before, _)| before), stranded);
+        if self.forms.focus.is_none() && std::mem::take(&mut self.forms.toggle) {
+            self.comments.notice = Some(NOT_DONE);
         }
     }
 
@@ -55,35 +170,41 @@ impl DocView {
     /// here. The view used to keep every index as it was, as long as it was in range: a draft
     /// was written to whatever page a script's `spawn` or a page edit had put there.
     pub(crate) fn adopt(&mut self, doc: &Document) -> bool {
-        let moves = self.page_moves(doc);
-        if moves.moved() {
-            self.adopt_moved(doc, &moves);
+        let changed = self.changed(doc);
+        if changed.moves.moved() {
+            self.adopt_moved(doc, &changed);
         } else {
-            self.comments.follow_change(&doc.info, &moves, &mut self.stranded, true);
+            self.follow_waiting(doc, &changed);
+            self.follow_focus(doc, &changed);
+            self.comments.follow_change(&doc.info, &changed.moves, &mut self.stranded, true);
             self.document_changed(&doc.info);
         }
-        moves.moved()
+        changed.moves.moved()
     }
 
     /// As [`Self::adopt`] when pages moved, came or went, or can't be told any more (which is
-    /// returned), and otherwise nothing: for a change that is told to the view in a narrower way
-    /// (one page's comments, the fields), and for a frame's look at the document of a view that
-    /// was not told of a change at all. A field's script can move pages whatever the edit was.
+    /// returned), and otherwise only what waits and the field being edited
+    /// ([`Self::follow_waiting`]): for a change that is told to the view in a narrower way (one
+    /// page's comments, the fields), and for a frame's look at the document of a view that was
+    /// not told of a change at all. A field's script can move pages whatever the edit was.
     pub(crate) fn catch_up(&mut self, doc: &Document) -> bool {
         if self.known_pages.as_ref().is_some_and(|known| doc.is_recorded(known)) {
             return false;
         }
-        let moves = self.page_moves(doc);
-        if moves.moved() {
-            self.adopt_moved(doc, &moves);
+        let changed = self.changed(doc);
+        if changed.moves.moved() {
+            self.adopt_moved(doc, &changed);
+        } else {
+            self.follow_waiting(doc, &changed);
+            self.follow_focus(doc, &changed);
         }
-        moves.moved()
+        changed.moves.moved()
     }
 
-    fn adopt_moved(&mut self, doc: &Document, moves: &PageMoves) {
-        self.follow_pages(doc, moves);
+    fn adopt_moved(&mut self, doc: &Document, changed: &Changed) {
+        self.follow_pages(doc, changed);
         let mut stranded = std::mem::take(&mut self.stranded);
-        self.comments.follow_change(&doc.info, moves, &mut stranded, false);
+        self.comments.follow_change(&doc.info, &changed.moves, &mut stranded, false);
         self.stranded = stranded;
         self.document_changed(&doc.info);
     }
@@ -94,10 +215,18 @@ impl DocView {
     /// the old version's unsaved change, which the reload was confirmed to discard, and so is an
     /// edit of the form that was waiting to be made of it.
     pub(crate) fn reloaded(&mut self, doc: &Document) {
+        let queued = self.pending_edit.take().map(all_queued).unwrap_or_default();
+        let mut stranded = std::mem::take(&mut self.stranded);
+        let mut not_done = false;
+        for edit in queued.into_iter().filter(|edit| !matches!(edit, Edit::SetFieldValue { .. } | Edit::ResetForm { .. })) {
+            not_done |= !self.strand_edit(&edit, &doc.form, &mut stranded);
+        }
+        self.stranded = stranded;
         self.forms = Default::default();
-        let kept = self.pending_edit.take().map(all_queued).unwrap_or_default();
-        self.pending_edit = queue_of(kept.into_iter().filter(|edit| !matches!(edit, Edit::SetFieldValue { .. } | Edit::ResetForm { .. })));
         self.follow_document(doc);
+        if not_done {
+            self.comments.notice = Some(NOT_DONE);
+        }
     }
 
     /// Another view of this document changed it (split view: a script, an edit, Undo,
@@ -121,14 +250,13 @@ impl DocView {
     /// comment is) has nowhere to go: what was typed in it is not applied anywhere and not
     /// dropped either, but set aside in `stranded`, which the notice bar shows.
     pub(crate) fn follow_document(&mut self, doc: &Document) {
-        let moves = self.page_moves(doc);
+        let changed = self.changed(doc);
         let continuous = self.continuous;
+        // What waits, and what it was typed from.
+        self.follow_waiting(doc, &changed);
+        let queued = self.pending_edit.take();
+        let notice = self.comments.notice.take();
         let forms = std::mem::take(&mut self.forms);
-        // A field's typing on its way into the document: the edit and the draft it came from.
-        // Any other edit waiting names things of the old version. It is not applied to the new
-        // one, and what was typed for it is not dropped.
-        let committed = |edit: &Edit| matches!((edit, &forms.committed), (Edit::SetFieldValue { name, .. }, Some(draft)) if *name == draft.name);
-        let (queued, dropped): (Vec<Edit>, Vec<Edit>) = self.pending_edit.take().map(all_queued).unwrap_or_default().into_iter().partition(committed);
         let line_editor = self.line_editor.take();
         let draft = self.content.draft.take();
         let fill_text = self.fill_text.take();
@@ -138,37 +266,39 @@ impl DocView {
         self.document_replaced(&doc.info);
         self.continuous = continuous;
         let mut stranded = std::mem::take(&mut self.stranded);
-        for dropped in &dropped {
-            self.strand_edit(dropped, &doc.form, &mut stranded);
-        }
-        if !queued.is_empty() {
-            self.pending_edit = queue_of(queued);
-            self.forms.committed = forms.committed;
-        }
+        self.pending_edit = queued;
+        self.forms.committed = forms.committed;
+        self.forms.triggers = forms.triggers;
+        self.forms.toggle = forms.toggle;
+        let moves = &changed.moves;
         if let Some(focus) = forms.focus {
-            crate::forms_ui::follow_draft(self, focus, forms.focused, doc, moves.renumbered(), &mut stranded);
+            self.close_gone(focus, forms.focused, doc, &changed, &mut stranded);
+        } else {
+            self.forms.toggle = false;
         }
-        self.follow_editors(doc, &moves, line_editor, draft, fill_text, &mut stranded);
-        comments.follow_change(&doc.info, &moves, &mut stranded, false);
+        self.follow_editors(doc, moves, line_editor, draft, fill_text, &mut stranded);
+        comments.follow_change(&doc.info, moves, &mut stranded, false);
+        comments.notice = self.comments.notice.take().or(comments.notice).or(notice);
         self.comments = comments;
-        measure.follow_pages(&moves);
+        measure.follow_pages(moves);
         self.measure = measure;
         self.camera = camera.and_then(|q| moves.of(q.page).map(|page| crate::camera_ui::CameraQuad { page, grab: None, ..q }));
         self.stranded = stranded;
     }
 
     /// Sets aside what a person typed for `edit`, which can't be made. A password is discarded
-    /// instead, which the notice bar says. `false`: the edit has no typing.
+    /// instead, which the notice bar says. `false`: the edit has no typing. `form` is the form it
+    /// was made for.
     fn strand_edit(&mut self, edit: &Edit, form: &[FormField], stranded: &mut Vec<Stranded>) -> bool {
         let mut said = false;
         for edit in crate::canvas::single_edits(edit) {
-            let typed = edit_text(edit).filter(|text| !text.trim().is_empty());
+            let typed = self.typed_in(edit, form).filter(|text| !text.trim().is_empty());
             if self.is_password_edit(edit, form) {
                 let empty = matches!(edit, Edit::SetFieldValue { value: FieldValue::Secret(secret), .. } if secret.is_empty());
                 self.password_discarded |= !empty;
                 said |= !empty;
             } else if let Some(typed) = typed {
-                strand(stranded, typed);
+                strand(stranded, &typed);
                 said = true;
             }
         }
@@ -186,9 +316,12 @@ impl DocView {
 
     /// The text a person typed that the single edit `edit` was to put into the document. What was
     /// typed into an editable combo box is a choice, as one picked from its list is.
-    fn typed_in(&self, edit: &Edit) -> Option<String> {
+    /// So is the state a click turns a check box or radio button of `form` to.
+    fn typed_in(&self, edit: &Edit, form: &[FormField]) -> Option<String> {
+        use pdfcraft_engine::FormFieldKind::{CheckBox, Radio};
         match (edit, &self.forms.committed) {
-            (Edit::SetFieldValue { name, value: FieldValue::Choice(_) }, Some(draft)) if *name == draft.name => Some(draft.text.clone()),
+            (Edit::SetFieldValue { name, .. }, _) if form.iter().any(|f| f.name == *name && matches!(f.kind, CheckBox | Radio)) => None,
+            (Edit::SetFieldValue { value: FieldValue::Choice(_), .. }, Some(draft)) if is_typed_for(edit, draft) => Some(draft.text.clone()),
             _ => edit_text(edit).map(str::to_owned),
         }
     }
@@ -209,7 +342,7 @@ impl DocView {
     pub(crate) fn typing_to_save(&self, doc: &Document) -> Vec<String> {
         let field = self.forms.focus.as_ref().filter(|f| !f.password && not_in(f, doc));
         let queued = self.pending_edit.as_ref().map(crate::canvas::single_edits).unwrap_or_default();
-        let queued = queued.into_iter().filter(|edit| !self.is_password_edit(edit, &doc.form)).filter_map(|edit| self.typed_in(edit));
+        let queued = queued.into_iter().filter(|edit| !self.is_password_edit(edit, &doc.form)).filter_map(|edit| self.typed_in(edit, &doc.form));
         let texts = [
             self.content.draft.as_ref().filter(|d| d.has_unapplied_typing()).map(|d| d.text.clone()),
             self.line_editor.as_ref().and_then(|ed| ed.typed()).map(str::to_owned),
@@ -297,7 +430,9 @@ impl DocView {
     /// goes with it, and goes when the page did. Called before [`Self::document_changed`]. The
     /// comments have their own ([`crate::comments::CommentView::follow_change`]), and the
     /// reading position (the page shown and the scroll) stays where it is.
-    fn follow_pages(&mut self, doc: &Document, moves: &PageMoves) {
+    fn follow_pages(&mut self, doc: &Document, changed: &Changed) {
+        self.follow_waiting(doc, changed);
+        let moves = &changed.moves;
         let mut stranded = std::mem::take(&mut self.stranded);
         // A field change lays a dynamic XFA form out again, as pages of new objects, in the
         // middle of the click that left the field: that click and the fields are the form's, by
@@ -310,21 +445,14 @@ impl DocView {
             self.comments.gesture = gesture;
             if let Some(focus) = self.forms.focus.take() {
                 let focused = self.forms.focused.take();
-                crate::forms_ui::follow_draft(self, focus, focused, doc, moves.renumbered(), &mut stranded);
+                self.close_gone(focus, focused, doc, changed, &mut stranded);
             }
+        } else {
+            self.follow_focus(doc, changed);
         }
         // What was typed.
         let (line_editor, draft, fill_text) = (self.line_editor.take(), self.content.draft.take(), self.fill_text.take());
         self.follow_editors(doc, moves, line_editor, draft, fill_text, &mut stranded);
-        if let Some(edit) = self.pending_edit.take() {
-            let (edit, lost) = follow_edit(edit, moves);
-            self.pending_edit = edit;
-            if let Some(lost) = lost
-                && !self.strand_edit(&lost, &doc.form, &mut stranded)
-            {
-                self.comments.notice = Some(NOT_DONE);
-            }
-        }
         self.applied_editor = None;
         let page = |p: usize| moves.of(p);
         // The page grid's selection, and the gap chosen in it.
@@ -402,84 +530,27 @@ fn edit_text(edit: &Edit) -> Option<&str> {
     text.filter(|text| !text.trim().is_empty())
 }
 
-/// `edit`, queued before the pages moved, for the pages where they are now: (the edit to make,
-/// the edit that can't be made). One whose page is gone is not made on another, nor is one that
-/// goes by the order of the pages.
-fn follow_edit(mut edit: Edit, moves: &PageMoves) -> (Option<Edit>, Option<Edit>) {
-    let one = match &mut edit {
-        Edit::AddAnnotation(a) => Some(&mut a.page),
-        Edit::AddMeasurement(m) => Some(&mut m.page),
-        Edit::SetMeasurementScale { page, .. }
-        | Edit::AddCustomStamp { page, .. }
-        | Edit::AddModel3d { page, .. }
-        | Edit::DeleteAnnotation { page, .. }
-        | Edit::SetAnnotationContents { page, .. }
-        | Edit::ReplyToAnnotation { page, .. }
-        | Edit::SetAnnotationStatus { page, .. }
-        | Edit::EraseInk { page, .. }
-        | Edit::ReplaceText { page, .. }
-        | Edit::MarkAnnotation { page, .. }
-        | Edit::LockAnnotation { page, .. }
-        | Edit::MoveAnnotation { page, .. }
-        | Edit::ReshapeAnnotation { page, .. }
-        | Edit::SetAnnotationPopup { page, .. }
-        | Edit::ResizeAnnotation { page, .. }
-        | Edit::StyleAnnotation { page, .. }
-        | Edit::FillAnnotation { page, .. }
-        | Edit::PartOpacity { page, .. }
-        | Edit::FontSizeAnnotation { page, .. }
-        | Edit::BorderColorAnnotation { page, .. }
-        | Edit::BorderShapeAnnotation { page, .. }
-        | Edit::SetAnnotationInfo { page, .. }
-        | Edit::AddField { page, .. }
-        | Edit::EditTextLine { page, .. }
-        | Edit::EditTextBlock { page, .. }
-        | Edit::EditPageImage { page, .. }
-        | Edit::MoveObjects { page, .. }
-        | Edit::DeleteObjects { page, .. }
-        | Edit::PrepareText { page, .. }
-        | Edit::AddText { page, .. }
-        | Edit::AddImage { page, .. }
-        | Edit::UpdateContent { page, .. }
-        | Edit::DeleteContent { page, .. }
-        | Edit::ReplaceImage { page, .. }
-        | Edit::PasteObjects { page, .. }
-        | Edit::PasteComments { page, .. } => Some(page),
-        _ => None,
-    };
-    if let Some(page) = one {
-        return match moves.of(*page) {
-            Some(now) => {
-                *page = now;
-                (Some(edit), None)
-            }
-            None => (None, Some(edit)),
-        };
-    }
-    match &mut edit {
-        // By name, or of the document as a whole.
-        Edit::SetFieldValue { .. }
-        | Edit::ResetForm { .. }
-        | Edit::SetFieldProps { .. }
-        | Edit::SetFieldImage { .. }
-        | Edit::SetInfo { .. }
-        | Edit::DeleteField { .. } => (Some(edit), None),
-        // Each on its own.
-        Edit::Batch { label, edits } if label == QUEUED => {
-            let (kept, lost): (Vec<_>, Vec<_>) = std::mem::take(edits).into_iter().map(|e| follow_edit(e, moves)).unzip();
-            (queue_of(kept.into_iter().flatten()), queue_of(lost.into_iter().flatten()))
+/// Whether `edit` puts what was typed in `draft` into its field.
+fn is_typed_for(edit: &Edit, draft: &Focus) -> bool {
+    let Edit::SetFieldValue { name, value } = edit else { return false };
+    *name == draft.name
+        && match value {
+            FieldValue::Text(text) => *text == draft.text,
+            FieldValue::Secret(secret) => secret.expose() == draft.text,
+            FieldValue::Choice(values) => values.iter().all(|value| *value == draft.text),
+            _ => false,
         }
-        // One undo step of several: all of it or nothing.
-        Edit::Batch { edits, .. } => {
-            let followed: Option<Vec<Edit>> = edits.iter().cloned().map(|e| follow_edit(e, moves).0).collect();
-            match followed {
-                Some(followed) => {
-                    *edits = followed;
-                    (Some(edit), None)
-                }
-                None => (None, Some(edit)),
-            }
+}
+
+/// `draft` on the objects that its field and widget of `before` are in `doc`.
+fn now_on(mut draft: Focus, doc: &Document, before: &PageRecord) -> Focus {
+    let at = TypedAt { field: draft.obj, widget: draft.at };
+    if let Some((field, widget)) = doc.typed_field_now(before, &draft.name, at) {
+        draft.obj = draft.obj.map(|_| field.obj);
+        if let Some(widget) = widget {
+            draft.widget = widget;
+            draft.at = field.widgets.get(widget).map(|w| w.obj);
         }
-        _ => (None, Some(edit)),
     }
+    draft
 }

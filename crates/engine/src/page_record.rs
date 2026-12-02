@@ -8,6 +8,9 @@
 //! its numbers mean ([`PageIds`]), the states undo, redo and Revert bring back included, and a page
 //! keeps one identity through all of them. [`Document::page_places`] names a place only for a page
 //! of the same identity.
+//!
+//! The form's fields and widgets keep theirs the same way, for an edit that was made for one of
+//! them ([`crate::edit_follow`]).
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -23,19 +26,19 @@ fn fresh() -> u64 {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
-/// Which page it is: the object it was when it was first known, and the line of states (no undo
-/// and no save in between, so that no number was given away twice) it was known in.
+/// Which page, field or widget it is: the object it was when it was first known, and the line of
+/// states (no undo and no save in between, so that no number was given away twice) it was known in.
 type PageId = (u64, ObjRef);
 
 /// What the object numbers of one state of a document's working graph mean, as far as its pages
-/// go. Kept with each undo and redo step, as the numbers are those of its own graph.
+/// and its form go. Kept with each undo and redo step, as the numbers are those of its own graph.
 #[derive(Clone, Debug)]
 pub(crate) struct PageIds {
     /// The numbering of the objects: another one after a full save.
     numbering: u64,
-    /// The line of states the pages not in `known` came to be in.
+    /// The line of states the objects not in `known` came to be in.
     line: u64,
-    /// The pages that came from another line.
+    /// The pages, fields and widgets that came from another line.
     known: Arc<HashMap<ObjRef, PageId>>,
 }
 
@@ -46,8 +49,9 @@ impl Default for PageIds {
 }
 
 impl PageIds {
-    fn of(&self, page: ObjRef) -> PageId {
-        self.known.get(&page).copied().unwrap_or((self.line, page))
+    /// Which page, field or widget the object is.
+    pub(crate) fn of(&self, object: ObjRef) -> PageId {
+        self.known.get(&object).copied().unwrap_or((self.line, object))
     }
 
     /// Whether both number the same objects by the same numbers.
@@ -55,14 +59,27 @@ impl PageIds {
         self.numbering == other.numbering
     }
 
-    /// The state goes on from here by other numbers: its pages `now` are `ids`, and whatever else
-    /// becomes a page later is none that was known.
+    /// The state goes on from here by other numbers: its objects `now` are `ids`, and whatever else
+    /// becomes one later is none that was known.
     fn going_on(&self, now: Vec<ObjRef>, ids: impl Iterator<Item = PageId>, numbering: u64) -> Self {
         let known: HashMap<ObjRef, PageId> = now.into_iter().zip(ids).collect();
         // Undoing many steps that left the pages alone keeps one map.
         let known = if known == *self.known { self.known.clone() } else { Arc::new(known) };
         Self { numbering, line: fresh(), known }
     }
+}
+
+/// The objects of `doc` that keep an identity: its pages, in page order, and its form's fields,
+/// each with its widgets.
+fn objects(doc: &pdfcraft_cos::Document) -> (Vec<ObjRef>, Vec<ObjRef>) {
+    let fields = pdfcraft_forms::fields(doc);
+    let form = fields.iter().flat_map(|f| std::iter::once(f.obj).chain(f.widgets.iter().map(|w| w.obj)));
+    (pdfcraft_forms::page_objects(doc), form.collect())
+}
+
+/// What a rewrite keeps of a form's fields: their order, and these.
+fn form_shape(doc: &pdfcraft_cos::Document) -> Vec<(String, pdfcraft_forms::FieldKind, usize)> {
+    pdfcraft_forms::fields(doc).into_iter().map(|f| (f.name, f.kind, f.widgets.len())).collect()
 }
 
 /// What the object numbers mean in the working graph, and in the file as last opened or saved.
@@ -76,21 +93,27 @@ impl Numbering {
     /// A full save rewrote the graph `before` as `now`: the file has the same pages in the same
     /// order, by other numbers.
     pub(crate) fn rewritten(&mut self, before: &pdfcraft_cos::Document, now: &pdfcraft_cos::Document) {
-        let (before, now) = (pdfcraft_forms::page_objects(before), pdfcraft_forms::page_objects(now));
-        self.now = if now.len() == before.len() {
-            let ids: Vec<PageId> = before.into_iter().map(|page| self.now.of(page)).collect();
-            self.now.going_on(now, ids.into_iter(), fresh())
-        } else {
-            PageIds::default()
-        };
+        let same_form = form_shape(before) == form_shape(now);
+        let ((before, before_form), (now, now_form)) = (objects(before), objects(now));
+        // Each is the one in its place, when there are as many: no number says which it is.
+        let mut pairs: Vec<(ObjRef, ObjRef)> = Vec::new();
+        if now.len() == before.len() {
+            pairs.extend(before.into_iter().zip(now));
+        }
+        if same_form {
+            pairs.extend(before_form.into_iter().zip(now_form));
+        }
+        let ids: Vec<PageId> = pairs.iter().map(|(was, _)| self.now.of(*was)).collect();
+        self.now = self.now.going_on(pairs.into_iter().map(|(_, now)| now).collect(), ids.into_iter(), fresh());
     }
 
     /// An incremental save kept the numbers of the working graph, which is `now` the file. What
     /// was added and removed again before it is not in the file, and its number may be free.
     pub(crate) fn kept(&mut self, now: &pdfcraft_cos::Document) {
-        let pages = pdfcraft_forms::page_objects(now);
-        let ids: Vec<PageId> = pages.iter().map(|page| self.now.of(*page)).collect();
-        self.now = self.now.going_on(pages, ids.into_iter(), self.now.numbering);
+        let (mut kept, form) = objects(now);
+        kept.extend(form);
+        let ids: Vec<PageId> = kept.iter().map(|object| self.now.of(*object)).collect();
+        self.now = self.now.going_on(kept, ids.into_iter(), self.now.numbering);
     }
 
     /// The working graph is the file that Revert goes back to.
@@ -111,15 +134,16 @@ impl Numbering {
     pub(crate) fn stepped(&mut self, now: &pdfcraft_cos::Document, ids: PageIds) -> PageIds {
         // Before `now` is another line than the one that began with the file.
         self.of_saved();
-        let pages = pdfcraft_forms::page_objects(now);
-        let known: Vec<PageId> = pages.iter().map(|page| ids.of(*page)).collect();
-        let restored = self.now.going_on(pages, known.into_iter(), ids.numbering);
+        let (mut objects, form) = objects(now);
+        objects.extend(form);
+        let known: Vec<PageId> = objects.iter().map(|object| ids.of(*object)).collect();
+        let restored = self.now.going_on(objects, known.into_iter(), ids.numbering);
         std::mem::replace(&mut self.now, restored)
     }
 }
 
-/// The pages of a document as they were at one moment ([`Document::page_record`]).
-#[derive(Clone, Debug)]
+/// The pages and the form of a document as they were at one moment ([`Document::page_record`]).
+#[derive(Clone)]
 pub struct PageRecord {
     numbering: u64,
     generation: u64,
@@ -127,6 +151,24 @@ pub struct PageRecord {
     count: usize,
     /// Which pages, in page order.
     pages: Arc<[PageId]>,
+    /// What the objects of the graph are.
+    pub(crate) ids: PageIds,
+    pub(crate) form: Arc<Vec<pdfcraft_forms::Field>>,
+    /// The graph, for what is on the pages; `None` for a document that can't be edited.
+    pub(crate) graph: Option<pdfcraft_cos::Document>,
+    /// Whether the document was laid out from its XFA template.
+    pub(crate) xfa: bool,
+}
+
+/// The form's values are not shown: one may be a password.
+impl std::fmt::Debug for PageRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PageRecord")
+            .field("numbering", &self.numbering)
+            .field("generation", &self.generation)
+            .field("pages", &self.pages)
+            .finish_non_exhaustive()
+    }
 }
 
 impl PageRecord {
@@ -134,6 +176,12 @@ impl PageRecord {
     /// or one the graph can't be walked for, shows other pages than there are objects.
     fn lists_every_page(&self) -> bool {
         self.pages.len() == self.count
+    }
+
+    /// The object of page `i`; `None` when the objects don't tell which page it is.
+    pub(crate) fn page_object(&self, i: usize) -> Option<ObjRef> {
+        let graph = self.graph.as_ref().filter(|_| self.lists_every_page())?;
+        pdfcraft_forms::page_objects(graph).get(i).copied()
     }
 }
 
@@ -158,7 +206,16 @@ impl Document {
     pub fn page_record(&self) -> PageRecord {
         let ids = &self.numbering.now;
         let pages = pages_of(self).into_iter().map(|page| ids.of(page)).collect();
-        PageRecord { numbering: ids.numbering, generation: self.generation, count: self.info.pages.len(), pages }
+        PageRecord {
+            numbering: ids.numbering,
+            generation: self.generation,
+            count: self.info.pages.len(),
+            pages,
+            ids: ids.clone(),
+            form: self.form.clone(),
+            graph: self.editor.as_ref().map(|e| e.cos.clone()),
+            xfa: self.xfa.is_some(),
+        }
     }
 
     /// Whether the pages can't have changed since `record` was made.

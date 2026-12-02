@@ -435,7 +435,7 @@ pub(crate) fn page_input(
                     };
                     let join = prep.selected.as_ref().and_then(|(n, _)| form.iter().find(|f| &f.name == n));
                     prep.select_added = Some(form.len());
-                    view.pending_edit = Some(Edit::AddField { page, rect, kind: tool.new_field(join), name: None });
+                    crate::canvas::queue(&mut view.pending_edit, Edit::AddField { page, rect, kind: tool.new_field(join), name: None });
                     out.placed = true;
                 }
                 Grab::Move(_) | Grab::Corner(..) => {
@@ -508,7 +508,10 @@ pub(crate) fn page_input(
             let (w, h) = tool.default_size();
             let join = prep.selected.as_ref().and_then(|(n, _)| form.iter().find(|f| &f.name == n));
             prep.select_added = Some(form.len());
-            view.pending_edit = Some(Edit::AddField { page, rect: [at[0], at[1] - h, at[0] + w, at[1]], kind: tool.new_field(join), name: None });
+            crate::canvas::queue(
+                &mut view.pending_edit,
+                Edit::AddField { page, rect: [at[0], at[1] - h, at[0] + w, at[1]], kind: tool.new_field(join), name: None },
+            );
             out.placed = true;
         }
         return out;
@@ -796,7 +799,10 @@ pub(crate) fn nudge_keys(ctx: &egui::Context, keys: PageKeys, view: &mut DocView
     let Ok(offset) = doc.object_move_offset(page, [f64::from(delta.x), f64::from(delta.y)]) else { return };
     let r = w.rect;
     let rect = [r[0] + offset[0], r[1] + offset[1], r[2] + offset[0], r[3] + offset[1]];
-    view.pending_edit = Some(Edit::SetFieldProps { name, props: Box::new(FieldProps { rect: Some((wi, rect)), ..Default::default() }) });
+    crate::canvas::queue(
+        &mut view.pending_edit,
+        Edit::SetFieldProps { name, props: Box::new(FieldProps { rect: Some((wi, rect)), ..Default::default() }) },
+    );
 }
 
 /// Delete removes the selected fields; Escape clears the selection.
@@ -845,7 +851,8 @@ pub(crate) fn keys(ctx: &egui::Context, keys: PageKeys, view: &mut DocView) {
     }
     let del = keys.pressed(ctx, egui::Key::Delete) || keys.pressed(ctx, egui::Key::Backspace);
     if del {
-        view.pending_edit = delete_selected(view);
+        let edit = delete_selected(view);
+        crate::canvas::queue(&mut view.pending_edit, edit);
     } else if keys.pressed(ctx, egui::Key::Escape) {
         view.prepare.selected = None;
         view.prepare.also.clear();

@@ -352,12 +352,13 @@ impl Focus {
     }
 }
 
-/// The field `focus` is on: the twin with its field object, or else the first field with its name.
+/// The field `focus` is on: the twin with its field object, or the first field with its name when
+/// no object is known. Another field that has the name is not the one it was opened on.
 pub(crate) fn focused_field<'a>(focus: &Focus, form: &'a [FormField]) -> Option<&'a FormField> {
-    focus.obj.and_then(|o| form.iter().find(|f| f.obj == o && f.name == focus.name)).or_else(|| form.iter().find(|f| f.name == focus.name))
+    form.iter().find(|f| f.name == focus.name && focus.obj.is_none_or(|obj| f.obj == obj))
 }
 
-/// The edit picking the options at `picked` (positions in `f`'s options) in the list box `f`.
+/// The edit picking the options at `picked` (positions in `f`'s options) in the list or combo box `f`.
 /// The edit names the field, and positions are read in the first field of that name: a same-name
 /// twin listing its options in another order gives its picks as positions there. One option
 /// missing there goes by export value.
@@ -413,12 +414,6 @@ pub(crate) fn refresh_draft(focus: &mut Focus, before: (&str, &[String]), after:
     }
 }
 
-/// The one field called `name`, when there is just one.
-fn only_field<'a>(form: &'a [FormField], name: &str) -> Option<&'a FormField> {
-    let mut named = form.iter().filter(|f| f.name == name);
-    named.next().filter(|_| named.next().is_none())
-}
-
 /// What becomes of a draft when its editor closes.
 #[derive(Debug, PartialEq)]
 pub(crate) enum DraftEnd {
@@ -463,36 +458,35 @@ fn hides(f: &FormField, form: &[FormField]) -> bool {
 /// discarded, which the notice bar says.
 ///
 /// The editor names its widget by its place among the field's widgets, which is another widget
-/// once one before it went with its page: the widget is found again by its object. With the
-/// objects numbered anew (`renumbered`: a full save, or undo or redo across one) an object's
-/// number may be another field's or widget's, and so it may in a dynamic XFA form, whose pages
-/// and widgets are made again whenever a field changes. The field is then the one with its
-/// name, when only one has it and it has a single widget.
+/// once one before it went with its page, and its field by a name another field can have by now:
+/// both are found again by what they were in `before`, the document as the view knew it
+/// ([`Document::typed_field_now`](pdfcraft_engine::Document::typed_field_now)), and the editor
+/// closes when they can't be.
 pub(crate) fn follow_draft(
     view: &mut DocView,
     mut focus: Focus,
     focused: Option<(String, Option<ObjRef>, usize)>,
     doc: &pdfcraft_engine::Document,
-    renumbered: bool,
+    before: Option<&pdfcraft_engine::PageRecord>,
     stranded: &mut Vec<crate::page_moves::Stranded>,
 ) {
     let form = &doc.form;
-    let by_name = renumbered || doc.xfa.is_some();
     let typed = focus.typed();
-    let field = if by_name { only_field(form, &focus.name).filter(|f| f.widgets.len() == 1) } else { focused_field(&focus, form) };
-    let widget = field.and_then(|f| match focus.at {
-        _ if by_name => Some(0),
-        Some(at) => f.widgets.iter().position(|w| w.obj == at),
-        None => Some(focus.widget),
-    });
-    let (Some(f), Some(widget)) = (field, widget) else {
+    let now = match before {
+        Some(before) => {
+            let at = pdfcraft_engine::TypedAt { field: focus.obj, widget: focus.at };
+            doc.typed_field_now(before, &focus.name, at).map(|(f, widget)| (f, widget.unwrap_or(focus.widget)))
+        }
+        None => focused_field(&focus, form).map(|f| (f, focus.widget)),
+    };
+    let Some((f, widget)) = now else {
         set_aside(view, &focus, stranded);
         return;
     };
     // The field is still there: leaving it later runs its exit, and staying runs no second enter.
     view.forms.focused = focused.map(|(name, obj, was)| {
         let here = name == focus.name && was == focus.widget;
-        (name, if here && by_name { Some(f.obj) } else { obj }, if here { widget } else { was })
+        (name, if here { obj.map(|_| f.obj) } else { obj }, if here { widget } else { was })
     });
     focus.widget = widget;
     focus.password |= is_password(f);
@@ -810,8 +804,10 @@ fn set_aside(view: &mut DocView, focus: &Focus, stranded: &mut Vec<crate::page_m
     }
     if focus.password {
         view.password_discarded |= !focus.text.is_empty();
+        view.typing_lost |= !focus.text.is_empty();
     } else {
         crate::page_moves::strand(stranded, &focus.text);
+        view.typing_lost |= !focus.text.trim().is_empty();
     }
 }
 
@@ -1543,8 +1539,9 @@ pub(crate) fn overlay(
             if let Some(fx) = view.forms.focus.as_mut() {
                 fx.list = st;
             }
-            if let Some((export, _)) = chosen.and_then(|i| f.options.get(i)) {
-                edit = Some(Edit::SetFieldValue { name: f.name.clone(), value: FieldValue::Choice(vec![export.clone()]) });
+            if let Some(chosen) = chosen.filter(|i| *i < f.options.len()) {
+                // The option chosen, of those that share its export value.
+                edit = Some(list_pick_edit(form, f, vec![chosen]));
                 close = true;
             }
             let clicked_away = !resp.response.contains_pointer() && clicked_outside();

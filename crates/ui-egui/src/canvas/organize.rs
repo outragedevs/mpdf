@@ -110,10 +110,10 @@ fn organize_toolbar(view: &mut DocView, info: &DocInfo, editable: bool, dirty: b
             ui.add_enabled_ui(editable, |ui| {
                 ui.add_space(8.0);
                 if ui.add_enabled_ui(first > 0, |ui| icons::button(ui, "chevron-left", 30.0, false, tl!("Move earlier"))).inner.clicked() {
-                    view.pending_edit = Some(Edit::MovePages { pages: targets.clone(), to: first - 1 });
+                    crate::canvas::queue(&mut view.pending_edit, Edit::MovePages { pages: targets.clone(), to: first - 1 });
                 }
                 if ui.add_enabled_ui(last + 1 < n, |ui| icons::button(ui, "chevron-right", 30.0, false, tl!("Move later"))).inner.clicked() {
-                    view.pending_edit = Some(Edit::MovePages { pages: targets.clone(), to: first + 1 });
+                    crate::canvas::queue(&mut view.pending_edit, Edit::MovePages { pages: targets.clone(), to: first + 1 });
                 }
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -167,7 +167,7 @@ fn organize_toolbar(view: &mut DocView, info: &DocInfo, editable: bool, dirty: b
             view.pending_action = Some(ViewAction::PastePages);
         }
         if del && targets.len() < n {
-            view.pending_edit = Some(Edit::DeletePages { pages: targets });
+            crate::canvas::queue(&mut view.pending_edit, Edit::DeletePages { pages: targets });
         }
         if esc {
             view.selected.clear();
@@ -395,12 +395,12 @@ pub(super) fn organize_grid(
                                 {
                                     let label = crate::i18n::fmt(tl!(key), &[("label", &p.label)]);
                                     if icons::button(ui, icon, 26.0, false, &label).clicked() {
-                                        view.pending_edit = Some(Edit::RotatePages { pages: vec![i], degrees });
+                                        crate::canvas::queue(&mut view.pending_edit, Edit::RotatePages { pages: vec![i], degrees });
                                     }
                                 }
                                 let label = crate::i18n::fmt(tl!("Delete page {label}"), &[("label", &p.label)]);
                                 if ui.add_enabled_ui(info.pages.len() > 1, |ui| icons::button(ui, "trash-2", 26.0, false, &label)).inner.clicked() {
-                                    view.pending_edit = Some(Edit::DeletePages { pages: vec![i] });
+                                    crate::canvas::queue(&mut view.pending_edit, Edit::DeletePages { pages: vec![i] });
                                 }
                             });
                         },
@@ -502,7 +502,7 @@ pub(super) fn organize_grid(
                 if let Some(gap) = drop_gap(&cells, p) {
                     if copying {
                         // The copies land at the gap as it is: nothing leaves its place.
-                        view.pending_edit = Some(Edit::DuplicatePages { pages: pages.clone(), at: Some(gap) });
+                        crate::canvas::queue(&mut view.pending_edit, Edit::DuplicatePages { pages: pages.clone(), at: Some(gap) });
                         view.selected = (gap..gap + pages.len()).collect();
                     } else {
                         // `to` counts positions without the moving pages.
@@ -510,7 +510,7 @@ pub(super) fn organize_grid(
                         let first = pages[0];
                         let contiguous = pages.windows(2).all(|w| w[1] == w[0] + 1);
                         if !(contiguous && to == first) {
-                            view.pending_edit = Some(Edit::MovePages { pages: pages.clone(), to });
+                            crate::canvas::queue(&mut view.pending_edit, Edit::MovePages { pages: pages.clone(), to });
                             view.selected = (to..to + pages.len()).collect();
                         }
                     }

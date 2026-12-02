@@ -240,7 +240,7 @@ pub(crate) fn keys(ctx: &egui::Context, keys: PageKeys, view: &mut DocView) {
     let del = keys.pressed(ctx, egui::Key::Delete) || keys.pressed(ctx, egui::Key::Backspace);
     let esc = keys.pressed(ctx, egui::Key::Escape);
     if del && let Some((page, index)) = view.links.selected.take() {
-        view.pending_edit = Some(Edit::DeleteLink { page, index });
+        crate::canvas::queue(&mut view.pending_edit, Edit::DeleteLink { page, index });
     } else if esc {
         view.links.selected = None;
     }

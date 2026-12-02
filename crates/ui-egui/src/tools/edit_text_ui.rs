@@ -960,7 +960,7 @@ pub(crate) fn page_input(cx: PageToolContext<'_>, lines: &[pdfcraft_engine::Text
                 }
             };
             if preview != b {
-                view.pending_edit = Some(edit);
+                crate::canvas::queue(&mut view.pending_edit, edit);
             }
         }
         return true;

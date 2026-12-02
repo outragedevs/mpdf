@@ -172,7 +172,7 @@ pub(crate) fn panel(app: &mut PdfCraftApp, ui: &mut egui::Ui, t: &Tokens) {
         app.left = LeftPanel::AllTools;
     }
     match act {
-        Some(Act::Edit(edit)) => view.pending_edit = Some(*edit),
+        Some(Act::Edit(edit)) => crate::canvas::queue(&mut view.pending_edit, *edit),
         Some(Act::View(action)) => view.pending_action = Some(action),
         Some(Act::Command(command)) => app.run_command(command),
         None => {}

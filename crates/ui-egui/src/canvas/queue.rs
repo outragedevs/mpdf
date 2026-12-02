@@ -8,8 +8,11 @@ use pdfcraft_engine::Edit;
 /// The label of a batch that is a queue. It is never applied as a batch, so it is never shown.
 pub(crate) const QUEUED: &str = "Queued edits";
 
-/// Puts `edit` after what is in `queue`.
-pub(crate) fn queue(queue: &mut Option<Edit>, edit: Edit) {
+/// Puts `edit`, if there is one, after what is in `queue`. Whatever makes an edit for a view puts
+/// it here: set in the place of what waits, it took the place of what was typed in a field the
+/// same click left.
+pub(crate) fn queue(queue: &mut Option<Edit>, edit: impl Into<Option<Edit>>) {
+    let Some(edit) = edit.into() else { return };
     let waiting = queue.take().map(all_queued).unwrap_or_default();
     *queue = queue_of(waiting.into_iter().chain(all_queued(edit)));
 }
@@ -22,18 +25,19 @@ pub(crate) fn all_queued(queue: Edit) -> Vec<Edit> {
     }
 }
 
-/// How many edits [`all_queued`] has of `queue`.
-pub(crate) fn queued_count(queue: &Edit) -> usize {
-    match queue {
-        Edit::Batch { label, edits } if label == QUEUED => edits.len(),
-        _ => 1,
-    }
-}
-
 /// `edits` as a queue.
 pub(crate) fn queue_of(edits: impl IntoIterator<Item = Edit>) -> Option<Edit> {
     let mut edits: Vec<Edit> = edits.into_iter().collect();
     if edits.len() > 1 { Some(Edit::Batch { label: QUEUED.into(), edits }) } else { edits.pop() }
+}
+
+/// The edits waiting in `queue`, in order.
+pub(crate) fn waiting(queue: &Option<Edit>) -> &[Edit] {
+    match queue {
+        Some(Edit::Batch { label, edits }) if label == QUEUED => edits,
+        Some(edit) => std::slice::from_ref(edit),
+        None => &[],
+    }
 }
 
 /// Takes the first edit out of `queue`.
@@ -67,13 +71,15 @@ mod tests {
     #[test]
     fn edits_wait_in_order_and_none_takes_anothers_place() {
         let mut waiting = None;
+        queue(&mut waiting, None);
+        assert_eq!(waiting, None);
         queue(&mut waiting, rotate(90));
         assert_eq!(waiting, Some(rotate(90)), "one edit is itself");
         // A step of several stays one.
         let step = Edit::Batch { label: "Step".into(), edits: vec![rotate(180), rotate(270)] };
         queue(&mut waiting, step.clone());
         queue(&mut waiting, rotate(-90));
-        assert_eq!(waiting.as_ref().map(queued_count), Some(3));
+        assert_eq!(super::waiting(&waiting).len(), 3);
         assert_eq!(waiting.as_ref().map(single_edits).unwrap_or_default().len(), 4);
         assert_eq!(take_queued(&mut waiting), Some(rotate(90)));
         assert_eq!(take_queued(&mut waiting), Some(step));

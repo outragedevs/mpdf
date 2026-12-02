@@ -319,10 +319,24 @@ impl PdfCraftApp {
     /// As [`Self::run_button_script_target`], for a button clicked in `pane`: its script
     /// reads that pane's zoom, page and field highlight.
     pub(crate) fn run_button_script_from(&mut self, pane: ScriptPane, id: DocId, field: &str, identity: Option<u64>, script: &str) {
+        let clicked = self.session.get(id).map(|d| d.page_record());
         // A script reads the fields: include what's still being typed in one (#166).
         if !self.commit_form_typing() {
             return;
         }
+        // The button clicked, not one that has its name by now.
+        let identity = match (&clicked, self.session.get(id)) {
+            (Some(before), Some(doc)) if !doc.is_recorded(before) => {
+                let is_it =
+                    |f: &&pdfcraft_engine::FormField| f.name == field && identity.is_none_or(|id| pdfcraft_engine::js::field_object_id(f.obj) == id);
+                let Some(now) = before.form().iter().find(is_it).and_then(|was| doc.field_now(before, was)) else {
+                    self.notify_tr(crate::canvas::NOT_DONE);
+                    return;
+                };
+                Some(pdfcraft_engine::js::field_object_id(now.obj))
+            }
+            _ => identity,
+        };
         #[cfg(not(target_arch = "wasm32"))]
         if self.session.get(id).is_some_and(|d| d.info.xfa.is_none()) {
             self.start_ui_script(pane, id, script, Some(field), identity);
@@ -376,9 +390,27 @@ impl PdfCraftApp {
     /// As [`Self::run_link_script`], for a link clicked in `pane`: its script reads that
     /// pane's zoom, page and field highlight.
     pub(crate) fn run_link_script_from(&mut self, pane: ScriptPane, id: DocId, page: usize, index: usize) {
+        let clicked = self.session.get(id).map(|d| (d.page_record(), d.info.links.iter().find(|l| (l.page, l.index) == (page, index)).cloned()));
         if !self.commit_form_typing() {
             return;
         }
+        // The link clicked, not what is in its place by now.
+        let (page, index) = match (&clicked, self.session.get(id)) {
+            (Some((before, link)), Some(doc)) if !doc.is_recorded(before) => {
+                // The pages of a form laid out from XFA are made again as a field changes.
+                let now =
+                    if doc.xfa.is_some() { Some(page) } else { doc.page_places(before, &doc.page_record()).places.get(page).copied().flatten() };
+                let same = |l: &&pdfcraft_render::Link| {
+                    Some(l.page) == now && link.as_ref().is_some_and(|link| (&l.rect, &l.target) == (&link.rect, &link.target))
+                };
+                let Some(now) = doc.info.links.iter().find(same) else {
+                    self.notify_tr(crate::canvas::NOT_DONE);
+                    return;
+                };
+                (now.page, now.index)
+            }
+            _ => (page, index),
+        };
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.start_link_script(pane, id, page, index);

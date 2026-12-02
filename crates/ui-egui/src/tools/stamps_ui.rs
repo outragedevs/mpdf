@@ -68,13 +68,16 @@ pub(crate) fn place(cx: PageToolContext<'_>, kind: pdfcraft_engine::StampKind, b
     let rect = [f64::from(a[0].min(b[0])), f64::from(a[1].min(b[1])), f64::from(a[0].max(b[0])), f64::from(a[1].max(b[1]))];
     let by = (kind.group() == pdfcraft_engine::StampGroup::Dynamic).then(|| by_line.to_owned());
     let shape = pdfcraft_engine::Shape::Stamp { rect, stamp: kind, by };
-    view.pending_edit = Some(pdfcraft_engine::Edit::AddAnnotation(pdfcraft_engine::NewAnnotation {
-        page,
-        style: pdfcraft_engine::Style::default_for(&shape),
-        shape,
-        contents: String::new(),
-        author: author.to_owned(),
-    }));
+    crate::canvas::queue(
+        &mut view.pending_edit,
+        pdfcraft_engine::Edit::AddAnnotation(pdfcraft_engine::NewAnnotation {
+            page,
+            style: pdfcraft_engine::Style::default_for(&shape),
+            shape,
+            contents: String::new(),
+            author: author.to_owned(),
+        }),
+    );
     true
 }
 
@@ -98,14 +101,17 @@ pub(crate) fn place_custom(
     let (vx, vy) = xf.screen_to_view(p);
     let u = page_info.view_to_user(vx, vy);
     let (x, y) = (f64::from(u[0]), f64::from(u[1]));
-    view.pending_edit = Some(pdfcraft_engine::Edit::AddCustomStamp {
-        page,
-        rect: [x, y, x, y],
-        name: stamp.name.clone(),
-        file: pdfcraft_engine::MarkFile { name: stamp.file.clone(), bytes: stamp.data.clone(), page: stamp.page },
-        author: author.to_owned(),
-        line: line.clone(),
-    });
+    crate::canvas::queue(
+        &mut view.pending_edit,
+        pdfcraft_engine::Edit::AddCustomStamp {
+            page,
+            rect: [x, y, x, y],
+            name: stamp.name.clone(),
+            file: pdfcraft_engine::MarkFile { name: stamp.file.clone(), bytes: stamp.data.clone(), page: stamp.page },
+            author: author.to_owned(),
+            line: line.clone(),
+        },
+    );
     true
 }
 

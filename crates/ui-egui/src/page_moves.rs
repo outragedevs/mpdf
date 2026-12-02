@@ -41,6 +41,7 @@ impl PageMoves {
     }
 
     /// Whether the objects have other numbers: those kept from before say nothing.
+    #[cfg(test)]
     pub(crate) fn renumbered(&self) -> bool {
         self.renumbered
     }
