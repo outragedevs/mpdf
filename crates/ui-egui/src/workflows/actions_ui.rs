@@ -217,10 +217,8 @@ pub fn encode(actions: &[Action]) -> serde_json::Value {
         actions
             .iter()
             .map(|a| {
-                // Steps this build doesn't have are written back as they were stored.
-                let dropped = a.dropped.iter().map(|(id, arg)| serde_json::json!([id, arg]));
-                let steps: Vec<serde_json::Value> =
-                    a.steps.iter().map(|s| serde_json::json!([s.id(), s.arg().unwrap_or("")])).chain(dropped).collect();
+                // Steps this build doesn't have are written back as stored, in their places.
+                let steps: Vec<serde_json::Value> = a.stored().into_iter().map(|(id, arg)| serde_json::json!([id, arg])).collect();
                 serde_json::json!({ "name": a.name, "description": a.description, "steps": steps })
             })
             .collect(),
@@ -233,19 +231,14 @@ pub fn decode(v: &serde_json::Value) -> Vec<Action> {
             list.iter()
                 .filter_map(|a| {
                     let name = a["name"].as_str()?.to_string();
-                    let mut steps = Vec::new();
-                    let mut dropped = Vec::new();
-                    for s in a["steps"].as_array()? {
-                        let Some(id) = s[0].as_str() else { continue };
-                        let arg = s[1].as_str().unwrap_or("");
-                        match Step::from_id(id, arg) {
-                            Some(step) => steps.push(step),
-                            // A step mPDF no longer has (Detect form fields, say): kept aside, named
-                            // in the wizard, and never run.
-                            None => dropped.push((id.to_string(), arg.to_string())),
-                        }
-                    }
-                    Some(Action { name, description: a["description"].as_str().unwrap_or("").to_string(), steps, builtin: false, dropped })
+                    let stored: Vec<(String, String)> = a["steps"]
+                        .as_array()?
+                        .iter()
+                        .filter_map(|s| Some((s[0].as_str()?.to_string(), s[1].as_str().unwrap_or("").to_string())))
+                        .collect();
+                    // A step mPDF no longer has (Detect form fields, say) is kept aside in its place,
+                    // named in the wizard, and never run.
+                    Some(Action::from_stored(name, a["description"].as_str().unwrap_or("").to_string(), &stored))
                 })
                 .collect()
         })
@@ -257,7 +250,7 @@ pub fn dropped_note(a: &Action) -> Option<String> {
     if a.dropped.is_empty() {
         return None;
     }
-    let names: Vec<&str> = a.dropped.iter().map(|(id, _)| tl!(pdfcraft_engine::actions::dropped_step_name(id))).collect();
+    let names: Vec<&str> = a.dropped.iter().map(|d| tl!(pdfcraft_engine::actions::dropped_step_name(&d.id))).collect();
     let steps = names.join(", ");
     Some(if a.steps.is_empty() {
         crate::i18n::fmt(tl!("This action can't run: mPDF no longer has its steps ({steps}). Edit it to add steps."), &[("steps", &steps)])
@@ -384,7 +377,7 @@ fn edit_body(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: &Tokens) -> bool {
         }
     });
     if let Some(i) = remove {
-        a.steps.remove(i);
+        a.remove_step(i);
     }
     let all = Step::all();
     let add = &mut app.wizard.add;

@@ -7784,10 +7784,31 @@ fn an_action_with_no_steps_refuses_to_run() {
     let mut called = false;
     let err = actions::run_on(&action, "q.pdf", src.clone(), true, |_, _| called = true).unwrap_err();
     assert!(err.contains("no steps"), "{err}");
-    action.dropped = vec![("detect_form_fields".into(), String::new()), ("some_future_step".into(), "x".into())];
+    action.dropped = vec![
+        actions::DroppedStep { before: 0, id: "detect_form_fields".into(), arg: String::new() },
+        actions::DroppedStep { before: 0, id: "some_future_step".into(), arg: "x".into() },
+    ];
     let err = actions::run_on(&action, "q.pdf", src, true, |_, _| called = true).unwrap_err();
     assert!(err.contains("Detect form fields") && err.contains("some_future_step"), "{err}");
     assert!(!called, "no step started");
+}
+
+/// Steps this build doesn't have keep their places: read and written back unchanged they come
+/// out in the stored order, and removing a step keeps them among the steps around them.
+#[test]
+fn dropped_steps_keep_their_places() {
+    let stored = |list: &[(&str, &str)]| list.iter().map(|(i, a)| (i.to_string(), a.to_string())).collect::<Vec<_>>();
+    let order = stored(&[("detect_form_fields", ""), ("flatten_fields", ""), ("set_title", "Q3"), ("future", "x"), ("sanitize", "")]);
+    let mut a = actions::Action::from_stored("Mixed".into(), String::new(), &order);
+    assert_eq!(a.steps, [actions::Step::FlattenFields, actions::Step::SetTitle("Q3".into()), actions::Step::Sanitize]);
+    assert_eq!(a.stored(), order, "read and written back in the same order");
+    a.remove_step(1);
+    assert_eq!(a.stored(), stored(&[("detect_form_fields", ""), ("flatten_fields", ""), ("future", "x"), ("sanitize", "")]));
+    a.remove_step(0);
+    a.steps.push(actions::Step::FlattenComments);
+    assert_eq!(a.stored(), stored(&[("detect_form_fields", ""), ("future", "x"), ("sanitize", ""), ("flatten_comments", "")]));
+    a.remove_step(9);
+    assert_eq!(a.stored().len(), 4, "a step that isn't there changes nothing");
 }
 
 /// #5080: a "Run a JavaScript" step honours the caller's JavaScript preference. With it on, the

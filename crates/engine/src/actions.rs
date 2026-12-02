@@ -123,9 +123,62 @@ pub struct Action {
     pub steps: Vec<Step>,
     /// One of PdfCraft's own actions (can't be edited or deleted).
     pub builtin: bool,
-    /// Stored steps this build doesn't have (id and argument), left out of `steps` when a saved
-    /// action was loaded and kept so saving it again doesn't lose them.
-    pub dropped: Vec<(String, String)>,
+    /// Stored steps this build doesn't have, left out of `steps` when a saved action was loaded
+    /// and kept, in their place, so saving it again doesn't lose or move them.
+    pub dropped: Vec<DroppedStep>,
+}
+
+/// A stored step this build doesn't have.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DroppedStep {
+    /// How many of the action's `steps` come before it.
+    pub before: usize,
+    pub id: String,
+    pub arg: String,
+}
+
+impl Action {
+    /// Build an action from its stored steps (`[id, argument]` in order), keeping the ones this
+    /// build doesn't have aside, each in its place.
+    pub fn from_stored(name: String, description: String, stored: &[(String, String)]) -> Action {
+        let mut steps = Vec::new();
+        let mut dropped = Vec::new();
+        for (id, arg) in stored {
+            match Step::from_id(id, arg) {
+                Some(step) => steps.push(step),
+                None => dropped.push(DroppedStep { before: steps.len(), id: id.clone(), arg: arg.clone() }),
+            }
+        }
+        Action { name, description, steps, builtin: false, dropped }
+    }
+
+    /// The steps as stored (`[id, argument]`), the dropped ones back in their places: an action
+    /// read with [`Action::from_stored`] and not changed is written back as it was read.
+    pub fn stored(&self) -> Vec<(String, String)> {
+        let mut out = Vec::with_capacity(self.steps.len() + self.dropped.len());
+        let mut dropped = self.dropped.iter().peekable();
+        for (i, step) in self.steps.iter().enumerate() {
+            while let Some(d) = dropped.next_if(|d| d.before <= i) {
+                out.push((d.id.clone(), d.arg.clone()));
+            }
+            out.push((step.id().to_string(), step.arg().unwrap_or("").to_string()));
+        }
+        out.extend(dropped.map(|d| (d.id.clone(), d.arg.clone())));
+        out
+    }
+
+    /// Remove step `i`; the dropped steps after it stay after the steps they followed.
+    pub fn remove_step(&mut self, i: usize) {
+        if i >= self.steps.len() {
+            return;
+        }
+        self.steps.remove(i);
+        for d in &mut self.dropped {
+            if d.before > i {
+                d.before -= 1;
+            }
+        }
+    }
 }
 
 /// The built-in actions.
@@ -235,7 +288,7 @@ pub fn run_on(
         return Err(match action.dropped.is_empty() {
             true => "the action has no steps to run".to_string(),
             false => {
-                let names: Vec<&str> = action.dropped.iter().map(|(id, _)| dropped_step_name(id)).collect();
+                let names: Vec<&str> = action.dropped.iter().map(|d| dropped_step_name(&d.id)).collect();
                 format!("the action has no steps to run: mPDF no longer has {}", names.join(", "))
             }
         });

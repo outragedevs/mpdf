@@ -134,11 +134,13 @@ fn actions_with_removed_steps_say_so_and_do_not_run_empty() {
     ]);
     app.restore(&saved.to_string());
     assert_eq!(app.custom_actions[0].steps, []);
-    assert_eq!(app.custom_actions[0].dropped, [("detect_form_fields".to_string(), String::new())]);
+    assert_eq!(app.custom_actions[0].dropped.len(), 1);
+    assert_eq!(app.custom_actions[0].dropped[0].id, "detect_form_fields");
     assert_eq!(app.custom_actions[1].steps, [Step::SetTitle("Q3".into())]);
     // Saving the settings writes the stored step back as it was.
     let again: serde_json::Value = serde_json::from_str(&app.persist()).unwrap();
     assert_eq!(again["actions"][0]["steps"], serde_json::json!([["detect_form_fields", ""]]));
+    assert_eq!(again["actions"][1]["steps"], saved["actions"][1]["steps"], "the removed step stays where it was");
     let restored = app.persist();
 
     let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_eframe(move |_cc| {
@@ -158,4 +160,17 @@ fn actions_with_removed_steps_say_so_and_do_not_run_empty() {
     h.run_steps(3);
     h.get_by_label("Steps mPDF no longer has were left out: Detect form fields.");
     assert!(!h.get_by_label("Start").accesskit_node().is_disabled());
+
+    // Edited, the removed step stays ahead of the steps that followed it.
+    h.get_by_label("Edit…").click();
+    h.run_steps(2);
+    h.state_mut().wizard.editing.as_mut().unwrap().1.steps.push(Step::FlattenComments);
+    h.run_steps(2);
+    // The first step's Remove: the top one.
+    h.get_all_by_label("Remove").min_by(|a, b| a.rect().top().total_cmp(&b.rect().top())).unwrap().click();
+    h.run_steps(2);
+    let edited = &h.state().wizard.editing.as_ref().unwrap().1;
+    let stored: Vec<(String, String)> =
+        [("detect_form_fields", ""), ("flatten_comments", "")].iter().map(|(i, a)| (i.to_string(), a.to_string())).collect();
+    assert_eq!(edited.stored(), stored);
 }
