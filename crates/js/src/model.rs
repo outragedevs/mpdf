@@ -548,13 +548,28 @@ impl Panel {
 /// for those scripts, whatever script the run was for, so this is kept apart from
 /// [`Outcome::alerts`] and [`Outcome::requests`]: the caller decides what an unasked script may
 /// have of it, and must not give it the rights of the script that was asked for. The fields
-/// they changed are in [`Outcome::changed`] and their console lines in [`Outcome::console`]; the
-/// layers they turned are not turned and so are nowhere.
+/// they changed are kept apart too, because what becomes of the script's own changes (a Format
+/// script's are not applied, a failing script's are dropped) must not become of theirs. Their
+/// console lines are in [`Outcome::console`]; the layers they turned are not turned and so are
+/// nowhere.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Initial {
     /// The messages they showed, in order.
     pub alerts: Vec<Message>,
     pub requests: Vec<Request>,
+    /// Fields whose value or properties they changed, as they left them (the script that
+    /// followed started from these, and its own [`Outcome::changed`] shows a field it changed
+    /// again as it left it).
+    pub changed: Vec<FieldState>,
+    /// Of those, the ones their calculations filled in, which their Format scripts redraw.
+    pub formatted: std::collections::BTreeSet<String>,
+}
+
+impl Initial {
+    /// Whether they did nothing a caller must decide about.
+    pub fn is_empty(&self) -> bool {
+        self.alerts.is_empty() && self.requests.is_empty() && self.changed.is_empty() && self.formatted.is_empty()
+    }
 }
 
 /// What running a script did.

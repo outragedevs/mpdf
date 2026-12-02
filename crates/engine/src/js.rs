@@ -516,6 +516,9 @@ pub struct JsRunner {
     pub output: JsOutput,
     pub(crate) refused: Option<String>,
     pub(crate) callbacks_touched_realm: bool,
+    /// What the document scripts changed when a callback of this edit started the realm, until
+    /// the form takes it ([`Scripts::take_initial`]).
+    initial: Vec<FieldChange>,
     /// The layers this edit's callbacks turned (`ocg.state`), by their places in
     /// [`pdfcraft_js::DocInfo::layers`], each as the last one left it. They are turned in the
     /// viewer when the edit is made ([`Session::apply`]), and not at all when it is refused.
@@ -660,6 +663,7 @@ impl JsRunner {
             output: JsOutput::default(),
             refused: None,
             callbacks_touched_realm: false,
+            initial: Vec::new(),
             turned: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             callback_started: None,
@@ -740,6 +744,10 @@ impl Scripts for JsRunner {
         self.refused.is_some()
     }
 
+    fn take_initial(&mut self) -> Vec<FieldChange> {
+        std::mem::take(&mut self.initial)
+    }
+
     /// Run field `target`'s script for `event` over the form's fields, keeping what it showed and
     /// asked for; a refusal carries its last message.
     fn run(&mut self, event: FieldEvent, script: &str, target: &Field, value: &str, fields: &[Field], doc: &pdfcraft_cos::Document) -> ScriptResult {
@@ -783,6 +791,21 @@ impl Scripts for JsRunner {
         let mut o = o;
         settle_initializer(&mut o);
         self.callbacks_touched_realm |= !o.realm_untouched;
+        // What the document scripts changed, if this callback started the realm, is applied
+        // whatever becomes of the callback's own result ([`Scripts::take_initial`]); their
+        // resets go out with the callback's own requests, as a field script's do.
+        if let Some(initial) = o.initial.take() {
+            let pdfcraft_js::Initial { requests, changed, formatted, .. } = *initial;
+            let baseline = self.callback_fields(doc, fields);
+            let made = changes(&baseline, &changed, &formatted);
+            if made.iter().any(|change| {
+                *change != FieldChange { name: change.name.clone(), object: change.object, value: change.value.clone(), ..Default::default() }
+            }) {
+                self.invalidate_field_snapshots();
+            }
+            self.initial.extend(made);
+            o.requests.splice(0..0, requests);
+        }
         self.output.absorb(&o);
         if o.execution_refused || o.reset_limit_exceeded || o.calculation_limit_exceeded {
             self.refused = Some(o.error.clone().unwrap_or_else(|| "form script exceeded its execution budget".into()));
@@ -928,25 +951,31 @@ impl SignEvent {
 /// (`why/live-scripts-off.md`):
 ///
 /// - they never add or show a page from a template, as no unasked script does;
-/// - a `resetForm` stays, as do the fields they changed: the form alone;
+/// - a `resetForm` stays, as do the fields they changed: the form alone. Both stay in
+///   [`Outcome::initial`], apart from the script's own, so that what becomes of the script's
+///   changes (a failing link's are dropped, a Format script's are not applied) does not become
+///   of theirs: [`fold_initializer`] or [`JsRunner`] applies them, once;
 /// - their messages and everything else they asked the viewer for go to the console and are not
 ///   done; the layers they turned are not turned (the script realm leaves them out of
 ///   [`Outcome::layers`]).
 ///
 /// What they define stays in the realm either way: a button's script calls it.
 ///
-/// Takes it out of the outcome, so it does nothing when called again.
+/// Called again, it does nothing more. A refused run keeps nothing of them: the realm that ran
+/// them is discarded, and they run again in the next.
 pub(crate) fn settle_initializer(o: &mut Outcome) {
-    let Some(initial) = o.initial.take() else { return };
-    let pdfcraft_js::Initial { alerts, requests } = *initial;
+    let Some(initial) = o.initial.as_mut() else { return };
     if o.execution_refused {
+        o.initial = None;
         return;
     }
-    let mut notes: Vec<String> =
-        alerts.into_iter().map(|a| format!("The document's opening scripts' message, not shown as nobody asked for them: {}", a.text)).collect();
+    let mut notes: Vec<String> = std::mem::take(&mut initial.alerts)
+        .into_iter()
+        .map(|a| format!("The document's opening scripts' message, not shown as nobody asked for them: {}", a.text))
+        .collect();
     let mut kept = Vec::new();
     let mut pages = false;
-    for r in requests {
+    for r in std::mem::take(&mut initial.requests) {
         match r {
             Request::Reset(_) => kept.push(r),
             Request::SpawnTemplate { .. } | Request::SetTemplateHidden { .. } => pages = true,
@@ -959,9 +988,34 @@ pub(crate) fn settle_initializer(o: &mut Outcome) {
                 .into(),
         );
     }
-    kept.append(&mut o.requests);
-    o.requests = kept;
+    initial.requests = kept;
     o.console.extend(notes);
+}
+
+/// The fields the document scripts changed and the resets they asked for ([`settle_initializer`]),
+/// put with the script's own for a run whose changes are applied as one edit: their resets
+/// first, as they ran first, and each field they changed that the script did not change again
+/// as they left it (one it did shows their change already).
+pub(crate) fn fold_initializer(o: &mut Outcome) {
+    settle_initializer(o);
+    let Some(initial) = o.initial.take() else { return };
+    let pdfcraft_js::Initial { mut requests, changed, mut formatted, .. } = *initial;
+    requests.append(&mut o.requests);
+    o.requests = requests;
+    for field in changed {
+        if !o.changed.iter().any(|f| same_field(f, &field)) {
+            o.changed.push(field);
+        }
+    }
+    o.formatted.append(&mut formatted);
+}
+
+/// Whether two field states are of the same field: by object where both know it, else by name.
+fn same_field(a: &pdfcraft_js::FieldState, b: &pdfcraft_js::FieldState) -> bool {
+    match (a.object_id, b.object_id) {
+        (Some(x), Some(y)) => x == y,
+        _ => a.name == b.name,
+    }
 }
 
 impl Session {
@@ -1326,8 +1380,8 @@ impl Session {
         page_edits: PageEdits,
     ) -> Result<Applied, EditError> {
         // First of all: what the document scripts asked for, if this run started the realm, has
-        // none of this script's rights.
-        settle_initializer(&mut o);
+        // none of this script's rights; what they changed goes in this script's edit.
+        fold_initializer(&mut o);
         if o.execution_refused {
             o.changed.clear();
             o.requests.clear();
@@ -1827,8 +1881,9 @@ mod caption_tests {
     }
 }
 
-/// A failed link action commits nothing: its field changes, requests and layer changes are
-/// dropped, its alerts, console lines and error kept (#2081).
+/// A failed link action commits nothing of its own: its field changes, requests and layer
+/// changes are dropped, its alerts, console lines and error kept (#2081). What the document
+/// scripts that ran first changed is not its own ([`Outcome::initial`]) and stays.
 fn drop_failed_link_effects(o: &mut Outcome) {
     if o.error.is_some() {
         o.changed.clear();
@@ -1887,7 +1942,8 @@ impl Session {
     /// Run link `index` on page `page` (0-based; the index is the link's place in the page's
     /// annotations) in the document's script realm, answering its prompts from `answers` in
     /// order (none: cancelled). Field changes and `resetForm` are applied as one undoable step,
-    /// unless the script failed: then nothing is committed and its requests are dropped. What the
+    /// unless the script failed: then nothing of its own is committed and its requests are
+    /// dropped (the document scripts' changes, if it started the realm, still are). What the
     /// document refuses is left out and said in the outcome's error; the rest applies.
     pub fn run_link_javascript(&mut self, id: DocId, page: usize, index: usize, answers: &[Option<String>]) -> Result<Outcome, EditError> {
         let (job, states) = self.link_job(id, page, index)?;

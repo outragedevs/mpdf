@@ -88,6 +88,15 @@ pub trait Scripts {
     /// Run `script` for `event` on `target`, whose value is `value`; `fields` is the whole form.
     fn run(&mut self, event: FieldEvent, script: &str, target: &Field, value: &str, fields: &[Field], doc: &Document) -> ScriptResult;
 
+    /// Changes that scripts run before the last [`Self::run`]'s own made to the form (the
+    /// document-level scripts, which a retained realm runs inside the first script it is asked
+    /// to run), taken out so they are applied once. They are applied whatever becomes of that
+    /// script's [`ScriptResult`]: it may have failed, or be a Format script, whose own changes
+    /// are not applied.
+    fn take_initial(&mut self) -> Vec<FieldChange> {
+        Vec::new()
+    }
+
     /// [`Self::run`] again for an appearance, with dates written in English names (`util.printd`)
     /// because no font of the field can draw the date language's (#5303); what it logs was
     /// already logged by the first run. `None` when it can't: no English dates here, or the
@@ -127,7 +136,9 @@ pub(crate) fn accept(doc: &mut Document, f: &Field, value: &str, scripts: &mut d
         let Some(js) = script else { continue };
         let all = fields(doc);
         let r = scripts.run(event, js, f, &v, &all, doc);
-        refresh_field |= r.changes.iter().any(|change| change.name == f.name && change.object.is_none_or(|id| id == f.obj));
+        let initial = scripts.take_initial();
+        refresh_field |= r.changes.iter().chain(&initial).any(|change| change.name == f.name && change.object.is_none_or(|id| id == f.obj));
+        apply_changes(doc, &initial, &f.name, Some(f.obj), scripts)?;
         apply_changes(doc, &r.changes, &f.name, Some(f.obj), scripts)?;
         if !r.rc {
             return Err(FormError::Invalid(r.message.unwrap_or_else(|| format!("{default} [ {} ]", f.name))));
@@ -137,11 +148,17 @@ pub(crate) fn accept(doc: &mut Document, f: &Field, value: &str, scripts: &mut d
     Ok((v, refresh_field))
 }
 
-/// The text a custom Format script shows for `value`, if the field has one.
-pub(crate) fn formatted(doc: &Document, f: &Field, value: &str, scripts: &mut dyn Scripts) -> Option<String> {
-    let js = f.actions.scripts.format.as_ref()?;
+/// The text a custom Format script shows for `value`, if the field has one. The script's own
+/// changes to other fields are not applied; those of the scripts that ran before it in the same
+/// run ([`Scripts::take_initial`]) are, and whether any was to `f` itself comes back with it, so
+/// the caller draws `f` as it now is.
+pub(crate) fn formatted(doc: &mut Document, f: &Field, value: &str, scripts: &mut dyn Scripts) -> Result<(Option<String>, bool), FormError> {
+    let Some(js) = f.actions.scripts.format.as_ref() else { return Ok((None, false)) };
     let r = scripts.run(FieldEvent::Format, js, f, value, &fields(doc), doc);
-    Some(r.value)
+    let initial = scripts.take_initial();
+    let own = initial.iter().any(|change| change.name == f.name && change.object.is_none_or(|id| id == f.obj));
+    apply_changes(doc, &initial, &f.name, Some(f.obj), scripts)?;
+    Ok((Some(r.value), own))
 }
 
 /// Immediate and aliased MK references of one widget; cycles and depth are bounded.

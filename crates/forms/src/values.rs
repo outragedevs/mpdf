@@ -244,6 +244,11 @@ fn recalculate_values(
         let current = f.value.first().cloned().unwrap_or_default();
         let v = if let Some(js) = &f.actions.scripts.calculate {
             let r = scripts.run(FieldEvent::Calculate, js, &f, &current, &all, doc);
+            let initial = scripts.take_initial();
+            scripting::apply_changes(doc, &initial, &f.name, Some(f.obj), scripts)?;
+            if !initial.is_empty() {
+                all = fields(doc);
+            }
             // A script may set its own field through the field object (`getField("Total").value
             // = …`) rather than through `event.value`. `apply_changes` leaves the event's own
             // field to the event, so that value is the result unless the script also assigned
@@ -683,9 +688,19 @@ pub(crate) fn merged_appearance(doc: &Document, widget: ObjRef, fresh: &Dict) ->
 
 /// Regenerate the normal appearance of every widget of a text or choice field.
 fn redraw(doc: &mut Document, f: &Field, values: &[String], scripts: &mut dyn Scripts) -> Result<(), FormError> {
-    let shown = match values {
-        [one] if matches!(f.kind, FieldKind::Text | FieldKind::Combo) => scripting::formatted(doc, f, one, scripts),
-        _ => None,
+    let (shown, touched) = match values {
+        [one] if matches!(f.kind, FieldKind::Text | FieldKind::Combo) => scripting::formatted(doc, f, one, scripts)?,
+        _ => (None, false),
+    };
+    // The scripts that ran before the Format script changed the field's look (its colour, its
+    // flags): drawn as it now is. Its value stays the one being drawn.
+    let reread;
+    let f = match touched.then(|| fields(doc).into_iter().find(|x| x.obj == f.obj)).flatten() {
+        Some(now) => {
+            reread = now;
+            &reread
+        }
+        None => f,
     };
     let in_place = f.kind == FieldKind::Text && f.has(flags::PASSWORD);
     let mut undrawn = false;

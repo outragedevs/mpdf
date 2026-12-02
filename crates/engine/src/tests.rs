@@ -7600,6 +7600,71 @@ fn a_document_script_at_the_vm_limit_does_not_block_field_edits() {
     }
 }
 
+/// [`scripted_form`] whose document script appends `7` to `qty` (so a second run would show
+/// `77`), with `script` installed as field `field`'s `event` script.
+fn appending_initializer_form(field: &str, event: &str, script: &str) -> Arc<Vec<u8>> {
+    let mut cos = pdfcraft_cos::Document::open(Arc::new(scripted_form())).unwrap();
+    pdfcraft_forms::set_document_script(
+        &mut cos,
+        "helpers",
+        Some("function times(a, b) { return a * b; } var q = getField('qty'); q.value = q.value + '7';"),
+    )
+    .unwrap();
+    pdfcraft_forms::set_field_script(&mut cos, field, event, Some(script)).unwrap();
+    Arc::new(pdfcraft_cos::write_full(&cos, &Default::default()).unwrap())
+}
+
+/// The document scripts run inside the first field script an edit runs, whichever event that
+/// is and whether it succeeds. What they write to the form is applied once, with their own
+/// rights: a Format script's display string, or a failing script, used to take it with them,
+/// and the realm, already started, never ran them again.
+#[test]
+fn the_document_scripts_changes_survive_whichever_field_script_starts_them() {
+    for (field, event) in [("price", "keystroke"), ("price", "validate"), ("total", "calculate"), ("price", "format")] {
+        for script in ["event.value = event.value;", "throw new Error('boom');"] {
+            let mut s = Session::new().with_clock(|| 1_700_000_000);
+            let id = s.open("order.pdf", None, appending_initializer_form(field, event, script), None).unwrap();
+            let qty = |s: &Session| s.get(id).unwrap().form.iter().find(|f| f.name == "qty").unwrap().value.clone();
+            s.apply(id, Edit::SetFieldValue { name: "price".into(), value: FieldValue::Text("3".into()) }).unwrap();
+            assert_eq!(qty(&s), ["7"], "{field} {event} {script}: the document scripts' change is kept");
+            s.apply(id, Edit::SetFieldValue { name: "price".into(), value: FieldValue::Text("4".into()) }).unwrap();
+            assert_eq!(qty(&s), ["7"], "{field} {event} {script}: and not made again");
+            s.undo(id).unwrap();
+            s.undo(id).unwrap();
+            assert!(qty(&s).is_empty(), "{field} {event} {script}: it is part of the first edit's undo step");
+        }
+    }
+}
+
+/// A field script that rejects the value refuses the whole edit, the document scripts' change
+/// with it; they run again, and change the form once, in the next edit.
+#[test]
+fn the_document_scripts_run_again_after_the_edit_they_started_is_refused() {
+    let mut s = Session::new().with_clock(|| 1_700_000_000);
+    let form = appending_initializer_form("price", "validate", "if (event.value == 'bad') event.rc = false;");
+    let id = s.open("order.pdf", None, form, None).unwrap();
+    let qty = |s: &Session| s.get(id).unwrap().form.iter().find(|f| f.name == "qty").unwrap().value.clone();
+    assert!(s.apply(id, Edit::SetFieldValue { name: "price".into(), value: FieldValue::Text("bad".into()) }).is_err());
+    assert!(qty(&s).is_empty());
+    assert!(!s.get(id).unwrap().dirty);
+    s.apply(id, Edit::SetFieldValue { name: "price".into(), value: FieldValue::Text("3".into()) }).unwrap();
+    assert_eq!(qty(&s), ["7"]);
+}
+
+/// A button's or the console's script that fails keeps the document scripts' change it started,
+/// once.
+#[test]
+fn the_document_scripts_changes_survive_a_failing_console_script() {
+    let mut s = Session::new().with_clock(|| 1_700_000_000);
+    let id = s.open("order.pdf", None, appending_initializer_form("price", "format", "event.value = event.value;"), None).unwrap();
+    let qty = |s: &Session| s.get(id).unwrap().form.iter().find(|f| f.name == "qty").unwrap().value.clone();
+    let o = s.run_javascript(id, "throw new Error('boom');", None).unwrap();
+    assert!(o.error.is_some());
+    assert_eq!(qty(&s), ["7"]);
+    s.run_javascript(id, "1", Some("go")).unwrap();
+    assert_eq!(qty(&s), ["7"]);
+}
+
 #[test]
 fn active_xfa_does_not_run_pdf_container_scripts_but_keeps_requested_alerts() {
     let template = pdfcraft_xfa::fixtures::scripted_template().replace(

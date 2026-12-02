@@ -105,6 +105,26 @@ fn a_failed_link_script_commits_nothing() {
     assert!(!s.get(id).unwrap().dirty);
 }
 
+/// A failing link that started the realm commits none of its own changes, but the document
+/// scripts that ran first are not its own: their change to the form is kept, once.
+#[test]
+fn a_failed_link_keeps_what_the_document_scripts_changed() {
+    let mut cos = pdfcraft_cos::Document::open(Arc::new(linked("note\\('x'\\); missing\\(\\);"))).unwrap();
+    pdfcraft_forms::set_document_script(
+        &mut cos,
+        "init",
+        Some("function note(s) { getField('log').value += s; } note('i'); resetForm(['nothing']);"),
+    )
+    .unwrap();
+    let (mut s, id) = open_pdf(pdfcraft_cos::write_full(&cos, &Default::default()).unwrap());
+    let o = s.run_link_javascript(id, 1, 1, &[]).unwrap();
+    assert!(o.error.is_some());
+    assert_eq!(log(&s, id), "i");
+    let o = s.run_link_javascript(id, 1, 1, &[]).unwrap();
+    assert!(o.error.is_some());
+    assert_eq!(log(&s, id), "i", "made once");
+}
+
 /// A link's popup menu waits for its answer, and openDoc comes back as a request only.
 #[test]
 fn a_link_menu_is_answered_and_open_doc_is_only_requested() {

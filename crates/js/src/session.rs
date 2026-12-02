@@ -224,21 +224,19 @@ impl Realm {
             out.calculation_limit_exceeded |= initial.calculation_limit_exceeded;
             // The layers they turned stay as they were, for the viewer and for the script that
             // follows: `initial.layers` is left out on purpose.
-            // The fields their calculations filled in are redrawn by their Format scripts too.
-            out.formatted.append(&mut initial.formatted);
-            for field in initial.changed {
-                if !out.changed.iter().any(|f| match (f.object_id, field.object_id) {
-                    (Some(a), Some(b)) => a == b,
-                    _ => f.name == field.name,
-                }) {
-                    out.changed.push(field);
-                }
-            }
-            // What the document scripts showed and asked for stays apart from the script's own:
-            // merged, it would be done with the rights of the script the reader asked for (a
-            // template page shown by `1+1` in the console).
-            if !initial.alerts.is_empty() || !initial.requests.is_empty() {
-                out.initial = Some(Box::new(crate::Initial { alerts: initial.alerts, requests: initial.requests }));
+            // What the document scripts showed, asked for and changed stays apart from the
+            // script's own: merged, it would be done with the rights of the script the reader
+            // asked for (a template page shown by `1+1` in the console), and lost with the
+            // script's own changes where those are not applied (a Format script's, a failing
+            // one's), though the realm is started and will not run them again.
+            let apart = crate::Initial {
+                alerts: std::mem::take(&mut initial.alerts),
+                requests: std::mem::take(&mut initial.requests),
+                changed: std::mem::take(&mut initial.changed),
+                formatted: std::mem::take(&mut initial.formatted),
+            };
+            if !apart.is_empty() {
+                out.initial = Some(Box::new(apart));
             }
             initial.console.append(&mut out.console);
             out.console = initial.console;
@@ -627,7 +625,8 @@ mod tests {
 
     /// A field a calculation of the document scripts filled in is reported as calculated, like
     /// one the script's own calculations filled in: the caller redraws it with its Format
-    /// script. The document scripts' run used to keep the value and lose that.
+    /// script. The document scripts' run used to keep the value and lose that. It is reported
+    /// apart from the script's own changes ([`crate::Initial`]), which a caller may not apply.
     #[test]
     fn fields_the_document_scripts_calculate_are_reported_as_calculated() {
         let fields = vec![FieldState::new("go", crate::FieldType::Button, vec![]), FieldState::new("total", crate::FieldType::Text, vec![])];
@@ -639,8 +638,10 @@ mod tests {
         };
         let out = ScriptSession::default().run(with("1"), &[]);
         assert_eq!(out.error, None);
-        assert_eq!(out.changed.iter().map(|f| (f.name.as_str(), f.value.clone())).collect::<Vec<_>>(), [("total", vec!["5".to_string()])]);
-        assert!(out.formatted.contains("total"), "{:?}", out.formatted);
+        assert!(out.changed.is_empty() && out.formatted.is_empty(), "{out:?}");
+        let initial = out.initial.unwrap();
+        assert_eq!(initial.changed.iter().map(|f| (f.name.as_str(), f.value.clone())).collect::<Vec<_>>(), [("total", vec!["5".to_string()])]);
+        assert!(initial.formatted.contains("total"), "{:?}", initial.formatted);
     }
 
     #[test]
