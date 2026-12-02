@@ -3181,7 +3181,9 @@ fn a_jpegs_lookup_table_is_paid_for_once() {
     };
     let (direct, direct_cost, _) = exported(Some(false), u64::MAX);
     let (streamed, streamed_cost, _) = exported(Some(true), u64::MAX);
-    assert_eq!(direct, Ok(("jpg", jpeg.clone())), "written as it is");
+    // An indexed JPEG (not valid) doesn't decode; with a soft mask it is left out, not written as
+    // it is without its transparency.
+    assert!(direct.as_ref().is_err_and(|e| e.contains("transparency")), "{direct:?}");
     assert_eq!(streamed, direct);
     let read = (lookup.raw.len() + table.len()) as u64 + pdfcraft_filters::FLATE_READ_WORK * lookup.raw.len() as u64;
     assert_eq!(streamed_cost, direct_cost + read, "one reading of the table");
@@ -3312,15 +3314,22 @@ fn a_jpeg_larger_than_its_dictionary_says_isnt_decoded() {
         d.set(b"Mask".to_vec(), Object::Array(vec![Object::Int(0); 6]));
         Stream::from_raw(d, jpeg.clone())
     };
-    let decodes = |doc: &Document, image: pdfcraft_cos::ObjRef| {
+    // Whether the file was made, and how many JPEGs that decoded.
+    let made = |doc: &Document, image: pdfcraft_cos::ObjRef| {
         crate::extract::JPEGS_DECODED.with(|n| n.set(0));
-        assert!(crate::extract::image_file_within(doc, image, &mut ImageBudget::with_work(u64::MAX)).is_ok());
-        crate::extract::JPEGS_DECODED.with(std::cell::Cell::get)
+        let file = crate::extract::image_file_within(doc, image, &mut ImageBudget::with_work(u64::MAX));
+        (file.is_ok(), crate::extract::JPEGS_DECODED.with(std::cell::Cell::get))
+    };
+    let decodes = |doc: &Document, image: pdfcraft_cos::ObjRef| {
+        let (ok, decoded) = made(doc, image);
+        assert!(ok);
+        decoded
     };
     let mut doc = Document::new_empty();
     let (honest, lying) = (doc.add(Object::Stream(keyed(4))), doc.add(Object::Stream(keyed(1))));
     assert_eq!(decodes(&doc, honest), 1);
-    assert_eq!(decodes(&doc, lying), 0);
+    // Not decoded, and left out: written as is, it would lose its colour key.
+    assert_eq!(made(&doc, lying), (false, 0));
     // The same as a mask: read as none, without being decoded.
     let mut mask = keyed(1);
     mask.dict.remove(b"Mask");
@@ -4217,6 +4226,60 @@ fn a_jpeg_that_cant_be_read_as_the_page_does_is_left_out_not_miscoloured() {
             assert!(out.images.is_empty() && out.skipped.len() == 1, "{what}: {:?}", out.skipped);
         } else {
             assert_eq!((out.images.len(), out.images.first().map(|i| &i.data)), (1, Some(&jpeg)), "{what}");
+        }
+    }
+}
+
+/// A JPEG that can't be decoded (too large to, or not the size its dictionary says) is written
+/// as is only when it has no transparency: with a soft mask, a stencil mask or a colour key, the
+/// file would show what the mask hides, so it is left out with the reason instead. Behind
+/// another filter too, where the JPEG is unwrapped first. (Not compared with the rendered page:
+/// the renderer makes room for the dictionary's size, gigabytes for these.)
+#[test]
+fn a_masked_jpeg_that_cant_be_decoded_is_left_out_not_written_opaque() {
+    for side in [20_000, 4] {
+        for wrapped in [false, true] {
+            for mask in ["none", "soft mask", "stencil mask", "colour key"] {
+                let what = format!("{side} × {side}, wrapped {wrapped}, {mask}");
+                let jpeg = flat_jpeg(&[200, 50, 50], None);
+                let mut doc = from_images(&[("flat.png".into(), png_bytes(false))]).unwrap();
+                with_image(&mut doc, |doc| {
+                    let mut d = image_dict(side, side, "DeviceRGB", 8);
+                    match mask {
+                        "soft mask" => {
+                            let m = doc.add(Object::Stream(Stream::from_raw(image_dict(8, 8, "DeviceGray", 8), vec![0; 64])));
+                            d.set(b"SMask".to_vec(), Object::Ref(m));
+                        }
+                        "stencil mask" => {
+                            let mut md = image_dict(8, 8, "DeviceGray", 1);
+                            md.remove(b"ColorSpace");
+                            md.set(b"ImageMask".to_vec(), Object::Bool(true));
+                            let m = doc.add(Object::Stream(Stream::from_raw(md, vec![0xFF; 8])));
+                            d.set(b"Mask".to_vec(), Object::Ref(m));
+                        }
+                        "colour key" => d.set(b"Mask".to_vec(), Object::Array([190, 210, 40, 60, 40, 60].map(Object::Int).to_vec())),
+                        _ => {}
+                    }
+                    if wrapped {
+                        d.set(b"Filter".to_vec(), Object::Array(vec![Object::name("FlateDecode"), Object::name("DCTDecode")]));
+                        Stream::from_raw(d, pdfcraft_filters::encode_flate(&jpeg))
+                    } else {
+                        d.set(b"Filter".to_vec(), Object::name("DCTDecode"));
+                        Stream::from_raw(d, jpeg.clone())
+                    }
+                });
+                let doc = reopen(&doc);
+                let out = extract_images(&doc, &[0], 0);
+                if mask == "none" {
+                    assert_eq!((out.images.len(), out.images.first().map(|i| &i.data)), (1, Some(&jpeg)), "{what}: written as is");
+                } else {
+                    assert!(
+                        out.images.is_empty() && out.skipped.len() == 1,
+                        "{what}: {:?}",
+                        out.images.iter().map(|i| i.extension).collect::<Vec<_>>()
+                    );
+                }
+            }
         }
     }
 }

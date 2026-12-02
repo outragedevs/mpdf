@@ -172,7 +172,10 @@ fn image(doc: &Document, s: &Stream, budget: &mut ImageBudget) -> Result<(&'stat
             })
             .unwrap_or(false);
     let entry = if jpeg { colour_transform(doc, s) } else { None };
-    let faithful = |read: Option<&Result<Space, String>>| jpeg && jpeg_reads_as_the_page(doc, s, &jpeg_data, read, inverted, entry);
+    // Written as is, a file has no transparency: an image with a mask is never written so, even
+    // where its mask can't be read (it is then drawn opaque, as other images are).
+    let masked = !mask && has_mask(doc, s);
+    let faithful = |read: Option<&Result<Space, String>>| jpeg && !masked && jpeg_reads_as_the_page(doc, s, &jpeg_data, read, inverted, entry);
     let Some((w, h)) = size(w, h) else {
         let read = jpeg.then(|| space(doc, s.dict.get(b"ColorSpace"), budget));
         return match () {
@@ -205,10 +208,14 @@ fn image(doc: &Document, s: &Stream, budget: &mut ImageBudget) -> Result<(&'stat
             return Err(FilterError::Spent.to_string());
         }
         // Grey, RGB or CMYK samples (YCCK is converted). A JPEG that doesn't decode, or an
-        // indexed one (not valid), is written as is, without its transparency, where a file of
-        // it shows the page's colours; else it is left out.
+        // indexed one (not valid), is written as is where a file of it shows the page's colours
+        // and it has no mask; else it is left out.
         let Some((samples, decoded)) = jpeg_samples(&jpeg_data, &space, w, h, entry) else {
-            return if faithful { as_is() } else { Err("the JPEG image can't be decoded the way the page reads it".into()) };
+            return match () {
+                _ if faithful => as_is(),
+                _ if masked => Err("the JPEG image can't be decoded, and written as it is it would lose its transparency".into()),
+                _ => Err("the JPEG image can't be decoded the way the page reads it".into()),
+            };
         };
         space = decoded;
         (samples, 8)
@@ -311,6 +318,15 @@ fn jpeg_bytes<'a>(doc: &Document, s: &'a Stream, budget: &mut ImageBudget) -> Re
         return Err("invalid JPEG filter chain".into());
     };
     Ok(std::borrow::Cow::Owned(budget.decode_chain(prefix, &s.raw, MAX_DECODED).map_err(|e| e.to_string())?))
+}
+
+/// Whether image `s` has transparency of its own (8.9.6): a soft mask (`/SMask`, or JPEG 2000's
+/// `/SMaskInData`), a stencil mask or a colour key (`/Mask`).
+fn has_mask(doc: &Document, s: &Stream) -> bool {
+    let given = |key: &[u8]| s.dict.get(key).map(|v| doc.resolve(v));
+    matches!(given(b"SMask").as_deref(), Some(Object::Stream(_)))
+        || matches!(given(b"Mask").as_deref(), Some(Object::Stream(_) | Object::Array(_)))
+        || given(b"SMaskInData").as_deref().and_then(Object::as_f64).is_some_and(|v| v != 0.0)
 }
 
 /// Whether a decoder reading JPEG `data` as a file by itself shows what the page shows of image
