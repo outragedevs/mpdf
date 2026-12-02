@@ -4019,3 +4019,131 @@ fn an_unattached_alphabetic_mark_reads_with_the_glyphs_at_its_place() {
     let text = layout(v).plain_text();
     assert_eq!(text, "שלום\u{345}ab");
 }
+
+/// [`PageText::gutter_strip`] as it was, counting the lines on each side of every gap afresh:
+/// what the incremental count has to agree with.
+fn gutter_strip_counted_afresh(t: &PageText, x0: f32, x1: f32, top: f32, bottom: f32, width: f32) -> Option<(f32, f32)> {
+    let (lo, hi) = (x0.min(x1), x0.max(x1));
+    if !(hi - lo >= width && width > 0.0) {
+        return None;
+    }
+    let centre = |g: &TextGlyph| (g.rect[1] + g.rect[3]) / 2.0;
+    let mut rows: Vec<(f32, f32, f32)> =
+        t.glyphs.iter().filter(|g| (top..=bottom).contains(&centre(g))).map(|g| (centre(g), g.rect[0], g.rect[2])).collect();
+    rows.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let lines_beside = |side: &dyn Fn(f32, f32) -> bool| {
+        let (mut lines, mut last) = (0usize, f32::NEG_INFINITY);
+        for &(cy, _, _) in rows.iter().filter(|&&(_, a, b)| side(a, b)) {
+            if cy - last > width * 0.5 {
+                lines += 1;
+            }
+            last = cy;
+        }
+        lines
+    };
+    let parted = |g0: f32, g1: f32| {
+        let left = if g0 <= lo { f32::NEG_INFINITY } else { lo };
+        let right = if g1 >= hi { f32::INFINITY } else { hi };
+        lines_beside(&|_, b| (left..=g0).contains(&b)) >= 2 && lines_beside(&|a, _| (g1..=right).contains(&a)) >= 2
+    };
+    let mut spans: Vec<(f32, f32)> = rows.iter().filter(|&&(_, a, b)| b > lo && a < hi).map(|&(_, a, b)| (a, b)).collect();
+    spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut covered = lo;
+    for (s0, s1) in spans {
+        if s0 - covered >= width && parted(covered, s0) {
+            return Some((covered, s0));
+        }
+        covered = covered.max(s1);
+    }
+    (hi - covered >= width && parted(covered, hi)).then_some((covered, hi))
+}
+
+/// A page of the glyph boxes `rects`, each on a line of its own.
+fn boxes(rects: &[[f32; 4]]) -> PageText {
+    let n = rects.len();
+    PageText {
+        glyphs: rects.iter().map(|r| em_box("x", r[0], r[1], r[2], r[3])).collect(),
+        line_of: (0..n as u32).collect(),
+        space_before: vec![false; n],
+        truncated: false,
+    }
+}
+
+/// Looking for a gutter across a row of many glyph runs, each gap between them a candidate that
+/// fails, looks at each glyph a few times, not once per gap: counted afresh, the lines beside
+/// every gap took every glyph again, which painting a selection repeated on the UI thread.
+#[test]
+fn a_gutter_is_looked_for_in_near_linear_work() {
+    let n = 20_000usize;
+    // One long row of runs parted by gaps wider than a line, and one glyph on a row above at
+    // the left: left of every gap there are two lines, right of it only one, so each gap is
+    // asked about on both sides and fails.
+    let mut rects: Vec<[f32; 4]> = (0..n).map(|k| [k as f32 * 22.0 + 30.0, 20.0, k as f32 * 22.0 + 40.0, 30.0]).collect();
+    rects.push([0.0, 0.0, 10.0, 10.0]);
+    let t = boxes(&rects);
+    let hi = n as f32 * 22.0 + 40.0;
+    GUTTER_WORK.with(|w| w.set(0));
+    assert_eq!(t.gutter_strip(0.0, hi, -5.0, 35.0, 10.0), None);
+    let work = GUTTER_WORK.with(std::cell::Cell::get);
+    assert!(work > 0 && work <= 4 * (n + 1), "{work} for {} glyphs", n + 1);
+    // A row of runs alone: no gap has two lines left of it.
+    let t = boxes(&rects[..n]);
+    GUTTER_WORK.with(|w| w.set(0));
+    assert_eq!(t.gutter_strip(0.0, hi, -5.0, 35.0, 10.0), None);
+    let work = GUTTER_WORK.with(std::cell::Cell::get);
+    assert!(work <= 4 * n, "{work} for {n} glyphs");
+}
+
+/// The gutter found with the line counts kept as the gaps go by is the one counting them afresh
+/// for every gap finds, on random layouts: columns, rows, overlaps, ties, spans and bands that
+/// cut through them, and coordinates that aren't finite.
+#[test]
+fn a_gutter_found_incrementally_is_the_one_counted_afresh() {
+    let mut seed = 0x2545_f491_4f6c_dd1du64;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let mut unit = move || (next() >> 40) as f32 / (1u64 << 24) as f32;
+    let odd = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.0, 0.0];
+    let mut found = 0;
+    for case in 0..4000 {
+        let n = (unit() * 60.0) as usize;
+        // Few distinct positions, so edges and centres often tie.
+        let grid = if case % 2 == 0 { 4.0 } else { 0.5 };
+        let mut pick = |range: f32| (unit() * range / grid).floor() * grid;
+        let mut rects: Vec<[f32; 4]> = (0..n)
+            .map(|_| {
+                let (x, y) = (pick(200.0), pick(120.0));
+                [x, y, x + pick(30.0) + 0.5, y + pick(12.0) + 1.0]
+            })
+            .collect();
+        if case % 50 == 0 && !rects.is_empty() {
+            let k = pick(rects.len() as f32 * grid) as usize % rects.len();
+            let v = odd[case / 50 % odd.len()];
+            if let Some(r) = rects.get_mut(k) {
+                r[case / 50 % 4] = v;
+            }
+        }
+        let t = boxes(&rects);
+        let (x0, x1) = (pick(220.0) - 10.0, pick(220.0) - 10.0);
+        let (top, bottom) = (pick(140.0) - 10.0, pick(140.0) - 10.0);
+        let mut width = pick(40.0) + 0.5;
+        let (mut x0, mut x1) = (x0, x1);
+        if case % 97 == 0 {
+            width = f32::INFINITY;
+            (x0, x1) = (f32::NEG_INFINITY, f32::INFINITY);
+        }
+        let bits = |g: Option<(f32, f32)>| g.map(|(a, b)| (a.to_bits(), b.to_bits()));
+        found += usize::from(gutter_strip_counted_afresh(&t, x0, x1, top, bottom, width).is_some());
+        assert_eq!(
+            bits(t.gutter_strip(x0, x1, top, bottom, width)),
+            bits(gutter_strip_counted_afresh(&t, x0, x1, top, bottom, width)),
+            "case {case}: {rects:?} {x0} {x1} {top} {bottom} {width}"
+        );
+    }
+    // Layouts with a gutter and without one both came up.
+    assert!((200..3800).contains(&found), "{found} of 4000 with a gutter");
+}

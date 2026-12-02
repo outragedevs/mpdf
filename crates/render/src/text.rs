@@ -544,6 +544,12 @@ impl PageText {
     }
 
     /// [`Self::gutter_between`]'s gutter, as its left and right edges.
+    ///
+    /// Each gap between the rows' glyphs is a candidate, and each asks how many lines lie on
+    /// either side of it. Counted afresh, that is every glyph again for every gap, which a page
+    /// of many short runs makes quadratic, on the UI thread as a selection is painted. The gaps
+    /// come left to right, so the glyphs left of a gap only gain glyphs from one to the next and
+    /// those right of it only lose them: [`Lines`] keeps both counts as they change.
     fn gutter_strip(&self, x0: f32, x1: f32, top: f32, bottom: f32, width: f32) -> Option<(f32, f32)> {
         let (lo, hi) = (x0.min(x1), x0.max(x1));
         if !(hi - lo >= width && width > 0.0) {
@@ -554,25 +560,61 @@ impl PageText {
         let mut rows: Vec<(f32, f32, f32)> =
             self.glyphs.iter().filter(|g| (top..=bottom).contains(&centre(g))).map(|g| (centre(g), g.rect[0], g.rect[2])).collect();
         rows.sort_by(|a, b| a.0.total_cmp(&b.0));
-        // Two lines of text on each side of the strip g0..g1: glyphs whose centres lie within half
-        // a width of the previous one's (rows is sorted by centre) are on its line.
+        // Glyphs whose centres lie within half a width of the previous one's (rows is sorted by
+        // centre) are on its line.
+        let split = width * 0.5;
+        // Lines of the glyphs `side` takes, by going through them all: for the two sides that
+        // reach out past the span, which only the first gap and the last ask for.
         let lines_beside = |side: &dyn Fn(f32, f32) -> bool| {
             let (mut lines, mut last) = (0usize, f32::NEG_INFINITY);
             for &(cy, _, _) in rows.iter().filter(|&&(_, a, b)| side(a, b)) {
-                if cy - last > width * 0.5 {
+                #[cfg(test)]
+                GUTTER_WORK.with(|w| w.set(w.get() + 1));
+                if cy - last > split {
                     lines += 1;
                 }
                 last = cy;
             }
             lines
         };
+        // Left of a gap within the span: the glyphs ending in lo..=g0, taken in order of their
+        // right edges as g0 grows. Right of it: those starting in g1..=hi, dropped in order of
+        // their left edges as g1 grows.
+        let mut by_right: Vec<usize> = (0..rows.len()).filter(|&k| rows.get(k).is_some_and(|r| (lo..).contains(&r.2))).collect();
+        by_right.sort_by(|&a, &b| rows.get(a).map(|r| r.2).unwrap_or_default().total_cmp(&rows.get(b).map(|r| r.2).unwrap_or_default()));
+        let mut by_left: Vec<usize> = (0..rows.len()).filter(|&k| rows.get(k).is_some_and(|r| (..=hi).contains(&r.1))).collect();
+        by_left.sort_by(|&a, &b| rows.get(a).map(|r| r.1).unwrap_or_default().total_cmp(&rows.get(b).map(|r| r.1).unwrap_or_default()));
+        let centres: Vec<f32> = rows.iter().map(|r| r.0).collect();
+        let mut left = Lines::new(&centres, split);
+        let mut right = Lines::new(&centres, split);
+        for &k in &by_left {
+            right.insert(k);
+        }
+        let (mut taken, mut dropped) = (0usize, 0usize);
+        let mut left_of = |g0: f32| {
+            while let Some(&k) = by_right.get(taken)
+                && rows.get(k).is_some_and(|r| r.2 <= g0)
+            {
+                left.insert(k);
+                taken += 1;
+            }
+            left.count()
+        };
+        let mut right_of = |g1: f32| {
+            while let Some(&k) = by_left.get(dropped)
+                && rows.get(k).is_some_and(|r| r.1 < g1)
+            {
+                right.remove(k);
+                dropped += 1;
+            }
+            right.count()
+        };
         // Text within lo..hi counts, so a column beyond the span parts nothing inside it; but a
         // strip running on to either end, where the point is out in a gap, is a gutter if a
         // column lies beyond it.
-        let parted = |g0: f32, g1: f32| {
-            let left = if g0 <= lo { f32::NEG_INFINITY } else { lo };
-            let right = if g1 >= hi { f32::INFINITY } else { hi };
-            lines_beside(&|_, b| (left..=g0).contains(&b)) >= 2 && lines_beside(&|a, _| (g1..=right).contains(&a)) >= 2
+        let mut parted = |g0: f32, g1: f32| {
+            let left_lines = if g0 <= lo { lines_beside(&|_, b| (f32::NEG_INFINITY..=g0).contains(&b)) } else { left_of(g0) };
+            left_lines >= 2 && (if g1 >= hi { lines_beside(&|a, _| (g1..=f32::INFINITY).contains(&a)) } else { right_of(g1) }) >= 2
         };
         let mut spans: Vec<(f32, f32)> = rows.iter().filter(|&&(_, a, b)| b > lo && a < hi).map(|&(_, a, b)| (a, b)).collect();
         spans.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -783,6 +825,79 @@ use layout::{is_rtl, union};
 use order::barcode_rows;
 #[cfg(test)]
 use order::{Run, Scratch, Seg, collide, restarts_run};
+
+/// The lines among a changing set of glyphs, as [`PageText::gutter_strip`] counts them: by
+/// centre, top to bottom, a glyph more than `split` below the one before it starts a line. The
+/// glyphs are indices into `centres`, which is sorted; adding or removing one changes only the
+/// steps to its neighbours, so each change costs a lookup in the set, not a count of it.
+struct Lines<'a> {
+    centres: &'a [f32],
+    split: f32,
+    members: std::collections::BTreeSet<usize>,
+    /// Steps between neighbouring members of more than `split`.
+    steps: usize,
+}
+
+impl<'a> Lines<'a> {
+    fn new(centres: &'a [f32], split: f32) -> Self {
+        Self { centres, split, members: std::collections::BTreeSet::new(), steps: 0 }
+    }
+
+    /// Whether the step from member `above` to member `below` starts a line.
+    fn step(&self, above: usize, below: usize) -> usize {
+        match (self.centres.get(above), self.centres.get(below)) {
+            (Some(a), Some(b)) => usize::from(b - a > self.split),
+            _ => 0,
+        }
+    }
+
+    /// The members around glyph `k`: the last before it and the first after it.
+    fn around(&self, k: usize) -> (Option<usize>, Option<usize>) {
+        (self.members.range(..k).next_back().copied(), self.members.range(k.saturating_add(1)..).next().copied())
+    }
+
+    fn insert(&mut self, k: usize) {
+        #[cfg(test)]
+        GUTTER_WORK.with(|w| w.set(w.get() + 1));
+        if self.members.contains(&k) {
+            return;
+        }
+        let (above, below) = self.around(k);
+        if let (Some(a), Some(b)) = (above, below) {
+            self.steps = self.steps.saturating_sub(self.step(a, b));
+        }
+        self.steps += above.map_or(0, |a| self.step(a, k)) + below.map_or(0, |b| self.step(k, b));
+        self.members.insert(k);
+    }
+
+    fn remove(&mut self, k: usize) {
+        #[cfg(test)]
+        GUTTER_WORK.with(|w| w.set(w.get() + 1));
+        if !self.members.remove(&k) {
+            return;
+        }
+        let (above, below) = self.around(k);
+        self.steps = self.steps.saturating_sub(above.map_or(0, |a| self.step(a, k)) + below.map_or(0, |b| self.step(k, b)));
+        if let (Some(a), Some(b)) = (above, below) {
+            self.steps += self.step(a, b);
+        }
+    }
+
+    /// The lines: the first member starts one (as a step from nothing above it, which is how
+    /// a count going through the glyphs takes it, unless a centre or `split` isn't finite), and
+    /// each step that starts a line another.
+    fn count(&self) -> usize {
+        let first = self.members.first().and_then(|&k| self.centres.get(k)).map_or(0, |&c| usize::from(c - f32::NEG_INFINITY > self.split));
+        first + self.steps
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Glyphs looked at or changed in a set while looking for a gutter, for the test that keeps
+    /// it near linear.
+    static GUTTER_WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 #[cfg(test)]
 mod tests;
