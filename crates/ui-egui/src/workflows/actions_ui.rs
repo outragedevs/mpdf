@@ -125,6 +125,12 @@ impl PdfCraftApp {
             if !failed.is_empty() {
                 msg.push_str(&crate::i18n::fmt(tl!("; failed: {list}"), &[("list", &failed.join("; "))]));
             }
+            // Steps mPDF no longer has ran on none of the files: say so, or the result reads as
+            // if the action had done all it once did.
+            if !action.dropped.is_empty() {
+                let skipped: Vec<&str> = action.dropped.iter().map(|d| tl!(pdfcraft_engine::actions::dropped_step_name(&d.id))).collect();
+                msg.push_str(&crate::i18n::fmt(tl!("; skipped: {list}"), &[("list", &skipped.join(", "))]));
+            }
             if let Ok(mut s) = p.lock() {
                 s.done = s.total;
                 s.message = Some(msg);

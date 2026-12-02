@@ -7799,6 +7799,17 @@ fn an_action_with_no_steps_refuses_to_run() {
     assert!(!called, "no step started");
 }
 
+/// A run of an action that lost a step names the skipped step in each file's log.
+#[test]
+fn an_action_names_its_skipped_steps_in_the_log() {
+    let s = Session::new();
+    let src = s.create_from_text("t", "Quarterly numbers").unwrap();
+    let stored = [("detect_form_fields".to_string(), String::new()), ("set_title".to_string(), "Q3".to_string())];
+    let action = actions::Action::from_stored("Mixed".into(), String::new(), &stored);
+    let r = actions::run_on(&action, "q.pdf", src, true, |_, _| {}).unwrap();
+    assert_eq!(r.log, ["Detect form fields: skipped, mPDF no longer has it", "Set document title"]);
+}
+
 /// Steps this build doesn't have keep their places: read and written back unchanged they come
 /// out in the stored order, and removing a step keeps them among the steps around them.
 #[test]

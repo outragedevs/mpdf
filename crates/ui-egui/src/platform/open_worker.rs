@@ -215,6 +215,8 @@ fn prepare(job: Job) -> ResultKind {
     };
     match pdfcraft_engine::source_kind(&job.name, &bytes) {
         Some(SourceKind::Image | SourceKind::Text) => return ResultKind::Conversion(bytes),
+        // A format mPDF removed: `open_converted` refuses it as Insert and Combine do.
+        None if pdfcraft_engine::removed_format(&job.name, &bytes) => return ResultKind::Conversion(bytes),
         Some(SourceKind::Pdf) | None => {}
     }
     let result = job.context.prepare_open(job.name, job.path, bytes.clone(), job.password.as_deref().map(String::as_str));

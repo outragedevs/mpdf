@@ -300,7 +300,8 @@ pub fn run_on(
     if let Some(why) = s.get(id).and_then(|d| d.read_only_reason.clone()) {
         return Err(why);
     }
-    let mut log = Vec::new();
+    // Steps mPDF no longer has are named in the log, so a result doesn't read as complete.
+    let mut log: Vec<String> = action.dropped.iter().map(|d| format!("{}: skipped, mPDF no longer has it", dropped_step_name(&d.id))).collect();
     for (i, step) in action.steps.iter().enumerate() {
         progress(i, action.steps.len());
         if let Some(new) = apply_step(&mut s, id, step, &mut log).map_err(|e| format!("{}: {e}", step.label()))? {

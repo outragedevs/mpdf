@@ -251,3 +251,35 @@ fn an_action_of_removed_steps_saves_when_one_is_removed() {
     assert!(old.steps.is_empty());
     assert_eq!(old.stored(), [("future_step".to_string(), "x".to_string())]);
 }
+
+/// The summary of a run of an action that lost a step names the step it skipped.
+#[test]
+fn the_run_summary_names_skipped_steps() {
+    let dir = std::env::temp_dir().join(format!("pdfcraft-actions-skipped-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("out")).unwrap();
+    std::fs::write(dir.join("r.pdf"), &*Session::new().create_from_text("t", "Draft report").unwrap()).unwrap();
+    let mut app = PdfCraftApp::new();
+    let mut saved: serde_json::Value = serde_json::from_str(&app.persist()).unwrap();
+    saved["actions"] = serde_json::json!([{ "name": "Mixed", "description": "", "steps": [["detect_form_fields", ""], ["set_title", "Q3"]] }]);
+    app.restore(&saved.to_string());
+    let restored = app.persist();
+    let d = dir.clone();
+    let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_eframe(move |_cc| {
+        let mut app = PdfCraftApp::new();
+        app.restore(&restored);
+        app.set_option("language", "en").unwrap();
+        app.run_inline = true;
+        app.export_dir_override = Some(d.join("out").to_string_lossy().into_owned());
+        app.action_files_override = Some(vec![d.join("r.pdf").to_string_lossy().into_owned()]);
+        app
+    });
+    h.run_steps(2);
+    assert!(h.state_mut().execute("actions.wizard"));
+    h.state_mut().wizard.selected = Some("Mixed".into());
+    h.run_steps(3);
+    h.get_by_label("Start").click();
+    h.run_steps(3);
+    assert_eq!(h.state().toast.clone().unwrap().0, "Mixed: 1 file done; skipped: Detect form fields");
+    let _ = std::fs::remove_dir_all(&dir);
+}

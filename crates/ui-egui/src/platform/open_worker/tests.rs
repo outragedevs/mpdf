@@ -1016,3 +1016,36 @@ fn the_open_picker_defaults_to_pdf_and_offers_images_text_and_all_files() {
     assert_eq!(extensions("Images"), pdfcraft_engine::IMAGE_EXTENSIONS);
     assert_eq!(extensions("Text"), pdfcraft_engine::TEXT_EXTENSIONS);
 }
+
+/// File ▸ Open of a format mPDF removed (a Word file, a GIF) says the type can't be converted, as
+/// Insert and Combine do, rather than that it is a broken PDF; a file with a PDF header still
+/// goes to the PDF reader whatever its name.
+#[test]
+fn file_open_refuses_removed_formats_as_unconvertible() {
+    let says = "this file type can't be converted; use a PDF, an image or a .txt file";
+    for (case, extension, bytes, refused) in [
+        ("word", "docx", b"PK\x03\x04 not really a package".to_vec(), true),
+        ("gif", "gif", b"GIF89a\x01\x00\x01\x00".to_vec(), true),
+        ("gif-as-text", "txt", b"GIF87a\x01\x00\x01\x00".to_vec(), true),
+        ("pdf-as-word", "docx", b"%PDF-1.7\nnot a PDF object graph".to_vec(), false),
+    ] {
+        let mut harness = tool_open_harness();
+        let held = HeldToolOpen::install(&mut harness);
+        let file = tool_open_file(case, extension, &bytes);
+        harness.state_mut().pick_override = Some(vec![file.0.to_string_lossy().into_owned()]);
+        harness.state_mut().run_command("file.open");
+        harness.run_steps(2);
+        held.wait_started();
+        held.complete(&mut harness);
+        let app = harness.state();
+        assert!(app.views.is_empty(), "{case}: nothing opens");
+        let message = app.toast.as_ref().map(|(m, _)| m.clone()).unwrap_or_default();
+        assert!(message.starts_with("Couldn't open "), "{case}: {message}");
+        assert_eq!(message.contains(says), refused, "{case}: {message}");
+    }
+    // Opened directly (drag and drop, startup) the same files are refused the same way.
+    let mut app = PdfCraftApp::new();
+    assert_eq!(app.open_bytes("Report.docx", None, b"PK\x03\x04".to_vec()), Err(says.to_string()));
+    assert_eq!(app.open_bytes("scan.gif", None, b"GIF89a\x01\x00".to_vec()), Err(says.to_string()));
+    assert!(app.views.is_empty());
+}

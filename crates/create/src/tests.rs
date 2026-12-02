@@ -4262,3 +4262,21 @@ fn a_png_profile_or_text_that_inflates_past_its_limit_is_left_out() {
     assert!(matches!(png_metadata_bounded(&with(&small)), Some(std::borrow::Cow::Borrowed(_))));
     assert_eq!(icc(&with(&[text, small].concat())), None);
 }
+
+/// GIF, PCX, JPEG 2000 and Office files are recognised as formats mPDF removed, by signature (and
+/// for Office, also by name); a file with a PDF header never is, nor is an unknown file.
+#[test]
+fn removed_formats_are_recognised_without_decoding() {
+    assert!(removed_format("a.gif", b"GIF89a\x01\x00"));
+    assert!(removed_format("scan.txt", b"GIF87a\x01\x00"));
+    assert!(removed_format("a", &[0x0A, 5, 1, 8, 0]));
+    assert!(removed_format("a.jp2", &[0, 0, 0, 0x0C, b'j', b'P', b' ', b' ', 0x0D, 0x0A, 0x87, 0x0A]));
+    assert!(removed_format("Report.DOCX", b"PK\x03\x04rest"));
+    assert!(removed_format("old.doc", &[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1, 0]));
+    assert!(removed_format("memo.rtf", b"{\\rtf1 hello"));
+    assert!(!removed_format("archive.zip", b"PK\x03\x04"), "a ZIP that isn't named as Office");
+    assert!(!removed_format("Report.docx", b"plain words"), "an Office name with other bytes");
+    assert!(!removed_format("broken.docx", b"junk\n%PDF-1.7\n"), "a PDF header wins over the name");
+    assert!(!removed_format("a.gif", b"%PDF-1.4 GIF89a"));
+    assert!(!removed_format("notes.txt", b"hello"));
+}

@@ -94,7 +94,9 @@ pub use pdfcraft_organize::check_custom_key;
 pub use pdfcraft_organize::view::{InitialView, Layout as InitialLayout, Magnification, Navigation};
 
 pub use pdfcraft_cos::{Algorithm, civil_from_days};
-pub use pdfcraft_create::{CONVERTIBLE, CreateError, IMAGE_EXTENSIONS, ImageResolution, SourceKind, TEXT_EXTENSIONS, decode_text, source_kind};
+pub use pdfcraft_create::{
+    CONVERTIBLE, CreateError, IMAGE_EXTENSIONS, ImageResolution, SourceKind, TEXT_EXTENSIONS, decode_text, removed_format, source_kind,
+};
 pub use pdfcraft_edit::added::{
     CHAR_SPACING_LIMIT as ADDED_CHAR_SPACING_LIMIT, paste_place as added_paste_place, paste_rect as added_paste_rect, text_rect as added_text_rect,
     text_width as added_text_width,

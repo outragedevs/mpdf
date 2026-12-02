@@ -801,6 +801,27 @@ fn is_removed_image(bytes: &[u8]) -> bool {
         || matches!(bytes, [0x0A, 0 | 2 | 3 | 4 | 5, 1, 1 | 2 | 4 | 8, ..])
 }
 
+/// Extensions of the Office documents mPDF no longer converts (why/removed-features.md).
+const REMOVED_OFFICE_EXTENSIONS: &[&str] = &[
+    "doc", "docx", "docm", "dot", "dotx", "dotm", "odt", "ott", "rtf", "xls", "xlsx", "xlsm", "xlt", "xltx", "xltm", "ods", "ots", "ppt", "pptx",
+    "pptm", "pot", "potx", "potm", "pps", "ppsx", "ppsm", "odp", "otp",
+];
+
+/// Whether `bytes` named `name` is a file of a format mPDF removed: a GIF, PCX or JPEG 2000
+/// image by its signature, or an Office document (an Office extension, and bytes that start
+/// like one: an OLE compound file, a ZIP package or RTF). A file with a PDF header is never one,
+/// so a PDF goes to the PDF reader whatever its name. Recognition only: nothing is decoded.
+pub fn removed_format(name: &str, bytes: &[u8]) -> bool {
+    let head = bytes.get(..bytes.len().min(1024)).unwrap_or_default();
+    if head.windows(5).any(|w| w == b"%PDF-") {
+        return false;
+    }
+    let office_name = name.rsplit_once('.').is_some_and(|(_, ext)| REMOVED_OFFICE_EXTENSIONS.iter().any(|e| ext.eq_ignore_ascii_case(e)));
+    let office_bytes =
+        bytes.starts_with(&[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]) || bytes.starts_with(b"PK\x03\x04") || bytes.starts_with(b"{\\rtf");
+    is_removed_image(bytes) || (office_name && office_bytes)
+}
+
 /// Whether `bytes` named `name` is a PDF, an image Create can embed or plain text (a `.txt` or
 /// `.text` file). `None` for anything else.
 pub fn source_kind(name: &str, bytes: &[u8]) -> Option<SourceKind> {
