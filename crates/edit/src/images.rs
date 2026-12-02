@@ -364,7 +364,7 @@ pub fn page_images(doc: &Document, page: usize) -> Result<Vec<PageImage>, EditEr
 }
 
 /// The images page `page` (0-based) shows, in drawing order, including those drawn inside form
-/// XObjects (Export to Word, HTML and RTF). Read-only: indexes into this list are not
+/// XObjects (Export to Word and RTF). Read-only: indexes into this list are not
 /// [`page_images`] indexes, so they can't be passed to [`change_image`].
 pub fn reading_images(doc: &Document, page: usize) -> Result<Vec<PageImage>, EditError> {
     /// The CTM and `q` stack carry from one page stream to the next (§7.8.2); a form starts

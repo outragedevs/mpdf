@@ -1961,7 +1961,7 @@ fn copy_restricted_documents_refuse_extraction_unless_opened_by_the_owner() {
     assert!(d.allows_printing() && d.allows_modification() && d.allows_assembly(), "only copying is withheld");
     assert_eq!(d.check_copying(), Err(EditError::NotPermitted("copying text and images")));
     assert!(d.page_image_file(0, 0).unwrap_err().contains("don't allow copying"));
-    let extracting = ["edit.snapshot", "export.image", "export.text", "export.docx", "export.pptx", "export.html", "export.rtf", "export.all_images"];
+    let extracting = ["edit.snapshot", "export.image", "export.text", "export.docx", "export.rtf", "export.all_images"];
     let enabled = |s: &Session, id, c| commands::is_enabled(commands::command(c).unwrap(), s, Some(id));
     for c in extracting {
         assert!(!enabled(&s, id, c), "{c} is disabled");
@@ -8237,7 +8237,7 @@ fn actions_fail_when_hidden_information_could_not_be_removed() {
     assert!(e.starts_with("Sanitize document:"), "{e}");
 }
 
-/// A PDF whose catalog names its language (`/Lang`) exports to Word and HTML in that language, so
+/// A PDF whose catalog names its language (`/Lang`) exports to Word in that language, so
 /// Word checks the spelling in it, not in English; one that names none exports as before.
 #[test]
 fn office_exports_take_the_documents_language() {
@@ -8256,14 +8256,8 @@ fn office_exports_take_the_documents_language() {
     let docx = d.export_office(compare::OfficeFormat::Docx);
     assert!(docx == pdfcraft_export::docx_with_language(&d.export_pages(), "lang", Some("bg-BG")), "Word names bg-BG");
     assert!(docx != pdfcraft_export::docx(&d.export_pages(), "lang"), "Word names a language");
-    for format in [compare::OfficeFormat::Html, compare::OfficeFormat::HtmlSimple] {
-        let html = String::from_utf8(d.export_office(format)).unwrap();
-        assert!(html.contains("<html lang=\"bg-BG\">"), "{html}");
-    }
     let d = s.get(plain).unwrap();
     assert!(d.export_office(compare::OfficeFormat::Docx) == pdfcraft_export::docx(&d.export_pages(), "plain"), "no language, as before");
-    assert!(String::from_utf8(d.export_office(compare::OfficeFormat::Html)).unwrap().contains("<html>\n"));
-    assert!(String::from_utf8(d.export_office(compare::OfficeFormat::HtmlSimple)).unwrap().contains("<html>\n"));
 }
 
 #[test]
@@ -8278,12 +8272,10 @@ fn exporting_office_files_keeps_images() {
     assert_eq!(d.export_pages()[0].images.len(), 1);
     let docx = d.export_office(compare::OfficeFormat::Docx);
     assert!(docx.windows(16).any(|w| w == b"word/media/image"));
-    let pptx = d.export_office(compare::OfficeFormat::Pptx);
-    assert!(pptx.windows(15).any(|w| w == b"ppt/media/image"));
     if let Ok(dir) = std::env::var("PDFCRAFT_EXPORT_DIR") {
         std::fs::write(format!("{dir}/pic.docx"), &docx).unwrap();
     }
-    assert!(String::from_utf8(d.export_office(compare::OfficeFormat::Html)).unwrap().contains("data:image/png;base64,"));
+    assert!(String::from_utf8(d.export_office(compare::OfficeFormat::Rtf)).unwrap().contains("\\pngblip"));
 }
 
 /// #314: a page whose content is drawn through a form XObject exports its text (the file from
@@ -8309,7 +8301,7 @@ trailer <</Root 1 0 R>>
     let d = s.get(id).unwrap();
     let blocks: Vec<String> = d.export_pages()[0].blocks.iter().map(|b| b.text.clone()).collect();
     assert_eq!(blocks, ["Hello from a test invoice"]);
-    assert!(String::from_utf8(d.export_office(compare::OfficeFormat::Html)).unwrap().contains("Hello from a test invoice"));
+    assert!(String::from_utf8(d.export_office(compare::OfficeFormat::Rtf)).unwrap().contains("Hello from a test invoice"));
     // Edit text still offers only what the page's own streams show.
     assert!(d.text_blocks(0).is_empty());
 }
@@ -8341,11 +8333,8 @@ BT /F1 11 Tf 0 g 72 650 Td (Black body text that is long enough to be the body s
     let mut s = Session::new();
     let id = s.open("c.pdf", None, Arc::new(pdf), None).unwrap();
     let d = s.get(id).unwrap();
-    let html = String::from_utf8(d.export_office(compare::OfficeFormat::Html)).unwrap();
-    assert!(html.contains("style=\"color:#0D3B2E\">Annual Report"), "{html}");
-    let pptx = d.export_office(compare::OfficeFormat::Pptx);
-    assert!(pptx.starts_with(b"PK"));
-    assert!(pptx.windows(b"ppt/slides/slide1.xml".len()).any(|w| w == b"ppt/slides/slide1.xml"));
+    let rtf = String::from_utf8(d.export_office(compare::OfficeFormat::Rtf)).unwrap();
+    assert!(rtf.contains("\\red13\\green59\\blue46;") && rtf.contains("\\cf1 Annual Report"), "{rtf}");
     let blocks = &d.export_pages()[0].blocks;
     assert!(blocks.iter().any(|b| b.text == "Annual Report" && b.color == [0.05, 0.23, 0.18]), "{blocks:?}");
 }
@@ -12674,11 +12663,12 @@ fn exporting_office_keeps_dotted_leader_entries_as_paragraphs() {
     let mut session = Session::new();
     let id = session.open("contents.pdf", None, Arc::new(pdf), None).unwrap();
     let doc = session.get(id).unwrap();
-    let html = String::from_utf8(doc.export_office(compare::OfficeFormat::Html)).unwrap();
-    assert!(!html.contains("<table>"), "contents entries are paragraphs: {html}");
+    let rtf = String::from_utf8(doc.export_office(compare::OfficeFormat::Rtf)).unwrap();
+    assert!(!rtf.contains("\\trowd"), "contents entries are paragraphs: {rtf}");
     let entries = ["Art.1. Scope .................... 3", "Art.2. Eligibility .................... 7", "Art.3. Application .................... 12"];
-    let positions: Vec<_> = entries.iter().map(|entry| html.find(&format!("<p>{entry}</p>")).expect("one paragraph per entry")).collect();
-    assert!(positions.windows(2).all(|pair| pair[0] < pair[1]), "reading order: {html}");
+    let positions: Vec<_> =
+        entries.iter().map(|entry| rtf.find(&format!(" {entry}}}\\par")).unwrap_or_else(|| panic!("one paragraph per entry: {rtf}"))).collect();
+    assert!(positions.windows(2).all(|pair| pair[0] < pair[1]), "reading order: {rtf}");
 }
 
 /// `run_javascript` runs an XFA click script only for a push button, as the app does: a text

@@ -202,7 +202,7 @@ update the numbers.
   broader layout fidelity remain incomplete;
   `create.from-office` partial (LibreOffice sidecar; Writer and Calc never update linked content,
   but Impress has no such setting and the process's network access isn't sandboxed);
-  `create.export-xlsx`, `create.export-pptx`,
+  `create.export-xlsx`,
   `create.from-html` planned.
 - **Known residual risk:** conversion runs the user's installed LibreOffice. PdfCraft
   opens no connection itself. Macros are disabled, untrusted referer links are blocked,

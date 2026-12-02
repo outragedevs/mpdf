@@ -76,37 +76,6 @@ fn page() -> Page {
 }
 
 #[test]
-fn html_has_headings_paragraphs_and_images_in_order() {
-    let h = html(&[page(), page()], "Report");
-    let order: Vec<usize> = ["<h1>Annual Report</h1>", "<h2>Overview</h2>", "<p>Some &lt;body&gt; text &amp;", "<img", "<p>Body text after"]
-        .iter()
-        .map(|x| h.find(x).unwrap_or_else(|| panic!("{x} missing in {h}")))
-        .collect();
-    assert!(order.windows(2).all(|w| w[0] < w[1]), "{order:?}");
-    assert_eq!(h.matches("<hr>").count(), 1);
-    assert_eq!(base64(b"Man"), "TWFu");
-    assert_eq!(base64(b"Ma"), "TWE=");
-}
-
-#[test]
-fn simple_html_has_no_css_or_layout_elements() {
-    let mut p = page();
-    let mut unicode = block("naïve 日本語.", 72.0, 300.0, 300.0, 311.0);
-    unicode.bold = true;
-    unicode.italic = true;
-    p.blocks.push(unicode);
-    let source = html_simple(&[p, table_page()], "Simple export");
-    for banned in ["<style", "style=", "<div", "<span"] {
-        assert!(!source.contains(banned), "{banned} in {source}");
-    }
-    for wanted in ["<h1", "<p>", "<strong>", "<em>", "<table", "naïve 日本語."] {
-        assert!(source.contains(wanted), "no {wanted} in {source}");
-    }
-    // The rich export of the same pages keeps its stylesheet: only simple mode drops it.
-    assert!(html(&[page()], "Rich").contains("<style"));
-}
-
-#[test]
 fn docx_is_a_word_package() {
     let d = docx(&[page()], "Report");
     assert!(d.starts_with(b"PK"));
@@ -289,7 +258,7 @@ fn docx_keeps_a_shared_page_background() {
     }
 }
 
-/// One part of a package written by [`Zip`], inflated.
+/// One part of a Word package, inflated.
 pub(crate) fn part(zip: &[u8], name: &str) -> String {
     let at = |i: usize, n: usize| zip[i..i + n].iter().rev().fold(0usize, |v, b| v << 8 | *b as usize);
     let mut i = 0;
@@ -307,10 +276,10 @@ pub(crate) fn part(zip: &[u8], name: &str) -> String {
 }
 
 /// The PDF's language (`/Lang`) is the default language of the Word document's text, in the
-/// attribute Word keeps for its script, and the HTML page's. No language, or one that is not a
-/// well formed tag, leaves both files as they were.
+/// attribute Word keeps for its script. No language, or one that is not a well formed tag, leaves
+/// the file as it was.
 #[test]
-fn word_and_html_take_the_documents_language() {
+fn word_takes_the_documents_language() {
     let pages = [page()];
     // The document default languages Word reads back: (Latin, East Asian, right-to-left).
     let langs = |lang| {
@@ -332,14 +301,12 @@ fn word_and_html_take_the_documents_language() {
     assert_eq!(langs(Some("zh-Latn")), latin("zh-Latn"), "Chinese in Latin script");
     assert_eq!(langs(Some("en-x-arab")), latin("en-x-arab"), "private use");
     assert_eq!(langs(Some("az-Latn-x-arab")), latin("az-Latn-x-arab"), "private use");
-    assert!(html_with_language(&pages, "Report", Some("bg-BG")).starts_with("<!DOCTYPE html>\n<html lang=\"bg-BG\">\n"));
     // A tag longer than 35 characters is still a tag.
     let long = "en-US-u-ca-gregory-nu-latn-co-phonebk";
     assert_eq!(langs(Some(long)), latin(long), "{long}");
-    assert!(html_with_language(&pages, "Report", Some(long)).contains(&format!("<html lang=\"{long}\">")), "{long}");
     let too_long = format!("en{}", "-abcdefgh".repeat(29));
     // Private use takes one-character subtags.
-    assert!(html_with_language(&pages, "Report", Some("en-x-a-b")).contains("<html lang=\"en-x-a-b\">"));
+    assert_eq!(langs(Some("en-x-a-b")), latin("en-x-a-b"));
     for lang in [
         None,
         Some(""),
@@ -360,11 +327,7 @@ fn word_and_html_take_the_documents_language() {
         Some("\u{431}\u{433}-BG"),
     ] {
         assert_eq!(langs(lang), (None, None, None), "{lang:?}");
-        assert_eq!(html_with_language(&pages, "Report", lang), html(&pages, "Report"), "{lang:?}");
-        assert_eq!(html_simple_with_language(&pages, "Report", lang), html_simple(&pages, "Report"), "{lang:?}");
     }
-    // The simple export leaves out styling, not the language.
-    assert!(html_simple_with_language(&pages, "Report", Some("bg-BG")).starts_with("<!DOCTYPE html>\n<html lang=\"bg-BG\">\n"));
 }
 
 #[test]
@@ -409,22 +372,14 @@ fn text_colour_survives_every_format() {
     assert!(xml.contains("<w:color w:val=\"00FF00\"/>"), "out-of-range values clamp: {xml}");
     // Black text keeps Word's default colour.
     assert_eq!(xml.matches("<w:color ").count(), 2, "{xml}");
-    let h = html(&[p.clone()], "Colour");
-    assert!(h.contains("<h1 style=\"color:#0D3B2E\">Annual Report</h1>"), "{h}");
-    assert!(h.contains("<p style=\"color:#00FF00\">"), "{h}");
-    let r = rtf(&[p.clone()]);
+    let r = rtf(&[p]);
     assert!(r.contains("{\\colortbl;\\red13\\green59\\blue46;\\red0\\green255\\blue0;}"), "{r}");
     assert!(r.contains("\\cf1 Annual Report"), "{r}");
-    let ppt = pptx(&[p], "Colour");
-    let pxml = part(&ppt, "ppt/slides/slide1.xml");
-    assert!(pxml.contains("<a:srgbClr val=\"0D3B2E\"/>"), "{pxml}");
-    assert!(pxml.contains("<a:srgbClr val=\"00FF00\"/>"), "out-of-range values clamp: {pxml}");
     // A table cell keeps its colour too.
     let mut t = table_page();
     t.blocks[0].color = [1.0, 0.0, 0.0];
-    let xml = part(&docx(&[t.clone()], "Grid"), "word/document.xml");
+    let xml = part(&docx(&[t], "Grid"), "word/document.xml");
     assert!(xml.contains("<w:color w:val=\"FF0000\"/>"), "{xml}");
-    assert!(html(&[t], "Grid").contains("style=\"color:#FF0000\""));
 }
 
 /// A run read back from RTF: its text, bold, italic and size in half points.
@@ -582,13 +537,6 @@ fn table_page() -> Page {
 #[test]
 fn grid_text_becomes_a_real_table_in_every_format() {
     let p = table_page();
-    let h = html(std::slice::from_ref(&p), "Bill");
-    assert!(h.contains("<table>"), "{h}");
-    assert!(h.contains("<td colspan=\"2\">Totals</td>"), "spanning cell: {h}");
-    assert_eq!(h.matches("<tr>").count(), 4, "{h}");
-    assert!(h.contains("<td></td>"), "the hole is an empty cell: {h}");
-    assert!(h.contains("<p>Notes follow"), "the paragraph after the table stays: {h}");
-
     let d = docx(std::slice::from_ref(&p), "Bill");
     assert!(d.starts_with(b"PK"));
     assert!(d.windows(b"word/document.xml".len()).any(|w| w == b"word/document.xml"));
@@ -617,14 +565,6 @@ fn grid_text_becomes_a_real_table_in_every_format() {
         .collect();
     assert_eq!(rows.first().map(|r| r.iter().map(|c| c.0).collect::<Vec<_>>()), Some(vec![3200, 6400, 8480]), "{rows:?}");
     assert!(rows.contains(&vec![(6400, "Totals".to_string()), (8480, String::new())]), "{rows:?}");
-
-    let pt = pptx(std::slice::from_ref(&p), "Bill");
-    assert!(pt.starts_with(b"PK"));
-    assert!(pt.windows(b"ppt/slides/slide1.xml".len()).any(|w| w == b"ppt/slides/slide1.xml"));
-    let slide_xml = part(&pt, "ppt/slides/slide1.xml");
-    assert!(slide_xml.contains("<a:tbl>"));
-    assert!(slide_xml.contains("gridSpan=\"2\""));
-    assert_eq!(slide_xml.matches("<a:tr ").count(), 4);
 }
 
 #[test]
@@ -717,12 +657,15 @@ fn a_link_inside_a_sentence_is_not_a_table_column() {
         background: None,
         rules: Vec::new(),
     };
-    let h = html(std::slice::from_ref(&p), "Regulations");
-    assert!(!h.contains("<table>"), "running text became a table: {h}");
+    let xml = part(&docx(std::slice::from_ref(&p), "Regulations"), "word/document.xml");
+    assert!(!xml.contains("<w:tbl>"), "running text became a table: {xml}");
     // The link is a run of its sentence, in its own colour (#4158).
-    assert!(h.contains("<p>6.3. 2. All content shown at <span style=\"color:#0563C1\">http</span>"), "{h}");
+    let first = word_paragraphs(&xml).into_iter().next().unwrap_or_default();
+    assert_eq!(first.first().map(|(t, _)| t.as_str()), Some("6.3. 2. All content shown at "), "{xml}");
+    assert!(first.get(1).is_some_and(|(t, _)| t.starts_with("http")), "{xml}");
+    assert!(xml.contains("<w:color w:val=\"0563C1\"/>"), "{xml}");
     for b in &p.blocks {
-        assert!(h.contains(&b.text), "{} was lost: {h}", b.text);
+        assert!(xml.contains(&b.text), "{} was lost: {xml}", b.text);
     }
 }
 
@@ -738,9 +681,9 @@ fn sentences_that_run_on_into_links_are_not_a_table() {
         blocks.push(blue("https://example.org/event", 212.5, y, 360.0, y + 12.0));
     }
     let p = Page { width: 612.0, height: 792.0, blocks, images: Vec::new(), background: None, rules: Vec::new() };
-    let h = html(std::slice::from_ref(&p), "Event");
-    assert!(!h.contains("<table>"), "sentences became a table: {h}");
-    assert_eq!(h.matches("https://example.org/event").count(), 3, "{h}");
+    let xml = part(&docx(std::slice::from_ref(&p), "Event"), "word/document.xml");
+    assert!(!xml.contains("<w:tbl>"), "sentences became a table: {xml}");
+    assert_eq!(xml.matches("https://example.org/event").count(), 3, "{xml}");
 }
 
 /// A continuation can drift into a grid column covered by the preceding cell's span.
@@ -764,12 +707,7 @@ fn table_spans_do_not_consume_text_they_do_not_emit() {
     assert_eq!(tables[0].rows[0][0].span, 2);
     assert!(!consumed[1], "a covered slot did not emit its text");
     assert!(consumed.iter().enumerate().all(|(index, used)| index == 1 || *used));
-    let outputs = [
-        html(std::slice::from_ref(&p), "Continuations"),
-        part(&docx(std::slice::from_ref(&p), "Continuations"), "word/document.xml"),
-        rtf(std::slice::from_ref(&p)),
-        part(&pptx(std::slice::from_ref(&p), "Continuations"), "ppt/slides/slide1.xml"),
-    ];
+    let outputs = [part(&docx(std::slice::from_ref(&p), "Continuations"), "word/document.xml"), rtf(std::slice::from_ref(&p))];
     for output in outputs {
         for b in &p.blocks {
             assert_eq!(output.matches(&b.text).count(), 1, "{} must survive exactly once", b.text);
@@ -789,9 +727,9 @@ fn a_superscript_beside_a_number_keeps_its_table() {
         blocks.push(block(&format!("{},000", 30 - 5 * n), 300.0, y, 340.0, y + 12.0));
     }
     let p = Page { width: 612.0, height: 792.0, blocks, images: Vec::new(), background: None, rules: Vec::new() };
-    let h = html(std::slice::from_ref(&p), "Prizes");
-    assert!(h.contains("<table>"), "the prize table was lost: {h}");
-    assert!(h.contains("30,000") && h.contains("15,000"), "{h}");
+    let xml = part(&docx(std::slice::from_ref(&p), "Prizes"), "word/document.xml");
+    assert!(xml.contains("<w:tbl>"), "the prize table was lost: {xml}");
+    assert!(xml.contains("30,000") && xml.contains("15,000"), "{xml}");
     let (tables, consumed) = tables(&p.blocks, &p.rules);
     assert!(consumed.iter().all(|used| *used), "ordinary table continuations stay in their cells");
     let cells: Vec<&str> = tables.iter().flat_map(|t| &t.rows).flatten().map(|c| c.text.as_str()).collect();
@@ -823,8 +761,8 @@ fn two_column_body_text_is_not_mistaken_for_a_table() {
         background: None,
         rules: Vec::new(),
     };
-    let h = html(&[p], "Paper");
-    assert!(!h.contains("<table>"), "tall two-column text must stay paragraphs: {h}");
+    let xml = part(&docx(&[p], "Paper"), "word/document.xml");
+    assert!(!xml.contains("<w:tbl>"), "tall two-column text must stay paragraphs: {xml}");
 }
 
 /// #1936: every picture Word is told to draw (`r:embed`) names a relationship whose target is a
@@ -913,8 +851,6 @@ fn an_italic_word_stays_in_its_sentence() {
         vec![runs(&[("Before ", false), ("Chevron ", true), ("after.", false)]), runs(&[("The next line is a paragraph of its own.", false)])],
         "{xml}"
     );
-    let h = html(std::slice::from_ref(&p), "Opinion");
-    assert!(h.contains("<p>Before <em>Chevron </em>after.</p>"), "{h}");
     let r = rtf(std::slice::from_ref(&p));
     let size = Some(24);
     assert_eq!(
@@ -922,22 +858,6 @@ fn an_italic_word_stays_in_its_sentence() {
         Some(&vec![("Before ".into(), false, false, size), ("Chevron ".into(), false, true, size), ("after.".into(), false, false, size)]),
         "{r}"
     );
-    // The longest line is the slide's title; the sentence is one paragraph of the body.
-    let pxml = part(&pptx(std::slice::from_ref(&p), "Opinion"), "ppt/slides/slide1.xml");
-    let slide = craft_xml::parse(pxml.as_bytes()).expect("slide XML");
-    let paragraph = slide
-        .descendants()
-        .filter(|n| n.is("a:p"))
-        .find(|p| p.children("a:r").any(|r| r.child_text("a:t").as_deref() == Some("Before ")))
-        .expect("body paragraph");
-    let actual: Vec<_> = paragraph
-        .children("a:r")
-        .map(|r| {
-            let props = r.child("a:rPr").expect("run properties");
-            (r.child_text("a:t").expect("run text").into_owned(), props.attr_u32("sz"), props.flag("i", false))
-        })
-        .collect();
-    assert_eq!(actual, vec![("Before ".into(), Some(1200), false), ("Chevron ".into(), Some(1200), true), ("after.".into(), Some(1200), false)]);
 }
 
 /// #4158: the runs keep their order along the line whatever order the blocks come in, and the
@@ -980,8 +900,8 @@ fn runs_keep_the_spaces_the_source_had_between_them() {
 fn turned_text_is_not_a_run_of_the_line_beside_it() {
     let blocks = vec![block("Before", 72.0, 700.0, 110.0, 712.0), Block { rotation: 90.0, ..block("SIDE", 111.0, 690.0, 123.0, 720.0) }];
     let p = Page { width: 612.0, height: 792.0, blocks, images: Vec::new(), background: None, rules: Vec::new() };
-    let h = html(std::slice::from_ref(&p), "Turned");
-    assert!(h.contains("<p>Before</p>") && h.contains("<p>SIDE</p>"), "{h}");
+    let texts: Vec<String> = rtf_paras(&rtf(&[p])).iter().map(|runs| runs.iter().map(|r| r.0.as_str()).collect()).collect();
+    assert_eq!(texts, ["Before", "SIDE"]);
 }
 /// A block that starts where the line above ends is the next line, not a run of it.
 #[test]
@@ -1034,81 +954,8 @@ fn a_paragraph_is_a_heading_only_when_its_text_is() {
     assert_eq!(word_paragraphs(&xml).len(), 2, "{xml}");
 }
 
-/// #1595: Markdown gets the headings, paragraphs and a rule between pages, in reading order;
-/// images are left out.
-#[test]
-fn markdown_has_headings_paragraphs_and_page_rules_in_order() {
-    let md = markdown(&[page(), page()]);
-    let order: Vec<usize> = ["# Annual Report\n\n", "## Overview\n\n", "Some \\<body\\> text \\& more", "Body text after the picture", "\n\n---\n\n"]
-        .iter()
-        .map(|x| md.find(x).unwrap_or_else(|| panic!("{x:?} missing in {md}")))
-        .collect();
-    assert!(order.windows(2).all(|w| w[0] < w[1]), "{md}");
-    assert_eq!(md.matches("\n---\n").count(), 1, "one rule between two pages: {md}");
-    assert_eq!(md.matches("# Annual Report").count(), 2, "{md}");
-    assert!(!md.contains("PNG") && !md.contains("!["), "images are left out: {md}");
-    assert!(md.ends_with(".\n") && !md.ends_with("\n\n"), "{md:?}");
-}
-
-/// #1595: text Markdown would read as markup stays text, emphasis wraps a run without its outer
-/// spaces, and a detected table becomes a pipe table with its first row as the header.
-#[test]
-fn markdown_escapes_markup_and_keeps_emphasis_and_tables() {
-    let b = |t: &str, y: f64, bold: bool, italic: bool| Block {
-        text: t.into(),
-        rect: [72.0, y, 500.0, y + 11.0],
-        size: 11.0,
-        bold,
-        italic,
-        color: [0.0; 3],
-        rotation: 0.0,
-        space_around: [false; 2],
-    };
-    let p = Page {
-        width: 612.0,
-        height: 792.0,
-        blocks: vec![
-            b("- not a list item, and long enough to make eleven points the body size here", 700.0, false, false),
-            b("1. not a numbered item either", 650.0, false, false),
-            b("*stars* _under_ `tick` [link](x) a|b # #tag\u{1}\nnext", 600.0, false, false),
-            b("Strong words in a sentence of their own.", 550.0, true, false),
-            b("slanted", 500.0, false, true),
-        ],
-        images: Vec::new(),
-        background: None,
-        rules: Vec::new(),
-    };
-    let md = markdown(&[p]);
-    assert!(md.contains("\\- not a list item"), "{md}");
-    assert!(md.contains("1\\. not a numbered item"), "{md}");
-    assert!(md.contains("\\*stars\\* \\_under\\_ \\`tick\\` \\[link\\](x) a\\|b \\# \\#tag next"), "{md}");
-    assert!(md.contains("**Strong words in a sentence of their own.**"), "{md}");
-    // Markdown reads no emphasis where a marker sits next to a space: the outer spaces go outside.
-    assert_eq!(emphasis(" two words ", true, false, false, false), " **two words** ");
-    assert_eq!(emphasis("both", true, true, true, true), "***both***");
-    assert_eq!(emphasis("  ", true, true, true, true), "  ", "nothing to mark");
-    // Runs in one style are one: two bold runs side by side don't meet as `****`.
-    assert_eq!(paragraph(&[("hello", true, false), ("world", true, false)]), "**helloworld**");
-    // Markers inside a word would stay literal in CommonMark, so a run there gets HTML tags.
-    assert_eq!(paragraph(&[("foo", false, false), (".", true, false), ("bar", false, false)]), "foo<strong>.</strong>bar");
-    assert_eq!(paragraph(&[("x", true, false), ("y", false, true)]), "<strong>x</strong>*y*", "two styles side by side");
-    // `*` may sit inside a word, and before punctuation that follows a letter.
-    assert_eq!(paragraph(&[("foo", false, false), ("bar", true, false), ("baz", false, false)]), "foo**bar**baz");
-    assert_eq!(paragraph(&[("a ", false, false), ("b", true, false), (" c", false, false)]), "a **b** c");
-    assert_eq!(paragraph(&[("say ", false, false), ("this", false, true), (", then", false, false)]), "say *this*, then");
-    assert!(md.contains("*slanted*"), "{md}");
-    assert!(!md.chars().any(|c| !allowed(c)), "{md:?}");
-
-    let md = markdown(&[table_page()]);
-    let rows: Vec<&str> = md.lines().filter(|l| l.starts_with('|')).collect();
-    assert_eq!(rows.first(), Some(&"| Meter | Unit | Reading |"), "{md}");
-    assert_eq!(rows.get(1), Some(&"| --- | --- | --- |"), "{md}");
-    assert!(rows.contains(&"| A1 | kWh | 37414.00 |"), "{md}");
-    assert!(rows.iter().all(|r| r.matches(" | ").count() == 2), "every row has the header's three cells: {md}");
-}
-
-/// #3657: two-column text finishes the left column before starting the right column across
-/// Word, HTML, RTF, Markdown and PowerPoint, and text turned 90° exports in reading order rather
+/// #3657: two-column text finishes the left column before starting the right column in Word
+/// and RTF, and text turned 90° exports in reading order rather
 /// than last line first.
 #[test]
 fn two_column_and_turned_text_export_in_reading_order() {
@@ -1137,13 +984,9 @@ fn two_column_and_turned_text_export_in_reading_order() {
         background: None,
     };
     let expected_cols = ["Two columns", "A1 first paragraph", "B1 second paragraph", "B3 second paragraph", "C1 third paragraph"];
-    for (fmt, out) in [
-        ("html", html(std::slice::from_ref(&columns), "Columns")),
-        ("docx", part(&docx(std::slice::from_ref(&columns), "Columns"), "word/document.xml")),
-        ("rtf", rtf(std::slice::from_ref(&columns))),
-        ("md", markdown(std::slice::from_ref(&columns))),
-        ("pptx", part(&pptx(std::slice::from_ref(&columns), "Columns"), "ppt/slides/slide1.xml")),
-    ] {
+    for (fmt, out) in
+        [("docx", part(&docx(std::slice::from_ref(&columns), "Columns"), "word/document.xml")), ("rtf", rtf(std::slice::from_ref(&columns)))]
+    {
         let positions: Vec<usize> = expected_cols.iter().map(|s| out.find(s).unwrap_or_else(|| panic!("{s} missing in {fmt}: {out}"))).collect();
         assert!(positions.windows(2).all(|w| w[0] < w[1]), "{fmt} out of order: {positions:?}\n{out}");
     }
@@ -1174,13 +1017,9 @@ fn two_column_and_turned_text_export_in_reading_order() {
         background: None,
     };
     let expected_lines = ["Line one", "Line two", "Line three", "Line four"];
-    for (fmt, out) in [
-        ("html", html(std::slice::from_ref(&rotated), "Rotated")),
-        ("docx", part(&docx(std::slice::from_ref(&rotated), "Rotated"), "word/document.xml")),
-        ("rtf", rtf(std::slice::from_ref(&rotated))),
-        ("md", markdown(std::slice::from_ref(&rotated))),
-        ("pptx", part(&pptx(std::slice::from_ref(&rotated), "Rotated"), "ppt/slides/slide1.xml")),
-    ] {
+    for (fmt, out) in
+        [("docx", part(&docx(std::slice::from_ref(&rotated), "Rotated"), "word/document.xml")), ("rtf", rtf(std::slice::from_ref(&rotated)))]
+    {
         let positions: Vec<usize> = expected_lines.iter().map(|s| out.find(s).unwrap_or_else(|| panic!("{s} missing in {fmt}: {out}"))).collect();
         assert!(positions.windows(2).all(|w| w[0] < w[1]), "{fmt} out of order: {positions:?}\n{out}");
     }
@@ -1189,13 +1028,9 @@ fn two_column_and_turned_text_export_in_reading_order() {
     // Word's positioned boxes must follow reading order rather than the file's block order.
     let mut shuffled = rotated.clone();
     shuffled.blocks.reverse();
-    for (fmt, out) in [
-        ("html", html(std::slice::from_ref(&shuffled), "Rotated")),
-        ("docx", part(&docx(std::slice::from_ref(&shuffled), "Rotated"), "word/document.xml")),
-        ("rtf", rtf(std::slice::from_ref(&shuffled))),
-        ("md", markdown(std::slice::from_ref(&shuffled))),
-        ("pptx", part(&pptx(std::slice::from_ref(&shuffled), "Rotated"), "ppt/slides/slide1.xml")),
-    ] {
+    for (fmt, out) in
+        [("docx", part(&docx(std::slice::from_ref(&shuffled), "Rotated"), "word/document.xml")), ("rtf", rtf(std::slice::from_ref(&shuffled)))]
+    {
         let positions: Vec<usize> = expected_lines.iter().map(|s| out.find(s).unwrap_or_else(|| panic!("{s} missing in {fmt}: {out}"))).collect();
         assert!(positions.windows(2).all(|w| w[0] < w[1]), "{fmt} shuffled out of order: {positions:?}\n{out}");
     }
@@ -1299,27 +1134,9 @@ fn a_sentence_that_wraps_after_a_style_change_is_one_paragraph() {
 schedule, Blue Finch Studio, who agree as follows to rent the upper rooms for the whole of the term.";
     assert_eq!(word_texts(wrapped_sentence()), [sentence, "Rent is paid monthly in advance."]);
     let p = Page { width: 612.0, height: 792.0, blocks: wrapped_sentence(), ..Page::default() };
-    let h = html(std::slice::from_ref(&p), "Lease");
-    assert_eq!(h.matches("<p>").count(), 2, "{h}");
-    assert!(
-        h.contains(
-            "<p>The parties to this lease are the owner, <strong>Harbour Lane Properties</strong>, of 4 Quay Street, and the tenant \
-named in the schedule, <em>Blue Finch Studio</em>, who agree as follows to rent the upper rooms for the whole of the term.</p>"
-        ),
-        "{h}"
-    );
     let r = rtf(std::slice::from_ref(&p));
     assert_eq!(rtf_paras(&r).len(), 2, "{r}");
-    let md = markdown(std::slice::from_ref(&p));
-    assert_eq!(md.trim().split("\n\n").count(), 2, "{md}");
-    assert!(md.contains("of 4 Quay Street, and the tenant named in the schedule, "), "{md}");
-    // On a slide the last of the paragraphs set largest is the title; the sentence is one paragraph.
-    let s = part(&pptx(std::slice::from_ref(&p), "Lease"), "ppt/slides/slide1.xml");
-    let slide: Vec<String> =
-        s.split("<a:p>").skip(1).map(|p| p.split("<a:t>").skip(1).filter_map(|t| t.split_once("</a:t>").map(|(t, _)| t)).collect()).collect();
-    assert!(slide.iter().any(|p| p == sentence), "{s}");
 }
-
 /// A slanted word's box leans into the word after it by about a quarter of its size, so that
 /// word still runs on from it; text that starts further back is drawn over the text before it,
 /// not after it.
@@ -1440,12 +1257,7 @@ fn joining_lines_survives_hostile_boxes() {
         blocks.push(Block { rotation: v, ..line(&format!("turn {i}"), 72.0, 540.0, y) });
     }
     let p = Page { width: 612.0, height: 792.0, blocks, ..Page::default() };
-    let outputs = [
-        html(std::slice::from_ref(&p), "Hostile"),
-        rtf(std::slice::from_ref(&p)),
-        part(&pptx(std::slice::from_ref(&p), "Hostile"), "ppt/slides/slide1.xml"),
-        word_texts(p.blocks.clone()).concat(),
-    ];
+    let outputs = [rtf(std::slice::from_ref(&p)), word_texts(p.blocks.clone()).concat()];
     for output in outputs {
         for b in &p.blocks {
             assert!(output.contains(&b.text), "{} was lost", b.text);
@@ -1482,11 +1294,7 @@ fn a_bulleted_list_is_paragraphs_not_a_table() {
         expected.extend(items.iter().cloned());
         expected.push("Rent is paid monthly in advance.".into());
         assert_eq!(word_texts(p.blocks.clone()), expected, "{bullet}");
-        let h = html(std::slice::from_ref(&p), "List");
-        assert!(!h.contains("<table>") && items.iter().all(|i| h.contains(&format!("<p>{i}</p>"))), "{bullet}: {h}");
         assert!(!rtf(std::slice::from_ref(&p)).contains("\\trowd"), "{bullet}");
-        let s = part(&pptx(std::slice::from_ref(&p), "List"), "ppt/slides/slide1.xml");
-        assert!(!s.contains("<a:tbl>"), "{bullet}: {s}");
     }
 }
 
@@ -1540,32 +1348,6 @@ fn a_long_bulleted_list_keeps_every_bullet_with_its_item() {
     let paragraphs = word_texts(blocks);
     assert_eq!(paragraphs.len(), 150, "{paragraphs:?}");
     assert!(paragraphs.iter().enumerate().all(|(n, p)| *p == format!("\u{F0B7} item {n};")), "{paragraphs:?}");
-}
-
-#[test]
-fn shared_base64_keeps_padded_unwrapped_export_bytes() {
-    for (input, expected) in
-        [("", ""), ("f", "Zg=="), ("fo", "Zm8="), ("foo", "Zm9v"), ("foob", "Zm9vYg=="), ("fooba", "Zm9vYmE="), ("foobar", "Zm9vYmFy")]
-    {
-        assert_eq!(base64(input.as_bytes()), expected);
-    }
-    assert_eq!(base64(&[251, 255, 255]), "+///");
-    let encoded = base64(&[255; 256]);
-    assert_eq!(encoded.len(), 344);
-    assert!(!encoded.contains(['\r', '\n']));
-    assert!(encoded.ends_with("/w=="));
-}
-
-/// Each place a picture is drawn embeds it whole in the HTML, so the places count against the
-/// media limits: past them, pictures are left out instead of multiplying one into gigabytes.
-#[test]
-fn html_bounds_the_pictures_it_embeds() {
-    let mut p = page();
-    let one = p.images[0].clone();
-    p.images = std::iter::repeat_n(one, MAX_MEDIA + 10).collect();
-    for h in [html(std::slice::from_ref(&p), "Report"), html_simple(std::slice::from_ref(&p), "Report")] {
-        assert_eq!(h.matches("<img").count(), MAX_MEDIA);
-    }
 }
 
 /// RTF keeps a page's pictures, inline where they sit in the reading order (it left them out).

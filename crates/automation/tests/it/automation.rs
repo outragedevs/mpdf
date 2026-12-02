@@ -10092,35 +10092,19 @@ fn print_readiness_through_tools() {
 }
 
 #[test]
-fn exporting_to_word_html_and_rtf() {
+fn exporting_to_word_and_rtf() {
     let dir = workdir("office");
     let mut a = auto(&dir);
     let doc = ok(&mut a, "doc_open", json!({ "path": "a.pdf" }))["doc"].as_u64().unwrap();
-    for ext in ["docx", "pptx", "html", "rtf", "md"] {
+    for ext in ["docx", "rtf"] {
         let r = ok(&mut a, "doc_export_office", json!({ "doc": doc, "path": format!("a.{ext}") }));
         assert_eq!(r["format"], ext);
     }
-    let html = std::fs::read_to_string(dir.join("a.html")).unwrap();
-    assert!(html.contains("Page 1") && html.contains("Page 3") && html.matches("<hr>").count() == 2, "{html}");
-    ok(&mut a, "doc_export_office", json!({ "doc": doc, "path": "simple.html", "html_mode": "simple" }));
-    let simple_html = std::fs::read_to_string(dir.join("simple.html")).unwrap();
-    assert!(
-        simple_html.contains("Page 1")
-            && !simple_html.contains("<style")
-            && !simple_html.contains("style=")
-            && !simple_html.contains("<span")
-            && !simple_html.contains("<div")
-    );
-    assert!(a.call("doc_export_office", &json!({ "doc": doc, "path": "bad.html", "html_mode": "compact" })).is_err());
-    assert!(a.call("doc_export_office", &json!({ "doc": doc, "path": "bad.docx", "html_mode": "simple" })).is_err());
     assert!(std::fs::read(dir.join("a.docx")).unwrap().starts_with(b"PK"));
-    assert!(std::fs::read(dir.join("a.pptx")).unwrap().starts_with(b"PK"));
     assert!(std::fs::read_to_string(dir.join("a.rtf")).unwrap().contains("Page 2"));
-    // #1595: Markdown, with a rule between pages.
-    let md = std::fs::read_to_string(dir.join("a.md")).unwrap();
-    assert!(md.contains("Page 1") && md.contains("Page 3") && md.matches("\n---\n").count() == 2, "{md}");
-    assert_eq!(ok(&mut a, "doc_export_office", json!({ "doc": doc, "path": "b.markdown" }))["format"], "md");
-    assert!(a.call("doc_export_office", &json!({ "doc": doc, "path": "a.xyz" })).is_err());
+    for gone in ["a.pptx", "a.html", "a.md", "a.xyz"] {
+        assert!(a.call("doc_export_office", &json!({ "doc": doc, "path": gone })).is_err(), "{gone}");
+    }
 }
 
 /// #3120: a PDF whose pages draw "Head", then a chain of `depths[page]` nested forms whose
@@ -10172,23 +10156,24 @@ fn exporting_office_files_says_which_pages_left_form_text_out() {
     std::fs::write(dir.join("fine.pdf"), nested_forms_pdf(&[13])).unwrap();
     let mut a = auto(&dir);
     let doc = ok(&mut a, "doc_open", json!({ "path": "deep.pdf" }))["doc"].as_u64().unwrap();
-    for ext in ["html", "docx"] {
+    for ext in ["rtf", "docx"] {
         let r = ok(&mut a, "doc_export_office", json!({ "doc": doc, "path": format!("deep.{ext}") }));
         assert_eq!((&r["truncated"], &r["truncated_pages"]), (&json!(true), &json!([2])), "{r}");
         let warning = r["warnings"][0].as_str().unwrap();
         assert!(warning.contains(&format!("{MAX_FORM_DEPTH} deep")) && warning.contains(&MAX_FORM_VISITS.to_string()), "{warning}");
         assert!(warning.contains("truncated_pages"), "{warning}");
     }
-    let html = std::fs::read_to_string(dir.join("deep.html")).unwrap();
-    let tails: Vec<usize> = html.split("<hr>").map(|page| page.matches("TAIL").count()).collect();
-    assert_eq!(tails, [1, 0, 1], "{html}");
-    assert_eq!(html.matches("Head").count(), 3, "{html}");
+    // RTF starts each page's section with `\sectd`.
+    let rtf = std::fs::read_to_string(dir.join("deep.rtf")).unwrap();
+    let tails: Vec<usize> = rtf.split("\\sectd").skip(1).map(|page| page.matches("TAIL").count()).collect();
+    assert_eq!(tails, [1, 0, 1], "{rtf}");
+    assert_eq!(rtf.matches("Head").count(), 3, "{rtf}");
 
     let fine = ok(&mut a, "doc_open", json!({ "path": "fine.pdf" }))["doc"].as_u64().unwrap();
-    let r = ok(&mut a, "doc_export_office", json!({ "doc": fine, "path": "fine.html" }));
+    let r = ok(&mut a, "doc_export_office", json!({ "doc": fine, "path": "fine.rtf" }));
     assert_eq!((&r["truncated"], &r["truncated_pages"]), (&json!(false), &json!([])), "{r}");
     assert!(r.get("warnings").is_none(), "{r}");
-    assert!(std::fs::read_to_string(dir.join("fine.html")).unwrap().contains("TAIL"));
+    assert!(std::fs::read_to_string(dir.join("fine.rtf")).unwrap().contains("TAIL"));
 }
 
 /// #773: a diagonal watermark must not enter the body flow or move invoice fields.

@@ -14,7 +14,7 @@ pub use pdfcraft_edit::{MAX_FORM_DEPTH, MAX_FORM_VISITS};
 use crate::{DocId, Edit, EditError, Markup, NewAnnotation, NoteIcon, Session, Shape};
 
 /// Most bytes of encoded pictures one Office export prepares, counting each image object once
-/// (the Word and PowerPoint writers keep at most 512 MiB of them as well).
+/// (the Word writer keeps at most 512 MiB of them as well).
 pub const MAX_EXPORT_IMAGE_BYTES: usize = 512 << 20;
 
 /// Acrobat's compare colours: replaced blue, inserted green, deleted red.
@@ -153,43 +153,31 @@ impl Session {
     }
 }
 
-/// Export a PDF ▸ Word, PowerPoint, HTML or RTF.
+/// Export a PDF ▸ Word or RTF.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OfficeFormat {
     Docx,
-    Pptx,
-    Html,
-    /// CSS-free HTML that preserves text and inline images but drops colours and layout styling.
-    HtmlSimple,
     Rtf,
-    Markdown,
 }
 
 impl OfficeFormat {
     pub fn extension(self) -> &'static str {
         match self {
             OfficeFormat::Docx => "docx",
-            OfficeFormat::Pptx => "pptx",
-            OfficeFormat::Html => "html",
-            OfficeFormat::HtmlSimple => "html",
             OfficeFormat::Rtf => "rtf",
-            OfficeFormat::Markdown => "md",
         }
     }
 
     pub fn from_extension(ext: &str) -> Option<OfficeFormat> {
         match ext.to_ascii_lowercase().as_str() {
             "docx" => Some(OfficeFormat::Docx),
-            "pptx" => Some(OfficeFormat::Pptx),
-            "html" | "htm" => Some(OfficeFormat::Html),
             "rtf" => Some(OfficeFormat::Rtf),
-            "md" | "markdown" => Some(OfficeFormat::Markdown),
             _ => None,
         }
     }
 }
 
-/// A Word, PowerPoint, HTML, RTF or Markdown export ([`crate::Document::export_office_checked`]).
+/// A Word or RTF export ([`crate::Document::export_office_checked`]).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct OfficeExport {
     /// The exported file.
@@ -224,7 +212,7 @@ pub(crate) fn weight_and_slant(base_font: &str) -> (bool, bool) {
 }
 
 impl crate::Document {
-    /// The pages as paragraphs and images (for Word, HTML and RTF export), including what
+    /// The pages as paragraphs and images (for Word and RTF export), including what
     /// form XObjects draw.
     pub fn export_pages(&self) -> Vec<pdfcraft_export::Page> {
         self.export_pages_checked(true, MAX_EXPORT_IMAGE_BYTES).0
@@ -327,7 +315,7 @@ impl crate::Document {
         (pages, truncated)
     }
 
-    /// The document as a Word, PowerPoint, HTML or RTF file.
+    /// The document as a Word or RTF file.
     pub fn export_office(&self, format: OfficeFormat) -> Vec<u8> {
         self.export_office_checked(format).bytes
     }
@@ -335,16 +323,12 @@ impl crate::Document {
     /// [`Self::export_office`], and the pages whose text it had to leave out
     /// ([`OfficeExport::truncated_pages`]).
     pub fn export_office_checked(&self, format: OfficeFormat) -> OfficeExport {
-        // Markdown leaves pictures out.
-        let (pages, mut truncated_pages) = self.export_pages_checked(!matches!(format, OfficeFormat::Markdown), MAX_EXPORT_IMAGE_BYTES);
+        let (pages, mut truncated_pages) = self.export_pages_checked(true, MAX_EXPORT_IMAGE_BYTES);
         let title = self.info.title.clone().unwrap_or_else(|| self.name.trim_end_matches(".pdf").to_string());
-        // Word and HTML name the document's language (`/Lang`), so spelling is checked in it.
+        // Word names the document's language (`/Lang`), so spelling is checked in it.
         let language = self.initial_view().language;
         let bytes = match format {
             OfficeFormat::Docx => pdfcraft_export::docx_with_language(&pages, &title, language.as_deref()),
-            OfficeFormat::Pptx => pdfcraft_export::pptx(&pages, &title),
-            OfficeFormat::Html => pdfcraft_export::html_with_language(&pages, &title, language.as_deref()).into_bytes(),
-            OfficeFormat::HtmlSimple => pdfcraft_export::html_simple_with_language(&pages, &title, language.as_deref()).into_bytes(),
             OfficeFormat::Rtf => {
                 let (rtf, omitted) = pdfcraft_export::rtf_with_title_checked(&pages, &title);
                 truncated_pages.extend(omitted);
@@ -352,7 +336,6 @@ impl crate::Document {
                 truncated_pages.dedup();
                 rtf.into_bytes()
             }
-            OfficeFormat::Markdown => pdfcraft_export::markdown(&pages).into_bytes(),
         };
         OfficeExport { bytes, truncated_pages }
     }

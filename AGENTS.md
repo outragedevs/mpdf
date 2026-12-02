@@ -38,6 +38,8 @@ disagree, this section wins.
   not laid out or filled correctly without them: only the main JavaScript switch stops them, they
   change the form alone, and their message boxes, beep and highlight setting go to the console
   (`why/live-scripts-off.md`).
+- **Removed features.** Features the owner chose to cut are gone from mPDF, listed in
+  `why/removed-features.md`. Do not carry them back from upstream.
 
 ## House rules
 

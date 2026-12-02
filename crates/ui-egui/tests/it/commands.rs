@@ -62,8 +62,6 @@ const PICKERS: &[&str] = &[
     "ocr.recognize_batch",
     "form.merge_data",
     "export.docx",
-    "export.pptx",
-    "export.html",
     "export.rtf",
     "measure.export",
 ];

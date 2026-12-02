@@ -1,0 +1,15 @@
+# Why mPDF removed some of PdfCraft's features
+
+**Decision:** the owner went through PdfCraft's features on 2026-12-01 and chose which ones the
+office does not use. Those are taken out of mPDF entirely: the code, the menu and palette entries,
+the automation tools, the tests and the parity claims. Removed so far:
+
+- **Export to PowerPoint, HTML and Markdown.** Export to Word and RTF stay. Copy with formatting
+  still puts an HTML fragment on the clipboard (`crates/export/src/clip.rs`).
+
+**Why:** every feature is code to review, dependencies to update and behaviour to keep working on
+the office's servers. A feature nobody uses only costs that.
+
+**So:** do not carry a removed feature back from upstream, and drop upstream changes that only
+touch one. A PDF that holds content a removed feature made still opens, shows what it can and
+saves unchanged. The parity registry keeps each removed feature with status `na`.
