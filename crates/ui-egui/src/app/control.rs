@@ -333,8 +333,10 @@ impl PdfCraftApp {
                     "certify" => QuickTool::SignArea { certify: true },
                     custom if custom.starts_with("custom-stamp-") => {
                         let i: usize = custom[13..].parse().map_err(|_| format!("bad stamp {custom}"))?;
-                        if i >= self.custom_stamps.len() {
-                            return Err(format!("there are {} custom stamps", self.custom_stamps.len()));
+                        match self.custom_stamps.get(i) {
+                            None => return Err(format!("there are {} custom stamps", self.custom_stamps.len())),
+                            Some(s) if s.unavailable() => return Err(format!("custom stamp {i}: {}", crate::stamps_ui::UNAVAILABLE_STAMP)),
+                            Some(_) => {}
                         }
                         QuickTool::CustomStamp(i)
                     }

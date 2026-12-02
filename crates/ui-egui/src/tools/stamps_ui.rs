@@ -31,6 +31,19 @@ pub struct CustomStamp {
     pub line: Option<String>,
 }
 
+/// Why a saved custom stamp can't be placed: it holds an image of a format mPDF no longer reads.
+pub const UNAVAILABLE_STAMP: &str =
+    "This stamp is a GIF, PCX or JPEG 2000 image, which mPDF no longer reads. Create it again from a PNG, JPEG, TIFF or BMP image, or delete it.";
+
+impl CustomStamp {
+    /// Whether the stamp holds an image of a format mPDF removed (a GIF, PCX or JPEG 2000 file
+    /// saved by an earlier version): it is listed, greyed, and can be deleted, but not placed.
+    /// Its bytes are kept as they are.
+    pub fn unavailable(&self) -> bool {
+        pdfcraft_engine::removed_image(&self.data)
+    }
+}
+
 /// The line a new dynamic custom stamp offers: what the built-in dynamic stamps write.
 pub const DEFAULT_LINE: &str = "By {name} at {time}, {date}";
 
@@ -181,6 +194,7 @@ pub(crate) fn create_body(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: &Tokens) 
 pub(crate) fn palette_section(app: &mut PdfCraftApp, ui: &mut egui::Ui, t: &Tokens) {
     widgets::section_title(ui, tl!("Custom"));
     let mut remove = None;
+    let mut notice = false;
     let mut categories: Vec<String> = app.custom_stamps.iter().map(|s| s.category.clone()).collect();
     categories.sort();
     categories.dedup();
@@ -188,9 +202,19 @@ pub(crate) fn palette_section(app: &mut PdfCraftApp, ui: &mut egui::Ui, t: &Toke
         ui.label(egui::RichText::new(&c).small().color(t.text_muted));
         for (i, s) in app.custom_stamps.iter().enumerate().filter(|(_, s)| s.category == c) {
             let active = app.quick_tool == QuickTool::CustomStamp(i);
-            let resp = ui.add(egui::Button::selectable(active, s.name.as_str()).min_size(egui::vec2(ui.available_width(), 28.0)));
+            let unavailable = s.unavailable();
+            // An unavailable stamp stays clickable, so its menu can still delete it.
+            let label = if unavailable { egui::RichText::new(s.name.as_str()).color(t.text_muted) } else { egui::RichText::new(s.name.as_str()) };
+            let mut resp = ui.add(egui::Button::selectable(active && !unavailable, label).min_size(egui::vec2(ui.available_width(), 28.0)));
+            if unavailable {
+                resp = resp.on_hover_text(tl!(UNAVAILABLE_STAMP));
+            }
             if resp.clicked() {
-                app.quick_tool = QuickTool::CustomStamp(i);
+                if unavailable {
+                    notice = true;
+                } else {
+                    app.quick_tool = QuickTool::CustomStamp(i);
+                }
             }
             resp.context_menu(|ui| {
                 if ui.button(tl!("Delete stamp")).clicked() {
@@ -199,6 +223,9 @@ pub(crate) fn palette_section(app: &mut PdfCraftApp, ui: &mut egui::Ui, t: &Toke
                 }
             });
         }
+    }
+    if notice {
+        app.notify_tr(UNAVAILABLE_STAMP);
     }
     if let Some(i) = remove {
         app.custom_stamps.remove(i);

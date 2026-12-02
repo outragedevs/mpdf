@@ -22,7 +22,10 @@ the automation tools, the tests and the parity claims. Removed so far:
   image fields take PNG, JPEG, TIFF and BMP; a GIF, PCX or JPEG 2000 file is refused like any file
   mPDF can't convert. Images of these kinds inside a PDF still show, print and save unchanged, and
   an XFA form still shows a GIF its data holds. A JPEG 2000 picture PdfCraft added earlier still
-  copies and pastes within its own document, but not into another.
+  copies and pastes within its own document, but not into another. A custom stamp an earlier
+  version saved from such a file stays in the library, greyed, with a hint to create it again
+  from a PNG, JPEG, TIFF or BMP image; it can't be placed, can be deleted, and its saved bytes
+  are kept as they are. Saved signature images were always PNG or JPEG.
 - **Measuring.** The distance, perimeter and area tools, drawing scales, snapping, the
   measurement panel, CSV export and the `measure_*` tools are gone, with the `pdfcraft-measure`
   crate. Measurement annotations another program made still show, can be moved, restyled or

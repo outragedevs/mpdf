@@ -805,6 +805,12 @@ fn is_removed_image(bytes: &[u8]) -> bool {
         || matches!(bytes, [0x0A, 0 | 2 | 3 | 4 | 5, 1, 1 | 2 | 4 | 8, ..])
 }
 
+/// Whether `bytes` are a GIF, PCX or JPEG 2000 image, by signature alone: what a custom stamp
+/// saved before those formats were removed can still hold. Recognition only: nothing is decoded.
+pub fn removed_image(bytes: &[u8]) -> bool {
+    is_removed_image(bytes)
+}
+
 /// Extensions of the Office documents mPDF no longer converts (why/removed-features.md).
 const REMOVED_OFFICE_EXTENSIONS: &[&str] = &[
     "doc", "docx", "docm", "dot", "dotx", "dotm", "odt", "ott", "rtf", "xls", "xlsx", "xlsm", "xlt", "xltx", "xltm", "ods", "ots", "ppt", "pptx",
