@@ -189,7 +189,7 @@ if ([int] $remove[0] -le [int] $validate[0] -or [int] $remove[0] -ge [int] $init
 # (on for a first install, kept on update only while present, secure), with the .png label as key
 # path so uninstall removes every row. No image default association is changed.
 $imageKey = 'Software\Classes\SystemFileAssociations\.png\shell\PdfCraft.CreatePdf'
-foreach ($ext in @('png', 'jpg', 'jpeg', 'tif', 'tiff', 'gif', 'bmp', 'jp2', 'j2k', 'jpx')) {
+foreach ($ext in @('png', 'jpg', 'jpeg', 'tif', 'tiff', 'bmp')) {
   $key = 'Software\Classes\SystemFileAssociations\.' + $ext + '\shell\PdfCraft.CreatePdf'
   $menu = Read-Row ('SELECT `Value`, `Component_`, `Root` FROM `Registry` WHERE `Key` = ''' + $key + ''' AND `Name` IS NULL') 3
   Assert-Equal $menu[0] 'Create PDF with mPDF…' "$ext context menu label"
@@ -201,6 +201,13 @@ foreach ($ext in @('png', 'jpg', 'jpeg', 'tif', 'tiff', 'gif', 'bmp', 'jp2', 'j2
   $selection = Read-Row ('SELECT `Value`, `Component_` FROM `Registry` WHERE `Key` = ''' + $key + ''' AND `Name` = ''MultiSelectModel''') 2
   Assert-Equal $selection[0] 'Single' "$ext context menu selection"
   Assert-Equal $selection[1] 'PdfcraftImageContextMenu' "$ext context menu selection component"
+}
+# mPDF makes no PDF from GIF or JPEG 2000 images (why/removed-features.md), so Explorer offers
+# no menu entry for them that could only fail.
+foreach ($ext in @('gif', 'jp2', 'j2k', 'jpx')) {
+  $key = 'Software\Classes\SystemFileAssociations\.' + $ext + '\shell\PdfCraft.CreatePdf'
+  Assert-NoRow ('SELECT `Key` FROM `Registry` WHERE `Key` = ''' + $key + '''') "$ext context menu"
+  Assert-NoRow ('SELECT `Key` FROM `Registry` WHERE `Key` = ''' + $key + '\command''') "$ext context menu command"
 }
 $view = $Database.OpenView('SELECT `Key` FROM `Registry` WHERE `Component_` = ''PdfcraftApp''')
 try {
