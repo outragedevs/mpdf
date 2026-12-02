@@ -300,19 +300,12 @@ impl Automation {
         let (paper, media) = resolve_paper(a.opt_str("paper")?, resolved_printer.as_deref())?;
         // Print as image (Acrobat's Advanced Print Setup): pictures at `dpi`, grey when
         // `grayscale` is also asked for.
-        // App-managed colour converts those pictures into the printer's profile, so it prints
-        // as image whether or not as_image is given.
-        let colour = self.managed_colour(a)?;
-        let as_image = match a.opt_bool("as_image")? {
-            Some(false) if colour.is_some() => return Err(bad("color_management app prints the pages as images: leave out as_image false")),
-            asked => asked.unwrap_or(false) || colour.is_some(),
-        };
-        let raster = if as_image {
+        let raster = if a.opt_bool("as_image")?.unwrap_or(false) {
             let dpi = a.opt_num("dpi")?.unwrap_or(300.0);
             if !(72.0..=600.0).contains(&dpi) {
                 return Err(bad("dpi must be between 72 and 600"));
             }
-            Some(print::Raster { dpi, grayscale: a.opt_bool("grayscale")?.unwrap_or(false), colour })
+            Some(print::Raster { dpi, grayscale: a.opt_bool("grayscale")?.unwrap_or(false) })
         } else {
             None
         };
@@ -335,8 +328,6 @@ impl Automation {
         let destination = match (a.opt_str("path")?, printer) {
             (Some(p), None) => Destination::File(self.resolve(p, true)?),
             (None, Some(printer)) => {
-                // Converted pictures go to a printer only when its driver won't convert them again.
-                driver_colour_confirmed(a, settings.raster.as_ref().is_some_and(|r| r.colour.is_some()))?;
                 let actual_printer = resolved_printer.as_deref().unwrap_or(printer);
                 Destination::Printer(spool_job(
                     a,
@@ -352,15 +343,6 @@ impl Automation {
         };
         let bytes = self.session.print_pdf(id, &settings).map_err(failed)?;
         let mut out = json!({ "sheets": sheets, "pages": settings.pages.len(), "bytes": bytes.len() });
-        if let Some(c) = settings.raster.as_ref().and_then(|r| r.colour.as_ref()) {
-            out["color_management"] =
-                json!({ "profile": c.profile.name(), "rendering_intent": c.intent.id(), "black_point_compensation": c.black_point });
-            // Sent to a printer on the caller's word alone: nothing here turned the driver's
-            // colour correction off or looked whether it is.
-            if matches!(destination, Destination::Printer(_)) {
-                out["color_management"]["driver_color_off"] = json!("as the caller confirmed; not set or checked by doc_print");
-            }
-        }
         match destination {
             Destination::File(path) => {
                 write_atomic(&path, &bytes)?;
@@ -376,27 +358,6 @@ impl Automation {
         }
         Ok(out)
     }
-}
-
-/// Whether a job for a printer may go: `managed` pictures (`color_management` app) are already
-/// in the printer's profile, and a driver whose own colour correction is on converts them a
-/// second time, on paper, where it can't be taken back.
-///
-/// Nothing `doc_print` prints through can turn that correction off for whatever driver the
-/// queue has. CUPS (macOS, Linux) takes the driver's own options, each driver naming its own
-/// (`options`, from `printer_options`), and has none of its own for it. On Windows the job's
-/// settings travel in a print ticket the spooler builds, which carries copies, sides, colour or
-/// grey, paper and scaling, and no colour management; the driver's dialog is where it is set.
-/// So no option is guessed at and none is sent: the caller, who can set the driver's option or
-/// the queue's default, says it is off with `driver_color_off`, and without that the job is
-/// refused before anything is changed or sent. A print-ready PDF (`path`) needs no such word.
-fn driver_colour_confirmed(a: &Args, managed: bool) -> Result<()> {
-    if !managed || a.opt_bool("driver_color_off")? == Some(true) {
-        return Ok(());
-    }
-    Err(bad(
-        "color_management app sends pages already converted into color_profile, and doc_print can't turn a printer driver's own colour correction off:          a driver that has it on converts them a second time. Turn it off for this job (options, with the driver's choice from printer_options, on macOS and Linux)          or in the printer's own settings, then pass driver_color_off true; or save the print-ready PDF with path; or leave colour to the printer (color_management printer)",
-    ))
 }
 
 /// Where `doc_print` sends the sheets: a print-ready PDF file, or a printer's queue.
@@ -542,8 +503,8 @@ mod tests {
     /// grayscale, which Microsoft Print to PDF keeps no setting for and the job was refused.
     #[test]
     fn grey_pictures_dont_ask_the_driver_for_grayscale() {
-        let grey = print::Raster { dpi: 300.0, grayscale: true, colour: None };
-        let colour = print::Raster { dpi: 300.0, grayscale: false, colour: None };
+        let grey = print::Raster { dpi: 300.0, grayscale: true };
+        let colour = print::Raster { dpi: 300.0, grayscale: false };
         let job = |args: Value, raster: Option<print::Raster>| {
             spool_job(&Args(&args), "Office", String::new(), None, Some("Letter"), raster.as_ref(), &[]).unwrap().grayscale
         };
@@ -551,29 +512,6 @@ mod tests {
         assert!(!job(json!({ "grayscale": true }), Some(grey)), "grey pictures: nothing for the driver to do");
         assert!(job(json!({ "grayscale": true }), Some(colour)), "colour pictures still need the driver");
         assert!(!job(json!({}), None));
-    }
-
-    /// App-managed colour goes to a printer only on the caller's word that the driver's own
-    /// colour correction is off: the pictures are converted already, the driver would convert
-    /// them again, and nothing here can turn that off. The job used to be sent regardless.
-    #[test]
-    fn converted_pictures_need_the_drivers_correction_confirmed_off() {
-        let confirmed = |args: Value, managed: bool| driver_colour_confirmed(&Args(&args), managed);
-        for args in [json!({}), json!({ "driver_color_off": false }), json!({ "options": { "ColorModel": "RGB" } })] {
-            match confirmed(args.clone(), true) {
-                Err(ToolError::InvalidArgs(m)) => {
-                    // What is wrong, and each way on.
-                    for says in ["second time", "driver_color_off true", "printer_options", "path", "color_management printer"] {
-                        assert!(m.contains(says), "{args}: {says:?} is not in {m}");
-                    }
-                }
-                other => panic!("{args}: {other:?}"),
-            }
-        }
-        assert!(confirmed(json!({ "driver_color_off": true }), true).is_ok());
-        assert!(confirmed(json!({ "driver_color_off": "yes" }), true).is_err(), "a boolean, not any value");
-        // The printer manages colour: nothing to confirm.
-        assert!(confirmed(json!({}), false).is_ok());
     }
 
     #[test]

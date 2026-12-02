@@ -26,7 +26,6 @@ mod layers;
 mod links;
 #[cfg(feature = "mcp")]
 pub mod mcp;
-mod print_colour;
 mod printing;
 mod reading;
 mod redact;

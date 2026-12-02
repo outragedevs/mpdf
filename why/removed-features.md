@@ -47,6 +47,11 @@ the automation tools, the tests and the parity claims. Removed so far:
   `doc_convert_colours`, `doc_printer_marks` and `print_readiness`. Printer marks already in a
   file stay as page content. Printing in grey still converts the copy sent to the printer
   (`crates/engine/src/spooler.rs`), so the colour conversion code in `crates/edit` stays for that.
+- **App-managed print colour.** `doc_print` no longer converts the printed pictures into a
+  printer's ICC profile (`color_management`, `color_profile`, `rendering_intent`,
+  `black_point_compensation`, `driver_color_off`), and `print_color_profiles` is gone with
+  `crates/print/src/colour.rs`. The print dialog never offered it. The printer manages colour.
+  craft-cms stays for PDF/A, through `pdfcraft-preflight`'s own pin.
 
 **Why:** every feature is code to review, dependencies to update and behaviour to keep working on
 the office's servers. A feature nobody uses only costs that.

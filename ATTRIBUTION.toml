@@ -2290,7 +2290,7 @@ source = "https://github.com/storytold/craft-libs/blob/e2dc681a3ad8a47038da2f11d
 licence = "CC0-1.0"
 licence_file = "licenses/pdf-backend/hayro-interpret/assets/CGATS_LICENSE.txt"
 kind = "data"
-usage = "A built-in CMYK profile of craft-cms (`Builtin::CoatedFogra39`), compiled into mpdf and mpdf-cli with the crate. Nothing in mPDF reads it: app-managed print colour uses only the sRGB built-in. Non-visual data. \"FOGRA39\" identifies the reference data only and implies no certification, approval or endorsement by Fogra"
+usage = "A built-in CMYK profile of craft-cms (`Builtin::CoatedFogra39`), compiled into mpdf and mpdf-cli with the crate. Nothing in mPDF reads it. Non-visual data. \"FOGRA39\" identifies the reference data only and implies no certification, approval or endorsement by Fogra"
 sha256 = "be2d6bdad6e0508f3a486659893748eebc7063933e53dbb917da8cfa8028f20e"
 
 [[bundled]]
@@ -2303,7 +2303,7 @@ source = "https://github.com/storytold/craft-libs/blob/e2dc681a3ad8a47038da2f11d
 licence = "CC0-1.0"
 licence_file = "licenses/pdf-backend/hayro-interpret/assets/CGATS_LICENSE.txt"
 kind = "data"
-usage = "A built-in CMYK profile of craft-cms (`Builtin::CoatedCmyk`), compiled into mpdf and mpdf-cli with the crate. Only tests read it, as a CMYK printer profile that print colour management must refuse. Non-visual data"
+usage = "A built-in CMYK profile of craft-cms (`Builtin::CoatedCmyk`), compiled into mpdf and mpdf-cli with the crate. Nothing in mPDF reads it. Non-visual data"
 sha256 = "db3bfeb57e1fc06d6a003a6facf4b9cd4daf251eced3b431dd96534f551c6ba2"
 
 [[asset]]

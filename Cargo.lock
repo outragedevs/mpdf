@@ -1252,15 +1252,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "craft-cms"
-version = "0.1.0"
-source = "git+https://github.com/storytold/craft-libs?rev=e2dc681a3#e2dc681a3ad8a47038da2f11ddd2c5e1c0454991"
-dependencies = [
- "md-5 0.10.6",
- "rayon",
-]
-
-[[package]]
 name = "craft-codepage"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=1546550b0d4b79b8156a1fefaac8b3b317a4aee0#1546550b0d4b79b8156a1fefaac8b3b317a4aee0"
@@ -4838,7 +4829,6 @@ name = "pdfcraft-automation"
 version = "0.22.0"
 dependencies = [
  "base64 0.23.1",
- "craft-cms 0.1.0 (git+https://github.com/storytold/craft-libs?rev=e2dc681a3)",
  "craft-docx",
  "craft-image-codecs",
  "craft-jsonrpc",
@@ -4956,7 +4946,6 @@ version = "0.22.0"
 dependencies = [
  "atomicwrites",
  "chrono",
- "craft-cms 0.1.0 (git+https://github.com/storytold/craft-libs?rev=e2dc681a3)",
  "craft-docpath",
  "craft-image-codecs",
  "craft-tiff 0.1.0 (git+https://github.com/storytold/craft-libs?rev=e2dc681a3)",
@@ -5135,7 +5124,7 @@ dependencies = [
 name = "pdfcraft-preflight"
 version = "0.22.0"
 dependencies = [
- "craft-cms 0.1.0 (git+https://github.com/storytold/craft-libs?rev=8503f24cb845268f47f97e829491114fe9ad1bfa)",
+ "craft-cms",
  "craft-xml 0.1.0 (git+https://github.com/storytold/craft-libs?rev=1546550b0d4b79b8156a1fefaac8b3b317a4aee0)",
  "flate2",
  "pdfcraft-content",
@@ -5147,7 +5136,6 @@ dependencies = [
 name = "pdfcraft-print"
 version = "0.22.0"
 dependencies = [
- "craft-cms 0.1.0 (git+https://github.com/storytold/craft-libs?rev=e2dc681a3)",
  "craft-print",
  "log",
  "pdfcraft-content",
