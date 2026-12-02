@@ -35,6 +35,9 @@ impl Automation {
         };
         let props = def.input_schema.get("properties").and_then(Value::as_object).ok_or_else(|| failed("tool has no parameter schema"))?;
         let accepted = props.keys().map(String::as_str).collect::<Vec<_>>().join(", ");
+        // Before unknown keys are set aside with a warning: a removed option is refused, so a
+        // saved command that asks for one doesn't run without it.
+        crate::retired::check(tool, &mut params)?;
         let mut warnings = Vec::new();
         params.retain(|key, _| {
             if props.contains_key(key) {

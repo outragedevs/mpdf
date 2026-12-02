@@ -50,6 +50,10 @@ impl Automation {
             return Err(ToolError::InvalidArgs("arguments must be a JSON object".into()));
         }
         let def = tools::find(name).ok_or_else(|| ToolError::UnknownTool(name.into()))?;
+        // A removed argument is refused by name, not as unknown; one asking for what mPDF still
+        // does is left out.
+        let cleaned = crate::retired::cleaned(name, args)?;
+        let args = cleaned.as_ref().unwrap_or(args);
         tools::check_args(def, args)?;
         let a = Args(args);
         let out = match name {

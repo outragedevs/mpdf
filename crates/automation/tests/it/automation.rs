@@ -14304,3 +14304,34 @@ fn grouped_existing_thai_body_edits_saves_reopens_and_undo_restores_original_gly
     assert_eq!(page_text(&mut a, reopened), [new, old]);
     assert_eq!(ok(&mut a, "content_list", json!({"doc":reopened}))["count"], 0, "editing existing text must not create Add Text objects");
 }
+
+/// Options mPDF removed (the Tesseract engine and its strategies, app-managed print colour, the
+/// HTML export's mode) are refused by name, directly and through command_run and command_batch,
+/// before anything runs; a value that asks for what mPDF still does is accepted, and other
+/// unknown keys keep command_run's warning.
+#[test]
+fn removed_options_are_refused_before_running() {
+    let dir = workdir("retired-options");
+    let mut a = auto(&dir);
+    let doc = ok(&mut a, "doc_open", json!({"path": "a.pdf"}))["doc"].as_u64().unwrap();
+    let says = |e: ToolError, what: &str| assert!(matches!(&e, ToolError::InvalidArgs(m) if m.contains(what)), "{e}");
+    says(err(&mut a, "ocr_recognize", json!({"doc": doc, "engine": "tesseract"})), "Tesseract engine was removed");
+    says(err(&mut a, "ocr_words", json!({"doc": doc, "page": 1, "strategy": "rover"})), "strategy");
+    let run = |id: &str, params: Value| json!({"id": id, "params": params});
+    says(err(&mut a, "command_run", run("ocr.recognize", json!({"doc": doc, "engine": "tesseract"}))), "Tesseract engine was removed");
+    says(err(&mut a, "command_run", run("ocr.recognize", json!({"doc": doc, "strategy": "primary"}))), "strategy");
+    // doc_print has no command id: called directly.
+    says(err(&mut a, "doc_print", json!({"doc": doc, "path": "p.pdf", "color_management": "app"})), "print colour");
+    says(err(&mut a, "doc_print", json!({"doc": doc, "path": "p.pdf", "color_profile": "wide.icc"})), "color_profile");
+    says(err(&mut a, "command_run", run("export.docx", json!({"doc": doc, "path": "a.docx", "html_mode": "rich"}))), "HTML");
+    assert!(!dir.join("p.pdf").exists() && !dir.join("a.docx").exists(), "nothing ran");
+    // A batch reports the refusal as its step's error.
+    let batch = ok(&mut a, "command_batch", json!({"steps": [run("ocr.recognize", json!({"doc": doc, "engine": "tesseract"}))]}));
+    assert!(batch["results"][0]["error"].as_str().unwrap().contains("Tesseract"), "{batch}");
+    // What mPDF still does is accepted, and other unknown keys are still only warned about.
+    ok(&mut a, "doc_print", json!({"doc": doc, "path": "p.pdf", "color_management": "printer"}));
+    assert!(dir.join("p.pdf").exists());
+    let exported = ok(&mut a, "command_run", run("export.docx", json!({"doc": doc, "path": "a.docx", "colour": 1})));
+    assert!(dir.join("a.docx").exists(), "{exported}");
+    assert!(exported["warnings"].to_string().contains("colour"), "{exported}");
+}

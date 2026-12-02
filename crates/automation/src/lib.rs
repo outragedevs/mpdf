@@ -29,6 +29,7 @@ pub mod mcp;
 mod printing;
 mod reading;
 mod redact;
+mod retired;
 mod signing;
 mod text_cache;
 mod tools;

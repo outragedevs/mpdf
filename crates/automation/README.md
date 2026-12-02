@@ -185,7 +185,10 @@ Following FilmCraft's MCP conventions, `command_list {doc?, filter?, enabled_onl
 `{commands: [...]}` result and adds each mapped tool's parameter schema. `command_run {id, params?}`
 runs that command through its existing headless tool: include `doc` and other tool arguments in
 `params`. Commands without a headless mapping return a tool error. Unknown parameter keys are
-ignored with a `warnings` array; required values and paths still go through the original validation.
+ignored with a `warnings` array; required values and paths still go through the original validation. An
+option mPDF removed (an OCR `engine` other than the built-in one or any `strategy`, `doc_print`'s
+app-managed colour options, `doc_export_office`'s `html_mode`) is refused by name before anything
+runs, through `command_run` as in a direct call (`src/retired.rs`).
 
 `command_batch {steps: [{id, params?}], stop_on_error?}` returns `completed`, `failed`, and per-step
 `{ok, result?, error?}` entries. The default is to stop at the first error; earlier edits remain.
