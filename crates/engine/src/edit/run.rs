@@ -1244,6 +1244,12 @@ fn run_flatten(doc: &mut pdfcraft_cos::Document, comments: bool, fields: bool, c
     // what a widget not baked would take with it.
     let valued: std::collections::HashSet<pdfcraft_cos::ObjRef> =
         read.iter().filter(|f| f.value_set).flat_map(|f| f.widgets.iter().map(|w| w.obj)).collect();
+    // The check box and radio button widgets the viewer shows Off, by the viewer's own choice of
+    // state.
+    let shown_off: std::collections::HashSet<pdfcraft_cos::ObjRef> = read
+        .iter()
+        .flat_map(|f| f.widgets.iter().filter(move |w| pdfcraft_forms::shown_state(f, w).as_deref() == Some("Off")).map(|w| w.obj))
+        .collect();
     // What only the reader sees, decided before anything changes: a value with no widget on a
     // page to show it, a field it can't read, a dynamic XFA form never laid out (without its
     // XFA only placeholders would remain, so it can't go).
@@ -1259,8 +1265,14 @@ fn run_flatten(doc: &mut pdfcraft_cos::Document, comments: bool, fields: bool, c
     // its own chosen state baked, whatever node its widgets share above it.
     let owners: std::collections::HashMap<pdfcraft_cos::ObjRef, pdfcraft_cos::ObjRef> =
         read.iter().flat_map(|f| f.widgets.iter().map(move |w| (w.obj, f.obj))).collect();
-    let known =
-        pdfcraft_edit::FormKnown { untrusted: &untrusted, held: &held_refs, owners: &owners, valued: &valued, hold: dynamic || !held.is_empty() };
+    let known = pdfcraft_edit::FormKnown {
+        untrusted: &untrusted,
+        held: &held_refs,
+        owners: &owners,
+        valued: &valued,
+        shown_off: &shown_off,
+        hold: dynamic || !held.is_empty(),
+    };
     let done = pdfcraft_edit::flatten_form(doc, &pages, comments, fields, known)?;
     // No field changed: the session leaves the XFA data alone too (over a batch, only if none did).
     cx.fields_unchanged &= !done.fields;

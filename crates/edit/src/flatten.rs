@@ -131,7 +131,9 @@ impl Choices {
     /// A check box's or radio button's widget of `field` was drawn (`drew`) or not. Its field has
     /// chosen a state when its `/V` is a name other than Off; that state was baked when the widget
     /// was drawn showing it, as a viewer picks what to show: its `/AS`, or with none, its one
-    /// appearance stream (a state dictionary needs `/AS`, or nothing is drawn from it).
+    /// appearance stream (a state dictionary needs `/AS`, or nothing is drawn from it). A value
+    /// that isn't a name and isn't empty (a string, say) names no state that can be checked, so
+    /// its field is never counted as baked.
     fn note(&mut self, doc: &Document, widget: &Dict, field: Option<ObjRef>, drew: bool) {
         let Some(field) = field else { return };
         let shown = |state: &[u8]| {
@@ -142,7 +144,10 @@ impl Choices {
         };
         let chosen = inherited(doc, widget, b"V", |v| match v {
             Object::Name(n) if n.as_slice() != b"Off" => Some(shown(n.as_slice())),
-            _ => None,
+            Object::Name(_) | Object::Null => None,
+            Object::String(s) if s.to_text().is_empty() => None,
+            Object::Array(a) if a.is_empty() => None,
+            _ => Some(false),
         });
         let Ok(Some(Some(baked))) = chosen else { return };
         if self.met.insert(field) {
@@ -168,12 +173,21 @@ impl Choices {
 /// `/NeedAppearances` is the caller's (`untrusted`), so it isn't asked here.
 fn lost_unbaked(doc: &Document, widget: &Dict, entry: &Object, button: bool, known: Option<&FormKnown<'_>>) -> bool {
     use pdfcraft_model::widget::{button_look_made, draws_frame};
-    if button && widget.name(b"AS") == Some(b"Off") {
+    if button && shown_off(widget, entry, known) {
         return button_look_made(doc, widget, b"Off", false) && draws_frame(doc, widget);
     }
     match (entry.as_ref(), known) {
         (Some(r), Some(k)) if k.owners.contains_key(&r) => k.valued.contains(&r),
         _ => has_value(doc, widget, button),
+    }
+}
+
+/// Whether a check box's or radio button's widget shows its Off state: as the viewer decides
+/// where the form reader knows the widget (`known`), else by its `/AS`.
+fn shown_off(widget: &Dict, entry: &Object, known: Option<&FormKnown<'_>>) -> bool {
+    match (entry.as_ref(), known) {
+        (Some(r), Some(k)) if k.owners.contains_key(&r) => k.shown_off.contains(&r),
+        _ => widget.name(b"AS") == Some(b"Off"),
     }
 }
 
@@ -537,6 +551,10 @@ pub struct FormKnown<'a> {
     /// box's or radio button's Off is none): what one not baked would take with it. Any other
     /// widget's value is read from the file.
     pub valued: &'a HashSet<ObjRef>,
+    /// The check box and radio button widgets in `owners` that the viewer shows in their Off
+    /// state (its own choice of state: `/AS`, else the value, else Off). Any other widget's state
+    /// is its `/AS`.
+    pub shown_off: &'a HashSet<ObjRef>,
     /// The caller already knows the form can't go: the widgets are checked for the report only.
     pub hold: bool,
 }
@@ -857,7 +875,7 @@ fn flatten_in(doc: &mut Document, pages: &[usize], which: Which, known: Option<&
                 choices.note(doc, d, field, drew);
             }
             if !drew {
-                let off = button && d.name(b"AS") == Some(b"Off");
+                let off = button && shown_off(d, entry, known);
                 if check.is_some() && lost_unbaked(doc, d, entry, button, known) {
                     block(Blocker::NoAppearance);
                     continue;

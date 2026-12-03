@@ -41,7 +41,8 @@ mod tab_order;
 mod values;
 
 pub use appearances::{
-    FieldAppearanceCache, declares_pdfa, need_appearances, undrawn_fields, viewer_makes_look, with_field_appearances, with_field_appearances_cached,
+    FieldAppearanceCache, declares_pdfa, need_appearances, shown_state, undrawn_fields, viewer_makes_look, with_field_appearances,
+    with_field_appearances_cached,
 };
 pub(crate) use read::page_refs;
 pub use read::selected_options;

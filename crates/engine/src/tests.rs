@@ -5195,6 +5195,44 @@ fn a_widget_without_a_parent_link_keeps_its_fields_value() {
     assert_eq!(d.edit_notices, [EditNotice::FieldsNotFlattened { count: 1, fields: vec![("name".into(), crate::FieldBlock::NoAppearance)] }]);
 }
 
+/// A check box whose value is a string names no state that can be checked against what is
+/// baked: it keeps the form, said, rather than going with nothing on the page.
+#[test]
+fn a_box_whose_value_isnt_a_name_keeps_the_form() {
+    let pdf = flatten_form(
+        "",
+        "6 0 R",
+        &["<< /Type /Annot /Subtype /Widget /FT /Btn /T (ok) /V (Yes) /AS /Off /Rect [20 300 35 315] /P 3 0 R /AP << /N << /Yes 4 0 R >> >> >>"],
+    );
+    let mut s = Session::new().with_clock(|| 1_700_000_000);
+    let id = s.open("form.pdf", None, Arc::new(pdf), None).unwrap();
+    s.apply(id, Edit::Flatten { comments: false, fields: true }).unwrap();
+    let d = s.get(id).unwrap();
+    assert!(!d.dirty, "nothing changed");
+    assert_eq!(d.edit_notices, [EditNotice::FieldsNotFlattened { count: 1, fields: vec![("ok".into(), crate::FieldBlock::Unchosen)] }]);
+}
+
+/// An unchecked box with no `/AS`, no look and no frame shows nothing in a viewer, which shows it
+/// Off by its value: it goes with the rest of the form.
+#[test]
+fn an_unchecked_box_without_a_state_or_a_look_goes() {
+    let pdf = flatten_form(
+        "",
+        "6 0 R 7 0 R",
+        &[
+            "<< /Type /Annot /Subtype /Widget /FT /Tx /T (name) /V (Ada) /Rect [20 360 180 380] /P 3 0 R /AP << /N 8 0 R >> >>",
+            "<< /Type /Annot /Subtype /Widget /FT /Btn /T (ok) /V /Off /Rect [20 300 35 315] /P 3 0 R >>",
+            &shown_text("Ada"),
+        ],
+    );
+    let mut s = Session::new().with_clock(|| 1_700_000_000);
+    let id = s.open("form.pdf", None, Arc::new(pdf), None).unwrap();
+    s.apply(id, Edit::Flatten { comments: false, fields: true }).unwrap();
+    let d = s.get(id).unwrap();
+    assert!(d.edit_notices.is_empty(), "{:?}", d.edit_notices);
+    assert!(d.dirty && d.form.is_empty());
+}
+
 /// The Off-state rules are a check box's or radio button's: a filled text field whose widget
 /// says `/AS /Off` and stores no look still shows its value in a viewer, so it keeps the form,
 /// its value untouched.

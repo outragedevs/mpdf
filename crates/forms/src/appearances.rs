@@ -22,8 +22,8 @@ pub fn with_field_appearances(doc: &Document) -> Option<Document> {
 
 /// The state a check box's or radio button's widget shows (12.7.5.2.3): `/AS`, else the value
 /// when it names this widget's on state (any check box value when the widget names none), else
-/// Off. None for other kinds.
-fn shown_state(f: &Field, w: &Widget) -> Option<String> {
+/// Off. None for other kinds. Flattening asks the same, to know a widget the viewer shows Off.
+pub fn shown_state(f: &Field, w: &Widget) -> Option<String> {
     match f.kind {
         FieldKind::CheckBox | FieldKind::Radio => {
             let mine = |v: &&String| w.on_state.as_ref().map_or(f.kind == FieldKind::CheckBox, |on| on == *v);
