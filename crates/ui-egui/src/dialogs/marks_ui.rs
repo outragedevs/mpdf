@@ -370,6 +370,13 @@ impl Checker {
     }
 }
 
+impl Checker {
+    /// Let go of the file waiting for the worker, if any.
+    fn forget_waiting(&self) {
+        self.queue.slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).waiting = None;
+    }
+}
+
 impl CheckQueue {
     /// The next file to check, waiting for one; `None` once the worker is let go.
     fn next(&self) -> Option<(u64, std::sync::Arc<Vec<u8>>)> {
@@ -406,7 +413,13 @@ impl MarksDraft {
     pub(crate) fn choose_file(&mut self, file: Option<(String, std::sync::Arc<Vec<u8>>)>) -> bool {
         self.file = None;
         self.file_pdf.current = None;
-        let Some((name, bytes)) = file else { return true };
+        let Some((name, bytes)) = file else {
+            // A file still waiting for the worker is no longer wanted; one it is on finishes.
+            if let Some(checker) = &self.file_pdf.checker {
+                checker.forget_waiting();
+            }
+            return true;
+        };
         if !self.submit(&bytes) {
             return false;
         }
@@ -1493,6 +1506,23 @@ mod tests {
         assert_eq!(*RAN.lock().unwrap(), vec![1, 3], "b.png was never checked");
         drop(d);
         assert_eq!(std::sync::Arc::strong_count(&a), 1);
+    }
+
+    /// A file that can't be read, chosen while another waits for the worker, lets the waiting
+    /// one go too, so the worker doesn't check a file nobody wants any more.
+    #[test]
+    fn an_unreadable_choice_lets_the_waiting_file_go() {
+        // A worker that never takes a file: what waits for it stays in its slot.
+        let (_tx, answers) = std::sync::mpsc::channel();
+        let checker = Checker { queue: std::sync::Arc::new(CheckQueue::default()), answers };
+        let mut d = MarksDraft { use_file: true, file_pdf: FilePdf { checker: Some(checker), ..FilePdf::default() }, ..MarksDraft::default() };
+        let waiting = std::sync::Arc::new(b"%PDF-1.7".to_vec());
+        assert!(d.choose_file(Some(("second.pdf".into(), waiting.clone()))));
+        assert!(d.file_pdf.checker.as_ref().is_some_and(|c| c.queue.slot.lock().unwrap().waiting.is_some()));
+        assert!(d.choose_file(None));
+        assert!(d.file.is_none());
+        assert!(d.file_pdf.checker.as_ref().is_some_and(|c| c.queue.slot.lock().unwrap().waiting.is_none()), "nothing waits");
+        assert_eq!(std::sync::Arc::strong_count(&waiting), 1, "its bytes are let go");
     }
 
     /// A PDF without pages has none to choose from: OK waits, and the dialog says to choose
