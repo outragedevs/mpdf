@@ -5289,6 +5289,59 @@ fn a_push_button_the_viewer_draws_from_its_caption_keeps_the_form() {
     assert_eq!(d.edit_notices, [EditNotice::FieldsNotFlattened { count: 1, fields: vec![("go".into(), crate::FieldBlock::NoAppearance)] }]);
 }
 
+/// A widget that stores a value of its own, which its field doesn't have, would lose it with no
+/// look to bake: it keeps the form.
+#[test]
+fn a_widget_with_a_value_of_its_own_keeps_the_form() {
+    let pdf = flatten_form(
+        "",
+        "6 0 R",
+        &["<< /FT /Tx /T (name) /Kids [7 0 R] >>", "<< /Type /Annot /Subtype /Widget /Parent 6 0 R /V (Ada) /Rect [20 360 180 380] /P 3 0 R >>"],
+    );
+    let mut s = Session::new().with_clock(|| 1_700_000_000);
+    let id = s.open("form.pdf", None, Arc::new(pdf), None).unwrap();
+    s.apply(id, Edit::Flatten { comments: false, fields: true }).unwrap();
+    let d = s.get(id).unwrap();
+    assert!(!d.dirty, "nothing changed");
+    assert_eq!(d.edit_notices, [EditNotice::FieldsNotFlattened { count: 1, fields: vec![("name".into(), crate::FieldBlock::NoAppearance)] }]);
+}
+
+/// The renderer picks a stored look by `/AS` alone: an unchecked box with an Off look and no
+/// `/AS` shows nothing, so it goes with the rest of the form.
+#[test]
+fn an_unchecked_box_whose_look_no_state_picks_goes() {
+    let pdf = flatten_form(
+        "",
+        "6 0 R 7 0 R",
+        &[
+            "<< /Type /Annot /Subtype /Widget /FT /Tx /T (name) /V (Ada) /Rect [20 360 180 380] /P 3 0 R /AP << /N 8 0 R >> >>",
+            "<< /Type /Annot /Subtype /Widget /FT /Btn /T (ok) /V /Off /Rect [20 300 35 315] /P 3 0 R /AP << /N << /Off 4 0 R /Yes 4 0 R >> >> >>",
+            &shown_text("Ada"),
+        ],
+    );
+    let mut s = Session::new().with_clock(|| 1_700_000_000);
+    let id = s.open("form.pdf", None, Arc::new(pdf), None).unwrap();
+    s.apply(id, Edit::Flatten { comments: false, fields: true }).unwrap();
+    let d = s.get(id).unwrap();
+    assert!(d.edit_notices.is_empty(), "{:?}", d.edit_notices);
+    assert!(d.dirty && d.form.is_empty());
+}
+
+/// A batch that flattens the form after an earlier flatten of it was blocked says nothing of the
+/// earlier one: the fields are gone.
+#[test]
+fn a_batch_whose_last_flatten_took_the_fields_says_no_warning() {
+    let pdf = flatten_form("", "6 0 R", &["<< /Type /Annot /Subtype /Widget /FT /Tx /T (name) /V (Ada) /Rect [20 360 180 380] /P 3 0 R >>"]);
+    let mut s = Session::new().with_clock(|| 1_700_000_000);
+    let id = s.open("form.pdf", None, Arc::new(pdf), None).unwrap();
+    let flatten = Edit::Flatten { comments: false, fields: true };
+    let fill = Edit::SetFieldValue { name: "name".into(), value: FieldValue::Text("Bo".into()) };
+    s.apply(id, Edit::Batch { label: "Flatten".into(), edits: vec![flatten.clone(), fill, flatten] }).unwrap();
+    let d = s.get(id).unwrap();
+    assert!(d.form.is_empty(), "the second flatten took the fields");
+    assert!(d.edit_notices.is_empty(), "{:?}", d.edit_notices);
+}
+
 /// The Off-state rules are a check box's or radio button's: a filled text field whose widget
 /// says `/AS /Off` and stores no look still shows its value in a viewer, so it keeps the form,
 /// its value untouched.

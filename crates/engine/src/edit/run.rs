@@ -1255,22 +1255,37 @@ fn widget_plan(
     shows_value: bool,
 ) -> pdfcraft_edit::WidgetPlan {
     use pdfcraft_edit::{Blocker, WidgetPlan};
-    if pdfcraft_forms::viewer_makes_look(doc, f, w, need) {
-        return match (need, pdfcraft_forms::viewer_look_visible(doc, f, w)) {
+    let widget = doc.get(w.obj);
+    let plan = if pdfcraft_forms::viewer_makes_look(doc, f, w, need) {
+        match (need, pdfcraft_forms::viewer_look_visible(doc, f, w)) {
             (true, _) => WidgetPlan::Block(Blocker::NeedAppearances),
             (false, true) => WidgetPlan::Block(Blocker::NoAppearance),
             (false, false) => WidgetPlan::Drop,
-        };
-    }
-    let widget = doc.get(w.obj);
-    let baked = widget.as_dict().and_then(|d| pdfcraft_edit::baked_appearance(doc, d).map(|ap| (ap, pdfcraft_edit::bake_draws(doc, d))));
-    match (pdfcraft_forms::shown_appearance(doc, f, w), baked) {
-        (Some(shown), Some((ap, true))) if ap == shown => WidgetPlan::Bake,
-        (Some(shown), Some((ap, false))) if ap == shown && !shows_value => WidgetPlan::Drop,
-        (Some(_), _) => WidgetPlan::Block(Blocker::NoAppearance),
-        (None, _) if shows_value => WidgetPlan::Block(Blocker::NoAppearance),
-        (None, _) => WidgetPlan::Drop,
-    }
+        }
+    } else {
+        let baked = widget.as_dict().and_then(|d| pdfcraft_edit::baked_appearance(doc, d).map(|ap| (ap, pdfcraft_edit::bake_draws(doc, d))));
+        match (pdfcraft_forms::shown_appearance(doc, w), baked) {
+            (Some(shown), Some((ap, true))) if ap == shown => WidgetPlan::Bake,
+            (Some(shown), Some((ap, false))) if ap == shown && !shows_value => WidgetPlan::Drop,
+            (Some(_), _) => WidgetPlan::Block(Blocker::NoAppearance),
+            (None, _) if shows_value => WidgetPlan::Block(Blocker::NoAppearance),
+            (None, _) => WidgetPlan::Drop,
+        }
+    };
+    // A widget dictionary of its own (not its field's) that stores a value, which its field
+    // doesn't have (the reader takes the field's), would take it away unbaked: it stays.
+    let button = matches!(f.kind, pdfcraft_forms::FieldKind::CheckBox | pdfcraft_forms::FieldKind::Radio);
+    let own_value = || {
+        w.obj != f.obj
+            && widget.as_dict().and_then(|d| d.get(b"V")).is_some_and(|v| match &*doc.resolve(v) {
+                pdfcraft_cos::Object::Null => false,
+                pdfcraft_cos::Object::String(s) => !s.to_text().is_empty(),
+                pdfcraft_cos::Object::Array(a) => !a.is_empty(),
+                pdfcraft_cos::Object::Name(n) if button => n.as_slice() != b"Off",
+                _ => true,
+            })
+    };
+    if plan == WidgetPlan::Drop && own_value() { WidgetPlan::Block(Blocker::NoAppearance) } else { plan }
 }
 
 /// Flatten comments and/or form fields on every page ([`Edit::Flatten`]). A form's fields go all
@@ -1309,6 +1324,11 @@ fn run_flatten(doc: &mut pdfcraft_cos::Document, comments: bool, fields: bool, c
     let done = pdfcraft_edit::flatten_form(doc, &pages, comments, fields, plan)?;
     // No field changed: the session leaves the XFA data alone too (over a batch, only if none did).
     cx.fields_unchanged &= !done.fields;
+    // What a batch says is what its last flatten left: one that took the fields clears an
+    // earlier one's warning.
+    if done.fields {
+        cx.fields_not_flattened = None;
+    }
     if fields && !done.fields {
         let widgets = done.blocked.iter().map(|b| {
             let why = match b.why {

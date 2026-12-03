@@ -58,10 +58,10 @@ pub fn viewer_makes_look(doc: &Document, f: &Field, w: &Widget, need: bool) -> b
 }
 
 /// The stored appearance stream the viewer shows for a widget when it doesn't draw one itself
-/// ([`viewer_makes_look`]): its `/AP /N` stream, or the one of the state dictionary for the state
-/// it shows ([`shown_state`] for a check box or radio button, `/AS` for any other). None when
-/// there is none: the viewer then shows nothing.
-pub fn shown_appearance(doc: &Document, f: &Field, w: &Widget) -> Option<ObjRef> {
+/// ([`viewer_makes_look`]): its `/AP /N` stream, or the one of the state dictionary that its `/AS`
+/// names, as the renderer picks it (a state taken from the value only chooses a look the viewer
+/// draws itself). None when there is none: the viewer then shows nothing.
+pub fn shown_appearance(doc: &Document, w: &Widget) -> Option<ObjRef> {
     let widget = doc.get(w.obj);
     let ap = doc.resolve(widget.as_dict()?.get(b"AP")?);
     let normal = ap.as_dict()?.get(b"N")?;
@@ -69,12 +69,8 @@ pub fn shown_appearance(doc: &Document, f: &Field, w: &Widget) -> Option<ObjRef>
     if let Some(r) = stream(normal) {
         return Some(r);
     }
-    let state = match f.kind {
-        FieldKind::CheckBox | FieldKind::Radio => shown_state(f, w)?,
-        _ => w.state.clone()?,
-    };
     let states = doc.resolve(normal);
-    stream(states.as_dict()?.get(&name_bytes(&state))?)
+    stream(states.as_dict()?.get(&name_bytes(w.state.as_deref()?))?)
 }
 
 /// Whether the look the viewer draws itself for a widget ([`viewer_makes_look`]) shows anything:
