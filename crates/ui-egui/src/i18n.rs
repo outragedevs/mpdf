@@ -944,6 +944,11 @@ const LOCAL_DE: &[(&str, &str)] = &[
         "Dieses Formular hat zu viele Felder oder einen zu langen Feldnamen, als dass PdfCraft alle lesen könnte. Eine Signatur unter den übrigen wird nicht aufgeführt, deshalb wird das Dokument als signiert behandelt.",
     ),
     ("Checking…", "Wird geprüft…"),
+    (
+        "The file couldn't be checked in the background. Please choose it again.",
+        "Die Datei konnte nicht im Hintergrund geprüft werden. Bitte wählen Sie sie erneut.",
+    ),
+    ("This PDF has no pages to use: choose another file.", "Dieses PDF hat keine verwendbaren Seiten: Wählen Sie eine andere Datei."),
 ];
 
 /// This fork's own translation of `s`, for a string the catalogs returned untranslated.
