@@ -1278,6 +1278,23 @@ fn combine_extract_and_split() {
     }
 }
 
+/// `doc_remove_marks` names the removal of printer marks for its old `printer_marks` kind
+/// (marks already in a file stay page content) and leaves the document as it was; a kind that
+/// never was stays unknown.
+#[test]
+fn removing_printer_marks_is_refused_as_removed() {
+    let mut a = auto(&workdir("removed-printer-marks"));
+    let doc = ok(&mut a, "doc_open", json!({ "path": "a.pdf" }))["doc"].as_u64().unwrap();
+    let refused = a.call("doc_remove_marks", &json!({ "doc": doc, "kind": "printer_marks" })).unwrap_err();
+    assert!(
+        matches!(&refused, ToolError::InvalidArgs(m) if m.contains("printer marks was removed from mPDF") && m.contains("stay as page content")),
+        "{refused:?}"
+    );
+    assert!(a.call("edit_undo", &json!({ "doc": doc })).is_err(), "nothing was changed");
+    let unknown = a.call("doc_remove_marks", &json!({ "doc": doc, "kind": "stamps" })).unwrap_err();
+    assert!(matches!(&unknown, ToolError::InvalidArgs(m) if m.contains("unknown kind")), "{unknown:?}");
+}
+
 /// A tool mPDF removed is refused naming its removal (why/removed-features.md), not called unknown.
 #[test]
 fn removed_tools_are_refused_by_name() {
