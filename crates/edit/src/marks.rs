@@ -77,8 +77,6 @@ pub enum MarkKind {
     HeaderFooter,
     Watermark,
     Background,
-    /// Printer marks: trim, bleed, registration, colour bars, page information.
-    PrinterMarks,
 }
 
 impl MarkKind {
@@ -87,7 +85,6 @@ impl MarkKind {
             MarkKind::HeaderFooter => "HeaderFooter",
             MarkKind::Watermark => "Watermark",
             MarkKind::Background => "Background",
-            MarkKind::PrinterMarks => "PrinterMarks",
         }
     }
 }
@@ -100,8 +97,7 @@ pub struct HeaderFooter {
     /// `<<Page 1 of n>>`, dates `<<m/d/yyyy>>`, `<<mm/dd/yyyy>>`, `<<d/m/yyyy>>`, `<<yyyy-mm-dd>>`,
     /// `<<yyyy/mm/dd>>`, `<<yyyy/m/d>>`, `<<m/d/yy>>`, `<<mmmm d, yyyy>>`, the dotted day-first
     /// dates of German-speaking and much of Central and Eastern Europe `<<dd.mm.yyyy>>`,
-    /// `<<d.m.yyyy>>`, `<<dd.mm.yy>>`, `<<d.m.yy>>`, and Bates numbers `<<Bates Number#6#1#PRE#SUF>>`
-    /// (digits, start, prefix, suffix).
+    /// `<<d.m.yyyy>>`, `<<dd.mm.yy>>` and `<<d.m.yy>>`.
     pub text: [String; 6],
     /// The standard face the text is drawn in (#3754): Helvetica (the default), Times or Courier.
     pub font: added::Family,
@@ -136,12 +132,19 @@ impl Default for HeaderFooter {
 
 impl HeaderFooter {
     /// The first character [`add_header_footer`] would refuse, because neither the standard
-    /// fonts nor (for Thai) the Thai face can draw it (#125). Tokens only add ASCII (Bates
-    /// prefixes and suffixes are part of the template), so checking the templates, split as
+    /// fonts nor (for Thai) the Thai face can draw it (#125). Tokens only add ASCII, so checking
+    /// the templates, split as
     /// `expand`'s output is, covers every page (and a `\r` that would be drawn is refused too).
     /// The dialog asks this too, so its preview never offers text that applying refuses (#2013).
     pub fn first_undrawable(&self) -> Option<char> {
         self.text.iter().flat_map(|t| t.lines()).find_map(first_undrawable_in_line)
+    }
+
+    /// The first box holding a Bates number token, which [`add_header_footer`] refuses with
+    /// [`BATES_REMOVED`] (mPDF removed Bates numbering). The dialog asks this too, so it refuses
+    /// the box before OK rather than after.
+    pub fn bates_box(&self) -> Option<usize> {
+        self.text.iter().position(|t| has_bates_token(t))
     }
 
     /// The room the header and the footer take at the top and the bottom of a page, in points:
@@ -319,8 +322,7 @@ pub(crate) fn rgb(c: Rgb) -> String {
 const MONTHS: [&str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
 
 /// Expand `<<…>>` tokens for page `index` (0-based within the range) of `count`.
-pub fn expand(template: &str, page_number: u32, count: usize, bates: u64, cx: &Context) -> String {
-    let (y, m, d) = cx.date;
+pub fn expand(template: &str, page_number: u32, count: usize, cx: &Context) -> String {
     let mut out = String::new();
     let mut rest = template;
     while let Some(start) = rest.find("<<") {
@@ -330,43 +332,11 @@ pub fn expand(template: &str, page_number: u32, count: usize, bates: u64, cx: &C
             out.push_str(&rest[start..]);
             return out;
         };
-        let token = &after[..end];
-        let p = page_number;
-        let value = match token {
-            "1" => p.to_string(),
-            "n" => count.to_string(),
-            "1 of n" => format!("{p} of {count}"),
-            "1/n" => format!("{p}/{count}"),
-            "Page 1" => format!("Page {p}"),
-            "Page 1 of n" => format!("Page {p} of {count}"),
-            "m/d" => format!("{m}/{d}"),
-            "m/d/yy" => format!("{m}/{d}/{:02}", y.rem_euclid(100)),
-            "m/d/yyyy" => format!("{m}/{d}/{y}"),
-            "mm/dd/yy" => format!("{m:02}/{d:02}/{:02}", y.rem_euclid(100)),
-            "mm/dd/yyyy" => format!("{m:02}/{d:02}/{y}"),
-            "d/m/yy" => format!("{d}/{m}/{:02}", y.rem_euclid(100)),
-            "d/m/yyyy" => format!("{d}/{m}/{y}"),
-            "dd/mm/yyyy" => format!("{d:02}/{m:02}/{y}"),
-            "d.m.yy" => format!("{d}.{m}.{:02}", y.rem_euclid(100)),
-            "d.m.yyyy" => format!("{d}.{m}.{y}"),
-            "dd.mm.yy" => format!("{d:02}.{m:02}.{:02}", y.rem_euclid(100)),
-            "dd.mm.yyyy" => format!("{d:02}.{m:02}.{y}"),
-            "yyyy-mm-dd" => format!("{y}-{m:02}-{d:02}"),
-            "yyyy/mm/dd" => format!("{y}/{m:02}/{d:02}"),
-            "yyyy/m/d" => format!("{y}/{m}/{d}"),
-            "mmmm d, yyyy" => format!("{} {d}, {y}", MONTHS[(m.clamp(1, 12) - 1) as usize]),
-            t if t.starts_with("Bates Number") => {
-                // Bates Number#digits#start#prefix#suffix (start is applied by the caller).
-                let parts: Vec<&str> = t.split('#').collect();
-                let digits = parts.get(1).and_then(|d| d.parse::<usize>().ok()).unwrap_or(6).clamp(1, 15);
-                format!("{}{:0digits$}{}", parts.get(3).unwrap_or(&""), bates, parts.get(4).unwrap_or(&""))
-            }
-            _ => {
-                // Not a token: emit one `<` and retry, so a later token is still found.
-                out.push('<');
-                rest = &rest[start + 1..];
-                continue;
-            }
+        let Some(value) = token_value(&after[..end], page_number, count, cx) else {
+            // Not a token: emit one `<` and retry, so a later token is still found.
+            out.push('<');
+            rest = &rest[start + 1..];
+            continue;
         };
         out.push_str(&value);
         rest = &after[end + 2..];
@@ -375,23 +345,146 @@ pub fn expand(template: &str, page_number: u32, count: usize, bates: u64, cx: &C
     out
 }
 
-/// The Bates start number in a template (`<<Bates Number#digits#start#…>>`), if any.
-pub(crate) fn bates_start(template: &str) -> Option<u64> {
-    let i = template.find("<<Bates Number")?;
-    let t = &template[i + 2..];
-    let t = &t[..t.find(">>")?];
-    t.split('#').nth(2).and_then(|s| s.parse().ok()).or(Some(1))
+/// What `token` (the text between `<<` and `>>`) stands for on page `p` of `count`, or `None`
+/// when it is no token.
+fn token_value(token: &str, p: u32, count: usize, cx: &Context) -> Option<String> {
+    let (y, m, d) = cx.date;
+    Some(match token {
+        "1" => p.to_string(),
+        "n" => count.to_string(),
+        "1 of n" => format!("{p} of {count}"),
+        "1/n" => format!("{p}/{count}"),
+        "Page 1" => format!("Page {p}"),
+        "Page 1 of n" => format!("Page {p} of {count}"),
+        "m/d" => format!("{m}/{d}"),
+        "m/d/yy" => format!("{m}/{d}/{:02}", y.rem_euclid(100)),
+        "m/d/yyyy" => format!("{m}/{d}/{y}"),
+        "mm/dd/yy" => format!("{m:02}/{d:02}/{:02}", y.rem_euclid(100)),
+        "mm/dd/yyyy" => format!("{m:02}/{d:02}/{y}"),
+        "d/m/yy" => format!("{d}/{m}/{:02}", y.rem_euclid(100)),
+        "d/m/yyyy" => format!("{d}/{m}/{y}"),
+        "dd/mm/yyyy" => format!("{d:02}/{m:02}/{y}"),
+        "d.m.yy" => format!("{d}.{m}.{:02}", y.rem_euclid(100)),
+        "d.m.yyyy" => format!("{d}.{m}.{y}"),
+        "dd.mm.yy" => format!("{d:02}.{m:02}.{:02}", y.rem_euclid(100)),
+        "dd.mm.yyyy" => format!("{d:02}.{m:02}.{y}"),
+        "yyyy-mm-dd" => format!("{y}-{m:02}-{d:02}"),
+        "yyyy/mm/dd" => format!("{y}/{m:02}/{d:02}"),
+        "yyyy/m/d" => format!("{y}/{m}/{d}"),
+        "mmmm d, yyyy" => format!("{} {d}, {y}", MONTHS[(m.clamp(1, 12) - 1) as usize]),
+        _ => return None,
+    })
+}
+
+/// Why a header or footer with a Bates number token is refused.
+pub const BATES_REMOVED: &str = "Bates numbering was removed from mPDF; use page numbers such as <<1>> or <<Page 1 of n>> instead";
+
+/// Whether `template` holds a Bates number token, `<<Bates Number…>>`, which mPDF removed
+/// (why/removed-features.md): one the parser before the removal read as a Bates number, found
+/// by its scan (a `<<` closed by the next `>>`; a `<<` that opens no token is passed over by one
+/// character). A template with one is refused by name rather than drawn as the token's own
+/// characters; `<<Bates Number` left unclosed was text then, and stays text.
+pub fn has_bates_token(template: &str) -> bool {
+    bates_scan(template).0
+}
+
+/// [`has_bates_token`] in one pass, and how many bytes its searches looked at (at most a few
+/// times the template's length). The scan is the parser's: a `<<` and the next `>>` after it make
+/// a candidate; a token is passed over whole, anything else by one character. The next `>>` is
+/// found once and kept while the candidates' starts move up to it, so a run of `<<` before one
+/// `>>` doesn't search for that `>>` again for each of them.
+fn bates_scan(template: &str) -> (bool, usize) {
+    let bytes = template.as_bytes();
+    let cx = Context::default();
+    let mut work = 0usize;
+    // The first `pat` at or after `from`, counting the bytes looked at.
+    let mut find = |from: usize, pat: &[u8; 2]| -> Option<usize> {
+        let hay = bytes.get(from..)?;
+        let found = hay.windows(2).position(|w| w == pat);
+        work = work.saturating_add(found.map_or(hay.len(), |i| i + 2));
+        found.map(|i| from + i)
+    };
+    let (mut pos, mut close) = (0usize, None::<usize>);
+    let found = loop {
+        let Some(start) = find(pos, b"<<") else { break false };
+        let open_end = start + 2;
+        // The kept `>>` is the first one after the previous candidate's start, which no later
+        // than this one's: still the first after this one while it lies at or past it.
+        let end = match close {
+            Some(c) if c >= open_end => c,
+            _ => match find(open_end, b">>") {
+                Some(c) => c,
+                None => break false,
+            },
+        };
+        close = Some(end);
+        // `<<` and `>>` are ASCII, so these are character boundaries.
+        let token = template.get(open_end..end).unwrap_or_default();
+        if token.starts_with("Bates Number") {
+            break true;
+        }
+        pos = if token_value(token, 1, 1, &cx).is_some() { end + 2 } else { start + 1 };
+    };
+    (found, work)
 }
 
 #[cfg(test)]
 mod expand_tests {
     use super::*;
 
+    /// The parser's scan as it was written before it was made linear: the reference the one-pass
+    /// scan must agree with.
+    fn bates_by_rescanning(template: &str) -> bool {
+        let cx = Context::default();
+        let mut rest = template;
+        while let Some(start) = rest.find("<<") {
+            let after = &rest[start + 2..];
+            let Some(end) = after.find(">>") else { return false };
+            let token = &after[..end];
+            if token.starts_with("Bates Number") {
+                return true;
+            }
+            rest = if token_value(token, 1, 1, &cx).is_some() { &after[end + 2..] } else { &rest[start + 1..] };
+        }
+        false
+    }
+
+    /// The one-pass scan answers as the rescanning one did, over every short template of the
+    /// characters that matter, and around the token.
+    #[test]
+    fn the_one_pass_scan_agrees_with_the_parser() {
+        let alphabet = ["<", ">", "1", "Bates Number", " "];
+        let mut templates = vec![String::new()];
+        for _ in 0..6 {
+            templates = templates.iter().flat_map(|t| alphabet.iter().map(move |a| format!("{t}{a}"))).collect();
+            for t in &templates {
+                assert_eq!(has_bates_token(t), bates_by_rescanning(t), "{t:?}");
+            }
+        }
+        for t in ["<<1>><<Bates Number>>", "<<<<1>>>>Bates Number>>", "<<x<<Bates Number>>", "<<1>> <<Bates Number"] {
+            assert_eq!(has_bates_token(t), bates_by_rescanning(t), "{t:?}");
+        }
+    }
+
+    /// A long run of `<<` before one `>>` is looked at a bounded number of times per byte, not
+    /// once per `<<` (the scan ran in the dialog every frame, and took seconds on 200 KB).
+    #[test]
+    fn the_scan_is_linear_in_the_template() {
+        for template in ["<<".repeat(100_000) + ">>", "<".repeat(200_000) + ">>", "<< x".repeat(50_000) + ">>"] {
+            let (found, work) = bates_scan(&template);
+            assert!(!found);
+            assert!(work <= 3 * template.len(), "{} bytes looked at for {}", work, template.len());
+        }
+        let with = "<<".repeat(100_000) + "Bates Number>>";
+        let (found, work) = bates_scan(&with);
+        assert!(found && work <= 3 * with.len());
+    }
+
     #[test]
     fn expand_token_after_extra_angle_brackets() {
         let cx = Context::default();
-        assert_eq!(expand("<<<1>>>", 3, 9, 1, &cx), "<3>");
-        assert_eq!(expand("<< <<1>>", 3, 9, 1, &cx), "<< 3");
-        assert_eq!(expand("<<x>> <<1>>", 3, 9, 1, &cx), "<<x>> 3");
+        assert_eq!(expand("<<<1>>>", 3, 9, &cx), "<3>");
+        assert_eq!(expand("<< <<1>>", 3, 9, &cx), "<< 3");
+        assert_eq!(expand("<<x>> <<1>>", 3, 9, &cx), "<<x>> 3");
     }
 }

@@ -53,10 +53,11 @@ pub(crate) fn fit_picture(rect: [f64; 4], w: f64, h: f64) -> [f64; 4] {
     [cx - fw / 2.0, cy - fh / 2.0, cx + fw / 2.0, cy + fh / 2.0]
 }
 
-/// Bring a mark's picture into `doc`: a PDF page as a form XObject, or an image.
+/// Bring a mark's picture into `doc`: a PDF page as a form XObject, or an image. A removed
+/// image format is told from a PDF as the pickers and the stamp library tell it
+/// ([`crate::reads_as_pdf`]), and refused as an image.
 pub(crate) fn mark_source(doc: &mut pdfcraft_cos::Document, f: &MarkFile) -> Result<pdfcraft_edit::MarkSource, EditError> {
-    let head = &f.bytes[..f.bytes.len().min(1024)];
-    if head.windows(5).any(|w| w == b"%PDF-") {
+    if crate::reads_as_pdf(&f.bytes) {
         let src = pdfcraft_cos::Document::open(f.bytes.clone()).map_err(|e| EditError::Source(format!("{}: {e}", f.name)))?;
         let (xobject, size) = pdfcraft_organize::page_as_form(doc, &src, f.page)?;
         Ok(pdfcraft_edit::MarkSource { xobject, size, image: false })
@@ -64,18 +65,6 @@ pub(crate) fn mark_source(doc: &mut pdfcraft_cos::Document, f: &MarkFile) -> Res
         let (xobject, size) = embed_image(doc, &f.name, &f.bytes)?;
         Ok(pdfcraft_edit::MarkSource { xobject, size, image: true })
     }
-}
-
-/// A 3D model's poster: the picture in `file` brought into `doc` and fitted inside `rect`
-/// (user space), keeping its shape, and centred. It is drawn in user space and not counter-rotated
-/// (unlike a stamp), so on a page with `/Rotate` it turns with the page, as the model does.
-pub(crate) fn model_poster(doc: &mut pdfcraft_cos::Document, rect: [f64; 4], file: &MarkFile) -> Result<pdfcraft_annot::PosterPicture, EditError> {
-    let src = mark_source(doc, file)?;
-    let (sw, sh) = src.size;
-    if !(sw.is_finite() && sh.is_finite() && sw > 0.0 && sh > 0.0) {
-        return Err(EditError::Source(format!("{}: the poster has no area", file.name)));
-    }
-    Ok(pdfcraft_annot::PosterPicture { xobject: src.xobject, image: src.image, size: (sw, sh), at: fit_picture(rect, sw, sh) })
 }
 
 /// The dimensions of an image from its bytes (JPEG, PNG, TIFF), without decoding the full raster.
@@ -106,6 +95,17 @@ pub fn image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A GIF with "%PDF-" in a comment is placed as what it is, a removed image format, and
+    /// refused as one: not handed to the PDF reader.
+    #[test]
+    fn a_mark_gif_with_a_pdf_comment_is_refused_as_a_removed_image() {
+        let mut gif = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff!\xfe\x0e%PDF-1.7 note\x00".to_vec();
+        gif.extend_from_slice(b",\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02D\x01\x00;");
+        let file = MarkFile { name: "seal.pdf".into(), bytes: std::sync::Arc::new(gif), page: 0 };
+        let refused = mark_source(&mut pdfcraft_cos::Document::new_empty(), &file).err();
+        assert!(matches!(refused, Some(EditError::Create(pdfcraft_create::CreateError::Unsupported(_)))), "{refused:?}");
+    }
 
     fn phone_jpeg(w: u32, h: u32, orientation: u8) -> Vec<u8> {
         let img = craft_image_codecs::Image::from_u8(w, h, craft_image_codecs::ChannelLayout::Rgb, [20u8; 3].repeat((w * h) as usize)).unwrap();

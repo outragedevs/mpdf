@@ -849,46 +849,6 @@ const LAYERS: &[u8] = b"%PDF-1.7
 trailer << /Root 1 0 R >>
 %%EOF";
 
-/// `/Trans` and `/Dur` (ISO 32000-2 §12.4.4): read with the spec's defaults for what a page
-/// leaves out, lenient about what is out of range, and only for pages that have either.
-const TRANSITIONS: &[u8] = b"%PDF-1.7
-1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj
-2 0 obj << /Type /Pages /Kids [3 0 R 4 0 R 5 0 R 6 0 R 7 0 R] /Count 5 /MediaBox [0 0 200 200] >> endobj
-3 0 obj << /Type /Page /Parent 2 0 R /Trans << /Type /Trans /S /Wipe /D 2.5 /Di 270 >> /Dur 5 >> endobj
-4 0 obj << /Type /Page /Parent 2 0 R /Dur 3 >> endobj
-5 0 obj << /Type /Page /Parent 2 0 R /Trans 8 0 R >> endobj
-6 0 obj << /Type /Page /Parent 2 0 R /Trans << /S /Bogus /D (slow) /Di 45 /Dm /Q >> /Dur -1 >> endobj
-7 0 obj << /Type /Page /Parent 2 0 R >> endobj
-8 0 obj << /S /Fly /M /O /SS 0.5 /B true /Di /None /Dm /V >> endobj
-trailer << /Root 1 0 R >>
-%%EOF";
-
-#[test]
-fn page_transitions_and_display_times_are_read() {
-    use super::TransitionStyle as S;
-    let info = inspect(Arc::new(TRANSITIONS.to_vec()), None).expect("opens");
-    let t = &info.transitions;
-    assert_eq!(t.iter().map(|t| t.page).collect::<Vec<_>>(), [0, 1, 2, 3], "pages with /Trans or /Dur, in order; page 5 has neither");
-    assert_eq!((t[0].style, t[0].duration, t[0].direction, t[0].display), (Some(S::Wipe), 2.5, Some(270), Some(5.0)));
-    assert!((t[0].horizontal, t[0].inward, t[0].scale, t[0].opaque) == (true, true, 1.0, false), "defaults: {:?}", t[0]);
-    assert_eq!((t[1].style, t[1].duration, t[1].display), (None, 1.0, Some(3.0)), "/Dur without /Trans");
-    assert_eq!(
-        (t[2].style, t[2].inward, t[2].scale, t[2].opaque, t[2].direction, t[2].horizontal),
-        (Some(S::Fly), false, 0.5, true, None, false),
-        "an indirect /Trans: {:?}",
-        t[2]
-    );
-    // Out of range: an unknown style is the spec's default R, a non-numeric /D the default
-    // second, a direction that is not one of the five falls back to 0, a bad /Dm to
-    // horizontal, and a negative /Dur is no display time.
-    assert_eq!(
-        (t[3].style, t[3].duration, t[3].direction, t[3].horizontal, t[3].display),
-        (Some(S::Replace), 1.0, Some(0), true, None),
-        "{:?}",
-        t[3]
-    );
-}
-
 const CUSTOM_INFO: &[u8] = b"%PDF-1.7
 1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj
 2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 200 200] >> endobj

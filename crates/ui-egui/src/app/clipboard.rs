@@ -110,10 +110,7 @@ impl PdfCraftApp {
         }
         if paste {
             let has_override_image = matches!(self.clipboard_override, Some(crate::create_ui::Clip::Image { .. }));
-            #[cfg(not(target_arch = "wasm32"))]
             let system_has_text = if !has_override_image && self.system_clipboard { crate::os_clipboard::has_text() } else { false };
-            #[cfg(target_arch = "wasm32")]
-            let system_has_text = false;
 
             if !has_override_image && system_has_text {
                 self.last_copied_image = None;
@@ -154,7 +151,7 @@ impl PdfCraftApp {
         self.object_clip_mark = if !text.is_empty() {
             ctx.copy_text(text.clone());
             ObjectClipMark::Text(text)
-        } else if let Some(index) = picture.filter(|_| self.system_clipboard && cfg!(not(target_arch = "wasm32")))
+        } else if let Some(index) = picture.filter(|_| self.system_clipboard)
             && self.copy_page_image(page, index)
             && let Some((w, h, rgba)) = &self.last_copied_image
         {
@@ -355,10 +352,9 @@ impl PdfCraftApp {
         true
     }
 
-    /// Whether Copy with formatting has a clipboard to write: the system clipboard is on, and
-    /// this isn't the web build (or a test stands in for the clipboard).
+    /// Whether Copy with formatting has a clipboard to write: the system clipboard is on.
     fn takes_html(&self) -> bool {
-        self.system_clipboard && (self.html_clipboard_override.is_some() || cfg!(not(target_arch = "wasm32")))
+        self.system_clipboard
     }
 
     /// Put `html` on the clipboard with `text` as its plain alternative, in one set (egui has no
@@ -368,14 +364,7 @@ impl PdfCraftApp {
         if let Some(set) = self.html_clipboard_override.as_mut() {
             return set(html, text);
         }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            crate::os_clipboard::with_kept(&mut self.os_clipboard, |c| c.set().html(html, Some(text))).is_ok()
-        }
-        #[cfg(target_arch = "wasm32")]
-        {
-            false
-        }
+        crate::os_clipboard::with_kept(&mut self.os_clipboard, |c| c.set().html(html, Some(text))).is_ok()
     }
 
     /// The clipboard text of a whole-document copy, once its pages are read; dropped with the

@@ -105,7 +105,8 @@ fn ordinary_forms_and_documents_have_no_xfa_notice() {
     let h = open(pdf("/AcroForm << /Fields [5 0 R] >>", "", &[field]));
     assert_eq!(xfa(&h), None);
     assert!(h.query_by_label_contains("XFA").is_none());
-    h.get_by_label_contains("interactive form fields");
+    // One field, said in the singular.
+    h.get_by_label_contains("This document contains 1 interactive form field.");
     // A malformed /XFA (a number) still counts as XFA; it never crashes the open.
     let h = open(pdf("/AcroForm << /Fields [] /XFA 42 >>", "", &[]));
     assert_eq!(xfa(&h), Some(pdfcraft_render::Xfa::Dynamic));

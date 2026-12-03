@@ -23,7 +23,6 @@ pub const EDIT_LABELS: &[&str] = &[
     "Crop page",
     "Crop pages",
     "Set page boxes",
-    "Set page transitions",
     "Change Title",
     "Change Author",
     "Change Subject",
@@ -46,10 +45,6 @@ pub const EDIT_LABELS: &[&str] = &[
     "New bookmarks from structure",
     "New bookmarks from text styles",
     "Number pages",
-    "Measure distance",
-    "Measure perimeter",
-    "Measure area",
-    "Set measurement scale",
     "Add sticky note",
     "Add highlight",
     "Add underline",
@@ -73,7 +68,6 @@ pub const EDIT_LABELS: &[&str] = &[
     "Add inserted text",
     "Add file attachment",
     "Add stamp",
-    "Add 3D model",
     "Delete comment",
     "Paste comments",
     "Edit comment",
@@ -170,16 +164,8 @@ pub const EDIT_LABELS: &[&str] = &[
 /// The names of the batches built below L7, which an interface shows in the same places as
 /// [`EDIT_LABELS`] and so translates the same way. A batch built in the interface itself arrives
 /// already worded in the interface's language.
-pub const BATCH_LABELS: &[&str] = &[
-    "Set document title",
-    "Mark differences",
-    "Detect form fields",
-    "Run JavaScript",
-    "Recognize text",
-    field_table::LABEL,
-    "Style",
-    crate::find_replace::REPLACE_ALL,
-];
+pub const BATCH_LABELS: &[&str] =
+    &["Set document title", "Mark differences", "Run JavaScript", "Recognize text", field_table::LABEL, "Style", crate::find_replace::REPLACE_ALL];
 
 impl Edit {
     /// Label for the Edit menu and history ("Undo Rotate pages").
@@ -197,7 +183,6 @@ impl Edit {
             Edit::ReplacePages { pages, .. } => plural("Replace page", "Replace pages", pages.len()),
             Edit::SetPageBox { pages, which: PageBox::Crop, .. } => plural("Crop page", "Crop pages", pages.len()),
             Edit::SetPageBox { .. } => Label::of("Set page boxes"),
-            Edit::SetTransition { .. } => Label::of("Set page transitions"),
             // The four `/Info` keys PdfCraft itself offers get a wording of their own, so each can
             // be said in another language; any other key is the document's and goes in as it stands.
             Edit::SetInfo { key, .. } => match key.as_str() {
@@ -220,16 +205,8 @@ impl Edit {
             Edit::BookmarksFromStructure => Label::of("New bookmarks from structure"),
             Edit::BookmarksFromTextStyles { .. } => Label::of("New bookmarks from text styles"),
             Edit::NumberPages { .. } => Label::of("Number pages"),
-            // What was measured is part of the wording too, for the same reason.
-            Edit::AddMeasurement(m) => Label::of(match m.kind {
-                pdfcraft_measure::Kind::Distance => "Measure distance",
-                pdfcraft_measure::Kind::Perimeter => "Measure perimeter",
-                pdfcraft_measure::Kind::Area => "Measure area",
-            }),
-            Edit::SetMeasurementScale { .. } => Label::of("Set measurement scale"),
             Edit::AddAnnotation(a) => Label::of(add_annotation(&a.shape)),
             Edit::AddCustomStamp { .. } => Label::of("Add stamp"),
-            Edit::AddModel3d { .. } => Label::of("Add 3D model"),
             Edit::DeleteAnnotation { .. } => Label::of("Delete comment"),
             Edit::PasteComments { .. } => Label::of("Paste comments"),
             Edit::SetAnnotationContents { .. } => Label::of("Edit comment"),
@@ -271,10 +248,8 @@ impl Edit {
             Edit::SetTabOrder { .. } | Edit::MoveInTabOrder { .. } => Label::of("Set tab order"),
             Edit::SetCalculationOrder { .. } => Label::of("Set calculation order"),
             Edit::SetInitialView(_) => Label::of("Change initial view"),
-            Edit::FixHairlines { .. } => Label::of("Fix hairlines"),
             Edit::AddAttachment { name, .. } => Label::with("Attach {name}", name.as_str()),
             Edit::DeleteAttachment { key } => Label::with("Delete attachment {key}", key.as_str()),
-            Edit::ConvertColours { .. } => Label::of("Convert colours"),
             Edit::EditAttachmentDescription { .. } => Label::of("Edit attachment description"),
             Edit::AutoTagText => Label::of("Automatically tag text"),
             Edit::SetAltText { .. } => Label::of("Set alternate text"),
@@ -324,8 +299,6 @@ impl Edit {
             Edit::RemoveMarks { kind: MarkKind::HeaderFooter } => Label::of("Remove header & footer"),
             Edit::RemoveMarks { kind: MarkKind::Watermark } => Label::of("Remove watermark"),
             Edit::RemoveMarks { kind: MarkKind::Background } => Label::of("Remove background"),
-            Edit::RemoveMarks { kind: MarkKind::PrinterMarks } => Label::of("Remove printer marks"),
-            Edit::AddPrinterMarks { .. } => Label::of("Add printer marks"),
             Edit::AddText { .. } => Label::of("Add text"),
             Edit::AddImage { .. } => Label::of("Add image"),
             Edit::UpdateContent { .. } => Label::of("Edit content"),

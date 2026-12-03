@@ -27,7 +27,6 @@ pub(crate) use files::Incoming;
 pub use files::{Columns, CombineFile, CombineView, ConflictPreview, Lock, SortKey};
 pub(crate) use files::{Preview, RowAction};
 use files::{Snapshot, UnlockPrompt};
-#[cfg(not(target_arch = "wasm32"))]
 pub(crate) use parts::ago;
 pub(crate) use parts::range_of;
 #[cfg(test)]
@@ -43,10 +42,8 @@ pub(crate) const WARNING: Color32 = Color32::from_rgb(0xE6, 0x86, 0x19);
 const HISTORY: usize = 100;
 
 /// Files found in a folder are added up to this many at a time.
-#[cfg(not(target_arch = "wasm32"))]
 const MAX_FOLDER_FILES: usize = 1000;
 /// How deep "Add folder and subfolders" looks.
-#[cfg(not(target_arch = "wasm32"))]
 const MAX_FOLDER_DEPTH: usize = 16;
 
 /// The Combine files tab. It shows in the Home slot (`active == None`) while `focused`.

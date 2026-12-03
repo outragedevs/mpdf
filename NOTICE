@@ -27,9 +27,9 @@ list (author, source, license) is in ATTRIBUTION.md.
   (CRAFT_FONTS_DIR) that is not part of this repository. Builds made with it, which includes every
   official release, embed the fonts listed in
   https://github.com/storytold/craft-fonts/blob/main/ATTRIBUTION.md (BIZ UDPGothic, Shippori Mincho,
-  BIZ UDMincho; the web build only BIZ UDPGothic Regular) under the SIL Open Font License 1.1. Those
+  BIZ UDMincho) under the SIL Open Font License 1.1. Those
   packages carry each font's licence as OFL-<family>.txt. Builds made with the craft-fonts revision
-  pinned in .github/workflows/ also include Noto Sans Thai (in the web build too), Copyright 2022
+  pinned in .github/workflows/ also include Noto Sans Thai, Copyright 2022
   The Noto Project Authors (https://github.com/notofonts/thai), under SIL OFL 1.1; its licence is
   fonts/noto-sans-thai/OFL.txt in the craft-fonts build input.
 - hayro (rendering, via crates.io) — Apache-2.0 OR MIT. Its `embed-fonts` feature bundles the Foxit
@@ -87,10 +87,6 @@ Required notices:
     Except as contained in this notice, the name of a copyright holder shall not be used in
     advertising or otherwise to promote the sale, use or other dealings in these Data Files or
     Software without prior written authorization of the copyright holder.
-
-Showcase PDF (built by `cargo xtask demo-pdf`, not committed): fonts are downloaded at build time from
-google/fonts at a pinned commit, verified by SHA-256, all under the SIL Open Font License 1.1 — see the
-"Downloaded at build time" table in ATTRIBUTION.md.
 
 Asset licences are not visible to cargo-deny; keep this file current whenever assets or asset-bundling
 dependencies change (plan/adr/0002, 0006).

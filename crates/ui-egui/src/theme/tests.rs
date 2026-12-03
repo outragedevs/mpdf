@@ -1,23 +1,5 @@
 use super::*;
 
-/// Arabic and Kurdish switch stock chrome to mirror from the right; English switches it
-/// back. This is the `Style::right_to_left` half of the explicit RTL policy.
-#[test]
-fn arabic_chrome_is_right_to_left_after_the_language_changes() {
-    if !crate::i18n::needs_catalogs() {
-        return;
-    }
-    let previous = crate::i18n::current();
-    let ctx = egui::Context::default();
-    crate::i18n::set_current(crate::i18n::Lang::from_code("ar").expect("registered language"));
-    apply(&ctx, ThemeKind::Light);
-    assert!(ctx.global_style().right_to_left);
-    crate::i18n::set_current(crate::i18n::Lang::EN);
-    sync_direction(&ctx);
-    assert!(!ctx.global_style().right_to_left);
-    crate::i18n::set_current(previous);
-}
-
 /// #3193: a bookmark's own colour is kept where it reads on the panel, and moved towards the
 /// theme's text colour where it doesn't (dark blue on the dark panel), never past it.
 #[test]
@@ -164,19 +146,6 @@ fn fallback_faces_share_the_interface_baseline() {
     let aligned = baselines(on_interface_baseline(FontData::from_static(dancing)), size, "HǄ");
     assert!((aligned[1] - aligned[0]).abs() <= 1.0, "{aligned:?}");
     assert_eq!(on_interface_baseline(FontData::from_static(dancing)).tweak.fallback_align, FallbackAlign::Baseline);
-}
-
-/// The policy only exists on native platforms (`installed_font_definitions` has no installed
-/// faces on wasm), so the test must not use it in a wasm test build.
-#[cfg(not(target_arch = "wasm32"))]
-#[test]
-fn traditional_chinese_keeps_an_installed_face_when_hans_is_embedded() {
-    use crate::system_fonts::Need;
-    assert_eq!(installed_fallback_need(CjkPreference::SimplifiedChinese, true), Need::Other);
-    assert_eq!(installed_fallback_need(CjkPreference::SimplifiedChinese, false), Need::Hans);
-    assert_eq!(installed_fallback_need(CjkPreference::TraditionalChinese, true), Need::Hant);
-    assert_eq!(installed_fallback_need(CjkPreference::TraditionalChinese, false), Need::Hant);
-    assert_eq!(installed_fallback_need(CjkPreference::Default, true), Need::Other);
 }
 
 #[test]

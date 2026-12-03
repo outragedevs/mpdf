@@ -2,7 +2,7 @@
 
 use crate::support;
 use egui_kittest::Harness;
-use egui_kittest::kittest::Queryable;
+use egui_kittest::kittest::{NodeT, Queryable};
 use pdfcraft_engine::MarkKind;
 use pdfcraft_ui_egui::{Dialog, PdfCraftApp};
 
@@ -90,10 +90,46 @@ fn header_and_footer_dialog_draws_in_the_chosen_face() {
     assert_eq!(face.name(b"BaseFont"), Some(&b"Times-Roman"[..]));
 }
 
+/// A Bates number token (mPDF removed Bates numbering) is refused in the dialog, under its box,
+/// in the interface language: OK stays off and the dialog open until it is gone. An unclosed
+/// `<<Bates Number`, which was text before the removal too, is text. The behaviour is checked in
+/// English, which every build has; the German reason when the catalogs are embedded.
+#[test]
+fn header_and_footer_dialog_refuses_a_bates_token_before_ok() {
+    let mut h = harness();
+    assert!(h.state_mut().execute("edit.header_footer"));
+    h.state_mut().marks_draft.hf.text[4] = "Nr. <<Bates Number#6#1##>>".into();
+    h.run_steps(3);
+    let why = pdfcraft_engine::BATES_REMOVED;
+    h.get_by_label(why);
+    if !support::skip_without_catalogs("the German reason") {
+        h.state_mut().set_option("language", "de").unwrap();
+        h.run_steps(3);
+        h.get_by_label("Die Bates-Nummerierung wurde aus mPDF entfernt; verwenden Sie stattdessen Seitenzahlen wie <<1>> oder <<Page 1 of n>>");
+        h.state_mut().set_option("language", "en").unwrap();
+        h.run_steps(3);
+    }
+    let ok = |h: &Harness<'static, PdfCraftApp>| h.get_by_role_and_label(egui::accesskit::Role::Button, "OK").accesskit_node().is_disabled();
+    assert!(ok(&h), "OK is off with the token");
+    h.get_by_label("OK").click();
+    h.run_steps(3);
+    assert_eq!(h.state().dialog, Some(Dialog::Marks(MarkKind::HeaderFooter)), "the dialog stays open");
+    assert!(marks(&h).is_empty(), "nothing is applied");
+    h.state_mut().marks_draft.hf.text[4] = "Filed under <<Bates Number".into();
+    h.run_steps(3);
+    assert!(h.query_by_label(why).is_none(), "an unclosed token is text");
+    assert!(!ok(&h));
+    h.get_by_label("OK").click();
+    h.run_steps(4);
+    assert_eq!(h.state().dialog, None);
+    assert_eq!(marks(&h), [MarkKind::HeaderFooter]);
+}
+
 #[test]
 fn header_and_footer_dialog_can_shrink_the_page_content() {
     let mut h = harness();
-    assert!(h.state_mut().execute("edit.bates"));
+    assert!(h.state_mut().execute("edit.header_footer"));
+    h.state_mut().marks_draft.hf.text[5] = "<<1>>".into();
     h.run_steps(3);
     assert!(!h.state().marks_draft.hf.shrink, "off by default, as in Acrobat");
     h.get_by_label("Shrink the page content to make room for the header and footer").click();
@@ -134,8 +170,11 @@ fn backgrounds_and_watermarks_from_a_file() {
     assert!(h.query_by(|n| n.label().as_deref() == Some("OK") && n.is_disabled()).is_some(), "OK waits for a file");
     // (Browse… opens the system picker; the test supplies the file directly.)
     h.state_mut().marks_draft.file = Some(("letterhead.pdf".into(), std::sync::Arc::new(FIXTURE.to_vec())));
-    h.run_steps(2);
-    h.get_by_label("Page number");
+    // Checked off the UI thread: the page appears, and OK waits, until the answer is in.
+    let ready = support::step_until(&mut h, |h| {
+        h.query_by_label("Page number").is_some() && h.query_by(|n| n.label().as_deref() == Some("OK") && !n.is_disabled()).is_some()
+    });
+    assert!(ready, "the letterhead was checked");
     h.get_by_label("Scale relative to target page");
     h.get_by_label("OK").click();
     h.run_steps(3);
@@ -629,4 +668,28 @@ fn page_range_from_one_to_one_selects_only_the_first_page() {
     let [red, green, blue] = pdfcraft_engine::Background::default().color.map(|c| (c * 255.0).round() as u8);
     assert_eq!(corner(&mut r, 0), vec![red, green, blue, 255], "page 1 has the background");
     assert_eq!(corner(&mut r, 1), vec![255, 255, 255, 255], "page 2 does not");
+}
+
+/// The colour button of Watermark, Header & Footer and Background is named in the interface
+/// language for a screen reader: egui's own name for it, "Color", is English in every language.
+/// The German name when the catalogs are embedded, the English one in every build.
+#[test]
+fn the_colour_button_is_named_in_the_interface_language() {
+    let mut h = harness();
+    let german = !support::skip_without_catalogs("the German name of the colour button");
+    if german {
+        h.state_mut().set_option("language", "de").unwrap();
+    }
+    let name = if german { "Farbe" } else { "Colour" };
+    for command in ["edit.watermark", "edit.header_footer", "edit.background"] {
+        assert!(h.state_mut().execute(command), "{command}");
+        h.run_steps(3);
+        let wells: Vec<Option<String>> =
+            h.query_all_by(|n| n.role() == egui::accesskit::Role::ColorWell).map(|n| n.accesskit_node().label().map(|l| l.to_string())).collect();
+        assert_eq!(wells, [Some(name.to_owned())], "{command}");
+        assert!(h.query_by(|n| n.label().as_deref() == Some("Color")).is_none(), "{command}: egui's English name is left");
+        h.key_press(egui::Key::Escape);
+        h.run_steps(3);
+        assert_eq!(h.state().dialog, None, "{command} closes");
+    }
 }

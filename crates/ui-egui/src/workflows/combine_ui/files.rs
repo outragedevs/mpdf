@@ -278,12 +278,16 @@ pub(crate) struct Incoming {
     pub note: Option<String>,
     /// The open document it is, when it came from a tab.
     pub open_doc: Option<pdfcraft_engine::DocId>,
+    /// What the file is, once classified ([`pdfcraft_engine::file_kind`]): a drop classifies it
+    /// to decide whether Combine takes it, and that answer is used from then on, never worked out
+    /// again.
+    pub kind: Option<pdfcraft_engine::FileKind>,
 }
 
 impl Incoming {
     /// A file known only by its name and bytes.
     pub(crate) fn new(name: String, bytes: Vec<u8>) -> Self {
-        Incoming { name, bytes: Arc::new(bytes), modified: None, note: None, open_doc: None }
+        Incoming { name, bytes: Arc::new(bytes), modified: None, note: None, open_doc: None, kind: None }
     }
 }
 

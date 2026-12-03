@@ -1,7 +1,7 @@
 use pdfcraft_fonts::shaped_text::{is_thai, thai_refusal, thai_width};
 
 use super::marks::{
-    Background, Context, HeaderFooter, MarkKind, MarkText, Watermark, add_picture_resource, bates_start, expand, matrix_number, n, picture, rgb,
+    BATES_REMOVED, Background, Context, HeaderFooter, MarkKind, MarkText, Watermark, add_picture_resource, expand, matrix_number, n, picture, rgb,
     shrink_matrix,
 };
 use super::place::{
@@ -34,6 +34,9 @@ fn add_header_footer_in_place(doc: &mut Document, pages: &[usize], hf: &HeaderFo
     if hf.text.iter().all(|t| t.trim().is_empty()) {
         return Err(EditError::Invalid("type the header or footer text first".into()));
     }
+    if hf.bates_box().is_some() {
+        return Err(EditError::Invalid(BATES_REMOVED.into()));
+    }
     if let Some(why) = hf.text.iter().find_map(|t| thai_refusal(t)) {
         return Err(EditError::Invalid(why));
     }
@@ -57,15 +60,6 @@ fn add_header_footer_in_place(doc: &mut Document, pages: &[usize], hf: &HeaderFo
             u32::MAX
         )));
     }
-    // The same goes for Bates numbers: the last selected page must still fit in a u64.
-    let bates0 = hf.text.iter().find_map(|t| bates_start(t)).unwrap_or(1);
-    if bates0.checked_add(pages.len().saturating_sub(1) as u64).is_none() {
-        return Err(EditError::Invalid(format!(
-            "the Bates start number {bates0} leaves no room for {} pages (Bates numbers stop at {})",
-            pages.len(),
-            u64::MAX
-        )));
-    }
     // Shrinking needs room on every page: refuse before anything is drawn or replaced.
     let shrinks = pages
         .iter()
@@ -82,20 +76,19 @@ fn add_header_footer_in_place(doc: &mut Document, pages: &[usize], hf: &HeaderFo
     let number_of = |k: usize| {
         u32::try_from(u64::from(hf.start_number) + k as u64).map_err(|_| EditError::Invalid("the header page numbers are too large".into()))
     };
-    let bates_of = |k: usize| bates0.checked_add(k as u64).ok_or_else(|| EditError::Invalid("the Bates numbers are too large".into()));
-    // Every Thai line drawn on any page (a Bates prefix may join a template's Thai), for its fonts.
+    // Every Thai line drawn on any page, for its fonts.
     let mut thai_lines = std::collections::BTreeSet::new();
     if hf.text.iter().any(|t| t.chars().any(is_thai)) {
         for k in 0..pages.len() {
-            let (number, bates) = (number_of(k)?, bates_of(k)?);
-            thai_lines.extend(hf.text.iter().flat_map(|t| expand(t, number, count, bates, cx).lines().map(str::to_owned).collect::<Vec<_>>()));
+            let number = number_of(k)?;
+            thai_lines.extend(hf.text.iter().flat_map(|t| expand(t, number, count, cx).lines().map(str::to_owned).collect::<Vec<_>>()));
         }
     }
     let thai = MarkText::new(doc, &all, pages, thai_lines.iter().map(String::as_str))?;
     for (k, &i) in pages.iter().enumerate() {
         let page = &all[i];
         let (w, h) = page.display_size(doc);
-        let (number, bates) = (number_of(k)?, bates_of(k)?);
+        let number = number_of(k)?;
         let size = hf.font_size;
         let [top, bottom, left, right] = hf.margins;
         // The page resource the face is added under: the usual name, unless the page already
@@ -114,7 +107,7 @@ fn add_header_footer_in_place(doc: &mut Document, pages: &[usize], hf: &HeaderFo
             if template.trim().is_empty() {
                 continue;
             }
-            let lines: Vec<String> = expand(template, number, count, bates, cx).lines().map(str::to_owned).collect();
+            let lines: Vec<String> = expand(template, number, count, cx).lines().map(str::to_owned).collect();
             let header = slot < 3;
             let line_h = size * 1.2;
             for (li, line) in lines.iter().enumerate() {

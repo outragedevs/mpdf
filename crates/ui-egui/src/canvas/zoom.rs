@@ -106,12 +106,6 @@ impl DocView {
         if self.fills_screen() { 0.0 } else { SIDE }
     }
 
-    /// Whether full screen is playing a page transition (or holding the page before it until the
-    /// next one has rendered).
-    pub fn presenting_a_transition(&self) -> bool {
-        self.presenter.turning()
-    }
-
     /// Switch the base page display (Single or Two-page), leaving continuous scrolling as it is.
     /// A no-op when the layout is already current, so re-selecting it never yanks a scrolled view
     /// back to the top.

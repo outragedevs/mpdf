@@ -61,7 +61,6 @@ pub enum QuickTool {
     Hand,
     /// A commenting tool (Add comments).
     Comment(comments::CommentTool),
-    Measure(measure_ui::Tool),
     /// Crop pages by dragging a rectangle.
     Crop,
     /// Scan & OCR ▸ Enhance ▸ Camera image: drag four corners, then Enhance page.
@@ -109,12 +108,6 @@ pub enum Dialog {
     Split,
     /// Pages ▸ Number pages… (page labels).
     NumberPages,
-    /// Print production ▸ Add printer marks.
-    PrinterMarks,
-    /// Print production ▸ Convert colours.
-    ConvertColours,
-    /// Print production ▸ Fix hairlines.
-    FixHairlines,
     /// Organize pages ▸ Page properties (the tab order of the selected pages).
     PageProps,
     /// Protect Using Password.
@@ -167,8 +160,6 @@ pub enum Dialog {
     SummarizeComments,
     /// Sign with a Digital ID ▸ Configure ▸ Sign as.
     Sign,
-    /// Optimize PDF ▸ Advanced optimization.
-    Optimize,
     /// Prepare a form ▸ right-click a field ▸ Duplicate.
     DuplicateField,
     /// Prepare a form ▸ Text field table: a movable window rather than a modal (`field_table_ui`).
@@ -195,8 +186,6 @@ pub enum Dialog {
     CreateStamp,
     /// Prepare for accessibility ▸ Add alternate text.
     AltText,
-    /// PDF Optimizer ▸ Audit space usage (then back to the optimizer).
-    AuditSpace,
     /// Signatures ▸ Show certificate.
     CertificateViewer,
     /// Rename… on a document tab.
@@ -213,7 +202,6 @@ pub enum PropsTab {
     Fonts,
     Custom,
     Advanced,
-    SpaceAudit,
 }
 
 /// Document Properties ▸ Custom being edited: the properties as they will be after OK, in order,
@@ -363,7 +351,6 @@ pub struct PasswordPrompt {
     pub name: String,
     pub path: Option<String>,
     pub bytes: std::sync::Arc<Vec<u8>>,
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) stamp: Option<file_watch::Stamp>,
     pub input: String,
     pub error: Option<String>,
@@ -387,7 +374,6 @@ impl Drop for PasswordPrompt {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 pub(crate) struct OpenRequest {
     pub(crate) name: String,
     pub(crate) path: Option<String>,

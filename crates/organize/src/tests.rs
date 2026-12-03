@@ -448,56 +448,6 @@ fn document_info_edits_round_trip_with_unicode() {
     assert_eq!(info(&doc, "Producer"), None);
 }
 
-/// Page transitions (§12.4.4): written as `/Trans` and `/Dur` with only the entries the style
-/// reads and that differ from the defaults, removed again, checked before any page changes, and
-/// kept through a save.
-#[test]
-fn page_transitions_are_set_removed_and_checked() {
-    let mut doc = open(fixture());
-    let wipe = Transition { duration: 2.5, direction: Some(270), ..Transition::new("Wipe") };
-    set_transition(&mut doc, &[0, 2], &TransitionSpec { transition: Some(wipe), display: Some(5.0) }).unwrap();
-    let d = page_dict(&doc, 0);
-    let t = d.get(b"Trans").and_then(|o| o.as_dict()).expect("/Trans").clone();
-    assert_eq!(t.name(b"Type"), Some(&b"Trans"[..]));
-    assert_eq!(t.name(b"S"), Some(&b"Wipe"[..]));
-    assert_eq!(t.get(b"D"), Some(&Object::Real(2.5)));
-    assert_eq!(t.get(b"Di"), Some(&Object::Int(270)));
-    assert!(
-        t.get(b"Dm").is_none() && t.get(b"M").is_none() && t.get(b"SS").is_none() && t.get(b"B").is_none(),
-        "entries Wipe does not read stay out: {t:?}"
-    );
-    assert_eq!(d.get(b"Dur"), Some(&Object::Real(5.0)));
-    assert!(page_dict(&doc, 1).get(b"Trans").is_none(), "page 2 was not asked for");
-    // Fly with everything non-default; the defaults themselves are not written.
-    let fly = Transition { style: "Fly".into(), duration: 1.0, horizontal: false, inward: false, direction: None, scale: 0.5, opaque: true };
-    set_transition(&mut doc, &[1], &TransitionSpec { transition: Some(fly), display: None }).unwrap();
-    let t = page_dict(&doc, 1).get(b"Trans").and_then(|o| o.as_dict()).expect("/Trans").clone();
-    assert_eq!((t.name(b"S"), t.name(b"M"), t.name(b"Di")), (Some(&b"Fly"[..]), Some(&b"O"[..]), Some(&b"None"[..])));
-    assert_eq!((t.get(b"SS"), t.get(b"B")), (Some(&Object::Real(0.5)), Some(&Object::Bool(true))));
-    assert!(t.get(b"D").is_none() && t.get(b"Dm").is_none(), "{t:?}");
-    // Removed again.
-    set_transition(&mut doc, &[0], &TransitionSpec { transition: None, display: None }).unwrap();
-    let d = page_dict(&doc, 0);
-    assert!(d.get(b"Trans").is_none() && d.get(b"Dur").is_none());
-    // Checked before anything changes.
-    for (what, spec) in [
-        ("style", TransitionSpec { transition: Some(Transition::new("Swirl")), display: None }),
-        ("direction", TransitionSpec { transition: Some(Transition { direction: Some(45), ..Transition::new("Wipe") }), display: None }),
-        ("duration", TransitionSpec { transition: Some(Transition { duration: -1.0, ..Transition::new("Fade") }), display: None }),
-        ("scale", TransitionSpec { transition: Some(Transition { scale: 0.0, ..Transition::new("Fly") }), display: None }),
-        ("display", TransitionSpec { transition: None, display: Some(f32::NAN) }),
-    ] {
-        assert!(set_transition(&mut doc, &[2], &spec).is_err(), "{what} must be refused");
-    }
-    assert!(set_transition(&mut doc, &[7], &TransitionSpec { transition: None, display: None }).is_err(), "no such page");
-    let t = page_dict(&doc, 2).get(b"Trans").and_then(|o| o.as_dict()).expect("page 3 unchanged").clone();
-    assert_eq!(t.name(b"S"), Some(&b"Wipe"[..]));
-    // Kept through a save.
-    let doc = save_and_reopen(&doc);
-    // (A whole number of seconds may come back as an integer: the writer's choice.)
-    assert_eq!(page_dict(&doc, 2).get(b"Dur").and_then(Object::as_f64), Some(5.0));
-}
-
 /// Custom document properties (Document Properties ▸ Custom): any `/Info` key the spec does not
 /// name, set and cleared like the standard ones, listed apart from them, and with the names
 /// Acrobat refuses refused here too.
@@ -4405,13 +4355,15 @@ fn page_walk_skips_repeated_and_cyclic_kids_without_copying_attributes() {
     kids.extend([Object::Ref(first), Object::Ref(second)].into_iter().cycle().take(256));
     doc.update_dict(branch, |d| d.set(b"Kids".to_vec(), Object::Array(kids))).unwrap();
     let mut walk = PageWalk::new(&doc, root);
-    let (page, attrs) = walk.next().unwrap();
+    let (page, owners) = walk.next().unwrap();
+    let attrs = crate::inherited_attrs(&owners);
     assert_eq!(page, first);
     assert!(walk.pending.len() <= 3, "repeated kids retained {} pending entries", walk.pending.len());
     assert!(attrs.get(b"Resources").and_then(|r| r.as_dict()).is_some_and(|r| r.contains(b"Font")), "Resources from the branch");
     assert_eq!(attrs.get(b"Rotate").and_then(Object::as_int), Some(90), "Rotate from the root");
     assert_eq!(walk.next().map(|(p, _)| p), Some(second));
     let (_, last) = walk.next().unwrap();
+    let last = crate::inherited_attrs(&last);
     let media_box = last.get(b"MediaBox").and_then(Object::as_array).map(|m| m.iter().filter_map(Object::as_int).collect::<Vec<_>>());
     assert_eq!(media_box, Some(vec![0, 0, 500, 500]), "own MediaBox kept over the root's");
     assert!(walk.next().is_none());
@@ -5060,4 +5012,40 @@ fn combining_some_pages_brings_only_their_bookmarks_and_no_attachments() {
     let all = full_roundtrip(&combine_selected(&[("C", &doc_c(), Some(&[0, 1]))]).unwrap());
     assert_eq!(source_bookmarks(&all), [("Chapter one".to_string(), vec!["Section".to_string()])]);
     assert!(attachments(&all));
+}
+
+/// Counting pages copies no page's inherited attributes: a tree of many pages under a node with
+/// large inline resources is counted with no work per page and resource, and the count is the
+/// number of leaves `page_as_form` goes by, on a tree with nested nodes, an untyped node with
+/// kids, a repeated kid and a cycle.
+#[test]
+fn page_count_copies_nothing_and_counts_the_leaves_page_as_form_takes() {
+    // 1 catalog, 2 root (Kids: 3, the nested node; 4, untyped with kids; then itself and a
+    // repeated page), 5.. pages; a large inline /Resources on the root.
+    let fonts: String = (0..400).map(|i| format!("/F{i} << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> ")).collect();
+    let pages = 300;
+    let first = 5;
+    let page_refs = |range: std::ops::Range<usize>| range.map(|i| format!("{} 0 R ", first + i)).collect::<String>();
+    let mut bodies = vec![
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        format!(
+            "<< /Type /Pages /Kids [3 0 R 4 0 R 2 0 R {} ] /Count {pages} /MediaBox [0 0 300 400] /Resources << /Font << {fonts}>> >> >>",
+            page_refs(0..1)
+        ),
+        format!("<< /Type /Pages /Parent 2 0 R /Kids [{}] >>", page_refs(0..pages / 2)),
+        format!("<< /Parent 2 0 R /Kids [{}] >>", page_refs(pages / 2..pages)),
+    ];
+    for _ in 0..pages {
+        bodies.push("<< /Type /Page /Parent 2 0 R >>".into());
+    }
+    let doc = open(build(&bodies, "/Root 1 0 R"));
+    let copied = || crate::ATTRS_COPIED.with(|n| n.replace(0));
+    copied();
+    assert_eq!(page_count(&doc), Ok(pages));
+    assert_eq!(copied(), 0, "counting copied inherited attributes");
+    assert_eq!(walk(&doc).map(|w| w.len()), Ok(pages), "the same leaves as the walk that copies them");
+    assert!(copied() >= pages, "the copying walk is what the counter sees");
+    let mut dst = Document::new_empty();
+    assert!(page_as_form(&mut dst, &doc, pages - 1).is_ok(), "the last page counted is one page_as_form takes");
+    assert!(matches!(page_as_form(&mut dst, &doc, pages), Err(OrganizeError::NoSuchPage(_))), "and none after it");
 }

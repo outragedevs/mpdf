@@ -572,7 +572,7 @@ pub struct DocView {
     /// default); off, it keeps the page display it was entered from. Set from the app's
     /// preference before full screen is entered.
     pub full_screen_fill: bool,
-    /// Full screen's transitions, display times and pointer (see [`presenter`]).
+    /// Full screen's page on screen and pointer (see [`presenter`]).
     pub(crate) presenter: presenter::Presenter,
     pages: HashMap<usize, PageTex>,
     /// Pages the renderer could not draw, with the reason (never re-requested).
@@ -675,8 +675,7 @@ pub struct DocView {
     /// they are looked at again only after the document changes (an image added, say).
     pub(crate) auto_ocr_skipped: std::collections::HashMap<usize, u64>,
     /// Scans Edit found while no engine could read them, with the document's edit generation
-    /// then: they wait for one (the web build downloads the models when first needed), and are
-    /// read once the models are in (see `PdfCraftApp::ocr_models_loaded`) or the document changes.
+    /// then: they are judged again once the document changes.
     pub(crate) auto_ocr_awaiting_models: std::collections::HashMap<usize, u64>,
     /// Turns wheel input into page turns in single-page view.
     wheel: crate::wheel_pager::WheelPager,
@@ -731,7 +730,6 @@ pub struct DocView {
     pub block_drag: Option<crate::edit_text_ui::BlockDrag>,
     /// Commenting state: selected comment, gestures, composer.
     pub comments: crate::comments::CommentView,
-    pub measure: crate::measure_ui::MeasureView,
     /// Form filling state: the focused field.
     pub forms: crate::forms_ui::FormView,
     /// Prepare a form: the selected field and the gesture in progress.
@@ -1199,7 +1197,6 @@ impl DocView {
             pan_hold_until: 0.0,
             slow_pages: HashSet::new(),
             comments: crate::comments::CommentView::from_info(info),
-            measure: Default::default(),
             forms: Default::default(),
             prepare: Default::default(),
             calc_order: Default::default(),
@@ -1411,8 +1408,6 @@ struct PageEnv<'a> {
     glide: Vec2,
     hand: bool,
     info: &'a DocInfo,
-    /// The Animation effects preference as it applies now (full screen's transitions follow it).
-    animates: bool,
     initials: &'a Option<crate::fill_sign::SavedSig>,
     key_scroll: f32,
     key_side: f32,
@@ -1910,7 +1905,6 @@ fn draw_pages(
         y_shift,
         ..
     } = *env;
-    let animates = env.animates;
     // egui's drag responses accept every pointer button. Keep a wheel gesture from also
     // selecting text, drawing a mark, or panning with the Hand tool.
     if middle_gesture {
@@ -2059,11 +2053,11 @@ fn draw_pages(
         let selected = view.prepare.selected.as_ref().map(|(name, _)| name.as_str());
         crate::calc_order_ui::paint_trace(ui, painter, visible, &view.calc_order, generation, selected);
     }
-    // Full screen plays transitions over the page just drawn, and keeps time (#379).
+    // Full screen notes when its page is on screen, and hides a still pointer (#379).
     let mut hide_pointer = false;
     if view.presentation.is_some() {
         let now = ui.input(|i| i.time);
-        hide_pointer = presenter::frame(view, info, painter, ui.ctx(), now, animates, pointer);
+        hide_pointer = presenter::frame(view, ui.ctx(), now, pointer);
     }
     // Read before the claims are spent below, and before the pointer hides, which claims the top layer.
     let on_object = view.cursor.over_object(tool);
@@ -2476,10 +2470,9 @@ fn read_wheel(ui: &mut egui::Ui, view: &mut DocView, avail: Rect, single_paging:
 const PREFETCH_ROWS: usize = 2;
 
 /// The pages continuous view prefetches past the window: the next [`PREFETCH_ROWS`] rows the way
-/// it last moved, nearest first, and none before it moves. The web build renders on the UI
-/// thread, so it prefetches none.
+/// it last moved, nearest first, and none before it moves.
 fn scroll_prefetch(view: &DocView, visible_now: &[usize]) -> Vec<usize> {
-    if !view.continuous || cfg!(target_arch = "wasm32") {
+    if !view.continuous {
         return Vec::new();
     }
     let n = PREFETCH_ROWS * if view.layout == PageLayout::Single { 1 } else { 2 };
@@ -2683,10 +2676,7 @@ fn plan_renders(ui: &egui::Ui, view: &mut DocView, info: &DocInfo, renders: Page
 /// Acts on the notice bar button that was clicked.
 fn apply_notice(app: &mut PdfCraftApp, index: usize, notice: Option<Notice>) {
     match notice {
-        #[cfg(not(target_arch = "wasm32"))]
         Some(Notice::Reload) => app.watch.reload_request = app.views.get(index).map(|view| view.id),
-        #[cfg(target_arch = "wasm32")]
-        Some(Notice::Reload) => {}
         Some(Notice::Repairs) => app.dialog = Some(crate::Dialog::Properties(crate::PropsTab::Advanced)),
         Some(Notice::Security) => app.dialog = Some(crate::Dialog::Properties(crate::PropsTab::Security)),
         Some(Notice::Unlock) => {
@@ -3185,7 +3175,6 @@ fn tool_selects_text(tool: QuickTool, preparing: bool) -> bool {
         QuickTool::Select => !preparing,
         QuickTool::Redact | QuickTool::ColumnSelect => true,
         QuickTool::Hand
-        | QuickTool::Measure(_)
         | QuickTool::Crop
         | QuickTool::EnhanceCamera
         | QuickTool::Fill(_)
@@ -3465,7 +3454,6 @@ pub fn document_area(app: &mut PdfCraftApp, index: usize, ui: &mut egui::Ui) {
     let env = PageEnv {
         added: &added,
         allowed,
-        animates,
         author: &author,
         auto_delta,
         avail,

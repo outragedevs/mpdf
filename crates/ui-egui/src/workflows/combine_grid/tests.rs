@@ -253,7 +253,7 @@ fn render_threads_never_exceed_three_while_files_come_and_go() {
 }
 
 #[test]
-fn on_the_web_one_thumbnail_waits_at_a_time() {
+fn an_inline_pool_waits_for_one_thumbnail_at_a_time() {
     // Regression: pools that render on the UI thread have no threads to count, so three
     // started every frame while one finished, each holding its parsed document.
     let ctx = egui::Context::default();
@@ -342,14 +342,4 @@ fn on_the_web_a_render_that_never_answers_fails_and_lets_the_rest_through() {
     assert!(thumbs.entries.get(&(2, 0)).is_some_and(|e| e.tex.is_some()), "the next one was drawn");
     assert!(thumbs.jobs.is_empty());
     assert!(frame(&ctx, &mut thumbs, &current) > std::time::Duration::ZERO, "no more frames asked for at once");
-}
-
-/// Combine thumbnails are on-screen rasters: like the viewer, they may draw a non-embedded
-/// CJK font with an installed face, and they keep the file's password.
-#[test]
-fn thumbnails_use_the_on_screen_configuration() {
-    let config = thumbnail_config(Some(Arc::from("secret")));
-    assert!(config.system_fonts, "Combine thumbnails draw non-embedded CJK text like the viewer");
-    assert_eq!(config.password.as_deref(), Some("secret"));
-    assert!(!RenderConfig::default().system_fonts, "anything else stays off by default");
 }

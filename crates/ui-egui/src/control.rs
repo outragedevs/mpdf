@@ -67,7 +67,6 @@ mod pending;
 mod plugin;
 mod requests;
 mod screenshot;
-#[cfg(not(target_arch = "wasm32"))]
 mod transport;
 
 pub use plugin::ControlPlugin;
@@ -76,7 +75,6 @@ use requests::Handled;
 #[cfg(test)]
 use requests::key_batches;
 use screenshot::{Geometry, MAX_IMAGE_BYTES, retried_reservation};
-#[cfg(not(target_arch = "wasm32"))]
 pub use transport::{Endpoint, serve};
 
 pub type Reply = Result<Value, String>;
@@ -84,7 +82,7 @@ pub type Reply = Result<Value, String>;
 /// Seconds to wait for frames (input to be handled, a screenshot to be taken) before reporting
 /// that the window is not being drawn. `App::logic` also runs while a window is hidden,
 /// minimized or fully covered, where egui's own input clock does not advance; every deadline
-/// here uses a monotonic `web_time::Instant` so hidden logic cannot stall or restart it.
+/// here uses a monotonic `std::time::Instant` so hidden logic cannot stall or restart it.
 const NOT_DRAWN_TIMEOUT: f64 = 5.0;
 
 /// Return the deadline used to reject control requests that wait for a drawn window.
@@ -114,7 +112,7 @@ fn startup_deadline_expired() -> String {
 /// One request from a client, answered on `reply`.
 pub struct ControlRequest {
     /// Admission time on the sending thread, including time waiting for the next app tick.
-    pub since: web_time::Instant,
+    pub since: std::time::Instant,
     pub method: String,
     pub params: Value,
     pub reply: Sender<Reply>,
@@ -131,7 +129,7 @@ impl ControlClient {
     /// Queue a request; the reply arrives on the returned receiver once the app has handled it.
     pub fn send(&self, method: &str, params: Value) -> Receiver<Reply> {
         let (reply, rx) = channel();
-        let req = ControlRequest { since: web_time::Instant::now(), method: method.into(), params, reply };
+        let req = ControlRequest { since: std::time::Instant::now(), method: method.into(), params, reply };
         if let Err(e) = self.tx.send(req) {
             let _ = e.0.reply.send(Err("the app has closed".into()));
         }
@@ -172,7 +170,7 @@ struct RequestBatches {
     /// The first batch was injected, so a focus/dialog change does not reject its own remaining
     /// batches. The admission deadline still cancels a partially delivered gesture.
     started: bool,
-    since: web_time::Instant,
+    since: std::time::Instant,
     /// Inverse presses still held by this request. Pointer entries are ownership markers for
     /// cancellation only: replaying one on timeout would click or drop the abandoned gesture.
     release: Vec<egui::Event>,
@@ -186,7 +184,7 @@ enum Pending {
         until_pass: u64,
         /// The queued batches this request depends on; a stale one fails the request.
         batches: Vec<u64>,
-        since: web_time::Instant,
+        since: std::time::Instant,
         reply: Sender<Reply>,
         value: Value,
     },
@@ -196,7 +194,7 @@ enum Pending {
         callback: Option<egui::ScreenshotCallback>,
         region: Option<egui::Rect>,
         reply: Sender<Reply>,
-        since: web_time::Instant,
+        since: std::time::Instant,
         geometry: Geometry,
         /// Bytes reserved in the aggregate budget for this request.
         reserved: usize,
@@ -211,7 +209,7 @@ struct DeferredRequest {
     /// startup, input injection, pending frames and screenshot issuance: dispatching it later must
     /// not start a fresh 5 s in each phase, and a request that used up the deadline while the app
     /// was starting is never applied against a later UI state.
-    since: web_time::Instant,
+    since: std::time::Instant,
 }
 
 /// The app half: the request queue and requests waiting for later frames.
@@ -283,7 +281,7 @@ impl Control {
             // Expiry applies while the app is still starting too: a request that waited through
             // the startup gate must fail at the same deadline instead of running whenever fonts
             // arrive.
-            let now = web_time::Instant::now();
+            let now = std::time::Instant::now();
             while self.deferred.front().is_some_and(|deferred| now.duration_since(deferred.since) > timeout()) {
                 if let Some(deferred) = self.deferred.pop_front() {
                     let _ = deferred.request.reply.send(Err(still_starting()));
@@ -294,7 +292,7 @@ impl Control {
             // are dispatched first: one client's requests keep their arrival order. Each carries
             // its own admission timestamp, so startup time counts against its deadline.
             while let Some(deferred) = self.deferred.pop_front() {
-                if web_time::Instant::now().duration_since(deferred.since) > timeout() {
+                if std::time::Instant::now().duration_since(deferred.since) > timeout() {
                     let _ = deferred.request.reply.send(Err(startup_deadline_expired()));
                 } else {
                     self.dispatch(ctx, host, deferred.request, deferred.since);
@@ -306,7 +304,7 @@ impl Control {
             // screenshot all measure their deadline from the sending thread, including time
             // waiting in this channel, never from a later phase.
             let since = req.since;
-            if web_time::Instant::now().duration_since(since) > timeout() {
+            if std::time::Instant::now().duration_since(since) > timeout() {
                 let _ = req.reply.send(Err(if ready { startup_deadline_expired() } else { still_starting() }));
                 continue;
             }
@@ -328,7 +326,6 @@ impl Control {
             // The shared fork's web host does not implement `RequestPaintWhileHidden` yet: a
             // hidden browser tab still times out rather than falsely succeeding. Recorded as a
             // pending fork prerequisite, not qualified here.
-            #[cfg(not(target_arch = "wasm32"))]
             if ctx.input(|i| i.viewport().visible()) != Some(true) {
                 ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaintWhileHidden);
             }
@@ -359,7 +356,7 @@ impl Control {
             if let Pending::Screenshot { slot, callback, reply, region, geometry, reserved, attempts, since } = &mut entry
                 && callback.is_some()
             {
-                if web_time::Instant::now().duration_since(*since) > timeout() {
+                if std::time::Instant::now().duration_since(*since) > timeout() {
                     slot.cancel();
                     reserved_total = reserved_total.saturating_sub(*reserved);
                     let _ = reply.send(Err(not_drawn("the screenshot")));
@@ -415,16 +412,13 @@ impl Control {
             kept.push(entry);
         }
         self.pending = kept;
-        if !self.pending.is_empty() {
-            #[cfg(not(target_arch = "wasm32"))]
-            if ctx.input(|i| i.viewport().visible()) != Some(true) {
-                ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaintWhileHidden);
-            }
+        if !self.pending.is_empty() && ctx.input(|i| i.viewport().visible()) != Some(true) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaintWhileHidden);
         }
     }
 
     /// `since` is the request's arrival time: the one admission deadline it was admitted under.
-    fn dispatch(&mut self, ctx: &egui::Context, host: &mut impl Host, req: ControlRequest, since: web_time::Instant) {
+    fn dispatch(&mut self, ctx: &egui::Context, host: &mut impl Host, req: ControlRequest, since: std::time::Instant) {
         match self.handle(ctx, host, &req.method, &req.params, since) {
             Handled::Now(r) => {
                 let _ = req.reply.send(r);
@@ -442,7 +436,7 @@ impl Control {
     }
 
     /// Expire queued input and collect the batches a pending reply must react to.
-    fn take_finished_shared(&self, ctx: &egui::Context, host: &mut impl Host, now: web_time::Instant) -> (Vec<u64>, Vec<u64>, bool) {
+    fn take_finished_shared(&self, ctx: &egui::Context, host: &mut impl Host, now: std::time::Instant) -> (Vec<u64>, Vec<u64>, bool) {
         let (dropped, expired, in_pass) = self
             .shared
             .lock()

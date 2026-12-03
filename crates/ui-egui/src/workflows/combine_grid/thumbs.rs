@@ -118,7 +118,7 @@ pub(crate) struct Thumbs {
     pub(super) frame: u64,
     pub(super) next_tag: u64,
     pub(super) wants: Vec<Want>,
-    /// Render on the UI thread, as the web build does (tests).
+    /// Render on the UI thread (tests).
     #[cfg(test)]
     pub(super) inline: bool,
 }
@@ -205,7 +205,7 @@ impl Thumbs {
         // Reconcile with the list as it is now (undo, redo, unlock, a new range, removal): a
         // thumbnail of another page, password or file is never shown again.
         self.entries.retain(|slot, e| current(*slot).is_some_and(|k| k.same_page(&e.key)));
-        // Renders nobody wants any more are let go of now (on the web, before they would render).
+        // Renders nobody wants any more are let go of now (inline, before they would render).
         let (keep, gone): (Vec<Job>, Vec<Job>) = self.jobs.drain(..).partition(|job| current(job.slot).is_some_and(|k| k.same_page(&job.key)));
         self.jobs = keep;
         self.retiring.extend(gone.into_iter().map(|job| job.pool.retire()));
@@ -294,7 +294,7 @@ impl Thumbs {
                 continue;
             }
             // The same file, read the same way, still open from a render just done: no new read of
-            // the file (and its thread is already counted). On the web, not while another waits.
+            // the file (and its thread is already counted). Inline, not while another waits.
             let inline_waiting = self.jobs.iter().any(|j| j.pool.is_inline());
             if let Some(k) =
                 self.open.iter().position(|o| o.source == w.key.source && o.auth == w.key.auth && !(o.pool.is_inline() && inline_waiting))

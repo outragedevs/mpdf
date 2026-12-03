@@ -16,17 +16,12 @@ const CANCEL_CHECK: Duration = Duration::from_millis(100);
 /// Let other programs go first on this thread: the wait for a copy matters less than whatever else
 /// is open. A system that refuses leaves it as it was.
 pub fn give_way_to_other_programs() {
-    #[cfg(not(target_arch = "wasm32"))]
     let _ = thread_priority::set_current_thread_priority(thread_priority::ThreadPriority::Min);
 }
 
 /// How many threads to use: `asked`, or half the machine's processors up to [`MAX_WORKERS`], so a
-/// bigger machine goes faster and every machine keeps room for other programs. One on the web, which
-/// has no threads here.
+/// bigger machine goes faster and every machine keeps room for other programs.
 pub(crate) fn workers(asked: Option<usize>) -> usize {
-    if cfg!(target_arch = "wasm32") {
-        return 1;
-    }
     asked.unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| (n.get() / 2).clamp(1, MAX_WORKERS))).max(1)
 }
 
@@ -253,8 +248,8 @@ mod tests {
     }
 
     #[test]
-    fn the_web_and_small_machines_get_a_sensible_count() {
-        assert_eq!(workers(Some(3)), if cfg!(target_arch = "wasm32") { 1 } else { 3 });
+    fn small_machines_get_a_sensible_count() {
+        assert_eq!(workers(Some(3)), 3);
         assert_eq!(workers(Some(0)), 1, "never none");
         let picked = workers(None);
         assert!((1..=MAX_WORKERS).contains(&picked), "{picked}");

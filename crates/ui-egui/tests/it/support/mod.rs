@@ -98,7 +98,7 @@ pub fn skip_without_glyphs(name: &str, language: &str, text: &str) -> bool {
     let chars: BTreeSet<char> = std::iter::once(text).chain(translations).flat_map(str::chars).filter(|c| !c.is_control()).collect();
     let cjk = theme::CjkPreference::for_language(language);
     let missing = [theme::CjkPreference::Default, cjk].into_iter().find_map(|cjk| {
-        let defs = theme::installed_font_definitions(cjk);
+        let defs = theme::font_definitions_for(cjk == theme::CjkPreference::SimplifiedChinese);
         let families: Vec<FontId> = defs.families.keys().map(|f| FontId::new(13.0, f.clone())).collect();
         let mut fonts = Fonts::new(TextOptions::default(), defs);
         chars.iter().copied().find(|c| families.iter().any(|id| !fonts.has_glyphs(id, &c.to_string())))

@@ -45,7 +45,6 @@ pub const TABLE: &[(&str, Class)] = &[
     ("ops", Class::Layer(2)),
     // L3 core services
     ("render", Class::Layer(3)),
-    ("prc-render", Class::Layer(3)),
     ("text", Class::Layer(3)),
     ("annot", Class::Layer(3)),
     ("forms", Class::Layer(3)),
@@ -68,7 +67,6 @@ pub const TABLE: &[(&str, Class)] = &[
     ("prepress", Class::Layer(4)),
     ("a11y", Class::Layer(4)),
     ("compare", Class::Layer(4)),
-    ("measure", Class::Layer(4)),
     ("search", Class::Layer(4)),
     ("print", Class::Layer(4)),
     ("media", Class::Layer(4)),
@@ -89,8 +87,6 @@ pub const TABLE: &[(&str, Class)] = &[
     // L8 apps + tooling
     ("pdfcraft", Class::Exempt),
     ("cli", Class::Exempt),
-    ("web", Class::Exempt),
-    ("ocr-worker", Class::Exempt),
     ("xtask", Class::Exempt),
 ];
 
@@ -357,7 +353,7 @@ mod tests {
 
     #[test]
     fn apps_exempt() {
-        for app in ["pdfcraft", "pdfcraft-cli", "pdfcraft-web", "pdfcraft-ocr-worker", "xtask"] {
+        for app in ["pdfcraft", "pdfcraft-cli", "xtask"] {
             assert!(check(&[c(app, &[("egui", Normal, false), ("pdfcraft-ui-egui", Normal, true)])]).is_empty());
         }
     }

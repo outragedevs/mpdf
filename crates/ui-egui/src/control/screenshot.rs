@@ -105,7 +105,7 @@ impl Control {
         host: &mut impl Host,
         region: Option<egui::Rect>,
         reply: Sender<Reply>,
-        since: web_time::Instant,
+        since: std::time::Instant,
     ) {
         if self.pending_screenshots() >= MAX_PENDING_SCREENSHOTS {
             let _ = reply.send(Err(format!("too many screenshots are already pending (limit {MAX_PENDING_SCREENSHOTS})")));

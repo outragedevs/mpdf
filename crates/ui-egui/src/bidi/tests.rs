@@ -275,42 +275,6 @@ fn file_names_are_laid_out_left_to_right() {
     assert_eq!(last.map(|(c, _)| *c), Some('f'), "the painted line ends in the extension");
 }
 
-/// Arabic/Kurdish labels get an explicit right-to-left paragraph, even when their first
-/// strong character is Latin. With English the same text stays left to right.
-#[test]
-fn arabic_ui_labels_use_an_explicit_paragraph_direction() {
-    if pdfcraft_fonts::ui_arabic_fonts().is_empty() {
-        return;
-    }
-    let previous = crate::i18n::current();
-    let ctx = egui::Context::default();
-    ctx.set_fonts(crate::theme::font_definitions());
-    let read = |lang: &str| {
-        crate::i18n::set_current(crate::i18n::Lang::from_code(lang).expect("registered language"));
-        let mut got = None;
-        ctx.run_ui(egui::RawInput::default(), |ui| {
-            let galley = layout_ui(ui, "PDF واحد", egui::FontId::proportional(13.0), egui::Color32::WHITE);
-            let positions: Vec<_> = galley.rows.iter().flat_map(|row| row.glyphs.iter().map(|g| (g.chr, g.pos.x))).collect();
-            got = Some((galley.job.direction, positions));
-        })
-        .drop_without_applying_deltas();
-        got.expect("one layout")
-    };
-    let (direction, positions) = read("ar");
-    crate::i18n::set_current(previous);
-    assert_eq!(direction, egui::epaint::text::TextDirection::RightToLeft);
-    let p = positions.iter().find(|(c, _)| *c == 'P').map(|(_, x)| *x).expect("a Latin P");
-    let rightmost_arabic = positions.iter().filter(|(c, _)| is_rtl_script(*c)).map(|(_, x)| *x).fold(f32::MIN, f32::max);
-    assert!(p > rightmost_arabic, "in an RTL paragraph the first Latin run is at the right: {positions:?}");
-
-    let (direction, positions) = read("en");
-    crate::i18n::set_current(previous);
-    assert_eq!(direction, egui::epaint::text::TextDirection::Auto);
-    let p = positions.iter().find(|(c, _)| *c == 'P').map(|(_, x)| *x).expect("a Latin P");
-    let leftmost_arabic = positions.iter().filter(|(c, _)| is_rtl_script(*c)).map(|(_, x)| *x).fold(f32::MAX, f32::min);
-    assert!(p < leftmost_arabic, "with English the Latin run stays at the left: {positions:?}");
-}
-
 #[test]
 fn single_line_with_its_own_direction() {
     assert!(matches!(visual_auto("Ada Lovelace"), Cow::Borrowed("Ada Lovelace")));

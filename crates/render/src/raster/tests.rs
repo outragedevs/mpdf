@@ -1,4 +1,3 @@
-#[cfg(not(target_arch = "wasm32"))]
 fn render_gate(page: usize, shared_generation: bool) -> super::RenderGate {
     let barrier = || std::sync::Arc::new(std::sync::Barrier::new(2));
     super::RenderGate {
@@ -11,13 +10,11 @@ fn render_gate(page: usize, shared_generation: bool) -> super::RenderGate {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 fn parse_gate() -> super::ParseGate {
     let barrier = || std::sync::Arc::new(std::sync::Barrier::new(2));
     super::ParseGate { entered: barrier(), release: barrier() }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 fn receive_before_deadline(pool: &RenderPool) -> RenderedPage {
     // Generous: a loaded CI machine runs many render tests at once.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
@@ -30,7 +27,6 @@ fn receive_before_deadline(pool: &RenderPool) -> RenderedPage {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn shared_parser_is_lazy_and_initializes_once_under_contention() {
     use std::sync::{Barrier, atomic::AtomicUsize};
@@ -61,7 +57,6 @@ fn shared_parser_is_lazy_and_initializes_once_under_contention() {
     assert!(pdfs.iter().all(|pdf| Arc::ptr_eq(pdf, &pdfs[0])));
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn initializer_panic_publishes_one_failure_and_wakes_waiters() {
     use std::sync::{Barrier, atomic::AtomicUsize};
@@ -99,7 +94,6 @@ fn initializer_panic_publishes_one_failure_and_wakes_waiters() {
 /// held until the end of the test, so a waiter that can't cancel waits forever and fails the
 /// guard however long it is, and a correct one returns as soon as its thread runs. Two
 /// seconds was too short for a busy FreeBSD VM in CI to start the threads (#1970).
-#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn waiting_worker_can_cancel_before_initializer_returns() {
     use std::{
@@ -154,7 +148,6 @@ fn waiting_worker_can_cancel_before_initializer_returns() {
     assert!(initializer.join().unwrap().unwrap().is_some());
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn a_retired_pool_counts_its_threads_until_they_exit() {
     // Idle: its thread leaves as soon as the pool is gone.
@@ -179,7 +172,6 @@ fn a_retired_pool_counts_its_threads_until_they_exit() {
     assert_eq!(busy.running(), 0, "and the thread exits when it returns");
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn a_pool_without_replacements_never_runs_a_second_thread() {
     // The watchdog gives up on a render stuck in one long step; with no replacement, the
@@ -206,7 +198,6 @@ fn a_pool_without_replacements_never_runs_a_second_thread() {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn page_panic_retires_shared_generation_and_healthy_pages_use_private_parsers() {
     let pool = RenderPool::new(Arc::new(ONE_PAGE_TWICE.to_vec()), 3, RenderConfig::default());
@@ -236,7 +227,6 @@ fn page_panic_retires_shared_generation_and_healthy_pages_use_private_parsers() 
     assert_eq!(pool.shared.parses.load(Ordering::Relaxed), before, "a failed page does not trigger repeated parsing");
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn results_queued_before_invalidation_are_retried_privately() {
     let pool = RenderPool::new(Arc::new(ONE_PAGE.to_vec()), 1, RenderConfig::default());
@@ -251,7 +241,6 @@ fn results_queued_before_invalidation_are_retried_privately() {
     assert_eq!(pool.shared.parses.load(Ordering::Relaxed), 2);
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn a_slow_parse_is_not_a_timeout_and_its_pages_render() {
     use std::time::Duration;
@@ -295,7 +284,6 @@ fn a_slow_parse_is_not_a_timeout_and_its_pages_render() {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn shared_timeouts_retry_healthy_pages_privately_before_blacklisting() {
     use std::time::Duration;
@@ -343,7 +331,6 @@ fn shared_timeouts_retry_healthy_pages_privately_before_blacklisting() {
     assert!(lock(&pool._workers).len() <= 4, "the existing replacement cap is unchanged");
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn exhausted_private_retry_budget_reports_pending_and_future_requests() {
     use std::time::Duration;
@@ -385,7 +372,6 @@ fn exhausted_private_retry_budget_reports_pending_and_future_requests() {
     assert!(pool.try_recv().is_none());
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn a_failed_page_stays_refused_at_every_scale_and_generation_but_other_pages_render() {
     let pool = RenderPool::new(Arc::new(ONE_PAGE_TWICE.to_vec()), 1, RenderConfig::default());
@@ -404,7 +390,6 @@ fn a_failed_page_stays_refused_at_every_scale_and_generation_but_other_pages_ren
     assert!(rendered.error.is_none(), "another page still renders: {:?}", rendered.error);
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn replacing_a_request_during_initialization_skips_its_obsolete_render() {
     use std::time::Duration;
@@ -426,7 +411,6 @@ fn replacing_a_request_during_initialization_skips_its_obsolete_render() {
     assert_eq!(pool.shared.render_started.load(Ordering::Relaxed), 1, "obsolete page was skipped before rendering");
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn idle_and_skipped_workers_release_source_without_parsing() {
     for skipped in [false, true] {
@@ -454,7 +438,6 @@ fn idle_and_skipped_workers_release_source_without_parsing() {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn worker_reuses_parser_and_releases_source_after_rendering() {
     let bytes = Arc::new(ONE_PAGE.to_vec());
@@ -1323,7 +1306,6 @@ fn a_request_being_rendered_is_not_rendered_again() {
     assert_eq!(pool.shared.render_started.load(Ordering::Relaxed), 2, "each page rendered once");
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn replacing_an_in_flight_request_does_not_delay_the_replacement() {
     use super::*;
@@ -1358,7 +1340,6 @@ fn replacing_an_in_flight_request_does_not_delay_the_replacement() {
 
 /// A request cancelled while its worker waited for the shared parse must not leave that
 /// worker unable to render: the abort is not a parse result.
-#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn a_request_cancelled_while_waiting_for_the_parse_leaves_its_worker_usable() {
     use super::*;
@@ -1387,7 +1368,6 @@ fn a_request_cancelled_while_waiting_for_the_parse_leaves_its_worker_usable() {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 fn check_cancelled_parse_request_requeue(renew_before_abort: bool) {
     use super::*;
     use std::{sync::mpsc, time::Duration};
@@ -1431,19 +1411,16 @@ fn check_cancelled_parse_request_requeue(renew_before_abort: bool) {
     assert!(page.text.is_some(), "the exact cancelled text request completed");
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn cancelled_parse_request_can_be_requested_again() {
     check_cancelled_parse_request_requeue(false);
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn cancelled_parse_request_renewed_before_abort_is_requeued() {
     check_cancelled_parse_request_requeue(true);
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn request_removed_before_busy_publication_skips_parser_acquisition() {
     use std::{sync::mpsc, time::Duration};
@@ -1896,7 +1873,6 @@ fn renders_a_blue_rectangle() {
     assert_eq!(px(80, 5), &[255, 255, 255, 255]);
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn page_pixels_are_invariant_to_render_worker_count() {
     let blue = "0 0 1 rg 10 10 30 20 re f";
@@ -4234,7 +4210,6 @@ fn dictionaries_nested_without_keys_are_read_up_to_the_nesting_cap() {
 /// format (`{:?}`) the deepest nesting it admits, of arrays, dictionaries, both and
 /// dictionaries without keys, on a 512 KiB thread in a debug build. Measured when this was
 /// written (macOS arm64, dev profile): at most about 100 KiB, for `{:?}` of 128 dictionaries.
-#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn nesting_at_the_cap_fits_a_512_kib_stack() {
     use hayro_syntax::object::{FromBytes, Object};
@@ -9211,7 +9186,6 @@ trailer << /Root 1 0 R >>
 /// the document's config carries reading colours: a preview's job is fidelity to the
 /// printout, which is imposed from the uncoloured document. Covers both render paths —
 /// the inline `PageRenderer` and a pool worker.
-#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn print_preview_requests_render_with_reading_colors_off() {
     let content = "0 0 0 rg 10 10 30 20 re f";
@@ -10731,8 +10705,7 @@ mod isolated_cmyk_groups;
 ///
 /// And a later header for the same object number replaces the stand-in, so `N 0 R` cannot be left
 /// pointing at a body the exact key no longer names.
-#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
-#[cfg_attr(not(target_arch = "wasm32"), test)]
+#[test]
 fn a_rebuilt_tables_generation_0_stand_in_is_not_a_second_object() {
     // No table, no `startxref`, and no readable page tree: the pages are recovered by looking for
     // objects that are pages, which is where a doubled object shows up as a doubled page.
@@ -10777,8 +10750,7 @@ fn a_rebuilt_tables_generation_0_stand_in_is_not_a_second_object() {
 /// already files objects found in object streams under generation 0 -- so the object number is
 /// what identifies one. A readable generation that simply is not the one referenced
 /// (`3 99999 obj`) was lost the same way, and is covered here too.
-#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
-#[cfg_attr(not(target_arch = "wasm32"), test)]
+#[test]
 fn a_rebuilt_table_finds_an_object_whose_header_names_another_generation() {
     for generation in [
         // The generation the reference names, which always worked.
@@ -11025,146 +10997,6 @@ fn test_clip_only_text_raster_preserves_clipping_without_painting() {
     let pixels = p.rgba.as_chunks::<4>().0;
     assert!(pixels.contains(&[0, 0, 255, 255]), "fill shows through the 7 Tr clip");
     assert!(pixels.contains(&white), "the clip is text-shaped, not the whole page");
-}
-
-#[cfg(target_os = "windows")]
-mod gbk_glyphs;
-
-/// Chinese and Korean CID fonts that aren't embedded (Adobe-CNS1 `MSung-Light`, Adobe-GB1
-/// `STSong-Light`, Adobe-Korea1 `HYGoThic-Medium`; Acrobat also writes Japanese `KozGoPr6N`
-/// text boxes without the font) drew nothing, because craft-fonts has only Japanese faces.
-/// They now draw in a face already installed on the machine, read at runtime. A machine
-/// without such a face draws nothing, as before, so each check is skipped there.
-#[test]
-fn non_embedded_chinese_and_korean_cid_fonts_draw_with_an_installed_face() {
-    use hayro::hayro_interpret::font::FallbackFontQuery;
-    use hayro::hayro_interpret::hayro_cmap::CharacterCollection;
-    // (base font, collection, ordering, encoding, encoded text, descendant subtype)
-    let cases = [
-        ("MSung-Light", CidFamily::AdobeCNS1, "CNS1", "UniCNS-UCS2-H", "7E419AD45B57", "CIDFontType0"), // 繁體字
-        ("STSong-Light", CidFamily::AdobeGB1, "GB1", "UniGB-UCS2-H", "72698D448DF7", "CIDFontType0"),   // 物资跷
-        ("HYGoThic-Medium", CidFamily::AdobeKorea1, "Korea1", "UniKS-UCS2-H", "D55CAE00", "CIDFontType0"), // 한글
-        // The real Windows book uses non-embedded TrueType CID fonts and a legacy GBK CMap,
-        // without ToUnicode. These bytes encode 中文; they are not Unicode code points.
-        ("SimSun", CidFamily::AdobeGB1, "GB1", "GBK-EUC-H", "D6D0CEC4", "CIDFontType2"),
-        ("SimHei", CidFamily::AdobeGB1, "GB1", "GBK-EUC-H", "D6D0CEC4", "CIDFontType2"),
-        ("KaiTi", CidFamily::AdobeGB1, "GB1", "GBK-EUC-H", "D6D0CEC4", "CIDFontType2"),
-        ("FangSong", CidFamily::AdobeGB1, "GB1", "GBK-EUC-H", "D6D0CEC4", "CIDFontType2"),
-        ("ABCDEF+FZSSK--GBK1-0", CidFamily::AdobeGB1, "GB1", "GBK-EUC-H", "D6D0CEC4", "CIDFontType2"),
-        ("ABCDEF+FZHTK--GBK1-0", CidFamily::AdobeGB1, "GB1", "GBK-EUC-H", "D6D0CEC4", "CIDFontType2"),
-        ("ABCDEF+FZKTK--GBK1-0", CidFamily::AdobeGB1, "GB1", "GBK-EUC-H", "D6D0CEC4", "CIDFontType2"),
-        ("ABCDEF+FZFSK--GBK1-0", CidFamily::AdobeGB1, "GB1", "GBK-EUC-H", "D6D0CEC4", "CIDFontType2"),
-    ];
-    for (base_font, family, ordering, encoding, code, subtype) in cases {
-        let query = FontQuery::Fallback(FallbackFontQuery {
-            post_script_name: Some(base_font.into()),
-            character_collection: Some(CharacterCollection { family, supplement: 2 }),
-            ..FallbackFontQuery::default()
-        });
-        if super::system_fallback(&query).is_none() {
-            eprintln!("no installed face for {base_font} (or PDFCRAFT_SYSTEM_FONTS=0): skipped");
-            continue;
-        }
-        let content = format!("BT /F1 40 Tf 5 15 Td <{code}> Tj ET");
-        let pdf = format!(
-            "%PDF-1.7
-1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj
-2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj
-3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 200 60] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >> endobj
-4 0 obj << /Length {} >> stream
-{content}
-endstream endobj
-5 0 obj << /Type /Font /Subtype /Type0 /BaseFont /{base_font} /Encoding /{encoding} /DescendantFonts [6 0 R] >> endobj
-6 0 obj << /Type /Font /Subtype /{subtype} /BaseFont /{base_font} /CIDSystemInfo << /Registry (Adobe) /Ordering ({ordering}) /Supplement 2 >>
-  /FontDescriptor 7 0 R /DW 1000 >> endobj
-7 0 obj << /Type /FontDescriptor /FontName /{base_font} /Flags 6 /FontBBox [0 -141 1000 859] /ItalicAngle 0 /Ascent 859 /Descent -141 /CapHeight 700 /StemV 80 >> endobj
-trailer << /Root 1 0 R >>
-%%EOF",
-            content.len()
-        );
-        let pdf = Arc::new(pdf.into_bytes());
-        let ink = |config: RenderConfig| {
-            let mut r = PageRenderer::new(pdf.clone(), config);
-            let p = r.render(RenderRequest { page: 0, kind: RequestKind::Pixels, tile: None, scale: 1.0, tag: 0, ..Default::default() });
-            assert!(p.error.is_none(), "{base_font}: {:?}", p.error);
-            p.rgba.as_chunks::<4>().0.iter().filter(|c| c[0] < 128).count()
-        };
-        // Two to four glyphs at 40 pt cover several hundred dark pixels; a blank run has none.
-        let shown = ink(RenderConfig { system_fonts: true, ..RenderConfig::default() });
-        assert!(shown > 300, "{base_font}: the text is drawn ({shown} dark pixels)");
-        // Off by default: exports, printing and OCR render without an installed font, so
-        // nothing drawn with one can be saved (licences.md; docs/development.md "Fonts and attribution").
-        let saved = ink(RenderConfig::default());
-        assert!(saved < 50, "{base_font}: not drawn without system_fonts ({saved} dark pixels)");
-        if encoding == "GBK-EUC-H" {
-            #[cfg(target_os = "windows")]
-            gbk_glyphs::assert_expected_glyphs(&pdf, base_font);
-            let mut renderer = PageRenderer::new(pdf, RenderConfig { system_fonts: true, ..Default::default() });
-            let text = renderer.render(RenderRequest { page: 0, kind: RequestKind::Text, ..Default::default() });
-            assert!(text.error.is_none(), "{base_font}: {:?}", text.error);
-            assert_eq!(text.text.unwrap().plain_text().trim(), "中文", "the fallback preserves GBK text mapping");
-        }
-    }
-}
-
-/// Print preview must match output even after the same worker cached an installed face.
-/// Switching back to the viewer must not retain the print resolver's missing-font result.
-#[cfg(not(target_arch = "wasm32"))]
-#[test]
-fn print_preview_excludes_installed_fonts_without_poisoning_viewer_cache() {
-    use hayro::hayro_interpret::font::FallbackFontQuery;
-    use hayro::hayro_interpret::hayro_cmap::CharacterCollection;
-    let query = FontQuery::Fallback(FallbackFontQuery {
-        post_script_name: Some("SimSun".into()),
-        character_collection: Some(CharacterCollection { family: CidFamily::AdobeGB1, supplement: 2 }),
-        ..Default::default()
-    });
-    if super::system_fallback(&query).is_none() {
-        eprintln!("no installed GB1 face (or PDFCRAFT_SYSTEM_FONTS=0): skipped");
-        return;
-    }
-    let content = "BT /F1 40 Tf 5 15 Td <D6D0CEC4> Tj ET";
-    let bytes = Arc::new(format!(
-        "%PDF-1.7\n\
-         1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n\
-         2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n\
-         3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 120 60] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >> endobj\n\
-         4 0 obj << /Length {} >> stream\n{content}\nendstream endobj\n\
-         5 0 obj << /Type /Font /Subtype /Type0 /BaseFont /SimSun /Encoding /GBK-EUC-H /DescendantFonts [6 0 R] >> endobj\n\
-         6 0 obj << /Type /Font /Subtype /CIDFontType2 /BaseFont /SimSun /CIDSystemInfo << /Registry (Adobe) /Ordering (GB1) /Supplement 2 >> /FontDescriptor 7 0 R /DW 1000 >> endobj\n\
-         7 0 obj << /Type /FontDescriptor /FontName /SimSun /Flags 6 /FontBBox [0 -141 1000 859] /ItalicAngle 0 /Ascent 859 /Descent -141 /CapHeight 700 /StemV 80 >> endobj\n\
-         trailer << /Root 1 0 R >>\n%%EOF", content.len()
-    ).into_bytes());
-    let config = RenderConfig::default().on_screen();
-    let mut inline = PageRenderer::new(bytes.clone(), config.clone());
-    let mut output = PageRenderer::new(bytes.clone(), RenderConfig::default());
-    let pool = RenderPool::new(bytes, 1, config);
-    for tile in [None, Some(Tile { x: 0, y: 0, w: 120, h: 60 })] {
-        // Cover both directions with a warm worker cache, including other caller tag bits.
-        for tag in [PRINT_TAG | 1, 2, PRINT_TAG | 3, 4] {
-            let req = RenderRequest { page: 0, scale: 1.0, tile, tag, ..Default::default() };
-            let truth = output.render(req);
-            assert!(truth.error.is_none(), "{:?}", truth.error);
-            pool.set_queue(vec![req]);
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-            let worker = loop {
-                if let Some(page) = pool.try_recv() {
-                    break page;
-                }
-                assert!(std::time::Instant::now() < deadline, "print-preview worker timed out");
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            };
-            for page in [inline.render(req), worker] {
-                assert!(page.error.is_none(), "{:?}", page.error);
-                if tag & PRINT_TAG != 0 {
-                    assert_eq!(page.rgba, truth.rgba, "print preview must match output, tile={tile:?}");
-                } else {
-                    let ink = page.rgba.as_chunks::<4>().0.iter().filter(|c| c[0] < 128).count();
-                    assert!(ink > 300, "viewer still draws installed Chinese glyphs: {ink}");
-                }
-            }
-        }
-    }
 }
 
 /// A malformed token in a content stream used to end the stream there, so the renderer, text

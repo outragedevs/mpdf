@@ -26,7 +26,6 @@ thread_local! { static HOST:RefCell<Option<(Sender<InteractiveEvent>,usize)>>=co
 pub(crate) fn has_host() -> bool {
     HOST.with(|h| h.borrow().is_some())
 }
-#[cfg(not(target_arch = "wasm32"))]
 /// Install or clear the worker-local prompt channel and reset the per-invocation prompt budget.
 pub(crate) fn set_host(host: Option<Sender<InteractiveEvent>>) {
     HOST.with(|h| *h.borrow_mut() = host.map(|h| (h, 0)));

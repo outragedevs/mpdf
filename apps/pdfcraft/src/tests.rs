@@ -130,15 +130,8 @@ fn opengl_is_the_fallback_unless_a_renderer_was_chosen() {
     assert!(!retry_with_gl(RendererChoice::Wgpu, false));
     assert!(!retry_with_gl(RendererChoice::Gl, false));
     // Each run states its renderer rather than relying on eframe's default.
-    assert_eq!(native_options(false, false, eframe::Renderer::Wgpu, true, eframe::egui_wgpu::PartialRepaint::Off).renderer, eframe::Renderer::Wgpu);
-    assert_eq!(native_options(false, false, eframe::Renderer::Glow, true, eframe::egui_wgpu::PartialRepaint::Off).renderer, eframe::Renderer::Glow);
-}
-
-#[test]
-fn the_desktop_frame_is_turned_off_only_when_the_app_draws_one() {
-    use super::native_options;
-    assert_eq!(native_options(false, false, eframe::Renderer::Glow, true, eframe::egui_wgpu::PartialRepaint::Off).viewport.decorations, None);
-    assert_eq!(native_options(false, true, eframe::Renderer::Glow, true, eframe::egui_wgpu::PartialRepaint::Off).viewport.decorations, Some(false));
+    assert_eq!(native_options(false, eframe::Renderer::Wgpu, true, eframe::egui_wgpu::PartialRepaint::Off).renderer, eframe::Renderer::Wgpu);
+    assert_eq!(native_options(false, eframe::Renderer::Glow, true, eframe::egui_wgpu::PartialRepaint::Off).renderer, eframe::Renderer::Glow);
 }
 
 #[test]
@@ -148,7 +141,7 @@ fn the_window_and_windows_taskbar_icons_load_from_the_bundled_png() {
     assert_eq!(icon.rgba.len(), (icon.width as usize) * (icon.height as usize) * 4);
     #[cfg(not(target_os = "windows"))]
     assert_eq!(
-        super::native_options(false, false, eframe::Renderer::Glow, true, eframe::egui_wgpu::PartialRepaint::Off).viewport.icon.as_deref(),
+        super::native_options(false, eframe::Renderer::Glow, true, eframe::egui_wgpu::PartialRepaint::Off).viewport.icon.as_deref(),
         Some(&icon)
     );
     #[cfg(target_os = "windows")]
@@ -156,7 +149,7 @@ fn the_window_and_windows_taskbar_icons_load_from_the_bundled_png() {
         // None would load eframe's default icon; only the explicit empty sentinel prevents
         // its first-frame setter from overwriting our full-resolution ICON_BIG.
         for renderer in [eframe::Renderer::Glow, eframe::Renderer::Wgpu] {
-            let viewport = super::native_options(false, false, renderer, true, eframe::egui_wgpu::PartialRepaint::Off).viewport;
+            let viewport = super::native_options(false, renderer, true, eframe::egui_wgpu::PartialRepaint::Off).viewport;
             assert_eq!(viewport.icon.as_deref(), Some(&egui::IconData::default()));
         }
         assert_eq!((icon.width, icon.height), (256, 256));
@@ -246,14 +239,14 @@ fn the_software_flag_is_read_from_settings_as_eframe_writes_them() {
 fn a_software_start_turns_dithering_off_at_the_next_start() {
     use pdfcraft_ui_egui::effects::ReducedEffects;
     for renderer in [eframe::Renderer::Wgpu, eframe::Renderer::Glow] {
-        assert!(!super::native_options(false, false, renderer, false, eframe::egui_wgpu::PartialRepaint::Off).dithering, "{renderer:?}");
-        assert!(super::native_options(false, false, renderer, true, eframe::egui_wgpu::PartialRepaint::Off).dithering, "{renderer:?}");
+        assert!(!super::native_options(false, renderer, false, eframe::egui_wgpu::PartialRepaint::Off).dithering, "{renderer:?}");
+        assert!(super::native_options(false, renderer, true, eframe::egui_wgpu::PartialRepaint::Off).dithering, "{renderer:?}");
     }
     use eframe::egui_wgpu::PartialRepaint;
     assert_eq!(super::partial_repaint(ReducedEffects::Auto), PartialRepaint::SoftwareAdapters, "egui checks the adapter");
     assert_eq!(super::partial_repaint(ReducedEffects::On), PartialRepaint::Always);
     assert_eq!(super::partial_repaint(ReducedEffects::Off), PartialRepaint::Off);
-    let native = super::native_options(false, false, eframe::Renderer::Wgpu, false, PartialRepaint::SoftwareAdapters);
+    let native = super::native_options(false, eframe::Renderer::Wgpu, false, PartialRepaint::SoftwareAdapters);
     assert_eq!(native.wgpu_options.partial_repaint, PartialRepaint::SoftwareAdapters);
     assert_eq!(super::reduced_effects_choice(Some("1")), ReducedEffects::On);
     assert_eq!(super::reduced_effects_choice(Some("0")), ReducedEffects::Off);
@@ -424,7 +417,7 @@ fn a_gpu_error_while_a_window_is_set_up_is_returned_not_a_panic() {
     // than the device allows.
     use eframe::wgpu;
     let _gpu = gpu();
-    let native = super::native_options(false, false, eframe::Renderer::Wgpu, true, eframe::egui_wgpu::PartialRepaint::Off);
+    let native = super::native_options(false, eframe::Renderer::Wgpu, true, eframe::egui_wgpu::PartialRepaint::Off);
     let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) = &native.wgpu_options.wgpu_setup else { panic!("default setup creates its own instance") };
     let instance = pollster::block_on(native.wgpu_options.wgpu_setup.new_instance());
     let options = wgpu::RequestAdapterOptions { power_preference: setup.power_preference, ..Default::default() };
@@ -485,7 +478,7 @@ fn vendor_provenance_egui_wgpu_catch_errors_identity() {
 fn pipeline_creation_error_is_returned_and_device_remains_usable() {
     use eframe::{egui_wgpu, wgpu};
     let _gpu = gpu();
-    let mut native = super::native_options(false, false, eframe::Renderer::Wgpu, true, eframe::egui_wgpu::PartialRepaint::Off);
+    let mut native = super::native_options(false, eframe::Renderer::Wgpu, true, eframe::egui_wgpu::PartialRepaint::Off);
     let egui_wgpu::WgpuSetup::CreateNew(setup) = &native.wgpu_options.wgpu_setup else { panic!("default setup creates its own instance") };
     let instance = pollster::block_on(native.wgpu_options.wgpu_setup.new_instance());
     let options = wgpu::RequestAdapterOptions { power_preference: setup.power_preference, ..Default::default() };
@@ -563,17 +556,17 @@ fn panel(pci: (u32, u32)) -> super::DisplayGpu {
 #[test]
 fn pick_adapter_prefers_the_gpu_driving_the_monitors() {
     // A desktop whose monitors are all on the discrete GPU: the integrated one shows black.
-    assert_eq!(super::pick_adapter(&adapters(), &[monitor(NVIDIA)], None), Some(0));
+    assert_eq!(super::pick_adapter(&adapters(), &[monitor(NVIDIA)]), Some(0));
     // Issue #378: the same on Windows, where the Ryzen integrated GPU without a monitor crashed
     // the display driver. Windows also says which display is the primary one.
-    assert_eq!(super::pick_adapter(&adapters(), &[panel(NVIDIA)], None), Some(0));
+    assert_eq!(super::pick_adapter(&adapters(), &[panel(NVIDIA)]), Some(0));
 }
 
 #[test]
 fn pick_adapter_prefers_the_gpu_driving_the_primary_display() {
     // A Windows desktop with a monitor on each GPU: the window opens on the primary display.
-    assert_eq!(super::pick_adapter(&adapters(), &[monitor(AMD_IGPU), panel(NVIDIA)], None), Some(0));
-    assert_eq!(super::pick_adapter(&adapters(), &[panel(AMD_IGPU), monitor(NVIDIA)], None), Some(1));
+    assert_eq!(super::pick_adapter(&adapters(), &[monitor(AMD_IGPU), panel(NVIDIA)]), Some(0));
+    assert_eq!(super::pick_adapter(&adapters(), &[panel(AMD_IGPU), monitor(NVIDIA)]), Some(1));
 }
 
 #[test]
@@ -605,10 +598,10 @@ fn windows_display_gpus_lists_pci_gpus_with_a_monitor() {
 #[test]
 fn pick_adapter_keeps_the_integrated_gpu_on_hybrid_laptops() {
     // Issue #8: the panel is on the integrated GPU, an external monitor on the discrete one.
-    assert_eq!(super::pick_adapter(&adapters(), &[monitor(NVIDIA), panel(AMD_IGPU)], None), Some(1));
-    assert_eq!(super::pick_adapter(&adapters(), &[panel(AMD_IGPU), monitor(NVIDIA)], None), Some(1));
-    assert_eq!(super::pick_adapter(&adapters(), &[panel(AMD_IGPU)], None), Some(1));
-    assert_eq!(super::pick_adapter(&adapters(), &[monitor(AMD_IGPU)], None), Some(1));
+    assert_eq!(super::pick_adapter(&adapters(), &[monitor(NVIDIA), panel(AMD_IGPU)]), Some(1));
+    assert_eq!(super::pick_adapter(&adapters(), &[panel(AMD_IGPU), monitor(NVIDIA)]), Some(1));
+    assert_eq!(super::pick_adapter(&adapters(), &[panel(AMD_IGPU)]), Some(1));
+    assert_eq!(super::pick_adapter(&adapters(), &[monitor(AMD_IGPU)]), Some(1));
 }
 
 #[test]
@@ -616,79 +609,17 @@ fn pick_adapter_prefers_the_discrete_gpu_on_desktops_with_a_monitor_on_each() {
     // Issue #445: one monitor on the Intel iGPU, one on the NVIDIA card, no built-in panel.
     use eframe::wgpu::DeviceType;
     let desktop = [(INTEL_IGPU.0, INTEL_IGPU.1, DeviceType::IntegratedGpu), (NVIDIA.0, NVIDIA.1, DeviceType::DiscreteGpu), (0, 0, DeviceType::Cpu)];
-    assert_eq!(super::pick_adapter(&desktop, &[monitor(INTEL_IGPU), monitor(NVIDIA)], None), Some(1));
-    assert_eq!(super::pick_adapter(&desktop, &[monitor(NVIDIA), monitor(INTEL_IGPU)], None), Some(1));
+    assert_eq!(super::pick_adapter(&desktop, &[monitor(INTEL_IGPU), monitor(NVIDIA)]), Some(1));
+    assert_eq!(super::pick_adapter(&desktop, &[monitor(NVIDIA), monitor(INTEL_IGPU)]), Some(1));
     // A GPU driving no display still loses to one that does.
-    assert_eq!(super::pick_adapter(&adapters(), &[monitor(AMD_IGPU), monitor(INTEL_IGPU)], None), Some(1));
-}
-
-#[test]
-fn pick_adapter_prefers_the_gpu_the_compositor_draws_with() {
-    // A hybrid laptop whose Wayland compositor runs on the discrete GPU (Hyprland with
-    // `AQ_DRM_DEVICES` naming it first): the integrated GPU drives the built-in panel, yet the
-    // compositor shows nothing it draws, and reports no error either.
-    assert_eq!(super::pick_adapter(&adapters(), &[panel(AMD_IGPU)], Some(NVIDIA)), Some(0));
-    assert_eq!(super::pick_adapter(&adapters(), &[panel(AMD_IGPU), monitor(NVIDIA)], Some(NVIDIA)), Some(0));
-    // The usual hybrid laptop, with the compositor on the integrated GPU: as before (#8).
-    assert_eq!(super::pick_adapter(&adapters(), &[panel(AMD_IGPU), monitor(NVIDIA)], Some(AMD_IGPU)), Some(1));
-    // No GPU drives a display as far as sysfs says (a container), but the compositor knows.
-    assert_eq!(super::pick_adapter(&adapters(), &[], Some(NVIDIA)), Some(0));
-    // A compositor GPU no adapter matches (a virtual one) leaves the displays in charge.
-    assert_eq!(super::pick_adapter(&adapters(), &[panel(AMD_IGPU)], Some((0x1af4, 0x1050))), Some(1));
+    assert_eq!(super::pick_adapter(&adapters(), &[monitor(AMD_IGPU), monitor(INTEL_IGPU)]), Some(1));
 }
 
 #[test]
 fn pick_adapter_falls_back_to_low_power_without_a_match() {
-    assert_eq!(super::pick_adapter(&adapters(), &[monitor((0x8086, 0x1234))], None), Some(1));
-    assert_eq!(super::pick_adapter(&adapters(), &[monitor((0x8086, 0x1234)), monitor((0x8086, 0x5678))], None), Some(1));
-    assert_eq!(super::pick_adapter(&[], &[monitor(NVIDIA)], None), None);
-}
-
-#[test]
-fn internal_panels_are_edp_lvds_and_dsi_connectors() {
-    for name in ["eDP-1", "LVDS-1", "DSI-1"] {
-        assert!(super::is_internal_panel(name), "{name}");
-    }
-    for name in ["DP-3", "HDMI-A-1", "DVI-D-1", "VGA-1", "Writeback-1", ""] {
-        assert!(!super::is_internal_panel(name), "{name}");
-    }
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-fn linux_display_gpus_reads_connected_connectors() -> std::io::Result<()> {
-    let dir = std::env::temp_dir().join(format!("pdfcraft-drm-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    let card = |name: &str, (vendor, device): (u32, u32)| -> std::io::Result<()> {
-        std::fs::create_dir_all(dir.join(name).join("device"))?;
-        std::fs::write(dir.join(name).join("device/vendor"), format!("{vendor:#06x}\n"))?;
-        std::fs::write(dir.join(name).join("device/device"), format!("{device:#06x}\n"))
-    };
-    let connector = |name: &str, status: &str| -> std::io::Result<()> {
-        std::fs::create_dir_all(dir.join(name))?;
-        std::fs::write(dir.join(name).join("status"), format!("{status}\n"))
-    };
-    card("card1", NVIDIA)?;
-    card("card2", AMD_IGPU)?;
-    connector("card1-DP-3", "connected")?;
-    connector("card1-DP-4", "connected")?;
-    connector("card2-HDMI-A-1", "disconnected")?;
-    connector("card2-Writeback-1", "unknown")?;
-    let desktop = super::linux_display_gpus(&dir);
-    // Issue #445: a monitor on the integrated GPU too, still no built-in panel.
-    connector("card2-HDMI-A-1", "connected")?;
-    let mut both = super::linux_display_gpus(&dir);
-    // A hybrid laptop: the integrated GPU drives the built-in panel as well.
-    connector("card2-eDP-1", "connected")?;
-    let mut laptop = super::linux_display_gpus(&dir);
-    std::fs::remove_dir_all(&dir)?;
-    assert_eq!(desktop, vec![monitor(NVIDIA)]);
-    both.sort_by_key(|g| g.pci);
-    assert_eq!(both, vec![monitor(AMD_IGPU), monitor(NVIDIA)]);
-    laptop.sort_by_key(|g| g.pci);
-    assert_eq!(laptop, vec![panel(AMD_IGPU), monitor(NVIDIA)]);
-    assert!(super::linux_display_gpus(std::path::Path::new("/nonexistent/drm")).is_empty());
-    Ok(())
+    assert_eq!(super::pick_adapter(&adapters(), &[monitor((0x8086, 0x1234))]), Some(1));
+    assert_eq!(super::pick_adapter(&adapters(), &[monitor((0x8086, 0x1234)), monitor((0x8086, 0x5678))]), Some(1));
+    assert_eq!(super::pick_adapter(&[], &[monitor(NVIDIA)]), None);
 }
 
 /// A fresh folder per call: tests run in parallel.
@@ -797,38 +728,6 @@ fn writing_the_control_file_looks_up_the_users_sid_once() {
     assert_eq!(sid_lookups_on_this_thread().saturating_sub(before), 1, "whoami runs once per control file");
     assert_eq!(written(&dir).0["token"].as_str(), Some("t0ken"));
     let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// X11 startup notification and docks match a window to its launcher by `StartupWMClass`,
-/// so it has to be the class the window carries: the app id, on Wayland and X11 alike.
-#[test]
-fn the_desktop_entry_names_the_window_class() {
-    let entry = include_str!("../../../packaging/linux/ai.storyteller.pdfcraft.desktop");
-    let class = entry.lines().find_map(|line| line.strip_prefix("StartupWMClass="));
-    assert_eq!(class, Some(super::APP_ID));
-}
-
-/// Both flatpak manifests build with the craft-i18n commit `craft-i18n.rev` pins: CI and
-/// releases read the file, and the manifests have to name the commit themselves. The pin may
-/// have a trailing newline or CRLF (a Windows checkout), so it is trimmed, as every reader does.
-#[test]
-fn the_flatpak_manifests_pin_the_craft_i18n_rev() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let rev = std::fs::read_to_string(root.join("craft-i18n.rev")).unwrap();
-    let rev = rev.trim();
-    assert!(rev.len() == 40 && rev.bytes().all(|b| b.is_ascii_hexdigit()), "craft-i18n.rev holds one full SHA: {rev:?}");
-    for manifest in ["ai.storyteller.pdfcraft.yml", "ai.storyteller.pdfcraft.bundle.yml"] {
-        let text = std::fs::read_to_string(root.join("packaging/linux/flatpak").join(manifest)).unwrap();
-        let source =
-            text.split("url: https://github.com/storytold/craft-i18n").nth(1).unwrap_or_else(|| panic!("{manifest}: a craft-i18n git source"));
-        let source = source.split("- type:").next().unwrap_or(source);
-        let commit = source
-            .lines()
-            .find_map(|l| l.trim().strip_prefix("commit:"))
-            .unwrap_or_else(|| panic!("{manifest}: the craft-i18n source pins a commit"));
-        assert_eq!(commit.trim().trim_matches(['\'', '"']), rev, "{manifest}");
-        assert!(text.contains("CRAFT_I18N_DIR: /run/build/pdfcraft/craft-i18n"), "{manifest}: the build names the catalogs");
-    }
 }
 
 // Regression test for #246: `eprintln!` panics when standard error is a broken pipe (a GUI

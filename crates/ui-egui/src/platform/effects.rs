@@ -12,7 +12,7 @@
 //!
 //! The desktop app decides: it tells the app which adapter draws and applies an override from
 //! `PDFCRAFT_REDUCED_EFFECTS` ([`ReducedEffects::from_env`]). Nothing here reads the
-//! environment, so tests, screenshots and the web build never change behaviour by themselves.
+//! environment, so tests and screenshots never change behaviour by themselves.
 //! None of this is saved except which adapter the last start drew on ([`KEY`]): egui's
 //! dithering is fixed before the adapter is known, so the next start turns it off from that
 //! ([`ReducedEffects::dithering_at_start`]).
@@ -23,7 +23,7 @@
 //! ([`FrameCap`], [`DEFAULT_MAX_FPS`] unless `PDFCRAFT_MAX_FPS` says otherwise): input that
 //! arrives meanwhile waits in the system's queue and is handled in the next frame.
 
-use web_time::{Duration, Instant};
+use std::time::{Duration, Instant};
 
 /// Whether effects are reduced: decided by the adapter, or forced either way.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -128,7 +128,7 @@ pub fn software_render_threads(cores: usize) -> usize {
 }
 
 /// The shortest time between two frames while effects are reduced. Only the desktop app installs
-/// one ([`Effects::frame_cap`]): tests, screenshots and the web build never wait.
+/// one ([`Effects::frame_cap`]): tests and screenshots never wait.
 #[derive(Debug, Clone)]
 pub struct FrameCap {
     interval: Duration,

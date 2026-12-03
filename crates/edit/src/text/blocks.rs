@@ -393,7 +393,7 @@ pub fn clear_block(doc: &mut Document, page: usize, block: usize) -> Result<(), 
 }
 
 /// The paragraphs on a page as a reader sees them, including text drawn by form XObjects
-/// (Export to Word, HTML and RTF). Read-only: indexes into this list are not
+/// (Export to Word and RTF). Read-only: indexes into this list are not
 /// [`text_blocks`] indexes, so they can't be passed to [`replace_block`] or [`rewrite_block`].
 /// [`reading_blocks_checked`] also says whether text was left out.
 pub fn reading_blocks(doc: &Document, page: usize) -> Result<Vec<TextBlock>, EditError> {

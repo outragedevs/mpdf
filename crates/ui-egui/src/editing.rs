@@ -16,13 +16,9 @@ mod save;
 
 pub use close::CloseRequest;
 pub use save::PendingLock;
-#[cfg(not(target_arch = "wasm32"))]
 pub use save::PendingOverwrite;
-#[cfg(target_arch = "wasm32")]
-pub(crate) use save::download;
 #[doc(hidden)]
 pub use save::download_mime_type;
-#[cfg(not(target_arch = "wasm32"))]
 pub(crate) use save::in_document_folder;
 pub use save::{SaveTarget, write_atomically};
 #[cfg(test)]
@@ -317,7 +313,8 @@ impl PdfCraftApp {
                         view.pending_text_open = None;
                     }
                 }
-                let message = if matches!(edit, Edit::MoveObjects { .. }) { crate::object_ui::move_error(&e) } else { e.to_string() };
+                let message =
+                    if matches!(edit, Edit::MoveObjects { .. }) { crate::object_ui::move_error(&e) } else { crate::app::edit_error_text(&e) };
                 self.notify_fmt("{label} failed: {e}", &[("label", &crate::i18n::edit_label(&label)), ("e", &message)]);
                 false
             }
@@ -1622,29 +1619,9 @@ mod revert_draft_tests {
         let toast = app.toast.as_ref().map(|t| t.0.clone()).expect("a notice");
         assert!(toast.contains("“张” (U+5F20)") && toast.contains("other PDF viewers redraw the field"), "{toast}");
         assert_eq!(app.session.get(app.views[0].id).unwrap().form.iter().find(|f| f.name == "name").unwrap().value, ["张三"]);
-        // The shell sets the drawing language each frame; here, directly (per thread).
-        let previous = crate::i18n::current();
-        crate::i18n::set_current(crate::i18n::Lang::from_code("zh-hans").expect("registered"));
-        assert!(fill(&mut app, "李四"));
-        crate::i18n::set_current(previous);
-        let toast = app.toast.as_ref().map(|t| t.0.clone()).expect("a notice");
-        assert!(toast.contains("此字段的字体无法显示“李”（U+674E）"), "{toast}");
         app.toast = None;
         assert!(fill(&mut app, "Ada"));
         assert!(app.toast.is_none(), "{:?}", app.toast);
-    }
-
-    #[test]
-    fn unsaved_flag_follows_dirty_state() {
-        use std::sync::atomic::Ordering;
-        // `guard_quit` runs every frame, also on the web, where no close request ever arrives.
-        let ctx = egui::Context::default();
-        let mut app = app();
-        app.guard_quit(&ctx);
-        assert!(!app.unsaved_flag.load(Ordering::Relaxed));
-        assert!(app.apply_edit(Edit::SetFieldValue { name: "name".into(), value: FieldValue::Text("Changed".into()) }));
-        app.guard_quit(&ctx);
-        assert!(app.unsaved_flag.load(Ordering::Relaxed));
     }
 
     /// Text typed into a new text box is lost on close unless the save prompt appears; an empty

@@ -21,7 +21,17 @@ fn harness_bytes(bytes: Vec<u8>) -> Harness<'static, PdfCraftApp> {
 }
 
 fn harness_bytes_with_step_dt(bytes: Vec<u8>, step_dt: f32) -> Harness<'static, PdfCraftApp> {
-    let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).with_step_dt(step_dt).build_eframe(move |_cc| {
+    build(Harness::builder(), bytes, step_dt)
+}
+
+/// For text in a script no interface font has (Arabic without craft-fonts): mPDF reads no font
+/// installed on the machine, so such text is drawn as boxes, which this harness allows.
+fn harness_allowing_boxes() -> Harness<'static, PdfCraftApp> {
+    build(Harness::builder().allow_missing_glyphs(), include_bytes!("../data/form.pdf").to_vec(), 0.25)
+}
+
+fn build(builder: egui_kittest::HarnessBuilder<PdfCraftApp>, bytes: Vec<u8>, step_dt: f32) -> Harness<'static, PdfCraftApp> {
+    let mut h = builder.with_size(egui::vec2(1400.0, 900.0)).with_step_dt(step_dt).build_eframe(move |_cc| {
         let mut app = PdfCraftApp::new();
         app.set_option("language", "en").unwrap();
         app.open_bytes("form.pdf", None, bytes.clone()).unwrap();
@@ -76,7 +86,7 @@ fn texts(h: &Harness<'static, PdfCraftApp>) -> Vec<String> {
 fn text_tool_drafts_grow_for_latin_and_arabic() {
     let _gpu = gpu();
     for text in ["Wide words ".repeat(8), "سلام عليكم ".repeat(8)] {
-        let mut h = harness();
+        let mut h = harness_allowing_boxes();
         assert!(h.state_mut().execute("edit.text"));
         h.run_steps(2);
         let point = at(&h, 40.0, 300.0);
@@ -787,14 +797,18 @@ fn format_text_lists_fit_the_narrowest_tools_pane_in_every_language() {
 }
 
 #[test]
-fn format_text_panel_sets_alignment_and_lists_planned_controls_disabled() {
+fn format_text_panel_sets_alignment_and_shows_unavailable_controls_disabled() {
     use egui_kittest::kittest::NodeT;
     let mut h = harness();
     assert!(h.state_mut().execute("edit.text"));
     h.run_steps(3);
     h.get_by_label("FORMAT TEXT");
-    for planned in ["Bulleted list", "Numbered list", "Superscript", "Subscript"] {
+    for planned in ["Superscript", "Subscript"] {
         assert!(h.get_by_label(planned).accesskit_node().is_disabled(), "{planned} is shown but disabled");
+    }
+    // Lists never worked here; mPDF shows no placeholder for them.
+    for removed in ["Bulleted list", "Numbered list"] {
+        assert!(h.query_by_label(removed).is_none(), "{removed} is still shown");
     }
     h.get_by_label("Alignment").click();
     h.run_steps(2);

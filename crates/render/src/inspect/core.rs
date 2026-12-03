@@ -171,7 +171,7 @@ impl<'a> Inspector<'a> {
     }
 
     /// Reads what `info` holds beyond the page list: encryption, document information, tagging,
-    /// page labels, bookmarks, annotations, transitions, form fields, layers, fonts, attachments
+    /// page labels, bookmarks, annotations, form fields, layers, fonts, attachments
     /// (and, for a PDF portfolio, how it presents them), JavaScript and the opening destination.
     pub(super) fn fill(&self, info: &mut DocInfo) {
         // lopdf drops /Encrypt from the trailer once it has decrypted the file.
@@ -225,7 +225,6 @@ impl<'a> Inspector<'a> {
             (info.outline, info.outline_more) = self.outline_window(first, &mut text_budget);
         }
         self.annotations(info, &mut text_budget);
-        self.transitions(info);
         let mut walk = FieldWalk::default();
         if let Some(form) = catalog.get(b"AcroForm").ok().and_then(|o| self.dict(o))
             && let Ok(fields) = form.get(b"Fields").and_then(|o| self.resolve(o).as_array())

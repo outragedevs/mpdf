@@ -10,22 +10,7 @@ impl PdfCraftApp {
     }
 
     pub(super) fn sync_theme(&mut self, ctx: &egui::Context) {
-        #[cfg_attr(not(target_os = "linux"), expect(unused_mut))]
-        let mut system = ctx.system_theme().map(|theme| theme == egui::Theme::Dark);
-        #[cfg(target_os = "linux")]
-        {
-            let active = self.theme_preference == ThemePreference::System;
-            if self.desktop_theme_enabled && active && self.desktop_theme.is_none() {
-                let ctx = ctx.clone();
-                self.desktop_theme = Some(pdfcraft_platform::desktop_theme::DesktopTheme::start(move || ctx.request_repaint()));
-            }
-            if let Some(desktop) = &self.desktop_theme {
-                desktop.set_active(active);
-                // The standard portal supplies Linux desktop appearance. No preference
-                // must clear an earlier answer rather than retaining stale dark chrome.
-                system = desktop.get().map(|appearance| appearance == pdfcraft_platform::desktop_theme::DesktopAppearance::Dark);
-            }
-        }
+        let system = ctx.system_theme().map(|theme| theme == egui::Theme::Dark);
         let kind = self.theme_preference.resolve(system, ThemeKind::Light);
         if kind != self.theme {
             self.theme = kind;

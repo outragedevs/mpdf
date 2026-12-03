@@ -25,12 +25,6 @@ fn redactions(h: &Harness<'static, PdfCraftApp>) -> pdfcraft_ui_egui::Redactions
     s.redactions.get(&s.views[0].id).copied().unwrap_or_default()
 }
 
-fn redactions_mut<'a>(h: &'a mut Harness<'static, PdfCraftApp>) -> &'a mut pdfcraft_ui_egui::Redactions {
-    let s = h.state_mut();
-    let id = s.views[0].id;
-    s.redactions.entry(id).or_default()
-}
-
 fn at(h: &Harness<'static, PdfCraftApp>, x: f32, y: f32) -> Pos2 {
     let r = h.state().views[0].page_screen_rect(0).expect("on screen");
     let k = r.width() / 300.0;
@@ -239,88 +233,6 @@ fn redoing_a_new_apply_after_undoing_saved_redactions_still_asks_where() {
     h.state_mut().pick_override = None;
     assert_eq!(std::fs::read(&copy).unwrap(), saved, "the redacted copy is left as it was");
     assert!(!redactions(&h).saved_cut_off);
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// In the web build a delivered save keeps `Redactions::applied` and records it in
-/// `Redactions::downloaded`. Undo past a delivered Apply redactions, or a new Apply after it, makes
-/// Save ask where, so a host does not write the restored content over the redacted copy.
-#[test]
-fn undoing_delivered_redactions_asks_where() {
-    let dir = std::env::temp_dir().join(format!("pdfcraft-redacted-delivered-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let original = dir.join("contract.pdf");
-    std::fs::write(&original, include_bytes!("../data/form.pdf")).unwrap();
-    let path = original.to_string_lossy().into_owned();
-    let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_eframe(move |_cc| {
-        let mut app = PdfCraftApp::new();
-        app.set_option("language", "en").unwrap();
-        app.open_path(&path);
-        app
-    });
-    crate::support::settle(&mut h);
-    h.state_mut().execute("redact.pages");
-    h.run_steps(2);
-    h.get_by_label("OK").click();
-    h.run_steps(3);
-    assert!(h.state_mut().execute("redact.apply"));
-    h.run_steps(2);
-    h.get_by_label("Apply").click();
-    h.run_steps(4);
-    // The state a web save leaves: the step is delivered and stays counted.
-    redactions_mut(&mut h).downloaded = 1;
-    h.state_mut().execute("edit.undo");
-    h.run_steps(3);
-    let elsewhere = dir.join("contract_restored.pdf");
-    h.state_mut().pick_override = Some(vec![elsewhere.to_string_lossy().into_owned()]);
-    assert!(!h.state_mut().save_active(SaveTarget::InPlace), "Save asks where after Undo past a delivered step");
-    h.run_steps(3);
-    h.state_mut().pick_override = None;
-    assert!(elsewhere.exists());
-    // A new Apply after Undo past a delivered step cannot be redone back to the delivered one.
-    redactions_mut(&mut h).downloaded = 1;
-    redactions_mut(&mut h).applied = 0;
-    h.state_mut().execute("redact.pages");
-    h.run_steps(2);
-    h.get_by_label("OK").click();
-    h.run_steps(3);
-    assert!(h.state_mut().execute("redact.apply"));
-    h.run_steps(2);
-    h.get_by_label("Apply").click();
-    h.run_steps(4);
-    assert!(redactions(&h).saved_cut_off);
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// Once every Apply redactions step is delivered, Save writes in place again even though the web
-/// build keeps the steps counted for the `_Redacted` name.
-#[test]
-fn delivered_redactions_save_in_place() {
-    let dir = std::env::temp_dir().join(format!("pdfcraft-redacted-delivered-save-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let original = dir.join("contract.pdf");
-    std::fs::write(&original, include_bytes!("../data/form.pdf")).unwrap();
-    let path = original.to_string_lossy().into_owned();
-    let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_eframe(move |_cc| {
-        let mut app = PdfCraftApp::new();
-        app.set_option("language", "en").unwrap();
-        app.open_path(&path);
-        app
-    });
-    crate::support::settle(&mut h);
-    h.state_mut().execute("redact.pages");
-    h.run_steps(2);
-    h.get_by_label("OK").click();
-    h.run_steps(3);
-    assert!(h.state_mut().execute("redact.apply"));
-    h.run_steps(2);
-    h.get_by_label("Apply").click();
-    h.run_steps(4);
-    // The state a web save leaves: the step is delivered and stays counted.
-    redactions_mut(&mut h).downloaded = 1;
-    assert!(h.state_mut().save_active(SaveTarget::InPlace), "Save writes in place after the step is delivered");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

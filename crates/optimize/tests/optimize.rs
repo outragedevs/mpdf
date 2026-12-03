@@ -5,8 +5,7 @@ use std::sync::Arc;
 use pdfcraft_cos::{Dict, Document, ObjRef, Object, SaveOptions, Stream, write_full};
 use pdfcraft_filters::{Filter, Params};
 use pdfcraft_optimize::{
-    Compatibility, Compression, ImageSettings, MonoCompression, MonoSettings, OptimizeError, Settings, SpaceCategory, audit_space,
-    effective_resolutions, optimize,
+    Compatibility, Compression, ImageSettings, MonoCompression, MonoSettings, OptimizeError, Settings, effective_resolutions, optimize,
 };
 
 /// What image `s` decodes to, its fax or JBIG2 data included, with no limit on the work: the
@@ -2795,136 +2794,6 @@ fn a_shared_submit_whose_script_runs_it_again_gives_way_to_the_script() {
 }
 
 #[test]
-fn space_audit_shares_the_file_out_by_kind() {
-    let mut doc = Document::new_empty();
-    let img = image(&mut doc, 300, 300, 3, false, None);
-    page(&mut doc, &[("Im0", img)], "q 300 0 0 300 0 0 cm /Im0 Do Q BT ET");
-    let bytes = write_full(&doc, &SaveOptions { object_streams: false, ..SaveOptions::default() }).unwrap();
-    let doc = Document::open(Arc::new(bytes.clone())).unwrap();
-    let audit = audit_space(&doc, bytes.len() as u64);
-    assert_eq!(audit.len(), SpaceCategory::ALL.len());
-    let get = |c: SpaceCategory| audit.iter().find(|u| u.category == c).unwrap().clone();
-    let (images, content, overhead) = (get(SpaceCategory::Images), get(SpaceCategory::ContentStreams), get(SpaceCategory::DocumentOverhead));
-    assert!(images.percent > 80.0, "{audit:?}");
-    assert!(content.bytes > 0 && overhead.bytes > 0, "{audit:?}");
-    assert_eq!(audit.iter().map(|u| u.bytes).sum::<u64>(), bytes.len() as u64);
-    assert!((audit.iter().map(|u| u.percent).sum::<f64>() - 100.0).abs() < 1e-6);
-}
-
-#[test]
-fn space_audit_counts_images_a_content_stream_dictionary_points_at_as_images() {
-    // Content added with Edit ▸ Add content records its image in the content stream's
-    // dictionary (/PCAdded); the image is still an image, not part of the content stream.
-    let mut doc = Document::new_empty();
-    let img = image(&mut doc, 300, 300, 3, false, None);
-    let p = page(&mut doc, &[("Im0", img)], "q 300 0 0 300 0 0 cm /Im0 Do Q");
-    let c = doc.get(p).as_dict().and_then(|d| d.reference(b"Contents")).unwrap();
-    let mut added = Dict::new();
-    added.set(b"Kind".to_vec(), Object::name("Image"));
-    added.set(b"Image".to_vec(), Object::Ref(img));
-    doc.update_dict(c, |d| d.set(b"PCAdded".to_vec(), Object::Dict(added))).unwrap();
-    let bytes = write_full(&doc, &SaveOptions { object_streams: false, ..SaveOptions::default() }).unwrap();
-    let doc = Document::open(Arc::new(bytes.clone())).unwrap();
-    let audit = audit_space(&doc, bytes.len() as u64);
-    let images = audit.iter().find(|u| u.category == SpaceCategory::Images).unwrap();
-    assert!(images.percent > 80.0, "{audit:?}");
-}
-
-#[test]
-fn space_audit_counts_what_fields_and_comments_draw_with_by_kind() {
-    // A font or image a form field or comment draws with is still a font or image. The form
-    // was claimed first, so its fonts made a fillable form look like mostly "Forms".
-    let mut doc = Document::new_empty();
-    let p = page(&mut doc, &[], "BT ET");
-    let font = |doc: &mut Document| {
-        let file = doc.add(Object::Stream(Stream::from_raw(Dict::new(), vec![7; 40_000])));
-        let mut desc = Dict::new();
-        desc.set(b"Type".to_vec(), Object::name("FontDescriptor"));
-        desc.set(b"FontFile2".to_vec(), Object::Ref(file));
-        let desc = doc.add(Object::Dict(desc));
-        let mut f = Dict::new();
-        f.set(b"Type".to_vec(), Object::name("Font"));
-        f.set(b"Subtype".to_vec(), Object::name("TrueType"));
-        f.set(b"FontDescriptor".to_vec(), Object::Ref(desc));
-        doc.add(Object::Dict(f))
-    };
-    let (field_font, comment_font) = (font(&mut doc), font(&mut doc));
-    let icon = image(&mut doc, 200, 200, 3, false, None);
-    let appearance = |doc: &mut Document, kind: &str, name: &str, r: ObjRef| {
-        let mut entries = Dict::new();
-        entries.set(name.as_bytes().to_vec(), Object::Ref(r));
-        let mut res = Dict::new();
-        res.set(kind.as_bytes().to_vec(), Object::Dict(entries));
-        let mut d = Dict::new();
-        d.set(b"Subtype".to_vec(), Object::name("Form"));
-        d.set(b"Resources".to_vec(), Object::Dict(res));
-        Object::Ref(doc.add(Object::Stream(Stream::from_raw(d, b"q Q".to_vec()))))
-    };
-    let annot = |doc: &mut Document, subtype: &str, ap: Object| {
-        let mut d = Dict::new();
-        d.set(b"Type".to_vec(), Object::name("Annot"));
-        d.set(b"Subtype".to_vec(), Object::name(subtype));
-        d.set(b"Rect".to_vec(), Object::Array(vec![0.into(), 0.into(), 10.into(), 10.into()]));
-        d.set(b"P".to_vec(), Object::Ref(p));
-        let mut aps = Dict::new();
-        aps.set(b"N".to_vec(), ap);
-        d.set(b"AP".to_vec(), Object::Dict(aps));
-        Object::Ref(doc.add(Object::Dict(d)))
-    };
-    // A text field's appearance uses the form's default font; a check box's "on" state (one of
-    // a dictionary of states) draws an image; a free-text comment has a font of its own.
-    let text_ap = appearance(&mut doc, "Font", "F1", field_font);
-    let text = annot(&mut doc, "Widget", text_ap);
-    let mut states = Dict::new();
-    states.set(b"On".to_vec(), appearance(&mut doc, "XObject", "Im0", icon));
-    let check = annot(&mut doc, "Widget", Object::Dict(states));
-    let comment_ap = appearance(&mut doc, "Font", "F2", comment_font);
-    let comment = annot(&mut doc, "FreeText", comment_ap);
-    doc.update_dict(p, |d| d.set(b"Annots".to_vec(), Object::Array(vec![text.clone(), check.clone(), comment]))).unwrap();
-    let mut fonts = Dict::new();
-    fonts.set(b"F1".to_vec(), Object::Ref(field_font));
-    let mut dr = Dict::new();
-    dr.set(b"Font".to_vec(), Object::Dict(fonts));
-    let mut form = Dict::new();
-    form.set(b"Fields".to_vec(), Object::Array(vec![text, check]));
-    form.set(b"DR".to_vec(), Object::Dict(dr));
-    let root = doc.root().unwrap();
-    doc.update_dict(root, |c| c.set(b"AcroForm".to_vec(), Object::Dict(form))).unwrap();
-    let bytes = write_full(&doc, &SaveOptions { object_streams: false, ..SaveOptions::default() }).unwrap();
-    let doc = Document::open(Arc::new(bytes.clone())).unwrap();
-    let audit = audit_space(&doc, bytes.len() as u64);
-    let get = |c: SpaceCategory| audit.iter().find(|u| u.category == c).unwrap().bytes;
-    assert!(get(SpaceCategory::Fonts) > 80_000, "both fonts are fonts: {audit:?}");
-    assert!(get(SpaceCategory::Images) > 2_000, "the check box's image is an image: {audit:?}");
-    assert!(get(SpaceCategory::Forms) < 2_000 && get(SpaceCategory::Comments) < 1_000, "{audit:?}");
-    assert!(get(SpaceCategory::Forms) > 0 && get(SpaceCategory::Comments) > 0, "the fields and the comment are still counted: {audit:?}");
-}
-
-#[test]
-fn space_audit_survives_deeply_nested_forms() {
-    // Each form draws the next; sorting their resources by kind recursed once per form, so a
-    // long enough chain overflowed the stack.
-    let mut doc = Document::new_empty();
-    let mut next: Option<ObjRef> = None;
-    for _ in 0..20_000 {
-        let mut d = Dict::new();
-        d.set(b"Subtype".to_vec(), Object::name("Form"));
-        if let Some(n) = next {
-            let mut x = Dict::new();
-            x.set(b"X".to_vec(), Object::Ref(n));
-            let mut res = Dict::new();
-            res.set(b"XObject".to_vec(), Object::Dict(x));
-            d.set(b"Resources".to_vec(), Object::Dict(res));
-        }
-        next = Some(doc.add(Object::Stream(Stream::from_raw(d, b"/X Do".to_vec()))));
-    }
-    page(&mut doc, &[("X", next.unwrap())], "/X Do");
-    let audit = audit_space(&doc, 0);
-    let forms = audit.iter().find(|u| u.category == SpaceCategory::XObjectForms).unwrap();
-    assert!(forms.bytes > 20_000 * 40, "every form is counted, however deep: {audit:?}");
-}
-
-#[test]
 fn invalid_links_and_unreferenced_destinations_go() {
     let mut doc = Document::new_empty();
     let p = page(&mut doc, &[], "BT ET");
@@ -5344,18 +5213,6 @@ fn dictionary_destinations_broken_named_destinations_and_both_dest_tables() {
     })
     .unwrap();
 
-    // Space audit claims both /Names /Dests and catalog /Dests under NamedDestinations.
-    let only_tree = {
-        let mut d = doc.clone();
-        d.update_dict(root, |c| {
-            c.remove(b"Dests");
-        })
-        .unwrap();
-        audit_space(&d, 0).into_iter().find(|u| u.category == SpaceCategory::NamedDestinations).unwrap().bytes
-    };
-    let both_tables = audit_space(&doc, 0).into_iter().find(|u| u.category == SpaceCategory::NamedDestinations).unwrap().bytes;
-    assert!(both_tables > only_tree, "catalog /Dests is counted alongside /Names /Dests: {both_tables} vs {only_tree}");
-
     let report = optimize(&mut doc, &Settings::default()).unwrap();
     assert_eq!((report.invalid_links, report.invalid_bookmarks, report.unreferenced_dests), (3, 1, 2), "{report:?}");
     let left_links = doc.get(p).as_dict().unwrap().get(b"Annots").unwrap().as_array().unwrap().len();
@@ -5643,40 +5500,6 @@ fn a_picture_whose_mask_is_not_a_stencil_is_left_alone() {
         assert_eq!(report.images_resampled + report.images_recompressed, 0, "{what}: {report:?}");
         assert_eq!(stream(&doc, img), before, "{what}");
     }
-}
-
-/// A resource dictionary shared by reference between thousands of pages is walked once by the
-/// space audit, not once per page.
-#[test]
-fn space_audit_walks_a_shared_resource_dictionary_once() {
-    let mut doc = Document::new_empty();
-    let img = image(&mut doc, 4, 4, 3, false, None);
-    let mut x = Dict::new();
-    for i in 0..5_000 {
-        x.set(format!("Im{i}").into_bytes(), Object::Ref(img));
-    }
-    let mut res = Dict::new();
-    res.set(b"XObject".to_vec(), Object::Dict(x));
-    let shared = doc.add(Object::Dict(res));
-    let pages = doc.root().and_then(|r| doc.get(r).as_dict().and_then(|d| d.reference(b"Pages"))).unwrap();
-    let mut kids = Vec::new();
-    for _ in 0..2_000 {
-        let mut p = Dict::new();
-        p.set(b"Type".to_vec(), Object::name("Page"));
-        p.set(b"Parent".to_vec(), Object::Ref(pages));
-        p.set(b"MediaBox".to_vec(), Object::Array(vec![0.into(), 0.into(), 612.into(), 792.into()]));
-        p.set(b"Resources".to_vec(), Object::Ref(shared));
-        kids.push(Object::Ref(doc.add(Object::Dict(p))));
-    }
-    doc.update_dict(pages, |d| {
-        d.set(b"Count".to_vec(), Object::Int(kids.len() as i64));
-        d.set(b"Kids".to_vec(), Object::Array(kids));
-    })
-    .unwrap();
-    let started = std::time::Instant::now();
-    let audit = audit_space(&doc, 1 << 20);
-    assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed());
-    assert!(audit.iter().any(|u| u.category == SpaceCategory::Images && u.bytes > 0), "{audit:?}");
 }
 
 /// A name tree whose nodes all share one kids array (by reference) is read once per node, not

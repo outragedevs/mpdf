@@ -1,9 +1,7 @@
 //! One sandboxed realm per open document. No context crosses a document boundary.
-#[cfg(not(target_arch = "wasm32"))]
 use crate::interaction::InteractiveEvent;
 use crate::{DocInfo, Event, FieldState, Limits, Outcome};
 use std::sync::Arc;
-#[cfg(not(target_arch = "wasm32"))]
 use std::sync::mpsc;
 
 /// One event snapshot; the worker owns its context and refreshes this data between invocations.
@@ -287,19 +285,18 @@ impl Realm {
     }
 }
 
-#[cfg(all(not(target_arch = "wasm32"), not(test)))]
+#[cfg(not(test))]
 static LIVE_WORKERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-#[cfg(not(target_arch = "wasm32"))]
 const MAX_DOCUMENT_WORKERS: usize = if usize::BITS == 32 { 4 } else { 16 };
 /// The count of live document workers that the cap applies to: one per process.
-#[cfg(all(not(target_arch = "wasm32"), not(test)))]
+#[cfg(not(test))]
 fn live_workers() -> &'static std::sync::atomic::AtomicUsize {
     &LIVE_WORKERS
 }
 /// Unit tests run in parallel threads of one process, so one process-wide count lets
 /// unrelated tests exhaust the cap together. Each test thread counts its own workers
 /// instead, against the same cap; the leak is one counter per test thread.
-#[cfg(all(not(target_arch = "wasm32"), test))]
+#[cfg(test)]
 fn live_workers() -> &'static std::sync::atomic::AtomicUsize {
     thread_local! {
         static LIVE_WORKERS: &'static std::sync::atomic::AtomicUsize =
@@ -309,9 +306,7 @@ fn live_workers() -> &'static std::sync::atomic::AtomicUsize {
 }
 /// A reservation is released only when its worker exits, including detached timed-out workers.
 /// It releases the count it was taken from, whichever thread drops it.
-#[cfg(not(target_arch = "wasm32"))]
 struct WorkerPermit(&'static std::sync::atomic::AtomicUsize);
-#[cfg(not(target_arch = "wasm32"))]
 impl WorkerPermit {
     /// Reserve bounded address space without evicting another document's retained state.
     fn acquire() -> Result<Self, String> {
@@ -329,30 +324,25 @@ impl WorkerPermit {
         }
     }
 }
-#[cfg(not(target_arch = "wasm32"))]
 impl Drop for WorkerPermit {
     fn drop(&mut self) {
         self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 type HostTask = Box<dyn FnOnce(&mut crate::Context) -> Outcome + Send>;
 
-#[cfg(not(target_arch = "wasm32"))]
 enum WorkerRequest {
     Script { job: Box<Job>, english_retry: bool },
     Host(HostTask),
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 struct WorkerJob {
     request: WorkerRequest,
     reset_realm: bool,
     reply: mpsc::Sender<InteractiveEvent>,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 /// Native document runtime with one bounded-stack worker and at most one active invocation.
 /// Dropping it releases the sender; after any active job finishes the worker exits and drops its realm.
 #[derive(Default)]
@@ -367,7 +357,6 @@ pub struct ScriptSession {
     icon_versions: Arc<std::collections::BTreeMap<u64, u64>>,
     icon_tracking_overflowed: bool,
 }
-#[cfg(not(target_arch = "wasm32"))]
 impl ScriptSession {
     /// Start a bounded-stack native worker lazily and reject a second active job, including during prompts.
     pub fn start(&mut self, job: Job) -> Result<mpsc::Receiver<InteractiveEvent>, String> {
@@ -570,47 +559,6 @@ impl ScriptSession {
         }
     }
 }
-/// Web-local retained realm; native worker/dialog hosting is deliberately unavailable.
-#[cfg(target_arch = "wasm32")]
-pub struct ScriptSession {
-    realm: Realm,
-    instances: FieldInstances,
-    icon_epoch: u64,
-    icon_versions: Arc<std::collections::BTreeMap<u64, u64>>,
-    icon_tracking_overflowed: bool,
-}
-#[cfg(target_arch = "wasm32")]
-impl Default for ScriptSession {
-    /// Create the web runtime without native worker threads or a native prompt host.
-    fn default() -> Self {
-        Self {
-            realm: Realm::new(),
-            instances: FieldInstances::default(),
-            icon_epoch: 0,
-            icon_versions: Default::default(),
-            icon_tracking_overflowed: false,
-        }
-    }
-}
-#[cfg(target_arch = "wasm32")]
-impl ScriptSession {
-    /// Replace the web-local realm and its document bindings.
-    pub fn fresh_realm(&mut self) -> Self {
-        Self::default()
-    }
-
-    /// Drop state from callbacks belonging to a rejected PDF edit.
-    pub fn reset_after_refusal(&mut self) {
-        *self = Self::default();
-    }
-
-    /// Run in the web-local realm; native prompt replies are unavailable on this host.
-    pub fn run(&mut self, mut job: Job, _answers: &[Option<String>]) -> Outcome {
-        self.instances.stamp(&mut job);
-        self.stamp_icons(&mut job);
-        self.realm.run(job)
-    }
-}
 
 #[cfg(test)]
 mod tests {
@@ -725,7 +673,6 @@ mod tests {
         edited.doc_scripts = vec!["var buffer='changed';".into()];
         assert_eq!(a.run(edited, &[]).result.as_deref(), Some("changed"));
     }
-    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn host_work_reads_globals_in_the_correct_document() {
         let read_counter = |context: &mut crate::Context| {
@@ -757,7 +704,6 @@ mod tests {
         assert!(session.run(job("1 + 1"), &[]).error.is_none());
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     /// A waiting prompt refuses concurrent document runs immediately instead of blocking the caller behind it.
     fn a_waiting_prompt_refuses_reentrant_host_runs_without_blocking_the_ui() {
@@ -790,41 +736,7 @@ mod tests {
         assert_eq!(session.run(removed, &[]).result.as_deref(), Some("true"));
     }
 
-    /// Observe real address-space growth for four simultaneously live document workers.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn persistent_workers_do_not_reserve_a_gibibyte_per_document() {
-        const CHILD: &str = "PDFCRAFT_WORKER_RESERVATION_TEST_CHILD";
-        if std::env::var_os(CHILD).is_none() {
-            let result = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "session::tests::persistent_workers_do_not_reserve_a_gibibyte_per_document", "--nocapture"])
-                .env(CHILD, "1")
-                .output()
-                .unwrap();
-            assert!(result.status.success(), "reservation child failed: {}", String::from_utf8_lossy(&result.stderr));
-            eprintln!("{}", String::from_utf8_lossy(&result.stderr));
-            return;
-        }
-        /// Read the kernel's virtual-size metric, in bytes, for this isolated test process.
-        fn virtual_bytes() -> u64 {
-            let status = std::fs::read_to_string("/proc/self/status").unwrap();
-            status.lines().find_map(|line| line.strip_prefix("VmSize:")?.split_whitespace().next()?.parse::<u64>().ok()).unwrap() * 1024
-        }
-        let before = virtual_bytes();
-        let mut workers: Vec<_> = (0..4).map(|_| ScriptSession::default()).collect();
-        for worker in &mut workers {
-            assert_eq!(worker.run(job("digit('1');"), &[]).result.as_deref(), Some("1"));
-        }
-        let growth = virtual_bytes().saturating_sub(before);
-        eprintln!("four live document workers: virtual address-space growth {growth} bytes");
-        assert!(growth < 768 * 1024 * 1024, "four workers reserved {growth} bytes");
-        for worker in &mut workers {
-            assert_eq!(worker.run(job("digit('2');"), &[]).result.as_deref(), Some("12"));
-        }
-    }
-
     /// Run parser/compiler boundary cases in a child process so a stack abort is observable.
-    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn document_worker_contains_hostile_and_boundary_scripts() {
         const CHILD: &str = "PDFCRAFT_WORKER_STACK_TEST_CHILD";
@@ -871,7 +783,6 @@ mod tests {
     }
 
     /// Isolate unbracketed parser recursion families, which evade bracket-depth checks.
-    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn document_worker_bounds_unbracketed_expression_chains() {
         const CHILD: &str = "PDFCRAFT_EXPRESSION_CHAIN_CHILD";
@@ -942,7 +853,6 @@ mod tests {
         assert!(a.run(job("new Function('return 1')()"), &[]).error.is_some());
     }
     /// The completion itself must not release the realm before its caller accepts the outcome.
-    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn completion_requires_acknowledgement_before_the_next_job() {
         let mut session = ScriptSession::default();
@@ -953,7 +863,6 @@ mod tests {
         assert_eq!(session.run(job("buffer"), &[]).result.as_deref(), Some("pending"));
     }
     /// Multiple prompt round trips share one wall-clock budget.
-    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn synchronous_prompt_waits_share_one_deadline() {
         use std::time::{Duration, Instant};
@@ -976,7 +885,6 @@ mod tests {
         producer.join().unwrap();
     }
     /// A timed-out invocation cannot seed globals/custom Field properties in its replacement realm.
-    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn timed_out_jobs_never_share_the_next_realm() {
         let mut session = ScriptSession::default();
@@ -990,7 +898,6 @@ mod tests {
         }
         assert_eq!(session.run(job("buffer+'/'+typeof held.custom"), &[]).result.as_deref(), Some("/undefined"));
     }
-    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn a_detached_worker_holds_the_documents_slot_until_it_exits() {
         let worker = Arc::new(());
@@ -1002,7 +909,6 @@ mod tests {
         assert_eq!(session.run(job("1+1"), &[]).result.as_deref(), Some("2"));
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn english_retry_is_isolated_and_obeys_the_remaining_time() {
         use std::time::Duration;
@@ -1045,7 +951,6 @@ mod tests {
     }
 
     /// Exercise the cap in isolation, then recover a slot without resetting other documents.
-    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn document_worker_capacity_is_bounded_and_reusable() {
         const CHILD: &str = "PDFCRAFT_WORKER_CAPACITY_CHILD";
@@ -1096,7 +1001,7 @@ mod tests {
     }
 }
 
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(test)]
 mod reset_budget_tests {
     use super::*;
     #[test]
@@ -1123,7 +1028,7 @@ mod reset_budget_tests {
     }
 }
 
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(test)]
 mod event_identity_tests {
     use super::*;
     #[test]
@@ -1144,7 +1049,7 @@ mod event_identity_tests {
     }
 }
 
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(test)]
 mod cache_capacity_tests {
     use super::*;
     #[test]

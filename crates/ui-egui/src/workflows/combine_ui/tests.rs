@@ -214,7 +214,6 @@ fn removing_pages_drops_emptied_parts_and_joins_what_meets() {
 /// files tab once unlocked, like one still opening; a prompt that a chosen tool waits on keeps
 /// its focus, since the tool runs on the document in front.
 #[test]
-#[cfg(not(target_arch = "wasm32"))]
 fn a_password_answered_after_combine_opens_behind_the_combine_tab() {
     let mut app = PdfCraftApp::new();
     app.open_bytes("locked.pdf", None, locked()).unwrap();

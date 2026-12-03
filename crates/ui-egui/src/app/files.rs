@@ -1,9 +1,7 @@
 use super::*;
-use crate::file_filter::AddFilterAnyCase as _;
 
 /// Whether an open's reply asks for a password: the file is encrypted and none, or a wrong one,
 /// was given.
-#[cfg(not(target_arch = "wasm32"))]
 fn asks_for_password(kind: &open_worker::ResultKind) -> bool {
     matches!(
         kind,
@@ -94,28 +92,26 @@ impl PdfCraftApp {
         self.apply_status_captions(i18n::Lang::from_pref(&self.language));
         // Images and text files become new, unsaved PDFs (Create a PDF).
         let active = self.active;
+        let bytes = std::sync::Arc::new(bytes);
         if let Some(r) = self.open_converted(name, &bytes) {
             if !activate {
                 self.active = active;
             }
             return r;
         }
-        self.try_open(name, path, std::sync::Arc::new(bytes), None, activate)
+        self.try_open(name, path, bytes, None, activate)
     }
 
     /// Hand `request` to the background open worker (started on first use); the result arrives
     /// later as a pending open, under the returned token.
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn schedule_open(&mut self, request: OpenRequest) -> Result<u64, String> {
         self.schedule_open_with_priority(request, false)
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn schedule_open_priority(&mut self, request: OpenRequest) -> Result<u64, String> {
         self.schedule_open_with_priority(request, true)
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     fn schedule_open_with_priority(&mut self, request: OpenRequest, priority: bool) -> Result<u64, String> {
         if self.open_worker.is_none() {
             self.open_worker = Some(
@@ -158,14 +154,12 @@ impl PdfCraftApp {
 
     /// How many opens may wait for the worker: its bound, less one place while a password prompt
     /// is open, so the prompt's retry fits even before the worker has taken any of the others.
-    #[cfg(not(target_arch = "wasm32"))]
     fn open_slots(&self) -> usize {
         open_worker::MAX_QUEUED_OPENS - usize::from(self.password_prompt.is_some())
     }
 
     /// Hand waiting files to the worker, oldest first, while its queue has room. Every queued
     /// job has a `pending_opens` entry, so fewer entries than [`Self::open_slots`] means room.
-    #[cfg(not(target_arch = "wasm32"))]
     fn submit_deferred_opens(&mut self) {
         let mut queue = std::mem::take(&mut self.deferred_opens);
         while self.deferred_opens.is_empty() && self.pending_opens.len() < self.open_slots() {
@@ -176,7 +170,6 @@ impl PdfCraftApp {
         self.deferred_opens.append(&mut queue);
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn poll_pending_opens(&mut self) {
         let pending_opens = std::mem::take(&mut self.pending_opens);
         // A retry that is no longer waiting holds nothing back.
@@ -233,7 +226,6 @@ impl PdfCraftApp {
         self.settle_launch_layout();
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     fn finish_pending_open(&mut self, pending: PendingOpen, kind: open_worker::ResultKind) {
         match kind {
             open_worker::ResultKind::ReadFailed(reason) => {
@@ -248,16 +240,7 @@ impl PdfCraftApp {
             open_worker::ResultKind::Failed(reason) => {
                 self.notify_fmt("Couldn't open {name}: {reason}", &[("name", &pending.name), ("reason", &reason)]);
             }
-            open_worker::ResultKind::Conversion(bytes) => match self.open_converted(&pending.name, &bytes) {
-                Some(Ok(())) => {
-                    if let Some(command) = pending.then {
-                        self.execute(command);
-                    }
-                }
-                Some(Err(error)) => self.notify_fmt("Couldn't open {name}: {e}", &[("name", &pending.name), ("e", &error)]),
-                None => {}
-            },
-            open_worker::ResultKind::Converted(created) => match self.open_converted_pdf(&pending.name, created) {
+            open_worker::ResultKind::Conversion(bytes, kind) => match self.open_converted_as(&pending.name, &bytes, kind) {
                 Ok(()) => {
                     if let Some(command) = pending.then {
                         self.execute(command);
@@ -265,6 +248,12 @@ impl PdfCraftApp {
                 }
                 Err(error) => self.notify_fmt("Couldn't open {name}: {e}", &[("name", &pending.name), ("e", &error)]),
             },
+            // Refused as `open_converted` refuses it, from the worker's answer alone.
+            open_worker::ResultKind::Removed(format) => {
+                // The format alone: a file name is the user's, and stays out of the log.
+                log::info!("an opened file was refused as a removed format ({format:?})");
+                self.notify_fmt("Couldn't open {name}: {e}", &[("name", &pending.name), ("e", crate::app::unconvertible_reason())]);
+            }
             open_worker::ResultKind::Prepared { bytes, result } => match *result {
                 Ok(prepared) => match self.finish_open(&pending.name, pending.path.clone(), bytes.len(), prepared, pending.activate) {
                     Ok(id) => {
@@ -329,13 +318,11 @@ impl PdfCraftApp {
             Ok(prepared) => prepared,
             Err(e @ (OpenError::NeedsPassword | OpenError::WrongPassword)) => {
                 let error = matches!(e, OpenError::WrongPassword).then(|| "Incorrect password. Try again.".to_string());
-                #[cfg(not(target_arch = "wasm32"))]
                 let stamp = path.as_deref().and_then(file_watch::Stamp::at);
                 self.password_prompt = Some(PasswordPrompt {
                     name: name.to_string(),
                     path,
                     bytes,
-                    #[cfg(not(target_arch = "wasm32"))]
                     stamp,
                     input: String::new(),
                     error,
@@ -477,14 +464,9 @@ impl PdfCraftApp {
         if self.active_ids().is_none() {
             return;
         }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            let dialog = rfd::AsyncFileDialog::new().set_title(tl!("Attach a file").to_string());
-            let target = self.active_ids().map(|(_, id)| id);
-            self.ask_one(pickers::Ask::File(dialog), target, |app, path| app.attach_file(&path));
-        }
-        #[cfg(target_arch = "wasm32")]
-        self.notify_tr("Attaching files is not available on the web yet");
+        let dialog = rfd::AsyncFileDialog::new().set_title(tl!("Attach a file").to_string());
+        let target = self.active_ids().map(|(_, id)| id);
+        self.ask_one(pickers::Ask::File(dialog), target, |app, path| app.attach_file(&path));
     }
 
     /// Attach the file at `path` to the active document (document level: the Attachments
@@ -511,7 +493,6 @@ impl PdfCraftApp {
         let Some(d) = self.session.get(doc) else { return };
         let Some(att) = d.info.attachments.get(index).cloned() else { return };
         let data = pdfcraft_render::attachment_data(&d.bytes, d.password.as_deref(), &att);
-        #[cfg(not(target_arch = "wasm32"))]
         let source = d.path.clone();
         match (data, open) {
             (Err(e), _) => self.notify_fmt("Couldn't read {name}: {e}", &[("name", &att.name), ("e", &e.to_string())]),
@@ -539,7 +520,6 @@ impl PdfCraftApp {
                 }
             }
             (Ok(bytes), _) => {
-                #[cfg(not(target_arch = "wasm32"))]
                 self.ask_one(
                     pickers::Ask::Save(rfd::AsyncFileDialog::new().set_file_name(crate::files::attachment_file_name(&att.name))),
                     None,
@@ -553,8 +533,6 @@ impl PdfCraftApp {
                         Err(e) => app.notify_fmt("Couldn't save: {e}", &[("e", &e.to_string())]),
                     },
                 );
-                #[cfg(target_arch = "wasm32")]
-                self.notify_fmt("Downloading attachments on the web arrives with M3.10 ({n} bytes ready)", &[("n", &bytes.len().to_string())]);
             }
         }
     }
@@ -571,10 +549,7 @@ impl PdfCraftApp {
         // waits for its answer, and opening it then would close the prompt. A file still
         // opening in the background (in the open worker, or a browser read of a drop or a
         // picked file) comes to the front when it arrives, so it is waited for too.
-        #[cfg(not(target_arch = "wasm32"))]
         let busy = self.modal_open() || self.pickers.pending() || self.pending_opens.iter().any(|p| p.activate);
-        #[cfg(target_arch = "wasm32")]
-        let busy = self.modal_open() || self.web_reads.load(std::sync::atomic::Ordering::Relaxed) > 0;
         if !busy
             && let Some((doc, key)) = self.portfolio_initial.take()
             && self.active_ids().is_some_and(|(_, id)| id == doc)
@@ -631,10 +606,12 @@ impl PdfCraftApp {
         let Some(d) = self.session.get(doc) else { return };
         let Some(att) = d.info.attachments.get(index).cloned() else { return };
         let Ok(bytes) = pdfcraft_render::attachment_data(&d.bytes, d.password.as_deref(), &att) else { return };
+        let bytes = std::sync::Arc::new(bytes);
         if pdfcraft_engine::source_kind(&att.name, &bytes) != Some(pdfcraft_engine::SourceKind::Pdf) {
             return;
         }
-        if let Err(e) = self.open_bytes(&crate::files::attachment_file_name(&att.name), None, bytes) {
+        // The only owner of the buffer: taken back without a copy.
+        if let Err(e) = self.open_bytes(&crate::files::attachment_file_name(&att.name), None, std::sync::Arc::unwrap_or_clone(bytes)) {
             self.notify_fmt("Couldn't open {name}: {e}", &[("name", &att.name), ("e", &e.to_string())]);
         }
     }
@@ -674,11 +651,9 @@ impl PdfCraftApp {
             if let Some(meta) = p.recovered.take() {
                 self.recoverable.push(meta);
             }
-            #[cfg(not(target_arch = "wasm32"))]
             self.settle_launch_layout();
             return;
         };
-        #[cfg(not(target_arch = "wasm32"))]
         if self.ctx.is_some() && !self.run_inline {
             let result = self.schedule_open_priority(OpenRequest {
                 name: p.name.clone(),
@@ -706,7 +681,6 @@ impl PdfCraftApp {
             }
             return;
         }
-        #[cfg(not(target_arch = "wasm32"))]
         let (path_for_watch, stamp_for_watch) = (p.path.clone(), p.stamp);
         let after_open = p.after_open.clone();
         let opened = self.try_open(&p.name, p.path.take(), p.bytes.clone(), Some(&pw), p.activate);
@@ -715,7 +689,6 @@ impl PdfCraftApp {
             Err(e) => self.notify_fmt("Couldn't open {name}: {e}", &[("name", &p.name), ("e", &e.to_string())]),
             // A recovered encrypted document is open once its prompt is gone.
             Ok(()) if self.password_prompt.is_none() => {
-                #[cfg(not(target_arch = "wasm32"))]
                 if let Some(path) = path_for_watch.as_deref()
                     && let Some(id) = self
                         .views
@@ -732,10 +705,7 @@ impl PdfCraftApp {
                     && let Some(view) = self.views.last_mut()
                 {
                     view.set_display(layout, continuous);
-                    #[cfg(not(target_arch = "wasm32"))]
-                    {
-                        self.launch_display_target = Some(view.id);
-                    }
+                    self.launch_display_target = Some(view.id);
                 }
                 if let Some(meta) = &p.recovered {
                     self.finish_recovery(meta);
@@ -755,7 +725,6 @@ impl PdfCraftApp {
                 }
             }
         }
-        #[cfg(not(target_arch = "wasm32"))]
         self.settle_launch_layout();
     }
 
@@ -800,14 +769,10 @@ impl PdfCraftApp {
         if let Some(i) = self.tab_showing(path) {
             self.active = Some(i);
         } else {
-            #[cfg(not(target_arch = "wasm32"))]
             self.open_path(path);
         }
-        #[cfg(target_arch = "wasm32")]
-        let _ = path;
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     pub fn open_path(&mut self, path: &str) -> OpenOutcome {
         self.open_path_then(path, None)
     }
@@ -815,12 +780,10 @@ impl PdfCraftApp {
     /// Keep a chosen tool with its file until preparation and any password entry finish. The
     /// return value is the programmatic open contract (#1620): callers that must know whether
     /// the file opened, focused its tab, was handed to the background worker, or failed.
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn open_path_then(&mut self, path: &str, then: Option<&'static str>) -> OpenOutcome {
         self.open_path_request(path, then, None)
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     fn open_path_request(&mut self, path: &str, then: Option<&'static str>, display_override: Option<(canvas::PageLayout, bool)>) -> OpenOutcome {
         // `manual.pdf#nameddest=Intro`, as a help system starts a PDF reader (#3425): the file,
         // shown at that destination once open. A path that names a file is never split.
@@ -832,7 +795,6 @@ impl PdfCraftApp {
 
     /// Open the file `path`, shown at `after_open` once open. A file that waits for room in the
     /// worker's queue keeps its destination with it, as its path is the file alone (#3425).
-    #[cfg(not(target_arch = "wasm32"))]
     fn open_file_request(
         &mut self,
         path: &str,
@@ -983,7 +945,6 @@ impl PdfCraftApp {
     }
 
     /// Apply an explicit launch layout after the command-line display overrides settle.
-    #[cfg(not(target_arch = "wasm32"))]
     pub fn set_launch_layout(&mut self, value: &str) -> Result<(), String> {
         let (layout, continuous) = canvas::parse_display_token(value).ok_or("layout must be single, continuous, two-up or two-page")?;
         self.launch_layout = Some((layout, continuous));
@@ -991,7 +952,6 @@ impl PdfCraftApp {
         Ok(())
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     fn settle_launch_layout(&mut self) {
         if self.pending_opens.iter().any(|open| open.display_override.is_some())
             || self.deferred_opens.iter().any(|open| open.display_override.is_some())
@@ -1010,54 +970,31 @@ impl PdfCraftApp {
     }
 
     /// Open one native file with a transient display override, including after a password prompt.
-    #[cfg(not(target_arch = "wasm32"))]
     pub fn open_path_with_display(&mut self, path: &str, layout: canvas::PageLayout, continuous: bool) {
         self.open_path_request(path, None, Some((layout, continuous)));
     }
 
-    /// The File ▸ Open picker's file types, in order; the first, PDF, is the default. Images, text
-    /// and (on the desktop, through LibreOffice) Office documents open as new, unsaved PDFs.
-    /// No "All files" in the browser or on macOS, whose panel merges every type into one list
+    /// The File ▸ Open picker's file types, in order; the first, PDF, is the default. Images and
+    /// text open as new, unsaved PDFs.
+    /// No "All files" on macOS, whose panel merges every type into one list
     /// rather than offering a choice.
     pub(crate) fn open_filters() -> Vec<(String, Vec<&'static str>)> {
         let mut filters = vec![("PDF".to_string(), vec!["pdf"]), (tl!("Images").to_string(), pdfcraft_engine::IMAGE_EXTENSIONS.to_vec())];
-        #[cfg(not(target_arch = "wasm32"))]
-        filters.push((tl!("Office documents").to_string(), pdfcraft_engine::OFFICE_EXTENSIONS.to_vec()));
         filters.push((tl!("Text").to_string(), pdfcraft_engine::TEXT_EXTENSIONS.to_vec()));
-        #[cfg(not(any(target_arch = "wasm32", target_os = "macos")))]
+        #[cfg(not(target_os = "macos"))]
         filters.push((tl!("All files").to_string(), vec!["*"]));
         filters
     }
 
     /// The File ▸ Open picker ([`Self::open_filters`]), each type matched in any letter case.
     pub(super) fn open_picker() -> rfd::AsyncFileDialog {
-        Self::open_filters().into_iter().fold(rfd::AsyncFileDialog::new(), |dialog, (name, extensions)| dialog.add_filter_any_case(name, &extensions))
+        Self::open_filters().into_iter().fold(rfd::AsyncFileDialog::new(), |dialog, (name, extensions)| dialog.add_filter(name, &extensions))
     }
 
     pub fn open_dialog(&mut self) {
         self.startup_superseded = true;
-        #[cfg(not(target_arch = "wasm32"))]
         self.pick(pickers::PickFor::Open, Self::open_picker(), true);
         // Browsers pick files asynchronously; the bytes arrive through `inbox`.
-        #[cfg(target_arch = "wasm32")]
-        {
-            let inbox = self.inbox.clone();
-            let ctx = self.ctx.clone();
-            let read = super::input::WebRead::start(&self.web_reads);
-            wasm_bindgen_futures::spawn_local(async move {
-                let _read = read;
-                if let Some(h) = Self::open_picker().pick_file().await {
-                    let bytes = h.read().await;
-                    if let Ok(mut q) = inbox.lock() {
-                        q.push((h.file_name(), bytes));
-                    }
-                    // The read may finish while the app is idle: wake it to open the file.
-                    if let Some(ctx) = ctx {
-                        ctx.request_repaint();
-                    }
-                }
-            });
-        }
     }
 
     pub fn close_tab(&mut self, index: usize) {
@@ -1075,7 +1012,6 @@ impl PdfCraftApp {
             }
         }
         if !self.views.iter().any(|v| v.id == id) {
-            #[cfg(not(target_arch = "wasm32"))]
             if let Some(path) = self.session.get(id).and_then(|d| d.path.clone()) {
                 if self.closed_tabs.len() == 10 {
                     self.closed_tabs.remove(0);

@@ -35,7 +35,7 @@ pub(crate) const FIRST_PAGE: Shortcut = Shortcut::cmd_shift("↑");
 pub(crate) const LAST_PAGE: Shortcut = Shortcut::cmd_shift("↓");
 
 /// Whether shortcuts are written the macOS way (`⇧⌘S`) rather than `Ctrl+Shift+S`. egui knows the
-/// platform from the build target, and on the web from the browser's user agent.
+/// platform from the build target.
 pub(crate) fn mac_shortcuts(ctx: &egui::Context) -> bool {
     ctx.os() == egui::os::OperatingSystem::Mac
 }
@@ -142,7 +142,6 @@ impl PdfCraftApp {
                     pdfcraft_engine::MarkKind::HeaderFooter => tl!("header or footer"),
                     pdfcraft_engine::MarkKind::Watermark => tl!("watermark"),
                     pdfcraft_engine::MarkKind::Background => tl!("background"),
-                    pdfcraft_engine::MarkKind::PrinterMarks => tl!("printer marks"),
                 };
                 crate::i18n::fmt(tl!("This document has no {kind} to change"), &[("kind", kind)])
             }
@@ -222,8 +221,6 @@ impl PdfCraftApp {
                 self.protect_draft = Default::default();
                 self.dialog = Some(Dialog::Protect);
             }
-            "prepress.convert_colors" => self.dialog = Some(Dialog::ConvertColours),
-            "prepress.hairlines" => self.dialog = Some(Dialog::FixHairlines),
             "protect.remove" => {
                 if self.apply_edit(Edit::RemoveProtection) {
                     self.notify_tr("Security will be removed when you save");
@@ -232,7 +229,6 @@ impl PdfCraftApp {
             "app.preferences" => self.dialog = Some(Dialog::Preferences),
             "protect.remove_hidden" => self.open_remove_hidden(),
             "print.dialog" => self.open_print(),
-            "optimize.advanced" => self.dialog = Some(Dialog::Optimize),
             "doc.compare" => self.dialog = Some(Dialog::CompareFiles),
             "standards.pdfa" => {
                 self.pdfa.issues = None;
@@ -353,7 +349,6 @@ impl PdfCraftApp {
                 let next = if self.theme == ThemeKind::Light { ThemePreference::Dark } else { ThemePreference::Light };
                 self.set_theme_preference(next);
             }
-            command if command.starts_with("measure.") => crate::measure_ui::command(self, command),
             "view.theme.system" => self.set_theme_preference(ThemePreference::System),
             "view.theme.light" => self.set_theme_preference(ThemePreference::Light),
             "view.theme.dark" => self.set_theme_preference(ThemePreference::Dark),
@@ -530,24 +525,11 @@ impl PdfCraftApp {
                 self.marks_draft.preview = None;
                 self.dialog = Some(Dialog::Marks(kind));
             }
-            "edit.bates" => {
-                // Bates numbering ▸ Add: the header & footer dialog with a Bates number in the
-                // bottom-right box (6 digits from 1), ready to edit.
-                self.marks_draft.replace = false;
-                if self.marks_draft.hf.text.iter().all(|t| !t.contains("<<Bates")) {
-                    self.marks_draft.hf.text[5] = "<<Bates Number#6#1##>>".into();
-                }
-                self.marks_draft.focused_box = 5;
-                self.marks_draft.preview = None;
-                self.dialog = Some(Dialog::Marks(pdfcraft_engine::MarkKind::HeaderFooter));
-            }
-            "prepress.marks" => self.dialog = Some(Dialog::PrinterMarks),
-            "edit.header_footer.remove" | "edit.watermark.remove" | "edit.background.remove" | "prepress.marks.remove" => {
+            "edit.header_footer.remove" | "edit.watermark.remove" | "edit.background.remove" => {
                 use pdfcraft_engine::MarkKind as K;
                 let kind = match id {
                     "edit.header_footer.remove" => K::HeaderFooter,
                     "edit.watermark.remove" => K::Watermark,
-                    "prepress.marks.remove" => K::PrinterMarks,
                     _ => K::Background,
                 };
                 self.apply_edit(Edit::RemoveMarks { kind });
@@ -557,7 +539,6 @@ impl PdfCraftApp {
             "ocr.recognize" => self.dialog = Some(Dialog::RecognizeText),
             "ocr.enhance" => self.dialog = Some(Dialog::EnhanceScan),
             "ocr.recognize_batch" => self.ocr_files_dialog(),
-            "ocr.correct" => self.ocr_verify.open = true,
             "edit.edit_text" => {
                 self.quick_tool = crate::QuickTool::EditText;
                 self.left = crate::LeftPanel::Tool("edit");
@@ -622,8 +603,6 @@ impl PdfCraftApp {
                 }
             }
             "export.docx" => self.export_office_dialog(pdfcraft_engine::compare::OfficeFormat::Docx),
-            "export.pptx" => self.export_office_dialog(pdfcraft_engine::compare::OfficeFormat::Pptx),
-            "export.html" => self.export_office_dialog(pdfcraft_engine::compare::OfficeFormat::Html),
             "export.rtf" => self.export_office_dialog(pdfcraft_engine::compare::OfficeFormat::Rtf),
             "ocr.enhance_camera" => {
                 // The corners start on the document's edges when they can be found, else
@@ -701,14 +680,7 @@ impl PdfCraftApp {
                 self.left = crate::LeftPanel::Tool("form");
                 self.reveal_tools();
                 self.choose_right_panel(Some(RightPanel::Fields));
-                // Like Acrobat, a document without fields gets them detected on the way in.
-                if let Some((_, id)) = self.active_ids()
-                    && self.session.get(id).is_some_and(|d| d.form.is_empty() && d.editable())
-                {
-                    self.detect_fields();
-                }
             }
-            "form.detect" => self.detect_fields(),
             "form.field.properties" => {
                 if let Some((name, w)) = active.and_then(|i| self.views[i].prepare.selected.clone()) {
                     self.open_field_props(&name, w);
@@ -864,11 +836,6 @@ impl PdfCraftApp {
             if matches!(spec.id, "view.previous_view" | "view.next_view") && !self.command_enabled(spec) {
                 continue;
             }
-            // The OCR Verify screen keeps the window's toolbars and owns F8 and Shift+F8 (the next
-            // and previous word to review), so they don't show or hide the interface there.
-            if spec.id == crate::viewer_prefs::TOGGLE && self.ocr_verify.open {
-                continue;
-            }
             // A box typed into on the page (a paragraph being edited, added text) keeps Undo and
             // Redo only while it holds typing the page doesn't have, or Redo has typing to put
             // back; then they reach the document. ⌘⇧Z is also ⌘Z to the Undo shortcut, so a
@@ -910,7 +877,7 @@ impl PdfCraftApp {
             // so ⌘S saves what's on screen (#166). Runs next frame, for this document only.
             self.deferred_commands.push((id, active.map(|(_, id)| id)));
             ctx.request_repaint();
-        } else if id == "file.close" && active.is_none() && crate::commands::mac_shortcuts(ctx) && !cfg!(target_arch = "wasm32") {
+        } else if id == "file.close" && active.is_none() && crate::commands::mac_shortcuts(ctx) {
             // macOS ⌘W closes the last window when no document tabs remain (#869). Route through
             // the normal viewport-close path (and its quit guard), not the disabled document-only
             // `file.close` command.

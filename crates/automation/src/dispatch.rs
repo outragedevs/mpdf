@@ -49,11 +49,14 @@ impl Automation {
         if !args.is_object() {
             return Err(ToolError::InvalidArgs("arguments must be a JSON object".into()));
         }
-        let def = tools::find(name).ok_or_else(|| ToolError::UnknownTool(name.into()))?;
+        let def = tools::find(name).ok_or_else(|| crate::retired::unknown_tool(name))?;
+        // A removed argument is refused by name, not as unknown; one asking for what mPDF still
+        // does is left out.
+        let cleaned = crate::retired::cleaned(name, args)?;
+        let args = cleaned.as_ref().unwrap_or(args);
         tools::check_args(def, args)?;
         let a = Args(args);
         let out = match name {
-            "doc_bates_multi" => self.doc_bates_multi(&a)?,
             "doc_open" => self.doc_open(&a)?,
             "doc_batch" => self.doc_batch(&a)?,
             "doc_list" => json!({ "documents": self.session.docs().iter().map(summary).collect::<Vec<_>>() }),
@@ -70,7 +73,6 @@ impl Automation {
                 self.apply(&a, edit)?
             }
             "page_render" => return self.page_render(&a),
-            "model_render" => return self.model_render(&a),
             "comment_image_preview" => return self.comment_image_preview(&a),
             "text_extract" => self.text_extract(&a)?,
             "text_word_count" => self.text_word_count(&a)?,
@@ -333,7 +335,6 @@ impl Automation {
                 },
             )?,
             "page_set_box" => self.page_set_box(&a)?,
-            "page_transition_set" => self.page_transition_set(&a)?,
             "doc_create" => self.doc_create(&a)?,
             "xfa_to_static" => self.apply(&a, Edit::XfaToStatic)?,
             "doc_flatten" => {
@@ -716,15 +717,6 @@ impl Automation {
                 out
             }
             "text_script" => self.text_script(&a)?,
-            "doc_audit_space" => {
-                let rows: Vec<Value> = self
-                    .doc(&a)?
-                    .audit_space()
-                    .iter()
-                    .map(|u| json!({ "category": u.category.label(), "bytes": u.bytes, "percent": (u.percent * 100.0).round() / 100.0 }))
-                    .collect();
-                json!({ "categories": rows })
-            }
             "doc_open_revision" => {
                 let id = self.doc(&a)?.id;
                 let n = usize::try_from(a.opt_int("revision")?.ok_or_else(|| ToolError::InvalidArgs("revision is required".into()))?).unwrap_or(0);
@@ -732,7 +724,7 @@ impl Automation {
                 summary(self.session.get(new).ok_or_else(|| failed("the document vanished"))?)
             }
             "doc_export_images" | "doc_export_text" | "doc_export_all_images" => self.export(name, &a)?,
-            "doc_header_footer" | "doc_watermark" | "doc_background" | "doc_printer_marks" | "doc_remove_marks" => self.marks(name, &a)?,
+            "doc_header_footer" | "doc_watermark" | "doc_background" | "doc_remove_marks" => self.marks(name, &a)?,
             "doc_backdrops" => self.backdrops(&a)?,
             "doc_unprotect" => {
                 let mut out = self.apply(&a, Edit::RemoveProtection)?;
@@ -757,7 +749,6 @@ impl Automation {
             "redact_clear" => self.redact_clear(&a)?,
             "doc_hidden_info" => self.doc_hidden_info(&a)?,
             "printers" => self.printers()?,
-            "print_color_profiles" => self.print_color_profiles()?,
             "printer_options" => self.printer_options(&a)?,
             "printer_papers" => self.printer_papers(&a)?,
             "link_list" => self.link_list(&a)?,
@@ -779,7 +770,6 @@ impl Automation {
             "content_delete" => self.content_delete(&a)?,
             "content_copy" => self.content_copy(&a)?,
             "doc_print" => self.doc_print(&a)?,
-            "doc_fix_hairlines" => self.fix_hairlines(&a)?,
             "attachment_add" => {
                 let path = self.resolve(a.str("path")?, false)?;
                 let bytes = read_input(&path)?;
@@ -799,7 +789,6 @@ impl Automation {
                 let edit = Edit::DeleteAttachment { key: a.str("name")?.into() };
                 self.apply(&a, edit)?
             }
-            "doc_convert_colours" => self.convert_colours(&a)?,
             "attachment_edit" => {
                 let key = a.opt_str("key")?;
                 let name = a.opt_str("name")?;
@@ -846,18 +835,9 @@ impl Automation {
             "doc_audit_redactions" => self.doc_audit_redactions(&a)?,
             "fill_sign_add" => self.fill_sign_add(&a)?,
             "fill_sign_date_format" => self.fill_sign_date_format(&a)?,
-            "measure_distance" => self.measurement_add(&a, pdfcraft_engine::measure::Kind::Distance)?,
-            "measure_perimeter" => self.measurement_add(&a, pdfcraft_engine::measure::Kind::Perimeter)?,
-            "measure_area" => self.measurement_add(&a, pdfcraft_engine::measure::Kind::Area)?,
-            "measure_info" => self.measurement_info(&a)?,
-            "measure_list" => self.measurement_list(&a)?,
-            "measure_scale" => self.measurement_scale(&a)?,
-            "measure_snap" => self.measurement_snap(&a)?,
-            "measure_export" => self.measurement_export(&a)?,
             "comment_list" => self.comment_list(&a)?,
             "comment_add" => self.comment_add(&a)?,
             "stamp_custom" => self.stamp_custom(&a)?,
-            "model_add" => self.model_add(&a)?,
             "comment_reply" => self.comment_reply(&a)?,
             "comment_set_status" => self.comment_set_status(&a)?,
             "sign_list" => self.sign_list(&a)?,
@@ -875,11 +855,9 @@ impl Automation {
             "form_set_script" => self.form_set_script(&a)?,
             "form_merge_data" => self.form_merge_data(&a)?,
             "form_actions" => self.form_actions(&a)?,
-            "form_detect_fields" => self.form_detect_fields(&a)?,
             "doc_compare" => self.doc_compare(&a)?,
             "action_list" => self.action_list()?,
             "pdfa_verify" => self.pdfa_verify(&a)?,
-            "print_readiness" => self.print_readiness(&a)?,
             "doc_export_office" => self.doc_export_office(&a)?,
             "pdfa_convert" => self.pdfa_convert(&a)?,
             "standards_remove_id" => {
@@ -896,9 +874,6 @@ impl Automation {
             "form_set_actions" => self.form_set_actions(&a)?,
             "ocr_status" => self.ocr_status()?,
             "ocr_recognize_files" => self.ocr_recognize_files(&a)?,
-            "ocr_words" => self.ocr_words(&a)?,
-            "ocr_review_apply" => self.ocr_review_apply(&a)?,
-            "ocr_dictionary" => self.ocr_dictionary(&a)?,
             "accessibility_report" => self.a11y_report(&a)?,
             "accessibility_review_record" => self.a11y_review_record(&a)?,
             "accessibility_review_save" => self.a11y_review_save(&a)?,

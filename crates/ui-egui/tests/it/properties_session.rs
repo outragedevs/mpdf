@@ -78,7 +78,7 @@ fn properties_session_inspection_tabs_do_not_rebase_pending_input() {
             custom.name = "Project".into();
             custom.value = "Unaccepted".into();
         }
-        h.state_mut().set_option("dialog", "space-audit").unwrap();
+        h.state_mut().set_option("dialog", "advanced").unwrap();
         h.run_steps(3);
         h.state_mut().session.apply(id, Edit::SetInfo { key: "Title".into(), value: "Newer title".into() }).unwrap();
         let generation = h.state().session.get(id).unwrap().edit_generation();
@@ -99,7 +99,7 @@ fn properties_session_clean_inspection_tab_follows_a_newer_edit() {
     let id = h.state().views[0].id;
     // No pending input: the typed title is cleared again before switching tabs.
     h.state_mut().props_draft.as_mut().unwrap().1[0].clear();
-    h.state_mut().set_option("dialog", "space-audit").unwrap();
+    h.state_mut().set_option("dialog", "advanced").unwrap();
     h.run_steps(3);
     h.state_mut().session.apply(id, Edit::SetInfo { key: "Title".into(), value: "Newer title".into() }).unwrap();
     let generation = h.state().session.get(id).unwrap().edit_generation();

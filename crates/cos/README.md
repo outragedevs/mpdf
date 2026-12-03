@@ -6,8 +6,7 @@ through a copy-on-write overlay, and written back incrementally or as a full rew
 - **Layer:** L1, standalone. The layering table lets it use only `pdfcraft-filters`,
   `pdfcraft-crypt` and `pdfcraft-geom` (`xtask/src/layers.rs::STANDALONE_DEPS`); it currently uses
   the first two. That keeps the parser and the crypto independently auditable and reusable.
-- `#![forbid(unsafe_code)]`, and the crate denies `unwrap`/`expect`/`panic!`/`todo!`. Builds for
-  `wasm32-unknown-unknown`.
+- `#![forbid(unsafe_code)]`, and the crate denies `unwrap`/`expect`/`panic!`/`todo!`.
 
 **The object graph is the document model.** Nothing is lifted into a tidier representation and
 written back out, because that is how data gets silently dropped. Typed views live above, in
@@ -94,8 +93,8 @@ object, retaining shared identity such as page-tree parent links; unrelated gene
 A full save keeps the file's `/ID` as it is, unless the document asked for a new identifier with
 `Document::require_full_save_with_new_id` (redaction and sanitizing do). Then both strings are
 regenerated, and `SaveOptions::id_entropy` can supply entropy for reproducible output (tests pin
-output this way). Without it the identifier mixes in fresh entropy from the host — the browser's
-`crypto.getRandomValues` on the web, the operating system's random hash seed on the desktop — so a
+output this way). Without it the identifier mixes in fresh entropy from the host — the operating
+system's random hash seed — so a
 fresh copy of the program cannot reproduce it. An encrypted file keeps the first string, because its
 key is derived from it.
 

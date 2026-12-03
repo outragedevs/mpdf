@@ -4,8 +4,7 @@
 
 Every format Acrobat Pro reads or writes, and PdfCraft's support for it. Acrobat's list comes from
 its bundle's `Info.plist` `CFBundleDocumentTypes` (what it opens) and its public documentation
-(Create PDF and Export PDF). PdfCraft's support comes from the code and
-`parity/acrobat-features.toml`. Summary in [target-app-parity.md](target-app-parity.md); gaps
+(Create PDF and Export PDF). PdfCraft's support comes from the code. Summary in [target-app-parity.md](target-app-parity.md); gaps
 in [gaps.md](gaps.md).
 
 Legend: **R** read/import, **W** write/export. Fidelity: *high* (tested against an external oracle
@@ -42,14 +41,14 @@ features total).
 | XDP opened as a document | R | none | none | Acrobat opens `.xdp` as a document type |
 | CSV / tab-delimited form data | W (merge to spreadsheet) | R W; merge to spreadsheet | good | `form.merge-to-spreadsheet` |
 | Comment summary (PDF) | W | W (comments only layout) | basic | `comment.summarize` partial |
-| Measurement CSV | W | W | good | `comment.measure-export` |
+| Measurement CSV | W | no | none | removed from mPDF on purpose (`why/removed-features.md`) |
 | Compare report (PDF) | W | W | good | `misc.compare-report` |
 | Action Wizard sequences (`.sequ`) | R W | own JSON actions; no `.sequ` | none for `.sequ` | `misc.action-wizard-*` |
 | Security settings (`.acrobatsecuritysettings`), `.apf` profiles, `.secstore` | R W | none | none | out of scope unless asked |
 | Search index (`.pdx`) | R W | none | none | `view.search-index` planned |
 | JDF / MJD job definitions | R | none | none | `print.jdf` planned (P3) |
 | Preflight profiles (`.kfp`) and reports | R W | none | none | gap 9 |
-| PDF Optimizer settings (`.optimize`) | R W | none (dialog settings not saved as presets) | none | `optimize.optimizer-presets` planned |
+| PDF Optimizer settings (`.optimize`) | R W | none | none | out of scope: the Optimizer window was removed from mPDF (`why/removed-features.md`) |
 
 ## Certificates and keys
 
@@ -63,14 +62,14 @@ features total).
 
 | Source | Acrobat | PdfCraft | Fidelity | Tests and evidence |
 |---|---|---|---|---|
-| JPEG, PNG, TIFF (multipage, and BigTIFF), GIF, BMP, JPEG 2000 | yes | yes (ICC profiles kept; DPI choices) | good | `create.from-images`, `create.from-multipage-tiff`, `bigtiff_images_become_pages` |
-| PCX | yes | no | none | in Acrobat's document types |
+| JPEG, PNG, TIFF (multipage, and BigTIFF), BMP | yes | yes (ICC profiles kept; DPI choices) | good | `create.from-images`, `create.from-multipage-tiff`, `bigtiff_images_become_pages` |
+| GIF, PCX, JPEG 2000 | yes | no | none | removed from mPDF on purpose (`why/removed-features.md`) |
 | Plain text | yes | yes | good | `create.from-text` |
 | Clipboard (image or text) | yes | yes | good | `create.from-clipboard` |
 | Screenshot | yes | no | none | `create.from-screenshot` planned |
-| Word, Excel, PowerPoint (and Visio, Publisher on Windows) | yes | yes, desktop only, through an installed LibreOffice (File ▸ Open); not Visio or Publisher | good where LibreOffice is (its layout, not measured against Acrobat) | `create.from-office` partial |
+| Word, Excel, PowerPoint (and Visio, Publisher on Windows) | yes | no (conversion through LibreOffice removed from mPDF on purpose) | none | `create.from-office` na |
 | HTML file, web page URL | yes | no | none | `create.from-html`, `create.from-web-page` planned |
-| RTF | yes | yes, through LibreOffice (as Office documents) | good where LibreOffice is | `create.from-office` partial |
+| RTF | yes | no (as Office documents) | none | `create.from-office` na |
 | PostScript / EPS (Distiller) | yes | no | none | `create.distiller` planned (P3) |
 | Markdown | no | no | none | `create.from-markdown` planned (P2; not an Acrobat feature) |
 | Scanner | yes | no | none | `ocr.scanner-acquire` planned |
@@ -83,9 +82,9 @@ features total).
 | Word (`.docx`) | yes, layout-preserving | flowing paragraphs and inferred tables (bordered only along the grid lines the page draws); positioned text/artwork only for pages with rotated text or text overlapping an image/watermark, with per-page sizes | **basic** (#773 synthetic invoice regression covered; exact fonts, vector rules and general layout fidelity remain incomplete) | `create.export-docx` partial |
 | Word 97–2003 (`.doc`) | yes | no | none | |
 | Excel (`.xlsx`), XML Spreadsheet 2003 | yes | no | none | `create.export-xlsx` planned |
-| PowerPoint (`.pptx`) | yes | slides per page: title from largest text, body text, images, tables (no slide overflow reflow / normAutofit; first page sets presentation dimensions) | basic | `create.export-pptx` partial |
+| PowerPoint (`.pptx`) | yes | removed from mPDF on purpose | none | `create.export-pptx` na |
 | RTF | yes | yes | basic | `create.export-rtf` |
-| HTML (single page, multiple pages) | yes | single file with headings, paragraphs, images, tables | basic | `create.export-html` partial |
+| HTML (single page, multiple pages) | yes | removed from mPDF on purpose | none | `create.export-html` na |
 | Plain text | yes | yes (reading order) | good (word-F1 0.98 vs `pdftotext`; reading order is scored separately, because F1 cannot see it) | `create.export-text`, `xtask text-oracle` |
 | Accessible text (from tags) | yes | no | none | `create.export-accessible-text` planned |
 | PNG, JPEG, TIFF | yes | yes | good | `create.export-png`, `create.export-jpeg-tiff` |

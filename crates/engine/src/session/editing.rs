@@ -202,7 +202,6 @@ impl Session {
         let doc = self.doc_mut(id)?;
         // An edit must never read globals from a completed-but-unapplied button invocation.
         // Fork its realm before any edit-triggered calculation, even if the edit later fails.
-        #[cfg(not(target_arch = "wasm32"))]
         if doc.js_runtime.lock().map_err(|_| EditError::Invalid("script runtime unavailable".into()))?.is_pending() {
             js::replace_runtime(&mut doc.js_runtime);
         }
@@ -728,14 +727,7 @@ impl Session {
             ) || matches!(e, Edit::MoveObjects { objects, .. } | Edit::DeleteObjects { objects, .. } if objects.iter().any(|o| o.kind == ObjectKind::Added))
         });
         let touches_marks = edit.is_none_or(|e| {
-            matches!(
-                e,
-                Edit::AddHeaderFooter { .. }
-                    | Edit::AddWatermark { .. }
-                    | Edit::AddBackground { .. }
-                    | Edit::AddPrinterMarks { .. }
-                    | Edit::RemoveMarks { .. }
-            )
+            matches!(e, Edit::AddHeaderFooter { .. } | Edit::AddWatermark { .. } | Edit::AddBackground { .. } | Edit::RemoveMarks { .. })
         });
         (touches_added, touches_marks)
     }

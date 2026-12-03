@@ -37,43 +37,36 @@ use pdfcraft_ui_egui::effects;
 
 #[cfg(target_os = "macos")]
 mod apple_events;
-mod compositor_gpu;
-mod decorations;
 mod diagnostics;
 mod logging;
 #[cfg(target_os = "windows")]
 mod motion;
 mod reopen;
-mod settings;
 mod single_instance;
 mod startup;
-mod text_scale;
 #[cfg(test)]
 #[path = "windows_manifest.rs"]
 mod windows_manifest;
 
-/// Freedesktop app id: the `.desktop` file name and the hicolor icon name.
-const APP_ID: &str = "ai.storyteller.pdfcraft";
-
 /// The app icon (assets/app-icon/README.md). macOS gets the version on Apple's icon grid, with a
-/// transparent margin; Windows and Linux get the full-bleed tile.
+/// transparent margin; Windows gets the full-bleed tile.
 #[cfg(target_os = "macos")]
 const APP_ICON_PNG: &[u8] = include_bytes!("../../../assets/app-icon/pdfcraft-1024.png");
 #[cfg(not(target_os = "macos"))]
-const APP_ICON_PNG: &[u8] = include_bytes!("../../../assets/app-icon/hicolor/256x256/apps/ai.storyteller.pdfcraft.png");
+const APP_ICON_PNG: &[u8] = include_bytes!("../../../assets/app-icon/pdfcraft-256.png");
 
 /// What `-h` / `--help` prints (#4076): a hint, not the full option list (that is this file's
 /// doc comment and the README). Scripts want `mpdf-cli`, which never opens a window.
 const USAGE: &str = "\
 Usage: mpdf [options] [files…]
 
-Opens the files in the PdfCraft desktop app.
+Opens the files in the mPDF desktop app.
 
 Options:
   --two-paged                 open command-line PDFs in noncontinuous two-page view
-  --new-window                open a window of its own instead of passing the files to a running PdfCraft
+  --new-window                open a window of its own instead of passing the files to a running mPDF
   --create-images [images…]   put the images in one PDF and ask for the page DPI
-  --combine files…            add the files to the Combine files tab, of a running PdfCraft if there is one
+  --combine files…            add the files to the Combine files tab, of a running mPDF if there is one
   --control <file>            enable the UI control channel (mpdf-cli ui --control <file> …)
   --page N, --zoom 150, --layout continuous, --theme dark, …
                               view settings applied once the files are open
@@ -94,29 +87,13 @@ fn print_and_exit(text: &str) -> eframe::Result {
 const LEGACY_STORAGE_KEY: &str = "printcraft";
 
 /// The preferences folder (`app.ron`, docs/development.md). In portable mode
-/// it is `mPDFData` beside the executable (#157). XDG desktops use the configuration base;
-/// other platforms retain eframe's mPDF folder. Logs and recovery stay in the data folder.
+/// it is `mPDFData` beside the executable (#157); otherwise eframe's mPDF folder. Logs and
+/// recovery stay in the data folder.
 fn settings_dir() -> Option<std::path::PathBuf> {
-    let legacy = eframe::storage_dir("mPDF");
-    match settings::directory(
-        cfg!(all(unix, not(target_os = "macos"))),
-        pdfcraft_ui_egui::portable::data_dir(),
-        legacy.clone(),
-        std::env::var_os("XDG_CONFIG_HOME").map(std::path::PathBuf::from),
-        std::env::home_dir(),
-    ) {
-        Ok(dir) => dir,
-        Err(e) => {
-            log::warn!("could not migrate preferences to the XDG configuration folder; using the original location: {e}");
-            legacy
-        }
-    }
+    pdfcraft_ui_egui::portable::data_dir().map(std::path::Path::to_path_buf).or_else(|| eframe::storage_dir("mPDF"))
 }
 
-/// Desktop launchers (GNOME Files, KDE Dolphin…) only recognise an app as the default handler for a
-/// mime type if its `Exec` takes URIs (`%u`/`%U`), not just paths (`%F`); the packaged `.desktop`
-/// file uses `%U` accordingly (packaging/linux/ai.storyteller.pdfcraft.desktop). Decode a local
-/// `file://` argument (`file:///path` or `file://localhost/path`) to a plain path here so the rest
+/// Some launchers hand the app URIs rather than paths. Decode a local `file://` argument (`file:///path` or `file://localhost/path`) to a plain path here so the rest
 /// of the app, which only ever opens paths, is unaffected. Other schemes (`http://`, `mailto:`…),
 /// URIs naming another host, and plain paths pass through untouched.
 fn path_from_arg(arg: String) -> String {
@@ -219,8 +196,6 @@ fn main() -> eframe::Result {
     let may_hand_off = startup.may_hand_off();
     let startup::Arguments { files, options, control_file, create_images, combine, two_paged, .. } = startup;
     let integrated = cfg!(target_os = "macos");
-    // GNOME on Wayland leaves the window frame to the app (src/decorations.rs).
-    let window_controls = if cfg!(any(target_os = "macos", target_os = "windows")) { None } else { decorations::app_drawn() };
     // The log file stays in the data folder; opened after the arguments (so `--version` leaves
     // no file behind).
     // Records logged until now are written to it first.
@@ -266,7 +241,6 @@ fn main() -> eframe::Result {
         create_images,
         combine,
         integrated,
-        window_controls,
         two_paged,
         reduced_effects,
         dithering,
@@ -283,8 +257,8 @@ fn main() -> eframe::Result {
     let started = Rc::new(Cell::new(false));
     let first = if choice == RendererChoice::Gl { eframe::Renderer::Glow } else { eframe::Renderer::Wgpu };
     let result = eframe::run_native(
-        "PdfCraft",
-        native_options(launch.integrated, launch.window_controls.is_some(), first, launch.dithering, partial_repaint(launch.reduced_effects)),
+        pdfcraft_ui_egui::i18n::product_name(),
+        native_options(launch.integrated, first, launch.dithering, partial_repaint(launch.reduced_effects)),
         app_creator(
             launch.clone(),
             Rc::clone(&started),
@@ -301,14 +275,8 @@ fn main() -> eframe::Result {
             // usually still works there, so that's better than quitting.
             log::error!("the GPU renderer (wgpu) didn't start: {e}. Starting with OpenGL instead; set PDFCRAFT_RENDERER=gl to skip wgpu.");
             eframe::run_native(
-                "PdfCraft",
-                native_options(
-                    launch.integrated,
-                    launch.window_controls.is_some(),
-                    eframe::Renderer::Glow,
-                    launch.dithering,
-                    partial_repaint(launch.reduced_effects),
-                ),
+                pdfcraft_ui_egui::i18n::product_name(),
+                native_options(launch.integrated, eframe::Renderer::Glow, launch.dithering, partial_repaint(launch.reduced_effects)),
                 app_creator(
                     launch,
                     started,
@@ -456,7 +424,6 @@ fn retry_with_gl(choice: RendererChoice, app_started: bool) -> bool {
 /// The window and renderer settings for one run.
 fn native_options(
     integrated: bool,
-    app_frame: bool,
     renderer: eframe::Renderer,
     dithering: bool,
     partial_repaint: eframe::egui_wgpu::PartialRepaint,
@@ -465,9 +432,7 @@ fn native_options(
         .with_title(pdfcraft_ui_egui::i18n::product_name())
         .with_inner_size([1440.0, 920.0])
         .with_min_inner_size(pdfcraft_ui_egui::MIN_WINDOW_SIZE)
-        .with_drag_and_drop(true)
-        // Wayland app id: matches packaging/linux/ai.storyteller.pdfcraft.desktop.
-        .with_app_id(APP_ID);
+        .with_drag_and_drop(true);
     // eframe replaces ICON_BIG with a system-sized icon on its first active frame.
     // An explicitly empty icon disables that setter (None selects eframe's default).
     // Windows installs both sizes directly through winit in app_creator instead.
@@ -484,15 +449,11 @@ fn native_options(
     if integrated {
         viewport = viewport.with_fullsize_content_view(true).with_titlebar_shown(false).with_title_shown(false);
     }
-    if app_frame {
-        // The tab strip is the title bar (pdfcraft_ui_egui::window_controls).
-        viewport = viewport.with_decorations(false);
-    }
     let persistence_path = settings_dir().map(|d| d.join("app.ron"));
     // Set explicitly, so the renderer never depends on which one eframe defaults to.
     let mut native = eframe::NativeOptions { viewport, persistence_path, renderer, ..Default::default() };
-    // PdfCraft installs its own last-resort system face (`PDFCRAFT_SYSTEM_FONTS`); eframe's
-    // provider would read every installed face, including proprietary ones, into every UI pass.
+    // mPDF draws its interface with embedded faces only; eframe's provider would read every
+    // installed face, including proprietary ones, into every UI pass.
     native.system_font_fallback = false;
     // Noise in every pixel against banding in gradients; a software rasterizer computes it on
     // the CPU, so it is left out after a start that drew in software (`effects`).
@@ -514,8 +475,6 @@ struct Launch {
     /// `--combine`: the files go to the Combine files tab.
     combine: bool,
     integrated: bool,
-    /// The window buttons the app draws, when the desktop leaves the frame to it.
-    window_controls: Option<pdfcraft_ui_egui::window_controls::Layout>,
     two_paged: bool,
     /// `PDFCRAFT_REDUCED_EFFECTS`.
     reduced_effects: effects::ReducedEffects,
@@ -529,18 +488,6 @@ struct Launch {
     dithering: bool,
     /// `PDFCRAFT_MAX_FPS`: the frame cap while effects are reduced.
     max_fps: u32,
-}
-
-/// Whether the window is a native Wayland one (not X11 or XWayland).
-#[cfg(all(unix, not(target_os = "macos")))]
-fn native_wayland(cc: &eframe::CreationContext<'_>) -> bool {
-    use raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
-    cc.display_handle().is_ok_and(|handle| matches!(handle.as_raw(), RawDisplayHandle::Wayland(_)))
-}
-
-#[cfg(not(all(unix, not(target_os = "macos"))))]
-fn native_wayland(_: &eframe::CreationContext<'_>) -> bool {
-    false
 }
 
 /// Decode `png` as a [`winit::window::Icon`] for the Windows taskbar and Alt+Tab (`ICON_BIG`).
@@ -598,7 +545,6 @@ fn app_creator<'a>(
         create_images,
         combine,
         integrated,
-        window_controls,
         two_paged,
         reduced_effects,
         dithering,
@@ -619,8 +565,6 @@ fn app_creator<'a>(
         if let Some(process_started) = diagnostics {
             app.perf.enable(Some(process_started));
         }
-        #[cfg(target_os = "linux")]
-        app.enable_desktop_theme();
         // The system's reopen-windows choice (macOS) starts the preference; a saved choice replaces it.
         app.reopen_last_session = reopen::system_default();
         if let Some(json) = cc.storage.and_then(|s| s.get_string("pdfcraft").or_else(|| s.get_string(LEGACY_STORAGE_KEY))) {
@@ -628,8 +572,6 @@ fn app_creator<'a>(
         }
         app.window_state = pdfcraft_ui_egui::window_state::WindowState::started_with(cc.storage);
         app.integrated_titlebar = integrated;
-        app.window_controls = window_controls;
-        app.system_text_scale = text_scale::system();
         // Windows' Animation effects setting, which Preferences ▸ Animation effects follows unless
         // it is set to On or Off.
         #[cfg(target_os = "windows")]
@@ -653,7 +595,7 @@ fn app_creator<'a>(
             }
         }
         if let Some(server) = instance {
-            app.os_events = Some(server.connect(&cc.egui_ctx, native_wayland(cc)));
+            app.os_events = Some(server.connect(&cc.egui_ctx));
         }
         if let Some(file) = &control_file {
             let client = app.attach_control(&cc.egui_ctx);
@@ -663,8 +605,6 @@ fn app_creator<'a>(
         if let Some(dir) = pdfcraft_ui_egui::RecoveryStore::default_dir() {
             app.enable_recovery(pdfcraft_ui_egui::RecoveryStore::new(dir));
         }
-        // The OCR Verify screen stores its per-language dictionary beside recovery data.
-        app.ocr_verify.dictionary_dir = pdfcraft_ui_egui::default_dictionary_dir();
         if let Some(state) = &cc.wgpu_render_state {
             let adapter = state.adapter.get_info();
             let max_texture_dimension_2d = state.device.limits().max_texture_dimension_2d;
@@ -897,10 +837,6 @@ fn stage_control_file(
 ///   desktop with a monitor on each GPU, issue #445) the discrete one wins, as the integrated one
 ///   may fail to present there. Where the system doesn't say which GPU drives a display (macOS,
 ///   containers, remote sessions) the power preference alone decides.
-/// - Under Wayland, the GPU the compositor draws with comes before all of that: the compositor
-///   says which one it is ([`compositor_gpu::compositor_gpu`]), and frames from another GPU may
-///   never reach the screen, even from the GPU behind the built-in panel when the compositor runs
-///   on the discrete one.
 /// - On Windows, use Direct3D 12, falling back to OpenGL, and never load Vulkan drivers unless
 ///   `WGPU_BACKEND` asks for them. Creating a Vulkan instance loads every installed Vulkan driver
 ///   into the process, and a faulty one (an Intel driver in issue #37) crashed PdfCraft before
@@ -930,8 +866,7 @@ fn configure_gpu(native: &mut eframe::NativeOptions) {
     if std::env::var_os("WGPU_POWER_PREF").is_none() {
         setup.power_preference = eframe::wgpu::PowerPreference::LowPower;
         let displays = display_gpus();
-        let compositor = compositor_gpu::compositor_gpu();
-        if !displays.is_empty() || compositor.is_some() {
+        if !displays.is_empty() {
             setup.native_adapter_selector = Some(std::sync::Arc::new(move |adapters, surface| {
                 let usable: Vec<&eframe::wgpu::Adapter> = adapters.iter().filter(|a| surface.is_none_or(|s| a.is_surface_supported(s))).collect();
                 let infos: Vec<(u32, u32, eframe::wgpu::DeviceType)> = usable
@@ -941,7 +876,7 @@ fn configure_gpu(native: &mut eframe::NativeOptions) {
                         (info.vendor, info.device, info.device_type)
                     })
                     .collect();
-                let picked = pick_adapter(&infos, &displays, compositor).and_then(|i| usable.get(i)).map(|a| (*a).clone());
+                let picked = pick_adapter(&infos, &displays).and_then(|i| usable.get(i)).map(|a| (*a).clone());
                 match &picked {
                     // Which GPU draws is the first question when a window stays black (#8, #378, #445).
                     Some(a) => {
@@ -989,22 +924,18 @@ struct DisplayGpu {
 /// The GPUs with a connected monitor, as far as the system says: Linux reads the DRM connectors
 /// in sysfs, Windows asks for the display devices attached to the desktop. Empty elsewhere.
 fn display_gpus() -> Vec<DisplayGpu> {
-    #[cfg(target_os = "linux")]
-    {
-        linux_display_gpus(std::path::Path::new("/sys/class/drm"))
-    }
     #[cfg(target_os = "windows")]
     {
         windows_display_gpus()
     }
-    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    #[cfg(unix)]
     {
         Vec::new()
     }
 }
 
 /// Records one display of GPU `pci`; a GPU driving several displays is one entry.
-#[cfg_attr(not(any(target_os = "linux", target_os = "windows")), allow(dead_code))]
+#[cfg_attr(unix, allow(dead_code))]
 fn add_display_gpu(gpus: &mut Vec<DisplayGpu>, pci: (u32, u32), primary: bool) {
     match gpus.iter_mut().find(|g| g.pci == pci) {
         Some(gpu) => gpu.primary |= primary,
@@ -1053,43 +984,11 @@ fn pci_ids(device_id: &str) -> Option<(u32, u32)> {
     Some((field("VEN_")?, field("DEV_")?))
 }
 
-/// Whether a DRM connector name (`eDP-1`, `LVDS-1`, `DSI-1`) is a laptop's built-in panel.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn is_internal_panel(connector: &str) -> bool {
-    ["eDP", "LVDS", "DSI"].iter().any(|kind| connector.starts_with(kind))
-}
-
-/// The GPUs with a connected monitor, read from the DRM connectors under `drm` (`card1-DP-3/status`
-/// is `connected`, `card1/device/{vendor,device}` hold `0x10de`).
-#[cfg(target_os = "linux")]
-fn linux_display_gpus(drm: &std::path::Path) -> Vec<DisplayGpu> {
-    let read_hex = |p: std::path::PathBuf| -> Option<u32> {
-        let s = std::fs::read_to_string(p).ok()?;
-        u32::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok()
-    };
-    let mut gpus: Vec<DisplayGpu> = Vec::new();
-    let Ok(entries) = std::fs::read_dir(drm) else { return gpus };
-    // A machine has a handful of connectors; the cap only bounds a pathological sysfs.
-    for entry in entries.flatten().take(256) {
-        let name = entry.file_name();
-        let Some((card, connector)) = name.to_str().and_then(|n| n.split_once('-')) else { continue };
-        let connected = std::fs::read_to_string(entry.path().join("status")).is_ok_and(|s| s.trim() == "connected");
-        if !connected {
-            continue;
-        }
-        let device = drm.join(card).join("device");
-        let (Some(v), Some(d)) = (read_hex(device.join("vendor")), read_hex(device.join("device"))) else { continue };
-        add_display_gpu(&mut gpus, (v, d), is_internal_panel(connector));
-    }
-    gpus
-}
-
-/// Index of the adapter to draw with: the GPU the Wayland compositor draws with (`compositor`, by
-/// PCI ids) first, then one that drives a display. Among several of those, the one driving the
+/// Index of the adapter to draw with: one that drives a display first. Among several of those, the one driving the
 /// primary display (a hybrid laptop's panel, #8; the primary display on Windows, #378), or else,
 /// with no primary display known (a Linux desktop with a monitor on each GPU, #445), the discrete
 /// one. Otherwise the most frugal kind: integrated, discrete, other, virtual, software.
-fn pick_adapter(adapters: &[(u32, u32, eframe::wgpu::DeviceType)], displays: &[DisplayGpu], compositor: Option<(u32, u32)>) -> Option<usize> {
+fn pick_adapter(adapters: &[(u32, u32, eframe::wgpu::DeviceType)], displays: &[DisplayGpu]) -> Option<usize> {
     use eframe::wgpu::DeviceType;
     let display = |pci: (u32, u32)| displays.iter().find(|g| g.pci == pci);
     let multi_gpu_desktop = displays.len() > 1 && !displays.iter().any(|g| g.primary);
@@ -1110,7 +1009,7 @@ fn pick_adapter(adapters: &[(u32, u32, eframe::wgpu::DeviceType)], displays: &[D
                 DeviceType::VirtualGpu => 4,
                 DeviceType::Cpu => 5,
             };
-            (compositor != Some((*vendor, *device)), !drives_display, !drives_primary, rank)
+            (!drives_display, !drives_primary, rank)
         })
         .map(|(i, _)| i)
 }

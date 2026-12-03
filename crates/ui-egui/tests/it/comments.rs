@@ -1342,7 +1342,7 @@ fn the_panel_keeps_its_width_with_a_reply_box_open() {
     if crate::support::skip_without_catalogs("the_panel_keeps_its_width_with_a_reply_box_open") {
         return;
     }
-    // The reply row reserved 48 px for "Post"; Russian's wider button overflowed it, and a
+    // The reply row reserved 48 px for "Post"; a wider translated button overflowed it, and a
     // resizable panel keeps the width its content used, so every repaint widened the panel.
     let mut h = harness(|app| app.set_option("panel", "comments").unwrap());
     field(&h, "Add a comment").click();
@@ -1355,10 +1355,11 @@ fn the_panel_keeps_its_width_with_a_reply_box_open() {
     h.run_steps(2);
     field(&h, "Add a reply").type_text("Agreed");
     h.run_steps(1);
-    h.state_mut().set_option("language", "ru").unwrap();
+    h.state_mut().set_option("language", "de").unwrap();
     h.run_steps(3);
     let before = panel_width(&h);
-    h.get_by_label("Опубликовать").hover();
+    let de = pdfcraft_ui_egui::i18n::Lang::from_code("de").unwrap();
+    h.get_by_label(pdfcraft_ui_egui::i18n::tr(de, "Post")).hover();
     for _ in 0..30 {
         h.run_steps(1);
     }
@@ -3001,12 +3002,7 @@ fn a_middle_drag_with_a_drawing_tool_scrolls_instead_of_drawing() {
     assert!(!s.session.get(s.views[0].id).unwrap().dirty, "scrolling never edits the PDF");
     assert!(!s.views[0].middle_panning(), "releasing the wheel ends the pan");
     let moved = s.views[0].page_screen_rect(0).expect("page 1 on screen").top();
-    if cfg!(target_os = "linux") {
-        // Linux auto-scrolls while the wheel is held and stops on release.
-        assert!(!s.views[0].auto_scrolling());
-    } else {
-        assert!((moved - (top - 120.0)).abs() < 1.0, "the page follows the pointer: {top} -> {moved}");
-    }
+    assert!((moved - (top - 120.0)).abs() < 1.0, "the page follows the pointer: {top} -> {moved}");
     // The tool still draws with the primary button afterwards.
     drag_pt(&mut h, (60.0, 120.0), (200.0, 80.0));
     let kinds: Vec<String> = comments(&h).into_iter().map(|a| a.subtype).collect();
@@ -4519,6 +4515,10 @@ fn closing_a_pop_up_saves_its_typed_text() {
 /// so longer labels (German here) pushed it over the side panel next to a selection on the right.
 #[test]
 fn the_selection_bar_stays_inside_the_pages_area() {
+    // The German labels are what make the bar long enough to need the clamp.
+    if crate::support::skip_without_catalogs("the_selection_bar_stays_inside_the_pages_area") {
+        return;
+    }
     let mut h = harness(|app| app.set_option("language", "de").unwrap());
     // Narrower than the harness, as with a side panel open.
     h.set_size(egui::vec2(1100.0, 900.0));
@@ -4688,30 +4688,6 @@ fn hotbar_settings_button_shows_one_tooltip() {
     }
     assert_eq!(h.query_all_by_label("Hotbar settings / add tools").count(), 1, "the tooltip shows");
     assert_eq!(names(&h), 1, "the button's name, and no second tooltip");
-}
-
-#[test]
-fn hotbar_picker_searches_translated_tool_labels() {
-    if crate::support::skip_without_catalogs("hotbar_picker_searches_translated_tool_labels") {
-        return;
-    }
-    use pdfcraft_ui_egui::i18n::{Lang, tr};
-    let french = Lang::from_code("fr").unwrap();
-    let mut h = harness(|app| {
-        app.set_option("language", "fr").unwrap();
-    });
-    // The button and the search field are in French too, in the catalog's words.
-    h.get_by_label(tr(french, "Hotbar settings")).click();
-    h.run_steps(3);
-    let search = tr(french, "Search all tools…");
-    field(&h, search).click();
-    h.run_steps(2);
-    field(&h, search).type_text("Dessiner");
-    h.run_steps(3);
-    h.get_by_role_and_label(Role::CheckBox, "Dessiner à main levée").click();
-    h.run_steps(3);
-    let saved: serde_json::Value = serde_json::from_str(&h.state().persist()).unwrap();
-    assert_eq!(saved["hotbar"]["tools"], serde_json::json!(["comment.ink"]));
 }
 
 #[test]
@@ -5746,29 +5722,6 @@ fn edit_delete_from_a_native_menu_under_the_full_screen_prompt_leaves_the_commen
     }
 }
 
-/// The OCR Verify screen takes the pages' place, and the pages' own chords don't reach them under
-/// it: ⌘A selects none of the hidden page's text, and ⌘= leaves its zoom. Both acted on the
-/// hidden page, and stayed after the screen closed.
-#[test]
-fn chords_on_the_ocr_verify_screen_leave_the_hidden_page() {
-    let mut h = harness(|_| {});
-    h.state_mut().ocr_verify.open = true;
-    h.run_steps(3);
-    assert!(h.state().views[0].selected_text().is_none(), "nothing is selected");
-    let zoom = h.state().views[0].zoom;
-    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
-    h.run_steps(3);
-    assert!(h.state().views[0].selected_text().is_none(), "⌘A on the OCR Verify screen selected the hidden page's text");
-    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Equals);
-    h.run_steps(3);
-    assert_eq!(h.state().views[0].zoom, zoom, "⌘= on the OCR Verify screen zoomed the hidden page");
-    h.state_mut().ocr_verify.open = false;
-    h.run_steps(3);
-    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
-    h.run_steps(3);
-    assert!(h.state().views[0].selected_text().is_some(), "with the screen closed, ⌘A selects the page's text");
-}
-
 /// The comment card's "…" menu is drawn from the button on the selected card. Undo with the menu
 /// open deselects the card, and egui kept the menu open with nowhere to show it: an open popup,
 /// which held every page key, H included.
@@ -5805,20 +5758,6 @@ fn copy_with_a_menu_open_copies_no_comment() {
     h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::C);
     h.run_steps(3);
     assert!(h.state().comment_clipboard.is_none(), "⌘C with a menu open copied the comment");
-}
-
-/// The OCR Verify screen takes the window: an arrow there leaves the comment selected on the
-/// hidden page where it is. It moved it.
-#[test]
-fn an_arrow_on_the_ocr_verify_screen_leaves_the_selected_comment() {
-    let mut h = selected_square();
-    let before = comments(&h)[0].rect;
-    h.state_mut().ocr_verify.open = true;
-    h.run_steps(3);
-    h.key_press(egui::Key::ArrowRight);
-    h.run_steps(3);
-    assert_eq!(h.state().views[0].comments.selected, Some((0, 0)), "the comment is still selected");
-    assert_eq!(comments(&h)[0].rect, before, "the hidden comment moved");
 }
 
 /// #5767: Make Properties Default on a text box or callout keeps its font size too, so the next

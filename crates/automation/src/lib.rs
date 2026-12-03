@@ -16,24 +16,19 @@
 
 mod a11y;
 mod batch;
-mod bates;
 mod comments;
 mod content;
 mod conventions;
 pub mod file_access;
 mod forms;
-mod hairlines;
 mod layers;
 mod links;
 #[cfg(feature = "mcp")]
 pub mod mcp;
-mod measure;
-mod model3d;
-mod model_render;
-mod print_colour;
 mod printing;
 mod reading;
 mod redact;
+mod retired;
 mod signing;
 mod text_cache;
 mod tools;
@@ -77,12 +72,6 @@ pub(crate) use paths::{read_input, read_input_bytes};
 #[cfg(test)]
 use paths::{write_atomic_synced, write_atomic_with};
 
-struct OcrReview {
-    handle: u64,
-    guard: pdfcraft_engine::ocr::OcrGuard,
-    pages: Vec<pdfcraft_engine::ocr::OcrPage>,
-}
-
 /// A headless PdfCraft session driven by tool calls.
 pub struct Automation {
     session: Session,
@@ -100,9 +89,6 @@ pub struct Automation {
     /// Documents that lost a listing to the cap. A page of one with no listing is refused rather
     /// than read as "a number is a position", which the page may no longer match.
     evicted: HashSet<DocId>,
-    /// Review sessions held for `ocr_words` (a guard and the pages read), by document.
-    ocr_reviews: HashMap<DocId, OcrReview>,
-    next_ocr_review: u64,
     /// What object_copy copied, for object_paste into any open document.
     objects_clipboard: Option<pdfcraft_engine::ObjectClipboard>,
 }
@@ -123,8 +109,6 @@ impl Automation {
             texts: TextCache::default(),
             listed: HashMap::new(),
             evicted: HashSet::new(),
-            ocr_reviews: HashMap::new(),
-            next_ocr_review: 0,
             objects_clipboard: None,
         }
     }

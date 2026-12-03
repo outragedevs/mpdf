@@ -12,6 +12,20 @@ disallowed-methods = [
     { path = "egui::Ui::radio", reason = "use radio from crates/ui-egui/src/widgets.rs, which is outlined and filled" },
     { path = "egui::Ui::radio_value", reason = "use radio_value from crates/ui-egui/src/widgets.rs, which is outlined and filled" },
     { path = "egui::RadioButton::new", reason = "use radio from crates/ui-egui/src/widgets.rs, which is outlined and filled" },
+    # egui names its colour button "Color" in English for screen readers, whatever the language.
+    { path = "egui::Ui::color_edit_button_srgba", reason = "use colour_well from crates/ui-egui/src/widgets.rs, which names it in the interface language" },
+    { path = "egui::Ui::color_edit_button_hsva", reason = "use colour_well from crates/ui-egui/src/widgets.rs, which names it in the interface language" },
+    { path = "egui::Ui::color_edit_button_srgb", reason = "use colour_well from crates/ui-egui/src/widgets.rs, which names it in the interface language" },
+    { path = "egui::Ui::color_edit_button_rgb", reason = "use colour_well from crates/ui-egui/src/widgets.rs, which names it in the interface language" },
+    { path = "egui::Ui::color_edit_button_srgba_premultiplied", reason = "use colour_well from crates/ui-egui/src/widgets.rs, which names it in the interface language" },
+    { path = "egui::Ui::color_edit_button_srgba_unmultiplied", reason = "use colour_well from crates/ui-egui/src/widgets.rs, which names it in the interface language" },
+    { path = "egui::Ui::color_edit_button_rgba_premultiplied", reason = "use colour_well from crates/ui-egui/src/widgets.rs, which names it in the interface language" },
+    { path = "egui::Ui::color_edit_button_rgba_unmultiplied", reason = "use colour_well from crates/ui-egui/src/widgets.rs, which names it in the interface language" },
+    { path = "egui::color_picker::color_edit_button_hsva", reason = "use colour_well from crates/ui-egui/src/widgets.rs, which names it in the interface language" },
+    { path = "egui::color_picker::color_edit_button_srgba", reason = "use colour_well from crates/ui-egui/src/widgets.rs, which names it in the interface language" },
+    { path = "egui::color_picker::color_edit_button_srgb", reason = "use colour_well from crates/ui-egui/src/widgets.rs, which names it in the interface language" },
+    { path = "egui::color_picker::color_edit_button_rgb", reason = "use colour_well from crates/ui-egui/src/widgets.rs, which names it in the interface language" },
+    { path = "egui::color_picker::color_edit_button_rgba", reason = "use colour_well from crates/ui-egui/src/widgets.rs, which names it in the interface language" },
 ]
 cognitive-complexity-threshold = 30
 

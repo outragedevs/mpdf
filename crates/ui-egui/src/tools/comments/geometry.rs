@@ -94,7 +94,7 @@ pub(super) fn point_handle(cx: &PageCx<'_>, a: &Annotation, p: Pos2) -> Option<u
 /// next end or corner of a line, arrow, connected lines, polygon or cloud.
 pub(crate) fn held(last: Option<&[f64; 2]>, to: [f64; 2], shift: bool) -> [f64; 2] {
     match last {
-        Some(l) if shift => pdfcraft_engine::measure::snap::ortho(*l, to),
+        Some(l) if shift => pdfcraft_engine::ortho(*l, to),
         _ => to,
     }
 }

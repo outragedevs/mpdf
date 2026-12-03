@@ -1,5 +1,5 @@
-//! The PDF Optimizer (execution plan M11.1; Acrobat: Reduce File Size and Optimize PDF ▸
-//! Advanced optimization).
+//! The PDF Optimizer (execution plan M11.1; Acrobat: Reduce File Size, and `doc_optimize`'s
+//! settings).
 //!
 //! - **Merge image fragments:** a page picture some PDF printers draw as thousands of images one
 //!   pixel row high is put back together into one image first (see [`fragments`]), so the image
@@ -36,7 +36,6 @@
 
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
-mod audit;
 mod external_refs;
 mod form_actions;
 pub mod fragments;
@@ -46,8 +45,6 @@ mod pool;
 mod samples;
 mod tiles;
 mod unused;
-
-pub use audit::{SpaceCategory, SpaceUse, audit_space};
 
 use pdfcraft_cos::{Dict, Document, ImageBudget, MAX_PAGE_DECODED, ObjRef, Object, Stream, serialize};
 use pdfcraft_filters::{Filter, Params};

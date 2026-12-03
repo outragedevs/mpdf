@@ -3,8 +3,6 @@
 //! (images keep their proportions), double-click text to retype it, format it from the panel,
 //! Delete to remove it. Each change is one undoable engine edit.
 
-#[cfg(not(target_arch = "wasm32"))]
-use crate::file_filter::AddFilterAnyCase as _;
 use egui::{Color32, CornerRadius, Pos2, Rect, Stroke};
 use pdfcraft_engine::{Added, AddedContent, AddedText, Edit};
 use pdfcraft_render::DocInfo;
@@ -972,12 +970,16 @@ impl crate::PdfCraftApp {
     /// Pick an image file for the active document, read it, and call `then` with its name and
     /// bytes: now when `save_override` answers (tests and automation never see a native dialog),
     /// otherwise on a later frame, and only if that document is still the active one.
-    #[cfg(not(target_arch = "wasm32"))]
     fn pick_image(&mut self, title: &str, then: impl FnOnce(&mut Self, String, Vec<u8>) + Send + 'static) {
         let read = |app: &mut Self, path: std::path::PathBuf| match std::fs::read(&path) {
             Ok(bytes) => {
                 let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                then(app, name, bytes);
+                let bytes = std::sync::Arc::new(bytes);
+                if app.refuse_removed_image(&name, &bytes) {
+                    return;
+                }
+                // The only owner of the buffer: taken back without a copy.
+                then(app, name, std::sync::Arc::unwrap_or_clone(bytes));
             }
             Err(e) => app.notify_fmt("Couldn't read {name}: {e}", &[("name", &path.display().to_string()), ("e", &e.to_string())]),
         };
@@ -985,9 +987,7 @@ impl crate::PdfCraftApp {
             Some(p) if p.ends_with(".png") || p.ends_with(".jpg") => read(self, p.into()),
             Some(_) => {}
             None => {
-                let dialog = rfd::AsyncFileDialog::new()
-                    .add_filter_any_case(tl!("Images"), &["png", "jpg", "jpeg", "tif", "tiff", "gif", "bmp", "jp2", "j2k", "jpx"])
-                    .set_title(title);
+                let dialog = rfd::AsyncFileDialog::new().add_filter(tl!("Images"), &["png", "jpg", "jpeg", "tif", "tiff", "bmp"]).set_title(title);
                 let target = self.active_ids().map(|(_, id)| id);
                 self.ask_one(crate::pickers::Ask::File(dialog), target, read);
             }
@@ -996,24 +996,17 @@ impl crate::PdfCraftApp {
 
     /// Edit a PDF ▸ Add content ▸ Image: pick a file and place it in the middle of the current page.
     pub fn add_image_dialog(&mut self) {
-        #[cfg(not(target_arch = "wasm32"))]
         self.pick_image(tl!("Choose an image"), |app, name, bytes| app.add_image(name, bytes));
-        #[cfg(target_arch = "wasm32")]
-        self.notify_tr("Adding images arrives on the web with file pickers for images");
     }
 
     /// The page menu's Add image behind the text: pick a file and place it in the middle of the
     /// current page, under the page's own text and pictures.
     pub fn add_image_behind_dialog(&mut self) {
-        #[cfg(not(target_arch = "wasm32"))]
         self.pick_image(tl!("Choose an image"), |app, name, bytes| app.add_image_on_layer(name, bytes, true));
-        #[cfg(target_arch = "wasm32")]
-        self.notify_tr("Adding images arrives on the web with file pickers for images");
     }
 
     /// Edit text & images ▸ Replace Image: pick a file to draw in a page image's place.
     pub(crate) fn replace_page_image_dialog(&mut self, page: usize, index: usize) {
-        #[cfg(not(target_arch = "wasm32"))]
         self.pick_image(tl!("Replace image"), move |app, name, bytes| {
             app.apply_edit(Edit::EditPageImage {
                 page,
@@ -1021,11 +1014,6 @@ impl crate::PdfCraftApp {
                 change: pdfcraft_engine::ImageEdit::Replace { name, bytes: std::sync::Arc::new(bytes) },
             });
         });
-        #[cfg(target_arch = "wasm32")]
-        self.notify_fmt(
-            "Replacing images on page {p} arrives on the web with image pickers ({i})",
-            &[("p", &(page + 1).to_string()), ("i", &index.to_string())],
-        );
     }
 
     /// Edit text & images ▸ Save Image As.
@@ -1054,14 +1042,9 @@ impl crate::PdfCraftApp {
         }
         let Some(pixels) = self.session.get(id).map(|d| d.page_image_rgba(page, index)) else { return false };
         let copied = pixels.and_then(|(w, h, rgba)| {
-            #[cfg(not(target_arch = "wasm32"))]
             if self.system_clipboard {
                 let img = arboard::ImageData { width: w as usize, height: h as usize, bytes: std::borrow::Cow::Borrowed(&rgba) };
                 crate::os_clipboard::with(|c| c.set_image(img)).map_err(|e| e.to_string())?;
-            }
-            #[cfg(target_arch = "wasm32")]
-            if self.system_clipboard {
-                return Err("the web version can't put images on the clipboard yet; use Save Image As".to_string());
             }
             self.last_copied_file = None;
             self.last_copied_image = Some((w, h, rgba));
@@ -1139,46 +1122,33 @@ impl crate::PdfCraftApp {
             self.notify("The selected image field identity is invalid");
             return;
         }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            let name = name.to_string();
-            let Some(generation) = self.session.get(id).map(|d| d.edit_generation()) else { return };
-            self.pick_image(tl!("Select Icon"), move |app, _, bytes| {
-                if app.session.get(id).is_none_or(|d| d.edit_generation() != generation) {
-                    app.notify("The document changed while choosing the image; the picture was not applied");
-                    return;
+        let name = name.to_string();
+        let Some(generation) = self.session.get(id).map(|d| d.edit_generation()) else { return };
+        self.pick_image(tl!("Select Icon"), move |app, _, bytes| {
+            if app.session.get(id).is_none_or(|d| d.edit_generation() != generation) {
+                app.notify("The document changed while choosing the image; the picture was not applied");
+                return;
+            }
+            let image = std::sync::Arc::new(bytes);
+            let edit = match identity {
+                Some(key) => {
+                    Edit::SetFieldImageTarget { name, object: pdfcraft_cos::ObjRef { num: (key >> 16) as u32, generation: key as u16 }, image }
                 }
-                let image = std::sync::Arc::new(bytes);
-                let edit = match identity {
-                    Some(key) => {
-                        Edit::SetFieldImageTarget { name, object: pdfcraft_cos::ObjRef { num: (key >> 16) as u32, generation: key as u16 }, image }
-                    }
-                    None => Edit::SetFieldImage { name, image },
-                };
-                match app.session.apply(id, edit) {
-                    // Every view of the document shows the picture (split view shows it twice).
-                    Ok(_) => app.document_changed_through(id, app.asking_tab(id)),
-                    Err(e) => app.notify(e.to_string()),
-                }
-            });
-        }
-        #[cfg(target_arch = "wasm32")]
-        let _ = (id, identity);
-        #[cfg(target_arch = "wasm32")]
-        self.notify_fmt("{name}: choosing images arrives on the web with file pickers for images", &[("name", &name)]);
+                None => Edit::SetFieldImage { name, image },
+            };
+            match app.session.apply(id, edit) {
+                // Every view of the document shows the picture (split view shows it twice).
+                Ok(_) => app.document_changed_through(id, app.asking_tab(id)),
+                Err(e) => app.notify_edit_error(&e),
+            }
+        });
     }
 
     /// Edit image ▸ Replace: pick a file for the selected image.
     pub fn replace_image_dialog(&mut self, page: usize, index: usize) {
-        #[cfg(not(target_arch = "wasm32"))]
         self.pick_image(tl!("Replace image"), move |app, name, bytes| {
             app.apply_edit(Edit::ReplaceImage { page, index, name, bytes: std::sync::Arc::new(bytes) });
         });
-        #[cfg(target_arch = "wasm32")]
-        {
-            let _ = (page, index);
-            self.notify_tr("Replacing images arrives on the web with image file pickers");
-        }
     }
 
     /// Place image `bytes` in the middle of the current page and select it.
@@ -1221,11 +1191,8 @@ impl crate::PdfCraftApp {
         if self.clipboard_override.is_some() {
             return false;
         }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            if self.system_clipboard {
-                return matches!(crate::os_clipboard::for_image_paste(), Some(crate::create_ui::Clip::Image { .. }));
-            }
+        if self.system_clipboard {
+            return matches!(crate::os_clipboard::for_image_paste(), Some(crate::create_ui::Clip::Image { .. }));
         }
         self.last_copied_image.is_some() || self.last_copied_file.is_some()
     }
@@ -1261,18 +1228,8 @@ impl crate::PdfCraftApp {
     }
 
     fn paste_image_internal(&mut self, page: usize, rect: Option<[f64; 4]>, at: Option<[f64; 2]>) -> bool {
-        #[cfg(not(target_arch = "wasm32"))]
         let system = if self.clipboard_override.is_none() && self.system_clipboard { crate::os_clipboard::for_image_paste() } else { None };
-        #[cfg(target_arch = "wasm32")]
-        let system = None;
-        self.paste_image_with_system(
-            page,
-            rect,
-            at,
-            system,
-            cfg!(not(target_arch = "wasm32")) && self.system_clipboard,
-            self.clipboard_override.clone(),
-        )
+        self.paste_image_with_system(page, rect, at, system, self.system_clipboard, self.clipboard_override.clone())
     }
 
     fn paste_image_with_system(

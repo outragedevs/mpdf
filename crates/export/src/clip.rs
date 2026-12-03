@@ -2,8 +2,7 @@
 //! fragment for the clipboard (inline styles, so a word processor keeps font, size, weight,
 //! slant and colour when it pastes).
 
-use crate::as_html::allowed;
-use crate::{esc, hex};
+use crate::{allowed, esc, hex};
 
 /// Spans kept for one copy; text past it is left out and [`ClipText::truncated`] is set.
 pub const MAX_CLIP_SPANS: usize = 20_000;

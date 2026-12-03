@@ -7,7 +7,7 @@
       "expect": {"error": null}
     },
     {
-      "event": {"op": "click", "label": "Space Audit"},
+      "event": {"op": "click", "label": "Advanced"},
       "expect": {"error": null}
     },
     {
@@ -23,7 +23,7 @@
       "expect": {"error": null}
     },
     {
-      "event": {"op": "click", "label": "Space Audit"},
+      "event": {"op": "click", "label": "Advanced"},
       "expect": {"error": null}
     },
     {
@@ -47,7 +47,7 @@
       "expect": {"error": null}
     },
     {
-      "event": {"op": "click", "label": "Space Audit"},
+      "event": {"op": "click", "label": "Advanced"},
       "expect": {"error": null}
     },
     {

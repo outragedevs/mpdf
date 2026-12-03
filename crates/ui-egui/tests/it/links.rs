@@ -30,12 +30,13 @@ fn the_interface_has_no_publisher_links() {
     assert_eq!(h.state().last_opened_url, None, "nothing was opened");
 }
 
-/// About names where the app comes from in plain text, and shows none of the original's marks.
+/// About names where the app comes from in plain text, and shows none of the original's marks or
+/// its publisher's name.
 #[test]
 fn about_dialog_says_what_it_is_based_on_without_the_marks() {
     let h = harness(|app| app.dialog = Some(Dialog::About));
-    h.get_by_label("Based on PdfCraft by the ArtCraft team.");
-    assert_eq!(h.query_all_by_label("ArtCraft").count(), 0, "a mark or wordmark (alt text) is still shown");
+    h.get_by_label("Based on PdfCraft, an open-source PDF application.");
+    assert_eq!(h.query_all_by_label_contains("ArtCraft").count(), 0, "the publisher's name, a mark or wordmark (alt text) is still shown");
     assert!(h.query_by_label("Join our Discord").is_none());
 }
 

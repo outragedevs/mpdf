@@ -12,7 +12,6 @@ impl PdfCraftApp {
         if self.close_request.is_some() {
             // These dialogs are drawn after the save prompt and own the keyboard while open.
             // Don't let Escape or Return resolve unsaved work underneath one.
-            #[cfg(not(target_arch = "wasm32"))]
             if self.script_pending.as_ref().is_some_and(|pending| pending.has_prompt()) {
                 return;
             }
@@ -41,8 +40,8 @@ impl PdfCraftApp {
         // chords wait meanwhile: the registered commands', Select all and the view's.
         let chords = !craft_menu::bar::is_open(ctx) && !craft_menu::bar::is_focused(ctx);
         // The pages' own chords (Select all, the view's) don't reach pages something covers: the
-        // full-screen and update prompts, or the OCR Verify screen in their place (a dialog has
-        // returned above, and the palette holds the keyboard).
+        // full-screen and update prompts (a dialog has returned above, and the palette holds the
+        // keyboard).
         let page_chords = !self.covers_pages();
         if chords {
             self.registry_shortcuts(ctx);
@@ -122,8 +121,7 @@ impl PdfCraftApp {
     /// - a press held on the pages, which Escape cancels with whatever it was dragging, drawing,
     ///   moving or selecting (`canvas::cancel_on_escape`);
     /// - the fields selected in Prepare a form and its area selection (`prepare::keys`), the
-    ///   selected added text or image (`content_ui::keys`), a measurement begun
-    ///   (`measure_ui::page_input`);
+    ///   selected added text or image (`content_ui::keys`);
     /// - a comment or Fill & Sign tool, which Escape drops for Select (`comments::keys`).
     ///
     /// The page grid (Organize) has its own keys and none of the above: there Escape drops the
@@ -156,13 +154,10 @@ impl PdfCraftApp {
             && view.content.draft.is_none()
             && !(self.quick_tool == QuickTool::EditText && view.image_selection.is_some())
             && !canvas::waiting(&view.pending_edit).iter().any(|e| matches!(e, pdfcraft_engine::Edit::EditPageImage { .. }));
-        let measuring =
-            matches!(self.quick_tool, QuickTool::Measure(_)) && !view.measure.points.is_empty() && doc.is_some_and(|d| d.allows_annotation());
         view.escape_ends_page_work()
             || held
             || self.is_preparing() && view.prepare.escape_ends_something()
             || content
-            || measuring
             || matches!(self.quick_tool, QuickTool::Comment(_) | QuickTool::Fill(_))
     }
 
@@ -274,6 +269,6 @@ impl PdfCraftApp {
     }
 }
 
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod escape_tests;

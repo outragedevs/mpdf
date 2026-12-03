@@ -10,14 +10,11 @@ use crate::{CloseRequest, Dialog, PdfCraftApp, PropsTab, panels::human_size, wid
 pub(super) mod appearance;
 pub mod bookmark_styles_ui;
 pub(super) mod comment_props;
-pub(super) mod convert_colours_ui;
 pub(super) mod credits;
-pub(super) mod hairlines_ui;
 pub(super) mod marks_ui;
 pub(super) mod pageboxes;
 pub(super) mod palette;
 pub(super) mod preferences;
-pub(super) mod printer_marks_ui;
 mod prompts;
 pub(super) mod protect;
 pub(super) mod rename_ui;
@@ -58,9 +55,6 @@ struct Pending {
     link_command: Option<&'static str>,
     protect_now: bool,
     boxes_now: bool,
-    printer_marks_now: bool,
-    colours_now: bool,
-    fix_hairlines_now: bool,
     marks_now: bool,
     export_now: bool,
     props_now: bool,
@@ -75,7 +69,6 @@ struct Pending {
     overwrite_elsewhere: bool,
     lock_answer: Option<bool>,
     summarize_now: bool,
-    optimize_now: bool,
     duplicate_now: Option<Edit>,
     page_props_now: Option<(pdfcraft_engine::DocId, u64, Edit)>,
     attachment_description_now: Option<(pdfcraft_engine::DocId, Edit)>,
@@ -103,7 +96,6 @@ pub fn show(app: &mut PdfCraftApp, ctx: &egui::Context) {
     dialogs(app, ctx);
     // Above Document Properties when Security's Unlock… asked for it; script prompts stay on top.
     unlock(app, ctx);
-    #[cfg(not(target_arch = "wasm32"))]
     app.show_script_dialog(ctx);
 }
 
@@ -136,10 +128,6 @@ fn dialogs(app: &mut PdfCraftApp, ctx: &egui::Context) {
     // Properties ▸ Fonts shows the fonts as they are now, after any content edits.
     if let (Dialog::Properties(PropsTab::Fonts), Some((_, id))) = (dialog, app.active_ids()) {
         app.session.refresh_fonts(id);
-    }
-    // Properties ▸ Space Audit walks the whole file, so it is measured once per edit, not per frame.
-    if dialog == Dialog::Properties(PropsTab::SpaceAudit) {
-        app.refresh_space_audit();
     }
     let mut req = Pending::default();
     // Every dialog shares this modal. A different dialog than the one shown before starts from
@@ -274,26 +262,10 @@ fn dialog_body(ui: &mut egui::Ui, app: &mut PdfCraftApp, dialog: Dialog, req: &m
         // Never reached: `dialogs` shows this movable window above and returns before the modal.
         // The arm keeps the match exhaustive.
         Dialog::FieldTable => req.close = true,
-        Dialog::Optimize => {
-            let (ok, cancel) = crate::optimize_ui::body(ui, &mut app.optimize_draft, &t);
-            req.optimize_now = ok;
-            req.close = ok || cancel;
-            if std::mem::take(&mut app.optimize_draft.audit) {
-                app.refresh_space_audit();
-                req.next = Some(Dialog::AuditSpace);
-            }
-            return false;
-        }
         Dialog::CertificateViewer => {
             if !dialog_certificate_viewer(ui, app, req) {
                 return false;
             }
-        }
-        Dialog::AuditSpace => {
-            if crate::optimize_ui::audit_body(ui, &app.space_audit, &t) {
-                req.next = Some(Dialog::Optimize);
-            }
-            return false;
         }
         Dialog::Sign => {
             if crate::sign_ui::dialog(ui, app, &t) {
@@ -493,24 +465,6 @@ fn dialog_body(ui: &mut egui::Ui, app: &mut PdfCraftApp, dialog: Dialog, req: &m
             req.close = req.apply || cancel;
             return false;
         }
-        Dialog::PrinterMarks => {
-            let (go, cancel) = crate::printer_marks_ui::body(ui, app, &t);
-            req.printer_marks_now = go;
-            req.close = go || cancel;
-            return false;
-        }
-        Dialog::ConvertColours => {
-            let (go, cancel) = crate::convert_colours_ui::body(ui, app, &t);
-            req.colours_now = go;
-            req.close = go || cancel;
-            return false;
-        }
-        Dialog::FixHairlines => {
-            let (go, cancel) = crate::hairlines_ui::body(ui, app, &t);
-            req.fix_hairlines_now = go;
-            req.close = go || cancel;
-            return false;
-        }
         Dialog::BookmarksFromTextStyles => {
             req.close = crate::bookmark_styles_ui::body(ui, app, &t);
             return false;
@@ -557,7 +511,6 @@ fn dialog_properties(ui: &mut egui::Ui, app: &mut PdfCraftApp, req: &mut Pending
             (PropsTab::Fonts, tl!("Fonts")),
             (PropsTab::Custom, tl!("Custom")),
             (PropsTab::Advanced, tl!("Advanced")),
-            (PropsTab::SpaceAudit, tl!("Space Audit")),
         ] {
             if widgets::mode_tab(ui, label, tab == tb).clicked() {
                 req.next = Some(Dialog::Properties(tb));
@@ -598,11 +551,6 @@ fn dialog_properties(ui: &mut egui::Ui, app: &mut PdfCraftApp, req: &mut Pending
         ui.end_row();
     };
     egui::ScrollArea::vertical().max_height(460.0).auto_shrink([false, true]).show(ui, |ui| {
-        if tab == PropsTab::SpaceAudit {
-            ui.add_space(4.0);
-            crate::optimize_ui::audit_table(ui, &app.space_audit, &t);
-            return;
-        }
         egui::Grid::new("props").num_columns(2).spacing([18.0, 8.0]).min_col_width(140.0).show(ui, |ui| match tab {
             PropsTab::Description => {
                 path_row(ui, "File", doc.name.clone());
@@ -969,8 +917,6 @@ fn dialog_properties(ui: &mut egui::Ui, app: &mut PdfCraftApp, req: &mut Pending
                     ui.end_row();
                 }
             }
-            // Laid out above, outside the two-column grid.
-            PropsTab::SpaceAudit => {}
         });
     });
     true
@@ -1389,10 +1335,7 @@ fn dialog_revert(ui: &mut egui::Ui, app: &mut PdfCraftApp, req: &mut Pending) ->
 
 /// `Dialog::OverwriteChanged` content. Returns `false` when it has its own buttons and no footer is wanted.
 fn dialog_overwrite_changed(ui: &mut egui::Ui, app: &mut PdfCraftApp, req: &mut Pending) -> bool {
-    #[cfg(not(target_arch = "wasm32"))]
     let name = app.pending_overwrite.as_ref().and_then(|p| app.session.get(p.id)).map(|d| d.name.clone()).unwrap_or_default();
-    #[cfg(target_arch = "wasm32")]
-    let name = String::new();
     ui.label(egui::RichText::new(tl!("Save over the changed file?")).font(theme::semibold(18.0)));
     ui.add_space(8.0);
     ui.label(crate::i18n::fmt(
@@ -1689,15 +1632,17 @@ fn dialog_about(ui: &mut egui::Ui) -> bool {
             ui.add_space(6.0);
             ui.label(tl!("A clean-room, open-source PDF application written in Rust. MIT OR Apache-2.0."));
             ui.label(
-                egui::RichText::new(
-                    "Rendering: hayro (bootstrap) · UI: egui · Icons: Lucide (ISC) · Fonts: Inter, JetBrains Mono, Dancing Script (OFL)",
-                )
+                egui::RichText::new(tl!(
+                    "Rendering: hayro (bootstrap) · UI: egui · Icons: Lucide (ISC) · Fonts: Inter, JetBrains Mono, Dancing Script (OFL)"
+                ))
                 .color(t.text_muted)
                 .small(),
             );
             ui.add_space(12.0);
-            // Plain text, as the brand terms of the original allow a modified version to say.
-            ui.label(egui::RichText::new("Based on PdfCraft by the ArtCraft team.").color(t.text_muted).small());
+            // Plain text naming the original (its licence and NOTICE ship too). The name goes in
+            // after translation, so the interface's own renaming doesn't turn it into this app's.
+            let based_on = crate::i18n::fmt(tl!("Based on {name}, an open-source PDF application."), &[("name", "PdfCraft")]);
+            ui.label(egui::RichText::new(based_on).color(t.text_muted).small());
         }
     }
     true
@@ -1905,19 +1850,13 @@ fn finish_requests(app: &mut PdfCraftApp, dialog: Dialog, modal_closed: bool, re
     if req.revert_now {
         app.revert_active();
     }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        if req.overwrite_now {
-            app.overwrite_changed_file();
-        }
-        if req.overwrite_elsewhere {
-            app.save_changed_file_elsewhere();
-        }
+    if req.overwrite_now {
+        app.overwrite_changed_file();
     }
-    #[cfg(target_arch = "wasm32")]
-    let _ = (req.overwrite_now, req.overwrite_elsewhere);
+    if req.overwrite_elsewhere {
+        app.save_changed_file_elsewhere();
+    }
     // Cancelled or dismissed: the save is dropped.
-    #[cfg(not(target_arch = "wasm32"))]
     if dialog == Dialog::OverwriteChanged && (modal_closed || req.close) {
         app.pending_overwrite = None;
     }
@@ -1943,9 +1882,6 @@ fn finish_actions(app: &mut PdfCraftApp, req: &mut Pending) {
     }
     if req.summarize_now {
         app.summarize_comments();
-    }
-    if req.optimize_now {
-        app.optimize_with_draft();
     }
     if let Some(e) = req.duplicate_now.take() {
         app.duplicate_draft = None;
@@ -2008,10 +1944,9 @@ fn finish_redactions_and_fields(app: &mut PdfCraftApp, req: &mut Pending) {
             if app.apply_edit(Edit::ApplyRedactions { pages: None }) {
                 if let Some((_, id)) = app.active_ids() {
                     let redactions = app.redactions.entry(id).or_default();
-                    let delivered_undone = redactions.applied < redactions.downloaded;
                     redactions.applied = redactions.applied.saturating_add(1);
                     // A new step clears the redo history, so the undone saved steps can't come back.
-                    if redactions.undone_after_save > 0 || delivered_undone {
+                    if redactions.undone_after_save > 0 {
                         redactions.undone_after_save = 0;
                         redactions.saved_cut_off = true;
                     }
@@ -2180,15 +2115,6 @@ fn finish_edits(app: &mut PdfCraftApp, dialog: Dialog, req: &mut Pending) {
         app.protect_draft = Default::default();
         app.notify_tr("Password protection will be applied when you save");
     }
-    if req.printer_marks_now {
-        app.add_printer_marks();
-    }
-    if req.colours_now {
-        app.convert_colours();
-    }
-    if req.fix_hairlines_now {
-        app.fix_hairlines();
-    }
     if req.apply_number
         && let Some(edit) = req.number_now.take()
     {
@@ -2220,6 +2146,10 @@ fn finish_close(app: &mut PdfCraftApp, dialog: Dialog, modal_closed: bool, req: 
         app.discard_properties();
         app.bulk_field_props = None;
         app.unmarked_page = Default::default();
+        if matches!(dialog, Dialog::Marks(_)) {
+            // Nothing of a file check the dialog left behind is checked or said later.
+            app.marks_draft.forget_check();
+        }
     } else {
         app.dialog = Some(req.next.unwrap_or(dialog));
     }

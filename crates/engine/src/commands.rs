@@ -181,13 +181,6 @@ pub const COMMANDS: &[CommandSpec] = &[
     c("file.clear_recent", "Clear Recent Files", None, None, Nothing, "trash-2"),
     c("file.pin_folder", "Pin folder to Home…", FILE, None, Nothing, "folder-plus"),
     c("create.blank", "New blank PDF", FILE, None, Nothing, "file-plus-2"),
-    c("measure.distance", "Measure distance", None, None, Annotate, "ruler"),
-    c("measure.perimeter", "Measure perimeter", None, None, Annotate, "ruler"),
-    c("measure.area", "Measure area", None, None, Annotate, "ruler"),
-    c("measure.scale", "Set measurement scale", None, None, Annotate, "ruler"),
-    c("measure.info", "Measurement information", None, None, Document, "ruler"),
-    c("measure.snap", "Measurement snapping", None, None, Document, "ruler"),
-    c("measure.export", "Export measurements as CSV", None, None, Document, "file-output"),
     c("page.copy", "Copy pages", None, None, Document, "copy"),
     c("page.cut", "Cut pages", None, None, Assembly, "scissors"),
     c("page.paste", "Paste pages", None, None, Assembly, "clipboard-paste"),
@@ -321,7 +314,6 @@ pub const COMMANDS: &[CommandSpec] = &[
     c("actions.distribution", "Prepare for distribution…", None, None, Nothing, "send"),
     c("actions.optimize_scans", "Optimize scanned documents…", None, None, Nothing, "scan-text"),
     c("doc.compare", "Compare files…", None, None, Document, "git-compare"),
-    c("form.detect", "Detect form fields", None, None, Modification, "scan"),
     c("form.merge_data", "Merge data files into spreadsheet…", None, None, Nothing, "file-spreadsheet"),
     c("form.flatten", "Flatten form fields", None, None, HasFields, "layers"),
     c("form.prepare", "Prepare a form", None, None, Modification, "text-cursor-input"),
@@ -335,7 +327,6 @@ pub const COMMANDS: &[CommandSpec] = &[
     c("edit.attach", "Attach a file…", EDIT, None, Modification, "paperclip"),
     c("edit.links_from_urls", "Create links from URLs", None, None, Modification, "link-2"),
     c("edit.remove_links", "Remove all links", None, None, Modification, "trash-2"),
-    c("edit.bates", "Add Bates numbering…", None, None, Modification, "hash"),
     c("edit.image", "Add image…", None, None, Modification, "image-plus"),
     c("redact.mark", "Redact text and images", None, None, Modification, "rectangle-horizontal"),
     c("redact.pages", "Redact pages…", None, None, Modification, "file-x"),
@@ -375,11 +366,8 @@ pub const COMMANDS: &[CommandSpec] = &[
     c("sign.fill.initials.change", "Fill & Sign: change initials", None, None, Nothing, "signature"),
     c("export.image", "Export to image…", FILE, None, Copying, "image"),
     c("optimize.reduce", "Reduce file size…", FILE, None, Document, "file-down"),
-    c("optimize.advanced", "Optimize PDF…", FILE, None, Document, "settings-2"),
     c("export.text", "Export to text…", FILE, None, Copying, "type"),
     c("export.docx", "Export to Word…", FILE, None, Copying, "file-text"),
-    c("export.pptx", "Export to PowerPoint…", FILE, None, Copying, "presentation"),
-    c("export.html", "Export to HTML…", FILE, None, Copying, "file-symlink"),
     c("export.rtf", "Export to RTF…", FILE, None, Copying, "file-text"),
     c("app.preferences", "Preferences…", EDIT, Some(Shortcut::cmd(",")), Nothing, "settings"),
     c("tools.js_console", "JavaScript console…", None, Some(Shortcut::cmd("J")), Document, "square-terminal"),
@@ -388,7 +376,6 @@ pub const COMMANDS: &[CommandSpec] = &[
     c("ocr.enhance_camera", "Enhance camera image", None, None, Modification, "camera"),
     c("ocr.enhance", "Enhance scanned file…", None, None, Modification, "sparkles"),
     c("ocr.recognize_batch", "Recognize text in multiple files…", None, None, Nothing, "files"),
-    c("ocr.correct", "Correct recognized text…", None, None, Document, "text-select"),
     c("a11y.check", "Check for accessibility…", None, None, Document, "accessibility"),
     c("a11y.find_untagged", "Find untagged content", None, None, Document, "search"),
     c("a11y.autotag", "Automatically tag PDF", None, None, Document, "tag"),
@@ -430,13 +417,9 @@ pub const COMMANDS: &[CommandSpec] = &[
     c("page.extract", "Extract pages…", PAGES, None, PageExtraction, "file-output"),
     c("page.split", "Split document…", PAGES, None, PageExtraction, "scissors"),
     c("page.number", "Number pages…", PAGES, None, Assembly, "hash"),
-    c("prepress.marks", "Add printer marks…", None, None, Modification, "ruler"),
-    c("prepress.marks.remove", "Remove printer marks", None, None, Marks(crate::MarkKind::PrinterMarks), "ruler"),
-    c("prepress.convert_colors", "Convert colours…", None, None, Modification, "palette"),
-    c("prepress.hairlines", "Fix hairlines…", None, None, Modification, "minus"),
     c("page.properties", "Page properties…", PAGES, None, Modification, "info"),
     c("help.shortcuts", "Keyboard shortcuts", HELP, None, Nothing, "circle-help"),
-    c("help.about", "About PdfCraft", HELP, None, Nothing, "info"),
+    c("help.about", "About mPDF", HELP, None, Nothing, "info"),
 ];
 
 pub fn command(id: &str) -> Option<&'static CommandSpec> {
@@ -513,13 +496,12 @@ mod tests {
     }
 
     #[test]
-    fn every_ready_catalogue_item_is_a_registered_command() {
+    fn every_catalogue_item_is_a_registered_command() {
+        // mPDF lists no placeholders: an entry that runs nothing is not shown at all.
         for g in crate::catalog::TOOL_GROUPS {
             for s in g.sections {
                 for i in s.items {
-                    if i.availability == crate::catalog::Availability::Ready {
-                        assert!(command(i.command).is_some(), "catalogue item {} ({}) is Ready but not registered", i.label, i.command);
-                    }
+                    assert!(command(i.command).is_some(), "catalogue item {} ({}) is not a registered command", i.label, i.command);
                 }
             }
         }

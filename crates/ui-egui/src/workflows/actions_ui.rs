@@ -1,8 +1,6 @@
 //! Action Wizard: the actions (PdfCraft's and your own), running one over files in the
 //! background, and creating or editing an action's steps. Your actions are remembered.
 
-#[cfg(not(target_arch = "wasm32"))]
-use crate::file_filter::AddFilterAnyCase as _;
 use std::sync::{Arc, Mutex};
 
 use egui::{Align, Layout};
@@ -37,7 +35,6 @@ pub struct RunProgress {
 
 /// Keep each desktop result, including when input basenames repeat or an earlier run already
 /// used the name. The search is bounded and never falls back to an occupied destination.
-#[cfg(not(target_arch = "wasm32"))]
 fn write_result(dir: &std::path::Path, name: &str, bytes: &[u8]) -> std::io::Result<std::path::PathBuf> {
     use std::io::{Error, ErrorKind};
     let source = std::path::Path::new(name);
@@ -80,7 +77,6 @@ impl PdfCraftApp {
             self.notify_tr("An action is already running");
             return;
         }
-        #[cfg(not(target_arch = "wasm32"))]
         match self.export_dir_override.clone() {
             Some(d) => self.run_action_into(action, files, d.into()),
             None => {
@@ -88,12 +84,10 @@ impl PdfCraftApp {
                 self.ask_one(crate::pickers::Ask::Folder(dialog), None, move |app, dir| app.run_action_into(action, files, dir));
             }
         }
-        #[cfg(target_arch = "wasm32")]
-        self.run_action_into(action, files);
     }
 
     /// [`Self::run_action_on`] once the folder for the results is known.
-    fn run_action_into(&mut self, action: Action, files: Vec<(String, Vec<u8>)>, #[cfg(not(target_arch = "wasm32"))] dir: std::path::PathBuf) {
+    fn run_action_into(&mut self, action: Action, files: Vec<(String, Vec<u8>)>, dir: std::path::PathBuf) {
         // Another run may have started while the folder picker was open.
         if self.action_run.is_some() {
             self.notify_tr("An action is already running");
@@ -115,16 +109,10 @@ impl PdfCraftApp {
                 }
                 let r = pdfcraft_engine::actions::run_on(&action, &name, Arc::new(bytes), javascript, |_, _| {}).and_then(|r| {
                     // The notes name the file written (numbered when the name was taken).
-                    #[cfg(not(target_arch = "wasm32"))]
                     let written = write_result(&dir, &name, &r.bytes)
                         .map_err(|e| e.to_string())?
                         .file_name()
                         .map_or_else(|| name.clone(), |n| n.to_string_lossy().into_owned());
-                    #[cfg(target_arch = "wasm32")]
-                    let written = {
-                        crate::editing::download(&name, &r.bytes)?;
-                        name.clone()
-                    };
                     // What a step had to say about this file during the run (form fields a flatten
                     // left, say): a later step may have changed that, so it is a step's note, not a
                     // claim about the file written.
@@ -144,6 +132,12 @@ impl PdfCraftApp {
             if !failed.is_empty() {
                 msg.push_str(&crate::i18n::fmt(tl!("; failed: {list}"), &[("list", &failed.join("; "))]));
             }
+            // Steps mPDF no longer has ran on none of the files: say so, or the result reads as
+            // if the action had done all it once did.
+            let skipped: Vec<&str> = action.skipped().into_iter().map(|name| tl!(name)).collect();
+            if !skipped.is_empty() {
+                msg.push_str(&crate::i18n::fmt(tl!("; skipped: {list}"), &[("list", &skipped.join(", "))]));
+            }
             match warned {
                 0 => {}
                 1 => msg.push_str(tl!("; 1 file had warnings (see the Action Wizard)")),
@@ -155,14 +149,11 @@ impl PdfCraftApp {
                 s.notes = notes;
             }
         };
-        #[cfg(not(target_arch = "wasm32"))]
         if self.run_inline {
             work();
         } else {
             std::thread::Builder::new().name("pdfcraft-action".into()).spawn(work).ok();
         }
-        #[cfg(target_arch = "wasm32")]
-        work();
         self.action_run = Some(progress);
         self.poll_action();
     }
@@ -196,37 +187,31 @@ impl PdfCraftApp {
     /// Start: ask for the files, then run the selected action on them.
     fn start_selected_action(&mut self) {
         let Some(action) = self.wizard.selected.as_ref().and_then(|n| self.all_actions().into_iter().find(|a| &a.name == n)) else { return };
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            let title = crate::i18n::fmt(tl!("Files for {name}"), &[("name", &action.name)]);
-            let run = move |app: &mut Self, paths: Vec<std::path::PathBuf>| {
-                let mut files = Vec::new();
-                for p in paths {
-                    let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                    match std::fs::read(&p) {
-                        Ok(b) => files.push((name, b)),
-                        Err(e) => return app.notify_fmt("Couldn't read {name}: {e}", &[("name", &name), ("e", &e.to_string())]),
-                    }
-                }
-                if !files.is_empty() {
-                    // Asks for the results folder: a second picker, now that this one has closed.
-                    app.run_action_on(action, files);
-                }
-            };
-            match self.action_files_override.clone() {
-                Some(p) => run(self, p.into_iter().map(std::path::PathBuf::from).collect()),
-                None => {
-                    let dialog = rfd::AsyncFileDialog::new().set_title(title).add_filter_any_case("PDF", &["pdf"]);
-                    self.ask(crate::pickers::Ask::Files(dialog), None, run);
+        // An action with no steps would only copy the files (Start is disabled for it too).
+        if !action.steps.iter().any(Step::runs) {
+            let note = dropped_note(&action).unwrap_or_else(|| tl!("This action has no steps to run.").to_string());
+            return self.notify(note);
+        }
+        let title = crate::i18n::fmt(tl!("Files for {name}"), &[("name", &action.name)]);
+        let run = move |app: &mut Self, paths: Vec<std::path::PathBuf>| {
+            let mut files = Vec::new();
+            for p in paths {
+                let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                match std::fs::read(&p) {
+                    Ok(b) => files.push((name, b)),
+                    Err(e) => return app.notify_fmt("Couldn't read {name}: {e}", &[("name", &name), ("e", &e.to_string())]),
                 }
             }
-        }
-        #[cfg(target_arch = "wasm32")]
-        {
-            // The open document stands in for a file picker.
-            if let Some(doc) = self.active_ids().and_then(|(_, id)| self.session.get(id)) {
-                let files = vec![(doc.name.clone(), doc.bytes.to_vec())];
-                self.run_action_on(action, files);
+            if !files.is_empty() {
+                // Asks for the results folder: a second picker, now that this one has closed.
+                app.run_action_on(action, files);
+            }
+        };
+        match self.action_files_override.clone() {
+            Some(p) => run(self, p.into_iter().map(std::path::PathBuf::from).collect()),
+            None => {
+                let dialog = rfd::AsyncFileDialog::new().set_title(title).add_filter("PDF", &["pdf"]);
+                self.ask(crate::pickers::Ask::Files(dialog), None, run);
             }
         }
     }
@@ -238,6 +223,7 @@ pub fn encode(actions: &[Action]) -> serde_json::Value {
         actions
             .iter()
             .map(|a| {
+                // Steps this build doesn't have are written back as they were read, in their places.
                 let steps: Vec<serde_json::Value> = a.steps.iter().map(|s| serde_json::json!([s.id(), s.arg().unwrap_or("")])).collect();
                 serde_json::json!({ "name": a.name, "description": a.description, "steps": steps })
             })
@@ -251,12 +237,29 @@ pub fn decode(v: &serde_json::Value) -> Vec<Action> {
             list.iter()
                 .filter_map(|a| {
                     let name = a["name"].as_str()?.to_string();
-                    let steps = a["steps"].as_array()?.iter().filter_map(|s| Step::from_id(s[0].as_str()?, s[1].as_str().unwrap_or(""))).collect();
+                    // A step mPDF no longer has (Detect form fields, say) stays in its place as a
+                    // dropped step: named in the wizard, never run.
+                    let steps =
+                        a["steps"].as_array()?.iter().filter_map(|s| Some(Step::from_stored(s[0].as_str()?, s[1].as_str().unwrap_or("")))).collect();
                     Some(Action { name, description: a["description"].as_str().unwrap_or("").to_string(), steps, builtin: false })
                 })
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// What the wizard says of the steps `a` lost when it was loaded, if it lost any.
+pub fn dropped_note(a: &Action) -> Option<String> {
+    let names: Vec<&str> = a.skipped().into_iter().map(|name| tl!(name)).collect();
+    if names.is_empty() {
+        return None;
+    }
+    let steps = names.join(", ");
+    Some(if !a.steps.iter().any(Step::runs) {
+        crate::i18n::fmt(tl!("This action can't run: mPDF no longer has its steps ({steps}). Edit it to add steps."), &[("steps", &steps)])
+    } else {
+        crate::i18n::fmt(tl!("Steps mPDF no longer has were left out: {steps}."), &[("steps", &steps)])
+    })
 }
 
 /// The Action Wizard dialog. Returns `true` to close.
@@ -295,9 +298,14 @@ pub(crate) fn body(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: &Tokens) -> bool
             }
             ui.add_space(6.0);
             ui.label(egui::RichText::new(tl!("Steps")).font(theme::semibold(13.0)));
-            for (i, s) in a.steps.iter().enumerate() {
+            // The steps that run, numbered; the note below names the others.
+            for (i, s) in a.steps.iter().filter(|s| s.runs()).enumerate() {
                 let arg = s.arg().filter(|x| !x.is_empty()).map(|x| format!(": {x}")).unwrap_or_default();
                 ui.label(format!("{}. {}{arg}", i + 1, tl!(s.label())));
+            }
+            if let Some(note) = dropped_note(a) {
+                ui.add_space(4.0);
+                ui.label(egui::RichText::new(note).color(t.text_muted));
             }
         });
     });
@@ -329,7 +337,10 @@ pub(crate) fn body(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: &Tokens) -> bool
             }
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if widgets::pill_button(ui, tl_ctx!("action wizard", "Start"), true).clicked() {
+            // An action with no steps would only copy the files.
+            let runnable =
+                actions.iter().find(|a| app.wizard.selected.as_deref() == Some(a.name.as_str())).is_some_and(|a| a.steps.iter().any(Step::runs));
+            if ui.add_enabled_ui(runnable, |ui| widgets::pill_button(ui, tl_ctx!("action wizard", "Start"), true)).inner.clicked() {
                 close = true;
                 app.start_selected_action();
             }
@@ -342,7 +353,7 @@ pub(crate) fn body(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: &Tokens) -> bool
 }
 
 /// Draw the custom-action editor: name, description and ordered steps; Save stays disabled until the name is
-/// unique and non-empty and at least one step exists.
+/// unique and non-empty and, for a new action, at least one step exists.
 fn edit_body(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: &Tokens) -> bool {
     let Some((original, a)) = app.wizard.editing.as_mut() else { return false };
     ui.label(egui::RichText::new(if original.is_some() { tl!("Edit Action") } else { tl!("New Action") }).font(theme::semibold(18.0)));
@@ -363,12 +374,21 @@ fn edit_body(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: &Tokens) -> bool {
         if a.steps.is_empty() {
             ui.label(egui::RichText::new(tl!("Add the steps this action runs, in order.")).color(t.text_muted));
         }
+        // Each step in order; one mPDF no longer has is shown in its place, kept unless removed
+        // here, and never run. Only the steps that run are numbered.
+        let mut number = 0;
         for (i, s) in a.steps.iter_mut().enumerate() {
             ui.push_id(i, |ui| {
                 ui.horizontal(|ui| {
-                    let step_label = ui.label(format!("{}. {}", i + 1, tl!(s.label())));
-                    if let Some(arg) = s.arg_mut() {
-                        ui.add(crate::widgets::line(arg).desired_width(220.0)).labelled_by(step_label.id);
+                    if s.runs() {
+                        number += 1;
+                        let step_label = ui.label(format!("{number}. {}", tl!(s.label())));
+                        if let Some(arg) = s.arg_mut() {
+                            ui.add(crate::widgets::line(arg).desired_width(220.0)).labelled_by(step_label.id);
+                        }
+                    } else {
+                        let text = crate::i18n::fmt(tl!("{step} (removed from mPDF)"), &[("step", tl!(s.label()))]);
+                        ui.label(egui::RichText::new(text).color(t.text_muted));
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui.button(tl!("Remove")).clicked() {
@@ -379,7 +399,9 @@ fn edit_body(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: &Tokens) -> bool {
             });
         }
     });
-    if let Some(i) = remove {
+    if let Some(i) = remove
+        && i < a.steps.len()
+    {
         a.steps.remove(i);
     }
     let all = Step::all();
@@ -405,7 +427,10 @@ fn edit_body(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: &Tokens) -> bool {
         ui.label(egui::RichText::new(tl!("An action with this name already exists.")).small().color(t.text_muted));
     }
     let (mut done, mut cancel) = (false, false);
-    let ok = !name.is_empty() && !taken && !a.steps.is_empty();
+    // A saved action holding only steps mPDF no longer has saves too, even once the last of them
+    // is removed, so removing one sticks; it stays unable to start until it has a step to run.
+    // A new action needs a step.
+    let ok = !name.is_empty() && !taken && (!a.steps.is_empty() || original.is_some());
     ui.horizontal(|ui| {
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if ui.add_enabled_ui(ok, |ui| widgets::pill_button(ui, tl!("Save"), true)).inner.clicked() {

@@ -932,7 +932,7 @@ fn nominal_media_sizes() {
     assert_eq!(spool::nominal_media_size("w0h432"), None);
 }
 
-#[cfg(all(unix, not(target_arch = "wasm32")))]
+#[cfg(unix)]
 mod cups_options {
     use crate::spool;
 
@@ -1532,7 +1532,6 @@ fn a_selected_area_prints_alone_fitted_or_at_actual_size() {
 }
 
 /// `output_within` (#1818): the bounded wait every platform's `lpoptions` call goes through.
-#[cfg(not(target_arch = "wasm32"))]
 mod bounded_commands {
     const MODE: &str = "PDFCRAFT_COMMAND_TEST_MODE";
 

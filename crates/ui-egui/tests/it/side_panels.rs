@@ -2,7 +2,7 @@
 
 use egui::accesskit::Role;
 use egui_kittest::Harness;
-use egui_kittest::kittest::Queryable;
+use egui_kittest::kittest::{NodeT, Queryable};
 use pdfcraft_ui_egui::PdfCraftApp;
 
 const FIXTURE: &[u8] = b"%PDF-1.7
@@ -277,4 +277,43 @@ fn scrollbar_and_panel_resize_handle_do_not_collide_on_either_dock_side() {
     h_right.hover_at(right_splitter_rect.center() + egui::vec2(15.0, 0.0));
     h_right.run_steps(1);
     assert_ne!(h_right.output().platform_output.cursor_icon, egui::CursorIcon::ResizeHorizontal);
+}
+
+/// A tool row's tooltip names the tool and what it runs, in the interface language, never the
+/// command's id: Console's said "Konsole — tools.js_console". Nothing in the accessibility tree of
+/// any tool panel names a command by its id either.
+#[test]
+fn tool_panels_never_show_a_command_id() {
+    let mut h = harness(|_| {});
+    let german = !crate::support::skip_without_catalogs("the German tooltip");
+    if german {
+        h.state_mut().set_option("language", "de").unwrap();
+    }
+    let ids: Vec<&str> = pdfcraft_engine::commands::COMMANDS.iter().map(|c| c.id).collect();
+    let leaks = |h: &Harness<'static, PdfCraftApp>| -> Vec<String> {
+        h.query_all_by(|n| {
+            let texts = [n.label().map(|l| l.to_string()), n.value(), n.description().map(|d| d.to_string())];
+            texts.into_iter().flatten().any(|text| ids.iter().any(|id| text.contains(id)))
+        })
+        .map(|n| format!("{:?}", n.accesskit_node().label()))
+        .collect()
+    };
+    for group in pdfcraft_engine::catalog::TOOL_GROUPS {
+        h.state_mut().left = pdfcraft_ui_egui::LeftPanel::Tool(group.id);
+        h.state_mut().left_open = true;
+        h.run_steps(3);
+        assert!(leaks(&h).is_empty(), "{}: {:?}", group.id, leaks(&h));
+    }
+    h.state_mut().left = pdfcraft_ui_egui::LeftPanel::Tool("javascript");
+    h.run_steps(3);
+    let lang = pdfcraft_ui_egui::i18n::Lang::from_code(if german { "de" } else { "en" }).unwrap();
+    let console = pdfcraft_ui_egui::i18n::tr(lang, "Console");
+    h.get_by_role_and_label(Role::Button, console).hover();
+    for _ in 0..40 {
+        h.run_steps(1);
+    }
+    let shown = pdfcraft_ui_egui::i18n::tr(lang, "JavaScript console…").trim_end_matches('…').to_owned();
+    let tip = format!("{console} — {shown}");
+    assert!(h.query_by_label(&tip).is_some(), "no tooltip {tip:?}");
+    assert!(leaks(&h).is_empty(), "the tooltip: {:?}", leaks(&h));
 }

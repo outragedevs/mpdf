@@ -4,6 +4,48 @@ use pdfcraft_cos::{SaveOptions, write_full};
 
 use super::*;
 
+// The classification as the engine asks it, for bytes the tests write inline. Whether a file with
+// a removed image's signature opens as a PDF is the engine's to tell (its open path, tested
+// there); here such a file never does.
+fn kind(name: &str, bytes: &[u8]) -> FileKind {
+    file_kind_with(name, &Arc::new(bytes.to_vec()), |_| false)
+}
+
+fn source_kind(name: &str, bytes: &[u8]) -> Option<SourceKind> {
+    match kind(name, bytes) {
+        FileKind::Source(k) => Some(k),
+        FileKind::Removed(_) | FileKind::Unknown => None,
+    }
+}
+
+fn removed_format(name: &str, bytes: &[u8]) -> bool {
+    matches!(kind(name, bytes), FileKind::Removed(_))
+}
+
+/// The probe is asked only for a file with a removed image's signature, and at most once; its
+/// answer decides between that image and a PDF.
+#[test]
+fn the_probe_decides_only_files_with_a_removed_image_signature() {
+    let asked = std::cell::Cell::new(0);
+    let probe = |answer: bool| {
+        let asked = &asked;
+        move |_: &Arc<Vec<u8>>| {
+            asked.set(asked.get() + 1);
+            answer
+        }
+    };
+    let gif = Arc::new(b"GIF89a junk\n%PDF-1.7\n".to_vec());
+    assert_eq!(file_kind_with("a.gif", &gif, probe(true)), FileKind::Source(SourceKind::Pdf));
+    assert_eq!(file_kind_with("a.gif", &gif, probe(false)), FileKind::Removed(RemovedFormat::Image));
+    assert_eq!(asked.get(), 2, "once each");
+    for (name, bytes) in [("a.pdf", b"%PDF-1.7".to_vec()), ("a.png", png_bytes(false)), ("a.txt", b"hi".to_vec()), ("a.docx", b"PK\x03\x04".to_vec())]
+    {
+        file_kind_with(name, &Arc::new(bytes), probe(true));
+    }
+    assert_eq!(asked.get(), 2, "never for other files");
+    assert!(starts_like_removed_image(&[0x0A, 5, 1, 4]) && !starts_like_removed_image(b"%PDF-"));
+}
+
 fn reopen(doc: &Document) -> Document {
     let bytes = write_full(doc, &SaveOptions::default()).unwrap();
     hayro_syntax::Pdf::new(bytes.clone()).expect("parses");
@@ -122,7 +164,7 @@ fn images_become_pages_at_their_resolution() {
     assert_eq!(img(&p[1]).name(b"ColorSpace"), Some(&b"DeviceRGB"[..]));
     let title = doc.resolve(doc.trailer().get(b"Info").unwrap());
     assert_eq!(title.as_dict().unwrap().get(b"Title").unwrap().as_string().unwrap().to_text(), "photo");
-    assert!(matches!(from_images(&[("x.gif".into(), b"GIF89a".to_vec())]), Err(CreateError::Image(..))));
+    assert!(matches!(from_images(&[("x.gif".into(), b"GIF89a".to_vec())]), Err(CreateError::Unsupported(n)) if n == "x.gif"));
 }
 
 #[test]
@@ -329,19 +371,10 @@ fn image_of(doc: &Document, page: usize) -> Dict {
 }
 
 #[test]
-fn bmp_gif_and_multi_page_tiff_images() {
+fn bmp_and_multi_page_tiff_images() {
     // BMP: 3×2 opaque colour.
     let bmp_img = craft_image_codecs::Image::from_u8(3, 2, craft_image_codecs::ChannelLayout::Rgb, [10, 20, 30].repeat(6)).unwrap();
     let bmp = craft_image_codecs::encode(&bmp_img, craft_image_codecs::Format::Bmp, &craft_image_codecs::EncodeOptions::default()).unwrap();
-    // GIF: 2×2 with a transparent pixel.
-    let gif_img = craft_image_codecs::Image::from_u8(
-        2,
-        2,
-        craft_image_codecs::ChannelLayout::Rgba,
-        vec![0, 0, 0, 0, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255],
-    )
-    .unwrap();
-    let gif = craft_image_codecs::encode(&gif_img, craft_image_codecs::Format::Gif, &craft_image_codecs::EncodeOptions::default()).unwrap();
     // TIFF: two 8-bit gray pages, one at 144 dpi and one of only black and white.
     let tif = {
         let w = craft_tiff::TiffWriter::new(craft_tiff::ByteOrder::Little, false);
@@ -366,15 +399,14 @@ fn bmp_gif_and_multi_page_tiff_images() {
         p2.set_image(craft_tiff::ImageData::Strips { rows_per_strip: 2, strips: vec![vec![0, 255, 255, 0]] });
         w.write(&[p1, p2]).unwrap()
     };
-    let doc = from_images(&[("a.bmp".into(), bmp), ("b.gif".into(), gif), ("scan.tif".into(), tif)]).unwrap();
+    let doc = from_images(&[("a.bmp".into(), bmp), ("scan.tif".into(), tif)]).unwrap();
     let doc = reopen(&doc);
-    assert_eq!(pages(&doc).len(), 4, "one page per BMP and GIF, two for the TIFF");
+    assert_eq!(pages(&doc).len(), 3, "one page for the BMP, two for the TIFF");
     assert_eq!(media(&pages(&doc)[0]), [0.0, 0.0, 3.0, 2.0]);
     assert_eq!(image_of(&doc, 0).name(b"ColorSpace"), Some(&b"DeviceRGB"[..]));
-    assert!(image_of(&doc, 1).contains(b"SMask"), "GIF transparency");
-    assert_eq!(media(&pages(&doc)[2]), [0.0, 0.0, 2.0, 1.0], "4×2 px at 144 dpi");
-    assert_eq!(image_of(&doc, 2).name(b"ColorSpace"), Some(&b"DeviceGray"[..]));
-    assert!(matches!(from_images(&[("x.webp".into(), b"RIFF0000WEBP".to_vec())]), Err(CreateError::Image(..))));
+    assert_eq!(media(&pages(&doc)[1]), [0.0, 0.0, 2.0, 1.0], "4×2 px at 144 dpi");
+    assert_eq!(image_of(&doc, 1).name(b"ColorSpace"), Some(&b"DeviceGray"[..]));
+    assert!(matches!(from_images(&[("x.webp".into(), b"RIFF0000WEBP".to_vec())]), Err(CreateError::Unsupported(..))));
 }
 
 /// #4937: a BMP whose header gives the pixel data's offset as 0 is placed as the same image as
@@ -565,43 +597,6 @@ fn indexed_and_one_bit_images_decode() {
 }
 
 #[test]
-fn jpeg_2000_images_are_embedded_as_is() {
-    // A JP2 file: signature, ftyp, jp2h (ihdr 30 × 20, 3 components; resc 5906 px/m ≈ 150 dpi),
-    // and a (stub) codestream.
-    let bx = |ty: &[u8], payload: &[u8]| {
-        let mut v = ((payload.len() + 8) as u32).to_be_bytes().to_vec();
-        v.extend_from_slice(ty);
-        v.extend_from_slice(payload);
-        v
-    };
-    let mut ihdr = Vec::new();
-    ihdr.extend_from_slice(&20u32.to_be_bytes());
-    ihdr.extend_from_slice(&30u32.to_be_bytes());
-    ihdr.extend_from_slice(&[0, 3, 7, 7, 0, 0]);
-    let mut resc = Vec::new();
-    for _ in 0..2 {
-        resc.extend_from_slice(&5906u16.to_be_bytes());
-        resc.extend_from_slice(&1u16.to_be_bytes());
-    }
-    resc.extend_from_slice(&[0, 0]);
-    let jp2h = [bx(b"ihdr", &ihdr), bx(b"res ", &bx(b"resc", &resc))].concat();
-    let file = [JP2_SIGNATURE.to_vec(), bx(b"ftyp", b"jp2 \0\0\0\0jp2 "), bx(b"jp2h", &jp2h), bx(b"jp2c", &[0xFF, 0x4F, 0xFF, 0x51])].concat();
-    let doc = reopen(&from_images(&[("photo.jp2".into(), file.clone())]).unwrap());
-    let p = &pages(&doc)[0];
-    let m = media(p);
-    assert!((m[2] - 30.0 * 72.0 / 150.0).abs() < 0.2 && (m[3] - 20.0 * 72.0 / 150.0).abs() < 0.2, "{m:?}");
-    let out = extract_images(&doc, &[0], 0);
-    assert!(out.images.is_empty() && out.skipped.len() == 1, "JPX can't be exported yet: {:?}", out.skipped);
-    // A raw codestream: the size comes from SIZ.
-    let mut siz = vec![0xFF, 0x4F, 0xFF, 0x51, 0, 41, 0, 0];
-    for v in [64u32, 48, 0, 0] {
-        siz.extend_from_slice(&v.to_be_bytes());
-    }
-    let doc = reopen(&from_images(&[("raw.j2k".into(), siz)]).unwrap());
-    assert_eq!(media(&pages(&doc)[0])[2], 64.0);
-}
-
-#[test]
 fn text_files_are_decoded_by_byte_order_mark_then_utf8_then_code_page() {
     let utf16 = |text: &str, big: bool| -> Vec<u8> {
         let mut v = if big { vec![0xFE, 0xFF] } else { vec![0xFF, 0xFE] };
@@ -634,12 +629,20 @@ fn source_kind_tells_pdfs_images_and_text_apart() {
     // Text that merely starts like a BMP stays text; a truncated BMP header is not an image.
     assert_eq!(source_kind("b.txt", b"BMW drivers"), Some(SourceKind::Text));
     assert_eq!(source_kind("b.bmp", b"BM"), None);
-    assert_eq!(source_kind("a.docx", b"PK\x03\x04"), Some(SourceKind::Office), "Office documents convert through LibreOffice");
+    assert_eq!(source_kind("a.docx", b"PK\x03\x04"), None, "Office documents are not converted");
     assert_eq!(source_kind("", b""), None);
-    // Only the GIF versions Create decodes count as images, so detection never promises a
-    // conversion that then fails.
-    assert_eq!(source_kind("a.gif", b"GIF8x not a gif"), None);
+    // GIF, PCX and JPEG 2000 were removed from mPDF: they are not images Create converts.
+    assert_eq!(source_kind("a.gif", b"GIF89a\x01\x00\x01\x00"), None);
+    assert_eq!(source_kind("a.pcx", &[0x0A, 5, 1, 8]), None);
+    assert_eq!(source_kind("a.jp2", &[0, 0, 0, 0x0C, b'j', b'P', b' ', b' ', 0x0D, 0x0A, 0x87, 0x0A]), None);
     assert_eq!(source_kind("notes.txt", b"GIF8 is a word here"), Some(SourceKind::Text));
+    // Named as text, they are still refused, not read as text.
+    assert_eq!(source_kind("scan.txt", b"GIF89a\x01\x00\x01\x00"), None);
+    assert_eq!(source_kind("scan.txt", b"GIF87a\x01\x00\x01\x00"), None);
+    assert_eq!(source_kind("scan.txt", &[0x0A, 5, 1, 8, 0, 0]), None);
+    assert_eq!(source_kind("scan.text", &[0, 0, 0, 0x0C, b'j', b'P', b' ', b' ', 0x0D, 0x0A, 0x87, 0x0A]), None);
+    assert_eq!(source_kind("scan.txt", &[0xFF, 0x4F, 0xFF, 0x51, 0]), None);
+    assert_eq!(source_kind("notes.txt", b"\nnew paragraph"), Some(SourceKind::Text));
 }
 
 /// BigTIFF (version 43, used for large scans) is detected and converted like a classic TIFF.
@@ -654,82 +657,6 @@ fn bigtiff_images_become_pages() {
     let doc = reopen(&from_images(&[("scan.tif".into(), tif)]).unwrap());
     assert_eq!(pages(&doc).len(), 1);
     assert_eq!(media(&pages(&doc)[0]), [0.0, 0.0, 2.0, 1.0], "4×2 px at 144 dpi");
-}
-
-/// A PCX header for a `w` by `h` image at 72 dpi.
-fn pcx_header(version: u8, bits: u8, planes: u8, stride: u16, w: u16, h: u16) -> Vec<u8> {
-    let mut pcx = vec![0u8; 128];
-    pcx[..4].copy_from_slice(&[0x0A, version, 1, bits]);
-    pcx[8..10].copy_from_slice(&(w - 1).to_le_bytes());
-    pcx[10..12].copy_from_slice(&(h - 1).to_le_bytes());
-    pcx[12..14].copy_from_slice(&72u16.to_le_bytes());
-    pcx[14..16].copy_from_slice(&72u16.to_le_bytes());
-    pcx[65] = planes;
-    pcx[66..68].copy_from_slice(&stride.to_le_bytes());
-    pcx
-}
-
-/// A 24-bit PCX: each scanline holds a red, a green and a blue row.
-#[test]
-fn pcx_images_become_pages() {
-    let mut pcx = pcx_header(5, 8, 3, 2, 2, 2);
-    pcx.extend_from_slice(&[10, 11, 20, 21, 30, 31]);
-    pcx.extend_from_slice(&[40, 41, 50, 51, 60, 61]);
-    let embedded = super::pcx("a.pcx", &pcx).unwrap();
-    assert_eq!(embedded.data, [10, 20, 30, 11, 21, 31, 40, 50, 60, 41, 51, 61]);
-    let doc = reopen(&from_images(&[("a.pcx".into(), pcx)]).unwrap());
-    assert_eq!(pages(&doc).len(), 1);
-    assert_eq!(media(&pages(&doc)[0]), [0.0, 0.0, 2.0, 2.0]);
-    assert_eq!(image_of(&doc, 0).name(b"ColorSpace"), Some(&b"DeviceRGB"[..]));
-}
-
-#[test]
-fn a_pcx_run_may_cross_planes_but_not_scanlines() {
-    // 0xC4 repeats 7 four times: the red row and half of the green one
-    let mut pcx = pcx_header(5, 8, 3, 2, 2, 1);
-    pcx.extend_from_slice(&[0xC4, 7, 8, 9]);
-    assert_eq!(super::pcx("a.pcx", &pcx).unwrap().data[..], [7, 7, 8, 7, 7, 9]);
-    let mut pcx = pcx_header(5, 8, 3, 2, 2, 2);
-    pcx.extend_from_slice(&[0xC8, 7, 1, 2, 3, 4]);
-    assert!(super::pcx("a.pcx", &pcx).is_err(), "eight bytes in a six-byte scanline");
-}
-
-#[test]
-fn an_8_bit_pcx_uses_its_palette_and_is_grey_without_one() {
-    let mut pcx = pcx_header(5, 8, 1, 2, 2, 1);
-    pcx.extend_from_slice(&[1, 2]);
-    assert_eq!(super::pcx("a.pcx", &pcx).unwrap().data[..], [1, 1, 1, 2, 2, 2], "no palette: grey");
-    pcx.push(0x0C);
-    let mut palette = vec![0u8; 768];
-    palette[3..9].copy_from_slice(&[9, 8, 7, 6, 5, 4]);
-    pcx.extend_from_slice(&palette);
-    assert_eq!(super::pcx("a.pcx", &pcx).unwrap().data[..], [9, 8, 7, 6, 5, 4]);
-}
-
-#[test]
-fn bit_plane_pcx_images_read_their_palette() {
-    // version 2, one plane: black and white
-    let mut pcx = pcx_header(2, 1, 1, 2, 2, 1);
-    pcx.extend_from_slice(&[0b1000_0000, 0]);
-    assert!(from_images(&[("a.pcx".into(), pcx.clone())]).is_ok(), "an old version is still a PCX");
-    assert_eq!(super::pcx("a.pcx", &pcx).unwrap().data[..], [255, 255, 255, 0, 0, 0]);
-    // two planes: colour 3 is at byte 16 + 9
-    let mut pcx = pcx_header(5, 1, 2, 1, 1, 1);
-    pcx[25..28].copy_from_slice(&[1, 2, 3]);
-    pcx.extend_from_slice(&[0x80, 0x80]);
-    assert_eq!(super::pcx("a.pcx", &pcx).unwrap().data[..], [1, 2, 3]);
-}
-
-#[test]
-fn damaged_pcx_headers_and_bodies_are_refused() {
-    let no_planes = pcx_header(5, 8, 0, 2, 2, 1);
-    let no_stride = pcx_header(5, 8, 3, 0, 2, 1);
-    let short_stride = pcx_header(5, 8, 3, 1, 2, 1);
-    let short_body = pcx_header(5, 8, 3, 2, 2, 1);
-    for bytes in [no_planes, no_stride, short_stride, short_body] {
-        assert!(super::pcx("a.pcx", &bytes).is_err());
-    }
-    assert!(super::pcx("a.pcx", &[0x0A, 5, 1, 8]).is_err(), "no header");
 }
 
 /// A synthetic ICC profile: a 128-byte header (size, device class, colour space, `acsp`) and
@@ -2089,25 +2016,6 @@ fn a_tiff_of_many_pages_is_converted_in_one_pass_over_its_directories() {
     assert_eq!(calls("tiff_document_pages(&info).count"), 1, "which is the count the pages are opened with");
     assert_eq!(calls("craft_image_codecs::tiff_info"), 1, "the directories are listed in `tiff_directories` alone");
     assert_eq!(calls(" tiff_directories"), 2, "which the conversion calls once");
-}
-
-/// A one-pixel GIF on a `w`×`h` logical screen: the decoder paints it on a canvas that size.
-fn gif_on_screen(w: u16, h: u16) -> Vec<u8> {
-    let mut gif = b"GIF89a".to_vec();
-    gif.extend_from_slice(&w.to_le_bytes());
-    gif.extend_from_slice(&h.to_le_bytes());
-    gif.extend_from_slice(&[0x80, 0, 0, 0xFF, 0xFF, 0xFF, 0, 0, 0]);
-    gif.extend_from_slice(&[0x2C, 0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 2, 0x44, 1, 0, 0x3B]);
-    gif
-}
-
-/// The decoder's own limit lets a 74-byte GIF ask for a canvas of hundreds of MB, which the
-/// conversion then copies; a screen past [`MAX_GIF_PIXELS`] is refused before decoding.
-#[test]
-fn a_tiny_gif_on_a_huge_screen_is_refused() {
-    assert!(matches!(from_images(&[("big.gif".into(), gif_on_screen(4200, 4100))]), Err(CreateError::Image(..))));
-    let doc = reopen(&from_images(&[("small.gif".into(), gif_on_screen(40, 30))]).unwrap());
-    assert_eq!(media(&pages(&doc)[0]), [0.0, 0.0, 40.0, 30.0]);
 }
 
 #[derive(Clone, Copy)]
@@ -3604,16 +3512,6 @@ fn stripping_extended_xmp_leaves_the_rest_of_the_jpeg() {
 fn convertible_is_the_image_and_text_extensions() {
     let both: Vec<&str> = IMAGE_EXTENSIONS.iter().chain(TEXT_EXTENSIONS.iter()).copied().collect();
     assert_eq!(both, CONVERTIBLE.to_vec());
-    assert!(OFFICE_EXTENSIONS.iter().all(|e| !CONVERTIBLE.contains(e) && *e != "pdf"));
-}
-
-#[test]
-fn office_documents_are_their_own_kind() {
-    assert_eq!(source_kind("Report.docx", b"PK\x03\x04\x14\x00"), Some(SourceKind::Office));
-    assert_eq!(source_kind("Budget.xls", &[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]), Some(SourceKind::Office));
-    // A PDF saved with a Word name is still a PDF; a ZIP that isn't named like Office is nothing.
-    assert_eq!(source_kind("Report.docx", b"%PDF-1.7\n"), Some(SourceKind::Pdf));
-    assert_eq!(source_kind("photos.zip", b"PK\x03\x04\x14\x00"), None);
 }
 
 #[test]
@@ -3660,44 +3558,6 @@ fn flate_wrapped_jpeg_rejects_corruption_and_spent_budget() {
         assert!(out.images.is_empty());
         assert_eq!(out.skipped.len(), 1, "{:?}", out.skipped);
     }
-}
-
-#[test]
-fn shared_pcx_keeps_monochrome_policy_and_resolution() {
-    let mut bytes = pcx_header(2, 1, 1, 2, 2, 1);
-    bytes[16..22].copy_from_slice(&[100, 20, 30, 10, 200, 40]);
-    bytes[12..14].copy_from_slice(&144u16.to_le_bytes());
-    bytes[14..16].copy_from_slice(&288u16.to_le_bytes());
-    bytes.extend_from_slice(&[0x80, 0]);
-    let image = super::pcx("legacy.pcx", &bytes).unwrap();
-    assert_eq!(image.data, [255, 255, 255, 0, 0, 0]);
-    assert_eq!(image.dpi, (144.0, 288.0));
-    bytes[12..14].fill(0);
-    assert_eq!(super::pcx("legacy.pcx", &bytes).unwrap().dpi, (72.0, 72.0));
-}
-
-#[test]
-fn shared_pcx_rejects_zero_length_runs_and_oversized_planes() {
-    let mut zero = pcx_header(5, 8, 3, 1, 1, 1);
-    zero.extend_from_slice(&[0xC0, 9, 1, 2, 3]);
-    assert!(super::pcx("zero.pcx", &zero).is_err());
-    let oversized = pcx_header(5, 8, 3, u16::MAX, 1, u16::MAX);
-    assert!(super::pcx("large.pcx", &oversized).is_err());
-    let rgba = pcx_header(5, 8, 4, 1, 1, 1);
-    assert!(super::pcx("rgba.pcx", &rgba).is_err(), "do not silently expand accepted layouts");
-}
-
-#[test]
-fn shared_pcx_keeps_version_four_rgb_and_palette_pixels() {
-    let mut rgb = pcx_header(4, 8, 3, 1, 1, 1);
-    rgb.extend_from_slice(&[10, 20, 30]);
-    assert!(super::is_image(&rgb));
-    assert_eq!(super::pcx("windows.pcx", &rgb).unwrap().data, [10, 20, 30]);
-    let mut palette = pcx_header(4, 1, 2, 1, 1, 1);
-    palette[25..28].copy_from_slice(&[4, 5, 6]);
-    palette.extend_from_slice(&[0x80, 0x80]);
-    assert_eq!(super::pcx("windows.pcx", &palette).unwrap().data, [4, 5, 6]);
-    assert!(from_images(&[("windows.pcx".into(), rgb)]).is_ok());
 }
 
 fn jpeg_segment(marker: u8, payload: &[u8]) -> Vec<u8> {
@@ -4443,4 +4303,22 @@ fn a_png_profile_or_text_that_inflates_past_its_limit_is_left_out() {
     let small = chunk(b"tEXt", b"words\0a few");
     assert!(matches!(png_metadata_bounded(&with(&small)), Some(std::borrow::Cow::Borrowed(_))));
     assert_eq!(icc(&with(&[text, small].concat())), None);
+}
+
+/// GIF, PCX, JPEG 2000 and Office files are recognised as formats mPDF removed, by signature (and
+/// for Office, also by name); a file with a PDF header never is, nor is an unknown file.
+#[test]
+fn removed_formats_are_recognised_without_decoding() {
+    assert!(removed_format("a.gif", b"GIF89a\x01\x00"));
+    assert!(removed_format("scan.txt", b"GIF87a\x01\x00"));
+    assert!(removed_format("a", &[0x0A, 5, 1, 8, 0]));
+    assert!(removed_format("a.jp2", &[0, 0, 0, 0x0C, b'j', b'P', b' ', b' ', 0x0D, 0x0A, 0x87, 0x0A]));
+    assert!(removed_format("Report.DOCX", b"PK\x03\x04rest"));
+    assert!(removed_format("old.doc", &[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1, 0]));
+    assert!(removed_format("memo.rtf", b"{\\rtf1 hello"));
+    assert!(!removed_format("archive.zip", b"PK\x03\x04"), "a ZIP that isn't named as Office");
+    assert!(!removed_format("Report.docx", b"plain words"), "an Office name with other bytes");
+    assert!(!removed_format("broken.docx", b"junk\n%PDF-1.7\n"), "a PDF header wins over the name");
+    assert!(!removed_format("a.gif", b"%PDF-1.4 GIF89a"));
+    assert!(!removed_format("notes.txt", b"hello"));
 }

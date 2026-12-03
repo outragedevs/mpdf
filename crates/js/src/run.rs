@@ -31,12 +31,10 @@ const MAX_ARROW_FUNCTIONS: usize = 256;
 const MAX_RIGHT_ASSOCIATIVE_OPERATORS: usize = 4096;
 
 /// The script thread's stack.
-#[cfg(not(target_arch = "wasm32"))]
 pub(crate) const SCRIPT_STACK: usize = 1 << 30;
 
 /// Persistent document-worker stack, bounded separately from transient legacy runners.
 /// Parser/compiler boundary and hostile-input regressions run through the real worker.
-#[cfg(not(target_arch = "wasm32"))]
 pub(crate) const DOCUMENT_WORKER_STACK: usize = 64 << 20;
 
 mod preflight;
@@ -88,23 +86,17 @@ pub fn run_shared_calculations(
     calculations: &[(usize, String)],
     limits: Limits,
 ) -> Outcome {
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        let english = crate::format::printd_english();
-        let failed =
-            |why: String| Outcome { rc: true, value: event.value.clone(), change: event.change.clone(), error: Some(why), ..Default::default() };
-        std::thread::scope(|scope| {
-            let spawned = std::thread::Builder::new().name("pdfcraft-js".into()).stack_size(SCRIPT_STACK).spawn_scoped(scope, || {
-                crate::format::with_english_printd(english, || run_shared_here(script, event, doc, fields, doc_scripts, calculations, limits))
-            });
-            match spawned {
-                Ok(thread) => thread.join().unwrap_or_else(|_| failed("the script stopped with an internal error".into())),
-                Err(e) => failed(format!("the script engine could not start: {e}")),
-            }
-        })
-    }
-    #[cfg(target_arch = "wasm32")]
-    run_shared_here(script, event, doc, fields, doc_scripts, calculations, limits)
+    let english = crate::format::printd_english();
+    let failed = |why: String| Outcome { rc: true, value: event.value.clone(), change: event.change.clone(), error: Some(why), ..Default::default() };
+    std::thread::scope(|scope| {
+        let spawned = std::thread::Builder::new().name("pdfcraft-js".into()).stack_size(SCRIPT_STACK).spawn_scoped(scope, || {
+            crate::format::with_english_printd(english, || run_shared_here(script, event, doc, fields, doc_scripts, calculations, limits))
+        });
+        match spawned {
+            Ok(thread) => thread.join().unwrap_or_else(|_| failed("the script stopped with an internal error".into())),
+            Err(e) => failed(format!("the script engine could not start: {e}")),
+        }
+    })
 }
 
 /// Run a snapshot in a fresh context on the calling thread, skipping document scripts that fail source preflight.

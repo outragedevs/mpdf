@@ -509,7 +509,7 @@ impl PrintDraft {
 
     /// Print as image: pictures at the chosen resolution, grey when grayscale is asked for.
     fn raster(&self) -> Option<print::Raster> {
-        self.as_image.then_some(print::Raster { dpi: self.dpi, grayscale: self.grayscale, colour: None })
+        self.as_image.then_some(print::Raster { dpi: self.dpi, grayscale: self.grayscale })
     }
 
     /// Whether multiple pages per sheet should be cut and stacked into sorted piles.

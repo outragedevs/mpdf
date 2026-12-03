@@ -26,10 +26,15 @@ pub enum Step {
     AddHeader(String),
     /// Set the document title.
     SetTitle(String),
-    /// Prepare a form: detect fields.
-    DetectFormFields,
     /// Run a JavaScript (console context).
     RunJavaScript(String),
+    /// A stored step this build doesn't have (one mPDF removed, such as Detect form fields, or
+    /// one from a newer version): kept in its place in the action, saved as it was read, named
+    /// where the action is shown, and never run.
+    Dropped {
+        id: String,
+        arg: String,
+    },
 }
 
 impl Step {
@@ -46,13 +51,12 @@ impl Step {
             Step::AddHeader(String::new()),
             Step::AddFooter(String::new()),
             Step::SetTitle(String::new()),
-            Step::DetectFormFields,
             Step::RunJavaScript(String::new()),
         ]
     }
 
     /// A stable id (agents, saved actions).
-    pub fn id(&self) -> &'static str {
+    pub fn id(&self) -> &str {
         match self {
             Step::RecognizeText => "recognize_text",
             Step::ReduceFileSize => "reduce_file_size",
@@ -64,12 +68,12 @@ impl Step {
             Step::AddHeader(_) => "add_header",
             Step::AddFooter(_) => "add_footer",
             Step::SetTitle(_) => "set_title",
-            Step::DetectFormFields => "detect_form_fields",
             Step::RunJavaScript(_) => "run_javascript",
+            Step::Dropped { id, .. } => id,
         }
     }
 
-    pub fn label(&self) -> &'static str {
+    pub fn label(&self) -> &str {
         match self {
             Step::RecognizeText => "Recognize text",
             Step::ReduceFileSize => "Reduce file size",
@@ -81,15 +85,16 @@ impl Step {
             Step::AddHeader(_) => "Add header",
             Step::AddFooter(_) => "Add footer",
             Step::SetTitle(_) => "Set document title",
-            Step::DetectFormFields => "Detect form fields",
             Step::RunJavaScript(_) => "Run a JavaScript",
+            Step::Dropped { id, .. } => dropped_step_name(id),
         }
     }
 
-    /// The step's text argument, if it takes one.
+    /// The step's text argument, if it takes one (a dropped step's as it was stored).
     pub fn arg(&self) -> Option<&str> {
         match self {
             Step::AddWatermark(s) | Step::AddHeader(s) | Step::AddFooter(s) | Step::SetTitle(s) | Step::RunJavaScript(s) => Some(s),
+            Step::Dropped { arg, .. } => Some(arg),
             _ => None,
         }
     }
@@ -109,6 +114,25 @@ impl Step {
         }
         Some(s)
     }
+
+    /// A stored step: the step with that id, or [`Step::Dropped`] when this build has none.
+    pub fn from_stored(id: &str, arg: &str) -> Step {
+        Step::from_id(id, arg).unwrap_or_else(|| Step::Dropped { id: id.to_string(), arg: arg.to_string() })
+    }
+
+    /// Whether this build runs the step (every step but [`Step::Dropped`]).
+    pub fn runs(&self) -> bool {
+        !matches!(self, Step::Dropped { .. })
+    }
+}
+
+/// Steps mPDF had and removed on purpose (why/removed-features.md), by stored id, with the
+/// label they had. A saved action keeps them, and says so, rather than running without them.
+pub const REMOVED_STEPS: &[(&str, &str)] = &[("detect_form_fields", "Detect form fields")];
+
+/// What to call a step this build doesn't have: its old label if mPDF removed it, else its stored id.
+pub fn dropped_step_name(id: &str) -> &str {
+    REMOVED_STEPS.iter().find(|(removed, _)| *removed == id).map_or(id, |(_, label)| label)
 }
 
 /// A named action.
@@ -119,6 +143,13 @@ pub struct Action {
     pub steps: Vec<Step>,
     /// One of PdfCraft's own actions (can't be edited or deleted).
     pub builtin: bool,
+}
+
+impl Action {
+    /// The names of the steps this build doesn't have, in order.
+    pub fn skipped(&self) -> Vec<&str> {
+        self.steps.iter().filter(|s| !s.runs()).map(Step::label).collect()
+    }
 }
 
 /// The built-in actions.
@@ -194,9 +225,9 @@ fn apply_step(
             Edit::AddHeaderFooter { pages: all, settings, replace: false }
         }
         Step::SetTitle(t) => Edit::SetInfo { key: "Title".into(), value: t.clone() },
-        Step::DetectFormFields => {
-            let n = s.auto_detect_fields(id, &[])?.len();
-            log.push(format!("Detect form fields: {n}"));
+        // Named in the log, so a result doesn't read as complete.
+        Step::Dropped { .. } => {
+            log.push(format!("{}: skipped, mPDF no longer has it", step.label()));
             return Ok(None);
         }
         Step::RunJavaScript(js) => {
@@ -238,6 +269,14 @@ pub fn run_on(
     javascript: bool,
     mut progress: impl FnMut(usize, usize),
 ) -> Result<FileResult, String> {
+    // An action with no step would only copy the files and call that a success.
+    if !action.steps.iter().any(Step::runs) {
+        let skipped = action.skipped();
+        return Err(match skipped.is_empty() {
+            true => "the action has no steps to run".to_string(),
+            false => format!("the action has no steps to run: mPDF no longer has {}", skipped.join(", ")),
+        });
+    }
     let mut s = Session::new();
     // Before the open: open-time (XFA) scripts read it there.
     s.set_javascript(javascript);

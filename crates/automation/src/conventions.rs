@@ -9,8 +9,12 @@ use pdfcraft_render::{RenderRequest, RequestKind};
 pub(crate) const MAX_BATCH_STEPS: usize = 1000;
 
 /// Why `id` has no tool to run: a tool name passed as a command id, an id the registry doesn't
-/// know, or a real command that nothing automates yet. They need different fixes from the caller.
+/// know (one mPDF removed is named as removed), or a real command that nothing automates yet.
+/// They need different fixes from the caller.
 fn no_tool_for(id: &str) -> ToolError {
+    if let Some(removed) = crate::retired::removed_command(id) {
+        return removed;
+    }
     if commands::command(id).is_some() {
         return failed(format!("command {id:?} has no headless tool; see command_list"));
     }
@@ -35,6 +39,9 @@ impl Automation {
         };
         let props = def.input_schema.get("properties").and_then(Value::as_object).ok_or_else(|| failed("tool has no parameter schema"))?;
         let accepted = props.keys().map(String::as_str).collect::<Vec<_>>().join(", ");
+        // Before unknown keys are set aside with a warning: a removed option is refused, so a
+        // saved command that asks for one doesn't run without it.
+        crate::retired::check(tool, &mut params)?;
         let mut warnings = Vec::new();
         params.retain(|key, _| {
             if props.contains_key(key) {

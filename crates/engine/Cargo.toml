@@ -11,7 +11,6 @@ workspace = true
 [dependencies]
 craft-docpath = { workspace = true }
 craft-image-codecs = { workspace = true }
-pdfcraft-measure = { workspace = true }
 image = { version = "0.25", default-features = false }
 pdfcraft-render = { workspace = true }
 pdfcraft-cos = { workspace = true }
@@ -44,17 +43,15 @@ url = "2.5"
 idna = "1.1"
 icu_properties = "2.3"
 unicode-segmentation = "1.13"
-
-[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 # Already in the graph through lopdf; used only for the local UTC offset ("today"). The workspace
 # entry is std-only; this target adds `clock` for `chrono::Local::now`.
 chrono = { workspace = true, features = ["clock"] }
 getrandom = "0.4"
 
-[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+[target.'cfg(target_os = "macos")'.dependencies]
 # Already in the graph (platform, automation): the rename an automation root confines is made
-# below the root's open folder (rename::rooted, Linux and macOS), and a rename where hard links can't be
-# made is the system's no-replace one (rename::rename_exclusive, Linux and macOS; Windows has
+# below the root's open folder (rename::rooted, macOS), and a rename where hard links can't be
+# made is the system's no-replace one (rename::rename_exclusive, macOS; Windows has
 # atomicwrites for it, below).
 rustix = { version = "1", features = ["fs"] }
 
@@ -65,12 +62,7 @@ rustix = { version = "1", features = ["fs"] }
 # `move_atomic` is that one call, with no fallback; it opens no connection.
 atomicwrites = "0.4.4"
 
-[target.'cfg(target_arch = "wasm32")'.dependencies]
-getrandom = { version = "0.4", features = ["wasm_js"] }
-
 [dev-dependencies]
-# Synthetic printer profiles for the app-managed print colour tests.
-craft-cms = { workspace = true }
 craft-tiff = { workspace = true }
 pdfcraft-testkit = { workspace = true }
 # JBIG2 fixtures (`encode_jbig2_generic`).

@@ -15,7 +15,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 
-use web_time::{Duration, Instant};
+use std::time::{Duration, Instant};
 
 /// The log target of every record written here.
 pub const TARGET: &str = "diagnostics";

@@ -1,5 +1,5 @@
 //! pdfcraft-edit — page content editing (L4). Today: page marks, Acrobat's Header & footer,
-//! Watermark, Background and Bates numbering (execution plan M7.6).
+//! Watermark and Background (execution plan M7.6).
 //!
 //! **Atomic page-mark operations.** Adding or replacing headers/footers, watermarks and backgrounds
 //! stages the whole call on a document snapshot and commits only after every selected page succeeds.
@@ -68,14 +68,10 @@ pub use text::{
     block_overlapping, clear_block, glyph_text_lines, reading_blocks, reading_blocks_checked, replace_block, replace_line, rewrite_block,
     text_blocks, text_lines,
 };
-pub mod printer_marks;
-pub use printer_marks::{PrinterMarks, add_printer_marks};
 mod colour;
 pub mod convert_colours;
-pub mod hairlines;
 mod page_streams;
 pub use convert_colours::{ColourTarget, ConvertColours, Converted as ColoursConverted, ImageRecolour, convert_colours};
-pub use hairlines::{Fixed as HairlinesFixed, Hairlines, fix_hairlines};
 pub mod added;
 pub use added::{
     Added, AddedImage, AddedText, Align, Content, Family, Ink, MarkerScan, add_content, delete_content, first_undrawable, isolate_content,
@@ -87,9 +83,7 @@ mod marks;
 mod place;
 
 pub use apply::{add_background, add_header_footer, add_watermark, marks_present, remove_marks};
-#[cfg(test)]
-use marks::bates_start;
-pub use marks::{Background, Context, HeaderFooter, MarkKind, MarkSource, Watermark, expand};
+pub use marks::{BATES_REMOVED, Background, Context, HeaderFooter, MarkKind, MarkSource, Watermark, expand, has_bates_token};
 use marks::{matrix_number, n};
 pub(crate) use place::undrawable;
 #[cfg(test)]

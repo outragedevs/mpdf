@@ -340,37 +340,6 @@ fn a_replaced_file_keeps_its_permissions() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A replaced file keeps its group as well as its mode, so group permissions never reach a
-/// group that couldn't read the file before (the saver's own group, by default).
-#[cfg(target_os = "linux")]
-#[test]
-fn a_replaced_file_keeps_its_group() {
-    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
-    let dir = test_dir("group");
-    let target = dir.join("out.pdf");
-    std::fs::write(&target, b"OLD").unwrap();
-    let created = std::fs::metadata(&target).unwrap().gid();
-    let status = std::fs::read_to_string("/proc/self/status").unwrap();
-    let groups = status.lines().find_map(|l| l.strip_prefix("Groups:")).unwrap_or_default();
-    let Some(other) = groups.split_whitespace().filter_map(|g| g.parse::<u32>().ok()).find(|&g| g != created) else {
-        eprintln!("skipped: the test needs a second group");
-        return;
-    };
-    std::os::unix::fs::chown(&target, None, Some(other)).unwrap();
-    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o640)).unwrap();
-    let mut staged = (0, 0);
-    write_atomically_with(&target, b"NEW", StagingName::SuffixThenTag, [7], |f| {
-        let m = f.metadata()?;
-        staged = (m.gid(), m.permissions().mode() & 0o777);
-        Ok(())
-    })
-    .unwrap();
-    assert_eq!(staged, (other, 0o640), "the staging file has the target's group before it is flushed");
-    let m = std::fs::metadata(&target).unwrap();
-    assert_eq!((m.gid(), m.permissions().mode() & 0o777), (other, 0o640));
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
 /// #2658: a save replaces the file, but the document is the same one: it keeps its creation
 /// date where the system lets a program set it.
 #[cfg(any(windows, target_os = "macos"))]

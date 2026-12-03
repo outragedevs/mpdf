@@ -6,7 +6,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
 use crate::RecoveryStore;
-use pdfcraft_engine::{OpenContext, PreparedDocument, SourceKind};
+use pdfcraft_engine::{FileKind, OpenContext, PreparedDocument, SourceKind};
 use pdfcraft_render::OpenError;
 
 pub(crate) const MAX_QUEUED_OPENS: usize = 16;
@@ -19,9 +19,11 @@ pub(crate) enum Input {
 }
 
 pub(crate) enum ResultKind {
-    Conversion(Arc<Vec<u8>>),
-    /// An Office document LibreOffice converted here, off the frame thread, or why it couldn't.
-    Converted(Result<Arc<Vec<u8>>, String>),
+    /// An image or text file Create converts, as the worker classified it.
+    Conversion(Arc<Vec<u8>>, pdfcraft_engine::SourceKind),
+    /// A format mPDF removed, as the worker classified it: refused without reading it again (telling
+    /// a removed image from a PDF may parse the whole file, which the interface thread must not).
+    Removed(pdfcraft_engine::RemovedFormat),
     Prepared {
         bytes: Arc<Vec<u8>>,
         result: Box<Result<PreparedDocument, OpenError>>,
@@ -218,11 +220,13 @@ fn prepare(job: Job) -> ResultKind {
         },
         Input::Bytes(bytes) => bytes.clone(),
     };
-    match pdfcraft_engine::source_kind(&job.name, &bytes) {
-        Some(SourceKind::Image | SourceKind::Text) => return ResultKind::Conversion(bytes),
-        // LibreOffice takes seconds: it runs here, and the frame thread only opens the result.
-        Some(SourceKind::Office) => return ResultKind::Converted(pdfcraft_engine::office_to_pdf(&job.name, &bytes).map_err(|e| e.to_string())),
-        Some(SourceKind::Pdf) | None => {}
+    // Classified once, here: the interface thread acts on the answer and never reads the bytes
+    // again to decide what they are.
+    match pdfcraft_engine::file_kind(&job.name, &bytes) {
+        FileKind::Source(kind @ (SourceKind::Image | SourceKind::Text)) => return ResultKind::Conversion(bytes, kind),
+        // A format mPDF removed is refused as Insert and Combine refuse it.
+        FileKind::Removed(removed) => return ResultKind::Removed(removed),
+        FileKind::Source(SourceKind::Pdf) | FileKind::Unknown => {}
     }
     let result = job.context.prepare_open(job.name, job.path, bytes.clone(), job.password.as_deref().map(String::as_str));
     ResultKind::Prepared { bytes, result: Box::new(result) }
@@ -253,5 +257,5 @@ pub(crate) fn prepare_gate() -> (Arc<PrepareGate>, Receiver<()>, Sender<()>, Rec
     (Arc::new(PrepareGate { started, release: Mutex::new(release), finished }), started_rx, release_tx, finished_rx)
 }
 
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(test)]
 mod tests;

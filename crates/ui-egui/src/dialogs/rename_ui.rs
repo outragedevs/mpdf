@@ -137,7 +137,6 @@ impl PdfCraftApp {
         let Some(old) = self.session.get(id).and_then(|d| d.path.clone()) else { return };
         // What is on disk under the old name, looked at before the move: the renamed file is the
         // document's own version only if this one was (`FileWatch::renamed`).
-        #[cfg(not(target_arch = "wasm32"))]
         let (saved, was) = {
             let saved = self.session.get(id).map(|d| d.saved_bytes());
             let was = (crate::file_watch::Stamp::at(&old), self.watch.disk_differs(id, &old, saved.clone()));
@@ -157,7 +156,6 @@ impl PdfCraftApp {
                 // be: not a change on disk. A file another program wrote meanwhile was never
                 // read: it stays a change on disk, which Save asks about, and the notice bar
                 // says so with its Reload (the watcher, where it runs, reloads it by itself).
-                #[cfg(not(target_arch = "wasm32"))]
                 if !self.watch.renamed(id, was, &new, saved) {
                     for view in self.views.iter_mut().filter(|v| v.id == id) {
                         view.disk_changed = true;
@@ -298,7 +296,7 @@ pub(crate) fn body(app: &mut PdfCraftApp, ui: &mut egui::Ui) -> (bool, bool) {
     (close, go)
 }
 
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use crate::PdfCraftApp;

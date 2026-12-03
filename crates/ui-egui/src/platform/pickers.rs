@@ -13,8 +13,6 @@
 //!   blocking `runModal`, which is why this only runs inside the running eframe app.
 //! - Windows: the panel runs on a thread rfd starts when the future is first polled (here, by
 //!   the worker), not inside winit's callback.
-//! - Linux and the BSDs: the XDG portal backend (with a Zenity fallback) also works off the UI
-//!   thread; the optional GTK3 backend shows the panel on rfd's own GTK thread.
 //!
 //! Every native picker goes through [`PdfCraftApp::ask`]: open, save, folder and multi-file
 //! panels alike. What happens with the choice is a closure that runs on that later frame, so
@@ -469,7 +467,7 @@ mod tests {
         app.pick_override = Some(vec![out.to_string_lossy().into_owned()]);
         // Save As is still open on another tab when the optimizer finishes.
         app.pickers.showing.store(true, Ordering::SeqCst);
-        app.save_optimized(doc, crate::optimize_ui::OptimizeKind::Reduce, Ok((reduced.clone(), String::new())), None);
+        app.save_optimized(doc, Ok((reduced.clone(), String::new())), None);
         app.pickers.deliver(None, vec![], Box::new(|_, _| {}));
         app.process_picked();
         app.process_picked();
@@ -627,12 +625,7 @@ mod tests {
     fn reduce_file_size_doesnt_ask_while_a_run_is_going() {
         let (mut app, dir) = reducing("busy");
         let (_, doc) = app.active_ids().unwrap();
-        app.optimize_run = Some(crate::optimize_ui::OptimizeRun {
-            doc,
-            kind: crate::optimize_ui::OptimizeKind::Reduce,
-            destination: None,
-            progress: Arc::default(),
-        });
+        app.optimize_run = Some(crate::optimize_ui::OptimizeRun { doc, destination: None, progress: Arc::default() });
         app.pick_override = Some(vec![dir.join("no.pdf").to_string_lossy().into_owned()]);
         app.reduce_file_size();
         assert!(!app.pickers.pending(), "no question");

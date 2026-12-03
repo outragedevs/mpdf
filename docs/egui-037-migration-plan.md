@@ -118,7 +118,7 @@ No `run_ui_with_logic`/E22 scheduler API is adopted. There is no stable one-fram
 
 ### 2.3 Hidden work and current input
 
-- `App::logic` may run repeatedly in one visible frame and may run alone while hidden. Autosave, recovery, playback/audio, open completion, file watching, polls and undo application stay there, but use monotonic elapsed time (`std::time::Instant`, `web_time::Instant` on wasm), not `ctx.input(|i| i.time)`.
+- `App::logic` may run repeatedly in one visible frame and may run alone while hidden. Autosave, recovery, playback/audio, open completion, file watching, polls and undo application stay there, but use monotonic elapsed time (`std::time::Instant`, `std::time::Instant` on wasm), not `ctx.input(|i| i.time)`.
 - Fresh wheel, pointer, keyboard and IME input is handled in `App::ui` before panels. `Motion::begin_pass` moves from `logic` into `ui` (before any widget reads wheel input) or is guarded by a fresh-UI-pass token; it must never consume the same `ctx.input` event twice.
 - The grid-drop deadline and control-adjacent timers use monotonic deadlines too.
 - UI-produced commands may commit promptly from the UI. The requirement is exactly-once consumption, not "never commit on a discarded pass": egui cannot know at commit time whether a later widget will request a discard. Screenshot completion and render queues may be cancelled without side effects; an edit/undo transaction may not be duplicated when the pass is replayed.
@@ -468,7 +468,7 @@ Current integration note: the shared side panes and rail described at the top su
 
 ### 6.10 Commands, undo and persistence
 
-No command ID, tool ID, `parity/` entry, undo transaction or saved-settings key changes in this port. Preserve `commands.rs` registry IDs, `Session` document generations and undo steps, `Workspace` JSON, `window_state` storage key `window`, and `persist()` keys `pdfcraft`/legacy `printcraft`. The only persistence migration is egui's panel `PanelState` keys in §6.2.
+No command ID, tool ID, undo transaction or saved-settings key changes in this port. Preserve `commands.rs` registry IDs, `Session` document generations and undo steps, `Workspace` JSON, `window_state` storage key `window`, and `persist()` keys `pdfcraft`/legacy `printcraft`. The only persistence migration is egui's panel `PanelState` keys in §6.2.
 
 ## 7. PR stages and rollback
 
@@ -701,7 +701,6 @@ Required for every PR:
 - `cargo xtask layers`
 - `cargo xtask assets`
 - `cargo xtask deny`
-- `cargo xtask parity`
 - `cargo xtask ci` in CI
 - `cargo tree -d`/`cargo metadata` duplicate/source assertions
 - native feature assertion for `egui-winit/clipboard` and `monochrome_emoji_fonts`

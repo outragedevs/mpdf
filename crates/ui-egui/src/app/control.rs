@@ -108,7 +108,6 @@ impl PdfCraftApp {
                     "fonts" => Some(Dialog::Properties(PropsTab::Fonts)),
                     "custom" => Some(Dialog::Properties(PropsTab::Custom)),
                     "advanced" => Some(Dialog::Properties(PropsTab::Advanced)),
-                    "space-audit" => Some(Dialog::Properties(PropsTab::SpaceAudit)),
                     "shortcuts" => Some(Dialog::Shortcuts),
                     "split" => Some(Dialog::Split),
                     "protect" => Some(Dialog::Protect),
@@ -116,7 +115,6 @@ impl PdfCraftApp {
                     "header-footer" => Some(Dialog::Marks(pdfcraft_engine::MarkKind::HeaderFooter)),
                     "watermark" => Some(Dialog::Marks(pdfcraft_engine::MarkKind::Watermark)),
                     "background" => Some(Dialog::Marks(pdfcraft_engine::MarkKind::Background)),
-                    "printer-marks" => Some(Dialog::PrinterMarks),
                     "export-image" => Some(Dialog::Export(export_ui::ExportKind::Image)),
                     "word-count" => Some(Dialog::WordCount),
                     "export-text" => Some(Dialog::Export(export_ui::ExportKind::Text)),
@@ -131,7 +129,6 @@ impl PdfCraftApp {
                     "action-wizard" => Some(Dialog::ActionWizard),
                     "pdfa" => Some(Dialog::PdfA),
                     "signature" => Some(Dialog::Signature),
-                    "optimize" => Some(Dialog::Optimize),
                     "sign" | "certify" => {
                         // Sign with a Digital ID for an invisible signature on the current page.
                         let page = self.active.map_or(0, |i| self.views[i].current);
@@ -142,13 +139,6 @@ impl PdfCraftApp {
                         // Same path as the menu, so the page range is seeded.
                         self.execute("page.number");
                         Some(Dialog::NumberPages)
-                    }
-                    "convert-colours" => Some(Dialog::ConvertColours),
-                    "fix-hairlines" => {
-                        // Through the command, so it is refused with no document or none that
-                        // can be modified, as the menu is.
-                        self.execute("prepress.hairlines");
-                        return Ok(());
                     }
                     "page-properties" => {
                         // Same path as the panel, so the selected pages and their order are seeded.
@@ -327,9 +317,6 @@ impl PdfCraftApp {
                 // `--quick select|hand|note|freetext|highlight|underline|strikeout|ink|line|arrow|square|circle`
                 self.quick_tool = match value {
                     "select" => QuickTool::Select,
-                    measure if measure.starts_with("measure-") => QuickTool::Measure(
-                        measure_ui::Tool::from_name(measure.trim_start_matches("measure-")).ok_or_else(|| format!("unknown tool {measure}"))?,
-                    ),
                     "hand" => QuickTool::Hand,
                     "crop" => QuickTool::Crop,
                     "enhance-camera" => QuickTool::EnhanceCamera,
@@ -344,8 +331,10 @@ impl PdfCraftApp {
                     "certify" => QuickTool::SignArea { certify: true },
                     custom if custom.starts_with("custom-stamp-") => {
                         let i: usize = custom[13..].parse().map_err(|_| format!("bad stamp {custom}"))?;
-                        if i >= self.custom_stamps.len() {
-                            return Err(format!("there are {} custom stamps", self.custom_stamps.len()));
+                        match self.custom_stamps.get(i) {
+                            None => return Err(format!("there are {} custom stamps", self.custom_stamps.len())),
+                            Some(s) if s.unavailable() => return Err(format!("custom stamp {i}: {}", crate::stamps_ui::UNAVAILABLE_STAMP)),
+                            Some(_) => {}
                         }
                         QuickTool::CustomStamp(i)
                     }

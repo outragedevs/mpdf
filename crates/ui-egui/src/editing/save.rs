@@ -1,10 +1,7 @@
 use super::{PdfCraftApp, StagingName, staging_suffixes};
-#[cfg(not(target_arch = "wasm32"))]
-use crate::file_filter::AddFilterAnyCase as _;
 
 /// A save held back by [`Dialog::OverwriteChanged`](crate::Dialog::OverwriteChanged): the file
 /// on disk is another version than the document came from (#2166).
-#[cfg(not(target_arch = "wasm32"))]
 pub struct PendingOverwrite {
     pub id: pdfcraft_engine::DocId,
     pub dest: String,
@@ -77,109 +74,48 @@ impl PdfCraftApp {
         let Some(doc) = self.session.get(id) else { return false };
         let (name, path) = (doc.name.clone(), doc.path.clone());
         // After Apply redactions, Save asks where and proposes the name with `_Redacted`.
-        // In the web build a delivered step stays counted, so only the steps applied since the
-        // last delivery make Save ask where.
         // Asked of the document, not of the tab the save was started from: in a split view the
         // redactions may have been applied, or undone, in another tab of it.
         let redactions = self.redactions.get(&id).copied().unwrap_or_default();
         let redacted = redactions.applied > 0;
-        let not_delivered = redactions.applied > redactions.downloaded;
         let name = if redacted { pdfcraft_engine::redacted_file_name(&name) } else { name };
         // Undo past a saved Apply redactions brings back content that the file on disk has
-        // redacted: ask where instead of writing it over that file. In the web build a delivered
-        // step stays counted in `Redactions::applied`, so fewer steps than were delivered means
-        // one was undone.
+        // redacted: ask where instead of writing it over that file.
         let unredacted = redactions.restores_saved();
         // The restored content is not a redacted copy: propose the name without `_Redacted`, so
         // the dialog's default is not the redacted file.
         let name = if unredacted && !redacted { unredacted_file_name(&name) } else { name };
-        let target = if not_delivered || unredacted { SaveTarget::As } else { target };
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            let doc_path = path.clone();
-            let destination = match (target, path, &self.save_override) {
-                (_, _, Some(p)) => p.clone(),
-                // An email attachment's temporary copy is no place to keep work: ask, as for a new
-                // document (`is_mail_temp_copy`).
-                // Neither is a path read back from a recovery sidecar until a save confirms it:
-                // anyone who can write the recovery folder can name any file there (#3923).
-                (SaveTarget::InPlace, Some(p), _) if !is_mail_temp_copy(&p) && !self.recovered_paths.contains(&id) => p,
-                _ => {
-                    let name = if name.to_ascii_lowercase().ends_with(".pdf") { name } else { format!("{name}.pdf") };
-                    let dialog = rfd::AsyncFileDialog::new().add_filter_any_case("PDF", &["pdf"]).set_file_name(name);
-                    let dialog = in_document_folder(dialog, doc_path.as_deref());
-                    // The bytes are taken once the user has chosen, so edits made meanwhile are saved too.
-                    self.ask_one(crate::pickers::Ask::Save(dialog), None, move |app, dest| {
-                        // An Apply redactions or an Undo of one while the dialog was open makes the
-                        // name it proposed wrong: ask again with the name for the current content.
-                        let asked = (redacted, unredacted);
-                        let now = app.redactions.get(&id).copied().unwrap_or_default();
-                        if (now.applied > 0, now.restores_saved()) != asked
-                            && let Some(index) = app.asking_tab(id)
-                        {
-                            app.save_then(index, SaveTarget::As, after);
-                            return;
-                        }
-                        app.save_doc_to_then(id, &dest.to_string_lossy(), target, Box::new(after));
-                    });
-                    return false;
-                }
-            };
-            self.save_doc_to_then(id, &destination, target, Box::new(after))
-        }
-        #[cfg(target_arch = "wasm32")]
-        {
-            let _ = path;
-            if !self.flatten_fill_sign_for_save(id) {
+        let target = if redacted || unredacted { SaveTarget::As } else { target };
+        let doc_path = path.clone();
+        let destination = match (target, path, &self.save_override) {
+            (_, _, Some(p)) => p.clone(),
+            // An email attachment's temporary copy is no place to keep work: ask, as for a new
+            // document (`is_mail_temp_copy`).
+            // Neither is a path read back from a recovery sidecar until a save confirms it:
+            // anyone who can write the recovery folder can name any file there (#3923).
+            (SaveTarget::InPlace, Some(p), _) if !is_mail_temp_copy(&p) && !self.recovered_paths.contains(&id) => p,
+            _ => {
+                let name = if name.to_ascii_lowercase().ends_with(".pdf") { name } else { format!("{name}.pdf") };
+                let dialog = rfd::AsyncFileDialog::new().add_filter("PDF", &["pdf"]).set_file_name(name);
+                let dialog = in_document_folder(dialog, doc_path.as_deref());
+                // The bytes are taken once the user has chosen, so edits made meanwhile are saved too.
+                self.ask_one(crate::pickers::Ask::Save(dialog), None, move |app, dest| {
+                    // An Apply redactions or an Undo of one while the dialog was open makes the
+                    // name it proposed wrong: ask again with the name for the current content.
+                    let asked = (redacted, unredacted);
+                    let now = app.redactions.get(&id).copied().unwrap_or_default();
+                    if (now.applied > 0, now.restores_saved()) != asked
+                        && let Some(index) = app.asking_tab(id)
+                    {
+                        app.save_then(index, SaveTarget::As, after);
+                        return;
+                    }
+                    app.save_doc_to_then(id, &dest.to_string_lossy(), target, Box::new(after));
+                });
                 return false;
             }
-            let bytes = match self.session.save_bytes(id) {
-                Ok(b) => b,
-                Err(e) => {
-                    self.notify_fmt("Couldn't save {name}: {e}", &[("name", &name), ("e", &e.to_string())]);
-                    return false;
-                }
-            };
-            // An embedding page that asked for saves (`?host=parent`) gets the bytes; otherwise
-            // the browser downloads them.
-            let to_host = self.host_save.is_some();
-            let delivered = match &self.host_save {
-                Some(save) => save(&name, &bytes, matches!(target, SaveTarget::As)),
-                None => download(&name, &bytes),
-            };
-            match delivered {
-                Ok(()) => {
-                    // As the native save does: what was saved isn't asked about again (#2149).
-                    if self.session.mark_saved(id, bytes, None).is_ok() {
-                        self.placed_signatures.remove(&id);
-                    }
-                    if let Some(doc) = self.session.get(id)
-                        && let Some(view) = self.views.get_mut(index)
-                    {
-                        view.adopt(doc);
-                    }
-                    // `Redactions::applied` stays set: the document keeps its name here, so
-                    // later downloads are named after the redacted copy too.
-                    if let Some(redactions) = self.redactions.get_mut(&id) {
-                        redactions.downloaded = redactions.applied;
-                    }
-                    // The host reports where the file went (and any failure) itself.
-                    if !to_host {
-                        self.notify_fmt("Downloaded {name}", &[("name", &name)]);
-                    }
-                    after(self);
-                    true
-                }
-                Err(e) if to_host => {
-                    self.notify_fmt("Couldn't save {name}: {e}", &[("name", &name), ("e", &e)]);
-                    false
-                }
-                Err(e) => {
-                    self.notify_fmt("Couldn't download {name}: {e}", &[("name", &name), ("e", &e.to_string())]);
-                    false
-                }
-            }
-        }
+        };
+        self.save_doc_to_then(id, &destination, target, Box::new(after))
     }
 
     /// [`Self::save_doc_to`], then `after`. When `dest` is the document's own file and it is
@@ -187,7 +123,6 @@ impl PdfCraftApp {
     /// since the open or the last save, #2166), it asks first: the save waits in
     /// `pending_overwrite` behind [`Dialog::OverwriteChanged`](crate::Dialog::OverwriteChanged).
     /// Returns `true` if written now.
-    #[cfg(not(target_arch = "wasm32"))]
     fn save_doc_to_then(&mut self, id: pdfcraft_engine::DocId, dest: &str, target: SaveTarget, after: Box<dyn FnOnce(&mut Self) + Send>) -> bool {
         let own = self.session.get(id).and_then(|d| d.path.as_deref()).is_some_and(|p| crate::same_file(p, dest));
         // Guard: a place another tab's document saves to is not written from this one. That tab
@@ -216,7 +151,6 @@ impl PdfCraftApp {
     }
 
     /// The dialog's Save anyway: write over the changed file.
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn overwrite_changed_file(&mut self) {
         let Some(p) = self.pending_overwrite.take() else { return };
         if self.save_doc_to(p.id, &p.dest, p.target) {
@@ -225,7 +159,6 @@ impl PdfCraftApp {
     }
 
     /// The dialog's Save as…: leave the file on disk as it is and ask where to put this version.
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn save_changed_file_elsewhere(&mut self) {
         let Some(p) = self.pending_overwrite.take() else { return };
         if let Some(index) = self.asking_tab(p.id) {
@@ -292,7 +225,6 @@ impl PdfCraftApp {
     }
 
     /// Write document `id` to `dest` and make it the document's file. Returns `true` if written.
-    #[cfg(not(target_arch = "wasm32"))]
     fn save_doc_to(&mut self, id: pdfcraft_engine::DocId, dest: &str, target: SaveTarget) -> bool {
         // Save As answers on a later frame: commit what was typed meanwhile, too (#166), even
         // if another tab is active by then.
@@ -342,7 +274,7 @@ impl PdfCraftApp {
                     view.disk_changed = false;
                 }
                 if let Some(redactions) = self.redactions.get_mut(&id) {
-                    *redactions = crate::Redactions { downloaded: redactions.downloaded, ..Default::default() };
+                    *redactions = crate::Redactions::default();
                 }
                 self.notify_fmt("Saved {name}", &[("name", &short_name(dest))]);
                 #[cfg(target_os = "macos")]
@@ -437,7 +369,6 @@ pub(super) fn write_atomically_syncing(
     pdfcraft_platform::staging::write_atomically_with(std::path::Path::new(path), bytes, StagingName::TagThenSuffix, suffixes, sync_all)
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 fn short_name(path: &str) -> String {
     std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.to_string())
 }
@@ -465,24 +396,4 @@ pub fn download_mime_type(name: &str) -> &'static str {
         "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
         _ => "application/octet-stream",
     }
-}
-
-/// Offer bytes as a browser download.
-#[cfg(target_arch = "wasm32")]
-pub(crate) fn download(name: &str, bytes: &[u8]) -> Result<(), String> {
-    use wasm_bindgen::JsCast;
-    let err = |e: wasm_bindgen::JsValue| format!("{e:?}");
-    let array = js_sys::Uint8Array::from(bytes);
-    let parts = js_sys::Array::of1(&array);
-    let opts = web_sys::BlobPropertyBag::new();
-    opts.set_type(download_mime_type(name));
-    let blob = web_sys::Blob::new_with_u8_array_sequence_and_options(&parts, &opts).map_err(err)?;
-    let url = web_sys::Url::create_object_url_with_blob(&blob).map_err(err)?;
-    let document = web_sys::window().and_then(|w| w.document()).ok_or("no document")?;
-    let a: web_sys::HtmlAnchorElement = document.create_element("a").map_err(err)?.dyn_into().map_err(|_| "anchor")?;
-    a.set_href(&url);
-    a.set_download(name);
-    a.click();
-    let _ = web_sys::Url::revoke_object_url(&url);
-    Ok(())
 }

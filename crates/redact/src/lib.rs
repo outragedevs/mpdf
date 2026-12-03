@@ -84,11 +84,11 @@ pub enum RedactError {
     #[error("{0}")]
     Undrawable(String),
     #[error(
-        "page {0} has vertical-writing text while a redaction mark is pending, and PdfCraft cannot tell whether that text lies under the mark yet, so nothing was changed"
+        "page {0} has vertical-writing text while a redaction mark is pending, and mPDF cannot tell whether that text lies under the mark yet, so nothing was changed"
     )]
     VerticalText(usize),
     #[error(
-        "page {0} shows text in a font whose CMap has codespace ranges PdfCraft could not read, so it cannot tell which text a string holds while a redaction mark is pending; nothing was changed"
+        "page {0} shows text in a font whose CMap has codespace ranges mPDF could not read, so it cannot tell which text a string holds while a redaction mark is pending; nothing was changed"
     )]
     DroppedCodespace(usize),
     #[error(

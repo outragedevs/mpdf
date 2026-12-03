@@ -261,7 +261,6 @@ impl DocView {
         let draft = self.content.draft.take();
         let fill_text = self.fill_text.take();
         let mut comments = std::mem::take(&mut self.comments);
-        let mut measure = std::mem::take(&mut self.measure);
         let camera = self.camera.take();
         self.document_replaced(&doc.info);
         self.continuous = continuous;
@@ -280,8 +279,6 @@ impl DocView {
         comments.follow_change(&doc.info, moves, &mut stranded, false);
         comments.notice = self.comments.notice.take().or(comments.notice).or(notice);
         self.comments = comments;
-        measure.follow_pages(moves);
-        self.measure = measure;
         self.camera = camera.and_then(|q| moves.of(q.page).map(|page| crate::camera_ui::CameraQuad { page, grab: None, ..q }));
         self.stranded = stranded;
     }
@@ -490,8 +487,7 @@ impl DocView {
         self.marks_across_pages = self.marks_across_pages.and_then(page);
         self.signature_drag = Default::default();
         self.menu_for = None;
-        // Measuring, and Camera image.
-        self.measure.follow_pages(moves);
+        // Camera image.
         self.camera = self.camera.and_then(|q| page(q.page).map(|page| crate::camera_ui::CameraQuad { page, grab: None, ..q }));
         self.camera_done = self.camera_done.and_then(|d| page(d.page).map(|page| crate::camera_ui::CameraDone { page, ..d }));
         // What is kept by page.

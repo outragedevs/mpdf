@@ -203,8 +203,8 @@ pub fn read_remote_document(path: &Path) -> Result<Vec<u8>, RemoteDocumentPathEr
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
-        // O_NONBLOCK: Linux 0o4000, macOS and the BSDs 0x4.
-        options.custom_flags(if cfg!(target_os = "linux") { 0o4000 } else { 0x4 });
+        // O_NONBLOCK on macOS.
+        options.custom_flags(0x4);
     }
     let file = options.open(path).map_err(|e| RemoteDocumentPathError::Read(e.to_string()))?;
     let meta = file.metadata().map_err(|e| RemoteDocumentPathError::Read(e.to_string()))?;
@@ -353,7 +353,7 @@ pub struct HostDisplay {
 
 /// The host of a web address as the browser will see it (see [`HostDisplay`]). On the desktop the
 /// address is handed to the operating system as the `url` crate (the WHATWG URL standard)
-/// serialises it, and in the browser build the browser parses it by the same standard, so this
+/// serialises it, so this
 /// reads the host with that crate: percent-decoded, IDNA-mapped (case, fullwidth letters, `。`) and
 /// with numeric hosts such as `0x7f.1` resolved. `None` for a non-web address, one without a host
 /// (see [`host`]), or one the browser would reject.

@@ -201,3 +201,65 @@ fn a_dynamic_custom_stamp_keeps_its_line_and_fills_it_in_when_placed() {
     again.restore(&s.persist());
     assert_eq!(again.custom_stamps[0].line, s.custom_stamps[0].line, "kept with the library");
 }
+
+/// A custom stamp an earlier version saved from a GIF (a format mPDF removed) is listed greyed:
+/// choosing it says how to replace it instead of picking a stamp that can't be placed, the
+/// control channel refuses it, its bytes are saved back unchanged, and it can still be deleted.
+#[test]
+fn a_saved_stamp_of_a_removed_image_format_is_listed_but_cannot_be_chosen() {
+    let mut h = Harness::builder().with_size(egui::vec2(1400.0, 1800.0)).build_eframe(|_cc| {
+        let mut app = PdfCraftApp::new();
+        app.set_option("language", "en").unwrap();
+        app.open_bytes("form.pdf", None, include_bytes!("../data/form.pdf").to_vec()).unwrap();
+        app
+    });
+    h.run_steps(6);
+    assert!(h.state_mut().execute("comment.stamp"));
+    let mut png = Vec::new();
+    image::RgbImage::from_pixel(60, 20, image::Rgb([20, 120, 220])).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+    h.state_mut().start_custom_stamp("logo.png".into(), png);
+    h.run_steps(2);
+    h.get_by_label("OK").click();
+    h.run_steps(2);
+    // As an earlier version saved it: the GIF's own bytes.
+    let gif = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff!\xf9\x04\x01\x00\x00\x00\x00,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02D\x01\x00;".to_vec();
+    let mut old = h.state().custom_stamps[0].clone();
+    (old.name, old.file, old.data) = ("old seal".into(), "seal.gif".into(), std::sync::Arc::new(gif.clone()));
+    old.classify();
+    h.state_mut().custom_stamps.push(old);
+    let mut again = PdfCraftApp::new();
+    again.set_option("language", "en").unwrap();
+    again.restore(&h.state().persist());
+    assert_eq!(again.custom_stamps[1].data.as_slice(), gif.as_slice(), "saved back unchanged");
+    assert!(again.custom_stamps[1].unavailable() && !again.custom_stamps[0].unavailable());
+    // "%PDF-" in a GIF's comment doesn't make it a PDF: it opens as none, so it is greyed too.
+    let mut commented = gif[..13].to_vec();
+    commented.extend_from_slice(b"!\xfe\x0e%PDF-1.7 note\x00");
+    commented.extend_from_slice(&gif[13..]);
+    let mut noted = again.custom_stamps[1].clone();
+    noted.data = std::sync::Arc::new(commented);
+    assert!(noted.unavailable(), "a GIF with a PDF header in a comment");
+    h.run_steps(2);
+
+    // The palette lists the built-in stamps first, so the window is tall enough for Custom.
+    h.state_mut().set_option("quick", "select").unwrap();
+    h.run_steps(2);
+    h.get_by_label("old seal").click();
+    h.run_steps(2);
+    assert_eq!(h.state().quick_tool, QuickTool::Select, "not chosen");
+    let toast = h.state().toast.clone().expect("a notice").0;
+    assert!(toast.starts_with("This stamp is a GIF, PCX or JPEG 2000 image") && toast.contains("PNG, JPEG, TIFF or BMP"), "{toast}");
+    let refused = h.state_mut().set_option("quick", "custom-stamp-1").unwrap_err();
+    assert!(refused.contains("PNG, JPEG, TIFF or BMP"), "{refused}");
+    assert_eq!(h.state().quick_tool, QuickTool::Select);
+    h.get_by_label("logo").click();
+    h.run_steps(2);
+    assert_eq!(h.state().quick_tool, QuickTool::CustomStamp(0), "the other stamp still works");
+
+    h.get_by_label("old seal").click_secondary();
+    h.run_steps(2);
+    h.get_by_label("Delete stamp").click();
+    h.run_steps(2);
+    assert_eq!(h.state().custom_stamps.len(), 1);
+    assert_eq!(h.state().custom_stamps[0].name, "logo");
+}

@@ -10,7 +10,7 @@
 //!
 //! - `CRAFT_I18N_DIR`, a craft-i18n checkout (storytold/craft-i18n, at the SHA in
 //!   `craft-i18n.rev`): `craft_i18n.rs` holds `CRAFT_I18N`, one (locale, shared catalog, PdfCraft
-//!   catalog) entry per locale that has a `pdfcraft.tsv`. Unset, or not a checkout (a warning),
+//!   catalog) entry per embedded locale (German and Polish) that has a `pdfcraft.tsv`. Unset, or not a checkout (a warning),
 //!   it is empty and the interface is English only; with `CRAFT_I18N_REQUIRED=1` (CI and releases)
 //!   that is an error instead. Recipe: craft-i18n's `docs/integration.md`.
 
@@ -42,6 +42,10 @@ fn main() {
 
 /// The catalog this app reads in each locale: `locales/<locale>/pdfcraft.tsv`.
 const APP_CATALOG: &str = "pdfcraft.tsv";
+
+/// The locales mPDF embeds (`LANGUAGES` in src/i18n.rs): German and Polish beside the English
+/// source. craft-i18n's other locales are left out (why/removed-features.md).
+const EMBEDDED: [&str; 3] = ["en", "de", "pl"];
 
 /// `CRAFT_I18N` from `CRAFT_I18N_DIR`: the `Embedded` list the craft-i18n crate reads.
 fn craft_i18n() -> String {
@@ -94,6 +98,9 @@ fn locales(dir: &std::path::Path) -> Result<Vec<Locale>, String> {
     for entry in list.flatten() {
         let path = entry.path();
         let Some(code) = path.file_name().and_then(|n| n.to_str()).map(str::to_string) else { continue };
+        if !EMBEDDED.contains(&code.as_str()) {
+            continue;
+        }
         let app = path.join(APP_CATALOG);
         if !app.is_file() {
             continue;

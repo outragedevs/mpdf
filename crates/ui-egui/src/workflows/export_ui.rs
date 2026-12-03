@@ -1,7 +1,6 @@
 //! Export a PDF ▸ Image (PNG, JPEG, TIFF) and Text (Acrobat's Export a PDF tool, first formats).
 //!
-//! On the desktop the export runs on a worker thread and reports progress in the notice bar;
-//! on the web it runs in place and downloads the files.
+//! The export runs on a worker thread and reports progress in the notice bar.
 
 use std::sync::{Arc, Mutex};
 
@@ -241,48 +240,34 @@ impl PdfCraftApp {
         let format = self.export_draft.format;
         let min_side = self.export_draft.min_side;
         let status: ExportStatus = Arc::new(Mutex::new(Some((0, pages.len(), None))));
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            let start = move |app: &mut Self, dir: std::path::PathBuf, inline: bool| {
-                let st = status.clone();
-                let shown = dir.display().to_string();
-                let lang = crate::i18n::current();
-                let work = move || {
-                    let sink = |name: &str, bytes: Vec<u8>| {
-                        crate::editing::write_atomically(&dir.join(name).to_string_lossy(), &bytes).map_err(|e| format!("{name}: {e}"))
-                    };
-                    let msg = run(ExportTask { src, kind, dpi, format, min_side, pages, stem, status: &st, lang }, sink);
-                    if let Ok(mut s) = st.lock() {
-                        let (done, total) = s.as_ref().map_or((0, 0), |(d, t, _)| (*d, *t));
-                        let done_msg = crate::i18n::fmt(tl!("{msg} to {dir}"), &[("msg", &msg), ("dir", &shown)]);
-                        *s = Some((done.max(total), total, Some(done_msg)));
-                    }
+        let start = move |app: &mut Self, dir: std::path::PathBuf, inline: bool| {
+            let st = status.clone();
+            let shown = dir.display().to_string();
+            let lang = crate::i18n::current();
+            let work = move || {
+                let sink = |name: &str, bytes: Vec<u8>| {
+                    crate::editing::write_atomically(&dir.join(name).to_string_lossy(), &bytes).map_err(|e| format!("{name}: {e}"))
                 };
-                if inline {
-                    work(); // tests and automation: synchronous
-                } else {
-                    std::thread::Builder::new().name("pdfcraft-export".into()).spawn(work).ok();
+                let msg = run(ExportTask { src, kind, dpi, format, min_side, pages, stem, status: &st, lang }, sink);
+                if let Ok(mut s) = st.lock() {
+                    let (done, total) = s.as_ref().map_or((0, 0), |(d, t, _)| (*d, *t));
+                    let done_msg = crate::i18n::fmt(tl!("{msg} to {dir}"), &[("msg", &msg), ("dir", &shown)]);
+                    *s = Some((done.max(total), total, Some(done_msg)));
                 }
-                app.export_status = Some(status);
             };
-            match self.export_dir_override.clone() {
-                Some(d) => start(self, d.into(), true),
-                None => {
-                    let dialog = rfd::AsyncFileDialog::new().set_title(tl!("Choose a folder for the exported files").to_string());
-                    self.ask_one(crate::pickers::Ask::Folder(dialog), None, move |app, dir| start(app, dir, false));
-                }
+            if inline {
+                work(); // tests and automation: synchronous
+            } else {
+                std::thread::Builder::new().name("pdfcraft-export".into()).spawn(work).ok();
             }
-        }
-        #[cfg(target_arch = "wasm32")]
-        {
-            let msg =
-                run(ExportTask { src, kind, dpi, format, min_side, pages, stem, status: &status, lang: crate::i18n::current() }, |name, bytes| {
-                    crate::editing::download(name, &bytes)
-                });
-            if let Ok(mut s) = status.lock() {
-                *s = Some((0, 0, Some(msg)));
+            app.export_status = Some(status);
+        };
+        match self.export_dir_override.clone() {
+            Some(d) => start(self, d.into(), true),
+            None => {
+                let dialog = rfd::AsyncFileDialog::new().set_title(tl!("Choose a folder for the exported files").to_string());
+                self.ask_one(crate::pickers::Ask::Folder(dialog), None, move |app, dir| start(app, dir, false));
             }
-            self.export_status = Some(status);
         }
     }
 

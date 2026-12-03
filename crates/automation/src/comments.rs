@@ -303,7 +303,7 @@ impl Automation {
         if ortho && !matches!(kind, "line" | "arrow" | "polygon" | "cloud" | "polyline") {
             return Err(ToolError::InvalidArgs("ortho applies to a line, arrow, polygon, cloud or polyline".into()));
         }
-        let held = |last: [f64; 2], p: [f64; 2]| if ortho { pdfcraft_engine::measure::snap::ortho(last, p) } else { p };
+        let held = |last: [f64; 2], p: [f64; 2]| if ortho { pdfcraft_engine::ortho(last, p) } else { p };
         let markup = match kind {
             "highlight" => Some(Markup::Highlight),
             "underline" => Some(Markup::Underline),

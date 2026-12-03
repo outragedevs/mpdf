@@ -57,7 +57,7 @@ pub const AUTO: &str = "auto";
 /// One UI language PdfCraft offers, when its catalogs are embedded: what the app needs beyond
 /// them. Its name and translations come from craft-i18n.
 pub struct LangInfo {
-    /// BCP 47 code, lowercase (`ja`, `zh-hans`, `pt-br`). Also the `language` preference value and
+    /// BCP 47 code, lowercase (`de`, `pl`). Also the `language` preference value and
     /// the craft-i18n locale.
     pub code: &'static str,
     /// The language is written right to left. Catalogs stay in logical order: the egui 0.37 fork
@@ -66,93 +66,17 @@ pub struct LangInfo {
 }
 
 /// How many languages [`LANGUAGES`] lists.
-const LANGUAGE_COUNT: usize = 36;
+const LANGUAGE_COUNT: usize = 3;
 
-/// The languages PdfCraft offers. English first: it is the fallback and the source language.
+/// The languages mPDF offers: English, German and Polish (the other catalogs of craft-i18n are
+/// not embedded, why/removed-features.md). English first: it is the fallback and the source
+/// language.
 pub static LANGUAGES: [LangInfo; LANGUAGE_COUNT] = [
     LangInfo { code: "en", rtl: false },
-    LangInfo { code: "ja", rtl: false },
-    // Simplified Chinese; `zh`, `zh-CN`, `zh-SG` and `zh-Hans-*` locales resolve here (see `candidates`).
-    LangInfo { code: "zh-hans", rtl: false },
-    // Traditional Chinese in the vocabulary used in Taiwan; `zh-TW`, `zh-HK`, `zh-MO` and `zh-Hant-*`
-    // locales all resolve here (see `candidates`).
-    LangInfo { code: "zh-hant", rtl: false },
-    LangInfo { code: "cs", rtl: false },
-    // Brazilian Portuguese; `pt`, `pt-BR` and `pt-PT` locales all resolve here (see `candidates`).
-    LangInfo { code: "pt-br", rtl: false },
     // German (informal "du"); every `de-*` locale (`de-DE`, `de-AT`, `de-CH` ...) resolves here.
     LangInfo { code: "de", rtl: false },
-    // Spanish (European vocabulary); every `es-*` locale (`es-ES`, `es-MX`, `es-419` ...) resolves here.
-    LangInfo { code: "es", rtl: false },
-    // French; every `fr-*` locale (`fr-FR`, `fr-CA`, `fr-BE` ...) resolves here.
-    LangInfo { code: "fr", rtl: false },
-    // Russian; every `ru-*` locale (`ru-RU`, `ru-BY`, `ru-KZ` ...) resolves here.
-    LangInfo { code: "ru", rtl: false },
-    // Kazakh; every `kk-*` locale (`kk-KZ`, `kk-KZ.UTF-8`) resolves here.
-    LangInfo { code: "kk", rtl: false },
-    // Bulgarian; every `bg-*` locale (`bg-BG`) resolves here.
-    LangInfo { code: "bg", rtl: false },
-    // Telugu; every `te-*` locale (`te-IN`) resolves here.
-    LangInfo { code: "te", rtl: false },
-    // Hungarian; every `hu-*` locale (`hu-HU`) resolves here.
-    LangInfo { code: "hu", rtl: false },
-    // Ukrainian; every `uk-*` locale (`uk-UA`, `uk_UA.UTF-8`) resolves here.
-    LangInfo { code: "uk", rtl: false },
-    // Italian; every `it-*` locale (`it-IT`) resolves here.
-    LangInfo { code: "it", rtl: false },
-    // Arabic (Modern Standard, Western digits); every `ar-*` locale (`ar-MA`, `ar-EG`, `ar-SA` ...)
-    // resolves here. Right to left: see `LangInfo::rtl`.
-    LangInfo { code: "ar", rtl: true },
-    // Central Kurdish (Sorani); every `ckb-*` locale (`ckb-IQ`, `ckb-IR`) resolves here. Right to
-    // left like Arabic: see `LangInfo::rtl`. CLDR `ckb` counts have two forms (one, other).
-    LangInfo { code: "ckb", rtl: true },
-    // Persian (Farsi); every `fa-*` locale (`fa-IR`, `fa_IR.UTF-8`, `fa-AF` ...) resolves here. Right
-    // to left like Arabic: see `LangInfo::rtl`. CLDR `fa` counts have two forms (one: i = 0 or n = 1,
-    // other), which for whole counts is the French rule, so `@plural` entries list two forms.
-    LangInfo { code: "fa", rtl: true },
     // Polish; every `pl-*` locale (`pl-pl`, `pl_pl.UTF-8`) resolves here.
     LangInfo { code: "pl", rtl: false },
-    // Slovene; every `sl-*` locale (`sl-SI`) resolves here. Four plural forms (one, two, few, other).
-    LangInfo { code: "sl", rtl: false },
-    // Bosnian (Latin script, Ijekavian); every `bs-*` locale (`bs-BA`, `bs_BA.UTF-8`, `bs-Latn-BA`)
-    // resolves here. Three plural forms (one, few, other).
-    LangInfo { code: "bs", rtl: false },
-    LangInfo { code: "el", rtl: false },
-    // Turkish; every `tr-*` locale (`tr-TR`, `tr_TR.UTF-8`) resolves here. CLDR `tr` has two forms
-    // (one, other); the catalog's counted nouns read the same in both, so its `@plural` rows repeat
-    // the one form.
-    LangInfo { code: "tr", rtl: false },
-    // Lithuanian; every `lt-*` locale (`lt-LT`, `lt_LT.UTF-8`) resolves here. Three plural forms (one, few, other).
-    LangInfo { code: "lt", rtl: false },
-    // Indonesian; every `id-*` locale (`id-ID`, `id_ID.UTF-8`) resolves here. CLDR `id` counts have
-    // one form ("other"), so `@plural` entries list a single form.
-    LangInfo { code: "id", rtl: false },
-    // Vietnamese; every `vi-*` locale (`vi-VN`, `vi_VN.UTF-8`) resolves here. CLDR `vi` counts have
-    // one form ("other"), so `@plural` entries list a single form.
-    LangInfo { code: "vi", rtl: false },
-    // Finnish; every `fi-*` locale (`fi-FI`, `fi_FI.UTF-8`) resolves here. Two plural forms (one, other):
-    // the partitive singular follows any number but 1 (`1 sivu`, `2 sivua`).
-    LangInfo { code: "fi", rtl: false },
-    // Albanian; every `sq-*` locale (`sq-AL`, `sq_AL.UTF-8`, `sq-XK`) resolves here. One/other plural, like English.
-    LangInfo { code: "sq", rtl: false },
-    // Thai; every `th-*` locale (`th-TH`, `th_TH.UTF-8`) resolves here. No grammatical plural.
-    LangInfo { code: "th", rtl: false },
-    // Catalan; every `ca-*` locale (`ca-ES`, `ca_ES.UTF-8`, `ca_ES@valencia`) resolves here.
-    LangInfo { code: "ca", rtl: false },
-    // Romanian; every `ro-*` locale (`ro-RO`, `ro_RO.UTF-8`, `ro-MD`) resolves here. Three plural forms (one, few, other).
-    LangInfo { code: "ro", rtl: false },
-    // Lao; every `lo-*` locale (`lo-LA`, `lo_LA.UTF-8` ...) resolves here.
-    LangInfo { code: "lo", rtl: false },
-    // Hindi; every `hi-*` locale (`hi-IN`, `hi_IN.UTF-8`) resolves here. CLDR `hi` has "one"
-    // (0 and 1) and "other", but the catalog's nouns are the same in both ("{n} पृष्ठ"), so its
-    // `@plural` rows repeat the one form.
-    LangInfo { code: "hi", rtl: false },
-    // Korean; every `ko-*` locale (`ko-KR`, `ko_KR.UTF-8`) resolves here. CLDR `ko` counts have
-    // one form ("other"), so `@plural` entries list a single form.
-    LangInfo { code: "ko", rtl: false },
-    // Norwegian Bokmål; every `nb-*` locale resolves here, and so do general Norwegian (`no-*`) and
-    // Nynorsk (`nn-*`), which have no catalog of their own (see `candidates`).
-    LangInfo { code: "nb", rtl: false },
 ];
 
 /// Per language of [`LANGUAGES`], the (context, source) keys of PdfCraft's own catalog as written
@@ -244,47 +168,7 @@ impl Lang {
     /// The language's name in English, used by [`picker_name`](Self::picker_name) when this
     /// build's fonts cannot draw [`name`](Self::name).
     pub fn english_name(self) -> &'static str {
-        match self.code() {
-            "en" => "English",
-            "ja" => "Japanese",
-            "zh-hans" => "Simplified Chinese",
-            "zh-hant" => "Traditional Chinese",
-            "cs" => "Czech",
-            "pt-br" => "Portuguese (Brazil)",
-            "de" => "German",
-            "es" => "Spanish",
-            "fr" => "French",
-            "ru" => "Russian",
-            "kk" => "Kazakh",
-            "bg" => "Bulgarian",
-            "te" => "Telugu",
-            "hu" => "Hungarian",
-            "uk" => "Ukrainian",
-            "it" => "Italian",
-            "ar" => "Arabic",
-            "ckb" => "Central Kurdish",
-            "fa" => "Persian",
-            "pl" => "Polish",
-            "sl" => "Slovenian",
-            "bs" => "Bosnian",
-            "el" => "Greek",
-            "tr" => "Turkish",
-            "lt" => "Lithuanian",
-            "id" => "Indonesian",
-            "vi" => "Vietnamese",
-            "fi" => "Finnish",
-            "nb" => "Norwegian Bokmål",
-            "sq" => "Albanian",
-            "th" => "Thai",
-            "ca" => "Catalan",
-            "ro" => "Romanian",
-            "lo" => "Lao",
-            "hi" => "Hindi",
-            "ko" => "Korean",
-            // Only reached if a language is added to `LANGUAGES` without an English name; the
-            // code still tells the reader which entry it is.
-            code => code,
-        }
+        english_language_name(self.code())
     }
 
     /// The name to show in the language picker: the native name when the current fonts can draw
@@ -349,34 +233,15 @@ pub fn normalize_pref(pref: &str) -> Option<&'static str> {
     Lang::from_code(pref).map(Lang::code)
 }
 
-/// Candidate language codes for a locale tag, most specific first: `zh_TW.UTF-8` →
-/// `zh-tw`, `zh-hant`, `zh`.
+/// Candidate language codes for a locale tag, most specific first: `de_AT.UTF-8` → `de-at`,
+/// `de`.
 fn candidates(tag: &str) -> Vec<String> {
     let base = tag.split(['.', '@']).next().unwrap_or("").replace('_', "-").to_ascii_lowercase();
     let parts: Vec<&str> = base.split('-').filter(|p| !p.is_empty()).collect();
-    let Some(&primary) = parts.first() else { return Vec::new() };
-    let mut out = Vec::new();
-    for n in (1..=parts.len()).rev() {
-        out.push(parts.get(..n).unwrap_or_default().join("-"));
-    }
-    if primary == "zh" && !parts.iter().any(|p| matches!(*p, "hans" | "hant")) {
-        // Chinese by region when no script is given.
-        let script = if parts.iter().any(|p| matches!(*p, "tw" | "hk" | "mo")) { "zh-hant" } else { "zh-hans" };
-        out.insert(out.len().saturating_sub(1), script.to_string());
-    }
-    if primary == "pt" && !out.iter().any(|c| c == "pt-br") {
-        // The only Portuguese catalog is Brazilian; other regions use it rather than English.
-        out.insert(out.len().saturating_sub(1), "pt-br".to_string());
-    }
-    if matches!(primary, "no" | "nn") {
-        // The only Norwegian catalog is Bokmål. `no` (Norwegian in general) and Nynorsk readers use
-        // it rather than English; last, so a catalog of their own would win.
-        out.push("nb".to_string());
-    }
-    out
+    (1..=parts.len()).rev().map(|n| parts.get(..n).unwrap_or_default().join("-")).collect()
 }
 
-/// The registered language for a locale tag such as `ja_JP.UTF-8`, `ja-JP`; `None` if the
+/// The registered language for a locale tag such as `de_DE.UTF-8`, `de-DE`; `None` if the
 /// language isn't supported. `C`/`POSIX` mean English.
 pub fn lang_from_tag(tag: &str) -> Option<Lang> {
     let cands = candidates(tag);
@@ -403,10 +268,46 @@ pub fn system_lang() -> Lang {
     *SYSTEM.get_or_init(detect_system_lang)
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 fn detect_system_lang() -> Lang {
+    detect_os_lang().unwrap_or(Lang::EN)
+}
+
+/// The interface languages PdfCraft offered that mPDF doesn't (why/removed-features.md): a
+/// settings file can still name one.
+const REMOVED_LANGUAGES: [&str; 33] = [
+    "ja", "zh-hans", "zh-hant", "cs", "pt-br", "es", "fr", "ru", "kk", "bg", "te", "hu", "uk", "it", "ar", "ckb", "fa", "sl", "bs", "el", "tr", "lt",
+    "id", "vi", "fi", "nb", "sq", "th", "ca", "ro", "lo", "hi", "ko",
+];
+
+/// The `language` preference that replaces a saved language mPDF no longer offers: the
+/// operating system's language when it is one mPDF offers, else [`AUTO`], which starts in the
+/// build's own language (German in mPDF). `None` when `saved` isn't such a language, so the
+/// caller keeps the current setting as for any unknown value.
+pub fn migrated_pref(saved: &str) -> Option<&'static str> {
+    migrate_removed(saved, || {
+        // Under unit tests the system language is English, whatever the developer's locale is.
+        if cfg!(test) {
+            return None;
+        }
+        static OS: OnceLock<Option<Lang>> = OnceLock::new();
+        *OS.get_or_init(detect_os_lang)
+    })
+}
+
+/// [`migrated_pref`] with the operating system's language from `os`.
+fn migrate_removed(saved: &str, os: impl FnOnce() -> Option<Lang>) -> Option<&'static str> {
+    let saved = saved.trim();
+    if !REMOVED_LANGUAGES.iter().any(|code| code.eq_ignore_ascii_case(saved)) {
+        return None;
+    }
+    Some(os().map_or(AUTO, Lang::code))
+}
+
+/// The operating system's language when mPDF offers it: the locale variables, then the macOS
+/// preferred-languages list or the Windows display languages.
+fn detect_os_lang() -> Option<Lang> {
     if let Some(l) = env_lang(|var| std::env::var(var).ok()) {
-        return l;
+        return Some(l);
     }
     // Apps started from the Finder don't inherit LANG: use the macOS preferred-languages list.
     // The absolute path keeps a `defaults` earlier on PATH from running; any failure means English.
@@ -415,28 +316,28 @@ fn detect_system_lang() -> Lang {
         && out.status.success()
         && let Some(l) = first_supported(&String::from_utf8_lossy(&out.stdout))
     {
-        return l;
+        return Some(l);
     }
     #[cfg(target_os = "windows")]
     if let Some(l) = windows_ui_language().as_deref().and_then(first_supported) {
-        return l;
+        return Some(l);
     }
-    Lang::EN
+    None
 }
 
 /// The language the locale variables name, `LC_ALL` first, then `LC_MESSAGES`, then `LANG`;
 /// `var` reads one.
-#[cfg(not(target_arch = "wasm32"))]
 fn env_lang(var: impl Fn(&str) -> Option<String>) -> Option<Lang> {
     ["LC_ALL", "LC_MESSAGES", "LANG"].into_iter().find_map(|name| var(name).and_then(|v| language_override(&v)))
 }
 
-/// A named locale can override the display language. On Windows, the neutral
-/// C/POSIX locale inherited from a launcher says nothing about the user's UI language.
-#[cfg(not(target_arch = "wasm32"))]
+/// A named locale can override the display language. The neutral C/POSIX locale (`C.UTF-8`
+/// too), often inherited from a launcher or a shell, names no language: the next source decides
+/// (the next variable, then the macOS preferred-languages list or the Windows display languages),
+/// on every system, so migrating a removed language under `LC_ALL=C` follows the user's language.
 fn language_override(tag: &str) -> Option<Lang> {
     let tag = tag.trim();
-    if cfg!(target_os = "windows") && matches!(candidates(tag).first().map(String::as_str), Some("c" | "posix")) {
+    if matches!(candidates(tag).first().map(String::as_str), Some("c" | "posix")) {
         return None;
     }
     lang_from_tag(tag)
@@ -457,25 +358,6 @@ fn first_supported(list: &str) -> Option<Lang> {
     list.split(['(', ')', ',', '"', '\n']).map(str::trim).filter(|s| !s.is_empty()).find_map(lang_from_tag)
 }
 
-/// The first supported language among BCP 47 tags in preference order, as the browser lists them
-/// in `navigator.languages` (#2954). Only the first few tags are looked at: the list is short in
-/// practice, and a page can't make Auto walk an unbounded one.
-#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-fn first_supported_tag<S: AsRef<str>>(tags: impl IntoIterator<Item = S>) -> Option<Lang> {
-    tags.into_iter().take(32).find_map(|tag| lang_from_tag(tag.as_ref().trim()))
-}
-
-/// The browser's preferred languages, as the desktop builds use the system's: `navigator.languages`
-/// in order, then `navigator.language` (kept within the 32 tags `first_supported_tag` reads).
-/// English when the browser offers none we have a catalog for.
-#[cfg(target_arch = "wasm32")]
-fn detect_system_lang() -> Lang {
-    let Some(navigator) = web_sys::window().map(|w| w.navigator()) else { return Lang::EN };
-    let mut tags: Vec<String> = navigator.languages().iter().take(31).filter_map(|v| v.as_string()).collect();
-    tags.extend(navigator.language());
-    first_supported_tag(&tags).unwrap_or(Lang::EN)
-}
-
 thread_local! {
     // Per thread, as in PhotoCraft: independent app and test threads (kittest harnesses run in
     // parallel) must not change each other's drawing language.
@@ -494,36 +376,13 @@ pub fn set_current(lang: Lang) {
 pub fn in_sentence(label: &str) -> std::borrow::Cow<'_, str> {
     match current().code() {
         "de" => std::borrow::Cow::Borrowed(label),
-        "tr" => std::borrow::Cow::Owned(label.chars().flat_map(lower_turkish).collect()),
         _ => std::borrow::Cow::Owned(label.to_lowercase()),
     }
 }
 
-/// The translation of `english` in upper case, for section titles. Rust's case mapping knows no
-/// language, and Turkish has a dotted and a dotless i (`i` ↔ `İ`, `ı` ↔ `I`): "Gelişmiş" must
-/// become "GELİŞMİŞ", not "GELIŞMIŞ". A label without a Turkish row is still English and keeps
-/// the English rule.
+/// The translation of `english` in upper case, for section titles.
 pub fn upper_label(english: &str) -> String {
-    let lang = current();
-    let shown = tr(lang, english);
-    if lang.code() == "tr" && has(lang, english) { shown.chars().flat_map(upper_turkish).collect() } else { shown.to_uppercase() }
-}
-
-fn upper_turkish(c: char) -> std::char::ToUppercase {
-    match c {
-        'i' => 'İ'.to_uppercase(),
-        'ı' => 'I'.to_uppercase(),
-        c => c.to_uppercase(),
-    }
-}
-
-fn lower_turkish(c: char) -> std::char::ToLowercase {
-    match c {
-        // `İ`.to_lowercase() is "i" plus a combining dot above.
-        'İ' => 'i'.to_lowercase(),
-        'I' => 'ı'.to_lowercase(),
-        c => c.to_lowercase(),
-    }
+    tr(current(), english).to_uppercase()
 }
 
 pub fn current() -> Lang {
@@ -550,8 +409,44 @@ pub fn key_name(s: &str) -> &str {
 /// Translate an English UI string; unknown strings come back unchanged.
 pub fn tr(lang: Lang, s: &str) -> &str {
     let said = lang.i18n().t(lang.lang, s);
-    named(if said == s { local(lang, s).unwrap_or(said) } else { said })
+    if said != s {
+        return named(said);
+    }
+    if let Some(own) = local(lang, s) {
+        return named(own);
+    }
+    // A wording this fork changed to say mPDF: the catalogs' row for what it said before.
+    if let Some(before) = RENAMED.iter().find(|(now, _)| *now == s).map(|(_, before)| *before) {
+        let said = lang.i18n().t(lang.lang, before);
+        if said != before {
+            return named(said);
+        }
+    }
+    named(s)
 }
+
+/// Wordings this fork changed to say mPDF where they said PdfCraft, with what they said before,
+/// which the shared catalogs still translate. The translation then says mPDF too ([`named`]).
+const RENAMED: &[(&str, &str)] = &[
+    ("About mPDF", "About PdfCraft"),
+    ("mPDF can't check this signature yet: {}.", "PdfCraft can't check this signature yet: {}."),
+    (
+        "The certificate of {} has critical extensions mPDF does not recognize, so it is not used to vouch for {}.",
+        "The certificate of {} has critical extensions PdfCraft does not recognize, so it is not used to vouch for {}.",
+    ),
+    (
+        "The signer's certificate has critical extensions mPDF does not recognize ({}).",
+        "The signer's certificate has critical extensions PdfCraft does not recognize ({}).",
+    ),
+    (
+        "This form has too many fields, or a field name too long, for mPDF to read them all. Any signature among the rest is not listed, so the document is treated as signed.",
+        "This form has too many fields, or a field name too long, for PdfCraft to read them all. Any signature among the rest is not listed, so the document is treated as signed.",
+    ),
+    (
+        "the text recognition models are not installed (reinstall mPDF, or set PDFCRAFT_MODELS to the folder that holds them)",
+        "the text recognition models are not installed (reinstall PdfCraft, or set PDFCRAFT_MODELS to the folder that holds them)",
+    ),
+];
 
 /// The language `brand` starts in, if it names one whose catalog is embedded.
 fn starting_lang(brand: Option<&Brand>) -> Option<Lang> {
@@ -617,6 +512,11 @@ fn named_as<'a>(name: &str, s: &'a str) -> &'a str {
 
 /// German for the strings this fork adds, which the shared catalogs don't have.
 const LOCAL_DE: &[(&str, &str)] = &[
+    ("{name}: use a PNG or JPEG image", "{name}: Verwenden Sie ein PNG- oder JPEG-Bild"),
+    (
+        "This stamp is a GIF, PCX or JPEG 2000 image, which mPDF no longer reads. Create it again from a PNG, JPEG, TIFF or BMP image, or delete it.",
+        "Dieser Stempel ist ein GIF-, PCX- oder JPEG-2000-Bild, das mPDF nicht mehr liest. Erstellen Sie ihn erneut aus einem PNG-, JPEG-, TIFF- oder BMP-Bild, oder löschen Sie ihn.",
+    ),
     (
         "What you were typing on was removed, closed or locked, or could no longer be identified, so your text was not added to the document: “{text}”",
         "Das, worauf Sie geschrieben haben, wurde entfernt, geschlossen oder gesperrt oder ließ sich nicht mehr eindeutig zuordnen; Ihr Text wurde deshalb nicht in das Dokument übernommen: „{text}“",
@@ -758,15 +658,428 @@ const LOCAL_DE: &[(&str, &str)] = &[
         "Couldn't save {name} as {file}: a document open in another tab saves under that name. Close that tab or choose another name.",
         "{name} konnte nicht als {file} gespeichert werden: Ein Dokument in einem anderen Tab wird unter diesem Namen gespeichert. Schließen Sie diesen Tab oder wählen Sie einen anderen Namen.",
     ),
+    (
+        "This action can't run: mPDF no longer has its steps ({steps}). Edit it to add steps.",
+        "Diese Aktion kann nicht ausgeführt werden: mPDF hat ihre Schritte ({steps}) nicht mehr. Bearbeiten Sie sie, um Schritte hinzuzufügen.",
+    ),
+    ("Steps mPDF no longer has were left out: {steps}.", "Schritte, die mPDF nicht mehr hat, wurden ausgelassen: {steps}."),
+    ("Detect form fields", "Formularfelder erkennen"),
+    ("{step} (removed from mPDF)", "{step} (aus mPDF entfernt)"),
+    (
+        "this file type can't be converted; use a PDF, a PNG, JPEG, TIFF or BMP image, or a .txt file",
+        "dieser Dateityp lässt sich nicht umwandeln; verwenden Sie ein PDF, ein PNG-, JPEG-, TIFF- oder BMP-Bild oder eine .txt-Datei",
+    ),
+    ("Couldn't use {name}: {why}", "{name} konnte nicht verwendet werden: {why}"),
+    ("{name}: use a PNG, JPEG, TIFF or BMP image", "{name}: Verwenden Sie ein PNG-, JPEG-, TIFF- oder BMP-Bild"),
+    ("; skipped: {list}", "; übersprungen: {list}"),
+    ("This action has no steps to run.", "Diese Aktion hat keine Schritte, die ausgeführt werden können."),
+    (
+        "Bates numbering was removed from mPDF; use page numbers such as <<1>> or <<Page 1 of n>> instead",
+        "Die Bates-Nummerierung wurde aus mPDF entfernt; verwenden Sie stattdessen Seitenzahlen wie <<1>> oder <<Page 1 of n>>",
+    ),
+    ("Based on {name}, an open-source PDF application.", "Basiert auf {name}, einer Open-Source-PDF-Anwendung."),
+    ("1 line", "1 Zeile"),
+    ("{n} lines", "{n} Zeilen"),
+    ("A CMap maps a character code to a CID above 65535", "Eine CMap ordnet einem Zeichencode eine CID über 65535 zu"),
+    ("A graphics state has a halftone phase (HTP)", "Ein Grafikzustand hat eine Rasterphase (HTP)"),
+    ("A graphics state has a rendering intent that isn't a name", "Ein Grafikzustand hat eine Wiedergabeabsicht, die kein Name ist"),
+    ("A graphics state has a transfer function (TR)", "Ein Grafikzustand hat eine Transferfunktion (TR)"),
+    ("A graphics state has a transfer function (TR2) other than Default", "Ein Grafikzustand hat eine andere Transferfunktion (TR2) als Default"),
+    (
+        "A graphics state has the rendering intent {}, which isn't a standard one",
+        "Ein Grafikzustand hat die Wiedergabeabsicht {}, die keine Standardabsicht ist",
+    ),
+    (
+        "A graphics state uses the blend mode {}, which ISO 32000-1 doesn't define",
+        "Ein Grafikzustand verwendet den Füllmodus {}, den ISO 32000-1 nicht definiert",
+    ),
+    ("A halftone has a HalftoneName", "Ein Raster hat einen HalftoneName"),
+    (
+        "A halftone has a transfer function, which only a non-primary colorant's halftone may have",
+        "Ein Raster hat eine Transferfunktion, die nur das Raster einer Nicht-Primärfarbe haben darf",
+    ),
+    ("A halftone has type {}: only types 1 and 5 are allowed", "Ein Raster hat den Typ {}: Zulässig sind nur die Typen 1 und 5"),
+    ("A halftone's HalftoneType is missing or isn't an integer", "Der HalftoneType eines Rasters fehlt oder ist keine ganze Zahl"),
+    ("A link or special file, which isn't followed", "Eine Verknüpfung oder Sonderdatei, der nicht gefolgt wird"),
+    ("A name is longer than 127 bytes", "Ein Name ist länger als 127 Byte"),
+    (
+        "A real number is outside ±3.403 × 10³⁸, or nonzero but within ±1.175 × 10⁻³⁸",
+        "Eine reelle Zahl liegt außerhalb von ±3,403 × 10³⁸ oder ist ungleich null, aber innerhalb von ±1,175 × 10⁻³⁸",
+    ),
+    (
+        "A script edited here can be at most 256 KiB long; that change wasn't made.",
+        "Ein hier bearbeitetes Skript darf höchstens 256 KiB lang sein; diese Änderung wurde nicht vorgenommen.",
+    ),
+    ("A signature is still waiting for its approval.", "Eine Signatur wartet noch auf ihre Freigabe."),
+    ("A string is longer than 32767 bytes", "Eine Zeichenkette ist länger als 32767 Byte"),
+    ("Add Tools to Hotbar", "Werkzeuge zur Schnellleiste hinzufügen"),
+    ("Alignment", "Ausrichtung"),
+    ("An integer is outside the 32-bit range", "Eine ganze Zahl liegt außerhalb des 32-Bit-Bereichs"),
+    (
+        "Approve the signature on the device (for mSzafir: in CloudSigner's window and the mSzafir app)…",
+        "Geben Sie die Signatur auf dem Gerät frei (bei mSzafir: im Fenster von CloudSigner und in der mSzafir-App)…",
+    ),
+    ("Black and white (binarize)", "Schwarzweiß (binarisieren)"),
+    ("Close menu", "Menü schließen"),
+    ("Columns and rows must each be 1 to 99.", "Spalten und Zeilen müssen jeweils zwischen 1 und 99 liegen."),
+    ("Couldn't be read: {reason}", "Konnte nicht gelesen werden: {reason}"),
+    ("Creep:", "Bundzuwachs:"),
+    ("Crop image", "Bild zuschneiden"),
+    ("Custom calculation script:", "Eigenes Berechnungsskript:"),
+    ("Detecting paper…", "Papier wird erkannt…"),
+    ("Detecting…", "Wird erkannt…"),
+    ("Dock navigation rail on Left", "Navigationsleiste links andocken"),
+    ("Dock navigation rail on Right", "Navigationsleiste rechts andocken"),
+    ("Drag hotbar", "Schnellleiste ziehen"),
+    ("Edit attachment description", "Beschreibung des Anhangs bearbeiten"),
+    ("Edit description", "Beschreibung bearbeiten"),
+    ("Esc leaves full screen", "Esc beendet den Vollbildmodus"),
+    (
+        "Every line set in the style chosen for a level becomes a bookmark of that level, under a new first bookmark.",
+        "Jede Zeile in dem für eine Ebene gewählten Stil wird zu einem Lesezeichen dieser Ebene, unter einem neuen ersten Lesezeichen.",
+    ),
+    (
+        "Extend the docked toolbar along the entire side. Choose a side above to enable.",
+        "Die angedockte Werkzeugleiste über die ganze Seite verlängern. Wählen Sie dazu oben eine Seite.",
+    ),
+    ("Float", "Schwebend"),
+    ("Folder", "Ordner"),
+    ("Freehand-Highlight", "Freihand-Hervorhebung"),
+    ("Full screen fills the screen with one page at a time", "Vollbild zeigt jeweils eine Seite bildschirmfüllend"),
+    ("Full-side strip", "Leiste über die ganze Seite"),
+    ("General & Interface", "Allgemein & Oberfläche"),
+    ("Hotbar settings", "Einstellungen der Schnellleiste"),
+    ("Hotbar settings / add tools", "Einstellungen der Schnellleiste / Werkzeuge hinzufügen"),
+    ("Hotbar tools", "Werkzeuge der Schnellleiste"),
+    ("Import bookmarks", "Lesezeichen importieren"),
+    ("Inherit Zoom", "Zoom übernehmen"),
+    ("Invert middle-button drag", "Ziehen mit der mittleren Maustaste umkehren"),
+    ("Larger than 512 MiB", "Größer als 512 MiB"),
+    ("Layout & Sizing", "Layout & Größe"),
+    ("Less", "Weniger"),
+    ("Level {n}", "Ebene {n}"),
+    ("Listing the folder…", "Ordnerinhalt wird gelesen…"),
+    ("Load to edit", "Zum Bearbeiten laden"),
+    ("Loading {name}…", "{name} wird geladen…"),
+    (
+        "Lowering this forgets the oldest files. At 0 there is no list.",
+        "Ein kleinerer Wert entfernt die ältesten Dateien. Bei 0 gibt es keine Liste.",
+    ),
+    (
+        "Matches: {matches}. Files with matches: {files}. PDFs read to the end: {searched} of {found}.",
+        "Treffer: {matches}. Dateien mit Treffern: {files}. Vollständig gelesene PDFs: {searched} von {found}.",
+    ),
+    (
+        "Metadata stream {object} writes the namespace {namespace} with the prefix {written}, not {prefix}",
+        "Der Metadatenstrom {object} schreibt den Namensraum {namespace} mit dem Präfix {written}, nicht {prefix}",
+    ),
+    (
+        "Metadata stream {object} writes the namespace {namespace} without a prefix, not with {prefix}",
+        "Der Metadatenstrom {object} schreibt den Namensraum {namespace} ohne Präfix, nicht mit {prefix}",
+    ),
+    (
+        "Moves each sheet's pages toward the fold by this much more than the sheet outside it, so the margins match once the booklet is folded and trimmed.",
+        "Verschiebt die Seiten jedes Bogens um diesen Betrag weiter zum Falz als die des äußeren Bogens, damit die Ränder nach dem Falzen und Beschneiden der Broschüre übereinstimmen.",
+    ),
+    ("Navigation rail side", "Seite der Navigationsleiste"),
+    ("New bookmarks from text styles", "Neue Lesezeichen aus Textstilen"),
+    ("New bookmarks from text styles…", "Neue Lesezeichen aus Textstilen…"),
+    ("No printers match.", "Kein Drucker passt."),
+    ("Not searched: {n}", "Nicht durchsucht: {n}"),
+    (
+        "Only web (http, https) and email addresses open, and PdfCraft asks first, as for other links.",
+        "Nur Web- (http, https) und E-Mail-Adressen werden geöffnet, und PdfCraft fragt vorher nach, wie bei anderen Links.",
+    ),
+    ("Open web and email addresses written in the page text", "Im Seitentext geschriebene Web- und E-Mail-Adressen öffnen"),
+    ("Optimizing… reading page {d} of {t}", "Optimierung läuft… Seite {d} von {t} wird gelesen"),
+    ("Optimizing… reading the pages", "Optimierung läuft… die Seiten werden gelesen"),
+    ("Page Properties", "Seiteneigenschaften"),
+    ("Page Setup…", "Seite einrichten…"),
+    ("Page properties…", "Seiteneigenschaften…"),
+    ("Page setup dialog is not available on this system.", "Der Dialog „Seite einrichten“ ist auf diesem System nicht verfügbar."),
+    (
+        "Page {} has a boundary smaller than 3 or larger than 14400 units",
+        "Seite {} hat einen Seitenrahmen kleiner als 3 oder größer als 14400 Einheiten",
+    ),
+    (
+        "Page {} has transparency but no device-independent blending colour space or PDF/A output intent",
+        "Seite {} hat Transparenz, aber keinen geräteunabhängigen Farbraum für die Transparenzverrechnung und keine PDF/A-Ausgabebedingung",
+    ),
+    ("Pages that couldn't be read: {n}", "Seiten, die nicht gelesen werden konnten: {n}"),
+    (
+        "Panning or auto-scrolling with the middle (wheel) button moves the page the other way.",
+        "Verschieben oder automatisches Blättern mit der mittleren Taste (Mausrad) bewegt die Seite in die andere Richtung.",
+    ),
+    ("Paste bookmarks", "Lesezeichen einfügen"),
+    ("Pause", "Pausieren"),
+    (
+        "PdfCraft's checks found no problems for {level}. This is not a validator result.",
+        "Die Prüfungen von PdfCraft haben für {level} keine Probleme gefunden. Dies ist kein Ergebnis eines Validators.",
+    ),
+    (
+        "PdfCraft's checks now find no problems for {level}. This is not a validator result. Save to keep the changes.",
+        "Die Prüfungen von PdfCraft finden für {level} jetzt keine Probleme mehr. Dies ist kein Ergebnis eines Validators. Speichern Sie, um die Änderungen zu behalten.",
+    ),
+    ("Pixels", "Pixel"),
+    ("Prepare grouped text", "Gruppierten Text vorbereiten"),
+    ("Reading file {n} of {total}: {name}", "Datei {n} von {total} wird gelesen: {name}"),
+    ("Recent files to keep", "Anzahl zuletzt verwendeter Dateien"),
+    ("Remove from hotbar", "Aus der Schnellleiste entfernen"),
+    ("Remove scan speckle", "Scanflecken entfernen"),
+    (
+        "Remove this leaf tag from reading order and mark its direct content as an artifact",
+        "Dieses Blatt-Tag aus der Lesereihenfolge entfernen und seinen direkten Inhalt als Artefakt kennzeichnen",
+    ),
+    ("Search a folder", "Ordner durchsuchen"),
+    ("Search a folder…", "Ordner durchsuchen…"),
+    ("Search all tools…", "Alle Werkzeuge durchsuchen…"),
+    ("Search printers", "Drucker suchen"),
+    ("Search settings…", "Einstellungen durchsuchen…"),
+    ("Searching a folder needs the desktop app", "Zum Durchsuchen eines Ordners wird die Desktop-App benötigt"),
+    ("Secured", "Gesichert"),
+    (
+        "Selects paper size and orientation from the printer driver. For paper tray, print quality or other driver defaults, use Properties…",
+        "Wählt Papierformat und Ausrichtung über den Druckertreiber. Für Papierfach, Druckqualität oder andere Treibervorgaben verwenden Sie Eigenschaften…",
+    ),
+    (
+        "Separation colour spaces named {} differ in their alternate space or tint transform",
+        "Separationsfarbräume mit dem Namen {} unterscheiden sich in ihrem Ersatzfarbraum oder ihrer Tonwerttransformation",
+    ),
+    ("Show tab numbers", "Tab-Nummern anzeigen"),
+    ("Show the current page number over the document", "Aktuelle Seitenzahl über dem Dokument anzeigen"),
+    (
+        "Signed and saved to {path}. The document changed while the signature was being approved; those changes aren't in the signed file.",
+        "Signiert und unter {path} gespeichert. Das Dokument hat sich geändert, während die Signatur freigegeben wurde; diese Änderungen sind nicht in der signierten Datei.",
+    ),
+    ("Some content could not be read for device colour", "Ein Teil des Inhalts konnte für die Gerätefarbe nicht gelesen werden"),
+    ("Stick to a side:", "An einer Seite andocken:"),
+    ("Stopped at {limit} matches.", "Bei {limit} Treffern angehalten."),
+    ("Stopped before the end.", "Vor dem Ende angehalten."),
+    ("Stopped: too many files took too long to read.", "Angehalten: Zu viele Dateien brauchten zu lange zum Lesen."),
+    ("Straighten pages scanned sideways or upside down", "Seitlich oder kopfüber gescannte Seiten aufrichten"),
+    ("Straighten skewed text lines", "Schiefe Textzeilen gerade ausrichten"),
+    ("Subscript", "Tiefgestellt"),
+    ("Superscript", "Hochgestellt"),
+    ("Tab Order", "Tab-Reihenfolge"),
+    (
+        "The XMP extension schema container in metadata stream {object} holds no rdf:Bag",
+        "Der Container der XMP-Erweiterungsschemas im Metadatenstrom {object} enthält kein rdf:Bag",
+    ),
+    (
+        "The XMP extension schema container in metadata stream {object} holds {found}, not one rdf:Bag",
+        "Der Container der XMP-Erweiterungsschemas im Metadatenstrom {object} enthält {found}, nicht ein rdf:Bag",
+    ),
+    (
+        "The XMP extension schema {schema} in metadata stream {object} describes {item} with an empty {entry} entry",
+        "Das XMP-Erweiterungsschema {schema} im Metadatenstrom {object} beschreibt {item} mit einem leeren Eintrag {entry}",
+    ),
+    (
+        "The XMP extension schema {schema} in metadata stream {object} describes {item} without a {entry} entry",
+        "Das XMP-Erweiterungsschema {schema} im Metadatenstrom {object} beschreibt {item} ohne Eintrag {entry}",
+    ),
+    (
+        "The XMP extension schema {schema} in metadata stream {object} has an empty {entry} entry",
+        "Das XMP-Erweiterungsschema {schema} im Metadatenstrom {object} hat einen leeren Eintrag {entry}",
+    ),
+    (
+        "The XMP extension schema {schema} in metadata stream {object} has no {entry} entry",
+        "Das XMP-Erweiterungsschema {schema} im Metadatenstrom {object} hat keinen Eintrag {entry}",
+    ),
+    (
+        "The XMP property {property} in metadata stream {object} should have the value type {type}",
+        "Die XMP-Eigenschaft {property} im Metadatenstrom {object} sollte den Werttyp {type} haben",
+    ),
+    (
+        "The XMP property {property} in metadata stream {object}, written {written}, should have the value type {type}",
+        "Die XMP-Eigenschaft {property} im Metadatenstrom {object}, geschrieben als {written}, sollte den Werttyp {type} haben",
+    ),
+    (
+        "The creep moves the innermost sheet's pages too far for this many pages. Reduce Creep.",
+        "Der Bundzuwachs verschiebt die Seiten des innersten Bogens bei so vielen Seiten zu weit. Verringern Sie den Bundzuwachs.",
+    ),
+    (
+        "The document changed. Reopen Document Properties to edit the current version.",
+        "Das Dokument hat sich geändert. Öffnen Sie die Dokumenteigenschaften erneut, um die aktuelle Fassung zu bearbeiten.",
+    ),
+    ("The file doesn't start with a %PDF-1.0 to %PDF-1.7 header line", "Die Datei beginnt nicht mit einer Kopfzeile %PDF-1.0 bis %PDF-1.7"),
+    ("The file header isn't followed by a comment of four bytes above 127", "Auf die Dateikopfzeile folgt kein Kommentar aus vier Bytes über 127"),
+    (
+        "The file identifier (ID) in the trailer isn't two non-empty strings",
+        "Die Dateikennung (ID) im Trailer besteht nicht aus zwei nicht leeren Zeichenketten",
+    ),
+    ("The halftone for the colorant {} has no transfer function", "Das Raster für die Farbe {} hat keine Transferfunktion"),
+    ("The rest are left out of this list.", "Die übrigen fehlen in dieser Liste."),
+    ("The reverse sides were cancelled: their document was closed.", "Die Rückseiten wurden abgebrochen: Ihr Dokument wurde geschlossen."),
+    ("The scan was stopped: its document was closed.", "Der Scan wurde angehalten: Sein Dokument wurde geschlossen."),
+    ("The search stopped unexpectedly.", "Die Suche wurde unerwartet beendet."),
+    (
+        "The spot colour {} of a DeviceN colour space isn't in its Colorants dictionary",
+        "Die Volltonfarbe {} eines DeviceN-Farbraums steht nicht in seinem Colorants-Verzeichnis",
+    ),
+    ("The trailer has no file identifier (ID)", "Der Trailer hat keine Dateikennung (ID)"),
+    ("This document has no text to make bookmarks from.", "Dieses Dokument hat keinen Text, aus dem sich Lesezeichen erstellen lassen."),
+    (
+        "This folder is too large or too deep to search all of it.",
+        "Dieser Ordner ist zu groß oder zu tief verschachtelt, um ihn vollständig zu durchsuchen.",
+    ),
+    (
+        "This form has too many fields, or a field name too long, for mPDF to read them all. Any signature among the rest is not listed, so the document is treated as signed.",
+        "Dieses Formular hat zu viele Felder oder einen zu langen Feldnamen, als dass mPDF alle lesen könnte. Eine Signatur unter den übrigen wird nicht aufgeführt, deshalb wird das Dokument als signiert behandelt.",
+    ),
+    (
+        "This large file is being read from disk to save memory, so it can't be edited, filled in or signed yet.",
+        "Diese große Datei wird zum Sparen von Arbeitsspeicher von der Festplatte gelesen und kann deshalb noch nicht bearbeitet, ausgefüllt oder signiert werden.",
+    ),
+    (
+        "This script is too long to edit here ({kib} KiB); its start is shown. It is kept as it is.",
+        "Dieses Skript ist zu lang, um es hier zu bearbeiten ({kib} KiB); sein Anfang wird angezeigt. Es bleibt unverändert erhalten.",
+    ),
+    (
+        "This signature carries certification permissions, but the document does not name it as its certification, so it is checked as an approval signature.",
+        "Diese Signatur trägt Zertifizierungsberechtigungen, aber das Dokument nennt sie nicht als seine Zertifizierung; sie wird deshalb als Genehmigungssignatur geprüft.",
+    ),
+    (
+        "To print this large file, load all of it first with Load to edit.",
+        "Um diese große Datei zu drucken, laden Sie sie zuerst vollständig mit „Zum Bearbeiten laden“.",
+    ),
+    ("Too many windows for this document", "Zu viele Fenster für dieses Dokument"),
+    ("Took too long to read", "Lesen dauerte zu lange"),
+    ("Toolbar size", "Größe der Werkzeugleiste"),
+    ("Tooltip", "QuickInfo"),
+    ("Tooltip:", "QuickInfo:"),
+    (
+        "Turn off so that only Ctrl+L (⌘L on macOS) leaves full screen, as for a kiosk display.",
+        "Ausschalten, damit nur Strg+L (⌘L unter macOS) den Vollbildmodus beendet, etwa für eine Kioskanzeige.",
+    ),
+    (
+        "Turn off to keep the page display, such as continuous scrolling, in full screen.",
+        "Ausschalten, um die Seitenanzeige, etwa fortlaufendes Blättern, im Vollbildmodus beizubehalten.",
+    ),
+    ("Unspecified", "Nicht angegeben"),
+    ("Use Column Order", "Spaltenreihenfolge verwenden"),
+    ("Use Document Structure", "Dokumentstruktur verwenden"),
+    ("Use Row Order", "Zeilenreihenfolge verwenden"),
+    ("Vertical layout", "Vertikale Anordnung"),
+    ("bold", "fett"),
+    ("by", "von"),
+    ("italic", "kursiv"),
+    ("locked field", "gesperrtes Feld"),
+    ("the range selects more than {limit} pages", "der Bereich wählt mehr als {limit} Seiten aus"),
+    ("Skip", "Überspringen"),
+    ("My stamps", "Meine Stempel"),
+    ("CONFIDENTIAL", "VERTRAULICH"),
+    ("{name} (reduced).pdf", "{name} (verkleinert).pdf"),
+    ("{name} (print).pdf", "{name} (Druck).pdf"),
+    ("page {page} does not exist", "Seite {page} existiert nicht"),
+    ("cancelled", "abgebrochen"),
+    ("Unknown command: {command}", "Unbekannter Befehl: {command}"),
+    (
+        "Rendering: hayro (bootstrap) · UI: egui · Icons: Lucide (ISC) · Fonts: Inter, JetBrains Mono, Dancing Script (OFL)",
+        "Darstellung: hayro (Bootstrap) · Oberfläche: egui · Symbole: Lucide (ISC) · Schriften: Inter, JetBrains Mono, Dancing Script (OFL)",
+    ),
+    ("of {count}", "von {count}"),
+    ("This PDF has pages 1 to {count}: choose one of them.", "Dieses PDF hat die Seiten 1 bis {count}: Wählen Sie eine davon."),
+    ("{name}: use a PDF, or a PNG, JPEG, TIFF or BMP image", "{name}: Verwenden Sie ein PDF oder ein PNG-, JPEG-, TIFF- oder BMP-Bild"),
+    // A wording this fork renamed ([`RENAMED`]) in its earlier form, still a key of the Polish
+    // catalog, which the German catalog never had.
+    (
+        "This form has too many fields, or a field name too long, for PdfCraft to read them all. Any signature among the rest is not listed, so the document is treated as signed.",
+        "Dieses Formular hat zu viele Felder oder einen zu langen Feldnamen, als dass PdfCraft alle lesen könnte. Eine Signatur unter den übrigen wird nicht aufgeführt, deshalb wird das Dokument als signiert behandelt.",
+    ),
+    ("Checking…", "Wird geprüft…"),
+    (
+        "The file couldn't be checked in the background. Please choose it again.",
+        "Die Datei konnte nicht im Hintergrund geprüft werden. Bitte wählen Sie sie erneut.",
+    ),
+    ("This PDF has no pages to use: choose another file.", "Dieses PDF hat keine verwendbaren Seiten: Wählen Sie eine andere Datei."),
+    (
+        "Another file dialog is still open. This one will open when it closes.",
+        "Ein anderer Dateidialog ist noch geöffnet. Dieser öffnet sich, sobald er geschlossen ist.",
+    ),
+    ("Couldn't open {name}: the background worker stopped", "{name} konnte nicht geöffnet werden: Der Hintergrundprozess wurde beendet"),
+    ("Couldn't open {name}: {reason}", "{name} konnte nicht geöffnet werden: {reason}"),
+    (
+        "Not added: {names}. Combine takes PDFs, images and text files.",
+        "Nicht hinzugefügt: {names}. Zusammenführen nimmt PDFs, Bilder und Textdateien an.",
+    ),
+    (
+        "Part of the selected text is on a page whose text could not be read, so nothing was marked for redaction. Mark that page with a box instead.",
+        "Ein Teil des markierten Texts liegt auf einer Seite, deren Text nicht gelesen werden konnte, daher wurde nichts zum Schwärzen markiert. Markieren Sie diese Seite stattdessen mit einem Rahmen.",
+    ),
+    (
+        "Signed and saved, but the form's postSign script couldn't finish: {e}",
+        "Signiert und gespeichert, aber das postSign-Skript des Formulars konnte nicht beendet werden: {e}",
+    ),
+    (
+        "The form asks for the attached file {name}, which this document doesn't have.",
+        "Das Formular verlangt die angehängte Datei {name}, die dieses Dokument nicht enthält.",
+    ),
+    ("The image is marked for redaction. Apply it with Redact a PDF", "Das Bild ist zum Schwärzen markiert. Wenden Sie es mit „PDF schwärzen“ an"),
+    ("Has JavaScript actions", "Hat JavaScript-Aktionen"),
+    (
+        "Bookmarks nested too deep to list could not be copied, so nothing was cut.",
+        "Zu tief verschachtelte Lesezeichen konnten nicht kopiert werden, daher wurde nichts ausgeschnitten.",
+    ),
+    ("Bookmarks nested too deep to list were left out of the copy.", "Zu tief verschachtelte Lesezeichen wurden beim Kopieren ausgelassen."),
+    (
+        "Its {standard} identification couldn't be kept, so the file no longer says it conforms to {standard}.",
+        "Die {standard}-Kennzeichnung konnte nicht erhalten werden, daher gibt die Datei nicht mehr an, {standard} zu entsprechen.",
+    ),
+    ("Its {standard} identification was written back on its own.", "Die {standard}-Kennzeichnung wurde gesondert wieder eingetragen."),
+    ("PDF/A and PDF/UA", "PDF/A und PDF/UA"),
+    (
+        "The document changed while the dialog was open, so nothing was changed. Open Page properties again to set the tab order.",
+        "Das Dokument hat sich geändert, während der Dialog geöffnet war, daher wurde nichts geändert. Öffnen Sie die Seiteneigenschaften erneut, um die Tab-Reihenfolge festzulegen.",
+    ),
+    (
+        "The document changed while the dialog was open, so nothing was changed. Open the description editor again.",
+        "Das Dokument hat sich geändert, während der Dialog geöffnet war, daher wurde nichts geändert. Öffnen Sie den Beschreibungseditor erneut.",
+    ),
+    (
+        "The document's XMP metadata held the redacted text and was removed.",
+        "Die XMP-Metadaten des Dokuments enthielten den geschwärzten Text und wurden entfernt.",
+    ),
+    ("{list} and {last}", "{list} und {last}"),
+];
+
+/// This fork's German for plural wordings ([`trn`]) no catalog has as a plural: the English
+/// singular and plural, then the German ones.
+const LOCAL_DE_PLURAL: &[(&str, &str, &str, &str)] = &[
+    (
+        "This document contains {n} interactive form field.",
+        "This document contains {n} interactive form fields.",
+        "Dieses Dokument enthält {n} interaktives Formularfeld.",
+        "Dieses Dokument enthält {n} interaktive Formularfelder.",
+    ),
+    ("then {n} more action", "then {n} more actions", "dann {n} weitere Aktion", "dann {n} weitere Aktionen"),
+    ("{n} match", "{n} matches", "{n} Treffer", "{n} Treffer"),
+    (
+        "{n} pasted bookmark points past the last page of this document and has no destination.",
+        "{n} pasted bookmarks point past the last page of this document and have no destination.",
+        "{n} eingefügtes Lesezeichen verweist hinter die letzte Seite dieses Dokuments und hat kein Ziel.",
+        "{n} eingefügte Lesezeichen verweisen hinter die letzte Seite dieses Dokuments und haben kein Ziel.",
+    ),
+    (
+        "{n} more message from the form's scripts was left out.",
+        "{n} more messages from the form's scripts were left out.",
+        "{n} weitere Meldung der Formularskripte wurde ausgelassen.",
+        "{n} weitere Meldungen der Formularskripte wurden ausgelassen.",
+    ),
 ];
 
 /// This fork's own translation of `s`, for a string the catalogs returned untranslated.
 fn local(lang: Lang, s: &str) -> Option<&'static str> {
-    if lang.code() != "de" {
-        return None;
-    }
-    LOCAL_DE.iter().find(|(english, _)| *english == s).map(|(_, german)| *german)
+    let table = match lang.code() {
+        "de" => LOCAL_DE,
+        "pl" => LOCAL_PL,
+        _ => return None,
+    };
+    table.iter().find(|(english, _)| *english == s).map(|(_, said)| *said)
 }
+
+/// Polish for wordings this fork changed where the shared catalog still translates only the
+/// earlier wording, so the Polish interface doesn't fall back to English for them.
+const LOCAL_PL: &[(&str, &str)] = &[("Has JavaScript actions", "Zawiera akcje JavaScript")];
 
 /// How the layers below say their own sentences in the current language.
 ///
@@ -787,7 +1100,7 @@ pub fn tr_ctx<'a>(lang: Lang, context: &str, s: &'a str) -> &'a str {
 /// A string keyed by its command id, falling back to the translation of the English `label`. Only
 /// PdfCraft's own `@id` rows count ([`own_id`]).
 pub fn tr_id<'a>(lang: Lang, id: &str, label: &'a str) -> &'a str {
-    if own_id(lang, id, label) { lang.i18n().tid(lang.lang, id, label) } else { tr(lang, label) }
+    if own_id(lang, id, label) { named(lang.i18n().tid(lang.lang, id, label)) } else { tr(lang, label) }
 }
 
 /// Whether `lang` has PdfCraft's own `@id` row for `id` ([`Lang::has_own`]: command ids are each
@@ -902,7 +1215,7 @@ pub fn command_label(text: &str) -> String {
 pub fn menu_label(id: &str, label: &str) -> String {
     let lang = current();
     match own_id(lang, id, label).then(|| lang.i18n().get(lang.lang, "@id", id)).flatten() {
-        Some(translated) => translated.to_owned(),
+        Some(translated) => named(translated).to_owned(),
         None => command_label(label),
     }
 }
@@ -911,7 +1224,24 @@ pub fn menu_label(id: &str, label: &str) -> String {
 /// The form is the language's CLDR category; `{n}` is written in `0`–`9` without grouping or
 /// isolate marks, as PdfCraft always has.
 pub fn trn(lang: Lang, n: u64, one: &str, other: &str) -> String {
-    lang.i18n().trn_plain(lang.lang, n, one, other)
+    let count = n.to_string();
+    let mut said = lang.i18n().trn_plain(lang.lang, n, one, other);
+    let english = if n == 1 { one } else { other };
+    if lang != Lang::EN && said == english.replace("{n}", &count) {
+        // No catalog has the wording as a plural: this fork's German, else the plain sentence a
+        // catalog has for its plural form, which is what the interface said before it counted.
+        let local = LOCAL_DE_PLURAL.iter().find(|row| lang.code() == "de" && row.0 == one && row.1 == other);
+        match local {
+            Some((.., de_one, de_other)) => said = (if n == 1 { de_one } else { de_other }).replace("{n}", &count),
+            None if tr(lang, other) != other => said = tr(lang, other).replace("{n}", &count),
+            None => {}
+        }
+    }
+    // The wording with only its count filled in, so renaming it changes no one's data.
+    match BRAND.get() {
+        Some(brand) if brand.name != ORIGINAL_NAME && said.contains(ORIGINAL_NAME) => said.replace(ORIGINAL_NAME, brand.name),
+        _ => said,
+    }
 }
 
 /// `name` lowercased with the Latin accents that occur in language names folded away, so a
@@ -933,6 +1263,53 @@ fn name_sort_key(name: &str) -> String {
             c => c,
         })
         .collect()
+}
+
+/// A language's name in English, by code: the interface languages and every date language
+/// (`pdfcraft_engine::dates::DATE_LANGUAGES`), whose pickers show it when the build's fonts cannot
+/// draw the native name.
+pub fn english_language_name(code: &str) -> &str {
+    match code {
+        "en" => "English",
+        "ja" => "Japanese",
+        "zh-hans" => "Simplified Chinese",
+        "zh-hant" => "Traditional Chinese",
+        "cs" => "Czech",
+        "pt-br" => "Portuguese (Brazil)",
+        "de" => "German",
+        "es" => "Spanish",
+        "fr" => "French",
+        "ru" => "Russian",
+        "kk" => "Kazakh",
+        "bg" => "Bulgarian",
+        "te" => "Telugu",
+        "hu" => "Hungarian",
+        "uk" => "Ukrainian",
+        "it" => "Italian",
+        "ar" => "Arabic",
+        "ckb" => "Central Kurdish",
+        "fa" => "Persian",
+        "pl" => "Polish",
+        "sl" => "Slovenian",
+        "bs" => "Bosnian",
+        "el" => "Greek",
+        "tr" => "Turkish",
+        "lt" => "Lithuanian",
+        "id" => "Indonesian",
+        "vi" => "Vietnamese",
+        "fi" => "Finnish",
+        "nb" => "Norwegian Bokmål",
+        "sq" => "Albanian",
+        "th" => "Thai",
+        "ca" => "Catalan",
+        "ro" => "Romanian",
+        "lo" => "Lao",
+        "hi" => "Hindi",
+        "ko" => "Korean",
+        // Only reached if a language is added without an English name; the code still tells the
+        // reader which entry it is.
+        code => code,
+    }
 }
 
 /// A test language whose PdfCraft catalog is `source` (catalog format), so tests of lookup code

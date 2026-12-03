@@ -3,13 +3,11 @@ use super::{
     RenderRequest, RenderStats, RenderedPage, RequestFailureKey, RequestKind, ResultReceiver, Stopwatch, SyncSender, WorkQueue, catch_unwind, finish,
     panic_message, parse, render_page, take_warnings, warning_settings,
 };
-#[cfg(not(target_arch = "wasm32"))]
 use super::{AtomicBool, Receiver, sync_channel};
 
 /// How long one page may render before the pool gives up on it (the watchdog).
 pub const STUCK_AFTER: std::time::Duration = std::time::Duration::from_secs(20);
 
-#[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum BusyStage {
     /// Parsing the document, shared or private. Not timed: a huge or damaged file is slow to
@@ -20,7 +18,6 @@ enum BusyStage {
     Private,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone)]
 pub(super) struct Busy {
     pub(super) request: RenderRequest,
@@ -30,7 +27,7 @@ pub(super) struct Busy {
     valid: Arc<AtomicBool>,
 }
 
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(test)]
 #[derive(Clone)]
 pub(super) struct BusyPublishGate {
     pub(super) request: RenderRequest,
@@ -38,7 +35,7 @@ pub(super) struct BusyPublishGate {
     pub(super) release: Arc<Mutex<Receiver<()>>>,
 }
 
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(test)]
 #[derive(Clone)]
 pub(super) struct RenderGate {
     pub(super) page: usize,
@@ -49,7 +46,7 @@ pub(super) struct RenderGate {
     pub(super) finished: Arc<std::sync::Barrier>,
 }
 
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(test)]
 #[derive(Clone)]
 pub(super) struct ParseGate {
     pub(super) entered: Arc<std::sync::Barrier>,
@@ -62,7 +59,6 @@ pub(super) struct Shared {
     /// Desired requests, active jobs and bounded completed results share one deduplication key.
     pub(super) queue: Arc<WorkQueue>,
     /// Per worker id: the request it is rendering and since when.
-    #[cfg(not(target_arch = "wasm32"))]
     pub(super) busy: Mutex<Vec<Option<Busy>>>,
     /// Exact requests the watchdog gave up on: answered with an error at once, so a pathological
     /// request cannot trap every worker in turn while other scales, tiles, or generations remain usable.
@@ -73,31 +69,30 @@ pub(super) struct Shared {
     /// Lock `busy` first when holding both.
     pub(super) stop: Mutex<Vec<Arc<std::sync::atomic::AtomicBool>>>,
     /// Test hook: hold one worker at the render boundary until the test releases it.
-    #[cfg(all(test, not(target_arch = "wasm32")))]
+    #[cfg(test)]
     pub(super) render_gates: Mutex<Vec<RenderGate>>,
     /// Test hook: hold parser initialization until the test releases it.
-    #[cfg(all(test, not(target_arch = "wasm32")))]
+    #[cfg(test)]
     pub(super) parse_gate: Mutex<Option<ParseGate>>,
     /// Test hook: make rendering this page take this long (cancellable).
-    #[cfg(all(test, not(target_arch = "wasm32")))]
+    #[cfg(test)]
     pub(super) slow_page: Mutex<Option<(usize, std::time::Duration)>>,
     /// Test hook: make parser initialization take this long.
-    #[cfg(all(test, not(target_arch = "wasm32")))]
+    #[cfg(test)]
     pub(super) slow_parse: Mutex<Option<std::time::Duration>>,
     /// Test hook: count parser initializations, including failed parses.
-    #[cfg(all(test, not(target_arch = "wasm32")))]
+    #[cfg(test)]
     pub(super) parses: std::sync::atomic::AtomicUsize,
-    #[cfg(not(target_arch = "wasm32"))]
     pub(super) parser: PoolParser,
-    #[cfg(all(test, not(target_arch = "wasm32")))]
+    #[cfg(test)]
     pub(super) panic_page: Mutex<Option<usize>>,
-    #[cfg(all(test, not(target_arch = "wasm32")))]
+    #[cfg(test)]
     pub(super) render_started: std::sync::atomic::AtomicUsize,
-    #[cfg(all(test, not(target_arch = "wasm32")))]
+    #[cfg(test)]
     pub(super) busy_publish_gate: Mutex<Option<BusyPublishGate>>,
-    #[cfg(all(test, not(target_arch = "wasm32")))]
+    #[cfg(test)]
     pub(super) parser_stage_entries: Mutex<Vec<RenderRequest>>,
-    #[cfg(all(test, not(target_arch = "wasm32")))]
+    #[cfg(test)]
     shared_render_delay: Mutex<Option<std::time::Duration>>,
 }
 
@@ -105,14 +100,12 @@ pub(super) fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 pub(super) fn same_request(a: RenderRequest, b: RenderRequest) -> bool {
     // `preview` is excluded on purpose: it names the same work for cancellation, only the
     // detail level of the result differs.
     a.page == b.page && a.kind == b.kind && a.tile == b.tile && a.scale.to_bits() == b.scale.to_bits() && a.tag == b.tag
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 impl Shared {
     fn cancel_in_flight(&self, obsolete: &[RenderRequest]) {
         let busy = lock(&self.busy);
@@ -125,7 +118,6 @@ impl Shared {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 fn set_busy_stage(shared: &Shared, id: usize, stage: BusyStage) -> bool {
     let mut slots = lock(&shared.busy);
     let Some(Some(busy)) = slots.get_mut(id) else { return false };
@@ -136,7 +128,6 @@ fn set_busy_stage(shared: &Shared, id: usize, stage: BusyStage) -> bool {
     true
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]
 pub(super) enum ParserState {
     #[default]
@@ -150,21 +141,18 @@ pub(super) enum ParserState {
     Failed,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 pub(super) struct PoolParser {
     pub(super) state: Mutex<ParserState>,
     ready: std::sync::Condvar,
     pub(super) valid: Arc<AtomicBool>,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 impl Default for PoolParser {
     fn default() -> Self {
         Self { state: Mutex::default(), ready: std::sync::Condvar::new(), valid: Arc::new(AtomicBool::new(true)) }
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 impl PoolParser {
     /// `None` means use a private parser. `Some(None)` is a terminal parse failure.
     pub(super) fn acquire(&self, load: impl FnOnce() -> Option<Pdf>, cancelled: impl Fn() -> bool) -> Option<Option<Arc<Pdf>>> {
@@ -247,7 +235,7 @@ pub struct RenderPool {
     stuck_after: std::time::Duration,
     replacements_left: Mutex<usize>,
     pub(super) retired_workers: Mutex<usize>,
-    /// Used when threads are unavailable (wasm32 without atomics, or spawn failure): requests are
+    /// Used when threads are unavailable (spawn failure): requests are
     /// rendered on the calling thread inside `try_recv`, one per call.
     inline: Option<std::cell::RefCell<PageRenderer>>,
 }
@@ -258,7 +246,7 @@ impl RenderPool {
     }
 
     fn with_mode(bytes: Arc<Vec<u8>>, threads: usize, config: RenderConfig, inline: bool) -> Self {
-        let threads = if inline || cfg!(target_arch = "wasm32") { 0 } else { threads.max(1) };
+        let threads = if inline { 0 } else { threads.max(1) };
         let shared = Arc::new(Shared::default());
         let results_tx = shared.queue.clone();
         let results = ResultReceiver(shared.queue.clone());
@@ -286,29 +274,24 @@ impl RenderPool {
 
     /// Start one worker thread; returns whether it started.
     fn spawn_worker(&self) -> bool {
-        #[cfg(target_arch = "wasm32")]
-        return false;
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            let (id, stop) = {
-                let mut busy = lock(&self.shared.busy);
-                busy.push(None);
-                let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-                lock(&self.shared.stop).push(stop.clone());
-                (busy.len() - 1, stop)
-            };
-            let (wtx, wrx) = sync_channel::<()>(1);
-            let (shared, out, bytes, config) = (self.shared.clone(), self.results_tx.clone(), self.bytes.clone(), self.config.clone());
-            match std::thread::Builder::new().name(format!("pdfcraft-render-{id}")).spawn(move || worker(id, bytes, config, shared, wrx, out, stop)) {
-                Ok(h) => {
-                    lock(&self.wake).push(wtx);
-                    lock(&self._workers).push(h);
-                    true
-                }
-                Err(e) => {
-                    log::error!("could not spawn render worker {id}: {e}");
-                    false
-                }
+        let (id, stop) = {
+            let mut busy = lock(&self.shared.busy);
+            busy.push(None);
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            lock(&self.shared.stop).push(stop.clone());
+            (busy.len() - 1, stop)
+        };
+        let (wtx, wrx) = sync_channel::<()>(1);
+        let (shared, out, bytes, config) = (self.shared.clone(), self.results_tx.clone(), self.bytes.clone(), self.config.clone());
+        match std::thread::Builder::new().name(format!("pdfcraft-render-{id}")).spawn(move || worker(id, bytes, config, shared, wrx, out, stop)) {
+            Ok(h) => {
+                lock(&self.wake).push(wtx);
+                lock(&self._workers).push(h);
+                true
+            }
+            Err(e) => {
+                log::error!("could not spawn render worker {id}: {e}");
+                false
             }
         }
     }
@@ -341,11 +324,7 @@ impl RenderPool {
     /// A caller still waiting for a page (or text, or a thumbnail) must keep listing it in
     /// every call, or the finished result is dropped to save memory.
     pub fn set_queue(&self, requests: Vec<RenderRequest>) {
-        #[cfg(not(target_arch = "wasm32"))]
         let obsolete = self.shared.queue.replace(requests);
-        #[cfg(target_arch = "wasm32")]
-        let _ = self.shared.queue.replace(requests);
-        #[cfg(not(target_arch = "wasm32"))]
         self.shared.cancel_in_flight(&obsolete);
         self.wake_workers();
     }
@@ -393,64 +372,61 @@ impl RenderPool {
 
     /// Give up on renders that exceeded `stuck_after` (see the type docs).
     pub(super) fn watchdog(&self) {
-        #[cfg(not(target_arch = "wasm32"))]
+        let mut gave_up = Vec::new();
         {
-            let mut gave_up = Vec::new();
-            {
-                let mut busy = lock(&self.shared.busy);
-                // Lock order: `busy`, then `stop`.
-                let stop = lock(&self.shared.stop);
-                for (id, slot) in busy.iter_mut().enumerate() {
-                    if let Some(busy) = slot.clone()
-                        && busy.stage != BusyStage::Parsing
-                        && busy.since.elapsed() > self.stuck_after
-                    {
-                        *slot = None; // the worker sees this and exits when it returns
-                        // Told to stop at its next operator; its replacement retries the page.
-                        busy.cancelled.store(true, Ordering::Release);
-                        busy.valid.store(false, Ordering::Release);
-                        if let Some(s) = stop.get(id) {
-                            s.store(true, std::sync::atomic::Ordering::Relaxed);
-                        }
-                        gave_up.push(busy);
+            let mut busy = lock(&self.shared.busy);
+            // Lock order: `busy`, then `stop`.
+            let stop = lock(&self.shared.stop);
+            for (id, slot) in busy.iter_mut().enumerate() {
+                if let Some(busy) = slot.clone()
+                    && busy.stage != BusyStage::Parsing
+                    && busy.since.elapsed() > self.stuck_after
+                {
+                    *slot = None; // the worker sees this and exits when it returns
+                    // Told to stop at its next operator; its replacement retries the page.
+                    busy.cancelled.store(true, Ordering::Release);
+                    busy.valid.store(false, Ordering::Release);
+                    if let Some(s) = stop.get(id) {
+                        s.store(true, std::sync::atomic::Ordering::Relaxed);
                     }
+                    gave_up.push(busy);
                 }
             }
-            {
-                let mut retired = lock(&self.retired_workers);
-                *retired = retired.saturating_add(gave_up.len());
+        }
+        {
+            let mut retired = lock(&self.retired_workers);
+            *retired = retired.saturating_add(gave_up.len());
+        }
+        for busy in gave_up {
+            let req = busy.request;
+            self.shared.parser.retire();
+            if busy.stage == BusyStage::SharedRender {
+                // The shared cold-decode gate can make a healthy page wait
+                // behind another page. Only its private retry can attribute
+                // the timeout to this page; do not blacklist it here.
+                self.shared.queue.retry(req);
+            } else {
+                lock(&self.shared.stuck).insert(req.into());
+                let what = if req.kind == RequestKind::Text { "text extraction for page" } else { "page" };
+                let error = format!(
+                    "{what} {} took longer than {:.0} s and was skipped; the page may be damaged or extremely complex",
+                    req.page + 1,
+                    self.stuck_after.as_secs_f32().max(1.0)
+                );
+                self.shared.queue.abandon(RenderedPage {
+                    request: req,
+                    width: 0,
+                    height: 0,
+                    rgba: Pixels::default(),
+                    error: Some(error),
+                    text: None,
+                    warnings: Vec::new(),
+                    millis: 0,
+                });
             }
-            for busy in gave_up {
-                let req = busy.request;
-                self.shared.parser.retire();
-                if busy.stage == BusyStage::SharedRender {
-                    // The shared cold-decode gate can make a healthy page wait
-                    // behind another page. Only its private retry can attribute
-                    // the timeout to this page; do not blacklist it here.
-                    self.shared.queue.retry(req);
-                } else {
-                    lock(&self.shared.stuck).insert(req.into());
-                    let what = if req.kind == RequestKind::Text { "text extraction for page" } else { "page" };
-                    let error = format!(
-                        "{what} {} took longer than {:.0} s and was skipped; the page may be damaged or extremely complex",
-                        req.page + 1,
-                        self.stuck_after.as_secs_f32().max(1.0)
-                    );
-                    self.shared.queue.abandon(RenderedPage {
-                        request: req,
-                        width: 0,
-                        height: 0,
-                        rgba: Pixels::default(),
-                        error: Some(error),
-                        text: None,
-                        warnings: Vec::new(),
-                        millis: 0,
-                    });
-                }
-                let mut left = lock(&self.replacements_left);
-                if *left > 0 && self.spawn_worker() {
-                    *left -= 1;
-                }
+            let mut left = lock(&self.replacements_left);
+            if *left > 0 && self.spawn_worker() {
+                *left -= 1;
             }
         }
     }
@@ -500,7 +476,6 @@ impl RenderPool {
 
 impl Drop for RenderPool {
     fn drop(&mut self) {
-        #[cfg(not(target_arch = "wasm32"))]
         for busy in lock(&self.shared.busy).iter().flatten() {
             busy.cancelled.store(true, Ordering::Release);
             busy.valid.store(false, Ordering::Release);
@@ -512,12 +487,10 @@ impl Drop for RenderPool {
 }
 
 /// A worker's interpreter settings: the document's, stopping once the request is cancelled.
-#[cfg(not(target_arch = "wasm32"))]
 pub(super) fn worker_settings(config: &RenderConfig, stop: &Arc<std::sync::atomic::AtomicBool>) -> InterpreterSettings {
     InterpreterSettings { cancelled: Some(stop.clone()), ..config.settings() }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 pub(super) fn worker(
     id: usize,
     bytes: Arc<Vec<u8>>,
@@ -547,7 +520,7 @@ pub(super) fn worker(
                 if shared.queue.cancel_obsolete(req) {
                     continue;
                 }
-                #[cfg(all(test, not(target_arch = "wasm32")))]
+                #[cfg(test)]
                 if let Some(gate) = lock(&shared.busy_publish_gate).clone().filter(|gate| same_request(gate.request, req)) {
                     let _ = gate.entered.send(());
                     let _ = lock(&gate.release).recv();
@@ -594,7 +567,7 @@ pub(super) fn worker(
                     }
                     continue;
                 }
-                #[cfg(all(test, not(target_arch = "wasm32")))]
+                #[cfg(test)]
                 lock(&shared.parser_stage_entries).push(req);
                 // A request cancelled while it waited for the parser must not leave its abort
                 // behind as this worker's parse: every later request would then fail as unparsable.
@@ -696,7 +669,7 @@ pub(super) fn worker(
                         }
                     }
                 }
-                #[cfg(all(test, not(target_arch = "wasm32")))]
+                #[cfg(test)]
                 let render_gate = lock(&shared.render_gates)
                     .iter()
                     .find(|gate| {
@@ -705,7 +678,7 @@ pub(super) fn worker(
                             && gate.claimed.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_ok()
                     })
                     .cloned();
-                #[cfg(all(test, not(target_arch = "wasm32")))]
+                #[cfg(test)]
                 if let Some(gate) = &render_gate {
                     gate.entered.wait();
                     gate.release.wait();
@@ -728,7 +701,7 @@ pub(super) fn worker(
                 // and started a replacement: drop the late result and retire.
                 let abandoned = lock(&shared.busy).get_mut(id).is_none_or(|slot| slot.take().is_none());
                 if abandoned {
-                    #[cfg(all(test, not(target_arch = "wasm32")))]
+                    #[cfg(test)]
                     if let Some(gate) = render_gate {
                         gate.finished.wait();
                     }

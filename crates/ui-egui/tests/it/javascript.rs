@@ -266,25 +266,6 @@ fn merge_data_files_into_a_spreadsheet() {
     assert!(app.toast.clone().unwrap().0.starts_with("x.fdf:"));
 }
 
-#[test]
-fn prepare_a_form_detects_fields_on_a_paper_form() {
-    let paper = pdfcraft_engine::Session::new().create_from_text("t", "Name: ____________________\n\nPhone: ____________________").unwrap().to_vec();
-    let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_eframe(move |_cc| {
-        let mut app = PdfCraftApp::new();
-        app.set_option("language", "en").unwrap();
-        app.open_bytes("paper.pdf", None, paper.clone()).unwrap();
-        app
-    });
-    h.run_steps(4);
-    assert!(h.state_mut().execute("form.prepare"));
-    h.run_steps(3);
-    let app = h.state();
-    let id = app.active_ids().unwrap().1;
-    let names: Vec<String> = app.session.get(id).unwrap().form.iter().map(|f| f.name.clone()).collect();
-    assert_eq!(names, ["Name", "Phone"]);
-    assert_eq!(app.toast.clone().unwrap().0, "Detected 2 form fields");
-}
-
 /// Advance bounded UI frames until the synthetic prompt label becomes available.
 fn wait_for(h: &mut Harness<'static, PdfCraftApp>, label: &str) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(12);

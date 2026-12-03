@@ -335,6 +335,16 @@ pub fn radio_value<'a, V: PartialEq>(ui: &mut egui::Ui, current: &mut V, alterna
     response
 }
 
+/// A colour button, edited as sRGB, that a screen reader calls `name` (already in the interface
+/// language). egui names its own colour button "Color", in English; a button with a visible label
+/// beside it can still be `labelled_by` that label, which clears this name. Every colour button
+/// goes through here: clippy.toml disallows egui's colour button functions.
+pub fn colour_well(ui: &mut egui::Ui, srgb: &mut [u8; 3], name: &str) -> Response {
+    #[expect(clippy::disallowed_methods, reason = "the one place that names the button")]
+    let response = ui.color_edit_button_srgb(srgb);
+    response.accessible_name(name)
+}
+
 /// Keeps the end of a "from … to …" page range at or after its start, but not while `typing` into the
 /// end's `DragValue` ([`typing_into`]): the half-typed "1" of "12" is below `from`, and raising it
 /// then replaced what the user was typing with `from` (#5574). A dialog's OK orders it whatever has

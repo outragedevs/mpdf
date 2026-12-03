@@ -14,12 +14,8 @@ pub enum CloseRequest {
 }
 
 impl PdfCraftApp {
-    /// Close a tab, asking first if it has unsaved changes. A document under OCR review stays
-    /// open until the review is accepted or rejected.
+    /// Close a tab, asking first if it has unsaved changes.
     pub fn request_close_tab(&mut self, index: usize) {
-        if self.hold_close_for_ocr_review(index) {
-            return;
-        }
         // Text typed into a field counts as an unsaved change. Another tab of the document (split
         // view) keeps the document's changes open, so closing this one asks only about its own.
         if self.asks_before_closing(index)
@@ -36,11 +32,7 @@ impl PdfCraftApp {
     }
 
     /// File ▸ Close all: clean documents close at once; each one with unsaved changes asks.
-    /// While a document is under OCR review, nothing closes: the review comes forward first.
     pub fn close_all(&mut self) {
-        if self.hold_for_any_ocr_review() {
-            return;
-        }
         for i in (0..self.views.len()).rev() {
             if !self.has_unsaved_work(i) && self.views.get(i).is_some_and(|v| v.loose_texts().is_empty()) {
                 self.close_tab(i);
@@ -49,33 +41,6 @@ impl PdfCraftApp {
         if self.asks_before_closing_all() {
             self.close_request = Some(CloseRequest::All);
         }
-    }
-
-    /// A document whose OCR review is still open (a run, or a reading not yet accepted or
-    /// rejected) does not close under it: closing would leave the review with nothing to apply
-    /// to (#6485). The document comes to the front with its review, and a notice says what to
-    /// do. Whether the close was held.
-    pub(crate) fn hold_close_for_ocr_review(&mut self, index: usize) -> bool {
-        let Some(id) = self.views.get(index).map(|v| v.id) else { return false };
-        if !self.ocr_verify.holds_reading_of(id) {
-            return false;
-        }
-        self.active = Some(index);
-        self.ocr_verify.open = true;
-        self.notify_tr("Accept or reject the OCR review before closing this document");
-        true
-    }
-
-    /// Close all and Quit close every document, so a document under OCR review holds them too
-    /// ([`Self::hold_close_for_ocr_review`]), even when it has no unsaved changes. Whether they
-    /// were held.
-    fn hold_for_any_ocr_review(&mut self) -> bool {
-        self.ocr_review_index().is_some_and(|i| self.hold_close_for_ocr_review(i))
-    }
-
-    /// The tab of the document whose OCR review is still open, if any.
-    fn ocr_review_index(&self) -> Option<usize> {
-        self.views.iter().position(|v| self.ocr_verify.holds_reading_of(v.id))
     }
 
     /// File ▸ Revert (after the confirmation).
@@ -92,10 +57,9 @@ impl PdfCraftApp {
                     view.discard_typing();
                 }
                 self.document_changed_through(id, self.active);
-                // The redactions applied since the last save are discarded too. Those in the
-                // last web download stay, so later downloads keep the `_Redacted` name.
+                // The redactions applied since the last save are discarded too.
                 if let Some(redactions) = self.redactions.get_mut(&id) {
-                    *redactions = crate::Redactions { applied: redactions.downloaded, downloaded: redactions.downloaded, ..Default::default() };
+                    *redactions = crate::Redactions::default();
                 }
                 // A signature placed since the last save is gone with the rest: the next save
                 // doesn't ask to lock it (#2149).
@@ -197,17 +161,9 @@ impl PdfCraftApp {
     }
 
     /// Close tab `index` for a close request, then ask about the next dirty document, or quit.
-    /// The save it waited for may have taken a later frame (the user choosing where), and an OCR
-    /// review started meanwhile holds the close as it holds a new one: the document stays open,
-    /// and Quit or Close all stops there.
+    /// The save it waited for may have taken a later frame (the user choosing where).
     pub(crate) fn close_and_continue(&mut self, ctx: &egui::Context, index: usize, req: CloseRequest) {
         let whole = req == CloseRequest::Quit || req == CloseRequest::All;
-        if self.hold_close_for_ocr_review(index) || (whole && self.hold_for_any_ocr_review()) {
-            if req == CloseRequest::Quit {
-                self.forget_quit_session();
-            }
-            return;
-        }
         // Text set aside since the question (by the save's scripts, or while the user chose where
         // to save) is asked about before its tab goes.
         if !self.texts_lost_with(index).is_empty() {
@@ -233,13 +189,9 @@ impl PdfCraftApp {
     }
 
     /// Request a normal application exit, preserving every unsaved document until answered.
-    /// Returns false while the existing save/discard/cancel prompt needs a decision, or while an
-    /// OCR review is still to be accepted or rejected.
+    /// Returns false while the existing save/discard/cancel prompt needs a decision.
     pub(crate) fn request_quit(&mut self, ctx: &egui::Context) -> bool {
-        if self.hold_for_any_ocr_review() {
-            ctx.request_repaint();
-            false
-        } else if self.asks_before_closing_all() {
+        if self.asks_before_closing_all() {
             self.close_request = Some(CloseRequest::Quit);
             ctx.request_repaint();
             false
@@ -255,21 +207,7 @@ impl PdfCraftApp {
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
 
-    /// Publish whether leaving would lose work, for the browser's reload warning (#812): a
-    /// document with unsaved changes, text in no document, or an OCR review not yet accepted or rejected, which holds
-    /// Close and Quit the same way.
-    pub(crate) fn sync_unsaved_flag(&self) {
-        self.unsaved_flag.store(self.work_at_risk(), std::sync::atomic::Ordering::Relaxed);
-    }
-
-    /// Whether leaving would lose work: a document with unsaved changes, or an OCR review not yet
-    /// accepted or rejected. The browser's reload warning and the embedding page (`host_dirty`)
-    /// both hear this.
-    pub(crate) fn work_at_risk(&self) -> bool {
-        self.asks_before_closing_all() || self.ocr_review_index().is_some()
-    }
-
-    /// Intercept window close while documents have unsaved changes or an OCR review is open.
+    /// Intercept window close while documents have unsaved changes.
     pub(crate) fn guard_quit(&mut self, ctx: &egui::Context) {
         // egui's default quit shortcut ignores extra Alt/Shift, including Ctrl+Alt+Q for '@'.
         ctx.options_mut(|o| o.quit_shortcuts.clear());
@@ -288,13 +226,10 @@ impl PdfCraftApp {
     /// The window's close: held back with the "save changes?" question while something is
     /// unsaved. Also run after a frame whose logic panicked before `guard_quit` (#3914).
     pub(crate) fn hold_close_for_unsaved(&mut self, ctx: &egui::Context) {
-        self.sync_unsaved_flag();
         if !ctx.input(|i| i.viewport().close_requested()) {
             return;
         }
-        if !self.allow_quit && self.hold_for_any_ocr_review() {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-        } else if !self.allow_quit && self.asks_before_closing_all() {
+        if !self.allow_quit && self.asks_before_closing_all() {
             // `first_dirty` counts text typed into a field as an unsaved change.
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.close_request = Some(CloseRequest::Quit);

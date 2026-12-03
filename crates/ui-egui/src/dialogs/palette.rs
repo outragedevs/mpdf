@@ -2,7 +2,7 @@
 //! catalogue, with a fuzzy-ish substring match.
 
 use egui::{Align2, CornerRadius, Rect, Sense, Stroke, vec2};
-use pdfcraft_engine::catalog::{Availability, TOOL_GROUPS};
+use pdfcraft_engine::catalog::TOOL_GROUPS;
 
 use crate::theme::{self, Tokens};
 use crate::{PdfCraftApp, icons};
@@ -77,39 +77,13 @@ pub fn show(app: &mut PdfCraftApp, ctx: &egui::Context) {
             ));
         }
     }
+    // The tool groups; their entries are all registered commands, listed above.
     for g in TOOL_GROUPS {
         if let Some(s) = score(tl!(g.label), &q).or_else(|| score(g.label, &q)) {
             hits.push((
                 s,
-                Hit {
-                    group: Some(g.id),
-                    label: tl!(g.label).to_string(),
-                    detail: tl!("Tool").into(),
-                    icon: g.icon,
-                    command: None,
-                    ready: g.availability == Availability::Ready,
-                },
+                Hit { group: Some(g.id), label: tl!(g.label).to_string(), detail: tl!("Tool").into(), icon: g.icon, command: None, ready: true },
             ));
-        }
-        for sec in g.sections {
-            for i in sec.items {
-                if pdfcraft_engine::commands::command(i.command).is_some() {
-                    continue; // listed above as a command
-                }
-                if let Some(s) = score(tl!(i.label), &q).or_else(|| score(i.label, &q)).or_else(|| score(i.command, &q).map(|s| s + 50)) {
-                    hits.push((
-                        s + 1,
-                        Hit {
-                            group: Some(g.id),
-                            label: tl!(i.label).to_string(),
-                            detail: tl!(g.label).into(),
-                            icon: i.icon,
-                            command: Some(i.command),
-                            ready: i.availability == Availability::Ready,
-                        },
-                    ));
-                }
-            }
         }
     }
     hits.sort_by_key(|(s, h)| (*s, !h.ready));

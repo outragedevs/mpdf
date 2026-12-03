@@ -1855,7 +1855,7 @@ $host.gotoURL("https://example.org")"#,
         // A thrown value is the error message: cut like one.
         let e = run("throw Space(100000)").error.unwrap();
         assert!(e.chars().count() <= 4_097, "{}", e.len());
-        // Copying and comparing long strings costs steps, so it ends without a clock (wasm).
+        // Copying and comparing long strings costs steps, so it ends without a clock.
         let e = run("var s = Space(1000000)\nfor i = 1 upto 3000 do s endfor").error;
         assert!(e.is_some_and(|e| e.contains("too long")));
         let e = run("var s = Space(1000000)\nfor i = 1 upto 3000 do s == \"x\" endfor").error;
@@ -2007,7 +2007,7 @@ $host.gotoURL("https://example.org")"#,
     fn assert_hostile_small_stack_is_safe() {
         let ev = XfaEvent { activity: "calculate".into(), target: "form1[0].page1[0].total[0]".into(), ..Default::default() };
         let doc = XfaDoc::default();
-        // On a small stack (the wasm build's), the limits stop the script before the stack does.
+        // On a small stack, the limits stop the script before the stack does.
         let small = std::thread::Builder::new()
             .stack_size(1 << 20)
             .spawn(move || {
@@ -3006,7 +3006,6 @@ fn open_doc_queues_a_request_for_the_current_documents_folder_only() {
 
 /// A popup menu with no items answers null without asking, so the next menu still gets its own
 /// answer, and empty menus count toward the prompt limit (#2081).
-#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn an_empty_popup_menu_answers_null_without_asking() {
     let job = |script: &str| crate::session::Job {

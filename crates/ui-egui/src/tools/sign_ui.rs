@@ -2,8 +2,6 @@
 //! click an empty signature field), the Sign with a Digital ID / Configure New Digital ID /
 //! Sign as dialogs, the Signatures panel, and the signature message bar.
 
-#[cfg(not(target_arch = "wasm32"))]
-use crate::file_filter::AddFilterAnyCase as _;
 use std::path::PathBuf;
 
 use egui::{Align, Color32, CornerRadius, Layout, Pos2, Rect, Stroke, vec2};
@@ -348,7 +346,6 @@ impl PdfCraftApp {
     /// back. Called every frame.
     pub(crate) fn settle_presign(&mut self) {
         let Some((doc, depth)) = self.presign else { return };
-        #[cfg(not(target_arch = "wasm32"))]
         if self.pickers.pending() {
             return;
         }
@@ -535,7 +532,6 @@ impl PdfCraftApp {
         // Signing saves, as in Acrobat: choose where (a cancelled save cancels signing). The
         // document is signed once the user has chosen.
         let name = self.session.get(doc_id).map(|d| d.name.clone()).unwrap_or_default();
-        #[cfg(not(target_arch = "wasm32"))]
         let folder = self.session.get(doc_id).and_then(|d| d.path.clone());
         let stem = name.trim_end_matches(".pdf").trim_end_matches(".PDF").to_string();
         let sign_and_save = move |app: &mut Self, path: PathBuf| -> Result<(), String> {
@@ -561,7 +557,6 @@ impl PdfCraftApp {
                 return Err(format!("Could not save: {e}"));
             }
             // Our own write is not a change on disk to reload (#431).
-            #[cfg(not(target_arch = "wasm32"))]
             app.watch.known_now(doc_id, &path.to_string_lossy());
             app.session.mark_signed(doc_id, signed, Some(path.to_string_lossy().into_owned())).map_err(|e| e.to_string())?;
             // Then its postSign scripts; what they change is a change after signing, to save.
@@ -584,9 +579,8 @@ impl PdfCraftApp {
         };
         match self.save_override.clone() {
             Some(p) => sign_and_save(self, PathBuf::from(p)),
-            #[cfg(not(target_arch = "wasm32"))]
             None => {
-                let dialog = rfd::AsyncFileDialog::new().add_filter_any_case("PDF", &["pdf"]).set_file_name(format!("{stem}_signed.pdf"));
+                let dialog = rfd::AsyncFileDialog::new().add_filter("PDF", &["pdf"]).set_file_name(format!("{stem}_signed.pdf"));
                 let dialog = crate::editing::in_document_folder(dialog, folder.as_deref());
                 // The signature's page, rectangle and field refer to the document as it is now:
                 // the pick is dropped (with a notice) if it is edited or switched away from
@@ -601,11 +595,6 @@ impl PdfCraftApp {
                 });
                 if asked { Ok(()) } else { Err(String::new()) }
             }
-            #[cfg(target_arch = "wasm32")]
-            None => {
-                let _ = (stem, sign_and_save);
-                Err(String::new())
-            }
         }
     }
 
@@ -615,12 +604,22 @@ impl PdfCraftApp {
     }
 
     /// Sign as ▸ Choose image…: answered only into the signing dialog that asked.
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn pick_sign_graphic_image(&mut self) {
         let epoch = self.dialog_epoch();
-        let dialog = rfd::AsyncFileDialog::new().add_filter_any_case(tl!("Image"), &["png", "jpg", "jpeg"]);
+        let dialog = rfd::AsyncFileDialog::new().add_filter(tl!("Image"), &["png", "jpg", "jpeg"]);
         self.ask_one(crate::pickers::Ask::File(dialog), None, move |app, path| {
             if app.dialog_epoch() != epoch || app.dialog != Some(crate::Dialog::Sign) {
+                return;
+            }
+            if app.refuse_removed_signature_image_file(&path) {
+                // The refused replacement leaves no image chosen: the previous one is not signed
+                // with by mistake once the notice is gone; the name stands in, as shown.
+                if let Some(d) = app.sign_draft.as_mut() {
+                    d.image = None;
+                    if matches!(d.graphic, SignGraphic::Image(_)) {
+                        d.graphic = SignGraphic::Name;
+                    }
+                }
                 return;
             }
             // Scanned paper becomes transparent, as for Fill & Sign image signatures.
@@ -782,6 +781,29 @@ impl PdfCraftApp {
 mod tests {
     use super::*;
 
+    /// Sign ▸ Choose image… refuses a GIF (a format mPDF removed) by its bytes, whatever its
+    /// name, in the interface language, and leaves no image chosen: not the one chosen before.
+    #[test]
+    fn the_signing_graphic_refuses_a_removed_image_format() {
+        let gif = scratch().join("seal.png");
+        std::fs::write(&gif, b"GIF89a\x01\x00\x01\x00\x80\x00\x00").unwrap();
+        let mut app = PdfCraftApp::new();
+        app.set_option("language", "en").unwrap();
+        app.open_bytes("doc.pdf", None, include_bytes!("../../tests/data/form.pdf").to_vec()).unwrap();
+        app.start_signing(0, Some([10.0, 10.0, 110.0, 60.0]), None, None);
+        let img = craft_image_codecs::Image::from_u8(12, 4, craft_image_codecs::ChannelLayout::Rgba, [20, 30, 40, 255].repeat(48)).unwrap();
+        let png = craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap();
+        let before = SignatureImage::from_bytes(&png).unwrap();
+        let d = app.sign_draft.as_mut().unwrap();
+        (d.image, d.graphic) = (Some(before.clone()), SignGraphic::Image(before));
+        app.pick_override = Some(vec![gif.to_string_lossy().into_owned()]);
+        app.pick_sign_graphic_image();
+        app.process_picked();
+        assert_eq!(app.toast.as_ref().map(|t| t.0.as_str()), Some("seal.png: use a PNG or JPEG image"));
+        let d = app.sign_draft.as_ref().expect("still signing");
+        assert!(d.image.is_none() && d.graphic == SignGraphic::Name, "the image chosen before is gone");
+    }
+
     /// A fresh folder per call: tests run in parallel.
     fn scratch() -> PathBuf {
         static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -858,17 +880,6 @@ mod tests {
             let said = status_captions(lang);
             assert_eq!(said != english, whole, "{}: {said:?}", lang.code());
         }
-    }
-
-    #[test]
-    fn status_captions_reach_the_sign_crate_in_logical_order() {
-        // The sign crate receives the catalogue's logical order and shapes the words itself, so
-        // they are never reversed a second time.
-        if !crate::i18n::needs_catalogs() {
-            return;
-        }
-        let ar = status_captions(crate::i18n::Lang::from_code("ar").unwrap());
-        assert_eq!([ar.valid.as_str(), ar.unknown.as_str(), ar.invalid.as_str()], ["التوقيع صالح", "الصلاحية غير معروفة", "التوقيع غير صالح"]);
     }
 
     #[test]
@@ -973,7 +984,7 @@ mod tests {
         assert_eq!(appearance_labels(Lang::EN), (english.clone(), false));
         // Latin-script catalogs the signature's font can draw: stamped in the language once every
         // label is translated there.
-        for code in ["de", "es", "fr", "it", "pt-br", "pl", "tr", "sl", "hu"] {
+        for code in ["de", "pl"] {
             let lang = Lang::from_code(code).unwrap();
             if !english.fields().into_iter().all(|(_, source)| has(lang, source)) {
                 continue;
@@ -983,9 +994,6 @@ mod tests {
             for ((field, ours), (_, source)) in labels.fields().into_iter().zip(english.fields()) {
                 assert_eq!(ours, tr(lang, source), "{code}: {field}");
             }
-        }
-        for code in ["zh-hans", "zh-hant", "ja", "ru", "uk", "bg", "kk", "el", "te", "cs", "lt", "ar"] {
-            assert_eq!(appearance_labels(Lang::from_code(code).unwrap()), (english.clone(), true), "{code}");
         }
         for lang in Lang::all() {
             let (labels, in_english) = appearance_labels(lang);

@@ -12,13 +12,12 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DIR="$ROOT/assets/app-icon"
 SVG="$DIR/pdfcraft.svg"
-ID="ai.storyteller.pdfcraft"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
 command -v resvg >/dev/null || { echo "error: resvg not found (brew install resvg)" >&2; exit 1; }
 
-# The master is a full-bleed 512 tile (rx=112): right for Windows and Linux. macOS icons follow
+# The master is a full-bleed 512 tile (rx=112): right for Windows. macOS icons follow
 # Apple's grid instead: an 824 px body centred on a transparent 1024 canvas.
 MAC="$TMP/macos.svg"
 {
@@ -35,13 +34,8 @@ render() {
 # 1024 px PNG on Apple's grid (also the runtime Dock icon on macOS, see apps/pdfcraft/src/main.rs).
 render "$MAC" 1024 "$DIR/pdfcraft-1024.png"
 
-# Linux hicolor theme (full bleed; hicolor/256x256 is also the runtime icon on Windows and Linux).
-for s in 16 24 32 48 64 128 256 512; do
-  mkdir -p "$DIR/hicolor/${s}x${s}/apps"
-  render "$SVG" "$s" "$DIR/hicolor/${s}x${s}/apps/$ID.png"
-done
-mkdir -p "$DIR/hicolor/scalable/apps"
-cp "$SVG" "$DIR/hicolor/scalable/apps/$ID.svg"
+# 256 px full bleed: the runtime window icon on Windows.
+render "$SVG" 256 "$DIR/pdfcraft-256.png"
 
 # Windows .ico: PNG-compressed entries, 16-256 px. The document icon has its own resource
 # in pdfcraft.exe; the app icon remains the first/default icon.

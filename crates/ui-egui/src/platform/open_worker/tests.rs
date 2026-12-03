@@ -1003,54 +1003,132 @@ fn a_password_prompt_keeps_a_place_in_the_open_queue_for_its_retry() {
     assert!(app.password_retry.is_some());
 }
 
-/// A Word document built from the synthetic fixture (PdfCraft's own Word export).
-#[allow(clippy::expect_used)]
-fn synthetic_docx() -> Vec<u8> {
-    let mut session = pdfcraft_engine::Session::new();
-    let id = session.open("source.pdf", None, Arc::new(fixture(1)), None).expect("open the fixture");
-    session.get(id).expect("the fixture").export_office(pdfcraft_engine::compare::OfficeFormat::Docx)
+#[test]
+fn the_open_picker_defaults_to_pdf_and_offers_images_text_and_all_files() {
+    let filters = PdfCraftApp::open_filters();
+    let names: Vec<&str> = filters.iter().map(|(name, _)| name.as_str()).collect();
+    #[cfg(not(target_os = "macos"))]
+    assert_eq!(names, ["PDF", "Images", "Text", "All files"]);
+    #[cfg(target_os = "macos")]
+    assert_eq!(names, ["PDF", "Images", "Text"]);
+    let extensions = |name: &str| filters.iter().find(|(n, _)| n == name).map(|(_, e)| e.clone()).unwrap_or_default();
+    assert_eq!(extensions("PDF"), ["pdf"]);
+    assert_eq!(extensions("Images"), pdfcraft_engine::IMAGE_EXTENSIONS);
+    assert_eq!(extensions("Text"), pdfcraft_engine::TEXT_EXTENSIONS);
 }
 
-/// File ▸ Open of a Word document: LibreOffice runs on the open worker, never on the frame
-/// thread, and the result opens as a new, unsaved PDF. Without LibreOffice the user is
-/// told it is needed, rather than that the file is a broken PDF.
+/// File ▸ Open of a PDF with a PCX-like prefix and its header past the first kilobyte opens it:
+/// the reader recovers it, so it isn't refused as a PCX.
 #[test]
 #[allow(clippy::expect_used)]
-fn file_open_converts_an_office_document_on_the_worker() {
+fn file_open_opens_a_pdf_with_a_pcx_like_prefix_and_a_late_header() {
+    let mut bytes = vec![0x0A, 5, 1, 4];
+    bytes.resize(pdfcraft_engine::PDF_HEADER_SEARCH + 512, 0);
+    bytes.extend_from_slice(&fixture(1));
     let mut harness = tool_open_harness();
     let held = HeldToolOpen::install(&mut harness);
-    let file = tool_open_file("office", "docx", &synthetic_docx());
+    let file = tool_open_file("pcx-prefixed", "pdf", &bytes);
     harness.state_mut().pick_override = Some(vec![file.0.to_string_lossy().into_owned()]);
     harness.state_mut().run_command("file.open");
     harness.run_steps(2);
     held.wait_started();
-    assert!(harness.state().views.is_empty(), "nothing opens before the conversion finishes");
-    // An installed LibreOffice takes seconds; it is stopped after 120 s.
-    held.complete_within(&mut harness, Duration::from_secs(150));
+    held.complete(&mut harness);
     let app = harness.state();
-    assert!(app.pending_opens.is_empty());
-    if let Some(view) = app.views.first() {
-        let doc = app.session.get(view.id).expect("the converted document");
-        // Named after the Word file: `<stem>.docx` opens as `<stem>.pdf`.
-        assert_eq!(doc.name, format!("pdfcraft-open-tool-{}-office.pdf", std::process::id()));
-        assert!(doc.path.is_none(), "the converted PDF is new and unsaved, not the .docx on disk");
-    } else {
-        let message = app.toast.as_ref().map(|(message, _)| message.clone()).unwrap_or_default();
-        assert!(message.contains("LibreOffice, which isn't installed"), "the failure names the missing dependency: {message}");
+    assert_eq!(app.views.len(), 1, "it opens: {:?}", app.toast);
+}
+
+/// File ▸ Open of a password-protected PDF whose bytes before its header look like a GIF asks
+/// for the password, as for any protected PDF, and the right password opens it: it is not
+/// refused as a removed image format.
+#[test]
+#[allow(clippy::expect_used)]
+fn file_open_asks_the_password_of_a_protected_pdf_that_starts_like_a_gif() {
+    let mut bytes = b"GIF89a\n".to_vec();
+    bytes.extend_from_slice(&encrypted_tool_fixture());
+    let mut harness = tool_open_harness();
+    let held = HeldToolOpen::install(&mut harness);
+    let file = tool_open_file("gif-prefixed-secret", "pdf", &bytes);
+    harness.state_mut().pick_override = Some(vec![file.0.to_string_lossy().into_owned()]);
+    harness.state_mut().run_command("file.open");
+    harness.run_steps(2);
+    held.wait_started();
+    held.complete(&mut harness);
+    assert!(harness.state().password_prompt.is_some(), "the password is asked for: {:?}", harness.state().toast);
+    assert!(harness.state().views.is_empty());
+    harness.state_mut().submit_password(Some("tool-password".into()));
+    held.wait_started();
+    held.complete(&mut harness);
+    let app = harness.state();
+    assert!(app.password_prompt.is_none() && app.pending_opens.is_empty(), "{:?}", app.toast);
+    assert_eq!(app.views.len(), 1, "the right password opens it");
+}
+
+/// The worker classifies a file once and hands the interface its answer: an image or text file
+/// as such, and a format mPDF removed (a GIF with "%PDF-" in a comment, which only opening tells
+/// from a PDF, and a Word file) as removed, naming which, so the interface thread never reads
+/// those bytes again to decide what they are.
+#[test]
+#[allow(clippy::expect_used, clippy::panic)]
+fn the_worker_classifies_once_and_names_a_removed_format() {
+    let worker = open_worker::OpenWorker::new(None).expect("worker");
+    let context = pdfcraft_engine::Session::new().open_context();
+    let mut gif = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff!\xfe\x0e%PDF-1.7 note\x00".to_vec();
+    gif.extend_from_slice(b",\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02D\x01\x00;");
+    for (token, name, bytes, expected) in [
+        (1, "seal.pdf", gif, Some(pdfcraft_engine::RemovedFormat::Image)),
+        (2, "Report.docx", b"PK\x03\x04 not really a package".to_vec(), Some(pdfcraft_engine::RemovedFormat::Office)),
+        (3, "notes.txt", b"plain words".to_vec(), None),
+        (
+            4,
+            "scan.pdf",
+            {
+                let mut pcx = vec![0x0A, 5, 1, 4];
+                pcx.resize(2048, 0);
+                pcx
+            },
+            Some(pdfcraft_engine::RemovedFormat::Image),
+        ),
+    ] {
+        let reply = worker.submit(token, context.clone(), name.into(), None, None, open_worker::Input::Bytes(Arc::new(bytes))).expect("submit");
+        let kind = reply.recv_timeout(Duration::from_secs(10)).expect("an answer").kind;
+        match (kind, expected) {
+            (open_worker::ResultKind::Removed(format), Some(expected)) => assert_eq!(format, expected, "{name}"),
+            (open_worker::ResultKind::Conversion(_, kind), None) => assert_eq!(kind, pdfcraft_engine::SourceKind::Text, "{name}"),
+            _ => panic!("{name}: not classified as expected"),
+        }
     }
 }
 
+/// File ▸ Open of a format mPDF removed (a Word file, a GIF) says the type can't be converted, as
+/// Insert and Combine do, rather than that it is a broken PDF; a file with a PDF header still
+/// goes to the PDF reader whatever its name.
 #[test]
-fn the_open_picker_defaults_to_pdf_and_offers_images_office_text_and_all_files() {
-    let filters = PdfCraftApp::open_filters();
-    let names: Vec<&str> = filters.iter().map(|(name, _)| name.as_str()).collect();
-    #[cfg(not(target_os = "macos"))]
-    assert_eq!(names, ["PDF", "Images", "Office documents", "Text", "All files"]);
-    #[cfg(target_os = "macos")]
-    assert_eq!(names, ["PDF", "Images", "Office documents", "Text"]);
-    let extensions = |name: &str| filters.iter().find(|(n, _)| n == name).map(|(_, e)| e.clone()).unwrap_or_default();
-    assert_eq!(extensions("PDF"), ["pdf"]);
-    assert_eq!(extensions("Images"), pdfcraft_engine::IMAGE_EXTENSIONS);
-    assert!(["doc", "docx", "xls", "xlsx", "ppt", "pptx", "odt", "rtf"].iter().all(|e| extensions("Office documents").contains(e)));
-    assert_eq!(extensions("Text"), pdfcraft_engine::TEXT_EXTENSIONS);
+fn file_open_refuses_removed_formats_as_unconvertible() {
+    let says = "this file type can't be converted; use a PDF, a PNG, JPEG, TIFF or BMP image, or a .txt file";
+    for (case, extension, bytes, refused) in [
+        ("word", "docx", b"PK\x03\x04 not really a package".to_vec(), true),
+        ("gif", "gif", b"GIF89a\x01\x00\x01\x00".to_vec(), true),
+        ("gif-as-text", "txt", b"GIF87a\x01\x00\x01\x00".to_vec(), true),
+        ("gif-with-a-pdf-comment", "pdf", b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff!\xfe\x0e%PDF-1.7 note\x00;".to_vec(), true),
+        ("pdf-as-word", "docx", b"%PDF-1.7\nnot a PDF object graph".to_vec(), false),
+    ] {
+        let mut harness = tool_open_harness();
+        let held = HeldToolOpen::install(&mut harness);
+        let file = tool_open_file(case, extension, &bytes);
+        harness.state_mut().pick_override = Some(vec![file.0.to_string_lossy().into_owned()]);
+        harness.state_mut().run_command("file.open");
+        harness.run_steps(2);
+        held.wait_started();
+        held.complete(&mut harness);
+        let app = harness.state();
+        assert!(app.views.is_empty(), "{case}: nothing opens");
+        let message = app.toast.as_ref().map(|(m, _)| m.clone()).unwrap_or_default();
+        assert!(message.starts_with("Couldn't open "), "{case}: {message}");
+        assert_eq!(message.contains(says), refused, "{case}: {message}");
+    }
+    // Opened directly (drag and drop, startup) the same files are refused the same way.
+    let mut app = PdfCraftApp::new();
+    assert_eq!(app.open_bytes("Report.docx", None, b"PK\x03\x04".to_vec()), Err(says.to_string()));
+    assert_eq!(app.open_bytes("scan.gif", None, b"GIF89a\x01\x00".to_vec()), Err(says.to_string()));
+    assert!(app.views.is_empty());
 }

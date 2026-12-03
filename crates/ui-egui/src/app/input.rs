@@ -1,5 +1,4 @@
 use super::{GridDrop, GridFile, PdfCraftApp};
-#[cfg(not(target_arch = "wasm32"))]
 use super::{OpenRequest, open_worker};
 
 /// Read a file dropped on a page grid (see [`GridFile`]).
@@ -12,7 +11,6 @@ fn read_grid_file((name, source): GridFile) -> Result<(String, Vec<u8>), (String
 }
 
 impl PdfCraftApp {
-    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn open_dropped(&mut self, f: egui::DroppedFileHandle, _ctx: &egui::Context) {
         let p = f.path().to_string_lossy().into_owned();
         if !p.is_empty() && f.path().is_absolute() {
@@ -52,7 +50,6 @@ impl PdfCraftApp {
     }
 
     /// The document whose Pages panel is under the pointer and may take pages, if any.
-    #[cfg(not(target_arch = "wasm32"))]
     fn panel_target(&self, ctx: &egui::Context) -> Option<pdfcraft_engine::DocId> {
         let view = self.active.and_then(|i| self.views.get(i))?;
         let pointer = ctx.input(|i| i.pointer.hover_pos())?;
@@ -63,7 +60,6 @@ impl PdfCraftApp {
     /// Files dropped on the Pages panel, or while the page grid shows, are inserted into the
     /// document rather than opened: they are kept until [`Self::finish_grid_drop`] knows the
     /// gap. Returns the files not taken.
-    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn drop_on_grid(&mut self, dropped: Vec<egui::DroppedFileHandle>, ctx: &egui::Context) -> Vec<egui::DroppedFileHandle> {
         if dropped.is_empty() {
             return dropped;
@@ -90,7 +86,7 @@ impl PdfCraftApp {
             // Where there is no telling where the pointer is during the drag, its place arrives
             // with the first move after the drop.
             ctx.request_repaint();
-            self.grid_drop = Some(GridDrop { doc: id, panel, files, deadline: web_time::Instant::now() + std::time::Duration::from_secs(1) });
+            self.grid_drop = Some(GridDrop { doc: id, panel, files, deadline: std::time::Instant::now() + std::time::Duration::from_secs(1) });
         }
         Vec::new()
     }
@@ -114,53 +110,12 @@ impl PdfCraftApp {
         let Some(view) = self.active.and_then(|i| self.views.get_mut(i)) else { return };
         let gap = match if panel { view.panel_gap } else { view.grid_gap } {
             Some(gap) => gap,
-            None if web_time::Instant::now() >= deadline => usize::MAX,
+            None if std::time::Instant::now() >= deadline => usize::MAX,
             None => return ctx.request_repaint(),
         };
         view.insert_at = Some(gap);
         if let Some(drop) = self.grid_drop.take() {
             self.insert_each(drop.files.into_iter().map(read_grid_file));
         }
-    }
-
-    /// Browsers read dropped files asynchronously; the bytes land in `inbox` and open next frame.
-    #[cfg(target_arch = "wasm32")]
-    pub(super) fn open_dropped(&mut self, f: egui::DroppedFileHandle, ctx: &egui::Context) {
-        self.startup_superseded = true;
-        let inbox = self.inbox.clone();
-        let ctx = ctx.clone();
-        let read = WebRead::start(&self.web_reads);
-        wasm_bindgen_futures::spawn_local(async move {
-            let _read = read;
-            let name = crate::files::dropped_name(&f);
-            if let Ok(bytes) = f.bytes_async().await
-                && let Ok(mut q) = inbox.lock()
-            {
-                q.push((name, bytes));
-                ctx.request_repaint();
-            }
-        });
-    }
-}
-
-/// One browser file read counted in `PdfCraftApp::web_reads` for as long as it lives, so the
-/// count falls however the read ends.
-#[cfg(target_arch = "wasm32")]
-pub(super) struct WebRead(std::sync::Arc<std::sync::atomic::AtomicUsize>);
-
-#[cfg(target_arch = "wasm32")]
-impl WebRead {
-    /// Count a read starting in `reads`.
-    pub(super) fn start(reads: &std::sync::Arc<std::sync::atomic::AtomicUsize>) -> Self {
-        reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Self(reads.clone())
-    }
-}
-
-#[cfg(target_arch = "wasm32")]
-impl Drop for WebRead {
-    /// The read is over, whether its file arrived or not.
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
     }
 }

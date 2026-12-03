@@ -58,15 +58,3 @@ fn a_cpu_override_naming_a_missing_feature_does_not_stop_the_app() {
     assert!(out.status.success(), "{:?} {}", out.status, String::from_utf8_lossy(&out.stderr));
     assert!(String::from_utf8_lossy(&out.stdout).starts_with("mpdf "), "{}", String::from_utf8_lossy(&out.stdout));
 }
-
-/// A standard output that can't be written (here a full device) ends the run normally: `println!`
-/// would panic and exit 101.
-#[cfg(target_os = "linux")]
-#[test]
-fn help_and_version_survive_an_unwritable_stdout() {
-    for flag in ["--help", "--version"] {
-        let full = std::fs::OpenOptions::new().write(true).open("/dev/full").unwrap();
-        let out = run(&[flag], Stdio::from(full));
-        assert!(out.status.success(), "{flag}: {:?} {}", out.status, String::from_utf8_lossy(&out.stderr));
-    }
-}

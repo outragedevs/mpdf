@@ -1074,8 +1074,7 @@ fn save_prompt_stays_inside_the_screen_for_a_long_filename() {
 #[test]
 fn save_prompt_fits_the_smallest_window_whatever_the_name() {
     // Issue #236: wrapping (#161) kept the prompt narrow, but a long enough name still grew it
-    // taller than the window and pushed the buttons off-screen. On the web a `?file=` URL names
-    // the document, so the name has no length limit. Long names now give way in the middle.
+    // taller than the window and pushed the buttons off-screen. Long names now give way in the middle.
     let names = [
         format!("{}.pdf", "a".repeat(400)),
         format!("{}.pdf", "Quarterly_Report_FY2026_Final_v3_".repeat(12)),
@@ -1259,7 +1258,10 @@ fn a_custom_property_whose_name_the_tools_refuse_is_listed_and_left_alone() {
         "/Root 1 0 R >>\nstartxref",
         "/Root 1 0 R /Info << /Client#20name (Acme) /Project#20 (Padded) /Dept#E9 (Sales) /Project (Apollo) /Revision 4 >> >>\nstartxref",
     );
-    let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_eframe(move |_cc| {
+    // U+FFFD is shown as it is, and the embedded interface faces have no glyph for it (mPDF reads
+    // no font installed on the machine; a craft-fonts build may have one): it may draw as a box,
+    // which this test allows. The listing and the buttons are what it checks.
+    let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).allow_missing_glyphs().build_eframe(move |_cc| {
         let mut app = PdfCraftApp::new();
         app.set_option("language", "en").unwrap();
         app.open_bytes("doc.pdf", None, pdf.into_bytes()).expect("fixture opens");
@@ -2139,6 +2141,38 @@ fn plus_between_pages_inserts_picked_files_there_in_order() {
     h.state_mut().use_files(pdfcraft_ui_egui::FilePurpose::InsertPages, vec![("archive.zip".into(), b"PK\x03\x04".to_vec())]);
     h.run_steps(2);
     assert_eq!(texts_of(h.state(), 0), before);
+}
+
+/// Combine and Insert say why a file of a type mPDF doesn't convert can't be used in the
+/// interface language.
+#[test]
+fn an_unconvertible_file_is_explained_in_german() {
+    // In English everywhere: the Insert notice says it as the engine does.
+    let mut h = harness(1, |_| {});
+    h.state_mut().use_files(pdfcraft_ui_egui::FilePurpose::InsertPages, vec![("archive.zip".into(), b"PK\x03\x04".to_vec())]);
+    h.run_steps(2);
+    let notice = h.state().toast.clone().expect("a notice").0;
+    assert_eq!(notice, "Couldn't use archive.zip: this file type can't be converted; use a PDF, a PNG, JPEG, TIFF or BMP image, or a .txt file");
+    if crate::support::skip_without_catalogs("an_unconvertible_file_is_explained_in_german") {
+        return;
+    }
+    let mut h = combine_of(&[("one.pdf", 2)]);
+    h.state_mut().set_option("language", "de").unwrap();
+    // The language applies from the next frame on.
+    h.run_steps(1);
+    h.state_mut().use_files(pdfcraft_ui_egui::FilePurpose::Combine, vec![("archive.zip".to_string(), b"PK\x03\x04".to_vec())]);
+    h.run_steps(3);
+    let why = h.state().combine_draft[1].problem.clone().expect("why it can't be combined");
+    assert!(why.contains("dieser Dateityp lässt sich nicht umwandeln"), "{why}");
+
+    let mut h = harness(1, |app| app.set_option("language", "de").unwrap());
+    h.state_mut().use_files(pdfcraft_ui_egui::FilePurpose::InsertPages, vec![("archive.zip".into(), b"PK\x03\x04".to_vec())]);
+    h.run_steps(2);
+    let notice = h.state().toast.clone().expect("a notice").0;
+    assert_eq!(
+        notice,
+        "archive.zip konnte nicht verwendet werden: dieser Dateityp lässt sich nicht umwandeln; verwenden Sie ein PDF, ein PNG-, JPEG-, TIFF- oder BMP-Bild oder eine .txt-Datei"
+    );
 }
 
 /// A file dropped on the window, as the windowing layer hands it over.
@@ -3151,7 +3185,7 @@ fn copying_out_of_a_document_honours_its_security() {
     let mut h = open("pw");
     assert!(!copy(&mut h), "⌘C copies nothing");
     assert_eq!(h.state().toast.as_ref().map(|t| t.0.as_str()), refused);
-    for command in ["edit.snapshot", "export.image", "export.text", "export.docx", "export.pptx", "export.html", "export.rtf", "export.all_images"] {
+    for command in ["edit.snapshot", "export.image", "export.text", "export.docx", "export.rtf", "export.all_images"] {
         h.state_mut().toast = None;
         assert!(!h.state_mut().execute(command), "{command} is refused");
         assert_eq!(h.state().toast.as_ref().map(|t| t.0.as_str()), refused, "{command} says why");
@@ -3351,8 +3385,7 @@ fn copy_drag(h: &mut Harness<'static, PdfCraftApp>, from: egui::Pos2, to: egui::
 }
 
 /// The copy modifier of the OS the app reports: Option on macOS, Ctrl elsewhere. That is the OS
-/// the gesture itself reads, so a Mac browser — a wasm build, where `cfg!(target_os = "macos")` is
-/// false — is covered by asking the context rather than the target.
+/// the gesture itself reads, so the context is asked rather than the target.
 fn copy_modifiers(h: &Harness<'static, PdfCraftApp>) -> Modifiers {
     if h.ctx.os() == egui::os::OperatingSystem::Mac { Modifiers::ALT } else { Modifiers::CTRL }
 }
@@ -3390,9 +3423,8 @@ fn dragging_with_the_copy_modifier_copies_the_pages_into_the_gap() {
     assert_eq!(sel, vec![3], "the copy is selected");
 }
 
-/// macOS is not only `cfg!(target_os = "macos")`: the wasm build runs in a Mac browser, where the
-/// cfg is false but the context says Mac. The gesture must follow the context, or Option-drag
-/// there moves the pages instead of copying them (#3092 review).
+/// The gesture follows the OS the context reports, or Option-drag on a Mac moves the pages
+/// instead of copying them (#3092 review).
 #[test]
 fn option_copies_and_ctrl_moves_when_the_context_reports_macos() {
     let grab = |h: &Harness<'static, PdfCraftApp>, label: &str| h.get_by_label(label).rect();
@@ -6397,27 +6429,6 @@ fn the_delete_key_deletes_pages_picked_in_the_pages_panel_but_never_every_page()
 }
 
 #[test]
-fn host_dirty_hears_when_unsaved_work_appears_and_goes() {
-    let reports = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    let sink = reports.clone();
-    let mut h = harness(2, move |app| {
-        app.set_option("organize", "on").unwrap();
-        app.host_dirty = Some(Box::new(move |dirty| sink.lock().unwrap().push(dirty)));
-    });
-    assert_eq!(reports.lock().unwrap().last(), Some(&false), "a freshly opened document has nothing unsaved");
-    h.get_by_label("Rotate clockwise").click();
-    h.run_steps(3);
-    assert_eq!(reports.lock().unwrap().last(), Some(&true), "an edit is unsaved work");
-
-    let out = temp_path("host-dirty.pdf");
-    h.state_mut().save_override = Some(out.to_string_lossy().into_owned());
-    h.key_press_modifiers(Modifiers::COMMAND, Key::S);
-    h.run_steps(3);
-    assert_eq!(reports.lock().unwrap().last(), Some(&false), "saving clears it");
-    let _ = std::fs::remove_file(out);
-}
-
-#[test]
 fn one_editor_contains_mixed_styles_and_visual_rows() {
     let _gpu = gpu();
     let bytes = source_font_fixture_with_text(
@@ -8465,7 +8476,6 @@ fn dragging_the_rotate_knob_past_the_page_edge_turns_the_picture() {
 fn organize_panel_comes_with_the_grid_and_closes_it() {
     let mut h = organize(3);
     h.get_by_label("Insert");
-    h.get_by_label("Bates numbering");
     h.get_by_label("Page properties");
     h.get_by_label("Close panel").click();
     h.run_steps(3);
@@ -9660,137 +9670,6 @@ fn test_cropped_image_selection_and_bounding_box() {
     click_at(&mut h, corner);
     h.run_steps(2);
     assert!(h.state().views[0].picked_image.is_none(), "clicking cropped-away region must not hit-test or select the image");
-}
-
-/// Print production ▸ Add printer marks: the dialog adds removable marks around
-/// the trim box, widening the page to make room; Remove printer marks takes them off.
-#[test]
-fn printer_marks_are_added_from_the_dialog_and_removed() {
-    let mut h = harness(2, |_| {});
-    let id = h.state().views[0].id;
-    let before = h.state().session.get(id).unwrap().info.pages[0].width;
-    assert!(h.state_mut().execute("prepress.marks"));
-    h.run_steps(2);
-    assert_eq!(h.state().dialog, Some(Dialog::PrinterMarks));
-    h.get_by_label("All marks");
-    h.get_by_label("Add").click();
-    h.run_steps(3);
-    let doc = h.state().session.get(id).unwrap();
-    assert_eq!(doc.can_undo(), Some("Add printer marks"));
-    assert!(doc.marks().contains(&pdfcraft_engine::MarkKind::PrinterMarks));
-    // No trim box: the whole page is the trim box, so the page grew 36 pt a side for the marks.
-    assert!((doc.info.pages[0].width - (before + 72.0)).abs() < 0.5, "{} → {}", before, doc.info.pages[0].width);
-    assert_eq!(h.state().toast.clone().unwrap().0, "Printer marks added");
-    assert!(h.state_mut().execute("prepress.marks.remove"));
-    h.run_steps(3);
-    let doc = h.state().session.get(id).unwrap();
-    assert!(!doc.marks().contains(&pdfcraft_engine::MarkKind::PrinterMarks));
-    assert_eq!(doc.can_undo(), Some("Remove printer marks"));
-}
-
-/// Print production ▸ Convert colours: the dialog converts the page's colours
-/// and says how many; with nothing to convert it says so and changes nothing.
-#[test]
-fn convert_colours_from_the_dialog() {
-    let mut doc = pdfcraft_cos::Document::open(std::sync::Arc::new(fixture(1))).unwrap();
-    let page = pdfcraft_model::pages(&doc).remove(0);
-    let cs = doc.add(pdfcraft_cos::Object::Stream(pdfcraft_cos::Stream::flate(
-        pdfcraft_cos::Dict::new(),
-        b"1 0 0 rg 10 10 50 50 re f 0 0 1 RG 0 0 m 100 100 l S",
-    )));
-    doc.update_dict(page.obj, |d| d.set(b"Contents".to_vec(), pdfcraft_cos::Object::Ref(cs))).unwrap();
-    let bytes = pdfcraft_cos::write_full(&doc, &Default::default()).unwrap();
-    let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_eframe(move |_cc| {
-        let mut app = PdfCraftApp::new();
-        app.set_option("language", "en").unwrap();
-        app.open_bytes("colours.pdf", None, bytes.clone()).expect("opens");
-        app
-    });
-    h.run_steps(4);
-    let id = h.state().views[0].id;
-    assert!(h.state_mut().execute("prepress.convert_colors"));
-    h.run_steps(2);
-    assert_eq!(h.state().dialog, Some(Dialog::ConvertColours));
-    h.get_by_label("Grayscale");
-    // The mode bar has a "Convert" too: the dialog's button is the last one.
-    h.query_all_by_label("Convert").last().unwrap().click();
-    h.run_steps(3);
-    assert_eq!(h.state().toast.clone().unwrap().0, "Converted 2 colours and 0 pictures on 1 pages");
-    assert_eq!(h.state().session.get(id).unwrap().can_undo(), Some("Convert colours"));
-    assert!(h.state_mut().execute("prepress.convert_colors"));
-    h.run_steps(2);
-    h.query_all_by_label("Convert").last().unwrap().click();
-    h.run_steps(3);
-    assert_eq!(h.state().toast.clone().unwrap().0, "Nothing on those pages needed converting");
-}
-
-/// Print production ▸ Fix hairlines: the dialog widens zero-width and too-thin
-/// strokes and says how many; with nothing to fix it says so and changes nothing.
-#[test]
-fn fix_hairlines_from_the_dialog() {
-    // A page with a zero-width line and a 2 pt line.
-    let mut doc = pdfcraft_cos::Document::open(std::sync::Arc::new(fixture(1))).unwrap();
-    let page = pdfcraft_model::pages(&doc).remove(0);
-    let cs = doc
-        .add(pdfcraft_cos::Object::Stream(pdfcraft_cos::Stream::flate(pdfcraft_cos::Dict::new(), b"0 w 10 10 m 100 10 l S 2 w 10 20 m 100 20 l S")));
-    doc.update_dict(page.obj, |d| d.set(b"Contents".to_vec(), pdfcraft_cos::Object::Ref(cs))).unwrap();
-    let bytes = pdfcraft_cos::write_full(&doc, &Default::default()).unwrap();
-    let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_eframe(move |_cc| {
-        let mut app = PdfCraftApp::new();
-        app.set_option("language", "en").unwrap();
-        app.open_bytes("lines.pdf", None, bytes.clone()).expect("opens");
-        app
-    });
-    h.run_steps(4);
-    let id = h.state().views[0].id;
-    assert!(h.state_mut().execute("prepress.hairlines"));
-    h.run_steps(2);
-    assert_eq!(h.state().dialog, Some(Dialog::FixHairlines));
-    h.get_by_label("Type 3 font glyphs");
-    h.get_by_label("Fix").click();
-    h.run_steps(3);
-    assert_eq!(h.state().toast.clone().unwrap().0, "Fixed 1 hairline on 1 page");
-    assert_eq!(h.state().session.get(id).unwrap().can_undo(), Some("Fix hairlines"));
-    // Nothing left: told, and no new undo step.
-    assert!(h.state_mut().execute("prepress.hairlines"));
-    h.run_steps(2);
-    h.get_by_label("Fix").click();
-    h.run_steps(3);
-    assert_eq!(h.state().toast.clone().unwrap().0, "No hairlines found on those pages");
-    assert_eq!(h.state().session.get(id).unwrap().can_undo(), Some("Fix hairlines"));
-}
-
-/// Several strokes on one page: the notice says "hairlines" and "1 page".
-#[test]
-fn fix_hairlines_notice_uses_singular_and_plural() {
-    let mut doc = pdfcraft_cos::Document::open(std::sync::Arc::new(fixture(2))).unwrap();
-    for (n, page) in pdfcraft_model::pages(&doc).into_iter().enumerate() {
-        let lines = if n == 0 { "0 w 10 10 m 100 10 l S 0 w 10 20 m 100 20 l S" } else { "2 w 10 10 m 100 10 l S" };
-        let cs = doc.add(pdfcraft_cos::Object::Stream(pdfcraft_cos::Stream::flate(pdfcraft_cos::Dict::new(), lines.as_bytes())));
-        doc.update_dict(page.obj, |d| d.set(b"Contents".to_vec(), pdfcraft_cos::Object::Ref(cs))).unwrap();
-    }
-    let bytes = pdfcraft_cos::write_full(&doc, &Default::default()).unwrap();
-    let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_eframe(move |_cc| {
-        let mut app = PdfCraftApp::new();
-        app.set_option("language", "en").unwrap();
-        app.open_bytes("lines.pdf", None, bytes.clone()).expect("opens");
-        app
-    });
-    h.run_steps(4);
-    // The dialog's default range is every page; only the first has hairlines.
-    assert!(h.state_mut().execute("prepress.hairlines"));
-    h.run_steps(2);
-    h.get_by_label("Fix").click();
-    h.run_steps(3);
-    assert_eq!(h.state().toast.clone().unwrap().0, "Fixed 2 hairlines on 1 page");
-}
-
-/// The `dialog` option goes through the command: with no document it does not open the dialog.
-#[test]
-fn fix_hairlines_option_needs_a_document() {
-    let mut app = PdfCraftApp::new();
-    app.set_option("dialog", "fix-hairlines").unwrap();
-    assert_eq!(app.dialog, None);
 }
 
 /// The Read mode command (not the mode bar) applies a paragraph still open in the editor, as

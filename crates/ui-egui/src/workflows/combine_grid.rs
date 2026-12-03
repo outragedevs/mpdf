@@ -10,7 +10,7 @@
 //! count until they have actually exited ([`RenderPool::retire`]), so a render the watchdog gave
 //! up on, or one whose file left the list, holds its place until its thread is gone. A thread
 //! stuck for good in one step that can't be interrupted keeps its place for good: threads can't
-//! be killed safely. On the web the pool renders on the UI thread inside `try_recv`, with no
+//! be killed safely. A pool that renders on the UI thread inside `try_recv` (tests) has no
 //! watchdog: there, at most one thumbnail per frame, only one waits at a time (its pool holds the
 //! parsed document), and a very slow page still stalls that frame (as in the document view).
 
@@ -571,11 +571,9 @@ impl PdfCraftApp {
     }
 }
 
-/// The render configuration of a Combine thumbnail. Thumbnails are only shown on screen, so
-/// installed CJK faces may draw fonts a PDF doesn't embed, as in the viewer; the combined file
-/// itself is written from the original bytes and never from these rasters (docs/development.md "Fonts and attribution").
+/// The render configuration of a Combine thumbnail: the file's password.
 fn thumbnail_config(password: Option<Arc<str>>) -> RenderConfig {
-    RenderConfig { password, ..Default::default() }.on_screen()
+    RenderConfig { password, ..Default::default() }
 }
 
 #[cfg(test)]

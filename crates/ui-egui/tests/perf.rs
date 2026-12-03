@@ -1,4 +1,4 @@
-//! The frame-time budget applies to a 500-page document (parity view.large-document-performance).
+//! The frame-time budget applies to a 500-page document.
 //! The budget scales with the measured duration of a fixed integer workload on slow machines.
 //! Rendering runs on worker threads and is not part of the measurement.
 

@@ -177,7 +177,6 @@ pub(crate) fn panel(
                     if ui.selectable_label(false, tl!("Load font…")).clicked() {
                         out.font = Some(FontChoice::Load);
                     }
-                    #[cfg(not(target_arch = "wasm32"))]
                     ui.menu_button(tl!("Installed fonts…"), |ui| {
                         ui.set_min_width(260.0);
                         let reload = ui.button(tl!("Reload")).clicked();
@@ -275,8 +274,6 @@ pub(crate) fn panel(
         });
         let (sep, _) = ui.allocate_exact_size(vec2(9.0, 26.0), Sense::hover());
         ui.painter().vline(sep.center().x, sep.y_range().shrink(3.0), Stroke::new(1.0, t.divider));
-        planned(ui, "list", tl!("Bulleted list"));
-        planned(ui, "list-ordered", tl!("Numbered list"));
         let shown = paragraphs.as_ref().map_or(look.align, |p| p.shown(look));
         let current = match shown {
             TextAlign::Left => "align-left",

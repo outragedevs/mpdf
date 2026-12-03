@@ -189,7 +189,7 @@ pub(super) fn page_tool_input(ui: &mut egui::Ui, view: &mut DocView, frame: &mut
     // press would be taken (a mark, its handles, a Prepare field).
     let over_mark = matches!(tool, QuickTool::Fill(_))
         && (matches!(press, PagePress::Mine(_)) || comments::moving_on(view, i) || !ptr.any_down && hovered.is_some());
-    tool_input(ui, view, frame, slot, &pcx, press, over_mark);
+    tool_input(ui, view, frame, slot, press, over_mark);
     let on_field = if preparing && !placing {
         let o = crate::prepare::page_input(cx, form, field_tool, prepare_allowed, press, view);
         frame.out.field_props |= o.properties;
@@ -322,22 +322,13 @@ fn link_of(owner: Option<Owner>) -> Option<usize> {
     }
 }
 
-/// The active tool's own input on page `i`: the one gate for presses nobody holds. Measure, the
-/// stamps, Fill & Sign, Sign area, zoom and snapshot, the camera's quadrilateral and crop act only
+/// The active tool's own input on page `i`: the one gate for presses nobody holds. The stamps, Fill & Sign, Sign area, zoom and snapshot, the camera's quadrilateral and crop act only
 /// on a press that began on this page and that no hit won (`press` is Free), and keep their cursor
 /// and gestures. The camera also drags a corner whose press it holds, and crop's double-click
 /// opens Set Page Boxes wherever it is. `over_mark`: with Fill & Sign, a hit holds the press (a
 /// mark's, or a Prepare field's), a mark is being moved on this page, or with no button down a press
 /// under the pointer would be taken (a mark, its handles, a Prepare field).
-fn tool_input(
-    ui: &egui::Ui,
-    view: &mut DocView,
-    frame: &mut PageFrame<'_>,
-    slot: &PageSlot,
-    pcx: &comments::PageCx<'_>,
-    press: PagePress,
-    over_mark: bool,
-) {
+fn tool_input(ui: &egui::Ui, view: &mut DocView, frame: &mut PageFrame<'_>, slot: &PageSlot, press: PagePress, over_mark: bool) {
     let PageEnv {
         allowed,
         author,
@@ -353,7 +344,6 @@ fn tool_input(
         keys,
         signature,
         tool,
-        units,
         fill_text_size,
         fill_text_color,
         fill_text_border,
@@ -363,9 +353,6 @@ fn tool_input(
     let PageFrame { resp, ptr, .. } = *frame;
     let cx = PageToolContext { ui, resp, xf: &xf, ptr, page: i, doc, info, keys };
     let free = press == PagePress::Free;
-    if let QuickTool::Measure(measure_tool) = tool {
-        crate::measure_ui::page_input(ui, crate::measure_ui::Clicks::of(resp, free), doc, view, pcx, measure_tool, units);
-    }
     if let QuickTool::Stamp(kind) = tool
         && allowed
         && crate::stamps_ui::place(cx, kind, by_line, author, free, view)
@@ -952,8 +939,8 @@ pub(super) fn finish_text_selection(view: &mut DocView, frame: &PageFrame<'_>) {
     }
 }
 
-/// Full screen is turning to the current page, or waiting for it to render: the page under the
-/// pointer isn't the one on screen, so its links, fields, text and comments take no input.
+/// Full screen is waiting for the current page to render: the page under the pointer isn't on
+/// screen yet, so its links, fields, text and comments take no input.
 /// Turning the page (a click, a key) is handled apart and still works.
 pub(super) fn veiled(view: &DocView) -> bool {
     view.presentation.is_some() && !view.presenter.settled_on(view.current)
@@ -1182,15 +1169,14 @@ pub(super) fn cancel_on_escape(ctx: &egui::Context, view: &mut DocView, ptr: &Pa
 
 /// Escape ends what the page tools hold on no press of theirs. Here and not with each page's input,
 /// so that a page full screen doesn't show yet ([`veiled`]) keeps no Escape from it: the one
-/// pressed then ended nothing and left full screen with the measurement or crop still standing.
+/// pressed then ended nothing and left full screen with the crop still standing.
 pub(super) fn escape_modes(ctx: &egui::Context, view: &mut DocView, frame: &PageFrame<'_>) {
-    let PageEnv { can_modify, doc, keys, tool, .. } = frame.env;
+    let PageEnv { can_modify, keys, tool, .. } = frame.env;
     // A press Escape cancelled, this frame's included, has had it.
     if view.press_cancelled {
         return;
     }
     match tool {
-        QuickTool::Measure(_) => crate::measure_ui::escape(ctx, keys, view, doc),
         QuickTool::EditText if can_modify && !view.objects.input_blocked() => {
             crate::edit_text_ui::crop_escape(ctx, keys, view, frame.ptr.any_down);
         }

@@ -9,11 +9,9 @@
 //! rebuild loop, and a timed-out shared initialization is never started again in that pool.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
-#[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::SyncSender;
-#[cfg(not(target_arch = "wasm32"))]
 use std::sync::mpsc::{Receiver, sync_channel};
 
 #[cfg(test)]
@@ -42,22 +40,16 @@ use pool::lock;
 use pool::{BusyPublishGate, ParseGate, ParserState, PoolParser, RenderGate, Shared, same_request, worker, worker_settings};
 pub use pool::{RenderPool, Retiring};
 
-/// Monotonic-ish timer that is safe on wasm32 (where `std::time::Instant` panics).
+/// Milliseconds since a start.
 #[derive(Clone, Copy)]
-struct Stopwatch(#[cfg(not(target_arch = "wasm32"))] std::time::Instant);
+struct Stopwatch(std::time::Instant);
 
 impl Stopwatch {
     fn start() -> Self {
-        #[cfg(not(target_arch = "wasm32"))]
-        return Self(std::time::Instant::now());
-        #[cfg(target_arch = "wasm32")]
-        return Self();
+        Self(std::time::Instant::now())
     }
     fn millis(self) -> u32 {
-        #[cfg(not(target_arch = "wasm32"))]
-        return self.0.elapsed().as_millis() as u32;
-        #[cfg(target_arch = "wasm32")]
-        return 0;
+        self.0.elapsed().as_millis() as u32
     }
 }
 
@@ -82,11 +74,6 @@ pub struct RenderConfig {
     /// The page clears to transparent instead of white (or the reading background): for a page
     /// holding only what is laid over another raster, such as a comment while it is dragged.
     pub transparent: bool,
-    /// Draw a CID font of an Adobe CJK collection that the PDF does not embed with one face already
-    /// installed on this machine (see `system_font`). Off by default and on only for on-screen
-    /// viewer and preview rasters: exports, printing and OCR render without it, so nothing drawn with an
-    /// installed font is saved or printed (licences.md; docs/development.md "Fonts and attribution").
-    pub system_fonts: bool,
     /// The render is output for printing (print as image): the configuration's auto state for
     /// the View event (ISO 32000-2 §8.11.4.4) is not applied, since printing is not viewing.
     pub for_print: bool,
@@ -101,30 +88,18 @@ pub struct RenderConfig {
 }
 
 impl RenderConfig {
-    /// This configuration for a raster that is only shown on screen (the viewer, Combine
-    /// thumbnails, figure previews): installed CJK faces may draw fonts the PDF doesn't embed.
-    /// Never use it for anything that can be saved, printed, recognised or returned to an agent
-    /// (licences.md; docs/development.md "Fonts and attribution").
-    #[must_use]
-    pub fn on_screen(self) -> Self {
-        Self { system_fonts: true, ..self }
-    }
-
     /// Build interpreter settings with layer and comment preferences and a font resolver that
-    /// tries bundled Japanese faces, then opt-in installed CJK faces, then standard substitutes.
+    /// tries bundled Japanese faces, then standard substitutes.
     /// Passwords belong to parser construction; request-specific preview overrides are applied
     /// by `render_page`, which also preserves the caller's warning and cancellation hooks.
     fn settings(&self) -> InterpreterSettings {
         let defaults = InterpreterSettings::default();
         let standard = defaults.font_resolver.clone();
-        let system_fonts = self.system_fonts;
         InterpreterSettings {
             ocg_overrides: self.layers.clone(),
             view_auto_state: !self.for_print,
             hide_comments: self.hide_comments,
-            font_resolver: Arc::new(move |query| {
-                japanese_fallback(query).or_else(|| system_fonts.then(|| system_fallback(query)).flatten()).or_else(|| standard(query))
-            }),
+            font_resolver: Arc::new(move |query| japanese_fallback(query).or_else(|| standard(query))),
             jbig2_work: self.jbig2_work.unwrap_or(defaults.jbig2_work),
             ..defaults
         }
@@ -156,14 +131,6 @@ fn japanese_fallback(query: &FontQuery) -> Option<(FontData, u32)> {
         }
     }?;
     Some((Arc::new(face.bytes), 0))
-}
-
-/// An installed face for a CID font of an Adobe CJK collection that the PDF doesn't embed and
-/// craft-fonts has no face for (Traditional and Simplified Chinese, Korean, and Japanese in a
-/// build without craft-fonts). `None` for every other font.
-fn system_fallback(query: &FontQuery) -> Option<(FontData, u32)> {
-    let FontQuery::Fallback(f) = query else { return None };
-    crate::system_font::fallback(f)
 }
 
 #[derive(Debug, PartialEq)]
@@ -379,22 +346,15 @@ fn render_page<'a>(
     config: &RenderConfig,
     req: RenderRequest,
 ) -> Result<Output, (String, bool)> {
-    // Print previews share the viewer pool, but must use the output font policy and the layers
-    // as they print (`print_layers`). Keep the caller's cancellation/warning hooks and annotation
-    // settings. A fresh cache is essential: hayro keys cached fonts by PDF dictionary, not by the
-    // font resolver, so the viewer cache could supply an installed face even after changing the
-    // resolver (and a cached missing font from print preview could blank the viewer on switching
-    // back); nothing drawn with the viewer's layers is reused either.
+    // Print previews share the viewer pool, but must use the layers as they print
+    // (`print_layers`). Keep the caller's cancellation/warning hooks and annotation settings. A
+    // fresh cache is essential: nothing drawn with the viewer's layers is reused.
     let print_settings;
     let print_cache;
     let print = req.tag & PRINT_TAG != 0;
     let print_layers = config.print_layers.as_ref().filter(|_| print);
-    let (settings, cache) = if (config.system_fonts && print) || print_layers.is_some() {
-        print_settings = InterpreterSettings {
-            font_resolver: RenderConfig { system_fonts: false, ..config.clone() }.settings().font_resolver,
-            ocg_overrides: print_layers.cloned().unwrap_or_else(|| settings.ocg_overrides.clone()),
-            ..settings.clone()
-        };
+    let (settings, cache) = if let Some(print_layers) = print_layers {
+        print_settings = InterpreterSettings { ocg_overrides: print_layers.clone(), ..settings.clone() };
         print_cache = RenderCache::new();
         (&print_settings, &print_cache)
     } else {

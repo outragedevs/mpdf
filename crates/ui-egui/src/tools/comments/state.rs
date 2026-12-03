@@ -6,7 +6,6 @@ use crate::page_keys::PageKeys;
 
 /// The user's login name, which Acrobat uses as the default comment author.
 pub(super) fn login_name() -> String {
-    #[cfg(not(target_arch = "wasm32"))]
     for var in ["USER", "USERNAME", "LOGNAME"] {
         if let Ok(v) = std::env::var(var)
             && !v.trim().is_empty()

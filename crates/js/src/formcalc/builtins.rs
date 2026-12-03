@@ -300,26 +300,12 @@ impl Interp<'_> {
     fn date_builtin(&mut self, lower: &str, args: &[Expr]) -> R<Option<Val>> {
         let value = match lower {
             "date" => {
-                #[cfg(not(target_arch = "wasm32"))]
-                {
-                    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
-                    Val::Num((secs.div_euclid(86_400) + 25_568) as f64)
-                }
-                #[cfg(target_arch = "wasm32")]
-                {
-                    Val::Num(25_568.0)
-                }
+                let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+                Val::Num((secs.div_euclid(86_400) + 25_568) as f64)
             }
             "time" => {
-                #[cfg(not(target_arch = "wasm32"))]
-                {
-                    let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0);
-                    Val::Num(ms.rem_euclid(86_400_000) as f64)
-                }
-                #[cfg(target_arch = "wasm32")]
-                {
-                    Val::Num(0.0)
-                }
+                let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0);
+                Val::Num(ms.rem_euclid(86_400_000) as f64)
             }
             "date2num" | "isodate2num" => {
                 let s = self.arg_str(args, 0)?;

@@ -2,8 +2,8 @@
 //! field, filling the workspace instead of the sidebar. The sidebar's expand button opens it;
 //! its collapse button, Esc or choosing a tool closes it again.
 
-use egui::{Align2, Color32, CornerRadius, Rect, Sense, Stroke, vec2};
-use pdfcraft_engine::catalog::{self, Availability, TOOL_CATEGORIES, ToolGroup};
+use egui::{Color32, CornerRadius, Rect, Sense, Stroke, vec2};
+use pdfcraft_engine::catalog::{self, TOOL_CATEGORIES, ToolGroup};
 
 use crate::theme::{self, Tokens};
 use crate::{PdfCraftApp, icons, widgets};
@@ -109,9 +109,8 @@ pub fn show(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
     }
 }
 
-/// One tool's tile: its icon and name, then the `items` the search found it by or, when there are
-/// none, its availability (a planned tool is greyed out with its milestone). A name or note cut
-/// short shows in full on hover.
+/// One tool's tile: its icon and name, then the `items` the search found it by, if any. A name or
+/// note cut short shows in full on hover.
 fn tile(ui: &mut egui::Ui, t: &Tokens, g: &ToolGroup, items: &[&'static str]) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(TILE, Sense::click());
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tl!(g.label)));
@@ -119,42 +118,25 @@ fn tile(ui: &mut egui::Ui, t: &Tokens, g: &ToolGroup, items: &[&'static str]) ->
     crate::home::card_lift(ui, t, rect, press);
     ui.painter().rect(rect, CornerRadius::same(10), press.fill(t.card, t.hover, t.pressed), Stroke::new(1.0, t.divider), egui::StrokeKind::Inside);
     let body = rect.translate(press.offset());
-    let ready = g.availability == Availability::Ready;
     let hue = Color32::from_rgb(g.hue[0], g.hue[1], g.hue[2]);
     icons::paint(ui, Rect::from_center_size(body.center_top() + vec2(0.0, 34.0), vec2(32.0, 32.0)), g.icon, 30.0, hue);
-    let mut job =
-        egui::text::LayoutJob::simple(tl!(g.label).to_owned(), theme::medium(13.0), if ready { t.text } else { t.text_muted }, body.width() - 16.0);
+    let mut job = egui::text::LayoutJob::simple(tl!(g.label).to_owned(), theme::medium(13.0), t.text, body.width() - 16.0);
     job.halign = egui::Align::Center;
     job.wrap.max_rows = 2;
     let title = ui.fonts_mut(|f| f.layout_job(job));
     let mut elided = title.elided;
     let title_h = title.size().y;
     ui.painter().galley(body.center_top() + vec2(0.0, 60.0), title, t.text);
-    // What found the tool, or else whether it works today.
-    let note = if items.is_empty() {
-        match g.availability {
-            Availability::Ready => String::new(),
-            Availability::Planned(m) => format!("{} · {m}", tl!("Planned")),
-            Availability::Provider => g.badge.map(|b| tl!(b).to_owned()).unwrap_or_default(),
-        }
-    } else {
-        items.iter().take(MATCHES_SHOWN).map(|l| tl!(l)).collect::<Vec<_>>().join(" · ")
-    };
+    // What found the tool.
+    let note = items.iter().take(MATCHES_SHOWN).map(|l| tl!(l)).collect::<Vec<_>>().join(" · ");
     if !note.is_empty() {
-        let color = if items.is_empty() { t.text_faint } else { t.accent_text };
+        let color = t.accent_text;
         let mut job = egui::text::LayoutJob::simple_singleline(note.clone(), theme::regular(11.0), color);
         job.halign = egui::Align::Center;
         job.wrap = egui::text::TextWrapping { max_width: body.width() - 16.0, max_rows: 1, break_anywhere: true, ..Default::default() };
         let galley = ui.fonts_mut(|f| f.layout_job(job));
         elided |= galley.elided;
         ui.painter().galley(body.center_top() + vec2(0.0, 64.0 + title_h), galley, color);
-    }
-    if let Some(b) = g.badge.filter(|_| g.availability == Availability::Ready) {
-        let font = theme::semibold(9.5);
-        let w = widgets::text_width(ui, tl!(b), &font);
-        let r = Rect::from_min_size(body.right_top() + vec2(-w - 18.0, 8.0), vec2(w + 10.0, 16.0));
-        ui.painter().rect_filled(r, CornerRadius::same(4), t.badge_new);
-        ui.painter().text(r.center(), Align2::CENTER_CENTER, tl!(b), font, Color32::WHITE);
     }
     let resp = if elided { resp.on_hover_text(format!("{}\n{note}", tl!(g.label))) } else { resp };
     theme::hand(resp)
@@ -185,12 +167,7 @@ mod tests {
 
     #[test]
     fn right_to_left_labels_match_a_query_typed_in_logical_order() {
-        if !crate::i18n::needs_catalogs() {
-            return;
-        }
-        let arabic = crate::i18n::Lang::from_code("ar").expect("Arabic is registered");
-        let translated = crate::i18n::tr(arabic, "Organize pages");
-        assert_eq!(translated, "تنظيم الصفحات", "the catalogue keeps logical text");
+        let translated = "تنظيم الصفحات";
         assert!(label_hit("Organize pages", translated, "تنظيم الصفحات", true));
         assert!(label_hit("Organize pages", translated, "الصفحات", true), "one word");
         assert!(label_hit("Organize pages", translated, "الصفحات تنظيم", true), "RTL word-order fallback");

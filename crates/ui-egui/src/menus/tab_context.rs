@@ -17,10 +17,9 @@ pub(crate) enum Action {
 
 impl crate::PdfCraftApp {
     /// Reveal a local file without opening it or changing document/Recent state. The existence
-    /// check and the file manager call can block (a disconnected network mount, a slow `dbus-send`
-    /// or `explorer.exe`), so they run on a worker; a failure is shown by
+    /// check and the file manager call can block (a disconnected network mount, a slow
+    /// `explorer.exe`), so they run on a worker; a failure is shown by
     /// [`Self::show_reveal_errors`]. Tests run it inline ([`PdfCraftApp::run_inline`]).
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn reveal_path(&mut self, path: &std::path::Path) {
         let path = path.to_path_buf();
         let errors = self.reveal_errors.clone();
@@ -41,7 +40,6 @@ impl crate::PdfCraftApp {
     }
 
     /// Show the failures the reveal worker has reported (called each frame).
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn show_reveal_errors(&mut self) {
         let errors = std::mem::take(&mut *self.reveal_errors.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
         for e in errors {
@@ -62,7 +60,6 @@ impl crate::PdfCraftApp {
                 }
             }
             Action::Reopen => {
-                #[cfg(not(target_arch = "wasm32"))]
                 if let Some(path) = self.closed_tabs.last().cloned() {
                     // A tab may already have been reopened through File > Open.
                     if let Some(index) = self.views.iter().position(|v| self.session.get(v.id).is_some_and(|d| d.path.as_deref() == Some(&path))) {
@@ -80,19 +77,15 @@ impl crate::PdfCraftApp {
                 }
             }
             Action::Reveal(id) => {
-                #[cfg(not(target_arch = "wasm32"))]
                 if let Some(path) = self.session.get(id).and_then(|d| d.path.clone()) {
                     self.reveal_path(std::path::Path::new(&path));
                 }
-                #[cfg(target_arch = "wasm32")]
-                let _ = id;
             }
             Action::Rename(id) => self.start_rename(id),
         }
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 /// Blocking: call it from a worker thread ([`crate::PdfCraftApp::reveal_path`]).
 fn reveal(path: &std::path::Path) -> Result<(), String> {
     // Absolute paths also prevent a filename starting with '-' becoming an option.
@@ -109,7 +102,6 @@ fn reveal(path: &std::path::Path) -> Result<(), String> {
 /// The process that runs `program` with `args`. Windows: `reveal_command` already quotes what
 /// Explorer needs quoted, and Rust's own quoting of an argument with a space breaks `/select,`
 /// (#2579), so the arguments go on the command line as written.
-#[cfg(not(target_arch = "wasm32"))]
 fn reveal_process(program: &str, args: &[std::ffi::OsString]) -> std::process::Command {
     let mut command = std::process::Command::new(program);
     #[cfg(windows)]
@@ -124,7 +116,6 @@ fn reveal_process(program: &str, args: &[std::ffi::OsString]) -> std::process::C
     command
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 fn reveal_via(
     platform: &str,
     path: &std::path::Path,
@@ -134,17 +125,9 @@ fn reveal_via(
     if run(program, &args).unwrap_or(false) {
         return Ok(());
     }
-    if matches!(platform, "linux" | "freebsd") {
-        // FileManager1 is optional. If absent, open the containing folder with xdg-open.
-        let parent = path.parent().ok_or("The file has no parent directory")?;
-        if run("xdg-open", &[parent.as_os_str().into()])? {
-            return Ok(());
-        }
-    }
     Err("Could not reveal the file in the system file manager".into())
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 fn reveal_command(platform: &str, path: &std::path::Path) -> Result<(&'static str, Vec<std::ffi::OsString>), String> {
     match platform {
         "windows" => {
@@ -161,35 +144,11 @@ fn reveal_command(platform: &str, path: &std::path::Path) -> Result<(&'static st
             Ok(("explorer.exe", vec![selection]))
         }
         "macos" => Ok(("open", vec!["-R".into(), path.as_os_str().into()])),
-        "linux" | "freebsd" => {
-            let mut uri = String::from("array:string:file://");
-            for b in path.as_os_str().as_encoded_bytes() {
-                if b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~') {
-                    uri.push(char::from(*b));
-                } else {
-                    use std::fmt::Write as _;
-                    let _ = write!(uri, "%{b:02X}");
-                }
-            }
-            Ok((
-                "dbus-send",
-                vec![
-                    "--session".into(),
-                    "--print-reply".into(),
-                    "--reply-timeout=2000".into(),
-                    "--dest=org.freedesktop.FileManager1".into(),
-                    "/org/freedesktop/FileManager1".into(),
-                    "org.freedesktop.FileManager1.ShowItems".into(),
-                    uri.into(),
-                    "string:".into(),
-                ],
-            ))
-        }
         _ => Err("File reveal is not available on this platform".into()),
     }
 }
 
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(test)]
 mod tests {
     use super::*;
     const PDF: &[u8] = include_bytes!("../../tests/data/form.pdf");
@@ -277,18 +236,13 @@ mod tests {
     }
 
     #[test]
-    fn unavailable_file_manager_falls_back_safely_and_reports_failure() {
+    fn an_unavailable_file_manager_is_reported() {
         let path = std::path::Path::new("/tmp/年度 & reports/file.pdf");
-        let mut calls = Vec::new();
-        reveal_via("linux", path, |program, args| {
-            calls.push((program.to_string(), args.to_vec()));
-            if program == "dbus-send" { Err("FileManager1 unavailable".into()) } else { Ok(true) }
-        })
-        .unwrap();
-        assert_eq!(calls.len(), 2);
-        assert_eq!(calls[1], ("xdg-open".into(), vec![std::ffi::OsString::from("/tmp/年度 & reports")]));
-        assert!(reveal_via("linux", path, |_, _| Ok(false)).is_err());
-        assert!(reveal_via("linux", path, |_, _| Err("command missing".into())).is_err());
+        for platform in ["macos", "windows"] {
+            assert!(reveal_via(platform, path, |_, _| Ok(false)).is_err(), "{platform}");
+            assert!(reveal_via(platform, path, |_, _| Err("command missing".into())).is_err(), "{platform}");
+        }
+        assert!(reveal_via("linux", path, |_, _| Ok(true)).is_err(), "no other platform reveals");
     }
 
     /// #2579 (review of #2625): the `/select,"…"` argument reaches the process exactly as written.
@@ -319,17 +273,10 @@ mod tests {
         let (_, windows) = reveal_command("windows", special).unwrap();
         assert_eq!(windows, [std::ffi::OsString::from(r#"/select,"C:\Reports\年度 report, #1 & (draft).pdf""#)]);
         assert!(reveal_command("windows", std::path::Path::new(r#"C:\a" b.pdf"#)).is_err(), "a quote can't end the path early");
-        let (exe, args) = reveal_command("linux", path).unwrap();
-        assert_eq!(exe, "dbus-send");
-        assert_eq!(args[6], "array:string:file:///tmp/%E5%B9%B4%E5%BA%A6%20report.pdf");
-        let (_, args) = reveal_command("linux", std::path::Path::new("/tmp/年度 report,#&'$.pdf")).unwrap();
-        assert_eq!(args[6], "array:string:file:///tmp/%E5%B9%B4%E5%BA%A6%20report%2C%23%26%27%24.pdf");
-        assert_eq!(args[5], "org.freedesktop.FileManager1.ShowItems");
-        assert_eq!(args[7], "string:");
     }
 }
 
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(test)]
 mod ui_tests {
     use crate::PdfCraftApp;
     use egui_kittest::{

@@ -34,11 +34,11 @@ pub mod export;
 pub mod field_table;
 mod fill_sign;
 pub mod find_replace;
+mod formats;
 mod history;
 pub mod js;
 mod layers;
 pub mod links;
-pub mod model3d;
 mod object_clip;
 pub mod ocr;
 mod open;
@@ -48,13 +48,12 @@ mod page_filter;
 mod page_record;
 mod pictures;
 pub mod print_raster;
-pub mod printcheck;
 mod protection;
 mod rename;
 mod rich_copy;
 pub mod scan_clean;
 mod scan_colours;
-mod scan_fields;
+mod scan_pages;
 mod script_view;
 mod session;
 pub mod signature_image;
@@ -86,8 +85,8 @@ pub use stamp_preview::{CommentLayer, StampPreview};
 pub use text_preview::{TextEditPreview, UnmarkedPages};
 
 pub use pdfcraft_organize::{
-    BoxSpec, FieldConflicts, MAX_IMPORT_BOOKMARKS, OutlineNode, OutlineTree, PageBox, SplitBy, Transition, TransitionSpec, mime_for_name,
-    split_ranges, unmapped as outline_unmapped, view_arity as outline_view_arity,
+    BoxSpec, FieldConflicts, MAX_IMPORT_BOOKMARKS, OutlineNode, OutlineTree, PageBox, SplitBy, mime_for_name, split_ranges,
+    unmapped as outline_unmapped, view_arity as outline_view_arity,
 };
 
 pub use pdfcraft_organize::LabelStyle;
@@ -95,9 +94,11 @@ pub use pdfcraft_organize::Standard;
 pub use pdfcraft_organize::check_custom_key;
 pub use pdfcraft_organize::view::{InitialView, Layout as InitialLayout, Magnification, Navigation};
 
+pub use formats::{file_kind, reads_as_pdf, removed_format, removed_format_kind, removed_image, source_kind};
 pub use pdfcraft_cos::{Algorithm, civil_from_days};
 pub use pdfcraft_create::{
-    CONVERTIBLE, CreateError, IMAGE_EXTENSIONS, ImageResolution, OFFICE_EXTENSIONS, SourceKind, TEXT_EXTENSIONS, decode_text, source_kind,
+    CONVERTIBLE, CreateError, FileKind, IMAGE_EXTENSIONS, ImageResolution, PDF_HEADER_SEARCH, RemovedFormat, SourceKind, TEXT_EXTENSIONS,
+    decode_text, starts_like_removed_image,
 };
 pub use pdfcraft_edit::added::{
     CHAR_SPACING_LIMIT as ADDED_CHAR_SPACING_LIMIT, paste_place as added_paste_place, paste_rect as added_paste_rect, text_rect as added_text_rect,
@@ -105,8 +106,8 @@ pub use pdfcraft_edit::added::{
 };
 pub use pdfcraft_edit::paragraph_align;
 pub use pdfcraft_edit::{
-    Added, AddedImage, AddedText, Align as TextAlign, Background, ColourTarget, ColoursConverted, Content as AddedContent, ConvertColours,
-    Family as FontFamily, Hairlines, HairlinesFixed, HeaderFooter, Ink as TextInk, MarkKind, PrinterMarks, Watermark,
+    Added, AddedImage, AddedText, Align as TextAlign, BATES_REMOVED, Background, Content as AddedContent, Family as FontFamily, HeaderFooter,
+    Ink as TextInk, MarkKind, Watermark, has_bates_token,
 };
 pub use pdfcraft_forms::{
     BorderStyle, CalculatedField, CalculationIssue, CalculationOrder, CheckStyle, Field as FormField, FieldAction, FieldChange, FieldFont,
@@ -118,7 +119,6 @@ pub use pdfcraft_forms::{
 
 pub use pdfcraft_a11y as a11y;
 pub use pdfcraft_edit::{Backdrop, BlockKey, BlockStyle, PageImage, RangeStyle, TextBlock, TextLine, block_overlapping, first_undrawable};
-pub use pdfcraft_measure as measure;
 pub use pdfcraft_xfa::Report as XfaLayout;
 
 pub use object_clip::{ObjectClip, ObjectClipboard};
@@ -130,12 +130,10 @@ pub use pdfcraft_fonts::{MAX_SIGNATURE_CHARS, ScriptOutline, script_missing, scr
 pub use pdfcraft_annot::appearance as annot_text;
 pub use pdfcraft_annot::links::{Highlight as LinkHighlight, LinkAction, LinkItem, LinkStyle, LinkZoom};
 pub use pdfcraft_annot::{
-    Activation3d, AppearanceCache, AttachIcon, BorderShape, CALLOUT_KNEE_LINE, FillMark, LineEnding, Markup, NOTE_SIZE, NewAnnotation, NoteIcon,
-    OverlayFont, OverlayLook, Props as CommentProps, ReviewState, Rgb, Shape, Side as CalloutSide, StampGroup, StampKind, Style, callout_attach,
-    callout_knee, callout_side, rect_quad,
+    AppearanceCache, AttachIcon, BorderShape, CALLOUT_KNEE_LINE, FillMark, LineEnding, Markup, NOTE_SIZE, NewAnnotation, NoteIcon, OverlayFont,
+    OverlayLook, Props as CommentProps, ReviewState, Rgb, Shape, Side as CalloutSide, StampGroup, StampKind, Style, callout_attach, callout_knee,
+    callout_side, ortho, rect_quad,
 };
-pub use pdfcraft_annot::{MAX_MODEL_BYTES as MAX_3D_MODEL_BYTES, ModelFormat as Model3dFormat};
-pub use pdfcraft_forms::detect;
 pub use pdfcraft_optimize as optimize;
 pub use pdfcraft_preflight as pdfa;
 pub use pdfcraft_print as print;
@@ -171,12 +169,12 @@ pub use open::{OpenContext, PreparedDocument};
 pub use page_filter::{PageOrientation, PageParity, filter_pages};
 pub use page_record::{PagePlaces, PageRecord};
 pub use pictures::{MarkFile, check_picture, image_dimensions};
-use pictures::{embed_image, fit_picture, mark_source, model_poster};
+use pictures::{embed_image, fit_picture, mark_source};
 use protection::unrestricted;
 pub use protection::{Changes, Printing, Protection, SecuritySummary};
 pub use rename::{InvalidName, RenameError, RenameFailure, kept_extension, new_file_name, rename_target};
 pub use session::Session;
-pub use sources::{CombineSource, Combined, combine_source_check, office_to_pdf, source_page_count};
+pub use sources::{CombineSource, Combined, combine_source_check, source_page_count};
 use sources::{open_source, open_source_with};
 #[cfg(test)]
 use test_hooks::{
@@ -199,12 +197,10 @@ pub use doc_state::{
 };
 use doc_state::{LOW_RESOLUTION_PRINT_DPI, render_threads, renderer_password, signatures_of, writable};
 
-/// The configuration of the pool that draws the viewer: the document's own, plus installed CJK
-/// fonts for fonts a PDF does not embed (`pdfcraft_render::RenderConfig::system_fonts`). Exports,
-/// printing, OCR and automation use the document configuration itself, so nothing drawn with an
-/// installed font is saved or printed (licences.md; docs/development.md "Fonts and attribution").
+/// The configuration of the pool that draws the viewer: the document's own. mPDF draws no font
+/// installed on the machine, on screen or anywhere else.
 fn display_config(config: &pdfcraft_render::RenderConfig) -> pdfcraft_render::RenderConfig {
-    config.clone().on_screen()
+    config.clone()
 }
 
 /// How long a custom stamp's text line may be, in characters (#1741).

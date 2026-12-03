@@ -1,8 +1,6 @@
 //! Create a PDF (blank, from images, from text) and Reduce File Size (execution plan M10.2,
 //! M11.1). Opening an image or a text file converts it to a new, unsaved PDF, as Acrobat does.
 
-#[cfg(not(target_arch = "wasm32"))]
-use crate::file_filter::AddFilterAnyCase as _;
 use std::sync::Arc;
 
 use crate::PdfCraftApp;
@@ -59,7 +57,6 @@ pub enum Clip {
 pub(crate) const MAX_IMAGE_SIDE: usize = 16384;
 pub(crate) const MAX_IMAGE_BYTES: usize = 64 * 1024 * 1024;
 
-#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn read_clipboard() -> Option<Clip> {
     crate::os_clipboard::with(|cb| {
         if let Ok(img) = cb.get_image() {
@@ -96,17 +93,25 @@ fn stem(name: &str) -> &str {
 }
 
 impl PdfCraftApp {
-    /// Convert a non-PDF file (image, text, Office document) into a new tab. Returns `None` when
-    /// `bytes` is not something Create understands (the caller then tries to open it as a PDF).
-    /// An Office document blocks while LibreOffice runs: File ▸ Open converts it on the open
-    /// worker instead ([`Self::open_converted_pdf`]), leaving this for startup and inline opens.
-    pub(crate) fn open_converted(&mut self, name: &str, bytes: &[u8]) -> Option<Result<(), String>> {
-        use pdfcraft_engine::SourceKind;
-        if !matches!(pdfcraft_engine::source_kind(name, bytes), Some(SourceKind::Image | SourceKind::Text | SourceKind::Office)) {
-            return None;
+    /// Convert a non-PDF file (image, text) into a new tab. Returns `None` when `bytes` is not
+    /// something Create understands (the caller then tries to open it as a PDF).
+    pub(crate) fn open_converted(&mut self, name: &str, bytes: &Arc<Vec<u8>>) -> Option<Result<(), String>> {
+        use pdfcraft_engine::{FileKind, SourceKind};
+        // Classified once: a file with a removed image's signature is probed at most once.
+        match pdfcraft_engine::file_kind(name, bytes) {
+            FileKind::Source(kind @ (SourceKind::Image | SourceKind::Text)) => Some(self.open_converted_as(name, bytes, kind)),
+            // A format mPDF removed (a Word file, a GIF) is refused as Insert and Combine refuse
+            // it, rather than handed to the PDF reader.
+            FileKind::Removed(_) => Some(Err(crate::app::unconvertible_reason().to_string())),
+            FileKind::Source(SourceKind::Pdf) | FileKind::Unknown => None,
         }
-        let created = self.session.convert_to_pdf(name, &Arc::new(bytes.to_vec())).map(|(_, pdf)| pdf);
-        Some(self.open_converted_pdf(name, created.map_err(|e| e.to_string())))
+    }
+
+    /// [`Self::open_converted`] for a file already classified as an image or text file (by the
+    /// open worker): converted without being classified again.
+    pub(crate) fn open_converted_as(&mut self, name: &str, bytes: &Arc<Vec<u8>>, kind: pdfcraft_engine::SourceKind) -> Result<(), String> {
+        let created = self.session.convert_as(name, bytes, kind).map_err(|e| crate::app::edit_error_text(&e));
+        self.open_converted_pdf(name, created)
     }
 
     /// Open `created`, the PDF converted from the file `name`, as a new, unsaved tab named after
@@ -134,10 +139,7 @@ impl PdfCraftApp {
     /// Create ▸ Clipboard: a new document from the image (one page, its size) or the text on
     /// the clipboard, as Acrobat does.
     pub(crate) fn create_from_clipboard(&mut self) {
-        #[cfg(not(target_arch = "wasm32"))]
         let clip = read_clipboard();
-        #[cfg(target_arch = "wasm32")]
-        let clip: Option<Clip> = None;
         match clip {
             Some(c) => {
                 if let Err(e) = self.create_from_clip(c) {
@@ -171,27 +173,21 @@ impl PdfCraftApp {
 
     /// Create ▸ Images: several images, one page each, in one new document.
     pub(crate) fn create_from_images_dialog(&mut self) {
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            let dialog = rfd::AsyncFileDialog::new()
-                .add_filter_any_case(tl!("Images"), &["png", "jpg", "jpeg", "tif", "tiff", "gif", "bmp", "jp2", "j2k", "jpx"])
-                .set_title(tl!("Choose images"));
-            self.ask(crate::pickers::Ask::Files(dialog), None, |app, files| {
-                let mut images = Vec::new();
-                for f in files {
-                    match std::fs::read(&f) {
-                        Ok(b) => images.push((f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), b)),
-                        Err(e) => {
-                            app.notify_fmt("Couldn't read {name}: {e}", &[("name", &f.display().to_string()), ("e", &e.to_string())]);
-                            return;
-                        }
+        let dialog =
+            rfd::AsyncFileDialog::new().add_filter(tl!("Images"), &["png", "jpg", "jpeg", "tif", "tiff", "bmp"]).set_title(tl!("Choose images"));
+        self.ask(crate::pickers::Ask::Files(dialog), None, |app, files| {
+            let mut images = Vec::new();
+            for f in files {
+                match std::fs::read(&f) {
+                    Ok(b) => images.push((f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), b)),
+                    Err(e) => {
+                        app.notify_fmt("Couldn't read {name}: {e}", &[("name", &f.display().to_string()), ("e", &e.to_string())]);
+                        return;
                     }
                 }
-                app.begin_image_import(images);
-            });
-        }
-        #[cfg(target_arch = "wasm32")]
-        self.notify_tr("On the web, open or drop an image to convert it");
+            }
+            app.begin_image_import(images);
+        });
     }
 
     /// One new document from images (tests and automation call this directly).
@@ -200,7 +196,6 @@ impl PdfCraftApp {
     }
 
     /// Stage selected images for the DPI chooser; no document is created until confirmed.
-    #[cfg(not(target_arch = "wasm32"))]
     pub fn begin_image_import_paths(&mut self, paths: &[String]) -> Result<(), String> {
         let images = paths
             .iter()
@@ -241,7 +236,7 @@ impl PdfCraftApp {
         }
         let name =
             if let Some((name, _)) = images.first().filter(|_| images.len() == 1) { format!("{}.pdf", stem(name)) } else { "Images.pdf".to_string() };
-        let created = self.session.create_from_images_with_resolution(&images, resolution).map_err(|e| e.to_string());
+        let created = self.session.create_from_images_with_resolution(&images, resolution).map_err(|e| crate::app::edit_error_text(&e));
         if let Err(e) = self.open_created_bytes(&name, created) {
             self.notify_fmt("Couldn't create a PDF: {e}", &[("e", &e.to_string())]);
         }
@@ -249,52 +244,43 @@ impl PdfCraftApp {
 
     /// Reduce File Size: write a compacted copy with images downsampled (the open document is
     /// unchanged). It asks where to save first, so a heavy file can finish by itself, then runs in
-    /// the background with a progress bar, like the PDF Optimizer.
+    /// the background with a progress bar.
     pub(crate) fn reduce_file_size(&mut self) {
-        use crate::optimize_ui::OptimizeKind::Reduce;
         let settings = pdfcraft_engine::optimize::Settings::default();
-        #[cfg(target_arch = "wasm32")]
-        self.start_optimize(Reduce, &settings, &[]);
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            // What can't run says so now, not after asking where to save.
-            if !self.commit_form_typing() {
-                return;
-            }
-            let Some((_, id)) = self.active_ids() else { return };
-            if self.optimize_run.is_some() {
-                self.notify_tr("Optimization is already running");
-                return;
-            }
-            if let Err(e) = self.session.optimize_job(id, &settings, &[]) {
-                return self.save_optimized(id, Reduce, Err(e), None);
-            }
-            if let Some(path) = self.save_override.clone() {
-                return self.run_optimize(id, Reduce, &settings, &[], Some(path));
-            }
-            let Some(doc) = self.session.get(id) else { return };
-            let dialog = rfd::AsyncFileDialog::new().add_filter_any_case("PDF", &["pdf"]).set_file_name(optimized_name(&doc.name, Reduce));
-            let dialog = crate::editing::in_document_folder(dialog, doc.path.as_deref());
-            // With the target, a document closed, switched from or edited meanwhile isn't compressed.
-            self.ask_one(crate::pickers::Ask::Save(dialog), Some(id), move |app, path| {
-                app.run_optimize(id, Reduce, &settings, &[], Some(path.to_string_lossy().into_owned()));
-            });
+        // What can't run says so now, not after asking where to save.
+        if !self.commit_form_typing() {
+            return;
         }
+        let Some((_, id)) = self.active_ids() else { return };
+        if self.optimize_run.is_some() {
+            self.notify_tr("Optimization is already running");
+            return;
+        }
+        if let Err(e) = self.session.optimize_job(id, &settings, &[]) {
+            return self.save_optimized(id, Err(e), None);
+        }
+        if let Some(path) = self.save_override.clone() {
+            return self.run_optimize(id, &settings, &[], Some(path));
+        }
+        let Some(doc) = self.session.get(id) else { return };
+        let dialog = rfd::AsyncFileDialog::new().add_filter("PDF", &["pdf"]).set_file_name(optimized_name(&doc.name));
+        let dialog = crate::editing::in_document_folder(dialog, doc.path.as_deref());
+        // With the target, a document closed, switched from or edited meanwhile isn't compressed.
+        self.ask_one(crate::pickers::Ask::Save(dialog), Some(id), move |app, path| {
+            app.run_optimize(id, &settings, &[], Some(path.to_string_lossy().into_owned()));
+        });
     }
 
-    /// Save an optimized copy (Reduce File Size, Optimize PDF) to `destination`, or where the user
-    /// now chooses, reporting the saving. A Reduce File Size copy that isn't smaller is not saved
-    /// (#490).
+    /// Save a Reduce File Size copy to `destination`, or where the user now chooses, reporting
+    /// the saving. A copy that isn't smaller is not saved (#490).
     pub(crate) fn save_optimized(
         &mut self,
         id: pdfcraft_engine::DocId,
-        kind: crate::optimize_ui::OptimizeKind,
         result: Result<(Arc<Vec<u8>>, String), pdfcraft_engine::EditError>,
         destination: Option<String>,
     ) {
         let Some(doc) = self.session.get(id) else { return };
-        let (before, name) = (doc.bytes.len(), optimized_name(&doc.name, kind));
-        #[cfg(not(target_arch = "wasm32"))]
+        let (before, name) = (doc.bytes.len(), optimized_name(&doc.name));
         let folder = doc.path.clone();
         let (bytes, detail) = match result {
             Ok(r) => r,
@@ -304,7 +290,7 @@ impl PdfCraftApp {
             }
         };
         let after = bytes.len();
-        if kind == crate::optimize_ui::OptimizeKind::Reduce && after >= before {
+        if after >= before {
             self.notify_fmt(
                 "This file is already as small as it can be made ({size}). No copy was saved.",
                 &[("size", &crate::panels::human_size(before))],
@@ -327,36 +313,24 @@ impl PdfCraftApp {
                 );
             }
         };
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            let chose_first = destination.is_some() && self.save_override.is_none();
-            match destination.or_else(|| self.save_override.clone()) {
-                Some(path) => match crate::editing::write_atomically(&path, &bytes) {
-                    Ok(()) => saved(self, path),
-                    Err(e) => {
-                        self.notify_fmt("Couldn't write {path}: {e}", &[("path", &path), ("e", &e.to_string())]);
-                        // The copy can have taken minutes: a place that has gone bad since doesn't lose it.
-                        if chose_first {
-                            self.ask_where_to_save_optimized(name, folder, bytes, saved);
-                        }
+        let chose_first = destination.is_some() && self.save_override.is_none();
+        match destination.or_else(|| self.save_override.clone()) {
+            Some(path) => match crate::editing::write_atomically(&path, &bytes) {
+                Ok(()) => saved(self, path),
+                Err(e) => {
+                    self.notify_fmt("Couldn't write {path}: {e}", &[("path", &path), ("e", &e.to_string())]);
+                    // The copy can have taken minutes: a place that has gone bad since doesn't lose it.
+                    if chose_first {
+                        self.ask_where_to_save_optimized(name, folder, bytes, saved);
                     }
-                },
-                None => self.ask_where_to_save_optimized(name, folder, bytes, saved),
-            }
-        }
-        #[cfg(target_arch = "wasm32")]
-        {
-            let _ = destination;
-            match crate::editing::download(&name, &bytes) {
-                Ok(()) => saved(self, name),
-                Err(e) => self.notify_fmt("Couldn't download {name}: {e}", &[("name", &name), ("e", &e.to_string())]),
-            }
+                }
+            },
+            None => self.ask_where_to_save_optimized(name, folder, bytes, saved),
         }
     }
 
     /// Ask where an optimized copy goes and write it there, asking again until it is written or
     /// the question is cancelled.
-    #[cfg(not(target_arch = "wasm32"))]
     fn ask_where_to_save_optimized(
         &mut self,
         name: String,
@@ -364,7 +338,7 @@ impl PdfCraftApp {
         bytes: Arc<Vec<u8>>,
         saved: impl FnOnce(&mut Self, String) + Send + 'static,
     ) {
-        let dialog = rfd::AsyncFileDialog::new().add_filter_any_case("PDF", &["pdf"]).set_file_name(&name);
+        let dialog = rfd::AsyncFileDialog::new().add_filter("PDF", &["pdf"]).set_file_name(&name);
         let dialog = crate::editing::in_document_folder(dialog, folder.as_deref());
         self.ask_one(crate::pickers::Ask::Save(dialog), None, move |app, p| {
             let path = p.to_string_lossy().into_owned();
@@ -379,7 +353,8 @@ impl PdfCraftApp {
     }
 }
 
-/// The suggested name of an optimized copy of `document` ("notes (reduced).pdf").
-fn optimized_name(document: &str, kind: crate::optimize_ui::OptimizeKind) -> String {
-    format!("{} ({}).pdf", stem(document), kind.suffix())
+/// The suggested name of a Reduce File Size copy of `document` ("notes (reduced).pdf"), in the
+/// interface language.
+fn optimized_name(document: &str) -> String {
+    crate::i18n::fmt(tl!("{name} (reduced).pdf"), &[("name", stem(document))])
 }

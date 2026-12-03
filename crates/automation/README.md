@@ -3,7 +3,7 @@
 Agent control for PdfCraft: a headless tool table over the engine, and an opt-in MCP server.
 
 - **Layer:** L7 (architecture §13), but headless. It depends on `engine`, `render` and `organize`, never on a UI toolkit.
-- **Status:** over a hundred tools; `pdfcraft-cli tools` lists the current set with their schemas (the count isn't repeated here, so it can't go stale). They cover inspection, rendering, text, page edits and organizing, page labels, bookmarks, comments and their review, form filling and authoring (fields, properties, scripts, data exchange, detection), redaction and sanitizing, password protection and signatures, calibrated 2D measurements and CSV export, adding text, images, links and stamps, optimizing, OCR, printing, export, metadata, undo/redo, save, combine, extract and split. Comment tools take geometry in the same top-left-origin points as everything else, and `comment_add` can mark text by searching for it (`find`). The MCP server also serves the open documents as resources, page images included. The running app's UI is driven separately, through the `ui.*` control channel in `pdfcraft-ui-egui`.
+- **Status:** over a hundred tools; `pdfcraft-cli tools` lists the current set with their schemas (the count isn't repeated here, so it can't go stale). They cover inspection, rendering, text, page edits and organizing, page labels, bookmarks, comments and their review, form filling and authoring (fields, properties, scripts, data exchange), redaction and sanitizing, password protection and signatures, adding text, images, links and stamps, optimizing, OCR, printing, export, metadata, undo/redo, save, combine, extract and split. Comment tools take geometry in the same top-left-origin points as everything else, and `comment_add` can mark text by searching for it (`find`). The MCP server also serves the open documents as resources, page images included. The running app's UI is driven separately, through the `ui.*` control channel in `pdfcraft-ui-egui`.
 
 `fill_sign_add` text accepts line breaks, including blank lines. Its typewriter box grows to hold all wrapped rows, and saving/reopening preserves the contents and appearance.
 
@@ -185,7 +185,14 @@ Following FilmCraft's MCP conventions, `command_list {doc?, filter?, enabled_onl
 `{commands: [...]}` result and adds each mapped tool's parameter schema. `command_run {id, params?}`
 runs that command through its existing headless tool: include `doc` and other tool arguments in
 `params`. Commands without a headless mapping return a tool error. Unknown parameter keys are
-ignored with a `warnings` array; required values and paths still go through the original validation.
+ignored with a `warnings` array; required values and paths still go through the original validation. An
+option mPDF removed (an OCR `engine` other than the built-in one or a `strategy` that combines
+engines, `doc_print`'s app-managed colour options, `doc_export_office`'s `html_mode` other than
+`rich` or for an HTML file) is refused by name before anything runs (exactly the values the old
+parsers read as what mPDF still does are accepted and left out, compared as they compared them:
+`engine "ocrs"` and `strategy "primary"`, `"primary-only"` or `"primary_only"` trimmed in any case,
+`color_management "printer"` and `html_mode "rich"` as written), through `command_run`, MCP `tools/call` and a direct call alike (`src/retired.rs`); `engine
+"auto"` is refused too, as Automatic used Tesseract to check weak text.
 
 `command_batch {steps: [{id, params?}], stop_on_error?}` returns `completed`, `failed`, and per-step
 `{ok, result?, error?}` entries. The default is to stop at the first error; earlier edits remain.
@@ -301,22 +308,6 @@ choices and values over 4096 UTF-8 bytes return an error.
 
 Example: `form_set_props doc=1 field=agree export_value=Accepted widget=1`.
 
-## Rendering a 3D model
-
-`model_render` draws a page's 3D model (a 3D annotation's PRC stream, directly or through a 3D
-reference) to a PNG, without the viewer. `model` picks the page's Nth 3D model (default 1);
-`width` and `height` are 1 to 4096 (default 512); `direction` is the view direction from the eye
-(default `[-1, 1, -1]`, with Z up unless the view looks along Z); `perspective` defaults to true.
-The model is framed to fill the image and shaded by a headlight on white. `orbit`, instead of
-`direction`, frames it as a viewer's orbit control would: `{view, up, front, turn, zoom,
-zoom_at, pan}`, all optional. `view` is `iso` (default), `front`, `right`, `top` or `back`
-about the `up` axis (default `+z`) and the `front` axis (perpendicular to `up`); `turn` is
-`[yaw, pitch]` in degrees, pitch down; `zoom` is a positive factor, the result held within 0.05 to 50, at `zoom_at` `[right, up]`
-in picture heights from the centre, where the point under it stays still; `pan` `[right, up]`
-moves the target, in model radii, so the model moves the other way. Every view frames the model
-at the same size, whatever its direction. U3D models are refused
-with an error, and the annotation's own views, lighting and render modes are not applied yet.
-
 ## Viewer navigation history
 
 A running PdfCraft instance launched with `--control FILE` exposes its per-tab history through
@@ -348,25 +339,3 @@ For distinct PDF fields sharing a name, form_fields exposes a document-local int
 
 `form_set_image` accepts the optional document-local `field_id` from `form_fields` alongside the matching `field` name, selecting an exact duplicate-name image button. Omit it for the legacy first-name match. IDs are unsigned 48-bit integers and must be rediscovered after structural edits or reopening.
 
-## Reviewing OCR headlessly
-
-`ocr_words {doc, retain_review: true}` reads words without editing the document and returns
-`review`, plus pages and word boxes/confidences. Page and word positions are 1-based.
-`region` can restrict recognition to one named page, using displayed-page points. Without
-`retain_review`, word inspection remains stateless.
-
-Apply reviewed text with `ocr_review_apply {doc, review, corrections: [{page: 1, word: 1,
-text: "Corrected"}]}`. Omitted words keep their text; empty text removes a word. Geometry
-comes from the retained recognition, never caller input. The captured document guard rejects
-stale/foreign results. Successful application consumes the handle and is one undoable step.
-Use `output_mode: "editable", out: "reviewed.pdf"` to write a separate editable document,
-or `discard: true` to release the result without applying it. Failed validation preserves the
-review for correction or discard. A new retained recognition replaces that document's prior
-handle; closing the document releases it. At most eight documents may retain reviews, with
-65,536-word/4-MiB input bounds and a 65,536-page cap.
-
-`ocr_dictionary {path: "ocr-dictionary-en.txt", add: ["Quartz"], remove: ["old"]}` atomically
-updates the same one-word-per-UTF-8-line format OCR Verify uses. Omit add/remove to read it.
-The explicit path honors `--root`, including symlink confinement; choose the appropriate
-per-language file used by the UI. Entries are case-insensitive and duplicate-free. Invalid
-or oversized inputs fail before writing (65,536 words, 4 MiB, at most 1,024 bytes per word).

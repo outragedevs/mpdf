@@ -23,10 +23,8 @@
 > **Last reviewed:** 2026-10-10 · **Last updated:** 2026-10-11 · **Change:** minor (document-font subset completion and curved/shared image clips in the contributor fork; gap 2: hayro patch counts after the native-gradient backport) · **Target:** Adobe Acrobat Pro (Acrobat DC, continuous track 26.002.21931, macOS)
 
 Every known shortfall, one entry each, ranked by what it costs users. This is the work list: agents
-choose from the top unless the owner says otherwise, and prefer these over new P2/P3 checklist
-features. The numbers behind it are in [target-app-parity.md](target-app-parity.md); the per-feature
-detail is in `parity/acrobat-features.toml` (`cargo xtask parity --partial` lists what each partial
-feature lacks).
+choose from the top unless the owner says otherwise, and prefer these over new
+features. The numbers behind it are in [target-app-parity.md](target-app-parity.md).
 
 No gap blocks the [alpha gate](roadmap.md#alpha-gate); gap 8 holds the convert-and-share
 workflow's partial sub-cases and is the first beta item. Gap numbers are kept when a gap closes, so
@@ -62,7 +60,6 @@ update the numbers.
 | 21 | Compare: filters by Acrobat's finer kinds of change, page ranges, scanned documents | feature | 8–16 | [target-app-parity.md](target-app-parity.md) |
 | 22 | PDF 2.0 extras, linearization, Arlington validation | spec | 20–35 | [pdf-spec-parity.md](pdf-spec-parity.md) |
 | 23 | Local AI provider (summarize, ask, alt text, redaction suggestions) | AI | 20–40 | [target-app-parity.md](target-app-parity.md) |
-| 24 | Checklist not diffed against Acrobat's own menus | measurement | 4–8 | [target-app-parity.md](target-app-parity.md) |
 
 ## The gaps
 
@@ -190,29 +187,20 @@ update the numbers.
 - **Estimate:** 40–75 h, partly blocked on openly licensed models. **Doc:**
   [file-format-parity.md](file-format-parity.md).
 
-### 8. Office export weak, Office import basic
+### 8. Office export weak, no Office import
 
-- **Missing:** Word export that keeps layout; Excel and PowerPoint export; creating PDFs from HTML,
-  web pages and PostScript; SVG/XML/EPS/PS/JPEG 2000 export. Office documents open from File ▸ Open
-  through an installed LibreOffice, but Insert pages, Combine files and Create ▸ Multiple files
-  don't take them yet.
+- **Missing:** Word export that keeps layout; Excel export; creating PDFs from HTML, web pages and
+  PostScript; SVG/XML/EPS/PS/JPEG 2000 export. Creating PDFs from Office documents through
+  LibreOffice was removed from mPDF on purpose (`why/removed-features.md`).
 - **Evidence:** `create.export-docx` partial; the synthetic invoice regression for
   [#773](https://github.com/storytold/pdfcraft/issues/773) now covers absent inferred borders,
   floating watermark text and per-page section sizes. Exact font matching, vector rules and
   broader layout fidelity remain incomplete;
-  `create.from-office` partial (LibreOffice sidecar; Writer and Calc never update linked content,
-  but Impress has no such setting and the process's network access isn't sandboxed);
-  `create.export-xlsx`, `create.export-pptx`,
+  `create.export-xlsx`,
   `create.from-html` planned.
-- **Known residual risk:** conversion runs the user's installed LibreOffice. PdfCraft
-  opens no connection itself. Macros are disabled, untrusted referer links are blocked,
-  and Writer and Calc never update links. Impress has no link-update setting, and the
-  `soffice` process isn't network-sandboxed, so linked content in presentations could be
-  fetched. Sandboxing the converter is [#6953](https://github.com/storytold/pdfcraft/issues/6953).
 - **Impact:** "Export PDF" and "Create PDF" are two of Acrobat's most used tools.
 - **Gate:** lossy or missing sub-cases of the convert-and-share workflow (partial, not blocking).
-  First beta items: the rest of Create PDF from Office (Insert, Combine and Create ▸ Multiple files
-  on a worker, a Create ▸ From Office command; 5–10 h) and a Word export that keeps layout (20–35 h).
+  First beta item: a Word export that keeps layout (20–35 h).
 - **Estimate:** 55–100 h. **Doc:** [file-format-parity.md](file-format-parity.md).
 
 ### 9. No Preflight; PDF/A partial; PDF/X and PDF/UA absent
@@ -377,10 +365,9 @@ update the numbers.
 ### 18. Print production tools absent
 
 - **Missing:** Output Preview, separations, total area coverage, overprint preview, ink manager,
-  colour conversion, fix hairlines, flattener preview, colour management settings;
-  print as image; PostScript output. Printer marks are in (Print production ▸ Add printer marks…).
-  colour conversion, printer marks, flattener preview, colour management settings;
-  print as image; PostScript output. Fix hairlines is in (Print production ▸ Fix hairlines…).
+  flattener preview, colour management settings; print as image; PostScript output. Convert
+  colours, Fix hairlines and Add printer marks were removed from mPDF on purpose
+  (`why/removed-features.md`).
 - **Evidence:** 17 print-production features planned (L area).
 - **Estimate:** 25–45 h (part of the L area's 30–55). **Doc:** [target-app-parity.md](target-app-parity.md).
 
@@ -420,14 +407,6 @@ update the numbers.
   features on it: summarize, ask with page citations, alternate-text and redaction suggestions.
   Acrobat's AI Assistant is a cloud service and out of scope.
 - **Estimate:** 20–40 h. **Doc:** [target-app-parity.md](target-app-parity.md).
-
-### 24. Checklist not diffed against Acrobat's own menus
-
-- **Missing:** a menu and tool listing captured from Acrobat (names only, `plan/acrobat/`, never
-  committed) diffed against the checklist, so that features the checklist never listed show up.
-  `misc.localization` and `misc.installers` are now `partial` (Chinese, Telugu and Arabic are not
-  fully usable yet; Linux packages are unsigned).
-- **Estimate:** 4–8 h. **Doc:** [target-app-parity.md](target-app-parity.md).
 
 ## Revision history
 

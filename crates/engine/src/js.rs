@@ -6,7 +6,7 @@
 //! Preferences ▸ JavaScript ▸ Enable Acrobat JavaScript is [`Session::set_javascript`]; with it
 //! off, scripts don't run and AF calls keep working natively.
 
-use pdfcraft_forms::{Field, FieldChange, FieldEvent, FieldKind, FieldProps, ScriptResult, Scripts};
+use pdfcraft_forms::{Field, FieldChange, FieldEvent, FieldKind, ScriptResult, Scripts};
 pub use pdfcraft_js::{Limits, Message, MessageButtons, MessageIcon, Outcome, Panel, Request};
 
 use crate::{DocId, Edit, EditError, Session};
@@ -523,7 +523,6 @@ pub struct JsRunner {
     /// [`pdfcraft_js::DocInfo::layers`], each as the last one left it. They are turned in the
     /// viewer when the edit is made ([`Session::apply`]), and not at all when it is refused.
     turned: std::collections::BTreeMap<usize, bool>,
-    #[cfg(not(target_arch = "wasm32"))]
     callback_started: Option<std::time::Instant>,
     /// Source/order cache for this edit only; each callback still snapshots current field values.
     calculations: Option<Vec<(usize, String)>>,
@@ -665,7 +664,6 @@ impl JsRunner {
             callbacks_touched_realm: false,
             initial: Vec::new(),
             turned: Default::default(),
-            #[cfg(not(target_arch = "wasm32"))]
             callback_started: None,
             runtime: Default::default(),
             calculations: None,
@@ -689,7 +687,6 @@ impl JsRunner {
         self.turned.iter().map(|(place, on)| (*place, *on)).collect()
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     fn callback_time_left(&mut self) -> std::time::Duration {
         std::time::Duration::from_secs(10).saturating_sub(self.callback_started.get_or_insert_with(std::time::Instant::now).elapsed())
     }
@@ -755,7 +752,6 @@ impl Scripts for JsRunner {
         if self.stopped() {
             return unchanged();
         }
-        #[cfg(not(target_arch = "wasm32"))]
         if self.callback_time_left().is_zero() {
             self.refused = Some("form script callbacks exceeded their shared execution budget".into());
             return unchanged();
@@ -772,20 +768,15 @@ impl Scripts for JsRunner {
             doc_scripts: self.doc_scripts.clone(),
             calculations,
         };
-        #[cfg(not(target_arch = "wasm32"))]
         let remaining = self.callback_time_left();
         let o = match self.runtime.lock() {
-            #[cfg(not(target_arch = "wasm32"))]
             Ok(mut runtime) if !remaining.is_zero() => runtime.run_with_limit(job, &[], remaining),
-            #[cfg(not(target_arch = "wasm32"))]
             Ok(_) => Outcome {
                 execution_refused: true,
                 realm_untouched: true,
                 error: Some("form script callbacks exceeded their shared execution budget".into()),
                 ..Default::default()
             },
-            #[cfg(target_arch = "wasm32")]
-            Ok(mut runtime) => runtime.run(job, &[]),
             Err(_) => Outcome { execution_refused: true, error: Some("document script runtime is unavailable".into()), ..Default::default() },
         };
         let mut o = o;
@@ -872,7 +863,6 @@ impl Scripts for JsRunner {
         if self.stopped() {
             return None;
         }
-        #[cfg(not(target_arch = "wasm32"))]
         if self.callback_time_left().is_zero() {
             self.refused = Some("form script callbacks exceeded their shared execution budget".into());
             return None;
@@ -881,11 +871,6 @@ impl Scripts for JsRunner {
         let mut ev = pdfcraft_js::Event::field(event.name(), &target.name, value);
         ev.target_id = Some(field_object_id(target.obj));
         let calculations = self.calculations.get_or_insert_with(|| calculation_scripts(doc, fields));
-        #[cfg(target_arch = "wasm32")]
-        let o = pdfcraft_js::with_english_printd(true, || {
-            pdfcraft_js::run_shared_calculations(script, &ev, &self.doc, states, &self.doc_scripts, calculations, Limits::default())
-        });
-        #[cfg(not(target_arch = "wasm32"))]
         let o = {
             let job = pdfcraft_js::session::Job {
                 script: script.into(),
@@ -1614,12 +1599,6 @@ impl Applied {
     }
 }
 
-/// A page's words for form-field detection, in user space (underscore runs split from the
-/// text around them).
-fn detection_words(text: &pdfcraft_render::PageText, info: &pdfcraft_render::PageInfo) -> Vec<pdfcraft_forms::detect::Word> {
-    page_words(text, info).into_iter().map(|(text, rect)| pdfcraft_forms::detect::Word { text, rect }).collect()
-}
-
 /// A page's words in reading order, in user space ([x0, y0, x1, y1]); runs of underscores are
 /// words of their own.
 pub(crate) fn page_words(text: &pdfcraft_render::PageText, info: &pdfcraft_render::PageInfo) -> Vec<(String, [f64; 4])> {
@@ -1678,85 +1657,6 @@ pub(crate) fn words_with(text: &pdfcraft_render::PageText, map: impl Fn(f32, f32
             (text, [a[0].min(b[0]), a[1].min(b[1]), a[0].max(b[0]), a[1].max(b[1])])
         })
         .collect()
-}
-
-impl Session {
-    /// Prepare a form ▸ automatic field detection: the fields `pages` (0-based; empty = all)
-    /// seem to ask for, named from their labels, as (page, candidate). Scanned pages (a picture
-    /// and no drawn shapes) are read from their pixels, see [`crate::scan_fields`].
-    pub fn detect_fields(&self, id: DocId, pages: &[usize]) -> Vec<(usize, pdfcraft_forms::detect::Candidate)> {
-        self.detect_fields_turned(id, pages).into_iter().map(|(page, c, _)| (page, c)).collect()
-    }
-
-    /// [`Self::detect_fields`], with how far each field turns (`/MK /R`) to read upright.
-    fn detect_fields_turned(&self, id: DocId, pages: &[usize]) -> Vec<(usize, pdfcraft_forms::detect::Candidate, i64)> {
-        let Some(doc) = self.get(id) else { return Vec::new() };
-        let Some(cos) = doc.editor.as_ref().map(|e| &e.cos) else { return Vec::new() };
-        let config = pdfcraft_render::RenderConfig { password: doc.password.as_deref().map(std::sync::Arc::from), ..Default::default() };
-        let mut r = pdfcraft_render::PageRenderer::new(doc.bytes.clone(), config);
-        let mut taken: Vec<String> = doc.form.iter().map(|f| f.name.clone()).collect();
-        let all = doc.info.pages.len();
-        let list: Vec<usize> = if pages.is_empty() { (0..all).collect() } else { pages.iter().copied().filter(|p| *p < all).collect() };
-        let mut out = Vec::new();
-        for page in list {
-            let Some(info) = doc.info.pages.get(page) else { continue };
-            let shapes = pdfcraft_forms::detect::page_shapes(cos, page);
-            let existing: Vec<[f64; 4]> = doc.form.iter().flat_map(|f| f.widgets.iter()).filter(|w| w.page == Some(page)).map(|w| w.rect).collect();
-            let (found, turn) = if shapes.boxes.is_empty() && shapes.rules.is_empty() && crate::scan_fields::is_scan(doc, page, info) {
-                // Labels come from the page's own text. Words that only /ActualText names (a stamp
-                // drawn as outlines) are no labels, and leave the scan to be read.
-                let own = crate::ocr::own_text(&mut r, page).ok();
-                self.detect_on_scan(id, &mut r, page, own.as_ref(), &existing, &taken)
-            } else {
-                let res =
-                    r.render(pdfcraft_render::RenderRequest { page, kind: pdfcraft_render::RequestKind::Text, scale: 1.0, ..Default::default() });
-                let words = res.text.map(|t| detection_words(&t, info)).unwrap_or_default();
-                (pdfcraft_forms::detect::detect(&words, &shapes, &existing, &taken), 0)
-            };
-            for c in found {
-                taken.push(c.name.clone());
-                out.push((page, c, turn));
-            }
-        }
-        out
-    }
-
-    /// Detect fields and add them, as one undoable step. Returns the new fields' names.
-    pub fn auto_detect_fields(&mut self, id: DocId, pages: &[usize]) -> Result<Vec<String>, EditError> {
-        let found = self.detect_fields_turned(id, pages);
-        if found.is_empty() {
-            return Ok(Vec::new());
-        }
-        let names = found.iter().map(|(_, c, _)| c.name.clone()).collect();
-        let mut edits = Vec::with_capacity(found.len());
-        for (page, c, turn) in found {
-            let tall = if turn % 180 == 0 { c.rect[3] - c.rect[1] } else { c.rect[2] - c.rect[0] };
-            let (kind, comb) = match c.kind {
-                pdfcraft_forms::detect::Kind::Text => (pdfcraft_forms::NewField::Text { multiline: tall > 30.0 }, None),
-                pdfcraft_forms::detect::Kind::CheckBox => (pdfcraft_forms::NewField::CheckBox, None),
-                pdfcraft_forms::detect::Kind::Comb { cells } => (pdfcraft_forms::NewField::Text { multiline: false }, Some(cells)),
-            };
-            // The page already draws the line or box the field sits on, so the field gets no
-            // border or fill of its own: an opaque fill would hide the printed form (#294, #2831).
-            let mut props = FieldProps {
-                appearance: Some(pdfcraft_forms::LookPatch { border: Some(None), fill: Some(None), ..Default::default() }),
-                ..Default::default()
-            };
-            if turn != 0 {
-                // A turned field keeps its place: the rectangle is already the one on the page.
-                props.rotation = Some((0, turn));
-                props.rect = Some((0, c.rect));
-            }
-            if let Some(cells) = comb {
-                props.max_len = Some(Some(cells));
-                props.flags = vec![(pdfcraft_forms::flags::COMB, true)];
-            }
-            edits.push(Edit::AddField { page, rect: c.rect, kind, name: Some(c.name.clone()) });
-            edits.push(Edit::SetFieldProps { name: c.name, props: Box::new(props) });
-        }
-        self.apply(id, Edit::Batch { label: "Detect form fields".into(), edits })?;
-        Ok(names)
-    }
 }
 
 #[cfg(test)]
@@ -2046,7 +1946,6 @@ pub fn resolve_javascript_document_path(source: Option<&std::path::Path>, raw: &
     crate::resolve_remote_document_path(source, raw)
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 pub struct PendingScript {
     pub id: DocId,
     /// A link action's: a failed one commits nothing.
@@ -2058,7 +1957,6 @@ pub struct PendingScript {
     page_edits: PageEdits,
     pub receiver: std::sync::mpsc::Receiver<pdfcraft_js::interaction::InteractiveEvent>,
 }
-#[cfg(not(target_arch = "wasm32"))]
 impl Session {
     /// Check document identity/generation and the JavaScript preference before accepting a worker completion.
     pub fn script_pending_current(&self, p: &PendingScript) -> bool {

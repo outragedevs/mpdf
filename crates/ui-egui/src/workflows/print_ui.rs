@@ -3,8 +3,6 @@
 //! (Size, Poster, Multiple, Booklet); orientation; comments & forms; and a live preview of the
 //! sheets. Printing sends the print-ready PDF to the system spooler; "Save as PDF" writes it.
 
-#[cfg(not(target_arch = "wasm32"))]
-use crate::file_filter::AddFilterAnyCase as _;
 use egui::{Color32, Pos2, Rect, Stroke, pos2, vec2};
 use pdfcraft_engine::print::{self, Binding, BookletSubset, Content, Layout, Orientation, PageOrder, SizeMode, Subset, spool};
 
@@ -31,7 +29,6 @@ pub(crate) const LABEL_CROP_PAGES: usize = 50;
 /// Two-sided reads running at once. A driver Windows can't reach holds its read for about 48 s,
 /// so picking printer after printer could otherwise start a thread for each; past this, the
 /// printer picked is asked once a read finishes.
-#[cfg(not(target_arch = "wasm32"))]
 const TWO_SIDED_READS: usize = 4;
 
 /// Lists the printers off the UI thread (the desktop app sets [`PdfCraftApp::printer_source`]):
@@ -72,57 +69,30 @@ pub fn system_two_sided() -> TwoSidedSource {
     std::sync::Arc::new(spool::two_sided)
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 type PaperInfo = (Vec<spool::Paper>, Option<spool::Paper>);
-#[cfg(not(target_arch = "wasm32"))]
 type PendingPaperInfo = (String, std::sync::mpsc::Receiver<PaperInfo>);
 
 /// The Print dialog's work in the background: the printer list being read, and the jobs being
 /// spooled, oldest first.
 #[derive(Default)]
 pub(crate) struct PrintTasks {
-    #[cfg(not(target_arch = "wasm32"))]
     printers: Option<std::sync::mpsc::Receiver<Vec<spool::Printer>>>,
     /// Two-sided support being read, by printer.
-    #[cfg(not(target_arch = "wasm32"))]
     two_sided: Vec<(String, std::sync::mpsc::Receiver<Option<bool>>)>,
-    #[cfg(not(target_arch = "wasm32"))]
     jobs: Vec<PrintJob>,
     /// The progress card is showing a print job (it is shared with other long jobs).
-    #[cfg(not(target_arch = "wasm32"))]
     showing_progress: bool,
     /// The driver options being read, per printer (`read_options_in_background`).
-    #[cfg(not(target_arch = "wasm32"))]
     options: Vec<(String, std::sync::mpsc::Receiver<Vec<spool::PrinterOption>>)>,
     /// The papers and default paper being read in the background, per printer (`read_papers_in_background`).
-    #[cfg(not(target_arch = "wasm32"))]
     papers: Vec<PendingPaperInfo>,
     /// Cached papers and default paper per printer so switching printers avoids re-querying.
-    #[cfg(not(target_arch = "wasm32"))]
     papers_cache: std::collections::HashMap<String, PaperInfo>,
-    /// The browser print being drawn, a sheet a frame (`web_print`).
-    #[cfg(target_arch = "wasm32")]
-    web_job: Option<crate::web_print::WebPrintJob>,
-    /// What went wrong after the browser print page was handed over, with the print-ready PDF
-    /// to download instead.
-    #[cfg(target_arch = "wasm32")]
-    web_failed: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
-    /// The last browser print's PDF and name, for that fallback.
-    #[cfg(target_arch = "wasm32")]
-    web_last: Option<(String, std::sync::Arc<Vec<u8>>)>,
 }
 
-/// The printers to offer when no [`PrinterSource`] is set: the spooler's, or in a browser its
-/// print dialog.
+/// The printers to offer when no [`PrinterSource`] is set: the spooler's.
 fn listed_printers() -> Vec<spool::Printer> {
-    #[cfg(target_arch = "wasm32")]
-    {
-        vec![spool::Printer { name: crate::web_print::BROWSER_PRINTER.to_string(), default: true, two_sided: None, description: String::new() }]
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        spool::printer_queues()
-    }
+    spool::printer_queues()
 }
 
 /// The first list is still being read and the user hasn't chosen yet (#160): no printer is
@@ -134,18 +104,16 @@ fn still_looking(d: &PrintDraft) -> bool {
 
 /// A printer's name as the dialog shows it.
 fn printer_label(name: &str) -> String {
-    if name == crate::web_print::BROWSER_PRINTER { crate::web_print::browser_printer_label().to_string() } else { name.to_string() }
+    name.to_string()
 }
 
 /// A job being spooled: its printer, the sheets sent so far of how many, and its worker's news.
-#[cfg(not(target_arch = "wasm32"))]
 struct PrintJob {
     printer: String,
     sheets: Option<(usize, usize)>,
     news: std::sync::mpsc::Receiver<JobNews>,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 enum JobNews {
     /// `(sent, sheets)`: the spooler has this many of the job's sheets.
     Sent(usize, usize),
@@ -168,10 +136,8 @@ fn offered(printer: Option<&str>, printers: &[spool::Printer]) -> bool {
 /// then sees the answer, or the disconnected channel of a worker that died, without waiting
 /// for some other event to draw (#2108 review). Declared before the worker's sender, so the
 /// sender is dropped first and the frame finds the channel closed.
-#[cfg(not(target_arch = "wasm32"))]
 struct WakeOnExit(Option<egui::Context>);
 
-#[cfg(not(target_arch = "wasm32"))]
 impl Drop for WakeOnExit {
     fn drop(&mut self) {
         if let Some(ctx) = &self.0 {
@@ -186,7 +152,6 @@ impl PdfCraftApp {
         let Some((i, _)) = self.active_ids() else { return };
         let (printers, printers_loading) = match self.printer_source.clone() {
             // The list from the last time the dialog opened, until the fresh one arrives.
-            #[cfg(not(target_arch = "wasm32"))]
             Some(source) => {
                 self.list_printers_in_background(source);
                 (self.print_draft.printers.clone(), true)
@@ -254,7 +219,6 @@ impl PdfCraftApp {
         if changed {
             self.print_draft.apply_setup();
         }
-        #[cfg(not(target_arch = "wasm32"))]
         if let Some(p) = printer {
             self.read_papers_in_background(p);
         }
@@ -306,7 +270,6 @@ impl PdfCraftApp {
     }
 
     /// Read the printer list in the background off the GUI thread; `poll_print` picks it up.
-    #[cfg(not(target_arch = "wasm32"))]
     fn list_printers_in_background(&mut self, source: PrinterSource) {
         // A list already being read is as fresh as a new one would be.
         if self.print_tasks.printers.is_some() {
@@ -325,7 +288,6 @@ impl PdfCraftApp {
 
     /// Read `printer`'s driver options off the GUI thread (#1818); `poll_print` picks them up.
     /// A read already under way for the same printer is left to finish.
-    #[cfg(not(target_arch = "wasm32"))]
     fn read_options_in_background(&mut self, printer: String) {
         if self.print_tasks.options.iter().any(|(p, _)| *p == printer) {
             return;
@@ -353,7 +315,6 @@ impl PdfCraftApp {
 
     /// The options read for `printer` arrived, or the read died. A read that a later click
     /// superseded (another printer's is awaited) is dropped.
-    #[cfg(not(target_arch = "wasm32"))]
     fn receive_options(&mut self, printer: String, options: Vec<spool::PrinterOption>) {
         let d = &mut self.print_draft;
         if d.driver_options_loading.as_deref() == Some(printer.as_str()) {
@@ -364,7 +325,6 @@ impl PdfCraftApp {
 
     /// Read `printer`'s papers and default paper off the GUI thread (#5861); `poll_print` picks them up.
     /// A read already under way for the same printer is left to finish.
-    #[cfg(not(target_arch = "wasm32"))]
     fn read_papers_in_background(&mut self, printer: String) {
         if let Some((papers, default_paper)) = self.print_tasks.papers_cache.get(&printer).cloned() {
             let d = &mut self.print_draft;
@@ -415,7 +375,6 @@ impl PdfCraftApp {
     }
 
     /// The papers and default paper read for `printer` arrived, or the read died.
-    #[cfg(not(target_arch = "wasm32"))]
     fn receive_papers(&mut self, printer: String, papers: Vec<spool::Paper>, default_paper: Option<spool::Paper>) {
         if !papers.is_empty() || default_paper.is_some() {
             self.print_tasks.papers_cache.insert(printer.clone(), (papers.clone(), default_paper.clone()));
@@ -436,109 +395,103 @@ impl PdfCraftApp {
 
     /// Pick up a printer list, driver options or a spooled job that finished (each frame).
     pub(crate) fn poll_print(&mut self) {
-        #[cfg(target_arch = "wasm32")]
-        self.poll_web_print();
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            if let Some(printer) = self.print_draft.read_papers_for.take() {
-                self.read_papers_in_background(printer);
+        if let Some(printer) = self.print_draft.read_papers_for.take() {
+            self.read_papers_in_background(printer);
+        }
+        let mut arrived_papers = Vec::new();
+        self.print_tasks.papers.retain(|(printer, rx)| match rx.try_recv() {
+            Ok((papers, def)) => {
+                arrived_papers.push((printer.clone(), papers, def));
+                false
             }
-            let mut arrived_papers = Vec::new();
-            self.print_tasks.papers.retain(|(printer, rx)| match rx.try_recv() {
-                Ok((papers, def)) => {
-                    arrived_papers.push((printer.clone(), papers, def));
-                    false
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) => true,
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    arrived_papers.push((printer.clone(), Vec::new(), None));
-                    false
-                }
-            });
-            for (printer, papers, def) in arrived_papers {
-                self.receive_papers(printer, papers, def);
+            Err(std::sync::mpsc::TryRecvError::Empty) => true,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                arrived_papers.push((printer.clone(), Vec::new(), None));
+                false
             }
-            if let Some(printer) = self.print_draft.read_options_for.take() {
-                self.read_options_in_background(printer);
+        });
+        for (printer, papers, def) in arrived_papers {
+            self.receive_papers(printer, papers, def);
+        }
+        if let Some(printer) = self.print_draft.read_options_for.take() {
+            self.read_options_in_background(printer);
+        }
+        let mut arrived = Vec::new();
+        self.print_tasks.options.retain(|(printer, rx)| match rx.try_recv() {
+            Ok(options) => {
+                arrived.push((printer.clone(), options));
+                false
             }
-            let mut arrived = Vec::new();
-            self.print_tasks.options.retain(|(printer, rx)| match rx.try_recv() {
-                Ok(options) => {
-                    arrived.push((printer.clone(), options));
-                    false
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) => true,
-                // A read that died offers nothing; the panel says so rather than wait.
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    arrived.push((printer.clone(), Vec::new()));
-                    false
-                }
-            });
-            for (printer, options) in arrived {
-                self.receive_options(printer, options);
+            Err(std::sync::mpsc::TryRecvError::Empty) => true,
+            // A read that died offers nothing; the panel says so rather than wait.
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                arrived.push((printer.clone(), Vec::new()));
+                false
             }
-            if let Some(rx) = &self.print_tasks.printers {
-                let printers = match rx.try_recv() {
-                    Ok(p) => Some(p),
-                    Err(std::sync::mpsc::TryRecvError::Empty) => None,
-                    // A source that died lists nothing new; the dialog keeps what it has.
-                    Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(self.print_draft.printers.clone()),
-                };
-                if let Some(printers) = printers {
-                    self.print_tasks.printers = None;
-                    let d = &mut self.print_draft;
-                    // A picked printer that is no longer listed falls back to the default too.
-                    let changed = if !d.printer_picked || !offered(d.printer.as_deref(), &printers) {
-                        d.printer_picked = false;
-                        let printer = default_printer(d, &printers);
-                        let changed = printer != d.printer;
-                        if changed {
-                            d.printer = printer;
-                            d.apply_setup();
-                        }
-                        changed
-                    } else {
-                        false
-                    };
-                    d.printers = printers;
-                    d.printers_loading = false;
+        });
+        for (printer, options) in arrived {
+            self.receive_options(printer, options);
+        }
+        if let Some(rx) = &self.print_tasks.printers {
+            let printers = match rx.try_recv() {
+                Ok(p) => Some(p),
+                Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                // A source that died lists nothing new; the dialog keeps what it has.
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(self.print_draft.printers.clone()),
+            };
+            if let Some(printers) = printers {
+                self.print_tasks.printers = None;
+                let d = &mut self.print_draft;
+                // A picked printer that is no longer listed falls back to the default too.
+                let changed = if !d.printer_picked || !offered(d.printer.as_deref(), &printers) {
+                    d.printer_picked = false;
+                    let printer = default_printer(d, &printers);
+                    let changed = printer != d.printer;
                     if changed {
-                        d.reset_unoverridden_custom_paper();
-                        d.apply_printer_papers(Vec::new());
-                        if let Some(p) = d.printer.clone() {
-                            self.read_papers_in_background(p);
-                        }
+                        d.printer = printer;
+                        d.apply_setup();
+                    }
+                    changed
+                } else {
+                    false
+                };
+                d.printers = printers;
+                d.printers_loading = false;
+                if changed {
+                    d.reset_unoverridden_custom_paper();
+                    d.apply_printer_papers(Vec::new());
+                    if let Some(p) = d.printer.clone() {
+                        self.read_papers_in_background(p);
                     }
                 }
             }
-            self.poll_two_sided();
-            let mut finished = Vec::new();
-            self.print_tasks.jobs.retain_mut(|job| {
-                loop {
-                    match job.news.try_recv() {
-                        Ok(JobNews::Sent(sent, sheets)) => job.sheets = Some((sent, sheets)),
-                        Ok(JobNews::Done(r)) => {
-                            finished.push((job.printer.clone(), r));
-                            break false;
-                        }
-                        Err(std::sync::mpsc::TryRecvError::Empty) => break true,
-                        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                            finished.push((job.printer.clone(), Err("the print job stopped unexpectedly".into())));
-                            break false;
-                        }
+        }
+        self.poll_two_sided();
+        let mut finished = Vec::new();
+        self.print_tasks.jobs.retain_mut(|job| {
+            loop {
+                match job.news.try_recv() {
+                    Ok(JobNews::Sent(sent, sheets)) => job.sheets = Some((sent, sheets)),
+                    Ok(JobNews::Done(r)) => {
+                        finished.push((job.printer.clone(), r));
+                        break false;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break true,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        finished.push((job.printer.clone(), Err("the print job stopped unexpectedly".into())));
+                        break false;
                     }
                 }
-            });
-            self.show_print_progress();
-            for (printer, result) in finished {
-                self.report_print_job(&printer, result);
             }
+        });
+        self.show_print_progress();
+        for (printer, result) in finished {
+            self.report_print_job(&printer, result);
         }
     }
 
     /// The oldest job being spooled on the progress card, counting its sheets as they reach the
     /// spooler, while no other long job holds the card.
-    #[cfg(not(target_arch = "wasm32"))]
     fn show_print_progress(&mut self) {
         let Some(job) = self.print_tasks.jobs.first() else {
             if std::mem::take(&mut self.print_tasks.showing_progress) {
@@ -572,7 +525,6 @@ impl PdfCraftApp {
 
     /// Pick up two-sided answers that arrived, and ask for the picked printer's when the list
     /// doesn't say, nobody has asked yet and fewer than [`TWO_SIDED_READS`] reads are running.
-    #[cfg(not(target_arch = "wasm32"))]
     fn poll_two_sided(&mut self) {
         let d = &mut self.print_draft;
         self.print_tasks.two_sided.retain(|(printer, rx)| match rx.try_recv() {
@@ -652,17 +604,6 @@ impl PdfCraftApp {
         };
         let to_printer = self.print_draft.printer.is_some();
         let sent = match self.print_draft.printer.clone() {
-            #[cfg(target_arch = "wasm32")]
-            Some(printer) if printer == crate::web_print::BROWSER_PRINTER => {
-                let sizes: Vec<(f64, f64)> = doc.info.pages.iter().map(|p| (f64::from(p.width), f64::from(p.height))).collect();
-                match print::layout(&sizes, &settings) {
-                    Ok(sheets) => self.print_in_browser(name, bytes, sheets.iter().map(|s| s.size).collect()),
-                    Err(e) => {
-                        self.notify_error(e);
-                        false
-                    }
-                }
-            }
             Some(printer) => {
                 let mut job = self.print_draft.job(&name);
                 // CUPS is told which way the sheets run (#2713), unless a driver choice already
@@ -686,7 +627,6 @@ impl PdfCraftApp {
     /// resolution first, which can take minutes for a long document. The dialog closes at once,
     /// the progress card counts the sheets as they reach the spooler, and the spooler's answer
     /// arrives as a notice.
-    #[cfg(not(target_arch = "wasm32"))]
     fn send_to_printer(&mut self, printer: String, bytes: Vec<u8>, mut job: spool::Job) -> bool {
         let (tx, rx) = std::sync::mpsc::channel();
         let ctx = self.ctx.clone();
@@ -720,88 +660,9 @@ impl PdfCraftApp {
         true
     }
 
-    /// A browser has no spooler: `submit` answers at once.
-    #[cfg(target_arch = "wasm32")]
-    fn send_to_printer(&mut self, printer: String, bytes: Vec<u8>, job: spool::Job) -> bool {
-        let result = spool::submit(&bytes, &job).map_err(|e| e.to_string());
-        let ok = result.is_ok();
-        self.report_print_job(&printer, result);
-        ok
-    }
-
-    /// Print through the browser's print dialog: start drawing `sheets` (the pages of the
-    /// print-ready `bytes`), a sheet a frame in [`PdfCraftApp::poll_print`]. A print still being
-    /// prepared is replaced. The dialog closes at once.
-    #[cfg(target_arch = "wasm32")]
-    fn print_in_browser(&mut self, name: String, bytes: Vec<u8>, sheets: Vec<(f64, f64)>) -> bool {
-        match crate::web_print::WebPrintJob::new(bytes, sheets, name) {
-            Ok(job) => {
-                let n = job.total().to_string();
-                self.print_tasks.web_job = Some(job);
-                self.notify_fmt("Preparing {n} sheets for printing…", &[("n", &n)]);
-                if let Some(ctx) = &self.ctx {
-                    ctx.request_repaint();
-                }
-                true
-            }
-            Err(e) => {
-                self.notify_error(e);
-                false
-            }
-        }
-    }
-
-    /// Draw the next sheet of the browser print, and hand the finished page to the browser.
-    #[cfg(target_arch = "wasm32")]
-    fn poll_web_print(&mut self) {
-        let failed: Vec<String> = self.print_tasks.web_failed.lock().map(|mut q| std::mem::take(&mut *q)).unwrap_or_default();
-        if let Some(e) = failed.into_iter().next() {
-            self.web_print_failed(&e);
-        }
-        let Some(job) = self.print_tasks.web_job.as_mut() else { return };
-        if !job.finished() {
-            if let Err(e) = job.step(&mut crate::web_print::blob_url) {
-                self.print_tasks.web_job = None;
-                self.notify_error(e);
-                return;
-            }
-            let (done, total) = (job.done().to_string(), job.total().to_string());
-            self.notify_fmt("Preparing sheet {done} of {total} for printing…", &[("done", &done), ("total", &total)]);
-            if let Some(ctx) = &self.ctx {
-                ctx.request_repaint();
-            }
-            return;
-        }
-        let Some(mut job) = self.print_tasks.web_job.take() else { return };
-        let html = job.html();
-        let urls = job.take_urls();
-        self.print_tasks.web_last = Some((job.name.clone(), job.pdf.clone()));
-        match crate::web_print::print_in_iframe(&html, urls, self.print_tasks.web_failed.clone(), self.ctx.clone()) {
-            Ok(()) => self.notify_tr("Opening the browser's print dialog…"),
-            Err(e) => self.web_print_failed(&e),
-        }
-    }
-
-    /// The browser wouldn't print (a sandboxed frame, a picture it couldn't decode): offer the
-    /// print-ready PDF as a download instead, so the work isn't lost.
-    #[cfg(target_arch = "wasm32")]
-    fn web_print_failed(&mut self, error: &str) {
-        let Some((name, pdf)) = self.print_tasks.web_last.take() else {
-            self.notify_error(error);
-            return;
-        };
-        let stem = name.trim_end_matches(".pdf").trim_end_matches(".PDF");
-        let file = format!("{stem} (print).pdf");
-        match crate::editing::download(&file, &pdf) {
-            Ok(()) => self.notify_fmt("Couldn't print from the browser ({e}); downloaded {name} to print instead", &[("e", error), ("name", &file)]),
-            Err(_) => self.notify_error(error),
-        }
-    }
-
     /// Print ▸ Save as PDF on the desktop: write to `save_override` (tests and automation), or
     /// ask where and write on a later frame. Returns `true` once written, or once the save picker
     /// is showing.
-    #[cfg(not(target_arch = "wasm32"))]
     fn save_print_pdf(&mut self, name: &str, bytes: Vec<u8>) -> bool {
         let write = move |app: &mut Self, path: std::path::PathBuf| match crate::editing::write_atomically(&path.to_string_lossy(), &bytes) {
             Ok(()) => {
@@ -817,28 +678,12 @@ impl PdfCraftApp {
             Some(p) => write(self, p.into()),
             None => {
                 let stem = name.trim_end_matches(".pdf").trim_end_matches(".PDF");
-                let dialog = rfd::AsyncFileDialog::new().add_filter_any_case("PDF", &["pdf"]).set_file_name(format!("{stem} (print).pdf"));
+                let dialog = rfd::AsyncFileDialog::new()
+                    .add_filter("PDF", &["pdf"])
+                    .set_file_name(crate::i18n::fmt(tl!("{name} (print).pdf"), &[("name", stem)]));
                 self.ask_one(crate::pickers::Ask::Save(dialog), None, move |app, path| {
                     write(app, path);
                 })
-            }
-        }
-    }
-
-    /// Print ▸ Save as PDF in a browser: download it, as Save does (#170). There is no folder to
-    /// choose and no file system to write to, so `save_override` doesn't apply.
-    #[cfg(target_arch = "wasm32")]
-    fn save_print_pdf(&mut self, name: &str, bytes: Vec<u8>) -> bool {
-        let stem = name.trim_end_matches(".pdf").trim_end_matches(".PDF");
-        let file = format!("{stem} (print).pdf");
-        match crate::editing::download(&file, &bytes) {
-            Ok(()) => {
-                self.notify_fmt("Downloaded {name}", &[("name", &file)]);
-                true
-            }
-            Err(e) => {
-                self.notify_fmt("Couldn't download {name}: {e}", &[("name", &file), ("e", &e)]);
-                false
             }
         }
     }
@@ -1027,7 +872,6 @@ mod tests {
     /// A job being spooled holds the progress card, counting its sheets as the spooler reports
     /// them; the card goes when the job ends and its answer arrives as a notice. A card another
     /// long job is showing is left alone.
-    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn the_progress_card_counts_the_sheets_of_a_print_job() {
         let mut app = PdfCraftApp::new();

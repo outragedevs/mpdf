@@ -572,7 +572,7 @@ fn replace_pages_applies_only_to_the_document_its_dialog_was_opened_on() {
     }
 }
 
-/// A file that fails to arrive asynchronously (the browser's `?file=` URL answering HTTP 404) is
+/// A file that fails to arrive asynchronously is
 /// reported in the app on the next frame, not only in the console (#173).
 #[test]
 fn a_failed_startup_url_is_reported_in_the_app() {

@@ -43,12 +43,7 @@ pub(super) const THUMB_BYTES: usize = 24 * 1024 * 1024;
 pub(super) const PAGE_BYTES: usize = 128 * 1024 * 1024;
 
 /// The largest whole-page allowance ([`page_budget`]).
-#[cfg(not(target_arch = "wasm32"))]
 const MAX_PAGE_BYTES: usize = 384 * 1024 * 1024;
-
-/// The web build's largest whole-page allowance ([`page_budget`]).
-#[cfg(target_arch = "wasm32")]
-const MAX_PAGE_BYTES: usize = 256 * 1024 * 1024;
 
 /// Rasters the size of the largest whole page on screen that the allowance holds between its
 /// limits: the pages on screen and the pages just behind and ahead of them.
@@ -871,7 +866,6 @@ impl DocView {
 fn receive_batch(pool: &RenderPool, mut receive: impl FnMut(pdfcraft_render::RenderedPage) -> usize) {
     let budget = if pool.is_inline() { 1 } else { RESULTS_PER_FRAME };
     let mut uploaded = 0usize;
-    #[cfg(not(target_arch = "wasm32"))]
     let started = std::time::Instant::now();
     for _ in 0..budget {
         let Some(r) = pool.try_recv() else { break };
@@ -880,7 +874,6 @@ fn receive_batch(pool: &RenderPool, mut receive: impl FnMut(pdfcraft_render::Ren
         if uploaded >= UPLOAD_BYTES_PER_FRAME {
             break;
         }
-        #[cfg(not(target_arch = "wasm32"))]
         if started.elapsed() >= std::time::Duration::from_millis(4) {
             break;
         }

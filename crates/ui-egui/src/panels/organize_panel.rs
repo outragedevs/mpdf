@@ -1,6 +1,6 @@
 //! Organize pages, laid out as Acrobat's panel: the pages selected (typed, or picked by kind from
 //! its menu); page options as a row of icon buttons (rotate both ways, delete, extract) and Insert,
-//! Replace, Split and Bates numbering; page setup (boxes, crop, transitions, templates, printing);
+//! Replace and Split; page setup (boxes, crop, transitions, templates, printing);
 //! and page labels and properties. It shows whenever the page grid does, so every way into
 //! Organize (the tool, the Edit panel, the command, `--organize`) gets the same controls, and the
 //! grid's own toolbar keeps only moving pages, their size, Save pages and Close.
@@ -117,7 +117,7 @@ pub(crate) fn panel(app: &mut PdfCraftApp, ui: &mut egui::Ui, t: &Tokens) {
             });
             ui.add_space(2.0);
             // Insert ▸: a blank page, pages from a file, or copies of the selected pages.
-            let insert = row(ui, t, "file-plus-2", tl!("Insert"), Availability::Ready, true);
+            let insert = row(ui, t, "file-plus-2", tl!("Insert"), true);
             egui::Popup::menu(&insert).align(egui::RectAlign::RIGHT_START).gap(6.0).show(|ui| {
                 if ui.button(tl!("Insert a blank page after the selection")).clicked() {
                     let crop = info.pages.get(last).map_or([0.0, 0.0, 612.0, 792.0], |p| p.crop);
@@ -131,35 +131,28 @@ pub(crate) fn panel(app: &mut PdfCraftApp, ui: &mut egui::Ui, t: &Tokens) {
                     act = Some(Act::Command("page.duplicate"));
                 }
             });
-            if row(ui, t, "replace", tl!("Replace"), Availability::Ready, false).clicked() {
+            if row(ui, t, "replace", tl!("Replace"), false).clicked() {
                 act = Some(Act::View(ViewAction::ReplacePages));
             }
-            if row(ui, t, "scissors", tl!("Split"), Availability::Ready, false).clicked() {
+            if row(ui, t, "scissors", tl!("Split"), false).clicked() {
                 act = Some(Act::View(ViewAction::Split));
             }
         });
-        if row(ui, t, "hash", tl!("Bates numbering"), Availability::Ready, false).clicked() {
-            act = Some(Act::Command("edit.bates"));
-        }
         divider(ui, t);
-        for (icon, label, availability, command) in [
-            ("square-dashed-mouse-pointer", "Set page boxes", Availability::Ready, Some("page.boxes")),
-            ("crop", "Crop pages", Availability::Ready, Some("page.crop")),
-            ("presentation", "Page transitions", Availability::Later, Some("page.transitions")),
-            ("file-text", "Page templates", Availability::Later, None),
-            ("printer", "Print pages", Availability::Ready, Some("print.dialog")),
+        for (icon, label, command) in [
+            ("square-dashed-mouse-pointer", "Set page boxes", "page.boxes"),
+            ("crop", "Crop pages", "page.crop"),
+            ("printer", "Print pages", "print.dialog"),
         ] {
-            if row(ui, t, icon, tl!(label), availability, false).clicked()
-                && let Some(command) = command
-            {
+            if row(ui, t, icon, tl!(label), false).clicked() {
                 act = Some(Act::Command(command));
             }
         }
         divider(ui, t);
-        if row(ui, t, "tag", tl!("Page labels"), Availability::Ready, false).clicked() {
+        if row(ui, t, "tag", tl!("Page labels"), false).clicked() {
             act = Some(Act::Command("page.number"));
         }
-        if row(ui, t, "info", tl!("Page properties"), Availability::Ready, false).clicked() {
+        if row(ui, t, "info", tl!("Page properties"), false).clicked() {
             act = Some(Act::Command("page.properties"));
         }
     });
@@ -208,18 +201,10 @@ pub(crate) fn page_props_body(ui: &mut egui::Ui, d: &mut crate::PagePropsDraft) 
     (ok, cancel)
 }
 
-/// Whether a row works in this build.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Availability {
-    Ready,
-    /// Not in PdfCraft yet: shown muted, as Acrobat lists it, and says it is planned when hovered.
-    Later,
-}
-
 /// One row of the panel: a monochrome icon and the label, as Acrobat draws them, with a corner
 /// mark when it opens a menu.
-fn row(ui: &mut egui::Ui, t: &Tokens, icon: &str, label: &str, availability: Availability, menu: bool) -> egui::Response {
-    let ready = availability == Availability::Ready && ui.is_enabled();
+fn row(ui: &mut egui::Ui, t: &Tokens, icon: &str, label: &str, menu: bool) -> egui::Response {
+    let ready = ui.is_enabled();
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), if ready { Sense::click() } else { Sense::hover() });
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ready, label));
     let press = theme::Press::track(ui, &resp);
@@ -239,10 +224,7 @@ fn row(ui: &mut egui::Ui, t: &Tokens, icon: &str, label: &str, availability: Ava
         let tri = vec![tip, tip + vec2(-5.0, 0.0), tip + vec2(0.0, -5.0)];
         ui.painter().add(egui::Shape::convex_polygon(tri, fg, Stroke::NONE));
     }
-    match availability {
-        Availability::Ready => theme::hand(resp),
-        Availability::Later => resp.on_hover_text(tl!("Planned")),
-    }
+    theme::hand(resp)
 }
 
 fn divider(ui: &mut egui::Ui, t: &Tokens) {

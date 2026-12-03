@@ -62,10 +62,7 @@ const PICKERS: &[&str] = &[
     "ocr.recognize_batch",
     "form.merge_data",
     "export.docx",
-    "export.pptx",
-    "export.html",
     "export.rtf",
-    "measure.export",
 ];
 
 #[test]
@@ -99,10 +96,6 @@ fn every_registered_command_is_implemented() {
         app.apply_edit(pdfcraft_engine::Edit::RotatePages { pages: vec![0], degrees: 90 });
         if spec.id == "edit.redo" {
             app.undo();
-        }
-        if spec.id == "prepress.marks.remove" {
-            use pdfcraft_engine::{Edit, PrinterMarks};
-            app.apply_edit(Edit::AddPrinterMarks { pages: vec![0], settings: PrinterMarks::default(), replace: false });
         }
         // Copying comments needs a selected comment; pasting needs copied ones.
         if matches!(spec.id, "comment.copy" | "comment.paste") {

@@ -77,8 +77,7 @@ pub fn document_thai_font() -> Option<&'static CraftFont> {
 
 /// The `Deva` craft-fonts faces for Devanagari interface text (the Hindi catalog, file names,
 /// document titles), in manifest order. Empty when built without craft-fonts or when its revision
-/// has no Devanagari face; a desktop build then falls back to one font already installed on the
-/// machine (`SYSTEM_DEVANAGARI_FALLBACK`), and the web build shows replacement boxes.
+/// has no Devanagari face; Devanagari text then shows replacement boxes.
 pub fn ui_devanagari_fonts() -> Vec<&'static CraftFont> {
     CRAFT_FONTS.iter().filter(|f| f.covers("Deva")).collect()
 }
@@ -330,7 +329,6 @@ mod tests {
         for face in &other {
             let len = face.bytes.len();
             let native_ui = NATIVE_UI_CJK_FAMILIES.contains(&face.family);
-            assert!(!cfg!(target_arch = "wasm32") || !native_ui, "native UI face in web payload");
             let cap = if native_ui { MAX_NATIVE_UI_CJK_BYTES } else { MAX_OTHER_CJK_BYTES };
             assert!(u64::try_from(len).is_ok_and(|n| n <= cap), "{} is embedded at {len} bytes", face.name());
         }

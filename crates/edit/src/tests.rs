@@ -106,14 +106,12 @@ fn an_added_image_crop_keeps_some_of_each_axis() {
 #[test]
 fn tokens_expand() {
     let c = cx();
-    assert_eq!(expand("Page <<1>> of <<n>>", 3, 10, 0, &c), "Page 3 of 10");
-    assert_eq!(expand("<<1 of n>> · <<Page 1>> · <<1/n>>", 2, 5, 0, &c), "2 of 5 · Page 2 · 2/5");
-    assert_eq!(expand("<<m/d/yyyy>> <<yyyy-mm-dd>> <<mmmm d, yyyy>>", 1, 1, 0, &c), "10/1/2026 2026-10-01 October 1, 2026");
-    assert_eq!(expand("<<yyyy/mm/dd>> <<yyyy/m/d>>", 1, 1, 0, &c), "2026/10/01 2026/10/1");
-    assert_eq!(expand("<<dd.mm.yyyy>> <<d.m.yyyy>> <<dd.mm.yy>> <<d.m.yy>>", 1, 1, 0, &c), "01.10.2026 1.10.2026 01.10.26 1.10.26");
-    assert_eq!(expand("<<Bates Number#6#100#ABC#-X>>", 1, 1, 104, &c), "ABC000104-X");
-    assert_eq!(expand("keep <<unknown>> and <<unclosed", 1, 1, 0, &c), "keep <<unknown>> and <<unclosed");
-    assert_eq!(bates_start("x <<Bates Number#6#100#A#B>>"), Some(100));
+    assert_eq!(expand("Page <<1>> of <<n>>", 3, 10, &c), "Page 3 of 10");
+    assert_eq!(expand("<<1 of n>> · <<Page 1>> · <<1/n>>", 2, 5, &c), "2 of 5 · Page 2 · 2/5");
+    assert_eq!(expand("<<m/d/yyyy>> <<yyyy-mm-dd>> <<mmmm d, yyyy>>", 1, 1, &c), "10/1/2026 2026-10-01 October 1, 2026");
+    assert_eq!(expand("<<yyyy/mm/dd>> <<yyyy/m/d>>", 1, 1, &c), "2026/10/01 2026/10/1");
+    assert_eq!(expand("<<dd.mm.yyyy>> <<d.m.yyyy>> <<dd.mm.yy>> <<d.m.yy>>", 1, 1, &c), "01.10.2026 1.10.2026 01.10.26 1.10.26");
+    assert_eq!(expand("keep <<unknown>> and <<unclosed", 1, 1, &c), "keep <<unknown>> and <<unclosed");
 }
 
 #[test]
@@ -260,21 +258,51 @@ fn header_start_number_that_would_wrap_is_refused_without_drawing() {
     assert_eq!(marks_present(&doc).len(), 1);
 }
 
+/// mPDF removed Bates numbering: a template with its token (an old script's, say) is refused by
+/// name, not drawn as the token's own characters, and nothing is drawn.
 #[test]
-fn header_bates_start_that_would_overflow_is_refused_without_drawing() {
-    // A Bates start of u64::MAX has no room for a second page. The run must be refused up front
-    // instead of overflowing (a panic in debug builds, a wrap to 0 in release builds).
+fn a_bates_token_is_refused_as_removed_without_drawing() {
     let mut doc = fixture();
     let hf = HeaderFooter {
-        text: [String::new(), String::new(), "<<Bates Number#6#18446744073709551615#A#B>>".into(), String::new(), String::new(), String::new()],
+        text: [String::new(), String::new(), "<<Bates Number#6#1#A#B>>".into(), String::new(), String::new(), String::new()],
         ..HeaderFooter::default()
     };
     let err = add_header_footer(&mut doc, &[0, 1], &hf, false, &cx()).unwrap_err();
-    assert!(err.to_string().contains("Bates"), "{err}");
+    assert!(err.to_string().contains("Bates numbering was removed"), "{err}");
     assert!(marks_present(&doc).is_empty(), "nothing is drawn when the run is refused");
-    // A single page still fits the start number itself.
-    add_header_footer(&mut doc, &[0], &hf, false, &cx()).unwrap();
-    assert_eq!(marks_present(&doc).len(), 1);
+}
+
+/// Only a token the parser before the removal read as a Bates number is refused, found as it
+/// found one: `<<Bates Number` left unclosed, or closed only after another `<<…>>`, was text
+/// then and is drawn as text now.
+#[test]
+fn only_a_complete_bates_token_is_refused() {
+    for (template, refused) in [
+        ("<<Bates Number#6#1##>>", true),
+        ("<<Bates Number>>", true),
+        ("Ref <<Bates Number#3#5#A-#-Z>> of <<n>>", true),
+        ("<<1>> <<Bates Number#6#1##>>", true),
+        ("<<<Bates Number#6#1##>>", true),
+        ("<<x <<Bates Number>>", true),
+        ("Filed under <<Bates Number", false),
+        ("<<Bates Number and more text", false),
+        ("Bates Number#6#1##>>", false),
+        ("<< Bates Number>>", false),
+        ("<<Page 1>> <<Bates Number", false),
+    ] {
+        assert_eq!(has_bates_token(template), refused, "{template:?}");
+        let hf = HeaderFooter {
+            text: [template.into(), String::new(), String::new(), String::new(), String::new(), String::new()],
+            ..HeaderFooter::default()
+        };
+        let mut doc = fixture();
+        let applied = add_header_footer(&mut doc, &[0], &hf, false, &cx());
+        assert_eq!(applied.is_err(), refused, "{template:?}: {applied:?}");
+        if !refused {
+            let drawn = streams(&reopen(&doc), 0).concat();
+            assert!(drawn.contains("Bates Number"), "drawn as text: {template:?}");
+        }
+    }
 }
 
 #[test]
@@ -327,7 +355,7 @@ fn shrink_scales_the_original_content_into_the_band_between_header_and_footer() 
     let mut doc = fixture();
     // 8 pt text, margins 36 top and bottom: the header takes 36 + 8 (+ 4 clearance) at the top,
     // the footer 36 + 6.4 (its capitals above the baseline, + 4) at the bottom.
-    add_header_footer(&mut doc, &[0], &shrinking("ACME", "<<Bates Number#6#1##>>"), false, &cx()).unwrap();
+    add_header_footer(&mut doc, &[0], &shrinking("ACME", "<<1>>"), false, &cx()).unwrap();
     let doc = reopen(&doc);
     let s = streams(&doc, 0);
     // q-wrapper, shrink, original, Q-wrapper, header/footer.
@@ -340,7 +368,7 @@ fn shrink_scales_the_original_content_into_the_band_between_header_and_footer() 
     // The page's corners land on the band, centred across.
     assert!(near(map_point(m, 0.0, 0.0), ((600.0 - 600.0 * k) / 2.0, 46.4)), "{m:?}");
     assert!(near(map_point(m, 600.0, 800.0), ((600.0 + 600.0 * k) / 2.0, 800.0 - 48.0)), "{m:?}");
-    assert!(s[4].contains("(000001) Tj"), "{}", s[4]);
+    assert!(s[4].contains("(1) Tj"), "{}", s[4]);
 }
 
 #[test]
@@ -8293,7 +8321,7 @@ fn header_and_watermark_drawability_matches_what_applying_refuses() {
     for (text, refused) in [
         ("Страница <<1>> из 1 / Page <<1>> of 1", Some('С')),
         ("TEST-001 <<Page 1 of n>>", None),
-        ("Café — 5€ ™ <<Bates Number#6#1#ACME-#>>", None),
+        ("Café — 5€ ™ ACME-<<1>>", None),
         ("Left\r\nRight", None),
         ("A\rB", Some('\r')),
         ("line one\nΕλληνικά", Some('Ε')),
@@ -8320,7 +8348,7 @@ fn header_and_watermark_drawability_matches_what_applying_refuses() {
 fn thai_headers_footers_and_watermarks_are_drawn_from_the_thai_face() {
     let blank = String::new;
     let footer = HeaderFooter {
-        text: [blank(), "หน้า <<1>> บุญฤทธิ์".into(), blank(), blank(), blank(), "น้ำ <<Bates Number#3#1#ก-#>>".into()],
+        text: [blank(), "หน้า <<1>> บุญฤทธิ์".into(), blank(), blank(), blank(), "น้ำ ก-<<1>>".into()],
         ..HeaderFooter::default()
     };
     let wm = Watermark { text: "ลับ ปั้น\nDRAFT".into(), ..Watermark::default() };
@@ -8353,7 +8381,7 @@ fn thai_headers_footers_and_watermarks_are_drawn_from_the_thai_face() {
             assert_eq!(f.name(b"Subtype"), Some(&b"Type3"[..]));
             mapped += &String::from_utf8_lossy(&stream_bytes(&doc, f.get(b"ToUnicode").unwrap()).unwrap());
         }
-        // น้ำ, ก (the Bates prefix) and ปั้น copy as typed.
+        // น้ำ, ก and ปั้น copy as typed.
         for text in ["<0E190E490E33>", "<0E01>", "<0E1B0E310E49>"] {
             assert!(mapped.contains(text), "{text} in {mapped}");
         }
@@ -8396,7 +8424,7 @@ fn page_text_the_standard_fonts_cant_draw_is_refused() {
         text: [t.into(), String::new(), String::new(), String::new(), String::new(), String::new()],
         ..HeaderFooter::default()
     };
-    add_header_footer(&mut doc, &[0], &hf("Left\r\n<<Bates Number#6#1#ACME-#>>"), true, &cx()).unwrap();
+    add_header_footer(&mut doc, &[0], &hf("Left\r\nACME-<<1>>"), true, &cx()).unwrap();
     assert!(add_header_footer(&mut doc, &[0], &hf("A\rB"), true, &cx()).unwrap_err().to_string().contains("U+000D"));
     // Arabic is shaped with the craft-fonts Arabic face (#403): drawable when that face is built
     // in, refused (never written as `?`) when it isn't. Text left to the standard font still counts.
@@ -11258,52 +11286,6 @@ fn paragraph_breaks_get_their_own_spacing() {
     assert!(b.len() >= 2 && (gap_after_first(&b) - 12.0).abs() < 0.5, "{b:?}");
 }
 
-/// Printer marks: drawn outside the trim box as a removable page mark; the page
-/// is widened to make room when asked and the trim box stays; running again replaces them.
-#[test]
-fn printer_marks_are_drawn_outside_the_trim_box_and_removable() {
-    use crate::printer_marks::PrinterMarks;
-    let mut doc = fixture();
-    let page_content_text = |doc: &Document, page: usize| String::from_utf8_lossy(&page_content_bytes(doc, page)).into_owned();
-    let page = page_list(&doc)[0].clone();
-    // A trim box inside a letter-size page, 36 pt in: room for the marks, bleed marks included
-    // (the bleed box is 9 pt out, so they reach 33 pt beyond the trim box), without widening.
-    doc.update_dict(page.obj, |d| {
-        d.set(b"MediaBox".to_vec(), Object::Array([0.0, 0.0, 612.0, 792.0].iter().map(|v| Object::Real(*v)).collect()));
-        d.set(b"TrimBox".to_vec(), Object::Array([36.0, 36.0, 576.0, 756.0].iter().map(|v| Object::Real(*v)).collect()));
-        d.set(b"BleedBox".to_vec(), Object::Array([27.0, 27.0, 585.0, 765.0].iter().map(|v| Object::Real(*v)).collect()));
-    })
-    .unwrap();
-    let marks = PrinterMarks { label: "Quote 1042.pdf".into(), date: "2026-10-13".into(), ..PrinterMarks::default() };
-    let widened = add_printer_marks(&mut doc, &[0, 1], &marks, false).unwrap();
-    assert_eq!(widened, vec![1], "page 2 has no trim box inside its media box, so it was widened");
-    assert_eq!(marks_present(&doc), vec![MarkKind::PrinterMarks]);
-    let text = page_content_text(&doc, 0);
-    assert!(text.contains("/PCMark /PrinterMarks"), "{text}");
-    // A trim mark at the lower-left corner: vertical below the box, horizontal to its left.
-    assert!(text.contains("36 30 m 36 12 l S") && text.contains("30 36 m 12 36 l S"), "{text}");
-    assert!(text.contains("/PCReg CS 1 SCN /PCReg cs 1 scn"), "registration colour: {text}");
-    assert!(!text.contains("1 1 1 1 K"), "not four process inks alone: {text}");
-    assert!(text.contains("[1 1] 0 d") && text.contains("27 21 m 27 3 l S"), "dashed bleed marks: {text}");
-    assert!(text.contains("1 0 0 0 k") && text.contains("0 0 0 0.25 k"), "colour bars: {text}");
-    assert!(text.contains("(Quote 1042.pdf  1 of 3  2026-10-13) Tj"), "page information: {text}");
-    // Page 2: the media box grew by 36 pt a side around its (whole-page) trim box.
-    let p2 = page_list(&doc)[1].clone();
-    let media: Vec<f64> = p2.dict.get(b"MediaBox").and_then(|m| m.as_array()).unwrap().iter().filter_map(|v| v.as_f64()).collect();
-    assert_eq!(media, vec![-36.0, -36.0, 636.0, 836.0]);
-    // Again with replace: still one set of marks per page; without replace, two.
-    add_printer_marks(&mut doc, &[0], &marks, true).unwrap();
-    assert_eq!(page_content_text(&doc, 0).matches("/PCMark /PrinterMarks").count(), 1);
-    add_printer_marks(&mut doc, &[0], &marks, false).unwrap();
-    assert_eq!(page_content_text(&doc, 0).matches("/PCMark /PrinterMarks").count(), 2);
-    assert_eq!(remove_marks(&mut doc, &[0, 1], MarkKind::PrinterMarks).unwrap(), 3);
-    assert!(marks_present(&doc).is_empty());
-    // Nothing chosen, or a bad weight, is refused.
-    let none = PrinterMarks { trim: false, bleed: false, registration: false, color_bars: false, page_info: false, ..PrinterMarks::default() };
-    assert!(add_printer_marks(&mut doc, &[0], &none, false).is_err());
-    assert!(add_printer_marks(&mut doc, &[0], &PrinterMarks { line_weight: 0.0, ..PrinterMarks::default() }, false).is_err());
-}
-
 /// Convert colours: device, ICC-based and separation colours in page content
 /// and forms become the target's operators; black is preserved; patterns stay; a second run
 /// finds nothing.
@@ -11363,52 +11345,6 @@ fn colours_are_converted_to_gray_rgb_and_cmyk() {
     let t = flat(&page_content_bytes(&rgbd, 0));
     assert!(t.contains("1 0 0 rg 30 30 20 20 re f"), "{t}");
     assert!(t.contains("1 0 0 rg 10 10 50 50 re f"), "already RGB, kept: {t}");
-}
-
-/// Fix hairlines: zero-width strokes and strokes thinner than the threshold on
-/// the page (after the CTM) get the chosen width, in page content and the forms it draws; wider
-/// lines, and glyphs and patterns unless asked, are left alone.
-#[test]
-fn hairlines_are_widened_in_page_content_and_forms() {
-    use crate::hairlines::{Hairlines, fix_hairlines};
-    let mut doc = fixture();
-    let page = page_list(&doc)[0].clone();
-    // A form drawn at half scale with a 0.1 pt line (0.05 pt on the page) and a 4 pt line.
-    let mut fd = Dict::new();
-    fd.set(b"Type".to_vec(), Object::name("XObject"));
-    fd.set(b"Subtype".to_vec(), Object::name("Form"));
-    fd.set(b"BBox".to_vec(), Object::Array([0.0, 0.0, 100.0, 100.0].iter().map(|v| Object::Real(*v)).collect()));
-    let form = doc.add(Object::Stream(Stream::flate(fd, b"0.1 w 0 0 m 50 50 l S 4 w 0 50 m 50 0 l S")));
-    let content = b"0 w 10 10 m 100 10 l S 2 w 10 20 m 100 20 l S q 0.5 0 0 0.5 0 0 cm 0.2 w 0 0 m 10 10 l S /Fm1 Do Q 0.5 w 10 30 m 100 30 l S";
-    let cs = doc.add(Object::Stream(Stream::flate(Dict::new(), content)));
-    let mut xo = Dict::new();
-    xo.set(b"Fm1".to_vec(), Object::Ref(form));
-    let mut res = Dict::new();
-    res.set(b"XObject".to_vec(), Object::Dict(xo));
-    doc.update_dict(page.obj, |d| {
-        d.set(b"Contents".to_vec(), Object::Ref(cs));
-        d.set(b"Resources".to_vec(), Object::Dict(res));
-    })
-    .unwrap();
-    let fixed = fix_hairlines(&mut doc, &[0], &Hairlines::default()).unwrap();
-    // Page: the 0 w line and the 0.2 w line at half scale (0.1 pt); the 2 pt and 0.5 pt lines stay.
-    // Form: the 0.1 w line (0.05 pt on the page); the 4 pt line stays.
-    assert_eq!(fixed, crate::hairlines::Fixed { lines: 3, pages: 1, elsewhere: 0 });
-    let flat = |b: &[u8]| String::from_utf8_lossy(b).split_whitespace().collect::<Vec<_>>().join(" ");
-    let text = flat(&page_content_bytes(&doc, 0));
-    assert!(text.contains("0.72 w 10 10 m 100 10 l S"), "zero width → 0.72 pt: {text}");
-    assert!(text.contains("2 w 10 20 m 100 20 l S") && text.contains("0.5 w 10 30 m 100 30 l S"), "wider lines untouched: {text}");
-    assert!(text.contains("1.44 w 0 0 m 10 10 l S"), "under a half-scale CTM the width is doubled: {text}");
-    let Object::Stream(fs) = &*doc.get(form) else { panic!() };
-    let ft = flat(&fs.decoded().unwrap());
-    assert!(ft.contains("1.44 w 0 0 m 50 50 l S") && ft.contains("4 w 0 50 m 50 0 l S"), "{ft}");
-    // Nothing left to fix: a second run changes nothing.
-    assert_eq!(fix_hairlines(&mut doc, &[0], &Hairlines::default()).unwrap().lines, 0);
-    // A stricter threshold catches the 0.5 pt line too, with a custom width.
-    let fixed = fix_hairlines(&mut doc, &[0], &Hairlines { narrower_than: 0.6, width: 1.0, ..Hairlines::default() }).unwrap();
-    assert_eq!(fixed.lines, 1);
-    assert!(flat(&page_content_bytes(&doc, 0)).contains("1 w 10 30 m 100 30 l S"));
-    assert!(fix_hairlines(&mut doc, &[0], &Hairlines { width: 0.0, ..Hairlines::default() }).is_err());
 }
 
 /// #3087: flattening comments leaves alone what isn't a comment: links, and the non-markup

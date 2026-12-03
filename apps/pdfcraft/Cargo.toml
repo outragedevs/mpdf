@@ -21,7 +21,7 @@ pdfcraft-engine = { workspace = true }
 pdfcraft-platform = { workspace = true }
 # wgpu draws; OpenGL (glow) is the fallback when wgpu can't start on an old or unusual GPU or
 # driver (#461, #435, #392), and can be chosen with PDFCRAFT_RENDERER=gl.
-eframe = { workspace = true, features = ["default_fonts", "wgpu", "glow", "accesskit", "wayland", "x11", "persistence", "links", "clipboard"] }
+eframe = { workspace = true, features = ["default_fonts", "wgpu", "glow", "accesskit", "persistence", "links", "clipboard"] }
 egui = { workspace = true, features = ["default_fonts", "monochrome_emoji_fonts"] }
 serde_json = { workspace = true }
 # Records from every crate go to standard error and the log file (src/logging.rs).
@@ -39,24 +39,9 @@ ron = "0.12"
 # behind a safe API. Same version as PhotoCraft. Pinned exactly: review the diff before bumping.
 fmv-macos-events = "=0.1.0"
 
-[target.'cfg(target_os = "linux")'.dependencies]
-# Asks the Wayland compositor which GPU it draws with (linux-dmabuf feedback), so the window is
-# drawn on that one (src/compositor_gpu.rs). Both are already in the tree through winit.
-wayland-client = "0.31"
-wayland-protocols = { version = "0.32", features = ["client"] }
-
-[target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
-# Whether the window is on Wayland, where it can't bring itself forward (src/single_instance.rs).
-# Already in the tree through winit and eframe.
-raw-window-handle = "0.6"
-
 [dev-dependencies]
 # Waits for wgpu's adapter, device and error-scope futures in tests (already in the tree through wgpu).
 pollster = "1.0"
-
-[target.'cfg(target_os = "linux")'.dev-dependencies]
-# Exercise the vendored Wayland scroll policy with the actual winit event type.
-winit = { version = "0.30", default-features = false, features = ["wayland"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 # Which GPU drives which display (EnumDisplayDevices), so the window is drawn on the GPU that

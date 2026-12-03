@@ -3,7 +3,6 @@
 //! Files are picked asynchronously and used on a later frame: desktop builds through `pickers`
 //! (a blocking picker crashes the app on macOS), browsers through `requests`.
 
-use crate::file_filter::AddFilterAnyCase as _;
 use std::sync::Arc;
 
 use pdfcraft_engine::{DocId, Edit, SplitBy};
@@ -29,21 +28,18 @@ pub enum FilePurpose {
     RedactWords,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 fn discover_fonts_safely(
     discover: impl FnOnce() -> Vec<pdfcraft_engine::text_fonts::FontFile> + std::panic::UnwindSafe,
 ) -> Vec<pdfcraft_engine::text_fonts::FontFile> {
     std::panic::catch_unwind(discover).unwrap_or_default()
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]
 struct FontScanCache {
     files: Option<Vec<pdfcraft_engine::text_fonts::FontFile>>,
     loading: bool,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 impl FontScanCache {
     fn begin(&mut self, reload: bool) -> bool {
         if self.loading || (!reload && self.files.is_some()) {
@@ -62,7 +58,6 @@ impl FontScanCache {
 
 /// Discover installed document fonts off the GUI thread. Reload permits retrying a
 /// failed scan or discovering newly installed fonts without restarting the app.
-#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn installed_font_files(ctx: &egui::Context, reload: bool) -> Option<Vec<pdfcraft_engine::text_fonts::FontFile>> {
     use std::sync::{Mutex, OnceLock};
     type Files = Arc<Mutex<FontScanCache>>;
@@ -94,16 +89,16 @@ pub(crate) fn installed_font_files(ctx: &egui::Context, reload: bool) -> Option<
 fn files_picker(purpose: FilePurpose) -> rfd::AsyncFileDialog {
     let dialog = rfd::AsyncFileDialog::new();
     if matches!(purpose, FilePurpose::TextFont { .. }) {
-        return dialog.add_filter_any_case("TrueType / OpenType font", &["ttf", "otf"]);
+        return dialog.add_filter("TrueType / OpenType font", &["ttf", "otf"]);
     }
     if purpose == FilePurpose::RedactWords {
-        return dialog.add_filter_any_case(tl!("Text"), &["txt"]);
+        return dialog.add_filter(tl!("Text"), &["txt"]);
     }
     if !matches!(purpose, FilePurpose::CreateMultiple | FilePurpose::CreateMultipleSeparate | FilePurpose::InsertPages | FilePurpose::Combine) {
-        return dialog.add_filter_any_case("PDF", &["pdf"]);
+        return dialog.add_filter("PDF", &["pdf"]);
     }
     let all: Vec<&str> = std::iter::once("pdf").chain(pdfcraft_engine::CONVERTIBLE).collect();
-    dialog.add_filter_any_case(tl!("PDF, images and text"), &all).add_filter_any_case("PDF", &["pdf"])
+    dialog.add_filter(tl!("PDF, images and text"), &all).add_filter("PDF", &["pdf"])
 }
 
 /// The Replace Pages dialog: the chosen file and the ranges (1-based, inclusive).
@@ -303,7 +298,6 @@ impl Default for RotateDraft {
 }
 
 /// A picked file's name and bytes, or its name and why it can't be read.
-#[cfg(not(target_arch = "wasm32"))]
 fn read_named(path: &std::path::Path) -> Result<(String, Vec<u8>), (String, String)> {
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "file.pdf".into());
     match std::fs::read(path) {
@@ -357,37 +351,10 @@ impl PdfCraftApp {
     }
 
     pub(crate) fn pick_files(&mut self, purpose: FilePurpose, multiple: bool) {
-        #[cfg(not(target_arch = "wasm32"))]
         self.pick(crate::pickers::PickFor::Files(purpose), files_picker(purpose), multiple);
-        #[cfg(target_arch = "wasm32")]
-        {
-            let requests = self.requests.clone();
-            let ctx = self.ctx.clone();
-            // The document to insert into is the one active now, not whichever is active when
-            // the browser has finished reading the file (#167).
-            let request = self.file_request(purpose, Vec::new());
-            wasm_bindgen_futures::spawn_local(async move {
-                let dialog = files_picker(purpose);
-                let handles = if multiple { dialog.pick_files().await.unwrap_or_default() } else { dialog.pick_file().await.into_iter().collect() };
-                let mut files = Vec::new();
-                for h in handles {
-                    files.push((h.file_name(), h.read().await));
-                }
-                if !files.is_empty()
-                    && let Ok(mut q) = requests.lock()
-                {
-                    q.push(FileRequest { files, ..request });
-                }
-                // The read may finish while the app is idle: wake it to use the files.
-                if let Some(ctx) = ctx {
-                    ctx.request_repaint();
-                }
-            });
-        }
     }
 
     /// Read the picked files and use them.
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn use_paths(&mut self, purpose: FilePurpose, paths: &[std::path::PathBuf]) {
         if purpose == FilePurpose::CreateMultiple {
             // Each file is read when its turn comes, so the selection's bytes are not all held at once.
@@ -450,7 +417,7 @@ impl PdfCraftApp {
             let incoming = files
                 .into_iter()
                 .zip(modified)
-                .map(|((name, bytes), modified)| crate::combine_ui::Incoming { name, bytes: Arc::new(bytes), modified, note: None, open_doc: None })
+                .map(|((name, bytes), modified)| crate::combine_ui::Incoming { modified, ..crate::combine_ui::Incoming::new(name, bytes) })
                 .collect();
             self.stage_combine_with(incoming);
         } else {
@@ -460,7 +427,6 @@ impl PdfCraftApp {
 
     /// Files dropped on the Combine files tab join its list in the order dropped (see
     /// [`Self::add_dropped_to_combine`]); a folder adds the files in it and its subfolders.
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn drop_into_combine(&mut self, dropped: Vec<egui::DroppedFileHandle>, _ctx: &egui::Context) {
         let mut files = Vec::new();
         for f in dropped {
@@ -485,29 +451,6 @@ impl PdfCraftApp {
             }
         }
         self.add_dropped_to_combine(files);
-    }
-
-    /// Browsers read dropped files asynchronously; they join the Combine files list next frame.
-    #[cfg(target_arch = "wasm32")]
-    pub(crate) fn drop_into_combine(&mut self, dropped: Vec<egui::DroppedFileHandle>, ctx: &egui::Context) {
-        let requests = self.requests.clone();
-        let request = FileRequest { dropped: true, ..self.file_request(FilePurpose::Combine, Vec::new()) };
-        let ctx = ctx.clone();
-        wasm_bindgen_futures::spawn_local(async move {
-            // One after another, so they join the list in the order dropped.
-            let mut files = Vec::new();
-            for f in dropped {
-                if let Ok(bytes) = f.bytes_async().await {
-                    files.push((dropped_name(&f), bytes));
-                }
-            }
-            if !files.is_empty()
-                && let Ok(mut q) = requests.lock()
-            {
-                q.push(FileRequest { files, ..request });
-                ctx.request_repaint();
-            }
-        });
     }
 
     /// A request to use `files` for `purpose`, bound to the document it will edit: the active
@@ -666,7 +609,7 @@ impl PdfCraftApp {
                     continue;
                 }
             };
-            match self.session.insert_source_inline(id, &name, &Arc::new(bytes)) {
+            match self.session.insert_source(id, &name, &Arc::new(bytes)) {
                 Ok((pages, bytes)) => {
                     if self.apply_edit(Edit::InsertPagesFrom {
                         name,
@@ -678,7 +621,7 @@ impl PdfCraftApp {
                         at = at.saturating_add(pages);
                     }
                 }
-                Err(e) => self.notify_error(e),
+                Err(e) => self.notify_edit_error(&e),
             }
         }
         if at > start
@@ -776,7 +719,7 @@ impl PdfCraftApp {
         }
     }
 
-    /// Write named files into a chosen folder (desktop) or as downloads (web).
+    /// Write named files into a chosen folder.
     pub(crate) fn write_files(&mut self, named: &[(String, Arc<Vec<u8>>)], title: &str) {
         self.write_files_then(named.to_vec(), title, |_| {});
     }
@@ -789,39 +732,25 @@ impl PdfCraftApp {
             self.notify_fmt("Couldn't write {name}: {e}", &[("name", name), ("e", tl!("the name is not a plain file name"))]);
             return;
         }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            let write = move |app: &mut Self, dir: std::path::PathBuf| {
-                for (name, bytes) in &named {
-                    if let Err(e) = crate::editing::write_atomically(&dir.join(name).to_string_lossy(), bytes) {
-                        app.notify_fmt("Couldn't write {name}: {e}", &[("name", name), ("e", &e.to_string())]);
-                        return;
-                    }
-                }
-                if named.len() == 1 {
-                    app.notify_fmt("Wrote 1 file to {dir}", &[("dir", &dir.display().to_string())]);
-                } else {
-                    app.notify_fmt("Wrote {n} files to {dir}", &[("n", &named.len().to_string()), ("dir", &dir.display().to_string())]);
-                }
-                after(app);
-            };
-            match &self.export_dir_override {
-                Some(d) => write(self, std::path::PathBuf::from(d)),
-                None => {
-                    self.ask_one(crate::pickers::Ask::Folder(rfd::AsyncFileDialog::new().set_title(title)), None, write);
-                }
-            }
-        }
-        #[cfg(target_arch = "wasm32")]
-        {
-            let _ = title;
+        let write = move |app: &mut Self, dir: std::path::PathBuf| {
             for (name, bytes) in &named {
-                if let Err(e) = crate::editing::download(name, bytes) {
-                    self.notify_fmt("Couldn't download {name}: {e}", &[("name", name), ("e", &e.to_string())]);
+                if let Err(e) = crate::editing::write_atomically(&dir.join(name).to_string_lossy(), bytes) {
+                    app.notify_fmt("Couldn't write {name}: {e}", &[("name", name), ("e", &e.to_string())]);
                     return;
                 }
             }
-            after(self);
+            if named.len() == 1 {
+                app.notify_fmt("Wrote 1 file to {dir}", &[("dir", &dir.display().to_string())]);
+            } else {
+                app.notify_fmt("Wrote {n} files to {dir}", &[("n", &named.len().to_string()), ("dir", &dir.display().to_string())]);
+            }
+            after(app);
+        };
+        match &self.export_dir_override {
+            Some(d) => write(self, std::path::PathBuf::from(d)),
+            None => {
+                self.ask_one(crate::pickers::Ask::Folder(rfd::AsyncFileDialog::new().set_title(title)), None, write);
+            }
         }
     }
 
@@ -942,40 +871,32 @@ impl PdfCraftApp {
     }
 
     fn import_dialog(&mut self, pdf: bool) {
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            let mut extensions = vec!["xfdf", "fdf", "xml", "xdp", "csv", "txt"];
-            if pdf {
-                extensions.insert(2, "pdf");
-            }
-            let import = |app: &mut Self, path: std::path::PathBuf| match std::fs::read(&path) {
-                Ok(bytes) => {
-                    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                    app.apply_edit(pdfcraft_engine::Edit::ImportData { name, bytes: std::sync::Arc::new(bytes) });
-                }
-                Err(e) => app.notify_fmt("Couldn't read {name}: {e}", &[("name", &path.display().to_string()), ("e", &e.to_string())]),
-            };
-            match self.save_override.clone() {
-                Some(p) if extensions.iter().any(|e| p.ends_with(&format!(".{e}"))) => import(self, p.into()),
-                Some(_) => {}
-                None => {
-                    let dialog = rfd::AsyncFileDialog::new()
-                        .add_filter_any_case(tl!("Comment and form data").to_string(), &extensions)
-                        .set_title(tl!("Import data").to_string());
-                    let target = self.active_ids().map(|(_, id)| id);
-                    self.ask_one(crate::pickers::Ask::File(dialog), target, import);
-                }
-            }
+        let mut extensions = vec!["xfdf", "fdf", "xml", "xdp", "csv", "txt"];
+        if pdf {
+            extensions.insert(2, "pdf");
         }
-        #[cfg(target_arch = "wasm32")]
-        {
-            let _ = pdf;
-            self.notify_tr("Importing data arrives on the web with file pickers for data files");
+        let import = |app: &mut Self, path: std::path::PathBuf| match std::fs::read(&path) {
+            Ok(bytes) => {
+                let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                app.apply_edit(pdfcraft_engine::Edit::ImportData { name, bytes: std::sync::Arc::new(bytes) });
+            }
+            Err(e) => app.notify_fmt("Couldn't read {name}: {e}", &[("name", &path.display().to_string()), ("e", &e.to_string())]),
+        };
+        match self.save_override.clone() {
+            Some(p) if extensions.iter().any(|e| p.ends_with(&format!(".{e}"))) => import(self, p.into()),
+            Some(_) => {}
+            None => {
+                let dialog = rfd::AsyncFileDialog::new()
+                    .add_filter(tl!("Comment and form data").to_string(), &extensions)
+                    .set_title(tl!("Import data").to_string());
+                let target = self.active_ids().map(|(_, id)| id);
+                self.ask_one(crate::pickers::Ask::File(dialog), target, import);
+            }
         }
     }
 
     /// Export all comments / form data: the format follows the file name's extension.
-    /// Export a PDF ▸ Word, HTML or RTF: ask where (`save_override` in tests), then write.
+    /// Export a PDF ▸ Word or RTF: ask where (`save_override` in tests), then write.
     pub fn export_office_dialog(&mut self, format: pdfcraft_engine::compare::OfficeFormat) {
         // What's typed in a form field is part of the document (#166).
         if !self.commit_form_typing() {
@@ -990,55 +911,43 @@ impl PdfCraftApp {
         let ext = format.extension();
         let folder = doc.path.clone();
         let bytes = doc.export_office(format);
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            let write = move |app: &mut Self, path: std::path::PathBuf| match crate::editing::write_atomically(&path.to_string_lossy(), &bytes) {
-                Ok(()) => app.notify_fmt("Exported to {path}", &[("path", &path.display().to_string())]),
-                Err(e) => app.notify_fmt("Couldn't write {name}: {e}", &[("name", &path.display().to_string()), ("e", &e.to_string())]),
-            };
-            match self.save_override.clone() {
-                Some(p) => write(self, p.into()),
-                None => {
-                    let dialog = rfd::AsyncFileDialog::new()
-                        .set_title(tl!("Export").to_string())
-                        .add_filter_any_case(ext.to_uppercase(), &[ext])
-                        .set_file_name(format!("{stem}.{ext}"));
-                    let dialog = crate::editing::in_document_folder(dialog, folder.as_deref());
-                    self.ask_one(crate::pickers::Ask::Save(dialog), None, write);
-                }
+        let write = move |app: &mut Self, path: std::path::PathBuf| match crate::editing::write_atomically(&path.to_string_lossy(), &bytes) {
+            Ok(()) => app.notify_fmt("Exported to {path}", &[("path", &path.display().to_string())]),
+            Err(e) => app.notify_fmt("Couldn't write {name}: {e}", &[("name", &path.display().to_string()), ("e", &e.to_string())]),
+        };
+        match self.save_override.clone() {
+            Some(p) => write(self, p.into()),
+            None => {
+                let dialog = rfd::AsyncFileDialog::new()
+                    .set_title(tl!("Export").to_string())
+                    .add_filter(ext.to_uppercase(), &[ext])
+                    .set_file_name(format!("{stem}.{ext}"));
+                let dialog = crate::editing::in_document_folder(dialog, folder.as_deref());
+                self.ask_one(crate::pickers::Ask::Save(dialog), None, write);
             }
-        }
-        #[cfg(target_arch = "wasm32")]
-        if let Err(e) = crate::editing::download(&format!("{stem}.{ext}"), &bytes) {
-            self.notify_error(e);
         }
     }
 
     /// Forms ▸ Merge data files into spreadsheet: choose data files (FDF, XFDF or filled-in PDF
     /// forms), then where to save the CSV.
     pub fn merge_data_dialog(&mut self) {
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            let dialog = rfd::AsyncFileDialog::new()
-                .set_title(tl!("Select data files to merge").to_string())
-                .add_filter_any_case(tl!("Form data and PDF forms").to_string(), &["fdf", "xfdf", "pdf"]);
-            self.ask(crate::pickers::Ask::Files(dialog), None, |app, paths| {
-                let mut files = Vec::new();
-                for p in paths {
-                    let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                    match std::fs::read(&p) {
-                        Ok(b) => files.push((name, b)),
-                        Err(e) => return app.notify_fmt("Couldn't read {name}: {e}", &[("name", &name), ("e", &e.to_string())]),
-                    }
+        let dialog = rfd::AsyncFileDialog::new()
+            .set_title(tl!("Select data files to merge").to_string())
+            .add_filter(tl!("Form data and PDF forms").to_string(), &["fdf", "xfdf", "pdf"]);
+        self.ask(crate::pickers::Ask::Files(dialog), None, |app, paths| {
+            let mut files = Vec::new();
+            for p in paths {
+                let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                match std::fs::read(&p) {
+                    Ok(b) => files.push((name, b)),
+                    Err(e) => return app.notify_fmt("Couldn't read {name}: {e}", &[("name", &name), ("e", &e.to_string())]),
                 }
-                if !files.is_empty() {
-                    // Asks where to save: a second picker, now that the first one has closed.
-                    app.merge_data_files(files);
-                }
-            });
-        }
-        #[cfg(target_arch = "wasm32")]
-        self.notify_tr("Merging data files needs the desktop app");
+            }
+            if !files.is_empty() {
+                // Asks where to save: a second picker, now that the first one has closed.
+                app.merge_data_files(files);
+            }
+        });
     }
 
     /// Merge the given data files and save the spreadsheet (asks where; `save_override` in tests).
@@ -1047,33 +956,27 @@ impl PdfCraftApp {
             Ok(c) => c,
             Err(e) => return self.notify_error(e),
         };
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            let count = files.len();
-            let write =
-                move |app: &mut Self, path: std::path::PathBuf| match crate::editing::write_atomically(&path.to_string_lossy(), csv.as_bytes()) {
-                    Ok(()) => {
-                        if count == 1 {
-                            app.notify_fmt("Merged 1 file into {path}", &[("path", &path.display().to_string())]);
-                        } else {
-                            app.notify_fmt("Merged {n} files into {path}", &[("n", &count.to_string()), ("path", &path.display().to_string())]);
-                        }
-                    }
-                    Err(e) => app.notify_fmt("Couldn't write {name}: {e}", &[("name", &path.display().to_string()), ("e", &e.to_string())]),
-                };
-            match self.save_override.clone() {
-                Some(p) => write(self, p.into()),
-                None => {
-                    let dialog = rfd::AsyncFileDialog::new()
-                        .set_title(tl!("Save the spreadsheet").to_string())
-                        .add_filter_any_case("CSV", &["csv"])
-                        .set_file_name("report.csv");
-                    self.ask_one(crate::pickers::Ask::Save(dialog), None, write);
+        let count = files.len();
+        let write = move |app: &mut Self, path: std::path::PathBuf| match crate::editing::write_atomically(&path.to_string_lossy(), csv.as_bytes()) {
+            Ok(()) => {
+                if count == 1 {
+                    app.notify_fmt("Merged 1 file into {path}", &[("path", &path.display().to_string())]);
+                } else {
+                    app.notify_fmt("Merged {n} files into {path}", &[("n", &count.to_string()), ("path", &path.display().to_string())]);
                 }
             }
+            Err(e) => app.notify_fmt("Couldn't write {name}: {e}", &[("name", &path.display().to_string()), ("e", &e.to_string())]),
+        };
+        match self.save_override.clone() {
+            Some(p) => write(self, p.into()),
+            None => {
+                let dialog = rfd::AsyncFileDialog::new()
+                    .set_title(tl!("Save the spreadsheet").to_string())
+                    .add_filter("CSV", &["csv"])
+                    .set_file_name("report.csv");
+                self.ask_one(crate::pickers::Ask::Save(dialog), None, write);
+            }
         }
-        #[cfg(target_arch = "wasm32")]
-        let _ = crate::editing::download("report.csv", csv.as_bytes());
     }
 
     pub fn export_data_dialog(&mut self, comments: bool, fields: bool) {
@@ -1084,59 +987,49 @@ impl PdfCraftApp {
         let Some((_, id)) = self.active_ids() else { return };
         let Some(doc) = self.session.get(id) else { return };
         let stem = doc.name.trim_end_matches(".pdf").trim_end_matches(".PDF").to_string();
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            let folder = doc.path.clone();
-            let xfa = doc.info.xfa.is_some();
-            let write = move |app: &mut Self, path: std::path::PathBuf| {
-                // Include what was typed while the save panel was open (#166).
-                if !app.commit_typing_in(id) {
-                    return;
-                }
-                let ext = path.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default();
-                let format = pdfcraft_engine::DataFormat::from_extension(&ext).unwrap_or(pdfcraft_engine::DataFormat::Xfdf);
-                match app.session.export_data(id, format, comments, fields) {
-                    Ok(bytes) => match crate::editing::write_atomically(&path.to_string_lossy(), &bytes) {
-                        Ok(()) => app.notify_fmt("Exported to {path}", &[("path", &path.display().to_string())]),
-                        Err(e) => app.notify_fmt("Couldn't write {name}: {e}", &[("name", &path.display().to_string()), ("e", &e.to_string())]),
-                    },
-                    Err(e) => app.notify_error(e),
-                }
-            };
-            match self.save_override.clone() {
-                Some(p) => write(self, p.into()),
-                None => {
-                    let title = if comments { tl!("Export comments") } else { tl!("Export form data") };
-                    let d = rfd::AsyncFileDialog::new().set_title(title).set_file_name(format!("{stem}.xfdf"));
-                    let d = if comments {
-                        d.add_filter_any_case("XFDF", &["xfdf"]).add_filter_any_case("FDF", &["fdf"])
-                    } else if xfa {
-                        // An XFA form's data, as Acrobat exports it, first.
-                        d.set_file_name(format!("{stem}.xml"))
-                            .add_filter_any_case("XML", &["xml"])
-                            .add_filter_any_case("XDP", &["xdp"])
-                            .add_filter_any_case("XFDF", &["xfdf"])
-                            .add_filter_any_case("FDF", &["fdf"])
-                            .add_filter_any_case("CSV", &["csv"])
-                            .add_filter_any_case(tl!("Text").to_string(), &["txt"])
-                    } else {
-                        d.add_filter_any_case("XFDF", &["xfdf"])
-                            .add_filter_any_case("FDF", &["fdf"])
-                            .add_filter_any_case("XML", &["xml"])
-                            .add_filter_any_case("CSV", &["csv"])
-                            .add_filter_any_case(tl!("Text").to_string(), &["txt"])
-                    };
-                    let d = crate::editing::in_document_folder(d, folder.as_deref());
-                    self.ask_one(crate::pickers::Ask::Save(d), None, write);
-                }
+        let folder = doc.path.clone();
+        let xfa = doc.info.xfa.is_some();
+        let write = move |app: &mut Self, path: std::path::PathBuf| {
+            // Include what was typed while the save panel was open (#166).
+            if !app.commit_typing_in(id) {
+                return;
             }
-        }
-        #[cfg(target_arch = "wasm32")]
-        match self.session.export_data(id, pdfcraft_engine::DataFormat::Xfdf, comments, fields) {
-            Ok(bytes) => {
-                let _ = crate::editing::download(&format!("{stem}.xfdf"), &bytes);
+            let ext = path.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default();
+            let format = pdfcraft_engine::DataFormat::from_extension(&ext).unwrap_or(pdfcraft_engine::DataFormat::Xfdf);
+            match app.session.export_data(id, format, comments, fields) {
+                Ok(bytes) => match crate::editing::write_atomically(&path.to_string_lossy(), &bytes) {
+                    Ok(()) => app.notify_fmt("Exported to {path}", &[("path", &path.display().to_string())]),
+                    Err(e) => app.notify_fmt("Couldn't write {name}: {e}", &[("name", &path.display().to_string()), ("e", &e.to_string())]),
+                },
+                Err(e) => app.notify_error(e),
             }
-            Err(e) => self.notify_error(e),
+        };
+        match self.save_override.clone() {
+            Some(p) => write(self, p.into()),
+            None => {
+                let title = if comments { tl!("Export comments") } else { tl!("Export form data") };
+                let d = rfd::AsyncFileDialog::new().set_title(title).set_file_name(format!("{stem}.xfdf"));
+                let d = if comments {
+                    d.add_filter("XFDF", &["xfdf"]).add_filter("FDF", &["fdf"])
+                } else if xfa {
+                    // An XFA form's data, as Acrobat exports it, first.
+                    d.set_file_name(format!("{stem}.xml"))
+                        .add_filter("XML", &["xml"])
+                        .add_filter("XDP", &["xdp"])
+                        .add_filter("XFDF", &["xfdf"])
+                        .add_filter("FDF", &["fdf"])
+                        .add_filter("CSV", &["csv"])
+                        .add_filter(tl!("Text").to_string(), &["txt"])
+                } else {
+                    d.add_filter("XFDF", &["xfdf"])
+                        .add_filter("FDF", &["fdf"])
+                        .add_filter("XML", &["xml"])
+                        .add_filter("CSV", &["csv"])
+                        .add_filter(tl!("Text").to_string(), &["txt"])
+                };
+                let d = crate::editing::in_document_folder(d, folder.as_deref());
+                self.ask_one(crate::pickers::Ask::Save(d), None, write);
+            }
         }
     }
 }
@@ -1240,7 +1133,7 @@ mod stem_tests {
     }
 }
 
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(test)]
 mod font_scan_tests {
     #[test]
     fn completed_and_failed_font_scans_can_be_reloaded_without_duplicate_workers() {

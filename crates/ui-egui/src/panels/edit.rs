@@ -1,7 +1,6 @@
 use super::tools::row_label;
 use super::{
-    Align2, Availability, Color32, CornerRadius, LeftPanel, PdfCraftApp, Rect, Sense, Stroke, Tokens, ToolGroup, ToolItem, catalog, icons, theme,
-    vec2, widgets,
+    Align2, Color32, CornerRadius, LeftPanel, PdfCraftApp, Rect, Sense, Stroke, Tokens, ToolGroup, ToolItem, catalog, icons, theme, vec2, widgets,
 };
 
 /// The page operations Edit shows as a row of icon buttons, as Acrobat's Edit panel does.
@@ -17,7 +16,7 @@ const EDIT_OTHER_TOOLS: [&str; 3] = ["combine", "redact", "form"];
 /// while text is being edited or added; Modify page as a row of icon buttons and Organize pages;
 /// Add content with the rarer items under More; and Other options, the neighbouring tools.
 /// Edit text & images itself is on the floating toolbar, and on from the moment Edit opens.
-/// Every item comes from the catalogue, so its label, icon and availability have one source.
+/// Every item comes from the catalogue, so its label and icon have one source.
 pub(super) fn edit_panel(app: &mut PdfCraftApp, ui: &mut egui::Ui, t: &Tokens, g: &'static ToolGroup) {
     let items = || g.sections.iter().flat_map(|s| s.items.iter());
     let item = |command: &str| items().find(|i| i.command == command);
@@ -71,7 +70,7 @@ pub(super) fn edit_panel(app: &mut PdfCraftApp, ui: &mut egui::Ui, t: &Tokens, g
         ui.add_space(2.0);
         // Organize pages is a workspace of its own: its panel replaces this one, with the grid.
         if let Some(i) = item("page.organize")
-            && edit_row(ui, t, i.icon, tl!(i.label), i.availability).clicked()
+            && edit_row(ui, t, i.icon, tl!(i.label)).clicked()
         {
             // With no document there is no grid to open: the command asks for a file first.
             if app.active.is_some() {
@@ -88,7 +87,7 @@ pub(super) fn edit_panel(app: &mut PdfCraftApp, ui: &mut egui::Ui, t: &Tokens, g
         let more = ui.data(|d| d.get_temp::<bool>(more_id)).unwrap_or(false);
         let shown = if more { content.len() } else { EDIT_CONTENT_SHOWN.min(content.len()) };
         for i in content.iter().take(shown) {
-            let resp = edit_row(ui, t, i.icon, tl!(i.label), i.availability);
+            let resp = edit_row(ui, t, i.icon, tl!(i.label));
             // Header and footer, Watermark and Background open their Add / Update / Remove menu.
             if i.actions.is_empty() {
                 if resp.clicked() {
@@ -115,7 +114,7 @@ pub(super) fn edit_panel(app: &mut PdfCraftApp, ui: &mut egui::Ui, t: &Tokens, g
 
         widgets::section_title(ui, tl!("Other options"));
         for other in EDIT_OTHER_TOOLS.iter().filter_map(|id| catalog::group(id)) {
-            if edit_row(ui, t, other.icon, tl!(other.label), other.availability).clicked() {
+            if edit_row(ui, t, other.icon, tl!(other.label)).clicked() {
                 tool = Some(other.id);
             }
         }
@@ -160,24 +159,16 @@ pub(super) fn actions_menu(
     run
 }
 
-/// One row of the Edit panel: a monochrome icon and the label, as Acrobat draws them. A planned
-/// item is muted and says when it ships when hovered.
-fn edit_row(ui: &mut egui::Ui, t: &Tokens, icon: &str, label: &str, availability: Availability) -> egui::Response {
+/// One row of the Edit panel: a monochrome icon and the label, as Acrobat draws them.
+fn edit_row(ui: &mut egui::Ui, t: &Tokens, icon: &str, label: &str) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::click());
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
     let press = theme::Press::track(ui, &resp);
     press.wash(ui, rect, 6, false);
     let body = rect.translate(press.offset());
-    let ready = availability == Availability::Ready;
-    let fg = if ready { t.text } else { t.text_muted };
-    icons::paint(ui, Rect::from_min_size(body.min + vec2(6.0, 8.0), vec2(18.0, 18.0)), icon, 17.0, if ready { t.text } else { t.text_faint });
-    row_label(ui, label, theme::regular(13.5), fg, body.left_center() + vec2(34.0, 0.0), rect.width() - 42.0);
-    let resp = theme::hand(resp);
-    match availability {
-        Availability::Ready => resp,
-        Availability::Planned(m) => resp.on_hover_text(format!("{} {m}", tl!("Planned for milestone"))),
-        Availability::Provider => resp.on_hover_text(tl!("Optional: needs an AI provider you configure")),
-    }
+    icons::paint(ui, Rect::from_min_size(body.min + vec2(6.0, 8.0), vec2(18.0, 18.0)), icon, 17.0, t.text);
+    row_label(ui, label, theme::regular(13.5), t.text, body.left_center() + vec2(34.0, 0.0), rect.width() - 42.0);
+    theme::hand(resp)
 }
 
 /// Add a stamp: Dynamic, Sign Here and Standard Business stamps; click one, then click on the
@@ -303,10 +294,7 @@ fn format_section(app: &mut PdfCraftApp, ui: &mut egui::Ui, t: &Tokens) {
                 changed = true;
             }
             Some(FontChoice::Load) => app.pick_files(crate::files::FilePurpose::TextFont { page: ed.page }, false),
-            #[cfg(not(target_arch = "wasm32"))]
             Some(FontChoice::Installed(path)) => app.use_paths(crate::files::FilePurpose::TextFont { page: ed.page }, &[path]),
-            #[cfg(target_arch = "wasm32")]
-            Some(FontChoice::Installed(_)) => {}
             None => {}
         }
         if changed {

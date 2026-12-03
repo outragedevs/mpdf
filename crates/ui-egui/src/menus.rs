@@ -11,7 +11,7 @@ use craft_keymap::{Key, Mods};
 use craft_menu::{
     Builtin, Chord, CommandRef, Document, Gate, Item, ItemRole, ItemState, Labeled, LayoutOptions, Menu, MenuBar, MenuRole, Node, Target,
 };
-use pdfcraft_engine::catalog::{Availability, TOOL_GROUPS};
+use pdfcraft_engine::catalog::TOOL_GROUPS;
 use pdfcraft_engine::commands::{self, Shortcut};
 
 use crate::canvas::{Fit, PageLayout};
@@ -19,9 +19,6 @@ use crate::theme::ThemePreference;
 use crate::{PdfCraftApp, RightPanel};
 
 pub(super) mod tab_context;
-
-/// The app's name in the menus the layouts write (About, Hide, Quit).
-pub(crate) const APP_NAME: &str = "PdfCraft";
 
 /// The top bar's width after the menus: the mode tabs, the search box and the buttons.
 const ROW_AFTER_MENUS: f32 = 720.0;
@@ -122,7 +119,6 @@ const FILE: &[&str] = &[
     "file.close_all",
     SEP,
     "optimize.reduce",
-    "optimize.advanced",
     SEP,
     "file.properties",
     "file.word_count",
@@ -130,7 +126,7 @@ const FILE: &[&str] = &[
     "print.dialog",
 ];
 const CREATE: &[&str] = &["create.file", "create.multiple", "create.multiple_separate", "create.images", "create.clipboard"];
-const EXPORT: &[&str] = &["export.docx", "export.pptx", "export.rtf", "export.html", "export.text", SEP, "export.image", "export.all_images"];
+const EXPORT: &[&str] = &["export.docx", "export.rtf", "export.text", SEP, "export.image", "export.all_images"];
 const PROTECT: &[&str] = &["protect.password", "protect.remove", "protect.unlock", SEP, "protect.properties"];
 const EDIT: &[&str] = &[
     "edit.undo",
@@ -270,9 +266,10 @@ fn translate(english: &'static str) -> String {
     tl!(english).to_owned()
 }
 
-/// The layouts' own labels (About, Quit, Window…) through the app's translations.
+/// The layouts' own labels (About, Quit, Window…) through the app's translations, with the app's
+/// name as the interface shows it ([`crate::i18n::product_name`]) in About, Hide and Quit.
 pub(crate) fn layout_options() -> LayoutOptions<'static> {
-    LayoutOptions { label: &translate, ..LayoutOptions::new(APP_NAME) }
+    LayoutOptions { label: &translate, ..LayoutOptions::new(crate::i18n::product_name()) }
 }
 
 impl PdfCraftApp {
@@ -310,7 +307,7 @@ impl PdfCraftApp {
                 nodes.push(node);
                 match after.as_str() {
                     "page.combine" => nodes.push(Node::submenu(tl!("Create"), list(CREATE, &mut used))),
-                    "optimize.advanced" => {
+                    "optimize.reduce" => {
                         nodes.push(Node::submenu(tl!("Export"), list(EXPORT, &mut used)));
                         nodes.push(Node::Separator);
                         nodes.push(Node::submenu(tl!("Protect"), list(PROTECT, &mut used)));
@@ -424,18 +421,18 @@ impl PdfCraftApp {
         Node::submenu(crate::i18n::menu_label("file.open_recent", label), items)
     }
 
-    /// View ▸ Tools: the All tools groups, each a submenu of its ready tools that no other menu
-    /// lists, sections apart.
+    /// View ▸ Tools: the All tools groups, each a submenu of its tools that no other menu and no
+    /// group before it lists, sections apart.
     fn tools_menu(&self, used: &[&str], mac: bool) -> Vec<Node> {
+        // Edit a PDF and Organize pages share their page tools: each is listed once.
+        let mut seen: Vec<&str> = Vec::new();
         TOOL_GROUPS
             .iter()
-            .filter(|g| g.availability == Availability::Ready)
             .map(|group| {
                 let mut nodes = Vec::new();
-                let mut seen: Vec<&str> = Vec::new();
                 for section in group.sections {
                     nodes.push(Node::Separator);
-                    for tool in section.items.iter().filter(|t| t.availability == Availability::Ready) {
+                    for tool in section.items {
                         let actions: &[&'static str] = if tool.actions.is_empty() { std::slice::from_ref(&tool.command) } else { tool.actions };
                         for &id in actions {
                             if commands::command(id).is_none() || used.contains(&id) || seen.contains(&id) {
@@ -487,7 +484,7 @@ impl PdfCraftApp {
                 "file.clear_recent" => !self.recent.is_empty(),
                 DOCUMENT => index.is_some_and(|i| i < self.views.len()),
                 // macOS ⌘W closes the window when no document is open (#869).
-                "file.close" if !has_doc && crate::commands::mac_shortcuts(ctx) && !cfg!(target_arch = "wasm32") => true,
+                "file.close" if !has_doc && crate::commands::mac_shortcuts(ctx) => true,
                 "edit.copy" if organize => enabled_id("page.copy"),
                 "edit.copy" if view.is_some_and(|v| v.picked_image.is_some()) => {
                     self.active_ids().and_then(|(_, id)| self.session.get(id)).is_some_and(|d| d.allows_copying())

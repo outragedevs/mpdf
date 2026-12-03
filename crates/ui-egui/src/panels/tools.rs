@@ -1,10 +1,34 @@
 use super::edit::{actions_menu, edit_panel, stamp_palette};
 use super::{
-    Align2, Availability, Color32, CornerRadius, LeftPanel, PdfCraftApp, Rect, Sense, Stroke, TOOL_GROUPS, Tokens, ToolGroup, catalog, icons, theme,
-    vec2, widgets,
+    Color32, CornerRadius, LeftPanel, PdfCraftApp, Rect, Sense, Stroke, TOOL_GROUPS, Tokens, ToolGroup, catalog, icons, theme, vec2, widgets,
 };
 
 const COLLAPSED_TOOLS: usize = 14;
+
+/// A tool row's tooltip: its name, and the command it runs where that is called something else
+/// (Console runs the JavaScript console), both in the interface language. Never the command's id,
+/// which is for scripts, not people.
+fn tool_tip(item: &catalog::ToolItem) -> String {
+    let name = tl!(item.label);
+    // A row with actions opens their menu (Add, Update, Remove) and runs none of them itself.
+    if !item.actions.is_empty() {
+        return name.to_owned();
+    }
+    let trim = |label: &str| label.trim_end_matches(['…', '.']).trim_end().to_owned();
+    let Some(spec) = pdfcraft_engine::commands::command(item.command) else { return name.to_owned() };
+    // The same words in English (`Enhance scanned file…` runs `Enhance scanned file`) say nothing more.
+    if trim(spec.label) == trim(item.label) {
+        return name.to_owned();
+    }
+    let runs = crate::i18n::menu_label(spec.id, spec.label);
+    // A command label the catalog doesn't translate, beside a tool name it does, would only add
+    // English to the interface language.
+    let untranslated = runs == spec.label && name != item.label;
+    match trim(&runs) {
+        runs if !runs.is_empty() && runs != name && !untranslated => format!("{name} — {runs}"),
+        _ => name.to_owned(),
+    }
+}
 
 fn hue(g: &ToolGroup) -> Color32 {
     Color32::from_rgb(g.hue[0], g.hue[1], g.hue[2])
@@ -117,7 +141,7 @@ pub(super) fn row_label(ui: &mut egui::Ui, text: &str, font: egui::FontId, color
     elided
 }
 
-/// Draw one tool-group row with its icon, label, badge and availability hint.
+/// Draw one tool-group row with its icon, label and pin.
 fn tool_row(ui: &mut egui::Ui, t: &Tokens, g: &ToolGroup, is_pinned: bool) -> (egui::Response, bool) {
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::click());
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tl!(g.label)));
@@ -132,38 +156,9 @@ fn tool_row(ui: &mut egui::Ui, t: &Tokens, g: &ToolGroup, is_pinned: bool) -> (e
     let mut pin_clicked = false;
 
     let pin_space = 26.0;
-    let badge_or_hint_reserved = match (g.badge, g.availability) {
-        (Some(b), _) => ui.fonts_mut(|f| f.layout_no_wrap(tl!(b).to_owned(), theme::semibold(9.5), Color32::WHITE).size().x) + 18.0,
-        (None, Availability::Planned(m)) if resp.hovered() => {
-            let hint = format!("{} · {m}", tl!("Planned"));
-            ui.fonts_mut(|f| f.layout_no_wrap(hint, theme::medium(10.5), t.text_faint).size().x) + 10.0
-        }
-        _ => 0.0,
-    };
-    let right_reserved = pin_space + badge_or_hint_reserved + 8.0;
+    let right_reserved = pin_space + 8.0;
     let clipped =
         row_label(ui, tl!(g.label), theme::regular(13.5), t.text, body.left_center() + vec2(36.0, 0.0), rect.width() - 36.0 - right_reserved);
-    match (g.badge, g.availability) {
-        (Some(b), _) => {
-            let font = theme::semibold(9.5);
-            let badge = tl!(b);
-            let w = ui.fonts_mut(|f| f.layout_no_wrap(badge.to_string(), font.clone(), Color32::WHITE).size().x);
-            let r = Rect::from_center_size(body.right_center() - vec2(pin_space + w / 2.0 + 4.0, 0.0), vec2(w + 10.0, 16.0));
-            ui.painter().rect_filled(r, CornerRadius::same(4), t.badge_new);
-            ui.painter().text(r.center(), Align2::CENTER_CENTER, badge, font, Color32::WHITE);
-        }
-        // Planned tools: a quiet milestone hint instead of a chip, so the list stays calm.
-        (None, Availability::Planned(m)) if resp.hovered() => {
-            ui.painter().text(
-                body.right_center() - vec2(pin_space + 4.0, 0.0),
-                Align2::RIGHT_CENTER,
-                format!("{} · {m}", tl!("Planned")),
-                theme::medium(10.5),
-                t.text_faint,
-            );
-        }
-        _ => {}
-    }
 
     let row_hovered = ui.rect_contains_pointer(rect) || resp.hovered();
     if is_pinned || row_hovered || pin_hovered {
@@ -185,13 +180,9 @@ fn tool_row(ui: &mut egui::Ui, t: &Tokens, g: &ToolGroup, is_pinned: bool) -> (e
         }
     }
 
-    let tip = match g.availability {
-        Availability::Ready => tl!("Available").to_string(),
-        Availability::Planned(m) => format!("{} {m} — {}", tl!("Planned for milestone"), tl!("open to see what it will include")),
-        Availability::Provider => tl!("Optional: needs an AI provider you configure").into(),
-    };
-    let tip = if clipped { format!("{} — {tip}", tl!(g.label)) } else { tip };
-    (theme::hand(resp).on_hover_text(tip), pin_clicked)
+    // A name cut short shows in full on hover.
+    let resp = theme::hand(resp);
+    (if clipped { resp.on_hover_text(tl!(g.label)) } else { resp }, pin_clicked)
 }
 
 /// Draw the detail view for one tool group, dispatching its commands and tool-specific panels.
@@ -207,20 +198,6 @@ fn tool_detail(app: &mut PdfCraftApp, ui: &mut egui::Ui, t: &Tokens, g: &'static
     }
     if close {
         app.left_open = false;
-    }
-    if let Availability::Planned(m) = g.availability {
-        egui::Frame::NONE.fill(t.accent_soft).corner_radius(CornerRadius::same(8)).inner_margin(egui::Margin::same(10)).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.label(
-                egui::RichText::new(format!("{} {m}. {}", tl!("Coming in milestone"), tl!("Items marked Ready work today.")))
-                    .color(t.text)
-                    .font(theme::regular(12.0)),
-            );
-        });
-    }
-    if g.id == "measure" {
-        crate::measure_ui::panel(app, ui, t);
-        return;
     }
     // Add a stamp: the palette.
     if g.id == "stamp" {
@@ -261,37 +238,21 @@ fn tool_detail(app: &mut PdfCraftApp, ui: &mut egui::Ui, t: &Tokens, g: &'static
                 }
                 let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::click());
                 resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tl!(item.label)));
-                let ready = item.availability == Availability::Ready;
                 let press = theme::Press::track(ui, &resp);
                 press.wash(ui, rect, 6, false);
                 let body = rect.translate(press.offset());
-                let fg = if ready { t.text } else { t.text_muted };
-                icons::paint(
-                    ui,
-                    Rect::from_min_size(body.min + vec2(6.0, 8.0), vec2(18.0, 18.0)),
-                    item.icon,
-                    17.0,
-                    if ready { hue(g) } else { t.text_faint },
-                );
-                let (chip, fill, cfg) = match item.availability {
-                    Availability::Ready => (tl!("Ready"), Color32::from_rgb(0xDD, 0xF3, 0xE4), Color32::from_rgb(0x1E, 0x7B, 0x43)),
-                    Availability::Planned(m) => (m, t.pressed, t.text_muted),
-                    Availability::Provider => ("AI", t.pressed, t.text_muted),
-                };
-                let font = theme::semibold(9.5);
-                let chip_label = tl!(chip).to_string();
-                let w = crate::widgets::text_width(ui, &chip_label, &font);
-                let r = Rect::from_center_size(body.right_center() - vec2(w / 2.0 + 10.0, 0.0), vec2(w + 10.0, 16.0));
-                row_label(ui, tl!(item.label), theme::regular(13.0), fg, body.left_center() + vec2(34.0, 0.0), r.left() - body.left() - 42.0);
-                ui.painter().rect_filled(r, CornerRadius::same(4), fill);
-                ui.painter().text(r.center(), Align2::CENTER_CENTER, chip_label, font, cfg);
-                let resp = theme::hand(resp).on_hover_text(format!("{} — {}", tl!(item.label), item.command));
-                // An entry with further commands opens a menu; its caret goes before the chip.
+                let fg = t.text;
+                icons::paint(ui, Rect::from_min_size(body.min + vec2(6.0, 8.0), vec2(18.0, 18.0)), item.icon, 17.0, hue(g));
+                // An entry with further commands has a caret at the right, where the label stops.
+                let caret = body.right_center() - vec2(14.0, 0.0);
+                row_label(ui, tl!(item.label), theme::regular(13.0), fg, body.left_center() + vec2(34.0, 0.0), caret.x - body.left() - 46.0);
+                let resp = theme::hand(resp).on_hover_text(tool_tip(item));
+                // An entry with further commands opens a menu.
                 if item.actions.is_empty() {
                     if resp.clicked() {
                         run = Some(item.command);
                     }
-                } else if let Some(cmd) = actions_menu(app, ui, &resp, item, r.left_center() - vec2(10.0, 0.0), fg) {
+                } else if let Some(cmd) = actions_menu(app, ui, &resp, item, caret, fg) {
                     run = Some(cmd);
                 }
             }
@@ -331,5 +292,72 @@ fn tool_detail(app: &mut PdfCraftApp, ui: &mut egui::Ui, t: &Tokens, g: &'static
     }
     if let Some(cmd) = run {
         app.run_command(cmd);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// No tool row's tooltip names a command by its id, in any language: Console's said
+    /// "Console — tools.js_console" to a German screen reader.
+    #[test]
+    fn a_tool_tooltip_never_names_a_command_id() {
+        let ids: Vec<&str> = pdfcraft_engine::commands::COMMANDS.iter().map(|c| c.id).collect();
+        let langs: Vec<crate::i18n::Lang> = crate::i18n::Lang::all().collect();
+        for lang in langs {
+            crate::i18n::set_current(lang);
+            for item in TOOL_GROUPS.iter().flat_map(|g| g.sections).flat_map(|s| s.items) {
+                let tip = tool_tip(item);
+                assert!(!tip.is_empty(), "{}: {} has no tooltip", lang.code(), item.command);
+                assert!(!ids.iter().any(|id| tip.contains(id)), "{}: {tip:?} names a command id", lang.code());
+                assert!(!tip.contains("tools.") && !tip.contains("cmd."), "{}: {tip:?}", lang.code());
+            }
+        }
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+    }
+
+    /// A tool whose command says the same words in English shows only its name, and a command
+    /// label the catalog doesn't translate never adds English beside a translated name.
+    #[test]
+    fn a_tool_tooltip_adds_no_english_and_no_repeat() {
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        let enhance = TOOL_GROUPS.iter().flat_map(|g| g.sections).flat_map(|s| s.items).find(|i| i.command == "ocr.enhance");
+        if let Some(item) = enhance {
+            assert_eq!(tool_tip(item), item.label, "the same words in English");
+        }
+        let langs: Vec<crate::i18n::Lang> = crate::i18n::Lang::all().filter(|l| l.code() != "en").collect();
+        for lang in langs {
+            crate::i18n::set_current(lang);
+            for item in TOOL_GROUPS.iter().flat_map(|g| g.sections).flat_map(|s| s.items) {
+                let Some(spec) = pdfcraft_engine::commands::command(item.command) else { continue };
+                let english = spec.label.trim_end_matches(['…', '.']).trim_end();
+                if tl!(item.label) != item.label && !english.is_empty() {
+                    assert!(!tool_tip(item).ends_with(&format!("— {english}")), "{}: {:?}", lang.code(), tool_tip(item));
+                }
+            }
+        }
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+    }
+
+    /// A row that opens a menu of actions (Watermark: Add, Update, Remove) is named alone: it runs
+    /// none of them when clicked.
+    #[test]
+    fn a_menu_row_tooltip_names_no_action() {
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        let rows: Vec<&catalog::ToolItem> =
+            TOOL_GROUPS.iter().flat_map(|g| g.sections).flat_map(|s| s.items).filter(|i| !i.actions.is_empty()).collect();
+        assert!(!rows.is_empty(), "the catalog has rows with actions");
+        for item in rows {
+            assert_eq!(tool_tip(item), item.label);
+        }
+    }
+
+    /// Console's tooltip says what it runs, which its name alone doesn't.
+    #[test]
+    fn a_tool_tooltip_says_what_it_runs_when_its_name_does_not() {
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        let console = TOOL_GROUPS.iter().flat_map(|g| g.sections).flat_map(|s| s.items).find(|i| i.command == "tools.js_console");
+        assert_eq!(console.map(tool_tip).as_deref(), Some("Console — JavaScript console"));
     }
 }

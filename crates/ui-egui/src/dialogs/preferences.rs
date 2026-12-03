@@ -376,22 +376,17 @@ impl<'a> PrefSearchContext<'a> {
 
 /// Whether the interface can draw a language picker's native name.
 fn picker_text_is_drawable(ui: &egui::Ui, text: &str) -> bool {
-    #[cfg(target_arch = "wasm32")]
-    {
-        let _ = (ui, text);
-        true
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        ui.fonts_mut(|fonts| fonts.has_glyphs(&egui::FontId::proportional(13.0), text))
-    }
+    ui.fonts_mut(|fonts| fonts.has_glyphs(&egui::FontId::proportional(13.0), text))
 }
 
 /// The date picker's displayed name.
 pub(crate) fn date_language_picker_name(l: &pdfcraft_engine::dates::DateLanguage, drawable: impl FnOnce(&str) -> bool) -> &'static str {
     match crate::i18n::Lang::from_code(l.code) {
         Some(language) => language.picker_name(drawable),
-        None => l.name,
+        // A date language that is not an interface language: its native name when it can be
+        // drawn, else its English name, as the interface languages do.
+        None if drawable(l.name) => l.name,
+        None => crate::i18n::english_language_name(l.code),
     }
 }
 
@@ -653,22 +648,16 @@ fn card_general(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: &Tokens, ctx: &mut 
     });
     ui.add_space(6.0);
 
-    #[cfg(not(target_arch = "wasm32"))]
     ctx.checkbox(ui, &mut app.reopen_last_session, tl!("Reopen the files that were open when PdfCraft last closed"), t);
-    #[cfg(not(target_arch = "wasm32"))]
     ctx.checkbox(ui, &mut app.restore_last_view, tl!("Restore the last view (page, zoom and page display) when a document is opened again"), t);
-    #[cfg(not(target_arch = "wasm32"))]
     ctx.checkbox(ui, &mut app.reload_changed_files, tl!("Reload documents when their files change on disk"), t);
     ctx.checkbox(ui, &mut app.show_secured_notice, tl!("Show a notice when a document is secured"), t);
 
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        ui.horizontal(|ui| {
-            let label = ctx.label_primary(ui, tl!("Recent files to keep"), t);
-            ui.add(egui::DragValue::new(&mut app.recent_limit).range(0..=crate::RECENT_FILES_MAX)).labelled_by(label.id);
-        });
-        ctx.label_secondary(ui, tl!("Lowering this forgets the oldest files. At 0 there is no list."), t);
-    }
+    ui.horizontal(|ui| {
+        let label = ctx.label_primary(ui, tl!("Recent files to keep"), t);
+        ui.add(egui::DragValue::new(&mut app.recent_limit).range(0..=crate::RECENT_FILES_MAX)).labelled_by(label.id);
+    });
+    ctx.label_secondary(ui, tl!("Lowering this forgets the oldest files. At 0 there is no list."), t);
 
     if app.window_controls.is_some() {
         ctx.checkbox(ui, &mut app.system_title_bar, tl!("Use system title bar"), t).on_hover_text(tl!(
@@ -1062,9 +1051,9 @@ fn reading_colours_section(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: &Tokens,
         if let Some(params) = colors.params.as_mut() {
             ui.horizontal(|ui| {
                 let text = ctx.label_primary(ui, tl!("Text"), t);
-                changed |= ui.color_edit_button_srgb(&mut params.text).labelled_by(text.id).changed();
+                changed |= widgets::colour_well(ui, &mut params.text, tl!("Colour")).labelled_by(text.id).changed();
                 let background = ctx.label_primary(ui, tl!("Page background"), t);
-                changed |= ui.color_edit_button_srgb(&mut params.background).labelled_by(background.id).changed();
+                changed |= widgets::colour_well(ui, &mut params.background, tl!("Colour")).labelled_by(background.id).changed();
             });
             changed |= ctx.checkbox(ui, &mut params.only_black, tl!("Only change the colour of black text or line art"), t).changed();
             changed |= ctx.checkbox(ui, &mut params.line_art, tl!("Change the colour of line art as well as text"), t).changed();

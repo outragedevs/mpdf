@@ -3,8 +3,7 @@
 //! shading or transparency. The pages are rendered the way the viewer shows them (reading
 //! colours off, the print's own colours) with only what the print's content choice keeps, made
 //! into an image-only document, and that document is imposed on the paper like any other. The
-//! print is no longer searchable text. With app-managed colour the pictures are converted into
-//! the printer's ICC profile ([`pdfcraft_print::colour`]).
+//! print is no longer searchable text.
 
 use pdfcraft_cos::{SaveOptions, write_incremental};
 use pdfcraft_create::ImageResolution;
@@ -52,11 +51,6 @@ pub fn rasterize(doc: &Document, pages: &[usize], raster: &Raster, content: Cont
         }
         let mut rgba = r.rgba.to_vec();
         over_white(&mut rgba, raster.grayscale);
-        // App-managed colour: the picture's values become the printer's, so it is placed as
-        // device colour the driver passes on unconverted.
-        if let Some(colour) = &raster.colour {
-            colour.convert(&mut rgba).map_err(|e| format!("page {}: {e}", page + 1))?;
-        }
         images.push((format!("page-{}.png", page + 1), encode_png(r.width, r.height, &rgba)?));
     }
     let dpi = used.unwrap_or(dpi);

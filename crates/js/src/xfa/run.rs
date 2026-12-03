@@ -11,28 +11,22 @@ pub fn run_xfa(script: &str, event: &XfaEvent, doc: &XfaDoc, root: &XfaNode, lim
     if let Some(why) = refuse(script) {
         return failed(why);
     }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        std::thread::scope(|scope| {
-            let spawned = std::thread::Builder::new()
-                .name("pdfcraft-xfa-js".into())
-                .stack_size(crate::SCRIPT_STACK)
-                .spawn_scoped(scope, || run_here(script, event, doc, Arc::new(root.clone()), false, limits, &|| {}));
-            match spawned {
-                Ok(thread) => thread.join().unwrap_or_else(|_| failed("the script stopped with an internal error".into())),
-                Err(e) => failed(format!("the script engine could not start: {e}")),
-            }
-        })
-    }
-    #[cfg(target_arch = "wasm32")]
-    run_here(script, event, doc, Arc::new(root.clone()), false, limits, &|| {})
+    std::thread::scope(|scope| {
+        let spawned = std::thread::Builder::new()
+            .name("pdfcraft-xfa-js".into())
+            .stack_size(crate::SCRIPT_STACK)
+            .spawn_scoped(scope, || run_here(script, event, doc, Arc::new(root.clone()), false, limits, &|| {}));
+        match spawned {
+            Ok(thread) => thread.join().unwrap_or_else(|_| failed("the script stopped with an internal error".into())),
+            Err(e) => failed(format!("the script engine could not start: {e}")),
+        }
+    })
 }
 
 /// [`run_xfa`] with a time limit: a script still running `timeout` after the engine is ready
 /// (loops inside nested function calls can run for hours within the engine's per-frame loop
 /// limit) is left on its thread, which ends when the engine's own limits stop it, and an
-/// outcome with `abandoned` set comes back at once. In the browser build there are no
-/// threads: the script runs to its limits.
+/// outcome with `abandoned` set comes back at once.
 pub fn run_xfa_within(script: &str, event: &XfaEvent, doc: &XfaDoc, root: XfaNode, limits: Limits, timeout: std::time::Duration) -> XfaOutcome {
     if let Some(why) = refuse(script) {
         return XfaOutcome { error: Some(why), ..Default::default() };
@@ -49,8 +43,7 @@ pub(crate) const ENGINE_START_LIMIT: std::time::Duration = std::time::Duration::
 
 /// Run `script` on its own thread (with the script stack) and wait at most `timeout` for its
 /// outcome, counted from when it calls `started` (once the engine is ready); past that the
-/// thread is abandoned and the outcome says so. On wasm there are no threads: the script runs
-/// here.
+/// thread is abandoned and the outcome says so.
 pub(crate) fn run_within(name: &str, timeout: std::time::Duration, script: impl FnOnce(&dyn Fn()) -> XfaOutcome + Send + 'static) -> XfaOutcome {
     run_within_limits(name, ENGINE_START_LIMIT, timeout, script)
 }
@@ -62,56 +55,48 @@ pub(crate) fn run_within_limits(
     timeout: std::time::Duration,
     script: impl FnOnce(&dyn Fn()) -> XfaOutcome + Send + 'static,
 ) -> XfaOutcome {
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        use std::sync::mpsc::RecvTimeoutError;
-        use std::time::Instant;
-        enum Step {
-            Started,
-            Done(XfaOutcome),
-        }
-        let failed = |why: String| XfaOutcome { error: Some(why), ..Default::default() };
-        let abandoned = |why: String| XfaOutcome { error: Some(why), abandoned: true, ..Default::default() };
-        let (tx, rx) = std::sync::mpsc::channel();
-        let spawned = std::thread::Builder::new().name(name.into()).stack_size(crate::SCRIPT_STACK).spawn(move || {
-            // The receiver is gone when the caller stopped waiting: nothing to report then.
-            let started = tx.clone();
-            let outcome = script(&move || {
-                let _ = started.send(Step::Started);
-            });
-            let _ = tx.send(Step::Done(outcome));
-        });
-        if let Err(e) = spawned {
-            return failed(format!("the script engine could not start: {e}"));
-        }
-        // Wait for the engine within its start-up limit, then for the script within its own.
-        let (mut running, mut limit) = (false, start_limit);
-        let mut deadline = Instant::now().checked_add(limit);
-        loop {
-            let left = deadline.map_or(limit, |d| d.saturating_duration_since(Instant::now()));
-            match rx.recv_timeout(left) {
-                Ok(Step::Done(o)) => return o,
-                Ok(Step::Started) => {
-                    // A second call changes nothing: the script's time has already begun.
-                    if !running {
-                        (running, limit) = (true, timeout);
-                        deadline = Instant::now().checked_add(limit);
-                    }
-                }
-                Err(RecvTimeoutError::Timeout) if running => {
-                    return abandoned(format!("the script ran longer than {:.1} s and was abandoned", timeout.as_secs_f64()));
-                }
-                Err(RecvTimeoutError::Timeout) => {
-                    return abandoned(format!("the script engine took longer than {:.0} s to start", start_limit.as_secs_f64()));
-                }
-                Err(RecvTimeoutError::Disconnected) => return failed("the script stopped with an internal error".into()),
-            }
-        }
+    use std::sync::mpsc::RecvTimeoutError;
+    use std::time::Instant;
+    enum Step {
+        Started,
+        Done(XfaOutcome),
     }
-    #[cfg(target_arch = "wasm32")]
-    {
-        let _ = (name, start_limit, timeout);
-        script(&|| {})
+    let failed = |why: String| XfaOutcome { error: Some(why), ..Default::default() };
+    let abandoned = |why: String| XfaOutcome { error: Some(why), abandoned: true, ..Default::default() };
+    let (tx, rx) = std::sync::mpsc::channel();
+    let spawned = std::thread::Builder::new().name(name.into()).stack_size(crate::SCRIPT_STACK).spawn(move || {
+        // The receiver is gone when the caller stopped waiting: nothing to report then.
+        let started = tx.clone();
+        let outcome = script(&move || {
+            let _ = started.send(Step::Started);
+        });
+        let _ = tx.send(Step::Done(outcome));
+    });
+    if let Err(e) = spawned {
+        return failed(format!("the script engine could not start: {e}"));
+    }
+    // Wait for the engine within its start-up limit, then for the script within its own.
+    let (mut running, mut limit) = (false, start_limit);
+    let mut deadline = Instant::now().checked_add(limit);
+    loop {
+        let left = deadline.map_or(limit, |d| d.saturating_duration_since(Instant::now()));
+        match rx.recv_timeout(left) {
+            Ok(Step::Done(o)) => return o,
+            Ok(Step::Started) => {
+                // A second call changes nothing: the script's time has already begun.
+                if !running {
+                    (running, limit) = (true, timeout);
+                    deadline = Instant::now().checked_add(limit);
+                }
+            }
+            Err(RecvTimeoutError::Timeout) if running => {
+                return abandoned(format!("the script ran longer than {:.1} s and was abandoned", timeout.as_secs_f64()));
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                return abandoned(format!("the script engine took longer than {:.0} s to start", start_limit.as_secs_f64()));
+            }
+            Err(RecvTimeoutError::Disconnected) => return failed("the script stopped with an internal error".into()),
+        }
     }
 }
 
