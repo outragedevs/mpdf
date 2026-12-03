@@ -151,6 +151,14 @@ impl Session {
                 let user = user.ok_or(OpenError::WrongPassword)?;
                 (inspect(bytes.clone(), Some(&user))?, Some(user))
             }
+            // The renderer reads some protected files only once it can decrypt them (bytes before
+            // the header, such as a GIF signature, move every offset): when the object reader found
+            // the encryption dictionary and wants a (different) password, that is what is missing.
+            Err(OpenError::Invalid(why)) => match &cos {
+                Ok(Err(pdfcraft_cos::CosError::NeedsPassword)) => return Err(OpenError::NeedsPassword),
+                Ok(Err(pdfcraft_cos::CosError::WrongPassword)) => return Err(OpenError::WrongPassword),
+                _ => return Err(OpenError::Invalid(why)),
+            },
             Err(e) => return Err(e),
         };
         // A dynamic XFA form is a shell around an XML template; lay the template out into real

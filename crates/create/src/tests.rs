@@ -4301,6 +4301,25 @@ fn removed_image_is_told_from_a_pdf_by_opening_it() {
     assert!(!removed_image(&pdf), "a PDF with leading bytes like a GIF");
     assert!(!removed_format("stamp.gif", &pdf));
     assert_eq!(source_kind("stamp.pdf", &pdf), Some(SourceKind::Pdf));
+    // A PDF that wants a password is a PDF, so the open flows can ask for it: the reader found
+    // its encryption dictionary.
+    let mut locked = blank(200.0, 100.0, 1).unwrap();
+    locked
+        .set_encryption_legacy(&pdfcraft_cos::NewEncryption {
+            algorithm: pdfcraft_cos::Algorithm::Aes256,
+            user_password: "user",
+            owner_password: "owner",
+            permissions: -1,
+            encrypt_metadata: true,
+            seed: [9; 32],
+        })
+        .unwrap();
+    let mut locked_gif = b"GIF89a\n".to_vec();
+    locked_gif.extend_from_slice(&write_full(&locked, &SaveOptions::default()).unwrap());
+    assert!(matches!(Document::open(Arc::new(locked_gif.clone())), Err(pdfcraft_cos::CosError::NeedsPassword)));
+    assert!(!removed_image(&locked_gif), "an encrypted PDF with leading bytes like a GIF");
+    assert!(!removed_format("secret.gif", &locked_gif));
+    assert_eq!(source_kind("secret.pdf", &locked_gif), Some(SourceKind::Pdf));
     // Past the header search, a GIF stays a GIF.
     let mut late = b"GIF89a".to_vec();
     late.resize(PDF_HEADER_SEARCH, b' ');

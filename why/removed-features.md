@@ -27,7 +27,8 @@ the automation tools and the tests. Removed so far:
   from a PNG, JPEG, TIFF or BMP image; it can't be placed, can be deleted, and its saved bytes
   are kept as they are. Saved signature images were always PNG or JPEG. A file that starts like
   one of these images is that image unless it opens as a PDF: a GIF with `%PDF-` in a comment
-  is a GIF, a PDF with bytes like a GIF's before its header is a PDF. Choosing such an image to
+  is a GIF, a PDF with bytes like a GIF's before its header is a PDF, and one that asks for a
+  password goes to the password prompt. Choosing such an image to
   replace a file already chosen leaves none chosen, so the earlier one is not used by mistake.
 - **Measuring.** The distance, perimeter and area tools, drawing scales, snapping, the
   measurement panel, CSV export and the `measure_*` tools are gone, with the `pdfcraft-measure`

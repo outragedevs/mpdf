@@ -796,12 +796,18 @@ fn has_pdf_header(bytes: &[u8]) -> bool {
 
 /// Whether `bytes` open as a PDF with a page, as a PDF mark or stamp is opened to be placed
 /// (`pdfcraft_cos::Document::open`, then its first page): a header alone is no proof, since an
-/// image can carry `%PDF-` in a comment. The open is lenient and returns errors, never panics.
+/// image can carry `%PDF-` in a comment. A PDF that wants a password, or whose security the
+/// reader doesn't support, is a PDF too: the reader got as far as its encryption dictionary,
+/// which only a parsed PDF trailer names, and the open flows (the password prompt) take it from
+/// there. Every other error is no proof. The open is lenient and returns errors, never panics.
 fn opens_as_pdf(bytes: &[u8]) -> bool {
+    use pdfcraft_cos::CosError;
     // The open is a last-resort guard away from a panic too: these bytes come from strangers.
     has_pdf_header(bytes)
-        && std::panic::catch_unwind(|| {
-            Document::open(std::sync::Arc::new(bytes.to_vec())).is_ok_and(|doc| pdfcraft_model::page_at(&doc, 0).is_some())
+        && std::panic::catch_unwind(|| match Document::open(std::sync::Arc::new(bytes.to_vec())) {
+            Ok(doc) => pdfcraft_model::page_at(&doc, 0).is_some(),
+            Err(CosError::NeedsPassword | CosError::WrongPassword | CosError::Security(_)) => true,
+            Err(_) => false,
         })
         .unwrap_or(false)
 }

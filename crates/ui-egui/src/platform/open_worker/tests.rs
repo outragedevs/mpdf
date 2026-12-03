@@ -1017,6 +1017,32 @@ fn the_open_picker_defaults_to_pdf_and_offers_images_text_and_all_files() {
     assert_eq!(extensions("Text"), pdfcraft_engine::TEXT_EXTENSIONS);
 }
 
+/// File ▸ Open of a password-protected PDF whose bytes before its header look like a GIF asks
+/// for the password, as for any protected PDF, and the right password opens it: it is not
+/// refused as a removed image format.
+#[test]
+#[allow(clippy::expect_used)]
+fn file_open_asks_the_password_of_a_protected_pdf_that_starts_like_a_gif() {
+    let mut bytes = b"GIF89a\n".to_vec();
+    bytes.extend_from_slice(&encrypted_tool_fixture());
+    let mut harness = tool_open_harness();
+    let held = HeldToolOpen::install(&mut harness);
+    let file = tool_open_file("gif-prefixed-secret", "pdf", &bytes);
+    harness.state_mut().pick_override = Some(vec![file.0.to_string_lossy().into_owned()]);
+    harness.state_mut().run_command("file.open");
+    harness.run_steps(2);
+    held.wait_started();
+    held.complete(&mut harness);
+    assert!(harness.state().password_prompt.is_some(), "the password is asked for: {:?}", harness.state().toast);
+    assert!(harness.state().views.is_empty());
+    harness.state_mut().submit_password(Some("tool-password".into()));
+    held.wait_started();
+    held.complete(&mut harness);
+    let app = harness.state();
+    assert!(app.password_prompt.is_none() && app.pending_opens.is_empty(), "{:?}", app.toast);
+    assert_eq!(app.views.len(), 1, "the right password opens it");
+}
+
 /// File ▸ Open of a format mPDF removed (a Word file, a GIF) says the type can't be converted, as
 /// Insert and Combine do, rather than that it is a broken PDF; a file with a PDF header still
 /// goes to the PDF reader whatever its name.

@@ -2756,6 +2756,26 @@ fn protection(open: Option<&str>, perms: Option<&str>) -> Protection {
     Protection { open_password: open.map(Into::into), permissions_password: perms.map(Into::into), ..Protection::default() }
 }
 
+/// A protected PDF with bytes before its header (here a GIF signature) asks for its password,
+/// as any protected PDF does, though the renderer can't read its structure before decrypting;
+/// the password opens it, and a wrong one is still wrong.
+#[test]
+fn a_protected_pdf_with_leading_bytes_asks_for_its_password() {
+    let mut s = Session::new();
+    let id = s.open("a.pdf", None, Arc::new(fixture(2)), None).unwrap();
+    s.apply(id, Edit::Protect(protection(Some("pw"), None))).unwrap();
+    let mut bytes = b"GIF89a\n".to_vec();
+    bytes.extend_from_slice(&s.save_bytes(id).unwrap());
+    let bytes = Arc::new(bytes);
+    let mut t = Session::new();
+    assert!(matches!(t.open("x.pdf", None, bytes.clone(), None), Err(OpenError::NeedsPassword)));
+    assert!(matches!(t.open("x.pdf", None, bytes.clone(), Some("nope")), Err(OpenError::WrongPassword)));
+    let opened = t.open("x.pdf", None, bytes, Some("pw")).unwrap();
+    assert_eq!(t.get(opened).unwrap().info.pages.len(), 2);
+    // A file that isn't readable at all stays unreadable, not a password question.
+    assert!(matches!(t.open("y.pdf", None, Arc::new(b"GIF89a\n%PDF-1.7\nnothing".to_vec()), None), Err(OpenError::Invalid(_))));
+}
+
 #[test]
 fn protect_with_an_open_password_then_save_reopen_and_undo() {
     let (mut s, id) = session_with(2);
