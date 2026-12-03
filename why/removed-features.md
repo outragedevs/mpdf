@@ -105,4 +105,5 @@ the office's servers. A feature nobody uses only costs that.
 
 **So:** do not carry a removed feature back from upstream, and drop upstream changes that only
 touch one. A PDF that holds content a removed feature made still opens, shows what it can and
-saves unchanged.
+saves unchanged. A call to an automation tool mPDF removed is refused with an error that names
+the removal (`crates/automation/src/retired.rs`), not reported as an unknown tool.

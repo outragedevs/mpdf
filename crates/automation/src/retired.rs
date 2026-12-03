@@ -110,12 +110,40 @@ const RETIRED: &[Retired] = &[
 
 /// Tools mPDF removed, by name, with why and what to use instead.
 const REMOVED_TOOLS: &[(&str, &str)] = &[
+    ("model_add", MODELS_REMOVED),
+    ("model_render", MODELS_REMOVED),
+    ("page_transition_set", "presentation mode was removed from mPDF, and with it setting page transitions; transitions already in a file stay"),
+    ("measure_distance", MEASURING_REMOVED),
+    ("measure_perimeter", MEASURING_REMOVED),
+    ("measure_area", MEASURING_REMOVED),
+    ("measure_scale", MEASURING_REMOVED),
+    ("measure_snap", MEASURING_REMOVED),
+    ("measure_info", MEASURING_REMOVED),
+    ("measure_list", MEASURING_REMOVED),
+    ("measure_export", MEASURING_REMOVED),
+    ("form_detect_fields", "automatic form field detection was removed from mPDF; form_add_field adds fields by hand"),
+    ("doc_fix_hairlines", PRINT_PRODUCTION_REMOVED),
+    ("doc_convert_colours", PRINT_PRODUCTION_REMOVED),
+    ("doc_printer_marks", PRINT_PRODUCTION_REMOVED),
+    ("print_readiness", PRINT_PRODUCTION_REMOVED),
+    ("print_color_profiles", "app-managed print colour was removed from mPDF; the printer manages colour"),
     ("doc_bates_multi", "Bates numbering was removed from mPDF; doc_header_footer adds page numbers such as <<1>> or <<Page 1 of n>>"),
     ("ocr_words", OCR_REVIEW_REMOVED),
     ("ocr_review_apply", OCR_REVIEW_REMOVED),
     ("ocr_dictionary", OCR_REVIEW_REMOVED),
     ("doc_audit_space", "the space audit was removed from mPDF with the PDF Optimizer window; doc_optimize and doc_batch still optimize"),
 ];
+
+/// Why the 3D model tools are gone.
+const MODELS_REMOVED: &str = "adding and drawing 3D models was removed from mPDF; a 3D annotation shows its poster and is saved unchanged";
+
+/// Why the measuring tools are gone.
+const MEASURING_REMOVED: &str =
+    "the measuring tools were removed from mPDF; measurement annotations already in a file stay and can be edited like other comments";
+
+/// Why the print-production tools are gone.
+const PRINT_PRODUCTION_REMOVED: &str =
+    "the print-production tools (fix hairlines, convert colours, printer marks, print readiness) were removed from mPDF";
 
 /// Why the OCR review tools are gone.
 const OCR_REVIEW_REMOVED: &str =
@@ -172,12 +200,42 @@ mod tests {
     use super::check;
     use serde_json::json;
 
-    /// A removed tool is refused naming its removal; any other unknown name stays unknown.
+    /// Every tool mPDF removed (why/removed-features.md) is refused naming its removal and what
+    /// went, and no tool has its name; any other unknown name stays unknown.
     #[test]
     fn removed_tools_are_named_as_removed() {
-        for (tool, _) in super::REMOVED_TOOLS {
+        let table = [
+            ("model_add", "3D models"),
+            ("model_render", "3D models"),
+            ("page_transition_set", "presentation mode"),
+            ("measure_distance", "measuring tools"),
+            ("measure_perimeter", "measuring tools"),
+            ("measure_area", "measuring tools"),
+            ("measure_scale", "measuring tools"),
+            ("measure_snap", "measuring tools"),
+            ("measure_info", "measuring tools"),
+            ("measure_list", "measuring tools"),
+            ("measure_export", "measuring tools"),
+            ("form_detect_fields", "form field detection"),
+            ("doc_fix_hairlines", "print-production"),
+            ("doc_convert_colours", "print-production"),
+            ("doc_printer_marks", "print-production"),
+            ("print_readiness", "print-production"),
+            ("print_color_profiles", "print colour"),
+            ("doc_bates_multi", "Bates numbering"),
+            ("ocr_words", "OCR Verify"),
+            ("ocr_review_apply", "OCR Verify"),
+            ("ocr_dictionary", "OCR Verify"),
+            ("doc_audit_space", "space audit"),
+        ];
+        assert_eq!(table.len(), super::REMOVED_TOOLS.len(), "every removed tool is in this table");
+        for (tool, what) in table {
             assert!(crate::tools::find(tool).is_none(), "{tool} is removed, so no tool has its name");
-            assert!(matches!(super::unknown_tool(tool), crate::ToolError::Failed(m) if m.contains("removed from mPDF")), "{tool}");
+            let refused = super::unknown_tool(tool);
+            assert!(
+                matches!(&refused, crate::ToolError::Failed(m) if m.starts_with(&format!("{tool} is not available: ")) && m.contains(what) && m.contains("removed from mPDF")),
+                "{tool}: {refused:?}"
+            );
         }
         assert!(matches!(super::unknown_tool("nope"), crate::ToolError::UnknownTool(t) if t == "nope"));
     }
