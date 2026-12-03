@@ -992,6 +992,49 @@ const LOCAL_DE: &[(&str, &str)] = &[
         "Die Datei konnte nicht im Hintergrund geprüft werden. Bitte wählen Sie sie erneut.",
     ),
     ("This PDF has no pages to use: choose another file.", "Dieses PDF hat keine verwendbaren Seiten: Wählen Sie eine andere Datei."),
+    (
+        "Another file dialog is still open. This one will open when it closes.",
+        "Ein anderer Dateidialog ist noch geöffnet. Dieser öffnet sich, sobald er geschlossen ist.",
+    ),
+    ("Couldn't open {name}: the background worker stopped", "{name} konnte nicht geöffnet werden: Der Hintergrundprozess wurde beendet"),
+    ("Couldn't open {name}: {reason}", "{name} konnte nicht geöffnet werden: {reason}"),
+    (
+        "Not added: {names}. Combine takes PDFs, images and text files.",
+        "Nicht hinzugefügt: {names}. Zusammenführen nimmt PDFs, Bilder und Textdateien an.",
+    ),
+    (
+        "Part of the selected text is on a page whose text could not be read, so nothing was marked for redaction. Mark that page with a box instead.",
+        "Ein Teil des markierten Texts liegt auf einer Seite, deren Text nicht gelesen werden konnte, daher wurde nichts zum Schwärzen markiert. Markieren Sie diese Seite stattdessen mit einem Rahmen.",
+    ),
+    (
+        "Signed and saved, but the form's postSign script couldn't finish: {e}",
+        "Signiert und gespeichert, aber das postSign-Skript des Formulars konnte nicht beendet werden: {e}",
+    ),
+    (
+        "The form asks for the attached file {name}, which this document doesn't have.",
+        "Das Formular verlangt die angehängte Datei {name}, die dieses Dokument nicht enthält.",
+    ),
+    ("The image is marked for redaction. Apply it with Redact a PDF", "Das Bild ist zum Schwärzen markiert. Wenden Sie es mit „PDF schwärzen“ an"),
+    ("Has JavaScript actions", "Hat JavaScript-Aktionen"),
+];
+
+/// This fork's German for plural wordings ([`trn`]) no catalog has as a plural: the English
+/// singular and plural, then the German ones.
+const LOCAL_DE_PLURAL: &[(&str, &str, &str, &str)] = &[
+    (
+        "This document contains {n} interactive form field.",
+        "This document contains {n} interactive form fields.",
+        "Dieses Dokument enthält {n} interaktives Formularfeld.",
+        "Dieses Dokument enthält {n} interaktive Formularfelder.",
+    ),
+    ("then {n} more action", "then {n} more actions", "dann {n} weitere Aktion", "dann {n} weitere Aktionen"),
+    ("{n} match", "{n} matches", "{n} Treffer", "{n} Treffer"),
+    (
+        "{n} more message from the form's scripts was left out.",
+        "{n} more messages from the form's scripts were left out.",
+        "{n} weitere Meldung der Formularskripte wurde ausgelassen.",
+        "{n} weitere Meldungen der Formularskripte wurden ausgelassen.",
+    ),
 ];
 
 /// This fork's own translation of `s`, for a string the catalogs returned untranslated.
@@ -1145,7 +1188,19 @@ pub fn menu_label(id: &str, label: &str) -> String {
 /// The form is the language's CLDR category; `{n}` is written in `0`–`9` without grouping or
 /// isolate marks, as PdfCraft always has.
 pub fn trn(lang: Lang, n: u64, one: &str, other: &str) -> String {
-    let said = lang.i18n().trn_plain(lang.lang, n, one, other);
+    let count = n.to_string();
+    let mut said = lang.i18n().trn_plain(lang.lang, n, one, other);
+    let english = if n == 1 { one } else { other };
+    if lang != Lang::EN && said == english.replace("{n}", &count) {
+        // No catalog has the wording as a plural: this fork's German, else the plain sentence a
+        // catalog has for its plural form, which is what the interface said before it counted.
+        let local = LOCAL_DE_PLURAL.iter().find(|row| lang.code() == "de" && row.0 == one && row.1 == other);
+        match local {
+            Some((.., de_one, de_other)) => said = (if n == 1 { de_one } else { de_other }).replace("{n}", &count),
+            None if tr(lang, other) != other => said = tr(lang, other).replace("{n}", &count),
+            None => {}
+        }
+    }
     // The wording with only its count filled in, so renaming it changes no one's data.
     match BRAND.get() {
         Some(brand) if brand.name != ORIGINAL_NAME && said.contains(ORIGINAL_NAME) => said.replace(ORIGINAL_NAME, brand.name),

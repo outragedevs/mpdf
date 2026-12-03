@@ -5,6 +5,18 @@ use super::{
 
 const COLLAPSED_TOOLS: usize = 14;
 
+/// A tool row's tooltip: its name, and the command it runs where that is called something else
+/// (Console runs the JavaScript console), both in the interface language. Never the command's id,
+/// which is for scripts, not people.
+fn tool_tip(item: &catalog::ToolItem) -> String {
+    let name = tl!(item.label);
+    let runs = pdfcraft_engine::commands::command(item.command).map(|spec| crate::i18n::menu_label(spec.id, spec.label));
+    match runs.as_deref().map(|label| label.trim_end_matches(['…', '.']).trim_end()) {
+        Some(runs) if !runs.is_empty() && runs != name => format!("{name} — {runs}"),
+        _ => name.to_owned(),
+    }
+}
+
 fn hue(g: &ToolGroup) -> Color32 {
     Color32::from_rgb(g.hue[0], g.hue[1], g.hue[2])
 }
@@ -221,7 +233,7 @@ fn tool_detail(app: &mut PdfCraftApp, ui: &mut egui::Ui, t: &Tokens, g: &'static
                 // An entry with further commands has a caret at the right, where the label stops.
                 let caret = body.right_center() - vec2(14.0, 0.0);
                 row_label(ui, tl!(item.label), theme::regular(13.0), fg, body.left_center() + vec2(34.0, 0.0), caret.x - body.left() - 46.0);
-                let resp = theme::hand(resp).on_hover_text(format!("{} — {}", tl!(item.label), item.command));
+                let resp = theme::hand(resp).on_hover_text(tool_tip(item));
                 // An entry with further commands opens a menu.
                 if item.actions.is_empty() {
                     if resp.clicked() {
@@ -267,5 +279,36 @@ fn tool_detail(app: &mut PdfCraftApp, ui: &mut egui::Ui, t: &Tokens, g: &'static
     }
     if let Some(cmd) = run {
         app.run_command(cmd);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// No tool row's tooltip names a command by its id, in any language: Console's said
+    /// "Console — tools.js_console" to a German screen reader.
+    #[test]
+    fn a_tool_tooltip_never_names_a_command_id() {
+        let ids: Vec<&str> = pdfcraft_engine::commands::COMMANDS.iter().map(|c| c.id).collect();
+        let langs: Vec<crate::i18n::Lang> = crate::i18n::Lang::all().collect();
+        for lang in langs {
+            crate::i18n::set_current(lang);
+            for item in TOOL_GROUPS.iter().flat_map(|g| g.sections).flat_map(|s| s.items) {
+                let tip = tool_tip(item);
+                assert!(!tip.is_empty(), "{}: {} has no tooltip", lang.code(), item.command);
+                assert!(!ids.iter().any(|id| tip.contains(id)), "{}: {tip:?} names a command id", lang.code());
+                assert!(!tip.contains("tools.") && !tip.contains("cmd."), "{}: {tip:?}", lang.code());
+            }
+        }
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+    }
+
+    /// Console's tooltip says what it runs, which its name alone doesn't.
+    #[test]
+    fn a_tool_tooltip_says_what_it_runs_when_its_name_does_not() {
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        let console = TOOL_GROUPS.iter().flat_map(|g| g.sections).flat_map(|s| s.items).find(|i| i.command == "tools.js_console");
+        assert_eq!(console.map(tool_tip).as_deref(), Some("Console — JavaScript console"));
     }
 }

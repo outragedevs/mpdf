@@ -300,7 +300,7 @@ fn formatting_reorders_parameters_without_reinterpreting_user_text() {
     assert_eq!(fmt("unchanged", &[]), "unchanged");
 }
 
-/// Every literal passed to `tl!(…)` or `crate::i18n::t(…)` in the UI source (test modules
+/// Every literal passed to `tl!(…)`, `crate::i18n::t(…)`, `notify_tr(…)` or `notify_fmt(…)` in the UI source (test modules
 /// aside), unescaped, including literals on a line of their own.
 fn ui_literals() -> std::collections::BTreeSet<String> {
     let mut stack = vec![std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src")];
@@ -314,9 +314,15 @@ fn ui_literals() -> std::collections::BTreeSet<String> {
                 }
             } else if path.extension().is_some_and(|ext| ext == "rs") {
                 let source = std::fs::read_to_string(path).expect("UI source file").replace("\r\n", "\n");
-                let source = source.replace("crate::i18n::t(", "tl!(");
+                // `notify_tr` and `notify_fmt` translate the literal they are given; a template's
+                // values follow it, so any argument may come after its literal.
+                let source = source.replace("crate::i18n::t(", "tl!(").replace(".notify_tr(", "tl!(").replace(".notify_fmt(", "tl!(\u{1}");
                 let mut rest = source.split("#[cfg(test)]\nmod ").next().unwrap_or_default();
                 while let Some((_, after)) = rest.split_once("tl!(") {
+                    let (after, templated) = match after.strip_prefix('\u{1}') {
+                        Some(after) => (after, true),
+                        None => (after, false),
+                    };
                     let after = after.trim_start();
                     let Some(after) = after.strip_prefix('"') else {
                         rest = after;
@@ -335,8 +341,8 @@ fn ui_literals() -> std::collections::BTreeSet<String> {
                         .expect("closed tl! literal");
                     let (raw, tail) = after.split_at(end);
                     let argument_end = tail.strip_prefix('"').expect("closing quote").trim_start();
-                    let literal_call =
-                        argument_end.starts_with(')') || argument_end.strip_prefix(',').is_some_and(|rest| rest.trim_start().starts_with(')'));
+                    let literal_call = argument_end.starts_with(')')
+                        || argument_end.strip_prefix(',').is_some_and(|rest| templated || rest.trim_start().starts_with(')'));
                     if literal_call {
                         let label: String = serde_json::from_str(&format!("\"{raw}\"")).expect("UI literal escapes");
                         literals.insert(label);
@@ -941,6 +947,95 @@ fn every_interface_string_has_german() {
         .map(|(_, source)| source)
         .collect();
     assert!(missing.is_empty(), "{} strings have no German:\n{}", missing.len(), missing.join("\n"));
+}
+
+/// The `(one, other)` English forms of every [`trn`] call in the UI source (test modules aside)
+/// whose forms are literals.
+fn ui_plurals() -> std::collections::BTreeSet<(String, String)> {
+    let mut stack = vec![std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src")];
+    let mut plurals = std::collections::BTreeSet::new();
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(dir).expect("UI source directory") {
+            let path = entry.expect("UI source entry").path();
+            if path.is_dir() {
+                if path.file_name().is_some_and(|name| name != "i18n") {
+                    stack.push(path);
+                }
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                let source = std::fs::read_to_string(path).expect("UI source file").replace("\r\n", "\n");
+                let mut rest = source.split("#[cfg(test)]\nmod ").next().unwrap_or_default();
+                while let Some((_, after)) = rest.split_once("trn(") {
+                    rest = after;
+                    // The call's arguments, split at its own commas.
+                    let (mut args, mut arg, mut depth, mut quoted, mut escaped) = (Vec::new(), String::new(), 0, false, false);
+                    for c in after.chars() {
+                        if quoted {
+                            escaped = c == '\\' && !escaped;
+                            quoted = !(c == '"' && !escaped);
+                        } else if c == '"' {
+                            quoted = true;
+                        } else if "([{".contains(c) {
+                            depth += 1;
+                        } else if ")]}".contains(c) {
+                            if depth == 0 {
+                                args.push(std::mem::take(&mut arg));
+                                break;
+                            }
+                            depth -= 1;
+                        } else if c == ',' && depth == 0 {
+                            args.push(std::mem::take(&mut arg));
+                            continue;
+                        }
+                        arg.push(c);
+                    }
+                    let literal = |arg: Option<&String>| -> Option<String> {
+                        let arg = arg?.trim();
+                        arg.starts_with('"').then(|| serde_json::from_str(arg).expect("plural literal escapes"))
+                    };
+                    if let (Some(one), Some(other)) = (literal(args.get(2)), literal(args.get(3))) {
+                        plurals.insert((one, other));
+                    }
+                }
+            }
+        }
+    }
+    plurals
+}
+
+/// Every counted wording the interface says has German for one and for many: "1 interaktive
+/// Formularfelder" was the plain sentence for both.
+#[test]
+fn every_counted_string_has_german() {
+    needs_catalogs!();
+    let de = Lang::from_code("de").expect("de registered");
+    let plurals = ui_plurals();
+    assert!(plurals.contains(&("{n} page".to_owned(), "{n} pages".to_owned())), "the scan finds trn calls");
+    let missing: Vec<String> = plurals
+        .into_iter()
+        .filter(|(one, other)| {
+            let english = |form: &str, n: &str| form.replace("{n}", n);
+            trn(de, 1, one, other) == english(one, "1") || trn(de, 2, one, other) == english(other, "2")
+        })
+        .map(|(one, other)| format!("{one} | {other}"))
+        .collect();
+    assert!(missing.is_empty(), "{} counted strings have no German:\n{}", missing.len(), missing.join("\n"));
+}
+
+/// The form notice counts its fields in German: one field is singular.
+#[test]
+fn the_form_notice_counts_its_fields_in_german() {
+    needs_catalogs!();
+    let de = Lang::from_code("de").expect("de registered");
+    let (one, other) = ("This document contains {n} interactive form field.", "This document contains {n} interactive form fields.");
+    assert_eq!(trn(de, 1, one, other), "Dieses Dokument enthält 1 interaktives Formularfeld.");
+    assert_eq!(trn(de, 3, one, other), "Dieses Dokument enthält 3 interaktive Formularfelder.");
+    assert_eq!(trn(Lang::EN, 1, one, other), "This document contains 1 interactive form field.");
+    // A language with only the plain plural sentence keeps saying it, not English.
+    let pl = Lang::from_code("pl").expect("pl registered");
+    let plain = tr(pl, other);
+    if plain != other {
+        assert_eq!(trn(pl, 3, one, other), plain.replace("{n}", "3"));
+    }
 }
 
 /// A wording this fork changed to say mPDF keeps the translation the catalogs have for what it
