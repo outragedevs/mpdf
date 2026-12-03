@@ -619,7 +619,8 @@ pub struct FormFlattened {
 /// it, provided that leaves no widget on a page and no field in the form. Otherwise no field
 /// changes and what blocked it is returned, every reason at once (what is left besides, unless
 /// `plan.held` or another blocker explains it). With `plan.hold` the widgets are checked for the
-/// report only.
+/// report only. What is baked is what the viewer shows; what a look's text state makes of it
+/// (render mode, colour, clipping) is not looked into.
 pub fn flatten_form(doc: &mut Document, pages: &[usize], comments: bool, fields: bool, plan: FormPlan<'_>) -> Result<FormFlattened, EditError> {
     check(pages, page_list(doc).len())?;
     if fields {

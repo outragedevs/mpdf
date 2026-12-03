@@ -5524,6 +5524,51 @@ fn a_radio_choice_whose_look_shows_only_empty_text_keeps_the_form() {
     assert_eq!(fields.first().map(|(n, _)| n.to_string()), Some("r".to_string()), "{fields:?}");
 }
 
+/// Fields that share one `/Kids` array object have it walked once: the check of the field tree
+/// grows with the fields and the kids, not with their product.
+#[test]
+fn fields_sharing_a_kids_array_are_walked_once() {
+    const FIELDS: usize = 1_000;
+    const KIDS: usize = 100;
+    let kids_obj = 2 + FIELDS + 1;
+    let fields: Vec<String> = (0..FIELDS).map(|i| format!("{} 0 R", i + 3)).collect();
+    let mut objs: Vec<String> = vec![
+        format!("<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [{}] >> >>", fields.join(" ")),
+        "<< /Type /Pages /Kids [] /Count 0 >>".into(),
+    ];
+    objs.extend((0..FIELDS).map(|i| format!("<< /T (f{i}) /Kids {kids_obj} 0 R >>")));
+    let kids: Vec<String> = (0..KIDS).map(|i| format!("{} 0 R", kids_obj + 1 + i)).collect();
+    objs.push(format!("[{}]", kids.join(" ")));
+    objs.extend((0..KIDS).map(|i| format!("<< /T (k{i}) /FT /Tx >>")));
+    let doc = pdfcraft_cos::Document::open(Arc::new(pdf_of(&objs))).unwrap();
+    crate::edit::run::FIELD_WALK.with(|c| c.set(0));
+    let (_, cut) = crate::edit::run::unread_fields(&doc, &[]);
+    assert!(!cut);
+    let steps = crate::edit::run::FIELD_WALK.with(std::cell::Cell::get);
+    assert!(steps <= 2 * (FIELDS + KIDS), "{steps} entries looked at");
+}
+
+/// A field without a name that keeps the form is said by its object number.
+#[test]
+fn a_field_without_a_name_is_said_by_its_object() {
+    let pdf = flatten_form(
+        "",
+        "6 0 R",
+        &["<< /Type /Annot /Subtype /Widget /FT /Tx /V (Ada) /F 2 /Rect [20 360 180 380] /P 3 0 R /AP << /N 7 0 R >> >>", &shown_text("Ada")],
+    );
+    let mut s = Session::new().with_clock(|| 1_700_000_000);
+    let id = s.open("form.pdf", None, Arc::new(pdf), None).unwrap();
+    s.apply(id, Edit::Flatten { comments: false, fields: true }).unwrap();
+    let d = s.get(id).unwrap();
+    assert_eq!(
+        d.edit_notices,
+        [EditNotice::FieldsNotFlattened {
+            count: 1,
+            fields: vec![(crate::FieldLabel::Object(pdfcraft_cos::ObjRef::new(6, 0)), crate::FieldBlock::Hidden)]
+        }]
+    );
+}
+
 /// The Off-state rules are a check box's or radio button's: a filled text field whose widget
 /// says `/AS /Off` and stores no look still shows its value in a viewer, so it keeps the form,
 /// its value untouched.

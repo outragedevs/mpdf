@@ -1185,28 +1185,52 @@ pub(crate) fn run_edit(doc: &mut pdfcraft_cos::Document, edit: &Edit, cx: &mut E
     Ok(())
 }
 
+/// How many entries [`unread_fields`] looks at before it stops.
+const MAX_FIELD_WALK: usize = 1_000_000;
+
 /// Entries of the form's field tree the form reader doesn't read as a field or a widget (of a type
-/// it doesn't know, say): whether flattening may take them can't be told. One walk, each node
-/// once, depth bounded.
-fn unread_fields(doc: &pdfcraft_cos::Document, read: &[pdfcraft_forms::Field]) -> Vec<pdfcraft_cos::ObjRef> {
+/// it doesn't know, say): whether flattening may take them can't be told; and whether the walk
+/// stopped at its allowance ([`MAX_FIELD_WALK`]), when what it didn't reach isn't known either.
+/// One walk: each node once, each `/Kids` array object once however many fields share it, depth
+/// bounded.
+pub(crate) fn unread_fields(doc: &pdfcraft_cos::Document, read: &[pdfcraft_forms::Field]) -> (Vec<pdfcraft_cos::ObjRef>, bool) {
     let known: std::collections::HashSet<pdfcraft_cos::ObjRef> =
         read.iter().flat_map(|f| f.widgets.iter().map(|w| w.obj).chain(std::iter::once(f.obj))).collect();
-    let Some(root) = doc.root() else { return Vec::new() };
-    let Some(form) = doc.get(root).as_dict().and_then(|c| c.get(b"AcroForm").cloned()) else { return Vec::new() };
-    let Some(top) = doc.resolve(&form).as_dict().and_then(|f| f.get(b"Fields").cloned()) else { return Vec::new() };
+    let Some(root) = doc.root() else { return (Vec::new(), false) };
+    let Some(form) = doc.get(root).as_dict().and_then(|c| c.get(b"AcroForm").cloned()) else { return (Vec::new(), false) };
+    let Some(top) = doc.resolve(&form).as_dict().and_then(|f| f.get(b"Fields").cloned()) else { return (Vec::new(), false) };
     let mut stack: Vec<(pdfcraft_cos::Object, usize)> =
         doc.resolve(&top).as_array().map(|a| a.iter().map(|o| (o.clone(), 0)).collect()).unwrap_or_default();
-    let (mut seen, mut unread) = (std::collections::HashSet::new(), Vec::new());
+    let (mut seen, mut unread, mut steps) = (std::collections::HashSet::new(), Vec::new(), 0usize);
     while let Some((node, depth)) = stack.pop() {
+        steps += 1;
+        #[cfg(test)]
+        FIELD_WALK.with(|c| c.set(c.get().saturating_add(1)));
+        if steps > MAX_FIELD_WALK {
+            return (unread, true);
+        }
         let Some(r) = node.as_ref().filter(|r| depth <= 64 && seen.insert(*r)) else { continue };
-        let Some(d) = doc.get(r).as_dict().cloned() else { continue };
-        match d.get(b"Kids").map(|k| doc.resolve(k)).and_then(|k| k.as_array().cloned()).filter(|k| !k.is_empty()) {
-            Some(kids) => stack.extend(kids.into_iter().map(|k| (k, depth + 1))),
+        let field = doc.get(r);
+        let Some(d) = field.as_dict() else { continue };
+        let kids = d.get(b"Kids");
+        // An array object many fields share is expanded once; the fields are no leaves.
+        if kids.and_then(|k| k.as_ref()).is_some_and(|k| !seen.insert(k)) {
+            continue;
+        }
+        let kids = kids.map(|k| doc.resolve(k));
+        match kids.as_deref().and_then(|k| k.as_array()).filter(|k| !k.is_empty()) {
+            Some(kids) => stack.extend(kids.iter().map(|k| (k.clone(), depth + 1))),
             None if !known.contains(&r) => unread.push(r),
             None => {}
         }
     }
-    unread
+    (unread, false)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many entries `unread_fields` looked at on this thread.
+    pub(crate) static FIELD_WALK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// What flattening does with each widget on a page of the fields `read`, decided once per field
@@ -1356,9 +1380,11 @@ fn run_flatten(doc: &mut pdfcraft_cos::Document, comments: bool, fields: bool, c
     let owner: std::collections::HashMap<pdfcraft_cos::ObjRef, (pdfcraft_cos::ObjRef, &str)> =
         read.iter().flat_map(|f| f.widgets.iter().map(|w| w.obj).chain(std::iter::once(f.obj)).map(move |r| (r, (f.obj, f.name.as_str())))).collect();
     let field = |r: pdfcraft_cos::ObjRef| {
-        owner
-            .get(&r)
-            .map_or_else(|| (BlockedAt::Object(r), FieldLabel::Object(r)), |(f, n)| (BlockedAt::Object(*f), FieldLabel::Named((*n).to_owned())))
+        owner.get(&r).map_or_else(
+            || (BlockedAt::Object(r), FieldLabel::Object(r)),
+            // A field without a name is said by its object.
+            |(f, n)| (BlockedAt::Object(*f), if n.is_empty() { FieldLabel::Object(*f) } else { FieldLabel::Named((*n).to_owned()) }),
+        )
     };
     // What only the reader sees, decided before anything changes: what flattening does with
     // each widget, a field whose value no widget baked shows, a value with no widget on a page to
@@ -1366,13 +1392,17 @@ fn run_flatten(doc: &mut pdfcraft_cos::Document, comments: bool, fields: bool, c
     // placeholders would remain, so it can't go).
     let (widgets, mut held) = plan_form(doc, &read);
     held.extend(read.iter().filter(|f| f.value_set && f.widgets.iter().all(|w| w.page.is_none())).map(|f| (f.obj, FieldBlock::NoWidget)));
+    // A field tree too big to walk is not known to be read whole: it keeps the form.
+    let mut unwalked = false;
     if fields {
-        held.extend(unread_fields(doc, &read).into_iter().map(|r| (r, FieldBlock::Unknown)));
+        let (unread, cut) = unread_fields(doc, &read);
+        held.extend(unread.into_iter().map(|r| (r, FieldBlock::Unknown)));
+        unwalked = cut;
     }
     let dynamic = shape.is_some_and(|s| !s.strippable());
     let pages: Vec<usize> = (0..n).collect();
     let held_refs: std::collections::HashSet<pdfcraft_cos::ObjRef> = held.iter().map(|(r, _)| *r).collect();
-    let plan = pdfcraft_edit::FormPlan { widgets: &widgets, held: &held_refs, hold: dynamic || !held.is_empty() };
+    let plan = pdfcraft_edit::FormPlan { widgets: &widgets, held: &held_refs, hold: dynamic || unwalked || !held.is_empty() };
     let done = pdfcraft_edit::flatten_form(doc, &pages, comments, fields, plan)?;
     // No field changed: the session leaves the XFA data alone too (over a batch, only if none did).
     cx.fields_unchanged &= !done.fields;
@@ -1405,6 +1435,7 @@ fn run_flatten(doc: &mut pdfcraft_cos::Document, comments: bool, fields: bool, c
             (key, label, why)
         });
         let xfa = dynamic.then_some((BlockedAt::Form, FieldLabel::XfaForm, FieldBlock::DynamicXfa));
+        let unwalked = unwalked.then_some((BlockedAt::Form, FieldLabel::Form, FieldBlock::Unknown));
         let reader = held.iter().map(|&(r, why)| {
             let (key, label) = field(r);
             (key, label, why)
@@ -1413,7 +1444,7 @@ fn run_flatten(doc: &mut pdfcraft_cos::Document, comments: bool, fields: bool, c
         // a list itself (by its place); a field's more specific reason over "left".
         let mut at: std::collections::HashMap<BlockedAt, usize> = std::collections::HashMap::new();
         let mut listed: Vec<(FieldLabel, FieldBlock)> = Vec::new();
-        for (key, label, why) in widgets.chain(reader).chain(xfa) {
+        for (key, label, why) in widgets.chain(reader).chain(xfa).chain(unwalked) {
             match at.get(&key).and_then(|&i| listed.get_mut(i)) {
                 Some(entry) if entry.1 == FieldBlock::Left => entry.1 = why,
                 Some(_) => {}
