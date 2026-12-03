@@ -247,10 +247,32 @@ impl PartialEq for FilePdf {
 }
 
 impl MarksDraft {
+    /// Take the file Browse… read (`None`: it couldn't be read), classified once: whether it is
+    /// read as a PDF page decides both whether a file with a removed image's signature is that
+    /// image, and whether a page is offered. A file that can't be read or is refused leaves no
+    /// file chosen, so the previous one is not applied by mistake once the notice is gone (OK
+    /// waits for a file), and nothing of it is kept. Returns the name of a refused file.
+    pub(crate) fn choose_file(&mut self, file: Option<(String, std::sync::Arc<Vec<u8>>)>) -> Option<String> {
+        self.file = None;
+        self.file_pdf = FilePdf::default();
+        let (name, bytes) = file?;
+        let pdf = pdfcraft_engine::reads_as_pdf(&bytes);
+        if !pdf && pdfcraft_engine::starts_like_removed_image(&bytes) {
+            return Some(name);
+        }
+        self.file_pdf = FilePdf(Some((bytes.clone(), pdf)));
+        self.file = Some((name, bytes));
+        None
+    }
+
     /// Whether the chosen file is read as a PDF page: the answer kept for its bytes, worked out
     /// here only for a file set without one.
     pub(crate) fn file_is_pdf(&mut self) -> bool {
-        let Some((_, bytes)) = &self.file else { return false };
+        let Some((_, bytes)) = &self.file else {
+            // No file: nothing of an earlier one is kept.
+            self.file_pdf = FilePdf::default();
+            return false;
+        };
         match &self.file_pdf.0 {
             Some((seen, pdf)) if std::sync::Arc::ptr_eq(seen, bytes) => *pdf,
             _ => {
@@ -896,22 +918,9 @@ pub(crate) fn body(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: &Tokens, kind: M
             }
             let file =
                 std::fs::read(&p).ok().map(|b| (p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), std::sync::Arc::new(b)));
-            // Classified once: whether it is read as a PDF page decides both whether a file with a
-            // removed image's signature is that image, and whether a page is offered.
-            let Some((name, bytes)) = file else {
-                app.marks_draft.file = None;
-                return;
-            };
-            let pdf = pdfcraft_engine::reads_as_pdf(&bytes);
-            // A refused replacement leaves no file chosen, as a file that can't be read does: the
-            // previous one is not applied by mistake once the notice is gone (OK waits for a file).
-            if !pdf && pdfcraft_engine::starts_like_removed_image(&bytes) {
-                app.notify_removed_image(&name);
-                app.marks_draft.file = None;
-                return;
+            if let Some(refused) = app.marks_draft.choose_file(file) {
+                app.notify_removed_image(&refused);
             }
-            app.marks_draft.file_pdf = FilePdf(Some((bytes.clone(), pdf)));
-            app.marks_draft.file = Some((name, bytes));
         });
     }
     (apply, cancel)
@@ -1042,6 +1051,23 @@ mod tests {
         d.use_file = true;
         assert_eq!(undrawable(MarkKind::Watermark, &d), None, "a picture watermark draws no text");
         assert_eq!(undrawable(MarkKind::Background, &d), None);
+    }
+
+    /// Browse… keeps nothing of the file it replaces when the new one can't be read or is a
+    /// removed image: no file, and no buffer held for the old one's classification.
+    #[test]
+    fn a_refused_or_unreadable_file_keeps_nothing_of_the_previous_one() {
+        let pdf = pdfcraft_engine::Session::new().create_blank(200.0, 100.0, 2).unwrap();
+        let gif = std::sync::Arc::new(b"GIF89a\x01\x00\x01\x00".to_vec());
+        for replacement in [None, Some(("logo.gif".to_string(), gif))] {
+            let mut d = MarksDraft::default();
+            assert_eq!(d.choose_file(Some(("letterhead.pdf".into(), pdf.clone()))), None);
+            assert!(d.file_is_pdf() && d.file_pdf.0.is_some());
+            let refused = replacement.as_ref().map(|r| r.0.clone());
+            assert_eq!(d.choose_file(replacement), refused);
+            assert!(d.file.is_none() && d.file_pdf.0.is_none(), "nothing of the letterhead is kept");
+            assert_eq!(std::sync::Arc::strong_count(&pdf), 1, "its buffer is let go");
+        }
     }
 
     /// The dialog scans a box's text for a Bates token once per text, however many frames ask:
