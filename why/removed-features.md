@@ -88,11 +88,14 @@ the automation tools and the tests. Removed so far:
 - **OCR Verify.** Scan & OCR ▸ Correct recognized text, the four-pane screen for reviewing and
   correcting the words a recognition read with low confidence, is gone, with its per-language
   user dictionary and the tools `ocr_words`, `ocr_review_apply` and `ocr_dictionary` (their
-  headless counterpart, which nothing else used); a call to one is refused saying so. Recognize
-  text stays: the searchable layer as before, and the Editable text output now asks where to
-  write the new `<name>_ocr.pdf` as soon as the recognition is done, as `ocr_recognize` with
-  `out` writes it. A dictionary folder an earlier version wrote (`…/mPDF/Dictionary`) is left
-  on disk and no longer read.
+  headless counterpart, which nothing else used); a call to one is refused saying so. A
+  dictionary folder an earlier version wrote (`…/mPDF/Dictionary`) is left on disk and no
+  longer read.
+- **Editable OCR output.** Recognize text no longer writes a new document of visible text
+  (Output ▸ Editable text, `ocr_recognize` with `output_mode` "editable" and `out`); a call
+  that asks for it is refused saying so, and an Editable text choice saved in the preferences
+  is ignored. Searchable OCR stays as it was: invisible text over the page image, in the open
+  document or, for several files, in searchable copies.
 - **The PDF Optimizer window and the space audit.** Optimize PDF (File ▸ Optimize PDF…, Advanced
   optimization) with its Images, Discard Objects, Discard User Data and Clean Up panels, Audit
   space usage, Document Properties ▸ Space Audit and `doc_audit_space` are gone; a call to

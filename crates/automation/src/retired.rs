@@ -34,7 +34,29 @@ fn not_html(args: &Map<String, Value>) -> bool {
 
 const OCR_TOOLS: &[&str] = &["ocr_recognize", "ocr_recognize_files"];
 
+/// Why the editable OCR output is gone.
+const EDITABLE_OCR_REMOVED: &str =
+    "editable OCR output was removed from mPDF; searchable OCR stays: pass output_mode \"searchable\" or leave output_mode and out out";
+
 const RETIRED: &[Retired] = &[
+    Retired {
+        tools: &["ocr_recognize"],
+        arg: "output_mode",
+        // The searchable output under each name the old parser took for it (trimmed, any case).
+        still: &["searchable", "searchable-image", "searchable_image"],
+        exact: false,
+        when: None,
+        why: EDITABLE_OCR_REMOVED,
+    },
+    Retired {
+        tools: &["ocr_recognize"],
+        arg: "out",
+        // Only the editable output wrote to `out`; a searchable run already refused it.
+        still: &[],
+        exact: false,
+        when: None,
+        why: EDITABLE_OCR_REMOVED,
+    },
     Retired {
         tools: OCR_TOOLS,
         arg: "engine",
@@ -265,6 +287,19 @@ mod tests {
         assert_eq!(args.len(), 2);
     }
 
+    /// The editable OCR output is refused naming its removal, whether asked for by mode or by `out`.
+    #[test]
+    fn editable_ocr_output_is_refused_as_removed() {
+        for args in [json!({"output_mode": "Editable"}), json!({"out": "copy.pdf"})] {
+            let mut map = args.as_object().cloned().unwrap_or_default();
+            let refused = check("ocr_recognize", &mut map);
+            assert!(
+                matches!(&refused, Err(crate::ToolError::InvalidArgs(m)) if m.contains("editable OCR output was removed from mPDF; searchable OCR stays")),
+                "{args}: {refused:?}"
+            );
+        }
+    }
+
     /// Exactly the values the parsers before the removals read as what mPDF still does are
     /// accepted and left out, compared as those parsers compared them (OCR: trimmed, any case;
     /// colour management and the HTML mode: as written); every other value or JSON type is
@@ -277,6 +312,15 @@ mod tests {
             ("ocr_recognize", json!({"engine": "automatic"}), false),
             ("ocr_recognize", json!({"engine": "ensemble"}), false),
             ("ocr_recognize", json!({"engine": true}), false),
+            ("ocr_recognize", json!({"output_mode": "searchable"}), true),
+            ("ocr_recognize", json!({"output_mode": " Searchable-Image "}), true),
+            ("ocr_recognize", json!({"output_mode": "SEARCHABLE_IMAGE"}), true),
+            ("ocr_recognize", json!({"output_mode": "editable"}), false),
+            ("ocr_recognize", json!({"output_mode": "editable-text"}), false),
+            ("ocr_recognize", json!({"output_mode": "searchable image"}), false),
+            ("ocr_recognize", json!({"output_mode": 1}), false),
+            ("ocr_recognize", json!({"out": "ocr.pdf"}), false),
+            ("ocr_recognize", json!({"output_mode": "editable", "out": "ocr.pdf"}), false),
             ("ocr_recognize_files", json!({"strategy": "primary"}), true),
             ("ocr_recognize_files", json!({"strategy": " Primary-Only "}), true),
             ("ocr_recognize_files", json!({"strategy": "PRIMARY_ONLY"}), true),
@@ -303,6 +347,7 @@ mod tests {
             ("doc_export_office", json!({"path": "out.HTM", "html_mode": "rich"}), false),
             // `null` is left out, as every tool reads it.
             ("ocr_recognize", json!({"engine": null}), true),
+            ("ocr_recognize", json!({"output_mode": null, "out": null}), true),
             ("ocr_recognize_files", json!({"strategy": null}), true),
             ("doc_print", json!({"color_management": null, "color_profile": null}), true),
             ("doc_print", json!({"rendering_intent": null, "black_point_compensation": null, "driver_color_off": null}), true),

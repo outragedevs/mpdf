@@ -3161,12 +3161,6 @@ fn copy_restricted_text_stays_in_the_document() {
     }
     let restyled = ok(&mut a, "text_edit", json!({ "doc": re, "page": 1, "paragraph": 1, "size": 30 }));
     assert!(!restyled.to_string().contains("Page"), "{restyled}");
-    // A path that would carry the page's words OUT of the document — the editable output — is
-    // refused on a copy-restricted document (no engines needed).
-    match a.call("ocr_recognize", &json!({ "doc": re, "output_mode": "editable", "out": "copy.pdf" })) {
-        Err(ToolError::Failed(m)) => assert!(m.contains("don't allow copying"), "{m}"),
-        other => panic!("the editable output is refused: {other:?}"),
-    }
     if ok(&mut a, "ocr_status", json!({}))["available"] != true {
         eprintln!("skipped the OCR part: OCR models not installed");
         return;
@@ -9233,32 +9227,6 @@ fn ocr_tools_make_a_scan_searchable() {
     assert!(matches!(a.call("ocr_recognize", &json!({ "doc": scan, "language": "xx" })), Err(ToolError::InvalidArgs(_))));
 }
 
-/// An editable-text recognition writes a NEW file of visible text, never the source.
-#[test]
-fn ocr_recognize_editable_output_writes_visible_text() {
-    let dir = workdir("ocr-editable");
-    let mut a = auto(&dir);
-    if ok(&mut a, "ocr_status", json!({}))["available"] != true {
-        eprintln!("skipped: OCR models not installed");
-        return;
-    }
-    let text = ok(&mut a, "doc_create", json!({ "from": "text", "text": "Editable output words" }))["doc"].as_u64().unwrap();
-    ok(&mut a, "doc_export_images", json!({ "doc": text, "folder": "scan", "dpi": 150, "pages": [1] }));
-    let png = std::fs::read_dir(dir.join("scan")).unwrap().next().unwrap().unwrap().path();
-    let scan = ok(&mut a, "doc_create", json!({ "from": "images", "paths": [png.to_string_lossy()] }))["doc"].as_u64().unwrap();
-    ok(&mut a, "doc_save", json!({ "doc": scan, "path": "src/scan.pdf" }));
-    // The output never lands on the source.
-    let why = a.call("ocr_recognize", &json!({ "doc": scan, "pages": [1], "output_mode": "editable", "out": "src/scan.pdf" })).unwrap_err();
-    assert!(why.to_string().contains("source"), "{why}");
-    let r = ok(&mut a, "ocr_recognize", json!({ "doc": scan, "pages": [1], "output_mode": "editable", "out": "out/ocr.pdf" }));
-    assert!(r["words"].as_u64().unwrap() >= 3, "{r}");
-    let ocr = ok(&mut a, "doc_open", json!({ "path": "out/ocr.pdf" }))["doc"].as_u64().unwrap();
-    // The text is visible (the engine may misread a letter at this dpi — look for a word that
-    // survives).
-    let found = ok(&mut a, "text_find", json!({ "doc": ocr, "query": "output" }));
-    assert!(found["count"].as_u64() >= Some(1), "the new file's text is visible: {found}");
-}
-
 /// #1028: `skip_text_pages: false` reads a picture on a page that has its own text, and the
 /// page's own words are left out (counted) instead of being added a second time.
 #[test]
@@ -9314,29 +9282,23 @@ fn ocr_recognize_files_refuses_inputs_that_share_a_file_name() {
     assert!(std::fs::read_dir(dir.join("out")).map_or(true, |mut d| d.next().is_none()), "nothing was written");
 }
 
-/// `out` belongs to the editable output. A searchable run (the default) writes into the open
-/// document, so an `out` is refused rather than silently ignored, with or without the engines.
+/// The editable output was removed from mPDF: asking for it, by `output_mode` or by `out`, is
+/// refused naming the removal before anything runs, with or without the engines, and nothing
+/// is written.
 #[test]
-fn ocr_recognize_refuses_an_out_that_nothing_would_use() {
+fn ocr_recognize_refuses_the_removed_editable_output() {
     let dir = workdir("ocr-out-ignored");
     let mut a = auto(&dir);
     let doc = ok(&mut a, "doc_open", json!({ "path": "a.pdf" }))["doc"].as_u64().unwrap();
-    let r = a.call("ocr_recognize", &json!({ "doc": doc, "out": "../outside.pdf" }));
-    assert!(matches!(&r, Err(ToolError::InvalidArgs(m)) if m.contains("editable")), "{r:?}");
-    assert!(!dir.join("../outside.pdf").exists());
-}
-
-/// The editable output is a NEW file: an existing `out` is refused before anything runs (with
-/// or without the engines), and the file is left as it was.
-#[test]
-fn ocr_recognize_editable_output_never_replaces_an_existing_file() {
-    let dir = workdir("ocr-editable-exists");
-    let mut a = auto(&dir);
-    let doc = ok(&mut a, "doc_open", json!({ "path": "a.pdf" }))["doc"].as_u64().unwrap();
-    std::fs::write(dir.join("taken.pdf"), b"keep me").unwrap();
-    let r = a.call("ocr_recognize", &json!({ "doc": doc, "output_mode": "editable", "out": "taken.pdf" }));
-    assert!(matches!(&r, Err(e) if e.to_string().contains("already exists")), "{r:?}");
-    assert_eq!(std::fs::read(dir.join("taken.pdf")).unwrap(), b"keep me");
+    for args in [
+        json!({ "doc": doc, "out": "../outside.pdf" }),
+        json!({ "doc": doc, "output_mode": "editable", "out": "copy.pdf" }),
+        json!({ "doc": doc, "output_mode": "editable" }),
+    ] {
+        let r = a.call("ocr_recognize", &args);
+        assert!(matches!(&r, Err(ToolError::InvalidArgs(m)) if m.contains("editable OCR output was removed from mPDF")), "{args}: {r:?}");
+    }
+    assert!(!dir.join("../outside.pdf").exists() && !dir.join("copy.pdf").exists());
 }
 
 #[test]

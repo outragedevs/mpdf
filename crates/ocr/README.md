@@ -8,12 +8,6 @@ a page raster and turning them back into page content (execution plan M10).
 let image = OcrImage::new(w, h, rgba)?;                  // validated by construction
 let lines = recognizer.recognize(&image, &options)?;     // Vec<Line>: words in reading order
 let placed: Vec<PlacedWord> = …;                         // PlacedWord::place maps boxes to user space
-// The editable output draws real glyphs: plan the words, register the display faces into the
-// plan (`pdfcraft_edit::add_type3_fonts`), then generate the layer. An unregistered plan falls
-// back to WinAnsi, and characters no registered face has become '?'.
-let plan = TextPlan::for_words(placed.iter().map(|w| w.text.as_str()));
-add_type3_fonts(&mut doc, page, &mut plan)?;             // names the plan's fonts on the page
-let layer = visible_text_layer(&placed, &plan);          // visible text: the editable output
 // The searchable layer needs no display fonts: the engine's own layer (engine::ocr::layer)
 // keeps every Unicode character with empty Type3 programs and a ToUnicode map beyond WinAnsi.
 ```
@@ -40,13 +34,9 @@ let layer = visible_text_layer(&placed, &plan);          // visible text: the ed
 - **Searchable output preserves Unicode without display fonts.** The engine uses empty
   Type3 character programs and `/ToUnicode` maps for non-WinAnsi words, leaving the scan
   unchanged. WinAnsi words use `/PCHelv`; the `/OCR` layer is fitted to each word's box.
-- **Editable output uses display glyphs.** `visible_text_layer` writes visible text whose
-  size comes from the box height and whose horizontal scaling uses real font advances.
-  Beyond WinAnsi, attributed craft-fonts faces supply outline Type3 glyphs with `/ToUnicode`.
-  Uncovered characters become `?` and are reported in editable output notes; searchable
-  output retains them. The engine refuses nonfinite geometry or oversized input before
-  planning fonts: 4 MiB of text and 65,536 words, across all pages for editable export.
-  Empty geometry is skipped; rotated words carry `across`/`up` vectors and retain direction.
+- **Bounded words.** The engine refuses nonfinite geometry or oversized input before planning
+  fonts (4 MiB of text and 65,536 words). Empty geometry is skipped; rotated words carry
+  `across`/`up` vectors and retain direction.
 - **Hostile input is rejected, not panicked at.** `OcrImage` holds private, validated state:
   non-zero sides, a 10 000-pixel side cap, a 64-megapixel area cap (checked arithmetic — the
   counts come from documents, so they are untrusted), and an exact buffer length.
@@ -55,16 +45,12 @@ let layer = visible_text_layer(&placed, &plan);          // visible text: the ed
 
 The engine's `ocr` module renders pages into `OcrImage`s, runs jobs (`OcrJob::run`) and applies
 the words: searchable-image mode draws the invisible layer over the page's own image and leaves
-that image untouched; editable mode writes a NEW `<name>_ocr.pdf` of visible text (the scan
-image is not carried over, the source is never overwritten). Skip probes keep pages — and
-whole files — that already contain text out of the work unless Force OCR overrides them. A
-searchable result applies as one undoable step; the Editable text output asks where to write
-the new file, a multiple-file run writes searchable copies as it goes, and the automation tools
+that image untouched. Skip probes keep pages — and whole files — that already contain text out
+of the work unless Force OCR overrides them. A searchable result applies as one undoable step,
+a multiple-file run writes searchable copies as it goes, and the automation tools
 `ocr_recognize`, `ocr_status` and `ocr_recognize_files` expose recognition headlessly.
-Reviewing and correcting recognized words (OCR Verify) was removed from mPDF
-(`why/removed-features.md`).
+Reviewing and correcting recognized words (OCR Verify) and the editable-text output were
+removed from mPDF (`why/removed-features.md`).
 
-Not yet: languages beyond the tested set (the `ocrs` models read only unaccented Latin), the
-deep scan-cleanup
-options (descreen, background removal, edge-shadow removal), and editable glyph coverage
-beyond the available attributed faces.
+Not yet: languages beyond the tested set (the `ocrs` models read only unaccented Latin) and the
+deep scan-cleanup options (descreen, background removal, edge-shadow removal).

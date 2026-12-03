@@ -28,7 +28,7 @@ fn recognize_text_dialog_adds_searchable_text() {
     assert!(h.state_mut().execute("ocr.recognize"));
     h.run_steps(2);
     h.get_by_label("Document language");
-    h.get_by_label("Output");
+    assert!(h.query_by_label("Editable text").is_none(), "editable output was removed from mPDF");
     if !pdfcraft_engine::ocr::available() {
         eprintln!("skipped: OCR models not installed");
         return;

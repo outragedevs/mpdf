@@ -22,35 +22,6 @@ use crate::{DocId, Edit, EditError, Session};
 
 pub(crate) mod layer;
 
-/// What to produce from a recognition. **Searchable** (the default) adds the existing
-/// invisible-text layer on the original page; **EditableText** writes a *new* document with the
-/// recognized words as visible text and no scan image ([`Session::editable_ocr_bytes`]). Unknown
-/// mode strings mean Searchable.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum OutputMode {
-    #[default]
-    Searchable,
-    EditableText,
-}
-
-impl OutputMode {
-    /// Parse a mode name (trimmed, case-insensitive); unknown strings mean Searchable.
-    pub fn parse(s: &str) -> OutputMode {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "editable" | "editable-text" | "editable_text" | "editabletext" => OutputMode::EditableText,
-            _ => OutputMode::Searchable,
-        }
-    }
-
-    /// The name settings and tools use for this mode.
-    pub fn name(self) -> &'static str {
-        match self {
-            OutputMode::Searchable => "searchable",
-            OutputMode::EditableText => "editable",
-        }
-    }
-}
-
 /// Recognize Text settings.
 #[derive(Clone, Debug, PartialEq)]
 pub struct OcrSettings {
@@ -82,8 +53,6 @@ pub struct OcrSettings {
     pub denoise: bool,
     /// Preprocessing: Sauvola binarization.
     pub binarize: bool,
-    /// What to produce (searchable text layer, or a new editable document).
-    pub output_mode: OutputMode,
     /// Restrict recognition to this rectangle of the rendered page image, in pixels
     /// `[x0, y0, x1, y1]` (`ocr_recognize`'s region).
     pub region: Option<[f32; 4]>,
@@ -140,7 +109,6 @@ impl Default for OcrSettings {
             deskew: false,
             denoise: false,
             binarize: false,
-            output_mode: OutputMode::default(),
             region: None,
             low_confidence_threshold: 60.0,
         }
@@ -156,9 +124,6 @@ pub struct OcrPage {
     pub already_on_page: usize,
     /// Why the page was not read, if it was skipped.
     pub skipped: Option<String>,
-    /// Notes about a partial reading: the words stand, but something on the way did not (such
-    /// as characters no font could show in editable output).
-    pub notes: Vec<String>,
 }
 
 impl OcrPage {
@@ -305,26 +270,6 @@ pub fn clamp_region(region: [f32; 4], width: u32, height: u32) -> Option<[u32; 4
     (x1 > x0 && y1 > y0).then_some([x0, y0, x1, y1])
 }
 
-/// Map a recognized word from its source page's user space into the editable output's page
-/// user space (the new page is the source's displayed size, unrotated): user → view → new
-/// user. The box never moves relative to where the word was read.
-fn editable_word(w: &PlacedWord, info: &PageInfo) -> PlacedWord {
-    let to_new = |p: [f64; 2]| {
-        let v = info.user_to_view(p[0] as f32, p[1] as f32);
-        [f64::from(v[0]), f64::from(info.height) - f64::from(v[1])]
-    };
-    let origin = to_new(w.origin);
-    let br = to_new([w.origin[0] + w.across[0], w.origin[1] + w.across[1]]);
-    let tl = to_new([w.origin[0] + w.up[0], w.origin[1] + w.up[1]]);
-    PlacedWord {
-        text: w.text.clone(),
-        origin,
-        across: [br[0] - origin[0], br[1] - origin[1]],
-        up: [tl[0] - origin[0], tl[1] - origin[1]],
-        ..w.clone()
-    }
-}
-
 impl OcrJob {
     /// The pixels-per-point this job renders `page` at (the real render dpi is this times 72).
     /// `ocr_recognize` uses it to express a region given in points in the pixels the job will
@@ -416,7 +361,7 @@ impl OcrSteps {
 
     fn prepare(&mut self, page: usize, info: PageInfo) -> Result<OcrShot, OcrPage> {
         let settings = &self.job.settings;
-        let skip = |why: &str| OcrPage { page, words: Vec::new(), already_on_page: 0, skipped: Some(why.into()), notes: Vec::new() };
+        let skip = |why: &str| OcrPage { page, words: Vec::new(), already_on_page: 0, skipped: Some(why.into()) };
         let r = &mut self.renderer;
         // The boxes of all text on the page, in view space: an earlier OCR layer's, and words
         // only /ActualText names, so neither is read again.
@@ -472,7 +417,6 @@ impl OcrSteps {
             info,
             existing,
             options: pdfcraft_ocr::RecognizeOptions { language: settings.language.clone() },
-            output_mode: settings.output_mode,
         })
     }
 }
@@ -494,7 +438,6 @@ pub struct OcrShot {
     /// The boxes of the page's own text, in view space.
     existing: Vec<[f32; 4]>,
     options: pdfcraft_ocr::RecognizeOptions,
-    output_mode: OutputMode,
 }
 
 impl OcrShot {
@@ -521,7 +464,7 @@ impl OcrShot {
         let page = self.page;
         let lines = match lines {
             Ok(lines) => lines,
-            Err(e) => return OcrPage { page, words: Vec::new(), already_on_page: 0, skipped: Some(e), notes: Vec::new() },
+            Err(e) => return OcrPage { page, words: Vec::new(), already_on_page: 0, skipped: Some(e) },
         };
         let (info, inverse, offset, scale) = (&self.info, self.inverse, self.offset, self.pixels_per_point);
         let to_user = |x: f32, y: f32| {
@@ -551,16 +494,7 @@ impl OcrShot {
             covered(bounds, &self.existing) < ALREADY_ON_PAGE
         });
         let words = fresh.into_iter().map(|w| PlacedWord::place(w, to_user)).collect::<Vec<_>>();
-        let mut notes = Vec::new();
-        // Only visible editable output needs display glyphs. Searchable output preserves
-        // every Unicode character with empty Type3 programs and ToUnicode maps.
-        if self.output_mode == OutputMode::EditableText && !words.is_empty() {
-            let missing = pdfcraft_fonts::TextPlan::for_words(words.iter().map(|w| w.text.as_str())).missing();
-            if missing > 0 {
-                notes.push(format!("{missing} characters had no font that could show them and appear as ? in the output"));
-            }
-        }
-        OcrPage { page, words, already_on_page: already.len(), skipped: None, notes }
+        OcrPage { page, words, already_on_page: already.len(), skipped: None }
     }
 }
 
@@ -677,79 +611,6 @@ impl Session {
             return Err(why);
         }
         self.apply_ocr(id, found).map_err(|e| e.to_string())
-    }
-
-    /// The editable-text output: a NEW document with the recognized words as VISIBLE text at
-    /// their original boxes and no scan image — one page per source page, blank where nothing
-    /// was recognized, each page the displayed size of its source. The open document is never
-    /// touched; the caller chooses where the bytes are written. Refuses when there are no
-    /// words at all (an empty document would silently lose the scan's content).
-    pub fn editable_ocr_bytes(&self, id: DocId, found: &[OcrPage]) -> Result<Arc<Vec<u8>>, String> {
-        let doc = self.get(id).ok_or("no such document")?;
-        let words = layer::validate_words(found.iter().flat_map(|p| &p.words)).map_err(|e| e.to_string())?;
-        if words == 0 {
-            return Err("the recognition found no words, so there is no editable text to write".into());
-        }
-        // The words per page, in user space; and one plan over all of them, so a face's Type3
-        // font is built once and shared by every page that uses it.
-        let page_words: Vec<Vec<PlacedWord>> = (0..doc.info.pages.len())
-            .map(|p| {
-                let Some(info) = doc.info.pages.get(p) else { return Vec::new() };
-                found.iter().find(|f| f.page == p).map(|f| f.words.iter().map(|w| editable_word(w, info)).collect()).unwrap_or_default()
-            })
-            .collect();
-        layer::validate_words(page_words.iter().flatten()).map_err(|e| e.to_string())?;
-        let mut plan = pdfcraft_fonts::TextPlan::for_words(page_words.iter().flat_map(|ws| ws.iter().map(|w| w.text.as_str())));
-        let pages: Vec<(f64, f64, pdfcraft_cos::Dict, Vec<u8>)> = (0..doc.info.pages.len())
-            .map(|p| {
-                let info = doc.info.pages.get(p);
-                (info.map_or(612.0, |i| f64::from(i.width)), info.map_or(792.0, |i| f64::from(i.height)), pdfcraft_cos::Dict::new(), Vec::new())
-            })
-            .collect();
-        let mut created = pdfcraft_create::from_contents(&pages).map_err(|e| e.to_string())?;
-        // One shared Helvetica for every page: added once into the new document, then linked
-        // from each page's resources as /PCHelv (the name the text layers draw with). The
-        // plan's fonts are linked per page too; their objects are shared.
-        let mut font = pdfcraft_cos::Dict::new();
-        font.set(b"Type".to_vec(), pdfcraft_cos::Object::name("Font"));
-        font.set(b"Subtype".to_vec(), pdfcraft_cos::Object::name("Type1"));
-        font.set(b"BaseFont".to_vec(), pdfcraft_cos::Object::name("Helvetica"));
-        font.set(b"Encoding".to_vec(), pdfcraft_cos::Object::name("WinAnsiEncoding"));
-        let fr = created.add(font);
-        // The page tree's kids, direct array or indirect reference (a fresh create document
-        // keeps /Kids inline) — the output's pages are linked through them.
-        let kids = created
-            .root()
-            .and_then(|r| created.get(r).as_dict().cloned())
-            .and_then(|d| d.reference(b"Pages"))
-            .and_then(|p| created.get(p).as_dict().cloned())
-            .and_then(|d| match d.get(b"Kids").map(|k| created.resolve(k)).as_deref() {
-                Some(pdfcraft_cos::Object::Array(a)) => Some(a.clone()),
-                Some(pdfcraft_cos::Object::Ref(r)) => created.get(*r).as_array().cloned(),
-                _ => None,
-            });
-        for (pi, kid) in kids.into_iter().flatten().enumerate() {
-            let pdfcraft_cos::Object::Ref(page) = kid else { continue };
-            let _ = created.update_dict(page, |d| {
-                let mut res = d.get(b"Resources").and_then(|o| o.as_dict().cloned()).unwrap_or_default();
-                let mut fonts = res.get(b"Font").and_then(|o| o.as_dict().cloned()).unwrap_or_default();
-                fonts.set(b"PCHelv".to_vec(), pdfcraft_cos::Object::Ref(fr));
-                res.set(b"Font".to_vec(), pdfcraft_cos::Object::Dict(fonts));
-                d.set(b"Resources".to_vec(), pdfcraft_cos::Object::Dict(res));
-            });
-            // The page's content is written after the fonts carry their resource names, so
-            // the runs can reference them.
-            if page_words.get(pi).is_some_and(|ws| !ws.is_empty()) {
-                pdfcraft_edit::add_type3_fonts(&mut created, pi, &mut plan).map_err(|e| e.to_string())?;
-                let word_offset = page_words.iter().take(pi).map(Vec::len).sum();
-                let content = pdfcraft_ocr::visible_text_layer_at(&page_words[pi], &plan, word_offset);
-                let mut dict = pdfcraft_cos::Dict::new();
-                dict.set(b"PCMark".to_vec(), pdfcraft_cos::Object::name("OCR"));
-                let stream = created.add(pdfcraft_cos::Object::Stream(pdfcraft_cos::Stream::flate(dict, &content)));
-                let _ = created.update_dict(page, |d| d.set(b"Contents".to_vec(), pdfcraft_cos::Object::Ref(stream)));
-            }
-        }
-        self.write_new(&created).map_err(|e| e.to_string())
     }
 
     /// Recognise text on `pages` and add it, in one call (the CLI and agents use this).
@@ -876,13 +737,7 @@ impl FileJob {
             let pages = job
                 .pages
                 .iter()
-                .map(|&page| OcrPage {
-                    already_on_page: 0,
-                    page,
-                    words: Vec::new(),
-                    skipped: Some("the file already contains text".into()),
-                    notes: Vec::new(),
-                })
+                .map(|&page| OcrPage { already_on_page: 0, page, words: Vec::new(), skipped: Some("the file already contains text".into()) })
                 .collect();
             return Ok(Opened::Skipped(FileResult { bytes, pages, file_skipped: Some("the file already contains text".into()) }));
         }
@@ -1011,20 +866,10 @@ mod tests {
         assert!(page_has_text(Some(Arc::new(has)).as_ref()));
     }
 
-    #[test]
-    fn output_mode_parsing_falls_back_to_searchable() {
-        assert_eq!(OutputMode::parse("editable"), OutputMode::EditableText);
-        assert_eq!(OutputMode::parse(" Editable-Text "), OutputMode::EditableText);
-        assert_eq!(OutputMode::parse("searchable"), OutputMode::Searchable);
-        assert_eq!(OutputMode::parse("nonsense"), OutputMode::Searchable, "unknown strings mean Searchable");
-        assert_eq!(OutputMode::parse(""), OutputMode::Searchable);
-    }
-
-    /// Settings default to today's behavior: no preprocessing, searchable.
+    /// Settings default to today's behavior: no preprocessing.
     #[test]
     fn settings_default_to_the_ocrs_status_quo() {
         let s = OcrSettings::default();
-        assert_eq!(s.output_mode, OutputMode::Searchable);
         assert!(!s.auto_rotate && !s.deskew && !s.denoise && !s.binarize);
         assert_eq!(s.region, None);
         assert_eq!(s.low_confidence_threshold, 60.0);
@@ -1405,7 +1250,6 @@ mod tests {
             page: n,
             words: confs.iter().map(|c| word(*c)).collect(),
             skipped: skipped.map(str::to_string),
-            notes: Vec::new(),
         };
         let pages = vec![
             page(0, &[95.0, 40.0], None),
@@ -1417,79 +1261,6 @@ mod tests {
         assert_eq!((count, pages_on), (4, vec![1, 2, 4]), "60 counts, 60.5 does not, the skipped page is left out");
         let all_high = vec![page(0, &[95.0, 90.5], None)];
         assert_eq!(low_confidence_pages(&all_high, 60.0), None, "no low-confidence words, no note");
-    }
-
-    /// The editable writer: refuses an empty payload, writes the words as visible text at
-    /// their boxes on pages of the source's displayed size, adds no scan image, and never
-    /// touches the open document.
-    #[test]
-    fn editable_writer_refuses_empty_and_writes_visible_words() {
-        let mut s = Session::new();
-        let id = s.open("src.pdf", None, Arc::new(fixture(2)), None).unwrap();
-        assert!(
-            s.editable_ocr_bytes(id, &[OcrPage { already_on_page: 0, page: 0, words: vec![], skipped: None, notes: Vec::new() }]).is_err(),
-            "zero words are refused"
-        );
-        let info = s.get(id).unwrap().info.pages[0].clone();
-        // A word in the source page's user space, high on the page (the fixture's pages are
-        // 200 x 300 pt, so the box stays inside them).
-        let w = PlacedWord {
-            text: "Editable".into(),
-            origin: [20.0, 200.0],
-            across: [120.0, 0.0],
-            up: [0.0, 12.0],
-            confidence: Some(88.0),
-            source: "ocrs".into(),
-        };
-        let found = vec![
-            OcrPage { already_on_page: 0, page: 0, words: vec![w], skipped: None, notes: Vec::new() },
-            OcrPage { already_on_page: 0, page: 1, words: vec![], skipped: None, notes: Vec::new() },
-        ];
-        let before = s.get(id).unwrap().bytes.clone();
-        let bytes = s.editable_ocr_bytes(id, &found).unwrap();
-        // The open document was never touched.
-        assert!(Arc::ptr_eq(&s.get(id).unwrap().bytes, &before), "the source bytes are the same allocation");
-        let mut out = Session::new();
-        let oid = out.open("ocr.pdf", None, bytes, None).unwrap();
-        let otext = crate::tests::page_texts(&out, oid)[0].clone().to_lowercase();
-        assert!(otext.contains("editable"), "{otext}");
-        let odoc = out.get(oid).unwrap();
-        assert_eq!(odoc.info.pages.len(), 2, "the blank source page stays a page");
-        assert!(crate::tests::page_texts(&out, oid)[1].trim().is_empty(), "the page with no words stays blank");
-        assert!(odoc.page_images(0).is_empty(), "no scan image is carried over");
-        let (w, h) = (odoc.info.pages[0].width, odoc.info.pages[0].height);
-        assert_eq!((w, h), (info.width, info.height), "pages keep the source's displayed size");
-    }
-
-    /// The editable writer maps through a rotated source page: a word drawn in user space
-    /// reads upright on the new page, and the new page has the source's displayed size.
-    #[test]
-    fn editable_writer_maps_rotated_pages() {
-        let mut s = Session::new().with_clock(|| 1_700_000_000);
-        let text = s.create_from_text("t", "rotated source").unwrap();
-        let id = s.open("r.pdf", None, text, None).unwrap();
-        s.apply(id, Edit::RotatePages { pages: vec![0], degrees: 90 }).unwrap();
-        let info = s.get(id).unwrap().info.pages[0].clone();
-        assert_eq!(info.rotation, 90);
-        // The word sits at view (20, 48)..(120, 60) on the displayed page; its box comes in
-        // user space, exactly as recognition left it.
-        let (o, br, tl) = (info.view_to_user(20.0, 60.0), info.view_to_user(120.0, 60.0), info.view_to_user(20.0, 48.0));
-        let w = PlacedWord {
-            text: "Word".into(),
-            origin: [f64::from(o[0]), f64::from(o[1])],
-            across: [f64::from(br[0] - o[0]), f64::from(br[1] - o[1])],
-            up: [f64::from(tl[0] - o[0]), f64::from(tl[1] - o[1])],
-            confidence: None,
-            source: "ocrs".into(),
-        };
-        let bytes = s.editable_ocr_bytes(id, &[OcrPage { already_on_page: 0, page: 0, words: vec![w], skipped: None, notes: Vec::new() }]).unwrap();
-        let mut out = Session::new();
-        let oid = out.open("ocr.pdf", None, bytes, None).unwrap();
-        let otext = crate::tests::page_texts(&out, oid)[0].clone();
-        assert!(otext.contains("Word"), "{otext}");
-        // The new page is the displayed size (portrait, not the rotated-away landscape).
-        let oinfo = out.get(oid).unwrap().info.pages[0].clone();
-        assert_eq!((oinfo.width, oinfo.height), (info.width, info.height));
     }
 
     /// The searchable layer round-trips the recognized words through the engine's own
@@ -1570,137 +1341,6 @@ mod tests {
             assert!(s.apply(id, Edit::AddOcrText { page: 0, words }).is_err());
             assert_eq!(crate::tests::page_texts(&s, id), before);
         }
-    }
-
-    #[test]
-    fn editable_export_refuses_invalid_or_excessive_aggregate_input_without_changing_source() {
-        let mut s = Session::new();
-        let id = s.open("src.pdf", None, Arc::new(fixture(2)), None).unwrap();
-        let before = s.save_bytes(id).unwrap();
-        let word =
-            PlacedWord { text: "word".into(), origin: [20.0, 80.0], across: [30.0, 0.0], up: [0.0, 5.0], confidence: None, source: "test".into() };
-        let page = |page, words| OcrPage { already_on_page: 0, page, words, skipped: None, notes: Vec::new() };
-        let mut invalid = word.clone();
-        invalid.origin[0] = f64::INFINITY;
-        let mut long = word.clone();
-        long.text = "a".repeat(2 * 1024 * 1024 + 1);
-        for found in [
-            vec![page(0, vec![invalid])],
-            vec![page(0, vec![long.clone()]), page(1, vec![long])],
-            vec![page(0, vec![word.clone(); 32768]), page(1, vec![word; 32769])],
-        ] {
-            assert!(s.editable_ocr_bytes(id, &found).is_err());
-            assert_eq!(s.save_bytes(id).unwrap(), before);
-        }
-    }
-
-    /// The editable output carries non-WinAnsi words as visible text that extraction reads
-    /// back, in a face beyond Helvetica when the build has one.
-    #[test]
-    fn editable_output_round_trips_non_win_ansi_words() {
-        let mut s = Session::new().with_clock(|| 1_700_000_000);
-        let id = s.open("src.pdf", None, Arc::new(fixture(1)), None).unwrap();
-        let w = PlacedWord {
-            text: "Привет".into(),
-            origin: [20.0, 250.0],
-            across: [80.0, 0.0],
-            up: [0.0, 10.0],
-            confidence: None,
-            source: "ocrs".into(),
-        };
-        let bytes = s.editable_ocr_bytes(id, &[OcrPage { already_on_page: 0, page: 0, words: vec![w], skipped: None, notes: Vec::new() }]).unwrap();
-        let mut out = Session::new();
-        let oid = out.open("ocr.pdf", None, bytes, None).unwrap();
-        let text = crate::tests::page_texts(&out, oid)[0].clone();
-        if pdfcraft_fonts::CRAFT_FONTS.is_empty() {
-            assert!(text.contains("??????"), "{text}");
-        } else {
-            assert!(text.contains("Привет"), "{text}");
-        }
-    }
-
-    /// The editable output's VISIBLE layer — a Type3 run for the Cyrillic word, Helvetica for
-    /// the Latin one — is redacted end to end: a mark over the Cyrillic word removes exactly
-    /// it (the renderer's extractor no longer reads it, before or after a save and reopen), and
-    /// the Latin word elsewhere on the page stays.
-    #[test]
-    fn the_editable_type3_layer_is_redacted_end_to_end() {
-        if pdfcraft_fonts::CRAFT_FONTS.is_empty() {
-            eprintln!("skipping: built without craft-fonts (set CRAFT_FONTS_DIR to run it)");
-            return;
-        }
-        let mut s = Session::new().with_clock(|| 1_700_000_000);
-        let id = s.open("src.pdf", None, Arc::new(fixture(1)), None).unwrap();
-        let word = |text: &str, y: f64, w: f64| PlacedWord {
-            text: text.into(),
-            origin: [20.0, y],
-            across: [w, 0.0],
-            up: [0.0, 10.0],
-            confidence: None,
-            source: "ocrs".into(),
-        };
-        let words = vec![word("Привет", 250.0, 80.0), word("Hello", 100.0, 50.0)];
-        let bytes = s.editable_ocr_bytes(id, &[OcrPage { already_on_page: 0, page: 0, words, skipped: None, notes: Vec::new() }]).unwrap();
-        let mut out = Session::new().with_clock(|| 1_700_000_000);
-        let oid = out.open("ocr.pdf", None, bytes, None).unwrap();
-        let before = crate::tests::page_texts(&out, oid)[0].clone();
-        assert!(before.contains("Привет") && before.contains("Hello"), "{before}");
-        let shape = crate::Shape::Redact {
-            quads: vec![pdfcraft_annot::rect_quad([10.0, 240.0, 110.0, 270.0])],
-            overlay: String::new(),
-            look: Default::default(),
-        };
-        let mark = Edit::AddAnnotation(crate::NewAnnotation {
-            page: 0,
-            style: crate::Style::default_for(&shape),
-            shape,
-            contents: String::new(),
-            author: "Ada".into(),
-        });
-        out.apply(oid, mark).unwrap();
-        out.apply(oid, Edit::ApplyRedactions { pages: None }).unwrap();
-        let after = crate::tests::page_texts(&out, oid)[0].clone();
-        assert!(!after.contains("Привет") && !after.contains("Пр"), "the Type3 word is gone: {after}");
-        assert!(after.contains("Hello"), "the word outside the mark stays: {after}");
-        // Reopened from the saved bytes, an independent read finds the same.
-        let saved = out.save_bytes(oid).unwrap();
-        let mut again = Session::new();
-        let aid = again.open("r.pdf", None, saved, None).unwrap();
-        let reread = crate::tests::page_texts(&again, aid)[0].clone();
-        assert!(!reread.contains("Привет") && reread.contains("Hello"), "{reread}");
-    }
-
-    /// A shared document plan serves a multi-page editable export: each page's words must be
-    /// written with their OWN encodings (the plan's offset for that page), so page 2 never
-    /// shows page 1's text.
-    #[test]
-    fn editable_output_keeps_each_pages_own_words() {
-        if pdfcraft_fonts::CRAFT_FONTS.is_empty() {
-            eprintln!("skipping: built without craft-fonts (set CRAFT_FONTS_DIR to run it)");
-            return;
-        }
-        let mut s = Session::new().with_clock(|| 1_700_000_000);
-        let id = s.open("src.pdf", None, Arc::new(fixture(2)), None).unwrap();
-        let word = |text: &str| PlacedWord {
-            text: text.into(),
-            origin: [20.0, 250.0],
-            across: [80.0, 0.0],
-            up: [0.0, 10.0],
-            confidence: None,
-            source: "ocrs".into(),
-        };
-        // Different scripts, so each page's words live in different planned fonts (and page 2
-        // would inherit page 1's codes under page-local indexing into the shared plan).
-        let found = vec![
-            OcrPage { already_on_page: 0, page: 0, words: vec![word("日本語")], skipped: None, notes: Vec::new() },
-            OcrPage { already_on_page: 0, page: 1, words: vec![word("Привет")], skipped: None, notes: Vec::new() },
-        ];
-        let bytes = s.editable_ocr_bytes(id, &found).unwrap();
-        let mut out = Session::new();
-        let oid = out.open("ocr.pdf", None, bytes, None).unwrap();
-        let texts = crate::tests::page_texts(&out, oid);
-        assert!(texts[0].contains("日本語") && !texts[0].contains("Привет"), "{texts:?}");
-        assert!(texts[1].contains("Привет") && !texts[1].contains("日本語"), "{texts:?}");
     }
 
     /// Redacting a recognized page takes the Unicode searchable layer away for good: the

@@ -1,12 +1,9 @@
 use super::{Args, Automation, Result, ToolError, Value, child, failed, json, with_warnings, write_atomic};
 
 impl Automation {
-    /// The settings every OCR tool shares: dpi, language, the four preprocessing flags, the skip
-    /// flags and the output mode — each named exactly as its tool schema says. An unknown mode
-    /// is an honest error, never a silent
-    /// fallback: a tool run must not quietly do something other than what it was asked.
+    /// The settings every OCR tool shares: dpi, language, the four preprocessing flags and the
+    /// skip flags — each named exactly as its tool schema says.
     pub(crate) fn ocr_settings(&self, a: &Args) -> Result<pdfcraft_engine::ocr::OcrSettings> {
-        use pdfcraft_engine::ocr::OutputMode;
         let mut settings = pdfcraft_engine::ocr::OcrSettings::default();
         if let Some(d) = a.opt_num("dpi")? {
             settings.dpi = d.clamp(72.0, 600.0) as f32;
@@ -19,13 +16,6 @@ impl Automation {
                 )));
             }
             settings.language = l.into();
-        }
-        if let Some(m) = a.opt_str("output_mode")? {
-            settings.output_mode = match m.trim().to_ascii_lowercase().as_str() {
-                "searchable" | "searchable-image" | "searchable_image" => OutputMode::Searchable,
-                "editable" | "editable-text" | "editable_text" => OutputMode::EditableText,
-                other => return Err(ToolError::InvalidArgs(format!("unsupported output mode {other:?} (searchable or editable)"))),
-            };
         }
         for (key, flag) in [
             ("auto_rotate", &mut settings.auto_rotate),
@@ -86,11 +76,6 @@ impl Automation {
                 Some(why) => json!({ "page": p.page + 1, "skipped": why }),
                 None => {
                     let mut page = json!({ "page": p.page + 1, "words": p.words.len(), "already_on_page": p.already_on_page });
-                    // The editable output's substitution warnings (characters no font could
-                    // show) are part of the result: reported per page, never dropped.
-                    if !p.notes.is_empty() {
-                        page["notes"] = json!(p.notes);
-                    }
                     if include_text {
                         page["text"] = json!(p.text());
                     }
@@ -195,7 +180,6 @@ impl Automation {
     }
 
     pub(crate) fn ocr_recognize(&mut self, a: &Args) -> Result<Value> {
-        use pdfcraft_engine::ocr::OutputMode;
         let mut settings = self.ocr_settings(a)?;
         let pages = if a.opt_ints("pages")?.is_some() { self.pages(a, "pages")? } else { Vec::new() };
         // Recognizing needs only permission to change the document; the words it found are
@@ -211,65 +195,13 @@ impl Automation {
             }
             settings.region = self.ocr_region(a, id, pages[0], &settings)?;
         }
-        // The editable output's destination is checked before anything runs: a NEW file, never
-        // the open source and never an existing file replaced silently.
-        let out = match settings.output_mode {
-            OutputMode::Searchable => {
-                // `out` belongs to the editable output; a searchable run writes into the open
-                // document, so an `out` here would be silently ignored (and never checked
-                // against the root).
-                if a.get("out").is_some() {
-                    return Err(ToolError::InvalidArgs("out is only used with output_mode editable; remove it, or choose editable".into()));
-                }
-                None
-            }
-            OutputMode::EditableText => {
-                // The editable output writes the recognized text out of the document: a
-                // document that forbids copying refuses here, before anything runs.
-                self.doc_to_copy(a)?;
-                // A write: the file does not exist yet, and write_atomic makes its folder.
-                let out = self.resolve(a.str("out")?, true)?;
-                if let Some(source) = self.session.get(id).and_then(|d| d.path.clone())
-                    && let (Ok(a), Ok(b)) = (std::fs::canonicalize(&out), std::fs::canonicalize(&source))
-                    && a == b
-                {
-                    return Err(failed("out is the source document; the editable output is a new file, so choose another path"));
-                }
-                if out.exists() {
-                    return Err(failed(format!(
-                        "out already exists ({}); the editable output is a new file, so choose a path that does not exist yet",
-                        out.to_string_lossy()
-                    )));
-                }
-                Some(out)
-            }
-        };
         // Honest up front: the engines are built (and named if they cannot be) before anything
         // is read or written.
-        let recognizers = pdfcraft_engine::ocr::recognizers().map_err(failed)?;
-        match out {
-            None => {
-                let (found, out) = self.session.with_own_js_output(id, |s| s.recognize_text(id, &pages, settings)).map_err(failed)?;
-                let warnings = out.errors;
-                let words = found.iter().map(|p| p.words.len()).sum::<usize>();
-                Ok(with_warnings(json!({ "words": words, "pages": Self::ocr_pages_json(&found, copy) }), warnings))
-            }
-            Some(out) => {
-                let job = self.session.ocr_job(id, &pages, settings).ok_or_else(|| failed("the document could not be read"))?;
-                let found = job.run(&recognizers, |_, _| true);
-                let bytes = self.session.editable_ocr_bytes(id, &found).map_err(failed)?;
-                // recognition can take minutes: a file created meanwhile is refused, not replaced
-                if let Some(folder) = out.parent() {
-                    std::fs::create_dir_all(folder).map_err(failed)?;
-                }
-                crate::paths::publish_new(&out, &bytes)?;
-                Ok(json!({
-                    "out": out.to_string_lossy(),
-                    "words": found.iter().map(|p| p.words.len()).sum::<usize>(),
-                    "pages": Self::ocr_pages_json(&found, copy),
-                }))
-            }
-        }
+        pdfcraft_engine::ocr::recognizers().map_err(failed)?;
+        let (found, out) = self.session.with_own_js_output(id, |s| s.recognize_text(id, &pages, settings)).map_err(failed)?;
+        let warnings = out.errors;
+        let words = found.iter().map(|p| p.words.len()).sum::<usize>();
+        Ok(with_warnings(json!({ "words": words, "pages": Self::ocr_pages_json(&found, copy) }), warnings))
     }
 
     pub(crate) fn ocr_status(&self) -> Result<Value> {

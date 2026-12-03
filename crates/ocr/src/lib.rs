@@ -7,10 +7,9 @@
 //! page content: invisible text (rendering mode 3) over each word, so the page becomes a
 //! searchable image (Acrobat's "Searchable Image (Exact)": the image is left untouched).
 //!
-//! Visible editable output uses [`pdfcraft_fonts::TextPlan`] and optional craft-fonts glyph
-//! outlines; unsupported visible characters become `?` and are counted. The engine's invisible
-//! searchable layer uses empty Type3 programs and ToUnicode maps, preserving Unicode without
-//! display fonts. WinAnsi-only invisible text keeps the standard Helvetica layout here.
+//! The engine's invisible searchable layer uses empty Type3 programs and ToUnicode maps,
+//! preserving Unicode without display fonts. WinAnsi-only invisible text keeps the standard
+//! Helvetica layout here.
 //!
 //! The ocrs models read the Latin alphabet (English and other languages written without
 //! accents).
@@ -288,97 +287,6 @@ fn planned_runs(plan: &pdfcraft_fonts::TextPlan, word: usize) -> Option<(Vec<Pla
     (total.is_finite() && total > 0.0).then_some((runs, total))
 }
 
-/// Page content that writes `words` as VISIBLE text at their original boxes: the
-/// editable-text output's page content. WinAnsi words are set in `/PCHelv` (standard
-/// Helvetica); words with characters beyond WinAnsi are set in the plan's Type3 fonts, one run
-/// per font. Each word fills its box — the font size comes from the box height and the
-/// horizontal scaling is computed from the real advances of the font that draws the word
-/// (Helvetica's approximated, the Type3 faces' exact) and emitted as an explicit `Tz`
-/// percentage. Words whose box is empty (or whose text has no measurable width) are skipped; a
-/// page that ends up with nothing simply shows nothing.
-pub fn visible_text_layer(words: &[PlacedWord], plan: &pdfcraft_fonts::TextPlan) -> Vec<u8> {
-    visible_text_layer_at(words, plan, 0)
-}
-
-/// Visible text for words starting at `word_offset` in a shared document plan.
-pub fn visible_text_layer_at(words: &[PlacedWord], plan: &pdfcraft_fonts::TextPlan, word_offset: usize) -> Vec<u8> {
-    // The rendering mode and the font are graphics state, which `ET` doesn't reset: without
-    // `q … Q` they would stay set for every later content stream on the page, so text added
-    // after OCR (a header or footer) drew invisibly (#3029).
-    let mut out = b"/OCR BMC\nq\nBT\n0 Tr\n/PCHelv 1 Tf\n".to_vec();
-    // The font and size the text state is set in, so a Tf is written only when they change.
-    // (The header's size-1 Helvetica covers layers of WinAnsi words only.)
-    let mut current: Option<(String, f64)> = Some(("PCHelv".to_string(), 1.0));
-    for (i, w) in words.iter().enumerate() {
-        let height = w.up[0].hypot(w.up[1]);
-        let across = w.across[0].hypot(w.across[1]);
-        let (ux, uy) = (w.across[0] / across, w.across[1] / across);
-        let (vx, vy) = (w.up[0] / height, w.up[1] / height);
-        if !across.is_finite()
-            || !height.is_finite()
-            || across <= 0.0
-            || height <= 0.0
-            || !ux.is_finite()
-            || !vx.is_finite()
-            || !w.origin.iter().all(|v| v.is_finite())
-        {
-            continue;
-        }
-        let size = height / BOX_EM;
-        let runs = planned_runs(plan, word_offset.saturating_add(i));
-        // The word's natural advance at this size: Helvetica's approximation, or the exact sum
-        // of the planned glyphs' widths.
-        let natural = runs.as_ref().map_or_else(|| helvetica_width(&w.text, size), |(_, total)| total * size);
-        if natural.is_nan() || natural <= 0.0 {
-            continue;
-        }
-        // Horizontal scaling as a percentage of the natural advance at this size, so the word
-        // lands exactly on its box (100 = no scaling; a long box on a short word stretches it).
-        let tz = (across / natural * 100.0).max(1.0);
-        // The baseline sits above the box's bottom edge by the descender depth.
-        let o = [w.origin[0] + vx * DESCENT * size, w.origin[1] + vy * DESCENT * size];
-        out.extend_from_slice(format!("{} Tz ", num(tz)).as_bytes());
-        match &runs {
-            None => {
-                if current.as_ref().is_some_and(|(f, s)| f != "PCHelv" || *s != size) {
-                    out.extend_from_slice(format!("/PCHelv {} Tf ", num(size)).as_bytes());
-                    current = Some(("PCHelv".to_string(), size));
-                }
-                out.extend_from_slice(format!("{} {} {} {} {} {} Tm ", num(ux), num(uy), num(vx), num(vy), num(o[0]), num(o[1])).as_bytes());
-                out.extend(pdfcraft_fonts::literal(&pdfcraft_fonts::win_ansi(&w.text)));
-                out.extend_from_slice(b" Tj\n");
-            }
-            Some((planned, total)) => {
-                for run in planned {
-                    if current.as_ref().is_some_and(|(f, s)| *f != run.font || *s != size) {
-                        out.extend_from_slice(format!("/{} {} Tf ", run.font, num(size)).as_bytes());
-                        current = Some((run.font.clone(), size));
-                    }
-                    // The run's origin: the word's baseline plus the across vector scaled by
-                    // the advances before this run (the stretch applies to runs alike).
-                    let frac = run.start / total;
-                    out.extend_from_slice(
-                        format!(
-                            "{} {} {} {} {} {} Tm ",
-                            num(ux),
-                            num(uy),
-                            num(vx),
-                            num(vy),
-                            num(o[0] + w.across[0] * frac),
-                            num(o[1] + w.across[1] * frac)
-                        )
-                        .as_bytes(),
-                    );
-                    out.extend(pdfcraft_fonts::literal(&run.codes));
-                    out.extend_from_slice(b" Tj\n");
-                }
-            }
-        }
-    }
-    out.extend_from_slice(b"ET\nQ\nEMC\n");
-    out
-}
-
 /// Page content that writes `words` as invisible text (rendering mode 3), each word stretched
 /// to its box so selection and search highlight the right place. WinAnsi words are set in
 /// `/PCHelv` (standard Helvetica); words with characters beyond WinAnsi are set in the plan's
@@ -627,56 +535,6 @@ mod tests {
         }
     }
 
-    /// The editable-text layer draws visible text whose horizontal scaling is an explicit
-    /// percentage computed from real Helvetica metrics: `Tz` × natural advance = box width.
-    #[test]
-    fn visible_text_layer_scales_by_a_percentage_of_real_metrics() {
-        let w = PlacedWord { text: "Hi".into(), origin: [10.0, 20.0], across: [40.0, 0.0], up: [0.0, 9.3], confidence: None, source: "ocrs".into() };
-        let s = String::from_utf8(visible_text_layer(&[w], &TextPlan::default())).unwrap();
-        assert!(s.contains("0 Tr"), "visible, not invisible: {s}");
-        let size = 9.3 / BOX_EM;
-        let natural = helvetica_width("Hi", size);
-        let tz = 40.0 / natural * 100.0;
-        assert!(s.contains(&format!("{} Tz", num(tz))), "{s}");
-        assert!(s.contains("(Hi) Tj"), "{s}");
-        assert!(s.starts_with("/OCR BMC") && s.ends_with("EMC\n"));
-    }
-
-    /// Degenerate boxes and words with no measurable width are skipped, never divide by zero.
-    #[test]
-    fn visible_text_layer_skips_degenerate_words() {
-        let word = |across: [f64; 2], up: [f64; 2], text: &str| PlacedWord {
-            text: text.into(),
-            origin: [0.0; 2],
-            across,
-            up,
-            confidence: None,
-            source: "ocrs".into(),
-        };
-        let words = vec![
-            word([0.0, 0.0], [0.0, 9.0], "flat"),
-            word([10.0, 0.0], [0.0, 0.0], "short"),
-            word([f64::NAN, 0.0], [0.0, 9.0], "nan"),
-            word([10.0, 0.0], [0.0, 9.0], ""),
-            word([10.0, 0.0], [0.0, 9.0], "Hi"),
-        ];
-        let s = String::from_utf8(visible_text_layer(&words, &TextPlan::default())).unwrap();
-        assert_eq!(s.matches("Tj").count(), 1, "only the one drawable word is written: {s}");
-    }
-
-    /// A word whose ORIGIN is not finite never reaches the visible layer either: a NaN or
-    /// infinite origin would put "NaN"/"inf" into the content stream.
-    #[test]
-    fn visible_text_layer_refuses_non_finite_origins() {
-        let word =
-            |origin: [f64; 2]| PlacedWord { text: "Hi".into(), origin, across: [10.0, 0.0], up: [0.0, 9.0], confidence: None, source: "ocrs".into() };
-        for (why, origin) in [("NaN x", [f64::NAN, 100.0]), ("inf y", [10.0, f64::INFINITY]), ("NaN both", [f64::NAN; 2])] {
-            let s = String::from_utf8(visible_text_layer(&[word(origin)], &TextPlan::default())).unwrap();
-            assert!(!s.contains("NaN") && !s.contains("inf"), "{why}: {s}");
-            assert_eq!(s.matches("Tj").count(), 0, "{why}: {s}");
-        }
-    }
-
     /// After a Type3 word the text state goes back to Helvetica: the Latin words around a
     /// planned word must not inherit its font.
     #[test]
@@ -705,10 +563,6 @@ mod tests {
         assert!(s.rfind("/PCOcr0 1 Tf").unwrap_or(0) < s.rfind("/PCHelv 1 Tf").unwrap_or(usize::MAX), "{s}");
         // The `Q` closes the `q … Q` scope that keeps `3 Tr` from leaking into later content.
         assert!(s.ends_with("Tm (Ho) Tj\nET\nQ\nEMC\n"), "{s}");
-        // The visible layer restores Helvetica with the word's size.
-        let v = String::from_utf8(visible_text_layer(&words, &plan)).unwrap();
-        assert!(v.rfind("/PCOcr0").unwrap_or(0) < v.rfind("/PCHelv").unwrap_or(usize::MAX), "{v}");
-        assert!(v.contains("(Ho) Tj"), "{v}");
     }
 
     /// Words with characters beyond WinAnsi draw in the plan's Type3 font, one run, with the
@@ -734,11 +588,6 @@ mod tests {
         assert!(s.contains("/PCOcr0 1 Tf"), "{s}");
         assert!(s.contains(&format!("{} 0 0 10 10 22.1 Tm ", num(60.0 / total))), "{s}");
         assert!(s.contains(&format!("Tm {} Tj\n", String::from_utf8_lossy(&pdfcraft_fonts::literal(&codes)))), "{s}");
-        // The visible layer: size from the box height, Tz from the Type3's own advance.
-        let v = String::from_utf8(visible_text_layer(std::slice::from_ref(&w), &plan)).unwrap();
-        let size = 9.3 / BOX_EM;
-        assert!(v.contains(&format!("/PCOcr0 {} Tf ", num(size))), "{v}");
-        assert!(v.contains(&format!("{} Tz", num(60.0 / (total * size) * 100.0))), "{v}");
     }
 
     /// Without planned characters (an empty plan: built without craft-fonts, or before the

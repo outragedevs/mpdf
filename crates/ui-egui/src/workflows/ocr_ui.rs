@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use egui::{Align, Layout};
 use pdfcraft_engine::DocId;
-use pdfcraft_engine::ocr::{LANGUAGES, OcrPage, OcrSettings, OutputMode};
+use pdfcraft_engine::ocr::{LANGUAGES, OcrPage, OcrSettings};
 
 use crate::theme::{self, Tokens};
 use crate::{PdfCraftApp, widgets};
@@ -21,7 +21,8 @@ pub enum OcrPages {
 
 /// The dialog's choices (kept between runs, as in Acrobat). The Recognize Text dialog and the
 /// batch options both read and write this one draft, and it is what the preferences persist:
-/// language, output mode, the four preprocessing flags and the three skip flags.
+/// language, the four preprocessing flags and the three skip flags. (An `output_mode` an earlier
+/// version saved is ignored: editable output was removed from mPDF.)
 #[derive(Clone, Debug, PartialEq)]
 pub struct OcrDraft {
     pub pages: OcrPages,
@@ -37,8 +38,6 @@ pub struct OcrDraft {
     pub deskew: bool,
     pub denoise: bool,
     pub binarize: bool,
-    /// What a run produces.
-    pub output_mode: OutputMode,
     /// Batch: leave files that already contain text alone.
     pub skip_text_files: bool,
     /// Batch: leave pages that already contain text alone.
@@ -63,7 +62,6 @@ impl Default for OcrDraft {
             deskew: false,
             denoise: false,
             binarize: false,
-            output_mode: OutputMode::default(),
             skip_text_files: false,
             skip_text_pages: true,
             force_ocr: false,
@@ -82,7 +80,6 @@ impl OcrDraft {
             deskew: self.deskew,
             denoise: self.denoise,
             binarize: self.binarize,
-            output_mode: self.output_mode,
             skip_text_files: self.skip_text_files,
             skip_text_pages: self.skip_text_pages && !self.text_pages,
             force_ocr: self.force_ocr,
@@ -95,9 +92,6 @@ impl OcrDraft {
     pub fn apply_pref(&mut self, v: &serde_json::Value) {
         if let Some(l) = v["language"].as_str().filter(|l| LANGUAGES.iter().any(|x| x.0 == *l)) {
             self.language = l.to_string();
-        }
-        if let Some(m) = v["output_mode"].as_str() {
-            self.output_mode = OutputMode::parse(m);
         }
         for (key, flag) in
             [("auto_rotate", &mut self.auto_rotate), ("deskew", &mut self.deskew), ("denoise", &mut self.denoise), ("binarize", &mut self.binarize)]
@@ -122,7 +116,6 @@ impl OcrDraft {
     pub fn to_pref(&self) -> serde_json::Value {
         serde_json::json!({
             "language": self.language,
-            "output_mode": self.output_mode.name(),
             "auto_rotate": self.auto_rotate,
             "deskew": self.deskew,
             "denoise": self.denoise,
@@ -173,9 +166,6 @@ pub struct OcrRun {
     /// when it found no words (a page with text of its own is skipped, and Edit must not make noise),
     /// and its result waits for Read mode and dialogs and is dropped if the document changed.
     pub automatic: Option<AutoOcr>,
-    /// The dialog promised an editable document: the result is written as a new document of
-    /// visible text ([`PdfCraftApp::save_editable_ocr`]), not as an invisible layer.
-    pub editable: bool,
 }
 
 /// What an Edit-started run needs to know to refuse a result that no longer fits its document.
@@ -242,26 +232,6 @@ pub(crate) fn body(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: &Tokens) -> (boo
                     craft_ui::ComboBox::from_id_salt("ocr-language").selected_text(tl!(name)).width(220.0).show_ui(ui, |ui| {
                         for (code, name) in LANGUAGES {
                             ui.selectable_value(&mut d.language, (*code).to_string(), tl!(*name));
-                        }
-                    });
-                    ui.end_row();
-                    ui.label(tl!("Output"));
-                    let mode_name = match d.output_mode {
-                        OutputMode::Searchable => tl!("Searchable Image (Exact)"),
-                        OutputMode::EditableText => tl!("Editable text"),
-                    };
-                    craft_ui::ComboBox::from_id_salt("ocr-output").selected_text(mode_name).width(220.0).show_ui(ui, |ui| {
-                        let s = ui
-                            .selectable_label(d.output_mode == OutputMode::Searchable, tl!("Searchable Image (Exact)"))
-                            .on_hover_text(tl!("Adds invisible text over each word; the page image is not changed"));
-                        if s.clicked() {
-                            d.output_mode = OutputMode::Searchable;
-                        }
-                        let e = ui
-                            .selectable_label(d.output_mode == OutputMode::EditableText, tl!("Editable text"))
-                            .on_hover_text(tl!("Writes a new document of visible text; the scan is not changed"));
-                        if e.clicked() {
-                            d.output_mode = OutputMode::EditableText;
                         }
                     });
                     ui.end_row();
@@ -436,9 +406,8 @@ impl PdfCraftApp {
         };
         let Some(job) = self.session.ocr_job(id, pages, settings.clone()) else { return };
         let guard = job.guard.clone();
-        let editable = settings.output_mode == OutputMode::EditableText;
         let progress = Arc::new(Mutex::new(OcrProgress { total: job.pages.len(), ..Default::default() }));
-        self.run_ocr_job(id, job, progress, guard, auto, editable);
+        self.run_ocr_job(id, job, progress, guard, auto);
     }
 
     /// Read the pages on a worker thread (inline in tests).
@@ -450,7 +419,6 @@ impl PdfCraftApp {
         progress: Arc<Mutex<OcrProgress>>,
         guard: pdfcraft_engine::ocr::OcrGuard,
         auto: Option<AutoOcr>,
-        editable: bool,
     ) {
         let p = progress.clone();
         // A failure is written on the worker thread: in the UI's language.
@@ -476,7 +444,7 @@ impl PdfCraftApp {
         } else {
             std::thread::Builder::new().name("pdfcraft-ocr".into()).spawn(work).ok();
         }
-        self.ocr_run = Some(OcrRun { doc: id, progress, guard, automatic: auto, editable });
+        self.ocr_run = Some(OcrRun { doc: id, progress, guard, automatic: auto });
         self.poll_ocr();
     }
 
@@ -631,7 +599,7 @@ impl PdfCraftApp {
             }
         }
         let Some(run) = self.ocr_run.as_ref() else { return };
-        let (doc, progress, auto, guard, editable) = (run.doc, run.progress.clone(), run.automatic, run.guard.clone(), run.editable);
+        let (doc, progress, auto, guard) = (run.doc, run.progress.clone(), run.automatic, run.guard.clone());
         let automatic = auto.is_some();
         let mut s = match progress.lock() {
             Ok(s) => s,
@@ -688,12 +656,6 @@ impl PdfCraftApp {
                 return;
             }
         };
-        // The dialog's "Editable text" choice is honored: the recognition is not written as an
-        // invisible layer here, but as the editable document (a NEW file) the choice promises.
-        if editable && !automatic {
-            self.save_editable_ocr(doc, &guard, &found);
-            return;
-        }
         let read = found.iter().filter(|p| p.skipped.is_none()).count();
         let skipped = found.len() - read;
         // The guard refuses a result that no longer fits its document (the user edited, or
@@ -720,75 +682,11 @@ impl PdfCraftApp {
                         crate::i18n::fmt(tl!("; {n} pages already had text"), &[("n", &skipped.to_string())])
                     });
                 }
-                // The pages' own notes (the editable output's unrenderable-character warning,
-                // for one) are part of the result: said here, not dropped.
-                for note in found.iter().flat_map(|p| p.notes.iter()) {
-                    msg.push_str("; ");
-                    msg.push_str(note);
-                }
                 self.notify(msg);
             }
             Err(e) => self.notify_error(e),
         }
     }
-}
-
-impl PdfCraftApp {
-    /// The dialog's "Editable text" output: the recognition as a NEW document of visible text,
-    /// `<name>_ocr.pdf`, written into the tests' export folder when one is set, otherwise where
-    /// the user picks. The open document is not touched and the source is never overwritten;
-    /// words read before the document changed (a redaction, say) are refused, not written out.
-    pub(crate) fn save_editable_ocr(&mut self, doc: DocId, guard: &pdfcraft_engine::ocr::OcrGuard, found: &[OcrPage]) {
-        if let Some(why) = self.session.stale_reason(guard) {
-            return self.notify_error(why);
-        }
-        if found.iter().map(|p| p.words.len()).sum::<usize>() == 0 {
-            return self.notify_error("no words were recognized, so there is nothing to write");
-        }
-        let bytes = match self.session.editable_ocr_bytes(doc, found) {
-            Ok(bytes) => bytes,
-            Err(why) => return self.notify_error(why),
-        };
-        let Some(d) = self.session.get(doc) else { return self.notify_error("the document is no longer open") };
-        let name = format!("{}_ocr.pdf", d.name.strip_suffix(".pdf").unwrap_or(&d.name));
-        let source = d.path.clone();
-        if let Some(dir) = self.export_dir_override.clone() {
-            let target = std::path::Path::new(&dir).join(&name);
-            if is_source(&target, &source) {
-                return self.notify_tr("That is the source file; choose another destination");
-            }
-            return self.write_editable_ocr(&target, &bytes);
-        }
-        let dialog = rfd::AsyncFileDialog::new().add_filter("PDF", &["pdf"]).set_file_name(&name);
-        self.ask_one(crate::pickers::Ask::Save(dialog), None, move |app, picked: std::path::PathBuf| {
-            if is_source(&picked, &source) {
-                return app.notify_tr("That is the source file; choose another destination");
-            }
-            app.write_editable_ocr(&picked, &bytes);
-        });
-    }
-
-    fn write_editable_ocr(&mut self, target: &std::path::Path, bytes: &[u8]) {
-        match crate::editing::write_atomically(&target.to_string_lossy(), bytes) {
-            Ok(()) => self.notify(crate::i18n::fmt(tl!("Wrote {name}"), &[("name", &target.to_string_lossy())])),
-            Err(e) => self.notify_error(e),
-        }
-    }
-}
-
-/// Whether `picked` is the open document's file `source` (a new file does not exist yet, so
-/// its folder and name are compared then).
-fn is_source(picked: &std::path::Path, source: &Option<String>) -> bool {
-    let Some(src) = source else { return false };
-    if let (Ok(a), Ok(b)) = (std::fs::canonicalize(picked), std::fs::canonicalize(src)) {
-        return a == b;
-    }
-    let same_name = picked.file_name().is_some_and(|n| n.to_string_lossy() == src.as_str());
-    let same_folder = std::fs::canonicalize(src)
-        .ok()
-        .zip(picked.parent().map(std::path::Path::to_path_buf))
-        .is_some_and(|(s, parent)| s.parent().is_some_and(|p| p == parent));
-    same_name && same_folder
 }
 
 /// The batch's worker: read each file, hand the searchable copy to `write` (the output folder,
@@ -970,16 +868,10 @@ mod tests {
         };
         let finished = |app: &PdfCraftApp, automatic: bool| {
             let generation = app.session.get(app.active_ids().unwrap().1).unwrap().edit_generation();
-            let page = pdfcraft_engine::ocr::OcrPage { page: 0, words: vec![word()], already_on_page: 0, skipped: None, notes: Vec::new() };
+            let page = pdfcraft_engine::ocr::OcrPage { page: 0, words: vec![word()], already_on_page: 0, skipped: None };
             let progress = Arc::new(Mutex::new(OcrProgress { done: 1, total: 1, result: Some(Ok(vec![page])), cancel: false }));
             let guard = app.session.ocr_guard(app.active_ids().unwrap().1).unwrap();
-            OcrRun {
-                doc: app.active_ids().unwrap().1,
-                progress,
-                guard,
-                automatic: automatic.then_some(AutoOcr { page: 0, generation }),
-                editable: false,
-            }
+            OcrRun { doc: app.active_ids().unwrap().1, progress, guard, automatic: automatic.then_some(AutoOcr { page: 0, generation }) }
         };
         let label = |app: &PdfCraftApp| app.session.get(app.active_ids().unwrap().1).unwrap().can_undo().map(String::from);
 
@@ -1024,11 +916,10 @@ mod tests {
             }],
             already_on_page: 0,
             skipped: None,
-            notes: Vec::new(),
         };
         let progress = Arc::new(Mutex::new(OcrProgress { done: 1, total: 1, result: Some(Ok(vec![page])), cancel: false }));
         let guard = app.session.ocr_guard(id).unwrap();
-        app.ocr_run = Some(OcrRun { doc: id, progress, guard, automatic: Some(AutoOcr { page: 0, generation }), editable: false });
+        app.ocr_run = Some(OcrRun { doc: id, progress, guard, automatic: Some(AutoOcr { page: 0, generation }) });
         app.views[0].auto_ocr_tried.insert(0);
         // The document changes while the run is out.
         let img = craft_image_codecs::Image::from_u8(8, 8, craft_image_codecs::ChannelLayout::Rgba, [250, 250, 250, 255].repeat(64)).unwrap();
@@ -1070,7 +961,7 @@ mod tests {
         let guard = app.session.ocr_guard(id).unwrap();
         let progress = Arc::new(Mutex::new(OcrProgress { total: 3, ..Default::default() }));
         poison(&progress);
-        app.ocr_run = Some(OcrRun { doc: id, progress, guard, automatic: None, editable: false });
+        app.ocr_run = Some(OcrRun { doc: id, progress, guard, automatic: None });
         app.poll_ocr();
         assert!(app.ocr_run.is_none(), "the next run isn't refused as already running");
         let toast = app.toast.take().map(|t| t.0).unwrap_or_default();
@@ -1260,9 +1151,9 @@ mod tests {
             confidence: Some(95.0),
             source: "fake".into(),
         };
-        let page = OcrPage { page: 0, words: vec![word], already_on_page: 0, skipped: None, notes: Vec::new() };
+        let page = OcrPage { page: 0, words: vec![word], already_on_page: 0, skipped: None };
         let progress = Arc::new(Mutex::new(OcrProgress { total: 1, done: 1, result: Some(Ok(vec![page])), cancel: false }));
-        app.ocr_run = Some(OcrRun { doc: id, progress, guard, automatic: None, editable: false });
+        app.ocr_run = Some(OcrRun { doc: id, progress, guard, automatic: None });
         app.poll_ocr();
         assert!(app.ocr_run.is_none(), "the run is over");
         let toast = app.toast.clone().map(|t| t.0).unwrap_or_default();
@@ -1272,74 +1163,5 @@ mod tests {
             after_edit,
             "nothing was written: the last undoable step is still the edit"
         );
-    }
-
-    /// A page's notes survive to the result the user sees: the editable output's
-    /// unrenderable-character warning ("N characters had no font … appear as ?") is said in
-    /// the run's summary, not dropped. The result is fabricated, so no models are needed.
-    #[test]
-    fn the_result_summary_names_the_substituted_characters() {
-        let mut app = app_with(scan());
-        let id = app.active_ids().unwrap().1;
-        let word = pdfcraft_engine::ocr::PlacedWord {
-            text: "scanned".into(),
-            origin: [72.0, 700.0],
-            across: [60.0, 0.0],
-            up: [0.0, 12.0],
-            confidence: Some(95.0),
-            source: "ocrs".into(),
-        };
-        let page = pdfcraft_engine::ocr::OcrPage {
-            page: 0,
-            words: vec![word],
-            already_on_page: 0,
-            skipped: None,
-            notes: vec!["3 characters had no font that could show them and appear as ? in the output".into()],
-        };
-        let guard = app.session.ocr_guard(id).unwrap();
-        let progress = Arc::new(Mutex::new(OcrProgress { total: 1, done: 1, result: Some(Ok(vec![page])), cancel: false }));
-        app.ocr_run = Some(OcrRun { doc: id, progress, guard, automatic: None, editable: false });
-        app.poll_ocr();
-        let toast = app.toast.take().map(|t| t.0).unwrap_or_default();
-        assert!(toast.contains("3 characters had no font"), "{toast}");
-    }
-
-    /// The dialog's "Editable text" output is honored: a run that promised an editable document
-    /// does not quietly write the invisible searchable layer — it writes `<name>_ocr.pdf`, a new
-    /// document of visible text, and leaves the open one alone. The result is fabricated, so no
-    /// models are needed.
-    #[test]
-    fn an_editable_output_run_writes_a_new_document_instead_of_applying() {
-        let dir = std::env::temp_dir().join(format!("pdfcraft-ocr-editable-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let mut app = app_with(scan());
-        app.set_option("language", "en").unwrap();
-        app.run_inline = true;
-        app.export_dir_override = Some(dir.to_string_lossy().into_owned());
-        let id = app.active_ids().unwrap().1;
-        let word = pdfcraft_engine::ocr::PlacedWord {
-            text: "scanned".into(),
-            origin: [72.0, 700.0],
-            across: [60.0, 0.0],
-            up: [0.0, 12.0],
-            confidence: Some(95.0),
-            source: "ocrs".into(),
-        };
-        let page = OcrPage { page: 0, words: vec![word], already_on_page: 0, skipped: None, notes: Vec::new() };
-        let guard = app.session.ocr_guard(id).unwrap();
-        let progress = Arc::new(Mutex::new(OcrProgress { total: 1, done: 1, result: Some(Ok(vec![page])), cancel: false }));
-        app.ocr_draft.output_mode = pdfcraft_engine::ocr::OutputMode::EditableText;
-        app.ocr_run = Some(OcrRun { doc: id, progress, guard, automatic: None, editable: true });
-        app.poll_ocr();
-        assert!(app.ocr_run.is_none(), "the run is over");
-        assert_eq!(app.session.get(id).unwrap().can_undo(), None, "no invisible layer was written");
-        let written = dir.join("doc_ocr.pdf");
-        let toast = app.toast.clone().map(|t| t.0).unwrap_or_default();
-        assert!(written.is_file() && toast.starts_with("Wrote"), "{toast}");
-        let mut check = Session::new();
-        let copy = check.open("doc_ocr.pdf", None, Arc::new(std::fs::read(&written).unwrap()), None).unwrap();
-        assert_eq!(check.get(copy).unwrap().info.pages.len(), 1, "one page per source page");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
