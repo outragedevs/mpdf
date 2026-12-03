@@ -1394,6 +1394,8 @@ fn text_counts_as_shown_only_in_the_plain_case() {
         ("BT /F1 0 Tf (Ada) Tj ET", unsure),
         ("BT /F1 0 Tf /F1 10 Tf (Ada) Tj ET", text),
         ("BT 0 Tz (Ada) Tj ET", unsure),
+        ("BT q 1 0 0 0 0 0 Tm Q (Ada) Tj ET", text),
+        ("BT 1 0 0 0 0 0 Tm q 1 0 0 1 0 0 Tm Q (Ada) Tj ET", unsure),
     ] {
         assert_eq!(paint_of(content, ""), paint, "{content}");
     }
@@ -1610,6 +1612,62 @@ fn a_look_under_a_tiny_scale_is_placed_and_read() {
     let doc = build(&objs);
     let widget = doc.get(ObjRef::new(5, 0)).as_dict().cloned().unwrap();
     assert_eq!(crate::bake_paint(&doc, &widget, None, &mut crate::LookCheck::default()), crate::LookPaint::Paints { text: Some(false) });
+}
+
+/// A graphics state that sets the font (`/Font`), or that can't be found in the resources in
+/// effect, leaves the font size unknown until the next `Tf`; one without leaves it as it was.
+#[test]
+fn a_graphics_state_setting_the_font_leaves_its_size_unknown() {
+    let paint_of = |content: &str| {
+        let objs = [
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>",
+            &stream(
+                "/Type /XObject /Subtype /Form /BBox [0 0 10 10] /Resources << /ExtGState << /G1 << /Font [6 0 R 12] >> /G2 << /CA 1 >> >> >>",
+                content,
+            ),
+            "<< /Type /Annot /Subtype /Widget /Rect [10 10 20 20] /AP << /N 4 0 R >> >>",
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        ];
+        let doc = build(&objs);
+        let widget = doc.get(ObjRef::new(5, 0)).as_dict().cloned().unwrap();
+        crate::bake_paint(&doc, &widget, None, &mut crate::LookCheck::default())
+    };
+    let (text, unsure) = (crate::LookPaint::Paints { text: Some(true) }, crate::LookPaint::Paints { text: None });
+    for (content, paint) in [
+        ("BT /F1 10 Tf /G1 gs (Ada) Tj ET", unsure),
+        ("BT /F1 0 Tf /G1 gs (Ada) Tj ET", unsure),
+        ("BT /F1 10 Tf /G9 gs (Ada) Tj ET", unsure),
+        ("BT /F1 10 Tf /G1 gs /F1 10 Tf (Ada) Tj ET", text),
+        ("BT /F1 10 Tf /G2 gs (Ada) Tj ET", text),
+        ("BT /F1 0 Tf /G2 gs (Ada) Tj ET", unsure),
+        ("q /G1 gs Q BT /F1 10 Tf (Ada) Tj ET", text),
+    ] {
+        assert_eq!(paint_of(content), paint, "{content}");
+    }
+}
+
+/// The placement written into the page reads back exactly: a look whose placement needs a tiny
+/// vertical scale is baked at that scale, not collapsed; one that can't be written exactly isn't
+/// written.
+#[test]
+fn a_baked_placement_is_written_exactly() {
+    let mut doc = build(&[
+        "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R] >> >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Annots [4 0 R] >>",
+        "<< /Type /Annot /Subtype /Widget /FT /Tx /T (a) /Rect [10 10 20 12] /AP << /N 5 0 R >> >>",
+        &stream("/Type /XObject /Subtype /Form /BBox [0 0 1 1] /Matrix [0.0000000001 0 0 10000 0 0]", "0 0 m 1 1 l S"),
+    ]);
+    let widgets = every_widget(&doc, crate::WidgetPlan::Bake);
+    let done = flatten_form(&mut doc, &[0], false, true, plan(&widgets)).unwrap();
+    assert!(done.blocked.is_empty(), "{:?}", done.blocked);
+    let content = page_content(&doc);
+    assert!(content.contains("100000000000. 0 0 0.0002 "), "{content}");
+    assert_eq!(crate::flatten::placement_cm([0.1, 0.0, 0.0, 1.0 / 3.0, 0.0, 0.0]).as_deref(), Some("0.1 0 0 0.3333333333333333 0 0"));
+    assert_eq!(crate::flatten::placement_cm([f64::NAN, 0.0, 0.0, 1.0, 0.0, 0.0]), None, "not finite");
+    assert_eq!(crate::flatten::placement_cm([1.0, 1.0, 1.0, 1.0, 0.0, 0.0]), None, "collapsed");
 }
 
 /// A nested form whose `/Subtype` is a reference to `/Form` is read as a form, as the renderer

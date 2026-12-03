@@ -17,7 +17,7 @@ use std::collections::{HashMap, HashSet};
 
 use pdfcraft_cos::{Dict, Document, ObjRef, Object};
 
-use crate::{EditError, check, n, page_list, place_tagged};
+use crate::{EditError, check, page_list, place_tagged};
 
 const HIDDEN: i64 = 2;
 const NO_ROTATE: i64 = 16;
@@ -223,6 +223,8 @@ enum Event {
     Size(bool),
     /// `Tz`: whether its scale isn't zero.
     Scale(bool),
+    /// `gs`, with the graphics state's name (`None` for one without).
+    State(Option<Vec<u8>>),
     /// `q`.
     Save,
     /// `Q`.
@@ -243,6 +245,7 @@ impl Event {
             b"Tm" => Some(Event::TextMatrix(matrix_of(op).is_some_and(invertible))),
             b"Tf" => Some(Event::Size(nonzero(op))),
             b"Tz" => Some(Event::Scale(nonzero(op))),
+            b"gs" => Some(Event::State(op.last_name().map(<[u8]>::to_vec))),
             b"Tj" | b"TJ" | b"'" | b"\"" if crate::objects::paints(op) && !shows_nothing(op) => Some(Event::Show),
             _ if crate::objects::paints(op) && !shows_nothing(op) => Some(Event::Paint),
             _ => None,
@@ -272,8 +275,9 @@ struct Walk {
     ink: Ink,
     /// Whether the text matrix (from `BT`, set by `Tm`) can show text.
     text_matrix: bool,
-    /// What `q` saved, up to [`LOOK_SAVES`].
-    saves: Vec<Ink>,
+    /// What `q` saved (the text matrix too, as the renderer brings it back), up to
+    /// [`LOOK_SAVES`].
+    saves: Vec<(Ink, bool)>,
     /// The `q`s past that, not saved.
     unsaved: usize,
     /// A `Q` for one of those came: the state isn't followed from then on.
@@ -479,7 +483,16 @@ impl LookCheck {
             Event::TextMatrix(invertible) => walk.text_matrix = invertible,
             Event::Size(nonzero) => walk.ink.size = nonzero,
             Event::Scale(nonzero) => walk.ink.scale = nonzero,
-            Event::Save if walk.saves.len() < LOOK_SAVES => walk.saves.push(walk.ink),
+            // A graphics state may set the font and its size (`/Font`); one that does, or that
+            // can't be found, leaves the size unknown until the next `Tf`.
+            Event::State(name) => {
+                let states = resources.and_then(|(r, _)| r.get(b"ExtGState")).map(|s| doc.resolve(s));
+                let state = name.as_deref().and_then(|n| Some(doc.resolve(states.as_deref()?.as_dict()?.get(n)?)));
+                if !state.as_deref().and_then(Object::as_dict).is_some_and(|d| !d.contains(b"Font")) {
+                    walk.ink.size = false;
+                }
+            }
+            Event::Save if walk.saves.len() < LOOK_SAVES => walk.saves.push((walk.ink, walk.text_matrix)),
             Event::Save => {
                 walk.unsaved = walk.unsaved.saturating_add(1);
                 walk.ink.mode = false;
@@ -490,7 +503,7 @@ impl LookCheck {
                 walk.unsaved -= 1;
                 walk.lost = true;
             }
-            Event::Restore => walk.ink = walk.saves.pop().unwrap_or(walk.ink),
+            Event::Restore => (walk.ink, walk.text_matrix) = walk.saves.pop().unwrap_or((walk.ink, walk.text_matrix)),
             Event::Draw(name) => {
                 let Some(left) = self.visits.checked_sub(1) else {
                     walk.unread = true;
@@ -655,6 +668,18 @@ fn look_blocker(widget: &Dict, rect: Option<[f64; 4]>) -> Option<Blocker> {
     pdfcraft_fonts::undrawn_mark(widget)
         .map(|_| Blocker::Undrawn)
         .or_else(|| rect.filter(|r| r[2] - r[0] < 1e-9 || r[3] - r[1] < 1e-9).map(|_| Blocker::NoAppearance))
+}
+
+/// Placement matrix `m` as the operands of `cm`, each number written so it reads back exactly
+/// (the shortest decimal that parses to the same value); `None` when they can't keep it: a number
+/// that isn't finite, or one that reads back as zero or makes the matrix collapse.
+pub(crate) fn placement_cm(m: [f64; 6]) -> Option<String> {
+    let words = m.map(crate::marks::matrix_number);
+    let back = words.clone().map(|w| w.parse::<f64>().ok());
+    let back: Vec<f64> = back.into_iter().collect::<Option<_>>()?;
+    let kept = back.iter().zip(m).all(|(b, v)| b.is_finite() && *b == v && (*b == 0.0) == (v == 0.0));
+    let back: [f64; 6] = back.try_into().ok()?;
+    (kept && invertible(back)).then(|| words.join(" "))
 }
 
 /// Algorithm 8.1: the matrix that maps the form's bounding box onto the annotation rectangle.
@@ -1340,8 +1365,15 @@ fn flatten_in(doc: &mut Document, pages: &[usize], which: Which, plan: Option<&F
             let mut drew = false;
             if let (Some(ap), Some(rect)) = (appearance(doc, d), rect) {
                 let form = doc.get(ap).as_dict().cloned().unwrap_or_default();
-                if let Some(m) = placement(doc, &form, rect) {
-                    let m = if flags & NO_ROTATE != 0 { upright(m, rotation, rect) } else { m };
+                let placed = placement(doc, &form, rect).map(|m| if flags & NO_ROTATE != 0 { upright(m, rotation, rect) } else { m });
+                // Written exactly, or not at all: a placement its numbers can't keep would bake the
+                // look collapsed. A widget to bake keeps the form; a comment stays as it is.
+                let cm = placed.map(placement_cm);
+                if check.is_some() && matches!(cm, Some(None)) {
+                    block(Blocker::Unchecked);
+                    continue;
+                }
+                if let Some(cm) = cm.flatten() {
                     if let Some(membership) = d.get(b"OC") {
                         let Some(existing) = existing_properties.as_ref() else {
                             block(Blocker::OptionalContent);
@@ -1356,7 +1388,7 @@ fn flatten_in(doc: &mut Document, pages: &[usize], which: Which, plan: Option<&F
                         added_properties.set(name.into_bytes(), membership.clone());
                     }
                     let name = xobject_name(&existing_xo, &xobjects, &mut name_n);
-                    content.push_str(&format!("q {} {} {} {} {} {} cm /{name} Do Q\n", n(m[0]), n(m[1]), n(m[2]), n(m[3]), n(m[4]), n(m[5])));
+                    content.push_str(&format!("q {cm} cm /{name} Do Q\n"));
                     if d.contains(b"OC") {
                         content.push_str("EMC\n");
                     }
