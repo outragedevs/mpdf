@@ -485,6 +485,16 @@ fn the_scans_skip_test_modules_and_nothing_else() {
     assert!(!literals.contains("Only in a test"), "{literals:?}");
     assert!(!literals.contains("Also only in a test"), "a nested block comment hides nothing: {literals:?}");
     assert!(plurals_in(&kept).contains(&("{n} after".to_owned(), "{n} afters".to_owned())));
+    // A parenthesis in a character literal isn't a delimiter, a call in a comment isn't one, and
+    // Rust escapes decode as Rust's.
+    let calls = plurals_in(
+        "let a = trn(lang, text.matches('(').count() as u64, \"{n} bracket\", \"{n} brackets\");\n\
+         // trn(lang, n, \"{n} example\", \"{n} examples\")\n\
+         let b = trn(lang, n, \"{n} dot\\u{2026}\", \"{n} dots\\u{2026}\");",
+    );
+    assert!(calls.contains(&("{n} bracket".to_owned(), "{n} brackets".to_owned())), "{calls:?}");
+    assert!(calls.contains(&("{n} dot\u{2026}".to_owned(), "{n} dots\u{2026}".to_owned())), "{calls:?}");
+    assert!(!calls.iter().any(|(one, _)| one == "{n} example"), "{calls:?}");
     assert_eq!(without_test_modules("#[cfg(test)]\nmod tests { fn open() {"), None);
     assert_eq!(block_comment_len("/* a /* b */ } */ x"), Some(17));
     assert_eq!(block_comment_len("/* a /* b */ }"), None);
@@ -1092,7 +1102,9 @@ fn every_interface_string_has_german() {
 /// The `(one, other)` English forms of every [`trn`] call in `source` whose forms are literals.
 fn plurals_in(source: &str) -> std::collections::BTreeSet<(String, String)> {
     let mut plurals = std::collections::BTreeSet::new();
-    let mut rest = source;
+    // Comments and character literals blanked: a `'('` or an example call in a comment isn't code.
+    let code = code_only(source);
+    let mut rest = code.as_str();
     while let Some((_, after)) = rest.split_once("trn(") {
         rest = after;
         // The call's arguments, split at its own commas.
@@ -1119,13 +1131,108 @@ fn plurals_in(source: &str) -> std::collections::BTreeSet<(String, String)> {
         }
         let literal = |arg: Option<&String>| -> Option<String> {
             let arg = arg?.trim();
-            arg.starts_with('"').then(|| serde_json::from_str(arg).expect("plural literal escapes"))
+            arg.starts_with('"').then(|| rust_unescape(arg).expect("plural literal escapes"))
         };
         if let (Some(one), Some(other)) = (literal(args.get(2)), literal(args.get(3))) {
             plurals.insert((one, other));
         }
     }
     plurals
+}
+
+/// `source` with its comments and character literals blanked out (newlines kept), strings and
+/// raw strings left as they are: what is code and what it says, for a scan that splits calls.
+fn code_only(source: &str) -> String {
+    let bytes = source.as_bytes();
+    let mut out = String::with_capacity(source.len());
+    let blank = |s: &str, out: &mut String| out.extend(s.chars().map(|c| if c == '\n' { '\n' } else { ' ' }));
+    let mut i = 0;
+    while i < bytes.len() {
+        let rest = &source[i..];
+        let Some(c) = rest.chars().next() else { break };
+        let len = if rest.starts_with("//") {
+            let n = rest.find('\n').unwrap_or(rest.len());
+            blank(&rest[..n], &mut out);
+            n
+        } else if rest.starts_with("/*") {
+            let n = block_comment_len(rest).unwrap_or(rest.len());
+            blank(&rest[..n], &mut out);
+            n
+        } else if rest.starts_with("r\"") || rest.starts_with("r#\"") || rest.starts_with("r##\"") {
+            let hashes = rest[1..].bytes().take_while(|b| *b == b'#').count();
+            let close = format!("\"{}", "#".repeat(hashes));
+            let n = rest[2 + hashes..].find(&close).map_or(rest.len(), |e| 2 + hashes + e + close.len());
+            out.push_str(&rest[..n]);
+            n
+        } else if c == '"' {
+            let mut escaped = false;
+            let end = rest[1..].char_indices().find_map(|(j, c)| {
+                let closes = c == '"' && !escaped;
+                escaped = c == '\\' && !escaped;
+                closes.then_some(j)
+            });
+            let n = end.map_or(rest.len(), |e| e + 2);
+            out.push_str(&rest[..n]);
+            n
+        } else if c == '\'' {
+            // A character literal ('(', '\'', '\u{2026}'), not a lifetime ('a).
+            let lit = if rest[1..].starts_with('\\') {
+                rest[2..].find('\'').map(|e| e + 3)
+            } else {
+                rest[1..].chars().next().filter(|c| rest[1 + c.len_utf8()..].starts_with('\'')).map(|c| c.len_utf8() + 2)
+            };
+            match lit {
+                Some(n) => {
+                    blank(&rest[..n], &mut out);
+                    n
+                }
+                None => {
+                    out.push(c);
+                    c.len_utf8()
+                }
+            }
+        } else {
+            out.push(c);
+            c.len_utf8()
+        };
+        i += len.max(1);
+    }
+    out
+}
+
+/// The text of the Rust string literal `lit` (quotes included), its escapes decoded as Rust
+/// decodes them (`\n`, `\t`, `\r`, `\0`, `\\`, `\"`, `\'`, `\u{…}`, a line continuation).
+fn rust_unescape(lit: &str) -> Option<String> {
+    let body = lit.strip_prefix('"')?.strip_suffix('"')?;
+    let mut out = String::with_capacity(body.len());
+    let mut chars = body.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next()? {
+            'n' => out.push('\n'),
+            't' => out.push('\t'),
+            'r' => out.push('\r'),
+            '0' => out.push('\0'),
+            '\\' => out.push('\\'),
+            '"' => out.push('"'),
+            '\'' => out.push('\''),
+            'u' => {
+                (chars.next()? == '{').then_some(())?;
+                let hex: String = chars.by_ref().take_while(|c| *c != '}').collect();
+                out.push(char::from_u32(u32::from_str_radix(&hex.replace('_', ""), 16).ok()?)?);
+            }
+            '\n' => {
+                while chars.peek().is_some_and(|c| c.is_whitespace()) {
+                    chars.next();
+                }
+            }
+            _ => return None,
+        }
+    }
+    Some(out)
 }
 
 /// [`plurals_in`] the whole UI source, test modules aside.
@@ -1145,7 +1252,12 @@ fn every_counted_string_has_german() {
         .into_iter()
         .filter(|(one, other)| {
             let english = |form: &str, n: &str| form.replace("{n}", n);
-            trn(de, 1, one, other) == english(one, "1") || trn(de, 2, one, other) == english(other, "2")
+            // A German plural of its own, in a catalog or here: the plain sentence `trn` falls
+            // back on says one and many alike, which may be wrong for one.
+            let catalog = de.i18n().trn_plain(de.lang, 1, one, other) != english(one, "1")
+                && de.i18n().trn_plain(de.lang, 2, one, other) != english(other, "2");
+            let local = LOCAL_DE_PLURAL.iter().any(|row| row.0 == one && row.1 == other);
+            !(catalog || local)
         })
         .map(|(one, other)| format!("{one} | {other}"))
         .collect();
