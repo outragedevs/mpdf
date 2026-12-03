@@ -5481,6 +5481,33 @@ fn an_empty_push_button_doesnt_keep_a_form_that_leaves_looks_to_the_viewer() {
     assert!(d.dirty && d.form.is_empty());
 }
 
+/// A filled field whose look shows its text only through a nested form the renderer won't open
+/// (its `/Subtype /Form` through a reference, but no `/BBox`) isn't known to show it: the form is
+/// kept, said, instead of the value going with nothing in its place.
+#[test]
+fn a_field_whose_text_is_in_a_form_the_renderer_wont_open_keeps_the_form() {
+    let look = |dict: &str, content: &str| format!("<< {dict} /Length {} >>\nstream\n{content}\nendstream", content.len());
+    let outer = look("/Type /XObject /Subtype /Form /BBox [0 0 160 20] /Resources << /XObject << /X 8 0 R >> >>", "/X Do");
+    let inner = look("/Type /XObject /Subtype 9 0 R", "BT /Helv 10 Tf 2 5 Td (Ada) Tj ET");
+    let pdf = flatten_form(
+        "",
+        "6 0 R",
+        &[
+            "<< /Type /Annot /Subtype /Widget /FT /Tx /T (name) /V (Ada) /Rect [20 360 180 380] /P 3 0 R /AP << /N 7 0 R >> >>",
+            &outer,
+            &inner,
+            "/Form",
+        ],
+    );
+    let mut s = Session::new().with_clock(|| 1_700_000_000);
+    let id = s.open("form.pdf", None, Arc::new(pdf), None).unwrap();
+    s.apply(id, Edit::Flatten { comments: false, fields: true }).unwrap();
+    let d = s.get(id).unwrap();
+    assert!(!d.dirty, "nothing changed");
+    assert_eq!(d.edit_notices, [EditNotice::FieldsNotFlattened { count: 1, fields: vec![("name".into(), crate::FieldBlock::Unchecked)] }]);
+    assert_eq!(d.form.len(), 1);
+}
+
 /// A button whose stored look is an inline image only the renderer reads isn't known to show
 /// nothing: it keeps the form, said.
 #[test]

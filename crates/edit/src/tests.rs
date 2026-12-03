@@ -1216,6 +1216,93 @@ fn a_nested_form_cut_off_by_a_cycle_is_read_again_at_the_same_depth() {
     assert_eq!(crate::bake_paint(&doc, &w(5), None, &mut looks), alone, "after widget 4");
 }
 
+/// A look is read as the renderer draws it: a nested form without a `/BBox` (which it won't open),
+/// a form or look whose optional content may hide it, or another kind of XObject isn't known to
+/// show its text; a form whose `/Resources` isn't a dictionary has none of its own, and doesn't
+/// take its caller's.
+#[test]
+fn a_look_is_read_as_the_renderer_draws_it() {
+    let paint_of = |look: &str, inner: &str| {
+        let objs = [
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>",
+            &stream(
+                &format!("/Type /XObject /Subtype /Form /BBox [0 0 10 10] {look} /Resources << /XObject << /X 6 0 R /T 8 0 R >> >>"),
+                "q /X Do Q",
+            ),
+            "<< /Type /Annot /Subtype /Widget /Rect [10 10 20 20] /AP << /N 4 0 R >> >>",
+            &stream(&format!("/Type /XObject {inner}"), "BT (Ada) Tj ET"),
+            "<< /OCGs [] >>",
+            &stream("/Type /XObject /Subtype /Form /BBox [0 0 10 10]", "BT (Ada) Tj ET"),
+        ];
+        let doc = build(&objs);
+        let widget = doc.get(ObjRef::new(5, 0)).as_dict().cloned().unwrap();
+        crate::bake_paint(&doc, &widget, None, &mut crate::LookCheck::default())
+    };
+    let text = crate::LookPaint::Paints { text: Some(true) };
+    assert_eq!(paint_of("", "/Subtype /Form /BBox [0 0 10 10]"), text);
+    assert_eq!(paint_of("", "/Subtype /Form"), crate::LookPaint::Unknown, "no /BBox");
+    assert_eq!(paint_of("", "/Subtype /Form /BBox [0 0 10]"), crate::LookPaint::Unknown, "a /BBox of three numbers");
+    assert_eq!(paint_of("", "/Subtype /Form /BBox [0 0 10 10] /OC 7 0 R"), crate::LookPaint::Unknown, "optional content");
+    assert_eq!(paint_of("/OC 7 0 R", "/Subtype /Form /BBox [0 0 10 10]"), crate::LookPaint::Unknown, "the look's optional content");
+    assert_eq!(paint_of("", "/Subtype /PS /BBox [0 0 10 10]"), crate::LookPaint::Unknown, "another kind");
+    // 6 draws /T, which only its caller's resources have: a /Resources that isn't a dictionary
+    // leaves it none.
+    let draws_t = |resources: &str| {
+        let objs = [
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>",
+            &stream("/Type /XObject /Subtype /Form /BBox [0 0 10 10] /Resources << /XObject << /X 6 0 R /T 7 0 R >> >>", "/X Do"),
+            "<< /Type /Annot /Subtype /Widget /Rect [10 10 20 20] /AP << /N 4 0 R >> >>",
+            &stream(&format!("/Type /XObject /Subtype /Form /BBox [0 0 10 10] {resources}"), "/T Do"),
+            &stream("/Type /XObject /Subtype /Form /BBox [0 0 10 10]", "BT (Ada) Tj ET"),
+        ];
+        let doc = build(&objs);
+        let widget = doc.get(ObjRef::new(5, 0)).as_dict().cloned().unwrap();
+        crate::bake_paint(&doc, &widget, None, &mut crate::LookCheck::default())
+    };
+    assert_eq!(draws_t(""), text, "no /Resources: the caller's");
+    assert_eq!(draws_t("/Resources 5"), crate::LookPaint::Unknown, "/Resources not a dictionary: none");
+}
+
+/// A form drawn from several depths is read and charged once: the allowance for one reading of
+/// each stream is enough for every widget.
+#[test]
+fn a_form_drawn_from_several_depths_is_read_once() {
+    let form =
+        |next: usize| stream(&format!("/Type /XObject /Subtype /Form /BBox [0 0 10 10] /Resources << /XObject << /X {next} 0 R >> >>"), "/X Do");
+    let widget = |look: usize| format!("<< /Type /Annot /Subtype /Widget /Rect [10 10 20 20] /AP << /N {look} 0 R >> >>");
+    // 8 is the shared form, showing text; widget 4 draws it from 9 (one deep), widget 5 from 10
+    // through 11 (two deep), widget 6 from 12 through 13 and 14 (three deep). 7 is unused.
+    let objs: Vec<String> = vec![
+        "<< /Type /Catalog /Pages 2 0 R >>".into(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>".into(),
+        widget(9),
+        widget(10),
+        widget(12),
+        "<< >>".into(),
+        stream("/Type /XObject /Subtype /Form /BBox [0 0 10 10]", "BT (Ada) Tj ET"),
+        form(8),
+        form(11),
+        form(8),
+        form(13),
+        form(14),
+        form(8),
+    ];
+    let doc = build(&objs.iter().map(String::as_str).collect::<Vec<_>>());
+    let w = |n: u32| doc.get(ObjRef::new(n, 0)).as_dict().cloned().unwrap();
+    crate::flatten::LOOK_READS.with(|c| c.set(0));
+    // Seven streams, two operators and operands each (`BT`, `(Ada)`, `Tj` for the text: three).
+    let mut looks = crate::LookCheck::within(1 << 20, 6 * 2 + 3);
+    for n in [4, 5, 6] {
+        assert_eq!(crate::bake_paint(&doc, &w(n), None, &mut looks), crate::LookPaint::Paints { text: Some(true) }, "widget {n}");
+    }
+    assert_eq!(crate::flatten::LOOK_READS.with(std::cell::Cell::get), 7, "each stream read once");
+}
+
 /// A nested form whose `/Subtype` is a reference to `/Form` is read as a form, as the renderer
 /// reads it: its text counts.
 #[test]
