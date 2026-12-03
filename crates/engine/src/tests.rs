@@ -5342,6 +5342,45 @@ fn a_batch_whose_last_flatten_took_the_fields_says_no_warning() {
     assert!(d.edit_notices.is_empty(), "{:?}", d.edit_notices);
 }
 
+/// An unchecked box whose `/AS` is an indirect reference to Off shows its stored Off look, as the
+/// renderer reads the state: that look is baked, and the form goes.
+#[test]
+fn an_unchecked_box_with_an_indirect_state_bakes_its_off_look() {
+    let pdf = flatten_form(
+        "",
+        "6 0 R",
+        &[
+            "<< /Type /Annot /Subtype /Widget /FT /Btn /T (ok) /V /Off /AS 8 0 R /Rect [20 360 180 380] /P 3 0 R /AP << /N << /Off 7 0 R /Yes 7 0 R >> >> >>",
+            &shown_text("o"),
+            "/Off",
+        ],
+    );
+    let mut s = Session::new().with_clock(|| 1_700_000_000);
+    let id = s.open("form.pdf", None, Arc::new(pdf), None).unwrap();
+    s.apply(id, Edit::Flatten { comments: false, fields: true }).unwrap();
+    let d = s.get(id).unwrap();
+    assert!(d.edit_notices.is_empty(), "{:?}", d.edit_notices);
+    assert!(d.dirty && d.form.is_empty());
+    assert_eq!(page_texts(&s, id), ["o"], "the Off look is page content");
+}
+
+/// A push button that shows its icon only (`/TP 1`) and has none draws nothing in a viewer, its
+/// caption included: it goes with the rest of the form.
+#[test]
+fn a_push_button_showing_no_icon_and_no_caption_goes() {
+    let pdf = flatten_form(
+        "",
+        "6 0 R",
+        &["<< /Type /Annot /Subtype /Widget /FT /Btn /Ff 65536 /T (go) /MK << /CA (Go) /TP 1 >> /Rect [20 360 180 380] /P 3 0 R >>"],
+    );
+    let mut s = Session::new().with_clock(|| 1_700_000_000);
+    let id = s.open("form.pdf", None, Arc::new(pdf), None).unwrap();
+    s.apply(id, Edit::Flatten { comments: false, fields: true }).unwrap();
+    let d = s.get(id).unwrap();
+    assert!(d.edit_notices.is_empty(), "{:?}", d.edit_notices);
+    assert!(d.dirty && d.form.is_empty());
+}
+
 /// The Off-state rules are a check box's or radio button's: a filled text field whose widget
 /// says `/AS /Off` and stores no look still shows its value in a viewer, so it keeps the form,
 /// its value untouched.

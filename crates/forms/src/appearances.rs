@@ -76,15 +76,16 @@ pub fn shown_appearance(doc: &Document, w: &Widget) -> Option<ObjRef> {
 /// Whether the look the viewer draws itself for a widget ([`viewer_makes_look`]) shows anything:
 /// its frame ([`draws_frame`](pdfcraft_model::widget::draws_frame)), or what its kind draws
 /// inside it, as [`appearance`] draws it: a check box's or radio button's mark in any state but
-/// Off, a push button's caption or icon, a text or combo box's value, a list box's options.
+/// Off, what the push button builder draws
+/// ([`push_button_draws`](appearance::push_button_draws)), a text or combo box's value, a list
+/// box's options.
 pub fn viewer_look_visible(doc: &Document, f: &Field, w: &Widget) -> bool {
     let widget = doc.get(w.obj);
     let Some(d) = widget.as_dict() else { return false };
-    let mk = || d.get(b"MK").map(|m| doc.resolve(m)).and_then(|m| m.as_dict().map(|m| m.contains(b"I")));
     pdfcraft_model::widget::draws_frame(doc, d)
         || match f.kind {
             FieldKind::CheckBox | FieldKind::Radio => shown_state(f, w).as_deref() != Some("Off"),
-            FieldKind::PushButton => w.caption.as_deref().is_some_and(|c| !c.is_empty()) || mk().unwrap_or(false),
+            FieldKind::PushButton => appearance::push_button_draws(doc, d),
             FieldKind::Text | FieldKind::Combo => f.value.iter().any(|v| !v.is_empty()),
             FieldKind::List => !f.options.is_empty(),
             FieldKind::Signature => false,

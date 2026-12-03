@@ -1216,6 +1216,20 @@ pub(crate) fn button_state_shown(doc: &Document, f: &Field, w: &Widget, on: bool
 /// background and border, in the `/BS` width and style ([`frame`]: Table 168, `B` beveled, `I`
 /// inset), with its caption `/MK /CA` (Table 192) centred in the `/DA` font, size and colour.
 /// A button with an icon (`/MK /I`) is drawn as PdfCraft draws its own buttons, icon included.
+/// The caption a push button's drawn look shows: its `/MK /CA`, unless that is empty or its `/TP`
+/// shows the icon only (1).
+fn push_caption(doc: &Document, mk: &Dict) -> Option<String> {
+    let caption = mk.get(b"CA").and_then(|o| doc.resolve(o).as_string().map(|s| s.to_text())).unwrap_or_default();
+    (!caption.is_empty() && mk.get(b"TP").and_then(|t| doc.resolve(t).as_int()) != Some(1)).then_some(caption)
+}
+
+/// Whether the look [`push_button_shown`] draws for a push button shows anything: an icon
+/// (`/MK /I`, drawn by the button builder), a frame, or a caption ([`push_caption`]).
+pub(crate) fn push_button_draws(doc: &Document, wd: &Dict) -> bool {
+    let mk = wd.get(b"MK").map(|m| doc.resolve(m)).and_then(|m| m.as_dict().cloned()).unwrap_or_default();
+    mk.contains(b"I") || pdfcraft_model::widget::draws_frame(doc, wd) || push_caption(doc, &mk).is_some()
+}
+
 pub(crate) fn push_button_shown(doc: &Document, f: &Field, w: &Widget) -> Stream {
     let wobj = doc.get(w.obj);
     let wd = wobj.as_dict().cloned().unwrap_or_default();
@@ -1228,9 +1242,8 @@ pub(crate) fn push_button_shown(doc: &Document, f: &Field, w: &Widget) -> Stream
     let (width, height) = (place.layout_w, place.layout_h);
     let (frame_c, _) = frame(doc, &wd, width, height);
     let mut content = frame_c.into_bytes();
-    let caption = mk.get(b"CA").and_then(|o| doc.resolve(o).as_string().map(|s| s.to_text())).unwrap_or_default();
     let mut fonts = Dict::new();
-    if !caption.is_empty() && mk.get(b"TP").and_then(|t| doc.resolve(t).as_int()) != Some(1) {
+    if let Some(caption) = push_caption(doc, &mk) {
         let da = wd.get(b"DA").and_then(|o| doc.resolve(o).as_string().map(|s| s.to_text()));
         // The automatic size PdfCraft's own buttons use.
         let auto = ((height - 4.0) * 0.6).clamp(4.0, 14.0);

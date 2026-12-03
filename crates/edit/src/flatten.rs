@@ -51,8 +51,8 @@ fn appearance(doc: &Document, d: &Dict) -> Option<ObjRef> {
         Object::Ref(r) if matches!(&*doc.get(*r), Object::Stream(_)) => Some(*r),
         _ => {
             let states = doc.resolve(&n);
-            let state = d.name(b"AS")?;
-            states.as_dict()?.get(state)?.as_ref().filter(|r| matches!(&*doc.get(*r), Object::Stream(_)))
+            let state = pdfcraft_model::widget::appearance_state(doc, d)?;
+            states.as_dict()?.get(&state)?.as_ref().filter(|r| matches!(&*doc.get(*r), Object::Stream(_)))
         }
     }
 }

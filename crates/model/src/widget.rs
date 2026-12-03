@@ -26,6 +26,12 @@ pub fn border_width(doc: &Document, widget: &Dict) -> f64 {
     bs.as_ref().and_then(|b| b.get(b"W")).and_then(|x| doc.resolve(x).as_f64()).unwrap_or(1.0).max(0.0)
 }
 
+/// A widget's appearance state (`/AS`), read through an indirect reference as the renderer reads
+/// it. The form reader and flattening both read it here, so they pick the same stored look.
+pub fn appearance_state(doc: &Document, widget: &Dict) -> Option<Vec<u8>> {
+    widget.get(b"AS").map(|s| doc.resolve(s)).and_then(|s| s.as_name().map(<[u8]>::to_vec))
+}
+
 /// Whether a viewer makes a check box's or radio button's look in `state` itself instead of
 /// showing a stored one (§12.7.5.2.3): with `need` (the form's `/NeedAppearances`) whenever the
 /// widget describes its look in `/MK`; otherwise unless its `/AP /N` is one appearance stream, or
