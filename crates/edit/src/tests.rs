@@ -1504,10 +1504,10 @@ fn a_form_that_looks_nothing_up_doesnt_depend_on_the_page() {
 }
 
 /// A box whose sides differ only beyond `f32` is still placed by the file's numbers (a flatten
-/// without a plan, as Remove Hidden Information runs it, bakes it as before), but a planned
-/// flatten doesn't count it as showing anything: the renderer clips it to the box as f32.
+/// without a plan, as Remove Hidden Information runs it, bakes it as before), but it shows
+/// nothing: the renderer keeps the box as f32, where it has no width, and doesn't draw it.
 #[test]
-fn a_box_narrow_only_at_f32_is_placed_but_a_plan_refuses_it() {
+fn a_box_narrow_only_at_f32_is_placed_but_shows_nothing() {
     let objs = [
         "<< /Type /Catalog /Pages 2 0 R >>",
         "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
@@ -1520,7 +1520,7 @@ fn a_box_narrow_only_at_f32_is_placed_but_a_plan_refuses_it() {
     let Object::Stream(form) = &*look else { panic!("a stream") };
     assert!(crate::flatten::placement(&doc, &form.dict, [10.0, 10.0, 20.0, 20.0]).is_some());
     let widget = doc.get(ObjRef::new(5, 0)).as_dict().cloned().unwrap();
-    assert_eq!(crate::bake_paint(&doc, &widget, None, &mut crate::LookCheck::default()), crate::LookPaint::Unknown);
+    assert_eq!(crate::bake_paint(&doc, &widget, None, &mut crate::LookCheck::default()), crate::LookPaint::Empty);
 }
 
 /// A look is placed by the box the file stores, so any reader draws the baked look as the file
@@ -1550,11 +1550,14 @@ fn a_look_is_placed_by_its_stored_box_and_shown_where_f32_agrees() {
     assert!((m[0] - 20.0 / 0.1).abs() < 1e-6 * m[0].abs(), "the stored width: {m:?}");
     assert!((m[4] + 100.0 * m[0]).abs() < 1e-6 * m[4].abs(), "the stored origin: {m:?}");
     assert_eq!(paint, crate::LookPaint::Paints { text: Some(false) });
-    for bbox in ["[1000000 0 1000000.1 10]", "[100000000 0 100000001 10]"] {
-        let (placed, paint) = check(bbox);
-        assert!(placed.is_some(), "{bbox}: a flatten without a plan places it");
-        assert_eq!(paint, crate::LookPaint::Unknown, "{bbox}: f32 disagrees");
-    }
+    // f32 widens it by a quarter: shown otherwise than baked, not known.
+    let (placed, paint) = check("[1000000 0 1000000.1 10]");
+    assert!(placed.is_some(), "a flatten without a plan places it");
+    assert_eq!(paint, crate::LookPaint::Unknown);
+    // f32 leaves it no width: the renderer doesn't draw it, so it shows nothing.
+    let (placed, paint) = check("[100000000 0 100000001 10]");
+    assert!(placed.is_some(), "a flatten without a plan places it");
+    assert_eq!(paint, crate::LookPaint::Empty);
 }
 
 /// Following a kept reading again is charged for the names it looks up as well as its events:
@@ -1724,7 +1727,7 @@ fn a_look_box_is_read_where_it_is() {
         let paint = crate::bake_paint(&doc, &widget, None, &mut crate::LookCheck::default());
         (paint, crate::flatten::ARRAYS_LOOKED_UP.with(std::cell::Cell::get))
     };
-    assert_eq!(paint_of(&huge), (crate::LookPaint::Unknown, 0), "a huge direct /BBox: can't be placed, not known to be empty");
+    assert_eq!(paint_of(&huge), (crate::LookPaint::Empty, 0), "a huge direct /BBox isn't four numbers: the renderer doesn't draw it");
     // A huge direct /Matrix is none: the identity.
     assert_eq!(paint_of("[0 0 10 10]"), (crate::LookPaint::Paints { text: Some(false) }, 0));
     assert!(matches!(paint_of("6 0 R"), (crate::LookPaint::Paints { text: Some(false) }, n) if n > 0), "a referenced /BBox");

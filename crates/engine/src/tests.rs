@@ -5033,14 +5033,15 @@ fn flattening_bakes_every_field_and_takes_the_form_away() {
 }
 
 /// A checked box whose stored look can't be placed (no `/BBox`) would lose its value with nothing
-/// in its place: it keeps every field as it was. Unchecked (Off), it has nothing to lose, and a
-/// look with a box that paints nothing lets it go; one that can't be placed isn't known to paint
-/// nothing, and keeps the form too.
+/// in its place: it keeps every field as it was. Unchecked (Off), it has nothing to lose: a look
+/// that paints nothing, or one the renderer doesn't draw at all (no /BBox), lets it go.
 #[test]
 fn a_value_with_no_look_to_bake_keeps_the_form() {
     for (state, look, blocks) in [
-        ("/Yes", "<< /Length 0 >>", Some(crate::FieldBlock::Unchecked)),
-        ("/Off", "<< /Length 0 >>", Some(crate::FieldBlock::Unchecked)),
+        // A look without a /BBox the renderer doesn't draw: a chosen box shows no choice, an
+        // unchosen one shows nothing and holds nothing, so it goes.
+        ("/Yes", "<< /Length 0 >>", Some(crate::FieldBlock::NoAppearance)),
+        ("/Off", "<< /Length 0 >>", None),
         ("/Off", "<< /BBox [0 0 15 15] /Length 0 >>", None),
     ] {
         let pdf = flatten_form(

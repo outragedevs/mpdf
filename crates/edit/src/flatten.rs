@@ -938,9 +938,21 @@ fn shows_nothing(op: &pdfcraft_content::Op) -> bool {
 pub fn bake_paint(doc: &Document, widget: &Dict, page: Option<&pdfcraft_model::Page>, looks: &mut LookCheck) -> LookPaint {
     let Some(ap) = appearance(doc, widget) else { return LookPaint::Empty };
     let look = doc.get(ap);
-    // A look is empty only once read: one that isn't a stream, or can't be placed (no `/Rect`
-    // with area, a box or matrix it can't be placed by), isn't known to show nothing.
+    // A look is empty only once read, or when the renderer wouldn't draw it: one that isn't a
+    // stream, or that it draws but that can't be placed (no `/Rect` with area, a matrix it can't
+    // be placed by), isn't known to show nothing.
     let Object::Stream(stream) = &*look else { return LookPaint::Unknown };
+    // A look the renderer doesn't draw at all shows nothing: an annotation's appearance needs a
+    // `/BBox` of four numbers with width and height (as f32) for hayro to draw it. One whose box
+    // f32 can't hold isn't known.
+    if numbers::<4>(doc, &stream.dict, b"BBox").is_none() {
+        return LookPaint::Empty;
+    }
+    match renderer_box(doc, &stream.dict) {
+        None => return LookPaint::Unknown,
+        Some(b) if !((b[2] - b[0]).abs() > 0.0 && (b[3] - b[1]).abs() > 0.0) => return LookPaint::Empty,
+        Some(_) => {}
+    }
     let rect = numbers::<4>(doc, widget, b"Rect").filter(|r| (r[2] - r[0]).abs() > 0.0 && (r[3] - r[1]).abs() > 0.0);
     let Some(r) = rect else { return LookPaint::Unknown };
     if placement(doc, &stream.dict, [r[0].min(r[2]), r[1].min(r[3]), r[0].max(r[2]), r[1].max(r[3])]).is_none() {
