@@ -144,6 +144,11 @@ struct Scope<'a> {
     resources: Option<(&'a Dict, ObjRef)>,
     properties: Option<(&'a Dict, ObjRef)>,
     page: Option<(&'a Dict, ObjRef)>,
+    /// Whether `resources` are the page's (a look without its own, or a form without its own
+    /// drawn where they are): what it finds by name then depends on the page.
+    resources_from_page: bool,
+    /// Whether `properties` are the page's (a form without `/Resources` of its own).
+    properties_from_page: bool,
 }
 
 /// Reads stored looks for [`bake_paint`] as the renderer draws them: in operator order, into each
@@ -169,10 +174,10 @@ pub struct LookCheck {
     resource_bytes: usize,
     /// The most bytes of names [`LookCheck::resources`] keeps ([`RESOURCE_NAME_BYTES`]).
     resource_cap: usize,
-    /// The forms read without `/Resources` of their own: they take what they draw and their
-    /// marked content's properties from where they are drawn, which may be the page's. An answer
-    /// that depends on none of them doesn't depend on the page.
-    pageless: HashSet<ObjRef>,
+    /// The forms whose reading looked something up by name in the page's resources (what it
+    /// draws, a graphics state, marked content's properties; found or not). An answer that
+    /// depends on none of them doesn't depend on the page.
+    page_readers: HashSet<ObjRef>,
     /// What each look paints, by the look, for one without `/Resources` of its own the object
     /// whose resources it then uses (the same form may draw differently for two callers), the
     /// depth it was read from (how deep its forms could still be followed) and the state it starts
@@ -345,6 +350,8 @@ struct Walk {
     /// The forms what was found depends on (this look and those it reached), up to
     /// [`LOOK_DEPS`]; `None` past that.
     deps: Option<Vec<ObjRef>>,
+    /// Something was looked up by name in the page's resources ([`LookCheck::page_readers`]).
+    reads_page: bool,
 }
 
 impl Walk {
@@ -405,7 +412,7 @@ impl LookCheck {
             resources: HashMap::new(),
             resource_bytes: 0,
             resource_cap: RESOURCE_NAME_BYTES,
-            pageless: HashSet::new(),
+            page_readers: HashSet::new(),
             known: HashMap::new(),
             open: HashSet::new(),
         }
@@ -437,7 +444,7 @@ impl LookCheck {
         let own = own.as_deref().map(|o| o.as_dict().unwrap_or(&none));
         let page = inherited.page.map(|(_, owner)| owner);
         let key = (r, if own.is_some() { None } else { inherited.resources.map(|(_, owner)| owner) }, depth, ink, Some(page));
-        // An answer that used nothing of the page is kept without it ([`LookCheck::pageless`]).
+        // An answer that used nothing of the page is kept without it ([`LookCheck::page_readers`]).
         let anywhere = (key.0, key.1, key.2, key.3, None);
         for k in [anywhere, key] {
             if let Some((known, deps)) = self.known.get(&k).filter(|(_, deps)| !deps.iter().any(|d| self.open.contains(d))) {
@@ -450,11 +457,14 @@ impl LookCheck {
         if !self.open.insert(r) {
             return (LookPaint::Unknown, true, Some(vec![r]));
         }
-        if own.is_none() {
-            self.pageless.insert(r);
-        }
         let own = own.map(|d| (d, r));
-        let scope = Scope { resources: own.or(inherited.resources), properties: own.or(inherited.page), page: inherited.page };
+        let scope = Scope {
+            resources: own.or(inherited.resources),
+            properties: own.or(inherited.page),
+            page: inherited.page,
+            resources_from_page: own.is_none() && inherited.resources_from_page,
+            properties_from_page: own.is_none(),
+        };
         let mut walk = Walk {
             paints: false,
             text: false,
@@ -468,6 +478,7 @@ impl LookCheck {
             marks: Vec::new(),
             unmarked: 0,
             deps: Some(vec![r]),
+            reads_page: false,
         };
         // What was read of it before, then, if that didn't settle it, the rest as needed.
         let mut stopped = false;
@@ -494,8 +505,11 @@ impl LookCheck {
         }
         let paint = walk.paint();
         self.open.remove(&r);
+        if walk.reads_page {
+            self.page_readers.insert(r);
+        }
         if let Some(deps) = walk.deps.as_ref().filter(|_| !walk.cycle || depth == 0) {
-            let key = if deps.iter().any(|d| self.pageless.contains(d)) { key } else { anywhere };
+            let key = if deps.iter().any(|d| self.page_readers.contains(d)) { key } else { anywhere };
             self.known.insert(key, (paint, deps.clone()));
         }
         (paint, walk.cycle, walk.deps)
@@ -589,11 +603,13 @@ impl LookCheck {
             // A graphics state may set the font and its size (`/Font`); one that does, or that
             // can't be found, leaves the size unknown until the next `Tf`.
             Event::State(name) => {
+                walk.reads_page |= scope.resources_from_page;
                 if !self.resource(doc, scope.resources, Category::State, name.as_deref()) {
                     walk.ink.size = false;
                 }
             }
             Event::Mark(optional, name) => {
+                walk.reads_page |= name.is_some() && scope.properties_from_page;
                 let optional = optional || (name.is_some() && !self.resource(doc, scope.properties, Category::Properties, name.as_deref()));
                 if walk.marks.len() < LOOK_SAVES {
                     walk.marks.push(optional);
@@ -624,6 +640,7 @@ impl LookCheck {
                     return false;
                 };
                 self.visits = left;
+                walk.reads_page |= scope.resources_from_page;
                 let ink = Ink { layer: walk.ink.layer && walk.visible(), ..walk.ink };
                 let (drawn, cut, deps) = self.drawn(doc, scope, name.as_deref(), depth, ink);
                 walk.cycle |= cut;
@@ -789,11 +806,6 @@ fn form_matrix(doc: &Document, dict: &Dict) -> [f64; 6] {
 /// 8.1 step 1), as a widget's look is placed: the `/BBox` must be four numbers, and the box finite
 /// with width and height. Whether the whole placement collapses is [`placement`]'s to say.
 fn form_box(doc: &Document, dict: &Dict) -> Option<[f64; 4]> {
-    // The renderer must see width and height at its own precision; the box placed is the file's.
-    let shown = renderer_box(doc, dict)?;
-    if !((shown[2] - shown[0]).abs() > 0.0 && (shown[3] - shown[1]).abs() > 0.0) {
-        return None;
-    }
     let b = numbers::<4>(doc, dict, b"BBox")?;
     let m = form_matrix(doc, dict);
     let pts = [(b[0], b[1]), (b[2], b[1]), (b[0], b[3]), (b[2], b[3])].map(|(x, y)| (m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]));
@@ -830,6 +842,11 @@ pub fn bake_paint(doc: &Document, widget: &Dict, page: Option<&pdfcraft_model::P
     if placement(doc, &stream.dict, [r[0].min(r[2]), r[1].min(r[3]), r[0].max(r[2]), r[1].max(r[3])]).is_none() {
         return LookPaint::Unknown;
     }
+    // Baked, it is placed by the file's box; whether it shows anything is the renderer's to say,
+    // which keeps the box as f32: sides that differ only beyond that show nothing.
+    if !renderer_box(doc, &stream.dict).is_some_and(|b| (b[2] - b[0]).abs() > 0.0 && (b[3] - b[1]).abs() > 0.0) {
+        return LookPaint::Unknown;
+    }
     let resources = page.and_then(|p| p.dict.get(b"Resources").map(|o| (doc.resolve(o), p.obj)));
     let resources = resources.as_ref().and_then(|(d, owner)| d.as_dict().map(|d| (d, *owner)));
     // A look whose optional content may hide it isn't known to show.
@@ -838,7 +855,7 @@ pub fn bake_paint(doc: &Document, widget: &Dict, page: Option<&pdfcraft_model::P
         return LookPaint::Unknown;
     }
     // Placed, it doesn't collapse ([`placement`]): its text can show.
-    let scope = Scope { resources, properties: resources, page: resources };
+    let scope = Scope { resources, properties: resources, page: resources, resources_from_page: true, properties_from_page: true };
     looks.paint(doc, ap, stream, scope, 0, Ink::start()).0
 }
 

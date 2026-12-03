@@ -1473,6 +1473,56 @@ fn a_page_without_resources_isnt_every_page() {
     assert_ne!(crate::bake_paint(&doc, &w(6), pages.get(1), &mut looks), crate::LookPaint::Paints { text: Some(true) }, "a layer on page 2");
 }
 
+/// A look with resources of its own drawing a form without them that looks nothing up by name
+/// uses nothing of the page: its answer is kept once for every page.
+#[test]
+fn a_form_that_looks_nothing_up_doesnt_depend_on_the_page() {
+    let widget = |page: usize| format!("<< /Type /Annot /Subtype /Widget /Rect [10 10 20 20] /P {page} 0 R /AP << /N 9 0 R >> >>");
+    let (w1, w2, w3) = (widget(3), widget(4), widget(5));
+    let objs = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R] /Count 3 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << >> >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << >> >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << >> >>",
+        &w1,
+        &w2,
+        &w3,
+        &stream("/Type /XObject /Subtype /Form /BBox [0 0 10 10] /Resources << /XObject << /X 10 0 R >> >>", "/X Do"),
+        &stream("/Type /XObject /Subtype /Form /BBox [0 0 10 10]", &"0 0 m 10 10 l S ".repeat(10)),
+    ];
+    let doc = build(&objs);
+    let pages = pdfcraft_model::pages(&doc);
+    let w = |n: u32| doc.get(ObjRef::new(n, 0)).as_dict().cloned().unwrap();
+    // One reading of each (`/X Do`: two units; the form's ten `m`, `l` and `S`: seventy), nothing
+    // left to follow either again: every page after the first must reuse the answer.
+    let mut looks = crate::LookCheck::within(1 << 20, 72);
+    let frame = crate::LookPaint::Paints { text: Some(false) };
+    for (n, page) in [(6, 0), (7, 1), (8, 2)] {
+        assert_eq!(crate::bake_paint(&doc, &w(n), pages.get(page), &mut looks), frame, "page {page}");
+    }
+}
+
+/// A box whose sides differ only beyond `f32` is still placed by the file's numbers (so a
+/// flatten without a plan, as Remove Hidden Information runs it, bakes it as before), but isn't
+/// counted as showing anything.
+#[test]
+fn a_box_narrow_only_at_f32_is_placed_but_not_shown() {
+    let objs = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>",
+        &stream("/Type /XObject /Subtype /Form /BBox [100000000 0 100000001 10]", "BT (Ada) Tj ET"),
+        "<< /Type /Annot /Subtype /Widget /Rect [10 10 20 20] /AP << /N 4 0 R >> >>",
+    ];
+    let doc = build(&objs);
+    let look = doc.get(ObjRef::new(4, 0));
+    let Object::Stream(form) = &*look else { panic!("a stream") };
+    assert!(crate::flatten::placement(&doc, &form.dict, [10.0, 10.0, 20.0, 20.0]).is_some());
+    let widget = doc.get(ObjRef::new(5, 0)).as_dict().cloned().unwrap();
+    assert_eq!(crate::bake_paint(&doc, &widget, None, &mut crate::LookCheck::default()), crate::LookPaint::Unknown);
+}
+
 /// A look is placed by the box the file gives, at its own precision: rounding it as the renderer
 /// reads it only decides whether it shows.
 #[test]
