@@ -5208,8 +5208,9 @@ fn a_blank_field_the_viewer_redraws_blank_goes_with_the_form() {
     assert_eq!(d.edit_notices, [EditNotice::FieldsNotFlattened { count: 1, fields: vec![("name".into(), crate::FieldBlock::NeedAppearances)] }]);
 }
 
-/// A filled field whose look writes its value invisibly (`3 Tr`) beside a border doesn't show it:
-/// the form is kept, said.
+/// A filled field whose look writes its value invisibly (`3 Tr`) beside a border isn't known to
+/// show it: the form is kept, said. A field holding nothing with that look keeps its text: it is
+/// baked, not dropped.
 #[test]
 fn a_field_whose_look_writes_its_value_invisibly_keeps_the_form() {
     let content = "0 0 1 RG 0.5 0.5 159 19 re S BT /Helv 10 Tf 3 Tr 2 6 Td (Ada) Tj ET";
@@ -5227,7 +5228,24 @@ fn a_field_whose_look_writes_its_value_invisibly_keeps_the_form() {
     s.apply(id, Edit::Flatten { comments: false, fields: true }).unwrap();
     let d = s.get(id).unwrap();
     assert!(!d.dirty, "nothing changed");
-    assert_eq!(d.edit_notices, [EditNotice::FieldsNotFlattened { count: 1, fields: vec![("name".into(), crate::FieldBlock::ValueNotShown)] }]);
+    assert_eq!(d.edit_notices, [EditNotice::FieldsNotFlattened { count: 1, fields: vec![("name".into(), crate::FieldBlock::Unchecked)] }]);
+
+    // Only the invisible text, no border: the look isn't empty.
+    let content = "BT /Helv 10 Tf 3 Tr 2 6 Td (Ada) Tj ET";
+    let look = format!(
+        "<< /Type /XObject /Subtype /Form /BBox [0 0 160 20] /Resources << /Font << /Helv 5 0 R >> >> /Length {} >>\nstream\n{content}\nendstream",
+        content.len()
+    );
+    let pdf = flatten_form(
+        "",
+        "6 0 R",
+        &["<< /Type /Annot /Subtype /Widget /FT /Tx /T (name) /Rect [20 360 180 380] /P 3 0 R /AP << /N 7 0 R >> >>", &look],
+    );
+    let id = s.open("blank.pdf", None, Arc::new(pdf), None).unwrap();
+    s.apply(id, Edit::Flatten { comments: false, fields: true }).unwrap();
+    let d = s.get(id).unwrap();
+    assert!(d.edit_notices.is_empty(), "{:?}", d.edit_notices);
+    assert!(d.dirty && d.form.is_empty());
 }
 
 /// A field's value is what the form reader reads, through `/Kids` as well as `/Parent`: a widget
@@ -5542,8 +5560,9 @@ fn an_empty_push_button_doesnt_keep_a_form_that_leaves_looks_to_the_viewer() {
 fn a_field_whose_text_is_in_a_form_the_renderer_wont_open_keeps_the_form() {
     let look = |dict: &str, content: &str| format!("<< {dict} /Length {} >>\nstream\n{content}\nendstream", content.len());
     let outer = look("/Type /XObject /Subtype /Form /BBox [0 0 160 20] /Resources << /XObject << /X 8 0 R >> >>", "/X Do");
-    // No `/BBox`, which the renderer won't open; a `/BBox` without area, which clips it all away.
-    for bbox in ["", "/BBox [0 0 0 20]"] {
+    // No `/BBox`, which the renderer won't open; a `/BBox` without area, which clips it all away;
+    // a `/Matrix` collapsing the form onto a line.
+    for bbox in ["", "/BBox [0 0 0 20]", "/BBox [0 0 160 20] /Matrix [1 1 1 1 0 0]"] {
         let inner = look(&format!("/Type /XObject /Subtype 9 0 R {bbox}"), "BT /Helv 10 Tf 2 5 Td (Ada) Tj ET");
         let pdf = flatten_form(
             "",

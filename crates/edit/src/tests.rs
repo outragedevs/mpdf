@@ -1298,8 +1298,9 @@ fn a_form_drawn_from_several_depths_is_read_once() {
     let doc = build(&objs.iter().map(String::as_str).collect::<Vec<_>>());
     let w = |n: u32| doc.get(ObjRef::new(n, 0)).as_dict().cloned().unwrap();
     crate::flatten::LOOK_READS.with(|c| c.set(0));
-    // Seven streams, two operators and operands each (`BT`, `(Ada)`, `Tj` for the text: three).
-    let mut looks = crate::LookCheck::within(1 << 20, 6 * 2 + 3);
+    // Seven streams, two operators and operands each (`BT`, `(Ada)`, `Tj` for the text: three),
+    // and the text's two events (`BT`, the show) followed again from two more depths.
+    let mut looks = crate::LookCheck::within(1 << 20, 6 * 2 + 3 + 2 * 2);
     for n in [4, 5, 6] {
         assert_eq!(crate::bake_paint(&doc, &w(n), None, &mut looks), crate::LookPaint::Paints { text: Some(true) }, "widget {n}");
     }
@@ -1346,12 +1347,13 @@ fn a_huge_bbox_drawn_many_times_is_checked_once() {
     assert_eq!(crate::flatten::BOX_CHECKS.with(std::cell::Cell::get), 1);
 }
 
-/// Text counts as shown only in a mode that shows it: `3 Tr` (invisible) and `7 Tr` (clip only)
-/// don't, `4 Tr` to `6 Tr` do; `q`/`Q` save and bring back the mode, a form drawn takes the mode
-/// it is drawn in, another whole number fills (as the renderer reads it), and one that isn't a
-/// whole number isn't known.
+/// Text counts as shown only in the plain case: mode 0–2 or 4–6 and every matrix on the way
+/// invertible, a font size and scale that aren't zero. Text in any other case (`3 Tr`, `7 Tr`, a
+/// mode that isn't one of those, a collapsing `cm`, `Tm` or form `/Matrix`, a zero size or scale)
+/// paints, but isn't known to show. `q`/`Q` save and bring back that state, `BT` starts the text
+/// matrix afresh, and a form drawn starts in the state it is drawn in.
 #[test]
-fn text_counts_only_in_a_mode_that_shows_it() {
+fn text_counts_as_shown_only_in_the_plain_case() {
     let paint_of = |content: &str, inner: &str| {
         let objs = [
             "<< /Type /Catalog /Pages 2 0 R >>",
@@ -1365,36 +1367,132 @@ fn text_counts_only_in_a_mode_that_shows_it() {
         let widget = doc.get(ObjRef::new(5, 0)).as_dict().cloned().unwrap();
         crate::bake_paint(&doc, &widget, None, &mut crate::LookCheck::default())
     };
-    let (text, frame) = (crate::LookPaint::Paints { text: Some(true) }, crate::LookPaint::Paints { text: Some(false) });
-    let border = "0 0 m 10 10 l S";
+    let (text, unsure) = (crate::LookPaint::Paints { text: Some(true) }, crate::LookPaint::Paints { text: None });
     for (content, paint) in [
-        ("BT 3 Tr (Ada) Tj ET", frame),
-        ("BT 7 Tr (Ada) Tj ET", frame),
+        ("BT (Ada) Tj ET", text),
+        ("BT 3 Tr (Ada) Tj ET", unsure),
+        ("BT 7 Tr (Ada) Tj ET", unsure),
+        ("BT 7 Tr (Ada) Tj ET 0 0 10 10 re f", unsure),
         ("BT 4 Tr (Ada) Tj ET", text),
         ("BT 6 Tr (Ada) Tj ET", text),
-        ("BT 9 Tr (Ada) Tj ET", text),
-        ("BT 2.5 Tr (Ada) Tj ET", crate::LookPaint::Paints { text: None }),
+        ("BT 9 Tr (Ada) Tj ET", unsure),
+        ("BT 2.5 Tr (Ada) Tj ET", unsure),
         ("q 3 Tr Q BT (Ada) Tj ET", text),
-        ("3 Tr q 0 Tr Q BT (Ada) Tj ET", frame),
+        ("3 Tr q 0 Tr Q BT (Ada) Tj ET", unsure),
         ("3 Tr BT [(Ada)] TJ ET BT 0 Tr (Ada) Tj ET", text),
         ("Q BT (Ada) Tj ET", text),
+        ("1 0 0 0 0 0 cm BT (Ada) Tj ET", unsure),
+        ("1 1 1 1 0 0 cm BT (Ada) Tj ET", unsure),
+        ("q 0 0 0 0 0 0 cm Q BT (Ada) Tj ET", text),
+        ("2 0 0 2 5 5 cm BT (Ada) Tj ET", text),
+        ("BT 1 0 0 0 0 0 Tm (Ada) Tj ET", unsure),
+        ("BT 1 0 0 0 0 0 Tm ET BT (Ada) Tj ET", text),
+        ("BT /F1 0 Tf (Ada) Tj ET", unsure),
+        ("BT /F1 0 Tf /F1 10 Tf (Ada) Tj ET", text),
+        ("BT 0 Tz (Ada) Tj ET", unsure),
     ] {
-        assert_eq!(paint_of(&format!("{border} {content}"), ""), paint, "{content}");
+        assert_eq!(paint_of(content, ""), paint, "{content}");
     }
-    // Past the `q`s followed the mode isn't known until it is set or they are closed again.
+    // Past the `q`s followed it isn't known until set or they are closed again.
     let (open, close) = ("q ".repeat(300), "Q ".repeat(300));
     for (content, paint) in [
-        (format!("{open} BT (Ada) Tj ET"), crate::LookPaint::Paints { text: None }),
+        (format!("{open} BT (Ada) Tj ET"), unsure),
         (format!("{open} 0 Tr BT (Ada) Tj ET"), text),
         (format!("{open} {close} BT (Ada) Tj ET"), text),
-        (format!("3 Tr {open} {close} BT (Ada) Tj ET"), frame),
-        (format!("3 Tr {open} 0 Tr {} BT (Ada) Tj ET", "Q ".repeat(44)), crate::LookPaint::Paints { text: None }),
+        (format!("3 Tr {open} {close} BT (Ada) Tj ET"), unsure),
+        (format!("3 Tr {open} 0 Tr {} BT (Ada) Tj ET", "Q ".repeat(44)), unsure),
     ] {
-        assert_eq!(paint_of(&format!("{border} {content}"), ""), paint, "{content}");
+        assert_eq!(paint_of(&content, ""), paint, "{content}");
     }
-    assert_eq!(paint_of(&format!("{border} 3 Tr /X Do"), "BT (Ada) Tj ET"), frame, "a form drawn invisibly");
-    assert_eq!(paint_of(&format!("{border} 3 Tr /X Do"), "BT 0 Tr (Ada) Tj ET"), text, "a form that sets its own mode");
-    assert_eq!(paint_of(&format!("{border} /X Do"), "BT 3 Tr (Ada) Tj ET"), frame, "a form's mode is its own");
+    assert_eq!(paint_of("3 Tr /X Do", "BT (Ada) Tj ET"), unsure, "a form drawn invisibly");
+    assert_eq!(paint_of("3 Tr /X Do", "BT 0 Tr (Ada) Tj ET"), text, "a form that sets its own mode");
+    assert_eq!(paint_of("/X Do", "BT 3 Tr (Ada) Tj ET"), unsure, "a form's mode is its own");
+    assert_eq!(paint_of("1 0 0 0 0 0 cm /X Do", "BT 0 Tr (Ada) Tj ET"), unsure, "a form drawn through a collapsing matrix");
+}
+
+/// A look that shows only text that wouldn't show isn't empty: it is kept like any text (a viewer
+/// can still find it), not dropped as if nothing were there.
+#[test]
+fn a_look_with_only_invisible_text_is_not_empty() {
+    let objs = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>",
+        &stream("/Type /XObject /Subtype /Form /BBox [0 0 10 10]", "BT 3 Tr (Ada) Tj ET"),
+        "<< /Type /Annot /Subtype /Widget /Rect [10 10 20 20] /AP << /N 4 0 R >> >>",
+    ];
+    let doc = build(&objs);
+    let widget = doc.get(ObjRef::new(5, 0)).as_dict().cloned().unwrap();
+    assert_eq!(crate::bake_paint(&doc, &widget, None, &mut crate::LookCheck::default()), crate::LookPaint::Paints { text: None });
+}
+
+/// A look's own `/Matrix` that collapses it (a box with area, mapped onto a line) shows no text,
+/// and a nested form whose `/Matrix` does isn't opened.
+#[test]
+fn text_through_a_collapsing_form_matrix_isnt_known_to_show() {
+    let paint_of = |look: &str, inner: &str| {
+        let objs = [
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>",
+            &stream(
+                &format!("/Type /XObject /Subtype /Form /BBox [0 0 10 10] {look} /Resources << /XObject << /X 6 0 R >> >>"),
+                "/X Do BT (Ada) Tj ET",
+            ),
+            "<< /Type /Annot /Subtype /Widget /Rect [10 10 20 20] /AP << /N 4 0 R >> >>",
+            &stream(&format!("/Type /XObject /Subtype 7 0 R /BBox [0 0 10 10] {inner}"), "BT (Ada) Tj ET"),
+            "/Form",
+        ];
+        let doc = build(&objs);
+        let widget = doc.get(ObjRef::new(5, 0)).as_dict().cloned().unwrap();
+        crate::bake_paint(&doc, &widget, None, &mut crate::LookCheck::default())
+    };
+    assert_eq!(paint_of("", ""), crate::LookPaint::Paints { text: Some(true) });
+    assert_eq!(paint_of("/Matrix [1 1 1 1 0 0]", ""), crate::LookPaint::Paints { text: None }, "the look's");
+    // The nested form isn't opened; the look's own text then decides.
+    let objs = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>",
+        &stream("/Type /XObject /Subtype /Form /BBox [0 0 10 10] /Resources << /XObject << /X 6 0 R >> >>", "/X Do"),
+        "<< /Type /Annot /Subtype /Widget /Rect [10 10 20 20] /AP << /N 4 0 R >> >>",
+        &stream("/Type /XObject /Subtype 7 0 R /BBox [0 0 10 10] /Matrix [1 1 1 1 0 0]", "BT (Ada) Tj ET"),
+        "/Form",
+    ];
+    let doc = build(&objs);
+    let widget = doc.get(ObjRef::new(5, 0)).as_dict().cloned().unwrap();
+    assert_eq!(crate::bake_paint(&doc, &widget, None, &mut crate::LookCheck::default()), crate::LookPaint::Unknown, "a nested form's");
+}
+
+/// Following a kept reading again is charged to the same allowance: a look without resources of
+/// its own, shared by widgets on three pages, is read once and followed again for the second
+/// page; for the third the allowance has run out, and its answer isn't known.
+#[test]
+fn following_a_kept_reading_again_is_charged() {
+    let widget = |page: usize| format!("<< /Type /Annot /Subtype /Widget /Rect [10 10 20 20] /P {page} 0 R /AP << /N 9 0 R >> >>");
+    let (w1, w2, w3) = (widget(3), widget(4), widget(5));
+    let look = stream("/Type /XObject /Subtype /Form /BBox [0 0 10 10]", &"0 0 m 10 10 l S ".repeat(10));
+    let objs = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R] /Count 3 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << >> >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << >> >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << >> >>",
+        &w1,
+        &w2,
+        &w3,
+        &look,
+    ];
+    let doc = build(&objs);
+    let pages = pdfcraft_model::pages(&doc);
+    let w = |n: u32| doc.get(ObjRef::new(n, 0)).as_dict().cloned().unwrap();
+    // One reading (ten `m`, `l` and `S`, seven units each) and one more following of its ten
+    // events.
+    let mut looks = crate::LookCheck::within(1 << 20, 70 + 10);
+    let frame = crate::LookPaint::Paints { text: Some(false) };
+    assert_eq!(crate::bake_paint(&doc, &w(6), pages.first(), &mut looks), frame);
+    assert_eq!(crate::bake_paint(&doc, &w(7), pages.get(1), &mut looks), frame);
+    assert_eq!(crate::bake_paint(&doc, &w(8), pages.get(2), &mut looks), crate::LookPaint::Unknown);
 }
 
 /// A nested form whose `/Subtype` is a reference to `/Form` is read as a form, as the renderer

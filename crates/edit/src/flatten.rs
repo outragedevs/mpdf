@@ -86,15 +86,20 @@ pub fn baked_appearance(doc: &Document, widget: &Dict) -> Option<ObjRef> {
     appearance(doc, widget)
 }
 
-/// Whether a stored look paints, as far as it could be read. Text is told by its show operators
-/// and the text render mode they show in (`3 Tr` and `7 Tr` show nothing); what colour it is in
-/// and what clipping paths leave of it are not looked into.
+/// Whether a stored look paints, as far as it could be read. Text counts as shown only in the
+/// plain case: a show operator with something in it, in text render mode 0–2 or 4–6, with every
+/// matrix on the way to it able to show it (each `cm`, `Tm` and form `/Matrix` invertible, a font
+/// size and horizontal scale that aren't zero). Text that anything else may hide or reveal (`3 Tr`
+/// invisible, `7 Tr` clip only, a matrix that collapses it) is there but not known to show: it
+/// paints, its showing isn't known. What colour it is in and what clipping paths (`W`, `W*`)
+/// leave of it are not looked into: a field's look clips to its box.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LookPaint {
     /// It has an operator that paints; `text` whether one shows text (a string with something in
     /// it), `None` when it couldn't be read far enough to tell.
     Paints { text: Option<bool> },
-    /// It paints nothing (or there is nothing to place it on): a viewer shows nothing for it.
+    /// It paints nothing and shows no text, not even text that wouldn't show (or there is nothing
+    /// to place it on): a viewer shows nothing for it.
     Empty,
     /// It couldn't be read to the end of what was needed (it couldn't be decoded, it is longer
     /// than one look may be, the allowance ran out, or the content parser skipped some of it or
@@ -114,8 +119,8 @@ const LOOK_MAX_BYTES: usize = 1 << 20;
 /// How many forms drawn inside looks [`LookCheck`] follows in all, over every look of a form: a
 /// read look's forms are followed again for each start, without being read again.
 const LOOK_VISITS: usize = 1_000_000;
-/// How deep `q` may nest in one look as [`LookCheck`] follows the text render mode; past it the
-/// mode isn't known. The renderer saves up to 4096 states for a page and every form drawn in it,
+/// How deep `q` may nest in one look as [`LookCheck`] follows what it saves ([`Ink`]); past it
+/// whether text shows isn't known. The renderer saves up to 4096 states for a page and every form drawn in it,
 /// so [`LOOK_DEPTH`] looks this deep stay below its limit: it brings back every `q`'s state.
 const LOOK_SAVES: usize = 256;
 
@@ -123,8 +128,9 @@ const LOOK_SAVES: usize = 256;
 /// form a look draws when it draws it, stopping at the first text shown, all against one allowance
 /// of bytes decoded and operators and operands read, so a form can't make the check run for ever.
 /// What a stream was read to say is kept ([`Scan`]), each operator charged once, and read further
-/// only when a caller needs more of it; what a look paints is worked out for each start and kept
-/// for that start.
+/// only when a caller needs more of it; following what was kept again is charged one unit per
+/// event to the same allowance. What a look paints is worked out for each start and kept for that
+/// start.
 pub struct LookCheck {
     bytes: usize,
     ops: usize,
@@ -135,33 +141,54 @@ pub struct LookCheck {
     boxes: HashMap<ObjRef, bool>,
     /// What each look paints, by the look, for one without `/Resources` of its own the object
     /// whose resources it then uses (the same form may draw differently for two callers), the
-    /// depth it was read from (how deep its forms could still be followed) and the text render
-    /// mode it starts with. An answer is reused only for that same start.
-    known: HashMap<(ObjRef, Option<ObjRef>, usize, Mode), LookPaint>,
+    /// depth it was read from (how deep its forms could still be followed) and the state it starts
+    /// in. An answer is reused only for that same start.
+    known: HashMap<(ObjRef, Option<ObjRef>, usize, Ink), LookPaint>,
     /// The looks being read: a form drawing one of them again is a cycle.
     open: HashSet<ObjRef>,
 }
 
-/// What text shows as, by the text render mode (ISO 32000-2 §9.3.6): filled, stroked or both,
-/// with or without adding to the clip (0–2, 4–6), or not at all (3, invisible; 7, clip only).
-/// Colour and clipping paths aren't looked into: text in a shown mode counts as shown.
+/// What of the graphics state a look's text needs to show (`q` saves it, `Q` brings it back):
+/// whether the text render mode shows it (0–2 or 4–6, ISO 32000-2 §9.3.6), the matrices drawn
+/// through so far are all invertible, and the font size and horizontal scale aren't zero.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum Mode {
-    Shown,
-    Hidden,
-    /// Its operand isn't a whole number, or `q` nested past what is followed.
-    Unsure,
+struct Ink {
+    mode: bool,
+    matrix: bool,
+    size: bool,
+    scale: bool,
 }
 
-impl Mode {
-    /// The mode `n Tr` sets, as the renderer reads it: another whole number fills.
-    fn of(op: &pdfcraft_content::Op) -> Mode {
-        match op.back(0) {
-            Some(Object::Int(3 | 7)) => Mode::Hidden,
-            Some(Object::Int(_)) => Mode::Shown,
-            _ => Mode::Unsure,
-        }
+impl Ink {
+    /// The state a widget's look starts in: text shows, once placed by a matrix (its `/Matrix`)
+    /// that can show it.
+    fn start(matrix: bool) -> Ink {
+        Ink { mode: true, matrix, size: true, scale: true }
     }
+
+    fn shows(self) -> bool {
+        self.mode && self.matrix && self.size && self.scale
+    }
+}
+
+/// Whether `m` (a matrix's six numbers) is finite and invertible: it doesn't collapse what it
+/// maps to a line or a point.
+fn invertible(m: [f64; 6]) -> bool {
+    m.iter().all(|v| v.is_finite()) && (m[0] * m[3] - m[1] * m[2]).abs() > 1e-12
+}
+
+/// The six numbers of `op`'s operands (`cm`, `Tm`), if it has them.
+fn matrix_of(op: &pdfcraft_content::Op) -> Option<[f64; 6]> {
+    let mut m = [0.0; 6];
+    for (k, slot) in m.iter_mut().enumerate() {
+        *slot = op.num_back(5 - k)?;
+    }
+    Some(m)
+}
+
+/// Whether `op`'s last operand is a finite number other than zero.
+fn nonzero(op: &pdfcraft_content::Op) -> bool {
+    op.num_back(0).is_some_and(|n| n.is_finite() && n.abs() > 1e-9)
 }
 
 /// One thing a look does that its check follows, in order.
@@ -171,8 +198,18 @@ enum Event {
     Paint,
     /// An operator that shows text with something in it.
     Show,
-    /// `Tr`.
-    Mode(Mode),
+    /// `Tr`: whether its mode shows text.
+    Mode(bool),
+    /// `cm`: whether its matrix is invertible.
+    Concat(bool),
+    /// `BT`, which starts the text matrix afresh.
+    Begin,
+    /// `Tm`: whether its matrix is invertible.
+    TextMatrix(bool),
+    /// `Tf`: whether its size isn't zero.
+    Size(bool),
+    /// `Tz`: whether its scale isn't zero.
+    Scale(bool),
     /// `q`.
     Save,
     /// `Q`.
@@ -187,7 +224,12 @@ impl Event {
             b"Do" => Some(Event::Draw(op.last_name().map(<[u8]>::to_vec))),
             b"q" => Some(Event::Save),
             b"Q" => Some(Event::Restore),
-            b"Tr" => Some(Event::Mode(Mode::of(op))),
+            b"Tr" => Some(Event::Mode(matches!(op.back(0), Some(Object::Int(0..=2 | 4..=6))))),
+            b"cm" => Some(Event::Concat(matrix_of(op).is_some_and(invertible))),
+            b"BT" => Some(Event::Begin),
+            b"Tm" => Some(Event::TextMatrix(matrix_of(op).is_some_and(invertible))),
+            b"Tf" => Some(Event::Size(nonzero(op))),
+            b"Tz" => Some(Event::Scale(nonzero(op))),
             b"Tj" | b"TJ" | b"'" | b"\"" if crate::objects::paints(op) && !shows_nothing(op) => Some(Event::Show),
             _ if crate::objects::paints(op) && !shows_nothing(op) => Some(Event::Paint),
             _ => None,
@@ -214,9 +256,11 @@ struct Walk {
     unread: bool,
     /// A form drawing one still being read cut the reading short.
     cycle: bool,
-    mode: Mode,
-    /// The modes `q` saved, up to [`LOOK_SAVES`].
-    saves: Vec<Mode>,
+    ink: Ink,
+    /// Whether the text matrix (from `BT`, set by `Tm`) can show text.
+    text_matrix: bool,
+    /// What `q` saved, up to [`LOOK_SAVES`].
+    saves: Vec<Ink>,
     /// The `q`s past that, not saved.
     unsaved: usize,
 }
@@ -248,7 +292,7 @@ impl LookCheck {
         Self { bytes, ops, visits: LOOK_VISITS, scans: HashMap::new(), boxes: HashMap::new(), known: HashMap::new(), open: HashSet::new() }
     }
 
-    /// What look `r` (`stream`) paints, starting in text render `mode`, following the forms it
+    /// What look `r` (`stream`) paints, starting in state `ink`, following the forms it
     /// draws (`Do`), `depth` deep, as the renderer finds them: in its own `/Resources` (all of
     /// them; present but not a dictionary, none), or without the entry in those in effect where it
     /// is drawn (`inherited`, with the object they belong to; for a widget's look, its page's). A
@@ -265,13 +309,13 @@ impl LookCheck {
         stream: &pdfcraft_cos::Stream,
         inherited: Option<(&Dict, ObjRef)>,
         depth: usize,
-        mode: Mode,
+        ink: Ink,
     ) -> (LookPaint, bool) {
         // As the renderer takes a form's resources: the entry, resolved, a dictionary or none.
         let none = Dict::new();
         let own = stream.dict.get(b"Resources").map(|o| doc.resolve(o));
         let own = own.as_deref().map(|o| o.as_dict().unwrap_or(&none));
-        let key = (r, if own.is_some() { None } else { inherited.map(|(_, owner)| owner) }, depth, mode);
+        let key = (r, if own.is_some() { None } else { inherited.map(|(_, owner)| owner) }, depth, ink);
         if let Some(&known) = self.known.get(&key) {
             return (known, false);
         }
@@ -282,12 +326,19 @@ impl LookCheck {
             return (LookPaint::Unknown, true);
         }
         let resources = own.map(|d| (d, r)).or(inherited);
-        let mut walk = Walk { paints: false, text: false, unread: false, cycle: false, mode, saves: Vec::new(), unsaved: 0 };
+        let mut walk = Walk { paints: false, text: false, unread: false, cycle: false, ink, text_matrix: true, saves: Vec::new(), unsaved: 0 };
         // What was read of it before, then, if that didn't settle it, the rest as needed.
         let mut stopped = false;
         let mut i = 0;
         while let Some(event) = self.scans.get(&r).and_then(|s| s.events.get(i)).cloned() {
             i += 1;
+            // Following it again is charged too, one unit an event.
+            let Some(left) = self.ops.checked_sub(1) else {
+                walk.unread = true;
+                stopped = true;
+                break;
+            };
+            self.ops = left;
             if self.step(doc, resources, depth, &mut walk, event) {
                 stopped = true;
                 break;
@@ -359,35 +410,39 @@ impl LookCheck {
     fn step(&mut self, doc: &Document, resources: Option<(&Dict, ObjRef)>, depth: usize, walk: &mut Walk, event: Event) -> bool {
         match event {
             Event::Paint => walk.paints = true,
-            Event::Show => match walk.mode {
-                Mode::Shown => {
-                    walk.paints = true;
-                    walk.text = true;
-                    return true;
-                }
-                Mode::Hidden => {}
-                Mode::Unsure => walk.unread = true,
-            },
-            Event::Mode(m) => walk.mode = m,
-            Event::Save if walk.saves.len() < LOOK_SAVES => walk.saves.push(walk.mode),
+            // Text paints whether or not it shows; it counts as shown only in the plain case.
+            Event::Show if walk.ink.shows() && walk.text_matrix => {
+                walk.paints = true;
+                walk.text = true;
+                return true;
+            }
+            Event::Show => (walk.paints, walk.unread) = (true, true),
+            Event::Mode(shows) => walk.ink.mode = shows,
+            // A matrix that collapses what it maps does so for everything drawn through it.
+            Event::Concat(invertible) => walk.ink.matrix &= invertible,
+            Event::Begin => walk.text_matrix = true,
+            Event::TextMatrix(invertible) => walk.text_matrix = invertible,
+            Event::Size(nonzero) => walk.ink.size = nonzero,
+            Event::Scale(nonzero) => walk.ink.scale = nonzero,
+            Event::Save if walk.saves.len() < LOOK_SAVES => walk.saves.push(walk.ink),
             Event::Save => {
                 walk.unsaved = walk.unsaved.saturating_add(1);
-                walk.mode = Mode::Unsure;
+                walk.ink.mode = false;
             }
-            // A `Q` for an unsaved `q` brings back a mode not followed; one without a `q` does
+            // A `Q` for an unsaved `q` brings back a state not followed; one without a `q` does
             // nothing.
             Event::Restore if walk.unsaved > 0 => {
                 walk.unsaved -= 1;
-                walk.mode = Mode::Unsure;
+                walk.ink.mode = false;
             }
-            Event::Restore => walk.mode = walk.saves.pop().unwrap_or(walk.mode),
+            Event::Restore => walk.ink = walk.saves.pop().unwrap_or(walk.ink),
             Event::Draw(name) => {
                 let Some(left) = self.visits.checked_sub(1) else {
                     walk.unread = true;
                     return false;
                 };
                 self.visits = left;
-                let (drawn, cut) = self.drawn(doc, resources, name.as_deref(), depth, walk.mode);
+                let (drawn, cut) = self.drawn(doc, resources, name.as_deref(), depth, walk.ink);
                 walk.cycle |= cut;
                 match drawn {
                     LookPaint::Paints { text: Some(true) } => {
@@ -405,11 +460,11 @@ impl LookCheck {
         false
     }
 
-    /// What the XObject `name` of `resources` paints when a look draws it in text render `mode`,
+    /// What the XObject `name` of `resources` paints when a look draws it in state `ink`,
     /// as the renderer takes it: an image paints, showing text or not, which isn't known; a form
     /// it shows ([`opens`]) paints what it paints. A form it wouldn't show, another kind of
     /// XObject or one not found isn't known.
-    fn drawn(&mut self, doc: &Document, resources: Option<(&Dict, ObjRef)>, name: Option<&[u8]>, depth: usize, mode: Mode) -> (LookPaint, bool) {
+    fn drawn(&mut self, doc: &Document, resources: Option<(&Dict, ObjRef)>, name: Option<&[u8]>, depth: usize, ink: Ink) -> (LookPaint, bool) {
         let xobjects = resources.and_then(|(r, _)| r.get(b"XObject")).map(|x| doc.resolve(x));
         let Some(r) = name.and_then(|n| xobjects.as_deref().and_then(Object::as_dict)?.get(n)?.as_ref()) else {
             return (LookPaint::Unknown, false);
@@ -419,7 +474,7 @@ impl LookCheck {
         // The subtype as the renderer reads it, through a reference too.
         let subtype = form.dict.get(b"Subtype").map(|o| doc.resolve(o));
         match subtype.as_deref().and_then(Object::as_name) {
-            Some(b"Form") if self.opens(doc, r, &form.dict) => self.paint(doc, r, form, resources, depth.saturating_add(1), mode),
+            Some(b"Form") if self.opens(doc, r, &form.dict) => self.paint(doc, r, form, resources, depth.saturating_add(1), ink),
             Some(b"Image") => (LookPaint::Paints { text: None }, false),
             _ => (LookPaint::Unknown, false),
         }
@@ -427,8 +482,9 @@ impl LookCheck {
 
     /// Whether the renderer opens form `r` (`dict`) and shows what it draws whatever the optional
     /// content state: it has a `/BBox` of four numbers (hayro's `FormXObject::new` refuses one
-    /// without) with area once its `/Matrix` maps it ([`form_box`], as for a widget's look), and
-    /// no `/OC` dictionary (which may hide it). Checked once per form.
+    /// without) that has width and height, a `/Matrix` that is invertible (or none: six numbers
+    /// or it is none, as the renderer reads it), and no `/OC` dictionary (which may hide it).
+    /// Checked once per form.
     fn opens(&mut self, doc: &Document, r: ObjRef, dict: &Dict) -> bool {
         if let Some(&opens) = self.boxes.get(&r) {
             return opens;
@@ -436,28 +492,36 @@ impl LookCheck {
         #[cfg(test)]
         BOX_CHECKS.with(|c| c.set(c.get().saturating_add(1)));
         let oc = dict.get(b"OC").map(|o| doc.resolve(o));
-        let opens = form_box(doc, dict).is_some() && !oc.as_deref().is_some_and(|o| o.as_dict().is_some());
+        let wide = numbers::<4>(doc, dict, b"BBox").is_some_and(|b| (b[2] - b[0]).abs() > 1e-9 && (b[3] - b[1]).abs() > 1e-9);
+        let opens = wide && invertible(form_matrix(doc, dict)) && !oc.as_deref().is_some_and(|o| o.as_dict().is_some());
         self.boxes.insert(r, opens);
         opens
     }
 }
 
+/// The `N` numbers of `dict`'s `key`, an array of exactly that many (its length checked before
+/// any is read), each resolved.
+fn numbers<const N: usize>(doc: &Document, dict: &Dict, key: &[u8]) -> Option<[f64; N]> {
+    let o = doc.resolve(dict.get(key)?);
+    let a = o.as_array().filter(|a| a.len() == N)?;
+    let mut out = [0.0; N];
+    for (slot, x) in out.iter_mut().zip(a.iter()) {
+        *slot = doc.resolve(x).as_f64()?;
+    }
+    Some(out)
+}
+
+/// Form `dict`'s `/Matrix` as the renderer reads it: six numbers, or none (the identity).
+fn form_matrix(doc: &Document, dict: &Dict) -> [f64; 6] {
+    numbers::<6>(doc, dict, b"Matrix").unwrap_or([1.0, 0.0, 0.0, 1.0, 0.0, 0.0])
+}
+
 /// The smallest upright box holding form `dict`'s `/BBox` once its `/Matrix` maps it (Algorithm
-/// 8.1 step 1), if that has area: the `/BBox` must be four numbers (its length checked before any
-/// is read), a `/Matrix` that isn't six numbers is none, as the renderer reads them. A form whose
-/// box has no area shows nothing.
+/// 8.1 step 1), if that has area, as the renderer places a widget's look: the `/BBox` must be four
+/// numbers. A look whose box has no area shows nothing.
 fn form_box(doc: &Document, dict: &Dict) -> Option<[f64; 4]> {
-    let numbers = |key: &[u8], n: usize| -> Option<[f64; 6]> {
-        let o = doc.resolve(dict.get(key)?);
-        let a = o.as_array().filter(|a| a.len() == n)?;
-        let mut out = [0.0; 6];
-        for (slot, x) in out.iter_mut().zip(a.iter()) {
-            *slot = doc.resolve(x).as_f64()?;
-        }
-        Some(out)
-    };
-    let b = numbers(b"BBox", 4)?;
-    let m = numbers(b"Matrix", 6).unwrap_or([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+    let b = numbers::<4>(doc, dict, b"BBox")?;
+    let m = form_matrix(doc, dict);
     let pts = [(b[0], b[1]), (b[2], b[1]), (b[0], b[3]), (b[2], b[3])].map(|(x, y)| (m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]));
     let (x0, x1) = pts.iter().fold((f64::MAX, f64::MIN), |(a, b), p| (a.min(p.0), b.max(p.0)));
     let (y0, y1) = pts.iter().fold((f64::MAX, f64::MIN), |(a, b), p| (a.min(p.1), b.max(p.1)));
@@ -495,7 +559,8 @@ pub fn bake_paint(doc: &Document, widget: &Dict, page: Option<&pdfcraft_model::P
             if oc.as_deref().is_some_and(|o| o.as_dict().is_some()) {
                 return LookPaint::Unknown;
             }
-            looks.paint(doc, ap, stream, resources, 0, Mode::Shown).0
+            // Its text shows only through a `/Matrix` that doesn't collapse it.
+            looks.paint(doc, ap, stream, resources, 0, Ink::start(invertible(form_matrix(doc, &stream.dict)))).0
         }
         _ => LookPaint::Empty,
     }
