@@ -148,6 +148,8 @@ fn run_flatten_action(tag: &str, field: &str, annot: &str) -> (Harness<'static, 
     }
     pdf.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objs.len() + 1).as_bytes());
     std::fs::write(dir.join("form.pdf"), pdf).unwrap();
+    // A result of that name is already there: this run's is numbered.
+    std::fs::write(dir.join("out/form.pdf"), b"earlier").unwrap();
     let d = dir.clone();
     let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_eframe(move |_cc| {
         let mut app = PdfCraftApp::new();
@@ -177,14 +179,14 @@ fn run_flatten_action(tag: &str, field: &str, annot: &str) -> (Harness<'static, 
 
 /// A step's warning reaches the person running the action: a flatten step on a form with a hidden
 /// field (so no field is flattened) is counted as a file with warnings in the run's summary
-/// (which claims nothing about the file written: a later step may change it), and its note kept.
+/// (which claims nothing about the file written: a later step may change it), and its note kept,
+/// naming the file written and why the field kept the form.
 #[test]
 fn the_wizard_says_when_a_flatten_left_the_form() {
     let (mut h, dir) = run_flatten_action("flatten", "4 0 R", "4 0 R");
     // The toast counts; the wizard keeps each file's note, by step, until the next run.
     assert_eq!(h.state().toast.clone().unwrap().0, "Flat: 1 file done; 1 file had warnings (see the Action Wizard)");
-    let note =
-        "form.pdf: Flatten form fields: The form fields were not flattened: the field secret can't be baked into the page as the file stores it.";
+    let note = "form (2).pdf: Flatten form fields: The form fields were not flattened, because a field can't be baked into the page as the file stores it: secret (it is hidden).";
     assert_eq!(h.state().wizard.notes, [note]);
     assert!(h.state_mut().execute("actions.wizard"));
     h.run_steps(2);

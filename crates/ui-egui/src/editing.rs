@@ -1950,16 +1950,35 @@ pub(crate) fn notice_message(n: &pdfcraft_engine::EditNotice) -> String {
 }
 
 /// What the app says when flattening left the form's fields as they were: how many fields kept
-/// it from it, and the first few by name. Why each is in the tools' report.
+/// it from it, and the first few by name, each with why.
 pub(crate) fn fields_not_flattened_message(count: usize, fields: &[(String, pdfcraft_engine::FieldBlock)]) -> String {
-    let mut names: Vec<&str> = fields.iter().map(|(name, _)| name.as_str()).collect();
-    if count > names.len() {
-        names.push("…");
+    let mut listed: Vec<String> = fields.iter().map(|(name, why)| format!("{name} ({})", field_block_reason(*why))).collect();
+    if count > listed.len() {
+        listed.push("…".into());
     }
     let template = if count == 1 {
-        tl!("The form fields were not flattened: the field {names} can't be baked into the page as the file stores it.")
+        tl!("The form fields were not flattened, because a field can't be baked into the page as the file stores it: {fields}.")
     } else {
-        tl!("The form fields were not flattened: {count} fields can't be baked into the page as the file stores them: {names}.")
+        tl!("The form fields were not flattened, because {count} fields can't be baked into the page as the file stores them: {fields}.")
     };
-    crate::i18n::fmt(template, &[("count", &count.to_string()), ("names", &names.join(", "))])
+    crate::i18n::fmt(template, &[("count", &count.to_string()), ("fields", &listed.join("; "))])
+}
+
+/// Why a field kept a form from being flattened, in the interface's language.
+fn field_block_reason(why: pdfcraft_engine::FieldBlock) -> &'static str {
+    use pdfcraft_engine::FieldBlock;
+    match why {
+        FieldBlock::NeedAppearances => tl!("the form leaves its look to the viewer, so the stored one may not show its value"),
+        FieldBlock::Undrawn => tl!("its look shows ? for a character its font can't draw"),
+        FieldBlock::NoAppearance => tl!("it has no stored appearance that can be drawn"),
+        FieldBlock::Hidden => tl!("it is hidden"),
+        FieldBlock::OptionalContent => tl!("its layer can't be carried into the page"),
+        FieldBlock::Inline => tl!("its widget is written into the page's annotation list itself, so it can't be checked"),
+        FieldBlock::OutsidePages => tl!("its widget is on a page that wasn't chosen"),
+        FieldBlock::NoWidget => tl!("it has a value but no widget on a page to bake it into"),
+        FieldBlock::Unknown => tl!("it can't be read as a form field"),
+        FieldBlock::Left => tl!("it would still be in the form once the others were baked"),
+        FieldBlock::DynamicXfa => tl!("this dynamic form was never laid out, so it has no fields to bake"),
+        FieldBlock::Refused => tl!("a page couldn't take the baked fields"),
+    }
 }

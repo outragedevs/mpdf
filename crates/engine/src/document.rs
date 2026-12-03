@@ -151,6 +151,9 @@ pub enum FieldBlock {
     /// The form is a dynamic XFA form that was never laid out: without its XFA only placeholders
     /// would remain.
     DynamicXfa,
+    /// Baking the fields into the pages was refused (a page whose content can't take what is
+    /// drawn on top, say).
+    Refused,
 }
 
 impl std::fmt::Display for FieldBlock {
@@ -167,6 +170,7 @@ impl std::fmt::Display for FieldBlock {
             FieldBlock::Unknown => "it can't be read as a form field",
             FieldBlock::Left => "it would still be in the form once the others were baked",
             FieldBlock::DynamicXfa => "this dynamic form was never laid out, so it has no fields to bake",
+            FieldBlock::Refused => "a page couldn't take the baked fields",
         })
     }
 }

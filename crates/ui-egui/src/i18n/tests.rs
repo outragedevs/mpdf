@@ -1682,7 +1682,8 @@ fn the_fields_not_flattened_notice_is_in_german() {
     let source = include_str!("../editing.rs");
     let body = source.split("fn fields_not_flattened_message(").nth(1).expect("the message");
     let texts: Vec<&str> = body.split("tl!(").skip(1).filter_map(|call| call.split('"').nth(1)).collect();
-    assert_eq!(texts.len(), 2, "{texts:?}");
+    // Its two sentences and the reason given for each field.
+    assert_eq!(texts.len(), 14, "{texts:?}");
     for text in texts {
         assert!(LOCAL_DE.iter().any(|(english, _)| *english == text), "no German for {text:?}");
     }

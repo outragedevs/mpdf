@@ -114,14 +114,22 @@ impl PdfCraftApp {
                     s.done = i;
                 }
                 let r = pdfcraft_engine::actions::run_on(&action, &name, Arc::new(bytes), javascript, |_, _| {}).and_then(|r| {
+                    // The notes name the file written (numbered when the name was taken).
                     #[cfg(not(target_arch = "wasm32"))]
-                    write_result(&dir, &name, &r.bytes).map_err(|e| e.to_string())?;
+                    let written = write_result(&dir, &name, &r.bytes)
+                        .map_err(|e| e.to_string())?
+                        .file_name()
+                        .map_or_else(|| name.clone(), |n| n.to_string_lossy().into_owned());
                     #[cfg(target_arch = "wasm32")]
-                    crate::editing::download(&name, &r.bytes)?;
+                    let written = {
+                        crate::editing::download(&name, &r.bytes)?;
+                        name.clone()
+                    };
                     // What a step had to say about this file during the run (form fields a flatten
                     // left, say): a later step may have changed that, so it is a step's note, not a
                     // claim about the file written.
-                    notes.extend(r.notices.iter().map(|(step, n)| format!("{name}: {}: {}", tl!(step.label()), crate::editing::notice_message(n))));
+                    notes
+                        .extend(r.notices.iter().map(|(step, n)| format!("{written}: {}: {}", tl!(step.label()), crate::editing::notice_message(n))));
                     warned += usize::from(!r.notices.is_empty());
                     Ok(())
                 });

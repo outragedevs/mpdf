@@ -81,6 +81,14 @@ fn has_value(doc: &Document, widget: &Dict, off_is_none: bool) -> bool {
     true
 }
 
+/// Whether a check box or radio button widget is in its own Off state (`/AS /Off`) with its
+/// normal looks given by state (`/AP /N` a dictionary): it shows nothing when there is no Off look,
+/// by design (ISO 32000-2 §12.7.5.2.3), whatever its field's value.
+fn blank_off(doc: &Document, widget: &Dict) -> bool {
+    let normal = widget.get(b"AP").map(|ap| doc.resolve(ap)).and_then(|ap| ap.as_dict().and_then(|ap| ap.get(b"N").cloned()));
+    widget.name(b"AS") == Some(b"Off") && normal.is_some_and(|n| doc.resolve(&n).as_dict().is_some())
+}
+
 /// Algorithm 8.1: the matrix that maps the form's bounding box onto the annotation rectangle.
 fn placement(doc: &Document, form: &Dict, rect: [f64; 4]) -> Option<[f64; 6]> {
     let bbox = nums(doc, form.get(b"BBox")).filter(|b| b.len() == 4)?;
@@ -339,6 +347,8 @@ pub enum Blocker {
     /// It was still in the form or on a page once every field was baked, for a reason not named
     /// above: the form is not flattened rather than left part way.
     Left,
+    /// Baking the fields was refused (a page whose content can't take what is drawn on top, say).
+    Refused,
 }
 
 /// Where a [`Blocked`] is: an object, or an entry written into a list itself, by its position
@@ -346,7 +356,12 @@ pub enum Blocker {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum BlockedAt {
     Object(ObjRef),
-    Entry { page: Option<usize>, index: usize },
+    Entry {
+        page: Option<usize>,
+        index: usize,
+    },
+    /// The form as a whole.
+    Form,
 }
 
 /// Something that keeps [`flatten_form`] from flattening the form, and why.
@@ -408,7 +423,9 @@ pub fn flatten_form(
 ) -> Result<FormFlattened, EditError> {
     if fields {
         let mut work = doc.clone();
-        let (drawn, mut blocked) = flatten_in(&mut work, pages, Which::Comments { comments, fields: true }, Some(untrusted))?;
+        // A refusal while baking the fields keeps the form; the comments pass below says its own.
+        let (drawn, mut blocked) = flatten_in(&mut work, pages, Which::Comments { comments, fields: true }, Some(untrusted))
+            .unwrap_or_else(|_| (0, vec![Blocked { at: BlockedAt::Form, why: Blocker::Refused }]));
         let all = page_list(doc);
         for (i, page) in all.iter().enumerate().filter(|(i, _)| !pages.contains(i)) {
             let list = page.dict.get(b"Annots").map(|a| doc.resolve(a)).and_then(|a| a.as_array().cloned()).unwrap_or_default();
@@ -694,13 +711,16 @@ fn flatten_in(doc: &mut Document, pages: &[usize], which: Which, untrusted: Opti
             // stream) shows nothing anywhere, so flattening still removes it, and so does one whose
             // field has no value: there is nothing to lose (#4017).
             // Checked, a widget not drawn blocks when it has a value (an unchecked button's Off
-            // is none): it would be lost with nothing in its place.
+            // is none): it would be lost with nothing in its place. One in its own Off state whose
+            // looks are by state shows nothing by design, as the viewer draws it (an Off state may
+            // go without an appearance): it goes, its field's value shown by another.
             if !drew {
-                if check.is_some() && has_value(doc, d, true) {
+                let blank = check.is_some() && blank_off(doc, d);
+                if check.is_some() && !blank && has_value(doc, d, true) {
                     block(Blocker::NoAppearance);
                     continue;
                 }
-                let keep = appearance(doc, d).is_none() && (!widget || has_value(doc, d, false));
+                let keep = !blank && appearance(doc, d).is_none() && (!widget || has_value(doc, d, false));
                 if keep && let Some(r) = entry.as_ref() {
                     undrawn.insert(r);
                 }

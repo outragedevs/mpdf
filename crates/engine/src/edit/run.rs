@@ -1255,6 +1255,7 @@ fn run_flatten(doc: &mut pdfcraft_cos::Document, comments: bool, fields: bool, c
                 Blocker::Inline => FieldBlock::Inline,
                 Blocker::OutsidePages => FieldBlock::OutsidePages,
                 Blocker::Left => FieldBlock::Left,
+                Blocker::Refused => FieldBlock::Refused,
             };
             let label = match b.at {
                 BlockedAt::Object(r) => name(r),
@@ -1262,6 +1263,7 @@ fn run_flatten(doc: &mut pdfcraft_cos::Document, comments: bool, fields: bool, c
                     format!("entry {} of page {}'s annotations", index.saturating_add(1), p.saturating_add(1))
                 }
                 BlockedAt::Entry { page: None, index } => format!("entry {} of the form's field list", index.saturating_add(1)),
+                BlockedAt::Form => "the form".into(),
             };
             (label, why)
         });

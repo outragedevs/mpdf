@@ -5062,6 +5062,30 @@ fn a_value_with_no_look_to_bake_keeps_the_form() {
     }
 }
 
+/// A radio button in its own Off state whose looks are by state, with no Off look, shows nothing
+/// by design (as the viewer draws it): it doesn't keep the form, though its group has a value,
+/// and the chosen button is baked.
+#[test]
+fn a_radio_button_blank_when_off_doesnt_keep_the_form() {
+    let pdf = pdf_of(&[
+        "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [6 0 R] /DA (/Helv 0 Tf 0 g) /DR << /Font << /Helv 5 0 R >> >> >> >>".into(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 300 400] >>".into(),
+        "<< /Type /Page /Parent 2 0 R /Annots [7 0 R 8 0 R] >>".into(),
+        "<< /Length 0 >>\nstream\n\nendstream".into(),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".into(),
+        "<< /FT /Btn /Ff 49152 /T (lang) /V /fr /Kids [7 0 R 8 0 R] >>".into(),
+        "<< /Type /Annot /Subtype /Widget /Parent 6 0 R /AS /Off /Rect [20 360 180 380] /P 3 0 R /AP << /N << /en 9 0 R >> >> >>".into(),
+        "<< /Type /Annot /Subtype /Widget /Parent 6 0 R /AS /fr /Rect [20 330 180 350] /P 3 0 R /AP << /N << /fr 9 0 R >> >> >>".into(),
+        shown_text("FR"),
+    ]);
+    let mut s = Session::new().with_clock(|| 1_700_000_000);
+    let id = s.open("form.pdf", None, Arc::new(pdf), None).unwrap();
+    s.apply(id, Edit::Flatten { comments: false, fields: true }).unwrap();
+    let d = s.get(id).unwrap();
+    assert!(d.form.is_empty() && d.edit_notices.is_empty(), "{:?}", d.edit_notices);
+    assert_eq!(page_texts(&s, id), ["FR"], "the chosen button is baked");
+}
+
 /// A form that leaves its fields' looks to the viewer (`/NeedAppearances`) may store looks that
 /// don't show their values: one with a value keeps every field as it was, unbaked.
 #[test]

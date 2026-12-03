@@ -834,6 +834,31 @@ fn flattening_a_form_needs_every_widget_on_the_chosen_pages() {
     assert_eq!(fields.as_array().map(|a| a.len()), Some(0), "the field tree is empty");
 }
 
+/// A page that refuses the baked fields (its marked content nests too deep to add anything on
+/// top) keeps the form, as a blocker, and the comments are still flattened on the other page.
+#[test]
+fn a_refused_field_page_keeps_the_form_and_still_flattens_comments() {
+    let deep = stream("", &format!("{}{}", "/X BMC ".repeat(10_001), "EMC ".repeat(10_001)));
+    let page = stream("", " ");
+    let mut doc = build(&[
+        "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [7 0 R] >> >>",
+        "<< /Type /Pages /Kids [3 0 R 5 0 R] /Count 2 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << >> /Contents 4 0 R /Annots [7 0 R] >>",
+        &deep,
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << >> /Contents 6 0 R /Annots [8 0 R] >>",
+        &page,
+        "<< /Type /Annot /Subtype /Widget /FT /Tx /T (a) /V (x) /Rect [10 10 150 40] /AP << /N 9 0 R >> >>",
+        "<< /Type /Annot /Subtype /Square /Rect [10 10 50 50] /C [1 0 0] /AP << /N 9 0 R >> >>",
+        &stream("/Type /XObject /Subtype /Form /BBox [0 0 140 30]", "0 0 m 10 10 l S"),
+    ]);
+    let done = flatten_form(&mut doc, &[0, 1], true, true, &std::collections::HashSet::new(), false).unwrap();
+    assert_eq!(done, FormFlattened { drawn: 1, fields: false, blocked: vec![Blocked { at: BlockedAt::Form, why: Blocker::Refused }] });
+    let annots = |p: usize| {
+        pdfcraft_model::pages(&doc)[p].dict.get(b"Annots").map(|a| doc.resolve(a)).and_then(|a| a.as_array().map(|a| a.len())).unwrap_or(0)
+    };
+    assert_eq!((annots(0), annots(1)), (1, 0), "the widget stays, the comment was baked");
+}
+
 /// #1794, #5631: a reply this builder cannot draw goes with the comment it replies to, as its
 /// pop-up does. A reply of type R is not shown on the page (ISO 32000-2 Table 172), so it has no
 /// ink of its own to keep; before #5631 it stayed, the orphan of a comment that was gone. (A
