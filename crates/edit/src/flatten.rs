@@ -131,7 +131,9 @@ const RESOURCE_NAME_BYTES: usize = 1 << 20;
 /// Where [`LookCheck`] starts reading a look: the look, the object whose resources it uses (for one
 /// without its own), how deep, in what state, and on what page (whose properties a form without
 /// resources of its own, here or drawn inside it, uses).
-type Start = (ObjRef, Option<ObjRef>, usize, Ink, Option<ObjRef>);
+/// The page part is `None` for an answer that used nothing of the page, kept for every page, and
+/// `Some(page)` otherwise, `Some(None)` being a page without resources: never the same key.
+type Start = (ObjRef, Option<ObjRef>, usize, Ink, Option<Option<ObjRef>>);
 
 /// The resources a look being read finds things in, each with the object they belong to:
 /// `resources` for what it draws and the graphics states it sets (its own, or without the entry
@@ -434,7 +436,7 @@ impl LookCheck {
         let own = stream.dict.get(b"Resources").map(|o| doc.resolve(o));
         let own = own.as_deref().map(|o| o.as_dict().unwrap_or(&none));
         let page = inherited.page.map(|(_, owner)| owner);
-        let key = (r, if own.is_some() { None } else { inherited.resources.map(|(_, owner)| owner) }, depth, ink, page);
+        let key = (r, if own.is_some() { None } else { inherited.resources.map(|(_, owner)| owner) }, depth, ink, Some(page));
         // An answer that used nothing of the page is kept without it ([`LookCheck::pageless`]).
         let anywhere = (key.0, key.1, key.2, key.3, None);
         for k in [anywhere, key] {
@@ -787,7 +789,12 @@ fn form_matrix(doc: &Document, dict: &Dict) -> [f64; 6] {
 /// 8.1 step 1), as a widget's look is placed: the `/BBox` must be four numbers, and the box finite
 /// with width and height. Whether the whole placement collapses is [`placement`]'s to say.
 fn form_box(doc: &Document, dict: &Dict) -> Option<[f64; 4]> {
-    let b = renderer_box(doc, dict)?;
+    // The renderer must see width and height at its own precision; the box placed is the file's.
+    let shown = renderer_box(doc, dict)?;
+    if !((shown[2] - shown[0]).abs() > 0.0 && (shown[3] - shown[1]).abs() > 0.0) {
+        return None;
+    }
+    let b = numbers::<4>(doc, dict, b"BBox")?;
     let m = form_matrix(doc, dict);
     let pts = [(b[0], b[1]), (b[2], b[1]), (b[0], b[3]), (b[2], b[3])].map(|(x, y)| (m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]));
     let (x0, x1) = pts.iter().fold((f64::MAX, f64::MIN), |(a, b), p| (a.min(p.0), b.max(p.0)));
@@ -880,7 +887,7 @@ pub(crate) fn placement_cm(m: [f64; 6]) -> Option<String> {
 /// if the whole placement (the form's `/Matrix`, then that) is finite and invertible whatever its
 /// scale ([`invertible`]): a `/Matrix` that the mapping onto `rect` makes well conditioned again
 /// is placed; one that collapses the look isn't.
-fn placement(doc: &Document, form: &Dict, rect: [f64; 4]) -> Option<[f64; 6]> {
+pub(crate) fn placement(doc: &Document, form: &Dict, rect: [f64; 4]) -> Option<[f64; 6]> {
     // An empty appearance (e.g. replies) has no box: nothing to draw.
     let [x0, y0, x1, y1] = form_box(doc, form)?;
     let (sx, sy) = ((rect[2] - rect[0]) / (x1 - x0), (rect[3] - rect[1]) / (y1 - y0));

@@ -1446,6 +1446,50 @@ fn a_look_with_only_invisible_text_is_not_empty() {
     assert_eq!(crate::bake_paint(&doc, &widget, None, &mut crate::LookCheck::default()), crate::LookPaint::Paints { text: None });
 }
 
+/// A page without resources and an answer that used nothing of the page are different keys: a
+/// shared look drawing a form without resources (whose marked content takes the page's
+/// properties) read first on a page without resources isn't reused on a page whose properties
+/// put its text on a layer.
+#[test]
+fn a_page_without_resources_isnt_every_page() {
+    let widget = |page: usize| format!("<< /Type /Annot /Subtype /Widget /Rect [10 10 20 20] /P {page} 0 R /AP << /N 7 0 R >> >>");
+    let (w1, w2) = (widget(3), widget(4));
+    let objs = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << /Properties << /L 9 0 R >> >> >>",
+        &w1,
+        &w2,
+        &stream("/Type /XObject /Subtype /Form /BBox [0 0 10 10] /Resources << /XObject << /X 8 0 R >> >>", "/X Do"),
+        &stream("/Type /XObject /Subtype /Form /BBox [0 0 10 10]", "/Span /L BDC BT (Ada) Tj ET EMC"),
+        "<< /Type /OCG /Name (L) >>",
+    ];
+    let doc = build(&objs);
+    let pages = pdfcraft_model::pages(&doc);
+    let w = |n: u32| doc.get(ObjRef::new(n, 0)).as_dict().cloned().unwrap();
+    let mut looks = crate::LookCheck::default();
+    assert_eq!(crate::bake_paint(&doc, &w(5), pages.first(), &mut looks), crate::LookPaint::Paints { text: Some(true) });
+    assert_ne!(crate::bake_paint(&doc, &w(6), pages.get(1), &mut looks), crate::LookPaint::Paints { text: Some(true) }, "a layer on page 2");
+}
+
+/// A look is placed by the box the file gives, at its own precision: rounding it as the renderer
+/// reads it only decides whether it shows.
+#[test]
+fn a_look_is_placed_by_its_box_at_full_precision() {
+    let objs = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>",
+        &stream("/Type /XObject /Subtype /Form /BBox [100000 0 100000.02 10]", ""),
+    ];
+    let doc = build(&objs);
+    let look = doc.get(ObjRef::new(4, 0));
+    let Object::Stream(form) = &*look else { panic!("a stream") };
+    let m = crate::flatten::placement(&doc, &form.dict, [0.0, 0.0, 20.0, 10.0]).expect("placed");
+    assert!((m[0] - 20.0 / 0.02).abs() / (20.0 / 0.02) < 1e-6, "{m:?}");
+}
+
 /// A look whose bytes live in an external file (`/F`) isn't read, and isn't empty for its embedded
 /// part being empty: the file holds what it draws. The same look without `/F` is empty.
 #[test]
