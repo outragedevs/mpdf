@@ -691,9 +691,10 @@ impl Automation {
                     "background" => MarkKind::Background,
                     // Kept unadvertised so an old script learns why (why/removed-features.md).
                     "printer_marks" => {
-                        return Err(ToolError::InvalidArgs(
-                            "doc_remove_marks: kind \"printer_marks\" is not available: removing printer marks was removed from mPDF with the print-production tools; printer marks already in a file stay as page content".into(),
-                        ));
+                        return Err(ToolError::InvalidArgs(format!(
+                            "doc_remove_marks: kind \"printer_marks\" is not available: {}",
+                            crate::retired::PRINTER_MARKS_REMOVAL_REMOVED
+                        )));
                     }
                     other => return Err(ToolError::InvalidArgs(format!("unknown kind {other:?}"))),
                 };

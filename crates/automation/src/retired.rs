@@ -143,13 +143,13 @@ const REMOVED_TOOLS: &[(&str, &str)] = &[
     ("measure_info", MEASURING_REMOVED),
     ("measure_list", MEASURING_REMOVED),
     ("measure_export", MEASURING_REMOVED),
-    ("form_detect_fields", "automatic form field detection was removed from mPDF; form_add_field adds fields by hand"),
+    ("form_detect_fields", FORM_DETECTION_REMOVED),
     ("doc_fix_hairlines", PRINT_PRODUCTION_REMOVED),
     ("doc_convert_colours", PRINT_PRODUCTION_REMOVED),
     ("doc_printer_marks", PRINT_PRODUCTION_REMOVED),
     ("print_readiness", PRINT_PRODUCTION_REMOVED),
     ("print_color_profiles", "app-managed print colour was removed from mPDF; the printer manages colour"),
-    ("doc_bates_multi", "Bates numbering was removed from mPDF; doc_header_footer adds page numbers such as <<1>> or <<Page 1 of n>>"),
+    ("doc_bates_multi", BATES_REMOVED),
     ("ocr_words", OCR_REVIEW_REMOVED),
     ("ocr_review_apply", OCR_REVIEW_REMOVED),
     ("ocr_dictionary", OCR_REVIEW_REMOVED),
@@ -168,8 +168,43 @@ const PRINT_PRODUCTION_REMOVED: &str =
     "the print-production tools (fix hairlines, convert colours, printer marks, print readiness) were removed from mPDF";
 
 /// Why the OCR review tools are gone.
-const OCR_REVIEW_REMOVED: &str =
-    "reviewing and correcting recognized words (OCR Verify) was removed from mPDF; ocr_recognize recognizes text, searchable or editable (out)";
+const OCR_REVIEW_REMOVED: &str = "reviewing and correcting recognized words (OCR Verify) was removed from mPDF and has no replacement; recognizing text (ocr_recognize) is a separate operation that adds a searchable text layer to the open document";
+
+/// Why Bates numbering is gone.
+const BATES_REMOVED: &str = "Bates numbering was removed from mPDF; doc_header_footer adds page numbers such as <<1>> or <<Page 1 of n>>";
+
+/// Why automatic form field detection is gone.
+const FORM_DETECTION_REMOVED: &str = "automatic form field detection was removed from mPDF; form_add_field adds fields by hand";
+
+/// Why removing printer marks is gone.
+pub(crate) const PRINTER_MARKS_REMOVAL_REMOVED: &str =
+    "removing printer marks was removed from mPDF with the print-production tools; printer marks already in a file stay as page content";
+
+/// Command ids mPDF removed with their features (`command_run`, `command_batch`), with why.
+const REMOVED_COMMANDS: &[(&str, &str)] = &[
+    ("edit.bates", BATES_REMOVED),
+    ("export.html", "export to HTML was removed from mPDF; export.docx (doc_export_office) exports to a .docx or .rtf file"),
+    ("export.pptx", "export to PowerPoint was removed from mPDF; export.docx (doc_export_office) exports to a .docx or .rtf file"),
+    ("form.detect", FORM_DETECTION_REMOVED),
+    ("measure.area", MEASURING_REMOVED),
+    ("measure.distance", MEASURING_REMOVED),
+    ("measure.export", MEASURING_REMOVED),
+    ("measure.info", MEASURING_REMOVED),
+    ("measure.perimeter", MEASURING_REMOVED),
+    ("measure.scale", MEASURING_REMOVED),
+    ("measure.snap", MEASURING_REMOVED),
+    ("ocr.correct", OCR_REVIEW_REMOVED),
+    ("optimize.advanced", "the PDF Optimizer window was removed from mPDF; optimize.reduce (doc_optimize) still reduces file size"),
+    ("prepress.convert_colors", PRINT_PRODUCTION_REMOVED),
+    ("prepress.hairlines", PRINT_PRODUCTION_REMOVED),
+    ("prepress.marks", PRINT_PRODUCTION_REMOVED),
+    ("prepress.marks.remove", PRINTER_MARKS_REMOVAL_REMOVED),
+];
+
+/// The error for a command id mPDF removed, naming the removal; `None` for any other id.
+pub(crate) fn removed_command(id: &str) -> Option<ToolError> {
+    REMOVED_COMMANDS.iter().find(|(name, _)| *name == id).map(|(_, why)| ToolError::Failed(format!("command {id:?} is not available: {why}")))
+}
 
 /// Why `tool` is gone, if mPDF removed it.
 pub(crate) fn removed_tool(tool: &str) -> Option<&'static str> {
@@ -260,6 +295,64 @@ mod tests {
             );
         }
         assert!(matches!(super::unknown_tool("nope"), crate::ToolError::UnknownTool(t) if t == "nope"));
+    }
+
+    /// Every command id mPDF removed is named as removed, and no command or tool still has it.
+    #[test]
+    fn removed_command_ids_are_named_as_removed() {
+        let table = [
+            ("edit.bates", "Bates numbering"),
+            ("export.html", "export to HTML"),
+            ("export.pptx", "export to PowerPoint"),
+            ("form.detect", "form field detection"),
+            ("measure.area", "measuring tools"),
+            ("measure.distance", "measuring tools"),
+            ("measure.export", "measuring tools"),
+            ("measure.info", "measuring tools"),
+            ("measure.perimeter", "measuring tools"),
+            ("measure.scale", "measuring tools"),
+            ("measure.snap", "measuring tools"),
+            ("ocr.correct", "OCR Verify"),
+            ("optimize.advanced", "PDF Optimizer window"),
+            ("prepress.convert_colors", "print-production tools"),
+            ("prepress.hairlines", "print-production tools"),
+            ("prepress.marks", "print-production tools"),
+            ("prepress.marks.remove", "removing printer marks"),
+        ];
+        assert_eq!(table.len(), super::REMOVED_COMMANDS.len(), "every removed command id is tested");
+        for (id, what) in table {
+            assert!(pdfcraft_engine::commands::command(id).is_none(), "{id} is removed, so no command has it");
+            assert!(crate::tools::tool_for_command(id).is_none(), "{id} is removed, so no tool runs it");
+            let refused = super::removed_command(id);
+            assert!(
+                matches!(&refused, Some(crate::ToolError::Failed(m)) if m.starts_with(&format!("command {id:?} is not available: ")) && m.contains(what) && m.contains("removed from mPDF")),
+                "{id}: {refused:?}"
+            );
+        }
+        assert!(super::removed_command("file.open").is_none() && super::removed_command("nope").is_none());
+    }
+
+    /// A removal message points only at what mPDF still has: every tool name (`a_b`) it names
+    /// is a tool, and every command id (`a.b`) a command a tool runs.
+    #[test]
+    fn removal_messages_name_only_what_exists() {
+        let messages = super::REMOVED_TOOLS
+            .iter()
+            .chain(super::REMOVED_COMMANDS)
+            .map(|(_, why)| *why)
+            .chain(super::RETIRED.iter().map(|r| r.why))
+            .chain([super::PRINTER_MARKS_REMOVAL_REMOVED]);
+        let args: Vec<&str> = super::RETIRED.iter().map(|r| r.arg).collect();
+        for why in messages {
+            for word in why.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '.')) {
+                let word = word.trim_end_matches('.');
+                if word.contains('_') && !args.contains(&word) {
+                    assert!(crate::tools::find(word).is_some(), "{word:?} in {why:?} is no tool");
+                } else if word.contains('.') && !word.starts_with('.') {
+                    assert!(crate::tools::tool_for_command(word).is_some(), "{word:?} in {why:?} is no command a tool runs");
+                }
+            }
+        }
     }
 
     /// The built-in engine's own values pass and are left out; anything else of a removed

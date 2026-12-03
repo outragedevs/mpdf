@@ -1295,6 +1295,47 @@ fn removing_printer_marks_is_refused_as_removed() {
     assert!(matches!(&unknown, ToolError::InvalidArgs(m) if m.contains("unknown kind")), "{unknown:?}");
 }
 
+/// A saved `command_run` or `command_batch` step with a command id mPDF removed is refused naming
+/// the removal, not called an unknown id; an id that never was stays unknown.
+#[test]
+fn removed_command_ids_are_refused_as_removed() {
+    let mut a = auto(&workdir("removed-command-ids"));
+    let ids = [
+        "edit.bates",
+        "export.html",
+        "export.pptx",
+        "form.detect",
+        "measure.area",
+        "measure.distance",
+        "measure.export",
+        "measure.info",
+        "measure.perimeter",
+        "measure.scale",
+        "measure.snap",
+        "ocr.correct",
+        "optimize.advanced",
+        "prepress.convert_colors",
+        "prepress.hairlines",
+        "prepress.marks",
+        "prepress.marks.remove",
+    ];
+    for id in ids {
+        let refused = a.call("command_run", &json!({ "id": id, "params": {} })).unwrap_err();
+        assert!(
+            refused.to_string().contains(&format!("command {id:?} is not available: ")) && refused.to_string().contains("removed from mPDF"),
+            "{id}: {refused}"
+        );
+    }
+    let steps: Vec<Value> = ids.iter().map(|id| json!({ "id": id })).collect();
+    let batch = ok(&mut a, "command_batch", json!({ "steps": steps, "stop_on_error": false }));
+    assert_eq!((batch["completed"].as_u64(), batch["failed"].as_u64()), (Some(0), Some(ids.len() as u64)), "{batch}");
+    for (id, result) in ids.iter().zip(batch["results"].as_array().unwrap()) {
+        assert!(result["error"].as_str().is_some_and(|e| e.contains(&format!("command {id:?} is not available"))), "{id}: {result}");
+    }
+    let unknown = a.call("command_run", &json!({ "id": "nope.never" })).unwrap_err();
+    assert!(unknown.to_string().contains("unknown command id"), "{unknown}");
+}
+
 /// A tool mPDF removed is refused naming its removal (why/removed-features.md), not called unknown.
 #[test]
 fn removed_tools_are_refused_by_name() {
