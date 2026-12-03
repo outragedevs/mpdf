@@ -473,6 +473,12 @@ impl PdfCraftApp {
         self.notify_edit_error(&pdfcraft_engine::EditError::Create(pdfcraft_engine::CreateError::Unsupported(name.into())));
     }
 
+    /// The notice for a removed image chosen as a watermark's or background's source, which takes
+    /// a PDF page too, so the notice names PDF with the image kinds.
+    pub(crate) fn notify_removed_mark_source(&mut self, name: &str) {
+        self.notify_fmt("{name}: use a PDF, or a PNG, JPEG, TIFF or BMP image", &[("name", name)]);
+    }
+
     /// [`refuse_removed_image`](Self::refuse_removed_image) for a signature or initials image,
     /// which is a PNG or a JPEG only, so the notice names those two.
     pub(crate) fn refuse_removed_signature_image(&mut self, name: &str, bytes: &std::sync::Arc<Vec<u8>>) -> bool {

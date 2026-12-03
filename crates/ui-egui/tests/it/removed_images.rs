@@ -100,7 +100,8 @@ fn a_watermark_file_refuses_a_removed_format() {
     h.state_mut().pick_override = Some(vec![gif.to_string_lossy().into_owned()]);
     h.get_by_label("Browse…").click();
     h.run_steps(3);
-    assert_eq!(toast(&h), refusal("logo.jpg"));
+    // A mark's source may also be a PDF page, so the notice says so.
+    assert_eq!(toast(&h), "logo.jpg: use a PDF, or a PNG, JPEG, TIFF or BMP image");
     assert!(h.state().marks_draft.file.is_none(), "the letterhead chosen before is gone");
     assert!(h.get_by_role_and_label(egui::accesskit::Role::Button, "OK").accesskit_node().is_disabled());
 }

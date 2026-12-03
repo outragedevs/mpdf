@@ -430,6 +430,13 @@ fn preview(
     draw(&painter, page, s);
 }
 
+/// How the preview writes a header or footer box: its tokens without their brackets, as a page
+/// shows them, except in a box OK refuses (a Bates number token), which is written as typed, so
+/// it doesn't look as if it would be applied.
+fn preview_text(text: &str, refused: bool) -> String {
+    if refused { text.to_owned() } else { text.replace("<<", "").replace(">>", "") }
+}
+
 fn rgb32(c: [f64; 3]) -> Color32 {
     let b = |v: f64| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
     Color32::from_rgb(b(c[0]), b(c[1]), b(c[2]))
@@ -808,6 +815,7 @@ pub(crate) fn body(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: &Tokens, kind: M
     let tint =
         if kind == MarkKind::Background && !d.use_file { background_tint(d, d.backdrops.found(doc, target).flatten()) } else { Color32::WHITE };
     let hf = d.hf.clone();
+    let refused: [bool; 6] = std::array::from_fn(|k| d.hf.text.get(k).is_some_and(|text| d.bates.holds(k, text)));
     let size_h = page.1.max(1.0);
     let (wm, fit) = (d.wm.clone(), d.fit);
     let file_name = d.use_file.then(|| d.file.as_ref().map(|f| f.0.clone())).flatten();
@@ -826,7 +834,7 @@ pub(crate) fn body(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: &Tokens, kind: M
                     if text.trim().is_empty() {
                         continue;
                     }
-                    let shown = text.replace("<<", "").replace(">>", "");
+                    let shown = preview_text(text, refused.get(k).copied().unwrap_or(false));
                     let y = if k < 3 { r.top() + hf.margins[0] as f32 * s } else { r.bottom() - hf.margins[1] as f32 * s };
                     let (x, align) = match k % 3 {
                         0 => (r.left() + hf.margins[2] as f32 * s, egui::Align2::LEFT_CENTER),
@@ -951,7 +959,7 @@ pub(crate) fn body(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: &Tokens, kind: M
             let file =
                 std::fs::read(&p).ok().map(|b| (p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), std::sync::Arc::new(b)));
             if let Some(refused) = app.marks_draft.choose_file(file) {
-                app.notify_removed_image(&refused);
+                app.notify_removed_mark_source(&refused);
             }
         });
     }
@@ -1131,6 +1139,13 @@ mod tests {
         d.use_file = true;
         assert_eq!(d.choose_file(Some(("logo.png".into(), png))), None);
         assert_eq!((d.file_pages(), d.file_page_problem()), (None, None), "an image has no pages to choose");
+    }
+
+    /// The preview writes a box OK refuses as typed, not as a page would show it.
+    #[test]
+    fn a_refused_bates_token_previews_as_typed() {
+        assert_eq!(preview_text("Page <<1>> of <<n>>", false), "Page 1 of n");
+        assert_eq!(preview_text("<<Bates Number>>", true), "<<Bates Number>>");
     }
 
     /// The dialog scans a box's text for a Bates token once per text, however many frames ask:

@@ -900,6 +900,7 @@ const LOCAL_DE: &[(&str, &str)] = &[
     ),
     ("of {count}", "von {count}"),
     ("This PDF has pages 1 to {count}: choose one of them.", "Dieses PDF hat die Seiten 1 bis {count}: Wählen Sie eine davon."),
+    ("{name}: use a PDF, or a PNG, JPEG, TIFF or BMP image", "{name}: Verwenden Sie ein PDF oder ein PNG-, JPEG-, TIFF- oder BMP-Bild"),
 ];
 
 /// This fork's own translation of `s`, for a string the catalogs returned untranslated.
