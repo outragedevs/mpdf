@@ -942,3 +942,28 @@ fn every_interface_string_has_german() {
         .collect();
     assert!(missing.is_empty(), "{} strings have no German:\n{}", missing.len(), missing.join("\n"));
 }
+
+/// A wording this fork changed to say mPDF keeps the translation the catalogs have for what it
+/// said before, in German and Polish, saying mPDF there too. The signature details panel shows
+/// the signing layer's wordings through [`words`], so these are what it shows.
+#[test]
+fn a_renamed_wording_keeps_its_translation() {
+    needs_catalogs!();
+    for (now, before) in RENAMED {
+        assert!(!now.contains(ORIGINAL_NAME) && before.replace(ORIGINAL_NAME, "mPDF") == *now, "{now}");
+        for code in ["de", "pl"] {
+            let lang = Lang::from_code(code).expect("embedded");
+            let Some(catalog) = lang.i18n().get(lang.lang, "", before) else {
+                continue;
+            };
+            // The interface's own renaming isn't on under tests: the catalog's words come back.
+            assert_eq!(tr(lang, now), catalog, "{code}: {now}");
+        }
+    }
+    let pl = Lang::from_code("pl").expect("embedded");
+    set_current(pl);
+    for wording in pdfcraft_engine::sign::pdf::WORDINGS.iter().filter(|w| w.contains("mPDF")) {
+        assert_ne!(words(wording), *wording, "the Polish signature details say {wording:?} in English");
+    }
+    set_current(Lang::EN);
+}

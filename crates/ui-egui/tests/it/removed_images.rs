@@ -96,7 +96,7 @@ fn a_watermark_file_refuses_a_removed_format() {
     h.get_by_label("Browse…").click();
     h.run_steps(3);
     assert_eq!(h.state().marks_draft.file.as_ref().map(|f| f.0.as_str()), Some("letterhead.pdf"));
-    // OK waits while the letterhead's pages are counted, off the UI thread.
+    // OK waits while the letterhead is checked, off the UI thread.
     let ok_disabled = |h: &Harness<'static, PdfCraftApp>| h.get_by_role_and_label(egui::accesskit::Role::Button, "OK").accesskit_node().is_disabled();
     for _ in 0..500 {
         if !ok_disabled(&h) {
@@ -108,7 +108,8 @@ fn a_watermark_file_refuses_a_removed_format() {
     assert!(!ok_disabled(&h), "OK is ready once the pages are counted");
     h.state_mut().pick_override = Some(vec![gif.to_string_lossy().into_owned()]);
     h.get_by_label("Browse…").click();
-    h.run_steps(3);
+    // The file is checked off the UI thread; the notice comes with the answer.
+    assert!(crate::support::step_until(&mut h, |h| h.state().toast.is_some()), "the GIF was refused");
     // A mark's source may also be a PDF page, so the notice says so.
     assert_eq!(toast(&h), "logo.jpg: use a PDF, or a PNG, JPEG, TIFF or BMP image");
     assert!(h.state().marks_draft.file.is_none(), "the letterhead chosen before is gone");
@@ -192,5 +193,6 @@ fn a_pdf_with_leading_bytes_like_a_gif_is_not_refused() {
     assert!(h.state().toast.is_none(), "{:?}", h.state().toast);
     assert_eq!(h.state().marks_draft.file.as_ref().map(|f| f.0.as_str()), Some("letterhead.pdf"));
     // Read as a PDF page, so its page can be chosen: by what it is, not by a "%PDF" at its start.
-    h.get_by_label("Page number");
+    assert!(crate::support::step_until(&mut h, |h| h.query_by_label("Page number").is_some()), "checked as a PDF");
+    assert!(h.state().toast.is_none(), "{:?}", h.state().toast);
 }

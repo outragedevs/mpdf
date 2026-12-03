@@ -409,8 +409,44 @@ pub fn key_name(s: &str) -> &str {
 /// Translate an English UI string; unknown strings come back unchanged.
 pub fn tr(lang: Lang, s: &str) -> &str {
     let said = lang.i18n().t(lang.lang, s);
-    named(if said == s { local(lang, s).unwrap_or(said) } else { said })
+    if said != s {
+        return named(said);
+    }
+    if let Some(own) = local(lang, s) {
+        return named(own);
+    }
+    // A wording this fork changed to say mPDF: the catalogs' row for what it said before.
+    if let Some(before) = RENAMED.iter().find(|(now, _)| *now == s).map(|(_, before)| *before) {
+        let said = lang.i18n().t(lang.lang, before);
+        if said != before {
+            return named(said);
+        }
+    }
+    named(s)
 }
+
+/// Wordings this fork changed to say mPDF where they said PdfCraft, with what they said before,
+/// which the shared catalogs still translate. The translation then says mPDF too ([`named`]).
+const RENAMED: &[(&str, &str)] = &[
+    ("About mPDF", "About PdfCraft"),
+    ("mPDF can't check this signature yet: {}.", "PdfCraft can't check this signature yet: {}."),
+    (
+        "The certificate of {} has critical extensions mPDF does not recognize, so it is not used to vouch for {}.",
+        "The certificate of {} has critical extensions PdfCraft does not recognize, so it is not used to vouch for {}.",
+    ),
+    (
+        "The signer's certificate has critical extensions mPDF does not recognize ({}).",
+        "The signer's certificate has critical extensions PdfCraft does not recognize ({}).",
+    ),
+    (
+        "This form has too many fields, or a field name too long, for mPDF to read them all. Any signature among the rest is not listed, so the document is treated as signed.",
+        "This form has too many fields, or a field name too long, for PdfCraft to read them all. Any signature among the rest is not listed, so the document is treated as signed.",
+    ),
+    (
+        "the text recognition models are not installed (reinstall mPDF, or set PDFCRAFT_MODELS to the folder that holds them)",
+        "the text recognition models are not installed (reinstall PdfCraft, or set PDFCRAFT_MODELS to the folder that holds them)",
+    ),
+];
 
 /// The language `brand` starts in, if it names one whose catalog is embedded.
 fn starting_lang(brand: Option<&Brand>) -> Option<Lang> {
@@ -901,22 +937,13 @@ const LOCAL_DE: &[(&str, &str)] = &[
     ("of {count}", "von {count}"),
     ("This PDF has pages 1 to {count}: choose one of them.", "Dieses PDF hat die Seiten 1 bis {count}: Wählen Sie eine davon."),
     ("{name}: use a PDF, or a PNG, JPEG, TIFF or BMP image", "{name}: Verwenden Sie ein PDF oder ein PNG-, JPEG-, TIFF- oder BMP-Bild"),
-    // The engine's wordings say mPDF since the shared catalogs were written.
-    // Its wording before, still a key of the Polish catalog.
+    // A wording this fork renamed ([`RENAMED`]) in its earlier form, still a key of the Polish
+    // catalog, which the German catalog never had.
     (
         "This form has too many fields, or a field name too long, for PdfCraft to read them all. Any signature among the rest is not listed, so the document is treated as signed.",
         "Dieses Formular hat zu viele Felder oder einen zu langen Feldnamen, als dass PdfCraft alle lesen könnte. Eine Signatur unter den übrigen wird nicht aufgeführt, deshalb wird das Dokument als signiert behandelt.",
     ),
-    ("About mPDF", "Über mPDF"),
-    ("mPDF can't check this signature yet: {}.", "mPDF kann diese Signatur noch nicht prüfen: {}."),
-    (
-        "The certificate of {} has critical extensions mPDF does not recognize, so it is not used to vouch for {}.",
-        "Das Zertifikat von {} hat kritische Erweiterungen, die mPDF nicht kennt, und wird daher nicht als Bürge für {} verwendet.",
-    ),
-    (
-        "The signer's certificate has critical extensions mPDF does not recognize ({}).",
-        "Das Zertifikat des Unterzeichners hat kritische Erweiterungen, die mPDF nicht kennt ({}).",
-    ),
+    ("Checking…", "Wird geprüft…"),
 ];
 
 /// This fork's own translation of `s`, for a string the catalogs returned untranslated.

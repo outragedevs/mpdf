@@ -170,8 +170,11 @@ fn backgrounds_and_watermarks_from_a_file() {
     assert!(h.query_by(|n| n.label().as_deref() == Some("OK") && n.is_disabled()).is_some(), "OK waits for a file");
     // (Browse… opens the system picker; the test supplies the file directly.)
     h.state_mut().marks_draft.file = Some(("letterhead.pdf".into(), std::sync::Arc::new(FIXTURE.to_vec())));
-    h.run_steps(2);
-    h.get_by_label("Page number");
+    // Checked off the UI thread: the page appears, and OK waits, until the answer is in.
+    let ready = support::step_until(&mut h, |h| {
+        h.query_by_label("Page number").is_some() && h.query_by(|n| n.label().as_deref() == Some("OK") && !n.is_disabled()).is_some()
+    });
+    assert!(ready, "the letterhead was checked");
     h.get_by_label("Scale relative to target page");
     h.get_by_label("OK").click();
     h.run_steps(3);
