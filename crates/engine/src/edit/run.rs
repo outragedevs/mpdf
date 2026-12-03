@@ -1248,6 +1248,8 @@ pub(crate) fn unread_fields_within(
 thread_local! {
     /// How many entries `unread_fields` looked at on this thread.
     pub(crate) static FIELD_WALK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many blockers `run_flatten` named on this thread.
+    pub(crate) static LABELS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// The most entries `unread_fields` held waiting on this thread.
     pub(crate) static FIELD_STACK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -1409,12 +1411,16 @@ fn run_flatten(doc: &mut pdfcraft_cos::Document, comments: bool, fields: bool, c
     // doesn't know, by its object.
     let owner: std::collections::HashMap<pdfcraft_cos::ObjRef, (pdfcraft_cos::ObjRef, &str)> =
         read.iter().flat_map(|f| f.widgets.iter().map(|w| w.obj).chain(std::iter::once(f.obj)).map(move |r| (r, (f.obj, f.name.as_str())))).collect();
-    let field = |r: pdfcraft_cos::ObjRef| {
-        owner.get(&r).map_or_else(
-            || (BlockedAt::Object(r), FieldLabel::Object(r)),
+    // A blocker is counted by its field (or its own object), and named only when it is listed.
+    let key = |r: pdfcraft_cos::ObjRef| BlockedAt::Object(owner.get(&r).map_or(r, |(f, _)| *f));
+    let label = |r: pdfcraft_cos::ObjRef| {
+        #[cfg(test)]
+        LABELS.with(|c| c.set(c.get().saturating_add(1)));
+        match owner.get(&r) {
             // A field without a name is said by its object.
-            |(f, n)| (BlockedAt::Object(*f), if n.is_empty() { FieldLabel::Object(*f) } else { FieldLabel::Named((*n).to_owned()) }),
-        )
+            Some((_, n)) if !n.is_empty() => FieldLabel::Named((*n).to_owned()),
+            _ => FieldLabel::Object(r),
+        }
     };
     // What only the reader sees, decided before anything changes: what flattening does with
     // each widget, a field whose value no widget baked shows, a value with no widget on a page to
@@ -1457,36 +1463,44 @@ fn run_flatten(doc: &mut pdfcraft_cos::Document, comments: bool, fields: bool, c
                 Blocker::Unchecked => FieldBlock::Unchecked,
                 Blocker::ValueNotShown => FieldBlock::ValueNotShown,
             };
-            let (key, label) = match b.at {
-                BlockedAt::Object(r) => field(r),
-                BlockedAt::Entry { page: Some(page), index } => (b.at, FieldLabel::PageEntry { page, index }),
-                BlockedAt::Entry { page: None, index } => (b.at, FieldLabel::FormEntry { index }),
-                BlockedAt::Form => (b.at, FieldLabel::Form),
+            // What has no field is labelled here (cheaply); a field, once listed.
+            let (key, fixed) = match b.at {
+                BlockedAt::Object(r) => (key(r), None),
+                BlockedAt::Entry { page: Some(page), index } => (b.at, Some(FieldLabel::PageEntry { page, index })),
+                BlockedAt::Entry { page: None, index } => (b.at, Some(FieldLabel::FormEntry { index })),
+                BlockedAt::Form => (b.at, Some(FieldLabel::Form)),
             };
-            (key, label, why)
+            (key, fixed, why)
         });
-        let xfa = dynamic.then_some((BlockedAt::Form, FieldLabel::XfaForm, FieldBlock::DynamicXfa));
-        let unwalked = unwalked.then_some((BlockedAt::Form, FieldLabel::Form, FieldBlock::Unknown));
-        let reader = held.iter().map(|&(r, why)| {
-            let (key, label) = field(r);
-            (key, label, why)
-        });
+        let xfa = dynamic.then_some((BlockedAt::Form, Some(FieldLabel::XfaForm), FieldBlock::DynamicXfa));
+        let unwalked = unwalked.then_some((BlockedAt::Form, Some(FieldLabel::Form), FieldBlock::Unknown));
+        let reader = held.iter().map(|&(r, why)| (key(r), None, why));
         // One entry per field (its widgets and dictionaries are one), and per entry written into
         // a list itself (by its place); a field's more specific reason over "left".
         let mut at: std::collections::HashMap<BlockedAt, usize> = std::collections::HashMap::new();
-        let mut listed: Vec<(FieldLabel, FieldBlock)> = Vec::new();
-        for (key, label, why) in widgets.chain(reader).chain(xfa).chain(unwalked) {
+        let mut listed: Vec<(BlockedAt, Option<FieldLabel>, FieldBlock)> = Vec::new();
+        for (key, fixed, why) in widgets.chain(reader).chain(xfa).chain(unwalked) {
             match at.get(&key).and_then(|&i| listed.get_mut(i)) {
-                Some(entry) if entry.1 == FieldBlock::Left => entry.1 = why,
+                Some(entry) if entry.2 == FieldBlock::Left => entry.2 = why,
                 Some(_) => {}
                 None => {
                     at.insert(key, listed.len());
-                    listed.push((label, why));
+                    listed.push((key, fixed, why));
                 }
             }
         }
         let count = listed.len();
         listed.truncate(crate::FIELDS_LISTED);
+        let listed = listed
+            .into_iter()
+            .map(|(key, fixed, why)| {
+                let named = || match key {
+                    BlockedAt::Object(r) => label(r),
+                    _ => FieldLabel::Form,
+                };
+                (fixed.unwrap_or_else(named), why)
+            })
+            .collect();
         cx.fields_not_flattened = Some((count, listed));
     }
     if done.fields && shape.is_some() {

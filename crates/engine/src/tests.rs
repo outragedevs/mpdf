@@ -5623,6 +5623,52 @@ fn the_field_walk_holds_no_more_than_its_allowance() {
     assert!(held <= 100, "{held} entries waiting");
 }
 
+/// A filled text field whose stored look shows its value through a form it draws shows text: it
+/// is baked, and the form goes.
+#[test]
+fn a_filled_field_whose_look_draws_its_value_through_a_form_bakes() {
+    let inner = "BT /Helv 10 Tf 2 6 Td (Ada) Tj ET";
+    let pdf = flatten_form(
+        "",
+        "6 0 R",
+        &[
+            "<< /Type /Annot /Subtype /Widget /FT /Tx /T (name) /V (Ada) /Rect [20 360 180 380] /P 3 0 R /AP << /N 7 0 R >> >>",
+            "<< /Type /XObject /Subtype /Form /BBox [0 0 160 20] /Resources << /XObject << /Fm0 8 0 R >> >> /Length 11 >>\nstream\nq /Fm0 Do Q\nendstream",
+            &format!(
+                "<< /Type /XObject /Subtype /Form /BBox [0 0 160 20] /Resources << /Font << /Helv 5 0 R >> >> /Length {} >>\nstream\n{inner}\nendstream",
+                inner.len()
+            ),
+        ],
+    );
+    let mut s = Session::new().with_clock(|| 1_700_000_000);
+    let id = s.open("form.pdf", None, Arc::new(pdf), None).unwrap();
+    s.apply(id, Edit::Flatten { comments: false, fields: true }).unwrap();
+    let d = s.get(id).unwrap();
+    assert!(d.edit_notices.is_empty(), "{:?}", d.edit_notices);
+    assert!(d.dirty && d.form.is_empty());
+    assert_eq!(page_texts(&s, id), ["Ada"]);
+}
+
+/// Many fields keeping the form are counted by field, and only the ones listed are named.
+#[test]
+fn only_the_listed_blockers_are_named() {
+    const FIELDS: usize = 20;
+    let name = "x".repeat(200);
+    let widgets: Vec<String> = (0..FIELDS)
+        .map(|i| format!("<< /Type /Annot /Subtype /Widget /FT /Tx /T ({name}{i}) /V (v) /F 2 /Rect [20 300 180 320] /P 3 0 R /AP << /N 4 0 R >> >>"))
+        .collect();
+    let refs: Vec<String> = (0..FIELDS).map(|i| format!("{} 0 R", i + 6)).collect();
+    let pdf = flatten_form("", &refs.join(" "), &widgets.iter().map(String::as_str).collect::<Vec<_>>());
+    let mut s = Session::new().with_clock(|| 1_700_000_000);
+    let id = s.open("form.pdf", None, Arc::new(pdf), None).unwrap();
+    crate::edit::run::LABELS.with(|c| c.set(0));
+    s.apply(id, Edit::Flatten { comments: false, fields: true }).unwrap();
+    let d = s.get(id).unwrap();
+    let [EditNotice::FieldsNotFlattened { count, fields }] = d.edit_notices.as_slice() else { panic!("{:?}", d.edit_notices) };
+    assert_eq!((*count, fields.len()), (FIELDS, crate::FIELDS_LISTED));
+    assert_eq!(crate::edit::run::LABELS.with(std::cell::Cell::get), crate::FIELDS_LISTED);
+}
+
 /// The Off-state rules are a check box's or radio button's: a filled text field whose widget
 /// says `/AS /Off` and stores no look still shows its value in a viewer, so it keeps the form,
 /// its value untouched.

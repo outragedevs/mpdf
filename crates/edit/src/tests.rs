@@ -1045,6 +1045,32 @@ fn looks_past_the_limit_use_up_the_allowance() {
     }
 }
 
+/// A look reads the forms it draws: text a nested form shows counts; an image paints, whether it
+/// shows text isn't known; forms drawing each other end, not known.
+#[test]
+fn a_look_reads_the_forms_it_draws() {
+    let paint_of = |outer: &str, extra: &[&str]| {
+        let mut objs: Vec<String> = vec![
+            "<< /Type /Catalog /Pages 2 0 R >>".into(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>".into(),
+            stream("/Type /XObject /Subtype /Form /BBox [0 0 10 10] /Resources << /XObject << /X 6 0 R >> >>", outer),
+            "<< /Type /Annot /Subtype /Widget /Rect [10 10 20 20] /AP << /N 4 0 R >> >>".into(),
+        ];
+        objs.extend(extra.iter().map(|e| (*e).to_string()));
+        let doc = build(&objs.iter().map(String::as_str).collect::<Vec<_>>());
+        let widget = doc.get(ObjRef::new(5, 0)).as_dict().cloned().unwrap();
+        crate::bake_paint(&doc, &widget, &mut crate::LookCheck::default())
+    };
+    let text = stream("/Type /XObject /Subtype /Form /BBox [0 0 10 10]", "BT (Ada) Tj ET");
+    assert_eq!(paint_of("q /X Do Q", &[&text]), crate::LookPaint::Paints { text: Some(true) });
+    let image = stream("/Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8", "\u{0}");
+    assert_eq!(paint_of("q /X Do Q", &[&image]), crate::LookPaint::Paints { text: None });
+    let back = stream("/Type /XObject /Subtype /Form /BBox [0 0 10 10] /Resources << /XObject << /X 4 0 R >> >>", "/X Do");
+    assert_eq!(paint_of("/X Do", &[&back]), crate::LookPaint::Unknown, "forms drawing each other");
+    assert_eq!(paint_of("/Y Do", &[&text]), crate::LookPaint::Unknown, "a form not found");
+}
+
 /// A field tree whose `/Kids` lead back to themselves through a dictionary written into the list
 /// ends: the form is kept, with that entry said, instead of the check walking it forever.
 #[test]
