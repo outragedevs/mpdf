@@ -331,11 +331,13 @@ fn env_lang(var: impl Fn(&str) -> Option<String>) -> Option<Lang> {
     ["LC_ALL", "LC_MESSAGES", "LANG"].into_iter().find_map(|name| var(name).and_then(|v| language_override(&v)))
 }
 
-/// A named locale can override the display language. On Windows, the neutral
-/// C/POSIX locale inherited from a launcher says nothing about the user's UI language.
+/// A named locale can override the display language. The neutral C/POSIX locale (`C.UTF-8`
+/// too), often inherited from a launcher or a shell, names no language: the next source decides
+/// (the next variable, then the macOS preferred-languages list or the Windows display languages),
+/// on every system, so migrating a removed language under `LC_ALL=C` follows the user's language.
 fn language_override(tag: &str) -> Option<Lang> {
     let tag = tag.trim();
-    if cfg!(target_os = "windows") && matches!(candidates(tag).first().map(String::as_str), Some("c" | "posix")) {
+    if matches!(candidates(tag).first().map(String::as_str), Some("c" | "posix")) {
         return None;
     }
     lang_from_tag(tag)

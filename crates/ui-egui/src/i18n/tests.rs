@@ -107,10 +107,26 @@ fn locale_variables_pick_the_language_with_pdfcraft_mappings() {
     needs_catalogs!();
     assert_eq!(env_lang(env(&[("LC_MESSAGES", "pl_PL.UTF-8"), ("LANG", "en_US.UTF-8")])), Lang::from_code("pl"));
     assert_eq!(env_lang(env(&[("LC_ALL", "fr_FR.UTF-8"), ("LANG", "de_DE.UTF-8")])), Lang::from_code("de"));
-    if cfg!(not(target_os = "windows")) {
-        // Outside Windows a neutral locale means English and ends the search.
-        assert_eq!(env_lang(env(&[("LC_ALL", "C"), ("LANG", "de_DE.UTF-8")])), Some(Lang::EN));
+    // A neutral locale names no language: the next variable decides.
+    assert_eq!(env_lang(env(&[("LC_ALL", "C"), ("LANG", "de_DE.UTF-8")])), Lang::from_code("de"));
+}
+
+/// A neutral locale (`C`, `POSIX`, `C.UTF-8`) names no language on any system, so the system's
+/// own list decides, also when a removed language is migrated: not English by default.
+#[test]
+fn a_neutral_locale_leaves_the_language_to_the_system() {
+    let env = |vars: &'static [(&'static str, &'static str)]| move |name: &str| vars.iter().find(|(k, _)| *k == name).map(|(_, v)| v.to_string());
+    for tag in ["C", "C.UTF-8", "POSIX", "posix.UTF-8", "  C.UTF-8  "] {
+        assert_eq!(language_override(tag), None, "{tag}");
     }
+    assert_eq!(env_lang(env(&[("LC_ALL", "C.UTF-8")])), None);
+    assert_eq!(env_lang(env(&[("LC_ALL", "C"), ("LC_MESSAGES", "POSIX"), ("LANG", "C.UTF-8")])), None);
+    needs_catalogs!();
+    let pl = Lang::from_code("pl");
+    // `detect_os_lang`'s order: the variables, then the system list.
+    let os = || env_lang(env(&[("LC_ALL", "C")])).or_else(|| first_supported("(\n    \"pl-PL\",\n    \"en-US\"\n)\n"));
+    assert_eq!(os(), pl);
+    assert_eq!(migrate_removed("ja", os), pl.map(Lang::code), "migrated to the system's language");
 }
 
 /// The macOS preferred-languages list (`defaults read -g AppleLanguages`), the second step: the
@@ -135,7 +151,6 @@ fn windows_display_language_resolves_chinese_scripts() {
     assert_eq!(first_supported("fr-FR\r\npl-PL\r\nen-US\r\n"), Lang::from_code("pl"));
 }
 
-#[cfg(target_os = "windows")]
 #[test]
 fn neutral_locale_does_not_override_display_language() {
     needs_catalogs!();
