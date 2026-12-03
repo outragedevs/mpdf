@@ -680,7 +680,7 @@ impl LookCheck {
         }
         #[cfg(test)]
         RESOURCE_READS.with(|c| c.set(c.get().saturating_add(1)));
-        let read = |d: Option<&Dict>| d.map(|d| (font_size(doc, d), optional_group(d)));
+        let read = |d: Option<&Dict>| d.map(|d| (if hides(d) { Some(Some(false)) } else { font_size(doc, d) }, optional_group(d)));
         let found = resources.and_then(|(r, _)| entry(doc, r, category.key(), |c| c.and_then(|c| entry(doc, c, name, read))));
         let plain = match category {
             // No `/Font`: the size stays as it was. One as the renderer reads it (`[font size]`):
@@ -755,6 +755,18 @@ fn font_size(doc: &Document, state: &Dict) -> Option<Option<bool>> {
         direct => direct.as_array().and_then(|a| size_of(a)),
     };
     Some(Some(size.is_some_and(|n| n.is_finite() && n != 0.0)))
+}
+
+/// Whether graphics state `d` may make text invisible in a way this check doesn't follow: an
+/// opacity (`/ca`, `/CA`), a soft mask or a blend mode that may hide it. Text drawn after it isn't
+/// known to show.
+fn hides(d: &Dict) -> bool {
+    // An opacity other than 1 (or one that isn't a number), a soft mask other than /None, a blend
+    // mode other than /Normal (or /Compatible).
+    let opacity = |k: &[u8]| d.get(k).is_some_and(|o| o.as_f64() != Some(1.0));
+    let mask = d.get(b"SMask").is_some_and(|o| o.as_name() != Some(b"None".as_slice()));
+    let blend = d.get(b"BM").is_some_and(|o| !matches!(o.as_name(), Some(b"Normal" | b"Compatible")));
+    opacity(b"ca") || opacity(b"CA") || mask || blend
 }
 
 /// The kinds of named resources a look's check reads.
@@ -837,9 +849,15 @@ fn form_matrix(doc: &Document, dict: &Dict) -> [f64; 6] {
 /// 8.1 step 1), as a widget's look is placed: the `/BBox` must be four numbers, and the box finite
 /// with width and height. Whether the whole placement collapses is [`placement`]'s to say.
 fn form_box(doc: &Document, dict: &Dict) -> Option<[f64; 4]> {
-    // The box as the renderer keeps it (f32), which it also clips the form to: placed by the same
-    // numbers, what is baked is what the viewer shows, its size and origin alike.
-    let b = renderer_box(doc, dict)?;
+    // Placed by the box the file stores, so any reader draws the baked look as the file says; the
+    // renderer clips to the same box as f32, which must agree with it (origin and sides within
+    // 0.1% of its size), or what is baked isn't what the viewer shows and the look isn't placed.
+    let b = numbers::<4>(doc, dict, b"BBox")?;
+    let shown = renderer_box(doc, dict)?;
+    let size = (b[2] - b[0]).abs().max((b[3] - b[1]).abs());
+    if !(size > 0.0 && b.iter().zip(shown).all(|(file, kept)| (file - kept).abs() <= 1e-3 * size)) {
+        return None;
+    }
     let m = form_matrix(doc, dict);
     let pts = [(b[0], b[1]), (b[2], b[1]), (b[0], b[3]), (b[2], b[3])].map(|(x, y)| (m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]));
     let (x0, x1) = pts.iter().fold((f64::MAX, f64::MIN), |(a, b), p| (a.min(p.0), b.max(p.0)));

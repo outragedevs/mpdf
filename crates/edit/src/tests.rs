@@ -1522,11 +1522,12 @@ fn a_box_narrow_only_at_f32_is_not_placed() {
     assert_eq!(crate::bake_paint(&doc, &widget, None, &mut crate::LookCheck::default()), crate::LookPaint::Unknown);
 }
 
-/// A look is placed by its box as the renderer keeps it (`f32`), which it also clips the form to:
-/// what is baked is what the viewer shows, size and origin alike. An ordinary fractional box is
-/// placed; one that `f32` leaves without width shows nothing and isn't.
+/// A look is placed by the box the file stores, so any reader draws the baked look as the file
+/// says, where the renderer's `f32` box (which it clips to) agrees with it within 0.1% of its
+/// size: an ordinary fractional box is placed; one far from the origin that `f32` widens by a
+/// quarter, or leaves without width, isn't.
 #[test]
-fn a_look_is_placed_by_its_box_as_the_renderer_keeps_it() {
+fn a_look_is_placed_by_its_stored_box_where_f32_agrees() {
     let placed = |bbox: &str| {
         let objs = [
             "<< /Type /Catalog /Pages 2 0 R >>",
@@ -1539,14 +1540,11 @@ fn a_look_is_placed_by_its_box_as_the_renderer_keeps_it() {
         let Object::Stream(form) = &*look else { panic!("a stream") };
         crate::flatten::placement(&doc, &form.dict, [0.0, 0.0, 20.0, 10.0])
     };
-    let f32_of = |v: f64| f64::from(v as f32);
-    // [100 0 100.1 10]: placed, scaled and moved by the f32 box the renderer clips to.
     let m = placed("[100 0 100.1 10]").expect("an ordinary fractional box is placed");
-    let (x0, x1) = (f32_of(100.0), f32_of(100.1));
-    assert!((m[0] - 20.0 / (x1 - x0)).abs() < 1e-9 * m[0].abs(), "{m:?}");
-    assert!((m[4] - (0.0 - x0 * m[0])).abs() < 1e-6 * m[4].abs().max(1.0), "{m:?}");
-    // Sides that differ only beyond f32: no width where it is drawn.
-    assert_eq!(placed("[100000000 0 100000001 10]"), None);
+    assert!((m[0] - 20.0 / 0.1).abs() < 1e-6 * m[0].abs(), "the stored width: {m:?}");
+    assert!((m[4] + 100.0 * m[0]).abs() < 1e-6 * m[4].abs(), "the stored origin: {m:?}");
+    assert_eq!(placed("[1000000 0 1000000.1 10]"), None, "f32 makes it 0.125 wide");
+    assert_eq!(placed("[100000000 0 100000001 10]"), None, "f32 leaves it no width");
 }
 
 /// Following a kept reading again is charged for the names it looks up as well as its events:
@@ -1777,7 +1775,7 @@ fn a_graphics_state_sets_the_font_size_as_the_renderer_reads_it() {
             "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
             "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>",
             &stream(
-                "/Type /XObject /Subtype /Form /BBox [0 0 10 10] /Resources << /ExtGState << /G1 << /Font [6 0 R 12] >> /G2 << /CA 1 >> /G3 << /Font [6 0 R 0] >> /G4 << /Font [6 0 R] >> >> >>",
+                "/Type /XObject /Subtype /Form /BBox [0 0 10 10] /Resources << /ExtGState << /G1 << /Font [6 0 R 12] >> /G2 << /CA 1 >> /G3 << /Font [6 0 R 0] >> /G4 << /Font [6 0 R] >> /G5 << /ca 0 >> /G6 << /SMask << /S /Alpha >> >> /G7 << /BM /Multiply >> /G8 << /ca 1 /BM /Normal /SMask /None >> >> >>",
                 content,
             ),
             "<< /Type /Annot /Subtype /Widget /Rect [10 10 20 20] /AP << /N 4 0 R >> >>",
@@ -1798,6 +1796,11 @@ fn a_graphics_state_sets_the_font_size_as_the_renderer_reads_it() {
         ("BT /F1 10 Tf /G2 gs (Ada) Tj ET", text),
         ("BT /F1 0 Tf /G2 gs (Ada) Tj ET", unsure),
         ("q /G1 gs Q BT /F1 10 Tf (Ada) Tj ET", text),
+        // An opacity other than 1, a soft mask or a blend mode may hide it: not known to show.
+        ("BT /F1 10 Tf /G5 gs (Ada) Tj ET", unsure),
+        ("BT /F1 10 Tf /G6 gs (Ada) Tj ET", unsure),
+        ("BT /F1 10 Tf /G7 gs (Ada) Tj ET", unsure),
+        ("BT /F1 10 Tf /G8 gs (Ada) Tj ET", text),
     ] {
         assert_eq!(paint_of(content), paint, "{content}");
     }
