@@ -468,10 +468,18 @@ impl MarksDraft {
     /// asked for while a check runs.
     pub(crate) fn begin_frame(&mut self, ctx: &egui::Context) -> Option<FileNotice> {
         let notice = self.poll_file();
-        if self.checking_file() {
+        if self.check_in_flight() {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
         }
         notice
+    }
+
+    /// Whether the worker has the chosen file while File is the source: an answer is on its way,
+    /// so frames are asked for until it comes. A file kept while text or a colour is the source,
+    /// or an answer held for it, asks for none.
+    fn check_in_flight(&self) -> bool {
+        let Some((_, bytes)) = self.file.as_ref().filter(|_| self.use_file) else { return false };
+        matches!(&self.file_pdf.current, Some((seen, _, Check::Running)) if std::sync::Arc::ptr_eq(seen, bytes))
     }
 
     /// Take in the worker's answers (see [`Self::begin_frame`]), giving it a file set without a
@@ -519,10 +527,14 @@ impl MarksDraft {
         }
         let check = f.current.as_ref().map(|(_, _, check)| *check);
         if stopped && check == Some(Check::Running) {
-            // The worker ended without an answer: the file is let go, and the next one gets a
-            // new worker.
+            // The worker ended without an answer: the next check gets a new worker. With File the
+            // source, the file is let go and that is said; otherwise it is kept, unchecked, until
+            // File is chosen again.
             f.checker = None;
             f.current = None;
+            if !self.use_file {
+                return None;
+            }
             self.file = None;
             return Some(FileNotice::Unchecked);
         }
@@ -547,8 +559,9 @@ impl MarksDraft {
         }
     }
 
-    /// Whether the chosen file is not yet known to be usable: being checked, or refused and not
-    /// yet let go. OK waits for it.
+    /// Whether the chosen file is not yet known to be usable: being checked, not checked yet (kept
+    /// while another source was chosen), or refused and not yet let go. With File the source, OK
+    /// waits for it, and the next frame takes it further.
     pub(crate) fn checking_file(&self) -> bool {
         matches!(self.checked(), Some(None | Some(Checked::Refused)))
     }
@@ -1268,6 +1281,9 @@ fn file_source(ui: &mut egui::Ui, d: &mut MarksDraft, kind: MarkKind) -> bool {
         ui.label(d.file.as_ref().map(|f| f.0.clone()).unwrap_or_else(|| tl!("No file chosen").to_string()));
         if d.checking_file() {
             ui.label(egui::RichText::new(tl!("Checking…")).small());
+            // File may have been chosen as the source only in this frame: the next one checks a
+            // file kept unchecked, or says a refusal held for it.
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
         }
         // A PDF without pages has none to choose: that is said below.
         if d.file_is_pdf() && d.file_pages() != Some(0) {
@@ -1632,6 +1648,50 @@ mod tests {
         assert_eq!(d.checked(), Some(Some(Checked::Image)));
         assert_eq!(REOPENED.ran(), vec![7, 7], "checked once more after the running check, not once per opening");
         assert_eq!(REOPENED.most.load(std::sync::atomic::Ordering::SeqCst), 1, "never two checks at once");
+    }
+
+    /// An answer held for a file while text or a colour is the source asks for no frames, and
+    /// says nothing; File asks for frames while the worker has the file. A worker that ends
+    /// without an answer meanwhile lets nothing be said either: the file is kept, unchecked.
+    #[test]
+    fn a_file_that_is_not_the_source_asks_for_no_frames() {
+        let pending = |use_file: bool| {
+            let bytes = std::sync::Arc::new(b"GIF89a".to_vec());
+            let (tx, answers) = std::sync::mpsc::channel();
+            let checker = Checker { queue: std::sync::Arc::new(CheckQueue::default()), answers };
+            let file_pdf = FilePdf { checker: Some(checker), generation: 1, current: Some((bytes.clone(), 1, Check::Running)), ..FilePdf::default() };
+            (MarksDraft { use_file, file: Some(("logo.gif".into(), bytes)), file_pdf, ..MarksDraft::default() }, tx)
+        };
+        let ctx = egui::Context::default();
+        let frame = |d: &mut MarksDraft| {
+            let mut seen = (None, false);
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let notice = d.begin_frame(ui.ctx());
+                seen = (notice, ui.ctx().has_requested_repaint());
+            });
+            out.textures_delta.clear();
+            seen
+        };
+        // A first frame of the context asks for the next one anyway.
+        let (mut warm, _tx) = pending(false);
+        frame(&mut warm);
+
+        let (mut d, tx) = pending(true);
+        assert_eq!(frame(&mut d), (None, true), "File: frames until the answer comes");
+
+        let (mut d, tx2) = pending(false);
+        tx2.send((1, Checked::Refused)).unwrap();
+        assert_eq!(frame(&mut d), (None, false), "Text: the refusal is held, and no frames are asked for");
+        assert_eq!(frame(&mut d), (None, false));
+        assert!(d.checking_file() && d.file.is_some(), "kept for when File is chosen again");
+        d.use_file = true;
+        assert_eq!(frame(&mut d).0, Some(FileNotice::Refused("logo.gif".into())), "said once File is the source");
+
+        let (mut d, tx3) = pending(false);
+        drop(tx3);
+        assert_eq!(frame(&mut d), (None, false), "a stopped worker says nothing while Text is the source");
+        assert!(d.file.is_some() && d.file_pdf.checker.is_none(), "the file is kept for a new worker");
+        drop(tx);
     }
 
     /// A file kept in the draft while text or a colour is the source isn't checked: only once
