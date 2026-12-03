@@ -1247,6 +1247,9 @@ fn a_look_is_read_as_the_renderer_draws_it() {
     assert_eq!(paint_of("", "/Subtype /Form /BBox [0 0 0 10]"), crate::LookPaint::Unknown, "a /BBox without width");
     assert_eq!(paint_of("", "/Subtype /Form /BBox [0 10 10 10]"), crate::LookPaint::Unknown, "a /BBox without height");
     assert_eq!(paint_of("", "/Subtype /Form /BBox [0 0 10 10] /Matrix [1 0 0 0 0 0]"), crate::LookPaint::Unknown, "a /Matrix flattening it");
+    // The renderer keeps a /BBox as f32: sides that differ only beyond that have no width there.
+    assert_eq!(paint_of("", "/Subtype /Form /BBox [100000000 0 100000001 20]"), crate::LookPaint::Unknown, "no width at f32");
+    assert_eq!(paint_of("", "/Subtype /Form /BBox [0 0 1e40 10]"), crate::LookPaint::Unknown, "a side past f32");
     assert_eq!(paint_of("", "/Subtype /Form /BBox [0 0 10 10] /OC 7 0 R"), crate::LookPaint::Unknown, "optional content");
     assert_eq!(paint_of("/OC 7 0 R", "/Subtype /Form /BBox [0 0 10 10]"), crate::LookPaint::Unknown, "the look's optional content");
     assert_eq!(paint_of("", "/Subtype /PS /BBox [0 0 10 10]"), crate::LookPaint::Unknown, "another kind");
@@ -1782,6 +1785,61 @@ fn a_graphics_state_is_looked_up_once() {
     crate::flatten::RESOURCE_READS.with(|c| c.set(0));
     assert_eq!(crate::bake_paint(&doc, &widget, None, &mut crate::LookCheck::default()), crate::LookPaint::Paints { text: Some(true) });
     assert_eq!(crate::flatten::RESOURCE_READS.with(std::cell::Cell::get), 1);
+}
+
+/// What a look's graphics states tell is kept only for so many bytes of names: past that it is
+/// looked up again rather than kept, and the answer is the same.
+#[test]
+fn resource_names_are_kept_only_up_to_a_size() {
+    let objs = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>",
+        &stream(
+            "/Type /XObject /Subtype /Form /BBox [0 0 10 10] /Resources << /ExtGState << /G << /CA 1 >> >> >>",
+            &format!("{}BT /F1 10 Tf (Ada) Tj ET", "/G gs ".repeat(10)),
+        ),
+        "<< /Type /Annot /Subtype /Widget /Rect [10 10 20 20] /AP << /N 4 0 R >> >>",
+    ];
+    let doc = build(&objs);
+    let widget = doc.get(ObjRef::new(5, 0)).as_dict().cloned().unwrap();
+    let text = crate::LookPaint::Paints { text: Some(true) };
+    for (cap, reads) in [(1 << 20, 1), (0, 10)] {
+        crate::flatten::RESOURCE_READS.with(|c| c.set(0));
+        let mut looks = crate::LookCheck::default().keeping_names(cap);
+        assert_eq!(crate::bake_paint(&doc, &widget, None, &mut looks), text);
+        assert_eq!(crate::flatten::RESOURCE_READS.with(std::cell::Cell::get), reads, "kept up to {cap} bytes");
+    }
+}
+
+/// A look with resources of its own that draws no form without them uses nothing of the page:
+/// its answer is kept once for every page, so widgets on many pages sharing it cost one reading.
+#[test]
+fn a_look_using_nothing_of_the_page_is_read_once_for_all_pages() {
+    let widget = |page: usize| format!("<< /Type /Annot /Subtype /Widget /Rect [10 10 20 20] /P {page} 0 R /AP << /N 9 0 R >> >>");
+    let (w1, w2, w3) = (widget(3), widget(4), widget(5));
+    let look = stream("/Type /XObject /Subtype /Form /BBox [0 0 10 10] /Resources << >>", &"0 0 m 10 10 l S ".repeat(10));
+    let objs = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R] /Count 3 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << >> >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << >> >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << >> >>",
+        &w1,
+        &w2,
+        &w3,
+        &look,
+    ];
+    let doc = build(&objs);
+    let pages = pdfcraft_model::pages(&doc);
+    let w = |n: u32| doc.get(ObjRef::new(n, 0)).as_dict().cloned().unwrap();
+    // Exactly one reading (ten `m`, `l` and `S`, seven units each): no unit left to follow it
+    // again, so every page after the first must reuse the answer.
+    let mut looks = crate::LookCheck::within(1 << 20, 70);
+    let frame = crate::LookPaint::Paints { text: Some(false) };
+    for (n, page) in [(6, 0), (7, 1), (8, 2)] {
+        assert_eq!(crate::bake_paint(&doc, &w(n), pages.get(page), &mut looks), frame, "page {page}");
+    }
 }
 
 /// Annotations sharing a look without `/Subtype /Form` are baked from one copy of it.

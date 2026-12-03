@@ -125,6 +125,8 @@ const LOOK_VISITS: usize = 1_000_000;
 /// whether text shows isn't known. The renderer saves up to 4096 states for a page and every form drawn in it,
 /// so [`LOOK_DEPTH`] looks this deep stay below its limit: it brings back every `q`'s state.
 const LOOK_SAVES: usize = 256;
+/// How many bytes of resource names [`LookCheck`] keeps answers for, over every look of a form.
+const RESOURCE_NAME_BYTES: usize = 1 << 20;
 
 /// Where [`LookCheck`] starts reading a look: the look, the object whose resources it uses (for one
 /// without its own), how deep, in what state, and on what page (whose properties a form without
@@ -160,6 +162,15 @@ pub struct LookCheck {
     /// What each graphics state or marked-content properties a look names tells
     /// ([`LookCheck::resource`]), by the resources' owner and the name.
     resources: HashMap<(Option<ObjRef>, Category, Vec<u8>), bool>,
+    /// The bytes of names [`LookCheck::resources`] keeps; past [`RESOURCE_NAME_BYTES`] an answer
+    /// is worked out again rather than kept, so the names a form repeats can't fill the memory.
+    resource_bytes: usize,
+    /// The most bytes of names [`LookCheck::resources`] keeps ([`RESOURCE_NAME_BYTES`]).
+    resource_cap: usize,
+    /// The forms read without `/Resources` of their own: they take what they draw and their
+    /// marked content's properties from where they are drawn, which may be the page's. An answer
+    /// that depends on none of them doesn't depend on the page.
+    pageless: HashSet<ObjRef>,
     /// What each look paints, by the look, for one without `/Resources` of its own the object
     /// whose resources it then uses (the same form may draw differently for two callers), the
     /// depth it was read from (how deep its forms could still be followed) and the state it starts
@@ -373,6 +384,13 @@ impl Default for LookCheck {
 }
 
 impl LookCheck {
+    /// This check keeping answers for at most `bytes` of resource names.
+    #[cfg(test)]
+    pub(crate) fn keeping_names(mut self, bytes: usize) -> Self {
+        self.resource_cap = bytes;
+        self
+    }
+
     /// A check that decodes at most `bytes` and reads at most `ops` operators and operands in
     /// all.
     pub fn within(bytes: usize, ops: usize) -> Self {
@@ -383,6 +401,9 @@ impl LookCheck {
             scans: HashMap::new(),
             boxes: HashMap::new(),
             resources: HashMap::new(),
+            resource_bytes: 0,
+            resource_cap: RESOURCE_NAME_BYTES,
+            pageless: HashSet::new(),
             known: HashMap::new(),
             open: HashSet::new(),
         }
@@ -414,14 +435,21 @@ impl LookCheck {
         let own = own.as_deref().map(|o| o.as_dict().unwrap_or(&none));
         let page = inherited.page.map(|(_, owner)| owner);
         let key = (r, if own.is_some() { None } else { inherited.resources.map(|(_, owner)| owner) }, depth, ink, page);
-        if let Some((known, deps)) = self.known.get(&key).filter(|(_, deps)| !deps.iter().any(|d| self.open.contains(d))) {
-            return (*known, false, Some(deps.clone()));
+        // An answer that used nothing of the page is kept without it ([`LookCheck::pageless`]).
+        let anywhere = (key.0, key.1, key.2, key.3, None);
+        for k in [anywhere, key] {
+            if let Some((known, deps)) = self.known.get(&k).filter(|(_, deps)| !deps.iter().any(|d| self.open.contains(d))) {
+                return (*known, false, Some(deps.clone()));
+            }
         }
         if depth > LOOK_DEPTH {
             return (LookPaint::Unknown, false, Some(Vec::new()));
         }
         if !self.open.insert(r) {
             return (LookPaint::Unknown, true, Some(vec![r]));
+        }
+        if own.is_none() {
+            self.pageless.insert(r);
         }
         let own = own.map(|d| (d, r));
         let scope = Scope { resources: own.or(inherited.resources), properties: own.or(inherited.page), page: inherited.page };
@@ -465,6 +493,7 @@ impl LookCheck {
         let paint = walk.paint();
         self.open.remove(&r);
         if let Some(deps) = walk.deps.as_ref().filter(|_| !walk.cycle || depth == 0) {
+            let key = if deps.iter().any(|d| self.pageless.contains(d)) { key } else { anywhere };
             self.known.insert(key, (paint, deps.clone()));
         }
         (paint, walk.cycle, walk.deps)
@@ -625,7 +654,10 @@ impl LookCheck {
             Category::State => found.is_some_and(|(font, _)| !font),
             Category::Properties => !found.is_some_and(|(_, optional)| optional),
         };
-        self.resources.insert(key, plain);
+        if let Some(total) = self.resource_bytes.checked_add(name.len()).filter(|t| *t <= self.resource_cap) {
+            self.resource_bytes = total;
+            self.resources.insert(key, plain);
+        }
         plain
     }
 
@@ -661,7 +693,7 @@ impl LookCheck {
         #[cfg(test)]
         BOX_CHECKS.with(|c| c.set(c.get().saturating_add(1)));
         let oc = dict.get(b"OC").map(|o| doc.resolve(o));
-        let wide = numbers::<4>(doc, dict, b"BBox").is_some_and(|b| (b[2] - b[0]).abs() > 0.0 && (b[3] - b[1]).abs() > 0.0);
+        let wide = renderer_box(doc, dict).is_some_and(|b| (b[2] - b[0]).abs() > 0.0 && (b[3] - b[1]).abs() > 0.0);
         let opens = wide && invertible(form_matrix(doc, dict)) && !oc.as_deref().is_some_and(|o| o.as_dict().is_some());
         self.boxes.insert(r, opens);
         opens
@@ -729,6 +761,16 @@ fn numbers<const N: usize>(doc: &Document, dict: &Dict, key: &[u8]) -> Option<[f
     }
 }
 
+/// Form `dict`'s `/BBox` at the precision the renderer reads it (hayro keeps it as `f32`): each
+/// coordinate rounded to `f32`, all finite. A box whose sides differ only beyond `f32` precision
+/// has no width there, so it can't count as one that shows anything.
+fn renderer_box(doc: &Document, dict: &Dict) -> Option<[f64; 4]> {
+    // The cast is the point: f64 -> f32 rounds (and overflows to infinity) as the renderer's read.
+    #[allow(clippy::cast_possible_truncation)]
+    let b = numbers::<4>(doc, dict, b"BBox")?.map(|v| f64::from(v as f32));
+    b.iter().all(|v| v.is_finite()).then_some(b)
+}
+
 /// Form `dict`'s `/Matrix` as the renderer reads it: six numbers, or none (the identity).
 fn form_matrix(doc: &Document, dict: &Dict) -> [f64; 6] {
     numbers::<6>(doc, dict, b"Matrix").unwrap_or([1.0, 0.0, 0.0, 1.0, 0.0, 0.0])
@@ -738,7 +780,7 @@ fn form_matrix(doc: &Document, dict: &Dict) -> [f64; 6] {
 /// 8.1 step 1), as a widget's look is placed: the `/BBox` must be four numbers, and the box finite
 /// with width and height. Whether the whole placement collapses is [`placement`]'s to say.
 fn form_box(doc: &Document, dict: &Dict) -> Option<[f64; 4]> {
-    let b = numbers::<4>(doc, dict, b"BBox")?;
+    let b = renderer_box(doc, dict)?;
     let m = form_matrix(doc, dict);
     let pts = [(b[0], b[1]), (b[2], b[1]), (b[0], b[3]), (b[2], b[3])].map(|(x, y)| (m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]));
     let (x0, x1) = pts.iter().fold((f64::MAX, f64::MIN), |(a, b), p| (a.min(p.0), b.max(p.0)));
