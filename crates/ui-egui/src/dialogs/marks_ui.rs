@@ -675,9 +675,10 @@ const BOX_NAMES: [&str; 6] =
 /// The mark's colour is sRGB (written to the PDF as DeviceRGB), so it is edited as sRGB, not as
 /// linear light.
 fn color_button(ui: &mut egui::Ui, c: &mut [f64; 3]) {
-    let mut srgb = rgb32(*c);
-    if egui::color_picker::color_edit_button_srgba(ui, &mut srgb, egui::color_picker::Alpha::Opaque).changed() {
-        *c = [srgb.r(), srgb.g(), srgb.b()].map(|v| f64::from(v) / 255.0);
+    let shown = rgb32(*c);
+    let mut srgb = [shown.r(), shown.g(), shown.b()];
+    if widgets::colour_well(ui, &mut srgb, tl!("Colour")).changed() {
+        *c = srgb.map(|v| f64::from(v) / 255.0);
     }
 }
 

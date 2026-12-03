@@ -1051,9 +1051,9 @@ fn reading_colours_section(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: &Tokens,
         if let Some(params) = colors.params.as_mut() {
             ui.horizontal(|ui| {
                 let text = ctx.label_primary(ui, tl!("Text"), t);
-                changed |= ui.color_edit_button_srgb(&mut params.text).labelled_by(text.id).changed();
+                changed |= widgets::colour_well(ui, &mut params.text, tl!("Colour")).labelled_by(text.id).changed();
                 let background = ctx.label_primary(ui, tl!("Page background"), t);
-                changed |= ui.color_edit_button_srgb(&mut params.background).labelled_by(background.id).changed();
+                changed |= widgets::colour_well(ui, &mut params.background, tl!("Colour")).labelled_by(background.id).changed();
             });
             changed |= ctx.checkbox(ui, &mut params.only_black, tl!("Only change the colour of black text or line art"), t).changed();
             changed |= ctx.checkbox(ui, &mut params.line_art, tl!("Change the colour of line art as well as text"), t).changed();

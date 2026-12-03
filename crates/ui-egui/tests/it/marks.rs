@@ -669,3 +669,27 @@ fn page_range_from_one_to_one_selects_only_the_first_page() {
     assert_eq!(corner(&mut r, 0), vec![red, green, blue, 255], "page 1 has the background");
     assert_eq!(corner(&mut r, 1), vec![255, 255, 255, 255], "page 2 does not");
 }
+
+/// The colour button of Watermark, Header & Footer and Background is named in the interface
+/// language for a screen reader: egui's own name for it, "Color", is English in every language.
+/// The German name when the catalogs are embedded, the English one in every build.
+#[test]
+fn the_colour_button_is_named_in_the_interface_language() {
+    let mut h = harness();
+    let german = !support::skip_without_catalogs("the German name of the colour button");
+    if german {
+        h.state_mut().set_option("language", "de").unwrap();
+    }
+    let name = if german { "Farbe" } else { "Colour" };
+    for command in ["edit.watermark", "edit.header_footer", "edit.background"] {
+        assert!(h.state_mut().execute(command), "{command}");
+        h.run_steps(3);
+        let wells: Vec<Option<String>> =
+            h.query_all_by(|n| n.role() == egui::accesskit::Role::ColorWell).map(|n| n.accesskit_node().label().map(|l| l.to_string())).collect();
+        assert_eq!(wells, [Some(name.to_owned())], "{command}");
+        assert!(h.query_by(|n| n.label().as_deref() == Some("Color")).is_none(), "{command}: egui's English name is left");
+        h.key_press(egui::Key::Escape);
+        h.run_steps(3);
+        assert_eq!(h.state().dialog, None, "{command} closes");
+    }
+}
