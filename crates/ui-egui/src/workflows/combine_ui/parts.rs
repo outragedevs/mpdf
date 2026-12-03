@@ -36,14 +36,17 @@ fn combinable(ext: &str) -> bool {
     std::iter::once("pdf").chain(pdfcraft_engine::CONVERTIBLE).any(|c| ext.eq_ignore_ascii_case(c))
 }
 
-/// Whether Combine takes a file by what it is: a PDF (by its header or its name) or an image or
-/// text file it converts, as `Session::as_pdf` tells them apart.
-pub(super) fn takes(name: &str, bytes: &std::sync::Arc<Vec<u8>>) -> bool {
-    match pdfcraft_engine::source_kind(name, bytes) {
-        Some(_) => true,
-        // Named .pdf with no PDF header: the reader may still open it, unless its bytes are a
-        // format mPDF removed (a GIF named .pdf).
-        None => name.to_ascii_lowercase().ends_with(".pdf") && !pdfcraft_engine::removed_format(name, bytes),
+/// Whether Combine takes a file by what it is (`kind`, from [`pdfcraft_engine::file_kind`]): a
+/// PDF (by its header or its name) or an image or text file it converts, as `Session::as_pdf_of`
+/// tells them apart.
+pub(super) fn takes(name: &str, kind: pdfcraft_engine::FileKind) -> bool {
+    use pdfcraft_engine::FileKind;
+    match kind {
+        FileKind::Source(_) => true,
+        // A format mPDF removed (a GIF named .pdf, say) is refused.
+        FileKind::Removed(_) => false,
+        // Named .pdf with no PDF header: the reader may still open it.
+        FileKind::Unknown => name.to_ascii_lowercase().ends_with(".pdf"),
     }
 }
 
@@ -289,7 +292,7 @@ fn civil_from_days(days: u64) -> (i64, u32, u32) {
 mod tests {
     /// [`super::takes`] for bytes the test writes inline.
     fn takes(name: &str, bytes: &[u8]) -> bool {
-        super::takes(name, &std::sync::Arc::new(bytes.to_vec()))
+        super::takes(name, pdfcraft_engine::file_kind(name, &std::sync::Arc::new(bytes.to_vec())))
     }
 
     /// A drop takes PDFs (by header, or by name when the bytes aren't a format mPDF removed),

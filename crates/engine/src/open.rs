@@ -454,9 +454,18 @@ fn read_for_open(bytes: &Arc<Vec<u8>>, password: Option<&str>) -> Result<(DocInf
 /// runs: only [`read_for_open`], the step that decides. It tells a file with a removed image's
 /// signature from a PDF ([`crate::formats`]).
 pub(crate) fn opens_like_file_open(bytes: &Arc<Vec<u8>>) -> bool {
+    #[cfg(test)]
+    PROBES.with(|n| n.set(n.get() + 1));
     match std::panic::catch_unwind(|| read_for_open(bytes, None)) {
         Ok(Ok(_)) => true,
         Ok(Err(OpenError::NeedsPassword | OpenError::WrongPassword | OpenError::Unsupported(_))) => true,
         Ok(Err(_)) | Err(_) => false,
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many times this thread probed a file ([`opens_like_file_open`]), for tests that check
+    /// a file is classified once.
+    pub(crate) static PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }

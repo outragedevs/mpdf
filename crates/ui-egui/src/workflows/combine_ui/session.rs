@@ -251,7 +251,14 @@ impl PdfCraftApp {
     /// one undo step. A drop isn't filtered like a pick, so files of a kind Combine doesn't take
     /// are left out, and named.
     pub(crate) fn add_dropped_to_combine(&mut self, files: Vec<Incoming>) {
-        let (taken, refused): (Vec<_>, Vec<_>) = files.into_iter().partition(|f| takes(&f.name, &f.bytes));
+        // Each file is classified here, once; the answer goes with it into the list.
+        let classified = files.into_iter().map(|mut f| {
+            let kind = f.kind.unwrap_or_else(|| pdfcraft_engine::file_kind(&f.name, &f.bytes));
+            f.kind = Some(kind);
+            (f, kind)
+        });
+        let (taken, refused): (Vec<_>, Vec<_>) = classified.partition(|(f, kind)| takes(&f.name, *kind));
+        let (taken, refused): (Vec<_>, Vec<_>) = (taken.into_iter().map(|(f, _)| f).collect(), refused.into_iter().map(|(f, _)| f).collect());
         if !refused.is_empty() {
             let names: Vec<&str> = refused.iter().map(|f| f.name.as_str()).collect();
             self.notify_fmt("Not added: {names}. Combine takes PDFs, images and text files.", &[("names", &names.join(", "))]);
@@ -264,7 +271,7 @@ impl PdfCraftApp {
     /// Add files to the Combine files list, with what can be known about them up front.
     pub(crate) fn stage_combine_with(&mut self, files: Vec<Incoming>) {
         let mut added = Vec::new();
-        for Incoming { name, bytes, modified, note, open_doc } in files {
+        for Incoming { name, bytes, modified, note, open_doc, kind } in files {
             // Images and text files become PDFs as they join the list (#569): from then on they
             // are ordinary files, with pages, thumbnails and page ranges.
             // A file that can't be read joins the list all the same, with why (the Warnings
@@ -277,7 +284,11 @@ impl PdfCraftApp {
                 notes: Vec::new(),
             };
             let source = bytes.clone();
-            let (bytes, assessed) = match self.session.as_pdf(&name, &bytes) {
+            // Classified once, if a drop didn't already. This runs on the interface thread: the
+            // classification opens a file only when it starts with a removed image's signature,
+            // which is rare, so Combine gets no worker thread of its own for it.
+            let kind = kind.unwrap_or_else(|| pdfcraft_engine::file_kind(&name, &bytes));
+            let (bytes, assessed) = match self.session.as_pdf_of(&name, &bytes, kind) {
                 Ok(pdf) => {
                     let assessed = assess(&pdf, None);
                     (pdf, assessed)
@@ -448,7 +459,9 @@ impl PdfCraftApp {
             let modified = if doc.dirty { None } else { doc.path.as_ref().and_then(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok()) };
             let note = doc.dirty.then(|| tl!("Includes unsaved changes").to_string());
             let name = if doc.name.to_ascii_lowercase().ends_with(".pdf") { doc.name.clone() } else { format!("{}.pdf", doc.name) };
-            incoming.push(Incoming { name, bytes: doc.bytes.clone(), modified, note, open_doc: Some(doc.id) });
+            // An open document is a PDF: nothing to classify.
+            let kind = Some(pdfcraft_engine::FileKind::Source(pdfcraft_engine::SourceKind::Pdf));
+            incoming.push(Incoming { name, bytes: doc.bytes.clone(), modified, note, open_doc: Some(doc.id), kind });
         }
         self.stage_combine_with(incoming);
     }
@@ -475,5 +488,48 @@ impl PdfCraftApp {
             // The list stays, so the user can fix it.
             Err(e) => self.notify_fmt("Couldn't combine files: {e}", &[("e", &e.to_string())]),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn gif_prefixed_pdf(pages: usize) -> Vec<u8> {
+        let mut bytes = b"GIF89a\n".to_vec();
+        bytes.extend_from_slice(&pdfcraft_engine::Session::new().create_blank(200.0, 100.0, pages).unwrap());
+        bytes
+    }
+
+    const GIF: &[u8] = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02D\x01\x00;";
+
+    /// A drop classifies each file once and the list uses that answer: a PDF whose leading bytes
+    /// look like a GIF joins as a PDF, a GIF named .pdf is left out and named.
+    #[test]
+    fn a_drop_classifies_each_file_once_and_keeps_the_answer() {
+        let mut app = PdfCraftApp::new();
+        app.set_option("language", "en").unwrap();
+        app.add_dropped_to_combine(vec![Incoming::new("a.pdf".into(), gif_prefixed_pdf(2)), Incoming::new("b.pdf".into(), GIF.to_vec())]);
+        assert_eq!(app.combine_draft.len(), 1);
+        let a = &app.combine_draft[0];
+        assert_eq!((a.name.as_str(), a.pages, a.problem.as_deref()), ("a.pdf", 2, None));
+        assert!(app.toast.as_ref().is_some_and(|t| t.0.contains("b.pdf")), "{:?}", app.toast);
+    }
+
+    /// The list works from the kind a file arrives with, never classifying it again: bytes said
+    /// to be a PDF are read as one (and found unreadable), not refused as a GIF; without a kind
+    /// they are classified, and refused.
+    #[test]
+    fn a_known_kind_is_used_not_worked_out_again() {
+        let mut app = PdfCraftApp::new();
+        app.set_option("language", "en").unwrap();
+        let said_pdf = Incoming {
+            kind: Some(pdfcraft_engine::FileKind::Source(pdfcraft_engine::SourceKind::Pdf)),
+            ..Incoming::new("said.pdf".into(), GIF.to_vec())
+        };
+        app.stage_combine_with(vec![said_pdf, Incoming::new("plain.pdf".into(), GIF.to_vec())]);
+        let problem = |i: usize| app.combine_draft[i].problem.clone().unwrap_or_default();
+        assert!(!problem(0).contains(crate::app::unconvertible_reason()), "read as the PDF it was said to be: {}", problem(0));
+        assert!(problem(1).contains(crate::app::unconvertible_reason()), "{}", problem(1));
     }
 }

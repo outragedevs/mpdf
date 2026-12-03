@@ -463,8 +463,14 @@ impl PdfCraftApp {
         if !pdfcraft_engine::removed_image(bytes) {
             return false;
         }
-        self.notify_edit_error(&pdfcraft_engine::EditError::Create(pdfcraft_engine::CreateError::Unsupported(name.into())));
+        self.notify_removed_image(name);
         true
+    }
+
+    /// The notice [`refuse_removed_image`](Self::refuse_removed_image) gives, for a caller that
+    /// classified the file itself.
+    pub(crate) fn notify_removed_image(&mut self, name: &str) {
+        self.notify_edit_error(&pdfcraft_engine::EditError::Create(pdfcraft_engine::CreateError::Unsupported(name.into())));
     }
 
     /// [`refuse_removed_image`](Self::refuse_removed_image) for a signature or initials image,

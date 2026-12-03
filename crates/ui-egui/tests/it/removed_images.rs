@@ -181,4 +181,6 @@ fn a_pdf_with_leading_bytes_like_a_gif_is_not_refused() {
     h.run_steps(3);
     assert!(h.state().toast.is_none(), "{:?}", h.state().toast);
     assert_eq!(h.state().marks_draft.file.as_ref().map(|f| f.0.as_str()), Some("letterhead.pdf"));
+    // Read as a PDF page, so its page can be chosen: by what it is, not by a "%PDF" at its start.
+    h.get_by_label("Page number");
 }

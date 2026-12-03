@@ -417,7 +417,7 @@ impl PdfCraftApp {
             let incoming = files
                 .into_iter()
                 .zip(modified)
-                .map(|((name, bytes), modified)| crate::combine_ui::Incoming { name, bytes: Arc::new(bytes), modified, note: None, open_doc: None })
+                .map(|((name, bytes), modified)| crate::combine_ui::Incoming { modified, ..crate::combine_ui::Incoming::new(name, bytes) })
                 .collect();
             self.stage_combine_with(incoming);
         } else {

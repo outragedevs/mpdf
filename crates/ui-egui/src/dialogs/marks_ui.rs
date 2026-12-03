@@ -230,6 +230,36 @@ pub struct MarksDraft {
     /// Which header and footer boxes hold a Bates number token, kept with the text it was found
     /// in, so the dialog looks again only when a box's text changes, not every frame.
     pub(crate) bates: BatesSeen,
+    /// Whether [`Self::file`] is read as a PDF page (a page to choose) rather than an image,
+    /// worked out once per file, as placing the mark reads it ([`pdfcraft_engine::reads_as_pdf`]).
+    pub(crate) file_pdf: FilePdf,
+}
+
+/// [`MarksDraft::file_pdf`]: the file's bytes it was worked out for, and the answer. Not part of
+/// what the draft is.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct FilePdf(Option<(std::sync::Arc<Vec<u8>>, bool)>);
+
+impl PartialEq for FilePdf {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl MarksDraft {
+    /// Whether the chosen file is read as a PDF page: the answer kept for its bytes, worked out
+    /// here only for a file set without one.
+    pub(crate) fn file_is_pdf(&mut self) -> bool {
+        let Some((_, bytes)) = &self.file else { return false };
+        match &self.file_pdf.0 {
+            Some((seen, pdf)) if std::sync::Arc::ptr_eq(seen, bytes) => *pdf,
+            _ => {
+                let pdf = pdfcraft_engine::reads_as_pdf(bytes);
+                self.file_pdf = FilePdf(Some((bytes.clone(), pdf)));
+                pdf
+            }
+        }
+    }
 }
 
 /// [`MarksDraft::bates`]: for each of the six boxes, the text last looked at and whether it held
@@ -292,6 +322,7 @@ impl Default for MarksDraft {
             backdrops: BackdropCheck::default(),
             preview: None,
             bates: BatesSeen::default(),
+            file_pdf: FilePdf::default(),
         }
     }
 }
@@ -865,15 +896,22 @@ pub(crate) fn body(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: &Tokens, kind: M
             }
             let file =
                 std::fs::read(&p).ok().map(|b| (p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), std::sync::Arc::new(b)));
+            // Classified once: whether it is read as a PDF page decides both whether a file with a
+            // removed image's signature is that image, and whether a page is offered.
+            let Some((name, bytes)) = file else {
+                app.marks_draft.file = None;
+                return;
+            };
+            let pdf = pdfcraft_engine::reads_as_pdf(&bytes);
             // A refused replacement leaves no file chosen, as a file that can't be read does: the
             // previous one is not applied by mistake once the notice is gone (OK waits for a file).
-            if let Some((name, bytes)) = &file
-                && app.refuse_removed_image(name, bytes)
-            {
+            if !pdf && pdfcraft_engine::starts_like_removed_image(&bytes) {
+                app.notify_removed_image(&name);
                 app.marks_draft.file = None;
                 return;
             }
-            app.marks_draft.file = file;
+            app.marks_draft.file_pdf = FilePdf(Some((bytes.clone(), pdf)));
+            app.marks_draft.file = Some((name, bytes));
         });
     }
     (apply, cancel)
@@ -903,7 +941,7 @@ fn file_source(ui: &mut egui::Ui, d: &mut MarksDraft, kind: MarkKind) -> bool {
             browse = true;
         }
         ui.label(d.file.as_ref().map(|f| f.0.clone()).unwrap_or_else(|| tl!("No file chosen").to_string()));
-        if d.file.as_ref().is_some_and(|f| f.1.starts_with(b"%PDF")) {
+        if d.file_is_pdf() {
             ui.label(tl!("Page number"));
             ui.add(egui::DragValue::new(&mut d.file_page).range(1..=9999));
         }

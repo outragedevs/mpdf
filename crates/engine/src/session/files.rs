@@ -68,9 +68,14 @@ impl Session {
     /// `dest`'s own protection that withholds only page extraction is accepted, as pasted pages
     /// are (#5081).
     pub fn insert_source(&self, dest: DocId, name: &str, bytes: &Arc<Vec<u8>>) -> Result<(usize, Arc<Vec<u8>>), EditError> {
-        if !matches!(source_kind(name, bytes), Some(SourceKind::Pdf)) {
-            let (_, pdf) = self.convert_to_pdf(name, bytes)?;
-            return Ok((self.page_count_of(name, &pdf)?, pdf));
+        // Classified once: a file with a removed image's signature is probed at most once.
+        match crate::file_kind(name, bytes) {
+            pdfcraft_create::FileKind::Source(SourceKind::Pdf) => {}
+            pdfcraft_create::FileKind::Source(kind) => {
+                let pdf = self.convert_as(name, bytes, kind)?;
+                return Ok((self.page_count_of(name, &pdf)?, pdf));
+            }
+            pdfcraft_create::FileKind::Removed(_) | pdfcraft_create::FileKind::Unknown => return Err(EditError::Unconvertible(name.to_string())),
         }
         let src = crate::sources::open_source_into(name, bytes, self.cos(dest)?)?;
         Ok((pdfcraft_organize::page_count(&src)?, bytes.clone()))
@@ -88,12 +93,20 @@ impl Session {
     /// without a `%PDF-` header, which the reader may still open, unless its bytes are a format
     /// mPDF removed (a GIF named `.pdf`, say), which is refused as unconvertible.
     pub fn as_pdf(&self, name: &str, bytes: &Arc<Vec<u8>>) -> Result<Arc<Vec<u8>>, EditError> {
-        let pdf = match source_kind(name, bytes) {
-            Some(SourceKind::Pdf) => true,
-            Some(SourceKind::Image | SourceKind::Text) => false,
-            None => name.to_ascii_lowercase().ends_with(".pdf") && !crate::removed_format(name, bytes),
-        };
-        if pdf { Ok(bytes.clone()) } else { self.convert_to_pdf(name, bytes).map(|(_, pdf)| pdf) }
+        self.as_pdf_of(name, bytes, crate::file_kind(name, bytes))
+    }
+
+    /// [`Self::as_pdf`] for a file the caller already classified as `kind` ([`crate::file_kind`]):
+    /// nothing is classified again, so a file with a removed image's signature is probed once.
+    pub fn as_pdf_of(&self, name: &str, bytes: &Arc<Vec<u8>>, kind: pdfcraft_create::FileKind) -> Result<Arc<Vec<u8>>, EditError> {
+        use pdfcraft_create::FileKind;
+        match kind {
+            FileKind::Source(SourceKind::Pdf) => Ok(bytes.clone()),
+            FileKind::Source(kind) => self.convert_as(name, bytes, kind),
+            // Named .pdf with no header the reader looks for: the reader may still open it.
+            FileKind::Unknown if name.to_ascii_lowercase().ends_with(".pdf") => Ok(bytes.clone()),
+            FileKind::Removed(_) | FileKind::Unknown => Err(EditError::Unconvertible(name.to_string())),
+        }
     }
 
     /// Reduce File Size: Acrobat's defaults (colour and grey images above 225 ppi to 150 ppi,

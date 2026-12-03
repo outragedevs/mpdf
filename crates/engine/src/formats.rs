@@ -115,6 +115,39 @@ mod tests {
         assert_eq!(file_kind("scan.pdf", &Arc::new(pad)), FileKind::Removed(RemovedFormat::Image));
     }
 
+    /// Combine, Insert and Create classify a file once: given the answer, `as_pdf_of` doesn't
+    /// probe again, and `as_pdf`, `insert_source` and `convert_to_pdf` probe a file with a
+    /// removed image's signature exactly once.
+    #[test]
+    fn a_file_is_probed_once_along_each_path() {
+        let probes = || crate::open::PROBES.with(std::cell::Cell::get);
+        let pdf = prefixed(b"GIF89a\n", &blank());
+        let gif = arc(b"GIF89a\x01\x00\x01\x00");
+        let mut s = Session::new();
+        let dest = s.open("dest.pdf", None, Arc::new(crate::tests::fixture(1)), None).unwrap();
+        for (name, bytes) in [("scan.pdf", &pdf), ("scan.pdf", &gif)] {
+            let kind = {
+                let before = probes();
+                let kind = file_kind(name, bytes);
+                assert_eq!(probes() - before, 1, "{name}: classified with one probe");
+                kind
+            };
+            let before = probes();
+            let _ = s.as_pdf_of(name, bytes, kind);
+            assert_eq!(probes(), before, "{name}: the answer given is used, not worked out again");
+            for (path, run) in [
+                ("as_pdf", Box::new(|| drop(s.as_pdf(name, bytes))) as Box<dyn Fn()>),
+                ("insert_source", Box::new(|| drop(s.insert_source(dest, name, bytes)))),
+                ("convert_to_pdf", Box::new(|| drop(s.convert_to_pdf(name, bytes)))),
+            ] {
+                let before = probes();
+                run();
+                assert_eq!(probes() - before, 1, "{name}: {path} probes once");
+            }
+        }
+        assert!(s.as_pdf("scan.pdf", &pdf).is_ok() && s.as_pdf("scan.pdf", &gif).is_err());
+    }
+
     /// A PDF with a GIF-like prefix whose catalog names a /Pages object that isn't there: File ▸
     /// Open repairs the page tree and opens it, so it is a PDF, not refused as a GIF before the
     /// repair can run.

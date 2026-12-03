@@ -96,14 +96,15 @@ impl PdfCraftApp {
     /// Convert a non-PDF file (image, text) into a new tab. Returns `None` when `bytes` is not
     /// something Create understands (the caller then tries to open it as a PDF).
     pub(crate) fn open_converted(&mut self, name: &str, bytes: &Arc<Vec<u8>>) -> Option<Result<(), String>> {
-        use pdfcraft_engine::SourceKind;
-        if !matches!(pdfcraft_engine::source_kind(name, bytes), Some(SourceKind::Image | SourceKind::Text)) {
+        use pdfcraft_engine::{FileKind, SourceKind};
+        // Classified once: a file with a removed image's signature is probed at most once.
+        match pdfcraft_engine::file_kind(name, bytes) {
+            FileKind::Source(kind @ (SourceKind::Image | SourceKind::Text)) => Some(self.open_converted_as(name, bytes, kind)),
             // A format mPDF removed (a Word file, a GIF) is refused as Insert and Combine refuse
             // it, rather than handed to the PDF reader.
-            return pdfcraft_engine::removed_format(name, bytes).then(|| Err(crate::app::unconvertible_reason().to_string()));
+            FileKind::Removed(_) => Some(Err(crate::app::unconvertible_reason().to_string())),
+            FileKind::Source(SourceKind::Pdf) | FileKind::Unknown => None,
         }
-        let created = self.session.convert_to_pdf(name, bytes).map(|(_, pdf)| pdf);
-        Some(self.open_converted_pdf(name, created.map_err(|e| crate::app::edit_error_text(&e))))
     }
 
     /// [`Self::open_converted`] for a file already classified as an image or text file (by the
