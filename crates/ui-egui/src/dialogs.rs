@@ -1639,8 +1639,10 @@ fn dialog_about(ui: &mut egui::Ui) -> bool {
                 .small(),
             );
             ui.add_space(12.0);
-            // Plain text, as the brand terms of the original allow a modified version to say.
-            ui.label(egui::RichText::new("Based on PdfCraft by the ArtCraft team.").color(t.text_muted).small());
+            // Plain text naming the original (its licence and NOTICE ship too). The name goes in
+            // after translation, so the interface's own renaming doesn't turn it into this app's.
+            let based_on = crate::i18n::fmt(tl!("Based on {name}, an open-source PDF application."), &[("name", "PdfCraft")]);
+            ui.label(egui::RichText::new(based_on).color(t.text_muted).small());
         }
     }
     true

@@ -20,9 +20,6 @@ use crate::{PdfCraftApp, RightPanel};
 
 pub(super) mod tab_context;
 
-/// The app's name in the menus the layouts write (About, Hide, Quit).
-pub(crate) const APP_NAME: &str = "PdfCraft";
-
 /// The top bar's width after the menus: the mode tabs, the search box and the buttons.
 const ROW_AFTER_MENUS: f32 = 720.0;
 /// The narrowest the menu bar gets: one "Menu" title.
@@ -269,9 +266,10 @@ fn translate(english: &'static str) -> String {
     tl!(english).to_owned()
 }
 
-/// The layouts' own labels (About, Quit, Window…) through the app's translations.
+/// The layouts' own labels (About, Quit, Window…) through the app's translations, with the app's
+/// name as the interface shows it ([`crate::i18n::product_name`]) in About, Hide and Quit.
 pub(crate) fn layout_options() -> LayoutOptions<'static> {
-    LayoutOptions { label: &translate, ..LayoutOptions::new(APP_NAME) }
+    LayoutOptions { label: &translate, ..LayoutOptions::new(crate::i18n::product_name()) }
 }
 
 impl PdfCraftApp {

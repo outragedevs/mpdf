@@ -598,6 +598,7 @@ const LOCAL_DE: &[(&str, &str)] = &[
         "Bates numbering was removed from mPDF; use page numbers such as <<1>> or <<Page 1 of n>> instead",
         "Die Bates-Nummerierung wurde aus mPDF entfernt; verwenden Sie stattdessen Seitenzahlen wie <<1>> oder <<Page 1 of n>>",
     ),
+    ("Based on {name}, an open-source PDF application.", "Basiert auf {name}, einer Open-Source-PDF-Anwendung."),
 ];
 
 /// This fork's own translation of `s`, for a string the catalogs returned untranslated.
@@ -627,7 +628,7 @@ pub fn tr_ctx<'a>(lang: Lang, context: &str, s: &'a str) -> &'a str {
 /// A string keyed by its command id, falling back to the translation of the English `label`. Only
 /// PdfCraft's own `@id` rows count ([`own_id`]).
 pub fn tr_id<'a>(lang: Lang, id: &str, label: &'a str) -> &'a str {
-    if own_id(lang, id, label) { lang.i18n().tid(lang.lang, id, label) } else { tr(lang, label) }
+    if own_id(lang, id, label) { named(lang.i18n().tid(lang.lang, id, label)) } else { tr(lang, label) }
 }
 
 /// Whether `lang` has PdfCraft's own `@id` row for `id` ([`Lang::has_own`]: command ids are each
@@ -742,7 +743,7 @@ pub fn command_label(text: &str) -> String {
 pub fn menu_label(id: &str, label: &str) -> String {
     let lang = current();
     match own_id(lang, id, label).then(|| lang.i18n().get(lang.lang, "@id", id)).flatten() {
-        Some(translated) => translated.to_owned(),
+        Some(translated) => named(translated).to_owned(),
         None => command_label(label),
     }
 }
@@ -751,7 +752,16 @@ pub fn menu_label(id: &str, label: &str) -> String {
 /// The form is the language's CLDR category; `{n}` is written in `0`–`9` without grouping or
 /// isolate marks, as PdfCraft always has.
 pub fn trn(lang: Lang, n: u64, one: &str, other: &str) -> String {
-    lang.i18n().trn_plain(lang.lang, n, one, other)
+    branded(lang.i18n().trn_plain(lang.lang, n, one, other))
+}
+
+/// `text` (a message made at run time, such as an engine error) with the app's name in place of
+/// the original one, when [`set_brand`] gave one.
+pub fn branded(text: String) -> String {
+    match BRAND.get() {
+        Some(brand) if brand.name != ORIGINAL_NAME && text.contains(ORIGINAL_NAME) => text.replace(ORIGINAL_NAME, brand.name),
+        _ => text,
+    }
 }
 
 /// `name` lowercased with the Latin accents that occur in language names folded away, so a

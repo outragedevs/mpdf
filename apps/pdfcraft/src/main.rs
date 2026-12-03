@@ -257,7 +257,7 @@ fn main() -> eframe::Result {
     let started = Rc::new(Cell::new(false));
     let first = if choice == RendererChoice::Gl { eframe::Renderer::Glow } else { eframe::Renderer::Wgpu };
     let result = eframe::run_native(
-        "PdfCraft",
+        pdfcraft_ui_egui::i18n::product_name(),
         native_options(launch.integrated, first, launch.dithering, partial_repaint(launch.reduced_effects)),
         app_creator(
             launch.clone(),
@@ -275,7 +275,7 @@ fn main() -> eframe::Result {
             // usually still works there, so that's better than quitting.
             log::error!("the GPU renderer (wgpu) didn't start: {e}. Starting with OpenGL instead; set PDFCRAFT_RENDERER=gl to skip wgpu.");
             eframe::run_native(
-                "PdfCraft",
+                pdfcraft_ui_egui::i18n::product_name(),
                 native_options(launch.integrated, eframe::Renderer::Glow, launch.dithering, partial_repaint(launch.reduced_effects)),
                 app_creator(
                     launch,
