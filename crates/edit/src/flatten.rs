@@ -116,7 +116,9 @@ const LOOK_MAX_BYTES: usize = 1 << 20;
 pub struct LookCheck {
     bytes: usize,
     ops: usize,
-    known: HashMap<ObjRef, LookPaint>,
+    /// What each look paints, by the look and, for one without `/Resources` of its own, the
+    /// object whose resources it then uses: the same form may draw differently for two callers.
+    known: HashMap<(ObjRef, Option<ObjRef>), LookPaint>,
     /// The looks being read: a form drawing one of them again is a cycle.
     open: HashSet<ObjRef>,
 }
@@ -137,19 +139,22 @@ impl LookCheck {
         Self { bytes, ops, known: HashMap::new(), open: HashSet::new() }
     }
 
-    /// What look `r` (`stream`) paints, following the forms it draws (`Do`) through its
-    /// `/Resources` (or, without them, those of the look drawing it, `inherited`), `depth` deep: a
-    /// form's text counts as the look's; an image paints, but whether it shows text isn't known;
-    /// a form too deep, drawing itself, or not found isn't known.
-    fn paint(&mut self, doc: &Document, r: ObjRef, stream: &pdfcraft_cos::Stream, inherited: Option<&Dict>, depth: usize) -> LookPaint {
-        if let Some(&known) = self.known.get(&r) {
+    /// What look `r` (`stream`) paints, following the forms it draws (`Do`), `depth` deep, as the
+    /// renderer finds them: in its own `/Resources`, all of them, or without any of its own in those
+    /// in effect where it is drawn (`inherited`, with the object they belong to; for a widget's
+    /// look, its page's). A form's text counts as the look's; an image paints, but whether it
+    /// shows text isn't known; a form too deep, drawing itself, or not found isn't known.
+    fn paint(&mut self, doc: &Document, r: ObjRef, stream: &pdfcraft_cos::Stream, inherited: Option<(&Dict, ObjRef)>, depth: usize) -> LookPaint {
+        let own = stream.dict.get(b"Resources").map(|o| doc.resolve(o));
+        let own = own.as_deref().and_then(Object::as_dict);
+        let key = (r, if own.is_some() { None } else { inherited.map(|(_, owner)| owner) });
+        if let Some(&known) = self.known.get(&key) {
             return known;
         }
         if depth > LOOK_DEPTH || !self.open.insert(r) {
             return LookPaint::Unknown;
         }
-        let own = stream.dict.get(b"Resources").map(|o| doc.resolve(o));
-        let resources = own.as_deref().and_then(Object::as_dict).or(inherited);
+        let resources = own.map(|d| (d, r)).or(inherited);
         #[cfg(test)]
         LOOK_READS.with(|c| c.set(c.get().saturating_add(1)));
         // What the decode spent, done or not, every filter stage's output counted, is charged.
@@ -202,14 +207,14 @@ impl LookCheck {
             }
         };
         self.open.remove(&r);
-        self.known.insert(r, paint);
+        self.known.insert(key, paint);
         paint
     }
 
     /// What the XObject `name` of `resources` paints when a look draws it: a form, what it paints;
     /// an image paints, showing text or not, which isn't known; one not found isn't known.
-    fn drawn(&mut self, doc: &Document, resources: Option<&Dict>, name: Option<&[u8]>, depth: usize) -> LookPaint {
-        let xobjects = resources.and_then(|r| r.get(b"XObject")).map(|x| doc.resolve(x));
+    fn drawn(&mut self, doc: &Document, resources: Option<(&Dict, ObjRef)>, name: Option<&[u8]>, depth: usize) -> LookPaint {
+        let xobjects = resources.and_then(|(r, _)| r.get(b"XObject")).map(|x| doc.resolve(x));
         let Some(r) = name.and_then(|n| xobjects.as_deref().and_then(Object::as_dict)?.get(n)?.as_ref()) else { return LookPaint::Unknown };
         let object = doc.get(r);
         let Object::Stream(form) = &*object else { return LookPaint::Unknown };
@@ -233,16 +238,19 @@ fn shows_nothing(op: &pdfcraft_content::Op) -> bool {
 
 /// Whether baking a widget draws something: it has a stored appearance ([`baked_appearance`])
 /// that can be placed (a bounding box with area) on a `/Rect` with area, whose content paints
-/// (an operator that paints, as copying page objects tells them), as `looks` reads it. A viewer
-/// shows nothing for one that can't be placed.
-pub fn bake_paint(doc: &Document, widget: &Dict, looks: &mut LookCheck) -> LookPaint {
+/// (an operator that paints, as copying page objects tells them), as `looks` reads it, the
+/// widget's `page` giving the resources a look without its own uses. A viewer shows nothing for
+/// one that can't be placed.
+pub fn bake_paint(doc: &Document, widget: &Dict, page: Option<&pdfcraft_model::Page>, looks: &mut LookCheck) -> LookPaint {
     let rect = nums(doc, widget.get(b"Rect")).filter(|r| r.len() == 4 && (r[2] - r[0]).abs() >= 1e-9 && (r[3] - r[1]).abs() >= 1e-9);
     let Some(ap) = appearance(doc, widget) else { return LookPaint::Empty };
     let look = doc.get(ap);
     let Object::Stream(stream) = &*look else { return LookPaint::Empty };
     match rect {
         Some(r) if placement(doc, &stream.dict, [r[0].min(r[2]), r[1].min(r[3]), r[0].max(r[2]), r[1].max(r[3])]).is_some() => {
-            looks.paint(doc, ap, stream, None, 0)
+            let resources = page.and_then(|p| p.dict.get(b"Resources").map(|o| (doc.resolve(o), p.obj)));
+            let resources = resources.as_ref().and_then(|(d, owner)| d.as_dict().map(|d| (d, *owner)));
+            looks.paint(doc, ap, stream, resources, 0)
         }
         _ => LookPaint::Empty,
     }

@@ -1267,6 +1267,7 @@ fn plan_form(
     use pdfcraft_forms::FieldKind;
     let need = pdfcraft_forms::need_appearances(doc);
     let mut looks = pdfcraft_edit::LookCheck::default();
+    let pages = pdfcraft_model::pages(doc);
     let mut widgets = std::collections::HashMap::new();
     let mut held = Vec::new();
     for f in read {
@@ -1281,7 +1282,7 @@ fn plan_form(
             // state when it shows that state; any other widget shows the value.
             let state = pdfcraft_forms::shown_state(f, w);
             let shows_value = if button { chosen.is_some_and(|c| state.as_ref() == Some(c)) } else { f.value_set };
-            let plan = widget_plan(doc, f, w, need, shows_value, &mut looks);
+            let plan = widget_plan(doc, f, w, need, shows_value, (w.page.and_then(|i| pages.get(i)), &mut looks));
             shown |= plan == WidgetPlan::Bake && shows_value;
             if plan == WidgetPlan::Bake {
                 baked.extend(state.map(|s| pdfcraft_forms::name_bytes(&s)));
@@ -1300,10 +1301,11 @@ fn plan_form(
     (widgets, held)
 }
 
-/// Whether field `f`'s look must show text: a text or choice field holding some.
+/// Whether field `f`'s look must show text: a text or choice field holding a value as the file
+/// stores it (where a literal "Off" is text like any other).
 fn shows_text(f: &pdfcraft_forms::Field) -> bool {
     use pdfcraft_forms::FieldKind;
-    matches!(f.kind, FieldKind::Text | FieldKind::Combo | FieldKind::List) && f.value.iter().any(|v| !v.is_empty())
+    matches!(f.kind, FieldKind::Text | FieldKind::Combo | FieldKind::List) && f.value_set
 }
 
 /// What flattening does with widget `w` of field `f` (`need`: the form's `/NeedAppearances`;
@@ -1318,7 +1320,7 @@ fn widget_plan(
     w: &pdfcraft_forms::Widget,
     need: bool,
     shows_value: bool,
-    looks: &mut pdfcraft_edit::LookCheck,
+    (page, looks): (Option<&pdfcraft_model::Page>, &mut pdfcraft_edit::LookCheck),
 ) -> pdfcraft_edit::WidgetPlan {
     use pdfcraft_edit::{Blocker, WidgetPlan};
     let widget = doc.get(w.obj);
@@ -1333,7 +1335,8 @@ fn widget_plan(
         }
     } else {
         use pdfcraft_edit::LookPaint;
-        let baked = widget.as_dict().and_then(|d| pdfcraft_edit::baked_appearance(doc, d).map(|ap| (ap, pdfcraft_edit::bake_paint(doc, d, looks))));
+        let baked =
+            widget.as_dict().and_then(|d| pdfcraft_edit::baked_appearance(doc, d).map(|ap| (ap, pdfcraft_edit::bake_paint(doc, d, page, looks))));
         match (pdfcraft_forms::shown_appearance(doc, w), baked) {
             // A text or choice field holding text is baked only from a look that shows text.
             (Some(shown), Some((ap, LookPaint::Paints { text }))) if ap == shown => match (shows_text(f), text) {

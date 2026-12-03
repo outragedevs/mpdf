@@ -963,11 +963,11 @@ fn a_shared_look_is_read_once_and_one_past_the_allowance_is_unknown() {
     crate::flatten::LOOK_READS.with(|c| c.set(0));
     let mut looks = crate::LookCheck::default();
     for _ in 0..N {
-        assert_eq!(crate::bake_paint(&doc, &widget, &mut looks), crate::LookPaint::Paints { text: Some(false) });
+        assert_eq!(crate::bake_paint(&doc, &widget, None, &mut looks), crate::LookPaint::Paints { text: Some(false) });
     }
     assert_eq!(crate::flatten::LOOK_READS.with(std::cell::Cell::get), 1);
     let mut short = crate::LookCheck::within(1 << 20, 2);
-    assert_eq!(crate::bake_paint(&doc, &widget, &mut short), crate::LookPaint::Unknown, "two operators read, the painting one not reached");
+    assert_eq!(crate::bake_paint(&doc, &widget, None, &mut short), crate::LookPaint::Unknown, "two operators read, the painting one not reached");
 }
 
 /// A look the content parser can't read whole isn't known to paint nothing: an inline image only
@@ -987,7 +987,7 @@ fn a_look_the_parser_cant_read_whole_is_unknown() {
         ];
         let doc = build(&objs);
         let widget = doc.get(ObjRef::new(5, 0)).as_dict().cloned().unwrap();
-        let paint = crate::bake_paint(&doc, &widget, &mut crate::LookCheck::default());
+        let paint = crate::bake_paint(&doc, &widget, None, &mut crate::LookCheck::default());
         assert_eq!(paint, crate::LookPaint::Unknown, "{}", &content[..content.len().min(60)]);
     }
 }
@@ -1011,7 +1011,7 @@ fn a_look_that_shows_only_empty_text_paints_nothing() {
         ];
         let doc = build(&objs);
         let widget = doc.get(ObjRef::new(5, 0)).as_dict().cloned().unwrap();
-        assert_eq!(crate::bake_paint(&doc, &widget, &mut crate::LookCheck::default()), paint, "{content}");
+        assert_eq!(crate::bake_paint(&doc, &widget, None, &mut crate::LookCheck::default()), paint, "{content}");
     }
 }
 
@@ -1041,7 +1041,7 @@ fn looks_past_the_limit_use_up_the_allowance() {
     let mut looks = crate::LookCheck::within(3 << 20, 1_000_000);
     for n in 8..=11 {
         let w = doc.get(ObjRef::new(n, 0)).as_dict().cloned().unwrap();
-        assert_eq!(crate::bake_paint(&doc, &w, &mut looks), crate::LookPaint::Unknown, "widget {n}");
+        assert_eq!(crate::bake_paint(&doc, &w, None, &mut looks), crate::LookPaint::Unknown, "widget {n}");
     }
 }
 
@@ -1060,7 +1060,7 @@ fn a_look_reads_the_forms_it_draws() {
         objs.extend(extra.iter().map(|e| (*e).to_string()));
         let doc = build(&objs.iter().map(String::as_str).collect::<Vec<_>>());
         let widget = doc.get(ObjRef::new(5, 0)).as_dict().cloned().unwrap();
-        crate::bake_paint(&doc, &widget, &mut crate::LookCheck::default())
+        crate::bake_paint(&doc, &widget, None, &mut crate::LookCheck::default())
     };
     let text = stream("/Type /XObject /Subtype /Form /BBox [0 0 10 10]", "BT (Ada) Tj ET");
     assert_eq!(paint_of("q /X Do Q", &[&text]), crate::LookPaint::Paints { text: Some(true) });

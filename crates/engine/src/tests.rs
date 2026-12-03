@@ -5669,6 +5669,89 @@ fn only_the_listed_blockers_are_named() {
     assert_eq!(crate::edit::run::LABELS.with(std::cell::Cell::get), crate::FIELDS_LISTED);
 }
 
+/// A shared form without resources of its own draws what its caller's resources name: for one
+/// field it shows text, for the other only a frame, and that one keeps the form.
+#[test]
+fn a_shared_form_is_read_with_each_callers_resources() {
+    let frame = "0 0 1 RG 1 1 158 18 re S";
+    let text = "BT /Helv 10 Tf 2 6 Td (a) Tj ET";
+    let look = |inner: usize| {
+        format!(
+            "<< /Type /XObject /Subtype /Form /BBox [0 0 160 20] /Resources << /XObject << /N 10 0 R /T {inner} 0 R >> >> /Length 5 >>\nstream\n/N Do\nendstream"
+        )
+    };
+    let pdf = pdf_of(&[
+        "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [6 0 R 7 0 R] /DA (/Helv 0 Tf 0 g) /DR << /Font << /Helv 5 0 R >> >> >> >>".into(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 300 400] >>".into(),
+        "<< /Type /Page /Parent 2 0 R /Annots [6 0 R 7 0 R] >>".into(),
+        "<< /Length 0 >>\nstream\n\nendstream".into(),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".into(),
+        "<< /Type /Annot /Subtype /Widget /FT /Tx /T (a) /V (a) /Rect [20 360 180 380] /P 3 0 R /AP << /N 8 0 R >> >>".into(),
+        "<< /Type /Annot /Subtype /Widget /FT /Tx /T (b) /V (b) /Rect [20 330 180 350] /P 3 0 R /AP << /N 9 0 R >> >>".into(),
+        look(11),
+        look(12),
+        "<< /Type /XObject /Subtype /Form /BBox [0 0 160 20] /Length 5 >>\nstream\n/T Do\nendstream".into(),
+        format!(
+            "<< /Type /XObject /Subtype /Form /BBox [0 0 160 20] /Resources << /Font << /Helv 5 0 R >> >> /Length {} >>\nstream\n{text}\nendstream",
+            text.len()
+        ),
+        format!("<< /Type /XObject /Subtype /Form /BBox [0 0 160 20] /Length {} >>\nstream\n{frame}\nendstream", frame.len()),
+    ]);
+    let mut s = Session::new().with_clock(|| 1_700_000_000);
+    let id = s.open("form.pdf", None, Arc::new(pdf), None).unwrap();
+    s.apply(id, Edit::Flatten { comments: false, fields: true }).unwrap();
+    let d = s.get(id).unwrap();
+    assert!(!d.dirty, "nothing changed");
+    assert_eq!(d.edit_notices, [EditNotice::FieldsNotFlattened { count: 1, fields: vec![("b".into(), crate::FieldBlock::ValueNotShown)] }]);
+}
+
+/// A text field holding the text "Off" holds a value like any other: a look that only frames it
+/// doesn't show it, so it keeps the form.
+#[test]
+fn a_text_field_holding_off_needs_a_look_showing_it() {
+    let frame = "0 0 1 RG 1 1 158 18 re S";
+    let pdf = flatten_form(
+        "",
+        "6 0 R",
+        &[
+            "<< /Type /Annot /Subtype /Widget /FT /Tx /T (name) /V (Off) /Rect [20 360 180 380] /P 3 0 R /AP << /N 7 0 R >> >>",
+            &format!("<< /Type /XObject /Subtype /Form /BBox [0 0 160 20] /Length {} >>\nstream\n{frame}\nendstream", frame.len()),
+        ],
+    );
+    let mut s = Session::new().with_clock(|| 1_700_000_000);
+    let id = s.open("form.pdf", None, Arc::new(pdf), None).unwrap();
+    s.apply(id, Edit::Flatten { comments: false, fields: true }).unwrap();
+    let d = s.get(id).unwrap();
+    assert!(!d.dirty, "nothing changed");
+    assert_eq!(d.edit_notices, [EditNotice::FieldsNotFlattened { count: 1, fields: vec![("name".into(), crate::FieldBlock::ValueNotShown)] }]);
+}
+
+/// A widget's look without resources of its own draws a form its page's resources name, as the
+/// renderer does: its text is shown, so it is baked and the form goes.
+#[test]
+fn a_look_draws_a_form_its_page_names() {
+    let text = "BT /Helv 10 Tf 2 6 Td (Ada) Tj ET";
+    let pdf = pdf_of(&[
+        "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [6 0 R] /DA (/Helv 0 Tf 0 g) /DR << /Font << /Helv 5 0 R >> >> >> >>".into(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 300 400] >>".into(),
+        "<< /Type /Page /Parent 2 0 R /Resources << /XObject << /Fm 8 0 R >> >> /Annots [6 0 R] >>".into(),
+        "<< /Length 0 >>\nstream\n\nendstream".into(),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".into(),
+        "<< /Type /Annot /Subtype /Widget /FT /Tx /T (name) /V (Ada) /Rect [20 360 180 380] /P 3 0 R /AP << /N 7 0 R >> >>".into(),
+        "<< /Type /XObject /Subtype /Form /BBox [0 0 160 20] /Length 6 >>\nstream\n/Fm Do\nendstream".into(),
+        format!(
+            "<< /Type /XObject /Subtype /Form /BBox [0 0 160 20] /Resources << /Font << /Helv 5 0 R >> >> /Length {} >>\nstream\n{text}\nendstream",
+            text.len()
+        ),
+    ]);
+    let mut s = Session::new().with_clock(|| 1_700_000_000);
+    let id = s.open("form.pdf", None, Arc::new(pdf), None).unwrap();
+    s.apply(id, Edit::Flatten { comments: false, fields: true }).unwrap();
+    let d = s.get(id).unwrap();
+    assert!(d.edit_notices.is_empty(), "{:?}", d.edit_notices);
+    assert!(d.dirty && d.form.is_empty());
+}
+
 /// The Off-state rules are a check box's or radio button's: a filled text field whose widget
 /// says `/AS /Off` and stores no look still shows its value in a viewer, so it keeps the form,
 /// its value untouched.
