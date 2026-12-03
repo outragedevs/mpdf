@@ -336,3 +336,77 @@ fn the_run_summary_names_skipped_steps() {
     assert_eq!(h.state().toast.clone().unwrap().0, "Mixed: 1 file done; skipped: Detect form fields");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Runs a one-step "Flatten form fields" action from the wizard on a one-page PDF whose page
+/// holds `annot` (object 4) and whose form lists `field`; returns the harness and its folder.
+fn run_flatten_action(tag: &str, field: &str, annot: &str) -> (Harness<'static, PdfCraftApp>, std::path::PathBuf) {
+    let dir = std::env::temp_dir().join(format!("pdfcraft-actions-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("out")).unwrap();
+    let catalog = format!("<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [{field}] >> >>");
+    let page = format!("<< /Type /Page /Parent 2 0 R /Annots [{annot}] >>");
+    let objs = [
+        catalog.as_str(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 200 300] >>",
+        page.as_str(),
+        "<< /Type /Annot /Subtype /Widget /FT /Tx /T (secret) /V (x) /F 2 /Rect [20 200 180 220] /P 3 0 R >>",
+    ];
+    let mut pdf = b"%PDF-1.7\n".to_vec();
+    let mut offsets = Vec::new();
+    for (i, o) in objs.iter().enumerate() {
+        offsets.push(pdf.len());
+        pdf.extend_from_slice(format!("{} 0 obj\n{o}\nendobj\n", i + 1).as_bytes());
+    }
+    let xref = pdf.len();
+    pdf.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes());
+    for o in offsets {
+        pdf.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+    }
+    pdf.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objs.len() + 1).as_bytes());
+    std::fs::write(dir.join("form.pdf"), pdf).unwrap();
+    // A result of that name is already there: this run's is numbered.
+    std::fs::write(dir.join("out/form.pdf"), b"earlier").unwrap();
+    let d = dir.clone();
+    let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_eframe(move |_cc| {
+        let mut app = PdfCraftApp::new();
+        app.set_option("language", "en").unwrap();
+        app.run_inline = true;
+        app.export_dir_override = Some(d.join("out").to_string_lossy().into_owned());
+        app.action_files_override = Some(vec![d.join("form.pdf").to_string_lossy().into_owned()]);
+        app
+    });
+    h.run_steps(2);
+    assert!(h.state_mut().execute("actions.wizard"));
+    h.run_steps(2);
+    h.get_by_label("New Action…").click();
+    h.run_steps(2);
+    {
+        let (_, a) = h.state_mut().wizard.editing.as_mut().unwrap();
+        a.name = "Flat".into();
+        a.steps.push(Step::FlattenFields);
+    }
+    h.run_steps(3);
+    h.get_by_label("Save").click();
+    h.run_steps(3);
+    h.get_by_label("Start").click();
+    h.run_steps(3);
+    (h, dir)
+}
+
+/// A step's warning reaches the person running the action: a flatten step on a form with a hidden
+/// field (so no field is flattened) is counted as a file with warnings in the run's summary
+/// (which claims nothing about the file written: a later step may change it), and its note kept,
+/// naming the file written and why the field kept the form.
+#[test]
+fn the_wizard_says_when_a_flatten_left_the_form() {
+    let (mut h, dir) = run_flatten_action("flatten", "4 0 R", "4 0 R");
+    // The toast counts; the wizard keeps each file's note, by step, until the next run.
+    assert_eq!(h.state().toast.clone().unwrap().0, "Flat: 1 file done; 1 file had warnings (see the Action Wizard)");
+    let note = "form (2).pdf: Flatten form fields: The form fields were not flattened, because a field can't be baked into the page as the file stores it: secret (it is hidden).";
+    assert_eq!(h.state().wizard.notes, [note]);
+    assert!(h.state_mut().execute("actions.wizard"));
+    h.run_steps(2);
+    h.get_by_label("Notes from the last run");
+    h.get_by_label(note);
+    std::fs::remove_dir_all(dir).unwrap();
+}

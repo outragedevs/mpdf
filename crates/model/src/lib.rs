@@ -6,6 +6,7 @@ use pdfcraft_cos::{Dict, Document, ObjRef, Object};
 
 pub mod name_tree;
 pub mod number_tree;
+pub mod widget;
 
 /// Attributes a page inherits from its ancestors (ISO 32000-2 §7.7.3.4).
 pub const INHERITABLE: [&[u8]; 4] = [b"Resources", b"MediaBox", b"CropBox", b"Rotate"];

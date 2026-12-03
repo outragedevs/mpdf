@@ -727,18 +727,20 @@ fn walk(
             let rect = nums(doc, wd.get(b"Rect")).filter(|r| r.len() == 4).unwrap_or_else(|| vec![0.0; 4]);
             let annot_flags = wd.get(b"F").and_then(|f| doc.resolve(f).as_int()).unwrap_or(0);
             let own_ff = if w == r { 0 } else { field_flags(doc, wd).unwrap_or(0) };
-            let on_state = wd
-                .get(b"AP")
-                .map(|ap| doc.resolve(ap))
-                .and_then(|ap| ap.as_dict().and_then(|a| a.get(b"N").cloned()))
-                .and_then(|n| doc.resolve(&n).as_dict().cloned())
-                .and_then(|n| n.iter().map(|(k, _)| name_text(k)).find(|k| k != "Off"));
+            // The states are the keys of a state dictionary; one appearance stream names none (its
+            // own dictionary's keys are no states).
+            let on_state = wd.get(b"AP").map(|ap| doc.resolve(ap)).and_then(|ap| ap.as_dict().and_then(|a| a.get(b"N").cloned())).and_then(|n| {
+                match &*doc.resolve(&n) {
+                    Object::Dict(states) => states.iter().map(|(k, _)| name_text(k)).find(|k| k != "Off"),
+                    _ => None,
+                }
+            });
             Some(Widget {
                 obj: w,
                 page: page_of.get(&w).copied(),
                 rect: [rect[0].min(rect[2]), rect[1].min(rect[3]), rect[0].max(rect[2]), rect[1].max(rect[3])],
                 on_state: on_state.filter(|_| matches!(kind, FieldKind::CheckBox | FieldKind::Radio)),
-                state: wd.name(b"AS").map(name_text),
+                state: pdfcraft_model::widget::appearance_state(doc, wd).as_deref().map(name_text),
                 tab: usize::MAX,
                 locked: annot_flags & 128 != 0,
                 hidden: annot_flags & (2 | 32) != 0,
@@ -784,6 +786,14 @@ fn walk(
     let mut default = values_of(doc, inh.dv.as_ref(), &mut seen.values);
     let single = kind == FieldKind::List && ff & flags::MULTI_SELECT == 0;
     let single_value_is_array = single && inh.v.as_ref().is_some_and(|v| doc.resolve(v).as_array().is_some());
+    let on_off = matches!(kind, FieldKind::CheckBox | FieldKind::Radio);
+    let value_set = inh.v.as_ref().is_some_and(|v| match &*doc.resolve(v) {
+        Object::Null => false,
+        Object::String(s) => !s.to_text().is_empty(),
+        Object::Array(a) => !a.is_empty(),
+        Object::Name(n) if on_off => n.as_slice() != b"Off",
+        _ => true,
+    });
     if single {
         value.truncate(1);
         default.truncate(1);
@@ -806,6 +816,7 @@ fn walk(
         options,
         selected,
         single_value_is_array,
+        value_set,
         da: inh.da.clone().unwrap_or_else(|| "/Helv 0 Tf 0 g".into()),
         quadding: inh.q.unwrap_or(0),
         tooltip: d.get(b"TU").and_then(|o| text_of(&doc.resolve(o))),

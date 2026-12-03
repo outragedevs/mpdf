@@ -39,7 +39,10 @@ mod read;
 mod tab_order;
 mod values;
 
-pub use appearances::{FieldAppearanceCache, declares_pdfa, need_appearances, undrawn_fields, with_field_appearances, with_field_appearances_cached};
+pub use appearances::{
+    FieldAppearanceCache, declares_pdfa, need_appearances, shown_appearance, shown_state, undrawn_fields, viewer_look_visible, viewer_makes_look,
+    with_field_appearances, with_field_appearances_cached,
+};
 pub(crate) use read::page_refs;
 pub use read::selected_options;
 pub use read::{Fields, acroform, adopted_page_fields, fields, fields_with_adopted, form_reads_on_this_thread};
@@ -172,6 +175,11 @@ pub struct Field {
     /// ISO 32000-2 Table 233): `value` holds its first entry only, and picking that option again
     /// writes the value as one string rather than leaving the array.
     pub single_value_is_array: bool,
+    /// Whether the field's `/V` as the file stores it (inherited as this reader inherits it,
+    /// through `/Kids` as well as `/Parent`) holds something to show: a non-empty string or array,
+    /// a number, a name other than a check box's or radio button's Off. Unlike `value`, a text
+    /// field's literal "Off" counts.
+    pub value_set: bool,
     /// Default appearance string (`/DA`, inherited from the form if absent).
     pub da: String,
     /// Quadding: 0 left, 1 centred, 2 right.

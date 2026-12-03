@@ -113,6 +113,111 @@ pub enum EditNotice {
     /// said the file conforms to PDF/A or PDF/UA: each claim was written back in a packet of its
     /// own, or lost (see [`RedactionIdentification`](crate::RedactionIdentification)).
     RedactionIdentification(pdfcraft_redact::Identification),
+    /// Flattening left the form's fields as they were (its comments may still be baked): `count`
+    /// fields can't be baked from the look the file stores, the first [`FIELDS_LISTED`] named
+    /// with why. A form's fields are flattened all together or not at all.
+    FieldsNotFlattened { count: usize, fields: Vec<(FieldLabel, FieldBlock)> },
+}
+
+/// Which field [`EditNotice::FieldsNotFlattened`] names: its name as the file writes it, or, for
+/// what has none, what it is (an interface says that in its own words).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FieldLabel {
+    /// A field's full name, as the file writes it.
+    Named(String),
+    /// An object of the form that can't be read as a field.
+    Object(pdfcraft_cos::ObjRef),
+    /// An entry written into a page's annotation list itself (both 0-based).
+    PageEntry { page: usize, index: usize },
+    /// An entry written into the form's field list itself (0-based).
+    FormEntry { index: usize },
+    /// The form as a whole.
+    Form,
+    /// The form's XFA, a dynamic form.
+    XfaForm,
+}
+
+impl From<&str> for FieldLabel {
+    fn from(name: &str) -> Self {
+        FieldLabel::Named(name.to_owned())
+    }
+}
+
+impl std::fmt::Display for FieldLabel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            FieldLabel::Named(name) => f.write_str(name),
+            FieldLabel::Object(r) => write!(f, "object {}", r.num),
+            FieldLabel::PageEntry { page, index } => write!(f, "entry {} of page {}'s annotations", index.saturating_add(1), page.saturating_add(1)),
+            FieldLabel::FormEntry { index } => write!(f, "entry {} of the form's field list", index.saturating_add(1)),
+            FieldLabel::Form => f.write_str("the form"),
+            FieldLabel::XfaForm => f.write_str("the XFA form"),
+        }
+    }
+}
+
+/// How many fields [`EditNotice::FieldsNotFlattened`] names.
+pub const FIELDS_LISTED: usize = 5;
+
+/// Why a form field keeps its form from being flattened.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FieldBlock {
+    /// The form asks viewers to draw its fields (`/NeedAppearances`), so the look the file
+    /// stores may not show this field's value, and flattening draws no look of its own.
+    NeedAppearances,
+    /// Its stored look shows `?` for a character its font can't draw.
+    Undrawn,
+    /// It has a value and no stored appearance that can be drawn in its place.
+    NoAppearance,
+    /// It is hidden.
+    Hidden,
+    /// Its optional content can't be carried into the page.
+    OptionalContent,
+    /// Its widget is written into the page's annotation list itself, so it can't be checked.
+    Inline,
+    /// Its widget is on a page that wasn't chosen.
+    OutsidePages,
+    /// It has a value but no widget on a page to bake it into.
+    NoWidget,
+    /// It is in the form's field tree but can't be read as a field (a type this reader doesn't
+    /// know, say).
+    Unknown,
+    /// It was still in the form or on a page once the fields were baked, for no reason above.
+    Left,
+    /// The form is a dynamic XFA form that was never laid out: without its XFA only placeholders
+    /// would remain.
+    DynamicXfa,
+    /// Baking the fields into the pages was refused (a page whose content can't take what is
+    /// drawn on top, say).
+    Refused,
+    /// A button left blank by design in its Off state, whose field's chosen button wasn't baked.
+    Unchosen,
+    /// Its stored look couldn't be read to tell whether it draws anything.
+    Unchecked,
+    /// It holds text that its stored look doesn't show (a frame or background only, say).
+    ValueNotShown,
+}
+
+impl std::fmt::Display for FieldBlock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            FieldBlock::NeedAppearances => "the form leaves its look to the viewer, so the stored one may not show its value",
+            FieldBlock::Undrawn => "its look shows ? for a character its font can't draw",
+            FieldBlock::NoAppearance => "it has no stored appearance that can be drawn",
+            FieldBlock::Hidden => "it is hidden",
+            FieldBlock::OptionalContent => "its layer can't be carried into the page",
+            FieldBlock::Inline => "its widget is written into the page's annotation list itself, so it can't be checked",
+            FieldBlock::OutsidePages => "its widget is on a page that wasn't chosen",
+            FieldBlock::NoWidget => "it has a value but no widget on a page to bake it into",
+            FieldBlock::Unknown => "it can't be read as a form field",
+            FieldBlock::Left => "it would still be in the form once the others were baked",
+            FieldBlock::DynamicXfa => "this dynamic form was never laid out, so it has no fields to bake",
+            FieldBlock::Refused => "a page couldn't take the baked fields",
+            FieldBlock::Unchosen => "its chosen option couldn't be baked with it",
+            FieldBlock::Unchecked => "its look couldn't be checked",
+            FieldBlock::ValueNotShown => "its look doesn't show its value",
+        })
+    }
 }
 
 /// The standards whose identification `id` has as `claim`: "PDF/A", "PDF/UA" or both, joined.
@@ -142,6 +247,18 @@ impl std::fmt::Display for EditNotice {
                 )
             }
             EditNotice::RedactionElsewhere(e) => elsewhere_text(e, f),
+            EditNotice::FieldsNotFlattened { count, fields } => {
+                let n = if *count == 1 { "1 field can't".to_string() } else { format!("{count} fields can't") };
+                write!(f, "the form fields were not flattened: {n} be baked into the page from the look the file stores")?;
+                let listed: Vec<String> = fields.iter().map(|(name, why)| format!("{name} ({why})")).collect();
+                if !listed.is_empty() {
+                    write!(f, ": {}", listed.join("; "))?;
+                }
+                match count.saturating_sub(fields.len()) {
+                    0 => Ok(()),
+                    more => write!(f, "; and {more} more"),
+                }
+            }
             EditNotice::RedactionIdentification(id) => {
                 use pdfcraft_redact::Claim;
                 write!(f, "the document's XMP metadata held the redacted text and was removed")?;

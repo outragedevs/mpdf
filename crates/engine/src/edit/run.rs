@@ -246,6 +246,11 @@ pub(crate) struct EditCtx {
     pub(crate) xfa_ran_away: bool,
     /// An XFA enter or exit event whose scripts changed nothing: no edit to keep.
     pub(crate) xfa_unchanged: bool,
+    /// Form fields that kept a flatten from flattening the form (how many, and the first few by
+    /// name with why), for the edit's notices.
+    pub(crate) fields_not_flattened: Option<(usize, Vec<(crate::FieldLabel, crate::FieldBlock)>)>,
+    /// No flatten of the edit changed a field: nothing for the XFA data to follow.
+    pub(crate) fields_unchanged: bool,
     /// What the XFA scripts' time limits are multiplied by ([`Session::with_xfa_time_scale`]).
     pub(crate) xfa_time_scale: u32,
     /// The edit took the XFA out of the form: what went with it, for the document's warnings.
@@ -317,6 +322,8 @@ impl EditCtx {
             xfa_datasets: None,
             xfa_ran_away: false,
             xfa_unchanged: false,
+            fields_not_flattened: None,
+            fields_unchanged: true,
             xfa_time_scale: 1,
             xfa_removed: Vec::new(),
             pages: 0,
@@ -1077,19 +1084,7 @@ pub(crate) fn run_edit(doc: &mut pdfcraft_cos::Document, edit: &Edit, cx: &mut E
         Edit::Sanitize => {
             pdfcraft_redact::sanitize::sanitize(doc)?;
         }
-        Edit::Flatten { comments, fields } => {
-            // An XFA form's fields baked into the pages: the XFA goes too, or Adobe's viewers
-            // would lay the form out again from its template over the baked pages. A dynamic
-            // form that was never laid out keeps its XFA: without it only placeholders remain.
-            let shape = (*fields).then(|| pdfcraft_xfa::xfa_shape(doc)).flatten();
-            let n = pdfcraft_model::pages(doc).len();
-            pdfcraft_edit::flatten(doc, &(0..n).collect::<Vec<_>>(), *comments, *fields)?;
-            match shape {
-                Some(shape) if shape.strippable() => strip_xfa(doc, cx)?,
-                Some(_) => cx.xfa_removed.push("The XFA was kept: this dynamic form was not laid out, so its fields were not baked in".into()),
-                None => {}
-            }
-        }
+        Edit::Flatten { comments, fields } => run_flatten(doc, *comments, *fields, cx)?,
         Edit::XfaToStatic => {
             let Some(shape) = pdfcraft_xfa::xfa_shape(doc) else {
                 return Err(EditError::Invalid("this document is not an XFA form".into()));
@@ -1135,6 +1130,333 @@ pub(crate) fn run_edit(doc: &mut pdfcraft_cos::Document, edit: &Edit, cx: &mut E
             doc.remove_encryption();
         }
         Edit::Batch { edits, .. } => run_batch(doc, edits, cx)?,
+    }
+    Ok(())
+}
+
+/// How many entries [`unread_fields`] looks at before it stops.
+const MAX_FIELD_WALK: usize = 1_000_000;
+
+/// Entries of the form's field tree the form reader doesn't read as a field or a widget (of a type
+/// it doesn't know, say): whether flattening may take them can't be told; and whether the walk
+/// stopped at its allowance ([`MAX_FIELD_WALK`]), when what it didn't reach isn't known either.
+/// One walk: each node once, each `/Kids` array object once however many fields share it, depth
+/// bounded.
+pub(crate) fn unread_fields(doc: &pdfcraft_cos::Document, read: &[pdfcraft_forms::Field]) -> (Vec<pdfcraft_cos::ObjRef>, bool) {
+    unread_fields_within(doc, read, MAX_FIELD_WALK)
+}
+
+/// [`unread_fields`] looking at no more than `allowance` entries, counting those waiting to be
+/// looked at: a list is not taken on when it would go past it.
+pub(crate) fn unread_fields_within(
+    doc: &pdfcraft_cos::Document,
+    read: &[pdfcraft_forms::Field],
+    allowance: usize,
+) -> (Vec<pdfcraft_cos::ObjRef>, bool) {
+    let known: std::collections::HashSet<pdfcraft_cos::ObjRef> =
+        read.iter().flat_map(|f| f.widgets.iter().map(|w| w.obj).chain(std::iter::once(f.obj))).collect();
+    let Some(root) = doc.root() else { return (Vec::new(), false) };
+    let Some(form) = doc.get(root).as_dict().and_then(|c| c.get(b"AcroForm").cloned()) else { return (Vec::new(), false) };
+    let Some(top) = doc.resolve(&form).as_dict().and_then(|f| f.get(b"Fields").cloned()) else { return (Vec::new(), false) };
+    let top = doc.resolve(&top);
+    let top = top.as_array().map(Vec::as_slice).unwrap_or_default();
+    if top.len() > allowance {
+        return (Vec::new(), true);
+    }
+    let mut stack: Vec<(pdfcraft_cos::Object, usize)> = top.iter().map(|o| (o.clone(), 0)).collect();
+    let (mut seen, mut unread, mut steps) = (std::collections::HashSet::new(), Vec::new(), 0usize);
+    while let Some((node, depth)) = stack.pop() {
+        steps += 1;
+        #[cfg(test)]
+        FIELD_WALK.with(|c| c.set(c.get().saturating_add(1)));
+        let Some(r) = node.as_ref().filter(|r| depth <= 64 && seen.insert(*r)) else { continue };
+        let field = doc.get(r);
+        let Some(d) = field.as_dict() else { continue };
+        let kids = d.get(b"Kids");
+        // An array object many fields share is expanded once; the fields are no leaves.
+        if kids.and_then(|k| k.as_ref()).is_some_and(|k| !seen.insert(k)) {
+            continue;
+        }
+        let kids = kids.map(|k| doc.resolve(k));
+        match kids.as_deref().and_then(|k| k.as_array()).filter(|k| !k.is_empty()) {
+            // Those looked at, waiting and these together stay within the allowance.
+            Some(kids) if steps.saturating_add(stack.len()).saturating_add(kids.len()) > allowance => return (unread, true),
+            Some(kids) => {
+                stack.extend(kids.iter().map(|k| (k.clone(), depth + 1)));
+                #[cfg(test)]
+                FIELD_STACK.with(|c| c.set(c.get().max(stack.len())));
+            }
+            None if !known.contains(&r) => unread.push(r),
+            None => {}
+        }
+    }
+    (unread, false)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many entries `unread_fields` looked at on this thread.
+    pub(crate) static FIELD_WALK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many blockers `run_flatten` named on this thread.
+    pub(crate) static LABELS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The most entries `unread_fields` held waiting on this thread.
+    pub(crate) static FIELD_STACK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// What flattening does with each widget on a page of the fields `read`, decided once per field
+/// from what the form reader read and the viewer's own rules, and the fields that keep the form
+/// whatever happens to their widgets: one with a value that no widget to bake shows (for a check
+/// box or radio button, a widget showing the chosen state). Of a field that doesn't keep it, a
+/// widget to drop that holds a value no widget to bake shows ([`holds_value`]) stays.
+fn plan_form(
+    doc: &pdfcraft_cos::Document,
+    read: &[pdfcraft_forms::Field],
+) -> (std::collections::HashMap<pdfcraft_cos::ObjRef, pdfcraft_edit::WidgetPlan>, Vec<(pdfcraft_cos::ObjRef, crate::FieldBlock)>) {
+    use pdfcraft_edit::WidgetPlan;
+    use pdfcraft_forms::FieldKind;
+    let need = pdfcraft_forms::need_appearances(doc);
+    let mut looks = pdfcraft_edit::LookCheck::default();
+    let pages = pdfcraft_model::pages(doc);
+    let mut widgets = std::collections::HashMap::new();
+    let mut held = Vec::new();
+    for f in read {
+        let button = matches!(f.kind, FieldKind::CheckBox | FieldKind::Radio);
+        let chosen = f.value.first().filter(|v| !v.is_empty() && v.as_str() != "Off");
+        let mut shown = false;
+        // The states the widgets to bake show (a check box's or radio button's).
+        let mut baked = std::collections::HashSet::new();
+        let mut plans = Vec::new();
+        for w in f.widgets.iter().filter(|w| w.page.is_some()) {
+            // What this widget shows of the value: for a check box or radio button, the chosen
+            // state when it shows that state; any other widget shows the value.
+            let state = pdfcraft_forms::shown_state(f, w);
+            let shows_value = if button { chosen.is_some_and(|c| state.as_ref() == Some(c)) } else { f.value_set };
+            let plan = widget_plan(doc, f, w, need, shows_value, (w.page.and_then(|i| pages.get(i)), &mut looks));
+            shown |= plan == WidgetPlan::Bake && shows_value;
+            if plan == WidgetPlan::Bake {
+                baked.extend(state.map(|s| pdfcraft_forms::name_bytes(&s)));
+            }
+            plans.push((w, plan));
+        }
+        let keeps = f.value_set && !shown && !plans.is_empty();
+        if keeps {
+            held.push((f.obj, if button { crate::FieldBlock::Unchosen } else { crate::FieldBlock::NoAppearance }));
+        }
+        for (w, plan) in plans {
+            let loses = !keeps && plan == WidgetPlan::Drop && holds_value(doc, f, doc.get(w.obj).as_dict(), &baked);
+            widgets.insert(w.obj, if loses { WidgetPlan::Block(pdfcraft_edit::Blocker::NoAppearance) } else { plan });
+        }
+    }
+    (widgets, held)
+}
+
+/// Whether field `f`'s look must show text: a text or choice field holding a value as the file
+/// stores it (where a literal "Off" is text like any other).
+fn shows_text(f: &pdfcraft_forms::Field) -> bool {
+    use pdfcraft_forms::FieldKind;
+    matches!(f.kind, FieldKind::Text | FieldKind::Combo | FieldKind::List) && f.value_set
+}
+
+/// What flattening does with widget `w` of field `f` (`need`: the form's `/NeedAppearances`;
+/// `shows_value`: the widget shows its field's value). One the viewer draws itself is kept
+/// (under `/NeedAppearances` its stored look may not show what is shown; otherwise it has none),
+/// unless that look shows nothing: then it goes. One the viewer shows a stored look for is baked
+/// when that is the look flattening bakes and draws, and kept otherwise; with none, or one that
+/// draws nothing, the viewer shows nothing, and it goes, unless the value would go with it.
+fn widget_plan(
+    doc: &pdfcraft_cos::Document,
+    f: &pdfcraft_forms::Field,
+    w: &pdfcraft_forms::Widget,
+    need: bool,
+    shows_value: bool,
+    (page, looks): (Option<&pdfcraft_model::Page>, &mut pdfcraft_edit::LookCheck),
+) -> pdfcraft_edit::WidgetPlan {
+    use pdfcraft_edit::{Blocker, WidgetPlan};
+    let widget = doc.get(w.obj);
+    if pdfcraft_forms::viewer_makes_look(doc, f, w, need) {
+        // `/NeedAppearances` alone makes the viewer draw over a stored look, which may not show
+        // what is shown; a widget with none is drawn anyway, and goes when that draws nothing.
+        let forced = need && !pdfcraft_forms::viewer_makes_look(doc, f, w, false);
+        match (forced, pdfcraft_forms::viewer_look_visible(doc, f, w)) {
+            (true, _) => WidgetPlan::Block(Blocker::NeedAppearances),
+            (false, true) => WidgetPlan::Block(Blocker::NoAppearance),
+            (false, false) => WidgetPlan::Drop,
+        }
+    } else {
+        use pdfcraft_edit::LookPaint;
+        let baked =
+            widget.as_dict().and_then(|d| pdfcraft_edit::baked_appearance(doc, d).map(|ap| (ap, pdfcraft_edit::bake_paint(doc, d, page, looks))));
+        match (pdfcraft_forms::shown_appearance(doc, w), baked) {
+            // A text or choice field holding text is baked only from a look that shows text.
+            (Some(shown), Some((ap, LookPaint::Paints { text }))) if ap == shown => match (shows_text(f), text) {
+                (false, _) | (true, Some(true)) => WidgetPlan::Bake,
+                (true, Some(false)) => WidgetPlan::Block(Blocker::ValueNotShown),
+                (true, None) => WidgetPlan::Block(Blocker::Unchecked),
+            },
+            (Some(shown), Some((ap, LookPaint::Empty))) if ap == shown && !shows_value => WidgetPlan::Drop,
+            (Some(shown), Some((ap, LookPaint::Unknown))) if ap == shown => WidgetPlan::Block(Blocker::Unchecked),
+            (Some(_), _) => WidgetPlan::Block(Blocker::NoAppearance),
+            (None, _) if shows_value => WidgetPlan::Block(Blocker::NoAppearance),
+            (None, _) => WidgetPlan::Drop,
+        }
+    }
+}
+
+/// Whether a widget of field `f` (its dictionary `d`) holds a value that dropping it would lose,
+/// by any source: its field's as the reader reads it, the widget's own `/V`, or one it inherits
+/// through `/Parent` (the reader may not, for a widget its form lists itself). An empty string or
+/// array is none; past the depth limit there is one. A check box's or radio button's value is a
+/// state: its Off is none, and one that a widget to bake shows (`baked`) is kept by that widget.
+fn holds_value(
+    doc: &pdfcraft_cos::Document,
+    f: &pdfcraft_forms::Field,
+    d: Option<&pdfcraft_cos::Dict>,
+    baked: &std::collections::HashSet<Vec<u8>>,
+) -> bool {
+    use pdfcraft_cos::Object;
+    let button = matches!(f.kind, pdfcraft_forms::FieldKind::CheckBox | pdfcraft_forms::FieldKind::Radio);
+    if !button && f.value_set {
+        return true;
+    }
+    let Some(d) = d else { return false };
+    let full = |o: &Object| match o {
+        Object::Null => false,
+        Object::String(s) => !s.to_text().is_empty(),
+        Object::Array(a) => !a.is_empty(),
+        Object::Name(n) if button => n.as_slice() != b"Off" && !baked.contains(n.as_slice()),
+        _ => true,
+    };
+    // Read where it is: a direct value as it stands, a referenced one through the document.
+    let value = |v: &Object| match v {
+        Object::Ref(r) => full(&doc.get(*r)),
+        direct => full(direct),
+    };
+    if let Some(v) = d.get(b"V") {
+        return value(v);
+    }
+    let mut next = d.reference(b"Parent");
+    let mut seen = std::collections::HashSet::new();
+    for _ in 0..64 {
+        let Some(parent) = next.filter(|p| seen.insert(*p)) else { return false };
+        let node = doc.get(parent);
+        let Some(pd) = node.as_dict() else { return false };
+        if let Some(v) = pd.get(b"V") {
+            return value(v);
+        }
+        next = pd.reference(b"Parent");
+    }
+    true
+}
+
+/// Flatten comments and/or form fields on every page ([`Edit::Flatten`]). A form's fields go all
+/// together or not at all, from the looks the file stores: when one can't, none does, and which
+/// and why is said.
+fn run_flatten(doc: &mut pdfcraft_cos::Document, comments: bool, fields: bool, cx: &mut EditCtx) -> Result<(), EditError> {
+    use crate::{FieldBlock, FieldLabel};
+    use pdfcraft_edit::{BlockedAt, Blocker};
+    // An XFA form's fields baked into the pages: the XFA goes too, or Adobe's viewers
+    // would lay the form out again from its template over the baked pages.
+    let shape = fields.then(|| pdfcraft_xfa::xfa_shape(doc)).flatten();
+    let n = pdfcraft_model::pages(doc).len();
+    let read = if fields { pdfcraft_forms::fields(doc) } else { Vec::new() };
+    // Each widget and field dictionary by its field (dictionary and name); one the reader
+    // doesn't know, by its object.
+    let owner: std::collections::HashMap<pdfcraft_cos::ObjRef, (pdfcraft_cos::ObjRef, &str)> =
+        read.iter().flat_map(|f| f.widgets.iter().map(|w| w.obj).chain(std::iter::once(f.obj)).map(move |r| (r, (f.obj, f.name.as_str())))).collect();
+    // A blocker is counted by its field (or its own object), and named only when it is listed.
+    let key = |r: pdfcraft_cos::ObjRef| BlockedAt::Object(owner.get(&r).map_or(r, |(f, _)| *f));
+    let label = |r: pdfcraft_cos::ObjRef| {
+        #[cfg(test)]
+        LABELS.with(|c| c.set(c.get().saturating_add(1)));
+        match owner.get(&r) {
+            // A field without a name is said by its object.
+            Some((_, n)) if !n.is_empty() => FieldLabel::Named((*n).to_owned()),
+            _ => FieldLabel::Object(r),
+        }
+    };
+    // What only the reader sees, decided before anything changes: what flattening does with
+    // each widget, a field whose value no widget baked shows, a value with no widget on a page to
+    // show it, a field it can't read, a dynamic XFA form never laid out (without its XFA only
+    // placeholders would remain, so it can't go).
+    let (widgets, mut held) = plan_form(doc, &read);
+    held.extend(read.iter().filter(|f| f.value_set && f.widgets.iter().all(|w| w.page.is_none())).map(|f| (f.obj, FieldBlock::NoWidget)));
+    // A field tree too big to walk is not known to be read whole: it keeps the form.
+    let mut unwalked = false;
+    if fields {
+        let (unread, cut) = unread_fields(doc, &read);
+        held.extend(unread.into_iter().map(|r| (r, FieldBlock::Unknown)));
+        unwalked = cut;
+    }
+    let dynamic = shape.is_some_and(|s| !s.strippable());
+    let pages: Vec<usize> = (0..n).collect();
+    let held_refs: std::collections::HashSet<pdfcraft_cos::ObjRef> = held.iter().map(|(r, _)| *r).collect();
+    let plan = pdfcraft_edit::FormPlan { widgets: &widgets, held: &held_refs, hold: dynamic || unwalked || !held.is_empty() };
+    let done = pdfcraft_edit::flatten_form(doc, &pages, comments, fields, plan)?;
+    // No field changed: the session leaves the XFA data alone too (over a batch, only if none did).
+    cx.fields_unchanged &= !done.fields;
+    // What a batch says is what its last flatten left: one that took the fields clears an
+    // earlier one's warning.
+    if done.fields {
+        cx.fields_not_flattened = None;
+    }
+    if fields && !done.fields {
+        let widgets = done.blocked.iter().map(|b| {
+            let why = match b.why {
+                Blocker::Hidden => FieldBlock::Hidden,
+                Blocker::OptionalContent => FieldBlock::OptionalContent,
+                Blocker::NoAppearance => FieldBlock::NoAppearance,
+                Blocker::Undrawn => FieldBlock::Undrawn,
+                Blocker::NeedAppearances => FieldBlock::NeedAppearances,
+                Blocker::Inline => FieldBlock::Inline,
+                Blocker::OutsidePages => FieldBlock::OutsidePages,
+                Blocker::Left => FieldBlock::Left,
+                Blocker::Refused => FieldBlock::Refused,
+                Blocker::Unknown => FieldBlock::Unknown,
+                Blocker::Unchecked => FieldBlock::Unchecked,
+                Blocker::ValueNotShown => FieldBlock::ValueNotShown,
+            };
+            // What has no field is labelled here (cheaply); a field, once listed.
+            let (key, fixed) = match b.at {
+                BlockedAt::Object(r) => (key(r), None),
+                BlockedAt::Entry { page: Some(page), index } => (b.at, Some(FieldLabel::PageEntry { page, index })),
+                BlockedAt::Entry { page: None, index } => (b.at, Some(FieldLabel::FormEntry { index })),
+                BlockedAt::Form => (b.at, Some(FieldLabel::Form)),
+            };
+            (key, fixed, why)
+        });
+        let xfa = dynamic.then_some((BlockedAt::Form, Some(FieldLabel::XfaForm), FieldBlock::DynamicXfa));
+        let unwalked = unwalked.then_some((BlockedAt::Form, Some(FieldLabel::Form), FieldBlock::Unknown));
+        let reader = held.iter().map(|&(r, why)| (key(r), None, why));
+        // One entry per field (its widgets and dictionaries are one), and per entry written into
+        // a list itself (by its place); a field's more specific reason over "left".
+        let mut at: std::collections::HashMap<BlockedAt, usize> = std::collections::HashMap::new();
+        let mut listed: Vec<(BlockedAt, Option<FieldLabel>, FieldBlock)> = Vec::new();
+        for (key, fixed, why) in widgets.chain(reader).chain(xfa).chain(unwalked) {
+            match at.get(&key).and_then(|&i| listed.get_mut(i)) {
+                Some(entry) if entry.2 == FieldBlock::Left => entry.2 = why,
+                Some(_) => {}
+                None => {
+                    at.insert(key, listed.len());
+                    listed.push((key, fixed, why));
+                }
+            }
+        }
+        let count = listed.len();
+        listed.truncate(crate::FIELDS_LISTED);
+        let listed = listed
+            .into_iter()
+            .map(|(key, fixed, why)| {
+                let named = || match key {
+                    BlockedAt::Object(r) => label(r),
+                    _ => FieldLabel::Form,
+                };
+                (fixed.unwrap_or_else(named), why)
+            })
+            .collect();
+        cx.fields_not_flattened = Some((count, listed));
+    }
+    if done.fields && shape.is_some() {
+        strip_xfa(doc, cx)?;
     }
     Ok(())
 }

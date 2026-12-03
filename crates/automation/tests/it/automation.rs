@@ -5471,6 +5471,32 @@ fn flattening_through_tools() {
     assert!(matches!(a.call("doc_flatten", &json!({ "doc": doc, "comments": false, "fields": false })), Err(ToolError::InvalidArgs(_))));
 }
 
+/// A flatten that leaves the form's fields says so through `doc_flatten`: a hidden field keeps
+/// every field as it was, the visible one included, and the warning names it and why.
+#[test]
+fn doc_flatten_warns_when_the_form_is_not_flattened() {
+    let dir = workdir("flatten-blocked");
+    let objs = [
+        "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R 5 0 R] /DA (/Helv 0 Tf 0 g) /DR << /Font << /Helv 6 0 R >> >> >> >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 200 300] >>",
+        "<< /Type /Page /Parent 2 0 R /Annots [4 0 R 5 0 R] >>",
+        "<< /Type /Annot /Subtype /Widget /FT /Tx /T (name) /V (Ada) /DA (/Helv 10 Tf 0 g) /Rect [20 250 180 270] /P 3 0 R /AP << /N 7 0 R >> >>",
+        "<< /Type /Annot /Subtype /Widget /FT /Tx /T (secret) /V (x) /F 2 /DA (/Helv 10 Tf 0 g) /Rect [20 200 180 220] /P 3 0 R >>",
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>",
+        "<< /Type /XObject /Subtype /Form /BBox [0 0 160 20] /Resources << /Font << /Helv 6 0 R >> >> /Length 33 >>\nstream\nBT /Helv 10 Tf 2 6 Td (Ada) Tj ET\nendstream",
+    ];
+    std::fs::write(dir.join("form.pdf"), pdf_of(&objs)).unwrap();
+    let mut a = auto(&dir);
+    let doc = ok(&mut a, "doc_open", json!({ "path": "form.pdf" }))["doc"].as_u64().unwrap();
+    let out = ok(&mut a, "doc_flatten", json!({ "doc": doc, "comments": false }));
+    let warnings: Vec<&str> = out["warnings"].as_array().map(|w| w.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+    assert_eq!(
+        warnings,
+        ["the form fields were not flattened: 1 field can't be baked into the page from the look the file stores: secret (it is hidden)"],
+        "{out}"
+    );
+}
+
 /// Inserting a file's pages brings its bookmarks too, under one named after the file, at the
 /// pages' place among the document's own bookmarks.
 #[test]

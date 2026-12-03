@@ -418,13 +418,7 @@ fn helvetica() -> Object {
 /// with a non-number in it, such as `[1 0 0 null]`, is CMYK with that entry 0, as annotation `/C`
 /// colours are read.
 fn color_array(doc: &Document, mk: Option<&Dict>, key: &[u8]) -> Option<String> {
-    let a = doc.resolve(mk?.get(key)?);
-    let a = a.as_array()?;
-    let v: Vec<f64> = if a.len() == 4 {
-        a.iter().map(|x| doc.resolve(x).as_f64().unwrap_or(0.0)).collect()
-    } else {
-        a.iter().filter_map(|x| doc.resolve(x).as_f64()).collect()
-    };
+    let v = pdfcraft_model::widget::mk_colour(doc, mk, key)?;
     match v.as_slice() {
         [g] => Some(format!("{} g", n(*g))),
         [r, g, b] => Some(format!("{} {} {} rg", n(*r), n(*g), n(*b))),
@@ -454,7 +448,7 @@ fn frame(doc: &Document, wd: &Dict, w: f64, h: f64) -> (String, f64) {
         c.push_str(&format!("{bg}\n0 0 {} {} re f\n", n(w), n(h)));
     }
     let bs = wd.get(b"BS").map(|b| doc.resolve(b)).and_then(|b| b.as_dict().cloned());
-    let bw = bs.as_ref().and_then(|b| b.get(b"W")).and_then(|x| doc.resolve(x).as_f64()).unwrap_or(1.0).max(0.0);
+    let bw = line_width(doc, wd);
     if let Some(bc) = color_array(doc, mk.as_ref(), b"BC")
         && bw > 0.0
     {
@@ -532,7 +526,7 @@ fn round_frame(doc: &Document, wd: &Dict, mk: Option<&Dict>, w: f64, h: f64) -> 
         c.push_str(&format!("{bg}\n{}f\n", circle_path(cx, cy, r)));
     }
     let bs = wd.get(b"BS").map(|b| doc.resolve(b)).and_then(|b| b.as_dict().cloned());
-    let bw = bs.as_ref().and_then(|b| b.get(b"W")).and_then(|x| doc.resolve(x).as_f64()).unwrap_or(1.0).max(0.0);
+    let bw = line_width(doc, wd);
     let style = bs.as_ref().and_then(|b| b.name(b"S").map(<[u8]>::to_vec)).unwrap_or_default();
     match color_array(doc, mk, b"BC") {
         // An underline stays one: only the bottom edge, as for any widget.
@@ -607,9 +601,7 @@ fn border_width(doc: &Document, wd: &Dict) -> f64 {
 
 /// The widget's border line width, `/BS /W` (default 1, Table 168), as [`frame`] strokes it.
 fn line_width(doc: &Document, wd: &Dict) -> f64 {
-    let bs = wd.get(b"BS").map(|b| doc.resolve(b)).and_then(|b| b.as_dict().cloned());
-    // `f64::max` turns NaN into 0, as it does a negative width.
-    bs.as_ref().and_then(|b| b.get(b"W")).and_then(|x| doc.resolve(x).as_f64()).unwrap_or(1.0).max(0.0)
+    pdfcraft_model::widget::border_width(doc, wd)
 }
 
 /// Comb fields stop drawing their cells past this many; they would be a solid block anyway.
@@ -1224,6 +1216,20 @@ pub(crate) fn button_state_shown(doc: &Document, f: &Field, w: &Widget, on: bool
 /// background and border, in the `/BS` width and style ([`frame`]: Table 168, `B` beveled, `I`
 /// inset), with its caption `/MK /CA` (Table 192) centred in the `/DA` font, size and colour.
 /// A button with an icon (`/MK /I`) is drawn as PdfCraft draws its own buttons, icon included.
+/// The caption a push button's drawn look shows: its `/MK /CA`, unless that is empty or its `/TP`
+/// shows the icon only (1).
+fn push_caption(doc: &Document, mk: &Dict) -> Option<String> {
+    let caption = mk.get(b"CA").and_then(|o| doc.resolve(o).as_string().map(|s| s.to_text())).unwrap_or_default();
+    (!caption.is_empty() && mk.get(b"TP").and_then(|t| doc.resolve(t).as_int()) != Some(1)).then_some(caption)
+}
+
+/// Whether the look [`push_button_shown`] draws for a push button shows anything: an icon
+/// (`/MK /I`, drawn by the button builder), a frame, or a caption ([`push_caption`]).
+pub(crate) fn push_button_draws(doc: &Document, wd: &Dict) -> bool {
+    let mk = wd.get(b"MK").map(|m| doc.resolve(m)).and_then(|m| m.as_dict().cloned()).unwrap_or_default();
+    mk.contains(b"I") || pdfcraft_model::widget::draws_frame(doc, wd) || push_caption(doc, &mk).is_some()
+}
+
 pub(crate) fn push_button_shown(doc: &Document, f: &Field, w: &Widget) -> Stream {
     let wobj = doc.get(w.obj);
     let wd = wobj.as_dict().cloned().unwrap_or_default();
@@ -1236,9 +1242,8 @@ pub(crate) fn push_button_shown(doc: &Document, f: &Field, w: &Widget) -> Stream
     let (width, height) = (place.layout_w, place.layout_h);
     let (frame_c, _) = frame(doc, &wd, width, height);
     let mut content = frame_c.into_bytes();
-    let caption = mk.get(b"CA").and_then(|o| doc.resolve(o).as_string().map(|s| s.to_text())).unwrap_or_default();
     let mut fonts = Dict::new();
-    if !caption.is_empty() && mk.get(b"TP").and_then(|t| doc.resolve(t).as_int()) != Some(1) {
+    if let Some(caption) = push_caption(doc, &mk) {
         let da = wd.get(b"DA").and_then(|o| doc.resolve(o).as_string().map(|s| s.to_text()));
         // The automatic size PdfCraft's own buttons use.
         let auto = ((height - 4.0) * 0.6).clamp(4.0, 14.0);

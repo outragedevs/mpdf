@@ -10,7 +10,7 @@ use crate::{
 };
 
 mod labels;
-mod run;
+pub(crate) mod run;
 
 pub use labels::{BATCH_LABELS, EDIT_LABELS};
 pub(crate) use run::{EditCtx, check_permission, run_edit};

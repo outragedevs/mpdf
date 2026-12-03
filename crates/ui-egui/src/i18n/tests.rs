@@ -967,3 +967,16 @@ fn a_renamed_wording_keeps_its_translation() {
     }
     set_current(Lang::EN);
 }
+
+/// What the app says when a flatten left the form's fields is a text that has German here.
+#[test]
+fn the_fields_not_flattened_notice_is_in_german() {
+    let source = include_str!("../editing.rs");
+    let body = source.split("fn fields_not_flattened_message(").nth(1).expect("the message");
+    let texts: Vec<&str> = body.split("tl!(").skip(1).filter_map(|call| call.split('"').nth(1)).collect();
+    // Its two sentences, the reason given for each field and what a field without a name is.
+    assert_eq!(texts.len(), 22, "{texts:?}");
+    for text in texts {
+        assert!(LOCAL_DE.iter().any(|(english, _)| *english == text), "no German for {text:?}");
+    }
+}
