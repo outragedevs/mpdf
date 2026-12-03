@@ -138,29 +138,7 @@ impl Session {
         bytes: Arc<Vec<u8>>,
         password: Option<&str>,
     ) -> Result<PreparedDocument, OpenError> {
-        let cos = std::panic::catch_unwind(|| pdfcraft_cos::Document::open_with_password(bytes.clone(), password));
-        // The renderer authenticates on its own. It cannot use the owner password of R2–R4
-        // files, so give it the user password that owner authentication recovers.
-        let (info, render_password) = match inspect(bytes.clone(), password) {
-            Ok(info) => (info, password.map(str::to_owned)),
-            Err(OpenError::WrongPassword) => {
-                let user = match &cos {
-                    Ok(Ok(d)) => recovered_render_password(d),
-                    _ => None,
-                };
-                let user = user.ok_or(OpenError::WrongPassword)?;
-                (inspect(bytes.clone(), Some(&user))?, Some(user))
-            }
-            // The renderer reads some protected files only once it can decrypt them (bytes before
-            // the header, such as a GIF signature, move every offset): when the object reader found
-            // the encryption dictionary and wants a (different) password, that is what is missing.
-            Err(OpenError::Invalid(why)) => match &cos {
-                Ok(Err(pdfcraft_cos::CosError::NeedsPassword)) => return Err(OpenError::NeedsPassword),
-                Ok(Err(pdfcraft_cos::CosError::WrongPassword)) => return Err(OpenError::WrongPassword),
-                _ => return Err(OpenError::Invalid(why)),
-            },
-            Err(e) => return Err(e),
-        };
+        let (info, render_password, cos) = read_for_open(&bytes, password)?;
         // A dynamic XFA form is a shell around an XML template; lay the template out into real
         // pages and fields so the rest of the engine works on it. The original bytes stay: the
         // laid-out form is one appended revision.
@@ -433,5 +411,52 @@ impl Session {
             xfa_warnings: Vec::new(),
             edit_notices: Vec::new(),
         }
+    }
+}
+
+/// What the cos reader made of a file, behind its panic guard.
+type CosRead = std::thread::Result<Result<pdfcraft_cos::Document, pdfcraft_cos::CosError>>;
+
+/// The first step of opening a file, which decides whether it opens at all: the object reader
+/// and the renderer read it (the renderer repairing what it can, the page tree included), and a
+/// file either is readable, or wants a password, or isn't readable. File ▸ Open, the CLI and
+/// automation go through it ([`Session::open`]), and so does [`opens_like_file_open`].
+fn read_for_open(bytes: &Arc<Vec<u8>>, password: Option<&str>) -> Result<(DocInfo, Option<String>, CosRead), OpenError> {
+    let cos = std::panic::catch_unwind(|| pdfcraft_cos::Document::open_with_password(bytes.clone(), password));
+    // The renderer authenticates on its own. It cannot use the owner password of R2–R4
+    // files, so give it the user password that owner authentication recovers.
+    let (info, render_password) = match inspect(bytes.clone(), password) {
+        Ok(info) => (info, password.map(str::to_owned)),
+        Err(OpenError::WrongPassword) => {
+            let user = match &cos {
+                Ok(Ok(d)) => recovered_render_password(d),
+                _ => None,
+            };
+            let user = user.ok_or(OpenError::WrongPassword)?;
+            (inspect(bytes.clone(), Some(&user))?, Some(user))
+        }
+        // The renderer reads some protected files only once it can decrypt them (bytes before
+        // the header, such as a GIF signature, move every offset): when the object reader found
+        // the encryption dictionary and wants a (different) password, that is what is missing.
+        Err(OpenError::Invalid(why)) => match &cos {
+            Ok(Err(pdfcraft_cos::CosError::NeedsPassword)) => return Err(OpenError::NeedsPassword),
+            Ok(Err(pdfcraft_cos::CosError::WrongPassword)) => return Err(OpenError::WrongPassword),
+            _ => return Err(OpenError::Invalid(why)),
+        },
+        Err(e) => return Err(e),
+    };
+    Ok((info, render_password, cos))
+}
+
+/// Whether `bytes` open as File ▸ Open opens them, without a password: readable, or a PDF that
+/// asks for its password, or one whose encryption the reader doesn't support (it got as far as
+/// the encryption dictionary, which only a PDF trailer names). Nothing is laid out and no script
+/// runs: only [`read_for_open`], the step that decides. It tells a file with a removed image's
+/// signature from a PDF ([`crate::formats`]).
+pub(crate) fn opens_like_file_open(bytes: &Arc<Vec<u8>>) -> bool {
+    match std::panic::catch_unwind(|| read_for_open(bytes, None)) {
+        Ok(Ok(_)) => true,
+        Ok(Err(OpenError::NeedsPassword | OpenError::WrongPassword | OpenError::Unsupported(_))) => true,
+        Ok(Err(_)) | Err(_) => false,
     }
 }

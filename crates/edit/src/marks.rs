@@ -385,23 +385,100 @@ pub const BATES_REMOVED: &str = "Bates numbering was removed from mPDF; use page
 /// character). A template with one is refused by name rather than drawn as the token's own
 /// characters; `<<Bates Number` left unclosed was text then, and stays text.
 pub fn has_bates_token(template: &str) -> bool {
+    bates_scan(template).0
+}
+
+/// [`has_bates_token`] in one pass, and how many bytes its searches looked at (at most a few
+/// times the template's length). The scan is the parser's: a `<<` and the next `>>` after it make
+/// a candidate; a token is passed over whole, anything else by one character. The next `>>` is
+/// found once and kept while the candidates' starts move up to it, so a run of `<<` before one
+/// `>>` doesn't search for that `>>` again for each of them.
+fn bates_scan(template: &str) -> (bool, usize) {
+    let bytes = template.as_bytes();
     let cx = Context::default();
-    let mut rest = template;
-    while let Some(start) = rest.find("<<") {
-        let after = &rest[start + 2..];
-        let Some(end) = after.find(">>") else { return false };
-        let token = &after[..end];
+    let mut work = 0usize;
+    // The first `pat` at or after `from`, counting the bytes looked at.
+    let mut find = |from: usize, pat: &[u8; 2]| -> Option<usize> {
+        let hay = bytes.get(from..)?;
+        let found = hay.windows(2).position(|w| w == pat);
+        work = work.saturating_add(found.map_or(hay.len(), |i| i + 2));
+        found.map(|i| from + i)
+    };
+    let (mut pos, mut close) = (0usize, None::<usize>);
+    let found = loop {
+        let Some(start) = find(pos, b"<<") else { break false };
+        let open_end = start + 2;
+        // The kept `>>` is the first one after the previous candidate's start, which no later
+        // than this one's: still the first after this one while it lies at or past it.
+        let end = match close {
+            Some(c) if c >= open_end => c,
+            _ => match find(open_end, b">>") {
+                Some(c) => c,
+                None => break false,
+            },
+        };
+        close = Some(end);
+        // `<<` and `>>` are ASCII, so these are character boundaries.
+        let token = template.get(open_end..end).unwrap_or_default();
         if token.starts_with("Bates Number") {
-            return true;
+            break true;
         }
-        rest = if token_value(token, 1, 1, &cx).is_some() { &after[end + 2..] } else { &rest[start + 1..] };
-    }
-    false
+        pos = if token_value(token, 1, 1, &cx).is_some() { end + 2 } else { start + 1 };
+    };
+    (found, work)
 }
 
 #[cfg(test)]
 mod expand_tests {
     use super::*;
+
+    /// The parser's scan as it was written before it was made linear: the reference the one-pass
+    /// scan must agree with.
+    fn bates_by_rescanning(template: &str) -> bool {
+        let cx = Context::default();
+        let mut rest = template;
+        while let Some(start) = rest.find("<<") {
+            let after = &rest[start + 2..];
+            let Some(end) = after.find(">>") else { return false };
+            let token = &after[..end];
+            if token.starts_with("Bates Number") {
+                return true;
+            }
+            rest = if token_value(token, 1, 1, &cx).is_some() { &after[end + 2..] } else { &rest[start + 1..] };
+        }
+        false
+    }
+
+    /// The one-pass scan answers as the rescanning one did, over every short template of the
+    /// characters that matter, and around the token.
+    #[test]
+    fn the_one_pass_scan_agrees_with_the_parser() {
+        let alphabet = ["<", ">", "1", "Bates Number", " "];
+        let mut templates = vec![String::new()];
+        for _ in 0..6 {
+            templates = templates.iter().flat_map(|t| alphabet.iter().map(move |a| format!("{t}{a}"))).collect();
+            for t in &templates {
+                assert_eq!(has_bates_token(t), bates_by_rescanning(t), "{t:?}");
+            }
+        }
+        for t in ["<<1>><<Bates Number>>", "<<<<1>>>>Bates Number>>", "<<x<<Bates Number>>", "<<1>> <<Bates Number"] {
+            assert_eq!(has_bates_token(t), bates_by_rescanning(t), "{t:?}");
+        }
+    }
+
+    /// A long run of `<<` before one `>>` is looked at a bounded number of times per byte, not
+    /// once per `<<` (the scan ran in the dialog every frame, and took seconds on 200 KB).
+    #[test]
+    fn the_scan_is_linear_in_the_template() {
+        for template in ["<<".repeat(100_000) + ">>", "<".repeat(200_000) + ">>", "<< x".repeat(50_000) + ">>"] {
+            let (found, work) = bates_scan(&template);
+            assert!(!found);
+            assert!(work <= 3 * template.len(), "{} bytes looked at for {}", work, template.len());
+        }
+        let with = "<<".repeat(100_000) + "Bates Number>>";
+        let (found, work) = bates_scan(&with);
+        assert!(found && work <= 3 * with.len());
+    }
 
     #[test]
     fn expand_token_after_extra_angle_brackets() {

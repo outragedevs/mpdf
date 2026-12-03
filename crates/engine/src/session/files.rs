@@ -91,7 +91,7 @@ impl Session {
         let pdf = match source_kind(name, bytes) {
             Some(SourceKind::Pdf) => true,
             Some(SourceKind::Image | SourceKind::Text) => false,
-            None => name.to_ascii_lowercase().ends_with(".pdf") && !pdfcraft_create::removed_format(name, bytes),
+            None => name.to_ascii_lowercase().ends_with(".pdf") && !crate::removed_format(name, bytes),
         };
         if pdf { Ok(bytes.clone()) } else { self.convert_to_pdf(name, bytes).map(|(_, pdf)| pdf) }
     }

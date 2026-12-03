@@ -227,6 +227,51 @@ pub struct MarksDraft {
     /// The page (0-based) the preview was stepped to; `None` previews the current page. Reset
     /// each time the dialog opens.
     pub preview: Option<usize>,
+    /// Which header and footer boxes hold a Bates number token, kept with the text it was found
+    /// in, so the dialog looks again only when a box's text changes, not every frame.
+    pub(crate) bates: BatesSeen,
+}
+
+/// [`MarksDraft::bates`]: for each of the six boxes, the text last looked at and whether it held
+/// a Bates number token. Not part of what the draft is, so two drafts compare equal whatever
+/// either has seen.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct BatesSeen {
+    boxes: [Option<(String, bool)>; 6],
+    /// How many times a text was scanned, for tests.
+    #[cfg(test)]
+    scans: usize,
+}
+
+impl PartialEq for BatesSeen {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl BatesSeen {
+    /// Whether `text`, box `k`'s, holds a Bates number token: looked up once per text.
+    fn holds(&mut self, k: usize, text: &str) -> bool {
+        if let Some(Some((was, holds))) = self.boxes.get(k)
+            && was == text
+        {
+            return *holds;
+        }
+        #[cfg(test)]
+        {
+            self.scans += 1;
+        }
+        let holds = pdfcraft_engine::has_bates_token(text);
+        if let Some(seen) = self.boxes.get_mut(k) {
+            *seen = Some((text.to_string(), holds));
+        }
+        holds
+    }
+
+    /// Whether any of the boxes holds one.
+    fn any(&mut self, texts: &[String]) -> bool {
+        texts.iter().enumerate().fold(false, |any, (k, t)| self.holds(k, t) || any)
+    }
 }
 
 impl Default for MarksDraft {
@@ -246,6 +291,7 @@ impl Default for MarksDraft {
             file_page: 1,
             backdrops: BackdropCheck::default(),
             preview: None,
+            bates: BatesSeen::default(),
         }
     }
 }
@@ -529,7 +575,7 @@ pub(crate) fn body(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: &Tokens, kind: M
                     ui.end_row();
                     // A Bates number token, which applying refuses (mPDF removed Bates numbering),
                     // is refused here, under its own box, and OK waits until it is gone.
-                    let bates: Vec<bool> = (0..3).map(|col| pdfcraft_engine::has_bates_token(&d.hf.text[row * 3 + col])).collect();
+                    let bates: Vec<bool> = (0..3).map(|col| d.bates.holds(row * 3 + col, &d.hf.text[row * 3 + col])).collect();
                     if bates.contains(&true) {
                         for has in bates {
                             if has {
@@ -788,7 +834,7 @@ pub(crate) fn body(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: &Tokens, kind: M
     let (mut apply, mut cancel) = (false, false);
     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
         let ready = undrawable.is_none()
-            && (kind != MarkKind::HeaderFooter || d.hf.bates_box().is_none())
+            && (kind != MarkKind::HeaderFooter || !d.bates.any(&d.hf.text))
             && match kind {
                 MarkKind::HeaderFooter => d.hf.text.iter().any(|x| !x.trim().is_empty()),
                 MarkKind::Watermark => {
@@ -958,6 +1004,24 @@ mod tests {
         d.use_file = true;
         assert_eq!(undrawable(MarkKind::Watermark, &d), None, "a picture watermark draws no text");
         assert_eq!(undrawable(MarkKind::Background, &d), None);
+    }
+
+    /// The dialog scans a box's text for a Bates token once per text, however many frames ask:
+    /// a frame with nothing changed scans nothing, and a changed box is scanned again.
+    #[test]
+    fn a_box_is_scanned_for_a_bates_token_once_per_text() {
+        let mut d = MarksDraft::default();
+        d.hf.text[4] = "<<Bates Number#6#1##>>".into();
+        assert!(d.bates.any(&d.hf.text));
+        let after_first = d.bates.scans;
+        assert_eq!(after_first, 6, "each box once");
+        for _ in 0..100 {
+            assert!(d.bates.any(&d.hf.text) && d.bates.holds(4, &d.hf.text[4]));
+        }
+        assert_eq!(d.bates.scans, after_first, "unchanged text is not scanned again");
+        d.hf.text[4] = "<<Bates Number".into();
+        assert!(!d.bates.any(&d.hf.text), "an unclosed token is text");
+        assert_eq!(d.bates.scans, after_first + 1, "only the changed box");
     }
 
     #[test]

@@ -4,17 +4,46 @@ use pdfcraft_cos::{SaveOptions, write_full};
 
 use super::*;
 
-// Tests hold bytes as slices; the functions take a shared buffer.
+// The classification as the engine asks it, for bytes the tests write inline. Whether a file with
+// a removed image's signature opens as a PDF is the engine's to tell (its open path, tested
+// there); here such a file never does.
+fn kind(name: &str, bytes: &[u8]) -> FileKind {
+    file_kind_with(name, &Arc::new(bytes.to_vec()), |_| false)
+}
+
 fn source_kind(name: &str, bytes: &[u8]) -> Option<SourceKind> {
-    super::source_kind(name, &Arc::new(bytes.to_vec()))
+    match kind(name, bytes) {
+        FileKind::Source(k) => Some(k),
+        FileKind::Removed(_) | FileKind::Unknown => None,
+    }
 }
 
 fn removed_format(name: &str, bytes: &[u8]) -> bool {
-    super::removed_format(name, &Arc::new(bytes.to_vec()))
+    matches!(kind(name, bytes), FileKind::Removed(_))
 }
 
-fn removed_image(bytes: &[u8]) -> bool {
-    super::removed_image(&Arc::new(bytes.to_vec()))
+/// The probe is asked only for a file with a removed image's signature, and at most once; its
+/// answer decides between that image and a PDF.
+#[test]
+fn the_probe_decides_only_files_with_a_removed_image_signature() {
+    let asked = std::cell::Cell::new(0);
+    let probe = |answer: bool| {
+        let asked = &asked;
+        move |_: &Arc<Vec<u8>>| {
+            asked.set(asked.get() + 1);
+            answer
+        }
+    };
+    let gif = Arc::new(b"GIF89a junk\n%PDF-1.7\n".to_vec());
+    assert_eq!(file_kind_with("a.gif", &gif, probe(true)), FileKind::Source(SourceKind::Pdf));
+    assert_eq!(file_kind_with("a.gif", &gif, probe(false)), FileKind::Removed(RemovedFormat::Image));
+    assert_eq!(asked.get(), 2, "once each");
+    for (name, bytes) in [("a.pdf", b"%PDF-1.7".to_vec()), ("a.png", png_bytes(false)), ("a.txt", b"hi".to_vec()), ("a.docx", b"PK\x03\x04".to_vec())]
+    {
+        file_kind_with(name, &Arc::new(bytes), probe(true));
+    }
+    assert_eq!(asked.get(), 2, "never for other files");
+    assert!(starts_like_removed_image(&[0x0A, 5, 1, 4]) && !starts_like_removed_image(b"%PDF-"));
 }
 
 fn reopen(doc: &Document) -> Document {
@@ -4292,60 +4321,4 @@ fn removed_formats_are_recognised_without_decoding() {
     assert!(!removed_format("broken.docx", b"junk\n%PDF-1.7\n"), "a PDF header wins over the name");
     assert!(!removed_format("a.gif", b"%PDF-1.4 GIF89a"));
     assert!(!removed_format("notes.txt", b"hello"));
-}
-
-/// A file with a removed image's signature is that image unless it opens as a PDF with a page:
-/// neither the signature nor a PDF header decides alone.
-#[test]
-fn removed_image_is_told_from_a_pdf_by_opening_it() {
-    assert!(removed_image(b"GIF89a\x01\x00\x01\x00"));
-    assert!(removed_image(&[0xFF, 0x4F, 0xFF, 0x51, 0]));
-    // A GIF with "%PDF-" in a comment extension, well inside the header search: still a GIF.
-    let mut gif = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff!\xfe\x0e%PDF-1.7 note\x00".to_vec();
-    gif.extend_from_slice(b",\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02D\x01\x00;");
-    assert!(removed_image(&gif), "a %PDF- comment doesn't make a GIF a PDF");
-    assert!(removed_format("stamp.gif", &gif) && removed_format("stamp.pdf", &gif));
-    assert_eq!(source_kind("stamp.pdf", &gif), None);
-    // A header with junk around it but nothing a reader can open: still the image it starts as.
-    assert!(removed_image(b"GIF89a junk before the header\n%PDF-1.7\n"));
-    // A real PDF whose leading bytes look like a GIF: a PDF.
-    let mut pdf = b"GIF89a\n".to_vec();
-    pdf.extend_from_slice(&write_full(&blank(200.0, 100.0, 1).unwrap(), &SaveOptions::default()).unwrap());
-    assert!(!removed_image(&pdf), "a PDF with leading bytes like a GIF");
-    assert!(!removed_format("stamp.gif", &pdf));
-    assert_eq!(source_kind("stamp.pdf", &pdf), Some(SourceKind::Pdf));
-    // A PDF that wants a password is a PDF, so the open flows can ask for it: the reader found
-    // its encryption dictionary.
-    let mut locked = blank(200.0, 100.0, 1).unwrap();
-    locked
-        .set_encryption_legacy(&pdfcraft_cos::NewEncryption {
-            algorithm: pdfcraft_cos::Algorithm::Aes256,
-            user_password: "user",
-            owner_password: "owner",
-            permissions: -1,
-            encrypt_metadata: true,
-            seed: [9; 32],
-        })
-        .unwrap();
-    let mut locked_gif = b"GIF89a\n".to_vec();
-    locked_gif.extend_from_slice(&write_full(&locked, &SaveOptions::default()).unwrap());
-    assert!(matches!(Document::open(Arc::new(locked_gif.clone())), Err(pdfcraft_cos::CosError::NeedsPassword)));
-    assert!(!removed_image(&locked_gif), "an encrypted PDF with leading bytes like a GIF");
-    assert!(!removed_format("secret.gif", &locked_gif));
-    assert_eq!(source_kind("secret.pdf", &locked_gif), Some(SourceKind::Pdf));
-    // A PDF with a PCX-like prefix (a 4-bit one) and its header past the header search: the
-    // reader recovers it, so it is a PDF, as File ▸ Open reads it. No early header is needed.
-    let mut late = vec![0x0A, 5, 1, 4];
-    late.resize(PDF_HEADER_SEARCH + 512, 0);
-    late.extend_from_slice(&write_full(&blank(200.0, 100.0, 1).unwrap(), &SaveOptions::default()).unwrap());
-    assert!(Document::open(Arc::new(late.clone())).is_ok(), "the reader opens it");
-    assert!(!removed_image(&late), "a PDF with a PCX-like prefix and a late header");
-    assert_eq!(source_kind("scan.pdf", &late), Some(SourceKind::Pdf));
-    assert_eq!(super::file_kind("scan.pdf", &Arc::new(late.clone())), FileKind::Source(SourceKind::Pdf));
-    assert!(reads_as_pdf(&Arc::new(late)));
-    // The same prefix and padding with nothing a reader can open: a PCX.
-    let mut pcx = vec![0x0A, 5, 1, 4];
-    pcx.resize(PDF_HEADER_SEARCH + 512, 0);
-    assert!(removed_image(&pcx));
-    assert_eq!(super::file_kind("scan.pdf", &Arc::new(pcx)), FileKind::Removed(RemovedFormat::Image));
 }

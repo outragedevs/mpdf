@@ -772,10 +772,11 @@ fn is_image(bytes: &[u8]) -> bool {
             && bytes.get(14..18).and_then(|h| <[u8; 4]>::try_from(h).ok()).is_some_and(|h| matches!(u32::from_le_bytes(h), 12 | 40 | 52 | 56 | 108 | 124)))
 }
 
-/// A GIF, PCX or JPEG 2000 image, by its signature alone: formats mPDF removed
-/// (why/removed-features.md), recognised only so such a file named `.txt` is refused like one
-/// with its own name, not read as text.
-fn is_removed_image(bytes: &[u8]) -> bool {
+/// Whether `bytes` start with the signature of a GIF, PCX or JPEG 2000 image, formats mPDF
+/// removed (why/removed-features.md). The signature alone doesn't decide: a file with one is a
+/// PDF if it opens as one, which only the engine can tell (`pdfcraft_engine::file_kind`, which
+/// hands [`file_kind_with`] its probe). Recognition only: nothing is decoded.
+pub fn starts_like_removed_image(bytes: &[u8]) -> bool {
     bytes.starts_with(b"GIF87a")
         || bytes.starts_with(b"GIF89a")
         // JPEG 2000: the JP2 signature box, or a bare codestream (SOC then SIZ).
@@ -790,45 +791,8 @@ pub const PDF_HEADER_SEARCH: usize = 1024;
 
 /// Whether `bytes` have a PDF header (`%PDF-`) in their first [`PDF_HEADER_SEARCH`] bytes, as the
 /// PDF reader looks for it.
-fn has_pdf_header(bytes: &[u8]) -> bool {
+pub fn has_pdf_header(bytes: &[u8]) -> bool {
     bytes.get(..bytes.len().min(PDF_HEADER_SEARCH)).unwrap_or_default().windows(5).any(|w| w == b"%PDF-")
-}
-
-/// Whether `bytes` open as a PDF with a page, with the open a PDF mark, a stamp and File ▸ Open
-/// use (`pdfcraft_cos::Document::open`, recovery included), then its first page. A PDF header is
-/// no precondition: the reader finds one wherever it lies, or rebuilds the file without it. A
-/// PDF that wants a password, or whose security the reader doesn't support, is a PDF too: the
-/// reader got as far as its encryption dictionary, which only a parsed PDF trailer names, and
-/// the open flows (the password prompt) take it from there. Every other error is no proof. The
-/// open reads the caller's own buffer (the file is not copied to be probed), is lenient and
-/// returns errors, never panics.
-fn opens_as_pdf(bytes: &std::sync::Arc<Vec<u8>>) -> bool {
-    use pdfcraft_cos::CosError;
-    // The open is a last-resort guard away from a panic too: these bytes come from strangers.
-    std::panic::catch_unwind(|| match Document::open(bytes.clone()) {
-        Ok(doc) => pdfcraft_model::page_at(&doc, 0).is_some(),
-        Err(CosError::NeedsPassword | CosError::WrongPassword | CosError::Security(_)) => true,
-        Err(_) => false,
-    })
-    .unwrap_or(false)
-}
-
-/// Whether `bytes` are a GIF, PCX or JPEG 2000 image: they start with the signature of one, and
-/// they do not open as a PDF. What a custom stamp saved before those formats were removed can
-/// still hold. Neither the signature nor a PDF header decides: a file with such a signature is
-/// handed to the PDF reader, and is a PDF if it opens (or asks for a password) and that image
-/// otherwise, wherever a `%PDF-` lies in it. Nothing is decoded. Placing a stamp, the pickers,
-/// the greyed library entries and the open worker all use this one test ([`file_kind`]). It
-/// takes the caller's shared buffer, which the probe reads without copying.
-pub fn removed_image(bytes: &std::sync::Arc<Vec<u8>>) -> bool {
-    is_removed_image(bytes) && !opens_as_pdf(bytes)
-}
-
-/// Whether a picture for a mark or stamp is read as a PDF page rather than as an image: a file
-/// with a removed image's signature when it opens as a PDF ([`removed_image`]), any other with
-/// a PDF header where the reader looks for one.
-pub fn reads_as_pdf(bytes: &std::sync::Arc<Vec<u8>>) -> bool {
-    if is_removed_image(bytes) { opens_as_pdf(bytes) } else { has_pdf_header(bytes) }
 }
 
 /// Extensions of the Office documents mPDF no longer converts (why/removed-features.md).
@@ -837,15 +801,7 @@ const REMOVED_OFFICE_EXTENSIONS: &[&str] = &[
     "pptm", "pot", "potx", "potm", "pps", "ppsx", "ppsm", "odp", "otp",
 ];
 
-/// Whether `bytes` named `name` is a file of a format mPDF removed: a GIF, PCX or JPEG 2000
-/// image ([`removed_image`]), or an Office document (an Office extension, and bytes that start
-/// like one: an OLE compound file, a ZIP package or RTF). An Office file with a PDF header is
-/// never one, so a PDF goes to the PDF reader whatever its name.
-pub fn removed_format(name: &str, bytes: &std::sync::Arc<Vec<u8>>) -> bool {
-    removed_format_kind(name, bytes).is_some()
-}
-
-/// Which removed format a file is ([`removed_format`]).
+/// Which removed format a file is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RemovedFormat {
     /// A GIF, PCX or JPEG 2000 image.
@@ -854,18 +810,7 @@ pub enum RemovedFormat {
     Office,
 }
 
-/// [`removed_format`], naming the format.
-pub fn removed_format_kind(name: &str, bytes: &std::sync::Arc<Vec<u8>>) -> Option<RemovedFormat> {
-    match file_kind(name, bytes) {
-        FileKind::Removed(format) => Some(format),
-        FileKind::Source(_) | FileKind::Unknown => None,
-    }
-}
-
-/// What a file is, told once: what Create reads ([`source_kind`]), a format mPDF removed
-/// ([`removed_format_kind`]), or neither. A file with a removed image's signature is opened as a
-/// PDF at most once here, so a caller that needs both answers (the open worker, off the
-/// interface thread) asks this instead of the two.
+/// What a file is: what Create reads, a format mPDF removed, or neither.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FileKind {
     Source(SourceKind),
@@ -873,9 +818,13 @@ pub enum FileKind {
     Unknown,
 }
 
-/// See [`FileKind`].
-pub fn file_kind(name: &str, bytes: &std::sync::Arc<Vec<u8>>) -> FileKind {
-    if is_removed_image(bytes) {
+/// What `bytes` named `name` are, with `opens_as_pdf` telling a file with a removed image's
+/// signature from a PDF; it is asked at most once, and only for such a file. Otherwise: a PDF
+/// header where the reader looks for one makes a PDF; then an image Create embeds; then an
+/// Office document (an Office extension and bytes that start like one: an OLE compound file, a
+/// ZIP package or RTF), refused; then plain text by its name (`.txt`, `.text`).
+pub fn file_kind_with(name: &str, bytes: &std::sync::Arc<Vec<u8>>, opens_as_pdf: impl FnOnce(&std::sync::Arc<Vec<u8>>) -> bool) -> FileKind {
+    if starts_like_removed_image(bytes) {
         return if opens_as_pdf(bytes) { FileKind::Source(SourceKind::Pdf) } else { FileKind::Removed(RemovedFormat::Image) };
     }
     if has_pdf_header(bytes) {
@@ -892,16 +841,6 @@ pub fn file_kind(name: &str, bytes: &std::sync::Arc<Vec<u8>>) -> FileKind {
     }
     let lower = name.to_ascii_lowercase();
     if lower.ends_with(".txt") || lower.ends_with(".text") { FileKind::Source(SourceKind::Text) } else { FileKind::Unknown }
-}
-
-/// Whether `bytes` named `name` is a PDF, an image Create can embed or plain text (a `.txt` or
-/// `.text` file). `None` for anything else. A file with a removed image's signature is a PDF
-/// only if it opens as one ([`removed_image`]).
-pub fn source_kind(name: &str, bytes: &std::sync::Arc<Vec<u8>>) -> Option<SourceKind> {
-    match file_kind(name, bytes) {
-        FileKind::Source(kind) => Some(kind),
-        FileKind::Removed(_) | FileKind::Unknown => None,
-    }
 }
 
 /// Detect the image format from its bytes; a TIFF may hold several pages, of which the first
