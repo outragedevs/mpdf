@@ -116,11 +116,11 @@ const LOOK_MAX_BYTES: usize = 1 << 20;
 pub struct LookCheck {
     bytes: usize,
     ops: usize,
-    /// What each look paints, by the look and, for one without `/Resources` of its own, the
-    /// object whose resources it then uses: the same form may draw differently for two callers.
-    /// An answer the depth limit cut short keeps the depth it was read at (`Some`): read from
-    /// higher up, the forms it couldn't reach may be reachable.
-    known: HashMap<(ObjRef, Option<ObjRef>), (LookPaint, Option<usize>)>,
+    /// What each look paints, by the look, for one without `/Resources` of its own the object
+    /// whose resources it then uses (the same form may draw differently for two callers), and the
+    /// depth it was read from (how deep its forms could still be followed). An answer is reused
+    /// only for that same start.
+    known: HashMap<(ObjRef, Option<ObjRef>, usize), LookPaint>,
     /// The looks being read: a form drawing one of them again is a cycle.
     open: HashSet<ObjRef>,
 }
@@ -131,21 +131,6 @@ const LOOK_DEPTH: usize = 8;
 impl Default for LookCheck {
     fn default() -> Self {
         Self::within(LOOK_BYTES, LOOK_OPS)
-    }
-}
-
-/// What cut a look's reading short, so its answer holds only where the reading was made.
-#[derive(Clone, Copy, Default)]
-struct Cut {
-    /// The depth limit: from higher up the answer may be fuller.
-    depth: bool,
-    /// A form drawing one still being read: the answer depends on where the reading started.
-    cycle: bool,
-}
-
-impl Cut {
-    fn and(self, other: Cut) -> Cut {
-        Cut { depth: self.depth || other.depth, cycle: self.cycle || other.cycle }
     }
 }
 
@@ -162,8 +147,9 @@ impl LookCheck {
     /// look, its page's). A form's text counts as the look's; an image paints, but whether it
     /// shows text isn't known; a form too deep, drawing itself, or not found isn't known.
     ///
-    /// An answer is kept for the next caller unless the reading was cut short by a form drawing
-    /// one still being read; one the depth limit cut short is reused only as deep or deeper.
+    /// The answer comes with whether a form drawing one still being read cut the reading short.
+    /// Such an answer depends on the looks being read around it, so it is kept only for a look
+    /// read from the top (`depth` 0, nothing around it); every other answer is kept for its start.
     fn paint(
         &mut self,
         doc: &Document,
@@ -171,22 +157,20 @@ impl LookCheck {
         stream: &pdfcraft_cos::Stream,
         inherited: Option<(&Dict, ObjRef)>,
         depth: usize,
-    ) -> (LookPaint, Cut) {
+    ) -> (LookPaint, bool) {
         let own = stream.dict.get(b"Resources").map(|o| doc.resolve(o));
         let own = own.as_deref().and_then(Object::as_dict);
-        let key = (r, if own.is_some() { None } else { inherited.map(|(_, owner)| owner) });
-        match self.known.get(&key) {
-            Some(&(known, None)) => return (known, Cut::default()),
-            Some(&(known, Some(at))) if depth >= at => return (known, Cut { depth: true, cycle: false }),
-            _ => {}
+        let key = (r, if own.is_some() { None } else { inherited.map(|(_, owner)| owner) }, depth);
+        if let Some(&known) = self.known.get(&key) {
+            return (known, false);
         }
         if depth > LOOK_DEPTH {
-            return (LookPaint::Unknown, Cut { depth: true, cycle: false });
+            return (LookPaint::Unknown, false);
         }
         if !self.open.insert(r) {
-            return (LookPaint::Unknown, Cut { depth: false, cycle: true });
+            return (LookPaint::Unknown, true);
         }
-        let mut cut_by = Cut::default();
+        let mut cycle = false;
         let resources = own.map(|d| (d, r)).or(inherited);
         #[cfg(test)]
         LOOK_READS.with(|c| c.set(c.get().saturating_add(1)));
@@ -208,7 +192,7 @@ impl LookCheck {
                     self.ops = left;
                     if op.op.as_slice() == b"Do" {
                         let (drawn, cut) = self.drawn(doc, resources, op.last_name(), depth);
-                        cut_by = cut_by.and(cut);
+                        cycle |= cut;
                         match drawn {
                             LookPaint::Paints { text: Some(true) } => {
                                 paints = true;
@@ -242,30 +226,26 @@ impl LookCheck {
             }
         };
         self.open.remove(&r);
-        // Text found is found from anywhere; otherwise a cut answer holds only where it was read.
-        if matches!(paint, LookPaint::Paints { text: Some(true) }) {
-            cut_by = Cut::default();
+        if !cycle || depth == 0 {
+            self.known.insert(key, paint);
         }
-        if !cut_by.cycle {
-            self.known.insert(key, (paint, cut_by.depth.then_some(depth)));
-        }
-        (paint, cut_by)
+        (paint, cycle)
     }
 
     /// What the XObject `name` of `resources` paints when a look draws it: a form, what it paints;
     /// an image paints, showing text or not, which isn't known; one not found isn't known.
-    fn drawn(&mut self, doc: &Document, resources: Option<(&Dict, ObjRef)>, name: Option<&[u8]>, depth: usize) -> (LookPaint, Cut) {
+    fn drawn(&mut self, doc: &Document, resources: Option<(&Dict, ObjRef)>, name: Option<&[u8]>, depth: usize) -> (LookPaint, bool) {
         let xobjects = resources.and_then(|(r, _)| r.get(b"XObject")).map(|x| doc.resolve(x));
         let Some(r) = name.and_then(|n| xobjects.as_deref().and_then(Object::as_dict)?.get(n)?.as_ref()) else {
-            return (LookPaint::Unknown, Cut::default());
+            return (LookPaint::Unknown, false);
         };
         let object = doc.get(r);
-        let Object::Stream(form) = &*object else { return (LookPaint::Unknown, Cut::default()) };
+        let Object::Stream(form) = &*object else { return (LookPaint::Unknown, false) };
         // The subtype as the renderer reads it, through a reference too.
         let subtype = form.dict.get(b"Subtype").map(|o| doc.resolve(o));
         match subtype.as_deref().and_then(Object::as_name) {
             Some(b"Form") => self.paint(doc, r, form, resources, depth.saturating_add(1)),
-            _ => (LookPaint::Paints { text: None }, Cut::default()),
+            _ => (LookPaint::Paints { text: None }, false),
         }
     }
 }

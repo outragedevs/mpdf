@@ -1127,6 +1127,95 @@ fn a_look_cut_off_by_a_cycle_is_read_again_from_its_own_start() {
     assert_eq!(crate::bake_paint(&doc, &inner, None, &mut looks), alone, "after the outer widget");
 }
 
+/// A form's answer is reused only for the same start: a form read at the depth limit, then from
+/// higher up (where a form it draws can be read), is still not known to the next widget reaching
+/// it at the limit.
+#[test]
+fn a_look_read_from_higher_up_is_not_reused_at_the_depth_limit() {
+    let form =
+        |next: usize| stream(&format!("/Type /XObject /Subtype /Form /BBox [0 0 10 10] /Resources << /XObject << /X {next} 0 R >> >>"), "/X Do");
+    let widget = |look: usize| format!("<< /Type /Annot /Subtype /Widget /Rect [10 10 20 20] /AP << /N {look} 0 R >> >>");
+    // 7 is the shared form, drawing 8, a line. Widgets 4 and 6 reach 7 eight deep, through the
+    // chains 9 to 16 and 24 to 31; widget 5 reaches it seven deep, through 17 to 23.
+    let mut objs: Vec<String> = vec![
+        "<< /Type /Catalog /Pages 2 0 R >>".into(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>".into(),
+        widget(9),
+        widget(17),
+        widget(24),
+        form(8),
+        stream("/Type /XObject /Subtype /Form /BBox [0 0 10 10]", "0 0 m 10 10 l S"),
+    ];
+    for (first, last) in [(9, 16), (17, 23), (24, 31)] {
+        objs.extend((first..=last).map(|n| form(if n == last { 7 } else { n + 1 })));
+    }
+    let doc = build(&objs.iter().map(String::as_str).collect::<Vec<_>>());
+    let w = |n: u32| doc.get(ObjRef::new(n, 0)).as_dict().cloned().unwrap();
+    let mut looks = crate::LookCheck::default();
+    assert_eq!(crate::bake_paint(&doc, &w(4), None, &mut looks), crate::LookPaint::Unknown, "eight deep");
+    assert_eq!(crate::bake_paint(&doc, &w(5), None, &mut looks), crate::LookPaint::Paints { text: Some(false) }, "seven deep");
+    assert_eq!(crate::bake_paint(&doc, &w(6), None, &mut looks), crate::LookPaint::Unknown, "eight deep again");
+}
+
+/// Widgets sharing a look whose forms draw each other read it once, its answer kept for them:
+/// the allowance is left for a later widget's look.
+#[test]
+fn a_shared_cyclic_look_is_read_once() {
+    const N: usize = 100;
+    let widget = |look: usize| format!("<< /Type /Annot /Subtype /Widget /Rect [10 10 20 20] /AP << /N {look} 0 R >> >>");
+    // 6 draws 7, which draws 6 back and a line; widget 4 and its copies show 6, widget 5 shows 8.
+    let (w6, w8) = (widget(6), widget(8));
+    let objs = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>",
+        &w6,
+        &w8,
+        &stream("/Type /XObject /Subtype /Form /BBox [0 0 10 10] /Resources << /XObject << /X 7 0 R >> >>", "/X Do"),
+        &stream("/Type /XObject /Subtype /Form /BBox [0 0 10 10] /Resources << /XObject << /X 6 0 R >> >>", "/X Do 0 0 m 10 10 l S"),
+        &stream("/Type /XObject /Subtype /Form /BBox [0 0 10 10]", "0 0 m 10 10 l S"),
+    ];
+    let doc = build(&objs);
+    let w = |n: u32| doc.get(ObjRef::new(n, 0)).as_dict().cloned().unwrap();
+    crate::flatten::LOOK_READS.with(|c| c.set(0));
+    // Enough for one reading of the cyclic look and the line, not for a reading per widget.
+    let mut looks = crate::LookCheck::within(1 << 20, 50);
+    let first = crate::bake_paint(&doc, &w(4), None, &mut looks);
+    assert_eq!(first, crate::LookPaint::Paints { text: None });
+    for _ in 1..N {
+        assert_eq!(crate::bake_paint(&doc, &w(4), None, &mut looks), first);
+    }
+    assert_eq!(crate::flatten::LOOK_READS.with(std::cell::Cell::get), 2, "each form read once");
+    assert_eq!(crate::bake_paint(&doc, &w(5), None, &mut looks), crate::LookPaint::Paints { text: Some(false) }, "a later look");
+}
+
+/// A nested form a cycle cut short is read again by the next look reaching it, even at the same
+/// depth: what it reads as depends on the looks being read around it.
+#[test]
+fn a_nested_form_cut_off_by_a_cycle_is_read_again_at_the_same_depth() {
+    let widget = |look: usize| format!("<< /Type /Annot /Subtype /Widget /Rect [10 10 20 20] /AP << /N {look} 0 R >> >>");
+    // 6 (widget 4's look) draws 7 and a line; 7 draws 6 back; 8 (widget 5's look) draws 7 too.
+    let (w6, w8) = (widget(6), widget(8));
+    let objs = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>",
+        &w6,
+        &w8,
+        &stream("/Type /XObject /Subtype /Form /BBox [0 0 10 10] /Resources << /XObject << /X 7 0 R >> >>", "/X Do 0 0 m 10 10 l S"),
+        &stream("/Type /XObject /Subtype /Form /BBox [0 0 10 10] /Resources << /XObject << /X 6 0 R >> >>", "/X Do"),
+        &stream("/Type /XObject /Subtype /Form /BBox [0 0 10 10] /Resources << /XObject << /X 7 0 R >> >>", "/X Do"),
+    ];
+    let doc = build(&objs);
+    let w = |n: u32| doc.get(ObjRef::new(n, 0)).as_dict().cloned().unwrap();
+    let alone = crate::bake_paint(&doc, &w(5), None, &mut crate::LookCheck::default());
+    assert_eq!(alone, crate::LookPaint::Paints { text: None }, "read alone");
+    let mut looks = crate::LookCheck::default();
+    assert_eq!(crate::bake_paint(&doc, &w(4), None, &mut looks), crate::LookPaint::Paints { text: None });
+    assert_eq!(crate::bake_paint(&doc, &w(5), None, &mut looks), alone, "after widget 4");
+}
+
 /// A nested form whose `/Subtype` is a reference to `/Form` is read as a form, as the renderer
 /// reads it: its text counts.
 #[test]
