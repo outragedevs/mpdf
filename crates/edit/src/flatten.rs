@@ -742,13 +742,18 @@ impl LookCheck {
 /// `/Font`; `Some(true)` for `[font size]` with a finite size other than zero; `Some(false)` for a
 /// zero size or an entry it can't read.
 fn font_size(doc: &Document, state: &Dict) -> Option<Option<bool>> {
-    let font = state.get(b"Font")?;
-    let font = doc.resolve(font);
-    let size = font.as_array().filter(|a| a.len() == 2).and_then(|a| match a.get(1) {
-        Some(indirect @ Object::Ref(_)) => doc.resolve(indirect).as_f64(),
-        Some(direct) => direct.as_f64(),
-        None => None,
-    });
+    // A direct array borrowed, a referenced one through the document; its length checked first.
+    let size_of = |a: &[Object]| -> Option<f64> {
+        match a {
+            [_, indirect @ Object::Ref(_)] => doc.resolve(indirect).as_f64(),
+            [_, direct] => direct.as_f64(),
+            _ => None,
+        }
+    };
+    let size = match state.get(b"Font")? {
+        indirect @ Object::Ref(_) => doc.resolve(indirect).as_array().and_then(|a| size_of(a)),
+        direct => direct.as_array().and_then(|a| size_of(a)),
+    };
     Some(Some(size.is_some_and(|n| n.is_finite() && n != 0.0)))
 }
 
@@ -832,7 +837,9 @@ fn form_matrix(doc: &Document, dict: &Dict) -> [f64; 6] {
 /// 8.1 step 1), as a widget's look is placed: the `/BBox` must be four numbers, and the box finite
 /// with width and height. Whether the whole placement collapses is [`placement`]'s to say.
 fn form_box(doc: &Document, dict: &Dict) -> Option<[f64; 4]> {
-    let b = numbers::<4>(doc, dict, b"BBox")?;
+    // The box as the renderer keeps it (f32), which it also clips the form to: placed by the same
+    // numbers, what is baked is what the viewer shows, its size and origin alike.
+    let b = renderer_box(doc, dict)?;
     let m = form_matrix(doc, dict);
     let pts = [(b[0], b[1]), (b[2], b[1]), (b[0], b[3]), (b[2], b[3])].map(|(x, y)| (m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]));
     let (x0, x1) = pts.iter().fold((f64::MAX, f64::MIN), |(a, b), p| (a.min(p.0), b.max(p.0)));
@@ -931,13 +938,6 @@ pub(crate) fn placement_cm(m: [f64; 6]) -> Option<String> {
 /// scale ([`invertible`]): a `/Matrix` that the mapping onto `rect` makes well conditioned again
 /// is placed; one that collapses the look isn't.
 pub(crate) fn placement(doc: &Document, form: &Dict, rect: [f64; 4]) -> Option<[f64; 6]> {
-    // The renderer clips the form to its box as f32; placed by the file's box, the two must
-    // agree, or what is baked isn't what is shown (a fill past a box f32 rounds away).
-    let (file, shown) = (numbers::<4>(doc, form, b"BBox")?, renderer_box(doc, form)?);
-    let agree = |a: f64, b: f64| (a - b).abs() <= 1e-6 * a.abs().max(b.abs()).max(f64::MIN_POSITIVE);
-    if !(agree(file[2] - file[0], shown[2] - shown[0]) && agree(file[3] - file[1], shown[3] - shown[1])) {
-        return None;
-    }
     // An empty appearance (e.g. replies) has no box: nothing to draw.
     let [x0, y0, x1, y1] = form_box(doc, form)?;
     let (sx, sy) = ((rect[2] - rect[0]) / (x1 - x0), (rect[3] - rect[1]) / (y1 - y0));

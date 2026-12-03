@@ -1522,11 +1522,11 @@ fn a_box_narrow_only_at_f32_is_not_placed() {
     assert_eq!(crate::bake_paint(&doc, &widget, None, &mut crate::LookCheck::default()), crate::LookPaint::Unknown);
 }
 
-/// A look is placed by the box the file gives, at its own precision, where the renderer's `f32`
-/// box agrees with it; where rounding changes the box (a narrow one far from the origin), it
-/// isn't placed at all rather than baked at a scale the renderer doesn't show.
+/// A look is placed by its box as the renderer keeps it (`f32`), which it also clips the form to:
+/// what is baked is what the viewer shows, size and origin alike. An ordinary fractional box is
+/// placed; one that `f32` leaves without width shows nothing and isn't.
 #[test]
-fn a_look_is_placed_by_its_box_only_where_f32_agrees() {
+fn a_look_is_placed_by_its_box_as_the_renderer_keeps_it() {
     let placed = |bbox: &str| {
         let objs = [
             "<< /Type /Catalog /Pages 2 0 R >>",
@@ -1539,10 +1539,14 @@ fn a_look_is_placed_by_its_box_only_where_f32_agrees() {
         let Object::Stream(form) = &*look else { panic!("a stream") };
         crate::flatten::placement(&doc, &form.dict, [0.0, 0.0, 20.0, 10.0])
     };
-    let m = placed("[0 0 0.02 10]").expect("placed");
-    assert!((m[0] - 20.0 / 0.02).abs() / (20.0 / 0.02) < 1e-9, "{m:?}");
-    assert_eq!(placed("[100000 0 100000.02 10]"), None, "f32 makes it 0.0234 wide");
-    assert_eq!(placed("[0.01 0 0.0100000005 1]"), None);
+    let f32_of = |v: f64| f64::from(v as f32);
+    // [100 0 100.1 10]: placed, scaled and moved by the f32 box the renderer clips to.
+    let m = placed("[100 0 100.1 10]").expect("an ordinary fractional box is placed");
+    let (x0, x1) = (f32_of(100.0), f32_of(100.1));
+    assert!((m[0] - 20.0 / (x1 - x0)).abs() < 1e-9 * m[0].abs(), "{m:?}");
+    assert!((m[4] - (0.0 - x0 * m[0])).abs() < 1e-6 * m[4].abs().max(1.0), "{m:?}");
+    // Sides that differ only beyond f32: no width where it is drawn.
+    assert_eq!(placed("[100000000 0 100000001 10]"), None);
 }
 
 /// Following a kept reading again is charged for the names it looks up as well as its events:
