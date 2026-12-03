@@ -1272,20 +1272,53 @@ fn widget_plan(
             (None, _) => WidgetPlan::Drop,
         }
     };
-    // A widget dictionary of its own (not its field's) that stores a value, which its field
-    // doesn't have (the reader takes the field's), would take it away unbaked: it stays.
+    // A widget that holds a value by any source would take it away unbaked: it stays.
+    if plan == WidgetPlan::Drop && holds_value(doc, f, w, widget.as_dict()) { WidgetPlan::Block(Blocker::NoAppearance) } else { plan }
+}
+
+/// Whether widget `w` of field `f` (its dictionary `d`) holds a value that dropping it would lose,
+/// by any source: its field's as the reader reads it, the widget's own `/V`, or one it inherits
+/// through `/Parent` (the reader may not, for a widget its form lists itself). An empty string or
+/// array is none; past the depth limit there is one. A check box's or radio button's value is
+/// its field's choice, which the field's own check covers, and its Off is none: only a widget
+/// dictionary of its own is asked for one, and only for its own `/V`.
+fn holds_value(doc: &pdfcraft_cos::Document, f: &pdfcraft_forms::Field, w: &pdfcraft_forms::Widget, d: Option<&pdfcraft_cos::Dict>) -> bool {
+    use pdfcraft_cos::Object;
     let button = matches!(f.kind, pdfcraft_forms::FieldKind::CheckBox | pdfcraft_forms::FieldKind::Radio);
-    let own_value = || {
-        w.obj != f.obj
-            && widget.as_dict().and_then(|d| d.get(b"V")).is_some_and(|v| match &*doc.resolve(v) {
-                pdfcraft_cos::Object::Null => false,
-                pdfcraft_cos::Object::String(s) => !s.to_text().is_empty(),
-                pdfcraft_cos::Object::Array(a) => !a.is_empty(),
-                pdfcraft_cos::Object::Name(n) if button => n.as_slice() != b"Off",
-                _ => true,
-            })
+    if !button && f.value_set {
+        return true;
+    }
+    let Some(d) = d.filter(|_| !button || w.obj != f.obj) else { return false };
+    let full = |o: &Object| match o {
+        Object::Null => false,
+        Object::String(s) => !s.to_text().is_empty(),
+        Object::Array(a) => !a.is_empty(),
+        Object::Name(n) if button => n.as_slice() != b"Off",
+        _ => true,
     };
-    if plan == WidgetPlan::Drop && own_value() { WidgetPlan::Block(Blocker::NoAppearance) } else { plan }
+    // Read where it is: a direct value as it stands, a referenced one through the document.
+    let value = |v: &Object| match v {
+        Object::Ref(r) => full(&doc.get(*r)),
+        direct => full(direct),
+    };
+    if let Some(v) = d.get(b"V") {
+        return value(v);
+    }
+    if button {
+        return false;
+    }
+    let mut next = d.reference(b"Parent");
+    let mut seen = std::collections::HashSet::new();
+    for _ in 0..64 {
+        let Some(parent) = next.filter(|p| seen.insert(*p)) else { return false };
+        let node = doc.get(parent);
+        let Some(pd) = node.as_dict() else { return false };
+        if let Some(v) = pd.get(b"V") {
+            return value(v);
+        }
+        next = pd.reference(b"Parent");
+    }
+    true
 }
 
 /// Flatten comments and/or form fields on every page ([`Edit::Flatten`]). A form's fields go all

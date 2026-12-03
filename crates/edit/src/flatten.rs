@@ -416,41 +416,67 @@ fn left_in_form(doc: &Document, before: &Document, explained: &HashSet<BlockedAt
             }
         }
     }
-    // A field under which something already said stays is explained by it. Each node and each
-    // `/Kids` array object once, and no deeper than the limit whatever the node: a cycle through
-    // a dictionary written into a list goes through an object too, which ends it.
-    let mut seen = HashSet::new();
-    let mut explains = |entry: &Object| {
-        let mut stack = vec![(entry.clone(), 0usize)];
-        let mut found = false;
-        while let Some((node, depth)) = stack.pop() {
-            #[cfg(test)]
-            EXPLAIN_STEPS.with(|c| c.set(c.get().saturating_add(1)));
-            if let Some(r) = node.as_ref() {
-                found |= explained.contains(&BlockedAt::Object(r));
-                if depth > 64 || !seen.insert(r) {
-                    continue;
-                }
-            } else if depth > 64 {
-                continue;
-            }
-            let Some(kids) = doc.resolve(&node).as_dict().and_then(|d| d.get(b"Kids").cloned()) else { continue };
-            if kids.as_ref().is_some_and(|r| !seen.insert(r)) {
-                continue;
-            }
-            let kids = doc.resolve(&kids).as_array().cloned().unwrap_or_default();
-            stack.extend(kids.into_iter().map(|k| (k, depth + 1)));
-        }
-        found
-    };
+    // A field under which something already said stays is explained by it.
+    let mut walk = Explains { doc, explained, known: HashMap::new(), open: HashSet::new() };
     let now: HashSet<ObjRef> = top_fields(doc).iter().filter_map(Object::as_ref).collect();
     for (k, entry) in top_fields(before).iter().enumerate() {
         let here = at(entry, None, k);
-        if entry.as_ref().is_none_or(|r| now.contains(&r)) && !explained.contains(&here) && !explains(entry) {
+        if entry.as_ref().is_none_or(|r| now.contains(&r)) && !explained.contains(&here) && !walk.node(entry, 0) {
             left.push(Blocked { at: here, why: Blocker::Left });
         }
     }
     left
+}
+
+/// Whether a field-tree node has something already explained under it ([`left_in_form`]). Each
+/// object (a node, or a `/Kids` array) is answered once and the answer reused, so a branch two
+/// fields share counts for both; one still being walked (a cycle) answers no, and nothing deeper
+/// than the limit is walked.
+struct Explains<'a> {
+    doc: &'a Document,
+    explained: &'a HashSet<BlockedAt>,
+    known: HashMap<ObjRef, bool>,
+    open: HashSet<ObjRef>,
+}
+
+impl Explains<'_> {
+    fn node(&mut self, node: &Object, depth: usize) -> bool {
+        #[cfg(test)]
+        EXPLAIN_STEPS.with(|c| c.set(c.get().saturating_add(1)));
+        if depth > 64 {
+            return node.as_ref().is_some_and(|r| self.explained.contains(&BlockedAt::Object(r)));
+        }
+        let kids = |s: &Self| s.doc.resolve(node).as_dict().and_then(|d| d.get(b"Kids").cloned());
+        match node.as_ref() {
+            Some(r) => self.object(r, |s| s.explained.contains(&BlockedAt::Object(r)) || kids(s).is_some_and(|k| s.kids(&k, depth))),
+            None => kids(self).is_some_and(|k| self.kids(&k, depth)),
+        }
+    }
+
+    fn kids(&mut self, kids: &Object, depth: usize) -> bool {
+        let list = |s: &mut Self| {
+            let list = s.doc.resolve(kids).as_array().cloned().unwrap_or_default();
+            list.iter().any(|k| s.node(k, depth + 1))
+        };
+        match kids.as_ref() {
+            Some(r) => self.object(r, list),
+            None => list(self),
+        }
+    }
+
+    /// The answer for object `r`, worked out by `answer` once.
+    fn object(&mut self, r: ObjRef, answer: impl FnOnce(&mut Self) -> bool) -> bool {
+        if let Some(&found) = self.known.get(&r) {
+            return found;
+        }
+        if !self.open.insert(r) {
+            return false;
+        }
+        let found = answer(self);
+        self.open.remove(&r);
+        self.known.insert(r, found);
+        found
+    }
 }
 
 /// What [`flatten_form`] does with a widget, as its caller decided from the form reader and the

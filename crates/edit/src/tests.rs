@@ -925,6 +925,27 @@ fn flattening_a_form_drops_what_it_is_told_and_keeps_what_it_isnt() {
     assert!(pdfcraft_model::pages(&doc)[0].dict.get(b"Annots").is_none(), "the widget went");
 }
 
+/// A branch two fields share is walked once and its answer reused: the hidden widget under it is
+/// the one blocker, and neither field is said again as left.
+#[test]
+fn a_shared_field_branch_counts_its_blocker_once() {
+    let page = stream("", " ");
+    let mut doc = build(&[
+        "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [5 0 R 6 0 R] >> >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << >> /Contents 4 0 R /Annots [8 0 R] >>",
+        &page,
+        "<< /T (a) /Kids [7 0 R] >>",
+        "<< /T (b) /Kids [7 0 R] >>",
+        "<< /T (c) /Kids [8 0 R] >>",
+        "<< /Type /Annot /Subtype /Widget /FT /Tx /F 2 /Rect [10 10 150 40] /AP << /N 9 0 R >> >>",
+        &stream("/Type /XObject /Subtype /Form /BBox [0 0 140 30]", "0 0 m 10 10 l S"),
+    ]);
+    let widgets = every_widget(&doc, crate::WidgetPlan::Bake);
+    let done = flatten_form(&mut doc, &[0], false, true, plan(&widgets)).unwrap();
+    assert_eq!(done.blocked, [Blocked { at: BlockedAt::Object(ObjRef::new(8, 0)), why: Blocker::Hidden }]);
+}
+
 /// A field tree whose `/Kids` lead back to themselves through a dictionary written into the list
 /// ends: the form is kept, with that entry said, instead of the check walking it forever.
 #[test]
