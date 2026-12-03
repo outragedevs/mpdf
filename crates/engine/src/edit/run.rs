@@ -1220,10 +1220,13 @@ fn run_flatten(doc: &mut pdfcraft_cos::Document, comments: bool, fields: bool, c
     let shape = fields.then(|| pdfcraft_xfa::xfa_shape(doc)).flatten();
     let n = pdfcraft_model::pages(doc).len();
     let read = if fields { pdfcraft_forms::fields(doc) } else { Vec::new() };
-    // Each field and widget by the field's name; one without, by its object.
-    let names: std::collections::HashMap<pdfcraft_cos::ObjRef, &str> =
-        read.iter().flat_map(|f| f.widgets.iter().map(|w| w.obj).chain(std::iter::once(f.obj)).map(move |r| (r, f.name.as_str()))).collect();
-    let name = |r: pdfcraft_cos::ObjRef| names.get(&r).map_or_else(|| format!("object {}", r.num), |n| (*n).to_owned());
+    // Each widget and field dictionary by its field (dictionary and name); one the reader
+    // doesn't know, by its object.
+    let owner: std::collections::HashMap<pdfcraft_cos::ObjRef, (pdfcraft_cos::ObjRef, &str)> =
+        read.iter().flat_map(|f| f.widgets.iter().map(|w| w.obj).chain(std::iter::once(f.obj)).map(move |r| (r, (f.obj, f.name.as_str())))).collect();
+    let field = |r: pdfcraft_cos::ObjRef| {
+        owner.get(&r).map_or_else(|| (BlockedAt::Object(r), format!("object {}", r.num)), |(f, n)| (BlockedAt::Object(*f), (*n).to_owned()))
+    };
     // A form that asks viewers to draw its fields may store looks that don't show their values:
     // a field with a value is not baked from them.
     let need = pdfcraft_forms::need_appearances(doc);
@@ -1232,16 +1235,15 @@ fn run_flatten(doc: &mut pdfcraft_cos::Document, comments: bool, fields: bool, c
     // What only the reader sees, decided before anything changes: a value with no widget on a
     // page to show it, a field it can't read, a dynamic XFA form never laid out (without its
     // XFA only placeholders would remain, so it can't go).
-    let mut blocked: Vec<(String, FieldBlock)> =
-        read.iter().filter(|f| f.value_set && f.widgets.iter().all(|w| w.page.is_none())).map(|f| (name(f.obj), FieldBlock::NoWidget)).collect();
+    let mut held: Vec<(pdfcraft_cos::ObjRef, FieldBlock)> =
+        read.iter().filter(|f| f.value_set && f.widgets.iter().all(|w| w.page.is_none())).map(|f| (f.obj, FieldBlock::NoWidget)).collect();
     if fields {
-        blocked.extend(unread_fields(doc, &read).into_iter().map(|r| (name(r), FieldBlock::Unknown)));
+        held.extend(unread_fields(doc, &read).into_iter().map(|r| (r, FieldBlock::Unknown)));
     }
-    if shape.is_some_and(|s| !s.strippable()) {
-        blocked.push(("the XFA form".into(), FieldBlock::DynamicXfa));
-    }
+    let dynamic = shape.is_some_and(|s| !s.strippable());
     let pages: Vec<usize> = (0..n).collect();
-    let done = pdfcraft_edit::flatten_form(doc, &pages, comments, fields, &untrusted, !blocked.is_empty())?;
+    let held_refs: std::collections::HashSet<pdfcraft_cos::ObjRef> = held.iter().map(|(r, _)| *r).collect();
+    let done = pdfcraft_edit::flatten_form(doc, &pages, comments, fields, &untrusted, &held_refs, dynamic || !held.is_empty())?;
     // No field changed: the session leaves the XFA data alone too (over a batch, only if none did).
     cx.fields_unchanged &= !done.fields;
     if fields && !done.fields {
@@ -1256,21 +1258,37 @@ fn run_flatten(doc: &mut pdfcraft_cos::Document, comments: bool, fields: bool, c
                 Blocker::OutsidePages => FieldBlock::OutsidePages,
                 Blocker::Left => FieldBlock::Left,
                 Blocker::Refused => FieldBlock::Refused,
+                Blocker::Unchosen => FieldBlock::Unchosen,
             };
-            let label = match b.at {
-                BlockedAt::Object(r) => name(r),
+            let (key, label) = match b.at {
+                BlockedAt::Object(r) => field(r),
                 BlockedAt::Entry { page: Some(p), index } => {
-                    format!("entry {} of page {}'s annotations", index.saturating_add(1), p.saturating_add(1))
+                    (b.at, format!("entry {} of page {}'s annotations", index.saturating_add(1), p.saturating_add(1)))
                 }
-                BlockedAt::Entry { page: None, index } => format!("entry {} of the form's field list", index.saturating_add(1)),
-                BlockedAt::Form => "the form".into(),
+                BlockedAt::Entry { page: None, index } => (b.at, format!("entry {} of the form's field list", index.saturating_add(1))),
+                BlockedAt::Form => (b.at, "the form".into()),
             };
-            (label, why)
+            (key, label, why)
         });
-        // One entry per field (its widgets and dictionaries share its name), and per entry
-        // written into a list itself (by its place).
-        let mut said = std::collections::HashSet::new();
-        let mut listed: Vec<(String, FieldBlock)> = widgets.chain(blocked).filter(|(n, _)| said.insert(n.clone())).collect();
+        let xfa = dynamic.then(|| (BlockedAt::Form, "the XFA form".to_owned(), FieldBlock::DynamicXfa));
+        let reader = held.iter().map(|&(r, why)| {
+            let (key, label) = field(r);
+            (key, label, why)
+        });
+        // One entry per field (its widgets and dictionaries are one), and per entry written into
+        // a list itself (by its place); a field's more specific reason over "left".
+        let mut at: std::collections::HashMap<BlockedAt, usize> = std::collections::HashMap::new();
+        let mut listed: Vec<(String, FieldBlock)> = Vec::new();
+        for (key, label, why) in widgets.chain(reader).chain(xfa) {
+            match at.get(&key).and_then(|&i| listed.get_mut(i)) {
+                Some(entry) if entry.1 == FieldBlock::Left => entry.1 = why,
+                Some(_) => {}
+                None => {
+                    at.insert(key, listed.len());
+                    listed.push((label, why));
+                }
+            }
+        }
         let count = listed.len();
         listed.truncate(crate::FIELDS_LISTED);
         cx.fields_not_flattened = Some((count, listed));

@@ -734,6 +734,7 @@ const LOCAL_DE: &[(&str, &str)] = &[
         "dieses dynamische Formular wurde nie aufgebaut und hat daher keine Felder zum Übernehmen",
     ),
     ("a page couldn't take the baked fields", "eine Seite konnte die übernommenen Felder nicht aufnehmen"),
+    ("its chosen option couldn't be baked with it", "seine gewählte Option ließ sich nicht mit übernehmen"),
     ("; 1 file had warnings (see the Action Wizard)", "; 1 Datei mit Hinweisen (siehe Aktionsassistent)"),
     ("; {n} files had warnings (see the Action Wizard)", "; {n} Dateien mit Hinweisen (siehe Aktionsassistent)"),
     ("Notes from the last run", "Hinweise aus dem letzten Lauf"),

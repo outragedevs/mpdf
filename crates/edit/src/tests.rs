@@ -823,11 +823,11 @@ fn flattening_a_form_needs_every_widget_on_the_chosen_pages() {
     ]);
     let before = doc.clone();
     let none = std::collections::HashSet::new();
-    let done = flatten_form(&mut doc, &[0], true, true, &none, false).unwrap();
+    let done = flatten_form(&mut doc, &[0], true, true, &none, &none, false).unwrap();
     let blocked = vec![Blocked { at: BlockedAt::Object(ObjRef::new(7, 0)), why: Blocker::OutsidePages }];
     assert_eq!(done, FormFlattened { drawn: 0, fields: false, blocked });
     assert_eq!(doc.modified_objects(), before.modified_objects(), "nothing changed");
-    let done = flatten_form(&mut doc, &[0, 1], true, true, &none, false).unwrap();
+    let done = flatten_form(&mut doc, &[0, 1], true, true, &none, &none, false).unwrap();
     assert_eq!(done, FormFlattened { drawn: 2, fields: true, blocked: vec![] });
     let form = doc.get(ObjRef::new(1, 0)).as_dict().and_then(|c| c.get(b"AcroForm").cloned()).unwrap();
     let fields = doc.resolve(&form).as_dict().and_then(|f| f.get(b"Fields").cloned()).unwrap();
@@ -851,12 +851,28 @@ fn a_refused_field_page_keeps_the_form_and_still_flattens_comments() {
         "<< /Type /Annot /Subtype /Square /Rect [10 10 50 50] /C [1 0 0] /AP << /N 9 0 R >> >>",
         &stream("/Type /XObject /Subtype /Form /BBox [0 0 140 30]", "0 0 m 10 10 l S"),
     ]);
-    let done = flatten_form(&mut doc, &[0, 1], true, true, &std::collections::HashSet::new(), false).unwrap();
+    let done = flatten_form(&mut doc, &[0, 1], true, true, &std::collections::HashSet::new(), &std::collections::HashSet::new(), false).unwrap();
     assert_eq!(done, FormFlattened { drawn: 1, fields: false, blocked: vec![Blocked { at: BlockedAt::Form, why: Blocker::Refused }] });
     let annots = |p: usize| {
         pdfcraft_model::pages(&doc)[p].dict.get(b"Annots").map(|a| doc.resolve(a)).and_then(|a| a.as_array().map(|a| a.len())).unwrap_or(0)
     };
     assert_eq!((annots(0), annots(1)), (1, 0), "the widget stays, the comment was baked");
+}
+
+/// A page that isn't in the document is an error, before anything is tried, with or without the
+/// comments.
+#[test]
+fn flattening_a_form_on_a_missing_page_is_an_error() {
+    let none = std::collections::HashSet::new();
+    for comments in [false, true] {
+        let mut doc = build(&[
+            "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [] >> >>",
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>",
+        ]);
+        let r = flatten_form(&mut doc, &[5], comments, true, &none, &none, false);
+        assert!(matches!(r, Err(EditError::NoSuchPage(_))), "{comments}: {r:?}");
+    }
 }
 
 /// #1794, #5631: a reply this builder cannot draw goes with the comment it replies to, as its

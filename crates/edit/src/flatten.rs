@@ -81,6 +81,17 @@ fn has_value(doc: &Document, widget: &Dict, off_is_none: bool) -> bool {
     true
 }
 
+/// Why a widget's stored look can't be baked, checked before anything is drawn: one that may not
+/// show the value (`untrusted`), one with `?` in it, or one with no area (`rect`) to show it in.
+fn look_blocker(widget: &Dict, entry: &Object, untrusted: &HashSet<ObjRef>, rect: Option<[f64; 4]>) -> Option<Blocker> {
+    entry
+        .as_ref()
+        .filter(|r| untrusted.contains(r))
+        .map(|_| Blocker::NeedAppearances)
+        .or_else(|| pdfcraft_fonts::undrawn_mark(widget).map(|_| Blocker::Undrawn))
+        .or_else(|| rect.filter(|r| r[2] - r[0] < 1e-9 || r[3] - r[1] < 1e-9).map(|_| Blocker::NoAppearance))
+}
+
 /// Whether a check box or radio button widget is in its own Off state (`/AS /Off`) with its
 /// normal looks given by state (`/AP /N` a dictionary): it shows nothing when there is no Off look,
 /// by design (ISO 32000-2 §12.7.5.2.3), whatever its field's value.
@@ -349,6 +360,8 @@ pub enum Blocker {
     Left,
     /// Baking the fields was refused (a page whose content can't take what is drawn on top, say).
     Refused,
+    /// A button blank by design in its Off state whose field's chosen button wasn't baked with it.
+    Unchosen,
 }
 
 /// Where a [`Blocked`] is: an object, or an entry written into a list itself, by its position
@@ -378,23 +391,49 @@ fn top_fields(doc: &Document) -> Vec<Object> {
     fields.and_then(|f| doc.resolve(&f).as_array().cloned()).unwrap_or_default()
 }
 
-/// What of the form a field pass left in `doc`: a widget on any page, an entry of `/Fields` (by
-/// its place in `before`'s, the document as it was; one written into the list itself always
-/// stays).
-fn left_in_form(doc: &Document, before: &Document) -> Vec<Blocked> {
+/// What of the form a field pass left in `doc` that `explained` doesn't account for: a widget on
+/// a page, an entry of `/Fields` with nothing explained under it. Both by their place in `before`
+/// (the document as it was): one written into a list itself always stays.
+fn left_in_form(doc: &Document, before: &Document, explained: &HashSet<BlockedAt>) -> Vec<Blocked> {
     let at = |entry: &Object, page: Option<usize>, index: usize| entry.as_ref().map_or(BlockedAt::Entry { page, index }, BlockedAt::Object);
+    let annots = |doc: &Document, page: &pdfcraft_model::Page| {
+        page.dict.get(b"Annots").map(|a| doc.resolve(a)).and_then(|a| a.as_array().cloned()).unwrap_or_default()
+    };
     let mut left = Vec::new();
-    for (i, page) in page_list(doc).iter().enumerate() {
-        let list = page.dict.get(b"Annots").map(|a| doc.resolve(a)).and_then(|a| a.as_array().cloned()).unwrap_or_default();
-        for (k, entry) in list.iter().enumerate() {
-            if doc.resolve(entry).as_dict().is_some_and(|d| d.name(b"Subtype") == Some(b"Widget")) {
-                left.push(Blocked { at: at(entry, Some(i), k), why: Blocker::Left });
+    for (i, (was, is)) in page_list(before).iter().zip(page_list(doc).iter()).enumerate() {
+        let now: HashSet<ObjRef> = annots(doc, is).iter().filter_map(Object::as_ref).collect();
+        for (k, entry) in annots(before, was).iter().enumerate() {
+            let widget = before.resolve(entry).as_dict().is_some_and(|d| d.name(b"Subtype") == Some(b"Widget"));
+            let here = at(entry, Some(i), k);
+            if widget && entry.as_ref().is_none_or(|r| now.contains(&r)) && !explained.contains(&here) {
+                left.push(Blocked { at: here, why: Blocker::Left });
             }
         }
     }
+    // A field under which something already said stays is explained by it. Each node once.
+    let mut seen = HashSet::new();
+    let mut explains = |entry: &Object| {
+        let mut stack = vec![(entry.clone(), 0usize)];
+        let mut found = false;
+        while let Some((node, depth)) = stack.pop() {
+            if let Some(r) = node.as_ref() {
+                found |= explained.contains(&BlockedAt::Object(r));
+                if depth > 64 || !seen.insert(r) {
+                    continue;
+                }
+            }
+            let kids = doc.resolve(&node).as_dict().and_then(|d| d.get(b"Kids").cloned()).and_then(|k| doc.resolve(&k).as_array().cloned());
+            stack.extend(kids.unwrap_or_default().into_iter().map(|k| (k, depth + 1)));
+        }
+        found
+    };
     let now: HashSet<ObjRef> = top_fields(doc).iter().filter_map(Object::as_ref).collect();
-    let stays = |entry: &Object| entry.as_ref().is_none_or(|r| now.contains(&r));
-    left.extend(top_fields(before).iter().enumerate().filter(|(_, e)| stays(e)).map(|(k, e)| Blocked { at: at(e, None, k), why: Blocker::Left }));
+    for (k, entry) in top_fields(before).iter().enumerate() {
+        let here = at(entry, None, k);
+        if entry.as_ref().is_none_or(|r| now.contains(&r)) && !explained.contains(&here) && !explains(entry) {
+            left.push(Blocked { at: here, why: Blocker::Left });
+        }
+    }
     left
 }
 
@@ -411,21 +450,25 @@ pub struct FormFlattened {
 /// every widget of the document must bake from its stored appearance (on a chosen page, shown,
 /// trusted: not in `untrusted`, not marked `?`), and then all are baked and the field tree goes as
 /// [`flatten`] takes it, provided that leaves no widget on a page and no field in the form;
-/// otherwise no field changes and what blocked it is returned. With `hold`, the caller already
-/// knows the form can't go: the widgets are checked for the report only.
+/// otherwise no field changes and what blocked it is returned (what is left besides, unless
+/// `held` or another blocker explains it). With `hold`, the caller already knows the form can't
+/// go (for the fields `held`, say): the widgets are checked for the report only.
 pub fn flatten_form(
     doc: &mut Document,
     pages: &[usize],
     comments: bool,
     fields: bool,
     untrusted: &HashSet<ObjRef>,
+    held: &HashSet<ObjRef>,
     hold: bool,
 ) -> Result<FormFlattened, EditError> {
+    check(pages, page_list(doc).len())?;
     if fields {
         let mut work = doc.clone();
         // A refusal while baking the fields keeps the form; the comments pass below says its own.
-        let (drawn, mut blocked) = flatten_in(&mut work, pages, Which::Comments { comments, fields: true }, Some(untrusted))
-            .unwrap_or_else(|_| (0, vec![Blocked { at: BlockedAt::Form, why: Blocker::Refused }]));
+        let trial = flatten_in(&mut work, pages, Which::Comments { comments, fields: true }, Some(untrusted));
+        let tried = trial.is_ok();
+        let (drawn, mut blocked) = trial.unwrap_or_else(|_| (0, vec![Blocked { at: BlockedAt::Form, why: Blocker::Refused }]));
         let all = page_list(doc);
         for (i, page) in all.iter().enumerate().filter(|(i, _)| !pages.contains(i)) {
             let list = page.dict.get(b"Annots").map(|a| doc.resolve(a)).and_then(|a| a.as_array().cloned()).unwrap_or_default();
@@ -437,13 +480,14 @@ pub fn flatten_form(
             }
         }
         // The result is checked, not only the steps: whatever is left of the form, for any
-        // reason, keeps it as it was.
+        // reason, keeps it as it was, and is said with the rest.
+        if tried {
+            let explained: HashSet<BlockedAt> = blocked.iter().map(|b| b.at).chain(held.iter().map(|r| BlockedAt::Object(*r))).collect();
+            blocked.extend(left_in_form(&work, doc, &explained));
+        }
         if blocked.is_empty() && !hold {
-            blocked = left_in_form(&work, doc);
-            if blocked.is_empty() {
-                *doc = work;
-                return Ok(FormFlattened { drawn, fields: true, blocked });
-            }
+            *doc = work;
+            return Ok(FormFlattened { drawn, fields: true, blocked });
         }
         let drawn = if comments { flatten_which(doc, pages, Which::Comments { comments, fields: false })? } else { 0 };
         return Ok(FormFlattened { drawn, fields: false, blocked });
@@ -604,6 +648,10 @@ fn flatten_in(doc: &mut Document, pages: &[usize], which: Which, untrusted: Opti
     let mut drawn = 0;
     let mut blocked = Vec::new();
     let mut removed_widgets: HashSet<ObjRef> = HashSet::new();
+    // Checked: fields with a button in its on state baked, and buttons left blank by design in
+    // their Off state, by field, which go only with their field's chosen one (checked at the end).
+    let mut chosen: HashSet<ObjRef> = HashSet::new();
+    let mut waived: Vec<(ObjRef, BlockedAt)> = Vec::new();
     for &i in pages {
         let page = all[i].clone();
         let annots_obj = page.dict.get(b"Annots").cloned();
@@ -661,19 +709,9 @@ fn flatten_in(doc: &mut Document, pages: &[usize], which: Which, untrusted: Opti
                 continue;
             }
             let rect = nums(doc, d.get(b"Rect")).filter(|r| r.len() == 4).map(|r| [r[0].min(r[2]), r[1].min(r[3]), r[0].max(r[2]), r[1].max(r[3])]);
-            // Checked before anything is drawn: a stored look that may not show the value, one
-            // with `?` in it, or one with no area to show it in.
-            if let Some(untrusted) = check {
-                let why = entry
-                    .as_ref()
-                    .filter(|r| untrusted.contains(r))
-                    .map(|_| Blocker::NeedAppearances)
-                    .or_else(|| pdfcraft_fonts::undrawn_mark(d).map(|_| Blocker::Undrawn))
-                    .or_else(|| rect.filter(|r| r[2] - r[0] < 1e-9 || r[3] - r[1] < 1e-9).map(|_| Blocker::NoAppearance));
-                if let Some(why) = why {
-                    block(why);
-                    continue;
-                }
+            if let Some(why) = check.and_then(|untrusted| look_blocker(d, entry, untrusted, rect)) {
+                block(why);
+                continue;
             }
             let mut drew = false;
             if let (Some(ap), Some(rect)) = (appearance(doc, d), rect) {
@@ -714,11 +752,19 @@ fn flatten_in(doc: &mut Document, pages: &[usize], which: Which, untrusted: Opti
             // is none): it would be lost with nothing in its place. One in its own Off state whose
             // looks are by state shows nothing by design, as the viewer draws it (an Off state may
             // go without an appearance): it goes, its field's value shown by another.
+            let field = d.reference(b"Parent").or(entry.as_ref());
+            if drew && check.is_some() && d.name(b"AS") != Some(b"Off") {
+                chosen.extend(field);
+            }
             if !drew {
                 let blank = check.is_some() && blank_off(doc, d);
-                if check.is_some() && !blank && has_value(doc, d, true) {
+                let valued = check.is_some() && has_value(doc, d, true);
+                if valued && !blank {
                     block(Blocker::NoAppearance);
                     continue;
+                }
+                if let (true, Some(f), Some(r)) = (valued, field, entry.as_ref()) {
+                    waived.push((f, BlockedAt::Object(r)));
                 }
                 let keep = !blank && appearance(doc, d).is_none() && (!widget || has_value(doc, d, false));
                 if keep && let Some(r) = entry.as_ref() {
@@ -798,6 +844,9 @@ fn flatten_in(doc: &mut Document, pages: &[usize], which: Which, untrusted: Opti
             .collect();
         prune_fields(doc, &removed_widgets, orphans.then_some(&on_page))?;
     }
+    // A button blank by design goes only with its field's chosen one baked: otherwise the choice
+    // would be lost with nothing on the page.
+    blocked.extend(waived.into_iter().filter(|(f, _)| !chosen.contains(f)).map(|(_, at)| Blocked { at, why: Blocker::Unchosen }));
     Ok((drawn, blocked))
 }
 

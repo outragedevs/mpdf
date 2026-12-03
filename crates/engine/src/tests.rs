@@ -5086,6 +5086,55 @@ fn a_radio_button_blank_when_off_doesnt_keep_the_form() {
     assert_eq!(page_texts(&s, id), ["FR"], "the chosen button is baked");
 }
 
+/// A button blank by design when Off goes only with its field's chosen button baked: here the
+/// chosen one is on no page, so the group keeps the form, and why is said.
+#[test]
+fn a_radio_button_blank_when_off_keeps_the_form_without_its_chosen_one() {
+    let pdf = pdf_of(&[
+        "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [6 0 R] /DA (/Helv 0 Tf 0 g) /DR << /Font << /Helv 5 0 R >> >> >> >>".into(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 300 400] >>".into(),
+        "<< /Type /Page /Parent 2 0 R /Annots [7 0 R] >>".into(),
+        "<< /Length 0 >>\nstream\n\nendstream".into(),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".into(),
+        "<< /FT /Btn /Ff 49152 /T (lang) /V /fr /Kids [7 0 R 8 0 R] >>".into(),
+        "<< /Type /Annot /Subtype /Widget /Parent 6 0 R /AS /Off /Rect [20 360 180 380] /P 3 0 R /AP << /N << /en 9 0 R >> >> >>".into(),
+        "<< /Type /Annot /Subtype /Widget /Parent 6 0 R /AS /fr /Rect [20 330 180 350] /AP << /N << /fr 9 0 R >> >> >>".into(),
+        shown_text("FR"),
+    ]);
+    let mut s = Session::new().with_clock(|| 1_700_000_000);
+    let id = s.open("form.pdf", None, Arc::new(pdf), None).unwrap();
+    s.apply(id, Edit::Flatten { comments: false, fields: true }).unwrap();
+    let d = s.get(id).unwrap();
+    assert!(!d.dirty, "nothing changed");
+    assert_eq!(d.edit_notices, [EditNotice::FieldsNotFlattened { count: 1, fields: vec![("lang".into(), crate::FieldBlock::Unchosen)] }]);
+}
+
+/// Everything that keeps the form is said at once: a hidden field, and an entry written into the
+/// form's field list itself that would be left; two fields without a name are two, not one.
+#[test]
+fn flattening_says_what_is_left_besides_the_blockers_and_counts_fields_by_object() {
+    let pdf = pdf_of(&[
+        "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [6 0 R 7 0 R 8 0 R << /FT /Tx /T (listed) /V (x) >>] /DA (/Helv 0 Tf 0 g) /DR << /Font << /Helv 5 0 R >> >> >> >>".into(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 300 400] >>".into(),
+        "<< /Type /Page /Parent 2 0 R /Annots [6 0 R 7 0 R 8 0 R] >>".into(),
+        "<< /Length 0 >>\nstream\n\nendstream".into(),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".into(),
+        "<< /Type /Annot /Subtype /Widget /FT /Tx /T (secret) /V (x) /F 2 /Rect [20 360 180 380] /P 3 0 R /AP << /N 9 0 R >> >>".into(),
+        "<< /Type /Annot /Subtype /Widget /FT /Tx /V (a) /F 2 /Rect [20 330 180 350] /P 3 0 R /AP << /N 9 0 R >> >>".into(),
+        "<< /Type /Annot /Subtype /Widget /FT /Tx /V (b) /F 2 /Rect [20 300 180 320] /P 3 0 R /AP << /N 9 0 R >> >>".into(),
+        shown_text("x"),
+    ]);
+    let mut s = Session::new().with_clock(|| 1_700_000_000);
+    let id = s.open("form.pdf", None, Arc::new(pdf), None).unwrap();
+    s.apply(id, Edit::Flatten { comments: false, fields: true }).unwrap();
+    let d = s.get(id).unwrap();
+    let [EditNotice::FieldsNotFlattened { count, fields }] = d.edit_notices.as_slice() else { panic!("{:?}", d.edit_notices) };
+    assert_eq!(*count, 4, "{fields:?}");
+    assert_eq!(fields.first(), Some(&("secret".to_string(), crate::FieldBlock::Hidden)));
+    assert_eq!(fields.iter().filter(|(_, why)| *why == crate::FieldBlock::Hidden).count(), 3, "both unnamed fields too: {fields:?}");
+    assert!(fields.contains(&("entry 4 of the form's field list".to_string(), crate::FieldBlock::Left)), "{fields:?}");
+}
+
 /// A form that leaves its fields' looks to the viewer (`/NeedAppearances`) may store looks that
 /// don't show their values: one with a value keeps every field as it was, unbaked.
 #[test]
@@ -5194,6 +5243,21 @@ fn a_batch_of_a_flatten_that_changed_no_field_leaves_the_xfa_data_alone() {
     s.apply(id, Edit::Batch { label: "Flatten".into(), edits: vec![Edit::Flatten { comments: false, fields: true }] }).unwrap();
     let d = s.get(id).unwrap();
     assert!(!d.dirty && d.can_undo().is_none(), "nothing changed");
+    let xdp = pdfcraft_xfa::read_packets(&d.editor.as_ref().unwrap().cos).unwrap().unwrap().xdp;
+    assert!(!xdp.contains("datasets"), "no XFA data written: {xdp}");
+}
+
+/// A batch of a flatten that changed no field and an edit of the metadata: no field changed, so
+/// no XFA data is written.
+#[test]
+fn a_batch_that_changes_no_field_leaves_the_xfa_data_alone() {
+    let xdp = "<xdp:xdp xmlns:xdp=\"http://ns.adobe.com/xdp/\"><template xmlns=\"http://www.xfa.org/schema/xfa-template/3.3/\"><subform name=\"form1\"/></template></xdp:xdp>";
+    let mut s = Session::new().with_clock(|| 1_700_000_000);
+    let id = s.open("form.pdf", None, Arc::new(xfa_form_with(xdp, "/F 2")), None).unwrap();
+    let edits = vec![Edit::Flatten { comments: false, fields: true }, Edit::SetInfo { key: "Title".into(), value: "Q3".into() }];
+    s.apply(id, Edit::Batch { label: "Flatten".into(), edits }).unwrap();
+    let d = s.get(id).unwrap();
+    assert_eq!(d.info.title.as_deref(), Some("Q3"));
     let xdp = pdfcraft_xfa::read_packets(&d.editor.as_ref().unwrap().cos).unwrap().unwrap().xdp;
     assert!(!xdp.contains("datasets"), "no XFA data written: {xdp}");
 }
