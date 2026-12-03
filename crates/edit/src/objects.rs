@@ -10,6 +10,7 @@ use crate::text::ContentStream;
 use crate::{Content, EditError};
 
 mod clip;
+pub(crate) use clip::paints;
 pub use clip::{CopiedObjects, copy_objects, paste_objects};
 
 pub const MAX_MOVE_OBJECTS: usize = 1_000;

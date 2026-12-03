@@ -5402,6 +5402,49 @@ fn a_listed_widget_that_inherits_a_value_keeps_the_form() {
     assert_eq!(fields.first().map(|(_, why)| *why), Some(crate::FieldBlock::NoAppearance), "{fields:?}");
 }
 
+/// A check box its form lists itself that inherits a chosen state through `/Parent` (the reader
+/// reads it as unchecked) and shows nothing in its Off state would take that choice away: no
+/// widget baked shows it, so it keeps the form.
+#[test]
+fn a_listed_box_that_inherits_its_choice_keeps_the_form() {
+    let pdf = flatten_form(
+        "",
+        "7 0 R",
+        &[
+            "<< /V /Yes /Kids [7 0 R] >>",
+            "<< /Type /Annot /Subtype /Widget /FT /Btn /T (ok) /Parent 6 0 R /AS /Off /Rect [20 300 35 315] /P 3 0 R /AP << /N << /Yes 8 0 R >> >> >>",
+            &shown_text("X"),
+        ],
+    );
+    let mut s = Session::new().with_clock(|| 1_700_000_000);
+    let id = s.open("form.pdf", None, Arc::new(pdf), None).unwrap();
+    s.apply(id, Edit::Flatten { comments: false, fields: true }).unwrap();
+    let d = s.get(id).unwrap();
+    assert!(!d.dirty, "nothing changed");
+    assert_eq!(d.edit_notices, [EditNotice::FieldsNotFlattened { count: 1, fields: vec![("ok".into(), crate::FieldBlock::NoAppearance)] }]);
+}
+
+/// A filled field whose stored look (picked by an indirect `/AS`) paints nothing would lose its
+/// value baked: it keeps the form.
+#[test]
+fn a_filled_field_whose_look_paints_nothing_keeps_the_form() {
+    let pdf = flatten_form(
+        "",
+        "6 0 R",
+        &[
+            "<< /Type /Annot /Subtype /Widget /FT /Tx /T (name) /V (Ada) /AS 7 0 R /Rect [20 360 180 380] /P 3 0 R /AP << /N << /On 8 0 R >> >> >>",
+            "/On",
+            "<< /Type /XObject /Subtype /Form /BBox [0 0 160 20] /Length 0 >>\nstream\n\nendstream",
+        ],
+    );
+    let mut s = Session::new().with_clock(|| 1_700_000_000);
+    let id = s.open("form.pdf", None, Arc::new(pdf), None).unwrap();
+    s.apply(id, Edit::Flatten { comments: false, fields: true }).unwrap();
+    let d = s.get(id).unwrap();
+    assert!(!d.dirty, "nothing changed");
+    assert_eq!(d.edit_notices, [EditNotice::FieldsNotFlattened { count: 1, fields: vec![("name".into(), crate::FieldBlock::NoAppearance)] }]);
+}
+
 /// The Off-state rules are a check box's or radio button's: a filled text field whose widget
 /// says `/AS /Off` and stores no look still shows its value in a viewer, so it keeps the form,
 /// its value untouched.
@@ -5424,7 +5467,7 @@ fn a_checked_box_with_one_look_and_no_state_bakes() {
     let pdf = flatten_form(
         "",
         "6 0 R",
-        &["<< /Type /Annot /Subtype /Widget /FT /Btn /T (ok) /V /Yes /Rect [20 360 180 380] /P 3 0 R /AP << /N 4 0 R >> >>"],
+        &["<< /Type /Annot /Subtype /Widget /FT /Btn /T (ok) /V /Yes /Rect [20 360 180 380] /P 3 0 R /AP << /N 7 0 R >> >>", &shown_text("X")],
     );
     let mut s = Session::new().with_clock(|| 1_700_000_000);
     let id = s.open("form.pdf", None, Arc::new(pdf), None).unwrap();
@@ -5547,7 +5590,7 @@ fn flattening_says_every_field_that_keeps_the_form_and_still_bakes_comments() {
         "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [6 0 R 7 0 R 8 0 R 9 0 R 10 0 R] /DA (/Helv 0 Tf 0 g) /DR << /Font << /Helv 5 0 R >> >> >> >>".into(),
         "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 300 400] >>".into(),
         "<< /Type /Page /Parent 2 0 R /Annots [6 0 R 7 0 R 8 0 R << /Type /Annot /Subtype /Widget /FT /Tx /T (inline) /V (x) /Rect [20 100 180 120] /AP << /N 11 0 R >> >> 12 0 R] >>".into(),
-        "<< /Type /XObject /Subtype /Form /BBox [0 0 160 20] /Length 0 >>\nstream\n\nendstream".into(),
+        "<< /Type /XObject /Subtype /Form /BBox [0 0 160 20] /Length 13 >>\nstream\n0 0 m 1 1 l S\nendstream".into(),
         "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".into(),
         "<< /Type /Annot /Subtype /Widget /FT /Tx /T (shown) /V (Ada) /Rect [20 360 180 380] /P 3 0 R /AP << /N 11 0 R >> >>".into(),
         "<< /Type /Annot /Subtype /Widget /FT /Tx /T (secret) /V (x) /F 2 /Rect [20 330 180 350] /P 3 0 R /AP << /N 11 0 R >> >>".into(),

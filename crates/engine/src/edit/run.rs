@@ -1212,7 +1212,8 @@ fn unread_fields(doc: &pdfcraft_cos::Document, read: &[pdfcraft_forms::Field]) -
 /// What flattening does with each widget on a page of the fields `read`, decided once per field
 /// from what the form reader read and the viewer's own rules, and the fields that keep the form
 /// whatever happens to their widgets: one with a value that no widget to bake shows (for a check
-/// box or radio button, a widget showing the chosen state).
+/// box or radio button, a widget showing the chosen state). Of a field that doesn't keep it, a
+/// widget to drop that holds a value no widget to bake shows ([`holds_value`]) stays.
 fn plan_form(
     doc: &pdfcraft_cos::Document,
     read: &[pdfcraft_forms::Field],
@@ -1226,16 +1227,28 @@ fn plan_form(
         let button = matches!(f.kind, FieldKind::CheckBox | FieldKind::Radio);
         let chosen = f.value.first().filter(|v| !v.is_empty() && v.as_str() != "Off");
         let mut shown = false;
+        // The states the widgets to bake show (a check box's or radio button's).
+        let mut baked = std::collections::HashSet::new();
+        let mut plans = Vec::new();
         for w in f.widgets.iter().filter(|w| w.page.is_some()) {
             // What this widget shows of the value: for a check box or radio button, the chosen
             // state when it shows that state; any other widget shows the value.
-            let shows_value = if button { chosen.is_some_and(|c| pdfcraft_forms::shown_state(f, w).as_ref() == Some(c)) } else { f.value_set };
+            let state = pdfcraft_forms::shown_state(f, w);
+            let shows_value = if button { chosen.is_some_and(|c| state.as_ref() == Some(c)) } else { f.value_set };
             let plan = widget_plan(doc, f, w, need, shows_value);
             shown |= plan == WidgetPlan::Bake && shows_value;
-            widgets.insert(w.obj, plan);
+            if plan == WidgetPlan::Bake {
+                baked.extend(state.map(|s| pdfcraft_forms::name_bytes(&s)));
+            }
+            plans.push((w, plan));
         }
-        if f.value_set && !shown && f.widgets.iter().any(|w| w.page.is_some()) {
+        let keeps = f.value_set && !shown && !plans.is_empty();
+        if keeps {
             held.push((f.obj, if button { crate::FieldBlock::Unchosen } else { crate::FieldBlock::NoAppearance }));
+        }
+        for (w, plan) in plans {
+            let loses = !keeps && plan == WidgetPlan::Drop && holds_value(doc, f, doc.get(w.obj).as_dict(), &baked);
+            widgets.insert(w.obj, if loses { WidgetPlan::Block(pdfcraft_edit::Blocker::NoAppearance) } else { plan });
         }
     }
     (widgets, held)
@@ -1256,7 +1269,7 @@ fn widget_plan(
 ) -> pdfcraft_edit::WidgetPlan {
     use pdfcraft_edit::{Blocker, WidgetPlan};
     let widget = doc.get(w.obj);
-    let plan = if pdfcraft_forms::viewer_makes_look(doc, f, w, need) {
+    if pdfcraft_forms::viewer_makes_look(doc, f, w, need) {
         match (need, pdfcraft_forms::viewer_look_visible(doc, f, w)) {
             (true, _) => WidgetPlan::Block(Blocker::NeedAppearances),
             (false, true) => WidgetPlan::Block(Blocker::NoAppearance),
@@ -1271,29 +1284,31 @@ fn widget_plan(
             (None, _) if shows_value => WidgetPlan::Block(Blocker::NoAppearance),
             (None, _) => WidgetPlan::Drop,
         }
-    };
-    // A widget that holds a value by any source would take it away unbaked: it stays.
-    if plan == WidgetPlan::Drop && holds_value(doc, f, w, widget.as_dict()) { WidgetPlan::Block(Blocker::NoAppearance) } else { plan }
+    }
 }
 
-/// Whether widget `w` of field `f` (its dictionary `d`) holds a value that dropping it would lose,
+/// Whether a widget of field `f` (its dictionary `d`) holds a value that dropping it would lose,
 /// by any source: its field's as the reader reads it, the widget's own `/V`, or one it inherits
 /// through `/Parent` (the reader may not, for a widget its form lists itself). An empty string or
-/// array is none; past the depth limit there is one. A check box's or radio button's value is
-/// its field's choice, which the field's own check covers, and its Off is none: only a widget
-/// dictionary of its own is asked for one, and only for its own `/V`.
-fn holds_value(doc: &pdfcraft_cos::Document, f: &pdfcraft_forms::Field, w: &pdfcraft_forms::Widget, d: Option<&pdfcraft_cos::Dict>) -> bool {
+/// array is none; past the depth limit there is one. A check box's or radio button's value is a
+/// state: its Off is none, and one that a widget to bake shows (`baked`) is kept by that widget.
+fn holds_value(
+    doc: &pdfcraft_cos::Document,
+    f: &pdfcraft_forms::Field,
+    d: Option<&pdfcraft_cos::Dict>,
+    baked: &std::collections::HashSet<Vec<u8>>,
+) -> bool {
     use pdfcraft_cos::Object;
     let button = matches!(f.kind, pdfcraft_forms::FieldKind::CheckBox | pdfcraft_forms::FieldKind::Radio);
     if !button && f.value_set {
         return true;
     }
-    let Some(d) = d.filter(|_| !button || w.obj != f.obj) else { return false };
+    let Some(d) = d else { return false };
     let full = |o: &Object| match o {
         Object::Null => false,
         Object::String(s) => !s.to_text().is_empty(),
         Object::Array(a) => !a.is_empty(),
-        Object::Name(n) if button => n.as_slice() != b"Off",
+        Object::Name(n) if button => n.as_slice() != b"Off" && !baked.contains(n.as_slice()),
         _ => true,
     };
     // Read where it is: a direct value as it stands, a referenced one through the document.
@@ -1303,9 +1318,6 @@ fn holds_value(doc: &pdfcraft_cos::Document, f: &pdfcraft_forms::Field, w: &pdfc
     };
     if let Some(v) = d.get(b"V") {
         return value(v);
-    }
-    if button {
-        return false;
     }
     let mut next = d.reference(b"Parent");
     let mut seen = std::collections::HashSet::new();

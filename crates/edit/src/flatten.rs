@@ -87,14 +87,21 @@ pub fn baked_appearance(doc: &Document, widget: &Dict) -> Option<ObjRef> {
 }
 
 /// Whether baking a widget draws something: it has a stored appearance ([`baked_appearance`])
-/// that can be placed (a bounding box with area) on a `/Rect` with area. A viewer shows nothing
-/// for one that can't.
+/// whose content paints (an operator that paints, as copying page objects tells them), and that
+/// can be placed (a bounding box with area) on a `/Rect` with area. A viewer shows nothing for
+/// one that can't; content that can't be read counts as painting nothing.
 pub fn bake_draws(doc: &Document, widget: &Dict) -> bool {
     let rect = nums(doc, widget.get(b"Rect")).filter(|r| r.len() == 4 && (r[2] - r[0]).abs() >= 1e-9 && (r[3] - r[1]).abs() >= 1e-9);
-    let form = appearance(doc, widget).and_then(|ap| doc.get(ap).as_dict().cloned());
-    match (rect, form) {
-        (Some(r), Some(form)) => placement(doc, &form, [r[0].min(r[2]), r[1].min(r[3]), r[0].max(r[2]), r[1].max(r[3])]).is_some(),
-        _ => false,
+    let Some(ap) = appearance(doc, widget) else { return false };
+    let look = doc.get(ap);
+    let Object::Stream(stream) = &*look else { return false };
+    let paints = || {
+        let content = pdfcraft_cos::DecodeBudget::new(crate::ungroup::MAX_FORM_BYTES, 0).decode_strict(doc, stream);
+        content.is_ok_and(|c| pdfcraft_content::parse(&c).ops.iter().any(crate::objects::paints))
+    };
+    match rect {
+        Some(r) => placement(doc, &stream.dict, [r[0].min(r[2]), r[1].min(r[3]), r[0].max(r[2]), r[1].max(r[3])]).is_some() && paints(),
+        None => false,
     }
 }
 
