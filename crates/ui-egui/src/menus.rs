@@ -11,7 +11,7 @@ use craft_keymap::{Key, Mods};
 use craft_menu::{
     Builtin, Chord, CommandRef, Document, Gate, Item, ItemRole, ItemState, Labeled, LayoutOptions, Menu, MenuBar, MenuRole, Node, Target,
 };
-use pdfcraft_engine::catalog::{Availability, TOOL_GROUPS};
+use pdfcraft_engine::catalog::TOOL_GROUPS;
 use pdfcraft_engine::commands::{self, Shortcut};
 
 use crate::canvas::{Fit, PageLayout};
@@ -421,18 +421,18 @@ impl PdfCraftApp {
         Node::submenu(crate::i18n::menu_label("file.open_recent", label), items)
     }
 
-    /// View ▸ Tools: the All tools groups, each a submenu of its ready tools that no other menu
-    /// lists, sections apart.
+    /// View ▸ Tools: the All tools groups, each a submenu of its tools that no other menu and no
+    /// group before it lists, sections apart.
     fn tools_menu(&self, used: &[&str], mac: bool) -> Vec<Node> {
+        // Edit a PDF and Organize pages share their page tools: each is listed once.
+        let mut seen: Vec<&str> = Vec::new();
         TOOL_GROUPS
             .iter()
-            .filter(|g| g.availability == Availability::Ready)
             .map(|group| {
                 let mut nodes = Vec::new();
-                let mut seen: Vec<&str> = Vec::new();
                 for section in group.sections {
                     nodes.push(Node::Separator);
-                    for tool in section.items.iter().filter(|t| t.availability == Availability::Ready) {
+                    for tool in section.items {
                         let actions: &[&'static str] = if tool.actions.is_empty() { std::slice::from_ref(&tool.command) } else { tool.actions };
                         for &id in actions {
                             if commands::command(id).is_none() || used.contains(&id) || seen.contains(&id) {

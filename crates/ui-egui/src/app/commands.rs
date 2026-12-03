@@ -1,7 +1,7 @@
 use super::*;
 
 impl PdfCraftApp {
-    /// Run a catalogue command. Commands that aren't implemented yet say which milestone ships them.
+    /// Run a catalogue command. An id that names no command says so.
     pub fn run_command(&mut self, command: &str) {
         if let Some(spec) = pdfcraft_engine::commands::command(command) {
             use pdfcraft_engine::commands::Needs;
@@ -19,18 +19,8 @@ impl PdfCraftApp {
             self.execute(command);
             return;
         }
-        // Not implemented yet: say which milestone ships it.
-        let when = pdfcraft_engine::catalog::TOOL_GROUPS
-            .iter()
-            .flat_map(|g| g.sections.iter().flat_map(|s| s.items.iter()))
-            .find(|i| i.command == command)
-            .map(|i| match i.availability {
-                pdfcraft_engine::catalog::Availability::Planned(m) => crate::i18n::fmt(tl!("ships in milestone {m}"), &[("m", m)]),
-                pdfcraft_engine::catalog::Availability::Provider => tl!("needs an AI provider (off by default)").to_string(),
-                pdfcraft_engine::catalog::Availability::Ready => tl!("is available").to_string(),
-            })
-            .unwrap_or_else(|| tl!("is not available yet").to_string());
-        self.notify_fmt("`{command}` {when}", &[("command", command), ("when", &when)]);
+        // Every catalogue entry is a registered command; anything else names no command.
+        self.notify_fmt("Unknown command: {command}", &[("command", command)]);
     }
 
     /// Ask for a file to open, then run `spec` on it once it is open (or unlocked). Nothing runs

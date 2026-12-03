@@ -107,6 +107,19 @@ the automation tools and the tests. Removed so far:
   `doc_audit_space` is refused saying so. Reduce file size (one click), `doc_optimize` with all
   its settings and `doc_batch` stay, and so does the optimization engine (`crates/optimize`,
   `crates/engine/src/optimizer.rs`) they share.
+- **Placeholder tools.** All tools no longer lists entries that did nothing in this build, with
+  their "Planned", milestone and "AI" marks: Use print production (Output preview, Preflight; Set
+  page boxes stays under Organize pages), the AI assistant (Summarize, Ask about this document,
+  Translate: mPDF makes no network connections, so no provider can exist), Document actions
+  under Use JavaScript (its Console and Document JavaScripts entries now open the JavaScript
+  console and the document's scripts, which work), Add search index, Spreadsheet (.xlsx) and
+  PostScript / EPS export, Encrypt with certificate, Timestamp, Make accessible, Archive
+  documents, Fix reading order, Save as PDF/X, Save as PDF/UA and Preflight; the accessibility
+  tools that work (the checker and its report, automatic tagging, the Tags panel with the reading
+  order, alternate text) stay. Organize pages no
+  longer shows Page templates, nor Format text the Bulleted list and Numbered list buttons. Every
+  entry left works, so none carries a "Ready" mark any more; Cloud and Stamp under Add comments,
+  marked planned though they worked, now run like the others.
 
 **Why:** every feature is code to review, dependencies to update and behaviour to keep working on
 the office's servers. A feature nobody uses only costs that.

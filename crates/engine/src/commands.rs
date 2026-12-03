@@ -496,13 +496,12 @@ mod tests {
     }
 
     #[test]
-    fn every_ready_catalogue_item_is_a_registered_command() {
+    fn every_catalogue_item_is_a_registered_command() {
+        // mPDF lists no placeholders: an entry that runs nothing is not shown at all.
         for g in crate::catalog::TOOL_GROUPS {
             for s in g.sections {
                 for i in s.items {
-                    if i.availability == crate::catalog::Availability::Ready {
-                        assert!(command(i.command).is_some(), "catalogue item {} ({}) is Ready but not registered", i.label, i.command);
-                    }
+                    assert!(command(i.command).is_some(), "catalogue item {} ({}) is not a registered command", i.label, i.command);
                 }
             }
         }
