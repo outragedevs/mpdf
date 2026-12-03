@@ -844,8 +844,8 @@ const LOCAL_DE: &[(&str, &str)] = &[
         "Dieser Ordner ist zu groß oder zu tief verschachtelt, um ihn vollständig zu durchsuchen.",
     ),
     (
-        "This form has too many fields, or a field name too long, for PdfCraft to read them all. Any signature among the rest is not listed, so the document is treated as signed.",
-        "Dieses Formular hat zu viele Felder oder einen zu langen Feldnamen, als dass PdfCraft alle lesen könnte. Eine Signatur unter den übrigen wird nicht aufgeführt, deshalb wird das Dokument als signiert behandelt.",
+        "This form has too many fields, or a field name too long, for mPDF to read them all. Any signature among the rest is not listed, so the document is treated as signed.",
+        "Dieses Formular hat zu viele Felder oder einen zu langen Feldnamen, als dass mPDF alle lesen könnte. Eine Signatur unter den übrigen wird nicht aufgeführt, deshalb wird das Dokument als signiert behandelt.",
     ),
     (
         "This large file is being read from disk to save memory, so it can't be edited, filled in or signed yet.",
@@ -901,6 +901,22 @@ const LOCAL_DE: &[(&str, &str)] = &[
     ("of {count}", "von {count}"),
     ("This PDF has pages 1 to {count}: choose one of them.", "Dieses PDF hat die Seiten 1 bis {count}: Wählen Sie eine davon."),
     ("{name}: use a PDF, or a PNG, JPEG, TIFF or BMP image", "{name}: Verwenden Sie ein PDF oder ein PNG-, JPEG-, TIFF- oder BMP-Bild"),
+    // The engine's wordings say mPDF since the shared catalogs were written.
+    // Its wording before, still a key of the Polish catalog.
+    (
+        "This form has too many fields, or a field name too long, for PdfCraft to read them all. Any signature among the rest is not listed, so the document is treated as signed.",
+        "Dieses Formular hat zu viele Felder oder einen zu langen Feldnamen, als dass PdfCraft alle lesen könnte. Eine Signatur unter den übrigen wird nicht aufgeführt, deshalb wird das Dokument als signiert behandelt.",
+    ),
+    ("About mPDF", "Über mPDF"),
+    ("mPDF can't check this signature yet: {}.", "mPDF kann diese Signatur noch nicht prüfen: {}."),
+    (
+        "The certificate of {} has critical extensions mPDF does not recognize, so it is not used to vouch for {}.",
+        "Das Zertifikat von {} hat kritische Erweiterungen, die mPDF nicht kennt, und wird daher nicht als Bürge für {} verwendet.",
+    ),
+    (
+        "The signer's certificate has critical extensions mPDF does not recognize ({}).",
+        "Das Zertifikat des Unterzeichners hat kritische Erweiterungen, die mPDF nicht kennt ({}).",
+    ),
 ];
 
 /// This fork's own translation of `s`, for a string the catalogs returned untranslated.
