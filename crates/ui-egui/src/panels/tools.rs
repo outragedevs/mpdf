@@ -10,6 +10,10 @@ const COLLAPSED_TOOLS: usize = 14;
 /// which is for scripts, not people.
 fn tool_tip(item: &catalog::ToolItem) -> String {
     let name = tl!(item.label);
+    // A row with actions opens their menu (Add, Update, Remove) and runs none of them itself.
+    if !item.actions.is_empty() {
+        return name.to_owned();
+    }
     let trim = |label: &str| label.trim_end_matches(['…', '.']).trim_end().to_owned();
     let Some(spec) = pdfcraft_engine::commands::command(item.command) else { return name.to_owned() };
     // The same words in English (`Enhance scanned file…` runs `Enhance scanned file`) say nothing more.
@@ -334,6 +338,19 @@ mod tests {
             }
         }
         crate::i18n::set_current(crate::i18n::Lang::EN);
+    }
+
+    /// A row that opens a menu of actions (Watermark: Add, Update, Remove) is named alone: it runs
+    /// none of them when clicked.
+    #[test]
+    fn a_menu_row_tooltip_names_no_action() {
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        let rows: Vec<&catalog::ToolItem> =
+            TOOL_GROUPS.iter().flat_map(|g| g.sections).flat_map(|s| s.items).filter(|i| !i.actions.is_empty()).collect();
+        assert!(!rows.is_empty(), "the catalog has rows with actions");
+        for item in rows {
+            assert_eq!(tool_tip(item), item.label);
+        }
     }
 
     /// Console's tooltip says what it runs, which its name alone doesn't.

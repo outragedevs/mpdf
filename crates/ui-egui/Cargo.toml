@@ -87,6 +87,9 @@ image = { version = "0.25", default-features = false }
 png = "0.18"
 # Glyph-coverage test of the interface fonts; the same skrifa pdfcraft-fonts already uses.
 skrifa = "0.44"
+# The translation tests read the UI source with a Rust parser; syn 2 is already in the tree
+# (MIT OR Apache-2.0) through the derive macros.
+syn = { version = "2", features = ["full", "visit"] }
 proptest = { workspace = true }
 
 [build-dependencies]

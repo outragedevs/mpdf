@@ -300,8 +300,8 @@ fn formatting_reorders_parameters_without_reinterpreting_user_text() {
     assert_eq!(fmt("unchanged", &[]), "unchanged");
 }
 
-/// The UI source files (the `i18n` folder aside), each without its test modules.
-fn ui_sources() -> Vec<String> {
+/// The UI source files (the `i18n` folder aside), each with its path.
+fn ui_sources() -> Vec<(std::path::PathBuf, String)> {
     let mut stack = vec![std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src")];
     let mut sources = Vec::new();
     while let Some(dir) = stack.pop() {
@@ -312,196 +312,167 @@ fn ui_sources() -> Vec<String> {
                     stack.push(path);
                 }
             } else if path.extension().is_some_and(|ext| ext == "rs") {
-                let source = std::fs::read_to_string(&path).expect("UI source file").replace("\r\n", "\n");
-                sources.push(without_test_modules(&source).unwrap_or_else(|| panic!("{}: an unclosed test module", path.display())));
+                let source = std::fs::read_to_string(&path).expect("UI source file");
+                sources.push((path, source));
             }
         }
     }
     sources
 }
 
-/// `source` without its `#[cfg(test)]` modules: an inline module's block is cut out, braces
-/// matched past strings, characters and comments, and a declaration (`mod tests;`) alone; the code
-/// after either is kept. `None` when a module's block never closes.
-/// The length of the block comment `s` starts with (`/*`), nested ones counted as Rust counts
-/// them; `None` when it never closes.
-fn block_comment_len(s: &str) -> Option<usize> {
-    let bytes = s.as_bytes();
-    let (mut depth, mut i) = (0usize, 0usize);
-    while i + 1 < bytes.len() {
-        match (bytes[i], bytes[i + 1]) {
-            (b'/', b'*') => {
-                depth += 1;
-                i += 2;
-            }
-            (b'*', b'/') => {
-                depth = depth.checked_sub(1)?;
-                i += 2;
-                if depth == 0 {
-                    return Some(i);
-                }
-            }
-            _ => i += 1,
-        }
-    }
-    None
+/// What source code says through the translation calls, read with a Rust parser (so strings,
+/// raw strings, character literals and comments are what Rust takes them for): every literal
+/// passed alone to `tl!(…)`, `i18n::t(…)` or `notify_tr(…)`, or first to `notify_fmt(…)`, and
+/// the `(one, other)` literal forms of every `trn(…)`. `#[cfg(test)]` modules are skipped;
+/// calls inside other macros' arguments (`format!`, `vec!`, …) count.
+#[derive(Default)]
+struct Said {
+    literals: std::collections::BTreeSet<String>,
+    plurals: std::collections::BTreeSet<(String, String)>,
 }
 
-fn without_test_modules(source: &str) -> Option<String> {
-    const ATTRIBUTE: &str = "#[cfg(test)]";
-    let mut kept = String::with_capacity(source.len());
-    let mut rest = source;
-    while let Some(at) = rest.find(ATTRIBUTE) {
-        let after = &rest[at + ATTRIBUTE.len()..];
-        let item = after.trim_start();
-        let item = item.strip_prefix("pub(crate) ").or_else(|| item.strip_prefix("pub ")).unwrap_or(item);
-        if !item.starts_with("mod ") {
-            kept.push_str(&rest[..at + ATTRIBUTE.len()]);
-            rest = after;
-            continue;
-        }
-        kept.push_str(&rest[..at]);
-        let open = item.find(['{', ';'])?;
-        rest = if item[open..].starts_with(';') { &item[open + 1..] } else { &item[open + block_len(&item[open..])?..] };
+type MacroArgs = syn::punctuated::Punctuated<syn::Expr, syn::Token![,]>;
+
+/// The text of `e` if it is a string literal (raw or not), its escapes decoded.
+fn string_literal(e: &syn::Expr) -> Option<String> {
+    match e {
+        syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Str(s), .. }) => Some(s.value()),
+        syn::Expr::Group(g) => string_literal(&g.expr),
+        syn::Expr::Paren(p) => string_literal(&p.expr),
+        _ => None,
     }
-    kept.push_str(rest);
-    Some(kept)
 }
 
-/// The length of the block `code` starts with (at its `{`), through its matching `}`, skipping
-/// strings, raw strings, character literals and comments. `None` when it never closes.
-fn block_len(code: &str) -> Option<usize> {
-    let bytes = code.as_bytes();
-    let (mut i, mut depth) = (0, 0usize);
-    while i < bytes.len() {
-        if !code.is_char_boundary(i) {
-            i += 1;
-            continue;
+impl<'ast> syn::visit::Visit<'ast> for Said {
+    fn visit_item_mod(&mut self, m: &'ast syn::ItemMod) {
+        let test = m.attrs.iter().any(|a| a.path().is_ident("cfg") && a.parse_args::<syn::Ident>().is_ok_and(|i| i == "test"));
+        if !test {
+            syn::visit::visit_item_mod(self, m);
         }
-        let rest = &code[i..];
-        match bytes[i] {
-            b'{' => depth += 1,
-            b'}' => {
-                depth = depth.checked_sub(1)?;
-                if depth == 0 {
-                    return Some(i + 1);
+    }
+
+    fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+        // To the parser a macro's arguments are tokens: read as expressions where they are.
+        let Ok(args) = mac.parse_body_with(MacroArgs::parse_terminated) else { return };
+        if mac.path.segments.last().is_some_and(|s| s.ident == "tl")
+            && args.len() == 1
+            && let Some(s) = args.first().and_then(string_literal)
+        {
+            self.literals.insert(s);
+        }
+        for arg in &args {
+            self.visit_expr(arg);
+        }
+    }
+
+    fn visit_expr_call(&mut self, call: &'ast syn::ExprCall) {
+        if let syn::Expr::Path(p) = &*call.func {
+            let path: Vec<String> = p.path.segments.iter().map(|s| s.ident.to_string()).collect();
+            let args: Vec<&syn::Expr> = call.args.iter().collect();
+            match (path.iter().map(String::as_str).collect::<Vec<_>>().as_slice(), args.as_slice()) {
+                ([.., "i18n", "t"], [text]) => self.literals.extend(string_literal(text)),
+                ([.., "trn"], [_, _, one, other]) => {
+                    if let (Some(one), Some(other)) = (string_literal(one), string_literal(other)) {
+                        self.plurals.insert((one, other));
+                    }
                 }
+                _ => {}
             }
-            b'/' if rest.starts_with("//") => i += rest.find('\n').unwrap_or(rest.len()) - 1,
-            // Rust block comments nest: `/* a /* b */ } */` ends at the second `*/`.
-            b'/' if rest.starts_with("/*") => i += block_comment_len(rest)? - 1,
-            b'r' if rest.starts_with("r\"") || rest.starts_with("r#") => {
-                let hashes = rest[1..].bytes().take_while(|b| *b == b'#').count();
-                if rest[1 + hashes..].starts_with('"') {
-                    let close = format!("\"{}", "#".repeat(hashes));
-                    i += 2 + hashes + rest[2 + hashes..].find(&close)? + close.len() - 1;
-                }
-            }
-            b'"' => {
-                let mut escaped = false;
-                let end = rest[1..].char_indices().find_map(|(j, c)| {
-                    let closes = c == '"' && !escaped;
-                    escaped = c == '\\' && !escaped;
-                    closes.then_some(j)
-                })?;
-                i += end + 1;
-            }
-            // A character literal ('{', '\''), not a lifetime ('a).
-            b'\'' if rest[1..].starts_with('\\') => i += 3 + rest.get(3..)?.find('\'')?,
-            b'\'' => {
-                if let Some(c) = rest[1..].chars().next()
-                    && rest[1 + c.len_utf8()..].starts_with('\'')
-                {
-                    i += c.len_utf8() + 1;
-                }
-            }
+        }
+        syn::visit::visit_expr_call(self, call);
+    }
+
+    fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
+        let first = call.args.first().and_then(string_literal);
+        match call.method.to_string().as_str() {
+            // `notify_tr` translates the literal it is given; a template's values follow it.
+            "notify_tr" if call.args.len() == 1 => self.literals.extend(first),
+            "notify_fmt" => self.literals.extend(first),
             _ => {}
         }
-        i += 1;
+        syn::visit::visit_expr_method_call(self, call);
     }
-    None
 }
 
-/// Every literal passed to `tl!(…)`, `crate::i18n::t(…)`, `notify_tr(…)` or `notify_fmt(…)` in
-/// `source`, unescaped, including literals on a line of their own.
-fn literals_in(source: &str) -> std::collections::BTreeSet<String> {
-    let mut literals = std::collections::BTreeSet::new();
-    // `notify_tr` and `notify_fmt` translate the literal they are given; a template's values
-    // follow it, so any argument may come after its literal.
-    let source = source.replace("crate::i18n::t(", "tl!(").replace(".notify_tr(", "tl!(").replace(".notify_fmt(", "tl!(\u{1}");
-    let mut rest = source.as_str();
-    while let Some((_, after)) = rest.split_once("tl!(") {
-        let (after, templated) = match after.strip_prefix('\u{1}') {
-            Some(after) => (after, true),
-            None => (after, false),
-        };
-        let after = after.trim_start();
-        let Some(after) = after.strip_prefix('"') else {
-            rest = after;
-            continue;
-        };
-        let mut escaped = false;
-        let end = after
-            .char_indices()
-            .find_map(|(i, c)| {
-                if c == '"' && !escaped {
-                    return Some(i);
-                }
-                escaped = c == '\\' && !escaped;
-                None
-            })
-            .expect("closed tl! literal");
-        let (raw, tail) = after.split_at(end);
-        let argument_end = tail.strip_prefix('"').expect("closing quote").trim_start();
-        let literal_call =
-            argument_end.starts_with(')') || argument_end.strip_prefix(',').is_some_and(|rest| templated || rest.trim_start().starts_with(')'));
-        if literal_call {
-            let label: String = serde_json::from_str(&format!("\"{raw}\"")).expect("UI literal escapes");
-            literals.insert(label);
-        }
-        rest = tail.strip_prefix('"').expect("closing quote");
-    }
-    literals
+/// [`Said`] of one source file.
+fn said_in(source: &str) -> Said {
+    let file = syn::parse_file(source).unwrap_or_else(|e| panic!("the source parses: {e}"));
+    let mut said = Said::default();
+    syn::visit::Visit::visit_file(&mut said, &file);
+    said
 }
 
-/// [`literals_in`] the whole UI source, test modules aside.
+/// [`Said`] of the whole UI source.
+fn ui_said() -> Said {
+    let mut all = Said::default();
+    for (path, source) in ui_sources() {
+        let file = syn::parse_file(&source).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        syn::visit::Visit::visit_file(&mut all, &file);
+    }
+    all
+}
+
+/// The literals the whole UI source passes to the translation calls ([`Said`]).
 fn ui_literals() -> std::collections::BTreeSet<String> {
-    ui_sources().iter().flat_map(|source| literals_in(source)).collect()
+    ui_said().literals
 }
 
-/// A test module declared at the top of a file hides nothing after it from the scans, and an
-/// inline one hides only its own block, braces in its strings and characters included.
+/// The scans read code as Rust does: a test module declared at the top hides nothing after it,
+/// an inline one hides only itself, and strings, raw strings, characters and comments that look
+/// like code (a `trn(` or a `#[cfg(test)] mod … {` in a raw string, a `'('`, a call in a comment,
+/// a nested block comment) are what they are.
 #[test]
-fn the_scans_skip_test_modules_and_nothing_else() {
-    let source = "#[cfg(test)]\nmod loose_tests;\n#[cfg(test)]\npub(crate) mod more_tests;\n#[cfg(test)]\nuse helper::x;\n\
-        fn shown() { app.notify_tr(\"An untranslated sentence after a test declaration\"); }\n\
-        #[cfg(test)]\nmod tests {\n    fn t() { let _ = ('{', \"}}\", r#\"{\"#, '\\''); tl!(\"Only in a test\"); }\n    // }\n    /* } */\n    /* outer /* inner */ } still a comment */\n    fn u() { tl!(\"Also only in a test\"); }\n}\n\
-        fn after() { let n = trn(lang, 2, \"{n} after\", \"{n} afters\"); tl!(\"After the test module\"); }\n";
-    let kept = without_test_modules(source).expect("closed");
-    assert!(kept.contains("#[cfg(test)]\nuse helper::x;"), "an attribute on anything else stays: {kept}");
-    let literals = literals_in(&kept);
-    assert!(literals.contains("An untranslated sentence after a test declaration"), "{literals:?}");
-    assert!(literals.contains("After the test module"), "{literals:?}");
-    assert!(!literals.contains("Only in a test"), "{literals:?}");
-    assert!(!literals.contains("Also only in a test"), "a nested block comment hides nothing: {literals:?}");
-    assert!(plurals_in(&kept).contains(&("{n} after".to_owned(), "{n} afters".to_owned())));
-    // A parenthesis in a character literal isn't a delimiter, a call in a comment isn't one, and
-    // Rust escapes decode as Rust's.
-    let calls = plurals_in(
-        "let a = trn(lang, text.matches('(').count() as u64, \"{n} bracket\", \"{n} brackets\");\n\
-         // trn(lang, n, \"{n} example\", \"{n} examples\")\n\
-         let b = trn(lang, n, \"{n} dot\\u{2026}\", \"{n} dots\\u{2026}\");",
-    );
-    assert!(calls.contains(&("{n} bracket".to_owned(), "{n} brackets".to_owned())), "{calls:?}");
-    assert!(calls.contains(&("{n} dot\u{2026}".to_owned(), "{n} dots\u{2026}".to_owned())), "{calls:?}");
-    assert!(!calls.iter().any(|(one, _)| one == "{n} example"), "{calls:?}");
-    assert_eq!(without_test_modules("#[cfg(test)]\nmod tests { fn open() {"), None);
-    assert_eq!(block_comment_len("/* a /* b */ } */ x"), Some(17));
-    assert_eq!(block_comment_len("/* a /* b */ }"), None);
+fn the_scans_read_code_as_rust_does() {
+    let source = r####"
+#[cfg(test)]
+mod loose_tests;
+#[cfg(test)]
+pub(crate) mod more_tests;
+fn shown(app: &mut App) {
+    app.notify_tr("An untranslated sentence after a test declaration");
+}
+#[cfg(test)]
+mod tests {
+    fn t() {
+        let _ = ('{', "}}", r#"{"#, '\'');
+        tl!("Only in a test");
+    }
+    // }
+    /* outer /* inner */ } still a comment */
+    fn u() {
+        tl!("Also only in a test");
+    }
+}
+fn after(lang: Lang, text: &str, n: u64) {
+    let _ = trn(lang, 2, "{n} after", "{n} afters");
+    let _ = tl!("After the test module");
+    let _ = trn(lang, text.matches('(').count() as u64, "{n} bracket", "{n} brackets");
+    // trn(lang, n, "{n} example", "{n} examples")
+    let _ = trn(lang, n, "{n} dot\u{2026}", "{n} dots\u{2026}");
+    let _ = trn(lang, n, r"{n} raw", r"{n} raws");
+    let _ = r#"trn(lang, n, "{n} in data", "{n} in datas") #[cfg(test)] mod fixture {"#;
+    let _ = format!("{}", tl!("Inside a macro"));
+    app.notify_fmt("A template {}", &[name]);
+}
+"####;
+    let said = said_in(source);
+    let literals = &said.literals;
+    for kept in ["An untranslated sentence after a test declaration", "After the test module", "Inside a macro", "A template {}"] {
+        assert!(literals.contains(kept), "{kept}: {literals:?}");
+    }
+    for skipped in ["Only in a test", "Also only in a test"] {
+        assert!(!literals.contains(skipped), "{skipped}: {literals:?}");
+    }
+    let plural = |one: &str, other: &str| said.plurals.contains(&(one.to_owned(), other.to_owned()));
+    assert!(plural("{n} after", "{n} afters"), "{:?}", said.plurals);
+    assert!(plural("{n} bracket", "{n} brackets"), "{:?}", said.plurals);
+    assert!(plural("{n} dot\u{2026}", "{n} dots\u{2026}"), "{:?}", said.plurals);
+    assert!(plural("{n} raw", "{n} raws"), "{:?}", said.plurals);
+    assert!(!said.plurals.iter().any(|(one, _)| one == "{n} example" || one == "{n} in data"), "{:?}", said.plurals);
     if catalogs_embedded() {
         let de = Lang::from_code("de").expect("de registered");
         let missing = literals.iter().filter(|s| tr(de, s) == s.as_str()).count();
-        assert_eq!(missing, 2, "the sentences after the test modules are caught as untranslated");
+        assert_eq!(missing, 4, "the sentences outside the test module are caught as untranslated");
     }
 }
 
@@ -1099,145 +1070,9 @@ fn every_interface_string_has_german() {
     assert!(missing.is_empty(), "{} strings have no German:\n{}", missing.len(), missing.join("\n"));
 }
 
-/// The `(one, other)` English forms of every [`trn`] call in `source` whose forms are literals.
-fn plurals_in(source: &str) -> std::collections::BTreeSet<(String, String)> {
-    let mut plurals = std::collections::BTreeSet::new();
-    // Comments and character literals blanked: a `'('` or an example call in a comment isn't code.
-    let code = code_only(source);
-    let mut rest = code.as_str();
-    while let Some((_, after)) = rest.split_once("trn(") {
-        rest = after;
-        // The call's arguments, split at its own commas.
-        let (mut args, mut arg, mut depth, mut quoted, mut escaped) = (Vec::new(), String::new(), 0, false, false);
-        for c in after.chars() {
-            if quoted {
-                escaped = c == '\\' && !escaped;
-                quoted = !(c == '"' && !escaped);
-            } else if c == '"' {
-                quoted = true;
-            } else if "([{".contains(c) {
-                depth += 1;
-            } else if ")]}".contains(c) {
-                if depth == 0 {
-                    args.push(std::mem::take(&mut arg));
-                    break;
-                }
-                depth -= 1;
-            } else if c == ',' && depth == 0 {
-                args.push(std::mem::take(&mut arg));
-                continue;
-            }
-            arg.push(c);
-        }
-        let literal = |arg: Option<&String>| -> Option<String> {
-            let arg = arg?.trim();
-            arg.starts_with('"').then(|| rust_unescape(arg).expect("plural literal escapes"))
-        };
-        if let (Some(one), Some(other)) = (literal(args.get(2)), literal(args.get(3))) {
-            plurals.insert((one, other));
-        }
-    }
-    plurals
-}
-
-/// `source` with its comments and character literals blanked out (newlines kept), strings and
-/// raw strings left as they are: what is code and what it says, for a scan that splits calls.
-fn code_only(source: &str) -> String {
-    let bytes = source.as_bytes();
-    let mut out = String::with_capacity(source.len());
-    let blank = |s: &str, out: &mut String| out.extend(s.chars().map(|c| if c == '\n' { '\n' } else { ' ' }));
-    let mut i = 0;
-    while i < bytes.len() {
-        let rest = &source[i..];
-        let Some(c) = rest.chars().next() else { break };
-        let len = if rest.starts_with("//") {
-            let n = rest.find('\n').unwrap_or(rest.len());
-            blank(&rest[..n], &mut out);
-            n
-        } else if rest.starts_with("/*") {
-            let n = block_comment_len(rest).unwrap_or(rest.len());
-            blank(&rest[..n], &mut out);
-            n
-        } else if rest.starts_with("r\"") || rest.starts_with("r#\"") || rest.starts_with("r##\"") {
-            let hashes = rest[1..].bytes().take_while(|b| *b == b'#').count();
-            let close = format!("\"{}", "#".repeat(hashes));
-            let n = rest[2 + hashes..].find(&close).map_or(rest.len(), |e| 2 + hashes + e + close.len());
-            out.push_str(&rest[..n]);
-            n
-        } else if c == '"' {
-            let mut escaped = false;
-            let end = rest[1..].char_indices().find_map(|(j, c)| {
-                let closes = c == '"' && !escaped;
-                escaped = c == '\\' && !escaped;
-                closes.then_some(j)
-            });
-            let n = end.map_or(rest.len(), |e| e + 2);
-            out.push_str(&rest[..n]);
-            n
-        } else if c == '\'' {
-            // A character literal ('(', '\'', '\u{2026}'), not a lifetime ('a).
-            let lit = if rest[1..].starts_with('\\') {
-                rest[2..].find('\'').map(|e| e + 3)
-            } else {
-                rest[1..].chars().next().filter(|c| rest[1 + c.len_utf8()..].starts_with('\'')).map(|c| c.len_utf8() + 2)
-            };
-            match lit {
-                Some(n) => {
-                    blank(&rest[..n], &mut out);
-                    n
-                }
-                None => {
-                    out.push(c);
-                    c.len_utf8()
-                }
-            }
-        } else {
-            out.push(c);
-            c.len_utf8()
-        };
-        i += len.max(1);
-    }
-    out
-}
-
-/// The text of the Rust string literal `lit` (quotes included), its escapes decoded as Rust
-/// decodes them (`\n`, `\t`, `\r`, `\0`, `\\`, `\"`, `\'`, `\u{…}`, a line continuation).
-fn rust_unescape(lit: &str) -> Option<String> {
-    let body = lit.strip_prefix('"')?.strip_suffix('"')?;
-    let mut out = String::with_capacity(body.len());
-    let mut chars = body.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c != '\\' {
-            out.push(c);
-            continue;
-        }
-        match chars.next()? {
-            'n' => out.push('\n'),
-            't' => out.push('\t'),
-            'r' => out.push('\r'),
-            '0' => out.push('\0'),
-            '\\' => out.push('\\'),
-            '"' => out.push('"'),
-            '\'' => out.push('\''),
-            'u' => {
-                (chars.next()? == '{').then_some(())?;
-                let hex: String = chars.by_ref().take_while(|c| *c != '}').collect();
-                out.push(char::from_u32(u32::from_str_radix(&hex.replace('_', ""), 16).ok()?)?);
-            }
-            '\n' => {
-                while chars.peek().is_some_and(|c| c.is_whitespace()) {
-                    chars.next();
-                }
-            }
-            _ => return None,
-        }
-    }
-    Some(out)
-}
-
-/// [`plurals_in`] the whole UI source, test modules aside.
+/// The `(one, other)` literal forms of every `trn(…)` in the UI source ([`Said`]).
 fn ui_plurals() -> std::collections::BTreeSet<(String, String)> {
-    ui_sources().iter().flat_map(|source| plurals_in(source)).collect()
+    ui_said().plurals
 }
 
 /// Every counted wording the interface says has German for one and for many: "1 interaktive
