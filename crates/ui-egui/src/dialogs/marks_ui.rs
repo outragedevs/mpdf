@@ -160,8 +160,8 @@ impl MarksDraft {
     /// page whose backdrop was replaced shows none and the checkbox stays hidden, and a choice
     /// left off from an earlier dialog would hide the background again unseen.
     pub fn opened(&mut self, kind: MarkKind) {
-        // A check left from an earlier dialog says nothing in this one; its file is checked again
-        // when a dialog with a file source shows it.
+        // A check left unfinished by an earlier dialog says nothing in this one; its file is
+        // checked again when a dialog shows it as the source. A finished check is kept.
         self.forget_check();
         if kind == MarkKind::Background {
             self.bg.replace_backdrop = true;
@@ -443,7 +443,10 @@ impl MarksDraft {
             checker.forget_waiting();
         }
         f.generation = f.generation.wrapping_add(1);
-        f.current = None;
+        // A finished check stays with its file: the same bytes need no check again.
+        if matches!(f.current, Some((_, _, Check::Running))) {
+            f.current = None;
+        }
     }
 
     /// Give `bytes` to the worker, starting it if need be; `false` when it can't start.
@@ -472,14 +475,20 @@ impl MarksDraft {
     }
 
     /// Take in the worker's answers (see [`Self::begin_frame`]), giving it a file set without a
-    /// check (a test, a copied draft).
+    /// check (a test, a copied draft, a file kept from an earlier dialog) while File is the
+    /// source. With text or a colour chosen instead, a file kept in the draft is not checked:
+    /// it waits until File is chosen again, so the worker stays free for a new choice.
     pub(crate) fn poll_file(&mut self) -> Option<FileNotice> {
         let Some((_, bytes)) = &self.file else {
             // No file: nothing of an earlier one is kept.
             self.file_pdf.current = None;
             return None;
         };
-        if !matches!(&self.file_pdf.current, Some((seen, ..)) if std::sync::Arc::ptr_eq(seen, bytes)) {
+        let unchecked = !matches!(&self.file_pdf.current, Some((seen, ..)) if std::sync::Arc::ptr_eq(seen, bytes));
+        if unchecked && !self.use_file {
+            return None;
+        }
+        if unchecked {
             let bytes = bytes.clone();
             if !self.submit(&bytes) {
                 self.file = None;
@@ -517,7 +526,8 @@ impl MarksDraft {
             self.file = None;
             return Some(FileNotice::Unchecked);
         }
-        if check != Some(Check::Done(Checked::Refused)) {
+        // A refusal is said, and the file let go, once File is the source.
+        if check != Some(Check::Done(Checked::Refused)) || !self.use_file {
             return None;
         }
         f.current = None;
@@ -1379,7 +1389,7 @@ mod tests {
         let pdf = pdfcraft_engine::Session::new().create_blank(200.0, 100.0, 2).unwrap();
         let gif = std::sync::Arc::new(b"GIF89a\x01\x00\x01\x00".to_vec());
         for replacement in [None, Some(("logo.gif".to_string(), gif))] {
-            let mut d = MarksDraft::default();
+            let mut d = MarksDraft { use_file: true, ..MarksDraft::default() };
             assert!(d.choose_file(Some(("letterhead.pdf".into(), pdf.clone()))));
             assert_eq!(checked(&mut d), None);
             assert!(d.file_is_pdf() && d.file_pdf.current.is_some());
@@ -1430,7 +1440,7 @@ mod tests {
         assert_eq!(d.file_pages(), Some(5));
         assert_eq!(d.file_page_problem(), None, "page 4 is one of five.pdf's");
         // A file refused after a PDF was chosen: the PDF's answer can't stand in for it.
-        let mut gif = MarksDraft::default();
+        let mut gif = MarksDraft { use_file: true, ..MarksDraft::default() };
         gif.choose_file(Some(("three.pdf".into(), blank(3))));
         gif.choose_file(Some(("logo.gif".into(), std::sync::Arc::new(b"GIF89a\x01\x00\x01\x00".to_vec()))));
         assert_eq!(checked(&mut gif).as_deref(), Some("logo.gif"));
@@ -1547,6 +1557,8 @@ mod tests {
     }
 
     static QUICK: Gate = Gate::new();
+    static HIDDEN: Gate = Gate::new();
+    static KEPT: Gate = Gate::new();
     static REOPENED: Gate = Gate::new();
     static ESCAPED: Gate = Gate::new();
 
@@ -1620,6 +1632,52 @@ mod tests {
         assert_eq!(d.checked(), Some(Some(Checked::Image)));
         assert_eq!(REOPENED.ran(), vec![7, 7], "checked once more after the running check, not once per opening");
         assert_eq!(REOPENED.most.load(std::sync::atomic::Ordering::SeqCst), 1, "never two checks at once");
+    }
+
+    /// A file kept in the draft while text or a colour is the source isn't checked: only once
+    /// File is chosen again.
+    #[test]
+    fn a_kept_file_is_checked_only_when_file_is_the_source() {
+        fn held(bytes: &std::sync::Arc<Vec<u8>>) -> Checked {
+            HIDDEN.hold(bytes)
+        }
+        HIDDEN.release();
+        let bytes = std::sync::Arc::new(vec![0; 9]);
+        let mut d = MarksDraft {
+            use_file: false,
+            file: Some(("kept.png".into(), bytes)),
+            file_pdf: FilePdf { check: held, ..FilePdf::default() },
+            ..MarksDraft::default()
+        };
+        d.opened(MarkKind::Watermark);
+        for _ in 0..3 {
+            assert_eq!(d.poll_file(), None);
+        }
+        assert!(d.file_pdf.checker.is_none() && HIDDEN.ran().is_empty(), "nothing is checked while Text is the source");
+        d.use_file = true;
+        assert_eq!(checked(&mut d), None);
+        assert_eq!(HIDDEN.ran(), vec![9], "checked once File is chosen");
+        assert_eq!(d.checked(), Some(Some(Checked::Image)));
+    }
+
+    /// A finished check stays with its file when the dialog closes and opens again: the same
+    /// bytes are not checked again.
+    #[test]
+    fn a_finished_check_is_kept_across_closing_the_dialog() {
+        fn held(bytes: &std::sync::Arc<Vec<u8>>) -> Checked {
+            KEPT.hold(bytes)
+        }
+        KEPT.release();
+        let mut d = MarksDraft { use_file: true, file_pdf: FilePdf { check: held, ..FilePdf::default() }, ..MarksDraft::default() };
+        assert!(d.choose_file(Some(("logo.png".into(), std::sync::Arc::new(vec![0; 4])))));
+        assert_eq!(checked(&mut d), None);
+        for _ in 0..3 {
+            d.forget_check();
+            d.opened(MarkKind::Background);
+            assert_eq!(d.checked(), Some(Some(Checked::Image)), "known at once");
+            assert_eq!(d.poll_file(), None);
+        }
+        assert_eq!(KEPT.ran(), vec![4], "checked once");
     }
 
     /// Esc closes the dialog through the same path as every other way: the file waiting for the
