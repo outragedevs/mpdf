@@ -5233,6 +5233,62 @@ fn an_unchecked_box_without_a_state_or_a_look_goes() {
     assert!(d.dirty && d.form.is_empty());
 }
 
+/// A radio field's chosen option counts as baked only from a widget that shows it, as the form
+/// reader and the viewer see the field: a widget the field lists without a `/Parent` back, baked
+/// in its Off state, or a widget of one stream and no `/AS` (shown Off: the stream names no
+/// option) while the chosen one is on no page, keeps the form.
+#[test]
+fn a_radio_choice_is_baked_only_from_a_widget_that_shows_it() {
+    let lists_without_parent = [
+        "<< /FT /Btn /Ff 49152 /T (r) /V /b /Kids [7 0 R] >>",
+        "<< /Type /Annot /Subtype /Widget /AS /Off /Rect [20 360 180 380] /P 3 0 R /AP << /N << /b 8 0 R /Off 8 0 R >> >> >>",
+        &shown_text("o"),
+    ];
+    let one_stream = [
+        "<< /FT /Btn /Ff 49152 /T (r) /V /b /Kids [7 0 R 9 0 R] >>",
+        "<< /Type /Annot /Subtype /Widget /Parent 6 0 R /Rect [20 360 180 380] /P 3 0 R /AP << /N 8 0 R >> >>",
+        &shown_text("o"),
+        "<< /Type /Annot /Subtype /Widget /Parent 6 0 R /AS /b /Rect [20 300 180 320] /AP << /N << /b 8 0 R >> >> >>",
+    ];
+    for objs in [&lists_without_parent[..], &one_stream[..]] {
+        let pdf = pdf_of(
+            &[
+                "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [6 0 R] /DA (/Helv 0 Tf 0 g) /DR << /Font << /Helv 5 0 R >> >> >> >>".into(),
+                "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 300 400] >>".into(),
+                "<< /Type /Page /Parent 2 0 R /Annots [7 0 R] >>".into(),
+                "<< /Length 0 >>\nstream\n\nendstream".into(),
+                "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".into(),
+            ]
+            .into_iter()
+            .chain(objs.iter().map(|o| (*o).to_string()))
+            .collect::<Vec<String>>(),
+        );
+        let mut s = Session::new().with_clock(|| 1_700_000_000);
+        let id = s.open("form.pdf", None, Arc::new(pdf), None).unwrap();
+        s.apply(id, Edit::Flatten { comments: false, fields: true }).unwrap();
+        let d = s.get(id).unwrap();
+        assert!(!d.dirty, "{objs:?}: nothing changed");
+        assert_eq!(d.edit_notices, [EditNotice::FieldsNotFlattened { count: 1, fields: vec![("r".into(), crate::FieldBlock::Unchosen)] }]);
+    }
+}
+
+/// A push button with no stored look that the viewer draws from its `/MK` caption shows
+/// something, value or none: it keeps the form.
+#[test]
+fn a_push_button_the_viewer_draws_from_its_caption_keeps_the_form() {
+    let pdf = flatten_form(
+        "",
+        "6 0 R",
+        &["<< /Type /Annot /Subtype /Widget /FT /Btn /Ff 65536 /T (go) /MK << /CA (Go) >> /Rect [20 360 180 380] /P 3 0 R >>"],
+    );
+    let mut s = Session::new().with_clock(|| 1_700_000_000);
+    let id = s.open("form.pdf", None, Arc::new(pdf), None).unwrap();
+    s.apply(id, Edit::Flatten { comments: false, fields: true }).unwrap();
+    let d = s.get(id).unwrap();
+    assert!(!d.dirty, "nothing changed");
+    assert_eq!(d.edit_notices, [EditNotice::FieldsNotFlattened { count: 1, fields: vec![("go".into(), crate::FieldBlock::NoAppearance)] }]);
+}
+
 /// The Off-state rules are a check box's or radio button's: a filled text field whose widget
 /// says `/AS /Off` and stores no look still shows its value in a viewer, so it keeps the form,
 /// its value untouched.

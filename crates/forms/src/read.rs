@@ -727,12 +727,14 @@ fn walk(
             let rect = nums(doc, wd.get(b"Rect")).filter(|r| r.len() == 4).unwrap_or_else(|| vec![0.0; 4]);
             let annot_flags = wd.get(b"F").and_then(|f| doc.resolve(f).as_int()).unwrap_or(0);
             let own_ff = if w == r { 0 } else { field_flags(doc, wd).unwrap_or(0) };
-            let on_state = wd
-                .get(b"AP")
-                .map(|ap| doc.resolve(ap))
-                .and_then(|ap| ap.as_dict().and_then(|a| a.get(b"N").cloned()))
-                .and_then(|n| doc.resolve(&n).as_dict().cloned())
-                .and_then(|n| n.iter().map(|(k, _)| name_text(k)).find(|k| k != "Off"));
+            // The states are the keys of a state dictionary; one appearance stream names none (its
+            // own dictionary's keys are no states).
+            let on_state = wd.get(b"AP").map(|ap| doc.resolve(ap)).and_then(|ap| ap.as_dict().and_then(|a| a.get(b"N").cloned())).and_then(|n| {
+                match &*doc.resolve(&n) {
+                    Object::Dict(states) => states.iter().map(|(k, _)| name_text(k)).find(|k| k != "Off"),
+                    _ => None,
+                }
+            });
             Some(Widget {
                 obj: w,
                 page: page_of.get(&w).copied(),

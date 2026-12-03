@@ -822,11 +822,12 @@ fn flattening_a_form_needs_every_widget_on_the_chosen_pages() {
         &stream("/Type /XObject /Subtype /Form /BBox [0 0 140 30]", "0 0 m 10 10 l S"),
     ]);
     let before = doc.clone();
-    let done = flatten_form(&mut doc, &[0], true, true, nothing_known()).unwrap();
+    let widgets = every_widget(&doc, crate::WidgetPlan::Bake);
+    let done = flatten_form(&mut doc, &[0], true, true, plan(&widgets)).unwrap();
     let blocked = vec![Blocked { at: BlockedAt::Object(ObjRef::new(7, 0)), why: Blocker::OutsidePages }];
     assert_eq!(done, FormFlattened { drawn: 0, fields: false, blocked });
     assert_eq!(doc.modified_objects(), before.modified_objects(), "nothing changed");
-    let done = flatten_form(&mut doc, &[0, 1], true, true, nothing_known()).unwrap();
+    let done = flatten_form(&mut doc, &[0, 1], true, true, plan(&widgets)).unwrap();
     assert_eq!(done, FormFlattened { drawn: 2, fields: true, blocked: vec![] });
     let form = doc.get(ObjRef::new(1, 0)).as_dict().and_then(|c| c.get(b"AcroForm").cloned()).unwrap();
     let fields = doc.resolve(&form).as_dict().and_then(|f| f.get(b"Fields").cloned()).unwrap();
@@ -850,40 +851,78 @@ fn a_refused_field_page_keeps_the_form_and_still_flattens_comments() {
         "<< /Type /Annot /Subtype /Square /Rect [10 10 50 50] /C [1 0 0] /AP << /N 9 0 R >> >>",
         &stream("/Type /XObject /Subtype /Form /BBox [0 0 140 30]", "0 0 m 10 10 l S"),
     ]);
-    let done = flatten_form(&mut doc, &[0, 1], true, true, nothing_known()).unwrap();
-    assert_eq!(done, FormFlattened { drawn: 1, fields: false, blocked: vec![Blocked { at: BlockedAt::Form, why: Blocker::Refused }] });
+    let widgets = every_widget(&doc, crate::WidgetPlan::Bake);
+    let done = flatten_form(&mut doc, &[0, 1], true, true, plan(&widgets)).unwrap();
+    assert_eq!(
+        done,
+        FormFlattened { drawn: 1, fields: false, blocked: vec![Blocked { at: BlockedAt::Object(ObjRef::new(7, 0)), why: Blocker::Refused }] }
+    );
     let annots = |p: usize| {
         pdfcraft_model::pages(&doc)[p].dict.get(b"Annots").map(|a| doc.resolve(a)).and_then(|a| a.as_array().map(|a| a.len())).unwrap_or(0)
     };
     assert_eq!((annots(0), annots(1)), (1, 0), "the widget stays, the comment was baked");
 }
 
-/// What a caller of `flatten_form` knows of a form when it knows nothing more than the file.
-fn nothing_known() -> crate::FormKnown<'static> {
-    static NONE: std::sync::LazyLock<std::collections::HashSet<pdfcraft_cos::ObjRef>> = std::sync::LazyLock::new(std::collections::HashSet::new);
-    static OWNERS: std::sync::LazyLock<std::collections::HashMap<pdfcraft_cos::ObjRef, pdfcraft_cos::ObjRef>> =
-        std::sync::LazyLock::new(std::collections::HashMap::new);
-    crate::FormKnown { untrusted: &NONE, held: &NONE, owners: &OWNERS, valued: &NONE, shown_off: &NONE, hold: false }
+/// Every widget on a page of `doc`, each to be treated as `plan` says.
+fn every_widget(doc: &Document, plan: crate::WidgetPlan) -> std::collections::HashMap<ObjRef, crate::WidgetPlan> {
+    pdfcraft_model::pages(doc)
+        .iter()
+        .filter_map(|p| p.dict.get(b"Annots").map(|a| doc.resolve(a)).and_then(|a| a.as_array().cloned()))
+        .flatten()
+        .filter_map(|e| e.as_ref().filter(|r| doc.get(*r).as_dict().is_some_and(|d| d.name(b"Subtype") == Some(b"Widget"))))
+        .map(|r| (r, plan))
+        .collect()
 }
 
-/// Only a check box or radio button has states to choose: the widgets of a list, drawn from their
-/// looks, don't have their field's selected values read at all, however many share them.
+/// A plan of `widgets` with no field held.
+fn plan(widgets: &std::collections::HashMap<ObjRef, crate::WidgetPlan>) -> crate::FormPlan<'_> {
+    static NONE: std::sync::LazyLock<std::collections::HashSet<ObjRef>> = std::sync::LazyLock::new(std::collections::HashSet::new);
+    crate::FormPlan { widgets, held: &NONE, hold: false }
+}
+
+/// A page that refuses the baked fields is said with every other reason the form stays, not in
+/// their place: the hidden widget on the other page is named too.
 #[test]
-fn flattening_a_form_doesnt_read_a_list_value_for_each_drawn_widget() {
-    const N: usize = 1_000;
-    let kids: Vec<String> = (0..N).map(|i| format!("{} 0 R", i + 6)).collect();
-    let catalog = "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R] >> >>".to_string();
-    let page = format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << >> /Annots [{}] >>", kids.join(" "));
-    let field = format!("<< /FT /Ch /Ff 2097152 /T (many) /Opt [(a) (b) (c)] /V [(a) (b)] /Kids [{}] >>", kids.join(" "));
-    let look = stream("/Type /XObject /Subtype /Form /BBox [0 0 10 10]", "0 0 m 10 10 l S");
-    let widget = "<< /Type /Annot /Subtype /Widget /Parent 4 0 R /Rect [10 10 20 20] /AP << /N 5 0 R >> >>".to_string();
-    let mut objs: Vec<String> = vec![catalog, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(), page, field, look];
-    objs.extend(std::iter::repeat_n(widget, N));
-    let mut doc = build(&objs.iter().map(String::as_str).collect::<Vec<_>>());
-    crate::flatten::VALUE_STEPS.with(|c| c.set(0));
-    let done = flatten_form(&mut doc, &[0], false, true, nothing_known()).unwrap();
-    assert!(done.fields && done.drawn == N, "{:?}", done.blocked.first());
-    assert_eq!(crate::flatten::VALUE_STEPS.with(std::cell::Cell::get), 0);
+fn a_refused_field_page_is_said_with_the_other_blockers() {
+    let deep = stream("", &format!("{}{}", "/X BMC ".repeat(10_001), "EMC ".repeat(10_001)));
+    let page = stream("", " ");
+    let mut doc = build(&[
+        "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [7 0 R 8 0 R] >> >>",
+        "<< /Type /Pages /Kids [3 0 R 5 0 R] /Count 2 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << >> /Contents 4 0 R /Annots [7 0 R] >>",
+        &deep,
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << >> /Contents 6 0 R /Annots [8 0 R] >>",
+        &page,
+        "<< /Type /Annot /Subtype /Widget /FT /Tx /T (a) /V (x) /Rect [10 10 150 40] /AP << /N 9 0 R >> >>",
+        "<< /Type /Annot /Subtype /Widget /FT /Tx /T (b) /V (y) /F 2 /Rect [10 10 150 40] /AP << /N 9 0 R >> >>",
+        &stream("/Type /XObject /Subtype /Form /BBox [0 0 140 30]", "0 0 m 10 10 l S"),
+    ]);
+    let widgets = every_widget(&doc, crate::WidgetPlan::Bake);
+    let done = flatten_form(&mut doc, &[0, 1], false, true, plan(&widgets)).unwrap();
+    assert!(!done.fields);
+    assert!(done.blocked.contains(&Blocked { at: BlockedAt::Object(ObjRef::new(7, 0)), why: Blocker::Refused }), "{:?}", done.blocked);
+    assert!(done.blocked.contains(&Blocked { at: BlockedAt::Object(ObjRef::new(8, 0)), why: Blocker::Hidden }), "{:?}", done.blocked);
+}
+
+/// Flattening a form only carries out what it is told: a widget to drop goes unbaked, one it is
+/// told nothing about keeps the form.
+#[test]
+fn flattening_a_form_drops_what_it_is_told_and_keeps_what_it_isnt() {
+    let page = stream("", " ");
+    let objs = [
+        "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [5 0 R] >> >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << >> /Contents 4 0 R /Annots [5 0 R] >>",
+        &page,
+        "<< /Type /Annot /Subtype /Widget /FT /Btn /T (ok) /V /Off /AS /Off /Rect [10 10 20 20] >>",
+    ];
+    let mut doc = build(&objs);
+    let done = flatten_form(&mut doc, &[0], false, true, plan(&std::collections::HashMap::new())).unwrap();
+    assert_eq!(done.blocked, [Blocked { at: BlockedAt::Object(ObjRef::new(5, 0)), why: Blocker::Unknown }]);
+    let widgets = every_widget(&doc, crate::WidgetPlan::Drop);
+    let done = flatten_form(&mut doc, &[0], false, true, plan(&widgets)).unwrap();
+    assert_eq!(done, FormFlattened { drawn: 0, fields: true, blocked: vec![] });
+    assert!(pdfcraft_model::pages(&doc)[0].dict.get(b"Annots").is_none(), "the widget went");
 }
 
 /// A field tree whose `/Kids` lead back to themselves through a dictionary written into the list
@@ -899,7 +938,7 @@ fn flattening_a_form_whose_inline_fields_loop_ends() {
             "[<< /Kids 4 0 R >>]",
         ]);
         crate::flatten::EXPLAIN_STEPS.with(|c| c.set(0));
-        let done = flatten_form(&mut doc, &[0], false, true, nothing_known());
+        let done = flatten_form(&mut doc, &[0], false, true, plan(&std::collections::HashMap::new()));
         let _ = tx.send((done, crate::flatten::EXPLAIN_STEPS.with(std::cell::Cell::get)));
     });
     let (done, steps) = rx.recv_timeout(std::time::Duration::from_secs(20)).expect("the check of the field tree did not end");
@@ -907,27 +946,6 @@ fn flattening_a_form_whose_inline_fields_loop_ends() {
     assert!(steps <= 4, "{steps} nodes looked at");
     assert!(!done.fields);
     assert_eq!(done.blocked, [crate::Blocked { at: crate::BlockedAt::Entry { page: None, index: 0 }, why: crate::Blocker::Left }]);
-}
-
-/// A field with many widgets is read once per widget, where it is: the work grows with the
-/// widgets, not with their square (5 000 widgets of one parent, each looking at it once).
-#[test]
-fn flattening_a_form_reads_a_parent_of_many_widgets_once_per_widget() {
-    const N: usize = 5_000;
-    let kids: Vec<String> = (0..N).map(|i| format!("{} 0 R", i + 6)).collect();
-    let catalog = "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R] >> >>".to_string();
-    let page = format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << >> /Annots [{}] >>", kids.join(" "));
-    let field = format!("<< /FT /Btn /T (many) /V /On /Kids [{}] >>", kids.join(" "));
-    let look = stream("/Type /XObject /Subtype /Form /BBox [0 0 10 10]", "0 0 m 10 10 l S");
-    let widget = "<< /Type /Annot /Subtype /Widget /Parent 4 0 R /AS /On /Rect [10 10 20 20] /AP << /N << /On 5 0 R >> >> >>".to_string();
-    let mut objs: Vec<String> = vec![catalog, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(), page, field, look];
-    objs.extend(std::iter::repeat_n(widget, N));
-    let mut doc = build(&objs.iter().map(String::as_str).collect::<Vec<_>>());
-    crate::flatten::VALUE_STEPS.with(|c| c.set(0));
-    let done = flatten_form(&mut doc, &[0], false, true, nothing_known()).unwrap();
-    assert!(done.fields && done.drawn == N, "{:?}", done.blocked.first());
-    let steps = crate::flatten::VALUE_STEPS.with(std::cell::Cell::get);
-    assert!(steps <= 2 * N, "{steps} fields read for {N} widgets");
 }
 
 /// A page that isn't in the document is an error, before anything is tried, with or without the
@@ -940,7 +958,7 @@ fn flattening_a_form_on_a_missing_page_is_an_error() {
             "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
             "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>",
         ]);
-        let r = flatten_form(&mut doc, &[5], comments, true, nothing_known());
+        let r = flatten_form(&mut doc, &[5], comments, true, plan(&std::collections::HashMap::new()));
         assert!(matches!(r, Err(EditError::NoSuchPage(_))), "{comments}: {r:?}");
     }
 }

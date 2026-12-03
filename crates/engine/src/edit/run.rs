@@ -1209,6 +1209,70 @@ fn unread_fields(doc: &pdfcraft_cos::Document, read: &[pdfcraft_forms::Field]) -
     unread
 }
 
+/// What flattening does with each widget on a page of the fields `read`, decided once per field
+/// from what the form reader read and the viewer's own rules, and the fields that keep the form
+/// whatever happens to their widgets: one with a value that no widget to bake shows (for a check
+/// box or radio button, a widget showing the chosen state).
+fn plan_form(
+    doc: &pdfcraft_cos::Document,
+    read: &[pdfcraft_forms::Field],
+) -> (std::collections::HashMap<pdfcraft_cos::ObjRef, pdfcraft_edit::WidgetPlan>, Vec<(pdfcraft_cos::ObjRef, crate::FieldBlock)>) {
+    use pdfcraft_edit::WidgetPlan;
+    use pdfcraft_forms::FieldKind;
+    let need = pdfcraft_forms::need_appearances(doc);
+    let mut widgets = std::collections::HashMap::new();
+    let mut held = Vec::new();
+    for f in read {
+        let button = matches!(f.kind, FieldKind::CheckBox | FieldKind::Radio);
+        let chosen = f.value.first().filter(|v| !v.is_empty() && v.as_str() != "Off");
+        let mut shown = false;
+        for w in f.widgets.iter().filter(|w| w.page.is_some()) {
+            // What this widget shows of the value: for a check box or radio button, the chosen
+            // state when it shows that state; any other widget shows the value.
+            let shows_value = if button { chosen.is_some_and(|c| pdfcraft_forms::shown_state(f, w).as_ref() == Some(c)) } else { f.value_set };
+            let plan = widget_plan(doc, f, w, need, shows_value);
+            shown |= plan == WidgetPlan::Bake && shows_value;
+            widgets.insert(w.obj, plan);
+        }
+        if f.value_set && !shown && f.widgets.iter().any(|w| w.page.is_some()) {
+            held.push((f.obj, if button { crate::FieldBlock::Unchosen } else { crate::FieldBlock::NoAppearance }));
+        }
+    }
+    (widgets, held)
+}
+
+/// What flattening does with widget `w` of field `f` (`need`: the form's `/NeedAppearances`;
+/// `shows_value`: the widget shows its field's value). One the viewer draws itself is kept
+/// (under `/NeedAppearances` its stored look may not show what is shown; otherwise it has none),
+/// unless that look shows nothing: then it goes. One the viewer shows a stored look for is baked
+/// when that is the look flattening bakes and draws, and kept otherwise; with none, or one that
+/// draws nothing, the viewer shows nothing, and it goes, unless the value would go with it.
+fn widget_plan(
+    doc: &pdfcraft_cos::Document,
+    f: &pdfcraft_forms::Field,
+    w: &pdfcraft_forms::Widget,
+    need: bool,
+    shows_value: bool,
+) -> pdfcraft_edit::WidgetPlan {
+    use pdfcraft_edit::{Blocker, WidgetPlan};
+    if pdfcraft_forms::viewer_makes_look(doc, f, w, need) {
+        return match (need, pdfcraft_forms::viewer_look_visible(doc, f, w)) {
+            (true, _) => WidgetPlan::Block(Blocker::NeedAppearances),
+            (false, true) => WidgetPlan::Block(Blocker::NoAppearance),
+            (false, false) => WidgetPlan::Drop,
+        };
+    }
+    let widget = doc.get(w.obj);
+    let baked = widget.as_dict().and_then(|d| pdfcraft_edit::baked_appearance(doc, d).map(|ap| (ap, pdfcraft_edit::bake_draws(doc, d))));
+    match (pdfcraft_forms::shown_appearance(doc, f, w), baked) {
+        (Some(shown), Some((ap, true))) if ap == shown => WidgetPlan::Bake,
+        (Some(shown), Some((ap, false))) if ap == shown && !shows_value => WidgetPlan::Drop,
+        (Some(_), _) => WidgetPlan::Block(Blocker::NoAppearance),
+        (None, _) if shows_value => WidgetPlan::Block(Blocker::NoAppearance),
+        (None, _) => WidgetPlan::Drop,
+    }
+}
+
 /// Flatten comments and/or form fields on every page ([`Edit::Flatten`]). A form's fields go all
 /// together or not at all, from the looks the file stores: when one can't, none does, and which
 /// and why is said.
@@ -1229,51 +1293,20 @@ fn run_flatten(doc: &mut pdfcraft_cos::Document, comments: bool, fields: bool, c
             .get(&r)
             .map_or_else(|| (BlockedAt::Object(r), FieldLabel::Object(r)), |(f, n)| (BlockedAt::Object(*f), FieldLabel::Named((*n).to_owned())))
     };
-    // A form that asks viewers to draw its fields may store looks that don't show what they
-    // show: a widget the viewer draws itself, by the viewer's own rule (a text or choice field,
-    // value or none; a check box or radio button that describes its look in `/MK`), is not baked
-    // from its stored look.
-    let need = pdfcraft_forms::need_appearances(doc);
-    let file: &pdfcraft_cos::Document = doc;
-    let untrusted: std::collections::HashSet<pdfcraft_cos::ObjRef> = read
-        .iter()
-        .filter(|_| need)
-        .flat_map(|f| f.widgets.iter().filter(move |w| pdfcraft_forms::viewer_makes_look(file, f, w, true)).map(|w| w.obj))
-        .collect();
-    // A widget's field's value as the reader reads it (through `/Kids` as well as `/Parent`):
-    // what a widget not baked would take with it.
-    let valued: std::collections::HashSet<pdfcraft_cos::ObjRef> =
-        read.iter().filter(|f| f.value_set).flat_map(|f| f.widgets.iter().map(|w| w.obj)).collect();
-    // The check box and radio button widgets the viewer shows Off, by the viewer's own choice of
-    // state.
-    let shown_off: std::collections::HashSet<pdfcraft_cos::ObjRef> = read
-        .iter()
-        .flat_map(|f| f.widgets.iter().filter(move |w| pdfcraft_forms::shown_state(f, w).as_deref() == Some("Off")).map(|w| w.obj))
-        .collect();
-    // What only the reader sees, decided before anything changes: a value with no widget on a
-    // page to show it, a field it can't read, a dynamic XFA form never laid out (without its
-    // XFA only placeholders would remain, so it can't go).
-    let mut held: Vec<(pdfcraft_cos::ObjRef, FieldBlock)> =
-        read.iter().filter(|f| f.value_set && f.widgets.iter().all(|w| w.page.is_none())).map(|f| (f.obj, FieldBlock::NoWidget)).collect();
+    // What only the reader sees, decided before anything changes: what flattening does with
+    // each widget, a field whose value no widget baked shows, a value with no widget on a page to
+    // show it, a field it can't read, a dynamic XFA form never laid out (without its XFA only
+    // placeholders would remain, so it can't go).
+    let (widgets, mut held) = plan_form(doc, &read);
+    held.extend(read.iter().filter(|f| f.value_set && f.widgets.iter().all(|w| w.page.is_none())).map(|f| (f.obj, FieldBlock::NoWidget)));
     if fields {
         held.extend(unread_fields(doc, &read).into_iter().map(|r| (r, FieldBlock::Unknown)));
     }
     let dynamic = shape.is_some_and(|s| !s.strippable());
     let pages: Vec<usize> = (0..n).collect();
     let held_refs: std::collections::HashSet<pdfcraft_cos::ObjRef> = held.iter().map(|(r, _)| *r).collect();
-    // Each widget's field as the reader knows it: a check box or radio button field goes only with
-    // its own chosen state baked, whatever node its widgets share above it.
-    let owners: std::collections::HashMap<pdfcraft_cos::ObjRef, pdfcraft_cos::ObjRef> =
-        read.iter().flat_map(|f| f.widgets.iter().map(move |w| (w.obj, f.obj))).collect();
-    let known = pdfcraft_edit::FormKnown {
-        untrusted: &untrusted,
-        held: &held_refs,
-        owners: &owners,
-        valued: &valued,
-        shown_off: &shown_off,
-        hold: dynamic || !held.is_empty(),
-    };
-    let done = pdfcraft_edit::flatten_form(doc, &pages, comments, fields, known)?;
+    let plan = pdfcraft_edit::FormPlan { widgets: &widgets, held: &held_refs, hold: dynamic || !held.is_empty() };
+    let done = pdfcraft_edit::flatten_form(doc, &pages, comments, fields, plan)?;
     // No field changed: the session leaves the XFA data alone too (over a batch, only if none did).
     cx.fields_unchanged &= !done.fields;
     if fields && !done.fields {
@@ -1288,7 +1321,7 @@ fn run_flatten(doc: &mut pdfcraft_cos::Document, comments: bool, fields: bool, c
                 Blocker::OutsidePages => FieldBlock::OutsidePages,
                 Blocker::Left => FieldBlock::Left,
                 Blocker::Refused => FieldBlock::Refused,
-                Blocker::Unchosen => FieldBlock::Unchosen,
+                Blocker::Unknown => FieldBlock::Unknown,
             };
             let (key, label) = match b.at {
                 BlockedAt::Object(r) => field(r),

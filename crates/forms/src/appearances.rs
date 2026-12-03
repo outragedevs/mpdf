@@ -57,6 +57,44 @@ pub fn viewer_makes_look(doc: &Document, f: &Field, w: &Widget, need: bool) -> b
     }
 }
 
+/// The stored appearance stream the viewer shows for a widget when it doesn't draw one itself
+/// ([`viewer_makes_look`]): its `/AP /N` stream, or the one of the state dictionary for the state
+/// it shows ([`shown_state`] for a check box or radio button, `/AS` for any other). None when
+/// there is none: the viewer then shows nothing.
+pub fn shown_appearance(doc: &Document, f: &Field, w: &Widget) -> Option<ObjRef> {
+    let widget = doc.get(w.obj);
+    let ap = doc.resolve(widget.as_dict()?.get(b"AP")?);
+    let normal = ap.as_dict()?.get(b"N")?;
+    let stream = |o: &Object| o.as_ref().filter(|r| matches!(&*doc.get(*r), Object::Stream(_)));
+    if let Some(r) = stream(normal) {
+        return Some(r);
+    }
+    let state = match f.kind {
+        FieldKind::CheckBox | FieldKind::Radio => shown_state(f, w)?,
+        _ => w.state.clone()?,
+    };
+    let states = doc.resolve(normal);
+    stream(states.as_dict()?.get(&name_bytes(&state))?)
+}
+
+/// Whether the look the viewer draws itself for a widget ([`viewer_makes_look`]) shows anything:
+/// its frame ([`draws_frame`](pdfcraft_model::widget::draws_frame)), or what its kind draws
+/// inside it, as [`appearance`] draws it: a check box's or radio button's mark in any state but
+/// Off, a push button's caption or icon, a text or combo box's value, a list box's options.
+pub fn viewer_look_visible(doc: &Document, f: &Field, w: &Widget) -> bool {
+    let widget = doc.get(w.obj);
+    let Some(d) = widget.as_dict() else { return false };
+    let mk = || d.get(b"MK").map(|m| doc.resolve(m)).and_then(|m| m.as_dict().map(|m| m.contains(b"I")));
+    pdfcraft_model::widget::draws_frame(doc, d)
+        || match f.kind {
+            FieldKind::CheckBox | FieldKind::Radio => shown_state(f, w).as_deref() != Some("Off"),
+            FieldKind::PushButton => w.caption.as_deref().is_some_and(|c| !c.is_empty()) || mk().unwrap_or(false),
+            FieldKind::Text | FieldKind::Combo => f.value.iter().any(|v| !v.is_empty()),
+            FieldKind::List => !f.options.is_empty(),
+            FieldKind::Signature => false,
+        }
+}
+
 /// [`with_field_appearances`], reusing the appearances `cache` drew for widgets whose inputs are
 /// the same objects as then (see [`FieldAppearanceCache`]).
 pub fn with_field_appearances_cached(doc: &Document, cache: &mut FieldAppearanceCache) -> Option<Document> {
