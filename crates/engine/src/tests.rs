@@ -3050,7 +3050,7 @@ fn form_fixture() -> Vec<u8> {
         "<< /Type /Annot /Subtype /Widget /FT /Tx /T (name) /Rect [20 250 180 270] /P 3 0 R /MK << /BC [0 0 0] >> >>",
         "<< /Type /Annot /Subtype /Widget /FT /Btn /T (ok) /V /Off /AS /Off /Rect [20 200 35 215] /P 3 0 R /AP << /N << /Yes 7 0 R /Off 7 0 R >> >> >>",
         "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>",
-        "<< /Length 0 >>\nstream\n\nendstream",
+        "<< /BBox [0 0 15 15] /Length 0 >>\nstream\n\nendstream",
     ];
     let mut out = b"%PDF-1.7\n".to_vec();
     let mut offsets = Vec::new();
@@ -4924,10 +4924,17 @@ fn flattening_bakes_every_field_and_takes_the_form_away() {
 }
 
 /// A checked box whose stored look can't be placed (no `/BBox`) would lose its value with nothing
-/// in its place: it keeps every field as it was. Unchecked (Off), it has nothing to lose.
+/// in its place: it keeps every field as it was. Unchecked (Off), it has nothing to lose: a look
+/// that paints nothing, or one the renderer doesn't draw at all (no /BBox), lets it go.
 #[test]
 fn a_value_with_no_look_to_bake_keeps_the_form() {
-    for (state, blocks) in [("/Yes", true), ("/Off", false)] {
+    for (state, look, blocks) in [
+        // A look without a /BBox the renderer doesn't draw: a chosen box shows no choice, an
+        // unchosen one shows nothing and holds nothing, so it goes.
+        ("/Yes", "<< /Length 0 >>", Some(crate::FieldBlock::NoAppearance)),
+        ("/Off", "<< /Length 0 >>", None),
+        ("/Off", "<< /BBox [0 0 15 15] /Length 0 >>", None),
+    ] {
         let pdf = flatten_form(
             "",
             "6 0 R 7 0 R",
@@ -4937,16 +4944,16 @@ fn a_value_with_no_look_to_bake_keeps_the_form() {
                     "<< /Type /Annot /Subtype /Widget /FT /Btn /T (ok) /V {state} /AS {state} /Rect [20 300 35 315] /P 3 0 R /AP << /N << /Yes 9 0 R /Off 9 0 R >> >> >>"
                 ),
                 &shown_text("Ada"),
-                "<< /Length 0 >>\nstream\n\nendstream",
+                &format!("{look}\nstream\n\nendstream"),
             ],
         );
         let mut s = Session::new().with_clock(|| 1_700_000_000);
         let id = s.open("form.pdf", None, Arc::new(pdf), None).unwrap();
         s.apply(id, Edit::Flatten { comments: false, fields: true }).unwrap();
         let d = s.get(id).unwrap();
-        if blocks {
+        if let Some(why) = blocks {
             assert!(!d.dirty, "{state}: nothing changed");
-            assert_eq!(d.edit_notices, [EditNotice::FieldsNotFlattened { count: 1, fields: vec![("ok".into(), crate::FieldBlock::NoAppearance)] }]);
+            assert_eq!(d.edit_notices, [EditNotice::FieldsNotFlattened { count: 1, fields: vec![("ok".into(), why)] }], "{state} {look}");
         } else {
             assert!(d.form.is_empty() && d.edit_notices.is_empty(), "{state}: the form went");
         }
@@ -5066,6 +5073,123 @@ fn a_cleared_field_the_viewer_redraws_keeps_the_form() {
     let d = s.get(id).unwrap();
     assert!(!d.dirty, "nothing changed");
     assert_eq!(d.edit_notices, [EditNotice::FieldsNotFlattened { count: 1, fields: vec![("name".into(), crate::FieldBlock::NeedAppearances)] }]);
+}
+
+/// Under `/NeedAppearances` a field holding nothing whose stored look paints nothing, and which
+/// the viewer draws blank (no frame, caption or text), has nothing to lose: it goes with the form.
+/// One whose stored look can't be read still keeps it.
+#[test]
+fn a_blank_field_the_viewer_redraws_blank_goes_with_the_form() {
+    let pdf = flatten_form(
+        "/NeedAppearances true",
+        "6 0 R",
+        &["<< /Type /Annot /Subtype /Widget /FT /Tx /T (name) /V () /Rect [20 360 180 380] /P 3 0 R /AP << /N 4 0 R >> >>"],
+    );
+    let mut s = Session::new().with_clock(|| 1_700_000_000);
+    let id = s.open("form.pdf", None, Arc::new(pdf), None).unwrap();
+    s.apply(id, Edit::Flatten { comments: false, fields: true }).unwrap();
+    let d = s.get(id).unwrap();
+    assert!(d.edit_notices.is_empty(), "{:?}", d.edit_notices);
+    assert!(d.dirty && d.form.is_empty());
+
+    let content = "q 10 0 0 10 0 0 cm BI /W 1 /H 1 /CS /G /BPC 8 7 ID 0 EI Q";
+    let unread = format!("<< /Type /XObject /Subtype /Form /BBox [0 0 160 20] /Length {} >>\nstream\n{content}\nendstream", content.len());
+    let pdf = flatten_form(
+        "/NeedAppearances true",
+        "6 0 R",
+        &["<< /Type /Annot /Subtype /Widget /FT /Tx /T (name) /V () /Rect [20 360 180 380] /P 3 0 R /AP << /N 7 0 R >> >>", &unread],
+    );
+    let id = s.open("unread.pdf", None, Arc::new(pdf), None).unwrap();
+    s.apply(id, Edit::Flatten { comments: false, fields: true }).unwrap();
+    let d = s.get(id).unwrap();
+    assert!(!d.dirty, "nothing changed");
+    assert_eq!(d.edit_notices, [EditNotice::FieldsNotFlattened { count: 1, fields: vec![("name".into(), crate::FieldBlock::NeedAppearances)] }]);
+}
+
+/// Under `/NeedAppearances` a blank field goes only once its stored look is read and found to
+/// paint nothing: one under a tiny uniform `/Matrix` (which the renderer maps back onto the
+/// widget) is read and paints, and one that can't be placed isn't known to paint nothing. Both
+/// keep the form, instead of their artwork going with nothing in its place.
+#[test]
+fn a_blank_field_goes_only_once_its_look_is_read_empty() {
+    for (dict, content) in
+        [("/BBox [0 0 1 1] /Matrix [0.0000000001 0 0 0.0000000001 0 0]", "0 0 m 1 1 l S"), ("/BBox [0 0 1 1] /Matrix [1 1 1 1 0 0]", "")]
+    {
+        let look = format!("<< /Type /XObject /Subtype /Form {dict} /Length {} >>\nstream\n{content}\nendstream", content.len());
+        let pdf = flatten_form(
+            "/NeedAppearances true",
+            "6 0 R",
+            &["<< /Type /Annot /Subtype /Widget /FT /Tx /T (name) /V () /Rect [20 360 180 380] /P 3 0 R /AP << /N 7 0 R >> >>", &look],
+        );
+        let mut s = Session::new().with_clock(|| 1_700_000_000);
+        let id = s.open("form.pdf", None, Arc::new(pdf), None).unwrap();
+        s.apply(id, Edit::Flatten { comments: false, fields: true }).unwrap();
+        let d = s.get(id).unwrap();
+        assert!(!d.dirty, "nothing changed: {dict}");
+        assert_eq!(d.edit_notices, [EditNotice::FieldsNotFlattened { count: 1, fields: vec![("name".into(), crate::FieldBlock::NeedAppearances)] }]);
+    }
+}
+
+/// A filled field whose look writes its value only inside optional content (`/OC … BDC`), which a
+/// layer that is off may hide, isn't known to show it: the form is kept, said.
+#[test]
+fn a_field_whose_value_is_on_a_layer_keeps_the_form() {
+    let content = "/OC /L BDC BT /Helv 10 Tf 2 6 Td (Ada) Tj ET EMC";
+    let look = format!(
+        "<< /Type /XObject /Subtype /Form /BBox [0 0 160 20] /Resources << /Font << /Helv 5 0 R >> /Properties << /L << /Type /OCG /Name (L) >> >> >> /Length {} >>\nstream\n{content}\nendstream",
+        content.len()
+    );
+    let pdf = flatten_form(
+        "",
+        "6 0 R",
+        &["<< /Type /Annot /Subtype /Widget /FT /Tx /T (name) /V (Ada) /Rect [20 360 180 380] /P 3 0 R /AP << /N 7 0 R >> >>", &look],
+    );
+    let mut s = Session::new().with_clock(|| 1_700_000_000);
+    let id = s.open("form.pdf", None, Arc::new(pdf), None).unwrap();
+    s.apply(id, Edit::Flatten { comments: false, fields: true }).unwrap();
+    let d = s.get(id).unwrap();
+    assert!(!d.dirty, "nothing changed");
+    assert_eq!(d.edit_notices, [EditNotice::FieldsNotFlattened { count: 1, fields: vec![("name".into(), crate::FieldBlock::Unchecked)] }]);
+}
+
+/// A filled field whose look writes its value invisibly (`3 Tr`) beside a border isn't known to
+/// show it: the form is kept, said. A field holding nothing with that look keeps its text: it is
+/// baked, not dropped.
+#[test]
+fn a_field_whose_look_writes_its_value_invisibly_keeps_the_form() {
+    let content = "0 0 1 RG 0.5 0.5 159 19 re S BT /Helv 10 Tf 3 Tr 2 6 Td (Ada) Tj ET";
+    let look = format!(
+        "<< /Type /XObject /Subtype /Form /BBox [0 0 160 20] /Resources << /Font << /Helv 5 0 R >> >> /Length {} >>\nstream\n{content}\nendstream",
+        content.len()
+    );
+    let pdf = flatten_form(
+        "",
+        "6 0 R",
+        &["<< /Type /Annot /Subtype /Widget /FT /Tx /T (name) /V (Ada) /Rect [20 360 180 380] /P 3 0 R /AP << /N 7 0 R >> >>", &look],
+    );
+    let mut s = Session::new().with_clock(|| 1_700_000_000);
+    let id = s.open("form.pdf", None, Arc::new(pdf), None).unwrap();
+    s.apply(id, Edit::Flatten { comments: false, fields: true }).unwrap();
+    let d = s.get(id).unwrap();
+    assert!(!d.dirty, "nothing changed");
+    assert_eq!(d.edit_notices, [EditNotice::FieldsNotFlattened { count: 1, fields: vec![("name".into(), crate::FieldBlock::Unchecked)] }]);
+
+    // Only the invisible text, no border: the look isn't empty.
+    let content = "BT /Helv 10 Tf 3 Tr 2 6 Td (Ada) Tj ET";
+    let look = format!(
+        "<< /Type /XObject /Subtype /Form /BBox [0 0 160 20] /Resources << /Font << /Helv 5 0 R >> >> /Length {} >>\nstream\n{content}\nendstream",
+        content.len()
+    );
+    let pdf = flatten_form(
+        "",
+        "6 0 R",
+        &["<< /Type /Annot /Subtype /Widget /FT /Tx /T (name) /Rect [20 360 180 380] /P 3 0 R /AP << /N 7 0 R >> >>", &look],
+    );
+    let id = s.open("blank.pdf", None, Arc::new(pdf), None).unwrap();
+    s.apply(id, Edit::Flatten { comments: false, fields: true }).unwrap();
+    let d = s.get(id).unwrap();
+    assert!(d.edit_notices.is_empty(), "{:?}", d.edit_notices);
+    assert!(d.dirty && d.form.is_empty());
 }
 
 /// A field's value is what the form reader reads, through `/Kids` as well as `/Parent`: a widget
@@ -5370,6 +5494,38 @@ fn an_empty_push_button_doesnt_keep_a_form_that_leaves_looks_to_the_viewer() {
     let d = s.get(id).unwrap();
     assert!(d.edit_notices.is_empty(), "{:?}", d.edit_notices);
     assert!(d.dirty && d.form.is_empty());
+}
+
+/// A filled field whose look shows its text only through a nested form the renderer won't show
+/// (its `/Subtype /Form` through a reference, but no `/BBox`, or one without area) isn't known to
+/// show it: the form is
+/// kept, said, instead of the value going with nothing in its place.
+#[test]
+fn a_field_whose_text_is_in_a_form_the_renderer_wont_open_keeps_the_form() {
+    let look = |dict: &str, content: &str| format!("<< {dict} /Length {} >>\nstream\n{content}\nendstream", content.len());
+    let outer = look("/Type /XObject /Subtype /Form /BBox [0 0 160 20] /Resources << /XObject << /X 8 0 R >> >>", "/X Do");
+    // No `/BBox`, which the renderer won't open; a `/BBox` without area, which clips it all away;
+    // a `/Matrix` collapsing the form onto a line.
+    for bbox in ["", "/BBox [0 0 0 20]", "/BBox [0 0 160 20] /Matrix [1 1 1 1 0 0]"] {
+        let inner = look(&format!("/Type /XObject /Subtype 9 0 R {bbox}"), "BT /Helv 10 Tf 2 5 Td (Ada) Tj ET");
+        let pdf = flatten_form(
+            "",
+            "6 0 R",
+            &[
+                "<< /Type /Annot /Subtype /Widget /FT /Tx /T (name) /V (Ada) /Rect [20 360 180 380] /P 3 0 R /AP << /N 7 0 R >> >>",
+                &outer,
+                &inner,
+                "/Form",
+            ],
+        );
+        let mut s = Session::new().with_clock(|| 1_700_000_000);
+        let id = s.open("form.pdf", None, Arc::new(pdf), None).unwrap();
+        s.apply(id, Edit::Flatten { comments: false, fields: true }).unwrap();
+        let d = s.get(id).unwrap();
+        assert!(!d.dirty, "nothing changed: {bbox}");
+        assert_eq!(d.edit_notices, [EditNotice::FieldsNotFlattened { count: 1, fields: vec![("name".into(), crate::FieldBlock::Unchecked)] }]);
+        assert_eq!(d.form.len(), 1);
+    }
 }
 
 /// A button whose stored look is an inline image only the renderer reads isn't known to show
@@ -5752,8 +5908,9 @@ fn a_box_the_viewer_draws_from_its_mk_keeps_the_form() {
 }
 
 /// A form that leaves its fields' looks to the viewer (`/NeedAppearances`) may store looks that
-/// don't show their values: every text field the viewer redraws, filled or blank, keeps every
-/// field as it was, unbaked.
+/// don't show their values: a filled text field the viewer redraws keeps every field as it was,
+/// unbaked. A blank one whose stored look and the viewer's both show nothing isn't listed: it has
+/// nothing to lose.
 #[test]
 fn a_value_the_form_leaves_to_the_viewer_keeps_the_form() {
     let pdf = flatten_form(
@@ -5770,13 +5927,7 @@ fn a_value_the_form_leaves_to_the_viewer_keeps_the_form() {
     let d = s.get(id).unwrap();
     assert!(!d.dirty && d.can_undo().is_none(), "nothing changed");
     assert_eq!(d.form.len(), 2);
-    assert_eq!(
-        d.edit_notices,
-        [EditNotice::FieldsNotFlattened {
-            count: 2,
-            fields: vec![("name".into(), crate::FieldBlock::NeedAppearances), ("blank".into(), crate::FieldBlock::NeedAppearances)]
-        }]
-    );
+    assert_eq!(d.edit_notices, [EditNotice::FieldsNotFlattened { count: 1, fields: vec![("name".into(), crate::FieldBlock::NeedAppearances)] }]);
 }
 
 /// Every field that keeps the form from being flattened is said, with why: hidden, `?` in its
