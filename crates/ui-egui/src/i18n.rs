@@ -898,6 +898,8 @@ const LOCAL_DE: &[(&str, &str)] = &[
         "Rendering: hayro (bootstrap) · UI: egui · Icons: Lucide (ISC) · Fonts: Inter, JetBrains Mono, Dancing Script (OFL)",
         "Darstellung: hayro (Bootstrap) · Oberfläche: egui · Symbole: Lucide (ISC) · Schriften: Inter, JetBrains Mono, Dancing Script (OFL)",
     ),
+    ("of {count}", "von {count}"),
+    ("This PDF has pages 1 to {count}: choose one of them.", "Dieses PDF hat die Seiten 1 bis {count}: Wählen Sie eine davon."),
 ];
 
 /// This fork's own translation of `s`, for a string the catalogs returned untranslated.

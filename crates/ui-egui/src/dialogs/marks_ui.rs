@@ -235,10 +235,16 @@ pub struct MarksDraft {
     pub(crate) file_pdf: FilePdf,
 }
 
-/// [`MarksDraft::file_pdf`]: the file's bytes it was worked out for, and the answer. Not part of
-/// what the draft is.
+/// [`MarksDraft::file_pdf`]: the file's bytes it was worked out for, the answer and, for a PDF,
+/// its page count (`None` when it can't be read without a password). Not part of what the draft
+/// is.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct FilePdf(Option<(std::sync::Arc<Vec<u8>>, bool)>);
+pub(crate) struct FilePdf(Option<(std::sync::Arc<Vec<u8>>, bool, Option<usize>)>);
+
+/// The page count of `bytes` when they are read as a PDF.
+fn pdf_pages(bytes: &std::sync::Arc<Vec<u8>>, pdf: bool) -> Option<usize> {
+    if pdf { pdfcraft_engine::source_page_count(bytes, None) } else { None }
+}
 
 impl PartialEq for FilePdf {
     fn eq(&self, _: &Self) -> bool {
@@ -260,7 +266,7 @@ impl MarksDraft {
         if !pdf && pdfcraft_engine::starts_like_removed_image(&bytes) {
             return Some(name);
         }
-        self.file_pdf = FilePdf(Some((bytes.clone(), pdf)));
+        self.file_pdf = FilePdf(Some((bytes.clone(), pdf, pdf_pages(&bytes, pdf))));
         self.file = Some((name, bytes));
         None
     }
@@ -268,17 +274,37 @@ impl MarksDraft {
     /// Whether the chosen file is read as a PDF page: the answer kept for its bytes, worked out
     /// here only for a file set without one.
     pub(crate) fn file_is_pdf(&mut self) -> bool {
+        self.classified().is_some_and(|(pdf, _)| pdf)
+    }
+
+    /// The page count of the chosen PDF, when it is one and can be read.
+    pub(crate) fn file_pages(&mut self) -> Option<usize> {
+        self.classified().and_then(|(_, pages)| pages)
+    }
+
+    /// A page of the chosen PDF it doesn't have, said in the interface language: OK waits until
+    /// the page is one it has, and the dialog stays open with what was set.
+    pub(crate) fn file_page_problem(&mut self) -> Option<String> {
+        let pages = self.file_pages().filter(|_| self.use_file)?;
+        (!(1..=pages).contains(&self.file_page))
+            .then(|| crate::i18n::fmt(tl!("This PDF has pages 1 to {count}: choose one of them."), &[("count", &pages.to_string())]))
+    }
+
+    /// The chosen file's classification ([`FilePdf`]), worked out here only for a file set
+    /// without one; `None` without a file.
+    fn classified(&mut self) -> Option<(bool, Option<usize>)> {
         let Some((_, bytes)) = &self.file else {
             // No file: nothing of an earlier one is kept.
             self.file_pdf = FilePdf::default();
-            return false;
+            return None;
         };
         match &self.file_pdf.0 {
-            Some((seen, pdf)) if std::sync::Arc::ptr_eq(seen, bytes) => *pdf,
+            Some((seen, pdf, pages)) if std::sync::Arc::ptr_eq(seen, bytes) => Some((*pdf, *pages)),
             _ => {
                 let pdf = pdfcraft_engine::reads_as_pdf(bytes);
-                self.file_pdf = FilePdf(Some((bytes.clone(), pdf)));
-                pdf
+                let pages = pdf_pages(bytes, pdf);
+                self.file_pdf = FilePdf(Some((bytes.clone(), pdf, pages)));
+                Some((pdf, pages))
             }
         }
     }
@@ -883,6 +909,7 @@ pub(crate) fn body(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: &Tokens, kind: M
     // Text the standard fonts can't draw is refused on apply (#125), so it's refused here, with the
     // preview (drawn in the interface font, which can draw it) no longer the only answer (#2013).
     let undrawable = undrawable(kind, d);
+    let page_problem = kind != MarkKind::HeaderFooter && d.file_page_problem().is_some();
     if let Some(c) = undrawable {
         ui.add_space(6.0);
         ui.label(egui::RichText::new(crate::content_ui::undrawable_message(c)).small().color(crate::content_ui::UNDRAWABLE));
@@ -891,6 +918,7 @@ pub(crate) fn body(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: &Tokens, kind: M
     let (mut apply, mut cancel) = (false, false);
     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
         let ready = undrawable.is_none()
+            && !page_problem
             && (kind != MarkKind::HeaderFooter || !d.bates.any(&d.hf.text))
             && match kind {
                 MarkKind::HeaderFooter => d.hf.text.iter().any(|x| !x.trim().is_empty()),
@@ -955,10 +983,18 @@ fn file_source(ui: &mut egui::Ui, d: &mut MarksDraft, kind: MarkKind) -> bool {
         }
         ui.label(d.file.as_ref().map(|f| f.0.clone()).unwrap_or_else(|| tl!("No file chosen").to_string()));
         if d.file_is_pdf() {
+            // The pages the PDF has, when it can be read; a page it lacks is said below.
+            let pages = d.file_pages();
             ui.label(tl!("Page number"));
-            ui.add(egui::DragValue::new(&mut d.file_page).range(1..=9999));
+            ui.add(egui::DragValue::new(&mut d.file_page).range(1..=pages.unwrap_or(9999).max(1)).clamp_existing_to_range(false));
+            if let Some(pages) = pages {
+                ui.label(crate::i18n::fmt(tl!("of {count}"), &[("count", &pages.to_string())]));
+            }
         }
     });
+    if let Some(problem) = d.file_page_problem() {
+        ui.label(egui::RichText::new(problem).small().color(crate::content_ui::UNDRAWABLE));
+    }
     ui.horizontal(|ui| {
         ui.label(tl!("Scale relative to target page"));
         let scale = if kind == MarkKind::Background { &mut d.bg.scale } else { &mut d.wm.scale };
@@ -1072,6 +1108,29 @@ mod tests {
             assert!(d.file.is_none() && d.file_pdf.0.is_none(), "nothing of the letterhead is kept");
             assert_eq!(std::sync::Arc::strong_count(&pdf), 1, "its buffer is let go");
         }
+    }
+
+    /// A PDF chosen as the mark's source says how many pages it has, and a page it lacks keeps
+    /// OK waiting with a message instead of failing after the dialog closed.
+    #[test]
+    fn a_page_the_source_pdf_lacks_is_refused_in_the_dialog() {
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        let pdf = pdfcraft_engine::Session::new().create_blank(200.0, 100.0, 3).unwrap();
+        let mut d = MarksDraft { use_file: true, ..MarksDraft::default() };
+        assert_eq!(d.choose_file(Some(("source.pdf".into(), pdf))), None);
+        assert_eq!(d.file_pages(), Some(3));
+        d.file_page = 10;
+        assert_eq!(d.file_page_problem().as_deref(), Some("This PDF has pages 1 to 3: choose one of them."));
+        d.file_page = 3;
+        assert_eq!(d.file_page_problem(), None);
+        d.file_page = 10;
+        d.use_file = false;
+        assert_eq!(d.file_page_problem(), None, "text marks use no file");
+        // Only how the file is classified matters here: a PNG signature is not a PDF.
+        let png = std::sync::Arc::new(b"\x89PNG\r\n\x1a\n".to_vec());
+        d.use_file = true;
+        assert_eq!(d.choose_file(Some(("logo.png".into(), png))), None);
+        assert_eq!((d.file_pages(), d.file_page_problem()), (None, None), "an image has no pages to choose");
     }
 
     /// The dialog scans a box's text for a Bates token once per text, however many frames ask:
