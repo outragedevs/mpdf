@@ -93,6 +93,12 @@ the automation tools and the tests. Removed so far:
   write the new `<name>_ocr.pdf` as soon as the recognition is done, as `ocr_recognize` with
   `out` writes it. A dictionary folder an earlier version wrote (`…/mPDF/Dictionary`) is left
   on disk and no longer read.
+- **The PDF Optimizer window and the space audit.** Optimize PDF (File ▸ Optimize PDF…, Advanced
+  optimization) with its Images, Discard Objects, Discard User Data and Clean Up panels, Audit
+  space usage, Document Properties ▸ Space Audit and `doc_audit_space` are gone; a call to
+  `doc_audit_space` is refused saying so. Reduce file size (one click), `doc_optimize` with all
+  its settings and `doc_batch` stay, and so does the optimization engine (`crates/optimize`,
+  `crates/engine/src/optimizer.rs`) they share.
 
 **Why:** every feature is code to review, dependencies to update and behaviour to keep working on
 the office's servers. A feature nobody uses only costs that.

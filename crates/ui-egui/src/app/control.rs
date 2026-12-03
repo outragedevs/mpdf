@@ -108,7 +108,6 @@ impl PdfCraftApp {
                     "fonts" => Some(Dialog::Properties(PropsTab::Fonts)),
                     "custom" => Some(Dialog::Properties(PropsTab::Custom)),
                     "advanced" => Some(Dialog::Properties(PropsTab::Advanced)),
-                    "space-audit" => Some(Dialog::Properties(PropsTab::SpaceAudit)),
                     "shortcuts" => Some(Dialog::Shortcuts),
                     "split" => Some(Dialog::Split),
                     "protect" => Some(Dialog::Protect),
@@ -130,7 +129,6 @@ impl PdfCraftApp {
                     "action-wizard" => Some(Dialog::ActionWizard),
                     "pdfa" => Some(Dialog::PdfA),
                     "signature" => Some(Dialog::Signature),
-                    "optimize" => Some(Dialog::Optimize),
                     "sign" | "certify" => {
                         // Sign with a Digital ID for an invisible signature on the current page.
                         let page = self.active.map_or(0, |i| self.views[i].current);

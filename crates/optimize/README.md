@@ -1,7 +1,7 @@
 # pdfcraft-optimize
 
-Layer L4: the PDF Optimizer (execution plan M11.1; Acrobat's Reduce File Size and Optimize PDF ▸
-Advanced optimization).
+Layer L4: the PDF Optimizer (execution plan M11.1; Acrobat's Reduce File Size, and the
+settings of the `doc_optimize` tool).
 
 ```rust
 let report = optimize(&mut doc, &Settings::default())?;   // Reduce File Size's choices

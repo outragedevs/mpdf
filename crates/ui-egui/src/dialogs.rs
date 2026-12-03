@@ -69,7 +69,6 @@ struct Pending {
     overwrite_elsewhere: bool,
     lock_answer: Option<bool>,
     summarize_now: bool,
-    optimize_now: bool,
     duplicate_now: Option<Edit>,
     page_props_now: Option<(pdfcraft_engine::DocId, u64, Edit)>,
     attachment_description_now: Option<(pdfcraft_engine::DocId, Edit)>,
@@ -129,10 +128,6 @@ fn dialogs(app: &mut PdfCraftApp, ctx: &egui::Context) {
     // Properties ▸ Fonts shows the fonts as they are now, after any content edits.
     if let (Dialog::Properties(PropsTab::Fonts), Some((_, id))) = (dialog, app.active_ids()) {
         app.session.refresh_fonts(id);
-    }
-    // Properties ▸ Space Audit walks the whole file, so it is measured once per edit, not per frame.
-    if dialog == Dialog::Properties(PropsTab::SpaceAudit) {
-        app.refresh_space_audit();
     }
     let mut req = Pending::default();
     // Every dialog shares this modal. A different dialog than the one shown before starts from
@@ -267,26 +262,10 @@ fn dialog_body(ui: &mut egui::Ui, app: &mut PdfCraftApp, dialog: Dialog, req: &m
         // Never reached: `dialogs` shows this movable window above and returns before the modal.
         // The arm keeps the match exhaustive.
         Dialog::FieldTable => req.close = true,
-        Dialog::Optimize => {
-            let (ok, cancel) = crate::optimize_ui::body(ui, &mut app.optimize_draft, &t);
-            req.optimize_now = ok;
-            req.close = ok || cancel;
-            if std::mem::take(&mut app.optimize_draft.audit) {
-                app.refresh_space_audit();
-                req.next = Some(Dialog::AuditSpace);
-            }
-            return false;
-        }
         Dialog::CertificateViewer => {
             if !dialog_certificate_viewer(ui, app, req) {
                 return false;
             }
-        }
-        Dialog::AuditSpace => {
-            if crate::optimize_ui::audit_body(ui, &app.space_audit, &t) {
-                req.next = Some(Dialog::Optimize);
-            }
-            return false;
         }
         Dialog::Sign => {
             if crate::sign_ui::dialog(ui, app, &t) {
@@ -532,7 +511,6 @@ fn dialog_properties(ui: &mut egui::Ui, app: &mut PdfCraftApp, req: &mut Pending
             (PropsTab::Fonts, tl!("Fonts")),
             (PropsTab::Custom, tl!("Custom")),
             (PropsTab::Advanced, tl!("Advanced")),
-            (PropsTab::SpaceAudit, tl!("Space Audit")),
         ] {
             if widgets::mode_tab(ui, label, tab == tb).clicked() {
                 req.next = Some(Dialog::Properties(tb));
@@ -573,11 +551,6 @@ fn dialog_properties(ui: &mut egui::Ui, app: &mut PdfCraftApp, req: &mut Pending
         ui.end_row();
     };
     egui::ScrollArea::vertical().max_height(460.0).auto_shrink([false, true]).show(ui, |ui| {
-        if tab == PropsTab::SpaceAudit {
-            ui.add_space(4.0);
-            crate::optimize_ui::audit_table(ui, &app.space_audit, &t);
-            return;
-        }
         egui::Grid::new("props").num_columns(2).spacing([18.0, 8.0]).min_col_width(140.0).show(ui, |ui| match tab {
             PropsTab::Description => {
                 path_row(ui, "File", doc.name.clone());
@@ -944,8 +917,6 @@ fn dialog_properties(ui: &mut egui::Ui, app: &mut PdfCraftApp, req: &mut Pending
                     ui.end_row();
                 }
             }
-            // Laid out above, outside the two-column grid.
-            PropsTab::SpaceAudit => {}
         });
     });
     true
@@ -1909,9 +1880,6 @@ fn finish_actions(app: &mut PdfCraftApp, req: &mut Pending) {
     }
     if req.summarize_now {
         app.summarize_comments();
-    }
-    if req.optimize_now {
-        app.optimize_with_draft();
     }
     if let Some(e) = req.duplicate_now.take() {
         app.duplicate_draft = None;

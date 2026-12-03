@@ -160,8 +160,6 @@ pub enum Dialog {
     SummarizeComments,
     /// Sign with a Digital ID ▸ Configure ▸ Sign as.
     Sign,
-    /// Optimize PDF ▸ Advanced optimization.
-    Optimize,
     /// Prepare a form ▸ right-click a field ▸ Duplicate.
     DuplicateField,
     /// Prepare a form ▸ Text field table: a movable window rather than a modal (`field_table_ui`).
@@ -188,8 +186,6 @@ pub enum Dialog {
     CreateStamp,
     /// Prepare for accessibility ▸ Add alternate text.
     AltText,
-    /// PDF Optimizer ▸ Audit space usage (then back to the optimizer).
-    AuditSpace,
     /// Signatures ▸ Show certificate.
     CertificateViewer,
     /// Rename… on a document tab.
@@ -206,7 +202,6 @@ pub enum PropsTab {
     Fonts,
     Custom,
     Advanced,
-    SpaceAudit,
 }
 
 /// Document Properties ▸ Custom being edited: the properties as they will be after OK, in order,

@@ -8,7 +8,7 @@ different document, reload, edit or Undo/Redo closes the stale dialog with a not
 Returning to the original values through Undo still invalidates the old draft.
 The notice is included in the translation-gap scan; catalogs without its translation
 retain the standard English fallback.
-Clean inspection tabs (Fonts, Advanced, Security, Space Audit) retain live refresh for
+Clean inspection tabs (Fonts, Advanced, Security) retain live refresh for
 the same document; they never rebase accepted edits or pending Custom Name/Value input.
 
 [`edit-session`](https://github.com/PerchAnton/edit-session) 0.1.0-alpha.2 is a

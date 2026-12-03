@@ -467,7 +467,7 @@ mod tests {
         app.pick_override = Some(vec![out.to_string_lossy().into_owned()]);
         // Save As is still open on another tab when the optimizer finishes.
         app.pickers.showing.store(true, Ordering::SeqCst);
-        app.save_optimized(doc, crate::optimize_ui::OptimizeKind::Reduce, Ok((reduced.clone(), String::new())), None);
+        app.save_optimized(doc, Ok((reduced.clone(), String::new())), None);
         app.pickers.deliver(None, vec![], Box::new(|_, _| {}));
         app.process_picked();
         app.process_picked();
@@ -625,12 +625,7 @@ mod tests {
     fn reduce_file_size_doesnt_ask_while_a_run_is_going() {
         let (mut app, dir) = reducing("busy");
         let (_, doc) = app.active_ids().unwrap();
-        app.optimize_run = Some(crate::optimize_ui::OptimizeRun {
-            doc,
-            kind: crate::optimize_ui::OptimizeKind::Reduce,
-            destination: None,
-            progress: Arc::default(),
-        });
+        app.optimize_run = Some(crate::optimize_ui::OptimizeRun { doc, destination: None, progress: Arc::default() });
         app.pick_override = Some(vec![dir.join("no.pdf").to_string_lossy().into_owned()]);
         app.reduce_file_size();
         assert!(!app.pickers.pending(), "no question");

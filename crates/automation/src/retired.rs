@@ -114,6 +114,7 @@ const REMOVED_TOOLS: &[(&str, &str)] = &[
     ("ocr_words", OCR_REVIEW_REMOVED),
     ("ocr_review_apply", OCR_REVIEW_REMOVED),
     ("ocr_dictionary", OCR_REVIEW_REMOVED),
+    ("doc_audit_space", "the space audit was removed from mPDF with the PDF Optimizer window; doc_optimize and doc_batch still optimize"),
 ];
 
 /// Why the OCR review tools are gone.

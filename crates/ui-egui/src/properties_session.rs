@@ -81,7 +81,7 @@ impl PdfCraftApp {
     }
 
     /// Bind edits to one document revision. Clean inspection tabs may follow same-document
-    /// edits, preserving the existing live Fonts/Space Audit behavior without rebasing input.
+    /// edits, preserving the existing live Fonts behavior without rebasing input.
     pub(crate) fn prepare_properties(&mut self) -> bool {
         self.stage_properties();
         let live = self.active_ids().and_then(|(_, id)| self.session.get(id)).map(|doc| (Values::read(doc), Context::read(doc)));
@@ -90,16 +90,14 @@ impl PdfCraftApp {
             (Some(_), None) => true,
             (None, _) => false,
         };
-        let clean_inspector = matches!(
-            self.dialog,
-            Some(crate::Dialog::Properties(
-                crate::PropsTab::Fonts | crate::PropsTab::Advanced | crate::PropsTab::SpaceAudit | crate::PropsTab::Security
-            ))
-        ) && self.props_session.as_ref().is_some_and(|draft| {
-            draft.is_valid()
-                && draft.original() == draft.preview()
-                && live.as_ref().is_some_and(|(_, context)| context.document == draft.context().document)
-        }) && self.custom_draft.as_ref().is_some_and(|(_, custom)| custom.name.is_empty() && custom.value.is_empty());
+        let clean_inspector =
+            matches!(self.dialog, Some(crate::Dialog::Properties(crate::PropsTab::Fonts | crate::PropsTab::Advanced | crate::PropsTab::Security)))
+                && self.props_session.as_ref().is_some_and(|draft| {
+                    draft.is_valid()
+                        && draft.original() == draft.preview()
+                        && live.as_ref().is_some_and(|(_, context)| context.document == draft.context().document)
+                })
+                && self.custom_draft.as_ref().is_some_and(|(_, custom)| custom.name.is_empty() && custom.value.is_empty());
         if stale && clean_inspector {
             self.discard_properties();
             stale = false;

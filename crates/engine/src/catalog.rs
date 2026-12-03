@@ -316,14 +316,7 @@ pub static TOOL_GROUPS: &[ToolGroup] = &[
         hue: RED,
         badge: None,
         availability: Ready,
-        sections: &[ToolSection {
-            title: "Optimize",
-            items: &[
-                item("Reduce file size", "file-down", "optimize.reduce", Ready),
-                item("Advanced optimization", "settings-2", "optimize.advanced", Ready),
-                item("Audit space usage", "gauge", "optimize.audit", Planned("M11")),
-            ],
-        }],
+        sections: &[ToolSection { title: "Optimize", items: &[item("Reduce file size", "file-down", "optimize.reduce", Ready)] }],
     },
     ToolGroup {
         id: "form",

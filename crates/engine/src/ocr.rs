@@ -13,7 +13,10 @@ use std::time::{Duration, Instant};
 use pdfcraft_render::text::TextFilter;
 use pdfcraft_render::{PageInfo, PageRenderer, RenderConfig, RenderRequest, RequestKind};
 
-pub use pdfcraft_ocr::{DETECTION_MODEL, LANGUAGES, Line, Models, Ocr, OcrError, OcrImage, PlacedWord, RECOGNITION_MODEL, Recognizer, Word, lines_from_json, low_confidence};
+pub use pdfcraft_ocr::{
+    DETECTION_MODEL, LANGUAGES, Line, Models, Ocr, OcrError, OcrImage, PlacedWord, RECOGNITION_MODEL, Recognizer, Word, lines_from_json,
+    low_confidence,
+};
 
 use crate::{DocId, Edit, EditError, Session};
 
@@ -162,7 +165,6 @@ impl OcrPage {
     pub fn text(&self) -> String {
         self.words.iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ")
     }
-
 }
 
 /// The engine a job reads with: the built-in ocrs recogniser.

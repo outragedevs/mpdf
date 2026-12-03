@@ -153,7 +153,6 @@ impl Adapter {
                 | "Initial View"
                 | "Custom"
                 | "Advanced"
-                | "Space Audit"
                 | "Add"
                 | "Update"
                 | "Delete"

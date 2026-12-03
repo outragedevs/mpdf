@@ -48,7 +48,7 @@ features total).
 | Search index (`.pdx`) | R W | none | none | `view.search-index` planned |
 | JDF / MJD job definitions | R | none | none | `print.jdf` planned (P3) |
 | Preflight profiles (`.kfp`) and reports | R W | none | none | gap 9 |
-| PDF Optimizer settings (`.optimize`) | R W | none (dialog settings not saved as presets) | none | `optimize.optimizer-presets` planned |
+| PDF Optimizer settings (`.optimize`) | R W | none | none | out of scope: the Optimizer window was removed from mPDF (`why/removed-features.md`) |
 
 ## Certificates and keys
 

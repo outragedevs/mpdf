@@ -1,4 +1,4 @@
-//! Optimize PDF ▸ Advanced optimization as a job that reports its progress.
+//! An optimization (Reduce File Size, `doc_optimize`) as a job that reports its progress.
 //!
 //! Optimizing a large file takes a while (every image is decoded, resampled and re-encoded), so
 //! it is split like OCR: [`Session::optimize_job`] captures a copy of the document and the

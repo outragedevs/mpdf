@@ -1288,6 +1288,8 @@ fn removed_tools_are_refused_by_name() {
         let refused = a.call(tool, &json!({ "doc": 1, "path": "ocr-dictionary-en.txt" })).unwrap_err();
         assert!(matches!(&refused, ToolError::Failed(m) if m.contains("OCR Verify) was removed")), "{tool}: {refused:?}");
     }
+    let refused = a.call("doc_audit_space", &json!({ "doc": 1 })).unwrap_err();
+    assert!(matches!(&refused, ToolError::Failed(m) if m.contains("space audit was removed")), "{refused:?}");
 }
 
 #[test]
@@ -4899,19 +4901,6 @@ fn editing_form_artwork_through_tools() {
     ok(&mut a, "edit_undo", json!({"doc": doc}));
     assert_eq!(ok(&mut a, "page_images", json!({"doc": doc, "page": 1}))["images"][0], before);
     assert_eq!(a.call("page_render", &json!({"doc": doc, "page": 1, "dpi": 72})).unwrap(), rendered_before);
-}
-
-#[test]
-fn auditing_space_through_tools() {
-    let dir = workdir("audit");
-    let mut a = auto(&dir);
-    let doc = ok(&mut a, "doc_open", json!({ "path": "a.pdf" }))["doc"].as_u64().unwrap();
-    let r = ok(&mut a, "doc_audit_space", json!({ "doc": doc }));
-    let rows = r["categories"].as_array().unwrap();
-    let total: f64 = rows.iter().map(|x| x["percent"].as_f64().unwrap()).sum();
-    assert!((total - 100.0).abs() < 0.1, "{r}");
-    let content = rows.iter().find(|x| x["category"] == "Content Streams").unwrap();
-    assert!(content["bytes"].as_u64().unwrap() > 0, "{r}");
 }
 
 #[test]

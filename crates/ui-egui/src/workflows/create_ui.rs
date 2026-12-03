@@ -236,9 +236,8 @@ impl PdfCraftApp {
 
     /// Reduce File Size: write a compacted copy with images downsampled (the open document is
     /// unchanged). It asks where to save first, so a heavy file can finish by itself, then runs in
-    /// the background with a progress bar, like the PDF Optimizer.
+    /// the background with a progress bar.
     pub(crate) fn reduce_file_size(&mut self) {
-        use crate::optimize_ui::OptimizeKind::Reduce;
         let settings = pdfcraft_engine::optimize::Settings::default();
         // What can't run says so now, not after asking where to save.
         if !self.commit_form_typing() {
@@ -250,32 +249,30 @@ impl PdfCraftApp {
             return;
         }
         if let Err(e) = self.session.optimize_job(id, &settings, &[]) {
-            return self.save_optimized(id, Reduce, Err(e), None);
+            return self.save_optimized(id, Err(e), None);
         }
         if let Some(path) = self.save_override.clone() {
-            return self.run_optimize(id, Reduce, &settings, &[], Some(path));
+            return self.run_optimize(id, &settings, &[], Some(path));
         }
         let Some(doc) = self.session.get(id) else { return };
-        let dialog = rfd::AsyncFileDialog::new().add_filter("PDF", &["pdf"]).set_file_name(optimized_name(&doc.name, Reduce));
+        let dialog = rfd::AsyncFileDialog::new().add_filter("PDF", &["pdf"]).set_file_name(optimized_name(&doc.name));
         let dialog = crate::editing::in_document_folder(dialog, doc.path.as_deref());
         // With the target, a document closed, switched from or edited meanwhile isn't compressed.
         self.ask_one(crate::pickers::Ask::Save(dialog), Some(id), move |app, path| {
-            app.run_optimize(id, Reduce, &settings, &[], Some(path.to_string_lossy().into_owned()));
+            app.run_optimize(id, &settings, &[], Some(path.to_string_lossy().into_owned()));
         });
     }
 
-    /// Save an optimized copy (Reduce File Size, Optimize PDF) to `destination`, or where the user
-    /// now chooses, reporting the saving. A Reduce File Size copy that isn't smaller is not saved
-    /// (#490).
+    /// Save a Reduce File Size copy to `destination`, or where the user now chooses, reporting
+    /// the saving. A copy that isn't smaller is not saved (#490).
     pub(crate) fn save_optimized(
         &mut self,
         id: pdfcraft_engine::DocId,
-        kind: crate::optimize_ui::OptimizeKind,
         result: Result<(Arc<Vec<u8>>, String), pdfcraft_engine::EditError>,
         destination: Option<String>,
     ) {
         let Some(doc) = self.session.get(id) else { return };
-        let (before, name) = (doc.bytes.len(), optimized_name(&doc.name, kind));
+        let (before, name) = (doc.bytes.len(), optimized_name(&doc.name));
         let folder = doc.path.clone();
         let (bytes, detail) = match result {
             Ok(r) => r,
@@ -285,7 +282,7 @@ impl PdfCraftApp {
             }
         };
         let after = bytes.len();
-        if kind == crate::optimize_ui::OptimizeKind::Reduce && after >= before {
+        if after >= before {
             self.notify_fmt(
                 "This file is already as small as it can be made ({size}). No copy was saved.",
                 &[("size", &crate::panels::human_size(before))],
@@ -348,7 +345,7 @@ impl PdfCraftApp {
     }
 }
 
-/// The suggested name of an optimized copy of `document` ("notes (reduced).pdf").
-fn optimized_name(document: &str, kind: crate::optimize_ui::OptimizeKind) -> String {
-    format!("{} ({}).pdf", stem(document), kind.suffix())
+/// The suggested name of a Reduce File Size copy of `document` ("notes (reduced).pdf").
+fn optimized_name(document: &str) -> String {
+    format!("{} (reduced).pdf", stem(document))
 }

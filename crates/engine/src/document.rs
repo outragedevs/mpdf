@@ -8,8 +8,7 @@ use pdfcraft_render::{DocInfo, RenderConfig, RenderPool};
 use crate::history::Editor;
 use crate::{
     CalculationOrder, CheckStyle, DocId, Edit, EditError, EditableObject, FormFieldKind, Hidden, InitialView, Label, MarkKind, SecuritySummary,
-    SignatureInfo, StatusCaptions, TabOrder, TrustStore, XfaLayout, a11y, form_appearance, guard, js, optimize, renderer_password, signatures_of,
-    unrestricted,
+    SignatureInfo, StatusCaptions, TabOrder, TrustStore, XfaLayout, a11y, form_appearance, guard, js, renderer_password, signatures_of, unrestricted,
 };
 #[cfg(test)]
 use crate::{record_link_scan, record_marker_scan};
@@ -304,11 +303,6 @@ impl Document {
     /// error is in the JavaScript output; this is the state, for a viewer to show.
     pub fn xfa_scripts_off(&self) -> bool {
         self.xfa_scripts_off
-    }
-
-    /// PDF Optimizer ▸ Audit space usage.
-    pub fn audit_space(&self) -> Vec<optimize::SpaceUse> {
-        self.editor.as_ref().map(|e| optimize::audit_space(&e.cos, self.bytes.len() as u64)).unwrap_or_default()
     }
 
     /// The backdrop `page` (0-based) paints itself, which hides a background (Add Background).
