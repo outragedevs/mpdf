@@ -1446,6 +1446,26 @@ fn a_look_with_only_invisible_text_is_not_empty() {
     assert_eq!(crate::bake_paint(&doc, &widget, None, &mut crate::LookCheck::default()), crate::LookPaint::Paints { text: None });
 }
 
+/// A look whose bytes live in an external file (`/F`) isn't read, and isn't empty for its embedded
+/// part being empty: the file holds what it draws. The same look without `/F` is empty.
+#[test]
+fn a_look_stored_in_an_external_file_isnt_known_to_be_empty() {
+    let paint_of = |extra: &str| {
+        let objs = [
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>",
+            &stream(&format!("/Type /XObject /Subtype /Form /BBox [0 0 10 10] {extra}"), ""),
+            "<< /Type /Annot /Subtype /Widget /Rect [10 10 20 20] /AP << /N 4 0 R >> >>",
+        ];
+        let doc = build(&objs);
+        let widget = doc.get(ObjRef::new(5, 0)).as_dict().cloned().unwrap();
+        crate::bake_paint(&doc, &widget, None, &mut crate::LookCheck::default())
+    };
+    assert_eq!(paint_of(""), crate::LookPaint::Empty);
+    assert_eq!(paint_of("/F (look.bin)"), crate::LookPaint::Unknown);
+}
+
 /// A look's own `/Matrix` that collapses it (a box with area, mapped onto a line) shows no text,
 /// and a nested form whose `/Matrix` does isn't opened.
 #[test]

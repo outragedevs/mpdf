@@ -512,6 +512,13 @@ impl LookCheck {
     ) {
         #[cfg(test)]
         LOOK_READS.with(|c| c.set(c.get().saturating_add(1)));
+        // Bytes in an external file (`/F`) replace the stream's own: what it draws isn't known
+        // here, and an empty embedded part proves nothing. Not followed.
+        if stream.dict.get(b"F").is_some() {
+            self.scans.entry(r).or_default().end = Some(true);
+            walk.unread = true;
+            return;
+        }
         // What the decode spent, done or not, every filter stage's output counted, is charged.
         let allowed = self.bytes.min(LOOK_MAX_BYTES);
         let mut budget = pdfcraft_cos::DecodeBudget::new(allowed, 0);
