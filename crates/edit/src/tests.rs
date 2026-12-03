@@ -272,6 +272,39 @@ fn a_bates_token_is_refused_as_removed_without_drawing() {
     assert!(marks_present(&doc).is_empty(), "nothing is drawn when the run is refused");
 }
 
+/// Only a token the parser before the removal read as a Bates number is refused, found as it
+/// found one: `<<Bates Number` left unclosed, or closed only after another `<<…>>`, was text
+/// then and is drawn as text now.
+#[test]
+fn only_a_complete_bates_token_is_refused() {
+    for (template, refused) in [
+        ("<<Bates Number#6#1##>>", true),
+        ("<<Bates Number>>", true),
+        ("Ref <<Bates Number#3#5#A-#-Z>> of <<n>>", true),
+        ("<<1>> <<Bates Number#6#1##>>", true),
+        ("<<<Bates Number#6#1##>>", true),
+        ("<<x <<Bates Number>>", true),
+        ("Filed under <<Bates Number", false),
+        ("<<Bates Number and more text", false),
+        ("Bates Number#6#1##>>", false),
+        ("<< Bates Number>>", false),
+        ("<<Page 1>> <<Bates Number", false),
+    ] {
+        assert_eq!(super::marks::has_bates_token(template), refused, "{template:?}");
+        let hf = HeaderFooter {
+            text: [template.into(), String::new(), String::new(), String::new(), String::new(), String::new()],
+            ..HeaderFooter::default()
+        };
+        let mut doc = fixture();
+        let applied = add_header_footer(&mut doc, &[0], &hf, false, &cx());
+        assert_eq!(applied.is_err(), refused, "{template:?}: {applied:?}");
+        if !refused {
+            let drawn = streams(&reopen(&doc), 0).concat();
+            assert!(drawn.contains("Bates Number"), "drawn as text: {template:?}");
+        }
+    }
+}
+
 #[test]
 fn replace_and_remove_restore_the_original_content() {
     let mut doc = fixture();

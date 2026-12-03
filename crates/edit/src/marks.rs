@@ -316,7 +316,6 @@ const MONTHS: [&str; 12] = ["January", "February", "March", "April", "May", "Jun
 
 /// Expand `<<…>>` tokens for page `index` (0-based within the range) of `count`.
 pub fn expand(template: &str, page_number: u32, count: usize, cx: &Context) -> String {
-    let (y, m, d) = cx.date;
     let mut out = String::new();
     let mut rest = template;
     while let Some(start) = rest.find("<<") {
@@ -326,37 +325,11 @@ pub fn expand(template: &str, page_number: u32, count: usize, cx: &Context) -> S
             out.push_str(&rest[start..]);
             return out;
         };
-        let token = &after[..end];
-        let p = page_number;
-        let value = match token {
-            "1" => p.to_string(),
-            "n" => count.to_string(),
-            "1 of n" => format!("{p} of {count}"),
-            "1/n" => format!("{p}/{count}"),
-            "Page 1" => format!("Page {p}"),
-            "Page 1 of n" => format!("Page {p} of {count}"),
-            "m/d" => format!("{m}/{d}"),
-            "m/d/yy" => format!("{m}/{d}/{:02}", y.rem_euclid(100)),
-            "m/d/yyyy" => format!("{m}/{d}/{y}"),
-            "mm/dd/yy" => format!("{m:02}/{d:02}/{:02}", y.rem_euclid(100)),
-            "mm/dd/yyyy" => format!("{m:02}/{d:02}/{y}"),
-            "d/m/yy" => format!("{d}/{m}/{:02}", y.rem_euclid(100)),
-            "d/m/yyyy" => format!("{d}/{m}/{y}"),
-            "dd/mm/yyyy" => format!("{d:02}/{m:02}/{y}"),
-            "d.m.yy" => format!("{d}.{m}.{:02}", y.rem_euclid(100)),
-            "d.m.yyyy" => format!("{d}.{m}.{y}"),
-            "dd.mm.yy" => format!("{d:02}.{m:02}.{:02}", y.rem_euclid(100)),
-            "dd.mm.yyyy" => format!("{d:02}.{m:02}.{y}"),
-            "yyyy-mm-dd" => format!("{y}-{m:02}-{d:02}"),
-            "yyyy/mm/dd" => format!("{y}/{m:02}/{d:02}"),
-            "yyyy/m/d" => format!("{y}/{m}/{d}"),
-            "mmmm d, yyyy" => format!("{} {d}, {y}", MONTHS[(m.clamp(1, 12) - 1) as usize]),
-            _ => {
-                // Not a token: emit one `<` and retry, so a later token is still found.
-                out.push('<');
-                rest = &rest[start + 1..];
-                continue;
-            }
+        let Some(value) = token_value(&after[..end], page_number, count, cx) else {
+            // Not a token: emit one `<` and retry, so a later token is still found.
+            out.push('<');
+            rest = &rest[start + 1..];
+            continue;
         };
         out.push_str(&value);
         rest = &after[end + 2..];
@@ -365,10 +338,56 @@ pub fn expand(template: &str, page_number: u32, count: usize, cx: &Context) -> S
     out
 }
 
-/// The token Bates numbering used (`<<Bates Number#digits#start#prefix#suffix>>`), which mPDF
-/// removed (why/removed-features.md): a template with it is refused by name rather than drawn
-/// as the token's own characters.
-pub(crate) const REMOVED_BATES_TOKEN: &str = "<<Bates Number";
+/// What `token` (the text between `<<` and `>>`) stands for on page `p` of `count`, or `None`
+/// when it is no token.
+fn token_value(token: &str, p: u32, count: usize, cx: &Context) -> Option<String> {
+    let (y, m, d) = cx.date;
+    Some(match token {
+        "1" => p.to_string(),
+        "n" => count.to_string(),
+        "1 of n" => format!("{p} of {count}"),
+        "1/n" => format!("{p}/{count}"),
+        "Page 1" => format!("Page {p}"),
+        "Page 1 of n" => format!("Page {p} of {count}"),
+        "m/d" => format!("{m}/{d}"),
+        "m/d/yy" => format!("{m}/{d}/{:02}", y.rem_euclid(100)),
+        "m/d/yyyy" => format!("{m}/{d}/{y}"),
+        "mm/dd/yy" => format!("{m:02}/{d:02}/{:02}", y.rem_euclid(100)),
+        "mm/dd/yyyy" => format!("{m:02}/{d:02}/{y}"),
+        "d/m/yy" => format!("{d}/{m}/{:02}", y.rem_euclid(100)),
+        "d/m/yyyy" => format!("{d}/{m}/{y}"),
+        "dd/mm/yyyy" => format!("{d:02}/{m:02}/{y}"),
+        "d.m.yy" => format!("{d}.{m}.{:02}", y.rem_euclid(100)),
+        "d.m.yyyy" => format!("{d}.{m}.{y}"),
+        "dd.mm.yy" => format!("{d:02}.{m:02}.{:02}", y.rem_euclid(100)),
+        "dd.mm.yyyy" => format!("{d:02}.{m:02}.{y}"),
+        "yyyy-mm-dd" => format!("{y}-{m:02}-{d:02}"),
+        "yyyy/mm/dd" => format!("{y}/{m:02}/{d:02}"),
+        "yyyy/m/d" => format!("{y}/{m}/{d}"),
+        "mmmm d, yyyy" => format!("{} {d}, {y}", MONTHS[(m.clamp(1, 12) - 1) as usize]),
+        _ => return None,
+    })
+}
+
+/// Whether `template` holds a Bates number token, `<<Bates Number…>>`, which mPDF removed
+/// (why/removed-features.md): one the parser before the removal read as a Bates number, found
+/// by its scan (a `<<` closed by the next `>>`; a `<<` that opens no token is passed over by one
+/// character). A template with one is refused by name rather than drawn as the token's own
+/// characters; `<<Bates Number` left unclosed was text then, and stays text.
+pub(crate) fn has_bates_token(template: &str) -> bool {
+    let cx = Context::default();
+    let mut rest = template;
+    while let Some(start) = rest.find("<<") {
+        let after = &rest[start + 2..];
+        let Some(end) = after.find(">>") else { return false };
+        let token = &after[..end];
+        if token.starts_with("Bates Number") {
+            return true;
+        }
+        rest = if token_value(token, 1, 1, &cx).is_some() { &after[end + 2..] } else { &rest[start + 1..] };
+    }
+    false
+}
 
 #[cfg(test)]
 mod expand_tests {

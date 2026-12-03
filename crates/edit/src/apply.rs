@@ -1,8 +1,8 @@
 use pdfcraft_fonts::shaped_text::{is_thai, thai_refusal, thai_width};
 
 use super::marks::{
-    Background, Context, HeaderFooter, MarkKind, MarkText, REMOVED_BATES_TOKEN, Watermark, add_picture_resource, expand, matrix_number, n, picture,
-    rgb, shrink_matrix,
+    Background, Context, HeaderFooter, MarkKind, MarkText, Watermark, add_picture_resource, expand, has_bates_token, matrix_number, n, picture, rgb,
+    shrink_matrix,
 };
 use super::place::{
     END, Isolation, add_page_resources, add_resources, begin, check, check_on_top, contents, free_font_name, isolation, page_fonts, page_list, place,
@@ -34,7 +34,7 @@ fn add_header_footer_in_place(doc: &mut Document, pages: &[usize], hf: &HeaderFo
     if hf.text.iter().all(|t| t.trim().is_empty()) {
         return Err(EditError::Invalid("type the header or footer text first".into()));
     }
-    if hf.text.iter().any(|t| t.contains(REMOVED_BATES_TOKEN)) {
+    if hf.text.iter().any(|t| has_bates_token(t)) {
         return Err(EditError::Invalid("Bates numbering was removed from mPDF; use page numbers such as <<1>> or <<Page 1 of n>> instead".into()));
     }
     if let Some(why) = hf.text.iter().find_map(|t| thai_refusal(t)) {
