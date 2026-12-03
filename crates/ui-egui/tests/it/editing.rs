@@ -8473,7 +8473,6 @@ fn dragging_the_rotate_knob_past_the_page_edge_turns_the_picture() {
 fn organize_panel_comes_with_the_grid_and_closes_it() {
     let mut h = organize(3);
     h.get_by_label("Insert");
-    h.get_by_label("Bates numbering");
     h.get_by_label("Page properties");
     h.get_by_label("Close panel").click();
     h.run_steps(3);

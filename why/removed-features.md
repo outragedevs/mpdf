@@ -80,6 +80,11 @@ the automation tools and the tests. Removed so far:
   step of `cargo xtask ci`) are gone; mPDF no longer measures itself against Acrobat feature by
   feature. Every user-facing feature still needs an automation tool with an end-to-end test
   (AGENTS.md §3). The percentages in `docs/target-app-parity.md` are the last ones measured.
+- **Bates numbering.** Add Bates numbering (Edit and Organize pages), numbering across files
+  (`doc_bates_multi`) and the `<<Bates Number…>>` token of headers and footers are gone; a header
+  or footer with that token, and a call to `doc_bates_multi`, are refused saying so. Page numbers
+  and dates in headers and footers stay. Bates numbers already in a file stay as page content, and
+  Remove header and footer takes away those mPDF or PdfCraft drew.
 
 **Why:** every feature is code to review, dependencies to update and behaviour to keep working on
 the office's servers. A feature nobody uses only costs that.

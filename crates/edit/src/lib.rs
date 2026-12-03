@@ -1,5 +1,5 @@
 //! pdfcraft-edit — page content editing (L4). Today: page marks, Acrobat's Header & footer,
-//! Watermark, Background and Bates numbering (execution plan M7.6).
+//! Watermark and Background (execution plan M7.6).
 //!
 //! **Atomic page-mark operations.** Adding or replacing headers/footers, watermarks and backgrounds
 //! stages the whole call on a document snapshot and commits only after every selected page succeeds.
@@ -80,8 +80,6 @@ mod marks;
 mod place;
 
 pub use apply::{add_background, add_header_footer, add_watermark, marks_present, remove_marks};
-#[cfg(test)]
-use marks::bates_start;
 pub use marks::{Background, Context, HeaderFooter, MarkKind, MarkSource, Watermark, expand};
 use marks::{matrix_number, n};
 pub(crate) use place::undrawable;

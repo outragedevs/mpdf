@@ -106,14 +106,12 @@ fn an_added_image_crop_keeps_some_of_each_axis() {
 #[test]
 fn tokens_expand() {
     let c = cx();
-    assert_eq!(expand("Page <<1>> of <<n>>", 3, 10, 0, &c), "Page 3 of 10");
-    assert_eq!(expand("<<1 of n>> · <<Page 1>> · <<1/n>>", 2, 5, 0, &c), "2 of 5 · Page 2 · 2/5");
-    assert_eq!(expand("<<m/d/yyyy>> <<yyyy-mm-dd>> <<mmmm d, yyyy>>", 1, 1, 0, &c), "10/1/2026 2026-10-01 October 1, 2026");
-    assert_eq!(expand("<<yyyy/mm/dd>> <<yyyy/m/d>>", 1, 1, 0, &c), "2026/10/01 2026/10/1");
-    assert_eq!(expand("<<dd.mm.yyyy>> <<d.m.yyyy>> <<dd.mm.yy>> <<d.m.yy>>", 1, 1, 0, &c), "01.10.2026 1.10.2026 01.10.26 1.10.26");
-    assert_eq!(expand("<<Bates Number#6#100#ABC#-X>>", 1, 1, 104, &c), "ABC000104-X");
-    assert_eq!(expand("keep <<unknown>> and <<unclosed", 1, 1, 0, &c), "keep <<unknown>> and <<unclosed");
-    assert_eq!(bates_start("x <<Bates Number#6#100#A#B>>"), Some(100));
+    assert_eq!(expand("Page <<1>> of <<n>>", 3, 10, &c), "Page 3 of 10");
+    assert_eq!(expand("<<1 of n>> · <<Page 1>> · <<1/n>>", 2, 5, &c), "2 of 5 · Page 2 · 2/5");
+    assert_eq!(expand("<<m/d/yyyy>> <<yyyy-mm-dd>> <<mmmm d, yyyy>>", 1, 1, &c), "10/1/2026 2026-10-01 October 1, 2026");
+    assert_eq!(expand("<<yyyy/mm/dd>> <<yyyy/m/d>>", 1, 1, &c), "2026/10/01 2026/10/1");
+    assert_eq!(expand("<<dd.mm.yyyy>> <<d.m.yyyy>> <<dd.mm.yy>> <<d.m.yy>>", 1, 1, &c), "01.10.2026 1.10.2026 01.10.26 1.10.26");
+    assert_eq!(expand("keep <<unknown>> and <<unclosed", 1, 1, &c), "keep <<unknown>> and <<unclosed");
 }
 
 #[test]
@@ -260,21 +258,18 @@ fn header_start_number_that_would_wrap_is_refused_without_drawing() {
     assert_eq!(marks_present(&doc).len(), 1);
 }
 
+/// mPDF removed Bates numbering: a template with its token (an old script's, say) is refused by
+/// name, not drawn as the token's own characters, and nothing is drawn.
 #[test]
-fn header_bates_start_that_would_overflow_is_refused_without_drawing() {
-    // A Bates start of u64::MAX has no room for a second page. The run must be refused up front
-    // instead of overflowing (a panic in debug builds, a wrap to 0 in release builds).
+fn a_bates_token_is_refused_as_removed_without_drawing() {
     let mut doc = fixture();
     let hf = HeaderFooter {
-        text: [String::new(), String::new(), "<<Bates Number#6#18446744073709551615#A#B>>".into(), String::new(), String::new(), String::new()],
+        text: [String::new(), String::new(), "<<Bates Number#6#1#A#B>>".into(), String::new(), String::new(), String::new()],
         ..HeaderFooter::default()
     };
     let err = add_header_footer(&mut doc, &[0, 1], &hf, false, &cx()).unwrap_err();
-    assert!(err.to_string().contains("Bates"), "{err}");
+    assert!(err.to_string().contains("Bates numbering was removed"), "{err}");
     assert!(marks_present(&doc).is_empty(), "nothing is drawn when the run is refused");
-    // A single page still fits the start number itself.
-    add_header_footer(&mut doc, &[0], &hf, false, &cx()).unwrap();
-    assert_eq!(marks_present(&doc).len(), 1);
 }
 
 #[test]
@@ -327,7 +322,7 @@ fn shrink_scales_the_original_content_into_the_band_between_header_and_footer() 
     let mut doc = fixture();
     // 8 pt text, margins 36 top and bottom: the header takes 36 + 8 (+ 4 clearance) at the top,
     // the footer 36 + 6.4 (its capitals above the baseline, + 4) at the bottom.
-    add_header_footer(&mut doc, &[0], &shrinking("ACME", "<<Bates Number#6#1##>>"), false, &cx()).unwrap();
+    add_header_footer(&mut doc, &[0], &shrinking("ACME", "<<1>>"), false, &cx()).unwrap();
     let doc = reopen(&doc);
     let s = streams(&doc, 0);
     // q-wrapper, shrink, original, Q-wrapper, header/footer.
@@ -340,7 +335,7 @@ fn shrink_scales_the_original_content_into_the_band_between_header_and_footer() 
     // The page's corners land on the band, centred across.
     assert!(near(map_point(m, 0.0, 0.0), ((600.0 - 600.0 * k) / 2.0, 46.4)), "{m:?}");
     assert!(near(map_point(m, 600.0, 800.0), ((600.0 + 600.0 * k) / 2.0, 800.0 - 48.0)), "{m:?}");
-    assert!(s[4].contains("(000001) Tj"), "{}", s[4]);
+    assert!(s[4].contains("(1) Tj"), "{}", s[4]);
 }
 
 #[test]
@@ -6981,7 +6976,7 @@ fn header_and_watermark_drawability_matches_what_applying_refuses() {
     for (text, refused) in [
         ("Страница <<1>> из 1 / Page <<1>> of 1", Some('С')),
         ("TEST-001 <<Page 1 of n>>", None),
-        ("Café — 5€ ™ <<Bates Number#6#1#ACME-#>>", None),
+        ("Café — 5€ ™ ACME-<<1>>", None),
         ("Left\r\nRight", None),
         ("A\rB", Some('\r')),
         ("line one\nΕλληνικά", Some('Ε')),
@@ -7008,7 +7003,7 @@ fn header_and_watermark_drawability_matches_what_applying_refuses() {
 fn thai_headers_footers_and_watermarks_are_drawn_from_the_thai_face() {
     let blank = String::new;
     let footer = HeaderFooter {
-        text: [blank(), "หน้า <<1>> บุญฤทธิ์".into(), blank(), blank(), blank(), "น้ำ <<Bates Number#3#1#ก-#>>".into()],
+        text: [blank(), "หน้า <<1>> บุญฤทธิ์".into(), blank(), blank(), blank(), "น้ำ ก-<<1>>".into()],
         ..HeaderFooter::default()
     };
     let wm = Watermark { text: "ลับ ปั้น\nDRAFT".into(), ..Watermark::default() };
@@ -7041,7 +7036,7 @@ fn thai_headers_footers_and_watermarks_are_drawn_from_the_thai_face() {
             assert_eq!(f.name(b"Subtype"), Some(&b"Type3"[..]));
             mapped += &String::from_utf8_lossy(&stream_bytes(&doc, f.get(b"ToUnicode").unwrap()).unwrap());
         }
-        // น้ำ, ก (the Bates prefix) and ปั้น copy as typed.
+        // น้ำ, ก and ปั้น copy as typed.
         for text in ["<0E190E490E33>", "<0E01>", "<0E1B0E310E49>"] {
             assert!(mapped.contains(text), "{text} in {mapped}");
         }
@@ -7084,7 +7079,7 @@ fn page_text_the_standard_fonts_cant_draw_is_refused() {
         text: [t.into(), String::new(), String::new(), String::new(), String::new(), String::new()],
         ..HeaderFooter::default()
     };
-    add_header_footer(&mut doc, &[0], &hf("Left\r\n<<Bates Number#6#1#ACME-#>>"), true, &cx()).unwrap();
+    add_header_footer(&mut doc, &[0], &hf("Left\r\nACME-<<1>>"), true, &cx()).unwrap();
     assert!(add_header_footer(&mut doc, &[0], &hf("A\rB"), true, &cx()).unwrap_err().to_string().contains("U+000D"));
     // Arabic is shaped with the craft-fonts Arabic face (#403): drawable when that face is built
     // in, refused (never written as `?`) when it isn't. Text left to the standard font still counts.

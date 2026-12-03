@@ -60,12 +60,12 @@ fn render(bytes: Arc<Vec<u8>>) -> (Vec<u8>, String) {
 
 fn edit(kind: &str) -> Edit {
     match kind {
-        "HEADER" | "000001" => {
+        "HEADER" | "FOOTER" => {
             let mut settings = HeaderFooter::default();
             if kind == "HEADER" {
                 settings.text[1] = "HEADER".into();
             } else {
-                settings.text[5] = "<<Bates Number#6#1##>>".into();
+                settings.text[5] = "FOOTER".into();
             }
             Edit::AddHeaderFooter { pages: vec![0], settings, replace: true }
         }
@@ -102,7 +102,7 @@ fn all_four_mark_paths_remain_visible_after_saved_unfinished_marked_content() {
         let original = render(input.clone());
         assert!(original.1.contains("Visible text"));
         assert_eq!(original.1.contains("Hidden note"), !hidden);
-        for kind in ["HEADER", "000001", "WATERMARK", "ADDED"] {
+        for kind in ["HEADER", "FOOTER", "WATERMARK", "ADDED"] {
             let saved = add_and_save(input.clone(), kind);
 
             let actual = render(saved);
@@ -182,7 +182,7 @@ fn nested_stream_edges_and_malformed_graphics_keep_hidden_content_hidden() {
 fn replacing_and_removing_marks_restores_the_original_stream_list() {
     let input = fixture(&[format!("{VISIBLE}/OC /L1 BDC {HIDDEN}")]);
     let original = Document::open(input.clone()).unwrap();
-    for kind in ["HEADER", "000001", "WATERMARK"] {
+    for kind in ["HEADER", "FOOTER", "WATERMARK"] {
         let mut session = Session::new();
         let mut id = session.open("fixture.pdf", None, input.clone(), None).unwrap();
         for _ in 0..3 {

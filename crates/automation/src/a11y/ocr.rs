@@ -262,7 +262,7 @@ impl Automation {
                 if let Some(folder) = out.parent() {
                     std::fs::create_dir_all(folder).map_err(failed)?;
                 }
-                crate::bates::publish_new(&out, &bytes)?;
+                crate::paths::publish_new(&out, &bytes)?;
                 Ok(json!({
                     "out": out.to_string_lossy(),
                     "words": found.iter().map(|p| p.words.len()).sum::<usize>(),

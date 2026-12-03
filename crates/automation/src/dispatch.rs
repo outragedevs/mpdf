@@ -49,7 +49,7 @@ impl Automation {
         if !args.is_object() {
             return Err(ToolError::InvalidArgs("arguments must be a JSON object".into()));
         }
-        let def = tools::find(name).ok_or_else(|| ToolError::UnknownTool(name.into()))?;
+        let def = tools::find(name).ok_or_else(|| crate::retired::unknown_tool(name))?;
         // A removed argument is refused by name, not as unknown; one asking for what mPDF still
         // does is left out.
         let cleaned = crate::retired::cleaned(name, args)?;
@@ -57,7 +57,6 @@ impl Automation {
         tools::check_args(def, args)?;
         let a = Args(args);
         let out = match name {
-            "doc_bates_multi" => self.doc_bates_multi(&a)?,
             "doc_open" => self.doc_open(&a)?,
             "doc_batch" => self.doc_batch(&a)?,
             "doc_list" => json!({ "documents": self.session.docs().iter().map(summary).collect::<Vec<_>>() }),

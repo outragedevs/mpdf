@@ -1,6 +1,6 @@
 //! Organize pages, laid out as Acrobat's panel: the pages selected (typed, or picked by kind from
 //! its menu); page options as a row of icon buttons (rotate both ways, delete, extract) and Insert,
-//! Replace, Split and Bates numbering; page setup (boxes, crop, transitions, templates, printing);
+//! Replace and Split; page setup (boxes, crop, transitions, templates, printing);
 //! and page labels and properties. It shows whenever the page grid does, so every way into
 //! Organize (the tool, the Edit panel, the command, `--organize`) gets the same controls, and the
 //! grid's own toolbar keeps only moving pages, their size, Save pages and Close.
@@ -138,9 +138,6 @@ pub(crate) fn panel(app: &mut PdfCraftApp, ui: &mut egui::Ui, t: &Tokens) {
                 act = Some(Act::View(ViewAction::Split));
             }
         });
-        if row(ui, t, "hash", tl!("Bates numbering"), Availability::Ready, false).clicked() {
-            act = Some(Act::Command("edit.bates"));
-        }
         divider(ui, t);
         for (icon, label, availability, command) in [
             ("square-dashed-mouse-pointer", "Set page boxes", Availability::Ready, Some("page.boxes")),

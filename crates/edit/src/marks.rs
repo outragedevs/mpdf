@@ -97,8 +97,7 @@ pub struct HeaderFooter {
     /// `<<Page 1 of n>>`, dates `<<m/d/yyyy>>`, `<<mm/dd/yyyy>>`, `<<d/m/yyyy>>`, `<<yyyy-mm-dd>>`,
     /// `<<yyyy/mm/dd>>`, `<<yyyy/m/d>>`, `<<m/d/yy>>`, `<<mmmm d, yyyy>>`, the dotted day-first
     /// dates of German-speaking and much of Central and Eastern Europe `<<dd.mm.yyyy>>`,
-    /// `<<d.m.yyyy>>`, `<<dd.mm.yy>>`, `<<d.m.yy>>`, and Bates numbers `<<Bates Number#6#1#PRE#SUF>>`
-    /// (digits, start, prefix, suffix).
+    /// `<<d.m.yyyy>>`, `<<dd.mm.yy>>` and `<<d.m.yy>>`.
     pub text: [String; 6],
     /// The standard face the text is drawn in (#3754): Helvetica (the default), Times or Courier.
     pub font: added::Family,
@@ -133,8 +132,8 @@ impl Default for HeaderFooter {
 
 impl HeaderFooter {
     /// The first character [`add_header_footer`] would refuse, because neither the standard
-    /// fonts nor (for Thai) the Thai face can draw it (#125). Tokens only add ASCII (Bates
-    /// prefixes and suffixes are part of the template), so checking the templates, split as
+    /// fonts nor (for Thai) the Thai face can draw it (#125). Tokens only add ASCII, so checking
+    /// the templates, split as
     /// `expand`'s output is, covers every page (and a `\r` that would be drawn is refused too).
     /// The dialog asks this too, so its preview never offers text that applying refuses (#2013).
     pub fn first_undrawable(&self) -> Option<char> {
@@ -316,7 +315,7 @@ pub(crate) fn rgb(c: Rgb) -> String {
 const MONTHS: [&str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
 
 /// Expand `<<…>>` tokens for page `index` (0-based within the range) of `count`.
-pub fn expand(template: &str, page_number: u32, count: usize, bates: u64, cx: &Context) -> String {
+pub fn expand(template: &str, page_number: u32, count: usize, cx: &Context) -> String {
     let (y, m, d) = cx.date;
     let mut out = String::new();
     let mut rest = template;
@@ -352,12 +351,6 @@ pub fn expand(template: &str, page_number: u32, count: usize, bates: u64, cx: &C
             "yyyy/mm/dd" => format!("{y}/{m:02}/{d:02}"),
             "yyyy/m/d" => format!("{y}/{m}/{d}"),
             "mmmm d, yyyy" => format!("{} {d}, {y}", MONTHS[(m.clamp(1, 12) - 1) as usize]),
-            t if t.starts_with("Bates Number") => {
-                // Bates Number#digits#start#prefix#suffix (start is applied by the caller).
-                let parts: Vec<&str> = t.split('#').collect();
-                let digits = parts.get(1).and_then(|d| d.parse::<usize>().ok()).unwrap_or(6).clamp(1, 15);
-                format!("{}{:0digits$}{}", parts.get(3).unwrap_or(&""), bates, parts.get(4).unwrap_or(&""))
-            }
             _ => {
                 // Not a token: emit one `<` and retry, so a later token is still found.
                 out.push('<');
@@ -372,13 +365,10 @@ pub fn expand(template: &str, page_number: u32, count: usize, bates: u64, cx: &C
     out
 }
 
-/// The Bates start number in a template (`<<Bates Number#digits#start#…>>`), if any.
-pub(crate) fn bates_start(template: &str) -> Option<u64> {
-    let i = template.find("<<Bates Number")?;
-    let t = &template[i + 2..];
-    let t = &t[..t.find(">>")?];
-    t.split('#').nth(2).and_then(|s| s.parse().ok()).or(Some(1))
-}
+/// The token Bates numbering used (`<<Bates Number#digits#start#prefix#suffix>>`), which mPDF
+/// removed (why/removed-features.md): a template with it is refused by name rather than drawn
+/// as the token's own characters.
+pub(crate) const REMOVED_BATES_TOKEN: &str = "<<Bates Number";
 
 #[cfg(test)]
 mod expand_tests {
@@ -387,8 +377,8 @@ mod expand_tests {
     #[test]
     fn expand_token_after_extra_angle_brackets() {
         let cx = Context::default();
-        assert_eq!(expand("<<<1>>>", 3, 9, 1, &cx), "<3>");
-        assert_eq!(expand("<< <<1>>", 3, 9, 1, &cx), "<< 3");
-        assert_eq!(expand("<<x>> <<1>>", 3, 9, 1, &cx), "<<x>> 3");
+        assert_eq!(expand("<<<1>>>", 3, 9, &cx), "<3>");
+        assert_eq!(expand("<< <<1>>", 3, 9, &cx), "<< 3");
+        assert_eq!(expand("<<x>> <<1>>", 3, 9, &cx), "<<x>> 3");
     }
 }

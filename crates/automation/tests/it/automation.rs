@@ -1279,6 +1279,14 @@ fn combine_extract_and_split() {
     }
 }
 
+/// A tool mPDF removed is refused naming its removal (why/removed-features.md), not called unknown.
+#[test]
+fn removed_tools_are_refused_by_name() {
+    let mut a = auto(&workdir("removed-tools"));
+    let refused = a.call("doc_bates_multi", &json!({})).unwrap_err();
+    assert!(matches!(&refused, ToolError::Failed(m) if m.contains("Bates numbering was removed")), "{refused:?}");
+}
+
 #[test]
 fn errors_are_specific_and_safe() {
     let dir = workdir("errors");
@@ -3780,92 +3788,6 @@ fn headers_watermarks_and_backgrounds_through_tools() {
 }
 
 #[test]
-fn bates_numbers_continue_across_files_and_report_preflight_and_permission_failures() {
-    let dir = workdir("bates-multi");
-    let files = json!([
-        {"input":"b.pdf","output":"b-numbered.pdf"},
-        {"input":"a.pdf","output":"a-numbered.pdf"}
-    ]);
-    let mut a = auto(&dir);
-    for invalid_start in [json!(0), json!(-1), json!(1.5), json!("17")] {
-        let error = err(&mut a, "doc_bates_multi", json!({"files":files,"start_number":invalid_start}));
-        assert!(matches!(error, ToolError::InvalidArgs(_)));
-    }
-    let unicode = ok(&mut a, "doc_bates_multi", json!({"files":files,"prefix":"é".repeat(65),"dry_run":true}));
-    assert_eq!(unicode["files"].as_array().unwrap().len(), 2);
-    assert!(matches!(err(&mut a, "doc_bates_multi", json!({"files":files,"prefix":"CASE>>"})), ToolError::InvalidArgs(_)));
-    assert!(matches!(err(&mut a, "doc_bates_multi", json!({"files":files,"suffix":"A>>B"})), ToolError::InvalidArgs(_)));
-
-    let allocation = ok(&mut a, "doc_bates_multi", json!({"files":files,"start_number":50,"dry_run":true}));
-    assert_eq!(allocation["files"][0]["first"], 50);
-    assert_eq!(allocation["files"][0]["last"], 51);
-    assert_eq!(allocation["files"][1]["first"], 52);
-    assert_eq!(allocation["files"][1]["last"], 54);
-    assert!(!dir.join("a-numbered.pdf").exists());
-
-    let applied = ok(&mut a, "doc_bates_multi", json!({"files":files,"start_number":17,"prefix":"CASE-"}));
-    assert_eq!(applied["completed"], 2);
-    let mut out = auto(&dir);
-    let first = ok(&mut out, "doc_open", json!({"path":"a-numbered.pdf"}))["doc"].as_u64().unwrap();
-    let second = ok(&mut out, "doc_open", json!({"path":"b-numbered.pdf"}))["doc"].as_u64().unwrap();
-    assert!(page_text(&mut out, second)[0].contains("CASE-000017"));
-    assert!(page_text(&mut out, first)[0].contains("CASE-000019"));
-
-    let overflow = err(&mut a, "doc_bates_multi", json!({"files":[{"input":"b.pdf","output":"overflow.pdf"}],"start_number":u64::MAX}));
-    assert!(overflow.to_string().contains("overflows"));
-    assert!(!dir.join("overflow.pdf").exists());
-    std::fs::write(dir.join("one.pdf"), fixture(1)).unwrap();
-    let max_number =
-        ok(&mut a, "doc_bates_multi", json!({"files":[{"input":"one.pdf","output":"one-numbered.pdf"}],"start_number":u64::MAX,"dry_run":true}));
-    assert_eq!(max_number["files"][0]["first"], u64::MAX);
-    assert_eq!(max_number["files"][0]["last"], u64::MAX);
-
-    #[cfg(windows)]
-    {
-        let collision = err(
-            &mut a,
-            "doc_bates_multi",
-            json!({"files":[
-                {"input":"b.pdf","output":"Case.pdf"},
-                {"input":"a.pdf","output":"CASE.pdf"}
-            ]}),
-        );
-        assert!(collision.to_string().contains("same output path"));
-        assert!(!dir.join("Case.pdf").exists());
-    }
-
-    use pdfcraft_engine::{Changes, Edit, Protection, Session};
-    let mut session = Session::new();
-    let id = session.open("locked.pdf", None, std::sync::Arc::new(fixture(1)), None).unwrap();
-    session
-        .apply(
-            id,
-            Edit::Protect(Protection {
-                open_password: Some("open".into()),
-                permissions_password: Some("owner".into()),
-                changes: Changes::None,
-                ..Default::default()
-            }),
-        )
-        .unwrap();
-    std::fs::write(dir.join("locked.pdf"), session.save_bytes(id).unwrap().as_ref()).unwrap();
-    let result = ok(
-        &mut a,
-        "doc_bates_multi",
-        json!({"files":[
-            {"input":"b.pdf","output":"partial-numbered.pdf"},
-            {"input":"locked.pdf","output":"locked-numbered.pdf","password":"open"}
-        ]}),
-    );
-    assert_eq!(result["completed"], 1);
-    assert_eq!(result["failed"], 1);
-    assert_eq!(result["files"][1]["first"], 3);
-    assert!(result["files"][1]["error"].as_str().unwrap().contains("owner password"), "{result}");
-    assert!(dir.join("partial-numbered.pdf").exists());
-    assert!(!dir.join("locked-numbered.pdf").exists());
-}
-
-#[test]
 fn a_shrinking_header_and_footer_moves_the_page_content_out_of_their_way_through_tools() {
     let dir = workdir("hf-shrink");
     let mut a = auto(&dir);
@@ -3883,17 +3805,13 @@ fn a_shrinking_header_and_footer_moves_the_page_content_out_of_their_way_through
         [v[0], v[1], v[2] - v[0], v[3] - v[1]]
     };
     let before = text_box(&mut a);
-    ok(
-        &mut a,
-        "doc_header_footer",
-        json!({ "doc": doc, "pages": [1], "header_center": "ACME", "footer_right": "<<Bates Number#6#1##>>", "shrink": true }),
-    );
+    ok(&mut a, "doc_header_footer", json!({ "doc": doc, "pages": [1], "header_center": "ACME", "footer_right": "No. <<1>>", "shrink": true }));
     let after = text_box(&mut a);
     // 200 × 300 page, 8 pt text and 36 pt margins: the header takes 48 pt, the footer 46.4 pt.
     let k = (300.0 - 48.0 - 46.4) / 300.0;
     assert!((after[2] / before[2] - k).abs() < 0.02 && (after[3] / before[3] - k).abs() < 0.02, "scaled by {k}: {before:?} → {after:?}");
     assert!((after[0] - (20.0 * k + (200.0 - 200.0 * k) / 2.0)).abs() < 1.0, "centred across: {before:?} → {after:?}");
-    assert!(page_text(&mut a, doc)[0].contains("000001"), "the Bates number is drawn");
+    assert!(page_text(&mut a, doc)[0].contains("No. 1"), "the page number is drawn");
     // Margins that leave no room are refused; Remove brings the content back to full size.
     let full = json!({ "doc": doc, "header_center": "X", "margins": [295, 36, 72, 72], "shrink": true, "replace": true });
     assert!(matches!(a.call("doc_header_footer", &full), Err(ToolError::Failed(_))), "no room");

@@ -1,6 +1,7 @@
-//! Tool arguments mPDF removed with their features (why/removed-features.md). A call that asks
-//! for one is refused by name before anything runs, rather than run without it; an argument
-//! that asks for what mPDF still does anyway is accepted and left out.
+//! Tools and tool arguments mPDF removed with their features (why/removed-features.md). A call
+//! to a removed tool, or one that asks for a removed argument, is refused by name before anything
+//! runs, rather than run without it or called unknown; an argument that asks for what mPDF still
+//! does anyway is accepted and left out.
 
 use serde_json::{Map, Value};
 
@@ -107,6 +108,25 @@ const RETIRED: &[Retired] = &[
     },
 ];
 
+/// Tools mPDF removed, by name, with why and what to use instead.
+const REMOVED_TOOLS: &[(&str, &str)] = &[(
+    "doc_bates_multi",
+    "Bates numbering was removed from mPDF; doc_header_footer adds page numbers such as <<1>> or <<Page 1 of n>>",
+)];
+
+/// Why `tool` is gone, if mPDF removed it.
+pub(crate) fn removed_tool(tool: &str) -> Option<&'static str> {
+    REMOVED_TOOLS.iter().find(|(name, _)| *name == tool).map(|(_, why)| *why)
+}
+
+/// The error for a tool name no tool has: the removal named for one mPDF removed, else unknown.
+pub(crate) fn unknown_tool(tool: &str) -> ToolError {
+    match removed_tool(tool) {
+        Some(why) => ToolError::Failed(format!("{tool} is not available: {why}")),
+        None => ToolError::UnknownTool(tool.into()),
+    }
+}
+
 /// Refuse a removed argument of `tool` in `args`, naming it; remove the ones whose value asks
 /// for what mPDF still does. `true` when something was removed.
 pub(crate) fn check(tool: &str, args: &mut Map<String, Value>) -> Result<bool, ToolError> {
@@ -144,6 +164,16 @@ pub(crate) fn cleaned(tool: &str, args: &Value) -> Result<Option<Value>, ToolErr
 mod tests {
     use super::check;
     use serde_json::json;
+
+    /// A removed tool is refused naming its removal; any other unknown name stays unknown.
+    #[test]
+    fn removed_tools_are_named_as_removed() {
+        for (tool, _) in super::REMOVED_TOOLS {
+            assert!(crate::tools::find(tool).is_none(), "{tool} is removed, so no tool has its name");
+            assert!(matches!(super::unknown_tool(tool), crate::ToolError::Failed(m) if m.contains("removed from mPDF")), "{tool}");
+        }
+        assert!(matches!(super::unknown_tool("nope"), crate::ToolError::UnknownTool(t) if t == "nope"));
+    }
 
     /// The built-in engine's own values pass and are left out; anything else of a removed
     /// argument is refused; other tools and arguments are untouched.

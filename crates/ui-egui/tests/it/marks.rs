@@ -93,7 +93,8 @@ fn header_and_footer_dialog_draws_in_the_chosen_face() {
 #[test]
 fn header_and_footer_dialog_can_shrink_the_page_content() {
     let mut h = harness();
-    assert!(h.state_mut().execute("edit.bates"));
+    assert!(h.state_mut().execute("edit.header_footer"));
+    h.state_mut().marks_draft.hf.text[5] = "<<1>>".into();
     h.run_steps(3);
     assert!(!h.state().marks_draft.hf.shrink, "off by default, as in Acrobat");
     h.get_by_label("Shrink the page content to make room for the header and footer").click();

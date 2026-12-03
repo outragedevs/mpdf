@@ -292,8 +292,10 @@ fn search_tools(args: &Value) -> Result<Value, String> {
     let (query, category, name) = (text("query")?, text("category")?, text("name")?);
     let all = crate::tools();
     if let Some(name) = name {
-        let t =
-            all.iter().find(|t| t.name == name).ok_or_else(|| format!("unknown tool {name:?}; call {TOOL_SEARCH} without name to list the tools"))?;
+        let t = all.iter().find(|t| t.name == name).ok_or_else(|| match crate::retired::removed_tool(name) {
+            Some(why) => format!("{name} is not available: {why}"),
+            None => format!("unknown tool {name:?}; call {TOOL_SEARCH} without name to list the tools"),
+        })?;
         return Ok(json!({ "tool": {
             "name": t.name, "title": t.title, "category": category_of(t.name), "description": t.description,
             "read_only": t.read_only, "destructive": t.destructive, "input_schema": t.input_schema,
