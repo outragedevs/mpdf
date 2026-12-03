@@ -60,8 +60,8 @@ fn save_as_image_writes_this_tabs_area() {
     assert_eq!(png, pdfcraft_engine::export::encode_png(wa, ha, &pa).unwrap(), "tab A's pixels");
 }
 
-/// Print area… opens Print on the area; the area stays outlined (with its menu) in the tab, as
-/// the parity note says, until another tool is chosen.
+/// Print area… opens Print on the area; the area stays outlined (with its menu) in the tab until
+/// another tool is chosen.
 #[test]
 fn the_area_stays_after_print_area() {
     let mut h = harness();

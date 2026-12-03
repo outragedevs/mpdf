@@ -18,15 +18,14 @@ summarizes it; [gaps.md](gaps.md) lists every shortfall one by one; the deep-div
 
 **Scope.** Parity means the *offline* feature set of Acrobat Pro. Adobe's cloud services (Document
 Cloud storage, Acrobat Sign requests, shared review, the AI Assistant, Adobe Express, the Adobe
-Approved Trust List) are out of scope: 23 such features are tracked as `na` in
-`parity/acrobat-features.toml` and excluded from every percentage.
+Approved Trust List) are out of scope: 23 such features were excluded from every percentage.
 
 ## Headline
 
 | | Value | Kind |
 |---|---|---|
 | **Feature breadth**, tier-weighted | **≈ 67%** | measured (checklist; weights below) |
-| Feature breadth, unweighted | 57.0% (423 shipped + 75 partial of 808) | measured (`cargo xtask parity` arithmetic) |
+| Feature breadth, unweighted | 57.0% (423 shipped + 75 partial of 808) | measured (feature checklist, partial counts half) |
 | Must-have (P0) features | 94.2% (226 + 23 partial of 252) | measured |
 | Feature breadth, mainstream practitioner | ≈ 70% tier-weighted (63.3% unweighted: 292 + 45 partial of 497; P0 95.3%) | measured ([split below](#mainstream-practitioner-vs-full-acrobat-pro)) |
 | **Ready for real work**, full Acrobat Pro | **≈ 50%** (range 45–53%) | estimated (weighted sum over dimensions, [below](#by-dimension)) |
@@ -65,12 +64,11 @@ never been measured side by side with Acrobat, and the first public releases (0.
   `Contents/Frameworks/` (AdobeJP2K, Adobe3D, AdobeCoolType, AdobeLinguistic, the OCR-capable
   `OnDeviceIntelligence_SDK`, …) and the `PDF Optimizer` and `Sequences` (Action Wizard) folders.
   Names and listings only.
-- **Feature breadth from the checklist.** `parity/acrobat-features.toml` tracks 831 Acrobat Pro
-  features (808 in scope). `cargo xtask parity` (in `xtask ci`) rejects any `shipped` claim whose
-  command, automation tool or cited test does not exist. The numbers here were computed from the
-  file on `origin/main` at 5d590604 (2026-10-10) with the same arithmetic as the tool (partial
-  counts half). The checklist itself was written from Acrobat's public documentation, not diffed
-  against a menu dump, so it can miss features; that risk is one of the gaps.
+- **Feature breadth from the checklist.** Upstream's feature checklist tracked 831 Acrobat Pro
+  features (808 in scope); mPDF removed it on 2026-12-03, so these numbers are no longer
+  re-measured. They were computed from the checklist on `origin/main` at 5d590604 (2026-10-10),
+  partial counting half. The checklist itself was written from Acrobat's public documentation,
+  not diffed against a menu dump, so it can miss features.
 - **Ready for real work by judgement, from evidence:** the code (152k lines of Rust in `crates/`,
   `apps/` and `xtask`, 1,765 tests, 184 registered commands, 141 automation tools); the vendored
   renderer's patch list (`vendor/README.md`); user reports on GitHub (245 open, 107 closed issues on
@@ -107,7 +105,7 @@ mainstream and essentials numbers.
 ## Mainstream practitioner vs full Acrobat Pro
 
 The checklist covers all of Acrobat Pro, including surfaces a typical practitioner rarely opens.
-Splitting it (measured from `parity/acrobat-features.toml`):
+Splitting it (measured from the checklist):
 
 | Slice | Features | Shipped | Partial | Unweighted | Tier-weighted | P0 |
 |---|---|---|---|---|---|---|
@@ -225,8 +223,7 @@ an external oracle (`pdftotext`, `pdfsig`, OpenSSL, `qpdf --check`, a corpus).
 
 The checklist lags reality in two places: `misc.localization` is still `planned` although 15
 catalogs ship, and `misc.installers` is `planned` although signed macOS, Windows and Linux packages
-ship (`.github/workflows/release.yml`). Neither moves the numbers by more than 0.2 points; fix them
-with evidence when next touched.
+ship (`.github/workflows/release.yml`). Neither moves the numbers by more than 0.2 points.
 
 ## Stage
 

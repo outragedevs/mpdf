@@ -9,8 +9,7 @@ material without treating an old research claim as a present product fact.
 
 The documentation is independent of feature implementation. It introduces no new project
 roadmap, implementation assignments, delivery estimates or feature-completion claims.
-Planning remains in [ROADMAP.md](../../../ROADMAP.md) and the
-[feature checklist](../../../parity/acrobat-features.toml).
+Planning remains in [ROADMAP.md](../../../ROADMAP.md).
 
 ## Contents
 
@@ -48,8 +47,7 @@ those foundations, including synchronized side-by-side comparison and recursive 
 batches. The workflow reference records those corrections and reuses the existing oracle
 tools rather than describing a second implementation.
 
-The dated mapping is not another live checklist. Current status comes from
-`parity/acrobat-features.toml`; the ranked priorities and progress remain in
+The dated mapping is not another live checklist. Current status, the ranked priorities and progress remain in
 [gaps.md](../../gaps.md), [roadmap.md](../../roadmap.md) and
 [ui-parity.md](../../ui-parity.md). An existing inconsistency in knockout-rendering
 evidence is identified without changing its recorded status.

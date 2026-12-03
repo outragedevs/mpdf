@@ -104,8 +104,7 @@ Every user-facing feature is reachable headlessly (app-agents.md rule 14):
 `cargo xtask ci` runs fmt, clippy (`-D warnings`), a check of `pdfcraft-cli` without default
 features, the tests (`xtask test`: cargo-nextest when installed, else `cargo test`, then the
 doctests), `xtask i18n-report` (the strings each interface language has no translation for; it
-never fails), the layering check, `xtask assets` (asset licences and hashes), `xtask parity` (checklist claims must cite real commands,
-tools and tests) and `xtask deny` (dependency licences). Other tasks: `xtask fuzz`, `xtask corpus` and `xtask check` (robustness
+never fails), the layering check, `xtask assets` (asset licences and hashes) and `xtask deny` (dependency licences). Other tasks: `xtask fuzz`, `xtask corpus` and `xtask check` (robustness
 sweep over the pinned pdf.js corpus), `xtask text-oracle` (word F1 and reading order against `pdftotext`),
 `xtask models` (OCR models), `xtask version`. Releases are
 built by `.github/workflows/release.yml` ([releasing.md](releasing.md)).

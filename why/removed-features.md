@@ -2,7 +2,7 @@
 
 **Decision:** the owner went through PdfCraft's features on 2026-12-01 and chose which ones the
 office does not use. Those are taken out of mPDF entirely: the code, the menu and palette entries,
-the automation tools, the tests and the parity claims. Removed so far:
+the automation tools and the tests. Removed so far:
 
 - **Export to PowerPoint, HTML and Markdown.** Export to Word and RTF stay. Copy with formatting
   still puts an HTML fragment on the clipboard (`crates/export/src/clip.rs`).
@@ -76,10 +76,14 @@ the automation tools, the tests and the parity claims. Removed so far:
   interface handling for Arabic, Kurdish and Persian labels and the Turkish case rules went with
   them. Dates in form fields keep all their languages (Preferences ▸ Date format ▸ Language), and
   right-to-left file names and document text still lay out correctly.
+- **The Acrobat parity checklist.** `parity/acrobat-features.toml` and `cargo xtask parity` (a
+  step of `cargo xtask ci`) are gone; mPDF no longer measures itself against Acrobat feature by
+  feature. Every user-facing feature still needs an automation tool with an end-to-end test
+  (AGENTS.md §3). The percentages in `docs/target-app-parity.md` are the last ones measured.
 
 **Why:** every feature is code to review, dependencies to update and behaviour to keep working on
 the office's servers. A feature nobody uses only costs that.
 
 **So:** do not carry a removed feature back from upstream, and drop upstream changes that only
 touch one. A PDF that holds content a removed feature made still opens, shows what it can and
-saves unchanged. The parity registry keeps each removed feature with status `na`.
+saves unchanged.

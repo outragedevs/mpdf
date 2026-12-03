@@ -4023,9 +4023,9 @@ fn redaction_marks_with_quadpoints_take_their_outline_from_oc_then_c() {
     assert_eq!(quad("/OC << /Type /OCG /Name (L) >> /C [0 1 0]"), format!("0 1 0 RG\n{outline}"), "OCG /OC");
 }
 
-/// The six unapplied marks of the synthetic fixture the parity note's observation used: an array
-/// `/OC` outlines the mark in its colour with or without `/QuadPoints`, beside `/C` or `/IC`; a
-/// mark without `/QuadPoints` or `/OC` draws nothing while marked.
+/// Six unapplied marks of a synthetic fixture: an array `/OC` outlines the mark in its colour with
+/// or without `/QuadPoints`, beside `/C` or `/IC`; a mark
+/// without `/QuadPoints` or `/OC` draws nothing while marked.
 #[test]
 fn unapplied_redaction_marks_follow_their_oc_outline_colour() {
     let quad = "/QuadPoints [60 520 260 520 60 420 260 420]";

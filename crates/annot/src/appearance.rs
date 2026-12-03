@@ -990,9 +990,8 @@ fn draw_redaction(context: &AppearanceContext<'_>, drawing: &mut AppearanceDrawi
     let c = &mut drawing.content;
     // While marked: the outline of each area (the fill comes when applied).
     // ISO 32000-2 gives a mark no outline colour (§12.5.6.23, Table 195). An array `/OC` of
-    // three numbers is the one some writers give it, and is drawn (the observation is in
-    // `parity/acrobat-features.toml`); `/OC` as ISO 32000-2 defines it (Table 166) is an
-    // optional-content dictionary, which this leaves alone.
+    // three numbers is the one some writers give it, and is drawn; `/OC` as ISO 32000-2
+    // defines it (Table 166) is an optional-content dictionary, which this leaves alone.
     let outline = nums(d, b"OC").and_then(|c| match c.as_slice() {
         [r, g, b] if c.iter().all(|x| x.is_finite()) => Some([r.clamp(0.0, 1.0), g.clamp(0.0, 1.0), b.clamp(0.0, 1.0)]),
         _ => None,

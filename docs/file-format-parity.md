@@ -4,8 +4,7 @@
 
 Every format Acrobat Pro reads or writes, and PdfCraft's support for it. Acrobat's list comes from
 its bundle's `Info.plist` `CFBundleDocumentTypes` (what it opens) and its public documentation
-(Create PDF and Export PDF). PdfCraft's support comes from the code and
-`parity/acrobat-features.toml`. Summary in [target-app-parity.md](target-app-parity.md); gaps
+(Create PDF and Export PDF). PdfCraft's support comes from the code. Summary in [target-app-parity.md](target-app-parity.md); gaps
 in [gaps.md](gaps.md).
 
 Legend: **R** read/import, **W** write/export. Fidelity: *high* (tested against an external oracle

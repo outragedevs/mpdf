@@ -468,7 +468,7 @@ Current integration note: the shared side panes and rail described at the top su
 
 ### 6.10 Commands, undo and persistence
 
-No command ID, tool ID, `parity/` entry, undo transaction or saved-settings key changes in this port. Preserve `commands.rs` registry IDs, `Session` document generations and undo steps, `Workspace` JSON, `window_state` storage key `window`, and `persist()` keys `pdfcraft`/legacy `printcraft`. The only persistence migration is egui's panel `PanelState` keys in §6.2.
+No command ID, tool ID, undo transaction or saved-settings key changes in this port. Preserve `commands.rs` registry IDs, `Session` document generations and undo steps, `Workspace` JSON, `window_state` storage key `window`, and `persist()` keys `pdfcraft`/legacy `printcraft`. The only persistence migration is egui's panel `PanelState` keys in §6.2.
 
 ## 7. PR stages and rollback
 
@@ -701,7 +701,6 @@ Required for every PR:
 - `cargo xtask layers`
 - `cargo xtask assets`
 - `cargo xtask deny`
-- `cargo xtask parity`
 - `cargo xtask ci` in CI
 - `cargo tree -d`/`cargo metadata` duplicate/source assertions
 - native feature assertion for `egui-winit/clipboard` and `monochrome_emoji_fonts`

@@ -20,8 +20,6 @@ The [PDF workflow research reference](research/pdf-workflows/README.md) collects
   headlessly.
 - **View area of the checklist: 62.5% breadth** (52 shipped, 11 partial of 92).
 
-No dump of Acrobat's menu tree has been diffed against the registry yet (gap 24).
-
 ## Shell and navigation
 
 | Element | Acrobat | PdfCraft | Status |

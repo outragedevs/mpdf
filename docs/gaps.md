@@ -23,10 +23,8 @@
 > **Last reviewed:** 2026-10-10 · **Last updated:** 2026-10-11 · **Change:** minor (document-font subset completion and curved/shared image clips in the contributor fork; gap 2: hayro patch counts after the native-gradient backport) · **Target:** Adobe Acrobat Pro (Acrobat DC, continuous track 26.002.21931, macOS)
 
 Every known shortfall, one entry each, ranked by what it costs users. This is the work list: agents
-choose from the top unless the owner says otherwise, and prefer these over new P2/P3 checklist
-features. The numbers behind it are in [target-app-parity.md](target-app-parity.md); the per-feature
-detail is in `parity/acrobat-features.toml` (`cargo xtask parity --partial` lists what each partial
-feature lacks).
+choose from the top unless the owner says otherwise, and prefer these over new
+features. The numbers behind it are in [target-app-parity.md](target-app-parity.md).
 
 No gap blocks the [alpha gate](roadmap.md#alpha-gate); gap 8 holds the convert-and-share
 workflow's partial sub-cases and is the first beta item. Gap numbers are kept when a gap closes, so
@@ -62,7 +60,6 @@ update the numbers.
 | 21 | Compare: filters by Acrobat's finer kinds of change, page ranges, scanned documents | feature | 8–16 | [target-app-parity.md](target-app-parity.md) |
 | 22 | PDF 2.0 extras, linearization, Arlington validation | spec | 20–35 | [pdf-spec-parity.md](pdf-spec-parity.md) |
 | 23 | Local AI provider (summarize, ask, alt text, redaction suggestions) | AI | 20–40 | [target-app-parity.md](target-app-parity.md) |
-| 24 | Checklist not diffed against Acrobat's own menus | measurement | 4–8 | [target-app-parity.md](target-app-parity.md) |
 
 ## The gaps
 
@@ -410,14 +407,6 @@ update the numbers.
   features on it: summarize, ask with page citations, alternate-text and redaction suggestions.
   Acrobat's AI Assistant is a cloud service and out of scope.
 - **Estimate:** 20–40 h. **Doc:** [target-app-parity.md](target-app-parity.md).
-
-### 24. Checklist not diffed against Acrobat's own menus
-
-- **Missing:** a menu and tool listing captured from Acrobat (names only, `plan/acrobat/`, never
-  committed) diffed against the checklist, so that features the checklist never listed show up.
-  `misc.localization` and `misc.installers` are now `partial` (Chinese, Telugu and Arabic are not
-  fully usable yet; Linux packages are unsigned).
-- **Estimate:** 4–8 h. **Doc:** [target-app-parity.md](target-app-parity.md).
 
 ## Revision history
 

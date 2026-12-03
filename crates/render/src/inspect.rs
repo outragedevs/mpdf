@@ -62,7 +62,7 @@ pub struct DocInfo {
     pub encrypted: bool,
     pub tagged: bool,
     pub has_javascript: bool,
-    /// The form is (also) an XFA form, which isn't read yet (`form.xfa-*` in the parity list).
+    /// The form is (also) an XFA form, which isn't read yet.
     pub xfa: Option<Xfa>,
     pub pages: Vec<PageInfo>,
     pub outline: Vec<OutlineItem>,
