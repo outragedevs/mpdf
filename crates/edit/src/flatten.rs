@@ -145,6 +145,9 @@ pub struct LookCheck {
     scans: HashMap<ObjRef, Scan>,
     /// Whether the renderer draws each form XObject so that it can show anything ([`opens`]).
     boxes: HashMap<ObjRef, bool>,
+    /// What each graphics state or marked-content properties a look names tells
+    /// ([`LookCheck::resource`]), by the resources' owner and the name.
+    resources: HashMap<(Option<ObjRef>, Category, Vec<u8>), bool>,
     /// What each look paints, by the look, for one without `/Resources` of its own the object
     /// whose resources it then uses (the same form may draw differently for two callers), the
     /// depth it was read from (how deep its forms could still be followed) and the state it starts
@@ -167,17 +170,19 @@ struct Ink {
     /// Whether the state is followed at all: a `Q` for a `q` past [`LOOK_SAVES`] brings back a
     /// state that wasn't saved, and from then on nothing is known of it.
     followed: bool,
+    /// Whether no optional content marked around it (`/OC … BDC`, here or where the form is drawn)
+    /// may hide it. Marked content isn't saved by `q`: a form drawn inside it starts with it.
+    layer: bool,
 }
 
 impl Ink {
-    /// The state a widget's look starts in: text shows, once placed by a matrix (its `/Matrix`)
-    /// that can show it.
-    fn start(matrix: bool) -> Ink {
-        Ink { mode: true, matrix, size: true, scale: true, followed: true }
+    /// The state a widget's look starts in, once placed: text shows.
+    fn start() -> Ink {
+        Ink { mode: true, matrix: true, size: true, scale: true, followed: true, layer: true }
     }
 
     fn shows(self) -> bool {
-        self.mode && self.matrix && self.size && self.scale && self.followed
+        self.mode && self.matrix && self.size && self.scale && self.followed && self.layer
     }
 }
 
@@ -225,6 +230,12 @@ enum Event {
     Scale(bool),
     /// `gs`, with the graphics state's name (`None` for one without).
     State(Option<Vec<u8>>),
+    /// `BMC` or `BDC`: whether it is known to mark optional content (its tag is `/OC`, or its
+    /// properties are written in and are an optional content group or membership), or the name of
+    /// the properties to look up.
+    Mark(bool, Option<Vec<u8>>),
+    /// `EMC`.
+    EndMark,
     /// `q`.
     Save,
     /// `Q`.
@@ -246,6 +257,12 @@ impl Event {
             b"Tf" => Some(Event::Size(nonzero(op))),
             b"Tz" => Some(Event::Scale(nonzero(op))),
             b"gs" => Some(Event::State(op.last_name().map(<[u8]>::to_vec))),
+            b"BMC" => Some(Event::Mark(false, None)),
+            b"BDC" => {
+                let inline = op.back(0).and_then(Object::as_dict).is_some_and(optional_group);
+                Some(Event::Mark(op.name_back(1) == Some(b"OC") || inline, op.name_back(0).map(<[u8]>::to_vec)))
+            }
+            b"EMC" => Some(Event::EndMark),
             b"Tj" | b"TJ" | b"'" | b"\"" if crate::objects::paints(op) && !shows_nothing(op) => Some(Event::Show),
             _ if crate::objects::paints(op) && !shows_nothing(op) => Some(Event::Paint),
             _ => None,
@@ -282,12 +299,22 @@ struct Walk {
     unsaved: usize,
     /// A `Q` for one of those came: the state isn't followed from then on.
     lost: bool,
+    /// For each marked-content sequence open, whether it marks optional content, up to
+    /// [`LOOK_SAVES`].
+    marks: Vec<bool>,
+    /// The marked-content sequences open past that, each taken as optional content.
+    unmarked: usize,
     /// The forms what was found depends on (this look and those it reached), up to
     /// [`LOOK_DEPS`]; `None` past that.
     deps: Option<Vec<ObjRef>>,
 }
 
 impl Walk {
+    /// Whether no optional content marked in this look may hide what it draws now.
+    fn visible(&self) -> bool {
+        self.unmarked == 0 && !self.marks.contains(&true)
+    }
+
     fn paint(&self) -> LookPaint {
         match (self.paints, !self.text && self.unread) {
             (true, true) => LookPaint::Paints { text: None },
@@ -324,7 +351,16 @@ impl LookCheck {
     /// A check that decodes at most `bytes` and reads at most `ops` operators and operands in
     /// all.
     pub fn within(bytes: usize, ops: usize) -> Self {
-        Self { bytes, ops, visits: LOOK_VISITS, scans: HashMap::new(), boxes: HashMap::new(), known: HashMap::new(), open: HashSet::new() }
+        Self {
+            bytes,
+            ops,
+            visits: LOOK_VISITS,
+            scans: HashMap::new(),
+            boxes: HashMap::new(),
+            resources: HashMap::new(),
+            known: HashMap::new(),
+            open: HashSet::new(),
+        }
     }
 
     /// What look `r` (`stream`) paints, starting in state `ink`, following the forms it
@@ -372,6 +408,8 @@ impl LookCheck {
             saves: Vec::new(),
             unsaved: 0,
             lost: false,
+            marks: Vec::new(),
+            unmarked: 0,
             deps: Some(vec![r]),
         };
         // What was read of it before, then, if that didn't settle it, the rest as needed.
@@ -470,7 +508,7 @@ impl LookCheck {
         match event {
             Event::Paint => walk.paints = true,
             // Text paints whether or not it shows; it counts as shown only in the plain case.
-            Event::Show if walk.ink.shows() && walk.text_matrix => {
+            Event::Show if walk.ink.shows() && walk.text_matrix && walk.visible() => {
                 walk.paints = true;
                 walk.text = true;
                 return true;
@@ -486,11 +524,22 @@ impl LookCheck {
             // A graphics state may set the font and its size (`/Font`); one that does, or that
             // can't be found, leaves the size unknown until the next `Tf`.
             Event::State(name) => {
-                let states = resources.and_then(|(r, _)| r.get(b"ExtGState")).map(|s| doc.resolve(s));
-                let state = name.as_deref().and_then(|n| Some(doc.resolve(states.as_deref()?.as_dict()?.get(n)?)));
-                if !state.as_deref().and_then(Object::as_dict).is_some_and(|d| !d.contains(b"Font")) {
+                if !self.resource(doc, resources, Category::State, name.as_deref()) {
                     walk.ink.size = false;
                 }
+            }
+            Event::Mark(optional, name) => {
+                let optional = optional || (name.is_some() && !self.resource(doc, resources, Category::Properties, name.as_deref()));
+                if walk.marks.len() < LOOK_SAVES {
+                    walk.marks.push(optional);
+                } else {
+                    walk.unmarked = walk.unmarked.saturating_add(1);
+                }
+            }
+            // One without a `BMC` or `BDC` does nothing.
+            Event::EndMark if walk.unmarked > 0 => walk.unmarked -= 1,
+            Event::EndMark => {
+                walk.marks.pop();
             }
             Event::Save if walk.saves.len() < LOOK_SAVES => walk.saves.push((walk.ink, walk.text_matrix)),
             Event::Save => {
@@ -510,7 +559,8 @@ impl LookCheck {
                     return false;
                 };
                 self.visits = left;
-                let (drawn, cut, deps) = self.drawn(doc, resources, name.as_deref(), depth, walk.ink);
+                let ink = Ink { layer: walk.ink.layer && walk.visible(), ..walk.ink };
+                let (drawn, cut, deps) = self.drawn(doc, resources, name.as_deref(), depth, ink);
                 walk.cycle |= cut;
                 depend(&mut walk.deps, deps);
                 match drawn {
@@ -527,6 +577,29 @@ impl LookCheck {
             }
         }
         false
+    }
+
+    /// Whether the graphics state or marked-content properties `name` of `resources` leaves the
+    /// text as it was: a graphics state found without `/Font` (one setting the font and its size,
+    /// or one not found, leaves the size unknown); properties that aren't an optional content
+    /// group or membership (found or not: a name that isn't one marks nothing). Read where they
+    /// are (direct dictionaries borrowed, references followed) and kept by owner and name.
+    fn resource(&mut self, doc: &Document, resources: Option<(&Dict, ObjRef)>, category: Category, name: Option<&[u8]>) -> bool {
+        let Some(name) = name else { return category == Category::Properties };
+        let key = (resources.map(|(_, owner)| owner), category, name.to_vec());
+        if let Some(&known) = self.resources.get(&key) {
+            return known;
+        }
+        #[cfg(test)]
+        RESOURCE_READS.with(|c| c.set(c.get().saturating_add(1)));
+        let read = |d: Option<&Dict>| d.map(|d| (d.contains(b"Font"), optional_group(d)));
+        let found = resources.and_then(|(r, _)| entry(doc, r, category.key(), |c| c.and_then(|c| entry(doc, c, name, read))));
+        let plain = match category {
+            Category::State => found.is_some_and(|(font, _)| !font),
+            Category::Properties => !found.is_some_and(|(_, optional)| optional),
+        };
+        self.resources.insert(key, plain);
+        plain
     }
 
     /// What the XObject `name` of `resources` paints when a look draws it in state `ink`,
@@ -575,6 +648,39 @@ impl LookCheck {
     }
 }
 
+/// The kinds of named resources a look's check reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Category {
+    /// `/ExtGState`.
+    State,
+    /// `/Properties`.
+    Properties,
+}
+
+impl Category {
+    fn key(self) -> &'static [u8] {
+        match self {
+            Category::State => b"ExtGState",
+            Category::Properties => b"Properties",
+        }
+    }
+}
+
+/// `f` of the dictionary at `dict`'s `key`: a direct one borrowed, a referenced one through the
+/// document; `None` for none or another kind of object.
+fn entry<R>(doc: &Document, dict: &Dict, key: &[u8], f: impl FnOnce(Option<&Dict>) -> R) -> R {
+    match dict.get(key) {
+        Some(indirect @ Object::Ref(_)) => f(doc.resolve(indirect).as_dict()),
+        Some(direct) => f(direct.as_dict()),
+        None => f(None),
+    }
+}
+
+/// Whether `d` is an optional content group or membership (`/Type /OCG` or `/OCMD`).
+fn optional_group(d: &Dict) -> bool {
+    matches!(d.name(b"Type"), Some(b"OCG" | b"OCMD"))
+}
+
 /// The `N` numbers of `dict`'s `key`, an array of exactly that many, read where it is (a direct
 /// one borrowed; a referenced one, and referenced numbers, through the document, along a chain of
 /// references as far as it follows one), its length checked before any number is read.
@@ -609,14 +715,11 @@ fn form_matrix(doc: &Document, dict: &Dict) -> [f64; 6] {
 }
 
 /// The smallest upright box holding form `dict`'s `/BBox` once its `/Matrix` maps it (Algorithm
-/// 8.1 step 1), as a widget's look is placed: the `/BBox` must be four numbers, the `/Matrix`
-/// invertible whatever its scale ([`invertible`]), and the box finite with width and height.
+/// 8.1 step 1), as a widget's look is placed: the `/BBox` must be four numbers, and the box finite
+/// with width and height. Whether the whole placement collapses is [`placement`]'s to say.
 fn form_box(doc: &Document, dict: &Dict) -> Option<[f64; 4]> {
     let b = numbers::<4>(doc, dict, b"BBox")?;
     let m = form_matrix(doc, dict);
-    if !invertible(m) {
-        return None;
-    }
     let pts = [(b[0], b[1]), (b[2], b[1]), (b[0], b[3]), (b[2], b[3])].map(|(x, y)| (m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]));
     let (x0, x1) = pts.iter().fold((f64::MAX, f64::MIN), |(a, b), p| (a.min(p.0), b.max(p.0)));
     let (y0, y1) = pts.iter().fold((f64::MAX, f64::MIN), |(a, b), p| (a.min(p.1), b.max(p.1)));
@@ -658,8 +761,8 @@ pub fn bake_paint(doc: &Document, widget: &Dict, page: Option<&pdfcraft_model::P
     if oc.as_deref().is_some_and(|o| o.as_dict().is_some()) {
         return LookPaint::Unknown;
     }
-    // Its text shows only through a `/Matrix` that doesn't collapse it.
-    looks.paint(doc, ap, stream, resources, 0, Ink::start(invertible(form_matrix(doc, &stream.dict)))).0
+    // Placed, it doesn't collapse ([`placement`]): its text can show.
+    looks.paint(doc, ap, stream, resources, 0, Ink::start()).0
 }
 
 /// Why a widget to bake can't be, checked before anything is drawn: its stored look has `?` in
@@ -668,6 +771,22 @@ fn look_blocker(widget: &Dict, rect: Option<[f64; 4]>) -> Option<Blocker> {
     pdfcraft_fonts::undrawn_mark(widget)
         .map(|_| Blocker::Undrawn)
         .or_else(|| rect.filter(|r| r[2] - r[0] < 1e-9 || r[3] - r[1] < 1e-9).map(|_| Blocker::NoAppearance))
+}
+
+/// Look `ap` as `Do` can draw it: `Do` draws only a form XObject, which the renderer tells by its
+/// `/Subtype` (an annotation's look it draws whatever that says). One that says `/Form` is drawn
+/// as it is; another is drawn from a copy that does, the look itself left as it was. `None` for
+/// one that isn't a stream.
+fn drawable(doc: &mut Document, ap: ObjRef) -> Option<ObjRef> {
+    let look = doc.get(ap);
+    let Object::Stream(s) = &*look else { return None };
+    if s.dict.get(b"Subtype").is_some_and(|o| doc.resolve(o).as_name() == Some(b"Form")) {
+        return Some(ap);
+    }
+    let mut dict = s.dict.clone();
+    dict.set(b"Type".to_vec(), Object::Name(b"XObject".to_vec()));
+    dict.set(b"Subtype".to_vec(), Object::Name(b"Form".to_vec()));
+    Some(doc.add(Object::Stream(pdfcraft_cos::Stream { dict, raw: s.raw.clone() })))
 }
 
 /// Placement matrix `m` as the operands of `cm`, each number written so it reads back exactly
@@ -682,13 +801,18 @@ pub(crate) fn placement_cm(m: [f64; 6]) -> Option<String> {
     (kept && invertible(back)).then(|| words.join(" "))
 }
 
-/// Algorithm 8.1: the matrix that maps the form's bounding box onto the annotation rectangle.
+/// Algorithm 8.1: the matrix that maps the form's bounding box onto the annotation rectangle,
+/// if the whole placement (the form's `/Matrix`, then that) is finite and invertible whatever its
+/// scale ([`invertible`]): a `/Matrix` that the mapping onto `rect` makes well conditioned again
+/// is placed; one that collapses the look isn't.
 fn placement(doc: &Document, form: &Dict, rect: [f64; 4]) -> Option<[f64; 6]> {
     // An empty appearance (e.g. replies) has no box: nothing to draw.
     let [x0, y0, x1, y1] = form_box(doc, form)?;
     let (sx, sy) = ((rect[2] - rect[0]) / (x1 - x0), (rect[3] - rect[1]) / (y1 - y0));
-    let m = [sx, 0.0, 0.0, sy, rect[0] - x0 * sx, rect[1] - y0 * sy];
-    m.iter().all(|v| v.is_finite()).then_some(m)
+    let a = [sx, 0.0, 0.0, sy, rect[0] - x0 * sx, rect[1] - y0 * sy];
+    let f = form_matrix(doc, form);
+    let whole = [f[0] * sx, f[1] * sy, f[2] * sx, f[3] * sy, f[4] * sx + a[4], f[5] * sy + a[5]];
+    (a.iter().all(|v| v.is_finite()) && invertible(whole)).then_some(a)
 }
 
 /// `m` followed by a turn of `degrees` (the page's /Rotate) about the upper-left corner of
@@ -1374,6 +1498,12 @@ fn flatten_in(doc: &mut Document, pages: &[usize], which: Which, plan: Option<&F
                     continue;
                 }
                 if let Some(cm) = cm.flatten() {
+                    let Some(drawable) = drawable(doc, ap) else {
+                        if check.is_some() {
+                            block(Blocker::Unchecked);
+                        }
+                        continue;
+                    };
                     if let Some(membership) = d.get(b"OC") {
                         let Some(existing) = existing_properties.as_ref() else {
                             block(Blocker::OptionalContent);
@@ -1392,7 +1522,7 @@ fn flatten_in(doc: &mut Document, pages: &[usize], which: Which, plan: Option<&F
                     if d.contains(b"OC") {
                         content.push_str("EMC\n");
                     }
-                    xobjects.set(name.into_bytes(), Object::Ref(ap));
+                    xobjects.set(name.into_bytes(), Object::Ref(drawable));
                     drawn += 1;
                     drew = true;
                 }
@@ -1528,6 +1658,8 @@ thread_local! {
     pub(crate) static LOOK_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// How many form boxes `LookCheck` checked on this thread.
     pub(crate) static BOX_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many named resources `LookCheck` read on this thread.
+    pub(crate) static RESOURCE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// How many referenced arrays of numbers were looked up on this thread.
     pub(crate) static ARRAYS_LOOKED_UP: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// How many field-tree nodes `left_in_form` looked at on this thread.

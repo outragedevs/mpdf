@@ -1670,6 +1670,114 @@ fn a_baked_placement_is_written_exactly() {
     assert_eq!(crate::flatten::placement_cm([1.0, 1.0, 1.0, 1.0, 0.0, 0.0]), None, "collapsed");
 }
 
+/// A look whose `/Matrix` alone is badly conditioned but whose placement onto the widget makes it
+/// an ordinary shear is placed, read and baked.
+#[test]
+fn a_look_placed_into_shape_is_baked() {
+    let mut doc = build(&[
+        "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R] >> >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 400] /Annots [4 0 R] >>",
+        "<< /Type /Annot /Subtype /Widget /FT /Tx /T (a) /Rect [10 10 210 110] /AP << /N 5 0 R >> >>",
+        &stream("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Matrix [1 0 1 0.0000000001 0 0]", "0 0 m 100 100 l S"),
+    ]);
+    let widget = doc.get(ObjRef::new(4, 0)).as_dict().cloned().unwrap();
+    assert_eq!(crate::bake_paint(&doc, &widget, None, &mut crate::LookCheck::default()), crate::LookPaint::Paints { text: Some(false) });
+    let widgets = every_widget(&doc, crate::WidgetPlan::Bake);
+    let done = flatten_form(&mut doc, &[0], false, true, plan(&widgets)).unwrap();
+    assert!(done.blocked.is_empty(), "{:?}", done.blocked);
+    assert!(page_content(&doc).contains(" cm /"), "baked: {}", page_content(&doc));
+}
+
+/// A look that doesn't say `/Subtype /Form` (the renderer draws an annotation's look whatever
+/// that says, but `Do` draws only a form) is baked from a copy that says so; the look itself is
+/// left as it was.
+#[test]
+fn a_look_without_a_subtype_is_baked_from_a_copy_that_has_one() {
+    let mut doc = build(&[
+        "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R] >> >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 400] /Annots [4 0 R] >>",
+        "<< /Type /Annot /Subtype /Widget /FT /Tx /T (a) /V (Ada) /Rect [10 10 210 30] /AP << /N 5 0 R >> >>",
+        &stream("/BBox [0 0 1 1] /Matrix [0.0000000001 0 0 0.0000000001 0 0]", "BT (Ada) Tj ET"),
+    ]);
+    let widgets = every_widget(&doc, crate::WidgetPlan::Bake);
+    let done = flatten_form(&mut doc, &[0], false, true, plan(&widgets)).unwrap();
+    assert!(done.blocked.is_empty(), "{:?}", done.blocked);
+    let page = &pdfcraft_model::pages(&doc)[0];
+    let resources = doc.resolve(page.dict.get(b"Resources").unwrap());
+    let xobjects = doc.resolve(resources.as_dict().unwrap().get(b"XObject").unwrap());
+    let drawn: Vec<ObjRef> = xobjects.as_dict().unwrap().iter().filter_map(|(_, v)| v.as_ref()).collect();
+    assert_eq!(drawn.len(), 1);
+    assert_ne!(drawn[0], ObjRef::new(5, 0), "a copy");
+    let copy = doc.get(drawn[0]);
+    let copy = copy.as_dict().unwrap();
+    assert_eq!((copy.name(b"Type"), copy.name(b"Subtype")), (Some(&b"XObject"[..]), Some(&b"Form"[..])));
+    assert_eq!(doc.get(ObjRef::new(5, 0)).as_dict().unwrap().get(b"Subtype"), None, "the look is left as it was");
+}
+
+/// Text inside marked content that marks optional content (tagged `/OC`, or with properties that
+/// are an optional content group or membership, written in or named) may be hidden by a layer
+/// that is off: it isn't known to show. Other marked content leaves it as it is, and `EMC` ends
+/// it; a form drawn inside optional content starts inside it.
+#[test]
+fn text_in_optional_marked_content_isnt_known_to_show() {
+    let paint_of = |content: &str, inner: &str| {
+        let objs = [
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>",
+            &stream(
+                "/Type /XObject /Subtype /Form /BBox [0 0 10 10] /Resources << /XObject << /X 6 0 R >> /Properties << /L 7 0 R /S << /MCID 0 >> >> >>",
+                content,
+            ),
+            "<< /Type /Annot /Subtype /Widget /Rect [10 10 20 20] /AP << /N 4 0 R >> >>",
+            &stream("/Type /XObject /Subtype /Form /BBox [0 0 10 10]", inner),
+            "<< /Type /OCG /Name (Layer) >>",
+        ];
+        let doc = build(&objs);
+        let widget = doc.get(ObjRef::new(5, 0)).as_dict().cloned().unwrap();
+        crate::bake_paint(&doc, &widget, None, &mut crate::LookCheck::default())
+    };
+    let (text, unsure) = (crate::LookPaint::Paints { text: Some(true) }, crate::LookPaint::Paints { text: None });
+    for (content, paint) in [
+        ("/OC /L BDC BT (Ada) Tj ET EMC", unsure),
+        ("/Span /L BDC BT (Ada) Tj ET EMC", unsure),
+        ("/Span << /Type /OCG >> BDC BT (Ada) Tj ET EMC", unsure),
+        ("/Span /S BDC BT (Ada) Tj ET EMC", text),
+        ("/Span /Missing BDC BT (Ada) Tj ET EMC", text),
+        ("/Tx BMC BT (Ada) Tj ET EMC", text),
+        ("/OC /L BDC EMC BT (Ada) Tj ET", text),
+        ("/OC /L BDC /Tx BMC EMC BT (Ada) Tj ET EMC", unsure),
+        ("EMC BT (Ada) Tj ET", text),
+    ] {
+        assert_eq!(paint_of(content, ""), paint, "{content}");
+    }
+    assert_eq!(paint_of("/OC /L BDC /X Do EMC", "BT (Ada) Tj ET"), unsure, "a form drawn inside optional content");
+    assert_eq!(paint_of("/OC /L BDC EMC /X Do", "BT (Ada) Tj ET"), text, "a form drawn after it");
+}
+
+/// A graphics state named many times is looked up once for the resources it is found in, its
+/// dictionary read where it is.
+#[test]
+fn a_graphics_state_is_looked_up_once() {
+    let objs = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>",
+        &stream(
+            "/Type /XObject /Subtype /Form /BBox [0 0 10 10] /Resources << /ExtGState << /G << /CA 1 >> >> >>",
+            &format!("{}BT /F1 10 Tf (Ada) Tj ET", "/G gs ".repeat(1_000)),
+        ),
+        "<< /Type /Annot /Subtype /Widget /Rect [10 10 20 20] /AP << /N 4 0 R >> >>",
+    ];
+    let doc = build(&objs);
+    let widget = doc.get(ObjRef::new(5, 0)).as_dict().cloned().unwrap();
+    crate::flatten::RESOURCE_READS.with(|c| c.set(0));
+    assert_eq!(crate::bake_paint(&doc, &widget, None, &mut crate::LookCheck::default()), crate::LookPaint::Paints { text: Some(true) });
+    assert_eq!(crate::flatten::RESOURCE_READS.with(std::cell::Cell::get), 1);
+}
+
 /// A nested form whose `/Subtype` is a reference to `/Form` is read as a form, as the renderer
 /// reads it: its text counts.
 #[test]

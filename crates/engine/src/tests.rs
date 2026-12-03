@@ -5238,6 +5238,28 @@ fn a_blank_field_goes_only_once_its_look_is_read_empty() {
     }
 }
 
+/// A filled field whose look writes its value only inside optional content (`/OC … BDC`), which a
+/// layer that is off may hide, isn't known to show it: the form is kept, said.
+#[test]
+fn a_field_whose_value_is_on_a_layer_keeps_the_form() {
+    let content = "/OC /L BDC BT /Helv 10 Tf 2 6 Td (Ada) Tj ET EMC";
+    let look = format!(
+        "<< /Type /XObject /Subtype /Form /BBox [0 0 160 20] /Resources << /Font << /Helv 5 0 R >> /Properties << /L << /Type /OCG /Name (L) >> >> >> /Length {} >>\nstream\n{content}\nendstream",
+        content.len()
+    );
+    let pdf = flatten_form(
+        "",
+        "6 0 R",
+        &["<< /Type /Annot /Subtype /Widget /FT /Tx /T (name) /V (Ada) /Rect [20 360 180 380] /P 3 0 R /AP << /N 7 0 R >> >>", &look],
+    );
+    let mut s = Session::new().with_clock(|| 1_700_000_000);
+    let id = s.open("form.pdf", None, Arc::new(pdf), None).unwrap();
+    s.apply(id, Edit::Flatten { comments: false, fields: true }).unwrap();
+    let d = s.get(id).unwrap();
+    assert!(!d.dirty, "nothing changed");
+    assert_eq!(d.edit_notices, [EditNotice::FieldsNotFlattened { count: 1, fields: vec![("name".into(), crate::FieldBlock::Unchecked)] }]);
+}
+
 /// A filled field whose look writes its value invisibly (`3 Tr`) beside a border isn't known to
 /// show it: the form is kept, said. A field holding nothing with that look keeps its text: it is
 /// baked, not dropped.
