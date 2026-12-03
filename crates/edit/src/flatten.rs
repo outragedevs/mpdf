@@ -14,7 +14,6 @@
 //! the file stores: it never draws one of its own.
 
 use std::collections::{HashMap, HashSet};
-use std::rc::Rc;
 
 use pdfcraft_cos::{Dict, Document, ObjRef, Object};
 
@@ -88,7 +87,8 @@ pub fn baked_appearance(doc: &Document, widget: &Dict) -> Option<ObjRef> {
 }
 
 /// Whether a stored look paints, as far as it could be read. Text is told by its show operators
-/// alone: what the text state makes of it (render mode, colour, clipping) is not looked into.
+/// and the text render mode they show in (`3 Tr` and `7 Tr` show nothing); what colour it is in
+/// and what clipping paths leave of it are not looked into.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LookPaint {
     /// It has an operator that paints; `text` whether one shows text (a string with something in
@@ -114,42 +114,122 @@ const LOOK_MAX_BYTES: usize = 1 << 20;
 /// How many forms drawn inside looks [`LookCheck`] follows in all, over every look of a form: a
 /// read look's forms are followed again for each start, without being read again.
 const LOOK_VISITS: usize = 1_000_000;
+/// How deep `q` may nest in one look as [`LookCheck`] follows the text render mode; past it the
+/// mode isn't known. The renderer saves up to 4096 states for a page and every form drawn in it,
+/// so [`LOOK_DEPTH`] looks this deep stay below its limit: it brings back every `q`'s state.
+const LOOK_SAVES: usize = 256;
 
-/// Reads stored looks for [`bake_paint`]: each stream once, up to its first operator that shows
-/// text, all against one allowance of bytes decoded and operators and operands read, so a form
-/// can't make the check run for ever. What a stream says is kept ([`Read`]); what it paints, with
-/// the forms it draws, is worked out from that for each start and kept for that start.
+/// Reads stored looks for [`bake_paint`] as the renderer draws them: in operator order, into each
+/// form a look draws when it draws it, stopping at the first text shown, all against one allowance
+/// of bytes decoded and operators and operands read, so a form can't make the check run for ever.
+/// What a stream was read to say is kept ([`Scan`]), each operator charged once, and read further
+/// only when a caller needs more of it; what a look paints is worked out for each start and kept
+/// for that start.
 pub struct LookCheck {
     bytes: usize,
     ops: usize,
     visits: usize,
-    /// What each stream read says, by the stream: read and charged once, whoever draws it.
-    read: HashMap<ObjRef, Rc<Read>>,
+    /// What each stream was read to say so far, by the stream.
+    scans: HashMap<ObjRef, Scan>,
+    /// Whether the renderer draws each form XObject so that it can show anything ([`opens`]).
+    boxes: HashMap<ObjRef, bool>,
     /// What each look paints, by the look, for one without `/Resources` of its own the object
-    /// whose resources it then uses (the same form may draw differently for two callers), and the
-    /// depth it was read from (how deep its forms could still be followed). An answer is reused
-    /// only for that same start.
-    known: HashMap<(ObjRef, Option<ObjRef>, usize), LookPaint>,
+    /// whose resources it then uses (the same form may draw differently for two callers), the
+    /// depth it was read from (how deep its forms could still be followed) and the text render
+    /// mode it starts with. An answer is reused only for that same start.
+    known: HashMap<(ObjRef, Option<ObjRef>, usize, Mode), LookPaint>,
     /// The looks being read: a form drawing one of them again is a cycle.
     open: HashSet<ObjRef>,
 }
 
-/// What one stream says, read up to its first operator that shows text: the forms it draws
-/// before that, in order.
-enum Read {
-    /// It couldn't be decoded.
-    Unread,
-    Ops {
-        /// An operator of its own paints.
-        paints: bool,
-        /// An operator of its own shows text (reading stopped there).
-        text: bool,
-        /// Some of it wasn't read (cut off by the allowance, skipped by the parser, an inline
-        /// image's end unknown), which may paint or show text.
-        unsure: bool,
-        /// The names of the XObjects it draws (`Do`), in order; `None` for a `Do` without one.
-        draws: Vec<Option<Vec<u8>>>,
-    },
+/// What text shows as, by the text render mode (ISO 32000-2 §9.3.6): filled, stroked or both,
+/// with or without adding to the clip (0–2, 4–6), or not at all (3, invisible; 7, clip only).
+/// Colour and clipping paths aren't looked into: text in a shown mode counts as shown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Mode {
+    Shown,
+    Hidden,
+    /// Its operand isn't a whole number, or `q` nested past what is followed.
+    Unsure,
+}
+
+impl Mode {
+    /// The mode `n Tr` sets, as the renderer reads it: another whole number fills.
+    fn of(op: &pdfcraft_content::Op) -> Mode {
+        match op.back(0) {
+            Some(Object::Int(3 | 7)) => Mode::Hidden,
+            Some(Object::Int(_)) => Mode::Shown,
+            _ => Mode::Unsure,
+        }
+    }
+}
+
+/// One thing a look does that its check follows, in order.
+#[derive(Clone, Debug)]
+enum Event {
+    /// An operator that paints, not text.
+    Paint,
+    /// An operator that shows text with something in it.
+    Show,
+    /// `Tr`.
+    Mode(Mode),
+    /// `q`.
+    Save,
+    /// `Q`.
+    Restore,
+    /// `Do`, with the XObject's name (`None` for one without).
+    Draw(Option<Vec<u8>>),
+}
+
+impl Event {
+    fn of(op: &pdfcraft_content::Op) -> Option<Event> {
+        match op.op.as_slice() {
+            b"Do" => Some(Event::Draw(op.last_name().map(<[u8]>::to_vec))),
+            b"q" => Some(Event::Save),
+            b"Q" => Some(Event::Restore),
+            b"Tr" => Some(Event::Mode(Mode::of(op))),
+            b"Tj" | b"TJ" | b"'" | b"\"" if crate::objects::paints(op) && !shows_nothing(op) => Some(Event::Show),
+            _ if crate::objects::paints(op) && !shows_nothing(op) => Some(Event::Paint),
+            _ => None,
+        }
+    }
+}
+
+/// What a stream has been read to say: its events up to where a caller stopped reading.
+#[derive(Default)]
+struct Scan {
+    events: Vec<Event>,
+    /// How many operators were read (each charged once): reading on starts after them.
+    read: usize,
+    /// Once its reading ended: whether some of it may paint unread (it couldn't be decoded, the
+    /// allowance ran out, the parser skipped some, an inline image's end isn't known).
+    end: Option<bool>,
+}
+
+/// One reading of a look: what it was found to do so far.
+struct Walk {
+    paints: bool,
+    text: bool,
+    /// Something wasn't read, or not known, which may paint or show text.
+    unread: bool,
+    /// A form drawing one still being read cut the reading short.
+    cycle: bool,
+    mode: Mode,
+    /// The modes `q` saved, up to [`LOOK_SAVES`].
+    saves: Vec<Mode>,
+    /// The `q`s past that, not saved.
+    unsaved: usize,
+}
+
+impl Walk {
+    fn paint(&self) -> LookPaint {
+        match (self.paints, !self.text && self.unread) {
+            (true, true) => LookPaint::Paints { text: None },
+            (true, false) => LookPaint::Paints { text: Some(self.text) },
+            (false, true) => LookPaint::Unknown,
+            (false, false) => LookPaint::Empty,
+        }
+    }
 }
 
 /// How deep [`LookCheck`] follows forms drawn inside a look.
@@ -165,59 +245,15 @@ impl LookCheck {
     /// A check that decodes at most `bytes` and reads at most `ops` operators and operands in
     /// all.
     pub fn within(bytes: usize, ops: usize) -> Self {
-        Self { bytes, ops, visits: LOOK_VISITS, read: HashMap::new(), known: HashMap::new(), open: HashSet::new() }
+        Self { bytes, ops, visits: LOOK_VISITS, scans: HashMap::new(), boxes: HashMap::new(), known: HashMap::new(), open: HashSet::new() }
     }
 
-    /// What stream `r` says, read once and charged once.
-    fn read(&mut self, doc: &Document, r: ObjRef, stream: &pdfcraft_cos::Stream) -> Rc<Read> {
-        if let Some(read) = self.read.get(&r) {
-            return Rc::clone(read);
-        }
-        #[cfg(test)]
-        LOOK_READS.with(|c| c.set(c.get().saturating_add(1)));
-        // What the decode spent, done or not, every filter stage's output counted, is charged.
-        let allowed = self.bytes.min(LOOK_MAX_BYTES);
-        let mut budget = pdfcraft_cos::DecodeBudget::new(allowed, 0);
-        let decoded = budget.decode_strict(doc, stream);
-        self.bytes = self.bytes.saturating_sub(allowed.saturating_sub(budget.remaining()));
-        let read = match decoded {
-            Err(_) => Read::Unread,
-            Ok(content) => {
-                let mut ops = pdfcraft_content::ops(&content);
-                let (mut paints, mut text, mut cut, mut draws) = (false, false, false, Vec::new());
-                for op in ops.by_ref() {
-                    let Some(left) = self.ops.checked_sub(op.operands.len().saturating_add(1)) else {
-                        cut = true;
-                        break;
-                    };
-                    self.ops = left;
-                    if op.op.as_slice() == b"Do" {
-                        draws.push(op.last_name().map(<[u8]>::to_vec));
-                        continue;
-                    }
-                    if crate::objects::paints(&op) && !shows_nothing(&op) {
-                        paints = true;
-                        if matches!(op.op.as_slice(), b"Tj" | b"TJ" | b"'" | b"\"") {
-                            text = true;
-                            break;
-                        }
-                    }
-                }
-                let unsure = cut || ops.skipped() > 0 || ops.ambiguous_images() > 0;
-                Read::Ops { paints, text, unsure, draws }
-            }
-        };
-        let read = Rc::new(read);
-        self.read.insert(r, Rc::clone(&read));
-        read
-    }
-
-    /// What look `r` (`stream`) paints, following the forms it draws (`Do`), `depth` deep, as the
-    /// renderer finds them: in its own `/Resources` (all of them; present but not a dictionary,
-    /// none), or without the entry in those in effect where it is drawn (`inherited`, with the
-    /// object they belong to; for a widget's look, its page's). A form's text counts as the
-    /// look's; an image paints, but whether it shows text isn't known; a form too deep, drawing
-    /// itself, not found, or one the renderer wouldn't draw isn't known.
+    /// What look `r` (`stream`) paints, starting in text render `mode`, following the forms it
+    /// draws (`Do`), `depth` deep, as the renderer finds them: in its own `/Resources` (all of
+    /// them; present but not a dictionary, none), or without the entry in those in effect where it
+    /// is drawn (`inherited`, with the object they belong to; for a widget's look, its page's). A
+    /// form's text counts as the look's; an image paints, but whether it shows text isn't known; a
+    /// form too deep, drawing itself, not found, or one the renderer wouldn't show isn't known.
     ///
     /// The answer comes with whether a form drawing one still being read cut the reading short.
     /// Such an answer depends on the looks being read around it, so it is kept only for a look
@@ -229,12 +265,13 @@ impl LookCheck {
         stream: &pdfcraft_cos::Stream,
         inherited: Option<(&Dict, ObjRef)>,
         depth: usize,
+        mode: Mode,
     ) -> (LookPaint, bool) {
         // As the renderer takes a form's resources: the entry, resolved, a dictionary or none.
         let none = Dict::new();
         let own = stream.dict.get(b"Resources").map(|o| doc.resolve(o));
         let own = own.as_deref().map(|o| o.as_dict().unwrap_or(&none));
-        let key = (r, if own.is_some() { None } else { inherited.map(|(_, owner)| owner) }, depth);
+        let key = (r, if own.is_some() { None } else { inherited.map(|(_, owner)| owner) }, depth, mode);
         if let Some(&known) = self.known.get(&key) {
             return (known, false);
         }
@@ -245,56 +282,134 @@ impl LookCheck {
             return (LookPaint::Unknown, true);
         }
         let resources = own.map(|d| (d, r)).or(inherited);
-        let read = self.read(doc, r, stream);
-        let mut cycle = false;
-        let paint = match &*read {
-            Read::Unread => LookPaint::Unknown,
-            Read::Ops { text: true, .. } => LookPaint::Paints { text: Some(true) },
-            Read::Ops { paints, unsure, draws, .. } => {
-                let (mut paints, mut text, mut unread) = (*paints, false, false);
-                for name in draws {
-                    let Some(left) = self.visits.checked_sub(1) else {
-                        unread = true;
-                        break;
-                    };
-                    self.visits = left;
-                    let (drawn, cut) = self.drawn(doc, resources, name.as_deref(), depth);
-                    cycle |= cut;
-                    match drawn {
-                        LookPaint::Paints { text: Some(true) } => {
-                            paints = true;
-                            text = true;
-                            break;
-                        }
-                        LookPaint::Paints { text: Some(false) } => paints = true,
-                        LookPaint::Paints { text: None } => (paints, unread) = (true, true),
-                        LookPaint::Empty => {}
-                        LookPaint::Unknown => unread = true,
-                    }
-                }
-                // What wasn't read (cut off, skipped, an inline image's end unknown, a form not
-                // known) may paint or show text.
-                let unsure = !text && (*unsure || unread);
-                match (paints, unsure) {
-                    (true, true) => LookPaint::Paints { text: None },
-                    (true, false) => LookPaint::Paints { text: Some(text) },
-                    (false, true) => LookPaint::Unknown,
-                    (false, false) => LookPaint::Empty,
-                }
+        let mut walk = Walk { paints: false, text: false, unread: false, cycle: false, mode, saves: Vec::new(), unsaved: 0 };
+        // What was read of it before, then, if that didn't settle it, the rest as needed.
+        let mut stopped = false;
+        let mut i = 0;
+        while let Some(event) = self.scans.get(&r).and_then(|s| s.events.get(i)).cloned() {
+            i += 1;
+            if self.step(doc, resources, depth, &mut walk, event) {
+                stopped = true;
+                break;
             }
-        };
+        }
+        if !stopped {
+            match self.scans.get(&r).map_or((0, None), |s| (s.read, s.end)) {
+                (_, Some(unread)) => walk.unread |= unread,
+                (read, None) => self.read_on(doc, r, stream, read, (resources, depth), &mut walk),
+            }
+        }
+        let paint = walk.paint();
         self.open.remove(&r);
-        if !cycle || depth == 0 {
+        if !walk.cycle || depth == 0 {
             self.known.insert(key, paint);
         }
-        (paint, cycle)
+        (paint, walk.cycle)
     }
 
-    /// What the XObject `name` of `resources` paints when a look draws it, as the renderer takes
-    /// it: an image paints, showing text or not, which isn't known; a form it would open (a
-    /// `/BBox` of four numbers) paints what it paints. A form it wouldn't open, one whose optional
-    /// content may hide it, another kind of XObject or one not found isn't known.
-    fn drawn(&mut self, doc: &Document, resources: Option<(&Dict, ObjRef)>, name: Option<&[u8]>, depth: usize) -> (LookPaint, bool) {
+    /// Read stream `r` on past its first `skip` operators (already read and charged), keeping
+    /// what it says, until `walk` finds text or the stream ends.
+    fn read_on(
+        &mut self,
+        doc: &Document,
+        r: ObjRef,
+        stream: &pdfcraft_cos::Stream,
+        skip: usize,
+        (resources, depth): (Option<(&Dict, ObjRef)>, usize),
+        walk: &mut Walk,
+    ) {
+        #[cfg(test)]
+        LOOK_READS.with(|c| c.set(c.get().saturating_add(1)));
+        // What the decode spent, done or not, every filter stage's output counted, is charged.
+        let allowed = self.bytes.min(LOOK_MAX_BYTES);
+        let mut budget = pdfcraft_cos::DecodeBudget::new(allowed, 0);
+        let decoded = budget.decode_strict(doc, stream);
+        self.bytes = self.bytes.saturating_sub(allowed.saturating_sub(budget.remaining()));
+        let Ok(content) = decoded else {
+            self.scans.entry(r).or_default().end = Some(true);
+            walk.unread = true;
+            return;
+        };
+        let mut ops = pdfcraft_content::ops(&content);
+        ops.by_ref().take(skip).for_each(drop);
+        loop {
+            let Some(op) = ops.next() else {
+                let unread = ops.skipped() > 0 || ops.ambiguous_images() > 0;
+                self.scans.entry(r).or_default().end = Some(unread);
+                walk.unread |= unread;
+                return;
+            };
+            let Some(left) = self.ops.checked_sub(op.operands.len().saturating_add(1)) else {
+                self.scans.entry(r).or_default().end = Some(true);
+                walk.unread = true;
+                return;
+            };
+            self.ops = left;
+            let scan = self.scans.entry(r).or_default();
+            scan.read = scan.read.saturating_add(1);
+            let Some(event) = Event::of(&op) else { continue };
+            scan.events.push(event.clone());
+            if self.step(doc, resources, depth, walk, event) {
+                return;
+            }
+        }
+    }
+
+    /// Follow one `event` of a look being read; `true` once it has shown text.
+    fn step(&mut self, doc: &Document, resources: Option<(&Dict, ObjRef)>, depth: usize, walk: &mut Walk, event: Event) -> bool {
+        match event {
+            Event::Paint => walk.paints = true,
+            Event::Show => match walk.mode {
+                Mode::Shown => {
+                    walk.paints = true;
+                    walk.text = true;
+                    return true;
+                }
+                Mode::Hidden => {}
+                Mode::Unsure => walk.unread = true,
+            },
+            Event::Mode(m) => walk.mode = m,
+            Event::Save if walk.saves.len() < LOOK_SAVES => walk.saves.push(walk.mode),
+            Event::Save => {
+                walk.unsaved = walk.unsaved.saturating_add(1);
+                walk.mode = Mode::Unsure;
+            }
+            // A `Q` for an unsaved `q` brings back a mode not followed; one without a `q` does
+            // nothing.
+            Event::Restore if walk.unsaved > 0 => {
+                walk.unsaved -= 1;
+                walk.mode = Mode::Unsure;
+            }
+            Event::Restore => walk.mode = walk.saves.pop().unwrap_or(walk.mode),
+            Event::Draw(name) => {
+                let Some(left) = self.visits.checked_sub(1) else {
+                    walk.unread = true;
+                    return false;
+                };
+                self.visits = left;
+                let (drawn, cut) = self.drawn(doc, resources, name.as_deref(), depth, walk.mode);
+                walk.cycle |= cut;
+                match drawn {
+                    LookPaint::Paints { text: Some(true) } => {
+                        walk.paints = true;
+                        walk.text = true;
+                        return true;
+                    }
+                    LookPaint::Paints { text: Some(false) } => walk.paints = true,
+                    LookPaint::Paints { text: None } => (walk.paints, walk.unread) = (true, true),
+                    LookPaint::Empty => {}
+                    LookPaint::Unknown => walk.unread = true,
+                }
+            }
+        }
+        false
+    }
+
+    /// What the XObject `name` of `resources` paints when a look draws it in text render `mode`,
+    /// as the renderer takes it: an image paints, showing text or not, which isn't known; a form
+    /// it shows ([`opens`]) paints what it paints. A form it wouldn't show, another kind of
+    /// XObject or one not found isn't known.
+    fn drawn(&mut self, doc: &Document, resources: Option<(&Dict, ObjRef)>, name: Option<&[u8]>, depth: usize, mode: Mode) -> (LookPaint, bool) {
         let xobjects = resources.and_then(|(r, _)| r.get(b"XObject")).map(|x| doc.resolve(x));
         let Some(r) = name.and_then(|n| xobjects.as_deref().and_then(Object::as_dict)?.get(n)?.as_ref()) else {
             return (LookPaint::Unknown, false);
@@ -304,19 +419,50 @@ impl LookCheck {
         // The subtype as the renderer reads it, through a reference too.
         let subtype = form.dict.get(b"Subtype").map(|o| doc.resolve(o));
         match subtype.as_deref().and_then(Object::as_name) {
-            Some(b"Form") if opens(doc, &form.dict) => self.paint(doc, r, form, resources, depth.saturating_add(1)),
+            Some(b"Form") if self.opens(doc, r, &form.dict) => self.paint(doc, r, form, resources, depth.saturating_add(1), mode),
             Some(b"Image") => (LookPaint::Paints { text: None }, false),
             _ => (LookPaint::Unknown, false),
         }
     }
+
+    /// Whether the renderer opens form `r` (`dict`) and shows what it draws whatever the optional
+    /// content state: it has a `/BBox` of four numbers (hayro's `FormXObject::new` refuses one
+    /// without) with area once its `/Matrix` maps it ([`form_box`], as for a widget's look), and
+    /// no `/OC` dictionary (which may hide it). Checked once per form.
+    fn opens(&mut self, doc: &Document, r: ObjRef, dict: &Dict) -> bool {
+        if let Some(&opens) = self.boxes.get(&r) {
+            return opens;
+        }
+        #[cfg(test)]
+        BOX_CHECKS.with(|c| c.set(c.get().saturating_add(1)));
+        let oc = dict.get(b"OC").map(|o| doc.resolve(o));
+        let opens = form_box(doc, dict).is_some() && !oc.as_deref().is_some_and(|o| o.as_dict().is_some());
+        self.boxes.insert(r, opens);
+        opens
+    }
 }
 
-/// Whether the renderer opens the form `dict` and draws it whatever the optional content state:
-/// it has a `/BBox` of four numbers (hayro's `FormXObject::new` refuses one without), and no
-/// `/OC` dictionary (which may hide it).
-fn opens(doc: &Document, dict: &Dict) -> bool {
-    let oc = dict.get(b"OC").map(|o| doc.resolve(o));
-    nums(doc, dict.get(b"BBox")).is_some_and(|b| b.len() == 4) && !oc.as_deref().is_some_and(|o| o.as_dict().is_some())
+/// The smallest upright box holding form `dict`'s `/BBox` once its `/Matrix` maps it (Algorithm
+/// 8.1 step 1), if that has area: the `/BBox` must be four numbers (its length checked before any
+/// is read), a `/Matrix` that isn't six numbers is none, as the renderer reads them. A form whose
+/// box has no area shows nothing.
+fn form_box(doc: &Document, dict: &Dict) -> Option<[f64; 4]> {
+    let numbers = |key: &[u8], n: usize| -> Option<[f64; 6]> {
+        let o = doc.resolve(dict.get(key)?);
+        let a = o.as_array().filter(|a| a.len() == n)?;
+        let mut out = [0.0; 6];
+        for (slot, x) in out.iter_mut().zip(a.iter()) {
+            *slot = doc.resolve(x).as_f64()?;
+        }
+        Some(out)
+    };
+    let b = numbers(b"BBox", 4)?;
+    let m = numbers(b"Matrix", 6).unwrap_or([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+    let pts = [(b[0], b[1]), (b[2], b[1]), (b[0], b[3]), (b[2], b[3])].map(|(x, y)| (m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]));
+    let (x0, x1) = pts.iter().fold((f64::MAX, f64::MIN), |(a, b), p| (a.min(p.0), b.max(p.0)));
+    let (y0, y1) = pts.iter().fold((f64::MAX, f64::MIN), |(a, b), p| (a.min(p.1), b.max(p.1)));
+    // Not "< 1e-9": NaN must fail too.
+    ((x1 - x0) >= 1e-9 && (y1 - y0) >= 1e-9 && [x0, x1, y0, y1].iter().all(|v| v.is_finite())).then_some([x0, y0, x1, y1])
 }
 
 /// Whether `op` shows text that is all empty strings (`() Tj`, `[] TJ`, `[() 5] TJ`, an empty
@@ -349,7 +495,7 @@ pub fn bake_paint(doc: &Document, widget: &Dict, page: Option<&pdfcraft_model::P
             if oc.as_deref().is_some_and(|o| o.as_dict().is_some()) {
                 return LookPaint::Unknown;
             }
-            looks.paint(doc, ap, stream, resources, 0).0
+            looks.paint(doc, ap, stream, resources, 0, Mode::Shown).0
         }
         _ => LookPaint::Empty,
     }
@@ -365,15 +511,8 @@ fn look_blocker(widget: &Dict, rect: Option<[f64; 4]>) -> Option<Blocker> {
 
 /// Algorithm 8.1: the matrix that maps the form's bounding box onto the annotation rectangle.
 fn placement(doc: &Document, form: &Dict, rect: [f64; 4]) -> Option<[f64; 6]> {
-    let bbox = nums(doc, form.get(b"BBox")).filter(|b| b.len() == 4)?;
-    let m = nums(doc, form.get(b"Matrix")).filter(|m| m.len() == 6).unwrap_or_else(|| vec![1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
-    let pts = [(bbox[0], bbox[1]), (bbox[2], bbox[1]), (bbox[0], bbox[3]), (bbox[2], bbox[3])]
-        .map(|(x, y)| (m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]));
-    let (x0, x1) = pts.iter().fold((f64::MAX, f64::MIN), |(a, b), p| (a.min(p.0), b.max(p.0)));
-    let (y0, y1) = pts.iter().fold((f64::MAX, f64::MIN), |(a, b), p| (a.min(p.1), b.max(p.1)));
-    if x1 - x0 < 1e-9 || y1 - y0 < 1e-9 {
-        return None; // empty appearance (e.g. replies): nothing to draw
-    }
+    // An empty appearance (e.g. replies) has no box: nothing to draw.
+    let [x0, y0, x1, y1] = form_box(doc, form)?;
     let (sx, sy) = ((rect[2] - rect[0]) / (x1 - x0), (rect[3] - rect[1]) / (y1 - y0));
     Some([sx, 0.0, 0.0, sy, rect[0] - x0 * sx, rect[1] - y0 * sy])
 }
@@ -1206,6 +1345,8 @@ fn apply_page(
 thread_local! {
     /// How many stored looks `LookCheck` read on this thread.
     pub(crate) static LOOK_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many form boxes `LookCheck` checked on this thread.
+    pub(crate) static BOX_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// How many field-tree nodes `left_in_form` looked at on this thread.
     pub(crate) static EXPLAIN_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// How many field-tree nodes `prune_fields` visited on this thread.

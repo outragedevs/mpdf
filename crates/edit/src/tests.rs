@@ -1244,6 +1244,9 @@ fn a_look_is_read_as_the_renderer_draws_it() {
     assert_eq!(paint_of("", "/Subtype /Form /BBox [0 0 10 10]"), text);
     assert_eq!(paint_of("", "/Subtype /Form"), crate::LookPaint::Unknown, "no /BBox");
     assert_eq!(paint_of("", "/Subtype /Form /BBox [0 0 10]"), crate::LookPaint::Unknown, "a /BBox of three numbers");
+    assert_eq!(paint_of("", "/Subtype /Form /BBox [0 0 0 10]"), crate::LookPaint::Unknown, "a /BBox without width");
+    assert_eq!(paint_of("", "/Subtype /Form /BBox [0 10 10 10]"), crate::LookPaint::Unknown, "a /BBox without height");
+    assert_eq!(paint_of("", "/Subtype /Form /BBox [0 0 10 10] /Matrix [1 0 0 0 0 0]"), crate::LookPaint::Unknown, "a /Matrix flattening it");
     assert_eq!(paint_of("", "/Subtype /Form /BBox [0 0 10 10] /OC 7 0 R"), crate::LookPaint::Unknown, "optional content");
     assert_eq!(paint_of("/OC 7 0 R", "/Subtype /Form /BBox [0 0 10 10]"), crate::LookPaint::Unknown, "the look's optional content");
     assert_eq!(paint_of("", "/Subtype /PS /BBox [0 0 10 10]"), crate::LookPaint::Unknown, "another kind");
@@ -1301,6 +1304,97 @@ fn a_form_drawn_from_several_depths_is_read_once() {
         assert_eq!(crate::bake_paint(&doc, &w(n), None, &mut looks), crate::LookPaint::Paints { text: Some(true) }, "widget {n}");
     }
     assert_eq!(crate::flatten::LOOK_READS.with(std::cell::Cell::get), 7, "each stream read once");
+}
+
+/// A look is read in operator order, into each form it draws when it draws it, and stops at the
+/// first text shown: what comes after isn't charged. Five units are enough for `/X Do` and the
+/// form's `BT (Ada) Tj`, the `q Q` after them unread.
+#[test]
+fn a_look_is_read_in_order_and_stops_at_text() {
+    let objs = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>",
+        &stream("/Type /XObject /Subtype /Form /BBox [0 0 10 10] /Resources << /XObject << /X 6 0 R >> >>", "/X Do q Q"),
+        "<< /Type /Annot /Subtype /Widget /Rect [10 10 20 20] /AP << /N 4 0 R >> >>",
+        &stream("/Type /XObject /Subtype /Form /BBox [0 0 10 10]", "BT (Ada) Tj ET"),
+    ];
+    let doc = build(&objs);
+    let widget = doc.get(ObjRef::new(5, 0)).as_dict().cloned().unwrap();
+    let mut looks = crate::LookCheck::within(1 << 20, 5);
+    assert_eq!(crate::bake_paint(&doc, &widget, None, &mut looks), crate::LookPaint::Paints { text: Some(true) });
+}
+
+/// A form with a huge `/BBox` drawn many times is checked once, and its length is checked before
+/// any number in it is read.
+#[test]
+fn a_huge_bbox_drawn_many_times_is_checked_once() {
+    let huge = format!("[{}]", "0 ".repeat(100_000));
+    let content = "/X Do ".repeat(1_000);
+    let objs = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>",
+        &stream("/Type /XObject /Subtype /Form /BBox [0 0 10 10] /Resources << /XObject << /X 6 0 R >> >>", &content),
+        "<< /Type /Annot /Subtype /Widget /Rect [10 10 20 20] /AP << /N 4 0 R >> >>",
+        &stream(&format!("/Type /XObject /Subtype /Form /BBox {huge}"), "BT (Ada) Tj ET"),
+    ];
+    let doc = build(&objs);
+    let widget = doc.get(ObjRef::new(5, 0)).as_dict().cloned().unwrap();
+    crate::flatten::BOX_CHECKS.with(|c| c.set(0));
+    assert_eq!(crate::bake_paint(&doc, &widget, None, &mut crate::LookCheck::default()), crate::LookPaint::Unknown);
+    assert_eq!(crate::flatten::BOX_CHECKS.with(std::cell::Cell::get), 1);
+}
+
+/// Text counts as shown only in a mode that shows it: `3 Tr` (invisible) and `7 Tr` (clip only)
+/// don't, `4 Tr` to `6 Tr` do; `q`/`Q` save and bring back the mode, a form drawn takes the mode
+/// it is drawn in, another whole number fills (as the renderer reads it), and one that isn't a
+/// whole number isn't known.
+#[test]
+fn text_counts_only_in_a_mode_that_shows_it() {
+    let paint_of = |content: &str, inner: &str| {
+        let objs = [
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>",
+            &stream("/Type /XObject /Subtype /Form /BBox [0 0 10 10] /Resources << /XObject << /X 6 0 R >> >>", content),
+            "<< /Type /Annot /Subtype /Widget /Rect [10 10 20 20] /AP << /N 4 0 R >> >>",
+            &stream("/Type /XObject /Subtype /Form /BBox [0 0 10 10]", inner),
+        ];
+        let doc = build(&objs);
+        let widget = doc.get(ObjRef::new(5, 0)).as_dict().cloned().unwrap();
+        crate::bake_paint(&doc, &widget, None, &mut crate::LookCheck::default())
+    };
+    let (text, frame) = (crate::LookPaint::Paints { text: Some(true) }, crate::LookPaint::Paints { text: Some(false) });
+    let border = "0 0 m 10 10 l S";
+    for (content, paint) in [
+        ("BT 3 Tr (Ada) Tj ET", frame),
+        ("BT 7 Tr (Ada) Tj ET", frame),
+        ("BT 4 Tr (Ada) Tj ET", text),
+        ("BT 6 Tr (Ada) Tj ET", text),
+        ("BT 9 Tr (Ada) Tj ET", text),
+        ("BT 2.5 Tr (Ada) Tj ET", crate::LookPaint::Paints { text: None }),
+        ("q 3 Tr Q BT (Ada) Tj ET", text),
+        ("3 Tr q 0 Tr Q BT (Ada) Tj ET", frame),
+        ("3 Tr BT [(Ada)] TJ ET BT 0 Tr (Ada) Tj ET", text),
+        ("Q BT (Ada) Tj ET", text),
+    ] {
+        assert_eq!(paint_of(&format!("{border} {content}"), ""), paint, "{content}");
+    }
+    // Past the `q`s followed the mode isn't known until it is set or they are closed again.
+    let (open, close) = ("q ".repeat(300), "Q ".repeat(300));
+    for (content, paint) in [
+        (format!("{open} BT (Ada) Tj ET"), crate::LookPaint::Paints { text: None }),
+        (format!("{open} 0 Tr BT (Ada) Tj ET"), text),
+        (format!("{open} {close} BT (Ada) Tj ET"), text),
+        (format!("3 Tr {open} {close} BT (Ada) Tj ET"), frame),
+        (format!("3 Tr {open} 0 Tr {} BT (Ada) Tj ET", "Q ".repeat(44)), crate::LookPaint::Paints { text: None }),
+    ] {
+        assert_eq!(paint_of(&format!("{border} {content}"), ""), paint, "{content}");
+    }
+    assert_eq!(paint_of(&format!("{border} 3 Tr /X Do"), "BT (Ada) Tj ET"), frame, "a form drawn invisibly");
+    assert_eq!(paint_of(&format!("{border} 3 Tr /X Do"), "BT 0 Tr (Ada) Tj ET"), text, "a form that sets its own mode");
+    assert_eq!(paint_of(&format!("{border} /X Do"), "BT 3 Tr (Ada) Tj ET"), frame, "a form's mode is its own");
 }
 
 /// A nested form whose `/Subtype` is a reference to `/Form` is read as a form, as the renderer
