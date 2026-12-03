@@ -805,10 +805,21 @@ fn is_removed_image(bytes: &[u8]) -> bool {
         || matches!(bytes, [0x0A, 0 | 2 | 3 | 4 | 5, 1, 1 | 2 | 4 | 8, ..])
 }
 
+/// How many leading bytes are searched for a PDF header (`%PDF-`): readers accept junk before it.
+pub const PDF_HEADER_SEARCH: usize = 1024;
+
+/// Whether `bytes` have a PDF header (`%PDF-`) in their first [`PDF_HEADER_SEARCH`] bytes, as the
+/// PDF reader looks for it.
+fn has_pdf_header(bytes: &[u8]) -> bool {
+    bytes.get(..bytes.len().min(PDF_HEADER_SEARCH)).unwrap_or_default().windows(5).any(|w| w == b"%PDF-")
+}
+
 /// Whether `bytes` are a GIF, PCX or JPEG 2000 image, by signature alone: what a custom stamp
-/// saved before those formats were removed can still hold. Recognition only: nothing is decoded.
+/// saved before those formats were removed can still hold. A file with a PDF header is never
+/// one, whatever comes before the header, as in [`removed_format`]. Recognition only: nothing is
+/// decoded.
 pub fn removed_image(bytes: &[u8]) -> bool {
-    is_removed_image(bytes)
+    !has_pdf_header(bytes) && is_removed_image(bytes)
 }
 
 /// Extensions of the Office documents mPDF no longer converts (why/removed-features.md).
@@ -822,8 +833,7 @@ const REMOVED_OFFICE_EXTENSIONS: &[&str] = &[
 /// like one: an OLE compound file, a ZIP package or RTF). A file with a PDF header is never one,
 /// so a PDF goes to the PDF reader whatever its name. Recognition only: nothing is decoded.
 pub fn removed_format(name: &str, bytes: &[u8]) -> bool {
-    let head = bytes.get(..bytes.len().min(1024)).unwrap_or_default();
-    if head.windows(5).any(|w| w == b"%PDF-") {
+    if has_pdf_header(bytes) {
         return false;
     }
     let office_name = name.rsplit_once('.').is_some_and(|(_, ext)| REMOVED_OFFICE_EXTENSIONS.iter().any(|e| ext.eq_ignore_ascii_case(e)));
@@ -835,8 +845,7 @@ pub fn removed_format(name: &str, bytes: &[u8]) -> bool {
 /// Whether `bytes` named `name` is a PDF, an image Create can embed or plain text (a `.txt` or
 /// `.text` file). `None` for anything else.
 pub fn source_kind(name: &str, bytes: &[u8]) -> Option<SourceKind> {
-    let head = bytes.get(..bytes.len().min(1024)).unwrap_or_default();
-    if head.windows(5).any(|w| w == b"%PDF-") {
+    if has_pdf_header(bytes) {
         return Some(SourceKind::Pdf);
     }
     if is_image(bytes) {

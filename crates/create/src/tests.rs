@@ -4280,3 +4280,20 @@ fn removed_formats_are_recognised_without_decoding() {
     assert!(!removed_format("a.gif", b"%PDF-1.4 GIF89a"));
     assert!(!removed_format("notes.txt", b"hello"));
 }
+
+/// A stored or picked file with a PDF header is a PDF, even when the bytes before the header
+/// look like a removed image: `removed_image` searches the same header the PDF reader does.
+#[test]
+fn removed_image_gives_a_pdf_header_priority() {
+    assert!(removed_image(b"GIF89a\x01\x00\x01\x00"));
+    assert!(removed_image(&[0xFF, 0x4F, 0xFF, 0x51, 0]));
+    let mut pdf = b"GIF89a junk before the header\n".to_vec();
+    pdf.extend_from_slice(b"%PDF-1.7\n");
+    assert!(!removed_image(&pdf), "a PDF with leading junk");
+    assert_eq!(source_kind("stamp.pdf", &pdf), Some(SourceKind::Pdf));
+    // Past the header search, a GIF stays a GIF.
+    let mut late = b"GIF89a".to_vec();
+    late.resize(PDF_HEADER_SEARCH, b' ');
+    late.extend_from_slice(b"%PDF-1.7\n");
+    assert!(removed_image(&late));
+}

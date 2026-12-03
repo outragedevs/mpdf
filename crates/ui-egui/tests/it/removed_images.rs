@@ -132,3 +132,33 @@ fn the_signature_pad_refuses_a_removed_format() {
         assert!(h.state().signature_draft.image.is_none() && h.state().signature_draft.scan.is_none());
     }
 }
+
+/// A PDF whose bytes before its header happen to look like a GIF is a PDF, as the PDF reader
+/// takes it: a new stamp, a saved stamp and a watermark file all use it.
+#[test]
+fn a_pdf_with_leading_bytes_like_a_gif_is_not_refused() {
+    let mut pdf = b"GIF89a\n".to_vec();
+    pdf.extend_from_slice(include_bytes!("../data/form.pdf"));
+    let mut h = harness();
+    h.state_mut().start_custom_stamp("seal.pdf".into(), pdf.clone());
+    h.run_steps(2);
+    assert!(h.state().toast.is_none(), "{:?}", h.state().toast);
+    assert_eq!(h.state().dialog, Some(pdfcraft_ui_egui::Dialog::CreateStamp));
+    h.get_by_label("OK").click();
+    h.run_steps(2);
+    assert!(!h.state().custom_stamps[0].unavailable(), "a saved stamp of it isn't greyed");
+
+    h.state_mut().set_option("quick", "select").unwrap();
+    h.state_mut().execute("edit.watermark");
+    h.run_steps(2);
+    crate::support::outside_menus(&h, "File").click();
+    h.run_steps(2);
+    let dir = gif_named("unused.png").parent().unwrap().to_path_buf();
+    let path = dir.join("letterhead.pdf");
+    std::fs::write(&path, &pdf).unwrap();
+    h.state_mut().pick_override = Some(vec![path.to_string_lossy().into_owned()]);
+    h.get_by_label("Browse…").click();
+    h.run_steps(3);
+    assert!(h.state().toast.is_none(), "{:?}", h.state().toast);
+    assert_eq!(h.state().marks_draft.file.as_ref().map(|f| f.0.as_str()), Some("letterhead.pdf"));
+}
