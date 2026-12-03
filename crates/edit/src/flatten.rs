@@ -168,7 +168,7 @@ pub struct LookCheck {
     boxes: HashMap<ObjRef, bool>,
     /// What each graphics state or marked-content properties a look names tells
     /// ([`LookCheck::resource`]), by the resources' owner and the name.
-    resources: HashMap<(Option<ObjRef>, Category, Vec<u8>), bool>,
+    resources: HashMap<(Option<ObjRef>, Category, Vec<u8>), Option<bool>>,
     /// The bytes of names [`LookCheck::resources`] keeps; past [`RESOURCE_NAME_BYTES`] an answer
     /// is worked out again rather than kept, so the names a form repeats can't fill the memory.
     resource_bytes: usize,
@@ -485,8 +485,13 @@ impl LookCheck {
         let mut i = 0;
         while let Some(event) = self.scans.get(&r).and_then(|s| s.events.get(i)).cloned() {
             i += 1;
-            // Following it again is charged too, one unit an event.
-            let Some(left) = self.ops.checked_sub(1) else {
+            // Following it again is charged too: one unit an event, and one a byte of a name it
+            // looks up (which is copied and hashed again).
+            let named = match &event {
+                Event::State(Some(n)) | Event::Mark(_, Some(n)) | Event::Draw(Some(n)) => n.len(),
+                _ => 0,
+            };
+            let Some(left) = self.ops.checked_sub(named.saturating_add(1)) else {
                 walk.unread = true;
                 stopped = true;
                 break;
@@ -604,13 +609,14 @@ impl LookCheck {
             // can't be found, leaves the size unknown until the next `Tf`.
             Event::State(name) => {
                 walk.reads_page |= scope.resources_from_page;
-                if !self.resource(doc, scope.resources, Category::State, name.as_deref()) {
-                    walk.ink.size = false;
+                if let Some(sized) = self.resource(doc, scope.resources, Category::State, name.as_deref()) {
+                    walk.ink.size = sized;
                 }
             }
             Event::Mark(optional, name) => {
                 walk.reads_page |= name.is_some() && scope.properties_from_page;
-                let optional = optional || (name.is_some() && !self.resource(doc, scope.properties, Category::Properties, name.as_deref()));
+                let optional =
+                    optional || (name.is_some() && self.resource(doc, scope.properties, Category::Properties, name.as_deref()) != Some(true));
                 if walk.marks.len() < LOOK_SAVES {
                     walk.marks.push(optional);
                 } else {
@@ -666,19 +672,25 @@ impl LookCheck {
     /// or one not found, leaves the size unknown); properties that aren't an optional content
     /// group or membership (found or not: a name that isn't one marks nothing). Read where they
     /// are (direct dictionaries borrowed, references followed) and kept by owner and name.
-    fn resource(&mut self, doc: &Document, resources: Option<(&Dict, ObjRef)>, category: Category, name: Option<&[u8]>) -> bool {
-        let Some(name) = name else { return category == Category::Properties };
+    fn resource(&mut self, doc: &Document, resources: Option<(&Dict, ObjRef)>, category: Category, name: Option<&[u8]>) -> Option<bool> {
+        let Some(name) = name else { return (category == Category::Properties).then_some(true) };
         let key = (resources.map(|(_, owner)| owner), category, name.to_vec());
         if let Some(&known) = self.resources.get(&key) {
             return known;
         }
         #[cfg(test)]
         RESOURCE_READS.with(|c| c.set(c.get().saturating_add(1)));
-        let read = |d: Option<&Dict>| d.map(|d| (d.contains(b"Font"), optional_group(d)));
+        let read = |d: Option<&Dict>| d.map(|d| (font_size(doc, d), optional_group(d)));
         let found = resources.and_then(|(r, _)| entry(doc, r, category.key(), |c| c.and_then(|c| entry(doc, c, name, read))));
         let plain = match category {
-            Category::State => found.is_some_and(|(font, _)| !font),
-            Category::Properties => !found.is_some_and(|(_, optional)| optional),
+            // No `/Font`: the size stays as it was. One as the renderer reads it (`[font size]`):
+            // whether its size isn't zero. One it can't read, or a state not found: unknown.
+            Category::State => match found {
+                Some((None, _)) => None,
+                Some((Some(sized), _)) => sized,
+                None => Some(false),
+            },
+            Category::Properties => Some(!found.is_some_and(|(_, optional)| optional)),
         };
         if let Some(total) = self.resource_bytes.checked_add(name.len()).filter(|t| *t <= self.resource_cap) {
             self.resource_bytes = total;
@@ -724,6 +736,20 @@ impl LookCheck {
         self.boxes.insert(r, opens);
         opens
     }
+}
+
+/// What a graphics state's `/Font` says of the font size, as the renderer reads it: `None` for no
+/// `/Font`; `Some(true)` for `[font size]` with a finite size other than zero; `Some(false)` for a
+/// zero size or an entry it can't read.
+fn font_size(doc: &Document, state: &Dict) -> Option<Option<bool>> {
+    let font = state.get(b"Font")?;
+    let font = doc.resolve(font);
+    let size = font.as_array().filter(|a| a.len() == 2).and_then(|a| match a.get(1) {
+        Some(indirect @ Object::Ref(_)) => doc.resolve(indirect).as_f64(),
+        Some(direct) => direct.as_f64(),
+        None => None,
+    });
+    Some(Some(size.is_some_and(|n| n.is_finite() && n != 0.0)))
 }
 
 /// The kinds of named resources a look's check reads.
@@ -905,6 +931,13 @@ pub(crate) fn placement_cm(m: [f64; 6]) -> Option<String> {
 /// scale ([`invertible`]): a `/Matrix` that the mapping onto `rect` makes well conditioned again
 /// is placed; one that collapses the look isn't.
 pub(crate) fn placement(doc: &Document, form: &Dict, rect: [f64; 4]) -> Option<[f64; 6]> {
+    // The renderer clips the form to its box as f32; placed by the file's box, the two must
+    // agree, or what is baked isn't what is shown (a fill past a box f32 rounds away).
+    let (file, shown) = (numbers::<4>(doc, form, b"BBox")?, renderer_box(doc, form)?);
+    let agree = |a: f64, b: f64| (a - b).abs() <= 1e-6 * a.abs().max(b.abs()).max(f64::MIN_POSITIVE);
+    if !(agree(file[2] - file[0], shown[2] - shown[0]) && agree(file[3] - file[1], shown[3] - shown[1])) {
+        return None;
+    }
     // An empty appearance (e.g. replies) has no box: nothing to draw.
     let [x0, y0, x1, y1] = form_box(doc, form)?;
     let (sx, sy) = ((rect[2] - rect[0]) / (x1 - x0), (rect[3] - rect[1]) / (y1 - y0));

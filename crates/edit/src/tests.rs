@@ -1503,11 +1503,10 @@ fn a_form_that_looks_nothing_up_doesnt_depend_on_the_page() {
     }
 }
 
-/// A box whose sides differ only beyond `f32` is still placed by the file's numbers (so a
-/// flatten without a plan, as Remove Hidden Information runs it, bakes it as before), but isn't
-/// counted as showing anything.
+/// A box whose sides differ only beyond `f32` isn't placed: the renderer clips the form to the
+/// box as f32, so what a bake by the file's numbers draws isn't what is shown.
 #[test]
-fn a_box_narrow_only_at_f32_is_placed_but_not_shown() {
+fn a_box_narrow_only_at_f32_is_not_placed() {
     let objs = [
         "<< /Type /Catalog /Pages 2 0 R >>",
         "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
@@ -1518,26 +1517,52 @@ fn a_box_narrow_only_at_f32_is_placed_but_not_shown() {
     let doc = build(&objs);
     let look = doc.get(ObjRef::new(4, 0));
     let Object::Stream(form) = &*look else { panic!("a stream") };
-    assert!(crate::flatten::placement(&doc, &form.dict, [10.0, 10.0, 20.0, 20.0]).is_some());
+    assert!(crate::flatten::placement(&doc, &form.dict, [10.0, 10.0, 20.0, 20.0]).is_none());
     let widget = doc.get(ObjRef::new(5, 0)).as_dict().cloned().unwrap();
     assert_eq!(crate::bake_paint(&doc, &widget, None, &mut crate::LookCheck::default()), crate::LookPaint::Unknown);
 }
 
-/// A look is placed by the box the file gives, at its own precision: rounding it as the renderer
-/// reads it only decides whether it shows.
+/// A look is placed by the box the file gives, at its own precision, where the renderer's `f32`
+/// box agrees with it; where rounding changes the box (a narrow one far from the origin), it
+/// isn't placed at all rather than baked at a scale the renderer doesn't show.
 #[test]
-fn a_look_is_placed_by_its_box_at_full_precision() {
-    let objs = [
-        "<< /Type /Catalog /Pages 2 0 R >>",
-        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
-        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>",
-        &stream("/Type /XObject /Subtype /Form /BBox [100000 0 100000.02 10]", ""),
-    ];
+fn a_look_is_placed_by_its_box_only_where_f32_agrees() {
+    let placed = |bbox: &str| {
+        let objs = [
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>",
+            &stream(&format!("/Type /XObject /Subtype /Form /BBox {bbox}"), ""),
+        ];
+        let doc = build(&objs);
+        let look = doc.get(ObjRef::new(4, 0));
+        let Object::Stream(form) = &*look else { panic!("a stream") };
+        crate::flatten::placement(&doc, &form.dict, [0.0, 0.0, 20.0, 10.0])
+    };
+    let m = placed("[0 0 0.02 10]").expect("placed");
+    assert!((m[0] - 20.0 / 0.02).abs() / (20.0 / 0.02) < 1e-9, "{m:?}");
+    assert_eq!(placed("[100000 0 100000.02 10]"), None, "f32 makes it 0.0234 wide");
+    assert_eq!(placed("[0.01 0 0.0100000005 1]"), None);
+}
+
+/// Following a kept reading again is charged for the names it looks up as well as its events:
+/// a long graphics-state name copied and hashed again on each page costs its length.
+#[test]
+fn following_a_kept_reading_again_is_charged_for_its_names() {
+    let name = "G".repeat(200);
+    let page = format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << /ExtGState << /{name} << /CA 1 >> >> >> >>");
+    let widget = |page: usize| format!("<< /Type /Annot /Subtype /Widget /Rect [10 10 20 20] /P {page} 0 R /AP << /N 7 0 R >> >>");
+    let (w1, w2) = (widget(3), widget(4));
+    let look = stream("/Type /XObject /Subtype /Form /BBox [0 0 10 10]", &format!("/{name} gs 0 0 m 10 10 l S"));
+    let objs = ["<< /Type /Catalog /Pages 2 0 R >>", "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>", &page, &page, &w1, &w2, &look];
     let doc = build(&objs);
-    let look = doc.get(ObjRef::new(4, 0));
-    let Object::Stream(form) = &*look else { panic!("a stream") };
-    let m = crate::flatten::placement(&doc, &form.dict, [0.0, 0.0, 20.0, 10.0]).expect("placed");
-    assert!((m[0] - 20.0 / 0.02).abs() / (20.0 / 0.02) < 1e-6, "{m:?}");
+    let pages = pdfcraft_model::pages(&doc);
+    let w = |n: u32| doc.get(ObjRef::new(n, 0)).as_dict().cloned().unwrap();
+    // One reading (`gs` two units, `m` and `l` three each, `S` one) and a few units more: enough
+    // to follow its events again, not to look the 200-byte name up again.
+    let mut looks = crate::LookCheck::within(1 << 20, 9 + 10);
+    assert_eq!(crate::bake_paint(&doc, &w(5), pages.first(), &mut looks), crate::LookPaint::Paints { text: Some(false) });
+    assert_eq!(crate::bake_paint(&doc, &w(6), pages.get(1), &mut looks), crate::LookPaint::Unknown);
 }
 
 /// A look whose bytes live in an external file (`/F`) isn't read, and isn't empty for its embedded
@@ -1737,17 +1762,18 @@ fn a_look_under_a_tiny_scale_is_placed_and_read() {
     assert_eq!(crate::bake_paint(&doc, &widget, None, &mut crate::LookCheck::default()), crate::LookPaint::Paints { text: Some(false) });
 }
 
-/// A graphics state that sets the font (`/Font`), or that can't be found in the resources in
-/// effect, leaves the font size unknown until the next `Tf`; one without leaves it as it was.
+/// A graphics state that sets the font (`/Font [font size]`) sets its size as the renderer reads
+/// it: one other than zero shows text, zero doesn't, and an entry it can't read (or a state that
+/// can't be found) leaves the size unknown until the next `Tf`; one without leaves it as it was.
 #[test]
-fn a_graphics_state_setting_the_font_leaves_its_size_unknown() {
+fn a_graphics_state_sets_the_font_size_as_the_renderer_reads_it() {
     let paint_of = |content: &str| {
         let objs = [
             "<< /Type /Catalog /Pages 2 0 R >>",
             "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
             "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>",
             &stream(
-                "/Type /XObject /Subtype /Form /BBox [0 0 10 10] /Resources << /ExtGState << /G1 << /Font [6 0 R 12] >> /G2 << /CA 1 >> >> >>",
+                "/Type /XObject /Subtype /Form /BBox [0 0 10 10] /Resources << /ExtGState << /G1 << /Font [6 0 R 12] >> /G2 << /CA 1 >> /G3 << /Font [6 0 R 0] >> /G4 << /Font [6 0 R] >> >> >>",
                 content,
             ),
             "<< /Type /Annot /Subtype /Widget /Rect [10 10 20 20] /AP << /N 4 0 R >> >>",
@@ -1759,8 +1785,10 @@ fn a_graphics_state_setting_the_font_leaves_its_size_unknown() {
     };
     let (text, unsure) = (crate::LookPaint::Paints { text: Some(true) }, crate::LookPaint::Paints { text: None });
     for (content, paint) in [
-        ("BT /F1 10 Tf /G1 gs (Ada) Tj ET", unsure),
-        ("BT /F1 0 Tf /G1 gs (Ada) Tj ET", unsure),
+        ("BT /F1 10 Tf /G1 gs (Ada) Tj ET", text),
+        ("BT /F1 0 Tf /G1 gs (Ada) Tj ET", text),
+        ("BT /F1 10 Tf /G3 gs (Ada) Tj ET", unsure),
+        ("BT /F1 10 Tf /G4 gs (Ada) Tj ET", unsure),
         ("BT /F1 10 Tf /G9 gs (Ada) Tj ET", unsure),
         ("BT /F1 10 Tf /G1 gs /F1 10 Tf (Ada) Tj ET", text),
         ("BT /F1 10 Tf /G2 gs (Ada) Tj ET", text),
