@@ -85,6 +85,14 @@ the automation tools and the tests. Removed so far:
   or footer with that token, and a call to `doc_bates_multi`, are refused saying so. Page numbers
   and dates in headers and footers stay. Bates numbers already in a file stay as page content, and
   Remove header and footer takes away those mPDF or PdfCraft drew.
+- **OCR Verify.** Scan & OCR ▸ Correct recognized text, the four-pane screen for reviewing and
+  correcting the words a recognition read with low confidence, is gone, with its per-language
+  user dictionary and the tools `ocr_words`, `ocr_review_apply` and `ocr_dictionary` (their
+  headless counterpart, which nothing else used); a call to one is refused saying so. Recognize
+  text stays: the searchable layer as before, and the Editable text output now asks where to
+  write the new `<name>_ocr.pdf` as soon as the recognition is done, as `ocr_recognize` with
+  `out` writes it. A dictionary folder an earlier version wrote (`…/mPDF/Dictionary`) is left
+  on disk and no longer read.
 
 **Why:** every feature is code to review, dependencies to update and behaviour to keep working on
 the office's servers. A feature nobody uses only costs that.

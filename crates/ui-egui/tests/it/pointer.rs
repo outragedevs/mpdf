@@ -2403,7 +2403,6 @@ fn full_screen_from_a_native_menu_with_the_hotbar_window_open_leaves_the_keys_to
 /// zooms nothing. It zoomed the view behind the menu.
 #[test]
 fn a_view_chord_with_a_menu_open_waits() {
-    // (A chord on the OCR Verify screen: comments::chords_on_the_ocr_verify_screen_leave_the_hidden_page.)
     let mut h = open(bottom_line_pages_pdf(), "100", false);
     let before = h.state().views[0].zoom;
     crate::support::open_menu(&mut h, "View");

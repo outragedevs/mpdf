@@ -75,9 +75,8 @@ pub use editing::download_mime_type;
 pub const MIN_WINDOW_SIZE: [f32; 2] = [480.0, 520.0];
 pub use editing::{CloseRequest, SaveTarget};
 pub use files::{ExtractDraft, FilePurpose, FileRequest, RotateDraft, SplitDraft, SplitMode, SplitPlan};
-pub use recovery::{AUTOSAVE_SECS, RecoveryMeta, RecoveryStore, default_dictionary_dir};
+pub use recovery::{AUTOSAVE_SECS, RecoveryMeta, RecoveryStore};
 use theme::{ThemeKind, ThemePreference};
-pub use workflows::ocr_verify::{OcrVerify, Phase};
 
 mod app;
 mod frame_guard;
@@ -183,7 +182,6 @@ use workflows::export_ui;
 use workflows::files;
 use workflows::js_ui;
 use workflows::ocr_ui;
-use workflows::ocr_verify;
 use workflows::optimize_ui;
 use workflows::print_paper;
 use workflows::print_ui;
@@ -608,8 +606,6 @@ pub struct PdfCraftApp {
     pub ocr_draft: ocr_ui::OcrDraft,
     pub ocr_run: Option<ocr_ui::OcrRun>,
     pub ocr_batch: Option<std::sync::Arc<std::sync::Mutex<ocr_ui::BatchProgress>>>,
-    /// Scan & OCR ▸ Correct recognized text: the OCR Verify screen (its state, never persisted).
-    pub ocr_verify: ocr_verify::OcrVerify,
     /// Background jobs (OCR, actions, listing pinned folders) run inline instead (tests).
     pub run_inline: bool,
     /// Frames in a row whose logic or drawing panicked, and whether this frame's did

@@ -3239,22 +3239,6 @@ fn delete_with_a_menu_open_and_escape_closing_a_thumbnail_menu_leave_the_pages_p
     assert_eq!(pages(&h), 3);
 }
 
-/// Full screen entered over the OCR Verify screen draws the page alone, and its keys are the
-/// pages': Escape leaves it. The hidden screen still counted as over the pages, so only ⌘L did.
-#[test]
-fn escape_leaves_full_screen_entered_over_the_ocr_verify_screen() {
-    let mut h = harness(&[]);
-    h.state_mut().ocr_verify.open = true;
-    h.run_steps(3);
-    h.key_press_modifiers(Modifiers::COMMAND, Key::L);
-    h.run_steps(4);
-    assert!(h.state().full_screen, "⌘L entered full screen");
-    h.key_press(Key::Escape);
-    h.run_steps(4);
-    assert!(!h.state().full_screen, "Escape left full screen");
-    assert!(h.state().ocr_verify.open, "the OCR Verify screen is back");
-}
-
 /// Three 300×400 pt pages; the second asks for a one-second Wipe and a one-second display time
 /// (`/Trans`, `/Dur`), which full screen does not play.
 const PRESENTATION: &[u8] = b"%PDF-1.7

@@ -25,10 +25,8 @@ let layer = visible_text_layer(&placed, &plan);          // visible text: the ed
   beside the executable — see ATTRIBUTION.toml). Implementations are shared across threads
   (`Send + Sync`) and never start another program. The external Tesseract engine and merging
   two engines' readings were removed from mPDF on purpose (`why/removed-features.md`).
-- **Confidence drives review.** One classifier (`band_for`) puts a word in the High
-  (≥ 90), Medium (70–89) or Low (< 70) band — the review overlay's colours, the legend and the
-  counts; the batch flag rule (`low_confidence`, default threshold 60) is deliberately a
-  separate threshold. The `ocrs` models report no confidence (its words carry `None`);
+- **Confidence.** The batch flag rule (`low_confidence`, default threshold 60) notes the pages
+  with low-confidence words. The `ocrs` models report no confidence (its words carry `None`);
   a reading whose confidence is unknown is treated as unknown, never as good.
 - **Preprocessing between the raster and recognition**, a pure function in fixed order: DPI
   normalization to 300 (only when one of the steps below is on, since they are calibrated for
@@ -60,18 +58,11 @@ the words: searchable-image mode draws the invisible layer over the page's own i
 that image untouched; editable mode writes a NEW `<name>_ocr.pdf` of visible text (the scan
 image is not carried over, the source is never overwritten). Skip probes keep pages — and
 whole files — that already contain text out of the work unless Force OCR overrides them. A
-searchable result applies as one undoable step; the Editable text output opens the OCR Verify
-screen first, and Scan & OCR ▸ Correct recognized text reviews any recognition there before it
-is applied (confidence-coloured boxes, corrections, a per-language user dictionary — a
-plain-text file in the preferences folder, so words added from a document persist on disk
-outside it until removed — Re-OCR of a region or a page, Accept/Reject), a
-multiple-file run writes searchable copies as it goes, and the automation tools `ocr_recognize`,
-`ocr_words`, `ocr_status` and `ocr_recognize_files` expose recognition headlessly.
-`ocr_words` with `retain_review` returns a bounded session-local handle; `ocr_review_apply`
-applies text corrections at the stored original boxes through its stale-document guard,
-or discards the result. Empty corrections remove words. Searchable acceptance is one undo
-step; editable acceptance writes a separate file. `ocr_dictionary` reads or atomically
-updates the UI's per-language dictionary format through an explicitly root-confined path.
+searchable result applies as one undoable step; the Editable text output asks where to write
+the new file, a multiple-file run writes searchable copies as it goes, and the automation tools
+`ocr_recognize`, `ocr_status` and `ocr_recognize_files` expose recognition headlessly.
+Reviewing and correcting recognized words (OCR Verify) was removed from mPDF
+(`why/removed-features.md`).
 
 Not yet: languages beyond the tested set (the `ocrs` models read only unaccented Latin), the
 deep scan-cleanup

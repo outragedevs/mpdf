@@ -13,25 +13,16 @@ use std::time::{Duration, Instant};
 use pdfcraft_render::text::TextFilter;
 use pdfcraft_render::{PageInfo, PageRenderer, RenderConfig, RenderRequest, RequestKind};
 
-pub use pdfcraft_ocr::{
-    ConfidenceBand, DETECTION_MODEL, LANGUAGES, Line, Models, Ocr, OcrError, OcrImage, PlacedWord, RECOGNITION_MODEL, Recognizer, Word, band_for,
-    is_suspect, lines_from_json, low_confidence,
-};
+pub use pdfcraft_ocr::{DETECTION_MODEL, LANGUAGES, Line, Models, Ocr, OcrError, OcrImage, PlacedWord, RECOGNITION_MODEL, Recognizer, Word, lines_from_json, low_confidence};
 
 use crate::{DocId, Edit, EditError, Session};
 
-pub mod dictionary;
 pub(crate) mod layer;
-
-/// Bound recognition/review inputs before cloning or planning glyphs.
-pub fn validate_ocr_words<'a>(words: impl IntoIterator<Item = &'a PlacedWord>) -> Result<usize, String> {
-    layer::validate_words(words).map_err(|e| e.to_string())
-}
 
 /// What to produce from a recognition. **Searchable** (the default) adds the existing
 /// invisible-text layer on the original page; **EditableText** writes a *new* document with the
-/// reviewed words as visible text and no scan image (the writer is the Verify screen's; the mode
-/// is plumbed through here). Unknown mode strings mean Searchable.
+/// recognized words as visible text and no scan image ([`Session::editable_ocr_bytes`]). Unknown
+/// mode strings mean Searchable.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum OutputMode {
     #[default]
@@ -91,11 +82,10 @@ pub struct OcrSettings {
     /// What to produce (searchable text layer, or a new editable document).
     pub output_mode: OutputMode,
     /// Restrict recognition to this rectangle of the rendered page image, in pixels
-    /// `[x0, y0, x1, y1]` (the Verify screen's "Re-OCR this region").
+    /// `[x0, y0, x1, y1]` (`ocr_recognize`'s region).
     pub region: Option<[f32; 4]>,
     /// The batch note's separate per-word threshold: words with `0 <= conf <= threshold` are
-    /// counted for "N low-confidence word(s) on page(s) …" (see [`low_confidence`]; unrelated
-    /// to the review overlay's bands, which use [`band_for`]).
+    /// counted for "N low-confidence word(s) on page(s) …" (see [`low_confidence`]).
     pub low_confidence_threshold: f32,
 }
 
@@ -173,19 +163,6 @@ impl OcrPage {
         self.words.iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ")
     }
 
-    /// Mean of the confidences the page's words report (`None` when none do).
-    pub fn mean_confidence(&self) -> Option<f32> {
-        let (sum, n) = self.words.iter().filter_map(|w| w.confidence).fold((0.0f64, 0usize), |(s, n), c| (s + c as f64, n + 1));
-        (n > 0).then_some((sum / n as f64) as f32)
-    }
-
-    /// The words to flag for review: their confidence is in the Low band ([`band_for`]).
-    /// Excluded are words the caller wants gone — removed words, words in the user dictionary,
-    /// skipped words — which is review state, so this reports the indices and the reviewer
-    /// filters them.
-    pub fn suspects(&self) -> Vec<usize> {
-        self.words.iter().enumerate().filter(|(_, w)| pdfcraft_ocr::is_suspect(w.confidence)).map(|(i, _)| i).collect()
-    }
 }
 
 /// The engine a job reads with: the built-in ocrs recogniser.
@@ -328,7 +305,7 @@ pub fn clamp_region(region: [f32; 4], width: u32, height: u32) -> Option<[u32; 4
 
 /// Map a recognized word from its source page's user space into the editable output's page
 /// user space (the new page is the source's displayed size, unrotated): user → view → new
-/// user. The box never moves relative to what the reviewer saw.
+/// user. The box never moves relative to where the word was read.
 fn editable_word(w: &PlacedWord, info: &PageInfo) -> PlacedWord {
     let to_new = |p: [f64; 2]| {
         let v = info.user_to_view(p[0] as f32, p[1] as f32);
@@ -348,8 +325,8 @@ fn editable_word(w: &PlacedWord, info: &PageInfo) -> PlacedWord {
 
 impl OcrJob {
     /// The pixels-per-point this job renders `page` at (the real render dpi is this times 72).
-    /// The Verify screen uses it to express a region picked on its own preview in the pixels
-    /// the job will actually read. A scan is read at its own resolution (enlarging it only
+    /// `ocr_recognize` uses it to express a region given in points in the pixels the job will
+    /// actually read. A scan is read at its own resolution (enlarging it only
     /// blurs the letters), at most the chosen one.
     pub fn render_scale(&self, page: usize) -> f32 {
         let wanted = self.settings.dpi.clamp(72.0, 600.0) / 72.0;
@@ -681,8 +658,8 @@ impl Session {
 
     /// What applying a result to document `id` expects of it right now. After a checked apply
     /// succeeds the document has changed (that apply is its newest edit), so a caller that
-    /// applies more of the same review in further steps (page by page) takes a fresh guard
-    /// here; any other edit in between still makes the next apply stale.
+    /// applies more of the same result in further steps takes a fresh guard here; any other
+    /// edit in between still makes the next apply stale.
     pub fn ocr_guard(&self, id: DocId) -> Option<OcrGuard> {
         let doc = self.get(id)?;
         Some(OcrGuard { doc: id, pages: doc.info.pages.len(), revisions: doc.revision_ends().len(), bytes: doc.bytes.clone() })
@@ -1091,29 +1068,6 @@ mod tests {
         assert!(!found[0].words.is_empty());
     }
 
-    /// suspects(): only Low-band words, by index.
-    #[test]
-    fn page_suspects_are_the_low_band_words() {
-        let word = |t: &str, c: Option<f32>| PlacedWord {
-            text: t.into(),
-            origin: [0.0; 2],
-            across: [1.0, 0.0],
-            up: [0.0, 1.0],
-            confidence: c,
-            source: "ocrs".into(),
-        };
-        let page = OcrPage {
-            already_on_page: 0,
-            page: 0,
-            words: vec![word("a", Some(95.0)), word("b", Some(50.0)), word("c", None), word("d", Some(69.0))],
-            skipped: None,
-            notes: Vec::new(),
-        };
-        assert_eq!(page.suspects(), vec![1, 3]);
-        let mean = page.mean_confidence().unwrap_or_default();
-        assert!((mean - 71.333).abs() < 0.01, "{mean}");
-    }
-
     /// Region clamping: interior kept, negative extents snapped outward, garbage refused.
     #[test]
     fn regions_clamp_and_refuse_garbage() {
@@ -1191,10 +1145,9 @@ mod tests {
     }
 
     /// The stale guard, exercised end to end through the recognition flow itself (the flow the
-    /// UI's Verify screen and the automation's two-phase path drive): capture a job on a
-    /// synthetic scanned page, run the recognition, edit the document, and the captured result
-    /// is refused with its named reason and nothing written; a fresh recognition over the
-    /// edited document applies.
+    /// UI's Recognize text drives): capture a job on a synthetic scanned page, run the
+    /// recognition, edit the document, and the captured result is refused with its named reason
+    /// and nothing written; a fresh recognition over the edited document applies.
     #[test]
     fn stale_results_are_refused_end_to_end_through_the_recognition_flow() {
         if !available() {

@@ -213,7 +213,6 @@ impl PdfCraftApp {
             ocr_draft: ocr_ui::OcrDraft::default(),
             ocr_run: None,
             ocr_batch: None,
-            ocr_verify: ocr_verify::OcrVerify::default(),
             run_inline: false,
             panicking_frames: 0,
             frame_panicked: false,
@@ -403,13 +402,12 @@ impl PdfCraftApp {
 
     /// The pages are covered, and no page key reaches them, a menu click's included: by a dialog or
     /// prompt that turns the menus off (`modal_open`), by the full-screen and update prompts, which
-    /// leave the menus on, by the palette, which turns them off, or by the OCR Verify screen, which
-    /// takes the pages' place.
+    /// leave the menus on, or by the palette, which turns them off.
     pub(crate) fn covers_pages(&self) -> bool {
-        // Full screen draws the page alone: not the palette, nor the OCR Verify screen it was
-        // entered over. Dialogs and prompts show there too.
+        // Full screen draws the page alone: not the palette it was entered over. Dialogs and
+        // prompts show there too.
         let shown = !(self.full_screen && self.active.is_some());
-        self.modal_open() || self.pending_full_screen.is_some() || (self.palette_open || self.ocr_verify.open) && shown
+        self.modal_open() || self.pending_full_screen.is_some() || self.palette_open && shown
     }
 
     /// A dialog or prompt is open over the window: the keyboard is its own, and nothing may act
@@ -806,14 +804,6 @@ impl PdfCraftApp {
         self.poll_optimize();
         self.poll_scan_clean();
         self.poll_action();
-        // The OCR Verify screen's worker may have finished while no frame was drawn.
-        if self.ocr_verify.phase == workflows::ocr_verify::Phase::Running {
-            workflows::ocr_verify::with_state(self, workflows::ocr_verify::OcrVerify::poll);
-        }
-        // A page or region re-read's worker may have finished.
-        if self.ocr_verify.reread.is_some() {
-            workflows::ocr_verify::with_state(self, workflows::ocr_verify::OcrVerify::poll_reread);
-        }
         self.process_file_requests();
         self.process_picked();
         self.reopen_returned_rename();
@@ -889,28 +879,6 @@ impl PdfCraftApp {
         let hidden = self.hidden_interface();
         if !hidden.mode_bar(self.native_menu.is_some()) {
             chrome::mode_bar(self, ui);
-        }
-        // Another mode or the Home tab puts the OCR Verify screen away, as Exit does; Correct
-        // recognized text brings it back with its review as it was.
-        if self.ocr_verify.open && (self.active.is_none() || self.ocr_verify.shown_in.is_some_and(|m| m != self.mode)) {
-            self.ocr_verify.open = false;
-        }
-        self.ocr_verify.shown_in = self.ocr_verify.open.then_some(self.mode);
-        if self.ocr_verify.open {
-            // The OCR Verify screen takes the document area (its four panes) under the window's
-            // tabs, menus and toolbar, which stay (#6485); the palette, dialogs and notices
-            // still show above it.
-            workflows::ocr_verify::show(self, ui);
-            palette::show(self, &ctx);
-            dialogs::show(self, &ctx);
-            self.show_progress(&ctx);
-            widgets::toast(self, &ctx);
-            self.finish_render_frame(&ctx);
-            if let Some(mut control) = self.control.take() {
-                control.finish_frame(&ctx, self);
-                self.control = Some(control);
-            }
-            return;
         }
         // Whichever way another tab came to the front, it shows instead of the expanded view.
         if self.all_tools_full && self.all_tools_tab != self.shown_tab() {

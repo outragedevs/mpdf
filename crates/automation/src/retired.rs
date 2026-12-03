@@ -32,7 +32,7 @@ fn not_html(args: &Map<String, Value>) -> bool {
     !matches!(ext.as_str(), "html" | "htm" | "xhtml")
 }
 
-const OCR_TOOLS: &[&str] = &["ocr_recognize", "ocr_recognize_files", "ocr_words"];
+const OCR_TOOLS: &[&str] = &["ocr_recognize", "ocr_recognize_files"];
 
 const RETIRED: &[Retired] = &[
     Retired {
@@ -109,10 +109,16 @@ const RETIRED: &[Retired] = &[
 ];
 
 /// Tools mPDF removed, by name, with why and what to use instead.
-const REMOVED_TOOLS: &[(&str, &str)] = &[(
-    "doc_bates_multi",
-    "Bates numbering was removed from mPDF; doc_header_footer adds page numbers such as <<1>> or <<Page 1 of n>>",
-)];
+const REMOVED_TOOLS: &[(&str, &str)] = &[
+    ("doc_bates_multi", "Bates numbering was removed from mPDF; doc_header_footer adds page numbers such as <<1>> or <<Page 1 of n>>"),
+    ("ocr_words", OCR_REVIEW_REMOVED),
+    ("ocr_review_apply", OCR_REVIEW_REMOVED),
+    ("ocr_dictionary", OCR_REVIEW_REMOVED),
+];
+
+/// Why the OCR review tools are gone.
+const OCR_REVIEW_REMOVED: &str =
+    "reviewing and correcting recognized words (OCR Verify) was removed from mPDF; ocr_recognize recognizes text, searchable or editable (out)";
 
 /// Why `tool` is gone, if mPDF removed it.
 pub(crate) fn removed_tool(tool: &str) -> Option<&'static str> {
@@ -190,11 +196,11 @@ mod tests {
         let mut args = json!({"engine": "tesseract"}).as_object().cloned().unwrap_or_default();
         assert!(check("ocr_recognize_files", &mut args).is_err());
         let mut args = json!({"strategy": "confidence"}).as_object().cloned().unwrap_or_default();
-        assert!(check("ocr_words", &mut args).is_err(), "combining is refused");
+        assert!(check("ocr_recognize_files", &mut args).is_err(), "combining is refused");
         let mut args = json!({"strategy": "rover"}).as_object().cloned().unwrap_or_default();
-        assert!(check("ocr_words", &mut args).is_err(), "combining is refused");
+        assert!(check("ocr_recognize_files", &mut args).is_err(), "combining is refused");
         let mut args = json!({"strategy": " Primary "}).as_object().cloned().unwrap_or_default();
-        assert!(matches!(check("ocr_words", &mut args), Ok(true)), "the first engine alone is what mPDF does");
+        assert!(matches!(check("ocr_recognize_files", &mut args), Ok(true)), "the first engine alone is what mPDF does");
         let mut args = json!({"engine": "tesseract", "doc": 1}).as_object().cloned().unwrap_or_default();
         assert!(matches!(check("page_render", &mut args), Ok(false)), "another tool's arguments are its own business");
         assert_eq!(args.len(), 2);
@@ -212,13 +218,13 @@ mod tests {
             ("ocr_recognize", json!({"engine": "automatic"}), false),
             ("ocr_recognize", json!({"engine": "ensemble"}), false),
             ("ocr_recognize", json!({"engine": true}), false),
-            ("ocr_words", json!({"strategy": "primary"}), true),
-            ("ocr_words", json!({"strategy": " Primary-Only "}), true),
-            ("ocr_words", json!({"strategy": "PRIMARY_ONLY"}), true),
-            ("ocr_words", json!({"strategy": "primary only"}), false),
-            ("ocr_words", json!({"strategy": "confidence-weighted"}), false),
-            ("ocr_words", json!({"strategy": "vote"}), false),
-            ("ocr_words", json!({"strategy": 1}), false),
+            ("ocr_recognize_files", json!({"strategy": "primary"}), true),
+            ("ocr_recognize_files", json!({"strategy": " Primary-Only "}), true),
+            ("ocr_recognize_files", json!({"strategy": "PRIMARY_ONLY"}), true),
+            ("ocr_recognize_files", json!({"strategy": "primary only"}), false),
+            ("ocr_recognize_files", json!({"strategy": "confidence-weighted"}), false),
+            ("ocr_recognize_files", json!({"strategy": "vote"}), false),
+            ("ocr_recognize_files", json!({"strategy": 1}), false),
             ("doc_print", json!({"color_management": "printer"}), true),
             ("doc_print", json!({"color_management": " printer"}), false),
             ("doc_print", json!({"color_management": "Printer"}), false),
@@ -238,7 +244,7 @@ mod tests {
             ("doc_export_office", json!({"path": "out.HTM", "html_mode": "rich"}), false),
             // `null` is left out, as every tool reads it.
             ("ocr_recognize", json!({"engine": null}), true),
-            ("ocr_words", json!({"strategy": null}), true),
+            ("ocr_recognize_files", json!({"strategy": null}), true),
             ("doc_print", json!({"color_management": null, "color_profile": null}), true),
             ("doc_print", json!({"rendering_intent": null, "black_point_compensation": null, "driver_color_off": null}), true),
             ("doc_export_office", json!({"path": "out.html", "html_mode": null}), true),

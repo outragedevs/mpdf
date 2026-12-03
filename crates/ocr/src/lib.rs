@@ -23,7 +23,7 @@ mod pitch;
 pub mod preprocess;
 mod tiles;
 
-pub use confidence::{ConfidenceBand, band_for, is_suspect, low_confidence};
+pub use confidence::low_confidence;
 pub use ocrs::{
     ALPHABET, DETECTION_MODEL, DETECTION_MODEL_SHA256, LANGUAGES, Models, Ocr, OcrsRecognizer, RECOGNITION_MODEL, RECOGNITION_MODEL_SHA256,
 };

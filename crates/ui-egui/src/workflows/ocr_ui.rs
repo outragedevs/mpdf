@@ -19,10 +19,9 @@ pub enum OcrPages {
     Range,
 }
 
-/// The dialog's choices (kept between runs, as in Acrobat). The Recognize Text dialog, the OCR
-/// Verify screen and the batch options all read and write this one draft, and it is what the
-/// preferences persist: language, output mode, the four preprocessing flags and the three skip
-/// flags — never review edits, verified flags or the selection.
+/// The dialog's choices (kept between runs, as in Acrobat). The Recognize Text dialog and the
+/// batch options both read and write this one draft, and it is what the preferences persist:
+/// language, output mode, the four preprocessing flags and the three skip flags.
 #[derive(Clone, Debug, PartialEq)]
 pub struct OcrDraft {
     pub pages: OcrPages,
@@ -38,7 +37,7 @@ pub struct OcrDraft {
     pub deskew: bool,
     pub denoise: bool,
     pub binarize: bool,
-    /// What Accept produces.
+    /// What a run produces.
     pub output_mode: OutputMode,
     /// Batch: leave files that already contain text alone.
     pub skip_text_files: bool,
@@ -174,8 +173,8 @@ pub struct OcrRun {
     /// when it found no words (a page with text of its own is skipped, and Edit must not make noise),
     /// and its result waits for Read mode and dialogs and is dropped if the document changed.
     pub automatic: Option<AutoOcr>,
-    /// The dialog promised an editable document: the result goes to the OCR Verify screen
-    /// (whose Accept produces the editable document), not to an invisible layer.
+    /// The dialog promised an editable document: the result is written as a new document of
+    /// visible text ([`PdfCraftApp::save_editable_ocr`]), not as an invisible layer.
     pub editable: bool,
 }
 
@@ -690,12 +689,9 @@ impl PdfCraftApp {
             }
         };
         // The dialog's "Editable text" choice is honored: the recognition is not written as an
-        // invisible layer here. It opens in the OCR Verify screen, whose Accept produces the
-        // editable document (a NEW file) the choice promises.
+        // invisible layer here, but as the editable document (a NEW file) the choice promises.
         if editable && !automatic {
-            self.ocr_verify.load(doc, guard, found);
-            self.ocr_verify.open = true;
-            self.notify_tr("Review the recognition, then Accept to write the editable document");
+            self.save_editable_ocr(doc, &guard, &found);
             return;
         }
         let read = found.iter().filter(|p| p.skipped.is_none()).count();
@@ -735,6 +731,64 @@ impl PdfCraftApp {
             Err(e) => self.notify_error(e),
         }
     }
+}
+
+impl PdfCraftApp {
+    /// The dialog's "Editable text" output: the recognition as a NEW document of visible text,
+    /// `<name>_ocr.pdf`, written into the tests' export folder when one is set, otherwise where
+    /// the user picks. The open document is not touched and the source is never overwritten;
+    /// words read before the document changed (a redaction, say) are refused, not written out.
+    pub(crate) fn save_editable_ocr(&mut self, doc: DocId, guard: &pdfcraft_engine::ocr::OcrGuard, found: &[OcrPage]) {
+        if let Some(why) = self.session.stale_reason(guard) {
+            return self.notify_error(why);
+        }
+        if found.iter().map(|p| p.words.len()).sum::<usize>() == 0 {
+            return self.notify_error("no words were recognized, so there is nothing to write");
+        }
+        let bytes = match self.session.editable_ocr_bytes(doc, found) {
+            Ok(bytes) => bytes,
+            Err(why) => return self.notify_error(why),
+        };
+        let Some(d) = self.session.get(doc) else { return self.notify_error("the document is no longer open") };
+        let name = format!("{}_ocr.pdf", d.name.strip_suffix(".pdf").unwrap_or(&d.name));
+        let source = d.path.clone();
+        if let Some(dir) = self.export_dir_override.clone() {
+            let target = std::path::Path::new(&dir).join(&name);
+            if is_source(&target, &source) {
+                return self.notify_tr("That is the source file; choose another destination");
+            }
+            return self.write_editable_ocr(&target, &bytes);
+        }
+        let dialog = rfd::AsyncFileDialog::new().add_filter("PDF", &["pdf"]).set_file_name(&name);
+        self.ask_one(crate::pickers::Ask::Save(dialog), None, move |app, picked: std::path::PathBuf| {
+            if is_source(&picked, &source) {
+                return app.notify_tr("That is the source file; choose another destination");
+            }
+            app.write_editable_ocr(&picked, &bytes);
+        });
+    }
+
+    fn write_editable_ocr(&mut self, target: &std::path::Path, bytes: &[u8]) {
+        match crate::editing::write_atomically(&target.to_string_lossy(), bytes) {
+            Ok(()) => self.notify(crate::i18n::fmt(tl!("Wrote {name}"), &[("name", &target.to_string_lossy())])),
+            Err(e) => self.notify_error(e),
+        }
+    }
+}
+
+/// Whether `picked` is the open document's file `source` (a new file does not exist yet, so
+/// its folder and name are compared then).
+fn is_source(picked: &std::path::Path, source: &Option<String>) -> bool {
+    let Some(src) = source else { return false };
+    if let (Ok(a), Ok(b)) = (std::fs::canonicalize(picked), std::fs::canonicalize(src)) {
+        return a == b;
+    }
+    let same_name = picked.file_name().is_some_and(|n| n.to_string_lossy() == src.as_str());
+    let same_folder = std::fs::canonicalize(src)
+        .ok()
+        .zip(picked.parent().map(std::path::Path::to_path_buf))
+        .is_some_and(|(s, parent)| s.parent().is_some_and(|p| p == parent));
+    same_name && same_folder
 }
 
 /// The batch's worker: read each file, hand the searchable copy to `write` (the output folder,
@@ -1251,13 +1305,18 @@ mod tests {
     }
 
     /// The dialog's "Editable text" output is honored: a run that promised an editable document
-    /// does not quietly write the invisible searchable layer — its result opens in the OCR
-    /// Verify screen, whose Accept produces the editable document. The result is fabricated,
-    /// so no models are needed.
+    /// does not quietly write the invisible searchable layer — it writes `<name>_ocr.pdf`, a new
+    /// document of visible text, and leaves the open one alone. The result is fabricated, so no
+    /// models are needed.
     #[test]
-    fn an_editable_output_run_opens_the_review_instead_of_applying() {
+    fn an_editable_output_run_writes_a_new_document_instead_of_applying() {
+        let dir = std::env::temp_dir().join(format!("pdfcraft-ocr-editable-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
         let mut app = app_with(scan());
+        app.set_option("language", "en").unwrap();
         app.run_inline = true;
+        app.export_dir_override = Some(dir.to_string_lossy().into_owned());
         let id = app.active_ids().unwrap().1;
         let word = pdfcraft_engine::ocr::PlacedWord {
             text: "scanned".into(),
@@ -1275,7 +1334,12 @@ mod tests {
         app.poll_ocr();
         assert!(app.ocr_run.is_none(), "the run is over");
         assert_eq!(app.session.get(id).unwrap().can_undo(), None, "no invisible layer was written");
-        assert!(app.ocr_verify.open, "the review opens, to accept as an editable document");
-        assert_eq!(app.ocr_verify.phase, crate::workflows::ocr_verify::Phase::ReviewReady);
+        let written = dir.join("doc_ocr.pdf");
+        let toast = app.toast.clone().map(|t| t.0).unwrap_or_default();
+        assert!(written.is_file() && toast.starts_with("Wrote"), "{toast}");
+        let mut check = Session::new();
+        let copy = check.open("doc_ocr.pdf", None, Arc::new(std::fs::read(&written).unwrap()), None).unwrap();
+        assert_eq!(check.get(copy).unwrap().info.pages.len(), 1, "one page per source page");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
