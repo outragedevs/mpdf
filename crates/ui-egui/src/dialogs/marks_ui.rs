@@ -160,6 +160,9 @@ impl MarksDraft {
     /// page whose backdrop was replaced shows none and the checkbox stays hidden, and a choice
     /// left off from an earlier dialog would hide the background again unseen.
     pub fn opened(&mut self, kind: MarkKind) {
+        // A check left from an earlier dialog says nothing in this one; its file is checked again
+        // when a dialog with a file source shows it.
+        self.forget_check();
         if kind == MarkKind::Background {
             self.bg.replace_backdrop = true;
         }
@@ -425,6 +428,13 @@ impl MarksDraft {
         }
         self.file = Some((name, bytes));
         true
+    }
+
+    /// The dialog closed: its worker, the file waiting for it and any answer not taken in yet go,
+    /// so nothing of them is said in another dialog. The chosen file stays, to be checked again.
+    pub(crate) fn forget_check(&mut self) {
+        self.file_pdf.checker = None;
+        self.file_pdf.current = None;
     }
 
     /// Give `bytes` to the worker, starting it if need be; `false` when it can't start.
@@ -839,8 +849,9 @@ fn step_preview(range: &PageRange, shown: usize, count: usize, forward: bool) ->
 /// The dialog for `kind`; returns (apply, cancel).
 pub(crate) fn body(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: &Tokens, kind: MarkKind) -> (bool, bool) {
     // A chosen file whose check found a removed image, or that couldn't be checked, is let go,
-    // saying so.
-    match app.marks_draft.begin_frame(ui.ctx()) {
+    // saying so. Header and footer have no file source: nothing about a file is said there.
+    let notice = if kind == MarkKind::HeaderFooter { None } else { app.marks_draft.begin_frame(ui.ctx()) };
+    match notice {
         Some(FileNotice::Refused(name)) => app.notify_removed_mark_source(&name),
         Some(FileNotice::Unchecked) => app.notify(unchecked_notice().to_owned()),
         None => {}
@@ -1523,6 +1534,21 @@ mod tests {
         assert!(d.file.is_none());
         assert!(d.file_pdf.checker.as_ref().is_some_and(|c| c.queue.slot.lock().unwrap().waiting.is_none()), "nothing waits");
         assert_eq!(std::sync::Arc::strong_count(&waiting), 1, "its bytes are let go");
+    }
+
+    /// Closing the dialog lets its worker and an answer not yet taken in go: the answer can't be
+    /// sent any more, and nothing waits to be said.
+    #[test]
+    fn a_closed_dialog_drops_its_check() {
+        let bytes = std::sync::Arc::new(b"GIF89a".to_vec());
+        let (tx, answers) = std::sync::mpsc::channel();
+        let checker = Checker { queue: std::sync::Arc::new(CheckQueue::default()), answers };
+        let file_pdf = FilePdf { checker: Some(checker), generation: 1, current: Some((bytes.clone(), 1, Check::Running)), ..FilePdf::default() };
+        let mut d = MarksDraft { use_file: true, file: Some(("logo.gif".into(), bytes)), file_pdf, ..MarksDraft::default() };
+        d.forget_check();
+        assert!(tx.send((1, Checked::Refused)).is_err(), "nobody takes the answer in");
+        assert!(d.file_pdf.checker.is_none() && d.file_pdf.current.is_none());
+        assert!(d.file.is_some(), "the file stays, to be checked again");
     }
 
     /// A PDF without pages has none to choose from: OK waits, and the dialog says to choose

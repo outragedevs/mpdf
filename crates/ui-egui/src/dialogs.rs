@@ -449,6 +449,10 @@ fn dialog_body(ui: &mut egui::Ui, app: &mut PdfCraftApp, dialog: Dialog, req: &m
             req.apply = go;
             req.marks_now = req.apply;
             req.close = req.apply || cancel;
+            if cancel {
+                // Nothing of a file check the dialog left behind is said later.
+                app.marks_draft.forget_check();
+            }
             return false;
         }
         Dialog::PageBoxes => {

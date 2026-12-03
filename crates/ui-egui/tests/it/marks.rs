@@ -669,3 +669,25 @@ fn page_range_from_one_to_one_selects_only_the_first_page() {
     assert_eq!(corner(&mut r, 0), vec![red, green, blue, 255], "page 1 has the background");
     assert_eq!(corner(&mut r, 1), vec![255, 255, 255, 255], "page 2 does not");
 }
+
+/// A watermark file still being checked when its dialog goes says nothing in the Header and
+/// Footer dialog opened next, which has no file source.
+#[test]
+fn a_file_check_left_by_a_closed_dialog_says_nothing_in_another() {
+    let mut h = harness();
+    h.state_mut().execute("edit.watermark");
+    h.run_steps(2);
+    h.state_mut().marks_draft.use_file = true;
+    // A GIF, which mPDF refuses; one frame starts its check.
+    h.state_mut().marks_draft.file = Some(("logo.gif".into(), std::sync::Arc::new(b"GIF89a\x01\x00\x01\x00".to_vec())));
+    h.run_steps(1);
+    h.state_mut().dialog = None;
+    h.state_mut().execute("edit.header_footer");
+    // Long enough for the check to have answered; a notice would show in one of these frames.
+    for _ in 0..20 {
+        h.run_steps(1);
+        assert!(h.state().toast.is_none(), "{:?}", h.state().toast);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(h.state().dialog, Some(Dialog::Marks(MarkKind::HeaderFooter)));
+}
