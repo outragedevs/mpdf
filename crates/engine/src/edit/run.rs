@@ -1228,10 +1228,18 @@ fn run_flatten(doc: &mut pdfcraft_cos::Document, comments: bool, fields: bool, c
         owner.get(&r).map_or_else(|| (BlockedAt::Object(r), format!("object {}", r.num)), |(f, n)| (BlockedAt::Object(*f), (*n).to_owned()))
     };
     // A form that asks viewers to draw its fields may store looks that don't show their values:
-    // a field with a value is not baked from them.
+    // a field with a value is not baked from them, nor a check box or radio button the viewer
+    // draws from its `/MK`, its own look or not, value or not.
     let need = pdfcraft_forms::need_appearances(doc);
-    let untrusted: std::collections::HashSet<pdfcraft_cos::ObjRef> =
-        read.iter().filter(|f| need && f.value_set).flat_map(|f| f.widgets.iter().map(|w| w.obj)).collect();
+    let described = |w: &pdfcraft_forms::Widget| {
+        doc.get(w.obj).as_dict().and_then(|d| d.get(b"MK").map(|mk| doc.resolve(mk))).is_some_and(|mk| mk.as_dict().is_some())
+    };
+    let button = |f: &pdfcraft_forms::Field| matches!(f.kind, pdfcraft_forms::FieldKind::CheckBox | pdfcraft_forms::FieldKind::Radio);
+    let untrusted: std::collections::HashSet<pdfcraft_cos::ObjRef> = read
+        .iter()
+        .filter(|_| need)
+        .flat_map(|f| f.widgets.iter().filter(move |w| f.value_set || (button(f) && described(w))).map(|w| w.obj))
+        .collect();
     // What only the reader sees, decided before anything changes: a value with no widget on a
     // page to show it, a field it can't read, a dynamic XFA form never laid out (without its
     // XFA only placeholders would remain, so it can't go).

@@ -5135,6 +5135,70 @@ fn flattening_says_what_is_left_besides_the_blockers_and_counts_fields_by_object
     assert!(fields.contains(&("entry 4 of the form's field list".to_string(), crate::FieldBlock::Left)), "{fields:?}");
 }
 
+/// A check box or radio button field goes only with a widget in its chosen state baked: a stale
+/// "on" widget doesn't stand for a choice that names an option on no page.
+#[test]
+fn a_radio_group_whose_choice_isnt_baked_keeps_the_form() {
+    let pdf = pdf_of(&[
+        "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [6 0 R] /DA (/Helv 0 Tf 0 g) /DR << /Font << /Helv 5 0 R >> >> >> >>".into(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 300 400] >>".into(),
+        "<< /Type /Page /Parent 2 0 R /Annots [7 0 R 8 0 R] >>".into(),
+        "<< /Length 0 >>\nstream\n\nendstream".into(),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".into(),
+        "<< /FT /Btn /Ff 49152 /T (lang) /V /de /Kids [7 0 R 8 0 R 9 0 R] >>".into(),
+        "<< /Type /Annot /Subtype /Widget /Parent 6 0 R /AS /en /Rect [20 360 180 380] /P 3 0 R /AP << /N << /en 10 0 R >> >> >>".into(),
+        "<< /Type /Annot /Subtype /Widget /Parent 6 0 R /AS /Off /Rect [20 330 180 350] /P 3 0 R /AP << /N << /fr 10 0 R >> >> >>".into(),
+        "<< /Type /Annot /Subtype /Widget /Parent 6 0 R /AS /de /Rect [20 300 180 320] /AP << /N << /de 10 0 R >> >> >>".into(),
+        shown_text("X"),
+    ]);
+    let mut s = Session::new().with_clock(|| 1_700_000_000);
+    let id = s.open("form.pdf", None, Arc::new(pdf), None).unwrap();
+    s.apply(id, Edit::Flatten { comments: false, fields: true }).unwrap();
+    let d = s.get(id).unwrap();
+    assert!(!d.dirty, "nothing changed");
+    assert_eq!(d.edit_notices, [EditNotice::FieldsNotFlattened { count: 1, fields: vec![("lang".into(), crate::FieldBlock::Unchosen)] }]);
+}
+
+/// An unchecked box with no Off look that the viewer draws a frame for (`/MK` border) would
+/// vanish from the page: it keeps the form.
+#[test]
+fn an_unchecked_box_the_viewer_frames_keeps_the_form() {
+    let pdf = flatten_form(
+        "",
+        "6 0 R 7 0 R",
+        &[
+            "<< /Type /Annot /Subtype /Widget /FT /Tx /T (name) /V (Ada) /Rect [20 360 180 380] /P 3 0 R /AP << /N 8 0 R >> >>",
+            "<< /Type /Annot /Subtype /Widget /FT /Btn /T (ok) /V /Off /AS /Off /MK << /BC [0 0 0] >> /Rect [20 300 35 315] /P 3 0 R /AP << /N << /Yes 4 0 R >> >> >>",
+            &shown_text("Ada"),
+        ],
+    );
+    let mut s = Session::new().with_clock(|| 1_700_000_000);
+    let id = s.open("form.pdf", None, Arc::new(pdf), None).unwrap();
+    s.apply(id, Edit::Flatten { comments: false, fields: true }).unwrap();
+    let d = s.get(id).unwrap();
+    assert!(!d.dirty, "nothing changed");
+    assert_eq!(d.edit_notices, [EditNotice::FieldsNotFlattened { count: 1, fields: vec![("ok".into(), crate::FieldBlock::NoAppearance)] }]);
+}
+
+/// Under `/NeedAppearances` the viewer draws a check box that describes its look in `/MK` from
+/// that, whatever it stores: unchecked or not, its stored look isn't what is shown.
+#[test]
+fn a_box_the_viewer_draws_from_its_mk_keeps_the_form() {
+    let pdf = flatten_form(
+        "/NeedAppearances true",
+        "6 0 R",
+        &[
+            "<< /Type /Annot /Subtype /Widget /FT /Btn /T (ok) /V /Off /AS /Off /MK << /BC [0 0 0] >> /Rect [20 300 35 315] /P 3 0 R /AP << /N << /Yes 4 0 R /Off 4 0 R >> >> >>",
+        ],
+    );
+    let mut s = Session::new().with_clock(|| 1_700_000_000);
+    let id = s.open("form.pdf", None, Arc::new(pdf), None).unwrap();
+    s.apply(id, Edit::Flatten { comments: false, fields: true }).unwrap();
+    let d = s.get(id).unwrap();
+    assert!(!d.dirty, "nothing changed");
+    assert_eq!(d.edit_notices, [EditNotice::FieldsNotFlattened { count: 1, fields: vec![("ok".into(), crate::FieldBlock::NeedAppearances)] }]);
+}
+
 /// A form that leaves its fields' looks to the viewer (`/NeedAppearances`) may store looks that
 /// don't show their values: one with a value keeps every field as it was, unbaked.
 #[test]
@@ -5262,10 +5326,9 @@ fn a_batch_that_changes_no_field_leaves_the_xfa_data_alone() {
     assert!(!xdp.contains("datasets"), "no XFA data written: {xdp}");
 }
 
-/// The result is checked, not only the steps: an unchecked box with no stored look (nothing to
-/// lose, but it would stay a widget) and an entry written into the form's field list itself
-/// would be left in the form, so no field is flattened, and each is said. Two widgets written
-/// into a page's annotations are two entries, each by its place.
+/// The result is checked, not only the steps: an entry written into the form's field list itself
+/// would be left in the form, so no field is flattened, and it is said. Two widgets written into
+/// a page's annotations are two entries, each by its place.
 #[test]
 fn flattening_checks_that_nothing_of_the_form_is_left() {
     let pdf = pdf_of(&[
@@ -5283,9 +5346,11 @@ fn flattening_checks_that_nothing_of_the_form_is_left() {
     s.apply(id, Edit::Flatten { comments: false, fields: true }).unwrap();
     let d = s.get(id).unwrap();
     assert!(!d.dirty, "nothing changed");
-    let [EditNotice::FieldsNotFlattened { fields, .. }] = d.edit_notices.as_slice() else { panic!("{:?}", d.edit_notices) };
-    assert!(fields.contains(&("ok".to_string(), crate::FieldBlock::Left)), "{fields:?}");
-    assert!(fields.contains(&("entry 3 of the form's field list".to_string(), crate::FieldBlock::Left)), "{fields:?}");
+    // The unchecked box shows nothing (no look, no frame): it would go with nothing lost.
+    assert_eq!(
+        d.edit_notices,
+        [EditNotice::FieldsNotFlattened { count: 1, fields: vec![("entry 3 of the form's field list".into(), crate::FieldBlock::Left)] }]
+    );
     // Two inline widgets on one page: two entries.
     let inline = |y: u32| format!("<< /Type /Annot /Subtype /Widget /FT /Tx /T (i{y}) /V (x) /Rect [20 {y} 180 {}] /AP << /N 6 0 R >> >>", y + 20);
     let pdf = pdf_of(&[

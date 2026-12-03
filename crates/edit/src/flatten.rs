@@ -57,28 +57,43 @@ fn appearance(doc: &Document, d: &Dict) -> Option<ObjRef> {
     }
 }
 
-/// Whether a widget's field has a value: its `/V`, or the nearest one inherited through `/Parent`
-/// (ISO 32000-2 §12.7.4.1). An empty string or array is no value. Past the depth limit the answer
-/// is yes: a value that wasn't checked must not be removed. With `off_is_none`, a button's Off
-/// (the name `/Off`) is no value either.
-fn has_value(doc: &Document, widget: &Dict, off_is_none: bool) -> bool {
+/// A widget's field's `/V`: its own, or the nearest one inherited through `/Parent` (ISO 32000-2
+/// §12.7.4.1); `Err` past the depth limit, where it wasn't checked.
+fn field_value(doc: &Document, widget: &Dict) -> Result<Option<Object>, ()> {
     let mut d = widget.clone();
     let mut seen = HashSet::new();
     for _ in 0..64 {
         if let Some(v) = d.get(b"V") {
-            return match &*doc.resolve(v) {
-                Object::Null => false,
-                Object::String(s) => !s.to_text().is_empty(),
-                Object::Array(a) => !a.is_empty(),
-                Object::Name(n) if off_is_none => n.as_slice() != b"Off",
-                _ => true,
-            };
+            return Ok(Some(doc.resolve(v).as_ref().clone()));
         }
-        let Some(parent) = d.reference(b"Parent").filter(|p| seen.insert(*p)) else { return false };
-        let Some(next) = doc.get(parent).as_dict().cloned() else { return false };
+        let Some(parent) = d.reference(b"Parent").filter(|p| seen.insert(*p)) else { return Ok(None) };
+        let Some(next) = doc.get(parent).as_dict().cloned() else { return Ok(None) };
         d = next;
     }
-    true
+    Err(())
+}
+
+/// Whether a widget's field has a value ([`field_value`]). An empty string or array is no value.
+/// Past the depth limit the answer is yes: a value that wasn't checked must not be removed. With
+/// `off_is_none`, a button's Off (the name `/Off`) is no value either.
+fn has_value(doc: &Document, widget: &Dict, off_is_none: bool) -> bool {
+    match field_value(doc, widget) {
+        Err(()) => true,
+        Ok(None | Some(Object::Null)) => false,
+        Ok(Some(Object::String(s))) => !s.to_text().is_empty(),
+        Ok(Some(Object::Array(a))) => !a.is_empty(),
+        Ok(Some(Object::Name(n))) if off_is_none => n.as_slice() != b"Off",
+        Ok(Some(_)) => true,
+    }
+}
+
+/// The state a check box's or radio button's field has chosen: its `/V` when that is a name other
+/// than Off.
+fn chosen_state(doc: &Document, widget: &Dict) -> Option<Vec<u8>> {
+    match field_value(doc, widget) {
+        Ok(Some(Object::Name(n))) if n.as_slice() != b"Off" => Some(n.as_slice().to_vec()),
+        _ => None,
+    }
 }
 
 /// Why a widget's stored look can't be baked, checked before anything is drawn: one that may not
@@ -92,12 +107,56 @@ fn look_blocker(widget: &Dict, entry: &Object, untrusted: &HashSet<ObjRef>, rect
         .or_else(|| rect.filter(|r| r[2] - r[0] < 1e-9 || r[3] - r[1] < 1e-9).map(|_| Blocker::NoAppearance))
 }
 
-/// Whether a check box or radio button widget is in its own Off state (`/AS /Off`) with its
-/// normal looks given by state (`/AP /N` a dictionary): it shows nothing when there is no Off look,
-/// by design (ISO 32000-2 §12.7.5.2.3), whatever its field's value.
-fn blank_off(doc: &Document, widget: &Dict) -> bool {
-    let normal = widget.get(b"AP").map(|ap| doc.resolve(ap)).and_then(|ap| ap.as_dict().and_then(|ap| ap.get(b"N").cloned()));
-    widget.name(b"AS") == Some(b"Off") && normal.is_some_and(|n| doc.resolve(&n).as_dict().is_some())
+/// Check box and radio button fields that have chosen a state (by field, in the order met), and
+/// those whose widget in that state was baked: a field goes only with its chosen state baked, or
+/// the choice would be lost with nothing (or the wrong state) on the page.
+#[derive(Default)]
+struct Choices {
+    fields: Vec<ObjRef>,
+    met: HashSet<ObjRef>,
+    baked: HashSet<ObjRef>,
+}
+
+impl Choices {
+    /// A widget of `field` was drawn (`drew`) or not.
+    fn note(&mut self, doc: &Document, widget: &Dict, field: Option<ObjRef>, drew: bool) {
+        let (Some(field), Some(state)) = (field, chosen_state(doc, widget)) else { return };
+        if self.met.insert(field) {
+            self.fields.push(field);
+        }
+        if drew && widget.name(b"AS") == Some(state.as_slice()) {
+            self.baked.insert(field);
+        }
+    }
+
+    /// The fields whose chosen state wasn't baked.
+    fn unbaked(self) -> impl Iterator<Item = Blocked> {
+        let baked = self.baked;
+        self.fields.into_iter().filter(move |f| !baked.contains(f)).map(|f| Blocked { at: BlockedAt::Object(f), why: Blocker::Unchosen })
+    }
+}
+
+/// Whether a widget that wasn't drawn would take something visible with it: in its Off state,
+/// the frame a viewer draws for it ([`draws_frame`]; without one it shows nothing); otherwise a
+/// value (an unchecked button's Off is none).
+fn lost_unbaked(doc: &Document, widget: &Dict) -> bool {
+    if widget.name(b"AS") == Some(b"Off") { draws_frame(doc, widget) } else { has_value(doc, widget, true) }
+}
+
+/// Whether a viewer draws something for a widget that has no appearance of its own: a background
+/// (`/MK /BG`) or a border colour (`/MK /BC`) with a border wider than nothing (`/BS /W`, else
+/// `/Border`, 1 by default), as it draws them when it makes the look (ISO 32000-2 Table 192).
+fn draws_frame(doc: &Document, widget: &Dict) -> bool {
+    let colour = |mk: &Dict, key: &[u8]| mk.get(key).map(|c| doc.resolve(c)).is_some_and(|c| c.as_array().is_some_and(|a| !a.is_empty()));
+    let Some(mk) = widget.get(b"MK").map(|mk| doc.resolve(mk)).and_then(|mk| mk.as_dict().cloned()) else { return false };
+    let width = widget
+        .get(b"BS")
+        .map(|bs| doc.resolve(bs))
+        .and_then(|bs| bs.as_dict().and_then(|bs| bs.get(b"W").cloned()))
+        .or_else(|| widget.get(b"Border").map(|b| doc.resolve(b)).and_then(|b| b.as_array().and_then(|a| a.get(2).cloned())))
+        .and_then(|w| doc.resolve(&w).as_f64())
+        .unwrap_or(1.0);
+    colour(&mk, b"BG") || (colour(&mk, b"BC") && width > 0.0)
 }
 
 /// Algorithm 8.1: the matrix that maps the form's bounding box onto the annotation rectangle.
@@ -360,7 +419,7 @@ pub enum Blocker {
     Left,
     /// Baking the fields was refused (a page whose content can't take what is drawn on top, say).
     Refused,
-    /// A button blank by design in its Off state whose field's chosen button wasn't baked with it.
+    /// A check box or radio button field whose chosen state wasn't baked from a widget in it.
     Unchosen,
 }
 
@@ -648,10 +707,7 @@ fn flatten_in(doc: &mut Document, pages: &[usize], which: Which, untrusted: Opti
     let mut drawn = 0;
     let mut blocked = Vec::new();
     let mut removed_widgets: HashSet<ObjRef> = HashSet::new();
-    // Checked: fields with a button in its on state baked, and buttons left blank by design in
-    // their Off state, by field, which go only with their field's chosen one (checked at the end).
-    let mut chosen: HashSet<ObjRef> = HashSet::new();
-    let mut waived: Vec<(ObjRef, BlockedAt)> = Vec::new();
+    let mut choices = Choices::default();
     for &i in pages {
         let page = all[i].clone();
         let annots_obj = page.dict.get(b"Annots").cloned();
@@ -749,24 +805,20 @@ fn flatten_in(doc: &mut Document, pages: &[usize], which: Which, untrusted: Opti
             // stream) shows nothing anywhere, so flattening still removes it, and so does one whose
             // field has no value: there is nothing to lose (#4017).
             // Checked, a widget not drawn blocks when it has a value (an unchecked button's Off
-            // is none): it would be lost with nothing in its place. One in its own Off state whose
-            // looks are by state shows nothing by design, as the viewer draws it (an Off state may
-            // go without an appearance): it goes, its field's value shown by another.
-            let field = d.reference(b"Parent").or(entry.as_ref());
-            if drew && check.is_some() && d.name(b"AS") != Some(b"Off") {
-                chosen.extend(field);
+            // is none): it would be lost with nothing in its place. One in its Off state shows
+            // nothing without an Off look, as the viewer draws it, unless the viewer draws it a
+            // frame: then it blocks too, and otherwise it goes. Its field's choice is checked at
+            // the end either way.
+            if check.is_some() {
+                choices.note(doc, d, d.reference(b"Parent").or(entry.as_ref()), drew);
             }
             if !drew {
-                let blank = check.is_some() && blank_off(doc, d);
-                let valued = check.is_some() && has_value(doc, d, true);
-                if valued && !blank {
+                let off = check.is_some() && d.name(b"AS") == Some(b"Off");
+                if check.is_some() && lost_unbaked(doc, d) {
                     block(Blocker::NoAppearance);
                     continue;
                 }
-                if let (true, Some(f), Some(r)) = (valued, field, entry.as_ref()) {
-                    waived.push((f, BlockedAt::Object(r)));
-                }
-                let keep = !blank && appearance(doc, d).is_none() && (!widget || has_value(doc, d, false));
+                let keep = !off && appearance(doc, d).is_none() && (!widget || has_value(doc, d, false));
                 if keep && let Some(r) = entry.as_ref() {
                     undrawn.insert(r);
                 }
@@ -844,9 +896,7 @@ fn flatten_in(doc: &mut Document, pages: &[usize], which: Which, untrusted: Opti
             .collect();
         prune_fields(doc, &removed_widgets, orphans.then_some(&on_page))?;
     }
-    // A button blank by design goes only with its field's chosen one baked: otherwise the choice
-    // would be lost with nothing on the page.
-    blocked.extend(waived.into_iter().filter(|(f, _)| !chosen.contains(f)).map(|(_, at)| Blocked { at, why: Blocker::Unchosen }));
+    blocked.extend(choices.unbaked());
     Ok((drawn, blocked))
 }
 
