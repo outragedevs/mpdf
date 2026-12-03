@@ -53,6 +53,7 @@ fn field(name: &str, page: usize, rect: [f64; 4]) -> FormField {
         options: Vec::new(),
         selected: Vec::new(),
         single_value_is_array: false,
+        value_set: false,
         da: String::new(),
         quadding: 0,
         tooltip: None,

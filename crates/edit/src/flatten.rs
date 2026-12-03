@@ -9,6 +9,9 @@
 //! comments take their pop-ups and replies with them; flattened widgets are removed from the
 //! form's field tree. An annotation whose appearance cannot be drawn is not flattened: it stays
 //! as it is, so no comment or field value is lost with nothing in its place.
+//!
+//! [`flatten_form`] flattens a form's fields all together or not at all, from the appearances
+//! the file stores: it never draws one of its own.
 
 use std::collections::{HashMap, HashSet};
 
@@ -56,8 +59,9 @@ fn appearance(doc: &Document, d: &Dict) -> Option<ObjRef> {
 
 /// Whether a widget's field has a value: its `/V`, or the nearest one inherited through `/Parent`
 /// (ISO 32000-2 §12.7.4.1). An empty string or array is no value. Past the depth limit the answer
-/// is yes: a value that wasn't checked must not be removed.
-fn has_value(doc: &Document, widget: &Dict) -> bool {
+/// is yes: a value that wasn't checked must not be removed. With `off_is_none`, a button's Off
+/// (the name `/Off`) is no value either.
+fn has_value(doc: &Document, widget: &Dict, off_is_none: bool) -> bool {
     let mut d = widget.clone();
     let mut seen = HashSet::new();
     for _ in 0..64 {
@@ -66,6 +70,7 @@ fn has_value(doc: &Document, widget: &Dict) -> bool {
                 Object::Null => false,
                 Object::String(s) => !s.to_text().is_empty(),
                 Object::Array(a) => !a.is_empty(),
+                Object::Name(n) if off_is_none => n.as_slice() != b"Off",
                 _ => true,
             };
         }
@@ -312,6 +317,81 @@ pub fn flatten(doc: &mut Document, pages: &[usize], comments: bool, fields: bool
     flatten_which(doc, pages, Which::Comments { comments, fields })
 }
 
+/// Why [`flatten_form`] can't bake a widget from its stored appearance, so it flattens no field.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Blocker {
+    /// It is hidden (Hidden or NoView): not on the page.
+    Hidden,
+    /// Its optional content can't be carried into the page content.
+    OptionalContent,
+    /// It has a value and no stored appearance that can be drawn in its place (none, none for its
+    /// state, no area, or one that can't be placed).
+    NoAppearance,
+    /// Its stored appearance shows `?` for a character its font can't draw.
+    Undrawn,
+    /// The form asks viewers to draw its fields (`/NeedAppearances`) and this one has a value:
+    /// its stored appearance may not show it.
+    NeedAppearances,
+    /// It is written into the page's `/Annots` itself, not as an object: no field can name it.
+    Inline,
+    /// It is on a page that wasn't chosen.
+    OutsidePages,
+}
+
+/// A widget that keeps [`flatten_form`] from flattening the form: the widget (none when written
+/// into `/Annots` itself), its page (0-based) and why.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Blocked {
+    pub widget: Option<ObjRef>,
+    pub page: usize,
+    pub why: Blocker,
+}
+
+/// What [`flatten_form`] did: how many annotations it drew into pages, whether it flattened the
+/// form's fields, and, when it didn't, the widgets that kept it from it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FormFlattened {
+    pub drawn: usize,
+    pub fields: bool,
+    pub blocked: Vec<Blocked>,
+}
+
+/// Flatten comments on `pages` and, with `fields`, the form's fields all together or not at all:
+/// every widget of the document must bake from its stored appearance (on a chosen page, shown,
+/// trusted: not in `untrusted`, not marked `?`), and then all are baked and the field tree goes as
+/// [`flatten`] takes it; otherwise no field changes and what blocked it is returned. With `hold`,
+/// the caller already knows the form can't go: the widgets are checked for the report only.
+pub fn flatten_form(
+    doc: &mut Document,
+    pages: &[usize],
+    comments: bool,
+    fields: bool,
+    untrusted: &HashSet<ObjRef>,
+    hold: bool,
+) -> Result<FormFlattened, EditError> {
+    if fields {
+        let mut work = doc.clone();
+        let (drawn, mut blocked) = flatten_in(&mut work, pages, Which::Comments { comments, fields: true }, Some(untrusted))?;
+        let all = page_list(doc);
+        for (i, page) in all.iter().enumerate().filter(|(i, _)| !pages.contains(i)) {
+            let list = page.dict.get(b"Annots").map(|a| doc.resolve(a)).and_then(|a| a.as_array().cloned()).unwrap_or_default();
+            for entry in &list {
+                if doc.resolve(entry).as_dict().is_some_and(|d| d.name(b"Subtype") == Some(b"Widget")) {
+                    blocked.push(Blocked { widget: entry.as_ref(), page: i, why: Blocker::OutsidePages });
+                }
+            }
+        }
+        if blocked.is_empty() && !hold {
+            *doc = work;
+            return Ok(FormFlattened { drawn, fields: true, blocked });
+        }
+        let drawn = if comments { flatten_which(doc, pages, Which::Comments { comments, fields: false })? } else { 0 };
+        return Ok(FormFlattened { drawn, fields: false, blocked });
+    }
+    let drawn = flatten_which(doc, pages, Which::Comments { comments, fields: false })?;
+    Ok(FormFlattened { drawn, fields: false, blocked: Vec::new() })
+}
+
 /// Bake Fill & Sign text, marks and signatures into `pages` and remove those annotations.
 /// Other comments, links and form fields stay. Returns how many appearances were drawn.
 /// Does not modify the document when nothing matches.
@@ -324,7 +404,8 @@ pub fn flatten_fill_sign(doc: &mut Document, pages: &[usize]) -> Result<usize, E
 /// (`pdfcraft_fonts::UNDRAWN_MARK`: a form field's value, a comment's text), or a comment without
 /// an appearance whose text the standard fonts can't draw. Its page (0-based), whether it is a
 /// form field, and the character.
-fn undrawn_on(doc: &Document, all: &[pdfcraft_model::Page], pages: &[usize], which: Which) -> Option<(usize, bool, char)> {
+/// With `widgets` false, widgets are left out: [`flatten_form`] reports a marked one.
+fn undrawn_on(doc: &Document, all: &[pdfcraft_model::Page], pages: &[usize], which: Which, widgets: bool) -> Option<(usize, bool, char)> {
     for &i in pages {
         let list = all.get(i)?.dict.get(b"Annots").map(|a| doc.resolve(a)).and_then(|a| a.as_array().cloned()).unwrap_or_default();
         let usable_properties = properties(doc, &all[i].dict).is_some();
@@ -340,6 +421,9 @@ fn undrawn_on(doc: &Document, all: &[pdfcraft_model::Page], pages: &[usize], whi
                 continue;
             }
             let widget = d.name(b"Subtype") == Some(b"Widget");
+            if widget && !widgets {
+                continue;
+            }
             let drawn = pdfcraft_fonts::undrawn_mark(&d);
             let would_draw = || (!widget && appearance(doc, &d).is_none()).then(|| pdfcraft_annot::appearance::undrawable_text(&d)).flatten();
             if let Some(c) = drawn.or_else(|| would_draw().map(|(_, c)| c)) {
@@ -421,7 +505,7 @@ fn take_threads(
 /// success, so a page refused part way leaves the pages before it as they were.
 fn flatten_which(doc: &mut Document, pages: &[usize], which: Which) -> Result<usize, EditError> {
     let mut work = doc.clone();
-    let drawn = flatten_in(&mut work, pages, which)?;
+    let (drawn, _) = flatten_in(&mut work, pages, which, None)?;
     *doc = work;
     Ok(drawn)
 }
@@ -439,12 +523,16 @@ fn refreshed(doc: &Document, page: &pdfcraft_model::Page) -> pdfcraft_model::Pag
     pdfcraft_model::Page { obj: page.obj, dict }
 }
 
-fn flatten_in(doc: &mut Document, pages: &[usize], which: Which) -> Result<usize, EditError> {
+/// Flatten into `doc` (a copy: on an error the caller drops it). With `untrusted`
+/// ([`flatten_form`]), a widget that can't be baked from its stored appearance is kept and
+/// returned, with why; the field tree then loses every field on no page too, as all widgets were
+/// baked if nothing blocked.
+fn flatten_in(doc: &mut Document, pages: &[usize], which: Which, untrusted: Option<&HashSet<ObjRef>>) -> Result<(usize, Vec<Blocked>), EditError> {
     let all = page_list(doc);
     check(pages, all.len())?;
     // `?` in an appearance can still be fixed (a field's value, a comment's text are stored as
     // typed, and other viewers redraw form fields); flattened, it would be the page for good.
-    if let Some((i, widget, c)) = undrawn_on(doc, &all, pages, which) {
+    if let Some((i, widget, c)) = undrawn_on(doc, &all, pages, which, untrusted.is_none()) {
         return Err(EditError::Invalid(format!(
             "can't flatten {} on page {}: it shows ? in place of \"{}\" (U+{:04X}), which its font can't draw, and flattening would make that permanent (nothing was flattened); change or remove that text first",
             if widget { "a form field" } else { "a comment" },
@@ -454,6 +542,7 @@ fn flatten_in(doc: &mut Document, pages: &[usize], which: Which) -> Result<usize
         )));
     }
     let mut drawn = 0;
+    let mut blocked = Vec::new();
     let mut removed_widgets: HashSet<ObjRef> = HashSet::new();
     for &i in pages {
         let page = all[i].clone();
@@ -487,7 +576,18 @@ fn flatten_in(doc: &mut Document, pages: &[usize], which: Which) -> Result<usize
             let Some(d) = obj.as_dict() else { continue };
             let subtype = d.name(b"Subtype").unwrap_or_default();
             let widget = subtype == b"Widget";
+            let check = untrusted.filter(|_| widget && selected(doc, d, which));
+            if check.is_some() && entry.as_ref().is_none() {
+                blocked.push(Blocked { widget: None, page: i, why: Blocker::Inline });
+                continue;
+            }
+            let mut block = |why| {
+                if check.is_some() {
+                    blocked.push(Blocked { widget: entry.as_ref(), page: i, why });
+                }
+            };
             if retained.contains(k, entry) || !transferable(doc, d, existing_properties.is_some()) {
+                block(Blocker::OptionalContent);
                 retained.insert(k, entry);
                 continue;
             }
@@ -497,17 +597,36 @@ fn flatten_in(doc: &mut Document, pages: &[usize], which: Which) -> Result<usize
             let flags = d.get(b"F").and_then(|f| doc.resolve(f).as_int()).unwrap_or(0);
             // Not on the page, so not drawn into it; a reply goes with its comment (below).
             if flags & (HIDDEN | NO_VIEW) != 0 || is_reply(doc, d) {
+                block(Blocker::Hidden);
                 continue;
             }
             let rect = nums(doc, d.get(b"Rect")).filter(|r| r.len() == 4).map(|r| [r[0].min(r[2]), r[1].min(r[3]), r[0].max(r[2]), r[1].max(r[3])]);
+            // Checked before anything is drawn: a stored look that may not show the value, one
+            // with `?` in it, or one with no area to show it in.
+            if let Some(untrusted) = check {
+                let why = entry
+                    .as_ref()
+                    .filter(|r| untrusted.contains(r))
+                    .map(|_| Blocker::NeedAppearances)
+                    .or_else(|| pdfcraft_fonts::undrawn_mark(d).map(|_| Blocker::Undrawn))
+                    .or_else(|| rect.filter(|r| r[2] - r[0] < 1e-9 || r[3] - r[1] < 1e-9).map(|_| Blocker::NoAppearance));
+                if let Some(why) = why {
+                    block(why);
+                    continue;
+                }
+            }
             let mut drew = false;
             if let (Some(ap), Some(rect)) = (appearance(doc, d), rect) {
                 let form = doc.get(ap).as_dict().cloned().unwrap_or_default();
                 if let Some(m) = placement(doc, &form, rect) {
                     let m = if flags & NO_ROTATE != 0 { upright(m, rotation, rect) } else { m };
                     if let Some(membership) = d.get(b"OC") {
-                        let Some(existing) = existing_properties.as_ref() else { continue };
+                        let Some(existing) = existing_properties.as_ref() else {
+                            block(Blocker::OptionalContent);
+                            continue;
+                        };
                         let Some(name) = property_name(existing, &added_properties, &mut property_n) else {
+                            block(Blocker::OptionalContent);
                             retained.insert(k, entry);
                             continue;
                         };
@@ -531,8 +650,14 @@ fn flatten_in(doc: &mut Document, pages: &[usize], which: Which) -> Result<usize
             // with nothing in its place (#1794). One whose appearance draws nothing (an empty
             // stream) shows nothing anywhere, so flattening still removes it, and so does one whose
             // field has no value: there is nothing to lose (#4017).
+            // Checked, a widget not drawn blocks when it has a value (an unchecked button's Off
+            // is none): it would be lost with nothing in its place.
             if !drew {
-                let keep = appearance(doc, d).is_none() && (!widget || has_value(doc, d));
+                if check.is_some() && has_value(doc, d, true) {
+                    block(Blocker::NoAppearance);
+                    continue;
+                }
+                let keep = appearance(doc, d).is_none() && (!widget || has_value(doc, d, false));
                 if keep && let Some(r) = entry.as_ref() {
                     undrawn.insert(r);
                 }
@@ -600,7 +725,7 @@ fn flatten_in(doc: &mut Document, pages: &[usize], which: Which) -> Result<usize
     }
     // A field whose widgets are on no page has nothing to draw, but flattening every field of the
     // document must still take it out of the form, or other software keeps seeing one (#1470).
-    let orphans = matches!(which, Which::Comments { fields: true, .. }) && (0..all.len()).all(|i| pages.contains(&i));
+    let orphans = matches!(which, Which::Comments { fields: true, .. }) && (untrusted.is_some() || (0..all.len()).all(|i| pages.contains(&i)));
     if !removed_widgets.is_empty() || orphans {
         let on_page: HashSet<ObjRef> = page_list(doc)
             .iter()
@@ -610,7 +735,7 @@ fn flatten_in(doc: &mut Document, pages: &[usize], which: Which) -> Result<usize
             .collect();
         prune_fields(doc, &removed_widgets, orphans.then_some(&on_page))?;
     }
-    Ok(drawn)
+    Ok((drawn, blocked))
 }
 
 #[cfg(test)]

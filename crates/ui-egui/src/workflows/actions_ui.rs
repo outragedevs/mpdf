@@ -20,6 +20,9 @@ pub struct Wizard {
     pub editing: Option<(Option<String>, Action)>,
     /// The step the "Add" menu adds.
     pub add: usize,
+    /// What the steps of the last run said about each file ("file: step: note"), shown in the
+    /// wizard until the next run: the toast only counts them.
+    pub notes: Vec<String>,
 }
 
 /// Progress of a run: files done, total, and the summary once finished.
@@ -28,6 +31,8 @@ pub struct RunProgress {
     pub done: usize,
     pub total: usize,
     pub message: Option<String>,
+    /// The run's notes, for [`Wizard::notes`].
+    pub notes: Vec<String>,
 }
 
 /// Keep each desktop result, including when input basenames repeat or an earlier run already
@@ -94,6 +99,7 @@ impl PdfCraftApp {
             self.notify_tr("An action is already running");
             return;
         }
+        self.wizard.notes.clear();
         let progress = Arc::new(Mutex::new(RunProgress { total: files.len(), ..Default::default() }));
         let p = progress.clone();
         // The summary is written on the worker thread: draw it in the UI's language.
@@ -102,7 +108,7 @@ impl PdfCraftApp {
         let javascript = self.session.javascript();
         let work = move || {
             crate::i18n::set_current(lang);
-            let (mut ok, mut failed) = (0, Vec::new());
+            let (mut ok, mut failed, mut notes, mut warned) = (0, Vec::new(), Vec::new(), 0usize);
             for (i, (name, bytes)) in files.into_iter().enumerate() {
                 if let Ok(mut s) = p.lock() {
                     s.done = i;
@@ -112,6 +118,11 @@ impl PdfCraftApp {
                     write_result(&dir, &name, &r.bytes).map_err(|e| e.to_string())?;
                     #[cfg(target_arch = "wasm32")]
                     crate::editing::download(&name, &r.bytes)?;
+                    // What a step had to say about this file during the run (form fields a flatten
+                    // left, say): a later step may have changed that, so it is a step's note, not a
+                    // claim about the file written.
+                    notes.extend(r.notices.iter().map(|(step, n)| format!("{name}: {}: {}", tl!(step.label()), crate::editing::notice_message(n))));
+                    warned += usize::from(!r.notices.is_empty());
                     Ok(())
                 });
                 match r {
@@ -125,9 +136,15 @@ impl PdfCraftApp {
             if !failed.is_empty() {
                 msg.push_str(&crate::i18n::fmt(tl!("; failed: {list}"), &[("list", &failed.join("; "))]));
             }
+            match warned {
+                0 => {}
+                1 => msg.push_str(tl!("; 1 file had warnings (see the Action Wizard)")),
+                n => msg.push_str(&crate::i18n::fmt(tl!("; {n} files had warnings (see the Action Wizard)"), &[("n", &n.to_string())])),
+            }
             if let Ok(mut s) = p.lock() {
                 s.done = s.total;
                 s.message = Some(msg);
+                s.notes = notes;
             }
         };
         #[cfg(not(target_arch = "wasm32"))]
@@ -145,10 +162,11 @@ impl PdfCraftApp {
     /// Show the running action's progress, and its summary when done.
     pub(crate) fn poll_action(&mut self) {
         let Some(p) = self.action_run.clone() else { return };
-        let state = p.lock().ok().map(|mut s| s.message.take().ok_or((s.done, s.total)));
+        let state = p.lock().ok().map(|mut s| s.message.take().map(|m| (m, std::mem::take(&mut s.notes))).ok_or((s.done, s.total)));
         match state {
-            Some(Ok(m)) => {
+            Some(Ok((m, notes))) => {
                 self.action_run = None;
+                self.wizard.notes = notes;
                 self.notify(m);
             }
             Some(Err((done, total))) => {
@@ -275,6 +293,16 @@ pub(crate) fn body(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: &Tokens) -> bool
             }
         });
     });
+    // What the last run's steps said about its files, each by file and step, until the next run.
+    if !app.wizard.notes.is_empty() {
+        ui.add_space(8.0);
+        ui.label(egui::RichText::new(tl!("Notes from the last run")).font(theme::semibold(13.0)));
+        egui::ScrollArea::vertical().id_salt("action-run-notes").max_height(140.0).show(ui, |ui| {
+            for note in &app.wizard.notes {
+                ui.label(note);
+            }
+        });
+    }
     ui.add_space(10.0);
     let selected_custom = app.wizard.selected.as_ref().and_then(|n| app.custom_actions.iter().position(|a| &a.name == n));
     let mut close = false;

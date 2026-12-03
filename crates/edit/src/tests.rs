@@ -805,6 +805,35 @@ fn flattening_keeps_a_widget_whose_value_is_past_the_parent_limit() {
     assert_eq!(annots, Some(1), "the widget stays");
 }
 
+/// A form's fields are flattened all together or not at all: a widget on a page that wasn't
+/// chosen keeps every field as it was (and is returned, with why); choosing every page, all are
+/// baked and the field tree goes.
+#[test]
+fn flattening_a_form_needs_every_widget_on_the_chosen_pages() {
+    let page = stream("", " ");
+    let mut doc = build(&[
+        "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [6 0 R 7 0 R] >> >>",
+        "<< /Type /Pages /Kids [3 0 R 5 0 R] /Count 2 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << >> /Contents 4 0 R /Annots [6 0 R] >>",
+        &page,
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << >> /Contents 4 0 R /Annots [7 0 R] >>",
+        "<< /Type /Annot /Subtype /Widget /FT /Tx /T (a) /V (x) /Rect [10 10 150 40] /AP << /N 8 0 R >> >>",
+        "<< /Type /Annot /Subtype /Widget /FT /Tx /T (b) /V (y) /Rect [10 10 150 40] /AP << /N 8 0 R >> >>",
+        &stream("/Type /XObject /Subtype /Form /BBox [0 0 140 30]", "0 0 m 10 10 l S"),
+    ]);
+    let before = doc.clone();
+    let none = std::collections::HashSet::new();
+    let done = flatten_form(&mut doc, &[0], true, true, &none, false).unwrap();
+    let blocked = vec![Blocked { widget: Some(ObjRef::new(7, 0)), page: 1, why: Blocker::OutsidePages }];
+    assert_eq!(done, FormFlattened { drawn: 0, fields: false, blocked });
+    assert_eq!(doc.modified_objects(), before.modified_objects(), "nothing changed");
+    let done = flatten_form(&mut doc, &[0, 1], true, true, &none, false).unwrap();
+    assert_eq!(done, FormFlattened { drawn: 2, fields: true, blocked: vec![] });
+    let form = doc.get(ObjRef::new(1, 0)).as_dict().and_then(|c| c.get(b"AcroForm").cloned()).unwrap();
+    let fields = doc.resolve(&form).as_dict().and_then(|f| f.get(b"Fields").cloned()).unwrap();
+    assert_eq!(fields.as_array().map(|a| a.len()), Some(0), "the field tree is empty");
+}
+
 /// #1794, #5631: a reply this builder cannot draw goes with the comment it replies to, as its
 /// pop-up does. A reply of type R is not shown on the page (ISO 32000-2 Table 172), so it has no
 /// ink of its own to keep; before #5631 it stayed, the orphan of a comment that was gone. (A

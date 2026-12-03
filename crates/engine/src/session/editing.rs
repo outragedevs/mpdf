@@ -306,8 +306,13 @@ impl Session {
         // every calculation (and a reset recalculates). They read the data, so it is brought up
         // to date first. The fields whose exit scripts ran are noted once the edit is kept.
         let mut exited: Vec<String> = Vec::new();
+        // A flatten that changed no field (only comments, or none of the form's fields) leaves the
+        // XFA data as it was: writing it would be a change nobody made.
+        let form_edit = is_xfa
+            && matches!(scope_of(&edit), Scope::Form | Scope::Full | Scope::Content)
+            && !(matches!(edit, Edit::Flatten { .. }) && cx.fields_unchanged);
         if let Some(tpl) = cx.xfa.clone() {
-            if is_xfa && matches!(scope_of(&edit), Scope::Form | Scope::Full | Scope::Content) {
+            if form_edit {
                 let datasets = &mut cx.xfa_datasets;
                 let notes = guard(|| xfa_sync_datasets(&mut next, Some(&tpl), datasets))
                     .unwrap_or_else(|m| Err(format!("writing the XFA data failed unexpectedly ({m})")))
@@ -353,7 +358,7 @@ impl Session {
         }
         // XFA forms keep their values in the datasets packet too, for Adobe's viewers.
         let mut xfa_notes = Vec::new();
-        if is_xfa && matches!(scope_of(&edit), Scope::Form | Scope::Full | Scope::Content) {
+        if form_edit {
             let (tpl, datasets) = (cx.xfa.as_deref(), &mut cx.xfa_datasets);
             xfa_notes = guard(|| xfa_sync_datasets(&mut next, tpl, datasets))
                 .unwrap_or_else(|m| Err(format!("writing the XFA data failed unexpectedly ({m})")))
@@ -395,6 +400,9 @@ impl Session {
         notices.extend(cx.redaction_elsewhere.filter(|e| e.total() > 0 || e.unsearched).map(EditNotice::RedactionElsewhere));
         if cx.redaction_identification != pdfcraft_redact::Identification::default() {
             notices.push(EditNotice::RedactionIdentification(cx.redaction_identification));
+        }
+        if let Some((count, fields)) = cx.fields_not_flattened.take() {
+            notices.push(EditNotice::FieldsNotFlattened { count, fields });
         }
         if changed {
             Self::record_edit(doc, next, &edit, label, scope, &cx)?;

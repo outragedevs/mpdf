@@ -258,6 +258,11 @@ pub(crate) struct EditCtx {
     pub(crate) xfa_ran_away: bool,
     /// An XFA enter or exit event whose scripts changed nothing: no edit to keep.
     pub(crate) xfa_unchanged: bool,
+    /// Form fields that kept a flatten from flattening the form (how many, and the first few by
+    /// name with why), for the edit's notices.
+    pub(crate) fields_not_flattened: Option<(usize, Vec<(String, crate::FieldBlock)>)>,
+    /// A flatten changed no field: nothing for the XFA data to follow.
+    pub(crate) fields_unchanged: bool,
     /// What the XFA scripts' time limits are multiplied by ([`Session::with_xfa_time_scale`]).
     pub(crate) xfa_time_scale: u32,
     /// The edit took the XFA out of the form: what went with it, for the document's warnings.
@@ -330,6 +335,8 @@ impl EditCtx {
             xfa_datasets: None,
             xfa_ran_away: false,
             xfa_unchanged: false,
+            fields_not_flattened: None,
+            fields_unchanged: false,
             xfa_time_scale: 1,
             xfa_removed: Vec::new(),
             pages: 0,
@@ -1128,19 +1135,7 @@ pub(crate) fn run_edit(doc: &mut pdfcraft_cos::Document, edit: &Edit, cx: &mut E
         Edit::Sanitize => {
             pdfcraft_redact::sanitize::sanitize(doc)?;
         }
-        Edit::Flatten { comments, fields } => {
-            // An XFA form's fields baked into the pages: the XFA goes too, or Adobe's viewers
-            // would lay the form out again from its template over the baked pages. A dynamic
-            // form that was never laid out keeps its XFA: without it only placeholders remain.
-            let shape = (*fields).then(|| pdfcraft_xfa::xfa_shape(doc)).flatten();
-            let n = pdfcraft_model::pages(doc).len();
-            pdfcraft_edit::flatten(doc, &(0..n).collect::<Vec<_>>(), *comments, *fields)?;
-            match shape {
-                Some(shape) if shape.strippable() => strip_xfa(doc, cx)?,
-                Some(_) => cx.xfa_removed.push("The XFA was kept: this dynamic form was not laid out, so its fields were not baked in".into()),
-                None => {}
-            }
-        }
+        Edit::Flatten { comments, fields } => run_flatten(doc, *comments, *fields, cx)?,
         Edit::XfaToStatic => {
             let Some(shape) = pdfcraft_xfa::xfa_shape(doc) else {
                 return Err(EditError::Invalid("this document is not an XFA form".into()));
@@ -1186,6 +1181,89 @@ pub(crate) fn run_edit(doc: &mut pdfcraft_cos::Document, edit: &Edit, cx: &mut E
             doc.remove_encryption();
         }
         Edit::Batch { edits, .. } => run_batch(doc, edits, cx)?,
+    }
+    Ok(())
+}
+
+/// Entries of the form's field tree the form reader doesn't read as a field or a widget (of a type
+/// it doesn't know, say): whether flattening may take them can't be told. One walk, each node
+/// once, depth bounded.
+fn unread_fields(doc: &pdfcraft_cos::Document, read: &[pdfcraft_forms::Field]) -> Vec<pdfcraft_cos::ObjRef> {
+    let known: std::collections::HashSet<pdfcraft_cos::ObjRef> =
+        read.iter().flat_map(|f| f.widgets.iter().map(|w| w.obj).chain(std::iter::once(f.obj))).collect();
+    let Some(root) = doc.root() else { return Vec::new() };
+    let Some(form) = doc.get(root).as_dict().and_then(|c| c.get(b"AcroForm").cloned()) else { return Vec::new() };
+    let Some(top) = doc.resolve(&form).as_dict().and_then(|f| f.get(b"Fields").cloned()) else { return Vec::new() };
+    let mut stack: Vec<(pdfcraft_cos::Object, usize)> =
+        doc.resolve(&top).as_array().map(|a| a.iter().map(|o| (o.clone(), 0)).collect()).unwrap_or_default();
+    let (mut seen, mut unread) = (std::collections::HashSet::new(), Vec::new());
+    while let Some((node, depth)) = stack.pop() {
+        let Some(r) = node.as_ref().filter(|r| depth <= 64 && seen.insert(*r)) else { continue };
+        let Some(d) = doc.get(r).as_dict().cloned() else { continue };
+        match d.get(b"Kids").map(|k| doc.resolve(k)).and_then(|k| k.as_array().cloned()).filter(|k| !k.is_empty()) {
+            Some(kids) => stack.extend(kids.into_iter().map(|k| (k, depth + 1))),
+            None if !known.contains(&r) => unread.push(r),
+            None => {}
+        }
+    }
+    unread
+}
+
+/// Flatten comments and/or form fields on every page ([`Edit::Flatten`]). A form's fields go all
+/// together or not at all, from the looks the file stores: when one can't, none does, and which
+/// and why is said.
+fn run_flatten(doc: &mut pdfcraft_cos::Document, comments: bool, fields: bool, cx: &mut EditCtx) -> Result<(), EditError> {
+    use crate::FieldBlock;
+    // An XFA form's fields baked into the pages: the XFA goes too, or Adobe's viewers
+    // would lay the form out again from its template over the baked pages. A dynamic
+    // form that was never laid out keeps its XFA: without it only placeholders remain.
+    let shape = fields.then(|| pdfcraft_xfa::xfa_shape(doc)).flatten();
+    let n = pdfcraft_model::pages(doc).len();
+    let read = if fields { pdfcraft_forms::fields(doc) } else { Vec::new() };
+    // A form that asks viewers to draw its fields may store looks that don't show their values:
+    // a field with a value is not baked from them.
+    let need = pdfcraft_forms::need_appearances(doc);
+    let untrusted: std::collections::HashSet<pdfcraft_cos::ObjRef> =
+        read.iter().filter(|f| need && f.value_set).flat_map(|f| f.widgets.iter().map(|w| w.obj)).collect();
+    // What only the reader sees: a value with no widget on a page to show it, a field it can't read.
+    let mut blocked: Vec<(pdfcraft_cos::ObjRef, FieldBlock)> =
+        read.iter().filter(|f| f.value_set && f.widgets.iter().all(|w| w.page.is_none())).map(|f| (f.obj, FieldBlock::NoWidget)).collect();
+    if fields {
+        blocked.extend(unread_fields(doc, &read).into_iter().map(|r| (r, FieldBlock::Unknown)));
+    }
+    let pages: Vec<usize> = (0..n).collect();
+    let done = pdfcraft_edit::flatten_form(doc, &pages, comments, fields, &untrusted, !blocked.is_empty())?;
+    // No field changed: the session leaves the XFA data alone too.
+    cx.fields_unchanged = !done.fields;
+    if fields && !done.fields {
+        let names: std::collections::HashMap<pdfcraft_cos::ObjRef, &str> =
+            read.iter().flat_map(|f| f.widgets.iter().map(|w| w.obj).chain(std::iter::once(f.obj)).map(move |r| (r, f.name.as_str()))).collect();
+        let name = |r: pdfcraft_cos::ObjRef| names.get(&r).map_or_else(|| format!("object {}", r.num), |n| (*n).to_owned());
+        let widgets = done.blocked.iter().map(|b| {
+            let why = match b.why {
+                pdfcraft_edit::Blocker::Hidden => FieldBlock::Hidden,
+                pdfcraft_edit::Blocker::OptionalContent => FieldBlock::OptionalContent,
+                pdfcraft_edit::Blocker::NoAppearance => FieldBlock::NoAppearance,
+                pdfcraft_edit::Blocker::Undrawn => FieldBlock::Undrawn,
+                pdfcraft_edit::Blocker::NeedAppearances => FieldBlock::NeedAppearances,
+                pdfcraft_edit::Blocker::Inline => FieldBlock::Inline,
+                pdfcraft_edit::Blocker::OutsidePages => FieldBlock::OutsidePages,
+            };
+            (b.widget.map_or_else(|| format!("a widget on page {}", b.page.saturating_add(1)), name), why)
+        });
+        let mut said = std::collections::HashSet::new();
+        let mut listed: Vec<(String, FieldBlock)> =
+            widgets.chain(blocked.iter().map(|&(r, why)| (name(r), why))).filter(|(n, _)| said.insert(n.clone())).collect();
+        let count = listed.len();
+        listed.truncate(crate::FIELDS_LISTED);
+        cx.fields_not_flattened = Some((count, listed));
+    }
+    if done.fields {
+        match shape {
+            Some(shape) if shape.strippable() => strip_xfa(doc, cx)?,
+            Some(_) => cx.xfa_removed.push("The XFA was kept: this dynamic form was not laid out, so its fields were not baked in".into()),
+            None => {}
+        }
     }
     Ok(())
 }

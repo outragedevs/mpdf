@@ -702,6 +702,17 @@ const LOCAL_DE: &[(&str, &str)] = &[
         "Pages {pages} changed after an image was put behind their text, so their own white backdrops stay off. They look the same on white paper.",
         "Die Seiten {pages} wurden geändert, nachdem ein Bild hinter den Text gelegt wurde; ihre eigenen weißen Hintergründe bleiben deshalb aus. Auf weißem Papier sehen sie gleich aus.",
     ),
+    (
+        "The form fields were not flattened: the field {names} can't be baked into the page as the file stores it.",
+        "Die Formularfelder wurden nicht reduziert: Das Feld {names} lässt sich nicht so in die Seite übernehmen, wie die Datei es speichert.",
+    ),
+    (
+        "The form fields were not flattened: {count} fields can't be baked into the page as the file stores them: {names}.",
+        "Die Formularfelder wurden nicht reduziert: {count} Felder lassen sich nicht so in die Seite übernehmen, wie die Datei sie speichert: {names}.",
+    ),
+    ("; 1 file had warnings (see the Action Wizard)", "; 1 Datei mit Hinweisen (siehe Aktionsassistent)"),
+    ("; {n} files had warnings (see the Action Wizard)", "; {n} Dateien mit Hinweisen (siehe Aktionsassistent)"),
+    ("Notes from the last run", "Hinweise aus dem letzten Lauf"),
     ("Earlier output was left out to keep the console small.", "Ältere Ausgaben wurden ausgelassen, damit die Konsole klein bleibt."),
     (
         "Couldn't rename {name}: the same file is open in another tab. Close that tab, then rename.",

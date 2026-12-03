@@ -292,15 +292,7 @@ impl PdfCraftApp {
                 // (the Apply redactions dialog then says it after its count): said, not silent.
                 // Before the scripts' output, so an alert they raise still shows.
                 if let Some(n) = self.session.get(id).and_then(|d| d.edit_notices.first()).cloned() {
-                    self.notify(match &n {
-                        pdfcraft_engine::EditNotice::Undrawn(t) => crate::content_ui::undrawn_message(t),
-                        pdfcraft_engine::EditNotice::BackdropsLeftOff { pages } => crate::marks_ui::backdrops_left_off_message(pages),
-                        pdfcraft_engine::EditNotice::ImageBackdropsLeftOff { pages } => crate::marks_ui::image_backdrops_left_off_message(pages),
-                        pdfcraft_engine::EditNotice::RedactionElsewhere(e) => crate::dialogs::still_holding_note(e).unwrap_or_else(|| n.to_string()),
-                        pdfcraft_engine::EditNotice::RedactionIdentification(id) => {
-                            crate::dialogs::identification_note(id).unwrap_or_else(|| n.to_string())
-                        }
-                    });
+                    self.notify(notice_message(&n));
                 }
                 let out = self.session.take_js_output(id);
                 // A field's scripts may have turned layers.
@@ -1943,4 +1935,31 @@ mod attention_tests {
         assert_eq!(app.close_request, Some(CloseRequest::Tab(c)), "the newer question stands");
         assert!(attend(&mut app, &ctx, false).is_empty(), "the user has seen it");
     }
+}
+
+/// What the app says of an edit's notice, in the interface's language where it has its own words.
+pub(crate) fn notice_message(n: &pdfcraft_engine::EditNotice) -> String {
+    match n {
+        pdfcraft_engine::EditNotice::Undrawn(t) => crate::content_ui::undrawn_message(t),
+        pdfcraft_engine::EditNotice::BackdropsLeftOff { pages } => crate::marks_ui::backdrops_left_off_message(pages),
+        pdfcraft_engine::EditNotice::ImageBackdropsLeftOff { pages } => crate::marks_ui::image_backdrops_left_off_message(pages),
+        pdfcraft_engine::EditNotice::RedactionElsewhere(e) => crate::dialogs::still_holding_note(e).unwrap_or_else(|| n.to_string()),
+        pdfcraft_engine::EditNotice::RedactionIdentification(id) => crate::dialogs::identification_note(id).unwrap_or_else(|| n.to_string()),
+        pdfcraft_engine::EditNotice::FieldsNotFlattened { count, fields } => fields_not_flattened_message(*count, fields),
+    }
+}
+
+/// What the app says when flattening left the form's fields as they were: how many fields kept
+/// it from it, and the first few by name. Why each is in the tools' report.
+pub(crate) fn fields_not_flattened_message(count: usize, fields: &[(String, pdfcraft_engine::FieldBlock)]) -> String {
+    let mut names: Vec<&str> = fields.iter().map(|(name, _)| name.as_str()).collect();
+    if count > names.len() {
+        names.push("…");
+    }
+    let template = if count == 1 {
+        tl!("The form fields were not flattened: the field {names} can't be baked into the page as the file stores it.")
+    } else {
+        tl!("The form fields were not flattened: {count} fields can't be baked into the page as the file stores them: {names}.")
+    };
+    crate::i18n::fmt(template, &[("count", &count.to_string()), ("names", &names.join(", "))])
 }

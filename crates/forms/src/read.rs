@@ -784,6 +784,14 @@ fn walk(
     let mut default = values_of(doc, inh.dv.as_ref(), &mut seen.values);
     let single = kind == FieldKind::List && ff & flags::MULTI_SELECT == 0;
     let single_value_is_array = single && inh.v.as_ref().is_some_and(|v| doc.resolve(v).as_array().is_some());
+    let on_off = matches!(kind, FieldKind::CheckBox | FieldKind::Radio);
+    let value_set = inh.v.as_ref().is_some_and(|v| match &*doc.resolve(v) {
+        Object::Null => false,
+        Object::String(s) => !s.to_text().is_empty(),
+        Object::Array(a) => !a.is_empty(),
+        Object::Name(n) if on_off => n.as_slice() != b"Off",
+        _ => true,
+    });
     if single {
         value.truncate(1);
         default.truncate(1);
@@ -806,6 +814,7 @@ fn walk(
         options,
         selected,
         single_value_is_array,
+        value_set,
         da: inh.da.clone().unwrap_or_else(|| "/Helv 0 Tf 0 g".into()),
         quadding: inh.q.unwrap_or(0),
         tooltip: d.get(b"TU").and_then(|o| text_of(&doc.resolve(o))),
