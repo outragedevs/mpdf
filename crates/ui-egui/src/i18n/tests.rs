@@ -323,6 +323,30 @@ fn ui_sources() -> Vec<String> {
 /// `source` without its `#[cfg(test)]` modules: an inline module's block is cut out, braces
 /// matched past strings, characters and comments, and a declaration (`mod tests;`) alone; the code
 /// after either is kept. `None` when a module's block never closes.
+/// The length of the block comment `s` starts with (`/*`), nested ones counted as Rust counts
+/// them; `None` when it never closes.
+fn block_comment_len(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let (mut depth, mut i) = (0usize, 0usize);
+    while i + 1 < bytes.len() {
+        match (bytes[i], bytes[i + 1]) {
+            (b'/', b'*') => {
+                depth += 1;
+                i += 2;
+            }
+            (b'*', b'/') => {
+                depth = depth.checked_sub(1)?;
+                i += 2;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
 fn without_test_modules(source: &str) -> Option<String> {
     const ATTRIBUTE: &str = "#[cfg(test)]";
     let mut kept = String::with_capacity(source.len());
@@ -364,7 +388,8 @@ fn block_len(code: &str) -> Option<usize> {
                 }
             }
             b'/' if rest.starts_with("//") => i += rest.find('\n').unwrap_or(rest.len()) - 1,
-            b'/' if rest.starts_with("/*") => i += rest.find("*/")? + 1,
+            // Rust block comments nest: `/* a /* b */ } */` ends at the second `*/`.
+            b'/' if rest.starts_with("/*") => i += block_comment_len(rest)? - 1,
             b'r' if rest.starts_with("r\"") || rest.starts_with("r#") => {
                 let hashes = rest[1..].bytes().take_while(|b| *b == b'#').count();
                 if rest[1 + hashes..].starts_with('"') {
@@ -450,7 +475,7 @@ fn ui_literals() -> std::collections::BTreeSet<String> {
 fn the_scans_skip_test_modules_and_nothing_else() {
     let source = "#[cfg(test)]\nmod loose_tests;\n#[cfg(test)]\npub(crate) mod more_tests;\n#[cfg(test)]\nuse helper::x;\n\
         fn shown() { app.notify_tr(\"An untranslated sentence after a test declaration\"); }\n\
-        #[cfg(test)]\nmod tests {\n    fn t() { let _ = ('{', \"}}\", r#\"{\"#, '\\''); tl!(\"Only in a test\"); }\n    // }\n    /* } */\n}\n\
+        #[cfg(test)]\nmod tests {\n    fn t() { let _ = ('{', \"}}\", r#\"{\"#, '\\''); tl!(\"Only in a test\"); }\n    // }\n    /* } */\n    /* outer /* inner */ } still a comment */\n    fn u() { tl!(\"Also only in a test\"); }\n}\n\
         fn after() { let n = trn(lang, 2, \"{n} after\", \"{n} afters\"); tl!(\"After the test module\"); }\n";
     let kept = without_test_modules(source).expect("closed");
     assert!(kept.contains("#[cfg(test)]\nuse helper::x;"), "an attribute on anything else stays: {kept}");
@@ -458,8 +483,11 @@ fn the_scans_skip_test_modules_and_nothing_else() {
     assert!(literals.contains("An untranslated sentence after a test declaration"), "{literals:?}");
     assert!(literals.contains("After the test module"), "{literals:?}");
     assert!(!literals.contains("Only in a test"), "{literals:?}");
+    assert!(!literals.contains("Also only in a test"), "a nested block comment hides nothing: {literals:?}");
     assert!(plurals_in(&kept).contains(&("{n} after".to_owned(), "{n} afters".to_owned())));
     assert_eq!(without_test_modules("#[cfg(test)]\nmod tests { fn open() {"), None);
+    assert_eq!(block_comment_len("/* a /* b */ } */ x"), Some(17));
+    assert_eq!(block_comment_len("/* a /* b */ }"), None);
     if catalogs_embedded() {
         let de = Lang::from_code("de").expect("de registered");
         let missing = literals.iter().filter(|s| tr(de, s) == s.as_str()).count();

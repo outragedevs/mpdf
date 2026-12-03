@@ -10,9 +10,18 @@ const COLLAPSED_TOOLS: usize = 14;
 /// which is for scripts, not people.
 fn tool_tip(item: &catalog::ToolItem) -> String {
     let name = tl!(item.label);
-    let runs = pdfcraft_engine::commands::command(item.command).map(|spec| crate::i18n::menu_label(spec.id, spec.label));
-    match runs.as_deref().map(|label| label.trim_end_matches(['…', '.']).trim_end()) {
-        Some(runs) if !runs.is_empty() && runs != name => format!("{name} — {runs}"),
+    let trim = |label: &str| label.trim_end_matches(['…', '.']).trim_end().to_owned();
+    let Some(spec) = pdfcraft_engine::commands::command(item.command) else { return name.to_owned() };
+    // The same words in English (`Enhance scanned file…` runs `Enhance scanned file`) say nothing more.
+    if trim(spec.label) == trim(item.label) {
+        return name.to_owned();
+    }
+    let runs = crate::i18n::menu_label(spec.id, spec.label);
+    // A command label the catalog doesn't translate, beside a tool name it does, would only add
+    // English to the interface language.
+    let untranslated = runs == spec.label && name != item.label;
+    match trim(&runs) {
+        runs if !runs.is_empty() && runs != name && !untranslated => format!("{name} — {runs}"),
         _ => name.to_owned(),
     }
 }
@@ -299,6 +308,29 @@ mod tests {
                 assert!(!tip.is_empty(), "{}: {} has no tooltip", lang.code(), item.command);
                 assert!(!ids.iter().any(|id| tip.contains(id)), "{}: {tip:?} names a command id", lang.code());
                 assert!(!tip.contains("tools.") && !tip.contains("cmd."), "{}: {tip:?}", lang.code());
+            }
+        }
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+    }
+
+    /// A tool whose command says the same words in English shows only its name, and a command
+    /// label the catalog doesn't translate never adds English beside a translated name.
+    #[test]
+    fn a_tool_tooltip_adds_no_english_and_no_repeat() {
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        let enhance = TOOL_GROUPS.iter().flat_map(|g| g.sections).flat_map(|s| s.items).find(|i| i.command == "ocr.enhance");
+        if let Some(item) = enhance {
+            assert_eq!(tool_tip(item), item.label, "the same words in English");
+        }
+        let langs: Vec<crate::i18n::Lang> = crate::i18n::Lang::all().filter(|l| l.code() != "en").collect();
+        for lang in langs {
+            crate::i18n::set_current(lang);
+            for item in TOOL_GROUPS.iter().flat_map(|g| g.sections).flat_map(|s| s.items) {
+                let Some(spec) = pdfcraft_engine::commands::command(item.command) else { continue };
+                let english = spec.label.trim_end_matches(['…', '.']).trim_end();
+                if tl!(item.label) != item.label && !english.is_empty() {
+                    assert!(!tool_tip(item).ends_with(&format!("— {english}")), "{}: {:?}", lang.code(), tool_tip(item));
+                }
             }
         }
         crate::i18n::set_current(crate::i18n::Lang::EN);
