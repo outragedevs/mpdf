@@ -26,6 +26,13 @@ pub fn border_width(doc: &Document, widget: &Dict) -> f64 {
     bs.as_ref().and_then(|b| b.get(b"W")).and_then(|x| doc.resolve(x).as_f64()).unwrap_or(1.0).max(0.0)
 }
 
+/// Whether a widget's `/AP /N` is one appearance stream: a viewer shows it whatever the widget's
+/// state (§12.5.5), `/AS` or none.
+pub fn single_look(doc: &Document, widget: &Dict) -> bool {
+    let normal = widget.get(b"AP").and_then(|ap| doc.resolve(ap).as_dict().and_then(|ap| ap.get(b"N").map(|n| doc.resolve(n))));
+    matches!(normal.as_deref(), Some(Object::Stream(_)))
+}
+
 /// Whether a viewer makes a check box's or radio button's look in `state` itself instead of
 /// showing a stored one (§12.7.5.2.3): with `need` (the form's `/NeedAppearances`) whenever the
 /// widget describes its look in `/MK`; otherwise unless its `/AP /N` is one appearance stream, or
@@ -35,9 +42,11 @@ pub fn button_look_made(doc: &Document, widget: &Dict, state: &[u8], need: bool)
     if need && widget.get(b"MK").is_some_and(|mk| doc.resolve(mk).as_dict().is_some()) {
         return true;
     }
+    if single_look(doc, widget) {
+        return false;
+    }
     let normal = widget.get(b"AP").and_then(|ap| doc.resolve(ap).as_dict().and_then(|ap| ap.get(b"N").map(|n| doc.resolve(n))));
     match normal.as_deref() {
-        Some(Object::Stream(_)) => false,
         Some(Object::Dict(_)) if state == b"Off" => false,
         Some(Object::Dict(states)) => !states.get(state).is_some_and(|a| matches!(doc.resolve(a).as_ref(), Object::Stream(_))),
         _ => true,

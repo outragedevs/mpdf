@@ -5159,6 +5159,38 @@ fn a_radio_group_whose_choice_isnt_baked_keeps_the_form() {
     assert_eq!(d.edit_notices, [EditNotice::FieldsNotFlattened { count: 1, fields: vec![("lang".into(), crate::FieldBlock::Unchosen)] }]);
 }
 
+/// The Off-state rules are a check box's or radio button's: a filled text field whose widget
+/// says `/AS /Off` and stores no look still shows its value in a viewer, so it keeps the form,
+/// its value untouched.
+#[test]
+fn a_filled_text_field_in_an_off_state_keeps_the_form() {
+    let pdf = flatten_form("", "6 0 R", &["<< /Type /Annot /Subtype /Widget /FT /Tx /T (name) /V (Ada) /AS /Off /Rect [20 360 180 380] /P 3 0 R >>"]);
+    let mut s = Session::new().with_clock(|| 1_700_000_000);
+    let id = s.open("form.pdf", None, Arc::new(pdf), None).unwrap();
+    s.apply(id, Edit::Flatten { comments: false, fields: true }).unwrap();
+    let d = s.get(id).unwrap();
+    assert!(!d.dirty, "nothing changed");
+    assert_eq!(top_fields(&s, id), 1);
+    assert_eq!(d.edit_notices, [EditNotice::FieldsNotFlattened { count: 1, fields: vec![("name".into(), crate::FieldBlock::NoAppearance)] }]);
+}
+
+/// A checked box with one look and no `/AS` shows that look (a viewer does), so its choice is
+/// baked with it and the form goes.
+#[test]
+fn a_checked_box_with_one_look_and_no_state_bakes() {
+    let pdf = flatten_form(
+        "",
+        "6 0 R",
+        &["<< /Type /Annot /Subtype /Widget /FT /Btn /T (ok) /V /Yes /Rect [20 360 180 380] /P 3 0 R /AP << /N 4 0 R >> >>"],
+    );
+    let mut s = Session::new().with_clock(|| 1_700_000_000);
+    let id = s.open("form.pdf", None, Arc::new(pdf), None).unwrap();
+    s.apply(id, Edit::Flatten { comments: false, fields: true }).unwrap();
+    let d = s.get(id).unwrap();
+    assert!(d.edit_notices.is_empty(), "{:?}", d.edit_notices);
+    assert!(d.dirty && d.form.is_empty());
+}
+
 /// Two button fields under one node that groups them: each goes only with its own chosen state
 /// baked, so one whose widget sits in Off while its value names the on state keeps the form, even
 /// though the other one's state was baked.

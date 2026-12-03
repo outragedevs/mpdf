@@ -866,6 +866,26 @@ fn nothing_known() -> crate::FormKnown<'static> {
     crate::FormKnown { untrusted: &NONE, held: &NONE, owners: &OWNERS, hold: false }
 }
 
+/// Only a check box or radio button has states to choose: the widgets of a list, drawn from their
+/// looks, don't have their field's selected values read at all, however many share them.
+#[test]
+fn flattening_a_form_doesnt_read_a_list_value_for_each_drawn_widget() {
+    const N: usize = 1_000;
+    let kids: Vec<String> = (0..N).map(|i| format!("{} 0 R", i + 6)).collect();
+    let catalog = "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R] >> >>".to_string();
+    let page = format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << >> /Annots [{}] >>", kids.join(" "));
+    let field = format!("<< /FT /Ch /Ff 2097152 /T (many) /Opt [(a) (b) (c)] /V [(a) (b)] /Kids [{}] >>", kids.join(" "));
+    let look = stream("/Type /XObject /Subtype /Form /BBox [0 0 10 10]", "0 0 m 10 10 l S");
+    let widget = "<< /Type /Annot /Subtype /Widget /Parent 4 0 R /Rect [10 10 20 20] /AP << /N 5 0 R >> >>".to_string();
+    let mut objs: Vec<String> = vec![catalog, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(), page, field, look];
+    objs.extend(std::iter::repeat_n(widget, N));
+    let mut doc = build(&objs.iter().map(String::as_str).collect::<Vec<_>>());
+    crate::flatten::VALUE_STEPS.with(|c| c.set(0));
+    let done = flatten_form(&mut doc, &[0], false, true, nothing_known()).unwrap();
+    assert!(done.fields && done.drawn == N, "{:?}", done.blocked.first());
+    assert_eq!(crate::flatten::VALUE_STEPS.with(std::cell::Cell::get), 0);
+}
+
 /// A field tree whose `/Kids` lead back to themselves through a dictionary written into the list
 /// ends: the form is kept, with that entry said, instead of the check walking it forever.
 #[test]

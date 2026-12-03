@@ -57,50 +57,53 @@ fn appearance(doc: &Document, d: &Dict) -> Option<ObjRef> {
     }
 }
 
-/// A widget's field's `/V`: its own, or the nearest one inherited through `/Parent` (ISO 32000-2
-/// §12.7.4.1); `Err` past the depth limit, where it wasn't checked. The fields are read where
-/// they are, not copied: a parent of many widgets is not copied for each.
-fn field_value(doc: &Document, widget: &Dict) -> Result<Option<Object>, ()> {
-    if let Some(v) = widget.get(b"V") {
-        return Ok(Some(doc.resolve(v).as_ref().clone()));
+/// What `look` makes of a widget's field's entry `key`: its own, or the nearest one inherited
+/// through `/Parent` (ISO 32000-2 §12.7.3.1, §12.7.4.1); `Err` past the depth limit, where it
+/// wasn't checked. Read where it is, never copied: a value or a parent that many widgets share is
+/// not copied for each.
+fn inherited<T>(doc: &Document, widget: &Dict, key: &[u8], look: impl FnOnce(&Object) -> T) -> Result<Option<T>, ()> {
+    if let Some(v) = widget.get(key) {
+        return Ok(Some(look(&doc.resolve(v))));
     }
     let mut next = widget.reference(b"Parent");
     let mut seen = HashSet::new();
     for _ in 0..64 {
         #[cfg(test)]
-        VALUE_STEPS.with(|c| c.set(c.get().saturating_add(1)));
+        if key == b"V" {
+            VALUE_STEPS.with(|c| c.set(c.get().saturating_add(1)));
+        }
         let Some(parent) = next.filter(|p| seen.insert(*p)) else { return Ok(None) };
         let field = doc.get(parent);
         let Some(d) = field.as_dict() else { return Ok(None) };
-        if let Some(v) = d.get(b"V") {
-            return Ok(Some(doc.resolve(v).as_ref().clone()));
+        if let Some(v) = d.get(key) {
+            return Ok(Some(look(&doc.resolve(v))));
         }
         next = d.reference(b"Parent");
     }
     Err(())
 }
 
-/// Whether a widget's field has a value ([`field_value`]). An empty string or array is no value.
-/// Past the depth limit the answer is yes: a value that wasn't checked must not be removed. With
-/// `off_is_none`, a button's Off (the name `/Off`) is no value either.
-fn has_value(doc: &Document, widget: &Dict, off_is_none: bool) -> bool {
-    match field_value(doc, widget) {
-        Err(()) => true,
-        Ok(None | Some(Object::Null)) => false,
-        Ok(Some(Object::String(s))) => !s.to_text().is_empty(),
-        Ok(Some(Object::Array(a))) => !a.is_empty(),
-        Ok(Some(Object::Name(n))) if off_is_none => n.as_slice() != b"Off",
-        Ok(Some(_)) => true,
-    }
+/// Whether a widget is a check box's or a radio button's: its field's type (`/FT`, inherited) is
+/// a button and its flags don't make it a push button (Table 226). A depth it can't read past
+/// says no, so the ordinary value check applies.
+fn choice_button(doc: &Document, widget: &Dict) -> bool {
+    const PUSH_BUTTON: i64 = 1 << 16;
+    let button = inherited(doc, widget, b"FT", |t| matches!(t, Object::Name(n) if n.as_slice() == b"Btn")).ok().flatten().unwrap_or(false);
+    button && inherited(doc, widget, b"Ff", |f| f.as_int().unwrap_or(0) & PUSH_BUTTON == 0).ok().flatten().unwrap_or(true)
 }
 
-/// The state a check box's or radio button's field has chosen: its `/V` when that is a name other
-/// than Off.
-fn chosen_state(doc: &Document, widget: &Dict) -> Option<Vec<u8>> {
-    match field_value(doc, widget) {
-        Ok(Some(Object::Name(n))) if n.as_slice() != b"Off" => Some(n.as_slice().to_vec()),
-        _ => None,
-    }
+/// Whether a widget's field has a value (`/V`, inherited). An empty string or array is no value.
+/// Past the depth limit the answer is yes: a value that wasn't checked must not be removed. With
+/// `off_is_none` (a check box or radio button), its Off (the name `/Off`) is no value either.
+fn has_value(doc: &Document, widget: &Dict, off_is_none: bool) -> bool {
+    let value = inherited(doc, widget, b"V", |v| match v {
+        Object::Null => false,
+        Object::String(s) => !s.to_text().is_empty(),
+        Object::Array(a) => !a.is_empty(),
+        Object::Name(n) if off_is_none => n.as_slice() != b"Off",
+        _ => true,
+    });
+    value.unwrap_or(Some(true)).unwrap_or(false)
 }
 
 /// Why a widget's stored look can't be baked, checked before anything is drawn: one that may not
@@ -125,13 +128,27 @@ struct Choices {
 }
 
 impl Choices {
-    /// A widget of `field` was drawn (`drew`) or not.
+    /// A check box's or radio button's widget of `field` was drawn (`drew`) or not. Its field has
+    /// chosen a state when its `/V` is a name other than Off; that state was baked when the widget
+    /// was drawn showing it, as a viewer picks what to show: its `/AS`, or with none, its one
+    /// appearance stream (a state dictionary needs `/AS`, or nothing is drawn from it).
     fn note(&mut self, doc: &Document, widget: &Dict, field: Option<ObjRef>, drew: bool) {
-        let (Some(field), Some(state)) = (field, chosen_state(doc, widget)) else { return };
+        let Some(field) = field else { return };
+        let shown = |state: &[u8]| {
+            drew && match widget.name(b"AS") {
+                Some(on) => on == state,
+                None => pdfcraft_model::widget::single_look(doc, widget),
+            }
+        };
+        let chosen = inherited(doc, widget, b"V", |v| match v {
+            Object::Name(n) if n.as_slice() != b"Off" => Some(shown(n.as_slice())),
+            _ => None,
+        });
+        let Ok(Some(Some(baked))) = chosen else { return };
         if self.met.insert(field) {
             self.fields.push(field);
         }
-        if drew && widget.name(b"AS") == Some(state.as_slice()) {
+        if baked {
             self.baked.insert(field);
         }
     }
@@ -143,17 +160,17 @@ impl Choices {
     }
 }
 
-/// Whether a widget that wasn't drawn would take something visible with it: in its Off state,
-/// the frame a viewer makes for it when it makes the look itself (the viewer's own rules; a
-/// stored state dictionary without Off shows nothing, and so does no frame); otherwise a value
-/// (an unchecked button's Off is none). A look the viewer makes under `/NeedAppearances` is the
-/// caller's (`untrusted`), so it isn't asked here.
-fn lost_unbaked(doc: &Document, widget: &Dict) -> bool {
+/// Whether a widget that wasn't drawn would take something visible with it: a check box or
+/// radio button (`button`) in its Off state, the frame a viewer makes for it when it makes the
+/// look itself (the viewer's own rules; a stored state dictionary without Off shows nothing, and
+/// so does no frame); any other widget, a value (a button's Off is none). A look the viewer
+/// makes under `/NeedAppearances` is the caller's (`untrusted`), so it isn't asked here.
+fn lost_unbaked(doc: &Document, widget: &Dict, button: bool) -> bool {
     use pdfcraft_model::widget::{button_look_made, draws_frame};
-    if widget.name(b"AS") == Some(b"Off") {
+    if button && widget.name(b"AS") == Some(b"Off") {
         button_look_made(doc, widget, b"Off", false) && draws_frame(doc, widget)
     } else {
-        has_value(doc, widget, true)
+        has_value(doc, widget, button)
     }
 }
 
@@ -825,13 +842,16 @@ fn flatten_in(doc: &mut Document, pages: &[usize], which: Which, known: Option<&
             // nothing without an Off look, as the viewer draws it, unless the viewer draws it a
             // frame: then it blocks too, and otherwise it goes. Its field's choice is checked at
             // the end either way.
-            if check.is_some() {
+            // Only a check box or radio button has states to choose; any other widget is checked
+            // by its value.
+            let button = check.is_some() && choice_button(doc, d);
+            if button {
                 let field = entry.as_ref().map(|r| known.and_then(|k| k.owners.get(&r)).copied().unwrap_or(r));
                 choices.note(doc, d, field, drew);
             }
             if !drew {
-                let off = check.is_some() && d.name(b"AS") == Some(b"Off");
-                if check.is_some() && lost_unbaked(doc, d) {
+                let off = button && d.name(b"AS") == Some(b"Off");
+                if check.is_some() && lost_unbaked(doc, d, button) {
                     block(Blocker::NoAppearance);
                     continue;
                 }
@@ -925,7 +945,7 @@ fn flatten_in(doc: &mut Document, pages: &[usize], which: Which, known: Option<&
 thread_local! {
     /// How many field-tree nodes `left_in_form` looked at on this thread.
     pub(crate) static EXPLAIN_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    /// How many fields `field_value` looked at on this thread.
+    /// How many fields a widget's `/V` was looked for in on this thread.
     pub(crate) static VALUE_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// How many field-tree nodes `prune_fields` visited on this thread.
     pub(crate) static KEEP_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
