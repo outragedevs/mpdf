@@ -1519,6 +1519,8 @@ mod tests {
     /// Holds a worker's checks back until a test opens it, and records what it was given: the
     /// sizes of the files, in order, and the most checks running at once.
     struct Gate {
+        /// What every check it holds back finds.
+        answer: Checked,
         open: std::sync::Mutex<bool>,
         opened: std::sync::Condvar,
         ran: std::sync::Mutex<Vec<usize>>,
@@ -1527,8 +1529,9 @@ mod tests {
     }
 
     impl Gate {
-        const fn new() -> Gate {
+        const fn new(answer: Checked) -> Gate {
             Gate {
+                answer,
                 open: std::sync::Mutex::new(false),
                 opened: std::sync::Condvar::new(),
                 ran: std::sync::Mutex::new(Vec::new()),
@@ -1548,7 +1551,7 @@ mod tests {
             }
             drop(open);
             self.running.fetch_sub(1, SeqCst);
-            Checked::Image
+            self.answer
         }
 
         fn release(&self) {
@@ -1572,11 +1575,12 @@ mod tests {
         }
     }
 
-    static QUICK: Gate = Gate::new();
-    static HIDDEN: Gate = Gate::new();
-    static KEPT: Gate = Gate::new();
-    static REOPENED: Gate = Gate::new();
-    static ESCAPED: Gate = Gate::new();
+    static QUICK: Gate = Gate::new(Checked::Image);
+    static HIDDEN: Gate = Gate::new(Checked::Image);
+    static KEPT: Gate = Gate::new(Checked::Image);
+    static REOPENED: Gate = Gate::new(Checked::Image);
+    static ESCAPED: Gate = Gate::new(Checked::Image);
+    static LEFT: Gate = Gate::new(Checked::Refused);
 
     fn held_back(bytes: &std::sync::Arc<Vec<u8>>) -> Checked {
         QUICK.hold(bytes)
@@ -1738,6 +1742,53 @@ mod tests {
             assert_eq!(d.poll_file(), None);
         }
         assert_eq!(KEPT.ran(), vec![4], "checked once");
+    }
+
+    /// A watermark file still being checked when its dialog closes says nothing in the Header
+    /// and Footer dialog opened next, which has no file source: the worker is held until the
+    /// watermark dialog has gone, and its refusal comes while Header and Footer shows.
+    #[test]
+    fn a_file_check_left_by_a_closed_dialog_says_nothing_in_another() {
+        fn held(bytes: &std::sync::Arc<Vec<u8>>) -> Checked {
+            LEFT.hold(bytes)
+        }
+        let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_eframe(|_cc| {
+            let mut app = PdfCraftApp::new();
+            app.set_option("language", "en").unwrap();
+            app.open_bytes("form.pdf", None, include_bytes!("../../tests/data/form.pdf").to_vec()).unwrap();
+            app
+        });
+        h.run_steps(2);
+        assert!(h.state_mut().execute("edit.watermark"));
+        h.run_steps(2);
+        let d = &mut h.state_mut().marks_draft;
+        d.use_file = true;
+        d.file_pdf.check = held;
+        assert!(d.choose_file(Some(("logo.gif".into(), std::sync::Arc::new(b"GIF89a".to_vec())))));
+        LEFT.wait_for(1);
+        h.run_steps(1);
+        egui_kittest::kittest::Queryable::get_by_label(&h, "Cancel").click();
+        h.run_steps(2);
+        assert_eq!(h.state().dialog, None);
+        assert!(h.state_mut().execute("edit.header_footer"));
+        h.run_steps(1);
+        assert!(h.state().toast.is_none(), "{:?}", h.state().toast);
+        LEFT.release();
+        // The held check answers now; a notice would show in one of the frames after it has.
+        let mut after = 0;
+        for _ in 0..1000 {
+            h.run_steps(1);
+            assert!(h.state().toast.is_none(), "{:?}", h.state().toast);
+            if LEFT.running.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                after += 1;
+                if after >= 10 {
+                    break;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(after >= 10, "the held check finished");
+        assert_eq!(h.state().dialog, Some(crate::Dialog::Marks(MarkKind::HeaderFooter)));
     }
 
     /// Esc closes the dialog through the same path as every other way: the file waiting for the
