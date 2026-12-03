@@ -323,45 +323,21 @@ impl MarksDraft {
         self.file = Some((name, bytes));
     }
 
-    /// Pick up a finished check (each frame of the dialog). A refused file is let go, and its
-    /// name returned for the notice.
+    /// The start of a frame of the dialog, the one place a check's answer is taken in: a refused
+    /// file is let go, and its name returned for the notice. The rest of the frame reads what is
+    /// known now, so an answer arriving meanwhile waits for the next frame, which is asked for
+    /// while a check runs.
+    pub(crate) fn begin_frame(&mut self, ctx: &egui::Context) -> Option<String> {
+        let refused = self.poll_file();
+        if self.checking_file() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
+        }
+        refused
+    }
+
+    /// Take in a finished check (see [`Self::begin_frame`]), starting one for a file set without
+    /// one (a test, a copied draft). A refused file is let go, and its name returned.
     pub(crate) fn poll_file(&mut self) -> Option<String> {
-        if self.checked() != Some(Some(Checked::Refused)) {
-            return None;
-        }
-        self.file_pdf = FilePdf::default();
-        self.file.take().map(|(name, _)| name)
-    }
-
-    /// Whether the chosen file is read as a PDF page.
-    pub(crate) fn file_is_pdf(&mut self) -> bool {
-        matches!(self.checked(), Some(Some(Checked::Pdf(_))))
-    }
-
-    /// The page count of the chosen PDF, when it is one, has been checked and can be read.
-    pub(crate) fn file_pages(&mut self) -> Option<usize> {
-        match self.checked() {
-            Some(Some(Checked::Pdf(pages))) => pages,
-            _ => None,
-        }
-    }
-
-    /// Whether the chosen file is still being checked (OK waits for it).
-    pub(crate) fn checking_file(&mut self) -> bool {
-        self.checked() == Some(None)
-    }
-
-    /// A page of the chosen PDF it doesn't have, said in the interface language: OK waits until
-    /// the page is one it has, and the dialog stays open with what was set.
-    pub(crate) fn file_page_problem(&mut self) -> Option<String> {
-        let pages = self.file_pages().filter(|_| self.use_file)?;
-        (!(1..=pages).contains(&self.file_page))
-            .then(|| crate::i18n::fmt(tl!("This PDF has pages 1 to {count}: choose one of them."), &[("count", &pages.to_string())]))
-    }
-
-    /// What checking the chosen file found: `None` without a file, `Some(None)` while checking.
-    /// A file set without a check (a test, a copied draft) is checked here.
-    fn checked(&mut self) -> Option<Option<Checked>> {
         let Some((_, bytes)) = &self.file else {
             // No file: nothing of an earlier one is kept.
             self.file_pdf = FilePdf::default();
@@ -382,9 +358,47 @@ impl MarksDraft {
         if matches!(check, Check::Unknown) {
             *check = start_check(bytes);
         }
-        Some(match check {
-            Check::Done(found) => Some(*found),
-            Check::Unknown | Check::Running(_) => None,
+        if !matches!(check, Check::Done(Checked::Refused)) {
+            return None;
+        }
+        self.file_pdf = FilePdf::default();
+        self.file.take().map(|(name, _)| name)
+    }
+
+    /// Whether the chosen file is read as a PDF page, as far as is known.
+    pub(crate) fn file_is_pdf(&self) -> bool {
+        matches!(self.checked(), Some(Some(Checked::Pdf(_))))
+    }
+
+    /// The page count of the chosen PDF, when it is one, has been checked and can be read.
+    pub(crate) fn file_pages(&self) -> Option<usize> {
+        match self.checked() {
+            Some(Some(Checked::Pdf(pages))) => pages,
+            _ => None,
+        }
+    }
+
+    /// Whether the chosen file is not yet known to be usable: being checked, or refused and not
+    /// yet let go. OK waits for it.
+    pub(crate) fn checking_file(&self) -> bool {
+        matches!(self.checked(), Some(None | Some(Checked::Refused)))
+    }
+
+    /// A page of the chosen PDF it doesn't have, said in the interface language: OK waits until
+    /// the page is one it has, and the dialog stays open with what was set.
+    pub(crate) fn file_page_problem(&self) -> Option<String> {
+        let pages = self.file_pages().filter(|_| self.use_file)?;
+        (!(1..=pages).contains(&self.file_page))
+            .then(|| crate::i18n::fmt(tl!("This PDF has pages 1 to {count}: choose one of them."), &[("count", &pages.to_string())]))
+    }
+
+    /// What is known of the chosen file, as the last [`Self::poll_file`] left it: `None` without
+    /// a file, `Some(None)` while it is being checked (or not checked yet).
+    fn checked(&self) -> Option<Option<Checked>> {
+        let (_, bytes) = self.file.as_ref()?;
+        Some(match &self.file_pdf.0 {
+            Some((seen, Check::Done(found))) if std::sync::Arc::ptr_eq(seen, bytes) => Some(*found),
+            _ => None,
         })
     }
 }
@@ -681,7 +695,7 @@ fn step_preview(range: &PageRange, shown: usize, count: usize, forward: bool) ->
 /// The dialog for `kind`; returns (apply, cancel).
 pub(crate) fn body(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: &Tokens, kind: MarkKind) -> (bool, bool) {
     // A chosen file whose check found a removed image is let go, saying so.
-    if let Some(refused) = app.marks_draft.poll_file() {
+    if let Some(refused) = app.marks_draft.begin_frame(ui.ctx()) {
         app.notify_removed_mark_source(&refused);
     }
     let Some((i, id)) = app.active_ids() else { return (false, true) };
@@ -1086,10 +1100,6 @@ fn file_source(ui: &mut egui::Ui, d: &mut MarksDraft, kind: MarkKind) -> bool {
             }
         }
     });
-    if d.checking_file() {
-        // Picked up on a later frame.
-        ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
-    }
     if let Some(problem) = d.file_page_problem() {
         ui.label(egui::RichText::new(problem).small().color(crate::content_ui::UNDRAWABLE));
     }
@@ -1256,6 +1266,53 @@ mod tests {
         let mut copy = d.clone();
         assert_eq!(checked(&mut copy), None);
         assert_eq!(copy.file_pages(), Some(5));
+    }
+
+    /// A check's answer is taken in only at the start of a frame: one arriving later in the
+    /// frame changes nothing the frame draws (a refused file never lets OK through, even for a
+    /// moment), the next frame is asked for while a check runs, and it shows the answer: the
+    /// refusal, or a PDF's page chooser, with nothing else done.
+    #[test]
+    fn a_check_answered_mid_frame_waits_for_the_next_frame() {
+        let pending = |name: &str, bytes: &[u8]| {
+            let bytes = std::sync::Arc::new(bytes.to_vec());
+            let (tx, rx) = std::sync::mpsc::channel();
+            let d = MarksDraft {
+                use_file: true,
+                file: Some((name.into(), bytes.clone())),
+                file_pdf: FilePdf(Some((bytes, Check::Running(rx)))),
+                ..MarksDraft::default()
+            };
+            (d, tx)
+        };
+        let ctx = egui::Context::default();
+        let frame = |d: &mut MarksDraft, answer: Option<(&std::sync::mpsc::Sender<Checked>, Checked)>| {
+            let mut seen = (None, false, false, false);
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let refused = d.begin_frame(ui.ctx());
+                if let Some((tx, found)) = answer {
+                    tx.send(found).unwrap();
+                }
+                seen = (refused, d.checking_file(), d.file_is_pdf(), ui.ctx().has_requested_repaint());
+            });
+            out.textures_delta.clear();
+            seen
+        };
+        let (mut gif, tx) = pending("logo.gif", b"GIF89a");
+        let (refused, waiting, _, repaint) = frame(&mut gif, Some((&tx, Checked::Refused)));
+        assert_eq!(refused, None);
+        assert!(waiting && repaint, "the answer that came mid-frame is for the next one, which is asked for");
+        let (refused, waiting, ..) = frame(&mut gif, None);
+        assert_eq!(refused.as_deref(), Some("logo.gif"));
+        assert!(!waiting && gif.file.is_none(), "let go, so OK waits for a file");
+
+        let (mut pdf, tx) = pending("source.pdf", b"%PDF-1.7");
+        let (_, waiting, is_pdf, repaint) = frame(&mut pdf, Some((&tx, Checked::Pdf(Some(3)))));
+        assert!(waiting && !is_pdf && repaint);
+        let (refused, waiting, is_pdf, _) = frame(&mut pdf, None);
+        assert_eq!(refused, None);
+        assert!(!waiting && is_pdf, "the page chooser shows on the next frame");
+        assert_eq!(pdf.file_pages(), Some(3));
     }
 
     /// A PDF chosen as the mark's source says how many pages it has, and a page it lacks keeps
