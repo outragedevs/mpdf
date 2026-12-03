@@ -55,10 +55,9 @@ pub(crate) fn fit_picture(rect: [f64; 4], w: f64, h: f64) -> [f64; 4] {
 
 /// Bring a mark's picture into `doc`: a PDF page as a form XObject, or an image. A removed
 /// image format is told from a PDF as the pickers and the stamp library tell it
-/// ([`pdfcraft_create::removed_image`]), and refused as an image.
+/// ([`pdfcraft_create::reads_as_pdf`]), and refused as an image.
 pub(crate) fn mark_source(doc: &mut pdfcraft_cos::Document, f: &MarkFile) -> Result<pdfcraft_edit::MarkSource, EditError> {
-    let head = &f.bytes[..f.bytes.len().min(pdfcraft_create::PDF_HEADER_SEARCH)];
-    if head.windows(5).any(|w| w == b"%PDF-") && !pdfcraft_create::removed_image(&f.bytes) {
+    if pdfcraft_create::reads_as_pdf(&f.bytes) {
         let src = pdfcraft_cos::Document::open(f.bytes.clone()).map_err(|e| EditError::Source(format!("{}: {e}", f.name)))?;
         let (xobject, size) = pdfcraft_organize::page_as_form(doc, &src, f.page)?;
         Ok(pdfcraft_edit::MarkSource { xobject, size, image: false })

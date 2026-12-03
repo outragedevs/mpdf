@@ -794,34 +794,41 @@ fn has_pdf_header(bytes: &[u8]) -> bool {
     bytes.get(..bytes.len().min(PDF_HEADER_SEARCH)).unwrap_or_default().windows(5).any(|w| w == b"%PDF-")
 }
 
-/// Whether `bytes` open as a PDF with a page, as a PDF mark or stamp is opened to be placed
-/// (`pdfcraft_cos::Document::open`, then its first page): a header alone is no proof, since an
-/// image can carry `%PDF-` in a comment. A PDF that wants a password, or whose security the
-/// reader doesn't support, is a PDF too: the reader got as far as its encryption dictionary,
-/// which only a parsed PDF trailer names, and the open flows (the password prompt) take it from
-/// there. Every other error is no proof. The open is lenient and returns errors, never panics.
-/// It reads the caller's own buffer: the file is not copied to be probed.
+/// Whether `bytes` open as a PDF with a page, with the open a PDF mark, a stamp and File ▸ Open
+/// use (`pdfcraft_cos::Document::open`, recovery included), then its first page. A PDF header is
+/// no precondition: the reader finds one wherever it lies, or rebuilds the file without it. A
+/// PDF that wants a password, or whose security the reader doesn't support, is a PDF too: the
+/// reader got as far as its encryption dictionary, which only a parsed PDF trailer names, and
+/// the open flows (the password prompt) take it from there. Every other error is no proof. The
+/// open reads the caller's own buffer (the file is not copied to be probed), is lenient and
+/// returns errors, never panics.
 fn opens_as_pdf(bytes: &std::sync::Arc<Vec<u8>>) -> bool {
     use pdfcraft_cos::CosError;
     // The open is a last-resort guard away from a panic too: these bytes come from strangers.
-    has_pdf_header(bytes)
-        && std::panic::catch_unwind(|| match Document::open(bytes.clone()) {
-            Ok(doc) => pdfcraft_model::page_at(&doc, 0).is_some(),
-            Err(CosError::NeedsPassword | CosError::WrongPassword | CosError::Security(_)) => true,
-            Err(_) => false,
-        })
-        .unwrap_or(false)
+    std::panic::catch_unwind(|| match Document::open(bytes.clone()) {
+        Ok(doc) => pdfcraft_model::page_at(&doc, 0).is_some(),
+        Err(CosError::NeedsPassword | CosError::WrongPassword | CosError::Security(_)) => true,
+        Err(_) => false,
+    })
+    .unwrap_or(false)
 }
 
 /// Whether `bytes` are a GIF, PCX or JPEG 2000 image: they start with the signature of one, and
 /// they do not open as a PDF. What a custom stamp saved before those formats were removed can
-/// still hold. Neither the signature nor a PDF header decides alone: a PDF with bytes like a
-/// GIF's before its header is a PDF, and a GIF with `%PDF-` in a comment is a GIF. Nothing is
-/// decoded; only a file with such a signature is opened, to tell. Placing a stamp, the pickers
-/// and the greyed library entries all use this one test. It takes the caller's shared buffer,
-/// which the probe reads without copying.
+/// still hold. Neither the signature nor a PDF header decides: a file with such a signature is
+/// handed to the PDF reader, and is a PDF if it opens (or asks for a password) and that image
+/// otherwise, wherever a `%PDF-` lies in it. Nothing is decoded. Placing a stamp, the pickers,
+/// the greyed library entries and the open worker all use this one test ([`file_kind`]). It
+/// takes the caller's shared buffer, which the probe reads without copying.
 pub fn removed_image(bytes: &std::sync::Arc<Vec<u8>>) -> bool {
     is_removed_image(bytes) && !opens_as_pdf(bytes)
+}
+
+/// Whether a picture for a mark or stamp is read as a PDF page rather than as an image: a file
+/// with a removed image's signature when it opens as a PDF ([`removed_image`]), any other with
+/// a PDF header where the reader looks for one.
+pub fn reads_as_pdf(bytes: &std::sync::Arc<Vec<u8>>) -> bool {
+    if is_removed_image(bytes) { opens_as_pdf(bytes) } else { has_pdf_header(bytes) }
 }
 
 /// Extensions of the Office documents mPDF no longer converts (why/removed-features.md).
@@ -831,10 +838,9 @@ const REMOVED_OFFICE_EXTENSIONS: &[&str] = &[
 ];
 
 /// Whether `bytes` named `name` is a file of a format mPDF removed: a GIF, PCX or JPEG 2000
-/// image by its signature, or an Office document (an Office extension, and bytes that start
-/// like one: an OLE compound file, a ZIP package or RTF). An image is told from a PDF as in
-/// [`removed_image`]; an Office file with a PDF header is never one, so a PDF goes to the PDF
-/// reader whatever its name. Recognition only: nothing is decoded.
+/// image ([`removed_image`]), or an Office document (an Office extension, and bytes that start
+/// like one: an OLE compound file, a ZIP package or RTF). An Office file with a PDF header is
+/// never one, so a PDF goes to the PDF reader whatever its name.
 pub fn removed_format(name: &str, bytes: &std::sync::Arc<Vec<u8>>) -> bool {
     removed_format_kind(name, bytes).is_some()
 }
@@ -848,36 +854,54 @@ pub enum RemovedFormat {
     Office,
 }
 
-/// [`removed_format`], naming the format: so a caller that classified a file once (the open
-/// worker, off the interface thread) can say why it is refused without reading it again.
+/// [`removed_format`], naming the format.
 pub fn removed_format_kind(name: &str, bytes: &std::sync::Arc<Vec<u8>>) -> Option<RemovedFormat> {
-    if removed_image(bytes) {
-        return Some(RemovedFormat::Image);
+    match file_kind(name, bytes) {
+        FileKind::Removed(format) => Some(format),
+        FileKind::Source(_) | FileKind::Unknown => None,
+    }
+}
+
+/// What a file is, told once: what Create reads ([`source_kind`]), a format mPDF removed
+/// ([`removed_format_kind`]), or neither. A file with a removed image's signature is opened as a
+/// PDF at most once here, so a caller that needs both answers (the open worker, off the
+/// interface thread) asks this instead of the two.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileKind {
+    Source(SourceKind),
+    Removed(RemovedFormat),
+    Unknown,
+}
+
+/// See [`FileKind`].
+pub fn file_kind(name: &str, bytes: &std::sync::Arc<Vec<u8>>) -> FileKind {
+    if is_removed_image(bytes) {
+        return if opens_as_pdf(bytes) { FileKind::Source(SourceKind::Pdf) } else { FileKind::Removed(RemovedFormat::Image) };
     }
     if has_pdf_header(bytes) {
-        return None;
+        return FileKind::Source(SourceKind::Pdf);
+    }
+    if is_image(bytes) {
+        return FileKind::Source(SourceKind::Image);
     }
     let office_name = name.rsplit_once('.').is_some_and(|(_, ext)| REMOVED_OFFICE_EXTENSIONS.iter().any(|e| ext.eq_ignore_ascii_case(e)));
     let office_bytes =
         bytes.starts_with(&[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]) || bytes.starts_with(b"PK\x03\x04") || bytes.starts_with(b"{\\rtf");
-    (office_name && office_bytes).then_some(RemovedFormat::Office)
+    if office_name && office_bytes {
+        return FileKind::Removed(RemovedFormat::Office);
+    }
+    let lower = name.to_ascii_lowercase();
+    if lower.ends_with(".txt") || lower.ends_with(".text") { FileKind::Source(SourceKind::Text) } else { FileKind::Unknown }
 }
 
 /// Whether `bytes` named `name` is a PDF, an image Create can embed or plain text (a `.txt` or
-/// `.text` file). `None` for anything else.
+/// `.text` file). `None` for anything else. A file with a removed image's signature is a PDF
+/// only if it opens as one ([`removed_image`]).
 pub fn source_kind(name: &str, bytes: &std::sync::Arc<Vec<u8>>) -> Option<SourceKind> {
-    // A removed image is told from a PDF by opening it, as everywhere else.
-    if removed_image(bytes) {
-        return None;
+    match file_kind(name, bytes) {
+        FileKind::Source(kind) => Some(kind),
+        FileKind::Removed(_) | FileKind::Unknown => None,
     }
-    if has_pdf_header(bytes) {
-        return Some(SourceKind::Pdf);
-    }
-    if is_image(bytes) {
-        return Some(SourceKind::Image);
-    }
-    let lower = name.to_ascii_lowercase();
-    (lower.ends_with(".txt") || lower.ends_with(".text")).then_some(SourceKind::Text)
 }
 
 /// Detect the image format from its bytes; a TIFF may hold several pages, of which the first

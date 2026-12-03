@@ -4333,9 +4333,19 @@ fn removed_image_is_told_from_a_pdf_by_opening_it() {
     assert!(!removed_image(&locked_gif), "an encrypted PDF with leading bytes like a GIF");
     assert!(!removed_format("secret.gif", &locked_gif));
     assert_eq!(source_kind("secret.pdf", &locked_gif), Some(SourceKind::Pdf));
-    // Past the header search, a GIF stays a GIF.
-    let mut late = b"GIF89a".to_vec();
-    late.resize(PDF_HEADER_SEARCH, b' ');
+    // A PDF with a PCX-like prefix (a 4-bit one) and its header past the header search: the
+    // reader recovers it, so it is a PDF, as File ▸ Open reads it. No early header is needed.
+    let mut late = vec![0x0A, 5, 1, 4];
+    late.resize(PDF_HEADER_SEARCH + 512, 0);
     late.extend_from_slice(&write_full(&blank(200.0, 100.0, 1).unwrap(), &SaveOptions::default()).unwrap());
-    assert!(removed_image(&late));
+    assert!(Document::open(Arc::new(late.clone())).is_ok(), "the reader opens it");
+    assert!(!removed_image(&late), "a PDF with a PCX-like prefix and a late header");
+    assert_eq!(source_kind("scan.pdf", &late), Some(SourceKind::Pdf));
+    assert_eq!(super::file_kind("scan.pdf", &Arc::new(late.clone())), FileKind::Source(SourceKind::Pdf));
+    assert!(reads_as_pdf(&Arc::new(late)));
+    // The same prefix and padding with nothing a reader can open: a PCX.
+    let mut pcx = vec![0x0A, 5, 1, 4];
+    pcx.resize(PDF_HEADER_SEARCH + 512, 0);
+    assert!(removed_image(&pcx));
+    assert_eq!(super::file_kind("scan.pdf", &Arc::new(pcx)), FileKind::Removed(RemovedFormat::Image));
 }

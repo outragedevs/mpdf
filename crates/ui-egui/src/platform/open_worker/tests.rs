@@ -1017,6 +1017,26 @@ fn the_open_picker_defaults_to_pdf_and_offers_images_text_and_all_files() {
     assert_eq!(extensions("Text"), pdfcraft_engine::TEXT_EXTENSIONS);
 }
 
+/// File ▸ Open of a PDF with a PCX-like prefix and its header past the first kilobyte opens it:
+/// the reader recovers it, so it isn't refused as a PCX.
+#[test]
+#[allow(clippy::expect_used)]
+fn file_open_opens_a_pdf_with_a_pcx_like_prefix_and_a_late_header() {
+    let mut bytes = vec![0x0A, 5, 1, 4];
+    bytes.resize(pdfcraft_engine::PDF_HEADER_SEARCH + 512, 0);
+    bytes.extend_from_slice(&fixture(1));
+    let mut harness = tool_open_harness();
+    let held = HeldToolOpen::install(&mut harness);
+    let file = tool_open_file("pcx-prefixed", "pdf", &bytes);
+    harness.state_mut().pick_override = Some(vec![file.0.to_string_lossy().into_owned()]);
+    harness.state_mut().run_command("file.open");
+    harness.run_steps(2);
+    held.wait_started();
+    held.complete(&mut harness);
+    let app = harness.state();
+    assert_eq!(app.views.len(), 1, "it opens: {:?}", app.toast);
+}
+
 /// File ▸ Open of a password-protected PDF whose bytes before its header look like a GIF asks
 /// for the password, as for any protected PDF, and the right password opens it: it is not
 /// refused as a removed image format.
@@ -1058,6 +1078,16 @@ fn the_worker_classifies_once_and_names_a_removed_format() {
         (1, "seal.pdf", gif, Some(pdfcraft_engine::RemovedFormat::Image)),
         (2, "Report.docx", b"PK\x03\x04 not really a package".to_vec(), Some(pdfcraft_engine::RemovedFormat::Office)),
         (3, "notes.txt", b"plain words".to_vec(), None),
+        (
+            4,
+            "scan.pdf",
+            {
+                let mut pcx = vec![0x0A, 5, 1, 4];
+                pcx.resize(2048, 0);
+                pcx
+            },
+            Some(pdfcraft_engine::RemovedFormat::Image),
+        ),
     ] {
         let reply = worker.submit(token, context.clone(), name.into(), None, None, open_worker::Input::Bytes(Arc::new(bytes))).expect("submit");
         let kind = reply.recv_timeout(Duration::from_secs(10)).expect("an answer").kind;

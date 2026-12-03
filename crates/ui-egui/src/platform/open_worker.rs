@@ -6,7 +6,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
 use crate::RecoveryStore;
-use pdfcraft_engine::{OpenContext, PreparedDocument, SourceKind};
+use pdfcraft_engine::{FileKind, OpenContext, PreparedDocument, SourceKind};
 use pdfcraft_render::OpenError;
 
 pub(crate) const MAX_QUEUED_OPENS: usize = 16;
@@ -222,15 +222,11 @@ fn prepare(job: Job) -> ResultKind {
     };
     // Classified once, here: the interface thread acts on the answer and never reads the bytes
     // again to decide what they are.
-    match pdfcraft_engine::source_kind(&job.name, &bytes) {
-        Some(kind @ (SourceKind::Image | SourceKind::Text)) => return ResultKind::Conversion(bytes, kind),
-        Some(SourceKind::Pdf) => {}
+    match pdfcraft_engine::file_kind(&job.name, &bytes) {
+        FileKind::Source(kind @ (SourceKind::Image | SourceKind::Text)) => return ResultKind::Conversion(bytes, kind),
         // A format mPDF removed is refused as Insert and Combine refuse it.
-        None => {
-            if let Some(removed) = pdfcraft_engine::removed_format_kind(&job.name, &bytes) {
-                return ResultKind::Removed(removed);
-            }
-        }
+        FileKind::Removed(removed) => return ResultKind::Removed(removed),
+        FileKind::Source(SourceKind::Pdf) | FileKind::Unknown => {}
     }
     let result = job.context.prepare_open(job.name, job.path, bytes.clone(), job.password.as_deref().map(String::as_str));
     ResultKind::Prepared { bytes, result: Box::new(result) }
