@@ -1326,9 +1326,20 @@ fn widget_plan(
     let widget = doc.get(w.obj);
     if pdfcraft_forms::viewer_makes_look(doc, f, w, need) {
         // `/NeedAppearances` alone makes the viewer draw over a stored look, which may not show
-        // what is shown; a widget with none is drawn anyway, and goes when that draws nothing.
+        // what is shown; a widget with none is drawn anyway, and goes when that draws nothing. A
+        // widget holding nothing whose stored look and the viewer's both show nothing goes too:
+        // there is nothing either could lose.
         let forced = need && !pdfcraft_forms::viewer_makes_look(doc, f, w, false);
+        let mut blank = || {
+            let stored = widget.as_dict().and_then(|d| Some((pdfcraft_edit::baked_appearance(doc, d)?, d)));
+            !shows_value
+                && stored.is_some_and(|(ap, d)| {
+                    pdfcraft_forms::shown_appearance(doc, w) == Some(ap)
+                        && pdfcraft_edit::bake_paint(doc, d, page, looks) == pdfcraft_edit::LookPaint::Empty
+                })
+        };
         match (forced, pdfcraft_forms::viewer_look_visible(doc, f, w)) {
+            (true, false) if blank() => WidgetPlan::Drop,
             (true, _) => WidgetPlan::Block(Blocker::NeedAppearances),
             (false, true) => WidgetPlan::Block(Blocker::NoAppearance),
             (false, false) => WidgetPlan::Drop,

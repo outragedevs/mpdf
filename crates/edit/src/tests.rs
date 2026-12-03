@@ -1071,6 +1071,1014 @@ fn a_look_reads_the_forms_it_draws() {
     assert_eq!(paint_of("/Y Do", &[&text]), crate::LookPaint::Unknown, "a form not found");
 }
 
+/// A form the depth limit kept one widget's look from reading through is read again from a
+/// shallower start: another widget drawing it directly sees its text, whichever widget is checked
+/// first.
+#[test]
+fn a_look_cut_off_by_depth_is_read_again_from_higher_up() {
+    let form =
+        |next: usize| stream(&format!("/Type /XObject /Subtype /Form /BBox [0 0 10 10] /Resources << /XObject << /X {next} 0 R >> >>"), "/X Do");
+    // 6 is widget 4's look; 7 to 13 a chain of forms; 14 the shared form, 8 deep from 6; 15 its
+    // text, too deep from 6; 16 widget 5's look, drawing 14 directly.
+    let mut objs: Vec<String> = vec![
+        "<< /Type /Catalog /Pages 2 0 R >>".into(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>".into(),
+        "<< /Type /Annot /Subtype /Widget /Rect [10 10 20 20] /AP << /N 6 0 R >> >>".into(),
+        "<< /Type /Annot /Subtype /Widget /Rect [10 10 20 20] /AP << /N 16 0 R >> >>".into(),
+    ];
+    objs.extend((7..=15).map(form));
+    objs.push(stream("/Type /XObject /Subtype /Form /BBox [0 0 10 10]", "BT (Ada) Tj ET"));
+    objs.push(form(14));
+    let doc = build(&objs.iter().map(String::as_str).collect::<Vec<_>>());
+    let deep = doc.get(ObjRef::new(4, 0)).as_dict().cloned().unwrap();
+    let near = doc.get(ObjRef::new(5, 0)).as_dict().cloned().unwrap();
+    let text = crate::LookPaint::Paints { text: Some(true) };
+    assert_eq!(crate::bake_paint(&doc, &near, None, &mut crate::LookCheck::default()), text, "read alone");
+    let mut looks = crate::LookCheck::default();
+    assert_eq!(crate::bake_paint(&doc, &deep, None, &mut looks), crate::LookPaint::Unknown, "past the depth limit");
+    assert_eq!(crate::bake_paint(&doc, &near, None, &mut looks), text, "after the deep widget");
+    assert_eq!(crate::bake_paint(&doc, &deep, None, &mut looks), crate::LookPaint::Unknown, "the deep widget again");
+}
+
+/// What a form reads as when a form it draws draws it back depends on where the reading started,
+/// so that answer isn't kept: a widget drawing the inner form directly reads it whole, whichever
+/// widget is checked first.
+#[test]
+fn a_look_cut_off_by_a_cycle_is_read_again_from_its_own_start() {
+    // 6 is widget 4's look, drawing 7; 7 draws 8 and a line; 8 draws 7 back and is widget 5's look.
+    let objs = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>",
+        "<< /Type /Annot /Subtype /Widget /Rect [10 10 20 20] /AP << /N 6 0 R >> >>",
+        "<< /Type /Annot /Subtype /Widget /Rect [10 10 20 20] /AP << /N 8 0 R >> >>",
+        &stream("/Type /XObject /Subtype /Form /BBox [0 0 10 10] /Resources << /XObject << /X 7 0 R >> >>", "/X Do"),
+        &stream("/Type /XObject /Subtype /Form /BBox [0 0 10 10] /Resources << /XObject << /X 8 0 R >> >>", "/X Do 0 0 m 10 10 l S"),
+        &stream("/Type /XObject /Subtype /Form /BBox [0 0 10 10] /Resources << /XObject << /X 7 0 R >> >>", "/X Do"),
+    ];
+    let doc = build(&objs);
+    let outer = doc.get(ObjRef::new(4, 0)).as_dict().cloned().unwrap();
+    let inner = doc.get(ObjRef::new(5, 0)).as_dict().cloned().unwrap();
+    let alone = crate::bake_paint(&doc, &inner, None, &mut crate::LookCheck::default());
+    assert_eq!(alone, crate::LookPaint::Paints { text: None }, "read alone");
+    let mut looks = crate::LookCheck::default();
+    assert_eq!(crate::bake_paint(&doc, &outer, None, &mut looks), crate::LookPaint::Paints { text: None });
+    assert_eq!(crate::bake_paint(&doc, &inner, None, &mut looks), alone, "after the outer widget");
+}
+
+/// A form's answer is reused only for the same start: a form read at the depth limit, then from
+/// higher up (where a form it draws can be read), is still not known to the next widget reaching
+/// it at the limit.
+#[test]
+fn a_look_read_from_higher_up_is_not_reused_at_the_depth_limit() {
+    let form =
+        |next: usize| stream(&format!("/Type /XObject /Subtype /Form /BBox [0 0 10 10] /Resources << /XObject << /X {next} 0 R >> >>"), "/X Do");
+    let widget = |look: usize| format!("<< /Type /Annot /Subtype /Widget /Rect [10 10 20 20] /AP << /N {look} 0 R >> >>");
+    // 7 is the shared form, drawing 8, a line. Widgets 4 and 6 reach 7 eight deep, through the
+    // chains 9 to 16 and 24 to 31; widget 5 reaches it seven deep, through 17 to 23.
+    let mut objs: Vec<String> = vec![
+        "<< /Type /Catalog /Pages 2 0 R >>".into(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>".into(),
+        widget(9),
+        widget(17),
+        widget(24),
+        form(8),
+        stream("/Type /XObject /Subtype /Form /BBox [0 0 10 10]", "0 0 m 10 10 l S"),
+    ];
+    for (first, last) in [(9, 16), (17, 23), (24, 31)] {
+        objs.extend((first..=last).map(|n| form(if n == last { 7 } else { n + 1 })));
+    }
+    let doc = build(&objs.iter().map(String::as_str).collect::<Vec<_>>());
+    let w = |n: u32| doc.get(ObjRef::new(n, 0)).as_dict().cloned().unwrap();
+    let mut looks = crate::LookCheck::default();
+    assert_eq!(crate::bake_paint(&doc, &w(4), None, &mut looks), crate::LookPaint::Unknown, "eight deep");
+    assert_eq!(crate::bake_paint(&doc, &w(5), None, &mut looks), crate::LookPaint::Paints { text: Some(false) }, "seven deep");
+    assert_eq!(crate::bake_paint(&doc, &w(6), None, &mut looks), crate::LookPaint::Unknown, "eight deep again");
+}
+
+/// Widgets sharing a look whose forms draw each other read it once, its answer kept for them:
+/// the allowance is left for a later widget's look.
+#[test]
+fn a_shared_cyclic_look_is_read_once() {
+    const N: usize = 100;
+    let widget = |look: usize| format!("<< /Type /Annot /Subtype /Widget /Rect [10 10 20 20] /AP << /N {look} 0 R >> >>");
+    // 6 draws 7, which draws 6 back and a line; widget 4 and its copies show 6, widget 5 shows 8.
+    let (w6, w8) = (widget(6), widget(8));
+    let objs = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>",
+        &w6,
+        &w8,
+        &stream("/Type /XObject /Subtype /Form /BBox [0 0 10 10] /Resources << /XObject << /X 7 0 R >> >>", "/X Do"),
+        &stream("/Type /XObject /Subtype /Form /BBox [0 0 10 10] /Resources << /XObject << /X 6 0 R >> >>", "/X Do 0 0 m 10 10 l S"),
+        &stream("/Type /XObject /Subtype /Form /BBox [0 0 10 10]", "0 0 m 10 10 l S"),
+    ];
+    let doc = build(&objs);
+    let w = |n: u32| doc.get(ObjRef::new(n, 0)).as_dict().cloned().unwrap();
+    crate::flatten::LOOK_READS.with(|c| c.set(0));
+    // Enough for one reading of the cyclic look and the line, not for a reading per widget.
+    let mut looks = crate::LookCheck::within(1 << 20, 50);
+    let first = crate::bake_paint(&doc, &w(4), None, &mut looks);
+    assert_eq!(first, crate::LookPaint::Paints { text: None });
+    for _ in 1..N {
+        assert_eq!(crate::bake_paint(&doc, &w(4), None, &mut looks), first);
+    }
+    assert_eq!(crate::flatten::LOOK_READS.with(std::cell::Cell::get), 2, "each form read once");
+    assert_eq!(crate::bake_paint(&doc, &w(5), None, &mut looks), crate::LookPaint::Paints { text: Some(false) }, "a later look");
+}
+
+/// A nested form a cycle cut short is read again by the next look reaching it, even at the same
+/// depth: what it reads as depends on the looks being read around it.
+#[test]
+fn a_nested_form_cut_off_by_a_cycle_is_read_again_at_the_same_depth() {
+    let widget = |look: usize| format!("<< /Type /Annot /Subtype /Widget /Rect [10 10 20 20] /AP << /N {look} 0 R >> >>");
+    // 6 (widget 4's look) draws 7 and a line; 7 draws 6 back; 8 (widget 5's look) draws 7 too.
+    let (w6, w8) = (widget(6), widget(8));
+    let objs = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>",
+        &w6,
+        &w8,
+        &stream("/Type /XObject /Subtype /Form /BBox [0 0 10 10] /Resources << /XObject << /X 7 0 R >> >>", "/X Do 0 0 m 10 10 l S"),
+        &stream("/Type /XObject /Subtype /Form /BBox [0 0 10 10] /Resources << /XObject << /X 6 0 R >> >>", "/X Do"),
+        &stream("/Type /XObject /Subtype /Form /BBox [0 0 10 10] /Resources << /XObject << /X 7 0 R >> >>", "/X Do"),
+    ];
+    let doc = build(&objs);
+    let w = |n: u32| doc.get(ObjRef::new(n, 0)).as_dict().cloned().unwrap();
+    let alone = crate::bake_paint(&doc, &w(5), None, &mut crate::LookCheck::default());
+    assert_eq!(alone, crate::LookPaint::Paints { text: None }, "read alone");
+    let mut looks = crate::LookCheck::default();
+    assert_eq!(crate::bake_paint(&doc, &w(4), None, &mut looks), crate::LookPaint::Paints { text: None });
+    assert_eq!(crate::bake_paint(&doc, &w(5), None, &mut looks), alone, "after widget 4");
+}
+
+/// A look is read as the renderer draws it: a nested form without a `/BBox` (which it won't open),
+/// a form or look whose optional content may hide it, or another kind of XObject isn't known to
+/// show its text; a form whose `/Resources` isn't a dictionary has none of its own, and doesn't
+/// take its caller's.
+#[test]
+fn a_look_is_read_as_the_renderer_draws_it() {
+    let paint_of = |look: &str, inner: &str| {
+        let objs = [
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>",
+            &stream(
+                &format!("/Type /XObject /Subtype /Form /BBox [0 0 10 10] {look} /Resources << /XObject << /X 6 0 R /T 8 0 R >> >>"),
+                "q /X Do Q",
+            ),
+            "<< /Type /Annot /Subtype /Widget /Rect [10 10 20 20] /AP << /N 4 0 R >> >>",
+            &stream(&format!("/Type /XObject {inner}"), "BT (Ada) Tj ET"),
+            "<< /OCGs [] >>",
+            &stream("/Type /XObject /Subtype /Form /BBox [0 0 10 10]", "BT (Ada) Tj ET"),
+        ];
+        let doc = build(&objs);
+        let widget = doc.get(ObjRef::new(5, 0)).as_dict().cloned().unwrap();
+        crate::bake_paint(&doc, &widget, None, &mut crate::LookCheck::default())
+    };
+    let text = crate::LookPaint::Paints { text: Some(true) };
+    assert_eq!(paint_of("", "/Subtype /Form /BBox [0 0 10 10]"), text);
+    assert_eq!(paint_of("", "/Subtype /Form"), crate::LookPaint::Unknown, "no /BBox");
+    assert_eq!(paint_of("", "/Subtype /Form /BBox [0 0 10]"), crate::LookPaint::Unknown, "a /BBox of three numbers");
+    assert_eq!(paint_of("", "/Subtype /Form /BBox [0 0 0 10]"), crate::LookPaint::Unknown, "a /BBox without width");
+    assert_eq!(paint_of("", "/Subtype /Form /BBox [0 10 10 10]"), crate::LookPaint::Unknown, "a /BBox without height");
+    assert_eq!(paint_of("", "/Subtype /Form /BBox [0 0 10 10] /Matrix [1 0 0 0 0 0]"), crate::LookPaint::Unknown, "a /Matrix flattening it");
+    // The renderer keeps a /BBox as f32: sides that differ only beyond that have no width there.
+    assert_eq!(paint_of("", "/Subtype /Form /BBox [100000000 0 100000001 20]"), crate::LookPaint::Unknown, "no width at f32");
+    assert_eq!(paint_of("", "/Subtype /Form /BBox [0 0 1e40 10]"), crate::LookPaint::Unknown, "a side past f32");
+    assert_eq!(paint_of("", "/Subtype /Form /BBox [0 0 10 10] /OC 7 0 R"), crate::LookPaint::Unknown, "optional content");
+    assert_eq!(paint_of("/OC 7 0 R", "/Subtype /Form /BBox [0 0 10 10]"), crate::LookPaint::Unknown, "the look's optional content");
+    assert_eq!(paint_of("", "/Subtype /PS /BBox [0 0 10 10]"), crate::LookPaint::Unknown, "another kind");
+    // 6 draws /T, which only its caller's resources have: a /Resources that isn't a dictionary
+    // leaves it none.
+    let draws_t = |resources: &str| {
+        let objs = [
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>",
+            &stream("/Type /XObject /Subtype /Form /BBox [0 0 10 10] /Resources << /XObject << /X 6 0 R /T 7 0 R >> >>", "/X Do"),
+            "<< /Type /Annot /Subtype /Widget /Rect [10 10 20 20] /AP << /N 4 0 R >> >>",
+            &stream(&format!("/Type /XObject /Subtype /Form /BBox [0 0 10 10] {resources}"), "/T Do"),
+            &stream("/Type /XObject /Subtype /Form /BBox [0 0 10 10]", "BT (Ada) Tj ET"),
+        ];
+        let doc = build(&objs);
+        let widget = doc.get(ObjRef::new(5, 0)).as_dict().cloned().unwrap();
+        crate::bake_paint(&doc, &widget, None, &mut crate::LookCheck::default())
+    };
+    assert_eq!(draws_t(""), text, "no /Resources: the caller's");
+    assert_eq!(draws_t("/Resources 5"), crate::LookPaint::Unknown, "/Resources not a dictionary: none");
+}
+
+/// A form drawn from several depths is read and charged once: the allowance for one reading of
+/// each stream is enough for every widget.
+#[test]
+fn a_form_drawn_from_several_depths_is_read_once() {
+    let form =
+        |next: usize| stream(&format!("/Type /XObject /Subtype /Form /BBox [0 0 10 10] /Resources << /XObject << /X {next} 0 R >> >>"), "/X Do");
+    let widget = |look: usize| format!("<< /Type /Annot /Subtype /Widget /Rect [10 10 20 20] /AP << /N {look} 0 R >> >>");
+    // 8 is the shared form, showing text; widget 4 draws it from 9 (one deep), widget 5 from 10
+    // through 11 (two deep), widget 6 from 12 through 13 and 14 (three deep). 7 is unused.
+    let objs: Vec<String> = vec![
+        "<< /Type /Catalog /Pages 2 0 R >>".into(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>".into(),
+        widget(9),
+        widget(10),
+        widget(12),
+        "<< >>".into(),
+        stream("/Type /XObject /Subtype /Form /BBox [0 0 10 10]", "BT (Ada) Tj ET"),
+        form(8),
+        form(11),
+        form(8),
+        form(13),
+        form(14),
+        form(8),
+    ];
+    let doc = build(&objs.iter().map(String::as_str).collect::<Vec<_>>());
+    let w = |n: u32| doc.get(ObjRef::new(n, 0)).as_dict().cloned().unwrap();
+    crate::flatten::LOOK_READS.with(|c| c.set(0));
+    // Seven streams, two operators and operands each (`BT`, `(Ada)`, `Tj` for the text: three),
+    // and the text's two events (`BT`, the show) followed again from two more depths.
+    let mut looks = crate::LookCheck::within(1 << 20, 6 * 2 + 3 + 2 * 2);
+    for n in [4, 5, 6] {
+        assert_eq!(crate::bake_paint(&doc, &w(n), None, &mut looks), crate::LookPaint::Paints { text: Some(true) }, "widget {n}");
+    }
+    assert_eq!(crate::flatten::LOOK_READS.with(std::cell::Cell::get), 7, "each stream read once");
+}
+
+/// A look is read in operator order, into each form it draws when it draws it, and stops at the
+/// first text shown: what comes after isn't charged. Five units are enough for `/X Do` and the
+/// form's `BT (Ada) Tj`, the `q Q` after them unread.
+#[test]
+fn a_look_is_read_in_order_and_stops_at_text() {
+    let objs = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>",
+        &stream("/Type /XObject /Subtype /Form /BBox [0 0 10 10] /Resources << /XObject << /X 6 0 R >> >>", "/X Do q Q"),
+        "<< /Type /Annot /Subtype /Widget /Rect [10 10 20 20] /AP << /N 4 0 R >> >>",
+        &stream("/Type /XObject /Subtype /Form /BBox [0 0 10 10]", "BT (Ada) Tj ET"),
+    ];
+    let doc = build(&objs);
+    let widget = doc.get(ObjRef::new(5, 0)).as_dict().cloned().unwrap();
+    let mut looks = crate::LookCheck::within(1 << 20, 5);
+    assert_eq!(crate::bake_paint(&doc, &widget, None, &mut looks), crate::LookPaint::Paints { text: Some(true) });
+}
+
+/// A form with a huge `/BBox` drawn many times is checked once, and its length is checked before
+/// any number in it is read.
+#[test]
+fn a_huge_bbox_drawn_many_times_is_checked_once() {
+    let huge = format!("[{}]", "0 ".repeat(100_000));
+    let content = "/X Do ".repeat(1_000);
+    let objs = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>",
+        &stream("/Type /XObject /Subtype /Form /BBox [0 0 10 10] /Resources << /XObject << /X 6 0 R >> >>", &content),
+        "<< /Type /Annot /Subtype /Widget /Rect [10 10 20 20] /AP << /N 4 0 R >> >>",
+        &stream(&format!("/Type /XObject /Subtype /Form /BBox {huge}"), "BT (Ada) Tj ET"),
+    ];
+    let doc = build(&objs);
+    let widget = doc.get(ObjRef::new(5, 0)).as_dict().cloned().unwrap();
+    crate::flatten::BOX_CHECKS.with(|c| c.set(0));
+    assert_eq!(crate::bake_paint(&doc, &widget, None, &mut crate::LookCheck::default()), crate::LookPaint::Unknown);
+    assert_eq!(crate::flatten::BOX_CHECKS.with(std::cell::Cell::get), 1);
+}
+
+/// Text counts as shown only in the plain case: mode 0–2 or 4–6 and every matrix on the way
+/// invertible, a font size and scale that aren't zero. Text in any other case (`3 Tr`, `7 Tr`, a
+/// mode that isn't one of those (its operand read as the renderer reads it, a real toward zero),
+/// a collapsing `cm`, `Tm` or form `/Matrix`, a zero size or scale)
+/// paints, but isn't known to show. `q`/`Q` save and bring back that state, `BT` starts the text
+/// matrix afresh, and a form drawn starts in the state it is drawn in.
+#[test]
+fn text_counts_as_shown_only_in_the_plain_case() {
+    let paint_of = |content: &str, inner: &str| {
+        let objs = [
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>",
+            &stream("/Type /XObject /Subtype /Form /BBox [0 0 10 10] /Resources << /XObject << /X 6 0 R >> >>", content),
+            "<< /Type /Annot /Subtype /Widget /Rect [10 10 20 20] /AP << /N 4 0 R >> >>",
+            &stream("/Type /XObject /Subtype /Form /BBox [0 0 10 10]", inner),
+        ];
+        let doc = build(&objs);
+        let widget = doc.get(ObjRef::new(5, 0)).as_dict().cloned().unwrap();
+        crate::bake_paint(&doc, &widget, None, &mut crate::LookCheck::default())
+    };
+    let (text, unsure) = (crate::LookPaint::Paints { text: Some(true) }, crate::LookPaint::Paints { text: None });
+    for (content, paint) in [
+        ("BT (Ada) Tj ET", text),
+        ("BT 3 Tr (Ada) Tj ET", unsure),
+        ("BT 7 Tr (Ada) Tj ET", unsure),
+        ("BT 7 Tr (Ada) Tj ET 0 0 10 10 re f", unsure),
+        ("BT 4 Tr (Ada) Tj ET", text),
+        ("BT 6 Tr (Ada) Tj ET", text),
+        ("BT 9 Tr (Ada) Tj ET", unsure),
+        ("BT 2.5 Tr (Ada) Tj ET", text),
+        ("BT 0.0 Tr (Ada) Tj ET", text),
+        ("BT 3.0 Tr (Ada) Tj ET", unsure),
+        ("BT 3.5 Tr (Ada) Tj ET", unsure),
+        ("BT 7.9 Tr (Ada) Tj ET", unsure),
+        ("BT /X Tr (Ada) Tj ET", unsure),
+        ("q 3 Tr Q BT (Ada) Tj ET", text),
+        ("3 Tr q 0 Tr Q BT (Ada) Tj ET", unsure),
+        ("3 Tr BT [(Ada)] TJ ET BT 0 Tr (Ada) Tj ET", text),
+        ("Q BT (Ada) Tj ET", text),
+        ("1 0 0 0 0 0 cm BT (Ada) Tj ET", unsure),
+        ("1 1 1 1 0 0 cm BT (Ada) Tj ET", unsure),
+        ("q 0 0 0 0 0 0 cm Q BT (Ada) Tj ET", text),
+        ("2 0 0 2 5 5 cm BT (Ada) Tj ET", text),
+        ("0.0000005 0 0 0.0000005 0 0 cm BT (Ada) Tj ET", text),
+        ("BT 0.0000005 0 0 0.0000005 0 0 Tm (Ada) Tj ET", text),
+        ("1 0 0.9999999999999 1 0 0 cm BT (Ada) Tj ET", text),
+        ("1 1 1 1.0000000000001 0 0 cm BT (Ada) Tj ET", unsure),
+        ("BT 1 0 0 0 0 0 Tm (Ada) Tj ET", unsure),
+        ("BT 1 0 0 0 0 0 Tm ET BT (Ada) Tj ET", text),
+        ("BT /F1 0 Tf (Ada) Tj ET", unsure),
+        ("BT /F1 0 Tf /F1 10 Tf (Ada) Tj ET", text),
+        ("BT 0 Tz (Ada) Tj ET", unsure),
+        ("BT q 1 0 0 0 0 0 Tm Q (Ada) Tj ET", text),
+        ("BT 1 0 0 0 0 0 Tm q 1 0 0 1 0 0 Tm Q (Ada) Tj ET", unsure),
+    ] {
+        assert_eq!(paint_of(content, ""), paint, "{content}");
+    }
+    // Past the `q`s followed the mode isn't known until set; once one of those is closed again
+    // nothing is known for the rest of the look, whatever is set after.
+    let (open, close) = ("q ".repeat(300), "Q ".repeat(300));
+    let (saved, past) = ("q ".repeat(256), "q");
+    for (content, paint) in [
+        (format!("{open} BT (Ada) Tj ET"), unsure),
+        (format!("{open} 0 Tr BT (Ada) Tj ET"), text),
+        (format!("{open} {close} BT (Ada) Tj ET"), unsure),
+        (format!("{saved} /F1 0 Tf {past} /F1 10 Tf Q 0 Tr BT (Ada) Tj ET"), unsure),
+        (format!("{saved} {past} Q 0 Tr /F1 10 Tf 1 0 0 1 0 0 cm BT (Ada) Tj ET"), unsure),
+        (format!("{saved} {past} 0 Tr BT (Ada) Tj ET"), text),
+        (format!("3 Tr {open} {close} BT (Ada) Tj ET"), unsure),
+        (format!("3 Tr {open} 0 Tr {} BT (Ada) Tj ET", "Q ".repeat(44)), unsure),
+    ] {
+        assert_eq!(paint_of(&content, ""), paint, "{content}");
+    }
+    assert_eq!(paint_of("3 Tr /X Do", "BT (Ada) Tj ET"), unsure, "a form drawn invisibly");
+    assert_eq!(paint_of("3 Tr /X Do", "BT 0 Tr (Ada) Tj ET"), text, "a form that sets its own mode");
+    assert_eq!(paint_of("/X Do", "BT 3 Tr (Ada) Tj ET"), unsure, "a form's mode is its own");
+    assert_eq!(paint_of("1 0 0 0 0 0 cm /X Do", "BT 0 Tr (Ada) Tj ET"), unsure, "a form drawn through a collapsing matrix");
+}
+
+/// A look that shows only text that wouldn't show isn't empty: it is kept like any text (a viewer
+/// can still find it), not dropped as if nothing were there.
+#[test]
+fn a_look_with_only_invisible_text_is_not_empty() {
+    let objs = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>",
+        &stream("/Type /XObject /Subtype /Form /BBox [0 0 10 10]", "BT 3 Tr (Ada) Tj ET"),
+        "<< /Type /Annot /Subtype /Widget /Rect [10 10 20 20] /AP << /N 4 0 R >> >>",
+    ];
+    let doc = build(&objs);
+    let widget = doc.get(ObjRef::new(5, 0)).as_dict().cloned().unwrap();
+    assert_eq!(crate::bake_paint(&doc, &widget, None, &mut crate::LookCheck::default()), crate::LookPaint::Paints { text: None });
+}
+
+/// A page without resources and an answer that used nothing of the page are different keys: a
+/// shared look drawing a form without resources (whose marked content takes the page's
+/// properties) read first on a page without resources isn't reused on a page whose properties
+/// put its text on a layer.
+#[test]
+fn a_page_without_resources_isnt_every_page() {
+    let widget = |page: usize| format!("<< /Type /Annot /Subtype /Widget /Rect [10 10 20 20] /P {page} 0 R /AP << /N 7 0 R >> >>");
+    let (w1, w2) = (widget(3), widget(4));
+    let objs = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << /Properties << /L 9 0 R >> >> >>",
+        &w1,
+        &w2,
+        &stream("/Type /XObject /Subtype /Form /BBox [0 0 10 10] /Resources << /XObject << /X 8 0 R >> >>", "/X Do"),
+        &stream("/Type /XObject /Subtype /Form /BBox [0 0 10 10]", "/Span /L BDC BT (Ada) Tj ET EMC"),
+        "<< /Type /OCG /Name (L) >>",
+    ];
+    let doc = build(&objs);
+    let pages = pdfcraft_model::pages(&doc);
+    let w = |n: u32| doc.get(ObjRef::new(n, 0)).as_dict().cloned().unwrap();
+    let mut looks = crate::LookCheck::default();
+    assert_eq!(crate::bake_paint(&doc, &w(5), pages.first(), &mut looks), crate::LookPaint::Paints { text: Some(true) });
+    assert_ne!(crate::bake_paint(&doc, &w(6), pages.get(1), &mut looks), crate::LookPaint::Paints { text: Some(true) }, "a layer on page 2");
+}
+
+/// A look with resources of its own drawing a form without them that looks nothing up by name
+/// uses nothing of the page: its answer is kept once for every page.
+#[test]
+fn a_form_that_looks_nothing_up_doesnt_depend_on_the_page() {
+    let widget = |page: usize| format!("<< /Type /Annot /Subtype /Widget /Rect [10 10 20 20] /P {page} 0 R /AP << /N 9 0 R >> >>");
+    let (w1, w2, w3) = (widget(3), widget(4), widget(5));
+    let objs = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R] /Count 3 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << >> >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << >> >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << >> >>",
+        &w1,
+        &w2,
+        &w3,
+        &stream("/Type /XObject /Subtype /Form /BBox [0 0 10 10] /Resources << /XObject << /X 10 0 R >> >>", "/X Do"),
+        &stream("/Type /XObject /Subtype /Form /BBox [0 0 10 10]", &"0 0 m 10 10 l S ".repeat(10)),
+    ];
+    let doc = build(&objs);
+    let pages = pdfcraft_model::pages(&doc);
+    let w = |n: u32| doc.get(ObjRef::new(n, 0)).as_dict().cloned().unwrap();
+    // One reading of each (`/X Do`: two units; the form's ten `m`, `l` and `S`: seventy), nothing
+    // left to follow either again: every page after the first must reuse the answer.
+    let mut looks = crate::LookCheck::within(1 << 20, 72);
+    let frame = crate::LookPaint::Paints { text: Some(false) };
+    for (n, page) in [(6, 0), (7, 1), (8, 2)] {
+        assert_eq!(crate::bake_paint(&doc, &w(n), pages.get(page), &mut looks), frame, "page {page}");
+    }
+}
+
+/// A box whose sides differ only beyond `f32` is still placed by the file's numbers (a flatten
+/// without a plan, as Remove Hidden Information runs it, bakes it as before), but it shows
+/// nothing: the renderer keeps the box as f32, where it has no width, and doesn't draw it.
+#[test]
+fn a_box_narrow_only_at_f32_is_placed_but_shows_nothing() {
+    let objs = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>",
+        &stream("/Type /XObject /Subtype /Form /BBox [100000000 0 100000001 10]", "BT (Ada) Tj ET"),
+        "<< /Type /Annot /Subtype /Widget /Rect [10 10 20 20] /AP << /N 4 0 R >> >>",
+    ];
+    let doc = build(&objs);
+    let look = doc.get(ObjRef::new(4, 0));
+    let Object::Stream(form) = &*look else { panic!("a stream") };
+    assert!(crate::flatten::placement(&doc, &form.dict, [10.0, 10.0, 20.0, 20.0]).is_some());
+    let widget = doc.get(ObjRef::new(5, 0)).as_dict().cloned().unwrap();
+    assert_eq!(crate::bake_paint(&doc, &widget, None, &mut crate::LookCheck::default()), crate::LookPaint::Empty);
+}
+
+/// A look is placed by the box the file stores, so any reader draws the baked look as the file
+/// says. A planned flatten counts it as showing only where the renderer's `f32` box (which it
+/// clips to) agrees within 0.1% of its size: an ordinary fractional box does; one far from the
+/// origin that `f32` widens by a quarter, or leaves without width, doesn't, though a flatten
+/// without a plan still places it.
+#[test]
+fn a_look_is_placed_by_its_stored_box_and_shown_where_f32_agrees() {
+    let check = |bbox: &str| {
+        let objs = [
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>",
+            &stream(&format!("/Type /XObject /Subtype /Form /BBox {bbox}"), "0 0 m 1 1 l S"),
+            "<< /Type /Annot /Subtype /Widget /Rect [0 0 20 10] /AP << /N 4 0 R >> >>",
+        ];
+        let doc = build(&objs);
+        let look = doc.get(ObjRef::new(4, 0));
+        let Object::Stream(form) = &*look else { panic!("a stream") };
+        let placed = crate::flatten::placement(&doc, &form.dict, [0.0, 0.0, 20.0, 10.0]);
+        let widget = doc.get(ObjRef::new(5, 0)).as_dict().cloned().unwrap();
+        (placed, crate::bake_paint(&doc, &widget, None, &mut crate::LookCheck::default()))
+    };
+    let (m, paint) = check("[100 0 100.1 10]");
+    let m = m.expect("an ordinary fractional box is placed");
+    assert!((m[0] - 20.0 / 0.1).abs() < 1e-6 * m[0].abs(), "the stored width: {m:?}");
+    assert!((m[4] + 100.0 * m[0]).abs() < 1e-6 * m[4].abs(), "the stored origin: {m:?}");
+    assert_eq!(paint, crate::LookPaint::Paints { text: Some(false) });
+    // f32 widens it by a quarter: shown otherwise than baked, not known.
+    let (placed, paint) = check("[1000000 0 1000000.1 10]");
+    assert!(placed.is_some(), "a flatten without a plan places it");
+    assert_eq!(paint, crate::LookPaint::Unknown);
+    // f32 leaves it no width: the renderer doesn't draw it, so it shows nothing.
+    let (placed, paint) = check("[100000000 0 100000001 10]");
+    assert!(placed.is_some(), "a flatten without a plan places it");
+    assert_eq!(paint, crate::LookPaint::Empty);
+}
+
+/// Following a kept reading again is charged for the names it looks up as well as its events:
+/// a long graphics-state name copied and hashed again on each page costs its length.
+#[test]
+fn following_a_kept_reading_again_is_charged_for_its_names() {
+    let name = "G".repeat(200);
+    let page = format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << /ExtGState << /{name} << /CA 1 >> >> >> >>");
+    let widget = |page: usize| format!("<< /Type /Annot /Subtype /Widget /Rect [10 10 20 20] /P {page} 0 R /AP << /N 7 0 R >> >>");
+    let (w1, w2) = (widget(3), widget(4));
+    let look = stream("/Type /XObject /Subtype /Form /BBox [0 0 10 10]", &format!("/{name} gs 0 0 m 10 10 l S"));
+    let objs = ["<< /Type /Catalog /Pages 2 0 R >>", "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>", &page, &page, &w1, &w2, &look];
+    let doc = build(&objs);
+    let pages = pdfcraft_model::pages(&doc);
+    let w = |n: u32| doc.get(ObjRef::new(n, 0)).as_dict().cloned().unwrap();
+    // One reading (`gs` two units, `m` and `l` three each, `S` one) and a few units more: enough
+    // to follow its events again, not to look the 200-byte name up again.
+    let mut looks = crate::LookCheck::within(1 << 20, 9 + 10);
+    assert_eq!(crate::bake_paint(&doc, &w(5), pages.first(), &mut looks), crate::LookPaint::Paints { text: Some(false) });
+    assert_eq!(crate::bake_paint(&doc, &w(6), pages.get(1), &mut looks), crate::LookPaint::Unknown);
+}
+
+/// A look whose bytes live in an external file (`/F`) isn't read, and isn't empty for its embedded
+/// part being empty: the file holds what it draws. The same look without `/F` is empty.
+#[test]
+fn a_look_stored_in_an_external_file_isnt_known_to_be_empty() {
+    let paint_of = |extra: &str| {
+        let objs = [
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>",
+            &stream(&format!("/Type /XObject /Subtype /Form /BBox [0 0 10 10] {extra}"), ""),
+            "<< /Type /Annot /Subtype /Widget /Rect [10 10 20 20] /AP << /N 4 0 R >> >>",
+        ];
+        let doc = build(&objs);
+        let widget = doc.get(ObjRef::new(5, 0)).as_dict().cloned().unwrap();
+        crate::bake_paint(&doc, &widget, None, &mut crate::LookCheck::default())
+    };
+    assert_eq!(paint_of(""), crate::LookPaint::Empty);
+    assert_eq!(paint_of("/F (look.bin)"), crate::LookPaint::Unknown);
+}
+
+/// A look's own `/Matrix` that collapses it (a box with area, mapped onto a line) shows no text,
+/// and a nested form whose `/Matrix` does isn't opened.
+#[test]
+fn text_through_a_collapsing_form_matrix_isnt_known_to_show() {
+    let paint_of = |look: &str, inner: &str| {
+        let objs = [
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>",
+            &stream(
+                &format!("/Type /XObject /Subtype /Form /BBox [0 0 10 10] {look} /Resources << /XObject << /X 6 0 R >> >>"),
+                "/X Do BT (Ada) Tj ET",
+            ),
+            "<< /Type /Annot /Subtype /Widget /Rect [10 10 20 20] /AP << /N 4 0 R >> >>",
+            &stream(&format!("/Type /XObject /Subtype 7 0 R /BBox [0 0 10 10] {inner}"), "BT (Ada) Tj ET"),
+            "/Form",
+        ];
+        let doc = build(&objs);
+        let widget = doc.get(ObjRef::new(5, 0)).as_dict().cloned().unwrap();
+        crate::bake_paint(&doc, &widget, None, &mut crate::LookCheck::default())
+    };
+    assert_eq!(paint_of("", ""), crate::LookPaint::Paints { text: Some(true) });
+    assert_eq!(paint_of("/Matrix [1 1 1 1 0 0]", ""), crate::LookPaint::Unknown, "the look's: it can't be placed");
+    assert_eq!(paint_of("/Matrix [0.0000005 0 0 0.0000005 0 0]", ""), crate::LookPaint::Paints { text: Some(true) }, "a tiny scale");
+    assert_eq!(paint_of("", "/Matrix [0.0000005 0 0 0.0000005 0 0]"), crate::LookPaint::Paints { text: Some(true) }, "a nested tiny scale");
+    // The nested form isn't opened; the look's own text then decides.
+    let objs = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>",
+        &stream("/Type /XObject /Subtype /Form /BBox [0 0 10 10] /Resources << /XObject << /X 6 0 R >> >>", "/X Do"),
+        "<< /Type /Annot /Subtype /Widget /Rect [10 10 20 20] /AP << /N 4 0 R >> >>",
+        &stream("/Type /XObject /Subtype 7 0 R /BBox [0 0 10 10] /Matrix [1 1 1 1 0 0]", "BT (Ada) Tj ET"),
+        "/Form",
+    ];
+    let doc = build(&objs);
+    let widget = doc.get(ObjRef::new(5, 0)).as_dict().cloned().unwrap();
+    assert_eq!(crate::bake_paint(&doc, &widget, None, &mut crate::LookCheck::default()), crate::LookPaint::Unknown, "a nested form's");
+}
+
+/// Following a kept reading again is charged to the same allowance: a look without resources of
+/// its own, shared by widgets on three pages, is read once and followed again for the second
+/// page; for the third the allowance has run out, and its answer isn't known.
+#[test]
+fn following_a_kept_reading_again_is_charged() {
+    let widget = |page: usize| format!("<< /Type /Annot /Subtype /Widget /Rect [10 10 20 20] /P {page} 0 R /AP << /N 9 0 R >> >>");
+    let (w1, w2, w3) = (widget(3), widget(4), widget(5));
+    let look = stream("/Type /XObject /Subtype /Form /BBox [0 0 10 10]", &"0 0 m 10 10 l S ".repeat(10));
+    let objs = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R] /Count 3 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << >> >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << >> >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << >> >>",
+        &w1,
+        &w2,
+        &w3,
+        &look,
+    ];
+    let doc = build(&objs);
+    let pages = pdfcraft_model::pages(&doc);
+    let w = |n: u32| doc.get(ObjRef::new(n, 0)).as_dict().cloned().unwrap();
+    // One reading (ten `m`, `l` and `S`, seven units each) and one more following of its ten
+    // events.
+    let mut looks = crate::LookCheck::within(1 << 20, 70 + 10);
+    let frame = crate::LookPaint::Paints { text: Some(false) };
+    assert_eq!(crate::bake_paint(&doc, &w(6), pages.first(), &mut looks), frame);
+    assert_eq!(crate::bake_paint(&doc, &w(7), pages.get(1), &mut looks), frame);
+    assert_eq!(crate::bake_paint(&doc, &w(8), pages.get(2), &mut looks), crate::LookPaint::Unknown);
+}
+
+/// A kept answer is reused only while none of the forms it depends on is being read: a form
+/// reached at the same depth and in the same state by two paths, whose text one path finds through
+/// a form the other is already drawing (which the renderer doesn't draw again), reads as each path
+/// draws it, whichever widget comes first.
+#[test]
+fn a_kept_answer_isnt_reused_through_a_form_being_read() {
+    let form = |next: usize, content: &str| {
+        stream(&format!("/Type /XObject /Subtype /Form /BBox [0 0 10 10] /Resources << /XObject << /X {next} 0 R >> >>"), content)
+    };
+    let widget = |look: usize| format!("<< /Type /Annot /Subtype /Widget /Rect [10 10 20 20] /AP << /N {look} 0 R >> >>");
+    // 6 (X) draws 7 (Y); Y draws X back, then shows its own text. Widget 4 reaches X seven deep
+    // through 8 to 14, and Y eight deep, where Y can't draw X again (too deep) and shows its text.
+    // Widget 5 starts invisible and reaches Y six deep through 15 to 20; Y draws X (seven deep, as
+    // for widget 4, in the same state), where X can't draw Y (being drawn), and Y's own text is
+    // invisible.
+    let mut objs: Vec<String> = vec![
+        "<< /Type /Catalog /Pages 2 0 R >>".into(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>".into(),
+        widget(8),
+        widget(15),
+        form(7, "/X Do"),
+        form(6, "q 0 Tr /X Do Q BT (Ada) Tj ET"),
+    ];
+    objs.extend((8..=14).map(|n| form(if n == 14 { 6 } else { n + 1 }, "/X Do")));
+    objs.push(form(16, "3 Tr /X Do"));
+    objs.extend((16..=20).map(|n| form(if n == 20 { 7 } else { n + 1 }, "/X Do")));
+    let doc = build(&objs.iter().map(String::as_str).collect::<Vec<_>>());
+    let w = |n: u32| doc.get(ObjRef::new(n, 0)).as_dict().cloned().unwrap();
+    let alone = crate::bake_paint(&doc, &w(5), None, &mut crate::LookCheck::default());
+    assert_eq!(alone, crate::LookPaint::Paints { text: None }, "read alone");
+    let mut looks = crate::LookCheck::default();
+    assert_eq!(crate::bake_paint(&doc, &w(4), None, &mut looks), crate::LookPaint::Paints { text: Some(true) });
+    assert_eq!(crate::bake_paint(&doc, &w(5), None, &mut looks), alone, "after widget 4");
+}
+
+/// A widget look's `/BBox` and `/Matrix` are read where they are: a direct array, however long,
+/// is borrowed (no lookup) and refused by its length; a referenced one is looked up once.
+#[test]
+fn a_look_box_is_read_where_it_is() {
+    let huge = format!("[{}]", "0 ".repeat(100_000));
+    let paint_of = |bbox: &str| {
+        let objs = [
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>",
+            &stream(&format!("/Type /XObject /Subtype /Form /BBox {bbox} /Matrix {huge}"), "0 0 m 10 10 l S"),
+            "<< /Type /Annot /Subtype /Widget /Rect [10 10 20 20] /AP << /N 4 0 R >> >>",
+            "[0 0 10 10]",
+        ];
+        let doc = build(&objs);
+        let widget = doc.get(ObjRef::new(5, 0)).as_dict().cloned().unwrap();
+        crate::flatten::ARRAYS_LOOKED_UP.with(|c| c.set(0));
+        let paint = crate::bake_paint(&doc, &widget, None, &mut crate::LookCheck::default());
+        (paint, crate::flatten::ARRAYS_LOOKED_UP.with(std::cell::Cell::get))
+    };
+    assert_eq!(paint_of(&huge), (crate::LookPaint::Empty, 0), "a huge direct /BBox isn't four numbers: the renderer doesn't draw it");
+    // A huge direct /Matrix is none: the identity.
+    assert_eq!(paint_of("[0 0 10 10]"), (crate::LookPaint::Paints { text: Some(false) }, 0));
+    assert!(matches!(paint_of("6 0 R"), (crate::LookPaint::Paints { text: Some(false) }, n) if n > 0), "a referenced /BBox");
+}
+
+/// A look's `/BBox` and `/Matrix` are followed along a chain of references, the array and each
+/// number: a look whose box is two references away is placed and read, not taken as empty.
+#[test]
+fn a_look_box_is_followed_along_a_chain_of_references() {
+    let paint_of = |entries: &str| {
+        let objs = [
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>",
+            &stream(&format!("/Type /XObject /Subtype /Form {entries}"), "0 0 m 10 10 l S"),
+            "<< /Type /Annot /Subtype /Widget /Rect [10 10 20 20] /AP << /N 4 0 R >> >>",
+            "7 0 R",
+            "[0 0 10 10]",
+            "9 0 R",
+            "10",
+            "11 0 R",
+            "[1 1 1 1 0 0]",
+        ];
+        let doc = build(&objs);
+        let widget = doc.get(ObjRef::new(5, 0)).as_dict().cloned().unwrap();
+        crate::bake_paint(&doc, &widget, None, &mut crate::LookCheck::default())
+    };
+    let frame = crate::LookPaint::Paints { text: Some(false) };
+    assert_eq!(paint_of("/BBox 6 0 R"), frame, "the array two references away");
+    assert_eq!(paint_of("/BBox [0 0 8 0 R 10]"), frame, "a number two references away");
+    assert_eq!(paint_of("/BBox [0 0 10 10] /Matrix 10 0 R"), crate::LookPaint::Unknown, "a collapsing /Matrix two references away");
+}
+
+/// A look is placed whatever its scale: a unit box under a tiny uniform `/Matrix` is placed (the
+/// renderer maps it back onto the widget) and read.
+#[test]
+fn a_look_under_a_tiny_scale_is_placed_and_read() {
+    let objs = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>",
+        &stream("/Type /XObject /Subtype /Form /BBox [0 0 1 1] /Matrix [0.0000000001 0 0 0.0000000001 0 0]", "0 0 m 1 1 l S"),
+        "<< /Type /Annot /Subtype /Widget /Rect [10 10 20 20] /AP << /N 4 0 R >> >>",
+    ];
+    let doc = build(&objs);
+    let widget = doc.get(ObjRef::new(5, 0)).as_dict().cloned().unwrap();
+    assert_eq!(crate::bake_paint(&doc, &widget, None, &mut crate::LookCheck::default()), crate::LookPaint::Paints { text: Some(false) });
+}
+
+/// A graphics state that sets the font (`/Font [font size]`) sets its size as the renderer reads
+/// it: one other than zero shows text, zero doesn't, and an entry it can't read (or a state that
+/// can't be found) leaves the size unknown until the next `Tf`; one without leaves it as it was.
+#[test]
+fn a_graphics_state_sets_the_font_size_as_the_renderer_reads_it() {
+    let paint_of = |content: &str| {
+        let objs = [
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>",
+            &stream(
+                "/Type /XObject /Subtype /Form /BBox [0 0 10 10] /Resources << /ExtGState << /G1 << /Font [6 0 R 12] >> /G2 << /CA 1 >> /G3 << /Font [6 0 R 0] >> /G4 << /Font [6 0 R] >> /G5 << /ca 0 >> /G6 << /SMask << /S /Alpha >> >> /G7 << /BM /Multiply >> /G8 << /ca 1 /BM /Normal /SMask /None >> /G10 << /CA 0 >> >> >>",
+                content,
+            ),
+            "<< /Type /Annot /Subtype /Widget /Rect [10 10 20 20] /AP << /N 4 0 R >> >>",
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        ];
+        let doc = build(&objs);
+        let widget = doc.get(ObjRef::new(5, 0)).as_dict().cloned().unwrap();
+        crate::bake_paint(&doc, &widget, None, &mut crate::LookCheck::default())
+    };
+    let (text, unsure) = (crate::LookPaint::Paints { text: Some(true) }, crate::LookPaint::Paints { text: None });
+    for (content, paint) in [
+        ("BT /F1 10 Tf /G1 gs (Ada) Tj ET", text),
+        ("BT /F1 0 Tf /G1 gs (Ada) Tj ET", text),
+        ("BT /F1 10 Tf /G3 gs (Ada) Tj ET", unsure),
+        ("BT /F1 10 Tf /G4 gs (Ada) Tj ET", unsure),
+        ("BT /F1 10 Tf /G9 gs (Ada) Tj ET", unsure),
+        ("BT /F1 10 Tf /G1 gs /F1 10 Tf (Ada) Tj ET", text),
+        ("BT /F1 10 Tf /G2 gs (Ada) Tj ET", text),
+        ("BT /F1 0 Tf /G2 gs (Ada) Tj ET", unsure),
+        ("q /G1 gs Q BT /F1 10 Tf (Ada) Tj ET", text),
+        // An opacity other than 1, a soft mask or a blend mode may hide it: not known to show.
+        ("BT /F1 10 Tf /G5 gs (Ada) Tj ET", unsure),
+        ("BT /F1 10 Tf /G6 gs (Ada) Tj ET", unsure),
+        ("BT /F1 10 Tf /G7 gs (Ada) Tj ET", unsure),
+        ("BT /F1 10 Tf /G8 gs (Ada) Tj ET", text),
+        // Opacity goes with what the mode paints: a clear stroke hides stroked text, not filled.
+        ("BT /F1 10 Tf /G10 gs (Ada) Tj ET", text),
+        ("BT /F1 10 Tf /G10 gs 1 Tr (Ada) Tj ET", unsure),
+        ("BT /F1 10 Tf /G10 gs 2 Tr (Ada) Tj ET", text),
+        // A size set after a clear fill doesn't bring it back.
+        ("BT /G5 gs /F1 10 Tf (Ada) Tj ET", unsure),
+    ] {
+        assert_eq!(paint_of(content), paint, "{content}");
+    }
+}
+
+/// The placement written into the page reads back exactly: a look whose placement needs a tiny
+/// vertical scale is baked at that scale, not collapsed; one that can't be written exactly isn't
+/// written.
+#[test]
+fn a_baked_placement_is_written_exactly() {
+    let mut doc = build(&[
+        "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R] >> >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Annots [4 0 R] >>",
+        "<< /Type /Annot /Subtype /Widget /FT /Tx /T (a) /Rect [10 10 20 12] /AP << /N 5 0 R >> >>",
+        &stream("/Type /XObject /Subtype /Form /BBox [0 0 1 1] /Matrix [0.0000000001 0 0 10000 0 0]", "0 0 m 1 1 l S"),
+    ]);
+    let widgets = every_widget(&doc, crate::WidgetPlan::Bake);
+    let done = flatten_form(&mut doc, &[0], false, true, plan(&widgets)).unwrap();
+    assert!(done.blocked.is_empty(), "{:?}", done.blocked);
+    let content = page_content(&doc);
+    assert!(content.contains("100000000000. 0 0 0.0002 "), "{content}");
+    assert_eq!(crate::flatten::placement_cm([0.1, 0.0, 0.0, 1.0 / 3.0, 0.0, 0.0]).as_deref(), Some("0.1 0 0 0.3333333333333333 0 0"));
+    assert_eq!(crate::flatten::placement_cm([f64::NAN, 0.0, 0.0, 1.0, 0.0, 0.0]), None, "not finite");
+    assert_eq!(crate::flatten::placement_cm([1.0, 1.0, 1.0, 1.0, 0.0, 0.0]), None, "collapsed");
+}
+
+/// A look whose `/Matrix` alone is badly conditioned but whose placement onto the widget makes it
+/// an ordinary shear is placed, read and baked.
+#[test]
+fn a_look_placed_into_shape_is_baked() {
+    let mut doc = build(&[
+        "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R] >> >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 400] /Annots [4 0 R] >>",
+        "<< /Type /Annot /Subtype /Widget /FT /Tx /T (a) /Rect [10 10 210 110] /AP << /N 5 0 R >> >>",
+        &stream("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Matrix [1 0 1 0.0000000001 0 0]", "0 0 m 100 100 l S"),
+    ]);
+    let widget = doc.get(ObjRef::new(4, 0)).as_dict().cloned().unwrap();
+    assert_eq!(crate::bake_paint(&doc, &widget, None, &mut crate::LookCheck::default()), crate::LookPaint::Paints { text: Some(false) });
+    let widgets = every_widget(&doc, crate::WidgetPlan::Bake);
+    let done = flatten_form(&mut doc, &[0], false, true, plan(&widgets)).unwrap();
+    assert!(done.blocked.is_empty(), "{:?}", done.blocked);
+    assert!(page_content(&doc).contains(" cm /"), "baked: {}", page_content(&doc));
+}
+
+/// A look that doesn't say `/Subtype /Form` (the renderer draws an annotation's look whatever
+/// that says, but `Do` draws only a form) is baked from a copy that says so; the look itself is
+/// left as it was.
+#[test]
+fn a_look_without_a_subtype_is_baked_from_a_copy_that_has_one() {
+    let mut doc = build(&[
+        "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R] >> >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 400] /Annots [4 0 R] >>",
+        "<< /Type /Annot /Subtype /Widget /FT /Tx /T (a) /V (Ada) /Rect [10 10 210 30] /AP << /N 5 0 R >> >>",
+        &stream("/BBox [0 0 1 1] /Matrix [0.0000000001 0 0 0.0000000001 0 0]", "BT (Ada) Tj ET"),
+    ]);
+    let widgets = every_widget(&doc, crate::WidgetPlan::Bake);
+    let done = flatten_form(&mut doc, &[0], false, true, plan(&widgets)).unwrap();
+    assert!(done.blocked.is_empty(), "{:?}", done.blocked);
+    let page = &pdfcraft_model::pages(&doc)[0];
+    let resources = doc.resolve(page.dict.get(b"Resources").unwrap());
+    let xobjects = doc.resolve(resources.as_dict().unwrap().get(b"XObject").unwrap());
+    let drawn: Vec<ObjRef> = xobjects.as_dict().unwrap().iter().filter_map(|(_, v)| v.as_ref()).collect();
+    assert_eq!(drawn.len(), 1);
+    assert_ne!(drawn[0], ObjRef::new(5, 0), "a copy");
+    let copy = doc.get(drawn[0]);
+    let copy = copy.as_dict().unwrap();
+    assert_eq!((copy.name(b"Type"), copy.name(b"Subtype")), (Some(&b"XObject"[..]), Some(&b"Form"[..])));
+    assert_eq!(doc.get(ObjRef::new(5, 0)).as_dict().unwrap().get(b"Subtype"), None, "the look is left as it was");
+}
+
+/// Text inside marked content that marks optional content (tagged `/OC`, or with properties that
+/// are an optional content group or membership, written in or named) may be hidden by a layer
+/// that is off: it isn't known to show. Other marked content leaves it as it is, and `EMC` ends
+/// it; a form drawn inside optional content starts inside it.
+#[test]
+fn text_in_optional_marked_content_isnt_known_to_show() {
+    let paint_of = |content: &str, inner: &str| {
+        let objs = [
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>",
+            &stream(
+                "/Type /XObject /Subtype /Form /BBox [0 0 10 10] /Resources << /XObject << /X 6 0 R >> /Properties << /L 7 0 R /S << /MCID 0 >> >> >>",
+                content,
+            ),
+            "<< /Type /Annot /Subtype /Widget /Rect [10 10 20 20] /AP << /N 4 0 R >> >>",
+            &stream("/Type /XObject /Subtype /Form /BBox [0 0 10 10]", inner),
+            "<< /Type /OCG /Name (Layer) >>",
+        ];
+        let doc = build(&objs);
+        let widget = doc.get(ObjRef::new(5, 0)).as_dict().cloned().unwrap();
+        crate::bake_paint(&doc, &widget, None, &mut crate::LookCheck::default())
+    };
+    let (text, unsure) = (crate::LookPaint::Paints { text: Some(true) }, crate::LookPaint::Paints { text: None });
+    for (content, paint) in [
+        ("/OC /L BDC BT (Ada) Tj ET EMC", unsure),
+        ("/Span /L BDC BT (Ada) Tj ET EMC", unsure),
+        ("/Span << /Type /OCG >> BDC BT (Ada) Tj ET EMC", unsure),
+        ("/Span /S BDC BT (Ada) Tj ET EMC", text),
+        ("/Span /Missing BDC BT (Ada) Tj ET EMC", text),
+        ("/Tx BMC BT (Ada) Tj ET EMC", text),
+        ("/OC /L BDC EMC BT (Ada) Tj ET", text),
+        ("/OC /L BDC /Tx BMC EMC BT (Ada) Tj ET EMC", unsure),
+        ("EMC BT (Ada) Tj ET", text),
+    ] {
+        assert_eq!(paint_of(content, ""), paint, "{content}");
+    }
+    assert_eq!(paint_of("/OC /L BDC /X Do EMC", "BT (Ada) Tj ET"), unsure, "a form drawn inside optional content");
+    assert_eq!(paint_of("/OC /L BDC EMC /X Do", "BT (Ada) Tj ET"), text, "a form drawn after it");
+}
+
+/// A graphics state named many times is looked up once for the resources it is found in, its
+/// dictionary read where it is.
+#[test]
+fn a_graphics_state_is_looked_up_once() {
+    let objs = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>",
+        &stream(
+            "/Type /XObject /Subtype /Form /BBox [0 0 10 10] /Resources << /ExtGState << /G << /CA 1 >> >> >>",
+            &format!("{}BT /F1 10 Tf (Ada) Tj ET", "/G gs ".repeat(1_000)),
+        ),
+        "<< /Type /Annot /Subtype /Widget /Rect [10 10 20 20] /AP << /N 4 0 R >> >>",
+    ];
+    let doc = build(&objs);
+    let widget = doc.get(ObjRef::new(5, 0)).as_dict().cloned().unwrap();
+    crate::flatten::RESOURCE_READS.with(|c| c.set(0));
+    assert_eq!(crate::bake_paint(&doc, &widget, None, &mut crate::LookCheck::default()), crate::LookPaint::Paints { text: Some(true) });
+    assert_eq!(crate::flatten::RESOURCE_READS.with(std::cell::Cell::get), 1);
+}
+
+/// What a look's graphics states tell is kept only for so many bytes of names: past that it is
+/// looked up again rather than kept, and the answer is the same.
+#[test]
+fn resource_names_are_kept_only_up_to_a_size() {
+    let objs = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>",
+        &stream(
+            "/Type /XObject /Subtype /Form /BBox [0 0 10 10] /Resources << /ExtGState << /G << /CA 1 >> >> >>",
+            &format!("{}BT /F1 10 Tf (Ada) Tj ET", "/G gs ".repeat(10)),
+        ),
+        "<< /Type /Annot /Subtype /Widget /Rect [10 10 20 20] /AP << /N 4 0 R >> >>",
+    ];
+    let doc = build(&objs);
+    let widget = doc.get(ObjRef::new(5, 0)).as_dict().cloned().unwrap();
+    let text = crate::LookPaint::Paints { text: Some(true) };
+    for (cap, reads) in [(1 << 20, 1), (0, 10)] {
+        crate::flatten::RESOURCE_READS.with(|c| c.set(0));
+        let mut looks = crate::LookCheck::default().keeping_names(cap);
+        assert_eq!(crate::bake_paint(&doc, &widget, None, &mut looks), text);
+        assert_eq!(crate::flatten::RESOURCE_READS.with(std::cell::Cell::get), reads, "kept up to {cap} bytes");
+    }
+}
+
+/// A look with resources of its own that draws no form without them uses nothing of the page:
+/// its answer is kept once for every page, so widgets on many pages sharing it cost one reading.
+#[test]
+fn a_look_using_nothing_of_the_page_is_read_once_for_all_pages() {
+    let widget = |page: usize| format!("<< /Type /Annot /Subtype /Widget /Rect [10 10 20 20] /P {page} 0 R /AP << /N 9 0 R >> >>");
+    let (w1, w2, w3) = (widget(3), widget(4), widget(5));
+    let look = stream("/Type /XObject /Subtype /Form /BBox [0 0 10 10] /Resources << >>", &"0 0 m 10 10 l S ".repeat(10));
+    let objs = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R] /Count 3 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << >> >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << >> >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << >> >>",
+        &w1,
+        &w2,
+        &w3,
+        &look,
+    ];
+    let doc = build(&objs);
+    let pages = pdfcraft_model::pages(&doc);
+    let w = |n: u32| doc.get(ObjRef::new(n, 0)).as_dict().cloned().unwrap();
+    // Exactly one reading (ten `m`, `l` and `S`, seven units each): no unit left to follow it
+    // again, so every page after the first must reuse the answer.
+    let mut looks = crate::LookCheck::within(1 << 20, 70);
+    let frame = crate::LookPaint::Paints { text: Some(false) };
+    for (n, page) in [(6, 0), (7, 1), (8, 2)] {
+        assert_eq!(crate::bake_paint(&doc, &w(n), pages.get(page), &mut looks), frame, "page {page}");
+    }
+}
+
+/// Annotations sharing a look without `/Subtype /Form` are baked from one copy of it.
+#[test]
+fn a_shared_look_without_a_subtype_is_copied_once() {
+    let mut doc = build(&[
+        "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R 5 0 R] >> >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 400] /Annots [4 0 R 5 0 R] >>",
+        "<< /Type /Annot /Subtype /Widget /FT /Tx /T (a) /Rect [10 10 210 30] /AP << /N 6 0 R >> >>",
+        "<< /Type /Annot /Subtype /Widget /FT /Tx /T (b) /Rect [10 50 210 70] /AP << /N 6 0 R >> >>",
+        &stream("/BBox [0 0 200 20]", "0 0 m 200 20 l S"),
+    ]);
+    let widgets = every_widget(&doc, crate::WidgetPlan::Bake);
+    let done = flatten_form(&mut doc, &[0], false, true, plan(&widgets)).unwrap();
+    assert!(done.blocked.is_empty(), "{:?}", done.blocked);
+    let page = &pdfcraft_model::pages(&doc)[0];
+    let resources = doc.resolve(page.dict.get(b"Resources").unwrap());
+    let xobjects = doc.resolve(resources.as_dict().unwrap().get(b"XObject").unwrap());
+    let drawn: std::collections::HashSet<ObjRef> = xobjects.as_dict().unwrap().iter().filter_map(|(_, v)| v.as_ref()).collect();
+    assert_eq!(drawn.len(), 1, "{drawn:?}");
+    assert!(!drawn.contains(&ObjRef::new(6, 0)), "a copy, not the look");
+}
+
+/// A form without resources of its own drawn inside a look takes its marked content's named
+/// properties from the page, as the renderer does, not from the look that draws it: the page's
+/// layer may hide its text, the look's can't.
+#[test]
+fn a_form_without_resources_names_the_pages_properties() {
+    let paint_of = |look_properties: &str, page_properties: &str| {
+        let page = format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << /Properties << {page_properties} >> >> >>");
+        let look = stream(
+            &format!("/Type /XObject /Subtype /Form /BBox [0 0 10 10] /Resources << /XObject << /X 6 0 R >> /Properties << {look_properties} >> >>"),
+            "/X Do",
+        );
+        let objs = [
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            &page,
+            &look,
+            "<< /Type /Annot /Subtype /Widget /Rect [10 10 20 20] /P 3 0 R /AP << /N 4 0 R >> >>",
+            &stream("/Type /XObject /Subtype /Form /BBox [0 0 10 10]", "/Span /L BDC BT (Ada) Tj ET EMC"),
+            "<< /Type /OCG /Name (Layer) >>",
+        ];
+        let doc = build(&objs);
+        let pages = pdfcraft_model::pages(&doc);
+        let widget = doc.get(ObjRef::new(5, 0)).as_dict().cloned().unwrap();
+        crate::bake_paint(&doc, &widget, pages.first(), &mut crate::LookCheck::default())
+    };
+    assert_eq!(paint_of("/L 7 0 R", ""), crate::LookPaint::Paints { text: Some(true) }, "the look's layer");
+    assert_eq!(paint_of("", "/L 7 0 R"), crate::LookPaint::Paints { text: None }, "the page's layer");
+}
+
+/// A nested form whose `/Subtype` is a reference to `/Form` is read as a form, as the renderer
+/// reads it: its text counts.
+#[test]
+fn a_nested_form_with_an_indirect_subtype_is_read() {
+    let objs = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>",
+        &stream("/Type /XObject /Subtype /Form /BBox [0 0 10 10] /Resources << /XObject << /X 6 0 R >> >>", "q /X Do Q"),
+        "<< /Type /Annot /Subtype /Widget /Rect [10 10 20 20] /AP << /N 4 0 R >> >>",
+        &stream("/Type /XObject /Subtype 7 0 R /BBox [0 0 10 10]", "BT (Ada) Tj ET"),
+        "/Form",
+    ];
+    let doc = build(&objs);
+    let widget = doc.get(ObjRef::new(5, 0)).as_dict().cloned().unwrap();
+    assert_eq!(crate::bake_paint(&doc, &widget, None, &mut crate::LookCheck::default()), crate::LookPaint::Paints { text: Some(true) });
+}
+
 /// A field tree whose `/Kids` lead back to themselves through a dictionary written into the list
 /// ends: the form is kept, with that entry said, instead of the check walking it forever.
 #[test]
