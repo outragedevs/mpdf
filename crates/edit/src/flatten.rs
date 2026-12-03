@@ -93,21 +93,26 @@ pub enum LookPaint {
     Paints,
     /// It paints nothing (or there is nothing to place it on): a viewer shows nothing for it.
     Empty,
-    /// It couldn't be read to the end of what was needed (it couldn't be decoded, or the
-    /// allowance ran out): whether it paints isn't known.
+    /// It couldn't be read to the end of what was needed (it couldn't be decoded, it is longer
+    /// than one look may be, the allowance ran out, or the content parser skipped some of it or
+    /// can't tell an inline image's end, which the renderer may still draw): whether it paints
+    /// isn't known.
     Unknown,
 }
 
 /// How many bytes [`LookCheck`] decodes in all, over every look of a form.
 const LOOK_BYTES: usize = 256 << 20;
-/// How many operators [`LookCheck`] reads in all, over every look of a form.
+/// How many operators and operands [`LookCheck`] reads in all, over every look of a form.
 const LOOK_OPS: usize = 1_000_000;
+/// The most bytes one look may decode to. The content parser holds an operator's operands until
+/// it reads the operator, so this bounds what it holds for any look.
+const LOOK_MAX_BYTES: usize = 1 << 20;
 
 /// Reads stored looks for [`bake_paint`]: each stream once (the answer is kept for the widgets
 /// that share it), up to its first painting operator, all against one allowance of bytes decoded
-/// and operators read, so a form can't make the check run for ever.
+/// and operators and operands read, so a form can't make the check run for ever.
 pub struct LookCheck {
-    budget: pdfcraft_cos::DecodeBudget,
+    bytes: usize,
     ops: usize,
     known: HashMap<ObjRef, LookPaint>,
 }
@@ -119,9 +124,10 @@ impl Default for LookCheck {
 }
 
 impl LookCheck {
-    /// A check that decodes at most `bytes` and reads at most `ops` operators in all.
+    /// A check that decodes at most `bytes` and reads at most `ops` operators and operands in
+    /// all.
     pub fn within(bytes: usize, ops: usize) -> Self {
-        Self { budget: pdfcraft_cos::DecodeBudget::new(bytes, 0), ops, known: HashMap::new() }
+        Self { bytes, ops, known: HashMap::new() }
     }
 
     fn paint(&mut self, doc: &Document, r: ObjRef, stream: &pdfcraft_cos::Stream) -> LookPaint {
@@ -130,12 +136,15 @@ impl LookCheck {
         }
         #[cfg(test)]
         LOOK_READS.with(|c| c.set(c.get().saturating_add(1)));
-        let paint = match self.budget.decode_strict(doc, stream) {
+        let decoded = pdfcraft_cos::DecodeBudget::new(self.bytes.min(LOOK_MAX_BYTES), 0).decode_strict(doc, stream);
+        let paint = match decoded {
             Err(_) => LookPaint::Unknown,
             Ok(content) => {
+                self.bytes = self.bytes.saturating_sub(content.len());
+                let mut ops = pdfcraft_content::ops(&content);
                 let mut paint = LookPaint::Empty;
-                for op in pdfcraft_content::ops(&content) {
-                    let Some(left) = self.ops.checked_sub(1) else {
+                for op in ops.by_ref() {
+                    let Some(left) = self.ops.checked_sub(op.operands.len().saturating_add(1)) else {
                         paint = LookPaint::Unknown;
                         break;
                     };
@@ -144,6 +153,10 @@ impl LookCheck {
                         paint = LookPaint::Paints;
                         break;
                     }
+                }
+                // Nothing painting was read, but what wasn't read may paint.
+                if paint == LookPaint::Empty && (ops.skipped() > 0 || ops.ambiguous_images() > 0) {
+                    paint = LookPaint::Unknown;
                 }
                 paint
             }

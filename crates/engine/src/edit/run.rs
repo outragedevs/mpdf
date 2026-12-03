@@ -1272,7 +1272,10 @@ fn widget_plan(
     use pdfcraft_edit::{Blocker, WidgetPlan};
     let widget = doc.get(w.obj);
     if pdfcraft_forms::viewer_makes_look(doc, f, w, need) {
-        match (need, pdfcraft_forms::viewer_look_visible(doc, f, w)) {
+        // `/NeedAppearances` alone makes the viewer draw over a stored look, which may not show
+        // what is shown; a widget with none is drawn anyway, and goes when that draws nothing.
+        let forced = need && !pdfcraft_forms::viewer_makes_look(doc, f, w, false);
+        match (forced, pdfcraft_forms::viewer_look_visible(doc, f, w)) {
             (true, _) => WidgetPlan::Block(Blocker::NeedAppearances),
             (false, true) => WidgetPlan::Block(Blocker::NoAppearance),
             (false, false) => WidgetPlan::Drop,

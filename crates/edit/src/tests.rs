@@ -970,6 +970,28 @@ fn a_shared_look_is_read_once_and_one_past_the_allowance_is_unknown() {
     assert_eq!(crate::bake_paint(&doc, &widget, &mut short), crate::LookPaint::Unknown, "two operators read, the painting one not reached");
 }
 
+/// A look the content parser can't read whole isn't known to paint nothing: an inline image only
+/// the renderer reads (a stray operand before `ID`), or a look longer than one may be (its
+/// operands would all be held before the operator that paints).
+#[test]
+fn a_look_the_parser_cant_read_whole_is_unknown() {
+    let long = format!("{}0 0 m 10 10 l S", "0 ".repeat(600_000));
+    for content in ["q 10 0 0 10 0 0 cm BI /W 1 /H 1 /CS /G /BPC 8 7 ID 0 EI Q", long.as_str()] {
+        let look = stream("/Type /XObject /Subtype /Form /BBox [0 0 10 10]", content);
+        let objs = [
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>",
+            &look,
+            "<< /Type /Annot /Subtype /Widget /Rect [10 10 20 20] /AP << /N 4 0 R >> >>",
+        ];
+        let doc = build(&objs);
+        let widget = doc.get(ObjRef::new(5, 0)).as_dict().cloned().unwrap();
+        let paint = crate::bake_paint(&doc, &widget, &mut crate::LookCheck::default());
+        assert_eq!(paint, crate::LookPaint::Unknown, "{}", &content[..content.len().min(60)]);
+    }
+}
+
 /// A field tree whose `/Kids` lead back to themselves through a dictionary written into the list
 /// ends: the form is kept, with that entry said, instead of the check walking it forever.
 #[test]

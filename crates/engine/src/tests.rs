@@ -5464,6 +5464,42 @@ fn a_look_that_couldnt_be_checked_keeps_the_form() {
     assert_eq!(d.edit_notices, [EditNotice::FieldsNotFlattened { count: 1, fields: vec![("go".into(), crate::FieldBlock::Unchecked)] }]);
 }
 
+/// Under `/NeedAppearances` a push button with no stored look is drawn because it has none, and
+/// with no caption, icon or frame that draws nothing: it goes with the form.
+#[test]
+fn an_empty_push_button_doesnt_keep_a_form_that_leaves_looks_to_the_viewer() {
+    let pdf = flatten_form(
+        "/NeedAppearances true",
+        "6 0 R",
+        &["<< /Type /Annot /Subtype /Widget /FT /Btn /Ff 65536 /T (go) /Rect [20 360 180 380] /P 3 0 R >>"],
+    );
+    let mut s = Session::new().with_clock(|| 1_700_000_000);
+    let id = s.open("form.pdf", None, Arc::new(pdf), None).unwrap();
+    s.apply(id, Edit::Flatten { comments: false, fields: true }).unwrap();
+    let d = s.get(id).unwrap();
+    assert!(d.edit_notices.is_empty(), "{:?}", d.edit_notices);
+    assert!(d.dirty && d.form.is_empty());
+}
+
+/// A button whose stored look is an inline image only the renderer reads isn't known to show
+/// nothing: it keeps the form, said.
+#[test]
+fn a_button_whose_look_only_the_renderer_reads_keeps_the_form() {
+    let content = "q 10 0 0 10 0 0 cm BI /W 1 /H 1 /CS /G /BPC 8 7 ID 0 EI Q";
+    let look = format!("<< /Type /XObject /Subtype /Form /BBox [0 0 160 20] /Length {} >>\nstream\n{content}\nendstream", content.len());
+    let pdf = flatten_form(
+        "",
+        "6 0 R",
+        &["<< /Type /Annot /Subtype /Widget /FT /Btn /Ff 65536 /T (go) /Rect [20 360 180 380] /P 3 0 R /AP << /N 7 0 R >> >>", &look],
+    );
+    let mut s = Session::new().with_clock(|| 1_700_000_000);
+    let id = s.open("form.pdf", None, Arc::new(pdf), None).unwrap();
+    s.apply(id, Edit::Flatten { comments: false, fields: true }).unwrap();
+    let d = s.get(id).unwrap();
+    assert!(!d.dirty, "nothing changed");
+    assert_eq!(d.edit_notices, [EditNotice::FieldsNotFlattened { count: 1, fields: vec![("go".into(), crate::FieldBlock::Unchecked)] }]);
+}
+
 /// The Off-state rules are a check box's or radio button's: a filled text field whose widget
 /// says `/AS /Off` and stores no look still shows its value in a viewer, so it keeps the form,
 /// its value untouched.
