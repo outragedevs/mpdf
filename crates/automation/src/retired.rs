@@ -113,6 +113,12 @@ pub(crate) fn check(tool: &str, args: &mut Map<String, Value>) -> Result<bool, T
     let mut removed = false;
     for r in RETIRED.iter().filter(|r| r.tools.contains(&tool)) {
         let Some(value) = args.get(r.arg) else { continue };
+        // `null` is no value: the tools read it as left out (`Args::get`), so it is dropped.
+        if value.is_null() {
+            args.remove(r.arg);
+            removed = true;
+            continue;
+        }
         // Read as the tool read it before the removal: as written, or trimmed in any case
         // (" OCRS "). Only a string can pass: the old parsers took no other type.
         let still = value.as_str().is_some_and(|v| r.still.iter().any(|s| if r.exact { v == *s } else { v.trim().eq_ignore_ascii_case(s) }));
@@ -200,6 +206,12 @@ mod tests {
             ("doc_export_office", json!({"path": "out.docx", "html_mode": "simple"}), false),
             ("doc_export_office", json!({"path": "out.html", "html_mode": "rich"}), false),
             ("doc_export_office", json!({"path": "out.HTM", "html_mode": "rich"}), false),
+            // `null` is left out, as every tool reads it.
+            ("ocr_recognize", json!({"engine": null}), true),
+            ("ocr_words", json!({"strategy": null}), true),
+            ("doc_print", json!({"color_management": null, "color_profile": null}), true),
+            ("doc_print", json!({"rendering_intent": null, "black_point_compensation": null, "driver_color_off": null}), true),
+            ("doc_export_office", json!({"path": "out.html", "html_mode": null}), true),
         ] {
             let mut map = args.as_object().cloned().unwrap_or_default();
             let result = check(tool, &mut map);

@@ -14348,6 +14348,11 @@ fn removed_options_are_refused_before_running() {
     says(err(&mut a, "doc_print", json!({"doc": doc, "path": "q.pdf", "color_management": "Printer"})), "color_management");
     says(err(&mut a, "doc_export_office", json!({"doc": doc, "path": "b.docx", "html_mode": " Rich "})), "html_mode");
     assert!(!dir.join("q.pdf").exists() && !dir.join("b.docx").exists());
+    // `null` is no value, as for every argument: left out, directly and through command_run.
+    ok(&mut a, "doc_print", json!({"doc": doc, "path": "n.pdf", "color_profile": null, "rendering_intent": null}));
+    assert!(dir.join("n.pdf").exists());
+    let exported = ok(&mut a, "command_run", run("export.docx", json!({"doc": doc, "path": "n.docx", "html_mode": null})));
+    assert!(dir.join("n.docx").exists() && exported.get("warnings").is_none(), "{exported}");
 }
 
 /// Over MCP's own tools/call, as in every other route: a removed option is refused by name as a
@@ -14367,6 +14372,8 @@ fn mcp_refuses_removed_options_by_name_and_keeps_unknown_keys_invalid() {
     let printed =
         rpc(&mut s, 4, "tools/call", json!({"name": "doc_print", "arguments": {"doc": doc, "path": "p.pdf", "color_management": "printer"}}));
     assert_eq!(printed["result"]["isError"], false, "{printed}");
+    let nulls = rpc(&mut s, 6, "tools/call", json!({"name": "doc_print", "arguments": {"doc": doc, "path": "n.pdf", "color_profile": null}}));
+    assert_eq!(nulls["result"]["isError"], false, "null is left out: {nulls}");
     let unknown = rpc(&mut s, 5, "tools/call", json!({"name": "doc_print", "arguments": {"doc": doc, "path": "p.pdf", "colour": 1}}));
     assert_eq!(unknown["error"]["code"], -32602, "{unknown}");
 }

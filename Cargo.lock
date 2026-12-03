@@ -5038,11 +5038,8 @@ dependencies = [
 name = "pdfcraft-platform"
 version = "0.22.0"
 dependencies = [
- "async-channel",
- "futures-lite",
  "log",
  "rustix 1.1.6",
- "zbus",
 ]
 
 [[package]]
