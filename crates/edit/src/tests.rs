@@ -1349,7 +1349,8 @@ fn a_huge_bbox_drawn_many_times_is_checked_once() {
 
 /// Text counts as shown only in the plain case: mode 0–2 or 4–6 and every matrix on the way
 /// invertible, a font size and scale that aren't zero. Text in any other case (`3 Tr`, `7 Tr`, a
-/// mode that isn't one of those, a collapsing `cm`, `Tm` or form `/Matrix`, a zero size or scale)
+/// mode that isn't one of those (its operand read as the renderer reads it, a real toward zero),
+/// a collapsing `cm`, `Tm` or form `/Matrix`, a zero size or scale)
 /// paints, but isn't known to show. `q`/`Q` save and bring back that state, `BT` starts the text
 /// matrix afresh, and a form drawn starts in the state it is drawn in.
 #[test]
@@ -1376,7 +1377,12 @@ fn text_counts_as_shown_only_in_the_plain_case() {
         ("BT 4 Tr (Ada) Tj ET", text),
         ("BT 6 Tr (Ada) Tj ET", text),
         ("BT 9 Tr (Ada) Tj ET", unsure),
-        ("BT 2.5 Tr (Ada) Tj ET", unsure),
+        ("BT 2.5 Tr (Ada) Tj ET", text),
+        ("BT 0.0 Tr (Ada) Tj ET", text),
+        ("BT 3.0 Tr (Ada) Tj ET", unsure),
+        ("BT 3.5 Tr (Ada) Tj ET", unsure),
+        ("BT 7.9 Tr (Ada) Tj ET", unsure),
+        ("BT /X Tr (Ada) Tj ET", unsure),
         ("q 3 Tr Q BT (Ada) Tj ET", text),
         ("3 Tr q 0 Tr Q BT (Ada) Tj ET", unsure),
         ("3 Tr BT [(Ada)] TJ ET BT 0 Tr (Ada) Tj ET", text),
@@ -1776,6 +1782,57 @@ fn a_graphics_state_is_looked_up_once() {
     crate::flatten::RESOURCE_READS.with(|c| c.set(0));
     assert_eq!(crate::bake_paint(&doc, &widget, None, &mut crate::LookCheck::default()), crate::LookPaint::Paints { text: Some(true) });
     assert_eq!(crate::flatten::RESOURCE_READS.with(std::cell::Cell::get), 1);
+}
+
+/// Annotations sharing a look without `/Subtype /Form` are baked from one copy of it.
+#[test]
+fn a_shared_look_without_a_subtype_is_copied_once() {
+    let mut doc = build(&[
+        "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R 5 0 R] >> >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 400] /Annots [4 0 R 5 0 R] >>",
+        "<< /Type /Annot /Subtype /Widget /FT /Tx /T (a) /Rect [10 10 210 30] /AP << /N 6 0 R >> >>",
+        "<< /Type /Annot /Subtype /Widget /FT /Tx /T (b) /Rect [10 50 210 70] /AP << /N 6 0 R >> >>",
+        &stream("/BBox [0 0 200 20]", "0 0 m 200 20 l S"),
+    ]);
+    let widgets = every_widget(&doc, crate::WidgetPlan::Bake);
+    let done = flatten_form(&mut doc, &[0], false, true, plan(&widgets)).unwrap();
+    assert!(done.blocked.is_empty(), "{:?}", done.blocked);
+    let page = &pdfcraft_model::pages(&doc)[0];
+    let resources = doc.resolve(page.dict.get(b"Resources").unwrap());
+    let xobjects = doc.resolve(resources.as_dict().unwrap().get(b"XObject").unwrap());
+    let drawn: std::collections::HashSet<ObjRef> = xobjects.as_dict().unwrap().iter().filter_map(|(_, v)| v.as_ref()).collect();
+    assert_eq!(drawn.len(), 1, "{drawn:?}");
+    assert!(!drawn.contains(&ObjRef::new(6, 0)), "a copy, not the look");
+}
+
+/// A form without resources of its own drawn inside a look takes its marked content's named
+/// properties from the page, as the renderer does, not from the look that draws it: the page's
+/// layer may hide its text, the look's can't.
+#[test]
+fn a_form_without_resources_names_the_pages_properties() {
+    let paint_of = |look_properties: &str, page_properties: &str| {
+        let page = format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << /Properties << {page_properties} >> >> >>");
+        let look = stream(
+            &format!("/Type /XObject /Subtype /Form /BBox [0 0 10 10] /Resources << /XObject << /X 6 0 R >> /Properties << {look_properties} >> >>"),
+            "/X Do",
+        );
+        let objs = [
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            &page,
+            &look,
+            "<< /Type /Annot /Subtype /Widget /Rect [10 10 20 20] /P 3 0 R /AP << /N 4 0 R >> >>",
+            &stream("/Type /XObject /Subtype /Form /BBox [0 0 10 10]", "/Span /L BDC BT (Ada) Tj ET EMC"),
+            "<< /Type /OCG /Name (Layer) >>",
+        ];
+        let doc = build(&objs);
+        let pages = pdfcraft_model::pages(&doc);
+        let widget = doc.get(ObjRef::new(5, 0)).as_dict().cloned().unwrap();
+        crate::bake_paint(&doc, &widget, pages.first(), &mut crate::LookCheck::default())
+    };
+    assert_eq!(paint_of("/L 7 0 R", ""), crate::LookPaint::Paints { text: Some(true) }, "the look's layer");
+    assert_eq!(paint_of("", "/L 7 0 R"), crate::LookPaint::Paints { text: None }, "the page's layer");
 }
 
 /// A nested form whose `/Subtype` is a reference to `/Form` is read as a form, as the renderer

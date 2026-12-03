@@ -127,8 +127,20 @@ const LOOK_VISITS: usize = 1_000_000;
 const LOOK_SAVES: usize = 256;
 
 /// Where [`LookCheck`] starts reading a look: the look, the object whose resources it uses (for one
-/// without its own), how deep, and in what state.
-type Start = (ObjRef, Option<ObjRef>, usize, Ink);
+/// without its own), how deep, in what state, and on what page (whose properties a form without
+/// resources of its own, here or drawn inside it, uses).
+type Start = (ObjRef, Option<ObjRef>, usize, Ink, Option<ObjRef>);
+
+/// The resources a look being read finds things in, each with the object they belong to:
+/// `resources` for what it draws and the graphics states it sets (its own, or without the entry
+/// its caller's), `properties` for its marked content's named properties (its own, or without the
+/// entry the page's, as the renderer's `Resources::for_form` takes them), and the `page`'s.
+#[derive(Clone, Copy)]
+struct Scope<'a> {
+    resources: Option<(&'a Dict, ObjRef)>,
+    properties: Option<(&'a Dict, ObjRef)>,
+    page: Option<(&'a Dict, ObjRef)>,
+}
 
 /// Reads stored looks for [`bake_paint`] as the renderer draws them: in operator order, into each
 /// form a look draws when it draws it, stopping at the first text shown, all against one allowance
@@ -184,6 +196,19 @@ impl Ink {
     fn shows(self) -> bool {
         self.mode && self.matrix && self.size && self.scale && self.followed && self.layer
     }
+}
+
+/// Whether `n Tr` sets a mode that shows text (0–2, 4–6), its operand read as the renderer reads it:
+/// a number, a real taken toward zero (`0.0` is 0, `2.5` is 2). Any other mode, or an operand that
+/// isn't a number, isn't known to show it.
+fn shown_mode(op: &pdfcraft_content::Op) -> bool {
+    let mode = match op.back(0) {
+        Some(Object::Int(n)) => *n,
+        // `as` takes a real toward zero, as the renderer's does; reals here are finite.
+        Some(Object::Real(r)) if r.is_finite() => *r as i64,
+        _ => return false,
+    };
+    matches!(mode, 0..=2 | 4..=6)
 }
 
 /// Whether `m` (a matrix's six numbers) is finite and invertible: it doesn't collapse what it
@@ -250,7 +275,7 @@ impl Event {
             b"Do" => Some(Event::Draw(op.last_name().map(<[u8]>::to_vec))),
             b"q" => Some(Event::Save),
             b"Q" => Some(Event::Restore),
-            b"Tr" => Some(Event::Mode(matches!(op.back(0), Some(Object::Int(0..=2 | 4..=6))))),
+            b"Tr" => Some(Event::Mode(shown_mode(op))),
             b"cm" => Some(Event::Concat(matrix_of(op).is_some_and(invertible))),
             b"BT" => Some(Event::Begin),
             b"Tm" => Some(Event::TextMatrix(matrix_of(op).is_some_and(invertible))),
@@ -379,7 +404,7 @@ impl LookCheck {
         doc: &Document,
         r: ObjRef,
         stream: &pdfcraft_cos::Stream,
-        inherited: Option<(&Dict, ObjRef)>,
+        inherited: Scope<'_>,
         depth: usize,
         ink: Ink,
     ) -> (LookPaint, bool, Option<Vec<ObjRef>>) {
@@ -387,7 +412,8 @@ impl LookCheck {
         let none = Dict::new();
         let own = stream.dict.get(b"Resources").map(|o| doc.resolve(o));
         let own = own.as_deref().map(|o| o.as_dict().unwrap_or(&none));
-        let key = (r, if own.is_some() { None } else { inherited.map(|(_, owner)| owner) }, depth, ink);
+        let page = inherited.page.map(|(_, owner)| owner);
+        let key = (r, if own.is_some() { None } else { inherited.resources.map(|(_, owner)| owner) }, depth, ink, page);
         if let Some((known, deps)) = self.known.get(&key).filter(|(_, deps)| !deps.iter().any(|d| self.open.contains(d))) {
             return (*known, false, Some(deps.clone()));
         }
@@ -397,7 +423,8 @@ impl LookCheck {
         if !self.open.insert(r) {
             return (LookPaint::Unknown, true, Some(vec![r]));
         }
-        let resources = own.map(|d| (d, r)).or(inherited);
+        let own = own.map(|d| (d, r));
+        let scope = Scope { resources: own.or(inherited.resources), properties: own.or(inherited.page), page: inherited.page };
         let mut walk = Walk {
             paints: false,
             text: false,
@@ -424,7 +451,7 @@ impl LookCheck {
                 break;
             };
             self.ops = left;
-            if self.step(doc, resources, depth, &mut walk, event) {
+            if self.step(doc, scope, depth, &mut walk, event) {
                 stopped = true;
                 break;
             }
@@ -432,7 +459,7 @@ impl LookCheck {
         if !stopped {
             match self.scans.get(&r).map_or((0, None), |s| (s.read, s.end)) {
                 (_, Some(unread)) => walk.unread |= unread,
-                (read, None) => self.read_on(doc, r, stream, read, (resources, depth), &mut walk),
+                (read, None) => self.read_on(doc, r, stream, read, (scope, depth), &mut walk),
             }
         }
         let paint = walk.paint();
@@ -451,7 +478,7 @@ impl LookCheck {
         r: ObjRef,
         stream: &pdfcraft_cos::Stream,
         skip: usize,
-        (resources, depth): (Option<(&Dict, ObjRef)>, usize),
+        (scope, depth): (Scope<'_>, usize),
         walk: &mut Walk,
     ) {
         #[cfg(test)]
@@ -485,18 +512,18 @@ impl LookCheck {
             scan.read = scan.read.saturating_add(1);
             let Some(event) = Event::of(&op) else { continue };
             scan.events.push(event.clone());
-            if self.step(doc, resources, depth, walk, event) {
+            if self.step(doc, scope, depth, walk, event) {
                 return;
             }
         }
     }
 
     /// Follow one `event` of a look being read; `true` once it has shown text.
-    fn step(&mut self, doc: &Document, resources: Option<(&Dict, ObjRef)>, depth: usize, walk: &mut Walk, event: Event) -> bool {
+    fn step(&mut self, doc: &Document, scope: Scope<'_>, depth: usize, walk: &mut Walk, event: Event) -> bool {
         if walk.lost {
             walk.ink.followed = false;
         }
-        let shown = self.follow(doc, resources, depth, walk, event);
+        let shown = self.follow(doc, scope, depth, walk, event);
         if walk.lost {
             walk.ink.followed = false;
         }
@@ -504,7 +531,7 @@ impl LookCheck {
     }
 
     /// [`LookCheck::step`], before a lost state is marked.
-    fn follow(&mut self, doc: &Document, resources: Option<(&Dict, ObjRef)>, depth: usize, walk: &mut Walk, event: Event) -> bool {
+    fn follow(&mut self, doc: &Document, scope: Scope<'_>, depth: usize, walk: &mut Walk, event: Event) -> bool {
         match event {
             Event::Paint => walk.paints = true,
             // Text paints whether or not it shows; it counts as shown only in the plain case.
@@ -524,12 +551,12 @@ impl LookCheck {
             // A graphics state may set the font and its size (`/Font`); one that does, or that
             // can't be found, leaves the size unknown until the next `Tf`.
             Event::State(name) => {
-                if !self.resource(doc, resources, Category::State, name.as_deref()) {
+                if !self.resource(doc, scope.resources, Category::State, name.as_deref()) {
                     walk.ink.size = false;
                 }
             }
             Event::Mark(optional, name) => {
-                let optional = optional || (name.is_some() && !self.resource(doc, resources, Category::Properties, name.as_deref()));
+                let optional = optional || (name.is_some() && !self.resource(doc, scope.properties, Category::Properties, name.as_deref()));
                 if walk.marks.len() < LOOK_SAVES {
                     walk.marks.push(optional);
                 } else {
@@ -560,7 +587,7 @@ impl LookCheck {
                 };
                 self.visits = left;
                 let ink = Ink { layer: walk.ink.layer && walk.visible(), ..walk.ink };
-                let (drawn, cut, deps) = self.drawn(doc, resources, name.as_deref(), depth, ink);
+                let (drawn, cut, deps) = self.drawn(doc, scope, name.as_deref(), depth, ink);
                 walk.cycle |= cut;
                 depend(&mut walk.deps, deps);
                 match drawn {
@@ -602,19 +629,12 @@ impl LookCheck {
         plain
     }
 
-    /// What the XObject `name` of `resources` paints when a look draws it in state `ink`,
+    /// What the XObject `name` of `scope`'s resources paints when a look draws it in state `ink`,
     /// as the renderer takes it: an image paints, showing text or not, which isn't known; a form
     /// it shows ([`opens`]) paints what it paints. A form it wouldn't show, another kind of
     /// XObject or one not found isn't known.
-    fn drawn(
-        &mut self,
-        doc: &Document,
-        resources: Option<(&Dict, ObjRef)>,
-        name: Option<&[u8]>,
-        depth: usize,
-        ink: Ink,
-    ) -> (LookPaint, bool, Option<Vec<ObjRef>>) {
-        let xobjects = resources.and_then(|(r, _)| r.get(b"XObject")).map(|x| doc.resolve(x));
+    fn drawn(&mut self, doc: &Document, scope: Scope<'_>, name: Option<&[u8]>, depth: usize, ink: Ink) -> (LookPaint, bool, Option<Vec<ObjRef>>) {
+        let xobjects = scope.resources.and_then(|(r, _)| r.get(b"XObject")).map(|x| doc.resolve(x));
         let Some(r) = name.and_then(|n| xobjects.as_deref().and_then(Object::as_dict)?.get(n)?.as_ref()) else {
             return (LookPaint::Unknown, false, Some(Vec::new()));
         };
@@ -623,7 +643,7 @@ impl LookCheck {
         // The subtype as the renderer reads it, through a reference too.
         let subtype = form.dict.get(b"Subtype").map(|o| doc.resolve(o));
         match subtype.as_deref().and_then(Object::as_name) {
-            Some(b"Form") if self.opens(doc, r, &form.dict) => self.paint(doc, r, form, resources, depth.saturating_add(1), ink),
+            Some(b"Form") if self.opens(doc, r, &form.dict) => self.paint(doc, r, form, scope, depth.saturating_add(1), ink),
             Some(b"Image") => (LookPaint::Paints { text: None }, false, Some(Vec::new())),
             _ => (LookPaint::Unknown, false, Some(Vec::new())),
         }
@@ -762,7 +782,8 @@ pub fn bake_paint(doc: &Document, widget: &Dict, page: Option<&pdfcraft_model::P
         return LookPaint::Unknown;
     }
     // Placed, it doesn't collapse ([`placement`]): its text can show.
-    looks.paint(doc, ap, stream, resources, 0, Ink::start()).0
+    let scope = Scope { resources, properties: resources, page: resources };
+    looks.paint(doc, ap, stream, scope, 0, Ink::start()).0
 }
 
 /// Why a widget to bake can't be, checked before anything is drawn: its stored look has `?` in
@@ -775,9 +796,12 @@ fn look_blocker(widget: &Dict, rect: Option<[f64; 4]>) -> Option<Blocker> {
 
 /// Look `ap` as `Do` can draw it: `Do` draws only a form XObject, which the renderer tells by its
 /// `/Subtype` (an annotation's look it draws whatever that says). One that says `/Form` is drawn
-/// as it is; another is drawn from a copy that does, the look itself left as it was. `None` for
-/// one that isn't a stream.
-fn drawable(doc: &mut Document, ap: ObjRef) -> Option<ObjRef> {
+/// as it is; another is drawn from a copy that does, the look itself left as it was, one copy for
+/// every annotation sharing it (`copies`, by look). `None` for one that isn't a stream.
+fn drawable(doc: &mut Document, ap: ObjRef, copies: &mut HashMap<ObjRef, ObjRef>) -> Option<ObjRef> {
+    if let Some(&copy) = copies.get(&ap) {
+        return Some(copy);
+    }
     let look = doc.get(ap);
     let Object::Stream(s) = &*look else { return None };
     if s.dict.get(b"Subtype").is_some_and(|o| doc.resolve(o).as_name() == Some(b"Form")) {
@@ -786,7 +810,9 @@ fn drawable(doc: &mut Document, ap: ObjRef) -> Option<ObjRef> {
     let mut dict = s.dict.clone();
     dict.set(b"Type".to_vec(), Object::Name(b"XObject".to_vec()));
     dict.set(b"Subtype".to_vec(), Object::Name(b"Form".to_vec()));
-    Some(doc.add(Object::Stream(pdfcraft_cos::Stream { dict, raw: s.raw.clone() })))
+    let copy = doc.add(Object::Stream(pdfcraft_cos::Stream { dict, raw: s.raw.clone() }));
+    copies.insert(ap, copy);
+    Some(copy)
 }
 
 /// Placement matrix `m` as the operands of `cm`, each number written so it reads back exactly
@@ -1405,6 +1431,8 @@ fn flatten_in(doc: &mut Document, pages: &[usize], which: Which, plan: Option<&F
     }
     let mut drawn = 0;
     let mut blocked = Vec::new();
+    // Each look drawn from a copy (`drawable`) is copied once, for every page.
+    let mut copies = HashMap::new();
     let mut removed_widgets: HashSet<ObjRef> = HashSet::new();
     for &i in pages {
         let page = all[i].clone();
@@ -1498,7 +1526,7 @@ fn flatten_in(doc: &mut Document, pages: &[usize], which: Which, plan: Option<&F
                     continue;
                 }
                 if let Some(cm) = cm.flatten() {
-                    let Some(drawable) = drawable(doc, ap) else {
+                    let Some(drawable) = drawable(doc, ap, &mut copies) else {
                         if check.is_some() {
                             block(Blocker::Unchecked);
                         }
