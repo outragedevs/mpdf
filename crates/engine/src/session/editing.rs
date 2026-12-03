@@ -306,11 +306,17 @@ impl Session {
         // every calculation (and a reset recalculates). They read the data, so it is brought up
         // to date first. The fields whose exit scripts ran are noted once the edit is kept.
         let mut exited: Vec<String> = Vec::new();
-        // A flatten that changed no field (only comments, or none of the form's fields) leaves the
-        // XFA data as it was: writing it would be a change nobody made.
-        let form_edit = is_xfa
-            && matches!(scope_of(&edit), Scope::Form | Scope::Full | Scope::Content)
-            && !(matches!(edit, Edit::Flatten { .. }) && cx.fields_unchanged);
+        // Flattening that changed no field (only comments, or none of the form's fields), alone or
+        // a batch of it, leaves the XFA data as it was: writing it would be a change nobody made.
+        fn only_flattens(e: &Edit) -> bool {
+            match e {
+                Edit::Flatten { .. } => true,
+                Edit::Batch { edits, .. } => !edits.is_empty() && edits.iter().all(only_flattens),
+                _ => false,
+            }
+        }
+        let form_edit =
+            is_xfa && matches!(scope_of(&edit), Scope::Form | Scope::Full | Scope::Content) && !(only_flattens(&edit) && cx.fields_unchanged);
         if let Some(tpl) = cx.xfa.clone() {
             if form_edit {
                 let datasets = &mut cx.xfa_datasets;

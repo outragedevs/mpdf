@@ -146,6 +146,11 @@ pub enum FieldBlock {
     /// It is in the form's field tree but can't be read as a field (a type this reader doesn't
     /// know, say).
     Unknown,
+    /// It was still in the form or on a page once the fields were baked, for no reason above.
+    Left,
+    /// The form is a dynamic XFA form that was never laid out: without its XFA only placeholders
+    /// would remain.
+    DynamicXfa,
 }
 
 impl std::fmt::Display for FieldBlock {
@@ -160,6 +165,8 @@ impl std::fmt::Display for FieldBlock {
             FieldBlock::OutsidePages => "its widget is on a page that wasn't chosen",
             FieldBlock::NoWidget => "it has a value but no widget on a page to bake it into",
             FieldBlock::Unknown => "it can't be read as a form field",
+            FieldBlock::Left => "it would still be in the form once the others were baked",
+            FieldBlock::DynamicXfa => "this dynamic form was never laid out, so it has no fields to bake",
         })
     }
 }

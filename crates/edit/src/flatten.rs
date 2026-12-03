@@ -336,15 +336,51 @@ pub enum Blocker {
     Inline,
     /// It is on a page that wasn't chosen.
     OutsidePages,
+    /// It was still in the form or on a page once every field was baked, for a reason not named
+    /// above: the form is not flattened rather than left part way.
+    Left,
 }
 
-/// A widget that keeps [`flatten_form`] from flattening the form: the widget (none when written
-/// into `/Annots` itself), its page (0-based) and why.
+/// Where a [`Blocked`] is: an object, or an entry written into a list itself, by its position
+/// (in page `page`'s `/Annots`, 0-based, or with no page in the form's `/Fields`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BlockedAt {
+    Object(ObjRef),
+    Entry { page: Option<usize>, index: usize },
+}
+
+/// Something that keeps [`flatten_form`] from flattening the form, and why.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Blocked {
-    pub widget: Option<ObjRef>,
-    pub page: usize,
+    pub at: BlockedAt,
     pub why: Blocker,
+}
+
+/// The entries of `doc`'s `/AcroForm /Fields`.
+fn top_fields(doc: &Document) -> Vec<Object> {
+    let form = doc.root().and_then(|r| doc.get(r).as_dict().and_then(|c| c.get(b"AcroForm").cloned()));
+    let fields = form.and_then(|f| doc.resolve(&f).as_dict().and_then(|f| f.get(b"Fields").cloned()));
+    fields.and_then(|f| doc.resolve(&f).as_array().cloned()).unwrap_or_default()
+}
+
+/// What of the form a field pass left in `doc`: a widget on any page, an entry of `/Fields` (by
+/// its place in `before`'s, the document as it was; one written into the list itself always
+/// stays).
+fn left_in_form(doc: &Document, before: &Document) -> Vec<Blocked> {
+    let at = |entry: &Object, page: Option<usize>, index: usize| entry.as_ref().map_or(BlockedAt::Entry { page, index }, BlockedAt::Object);
+    let mut left = Vec::new();
+    for (i, page) in page_list(doc).iter().enumerate() {
+        let list = page.dict.get(b"Annots").map(|a| doc.resolve(a)).and_then(|a| a.as_array().cloned()).unwrap_or_default();
+        for (k, entry) in list.iter().enumerate() {
+            if doc.resolve(entry).as_dict().is_some_and(|d| d.name(b"Subtype") == Some(b"Widget")) {
+                left.push(Blocked { at: at(entry, Some(i), k), why: Blocker::Left });
+            }
+        }
+    }
+    let now: HashSet<ObjRef> = top_fields(doc).iter().filter_map(Object::as_ref).collect();
+    let stays = |entry: &Object| entry.as_ref().is_none_or(|r| now.contains(&r));
+    left.extend(top_fields(before).iter().enumerate().filter(|(_, e)| stays(e)).map(|(k, e)| Blocked { at: at(e, None, k), why: Blocker::Left }));
+    left
 }
 
 /// What [`flatten_form`] did: how many annotations it drew into pages, whether it flattened the
@@ -359,8 +395,9 @@ pub struct FormFlattened {
 /// Flatten comments on `pages` and, with `fields`, the form's fields all together or not at all:
 /// every widget of the document must bake from its stored appearance (on a chosen page, shown,
 /// trusted: not in `untrusted`, not marked `?`), and then all are baked and the field tree goes as
-/// [`flatten`] takes it; otherwise no field changes and what blocked it is returned. With `hold`,
-/// the caller already knows the form can't go: the widgets are checked for the report only.
+/// [`flatten`] takes it, provided that leaves no widget on a page and no field in the form;
+/// otherwise no field changes and what blocked it is returned. With `hold`, the caller already
+/// knows the form can't go: the widgets are checked for the report only.
 pub fn flatten_form(
     doc: &mut Document,
     pages: &[usize],
@@ -375,15 +412,21 @@ pub fn flatten_form(
         let all = page_list(doc);
         for (i, page) in all.iter().enumerate().filter(|(i, _)| !pages.contains(i)) {
             let list = page.dict.get(b"Annots").map(|a| doc.resolve(a)).and_then(|a| a.as_array().cloned()).unwrap_or_default();
-            for entry in &list {
+            for (k, entry) in list.iter().enumerate() {
                 if doc.resolve(entry).as_dict().is_some_and(|d| d.name(b"Subtype") == Some(b"Widget")) {
-                    blocked.push(Blocked { widget: entry.as_ref(), page: i, why: Blocker::OutsidePages });
+                    let at = entry.as_ref().map_or(BlockedAt::Entry { page: Some(i), index: k }, BlockedAt::Object);
+                    blocked.push(Blocked { at, why: Blocker::OutsidePages });
                 }
             }
         }
+        // The result is checked, not only the steps: whatever is left of the form, for any
+        // reason, keeps it as it was.
         if blocked.is_empty() && !hold {
-            *doc = work;
-            return Ok(FormFlattened { drawn, fields: true, blocked });
+            blocked = left_in_form(&work, doc);
+            if blocked.is_empty() {
+                *doc = work;
+                return Ok(FormFlattened { drawn, fields: true, blocked });
+            }
         }
         let drawn = if comments { flatten_which(doc, pages, Which::Comments { comments, fields: false })? } else { 0 };
         return Ok(FormFlattened { drawn, fields: false, blocked });
@@ -578,12 +621,12 @@ fn flatten_in(doc: &mut Document, pages: &[usize], which: Which, untrusted: Opti
             let widget = subtype == b"Widget";
             let check = untrusted.filter(|_| widget && selected(doc, d, which));
             if check.is_some() && entry.as_ref().is_none() {
-                blocked.push(Blocked { widget: None, page: i, why: Blocker::Inline });
+                blocked.push(Blocked { at: BlockedAt::Entry { page: Some(i), index: k }, why: Blocker::Inline });
                 continue;
             }
             let mut block = |why| {
                 if check.is_some() {
-                    blocked.push(Blocked { widget: entry.as_ref(), page: i, why });
+                    blocked.push(Blocked { at: entry.as_ref().map_or(BlockedAt::Entry { page: Some(i), index: k }, BlockedAt::Object), why });
                 }
             };
             if retained.contains(k, entry) || !transferable(doc, d, existing_properties.is_some()) {

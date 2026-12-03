@@ -5120,7 +5120,7 @@ fn flattening_says_every_field_that_keeps_the_form_and_still_bakes_comments() {
             fields: vec![
                 ("secret".into(), Hidden),
                 ("kanji".into(), Undrawn),
-                ("a widget on page 1".into(), Inline),
+                ("entry 4 of page 1's annotations".into(), Inline),
                 ("ghost".into(), NoWidget),
                 ("object 10".into(), Unknown),
             ],
@@ -5159,6 +5159,62 @@ fn flattening_no_field_of_an_xfa_form_leaves_its_xfa_and_data_alone() {
     let xdp = pdfcraft_xfa::read_packets(&d.editor.as_ref().unwrap().cos).unwrap().unwrap().xdp;
     assert!(!xdp.contains("datasets"), "no XFA data written: {xdp}");
     assert_eq!(d.edit_notices, [EditNotice::FieldsNotFlattened { count: 1, fields: vec![("name".into(), crate::FieldBlock::Hidden)] }]);
+}
+
+/// The same, the flatten alone in a batch: no field changed, so no XFA data is written either.
+#[test]
+fn a_batch_of_a_flatten_that_changed_no_field_leaves_the_xfa_data_alone() {
+    let xdp = "<xdp:xdp xmlns:xdp=\"http://ns.adobe.com/xdp/\"><template xmlns=\"http://www.xfa.org/schema/xfa-template/3.3/\"><subform name=\"form1\"/></template></xdp:xdp>";
+    let mut s = Session::new().with_clock(|| 1_700_000_000);
+    let id = s.open("form.pdf", None, Arc::new(xfa_form_with(xdp, "/F 2")), None).unwrap();
+    s.apply(id, Edit::Batch { label: "Flatten".into(), edits: vec![Edit::Flatten { comments: false, fields: true }] }).unwrap();
+    let d = s.get(id).unwrap();
+    assert!(!d.dirty && d.can_undo().is_none(), "nothing changed");
+    let xdp = pdfcraft_xfa::read_packets(&d.editor.as_ref().unwrap().cos).unwrap().unwrap().xdp;
+    assert!(!xdp.contains("datasets"), "no XFA data written: {xdp}");
+}
+
+/// The result is checked, not only the steps: an unchecked box with no stored look (nothing to
+/// lose, but it would stay a widget) and an entry written into the form's field list itself
+/// would be left in the form, so no field is flattened, and each is said. Two widgets written
+/// into a page's annotations are two entries, each by its place.
+#[test]
+fn flattening_checks_that_nothing_of_the_form_is_left() {
+    let pdf = pdf_of(&[
+        "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [6 0 R 7 0 R << /FT /Tx /T (listed) /V (x) >>] /DA (/Helv 0 Tf 0 g) /DR << /Font << /Helv 5 0 R >> >> >> >>".into(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 300 400] >>".into(),
+        "<< /Type /Page /Parent 2 0 R /Annots [6 0 R 7 0 R] >>".into(),
+        "<< /Length 0 >>\nstream\n\nendstream".into(),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".into(),
+        "<< /Type /Annot /Subtype /Widget /FT /Tx /T (name) /V (Ada) /Rect [20 360 180 380] /P 3 0 R /AP << /N 8 0 R >> >>".into(),
+        "<< /Type /Annot /Subtype /Widget /FT /Btn /T (ok) /V /Off /AS /Off /Rect [20 300 35 315] /P 3 0 R >>".into(),
+        shown_text("Ada"),
+    ]);
+    let mut s = Session::new().with_clock(|| 1_700_000_000);
+    let id = s.open("form.pdf", None, Arc::new(pdf), None).unwrap();
+    s.apply(id, Edit::Flatten { comments: false, fields: true }).unwrap();
+    let d = s.get(id).unwrap();
+    assert!(!d.dirty, "nothing changed");
+    let [EditNotice::FieldsNotFlattened { fields, .. }] = d.edit_notices.as_slice() else { panic!("{:?}", d.edit_notices) };
+    assert!(fields.contains(&("ok".to_string(), crate::FieldBlock::Left)), "{fields:?}");
+    assert!(fields.contains(&("entry 3 of the form's field list".to_string(), crate::FieldBlock::Left)), "{fields:?}");
+    // Two inline widgets on one page: two entries.
+    let inline = |y: u32| format!("<< /Type /Annot /Subtype /Widget /FT /Tx /T (i{y}) /V (x) /Rect [20 {y} 180 {}] /AP << /N 6 0 R >> >>", y + 20);
+    let pdf = pdf_of(&[
+        "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [] >> >>".into(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 300 400] >>".into(),
+        format!("<< /Type /Page /Parent 2 0 R /Annots [{} {}] >>", inline(100), inline(200)),
+        "<< /Length 0 >>\nstream\n\nendstream".into(),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".into(),
+        shown_text("x"),
+    ]);
+    let id = s.open("inline.pdf", None, Arc::new(pdf), None).unwrap();
+    s.apply(id, Edit::Flatten { comments: false, fields: true }).unwrap();
+    let names = |s: &Session| match s.get(id).unwrap().edit_notices.as_slice() {
+        [EditNotice::FieldsNotFlattened { count, fields }] => (*count, fields.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>()),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(names(&s), (2, vec!["entry 1 of page 1's annotations".to_string(), "entry 2 of page 1's annotations".to_string()]));
 }
 
 /// A static XFA form with one text field `name` showing "Bo", its widget given `flags`.
@@ -10257,7 +10313,10 @@ fn a_dynamic_xfa_form_that_was_never_laid_out_keeps_its_xfa_and_the_user_is_told
     s.apply(id, Edit::Flatten { comments: false, fields: true }).unwrap();
     let d = s.get(id).unwrap();
     assert_eq!(d.info.xfa, Some(pdfcraft_render::Xfa::Dynamic), "the XFA stays: Adobe can still render the form");
-    assert!(d.info.warnings.iter().any(|w| w.contains("The XFA was kept")), "{:?}", d.info.warnings);
+    // Decided before anything changes, and said where a flatten's warnings go.
+    assert!(!d.dirty, "no field changed");
+    let [EditNotice::FieldsNotFlattened { fields, .. }] = d.edit_notices.as_slice() else { panic!("{:?}", d.edit_notices) };
+    assert!(fields.contains(&("the XFA form".to_string(), crate::FieldBlock::DynamicXfa)), "{fields:?}");
     // A laid-out form with data no field holds: converting says what went with the XFA, and
     // the note stays on the document, while the XFA's own warnings go; undo brings those back.
     let data = "<form><page1><country>JP</country><nobody>holds this</nobody></page1></form>";

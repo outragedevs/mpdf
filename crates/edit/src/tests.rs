@@ -824,7 +824,7 @@ fn flattening_a_form_needs_every_widget_on_the_chosen_pages() {
     let before = doc.clone();
     let none = std::collections::HashSet::new();
     let done = flatten_form(&mut doc, &[0], true, true, &none, false).unwrap();
-    let blocked = vec![Blocked { widget: Some(ObjRef::new(7, 0)), page: 1, why: Blocker::OutsidePages }];
+    let blocked = vec![Blocked { at: BlockedAt::Object(ObjRef::new(7, 0)), why: Blocker::OutsidePages }];
     assert_eq!(done, FormFlattened { drawn: 0, fields: false, blocked });
     assert_eq!(doc.modified_objects(), before.modified_objects(), "nothing changed");
     let done = flatten_form(&mut doc, &[0, 1], true, true, &none, false).unwrap();
