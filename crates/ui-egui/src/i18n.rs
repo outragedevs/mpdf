@@ -1016,6 +1016,30 @@ const LOCAL_DE: &[(&str, &str)] = &[
     ),
     ("The image is marked for redaction. Apply it with Redact a PDF", "Das Bild ist zum Schwärzen markiert. Wenden Sie es mit „PDF schwärzen“ an"),
     ("Has JavaScript actions", "Hat JavaScript-Aktionen"),
+    (
+        "Bookmarks nested too deep to list could not be copied, so nothing was cut.",
+        "Zu tief verschachtelte Lesezeichen konnten nicht kopiert werden, daher wurde nichts ausgeschnitten.",
+    ),
+    ("Bookmarks nested too deep to list were left out of the copy.", "Zu tief verschachtelte Lesezeichen wurden beim Kopieren ausgelassen."),
+    (
+        "Its {standard} identification couldn't be kept, so the file no longer says it conforms to {standard}.",
+        "Die {standard}-Kennzeichnung konnte nicht erhalten werden, daher gibt die Datei nicht mehr an, {standard} zu entsprechen.",
+    ),
+    ("Its {standard} identification was written back on its own.", "Die {standard}-Kennzeichnung wurde gesondert wieder eingetragen."),
+    ("PDF/A and PDF/UA", "PDF/A und PDF/UA"),
+    (
+        "The document changed while the dialog was open, so nothing was changed. Open Page properties again to set the tab order.",
+        "Das Dokument hat sich geändert, während der Dialog geöffnet war, daher wurde nichts geändert. Öffnen Sie die Seiteneigenschaften erneut, um die Tab-Reihenfolge festzulegen.",
+    ),
+    (
+        "The document changed while the dialog was open, so nothing was changed. Open the description editor again.",
+        "Das Dokument hat sich geändert, während der Dialog geöffnet war, daher wurde nichts geändert. Öffnen Sie den Beschreibungseditor erneut.",
+    ),
+    (
+        "The document's XMP metadata held the redacted text and was removed.",
+        "Die XMP-Metadaten des Dokuments enthielten den geschwärzten Text und wurden entfernt.",
+    ),
+    ("{list} and {last}", "{list} und {last}"),
 ];
 
 /// This fork's German for plural wordings ([`trn`]) no catalog has as a plural: the English
@@ -1029,6 +1053,12 @@ const LOCAL_DE_PLURAL: &[(&str, &str, &str, &str)] = &[
     ),
     ("then {n} more action", "then {n} more actions", "dann {n} weitere Aktion", "dann {n} weitere Aktionen"),
     ("{n} match", "{n} matches", "{n} Treffer", "{n} Treffer"),
+    (
+        "{n} pasted bookmark points past the last page of this document and has no destination.",
+        "{n} pasted bookmarks point past the last page of this document and have no destination.",
+        "{n} eingefügtes Lesezeichen verweist hinter die letzte Seite dieses Dokuments und hat kein Ziel.",
+        "{n} eingefügte Lesezeichen verweisen hinter die letzte Seite dieses Dokuments und haben kein Ziel.",
+    ),
     (
         "{n} more message from the form's scripts was left out.",
         "{n} more messages from the form's scripts were left out.",

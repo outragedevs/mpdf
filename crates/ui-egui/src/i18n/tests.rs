@@ -300,11 +300,10 @@ fn formatting_reorders_parameters_without_reinterpreting_user_text() {
     assert_eq!(fmt("unchanged", &[]), "unchanged");
 }
 
-/// Every literal passed to `tl!(…)`, `crate::i18n::t(…)`, `notify_tr(…)` or `notify_fmt(…)` in the UI source (test modules
-/// aside), unescaped, including literals on a line of their own.
-fn ui_literals() -> std::collections::BTreeSet<String> {
+/// The UI source files (the `i18n` folder aside), each without its test modules.
+fn ui_sources() -> Vec<String> {
     let mut stack = vec![std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src")];
-    let mut literals = std::collections::BTreeSet::new();
+    let mut sources = Vec::new();
     while let Some(dir) = stack.pop() {
         for entry in std::fs::read_dir(dir).expect("UI source directory") {
             let path = entry.expect("UI source entry").path();
@@ -313,46 +312,159 @@ fn ui_literals() -> std::collections::BTreeSet<String> {
                     stack.push(path);
                 }
             } else if path.extension().is_some_and(|ext| ext == "rs") {
-                let source = std::fs::read_to_string(path).expect("UI source file").replace("\r\n", "\n");
-                // `notify_tr` and `notify_fmt` translate the literal they are given; a template's
-                // values follow it, so any argument may come after its literal.
-                let source = source.replace("crate::i18n::t(", "tl!(").replace(".notify_tr(", "tl!(").replace(".notify_fmt(", "tl!(\u{1}");
-                let mut rest = source.split("#[cfg(test)]\nmod ").next().unwrap_or_default();
-                while let Some((_, after)) = rest.split_once("tl!(") {
-                    let (after, templated) = match after.strip_prefix('\u{1}') {
-                        Some(after) => (after, true),
-                        None => (after, false),
-                    };
-                    let after = after.trim_start();
-                    let Some(after) = after.strip_prefix('"') else {
-                        rest = after;
-                        continue;
-                    };
-                    let mut escaped = false;
-                    let end = after
-                        .char_indices()
-                        .find_map(|(i, c)| {
-                            if c == '"' && !escaped {
-                                return Some(i);
-                            }
-                            escaped = c == '\\' && !escaped;
-                            None
-                        })
-                        .expect("closed tl! literal");
-                    let (raw, tail) = after.split_at(end);
-                    let argument_end = tail.strip_prefix('"').expect("closing quote").trim_start();
-                    let literal_call = argument_end.starts_with(')')
-                        || argument_end.strip_prefix(',').is_some_and(|rest| templated || rest.trim_start().starts_with(')'));
-                    if literal_call {
-                        let label: String = serde_json::from_str(&format!("\"{raw}\"")).expect("UI literal escapes");
-                        literals.insert(label);
-                    }
-                    rest = tail.strip_prefix('"').expect("closing quote");
-                }
+                let source = std::fs::read_to_string(&path).expect("UI source file").replace("\r\n", "\n");
+                sources.push(without_test_modules(&source).unwrap_or_else(|| panic!("{}: an unclosed test module", path.display())));
             }
         }
     }
+    sources
+}
+
+/// `source` without its `#[cfg(test)]` modules: an inline module's block is cut out, braces
+/// matched past strings, characters and comments, and a declaration (`mod tests;`) alone; the code
+/// after either is kept. `None` when a module's block never closes.
+fn without_test_modules(source: &str) -> Option<String> {
+    const ATTRIBUTE: &str = "#[cfg(test)]";
+    let mut kept = String::with_capacity(source.len());
+    let mut rest = source;
+    while let Some(at) = rest.find(ATTRIBUTE) {
+        let after = &rest[at + ATTRIBUTE.len()..];
+        let item = after.trim_start();
+        let item = item.strip_prefix("pub(crate) ").or_else(|| item.strip_prefix("pub ")).unwrap_or(item);
+        if !item.starts_with("mod ") {
+            kept.push_str(&rest[..at + ATTRIBUTE.len()]);
+            rest = after;
+            continue;
+        }
+        kept.push_str(&rest[..at]);
+        let open = item.find(['{', ';'])?;
+        rest = if item[open..].starts_with(';') { &item[open + 1..] } else { &item[open + block_len(&item[open..])?..] };
+    }
+    kept.push_str(rest);
+    Some(kept)
+}
+
+/// The length of the block `code` starts with (at its `{`), through its matching `}`, skipping
+/// strings, raw strings, character literals and comments. `None` when it never closes.
+fn block_len(code: &str) -> Option<usize> {
+    let bytes = code.as_bytes();
+    let (mut i, mut depth) = (0, 0usize);
+    while i < bytes.len() {
+        if !code.is_char_boundary(i) {
+            i += 1;
+            continue;
+        }
+        let rest = &code[i..];
+        match bytes[i] {
+            b'{' => depth += 1,
+            b'}' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(i + 1);
+                }
+            }
+            b'/' if rest.starts_with("//") => i += rest.find('\n').unwrap_or(rest.len()) - 1,
+            b'/' if rest.starts_with("/*") => i += rest.find("*/")? + 1,
+            b'r' if rest.starts_with("r\"") || rest.starts_with("r#") => {
+                let hashes = rest[1..].bytes().take_while(|b| *b == b'#').count();
+                if rest[1 + hashes..].starts_with('"') {
+                    let close = format!("\"{}", "#".repeat(hashes));
+                    i += 2 + hashes + rest[2 + hashes..].find(&close)? + close.len() - 1;
+                }
+            }
+            b'"' => {
+                let mut escaped = false;
+                let end = rest[1..].char_indices().find_map(|(j, c)| {
+                    let closes = c == '"' && !escaped;
+                    escaped = c == '\\' && !escaped;
+                    closes.then_some(j)
+                })?;
+                i += end + 1;
+            }
+            // A character literal ('{', '\''), not a lifetime ('a).
+            b'\'' if rest[1..].starts_with('\\') => i += 3 + rest.get(3..)?.find('\'')?,
+            b'\'' => {
+                if let Some(c) = rest[1..].chars().next()
+                    && rest[1 + c.len_utf8()..].starts_with('\'')
+                {
+                    i += c.len_utf8() + 1;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Every literal passed to `tl!(…)`, `crate::i18n::t(…)`, `notify_tr(…)` or `notify_fmt(…)` in
+/// `source`, unescaped, including literals on a line of their own.
+fn literals_in(source: &str) -> std::collections::BTreeSet<String> {
+    let mut literals = std::collections::BTreeSet::new();
+    // `notify_tr` and `notify_fmt` translate the literal they are given; a template's values
+    // follow it, so any argument may come after its literal.
+    let source = source.replace("crate::i18n::t(", "tl!(").replace(".notify_tr(", "tl!(").replace(".notify_fmt(", "tl!(\u{1}");
+    let mut rest = source.as_str();
+    while let Some((_, after)) = rest.split_once("tl!(") {
+        let (after, templated) = match after.strip_prefix('\u{1}') {
+            Some(after) => (after, true),
+            None => (after, false),
+        };
+        let after = after.trim_start();
+        let Some(after) = after.strip_prefix('"') else {
+            rest = after;
+            continue;
+        };
+        let mut escaped = false;
+        let end = after
+            .char_indices()
+            .find_map(|(i, c)| {
+                if c == '"' && !escaped {
+                    return Some(i);
+                }
+                escaped = c == '\\' && !escaped;
+                None
+            })
+            .expect("closed tl! literal");
+        let (raw, tail) = after.split_at(end);
+        let argument_end = tail.strip_prefix('"').expect("closing quote").trim_start();
+        let literal_call =
+            argument_end.starts_with(')') || argument_end.strip_prefix(',').is_some_and(|rest| templated || rest.trim_start().starts_with(')'));
+        if literal_call {
+            let label: String = serde_json::from_str(&format!("\"{raw}\"")).expect("UI literal escapes");
+            literals.insert(label);
+        }
+        rest = tail.strip_prefix('"').expect("closing quote");
+    }
     literals
+}
+
+/// [`literals_in`] the whole UI source, test modules aside.
+fn ui_literals() -> std::collections::BTreeSet<String> {
+    ui_sources().iter().flat_map(|source| literals_in(source)).collect()
+}
+
+/// A test module declared at the top of a file hides nothing after it from the scans, and an
+/// inline one hides only its own block, braces in its strings and characters included.
+#[test]
+fn the_scans_skip_test_modules_and_nothing_else() {
+    let source = "#[cfg(test)]\nmod loose_tests;\n#[cfg(test)]\npub(crate) mod more_tests;\n#[cfg(test)]\nuse helper::x;\n\
+        fn shown() { app.notify_tr(\"An untranslated sentence after a test declaration\"); }\n\
+        #[cfg(test)]\nmod tests {\n    fn t() { let _ = ('{', \"}}\", r#\"{\"#, '\\''); tl!(\"Only in a test\"); }\n    // }\n    /* } */\n}\n\
+        fn after() { let n = trn(lang, 2, \"{n} after\", \"{n} afters\"); tl!(\"After the test module\"); }\n";
+    let kept = without_test_modules(source).expect("closed");
+    assert!(kept.contains("#[cfg(test)]\nuse helper::x;"), "an attribute on anything else stays: {kept}");
+    let literals = literals_in(&kept);
+    assert!(literals.contains("An untranslated sentence after a test declaration"), "{literals:?}");
+    assert!(literals.contains("After the test module"), "{literals:?}");
+    assert!(!literals.contains("Only in a test"), "{literals:?}");
+    assert!(plurals_in(&kept).contains(&("{n} after".to_owned(), "{n} afters".to_owned())));
+    assert_eq!(without_test_modules("#[cfg(test)]\nmod tests { fn open() {"), None);
+    if catalogs_embedded() {
+        let de = Lang::from_code("de").expect("de registered");
+        let missing = literals.iter().filter(|s| tr(de, s) == s.as_str()).count();
+        assert_eq!(missing, 2, "the sentences after the test modules are caught as untranslated");
+    }
 }
 
 /// Each translated label of a visible signature that runs into its value keeps a separator
@@ -949,57 +1061,48 @@ fn every_interface_string_has_german() {
     assert!(missing.is_empty(), "{} strings have no German:\n{}", missing.len(), missing.join("\n"));
 }
 
-/// The `(one, other)` English forms of every [`trn`] call in the UI source (test modules aside)
-/// whose forms are literals.
-fn ui_plurals() -> std::collections::BTreeSet<(String, String)> {
-    let mut stack = vec![std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src")];
+/// The `(one, other)` English forms of every [`trn`] call in `source` whose forms are literals.
+fn plurals_in(source: &str) -> std::collections::BTreeSet<(String, String)> {
     let mut plurals = std::collections::BTreeSet::new();
-    while let Some(dir) = stack.pop() {
-        for entry in std::fs::read_dir(dir).expect("UI source directory") {
-            let path = entry.expect("UI source entry").path();
-            if path.is_dir() {
-                if path.file_name().is_some_and(|name| name != "i18n") {
-                    stack.push(path);
+    let mut rest = source;
+    while let Some((_, after)) = rest.split_once("trn(") {
+        rest = after;
+        // The call's arguments, split at its own commas.
+        let (mut args, mut arg, mut depth, mut quoted, mut escaped) = (Vec::new(), String::new(), 0, false, false);
+        for c in after.chars() {
+            if quoted {
+                escaped = c == '\\' && !escaped;
+                quoted = !(c == '"' && !escaped);
+            } else if c == '"' {
+                quoted = true;
+            } else if "([{".contains(c) {
+                depth += 1;
+            } else if ")]}".contains(c) {
+                if depth == 0 {
+                    args.push(std::mem::take(&mut arg));
+                    break;
                 }
-            } else if path.extension().is_some_and(|ext| ext == "rs") {
-                let source = std::fs::read_to_string(path).expect("UI source file").replace("\r\n", "\n");
-                let mut rest = source.split("#[cfg(test)]\nmod ").next().unwrap_or_default();
-                while let Some((_, after)) = rest.split_once("trn(") {
-                    rest = after;
-                    // The call's arguments, split at its own commas.
-                    let (mut args, mut arg, mut depth, mut quoted, mut escaped) = (Vec::new(), String::new(), 0, false, false);
-                    for c in after.chars() {
-                        if quoted {
-                            escaped = c == '\\' && !escaped;
-                            quoted = !(c == '"' && !escaped);
-                        } else if c == '"' {
-                            quoted = true;
-                        } else if "([{".contains(c) {
-                            depth += 1;
-                        } else if ")]}".contains(c) {
-                            if depth == 0 {
-                                args.push(std::mem::take(&mut arg));
-                                break;
-                            }
-                            depth -= 1;
-                        } else if c == ',' && depth == 0 {
-                            args.push(std::mem::take(&mut arg));
-                            continue;
-                        }
-                        arg.push(c);
-                    }
-                    let literal = |arg: Option<&String>| -> Option<String> {
-                        let arg = arg?.trim();
-                        arg.starts_with('"').then(|| serde_json::from_str(arg).expect("plural literal escapes"))
-                    };
-                    if let (Some(one), Some(other)) = (literal(args.get(2)), literal(args.get(3))) {
-                        plurals.insert((one, other));
-                    }
-                }
+                depth -= 1;
+            } else if c == ',' && depth == 0 {
+                args.push(std::mem::take(&mut arg));
+                continue;
             }
+            arg.push(c);
+        }
+        let literal = |arg: Option<&String>| -> Option<String> {
+            let arg = arg?.trim();
+            arg.starts_with('"').then(|| serde_json::from_str(arg).expect("plural literal escapes"))
+        };
+        if let (Some(one), Some(other)) = (literal(args.get(2)), literal(args.get(3))) {
+            plurals.insert((one, other));
         }
     }
     plurals
+}
+
+/// [`plurals_in`] the whole UI source, test modules aside.
+fn ui_plurals() -> std::collections::BTreeSet<(String, String)> {
+    ui_sources().iter().flat_map(|source| plurals_in(source)).collect()
 }
 
 /// Every counted wording the interface says has German for one and for many: "1 interaktive
