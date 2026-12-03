@@ -235,15 +235,50 @@ pub struct MarksDraft {
     pub(crate) file_pdf: FilePdf,
 }
 
-/// [`MarksDraft::file_pdf`]: the file's bytes it was worked out for, the answer and, for a PDF,
-/// its page count (`None` when it can't be read without a password). Not part of what the draft
-/// is.
-#[derive(Clone, Debug, Default)]
-pub(crate) struct FilePdf(Option<(std::sync::Arc<Vec<u8>>, bool, Option<usize>)>);
+/// [`MarksDraft::file_pdf`]: the file's bytes it was worked out for, whether they are read as a
+/// PDF and, for a PDF, its page count. Not part of what the draft is.
+#[derive(Debug, Default)]
+pub(crate) struct FilePdf(Option<(std::sync::Arc<Vec<u8>>, bool, Pages)>);
 
-/// The page count of `bytes` when they are read as a PDF.
-fn pdf_pages(bytes: &std::sync::Arc<Vec<u8>>, pdf: bool) -> Option<usize> {
-    if pdf { pdfcraft_engine::source_page_count(bytes, None) } else { None }
+/// The page count of a source PDF, worked out off the UI thread: a large file's page tree takes a
+/// while to walk.
+#[derive(Debug, Default)]
+enum Pages {
+    /// Not asked yet (an image, or a draft cloned while counting: asked again when needed).
+    #[default]
+    Unknown,
+    /// Being counted. The answer belongs to the bytes it sits with: a newer file replaces this,
+    /// and the answer for the older one goes nowhere.
+    Counting(std::sync::mpsc::Receiver<Option<usize>>),
+    /// Counted: `None` when the file can't be read without a password.
+    Known(Option<usize>),
+}
+
+impl Clone for FilePdf {
+    fn clone(&self) -> Self {
+        FilePdf(self.0.as_ref().map(|(bytes, pdf, pages)| {
+            let pages = match pages {
+                Pages::Known(n) => Pages::Known(*n),
+                Pages::Unknown | Pages::Counting(_) => Pages::Unknown,
+            };
+            (bytes.clone(), *pdf, pages)
+        }))
+    }
+}
+
+/// Start counting the pages of `bytes`, a PDF, on a worker thread; counted here when no thread
+/// can be started.
+fn count_pages(bytes: &std::sync::Arc<Vec<u8>>) -> Pages {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let work = bytes.clone();
+    // The receiver may be gone (another file was chosen): nothing to report.
+    let spawned = std::thread::Builder::new().name("mark-source-pages".into()).spawn(move || {
+        let pages = pdfcraft_engine::source_page_count(&work, None);
+        // The file's bytes are let go before the answer is: whoever reads it holds the only copy.
+        drop(work);
+        let _ = tx.send(pages);
+    });
+    if spawned.is_ok() { Pages::Counting(rx) } else { Pages::Known(pdfcraft_engine::source_page_count(bytes, None)) }
 }
 
 impl PartialEq for FilePdf {
@@ -252,12 +287,21 @@ impl PartialEq for FilePdf {
     }
 }
 
+/// What is known of the chosen file: whether it is a PDF, and its page count once counted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FileKind {
+    pub pdf: bool,
+    /// `None` while counting, `Some(None)` for a PDF that can't be read without a password.
+    pub pages: Option<Option<usize>>,
+}
+
 impl MarksDraft {
     /// Take the file Browse… read (`None`: it couldn't be read), classified once: whether it is
     /// read as a PDF page decides both whether a file with a removed image's signature is that
-    /// image, and whether a page is offered. A file that can't be read or is refused leaves no
-    /// file chosen, so the previous one is not applied by mistake once the notice is gone (OK
-    /// waits for a file), and nothing of it is kept. Returns the name of a refused file.
+    /// image, and whether a page is offered (its page count follows off the UI thread). A file
+    /// that can't be read or is refused leaves no file chosen, so the previous one is not applied
+    /// by mistake once the notice is gone (OK waits for a file), and nothing of it is kept.
+    /// Returns the name of a refused file.
     pub(crate) fn choose_file(&mut self, file: Option<(String, std::sync::Arc<Vec<u8>>)>) -> Option<String> {
         self.file = None;
         self.file_pdf = FilePdf::default();
@@ -266,7 +310,8 @@ impl MarksDraft {
         if !pdf && pdfcraft_engine::starts_like_removed_image(&bytes) {
             return Some(name);
         }
-        self.file_pdf = FilePdf(Some((bytes.clone(), pdf, pdf_pages(&bytes, pdf))));
+        let pages = if pdf { count_pages(&bytes) } else { Pages::Known(None) };
+        self.file_pdf = FilePdf(Some((bytes.clone(), pdf, pages)));
         self.file = Some((name, bytes));
         None
     }
@@ -274,12 +319,17 @@ impl MarksDraft {
     /// Whether the chosen file is read as a PDF page: the answer kept for its bytes, worked out
     /// here only for a file set without one.
     pub(crate) fn file_is_pdf(&mut self) -> bool {
-        self.classified().is_some_and(|(pdf, _)| pdf)
+        self.classified().is_some_and(|kind| kind.pdf)
     }
 
-    /// The page count of the chosen PDF, when it is one and can be read.
+    /// The page count of the chosen PDF, when it is one, has been counted and can be read.
     pub(crate) fn file_pages(&mut self) -> Option<usize> {
-        self.classified().and_then(|(_, pages)| pages)
+        self.classified().and_then(|kind| kind.pages).flatten()
+    }
+
+    /// Whether the chosen PDF's pages are still being counted (OK waits for them).
+    pub(crate) fn counting_pages(&mut self) -> bool {
+        self.classified().is_some_and(|kind| kind.pdf && kind.pages.is_none())
     }
 
     /// A page of the chosen PDF it doesn't have, said in the interface language: OK waits until
@@ -291,22 +341,33 @@ impl MarksDraft {
     }
 
     /// The chosen file's classification ([`FilePdf`]), worked out here only for a file set
-    /// without one; `None` without a file.
-    fn classified(&mut self) -> Option<(bool, Option<usize>)> {
+    /// without one, with a finished page count picked up; `None` without a file.
+    fn classified(&mut self) -> Option<FileKind> {
         let Some((_, bytes)) = &self.file else {
             // No file: nothing of an earlier one is kept.
             self.file_pdf = FilePdf::default();
             return None;
         };
-        match &self.file_pdf.0 {
-            Some((seen, pdf, pages)) if std::sync::Arc::ptr_eq(seen, bytes) => Some((*pdf, *pages)),
-            _ => {
-                let pdf = pdfcraft_engine::reads_as_pdf(bytes);
-                let pages = pdf_pages(bytes, pdf);
-                self.file_pdf = FilePdf(Some((bytes.clone(), pdf, pages)));
-                Some((pdf, pages))
+        if !matches!(&self.file_pdf.0, Some((seen, ..)) if std::sync::Arc::ptr_eq(seen, bytes)) {
+            let pdf = pdfcraft_engine::reads_as_pdf(bytes);
+            self.file_pdf = FilePdf(Some((bytes.clone(), pdf, Pages::Unknown)));
+        }
+        let (bytes, pdf, pages) = self.file_pdf.0.as_mut()?;
+        if let Pages::Counting(rx) = pages {
+            match rx.try_recv() {
+                Ok(n) => *pages = Pages::Known(n),
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => *pages = Pages::Known(None),
             }
         }
+        if matches!(pages, Pages::Unknown) {
+            *pages = if *pdf { count_pages(bytes) } else { Pages::Known(None) };
+        }
+        let pages = match pages {
+            Pages::Known(n) => Some(*n),
+            Pages::Unknown | Pages::Counting(_) => None,
+        };
+        Some(FileKind { pdf: *pdf, pages })
     }
 }
 
@@ -917,7 +978,8 @@ pub(crate) fn body(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: &Tokens, kind: M
     // Text the standard fonts can't draw is refused on apply (#125), so it's refused here, with the
     // preview (drawn in the interface font, which can draw it) no longer the only answer (#2013).
     let undrawable = undrawable(kind, d);
-    let page_problem = kind != MarkKind::HeaderFooter && d.file_page_problem().is_some();
+    // A PDF source's page is checked once its pages are counted; OK waits until then.
+    let page_problem = kind != MarkKind::HeaderFooter && d.use_file && (d.counting_pages() || d.file_page_problem().is_some());
     if let Some(c) = undrawable {
         ui.add_space(6.0);
         ui.label(egui::RichText::new(crate::content_ui::undrawable_message(c)).small().color(crate::content_ui::UNDRAWABLE));
@@ -1000,6 +1062,10 @@ fn file_source(ui: &mut egui::Ui, d: &mut MarksDraft, kind: MarkKind) -> bool {
             }
         }
     });
+    if d.counting_pages() {
+        // Picked up on a later frame.
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
+    }
     if let Some(problem) = d.file_page_problem() {
         ui.label(egui::RichText::new(problem).small().color(crate::content_ui::UNDRAWABLE));
     }
@@ -1111,11 +1177,47 @@ mod tests {
             let mut d = MarksDraft::default();
             assert_eq!(d.choose_file(Some(("letterhead.pdf".into(), pdf.clone()))), None);
             assert!(d.file_is_pdf() && d.file_pdf.0.is_some());
+            counted(&mut d);
             let refused = replacement.as_ref().map(|r| r.0.clone());
             assert_eq!(d.choose_file(replacement), refused);
             assert!(d.file.is_none() && d.file_pdf.0.is_none(), "nothing of the letterhead is kept");
             assert_eq!(std::sync::Arc::strong_count(&pdf), 1, "its buffer is let go");
         }
+    }
+
+    /// Waits until the chosen PDF's pages are counted, as frames of the dialog would.
+    fn counted(d: &mut MarksDraft) {
+        for _ in 0..1000 {
+            if !d.counting_pages() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("the pages were never counted");
+    }
+
+    /// The page count is worked out off the UI thread, and belongs to the file it was asked for:
+    /// a file chosen while the one before is still counted gets its own count, never the older
+    /// one's, and until it is known no page is refused and OK waits.
+    #[test]
+    fn a_page_count_for_an_earlier_file_is_not_used() {
+        let blank = |n| pdfcraft_engine::Session::new().create_blank(200.0, 100.0, n).unwrap();
+        let mut d = MarksDraft { use_file: true, file_page: 4, ..MarksDraft::default() };
+        assert_eq!(d.choose_file(Some(("three.pdf".into(), blank(3)))), None);
+        assert_eq!(d.choose_file(Some(("five.pdf".into(), blank(5)))), None);
+        if d.counting_pages() {
+            assert_eq!(d.file_pages(), None, "no count until it is known");
+            assert_eq!(d.file_page_problem(), None, "nothing is refused before the count is known");
+        }
+        counted(&mut d);
+        // Give the first file's answer time to arrive too: it goes nowhere.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert_eq!(d.file_pages(), Some(5));
+        assert_eq!(d.file_page_problem(), None, "page 4 is one of five.pdf's");
+        // A copy of a draft still counting counts again rather than sharing the answer.
+        let mut copy = d.clone();
+        counted(&mut copy);
+        assert_eq!(copy.file_pages(), Some(5));
     }
 
     /// A PDF chosen as the mark's source says how many pages it has, and a page it lacks keeps
@@ -1126,6 +1228,7 @@ mod tests {
         let pdf = pdfcraft_engine::Session::new().create_blank(200.0, 100.0, 3).unwrap();
         let mut d = MarksDraft { use_file: true, ..MarksDraft::default() };
         assert_eq!(d.choose_file(Some(("source.pdf".into(), pdf))), None);
+        counted(&mut d);
         assert_eq!(d.file_pages(), Some(3));
         d.file_page = 10;
         assert_eq!(d.file_page_problem().as_deref(), Some("This PDF has pages 1 to 3: choose one of them."));

@@ -452,9 +452,10 @@ impl PdfCraftApp {
     }
 
     /// Notify with an error's own text. Engine and OS messages are not translated: matching their
-    /// English wording would break silently whenever it changes. They do say the app's name.
+    /// English wording would break silently whenever it changes. Nor is the app's name put in:
+    /// the message may hold a file's name, which is shown as it is.
     pub fn notify_error(&mut self, error: impl std::fmt::Display) {
-        self.notify(i18n::branded(error.to_string()));
+        self.notify(error.to_string());
     }
 
     /// Refuse a GIF, PCX or JPEG 2000 image (formats mPDF removed, recognised by signature alone)
@@ -953,7 +954,7 @@ pub(crate) fn edit_error_text(error: &pdfcraft_engine::EditError) -> String {
         pdfcraft_engine::EditError::NothingToUndo => tl!("nothing to undo").to_owned(),
         pdfcraft_engine::EditError::NothingToRedo => tl!("nothing to redo").to_owned(),
         pdfcraft_engine::EditError::Cancelled => tl!("cancelled").to_owned(),
-        other => i18n::branded(other.to_string()),
+        other => other.to_string(),
     }
 }
 

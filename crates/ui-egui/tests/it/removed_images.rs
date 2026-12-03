@@ -96,7 +96,16 @@ fn a_watermark_file_refuses_a_removed_format() {
     h.get_by_label("Browse…").click();
     h.run_steps(3);
     assert_eq!(h.state().marks_draft.file.as_ref().map(|f| f.0.as_str()), Some("letterhead.pdf"));
-    assert!(!h.get_by_role_and_label(egui::accesskit::Role::Button, "OK").accesskit_node().is_disabled());
+    // OK waits while the letterhead's pages are counted, off the UI thread.
+    let ok_disabled = |h: &Harness<'static, PdfCraftApp>| h.get_by_role_and_label(egui::accesskit::Role::Button, "OK").accesskit_node().is_disabled();
+    for _ in 0..500 {
+        if !ok_disabled(&h) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        h.run_steps(1);
+    }
+    assert!(!ok_disabled(&h), "OK is ready once the pages are counted");
     h.state_mut().pick_override = Some(vec![gif.to_string_lossy().into_owned()]);
     h.get_by_label("Browse…").click();
     h.run_steps(3);

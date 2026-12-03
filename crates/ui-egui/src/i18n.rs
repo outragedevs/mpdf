@@ -1054,15 +1054,11 @@ pub fn menu_label(id: &str, label: &str) -> String {
 /// The form is the language's CLDR category; `{n}` is written in `0`–`9` without grouping or
 /// isolate marks, as PdfCraft always has.
 pub fn trn(lang: Lang, n: u64, one: &str, other: &str) -> String {
-    branded(lang.i18n().trn_plain(lang.lang, n, one, other))
-}
-
-/// `text` (a message made at run time, such as an engine error) with the app's name in place of
-/// the original one, when [`set_brand`] gave one.
-pub fn branded(text: String) -> String {
+    let said = lang.i18n().trn_plain(lang.lang, n, one, other);
+    // The wording with only its count filled in, so renaming it changes no one's data.
     match BRAND.get() {
-        Some(brand) if brand.name != ORIGINAL_NAME && text.contains(ORIGINAL_NAME) => text.replace(ORIGINAL_NAME, brand.name),
-        _ => text,
+        Some(brand) if brand.name != ORIGINAL_NAME && said.contains(ORIGINAL_NAME) => said.replace(ORIGINAL_NAME, brand.name),
+        _ => said,
     }
 }
 
