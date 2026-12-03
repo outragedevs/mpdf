@@ -3159,7 +3159,7 @@ fn form_fixture() -> Vec<u8> {
         "<< /Type /Annot /Subtype /Widget /FT /Tx /T (name) /Rect [20 250 180 270] /P 3 0 R /MK << /BC [0 0 0] >> >>",
         "<< /Type /Annot /Subtype /Widget /FT /Btn /T (ok) /V /Off /AS /Off /Rect [20 200 35 215] /P 3 0 R /AP << /N << /Yes 7 0 R /Off 7 0 R >> >> >>",
         "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>",
-        "<< /Length 0 >>\nstream\n\nendstream",
+        "<< /BBox [0 0 15 15] /Length 0 >>\nstream\n\nendstream",
     ];
     let mut out = b"%PDF-1.7\n".to_vec();
     let mut offsets = Vec::new();
@@ -5033,10 +5033,16 @@ fn flattening_bakes_every_field_and_takes_the_form_away() {
 }
 
 /// A checked box whose stored look can't be placed (no `/BBox`) would lose its value with nothing
-/// in its place: it keeps every field as it was. Unchecked (Off), it has nothing to lose.
+/// in its place: it keeps every field as it was. Unchecked (Off), it has nothing to lose, and a
+/// look with a box that paints nothing lets it go; one that can't be placed isn't known to paint
+/// nothing, and keeps the form too.
 #[test]
 fn a_value_with_no_look_to_bake_keeps_the_form() {
-    for (state, blocks) in [("/Yes", true), ("/Off", false)] {
+    for (state, look, blocks) in [
+        ("/Yes", "<< /Length 0 >>", Some(crate::FieldBlock::Unchecked)),
+        ("/Off", "<< /Length 0 >>", Some(crate::FieldBlock::Unchecked)),
+        ("/Off", "<< /BBox [0 0 15 15] /Length 0 >>", None),
+    ] {
         let pdf = flatten_form(
             "",
             "6 0 R 7 0 R",
@@ -5046,16 +5052,16 @@ fn a_value_with_no_look_to_bake_keeps_the_form() {
                     "<< /Type /Annot /Subtype /Widget /FT /Btn /T (ok) /V {state} /AS {state} /Rect [20 300 35 315] /P 3 0 R /AP << /N << /Yes 9 0 R /Off 9 0 R >> >> >>"
                 ),
                 &shown_text("Ada"),
-                "<< /Length 0 >>\nstream\n\nendstream",
+                &format!("{look}\nstream\n\nendstream"),
             ],
         );
         let mut s = Session::new().with_clock(|| 1_700_000_000);
         let id = s.open("form.pdf", None, Arc::new(pdf), None).unwrap();
         s.apply(id, Edit::Flatten { comments: false, fields: true }).unwrap();
         let d = s.get(id).unwrap();
-        if blocks {
+        if let Some(why) = blocks {
             assert!(!d.dirty, "{state}: nothing changed");
-            assert_eq!(d.edit_notices, [EditNotice::FieldsNotFlattened { count: 1, fields: vec![("ok".into(), crate::FieldBlock::NoAppearance)] }]);
+            assert_eq!(d.edit_notices, [EditNotice::FieldsNotFlattened { count: 1, fields: vec![("ok".into(), why)] }], "{state} {look}");
         } else {
             assert!(d.form.is_empty() && d.edit_notices.is_empty(), "{state}: the form went");
         }
@@ -5206,6 +5212,30 @@ fn a_blank_field_the_viewer_redraws_blank_goes_with_the_form() {
     let d = s.get(id).unwrap();
     assert!(!d.dirty, "nothing changed");
     assert_eq!(d.edit_notices, [EditNotice::FieldsNotFlattened { count: 1, fields: vec![("name".into(), crate::FieldBlock::NeedAppearances)] }]);
+}
+
+/// Under `/NeedAppearances` a blank field goes only once its stored look is read and found to
+/// paint nothing: one under a tiny uniform `/Matrix` (which the renderer maps back onto the
+/// widget) is read and paints, and one that can't be placed isn't known to paint nothing. Both
+/// keep the form, instead of their artwork going with nothing in its place.
+#[test]
+fn a_blank_field_goes_only_once_its_look_is_read_empty() {
+    for (dict, content) in
+        [("/BBox [0 0 1 1] /Matrix [0.0000000001 0 0 0.0000000001 0 0]", "0 0 m 1 1 l S"), ("/BBox [0 0 1 1] /Matrix [1 1 1 1 0 0]", "")]
+    {
+        let look = format!("<< /Type /XObject /Subtype /Form {dict} /Length {} >>\nstream\n{content}\nendstream", content.len());
+        let pdf = flatten_form(
+            "/NeedAppearances true",
+            "6 0 R",
+            &["<< /Type /Annot /Subtype /Widget /FT /Tx /T (name) /V () /Rect [20 360 180 380] /P 3 0 R /AP << /N 7 0 R >> >>", &look],
+        );
+        let mut s = Session::new().with_clock(|| 1_700_000_000);
+        let id = s.open("form.pdf", None, Arc::new(pdf), None).unwrap();
+        s.apply(id, Edit::Flatten { comments: false, fields: true }).unwrap();
+        let d = s.get(id).unwrap();
+        assert!(!d.dirty, "nothing changed: {dict}");
+        assert_eq!(d.edit_notices, [EditNotice::FieldsNotFlattened { count: 1, fields: vec![("name".into(), crate::FieldBlock::NeedAppearances)] }]);
+    }
 }
 
 /// A filled field whose look writes its value invisibly (`3 Tr`) beside a border isn't known to

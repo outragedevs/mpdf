@@ -92,7 +92,8 @@ pub fn baked_appearance(doc: &Document, widget: &Dict) -> Option<ObjRef> {
 /// size and horizontal scale that aren't zero). Text that anything else may hide or reveal (`3 Tr`
 /// invisible, `7 Tr` clip only, a matrix that collapses it) is there but not known to show: it
 /// paints, its showing isn't known. What colour it is in and what clipping paths (`W`, `W*`)
-/// leave of it are not looked into: a field's look clips to its box.
+/// leave of it are not looked into: a field's look clips to its box. The check is conservative:
+/// a look in an unusual text state may make flattening refuse a valid form, never lose its data.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LookPaint {
     /// It has an operator that paints; `text` whether one shows text (a string with something in
@@ -101,7 +102,8 @@ pub enum LookPaint {
     /// It paints nothing and shows no text, not even text that wouldn't show (or there is nothing
     /// to place it on): a viewer shows nothing for it.
     Empty,
-    /// It couldn't be read to the end of what was needed (it couldn't be decoded, it is longer
+    /// It couldn't be read to the end of what was needed (or placed: a look is empty only once
+    /// read) (it couldn't be decoded, it is longer
     /// than one look may be, the allowance ran out, or the content parser skipped some of it or
     /// can't tell an inline image's end, which the renderer may still draw): whether it paints
     /// isn't known.
@@ -553,7 +555,7 @@ impl LookCheck {
         #[cfg(test)]
         BOX_CHECKS.with(|c| c.set(c.get().saturating_add(1)));
         let oc = dict.get(b"OC").map(|o| doc.resolve(o));
-        let wide = numbers::<4>(doc, dict, b"BBox").is_some_and(|b| (b[2] - b[0]).abs() > 1e-9 && (b[3] - b[1]).abs() > 1e-9);
+        let wide = numbers::<4>(doc, dict, b"BBox").is_some_and(|b| (b[2] - b[0]).abs() > 0.0 && (b[3] - b[1]).abs() > 0.0);
         let opens = wide && invertible(form_matrix(doc, dict)) && !oc.as_deref().is_some_and(|o| o.as_dict().is_some());
         self.boxes.insert(r, opens);
         opens
@@ -561,8 +563,8 @@ impl LookCheck {
 }
 
 /// The `N` numbers of `dict`'s `key`, an array of exactly that many, read where it is (a direct
-/// one borrowed, a referenced one through the document), its length checked before any number
-/// is read.
+/// one borrowed; a referenced one, and referenced numbers, through the document, along a chain of
+/// references as far as it follows one), its length checked before any number is read.
 fn numbers<const N: usize>(doc: &Document, dict: &Dict, key: &[u8]) -> Option<[f64; N]> {
     let read = |a: &[Object]| -> Option<[f64; N]> {
         if a.len() != N {
@@ -571,17 +573,18 @@ fn numbers<const N: usize>(doc: &Document, dict: &Dict, key: &[u8]) -> Option<[f
         let mut out = [0.0; N];
         for (slot, x) in out.iter_mut().zip(a) {
             *slot = match x {
-                Object::Ref(r) => doc.get(*r).as_f64()?,
+                indirect @ Object::Ref(_) => doc.resolve(indirect).as_f64()?,
                 direct => direct.as_f64()?,
             };
         }
         Some(out)
     };
     match dict.get(key)? {
-        Object::Ref(r) => {
+        // Followed as far as the document follows a chain of references.
+        indirect @ Object::Ref(_) => {
             #[cfg(test)]
             ARRAYS_LOOKED_UP.with(|c| c.set(c.get().saturating_add(1)));
-            read(doc.get(*r).as_array()?)
+            read(doc.resolve(indirect).as_array()?)
         }
         direct => read(direct.as_array()?),
     }
@@ -593,16 +596,19 @@ fn form_matrix(doc: &Document, dict: &Dict) -> [f64; 6] {
 }
 
 /// The smallest upright box holding form `dict`'s `/BBox` once its `/Matrix` maps it (Algorithm
-/// 8.1 step 1), if that has area, as the renderer places a widget's look: the `/BBox` must be four
-/// numbers. A look whose box has no area shows nothing.
+/// 8.1 step 1), as a widget's look is placed: the `/BBox` must be four numbers, the `/Matrix`
+/// invertible whatever its scale ([`invertible`]), and the box finite with width and height.
 fn form_box(doc: &Document, dict: &Dict) -> Option<[f64; 4]> {
     let b = numbers::<4>(doc, dict, b"BBox")?;
     let m = form_matrix(doc, dict);
+    if !invertible(m) {
+        return None;
+    }
     let pts = [(b[0], b[1]), (b[2], b[1]), (b[0], b[3]), (b[2], b[3])].map(|(x, y)| (m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]));
     let (x0, x1) = pts.iter().fold((f64::MAX, f64::MIN), |(a, b), p| (a.min(p.0), b.max(p.0)));
     let (y0, y1) = pts.iter().fold((f64::MAX, f64::MIN), |(a, b), p| (a.min(p.1), b.max(p.1)));
-    // Not "< 1e-9": NaN must fail too.
-    ((x1 - x0) >= 1e-9 && (y1 - y0) >= 1e-9 && [x0, x1, y0, y1].iter().all(|v| v.is_finite())).then_some([x0, y0, x1, y1])
+    // Not "<= 0.0": NaN must fail too.
+    ((x1 - x0) > 0.0 && (y1 - y0) > 0.0 && [x0, x1, y0, y1, x1 - x0, y1 - y0].iter().all(|v| v.is_finite())).then_some([x0, y0, x1, y1])
 }
 
 /// Whether `op` shows text that is all empty strings (`() Tj`, `[] TJ`, `[() 5] TJ`, an empty
@@ -619,27 +625,28 @@ fn shows_nothing(op: &pdfcraft_content::Op) -> bool {
 /// Whether baking a widget draws something: it has a stored appearance ([`baked_appearance`])
 /// that can be placed (a bounding box with area) on a `/Rect` with area, whose content paints
 /// (an operator that paints, as copying page objects tells them), as `looks` reads it, the
-/// widget's `page` giving the resources a look without its own uses. A viewer shows nothing for
-/// one that can't be placed.
+/// widget's `page` giving the resources a look without its own uses. Without a stored look it is
+/// empty; one that can't be placed isn't known to show nothing, and isn't empty.
 pub fn bake_paint(doc: &Document, widget: &Dict, page: Option<&pdfcraft_model::Page>, looks: &mut LookCheck) -> LookPaint {
-    let rect = nums(doc, widget.get(b"Rect")).filter(|r| r.len() == 4 && (r[2] - r[0]).abs() >= 1e-9 && (r[3] - r[1]).abs() >= 1e-9);
     let Some(ap) = appearance(doc, widget) else { return LookPaint::Empty };
     let look = doc.get(ap);
-    let Object::Stream(stream) = &*look else { return LookPaint::Empty };
-    match rect {
-        Some(r) if placement(doc, &stream.dict, [r[0].min(r[2]), r[1].min(r[3]), r[0].max(r[2]), r[1].max(r[3])]).is_some() => {
-            let resources = page.and_then(|p| p.dict.get(b"Resources").map(|o| (doc.resolve(o), p.obj)));
-            let resources = resources.as_ref().and_then(|(d, owner)| d.as_dict().map(|d| (d, *owner)));
-            // A look whose optional content may hide it isn't known to show.
-            let oc = stream.dict.get(b"OC").map(|o| doc.resolve(o));
-            if oc.as_deref().is_some_and(|o| o.as_dict().is_some()) {
-                return LookPaint::Unknown;
-            }
-            // Its text shows only through a `/Matrix` that doesn't collapse it.
-            looks.paint(doc, ap, stream, resources, 0, Ink::start(invertible(form_matrix(doc, &stream.dict)))).0
-        }
-        _ => LookPaint::Empty,
+    // A look is empty only once read: one that isn't a stream, or can't be placed (no `/Rect`
+    // with area, a box or matrix it can't be placed by), isn't known to show nothing.
+    let Object::Stream(stream) = &*look else { return LookPaint::Unknown };
+    let rect = numbers::<4>(doc, widget, b"Rect").filter(|r| (r[2] - r[0]).abs() > 0.0 && (r[3] - r[1]).abs() > 0.0);
+    let Some(r) = rect else { return LookPaint::Unknown };
+    if placement(doc, &stream.dict, [r[0].min(r[2]), r[1].min(r[3]), r[0].max(r[2]), r[1].max(r[3])]).is_none() {
+        return LookPaint::Unknown;
     }
+    let resources = page.and_then(|p| p.dict.get(b"Resources").map(|o| (doc.resolve(o), p.obj)));
+    let resources = resources.as_ref().and_then(|(d, owner)| d.as_dict().map(|d| (d, *owner)));
+    // A look whose optional content may hide it isn't known to show.
+    let oc = stream.dict.get(b"OC").map(|o| doc.resolve(o));
+    if oc.as_deref().is_some_and(|o| o.as_dict().is_some()) {
+        return LookPaint::Unknown;
+    }
+    // Its text shows only through a `/Matrix` that doesn't collapse it.
+    looks.paint(doc, ap, stream, resources, 0, Ink::start(invertible(form_matrix(doc, &stream.dict)))).0
 }
 
 /// Why a widget to bake can't be, checked before anything is drawn: its stored look has `?` in
@@ -655,7 +662,8 @@ fn placement(doc: &Document, form: &Dict, rect: [f64; 4]) -> Option<[f64; 6]> {
     // An empty appearance (e.g. replies) has no box: nothing to draw.
     let [x0, y0, x1, y1] = form_box(doc, form)?;
     let (sx, sy) = ((rect[2] - rect[0]) / (x1 - x0), (rect[3] - rect[1]) / (y1 - y0));
-    Some([sx, 0.0, 0.0, sy, rect[0] - x0 * sx, rect[1] - y0 * sy])
+    let m = [sx, 0.0, 0.0, sy, rect[0] - x0 * sx, rect[1] - y0 * sy];
+    m.iter().all(|v| v.is_finite()).then_some(m)
 }
 
 /// `m` followed by a turn of `degrees` (the page's /Rotate) about the upper-left corner of

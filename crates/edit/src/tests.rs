@@ -1457,7 +1457,7 @@ fn text_through_a_collapsing_form_matrix_isnt_known_to_show() {
         crate::bake_paint(&doc, &widget, None, &mut crate::LookCheck::default())
     };
     assert_eq!(paint_of("", ""), crate::LookPaint::Paints { text: Some(true) });
-    assert_eq!(paint_of("/Matrix [1 1 1 1 0 0]", ""), crate::LookPaint::Paints { text: None }, "the look's");
+    assert_eq!(paint_of("/Matrix [1 1 1 1 0 0]", ""), crate::LookPaint::Unknown, "the look's: it can't be placed");
     assert_eq!(paint_of("/Matrix [0.0000005 0 0 0.0000005 0 0]", ""), crate::LookPaint::Paints { text: Some(true) }, "a tiny scale");
     assert_eq!(paint_of("", "/Matrix [0.0000005 0 0 0.0000005 0 0]"), crate::LookPaint::Paints { text: Some(true) }, "a nested tiny scale");
     // The nested form isn't opened; the look's own text then decides.
@@ -1562,10 +1562,54 @@ fn a_look_box_is_read_where_it_is() {
         let paint = crate::bake_paint(&doc, &widget, None, &mut crate::LookCheck::default());
         (paint, crate::flatten::ARRAYS_LOOKED_UP.with(std::cell::Cell::get))
     };
-    assert_eq!(paint_of(&huge), (crate::LookPaint::Empty, 0), "a huge direct /BBox");
+    assert_eq!(paint_of(&huge), (crate::LookPaint::Unknown, 0), "a huge direct /BBox: can't be placed, not known to be empty");
     // A huge direct /Matrix is none: the identity.
     assert_eq!(paint_of("[0 0 10 10]"), (crate::LookPaint::Paints { text: Some(false) }, 0));
     assert!(matches!(paint_of("6 0 R"), (crate::LookPaint::Paints { text: Some(false) }, n) if n > 0), "a referenced /BBox");
+}
+
+/// A look's `/BBox` and `/Matrix` are followed along a chain of references, the array and each
+/// number: a look whose box is two references away is placed and read, not taken as empty.
+#[test]
+fn a_look_box_is_followed_along_a_chain_of_references() {
+    let paint_of = |entries: &str| {
+        let objs = [
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>",
+            &stream(&format!("/Type /XObject /Subtype /Form {entries}"), "0 0 m 10 10 l S"),
+            "<< /Type /Annot /Subtype /Widget /Rect [10 10 20 20] /AP << /N 4 0 R >> >>",
+            "7 0 R",
+            "[0 0 10 10]",
+            "9 0 R",
+            "10",
+            "11 0 R",
+            "[1 1 1 1 0 0]",
+        ];
+        let doc = build(&objs);
+        let widget = doc.get(ObjRef::new(5, 0)).as_dict().cloned().unwrap();
+        crate::bake_paint(&doc, &widget, None, &mut crate::LookCheck::default())
+    };
+    let frame = crate::LookPaint::Paints { text: Some(false) };
+    assert_eq!(paint_of("/BBox 6 0 R"), frame, "the array two references away");
+    assert_eq!(paint_of("/BBox [0 0 8 0 R 10]"), frame, "a number two references away");
+    assert_eq!(paint_of("/BBox [0 0 10 10] /Matrix 10 0 R"), crate::LookPaint::Unknown, "a collapsing /Matrix two references away");
+}
+
+/// A look is placed whatever its scale: a unit box under a tiny uniform `/Matrix` is placed (the
+/// renderer maps it back onto the widget) and read.
+#[test]
+fn a_look_under_a_tiny_scale_is_placed_and_read() {
+    let objs = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>",
+        &stream("/Type /XObject /Subtype /Form /BBox [0 0 1 1] /Matrix [0.0000000001 0 0 0.0000000001 0 0]", "0 0 m 1 1 l S"),
+        "<< /Type /Annot /Subtype /Widget /Rect [10 10 20 20] /AP << /N 4 0 R >> >>",
+    ];
+    let doc = build(&objs);
+    let widget = doc.get(ObjRef::new(5, 0)).as_dict().cloned().unwrap();
+    assert_eq!(crate::bake_paint(&doc, &widget, None, &mut crate::LookCheck::default()), crate::LookPaint::Paints { text: Some(false) });
 }
 
 /// A nested form whose `/Subtype` is a reference to `/Form` is read as a form, as the renderer
