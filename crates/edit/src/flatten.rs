@@ -58,17 +58,24 @@ fn appearance(doc: &Document, d: &Dict) -> Option<ObjRef> {
 }
 
 /// A widget's field's `/V`: its own, or the nearest one inherited through `/Parent` (ISO 32000-2
-/// §12.7.4.1); `Err` past the depth limit, where it wasn't checked.
+/// §12.7.4.1); `Err` past the depth limit, where it wasn't checked. The fields are read where
+/// they are, not copied: a parent of many widgets is not copied for each.
 fn field_value(doc: &Document, widget: &Dict) -> Result<Option<Object>, ()> {
-    let mut d = widget.clone();
+    if let Some(v) = widget.get(b"V") {
+        return Ok(Some(doc.resolve(v).as_ref().clone()));
+    }
+    let mut next = widget.reference(b"Parent");
     let mut seen = HashSet::new();
     for _ in 0..64 {
+        #[cfg(test)]
+        VALUE_STEPS.with(|c| c.set(c.get().saturating_add(1)));
+        let Some(parent) = next.filter(|p| seen.insert(*p)) else { return Ok(None) };
+        let field = doc.get(parent);
+        let Some(d) = field.as_dict() else { return Ok(None) };
         if let Some(v) = d.get(b"V") {
             return Ok(Some(doc.resolve(v).as_ref().clone()));
         }
-        let Some(parent) = d.reference(b"Parent").filter(|p| seen.insert(*p)) else { return Ok(None) };
-        let Some(next) = doc.get(parent).as_dict().cloned() else { return Ok(None) };
-        d = next;
+        next = d.reference(b"Parent");
     }
     Err(())
 }
@@ -137,26 +144,10 @@ impl Choices {
 }
 
 /// Whether a widget that wasn't drawn would take something visible with it: in its Off state,
-/// the frame a viewer draws for it ([`draws_frame`]; without one it shows nothing); otherwise a
-/// value (an unchecked button's Off is none).
+/// the frame a viewer draws for it (the viewer's own rule; without one it shows nothing);
+/// otherwise a value (an unchecked button's Off is none).
 fn lost_unbaked(doc: &Document, widget: &Dict) -> bool {
-    if widget.name(b"AS") == Some(b"Off") { draws_frame(doc, widget) } else { has_value(doc, widget, true) }
-}
-
-/// Whether a viewer draws something for a widget that has no appearance of its own: a background
-/// (`/MK /BG`) or a border colour (`/MK /BC`) with a border wider than nothing (`/BS /W`, else
-/// `/Border`, 1 by default), as it draws them when it makes the look (ISO 32000-2 Table 192).
-fn draws_frame(doc: &Document, widget: &Dict) -> bool {
-    let colour = |mk: &Dict, key: &[u8]| mk.get(key).map(|c| doc.resolve(c)).is_some_and(|c| c.as_array().is_some_and(|a| !a.is_empty()));
-    let Some(mk) = widget.get(b"MK").map(|mk| doc.resolve(mk)).and_then(|mk| mk.as_dict().cloned()) else { return false };
-    let width = widget
-        .get(b"BS")
-        .map(|bs| doc.resolve(bs))
-        .and_then(|bs| bs.as_dict().and_then(|bs| bs.get(b"W").cloned()))
-        .or_else(|| widget.get(b"Border").map(|b| doc.resolve(b)).and_then(|b| b.as_array().and_then(|a| a.get(2).cloned())))
-        .and_then(|w| doc.resolve(&w).as_f64())
-        .unwrap_or(1.0);
-    colour(&mk, b"BG") || (colour(&mk, b"BC") && width > 0.0)
+    if widget.name(b"AS") == Some(b"Off") { pdfcraft_model::widget::draws_frame(doc, widget) } else { has_value(doc, widget, true) }
 }
 
 /// Algorithm 8.1: the matrix that maps the form's bounding box onto the annotation rectangle.
@@ -902,6 +893,8 @@ fn flatten_in(doc: &mut Document, pages: &[usize], which: Which, untrusted: Opti
 
 #[cfg(test)]
 thread_local! {
+    /// How many fields `field_value` looked at on this thread.
+    pub(crate) static VALUE_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// How many field-tree nodes `prune_fields` visited on this thread.
     pub(crate) static KEEP_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }

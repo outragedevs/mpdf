@@ -859,6 +859,28 @@ fn a_refused_field_page_keeps_the_form_and_still_flattens_comments() {
     assert_eq!((annots(0), annots(1)), (1, 0), "the widget stays, the comment was baked");
 }
 
+/// A field with many widgets is read once per widget, where it is: the work grows with the
+/// widgets, not with their square (5 000 widgets of one parent, each looking at it once).
+#[test]
+fn flattening_a_form_reads_a_parent_of_many_widgets_once_per_widget() {
+    const N: usize = 5_000;
+    let kids: Vec<String> = (0..N).map(|i| format!("{} 0 R", i + 6)).collect();
+    let catalog = "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R] >> >>".to_string();
+    let page = format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << >> /Annots [{}] >>", kids.join(" "));
+    let field = format!("<< /FT /Btn /T (many) /V /On /Kids [{}] >>", kids.join(" "));
+    let look = stream("/Type /XObject /Subtype /Form /BBox [0 0 10 10]", "0 0 m 10 10 l S");
+    let widget = "<< /Type /Annot /Subtype /Widget /Parent 4 0 R /AS /On /Rect [10 10 20 20] /AP << /N << /On 5 0 R >> >> >>".to_string();
+    let mut objs: Vec<String> = vec![catalog, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(), page, field, look];
+    objs.extend(std::iter::repeat_n(widget, N));
+    let mut doc = build(&objs.iter().map(String::as_str).collect::<Vec<_>>());
+    crate::flatten::VALUE_STEPS.with(|c| c.set(0));
+    let none = std::collections::HashSet::new();
+    let done = flatten_form(&mut doc, &[0], false, true, &none, &none, false).unwrap();
+    assert!(done.fields && done.drawn == N, "{:?}", done.blocked.first());
+    let steps = crate::flatten::VALUE_STEPS.with(std::cell::Cell::get);
+    assert!(steps <= 2 * N, "{steps} fields read for {N} widgets");
+}
+
 /// A page that isn't in the document is an error, before anything is tried, with or without the
 /// comments.
 #[test]

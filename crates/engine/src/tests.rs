@@ -5160,24 +5160,34 @@ fn a_radio_group_whose_choice_isnt_baked_keeps_the_form() {
 }
 
 /// An unchecked box with no Off look that the viewer draws a frame for (`/MK` border) would
-/// vanish from the page: it keeps the form.
+/// vanish from the page: it keeps the form. The viewer's rule decides: `/Border` doesn't thin
+/// the frame (`/BS /W` does, so with a width of 0 there is none, and the box goes).
 #[test]
 fn an_unchecked_box_the_viewer_frames_keeps_the_form() {
-    let pdf = flatten_form(
-        "",
-        "6 0 R 7 0 R",
-        &[
-            "<< /Type /Annot /Subtype /Widget /FT /Tx /T (name) /V (Ada) /Rect [20 360 180 380] /P 3 0 R /AP << /N 8 0 R >> >>",
-            "<< /Type /Annot /Subtype /Widget /FT /Btn /T (ok) /V /Off /AS /Off /MK << /BC [0 0 0] >> /Rect [20 300 35 315] /P 3 0 R /AP << /N << /Yes 4 0 R >> >> >>",
-            &shown_text("Ada"),
-        ],
-    );
-    let mut s = Session::new().with_clock(|| 1_700_000_000);
-    let id = s.open("form.pdf", None, Arc::new(pdf), None).unwrap();
-    s.apply(id, Edit::Flatten { comments: false, fields: true }).unwrap();
-    let d = s.get(id).unwrap();
-    assert!(!d.dirty, "nothing changed");
-    assert_eq!(d.edit_notices, [EditNotice::FieldsNotFlattened { count: 1, fields: vec![("ok".into(), crate::FieldBlock::NoAppearance)] }]);
+    for (border, frames) in [("", true), ("/Border [0 0 0]", true), ("/BS << /W 0 >>", false)] {
+        let ok = format!(
+            "<< /Type /Annot /Subtype /Widget /FT /Btn /T (ok) /V /Off /AS /Off /MK << /BC [0 0 0] >> {border} /Rect [20 300 35 315] /P 3 0 R /AP << /N << /Yes 4 0 R >> >> >>"
+        );
+        let pdf = flatten_form(
+            "",
+            "6 0 R 7 0 R",
+            &[
+                "<< /Type /Annot /Subtype /Widget /FT /Tx /T (name) /V (Ada) /Rect [20 360 180 380] /P 3 0 R /AP << /N 8 0 R >> >>",
+                &ok,
+                &shown_text("Ada"),
+            ],
+        );
+        let mut s = Session::new().with_clock(|| 1_700_000_000);
+        let id = s.open("form.pdf", None, Arc::new(pdf), None).unwrap();
+        s.apply(id, Edit::Flatten { comments: false, fields: true }).unwrap();
+        let d = s.get(id).unwrap();
+        if frames {
+            assert!(!d.dirty, "{border}: nothing changed");
+            assert_eq!(d.edit_notices, [EditNotice::FieldsNotFlattened { count: 1, fields: vec![("ok".into(), crate::FieldBlock::NoAppearance)] }]);
+        } else {
+            assert!(d.form.is_empty() && d.edit_notices.is_empty(), "{border}: {:?}", d.edit_notices);
+        }
+    }
 }
 
 /// Under `/NeedAppearances` the viewer draws a check box that describes its look in `/MK` from
