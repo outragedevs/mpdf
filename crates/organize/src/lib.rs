@@ -78,7 +78,20 @@ fn pages_root(doc: &Document) -> Result<ObjRef, OrganizeError> {
 
 /// All leaf pages in order, with their effective inherited attributes.
 fn walk(doc: &Document) -> Result<Vec<(ObjRef, Dict)>, OrganizeError> {
-    Ok(PageWalk::new(doc, pages_root(doc)?).collect())
+    Ok(PageWalk::new(doc, pages_root(doc)?).map(|(page, owners)| (page, inherited_attrs(&owners))).collect())
+}
+
+/// A leaf page's inheritable attributes, copied out of the nodes that set them.
+fn inherited_attrs(owners: &Owners) -> Dict {
+    let mut attrs = Dict::new();
+    for (k, owner) in INHERITABLE.iter().zip(owners) {
+        if let Some(v) = owner.as_ref().and_then(|o| o.as_dict()).and_then(|o| o.get(k)) {
+            #[cfg(test)]
+            ATTRS_COPIED.with(|n| n.set(n.get().saturating_add(1)));
+            attrs.set(k.to_vec(), v.clone());
+        }
+    }
+    attrs
 }
 
 /// For each of `INHERITABLE`, the nearest node that sets it, shared rather than copied.
@@ -103,9 +116,11 @@ impl<'a> PageWalk<'a> {
 }
 
 impl Iterator for PageWalk<'_> {
-    type Item = (ObjRef, Dict);
+    /// A leaf page and the nodes its inheritable attributes come from ([`inherited_attrs`] copies
+    /// them out when they are wanted).
+    type Item = (ObjRef, Owners);
 
-    fn next(&mut self) -> Option<(ObjRef, Dict)> {
+    fn next(&mut self) -> Option<(ObjRef, Owners)> {
         while let Some((kids, next, inherited)) = self.pending.last_mut() {
             let Some(kid) = kids.as_array().and_then(|a| a.get(*next)) else {
                 self.pending.pop();
@@ -135,13 +150,7 @@ impl Iterator for PageWalk<'_> {
                     self.pending.push((self.doc.resolve(kids), 0, owners));
                 }
             } else {
-                let mut attrs = Dict::new();
-                for (k, owner) in INHERITABLE.iter().zip(&owners) {
-                    if let Some(v) = owner.as_ref().and_then(|o| o.as_dict()).and_then(|o| o.get(k)) {
-                        attrs.set(k.to_vec(), v.clone());
-                    }
-                }
-                return Some((node, attrs));
+                return Some((node, owners));
             }
         }
         None
@@ -166,8 +175,10 @@ pub fn page_rotations(doc: &Document) -> Result<Vec<i64>, OrganizeError> {
     Ok(walk(doc)?.iter().map(|(_, attrs)| resolved_rotation(doc, attrs).rem_euclid(360)).collect())
 }
 
+/// The number of leaf pages, the ones [`pages`] and [`page_as_form`] go by, counted by the
+/// same bounded walk without copying any page's inherited attributes.
 pub fn page_count(doc: &Document) -> Result<usize, OrganizeError> {
-    Ok(walk(doc)?.len())
+    Ok(PageWalk::new(doc, pages_root(doc)?).count())
 }
 
 fn resolved_rotation(doc: &Document, attrs: &Dict) -> i64 {
@@ -810,6 +821,12 @@ thread_local! {
     /// Steps taken on this thread by loops whose cost follows the input's shape, so a test can
     /// bound the work a hostile document causes without timing it.
     static WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Inherited attributes copied out for leaf pages on this thread ([`inherited_attrs`]).
+    static ATTRS_COPIED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Count `n` steps of input-shaped work (see [`WORK`]).

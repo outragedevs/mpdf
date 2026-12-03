@@ -4355,13 +4355,15 @@ fn page_walk_skips_repeated_and_cyclic_kids_without_copying_attributes() {
     kids.extend([Object::Ref(first), Object::Ref(second)].into_iter().cycle().take(256));
     doc.update_dict(branch, |d| d.set(b"Kids".to_vec(), Object::Array(kids))).unwrap();
     let mut walk = PageWalk::new(&doc, root);
-    let (page, attrs) = walk.next().unwrap();
+    let (page, owners) = walk.next().unwrap();
+    let attrs = crate::inherited_attrs(&owners);
     assert_eq!(page, first);
     assert!(walk.pending.len() <= 3, "repeated kids retained {} pending entries", walk.pending.len());
     assert!(attrs.get(b"Resources").and_then(|r| r.as_dict()).is_some_and(|r| r.contains(b"Font")), "Resources from the branch");
     assert_eq!(attrs.get(b"Rotate").and_then(Object::as_int), Some(90), "Rotate from the root");
     assert_eq!(walk.next().map(|(p, _)| p), Some(second));
     let (_, last) = walk.next().unwrap();
+    let last = crate::inherited_attrs(&last);
     let media_box = last.get(b"MediaBox").and_then(Object::as_array).map(|m| m.iter().filter_map(Object::as_int).collect::<Vec<_>>());
     assert_eq!(media_box, Some(vec![0, 0, 500, 500]), "own MediaBox kept over the root's");
     assert!(walk.next().is_none());
@@ -5010,4 +5012,40 @@ fn combining_some_pages_brings_only_their_bookmarks_and_no_attachments() {
     let all = full_roundtrip(&combine_selected(&[("C", &doc_c(), Some(&[0, 1]))]).unwrap());
     assert_eq!(source_bookmarks(&all), [("Chapter one".to_string(), vec!["Section".to_string()])]);
     assert!(attachments(&all));
+}
+
+/// Counting pages copies no page's inherited attributes: a tree of many pages under a node with
+/// large inline resources is counted with no work per page and resource, and the count is the
+/// number of leaves `page_as_form` goes by, on a tree with nested nodes, an untyped node with
+/// kids, a repeated kid and a cycle.
+#[test]
+fn page_count_copies_nothing_and_counts_the_leaves_page_as_form_takes() {
+    // 1 catalog, 2 root (Kids: 3, the nested node; 4, untyped with kids; then itself and a
+    // repeated page), 5.. pages; a large inline /Resources on the root.
+    let fonts: String = (0..400).map(|i| format!("/F{i} << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> ")).collect();
+    let pages = 300;
+    let first = 5;
+    let page_refs = |range: std::ops::Range<usize>| range.map(|i| format!("{} 0 R ", first + i)).collect::<String>();
+    let mut bodies = vec![
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        format!(
+            "<< /Type /Pages /Kids [3 0 R 4 0 R 2 0 R {} ] /Count {pages} /MediaBox [0 0 300 400] /Resources << /Font << {fonts}>> >> >>",
+            page_refs(0..1)
+        ),
+        format!("<< /Type /Pages /Parent 2 0 R /Kids [{}] >>", page_refs(0..pages / 2)),
+        format!("<< /Parent 2 0 R /Kids [{}] >>", page_refs(pages / 2..pages)),
+    ];
+    for _ in 0..pages {
+        bodies.push("<< /Type /Page /Parent 2 0 R >>".into());
+    }
+    let doc = open(build(&bodies, "/Root 1 0 R"));
+    let copied = || crate::ATTRS_COPIED.with(|n| n.replace(0));
+    copied();
+    assert_eq!(page_count(&doc), Ok(pages));
+    assert_eq!(copied(), 0, "counting copied inherited attributes");
+    assert_eq!(walk(&doc).map(|w| w.len()), Ok(pages), "the same leaves as the walk that copies them");
+    assert!(copied() >= pages, "the copying walk is what the counter sees");
+    let mut dst = Document::new_empty();
+    assert!(page_as_form(&mut dst, &doc, pages - 1).is_ok(), "the last page counted is one page_as_form takes");
+    assert!(matches!(page_as_form(&mut dst, &doc, pages), Err(OrganizeError::NoSuchPage(_))), "and none after it");
 }
