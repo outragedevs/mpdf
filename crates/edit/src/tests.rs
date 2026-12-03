@@ -1385,6 +1385,10 @@ fn text_counts_as_shown_only_in_the_plain_case() {
         ("1 1 1 1 0 0 cm BT (Ada) Tj ET", unsure),
         ("q 0 0 0 0 0 0 cm Q BT (Ada) Tj ET", text),
         ("2 0 0 2 5 5 cm BT (Ada) Tj ET", text),
+        ("0.0000005 0 0 0.0000005 0 0 cm BT (Ada) Tj ET", text),
+        ("BT 0.0000005 0 0 0.0000005 0 0 Tm (Ada) Tj ET", text),
+        ("1 0 0.9999999999999 1 0 0 cm BT (Ada) Tj ET", text),
+        ("1 1 1 1.0000000000001 0 0 cm BT (Ada) Tj ET", unsure),
         ("BT 1 0 0 0 0 0 Tm (Ada) Tj ET", unsure),
         ("BT 1 0 0 0 0 0 Tm ET BT (Ada) Tj ET", text),
         ("BT /F1 0 Tf (Ada) Tj ET", unsure),
@@ -1393,12 +1397,17 @@ fn text_counts_as_shown_only_in_the_plain_case() {
     ] {
         assert_eq!(paint_of(content, ""), paint, "{content}");
     }
-    // Past the `q`s followed it isn't known until set or they are closed again.
+    // Past the `q`s followed the mode isn't known until set; once one of those is closed again
+    // nothing is known for the rest of the look, whatever is set after.
     let (open, close) = ("q ".repeat(300), "Q ".repeat(300));
+    let (saved, past) = ("q ".repeat(256), "q");
     for (content, paint) in [
         (format!("{open} BT (Ada) Tj ET"), unsure),
         (format!("{open} 0 Tr BT (Ada) Tj ET"), text),
-        (format!("{open} {close} BT (Ada) Tj ET"), text),
+        (format!("{open} {close} BT (Ada) Tj ET"), unsure),
+        (format!("{saved} /F1 0 Tf {past} /F1 10 Tf Q 0 Tr BT (Ada) Tj ET"), unsure),
+        (format!("{saved} {past} Q 0 Tr /F1 10 Tf 1 0 0 1 0 0 cm BT (Ada) Tj ET"), unsure),
+        (format!("{saved} {past} 0 Tr BT (Ada) Tj ET"), text),
         (format!("3 Tr {open} {close} BT (Ada) Tj ET"), unsure),
         (format!("3 Tr {open} 0 Tr {} BT (Ada) Tj ET", "Q ".repeat(44)), unsure),
     ] {
@@ -1449,6 +1458,8 @@ fn text_through_a_collapsing_form_matrix_isnt_known_to_show() {
     };
     assert_eq!(paint_of("", ""), crate::LookPaint::Paints { text: Some(true) });
     assert_eq!(paint_of("/Matrix [1 1 1 1 0 0]", ""), crate::LookPaint::Paints { text: None }, "the look's");
+    assert_eq!(paint_of("/Matrix [0.0000005 0 0 0.0000005 0 0]", ""), crate::LookPaint::Paints { text: Some(true) }, "a tiny scale");
+    assert_eq!(paint_of("", "/Matrix [0.0000005 0 0 0.0000005 0 0]"), crate::LookPaint::Paints { text: Some(true) }, "a nested tiny scale");
     // The nested form isn't opened; the look's own text then decides.
     let objs = [
         "<< /Type /Catalog /Pages 2 0 R >>",
@@ -1493,6 +1504,68 @@ fn following_a_kept_reading_again_is_charged() {
     assert_eq!(crate::bake_paint(&doc, &w(6), pages.first(), &mut looks), frame);
     assert_eq!(crate::bake_paint(&doc, &w(7), pages.get(1), &mut looks), frame);
     assert_eq!(crate::bake_paint(&doc, &w(8), pages.get(2), &mut looks), crate::LookPaint::Unknown);
+}
+
+/// A kept answer is reused only while none of the forms it depends on is being read: a form
+/// reached at the same depth and in the same state by two paths, whose text one path finds through
+/// a form the other is already drawing (which the renderer doesn't draw again), reads as each path
+/// draws it, whichever widget comes first.
+#[test]
+fn a_kept_answer_isnt_reused_through_a_form_being_read() {
+    let form = |next: usize, content: &str| {
+        stream(&format!("/Type /XObject /Subtype /Form /BBox [0 0 10 10] /Resources << /XObject << /X {next} 0 R >> >>"), content)
+    };
+    let widget = |look: usize| format!("<< /Type /Annot /Subtype /Widget /Rect [10 10 20 20] /AP << /N {look} 0 R >> >>");
+    // 6 (X) draws 7 (Y); Y draws X back, then shows its own text. Widget 4 reaches X seven deep
+    // through 8 to 14, and Y eight deep, where Y can't draw X again (too deep) and shows its text.
+    // Widget 5 starts invisible and reaches Y six deep through 15 to 20; Y draws X (seven deep, as
+    // for widget 4, in the same state), where X can't draw Y (being drawn), and Y's own text is
+    // invisible.
+    let mut objs: Vec<String> = vec![
+        "<< /Type /Catalog /Pages 2 0 R >>".into(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>".into(),
+        widget(8),
+        widget(15),
+        form(7, "/X Do"),
+        form(6, "q 0 Tr /X Do Q BT (Ada) Tj ET"),
+    ];
+    objs.extend((8..=14).map(|n| form(if n == 14 { 6 } else { n + 1 }, "/X Do")));
+    objs.push(form(16, "3 Tr /X Do"));
+    objs.extend((16..=20).map(|n| form(if n == 20 { 7 } else { n + 1 }, "/X Do")));
+    let doc = build(&objs.iter().map(String::as_str).collect::<Vec<_>>());
+    let w = |n: u32| doc.get(ObjRef::new(n, 0)).as_dict().cloned().unwrap();
+    let alone = crate::bake_paint(&doc, &w(5), None, &mut crate::LookCheck::default());
+    assert_eq!(alone, crate::LookPaint::Paints { text: None }, "read alone");
+    let mut looks = crate::LookCheck::default();
+    assert_eq!(crate::bake_paint(&doc, &w(4), None, &mut looks), crate::LookPaint::Paints { text: Some(true) });
+    assert_eq!(crate::bake_paint(&doc, &w(5), None, &mut looks), alone, "after widget 4");
+}
+
+/// A widget look's `/BBox` and `/Matrix` are read where they are: a direct array, however long,
+/// is borrowed (no lookup) and refused by its length; a referenced one is looked up once.
+#[test]
+fn a_look_box_is_read_where_it_is() {
+    let huge = format!("[{}]", "0 ".repeat(100_000));
+    let paint_of = |bbox: &str| {
+        let objs = [
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>",
+            &stream(&format!("/Type /XObject /Subtype /Form /BBox {bbox} /Matrix {huge}"), "0 0 m 10 10 l S"),
+            "<< /Type /Annot /Subtype /Widget /Rect [10 10 20 20] /AP << /N 4 0 R >> >>",
+            "[0 0 10 10]",
+        ];
+        let doc = build(&objs);
+        let widget = doc.get(ObjRef::new(5, 0)).as_dict().cloned().unwrap();
+        crate::flatten::ARRAYS_LOOKED_UP.with(|c| c.set(0));
+        let paint = crate::bake_paint(&doc, &widget, None, &mut crate::LookCheck::default());
+        (paint, crate::flatten::ARRAYS_LOOKED_UP.with(std::cell::Cell::get))
+    };
+    assert_eq!(paint_of(&huge), (crate::LookPaint::Empty, 0), "a huge direct /BBox");
+    // A huge direct /Matrix is none: the identity.
+    assert_eq!(paint_of("[0 0 10 10]"), (crate::LookPaint::Paints { text: Some(false) }, 0));
+    assert!(matches!(paint_of("6 0 R"), (crate::LookPaint::Paints { text: Some(false) }, n) if n > 0), "a referenced /BBox");
 }
 
 /// A nested form whose `/Subtype` is a reference to `/Form` is read as a form, as the renderer

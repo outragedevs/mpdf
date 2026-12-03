@@ -124,6 +124,10 @@ const LOOK_VISITS: usize = 1_000_000;
 /// so [`LOOK_DEPTH`] looks this deep stay below its limit: it brings back every `q`'s state.
 const LOOK_SAVES: usize = 256;
 
+/// Where [`LookCheck`] starts reading a look: the look, the object whose resources it uses (for one
+/// without its own), how deep, and in what state.
+type Start = (ObjRef, Option<ObjRef>, usize, Ink);
+
 /// Reads stored looks for [`bake_paint`] as the renderer draws them: in operator order, into each
 /// form a look draws when it draws it, stopping at the first text shown, all against one allowance
 /// of bytes decoded and operators and operands read, so a form can't make the check run for ever.
@@ -142,8 +146,9 @@ pub struct LookCheck {
     /// What each look paints, by the look, for one without `/Resources` of its own the object
     /// whose resources it then uses (the same form may draw differently for two callers), the
     /// depth it was read from (how deep its forms could still be followed) and the state it starts
-    /// in. An answer is reused only for that same start.
-    known: HashMap<(ObjRef, Option<ObjRef>, usize, Ink), LookPaint>,
+    /// in. An answer is reused only for that same start, and only while none of the forms it
+    /// depends on is being read (a form being read isn't drawn again inside itself).
+    known: HashMap<Start, (LookPaint, Vec<ObjRef>)>,
     /// The looks being read: a form drawing one of them again is a cycle.
     open: HashSet<ObjRef>,
 }
@@ -157,24 +162,30 @@ struct Ink {
     matrix: bool,
     size: bool,
     scale: bool,
+    /// Whether the state is followed at all: a `Q` for a `q` past [`LOOK_SAVES`] brings back a
+    /// state that wasn't saved, and from then on nothing is known of it.
+    followed: bool,
 }
 
 impl Ink {
     /// The state a widget's look starts in: text shows, once placed by a matrix (its `/Matrix`)
     /// that can show it.
     fn start(matrix: bool) -> Ink {
-        Ink { mode: true, matrix, size: true, scale: true }
+        Ink { mode: true, matrix, size: true, scale: true, followed: true }
     }
 
     fn shows(self) -> bool {
-        self.mode && self.matrix && self.size && self.scale
+        self.mode && self.matrix && self.size && self.scale && self.followed
     }
 }
 
 /// Whether `m` (a matrix's six numbers) is finite and invertible: it doesn't collapse what it
-/// maps to a line or a point.
+/// maps to a line or a point. Measured whatever its scale: the determinant against the lengths of
+/// its two columns (the sine of the angle between them), so a tiny uniform scale passes.
 fn invertible(m: [f64; 6]) -> bool {
-    m.iter().all(|v| v.is_finite()) && (m[0] * m[3] - m[1] * m[2]).abs() > 1e-12
+    let (c1, c2) = (m[0].hypot(m[1]), m[2].hypot(m[3]));
+    let det = m[0] * m[3] - m[1] * m[2];
+    m.iter().all(|v| v.is_finite()) && c1 > 0.0 && c2 > 0.0 && (c1 * c2).is_finite() && (det.abs() / c1 / c2) > 1e-9
 }
 
 /// The six numbers of `op`'s operands (`cm`, `Tm`), if it has them.
@@ -188,7 +199,7 @@ fn matrix_of(op: &pdfcraft_content::Op) -> Option<[f64; 6]> {
 
 /// Whether `op`'s last operand is a finite number other than zero.
 fn nonzero(op: &pdfcraft_content::Op) -> bool {
-    op.num_back(0).is_some_and(|n| n.is_finite() && n.abs() > 1e-9)
+    op.num_back(0).is_some_and(|n| n.is_finite() && n != 0.0)
 }
 
 /// One thing a look does that its check follows, in order.
@@ -263,6 +274,11 @@ struct Walk {
     saves: Vec<Ink>,
     /// The `q`s past that, not saved.
     unsaved: usize,
+    /// A `Q` for one of those came: the state isn't followed from then on.
+    lost: bool,
+    /// The forms what was found depends on (this look and those it reached), up to
+    /// [`LOOK_DEPS`]; `None` past that.
+    deps: Option<Vec<ObjRef>>,
 }
 
 impl Walk {
@@ -278,6 +294,19 @@ impl Walk {
 
 /// How deep [`LookCheck`] follows forms drawn inside a look.
 const LOOK_DEPTH: usize = 8;
+/// How many forms an answer [`LookCheck`] keeps may depend on; one depending on more isn't kept.
+const LOOK_DEPS: usize = 64;
+
+/// Add the forms `more` to those `deps` depends on: `None` (too many to say) stays so.
+fn depend(deps: &mut Option<Vec<ObjRef>>, more: Option<Vec<ObjRef>>) {
+    let joined = deps.take().zip(more).and_then(|(mut all, more)| {
+        all.extend(more);
+        all.sort_unstable();
+        all.dedup();
+        (all.len() <= LOOK_DEPS).then_some(all)
+    });
+    *deps = joined;
+}
 
 impl Default for LookCheck {
     fn default() -> Self {
@@ -299,9 +328,10 @@ impl LookCheck {
     /// form's text counts as the look's; an image paints, but whether it shows text isn't known; a
     /// form too deep, drawing itself, not found, or one the renderer wouldn't show isn't known.
     ///
-    /// The answer comes with whether a form drawing one still being read cut the reading short.
-    /// Such an answer depends on the looks being read around it, so it is kept only for a look
-    /// read from the top (`depth` 0, nothing around it); every other answer is kept for its start.
+    /// The answer comes with whether a form drawing one still being read cut the reading short,
+    /// and the forms it depends on (`None`: too many). An answer a cycle cut short depends on the
+    /// looks being read around it, so it is kept only for a look read from the top (`depth` 0,
+    /// nothing around it); every other is kept for its start, with what it depends on.
     fn paint(
         &mut self,
         doc: &Document,
@@ -310,23 +340,34 @@ impl LookCheck {
         inherited: Option<(&Dict, ObjRef)>,
         depth: usize,
         ink: Ink,
-    ) -> (LookPaint, bool) {
+    ) -> (LookPaint, bool, Option<Vec<ObjRef>>) {
         // As the renderer takes a form's resources: the entry, resolved, a dictionary or none.
         let none = Dict::new();
         let own = stream.dict.get(b"Resources").map(|o| doc.resolve(o));
         let own = own.as_deref().map(|o| o.as_dict().unwrap_or(&none));
         let key = (r, if own.is_some() { None } else { inherited.map(|(_, owner)| owner) }, depth, ink);
-        if let Some(&known) = self.known.get(&key) {
-            return (known, false);
+        if let Some((known, deps)) = self.known.get(&key).filter(|(_, deps)| !deps.iter().any(|d| self.open.contains(d))) {
+            return (*known, false, Some(deps.clone()));
         }
         if depth > LOOK_DEPTH {
-            return (LookPaint::Unknown, false);
+            return (LookPaint::Unknown, false, Some(Vec::new()));
         }
         if !self.open.insert(r) {
-            return (LookPaint::Unknown, true);
+            return (LookPaint::Unknown, true, Some(vec![r]));
         }
         let resources = own.map(|d| (d, r)).or(inherited);
-        let mut walk = Walk { paints: false, text: false, unread: false, cycle: false, ink, text_matrix: true, saves: Vec::new(), unsaved: 0 };
+        let mut walk = Walk {
+            paints: false,
+            text: false,
+            unread: false,
+            cycle: false,
+            ink,
+            text_matrix: true,
+            saves: Vec::new(),
+            unsaved: 0,
+            lost: false,
+            deps: Some(vec![r]),
+        };
         // What was read of it before, then, if that didn't settle it, the rest as needed.
         let mut stopped = false;
         let mut i = 0;
@@ -352,10 +393,10 @@ impl LookCheck {
         }
         let paint = walk.paint();
         self.open.remove(&r);
-        if !walk.cycle || depth == 0 {
-            self.known.insert(key, paint);
+        if let Some(deps) = walk.deps.as_ref().filter(|_| !walk.cycle || depth == 0) {
+            self.known.insert(key, (paint, deps.clone()));
         }
-        (paint, walk.cycle)
+        (paint, walk.cycle, walk.deps)
     }
 
     /// Read stream `r` on past its first `skip` operators (already read and charged), keeping
@@ -408,6 +449,18 @@ impl LookCheck {
 
     /// Follow one `event` of a look being read; `true` once it has shown text.
     fn step(&mut self, doc: &Document, resources: Option<(&Dict, ObjRef)>, depth: usize, walk: &mut Walk, event: Event) -> bool {
+        if walk.lost {
+            walk.ink.followed = false;
+        }
+        let shown = self.follow(doc, resources, depth, walk, event);
+        if walk.lost {
+            walk.ink.followed = false;
+        }
+        shown
+    }
+
+    /// [`LookCheck::step`], before a lost state is marked.
+    fn follow(&mut self, doc: &Document, resources: Option<(&Dict, ObjRef)>, depth: usize, walk: &mut Walk, event: Event) -> bool {
         match event {
             Event::Paint => walk.paints = true,
             // Text paints whether or not it shows; it counts as shown only in the plain case.
@@ -429,11 +482,11 @@ impl LookCheck {
                 walk.unsaved = walk.unsaved.saturating_add(1);
                 walk.ink.mode = false;
             }
-            // A `Q` for an unsaved `q` brings back a state not followed; one without a `q` does
-            // nothing.
+            // A `Q` for an unsaved `q` brings back a state not followed: nothing of it is known for
+            // the rest of the look. One without a `q` does nothing.
             Event::Restore if walk.unsaved > 0 => {
                 walk.unsaved -= 1;
-                walk.ink.mode = false;
+                walk.lost = true;
             }
             Event::Restore => walk.ink = walk.saves.pop().unwrap_or(walk.ink),
             Event::Draw(name) => {
@@ -442,8 +495,9 @@ impl LookCheck {
                     return false;
                 };
                 self.visits = left;
-                let (drawn, cut) = self.drawn(doc, resources, name.as_deref(), depth, walk.ink);
+                let (drawn, cut, deps) = self.drawn(doc, resources, name.as_deref(), depth, walk.ink);
                 walk.cycle |= cut;
+                depend(&mut walk.deps, deps);
                 match drawn {
                     LookPaint::Paints { text: Some(true) } => {
                         walk.paints = true;
@@ -464,19 +518,26 @@ impl LookCheck {
     /// as the renderer takes it: an image paints, showing text or not, which isn't known; a form
     /// it shows ([`opens`]) paints what it paints. A form it wouldn't show, another kind of
     /// XObject or one not found isn't known.
-    fn drawn(&mut self, doc: &Document, resources: Option<(&Dict, ObjRef)>, name: Option<&[u8]>, depth: usize, ink: Ink) -> (LookPaint, bool) {
+    fn drawn(
+        &mut self,
+        doc: &Document,
+        resources: Option<(&Dict, ObjRef)>,
+        name: Option<&[u8]>,
+        depth: usize,
+        ink: Ink,
+    ) -> (LookPaint, bool, Option<Vec<ObjRef>>) {
         let xobjects = resources.and_then(|(r, _)| r.get(b"XObject")).map(|x| doc.resolve(x));
         let Some(r) = name.and_then(|n| xobjects.as_deref().and_then(Object::as_dict)?.get(n)?.as_ref()) else {
-            return (LookPaint::Unknown, false);
+            return (LookPaint::Unknown, false, Some(Vec::new()));
         };
         let object = doc.get(r);
-        let Object::Stream(form) = &*object else { return (LookPaint::Unknown, false) };
+        let Object::Stream(form) = &*object else { return (LookPaint::Unknown, false, Some(Vec::new())) };
         // The subtype as the renderer reads it, through a reference too.
         let subtype = form.dict.get(b"Subtype").map(|o| doc.resolve(o));
         match subtype.as_deref().and_then(Object::as_name) {
             Some(b"Form") if self.opens(doc, r, &form.dict) => self.paint(doc, r, form, resources, depth.saturating_add(1), ink),
-            Some(b"Image") => (LookPaint::Paints { text: None }, false),
-            _ => (LookPaint::Unknown, false),
+            Some(b"Image") => (LookPaint::Paints { text: None }, false, Some(Vec::new())),
+            _ => (LookPaint::Unknown, false, Some(Vec::new())),
         }
     }
 
@@ -499,16 +560,31 @@ impl LookCheck {
     }
 }
 
-/// The `N` numbers of `dict`'s `key`, an array of exactly that many (its length checked before
-/// any is read), each resolved.
+/// The `N` numbers of `dict`'s `key`, an array of exactly that many, read where it is (a direct
+/// one borrowed, a referenced one through the document), its length checked before any number
+/// is read.
 fn numbers<const N: usize>(doc: &Document, dict: &Dict, key: &[u8]) -> Option<[f64; N]> {
-    let o = doc.resolve(dict.get(key)?);
-    let a = o.as_array().filter(|a| a.len() == N)?;
-    let mut out = [0.0; N];
-    for (slot, x) in out.iter_mut().zip(a.iter()) {
-        *slot = doc.resolve(x).as_f64()?;
+    let read = |a: &[Object]| -> Option<[f64; N]> {
+        if a.len() != N {
+            return None;
+        }
+        let mut out = [0.0; N];
+        for (slot, x) in out.iter_mut().zip(a) {
+            *slot = match x {
+                Object::Ref(r) => doc.get(*r).as_f64()?,
+                direct => direct.as_f64()?,
+            };
+        }
+        Some(out)
+    };
+    match dict.get(key)? {
+        Object::Ref(r) => {
+            #[cfg(test)]
+            ARRAYS_LOOKED_UP.with(|c| c.set(c.get().saturating_add(1)));
+            read(doc.get(*r).as_array()?)
+        }
+        direct => read(direct.as_array()?),
     }
-    Some(out)
 }
 
 /// Form `dict`'s `/Matrix` as the renderer reads it: six numbers, or none (the identity).
@@ -1412,6 +1488,8 @@ thread_local! {
     pub(crate) static LOOK_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// How many form boxes `LookCheck` checked on this thread.
     pub(crate) static BOX_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many referenced arrays of numbers were looked up on this thread.
+    pub(crate) static ARRAYS_LOOKED_UP: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// How many field-tree nodes `left_in_form` looked at on this thread.
     pub(crate) static EXPLAIN_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// How many field-tree nodes `prune_fields` visited on this thread.
