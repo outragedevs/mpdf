@@ -486,7 +486,7 @@ mod tests {
     fn a_second_launch_hands_its_files_to_the_first() {
         let path = socket("hand-off");
         let Claim::Primary(first) = claim_at(&path, &[], true, false) else { panic!("the first launch listens") };
-        let mut poll = first.connect(&egui::Context::default(), false);
+        let mut poll = first.connect(&egui::Context::default());
         assert!(matches!(claim_at(&path, &["C:\\a.pdf".into()], true, false), Claim::HandedOff));
         assert!(matches!(poll().as_slice(), [OsEvent::Open(p)] if p == &["C:\\a.pdf"]));
         // A --combine launch hands its file over for the Combine files tab (#585).

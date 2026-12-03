@@ -149,7 +149,7 @@ fn the_window_and_windows_taskbar_icons_load_from_the_bundled_png() {
         // None would load eframe's default icon; only the explicit empty sentinel prevents
         // its first-frame setter from overwriting our full-resolution ICON_BIG.
         for renderer in [eframe::Renderer::Glow, eframe::Renderer::Wgpu] {
-            let viewport = super::native_options(false, renderer).viewport;
+            let viewport = super::native_options(false, renderer, true, eframe::egui_wgpu::PartialRepaint::Off).viewport;
             assert_eq!(viewport.icon.as_deref(), Some(&egui::IconData::default()));
         }
         assert_eq!((icon.width, icon.height), (256, 256));
