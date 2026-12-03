@@ -1069,11 +1069,17 @@ const LOCAL_DE_PLURAL: &[(&str, &str, &str, &str)] = &[
 
 /// This fork's own translation of `s`, for a string the catalogs returned untranslated.
 fn local(lang: Lang, s: &str) -> Option<&'static str> {
-    if lang.code() != "de" {
-        return None;
-    }
-    LOCAL_DE.iter().find(|(english, _)| *english == s).map(|(_, german)| *german)
+    let table = match lang.code() {
+        "de" => LOCAL_DE,
+        "pl" => LOCAL_PL,
+        _ => return None,
+    };
+    table.iter().find(|(english, _)| *english == s).map(|(_, said)| *said)
 }
+
+/// Polish for wordings this fork changed where the shared catalog still translates only the
+/// earlier wording, so the Polish interface doesn't fall back to English for them.
+const LOCAL_PL: &[(&str, &str)] = &[("Has JavaScript actions", "Zawiera akcje JavaScript")];
 
 /// How the layers below say their own sentences in the current language.
 ///

@@ -1166,6 +1166,21 @@ fn a_renamed_wording_keeps_its_translation() {
     set_current(Lang::EN);
 }
 
+/// A wording this fork changed keeps its Polish when the catalog only translates the earlier one:
+/// the JavaScript note in a form field's tooltip is Polish in the Polish interface.
+#[test]
+fn a_changed_wording_keeps_its_polish() {
+    needs_catalogs!();
+    let pl = Lang::from_code("pl").expect("embedded");
+    for (english, polish) in LOCAL_PL {
+        assert_ne!(english, polish);
+        assert_eq!(tr(pl, english), *polish, "{english}");
+    }
+    assert_eq!(tr(pl, "Has JavaScript actions"), "Zawiera akcje JavaScript");
+    // Other languages are untouched by the Polish table.
+    assert_eq!(tr(Lang::EN, "Has JavaScript actions"), "Has JavaScript actions");
+}
+
 /// What the app says when a flatten left the form's fields is a text that has German here.
 #[test]
 fn the_fields_not_flattened_notice_is_in_german() {
