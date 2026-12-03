@@ -136,11 +136,14 @@ impl LookCheck {
         }
         #[cfg(test)]
         LOOK_READS.with(|c| c.set(c.get().saturating_add(1)));
-        let decoded = pdfcraft_cos::DecodeBudget::new(self.bytes.min(LOOK_MAX_BYTES), 0).decode_strict(doc, stream);
+        // What the decode spent, done or not, every filter stage's output counted, is charged.
+        let allowed = self.bytes.min(LOOK_MAX_BYTES);
+        let mut budget = pdfcraft_cos::DecodeBudget::new(allowed, 0);
+        let decoded = budget.decode_strict(doc, stream);
+        self.bytes = self.bytes.saturating_sub(allowed.saturating_sub(budget.remaining()));
         let paint = match decoded {
             Err(_) => LookPaint::Unknown,
             Ok(content) => {
-                self.bytes = self.bytes.saturating_sub(content.len());
                 let mut ops = pdfcraft_content::ops(&content);
                 let mut paint = LookPaint::Empty;
                 for op in ops.by_ref() {
@@ -149,7 +152,7 @@ impl LookCheck {
                         break;
                     };
                     self.ops = left;
-                    if crate::objects::paints(&op) {
+                    if crate::objects::paints(&op) && !shows_nothing(&op) {
                         paint = LookPaint::Paints;
                         break;
                     }
@@ -163,6 +166,17 @@ impl LookCheck {
         };
         self.known.insert(r, paint);
         paint
+    }
+}
+
+/// Whether `op` shows text that is all empty strings (`() Tj`, `[] TJ`, `[() 5] TJ`, an empty
+/// `'` or `"`): it paints nothing.
+fn shows_nothing(op: &pdfcraft_content::Op) -> bool {
+    let empty = |o: &Object| o.as_string().is_some_and(|s| s.bytes.is_empty());
+    match op.op.as_slice() {
+        b"Tj" | b"'" | b"\"" => op.operands.last().is_some_and(empty),
+        b"TJ" => op.operands.last().and_then(Object::as_array).is_some_and(|a| a.iter().all(|o| empty(o) || o.as_f64().is_some())),
+        _ => false,
     }
 }
 

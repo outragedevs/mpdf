@@ -5500,6 +5500,30 @@ fn a_button_whose_look_only_the_renderer_reads_keeps_the_form() {
     assert_eq!(d.edit_notices, [EditNotice::FieldsNotFlattened { count: 1, fields: vec![("go".into(), crate::FieldBlock::Unchecked)] }]);
 }
 
+/// A radio group whose chosen button's look only shows an empty string paints nothing for the
+/// choice: it isn't baked, so the group keeps the form with its value.
+#[test]
+fn a_radio_choice_whose_look_shows_only_empty_text_keeps_the_form() {
+    let pdf = pdf_of(&[
+        "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [6 0 R] /DA (/Helv 0 Tf 0 g) /DR << /Font << /Helv 5 0 R >> >> >> >>".into(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 300 400] >>".into(),
+        "<< /Type /Page /Parent 2 0 R /Annots [7 0 R 8 0 R] >>".into(),
+        "<< /Length 0 >>\nstream\n\nendstream".into(),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".into(),
+        "<< /FT /Btn /Ff 49152 /T (r) /V /a /Kids [7 0 R 8 0 R] >>".into(),
+        "<< /Type /Annot /Subtype /Widget /Parent 6 0 R /AS /a /Rect [20 360 180 380] /P 3 0 R /AP << /N << /a 9 0 R >> >> >>".into(),
+        "<< /Type /Annot /Subtype /Widget /Parent 6 0 R /AS /Off /Rect [20 330 180 350] /P 3 0 R /AP << /N << /b 9 0 R >> >> >>".into(),
+        "<< /Type /XObject /Subtype /Form /BBox [0 0 160 20] /Resources << /Font << /Helv 5 0 R >> >> /Length 21 >>\nstream\nBT /Helv 10 Tf () Tj ET\nendstream".into(),
+    ]);
+    let mut s = Session::new().with_clock(|| 1_700_000_000);
+    let id = s.open("form.pdf", None, Arc::new(pdf), None).unwrap();
+    s.apply(id, Edit::Flatten { comments: false, fields: true }).unwrap();
+    let d = s.get(id).unwrap();
+    assert!(!d.dirty, "nothing changed");
+    let [EditNotice::FieldsNotFlattened { count: 1, fields }] = d.edit_notices.as_slice() else { panic!("{:?}", d.edit_notices) };
+    assert_eq!(fields.first().map(|(n, _)| n.to_string()), Some("r".to_string()), "{fields:?}");
+}
+
 /// The Off-state rules are a check box's or radio button's: a filled text field whose widget
 /// says `/AS /Off` and stores no look still shows its value in a viewer, so it keeps the form,
 /// its value untouched.

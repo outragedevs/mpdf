@@ -992,6 +992,58 @@ fn a_look_the_parser_cant_read_whole_is_unknown() {
     }
 }
 
+/// Text shows of empty strings paint nothing; one with a character paints.
+#[test]
+fn a_look_that_shows_only_empty_text_paints_nothing() {
+    for (content, paint) in [
+        ("BT /F1 10 Tf () Tj ET", crate::LookPaint::Empty),
+        ("BT [] TJ [() 5 ()] TJ () ' 1 2 () \" ET", crate::LookPaint::Empty),
+        ("BT /F1 10 Tf (x) Tj ET", crate::LookPaint::Paints),
+    ] {
+        let look = stream("/Type /XObject /Subtype /Form /BBox [0 0 10 10]", content);
+        let objs = [
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>",
+            &look,
+            "<< /Type /Annot /Subtype /Widget /Rect [10 10 20 20] /AP << /N 4 0 R >> >>",
+        ];
+        let doc = build(&objs);
+        let widget = doc.get(ObjRef::new(5, 0)).as_dict().cloned().unwrap();
+        assert_eq!(crate::bake_paint(&doc, &widget, &mut crate::LookCheck::default()), paint, "{content}");
+    }
+}
+
+/// Every decode's spend is charged to the one allowance, a decode that ran past one look's limit
+/// included: looks that each run past it use the allowance up, and a look after them can't be
+/// read.
+#[test]
+fn looks_past_the_limit_use_up_the_allowance() {
+    let big = stream("/Type /XObject /Subtype /Form /BBox [0 0 10 10]", &"q Q\n".repeat(300_000));
+    let small = stream("/Type /XObject /Subtype /Form /BBox [0 0 10 10]", "0 0 m 10 10 l S");
+    let widget = |n: usize| format!("<< /Type /Annot /Subtype /Widget /Rect [10 10 20 20] /AP << /N {n} 0 R >> >>");
+    let (w1, w2, w3, w4) = (widget(4), widget(5), widget(6), widget(7));
+    let objs = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>",
+        &big,
+        &big,
+        &big,
+        &small,
+        &w1,
+        &w2,
+        &w3,
+        &w4,
+    ];
+    let doc = build(&objs);
+    let mut looks = crate::LookCheck::within(3 << 20, 1_000_000);
+    for n in 8..=11 {
+        let w = doc.get(ObjRef::new(n, 0)).as_dict().cloned().unwrap();
+        assert_eq!(crate::bake_paint(&doc, &w, &mut looks), crate::LookPaint::Unknown, "widget {n}");
+    }
+}
+
 /// A field tree whose `/Kids` lead back to themselves through a dictionary written into the list
 /// ends: the form is kept, with that entry said, instead of the check walking it forever.
 #[test]
