@@ -735,6 +735,7 @@ const LOCAL_DE: &[(&str, &str)] = &[
     ),
     ("a page couldn't take the baked fields", "eine Seite konnte die übernommenen Felder nicht aufnehmen"),
     ("its chosen option couldn't be baked with it", "seine gewählte Option ließ sich nicht mit übernehmen"),
+    ("its look couldn't be checked", "sein Aussehen ließ sich nicht prüfen"),
     ("object {number}", "Objekt {number}"),
     ("entry {index} of page {page}'s annotations", "Eintrag {index} der Anmerkungen von Seite {page}"),
     ("entry {index} of the form's field list", "Eintrag {index} der Feldliste des Formulars"),

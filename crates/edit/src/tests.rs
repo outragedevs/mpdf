@@ -946,6 +946,30 @@ fn a_shared_field_branch_counts_its_blocker_once() {
     assert_eq!(done.blocked, [Blocked { at: BlockedAt::Object(ObjRef::new(8, 0)), why: Blocker::Hidden }]);
 }
 
+/// A look many widgets share is read once, its answer kept; one whose reading runs past the
+/// allowance is not known to paint or not.
+#[test]
+fn a_shared_look_is_read_once_and_one_past_the_allowance_is_unknown() {
+    const N: usize = 1_000;
+    let objs = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>",
+        &stream("/Type /XObject /Subtype /Form /BBox [0 0 10 10]", "q Q 0 0 m 10 10 l S"),
+        "<< /Type /Annot /Subtype /Widget /Rect [10 10 20 20] /AP << /N 4 0 R >> >>",
+    ];
+    let doc = build(&objs);
+    let widget = doc.get(ObjRef::new(5, 0)).as_dict().cloned().unwrap();
+    crate::flatten::LOOK_READS.with(|c| c.set(0));
+    let mut looks = crate::LookCheck::default();
+    for _ in 0..N {
+        assert_eq!(crate::bake_paint(&doc, &widget, &mut looks), crate::LookPaint::Paints);
+    }
+    assert_eq!(crate::flatten::LOOK_READS.with(std::cell::Cell::get), 1);
+    let mut short = crate::LookCheck::within(1 << 20, 2);
+    assert_eq!(crate::bake_paint(&doc, &widget, &mut short), crate::LookPaint::Unknown, "two operators read, the painting one not reached");
+}
+
 /// A field tree whose `/Kids` lead back to themselves through a dictionary written into the list
 /// ends: the form is kept, with that entry said, instead of the check walking it forever.
 #[test]

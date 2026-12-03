@@ -5445,6 +5445,25 @@ fn a_filled_field_whose_look_paints_nothing_keeps_the_form() {
     assert_eq!(d.edit_notices, [EditNotice::FieldsNotFlattened { count: 1, fields: vec![("name".into(), crate::FieldBlock::NoAppearance)] }]);
 }
 
+/// A stored look too long to read to its first painting operator isn't known to show nothing:
+/// the button keeps the form, value or none, and says why.
+#[test]
+fn a_look_that_couldnt_be_checked_keeps_the_form() {
+    let content = format!("{}0 0 m 10 10 l S", "q Q\n".repeat(600_000));
+    let look = format!("<< /Type /XObject /Subtype /Form /BBox [0 0 160 20] /Length {} >>\nstream\n{content}\nendstream", content.len());
+    let pdf = flatten_form(
+        "",
+        "6 0 R",
+        &["<< /Type /Annot /Subtype /Widget /FT /Btn /Ff 65536 /T (go) /Rect [20 360 180 380] /P 3 0 R /AP << /N 7 0 R >> >>", &look],
+    );
+    let mut s = Session::new().with_clock(|| 1_700_000_000);
+    let id = s.open("form.pdf", None, Arc::new(pdf), None).unwrap();
+    s.apply(id, Edit::Flatten { comments: false, fields: true }).unwrap();
+    let d = s.get(id).unwrap();
+    assert!(!d.dirty, "nothing changed");
+    assert_eq!(d.edit_notices, [EditNotice::FieldsNotFlattened { count: 1, fields: vec![("go".into(), crate::FieldBlock::Unchecked)] }]);
+}
+
 /// The Off-state rules are a check box's or radio button's: a filled text field whose widget
 /// says `/AS /Off` and stores no look still shows its value in a viewer, so it keeps the form,
 /// its value untouched.

@@ -193,6 +193,8 @@ pub enum FieldBlock {
     Refused,
     /// A button left blank by design in its Off state, whose field's chosen button wasn't baked.
     Unchosen,
+    /// Its stored look couldn't be read to tell whether it draws anything.
+    Unchecked,
 }
 
 impl std::fmt::Display for FieldBlock {
@@ -211,6 +213,7 @@ impl std::fmt::Display for FieldBlock {
             FieldBlock::DynamicXfa => "this dynamic form was never laid out, so it has no fields to bake",
             FieldBlock::Refused => "a page couldn't take the baked fields",
             FieldBlock::Unchosen => "its chosen option couldn't be baked with it",
+            FieldBlock::Unchecked => "its look couldn't be checked",
         })
     }
 }

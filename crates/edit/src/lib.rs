@@ -52,7 +52,8 @@ pub use objects::{
 
 mod flatten;
 pub use flatten::{
-    Blocked, BlockedAt, Blocker, FormFlattened, FormPlan, WidgetPlan, bake_draws, baked_appearance, flatten, flatten_fill_sign, flatten_form,
+    Blocked, BlockedAt, Blocker, FormFlattened, FormPlan, LookCheck, LookPaint, WidgetPlan, bake_paint, baked_appearance, flatten, flatten_fill_sign,
+    flatten_form,
 };
 pub mod images;
 mod ungroup;

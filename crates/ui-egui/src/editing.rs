@@ -1981,6 +1981,7 @@ fn field_block_reason(why: pdfcraft_engine::FieldBlock) -> &'static str {
         FieldBlock::DynamicXfa => tl!("this dynamic form was never laid out, so it has no fields to bake"),
         FieldBlock::Refused => tl!("a page couldn't take the baked fields"),
         FieldBlock::Unchosen => tl!("its chosen option couldn't be baked with it"),
+        FieldBlock::Unchecked => tl!("its look couldn't be checked"),
     }
 }
 

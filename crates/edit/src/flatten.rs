@@ -86,22 +86,87 @@ pub fn baked_appearance(doc: &Document, widget: &Dict) -> Option<ObjRef> {
     appearance(doc, widget)
 }
 
+/// Whether a stored look paints, as far as it could be read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LookPaint {
+    /// It has an operator that paints.
+    Paints,
+    /// It paints nothing (or there is nothing to place it on): a viewer shows nothing for it.
+    Empty,
+    /// It couldn't be read to the end of what was needed (it couldn't be decoded, or the
+    /// allowance ran out): whether it paints isn't known.
+    Unknown,
+}
+
+/// How many bytes [`LookCheck`] decodes in all, over every look of a form.
+const LOOK_BYTES: usize = 256 << 20;
+/// How many operators [`LookCheck`] reads in all, over every look of a form.
+const LOOK_OPS: usize = 1_000_000;
+
+/// Reads stored looks for [`bake_paint`]: each stream once (the answer is kept for the widgets
+/// that share it), up to its first painting operator, all against one allowance of bytes decoded
+/// and operators read, so a form can't make the check run for ever.
+pub struct LookCheck {
+    budget: pdfcraft_cos::DecodeBudget,
+    ops: usize,
+    known: HashMap<ObjRef, LookPaint>,
+}
+
+impl Default for LookCheck {
+    fn default() -> Self {
+        Self::within(LOOK_BYTES, LOOK_OPS)
+    }
+}
+
+impl LookCheck {
+    /// A check that decodes at most `bytes` and reads at most `ops` operators in all.
+    pub fn within(bytes: usize, ops: usize) -> Self {
+        Self { budget: pdfcraft_cos::DecodeBudget::new(bytes, 0), ops, known: HashMap::new() }
+    }
+
+    fn paint(&mut self, doc: &Document, r: ObjRef, stream: &pdfcraft_cos::Stream) -> LookPaint {
+        if let Some(&known) = self.known.get(&r) {
+            return known;
+        }
+        #[cfg(test)]
+        LOOK_READS.with(|c| c.set(c.get().saturating_add(1)));
+        let paint = match self.budget.decode_strict(doc, stream) {
+            Err(_) => LookPaint::Unknown,
+            Ok(content) => {
+                let mut paint = LookPaint::Empty;
+                for op in pdfcraft_content::ops(&content) {
+                    let Some(left) = self.ops.checked_sub(1) else {
+                        paint = LookPaint::Unknown;
+                        break;
+                    };
+                    self.ops = left;
+                    if crate::objects::paints(&op) {
+                        paint = LookPaint::Paints;
+                        break;
+                    }
+                }
+                paint
+            }
+        };
+        self.known.insert(r, paint);
+        paint
+    }
+}
+
 /// Whether baking a widget draws something: it has a stored appearance ([`baked_appearance`])
-/// whose content paints (an operator that paints, as copying page objects tells them), and that
-/// can be placed (a bounding box with area) on a `/Rect` with area. A viewer shows nothing for
-/// one that can't; content that can't be read counts as painting nothing.
-pub fn bake_draws(doc: &Document, widget: &Dict) -> bool {
+/// that can be placed (a bounding box with area) on a `/Rect` with area, whose content paints
+/// (an operator that paints, as copying page objects tells them), as `looks` reads it. A viewer
+/// shows nothing for one that can't be placed.
+pub fn bake_paint(doc: &Document, widget: &Dict, looks: &mut LookCheck) -> LookPaint {
     let rect = nums(doc, widget.get(b"Rect")).filter(|r| r.len() == 4 && (r[2] - r[0]).abs() >= 1e-9 && (r[3] - r[1]).abs() >= 1e-9);
-    let Some(ap) = appearance(doc, widget) else { return false };
+    let Some(ap) = appearance(doc, widget) else { return LookPaint::Empty };
     let look = doc.get(ap);
-    let Object::Stream(stream) = &*look else { return false };
-    let paints = || {
-        let content = pdfcraft_cos::DecodeBudget::new(crate::ungroup::MAX_FORM_BYTES, 0).decode_strict(doc, stream);
-        content.is_ok_and(|c| pdfcraft_content::parse(&c).ops.iter().any(crate::objects::paints))
-    };
+    let Object::Stream(stream) = &*look else { return LookPaint::Empty };
     match rect {
-        Some(r) => placement(doc, &stream.dict, [r[0].min(r[2]), r[1].min(r[3]), r[0].max(r[2]), r[1].max(r[3])]).is_some() && paints(),
-        None => false,
+        Some(r) if placement(doc, &stream.dict, [r[0].min(r[2]), r[1].min(r[3]), r[0].max(r[2]), r[1].max(r[3])]).is_some() => {
+            looks.paint(doc, ap, stream)
+        }
+        _ => LookPaint::Empty,
     }
 }
 
@@ -366,6 +431,8 @@ pub enum Blocker {
     NeedAppearances,
     /// The caller decided nothing for it (a widget the form reader doesn't know).
     Unknown,
+    /// Its stored look couldn't be read to tell whether it paints ([`LookPaint::Unknown`]).
+    Unchecked,
     /// It is written into the page's `/Annots` itself, not as an object: no field can name it.
     Inline,
     /// It is on a page that wasn't chosen.
@@ -949,6 +1016,8 @@ fn apply_page(
 
 #[cfg(test)]
 thread_local! {
+    /// How many stored looks `LookCheck` read on this thread.
+    pub(crate) static LOOK_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// How many field-tree nodes `left_in_form` looked at on this thread.
     pub(crate) static EXPLAIN_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// How many field-tree nodes `prune_fields` visited on this thread.

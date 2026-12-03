@@ -1221,6 +1221,7 @@ fn plan_form(
     use pdfcraft_edit::WidgetPlan;
     use pdfcraft_forms::FieldKind;
     let need = pdfcraft_forms::need_appearances(doc);
+    let mut looks = pdfcraft_edit::LookCheck::default();
     let mut widgets = std::collections::HashMap::new();
     let mut held = Vec::new();
     for f in read {
@@ -1235,7 +1236,7 @@ fn plan_form(
             // state when it shows that state; any other widget shows the value.
             let state = pdfcraft_forms::shown_state(f, w);
             let shows_value = if button { chosen.is_some_and(|c| state.as_ref() == Some(c)) } else { f.value_set };
-            let plan = widget_plan(doc, f, w, need, shows_value);
+            let plan = widget_plan(doc, f, w, need, shows_value, &mut looks);
             shown |= plan == WidgetPlan::Bake && shows_value;
             if plan == WidgetPlan::Bake {
                 baked.extend(state.map(|s| pdfcraft_forms::name_bytes(&s)));
@@ -1266,6 +1267,7 @@ fn widget_plan(
     w: &pdfcraft_forms::Widget,
     need: bool,
     shows_value: bool,
+    looks: &mut pdfcraft_edit::LookCheck,
 ) -> pdfcraft_edit::WidgetPlan {
     use pdfcraft_edit::{Blocker, WidgetPlan};
     let widget = doc.get(w.obj);
@@ -1276,10 +1278,12 @@ fn widget_plan(
             (false, false) => WidgetPlan::Drop,
         }
     } else {
-        let baked = widget.as_dict().and_then(|d| pdfcraft_edit::baked_appearance(doc, d).map(|ap| (ap, pdfcraft_edit::bake_draws(doc, d))));
+        use pdfcraft_edit::LookPaint;
+        let baked = widget.as_dict().and_then(|d| pdfcraft_edit::baked_appearance(doc, d).map(|ap| (ap, pdfcraft_edit::bake_paint(doc, d, looks))));
         match (pdfcraft_forms::shown_appearance(doc, w), baked) {
-            (Some(shown), Some((ap, true))) if ap == shown => WidgetPlan::Bake,
-            (Some(shown), Some((ap, false))) if ap == shown && !shows_value => WidgetPlan::Drop,
+            (Some(shown), Some((ap, LookPaint::Paints))) if ap == shown => WidgetPlan::Bake,
+            (Some(shown), Some((ap, LookPaint::Empty))) if ap == shown && !shows_value => WidgetPlan::Drop,
+            (Some(shown), Some((ap, LookPaint::Unknown))) if ap == shown => WidgetPlan::Block(Blocker::Unchecked),
             (Some(_), _) => WidgetPlan::Block(Blocker::NoAppearance),
             (None, _) if shows_value => WidgetPlan::Block(Blocker::NoAppearance),
             (None, _) => WidgetPlan::Drop,
@@ -1387,6 +1391,7 @@ fn run_flatten(doc: &mut pdfcraft_cos::Document, comments: bool, fields: bool, c
                 Blocker::Left => FieldBlock::Left,
                 Blocker::Refused => FieldBlock::Refused,
                 Blocker::Unknown => FieldBlock::Unknown,
+                Blocker::Unchecked => FieldBlock::Unchecked,
             };
             let (key, label) = match b.at {
                 BlockedAt::Object(r) => field(r),
