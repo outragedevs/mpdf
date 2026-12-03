@@ -963,7 +963,7 @@ fn a_shared_look_is_read_once_and_one_past_the_allowance_is_unknown() {
     crate::flatten::LOOK_READS.with(|c| c.set(0));
     let mut looks = crate::LookCheck::default();
     for _ in 0..N {
-        assert_eq!(crate::bake_paint(&doc, &widget, &mut looks), crate::LookPaint::Paints);
+        assert_eq!(crate::bake_paint(&doc, &widget, &mut looks), crate::LookPaint::Paints { text: Some(false) });
     }
     assert_eq!(crate::flatten::LOOK_READS.with(std::cell::Cell::get), 1);
     let mut short = crate::LookCheck::within(1 << 20, 2);
@@ -998,7 +998,8 @@ fn a_look_that_shows_only_empty_text_paints_nothing() {
     for (content, paint) in [
         ("BT /F1 10 Tf () Tj ET", crate::LookPaint::Empty),
         ("BT [] TJ [() 5 ()] TJ () ' 1 2 () \" ET", crate::LookPaint::Empty),
-        ("BT /F1 10 Tf (x) Tj ET", crate::LookPaint::Paints),
+        ("BT /F1 10 Tf (x) Tj ET", crate::LookPaint::Paints { text: Some(true) }),
+        ("1 0 0 RG 0 0 10 10 re S", crate::LookPaint::Paints { text: Some(false) }),
     ] {
         let look = stream("/Type /XObject /Subtype /Form /BBox [0 0 10 10]", content);
         let objs = [

@@ -1194,21 +1194,32 @@ const MAX_FIELD_WALK: usize = 1_000_000;
 /// One walk: each node once, each `/Kids` array object once however many fields share it, depth
 /// bounded.
 pub(crate) fn unread_fields(doc: &pdfcraft_cos::Document, read: &[pdfcraft_forms::Field]) -> (Vec<pdfcraft_cos::ObjRef>, bool) {
+    unread_fields_within(doc, read, MAX_FIELD_WALK)
+}
+
+/// [`unread_fields`] looking at no more than `allowance` entries, counting those waiting to be
+/// looked at: a list is not taken on when it would go past it.
+pub(crate) fn unread_fields_within(
+    doc: &pdfcraft_cos::Document,
+    read: &[pdfcraft_forms::Field],
+    allowance: usize,
+) -> (Vec<pdfcraft_cos::ObjRef>, bool) {
     let known: std::collections::HashSet<pdfcraft_cos::ObjRef> =
         read.iter().flat_map(|f| f.widgets.iter().map(|w| w.obj).chain(std::iter::once(f.obj))).collect();
     let Some(root) = doc.root() else { return (Vec::new(), false) };
     let Some(form) = doc.get(root).as_dict().and_then(|c| c.get(b"AcroForm").cloned()) else { return (Vec::new(), false) };
     let Some(top) = doc.resolve(&form).as_dict().and_then(|f| f.get(b"Fields").cloned()) else { return (Vec::new(), false) };
-    let mut stack: Vec<(pdfcraft_cos::Object, usize)> =
-        doc.resolve(&top).as_array().map(|a| a.iter().map(|o| (o.clone(), 0)).collect()).unwrap_or_default();
+    let top = doc.resolve(&top);
+    let top = top.as_array().map(Vec::as_slice).unwrap_or_default();
+    if top.len() > allowance {
+        return (Vec::new(), true);
+    }
+    let mut stack: Vec<(pdfcraft_cos::Object, usize)> = top.iter().map(|o| (o.clone(), 0)).collect();
     let (mut seen, mut unread, mut steps) = (std::collections::HashSet::new(), Vec::new(), 0usize);
     while let Some((node, depth)) = stack.pop() {
         steps += 1;
         #[cfg(test)]
         FIELD_WALK.with(|c| c.set(c.get().saturating_add(1)));
-        if steps > MAX_FIELD_WALK {
-            return (unread, true);
-        }
         let Some(r) = node.as_ref().filter(|r| depth <= 64 && seen.insert(*r)) else { continue };
         let field = doc.get(r);
         let Some(d) = field.as_dict() else { continue };
@@ -1219,7 +1230,13 @@ pub(crate) fn unread_fields(doc: &pdfcraft_cos::Document, read: &[pdfcraft_forms
         }
         let kids = kids.map(|k| doc.resolve(k));
         match kids.as_deref().and_then(|k| k.as_array()).filter(|k| !k.is_empty()) {
-            Some(kids) => stack.extend(kids.iter().map(|k| (k.clone(), depth + 1))),
+            // Those looked at, waiting and these together stay within the allowance.
+            Some(kids) if steps.saturating_add(stack.len()).saturating_add(kids.len()) > allowance => return (unread, true),
+            Some(kids) => {
+                stack.extend(kids.iter().map(|k| (k.clone(), depth + 1)));
+                #[cfg(test)]
+                FIELD_STACK.with(|c| c.set(c.get().max(stack.len())));
+            }
             None if !known.contains(&r) => unread.push(r),
             None => {}
         }
@@ -1231,6 +1248,8 @@ pub(crate) fn unread_fields(doc: &pdfcraft_cos::Document, read: &[pdfcraft_forms
 thread_local! {
     /// How many entries `unread_fields` looked at on this thread.
     pub(crate) static FIELD_WALK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The most entries `unread_fields` held waiting on this thread.
+    pub(crate) static FIELD_STACK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// What flattening does with each widget on a page of the fields `read`, decided once per field
@@ -1279,6 +1298,12 @@ fn plan_form(
     (widgets, held)
 }
 
+/// Whether field `f`'s look must show text: a text or choice field holding some.
+fn shows_text(f: &pdfcraft_forms::Field) -> bool {
+    use pdfcraft_forms::FieldKind;
+    matches!(f.kind, FieldKind::Text | FieldKind::Combo | FieldKind::List) && f.value.iter().any(|v| !v.is_empty())
+}
+
 /// What flattening does with widget `w` of field `f` (`need`: the form's `/NeedAppearances`;
 /// `shows_value`: the widget shows its field's value). One the viewer draws itself is kept
 /// (under `/NeedAppearances` its stored look may not show what is shown; otherwise it has none),
@@ -1308,7 +1333,12 @@ fn widget_plan(
         use pdfcraft_edit::LookPaint;
         let baked = widget.as_dict().and_then(|d| pdfcraft_edit::baked_appearance(doc, d).map(|ap| (ap, pdfcraft_edit::bake_paint(doc, d, looks))));
         match (pdfcraft_forms::shown_appearance(doc, w), baked) {
-            (Some(shown), Some((ap, LookPaint::Paints))) if ap == shown => WidgetPlan::Bake,
+            // A text or choice field holding text is baked only from a look that shows text.
+            (Some(shown), Some((ap, LookPaint::Paints { text }))) if ap == shown => match (shows_text(f), text) {
+                (false, _) | (true, Some(true)) => WidgetPlan::Bake,
+                (true, Some(false)) => WidgetPlan::Block(Blocker::ValueNotShown),
+                (true, None) => WidgetPlan::Block(Blocker::Unchecked),
+            },
             (Some(shown), Some((ap, LookPaint::Empty))) if ap == shown && !shows_value => WidgetPlan::Drop,
             (Some(shown), Some((ap, LookPaint::Unknown))) if ap == shown => WidgetPlan::Block(Blocker::Unchecked),
             (Some(_), _) => WidgetPlan::Block(Blocker::NoAppearance),
@@ -1425,6 +1455,7 @@ fn run_flatten(doc: &mut pdfcraft_cos::Document, comments: bool, fields: bool, c
                 Blocker::Refused => FieldBlock::Refused,
                 Blocker::Unknown => FieldBlock::Unknown,
                 Blocker::Unchecked => FieldBlock::Unchecked,
+                Blocker::ValueNotShown => FieldBlock::ValueNotShown,
             };
             let (key, label) = match b.at {
                 BlockedAt::Object(r) => field(r),

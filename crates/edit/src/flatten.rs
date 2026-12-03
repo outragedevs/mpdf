@@ -86,11 +86,13 @@ pub fn baked_appearance(doc: &Document, widget: &Dict) -> Option<ObjRef> {
     appearance(doc, widget)
 }
 
-/// Whether a stored look paints, as far as it could be read.
+/// Whether a stored look paints, as far as it could be read. Text is told by its show operators
+/// alone: what the text state makes of it (render mode, colour, clipping) is not looked into.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LookPaint {
-    /// It has an operator that paints.
-    Paints,
+    /// It has an operator that paints; `text` whether one shows text (a string with something in
+    /// it), `None` when it couldn't be read far enough to tell.
+    Paints { text: Option<bool> },
     /// It paints nothing (or there is nothing to place it on): a viewer shows nothing for it.
     Empty,
     /// It couldn't be read to the end of what was needed (it couldn't be decoded, it is longer
@@ -109,7 +111,7 @@ const LOOK_OPS: usize = 1_000_000;
 const LOOK_MAX_BYTES: usize = 1 << 20;
 
 /// Reads stored looks for [`bake_paint`]: each stream once (the answer is kept for the widgets
-/// that share it), up to its first painting operator, all against one allowance of bytes decoded
+/// that share it), up to its first operator that shows text, all against one allowance of bytes decoded
 /// and operators and operands read, so a form can't make the check run for ever.
 pub struct LookCheck {
     bytes: usize,
@@ -145,23 +147,30 @@ impl LookCheck {
             Err(_) => LookPaint::Unknown,
             Ok(content) => {
                 let mut ops = pdfcraft_content::ops(&content);
-                let mut paint = LookPaint::Empty;
+                let (mut paints, mut text, mut cut) = (false, false, false);
                 for op in ops.by_ref() {
                     let Some(left) = self.ops.checked_sub(op.operands.len().saturating_add(1)) else {
-                        paint = LookPaint::Unknown;
+                        cut = true;
                         break;
                     };
                     self.ops = left;
                     if crate::objects::paints(&op) && !shows_nothing(&op) {
-                        paint = LookPaint::Paints;
-                        break;
+                        paints = true;
+                        if matches!(op.op.as_slice(), b"Tj" | b"TJ" | b"'" | b"\"") {
+                            text = true;
+                            break;
+                        }
                     }
                 }
-                // Nothing painting was read, but what wasn't read may paint.
-                if paint == LookPaint::Empty && (ops.skipped() > 0 || ops.ambiguous_images() > 0) {
-                    paint = LookPaint::Unknown;
+                // What wasn't read (cut off, skipped, an inline image's end unknown) may paint or
+                // show text.
+                let unsure = !text && (cut || ops.skipped() > 0 || ops.ambiguous_images() > 0);
+                match (paints, unsure) {
+                    (true, true) => LookPaint::Paints { text: None },
+                    (true, false) => LookPaint::Paints { text: Some(text) },
+                    (false, true) => LookPaint::Unknown,
+                    (false, false) => LookPaint::Empty,
                 }
-                paint
             }
         };
         self.known.insert(r, paint);
@@ -460,6 +469,8 @@ pub enum Blocker {
     Unknown,
     /// Its stored look couldn't be read to tell whether it paints ([`LookPaint::Unknown`]).
     Unchecked,
+    /// It holds text its stored look doesn't show: the look paints, but shows no text.
+    ValueNotShown,
     /// It is written into the page's `/Annots` itself, not as an object: no field can name it.
     Inline,
     /// It is on a page that wasn't chosen.

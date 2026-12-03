@@ -195,6 +195,8 @@ pub enum FieldBlock {
     Unchosen,
     /// Its stored look couldn't be read to tell whether it draws anything.
     Unchecked,
+    /// It holds text that its stored look doesn't show (a frame or background only, say).
+    ValueNotShown,
 }
 
 impl std::fmt::Display for FieldBlock {
@@ -214,6 +216,7 @@ impl std::fmt::Display for FieldBlock {
             FieldBlock::Refused => "a page couldn't take the baked fields",
             FieldBlock::Unchosen => "its chosen option couldn't be baked with it",
             FieldBlock::Unchecked => "its look couldn't be checked",
+            FieldBlock::ValueNotShown => "its look doesn't show its value",
         })
     }
 }

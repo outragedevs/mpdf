@@ -5569,6 +5569,60 @@ fn a_field_without_a_name_is_said_by_its_object() {
     );
 }
 
+/// A filled text field whose stored look (picked by an indirect `/AS`) is a frame only paints, but
+/// shows no text: its value would go, so it keeps the form and says why.
+#[test]
+fn a_filled_field_whose_look_is_a_frame_only_keeps_the_form() {
+    let frame = "0 0 1 RG 1 1 158 18 re S";
+    let pdf = flatten_form(
+        "",
+        "6 0 R",
+        &[
+            "<< /Type /Annot /Subtype /Widget /FT /Tx /T (name) /V (Ada) /AS 7 0 R /Rect [20 360 180 380] /P 3 0 R /AP << /N << /On 8 0 R >> >> >>",
+            "/On",
+            &format!("<< /Type /XObject /Subtype /Form /BBox [0 0 160 20] /Length {} >>\nstream\n{frame}\nendstream", frame.len()),
+        ],
+    );
+    let mut s = Session::new().with_clock(|| 1_700_000_000);
+    let id = s.open("form.pdf", None, Arc::new(pdf), None).unwrap();
+    s.apply(id, Edit::Flatten { comments: false, fields: true }).unwrap();
+    let d = s.get(id).unwrap();
+    assert!(!d.dirty, "nothing changed");
+    assert_eq!(d.edit_notices, [EditNotice::FieldsNotFlattened { count: 1, fields: vec![("name".into(), crate::FieldBlock::ValueNotShown)] }]);
+}
+
+/// The field walk holds no more entries waiting than its allowance: wide `/Kids` lists, each with
+/// another branch at its end, stop it instead of piling up.
+#[test]
+fn the_field_walk_holds_no_more_than_its_allowance() {
+    const WIDTH: usize = 30;
+    const DEPTH: usize = 10;
+    // Object 3 + level * (WIDTH + 1) is level's node; the next WIDTH objects are its kids, the
+    // last of which is the next level's node's parent link.
+    let mut objs: Vec<String> =
+        vec!["<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [3 0 R] >> >>".into(), "<< /Type /Pages /Kids [] /Count 0 >>".into()];
+    for level in 0..DEPTH {
+        let node = 3 + level * (WIDTH + 1);
+        let kids: Vec<String> = (1..=WIDTH).map(|k| format!("{} 0 R", node + k)).collect();
+        objs.push(format!("<< /T (n{level}) /Kids [{}] >>", kids.join(" ")));
+        for k in 1..=WIDTH {
+            let last = k == WIDTH && level + 1 < DEPTH;
+            objs.push(if last {
+                format!("<< /T (b{level}) /Kids [{} 0 R] >>", node + WIDTH + 1)
+            } else {
+                format!("<< /T (k{level}_{k}) /FT /Tx >>")
+            });
+        }
+    }
+    objs.truncate(2 + DEPTH * (WIDTH + 1));
+    let doc = pdfcraft_cos::Document::open(Arc::new(pdf_of(&objs))).unwrap();
+    crate::edit::run::FIELD_STACK.with(|c| c.set(0));
+    let (_, cut) = crate::edit::run::unread_fields_within(&doc, &[], 100);
+    assert!(cut, "the walk stopped at its allowance");
+    let held = crate::edit::run::FIELD_STACK.with(std::cell::Cell::get);
+    assert!(held <= 100, "{held} entries waiting");
+}
+
 /// The Off-state rules are a check box's or radio button's: a filled text field whose widget
 /// says `/AS /Off` and stores no look still shows its value in a viewer, so it keeps the form,
 /// its value untouched.
@@ -5714,7 +5768,7 @@ fn flattening_says_every_field_that_keeps_the_form_and_still_bakes_comments() {
         "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [6 0 R 7 0 R 8 0 R 9 0 R 10 0 R] /DA (/Helv 0 Tf 0 g) /DR << /Font << /Helv 5 0 R >> >> >> >>".into(),
         "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 300 400] >>".into(),
         "<< /Type /Page /Parent 2 0 R /Annots [6 0 R 7 0 R 8 0 R << /Type /Annot /Subtype /Widget /FT /Tx /T (inline) /V (x) /Rect [20 100 180 120] /AP << /N 11 0 R >> >> 12 0 R] >>".into(),
-        "<< /Type /XObject /Subtype /Form /BBox [0 0 160 20] /Length 13 >>\nstream\n0 0 m 1 1 l S\nendstream".into(),
+        "<< /Type /XObject /Subtype /Form /BBox [0 0 160 20] /Length 12 >>\nstream\nBT (x) Tj ET\nendstream".into(),
         "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".into(),
         "<< /Type /Annot /Subtype /Widget /FT /Tx /T (shown) /V (Ada) /Rect [20 360 180 380] /P 3 0 R /AP << /N 11 0 R >> >>".into(),
         "<< /Type /Annot /Subtype /Widget /FT /Tx /T (secret) /V (x) /F 2 /Rect [20 330 180 350] /P 3 0 R /AP << /N 11 0 R >> >>".into(),

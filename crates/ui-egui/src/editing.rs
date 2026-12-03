@@ -1982,6 +1982,7 @@ fn field_block_reason(why: pdfcraft_engine::FieldBlock) -> &'static str {
         FieldBlock::Refused => tl!("a page couldn't take the baked fields"),
         FieldBlock::Unchosen => tl!("its chosen option couldn't be baked with it"),
         FieldBlock::Unchecked => tl!("its look couldn't be checked"),
+        FieldBlock::ValueNotShown => tl!("its look doesn't show its value"),
     }
 }
 
