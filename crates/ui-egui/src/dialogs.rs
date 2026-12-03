@@ -449,10 +449,6 @@ fn dialog_body(ui: &mut egui::Ui, app: &mut PdfCraftApp, dialog: Dialog, req: &m
             req.apply = go;
             req.marks_now = req.apply;
             req.close = req.apply || cancel;
-            if cancel {
-                // Nothing of a file check the dialog left behind is said later.
-                app.marks_draft.forget_check();
-            }
             return false;
         }
         Dialog::PageBoxes => {
@@ -2150,6 +2146,10 @@ fn finish_close(app: &mut PdfCraftApp, dialog: Dialog, modal_closed: bool, req: 
         app.discard_properties();
         app.bulk_field_props = None;
         app.unmarked_page = Default::default();
+        if matches!(dialog, Dialog::Marks(_)) {
+            // Nothing of a file check the dialog left behind is checked or said later.
+            app.marks_draft.forget_check();
+        }
     } else {
         app.dialog = Some(req.next.unwrap_or(dialog));
     }

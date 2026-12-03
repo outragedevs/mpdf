@@ -346,6 +346,8 @@ struct CheckSlot {
 impl Checker {
     /// Start the worker; `None` when no thread can be started.
     fn start(check: fn(&std::sync::Arc<Vec<u8>>) -> Checked) -> Option<Checker> {
+        #[cfg(test)]
+        tests::WORKERS_STARTED.with(|n| n.set(n.get() + 1));
         let queue = std::sync::Arc::new(CheckQueue::default());
         let (tx, answers) = std::sync::mpsc::channel();
         let theirs = queue.clone();
@@ -430,11 +432,18 @@ impl MarksDraft {
         true
     }
 
-    /// The dialog closed: its worker, the file waiting for it and any answer not taken in yet go,
-    /// so nothing of them is said in another dialog. The chosen file stays, to be checked again.
+    /// The dialog closed (any way it closes, `dialogs::finish_close`): the file waiting for the
+    /// worker goes, and an answer still to come is for an earlier number, so it is ignored and
+    /// nothing of it is said in another dialog. The worker stays, so a file it is on is never
+    /// checked by a second one alongside; the chosen file stays too, checked again when a dialog
+    /// with a file source shows it.
     pub(crate) fn forget_check(&mut self) {
-        self.file_pdf.checker = None;
-        self.file_pdf.current = None;
+        let f = &mut self.file_pdf;
+        if let Some(checker) = &f.checker {
+            checker.forget_waiting();
+        }
+        f.generation = f.generation.wrapping_add(1);
+        f.current = None;
     }
 
     /// Give `bytes` to the worker, starting it if need be; `false` when it can't start.
@@ -1476,18 +1485,73 @@ mod tests {
         assert_eq!(pdf.file_pages(), Some(3));
     }
 
-    /// Held back by [`a_quick_run_of_choices_holds_at_most_two_files`] until it says so.
-    static GATE: (std::sync::Mutex<bool>, std::sync::Condvar) = (std::sync::Mutex::new(false), std::sync::Condvar::new());
-    /// The sizes of the files the held-back worker was given, in order.
-    static RAN: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+    thread_local! {
+        /// Workers started on this thread ([`Checker::start`]).
+        pub(super) static WORKERS_STARTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// Holds a worker's checks back until a test opens it, and records what it was given: the
+    /// sizes of the files, in order, and the most checks running at once.
+    struct Gate {
+        open: std::sync::Mutex<bool>,
+        opened: std::sync::Condvar,
+        ran: std::sync::Mutex<Vec<usize>>,
+        running: std::sync::atomic::AtomicUsize,
+        most: std::sync::atomic::AtomicUsize,
+    }
+
+    impl Gate {
+        const fn new() -> Gate {
+            Gate {
+                open: std::sync::Mutex::new(false),
+                opened: std::sync::Condvar::new(),
+                ran: std::sync::Mutex::new(Vec::new()),
+                running: std::sync::atomic::AtomicUsize::new(0),
+                most: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+
+        fn hold(&self, bytes: &std::sync::Arc<Vec<u8>>) -> Checked {
+            use std::sync::atomic::Ordering::SeqCst;
+            let now = self.running.fetch_add(1, SeqCst) + 1;
+            self.most.fetch_max(now, SeqCst);
+            self.ran.lock().unwrap().push(bytes.len());
+            let mut open = self.open.lock().unwrap();
+            while !*open {
+                open = self.opened.wait(open).unwrap();
+            }
+            drop(open);
+            self.running.fetch_sub(1, SeqCst);
+            Checked::Image
+        }
+
+        fn release(&self) {
+            *self.open.lock().unwrap() = true;
+            self.opened.notify_all();
+        }
+
+        /// Waits until the worker has been given `n` files.
+        fn wait_for(&self, n: usize) {
+            for _ in 0..1000 {
+                if self.ran.lock().unwrap().len() >= n {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            panic!("the worker was never given file {n}");
+        }
+
+        fn ran(&self) -> Vec<usize> {
+            self.ran.lock().unwrap().clone()
+        }
+    }
+
+    static QUICK: Gate = Gate::new();
+    static REOPENED: Gate = Gate::new();
+    static ESCAPED: Gate = Gate::new();
 
     fn held_back(bytes: &std::sync::Arc<Vec<u8>>) -> Checked {
-        RAN.lock().unwrap().push(bytes.len());
-        let mut open = GATE.0.lock().unwrap();
-        while !*open {
-            open = GATE.1.wait(open).unwrap();
-        }
-        Checked::Image
+        QUICK.hold(bytes)
     }
 
     /// One worker checks a dialog's files, one at a time: of the files chosen while it is busy only
@@ -1498,23 +1562,17 @@ mod tests {
         let (a, b, c) = (std::sync::Arc::new(vec![0; 1]), std::sync::Arc::new(vec![0; 2]), std::sync::Arc::new(vec![0; 3]));
         let mut d = MarksDraft { use_file: true, file_pdf: FilePdf { check: held_back, ..FilePdf::default() }, ..MarksDraft::default() };
         assert!(d.choose_file(Some(("a.png".into(), a.clone()))));
-        for _ in 0..1000 {
-            if !RAN.lock().unwrap().is_empty() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-        assert_eq!(*RAN.lock().unwrap(), vec![1], "the worker is on a.png");
+        QUICK.wait_for(1);
+        assert_eq!(QUICK.ran(), vec![1], "the worker is on a.png");
         assert!(d.choose_file(Some(("b.png".into(), b.clone()))));
         assert!(d.choose_file(Some(("c.png".into(), c.clone()))));
         assert_eq!(std::sync::Arc::strong_count(&b), 1, "b.png, which waited, is let go unchecked");
         assert_eq!(std::sync::Arc::strong_count(&a), 2, "a.png is held only by the worker checking it");
-        *GATE.0.lock().unwrap() = true;
-        GATE.1.notify_all();
+        QUICK.release();
         assert_eq!(checked(&mut d), None);
         assert_eq!(d.file.as_ref().map(|f| f.0.as_str()), Some("c.png"));
         assert_eq!(d.checked(), Some(Some(Checked::Image)), "c.png's answer, not a.png's");
-        assert_eq!(*RAN.lock().unwrap(), vec![1, 3], "b.png was never checked");
+        assert_eq!(QUICK.ran(), vec![1, 3], "b.png was never checked");
         drop(d);
         assert_eq!(std::sync::Arc::strong_count(&a), 1);
     }
@@ -1536,19 +1594,71 @@ mod tests {
         assert_eq!(std::sync::Arc::strong_count(&waiting), 1, "its bytes are let go");
     }
 
-    /// Closing the dialog lets its worker and an answer not yet taken in go: the answer can't be
-    /// sent any more, and nothing waits to be said.
+    /// Closing and opening the dialog again while a slow check runs keeps the one worker: the
+    /// file is checked again after it, never by a second worker alongside, and only the answer
+    /// for the latest opening counts.
     #[test]
-    fn a_closed_dialog_drops_its_check() {
-        let bytes = std::sync::Arc::new(b"GIF89a".to_vec());
-        let (tx, answers) = std::sync::mpsc::channel();
-        let checker = Checker { queue: std::sync::Arc::new(CheckQueue::default()), answers };
-        let file_pdf = FilePdf { checker: Some(checker), generation: 1, current: Some((bytes.clone(), 1, Check::Running)), ..FilePdf::default() };
-        let mut d = MarksDraft { use_file: true, file: Some(("logo.gif".into(), bytes)), file_pdf, ..MarksDraft::default() };
-        d.forget_check();
-        assert!(tx.send((1, Checked::Refused)).is_err(), "nobody takes the answer in");
-        assert!(d.file_pdf.checker.is_none() && d.file_pdf.current.is_none());
-        assert!(d.file.is_some(), "the file stays, to be checked again");
+    fn reopening_the_dialog_during_a_check_keeps_one_worker() {
+        fn held(bytes: &std::sync::Arc<Vec<u8>>) -> Checked {
+            REOPENED.hold(bytes)
+        }
+        WORKERS_STARTED.with(|n| n.set(0));
+        let big = std::sync::Arc::new(vec![0; 7]);
+        let mut d = MarksDraft { use_file: true, file_pdf: FilePdf { check: held, ..FilePdf::default() }, ..MarksDraft::default() };
+        assert!(d.choose_file(Some(("big.png".into(), big.clone()))));
+        REOPENED.wait_for(1);
+        for _ in 0..3 {
+            d.forget_check();
+            d.opened(MarkKind::Watermark);
+            // The reopened dialog's first frame asks for the file again.
+            assert_eq!(d.poll_file(), None);
+        }
+        assert_eq!(WORKERS_STARTED.with(|n| n.get()), 1, "one worker for the draft");
+        assert_eq!(std::sync::Arc::strong_count(&big), 5, "the test, the draft twice, the running check and one waiting copy");
+        REOPENED.release();
+        assert_eq!(checked(&mut d), None);
+        assert_eq!(d.checked(), Some(Some(Checked::Image)));
+        assert_eq!(REOPENED.ran(), vec![7, 7], "checked once more after the running check, not once per opening");
+        assert_eq!(REOPENED.most.load(std::sync::atomic::Ordering::SeqCst), 1, "never two checks at once");
+    }
+
+    /// Esc closes the dialog through the same path as every other way: the file waiting for the
+    /// worker goes, the worker stays, and nothing is said about the file afterwards.
+    #[test]
+    fn escape_drops_the_waiting_file() {
+        fn held(bytes: &std::sync::Arc<Vec<u8>>) -> Checked {
+            ESCAPED.hold(bytes)
+        }
+        let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_eframe(|_cc| {
+            let mut app = PdfCraftApp::new();
+            app.set_option("language", "en").unwrap();
+            app.open_bytes("form.pdf", None, include_bytes!("../../tests/data/form.pdf").to_vec()).unwrap();
+            app
+        });
+        h.run_steps(2);
+        assert!(h.state_mut().execute("edit.watermark"));
+        h.run_steps(2);
+        let (running, waiting) = (std::sync::Arc::new(vec![0; 5]), std::sync::Arc::new(vec![0; 6]));
+        let d = &mut h.state_mut().marks_draft;
+        d.use_file = true;
+        d.file_pdf.check = held;
+        assert!(d.choose_file(Some(("first.png".into(), running.clone()))));
+        ESCAPED.wait_for(1);
+        assert!(h.state_mut().marks_draft.choose_file(Some(("second.png".into(), waiting.clone()))));
+        h.run_steps(1);
+        h.key_press(egui::Key::Escape);
+        h.run_steps(2);
+        assert_eq!(h.state().dialog, None, "Esc closed the dialog");
+        let d = &h.state().marks_draft;
+        assert!(d.file_pdf.checker.as_ref().is_some_and(|c| c.queue.slot.lock().unwrap().waiting.is_none()), "nothing waits");
+        assert!(d.file_pdf.current.is_none(), "an answer still to come is ignored");
+        ESCAPED.release();
+        for _ in 0..20 {
+            h.run_steps(1);
+            assert!(h.state().toast.is_none(), "{:?}", h.state().toast);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(ESCAPED.ran(), vec![5], "second.png was never checked");
     }
 
     /// A PDF without pages has none to choose from: OK waits, and the dialog says to choose
