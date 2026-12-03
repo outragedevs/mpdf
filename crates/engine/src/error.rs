@@ -78,3 +78,25 @@ impl From<pdfcraft_sign::SignError> for EditError {
         EditError::Sign(e.to_string())
     }
 }
+
+impl EditError {
+    /// The 0-based index of the page that doesn't exist, when that is the whole error, so an
+    /// interface can say it in its own language.
+    pub fn missing_page(&self) -> Option<usize> {
+        match self {
+            EditError::Edit(pdfcraft_edit::EditError::NoSuchPage(page)) => Some(*page),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_missing_page_is_told_apart_from_other_errors() {
+        assert_eq!(EditError::Edit(pdfcraft_edit::EditError::NoSuchPage(9)).missing_page(), Some(9));
+        assert_eq!(EditError::Invalid("page 10 does not exist".into()).missing_page(), None);
+    }
+}

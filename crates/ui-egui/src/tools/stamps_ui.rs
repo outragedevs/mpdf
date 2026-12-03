@@ -304,7 +304,7 @@ impl PdfCraftApp {
             return;
         }
         let name = file.rsplit_once('.').map_or(file.as_str(), |(s, _)| s).to_string();
-        let category = self.custom_stamps.last().map(|s| s.category.clone()).unwrap_or_else(|| "My stamps".into());
+        let category = self.custom_stamps.last().map(|s| s.category.clone()).unwrap_or_else(|| tl!("My stamps").into());
         self.stamp_draft = crate::stamps_ui::StampDraft { file, data: bytes, category, name, dynamic: false, line: DEFAULT_LINE.into() };
         self.dialog = Some(Dialog::CreateStamp);
     }

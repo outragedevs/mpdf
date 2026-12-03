@@ -678,7 +678,9 @@ impl PdfCraftApp {
             Some(p) => write(self, p.into()),
             None => {
                 let stem = name.trim_end_matches(".pdf").trim_end_matches(".PDF");
-                let dialog = rfd::AsyncFileDialog::new().add_filter("PDF", &["pdf"]).set_file_name(format!("{stem} (print).pdf"));
+                let dialog = rfd::AsyncFileDialog::new()
+                    .add_filter("PDF", &["pdf"])
+                    .set_file_name(crate::i18n::fmt(tl!("{name} (print).pdf"), &[("name", stem)]));
                 self.ask_one(crate::pickers::Ask::Save(dialog), None, move |app, path| {
                     write(app, path);
                 })

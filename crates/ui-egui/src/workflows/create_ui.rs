@@ -353,7 +353,8 @@ impl PdfCraftApp {
     }
 }
 
-/// The suggested name of a Reduce File Size copy of `document` ("notes (reduced).pdf").
+/// The suggested name of a Reduce File Size copy of `document` ("notes (reduced).pdf"), in the
+/// interface language.
 fn optimized_name(document: &str) -> String {
-    format!("{} (reduced).pdf", stem(document))
+    crate::i18n::fmt(tl!("{name} (reduced).pdf"), &[("name", stem(document))])
 }

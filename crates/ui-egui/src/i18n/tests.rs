@@ -851,3 +851,94 @@ fn a_removed_saved_language_follows_the_operating_system() {
     assert_eq!(migrate_removed("ja", env(&[("LANG", "pl_PL.UTF-8")])), Some("pl"), "a Polish system gets Polish");
     assert_eq!(migrate_removed("zh-hans", env(&[("LC_ALL", "de_AT.UTF-8")])), Some("de"));
 }
+
+/// Interface strings that read the same in German: names, units, abbreviations, numbers and
+/// placeholders only, and the contributors table's technical columns.
+const SAME_IN_GERMAN: &[&str] = &[
+    "+Bin",
+    "+LOC",
+    "ΔLOC",
+    "−Bin",
+    "−LOC",
+    "April",
+    "August",
+    "September",
+    "November",
+    "Atelier",
+    "Bytes",
+    "CMYK",
+    "RGB",
+    "USB",
+    "ZIP",
+    "Commits",
+    "PRs",
+    "Token  ·  ",
+    "DN: ",
+    "Details",
+    "Duplex",
+    "Editorial",
+    "Executive",
+    "Format",
+    "Format:",
+    "Hand",
+    "Hand (H)",
+    "Heritage",
+    "Horizontal",
+    "JavaScript",
+    "Link",
+    "Logo",
+    "Microsoft Word (.docx)",
+    "Name",
+    "Name (A–Z)",
+    "Name:",
+    "OK",
+    "Optional",
+    "Original",
+    "PDF/A…",
+    "PDF/X…",
+    "PIN",
+    "Plugins",
+    "PostScript / EPS",
+    "Poster",
+    "Preflight",
+    "RAM {gb} GB",
+    "Rich Text Format (.rtf)",
+    "Scanner",
+    "Sepia",
+    "Sienna",
+    "Simulation: {profile}",
+    "Standard (96 ppi)",
+    "Standard (Inter)",
+    "Standards",
+    "Status",
+    "System",
+    "Tags",
+    "Text",
+    "Version",
+    "Version {v}",
+    "Zoom",
+    "Zoom (Z)",
+    "`{command}` {when}",
+    "{0}: {1}",
+    "{field}: {e}",
+    "{font}, {size} pt",
+    "{month} {y}",
+    "{n} {kind}",
+    "{why} ({n})",
+];
+
+/// mPDF starts in German: every string the interface looks up has German, from the shared
+/// catalogs or from this fork's own (`LOCAL_DE`), unless it reads the same ([`SAME_IN_GERMAN`]).
+/// The strings are those of [`english_keys`]; ones the source scan can't see (a label passed as a
+/// variable) are checked where they are shown.
+#[test]
+fn every_interface_string_has_german() {
+    needs_catalogs!();
+    let de = Lang::from_code("de").expect("de registered");
+    let missing: Vec<String> = english_keys()
+        .into_iter()
+        .filter(|(context, source)| context.is_empty() && tr(de, source) == source && !SAME_IN_GERMAN.contains(&source.as_str()))
+        .map(|(_, source)| source)
+        .collect();
+    assert!(missing.is_empty(), "{} strings have no German:\n{}", missing.len(), missing.join("\n"));
+}

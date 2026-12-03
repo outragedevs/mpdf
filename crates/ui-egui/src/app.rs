@@ -931,6 +931,10 @@ pub(crate) fn unconvertible_reason() -> &'static str {
 /// An engine error as the interface says it: in its language where the engine names the kind,
 /// otherwise the engine's own words.
 pub(crate) fn edit_error_text(error: &pdfcraft_engine::EditError) -> String {
+    // The page a user counts, from the engine's 0-based index.
+    if let Some(page) = error.missing_page() {
+        return i18n::fmt(tl!("page {page} does not exist"), &[("page", &page.saturating_add(1).to_string())]);
+    }
     match error {
         pdfcraft_engine::EditError::Unconvertible(name) => {
             i18n::fmt(tl!("Couldn't use {name}: {why}"), &[("name", name), ("why", unconvertible_reason())])
@@ -938,6 +942,11 @@ pub(crate) fn edit_error_text(error: &pdfcraft_engine::EditError) -> String {
         pdfcraft_engine::EditError::Create(pdfcraft_engine::CreateError::Unsupported(name)) => {
             i18n::fmt(tl!("{name}: use a PNG, JPEG, TIFF or BMP image"), &[("name", name)])
         }
+        pdfcraft_engine::EditError::NoDocument => tl!("no such document").to_owned(),
+        pdfcraft_engine::EditError::WrongPassword => tl!("the password is incorrect").to_owned(),
+        pdfcraft_engine::EditError::NothingToUndo => tl!("nothing to undo").to_owned(),
+        pdfcraft_engine::EditError::NothingToRedo => tl!("nothing to redo").to_owned(),
+        pdfcraft_engine::EditError::Cancelled => tl!("cancelled").to_owned(),
         other => i18n::branded(other.to_string()),
     }
 }
