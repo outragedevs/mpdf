@@ -1,6 +1,6 @@
 use super::read::{acroform, fields};
 use super::values::merged_appearance;
-use super::{Dict, Document, FieldKind, ObjRef, Object, Widget, appearance, name_bytes};
+use super::{Dict, Document, Field, FieldKind, ObjRef, Object, Widget, appearance, name_bytes};
 
 /// Whether the form asks viewers to draw its fields' appearances themselves (`/NeedAppearances`).
 pub fn need_appearances(doc: &Document) -> bool {
@@ -20,6 +20,78 @@ pub fn with_field_appearances(doc: &Document) -> Option<Document> {
     with_field_appearances_cached(doc, &mut FieldAppearanceCache::default())
 }
 
+/// The state a check box's or radio button's widget shows (12.7.5.2.3): `/AS`, else the value
+/// when it names this widget's on state (any check box value when the widget names none), else
+/// Off. None for other kinds. Flattening asks the same, to know a widget the viewer shows Off.
+pub fn shown_state(f: &Field, w: &Widget) -> Option<String> {
+    match f.kind {
+        FieldKind::CheckBox | FieldKind::Radio => {
+            let mine = |v: &&String| w.on_state.as_ref().map_or(f.kind == FieldKind::CheckBox, |on| on == *v);
+            let value = f.value.first().filter(|v| !v.is_empty() && v.as_str() != "Off").filter(mine);
+            Some(w.state.clone().or_else(|| value.cloned()).unwrap_or_else(|| "Off".into()))
+        }
+        _ => None,
+    }
+}
+
+/// Whether the viewer draws a widget's look itself rather than showing the one the file stores
+/// ([`with_field_appearances`]), `need` being the form's `/NeedAppearances`: a text or choice
+/// field always with `need`, value or none, and otherwise without a stream for its state; a push
+/// button without one; a check box or radio button by
+/// [`button_look_made`](pdfcraft_model::widget::button_look_made) in the state it shows (with
+/// `need`, one that describes its look in `/MK` is drawn from it, Table 192; an Off state may go
+/// without a look); never a signature. Flattening asks the same, so it never bakes a stored look
+/// the viewer doesn't show.
+pub fn viewer_makes_look(doc: &Document, f: &Field, w: &Widget, need: bool) -> bool {
+    let widget = doc.get(w.obj);
+    let normal =
+        widget.as_dict().and_then(|d| d.get(b"AP")).and_then(|ap| doc.resolve(ap).as_dict().and_then(|ap| ap.get(b"N").map(|n| doc.resolve(n))));
+    match f.kind {
+        FieldKind::Text | FieldKind::Combo | FieldKind::List => need || !shows_stream(doc, normal.as_deref(), w.state.as_deref()),
+        FieldKind::PushButton => !shows_stream(doc, normal.as_deref(), w.state.as_deref()),
+        FieldKind::CheckBox | FieldKind::Radio => {
+            let state = name_bytes(shown_state(f, w).as_deref().unwrap_or("Off"));
+            widget.as_dict().is_none_or(|d| pdfcraft_model::widget::button_look_made(doc, d, &state, need))
+        }
+        FieldKind::Signature => false,
+    }
+}
+
+/// The stored appearance stream the viewer shows for a widget when it doesn't draw one itself
+/// ([`viewer_makes_look`]): its `/AP /N` stream, or the one of the state dictionary that its `/AS`
+/// names, as the renderer picks it (a state taken from the value only chooses a look the viewer
+/// draws itself). None when there is none: the viewer then shows nothing.
+pub fn shown_appearance(doc: &Document, w: &Widget) -> Option<ObjRef> {
+    let widget = doc.get(w.obj);
+    let ap = doc.resolve(widget.as_dict()?.get(b"AP")?);
+    let normal = ap.as_dict()?.get(b"N")?;
+    let stream = |o: &Object| o.as_ref().filter(|r| matches!(&*doc.get(*r), Object::Stream(_)));
+    if let Some(r) = stream(normal) {
+        return Some(r);
+    }
+    let states = doc.resolve(normal);
+    stream(states.as_dict()?.get(&name_bytes(w.state.as_deref()?))?)
+}
+
+/// Whether the look the viewer draws itself for a widget ([`viewer_makes_look`]) shows anything:
+/// its frame ([`draws_frame`](pdfcraft_model::widget::draws_frame)), or what its kind draws
+/// inside it, as [`appearance`] draws it: a check box's or radio button's mark in any state but
+/// Off, what the push button builder draws
+/// ([`push_button_draws`](appearance::push_button_draws)), a text or combo box's value, a list
+/// box's options.
+pub fn viewer_look_visible(doc: &Document, f: &Field, w: &Widget) -> bool {
+    let widget = doc.get(w.obj);
+    let Some(d) = widget.as_dict() else { return false };
+    pdfcraft_model::widget::draws_frame(doc, d)
+        || match f.kind {
+            FieldKind::CheckBox | FieldKind::Radio => shown_state(f, w).as_deref() != Some("Off"),
+            FieldKind::PushButton => appearance::push_button_draws(doc, d),
+            FieldKind::Text | FieldKind::Combo => f.value.iter().any(|v| !v.is_empty()),
+            FieldKind::List => !f.options.is_empty(),
+            FieldKind::Signature => false,
+        }
+}
+
 /// [`with_field_appearances`], reusing the appearances `cache` drew for widgets whose inputs are
 /// the same objects as then (see [`FieldAppearanceCache`]).
 pub fn with_field_appearances_cached(doc: &Document, cache: &mut FieldAppearanceCache) -> Option<Document> {
@@ -27,41 +99,10 @@ pub fn with_field_appearances_cached(doc: &Document, cache: &mut FieldAppearance
     let mut copy: Option<Document> = None;
     for f in fields(doc) {
         for w in &f.widgets {
-            let widget = doc.get(w.obj);
-            let normal = widget
-                .as_dict()
-                .and_then(|d| d.get(b"AP"))
-                .and_then(|ap| doc.resolve(ap).as_dict().and_then(|ap| ap.get(b"N").map(|n| doc.resolve(n))));
-            // A check box or radio button shows the appearance of its state (12.7.5.2.3): `/AS`,
-            // else the value when it names this widget's on state (any check box value when the
-            // widget names none), else Off. An Off state may go without one (it shows nothing);
-            // an on state needs one.
-            let state = match f.kind {
-                FieldKind::CheckBox | FieldKind::Radio => {
-                    let mine = |v: &&String| w.on_state.as_ref().map_or(f.kind == FieldKind::CheckBox, |on| on == *v);
-                    let value = f.value.first().filter(|v| !v.is_empty() && v.as_str() != "Off").filter(mine);
-                    Some(w.state.clone().or_else(|| value.cloned()).unwrap_or_else(|| "Off".into()))
-                }
-                _ => None,
-            };
-            // With /NeedAppearances a check box or radio button that describes its look in /MK is
-            // drawn from it (Table 192), its own appearance or not; one without /MK keeps its own.
-            let described = || widget.as_dict().and_then(|d| d.get(b"MK")).is_some_and(|mk| doc.resolve(mk).as_dict().is_some());
-            let missing = match f.kind {
-                FieldKind::Text | FieldKind::Combo | FieldKind::List => all || !shows_stream(doc, normal.as_deref(), w.state.as_deref()),
-                FieldKind::PushButton => !shows_stream(doc, normal.as_deref(), w.state.as_deref()),
-                FieldKind::CheckBox | FieldKind::Radio => match (normal.as_deref(), state.as_deref()) {
-                    _ if all && described() => true,
-                    (Some(Object::Stream(_)), _) => false,
-                    // An Off state may go without an appearance; an on state needs a stream.
-                    (Some(Object::Dict(_)), Some("Off")) => false,
-                    (n, s) => !shows_stream(doc, n, s),
-                },
-                FieldKind::Signature => false,
-            };
-            if !missing {
+            if !viewer_makes_look(doc, &f, w, all) {
                 continue;
             }
+            let state = shown_state(&f, w);
             let inputs = appearance_inputs(doc, w);
             let stream = match cache.get(w.obj, &inputs) {
                 Some(stream) => stream,

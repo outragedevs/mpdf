@@ -9,6 +9,9 @@
 //! comments take their pop-ups and replies with them; flattened widgets are removed from the
 //! form's field tree. An annotation whose appearance cannot be drawn is not flattened: it stays
 //! as it is, so no comment or field value is lost with nothing in its place.
+//!
+//! [`flatten_form`] flattens a form's fields all together or not at all, from the appearances
+//! the file stores: it never draws one of its own.
 
 use std::collections::{HashMap, HashSet};
 
@@ -48,8 +51,8 @@ fn appearance(doc: &Document, d: &Dict) -> Option<ObjRef> {
         Object::Ref(r) if matches!(&*doc.get(*r), Object::Stream(_)) => Some(*r),
         _ => {
             let states = doc.resolve(&n);
-            let state = d.name(b"AS")?;
-            states.as_dict()?.get(state)?.as_ref().filter(|r| matches!(&*doc.get(*r), Object::Stream(_)))
+            let state = pdfcraft_model::widget::appearance_state(doc, d)?;
+            states.as_dict()?.get(&state)?.as_ref().filter(|r| matches!(&*doc.get(*r), Object::Stream(_)))
         }
     }
 }
@@ -74,6 +77,191 @@ fn has_value(doc: &Document, widget: &Dict) -> bool {
         d = next;
     }
     true
+}
+
+/// The appearance stream [`flatten_form`] bakes for a widget it is told to bake: its `/AP /N`
+/// stream, or the one of a state dictionary that its `/AS` names. A caller compares it with the
+/// one the viewer shows.
+pub fn baked_appearance(doc: &Document, widget: &Dict) -> Option<ObjRef> {
+    appearance(doc, widget)
+}
+
+/// Whether a stored look paints, as far as it could be read. Text is told by its show operators
+/// alone: what the text state makes of it (render mode, colour, clipping) is not looked into.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LookPaint {
+    /// It has an operator that paints; `text` whether one shows text (a string with something in
+    /// it), `None` when it couldn't be read far enough to tell.
+    Paints { text: Option<bool> },
+    /// It paints nothing (or there is nothing to place it on): a viewer shows nothing for it.
+    Empty,
+    /// It couldn't be read to the end of what was needed (it couldn't be decoded, it is longer
+    /// than one look may be, the allowance ran out, or the content parser skipped some of it or
+    /// can't tell an inline image's end, which the renderer may still draw): whether it paints
+    /// isn't known.
+    Unknown,
+}
+
+/// How many bytes [`LookCheck`] decodes in all, over every look of a form.
+const LOOK_BYTES: usize = 256 << 20;
+/// How many operators and operands [`LookCheck`] reads in all, over every look of a form.
+const LOOK_OPS: usize = 1_000_000;
+/// The most bytes one look may decode to. The content parser holds an operator's operands until
+/// it reads the operator, so this bounds what it holds for any look.
+const LOOK_MAX_BYTES: usize = 1 << 20;
+
+/// Reads stored looks for [`bake_paint`]: each stream once (the answer is kept for the widgets
+/// that share it), up to its first operator that shows text, all against one allowance of bytes decoded
+/// and operators and operands read, so a form can't make the check run for ever.
+pub struct LookCheck {
+    bytes: usize,
+    ops: usize,
+    /// What each look paints, by the look and, for one without `/Resources` of its own, the
+    /// object whose resources it then uses: the same form may draw differently for two callers.
+    known: HashMap<(ObjRef, Option<ObjRef>), LookPaint>,
+    /// The looks being read: a form drawing one of them again is a cycle.
+    open: HashSet<ObjRef>,
+}
+
+/// How deep [`LookCheck`] follows forms drawn inside a look.
+const LOOK_DEPTH: usize = 8;
+
+impl Default for LookCheck {
+    fn default() -> Self {
+        Self::within(LOOK_BYTES, LOOK_OPS)
+    }
+}
+
+impl LookCheck {
+    /// A check that decodes at most `bytes` and reads at most `ops` operators and operands in
+    /// all.
+    pub fn within(bytes: usize, ops: usize) -> Self {
+        Self { bytes, ops, known: HashMap::new(), open: HashSet::new() }
+    }
+
+    /// What look `r` (`stream`) paints, following the forms it draws (`Do`), `depth` deep, as the
+    /// renderer finds them: in its own `/Resources`, all of them, or without any of its own in those
+    /// in effect where it is drawn (`inherited`, with the object they belong to; for a widget's
+    /// look, its page's). A form's text counts as the look's; an image paints, but whether it
+    /// shows text isn't known; a form too deep, drawing itself, or not found isn't known.
+    fn paint(&mut self, doc: &Document, r: ObjRef, stream: &pdfcraft_cos::Stream, inherited: Option<(&Dict, ObjRef)>, depth: usize) -> LookPaint {
+        let own = stream.dict.get(b"Resources").map(|o| doc.resolve(o));
+        let own = own.as_deref().and_then(Object::as_dict);
+        let key = (r, if own.is_some() { None } else { inherited.map(|(_, owner)| owner) });
+        if let Some(&known) = self.known.get(&key) {
+            return known;
+        }
+        if depth > LOOK_DEPTH || !self.open.insert(r) {
+            return LookPaint::Unknown;
+        }
+        let resources = own.map(|d| (d, r)).or(inherited);
+        #[cfg(test)]
+        LOOK_READS.with(|c| c.set(c.get().saturating_add(1)));
+        // What the decode spent, done or not, every filter stage's output counted, is charged.
+        let allowed = self.bytes.min(LOOK_MAX_BYTES);
+        let mut budget = pdfcraft_cos::DecodeBudget::new(allowed, 0);
+        let decoded = budget.decode_strict(doc, stream);
+        self.bytes = self.bytes.saturating_sub(allowed.saturating_sub(budget.remaining()));
+        let paint = match decoded {
+            Err(_) => LookPaint::Unknown,
+            Ok(content) => {
+                let mut ops = pdfcraft_content::ops(&content);
+                let (mut paints, mut text, mut cut, mut unread) = (false, false, false, false);
+                for op in ops.by_ref() {
+                    let Some(left) = self.ops.checked_sub(op.operands.len().saturating_add(1)) else {
+                        cut = true;
+                        break;
+                    };
+                    self.ops = left;
+                    if op.op.as_slice() == b"Do" {
+                        match self.drawn(doc, resources, op.last_name(), depth) {
+                            LookPaint::Paints { text: Some(true) } => {
+                                paints = true;
+                                text = true;
+                                break;
+                            }
+                            LookPaint::Paints { text: Some(false) } => paints = true,
+                            LookPaint::Paints { text: None } => (paints, unread) = (true, true),
+                            LookPaint::Empty => {}
+                            LookPaint::Unknown => unread = true,
+                        }
+                        continue;
+                    }
+                    if crate::objects::paints(&op) && !shows_nothing(&op) {
+                        paints = true;
+                        if matches!(op.op.as_slice(), b"Tj" | b"TJ" | b"'" | b"\"") {
+                            text = true;
+                            break;
+                        }
+                    }
+                }
+                // What wasn't read (cut off, skipped, an inline image's end unknown) may paint or
+                // show text.
+                let unsure = !text && (cut || unread || ops.skipped() > 0 || ops.ambiguous_images() > 0);
+                match (paints, unsure) {
+                    (true, true) => LookPaint::Paints { text: None },
+                    (true, false) => LookPaint::Paints { text: Some(text) },
+                    (false, true) => LookPaint::Unknown,
+                    (false, false) => LookPaint::Empty,
+                }
+            }
+        };
+        self.open.remove(&r);
+        self.known.insert(key, paint);
+        paint
+    }
+
+    /// What the XObject `name` of `resources` paints when a look draws it: a form, what it paints;
+    /// an image paints, showing text or not, which isn't known; one not found isn't known.
+    fn drawn(&mut self, doc: &Document, resources: Option<(&Dict, ObjRef)>, name: Option<&[u8]>, depth: usize) -> LookPaint {
+        let xobjects = resources.and_then(|(r, _)| r.get(b"XObject")).map(|x| doc.resolve(x));
+        let Some(r) = name.and_then(|n| xobjects.as_deref().and_then(Object::as_dict)?.get(n)?.as_ref()) else { return LookPaint::Unknown };
+        let object = doc.get(r);
+        let Object::Stream(form) = &*object else { return LookPaint::Unknown };
+        match form.dict.name(b"Subtype") {
+            Some(b"Form") => self.paint(doc, r, form, resources, depth.saturating_add(1)),
+            _ => LookPaint::Paints { text: None },
+        }
+    }
+}
+
+/// Whether `op` shows text that is all empty strings (`() Tj`, `[] TJ`, `[() 5] TJ`, an empty
+/// `'` or `"`): it paints nothing.
+fn shows_nothing(op: &pdfcraft_content::Op) -> bool {
+    let empty = |o: &Object| o.as_string().is_some_and(|s| s.bytes.is_empty());
+    match op.op.as_slice() {
+        b"Tj" | b"'" | b"\"" => op.operands.last().is_some_and(empty),
+        b"TJ" => op.operands.last().and_then(Object::as_array).is_some_and(|a| a.iter().all(|o| empty(o) || o.as_f64().is_some())),
+        _ => false,
+    }
+}
+
+/// Whether baking a widget draws something: it has a stored appearance ([`baked_appearance`])
+/// that can be placed (a bounding box with area) on a `/Rect` with area, whose content paints
+/// (an operator that paints, as copying page objects tells them), as `looks` reads it, the
+/// widget's `page` giving the resources a look without its own uses. A viewer shows nothing for
+/// one that can't be placed.
+pub fn bake_paint(doc: &Document, widget: &Dict, page: Option<&pdfcraft_model::Page>, looks: &mut LookCheck) -> LookPaint {
+    let rect = nums(doc, widget.get(b"Rect")).filter(|r| r.len() == 4 && (r[2] - r[0]).abs() >= 1e-9 && (r[3] - r[1]).abs() >= 1e-9);
+    let Some(ap) = appearance(doc, widget) else { return LookPaint::Empty };
+    let look = doc.get(ap);
+    let Object::Stream(stream) = &*look else { return LookPaint::Empty };
+    match rect {
+        Some(r) if placement(doc, &stream.dict, [r[0].min(r[2]), r[1].min(r[3]), r[0].max(r[2]), r[1].max(r[3])]).is_some() => {
+            let resources = page.and_then(|p| p.dict.get(b"Resources").map(|o| (doc.resolve(o), p.obj)));
+            let resources = resources.as_ref().and_then(|(d, owner)| d.as_dict().map(|d| (d, *owner)));
+            looks.paint(doc, ap, stream, resources, 0)
+        }
+        _ => LookPaint::Empty,
+    }
+}
+
+/// Why a widget to bake can't be, checked before anything is drawn: its stored look has `?` in
+/// it, or it has no area (`rect`) to show it in.
+fn look_blocker(widget: &Dict, rect: Option<[f64; 4]>) -> Option<Blocker> {
+    pdfcraft_fonts::undrawn_mark(widget)
+        .map(|_| Blocker::Undrawn)
+        .or_else(|| rect.filter(|r| r[2] - r[0] < 1e-9 || r[3] - r[1] < 1e-9).map(|_| Blocker::NoAppearance))
 }
 
 /// Algorithm 8.1: the matrix that maps the form's bounding box onto the annotation rectangle.
@@ -312,6 +500,224 @@ pub fn flatten(doc: &mut Document, pages: &[usize], comments: bool, fields: bool
     flatten_which(doc, pages, Which::Comments { comments, fields })
 }
 
+/// Why [`flatten_form`] can't bake a widget from its stored appearance, so it flattens no field.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Blocker {
+    /// It is hidden (Hidden or NoView): not on the page.
+    Hidden,
+    /// Its optional content can't be carried into the page content.
+    OptionalContent,
+    /// The viewer shows something for it that no stored appearance can bake (none, none for its
+    /// state, no area, or one that can't be placed).
+    NoAppearance,
+    /// Its stored appearance shows `?` for a character its font can't draw.
+    Undrawn,
+    /// The form asks viewers to draw its fields (`/NeedAppearances`) and the viewer draws this
+    /// one: its stored appearance may not show what is shown.
+    NeedAppearances,
+    /// The caller decided nothing for it (a widget the form reader doesn't know).
+    Unknown,
+    /// Its stored look couldn't be read to tell whether it paints ([`LookPaint::Unknown`]).
+    Unchecked,
+    /// It holds text its stored look doesn't show: the look paints, but shows no text.
+    ValueNotShown,
+    /// It is written into the page's `/Annots` itself, not as an object: no field can name it.
+    Inline,
+    /// It is on a page that wasn't chosen.
+    OutsidePages,
+    /// It was still in the form or on a page once every field was baked, for a reason not named
+    /// above: the form is not flattened rather than left part way.
+    Left,
+    /// Baking the fields was refused (a page whose content can't take what is drawn on top, say).
+    Refused,
+}
+
+/// Where a [`Blocked`] is: an object, or an entry written into a list itself, by its position
+/// (in page `page`'s `/Annots`, 0-based, or with no page in the form's `/Fields`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BlockedAt {
+    Object(ObjRef),
+    Entry {
+        page: Option<usize>,
+        index: usize,
+    },
+    /// The form as a whole.
+    Form,
+}
+
+/// Something that keeps [`flatten_form`] from flattening the form, and why.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Blocked {
+    pub at: BlockedAt,
+    pub why: Blocker,
+}
+
+/// The entries of `doc`'s `/AcroForm /Fields`.
+fn top_fields(doc: &Document) -> Vec<Object> {
+    let form = doc.root().and_then(|r| doc.get(r).as_dict().and_then(|c| c.get(b"AcroForm").cloned()));
+    let fields = form.and_then(|f| doc.resolve(&f).as_dict().and_then(|f| f.get(b"Fields").cloned()));
+    fields.and_then(|f| doc.resolve(&f).as_array().cloned()).unwrap_or_default()
+}
+
+/// What of the form a field pass left in `doc` that `explained` doesn't account for: a widget on
+/// a page, an entry of `/Fields` with nothing explained under it. Both by their place in `before`
+/// (the document as it was): one written into a list itself always stays.
+fn left_in_form(doc: &Document, before: &Document, explained: &HashSet<BlockedAt>) -> Vec<Blocked> {
+    let at = |entry: &Object, page: Option<usize>, index: usize| entry.as_ref().map_or(BlockedAt::Entry { page, index }, BlockedAt::Object);
+    let annots = |doc: &Document, page: &pdfcraft_model::Page| {
+        page.dict.get(b"Annots").map(|a| doc.resolve(a)).and_then(|a| a.as_array().cloned()).unwrap_or_default()
+    };
+    let mut left = Vec::new();
+    for (i, (was, is)) in page_list(before).iter().zip(page_list(doc).iter()).enumerate() {
+        let now: HashSet<ObjRef> = annots(doc, is).iter().filter_map(Object::as_ref).collect();
+        for (k, entry) in annots(before, was).iter().enumerate() {
+            let widget = before.resolve(entry).as_dict().is_some_and(|d| d.name(b"Subtype") == Some(b"Widget"));
+            let here = at(entry, Some(i), k);
+            if widget && entry.as_ref().is_none_or(|r| now.contains(&r)) && !explained.contains(&here) {
+                left.push(Blocked { at: here, why: Blocker::Left });
+            }
+        }
+    }
+    // A field under which something already said stays is explained by it.
+    let mut walk = Explains { doc, explained, known: HashMap::new(), open: HashSet::new() };
+    let now: HashSet<ObjRef> = top_fields(doc).iter().filter_map(Object::as_ref).collect();
+    for (k, entry) in top_fields(before).iter().enumerate() {
+        let here = at(entry, None, k);
+        if entry.as_ref().is_none_or(|r| now.contains(&r)) && !explained.contains(&here) && !walk.node(entry, 0) {
+            left.push(Blocked { at: here, why: Blocker::Left });
+        }
+    }
+    left
+}
+
+/// Whether a field-tree node has something already explained under it ([`left_in_form`]). Each
+/// object (a node, or a `/Kids` array) is answered once and the answer reused, so a branch two
+/// fields share counts for both; one still being walked (a cycle) answers no, and nothing deeper
+/// than the limit is walked.
+struct Explains<'a> {
+    doc: &'a Document,
+    explained: &'a HashSet<BlockedAt>,
+    known: HashMap<ObjRef, bool>,
+    open: HashSet<ObjRef>,
+}
+
+impl Explains<'_> {
+    fn node(&mut self, node: &Object, depth: usize) -> bool {
+        #[cfg(test)]
+        EXPLAIN_STEPS.with(|c| c.set(c.get().saturating_add(1)));
+        if depth > 64 {
+            return node.as_ref().is_some_and(|r| self.explained.contains(&BlockedAt::Object(r)));
+        }
+        let kids = |s: &Self| s.doc.resolve(node).as_dict().and_then(|d| d.get(b"Kids").cloned());
+        match node.as_ref() {
+            Some(r) => self.object(r, |s| s.explained.contains(&BlockedAt::Object(r)) || kids(s).is_some_and(|k| s.kids(&k, depth))),
+            None => kids(self).is_some_and(|k| self.kids(&k, depth)),
+        }
+    }
+
+    fn kids(&mut self, kids: &Object, depth: usize) -> bool {
+        let list = |s: &mut Self| {
+            let list = s.doc.resolve(kids).as_array().cloned().unwrap_or_default();
+            list.iter().any(|k| s.node(k, depth + 1))
+        };
+        match kids.as_ref() {
+            Some(r) => self.object(r, list),
+            None => list(self),
+        }
+    }
+
+    /// The answer for object `r`, worked out by `answer` once.
+    fn object(&mut self, r: ObjRef, answer: impl FnOnce(&mut Self) -> bool) -> bool {
+        if let Some(&found) = self.known.get(&r) {
+            return found;
+        }
+        if !self.open.insert(r) {
+            return false;
+        }
+        let found = answer(self);
+        self.open.remove(&r);
+        self.known.insert(r, found);
+        found
+    }
+}
+
+/// What [`flatten_form`] does with a widget, as its caller decided from the form reader and the
+/// viewer's own rules.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WidgetPlan {
+    /// Bake its stored appearance ([`baked_appearance`]): it is what the viewer shows.
+    Bake,
+    /// Remove it unbaked: the viewer shows nothing for it.
+    Drop,
+    /// It keeps the form, for this reason.
+    Block(Blocker),
+}
+
+/// What [`flatten_form`] is told about a form's fields.
+#[derive(Clone, Copy, Debug)]
+pub struct FormPlan<'a> {
+    /// What to do with each widget on a page; one not in it keeps the form ([`Blocker::Unknown`]).
+    pub widgets: &'a HashMap<ObjRef, WidgetPlan>,
+    /// Fields that keep the form for reasons the caller gives (what is left of them is
+    /// explained).
+    pub held: &'a HashSet<ObjRef>,
+    /// The form can't go anyway: the widgets are checked for the report only.
+    pub hold: bool,
+}
+
+/// What [`flatten_form`] did: how many annotations it drew into pages, whether it flattened the
+/// form's fields, and, when it didn't, the widgets that kept it from it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FormFlattened {
+    pub drawn: usize,
+    pub fields: bool,
+    pub blocked: Vec<Blocked>,
+}
+
+/// Flatten comments on `pages` and, with `fields`, the form's fields all together or not at all,
+/// as `plan` says: every widget of the document on a chosen page, shown, to bake (drawn from its
+/// stored appearance, not marked `?`) or to drop; then the field tree goes as [`flatten`] takes
+/// it, provided that leaves no widget on a page and no field in the form. Otherwise no field
+/// changes and what blocked it is returned, every reason at once (what is left besides, unless
+/// `plan.held` or another blocker explains it). With `plan.hold` the widgets are checked for the
+/// report only. What is baked is what the viewer shows; what a look's text state makes of it
+/// (render mode, colour, clipping) is not looked into.
+pub fn flatten_form(doc: &mut Document, pages: &[usize], comments: bool, fields: bool, plan: FormPlan<'_>) -> Result<FormFlattened, EditError> {
+    check(pages, page_list(doc).len())?;
+    if fields {
+        let mut work = doc.clone();
+        // A refusal while baking the fields keeps the form; the comments pass below says its own.
+        let trial = flatten_in(&mut work, pages, Which::Comments { comments, fields: true }, Some(&plan));
+        let tried = trial.is_ok();
+        let (drawn, mut blocked) = trial.unwrap_or_else(|_| (0, vec![Blocked { at: BlockedAt::Form, why: Blocker::Refused }]));
+        let all = page_list(doc);
+        let chosen: HashSet<usize> = pages.iter().copied().collect();
+        for (i, page) in all.iter().enumerate().filter(|(i, _)| !chosen.contains(i)) {
+            let list = page.dict.get(b"Annots").map(|a| doc.resolve(a)).and_then(|a| a.as_array().cloned()).unwrap_or_default();
+            for (k, entry) in list.iter().enumerate() {
+                if doc.resolve(entry).as_dict().is_some_and(|d| d.name(b"Subtype") == Some(b"Widget")) {
+                    let at = entry.as_ref().map_or(BlockedAt::Entry { page: Some(i), index: k }, BlockedAt::Object);
+                    blocked.push(Blocked { at, why: Blocker::OutsidePages });
+                }
+            }
+        }
+        // The result is checked, not only the steps: whatever is left of the form, for any
+        // reason, keeps it as it was, and is said with the rest.
+        if tried {
+            let explained: HashSet<BlockedAt> = blocked.iter().map(|b| b.at).chain(plan.held.iter().map(|r| BlockedAt::Object(*r))).collect();
+            blocked.extend(left_in_form(&work, doc, &explained));
+        }
+        if blocked.is_empty() && !plan.hold {
+            *doc = work;
+            return Ok(FormFlattened { drawn, fields: true, blocked });
+        }
+        let drawn = if comments { flatten_which(doc, pages, Which::Comments { comments, fields: false })? } else { 0 };
+        return Ok(FormFlattened { drawn, fields: false, blocked });
+    }
+    let drawn = flatten_which(doc, pages, Which::Comments { comments, fields: false })?;
+    Ok(FormFlattened { drawn, fields: false, blocked: Vec::new() })
+}
+
 /// Bake Fill & Sign text, marks and signatures into `pages` and remove those annotations.
 /// Other comments, links and form fields stay. Returns how many appearances were drawn.
 /// Does not modify the document when nothing matches.
@@ -324,7 +730,8 @@ pub fn flatten_fill_sign(doc: &mut Document, pages: &[usize]) -> Result<usize, E
 /// (`pdfcraft_fonts::UNDRAWN_MARK`: a form field's value, a comment's text), or a comment without
 /// an appearance whose text the standard fonts can't draw. Its page (0-based), whether it is a
 /// form field, and the character.
-fn undrawn_on(doc: &Document, all: &[pdfcraft_model::Page], pages: &[usize], which: Which) -> Option<(usize, bool, char)> {
+/// With `widgets` false, widgets are left out: [`flatten_form`] reports a marked one.
+fn undrawn_on(doc: &Document, all: &[pdfcraft_model::Page], pages: &[usize], which: Which, widgets: bool) -> Option<(usize, bool, char)> {
     for &i in pages {
         let list = all.get(i)?.dict.get(b"Annots").map(|a| doc.resolve(a)).and_then(|a| a.as_array().cloned()).unwrap_or_default();
         let usable_properties = properties(doc, &all[i].dict).is_some();
@@ -340,6 +747,9 @@ fn undrawn_on(doc: &Document, all: &[pdfcraft_model::Page], pages: &[usize], whi
                 continue;
             }
             let widget = d.name(b"Subtype") == Some(b"Widget");
+            if widget && !widgets {
+                continue;
+            }
             let drawn = pdfcraft_fonts::undrawn_mark(&d);
             let would_draw = || (!widget && appearance(doc, &d).is_none()).then(|| pdfcraft_annot::appearance::undrawable_text(&d)).flatten();
             if let Some(c) = drawn.or_else(|| would_draw().map(|(_, c)| c)) {
@@ -421,7 +831,7 @@ fn take_threads(
 /// success, so a page refused part way leaves the pages before it as they were.
 fn flatten_which(doc: &mut Document, pages: &[usize], which: Which) -> Result<usize, EditError> {
     let mut work = doc.clone();
-    let drawn = flatten_in(&mut work, pages, which)?;
+    let (drawn, _) = flatten_in(&mut work, pages, which, None)?;
     *doc = work;
     Ok(drawn)
 }
@@ -439,12 +849,16 @@ fn refreshed(doc: &Document, page: &pdfcraft_model::Page) -> pdfcraft_model::Pag
     pdfcraft_model::Page { obj: page.obj, dict }
 }
 
-fn flatten_in(doc: &mut Document, pages: &[usize], which: Which) -> Result<usize, EditError> {
+/// Flatten into `doc` (a copy: on an error the caller drops it). With `plan` ([`flatten_form`]),
+/// widgets are baked or dropped as it says, and one that can't be is kept and returned, with why,
+/// as is a page that can't take what is drawn (the copy is then dropped too); the field tree loses
+/// every field on no page too, as all widgets were baked or dropped if nothing blocked.
+fn flatten_in(doc: &mut Document, pages: &[usize], which: Which, plan: Option<&FormPlan<'_>>) -> Result<(usize, Vec<Blocked>), EditError> {
     let all = page_list(doc);
     check(pages, all.len())?;
     // `?` in an appearance can still be fixed (a field's value, a comment's text are stored as
     // typed, and other viewers redraw form fields); flattened, it would be the page for good.
-    if let Some((i, widget, c)) = undrawn_on(doc, &all, pages, which) {
+    if let Some((i, widget, c)) = undrawn_on(doc, &all, pages, which, plan.is_none()) {
         return Err(EditError::Invalid(format!(
             "can't flatten {} on page {}: it shows ? in place of \"{}\" (U+{:04X}), which its font can't draw, and flattening would make that permanent (nothing was flattened); change or remove that text first",
             if widget { "a form field" } else { "a comment" },
@@ -454,6 +868,7 @@ fn flatten_in(doc: &mut Document, pages: &[usize], which: Which) -> Result<usize
         )));
     }
     let mut drawn = 0;
+    let mut blocked = Vec::new();
     let mut removed_widgets: HashSet<ObjRef> = HashSet::new();
     for &i in pages {
         let page = all[i].clone();
@@ -487,7 +902,18 @@ fn flatten_in(doc: &mut Document, pages: &[usize], which: Which) -> Result<usize
             let Some(d) = obj.as_dict() else { continue };
             let subtype = d.name(b"Subtype").unwrap_or_default();
             let widget = subtype == b"Widget";
+            let check = plan.filter(|_| widget && selected(doc, d, which));
+            if check.is_some() && entry.as_ref().is_none() {
+                blocked.push(Blocked { at: BlockedAt::Entry { page: Some(i), index: k }, why: Blocker::Inline });
+                continue;
+            }
+            let mut block = |why| {
+                if check.is_some() {
+                    blocked.push(Blocked { at: entry.as_ref().map_or(BlockedAt::Entry { page: Some(i), index: k }, BlockedAt::Object), why });
+                }
+            };
             if retained.contains(k, entry) || !transferable(doc, d, existing_properties.is_some()) {
+                block(Blocker::OptionalContent);
                 retained.insert(k, entry);
                 continue;
             }
@@ -497,17 +923,45 @@ fn flatten_in(doc: &mut Document, pages: &[usize], which: Which) -> Result<usize
             let flags = d.get(b"F").and_then(|f| doc.resolve(f).as_int()).unwrap_or(0);
             // Not on the page, so not drawn into it; a reply goes with its comment (below).
             if flags & (HIDDEN | NO_VIEW) != 0 || is_reply(doc, d) {
+                block(Blocker::Hidden);
                 continue;
             }
+            // The caller's decision: bake, drop or keep (it can't decide for one it doesn't know).
+            if let Some(plan) = check {
+                match entry.as_ref().and_then(|r| plan.widgets.get(&r).map(|p| (r, p))) {
+                    None => {
+                        block(Blocker::Unknown);
+                        continue;
+                    }
+                    Some((_, WidgetPlan::Block(why))) => {
+                        block(*why);
+                        continue;
+                    }
+                    Some((r, WidgetPlan::Drop)) => {
+                        gone.insert(r);
+                        removed_widgets.insert(r);
+                        continue;
+                    }
+                    Some((_, WidgetPlan::Bake)) => {}
+                }
+            }
             let rect = nums(doc, d.get(b"Rect")).filter(|r| r.len() == 4).map(|r| [r[0].min(r[2]), r[1].min(r[3]), r[0].max(r[2]), r[1].max(r[3])]);
+            if let Some(why) = check.and_then(|_| look_blocker(d, rect)) {
+                block(why);
+                continue;
+            }
             let mut drew = false;
             if let (Some(ap), Some(rect)) = (appearance(doc, d), rect) {
                 let form = doc.get(ap).as_dict().cloned().unwrap_or_default();
                 if let Some(m) = placement(doc, &form, rect) {
                     let m = if flags & NO_ROTATE != 0 { upright(m, rotation, rect) } else { m };
                     if let Some(membership) = d.get(b"OC") {
-                        let Some(existing) = existing_properties.as_ref() else { continue };
+                        let Some(existing) = existing_properties.as_ref() else {
+                            block(Blocker::OptionalContent);
+                            continue;
+                        };
                         let Some(name) = property_name(existing, &added_properties, &mut property_n) else {
+                            block(Blocker::OptionalContent);
                             retained.insert(k, entry);
                             continue;
                         };
@@ -532,6 +986,11 @@ fn flatten_in(doc: &mut Document, pages: &[usize], which: Which) -> Result<usize
             // stream) shows nothing anywhere, so flattening still removes it, and so does one whose
             // field has no value: there is nothing to lose (#4017).
             if !drew {
+                // One to bake that couldn't be keeps the form: what the viewer shows would go.
+                if check.is_some() {
+                    block(Blocker::NoAppearance);
+                    continue;
+                }
                 let keep = appearance(doc, d).is_none() && (!widget || has_value(doc, d));
                 if keep && let Some(r) = entry.as_ref() {
                     undrawn.insert(r);
@@ -567,40 +1026,26 @@ fn flatten_in(doc: &mut Document, pages: &[usize], which: Which) -> Result<usize
             .filter(|(k, e)| !gone_inline.contains(k) && !e.as_ref().is_some_and(|r| gone.contains(&r)))
             .map(|(_, e)| e.clone())
             .collect();
-        if !content.is_empty() {
-            // The page's own resources, with the appearances as XObjects.
-            let mut res = page.dict.get(b"Resources").map(|r| doc.resolve(r)).and_then(|r| r.as_dict().cloned()).unwrap_or_default();
-            let mut xo = res.get(b"XObject").map(|x| doc.resolve(x)).and_then(|x| x.as_dict().cloned()).unwrap_or_default();
-            for (k, v) in xobjects.iter() {
-                xo.set(k.clone(), v.clone());
+        // A page that can't take what is drawn keeps the form, each field it was to take said
+        // with the rest (the form, when it was to take none); the copy goes.
+        let refused: Vec<ObjRef> = list.iter().filter_map(Object::as_ref).filter(|r| gone.contains(r) && removed_widgets.contains(r)).collect();
+        if let Err(e) = apply_page(doc, &page, content, &xobjects, existing_properties, &added_properties, kept) {
+            if plan.is_none() {
+                return Err(e);
             }
-            res.set(b"XObject".to_vec(), Object::Dict(xo));
-            if !added_properties.is_empty() {
-                let mut properties = existing_properties.unwrap_or_default();
-                for (key, value) in added_properties.iter() {
-                    properties.set(key.clone(), value.clone());
-                }
-                res.set(b"Properties".to_vec(), Object::Dict(properties));
+            blocked.extend(refused.iter().map(|r| Blocked { at: BlockedAt::Object(*r), why: Blocker::Refused }));
+            if refused.is_empty() {
+                blocked.push(Blocked { at: BlockedAt::Form, why: Blocker::Refused });
             }
-            doc.update_dict(page.obj, |d| d.set(b"Resources".to_vec(), Object::Dict(res)))?;
-            let page = refreshed(doc, &page);
-            place_tagged(doc, &page, "Flattened", content.into_bytes(), false)?;
-        }
-        let page_now = refreshed(doc, &page);
-        match page_now.dict.get(b"Annots").and_then(|a| a.as_ref()).filter(|r| doc.get(*r).as_array().is_some()) {
-            Some(r) => doc.set(r, Object::Array(kept)),
-            None => doc.update_dict(page.obj, |d| {
-                if kept.is_empty() {
-                    d.remove(b"Annots");
-                } else {
-                    d.set(b"Annots".to_vec(), Object::Array(kept));
-                }
-            })?,
         }
     }
     // A field whose widgets are on no page has nothing to draw, but flattening every field of the
     // document must still take it out of the form, or other software keeps seeing one (#1470).
-    let orphans = matches!(which, Which::Comments { fields: true, .. }) && (0..all.len()).all(|i| pages.contains(&i));
+    let orphans = matches!(which, Which::Comments { fields: true, .. })
+        && (plan.is_some() || {
+            let chosen: HashSet<usize> = pages.iter().copied().collect();
+            (0..all.len()).all(|i| chosen.contains(&i))
+        });
     if !removed_widgets.is_empty() || orphans {
         let on_page: HashSet<ObjRef> = page_list(doc)
             .iter()
@@ -610,11 +1055,60 @@ fn flatten_in(doc: &mut Document, pages: &[usize], which: Which) -> Result<usize
             .collect();
         prune_fields(doc, &removed_widgets, orphans.then_some(&on_page))?;
     }
-    Ok(drawn)
+    Ok((drawn, blocked))
+}
+
+/// Write a flattened page: `content` drawn on top with the appearances (`xobjects`) and the
+/// optional content (`added`, next to the page's `existing`) it uses, and `kept` as its
+/// annotations.
+fn apply_page(
+    doc: &mut Document,
+    page: &pdfcraft_model::Page,
+    content: String,
+    xobjects: &Dict,
+    existing: Option<Dict>,
+    added: &Dict,
+    kept: Vec<Object>,
+) -> Result<(), EditError> {
+    if !content.is_empty() {
+        // The page's own resources, with the appearances as XObjects.
+        let mut res = page.dict.get(b"Resources").map(|r| doc.resolve(r)).and_then(|r| r.as_dict().cloned()).unwrap_or_default();
+        let mut xo = res.get(b"XObject").map(|x| doc.resolve(x)).and_then(|x| x.as_dict().cloned()).unwrap_or_default();
+        for (k, v) in xobjects.iter() {
+            xo.set(k.clone(), v.clone());
+        }
+        res.set(b"XObject".to_vec(), Object::Dict(xo));
+        if !added.is_empty() {
+            let mut properties = existing.unwrap_or_default();
+            for (key, value) in added.iter() {
+                properties.set(key.clone(), value.clone());
+            }
+            res.set(b"Properties".to_vec(), Object::Dict(properties));
+        }
+        doc.update_dict(page.obj, |d| d.set(b"Resources".to_vec(), Object::Dict(res)))?;
+        let page = refreshed(doc, page);
+        place_tagged(doc, &page, "Flattened", content.into_bytes(), false)?;
+    }
+    let page_now = refreshed(doc, page);
+    match page_now.dict.get(b"Annots").and_then(|a| a.as_ref()).filter(|r| doc.get(*r).as_array().is_some()) {
+        Some(r) => doc.set(r, Object::Array(kept)),
+        None => doc.update_dict(page.obj, |d| {
+            if kept.is_empty() {
+                d.remove(b"Annots");
+            } else {
+                d.set(b"Annots".to_vec(), Object::Array(kept));
+            }
+        })?,
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 thread_local! {
+    /// How many stored looks `LookCheck` read on this thread.
+    pub(crate) static LOOK_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many field-tree nodes `left_in_form` looked at on this thread.
+    pub(crate) static EXPLAIN_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// How many field-tree nodes `prune_fields` visited on this thread.
     pub(crate) static KEEP_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }

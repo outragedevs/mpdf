@@ -805,6 +805,310 @@ fn flattening_keeps_a_widget_whose_value_is_past_the_parent_limit() {
     assert_eq!(annots, Some(1), "the widget stays");
 }
 
+/// A form's fields are flattened all together or not at all: a widget on a page that wasn't
+/// chosen keeps every field as it was (and is returned, with why); choosing every page, all are
+/// baked and the field tree goes.
+#[test]
+fn flattening_a_form_needs_every_widget_on_the_chosen_pages() {
+    let page = stream("", " ");
+    let mut doc = build(&[
+        "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [6 0 R 7 0 R] >> >>",
+        "<< /Type /Pages /Kids [3 0 R 5 0 R] /Count 2 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << >> /Contents 4 0 R /Annots [6 0 R] >>",
+        &page,
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << >> /Contents 4 0 R /Annots [7 0 R] >>",
+        "<< /Type /Annot /Subtype /Widget /FT /Tx /T (a) /V (x) /Rect [10 10 150 40] /AP << /N 8 0 R >> >>",
+        "<< /Type /Annot /Subtype /Widget /FT /Tx /T (b) /V (y) /Rect [10 10 150 40] /AP << /N 8 0 R >> >>",
+        &stream("/Type /XObject /Subtype /Form /BBox [0 0 140 30]", "0 0 m 10 10 l S"),
+    ]);
+    let before = doc.clone();
+    let widgets = every_widget(&doc, crate::WidgetPlan::Bake);
+    let done = flatten_form(&mut doc, &[0], true, true, plan(&widgets)).unwrap();
+    let blocked = vec![Blocked { at: BlockedAt::Object(ObjRef::new(7, 0)), why: Blocker::OutsidePages }];
+    assert_eq!(done, FormFlattened { drawn: 0, fields: false, blocked });
+    assert_eq!(doc.modified_objects(), before.modified_objects(), "nothing changed");
+    let done = flatten_form(&mut doc, &[0, 1], true, true, plan(&widgets)).unwrap();
+    assert_eq!(done, FormFlattened { drawn: 2, fields: true, blocked: vec![] });
+    let form = doc.get(ObjRef::new(1, 0)).as_dict().and_then(|c| c.get(b"AcroForm").cloned()).unwrap();
+    let fields = doc.resolve(&form).as_dict().and_then(|f| f.get(b"Fields").cloned()).unwrap();
+    assert_eq!(fields.as_array().map(|a| a.len()), Some(0), "the field tree is empty");
+}
+
+/// A page that refuses the baked fields (its marked content nests too deep to add anything on
+/// top) keeps the form, as a blocker, and the comments are still flattened on the other page.
+#[test]
+fn a_refused_field_page_keeps_the_form_and_still_flattens_comments() {
+    let deep = stream("", &format!("{}{}", "/X BMC ".repeat(10_001), "EMC ".repeat(10_001)));
+    let page = stream("", " ");
+    let mut doc = build(&[
+        "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [7 0 R] >> >>",
+        "<< /Type /Pages /Kids [3 0 R 5 0 R] /Count 2 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << >> /Contents 4 0 R /Annots [7 0 R] >>",
+        &deep,
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << >> /Contents 6 0 R /Annots [8 0 R] >>",
+        &page,
+        "<< /Type /Annot /Subtype /Widget /FT /Tx /T (a) /V (x) /Rect [10 10 150 40] /AP << /N 9 0 R >> >>",
+        "<< /Type /Annot /Subtype /Square /Rect [10 10 50 50] /C [1 0 0] /AP << /N 9 0 R >> >>",
+        &stream("/Type /XObject /Subtype /Form /BBox [0 0 140 30]", "0 0 m 10 10 l S"),
+    ]);
+    let widgets = every_widget(&doc, crate::WidgetPlan::Bake);
+    let done = flatten_form(&mut doc, &[0, 1], true, true, plan(&widgets)).unwrap();
+    assert_eq!(
+        done,
+        FormFlattened { drawn: 1, fields: false, blocked: vec![Blocked { at: BlockedAt::Object(ObjRef::new(7, 0)), why: Blocker::Refused }] }
+    );
+    let annots = |p: usize| {
+        pdfcraft_model::pages(&doc)[p].dict.get(b"Annots").map(|a| doc.resolve(a)).and_then(|a| a.as_array().map(|a| a.len())).unwrap_or(0)
+    };
+    assert_eq!((annots(0), annots(1)), (1, 0), "the widget stays, the comment was baked");
+}
+
+/// Every widget on a page of `doc`, each to be treated as `plan` says.
+fn every_widget(doc: &Document, plan: crate::WidgetPlan) -> std::collections::HashMap<ObjRef, crate::WidgetPlan> {
+    pdfcraft_model::pages(doc)
+        .iter()
+        .filter_map(|p| p.dict.get(b"Annots").map(|a| doc.resolve(a)).and_then(|a| a.as_array().cloned()))
+        .flatten()
+        .filter_map(|e| e.as_ref().filter(|r| doc.get(*r).as_dict().is_some_and(|d| d.name(b"Subtype") == Some(b"Widget"))))
+        .map(|r| (r, plan))
+        .collect()
+}
+
+/// A plan of `widgets` with no field held.
+fn plan(widgets: &std::collections::HashMap<ObjRef, crate::WidgetPlan>) -> crate::FormPlan<'_> {
+    static NONE: std::sync::LazyLock<std::collections::HashSet<ObjRef>> = std::sync::LazyLock::new(std::collections::HashSet::new);
+    crate::FormPlan { widgets, held: &NONE, hold: false }
+}
+
+/// A page that refuses the baked fields is said with every other reason the form stays, not in
+/// their place: the hidden widget on the other page is named too.
+#[test]
+fn a_refused_field_page_is_said_with_the_other_blockers() {
+    let deep = stream("", &format!("{}{}", "/X BMC ".repeat(10_001), "EMC ".repeat(10_001)));
+    let page = stream("", " ");
+    let mut doc = build(&[
+        "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [7 0 R 8 0 R] >> >>",
+        "<< /Type /Pages /Kids [3 0 R 5 0 R] /Count 2 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << >> /Contents 4 0 R /Annots [7 0 R] >>",
+        &deep,
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << >> /Contents 6 0 R /Annots [8 0 R] >>",
+        &page,
+        "<< /Type /Annot /Subtype /Widget /FT /Tx /T (a) /V (x) /Rect [10 10 150 40] /AP << /N 9 0 R >> >>",
+        "<< /Type /Annot /Subtype /Widget /FT /Tx /T (b) /V (y) /F 2 /Rect [10 10 150 40] /AP << /N 9 0 R >> >>",
+        &stream("/Type /XObject /Subtype /Form /BBox [0 0 140 30]", "0 0 m 10 10 l S"),
+    ]);
+    let widgets = every_widget(&doc, crate::WidgetPlan::Bake);
+    let done = flatten_form(&mut doc, &[0, 1], false, true, plan(&widgets)).unwrap();
+    assert!(!done.fields);
+    assert!(done.blocked.contains(&Blocked { at: BlockedAt::Object(ObjRef::new(7, 0)), why: Blocker::Refused }), "{:?}", done.blocked);
+    assert!(done.blocked.contains(&Blocked { at: BlockedAt::Object(ObjRef::new(8, 0)), why: Blocker::Hidden }), "{:?}", done.blocked);
+}
+
+/// Flattening a form only carries out what it is told: a widget to drop goes unbaked, one it is
+/// told nothing about keeps the form.
+#[test]
+fn flattening_a_form_drops_what_it_is_told_and_keeps_what_it_isnt() {
+    let page = stream("", " ");
+    let objs = [
+        "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [5 0 R] >> >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << >> /Contents 4 0 R /Annots [5 0 R] >>",
+        &page,
+        "<< /Type /Annot /Subtype /Widget /FT /Btn /T (ok) /V /Off /AS /Off /Rect [10 10 20 20] >>",
+    ];
+    let mut doc = build(&objs);
+    let done = flatten_form(&mut doc, &[0], false, true, plan(&std::collections::HashMap::new())).unwrap();
+    assert_eq!(done.blocked, [Blocked { at: BlockedAt::Object(ObjRef::new(5, 0)), why: Blocker::Unknown }]);
+    let widgets = every_widget(&doc, crate::WidgetPlan::Drop);
+    let done = flatten_form(&mut doc, &[0], false, true, plan(&widgets)).unwrap();
+    assert_eq!(done, FormFlattened { drawn: 0, fields: true, blocked: vec![] });
+    assert!(pdfcraft_model::pages(&doc)[0].dict.get(b"Annots").is_none(), "the widget went");
+}
+
+/// A branch two fields share is walked once and its answer reused: the hidden widget under it is
+/// the one blocker, and neither field is said again as left.
+#[test]
+fn a_shared_field_branch_counts_its_blocker_once() {
+    let page = stream("", " ");
+    let mut doc = build(&[
+        "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [5 0 R 6 0 R] >> >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << >> /Contents 4 0 R /Annots [8 0 R] >>",
+        &page,
+        "<< /T (a) /Kids [7 0 R] >>",
+        "<< /T (b) /Kids [7 0 R] >>",
+        "<< /T (c) /Kids [8 0 R] >>",
+        "<< /Type /Annot /Subtype /Widget /FT /Tx /F 2 /Rect [10 10 150 40] /AP << /N 9 0 R >> >>",
+        &stream("/Type /XObject /Subtype /Form /BBox [0 0 140 30]", "0 0 m 10 10 l S"),
+    ]);
+    let widgets = every_widget(&doc, crate::WidgetPlan::Bake);
+    let done = flatten_form(&mut doc, &[0], false, true, plan(&widgets)).unwrap();
+    assert_eq!(done.blocked, [Blocked { at: BlockedAt::Object(ObjRef::new(8, 0)), why: Blocker::Hidden }]);
+}
+
+/// A look many widgets share is read once, its answer kept; one whose reading runs past the
+/// allowance is not known to paint or not.
+#[test]
+fn a_shared_look_is_read_once_and_one_past_the_allowance_is_unknown() {
+    const N: usize = 1_000;
+    let objs = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>",
+        &stream("/Type /XObject /Subtype /Form /BBox [0 0 10 10]", "q Q 0 0 m 10 10 l S"),
+        "<< /Type /Annot /Subtype /Widget /Rect [10 10 20 20] /AP << /N 4 0 R >> >>",
+    ];
+    let doc = build(&objs);
+    let widget = doc.get(ObjRef::new(5, 0)).as_dict().cloned().unwrap();
+    crate::flatten::LOOK_READS.with(|c| c.set(0));
+    let mut looks = crate::LookCheck::default();
+    for _ in 0..N {
+        assert_eq!(crate::bake_paint(&doc, &widget, None, &mut looks), crate::LookPaint::Paints { text: Some(false) });
+    }
+    assert_eq!(crate::flatten::LOOK_READS.with(std::cell::Cell::get), 1);
+    let mut short = crate::LookCheck::within(1 << 20, 2);
+    assert_eq!(crate::bake_paint(&doc, &widget, None, &mut short), crate::LookPaint::Unknown, "two operators read, the painting one not reached");
+}
+
+/// A look the content parser can't read whole isn't known to paint nothing: an inline image only
+/// the renderer reads (a stray operand before `ID`), or a look longer than one may be (its
+/// operands would all be held before the operator that paints).
+#[test]
+fn a_look_the_parser_cant_read_whole_is_unknown() {
+    let long = format!("{}0 0 m 10 10 l S", "0 ".repeat(600_000));
+    for content in ["q 10 0 0 10 0 0 cm BI /W 1 /H 1 /CS /G /BPC 8 7 ID 0 EI Q", long.as_str()] {
+        let look = stream("/Type /XObject /Subtype /Form /BBox [0 0 10 10]", content);
+        let objs = [
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>",
+            &look,
+            "<< /Type /Annot /Subtype /Widget /Rect [10 10 20 20] /AP << /N 4 0 R >> >>",
+        ];
+        let doc = build(&objs);
+        let widget = doc.get(ObjRef::new(5, 0)).as_dict().cloned().unwrap();
+        let paint = crate::bake_paint(&doc, &widget, None, &mut crate::LookCheck::default());
+        assert_eq!(paint, crate::LookPaint::Unknown, "{}", &content[..content.len().min(60)]);
+    }
+}
+
+/// Text shows of empty strings paint nothing; one with a character paints.
+#[test]
+fn a_look_that_shows_only_empty_text_paints_nothing() {
+    for (content, paint) in [
+        ("BT /F1 10 Tf () Tj ET", crate::LookPaint::Empty),
+        ("BT [] TJ [() 5 ()] TJ () ' 1 2 () \" ET", crate::LookPaint::Empty),
+        ("BT /F1 10 Tf (x) Tj ET", crate::LookPaint::Paints { text: Some(true) }),
+        ("1 0 0 RG 0 0 10 10 re S", crate::LookPaint::Paints { text: Some(false) }),
+    ] {
+        let look = stream("/Type /XObject /Subtype /Form /BBox [0 0 10 10]", content);
+        let objs = [
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>",
+            &look,
+            "<< /Type /Annot /Subtype /Widget /Rect [10 10 20 20] /AP << /N 4 0 R >> >>",
+        ];
+        let doc = build(&objs);
+        let widget = doc.get(ObjRef::new(5, 0)).as_dict().cloned().unwrap();
+        assert_eq!(crate::bake_paint(&doc, &widget, None, &mut crate::LookCheck::default()), paint, "{content}");
+    }
+}
+
+/// Every decode's spend is charged to the one allowance, a decode that ran past one look's limit
+/// included: looks that each run past it use the allowance up, and a look after them can't be
+/// read.
+#[test]
+fn looks_past_the_limit_use_up_the_allowance() {
+    let big = stream("/Type /XObject /Subtype /Form /BBox [0 0 10 10]", &"q Q\n".repeat(300_000));
+    let small = stream("/Type /XObject /Subtype /Form /BBox [0 0 10 10]", "0 0 m 10 10 l S");
+    let widget = |n: usize| format!("<< /Type /Annot /Subtype /Widget /Rect [10 10 20 20] /AP << /N {n} 0 R >> >>");
+    let (w1, w2, w3, w4) = (widget(4), widget(5), widget(6), widget(7));
+    let objs = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>",
+        &big,
+        &big,
+        &big,
+        &small,
+        &w1,
+        &w2,
+        &w3,
+        &w4,
+    ];
+    let doc = build(&objs);
+    let mut looks = crate::LookCheck::within(3 << 20, 1_000_000);
+    for n in 8..=11 {
+        let w = doc.get(ObjRef::new(n, 0)).as_dict().cloned().unwrap();
+        assert_eq!(crate::bake_paint(&doc, &w, None, &mut looks), crate::LookPaint::Unknown, "widget {n}");
+    }
+}
+
+/// A look reads the forms it draws: text a nested form shows counts; an image paints, whether it
+/// shows text isn't known; forms drawing each other end, not known.
+#[test]
+fn a_look_reads_the_forms_it_draws() {
+    let paint_of = |outer: &str, extra: &[&str]| {
+        let mut objs: Vec<String> = vec![
+            "<< /Type /Catalog /Pages 2 0 R >>".into(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>".into(),
+            stream("/Type /XObject /Subtype /Form /BBox [0 0 10 10] /Resources << /XObject << /X 6 0 R >> >>", outer),
+            "<< /Type /Annot /Subtype /Widget /Rect [10 10 20 20] /AP << /N 4 0 R >> >>".into(),
+        ];
+        objs.extend(extra.iter().map(|e| (*e).to_string()));
+        let doc = build(&objs.iter().map(String::as_str).collect::<Vec<_>>());
+        let widget = doc.get(ObjRef::new(5, 0)).as_dict().cloned().unwrap();
+        crate::bake_paint(&doc, &widget, None, &mut crate::LookCheck::default())
+    };
+    let text = stream("/Type /XObject /Subtype /Form /BBox [0 0 10 10]", "BT (Ada) Tj ET");
+    assert_eq!(paint_of("q /X Do Q", &[&text]), crate::LookPaint::Paints { text: Some(true) });
+    let image = stream("/Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8", "\u{0}");
+    assert_eq!(paint_of("q /X Do Q", &[&image]), crate::LookPaint::Paints { text: None });
+    let back = stream("/Type /XObject /Subtype /Form /BBox [0 0 10 10] /Resources << /XObject << /X 4 0 R >> >>", "/X Do");
+    assert_eq!(paint_of("/X Do", &[&back]), crate::LookPaint::Unknown, "forms drawing each other");
+    assert_eq!(paint_of("/Y Do", &[&text]), crate::LookPaint::Unknown, "a form not found");
+}
+
+/// A field tree whose `/Kids` lead back to themselves through a dictionary written into the list
+/// ends: the form is kept, with that entry said, instead of the check walking it forever.
+#[test]
+fn flattening_a_form_whose_inline_fields_loop_ends() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut doc = build(&[
+            "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [<< /T (loop) /Kids 4 0 R >>] >> >>",
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>",
+            "[<< /Kids 4 0 R >>]",
+        ]);
+        crate::flatten::EXPLAIN_STEPS.with(|c| c.set(0));
+        let done = flatten_form(&mut doc, &[0], false, true, plan(&std::collections::HashMap::new()));
+        let _ = tx.send((done, crate::flatten::EXPLAIN_STEPS.with(std::cell::Cell::get)));
+    });
+    let (done, steps) = rx.recv_timeout(std::time::Duration::from_secs(20)).expect("the check of the field tree did not end");
+    let done = done.unwrap();
+    assert!(steps <= 4, "{steps} nodes looked at");
+    assert!(!done.fields);
+    assert_eq!(done.blocked, [crate::Blocked { at: crate::BlockedAt::Entry { page: None, index: 0 }, why: crate::Blocker::Left }]);
+}
+
+/// A page that isn't in the document is an error, before anything is tried, with or without the
+/// comments.
+#[test]
+fn flattening_a_form_on_a_missing_page_is_an_error() {
+    for comments in [false, true] {
+        let mut doc = build(&[
+            "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [] >> >>",
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>",
+        ]);
+        let r = flatten_form(&mut doc, &[5], comments, true, plan(&std::collections::HashMap::new()));
+        assert!(matches!(r, Err(EditError::NoSuchPage(_))), "{comments}: {r:?}");
+    }
+}
+
 /// #1794, #5631: a reply this builder cannot draw goes with the comment it replies to, as its
 /// pop-up does. A reply of type R is not shown on the page (ISO 32000-2 Table 172), so it has no
 /// ink of its own to keep; before #5631 it stayed, the orphan of a comment that was gone. (A

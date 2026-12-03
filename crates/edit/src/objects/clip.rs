@@ -97,7 +97,7 @@ pub fn copy_objects(doc: &Document, page: usize, targets: &[ObjectTarget]) -> Re
 }
 
 /// Whether `op` paints (rather than sets state or builds a path).
-fn paints(op: &Op) -> bool {
+pub(crate) fn paints(op: &Op) -> bool {
     matches!(op.op.as_slice(), b"S" | b"s" | b"f" | b"F" | b"f*" | b"B" | b"B*" | b"b" | b"b*" | b"Tj" | b"TJ" | b"'" | b"\"" | b"Do" | b"sh" | b"BI")
 }
 

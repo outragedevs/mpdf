@@ -292,15 +292,7 @@ impl PdfCraftApp {
                 // (the Apply redactions dialog then says it after its count): said, not silent.
                 // Before the scripts' output, so an alert they raise still shows.
                 if let Some(n) = self.session.get(id).and_then(|d| d.edit_notices.first()).cloned() {
-                    self.notify(match &n {
-                        pdfcraft_engine::EditNotice::Undrawn(t) => crate::content_ui::undrawn_message(t),
-                        pdfcraft_engine::EditNotice::BackdropsLeftOff { pages } => crate::marks_ui::backdrops_left_off_message(pages),
-                        pdfcraft_engine::EditNotice::ImageBackdropsLeftOff { pages } => crate::marks_ui::image_backdrops_left_off_message(pages),
-                        pdfcraft_engine::EditNotice::RedactionElsewhere(e) => crate::dialogs::still_holding_note(e).unwrap_or_else(|| n.to_string()),
-                        pdfcraft_engine::EditNotice::RedactionIdentification(id) => {
-                            crate::dialogs::identification_note(id).unwrap_or_else(|| n.to_string())
-                        }
-                    });
+                    self.notify(notice_message(&n));
                 }
                 let out = self.session.take_js_output(id);
                 // A field's scripts may have turned layers.
@@ -1942,5 +1934,71 @@ mod attention_tests {
         app.close_and_continue(&ctx, 0, CloseRequest::Quit);
         assert_eq!(app.close_request, Some(CloseRequest::Tab(c)), "the newer question stands");
         assert!(attend(&mut app, &ctx, false).is_empty(), "the user has seen it");
+    }
+}
+
+/// What the app says of an edit's notice, in the interface's language where it has its own words.
+pub(crate) fn notice_message(n: &pdfcraft_engine::EditNotice) -> String {
+    match n {
+        pdfcraft_engine::EditNotice::Undrawn(t) => crate::content_ui::undrawn_message(t),
+        pdfcraft_engine::EditNotice::BackdropsLeftOff { pages } => crate::marks_ui::backdrops_left_off_message(pages),
+        pdfcraft_engine::EditNotice::ImageBackdropsLeftOff { pages } => crate::marks_ui::image_backdrops_left_off_message(pages),
+        pdfcraft_engine::EditNotice::RedactionElsewhere(e) => crate::dialogs::still_holding_note(e).unwrap_or_else(|| n.to_string()),
+        pdfcraft_engine::EditNotice::RedactionIdentification(id) => crate::dialogs::identification_note(id).unwrap_or_else(|| n.to_string()),
+        pdfcraft_engine::EditNotice::FieldsNotFlattened { count, fields } => fields_not_flattened_message(*count, fields),
+    }
+}
+
+/// What the app says when flattening left the form's fields as they were: how many fields kept
+/// it from it, and the first few by name, each with why.
+pub(crate) fn fields_not_flattened_message(count: usize, fields: &[(pdfcraft_engine::FieldLabel, pdfcraft_engine::FieldBlock)]) -> String {
+    let mut listed: Vec<String> = fields.iter().map(|(label, why)| format!("{} ({})", field_label(label), field_block_reason(*why))).collect();
+    if count > listed.len() {
+        listed.push("…".into());
+    }
+    let template = if count == 1 {
+        tl!("The form fields were not flattened, because a field can't be baked into the page as the file stores it: {fields}.")
+    } else {
+        tl!("The form fields were not flattened, because {count} fields can't be baked into the page as the file stores them: {fields}.")
+    };
+    crate::i18n::fmt(template, &[("count", &count.to_string()), ("fields", &listed.join("; "))])
+}
+
+/// Why a field kept a form from being flattened, in the interface's language.
+fn field_block_reason(why: pdfcraft_engine::FieldBlock) -> &'static str {
+    use pdfcraft_engine::FieldBlock;
+    match why {
+        FieldBlock::NeedAppearances => tl!("the form leaves its look to the viewer, so the stored one may not show its value"),
+        FieldBlock::Undrawn => tl!("its look shows ? for a character its font can't draw"),
+        FieldBlock::NoAppearance => tl!("it has no stored appearance that can be drawn"),
+        FieldBlock::Hidden => tl!("it is hidden"),
+        FieldBlock::OptionalContent => tl!("its layer can't be carried into the page"),
+        FieldBlock::Inline => tl!("its widget is written into the page's annotation list itself, so it can't be checked"),
+        FieldBlock::OutsidePages => tl!("its widget is on a page that wasn't chosen"),
+        FieldBlock::NoWidget => tl!("it has a value but no widget on a page to bake it into"),
+        FieldBlock::Unknown => tl!("it can't be read as a form field"),
+        FieldBlock::Left => tl!("it would still be in the form once the others were baked"),
+        FieldBlock::DynamicXfa => tl!("this dynamic form was never laid out, so it has no fields to bake"),
+        FieldBlock::Refused => tl!("a page couldn't take the baked fields"),
+        FieldBlock::Unchosen => tl!("its chosen option couldn't be baked with it"),
+        FieldBlock::Unchecked => tl!("its look couldn't be checked"),
+        FieldBlock::ValueNotShown => tl!("its look doesn't show its value"),
+    }
+}
+
+/// Which field kept a form from being flattened: its name as the file writes it, or what it is,
+/// in the interface's language.
+fn field_label(label: &pdfcraft_engine::FieldLabel) -> String {
+    use pdfcraft_engine::FieldLabel;
+    let n = |i: usize| i.saturating_add(1).to_string();
+    match label {
+        FieldLabel::Named(name) => name.clone(),
+        FieldLabel::Object(r) => crate::i18n::fmt(tl!("object {number}"), &[("number", &r.num.to_string())]),
+        FieldLabel::PageEntry { page, index } => {
+            crate::i18n::fmt(tl!("entry {index} of page {page}'s annotations"), &[("index", &n(*index)), ("page", &n(*page))])
+        }
+        FieldLabel::FormEntry { index } => crate::i18n::fmt(tl!("entry {index} of the form's field list"), &[("index", &n(*index))]),
+        FieldLabel::Form => tl!("the form").to_owned(),
+        FieldLabel::XfaForm => tl!("the XFA form").to_owned(),
     }
 }
