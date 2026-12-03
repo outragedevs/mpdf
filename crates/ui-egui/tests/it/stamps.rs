@@ -225,6 +225,7 @@ fn a_saved_stamp_of_a_removed_image_format_is_listed_but_cannot_be_chosen() {
     let gif = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff!\xf9\x04\x01\x00\x00\x00\x00,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02D\x01\x00;".to_vec();
     let mut old = h.state().custom_stamps[0].clone();
     (old.name, old.file, old.data) = ("old seal".into(), "seal.gif".into(), std::sync::Arc::new(gif.clone()));
+    old.classify();
     h.state_mut().custom_stamps.push(old);
     let mut again = PdfCraftApp::new();
     again.set_option("language", "en").unwrap();

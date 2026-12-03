@@ -92,16 +92,23 @@ fn header_and_footer_dialog_draws_in_the_chosen_face() {
 
 /// A Bates number token (mPDF removed Bates numbering) is refused in the dialog, under its box,
 /// in the interface language: OK stays off and the dialog open until it is gone. An unclosed
-/// `<<Bates Number`, which was text before the removal too, is text.
+/// `<<Bates Number`, which was text before the removal too, is text. The behaviour is checked in
+/// English, which every build has; the German reason when the catalogs are embedded.
 #[test]
 fn header_and_footer_dialog_refuses_a_bates_token_before_ok() {
     let mut h = harness();
-    h.state_mut().set_option("language", "de").unwrap();
     assert!(h.state_mut().execute("edit.header_footer"));
     h.state_mut().marks_draft.hf.text[4] = "Nr. <<Bates Number#6#1##>>".into();
     h.run_steps(3);
-    let why = "Die Bates-Nummerierung wurde aus mPDF entfernt; verwenden Sie stattdessen Seitenzahlen wie <<1>> oder <<Page 1 of n>>";
+    let why = pdfcraft_engine::BATES_REMOVED;
     h.get_by_label(why);
+    if !support::skip_without_catalogs("the German reason") {
+        h.state_mut().set_option("language", "de").unwrap();
+        h.run_steps(3);
+        h.get_by_label("Die Bates-Nummerierung wurde aus mPDF entfernt; verwenden Sie stattdessen Seitenzahlen wie <<1>> oder <<Page 1 of n>>");
+        h.state_mut().set_option("language", "en").unwrap();
+        h.run_steps(3);
+    }
     let ok = |h: &Harness<'static, PdfCraftApp>| h.get_by_role_and_label(egui::accesskit::Role::Button, "OK").accesskit_node().is_disabled();
     assert!(ok(&h), "OK is off with the token");
     h.get_by_label("OK").click();

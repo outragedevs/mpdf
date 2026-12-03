@@ -29,6 +29,22 @@ pub struct CustomStamp {
     /// `{date}` and `{time}` become the author and now.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub line: Option<String>,
+    /// Whether `data` is a removed image format, worked out once when the stamp is loaded or
+    /// created ([`CustomStamp::classify`]), for the bytes it was worked out for: telling such an
+    /// image from a PDF may open the bytes as a PDF, which the palette must not do every frame.
+    #[serde(skip)]
+    checked: Checked,
+}
+
+/// [`CustomStamp`]'s cached format check: the buffer it was made for, and its answer. Not part of
+/// what a stamp is, so two stamps compare equal whatever either has cached.
+#[derive(Clone, Debug, Default)]
+struct Checked(Option<(Arc<Vec<u8>>, bool)>);
+
+impl PartialEq for Checked {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
 }
 
 /// Why a saved custom stamp can't be placed: it holds an image of a format mPDF no longer reads.
@@ -39,8 +55,26 @@ impl CustomStamp {
     /// Whether the stamp holds an image of a format mPDF removed (a GIF, PCX or JPEG 2000 file
     /// saved by an earlier version): it is listed, greyed, and can be deleted, but not placed.
     /// Its bytes are kept as they are.
+    /// The answer is the one cached for these bytes; bytes changed without a new
+    /// [`classify`](Self::classify) are checked afresh, never answered for the old ones.
     pub fn unavailable(&self) -> bool {
-        pdfcraft_engine::removed_image(&self.data)
+        match &self.checked.0 {
+            Some((data, removed)) if Arc::ptr_eq(data, &self.data) => *removed,
+            _ => pdfcraft_engine::removed_image(&self.data),
+        }
+    }
+
+    /// Work out [`unavailable`](Self::unavailable) for the stamp's bytes now and keep it: called
+    /// when a stamp is loaded or created, so drawing the library reads the answer.
+    pub fn classify(&mut self) {
+        let removed = pdfcraft_engine::removed_image(&self.data);
+        self.checked = Checked(Some((self.data.clone(), removed)));
+    }
+
+    /// Whether the cached answer is for the stamp's current bytes.
+    #[cfg(test)]
+    fn is_classified(&self) -> bool {
+        self.checked.0.as_ref().is_some_and(|(data, _)| Arc::ptr_eq(data, &self.data))
     }
 }
 
@@ -279,14 +313,17 @@ impl PdfCraftApp {
     pub(crate) fn save_custom_stamp(&mut self) {
         let d = std::mem::take(&mut self.stamp_draft);
         let line = d.dynamic.then(|| d.line.trim().to_string()).filter(|l| !l.is_empty());
-        self.custom_stamps.push(CustomStamp {
+        let mut stamp = CustomStamp {
             category: d.category.trim().into(),
             name: d.name.trim().into(),
             file: d.file,
             page: 0,
             data: d.data,
             line,
-        });
+            checked: Checked::default(),
+        };
+        stamp.classify();
+        self.custom_stamps.push(stamp);
         self.quick_tool = QuickTool::CustomStamp(self.custom_stamps.len() - 1);
     }
 }
@@ -296,9 +333,51 @@ pub(crate) fn encode(stamps: &[CustomStamp]) -> serde_json::Value {
     serde_json::to_value(stamps).unwrap_or_default()
 }
 
-/// Read stamps back; malformed entries are dropped.
+/// Read stamps back; malformed entries are dropped. Each stamp's format is checked here, once.
 pub(crate) fn decode(v: &serde_json::Value) -> Vec<CustomStamp> {
     v.as_array()
-        .map(|a| a.iter().filter_map(|x| serde_json::from_value::<CustomStamp>(x.clone()).ok()).filter(|s| s.data.len() <= MAX_STAMP_BYTES).collect())
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| serde_json::from_value::<CustomStamp>(x.clone()).ok())
+                .filter(|s| s.data.len() <= MAX_STAMP_BYTES)
+                .map(|mut s| {
+                    s.classify();
+                    s
+                })
+                .collect()
+        })
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Loaded and created stamps carry their format check, so the library reads it instead of
+    /// opening the bytes each frame; bytes swapped without a new check are checked afresh.
+    #[test]
+    fn stamps_are_classified_once_when_loaded_or_created() {
+        let gif = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02D\x01\x00;".to_vec();
+        let mut stamp = CustomStamp {
+            category: "Old".into(),
+            name: "seal".into(),
+            file: "seal.gif".into(),
+            page: 0,
+            data: Arc::new(gif),
+            line: None,
+            checked: Checked::default(),
+        };
+        let loaded = decode(&encode(std::slice::from_ref(&stamp)));
+        assert!(loaded[0].is_classified() && loaded[0].unavailable());
+        assert_eq!(loaded[0], stamp, "the cache is no part of the stamp");
+        stamp.classify();
+        assert!(stamp.unavailable());
+        stamp.data = Arc::new(b"%PDF-1.7".to_vec());
+        assert!(!stamp.is_classified() && !stamp.unavailable(), "new bytes are checked, not answered from the old");
+
+        let mut app = crate::PdfCraftApp::new();
+        app.stamp_draft = StampDraft { file: "a.png".into(), data: Arc::new(b"\x89PNG\r\n\x1a\n".to_vec()), ..StampDraft::default() };
+        app.save_custom_stamp();
+        assert!(app.custom_stamps[0].is_classified() && !app.custom_stamps[0].unavailable());
+    }
 }
