@@ -92,13 +92,14 @@ impl PdfCraftApp {
         self.apply_status_captions(i18n::Lang::from_pref(&self.language));
         // Images and text files become new, unsaved PDFs (Create a PDF).
         let active = self.active;
+        let bytes = std::sync::Arc::new(bytes);
         if let Some(r) = self.open_converted(name, &bytes) {
             if !activate {
                 self.active = active;
             }
             return r;
         }
-        self.try_open(name, path, std::sync::Arc::new(bytes), None, activate)
+        self.try_open(name, path, bytes, None, activate)
     }
 
     /// Hand `request` to the background open worker (started on first use); the result arrives
@@ -600,10 +601,12 @@ impl PdfCraftApp {
         let Some(d) = self.session.get(doc) else { return };
         let Some(att) = d.info.attachments.get(index).cloned() else { return };
         let Ok(bytes) = pdfcraft_render::attachment_data(&d.bytes, d.password.as_deref(), &att) else { return };
+        let bytes = std::sync::Arc::new(bytes);
         if pdfcraft_engine::source_kind(&att.name, &bytes) != Some(pdfcraft_engine::SourceKind::Pdf) {
             return;
         }
-        if let Err(e) = self.open_bytes(&crate::files::attachment_file_name(&att.name), None, bytes) {
+        // The only owner of the buffer: taken back without a copy.
+        if let Err(e) = self.open_bytes(&crate::files::attachment_file_name(&att.name), None, std::sync::Arc::unwrap_or_clone(bytes)) {
             self.notify_fmt("Couldn't open {name}: {e}", &[("name", &att.name), ("e", &e.to_string())]);
         }
     }

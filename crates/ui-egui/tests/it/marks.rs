@@ -2,7 +2,7 @@
 
 use crate::support;
 use egui_kittest::Harness;
-use egui_kittest::kittest::Queryable;
+use egui_kittest::kittest::{NodeT, Queryable};
 use pdfcraft_engine::MarkKind;
 use pdfcraft_ui_egui::{Dialog, PdfCraftApp};
 
@@ -88,6 +88,34 @@ fn header_and_footer_dialog_draws_in_the_chosen_face() {
     let fonts = doc.resolve(res.as_dict().unwrap().get(b"Font").unwrap()).as_dict().cloned().unwrap();
     let face = doc.resolve(fonts.get(b"PCTimes").expect("Times is added")).as_dict().cloned().unwrap();
     assert_eq!(face.name(b"BaseFont"), Some(&b"Times-Roman"[..]));
+}
+
+/// A Bates number token (mPDF removed Bates numbering) is refused in the dialog, under its box,
+/// in the interface language: OK stays off and the dialog open until it is gone. An unclosed
+/// `<<Bates Number`, which was text before the removal too, is text.
+#[test]
+fn header_and_footer_dialog_refuses_a_bates_token_before_ok() {
+    let mut h = harness();
+    h.state_mut().set_option("language", "de").unwrap();
+    assert!(h.state_mut().execute("edit.header_footer"));
+    h.state_mut().marks_draft.hf.text[4] = "Nr. <<Bates Number#6#1##>>".into();
+    h.run_steps(3);
+    let why = "Die Bates-Nummerierung wurde aus mPDF entfernt; verwenden Sie stattdessen Seitenzahlen wie <<1>> oder <<Page 1 of n>>";
+    h.get_by_label(why);
+    let ok = |h: &Harness<'static, PdfCraftApp>| h.get_by_role_and_label(egui::accesskit::Role::Button, "OK").accesskit_node().is_disabled();
+    assert!(ok(&h), "OK is off with the token");
+    h.get_by_label("OK").click();
+    h.run_steps(3);
+    assert_eq!(h.state().dialog, Some(Dialog::Marks(MarkKind::HeaderFooter)), "the dialog stays open");
+    assert!(marks(&h).is_empty(), "nothing is applied");
+    h.state_mut().marks_draft.hf.text[4] = "Filed under <<Bates Number".into();
+    h.run_steps(3);
+    assert!(h.query_by_label(why).is_none(), "an unclosed token is text");
+    assert!(!ok(&h));
+    h.get_by_label("OK").click();
+    h.run_steps(4);
+    assert_eq!(h.state().dialog, None);
+    assert_eq!(marks(&h), [MarkKind::HeaderFooter]);
 }
 
 #[test]

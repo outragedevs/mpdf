@@ -140,6 +140,13 @@ impl HeaderFooter {
         self.text.iter().flat_map(|t| t.lines()).find_map(first_undrawable_in_line)
     }
 
+    /// The first box holding a Bates number token, which [`add_header_footer`] refuses with
+    /// [`BATES_REMOVED`] (mPDF removed Bates numbering). The dialog asks this too, so it refuses
+    /// the box before OK rather than after.
+    pub fn bates_box(&self) -> Option<usize> {
+        self.text.iter().position(|t| has_bates_token(t))
+    }
+
     /// The room the header and the footer take at the top and the bottom of a page, in points:
     /// the margin, the lines of the tallest box, and a clearance of half the font size. A side
     /// without text takes none. This is the room [`HeaderFooter::shrink`] keeps free.
@@ -369,12 +376,15 @@ fn token_value(token: &str, p: u32, count: usize, cx: &Context) -> Option<String
     })
 }
 
+/// Why a header or footer with a Bates number token is refused.
+pub const BATES_REMOVED: &str = "Bates numbering was removed from mPDF; use page numbers such as <<1>> or <<Page 1 of n>> instead";
+
 /// Whether `template` holds a Bates number token, `<<Bates Number…>>`, which mPDF removed
 /// (why/removed-features.md): one the parser before the removal read as a Bates number, found
 /// by its scan (a `<<` closed by the next `>>`; a `<<` that opens no token is passed over by one
 /// character). A template with one is refused by name rather than drawn as the token's own
 /// characters; `<<Bates Number` left unclosed was text then, and stays text.
-pub(crate) fn has_bates_token(template: &str) -> bool {
+pub fn has_bates_token(template: &str) -> bool {
     let cx = Context::default();
     let mut rest = template;
     while let Some(start) = rest.find("<<") {

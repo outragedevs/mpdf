@@ -290,7 +290,7 @@ fn only_a_complete_bates_token_is_refused() {
         ("<< Bates Number>>", false),
         ("<<Page 1>> <<Bates Number", false),
     ] {
-        assert_eq!(super::marks::has_bates_token(template), refused, "{template:?}");
+        assert_eq!(has_bates_token(template), refused, "{template:?}");
         let hf = HeaderFooter {
             text: [template.into(), String::new(), String::new(), String::new(), String::new(), String::new()],
             ..HeaderFooter::default()

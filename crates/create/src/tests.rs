@@ -4,6 +4,19 @@ use pdfcraft_cos::{SaveOptions, write_full};
 
 use super::*;
 
+// Tests hold bytes as slices; the functions take a shared buffer.
+fn source_kind(name: &str, bytes: &[u8]) -> Option<SourceKind> {
+    super::source_kind(name, &Arc::new(bytes.to_vec()))
+}
+
+fn removed_format(name: &str, bytes: &[u8]) -> bool {
+    super::removed_format(name, &Arc::new(bytes.to_vec()))
+}
+
+fn removed_image(bytes: &[u8]) -> bool {
+    super::removed_image(&Arc::new(bytes.to_vec()))
+}
+
 fn reopen(doc: &Document) -> Document {
     let bytes = write_full(doc, &SaveOptions::default()).unwrap();
     hayro_syntax::Pdf::new(bytes.clone()).expect("parses");

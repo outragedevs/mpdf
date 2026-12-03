@@ -38,7 +38,7 @@ fn combinable(ext: &str) -> bool {
 
 /// Whether Combine takes a file by what it is: a PDF (by its header or its name) or an image or
 /// text file it converts, as `Session::as_pdf` tells them apart.
-pub(super) fn takes(name: &str, bytes: &[u8]) -> bool {
+pub(super) fn takes(name: &str, bytes: &std::sync::Arc<Vec<u8>>) -> bool {
     match pdfcraft_engine::source_kind(name, bytes) {
         Some(_) => true,
         // Named .pdf with no PDF header: the reader may still open it, unless its bytes are a
@@ -287,7 +287,10 @@ fn civil_from_days(days: u64) -> (i64, u32, u32) {
 
 #[cfg(test)]
 mod tests {
-    use super::takes;
+    /// [`super::takes`] for bytes the test writes inline.
+    fn takes(name: &str, bytes: &[u8]) -> bool {
+        super::takes(name, &std::sync::Arc::new(bytes.to_vec()))
+    }
 
     /// A drop takes PDFs (by header, or by name when the bytes aren't a format mPDF removed),
     /// images and text files, and refuses a GIF named .pdf.

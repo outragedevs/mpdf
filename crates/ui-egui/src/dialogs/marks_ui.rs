@@ -527,6 +527,27 @@ pub(crate) fn body(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: &Tokens, kind: M
                         }
                     }
                     ui.end_row();
+                    // A Bates number token, which applying refuses (mPDF removed Bates numbering),
+                    // is refused here, under its own box, and OK waits until it is gone.
+                    let bates: Vec<bool> = (0..3).map(|col| pdfcraft_engine::has_bates_token(&d.hf.text[row * 3 + col])).collect();
+                    if bates.contains(&true) {
+                        for has in bates {
+                            if has {
+                                ui.scope(|ui| {
+                                    ui.set_max_width(220.0);
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(tl!(pdfcraft_engine::BATES_REMOVED)).small().color(crate::content_ui::UNDRAWABLE),
+                                        )
+                                        .wrap(),
+                                    );
+                                });
+                            } else {
+                                ui.label("");
+                            }
+                        }
+                        ui.end_row();
+                    }
                 }
             });
             ui.horizontal(|ui| {
@@ -767,6 +788,7 @@ pub(crate) fn body(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: &Tokens, kind: M
     let (mut apply, mut cancel) = (false, false);
     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
         let ready = undrawable.is_none()
+            && (kind != MarkKind::HeaderFooter || d.hf.bates_box().is_none())
             && match kind {
                 MarkKind::HeaderFooter => d.hf.text.iter().any(|x| !x.trim().is_empty()),
                 MarkKind::Watermark => {
@@ -795,7 +817,8 @@ pub(crate) fn body(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: &Tokens, kind: M
             if app.dialog_epoch() != epoch {
                 return;
             }
-            let file = std::fs::read(&p).ok().map(|b| (p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), b));
+            let file =
+                std::fs::read(&p).ok().map(|b| (p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), std::sync::Arc::new(b)));
             // A refused replacement leaves no file chosen, as a file that can't be read does: the
             // previous one is not applied by mistake once the notice is gone (OK waits for a file).
             if let Some((name, bytes)) = &file
@@ -804,7 +827,7 @@ pub(crate) fn body(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: &Tokens, kind: M
                 app.marks_draft.file = None;
                 return;
             }
-            app.marks_draft.file = file.map(|(name, bytes)| (name, std::sync::Arc::new(bytes)));
+            app.marks_draft.file = file;
         });
     }
     (apply, cancel)

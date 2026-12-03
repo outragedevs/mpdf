@@ -459,7 +459,7 @@ impl PdfCraftApp {
 
     /// Refuse a GIF, PCX or JPEG 2000 image (formats mPDF removed, recognised by signature alone)
     /// before it is used, saying so in the interface language. `true` when refused.
-    pub(crate) fn refuse_removed_image(&mut self, name: &str, bytes: &[u8]) -> bool {
+    pub(crate) fn refuse_removed_image(&mut self, name: &str, bytes: &std::sync::Arc<Vec<u8>>) -> bool {
         if !pdfcraft_engine::removed_image(bytes) {
             return false;
         }
@@ -469,7 +469,7 @@ impl PdfCraftApp {
 
     /// [`refuse_removed_image`](Self::refuse_removed_image) for a signature or initials image,
     /// which is a PNG or a JPEG only, so the notice names those two.
-    pub(crate) fn refuse_removed_signature_image(&mut self, name: &str, bytes: &[u8]) -> bool {
+    pub(crate) fn refuse_removed_signature_image(&mut self, name: &str, bytes: &std::sync::Arc<Vec<u8>>) -> bool {
         if !pdfcraft_engine::removed_image(bytes) {
             return false;
         }
@@ -483,10 +483,10 @@ impl PdfCraftApp {
     /// test can open it as a PDF; a file that can't be read is left to the caller's own read.
     pub(crate) fn refuse_removed_signature_image_file(&mut self, path: &std::path::Path) -> bool {
         use std::io::Read as _;
-        let read = |limit: usize| -> std::io::Result<Vec<u8>> {
+        let read = |limit: usize| -> std::io::Result<std::sync::Arc<Vec<u8>>> {
             let mut bytes = Vec::new();
             std::fs::File::open(path)?.take(limit as u64).read_to_end(&mut bytes)?;
-            Ok(bytes)
+            Ok(std::sync::Arc::new(bytes))
         };
         let Ok(mut head) = read(pdfcraft_engine::PDF_HEADER_SEARCH) else { return false };
         if pdfcraft_engine::removed_image(&head) {

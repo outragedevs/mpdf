@@ -974,10 +974,12 @@ impl crate::PdfCraftApp {
         let read = |app: &mut Self, path: std::path::PathBuf| match std::fs::read(&path) {
             Ok(bytes) => {
                 let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                let bytes = std::sync::Arc::new(bytes);
                 if app.refuse_removed_image(&name, &bytes) {
                     return;
                 }
-                then(app, name, bytes);
+                // The only owner of the buffer: taken back without a copy.
+                then(app, name, std::sync::Arc::unwrap_or_clone(bytes));
             }
             Err(e) => app.notify_fmt("Couldn't read {name}: {e}", &[("name", &path.display().to_string()), ("e", &e.to_string())]),
         };

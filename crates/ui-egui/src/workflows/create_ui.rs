@@ -95,14 +95,14 @@ fn stem(name: &str) -> &str {
 impl PdfCraftApp {
     /// Convert a non-PDF file (image, text) into a new tab. Returns `None` when `bytes` is not
     /// something Create understands (the caller then tries to open it as a PDF).
-    pub(crate) fn open_converted(&mut self, name: &str, bytes: &[u8]) -> Option<Result<(), String>> {
+    pub(crate) fn open_converted(&mut self, name: &str, bytes: &Arc<Vec<u8>>) -> Option<Result<(), String>> {
         use pdfcraft_engine::SourceKind;
         if !matches!(pdfcraft_engine::source_kind(name, bytes), Some(SourceKind::Image | SourceKind::Text)) {
             // A format mPDF removed (a Word file, a GIF) is refused as Insert and Combine refuse
             // it, rather than handed to the PDF reader.
             return pdfcraft_engine::removed_format(name, bytes).then(|| Err(crate::app::unconvertible_reason().to_string()));
         }
-        let created = self.session.convert_to_pdf(name, &Arc::new(bytes.to_vec())).map(|(_, pdf)| pdf);
+        let created = self.session.convert_to_pdf(name, bytes).map(|(_, pdf)| pdf);
         Some(self.open_converted_pdf(name, created.map_err(|e| crate::app::edit_error_text(&e))))
     }
 

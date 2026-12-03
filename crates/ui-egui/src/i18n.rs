@@ -592,6 +592,10 @@ const LOCAL_DE: &[(&str, &str)] = &[
     ("{name}: use a PNG, JPEG, TIFF or BMP image", "{name}: Verwenden Sie ein PNG-, JPEG-, TIFF- oder BMP-Bild"),
     ("; skipped: {list}", "; übersprungen: {list}"),
     ("This action has no steps to run.", "Diese Aktion hat keine Schritte, die ausgeführt werden können."),
+    (
+        "Bates numbering was removed from mPDF; use page numbers such as <<1>> or <<Page 1 of n>> instead",
+        "Die Bates-Nummerierung wurde aus mPDF entfernt; verwenden Sie stattdessen Seitenzahlen wie <<1>> oder <<Page 1 of n>>",
+    ),
 ];
 
 /// This fork's own translation of `s`, for a string the catalogs returned untranslated.

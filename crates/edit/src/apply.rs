@@ -1,7 +1,7 @@
 use pdfcraft_fonts::shaped_text::{is_thai, thai_refusal, thai_width};
 
 use super::marks::{
-    Background, Context, HeaderFooter, MarkKind, MarkText, Watermark, add_picture_resource, expand, has_bates_token, matrix_number, n, picture, rgb,
+    BATES_REMOVED, Background, Context, HeaderFooter, MarkKind, MarkText, Watermark, add_picture_resource, expand, matrix_number, n, picture, rgb,
     shrink_matrix,
 };
 use super::place::{
@@ -34,8 +34,8 @@ fn add_header_footer_in_place(doc: &mut Document, pages: &[usize], hf: &HeaderFo
     if hf.text.iter().all(|t| t.trim().is_empty()) {
         return Err(EditError::Invalid("type the header or footer text first".into()));
     }
-    if hf.text.iter().any(|t| has_bates_token(t)) {
-        return Err(EditError::Invalid("Bates numbering was removed from mPDF; use page numbers such as <<1>> or <<Page 1 of n>> instead".into()));
+    if hf.bates_box().is_some() {
+        return Err(EditError::Invalid(BATES_REMOVED.into()));
     }
     if let Some(why) = hf.text.iter().find_map(|t| thai_refusal(t)) {
         return Err(EditError::Invalid(why));

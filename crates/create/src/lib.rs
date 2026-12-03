@@ -800,11 +800,12 @@ fn has_pdf_header(bytes: &[u8]) -> bool {
 /// reader doesn't support, is a PDF too: the reader got as far as its encryption dictionary,
 /// which only a parsed PDF trailer names, and the open flows (the password prompt) take it from
 /// there. Every other error is no proof. The open is lenient and returns errors, never panics.
-fn opens_as_pdf(bytes: &[u8]) -> bool {
+/// It reads the caller's own buffer: the file is not copied to be probed.
+fn opens_as_pdf(bytes: &std::sync::Arc<Vec<u8>>) -> bool {
     use pdfcraft_cos::CosError;
     // The open is a last-resort guard away from a panic too: these bytes come from strangers.
     has_pdf_header(bytes)
-        && std::panic::catch_unwind(|| match Document::open(std::sync::Arc::new(bytes.to_vec())) {
+        && std::panic::catch_unwind(|| match Document::open(bytes.clone()) {
             Ok(doc) => pdfcraft_model::page_at(&doc, 0).is_some(),
             Err(CosError::NeedsPassword | CosError::WrongPassword | CosError::Security(_)) => true,
             Err(_) => false,
@@ -817,8 +818,9 @@ fn opens_as_pdf(bytes: &[u8]) -> bool {
 /// still hold. Neither the signature nor a PDF header decides alone: a PDF with bytes like a
 /// GIF's before its header is a PDF, and a GIF with `%PDF-` in a comment is a GIF. Nothing is
 /// decoded; only a file with such a signature is opened, to tell. Placing a stamp, the pickers
-/// and the greyed library entries all use this one test.
-pub fn removed_image(bytes: &[u8]) -> bool {
+/// and the greyed library entries all use this one test. It takes the caller's shared buffer,
+/// which the probe reads without copying.
+pub fn removed_image(bytes: &std::sync::Arc<Vec<u8>>) -> bool {
     is_removed_image(bytes) && !opens_as_pdf(bytes)
 }
 
@@ -833,7 +835,7 @@ const REMOVED_OFFICE_EXTENSIONS: &[&str] = &[
 /// like one: an OLE compound file, a ZIP package or RTF). An image is told from a PDF as in
 /// [`removed_image`]; an Office file with a PDF header is never one, so a PDF goes to the PDF
 /// reader whatever its name. Recognition only: nothing is decoded.
-pub fn removed_format(name: &str, bytes: &[u8]) -> bool {
+pub fn removed_format(name: &str, bytes: &std::sync::Arc<Vec<u8>>) -> bool {
     if removed_image(bytes) {
         return true;
     }
@@ -848,7 +850,7 @@ pub fn removed_format(name: &str, bytes: &[u8]) -> bool {
 
 /// Whether `bytes` named `name` is a PDF, an image Create can embed or plain text (a `.txt` or
 /// `.text` file). `None` for anything else.
-pub fn source_kind(name: &str, bytes: &[u8]) -> Option<SourceKind> {
+pub fn source_kind(name: &str, bytes: &std::sync::Arc<Vec<u8>>) -> Option<SourceKind> {
     // A removed image is told from a PDF by opening it, as everywhere else.
     if removed_image(bytes) {
         return None;
