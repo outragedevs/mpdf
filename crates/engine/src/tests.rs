@@ -5159,15 +5159,41 @@ fn a_radio_group_whose_choice_isnt_baked_keeps_the_form() {
     assert_eq!(d.edit_notices, [EditNotice::FieldsNotFlattened { count: 1, fields: vec![("lang".into(), crate::FieldBlock::Unchosen)] }]);
 }
 
-/// An unchecked box with no Off look that the viewer draws a frame for (`/MK` border) would
-/// vanish from the page: it keeps the form. The viewer's rule decides: `/Border` doesn't thin
-/// the frame (`/BS /W` does, so with a width of 0 there is none, and the box goes).
+/// Two button fields under one node that groups them: each goes only with its own chosen state
+/// baked, so one whose widget sits in Off while its value names the on state keeps the form, even
+/// though the other one's state was baked.
+#[test]
+fn each_button_field_under_a_shared_node_needs_its_own_choice_baked() {
+    let pdf = pdf_of(&[
+        "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [6 0 R] /DA (/Helv 0 Tf 0 g) /DR << /Font << /Helv 5 0 R >> >> >> >>".into(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 300 400] >>".into(),
+        "<< /Type /Page /Parent 2 0 R /Annots [7 0 R 8 0 R] >>".into(),
+        "<< /Length 0 >>\nstream\n\nendstream".into(),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".into(),
+        "<< /T (group) /Kids [7 0 R 8 0 R] >>".into(),
+        "<< /Type /Annot /Subtype /Widget /FT /Btn /T (a) /Parent 6 0 R /V /Yes /AS /Yes /Rect [20 360 180 380] /P 3 0 R /AP << /N << /Yes 9 0 R >> >> >>".into(),
+        "<< /Type /Annot /Subtype /Widget /FT /Btn /T (b) /Parent 6 0 R /V /Yes /AS /Off /Rect [20 330 180 350] /P 3 0 R /AP << /N << /Yes 9 0 R >> >> >>".into(),
+        shown_text("X"),
+    ]);
+    let mut s = Session::new().with_clock(|| 1_700_000_000);
+    let id = s.open("form.pdf", None, Arc::new(pdf), None).unwrap();
+    s.apply(id, Edit::Flatten { comments: false, fields: true }).unwrap();
+    let d = s.get(id).unwrap();
+    assert!(!d.dirty, "nothing changed");
+    assert_eq!(d.edit_notices, [EditNotice::FieldsNotFlattened { count: 1, fields: vec![("group.b".into(), crate::FieldBlock::Unchosen)] }]);
+}
+
+/// An unchecked box with no look of its own that the viewer draws a frame for (`/MK` border)
+/// would vanish from the page: it keeps the form. The viewer's rules decide: `/Border` doesn't
+/// thin the frame (`/BS /W` does, so with a width of 0 there is none, and the box goes), and a
+/// stored state dictionary without Off is shown as nothing, frame or not (the box goes).
 #[test]
 fn an_unchecked_box_the_viewer_frames_keeps_the_form() {
-    for (border, frames) in [("", true), ("/Border [0 0 0]", true), ("/BS << /W 0 >>", false)] {
+    for (extra, frames) in [("", true), ("/Border [0 0 0]", true), ("/BS << /W 0 >>", false), ("/AP << /N << /Yes 4 0 R >> >>", false)] {
         let ok = format!(
-            "<< /Type /Annot /Subtype /Widget /FT /Btn /T (ok) /V /Off /AS /Off /MK << /BC [0 0 0] >> {border} /Rect [20 300 35 315] /P 3 0 R /AP << /N << /Yes 4 0 R >> >> >>"
+            "<< /Type /Annot /Subtype /Widget /FT /Btn /T (ok) /V /Off /AS /Off /MK << /BC [0 0 0] >> {extra} /Rect [20 300 35 315] /P 3 0 R >>"
         );
+        let border = extra;
         let pdf = flatten_form(
             "",
             "6 0 R 7 0 R",

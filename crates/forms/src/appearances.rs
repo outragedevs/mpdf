@@ -46,17 +46,14 @@ pub fn with_field_appearances_cached(doc: &Document, cache: &mut FieldAppearance
             };
             // With /NeedAppearances a check box or radio button that describes its look in /MK is
             // drawn from it (Table 192), its own appearance or not; one without /MK keeps its own.
-            let described = || widget.as_dict().and_then(|d| d.get(b"MK")).is_some_and(|mk| doc.resolve(mk).as_dict().is_some());
+            // Flattening asks the same question of the same rule.
             let missing = match f.kind {
                 FieldKind::Text | FieldKind::Combo | FieldKind::List => all || !shows_stream(doc, normal.as_deref(), w.state.as_deref()),
                 FieldKind::PushButton => !shows_stream(doc, normal.as_deref(), w.state.as_deref()),
-                FieldKind::CheckBox | FieldKind::Radio => match (normal.as_deref(), state.as_deref()) {
-                    _ if all && described() => true,
-                    (Some(Object::Stream(_)), _) => false,
-                    // An Off state may go without an appearance; an on state needs a stream.
-                    (Some(Object::Dict(_)), Some("Off")) => false,
-                    (n, s) => !shows_stream(doc, n, s),
-                },
+                FieldKind::CheckBox | FieldKind::Radio => {
+                    let state = name_bytes(state.as_deref().unwrap_or("Off"));
+                    widget.as_dict().is_none_or(|d| pdfcraft_model::widget::button_look_made(doc, d, &state, all))
+                }
                 FieldKind::Signature => false,
             };
             if !missing {

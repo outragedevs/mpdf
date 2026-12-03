@@ -1,8 +1,9 @@
-//! What a viewer draws for a form field widget when it makes the widget's look itself: its
-//! frame, from `/MK` and `/BS` (ISO 32000-2 Table 192, §12.5.4). The form appearances and
-//! flattening read these rules from here, so they agree on what is visible.
+//! What a viewer draws for a form field widget when it makes the widget's look itself: whether
+//! it does ([`button_look_made`]) and its frame, from `/MK` and `/BS` (ISO 32000-2 Table 192,
+//! §12.5.4). The form appearances and flattening read these rules from here, so they agree on
+//! what is visible.
 
-use pdfcraft_cos::{Dict, Document};
+use pdfcraft_cos::{Dict, Document, Object};
 
 /// A colour of a widget's `/MK` (`key` is `BG` or `BC`), as its components: 1 (gray), 3 (RGB) or
 /// 4 (CMYK) numbers. With four entries one that is not a number counts as 0; otherwise those
@@ -23,6 +24,24 @@ pub fn mk_colour(doc: &Document, mk: Option<&Dict>, key: &[u8]) -> Option<Vec<f6
 pub fn border_width(doc: &Document, widget: &Dict) -> f64 {
     let bs = widget.get(b"BS").map(|b| doc.resolve(b)).and_then(|b| b.as_dict().cloned());
     bs.as_ref().and_then(|b| b.get(b"W")).and_then(|x| doc.resolve(x).as_f64()).unwrap_or(1.0).max(0.0)
+}
+
+/// Whether a viewer makes a check box's or radio button's look in `state` itself instead of
+/// showing a stored one (§12.7.5.2.3): with `need` (the form's `/NeedAppearances`) whenever the
+/// widget describes its look in `/MK`; otherwise unless its `/AP /N` is one appearance stream, or
+/// a state dictionary that has a stream for `state`, or any state dictionary in the Off state
+/// (an Off state may go without a look: the viewer then shows nothing).
+pub fn button_look_made(doc: &Document, widget: &Dict, state: &[u8], need: bool) -> bool {
+    if need && widget.get(b"MK").is_some_and(|mk| doc.resolve(mk).as_dict().is_some()) {
+        return true;
+    }
+    let normal = widget.get(b"AP").and_then(|ap| doc.resolve(ap).as_dict().and_then(|ap| ap.get(b"N").map(|n| doc.resolve(n))));
+    match normal.as_deref() {
+        Some(Object::Stream(_)) => false,
+        Some(Object::Dict(_)) if state == b"Off" => false,
+        Some(Object::Dict(states)) => !states.get(state).is_some_and(|a| matches!(doc.resolve(a).as_ref(), Object::Stream(_))),
+        _ => true,
+    }
 }
 
 /// Whether a viewer draws a frame for a widget it makes the look of: a background colour, or a

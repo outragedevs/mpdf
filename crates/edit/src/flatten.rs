@@ -144,10 +144,17 @@ impl Choices {
 }
 
 /// Whether a widget that wasn't drawn would take something visible with it: in its Off state,
-/// the frame a viewer draws for it (the viewer's own rule; without one it shows nothing);
-/// otherwise a value (an unchecked button's Off is none).
+/// the frame a viewer makes for it when it makes the look itself (the viewer's own rules; a
+/// stored state dictionary without Off shows nothing, and so does no frame); otherwise a value
+/// (an unchecked button's Off is none). A look the viewer makes under `/NeedAppearances` is the
+/// caller's (`untrusted`), so it isn't asked here.
 fn lost_unbaked(doc: &Document, widget: &Dict) -> bool {
-    if widget.name(b"AS") == Some(b"Off") { pdfcraft_model::widget::draws_frame(doc, widget) } else { has_value(doc, widget, true) }
+    use pdfcraft_model::widget::{button_look_made, draws_frame};
+    if widget.name(b"AS") == Some(b"Off") {
+        button_look_made(doc, widget, b"Off", false) && draws_frame(doc, widget)
+    } else {
+        has_value(doc, widget, true)
+    }
 }
 
 /// Algorithm 8.1: the matrix that maps the form's bounding box onto the annotation rectangle.
@@ -460,20 +467,30 @@ fn left_in_form(doc: &Document, before: &Document, explained: &HashSet<BlockedAt
             }
         }
     }
-    // A field under which something already said stays is explained by it. Each node once.
+    // A field under which something already said stays is explained by it. Each node and each
+    // `/Kids` array object once, and no deeper than the limit whatever the node: a cycle through
+    // a dictionary written into a list goes through an object too, which ends it.
     let mut seen = HashSet::new();
     let mut explains = |entry: &Object| {
         let mut stack = vec![(entry.clone(), 0usize)];
         let mut found = false;
         while let Some((node, depth)) = stack.pop() {
+            #[cfg(test)]
+            EXPLAIN_STEPS.with(|c| c.set(c.get().saturating_add(1)));
             if let Some(r) = node.as_ref() {
                 found |= explained.contains(&BlockedAt::Object(r));
                 if depth > 64 || !seen.insert(r) {
                     continue;
                 }
+            } else if depth > 64 {
+                continue;
             }
-            let kids = doc.resolve(&node).as_dict().and_then(|d| d.get(b"Kids").cloned()).and_then(|k| doc.resolve(&k).as_array().cloned());
-            stack.extend(kids.unwrap_or_default().into_iter().map(|k| (k, depth + 1)));
+            let Some(kids) = doc.resolve(&node).as_dict().and_then(|d| d.get(b"Kids").cloned()) else { continue };
+            if kids.as_ref().is_some_and(|r| !seen.insert(r)) {
+                continue;
+            }
+            let kids = doc.resolve(&kids).as_array().cloned().unwrap_or_default();
+            stack.extend(kids.into_iter().map(|k| (k, depth + 1)));
         }
         found
     };
@@ -487,6 +504,19 @@ fn left_in_form(doc: &Document, before: &Document, explained: &HashSet<BlockedAt
     left
 }
 
+/// What the caller knows of a form that the file alone doesn't say ([`flatten_form`]).
+#[derive(Clone, Copy, Debug)]
+pub struct FormKnown<'a> {
+    /// Widgets whose stored looks may not show their values.
+    pub untrusted: &'a HashSet<ObjRef>,
+    /// Fields the caller already keeps the form for (what is left of them is explained).
+    pub held: &'a HashSet<ObjRef>,
+    /// Each widget's field, as the form reader knows it; a widget not in it is its own field.
+    pub owners: &'a HashMap<ObjRef, ObjRef>,
+    /// The caller already knows the form can't go: the widgets are checked for the report only.
+    pub hold: bool,
+}
+
 /// What [`flatten_form`] did: how many annotations it drew into pages, whether it flattened the
 /// form's fields, and, when it didn't, the widgets that kept it from it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -498,29 +528,23 @@ pub struct FormFlattened {
 
 /// Flatten comments on `pages` and, with `fields`, the form's fields all together or not at all:
 /// every widget of the document must bake from its stored appearance (on a chosen page, shown,
-/// trusted: not in `untrusted`, not marked `?`), and then all are baked and the field tree goes as
+/// trusted: not in `known.untrusted`, not marked `?`), and every check box or radio button field
+/// (by `known.owners`) with its chosen state; then all are baked and the field tree goes as
 /// [`flatten`] takes it, provided that leaves no widget on a page and no field in the form;
 /// otherwise no field changes and what blocked it is returned (what is left besides, unless
-/// `held` or another blocker explains it). With `hold`, the caller already knows the form can't
-/// go (for the fields `held`, say): the widgets are checked for the report only.
-pub fn flatten_form(
-    doc: &mut Document,
-    pages: &[usize],
-    comments: bool,
-    fields: bool,
-    untrusted: &HashSet<ObjRef>,
-    held: &HashSet<ObjRef>,
-    hold: bool,
-) -> Result<FormFlattened, EditError> {
+/// `known.held` or another blocker explains it). With `known.hold` the widgets are checked for
+/// the report only.
+pub fn flatten_form(doc: &mut Document, pages: &[usize], comments: bool, fields: bool, known: FormKnown<'_>) -> Result<FormFlattened, EditError> {
     check(pages, page_list(doc).len())?;
     if fields {
         let mut work = doc.clone();
         // A refusal while baking the fields keeps the form; the comments pass below says its own.
-        let trial = flatten_in(&mut work, pages, Which::Comments { comments, fields: true }, Some(untrusted));
+        let trial = flatten_in(&mut work, pages, Which::Comments { comments, fields: true }, Some(&known));
         let tried = trial.is_ok();
         let (drawn, mut blocked) = trial.unwrap_or_else(|_| (0, vec![Blocked { at: BlockedAt::Form, why: Blocker::Refused }]));
         let all = page_list(doc);
-        for (i, page) in all.iter().enumerate().filter(|(i, _)| !pages.contains(i)) {
+        let chosen: HashSet<usize> = pages.iter().copied().collect();
+        for (i, page) in all.iter().enumerate().filter(|(i, _)| !chosen.contains(i)) {
             let list = page.dict.get(b"Annots").map(|a| doc.resolve(a)).and_then(|a| a.as_array().cloned()).unwrap_or_default();
             for (k, entry) in list.iter().enumerate() {
                 if doc.resolve(entry).as_dict().is_some_and(|d| d.name(b"Subtype") == Some(b"Widget")) {
@@ -532,10 +556,10 @@ pub fn flatten_form(
         // The result is checked, not only the steps: whatever is left of the form, for any
         // reason, keeps it as it was, and is said with the rest.
         if tried {
-            let explained: HashSet<BlockedAt> = blocked.iter().map(|b| b.at).chain(held.iter().map(|r| BlockedAt::Object(*r))).collect();
+            let explained: HashSet<BlockedAt> = blocked.iter().map(|b| b.at).chain(known.held.iter().map(|r| BlockedAt::Object(*r))).collect();
             blocked.extend(left_in_form(&work, doc, &explained));
         }
-        if blocked.is_empty() && !hold {
+        if blocked.is_empty() && !known.hold {
             *doc = work;
             return Ok(FormFlattened { drawn, fields: true, blocked });
         }
@@ -677,11 +701,12 @@ fn refreshed(doc: &Document, page: &pdfcraft_model::Page) -> pdfcraft_model::Pag
     pdfcraft_model::Page { obj: page.obj, dict }
 }
 
-/// Flatten into `doc` (a copy: on an error the caller drops it). With `untrusted`
+/// Flatten into `doc` (a copy: on an error the caller drops it). With `known`
 /// ([`flatten_form`]), a widget that can't be baked from its stored appearance is kept and
 /// returned, with why; the field tree then loses every field on no page too, as all widgets were
 /// baked if nothing blocked.
-fn flatten_in(doc: &mut Document, pages: &[usize], which: Which, untrusted: Option<&HashSet<ObjRef>>) -> Result<(usize, Vec<Blocked>), EditError> {
+fn flatten_in(doc: &mut Document, pages: &[usize], which: Which, known: Option<&FormKnown<'_>>) -> Result<(usize, Vec<Blocked>), EditError> {
+    let untrusted = known.map(|k| k.untrusted);
     let all = page_list(doc);
     check(pages, all.len())?;
     // `?` in an appearance can still be fixed (a field's value, a comment's text are stored as
@@ -801,7 +826,8 @@ fn flatten_in(doc: &mut Document, pages: &[usize], which: Which, untrusted: Opti
             // frame: then it blocks too, and otherwise it goes. Its field's choice is checked at
             // the end either way.
             if check.is_some() {
-                choices.note(doc, d, d.reference(b"Parent").or(entry.as_ref()), drew);
+                let field = entry.as_ref().map(|r| known.and_then(|k| k.owners.get(&r)).copied().unwrap_or(r));
+                choices.note(doc, d, field, drew);
             }
             if !drew {
                 let off = check.is_some() && d.name(b"AS") == Some(b"Off");
@@ -877,7 +903,11 @@ fn flatten_in(doc: &mut Document, pages: &[usize], which: Which, untrusted: Opti
     }
     // A field whose widgets are on no page has nothing to draw, but flattening every field of the
     // document must still take it out of the form, or other software keeps seeing one (#1470).
-    let orphans = matches!(which, Which::Comments { fields: true, .. }) && (untrusted.is_some() || (0..all.len()).all(|i| pages.contains(&i)));
+    let orphans = matches!(which, Which::Comments { fields: true, .. })
+        && (untrusted.is_some() || {
+            let chosen: HashSet<usize> = pages.iter().copied().collect();
+            (0..all.len()).all(|i| chosen.contains(&i))
+        });
     if !removed_widgets.is_empty() || orphans {
         let on_page: HashSet<ObjRef> = page_list(doc)
             .iter()
@@ -893,6 +923,8 @@ fn flatten_in(doc: &mut Document, pages: &[usize], which: Which, untrusted: Opti
 
 #[cfg(test)]
 thread_local! {
+    /// How many field-tree nodes `left_in_form` looked at on this thread.
+    pub(crate) static EXPLAIN_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// How many fields `field_value` looked at on this thread.
     pub(crate) static VALUE_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// How many field-tree nodes `prune_fields` visited on this thread.

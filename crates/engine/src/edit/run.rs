@@ -1251,7 +1251,12 @@ fn run_flatten(doc: &mut pdfcraft_cos::Document, comments: bool, fields: bool, c
     let dynamic = shape.is_some_and(|s| !s.strippable());
     let pages: Vec<usize> = (0..n).collect();
     let held_refs: std::collections::HashSet<pdfcraft_cos::ObjRef> = held.iter().map(|(r, _)| *r).collect();
-    let done = pdfcraft_edit::flatten_form(doc, &pages, comments, fields, &untrusted, &held_refs, dynamic || !held.is_empty())?;
+    // Each widget's field as the reader knows it: a check box or radio button field goes only with
+    // its own chosen state baked, whatever node its widgets share above it.
+    let owners: std::collections::HashMap<pdfcraft_cos::ObjRef, pdfcraft_cos::ObjRef> =
+        read.iter().flat_map(|f| f.widgets.iter().map(move |w| (w.obj, f.obj))).collect();
+    let known = pdfcraft_edit::FormKnown { untrusted: &untrusted, held: &held_refs, owners: &owners, hold: dynamic || !held.is_empty() };
+    let done = pdfcraft_edit::flatten_form(doc, &pages, comments, fields, known)?;
     // No field changed: the session leaves the XFA data alone too (over a batch, only if none did).
     cx.fields_unchanged &= !done.fields;
     if fields && !done.fields {
