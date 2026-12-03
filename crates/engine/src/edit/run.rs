@@ -260,7 +260,7 @@ pub(crate) struct EditCtx {
     pub(crate) xfa_unchanged: bool,
     /// Form fields that kept a flatten from flattening the form (how many, and the first few by
     /// name with why), for the edit's notices.
-    pub(crate) fields_not_flattened: Option<(usize, Vec<(String, crate::FieldBlock)>)>,
+    pub(crate) fields_not_flattened: Option<(usize, Vec<(crate::FieldLabel, crate::FieldBlock)>)>,
     /// No flatten of the edit changed a field: nothing for the XFA data to follow.
     pub(crate) fields_unchanged: bool,
     /// What the XFA scripts' time limits are multiplied by ([`Session::with_xfa_time_scale`]).
@@ -1213,7 +1213,7 @@ fn unread_fields(doc: &pdfcraft_cos::Document, read: &[pdfcraft_forms::Field]) -
 /// together or not at all, from the looks the file stores: when one can't, none does, and which
 /// and why is said.
 fn run_flatten(doc: &mut pdfcraft_cos::Document, comments: bool, fields: bool, cx: &mut EditCtx) -> Result<(), EditError> {
-    use crate::FieldBlock;
+    use crate::{FieldBlock, FieldLabel};
     use pdfcraft_edit::{BlockedAt, Blocker};
     // An XFA form's fields baked into the pages: the XFA goes too, or Adobe's viewers
     // would lay the form out again from its template over the baked pages.
@@ -1225,21 +1225,25 @@ fn run_flatten(doc: &mut pdfcraft_cos::Document, comments: bool, fields: bool, c
     let owner: std::collections::HashMap<pdfcraft_cos::ObjRef, (pdfcraft_cos::ObjRef, &str)> =
         read.iter().flat_map(|f| f.widgets.iter().map(|w| w.obj).chain(std::iter::once(f.obj)).map(move |r| (r, (f.obj, f.name.as_str())))).collect();
     let field = |r: pdfcraft_cos::ObjRef| {
-        owner.get(&r).map_or_else(|| (BlockedAt::Object(r), format!("object {}", r.num)), |(f, n)| (BlockedAt::Object(*f), (*n).to_owned()))
+        owner
+            .get(&r)
+            .map_or_else(|| (BlockedAt::Object(r), FieldLabel::Object(r)), |(f, n)| (BlockedAt::Object(*f), FieldLabel::Named((*n).to_owned())))
     };
-    // A form that asks viewers to draw its fields may store looks that don't show their values:
-    // a field with a value is not baked from them, nor a check box or radio button the viewer
-    // draws from its `/MK`, its own look or not, value or not.
+    // A form that asks viewers to draw its fields may store looks that don't show what they
+    // show: a widget the viewer draws itself, by the viewer's own rule (a text or choice field,
+    // value or none; a check box or radio button that describes its look in `/MK`), is not baked
+    // from its stored look.
     let need = pdfcraft_forms::need_appearances(doc);
-    let described = |w: &pdfcraft_forms::Widget| {
-        doc.get(w.obj).as_dict().and_then(|d| d.get(b"MK").map(|mk| doc.resolve(mk))).is_some_and(|mk| mk.as_dict().is_some())
-    };
-    let button = |f: &pdfcraft_forms::Field| matches!(f.kind, pdfcraft_forms::FieldKind::CheckBox | pdfcraft_forms::FieldKind::Radio);
+    let file: &pdfcraft_cos::Document = doc;
     let untrusted: std::collections::HashSet<pdfcraft_cos::ObjRef> = read
         .iter()
         .filter(|_| need)
-        .flat_map(|f| f.widgets.iter().filter(move |w| f.value_set || (button(f) && described(w))).map(|w| w.obj))
+        .flat_map(|f| f.widgets.iter().filter(move |w| pdfcraft_forms::viewer_makes_look(file, f, w, true)).map(|w| w.obj))
         .collect();
+    // A widget's field's value as the reader reads it (through `/Kids` as well as `/Parent`):
+    // what a widget not baked would take with it.
+    let valued: std::collections::HashSet<pdfcraft_cos::ObjRef> =
+        read.iter().filter(|f| f.value_set).flat_map(|f| f.widgets.iter().map(|w| w.obj)).collect();
     // What only the reader sees, decided before anything changes: a value with no widget on a
     // page to show it, a field it can't read, a dynamic XFA form never laid out (without its
     // XFA only placeholders would remain, so it can't go).
@@ -1255,7 +1259,8 @@ fn run_flatten(doc: &mut pdfcraft_cos::Document, comments: bool, fields: bool, c
     // its own chosen state baked, whatever node its widgets share above it.
     let owners: std::collections::HashMap<pdfcraft_cos::ObjRef, pdfcraft_cos::ObjRef> =
         read.iter().flat_map(|f| f.widgets.iter().map(move |w| (w.obj, f.obj))).collect();
-    let known = pdfcraft_edit::FormKnown { untrusted: &untrusted, held: &held_refs, owners: &owners, hold: dynamic || !held.is_empty() };
+    let known =
+        pdfcraft_edit::FormKnown { untrusted: &untrusted, held: &held_refs, owners: &owners, valued: &valued, hold: dynamic || !held.is_empty() };
     let done = pdfcraft_edit::flatten_form(doc, &pages, comments, fields, known)?;
     // No field changed: the session leaves the XFA data alone too (over a batch, only if none did).
     cx.fields_unchanged &= !done.fields;
@@ -1275,15 +1280,13 @@ fn run_flatten(doc: &mut pdfcraft_cos::Document, comments: bool, fields: bool, c
             };
             let (key, label) = match b.at {
                 BlockedAt::Object(r) => field(r),
-                BlockedAt::Entry { page: Some(p), index } => {
-                    (b.at, format!("entry {} of page {}'s annotations", index.saturating_add(1), p.saturating_add(1)))
-                }
-                BlockedAt::Entry { page: None, index } => (b.at, format!("entry {} of the form's field list", index.saturating_add(1))),
-                BlockedAt::Form => (b.at, "the form".into()),
+                BlockedAt::Entry { page: Some(page), index } => (b.at, FieldLabel::PageEntry { page, index }),
+                BlockedAt::Entry { page: None, index } => (b.at, FieldLabel::FormEntry { index }),
+                BlockedAt::Form => (b.at, FieldLabel::Form),
             };
             (key, label, why)
         });
-        let xfa = dynamic.then(|| (BlockedAt::Form, "the XFA form".to_owned(), FieldBlock::DynamicXfa));
+        let xfa = dynamic.then_some((BlockedAt::Form, FieldLabel::XfaForm, FieldBlock::DynamicXfa));
         let reader = held.iter().map(|&(r, why)| {
             let (key, label) = field(r);
             (key, label, why)
@@ -1291,7 +1294,7 @@ fn run_flatten(doc: &mut pdfcraft_cos::Document, comments: bool, fields: bool, c
         // One entry per field (its widgets and dictionaries are one), and per entry written into
         // a list itself (by its place); a field's more specific reason over "left".
         let mut at: std::collections::HashMap<BlockedAt, usize> = std::collections::HashMap::new();
-        let mut listed: Vec<(String, FieldBlock)> = Vec::new();
+        let mut listed: Vec<(FieldLabel, FieldBlock)> = Vec::new();
         for (key, label, why) in widgets.chain(reader).chain(xfa) {
             match at.get(&key).and_then(|&i| listed.get_mut(i)) {
                 Some(entry) if entry.1 == FieldBlock::Left => entry.1 = why,

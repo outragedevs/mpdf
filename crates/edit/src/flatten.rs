@@ -163,14 +163,17 @@ impl Choices {
 /// Whether a widget that wasn't drawn would take something visible with it: a check box or
 /// radio button (`button`) in its Off state, the frame a viewer makes for it when it makes the
 /// look itself (the viewer's own rules; a stored state dictionary without Off shows nothing, and
-/// so does no frame); any other widget, a value (a button's Off is none). A look the viewer
-/// makes under `/NeedAppearances` is the caller's (`untrusted`), so it isn't asked here.
-fn lost_unbaked(doc: &Document, widget: &Dict, button: bool) -> bool {
+/// so does no frame); any other widget, its field's value (a button's Off is none), as the form
+/// reader reads it where it knows the widget (`known`). A look the viewer makes under
+/// `/NeedAppearances` is the caller's (`untrusted`), so it isn't asked here.
+fn lost_unbaked(doc: &Document, widget: &Dict, entry: &Object, button: bool, known: Option<&FormKnown<'_>>) -> bool {
     use pdfcraft_model::widget::{button_look_made, draws_frame};
     if button && widget.name(b"AS") == Some(b"Off") {
-        button_look_made(doc, widget, b"Off", false) && draws_frame(doc, widget)
-    } else {
-        has_value(doc, widget, button)
+        return button_look_made(doc, widget, b"Off", false) && draws_frame(doc, widget);
+    }
+    match (entry.as_ref(), known) {
+        (Some(r), Some(k)) if k.owners.contains_key(&r) => k.valued.contains(&r),
+        _ => has_value(doc, widget, button),
     }
 }
 
@@ -530,6 +533,10 @@ pub struct FormKnown<'a> {
     pub held: &'a HashSet<ObjRef>,
     /// Each widget's field, as the form reader knows it; a widget not in it is its own field.
     pub owners: &'a HashMap<ObjRef, ObjRef>,
+    /// The widgets in `owners` whose field has a value as the form reader reads it (a check
+    /// box's or radio button's Off is none): what one not baked would take with it. Any other
+    /// widget's value is read from the file.
+    pub valued: &'a HashSet<ObjRef>,
     /// The caller already knows the form can't go: the widgets are checked for the report only.
     pub hold: bool,
 }
@@ -851,7 +858,7 @@ fn flatten_in(doc: &mut Document, pages: &[usize], which: Which, known: Option<&
             }
             if !drew {
                 let off = button && d.name(b"AS") == Some(b"Off");
-                if check.is_some() && lost_unbaked(doc, d, button) {
+                if check.is_some() && lost_unbaked(doc, d, entry, button, known) {
                     block(Blocker::NoAppearance);
                     continue;
                 }

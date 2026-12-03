@@ -117,7 +117,44 @@ pub enum EditNotice {
     /// Flattening left the form's fields as they were (its comments may still be baked): `count`
     /// fields can't be baked from the look the file stores, the first [`FIELDS_LISTED`] named
     /// with why. A form's fields are flattened all together or not at all.
-    FieldsNotFlattened { count: usize, fields: Vec<(String, FieldBlock)> },
+    FieldsNotFlattened { count: usize, fields: Vec<(FieldLabel, FieldBlock)> },
+}
+
+/// Which field [`EditNotice::FieldsNotFlattened`] names: its name as the file writes it, or, for
+/// what has none, what it is (an interface says that in its own words).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FieldLabel {
+    /// A field's full name, as the file writes it.
+    Named(String),
+    /// An object of the form that can't be read as a field.
+    Object(pdfcraft_cos::ObjRef),
+    /// An entry written into a page's annotation list itself (both 0-based).
+    PageEntry { page: usize, index: usize },
+    /// An entry written into the form's field list itself (0-based).
+    FormEntry { index: usize },
+    /// The form as a whole.
+    Form,
+    /// The form's XFA, a dynamic form.
+    XfaForm,
+}
+
+impl From<&str> for FieldLabel {
+    fn from(name: &str) -> Self {
+        FieldLabel::Named(name.to_owned())
+    }
+}
+
+impl std::fmt::Display for FieldLabel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            FieldLabel::Named(name) => f.write_str(name),
+            FieldLabel::Object(r) => write!(f, "object {}", r.num),
+            FieldLabel::PageEntry { page, index } => write!(f, "entry {} of page {}'s annotations", index.saturating_add(1), page.saturating_add(1)),
+            FieldLabel::FormEntry { index } => write!(f, "entry {} of the form's field list", index.saturating_add(1)),
+            FieldLabel::Form => f.write_str("the form"),
+            FieldLabel::XfaForm => f.write_str("the XFA form"),
+        }
+    }
 }
 
 /// How many fields [`EditNotice::FieldsNotFlattened`] names.

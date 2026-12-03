@@ -863,7 +863,7 @@ fn nothing_known() -> crate::FormKnown<'static> {
     static NONE: std::sync::LazyLock<std::collections::HashSet<pdfcraft_cos::ObjRef>> = std::sync::LazyLock::new(std::collections::HashSet::new);
     static OWNERS: std::sync::LazyLock<std::collections::HashMap<pdfcraft_cos::ObjRef, pdfcraft_cos::ObjRef>> =
         std::sync::LazyLock::new(std::collections::HashMap::new);
-    crate::FormKnown { untrusted: &NONE, held: &NONE, owners: &OWNERS, hold: false }
+    crate::FormKnown { untrusted: &NONE, held: &NONE, owners: &OWNERS, valued: &NONE, hold: false }
 }
 
 /// Only a check box or radio button has states to choose: the widgets of a list, drawn from their

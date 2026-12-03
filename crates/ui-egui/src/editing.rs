@@ -1951,8 +1951,8 @@ pub(crate) fn notice_message(n: &pdfcraft_engine::EditNotice) -> String {
 
 /// What the app says when flattening left the form's fields as they were: how many fields kept
 /// it from it, and the first few by name, each with why.
-pub(crate) fn fields_not_flattened_message(count: usize, fields: &[(String, pdfcraft_engine::FieldBlock)]) -> String {
-    let mut listed: Vec<String> = fields.iter().map(|(name, why)| format!("{name} ({})", field_block_reason(*why))).collect();
+pub(crate) fn fields_not_flattened_message(count: usize, fields: &[(pdfcraft_engine::FieldLabel, pdfcraft_engine::FieldBlock)]) -> String {
+    let mut listed: Vec<String> = fields.iter().map(|(label, why)| format!("{} ({})", field_label(label), field_block_reason(*why))).collect();
     if count > listed.len() {
         listed.push("…".into());
     }
@@ -1981,5 +1981,22 @@ fn field_block_reason(why: pdfcraft_engine::FieldBlock) -> &'static str {
         FieldBlock::DynamicXfa => tl!("this dynamic form was never laid out, so it has no fields to bake"),
         FieldBlock::Refused => tl!("a page couldn't take the baked fields"),
         FieldBlock::Unchosen => tl!("its chosen option couldn't be baked with it"),
+    }
+}
+
+/// Which field kept a form from being flattened: its name as the file writes it, or what it is,
+/// in the interface's language.
+fn field_label(label: &pdfcraft_engine::FieldLabel) -> String {
+    use pdfcraft_engine::FieldLabel;
+    let n = |i: usize| i.saturating_add(1).to_string();
+    match label {
+        FieldLabel::Named(name) => name.clone(),
+        FieldLabel::Object(r) => crate::i18n::fmt(tl!("object {number}"), &[("number", &r.num.to_string())]),
+        FieldLabel::PageEntry { page, index } => {
+            crate::i18n::fmt(tl!("entry {index} of page {page}'s annotations"), &[("index", &n(*index)), ("page", &n(*page))])
+        }
+        FieldLabel::FormEntry { index } => crate::i18n::fmt(tl!("entry {index} of the form's field list"), &[("index", &n(*index))]),
+        FieldLabel::Form => tl!("the form").to_owned(),
+        FieldLabel::XfaForm => tl!("the XFA form").to_owned(),
     }
 }
