@@ -168,7 +168,7 @@ pub struct LookCheck {
     boxes: HashMap<ObjRef, bool>,
     /// What each graphics state or marked-content properties a look names tells
     /// ([`LookCheck::resource`]), by the resources' owner and the name.
-    resources: HashMap<(Option<ObjRef>, Category, Vec<u8>), Option<bool>>,
+    resources: HashMap<(Option<ObjRef>, Category, Vec<u8>), Told>,
     /// The bytes of names [`LookCheck::resources`] keeps; past [`RESOURCE_NAME_BYTES`] an answer
     /// is worked out again rather than kept, so the names a form repeats can't fill the memory.
     resource_bytes: usize,
@@ -189,11 +189,20 @@ pub struct LookCheck {
 }
 
 /// What of the graphics state a look's text needs to show (`q` saves it, `Q` brings it back):
-/// whether the text render mode shows it (0–2 or 4–6, ISO 32000-2 §9.3.6), the matrices drawn
-/// through so far are all invertible, and the font size and horizontal scale aren't zero.
+/// whether the text render mode paints it (0–2 or 4–6, ISO 32000-2 §9.3.6) with a fill or stroke
+/// whose opacity is known to be full, the matrices drawn through so far are all invertible, and
+/// the font size and horizontal scale aren't zero.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct Ink {
-    mode: bool,
+    /// What the text render mode paints: [`FILLS`] and/or [`STROKES`]; 0 for nothing, or a mode
+    /// not known.
+    mode: u8,
+    /// Whether the fill opacity (`/ca`) is known to be full.
+    fill: bool,
+    /// Whether the stroke opacity (`/CA`) is known to be full.
+    stroke: bool,
+    /// Whether no soft mask or blend mode that may hide it is in effect.
+    blend: bool,
     matrix: bool,
     size: bool,
     scale: bool,
@@ -208,25 +217,36 @@ struct Ink {
 impl Ink {
     /// The state a widget's look starts in, once placed: text shows.
     fn start() -> Ink {
-        Ink { mode: true, matrix: true, size: true, scale: true, followed: true, layer: true }
+        Ink { mode: FILLS, fill: true, stroke: true, blend: true, matrix: true, size: true, scale: true, followed: true, layer: true }
     }
 
     fn shows(self) -> bool {
-        self.mode && self.matrix && self.size && self.scale && self.followed && self.layer
+        let painted = (self.mode & FILLS != 0 && self.fill) || (self.mode & STROKES != 0 && self.stroke);
+        painted && self.blend && self.matrix && self.size && self.scale && self.followed && self.layer
     }
 }
 
-/// Whether `n Tr` sets a mode that shows text (0–2, 4–6), its operand read as the renderer reads it:
-/// a number, a real taken toward zero (`0.0` is 0, `2.5` is 2). Any other mode, or an operand that
-/// isn't a number, isn't known to show it.
-fn shown_mode(op: &pdfcraft_content::Op) -> bool {
+/// A text render mode that fills the glyphs ([`Ink::mode`]).
+const FILLS: u8 = 1;
+/// A text render mode that strokes the glyphs ([`Ink::mode`]).
+const STROKES: u8 = 2;
+
+/// What `n Tr` paints ([`Ink::mode`]), its operand read as the renderer reads it: a number, a real
+/// taken toward zero (`0.0` is 0, `2.5` is 2). 0 and 4 fill, 1 and 5 stroke, 2 and 6 both; any
+/// other mode, or an operand that isn't a number, isn't known to paint.
+fn shown_mode(op: &pdfcraft_content::Op) -> u8 {
     let mode = match op.back(0) {
         Some(Object::Int(n)) => *n,
         // `as` takes a real toward zero, as the renderer's does; reals here are finite.
         Some(Object::Real(r)) if r.is_finite() => *r as i64,
-        _ => return false,
+        _ => return 0,
     };
-    matches!(mode, 0..=2 | 4..=6)
+    match mode {
+        0 | 4 => FILLS,
+        1 | 5 => STROKES,
+        2 | 6 => FILLS | STROKES,
+        _ => 0,
+    }
 }
 
 /// Whether `m` (a matrix's six numbers) is finite and invertible: it doesn't collapse what it
@@ -259,8 +279,8 @@ enum Event {
     Paint,
     /// An operator that shows text with something in it.
     Show,
-    /// `Tr`: whether its mode shows text.
-    Mode(bool),
+    /// `Tr`: what its mode paints ([`Ink::mode`]).
+    Mode(u8),
     /// `cm`: whether its matrix is invertible.
     Concat(bool),
     /// `BT`, which starts the text matrix afresh.
@@ -609,14 +629,19 @@ impl LookCheck {
             // can't be found, leaves the size unknown until the next `Tf`.
             Event::State(name) => {
                 walk.reads_page |= scope.resources_from_page;
-                if let Some(sized) = self.resource(doc, scope.resources, Category::State, name.as_deref()) {
-                    walk.ink.size = sized;
+                let told = self.resource(doc, scope.resources, Category::State, name.as_deref());
+                let ink = &mut walk.ink;
+                for (slot, set) in
+                    [(&mut ink.size, told.size), (&mut ink.fill, told.fill), (&mut ink.stroke, told.stroke), (&mut ink.blend, told.blend)]
+                {
+                    if let Some(set) = set {
+                        *slot = set;
+                    }
                 }
             }
             Event::Mark(optional, name) => {
                 walk.reads_page |= name.is_some() && scope.properties_from_page;
-                let optional =
-                    optional || (name.is_some() && self.resource(doc, scope.properties, Category::Properties, name.as_deref()) != Some(true));
+                let optional = optional || (name.is_some() && !self.resource(doc, scope.properties, Category::Properties, name.as_deref()).plain);
                 if walk.marks.len() < LOOK_SAVES {
                     walk.marks.push(optional);
                 } else {
@@ -631,7 +656,7 @@ impl LookCheck {
             Event::Save if walk.saves.len() < LOOK_SAVES => walk.saves.push((walk.ink, walk.text_matrix)),
             Event::Save => {
                 walk.unsaved = walk.unsaved.saturating_add(1);
-                walk.ink.mode = false;
+                walk.ink.mode = 0;
             }
             // A `Q` for an unsaved `q` brings back a state not followed: nothing of it is known for
             // the rest of the look. One without a `q` does nothing.
@@ -672,25 +697,25 @@ impl LookCheck {
     /// or one not found, leaves the size unknown); properties that aren't an optional content
     /// group or membership (found or not: a name that isn't one marks nothing). Read where they
     /// are (direct dictionaries borrowed, references followed) and kept by owner and name.
-    fn resource(&mut self, doc: &Document, resources: Option<(&Dict, ObjRef)>, category: Category, name: Option<&[u8]>) -> Option<bool> {
-        let Some(name) = name else { return (category == Category::Properties).then_some(true) };
+    fn resource(&mut self, doc: &Document, resources: Option<(&Dict, ObjRef)>, category: Category, name: Option<&[u8]>) -> Told {
+        let Some(name) = name else {
+            return if category == Category::Properties { Told { plain: true, ..Told::default() } } else { Told::unknown() };
+        };
         let key = (resources.map(|(_, owner)| owner), category, name.to_vec());
         if let Some(&known) = self.resources.get(&key) {
             return known;
         }
         #[cfg(test)]
         RESOURCE_READS.with(|c| c.set(c.get().saturating_add(1)));
-        let read = |d: Option<&Dict>| d.map(|d| (if hides(d) { Some(Some(false)) } else { font_size(doc, d) }, optional_group(d)));
+        let read = |d: Option<&Dict>| d.map(|d| (font_size(doc, d), alpha(d), optional_group(d)));
         let found = resources.and_then(|(r, _)| entry(doc, r, category.key(), |c| c.and_then(|c| entry(doc, c, name, read))));
-        let plain = match category {
+        let plain = match (category, found) {
             // No `/Font`: the size stays as it was. One as the renderer reads it (`[font size]`):
-            // whether its size isn't zero. One it can't read, or a state not found: unknown.
-            Category::State => match found {
-                Some((None, _)) => None,
-                Some((Some(sized), _)) => sized,
-                None => Some(false),
-            },
-            Category::Properties => Some(!found.is_some_and(|(_, optional)| optional)),
+            // whether its size isn't zero. One it can't read: unknown.
+            (Category::State, Some((size, (fill, stroke, blend), _))) => Told { size: size.and_then(|s| s), fill, stroke, blend, plain: false },
+            // A state not found: nothing of the text is known after it.
+            (Category::State, None) => Told::unknown(),
+            (Category::Properties, found) => Told { plain: !found.is_some_and(|(.., optional)| optional), ..Told::default() },
         };
         if let Some(total) = self.resource_bytes.checked_add(name.len()).filter(|t| *t <= self.resource_cap) {
             self.resource_bytes = total;
@@ -757,16 +782,39 @@ fn font_size(doc: &Document, state: &Dict) -> Option<Option<bool>> {
     Some(Some(size.is_some_and(|n| n.is_finite() && n != 0.0)))
 }
 
-/// Whether graphics state `d` may make text invisible in a way this check doesn't follow: an
-/// opacity (`/ca`, `/CA`), a soft mask or a blend mode that may hide it. Text drawn after it isn't
-/// known to show.
-fn hides(d: &Dict) -> bool {
-    // An opacity other than 1 (or one that isn't a number), a soft mask other than /None, a blend
-    // mode other than /Normal (or /Compatible).
-    let opacity = |k: &[u8]| d.get(k).is_some_and(|o| o.as_f64() != Some(1.0));
-    let mask = d.get(b"SMask").is_some_and(|o| o.as_name() != Some(b"None".as_slice()));
-    let blend = d.get(b"BM").is_some_and(|o| !matches!(o.as_name(), Some(b"Normal" | b"Compatible")));
-    opacity(b"ca") || opacity(b"CA") || mask || blend
+/// What graphics state `d` sets of the fill opacity (`/ca`), the stroke opacity (`/CA`) and the
+/// blend (soft mask, blend mode): `None` for what it doesn't set, else whether text still shows.
+fn alpha(d: &Dict) -> (Option<bool>, Option<bool>, Option<bool>) {
+    // Full only at 1; a value that isn't a number isn't known to be. A soft mask other than /None
+    // or a blend mode other than /Normal (or /Compatible) may hide it.
+    let opacity = |k: &[u8]| d.get(k).map(|o| o.as_f64() == Some(1.0));
+    let mask = d.get(b"SMask").map(|o| o.as_name() == Some(b"None".as_slice()));
+    let mode = d.get(b"BM").map(|o| matches!(o.as_name(), Some(b"Normal" | b"Compatible")));
+    let blend = match (mask, mode) {
+        (None, None) => None,
+        (a, b) => Some(a.unwrap_or(true) && b.unwrap_or(true)),
+    };
+    (opacity(b"ca"), opacity(b"CA"), blend)
+}
+
+/// What a named graphics state or marked-content properties tell the check: for a graphics state,
+/// what it sets of the font size, the fill and stroke opacity and the blend (`None`: leaves it as
+/// it was; `Some(known)`: whether it is known to let text show); for properties, whether they are
+/// plain (mark no optional content).
+#[derive(Clone, Copy, Debug, Default)]
+struct Told {
+    size: Option<bool>,
+    fill: Option<bool>,
+    stroke: Option<bool>,
+    blend: Option<bool>,
+    plain: bool,
+}
+
+impl Told {
+    /// Everything unknown: a graphics state that can't be found.
+    fn unknown() -> Told {
+        Told { size: Some(false), fill: Some(false), stroke: Some(false), blend: Some(false), plain: false }
+    }
 }
 
 /// The kinds of named resources a look's check reads.
@@ -840,6 +888,16 @@ fn renderer_box(doc: &Document, dict: &Dict) -> Option<[f64; 4]> {
     b.iter().all(|v| v.is_finite()).then_some(b)
 }
 
+/// Whether the renderer's `f32` box (which it clips form `dict` to) agrees with the box the file
+/// stores: it has width and height, and its origin and sides are within 0.1% of the box's size of
+/// the stored ones. Where it doesn't, a bake by the stored box isn't what the viewer shows.
+fn renderer_agrees(doc: &Document, dict: &Dict) -> bool {
+    let (Some(b), Some(shown)) = (numbers::<4>(doc, dict, b"BBox"), renderer_box(doc, dict)) else { return false };
+    let size = (b[2] - b[0]).abs().max((b[3] - b[1]).abs());
+    let wide = (shown[2] - shown[0]).abs() > 0.0 && (shown[3] - shown[1]).abs() > 0.0;
+    wide && size > 0.0 && b.iter().zip(shown).all(|(file, kept)| (file - kept).abs() <= 1e-3 * size)
+}
+
 /// Form `dict`'s `/Matrix` as the renderer reads it: six numbers, or none (the identity).
 fn form_matrix(doc: &Document, dict: &Dict) -> [f64; 6] {
     numbers::<6>(doc, dict, b"Matrix").unwrap_or([1.0, 0.0, 0.0, 1.0, 0.0, 0.0])
@@ -849,15 +907,10 @@ fn form_matrix(doc: &Document, dict: &Dict) -> [f64; 6] {
 /// 8.1 step 1), as a widget's look is placed: the `/BBox` must be four numbers, and the box finite
 /// with width and height. Whether the whole placement collapses is [`placement`]'s to say.
 fn form_box(doc: &Document, dict: &Dict) -> Option<[f64; 4]> {
-    // Placed by the box the file stores, so any reader draws the baked look as the file says; the
-    // renderer clips to the same box as f32, which must agree with it (origin and sides within
-    // 0.1% of its size), or what is baked isn't what the viewer shows and the look isn't placed.
+    // Placed by the box the file stores, so any reader draws the baked look as the file says.
+    // Whether the viewer shows it the same is [`renderer_agrees`]'s to say, for a flatten that can
+    // refuse.
     let b = numbers::<4>(doc, dict, b"BBox")?;
-    let shown = renderer_box(doc, dict)?;
-    let size = (b[2] - b[0]).abs().max((b[3] - b[1]).abs());
-    if !(size > 0.0 && b.iter().zip(shown).all(|(file, kept)| (file - kept).abs() <= 1e-3 * size)) {
-        return None;
-    }
     let m = form_matrix(doc, dict);
     let pts = [(b[0], b[1]), (b[2], b[1]), (b[0], b[3]), (b[2], b[3])].map(|(x, y)| (m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]));
     let (x0, x1) = pts.iter().fold((f64::MAX, f64::MIN), |(a, b), p| (a.min(p.0), b.max(p.0)));
@@ -893,9 +946,9 @@ pub fn bake_paint(doc: &Document, widget: &Dict, page: Option<&pdfcraft_model::P
     if placement(doc, &stream.dict, [r[0].min(r[2]), r[1].min(r[3]), r[0].max(r[2]), r[1].max(r[3])]).is_none() {
         return LookPaint::Unknown;
     }
-    // Baked, it is placed by the file's box; whether it shows anything is the renderer's to say,
-    // which keeps the box as f32: sides that differ only beyond that show nothing.
-    if !renderer_box(doc, &stream.dict).is_some_and(|b| (b[2] - b[0]).abs() > 0.0 && (b[3] - b[1]).abs() > 0.0) {
+    // Baked, it is placed by the file's box; the renderer clips it to that box as f32, and the
+    // two must agree for what is baked to be what the viewer shows.
+    if !renderer_agrees(doc, &stream.dict) {
         return LookPaint::Unknown;
     }
     let resources = page.and_then(|p| p.dict.get(b"Resources").map(|o| (doc.resolve(o), p.obj)));

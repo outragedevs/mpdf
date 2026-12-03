@@ -1503,10 +1503,11 @@ fn a_form_that_looks_nothing_up_doesnt_depend_on_the_page() {
     }
 }
 
-/// A box whose sides differ only beyond `f32` isn't placed: the renderer clips the form to the
-/// box as f32, so what a bake by the file's numbers draws isn't what is shown.
+/// A box whose sides differ only beyond `f32` is still placed by the file's numbers (a flatten
+/// without a plan, as Remove Hidden Information runs it, bakes it as before), but a planned
+/// flatten doesn't count it as showing anything: the renderer clips it to the box as f32.
 #[test]
-fn a_box_narrow_only_at_f32_is_not_placed() {
+fn a_box_narrow_only_at_f32_is_placed_but_a_plan_refuses_it() {
     let objs = [
         "<< /Type /Catalog /Pages 2 0 R >>",
         "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
@@ -1517,34 +1518,43 @@ fn a_box_narrow_only_at_f32_is_not_placed() {
     let doc = build(&objs);
     let look = doc.get(ObjRef::new(4, 0));
     let Object::Stream(form) = &*look else { panic!("a stream") };
-    assert!(crate::flatten::placement(&doc, &form.dict, [10.0, 10.0, 20.0, 20.0]).is_none());
+    assert!(crate::flatten::placement(&doc, &form.dict, [10.0, 10.0, 20.0, 20.0]).is_some());
     let widget = doc.get(ObjRef::new(5, 0)).as_dict().cloned().unwrap();
     assert_eq!(crate::bake_paint(&doc, &widget, None, &mut crate::LookCheck::default()), crate::LookPaint::Unknown);
 }
 
 /// A look is placed by the box the file stores, so any reader draws the baked look as the file
-/// says, where the renderer's `f32` box (which it clips to) agrees with it within 0.1% of its
-/// size: an ordinary fractional box is placed; one far from the origin that `f32` widens by a
-/// quarter, or leaves without width, isn't.
+/// says. A planned flatten counts it as showing only where the renderer's `f32` box (which it
+/// clips to) agrees within 0.1% of its size: an ordinary fractional box does; one far from the
+/// origin that `f32` widens by a quarter, or leaves without width, doesn't, though a flatten
+/// without a plan still places it.
 #[test]
-fn a_look_is_placed_by_its_stored_box_where_f32_agrees() {
-    let placed = |bbox: &str| {
+fn a_look_is_placed_by_its_stored_box_and_shown_where_f32_agrees() {
+    let check = |bbox: &str| {
         let objs = [
             "<< /Type /Catalog /Pages 2 0 R >>",
             "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
             "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>",
-            &stream(&format!("/Type /XObject /Subtype /Form /BBox {bbox}"), ""),
+            &stream(&format!("/Type /XObject /Subtype /Form /BBox {bbox}"), "0 0 m 1 1 l S"),
+            "<< /Type /Annot /Subtype /Widget /Rect [0 0 20 10] /AP << /N 4 0 R >> >>",
         ];
         let doc = build(&objs);
         let look = doc.get(ObjRef::new(4, 0));
         let Object::Stream(form) = &*look else { panic!("a stream") };
-        crate::flatten::placement(&doc, &form.dict, [0.0, 0.0, 20.0, 10.0])
+        let placed = crate::flatten::placement(&doc, &form.dict, [0.0, 0.0, 20.0, 10.0]);
+        let widget = doc.get(ObjRef::new(5, 0)).as_dict().cloned().unwrap();
+        (placed, crate::bake_paint(&doc, &widget, None, &mut crate::LookCheck::default()))
     };
-    let m = placed("[100 0 100.1 10]").expect("an ordinary fractional box is placed");
+    let (m, paint) = check("[100 0 100.1 10]");
+    let m = m.expect("an ordinary fractional box is placed");
     assert!((m[0] - 20.0 / 0.1).abs() < 1e-6 * m[0].abs(), "the stored width: {m:?}");
     assert!((m[4] + 100.0 * m[0]).abs() < 1e-6 * m[4].abs(), "the stored origin: {m:?}");
-    assert_eq!(placed("[1000000 0 1000000.1 10]"), None, "f32 makes it 0.125 wide");
-    assert_eq!(placed("[100000000 0 100000001 10]"), None, "f32 leaves it no width");
+    assert_eq!(paint, crate::LookPaint::Paints { text: Some(false) });
+    for bbox in ["[1000000 0 1000000.1 10]", "[100000000 0 100000001 10]"] {
+        let (placed, paint) = check(bbox);
+        assert!(placed.is_some(), "{bbox}: a flatten without a plan places it");
+        assert_eq!(paint, crate::LookPaint::Unknown, "{bbox}: f32 disagrees");
+    }
 }
 
 /// Following a kept reading again is charged for the names it looks up as well as its events:
@@ -1775,7 +1785,7 @@ fn a_graphics_state_sets_the_font_size_as_the_renderer_reads_it() {
             "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
             "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>",
             &stream(
-                "/Type /XObject /Subtype /Form /BBox [0 0 10 10] /Resources << /ExtGState << /G1 << /Font [6 0 R 12] >> /G2 << /CA 1 >> /G3 << /Font [6 0 R 0] >> /G4 << /Font [6 0 R] >> /G5 << /ca 0 >> /G6 << /SMask << /S /Alpha >> >> /G7 << /BM /Multiply >> /G8 << /ca 1 /BM /Normal /SMask /None >> >> >>",
+                "/Type /XObject /Subtype /Form /BBox [0 0 10 10] /Resources << /ExtGState << /G1 << /Font [6 0 R 12] >> /G2 << /CA 1 >> /G3 << /Font [6 0 R 0] >> /G4 << /Font [6 0 R] >> /G5 << /ca 0 >> /G6 << /SMask << /S /Alpha >> >> /G7 << /BM /Multiply >> /G8 << /ca 1 /BM /Normal /SMask /None >> /G10 << /CA 0 >> >> >>",
                 content,
             ),
             "<< /Type /Annot /Subtype /Widget /Rect [10 10 20 20] /AP << /N 4 0 R >> >>",
@@ -1801,6 +1811,12 @@ fn a_graphics_state_sets_the_font_size_as_the_renderer_reads_it() {
         ("BT /F1 10 Tf /G6 gs (Ada) Tj ET", unsure),
         ("BT /F1 10 Tf /G7 gs (Ada) Tj ET", unsure),
         ("BT /F1 10 Tf /G8 gs (Ada) Tj ET", text),
+        // Opacity goes with what the mode paints: a clear stroke hides stroked text, not filled.
+        ("BT /F1 10 Tf /G10 gs (Ada) Tj ET", text),
+        ("BT /F1 10 Tf /G10 gs 1 Tr (Ada) Tj ET", unsure),
+        ("BT /F1 10 Tf /G10 gs 2 Tr (Ada) Tj ET", text),
+        // A size set after a clear fill doesn't bring it back.
+        ("BT /G5 gs /F1 10 Tf (Ada) Tj ET", unsure),
     ] {
         assert_eq!(paint_of(content), paint, "{content}");
     }
