@@ -47,15 +47,20 @@ impl Session {
         let Some(kind) = source_kind(name, bytes) else {
             return Err(EditError::Unconvertible(name.to_string()));
         };
+        Ok((kind, self.convert_as(name, bytes, kind)?))
+    }
+
+    /// [`Self::convert_to_pdf`] for a file the caller already classified as `kind` (with
+    /// [`source_kind`], off the interface thread): converted without being classified again.
+    pub fn convert_as(&self, name: &str, bytes: &Arc<Vec<u8>>, kind: SourceKind) -> Result<Arc<Vec<u8>>, EditError> {
         let title = name.rsplit_once('.').map_or(name, |(s, _)| s);
         // Image decoders read untrusted bytes: a panic in one must not take the app down.
-        let created = guard(|| match kind {
+        guard(|| match kind {
             SourceKind::Pdf => open_source(name, bytes).map(|_| bytes.clone()),
             SourceKind::Image => self.create_from_images(&[(name.to_string(), bytes.to_vec())]),
             SourceKind::Text => self.create_from_text(title, &decode_text(bytes)),
         })
-        .map_err(|_| EditError::Source(format!("{name}: the file could not be read")))?;
-        Ok((kind, created?))
+        .map_err(|_| EditError::Source(format!("{name}: the file could not be read")))?
     }
 
     /// A file for Insert Pages into `dest`, as PDF bytes and its page count: an image or text

@@ -19,8 +19,15 @@ pub(crate) enum Input {
 }
 
 pub(crate) enum ResultKind {
-    Conversion(Arc<Vec<u8>>),
-    Prepared { bytes: Arc<Vec<u8>>, result: Box<Result<PreparedDocument, OpenError>> },
+    /// An image or text file Create converts, as the worker classified it.
+    Conversion(Arc<Vec<u8>>, pdfcraft_engine::SourceKind),
+    /// A format mPDF removed, as the worker classified it: refused without reading it again (telling
+    /// a removed image from a PDF may parse the whole file, which the interface thread must not).
+    Removed(pdfcraft_engine::RemovedFormat),
+    Prepared {
+        bytes: Arc<Vec<u8>>,
+        result: Box<Result<PreparedDocument, OpenError>>,
+    },
     ReadFailed(String),
     RemoteFailed(String),
     RecoveryFailed(String),
@@ -213,11 +220,17 @@ fn prepare(job: Job) -> ResultKind {
         },
         Input::Bytes(bytes) => bytes.clone(),
     };
+    // Classified once, here: the interface thread acts on the answer and never reads the bytes
+    // again to decide what they are.
     match pdfcraft_engine::source_kind(&job.name, &bytes) {
-        Some(SourceKind::Image | SourceKind::Text) => return ResultKind::Conversion(bytes),
-        // A format mPDF removed: `open_converted` refuses it as Insert and Combine do.
-        None if pdfcraft_engine::removed_format(&job.name, &bytes) => return ResultKind::Conversion(bytes),
-        Some(SourceKind::Pdf) | None => {}
+        Some(kind @ (SourceKind::Image | SourceKind::Text)) => return ResultKind::Conversion(bytes, kind),
+        Some(SourceKind::Pdf) => {}
+        // A format mPDF removed is refused as Insert and Combine refuse it.
+        None => {
+            if let Some(removed) = pdfcraft_engine::removed_format_kind(&job.name, &bytes) {
+                return ResultKind::Removed(removed);
+            }
+        }
     }
     let result = job.context.prepare_open(job.name, job.path, bytes.clone(), job.password.as_deref().map(String::as_str));
     ResultKind::Prepared { bytes, result: Box::new(result) }

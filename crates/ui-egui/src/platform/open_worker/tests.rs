@@ -1043,6 +1043,32 @@ fn file_open_asks_the_password_of_a_protected_pdf_that_starts_like_a_gif() {
     assert_eq!(app.views.len(), 1, "the right password opens it");
 }
 
+/// The worker classifies a file once and hands the interface its answer: an image or text file
+/// as such, and a format mPDF removed (a GIF with "%PDF-" in a comment, which only opening tells
+/// from a PDF, and a Word file) as removed, naming which, so the interface thread never reads
+/// those bytes again to decide what they are.
+#[test]
+#[allow(clippy::expect_used, clippy::panic)]
+fn the_worker_classifies_once_and_names_a_removed_format() {
+    let worker = open_worker::OpenWorker::new(None).expect("worker");
+    let context = pdfcraft_engine::Session::new().open_context();
+    let mut gif = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff!\xfe\x0e%PDF-1.7 note\x00".to_vec();
+    gif.extend_from_slice(b",\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02D\x01\x00;");
+    for (token, name, bytes, expected) in [
+        (1, "seal.pdf", gif, Some(pdfcraft_engine::RemovedFormat::Image)),
+        (2, "Report.docx", b"PK\x03\x04 not really a package".to_vec(), Some(pdfcraft_engine::RemovedFormat::Office)),
+        (3, "notes.txt", b"plain words".to_vec(), None),
+    ] {
+        let reply = worker.submit(token, context.clone(), name.into(), None, None, open_worker::Input::Bytes(Arc::new(bytes))).expect("submit");
+        let kind = reply.recv_timeout(Duration::from_secs(10)).expect("an answer").kind;
+        match (kind, expected) {
+            (open_worker::ResultKind::Removed(format), Some(expected)) => assert_eq!(format, expected, "{name}"),
+            (open_worker::ResultKind::Conversion(_, kind), None) => assert_eq!(kind, pdfcraft_engine::SourceKind::Text, "{name}"),
+            _ => panic!("{name}: not classified as expected"),
+        }
+    }
+}
+
 /// File ▸ Open of a format mPDF removed (a Word file, a GIF) says the type can't be converted, as
 /// Insert and Combine do, rather than that it is a broken PDF; a file with a PDF header still
 /// goes to the PDF reader whatever its name.
@@ -1053,6 +1079,7 @@ fn file_open_refuses_removed_formats_as_unconvertible() {
         ("word", "docx", b"PK\x03\x04 not really a package".to_vec(), true),
         ("gif", "gif", b"GIF89a\x01\x00\x01\x00".to_vec(), true),
         ("gif-as-text", "txt", b"GIF87a\x01\x00\x01\x00".to_vec(), true),
+        ("gif-with-a-pdf-comment", "pdf", b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff!\xfe\x0e%PDF-1.7 note\x00;".to_vec(), true),
         ("pdf-as-word", "docx", b"%PDF-1.7\nnot a PDF object graph".to_vec(), false),
     ] {
         let mut harness = tool_open_harness();

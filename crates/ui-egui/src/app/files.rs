@@ -240,15 +240,20 @@ impl PdfCraftApp {
             open_worker::ResultKind::Failed(reason) => {
                 self.notify_fmt("Couldn't open {name}: {reason}", &[("name", &pending.name), ("reason", &reason)]);
             }
-            open_worker::ResultKind::Conversion(bytes) => match self.open_converted(&pending.name, &bytes) {
-                Some(Ok(())) => {
+            open_worker::ResultKind::Conversion(bytes, kind) => match self.open_converted_as(&pending.name, &bytes, kind) {
+                Ok(()) => {
                     if let Some(command) = pending.then {
                         self.execute(command);
                     }
                 }
-                Some(Err(error)) => self.notify_fmt("Couldn't open {name}: {e}", &[("name", &pending.name), ("e", &error)]),
-                None => {}
+                Err(error) => self.notify_fmt("Couldn't open {name}: {e}", &[("name", &pending.name), ("e", &error)]),
             },
+            // Refused as `open_converted` refuses it, from the worker's answer alone.
+            open_worker::ResultKind::Removed(format) => {
+                // The format alone: a file name is the user's, and stays out of the log.
+                log::info!("an opened file was refused as a removed format ({format:?})");
+                self.notify_fmt("Couldn't open {name}: {e}", &[("name", &pending.name), ("e", crate::app::unconvertible_reason())]);
+            }
             open_worker::ResultKind::Prepared { bytes, result } => match *result {
                 Ok(prepared) => match self.finish_open(&pending.name, pending.path.clone(), bytes.len(), prepared, pending.activate) {
                     Ok(id) => {

@@ -106,6 +106,13 @@ impl PdfCraftApp {
         Some(self.open_converted_pdf(name, created.map_err(|e| crate::app::edit_error_text(&e))))
     }
 
+    /// [`Self::open_converted`] for a file already classified as an image or text file (by the
+    /// open worker): converted without being classified again.
+    pub(crate) fn open_converted_as(&mut self, name: &str, bytes: &Arc<Vec<u8>>, kind: pdfcraft_engine::SourceKind) -> Result<(), String> {
+        let created = self.session.convert_as(name, bytes, kind).map_err(|e| crate::app::edit_error_text(&e));
+        self.open_converted_pdf(name, created)
+    }
+
     /// Open `created`, the PDF converted from the file `name`, as a new, unsaved tab named after
     /// it (`Report.docx` → `Report.pdf`).
     pub(crate) fn open_converted_pdf(&mut self, name: &str, created: Result<Arc<Vec<u8>>, String>) -> Result<(), String> {

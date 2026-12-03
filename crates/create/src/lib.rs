@@ -836,16 +836,31 @@ const REMOVED_OFFICE_EXTENSIONS: &[&str] = &[
 /// [`removed_image`]; an Office file with a PDF header is never one, so a PDF goes to the PDF
 /// reader whatever its name. Recognition only: nothing is decoded.
 pub fn removed_format(name: &str, bytes: &std::sync::Arc<Vec<u8>>) -> bool {
+    removed_format_kind(name, bytes).is_some()
+}
+
+/// Which removed format a file is ([`removed_format`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RemovedFormat {
+    /// A GIF, PCX or JPEG 2000 image.
+    Image,
+    /// An Office document mPDF no longer converts.
+    Office,
+}
+
+/// [`removed_format`], naming the format: so a caller that classified a file once (the open
+/// worker, off the interface thread) can say why it is refused without reading it again.
+pub fn removed_format_kind(name: &str, bytes: &std::sync::Arc<Vec<u8>>) -> Option<RemovedFormat> {
     if removed_image(bytes) {
-        return true;
+        return Some(RemovedFormat::Image);
     }
     if has_pdf_header(bytes) {
-        return false;
+        return None;
     }
     let office_name = name.rsplit_once('.').is_some_and(|(_, ext)| REMOVED_OFFICE_EXTENSIONS.iter().any(|e| ext.eq_ignore_ascii_case(e)));
     let office_bytes =
         bytes.starts_with(&[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]) || bytes.starts_with(b"PK\x03\x04") || bytes.starts_with(b"{\\rtf");
-    office_name && office_bytes
+    (office_name && office_bytes).then_some(RemovedFormat::Office)
 }
 
 /// Whether `bytes` named `name` is a PDF, an image Create can embed or plain text (a `.txt` or
