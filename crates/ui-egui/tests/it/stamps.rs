@@ -231,6 +231,13 @@ fn a_saved_stamp_of_a_removed_image_format_is_listed_but_cannot_be_chosen() {
     again.restore(&h.state().persist());
     assert_eq!(again.custom_stamps[1].data.as_slice(), gif.as_slice(), "saved back unchanged");
     assert!(again.custom_stamps[1].unavailable() && !again.custom_stamps[0].unavailable());
+    // "%PDF-" in a GIF's comment doesn't make it a PDF: it opens as none, so it is greyed too.
+    let mut commented = gif[..13].to_vec();
+    commented.extend_from_slice(b"!\xfe\x0e%PDF-1.7 note\x00");
+    commented.extend_from_slice(&gif[13..]);
+    let mut noted = again.custom_stamps[1].clone();
+    noted.data = std::sync::Arc::new(commented);
+    assert!(noted.unavailable(), "a GIF with a PDF header in a comment");
     h.run_steps(2);
 
     // The palette lists the built-in stamps first, so the window is tall enough for Custom.

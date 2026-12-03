@@ -4281,19 +4281,29 @@ fn removed_formats_are_recognised_without_decoding() {
     assert!(!removed_format("notes.txt", b"hello"));
 }
 
-/// A stored or picked file with a PDF header is a PDF, even when the bytes before the header
-/// look like a removed image: `removed_image` searches the same header the PDF reader does.
+/// A file with a removed image's signature is that image unless it opens as a PDF with a page:
+/// neither the signature nor a PDF header decides alone.
 #[test]
-fn removed_image_gives_a_pdf_header_priority() {
+fn removed_image_is_told_from_a_pdf_by_opening_it() {
     assert!(removed_image(b"GIF89a\x01\x00\x01\x00"));
     assert!(removed_image(&[0xFF, 0x4F, 0xFF, 0x51, 0]));
-    let mut pdf = b"GIF89a junk before the header\n".to_vec();
-    pdf.extend_from_slice(b"%PDF-1.7\n");
-    assert!(!removed_image(&pdf), "a PDF with leading junk");
+    // A GIF with "%PDF-" in a comment extension, well inside the header search: still a GIF.
+    let mut gif = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff!\xfe\x0e%PDF-1.7 note\x00".to_vec();
+    gif.extend_from_slice(b",\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02D\x01\x00;");
+    assert!(removed_image(&gif), "a %PDF- comment doesn't make a GIF a PDF");
+    assert!(removed_format("stamp.gif", &gif) && removed_format("stamp.pdf", &gif));
+    assert_eq!(source_kind("stamp.pdf", &gif), None);
+    // A header with junk around it but nothing a reader can open: still the image it starts as.
+    assert!(removed_image(b"GIF89a junk before the header\n%PDF-1.7\n"));
+    // A real PDF whose leading bytes look like a GIF: a PDF.
+    let mut pdf = b"GIF89a\n".to_vec();
+    pdf.extend_from_slice(&write_full(&blank(200.0, 100.0, 1).unwrap(), &SaveOptions::default()).unwrap());
+    assert!(!removed_image(&pdf), "a PDF with leading bytes like a GIF");
+    assert!(!removed_format("stamp.gif", &pdf));
     assert_eq!(source_kind("stamp.pdf", &pdf), Some(SourceKind::Pdf));
     // Past the header search, a GIF stays a GIF.
     let mut late = b"GIF89a".to_vec();
     late.resize(PDF_HEADER_SEARCH, b' ');
-    late.extend_from_slice(b"%PDF-1.7\n");
+    late.extend_from_slice(&write_full(&blank(200.0, 100.0, 1).unwrap(), &SaveOptions::default()).unwrap());
     assert!(removed_image(&late));
 }

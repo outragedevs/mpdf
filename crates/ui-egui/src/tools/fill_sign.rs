@@ -879,6 +879,7 @@ impl crate::PdfCraftApp {
                 return;
             }
             if app.refuse_removed_signature_image_file(&path) {
+                app.clear_signature_import();
                 return;
             }
             if scan {
@@ -890,6 +891,13 @@ impl crate::PdfCraftApp {
                 std::fs::File::open(path).map_err(pdfcraft_engine::signature_image::SignatureImageError::from).and_then(SignatureImage::read);
             app.use_signature_image(result.map_err(|e| e.to_string()));
         });
+    }
+
+    /// A refused replacement on the Image or Scan tab leaves nothing imported, so the previous
+    /// image is not accepted by mistake once the notice is gone.
+    fn clear_signature_import(&mut self) {
+        self.signature_draft.image = None;
+        self.signature_draft.scan = None;
     }
 
     fn use_signature_image(&mut self, result: Result<SignatureImage, String>) {
@@ -923,6 +931,7 @@ impl crate::PdfCraftApp {
         };
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         if bytes.as_ref().is_ok_and(|b| self.refuse_removed_signature_image(&name, b)) {
+            self.clear_signature_import();
             return Vec::new();
         }
         if scan {

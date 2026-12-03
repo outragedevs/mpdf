@@ -612,6 +612,14 @@ impl PdfCraftApp {
                 return;
             }
             if app.refuse_removed_signature_image_file(&path) {
+                // The refused replacement leaves no image chosen: the previous one is not signed
+                // with by mistake once the notice is gone; the name stands in, as shown.
+                if let Some(d) = app.sign_draft.as_mut() {
+                    d.image = None;
+                    if matches!(d.graphic, SignGraphic::Image(_)) {
+                        d.graphic = SignGraphic::Name;
+                    }
+                }
                 return;
             }
             // Scanned paper becomes transparent, as for Fill & Sign image signatures.
@@ -774,7 +782,7 @@ mod tests {
     use super::*;
 
     /// Sign ▸ Choose image… refuses a GIF (a format mPDF removed) by its bytes, whatever its
-    /// name, in the interface language, and keeps the dialog's graphic.
+    /// name, in the interface language, and leaves no image chosen: not the one chosen before.
     #[test]
     fn the_signing_graphic_refuses_a_removed_image_format() {
         let gif = scratch().join("seal.png");
@@ -783,12 +791,17 @@ mod tests {
         app.set_option("language", "en").unwrap();
         app.open_bytes("doc.pdf", None, include_bytes!("../../tests/data/form.pdf").to_vec()).unwrap();
         app.start_signing(0, Some([10.0, 10.0, 110.0, 60.0]), None, None);
+        let img = craft_image_codecs::Image::from_u8(12, 4, craft_image_codecs::ChannelLayout::Rgba, [20, 30, 40, 255].repeat(48)).unwrap();
+        let png = craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap();
+        let before = SignatureImage::from_bytes(&png).unwrap();
+        let d = app.sign_draft.as_mut().unwrap();
+        (d.image, d.graphic) = (Some(before.clone()), SignGraphic::Image(before));
         app.pick_override = Some(vec![gif.to_string_lossy().into_owned()]);
         app.pick_sign_graphic_image();
         app.process_picked();
         assert_eq!(app.toast.as_ref().map(|t| t.0.as_str()), Some("seal.png: use a PNG or JPEG image"));
         let d = app.sign_draft.as_ref().expect("still signing");
-        assert!(d.image.is_none() && !matches!(d.graphic, SignGraphic::Image(_)));
+        assert!(d.image.is_none() && d.graphic == SignGraphic::Name, "the image chosen before is gone");
     }
 
     /// A fresh folder per call: tests run in parallel.

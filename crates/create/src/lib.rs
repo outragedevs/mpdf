@@ -794,12 +794,26 @@ fn has_pdf_header(bytes: &[u8]) -> bool {
     bytes.get(..bytes.len().min(PDF_HEADER_SEARCH)).unwrap_or_default().windows(5).any(|w| w == b"%PDF-")
 }
 
-/// Whether `bytes` are a GIF, PCX or JPEG 2000 image, by signature alone: what a custom stamp
-/// saved before those formats were removed can still hold. A file with a PDF header is never
-/// one, whatever comes before the header, as in [`removed_format`]. Recognition only: nothing is
-/// decoded.
+/// Whether `bytes` open as a PDF with a page, as a PDF mark or stamp is opened to be placed
+/// (`pdfcraft_cos::Document::open`, then its first page): a header alone is no proof, since an
+/// image can carry `%PDF-` in a comment. The open is lenient and returns errors, never panics.
+fn opens_as_pdf(bytes: &[u8]) -> bool {
+    // The open is a last-resort guard away from a panic too: these bytes come from strangers.
+    has_pdf_header(bytes)
+        && std::panic::catch_unwind(|| {
+            Document::open(std::sync::Arc::new(bytes.to_vec())).is_ok_and(|doc| pdfcraft_model::page_at(&doc, 0).is_some())
+        })
+        .unwrap_or(false)
+}
+
+/// Whether `bytes` are a GIF, PCX or JPEG 2000 image: they start with the signature of one, and
+/// they do not open as a PDF. What a custom stamp saved before those formats were removed can
+/// still hold. Neither the signature nor a PDF header decides alone: a PDF with bytes like a
+/// GIF's before its header is a PDF, and a GIF with `%PDF-` in a comment is a GIF. Nothing is
+/// decoded; only a file with such a signature is opened, to tell. Placing a stamp, the pickers
+/// and the greyed library entries all use this one test.
 pub fn removed_image(bytes: &[u8]) -> bool {
-    !has_pdf_header(bytes) && is_removed_image(bytes)
+    is_removed_image(bytes) && !opens_as_pdf(bytes)
 }
 
 /// Extensions of the Office documents mPDF no longer converts (why/removed-features.md).
@@ -810,29 +824,34 @@ const REMOVED_OFFICE_EXTENSIONS: &[&str] = &[
 
 /// Whether `bytes` named `name` is a file of a format mPDF removed: a GIF, PCX or JPEG 2000
 /// image by its signature, or an Office document (an Office extension, and bytes that start
-/// like one: an OLE compound file, a ZIP package or RTF). A file with a PDF header is never one,
-/// so a PDF goes to the PDF reader whatever its name. Recognition only: nothing is decoded.
+/// like one: an OLE compound file, a ZIP package or RTF). An image is told from a PDF as in
+/// [`removed_image`]; an Office file with a PDF header is never one, so a PDF goes to the PDF
+/// reader whatever its name. Recognition only: nothing is decoded.
 pub fn removed_format(name: &str, bytes: &[u8]) -> bool {
+    if removed_image(bytes) {
+        return true;
+    }
     if has_pdf_header(bytes) {
         return false;
     }
     let office_name = name.rsplit_once('.').is_some_and(|(_, ext)| REMOVED_OFFICE_EXTENSIONS.iter().any(|e| ext.eq_ignore_ascii_case(e)));
     let office_bytes =
         bytes.starts_with(&[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]) || bytes.starts_with(b"PK\x03\x04") || bytes.starts_with(b"{\\rtf");
-    is_removed_image(bytes) || (office_name && office_bytes)
+    office_name && office_bytes
 }
 
 /// Whether `bytes` named `name` is a PDF, an image Create can embed or plain text (a `.txt` or
 /// `.text` file). `None` for anything else.
 pub fn source_kind(name: &str, bytes: &[u8]) -> Option<SourceKind> {
+    // A removed image is told from a PDF by opening it, as everywhere else.
+    if removed_image(bytes) {
+        return None;
+    }
     if has_pdf_header(bytes) {
         return Some(SourceKind::Pdf);
     }
     if is_image(bytes) {
         return Some(SourceKind::Image);
-    }
-    if is_removed_image(bytes) {
-        return None;
     }
     let lower = name.to_ascii_lowercase();
     (lower.ends_with(".txt") || lower.ends_with(".text")).then_some(SourceKind::Text)

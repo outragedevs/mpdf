@@ -4,7 +4,7 @@
 //! covered in create.rs, editing.rs and the open worker's tests.
 
 use egui_kittest::Harness;
-use egui_kittest::kittest::Queryable;
+use egui_kittest::kittest::{NodeT, Queryable};
 use pdfcraft_ui_egui::PdfCraftApp;
 
 /// A one-pixel GIF.
@@ -80,7 +80,8 @@ fn a_new_custom_stamp_refuses_a_removed_format() {
     assert!(h.state().custom_stamps.is_empty());
 }
 
-/// Watermark, background and header & footer ▸ Browse… keep no file the marks can't use.
+/// Watermark, background and header & footer ▸ Browse… keep no file the marks can't use: a
+/// refused replacement leaves no file at all, not the one chosen before, and OK waits for one.
 #[test]
 fn a_watermark_file_refuses_a_removed_format() {
     let mut h = harness();
@@ -89,11 +90,19 @@ fn a_watermark_file_refuses_a_removed_format() {
     crate::support::outside_menus(&h, "File").click();
     h.run_steps(2);
     let gif = gif_named("logo.jpg");
+    let letterhead = gif.with_file_name("letterhead.pdf");
+    std::fs::write(&letterhead, include_bytes!("../data/form.pdf")).unwrap();
+    h.state_mut().pick_override = Some(vec![letterhead.to_string_lossy().into_owned()]);
+    h.get_by_label("Browse…").click();
+    h.run_steps(3);
+    assert_eq!(h.state().marks_draft.file.as_ref().map(|f| f.0.as_str()), Some("letterhead.pdf"));
+    assert!(!h.get_by_role_and_label(egui::accesskit::Role::Button, "OK").accesskit_node().is_disabled());
     h.state_mut().pick_override = Some(vec![gif.to_string_lossy().into_owned()]);
     h.get_by_label("Browse…").click();
     h.run_steps(3);
     assert_eq!(toast(&h), refusal("logo.jpg"));
-    assert!(h.state().marks_draft.file.is_none());
+    assert!(h.state().marks_draft.file.is_none(), "the letterhead chosen before is gone");
+    assert!(h.get_by_role_and_label(egui::accesskit::Role::Button, "OK").accesskit_node().is_disabled());
 }
 
 /// A file dropped on the window, as the windowing layer hands it over.
@@ -109,8 +118,16 @@ impl egui::DroppedFile for Dropped {
     }
 }
 
+/// A signature image, as an earlier import left it on the pad.
+fn imported() -> pdfcraft_engine::SignatureImage {
+    let img = craft_image_codecs::Image::from_u8(12, 4, craft_image_codecs::ChannelLayout::Rgba, [20, 30, 40, 255].repeat(48)).unwrap();
+    let png = craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap();
+    pdfcraft_engine::SignatureImage::from_bytes(&png).unwrap()
+}
+
 /// The signature pad's Image and Scan tabs, picked or dropped, refuse a GIF in words, not with
-/// the decoder's English, naming the two formats a signature image can be.
+/// the decoder's English, naming the two formats a signature image can be, and leave nothing
+/// imported: not the image imported before.
 #[test]
 fn the_signature_pad_refuses_a_removed_format() {
     let mut h = harness();
@@ -120,11 +137,14 @@ fn the_signature_pad_refuses_a_removed_format() {
         h.get_by_label(tab).click();
         h.run_steps(2);
         let gif = gif_named("signature.png");
+        h.state_mut().signature_draft.image = Some(imported());
         h.state_mut().pick_override = Some(vec![gif.to_string_lossy().into_owned()]);
         h.get_by_label(if tab == "Image" { "Browse…" } else { "Choose photo…" }).click();
         h.run_steps(3);
         assert_eq!(toast(&h), "signature.png: use a PNG or JPEG image", "{tab}: picked");
+        assert!(h.state().signature_draft.image.is_none(), "{tab}: the earlier image is gone after a pick");
         h.state_mut().toast = None;
+        h.state_mut().signature_draft.image = Some(imported());
         h.input_mut().dropped_files.push(std::sync::Arc::new(Dropped("dropped.png".into(), GIF.to_vec())));
         h.run_steps(3);
         assert_eq!(toast(&h), "dropped.png: use a PNG or JPEG image", "{tab}: dropped");

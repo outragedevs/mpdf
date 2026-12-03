@@ -796,9 +796,12 @@ pub(crate) fn body(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: &Tokens, kind: M
                 return;
             }
             let file = std::fs::read(&p).ok().map(|b| (p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), b));
+            // A refused replacement leaves no file chosen, as a file that can't be read does: the
+            // previous one is not applied by mistake once the notice is gone (OK waits for a file).
             if let Some((name, bytes)) = &file
                 && app.refuse_removed_image(name, bytes)
             {
+                app.marks_draft.file = None;
                 return;
             }
             app.marks_draft.file = file.map(|(name, bytes)| (name, std::sync::Arc::new(bytes)));
