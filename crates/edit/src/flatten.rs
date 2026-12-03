@@ -118,7 +118,9 @@ pub struct LookCheck {
     ops: usize,
     /// What each look paints, by the look and, for one without `/Resources` of its own, the
     /// object whose resources it then uses: the same form may draw differently for two callers.
-    known: HashMap<(ObjRef, Option<ObjRef>), LookPaint>,
+    /// An answer the depth limit cut short keeps the depth it was read at (`Some`): read from
+    /// higher up, the forms it couldn't reach may be reachable.
+    known: HashMap<(ObjRef, Option<ObjRef>), (LookPaint, Option<usize>)>,
     /// The looks being read: a form drawing one of them again is a cycle.
     open: HashSet<ObjRef>,
 }
@@ -129,6 +131,21 @@ const LOOK_DEPTH: usize = 8;
 impl Default for LookCheck {
     fn default() -> Self {
         Self::within(LOOK_BYTES, LOOK_OPS)
+    }
+}
+
+/// What cut a look's reading short, so its answer holds only where the reading was made.
+#[derive(Clone, Copy, Default)]
+struct Cut {
+    /// The depth limit: from higher up the answer may be fuller.
+    depth: bool,
+    /// A form drawing one still being read: the answer depends on where the reading started.
+    cycle: bool,
+}
+
+impl Cut {
+    fn and(self, other: Cut) -> Cut {
+        Cut { depth: self.depth || other.depth, cycle: self.cycle || other.cycle }
     }
 }
 
@@ -144,16 +161,32 @@ impl LookCheck {
     /// in effect where it is drawn (`inherited`, with the object they belong to; for a widget's
     /// look, its page's). A form's text counts as the look's; an image paints, but whether it
     /// shows text isn't known; a form too deep, drawing itself, or not found isn't known.
-    fn paint(&mut self, doc: &Document, r: ObjRef, stream: &pdfcraft_cos::Stream, inherited: Option<(&Dict, ObjRef)>, depth: usize) -> LookPaint {
+    ///
+    /// An answer is kept for the next caller unless the reading was cut short by a form drawing
+    /// one still being read; one the depth limit cut short is reused only as deep or deeper.
+    fn paint(
+        &mut self,
+        doc: &Document,
+        r: ObjRef,
+        stream: &pdfcraft_cos::Stream,
+        inherited: Option<(&Dict, ObjRef)>,
+        depth: usize,
+    ) -> (LookPaint, Cut) {
         let own = stream.dict.get(b"Resources").map(|o| doc.resolve(o));
         let own = own.as_deref().and_then(Object::as_dict);
         let key = (r, if own.is_some() { None } else { inherited.map(|(_, owner)| owner) });
-        if let Some(&known) = self.known.get(&key) {
-            return known;
+        match self.known.get(&key) {
+            Some(&(known, None)) => return (known, Cut::default()),
+            Some(&(known, Some(at))) if depth >= at => return (known, Cut { depth: true, cycle: false }),
+            _ => {}
         }
-        if depth > LOOK_DEPTH || !self.open.insert(r) {
-            return LookPaint::Unknown;
+        if depth > LOOK_DEPTH {
+            return (LookPaint::Unknown, Cut { depth: true, cycle: false });
         }
+        if !self.open.insert(r) {
+            return (LookPaint::Unknown, Cut { depth: false, cycle: true });
+        }
+        let mut cut_by = Cut::default();
         let resources = own.map(|d| (d, r)).or(inherited);
         #[cfg(test)]
         LOOK_READS.with(|c| c.set(c.get().saturating_add(1)));
@@ -174,7 +207,9 @@ impl LookCheck {
                     };
                     self.ops = left;
                     if op.op.as_slice() == b"Do" {
-                        match self.drawn(doc, resources, op.last_name(), depth) {
+                        let (drawn, cut) = self.drawn(doc, resources, op.last_name(), depth);
+                        cut_by = cut_by.and(cut);
+                        match drawn {
                             LookPaint::Paints { text: Some(true) } => {
                                 paints = true;
                                 text = true;
@@ -207,20 +242,30 @@ impl LookCheck {
             }
         };
         self.open.remove(&r);
-        self.known.insert(key, paint);
-        paint
+        // Text found is found from anywhere; otherwise a cut answer holds only where it was read.
+        if matches!(paint, LookPaint::Paints { text: Some(true) }) {
+            cut_by = Cut::default();
+        }
+        if !cut_by.cycle {
+            self.known.insert(key, (paint, cut_by.depth.then_some(depth)));
+        }
+        (paint, cut_by)
     }
 
     /// What the XObject `name` of `resources` paints when a look draws it: a form, what it paints;
     /// an image paints, showing text or not, which isn't known; one not found isn't known.
-    fn drawn(&mut self, doc: &Document, resources: Option<(&Dict, ObjRef)>, name: Option<&[u8]>, depth: usize) -> LookPaint {
+    fn drawn(&mut self, doc: &Document, resources: Option<(&Dict, ObjRef)>, name: Option<&[u8]>, depth: usize) -> (LookPaint, Cut) {
         let xobjects = resources.and_then(|(r, _)| r.get(b"XObject")).map(|x| doc.resolve(x));
-        let Some(r) = name.and_then(|n| xobjects.as_deref().and_then(Object::as_dict)?.get(n)?.as_ref()) else { return LookPaint::Unknown };
+        let Some(r) = name.and_then(|n| xobjects.as_deref().and_then(Object::as_dict)?.get(n)?.as_ref()) else {
+            return (LookPaint::Unknown, Cut::default());
+        };
         let object = doc.get(r);
-        let Object::Stream(form) = &*object else { return LookPaint::Unknown };
-        match form.dict.name(b"Subtype") {
+        let Object::Stream(form) = &*object else { return (LookPaint::Unknown, Cut::default()) };
+        // The subtype as the renderer reads it, through a reference too.
+        let subtype = form.dict.get(b"Subtype").map(|o| doc.resolve(o));
+        match subtype.as_deref().and_then(Object::as_name) {
             Some(b"Form") => self.paint(doc, r, form, resources, depth.saturating_add(1)),
-            _ => LookPaint::Paints { text: None },
+            _ => (LookPaint::Paints { text: None }, Cut::default()),
         }
     }
 }
@@ -250,7 +295,7 @@ pub fn bake_paint(doc: &Document, widget: &Dict, page: Option<&pdfcraft_model::P
         Some(r) if placement(doc, &stream.dict, [r[0].min(r[2]), r[1].min(r[3]), r[0].max(r[2]), r[1].max(r[3])]).is_some() => {
             let resources = page.and_then(|p| p.dict.get(b"Resources").map(|o| (doc.resolve(o), p.obj)));
             let resources = resources.as_ref().and_then(|(d, owner)| d.as_dict().map(|d| (d, *owner)));
-            looks.paint(doc, ap, stream, resources, 0)
+            looks.paint(doc, ap, stream, resources, 0).0
         }
         _ => LookPaint::Empty,
     }

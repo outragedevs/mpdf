@@ -1071,6 +1071,80 @@ fn a_look_reads_the_forms_it_draws() {
     assert_eq!(paint_of("/Y Do", &[&text]), crate::LookPaint::Unknown, "a form not found");
 }
 
+/// A form the depth limit kept one widget's look from reading through is read again from a
+/// shallower start: another widget drawing it directly sees its text, whichever widget is checked
+/// first.
+#[test]
+fn a_look_cut_off_by_depth_is_read_again_from_higher_up() {
+    let form =
+        |next: usize| stream(&format!("/Type /XObject /Subtype /Form /BBox [0 0 10 10] /Resources << /XObject << /X {next} 0 R >> >>"), "/X Do");
+    // 6 is widget 4's look; 7 to 13 a chain of forms; 14 the shared form, 8 deep from 6; 15 its
+    // text, too deep from 6; 16 widget 5's look, drawing 14 directly.
+    let mut objs: Vec<String> = vec![
+        "<< /Type /Catalog /Pages 2 0 R >>".into(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>".into(),
+        "<< /Type /Annot /Subtype /Widget /Rect [10 10 20 20] /AP << /N 6 0 R >> >>".into(),
+        "<< /Type /Annot /Subtype /Widget /Rect [10 10 20 20] /AP << /N 16 0 R >> >>".into(),
+    ];
+    objs.extend((7..=15).map(form));
+    objs.push(stream("/Type /XObject /Subtype /Form /BBox [0 0 10 10]", "BT (Ada) Tj ET"));
+    objs.push(form(14));
+    let doc = build(&objs.iter().map(String::as_str).collect::<Vec<_>>());
+    let deep = doc.get(ObjRef::new(4, 0)).as_dict().cloned().unwrap();
+    let near = doc.get(ObjRef::new(5, 0)).as_dict().cloned().unwrap();
+    let text = crate::LookPaint::Paints { text: Some(true) };
+    assert_eq!(crate::bake_paint(&doc, &near, None, &mut crate::LookCheck::default()), text, "read alone");
+    let mut looks = crate::LookCheck::default();
+    assert_eq!(crate::bake_paint(&doc, &deep, None, &mut looks), crate::LookPaint::Unknown, "past the depth limit");
+    assert_eq!(crate::bake_paint(&doc, &near, None, &mut looks), text, "after the deep widget");
+    assert_eq!(crate::bake_paint(&doc, &deep, None, &mut looks), crate::LookPaint::Unknown, "the deep widget again");
+}
+
+/// What a form reads as when a form it draws draws it back depends on where the reading started,
+/// so that answer isn't kept: a widget drawing the inner form directly reads it whole, whichever
+/// widget is checked first.
+#[test]
+fn a_look_cut_off_by_a_cycle_is_read_again_from_its_own_start() {
+    // 6 is widget 4's look, drawing 7; 7 draws 8 and a line; 8 draws 7 back and is widget 5's look.
+    let objs = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>",
+        "<< /Type /Annot /Subtype /Widget /Rect [10 10 20 20] /AP << /N 6 0 R >> >>",
+        "<< /Type /Annot /Subtype /Widget /Rect [10 10 20 20] /AP << /N 8 0 R >> >>",
+        &stream("/Type /XObject /Subtype /Form /BBox [0 0 10 10] /Resources << /XObject << /X 7 0 R >> >>", "/X Do"),
+        &stream("/Type /XObject /Subtype /Form /BBox [0 0 10 10] /Resources << /XObject << /X 8 0 R >> >>", "/X Do 0 0 m 10 10 l S"),
+        &stream("/Type /XObject /Subtype /Form /BBox [0 0 10 10] /Resources << /XObject << /X 7 0 R >> >>", "/X Do"),
+    ];
+    let doc = build(&objs);
+    let outer = doc.get(ObjRef::new(4, 0)).as_dict().cloned().unwrap();
+    let inner = doc.get(ObjRef::new(5, 0)).as_dict().cloned().unwrap();
+    let alone = crate::bake_paint(&doc, &inner, None, &mut crate::LookCheck::default());
+    assert_eq!(alone, crate::LookPaint::Paints { text: None }, "read alone");
+    let mut looks = crate::LookCheck::default();
+    assert_eq!(crate::bake_paint(&doc, &outer, None, &mut looks), crate::LookPaint::Paints { text: None });
+    assert_eq!(crate::bake_paint(&doc, &inner, None, &mut looks), alone, "after the outer widget");
+}
+
+/// A nested form whose `/Subtype` is a reference to `/Form` is read as a form, as the renderer
+/// reads it: its text counts.
+#[test]
+fn a_nested_form_with_an_indirect_subtype_is_read() {
+    let objs = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>",
+        &stream("/Type /XObject /Subtype /Form /BBox [0 0 10 10] /Resources << /XObject << /X 6 0 R >> >>", "q /X Do Q"),
+        "<< /Type /Annot /Subtype /Widget /Rect [10 10 20 20] /AP << /N 4 0 R >> >>",
+        &stream("/Type /XObject /Subtype 7 0 R /BBox [0 0 10 10]", "BT (Ada) Tj ET"),
+        "/Form",
+    ];
+    let doc = build(&objs);
+    let widget = doc.get(ObjRef::new(5, 0)).as_dict().cloned().unwrap();
+    assert_eq!(crate::bake_paint(&doc, &widget, None, &mut crate::LookCheck::default()), crate::LookPaint::Paints { text: Some(true) });
+}
+
 /// A field tree whose `/Kids` lead back to themselves through a dictionary written into the list
 /// ends: the form is kept, with that entry said, instead of the check walking it forever.
 #[test]
