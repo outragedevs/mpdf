@@ -497,7 +497,10 @@ fn launch(job: &Job, extra: &[String]) -> Result<App, String> {
     if !matches!(go, Some(Ok(()))) {
         return stop(&mut starter, "cannot tell the starter to go".into());
     }
-    let stdout = read_pipe(starter.stdout.take().map(|p| Box::new(p) as Box<dyn std::io::Read + Send>));
+    // The app inherits the starter's pipes and keeps them open, so stdout is read up to its
+    // first line (the pid), not to its end; stderr is read only when the starter failed, and
+    // then no app was started.
+    let stdout = first_line(starter.stdout.take());
     let stderr = read_pipe(starter.stderr.take().map(|p| Box::new(p) as Box<dyn std::io::Read + Send>));
     let end = Instant::now() + STARTER_TIMEOUT;
     let status = loop {
@@ -508,12 +511,28 @@ fn launch(job: &Job, extra: &[String]) -> Result<App, String> {
         }
     };
     let collect = |rx: std::sync::mpsc::Receiver<Vec<u8>>| lossy(&rx.recv_timeout(end.saturating_duration_since(Instant::now())).unwrap_or_default());
-    let (printed, errors) = (collect(stdout), collect(stderr));
     if !status.success() {
-        return Err(errors.trim().trim_start_matches("rds-bench: ").to_owned());
+        return Err(collect(stderr).trim().trim_start_matches("rds-bench: ").to_owned());
     }
+    let printed = collect(stdout);
     let root = printed.trim().parse().map_err(|_| format!("rds-bench launch printed no pid for {}: `{}`", job.exe.display(), printed.trim()))?;
     Ok(App { job: Arc::new(object), root, starter: starter.id() })
+}
+
+/// Reads a pipe's first line, at most [`MAX_COMMAND_OUTPUT`] bytes, on its own thread; the
+/// result arrives on the channel.
+fn first_line(pipe: Option<std::process::ChildStdout>) -> std::sync::mpsc::Receiver<Vec<u8>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        use std::io::{BufRead as _, Read as _};
+        let mut bytes = Vec::new();
+        if let Some(pipe) = pipe {
+            let mut reader = std::io::BufReader::new(pipe.take(u64::try_from(MAX_COMMAND_OUTPUT).unwrap_or(u64::MAX)));
+            let _ = reader.read_until(b'\n', &mut bytes);
+        }
+        let _ = tx.send(bytes);
+    });
+    rx
 }
 
 /// Reads a pipe to its end, at most [`MAX_COMMAND_OUTPUT`] bytes, on its own thread, so a full
@@ -721,7 +740,7 @@ impl JobSampler {
                 let cpu = job.query_basic_and_io_accounting_info().ok().map(|a| (a.total_user_time + a.total_kernel_time).as_millis());
                 members.refresh(&job, starter, co::PROCESS::QUERY_LIMITED_INFORMATION);
                 let sum = |kind: co::GR| -> Option<u32> {
-                    members.0.iter().try_fold(0u32, |total, (_, handle)| handle.GetGuiResources(kind).ok().map(|n| total.saturating_add(n)))
+                    members.0.iter().try_fold(0u32, |total, (_, handle)| gui_resources(handle, kind).map(|n| total.saturating_add(n)))
                 };
                 let cell = |v: Option<String>| v.unwrap_or_default();
                 let pids = members.pids().iter().map(u32::to_string).collect::<Vec<_>>().join(" ");
@@ -743,6 +762,17 @@ impl JobSampler {
     fn stop(mut self) -> String {
         self.stop.store(true, Ordering::Relaxed);
         self.thread.take().and_then(|t| t.join().ok()).unwrap_or_else(|| format!("{JOB_CSV_HEADER}\n"))
+    }
+}
+
+/// A process's GDI or USER objects. `GetGuiResources` returns 0 both for a process with none
+/// (most of a browser view's helpers) and on failure; winsafe reports both as an error, and only
+/// the one whose last error is not `ERROR_SUCCESS` is a failure.
+fn gui_resources(process: &w::HPROCESS, kind: co::GR) -> Option<u32> {
+    match process.GetGuiResources(kind) {
+        Ok(n) => Some(n),
+        Err(co::ERROR::SUCCESS) => Some(0),
+        Err(_) => None,
     }
 }
 
