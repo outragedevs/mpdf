@@ -2191,6 +2191,11 @@ fn autosave_snapshots_only_changed_documents() {
     assert_eq!(snaps.len(), 1);
     assert_eq!(snaps[0].bytes, s.get(id).unwrap().bytes, "the working file");
     assert!(s.autosave_snapshots().is_empty(), "nothing new since the last snapshot");
+    assert!(!s.autosave_due(id));
+    s.autosave_failed(id);
+    assert!(s.autosave_due(id), "a snapshot that could not be stored leaves the document due");
+    assert_eq!(s.autosave_snapshots().len(), 1);
+    assert!(!s.autosave_due(id));
     s.apply(id, Edit::DeletePages { pages: vec![1] }).unwrap();
     assert_eq!(s.autosave_snapshots().len(), 1);
     s.undo(id).unwrap();

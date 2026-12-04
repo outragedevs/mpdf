@@ -362,10 +362,9 @@ impl PdfCraftApp {
         self.autosave_into(&store);
     }
 
-    /// [`Self::autosave_now`] into `store`: the names of the documents whose snapshot could not
-    /// be written (each is due again).
-    pub(crate) fn autosave_into(&mut self, store: &RecoveryStore) -> Vec<String> {
-        let mut failed = Vec::new();
+    /// [`Self::autosave_now`] into `store`. A snapshot that could not be written leaves its
+    /// document due ([`pdfcraft_engine::Session::autosave_due`]).
+    pub(crate) fn autosave_into(&mut self, store: &RecoveryStore) {
         for snap in self.session.autosave_snapshots() {
             let key = self.recovery_keys.entry(snap.doc).or_insert_with(|| format!("{}-{}-{}", now_secs(), std::process::id(), snap.doc.0)).clone();
             let meta =
@@ -375,10 +374,8 @@ impl PdfCraftApp {
                 // Still due: the next autosave writes it. After `renew_recovery` there is no
                 // older snapshot to fall back on.
                 self.session.autosave_failed(snap.doc);
-                failed.push(meta.name);
             }
         }
-        failed
     }
 
     /// Drop a document's recovery entry (it was saved, discarded or closed).

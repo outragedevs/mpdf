@@ -175,3 +175,53 @@ fn a_snapshot_that_cannot_be_written_refuses_the_restart() {
     assert!(restart::ready(&h.ctx).is_some());
     assert_eq!(offered_by_a_new_instance(store.dir()), 1);
 }
+
+/// Text the standard fonts can't draw can't go into its document, as Save refuses it too: it
+/// stops the restart, with autosave off as well. The other document's snapshot, already
+/// written for the restart, is taken back, so the next start offers nothing stale, and the
+/// document is due again.
+#[test]
+fn typing_that_cannot_be_committed_refuses_the_restart() {
+    let folder = Folder::new("typing");
+    let dir = folder.0.join("Recovery");
+    let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).allow_missing_glyphs().build_eframe({
+        let dir = dir.clone();
+        move |_cc| {
+            let mut app = PdfCraftApp::new();
+            app.set_option("language", "en").unwrap();
+            app.restart_store = Some(RecoveryStore::new(dir));
+            app
+        }
+    });
+    h.run_steps(3);
+    open_saved(&mut h, &folder, "a.pdf");
+    open_dirty(&mut h, &folder, "b.pdf");
+    // Type text the standard fonts can't draw into a.pdf, which has no other change.
+    h.state_mut().active = Some(0);
+    crate::support::settle(&mut h);
+    assert!(h.state_mut().execute("edit.text"));
+    h.run_steps(2);
+    let r = h.state().views[0].page_screen_rect(0).expect("on screen");
+    let p = r.min + egui::vec2(40.0, 60.0) * (r.width() / 300.0);
+    h.hover_at(p);
+    h.run_steps(1);
+    h.drag_at(p);
+    h.run_steps(1);
+    h.drop_at(p);
+    h.run_steps(3);
+    h.event(egui::Event::Text("Hello 世界".into()));
+    h.run_steps(2);
+    assert!(h.state().views[0].content.draft.is_some(), "the text is being typed");
+
+    restart::request(&h.ctx, "test");
+    h.run_steps(5);
+
+    assert_eq!(restart::ready(&h.ctx), None, "no restart");
+    let why = restart::refused(&h.ctx).expect("the refusal is seen");
+    assert!(why.contains("a.pdf") && !why.contains("b.pdf"), "names only the document that failed: {why}");
+    assert_eq!(h.state().views.len(), 2, "the documents stay open");
+    let draft = h.state().views[0].content.draft.as_ref().map(|d| d.text.clone());
+    assert_eq!(draft.as_deref(), Some("Hello 世界"), "the typed text is kept");
+    assert!(RecoveryStore::new(&dir).list().is_empty(), "b.pdf's snapshot for the restart is taken back");
+    assert!(h.state().session.has_pending_autosave(), "b.pdf is due again");
+}
