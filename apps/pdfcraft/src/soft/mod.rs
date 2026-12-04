@@ -6,7 +6,7 @@
 //! the rectangles they changed, and scroll far faster there.
 //!
 //! This renderer does what those do. Carried over by hand from upstream PdfCraft's software
-//! renderer (storytold/pdfcraft#8129); the modules here hold no platform code, so their tests run
+//! renderer (storytold/pdfcraft#8129); the modules below hold no platform code, so their tests run
 //! everywhere:
 //!
 //! - [`damage`] finds the parts of the window that differ from the last frame, and the one
@@ -14,14 +14,19 @@
 //! - [`marks`] adds a frame's meshes to the damage tiles, the way [`raster`] draws them;
 //! - [`raster`] draws only the changed parts, on the processor, copying page tiles row by row;
 //! - [`pacing`] decides when the next frame may start, and whether a frame needs painting at all;
-//! - [`storage`] reads and writes eframe's settings file, whose own store is private to eframe.
+//! - [`storage`] reads and writes eframe's settings file, whose own store is private to eframe;
+//! - [`stats`] sums up in the log how much the painter draws and presents.
 //!
-//! The Windows painter and the runner that own the window come on top of these.
+//! On Windows, `painter` puts a frame's pixels in the window, one rectangle per frame. The runner
+//! that owns the window comes on top of these.
 
 #![allow(dead_code, reason = "the painter and runner that use these are not wired in yet")]
 
 mod damage;
 mod marks;
 mod pacing;
+#[cfg(windows)]
+mod painter;
 mod raster;
+mod stats;
 mod storage;
