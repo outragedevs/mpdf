@@ -69,10 +69,10 @@ use winit::window::{Window, WindowId};
 use super::compose::FrameInput;
 use super::fault::Fault;
 use super::loop_rules::{
-    PaintAnswer, RESTART_POLL, RESTART_WAIT, Recovery, answer_paint, on_present_failure, restart_retry_after, retry_after, saves_geometry,
+    OwedFrame, PaintAnswer, RESTART_POLL, RESTART_WAIT, Recovery, answer_paint, on_present_failure, restart_retry_after, retry_after, saves_geometry,
     session_change, waits_for_retry,
 };
-use super::pacing::{HIDDEN_INTERVAL, MISSED_REDRAW, earliest_frame, needs_paint, wake_at};
+use super::pacing::{HIDDEN_INTERVAL, earliest_frame, needs_paint, wake_at};
 use super::painter::Painter;
 use super::raster::PixelRect;
 use super::stats::{PaintStats, Painted};
@@ -127,7 +127,7 @@ pub(crate) fn run<'a>(setup: Setup<'a>, event_loop: &mut EventLoop<UserEvent>) -
         frame_interval,
         last_frame: Instant::now(),
         next_repaint: None,
-        redraw_deadline: None,
+        owed: OwedFrame::default(),
         hidden_until: None,
         last_paint_error: None,
         failures: 0,
@@ -135,6 +135,7 @@ pub(crate) fn run<'a>(setup: Setup<'a>, event_loop: &mut EventLoop<UserEvent>) -
         recreated: false,
         refusals: 0,
         restart_not_before: None,
+        recreate_logged: None,
         error: None,
         fallback: None,
         restart: None,
@@ -176,8 +177,8 @@ struct Handler<'a> {
     last_frame: Instant,
     /// When egui next wants a frame.
     next_repaint: Option<Instant>,
-    /// Set while the system owes a `RedrawRequested`: when to stop waiting for it.
-    redraw_deadline: Option<Instant>,
+    /// The frame the loop asked Windows to deliver as a `RedrawRequested`.
+    owed: OwedFrame,
     /// Until when a hidden window rests after its last frame.
     hidden_until: Option<Instant>,
     /// The last painting failure logged, so a failure every frame is one line in the log.
@@ -193,6 +194,9 @@ struct Handler<'a> {
     /// After a refusal, when the app may be asked again; until then the presenter is only made
     /// anew.
     restart_not_before: Option<Instant>,
+    /// The refusal count when "presenter made anew" was last logged, so a presenter made anew on
+    /// every retry while the app refuses to restart is one line per backoff step.
+    recreate_logged: Option<u32>,
     /// Why the app stopped without a working window.
     error: Option<String>,
     /// Why the painter couldn't start, and the app creator it didn't use.
@@ -220,6 +224,9 @@ impl Handler<'_> {
         self.last_frame = Instant::now();
         match running.frame(event_loop, logic_only) {
             Ok(pass) => {
+                if pass.drawn {
+                    self.owed.drawn();
+                }
                 if pass.presented {
                     self.presented();
                 }
@@ -238,6 +245,7 @@ impl Handler<'_> {
         self.recreated = false;
         self.refusals = 0;
         self.restart_not_before = None;
+        self.recreate_logged = None;
     }
 
     /// A frame or a kept area couldn't be presented. The window keeps its last picture and the
@@ -261,8 +269,14 @@ impl Handler<'_> {
         match recovery {
             Recovery::Recreate => {
                 self.recreated = true;
-                match running.painter.recreate(&running.window) {
-                    Ok(()) => log::warn!("the window's presenter was made anew"),
+                let (painter, window) = (&mut running.painter, &running.window);
+                match guarded(|| painter.recreate(window)).and_then(|made| made) {
+                    Ok(()) => {
+                        if self.recreate_logged != Some(self.refusals) {
+                            log::warn!("the window's presenter was made anew");
+                            self.recreate_logged = Some(self.refusals);
+                        }
+                    }
                     Err(again) => self.ask_restart(event_loop, format!("{e}; a new presenter couldn't be made: {again}")),
                 }
             }
@@ -323,17 +337,17 @@ impl Handler<'_> {
     /// Asks for the frame egui wants once it is due, and sleeps until the next thing to do.
     fn pace(&mut self, event_loop: &ActiveEventLoop) {
         let now = Instant::now();
-        if self.redraw_deadline.is_some_and(|deadline| deadline <= now) {
-            // The system didn't deliver the redraw (the window was hidden meanwhile): keep the
-            // app's own work going.
-            self.redraw_deadline = None;
+        if self.owed.expired(now) {
+            // The system didn't deliver the redraw (the window was hidden meanwhile, or its
+            // messages are queued behind others): keep the app's own work going. The frame stays
+            // due, so the redraw still draws it if it comes late.
             self.frame(event_loop, true);
         }
         let window = self.running.as_ref().map(|running| Arc::clone(&running.window));
         let is_hidden = window.as_deref().is_some_and(hidden);
         if let (Some(when), Some(window)) = (self.next_repaint, &window)
             && when.max(self.earliest(is_hidden)) <= now
-            && self.redraw_deadline.is_none()
+            && self.owed.deadline().is_none()
         {
             self.next_repaint = None;
             if is_hidden {
@@ -343,10 +357,10 @@ impl Handler<'_> {
                 self.hidden_until = Some(Instant::now() + HIDDEN_INTERVAL);
             } else {
                 window.request_redraw();
-                self.redraw_deadline = Some(now + MISSED_REDRAW);
+                self.owed.ask(now);
             }
         }
-        let wake = wake_at(self.next_repaint.map(|when| when.max(self.earliest(is_hidden))), self.redraw_deadline);
+        let wake = wake_at(self.next_repaint.map(|when| when.max(self.earliest(is_hidden))), self.owed.deadline());
         event_loop.set_control_flow(wake.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }
 
@@ -357,23 +371,36 @@ impl Handler<'_> {
         let Some(running) = self.running.as_mut() else { return };
         let window = running.pixels();
         if waits_for_retry(self.retry_at, Instant::now()) {
-            if !window.is_empty() {
-                running.painter.expose(window);
+            if !window.is_empty()
+                && let Err(e) = running.expose(window)
+            {
+                self.paint_failed(event_loop, e);
             }
             return;
         }
         if let PaintAnswer::Kept(area) = answer_paint(false, running.painter.needs_whole(&running.window), None, window) {
-            match running.present_kept(area) {
-                Ok(()) => log::debug!("presented kept pixels {area:?}"),
-                Err(e) => self.paint_failed(event_loop, e),
+            self.present_kept(event_loop, area);
+        }
+    }
+
+    /// Copies `area` again from the kept pixels. A failure is not tried again here: only the retry
+    /// after a pause paints again.
+    fn present_kept(&mut self, event_loop: &ActiveEventLoop, area: PixelRect) {
+        let Some(running) = self.running.as_mut() else { return };
+        match running.present_kept(area) {
+            Ok(()) => {
+                log::debug!("presented kept pixels {area:?}");
+                self.presented();
             }
+            Err(e) => self.paint_failed(event_loop, e),
         }
     }
 
     /// A `RedrawRequested`: a frame the loop asked for, or Windows asking for part of the window
     /// again. That part is read here: winit counts the whole window as drawn once this returns.
     fn redraw(&mut self, event_loop: &ActiveEventLoop) {
-        let requested_by_us = self.redraw_deadline.take().is_some();
+        // Ours also when it comes after the loop stopped waiting for it: the frame is still due.
+        let requested_by_us = self.owed.arrived();
         let Some(running) = self.running.as_mut() else { return };
         let update = running.update_area();
         let window = running.pixels();
@@ -381,18 +408,16 @@ impl Handler<'_> {
             // A failed paint is tried again soon; it presents this area too. Painting now would
             // run failing frames as fast as Windows asks.
             let area = update.unwrap_or(window).intersect(window);
-            if !area.is_empty() {
-                running.painter.expose(area);
+            if !area.is_empty()
+                && let Err(e) = running.expose(area)
+            {
+                self.paint_failed(event_loop, e);
             }
             return;
         }
         match answer_paint(requested_by_us, running.painter.needs_whole(&running.window), update, window) {
             PaintAnswer::Frame => self.frame(event_loop, false),
-            PaintAnswer::Kept(area) => match running.present_kept(area) {
-                Ok(()) => log::debug!("presented kept pixels {area:?}"),
-                // Not tried again here: only the retry after a pause paints again.
-                Err(e) => self.paint_failed(event_loop, e),
-            },
+            PaintAnswer::Kept(area) => self.present_kept(event_loop, area),
             PaintAnswer::Nothing => {}
         }
     }
@@ -401,6 +426,12 @@ impl Handler<'_> {
 /// The pixels of an update area Windows reports.
 fn update_area(rect: winsafe::RECT) -> PixelRect {
     PixelRect::new(rect.left, rect.top, rect.right, rect.bottom)
+}
+
+/// Runs a painter call with a panic caught: a panic in the painter is not the app's, and is
+/// recovered from like a present that failed, so the window and the documents stay.
+fn guarded<R>(call: impl FnOnce() -> R) -> Result<R, String> {
+    catch_unwind(AssertUnwindSafe(call)).map_err(|panic| format!("the painter panicked: {}", panic_text(&*panic)))
 }
 
 /// The text of a caught panic, for the log.
@@ -552,6 +583,8 @@ struct Pass {
     close: bool,
     /// Something was presented.
     presented: bool,
+    /// The interface pass ran and its frame was painted or skipped as unchanged.
+    drawn: bool,
 }
 
 /// Why the window couldn't be run.
@@ -763,12 +796,17 @@ impl<'a> Running<'a> {
     /// here, like a failed copy.
     fn present_kept(&mut self, area: PixelRect) -> Result<(), String> {
         let painter = &mut self.painter;
-        catch_unwind(AssertUnwindSafe(|| painter.present_kept(area)))
-            .unwrap_or_else(|panic| Err(format!("the painter panicked while copying the kept pixels: {}", panic_text(&*panic))))
+        guarded(|| painter.present_kept(area)).and_then(|copied| copied)
     }
 
-    /// The session turned remote or local: logged once, and the picture drawn whole again, as
-    /// the session's screen may have been replaced.
+    /// Adds `area` to what the next frame presents. A panic in the painter is an error here.
+    fn expose(&mut self, area: PixelRect) -> Result<(), String> {
+        let painter = &mut self.painter;
+        guarded(|| painter.expose(area))
+    }
+
+    /// The session turned remote or local: logged once. The frame interval stays as it was
+    /// chosen at start, and the picture is not invalidated: the kept pixels still hold.
     fn check_session(&mut self) {
         let remote = Some(remote_session());
         if let Some(line) = session_change(self.remote, remote) {
@@ -864,7 +902,7 @@ impl<'a> Running<'a> {
             self.state.handle_platform_output_with_event_loop(&self.window, event_loop, output.platform_output);
             self.run_commands(commands);
             self.rest_if_hidden();
-            return Ok(Pass { close: self.close, presented: false });
+            return Ok(Pass { close: self.close, presented: false, drawn: false });
         }
 
         let (app, frame) = (&mut self.app, &mut self.frame);
@@ -900,7 +938,7 @@ impl<'a> Running<'a> {
             self.save();
         }
         self.rest_if_hidden();
-        painted.map(|presented| Pass { close: self.close, presented })
+        painted.map(|presented| Pass { close: self.close, presented, drawn: true })
     }
 
     /// Closing was asked for in this pass: it goes ahead unless the app cancelled it.
@@ -923,7 +961,7 @@ impl<'a> Running<'a> {
         // What Windows wants redrawn (uncovered, restored): presenting this frame validates the
         // whole window, so a region still pending would never be asked for again.
         if let Some(rect) = self.update_area() {
-            self.painter.expose(rect);
+            self.expose(rect)?;
         }
         let mut screenshots = Vec::new();
         self.actions.retain(|action| match action {
@@ -935,7 +973,15 @@ impl<'a> Running<'a> {
         });
         let tessellation = self.ctx.tessellation_options(|options| *options);
         let feathering = if tessellation.feathering { tessellation.feathering_size_in_pixels } else { 0.0 };
-        let unchanged = self.painter.unchanged(&shapes, pixels_per_point, &self.textures, feathering);
+        let (painter, textures) = (&mut self.painter, &self.textures);
+        let unchanged = match guarded(|| painter.unchanged(&shapes, pixels_per_point, textures, feathering)) {
+            Ok(unchanged) => unchanged,
+            Err(e) => {
+                self.painter.invalidate();
+                self.actions.extend(screenshots.into_iter().map(ActionRequested::Screenshot));
+                return Err(e);
+            }
+        };
         let painting = needs_paint(unchanged, self.painter.has_exposed(), !screenshots.is_empty(), self.painter.needs_whole(&self.window));
         let (painted, presented_at) = if painting {
             let primitives = self.ctx.tessellate(shapes, pixels_per_point);
@@ -948,8 +994,7 @@ impl<'a> Running<'a> {
             let screenshot = !screenshots.is_empty();
             // A panic in the painter is not the app's: it is caught here and recovered from like
             // a present that failed, so the window and the documents stay.
-            let result = catch_unwind(AssertUnwindSafe(|| painter.paint(window, &input, textures, screenshot)))
-                .unwrap_or_else(|panic| Err(format!("the painter panicked: {}", panic_text(&*panic))));
+            let result = guarded(|| painter.paint(window, &input, textures, screenshot)).and_then(|painted| painted);
             match result {
                 Ok((painted, image)) => {
                     let presented_at = (painted.presented > 0).then(Instant::now);
@@ -970,7 +1015,11 @@ impl<'a> Running<'a> {
                 }
             }
         } else {
-            self.painter.skip(&mut self.textures);
+            let (painter, textures) = (&mut self.painter, &mut self.textures);
+            if let Err(e) = guarded(|| painter.skip(textures)) {
+                self.painter.invalidate();
+                return Err(e);
+            }
             (Painted::default(), None)
         };
         for action in self.actions.drain(..) {

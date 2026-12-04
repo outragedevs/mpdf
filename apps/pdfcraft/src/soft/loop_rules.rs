@@ -3,6 +3,7 @@
 
 use std::time::{Duration, Instant};
 
+use super::pacing::MISSED_REDRAW;
 use super::raster::PixelRect;
 
 /// The first wait before a failed paint is tried again; each further failure doubles it.
@@ -42,6 +43,51 @@ pub(crate) fn answer_paint(requested_by_us: bool, needs_whole: bool, update: Opt
     }
     let area = update.unwrap_or(window).intersect(window);
     if area.is_empty() { PaintAnswer::Nothing } else { PaintAnswer::Kept(area) }
+}
+
+/// A frame the loop asked Windows for (`request_redraw`), which arrives as a `RedrawRequested`.
+#[derive(Debug, Default)]
+pub(crate) struct OwedFrame {
+    /// Until when the loop waits for it before running the app's logic without it.
+    deadline: Option<Instant>,
+    /// A frame is due: egui asked for one and no interface pass has run since.
+    due: bool,
+}
+
+impl OwedFrame {
+    /// A frame was asked for at `now`.
+    pub(crate) fn ask(&mut self, now: Instant) {
+        // A deadline too far to add is waited for without one, as a frame never due.
+        self.deadline = now.checked_add(MISSED_REDRAW);
+        self.due = true;
+    }
+
+    /// When the loop stops waiting for the redraw; `None` when none is awaited.
+    pub(crate) fn deadline(&self) -> Option<Instant> {
+        self.deadline
+    }
+
+    /// Whether the wait ran out at `now`. The loop then runs the app's logic and may ask again;
+    /// the frame stays due, so a redraw that arrives late still draws it.
+    pub(crate) fn expired(&mut self, now: Instant) -> bool {
+        if self.deadline.is_some_and(|deadline| deadline <= now) {
+            self.deadline = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// A `RedrawRequested` arrived: whether it is to draw a frame the loop wanted.
+    pub(crate) fn arrived(&mut self) -> bool {
+        self.deadline = None;
+        core::mem::replace(&mut self.due, false)
+    }
+
+    /// An interface pass ran: no frame is due any more.
+    pub(crate) fn drawn(&mut self) {
+        self.due = false;
+    }
 }
 
 /// How long after the `failures`-th paint that failed in a row it is tried again: 50 ms, doubling,
@@ -168,6 +214,33 @@ mod tests {
     }
 
     #[test]
+    fn a_redraw_arriving_after_its_deadline_still_draws_the_frame() {
+        let now = Instant::now();
+        let mut owed = OwedFrame::default();
+        assert!(!owed.arrived(), "a paint nobody asked for");
+        owed.ask(now);
+        assert_eq!(owed.deadline(), Some(now + MISSED_REDRAW));
+        assert!(!owed.expired(now), "still waited for");
+        assert!(owed.expired(now + MISSED_REDRAW));
+        assert_eq!(owed.deadline(), None, "the loop may ask again");
+        assert!(!owed.expired(now + MISSED_REDRAW), "expires once");
+        assert!(owed.arrived(), "late, it still draws the frame egui wanted");
+        assert!(!owed.arrived(), "once");
+    }
+
+    #[test]
+    fn a_frame_drawn_another_way_is_no_longer_due() {
+        let now = Instant::now();
+        let mut owed = OwedFrame::default();
+        owed.ask(now);
+        assert!(owed.expired(now + MISSED_REDRAW));
+        owed.drawn();
+        assert!(!owed.arrived(), "a late redraw after the frame was drawn is Windows' own");
+        owed.ask(now);
+        assert!(owed.arrived(), "in time");
+    }
+
+    #[test]
     fn a_window_never_shown_keeps_the_saved_geometry() {
         assert!(!saves_geometry(false));
         assert!(saves_geometry(true));
@@ -178,7 +251,9 @@ mod tests {
         let now = Instant::now();
         assert!(waits_for_retry(Some(now + ms(50)), now));
         assert!(!waits_for_retry(Some(now), now), "due now");
-        assert!(!waits_for_retry(Some(now - ms(5)), now));
+        if let Some(before) = now.checked_sub(ms(5)) {
+            assert!(!waits_for_retry(Some(before), now));
+        }
         assert!(!waits_for_retry(None, now));
     }
 
