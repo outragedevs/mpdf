@@ -30,11 +30,20 @@ pub(crate) struct Painter {
     composer: Composer,
     /// The fault this painter has on purpose, and how far it got.
     faults: Schedule,
+    /// A frame's rectangle that softbuffer can't take was reported in the log.
+    warned_refused: bool,
 }
 
 impl Painter {
     pub(crate) fn new(window: &Arc<Window>) -> Result<Self, String> {
-        Ok(Self { surface: surface(window)?, size: (0, 0), kept: false, composer: Composer::default(), faults: Schedule::default() })
+        Ok(Self {
+            surface: surface(window)?,
+            size: (0, 0),
+            kept: false,
+            composer: Composer::default(),
+            faults: Schedule::default(),
+            warned_refused: false,
+        })
     }
 
     /// The painter has `fault` on purpose, to try the recovery from it.
@@ -147,20 +156,37 @@ impl Painter {
             return Err(e);
         }
         let pixels_size = (usize::try_from(width.get()).unwrap_or(usize::MAX), usize::try_from(height.get()).unwrap_or(usize::MAX));
-        let Self { surface, composer, kept, faults, .. } = self;
+        let Self { surface, composer, kept, faults, warned_refused, .. } = self;
         let (result, presented) = composer.take_in(textures, |composer| {
             let mut buffer = match surface.buffer_mut() {
                 Ok(buffer) => buffer,
-                Err(e) => return (Err(format!("the window's pixels can't be reached: {e}")), false),
+                Err(e) => {
+                    // Nothing was drawn, but don't rely on what the window shows either.
+                    composer.present_failed();
+                    return (Err(format!("the window's pixels can't be reached: {e}")), false);
+                }
             };
             // A buffer the system did not keep (new, resized, or never presented) is drawn whole.
             let kept_buffer = buffer.age() != 0;
             let composed = composer.compose(&mut buffer, pixels_size, kept_buffer, frame);
             let image = screenshot.then(|| to_color_image(&buffer, pixels_size));
             let mut painted = composed.painted;
-            let Some(damage) = composed.present.and_then(present_rect) else {
-                painted.presented = 0;
-                return (Ok((painted, image)), false);
+            let damage = match hand_over(composed.present) {
+                HandOver::Nothing => {
+                    painted.presented = 0;
+                    return (Ok((painted, image)), false);
+                }
+                HandOver::Refused(rect) => {
+                    // The composer counts the rectangle as shown: have the next frame draw and
+                    // present whole, so the area isn't left stale.
+                    if !core::mem::replace(warned_refused, true) {
+                        log::warn!("the frame's rectangle {rect:?} can't be handed to the window; the next frame is presented whole");
+                    }
+                    composer.present_failed();
+                    painted.presented = 0;
+                    return (Ok((painted, image)), false);
+                }
+                HandOver::Present(damage) => damage,
             };
             let presented = if faults.present_fails() {
                 Err(format!("{}: presenting failed on purpose", super::fault::VAR))
@@ -207,6 +233,26 @@ fn fail_on_purpose() {
     panic!("{}=panic: the painter panics on purpose", super::fault::VAR);
 }
 
+/// What a frame hands to the window.
+#[derive(Debug)]
+enum HandOver {
+    /// Nothing changed: the window keeps its picture.
+    Nothing,
+    /// This rectangle of the buffer.
+    Present(softbuffer::Rect),
+    /// The composer named a rectangle softbuffer can't take (empty, or starting outside the
+    /// window); it never should.
+    Refused(PixelRect),
+}
+
+/// What to hand to the window for the composer's `present`.
+fn hand_over(present: Option<PixelRect>) -> HandOver {
+    match present {
+        None => HandOver::Nothing,
+        Some(rect) => present_rect(rect).map_or(HandOver::Refused(rect), HandOver::Present),
+    }
+}
+
 /// `rect` as softbuffer's rectangle; `None` when it is empty or starts left of or above the
 /// window.
 fn present_rect(rect: PixelRect) -> Option<softbuffer::Rect> {
@@ -220,7 +266,7 @@ fn present_rect(rect: PixelRect) -> Option<softbuffer::Rect> {
 
 #[cfg(test)]
 mod tests {
-    use super::{PixelRect, present_rect};
+    use super::{HandOver, PixelRect, hand_over, present_rect};
 
     #[test]
     fn a_present_rectangle_is_refused_when_empty_or_negative() {
@@ -228,5 +274,13 @@ mod tests {
         assert!(present_rect(PixelRect::new(-1, 0, 4, 5)).is_none());
         assert!(present_rect(PixelRect::new(4, 0, 2, 5)).is_none());
         assert_eq!(present_rect(PixelRect::new(2, 3, 12, 8)).map(|r| (r.x, r.y, r.width.get(), r.height.get())), Some((2, 3, 10, 5)));
+    }
+
+    #[test]
+    fn a_rectangle_softbuffer_cannot_take_is_told_apart_from_nothing_to_present() {
+        assert!(matches!(hand_over(None), HandOver::Nothing));
+        let refused = PixelRect::new(-3, 0, 4, 5);
+        assert!(matches!(hand_over(Some(refused)), HandOver::Refused(r) if r == refused));
+        assert!(matches!(hand_over(Some(PixelRect::new(0, 0, 4, 5))), HandOver::Present(r) if (r.x, r.width.get()) == (0, 4)));
     }
 }
