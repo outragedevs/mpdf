@@ -2,6 +2,8 @@
 
 use std::time::{Duration, Instant};
 
+use pdfcraft_ui_egui::perf::p95;
+
 /// How often the summary is written while frames are painted.
 const SUMMARY_EVERY: Duration = Duration::from_secs(5);
 
@@ -74,19 +76,11 @@ impl PaintStats {
     }
 }
 
-/// The nearest-rank 95th percentile (rank ⌈0.95·n⌉) of `samples`, which it sorts; `None` when
-/// there are none. The same measure as the pass-time summary the interface writes to the log.
-fn p95(samples: &mut [f32]) -> Option<f32> {
-    samples.sort_by(f32::total_cmp);
-    let rank = samples.len().saturating_mul(95).div_ceil(100);
-    samples.get(rank.checked_sub(1)?).copied()
-}
-
 #[cfg(test)]
 mod tests {
     use std::time::{Duration, Instant};
 
-    use super::{PaintStats, Painted, p95};
+    use super::{PaintStats, Painted};
 
     #[test]
     fn the_painter_summary_counts_frames_pixels_and_p95() {
@@ -114,6 +108,5 @@ mod tests {
         let t5 = t0 + Duration::from_secs(5);
         assert!(s.summary(t5).unwrap().starts_with("software painter: 1 frames (0 unchanged)"));
         assert_eq!(s.summary(t5 + Duration::from_secs(5)), None, "a period without frames writes nothing");
-        assert_eq!(p95(&mut []), None);
     }
 }
