@@ -567,6 +567,9 @@ pub struct PdfCraftApp {
     pub pending_overwrite: Option<editing::PendingOverwrite>,
     /// Save to this path instead of asking (tests and automation).
     pub save_override: Option<String>,
+    /// Where a restart keeps unsaved changes while autosave is off; unset, the default recovery
+    /// folder, which the next start reads (`platform::restart`).
+    pub restart_store: Option<RecoveryStore>,
     /// Document Properties ▸ Description fields being edited: (document, Title/Author/Subject/Keywords).
     pub props_draft: Option<(DocId, [String; 4])>,
     /// Attachment description being edited: (document, name-tree key, description).

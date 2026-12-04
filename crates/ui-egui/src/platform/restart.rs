@@ -6,6 +6,10 @@
 //! deleting the snapshots, and the window closes without asking about unsaved changes. The
 //! answer ([`ready`]) names the saved documents to open again, in tab order. The process that
 //! starts next offers the unsaved ones through the usual recovery question.
+//!
+//! Unsaved changes are never left behind: when one of them can't be written to the recovery
+//! folder, the app refuses ([`refused`]), keeps its window and documents, and the caller may ask
+//! again later.
 
 use std::path::PathBuf;
 
@@ -23,6 +27,7 @@ pub struct Restart {
 enum State {
     Requested(String),
     Ready(Restart),
+    Refused(String),
 }
 
 fn id() -> egui::Id {
@@ -34,9 +39,9 @@ fn state(ctx: &egui::Context) -> Option<State> {
 }
 
 /// Ask the app to get ready for a restart, for `reason` (logged). A second request while one
-/// stands, or after the app answered, changes nothing.
+/// stands, or after the app got ready, changes nothing; after a refusal it asks again.
 pub fn request(ctx: &egui::Context, reason: &str) {
-    if state(ctx).is_some() {
+    if matches!(state(ctx), Some(State::Requested(_) | State::Ready(_))) {
         return;
     }
     ctx.data_mut(|d| d.insert_temp(id(), State::Requested(reason.to_owned())));
@@ -47,6 +52,15 @@ pub fn request(ctx: &egui::Context, reason: &str) {
 pub fn ready(ctx: &egui::Context) -> Option<Restart> {
     match state(ctx) {
         Some(State::Ready(restart)) => Some(restart),
+        _ => None,
+    }
+}
+
+/// Why the app refused the last request: unsaved changes could not be kept for the next
+/// process. The app goes on running with its documents.
+pub fn refused(ctx: &egui::Context) -> Option<String> {
+    match state(ctx) {
+        Some(State::Refused(why)) => Some(why),
         _ => None,
     }
 }
@@ -62,6 +76,11 @@ pub(crate) fn pending(ctx: &egui::Context) -> Option<String> {
 /// Record the app's answer; [`ready`] returns it from now on.
 pub(crate) fn answer(ctx: &egui::Context, restart: Restart) {
     ctx.data_mut(|d| d.insert_temp(id(), State::Ready(restart)));
+}
+
+/// Refuse the request: [`refused`] says why until the next request.
+pub(crate) fn refuse(ctx: &egui::Context, why: String) {
+    ctx.data_mut(|d| d.insert_temp(id(), State::Refused(why)));
 }
 
 #[cfg(test)]
@@ -89,5 +108,17 @@ mod tests {
         request(&ctx, "third");
         assert_eq!(pending(&ctx), None);
         assert_eq!(ready(&ctx), Some(restart));
+    }
+
+    #[test]
+    fn a_refusal_is_seen_and_a_new_request_replaces_it() {
+        let ctx = egui::Context::default();
+        request(&ctx, "first");
+        refuse(&ctx, "disk full".into());
+        assert_eq!(refused(&ctx).as_deref(), Some("disk full"));
+        assert_eq!(ready(&ctx), None);
+        request(&ctx, "again");
+        assert_eq!(refused(&ctx), None);
+        assert_eq!(pending(&ctx).as_deref(), Some("again"));
     }
 }

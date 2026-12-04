@@ -192,6 +192,7 @@ impl PdfCraftApp {
             save_prompt_attention: false,
             pending_overwrite: None,
             save_override: None,
+            restart_store: None,
             props_draft: None,
             attachment_description_draft: None,
             view_draft: None,
@@ -668,13 +669,15 @@ impl eframe::App for PdfCraftApp {
 impl PdfCraftApp {
     /// The window can no longer be shown and a restart was asked for (`platform::restart`): keep
     /// every unsaved change for the next process and close without the "save changes?" question,
-    /// which nobody could see. Typing not yet in its document goes in first, as Save does; the
-    /// documents with unsaved changes are then autosaved and the recovery folder let go, so the
-    /// next start offers them. The saved documents are named to open again, in tab order.
+    /// which nobody could see. Typing not yet in its document goes in first, as Save does; every
+    /// document with unsaved changes then gets a recovery snapshot, also while autosave is off,
+    /// and the recovery folder is let go, so the next start offers them. The saved documents are
+    /// named to open again, in tab order. If a snapshot can't be written, the restart is refused
+    /// and the window and its documents stay: unsaved work is never left behind.
     fn answer_restart(&mut self, ctx: &egui::Context) {
         let Some(reason) = restart::pending(ctx) else { return };
         log::warn!("getting ready to restart: {reason}");
-        let mut typing: Vec<pdfcraft_engine::DocId> = Vec::new();
+        let mut typing: Vec<DocId> = Vec::new();
         for i in 0..self.views.len() {
             if let Some(id) = self.views.get(i).map(|v| v.id).filter(|id| !typing.contains(id))
                 && self.has_unsaved_typing(i)
@@ -687,15 +690,36 @@ impl PdfCraftApp {
                 log::warn!("typing in a document could not be committed before the restart");
             }
         }
-        self.autosave_now();
-        if self.session.has_pending_autosave() || (self.recovery.is_none() && self.first_dirty().is_some()) {
-            log::error!("unsaved changes could not be autosaved before the restart");
+        // Autosave off: snapshots just for the restart, where the next start looks for them.
+        let one_off = self.recovery.is_none();
+        let store = self.recovery.clone().or_else(|| self.restart_store.clone()).or_else(|| RecoveryStore::default_dir().map(RecoveryStore::new));
+        let mut failed = match &store {
+            Some(store) => self.autosave_into(store),
+            None => self.dirty_names(),
+        };
+        if failed.is_empty() && self.session.has_pending_autosave() {
+            // A snapshot that couldn't even be made (a copy without typed passwords).
+            failed = self.dirty_names();
+        }
+        if !failed.is_empty() {
+            let why = format!("unsaved changes in {} could not be kept for a restart", failed.join(", "));
+            log::error!("{why}; not restarting");
+            if one_off && let Some(store) = &store {
+                // Nothing removes these once the documents are saved: take them back, and leave
+                // the documents due so the next attempt writes them again.
+                for (doc, key) in std::mem::take(&mut self.recovery_keys) {
+                    store.remove(&key);
+                    self.session.autosave_failed(doc);
+                }
+            }
+            restart::refuse(ctx, why);
+            return;
         }
         if let Some(store) = &self.recovery {
             store.release();
         }
         let mut paths: Vec<std::path::PathBuf> = Vec::new();
-        let mut seen: Vec<pdfcraft_engine::DocId> = Vec::new();
+        let mut seen: Vec<DocId> = Vec::new();
         for view in &self.views {
             if seen.contains(&view.id) {
                 continue;
@@ -710,6 +734,21 @@ impl PdfCraftApp {
         self.close_request = None;
         self.allow_quit = true;
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+
+    /// The names of the open documents with unsaved changes, each once.
+    fn dirty_names(&self) -> Vec<String> {
+        let mut seen: Vec<DocId> = Vec::new();
+        let mut names = Vec::new();
+        for view in &self.views {
+            if !seen.contains(&view.id) {
+                seen.push(view.id);
+                if let Some(doc) = self.session.get(view.id).filter(|d| d.dirty) {
+                    names.push(doc.name.clone());
+                }
+            }
+        }
+        names
     }
 
     fn logic_unguarded(&mut self, ctx: &egui::Context) {

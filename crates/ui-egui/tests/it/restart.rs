@@ -116,3 +116,62 @@ fn a_restart_with_nothing_unsaved_names_the_open_files_once() {
     assert_eq!(restart::ready(&h.ctx).map(|r| r.paths), Some(vec![a, b]));
     assert_eq!(offered_by_a_new_instance(store.dir()), 0, "nothing to recover");
 }
+
+/// With autosave off, a restart still writes the unsaved document where the next start looks.
+#[test]
+fn a_restart_keeps_unsaved_work_while_autosave_is_off() {
+    let folder = Folder::new("off");
+    let dir = folder.0.join("Recovery");
+    let mut h = Harness::builder().with_size(egui::vec2(1200.0, 800.0)).build_eframe({
+        let dir = dir.clone();
+        move |_cc| {
+            let mut app = PdfCraftApp::new();
+            app.set_option("language", "en").unwrap();
+            app.restart_store = Some(RecoveryStore::new(dir));
+            app
+        }
+    });
+    h.run_steps(3);
+    open_dirty(&mut h, &folder, "b.pdf");
+    assert!(h.state().recovery.is_none(), "autosave is off");
+
+    restart::request(&h.ctx, "test");
+    h.run_steps(5);
+
+    assert_eq!(restart::ready(&h.ctx).map(|r| r.paths), Some(Vec::new()));
+    let offered = RecoveryStore::new(&dir).list();
+    assert_eq!(offered.len(), 1, "the unsaved document is offered to the next start");
+    assert_eq!(offered[0].name, "b.pdf");
+}
+
+/// A snapshot that can't be written stops the restart: the window and the documents stay, and
+/// closing still asks about the unsaved changes.
+#[test]
+fn a_snapshot_that_cannot_be_written_refuses_the_restart() {
+    let folder = Folder::new("refused");
+    // A file where the recovery folder belongs: no snapshot can be written.
+    std::fs::write(folder.0.join("Recovery"), b"").unwrap();
+    let (mut h, store) = harness_with_recovery(&folder);
+    open_saved(&mut h, &folder, "a.pdf");
+    open_dirty(&mut h, &folder, "b.pdf");
+
+    restart::request(&h.ctx, "test");
+    h.run_steps(5);
+
+    assert_eq!(restart::ready(&h.ctx), None, "no restart");
+    let why = restart::refused(&h.ctx).expect("the refusal is seen");
+    assert!(why.contains("b.pdf"), "names the document: {why}");
+    assert_eq!(h.state().views.len(), 2, "the documents stay open");
+    // Not quitting either: closing the window asks about the unsaved document.
+    h.input_mut().viewports.entry(egui::ViewportId::ROOT).or_default().events.push(egui::ViewportEvent::Close);
+    h.run_steps(3);
+    assert!(close_prompt_open(&h), "the save question is asked");
+
+    // Once the folder can be written, a new request restarts with the document kept.
+    h.state_mut().close_request = None;
+    std::fs::remove_file(store.dir()).unwrap();
+    restart::request(&h.ctx, "again");
+    h.run_steps(5);
+    assert!(restart::ready(&h.ctx).is_some());
+    assert_eq!(offered_by_a_new_instance(store.dir()), 1);
+}
