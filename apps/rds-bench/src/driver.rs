@@ -143,6 +143,8 @@ struct CycleReport {
     scroll_start: Option<Instant>,
     notches: u32,
     maximized_before: Option<bool>,
+    /// Whether the screen capture worked; `None` when none was taken.
+    screen: Option<bool>,
     notes: Vec<String>,
 }
 
@@ -178,12 +180,13 @@ impl SoakRun<'_> {
                 out!("rds-bench soak: cycle {cycle} started scrolling {late:.0} s late");
             }
             let line = format!(
-                "{cycle},{},{},{},{},{},{}\n",
+                "{cycle},{},{},{},{},{},{},{}\n",
                 wall(planned),
                 report.scroll_start.map(wall).unwrap_or_default(),
                 late.map(|l| format!("{l:.1}")).unwrap_or_default(),
                 report.notches,
                 report.maximized_before.map(|m| m.to_string()).unwrap_or_default(),
+                report.screen.map(|ok| if ok { "ok" } else { "failed" }).unwrap_or_default(),
                 // One cell: commas and line ends in a note would start new ones.
                 report.notes.join("; ").replace([',', '\n', '\r'], " "),
             );
@@ -211,7 +214,7 @@ impl SoakRun<'_> {
     /// pictures. Disconnects in between are waited out until the cycle's `end`; a dialog over the
     /// app, or a tool that fails, ends the soak.
     fn cycle(&self, hwnd: &w::HWND, cycle: u32, end: Instant) -> Result<CycleReport, String> {
-        let mut report = CycleReport { scroll_start: None, notches: 0, maximized_before: None, notes: Vec::new() };
+        let mut report = CycleReport { scroll_start: None, notches: 0, maximized_before: None, screen: None, notes: Vec::new() };
         if !wait_connected(end) {
             report.notes.push("the session was not connected during the cycle".into());
             return Ok(report);
@@ -273,8 +276,47 @@ impl SoakRun<'_> {
         if !png.is_file() {
             return Err(format!("{} wrote no {}", self.cli.display(), png.display()));
         }
+        // The buffer says what mPDF drew; the screen says what the session shows after the
+        // reconnect. A capture that fails leaves no picture, so the cycle's pixels count as not
+        // shown to match, never as matching.
+        let screen = self.out.join(soak::picture_name("screen", cycle));
+        let captured = if wait_connected(end) { capture_screen(hwnd, &screen) } else { Err("the session was not connected".into()) };
+        report.screen = Some(captured.is_ok());
+        if let Err(why) = captured {
+            if screen.exists()
+                && let Err(e) = std::fs::remove_file(&screen)
+            {
+                return Err(format!("cannot remove the failed capture {}: {e}", screen.display()));
+            }
+            report.notes.push(format!("screen capture failed: {why}"));
+        }
         Ok(report)
     }
+}
+
+/// Copies the window's client area, as the session's screen shows it, to `png`: PowerShell's
+/// `Graphics.CopyFromScreen`, run by the agent inside the session, ended after
+/// [`TOOL_TIMEOUT`]. winsafe reads pixels back only through an `unsafe` call, so the picture is
+/// taken by this child process. The rectangle goes into the script as numbers, the path through
+/// the environment.
+fn capture_screen(hwnd: &w::HWND, png: &Path) -> Result<(), String> {
+    let client = hwnd.GetClientRect().map_err(|e| format!("GetClientRect: {e}"))?;
+    let on_screen = hwnd.ClientToScreenRc(client).map_err(|e| format!("ClientToScreen: {e}"))?;
+    let (screen_w, screen_h) = screen();
+    let (left, top) = (on_screen.left.max(0), on_screen.top.max(0));
+    let (right, bottom) = (on_screen.right.min(screen_w), on_screen.bottom.min(screen_h));
+    let script = soak::capture_script(left, top, right.saturating_sub(left), bottom.saturating_sub(top))
+        .ok_or_else(|| format!("the window's client area ({left}, {top})-({right}, {bottom}) is not on the screen"))?;
+    let mut command = Command::new("powershell");
+    command.args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", &script]).env(soak::CAPTURE_OUT_VAR, png);
+    let output = soak::run_with_timeout(&mut command, TOOL_TIMEOUT).map_err(|e| e.to_string())?;
+    if !output.status.success() {
+        return Err(format!("powershell failed ({}): {}", output.status, lossy(&output.stderr).trim()));
+    }
+    if !png.is_file() {
+        return Err(format!("powershell wrote no {}", png.display()));
+    }
+    Ok(())
 }
 
 /// Whether input reaches the session now: `SendInput` fails while the session is disconnected

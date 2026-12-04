@@ -35,8 +35,9 @@ pub const SOAK_CSV_HEADER: &str = "time,gdi,user,handles,private_bytes";
 #[cfg(windows)]
 /// The header of `cycles.csv`, one row per cycle: when it was planned to start and when its
 /// scrolling did (`late_s` later, after waiting for the session to be connected), the notches
-/// sent, whether the window was still maximised when the cycle began, and what went wrong.
-pub const CYCLES_CSV_HEADER: &str = "cycle,planned,scroll_start,late_s,notches,maximized_before,note";
+/// sent, whether the window was still maximised when the cycle began, whether the screen
+/// capture worked (`ok`, `failed`, or blank when none was taken), and what went wrong.
+pub const CYCLES_CSV_HEADER: &str = "cycle,planned,scroll_start,late_s,notches,maximized_before,screen,note";
 #[cfg(windows)]
 /// How long an external tool the agent runs (`cmd`, `wevtutil`, `tasklist`, `typeperf`,
 /// `taskkill`) may take before it is ended and the run fails with that as its error.
@@ -57,6 +58,29 @@ pub const PICTURES: [&str; 2] = ["cycle", "screen"];
 /// The file of a cycle's picture of one kind: `cycle-3.png`, `screen-3.png`.
 pub fn picture_name(kind: &str, cycle: u32) -> String {
     format!("{kind}-{cycle}.png")
+}
+
+/// The environment variable that hands the capture script its output path, so no path is ever
+/// written into the script's text.
+#[cfg(any(windows, test))]
+pub const CAPTURE_OUT_VAR: &str = "RDS_BENCH_CAPTURE_OUT";
+
+/// The PowerShell script that copies the screen rectangle at (`left`, `top`), `width` × `height`
+/// pixels, to the PNG named by [`CAPTURE_OUT_VAR`]. Only the four numbers go into its text; a
+/// rectangle with no area gives `None`. Any error stops the script with a non-zero exit.
+#[cfg(any(windows, test))]
+pub fn capture_script(left: i32, top: i32, width: i32, height: i32) -> Option<String> {
+    if width <= 0 || height <= 0 {
+        return None;
+    }
+    Some(format!(
+        "$ErrorActionPreference = 'Stop'; Add-Type -AssemblyName System.Drawing; \
+         $bitmap = New-Object System.Drawing.Bitmap({width}, {height}); \
+         $graphics = [System.Drawing.Graphics]::FromImage($bitmap); \
+         try {{ $graphics.CopyFromScreen({left}, {top}, 0, 0, $bitmap.Size); \
+         $bitmap.Save($env:{CAPTURE_OUT_VAR}, [System.Drawing.Imaging.ImageFormat]::Png) }} \
+         finally {{ $graphics.Dispose(); $bitmap.Dispose() }}"
+    ))
 }
 
 /// One row of `soak.csv`.
@@ -420,6 +444,15 @@ mod tests {
                 .to_string()
                 .contains("cannot run")
         );
+    }
+
+    #[test]
+    fn the_capture_script_holds_only_the_rectangle() {
+        let script = capture_script(-8, 12, 1920, 1080).unwrap();
+        assert!(script.contains("Bitmap(1920, 1080)") && script.contains("CopyFromScreen(-8, 12, 0, 0"), "{script}");
+        assert!(script.contains(&format!("$env:{CAPTURE_OUT_VAR}")) && !script.contains(".png"), "{script}");
+        assert_eq!(capture_script(0, 0, 0, 1080), None);
+        assert_eq!(capture_script(0, 0, 1920, -1), None);
     }
 
     #[test]

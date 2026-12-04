@@ -197,8 +197,9 @@ from an administrator's console session), or with FreeRDP from another machine
 leaves the session running but without a client, so measure only while connected.
 
 **A job.** `rds-bench enqueue --queue C:\bench\queue --app NAME --exe PATH --pdf PATH --client
-NAME [--arg A]... [--env K=V]... [--id ID] [--kind scroll|screenshot]
-[--control-cli PATH] [--close polite|force] [--title TEXT] [--modifiers ctrl] [--affinity N]` writes `<id>.json` into the queue, and refuses an id
+NAME [--arg A]... [--env K=V]... [--id ID] [--kind scroll|screenshot|soak]
+[--control-cli PATH] [--close polite|force] [--title TEXT] [--modifiers ctrl] [--affinity N]
+[--cycles N --cycle-minutes M]` writes `<id>.json` into the queue, and refuses an id
 that is already queued or taken by the agent. The agent refuses a job file not named `<id>.json`. `--arg` goes before
 the PDF path. The agent looks at the queue every 2 s, moves the job to `queue/running/` and, when
 it ends, to `queue/done/`. A job file that does not read, or whose id already has a run folder,
@@ -256,6 +257,25 @@ A screenshot job (`--kind screenshot --control-cli mpdf-cli.exe`, mPDF only) sta
 temporary folder, removed after the run, never in the run folder), waits the warm-up and until `ui state` shows the job's PDF open and active (30 s at
 most), and saves that state and `ui screenshot`; each call gets 60 s.
 
+A soak job (`--kind soak --control-cli mpdf-cli.exe --cycles N --cycle-minutes M`, mPDF only, at
+least 2 cycles and at most 24 hours in all) keeps mPDF open for hours while the session is
+disconnected and reconnected from outside (a FreeRDP loop on another machine). Cycle n is planned
+n − 1 cycle lengths after the first, on the agent's own clock. A cycle starts scrolling only once
+`SendInput` gets through (it fails while the session is disconnected or locked), and
+`cycles.csv` records how late that was. Each cycle sends 300 wheel notches at 20 a second (a
+disconnect part way is waited out and the rest sent after clicking into the window again), then
+`ui key key=Home`, waits 5 s, saves `ui state` and `ui screenshot` (mPDF's own buffer) and copies
+the window's client area from the session's screen with PowerShell's
+`Graphics.CopyFromScreen` (winsafe reads pixels back only through an `unsafe` call). A capture
+that fails or takes over 30 s leaves no picture and is noted in `cycles.csv`. A dialog in mPDF,
+or the app's window or process going away, ends the soak with `error.txt`. Every minute a row of
+`soak.csv` sums GDI and USER objects, handles and private bytes over the job's processes (blank
+when one could not be read).
+
+Every external tool the agent runs (`cmd`, `wevtutil`, `reg`, `qwinsta`, `tasklist`, `taskkill`,
+`typeperf`, the capture) is ended after 30 s, and a run whose tool timed out fails with that in
+`error.txt` instead of holding the agent.
+
 **The run folder** `runs/<id>/`:
 
 | File | What |
@@ -270,6 +290,7 @@ most), and saves that state and `ui screenshot`; each call gets 60 s.
 | `mpdf.log` | what mPDF wrote to its diagnostics log during the run, for mPDF jobs: from the Desktop, or where mPDF puts it when the Desktop cannot be written |
 | `state.json`, `screen.png` | screenshot jobs |
 | `state-before.json`, `state-after.json` | scroll jobs with `--control-cli` |
+| `soak.csv`, `cycles.csv`, `state-<n>.json`, `cycle-<n>.png`, `screen-<n>.png` | soak jobs: resources every minute, each cycle's start, notches, whether the window was still maximised and the capture worked, and its state, buffer and screen pictures |
 | `error.txt` | why a run failed |
 
 The folder is called `<id>.partial` while the run is under way and gets its name once the app is
@@ -301,6 +322,15 @@ the run's id and fingerprint. `rds-bench compare RUN_DIR RUN_DIR...` says whethe
 agree within 10 %, and refuses invalid runs, a run given twice (by path or by run id), a run
 without `run.json`, a `summary.json` that is not the summary of its folder's `run.json`, and runs
 whose fingerprints differ, naming the fields.
+
+`rds-bench soak-summary RUN_DIR [--warmup-minutes N]` (60 unless given) prints a soak's verdict:
+the range of GDI and USER objects after the warm-up, the least-squares growth of handles and of
+private memory per hour after it, the private peak after the warm-up over the peak during it,
+and whether every cycle's buffer and screen pictures are identical to the first cycle's
+(`png-diff` max 0). `flat` needs GDI and USER ranges of at most 2, at most 10 handles and 2 MiB an
+hour, a peak at most 32 MiB over the warm-up's, and every picture checked and identical: a
+missing picture (a failed capture, a cycle that was never connected) is unknown and fails it. It
+exits 1 unless the soak is flat, and also when the run has an `error.txt`.
 
 **What the server sends.** Connected with FreeRDP at `/log-level:TRACE`, `rds-bench gfx-log
 FILE` counts the graphics messages in the client's log: copies within the screen
