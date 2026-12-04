@@ -23,7 +23,7 @@
 use std::fs::{File, TryLockError};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use crate::PdfCraftApp;
 
@@ -59,18 +59,34 @@ pub struct RecoveryStore {
 }
 
 /// An open, exclusively locked `instance-<pid>-<n>.lock` in the folder, released and removed
-/// with the last clone of its store.
+/// with the last clone of its store, or earlier by [`RecoveryStore::release`].
 #[derive(Debug)]
 struct InstanceLock {
     name: String,
     path: PathBuf,
-    file: File,
+    /// `None` once released.
+    file: Mutex<Option<File>>,
+}
+
+impl InstanceLock {
+    fn held(&self) -> bool {
+        self.file.lock().unwrap_or_else(PoisonError::into_inner).is_some()
+    }
+
+    fn release(&self) {
+        // Taking the file out can't leave it half-released, so a poisoned lock is still usable.
+        let file = self.file.lock().unwrap_or_else(PoisonError::into_inner).take();
+        if let Some(file) = file {
+            let _ = file.unlock();
+            drop(file);
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
 }
 
 impl Drop for InstanceLock {
     fn drop(&mut self) {
-        let _ = self.file.unlock();
-        let _ = std::fs::remove_file(&self.path);
+        self.release();
     }
 }
 
@@ -118,7 +134,7 @@ impl RecoveryStore {
                 Err(TryLockError::Error(e)) => Err(e),
             });
             match locked {
-                Ok(file) => Some(InstanceLock { name, path, file }),
+                Ok(file) => Some(InstanceLock { name, path, file: Mutex::new(Some(file)) }),
                 Err(e) => {
                     let _ = std::fs::remove_file(&path);
                     log::warn!("recovery folder {} can't be claimed: {e}", self.dir.display());
@@ -128,8 +144,22 @@ impl RecoveryStore {
         });
     }
 
+    /// Let the folder go while this instance still runs, keeping every snapshot: a second
+    /// instance then offers them as a crash's leftovers. For a restart, whose next process
+    /// recovers what this one leaves unsaved. Snapshots written after this name no instance.
+    /// A store never claimed can't claim afterwards.
+    pub fn release(&self) {
+        match self.lock.get() {
+            Some(Some(lock)) => lock.release(),
+            Some(None) => {}
+            None => {
+                let _ = self.lock.set(None);
+            }
+        }
+    }
+
     fn own_lock(&self) -> Option<&InstanceLock> {
-        self.lock.get().and_then(Option::as_ref)
+        self.lock.get().and_then(Option::as_ref).filter(|l| l.held())
     }
 
     /// The name of this instance's lock file, for the snapshots it writes.
@@ -528,6 +558,27 @@ mod idle_tests {
         });
         let distinct: std::collections::HashSet<&PathBuf> = dirs.iter().collect();
         assert_eq!(distinct.len(), 200);
+    }
+
+    /// Releasing lets another instance offer this one's snapshots while it still runs, keeps the
+    /// snapshots, and doesn't claim again.
+    #[test]
+    fn a_released_store_keeps_its_snapshots_for_the_next_instance() {
+        let dir = TestDir::new();
+        let store = RecoveryStore::new(dir.path());
+        store.claim();
+        let meta = RecoveryMeta { key: "k".into(), name: "a.pdf".into(), path: None, saved_at: 0, encrypted: false, instance: store.instance() };
+        store.write(&meta, b"%PDF-1.7").unwrap();
+        assert!(RecoveryStore::new(dir.path()).list().is_empty(), "held by a live instance");
+        store.release();
+        assert_eq!(store.instance(), None);
+        assert_eq!(RecoveryStore::new(dir.path()).list().len(), 1, "offered once let go");
+        store.claim();
+        assert_eq!(store.instance(), None, "not claimed again");
+        let unclaimed = RecoveryStore::new(dir.path());
+        unclaimed.release();
+        unclaimed.claim();
+        assert_eq!(unclaimed.instance(), None, "a released store never claims");
     }
 
     fn frame(app: &mut PdfCraftApp, ctx: &egui::Context, now: std::time::Instant) -> Duration {

@@ -142,6 +142,7 @@ use platform::open_worker;
 pub use platform::perf;
 use platform::pickers;
 pub use platform::portable;
+pub use platform::restart;
 pub use platform::ui_scale;
 pub use platform::window_controls;
 #[cfg(test)]

@@ -644,6 +644,8 @@ impl eframe::App for PdfCraftApp {
     /// every open tab, keeps running; see `frame_guard`.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.begin_logic();
+        // On its own: a frame whose logic panics must not keep the work from the next process.
+        self.guarded_frame(|app| app.answer_restart(ctx));
         self.guarded_frame(|app| app.logic_unguarded(ctx));
         if self.frame_panicked {
             self.close_after_panic(ctx);
@@ -664,6 +666,52 @@ impl eframe::App for PdfCraftApp {
 }
 
 impl PdfCraftApp {
+    /// The window can no longer be shown and a restart was asked for (`platform::restart`): keep
+    /// every unsaved change for the next process and close without the "save changes?" question,
+    /// which nobody could see. Typing not yet in its document goes in first, as Save does; the
+    /// documents with unsaved changes are then autosaved and the recovery folder let go, so the
+    /// next start offers them. The saved documents are named to open again, in tab order.
+    fn answer_restart(&mut self, ctx: &egui::Context) {
+        let Some(reason) = restart::pending(ctx) else { return };
+        log::warn!("getting ready to restart: {reason}");
+        let mut typing: Vec<pdfcraft_engine::DocId> = Vec::new();
+        for i in 0..self.views.len() {
+            if let Some(id) = self.views.get(i).map(|v| v.id).filter(|id| !typing.contains(id))
+                && self.has_unsaved_typing(i)
+            {
+                typing.push(id);
+            }
+        }
+        for id in typing {
+            if !self.commit_typing_in(id) {
+                log::warn!("typing in a document could not be committed before the restart");
+            }
+        }
+        self.autosave_now();
+        if self.session.has_pending_autosave() || (self.recovery.is_none() && self.first_dirty().is_some()) {
+            log::error!("unsaved changes could not be autosaved before the restart");
+        }
+        if let Some(store) = &self.recovery {
+            store.release();
+        }
+        let mut paths: Vec<std::path::PathBuf> = Vec::new();
+        let mut seen: Vec<pdfcraft_engine::DocId> = Vec::new();
+        for view in &self.views {
+            if seen.contains(&view.id) {
+                continue;
+            }
+            seen.push(view.id);
+            // A document with unsaved changes waits in the recovery folder, with its path.
+            if let Some(path) = self.session.get(view.id).filter(|d| !d.dirty).and_then(|d| d.path.as_deref()) {
+                paths.push(std::path::PathBuf::from(path));
+            }
+        }
+        restart::answer(ctx, restart::Restart { paths });
+        self.close_request = None;
+        self.allow_quit = true;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+
     fn logic_unguarded(&mut self, ctx: &egui::Context) {
         #[cfg(test)]
         self.injected_panic(crate::frame_guard::FramePart::Logic);
