@@ -629,15 +629,15 @@ fn remove_claim(claim: &std::fs::File, new: &Path) {
 }
 
 /// Why a move that has to stay inside a folder is refused on a system without a move that can
-/// be kept there (Windows).
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+/// be kept there (Windows, and the Linux build used only for development).
+#[cfg(not(target_os = "macos"))]
 fn no_rooted_move() -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::Unsupported, RenameFailure::NoRootedMove)
 }
 
-/// The move made below a folder, without following a link (Linux and macOS; see
+/// The move made below a folder, without following a link (macOS; see
 /// [`Session::rename_file_in`]).
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(target_os = "macos")]
 mod rooted {
     use rustix::fs::{AtFlags, Mode, OFlags, RenameFlags, openat, renameat, renameat_with, statat};
     use rustix::io::Errno;
@@ -765,7 +765,7 @@ impl Session {
     /// rename, one step of the file system that leaves the file under exactly one name whenever
     /// the process stops, and refused on a file system that has no such step.
     ///
-    /// With the write folder `root` the caller is confined to, on Linux and macOS the move itself
+    /// With the write folder `root` the caller is confined to, on macOS the move itself
     /// is made below that folder, with no link followed on the way (the folder is opened, each
     /// name down to the file's folder is opened with `O_NOFOLLOW`, and the file is renamed with
     /// `renameat` there), so a folder swapped for a link between the caller's check and the move
@@ -774,7 +774,8 @@ impl Session {
     ///
     /// Windows has no such move behind a safe function (its folders are opened by path, and
     /// `MoveFileExW` takes two paths), so with a `root` every rename is refused there
-    /// ([`no_rooted_move`]), and on any other system. Without one the move is the same everywhere.
+    /// ([`no_rooted_move`]), and on any other system, the Linux build used only for development
+    /// included. Without one the move is the same everywhere.
     pub fn rename_file_in(&mut self, id: DocId, typed: &str, root: Option<&Path>) -> Result<String, RenameError> {
         self.rename_with(id, typed, root, true)
     }
@@ -827,9 +828,9 @@ impl Session {
         // move (a sync client, another program): `move_no_replace` refuses to replace it.
         let step = |from: &Path, to: &Path| -> std::io::Result<()> {
             if let Some(_root) = root {
-                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                #[cfg(target_os = "macos")]
                 return rooted::move_no_replace(_root, from, to);
-                #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+                #[cfg(not(target_os = "macos"))]
                 return Err(no_rooted_move());
             }
             move_no_replace(from, to, strict)
@@ -1158,7 +1159,7 @@ mod tests {
     }
 
     /// A move that is refused where neither a no-replace rename nor a hard link can be had (a
-    /// strict caller's, and the confined one on Linux) says what to do instead.
+    /// strict caller's) says what to do instead.
     #[cfg(not(windows))]
     #[test]
     fn a_move_that_cannot_be_made_safely_says_what_to_do() {
@@ -1566,7 +1567,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(target_os = "macos")]
     #[test]
     fn a_folder_swapped_for_a_link_out_of_the_root_is_refused() {
         let base = std::env::temp_dir().join(format!("pdfcraft-rename-root-{}", std::process::id()));
@@ -1597,9 +1598,10 @@ mod tests {
     }
 
     /// A rename confined to a folder, its file's folder swapped for a link after the caller's
-    /// check: refused, and neither file moves, where the move is confined (Linux, macOS). On
-    /// other systems every confined rename is refused, saying what to do. Without a folder to
-    /// stay in, the rename goes ahead on all of them.
+    /// check: refused, and neither file moves, where the move is confined (macOS). On other
+    /// systems (Windows, the Linux build used only for development) every confined rename is
+    /// refused, saying what to do. Without a folder to stay in, the rename goes ahead on all of
+    /// them.
     #[test]
     fn a_confined_rename_stays_inside_the_folder_or_is_refused() {
         let base = std::env::temp_dir().join(format!("pdfcraft-rename-confined-{}", std::process::id()));
@@ -1620,7 +1622,7 @@ mod tests {
         assert_eq!(session.rename_file_in(id, "", Some(&root)), Err(RenameError::Empty));
         assert_eq!(session.rename_file_in(id, "a", Some(&root)), Ok(file.to_string_lossy().into_owned()), "the name it has");
         let confined = session.rename_file_in(id, "b", Some(&root));
-        if cfg!(any(target_os = "linux", target_os = "macos")) {
+        if cfg!(target_os = "macos") {
             assert!(confined.is_ok_and(|to| to.ends_with("b.pdf")));
             assert_eq!(names_in(&root.join("sub")), ["b.pdf"]);
         } else {
@@ -1653,7 +1655,7 @@ mod tests {
         assert_eq!(kind(Error::other("disk error")), RenameFailure::Other("disk error".into()));
         #[cfg(not(windows))]
         assert_eq!(kind(no_safe_move()), RenameFailure::NoSafeMove);
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        #[cfg(not(target_os = "macos"))]
         assert_eq!(kind(no_rooted_move()), RenameFailure::NoRootedMove);
         assert_eq!(
             RenameError::Failed(RenameFailure::NoSafeMove).to_string(),

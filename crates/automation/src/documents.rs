@@ -188,9 +188,9 @@ impl Automation {
             let shown = target.to_string_lossy().into_owned();
             self.resolve_for(&shown, file_access::Access::Write, true)?;
         }
-        // The move is made below the write folder (Linux, macOS: no link on the way is followed, so
-        // a folder swapped for a link after the checks above can't carry the file out), and
-        // refused where the system has no such move (Windows).
+        // The move is made below the write folder (macOS: no link on the way is followed, so a
+        // folder swapped for a link after the checks above can't carry the file out), and refused
+        // on every other system (Windows, the Linux build used only for development).
         let root = match (self.roots.as_ref().and_then(|r| r.write_root()), self.root.as_deref()) {
             (Some(w), Some(r)) => Some(if r.starts_with(w) { r } else { w }),
             (w, r) => w.or(r),
