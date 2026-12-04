@@ -190,6 +190,7 @@ fn step() -> impl Strategy<Value = Step> {
         2 => (-60.0_f32..60.0).prop_map(Step::Scroll),
         1 => Just(Step::ToggleMenu),
         2 => (0.0_f32..400.0, 0.0_f32..300.0).prop_map(|(x, y)| Step::Hover(x, y)),
+        1 => Just(Step::HoverButton),
         2 => prop::sample::select(vec!['a', 'm', 'Z', ' ', '7', 'ä', '€']).prop_map(Step::Type),
         3 => (0_u32..1500).prop_map(Step::Tick),
         2 => (0_i32..400, 0_i32..300, 1_i32..200, 1_i32..150).prop_map(|(x, y, w, h)| Step::Expose(PixelRect::new(x, y, x + w, y + h))),
@@ -266,18 +267,23 @@ fn every_generated_kind_of_step_changes_the_picture() {
     assert_eq!(redraws(true, &[Step::Tick(600)]), Some(false), "with reduced effects the caret does not blink");
     assert_eq!(redraws(false, &[Step::Tick(600)]), Some(true), "the caret blinks");
 
-    let mut run = Run::new(true);
-    run.step(&Step::Nothing);
-    let Some(button) = run.scene.button else { panic!("the scene shows a button") };
-    let centre = button.center();
-    run.step(&Step::Hover(centre.x, centre.y));
-    run.step(&Step::Nothing);
-    let Some(before) = run.step(&Step::Nothing) else { panic!("the window has pixels") };
-    assert_eq!(before.composed.redrawn, Vec::new(), "the hovered button has settled");
-    let Some(tooltip) = run.step(&Step::Tick(1500)) else { panic!("the window has pixels") };
-    assert!(
-        tooltip.composed.redrawn.iter().any(|rect| rect.y1 as f32 > button.max.y + 8.0),
-        "the tooltip shows below the button: {:?}",
-        tooltip.composed
-    );
+    // The tooltip goes through the same check as everything else: hovering the button, waiting
+    // until the hover has settled and the tooltip shows.
+    let mut layout = Scene::new(320, 200);
+    // Nothing composes this pass, so its texture changes are let go on purpose.
+    layout.run(Vec::new()).textures.clear();
+    let Some(button) = layout.button else { panic!("the scene shows a button") };
+    let steps = [Step::Nothing, Step::HoverButton, Step::Nothing, Step::Nothing, Step::Tick(1500)];
+    for reduced_effects in [true, false] {
+        let composed = check(&steps, reduced_effects).unwrap_or_else(|message| panic!("{message}"));
+        if reduced_effects {
+            let Some(Some(before)) = composed.get(3) else { panic!("the window has pixels") };
+            assert_eq!(before.redrawn, Vec::new(), "the hovered button has settled");
+        }
+        let Some(Some(tooltip)) = composed.get(4) else { panic!("the window has pixels") };
+        assert!(
+            tooltip.redrawn.iter().any(|rect| rect.y1 as f32 > button.max.y + 8.0),
+            "the tooltip shows below the button (reduced effects {reduced_effects}): {tooltip:?}"
+        );
+    }
 }

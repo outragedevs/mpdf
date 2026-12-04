@@ -23,6 +23,9 @@ pub(crate) mod scene {
         ToggleMenu,
         /// The pointer moved here, in points.
         Hover(f32, f32),
+        /// The pointer moved onto the middle of the button with the tooltip, where the last pass
+        /// put it (nowhere before the first pass).
+        HoverButton,
         /// A character typed into the focused field.
         Type(char),
         /// The clock moves on this many milliseconds (the caret blinks, a tooltip shows).
@@ -115,8 +118,6 @@ pub(crate) mod scene {
             }
         }
 
-        /// Runs one pass of the scene with `events` and tessellates it. Texture changes pile up
-        /// in the result until a composer takes them in.
         /// Lets `step` happen and runs the next pass. A window without pixels gives no frame (the
         /// step still changes the scene).
         pub(crate) fn step(&mut self, step: &Step) -> Option<FrameData> {
@@ -127,6 +128,7 @@ pub(crate) mod scene {
                 Step::Scroll(by) => self.scroll = (self.scroll + by).clamp(0.0, 400.0),
                 Step::ToggleMenu => self.menu = !self.menu,
                 Step::Hover(x, y) => events.push(egui::Event::PointerMoved(egui::pos2(*x, *y))),
+                Step::HoverButton => events.extend(self.button.map(|button| egui::Event::PointerMoved(button.center()))),
                 Step::Type(c) => events.push(egui::Event::Text(c.to_string())),
                 Step::Tick(ms) => self.time += f64::from(*ms) / 1000.0,
                 Step::TextureEdit => self.edit_image(),
@@ -152,6 +154,8 @@ pub(crate) mod scene {
             }
         }
 
+        /// Runs one pass of the scene with `events` and tessellates it. Texture changes pile up
+        /// in the result until a composer takes them in.
         pub(crate) fn run(&mut self, events: Vec<egui::Event>) -> FrameData {
             let reduced = self.reduced_effects;
             let animation_time = egui::Style::default().animation_time;
