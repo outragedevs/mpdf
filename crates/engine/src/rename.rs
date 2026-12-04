@@ -97,7 +97,7 @@ impl std::fmt::Display for RenameFailure {
             ),
             Self::NoRootedMove => write!(
                 f,
-                "this system can't keep a rename inside the allowed folder if a folder on the way is replaced meanwhile: rename it in the file manager, or from a session started without --root, then open it again"
+                "this system can't keep a rename inside the allowed folder if a folder on the way is replaced meanwhile: rename it in the file manager, or from a session not confined to a folder (started without --root or --automation-write-root), then open it again"
             ),
             Self::Other(why) => write!(f, "{why}"),
         }
