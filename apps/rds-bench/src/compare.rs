@@ -143,7 +143,7 @@ pub struct Info {
     pub spread: Option<f64>,
 }
 
-/// The numbers shown but not gated: what steps 3 and 4 change.
+/// The numbers shown but not gated: what a run's encoder and painter cost per frame.
 const SHOWN: [(&str, Read); 8] = [
     ("sent_kbps", |s| s.sent_kbps),
     ("cpu_ms_per_output_frame", |s| s.cpu_ms_per_output_frame),

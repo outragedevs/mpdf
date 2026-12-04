@@ -8,8 +8,11 @@
 //!     {drawn:.1} Mpx drawn, {presented:.1} Mpx presented[, input to present p95 {lat:.1} ms][, {shifted:.1} Mpx shifted]
 //! ```
 //!
-//! (one line in the log). The trial's lines lack the latency part and step 3's lack the shifted
-//! part; both read. The log's time stamps are UTC (`2026-12-04T18:29:04.182Z`), while a run's
+//! (one line in the log). Lines without the latency part, or without the shifted part, read as
+//! well. Each line is written at the end of the period it sums up, [`LINE_WINDOW`] long, and
+//! counts for the scroll phase only when that whole period lies inside it, as the CPU intervals
+//! do: the line ending just after scrolling starts is the warm-up's, and the one ending just
+//! after it stops holds idle time. The log's time stamps are UTC (`2026-12-04T18:29:04.182Z`), while a run's
 //! phases are in the server's local time like typeperf's rows; [`phases_in_utc`] moves them onto
 //! the log's clock by the bias typeperf writes in its header.
 
@@ -21,6 +24,9 @@ use crate::summary::{Phases, median};
 /// Largest `mpdf.log` `summarize` reads: the agent copies at most 64 MiB of it.
 pub const MAX_LOG_BYTES: u64 = 64 * 1024 * 1024;
 
+/// The period one summary line sums up: mPDF writes a line every 5 s of painting.
+pub const LINE_WINDOW: TimeDelta = TimeDelta::seconds(5);
+
 /// What marks a painter summary line.
 const MARKER: &str = "software painter: ";
 
@@ -28,7 +34,7 @@ const MARKER: &str = "software painter: ";
 /// unchanged ones included, as the line's own average does.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct PainterSummary {
-    /// Summary lines stamped inside the scroll phase.
+    /// Summary lines whose period lies inside the scroll phase.
     pub lines: u32,
     /// Milliseconds per frame over all those lines' frames.
     pub paint_ms_mean: f64,
@@ -57,14 +63,16 @@ struct Line {
 }
 
 /// The painter's summary over the scroll phase of `phases`, which must be on the log's clock
-/// (UTC, see [`phases_in_utc`]). `None` when no painter line is stamped inside the scroll phase:
-/// the app did not paint in software then (Acrobat, mPDF on the GPU) or wrote no log.
+/// (UTC, see [`phases_in_utc`]). `None` when no painter line's period lies inside the scroll
+/// phase (the app did not paint in software then: Acrobat, mPDF on the GPU), or when the lines'
+/// numbers add up to more than a float holds (a hostile file; summary.json would hold `null`).
 pub fn parse(log: &str, phases: &Phases) -> Option<PainterSummary> {
     let lines: Vec<Line> = log
         .lines()
         .filter_map(|text| {
             let (stamp, line) = parse_line(text)?;
-            (phases.scroll_start <= stamp && stamp < phases.scroll_end).then_some(line)
+            let from = stamp.checked_sub_signed(LINE_WINDOW)?;
+            (phases.scroll_start <= from && stamp <= phases.scroll_end).then_some(line)
         })
         .collect();
     if lines.is_empty() {
@@ -77,7 +85,7 @@ pub fn parse(log: &str, phases: &Phases) -> Option<PainterSummary> {
     let sum = |read: fn(&Line) -> f64| lines.iter().map(read).fold(0.0, |a, b| a + b);
     let present = |read: fn(&Line) -> Option<f64>| lines.iter().filter_map(read).collect::<Vec<_>>();
     let shifted = present(|l| l.shifted_mpx);
-    Some(PainterSummary {
+    let summary = PainterSummary {
         lines: u32::try_from(lines.len()).unwrap_or(u32::MAX),
         paint_ms_mean: per_frame(sum(|l| l.each_ms * l.frames as f64)),
         paint_p95_ms_median: median(&lines.iter().map(|l| l.p95_ms).collect::<Vec<_>>()).unwrap_or(0.0),
@@ -85,7 +93,16 @@ pub fn parse(log: &str, phases: &Phases) -> Option<PainterSummary> {
         drawn_mpx_per_frame: per_frame(sum(|l| l.drawn_mpx)),
         presented_mpx_per_frame: per_frame(sum(|l| l.presented_mpx)),
         shifted_mpx_per_frame: (!shifted.is_empty()).then(|| per_frame(shifted.iter().fold(0.0, |a, b| a + b))),
-    })
+    };
+    let numbers = [
+        Some(summary.paint_ms_mean),
+        Some(summary.paint_p95_ms_median),
+        summary.input_p95_ms_median,
+        Some(summary.drawn_mpx_per_frame),
+        Some(summary.presented_mpx_per_frame),
+        summary.shifted_mpx_per_frame,
+    ];
+    numbers.iter().flatten().all(|v| v.is_finite()).then_some(summary)
 }
 
 /// A log line's UTC time stamp and painter numbers; `None` for any other line, or a painter line
@@ -155,7 +172,7 @@ mod tests {
 
     #[test]
     fn painter_lines_inside_the_scroll_phase_are_summarised() {
-        let log = include_str!("../tests/data/painter-step3.log"); // two lines before, three inside, one after
+        let log = include_str!("../tests/data/painter-latency.log"); // two lines before, three inside, one after
         let s = parse(log, &phases_fixture()).unwrap();
         assert_eq!(s.lines, 3);
         assert!((s.paint_p95_ms_median - 2.1).abs() < 1e-9);
@@ -168,11 +185,45 @@ mod tests {
     }
 
     #[test]
-    fn trial_lines_without_latency_still_parse() {
-        let s = parse(include_str!("../tests/data/painter-trial.log"), &phases_fixture()).unwrap();
+    fn lines_without_latency_still_parse() {
+        // A real run's lines, as stamped (UTC), and its scroll phase moved onto that clock.
+        let phases = Phases {
+            scroll_start: utc("2026-12-04T18:29:04.145Z"),
+            scroll_end: utc("2026-12-04T18:29:24.145Z"),
+            idle_end: utc("2026-12-04T18:29:34.145Z"),
+        };
+        let s = parse(include_str!("../tests/data/painter-no-latency.log"), &phases).unwrap();
         assert_eq!(s.input_p95_ms_median, None);
-        assert_eq!(s.lines, 4);
-        assert!((s.paint_p95_ms_median - 2.05).abs() < 1e-9);
+        // The warm-up line (stamped 37 ms after scrolling starts, p95 20.1 ms) and the line that
+        // ends 71 ms after it stops are out: the 09, 14 and 19 s lines, p95 2.3, 2.0 and 2.1 ms.
+        assert_eq!(s.lines, 3);
+        assert!((s.paint_p95_ms_median - 2.1).abs() < 1e-9);
+        assert!((s.paint_ms_mean - (1.3 + 1.2 + 1.2) / 3.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_line_counts_only_when_its_whole_period_is_in_the_phase() {
+        let line = |stamp: &str| {
+            format!(
+                "{stamp} DEBUG [main] diagnostics: software painter: 10 frames (0 unchanged), 1.0 ms each, p95 2.0 ms, 1.0 Mpx drawn, 1.0 Mpx presented\n"
+            )
+        };
+        // Periods 05..10 and 20..25 lie inside 05..25, at both edges.
+        let edges = line("2026-12-04T10:00:10.000Z") + &line("2026-12-04T10:00:25.000Z");
+        assert_eq!(parse(&edges, &phases_fixture()).unwrap().lines, 2);
+        // 04.999..09.999 starts before the phase; 20.001..25.001 ends after it.
+        let outside = line("2026-12-04T10:00:09.999Z") + &line("2026-12-04T10:00:25.001Z");
+        assert_eq!(parse(&outside, &phases_fixture()), None);
+    }
+
+    #[test]
+    fn sums_beyond_a_float_give_nothing() {
+        let huge = format!(
+            "2026-12-04T10:00:10.000Z software painter: 10 frames (0 unchanged), 1.0 ms each, p95 2.0 ms, {0} Mpx drawn, 1.0 Mpx presented\n\
+             2026-12-04T10:00:15.000Z software painter: 10 frames (0 unchanged), 1.0 ms each, p95 2.0 ms, {0} Mpx drawn, 1.0 Mpx presented\n",
+            "9".repeat(308)
+        );
+        assert_eq!(parse(&huge, &phases_fixture()), None);
     }
 
     #[test]
@@ -215,7 +266,7 @@ mod tests {
         assert_eq!(typeperf_bias("\"(PDH-CSV 4.0)\""), None);
         assert_eq!(typeperf_bias("\"(PDH-CSV 4.0) (X)(99999)\""), None);
         assert_eq!(typeperf_bias(""), None);
-        // The trial's run: phases at 19:29 local, painter lines at 18:29Z.
+        // A real run: phases at 19:29 local, painter lines at 18:29Z.
         let local = Phases {
             scroll_start: utc("2026-12-04T19:29:04.145Z"),
             scroll_end: utc("2026-12-04T19:29:24.145Z"),
