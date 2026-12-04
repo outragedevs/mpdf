@@ -73,7 +73,9 @@ the automation tools and the tests. Removed so far:
   macOS uses it. The app-drawn title bar in the interface stays, unused, until the tab strip is
   reworked. The workspace still compiles and its tests pass on Linux, so development and
   headless testing can run there (owner, 2026-12-04). Nothing is packaged or released for it:
-  the file rename, font folders and the single-launch check take their Unix or plain paths there.
+  the file rename, font folders and the single-launch check take their Unix or plain paths there,
+  and a rename on a drive with neither a no-replace rename nor hard links is refused, also in the
+  dialog.
   Case-insensitive (casefolded) Linux file systems are not supported by this development build:
   a rename that changes only letter case may report success there while the old spelling stays.
 - **Interface languages other than English, German and Polish.** The build embeds only the
