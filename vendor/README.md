@@ -33,11 +33,15 @@ The patches change the Win32 backend and add one method:
 1. No panic in the Win32 backend. A bitmap or device context that cannot be made, a device
    context thread that cannot be spawned, a poisoned lock, a closed channel, `buffer_mut` before
    `resize` and a size Windows cannot take are returned as `SoftBufferError::PlatformError` or
-   `SizeOutOfRange`. A drop that cannot reach the device context thread leaks the context.
+   `SizeOutOfRange`. A drop that cannot reach the device context thread leaks the context. A
+   dropped buffer selects the stock bitmap back into its device context before deleting its
+   own, so the bitmap is freed (a bitmap still selected into a context is not).
 2. `present_with_damage` validates only the rectangles it copied (clipped to the buffer), where
    upstream validated the whole window. A region Windows invalidated outside the damage, after a
    restore from minimized or a Remote Desktop reconnect, stays pending and arrives as `WM_PAINT`
-   instead of staying black. A rectangle whose copy fails is not validated either.
+   instead of staying black. A rectangle whose copy fails is not validated either. A full
+   `present` validates only the buffer's rectangle too: a part of the window larger than the
+   buffer stays pending.
 3. `Surface::present_kept(&mut self, rects)` copies the bitmap presented last to `rects` of the
    window and validates them, without a new buffer: the answer to `WM_PAINT` from the kept
    pixels. It fails before the first present and returns `SoftBufferError::Unimplemented` on
@@ -46,8 +50,9 @@ The patches change the Win32 backend and add one method:
 Patches 2 and 3 take their idea from rust-windowing/softbuffer#375, which presents the region
 Windows asks to repaint from the buffer; they were written by hand for this copy under softbuffer's
 MIT OR Apache-2.0 licence. The rectangle clipping lives in `src/util.rs`, outside the Windows-only
-backend, so `cargo test --manifest-path vendor/softbuffer/Cargo.toml` runs its tests on any
-platform. The backend itself is compiled for Windows by `cargo xwin check --target
+backend, so `cargo test --manifest-path vendor/softbuffer/Cargo.toml --lib` runs its tests on
+any platform. `--lib` is needed because the README's doctest includes
+`examples/utils/winit_app.rs`, which the published package does not ship. The backend itself is compiled for Windows by `cargo xwin check --target
 x86_64-pc-windows-msvc -p pdfcraft` and its behaviour is checked on Windows with the CPU renderer.
 
 ## mPDF's craft-libs fork: three rendering fixes and a TIFF page opener

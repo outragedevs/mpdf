@@ -43,6 +43,9 @@ struct Buffer {
     width: NonZeroU32,
     height: NonZeroU32,
     len: usize,
+    // PdfCraft patch: the object `bitmap` replaced in `dc` (the stock bitmap), selected back
+    // before `bitmap` is deleted, since a bitmap still selected into a DC is not freed.
+    previous: Gdi::HGDIOBJ,
     presented: bool,
 }
 
@@ -50,7 +53,9 @@ unsafe impl Send for Buffer {}
 
 impl Drop for Buffer {
     fn drop(&mut self) {
+        // PdfCraft patch: select the stock bitmap back first, so `DeleteObject` frees ours.
         unsafe {
+            Gdi::SelectObject(self.dc, self.previous);
             Gdi::DeleteObject(self.bitmap);
         }
 
@@ -138,23 +143,29 @@ impl Buffer {
                 0,
             )
         };
-        let failure = |what: &str| {
-            let error = io::Error::last_os_error();
+        // Neither failure below leaves `bitmap` selected into `dc`, so it can be deleted as is.
+        let failure = |what: &str, error: Option<io::Error>| {
             if !bitmap.is_null() {
                 unsafe {
                     Gdi::DeleteObject(bitmap);
                 }
             }
             allocator.deallocate(dc).ok();
-            SoftBufferError::PlatformError(Some(what.into()), Some(Box::new(error)))
+            let error = error.map(|error| Box::new(error) as Box<dyn std::error::Error>);
+            SoftBufferError::PlatformError(Some(what.into()), error)
         };
         let Some(pixels) = NonNull::new(pixels).filter(|_| !bitmap.is_null()) else {
-            return Err(failure("CreateDIBSection failed"));
+            return Err(failure(
+                "CreateDIBSection failed",
+                Some(io::Error::last_os_error()),
+            ));
         };
 
-        // A bitmap is selected into a fresh memory DC; NULL means it could not be.
-        if unsafe { Gdi::SelectObject(dc, bitmap) }.is_null() {
-            return Err(failure("SelectObject failed"));
+        // A bitmap is selected into a fresh memory DC; NULL means it could not be. SelectObject
+        // does not set the last OS error, so none is attached.
+        let previous = unsafe { Gdi::SelectObject(dc, bitmap) };
+        if previous.is_null() {
+            return Err(failure("SelectObject failed", None));
         }
 
         Ok(Self {
@@ -164,6 +175,7 @@ impl Buffer {
             height,
             len,
             pixels,
+            previous,
             presented: false,
         })
     }
