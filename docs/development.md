@@ -41,10 +41,14 @@ The existing opt-in UI control channel uses the same preference:
 ```sh
 pdfcraft-cli ui --control /path/to/control.json set key=comment-tool-pinned value=true
 pdfcraft-cli ui --control /path/to/control.json state
+pdfcraft-cli ui --control /path/to/control.json wheel x=700 y=400 dy=-3
 ```
 
 `ui.state.comment_tool_pinned` reports the boolean. `ui.set` accepts `true` or `false` and refuses
 other values before changing the preference. This changes interface settings only.
+
+`ui.wheel` turns the mouse wheel over a point (`line`, `point` or `page` units, spread over 1 to 120
+`steps`); a negative `dy` scrolls the document down.
 
 ## Interface appearance
 

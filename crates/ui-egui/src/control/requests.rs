@@ -70,9 +70,10 @@ impl Control {
                 let name = str_param("key")?;
                 let key = egui::Key::from_name(name)
                     .ok_or_else(|| format!("ui.key: unknown key {name:?} (egui key names: A, Enter, Escape, ArrowDown, F5, …)"))?;
-                let modifiers = modifiers(p.get("modifiers"))?;
+                let modifiers = modifiers(p.get("modifiers"), method)?;
                 self.after_input(key_batches(key, modifiers), json!({ "key": name }), since)
             }
+            "ui.wheel" => self.wheel(p, since),
             "ui.screenshot" => {
                 let region = match p.get("region") {
                     None | Some(Value::Null) => None,
@@ -82,10 +83,73 @@ impl Control {
                 Ok(Handled::Screenshot(region))
             }
             other => Err(format!(
-                "unknown method {other:?} (ui.state, ui.inspect, ui.click, ui.focus, ui.resize, ui.quit, ui.move, ui.drag, ui.type, ui.key, ui.command, ui.commands, ui.set, ui.open, ui.screenshot)"
+                "unknown method {other:?} (ui.state, ui.inspect, ui.click, ui.focus, ui.resize, ui.quit, ui.move, ui.drag, ui.wheel, ui.type, ui.key, ui.command, ui.commands, ui.set, ui.open, ui.screenshot)"
             )),
         })();
         r.unwrap_or_else(|e| Handled::Now(Err(e)))
+    }
+
+    /// Turn the mouse wheel over a point, as `steps` equal notches over as many frames. Signs follow
+    /// `egui::Event::MouseWheel`: a negative `dy` moves the content up, which scrolls a document down.
+    fn wheel(&mut self, p: &Value, since: std::time::Instant) -> Result<Handled, String> {
+        const METHOD: &str = "ui.wheel";
+        // Far beyond any real wheel turn; keeps a typo from flinging the view to the end.
+        const MAX_DELTA: f64 = 10_000.0;
+        only_params(p, METHOD, &["x", "y", "dx", "dy", "unit", "steps", "modifiers"])?;
+        let point = |key: &str| -> Result<f32, String> {
+            p.get(key)
+                .and_then(Value::as_f64)
+                .map(|n| n as f32)
+                .filter(|n| n.is_finite())
+                .ok_or_else(|| format!("{METHOD}: {key} must be a finite coordinate in points"))
+        };
+        // An absent optional delta is 0; anything present must be a finite number within bounds.
+        let delta = |key: &str, optional: bool| -> Result<f32, String> {
+            match p.get(key) {
+                None if optional => Ok(0.0),
+                v => {
+                    let n = v.and_then(Value::as_f64).filter(|n| n.is_finite()).ok_or_else(|| format!("{METHOD}: {key} must be a finite number"))?;
+                    if n.abs() > MAX_DELTA {
+                        return Err(format!("{METHOD}: {key} must be between -{MAX_DELTA} and {MAX_DELTA}"));
+                    }
+                    Ok(n as f32)
+                }
+            }
+        };
+        let pos = egui::pos2(point("x")?, point("y")?);
+        let (dx, dy) = (delta("dx", true)?, delta("dy", false)?);
+        let (unit, name) = match p.get("unit") {
+            None => (egui::MouseWheelUnit::Line, "line"),
+            Some(v) => match v.as_str() {
+                Some("line") => (egui::MouseWheelUnit::Line, "line"),
+                Some("point") => (egui::MouseWheelUnit::Point, "point"),
+                Some("page") => (egui::MouseWheelUnit::Page, "page"),
+                _ => return Err(format!("{METHOD}: unknown unit {v} (line, point, page)")),
+            },
+        };
+        let steps = match p.get("steps") {
+            None => 1,
+            Some(v) => v.as_u64().filter(|n| (1..=120).contains(n)).ok_or_else(|| format!("{METHOD}: steps must be a whole number from 1 to 120"))?,
+        };
+        let modifiers = modifiers(p.get("modifiers"), METHOD)?;
+        // `steps` is at most 120, so the conversion is exact.
+        let notch = egui::vec2(dx, dy) / steps as f32;
+        let event =
+            || egui::Event::MouseWheel { unit, delta: notch, phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Wheel, modifiers };
+        // As `ui.key` and `ui.drag`: the held set goes into the input state first and is released
+        // after, so handlers reading `i.modifiers` (Ctrl+wheel zoom) see it.
+        let held = |mut events: Vec<egui::Event>| {
+            if modifiers != egui::Modifiers::NONE {
+                events.insert(0, egui::Event::ModifiersChanged(modifiers));
+            }
+            events
+        };
+        let mut frames = vec![held(vec![egui::Event::PointerMoved(pos), event()])];
+        frames.extend((1..steps).map(|_| held(vec![event()])));
+        if modifiers != egui::Modifiers::NONE {
+            frames.push(vec![egui::Event::ModifiersChanged(egui::Modifiers::NONE)]);
+        }
+        self.after_input(frames, json!({ "wheel": [dx, dy], "unit": name, "steps": steps }), since)
     }
 
     fn inspect(&self, p: &Value) -> Value {
@@ -134,7 +198,7 @@ impl Control {
             return Err("ui.drag: from and to must be a finite distance apart, in points".into());
         }
         let steps = p.get("steps").and_then(Value::as_u64).unwrap_or(8).clamp(1, 200) as usize;
-        let modifiers = modifiers(p.get("modifiers"))?;
+        let modifiers = modifiers(p.get("modifiers"), "ui.drag")?;
         let which = pointer_button(p, "ui.drag")?;
         // The events carry the modifiers and so does the input state: gestures that read
         // `ui.input(|i| i.modifiers)` (a Ctrl-drag copy, an Alt-drag column select) see them.
@@ -331,7 +395,7 @@ pub(super) fn key_batches(key: egui::Key, modifiers: egui::Modifiers) -> Vec<Vec
     vec![press, release]
 }
 
-fn modifiers(v: Option<&Value>) -> Result<egui::Modifiers, String> {
+fn modifiers(v: Option<&Value>, method: &str) -> Result<egui::Modifiers, String> {
     let mut m = egui::Modifiers::NONE;
     for name in v.and_then(Value::as_array).into_iter().flatten() {
         match name.as_str().unwrap_or("") {
@@ -340,7 +404,7 @@ fn modifiers(v: Option<&Value>) -> Result<egui::Modifiers, String> {
             "alt" | "option" => m.alt = true,
             "ctrl" | "control" => m.ctrl = true,
             "mac_cmd" => m.mac_cmd = true,
-            other => return Err(format!("ui.key: unknown modifier {other:?} (command, shift, alt, ctrl)")),
+            other => return Err(format!("{method}: unknown modifier {other:?} (command, shift, alt, ctrl)")),
         }
     }
     // "command" is ⌘ on macOS and Ctrl elsewhere, as egui expects.
