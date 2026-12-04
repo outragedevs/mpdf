@@ -57,7 +57,9 @@ Notes on the columns:
 - **p95 pass ms** is mPDF's own 95th percentile pass time from `mpdf.log`, read from the
   five-second summaries that lie inside the scroll phase (median of those). It covers the pass
   from `begin_pass` to the end of `App::ui` only: not tessellation, not painting, not presenting.
-- **GDI first → last** is the app's GDI objects at the first and last reading of the measured part.
+- **GDI first → last** is the GDI objects of the process that owns the measured window (for
+  Acrobat, `Acrobat.exe` alone, not its helper processes) at the first and last reading of the
+  measured part.
   Handles: mPDF 367 → 369; Acrobat (all its processes) about 870 → 1650, and 4295 → 5282 in the
   first run, which counted more of its helper processes.
 

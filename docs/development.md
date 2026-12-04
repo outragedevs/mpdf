@@ -237,7 +237,7 @@ most), and saves that state and `ui screenshot`; each call gets 60 s.
 | `tags.json` | Windows build, client, the last RdpCoreTS graphics events (162, 170), session id and window station name (`RDP-Tcp#1`, from `SESSIONNAME` or else `qwinsta`), the session's dwm process id, screen size |
 | `pids.json` | the app's processes in the session, helpers included, as seen when the counters start, when the scroll ends and at the end |
 | `counters.csv`, `counters.txt` | typeperf's samples, once a second, and the counter list it read |
-| `gdi.csv` | the app's GDI and USER objects, once a second; blank where a reading failed |
+| `gdi.csv` | the GDI and USER objects of the process that owns the measured window (not its helper processes), once a second; blank where a reading failed |
 | `wheel.csv` | each notch's planned and actual send time |
 | `phases.json` | start and end of the scroll and idle phases |
 | `mpdf.log` | what mPDF wrote to its diagnostics log during the run, for mPDF jobs: from the Desktop, or where mPDF puts it when the Desktop cannot be written |
