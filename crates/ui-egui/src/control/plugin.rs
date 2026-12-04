@@ -60,6 +60,9 @@ pub(super) fn expire_input(shared: &mut Shared, now: std::time::Instant) {
 /// Synthetic input is bounded like screenshots: a local authenticated client must not be able to
 /// queue unbounded batches (one frame each) and hold the control channel's memory for ever.
 const MAX_QUEUED_BATCHES: usize = 512;
+/// Finished requests remembered for their replies; a reply comes within the 5 s deadline, long
+/// before this many more requests can finish.
+const MAX_FINISHED: usize = 1024;
 
 /// The egui plugin half of the control channel.
 pub struct ControlPlugin {
@@ -121,8 +124,14 @@ impl egui::Plugin for ControlPlugin {
             note_pressed(&mut front.release, events);
         }
         let done = front.batches.is_empty();
+        let request = front.request;
         if done {
             s.inject.pop_front();
+            let at = s.passes;
+            s.finished.push_back((request, at));
+            while s.finished.len() > MAX_FINISHED {
+                s.finished.pop_front();
+            }
         }
         if let Some(events) = events {
             input.events.extend(events);

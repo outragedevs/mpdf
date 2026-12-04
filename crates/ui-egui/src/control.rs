@@ -161,6 +161,10 @@ struct Shared {
     /// pass); page code reads the wheel once a frame, so a second batch in the same frame would
     /// be lost while the request still counted it.
     last_batch_frame: Option<u64>,
+    /// Requests whose last batch went in, with the presented-pass count at that moment: a reply
+    /// waits until that pass is presented, not just for as many frames as it had batches (a
+    /// request queued behind another's batches starts late). The newest `MAX_FINISHED`.
+    finished: VecDeque<(u64, u64)>,
     cleanup: Vec<egui::Event>,
     cancel_pointer: bool,
     cancel_gestures: bool,
@@ -175,6 +179,9 @@ struct Expired {
     applied: usize,
     total: usize,
 }
+
+/// A request whose last batch went in, and the presented-pass count when it did.
+type Finished = (u64, u64);
 
 /// One queued synthetic-input request: its batches are injected one per UI pass.
 struct RequestBatches {
@@ -457,8 +464,13 @@ impl Control {
     }
 
     /// Expire queued input and collect the batches a pending reply must react to.
-    fn take_finished_shared(&self, ctx: &egui::Context, host: &mut impl Host, now: std::time::Instant) -> (Vec<u64>, Vec<Expired>, bool) {
-        let (dropped, expired, in_pass) = self
+    fn take_finished_shared(
+        &self,
+        ctx: &egui::Context,
+        host: &mut impl Host,
+        now: std::time::Instant,
+    ) -> (Vec<u64>, Vec<Expired>, bool, Vec<Finished>) {
+        let (dropped, expired, in_pass, finished) = self
             .shared
             .lock()
             .map(|mut s| {
@@ -468,13 +480,13 @@ impl Control {
                 if std::mem::take(&mut s.cancel_gestures) {
                     host.cancel_pointer_gestures();
                 }
-                (std::mem::take(&mut s.dropped), std::mem::take(&mut s.expired), s.in_pass)
+                (std::mem::take(&mut s.dropped), std::mem::take(&mut s.expired), s.in_pass, s.finished.iter().copied().collect())
             })
             .unwrap_or_default();
         if !expired.is_empty() {
             ctx.request_repaint(); // Run the queued key/modifier cleanup and pointer cancellation.
         }
-        (dropped, expired, in_pass)
+        (dropped, expired, in_pass, finished)
     }
 
     fn passes(&self) -> u64 {

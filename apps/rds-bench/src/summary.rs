@@ -67,19 +67,25 @@ mod local_time {
     }
 }
 
-/// One reading of the app's GDI and USER objects (`GetGuiResources`), a row of `gdi.csv`.
+/// One reading of the app's GDI and USER objects (`GetGuiResources`), a row of `gdi.csv`; a
+/// count that could not be read is `None` (a blank cell), never 0.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GdiSample {
     pub time: NaiveDateTime,
-    pub gdi: u32,
-    pub user: u32,
+    pub gdi: Option<u32>,
+    pub user: Option<u32>,
 }
 
-/// The header of `gdi.csv`; each row is a time in [`TIME_FORMAT`] and the two counts.
+/// The header of `gdi.csv`; each row is a time in [`TIME_FORMAT`] and the two counts, blank
+/// when a reading failed.
 pub const GDI_CSV_HEADER: &str = "time,gdi,user";
 
 /// Parses `gdi.csv`. A row that does not read is an error naming its line.
 pub fn parse_gdi_csv(text: &str) -> Result<Vec<GdiSample>, String> {
+    let count = |cell: &str| match cell.trim() {
+        "" => Ok(None),
+        n => n.parse().map(Some).map_err(|_| ()),
+    };
     let mut lines = text.lines().enumerate().filter(|(_, l)| !l.trim().is_empty());
     match lines.next() {
         Some((_, header)) if header.trim() == GDI_CSV_HEADER => {}
@@ -94,8 +100,8 @@ pub fn parse_gdi_csv(text: &str) -> Result<Vec<GdiSample>, String> {
             };
             Ok(GdiSample {
                 time: NaiveDateTime::parse_from_str(time.trim(), TIME_FORMAT).map_err(|_| bad())?,
-                gdi: gdi.trim().parse().map_err(|_| bad())?,
-                user: user.trim().parse().map_err(|_| bad())?,
+                gdi: count(gdi).map_err(|()| bad())?,
+                user: count(user).map_err(|()| bad())?,
             })
         })
         .collect()
@@ -229,8 +235,8 @@ pub fn summarize(samples: &Samples, phases: &Phases, process_names: &[String], s
         None => (None, None),
     };
 
-    let measured_gdi: Vec<f64> = gdi.iter().filter(|g| phases.measured(g.time)).map(|g| f64::from(g.gdi)).collect();
-    if gdi.is_empty() {
+    let measured_gdi: Vec<f64> = gdi.iter().filter(|g| phases.measured(g.time)).filter_map(|g| g.gdi.map(f64::from)).collect();
+    if measured_gdi.is_empty() {
         missing.push("GetGuiResources (gdi.csv)".into());
     }
 
@@ -524,7 +530,7 @@ mod tests {
 
     #[test]
     fn dwm_remotefx_input_delay_handles_and_gdi_come_from_their_own_counters() {
-        let gdi: Vec<GdiSample> = (0..10).map(|s| GdiSample { time: at(s), gdi: 100 + s, user: 5 }).collect();
+        let gdi: Vec<GdiSample> = (0..10).map(|s| GdiSample { time: at(s), gdi: Some(100 + s), user: Some(5) }).collect();
         let s = summarize(
             &samples(&[
                 ("\\Process(dwm)\\ID Process", &|_| Some(700.0)),
@@ -596,7 +602,14 @@ mod tests {
         assert!(serde_json::from_str::<Phases>(r#"{"scroll_start":"now","scroll_end":"","idle_end":""}"#).is_err());
 
         let gdi = parse_gdi_csv("time,gdi,user\r\n12/04/2026 14:00:02.000,120,40\r\n").unwrap();
-        assert_eq!(gdi, [GdiSample { time: at(2), gdi: 120, user: 40 }]);
+        assert_eq!(gdi, [GdiSample { time: at(2), gdi: Some(120), user: Some(40) }]);
+        // A failed reading is blank, not zero.
+        let failed = parse_gdi_csv("time,gdi,user\n12/04/2026 14:00:02.000,,\n").unwrap();
+        assert_eq!(failed, [GdiSample { time: at(2), gdi: None, user: None }]);
+        let session = Session::default();
+        let s = summarize(&samples_without_input_delay(), &phases(), &["mpdf".into()], &session, &failed);
+        assert_eq!(s.gdi_first, None);
+        assert!(s.missing.iter().any(|m| m.contains("gdi.csv")));
         assert!(parse_gdi_csv("").is_err());
         assert!(parse_gdi_csv("time,gdi,user\n12/04/2026 14:00:02.000,-1,40").unwrap_err().contains("line 2"));
     }

@@ -315,6 +315,18 @@ fn summarize(args: &[String]) -> Result<(), Failure> {
         return Err(usage("usage: rds-bench summarize RUN_DIR"));
     };
     let dir = Path::new(dir);
+    // The agent names a run folder `<id>.partial` until the run has ended; its files may still
+    // be followed by an error.
+    let real = std::fs::canonicalize(dir).map_err(|e| io_failure("cannot open", dir, &e))?;
+    if real.file_name().is_some_and(|n| n.to_string_lossy().ends_with(".partial")) {
+        return Err(Failure {
+            code: 1,
+            message: format!(
+                "{} is a run still under way (or one whose error could not be written); summarise it once it has its own name",
+                dir.display()
+            ),
+        });
+    }
     // The agent leaves error.txt when a run failed or was stopped; its numbers are not used, and
     // the run is summarised as invalid with that reason whatever else it left.
     let error_path = dir.join("error.txt");
@@ -658,6 +670,12 @@ mod tests {
         std::fs::write(early.join("error.txt"), "cannot start C:/x.exe: not found\n").unwrap();
         assert!(run(&strings(&["summarize", early.to_str().unwrap()])).is_ok());
         assert_eq!(read(&early).invalid.as_deref(), Some("cannot start C:/x.exe: not found"));
+        // A run still under way is not summarised.
+        let partial = root.join("run-9.partial");
+        write_run(&partial, 50.0, "4");
+        assert!(
+            matches!(run(&strings(&["summarize", partial.to_str().unwrap()])), Err(Failure { code: 1, ref message }) if message.contains("under way"))
+        );
         // One stopped while typeperf wrote: a cut-off counters.csv still gives the reason.
         std::fs::write(a.join("counters.csv"), "\"(PDH-CSV 4.0)\",\"\\\\h\\Pro").unwrap();
         std::fs::write(a.join("error.txt"), "typeperf did not finish within 20 s\n").unwrap();

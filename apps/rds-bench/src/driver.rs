@@ -98,7 +98,7 @@ fn screenshot_app(job: &Job, out: &Path, cli: &Path, control: &Path, app: &mut C
         std::thread::sleep(Duration::from_millis(200));
     }
     let (hwnd, pid) = find_window(job, app)?;
-    held.add(pid);
+    held.add_owner(pid, &hwnd)?;
     maximize(&hwnd);
     // The same settling time a scroll run gives the app before its first notch.
     std::thread::sleep(Duration::from_millis(u64::from(job.plan.warmup_ms)));
@@ -178,9 +178,8 @@ fn run_cli(cli: &Path, args: &[&str]) -> Result<String, String> {
 
 fn scroll_app(job: &Job, out: &Path, clock: &Clock, app: &mut Child, launched: Instant, before: &[u32], held: &mut Held) -> Result<(), String> {
     let (hwnd, pid) = find_window(job, app)?;
-    held.add(pid);
+    held.add_owner(pid, &hwnd)?;
     maximize(&hwnd);
-    wait_for_document(job, &hwnd)?;
     let rect = hwnd.GetWindowRect().map_err(|e| format!("GetWindowRect: {e}"))?;
     let (cx, cy) = (rect.left / 2 + rect.right / 2, rect.top / 2 + rect.bottom / 2);
     let (screen_w, screen_h) = screen();
@@ -431,23 +430,6 @@ fn lossy(bytes: &[u8]) -> String {
     String::from_utf8_lossy(cut).into_owned()
 }
 
-/// Waits until the app's window title names the job's PDF (its file name, or the job's `title`
-/// for a PDF that shows its document title), as mPDF and Acrobat title their window once the
-/// document is open: before that the run would scroll a start screen or a
-/// loading page. Fails after [`WINDOW_TIMEOUT`].
-fn wait_for_document(job: &Job, hwnd: &w::HWND) -> Result<(), String> {
-    let deadline = Instant::now() + WINDOW_TIMEOUT;
-    loop {
-        let title = hwnd.GetWindowText().unwrap_or_default();
-        let expected = job.title.clone().unwrap_or_else(|| tags::file_name(&job.pdf.to_string_lossy()).to_owned());
-        match tags::title_names_document(&title, &expected) {
-            Ok(()) => return Ok(()),
-            Err(why) if Instant::now() >= deadline => return Err(format!("{why} after {} s", WINDOW_TIMEOUT.as_secs())),
-            Err(_) => std::thread::sleep(Duration::from_millis(200)),
-        }
-    }
-}
-
 /// The job with its PDF path made absolute against the agent's folder, as the app would make
 /// it: the same path then opens the file and is what the readiness check looks for.
 fn with_absolute_pdf(job: &Job) -> Result<Job, String> {
@@ -471,18 +453,28 @@ fn launch(job: &Job, extra: &[String]) -> Result<Child, String> {
 /// The started process and every process it started, and they in turn: the only processes whose
 /// windows the driver uses and which it closes. A name alone never makes a process the app's.
 fn launched_pids(app: &Child) -> Vec<u32> {
+    launched(app).into_iter().map(|(pid, _)| pid).collect()
+}
+
+/// [`launched_pids`] with each process's creation time, which identifies it beyond its pid.
+fn launched(app: &Child) -> Vec<(u32, Option<u64>)> {
     let mut tree = Vec::new();
     if let Ok(mut snapshot) = w::HPROCESSLIST::CreateToolhelp32Snapshot(co::TH32CS::SNAPPROCESS, None) {
         for entry in snapshot.iter_processes().flatten() {
             tree.push((entry.th32ProcessID, entry.th32ParentProcessID, created(entry.th32ProcessID)));
         }
     }
-    tags::descendants(app.id(), &tree)
+    let found = tags::descendants(app.id(), &tree);
+    found.into_iter().map(|pid| (pid, tree.iter().find(|(p, _, _)| *p == pid).and_then(|(_, _, t)| *t))).collect()
 }
 
 /// When the process was created, in 100 ns units; `None` when it cannot be opened.
 fn created(pid: u32) -> Option<u64> {
     let process = w::HPROCESS::OpenProcess(co::PROCESS::QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+    creation_time(&process)
+}
+
+fn creation_time(process: &w::HPROCESS) -> Option<u64> {
     let (creation, ..) = process.GetProcessTimes().ok()?;
     Some((u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime))
 }
@@ -545,13 +537,17 @@ struct AppPids {
     app_pids: Vec<u32>,
 }
 
-/// The largest visible top-level window of the started process or one it started, and the pid
-/// that owns it.
+/// The largest visible top-level window of the started process or one it started whose title
+/// names the job's document (its file name, or the job's `title` for a PDF that shows its
+/// document title), and the pid that owns it. mPDF and Acrobat title their window so once the
+/// document is open; a start screen or a window still loading is passed over until then.
 fn find_window(job: &Job, app: &Child) -> Result<(w::HWND, u32), String> {
     let deadline = Instant::now() + WINDOW_TIMEOUT;
+    let expected = job.title.clone().unwrap_or_else(|| tags::file_name(&job.pdf.to_string_lossy()).to_owned());
     loop {
         let pids = launched_pids(app);
         let mut best: Option<(w::HWND, u32, i64)> = None;
+        let mut other_title = None;
         // An error only means no window this round; the loop tries again.
         let _ = w::EnumWindows(|hwnd: w::HWND| {
             let pid = hwnd.GetWindowThreadProcessId().1;
@@ -565,8 +561,13 @@ fn find_window(job: &Job, app: &Child) -> Result<(w::HWND, u32), String> {
             {
                 let (width, height) = (r.right.saturating_sub(r.left), r.bottom.saturating_sub(r.top));
                 let area = i64::from(width) * i64::from(height);
-                if width >= MIN_WINDOW_SIDE && height >= MIN_WINDOW_SIDE && best.as_ref().is_none_or(|(_, _, a)| area > *a) {
-                    best = Some((hwnd, pid, area));
+                let titled = tags::title_names_document(&hwnd.GetWindowText().unwrap_or_default(), &expected);
+                if width >= MIN_WINDOW_SIDE && height >= MIN_WINDOW_SIDE {
+                    match titled {
+                        Ok(()) if best.as_ref().is_none_or(|(_, _, a)| area > *a) => best = Some((hwnd, pid, area)),
+                        Ok(()) => {}
+                        Err(why) => other_title = Some(why),
+                    }
                 }
             }
             true
@@ -575,12 +576,15 @@ fn find_window(job: &Job, app: &Child) -> Result<(w::HWND, u32), String> {
             return Ok((hwnd, pid));
         }
         if Instant::now() >= deadline {
-            return Err(format!(
-                "no visible window of {} (pid {}) or a process it started within {} s",
-                job.exe.display(),
-                app.id(),
-                WINDOW_TIMEOUT.as_secs()
-            ));
+            return Err(match other_title {
+                Some(why) => format!("{why} after {} s", WINDOW_TIMEOUT.as_secs()),
+                None => format!(
+                    "no visible window of {} (pid {}) or a process it started within {} s",
+                    job.exe.display(),
+                    app.id(),
+                    WINDOW_TIMEOUT.as_secs()
+                ),
+            });
         }
         std::thread::sleep(Duration::from_millis(250));
     }
@@ -593,14 +597,33 @@ fn find_window(job: &Job, app: &Child) -> Result<(w::HWND, u32), String> {
 struct Held(Vec<(u32, w::guard::CloseHandleGuard<w::HPROCESS>)>);
 
 impl Held {
-    fn add(&mut self, pid: u32) {
+    /// Opens and keeps a handle to `pid` if the process is still the one identified: created at
+    /// `born` (when known). A pid freed and given to another process in between is refused, and
+    /// so is a process whose creation time cannot be read.
+    fn add(&mut self, pid: u32, born: Option<u64>) -> bool {
         if self.0.iter().any(|(p, _)| *p == pid) {
-            return;
+            return true;
         }
         let access = co::PROCESS::SYNCHRONIZE | co::PROCESS::TERMINATE | co::PROCESS::QUERY_LIMITED_INFORMATION;
-        if let Ok(handle) = w::HPROCESS::OpenProcess(access, false, pid) {
-            self.0.push((pid, handle));
+        let Ok(handle) = w::HPROCESS::OpenProcess(access, false, pid) else { return false };
+        match (born, creation_time(&handle)) {
+            (Some(expected), Some(actual)) if expected == actual => {
+                self.0.push((pid, handle));
+                true
+            }
+            _ => false,
         }
+    }
+
+    /// Keeps a handle to the process that owns the measured window, checked after opening it:
+    /// the window still belongs to that pid, so the handle is that process's.
+    fn add_owner(&mut self, pid: u32, hwnd: &w::HWND) -> Result<(), String> {
+        let born = created(pid);
+        let held = self.add(pid, born);
+        if !held || hwnd.GetWindowThreadProcessId().1 != pid {
+            return Err(format!("cannot hold the process of the app's window (pid {pid}); it may have just ended"));
+        }
+        Ok(())
     }
 
     /// Whether the held process `pid` still runs.
@@ -627,8 +650,8 @@ impl Held {
 /// fails, unless the job allows ending it by force (`--close force`, for throwaway documents).
 /// Processes the job did not start are never closed.
 fn close(job: &Job, app: &mut Child, held: &mut Held) -> Result<(), String> {
-    for pid in launched_pids(app) {
-        held.add(pid);
+    for (pid, born) in launched(app) {
+        held.add(pid, born);
     }
     // Each still runs and is held, so its pid is still its own; the started process is held by
     // `app` itself even when `Held` could not open it.
@@ -703,11 +726,10 @@ impl GdiSampler {
                 return csv;
             };
             while !flag.load(Ordering::Relaxed) {
-                // 0 objects reads as an error (GetGuiResources returns 0 for both); a process
-                // that has ended has none either.
-                let gdi = process.GetGuiResources(co::GR::GDIOBJECTS).unwrap_or(0);
-                let user = process.GetGuiResources(co::GR::USEROBJECTS).unwrap_or(0);
-                csv.push_str(&format!("{},{gdi},{user}\n", fmt(clock.now())));
+                // A failed reading is a blank cell, which `summarize` leaves out; written as 0
+                // it would look like the app freed every object.
+                let read = |kind| process.GetGuiResources(kind).map_or_else(|_| String::new(), |n| n.to_string());
+                csv.push_str(&format!("{},{},{}\n", fmt(clock.now()), read(co::GR::GDIOBJECTS), read(co::GR::USEROBJECTS)));
                 std::thread::sleep(GDI_INTERVAL);
             }
             csv

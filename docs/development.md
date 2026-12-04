@@ -51,7 +51,7 @@ other values before changing the preference. This changes interface settings onl
 `steps`, one a frame; under a frame cap, at most four seconds' worth of frames, so a call ends
 within its 5 s; one cut off by the deadline says how many of its frames were applied; one batch goes into
 each frame, never two into repeated passes of one frame; ⌘/Ctrl line notches zoom as far as the
-real wheel's); a negative
+real wheel's; the reply comes once the request's own last frame of input is drawn); a negative
 `dy` scrolls the document down.
 
 ## Interface appearance
@@ -205,10 +205,11 @@ document to that instance, and the run would measure and close it. Named helpers
 left need an argument that sets the start (mPDF: `--page 1`), or each run starts further on.
 
 A scroll job starts the app, finds the largest visible window of the started process or one it
-started within 30 s (by name alone a process is never the app's: its window is not used and it is
-not closed; a child counts only if it is no older than its parent, as Windows reuses pids), waits until that window's title names the PDF (mPDF and Acrobat title their window
-with the open document; `--title` gives the text for a PDF that shows its document title instead
-of its file name; 30 s at most), maximizes it, moves the
+started whose title names the PDF within 30 s (by name alone a process is never the app's: its window is not used and it is
+not closed; a child counts only if it is no older than its parent, as Windows reuses pids, and
+a process is held for closing only while its creation time still matches; mPDF and Acrobat title
+their window with the open document, so a start screen is passed over; `--title` gives the text
+for a PDF that shows its document title instead of its file name), maximizes it, moves the
 cursor to its centre, clicks there (Windows refuses `SetForegroundWindow` to the agent, and
 mPDF's page view scrolls with the wheel only while its window has the focus; a run whose app did
 not take the focus stops) and, after the warm-up (5 s from launch), sends 20 wheel notches a
@@ -236,7 +237,7 @@ most), and saves that state and `ui screenshot`; each call gets 60 s.
 | `tags.json` | Windows build, client, the last RdpCoreTS graphics events (162, 170), session id and window station name (`RDP-Tcp#1`, from `SESSIONNAME` or else `qwinsta`), the session's dwm process id, screen size |
 | `pids.json` | the app's processes in the session, helpers included, as seen when the counters start, when the scroll ends and at the end |
 | `counters.csv`, `counters.txt` | typeperf's samples, once a second, and the counter list it read |
-| `gdi.csv` | the app's GDI and USER objects, once a second |
+| `gdi.csv` | the app's GDI and USER objects, once a second; blank where a reading failed |
 | `wheel.csv` | each notch's planned and actual send time |
 | `phases.json` | start and end of the scroll and idle phases |
 | `mpdf.log` | what mPDF wrote to its diagnostics log during the run, for mPDF jobs: from the Desktop, or where mPDF puts it when the Desktop cannot be written |
@@ -244,7 +245,9 @@ most), and saves that state and `ui screenshot`; each call gets 60 s.
 | `error.txt` | why a run failed |
 
 The folder is called `<id>.partial` while the run is under way and gets its name once the app is
-closed and `error.txt`, if any, is written, so `summarize` never reads a run that may still fail;
+closed and `error.txt`, if any, is written (if it cannot be written the folder keeps the
+`.partial` name), and `summarize` refuses a `.partial` folder, so it never reads a run that may
+still fail;
 `compare` also checks for an `error.txt` written after the summary.
 
 Times are the server's local time, as typeperf writes them.

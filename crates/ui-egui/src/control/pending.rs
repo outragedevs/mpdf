@@ -37,6 +37,7 @@ struct PendingFinisher {
     in_pass: bool,
     dropped: Vec<u64>,
     expired: Vec<super::Expired>,
+    finished: Vec<(u64, u64)>,
     reserved_total: usize,
 }
 
@@ -51,7 +52,7 @@ impl PendingFinisher {
             let _ = reply.send(Err("the document, dialog or focus changed before the input could be applied; nothing was done".into()));
             return None;
         }
-        if self.passes >= until_pass {
+        if self.passes >= until_pass && applied(&batches, &self.finished, self.passes) {
             let _ = reply.send(Ok(value));
             return None;
         }
@@ -149,7 +150,7 @@ impl Control {
     /// retry.
     pub(super) fn finish_pending(&mut self, ctx: &egui::Context, host: &mut impl Host) {
         let now = std::time::Instant::now();
-        let (dropped, expired, in_pass) = self.take_finished_shared(ctx, host, now);
+        let (dropped, expired, in_pass, finished) = self.take_finished_shared(ctx, host, now);
         let mut finisher = PendingFinisher {
             now,
             passes: self.passes(),
@@ -157,6 +158,7 @@ impl Control {
             in_pass,
             dropped,
             expired,
+            finished,
             reserved_total: self.reserved_bytes(),
         };
         let mut keep = Vec::new();
@@ -183,5 +185,26 @@ pub(super) fn expired_input(cut: &super::Expired) -> String {
         message
     } else {
         format!("{message}. {} of its {} frames of input were applied before that; check the state before repeating it", cut.applied, cut.total)
+    }
+}
+
+/// Whether every one of a request's batches has gone in and the pass it went into was presented
+/// (`passes` counts presented passes; one recorded at `at` is presented once `passes > at`).
+fn applied(batches: &[u64], finished: &[(u64, u64)], passes: u64) -> bool {
+    batches.iter().all(|id| finished.iter().any(|(request, at)| request == id && passes > *at))
+}
+
+#[cfg(test)]
+mod reply_tests {
+    use super::applied;
+
+    #[test]
+    fn a_reply_waits_for_its_own_batches_to_be_presented() {
+        // Request 2 queued behind request 1's three batches: its last batch went in at pass 7.
+        let finished = [(1, 6), (2, 7)];
+        assert!(!applied(&[2], &finished[..1], 9), "not yet applied: no reply");
+        assert!(!applied(&[2], &finished, 7), "applied in the pass not yet presented");
+        assert!(applied(&[2], &finished, 8));
+        assert!(applied(&[], &finished, 0), "a request without input waits for frames only");
     }
 }

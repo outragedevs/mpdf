@@ -98,6 +98,7 @@ fn run_one(file: &Path, running: &Path, done: &Path, runs: &Path) {
             return;
         }
     };
+    let mut unpublished = false;
     match &result {
         Ok(()) => println!("rds-bench agent: {id} done"),
         Err(message) => {
@@ -105,7 +106,10 @@ fn run_one(file: &Path, running: &Path, done: &Path, runs: &Path) {
             let out = runs.join(partial(&id));
             let written = std::fs::create_dir_all(&out).and_then(|()| std::fs::write(out.join("error.txt"), format!("{message}\n")));
             if let Err(e) = written {
-                eprintln!("rds-bench agent: cannot write {}: {e}", out.join("error.txt").display());
+                // Without its error the run would read as a good one: it keeps the `.partial`
+                // name, which `summarize` refuses.
+                eprintln!("rds-bench agent: cannot write {}: {e}; the run stays {}", out.join("error.txt").display(), out.display());
+                unpublished = true;
             }
         }
     }
@@ -113,6 +117,7 @@ fn run_one(file: &Path, running: &Path, done: &Path, runs: &Path) {
     // then `summarize` cannot read a run that may still fail.
     let (from, to) = (runs.join(partial(&id)), runs.join(&id));
     if from.exists()
+        && !unpublished
         && let Err(e) = std::fs::rename(&from, &to)
     {
         eprintln!("rds-bench agent: cannot rename {} to {}: {e}", from.display(), to.display());
