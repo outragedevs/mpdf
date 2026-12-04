@@ -52,7 +52,7 @@ fn vendor_provenance_window_stack_graph_is_resolved() {
     // mPDF's fork of storytold/egui: revision 725a39fca940f77149ffbb9c58eef405a16997bc plus the
     // four commits that repaint only what changed on a software renderer and manual texture
     // filtering on CPU adapters (vendor/README.md).
-    assert_resolved("egui-wgpu", "0.37.0", "https://github.com/outragedevs/egui.git", "ca1117a77a3ccf766034b2626d27569d87d0fdd2");
+    assert_resolved("egui-wgpu", "0.37.0", "https://github.com/outragedevs/egui.git", "c8de35d8bf53d9cf3de3a6432bc3e2e44b5a754e");
     // Retained provenance: the audited copies and their recorded W1–W13 / E2+E3 rows.
     let readme = std::fs::read_to_string(root().join("vendor/README.md")).expect("vendor/README.md");
     for marker in ["W1–W13", "surface_fit", "catch_errors", "e9809ef54b18499bb4f2cac945719ecc2a61061b"] {

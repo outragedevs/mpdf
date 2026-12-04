@@ -122,7 +122,8 @@ No run of the final series was dropped.
 
 Step 1 changes one thing: on a CPU adapter such as WARP, egui's pipeline reads the texels and
 blends them itself instead of asking a sampler to filter them, which WARP emulates at a high cost
-(egui fork `ca1117a7`; [development.md](../development.md), section on software renderers).
+(egui fork `ca1117a7`, the revision measured; later fork commits add tests only;
+[development.md](../development.md), section on software renderers).
 
 Measured on 2026-12-04 with build `671e0756e-step1` (`feat/warp-texture-filtering`, which
 carries the harness of `feat/rds-bench` at `7a01cb70b`), under the same conditions as step 0:

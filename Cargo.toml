@@ -167,20 +167,20 @@ vello_cpu = { path = "vendor/vello_cpu" }
 # Only the retained `vendor/winit` and `vendor/egui-wgpu` copies are provenance for the app's
 # earlier patches and their source guards, not path patches; the other `vendor/` entries above
 # remain real path patches. See vendor/README.md and the migration plan.
-ecolor = { git = "https://github.com/outragedevs/egui.git", rev = "ca1117a77a3ccf766034b2626d27569d87d0fdd2" }
-emath = { git = "https://github.com/outragedevs/egui.git", rev = "ca1117a77a3ccf766034b2626d27569d87d0fdd2" }
-epaint = { git = "https://github.com/outragedevs/egui.git", rev = "ca1117a77a3ccf766034b2626d27569d87d0fdd2" }
-epaint_default_fonts = { git = "https://github.com/outragedevs/egui.git", rev = "ca1117a77a3ccf766034b2626d27569d87d0fdd2" }
-egui = { git = "https://github.com/outragedevs/egui.git", rev = "ca1117a77a3ccf766034b2626d27569d87d0fdd2" }
-egui-winit = { git = "https://github.com/outragedevs/egui.git", rev = "ca1117a77a3ccf766034b2626d27569d87d0fdd2" }
-egui-wgpu = { git = "https://github.com/outragedevs/egui.git", rev = "ca1117a77a3ccf766034b2626d27569d87d0fdd2" }
-egui_glow = { git = "https://github.com/outragedevs/egui.git", rev = "ca1117a77a3ccf766034b2626d27569d87d0fdd2" }
-egui_extras = { git = "https://github.com/outragedevs/egui.git", rev = "ca1117a77a3ccf766034b2626d27569d87d0fdd2" }
-egui_kittest = { git = "https://github.com/outragedevs/egui.git", rev = "ca1117a77a3ccf766034b2626d27569d87d0fdd2" }
-egui_system_font_provider = { git = "https://github.com/outragedevs/egui.git", rev = "ca1117a77a3ccf766034b2626d27569d87d0fdd2" }
-eframe = { git = "https://github.com/outragedevs/egui.git", rev = "ca1117a77a3ccf766034b2626d27569d87d0fdd2" }
-egui_demo_lib = { git = "https://github.com/outragedevs/egui.git", rev = "ca1117a77a3ccf766034b2626d27569d87d0fdd2" }
-egui_inspection = { git = "https://github.com/outragedevs/egui.git", rev = "ca1117a77a3ccf766034b2626d27569d87d0fdd2" }
+ecolor = { git = "https://github.com/outragedevs/egui.git", rev = "c8de35d8bf53d9cf3de3a6432bc3e2e44b5a754e" }
+emath = { git = "https://github.com/outragedevs/egui.git", rev = "c8de35d8bf53d9cf3de3a6432bc3e2e44b5a754e" }
+epaint = { git = "https://github.com/outragedevs/egui.git", rev = "c8de35d8bf53d9cf3de3a6432bc3e2e44b5a754e" }
+epaint_default_fonts = { git = "https://github.com/outragedevs/egui.git", rev = "c8de35d8bf53d9cf3de3a6432bc3e2e44b5a754e" }
+egui = { git = "https://github.com/outragedevs/egui.git", rev = "c8de35d8bf53d9cf3de3a6432bc3e2e44b5a754e" }
+egui-winit = { git = "https://github.com/outragedevs/egui.git", rev = "c8de35d8bf53d9cf3de3a6432bc3e2e44b5a754e" }
+egui-wgpu = { git = "https://github.com/outragedevs/egui.git", rev = "c8de35d8bf53d9cf3de3a6432bc3e2e44b5a754e" }
+egui_glow = { git = "https://github.com/outragedevs/egui.git", rev = "c8de35d8bf53d9cf3de3a6432bc3e2e44b5a754e" }
+egui_extras = { git = "https://github.com/outragedevs/egui.git", rev = "c8de35d8bf53d9cf3de3a6432bc3e2e44b5a754e" }
+egui_kittest = { git = "https://github.com/outragedevs/egui.git", rev = "c8de35d8bf53d9cf3de3a6432bc3e2e44b5a754e" }
+egui_system_font_provider = { git = "https://github.com/outragedevs/egui.git", rev = "c8de35d8bf53d9cf3de3a6432bc3e2e44b5a754e" }
+eframe = { git = "https://github.com/outragedevs/egui.git", rev = "c8de35d8bf53d9cf3de3a6432bc3e2e44b5a754e" }
+egui_demo_lib = { git = "https://github.com/outragedevs/egui.git", rev = "c8de35d8bf53d9cf3de3a6432bc3e2e44b5a754e" }
+egui_inspection = { git = "https://github.com/outragedevs/egui.git", rev = "c8de35d8bf53d9cf3de3a6432bc3e2e44b5a754e" }
 winit = { git = "https://github.com/storytold/winit.git", rev = "a517b3846ee8457d84ee4975110bfda6797c44dc" }
 
 # mPDF's craft-libs fork again (why/renderer-fork.md), for a crate that is a git dependency, not
