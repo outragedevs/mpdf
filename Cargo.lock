@@ -4708,6 +4708,7 @@ dependencies = [
  "chrono",
  "eframe",
  "egui",
+ "egui-winit",
  "egui_kittest",
  "fmv-macos-events",
  "image",
