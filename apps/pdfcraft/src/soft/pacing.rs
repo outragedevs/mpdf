@@ -11,6 +11,14 @@ pub(crate) const HIDDEN_INTERVAL: Duration = Duration::from_millis(100);
 /// logic runs without it, and the next request asks again.
 pub(crate) const MISSED_REDRAW: Duration = Duration::from_millis(250);
 
+/// The least time from one frame to the next: nothing waits for a display here. In a Remote
+/// Desktop session at most one frame per 33 ms, as a session seldom shows more than thirty a
+/// second and every frame beyond what it shows is drawn, encoded and queued for nothing; sixty a
+/// second otherwise.
+pub(crate) fn frame_interval(remote: bool) -> Duration {
+    if remote { Duration::from_millis(33) } else { Duration::from_secs(1) / 60 }
+}
+
 /// When the loop wakes next: when the frame egui wants is due (`repaint`), unless the system still
 /// owes a `RedrawRequested`. Then only that redraw's deadline counts: a frame due meanwhile can't be
 /// asked for, and a wake time already past would spin the loop until the redraw came. The frame is
@@ -63,6 +71,13 @@ mod tests {
         assert!(earliest_frame(frame, interval, Some(rest), true) >= rest, "a request that came after the hidden frame waits too");
         assert_eq!(earliest_frame(frame, interval, Some(rest), false), frame + interval, "shown again, frames are paced as usual");
         assert_eq!(earliest_frame(frame, interval, None, true), frame + interval);
+    }
+
+    #[test]
+    fn frames_are_paced_at_most_one_per_33_ms_in_a_remote_session() {
+        let t = Instant::now();
+        assert_eq!(earliest_frame(t, frame_interval(true), None, false), t + Duration::from_millis(33));
+        assert_eq!(earliest_frame(t, frame_interval(false), None, false), t + Duration::from_secs(1) / 60);
     }
 
     #[test]

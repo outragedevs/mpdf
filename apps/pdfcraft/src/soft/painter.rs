@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::num::NonZeroU32;
 use std::sync::Arc;
 
-use egui::epaint::{ClippedPrimitive, ImageData, Primitive};
+use egui::epaint::{ClippedPrimitive, ClippedShape, ImageData, Primitive};
 use egui::{TextureId, TexturesDelta};
 use winit::window::Window;
 
@@ -39,6 +39,11 @@ pub(crate) struct Painter {
     warned_callback: bool,
     /// Pixels Windows says lost their picture since the last frame, to be presented again.
     exposed: Option<PixelRect>,
+    /// egui's comparison of a frame's shapes with the last painted frame's, so a frame that looks
+    /// the same is neither tessellated nor painted.
+    tracker: egui::epaint::DamageTracker,
+    /// What the window shows is not to be relied on until a frame is painted whole.
+    invalidated: bool,
 }
 
 /// One mesh of a frame, with what the two passes over it share.
@@ -54,7 +59,17 @@ impl Painter {
     pub(crate) fn new(window: &Arc<Window>) -> Result<Self, String> {
         let context = softbuffer::Context::new(Arc::clone(window)).map_err(|e| format!("no drawing context for the window: {e}"))?;
         let surface = softbuffer::Surface::new(&context, Arc::clone(window)).map_err(|e| format!("no drawing surface for the window: {e}"))?;
-        Ok(Self { surface, size: (0, 0), textures: HashMap::new(), versions: 0, damage: Damage::default(), warned_callback: false, exposed: None })
+        Ok(Self {
+            surface,
+            size: (0, 0),
+            textures: HashMap::new(),
+            versions: 0,
+            damage: Damage::default(),
+            warned_callback: false,
+            exposed: None,
+            tracker: egui::epaint::DamageTracker::default(),
+            invalidated: true,
+        })
     }
 
     /// Sizes the surface to the window and reaches its pixels once, without presenting anything,
@@ -70,9 +85,44 @@ impl Painter {
         self.surface.buffer_mut().map(|_buffer| ()).map_err(|e| format!("the window's pixels can't be reached: {e}"))
     }
 
-    /// The window was resized, uncovered or restored: what was drawn is not to be relied on.
+    /// The window was resized, uncovered or restored, or a frame wasn't presented: what was drawn
+    /// is not to be relied on, and the next frame is painted and presented whole.
     pub(crate) fn invalidate(&mut self) {
         self.damage.invalidate();
+        self.tracker.reset();
+        self.invalidated = true;
+    }
+
+    /// Whether `shapes` look the same as the last frame's, by egui's [`DamageTracker`]
+    /// (`textures` are the changes to be taken in before they are drawn, `feathering` how far the
+    /// tessellator paints beyond an edge, in pixels). Remembers them for the next frame.
+    ///
+    /// [`DamageTracker`]: egui::epaint::DamageTracker
+    pub(crate) fn unchanged(&mut self, shapes: &[ClippedShape], pixels_per_point: f32, textures: &TexturesDelta, feathering: f32) -> bool {
+        self.tracker.set_feathering(feathering);
+        self.tracker.update(shapes, pixels_per_point, textures) == egui::epaint::Damage::None
+    }
+
+    /// Whether the window's pixels can't be kept from the last frame: they were invalidated, or the
+    /// window's size is not the one last painted.
+    pub(crate) fn needs_whole(&self, window: &Window) -> bool {
+        let size = window.inner_size();
+        self.invalidated || (size.width > 0 && size.height > 0 && (size.width, size.height) != self.size)
+    }
+
+    /// Whether Windows asked for part of the window again since the last frame.
+    pub(crate) fn has_exposed(&self) -> bool {
+        self.exposed.is_some()
+    }
+
+    /// A frame that isn't painted still takes in its texture changes, so the textures stay those
+    /// egui knows of and none of its changes is dropped unseen.
+    pub(crate) fn skip(&mut self, textures: &mut TexturesDelta) {
+        self.set_textures(textures);
+        for id in &textures.free {
+            self.textures.remove(id);
+        }
+        textures.clear();
     }
 
     /// Windows lost what the window showed in `rect` (it was uncovered, or the Remote Desktop
@@ -206,6 +256,7 @@ impl Painter {
             buffer.present_with_damage(&[rect]).map_err(|e| format!("the window couldn't be updated: {e}"))?;
             presented = bounds.map_or(0, area);
         }
+        self.invalidated = false;
         Ok((Painted { pixels, presented }, image))
     }
 }

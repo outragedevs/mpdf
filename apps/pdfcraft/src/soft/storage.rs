@@ -8,7 +8,6 @@
 //! and the last one is waited for when the store is dropped.
 
 use std::collections::HashMap;
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -104,23 +103,17 @@ fn read(path: &Path) -> Result<HashMap<String, String>, String> {
     ron::from_str(&text).map_err(|e| e.to_string())
 }
 
-/// Writes `values` beside `path` and moves the new file over it, so a failed write (a full disk)
-/// leaves the old settings.
+/// Writes `values` to a new file beside `path` and moves it over, so a failed write (a full disk)
+/// leaves the old settings. The new file's name is unpredictable and never one that exists, so
+/// two windows saving at once never write into one file, and a file planted beside the settings
+/// can't take or redirect the write; the last whole file to be moved wins.
 fn write(path: &Path, values: &HashMap<String, String>) -> Result<(), String> {
     if let Some(folder) = path.parent() {
         std::fs::create_dir_all(folder).map_err(|e| e.to_string())?;
     }
     let text = ron::ser::to_string_pretty(values, ron::ser::PrettyConfig::default()).map_err(|e| e.to_string())?;
-    let staged = staged_path(path, std::process::id());
-    let written = std::fs::File::create(&staged).and_then(|mut file| {
-        file.write_all(text.as_bytes())?;
-        file.sync_all()
-    });
-    let moved = written.and_then(|()| std::fs::rename(&staged, path));
-    if moved.is_err() {
-        let _ = std::fs::remove_file(&staged);
-    }
-    moved.map_err(|e| e.to_string())
+    pdfcraft_platform::staging::write_atomically(path, text.as_bytes(), pdfcraft_platform::staging::StagingName::TagThenSuffix)
+        .map_err(|e| e.to_string())
 }
 
 /// `path` with `suffix` added to its name.
@@ -128,13 +121,6 @@ fn sibling(path: &Path, suffix: &str) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
     name.push(suffix);
     PathBuf::from(name)
-}
-
-/// Where process `process` stages a new `path`. Each process has its own, so two windows saving at
-/// once (a second instance that didn't hand its files on) never write into one file and move a
-/// mixture over the settings; the last whole file to be moved wins.
-fn staged_path(path: &Path, process: u32) -> PathBuf {
-    sibling(path, &format!(".{process}.tmp"))
 }
 
 impl eframe::Storage for FileStore {
@@ -200,7 +186,9 @@ mod tests {
         again.remove_string("window");
         save(&mut again);
         assert_eq!(FileStore::open(path.clone()).get_string("window"), None);
-        assert!(!staged_path(&path, std::process::id()).exists(), "the staged copy was moved, not left");
+        let left: Vec<_> =
+            std::fs::read_dir(path.parent().expect("folder")).expect("list").filter_map(Result::ok).map(|entry| entry.file_name()).collect();
+        assert_eq!(left, [std::ffi::OsString::from("app.ron")], "the staged copy was moved, not left");
 
         let garbage = "not ron at all {{{";
         std::fs::write(&path, garbage).expect("write");
@@ -284,10 +272,18 @@ mod tests {
     }
 
     #[test]
-    fn two_processes_stage_their_settings_in_different_files() {
-        let path = Path::new("mPDFData").join("app.ron");
-        let (one, other) = (staged_path(&path, 100), staged_path(&path, 200));
-        assert_ne!(one, other);
-        assert_eq!(one.parent(), path.parent(), "staged beside the settings, so moving it is a rename");
+    fn a_file_planted_where_settings_might_be_staged_does_not_take_the_write() {
+        let folder = std::env::temp_dir().join(format!("mpdf-soft-store-planted-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).expect("folder");
+        let path = folder.join("app.ron");
+        // The name this store used to stage under, from the process id alone.
+        let planted = sibling(&path, &format!(".{}.tmp", std::process::id()));
+        std::fs::write(&planted, "planted").expect("plant");
+        let mut store = FileStore::open(path.clone());
+        store.set_string("pdfcraft", "x".to_owned());
+        save(&mut store);
+        assert_eq!(FileStore::open(path).get_string("pdfcraft").as_deref(), Some("x"));
+        assert_eq!(std::fs::read_to_string(&planted).ok().as_deref(), Some("planted"), "the planted file is left alone");
+        let _ = std::fs::remove_dir_all(folder);
     }
 }

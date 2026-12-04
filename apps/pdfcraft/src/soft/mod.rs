@@ -17,8 +17,9 @@
 //! - [`storage`] reads and writes eframe's settings file, whose own store is private to eframe;
 //! - [`stats`] sums up in the log how much the painter draws and presents.
 //!
-//! On Windows, `painter` puts a frame's pixels in the window, one rectangle per frame. The runner
-//! that owns the window comes on top of these.
+//! On Windows, `painter` puts a frame's pixels in the window, one rectangle per frame, and
+//! `runner` owns the window and its event loop where eframe would, on eframe's own event loop so
+//! that eframe's wgpu path can take over when the painter can't start.
 
 #![allow(dead_code, reason = "the painter and runner that use these are not wired in yet")]
 
@@ -28,5 +29,7 @@ mod pacing;
 #[cfg(windows)]
 mod painter;
 mod raster;
+#[cfg(windows)]
+mod runner;
 mod stats;
 mod storage;
