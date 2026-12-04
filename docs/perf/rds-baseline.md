@@ -7,11 +7,12 @@ machine; they are not acceptance numbers for the firm's servers.
 Measured on 2026-12-04 with `apps/rds-bench` at commit `1df9fb82c` of `feat/rds-bench` (how it
 works: [development.md](../development.md), section on rds-bench).
 
-The harness changed after this baseline: the agent now runs each app in a Windows job object, takes
-the app's CPU from the job's own accounting, sums GDI objects over the job's processes and writes
-each run's setup into `run.json`. mPDF's numbers mean the same under both. Acrobat's processes
-were then picked by name in the session; now they are those in Acrobat's job, so its row is
-compared against new runs of Acrobat, not against the table below.
+The mPDF rows were measured with that commit. The harness then changed: the agent runs each app
+in a Windows job object, takes the app's CPU from the job's own accounting, sums GDI objects over
+the job's processes and writes each run's setup into `run.json`. mPDF is one process, so its
+numbers mean the same under both, and a new series with the changed harness (commit `efb2dd5d2`)
+agreed with them (mPDF default 493–515 %, 4.7–4.8 fps, 4 ms). Acrobat's processes had been picked
+by name, so its row was measured again with the changed harness in that series.
 
 ## Setup
 
@@ -23,7 +24,7 @@ compared against new runs of Acrobat, not against the table below.
 | Document | `rds-bench make-pdf --pages 200`: 200 synthetic pages of text, a grey band and a table |
 | Input | 20 wheel notches a second for 20 s (400 notches), after 5 s of warm-up, then 10 s idle; the driver clicks into the window first. All 400 notches went out in every run, at most 100 ms late with mPDF (the agent shares the busy server) and 2 ms with Acrobat |
 | mPDF | 0.22.0, build `a71c963de-step0` (the `feat/rds-bench` head when the measurement started; later commits change only the harness), started with `--zoom 100 --layout continuous --page 1`; `ui state` confirmed single-page continuous at 100 %. wgpu on WARP (`Microsoft Basic Render Driver`, Direct3D 12, `device_type: Cpu`), reduced effects on, 30 fps cap, 15 fps while scrolling |
-| Acrobat | Adobe Acrobat (64-bit) 26.003.22110, running as Reader without a licence, opened with `/A zoom=100`. Processes counted: `Acrobat`, `msedgewebview2`, `AdobeCollabSync`. Its "100 %" draws the page about 15 % wider than mPDF's (Acrobat's own screen resolution setting) |
+| Acrobat | Adobe Acrobat (64-bit) 26.003.22110, running as Reader without a licence, opened with `/A zoom=100`. Processes counted: those in Acrobat's job, that is `Acrobat.exe`, its protected-mode child and, once it starts them, its WebView2 helpers (up to 19 processes); `AdobeCollabSync`, which Explorer starts at logon, is not among them. Its "100 %" draws the page about 15 % wider than mPDF's (Acrobat's own screen resolution setting) |
 | Power PDF | not measurable on the VM: both trial installers (Standard and Advanced 2025.3) refuse Windows Server. The owner compares it on the real Remote Desktop server |
 
 ## Results
@@ -36,22 +37,26 @@ Acrobat, three times, 30 s apart). The spread is (max − min) / median of the t
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
 | mPDF | default | mstsc loopback / RemoteFX, AVC not in use | 26100.1742 | 507 | 4.8 | 0 | 4 | 0 (mean 1.2) | not measured (admin-only counter) | 1.3 | 22 → 22 | 0.9 % / 0.8 % / 0 % |
 | mPDF | `PDFCRAFT_SCROLL_FPS=0` | mstsc loopback / RemoteFX, AVC not in use | 26100.1742 | 508 | 4.7 | 0 | 4 | 0 (mean 0.9) | not measured (admin-only counter) | 1.3 | 22 → 22 | 2.3 % / 3.1 % / 0 % |
-| Acrobat | default | mstsc loopback / RemoteFX, AVC not in use | 26100.1742 | 6.2 (runs: 6.2, 1.5, 6.2) | 20.5 | 0 | 2 | 0 (mean 6.6) | not measured (admin-only counter) | — | 313 → 333 | **75 %** / 1.0 % / 0 % |
+| Acrobat | default | mstsc loopback / RemoteFX, AVC not in use | 26100.1742 | 4.7 (runs: 4.7, 6.3, 4.7) | 20.4 | 0 | 2 | 2.3 (runs: 2.3, 0, 2.3) | not measured (admin-only counter) | — | 323 → 378 | **34 %** / 0.4 % / 0 % |
 | Power PDF | — | — | — | not measurable on the VM (installer refuses Windows Server); the owner compares on the real Remote Desktop server | | | | | | | | |
 
 `compare` says `repeatable: yes` for both mPDF groups and `repeatable: no` for Acrobat: its frame
 rate and encoding time repeat, its CPU does not. Acrobat's scroll CPU is a few percent of one core,
-and Windows counts a process's CPU in steps of about 1.6 % (the 15.6 ms timer tick per second), so
-one run at 1.5 % against two at 6.2 % is the whole difference; the means over the scroll phase were
-6.4, 1.6 and 8.0 %. The direction is not in doubt (mPDF uses about 80 times as much), but the
-Acrobat CPU figure itself is not repeatable to 10 % on this VM.
+and its one-second values are mostly 47–109 ms of CPU time with single spikes, so the median moves
+between 4.7 and 6.3 % from run to run; the means over the scroll phase were 4.9, 7.3 and 4.5 %. The
+direction is not in doubt (mPDF uses about 100 times as much), but the Acrobat CPU figure itself is
+not repeatable to 10 % on this VM. (The first Acrobat series, with processes picked by name, gave
+6.2, 1.5 and 6.2 %.)
 
 Notes on the columns:
 
 - **Scroll CPU** is the app's processes during the scroll phase, the median of one-second
   samples; 100 = one core busy. mPDF's 507 % is about two thirds of the VM's 8 cores: the whole
   server was 65–68 % busy while mPDF scrolled, against 2–7 % with Acrobat.
-- **Idle CPU** (10 s after the last notch, not in the table): mPDF 0 %, Acrobat 3 % (1.5–4.5 %).
+- **Idle CPU** (10 s after the last notch, not in the table): mPDF 0 %, Acrobat 6 % (5.5–6.3 %,
+  median). Acrobat starts its WebView2 helpers (about 15 processes) at a moment that varies: in this
+  series right after the last notch, which cost about 5 s of CPU time within two seconds, so the
+  idle phase's mean was about 60 % of a core while its median stayed at 6 %.
 - **Encoding ms** is RemoteFX's average encoding time, which the counter reports in whole
   milliseconds; its spread of 0 % is partly that rounding.
 - **dwm CPU** is the session's own `dwm.exe`. Its one-second samples are mostly 0 with short
@@ -63,11 +68,10 @@ Notes on the columns:
 - **p95 pass ms** is mPDF's own 95th percentile pass time from `mpdf.log`, read from the
   five-second summaries that lie inside the scroll phase (median of those). It covers the pass
   from `begin_pass` to the end of `App::ui` only: not tessellation, not painting, not presenting.
-- **GDI first → last** is the GDI objects of the process that owns the measured window (for
-  Acrobat, `Acrobat.exe` alone, not its helper processes) at the first and last reading of the
-  measured part.
-  Handles: mPDF 367 → 369; Acrobat (all its processes) about 870 → 1650, and 4295 → 5282 in the
-  first run, which counted more of its helper processes.
+- **GDI first → last** is the GDI objects of the process that owns the measured window for mPDF
+  (one process), and for Acrobat the sum over the processes in its job, at the first and last
+  reading of the measured part.
+  Handles: mPDF 367 → 369; Acrobat (the processes in its job) about 880 → 1640.
 
 ## What the numbers say
 
@@ -77,8 +81,8 @@ Notes on the columns:
   to draw it on the CPU. The page pictures themselves take 6–7 ms each.
 - **The 15 fps scroll cap does not bind.** At under 5 frames a second mPDF never reaches it, so
   `PDFCRAFT_SCROLL_FPS=0` measures the same as the default (within the spread).
-- **Acrobat sends four times the frames for a small fraction of the CPU.** 20.5 frames a second
-  at 1.5–6 % of a core, with half mPDF's encoding time per frame.
+- **Acrobat sends four times the frames for a small fraction of the CPU.** 20.4 frames a second
+  at 4.5–7 % of a core, with half mPDF's encoding time per frame.
 - mPDF receives about 5 of the 20 wheel notches a second as separate wheel steps while its frames
   take this long, so a run covers fewer pages than the same input does in Acrobat.
 
@@ -86,6 +90,9 @@ Notes on the columns:
 
 - One warm-up run of mPDF and one of Acrobat after each start of the measuring agent, discarded by
   rule.
+- The check runs of the changed harness (one each of Notepad, mPDF and Acrobat) before the
+  Acrobat series: the first builds of the job-object agent read no pid from the starter, and read a
+  process with no GDI objects as a failed reading, which left Acrobat's GDI blank.
 - Every run before the final series, measured with earlier versions of the harness (step0-…-1 to
   -12): they were what found the harness problems below, and their numbers agree with the table
   (mPDF 508–510 %, 4.8 fps, 4 ms; Acrobat 7.6 %, 20.6 fps, 2 ms), but the final series replaces
