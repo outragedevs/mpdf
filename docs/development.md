@@ -270,7 +270,7 @@ the window's client area from the session's screen with PowerShell's
 that fails or takes over 30 s leaves no picture and is noted in `cycles.csv`. A dialog in mPDF,
 or the app's window or process going away, ends the soak with `error.txt`. Every minute a row of
 `soak.csv` sums GDI and USER objects, handles and private bytes over the job's processes (blank
-when one could not be read).
+when one could not be read); a row that cannot be written ends the soak at once.
 
 Every external tool the agent runs (`cmd`, `wevtutil`, `reg`, `qwinsta`, `tasklist`, `taskkill`,
 `typeperf`, the capture) is ended after 30 s, and a run whose tool timed out fails with that in
@@ -290,7 +290,7 @@ Every external tool the agent runs (`cmd`, `wevtutil`, `reg`, `qwinsta`, `taskli
 | `mpdf.log` | what mPDF wrote to its diagnostics log during the run, for mPDF jobs: from the Desktop, or where mPDF puts it when the Desktop cannot be written |
 | `state.json`, `screen.png` | screenshot jobs |
 | `state-before.json`, `state-after.json` | scroll jobs with `--control-cli` |
-| `soak.csv`, `cycles.csv`, `state-<n>.json`, `cycle-<n>.png`, `screen-<n>.png` | soak jobs: resources every minute, each cycle's start, notches, whether the window was still maximised and the capture worked, and its state, buffer and screen pictures |
+| `soak.csv`, `cycles.csv`, `state-<n>.json`, `cycle-<n>.png`, `screen-<n>.png` | soak jobs: resources every minute, each cycle's start, notches, whether the window was still maximised at its start and at the capture, whether the capture worked, and its state, buffer and screen pictures |
 | `error.txt` | why a run failed |
 
 The folder is called `<id>.partial` while the run is under way and gets its name once the app is

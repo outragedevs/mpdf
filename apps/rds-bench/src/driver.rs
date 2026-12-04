@@ -143,6 +143,7 @@ struct CycleReport {
     scroll_start: Option<Instant>,
     notches: u32,
     maximized_before: Option<bool>,
+    maximized_at_capture: Option<bool>,
     /// Whether the screen capture worked; `None` when none was taken.
     screen: Option<bool>,
     notes: Vec<String>,
@@ -155,15 +156,16 @@ impl SoakRun<'_> {
         maximize(&hwnd);
         wait_document(self.job, self.cli, self.control, self.out)?;
         let rows = ResourceSampler::start(self.app, self.clock, &self.out.join("soak.csv"))?;
-        let result = self.cycles(&hwnd, pid, cycles, cycle_minutes);
+        let result = self.cycles(&hwnd, pid, cycles, cycle_minutes, &rows);
+        // A row that could not be written is the real cause when the cycles stopped for it.
         let sampled = rows.stop();
-        result.and(sampled)
+        sampled.and(result)
     }
 
     /// The cycles, each on the soak's own clock: cycle `n` is planned to start `n - 1` cycle
     /// lengths after the first, whatever the session did in between, so a late start shortens
     /// only that cycle's idle time.
-    fn cycles(&self, hwnd: &w::HWND, pid: u32, cycles: u32, cycle_minutes: u32) -> Result<(), String> {
+    fn cycles(&self, hwnd: &w::HWND, pid: u32, cycles: u32, cycle_minutes: u32, rows: &ResourceSampler) -> Result<(), String> {
         let path = self.out.join("cycles.csv");
         write_file(&path, format!("{}\n", soak::CYCLES_CSV_HEADER).as_bytes())?;
         let length = Duration::from_secs(u64::from(cycle_minutes).saturating_mul(60));
@@ -173,32 +175,37 @@ impl SoakRun<'_> {
         for cycle in 1..=cycles {
             let planned = start + length.saturating_mul(cycle - 1);
             let end = planned + length;
-            self.keep_alive_until(planned, hwnd, pid, cycle)?;
+            self.keep_alive_until(planned, hwnd, pid, cycle, rows)?;
             let report = self.cycle(hwnd, cycle, end)?;
             let late = report.scroll_start.map(|at| at.saturating_duration_since(planned).as_secs_f64());
             if let Some(late) = late.filter(|late| *late >= 1.0) {
                 out!("rds-bench soak: cycle {cycle} started scrolling {late:.0} s late");
             }
             let line = format!(
-                "{cycle},{},{},{},{},{},{},{}\n",
+                "{cycle},{},{},{},{},{},{},{},{}\n",
                 wall(planned),
                 report.scroll_start.map(wall).unwrap_or_default(),
                 late.map(|l| format!("{l:.1}")).unwrap_or_default(),
                 report.notches,
                 report.maximized_before.map(|m| m.to_string()).unwrap_or_default(),
+                report.maximized_at_capture.map(|m| m.to_string()).unwrap_or_default(),
                 report.screen.map(|ok| if ok { "ok" } else { "failed" }).unwrap_or_default(),
                 // One cell: commas and line ends in a note would start new ones.
                 report.notes.join("; ").replace([',', '\n', '\r'], " "),
             );
             append_file(&path, line.as_bytes())?;
-            self.keep_alive_until(end, hwnd, pid, cycle)?;
+            self.keep_alive_until(end, hwnd, pid, cycle, rows)?;
         }
         Ok(())
     }
 
-    /// Waits until `until`, failing as soon as the app's window or process has gone.
-    fn keep_alive_until(&self, until: Instant, hwnd: &w::HWND, pid: u32, cycle: u32) -> Result<(), String> {
+    /// Waits until `until`, failing as soon as the app's window or process has gone, or the
+    /// resource rows have stopped: a soak without its rows measures nothing.
+    fn keep_alive_until(&self, until: Instant, hwnd: &w::HWND, pid: u32, cycle: u32, rows: &ResourceSampler) -> Result<(), String> {
         loop {
+            if rows.ended() {
+                return Err(format!("the resource rows stopped in cycle {cycle}"));
+            }
             if !hwnd.IsWindow() || !self.app.pids().is_ok_and(|pids| pids.contains(&pid)) {
                 return Err(format!("the app's window or its process (pid {pid}) went away in cycle {cycle}"));
             }
@@ -214,7 +221,8 @@ impl SoakRun<'_> {
     /// pictures. Disconnects in between are waited out until the cycle's `end`; a dialog over the
     /// app, or a tool that fails, ends the soak.
     fn cycle(&self, hwnd: &w::HWND, cycle: u32, end: Instant) -> Result<CycleReport, String> {
-        let mut report = CycleReport { scroll_start: None, notches: 0, maximized_before: None, screen: None, notes: Vec::new() };
+        let mut report =
+            CycleReport { scroll_start: None, notches: 0, maximized_before: None, maximized_at_capture: None, screen: None, notes: Vec::new() };
         if !wait_connected(end) {
             report.notes.push("the session was not connected during the cycle".into());
             return Ok(report);
@@ -280,7 +288,12 @@ impl SoakRun<'_> {
         // reconnect. A capture that fails leaves no picture, so the cycle's pixels count as not
         // shown to match, never as matching.
         let screen = self.out.join(soak::picture_name("screen", cycle));
-        let captured = if wait_connected(end) { capture_screen(hwnd, &screen) } else { Err("the session was not connected".into()) };
+        let captured = if wait_connected(end) {
+            report.maximized_at_capture = Some(hwnd.IsZoomed());
+            capture_screen(hwnd, &screen)
+        } else {
+            Err("the session was not connected".into())
+        };
         report.screen = Some(captured.is_ok());
         if let Err(why) = captured {
             if screen.exists()
@@ -385,6 +398,12 @@ impl ResourceSampler {
             Ok(())
         })?;
         Ok(Self { stop, thread: Some(thread) })
+    }
+
+    /// Whether the thread has ended before being stopped: only a row that could not be written
+    /// ends it.
+    fn ended(&self) -> bool {
+        self.thread.as_ref().is_some_and(std::thread::JoinHandle::is_finished)
     }
 
     /// Stops writing rows; an error is a row that could not be written.

@@ -20,7 +20,7 @@ chrono = { workspace = true }
 sha2 = "0.11"
 
 [target.'cfg(windows)'.dependencies]
-# Input injection, window lookup and GUI resource counts for the Windows agent (Task 5); `psapi`
+# Input injection, window lookup and GUI resource counts for the Windows agent; `psapi`
 # for the soak's private memory (`GetProcessMemoryInfo`).
 winsafe = { version = "0.0.29", default-features = false, features = ["user", "psapi"] }
 # The Desktop folder where mPDF writes its diagnostics log, found as mPDF finds it; the 1.4 in

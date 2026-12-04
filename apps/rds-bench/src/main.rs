@@ -410,9 +410,11 @@ fn soak_summary(args: &[String]) -> Result<(), Failure> {
         return Err(Failure { code: 1, message: format!("{} is a soak still under way; judge it once it has its own name", dir.display()) });
     }
     let job: Job = read_json(&dir.join("job.json"))?;
-    let JobKind::Soak { cycles, .. } = job.kind else {
+    let JobKind::Soak { cycles, cycle_minutes, .. } = job.kind else {
         return Err(Failure { code: 1, message: format!("{} is not a soak run", dir.display()) });
     };
+    // The run folder is not trusted: its cycle count sizes the picture comparison.
+    job::check_soak(cycles, cycle_minutes).map_err(|why| Failure { code: 1, message: format!("{}: {why}", dir.join("job.json").display()) })?;
     let csv_path = dir.join("soak.csv");
     let rows = soak::parse_soak_csv(&read_text(&csv_path, counters::MAX_CSV_BYTES)?)
         .map_err(|e| Failure { code: 1, message: format!("{}: {e}", csv_path.display()) })?;
@@ -918,6 +920,13 @@ mod tests {
         std::fs::write(dir.join("error.txt"), "the app went away in cycle 2\n").unwrap();
         assert!(matches!(run(&strings(&["soak-summary", at])), Err(Failure { code: 1, ref message }) if message.contains("went away")));
         std::fs::remove_file(dir.join("error.txt")).unwrap();
+        // A hostile job.json cannot make it compare billions of pictures.
+        let job = std::fs::read_to_string(dir.join("job.json")).unwrap();
+        std::fs::write(dir.join("job.json"), job.replace(r#""cycles":3"#, r#""cycles":4294967295"#)).unwrap();
+        let started = std::time::Instant::now();
+        assert!(matches!(run(&strings(&["soak-summary", at])), Err(Failure { code: 1, ref message }) if message.contains("longer than")));
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        std::fs::write(dir.join("job.json"), job).unwrap();
         for bad in [
             &["soak-summary"][..],
             &["soak-summary", "--warmup-minutes", "6"],

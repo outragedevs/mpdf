@@ -35,9 +35,10 @@ pub const SOAK_CSV_HEADER: &str = "time,gdi,user,handles,private_bytes";
 #[cfg(windows)]
 /// The header of `cycles.csv`, one row per cycle: when it was planned to start and when its
 /// scrolling did (`late_s` later, after waiting for the session to be connected), the notches
-/// sent, whether the window was still maximised when the cycle began, whether the screen
+/// sent, whether the window was still maximised when the cycle began and when its screen was
+/// captured (a reconnect can un-maximise it, which changes the picture), whether the screen
 /// capture worked (`ok`, `failed`, or blank when none was taken), and what went wrong.
-pub const CYCLES_CSV_HEADER: &str = "cycle,planned,scroll_start,late_s,notches,maximized_before,screen,note";
+pub const CYCLES_CSV_HEADER: &str = "cycle,planned,scroll_start,late_s,notches,maximized_before,maximized_at_capture,screen,note";
 #[cfg(windows)]
 /// How long an external tool the agent runs (`cmd`, `wevtutil`, `tasklist`, `typeperf`,
 /// `taskkill`) may take before it is ended and the run fails with that as its error.
