@@ -36,8 +36,8 @@ pub const SOAK_CSV_HEADER: &str = "time,gdi,user,handles,private_bytes";
 /// scrolling did (`late_s` later, after waiting for the session to be connected), the notches
 /// sent, whether the window was still maximised when the cycle began and when its screen was
 /// captured (a reconnect can un-maximise it, which changes the picture), whether the screen
-/// capture worked (`ok`, `failed`, or blank when none was taken), whether the session's window station
-/// name changed since the cycle before, so the client connected again (`reconnected`), whether the cycle did all it should
+/// capture worked (`ok`, `failed`, or blank when none was taken), whether the pictures, taken in one
+/// connection, followed a disconnect (`reconnected`), whether the cycle did all it should
 /// (`complete`: every notch, the view moved, page 1 after `Home`, a capture, all within the
 /// cycle), and what went wrong.
 pub const CYCLES_CSV_HEADER: &str =
@@ -216,7 +216,13 @@ pub fn verdict(rows: &[SoakRow], warmup_minutes: u32, picture_max: &[u8], cycles
     };
     // Each measure reads the rows that have its value, but a verdict needs at least two rows
     // with every value: two rows of objects and two others of memory prove nothing together.
-    let complete_rows = after.iter().filter(|r| r.gdi.is_some() && r.user.is_some() && r.handles.is_some() && r.private_bytes.is_some()).count();
+    // Counted by minute: rows the sampler wrote together to catch up count once.
+    let complete_rows = after
+        .iter()
+        .filter(|r| r.gdi.is_some() && r.user.is_some() && r.handles.is_some() && r.private_bytes.is_some())
+        .map(|r| r.time.and_utc().timestamp().div_euclid(60))
+        .collect::<std::collections::BTreeSet<_>>()
+        .len();
     let slope = |get: &dyn Fn(&SoakRow) -> Option<f64>| {
         let points: Vec<(f64, f64)> = after.iter().filter_map(|r| Some((hours(r), get(r)?))).collect();
         least_squares_slope(&points)
@@ -571,6 +577,9 @@ mod tests {
         let cut: Vec<SoakRow> = rows_flat().into_iter().take(2 * 60).collect();
         assert!(verdict(&cut, 60, &[0], &cycles_ok(), 2 * 60).flat);
         assert!(!verdict(&cut, 60, &[0], &cycles_ok(), PLANNED).flat);
+        // Rows written in a burst within one minute count as one.
+        let burst: Vec<SoakRow> = cut.iter().take(61).copied().chain(cut[61..].iter().map(|r| SoakRow { time: cut[61].time, ..*r })).collect();
+        assert!(!verdict(&burst, 60, &[0], &cycles_ok(), 2 * 60).flat);
         // Nothing after the warm-up, or no pictures, is not flat.
         assert!(!verdict(&rows_flat(), 8 * 60, &[0], &cycles_ok(), PLANNED).flat);
         assert!(!verdict(&[], 60, &[0], &cycles_ok(), PLANNED).flat);

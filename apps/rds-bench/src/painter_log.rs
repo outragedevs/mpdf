@@ -9,7 +9,8 @@
 //! ```
 //!
 //! (one line in the log). Lines without the latency part, or without the shifted part, read as
-//! well. Each line is written at the end of the period it sums up, [`LINE_WINDOW`] long, and
+//! well. Each line is written at the end of the period it sums up, [`LINE_WINDOW`] long (longer
+//! when the report came late: then it began at the line before), and
 //! counts for the scroll phase only when that whole period lies inside it, as the CPU intervals
 //! do: the line ending just after scrolling starts is the warm-up's, and the one ending just
 //! after it stops holds idle time. The log's time stamps are UTC (`2026-12-04T18:29:04.182Z`), while a run's
@@ -67,11 +68,17 @@ struct Line {
 /// phase (the app did not paint in software then: Acrobat, mPDF on the GPU), or when the lines'
 /// numbers add up to more than a float holds (a hostile file; summary.json would hold `null`).
 pub fn parse(log: &str, phases: &Phases) -> Option<PainterSummary> {
+    // A line covers LINE_WINDOW, or more when the report came late (after a pause in
+    // painting): then its period began at the painter's line before it. Reports a few
+    // milliseconds over the window are the timer's jitter, so only a second late counts.
+    let mut previous: Option<NaiveDateTime> = None;
     let lines: Vec<Line> = log
         .lines()
         .filter_map(|text| {
             let (stamp, line) = parse_line(text)?;
-            let from = stamp.checked_sub_signed(LINE_WINDOW)?;
+            let window = stamp.checked_sub_signed(LINE_WINDOW)?;
+            let late = window.checked_sub_signed(TimeDelta::seconds(1))?;
+            let from = previous.replace(stamp).filter(|before| *before < late).unwrap_or(window);
             (phases.scroll_start <= from && stamp <= phases.scroll_end).then_some(line)
         })
         .collect();
@@ -215,6 +222,10 @@ mod tests {
         // 04.999..09.999 starts before the phase; 20.001..25.001 ends after it.
         let outside = line("2026-12-04T10:00:09.999Z") + &line("2026-12-04T10:00:25.001Z");
         assert_eq!(parse(&outside, &phases_fixture()), None);
+        // A report that came late after a pause covers the time since the line before: 03..12
+        // holds warm-up time, though its last five seconds lie inside.
+        let late = line("2026-12-04T10:00:03.000Z") + &line("2026-12-04T10:00:12.000Z");
+        assert_eq!(parse(&late, &phases_fixture()), None);
     }
 
     #[test]

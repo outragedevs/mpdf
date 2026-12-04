@@ -120,7 +120,7 @@ pub fn soak(job: &Job, out: &Path) -> Result<(), String> {
     let private = PrivateDir::create(&job.id)?;
     let control = private.0.join("control.json");
     let app = launch(job, &["--control".into(), control.as_os_str().to_string_lossy().into_owned()])?;
-    let run = SoakRun { job, out, clock, app: &app, cli: control_cli, control: &control, station: std::cell::RefCell::new(station_name()) };
+    let run = SoakRun { job, out, clock, app: &app, cli: control_cli, control: &control, disconnected: std::cell::Cell::new(false) };
     let result = run.run(*cycles, *cycle_minutes);
     let closed = close(job, &app);
     copy_mpdf_log(job, out, log_start);
@@ -135,9 +135,9 @@ struct SoakRun<'a> {
     app: &'a App,
     cli: &'a Path,
     control: &'a Path,
-    /// The session's window station name at the last cycle's report: a new one means the client
-    /// connected again in between.
-    station: std::cell::RefCell<Option<String>>,
+    /// Whether the session was seen disconnected (no window station in `qwinsta`; a locked
+    /// desktop keeps its station) since the last pair of pictures taken in one connection.
+    disconnected: std::cell::Cell<bool>,
 }
 
 /// What one cycle did, for `cycles.csv`.
@@ -230,6 +230,8 @@ impl SoakRun<'_> {
             if !hwnd.IsWindow() || !self.app.pids().is_ok_and(|pids| pids.contains(&pid)) {
                 return Err(format!("the app's window or its process (pid {pid}) went away in cycle {cycle}"));
             }
+            // Between cycles too: the disconnect the next cycle's pictures follow happens here.
+            self.note_disconnect();
             let left = until.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 return Ok(());
@@ -374,12 +376,22 @@ impl SoakRun<'_> {
         if !report.in_time {
             report.notes.push("the pictures were taken after the cycle's end".into());
         }
-        let station = station_name();
-        report.reconnected = station_before == station && tags::station_changed(self.station.borrow().as_deref(), station.as_deref());
-        if station.is_some() {
-            *self.station.borrow_mut() = station;
+        // Only a pair of pictures taken in one connection settles a disconnect seen before it;
+        // otherwise it stays pending for the next cycle.
+        let one_connection = station_before.is_some() && station_before == station_name();
+        report.reconnected = one_connection && self.disconnected.get();
+        if one_connection {
+            self.disconnected.set(false);
         }
         Ok(report)
+    }
+
+    /// Notes a disconnect when input does not reach the session and `qwinsta` shows it without a
+    /// window station; a locked desktop refuses input too but keeps its station.
+    fn note_disconnect(&self) {
+        if !self.disconnected.get() && !input_reaches_session() && station_name().is_none() {
+            self.disconnected.set(true);
+        }
     }
 
     /// Waits, probing once a second, until input reaches the session (`false` if it has not by
@@ -390,6 +402,7 @@ impl SoakRun<'_> {
             if input_reaches_session() {
                 return Ok(true);
             }
+            self.note_disconnect();
             if !hwnd.IsWindow() || self.app.pids().map_or(true, |pids| pids.is_empty()) {
                 return Err("the app's window or its process went away while the session was disconnected".into());
             }

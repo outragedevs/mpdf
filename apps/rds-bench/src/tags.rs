@@ -191,13 +191,6 @@ pub fn session_name(qwinsta: &str, id: u32) -> Option<String> {
     })
 }
 
-/// Whether the session reconnected between two readings of its window station name: Windows
-/// gives a session a new `rdp-tcp#N` on every connection, and locking or unlocking the desktop
-/// keeps it. An unknown name on either side proves nothing.
-pub fn station_changed(before: Option<&str>, after: Option<&str>) -> bool {
-    matches!((before, after), (Some(b), Some(a)) if a != b)
-}
-
 /// Fails when a notch went out more than `max_late_ms` after its planned time: the agent fell
 /// behind (a busy server), so the input was not the planned steady stream.
 /// Whether `at` is still before the end of the scroll phase: a notch at or after it would land in
@@ -412,15 +405,6 @@ mod tests {
         // A PDF that shows its document title: the job names that title.
         assert!(title_names_document("Quarterly report — mPDF", "Quarterly report").is_ok());
         assert!(title_names_document("anything", "").is_err());
-    }
-
-    #[test]
-    fn only_a_new_window_station_counts_as_a_reconnect() {
-        assert!(station_changed(Some("rdp-tcp#3"), Some("rdp-tcp#4")));
-        // Locked and unlocked, or a reading taken while disconnected: no proof.
-        assert!(!station_changed(Some("rdp-tcp#3"), Some("rdp-tcp#3")));
-        assert!(!station_changed(None, Some("rdp-tcp#4")));
-        assert!(!station_changed(Some("rdp-tcp#3"), None));
     }
 
     #[test]

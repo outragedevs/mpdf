@@ -275,8 +275,9 @@ rectangles and the capture agree in pixels at any display scaling. `ui state` be
 notch and after the last shows whether the view moved. A cycle is `complete` in `cycles.csv`
 when it sent every notch, the view moved, `Home` brought page 1 back and the screen was
 captured, all before the cycle's end (a window no longer maximised after a reconnect is maximised
-again first); `reconnected` says whether the session's window station name (`rdp-tcp#N` in
-`qwinsta`, new on every connection, kept by a lock) changed since the cycle before. While the
+again first); `reconnected` says whether the cycle's pictures, all taken in one connection,
+followed a disconnect: input refused while `qwinsta` shows the session without a window station
+(a locked desktop refuses input but keeps its station). While the
 session is disconnected the agent checks once a second that mPDF's window and process are still
 there. The screen is captured as 24-bit RGB, so its alpha cannot differ from the buffer's. A dialog in mPDF,
 or the app's window or process going away, ends the soak with `error.txt`. Every minute a row of
@@ -342,7 +343,7 @@ private memory per hour after it, the private peak after the warm-up over the pe
 whether every cycle's buffer and screen pictures are identical to the first cycle's and each
 screen picture to its own cycle's buffer (`png-diff` max 0), and whether every cycle is
 `complete` in `cycles.csv` (all its notches, page 1 after `Home`, a screen capture). `flat`
-needs a row with every value for at least nine in ten of the minutes planned after the warm-up, GDI and USER ranges of at most 2, at most 10 handles and 2 MiB an hour, a peak at most
+needs a row with every value in at least nine in ten of the minutes planned after the warm-up, GDI and USER ranges of at most 2, at most 10 handles and 2 MiB an hour, a peak at most
 32 MiB over the warm-up's, every picture checked and identical (a missing picture, from a
 failed capture or a cycle that was never connected, is unknown and fails it) and every cycle
 complete, and at least one cycle after the first must have taken its pictures in a new connection
