@@ -45,7 +45,7 @@ pub const MIN_PHASE_COVERAGE: f64 = 0.8;
 fn uncovered(samples: &Samples, rows: &[Option<f64>], (start, end): (NaiveDateTime, NaiveDateTime), label: &str) -> Option<String> {
     let seconds = (end - start).num_milliseconds() as f64 / 1000.0;
     let have = samples.times.iter().zip(rows).filter(|(t, v)| start <= **t && **t < end && v.is_some_and(f64::is_finite)).count();
-    let need = (seconds * MIN_PHASE_COVERAGE).floor();
+    let need = (seconds * MIN_PHASE_COVERAGE).ceil();
     ((have as f64) < need).then(|| format!("{label} has {have} values in the {seconds:.0} s phase; at least {need:.0} needed"))
 }
 
@@ -174,6 +174,9 @@ pub fn summarize(samples: &Samples, phases: &Phases, process_names: &[String], s
     let app_cpu = app_rows(names::PROCESSOR_TIME, &mut missing);
     // The metrics the summary is judged by must have values through their phase.
     let mut short = Vec::new();
+    if app_cpu.is_none() {
+        short.push(format!("{app_label} CPU has no values"));
+    }
     if let Some(rows) = &app_cpu {
         let label = format!("{app_label} CPU");
         short.extend(uncovered(samples, rows, (phases.scroll_start, phases.scroll_end), &format!("{label} while scrolling")));
@@ -199,6 +202,7 @@ pub fn summarize(samples: &Samples, phases: &Phases, process_names: &[String], s
         Some(instance) => remotefx(samples, phases, &instance, &mut missing, &mut short),
         None => {
             missing.push("session name (tags.json): the session's RemoteFX instance is unknown".into());
+            short.push("the session's frame rate and encoding time are unknown (no session name)".into());
             (None, None, None)
         }
     };
@@ -272,6 +276,9 @@ fn remotefx(
                 median_in(samples, &c.values, |t| phases.scroll(t))
             }
             None => {
+                if counter != names::SKIPPED_SERVER_FPS {
+                    short.push(format!("{counter} has no values"));
+                }
                 missing.push(format!("\\{}({instance})\\{counter}", names::REMOTEFX_GRAPHICS));
                 None
             }

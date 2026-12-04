@@ -77,6 +77,12 @@ fn run_one(file: &Path, running: &Path, done: &Path, runs: &Path) {
         let _ = std::fs::rename(&claimed, done.join(file));
     };
     let (id, result) = match read_job(&claimed) {
+        // The job's file is archived under its name: a name that is not the id's could replace
+        // another job's file in `done`.
+        Ok(job) if std::ffi::OsStr::new(&job.file_name()) != name => {
+            refuse(format!("the file {} holds the job `{}`; a job's file must be named {}\n", name.to_string_lossy(), job.id, job.file_name()));
+            return;
+        }
         Ok(job) if runs.join(&job.id).exists() => {
             refuse(format!("{} already exists; give the job a new id\n", runs.join(&job.id).display()));
             return;
@@ -103,7 +109,12 @@ fn run_one(file: &Path, running: &Path, done: &Path, runs: &Path) {
             }
         }
     }
-    if let Err(e) = std::fs::rename(&claimed, done.join(name)) {
+    // Never over an earlier job's file in `done`.
+    let archived = name
+        .to_str()
+        .and_then(|n| crate::tags::archive_name(n, |file| done.join(file).exists()))
+        .unwrap_or_else(|| name.to_string_lossy().into_owned());
+    if let Err(e) = std::fs::rename(&claimed, done.join(archived)) {
         eprintln!("rds-bench agent: cannot move {} to {}: {e}", claimed.display(), done.display());
     }
 }

@@ -49,7 +49,8 @@ other values before changing the preference. This changes interface settings onl
 
 `ui.wheel` turns the mouse wheel over a point (`line`, `point` or `page` units, spread over 1 to 60
 `steps`, one a frame; under a frame cap, at most four seconds' worth of frames, so a call ends
-within its 5 s); a negative `dy` scrolls the document down.
+within its 5 s; one cut off by the deadline says how many of its frames were applied); a negative
+`dy` scrolls the document down.
 
 ## Interface appearance
 
@@ -189,7 +190,7 @@ leaves the session running but without a client, so measure only while connected
 **A job.** `rds-bench enqueue --queue C:\bench\queue --app NAME --exe PATH --pdf PATH --client
 NAME [--process NAME]... [--arg A]... [--env K=V]... [--id ID] [--kind scroll|screenshot]
 [--control-cli PATH] [--close polite|force]` writes `<id>.json` into the queue, and refuses an id
-that is already queued or taken by the agent. `--process` names the app's processes (without `.exe`) whose counters
+that is already queued or taken by the agent. The agent refuses a job file not named `<id>.json`. `--process` names the app's processes (without `.exe`) whose counters
 count as the app's, besides the started process and those it starts; without it, the program's
 own name. `--arg` goes before
 the PDF path. The agent looks at the queue every 2 s, moves the job to `queue/running/` and, when
@@ -203,7 +204,8 @@ left need an argument that sets the start (mPDF: `--page 1`), or each run starts
 
 A scroll job starts the app, finds the largest visible window of the started process or one it
 started within 30 s (by name alone a process is never the app's: its window is not used and it is
-not closed), maximizes it, moves the
+not closed), waits until that window's title names the PDF (mPDF and Acrobat title their window
+with the open document; 30 s at most), maximizes it, moves the
 cursor to its centre, clicks there (Windows refuses `SetForegroundWindow` to the agent, and
 mPDF's page view scrolls with the wheel only while its window has the focus; a run whose app did
 not take the focus stops) and, after the warm-up (5 s from launch), sends 20 wheel notches a
@@ -245,8 +247,8 @@ Times are the server's local time, as typeperf writes them.
 scrolling and idle, frames sent, encoding time, dwm, input delay p95, GDI and handles; a counter
 the run lacks is `null` and named in `missing`; a run with an `error.txt` is marked `invalid`,
 also when it failed before it measured anything or its counters were cut off, and so is a run
-in which the app's CPU, the frame rate or the encoding time has values for less than 80 % of
-its phase). The app's counters are those of the processes
+in which the app's CPU, the frame rate or the encoding time is missing or has values for less
+than 80 % of its phase). The app's counters are those of the processes
 in `pids.json`, matched by each sample's `ID Process` since Windows renumbers `name#N` instances
 (by process name for a run without it, which also counts the same app in another session), and
 the RemoteFX counters those of the session's own instance: window station `RDP-Tcp#1` is instance `RDP-Tcp 1`. `rds-bench compare

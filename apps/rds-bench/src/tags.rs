@@ -75,6 +75,17 @@ pub fn archive_name(name: &str, taken: impl Fn(&str) -> bool) -> Option<String> 
         .find(|file| !taken(file) && !taken(&format!("{file}.error.txt")))
 }
 
+/// Checks that a window title names the PDF (its file name, `bench.pdf`, case ignored): the
+/// app has opened it. Either separator may divide the path, as a job is written on any system.
+pub fn title_names_document(title: &str, pdf: &str) -> Result<(), String> {
+    let name = pdf.rsplit(['\\', '/']).next().unwrap_or(pdf);
+    if !name.is_empty() && title.to_lowercase().contains(&name.to_lowercase()) {
+        Ok(())
+    } else {
+        Err(format!("the app's window title `{title}` does not name {name}: the document is not open"))
+    }
+}
+
 /// The window station name (`rdp-tcp#1`) of session `id` in what `qwinsta` prints. A session
 /// without one (a disconnected session) gives `None`.
 pub fn session_name(qwinsta: &str, id: u32) -> Option<String> {
@@ -239,6 +250,15 @@ mod tests {
         let done = ["a.json", "a.json.refused-1.error.txt"];
         assert_eq!(archive_name("a.json", |f| done.contains(&f)).as_deref(), Some("a.json.refused-2"));
         assert_eq!(archive_name("a.json", |_| true), None);
+    }
+
+    #[test]
+    fn the_title_must_name_the_document() {
+        let pdf = r"C:\bench\bench.pdf";
+        assert!(title_names_document("bench.pdf — mPDF", pdf).is_ok());
+        assert!(title_names_document("Bench.PDF - Adobe Acrobat (64-bit)", pdf).is_ok());
+        assert!(title_names_document("mPDF", pdf).unwrap_err().contains("not open"));
+        assert!(title_names_document("Adobe Acrobat (64-bit)", "C:/bench/bench.pdf").is_err());
     }
 
     #[test]

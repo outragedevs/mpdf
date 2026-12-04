@@ -92,6 +92,7 @@ fn a_stale_synthetic_batch_is_dropped_and_reported() {
             request: 41,
             epoch: 1,
             started: false,
+            applied: 0,
             since: std::time::Instant::now(),
             release: Vec::new(),
             batches: VecDeque::from([vec![egui::Event::PointerMoved(egui::pos2(1.0, 1.0))]]),
@@ -118,6 +119,7 @@ fn a_stale_request_does_not_drop_a_later_current_one() {
             request: 41,
             epoch: 1,
             started: false,
+            applied: 0,
             since: std::time::Instant::now(),
             release: Vec::new(),
             batches: VecDeque::from([vec![egui::Event::PointerMoved(egui::pos2(1.0, 1.0))]]),
@@ -126,6 +128,7 @@ fn a_stale_request_does_not_drop_a_later_current_one() {
             request: 42,
             epoch: 2,
             started: false,
+            applied: 0,
             since: std::time::Instant::now(),
             release: Vec::new(),
             batches: VecDeque::from([vec![egui::Event::PointerMoved(egui::pos2(2.0, 2.0))]]),
@@ -156,6 +159,7 @@ fn a_started_request_finishes_its_batches_after_focus_moves() {
             request: 9,
             epoch: 7,
             started: false,
+            applied: 0,
             since: std::time::Instant::now(),
             release: Vec::new(),
             batches: VecDeque::from([
@@ -880,6 +884,7 @@ fn one_batch_is_consumed_by_one_pass() {
             request: 1,
             epoch: 3,
             started: false,
+            applied: 0,
             since: std::time::Instant::now(),
             release: Vec::new(),
             batches: VecDeque::from([vec![egui::Event::PointerMoved(egui::pos2(2.0, 3.0))]]),
@@ -888,6 +893,7 @@ fn one_batch_is_consumed_by_one_pass() {
             request: 2,
             epoch: 3,
             started: false,
+            applied: 0,
             since: std::time::Instant::now(),
             release: Vec::new(),
             batches: VecDeque::from([vec![egui::Event::PointerMoved(egui::pos2(4.0, 5.0))]]),
@@ -903,4 +909,40 @@ fn one_batch_is_consumed_by_one_pass() {
     let mut third = egui::RawInput::default();
     plugin.input_hook(&egui::Context::default(), &mut third);
     assert!(third.events.is_empty(), "a consumed batch is never repeated");
+}
+
+/// A multi-frame request cut off by its deadline after some frames reports how many applied, so
+/// an agent does not repeat the whole turn (ui.wheel over a slow window).
+#[test]
+fn an_expired_request_reports_the_frames_it_applied() {
+    let shared = Arc::new(Mutex::new(Shared::default()));
+    let mut plugin = ControlPlugin { shared: shared.clone() };
+    let wheel = || {
+        vec![egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(0.0, -1.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers: egui::Modifiers::NONE,
+        }]
+    };
+    let start = std::time::Instant::now();
+    shared.lock().unwrap().inject.push_back(RequestBatches {
+        request: 5,
+        epoch: 0,
+        started: false,
+        applied: 0,
+        since: start,
+        release: Vec::new(),
+        batches: VecDeque::from([wheel(), wheel(), wheel()]),
+    });
+    let mut raw = egui::RawInput::default();
+    plugin.input_hook(&egui::Context::default(), &mut raw);
+    assert_eq!(raw.events.len(), 1, "one frame of the three applied");
+    let mut s = shared.lock().unwrap();
+    super::plugin::expire_input(&mut s, start + super::timeout() + std::time::Duration::from_millis(1));
+    assert_eq!(s.expired, [super::Expired { request: 5, applied: 1, total: 3 }]);
+    let message = super::pending::expired_input(&s.expired[0]);
+    assert!(message.contains("1 of its 3 frames of input were applied"), "{message}");
+    assert!(!super::pending::expired_input(&super::Expired { request: 6, applied: 0, total: 3 }).contains("applied before"));
 }

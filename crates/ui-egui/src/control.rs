@@ -156,10 +156,20 @@ struct Shared {
     /// A batch admitted before its deadline may finish this pass. Expiry runs before the next
     /// input hook (or in hidden logic), never after egui has already calculated its interaction.
     in_pass: bool,
-    expired: Vec<u64>,
+    expired: Vec<Expired>,
     cleanup: Vec<egui::Event>,
     cancel_pointer: bool,
     cancel_gestures: bool,
+}
+
+/// A queued input request cut off by its deadline, and how far it got: a reply that says some of
+/// its input was applied keeps an agent from repeating all of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Expired {
+    request: u64,
+    /// Batches (frames of input) applied before the deadline, of `total`.
+    applied: usize,
+    total: usize,
 }
 
 /// One queued synthetic-input request: its batches are injected one per UI pass.
@@ -170,6 +180,8 @@ struct RequestBatches {
     /// The first batch was injected, so a focus/dialog change does not reject its own remaining
     /// batches. The admission deadline still cancels a partially delivered gesture.
     started: bool,
+    /// Batches injected so far.
+    applied: usize,
     since: std::time::Instant,
     /// Inverse presses still held by this request. Pointer entries are ownership markers for
     /// cancellation only: replaying one on timeout would click or drop the abandoned gesture.
@@ -441,7 +453,7 @@ impl Control {
     }
 
     /// Expire queued input and collect the batches a pending reply must react to.
-    fn take_finished_shared(&self, ctx: &egui::Context, host: &mut impl Host, now: std::time::Instant) -> (Vec<u64>, Vec<u64>, bool) {
+    fn take_finished_shared(&self, ctx: &egui::Context, host: &mut impl Host, now: std::time::Instant) -> (Vec<u64>, Vec<Expired>, bool) {
         let (dropped, expired, in_pass) = self
             .shared
             .lock()

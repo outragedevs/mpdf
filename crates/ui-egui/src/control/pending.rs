@@ -36,15 +36,15 @@ struct PendingFinisher {
     current: Geometry,
     in_pass: bool,
     dropped: Vec<u64>,
-    expired: Vec<u64>,
+    expired: Vec<super::Expired>,
     reserved_total: usize,
 }
 
 impl PendingFinisher {
     /// Answer or keep one queued-input request, preserving its one arrival deadline.
     fn resolve_frames(&self, until_pass: u64, batches: Vec<u64>, since: std::time::Instant, reply: Sender<Reply>, value: Value) -> Option<Pending> {
-        if batches.iter().any(|id| self.expired.contains(id)) {
-            let _ = reply.send(Err(not_drawn("handling the input")));
+        if let Some(cut) = self.expired.iter().find(|e| batches.contains(&e.request)) {
+            let _ = reply.send(Err(expired_input(cut)));
             return None;
         }
         if batches.iter().any(|id| self.dropped.contains(id)) {
@@ -172,5 +172,16 @@ impl Control {
             }
         }
         self.pending = keep;
+    }
+}
+
+/// The reply to input cut off by its deadline. When part of it was applied (a multi-step wheel
+/// turn, a drag), it says how much, so the agent checks the state instead of repeating all of it.
+pub(super) fn expired_input(cut: &super::Expired) -> String {
+    let message = not_drawn("handling the input");
+    if cut.applied == 0 {
+        message
+    } else {
+        format!("{message}. {} of its {} frames of input were applied before that; check the state before repeating it", cut.applied, cut.total)
     }
 }

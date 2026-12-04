@@ -44,7 +44,7 @@ pub(super) fn expire_input(shared: &mut Shared, now: std::time::Instant) {
         if now.duration_since(request.since) <= timeout() {
             return true;
         }
-        shared.expired.push(request.request);
+        shared.expired.push(super::Expired { request: request.request, applied: request.applied, total: request.applied + request.batches.len() });
         for event in request.release.drain(..) {
             if matches!(event, egui::Event::PointerButton { .. }) {
                 shared.cancel_pointer = true;
@@ -105,6 +105,7 @@ impl egui::Plugin for ControlPlugin {
         // Let it finish normally; expiry above cancels held pointer state instead of completing
         // an abandoned click/drop.
         let events = front.batches.pop_front();
+        front.applied += usize::from(events.is_some());
         if let Some(events) = &events {
             // Remember the inverse of what this request presses as it is applied, so a timeout
             // after this batch can still release exactly those inputs.
@@ -159,7 +160,7 @@ impl Control {
         s.next_batch += 1;
         let id = s.next_batch;
         let epoch = s.epoch;
-        s.inject.push_back(RequestBatches { request: id, epoch, started: false, since, release: Vec::new(), batches: batches.into() });
+        s.inject.push_back(RequestBatches { request: id, epoch, started: false, applied: 0, since, release: Vec::new(), batches: batches.into() });
         Ok(vec![id])
     }
 

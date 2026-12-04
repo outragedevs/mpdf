@@ -138,33 +138,38 @@ fn run_cli(cli: &Path, args: &[&str]) -> Result<String, String> {
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("cannot run {}: {e}", cli.display()))?;
-    // The pipes are read on their own threads, so a full pipe never stalls the process.
+    // The pipes are read on their own threads, so a full pipe never stalls the process; a
+    // process it started may keep them open, so the reading too ends at the deadline.
     let read = |pipe: Option<Box<dyn std::io::Read + Send>>| {
+        let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             use std::io::Read as _;
             let mut bytes = Vec::new();
             if let Some(pipe) = pipe {
                 let _ = pipe.take(u64::try_from(MAX_COMMAND_OUTPUT).unwrap_or(u64::MAX)).read_to_end(&mut bytes);
             }
-            bytes
-        })
+            let _ = tx.send(bytes);
+        });
+        rx
     };
     let stdout = read(child.stdout.take().map(|p| Box::new(p) as Box<dyn std::io::Read + Send>));
     let stderr = read(child.stderr.take().map(|p| Box::new(p) as Box<dyn std::io::Read + Send>));
     let end = Instant::now() + CLI_TIMEOUT;
+    let timed_out = || format!("{} did not finish within {} s and was ended", what(), CLI_TIMEOUT.as_secs());
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) if Instant::now() >= end => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(format!("{} did not finish within {} s and was ended", what(), CLI_TIMEOUT.as_secs()));
+                return Err(timed_out());
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(100)),
             Err(e) => return Err(format!("{}: {e}", what())),
         }
     };
-    let (stdout, stderr) = (stdout.join().unwrap_or_default(), stderr.join().unwrap_or_default());
+    let collect = |rx: std::sync::mpsc::Receiver<Vec<u8>>| rx.recv_timeout(end.saturating_duration_since(Instant::now())).map_err(|_| timed_out());
+    let (stdout, stderr) = (collect(stdout)?, collect(stderr)?);
     if !status.success() {
         return Err(format!("{} failed ({status}): {}", what(), lossy(&stderr).trim()));
     }
@@ -175,6 +180,7 @@ fn scroll_app(job: &Job, out: &Path, clock: &Clock, app: &mut Child, launched: I
     let (hwnd, pid) = find_window(job, app)?;
     held.add(pid);
     maximize(&hwnd);
+    wait_for_document(job, &hwnd)?;
     let rect = hwnd.GetWindowRect().map_err(|e| format!("GetWindowRect: {e}"))?;
     let (cx, cy) = (rect.left / 2 + rect.right / 2, rect.top / 2 + rect.bottom / 2);
     let (screen_w, screen_h) = screen();
@@ -184,6 +190,14 @@ fn scroll_app(job: &Job, out: &Path, clock: &Clock, app: &mut Child, launched: I
         dwFlags: co::MOUSEEVENTF::MOVE | co::MOUSEEVENTF::ABSOLUTE,
         ..Default::default()
     }))?;
+    // SendInput only queues the move: the checks below read the cursor once it is there.
+    let moved = Instant::now() + Duration::from_secs(1);
+    while w::GetCursorPos().ok().is_none_or(|p| (p.x - cx).abs() > 2 || (p.y - cy).abs() > 2) {
+        if Instant::now() >= moved {
+            return Err(format!("the cursor did not reach the window's centre ({cx}, {cy}) within 1 s"));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
     // A person clicks into the window before scrolling, and so does the driver: Windows refuses
     // SetForegroundWindow to a background process like the agent, and mPDF's page view scrolls
     // with the wheel only while its window has the focus. Checked first, so the click lands on
@@ -417,6 +431,21 @@ fn lossy(bytes: &[u8]) -> String {
     String::from_utf8_lossy(cut).into_owned()
 }
 
+/// Waits until the app's window title names the job's PDF, as mPDF and Acrobat title their
+/// window once the document is open: before that the run would scroll a start screen or a
+/// loading page. Fails after [`WINDOW_TIMEOUT`].
+fn wait_for_document(job: &Job, hwnd: &w::HWND) -> Result<(), String> {
+    let deadline = Instant::now() + WINDOW_TIMEOUT;
+    loop {
+        let title = hwnd.GetWindowText().unwrap_or_default();
+        match tags::title_names_document(&title, &job.pdf.to_string_lossy()) {
+            Ok(()) => return Ok(()),
+            Err(why) if Instant::now() >= deadline => return Err(format!("{why} after {} s", WINDOW_TIMEOUT.as_secs())),
+            Err(_) => std::thread::sleep(Duration::from_millis(200)),
+        }
+    }
+}
+
 /// The job with its PDF path made absolute against the agent's folder, as the app would make
 /// it: the same path then opens the file and is what the readiness check looks for.
 fn with_absolute_pdf(job: &Job) -> Result<Job, String> {
@@ -592,11 +621,20 @@ fn close(job: &Job, app: &mut Child, held: &mut Held) -> Result<(), String> {
     for pid in launched_pids(app) {
         held.add(pid);
     }
-    // Each still runs and is held, so its pid is still its own.
-    for pid in held.running(Duration::ZERO) {
+    // Each still runs and is held, so its pid is still its own; the started process is held by
+    // `app` itself even when `Held` could not open it.
+    let root_unheld = !held.0.iter().any(|(p, _)| *p == app.id());
+    let mut asked = held.running(Duration::ZERO);
+    if root_unheld && matches!(app.try_wait(), Ok(None)) {
+        asked.push(app.id());
+    }
+    for pid in asked {
         let _ = taskkill(pid);
     }
-    let open = held.running(CLOSE_GRACE);
+    let mut open = held.running(CLOSE_GRACE);
+    if root_unheld && matches!(app.try_wait(), Ok(None)) {
+        open.push(app.id());
+    }
     if !open.is_empty() && !job.force_close {
         return Err(format!(
             "the app (pids {open:?}) did not close within {} s when asked and was left open; it may be asking to save. Close it, then run the next job",
@@ -608,13 +646,26 @@ fn close(job: &Job, app: &mut Child, held: &mut Held) -> Result<(), String> {
             let _ = handle.TerminateProcess(1);
         }
     }
-    // Reaps the started process; it is gone by now unless even the forced end failed.
-    let _ = app.try_wait();
-    let left = held.running(Duration::from_secs(5));
-    if !left.is_empty() {
-        return Err(format!("the app (pids {left:?}) did not close, even by force"));
+    if root_unheld && open.contains(&app.id()) {
+        let _ = app.kill();
     }
-    let _ = app.wait();
+    // Waits for the started process through its own handle too (one `Held` could not open is
+    // not in the list), with a limit: a wait without one would hold up the whole queue.
+    let reap_end = Instant::now() + Duration::from_secs(5);
+    let reaped = loop {
+        match app.try_wait() {
+            Ok(Some(_)) => break true,
+            Ok(None) if Instant::now() < reap_end => std::thread::sleep(Duration::from_millis(100)),
+            _ => break false,
+        }
+    };
+    let mut left = held.running(reap_end.saturating_duration_since(Instant::now()));
+    if !reaped {
+        merge(&mut left, vec![app.id()]);
+    }
+    if !left.is_empty() {
+        return Err(format!("the app (pids {left:?}) did not close{}", if open.is_empty() { "" } else { ", even by force" }));
+    }
     if !open.is_empty() {
         eprintln!("rds-bench: closed pids {open:?} by force");
     }
