@@ -44,6 +44,7 @@ pub fn scroll(job: &Job, out: &Path) -> Result<(), String> {
     write_json(&out.join("job.json"), job)?;
     let clock = Clock::new();
     write_json(&out.join("tags.json"), &Tags::read(job))?;
+    refuse_running(job)?;
     let launched = Instant::now();
     let mut app = launch(job, &[])?;
     let mut owner = None;
@@ -61,6 +62,7 @@ pub fn screenshot(job: &Job, out: &Path) -> Result<(), String> {
     };
     write_json(&out.join("job.json"), job)?;
     write_json(&out.join("tags.json"), &Tags::read(job))?;
+    refuse_running(job)?;
     let control = out.join("control.json");
     let mut app = launch(job, &["--control".into(), control.as_os_str().to_string_lossy().into_owned()])?;
     let mut owner = None;
@@ -152,8 +154,11 @@ fn scroll_app(job: &Job, out: &Path, clock: &Clock, app: &mut Child, launched: I
         let planned = base + ms(*offset);
         std::thread::sleep(planned.saturating_duration_since(Instant::now()));
         // Before every notch, not only the first: a dialog that opens mid-run would take the
-        // rest. A few microseconds, well inside the 50 ms between notches.
-        if let Err(why) = tags::target_under_cursor(pid, owner_at_cursor(), hwnd.IsWindowEnabled()) {
+        // rest, and an app that lost the focus may ignore it. A few microseconds, well inside
+        // the 50 ms between notches.
+        let checked = tags::target_under_cursor(pid, owner_at_cursor(), hwnd.IsWindowEnabled())
+            .and_then(|()| tags::app_has_focus(pid, w::HWND::GetForegroundWindow().map(|h| h.GetWindowThreadProcessId().1)));
+        if let Err(why) = checked {
             stopped = Some((Instant::now(), format!("stopped before notch {index} of {}: {why}", offsets.len())));
             break;
         }
@@ -172,6 +177,9 @@ fn scroll_app(job: &Job, out: &Path, clock: &Clock, app: &mut Child, launched: I
         return Err(why);
     }
     std::thread::sleep(idle_end.saturating_duration_since(Instant::now()));
+    // The app's processes now, helpers included: `summarize` counts these pids and not the
+    // same app running in another session.
+    write_json(&out.join("pids.json"), &AppPids { app_pids: app_pids(job, app, own_session()) })?;
     write_json(&out.join("phases.json"), &Phases { scroll_start: wall(first_notch), scroll_end: wall(scroll_end), idle_end: wall(idle_end) })?;
     write_file(&out.join("gdi.csv"), gdi.stop().as_bytes())?;
     typeperf.finish(Duration::from_secs(TYPEPERF_SPARE_SAMPLES + 15))?;
@@ -252,6 +260,8 @@ struct Tags {
     /// The last RdpCoreTS events 162 (graphics mode offered) and 170 (AVC 444), newest first.
     codec_events: String,
     session_id: Option<u32>,
+    /// The session's window station (`RDP-Tcp#1`), which names its RemoteFX counters.
+    session_name: Option<String>,
     session_dwm_pid: Option<u32>,
     screen: [i32; 2],
 }
@@ -271,13 +281,14 @@ impl Tags {
             ],
         )
         .unwrap_or_default();
-        let session_id = tasks(&format!("PID eq {}", std::process::id())).first().map(|t| t.session);
+        let session_id = own_session();
+        let session_name = std::env::var("SESSIONNAME").ok().filter(|n| !n.is_empty());
         let session_dwm_pid = session_id.and_then(|session| {
             let found = tasks_where(&["IMAGENAME eq dwm.exe", &format!("SESSION eq {session}")]);
             found.first().map(|t| t.pid)
         });
         let (w, h) = screen();
-        Self { os_build, client: job.client.clone(), codec_events, session_id, session_dwm_pid, screen: [w, h] }
+        Self { os_build, client: job.client.clone(), codec_events, session_id, session_name, session_dwm_pid, screen: [w, h] }
     }
 }
 
@@ -318,23 +329,51 @@ fn launch(job: &Job, extra: &[String]) -> Result<Child, String> {
 }
 
 /// The pids whose windows count as the app's: the started process, and processes in this
-/// session named in `process_names` (a launcher may hand over to another process).
+/// session named in `process_names` (a launcher may hand over to another process). None of
+/// those ran before the job ([`refuse_running`]).
 fn app_pids(job: &Job, app: &Child, session: Option<u32>) -> Vec<u32> {
     let mut pids = vec![app.id()];
     if let Some(session) = session {
-        for task in tasks(&format!("SESSION eq {session}")) {
-            let stem = task.image.strip_suffix(".exe").or_else(|| task.image.strip_suffix(".EXE")).unwrap_or(&task.image);
-            if job.process_names.iter().any(|n| n.eq_ignore_ascii_case(stem)) && !pids.contains(&task.pid) {
-                pids.push(task.pid);
+        for pid in tags::named_pids(&tasks(&format!("SESSION eq {session}")), &app_names(job)) {
+            if !pids.contains(&pid) {
+                pids.push(pid);
             }
         }
     }
     pids
 }
 
+/// `process_names` and the started program's own name.
+fn app_names(job: &Job) -> Vec<String> {
+    let mut names = job.process_names.clone();
+    names.extend(job.exe.file_stem().map(|s| s.to_string_lossy().into_owned()));
+    names
+}
+
+/// The agent's own session.
+fn own_session() -> Option<u32> {
+    tasks(&format!("PID eq {}", std::process::id())).first().map(|t| t.session)
+}
+
+/// Refuses a job whose app already runs in this session: the new start could hand the document
+/// to that instance, and the run would then measure it and close it, unsaved work and all.
+fn refuse_running(job: &Job) -> Result<(), String> {
+    let Some(session) = own_session() else {
+        return Err("cannot tell which session the agent runs in (tasklist)".into());
+    };
+    let running = tags::named_pids(&tasks(&format!("SESSION eq {session}")), &app_names(job));
+    if running.is_empty() { Ok(()) } else { Err(format!("{:?} already run in this session (pids {running:?}); close them first", app_names(job))) }
+}
+
+/// `pids.json`.
+#[derive(Serialize)]
+struct AppPids {
+    app_pids: Vec<u32>,
+}
+
 /// The app's largest visible top-level window and the pid that owns it.
 fn find_window(job: &Job, app: &Child) -> Result<(w::HWND, u32), String> {
-    let session = tasks(&format!("PID eq {}", std::process::id())).first().map(|t| t.session);
+    let session = own_session();
     let deadline = Instant::now() + WINDOW_TIMEOUT;
     loop {
         let pids = app_pids(job, app, session);

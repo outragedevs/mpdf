@@ -59,6 +59,22 @@ pub fn parse_tasklist(text: &str) -> Vec<Task> {
         .collect()
 }
 
+/// The pids of the tasks whose image, without `.exe`, is one of `names` (any case).
+pub fn named_pids(tasks: &[Task], names: &[String]) -> Vec<u32> {
+    tasks
+        .iter()
+        .filter(|t| {
+            let stem = t.image.len().checked_sub(4).and_then(|cut| {
+                let (stem, ext) = (t.image.get(..cut)?, t.image.get(cut..)?);
+                ext.eq_ignore_ascii_case(".exe").then_some(stem)
+            });
+            let stem = stem.unwrap_or(&t.image);
+            names.iter().any(|n| n.eq_ignore_ascii_case(stem))
+        })
+        .map(|t| t.pid)
+        .collect()
+}
+
 /// A screen coordinate in the 0..=65535 range `SendInput` takes with `MOUSEEVENTF_ABSOLUTE`.
 /// `extent` is the screen's width or height in pixels.
 pub fn absolute(pixel: i32, extent: i32) -> i32 {
@@ -100,6 +116,15 @@ mod tests {
         assert!(target_under_cursor(42, Some(42), false).unwrap_err().contains("disabled"));
         assert!(target_under_cursor(42, Some(7), true).unwrap_err().contains("pid 7"));
         assert!(target_under_cursor(42, None, true).is_err());
+    }
+
+    #[test]
+    fn named_pids_match_the_image_without_its_extension() {
+        let tasks = parse_tasklist(
+            "\"Acrobat.EXE\",\"10\",\"RDP-Tcp#1\",\"3\",\"1 K\"\r\n\"msedgewebview2.exe\",\"11\",\"RDP-Tcp#1\",\"3\",\"1 K\"\r\n\"mpdfx.exe\",\"12\",\"RDP-Tcp#1\",\"3\",\"1 K\"\r\n",
+        );
+        assert_eq!(named_pids(&tasks, &["acrobat".into(), "msedgewebview2".into()]), [10, 11]);
+        assert_eq!(named_pids(&tasks, &["mpdf".into()]), Vec::<u32>::new());
     }
 
     #[test]

@@ -188,7 +188,7 @@ fn enqueue(options: &Options) -> Result<(), Failure> {
     let queue = PathBuf::from(options.required("queue")?);
     let text = serde_json::to_string_pretty(&job).map_err(|e| Failure { code: 1, message: format!("job: {e}") })?;
     let path = queue.join(job.file_name());
-    write_atomically(&path, text.as_bytes())?;
+    write_new(&path, text.as_bytes())?;
     println!("{}", path.display());
     Ok(())
 }
@@ -209,18 +209,34 @@ fn job_from(options: &Options) -> Result<Job, Failure> {
         };
         env.insert(key.to_owned(), value.to_owned());
     }
+    let exe = PathBuf::from(options.required("exe")?);
+    // Without `--process`, the started program's own name: the app is then still measured.
+    let mut process_names = options.all("process").to_vec();
+    if process_names.is_empty() {
+        process_names.extend(exe_stem(&exe));
+    }
     Ok(Job {
         id,
         app,
-        exe: PathBuf::from(options.required("exe")?),
+        exe,
         args: options.all("arg").to_vec(),
         env,
         pdf: PathBuf::from(options.required("pdf")?),
-        process_names: options.all("process").to_vec(),
+        process_names,
         client: options.required("client")?.to_owned(),
         plan: Plan::default(),
         kind: kind_from(options)?,
     })
+}
+
+/// The file name of `exe` without `.exe`, whichever separator the path uses (a job is written on
+/// Linux or a Mac for a Windows path).
+fn exe_stem(exe: &Path) -> Option<String> {
+    let text = exe.to_string_lossy();
+    let name = text.rsplit(['\\', '/']).next().filter(|n| !n.is_empty())?;
+    let stem =
+        if name.len() > 4 && name.get(name.len() - 4..).is_some_and(|x| x.eq_ignore_ascii_case(".exe")) { name.get(..name.len() - 4)? } else { name };
+    Some(stem.to_owned())
 }
 
 fn kind_from(options: &Options) -> Result<JobKind, Failure> {
@@ -272,6 +288,14 @@ fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, Failure> 
 #[derive(serde::Deserialize)]
 struct Tags {
     session_dwm_pid: Option<u32>,
+    #[serde(default)]
+    session_name: Option<String>,
+}
+
+/// `pids.json`: the app's processes in the measured session, written by the agent.
+#[derive(serde::Deserialize)]
+struct Pids {
+    app_pids: Vec<u32>,
 }
 
 fn summarize(args: &[String]) -> Result<(), Failure> {
@@ -286,7 +310,15 @@ fn summarize(args: &[String]) -> Result<(), Failure> {
         .map_err(|e| Failure { code: 1, message: format!("{}: {e}", counters_path.display()) })?;
     // tags.json and gdi.csv may be absent; the summary then names them in `missing`.
     let tags_path = dir.join("tags.json");
-    let session_dwm_pid = if tags_path.exists() { read_json::<Tags>(&tags_path)?.session_dwm_pid } else { None };
+    let (dwm_pid, name) = if tags_path.exists() {
+        let tags = read_json::<Tags>(&tags_path)?;
+        (tags.session_dwm_pid, tags.session_name)
+    } else {
+        (None, None)
+    };
+    let pids_path = dir.join("pids.json");
+    let app_pids = if pids_path.exists() { Some(read_json::<Pids>(&pids_path)?.app_pids) } else { None };
+    let session = summary::Session { dwm_pid, name, app_pids };
     let gdi_path = dir.join("gdi.csv");
     let gdi = if gdi_path.exists() {
         summary::parse_gdi_csv(&read_text(&gdi_path, counters::MAX_CSV_BYTES)?)
@@ -294,7 +326,7 @@ fn summarize(args: &[String]) -> Result<(), Failure> {
     } else {
         Vec::new()
     };
-    let mut result = summary::summarize(&samples, &phases, &job.process_names, session_dwm_pid, &gdi);
+    let mut result = summary::summarize(&samples, &phases, &job.process_names, &session, &gdi);
     // The agent leaves error.txt when a run failed or was stopped; its numbers are not used.
     let error_path = dir.join("error.txt");
     if error_path.exists() {
@@ -355,22 +387,44 @@ fn gfx_log(args: &[String]) -> Result<(), Failure> {
     Ok(())
 }
 
-/// Writes a temporary file beside `path`, then renames it over `path`, so the agent polling the
-/// queue never reads a half-written job.
-fn write_atomically(path: &Path, bytes: &[u8]) -> Result<(), Failure> {
+/// Writes `bytes` to a temporary file beside `path` and returns its path. The temporary name
+/// starts with `.` and does not end in `.json`, so the agent skips it while it is written.
+fn write_temp(path: &Path, bytes: &[u8]) -> Result<PathBuf, Failure> {
     let Some(name) = path.file_name() else {
         return Err(usage(format!("`{}` names no file", path.display())));
     };
-    // The temporary name does not end in `.json`, so the agent skips it while it is written.
     let mut temp_name = std::ffi::OsString::from(".");
     temp_name.push(name);
     temp_name.push(".tmp");
     let temp = path.with_file_name(temp_name);
     std::fs::write(&temp, bytes).map_err(|e| io_failure("cannot write", &temp, &e))?;
+    Ok(temp)
+}
+
+/// Writes a temporary file beside `path`, then renames it over `path`, so a reader never sees a
+/// half-written file.
+fn write_atomically(path: &Path, bytes: &[u8]) -> Result<(), Failure> {
+    let temp = write_temp(path, bytes)?;
     std::fs::rename(&temp, path).map_err(|e| {
         let _ = std::fs::remove_file(&temp);
         io_failure("cannot rename into", path, &e)
     })
+}
+
+/// Like [`write_atomically`], but refuses to replace a file already at `path`: a queued job with
+/// the same id would otherwise be lost without a word. A hard link appears whole and fails when
+/// the name is taken.
+fn write_new(path: &Path, bytes: &[u8]) -> Result<(), Failure> {
+    let temp = write_temp(path, bytes)?;
+    let linked = std::fs::hard_link(&temp, path);
+    let _ = std::fs::remove_file(&temp);
+    match linked {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            Err(Failure { code: 1, message: format!("{} already exists; give the job a new `--id`", path.display()) })
+        }
+        Err(e) => Err(io_failure("cannot create", path, &e)),
+    }
 }
 
 #[cfg(test)]
@@ -420,6 +474,13 @@ mod tests {
         assert_eq!(job.env.get("A").map(String::as_str), Some("1"));
         assert_eq!(job.kind, JobKind::Screenshot { control_cli: PathBuf::from("C:/b/mpdf-cli.exe") });
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no temporary file is left behind");
+        // The same id again is refused and the queued job stays as it was.
+        let mut again = args.clone();
+        let pdf = again.iter().position(|a| a == "C:/b/bench.pdf").unwrap();
+        again[pdf] = "C:/b/other.pdf".into();
+        assert!(matches!(run(&again), Err(Failure { code: 1, ref message }) if message.contains("already exists")));
+        assert_eq!(std::fs::read_to_string(dir.join("run-1.json")).unwrap(), text);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no temporary file is left behind");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -440,6 +501,13 @@ mod tests {
         }
     }
 
+    #[test]
+    fn without_process_names_the_program_itself_is_measured() {
+        let job = |exe: &str| job_from(&Options::parse(&strings(&["--app", "a", "--exe", exe, "--pdf", "p", "--client", "c"])).unwrap()).unwrap();
+        assert_eq!(job("C:\\Program Files\\Adobe\\Acrobat.EXE").process_names, ["Acrobat"]);
+        assert_eq!(job("/opt/mpdf").process_names, ["mpdf"]);
+    }
+
     fn job_json(process: &str) -> String {
         let args = strings(&["--app", "mpdf", "--exe", "e", "--pdf", "p", "--client", "mstsc", "--id", "x", "--process", process]);
         serde_json::to_string(&job_from(&Options::parse(&args).unwrap()).unwrap()).unwrap()
@@ -454,7 +522,7 @@ mod tests {
             r#"{"scroll_start":"12/04/2026 14:00:01.000","scroll_end":"12/04/2026 14:00:03.000","idle_end":"12/04/2026 14:00:05.000"}"#,
         )
         .unwrap();
-        std::fs::write(dir.join("tags.json"), r#"{"os_build":"10.0.26100.4652","session_dwm_pid":900}"#).unwrap();
+        std::fs::write(dir.join("tags.json"), r#"{"os_build":"10.0.26100.4652","session_dwm_pid":900,"session_name":"RDP-Tcp#0"}"#).unwrap();
         let mut csv = String::from(
             "\"(PDH-CSV 4.0) (UTC)(0)\",\"\\\\B\\Process(mpdf)\\% Processor Time\",\"\\\\B\\RemoteFX Graphics(RDP-Tcp 0)\\Output Frames/Second\",\"\\\\B\\RemoteFX Graphics(RDP-Tcp 0)\\Average Encoding Time\"\r\n",
         );

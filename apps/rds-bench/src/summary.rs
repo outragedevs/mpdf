@@ -120,10 +120,39 @@ pub struct RunSummary {
     pub invalid: Option<String>,
 }
 
+/// What the agent recorded about the measured session, which ties counters to it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Session {
+    /// The session's own dwm.exe.
+    pub dwm_pid: Option<u32>,
+    /// The session's window station name (`RDP-Tcp#1`); its RemoteFX counters are the instance
+    /// of the same name with a space for the `#` (`RDP-Tcp 1`).
+    pub name: Option<String>,
+    /// The app's processes in the session (`pids.json`). Without them the app's counters are
+    /// picked by process name, which also counts the same app in another session.
+    pub app_pids: Option<Vec<u32>>,
+}
+
+impl Session {
+    /// The RemoteFX Graphics instance of this session.
+    fn remotefx_instance(&self) -> Option<String> {
+        self.name.as_ref().map(|n| n.replace('#', " "))
+    }
+}
+
 /// Works out a run's numbers from its counters, phases and GDI readings.
-pub fn summarize(samples: &Samples, phases: &Phases, process_names: &[String], session_dwm_pid: Option<u32>, gdi: &[GdiSample]) -> RunSummary {
+pub fn summarize(samples: &Samples, phases: &Phases, process_names: &[String], session: &Session, gdi: &[GdiSample]) -> RunSummary {
     let mut missing = Vec::new();
-    let app = |p: &CounterPath<'_>| p.instance.is_some_and(|i| process_matches(i, process_names));
+    let app_instances: Option<Vec<String>> = session.app_pids.as_ref().map(|pids| instances_with_pids(samples, pids));
+    if session.app_pids.is_none() {
+        missing.push("app_pids (pids.json): the app's counters are picked by process name".into());
+    }
+    let app = |p: &CounterPath<'_>| {
+        p.instance.is_some_and(|i| match &app_instances {
+            Some(instances) => instances.iter().any(|a| a == i),
+            None => process_matches(i, process_names),
+        })
+    };
 
     let cpu = |filter: &dyn Fn(&CounterPath<'_>) -> bool, label: &str, missing: &mut Vec<String>| {
         per_row_sum(samples, names::PROCESS, names::PROCESSOR_TIME, filter, label, missing)
@@ -136,7 +165,7 @@ pub fn summarize(samples: &Samples, phases: &Phases, process_names: &[String], s
     let mstsc = |p: &CounterPath<'_>| p.instance.is_some_and(|i| base_name(i).eq_ignore_ascii_case(names::MSTSC));
     let client_cpu_core_pct = cpu(&mstsc, names::MSTSC, &mut missing).and_then(|rows| median_in(samples, &rows, |t| phases.scroll(t)));
 
-    let dwm_cpu_core_pct = match session_dwm_pid {
+    let dwm_cpu_core_pct = match session.dwm_pid {
         None => {
             missing.push("session_dwm_pid (tags.json)".into());
             None
@@ -153,10 +182,21 @@ pub fn summarize(samples: &Samples, phases: &Phases, process_names: &[String], s
         },
     };
 
-    let (output_fps, skipped_server_fps, encoding_ms) = remotefx(samples, phases, &mut missing);
+    let (output_fps, skipped_server_fps, encoding_ms) = match session.remotefx_instance() {
+        Some(instance) => remotefx(samples, phases, &instance, &mut missing),
+        None => {
+            missing.push("session name (tags.json): the session's RemoteFX instance is unknown".into());
+            (None, None, None)
+        }
+    };
 
     let input_delay_p95_ms = {
-        let delay_app = |p: &CounterPath<'_>| p.instance.is_some_and(|i| input_delay_matches(i, process_names));
+        let delay_app = |p: &CounterPath<'_>| {
+            p.instance.is_some_and(|i| match &session.app_pids {
+                Some(pids) => input_delay_pid(i).is_some_and(|pid| pids.contains(&pid)),
+                None => input_delay_matches(i, process_names),
+            })
+        };
         per_row(samples, names::INPUT_DELAY_PER_PROCESS, names::MAX_INPUT_DELAY, &delay_app, &app_label, &mut missing, f64::max).and_then(|rows| {
             let values: Vec<f64> = in_phase(samples, &rows, |t| phases.scroll(t));
             p95(&values)
@@ -195,46 +235,22 @@ pub fn summarize(samples: &Samples, phases: &Phases, process_names: &[String], s
     }
 }
 
-/// The three RemoteFX metrics, from the one session instance that sent the most frames while
-/// scrolling (other sessions on the server would otherwise mix in).
-fn remotefx(samples: &Samples, phases: &Phases, missing: &mut Vec<String>) -> (Option<f64>, Option<f64>, Option<f64>) {
-    let column = |instance: &str, counter: &str| {
-        samples.columns.iter().find(|c| {
+/// The three RemoteFX metrics of the measured session's instance; one the file lacks is `None`
+/// and named in `missing`. Other sessions on the server never count.
+fn remotefx(samples: &Samples, phases: &Phases, instance: &str, missing: &mut Vec<String>) -> (Option<f64>, Option<f64>, Option<f64>) {
+    let mut metric = |counter: &str| {
+        let column = samples.columns.iter().find(|c| {
             split_path(&c.path).is_some_and(|p| p.object == names::REMOTEFX_GRAPHICS && p.instance == Some(instance) && p.counter == counter)
-        })
-    };
-    let scroll_median = |values: &[Option<f64>]| median_in(samples, values, |t| phases.scroll(t));
-    let mut best: Option<(&str, f64)> = None;
-    for c in &samples.columns {
-        let Some(p) = split_path(&c.path) else { continue };
-        if p.object != names::REMOTEFX_GRAPHICS || p.counter != names::OUTPUT_FPS {
-            continue;
-        }
-        let (Some(instance), Some(fps)) = (p.instance, scroll_median(&c.values)) else { continue };
-        if best.is_none_or(|(_, b)| fps > b) {
-            best = Some((instance, fps));
-        }
-    }
-    let path = |counter: &str| format!("\\{}(*)\\{counter}", names::REMOTEFX_GRAPHICS);
-    let Some((instance, fps)) = best else {
-        let any = |counter: &str| {
-            samples.columns.iter().any(|c| split_path(&c.path).is_some_and(|p| p.object == names::REMOTEFX_GRAPHICS && p.counter == counter))
-        };
-        for counter in [names::OUTPUT_FPS, names::SKIPPED_SERVER_FPS, names::ENCODING_TIME] {
-            if !any(counter) {
-                missing.push(path(counter));
+        });
+        match column {
+            Some(c) => median_in(samples, &c.values, |t| phases.scroll(t)),
+            None => {
+                missing.push(format!("\\{}({instance})\\{counter}", names::REMOTEFX_GRAPHICS));
+                None
             }
         }
-        return (None, None, None);
     };
-    let mut other = |counter: &str| match column(instance, counter) {
-        Some(c) => scroll_median(&c.values),
-        None => {
-            missing.push(format!("\\{}({instance})\\{counter}", names::REMOTEFX_GRAPHICS));
-            None
-        }
-    };
-    (Some(fps), other(names::SKIPPED_SERVER_FPS), other(names::ENCODING_TIME))
+    (metric(names::OUTPUT_FPS), metric(names::SKIPPED_SERVER_FPS), metric(names::ENCODING_TIME))
 }
 
 /// A Process instance name without its `#N` suffix.
@@ -254,6 +270,27 @@ fn input_delay_matches(instance: &str, process_names: &[String]) -> bool {
         ext.eq_ignore_ascii_case(".exe").then_some(stem)
     });
     image.is_some_and(|stem| process_names.iter().any(|n| stem.eq_ignore_ascii_case(n)))
+}
+
+/// The pid in a User Input Delay per Process instance like `1:4242 <mpdf.exe>`.
+fn input_delay_pid(instance: &str) -> Option<u32> {
+    let (_, rest) = instance.split_once(':')?;
+    rest.split_whitespace().next()?.parse().ok()
+}
+
+/// The Process instances whose `ID Process` is one of `pids` in any row.
+fn instances_with_pids(samples: &Samples, pids: &[u32]) -> Vec<String> {
+    samples
+        .columns
+        .iter()
+        .filter_map(|c| {
+            let p = split_path(&c.path)?;
+            let hit = p.object == names::PROCESS
+                && p.counter == names::ID_PROCESS
+                && c.values.iter().flatten().any(|v| pids.iter().any(|pid| *v == f64::from(*pid)));
+            hit.then(|| p.instance.map(str::to_owned)).flatten()
+        })
+        .collect()
 }
 
 fn process_label(process_names: &[String]) -> String {
@@ -370,7 +407,8 @@ mod tests {
 
     #[test]
     fn a_missing_counter_is_reported_missing_not_zero() {
-        let s = summarize(&samples_without_input_delay(), &phases(), &["mpdf".into()], None, &[]);
+        let session = Session { name: Some("RDP-Tcp#0".into()), ..Session::default() };
+        let s = summarize(&samples_without_input_delay(), &phases(), &["mpdf".into()], &session, &[]);
         assert_eq!(s.input_delay_p95_ms, None);
         assert!(s.missing.iter().any(|m| m.contains("User Input Delay per Process")));
         assert_eq!(s.output_fps, None);
@@ -390,10 +428,11 @@ mod tests {
             ]),
             &phases(),
             &["mpdf".into()],
-            None,
+            &Session::default(),
             &[],
         );
         assert_eq!(s.scroll_cpu_core_pct, Some(95.0));
+        assert!(s.missing.iter().any(|m| m.contains("pids.json")), "{:?}", s.missing);
         assert_eq!(s.idle_cpu_core_pct, Some(0.0));
     }
 
@@ -408,7 +447,8 @@ mod tests {
                 ("\\Process(dwm#1)\\% Processor Time", &scrolling(12.0)),
                 ("\\Process(mstsc)\\% Processor Time", &scrolling(4.0)),
                 ("\\Process(mpdf)\\Handle Count", &|s| Some(f64::from(300 + s))),
-                ("\\RemoteFX Graphics(RDP-Tcp 0)\\Output Frames/Second", &scrolling(2.0)),
+                // Another session, busier than the measured one: it never counts.
+                ("\\RemoteFX Graphics(RDP-Tcp 0)\\Output Frames/Second", &scrolling(40.0)),
                 ("\\RemoteFX Graphics(RDP-Tcp 1)\\Output Frames/Second", &scrolling(28.0)),
                 ("\\RemoteFX Graphics(RDP-Tcp 1)\\Frames Skipped/Second - Insufficient Server Resources", &scrolling(3.0)),
                 ("\\RemoteFX Graphics(RDP-Tcp 1)\\Average Encoding Time", &scrolling(6.5)),
@@ -417,7 +457,7 @@ mod tests {
             ]),
             &phases(),
             &["mpdf".into()],
-            Some(900),
+            &Session { dwm_pid: Some(900), name: Some("RDP-Tcp#1".into()), app_pids: None },
             &gdi,
         );
         assert_eq!(s.dwm_cpu_core_pct, Some(12.0));
@@ -429,6 +469,34 @@ mod tests {
         assert_eq!((s.gdi_first, s.gdi_last), (Some(102.0), Some(108.0)));
         assert!(s.missing.iter().any(|m| m.contains("% Processor Time")), "mpdf has no CPU column: {:?}", s.missing);
         assert!(!s.missing.iter().any(|m| m.contains("RemoteFX") || m.contains("Input Delay")), "{:?}", s.missing);
+    }
+
+    #[test]
+    fn recorded_pids_pick_the_app_and_leave_the_same_app_in_another_session_out() {
+        let session = Session { app_pids: Some(vec![4242, 4250]), name: Some("RDP-Tcp#1".into()), ..Session::default() };
+        let s = summarize(
+            &samples(&[
+                ("\\Process(mpdf)\\ID Process", &|_| Some(4242.0)),
+                ("\\Process(mpdf#1)\\ID Process", &|_| Some(5555.0)),
+                ("\\Process(helper)\\ID Process", &|_| Some(4250.0)),
+                ("\\Process(mpdf)\\% Processor Time", &scrolling(80.0)),
+                ("\\Process(mpdf#1)\\% Processor Time", &scrolling(300.0)),
+                ("\\Process(helper)\\% Processor Time", &scrolling(5.0)),
+                ("\\User Input Delay per Process(2:4242 <mpdf.exe>)\\Max Input Delay", &|_| Some(30.0)),
+                ("\\User Input Delay per Process(3:5555 <mpdf.exe>)\\Max Input Delay", &|_| Some(900.0)),
+            ]),
+            &phases(),
+            &["mpdf".into()],
+            &session,
+            &[],
+        );
+        assert_eq!(s.scroll_cpu_core_pct, Some(85.0));
+        assert_eq!(s.input_delay_p95_ms, Some(30.0));
+        assert!(!s.missing.iter().any(|m| m.contains("pids.json")), "{:?}", s.missing);
+        // Without a session name the RemoteFX metrics are not guessed from another session.
+        let unnamed = summarize(&samples(&[]), &phases(), &["mpdf".into()], &Session::default(), &[]);
+        assert_eq!(unnamed.output_fps, None);
+        assert!(unnamed.missing.iter().any(|m| m.contains("session name")), "{:?}", unnamed.missing);
     }
 
     #[test]
