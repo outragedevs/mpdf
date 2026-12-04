@@ -248,7 +248,8 @@ screenshot job does, and saves `ui state` after the focusing click (`state-befor
 after the idle phase (`state-after.json`). A dialog or prompt inside mPDF's window (a link's
 confirmation opened by the click, a script's question), which the window checks cannot see,
 makes the run invalid (`modal: <title>`, from `ui state`'s `modal`), and so does a run whose
-active page and zoom did not change (`no progress: …`).
+active page and zoom did not change (`no progress: …`). The open control channel is part of the
+fingerprint, so such runs compare only with runs that had it too.
 
 A screenshot job (`--kind screenshot --control-cli mpdf-cli.exe`, mPDF only) starts mPDF with
 `--control` (its control file, which holds the token, in a folder of its own under the agent's
@@ -260,7 +261,7 @@ most), and saves that state and `ui screenshot`; each call gets 60 s.
 | File | What |
 |---|---|
 | `job.json` | the job as run |
-| `run.json` | the run's id (job id, start time, agent pid) and its setup fingerprint: absolute program path and SHA-256 (the program hashed is the one started), the machine (the first 16 hex digits of a SHA-256 of its Windows `MachineGuid`; a run that cannot read it is refused), arguments, environment (the job's variables over the inherited `PDFCRAFT_*`, `WGPU_*` and `WEBVIEW2_*` ones), the PDF's absolute path (mPDF reopens a document where it was left, by path) and SHA-256, plan, client label, Windows build, window station and screen size; not the negotiated graphics mode, which Windows logs for the whole server without naming the session (`tags.json` keeps those events); the program or PDF may be at most 4 GiB |
+| `run.json` | the run's id (job id, start time, agent pid) and its setup fingerprint: absolute program path and SHA-256 (the program hashed is the one started), the machine (the first 16 hex digits of a SHA-256 of its Windows `MachineGuid`; a run that cannot read it is refused), arguments, environment (the job's variables over the inherited `PDFCRAFT_*`, `WGPU_*` and `WEBVIEW2_*` ones), the PDF's absolute path (mPDF reopens a document where it was left, by path) and SHA-256, plan, client label, Windows build, window station and screen size, and, when set, the held keys, the processor limit and whether mPDF ran with its control channel open; not the negotiated graphics mode, which Windows logs for the whole server without naming the session (`tags.json` keeps those events); the program or PDF may be at most 4 GiB |
 | `tags.json` | Windows build, client, the last RdpCoreTS graphics events (162, 170), session id and window station name (`RDP-Tcp#1`, from `SESSIONNAME` or else `qwinsta`), the session's dwm process id, screen size |
 | `counters.csv`, `counters.txt` | typeperf's samples, once a second, and the counter list it read |
 | `job.csv` | the job, once a second: its CPU time so far (ended processes included), GDI and USER objects summed over its processes, and its pids; blank where a reading failed |

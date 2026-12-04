@@ -771,6 +771,7 @@ mod tests {
             screen: [1920, 1080],
             modifiers: vec![],
             affinity: None,
+            control: false,
         };
         change(&mut fingerprint);
         let run = identity::RunIdentity { run_id: run_id.into(), fingerprint };

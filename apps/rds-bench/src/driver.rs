@@ -156,6 +156,7 @@ fn write_identity(job: &Job, out: &Path) -> Result<(), String> {
             screen: tags.screen,
             modifiers: job.modifiers.clone(),
             affinity: job.affinity,
+            control: matches!(job.kind, JobKind::Scroll { control_cli: Some(_) } | JobKind::Screenshot { .. }),
         },
     };
     write_json(&out.join(identity::RUN_FILE), &run)

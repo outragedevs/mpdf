@@ -54,6 +54,10 @@ pub struct Fingerprint {
     pub modifiers: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub affinity: Option<u32>,
+    /// Whether mPDF ran with its control channel open (a scroll job's `--control-cli`, or a
+    /// screenshot job), which a run without it does not pay for.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub control: bool,
 }
 
 // The agent hashes and reads the codec; elsewhere these are built only for their tests.
@@ -172,6 +176,7 @@ mod tests {
             screen: [1920, 1080],
             modifiers: vec![],
             affinity: None,
+            control: false,
         }
     }
 
@@ -193,6 +198,12 @@ mod tests {
         let limited = Fingerprint { modifiers: vec!["ctrl".into()], affinity: Some(1), ..fingerprint() };
         let mixed = check_group(&[run("a", fingerprint()), run("b", limited)]).unwrap_err();
         assert!(mixed.contains("affinity, modifiers differ"), "{mixed}");
+        // A run with mPDF's control channel open measures another setup than one without it.
+        let mixed = check_group(&[run("a", fingerprint()), run("b", Fingerprint { control: true, ..fingerprint() })]).unwrap_err();
+        assert!(mixed.contains("control differ"), "{mixed}");
+        // Unset, the new fields leave the fingerprint as runs before them wrote it.
+        let text = serde_json::to_string(&fingerprint()).unwrap();
+        assert!(!text.contains("control") && !text.contains("affinity") && !text.contains("modifiers"), "{text}");
     }
 
     #[test]

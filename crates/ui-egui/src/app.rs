@@ -410,25 +410,25 @@ impl PdfCraftApp {
     /// A dialog or prompt is open over the window: the keyboard is its own, and nothing may act
     /// on the document underneath it.
     pub(crate) fn modal_open(&self) -> bool {
-        if self.script_pending.as_ref().is_some_and(|pending| pending.has_prompt()) {
-            return true;
-        }
-        self.dialog.is_some()
-            || self.close_request.is_some()
-            || self.password_prompt.is_some()
-            || self.unlock_prompt.is_some()
-            || self.pending_link.is_some()
-            || self.pending_remote_link.is_some()
+        self.open_modal().is_some()
     }
 
     /// The dialog or prompt that holds the window's input, by its English title (a dialog by its
     /// kind), for `ui.state`'s `modal`: whatever [`Self::modal_open`] counts, and the full-screen
     /// question. An agent turning the wheel learns from it that its input went to the prompt.
     pub(crate) fn modal_title(&self) -> Option<String> {
+        let full_screen = || self.pending_full_screen.map(|_| std::borrow::Cow::Borrowed("Open in Full Screen mode?"));
+        self.open_modal().or_else(full_screen).map(std::borrow::Cow::into_owned)
+    }
+
+    /// The one list of what [`Self::modal_open`] counts, each with its title, so the check and
+    /// `ui.state`'s `modal` cannot disagree. Allocates only for an open dialog.
+    fn open_modal(&self) -> Option<std::borrow::Cow<'static, str>> {
+        use std::borrow::Cow;
         let title = if self.script_pending.as_ref().is_some_and(|pending| pending.has_prompt()) {
             "Script prompt"
         } else if let Some(dialog) = self.dialog {
-            return Some(format!("{dialog:?}"));
+            return Some(Cow::Owned(format!("{dialog:?}")));
         } else if self.close_request.is_some() {
             "Save changes?"
         } else if self.password_prompt.is_some() {
@@ -439,12 +439,10 @@ impl PdfCraftApp {
             if link.url.get(..7).is_some_and(|s| s.eq_ignore_ascii_case("mailto:")) { "Write this email?" } else { "Open this web page?" }
         } else if self.pending_remote_link.is_some() {
             "Open this local PDF?"
-        } else if self.pending_full_screen.is_some() {
-            "Open in Full Screen mode?"
         } else {
             return None;
         };
-        Some(title.to_owned())
+        Some(Cow::Borrowed(title))
     }
 
     /// Show `msg` in the toast now, in place of whatever it showed. Script messages still waiting
