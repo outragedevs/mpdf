@@ -1,0 +1,499 @@
+//! Runs one job inside the interactive Remote Desktop session: starts the app, turns the wheel
+//! over it with `SendInput`, records the counters and closes it again.
+//!
+//! Everything here needs the session's desktop, so the agent that calls it must run in the
+//! session (a Startup item of the measuring user), not over ssh. Times written to the run
+//! folder are local, like the rows typeperf writes.
+
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant, SystemTime};
+
+use chrono::{DateTime, NaiveDateTime, TimeDelta, Utc};
+use serde::Serialize;
+use winsafe::{self as w, co};
+
+use crate::counters::TIME_FORMAT;
+use crate::job::{Job, JobKind};
+use crate::schedule::wheel_offsets;
+use crate::summary::{GDI_CSV_HEADER, Phases};
+use crate::tags;
+
+/// How long the app may take to show its window (or mPDF to write its control file).
+const WINDOW_TIMEOUT: Duration = Duration::from_secs(30);
+/// typeperf runs this long before the first notch, so the scroll phase starts with samples.
+const TYPEPERF_LEAD: Duration = Duration::from_secs(2);
+/// Extra samples after the idle phase, for typeperf's own start-up delay.
+const TYPEPERF_SPARE_SAMPLES: u64 = 3;
+/// How long the app has to close after a polite `taskkill` before it is ended by force.
+const CLOSE_GRACE: Duration = Duration::from_secs(10);
+/// How often GDI and USER objects are read.
+const GDI_INTERVAL: Duration = Duration::from_secs(1);
+/// One wheel notch down (`WHEEL_DELTA`, negative scrolls towards the end of the document).
+const NOTCH: i32 = -120;
+/// The command lines the agent runs print a few kilobytes; more is cut, not kept.
+const MAX_COMMAND_OUTPUT: usize = 64 * 1024;
+
+/// Runs a scroll job and writes its files into `out` (see `docs/development.md`, "Measuring
+/// over Remote Desktop").
+pub fn scroll(job: &Job, out: &Path) -> Result<(), String> {
+    write_json(&out.join("job.json"), job)?;
+    let clock = Clock::new();
+    write_json(&out.join("tags.json"), &Tags::read(job))?;
+    let launched = Instant::now();
+    let mut app = launch(job, &[])?;
+    let mut owner = None;
+    let result = scroll_app(job, out, &clock, &mut app, launched, &mut owner);
+    let closed = close(&mut app, owner);
+    copy_mpdf_log(job, out);
+    result.and(closed)
+}
+
+/// Runs a screenshot job: mPDF with a control file, then its `state` and a screenshot through
+/// `mpdf-cli ui`.
+pub fn screenshot(job: &Job, out: &Path) -> Result<(), String> {
+    let JobKind::Screenshot { control_cli } = &job.kind else {
+        return Err("a screenshot job needs `control_cli`".into());
+    };
+    write_json(&out.join("job.json"), job)?;
+    write_json(&out.join("tags.json"), &Tags::read(job))?;
+    let control = out.join("control.json");
+    let mut app = launch(job, &["--control".into(), control.as_os_str().to_string_lossy().into_owned()])?;
+    let mut owner = None;
+    let result = screenshot_app(job, out, control_cli, &control, &mut app, &mut owner);
+    let closed = close(&mut app, owner);
+    copy_mpdf_log(job, out);
+    result.and(closed)
+}
+
+fn screenshot_app(job: &Job, out: &Path, cli: &Path, control: &Path, app: &mut Child, owner: &mut Option<u32>) -> Result<(), String> {
+    let deadline = Instant::now() + WINDOW_TIMEOUT;
+    while !control.is_file() {
+        if Instant::now() >= deadline {
+            return Err(format!("mPDF wrote no control file {} within {} s", control.display(), WINDOW_TIMEOUT.as_secs()));
+        }
+        if let Ok(Some(status)) = app.try_wait() {
+            return Err(format!("the app exited ({status}) before it wrote its control file"));
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let (hwnd, pid) = find_window(job, app)?;
+    *owner = Some(pid);
+    maximize(&hwnd);
+    // The same settling time a scroll run gives the app before its first notch.
+    std::thread::sleep(Duration::from_millis(u64::from(job.plan.warmup_ms)));
+    let control_text = control.as_os_str().to_string_lossy().into_owned();
+    let state = run_cli(cli, &["ui", "--control", &control_text, "state"])?;
+    write_file(&out.join("state.json"), state.as_bytes())?;
+    let png = out.join("screen.png");
+    run_cli(cli, &["ui", "--control", &control_text, "screenshot", "--out", &png.as_os_str().to_string_lossy()])?;
+    if !png.is_file() {
+        return Err(format!("{} wrote no {}", cli.display(), png.display()));
+    }
+    Ok(())
+}
+
+/// Runs `mpdf-cli` and returns what it printed; a failure carries its error output.
+fn run_cli(cli: &Path, args: &[&str]) -> Result<String, String> {
+    let output = Command::new(cli).args(args).stdin(Stdio::null()).output().map_err(|e| format!("cannot run {}: {e}", cli.display()))?;
+    if !output.status.success() {
+        return Err(format!("{} {} failed ({}): {}", cli.display(), args.join(" "), output.status, lossy(&output.stderr).trim()));
+    }
+    Ok(lossy(&output.stdout))
+}
+
+fn scroll_app(job: &Job, out: &Path, clock: &Clock, app: &mut Child, launched: Instant, owner: &mut Option<u32>) -> Result<(), String> {
+    let (hwnd, pid) = find_window(job, app)?;
+    *owner = Some(pid);
+    maximize(&hwnd);
+    let rect = hwnd.GetWindowRect().map_err(|e| format!("GetWindowRect: {e}"))?;
+    let (cx, cy) = (rect.left / 2 + rect.right / 2, rect.top / 2 + rect.bottom / 2);
+    let (screen_w, screen_h) = screen();
+    send(w::HwKbMouse::Mouse(w::MOUSEINPUT {
+        dx: tags::absolute(cx, screen_w),
+        dy: tags::absolute(cy, screen_h),
+        dwFlags: co::MOUSEEVENTF::MOVE | co::MOUSEEVENTF::ABSOLUTE,
+        ..Default::default()
+    }))?;
+
+    let gdi = GdiSampler::start(pid, *clock);
+    // typeperf expands `\Process(*)` once, when it starts: it starts after the app's window is
+    // up, or the app's Process and input-delay columns never appear.
+    let plan = &job.plan;
+    let offsets = wheel_offsets(plan);
+    let typeperf_start = Instant::now();
+    let first_notch = (launched + ms(plan.warmup_ms)).max(typeperf_start + TYPEPERF_LEAD);
+    let base = first_notch.checked_sub(ms(plan.warmup_ms)).unwrap_or(launched);
+    let scroll_end = first_notch + ms(plan.scroll_ms);
+    let idle_end = scroll_end + ms(plan.idle_ms);
+    let seconds = idle_end.saturating_duration_since(typeperf_start).as_millis().div_ceil(1000);
+    let samples = u64::try_from(seconds).unwrap_or(u64::MAX).saturating_add(TYPEPERF_SPARE_SAMPLES);
+    let mut typeperf = Typeperf::start(out, samples)?;
+    let anchor = (Instant::now(), SystemTime::now());
+    let wall = |at: Instant| clock.local(system_at(anchor, at));
+
+    let mut wheel = String::from("notch,planned,actual,late_ms\n");
+    for (index, offset) in offsets.iter().enumerate() {
+        let planned = base + ms(*offset);
+        std::thread::sleep(planned.saturating_duration_since(Instant::now()));
+        if index == 0 {
+            // The top-level window under the cursor: a child window there may belong to a
+            // helper process of the app (an embedded browser view), a dialog is top-level.
+            let at_cursor = w::GetCursorPos()
+                .ok()
+                .and_then(w::HWND::WindowFromPoint)
+                .map(|h| h.GetAncestor(co::GA::ROOT).unwrap_or(h).GetWindowThreadProcessId().1);
+            tags::target_under_cursor(pid, at_cursor)?;
+        }
+        send(w::HwKbMouse::Mouse(w::MOUSEINPUT { mouseData: NOTCH.cast_unsigned(), dwFlags: co::MOUSEEVENTF::WHEEL, ..Default::default() }))?;
+        let actual = Instant::now();
+        let late = actual.saturating_duration_since(planned).as_secs_f64() * 1000.0;
+        wheel.push_str(&format!("{index},{},{},{late:.1}\n", fmt(wall(planned)), fmt(wall(actual))));
+    }
+    write_file(&out.join("wheel.csv"), wheel.as_bytes())?;
+    std::thread::sleep(idle_end.saturating_duration_since(Instant::now()));
+    write_json(&out.join("phases.json"), &Phases { scroll_start: wall(first_notch), scroll_end: wall(scroll_end), idle_end: wall(idle_end) })?;
+    write_file(&out.join("gdi.csv"), gdi.stop().as_bytes())?;
+    typeperf.finish(Duration::from_secs(TYPEPERF_SPARE_SAMPLES + 15))?;
+    if !out.join("counters.csv").is_file() {
+        return Err("typeperf wrote no counters.csv".into());
+    }
+    Ok(())
+}
+
+/// The system time of an instant, from one reading of both clocks.
+fn system_at((instant, system): (Instant, SystemTime), at: Instant) -> SystemTime {
+    let moved = if at >= instant { system.checked_add(at - instant) } else { system.checked_sub(instant - at) };
+    moved.unwrap_or(system)
+}
+
+fn ms(millis: u32) -> Duration {
+    Duration::from_millis(u64::from(millis))
+}
+
+fn fmt(time: NaiveDateTime) -> String {
+    time.format(TIME_FORMAT).to_string()
+}
+
+fn send(input: w::HwKbMouse) -> Result<(), String> {
+    w::SendInput(&[input]).map(|_| ()).map_err(|e| format!("SendInput: {e} (is the agent running in an unlocked session?)"))
+}
+
+fn screen() -> (i32, i32) {
+    (w::GetSystemMetrics(co::SM::CXSCREEN), w::GetSystemMetrics(co::SM::CYSCREEN))
+}
+
+fn maximize(hwnd: &w::HWND) {
+    // Both report what the window was before, not success; the cursor check catches a window
+    // that did not come to the front.
+    // SW_MAXIMIZE and SW_SHOWMAXIMIZED are the same value (3); winsafe names only the latter.
+    let _ = hwnd.ShowWindow(co::SW::SHOWMAXIMIZED);
+    let _ = hwnd.SetForegroundWindow();
+    std::thread::sleep(Duration::from_millis(500));
+}
+
+/// Local time from the system clock, by the offset Windows applies now (`GetLocalTime` against
+/// `GetSystemTime`), since chrono here has no time-zone support.
+#[derive(Clone, Copy)]
+struct Clock {
+    offset: TimeDelta,
+}
+
+impl Clock {
+    fn new() -> Self {
+        let read = |t: w::SYSTEMTIME| tags::system_time(t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, t.wMilliseconds);
+        let offset = match (read(w::GetLocalTime()), read(w::GetSystemTime())) {
+            (Some(local), Some(utc)) => tags::local_offset(local, utc),
+            _ => TimeDelta::zero(),
+        };
+        Self { offset }
+    }
+
+    fn local(&self, at: SystemTime) -> NaiveDateTime {
+        DateTime::<Utc>::from(at).naive_utc() + self.offset
+    }
+
+    fn now(&self) -> NaiveDateTime {
+        self.local(SystemTime::now())
+    }
+}
+
+/// What `tags.json` records about the machine and the session.
+#[derive(Serialize)]
+struct Tags {
+    os_build: Option<String>,
+    client: String,
+    /// The last RdpCoreTS events 162 (graphics mode offered) and 170 (AVC 444), newest first.
+    codec_events: String,
+    session_id: Option<u32>,
+    session_dwm_pid: Option<u32>,
+    screen: [i32; 2],
+}
+
+impl Tags {
+    fn read(job: &Job) -> Self {
+        let os_build = command_text("cmd", &["/c", "ver"]).as_deref().and_then(tags::parse_os_build);
+        let codec_events = command_text(
+            "wevtutil",
+            &[
+                "qe",
+                "Microsoft-Windows-RemoteDesktopServices-RdpCoreTS/Operational",
+                "/q:*[System[(EventID=162 or EventID=170)]]",
+                "/c:5",
+                "/rd:true",
+                "/f:text",
+            ],
+        )
+        .unwrap_or_default();
+        let session_id = tasks(&format!("PID eq {}", std::process::id())).first().map(|t| t.session);
+        let session_dwm_pid = session_id.and_then(|session| {
+            let found = tasks_where(&["IMAGENAME eq dwm.exe", &format!("SESSION eq {session}")]);
+            found.first().map(|t| t.pid)
+        });
+        let (w, h) = screen();
+        Self { os_build, client: job.client.clone(), codec_events, session_id, session_dwm_pid, screen: [w, h] }
+    }
+}
+
+fn tasks(filter: &str) -> Vec<tags::Task> {
+    tasks_where(&[filter])
+}
+
+fn tasks_where(filters: &[&str]) -> Vec<tags::Task> {
+    let mut args = vec!["/fo", "csv", "/nh"];
+    for f in filters {
+        args.extend(["/fi", f]);
+    }
+    command_text("tasklist", &args).map(|t| tags::parse_tasklist(&t)).unwrap_or_default()
+}
+
+/// What a command printed, `None` if it could not run or failed.
+fn command_text(program: &str, args: &[&str]) -> Option<String> {
+    let output = Command::new(program).args(args).stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
+    output.status.success().then(|| lossy(&output.stdout))
+}
+
+fn lossy(bytes: &[u8]) -> String {
+    let cut = bytes.get(..MAX_COMMAND_OUTPUT).unwrap_or(bytes);
+    String::from_utf8_lossy(cut).into_owned()
+}
+
+fn launch(job: &Job, extra: &[String]) -> Result<Child, String> {
+    Command::new(&job.exe)
+        .args(&job.args)
+        .args(extra)
+        .arg(&job.pdf)
+        .envs(&job.env)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("cannot start {}: {e}", job.exe.display()))
+}
+
+/// The pids whose windows count as the app's: the started process, and processes in this
+/// session named in `process_names` (a launcher may hand over to another process).
+fn app_pids(job: &Job, app: &Child, session: Option<u32>) -> Vec<u32> {
+    let mut pids = vec![app.id()];
+    if let Some(session) = session {
+        for task in tasks(&format!("SESSION eq {session}")) {
+            let stem = task.image.strip_suffix(".exe").or_else(|| task.image.strip_suffix(".EXE")).unwrap_or(&task.image);
+            if job.process_names.iter().any(|n| n.eq_ignore_ascii_case(stem)) && !pids.contains(&task.pid) {
+                pids.push(task.pid);
+            }
+        }
+    }
+    pids
+}
+
+/// The app's largest visible top-level window and the pid that owns it.
+fn find_window(job: &Job, app: &Child) -> Result<(w::HWND, u32), String> {
+    let session = tasks(&format!("PID eq {}", std::process::id())).first().map(|t| t.session);
+    let deadline = Instant::now() + WINDOW_TIMEOUT;
+    loop {
+        let pids = app_pids(job, app, session);
+        let mut best: Option<(w::HWND, u32, i64)> = None;
+        // An error only means no window this round; the loop tries again.
+        let _ = w::EnumWindows(|hwnd: w::HWND| {
+            let pid = hwnd.GetWindowThreadProcessId().1;
+            if pids.contains(&pid)
+                && hwnd.IsWindowVisible()
+                && let Ok(r) = hwnd.GetWindowRect()
+            {
+                let area = i64::from(r.right.saturating_sub(r.left)) * i64::from(r.bottom.saturating_sub(r.top));
+                if area > 0 && best.as_ref().is_none_or(|(_, _, a)| area > *a) {
+                    best = Some((hwnd, pid, area));
+                }
+            }
+            true
+        });
+        if let Some((hwnd, pid, _)) = best {
+            return Ok((hwnd, pid));
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "no visible window of pid {} (or processes named {:?}) within {} s",
+                app.id(),
+                job.process_names,
+                WINDOW_TIMEOUT.as_secs()
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+/// Closes the app politely, then by force after [`CLOSE_GRACE`].
+fn close(app: &mut Child, owner: Option<u32>) -> Result<(), String> {
+    let mut pids = vec![app.id()];
+    if let Some(pid) = owner.filter(|p| *p != app.id()) {
+        pids.push(pid);
+    }
+    for pid in &pids {
+        let _ = taskkill(*pid, false);
+    }
+    let deadline = Instant::now() + CLOSE_GRACE;
+    let mut forced = Vec::new();
+    for pid in &pids {
+        if !wait_exit(*pid, deadline.saturating_duration_since(Instant::now())) {
+            let _ = taskkill(*pid, true);
+            forced.push(*pid);
+        }
+    }
+    // Reaps the started process; it is gone by now unless even the forced kill failed.
+    let end = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < end {
+        if !matches!(app.try_wait(), Ok(None)) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    if pids.iter().any(|p| !wait_exit(*p, Duration::ZERO)) {
+        return Err(format!("the app (pids {pids:?}) did not close, even by force"));
+    }
+    if !forced.is_empty() {
+        eprintln!("rds-bench: closed pids {forced:?} by force");
+    }
+    Ok(())
+}
+
+fn taskkill(pid: u32, force: bool) -> bool {
+    let pid = pid.to_string();
+    let args: &[&str] = if force { &["/f", "/pid", &pid] } else { &["/pid", &pid] };
+    Command::new("taskkill").args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success())
+}
+
+/// Whether the process has ended within `timeout`; one that cannot be opened has ended.
+fn wait_exit(pid: u32, timeout: Duration) -> bool {
+    let Ok(process) = w::HPROCESS::OpenProcess(co::PROCESS::SYNCHRONIZE, false, pid) else {
+        return true;
+    };
+    let millis = u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX);
+    matches!(process.WaitForSingleObject(Some(millis)), Ok(co::WAIT::OBJECT_0))
+}
+
+/// Reads the app's GDI and USER objects once a second on its own thread, until stopped or
+/// dropped.
+struct GdiSampler {
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<String>>,
+}
+
+impl GdiSampler {
+    fn start(pid: u32, clock: Clock) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&stop);
+        let thread = std::thread::spawn(move || {
+            let mut csv = format!("{GDI_CSV_HEADER}\n");
+            let Ok(process) = w::HPROCESS::OpenProcess(co::PROCESS::QUERY_LIMITED_INFORMATION, false, pid) else {
+                return csv;
+            };
+            while !flag.load(Ordering::Relaxed) {
+                // 0 objects reads as an error (GetGuiResources returns 0 for both); a process
+                // that has ended has none either.
+                let gdi = process.GetGuiResources(co::GR::GDIOBJECTS).unwrap_or(0);
+                let user = process.GetGuiResources(co::GR::USEROBJECTS).unwrap_or(0);
+                csv.push_str(&format!("{},{gdi},{user}\n", fmt(clock.now())));
+                std::thread::sleep(GDI_INTERVAL);
+            }
+            csv
+        });
+        Self { stop, thread: Some(thread) }
+    }
+
+    /// Stops reading and returns `gdi.csv`.
+    fn stop(mut self) -> String {
+        self.stop.store(true, Ordering::Relaxed);
+        self.thread.take().and_then(|t| t.join().ok()).unwrap_or_else(|| format!("{GDI_CSV_HEADER}\n"))
+    }
+}
+
+impl Drop for GdiSampler {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+/// typeperf writing `counters.csv` in the run folder; ended by force if dropped while running.
+struct Typeperf(Child);
+
+impl Typeperf {
+    fn start(out: &Path, samples: u64) -> Result<Self, String> {
+        write_file(&out.join("counters.txt"), crate::COUNTERS.as_bytes())?;
+        let samples = samples.to_string();
+        Command::new("typeperf")
+            .args(["-cf", "counters.txt", "-si", "1", "-sc", &samples, "-f", "CSV", "-o", "counters.csv", "-y"])
+            .current_dir(out)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map(Self)
+            .map_err(|e| format!("cannot start typeperf: {e}"))
+    }
+
+    /// Waits for typeperf to take its last sample, at most `timeout`.
+    fn finish(&mut self, timeout: Duration) -> Result<(), String> {
+        let end = Instant::now() + timeout;
+        loop {
+            match self.0.try_wait() {
+                Ok(Some(status)) if status.success() => return Ok(()),
+                Ok(Some(status)) => return Err(format!("typeperf failed ({status})")),
+                Ok(None) if Instant::now() >= end => return Err(format!("typeperf did not finish within {} s", timeout.as_secs())),
+                Ok(None) => std::thread::sleep(Duration::from_millis(200)),
+                Err(e) => return Err(format!("typeperf: {e}")),
+            }
+        }
+    }
+}
+
+impl Drop for Typeperf {
+    fn drop(&mut self) {
+        if matches!(self.0.try_wait(), Ok(None)) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+}
+
+/// mPDF's diagnostics log on the Desktop, copied for its pass-time summaries.
+fn copy_mpdf_log(job: &Job, out: &Path) {
+    if !job.app.eq_ignore_ascii_case("mpdf") {
+        return;
+    }
+    let Some(profile) = std::env::var_os("USERPROFILE") else { return };
+    let log = PathBuf::from(profile).join("Desktop").join("mpdf.log");
+    if let Err(e) = std::fs::copy(&log, out.join("mpdf.log")) {
+        eprintln!("rds-bench: cannot copy {}: {e}", log.display());
+    }
+}
+
+fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
+    let text = serde_json::to_string_pretty(value).map_err(|e| format!("{}: {e}", path.display()))?;
+    write_file(path, text.as_bytes())
+}
+
+fn write_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    std::fs::write(path, bytes).map_err(|e| format!("cannot write {}: {e}", path.display()))
+}

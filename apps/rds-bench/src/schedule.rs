@@ -26,7 +26,7 @@ impl Default for Plan {
 
 /// Each notch's milliseconds after the run start, in order. A plan with no notches per second
 /// or no scroll time has none.
-#[cfg_attr(not(test), allow(dead_code, reason = "read by the Windows agent's wheel driver, which is not built yet"))]
+#[cfg(any(windows, test))]
 pub fn wheel_offsets(plan: &Plan) -> Vec<u32> {
     let rate = u64::from(plan.notches_per_second);
     if rate == 0 {

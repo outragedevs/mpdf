@@ -125,7 +125,7 @@ fn parse_value(cell: &str) -> Option<f64> {
 }
 
 /// Splits one CSV line: cells in double quotes may hold commas and `""` for a quote.
-fn split_csv_line(line: &str) -> Result<Vec<String>, String> {
+pub(crate) fn split_csv_line(line: &str) -> Result<Vec<String>, String> {
     let mut cells = Vec::new();
     let mut cell = String::new();
     let mut quoted = false;

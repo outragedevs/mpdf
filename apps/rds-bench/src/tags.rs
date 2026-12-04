@@ -1,0 +1,116 @@
+//! Portable parts of the Windows agent: reading what Windows commands print, and the checks
+//! the driver makes before it turns the wheel. They live here so they are tested on every
+//! system; the agent itself builds only for Windows.
+
+use chrono::{NaiveDate, NaiveDateTime, TimeDelta};
+
+use crate::counters::split_csv_line;
+
+/// The build number in what `cmd /c ver` prints, such as `10.0.26100.4652` from
+/// `Microsoft Windows [Version 10.0.26100.4652]`.
+pub fn parse_os_build(ver: &str) -> Option<String> {
+    let (_, rest) = ver.split_once("[Version ")?;
+    let (build, _) = rest.split_once(']')?;
+    let build = build.trim();
+    (!build.is_empty() && build.chars().all(|c| c.is_ascii_digit() || c == '.')).then(|| build.to_owned())
+}
+
+/// Checks that the window under the cursor belongs to the app before the first notch: a
+/// first-run dialog or another window there would take the wheel and the run would measure it.
+pub fn target_under_cursor(target_pid: u32, window_pid_at_cursor: Option<u32>) -> Result<(), String> {
+    match window_pid_at_cursor {
+        Some(pid) if pid == target_pid => Ok(()),
+        Some(pid) => Err(format!("another window is under the cursor (pid {pid}); close first-run dialogs")),
+        None => Err("no window is under the cursor; close first-run dialogs".to_owned()),
+    }
+}
+
+/// One process in what `tasklist /fo csv /nh` prints.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Task {
+    pub image: String,
+    pub pid: u32,
+    pub session: u32,
+}
+
+/// Parses `tasklist /fo csv /nh`: `"Image Name","PID","Session Name","Session#","Mem Usage"`.
+/// Lines that do not read (tasklist's "INFO: No tasks are running" among them) are skipped.
+pub fn parse_tasklist(text: &str) -> Vec<Task> {
+    text.lines()
+        .filter_map(|line| {
+            let cells = split_csv_line(line).ok()?;
+            let (image, pid, session) = (cells.first()?, cells.get(1)?, cells.get(3)?);
+            Some(Task { image: image.clone(), pid: pid.trim().parse().ok()?, session: session.trim().parse().ok()? })
+        })
+        .collect()
+}
+
+/// A screen coordinate in the 0..=65535 range `SendInput` takes with `MOUSEEVENTF_ABSOLUTE`.
+/// `extent` is the screen's width or height in pixels.
+pub fn absolute(pixel: i32, extent: i32) -> i32 {
+    let last = i64::from(extent.saturating_sub(1).max(1));
+    let pixel = i64::from(pixel).clamp(0, last);
+    i32::try_from(pixel * 65_535 / last).unwrap_or(65_535)
+}
+
+/// The fields of a Windows `SYSTEMTIME` as a time, `None` if they name no time.
+pub fn system_time(year: u16, month: u16, day: u16, hour: u16, minute: u16, second: u16, millis: u16) -> Option<NaiveDateTime> {
+    NaiveDate::from_ymd_opt(i32::from(year), u32::from(month), u32::from(day))?.and_hms_milli_opt(
+        u32::from(hour),
+        u32::from(minute),
+        u32::from(second),
+        u32::from(millis),
+    )
+}
+
+/// How far local time is ahead of UTC, from two clock readings taken back to back, rounded to
+/// whole minutes so the milliseconds between the readings fall away.
+pub fn local_offset(local: NaiveDateTime, utc: NaiveDateTime) -> TimeDelta {
+    let seconds = (local - utc).num_seconds();
+    TimeDelta::minutes((seconds + seconds.signum() * 30) / 60)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_os_build_is_read_from_ver() {
+        assert_eq!(parse_os_build("\r\nMicrosoft Windows [Version 10.0.26100.4652]\r\n").as_deref(), Some("10.0.26100.4652"));
+        assert_eq!(parse_os_build("nonsense"), None);
+    }
+
+    #[test]
+    fn the_target_must_be_under_the_cursor() {
+        assert!(target_under_cursor(42, Some(42)).is_ok());
+        assert!(target_under_cursor(42, Some(7)).unwrap_err().contains("pid 7"));
+        assert!(target_under_cursor(42, None).is_err());
+    }
+
+    #[test]
+    fn tasklist_rows_give_image_pid_and_session() {
+        let text = "\"dwm.exe\",\"1234\",\"RDP-Tcp#0\",\"2\",\"40,120 K\"\r\nINFO: No tasks are running which match the specified criteria.\r\n\"x\",\"pid\",\"s\",\"1\",\"0 K\"\r\n";
+        assert_eq!(parse_tasklist(text), [Task { image: "dwm.exe".into(), pid: 1234, session: 2 }]);
+        assert!(parse_tasklist("").is_empty());
+    }
+
+    #[test]
+    fn absolute_coordinates_span_the_screen() {
+        assert_eq!(absolute(0, 1920), 0);
+        assert_eq!(absolute(1919, 1920), 65_535);
+        assert_eq!(absolute(960, 1920), 32_784);
+        assert_eq!(absolute(-5, 1920), 0);
+        assert_eq!(absolute(5000, 1920), 65_535);
+        assert_eq!(absolute(0, 0), 0);
+    }
+
+    #[test]
+    fn the_local_offset_is_rounded_to_minutes() {
+        let utc = system_time(2026, 12, 4, 13, 0, 0, 0).unwrap();
+        let local = system_time(2026, 12, 4, 14, 0, 0, 3).unwrap();
+        assert_eq!(local_offset(local, utc), TimeDelta::hours(1));
+        assert_eq!(local_offset(utc, local), TimeDelta::hours(-1));
+        assert_eq!(local_offset(utc, utc), TimeDelta::zero());
+        assert_eq!(system_time(2026, 13, 1, 0, 0, 0, 0), None);
+    }
+}

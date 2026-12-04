@@ -9,14 +9,21 @@
 
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
+#[cfg(windows)]
+mod agent;
 mod compare;
 mod counters;
+#[cfg(windows)]
+mod driver;
 mod gfx_log;
 mod job;
 mod pdf;
 mod png_diff;
 mod schedule;
 mod summary;
+// Parsers and checks of the Windows agent; built elsewhere only for their tests.
+#[cfg(any(windows, test))]
+mod tags;
 
 use std::collections::BTreeMap;
 use std::io::Write as _;
@@ -36,11 +43,11 @@ rds-bench summarize RUN_DIR                      write RUN_DIR/summary.json from
 rds-bench compare   RUN_DIR RUN_DIR...           spread of the key metrics; exits 1 unless repeatable
 rds-bench png-diff  A.png B.png                  largest channel difference and differing pixels
 rds-bench gfx-log   FILE                         count the graphics messages in a FreeRDP debug log
-rds-bench agent                                   run queued jobs (Windows only)
+rds-bench agent     --queue DIR --runs DIR        run queued jobs inside the Remote Desktop session (Windows only)
 ";
 
 /// The performance counters the agent records, one path per line.
-#[cfg_attr(not(test), allow(dead_code, reason = "read by the Windows agent, which is not built yet"))]
+#[cfg(any(windows, test))]
 pub const COUNTERS: &str = include_str!("../counters.txt");
 
 /// Largest test PDF `make-pdf` writes: the file grows by about 4 KB a page.
@@ -105,8 +112,12 @@ fn run(args: &[String]) -> Result<(), Failure> {
 }
 
 #[cfg(windows)]
-fn agent(_args: &[String]) -> Result<(), Failure> {
-    Err(usage("`agent` is not available in this build yet"))
+fn agent(args: &[String]) -> Result<(), Failure> {
+    let options = Options::parse(args)?;
+    options.only(&["queue", "runs"])?;
+    let queue = PathBuf::from(options.required("queue")?);
+    let runs = PathBuf::from(options.required("runs")?);
+    agent::run(&queue, &runs).map_err(|message| Failure { code: 1, message })
 }
 
 #[cfg(not(windows))]
@@ -188,7 +199,7 @@ fn job_from(options: &Options) -> Result<Job, Failure> {
         Some(id) => id.to_owned(),
         None => format!("{app}-{}", chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::now()).format("%Y%m%dT%H%M%S%3fZ")),
     };
-    if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')) || id.starts_with('.') {
+    if !job::valid_id(&id) {
         return Err(usage(format!("`--id` may hold only letters, digits, `-`, `_` and `.`, got `{id}`")));
     }
     let mut env = BTreeMap::new();

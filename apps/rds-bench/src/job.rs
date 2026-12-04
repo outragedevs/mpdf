@@ -45,6 +45,12 @@ impl Job {
     }
 }
 
+/// Whether `id` can name a job file and a run folder: letters, digits, `-`, `_` and `.`, not
+/// starting with `.`.
+pub fn valid_id(id: &str) -> bool {
+    !id.is_empty() && !id.starts_with('.') && id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

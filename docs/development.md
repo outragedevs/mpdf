@@ -156,6 +156,72 @@ renderer), max 30 fps, dithering off`. On the control channel, `ui.set reduced_e
 `{mode, active, software_renderer, max_fps}`. OpenGL (glow) reports no adapter, so there only the overrides
 apply.
 
+## Measuring over Remote Desktop
+
+`apps/rds-bench` measures mPDF and other PDF readers on a Windows server in a Remote Desktop
+session: the same wheel input to each app, the server's performance counters, and the app's GDI
+objects. It opens no network connection; jobs and results are files.
+
+**Running inside the session.** Input sent with `SendInput` reaches only an interactive desktop,
+so nothing measured runs over ssh. A local user (here `bench`) runs `rds-bench agent` in its own
+Remote Desktop session. Set up once, as an administrator:
+
+- create the user and add it to *Remote Desktop Users*;
+- enable per-process input delay counters:
+  `reg add "HKLM\Software\Policies\Microsoft\Windows NT\Terminal Services" /v EnableLagCounter /t REG_DWORD /d 1 /f`;
+- put a shortcut to `rds-bench.exe agent --queue C:\bench\queue --runs C:\bench\runs` in the
+  user's Startup folder, and give the user write access to both folders;
+- log the user off and on again.
+
+Windows lets only administrators read the *User Input Delay* counters; a plain user, even in
+*Performance Monitor Users*, gets "No valid counters", and the summary then lists them under
+`missing`.
+
+**The client.** Connect to the session as that user with `mstsc` (on the server, to `127.0.0.2`,
+from an administrator's console session), or with FreeRDP from another machine
+(`xfreerdp3 /size:1920x1080 /gfx:AVC444`). Each job records which one with `--client`. Disconnecting
+leaves the session running but without a client, so measure only while connected.
+
+**A job.** `rds-bench enqueue --queue C:\bench\queue --app NAME --exe PATH --pdf PATH --client
+NAME [--process NAME]... [--arg A]... [--env K=V]... [--id ID] [--kind scroll|screenshot]
+[--control-cli PATH]` writes `<id>.json` into the queue. `--process` names the app's processes
+(without `.exe`) for the counters and the window search; `--arg` goes before the PDF path. The
+agent looks at the queue every 2 s, moves the job to `queue/running/` and, when it ends, to
+`queue/done/`. A job whose id already has a run folder is refused with a note beside it in
+`queue/done/`.
+
+A scroll job starts the app, finds its largest visible window within 30 s, maximizes it, moves the
+cursor to its centre and, after the warm-up (5 s from launch), sends 20 wheel notches a second for
+20 s, then records 10 s of idle. Before the first notch it checks that the window under the cursor
+is the app's, so a first-run dialog fails the run instead of being measured. typeperf starts after
+the app's window is up: it expands `\Process(*)` only when it starts. The app is closed with
+`taskkill`, by force after 10 s.
+
+A screenshot job (`--kind screenshot --control-cli mpdf-cli.exe`, mPDF only) starts mPDF with
+`--control`, waits the warm-up, and saves `mpdf-cli ui state` and `ui screenshot`.
+
+**The run folder** `runs/<id>/`:
+
+| File | What |
+|---|---|
+| `job.json` | the job as run |
+| `tags.json` | Windows build, client, the last RdpCoreTS graphics events (162, 170), session id, the session's dwm process id, screen size |
+| `counters.csv`, `counters.txt` | typeperf's samples, once a second, and the counter list it read |
+| `gdi.csv` | the app's GDI and USER objects, once a second |
+| `wheel.csv` | each notch's planned and actual send time |
+| `phases.json` | start and end of the scroll and idle phases |
+| `mpdf.log` | mPDF's diagnostics log from the Desktop, for mPDF jobs |
+| `state.json`, `screen.png` | screenshot jobs |
+| `error.txt` | why a run failed |
+
+Times are the server's local time, as typeperf writes them.
+
+**Reading the results.** Copy the run folders to a development machine, then
+`rds-bench summarize RUN_DIR` writes and prints `summary.json` (CPU in percent of one core during
+scrolling and idle, frames sent, encoding time, dwm, input delay p95, GDI and handles; a counter
+the run lacks is `null` and named in `missing`). `rds-bench compare RUN_DIR RUN_DIR...` says
+whether repeated runs agree within 10 %.
+
 ## Preferences
 
 The PrintCraft-to-PdfCraft migration runs first. macOS, Windows and portable copies keep their
