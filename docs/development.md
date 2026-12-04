@@ -331,7 +331,8 @@ RemoteFX counters are those of the
 session's own instance: window station `RDP-Tcp#1` is instance `RDP-Tcp 1`. The summary carries
 the run's id and fingerprint. `rds-bench compare RUN_DIR RUN_DIR...` says whether repeated runs
 agree within 10 % (or, for scroll CPU and encoding time, within one step of their counter: one
-15.625 ms tick of CPU time in a one-second reading, one millisecond), and refuses invalid runs, a run given twice (by path or by run id), a run
+15.625 ms tick of CPU time in a one-second reading plus 0.2 points for the readings' whole
+milliseconds, one millisecond), and refuses invalid runs, a run given twice (by path or by run id), a run
 without `run.json`, a `summary.json` that is not the summary of its folder's `run.json`, and runs
 whose fingerprints differ, naming the fields.
 
@@ -341,11 +342,11 @@ private memory per hour after it, the private peak after the warm-up over the pe
 whether every cycle's buffer and screen pictures are identical to the first cycle's and each
 screen picture to its own cycle's buffer (`png-diff` max 0), and whether every cycle is
 `complete` in `cycles.csv` (all its notches, page 1 after `Home`, a screen capture). `flat`
-needs GDI and USER ranges of at most 2, at most 10 handles and 2 MiB an hour, a peak at most
+needs at least nine rows in ten after the warm-up with every value, GDI and USER ranges of at most 2, at most 10 handles and 2 MiB an hour, a peak at most
 32 MiB over the warm-up's, every picture checked and identical (a missing picture, from a
 failed capture or a cycle that was never connected, is unknown and fails it) and every cycle
-complete, and at least one cycle after the first must have followed a disconnect (a soak whose
-disconnect loop never ran checked no picture after a reconnect). It exits 1 unless the soak is flat, and also when the run has an `error.txt`.
+complete, and at least one cycle after the first must have taken its pictures in a new connection
+(a soak whose disconnect loop never ran checked no picture after a reconnect). It exits 1 unless the soak is flat, and also when the run has an `error.txt`.
 
 **What the server sends.** Connected with FreeRDP at `/log-level:TRACE`, `rds-bench gfx-log
 FILE` counts the graphics messages in the client's log: copies within the screen

@@ -148,9 +148,13 @@ pub fn parse_soak_csv(text: &str) -> Result<Vec<SoakRow>, String> {
             return Err(format!("more than {MAX_ROWS} rows"));
         }
         let number = index + 2;
-        let cells: Vec<&str> = line.split(',').map(str::trim).collect();
+        // At most six cells: five and one more to see that there are too many.
+        let cells: Vec<&str> = line.splitn(6, ',').map(str::trim).collect();
         let [time, gdi, user, handles, private] = cells.as_slice() else {
-            return Err(format!("line {number}: expected 5 cells, got {}", cells.len()));
+            return Err(format!(
+                "line {number}: expected 5 cells, got {}",
+                if cells.len() == 6 { "more".to_owned() } else { cells.len().to_string() }
+            ));
         };
         let time = NaiveDateTime::parse_from_str(time, TIME_FORMAT).map_err(|e| format!("line {number}: time `{time}`: {e}"))?;
         let number_in = |cell: &str| -> Result<Option<u64>, String> {
@@ -225,7 +229,10 @@ pub fn verdict(rows: &[SoakRow], warmup_minutes: u32, picture_max: &[u8], cycles
     let peak = |set: &[&SoakRow]| set.iter().filter_map(|r| r.private_bytes).max();
     let over = peak(&after).zip(peak(&warm)).map(|(after, warm)| mb(after) - mb(warm));
     let screenshots_identical = !picture_max.is_empty() && picture_max.iter().all(|max| *max == 0);
-    let flat = complete_rows >= 2
+    // Readings that stopped part way leave the rest of the soak unmeasured: at least nine rows
+    // in ten after the warm-up must have every value.
+    let covered = complete_rows >= 2 && complete_rows.saturating_mul(10) >= after.len().saturating_mul(9);
+    let flat = covered
         && gdi_range <= MAX_OBJECT_RANGE
         && user_range <= MAX_OBJECT_RANGE
         && handles.is_some_and(|h| h <= MAX_HANDLES_PER_HOUR)
@@ -320,6 +327,11 @@ pub fn check_cycles(text: &str, cycles: u32) -> CycleCheck {
     let mut reasons = Vec::new();
     let mut reconnects = 0u32;
     for line in lines.filter(|l| !l.trim().is_empty()) {
+        // A corrupt file must not grow the list without bound; a hundred reasons say enough.
+        if reasons.len() >= 100 {
+            reasons.push("cycles.csv: more lines that do not check; stopped reading".into());
+            break;
+        }
         let cells: Vec<&str> = line.splitn(11, ',').collect();
         let (Some(cycle), Some(reconnected), Some(complete)) = (cells.first().and_then(|c| c.trim().parse::<u32>().ok()), cells.get(8), cells.get(9))
         else {
@@ -540,11 +552,16 @@ mod tests {
         assert!(!v.flat && v.private_peak_over_warmup_mb > 49.0, "{v:?}");
         // Blank cells are left out, not read as 0.
         let mut blanks = rows_flat();
+        let last = blanks.len() - 1;
+        blanks[last].gdi = None;
+        blanks[last].private_bytes = None;
+        assert!(verdict(&blanks, 60, &[0], &cycles_ok()).flat);
+        // Readings that stopped part way: a third of the rows after the warm-up blank.
         for row in blanks.iter_mut().step_by(3) {
             row.gdi = None;
             row.private_bytes = None;
         }
-        assert!(verdict(&blanks, 60, &[0], &cycles_ok()).flat);
+        assert!(!verdict(&blanks, 60, &[0], &cycles_ok()).flat);
         // Nothing after the warm-up, or no pictures, is not flat.
         assert!(!verdict(&rows_flat(), 8 * 60, &[0], &cycles_ok()).flat);
         assert!(!verdict(&[], 60, &[0], &cycles_ok()).flat);
@@ -591,6 +608,9 @@ mod tests {
         assert_eq!(check_cycles(&extra, 2).reasons.len(), 1);
         assert!(!check_cycles("cycle,planned\n1,x\n", 1).reasons.is_empty());
         assert!(!check_cycles(&csv(&["x,y\n".into()]), 1).reasons.is_empty());
+        // A file of broken lines gives a bounded list.
+        let broken = csv(&vec!["x\n".to_owned(); 10_000]);
+        assert_eq!(check_cycles(&broken, 1).reasons.len(), 102); // 100, "stopped reading", cycle 1 missing
     }
 
     #[test]
@@ -608,6 +628,8 @@ mod tests {
         assert_eq!(parse_soak_csv(&format!("{csv}12/04/2026 04:00:00.000,50")).unwrap(), rows);
         assert!(parse_soak_csv("time,gdi\n").is_err());
         assert!(parse_soak_csv(&format!("{SOAK_CSV_HEADER}\nx,1,2,3,4\n")).unwrap_err().contains("line 2"));
+        // A line of commas is refused after six cells, not split whole.
+        assert!(parse_soak_csv(&format!("{SOAK_CSV_HEADER}\n{}\n", ",".repeat(100_000))).unwrap_err().contains("more"));
         assert!(parse_soak_csv(&format!("{SOAK_CSV_HEADER}\n12/04/2026 20:00:00.000,-1,2,3,4\n")).is_err());
         assert!(parse_soak_csv(&format!("{SOAK_CSV_HEADER}\n12/04/2026 20:00:00.000,99999999999,2,3,4\n")).unwrap_err().contains("too large"));
     }

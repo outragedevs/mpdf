@@ -331,6 +331,9 @@ impl SoakRun<'_> {
             Some(why) if why.starts_with("modal") => return Err(format!("cycle {cycle}: {why}")),
             Some(why) => report.notes.push(why),
         }
+        // The pictures count as after a reconnect only if they were all taken in one connection,
+        // read before and after them.
+        let station_before = station_name();
         let control = self.control.as_os_str().to_string_lossy().into_owned();
         run_cli(self.cli, &["ui", "--control", &control, "key", "key=Home"])?;
         std::thread::sleep(soak::SETTLE_AFTER_HOME);
@@ -372,7 +375,7 @@ impl SoakRun<'_> {
             report.notes.push("the pictures were taken after the cycle's end".into());
         }
         let station = station_name();
-        report.reconnected = tags::station_changed(self.station.borrow().as_deref(), station.as_deref());
+        report.reconnected = station_before == station && tags::station_changed(self.station.borrow().as_deref(), station.as_deref());
         if station.is_some() {
             *self.station.borrow_mut() = station;
         }

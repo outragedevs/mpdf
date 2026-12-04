@@ -28,6 +28,11 @@ pub const ENCODING_STEP_MS: f64 = 1.0;
 /// so it moves in steps of one tick whatever the phase's length.
 pub const CPU_TICK_PCT: f64 = 1.5625;
 
+/// What CPU medians may differ by and still agree: one tick, plus the rounding of the job's
+/// readings to whole milliseconds at both ends of a one-second interval (one tick reads 15 or
+/// 16 ms, so 3 and 4 ticks can read 47 and 63 ms, 1.6 points apart).
+pub const CPU_STEP_PCT: f64 = CPU_TICK_PCT + 0.2;
+
 /// `max − min`. `None` below two values or for a value that is not a number or negative, as
 /// [`spread`].
 fn range(values: &[f64]) -> Option<f64> {
@@ -56,9 +61,9 @@ pub fn repeatable_encoding(values: &[f64]) -> bool {
     agrees(values, Some(ENCODING_STEP_MS))
 }
 
-/// Whether CPU medians (percent of a core) agree: by spread, or within one [`CPU_TICK_PCT`].
+/// Whether CPU medians (percent of a core) agree: by spread, or within [`CPU_STEP_PCT`].
 pub fn repeatable_cpu(values: &[f64]) -> bool {
-    agrees(values, Some(CPU_TICK_PCT))
+    agrees(values, Some(CPU_STEP_PCT))
 }
 
 /// One metric's spread across the runs, and the counter step its values may differ by.
@@ -82,7 +87,7 @@ enum Step {
     Spread,
     /// [`ENCODING_STEP_MS`].
     Encoding,
-    /// [`CPU_TICK_PCT`].
+    /// [`CPU_STEP_PCT`].
     Cpu,
 }
 
@@ -105,7 +110,7 @@ pub fn repeatable(runs: &[RunSummary]) -> Vec<Verdict> {
                 (None, _) => (false, None),
                 (Some(v), Step::Spread) => (agrees(v, None), None),
                 (Some(v), Step::Encoding) => (repeatable_encoding(v), Some(ENCODING_STEP_MS)),
-                (Some(v), Step::Cpu) => (repeatable_cpu(v), Some(CPU_TICK_PCT)),
+                (Some(v), Step::Cpu) => (repeatable_cpu(v), Some(CPU_STEP_PCT)),
             };
             Verdict { metric: (*metric).to_owned(), spread, step, ok }
         })
@@ -185,6 +190,9 @@ mod tests {
         assert!(!repeatable_encoding(&[3.0, 5.0, 4.0]));
         assert!(repeatable_cpu(&[16.8, 18.3, 18.4])); // a spread below 10 %
         assert!(repeatable_cpu(&[3.2, 4.7, 4.7])); // one tick apart: a 34 % spread
+        // Three and four ticks as whole-millisecond readings: 47 and 63 ms.
+        assert!(repeatable_cpu(&[4.7, 6.3, 4.7]));
+        assert!(!repeatable_cpu(&[4.7, 6.6, 4.7]));
         // The median of one-second readings moves by one 1.5625 % tick; 6 points apart near 20
         // is neither within a tick nor within 10 %.
         assert!(!repeatable_cpu(&[16.0, 22.0, 18.0]));
@@ -208,7 +216,7 @@ mod tests {
         let verdicts = repeatable(&runs);
         assert!(verdicts.iter().all(|v| v.ok), "{verdicts:?}");
         assert_eq!(verdicts[2].step, Some(1.0));
-        assert_eq!(verdicts[0].step, Some(1.5625));
+        assert_eq!(verdicts[0].step, Some(CPU_STEP_PCT));
         // Six points apart near 20 is a 33 % spread and four ticks: not repeatable.
         let runs = runs_with_cpu(&[16.0, 18.3, 22.0]);
         assert!(!repeatable(&runs)[0].ok);
