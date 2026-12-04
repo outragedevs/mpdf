@@ -114,6 +114,10 @@ pub struct RunSummary {
     pub client_cpu_core_pct: Option<f64>,
     /// Counter paths (and other inputs) the run did not have.
     pub missing: Vec<String>,
+    /// Why the run cannot be used (its `error.txt`, such as a window under the cursor that was
+    /// not the app's); `None` for a run that finished.
+    #[serde(default)]
+    pub invalid: Option<String>,
 }
 
 /// Works out a run's numbers from its counters, phases and GDI readings.
@@ -187,6 +191,7 @@ pub fn summarize(samples: &Samples, phases: &Phases, process_names: &[String], s
         handles_last,
         client_cpu_core_pct,
         missing,
+        invalid: None,
     }
 }
 

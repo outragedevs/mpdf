@@ -15,8 +15,6 @@ use crate::job::{Job, JobKind};
 const POLL: Duration = Duration::from_secs(2);
 /// A job file is a few hundred bytes; anything far larger is not one.
 const MAX_JOB_BYTES: u64 = 1024 * 1024;
-/// Longest run a job may plan (warm-up, scroll and idle); the default plan takes 35 s.
-const MAX_RUN_MS: u64 = 30 * 60 * 1000;
 
 /// Polls `queue` every two seconds and runs each job found there. Returns only when the
 /// folders cannot be created.
@@ -106,17 +104,7 @@ fn read_job(path: &Path) -> Result<Job, String> {
     let file = std::fs::File::open(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     let mut text = String::new();
     file.take(MAX_JOB_BYTES).read_to_string(&mut text).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-    let job: Job = serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
-    // The id names a folder: the same rule `enqueue` applies, for a file written by hand.
-    if !crate::job::valid_id(&job.id) {
-        return Err(format!("{}: the id `{}` may hold only letters, digits, `-`, `_` and `.`", path.display(), job.id));
-    }
-    let plan = &job.plan;
-    let total = u64::from(plan.warmup_ms) + u64::from(plan.scroll_ms) + u64::from(plan.idle_ms);
-    if total > MAX_RUN_MS {
-        return Err(format!("{}: the plan runs {total} ms; at most {MAX_RUN_MS} ms", path.display()));
-    }
-    Ok(job)
+    crate::job::parse_job(&text).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 fn run_job(job: &Job, out: &Path) -> Result<(), String> {

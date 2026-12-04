@@ -51,6 +51,33 @@ pub fn valid_id(id: &str) -> bool {
     !id.is_empty() && !id.starts_with('.') && id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
 }
 
+/// Longest run a job may plan (warm-up, scroll and idle); the default plan takes 35 s.
+#[cfg(any(windows, test))]
+pub const MAX_RUN_MS: u64 = 30 * 60 * 1000;
+/// Most wheel notches a second a job may plan; the default is 20. Bounds the notch list the
+/// driver builds and the input it sends.
+#[cfg(any(windows, test))]
+pub const MAX_NOTCHES_PER_SECOND: u32 = 200;
+
+/// Reads a job file's text and checks what the agent relies on: an id that can name a folder
+/// and a plan of bounded length and rate. Job files are not trusted.
+#[cfg(any(windows, test))]
+pub fn parse_job(text: &str) -> Result<Job, String> {
+    let job: Job = serde_json::from_str(text).map_err(|e| e.to_string())?;
+    if !valid_id(&job.id) {
+        return Err(format!("the id `{}` may hold only letters, digits, `-`, `_` and `.`", job.id));
+    }
+    let plan = &job.plan;
+    let total = u64::from(plan.warmup_ms) + u64::from(plan.scroll_ms) + u64::from(plan.idle_ms);
+    if total > MAX_RUN_MS {
+        return Err(format!("the plan runs {total} ms; at most {MAX_RUN_MS} ms"));
+    }
+    if plan.notches_per_second > MAX_NOTCHES_PER_SECOND {
+        return Err(format!("the plan sends {} notches a second; at most {MAX_NOTCHES_PER_SECOND}", plan.notches_per_second));
+    }
+    Ok(job)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -80,5 +107,20 @@ mod tests {
             assert_eq!(back, job);
             assert_eq!(job.file_name(), "mpdf-1.json");
         }
+    }
+
+    #[test]
+    fn job_files_with_a_bad_id_or_an_unbounded_plan_are_refused() {
+        let text = |job: &Job| serde_json::to_string(job).unwrap();
+        assert_eq!(parse_job(&text(&sample())).unwrap(), sample());
+        let bad_id = Job { id: "../x".into(), ..sample() };
+        assert!(parse_job(&text(&bad_id)).unwrap_err().contains("id"));
+        let fast = Job { plan: Plan { notches_per_second: u32::MAX, ..Plan::default() }, ..sample() };
+        assert!(parse_job(&text(&fast)).unwrap_err().contains("notches a second"));
+        let at_cap = Job { plan: Plan { notches_per_second: MAX_NOTCHES_PER_SECOND, ..Plan::default() }, ..sample() };
+        assert!(parse_job(&text(&at_cap)).is_ok());
+        let long = Job { plan: Plan { idle_ms: u32::MAX, ..Plan::default() }, ..sample() };
+        assert!(parse_job(&text(&long)).unwrap_err().contains("at most"));
+        assert!(parse_job("{").is_err());
     }
 }

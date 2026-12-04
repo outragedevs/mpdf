@@ -135,17 +135,15 @@ fn scroll_app(job: &Job, out: &Path, clock: &Clock, app: &mut Child, launched: I
     let wall = |at: Instant| clock.local(system_at(anchor, at));
 
     let mut wheel = String::from("notch,planned,actual,late_ms\n");
+    let mut stopped = None;
     for (index, offset) in offsets.iter().enumerate() {
         let planned = base + ms(*offset);
         std::thread::sleep(planned.saturating_duration_since(Instant::now()));
-        if index == 0 {
-            // The top-level window under the cursor: a child window there may belong to a
-            // helper process of the app (an embedded browser view), a dialog is top-level.
-            let at_cursor = w::GetCursorPos()
-                .ok()
-                .and_then(w::HWND::WindowFromPoint)
-                .map(|h| h.GetAncestor(co::GA::ROOT).unwrap_or(h).GetWindowThreadProcessId().1);
-            tags::target_under_cursor(pid, at_cursor)?;
+        // Before every notch, not only the first: a dialog that opens mid-run would take the
+        // rest. A few microseconds, well inside the 50 ms between notches.
+        if let Err(why) = tags::target_under_cursor(pid, owner_at_cursor()) {
+            stopped = Some((Instant::now(), format!("stopped before notch {index} of {}: {why}", offsets.len())));
+            break;
         }
         send(w::HwKbMouse::Mouse(w::MOUSEINPUT { mouseData: NOTCH.cast_unsigned(), dwFlags: co::MOUSEEVENTF::WHEEL, ..Default::default() }))?;
         let actual = Instant::now();
@@ -153,6 +151,14 @@ fn scroll_app(job: &Job, out: &Path, clock: &Clock, app: &mut Child, launched: I
         wheel.push_str(&format!("{index},{},{},{late:.1}\n", fmt(wall(planned)), fmt(wall(actual))));
     }
     write_file(&out.join("wheel.csv"), wheel.as_bytes())?;
+    if let Some((at, why)) = stopped {
+        // The run ends here with its files as far as they go; the agent writes `why` to
+        // error.txt, which `summarize` reports as `invalid`. typeperf is ended on drop.
+        let end = wall(at.max(first_notch));
+        write_json(&out.join("phases.json"), &Phases { scroll_start: wall(first_notch), scroll_end: end, idle_end: end })?;
+        write_file(&out.join("gdi.csv"), gdi.stop().as_bytes())?;
+        return Err(why);
+    }
     std::thread::sleep(idle_end.saturating_duration_since(Instant::now()));
     write_json(&out.join("phases.json"), &Phases { scroll_start: wall(first_notch), scroll_end: wall(scroll_end), idle_end: wall(idle_end) })?;
     write_file(&out.join("gdi.csv"), gdi.stop().as_bytes())?;
@@ -161,6 +167,12 @@ fn scroll_app(job: &Job, out: &Path, clock: &Clock, app: &mut Child, launched: I
         return Err("typeperf wrote no counters.csv".into());
     }
     Ok(())
+}
+
+/// The pid owning the top-level window under the cursor. A child window there may belong to a
+/// helper process of the app (an embedded browser view); a dialog is top-level.
+fn owner_at_cursor() -> Option<u32> {
+    w::GetCursorPos().ok().and_then(w::HWND::WindowFromPoint).map(|h| h.GetAncestor(co::GA::ROOT).unwrap_or(h).GetWindowThreadProcessId().1)
 }
 
 /// The system time of an instant, from one reading of both clocks.

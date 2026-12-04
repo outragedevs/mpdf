@@ -294,7 +294,12 @@ fn summarize(args: &[String]) -> Result<(), Failure> {
     } else {
         Vec::new()
     };
-    let result = summary::summarize(&samples, &phases, &job.process_names, session_dwm_pid, &gdi);
+    let mut result = summary::summarize(&samples, &phases, &job.process_names, session_dwm_pid, &gdi);
+    // The agent leaves error.txt when a run failed or was stopped; its numbers are not used.
+    let error_path = dir.join("error.txt");
+    if error_path.exists() {
+        result.invalid = Some(read_text(&error_path, MAX_JSON_BYTES)?.trim().to_owned());
+    }
     let text = serde_json::to_string_pretty(&result).map_err(|e| Failure { code: 1, message: format!("summary: {e}") })?;
     write_atomically(&dir.join("summary.json"), text.as_bytes())?;
     println!("{text}");
@@ -304,6 +309,13 @@ fn summarize(args: &[String]) -> Result<(), Failure> {
 fn compare_runs(args: &[String]) -> Result<(), Failure> {
     let dirs = positional("compare", args, "RUN_DIR RUN_DIR...", 2..=usize::MAX)?;
     let runs = dirs.iter().map(|d| read_json::<summary::RunSummary>(&Path::new(d).join("summary.json"))).collect::<Result<Vec<_>, _>>()?;
+    let invalid: Vec<String> = dirs.iter().zip(&runs).filter_map(|(d, r)| r.invalid.as_ref().map(|why| format!("{d}: {why}"))).collect();
+    if !invalid.is_empty() {
+        for line in &invalid {
+            println!("invalid run {line}");
+        }
+        return Err(Failure { code: 1, message: format!("{} of the runs are invalid; leave them out or run them again", invalid.len()) });
+    }
     let verdicts = compare::repeatable(&runs);
     for v in &verdicts {
         let spread = v.spread.map_or_else(|| "n/a (missing in a run)".to_owned(), |s| format!("{:.1} %", s * 100.0));
@@ -476,6 +488,25 @@ mod tests {
         assert!(matches!(run(&strings(&["summarize", missing.to_str().unwrap()])), Err(Failure { code: 1, .. })));
         std::fs::write(missing.join("summary.json"), "{").unwrap();
         assert!(matches!(run(&strings(&["compare", missing.to_str().unwrap(), a.to_str().unwrap()])), Err(Failure { code: 1, .. })));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_run_with_an_error_is_summarized_as_invalid_and_not_compared() {
+        let root = std::env::temp_dir().join(format!("rds-bench-invalid-{}", std::process::id()));
+        let (a, b) = (root.join("a"), root.join("b"));
+        write_run(&a, 50.0);
+        write_run(&b, 50.0);
+        std::fs::write(b.join("error.txt"), "stopped before notch 7 of 400: another window is under the cursor (pid 9); close first-run dialogs\n")
+            .unwrap();
+        for dir in [&a, &b] {
+            assert!(run(&strings(&["summarize", dir.to_str().unwrap()])).is_ok());
+        }
+        let read = |dir: &Path| serde_json::from_str::<summary::RunSummary>(&std::fs::read_to_string(dir.join("summary.json")).unwrap()).unwrap();
+        assert_eq!(read(&a).invalid, None);
+        assert!(read(&b).invalid.unwrap().contains("pid 9"));
+        let compared = run(&strings(&["compare", a.to_str().unwrap(), b.to_str().unwrap()]));
+        assert!(matches!(compared, Err(Failure { code: 1, ref message }) if message.contains("invalid")), "{compared:?}");
         std::fs::remove_dir_all(&root).unwrap();
     }
 

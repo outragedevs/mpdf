@@ -192,8 +192,9 @@ agent looks at the queue every 2 s, moves the job to `queue/running/` and, when 
 
 A scroll job starts the app, finds its largest visible window within 30 s, maximizes it, moves the
 cursor to its centre and, after the warm-up (5 s from launch), sends 20 wheel notches a second for
-20 s, then records 10 s of idle. Before the first notch it checks that the window under the cursor
-is the app's, so a first-run dialog fails the run instead of being measured. typeperf starts after
+20 s, then records 10 s of idle. Before every notch it checks that the top-level window under the
+cursor is the app's: a first-run dialog, or one that opens mid-run, stops the run instead of
+being measured, with the reason in `error.txt`. typeperf starts after
 the app's window is up: it expands `\Process(*)` only when it starts. The app is closed with
 `taskkill`, by force after 10 s.
 
@@ -219,8 +220,8 @@ Times are the server's local time, as typeperf writes them.
 **Reading the results.** Copy the run folders to a development machine, then
 `rds-bench summarize RUN_DIR` writes and prints `summary.json` (CPU in percent of one core during
 scrolling and idle, frames sent, encoding time, dwm, input delay p95, GDI and handles; a counter
-the run lacks is `null` and named in `missing`). `rds-bench compare RUN_DIR RUN_DIR...` says
-whether repeated runs agree within 10 %.
+the run lacks is `null` and named in `missing`; a run with an `error.txt` is marked `invalid`). `rds-bench compare RUN_DIR RUN_DIR...` says
+whether repeated runs agree within 10 %, and refuses invalid runs.
 
 ## Preferences
 
