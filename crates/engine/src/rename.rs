@@ -97,7 +97,7 @@ impl std::fmt::Display for RenameFailure {
             ),
             Self::NoRootedMove => write!(
                 f,
-                "this system can't keep a rename inside the allowed folder if a folder on the way is replaced meanwhile: rename it in the file manager, or from a session started without --root, then open it again"
+                "this system can't keep a rename inside the allowed folder if a folder on the way is replaced meanwhile: rename it in the file manager, or from a session not confined to a folder (started without --root or --automation-write-root), then open it again"
             ),
             Self::Other(why) => write!(f, "{why}"),
         }
@@ -186,6 +186,10 @@ const DEVICE_NAMES: [&str; 33] = [
 const MAX_PATH_LEN: Option<usize> = Some(259);
 #[cfg(target_os = "macos")]
 const MAX_PATH_LEN: Option<usize> = Some(1023);
+#[cfg(target_os = "linux")]
+const MAX_PATH_LEN: Option<usize> = Some(4095);
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+const MAX_PATH_LEN: Option<usize> = None;
 
 /// The length of `path` in the unit this system limits it in.
 fn path_len(path: &Path) -> usize {
@@ -462,8 +466,8 @@ fn names_one_place(owned: &Path, target: &Path, current: &Path) -> bool {
 ///
 /// `strict` is for those callers: where the file system has no such step the move is refused
 /// ([`no_safe_move`]). The app's own rename dialog is not strict and goes on there with a hard
-/// link and the removal of the old name, or, where no link can be made either, over a name it
-/// claimed first ([`without_exclusive_rename`], which says what each leaves open).
+/// link and the removal of the old name, or, on macOS, where no link can be made either, over a
+/// name it claimed first ([`without_exclusive_rename`], which says what each leaves open).
 fn move_no_replace(old: &Path, new: &Path, strict: bool) -> std::io::Result<()> {
     if same_entry(old, new) {
         return std::fs::rename(old, new);
@@ -478,6 +482,7 @@ thread_local! {
 }
 
 /// Note that a move was made by `step` (tests only).
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 #[cfg_attr(not(test), allow(unused_variables))]
 fn made_by(step: &'static str) {
     #[cfg(test)]
@@ -495,7 +500,7 @@ fn no_safe_move() -> std::io::Error {
 /// `renameat2(RENAME_NOREPLACE)` and macOS's `renameatx_np(RENAME_EXCL)`. A file system that does
 /// not take them (FAT and exFAT on macOS, some network file systems) has no such step at all:
 /// [`without_exclusive_rename`].
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn rename_exclusive(old: &Path, new: &Path, strict: bool) -> std::io::Result<()> {
     use rustix::fs::{CWD, RenameFlags, renameat_with};
     use rustix::io::Errno;
@@ -525,14 +530,23 @@ fn rename_exclusive(old: &Path, new: &Path, _strict: bool) -> std::io::Result<()
     Ok(())
 }
 
+/// No no-replace rename is known for other systems: refused.
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+fn rename_exclusive(_old: &Path, _new: &Path, _strict: bool) -> std::io::Result<()> {
+    Err(no_safe_move())
+}
+
 /// The move on a file system without a no-replace rename. Nothing there moves a file in one
 /// step that can't replace another, so a `strict` caller is refused. The app's own dialog goes
 /// on: with a hard link, which fails by itself when `new` is taken, and then the removal of
 /// `old` (if `old` can't be removed the new name is taken away again, so a failure the process
 /// lives through never leaves both; one it does not live through can, which is why this is not
-/// for strict callers); and where no hard link can be made (FAT and exFAT, or any other error
-/// that means the link can't be made), over a name it claimed first ([`rename_over_placeholder`]).
-#[cfg(target_os = "macos")]
+/// for strict callers). Where no hard link can be made (FAT and exFAT, or any other error that
+/// means the link can't be made) macOS goes on over a name it claimed first
+/// ([`rename_over_placeholder`]), and the Linux build used only for development refuses the
+/// dialog too ([`no_safe_move`]): a program that replaces the placeholder at the wrong moment
+/// would lose its file to the rename.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn without_exclusive_rename(old: &Path, new: &Path, strict: bool) -> std::io::Result<()> {
     if strict {
         return Err(no_safe_move());
@@ -546,6 +560,9 @@ fn without_exclusive_rename(old: &Path, new: &Path, strict: bool) -> std::io::Re
             Ok(())
         }
         Err(e) if matches!(e.kind(), std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::NotFound) => Err(e),
+        #[cfg(target_os = "linux")]
+        Err(_) => Err(no_safe_move()),
+        #[cfg(target_os = "macos")]
         Err(_) => {
             rename_over_placeholder(old, new)?;
             made_by("placeholder");
@@ -618,13 +635,13 @@ fn remove_claim(claim: &std::fs::File, new: &Path) {
 }
 
 /// Why a move that has to stay inside a folder is refused on a system without a move that can
-/// be kept there (Windows).
-#[cfg(windows)]
+/// be kept there (Windows, and the Linux build used only for development).
+#[cfg(not(target_os = "macos"))]
 fn no_rooted_move() -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::Unsupported, RenameFailure::NoRootedMove)
 }
 
-/// The move made below a folder, without following a link (Linux and macOS; see
+/// The move made below a folder, without following a link (macOS; see
 /// [`Session::rename_file_in`]).
 #[cfg(target_os = "macos")]
 mod rooted {
@@ -754,7 +771,7 @@ impl Session {
     /// rename, one step of the file system that leaves the file under exactly one name whenever
     /// the process stops, and refused on a file system that has no such step.
     ///
-    /// With the write folder `root` the caller is confined to, on Linux and macOS the move itself
+    /// With the write folder `root` the caller is confined to, on macOS the move itself
     /// is made below that folder, with no link followed on the way (the folder is opened, each
     /// name down to the file's folder is opened with `O_NOFOLLOW`, and the file is renamed with
     /// `renameat` there), so a folder swapped for a link between the caller's check and the move
@@ -763,7 +780,8 @@ impl Session {
     ///
     /// Windows has no such move behind a safe function (its folders are opened by path, and
     /// `MoveFileExW` takes two paths), so with a `root` every rename is refused there
-    /// ([`no_rooted_move`]), and on any other system. Without one the move is the same everywhere.
+    /// ([`no_rooted_move`]), and on any other system, the Linux build used only for development
+    /// included. Without one the move is the same everywhere.
     pub fn rename_file_in(&mut self, id: DocId, typed: &str, root: Option<&Path>) -> Result<String, RenameError> {
         self.rename_with(id, typed, root, true)
     }
@@ -818,7 +836,7 @@ impl Session {
             if let Some(_root) = root {
                 #[cfg(target_os = "macos")]
                 return rooted::move_no_replace(_root, from, to);
-                #[cfg(windows)]
+                #[cfg(not(target_os = "macos"))]
                 return Err(no_rooted_move());
             }
             move_no_replace(from, to, strict)
@@ -1113,6 +1131,7 @@ mod tests {
 
     /// Where hard links can't be made the move is the system's no-replace rename: it refuses a
     /// taken name by itself, with no check before it that a file could slip in after.
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     #[test]
     fn the_move_without_hard_links_refuses_a_taken_name_itself() {
         let dir = std::env::temp_dir().join(format!("pdfcraft-rename-exclusive-{}", std::process::id()));
@@ -1146,7 +1165,7 @@ mod tests {
     }
 
     /// A move that is refused where neither a no-replace rename nor a hard link can be had (a
-    /// strict caller's, and the confined one on Linux) says what to do instead.
+    /// strict caller's) says what to do instead.
     #[cfg(not(windows))]
     #[test]
     fn a_move_that_cannot_be_made_safely_says_what_to_do() {
@@ -1197,9 +1216,9 @@ mod tests {
     }
 
     /// The app's own move where there is no no-replace rename: a hard link and the removal of
-    /// the old name where links can be made, a claimed name where they can't; either way a
-    /// taken name is refused and one name is left.
-    #[cfg(target_os = "macos")]
+    /// the old name where links can be made, a claimed name where they can't (macOS; the Linux
+    /// build refuses there); either way a taken name is refused and one name is left.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn the_move_without_a_no_replace_rename_links_or_claims() {
         let dir = placeholder_dir("fallback");
@@ -1214,10 +1233,32 @@ mod tests {
         std::fs::remove_file(&new).unwrap();
         let links = std::fs::hard_link(&old, dir.join("probe.pdf")).is_ok();
         let _ = std::fs::remove_file(dir.join("probe.pdf"));
-        without_exclusive_rename(&old, &new, false).unwrap();
-        assert_eq!(steps(), [if links { "link" } else { "placeholder" }]);
-        assert_eq!(names_in(&dir), ["new.pdf"]);
-        assert_eq!(std::fs::read(&new).unwrap(), b"mine");
+        let moved = without_exclusive_rename(&old, &new, false);
+        if cfg!(target_os = "linux") && !links {
+            assert_eq!(moved.unwrap_err().kind(), std::io::ErrorKind::Unsupported);
+            assert_eq!(names_in(&dir), ["old.pdf"]);
+        } else {
+            moved.unwrap();
+            assert_eq!(steps(), [if links { "link" } else { "placeholder" }]);
+            assert_eq!(names_in(&dir), ["new.pdf"]);
+            assert_eq!(std::fs::read(&new).unwrap(), b"mine");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Where no hard link can be made, the Linux build refuses the app's own move too, with
+    /// nothing moved and no placeholder made. A folder stands in for a file without a link:
+    /// Linux makes no hard link to a folder.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn without_a_link_the_linux_build_refuses_the_dialog_move() {
+        let dir = placeholder_dir("no-link");
+        let (old, new) = (dir.join("old"), dir.join("new.pdf"));
+        std::fs::create_dir(&old).unwrap();
+        steps();
+        let err = without_exclusive_rename(&old, &new, false).unwrap_err();
+        assert_eq!(RenameFailure::from(err), RenameFailure::NoSafeMove);
+        assert_eq!((names_in(&dir), steps()), (vec!["old".to_string()], vec![]));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1305,7 +1346,7 @@ mod tests {
     /// A caller that promises never to replace a file (automation) is refused on a drive with
     /// neither hard links nor a no-replace rename, and nothing is claimed or moved; the app's
     /// own rename goes ahead there.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn a_strict_move_is_refused_where_no_step_refuses_a_taken_name() {
         let dir = placeholder_dir("strict");
@@ -1585,9 +1626,10 @@ mod tests {
     }
 
     /// A rename confined to a folder, its file's folder swapped for a link after the caller's
-    /// check: refused, and neither file moves, where the move is confined (Linux, macOS). On
-    /// other systems every confined rename is refused, saying what to do. Without a folder to
-    /// stay in, the rename goes ahead on all of them.
+    /// check: refused, and neither file moves, where the move is confined (macOS). On other
+    /// systems (Windows, the Linux build used only for development) every confined rename is
+    /// refused, saying what to do. Without a folder to stay in, the rename goes ahead on all of
+    /// them.
     #[test]
     fn a_confined_rename_stays_inside_the_folder_or_is_refused() {
         let base = std::env::temp_dir().join(format!("pdfcraft-rename-confined-{}", std::process::id()));
@@ -1641,7 +1683,7 @@ mod tests {
         assert_eq!(kind(Error::other("disk error")), RenameFailure::Other("disk error".into()));
         #[cfg(not(windows))]
         assert_eq!(kind(no_safe_move()), RenameFailure::NoSafeMove);
-        #[cfg(windows)]
+        #[cfg(not(target_os = "macos"))]
         assert_eq!(kind(no_rooted_move()), RenameFailure::NoRootedMove);
         assert_eq!(
             RenameError::Failed(RenameFailure::NoSafeMove).to_string(),

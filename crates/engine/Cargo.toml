@@ -48,10 +48,10 @@ unicode-segmentation = "1.13"
 chrono = { workspace = true, features = ["clock"] }
 getrandom = "0.4"
 
-[target.'cfg(target_os = "macos")'.dependencies]
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 # Already in the graph (platform, automation): the rename an automation root confines is made
-# below the root's open folder (rename::rooted, macOS), and a rename where hard links can't be
-# made is the system's no-replace one (rename::rename_exclusive, macOS; Windows has
+# below the root's open folder (rename::rooted, Linux and macOS), and a rename where hard links can't be
+# made is the system's no-replace one (rename::rename_exclusive, Linux and macOS; Windows has
 # atomicwrites for it, below).
 rustix = { version = "1", features = ["fs"] }
 

@@ -548,14 +548,15 @@ fn invalid_save_bytes_never_reach_publication_or_mark_saved() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-/// A session that may rename files in `dir`: confined to it, except on Windows, where a
-/// confined rename is refused ([`a_confined_rename_moves_inside_the_folder_or_is_refused`]).
+/// A session that may rename files in `dir`: confined to it on macOS, the only system where a
+/// confined rename is made ([`a_confined_rename_moves_inside_the_folder_or_is_refused`]).
 fn renaming_in(dir: &Path) -> Automation {
-    if cfg!(windows) { Automation::new() } else { Automation::new().with_root(dir).unwrap() }
+    if cfg!(target_os = "macos") { Automation::new().with_root(dir).unwrap() } else { Automation::new() }
 }
 
-/// Where a move can't be kept inside the folder the session is confined to (Windows), doc_rename
-/// says so and moves nothing; elsewhere it moves the file.
+/// Where a move can't be kept inside the folder the session is confined to (Windows, and the
+/// Linux build used only for development), doc_rename says so and moves nothing; on macOS it
+/// moves the file.
 #[test]
 fn a_confined_rename_moves_inside_the_folder_or_is_refused() {
     let dir = staging_dir("rename-confined");

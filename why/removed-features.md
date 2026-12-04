@@ -71,7 +71,13 @@ the automation tools and the tests. Removed so far:
   per-display single-instance socket, the dbus/xdg-open reveal, latched middle-button
   auto-scroll and case-insensitive picker globs. Code shared by all Unix systems stays, because
   macOS uses it. The app-drawn title bar in the interface stays, unused, until the tab strip is
-  reworked.
+  reworked. The workspace still compiles and its tests pass on Linux, so development and
+  headless testing can run there (owner, 2026-12-04). Nothing is packaged or released for it:
+  the file rename, font folders and the single-launch check take their Unix or plain paths there,
+  and a rename on a drive with neither a no-replace rename nor hard links is refused, also in the
+  dialog.
+  Case-insensitive (casefolded) Linux file systems are not supported by this development build:
+  a rename that changes only letter case may report success there while the old spelling stays.
 - **Interface languages other than English, German and Polish.** The build embeds only the
   German and Polish catalogs of craft-i18n, and Preferences offers Auto, English, Deutsch and
   Polski. A settings file that names another language (one PdfCraft wrote) changes to the

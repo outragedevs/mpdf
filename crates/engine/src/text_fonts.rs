@@ -17,10 +17,22 @@ pub fn installed_directories() -> Vec<PathBuf> {
             dirs.push(home.join("Library/Fonts"));
         }
         dirs
-    } else {
+    } else if cfg!(windows) {
         let mut dirs = std::env::var_os("WINDIR").map(|p| PathBuf::from(p).join("Fonts")).into_iter().collect::<Vec<_>>();
         if let Some(local) = std::env::var_os("LOCALAPPDATA") {
             dirs.push(PathBuf::from(local).join("Microsoft/Windows/Fonts"));
+        }
+        dirs
+    } else {
+        // The Linux build used only for development. The user's own fonts are where fontconfig
+        // looks: `$XDG_DATA_HOME/fonts` when that is an absolute path, else `~/.local/share/fonts`.
+        let mut dirs = vec![PathBuf::from("/usr/share/fonts"), PathBuf::from("/usr/local/share/fonts")];
+        let data_home = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).filter(|p| p.is_absolute());
+        if let Some(data) = data_home.or_else(|| home.as_ref().map(|h| h.join(".local/share"))) {
+            dirs.push(data.join("fonts"));
+        }
+        if let Some(home) = home {
+            dirs.push(home.join(".fonts"));
         }
         dirs
     }

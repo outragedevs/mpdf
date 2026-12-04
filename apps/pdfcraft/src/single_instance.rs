@@ -34,7 +34,7 @@ use uds_windows::{UnixListener, UnixStream};
 use pdfcraft_ui_egui::{OsEvent, OsEventsFn};
 
 /// Longest request read: one line of JSON, far longer than any real list of paths.
-#[cfg_attr(target_os = "macos", allow(dead_code))]
+#[cfg_attr(not(windows), allow(dead_code))]
 const MAX_REQUEST: u64 = 1 << 20;
 
 /// How long either side waits for the other before giving up.
@@ -42,7 +42,7 @@ const MAX_REQUEST: u64 = 1 << 20;
 const TIMEOUT: Duration = Duration::from_secs(5);
 
 /// What this launch should do.
-#[cfg_attr(target_os = "macos", allow(dead_code))]
+#[cfg_attr(not(windows), allow(dead_code))]
 pub enum Claim {
     /// The running PdfCraft took the files: exit without a window.
     HandedOff,
@@ -69,13 +69,13 @@ pub struct Server {
 }
 
 impl Server {
-    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    #[cfg_attr(not(windows), allow(dead_code))]
     fn new() -> Self {
         Self { inbox: Arc::default() }
     }
 
     /// Queue files from another launch (to open, or to combine) and wake the UI.
-    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    #[cfg_attr(not(windows), allow(dead_code))]
     fn deliver(&self, paths: Vec<String>, combine: bool) {
         if paths.is_empty() {
             return;
@@ -115,7 +115,7 @@ impl Server {
 
 /// The request a launch sends: `{"open":[…]}` (with `"combine":true` for `--combine`) and a
 /// newline.
-#[cfg_attr(target_os = "macos", allow(dead_code))]
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn request(paths: &[String], combine: bool) -> String {
     let mut value = serde_json::json!({ "open": paths });
     if combine {
@@ -129,7 +129,7 @@ pub fn request(paths: &[String], combine: bool) -> String {
 /// The paths a request names and whether they are for Combine files, or `None` when it isn't a
 /// request: anything but one JSON object whose `open` is a non-empty list of non-empty strings
 /// (`combine`, when there, must be a boolean).
-#[cfg_attr(target_os = "macos", allow(dead_code))]
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn parse_request(line: &str) -> Option<(Vec<String>, bool)> {
     let value: serde_json::Value = serde_json::from_str(line.trim_end()).ok()?;
     let open = value.get("open")?.as_array()?;
@@ -169,7 +169,9 @@ pub fn claim(files: &[String], may_hand_off: bool, combine: bool) -> Claim {
             None => Claim::Alone,
         }
     }
-    #[cfg(target_os = "macos")]
+    // macOS hands files over through its own open events; elsewhere (the Linux build used only
+    // for development) every launch gets its own window.
+    #[cfg(not(windows))]
     {
         let _ = (files, may_hand_off, combine);
         Claim::Alone
