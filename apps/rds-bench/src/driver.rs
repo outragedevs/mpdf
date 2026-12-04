@@ -33,6 +33,8 @@ const CLOSE_GRACE: Duration = Duration::from_secs(10);
 const GDI_INTERVAL: Duration = Duration::from_secs(1);
 /// One wheel notch down (`WHEEL_DELTA`, negative scrolls towards the end of the document).
 const NOTCH: i32 = -120;
+/// Time the app gets to take the focus after the driver's click.
+const FOCUS_SETTLE: Duration = Duration::from_millis(500);
 /// The command lines the agent runs print a few kilobytes; more is cut, not kept.
 const MAX_COMMAND_OUTPUT: usize = 64 * 1024;
 
@@ -117,6 +119,16 @@ fn scroll_app(job: &Job, out: &Path, clock: &Clock, app: &mut Child, launched: I
         dwFlags: co::MOUSEEVENTF::MOVE | co::MOUSEEVENTF::ABSOLUTE,
         ..Default::default()
     }))?;
+    // A person clicks into the window before scrolling, and so does the driver: Windows refuses
+    // SetForegroundWindow to a background process like the agent, and mPDF's page view scrolls
+    // with the wheel only while its window has the focus. Checked first, so the click lands on
+    // the app and not on a dialog.
+    tags::target_under_cursor(pid, owner_at_cursor(), hwnd.IsWindowEnabled())?;
+    for flags in [co::MOUSEEVENTF::LEFTDOWN, co::MOUSEEVENTF::LEFTUP] {
+        send(w::HwKbMouse::Mouse(w::MOUSEINPUT { dwFlags: flags, ..Default::default() }))?;
+    }
+    std::thread::sleep(FOCUS_SETTLE);
+    tags::app_has_focus(pid, w::HWND::GetForegroundWindow().map(|h| h.GetWindowThreadProcessId().1))?;
 
     let gdi = GdiSampler::start(pid, *clock);
     // typeperf expands `\Process(*)` once, when it starts: it starts after the app's window is

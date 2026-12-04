@@ -29,6 +29,16 @@ pub fn target_under_cursor(target_pid: u32, window_pid_at_cursor: Option<u32>, t
     }
 }
 
+/// Checks that the app's window took the focus after the driver clicked into it: an app without
+/// it may ignore the wheel (mPDF's page view does), and the run would measure nothing.
+pub fn app_has_focus(target_pid: u32, foreground_pid: Option<u32>) -> Result<(), String> {
+    match foreground_pid {
+        Some(pid) if pid == target_pid => Ok(()),
+        Some(pid) => Err(format!("the app's window did not take the focus after a click; pid {pid} has it")),
+        None => Err("no window has the focus after a click into the app's window".to_owned()),
+    }
+}
+
 /// One process in what `tasklist /fo csv /nh` prints.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Task {
@@ -90,6 +100,13 @@ mod tests {
         assert!(target_under_cursor(42, Some(42), false).unwrap_err().contains("disabled"));
         assert!(target_under_cursor(42, Some(7), true).unwrap_err().contains("pid 7"));
         assert!(target_under_cursor(42, None, true).is_err());
+    }
+
+    #[test]
+    fn the_app_must_take_the_focus() {
+        assert!(app_has_focus(42, Some(42)).is_ok());
+        assert!(app_has_focus(42, Some(7)).unwrap_err().contains("pid 7"));
+        assert!(app_has_focus(42, None).is_err());
     }
 
     #[test]
