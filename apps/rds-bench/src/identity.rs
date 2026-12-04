@@ -33,10 +33,11 @@ pub struct Fingerprint {
     pub env: BTreeMap<String, String>,
     pub pdf_sha256: String,
     pub plan: Plan,
-    /// The job's client label and the graphics mode the session's client negotiated (the newest
-    /// RdpCoreTS events 162 and 170), `None` when Windows logged none.
+    /// The job's client label. The graphics mode the client negotiated is not part of it:
+    /// Windows logs it (RdpCoreTS events 162 and 170) for the whole server without naming the
+    /// session, so with a second session connected the newest event may be that session's.
+    /// `tags.json` keeps the events for reading.
     pub client: String,
-    pub codec: Option<String>,
     pub os_build: Option<String>,
     /// The session's window station (`rdp-tcp#1`) and screen size.
     pub session: Option<String>,
@@ -49,13 +50,15 @@ pub struct Fingerprint {
 #[cfg(any(windows, test))]
 const MAX_HASHED_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
-/// The SHA-256 of a file, in lower-case hex, read in pieces.
+/// The SHA-256 of a file, in lower-case hex, read in pieces. A file larger than
+/// [`MAX_HASHED_BYTES`] is refused rather than hashed in part.
 #[cfg(any(windows, test))]
 pub fn sha256_file(path: &Path) -> Result<String, String> {
     use sha2::Digest as _;
     use std::io::Read as _;
     let file = std::fs::File::open(path).map_err(|e| format!("cannot read {} to hash it: {e}", path.display()))?;
-    let mut reader = file.take(MAX_HASHED_BYTES);
+    let mut reader = file.take(MAX_HASHED_BYTES.saturating_add(1));
+    let mut total: u64 = 0;
     let mut hasher = sha2::Sha256::new();
     let mut buffer = vec![0u8; 64 * 1024];
     loop {
@@ -64,34 +67,13 @@ pub fn sha256_file(path: &Path) -> Result<String, String> {
         if chunk.is_empty() {
             break;
         }
+        total = total.saturating_add(u64::try_from(chunk.len()).unwrap_or(u64::MAX));
+        if total > MAX_HASHED_BYTES {
+            return Err(format!("{} is larger than {} GiB; rds-bench does not hash it", path.display(), MAX_HASHED_BYTES >> 30));
+        }
         hasher.update(chunk);
     }
     Ok(hasher.finalize().iter().map(|b| format!("{b:02x}")).collect())
-}
-
-/// The description of the newest event 162 (graphics protocol and AVC offered) and 170 (AVC 444
-/// mode) in `wevtutil qe … /rd:true /f:text` output, newest first: what the client negotiated.
-/// The event times are left out, so two runs over the same connection setup agree.
-#[cfg(any(windows, test))]
-pub fn codec(events: &str) -> Option<String> {
-    let mut found: BTreeMap<&str, String> = BTreeMap::new();
-    let mut id = None;
-    let mut lines = events.lines();
-    while let Some(line) = lines.next() {
-        let line = line.trim().trim_matches('\0');
-        if let Some(rest) = line.strip_prefix("Event ID:") {
-            id = Some(rest.trim().trim_matches('\0').to_owned());
-        } else if line.starts_with("Description:") {
-            let text = lines.by_ref().map(|l| l.trim().replace('\0', "")).find(|l| !l.is_empty()).unwrap_or_default();
-            for wanted in ["162", "170"] {
-                if id.as_deref() == Some(wanted) {
-                    found.entry(wanted).or_insert_with(|| text.clone());
-                }
-            }
-            id = None;
-        }
-    }
-    (!found.is_empty()).then(|| found.iter().map(|(id, text)| format!("{id}: {text}")).collect::<Vec<_>>().join(" | "))
 }
 
 /// The fields in which two fingerprints differ, by name.
@@ -141,7 +123,6 @@ mod tests {
             pdf_sha256: "cd".into(),
             plan: Plan::default(),
             client: "mstsc".into(),
-            codec: Some("162: AVC available: 1".into()),
             os_build: Some("10.0.26100.1742".into()),
             session: Some("rdp-tcp#1".into()),
             screen: [1920, 1080],
@@ -162,15 +143,6 @@ mod tests {
         other.screen = [1280, 720];
         let mixed = check_group(&[run("a", fingerprint()), run("b", other)]).unwrap_err();
         assert!(mixed.contains("env, screen differ"), "{mixed}");
-    }
-
-    #[test]
-    fn the_codec_is_the_newest_description_of_each_event_without_times() {
-        let events = "Event[0]\r\n  Event ID: 162\r\n  Date: 2026-12-04T18:20:10Z\r\n  Description: \r\nThe client supports version 0xA0600, AVC available: 1\0\r\n\r\n\
-                      Event[1]\r\n  Event ID: 170\r\n  Description: \r\nAVC 444 mode: 1\r\n\r\n\
-                      Event[2]\r\n  Event ID: 162\r\n  Description: \r\nThe client supports version 0xA0701, AVC available: 0\r\n";
-        assert_eq!(codec(events).as_deref(), Some("162: The client supports version 0xA0600, AVC available: 1 | 170: AVC 444 mode: 1"));
-        assert_eq!(codec(""), None);
     }
 
     #[test]

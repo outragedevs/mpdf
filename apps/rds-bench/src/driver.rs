@@ -106,7 +106,6 @@ fn write_identity(job: &Job, out: &Path) -> Result<(), String> {
             pdf_sha256: identity::sha256_file(&job.pdf)?,
             plan: job.plan,
             client: job.client.clone(),
-            codec: identity::codec(&tags.codec_events),
             os_build: tags.os_build.clone(),
             session: tags.session_name.clone(),
             screen: tags.screen,
@@ -121,7 +120,7 @@ fn screenshot_app(job: &Job, out: &Path, cli: &Path, control: &Path, app: &App) 
         if Instant::now() >= deadline {
             return Err(format!("mPDF wrote no control file {} within {} s", control.display(), WINDOW_TIMEOUT.as_secs()));
         }
-        if app.pids().is_empty() {
+        if app.pids()?.is_empty() {
             return Err("the app exited before it wrote its control file".into());
         }
         std::thread::sleep(Duration::from_millis(200));
@@ -273,7 +272,7 @@ fn scroll_app(job: &Job, out: &Path, clock: &Clock, app: &App, launched: Instant
     // The app must stay through the idle phase too: one that crashes or closes there leaves
     // counters that look like a quiet app.
     while Instant::now() < idle_end {
-        if !hwnd.IsWindow() || !app.pids().contains(&pid) {
+        if !hwnd.IsWindow() || !app.pids().is_ok_and(|pids| pids.contains(&pid)) {
             let why = format!("the app's window or its process (pid {pid}) went away during the idle phase");
             write_file(&out.join("job.csv"), readings.stop().as_bytes())?;
             return Err(why);
@@ -447,16 +446,17 @@ struct App {
 }
 
 impl App {
-    /// The processes in the job now; none when the job cannot be read.
-    fn pids(&self) -> Vec<u32> {
+    /// The processes in the job now. A failed reading is an error, never an empty job: an app
+    /// whose job cannot be read is not taken for closed.
+    fn pids(&self) -> Result<Vec<u32>, String> {
         job_pids(&self.job, self.starter)
     }
 }
 
-fn job_pids(job: &win32job::Job, starter: u32) -> Vec<u32> {
+fn job_pids(job: &win32job::Job, starter: u32) -> Result<Vec<u32>, String> {
     job.query_process_id_list()
         .map(|pids| pids.into_iter().filter_map(|p| u32::try_from(p).ok()).filter(|p| *p != starter).collect())
-        .unwrap_or_default()
+        .map_err(|e| job_error("cannot list the processes of the run's job", e))
 }
 
 fn job_error(what: &str, e: win32job::JobError) -> String {
@@ -589,7 +589,8 @@ fn find_window(job: &Job, app: &App) -> Result<(w::HWND, u32), String> {
     let deadline = Instant::now() + WINDOW_TIMEOUT;
     let expected = job.title.clone().unwrap_or_else(|| tags::file_name(&job.pdf.to_string_lossy()).to_owned());
     loop {
-        let pids = app.pids();
+        // A failed reading finds no window this round; the loop tries again until the deadline.
+        let pids = app.pids().unwrap_or_default();
         let mut best: Option<(w::HWND, u32, i64)> = None;
         let mut other_title = None;
         // An error only means no window this round; the loop tries again.
@@ -618,7 +619,7 @@ fn find_window(job: &Job, app: &App) -> Result<(w::HWND, u32), String> {
         });
         // Still the job's process after the search: its pid was not handed on in between.
         if let Some((hwnd, pid, _)) = best
-            && app.pids().contains(&pid)
+            && app.pids().is_ok_and(|pids| pids.contains(&pid))
             && hwnd.GetWindowThreadProcessId().1 == pid
         {
             return Ok((hwnd, pid));
@@ -646,17 +647,19 @@ fn find_window(job: &Job, app: &App) -> Result<(w::HWND, u32), String> {
 struct Members(Vec<(u32, w::guard::CloseHandleGuard<w::HPROCESS>)>);
 
 impl Members {
-    /// Opens the job's processes not held yet, and drops those that have left it.
-    fn refresh(&mut self, job: &win32job::Job, starter: u32, access: co::PROCESS) {
-        let listed = job_pids(job, starter);
+    /// Opens the job's processes not held yet, and drops those that have left it. When the job
+    /// cannot be read, the held processes stay as they are.
+    fn refresh(&mut self, job: &win32job::Job, starter: u32, access: co::PROCESS) -> Result<(), String> {
+        let listed = job_pids(job, starter)?;
         let opened: Vec<_> = listed
             .iter()
             .filter(|pid| !self.0.iter().any(|(p, _)| p == *pid))
             .filter_map(|pid| w::HPROCESS::OpenProcess(access, false, *pid).ok().map(|h| (*pid, h)))
             .collect();
-        let confirmed = job_pids(job, starter);
+        let confirmed = job_pids(job, starter)?;
         self.0.retain(|(pid, _)| confirmed.contains(pid));
         self.0.extend(opened.into_iter().filter(|(pid, _)| confirmed.contains(pid)));
+        Ok(())
     }
 
     fn pids(&self) -> Vec<u32> {
@@ -671,11 +674,11 @@ impl Members {
 fn close(job: &Job, app: &App) -> Result<(), String> {
     let access = co::PROCESS::SYNCHRONIZE | co::PROCESS::TERMINATE | co::PROCESS::QUERY_LIMITED_INFORMATION;
     let mut members = Members::default();
-    members.refresh(&app.job, app.starter, access);
+    members.refresh(&app.job, app.starter, access)?;
     for pid in members.pids() {
         let _ = taskkill(pid);
     }
-    let open = wait_empty(app, CLOSE_GRACE);
+    let open = wait_empty(app, CLOSE_GRACE)?;
     if !open.is_empty() && !job.force_close {
         return Err(format!(
             "the app (pids {open:?}) did not close within {} s when asked and was left open; it may be asking to save. Close it, then run the next job",
@@ -687,14 +690,14 @@ fn close(job: &Job, app: &App) -> Result<(), String> {
     }
     // A process may start another while the others end: the job is read again until empty.
     let end = Instant::now() + KILL_GRACE;
-    while Instant::now() < end && !app.pids().is_empty() {
-        members.refresh(&app.job, app.starter, access);
+    while Instant::now() < end && !app.pids()?.is_empty() {
+        members.refresh(&app.job, app.starter, access)?;
         for (_, handle) in &members.0 {
             let _ = handle.TerminateProcess(1);
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    let left = app.pids();
+    let left = app.pids()?;
     if !left.is_empty() {
         return Err(format!("the app (pids {left:?}) did not close, even by force"));
     }
@@ -702,13 +705,17 @@ fn close(job: &Job, app: &App) -> Result<(), String> {
     Ok(())
 }
 
-/// The job's processes still running after `timeout`, read until the job is empty.
-fn wait_empty(app: &App, timeout: Duration) -> Vec<u32> {
+/// The job's processes still running after `timeout`, read until the job is empty. Only a
+/// reading of an empty job counts as closed; one that fails is tried again, and at the end it
+/// fails the run.
+fn wait_empty(app: &App, timeout: Duration) -> Result<Vec<u32>, String> {
     let end = Instant::now() + timeout;
     loop {
         let left = app.pids();
-        if left.is_empty() || Instant::now() >= end {
-            return left;
+        match &left {
+            Ok(pids) if pids.is_empty() => return left,
+            _ if Instant::now() >= end => return left,
+            _ => {}
         }
         std::thread::sleep(Duration::from_millis(100));
     }
@@ -738,12 +745,16 @@ impl JobSampler {
                 // A value that cannot be read is a blank cell, which `summarize` leaves out;
                 // written as 0 it would look like an app that costs nothing.
                 let cpu = job.query_basic_and_io_accounting_info().ok().map(|a| (a.total_user_time + a.total_kernel_time).as_millis());
-                members.refresh(&job, starter, co::PROCESS::QUERY_LIMITED_INFORMATION);
+                // A failed reading of the job leaves its processes and their counts blank.
+                let read = members.refresh(&job, starter, co::PROCESS::QUERY_LIMITED_INFORMATION).is_ok();
                 let sum = |kind: co::GR| -> Option<u32> {
+                    if !read {
+                        return None;
+                    }
                     members.0.iter().try_fold(0u32, |total, (_, handle)| gui_resources(handle, kind).map(|n| total.saturating_add(n)))
                 };
                 let cell = |v: Option<String>| v.unwrap_or_default();
-                let pids = members.pids().iter().map(u32::to_string).collect::<Vec<_>>().join(" ");
+                let pids = if read { members.pids().iter().map(u32::to_string).collect::<Vec<_>>().join(" ") } else { String::new() };
                 csv.push_str(&format!(
                     "{},{},{},{},{pids}\n",
                     fmt(clock.now()),

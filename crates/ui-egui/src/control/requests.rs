@@ -16,6 +16,12 @@ fn wheel_steps_within_timeout(fps: Option<u32>) -> u64 {
 // The bound above must hold when either number changes.
 const _: () = assert!((MAX_WHEEL_STEPS as f64) / (crate::platform::effects::DEFAULT_SCROLL_FPS as f64) < super::NOT_DRAWN_TIMEOUT);
 
+/// [`wheel_steps_within_timeout`], less the frame that releases held modifiers after the last
+/// step, which falls inside the same deadline.
+fn wheel_steps_fit(fps: Option<u32>, modifiers_held: bool) -> u64 {
+    wheel_steps_within_timeout(fps).saturating_sub(u64::from(modifiers_held)).max(1)
+}
+
 impl Control {
     /// Validate and dispatch one control method, rejecting unknown methods and malformed parameters with
     /// actionable errors.
@@ -149,7 +155,8 @@ impl Control {
                 .filter(|n| (1..=MAX_WHEEL_STEPS).contains(n))
                 .ok_or_else(|| format!("{METHOD}: steps must be a whole number from 1 to {MAX_WHEEL_STEPS}"))?,
         };
-        let fit = wheel_steps_within_timeout(frame_cap);
+        let modifiers = modifiers(p.get("modifiers"), METHOD)?;
+        let fit = wheel_steps_fit(frame_cap, modifiers != egui::Modifiers::NONE);
         if steps > fit {
             return Err(format!(
                 "{METHOD}: at the current frame cap of {} frames a second while scrolling, at most {fit} steps finish within {:.0} s; got {steps}. Split the turn into several calls",
@@ -157,7 +164,6 @@ impl Control {
                 super::NOT_DRAWN_TIMEOUT
             ));
         }
-        let modifiers = modifiers(p.get("modifiers"), METHOD)?;
         // `steps` is at most MAX_WHEEL_STEPS, so the conversion is exact.
         let notch = egui::vec2(dx, dy) / steps as f32;
         // The app scales a real wheel's ⌘/Ctrl line notches back to egui's own rate before this
@@ -472,7 +478,7 @@ fn zoom_line_scale(line_points: f32) -> f32 {
 
 #[cfg(test)]
 mod wheel_tests {
-    use super::{MAX_WHEEL_STEPS, wheel_steps_within_timeout, zoom_line_scale};
+    use super::{MAX_WHEEL_STEPS, wheel_steps_fit, wheel_steps_within_timeout, zoom_line_scale};
 
     #[test]
     fn synthetic_zoom_notches_are_scaled_like_real_ones() {
@@ -490,5 +496,13 @@ mod wheel_tests {
         assert_eq!(wheel_steps_within_timeout(Some(10)), 40);
         assert_eq!(wheel_steps_within_timeout(Some(30)), MAX_WHEEL_STEPS);
         assert_eq!(wheel_steps_within_timeout(Some(0)), 1);
+    }
+
+    #[test]
+    fn a_held_modifier_leaves_a_frame_for_its_release() {
+        // PDFCRAFT_MAX_FPS=1: four frames fit, so three steps and the release.
+        assert_eq!(wheel_steps_fit(Some(1), false), 4);
+        assert_eq!(wheel_steps_fit(Some(1), true), 3);
+        assert_eq!(wheel_steps_fit(None, true), MAX_WHEEL_STEPS - 1);
     }
 }

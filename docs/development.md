@@ -49,7 +49,7 @@ other values before changing the preference. This changes interface settings onl
 
 `ui.wheel` turns the mouse wheel over a point (`line`, `point` or `page` units, spread over 1 to 60
 `steps`, one a frame, each setting the pointer over the point first, so a pointer moved between
-steps does not take the rest of the turn elsewhere; under a frame cap, at most four seconds' worth of frames, so a call ends
+steps does not take the rest of the turn elsewhere; under a frame cap, at most four seconds' worth of frames, the one that releases held modifiers included, so a call ends
 within its 5 s; one cut off by the deadline says how many of its frames were applied; one batch goes into
 each frame, never two into repeated passes of one frame; ⌘/Ctrl line notches zoom as far as the
 real wheel's; the reply comes once the request's own last frame of input is drawn); a negative
@@ -239,7 +239,7 @@ most), and saves that state and `ui screenshot`; each call gets 60 s.
 | File | What |
 |---|---|
 | `job.json` | the job as run |
-| `run.json` | the run's id (job id, start time, agent pid) and its setup fingerprint: program path and SHA-256, arguments, environment, the PDF's SHA-256, plan, client and negotiated graphics mode, Windows build, window station and screen size |
+| `run.json` | the run's id (job id, start time, agent pid) and its setup fingerprint: program path and SHA-256, arguments, environment, the PDF's SHA-256, plan, client label, Windows build, window station and screen size; not the negotiated graphics mode, which Windows logs for the whole server without naming the session (`tags.json` keeps those events); the program or PDF may be at most 4 GiB |
 | `tags.json` | Windows build, client, the last RdpCoreTS graphics events (162, 170), session id and window station name (`RDP-Tcp#1`, from `SESSIONNAME` or else `qwinsta`), the session's dwm process id, screen size |
 | `counters.csv`, `counters.txt` | typeperf's samples, once a second, and the counter list it read |
 | `job.csv` | the job, once a second: its CPU time so far (ended processes included), GDI and USER objects summed over its processes, and its pids; blank where a reading failed |
@@ -270,7 +270,8 @@ first to 1.5 s after its last reading in `job.csv`; the RemoteFX counters are th
 session's own instance: window station `RDP-Tcp#1` is instance `RDP-Tcp 1`. The summary carries
 the run's id and fingerprint. `rds-bench compare RUN_DIR RUN_DIR...` says whether repeated runs
 agree within 10 %, and refuses invalid runs, a run given twice (by path or by run id), a run
-without `run.json`, and runs whose fingerprints differ, naming the fields.
+without `run.json`, a `summary.json` that is not the summary of its folder's `run.json`, and runs
+whose fingerprints differ, naming the fields.
 
 **What the server sends.** Connected with FreeRDP at `/log-level:TRACE`, `rds-bench gfx-log
 FILE` counts the graphics messages in the client's log: copies within the screen

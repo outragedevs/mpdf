@@ -410,6 +410,15 @@ fn compare_runs(args: &[String]) -> Result<(), Failure> {
         })
         .collect::<Result<Vec<_>, _>>()?;
     identity::check_group(&identities).map_err(|why| Failure { code: 1, message: format!("these runs are not one group: {why}") })?;
+    // The numbers compared are the summaries': each must be the summary of its folder's run.
+    for ((dir, run), summary) in identities.iter().zip(&runs) {
+        if summary.run_id.as_ref() != Some(&run.run_id) || summary.fingerprint.as_ref() != Some(&run.fingerprint) {
+            return Err(Failure {
+                code: 1,
+                message: format!("{dir}/summary.json is not the summary of the run in {dir}/run.json; run `rds-bench summarize {dir}` again"),
+            });
+        }
+    }
     // error.txt decides even when it came after the summary was written.
     let invalid: Vec<String> = dirs
         .iter()
@@ -638,7 +647,6 @@ mod tests {
             pdf_sha256: "cd".into(),
             plan: Plan::default(),
             client: "mstsc".into(),
-            codec: None,
             os_build: Some("10.0.26100.1742".into()),
             session: Some("rdp-tcp#0".into()),
             screen: [1920, 1080],
@@ -744,9 +752,17 @@ mod tests {
         for (name, cpu) in [("a", 100.0), ("b", 102.0)] {
             let dir = root.join(name);
             std::fs::create_dir_all(&dir).unwrap();
-            let s = summary::RunSummary { scroll_cpu_core_pct: Some(cpu), output_fps: Some(30.0), encoding_ms: Some(5.0), ..Default::default() };
-            std::fs::write(dir.join("summary.json"), serde_json::to_string(&s).unwrap()).unwrap();
             write_identity(&dir, name, |_| {});
+            let run: identity::RunIdentity = read_json(&dir.join(identity::RUN_FILE)).unwrap();
+            let s = summary::RunSummary {
+                scroll_cpu_core_pct: Some(cpu),
+                output_fps: Some(30.0),
+                encoding_ms: Some(5.0),
+                run_id: Some(run.run_id),
+                fingerprint: Some(run.fingerprint),
+                ..Default::default()
+            };
+            std::fs::write(dir.join("summary.json"), serde_json::to_string(&s).unwrap()).unwrap();
             dirs.push(dir.to_str().unwrap().to_owned());
         }
         let mut args = vec!["compare".to_owned()];
@@ -755,6 +771,13 @@ mod tests {
         // Another setup in the group, one run copied to a second folder, or a run without its
         // run.json is refused.
         let b = Path::new(&dirs[1]);
+        // A summary of another run copied into the folder is refused too.
+        let a_summary = std::fs::read(Path::new(&dirs[0]).join("summary.json")).unwrap();
+        let b_summary = std::fs::read(b.join("summary.json")).unwrap();
+        std::fs::write(b.join("summary.json"), &a_summary).unwrap();
+        let stale = run(&args);
+        assert!(matches!(stale, Err(Failure { code: 1, ref message }) if message.contains("summarize")), "{stale:?}");
+        std::fs::write(b.join("summary.json"), &b_summary).unwrap();
         write_identity(b, "b", |f| f.pdf_sha256 = "ef".into());
         let mixed = run(&args);
         assert!(matches!(mixed, Err(Failure { code: 1, ref message }) if message.contains("pdf_sha256 differ")), "{mixed:?}");

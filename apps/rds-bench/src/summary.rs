@@ -156,7 +156,10 @@ impl Members {
     /// Whether `pid` was the app's at the time of a typeperf row.
     fn contains(&self, pid: u32, at: NaiveDateTime) -> bool {
         let slack = chrono::TimeDelta::milliseconds(MEMBER_SLACK_MS);
-        self.0.iter().any(|(p, first, last)| *p == pid && *first - slack <= at && at <= *last + slack)
+        // A time near the end of chrono's range has no room for the slack: the span then ends there.
+        self.0.iter().any(|(p, first, last)| {
+            *p == pid && first.checked_sub_signed(slack).unwrap_or(*first) <= at && at <= last.checked_add_signed(slack).unwrap_or(*last)
+        })
     }
 
     fn is_empty(&self) -> bool {
@@ -671,6 +674,15 @@ mod tests {
         let unnamed = summarize(&samples(&[]), &phases(), "mpdf", &Session::default(), &readings);
         assert_eq!(unnamed.output_fps, None);
         assert!(unnamed.missing.iter().any(|m| m.contains("session name")), "{:?}", unnamed.missing);
+    }
+
+    #[test]
+    fn a_reading_at_the_end_of_the_time_range_does_not_overflow() {
+        let samples = [JobSample { time: NaiveDateTime::MAX, cpu_ms: Some(1), gdi: None, user: None, pids: vec![7] }];
+        let members = Members::from_samples(&samples);
+        assert!(members.contains(7, NaiveDateTime::MAX));
+        let first = [JobSample { time: NaiveDateTime::MIN, ..samples[0].clone() }];
+        assert!(Members::from_samples(&first).contains(7, NaiveDateTime::MIN));
     }
 
     #[test]
