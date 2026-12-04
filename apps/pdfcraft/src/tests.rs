@@ -505,6 +505,30 @@ fn pipeline_creation_error_is_returned_and_device_remains_usable() {
     }
 }
 
+/// On a CPU adapter (WARP, lavapipe) the render state mPDF's window gets filters textures by
+/// hand, so the pipeline has no sampler for the software rasterizer to emulate.
+#[test]
+fn a_cpu_adapter_draws_without_sampling_textures() {
+    use eframe::{egui_wgpu, wgpu};
+    let _gpu = gpu();
+    let mut native = super::native_options(false, eframe::Renderer::Wgpu, false, egui_wgpu::PartialRepaint::Off);
+    let egui_wgpu::WgpuSetup::CreateNew(setup) = &native.wgpu_options.wgpu_setup else { panic!("default setup creates its own instance") };
+    let device_descriptor = setup.device_descriptor.clone();
+    let instance = pollster::block_on(native.wgpu_options.wgpu_setup.new_instance());
+    let adapters = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::all()));
+    let Some(adapter) = adapters.into_iter().find(|a| a.get_info().device_type == wgpu::DeviceType::Cpu) else {
+        eprintln!("skipping: no CPU adapter (lavapipe, WARP)");
+        return;
+    };
+    let (device, queue) =
+        pollster::block_on(adapter.request_device(&device_descriptor(&adapter))).expect("the CPU adapter must provide a test device");
+    native.wgpu_options.wgpu_setup =
+        egui_wgpu::WgpuSetup::Existing(egui_wgpu::WgpuSetupExisting { instance: instance.clone(), adapter, device, queue });
+    let state = pollster::block_on(egui_wgpu::RenderState::create(&native.wgpu_options, &instance, None, egui_wgpu::RendererOptions::default()))
+        .expect("a render state on the CPU adapter");
+    assert!(state.renderer.read().options().predictable_texture_filtering, "textures are filtered by hand on a CPU adapter");
+}
+
 /// Regression test: winit resolves to 0.30.13 without a published vendor path patch, the retained copy
 /// still carries the W1 Windows 11 monitor-scale fix, and its upstream base is recorded.
 #[test]

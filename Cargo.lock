@@ -2096,7 +2096,7 @@ dependencies = [
 [[package]]
 name = "ecolor"
 version = "0.37.0"
-source = "git+https://github.com/outragedevs/egui.git?rev=e564680e837a65cfaf949e42560c8e4f5e005865#e564680e837a65cfaf949e42560c8e4f5e005865"
+source = "git+https://github.com/outragedevs/egui.git?rev=ca1117a77a3ccf766034b2626d27569d87d0fdd2#ca1117a77a3ccf766034b2626d27569d87d0fdd2"
 dependencies = [
  "bytemuck",
  "emath",
@@ -2132,7 +2132,7 @@ version = "0.1.0-alpha.2"
 [[package]]
 name = "eframe"
 version = "0.37.0"
-source = "git+https://github.com/outragedevs/egui.git?rev=e564680e837a65cfaf949e42560c8e4f5e005865#e564680e837a65cfaf949e42560c8e4f5e005865"
+source = "git+https://github.com/outragedevs/egui.git?rev=ca1117a77a3ccf766034b2626d27569d87d0fdd2#ca1117a77a3ccf766034b2626d27569d87d0fdd2"
 dependencies = [
  "ahash",
  "bytemuck",
@@ -2170,7 +2170,7 @@ dependencies = [
 [[package]]
 name = "egui"
 version = "0.37.0"
-source = "git+https://github.com/outragedevs/egui.git?rev=e564680e837a65cfaf949e42560c8e4f5e005865#e564680e837a65cfaf949e42560c8e4f5e005865"
+source = "git+https://github.com/outragedevs/egui.git?rev=ca1117a77a3ccf766034b2626d27569d87d0fdd2#ca1117a77a3ccf766034b2626d27569d87d0fdd2"
 dependencies = [
  "accesskit",
  "ahash",
@@ -2191,7 +2191,7 @@ dependencies = [
 [[package]]
 name = "egui-wgpu"
 version = "0.37.0"
-source = "git+https://github.com/outragedevs/egui.git?rev=e564680e837a65cfaf949e42560c8e4f5e005865#e564680e837a65cfaf949e42560c8e4f5e005865"
+source = "git+https://github.com/outragedevs/egui.git?rev=ca1117a77a3ccf766034b2626d27569d87d0fdd2#ca1117a77a3ccf766034b2626d27569d87d0fdd2"
 dependencies = [
  "ahash",
  "bytemuck",
@@ -2210,7 +2210,7 @@ dependencies = [
 [[package]]
 name = "egui-winit"
 version = "0.37.0"
-source = "git+https://github.com/outragedevs/egui.git?rev=e564680e837a65cfaf949e42560c8e4f5e005865#e564680e837a65cfaf949e42560c8e4f5e005865"
+source = "git+https://github.com/outragedevs/egui.git?rev=ca1117a77a3ccf766034b2626d27569d87d0fdd2#ca1117a77a3ccf766034b2626d27569d87d0fdd2"
 dependencies = [
  "accesskit_winit",
  "arboard",
@@ -2237,7 +2237,7 @@ dependencies = [
 [[package]]
 name = "egui_extras"
 version = "0.37.0"
-source = "git+https://github.com/outragedevs/egui.git?rev=e564680e837a65cfaf949e42560c8e4f5e005865#e564680e837a65cfaf949e42560c8e4f5e005865"
+source = "git+https://github.com/outragedevs/egui.git?rev=ca1117a77a3ccf766034b2626d27569d87d0fdd2#ca1117a77a3ccf766034b2626d27569d87d0fdd2"
 dependencies = [
  "ahash",
  "egui",
@@ -2251,7 +2251,7 @@ dependencies = [
 [[package]]
 name = "egui_glow"
 version = "0.37.0"
-source = "git+https://github.com/outragedevs/egui.git?rev=e564680e837a65cfaf949e42560c8e4f5e005865#e564680e837a65cfaf949e42560c8e4f5e005865"
+source = "git+https://github.com/outragedevs/egui.git?rev=ca1117a77a3ccf766034b2626d27569d87d0fdd2#ca1117a77a3ccf766034b2626d27569d87d0fdd2"
 dependencies = [
  "bytemuck",
  "egui",
@@ -2263,7 +2263,7 @@ dependencies = [
 [[package]]
 name = "egui_kittest"
 version = "0.37.0"
-source = "git+https://github.com/outragedevs/egui.git?rev=e564680e837a65cfaf949e42560c8e4f5e005865#e564680e837a65cfaf949e42560c8e4f5e005865"
+source = "git+https://github.com/outragedevs/egui.git?rev=ca1117a77a3ccf766034b2626d27569d87d0fdd2#ca1117a77a3ccf766034b2626d27569d87d0fdd2"
 dependencies = [
  "eframe",
  "egui",
@@ -2306,7 +2306,7 @@ dependencies = [
 [[package]]
 name = "emath"
 version = "0.37.0"
-source = "git+https://github.com/outragedevs/egui.git?rev=e564680e837a65cfaf949e42560c8e4f5e005865#e564680e837a65cfaf949e42560c8e4f5e005865"
+source = "git+https://github.com/outragedevs/egui.git?rev=ca1117a77a3ccf766034b2626d27569d87d0fdd2#ca1117a77a3ccf766034b2626d27569d87d0fdd2"
 dependencies = [
  "bytemuck",
  "serde",
@@ -2387,7 +2387,7 @@ dependencies = [
 [[package]]
 name = "epaint"
 version = "0.37.0"
-source = "git+https://github.com/outragedevs/egui.git?rev=e564680e837a65cfaf949e42560c8e4f5e005865#e564680e837a65cfaf949e42560c8e4f5e005865"
+source = "git+https://github.com/outragedevs/egui.git?rev=ca1117a77a3ccf766034b2626d27569d87d0fdd2#ca1117a77a3ccf766034b2626d27569d87d0fdd2"
 dependencies = [
  "ahash",
  "bytemuck",
@@ -2414,7 +2414,7 @@ dependencies = [
 [[package]]
 name = "epaint_default_fonts"
 version = "0.37.0"
-source = "git+https://github.com/outragedevs/egui.git?rev=e564680e837a65cfaf949e42560c8e4f5e005865#e564680e837a65cfaf949e42560c8e4f5e005865"
+source = "git+https://github.com/outragedevs/egui.git?rev=ca1117a77a3ccf766034b2626d27569d87d0fdd2#ca1117a77a3ccf766034b2626d27569d87d0fdd2"
 
 [[package]]
 name = "equator"
@@ -9214,14 +9214,14 @@ dependencies = [
 [[patch.unused]]
 name = "egui_demo_lib"
 version = "0.37.0"
-source = "git+https://github.com/outragedevs/egui.git?rev=e564680e837a65cfaf949e42560c8e4f5e005865#e564680e837a65cfaf949e42560c8e4f5e005865"
+source = "git+https://github.com/outragedevs/egui.git?rev=ca1117a77a3ccf766034b2626d27569d87d0fdd2#ca1117a77a3ccf766034b2626d27569d87d0fdd2"
 
 [[patch.unused]]
 name = "egui_inspection"
 version = "0.37.0"
-source = "git+https://github.com/outragedevs/egui.git?rev=e564680e837a65cfaf949e42560c8e4f5e005865#e564680e837a65cfaf949e42560c8e4f5e005865"
+source = "git+https://github.com/outragedevs/egui.git?rev=ca1117a77a3ccf766034b2626d27569d87d0fdd2#ca1117a77a3ccf766034b2626d27569d87d0fdd2"
 
 [[patch.unused]]
 name = "egui_system_font_provider"
 version = "0.37.0"
-source = "git+https://github.com/outragedevs/egui.git?rev=e564680e837a65cfaf949e42560c8e4f5e005865#e564680e837a65cfaf949e42560c8e4f5e005865"
+source = "git+https://github.com/outragedevs/egui.git?rev=ca1117a77a3ccf766034b2626d27569d87d0fdd2#ca1117a77a3ccf766034b2626d27569d87d0fdd2"
