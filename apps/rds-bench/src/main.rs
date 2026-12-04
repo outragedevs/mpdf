@@ -435,7 +435,7 @@ fn soak_summary(args: &[String]) -> Result<(), Failure> {
     for note in &notes {
         err!("rds-bench: {note}");
     }
-    let verdict = soak::verdict(&rows, warmup, &diffs, &checked);
+    let verdict = soak::verdict(&rows, warmup, &diffs, &checked, cycles.saturating_mul(cycle_minutes));
     let text = serde_json::to_string_pretty(&verdict).map_err(|e| Failure { code: 1, message: format!("verdict: {e}") })?;
     out!("{text}");
     if !verdict.flat {

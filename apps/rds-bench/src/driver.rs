@@ -913,14 +913,12 @@ impl Tags {
         )?
         .unwrap_or_default();
         let session_id = own_session()?;
-        // A process started by the task scheduler has no SESSIONNAME; `qwinsta` names the
-        // window station of every session.
-        let session_name = match std::env::var("SESSIONNAME").ok().filter(|n| !n.is_empty()) {
-            Some(name) => Some(name),
-            None => match session_id {
-                Some(id) => tags::session_name(&command_text("qwinsta", &[])?.unwrap_or_default(), id),
-                None => None,
-            },
+        // The session's window station now, from `qwinsta`: SESSIONNAME is missing in a process
+        // the task scheduler started, and stale in one that outlived a reconnect (each
+        // connection gets a new `rdp-tcp#N`), which would read another session's counters.
+        let session_name = match session_id {
+            Some(id) => tags::session_name(&command_text("qwinsta", &[])?.unwrap_or_default(), id),
+            None => None,
         };
         let session_dwm_pid = match session_id {
             Some(session) => tasks_where(&["IMAGENAME eq dwm.exe", &format!("SESSION eq {session}")])?.first().map(|t| t.pid),

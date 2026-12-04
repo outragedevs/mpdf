@@ -200,7 +200,7 @@ pub struct SoakVerdict {
 /// first cycle's (255 for one that is missing or cannot be compared). No pictures at all is not
 /// identical. `cycles` is what `cycles.csv` says ([`check_cycles`]): every cycle complete and at
 /// least one reconnect are needed.
-pub fn verdict(rows: &[SoakRow], warmup_minutes: u32, picture_max: &[u8], cycles: &CycleCheck) -> SoakVerdict {
+pub fn verdict(rows: &[SoakRow], warmup_minutes: u32, picture_max: &[u8], cycles: &CycleCheck, planned_minutes: u32) -> SoakVerdict {
     let cycles_complete = cycles.reasons.is_empty();
     let first = rows.iter().map(|r| r.time).min();
     // A time near the end of what chrono holds (the file comes from the server) leaves no
@@ -229,9 +229,11 @@ pub fn verdict(rows: &[SoakRow], warmup_minutes: u32, picture_max: &[u8], cycles
     let peak = |set: &[&SoakRow]| set.iter().filter_map(|r| r.private_bytes).max();
     let over = peak(&after).zip(peak(&warm)).map(|(after, warm)| mb(after) - mb(warm));
     let screenshots_identical = !picture_max.is_empty() && picture_max.iter().all(|max| *max == 0);
-    // Readings that stopped part way leave the rest of the soak unmeasured: at least nine rows
-    // in ten after the warm-up must have every value.
-    let covered = complete_rows >= 2 && complete_rows.saturating_mul(10) >= after.len().saturating_mul(9);
+    // Readings that stopped part way, or a file cut short, leave the rest of the soak
+    // unmeasured: of the rows planned after the warm-up (one a minute), at least nine in ten
+    // must be there with every value.
+    let planned_after = usize::try_from(planned_minutes.saturating_sub(warmup_minutes)).unwrap_or(usize::MAX);
+    let covered = complete_rows >= 2 && complete_rows.saturating_mul(10) >= planned_after.saturating_mul(9);
     let flat = covered
         && gdi_range <= MAX_OBJECT_RANGE
         && user_range <= MAX_OBJECT_RANGE
@@ -490,6 +492,9 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// The minutes the test soaks plan: the eight hours of [`rows`].
+    const PLANNED: u32 = 8 * 60;
+
     /// Every cycle complete, one after a reconnect.
     fn cycles_ok() -> CycleCheck {
         CycleCheck { reasons: Vec::new(), reconnects: 1 }
@@ -524,11 +529,11 @@ mod tests {
 
     #[test]
     fn a_flat_soak_passes_and_a_leak_fails() {
-        assert!(verdict(&rows_flat(), 60, &[0, 0, 0], &cycles_ok()).flat);
+        assert!(verdict(&rows_flat(), 60, &[0, 0, 0], &cycles_ok(), PLANNED).flat);
         let leaking = rows_with_private_growth_mb_per_hour(5.0);
-        let v = verdict(&leaking, 60, &[0, 0, 0], &cycles_ok());
+        let v = verdict(&leaking, 60, &[0, 0, 0], &cycles_ok(), PLANNED);
         assert!(!v.flat && v.private_mb_per_hour > 4.9);
-        assert!(!verdict(&rows_flat(), 60, &[0, 3, 0], &cycles_ok()).screenshots_identical);
+        assert!(!verdict(&rows_flat(), 60, &[0, 3, 0], &cycles_ok(), PLANNED).screenshots_identical);
     }
 
     #[test]
@@ -537,41 +542,45 @@ mod tests {
         for (minute, row) in growing.iter_mut().enumerate() {
             row.handles = Some(400 + u32::try_from(minute).unwrap() / 4); // 15 an hour
         }
-        let v = verdict(&growing, 60, &[0], &cycles_ok());
+        let v = verdict(&growing, 60, &[0], &cycles_ok(), PLANNED);
         assert!(!v.flat && v.handles_per_hour > 14.0, "{v:?}");
         let mut gdi = rows_flat();
         gdi.last_mut().unwrap().gdi = Some(510);
-        assert_eq!(verdict(&gdi, 60, &[0], &cycles_ok()).gdi_range, 10);
-        assert!(!verdict(&gdi, 60, &[0], &cycles_ok()).flat);
+        assert_eq!(verdict(&gdi, 60, &[0], &cycles_ok(), PLANNED).gdi_range, 10);
+        assert!(!verdict(&gdi, 60, &[0], &cycles_ok(), PLANNED).flat);
         // A jump after the warm-up that then stays is a slope of almost nothing but a new peak.
         let mut jump = rows_flat();
         for row in jump.iter_mut().skip(7 * 60) {
             row.private_bytes = Some(300 * MIB);
         }
-        let v = verdict(&jump, 60, &[0], &cycles_ok());
+        let v = verdict(&jump, 60, &[0], &cycles_ok(), PLANNED);
         assert!(!v.flat && v.private_peak_over_warmup_mb > 49.0, "{v:?}");
         // Blank cells are left out, not read as 0.
         let mut blanks = rows_flat();
         let last = blanks.len() - 1;
         blanks[last].gdi = None;
         blanks[last].private_bytes = None;
-        assert!(verdict(&blanks, 60, &[0], &cycles_ok()).flat);
+        assert!(verdict(&blanks, 60, &[0], &cycles_ok(), PLANNED).flat);
         // Readings that stopped part way: a third of the rows after the warm-up blank.
         for row in blanks.iter_mut().step_by(3) {
             row.gdi = None;
             row.private_bytes = None;
         }
-        assert!(!verdict(&blanks, 60, &[0], &cycles_ok()).flat);
+        assert!(!verdict(&blanks, 60, &[0], &cycles_ok(), PLANNED).flat);
+        // A file cut short after two hours of an eight-hour plan: most minutes are missing.
+        let cut: Vec<SoakRow> = rows_flat().into_iter().take(2 * 60).collect();
+        assert!(verdict(&cut, 60, &[0], &cycles_ok(), 2 * 60).flat);
+        assert!(!verdict(&cut, 60, &[0], &cycles_ok(), PLANNED).flat);
         // Nothing after the warm-up, or no pictures, is not flat.
-        assert!(!verdict(&rows_flat(), 8 * 60, &[0], &cycles_ok()).flat);
-        assert!(!verdict(&[], 60, &[0], &cycles_ok()).flat);
-        assert!(!verdict(&rows_flat(), 60, &[], &cycles_ok()).flat);
+        assert!(!verdict(&rows_flat(), 8 * 60, &[0], &cycles_ok(), PLANNED).flat);
+        assert!(!verdict(&[], 60, &[0], &cycles_ok(), PLANNED).flat);
+        assert!(!verdict(&rows_flat(), 60, &[], &cycles_ok(), PLANNED).flat);
         // A cycle that did not do all it should is not flat, whatever the rows say.
         let short = CycleCheck { reasons: vec!["cycle 2 is not complete".into()], reconnects: 1 };
-        let v = verdict(&rows_flat(), 60, &[0, 0, 0], &short);
+        let v = verdict(&rows_flat(), 60, &[0, 0, 0], &short, PLANNED);
         assert!(!v.flat && !v.cycles_complete);
         // A soak in which the session was never seen disconnected proves nothing about reconnects.
-        let v = verdict(&rows_flat(), 60, &[0, 0, 0], &CycleCheck::default());
+        let v = verdict(&rows_flat(), 60, &[0, 0, 0], &CycleCheck::default(), PLANNED);
         assert!(!v.flat && v.cycles_complete && v.reconnects_seen == 0);
         // Two rows with the objects and two others with the memory are not two complete rows.
         let split: Vec<SoakRow> = (0..4)
@@ -584,10 +593,10 @@ mod tests {
             })
             .chain([SoakRow { time: start(), gdi: Some(500), user: Some(300), handles: Some(400), private_bytes: Some(200 * MIB) }])
             .collect();
-        assert!(!verdict(&split, 60, &[0], &cycles_ok()).flat);
+        assert!(!verdict(&split, 60, &[0], &cycles_ok(), PLANNED).flat);
         // A time at the end of what chrono holds leaves no warm-up end: not flat, no panic.
         let last = [SoakRow { time: NaiveDateTime::MAX, gdi: Some(1), user: Some(1), handles: Some(1), private_bytes: Some(1) }];
-        assert!(!verdict(&last, 60, &[0], &cycles_ok()).flat);
+        assert!(!verdict(&last, 60, &[0], &cycles_ok(), PLANNED).flat);
     }
 
     #[test]
