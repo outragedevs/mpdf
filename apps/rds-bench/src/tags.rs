@@ -16,10 +16,12 @@ pub fn parse_os_build(ver: &str) -> Option<String> {
 }
 
 /// A top-level window the driver looked at: its process, and whether it is the window measured.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WindowAt {
     pub pid: u32,
     pub is_target: bool,
+    /// Its window class, which names the window in a failure.
+    pub class: String,
 }
 
 /// Checks that the measured window is the top-level window under the cursor before each notch:
@@ -30,7 +32,7 @@ pub fn target_under_cursor(at_cursor: Option<WindowAt>, target_enabled: bool) ->
     match at_cursor {
         Some(w) if w.is_target && target_enabled => Ok(()),
         Some(w) if w.is_target => Err("the app's window is disabled by one of its own dialogs; close first-run dialogs".to_owned()),
-        Some(w) => Err(format!("another window (pid {}) is under the cursor; close first-run dialogs and prompts", w.pid)),
+        Some(w) => Err(format!("another window (pid {}, class `{}`) is under the cursor; close first-run dialogs and prompts", w.pid, w.class)),
         None => Err("no window is under the cursor; close first-run dialogs".to_owned()),
     }
 }
@@ -40,7 +42,7 @@ pub fn target_under_cursor(at_cursor: Option<WindowAt>, target_enabled: bool) ->
 pub fn app_has_focus(focused: Option<WindowAt>) -> Result<(), String> {
     match focused {
         Some(w) if w.is_target => Ok(()),
-        Some(w) => Err(format!("the app's window does not have the focus; a window of pid {} has it", w.pid)),
+        Some(w) => Err(format!("the app's window does not have the focus; a window of pid {} (class `{}`) has it", w.pid, w.class)),
         None => Err("no window has the focus; the app's window should".to_owned()),
     }
 }
@@ -128,12 +130,12 @@ mod tests {
 
     #[test]
     fn the_target_must_be_under_the_cursor() {
-        let target = Some(WindowAt { pid: 42, is_target: true });
-        assert!(target_under_cursor(target, true).is_ok());
-        assert!(target_under_cursor(target, false).unwrap_err().contains("disabled"));
+        let window = |pid, is_target| Some(WindowAt { pid, is_target, class: "C".into() });
+        assert!(target_under_cursor(window(42, true), true).is_ok());
+        assert!(target_under_cursor(window(42, true), false).unwrap_err().contains("disabled"));
         // A prompt of the app's own process is not the measured window either.
-        assert!(target_under_cursor(Some(WindowAt { pid: 42, is_target: false }), true).unwrap_err().contains("pid 42"));
-        assert!(target_under_cursor(Some(WindowAt { pid: 7, is_target: false }), true).unwrap_err().contains("pid 7"));
+        assert!(target_under_cursor(window(42, false), true).unwrap_err().contains("pid 42, class `C`"));
+        assert!(target_under_cursor(window(7, false), true).unwrap_err().contains("pid 7"));
         assert!(target_under_cursor(None, true).is_err());
     }
 
@@ -148,9 +150,10 @@ mod tests {
 
     #[test]
     fn the_app_must_take_the_focus() {
-        assert!(app_has_focus(Some(WindowAt { pid: 42, is_target: true })).is_ok());
-        assert!(app_has_focus(Some(WindowAt { pid: 42, is_target: false })).unwrap_err().contains("pid 42"));
-        assert!(app_has_focus(Some(WindowAt { pid: 7, is_target: false })).unwrap_err().contains("pid 7"));
+        let window = |pid, is_target| Some(WindowAt { pid, is_target, class: "C".into() });
+        assert!(app_has_focus(window(42, true)).is_ok());
+        assert!(app_has_focus(window(42, false)).unwrap_err().contains("pid 42"));
+        assert!(app_has_focus(window(7, false)).unwrap_err().contains("pid 7"));
         assert!(app_has_focus(None).is_err());
     }
 

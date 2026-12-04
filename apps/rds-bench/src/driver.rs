@@ -33,6 +33,8 @@ const CLOSE_GRACE: Duration = Duration::from_secs(10);
 const GDI_INTERVAL: Duration = Duration::from_secs(1);
 /// One wheel notch down (`WHEEL_DELTA`, negative scrolls towards the end of the document).
 const NOTCH: i32 = -120;
+/// Smallest width and height a window must have to count as the app's main window.
+const MIN_WINDOW_SIDE: i32 = 200;
 /// Time the app gets to take the focus after the driver's click.
 const FOCUS_SETTLE: Duration = Duration::from_millis(500);
 /// A notch sent later than this after its planned time fails the run: five notch intervals at
@@ -215,13 +217,13 @@ fn scroll_app(
 /// is what counts; a dialog or prompt is top-level itself.
 fn window_at_cursor(target: &w::HWND) -> Option<tags::WindowAt> {
     let root = w::GetCursorPos().ok().and_then(w::HWND::WindowFromPoint).map(|h| h.GetAncestor(co::GA::ROOT).unwrap_or(h))?;
-    Some(tags::WindowAt { pid: root.GetWindowThreadProcessId().1, is_target: root == *target })
+    Some(tags::WindowAt { pid: root.GetWindowThreadProcessId().1, is_target: root == *target, class: root.GetClassName().unwrap_or_default() })
 }
 
 /// The foreground window, against the measured window.
 fn focused_window(target: &w::HWND) -> Option<tags::WindowAt> {
     let window = w::HWND::GetForegroundWindow()?;
-    Some(tags::WindowAt { pid: window.GetWindowThreadProcessId().1, is_target: window == *target })
+    Some(tags::WindowAt { pid: window.GetWindowThreadProcessId().1, is_target: window == *target, class: window.GetClassName().unwrap_or_default() })
 }
 
 /// Adds the pids of `more` that `pids` lacks.
@@ -434,12 +436,17 @@ fn find_window(job: &Job, app: &Child, before: &[u32]) -> Result<(w::HWND, u32),
         // An error only means no window this round; the loop tries again.
         let _ = w::EnumWindows(|hwnd: w::HWND| {
             let pid = hwnd.GetWindowThreadProcessId().1;
+            // Tool windows are never the app's main window: winit's 16×16 message window is one,
+            // and before the real window shows it would otherwise be the largest visible.
+            let tool = hwnd.GetWindowLongPtr(co::GWLP::EXSTYLE) & isize::try_from(co::WS_EX::TOOLWINDOW.raw()).unwrap_or(0) != 0;
             if pids.contains(&pid)
                 && hwnd.IsWindowVisible()
+                && !tool
                 && let Ok(r) = hwnd.GetWindowRect()
             {
-                let area = i64::from(r.right.saturating_sub(r.left)) * i64::from(r.bottom.saturating_sub(r.top));
-                if area > 0 && best.as_ref().is_none_or(|(_, _, a)| area > *a) {
+                let (width, height) = (r.right.saturating_sub(r.left), r.bottom.saturating_sub(r.top));
+                let area = i64::from(width) * i64::from(height);
+                if width >= MIN_WINDOW_SIDE && height >= MIN_WINDOW_SIDE && best.as_ref().is_none_or(|(_, _, a)| area > *a) {
                     best = Some((hwnd, pid, area));
                 }
             }
