@@ -13,6 +13,14 @@
 
 use super::raster::PixelRect;
 
+/// A part of the window whose pixels moved since the last frame, as when pages scroll: `rect` in
+/// the window's pixels, and how far its content moved, in pixels.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ScrollRegion {
+    pub rect: PixelRect,
+    pub offset: [i32; 2],
+}
+
 /// Side of a tile, in pixels.
 pub(crate) const TILE: i32 = 64;
 

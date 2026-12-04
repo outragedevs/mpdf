@@ -9,6 +9,8 @@
 //! renderer (storytold/pdfcraft#8129, MIT OR Apache-2.0); the modules below hold no platform code,
 //! so their tests run everywhere:
 //!
+//! - [`compose`] draws a frame into a buffer of the window's pixels and decides what of it to
+//!   present, the part of the painter that needs no window;
 //! - [`damage`] finds the parts of the window that differ from the last frame, and the one
 //!   rectangle a frame presents;
 //! - [`marks`] adds a frame's meshes to the damage tiles, the way [`raster`] draws them;
@@ -28,6 +30,7 @@
 // the line has to go once the painter uses them.
 #![cfg_attr(windows, expect(dead_code, reason = "the Windows painter that uses these is not added yet"))]
 
+mod compose;
 mod damage;
 mod marks;
 mod pacing;
