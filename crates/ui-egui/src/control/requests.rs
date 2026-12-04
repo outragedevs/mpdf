@@ -5,6 +5,14 @@ use super::{Action, Control, Host, NodeId, Reply, Value, accesskit, json};
 /// scrolling (15 a second) they take 4 s, inside the 5 s every queued request gets
 /// (`NOT_DRAWN_TIMEOUT`), so a valid call is not cut off halfway.
 pub(super) const MAX_WHEEL_STEPS: u64 = 60;
+
+/// Most `ui.wheel` steps that finish in 4 s under a frame cap of `fps` while scrolling (the
+/// request's 5 s with a second to spare); [`MAX_WHEEL_STEPS`] without a cap. A lower cap
+/// (`PDFCRAFT_MAX_FPS`, `PDFCRAFT_SCROLL_FPS`) allows fewer, rather than a call that times out
+/// halfway and leaves the view scrolled part of the way.
+fn wheel_steps_within_timeout(fps: Option<u32>) -> u64 {
+    fps.map_or(MAX_WHEEL_STEPS, |fps| (u64::from(fps) * 4).clamp(1, MAX_WHEEL_STEPS))
+}
 // The bound above must hold when either number changes.
 const _: () = assert!((MAX_WHEEL_STEPS as f64) / (crate::platform::effects::DEFAULT_SCROLL_FPS as f64) < super::NOT_DRAWN_TIMEOUT);
 
@@ -80,7 +88,7 @@ impl Control {
                 let modifiers = modifiers(p.get("modifiers"), method)?;
                 self.after_input(key_batches(key, modifiers), json!({ "key": name }), since)
             }
-            "ui.wheel" => self.wheel(p, since),
+            "ui.wheel" => self.wheel(p, host.scroll_frame_cap(), since),
             "ui.screenshot" => {
                 let region = match p.get("region") {
                     None | Some(Value::Null) => None,
@@ -98,7 +106,7 @@ impl Control {
 
     /// Turn the mouse wheel over a point, as `steps` equal notches over as many frames. Signs follow
     /// `egui::Event::MouseWheel`: a negative `dy` moves the content up, which scrolls a document down.
-    fn wheel(&mut self, p: &Value, since: std::time::Instant) -> Result<Handled, String> {
+    fn wheel(&mut self, p: &Value, frame_cap: Option<u32>, since: std::time::Instant) -> Result<Handled, String> {
         const METHOD: &str = "ui.wheel";
         // Far beyond any real wheel turn; keeps a typo from flinging the view to the end.
         const MAX_DELTA: f64 = 10_000.0;
@@ -141,6 +149,14 @@ impl Control {
                 .filter(|n| (1..=MAX_WHEEL_STEPS).contains(n))
                 .ok_or_else(|| format!("{METHOD}: steps must be a whole number from 1 to {MAX_WHEEL_STEPS}"))?,
         };
+        let fit = wheel_steps_within_timeout(frame_cap);
+        if steps > fit {
+            return Err(format!(
+                "{METHOD}: at the current frame cap of {} frames a second while scrolling, at most {fit} steps finish within {:.0} s; got {steps}. Split the turn into several calls",
+                frame_cap.unwrap_or_default(),
+                super::NOT_DRAWN_TIMEOUT
+            ));
+        }
         let modifiers = modifiers(p.get("modifiers"), METHOD)?;
         // `steps` is at most MAX_WHEEL_STEPS, so the conversion is exact.
         let notch = egui::vec2(dx, dy) / steps as f32;
@@ -440,5 +456,20 @@ fn rect_param(v: &Value) -> Result<egui::Rect, String> {
     match a.as_slice() {
         [x0, y0, x1, y1] if x1 > x0 && y1 > y0 => Ok(egui::Rect::from_min_max(egui::pos2(*x0, *y0), egui::pos2(*x1, *y1))),
         _ => Err("region must be [x0, y0, x1, y1] in points".into()),
+    }
+}
+
+#[cfg(test)]
+mod wheel_tests {
+    use super::{MAX_WHEEL_STEPS, wheel_steps_within_timeout};
+
+    #[test]
+    fn wheel_steps_fit_the_frame_cap_while_scrolling() {
+        assert_eq!(wheel_steps_within_timeout(None), MAX_WHEEL_STEPS);
+        assert_eq!(wheel_steps_within_timeout(Some(15)), 60);
+        // PDFCRAFT_MAX_FPS=10: 40 steps take 4 s; 60 would take 6 s and be cut off at 5 s.
+        assert_eq!(wheel_steps_within_timeout(Some(10)), 40);
+        assert_eq!(wheel_steps_within_timeout(Some(30)), MAX_WHEEL_STEPS);
+        assert_eq!(wheel_steps_within_timeout(Some(0)), 1);
     }
 }

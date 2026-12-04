@@ -51,6 +51,7 @@ const MAX_COMMAND_OUTPUT: usize = 64 * 1024;
 /// Runs a scroll job and writes its files into `out` (see `docs/development.md`, "Measuring
 /// over Remote Desktop").
 pub fn scroll(job: &Job, out: &Path) -> Result<(), String> {
+    let job = &with_absolute_pdf(job)?;
     write_json(&out.join("job.json"), job)?;
     let clock = Clock::new();
     write_json(&out.join("tags.json"), &Tags::read(job))?;
@@ -68,6 +69,7 @@ pub fn scroll(job: &Job, out: &Path) -> Result<(), String> {
 /// Runs a screenshot job: mPDF with a control file, then its `state` and a screenshot through
 /// `mpdf-cli ui`.
 pub fn screenshot(job: &Job, out: &Path) -> Result<(), String> {
+    let job = &with_absolute_pdf(job)?;
     let JobKind::Screenshot { control_cli } = &job.kind else {
         return Err("a screenshot job needs `control_cli`".into());
     };
@@ -246,7 +248,16 @@ fn scroll_app(job: &Job, out: &Path, clock: &Clock, app: &mut Child, launched: I
         write_file(&out.join("gdi.csv"), gdi.stop().as_bytes())?;
         return Err(why);
     }
-    std::thread::sleep(idle_end.saturating_duration_since(Instant::now()));
+    // The app must stay through the idle phase too: one that crashes or closes there leaves
+    // counters that look like a quiet app.
+    while Instant::now() < idle_end {
+        if !hwnd.IsWindow() || !held.alive(pid) {
+            let why = format!("the app's window or its process (pid {pid}) went away during the idle phase");
+            write_file(&out.join("gdi.csv"), gdi.stop().as_bytes())?;
+            return Err(why);
+        }
+        std::thread::sleep(idle_end.saturating_duration_since(Instant::now()).min(Duration::from_millis(250)));
+    }
     // `summarize` counts these pids, and not the same app running in another session.
     merge(&mut seen, app_pids(job, app, session, before));
     write_json(&out.join("pids.json"), &AppPids { app_pids: seen })?;
@@ -401,6 +412,13 @@ fn lossy(bytes: &[u8]) -> String {
     String::from_utf8_lossy(cut).into_owned()
 }
 
+/// The job with its PDF path made absolute against the agent's folder, as the app would make
+/// it: the same path then opens the file and is what the readiness check looks for.
+fn with_absolute_pdf(job: &Job) -> Result<Job, String> {
+    let pdf = std::path::absolute(&job.pdf).map_err(|e| format!("the PDF path {}: {e}", job.pdf.display()))?;
+    Ok(Job { pdf, ..job.clone() })
+}
+
 fn launch(job: &Job, extra: &[String]) -> Result<Child, String> {
     Command::new(&job.exe)
         .args(&job.args)
@@ -540,6 +558,11 @@ impl Held {
         if let Ok(handle) = w::HPROCESS::OpenProcess(access, false, pid) {
             self.0.push((pid, handle));
         }
+    }
+
+    /// Whether the held process `pid` still runs.
+    fn alive(&self, pid: u32) -> bool {
+        self.0.iter().any(|(p, handle)| *p == pid && !matches!(handle.WaitForSingleObject(Some(0)), Ok(co::WAIT::OBJECT_0)))
     }
 
     /// The held processes that have not ended within `timeout` (measured from now, shared).

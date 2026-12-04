@@ -188,6 +188,12 @@ fn enqueue(options: &Options) -> Result<(), Failure> {
     let queue = PathBuf::from(options.required("queue")?);
     let text = serde_json::to_string_pretty(&job).map_err(|e| Failure { code: 1, message: format!("job: {e}") })?;
     let path = queue.join(job.file_name());
+    // An id the agent has taken already (running or done) would be refused there; say so here.
+    for taken in [queue.join("running").join(job.file_name()), queue.join("done").join(job.file_name())] {
+        if taken.exists() {
+            return Err(usage(format!("{} exists: the id `{}` was used already; give the job a new `--id`", taken.display(), job.id)));
+        }
+    }
     write_new(&path, text.as_bytes())?;
     println!("{}", path.display());
     Ok(())
@@ -345,7 +351,7 @@ fn measured_summary(dir: &Path, invalid: Option<String>) -> Result<(), Failure> 
     };
     let mut result = summary::summarize(&samples, &phases, &job.process_names, &session, &gdi);
     result.missing.extend(foreign_names);
-    result.invalid = invalid.or_else(|| summary::uncovered(&samples, &phases));
+    result.invalid = invalid.or(result.invalid);
     write_summary(dir, &result)
 }
 
@@ -529,6 +535,10 @@ mod tests {
         assert!(matches!(run(&again), Err(Failure { code: 1, ref message }) if message.contains("already exists")));
         assert_eq!(std::fs::read_to_string(dir.join("run-1.json")).unwrap(), text);
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no temporary file is left behind");
+        // An id the agent has taken (its job file now in done/) is refused too.
+        std::fs::create_dir_all(dir.join("done")).unwrap();
+        std::fs::rename(dir.join("run-1.json"), dir.join("done").join("run-1.json")).unwrap();
+        assert!(matches!(run(&again), Err(Failure { code: 2, ref message }) if message.contains("used already")));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -572,7 +582,7 @@ mod tests {
     }
 
     /// A run folder with five seconds of counters: scroll 1..3, idle 3..5.
-    fn write_run(dir: &Path, cpu: f64) {
+    fn write_run(dir: &Path, cpu: f64, encoding: &str) {
         std::fs::create_dir_all(dir).unwrap();
         std::fs::write(dir.join("job.json"), job_json("mpdf")).unwrap();
         std::fs::write(
@@ -585,7 +595,7 @@ mod tests {
             "\"(PDH-CSV 4.0) (UTC)(0)\",\"\\\\B\\Process(mpdf)\\% Processor Time\",\"\\\\B\\RemoteFX Graphics(RDP-Tcp 0)\\Output Frames/Second\",\"\\\\B\\RemoteFX Graphics(RDP-Tcp 0)\\Average Encoding Time\"\r\n",
         );
         for s in 0..5 {
-            csv.push_str(&format!("\"12/04/2026 14:00:0{s}.000\",\"{cpu}\",\"30\",\" \"\r\n"));
+            csv.push_str(&format!("\"12/04/2026 14:00:0{s}.000\",\"{cpu}\",\"30\",\"{encoding}\"\r\n"));
         }
         std::fs::write(dir.join("counters.csv"), csv).unwrap();
         std::fs::write(dir.join("gdi.csv"), "time,gdi,user\n12/04/2026 14:00:01.000,120,40\n12/04/2026 14:00:04.000,121,40\n").unwrap();
@@ -595,8 +605,8 @@ mod tests {
     fn summarize_writes_a_summary_and_compare_judges_the_runs() {
         let root = std::env::temp_dir().join(format!("rds-bench-summarize-{}", std::process::id()));
         let (a, b) = (root.join("a"), root.join("b"));
-        write_run(&a, 50.0);
-        write_run(&b, 51.0);
+        write_run(&a, 50.0, " ");
+        write_run(&b, 51.0, " ");
         for dir in [&a, &b] {
             assert!(run(&strings(&["summarize", dir.to_str().unwrap()])).is_ok());
         }
@@ -621,8 +631,8 @@ mod tests {
     fn a_run_with_an_error_is_summarized_as_invalid_and_not_compared() {
         let root = std::env::temp_dir().join(format!("rds-bench-invalid-{}", std::process::id()));
         let (a, b) = (root.join("a"), root.join("b"));
-        write_run(&a, 50.0);
-        write_run(&b, 50.0);
+        write_run(&a, 50.0, "4");
+        write_run(&b, 50.0, "4");
         std::fs::write(b.join("error.txt"), "stopped before notch 7 of 400: another window is under the cursor (pid 9); close first-run dialogs\n")
             .unwrap();
         for dir in [&a, &b] {

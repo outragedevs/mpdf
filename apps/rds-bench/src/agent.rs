@@ -62,13 +62,19 @@ fn run_one(file: &Path, running: &Path, done: &Path, runs: &Path) {
         return;
     }
     // A job that is refused before it runs gets a note beside it in `done`, never a file in a
-    // run folder: that folder may hold an earlier run's results.
+    // run folder: that folder may hold an earlier run's results. Nor does it replace the job file
+    // of that earlier run in `done`: it goes under a name of its own.
     let refuse = |message: String| {
         eprintln!("rds-bench agent: {}", message.trim_end());
-        let mut note = name.to_owned();
+        let archived = name.to_str().and_then(|name| crate::tags::archive_name(name, |file| done.join(file).exists())).map(std::ffi::OsString::from);
+        let Some(file) = archived else {
+            eprintln!("rds-bench agent: {} stays in {}: no free name in done", name.to_string_lossy(), running.display());
+            return;
+        };
+        let mut note = file.clone();
         note.push(".error.txt");
         let _ = std::fs::write(done.join(note), message);
-        let _ = std::fs::rename(&claimed, done.join(name));
+        let _ = std::fs::rename(&claimed, done.join(file));
     };
     let (id, result) = match read_job(&claimed) {
         Ok(job) if runs.join(&job.id).exists() => {

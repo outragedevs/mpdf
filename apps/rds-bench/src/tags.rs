@@ -67,6 +67,14 @@ pub fn document_ready(state: &str, pdf: &str) -> Result<(), String> {
     }
 }
 
+/// The name a refused job file `name` is archived under in `done`: its own, or with
+/// `.refused-N` added when that (or its note, `<name>.error.txt`) is `taken` by an earlier job.
+pub fn archive_name(name: &str, taken: impl Fn(&str) -> bool) -> Option<String> {
+    (0u32..1000)
+        .map(|n| if n == 0 { name.to_owned() } else { format!("{name}.refused-{n}") })
+        .find(|file| !taken(file) && !taken(&format!("{file}.error.txt")))
+}
+
 /// `root` and every process it started, and they in turn, from (pid, parent pid) pairs. A pid
 /// that Windows reused for a process younger than its "parent" could be wrongly counted; the
 /// depth is bounded so a cycle in the listing ends.
@@ -211,6 +219,14 @@ mod tests {
         let other = r#"[{"active": false, "path": "C:\\bench\\bench.pdf"}, {"active": true, "path": "C:\\o.pdf"}]"#;
         assert!(document_ready(&state(other, "[]", false), pdf).unwrap_err().contains("o.pdf"));
         assert!(document_ready("not json", pdf).is_err());
+    }
+
+    #[test]
+    fn a_refused_job_does_not_replace_an_archived_one() {
+        assert_eq!(archive_name("a.json", |_| false).as_deref(), Some("a.json"));
+        let done = ["a.json", "a.json.refused-1.error.txt"];
+        assert_eq!(archive_name("a.json", |f| done.contains(&f)).as_deref(), Some("a.json.refused-2"));
+        assert_eq!(archive_name("a.json", |_| true), None);
     }
 
     #[test]

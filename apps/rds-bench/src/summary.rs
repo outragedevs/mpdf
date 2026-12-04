@@ -39,17 +39,14 @@ impl Phases {
 /// second, and a run copied before typeperf finished, or a cut-off file, falls short.
 pub const MIN_PHASE_COVERAGE: f64 = 0.8;
 
-/// Why the samples do not cover the scroll and idle phases, if they don't: medians of a few
-/// seconds would pass the repeatability gate without measuring the run.
-pub fn uncovered(samples: &Samples, phases: &Phases) -> Option<String> {
-    let check = |name: &str, start: NaiveDateTime, end: NaiveDateTime| {
-        let seconds = (end - start).num_milliseconds() as f64 / 1000.0;
-        let have = samples.times.iter().filter(|t| start <= **t && **t < end).count();
-        // A phase shorter than two seconds may hold one sample or none by chance.
-        let need = (seconds * MIN_PHASE_COVERAGE).floor();
-        ((have as f64) < need).then(|| format!("counters cover {have} of the {seconds:.0} s {name} phase; at least {need:.0} samples needed"))
-    };
-    check("scroll", phases.scroll_start, phases.scroll_end).or_else(|| check("idle", phases.scroll_end, phases.idle_end))
+/// Why `rows` (one counter, a value per sample) do not cover the phase from `start` to `end`, if
+/// they don't: a median of a few values would pass the repeatability gate without measuring the
+/// run. Only rows with a value count.
+fn uncovered(samples: &Samples, rows: &[Option<f64>], (start, end): (NaiveDateTime, NaiveDateTime), label: &str) -> Option<String> {
+    let seconds = (end - start).num_milliseconds() as f64 / 1000.0;
+    let have = samples.times.iter().zip(rows).filter(|(t, v)| start <= **t && **t < end && v.is_some_and(f64::is_finite)).count();
+    let need = (seconds * MIN_PHASE_COVERAGE).floor();
+    ((have as f64) < need).then(|| format!("{label} has {have} values in the {seconds:.0} s phase; at least {need:.0} needed"))
 }
 
 /// `NaiveDateTime` as a string in typeperf's format (the workspace's chrono has no serde).
@@ -175,6 +172,13 @@ pub fn summarize(samples: &Samples, phases: &Phases, process_names: &[String], s
         }
     };
     let app_cpu = app_rows(names::PROCESSOR_TIME, &mut missing);
+    // The metrics the summary is judged by must have values through their phase.
+    let mut short = Vec::new();
+    if let Some(rows) = &app_cpu {
+        let label = format!("{app_label} CPU");
+        short.extend(uncovered(samples, rows, (phases.scroll_start, phases.scroll_end), &format!("{label} while scrolling")));
+        short.extend(uncovered(samples, rows, (phases.scroll_end, phases.idle_end), &format!("{label} while idle")));
+    }
     let scroll_cpu_core_pct = app_cpu.as_ref().and_then(|rows| median_in(samples, rows, |t| phases.scroll(t)));
     let idle_cpu_core_pct = app_cpu.as_ref().and_then(|rows| median_in(samples, rows, |t| phases.idle(t)));
 
@@ -192,7 +196,7 @@ pub fn summarize(samples: &Samples, phases: &Phases, process_names: &[String], s
     };
 
     let (output_fps, skipped_server_fps, encoding_ms) = match session.remotefx_instance() {
-        Some(instance) => remotefx(samples, phases, &instance, &mut missing),
+        Some(instance) => remotefx(samples, phases, &instance, &mut missing, &mut short),
         None => {
             missing.push("session name (tags.json): the session's RemoteFX instance is unknown".into());
             (None, None, None)
@@ -240,19 +244,30 @@ pub fn summarize(samples: &Samples, phases: &Phases, process_names: &[String], s
         handles_last,
         client_cpu_core_pct,
         missing,
-        invalid: None,
+        invalid: (!short.is_empty()).then(|| short.join("; ")),
     }
 }
 
 /// The three RemoteFX metrics of the measured session's instance; one the file lacks is `None`
 /// and named in `missing`. Other sessions on the server never count.
-fn remotefx(samples: &Samples, phases: &Phases, instance: &str, missing: &mut Vec<String>) -> (Option<f64>, Option<f64>, Option<f64>) {
+fn remotefx(
+    samples: &Samples,
+    phases: &Phases,
+    instance: &str,
+    missing: &mut Vec<String>,
+    short: &mut Vec<String>,
+) -> (Option<f64>, Option<f64>, Option<f64>) {
     let mut metric = |counter: &str| {
         let column = samples.columns.iter().find(|c| {
             split_path(&c.path).is_some_and(|p| p.object == names::REMOTEFX_GRAPHICS && p.instance == Some(instance) && p.counter == counter)
         });
         match column {
-            Some(c) => median_in(samples, &c.values, |t| phases.scroll(t)),
+            Some(c) => {
+                if counter != names::SKIPPED_SERVER_FPS {
+                    short.extend(uncovered(samples, &c.values, (phases.scroll_start, phases.scroll_end), &format!("{counter} while scrolling")));
+                }
+                median_in(samples, &c.values, |t| phases.scroll(t))
+            }
             None => {
                 missing.push(format!("\\{}({instance})\\{counter}", names::REMOTEFX_GRAPHICS));
                 None
@@ -432,19 +447,36 @@ mod tests {
     }
 
     #[test]
-    fn samples_must_cover_both_phases() {
-        assert_eq!(uncovered(&samples_without_input_delay(), &phases()), None);
-        // Copied after one second of scrolling: one sample of four in scroll, none in idle.
-        let mut cut = samples_without_input_delay();
-        cut.times.truncate(3);
-        for c in &mut cut.columns {
-            c.values.truncate(3);
-        }
-        assert!(uncovered(&cut, &phases()).unwrap().contains("1 of the 4 s scroll"));
-        // Scroll covered, idle missing.
-        let mut no_idle = samples_without_input_delay();
-        no_idle.times.truncate(6);
-        assert!(uncovered(&no_idle, &phases()).unwrap().contains("idle"));
+    fn each_judged_metric_must_cover_its_phase() {
+        let session = Session { name: Some("RDP-Tcp#0".into()), ..Session::default() };
+        let fps = "\\RemoteFX Graphics(RDP-Tcp 0)\\Output Frames/Second";
+        let enc = "\\RemoteFX Graphics(RDP-Tcp 0)\\Average Encoding Time";
+        let full = summarize(
+            &samples(&[("\\Process(mpdf)\\% Processor Time", &|_| Some(10.0)), (fps, &|_| Some(30.0)), (enc, &|_| Some(4.0))]),
+            &phases(),
+            &["mpdf".into()],
+            &session,
+            &[],
+        );
+        assert_eq!(full.invalid, None);
+        // Every row is there, but the frame rate has a value in one of the four scroll seconds.
+        let sparse = summarize(
+            &samples(&[("\\Process(mpdf)\\% Processor Time", &|_| Some(10.0)), (fps, &|s| (s == 2).then_some(30.0)), (enc, &|_| Some(4.0))]),
+            &phases(),
+            &["mpdf".into()],
+            &session,
+            &[],
+        );
+        assert!(sparse.invalid.unwrap().contains("Output Frames/Second while scrolling has 1 values"));
+        // The app's CPU stops after the scroll (the app is gone while idle).
+        let gone = summarize(
+            &samples(&[("\\Process(mpdf)\\% Processor Time", &|s| (s < 6).then_some(10.0)), (fps, &|_| Some(30.0)), (enc, &|_| Some(4.0))]),
+            &phases(),
+            &["mpdf".into()],
+            &session,
+            &[],
+        );
+        assert!(gone.invalid.unwrap().contains("while idle"));
     }
 
     #[test]

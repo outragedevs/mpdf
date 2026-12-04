@@ -48,8 +48,8 @@ pdfcraft-cli ui --control /path/to/control.json wheel x=700 y=400 dy=-3
 other values before changing the preference. This changes interface settings only.
 
 `ui.wheel` turns the mouse wheel over a point (`line`, `point` or `page` units, spread over 1 to 60
-`steps`, one a frame, so a call ends within 5 s at the 15 fps scroll cap); a negative `dy` scrolls
-the document down.
+`steps`, one a frame; under a frame cap, at most four seconds' worth of frames, so a call ends
+within its 5 s); a negative `dy` scrolls the document down.
 
 ## Interface appearance
 
@@ -189,7 +189,7 @@ leaves the session running but without a client, so measure only while connected
 **A job.** `rds-bench enqueue --queue C:\bench\queue --app NAME --exe PATH --pdf PATH --client
 NAME [--process NAME]... [--arg A]... [--env K=V]... [--id ID] [--kind scroll|screenshot]
 [--control-cli PATH] [--close polite|force]` writes `<id>.json` into the queue, and refuses an id
-that is already queued. `--process` names the app's processes (without `.exe`) whose counters
+that is already queued or taken by the agent. `--process` names the app's processes (without `.exe`) whose counters
 count as the app's, besides the started process and those it starts; without it, the program's
 own name. `--arg` goes before
 the PDF path. The agent looks at the queue every 2 s, moves the job to `queue/running/` and, when
@@ -210,7 +210,8 @@ not take the focus stops) and, after the warm-up (5 s from launch), sends 20 whe
 second for 20 s, then records 10 s of idle. Before every notch it checks that the measured window
 is the top-level window under the cursor and has the focus, and that no modal dialog of the app
 disables it: a first-run dialog or prompt, or one that opens mid-run, stops the run instead of
-being measured, with the reason in `error.txt`. So does a notch sent more than 250 ms after its
+being measured, with the reason in `error.txt`. So does the window or its process going away
+during the idle phase, and a notch sent more than 250 ms after its
 planned time (a server too busy for the agent to keep the steady stream). typeperf starts after the app's window is up: it expands `\Process(*)`
 only when it starts. At the end the app is asked to close (`taskkill` without `/f`). If it has
 not closed after 10 s it may be asking to save: it is left open and the run fails, unless the job
@@ -244,7 +245,8 @@ Times are the server's local time, as typeperf writes them.
 scrolling and idle, frames sent, encoding time, dwm, input delay p95, GDI and handles; a counter
 the run lacks is `null` and named in `missing`; a run with an `error.txt` is marked `invalid`,
 also when it failed before it measured anything or its counters were cut off, and so is a run
-whose samples cover less than 80 % of the scroll or the idle phase). The app's counters are those of the processes
+in which the app's CPU, the frame rate or the encoding time has values for less than 80 % of
+its phase). The app's counters are those of the processes
 in `pids.json`, matched by each sample's `ID Process` since Windows renumbers `name#N` instances
 (by process name for a run without it, which also counts the same app in another session), and
 the RemoteFX counters those of the session's own instance: window station `RDP-Tcp#1` is instance `RDP-Tcp 1`. `rds-bench compare
