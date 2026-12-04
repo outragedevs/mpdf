@@ -139,6 +139,16 @@ pub fn progress_verdict(before: &UiState, after: &UiState) -> Option<String> {
     })
 }
 
+/// Notches a zoom run turns the same way before it turns back.
+pub const ZOOM_TURN: usize = 10;
+
+/// The wheel delta of notch `index`: one notch down (`-120`) for scrolling; for a zoom run
+/// (`ctrl`) ten notches in, then ten out, and so on, so the zoom changes with every notch
+/// instead of stopping at mPDF's smallest or largest zoom after a few seconds.
+pub fn notch_delta(index: usize, ctrl: bool) -> i32 {
+    if ctrl && (index / ZOOM_TURN).is_multiple_of(2) { 120 } else { -120 }
+}
+
 /// The affinity mask of the first `count` logical processors: `count` low bits set, all of them
 /// from 64 on.
 pub fn affinity_mask(count: u32) -> usize {
@@ -281,6 +291,20 @@ mod tests {
         let view = |top| UiState { page: Some(1), zoom_percent: Some(800.0), view: Some((1, top)), modal: None };
         assert_eq!(progress_verdict(&view(100.0), &view(-2400.0)), None);
         assert!(progress_verdict(&view(100.0), &view(100.0)).is_some());
+    }
+
+    #[test]
+    fn a_zoom_run_turns_back_before_it_reaches_a_limit() {
+        assert!((0..400).all(|i| notch_delta(i, false) == -120));
+        let zoom: Vec<i32> = (0..40).map(|i| notch_delta(i, true)).collect();
+        assert!(zoom[..10].iter().all(|d| *d == 120) && zoom[10..20].iter().all(|d| *d == -120));
+        assert!(zoom[20..30].iter().all(|d| *d == 120) && zoom[30..].iter().all(|d| *d == -120));
+        // Never more than ten steps from where it started.
+        let mut level = 0i32;
+        for i in 0..400 {
+            level += notch_delta(i, true).signum();
+            assert!((0..=10).contains(&level), "notch {i}: {level}");
+        }
     }
 
     #[test]

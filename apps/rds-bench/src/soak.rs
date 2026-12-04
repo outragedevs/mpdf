@@ -36,9 +36,12 @@ pub const SOAK_CSV_HEADER: &str = "time,gdi,user,handles,private_bytes";
 /// scrolling did (`late_s` later, after waiting for the session to be connected), the notches
 /// sent, whether the window was still maximised when the cycle began and when its screen was
 /// captured (a reconnect can un-maximise it, which changes the picture), whether the screen
-/// capture worked (`ok`, `failed`, or blank when none was taken), whether the cycle did all it
-/// should (`complete`: every notch, page 1 after `Home`, a capture), and what went wrong.
-pub const CYCLES_CSV_HEADER: &str = "cycle,planned,scroll_start,late_s,notches,maximized_before,maximized_at_capture,screen,complete,note";
+/// capture worked (`ok`, `failed`, or blank when none was taken), whether the session was seen
+/// disconnected since the cycle before (`reconnected`), whether the cycle did all it should
+/// (`complete`: every notch, the view moved, page 1 after `Home`, a capture, all within the
+/// cycle), and what went wrong.
+pub const CYCLES_CSV_HEADER: &str =
+    "cycle,planned,scroll_start,late_s,notches,maximized_before,maximized_at_capture,screen,reconnected,complete,note";
 #[cfg(windows)]
 /// How long an external tool the agent runs (`cmd`, `wevtutil`, `tasklist`, `typeperf`,
 /// `taskkill`) may take before it is ended and the run fails with that as its error.
@@ -180,6 +183,9 @@ pub struct SoakVerdict {
     /// Every cycle sent all its notches, came back to page 1 and was captured
     /// (`cycles.csv`'s `complete`).
     pub cycles_complete: bool,
+    /// Cycles after the first that followed a disconnect: the pictures after a reconnect are
+    /// what the soak is for, so at least one is needed.
+    pub reconnects_seen: u32,
     /// All of the limits held. Too few rows after the warm-up to tell (fewer than two with every
     /// value) is not flat; the measures it could not work out are then 0.
     pub flat: bool,
@@ -188,8 +194,10 @@ pub struct SoakVerdict {
 /// The verdict over `rows`, the first `warmup_minutes` (from the first row) being the warm-up,
 /// and `picture_max`: the largest channel difference of each later cycle's pictures against the
 /// first cycle's (255 for one that is missing or cannot be compared). No pictures at all is not
-/// identical. `cycles_complete` is whether every cycle did all it should ([`incomplete_cycles`]).
-pub fn verdict(rows: &[SoakRow], warmup_minutes: u32, picture_max: &[u8], cycles_complete: bool) -> SoakVerdict {
+/// identical. `cycles` is what `cycles.csv` says ([`check_cycles`]): every cycle complete and at
+/// least one reconnect are needed.
+pub fn verdict(rows: &[SoakRow], warmup_minutes: u32, picture_max: &[u8], cycles: &CycleCheck) -> SoakVerdict {
+    let cycles_complete = cycles.reasons.is_empty();
     let first = rows.iter().map(|r| r.time).min();
     // A time near the end of what chrono holds (the file comes from the server) leaves no
     // warm-up end, and so nothing after it: not flat, never a panic.
@@ -200,30 +208,32 @@ pub fn verdict(rows: &[SoakRow], warmup_minutes: u32, picture_max: &[u8], cycles
     let hours = |r: &SoakRow| first.map_or(0.0, |f| (r.time - f).as_seconds_f64() / 3600.0);
     let range = |get: fn(&SoakRow) -> Option<u32>| {
         let values: Vec<u32> = after.iter().filter_map(|r| get(r)).collect();
-        let span = values.iter().max().zip(values.iter().min()).map(|(max, min)| max - min);
-        (span.unwrap_or(0), values.len() >= 2)
+        values.iter().max().zip(values.iter().min()).map_or(0, |(max, min)| max - min)
     };
+    // Each measure reads the rows that have its value, but a verdict needs at least two rows
+    // with every value: two rows of objects and two others of memory prove nothing together.
+    let complete_rows = after.iter().filter(|r| r.gdi.is_some() && r.user.is_some() && r.handles.is_some() && r.private_bytes.is_some()).count();
     let slope = |get: &dyn Fn(&SoakRow) -> Option<f64>| {
         let points: Vec<(f64, f64)> = after.iter().filter_map(|r| Some((hours(r), get(r)?))).collect();
         least_squares_slope(&points)
     };
     let mb = |bytes: u64| bytes as f64 / MIB as f64;
-    let (gdi_range, gdi_known) = range(|r| r.gdi);
-    let (user_range, user_known) = range(|r| r.user);
+    let gdi_range = range(|r| r.gdi);
+    let user_range = range(|r| r.user);
     let handles = slope(&|r| r.handles.map(f64::from));
     let private = slope(&|r| r.private_bytes.map(mb));
     let peak = |set: &[&SoakRow]| set.iter().filter_map(|r| r.private_bytes).max();
     let over = peak(&after).zip(peak(&warm)).map(|(after, warm)| mb(after) - mb(warm));
     let screenshots_identical = !picture_max.is_empty() && picture_max.iter().all(|max| *max == 0);
-    let flat = gdi_known
-        && user_known
+    let flat = complete_rows >= 2
         && gdi_range <= MAX_OBJECT_RANGE
         && user_range <= MAX_OBJECT_RANGE
         && handles.is_some_and(|h| h <= MAX_HANDLES_PER_HOUR)
         && private.is_some_and(|p| p <= MAX_PRIVATE_MB_PER_HOUR)
         && over.is_some_and(|o| o <= MAX_PEAK_OVER_WARMUP_MB)
         && screenshots_identical
-        && cycles_complete;
+        && cycles_complete
+        && cycles.reconnects >= 1;
     SoakVerdict {
         gdi_range,
         user_range,
@@ -232,6 +242,7 @@ pub fn verdict(rows: &[SoakRow], warmup_minutes: u32, picture_max: &[u8], cycles
         private_peak_over_warmup_mb: over.unwrap_or(0.0),
         screenshots_identical,
         cycles_complete,
+        reconnects_seen: cycles.reconnects,
         flat,
     }
 }
@@ -288,33 +299,49 @@ pub fn picture_diffs(dir: &Path, cycles: u32) -> (Vec<u8>, Vec<String>) {
     (diffs, notes)
 }
 
-/// Why cycles in `cycles.csv` are not complete: a row whose `complete` is not `true`, a cycle
-/// with no row, a row for a cycle beyond `cycles`, or a file that does not read. Empty when
-/// every cycle `1..=cycles` has one complete row.
-pub fn incomplete_cycles(text: &str, cycles: u32) -> Vec<String> {
+/// What `cycles.csv` says about the cycles: why some are not complete, and how many cycles
+/// after the first followed a disconnect.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CycleCheck {
+    /// A row whose `complete` is not `true`, a cycle with no row, a row for a cycle beyond the
+    /// job's, or a file that does not read. Empty when every cycle has one complete row.
+    pub reasons: Vec<String>,
+    /// Cycles after the first whose `reconnected` is `true`.
+    pub reconnects: u32,
+}
+
+/// Reads `cycles.csv` for the job's `cycles` ([`CycleCheck`]).
+pub fn check_cycles(text: &str, cycles: u32) -> CycleCheck {
     let mut lines = text.lines();
     if lines.next().map(str::trim) != Some(CYCLES_CSV_HEADER) {
-        return vec![format!("cycles.csv: the first line is not `{CYCLES_CSV_HEADER}`")];
+        return CycleCheck { reasons: vec![format!("cycles.csv: the first line is not `{CYCLES_CSV_HEADER}`")], reconnects: 0 };
     }
     let mut seen = std::collections::BTreeSet::new();
     let mut reasons = Vec::new();
+    let mut reconnects = 0u32;
     for line in lines.filter(|l| !l.trim().is_empty()) {
-        let cells: Vec<&str> = line.splitn(10, ',').collect();
-        let (Some(cycle), Some(complete)) = (cells.first().and_then(|c| c.trim().parse::<u32>().ok()), cells.get(8)) else {
+        let cells: Vec<&str> = line.splitn(11, ',').collect();
+        let (Some(cycle), Some(reconnected), Some(complete)) = (cells.first().and_then(|c| c.trim().parse::<u32>().ok()), cells.get(8), cells.get(9))
+        else {
             reasons.push(format!("cycles.csv: a line that does not read: `{}`", line.chars().take(80).collect::<String>()));
             continue;
         };
         if cycle == 0 || cycle > cycles || !seen.insert(cycle) {
             reasons.push(format!("cycles.csv: an unexpected row for cycle {cycle}"));
-        } else if complete.trim() != "true" {
-            reasons.push(format!("cycle {cycle} is not complete: {}", cells.get(9).map_or("", |n| n.trim())));
+        } else {
+            if complete.trim() != "true" {
+                reasons.push(format!("cycle {cycle} is not complete: {}", cells.get(10).map_or("", |n| n.trim())));
+            }
+            if cycle > 1 && reconnected.trim() == "true" {
+                reconnects = reconnects.saturating_add(1);
+            }
         }
         if reasons.len() > 100 {
             break;
         }
     }
     reasons.extend((1..=cycles).filter(|c| !seen.contains(c)).take(100).map(|c| format!("cycle {c} has no row in cycles.csv")));
-    reasons
+    CycleCheck { reasons, reconnects }
 }
 
 #[cfg(any(windows, test))]
@@ -451,6 +478,11 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// Every cycle complete, one after a reconnect.
+    fn cycles_ok() -> CycleCheck {
+        CycleCheck { reasons: Vec::new(), reconnects: 1 }
+    }
+
     fn start() -> NaiveDateTime {
         NaiveDateTime::parse_from_str("12/04/2026 20:00:00.000", crate::counters::TIME_FORMAT).unwrap()
     }
@@ -480,11 +512,11 @@ mod tests {
 
     #[test]
     fn a_flat_soak_passes_and_a_leak_fails() {
-        assert!(verdict(&rows_flat(), 60, &[0, 0, 0], true).flat);
+        assert!(verdict(&rows_flat(), 60, &[0, 0, 0], &cycles_ok()).flat);
         let leaking = rows_with_private_growth_mb_per_hour(5.0);
-        let v = verdict(&leaking, 60, &[0, 0, 0], true);
+        let v = verdict(&leaking, 60, &[0, 0, 0], &cycles_ok());
         assert!(!v.flat && v.private_mb_per_hour > 4.9);
-        assert!(!verdict(&rows_flat(), 60, &[0, 3, 0], true).screenshots_identical);
+        assert!(!verdict(&rows_flat(), 60, &[0, 3, 0], &cycles_ok()).screenshots_identical);
     }
 
     #[test]
@@ -493,18 +525,18 @@ mod tests {
         for (minute, row) in growing.iter_mut().enumerate() {
             row.handles = Some(400 + u32::try_from(minute).unwrap() / 4); // 15 an hour
         }
-        let v = verdict(&growing, 60, &[0], true);
+        let v = verdict(&growing, 60, &[0], &cycles_ok());
         assert!(!v.flat && v.handles_per_hour > 14.0, "{v:?}");
         let mut gdi = rows_flat();
         gdi.last_mut().unwrap().gdi = Some(510);
-        assert_eq!(verdict(&gdi, 60, &[0], true).gdi_range, 10);
-        assert!(!verdict(&gdi, 60, &[0], true).flat);
+        assert_eq!(verdict(&gdi, 60, &[0], &cycles_ok()).gdi_range, 10);
+        assert!(!verdict(&gdi, 60, &[0], &cycles_ok()).flat);
         // A jump after the warm-up that then stays is a slope of almost nothing but a new peak.
         let mut jump = rows_flat();
         for row in jump.iter_mut().skip(7 * 60) {
             row.private_bytes = Some(300 * MIB);
         }
-        let v = verdict(&jump, 60, &[0], true);
+        let v = verdict(&jump, 60, &[0], &cycles_ok());
         assert!(!v.flat && v.private_peak_over_warmup_mb > 49.0, "{v:?}");
         // Blank cells are left out, not read as 0.
         let mut blanks = rows_flat();
@@ -512,31 +544,53 @@ mod tests {
             row.gdi = None;
             row.private_bytes = None;
         }
-        assert!(verdict(&blanks, 60, &[0], true).flat);
+        assert!(verdict(&blanks, 60, &[0], &cycles_ok()).flat);
         // Nothing after the warm-up, or no pictures, is not flat.
-        assert!(!verdict(&rows_flat(), 8 * 60, &[0], true).flat);
-        assert!(!verdict(&[], 60, &[0], true).flat);
-        assert!(!verdict(&rows_flat(), 60, &[], true).flat);
+        assert!(!verdict(&rows_flat(), 8 * 60, &[0], &cycles_ok()).flat);
+        assert!(!verdict(&[], 60, &[0], &cycles_ok()).flat);
+        assert!(!verdict(&rows_flat(), 60, &[], &cycles_ok()).flat);
         // A cycle that did not do all it should is not flat, whatever the rows say.
-        let v = verdict(&rows_flat(), 60, &[0, 0, 0], false);
+        let short = CycleCheck { reasons: vec!["cycle 2 is not complete".into()], reconnects: 1 };
+        let v = verdict(&rows_flat(), 60, &[0, 0, 0], &short);
         assert!(!v.flat && !v.cycles_complete);
+        // A soak in which the session was never seen disconnected proves nothing about reconnects.
+        let v = verdict(&rows_flat(), 60, &[0, 0, 0], &CycleCheck::default());
+        assert!(!v.flat && v.cycles_complete && v.reconnects_seen == 0);
+        // Two rows with the objects and two others with the memory are not two complete rows.
+        let split: Vec<SoakRow> = (0..4)
+            .map(|minute| SoakRow {
+                time: start() + TimeDelta::minutes(61 + minute),
+                gdi: (minute < 2).then_some(500),
+                user: (minute < 2).then_some(300),
+                handles: (minute < 2).then_some(400),
+                private_bytes: (minute >= 2).then_some(200 * MIB),
+            })
+            .chain([SoakRow { time: start(), gdi: Some(500), user: Some(300), handles: Some(400), private_bytes: Some(200 * MIB) }])
+            .collect();
+        assert!(!verdict(&split, 60, &[0], &cycles_ok()).flat);
         // A time at the end of what chrono holds leaves no warm-up end: not flat, no panic.
         let last = [SoakRow { time: NaiveDateTime::MAX, gdi: Some(1), user: Some(1), handles: Some(1), private_bytes: Some(1) }];
-        assert!(!verdict(&last, 60, &[0], true).flat);
+        assert!(!verdict(&last, 60, &[0], &cycles_ok()).flat);
     }
 
     #[test]
     fn a_cycle_short_of_notches_or_not_back_at_page_one_is_not_complete() {
-        let row = |cycle: u32, complete: &str, note: &str| format!("{cycle},p,s,0.5,300,true,true,ok,{complete},{note}\n");
+        let row =
+            |cycle: u32, reconnected: &str, complete: &str, note: &str| format!("{cycle},p,s,0.5,300,true,true,ok,{reconnected},{complete},{note}\n");
         let csv = |rows: &[String]| format!("{CYCLES_CSV_HEADER}\n{}", rows.concat());
-        assert!(incomplete_cycles(&csv(&[row(1, "true", ""), row(2, "true", "")]), 2).is_empty());
-        let reasons = incomplete_cycles(&csv(&[row(1, "true", ""), row(2, "false", "the cycle ended after 120 notches")]), 2);
-        assert_eq!(reasons, ["cycle 2 is not complete: the cycle ended after 120 notches"]);
-        assert_eq!(incomplete_cycles(&csv(&[row(1, "true", "")]), 2), ["cycle 2 has no row in cycles.csv"]);
-        assert_eq!(incomplete_cycles(&csv(&[row(1, "true", ""), row(1, "true", ""), row(2, "true", "")]), 2).len(), 1);
-        assert_eq!(incomplete_cycles(&csv(&[row(1, "true", ""), row(2, "true", ""), row(3, "true", "")]), 2).len(), 1);
-        assert!(!incomplete_cycles("cycle,planned\n1,x\n", 1).is_empty());
-        assert!(!incomplete_cycles(&csv(&["x,y\n".into()]), 1).is_empty());
+        let fine = check_cycles(&csv(&[row(1, "false", "true", ""), row(2, "true", "true", "")]), 2);
+        assert_eq!(fine, CycleCheck { reasons: vec![], reconnects: 1 });
+        // A reconnect before the first cycle is not one the pictures are compared after.
+        assert_eq!(check_cycles(&csv(&[row(1, "true", "true", ""), row(2, "false", "true", "")]), 2).reconnects, 0);
+        let short = check_cycles(&csv(&[row(1, "false", "true", ""), row(2, "true", "false", "the cycle ended after 120 notches")]), 2);
+        assert_eq!(short.reasons, ["cycle 2 is not complete: the cycle ended after 120 notches"]);
+        assert_eq!(check_cycles(&csv(&[row(1, "false", "true", "")]), 2).reasons, ["cycle 2 has no row in cycles.csv"]);
+        let twice = csv(&[row(1, "false", "true", ""), row(1, "false", "true", ""), row(2, "false", "true", "")]);
+        assert_eq!(check_cycles(&twice, 2).reasons.len(), 1);
+        let extra = csv(&[row(1, "false", "true", ""), row(2, "false", "true", ""), row(3, "false", "true", "")]);
+        assert_eq!(check_cycles(&extra, 2).reasons.len(), 1);
+        assert!(!check_cycles("cycle,planned\n1,x\n", 1).reasons.is_empty());
+        assert!(!check_cycles(&csv(&["x,y\n".into()]), 1).reasons.is_empty());
     }
 
     #[test]

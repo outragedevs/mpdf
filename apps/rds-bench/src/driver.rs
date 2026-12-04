@@ -120,7 +120,7 @@ pub fn soak(job: &Job, out: &Path) -> Result<(), String> {
     let private = PrivateDir::create(&job.id)?;
     let control = private.0.join("control.json");
     let app = launch(job, &["--control".into(), control.as_os_str().to_string_lossy().into_owned()])?;
-    let run = SoakRun { job, out, clock, app: &app, cli: control_cli, control: &control };
+    let run = SoakRun { job, out, clock, app: &app, cli: control_cli, control: &control, disconnected: std::cell::Cell::new(false) };
     let result = run.run(*cycles, *cycle_minutes);
     let closed = close(job, &app);
     copy_mpdf_log(job, out, log_start);
@@ -135,6 +135,8 @@ struct SoakRun<'a> {
     app: &'a App,
     cli: &'a Path,
     control: &'a Path,
+    /// Whether the session was seen disconnected (input refused) since the last cycle's report.
+    disconnected: std::cell::Cell<bool>,
 }
 
 /// What one cycle did, for `cycles.csv`.
@@ -146,15 +148,22 @@ struct CycleReport {
     maximized_at_capture: Option<bool>,
     /// Whether the screen capture worked; `None` when none was taken.
     screen: Option<bool>,
+    /// Whether the view moved between the first notch and the last.
+    scrolled: bool,
     /// Whether `Home` brought page 1 back.
     home: bool,
+    /// Whether the pictures were taken before the cycle's end.
+    in_time: bool,
+    /// Whether the session was seen disconnected since the cycle before.
+    reconnected: bool,
     notes: Vec<String>,
 }
 
 impl CycleReport {
-    /// All the cycle should do: every notch sent, page 1 again after `Home`, the screen captured.
+    /// All the cycle should do: every notch sent and the view moved by them, page 1 again after
+    /// `Home`, the screen captured, all before the cycle's end.
     fn complete(&self) -> bool {
-        self.notches >= soak::NOTCHES_PER_CYCLE && self.home && self.screen == Some(true)
+        self.notches >= soak::NOTCHES_PER_CYCLE && self.scrolled && self.home && self.screen == Some(true) && self.in_time
     }
 }
 
@@ -191,7 +200,7 @@ impl SoakRun<'_> {
                 out!("rds-bench soak: cycle {cycle} started scrolling {late:.0} s late");
             }
             let line = format!(
-                "{cycle},{},{},{},{},{},{},{},{},{}\n",
+                "{cycle},{},{},{},{},{},{},{},{},{},{}\n",
                 wall(planned),
                 report.scroll_start.map(wall).unwrap_or_default(),
                 late.map(|l| format!("{l:.1}")).unwrap_or_default(),
@@ -199,6 +208,7 @@ impl SoakRun<'_> {
                 report.maximized_before.map(|m| m.to_string()).unwrap_or_default(),
                 report.maximized_at_capture.map(|m| m.to_string()).unwrap_or_default(),
                 report.screen.map(|ok| if ok { "ok" } else { "failed" }).unwrap_or_default(),
+                report.reconnected,
                 report.complete(),
                 // One cell: commas and line ends in a note would start new ones.
                 report.notes.join("; ").replace([',', '\n', '\r'], " "),
@@ -219,6 +229,10 @@ impl SoakRun<'_> {
             if !hwnd.IsWindow() || !self.app.pids().is_ok_and(|pids| pids.contains(&pid)) {
                 return Err(format!("the app's window or its process (pid {pid}) went away in cycle {cycle}"));
             }
+            // Between cycles too: the disconnect the next cycle's pictures follow happens here.
+            if !input_reaches_session() {
+                self.disconnected.set(true);
+            }
             let left = until.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 return Ok(());
@@ -237,15 +251,19 @@ impl SoakRun<'_> {
             maximized_before: None,
             maximized_at_capture: None,
             screen: None,
+            scrolled: false,
             home: false,
+            in_time: false,
+            reconnected: false,
             notes: Vec::new(),
         };
-        if !wait_connected(end) {
+        if !self.wait_connected(end) {
             report.notes.push("the session was not connected during the cycle".into());
             return Ok(report);
         }
         report.maximized_before = Some(hwnd.IsZoomed());
         maximize(hwnd);
+        let before = ui_state(self.cli, self.control, self.out, &format!("scroll-{cycle}-before.json"))?;
         report.scroll_start = Some(Instant::now());
         let interval = Duration::from_secs(1) / soak::NOTCHES_PER_SECOND;
         // `None` until the window has been clicked into, again after each disconnect: when
@@ -261,8 +279,9 @@ impl SoakRun<'_> {
                 None => match click_centre(hwnd) {
                     Ok(point) => *paced.insert((Instant::now(), report.notches, point)),
                     Err(why) if !input_reaches_session() => {
+                        self.disconnected.set(true);
                         report.notes.push(format!("disconnected before notch {} ({why})", report.notches));
-                        if !wait_connected(end) {
+                        if !self.wait_connected(end) {
                             break;
                         }
                         continue;
@@ -281,25 +300,34 @@ impl SoakRun<'_> {
             if let Err(why) = target {
                 report.notes.push(format!("clicked into the window again before notch {} ({why})", report.notches));
                 paced = None;
-                if !wait_connected(end) {
+                if !self.wait_connected(end) {
                     break;
                 }
                 continue;
             }
-            match send_notch(false) {
+            match send_notch(false, NOTCH) {
                 Ok(()) => report.notches += 1,
                 Err(why) => {
                     report.notes.push(format!("input stopped after notch {} ({why})", report.notches));
+                    self.disconnected.set(true);
                     paced = None;
-                    if !wait_connected(end) {
+                    if !self.wait_connected(end) {
                         break;
                     }
                 }
             }
         }
-        if !wait_connected(end) {
+        if !self.wait_connected(end) {
             report.notes.push("the session was not connected for the pictures".into());
             return Ok(report);
+        }
+        // The notches must have moved the view, or the cycle drew nothing new: the cursor over a
+        // side panel, or a document that fits the window.
+        let after = ui_state(self.cli, self.control, self.out, &format!("scroll-{cycle}-after.json"))?;
+        match tags::progress_verdict(&before, &after) {
+            None => report.scrolled = true,
+            Some(why) if why.starts_with("modal") => return Err(format!("cycle {cycle}: {why}")),
+            Some(why) => report.notes.push(why),
         }
         let control = self.control.as_os_str().to_string_lossy().into_owned();
         run_cli(self.cli, &["ui", "--control", &control, "key", "key=Home"])?;
@@ -321,7 +349,7 @@ impl SoakRun<'_> {
         // reconnect. A capture that fails leaves no picture, so the cycle's pixels count as not
         // shown to match, never as matching.
         let screen = self.out.join(soak::picture_name("screen", cycle));
-        let captured = if wait_connected(end) {
+        let captured = if self.wait_connected(end) {
             report.maximized_at_capture = Some(hwnd.IsZoomed());
             capture_screen(hwnd, &screen).and_then(|()| soak::capture_size_matches(&png, &screen))
         } else {
@@ -336,7 +364,21 @@ impl SoakRun<'_> {
             }
             report.notes.push(format!("screen capture failed: {why}"));
         }
+        // A cycle whose pictures ran past its end took time from the next one.
+        report.in_time = Instant::now() <= end;
+        if !report.in_time {
+            report.notes.push("the pictures were taken after the cycle's end".into());
+        }
+        report.reconnected = self.disconnected.replace(false);
         Ok(report)
+    }
+
+    /// [`wait_connected`], noting a disconnect it had to wait out.
+    fn wait_connected(&self, end: Instant) -> bool {
+        if !input_reaches_session() {
+            self.disconnected.set(true);
+        }
+        wait_connected(end)
     }
 }
 
@@ -653,7 +695,7 @@ fn scroll_app(job: &Job, out: &Path, clock: &Clock, app: &App, launched: Instant
             stopped = Some((Instant::now(), format!("stopped before notch {index} of {}: {why}", offsets.len())));
             break;
         }
-        send_notch(ctrl)?;
+        send_notch(ctrl, tags::notch_delta(index, ctrl))?;
         let actual = Instant::now();
         let late = actual.saturating_duration_since(planned).as_secs_f64() * 1000.0;
         wheel.push_str(&format!("{index},{},{},{late:.1}\n", fmt(wall(planned)), fmt(wall(actual))));
@@ -764,12 +806,12 @@ fn send(input: w::HwKbMouse) -> Result<(), String> {
     w::SendInput(&[input]).map(|_| ()).map_err(|e| format!("SendInput: {e} (is the agent running in an unlocked session?)"))
 }
 
-/// One wheel notch down; with `ctrl`, Ctrl is pressed before it and released after it in the
-/// same `SendInput` call, which Windows inserts into the input stream without other input in
-/// between, so Ctrl is never left down.
-fn send_notch(ctrl: bool) -> Result<(), String> {
+/// One wheel notch of `delta` (`-120` is one down); with `ctrl`, Ctrl is pressed before it and
+/// released after it in the same `SendInput` call, which Windows inserts into the input stream
+/// without other input in between, so Ctrl is never left down.
+fn send_notch(ctrl: bool, delta: i32) -> Result<(), String> {
     let key = |flags| w::HwKbMouse::Kb(w::KEYBDINPUT { wVk: co::VK::CONTROL, dwFlags: flags, ..Default::default() });
-    let wheel = w::HwKbMouse::Mouse(w::MOUSEINPUT { mouseData: NOTCH.cast_unsigned(), dwFlags: co::MOUSEEVENTF::WHEEL, ..Default::default() });
+    let wheel = w::HwKbMouse::Mouse(w::MOUSEINPUT { mouseData: delta.cast_unsigned(), dwFlags: co::MOUSEEVENTF::WHEEL, ..Default::default() });
     let inputs = if ctrl { vec![key(co::KEYEVENTF::NoValue), wheel, key(co::KEYEVENTF::KEYUP)] } else { vec![wheel] };
     let sent = w::SendInput(&inputs).map_err(|e| format!("SendInput: {e} (is the agent running in an unlocked session?)"))?;
     if usize::try_from(sent).ok() != Some(inputs.len()) {

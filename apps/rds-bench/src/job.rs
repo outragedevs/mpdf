@@ -89,9 +89,14 @@ pub fn check_soak(cycles: u32, cycle_minutes: u32) -> Result<(), String> {
 }
 
 /// Checks a job's `modifiers` and `affinity`; `enqueue` and the agent both refuse what fails.
-pub fn check_options(modifiers: &[String], affinity: Option<u32>) -> Result<(), String> {
+/// Only a scroll job holds keys: the others never send them, so their fingerprint would claim a
+/// zoom run that did not happen.
+pub fn check_options(kind: &JobKind, modifiers: &[String], affinity: Option<u32>) -> Result<(), String> {
     if let Some(bad) = modifiers.iter().find(|m| !MODIFIERS.contains(&m.as_str())) {
         return Err(format!("the modifier `{bad}` is not one a job may hold; only {}", MODIFIERS.join(", ")));
+    }
+    if !modifiers.is_empty() && !matches!(kind, JobKind::Scroll { .. }) {
+        return Err("only a scroll job may hold keys (`--modifiers`)".into());
     }
     match affinity {
         Some(n) if !(1..=MAX_AFFINITY).contains(&n) => Err(format!("the affinity names {n} processors; it takes 1 to {MAX_AFFINITY}")),
@@ -132,7 +137,7 @@ pub fn parse_job(text: &str) -> Result<Job, String> {
     if !valid_id(&job.id) {
         return Err(format!("the id `{}` may hold only letters, digits, `-`, `_` and `.`", job.id));
     }
-    check_options(&job.modifiers, job.affinity)?;
+    check_options(&job.kind, &job.modifiers, job.affinity)?;
     if let JobKind::Soak { cycles, cycle_minutes, .. } = job.kind {
         check_soak(cycles, cycle_minutes)?;
     }
@@ -215,7 +220,13 @@ mod tests {
         assert!(parse_job(&text(&Job { modifiers: vec!["alt".into()], ..sample() })).unwrap_err().contains("ctrl"));
         assert!(parse_job(&text(&Job { affinity: Some(0), ..sample() })).unwrap_err().contains("1 to 64"));
         assert!(parse_job(&text(&Job { affinity: Some(65), ..sample() })).unwrap_err().contains("1 to 64"));
-        assert!(parse_job(&text(&Job { modifiers: vec!["ctrl".into()], affinity: Some(1), ..sample() })).is_ok());
+        assert!(
+            parse_job(&text(&Job { modifiers: vec!["ctrl".into()], affinity: Some(1), kind: JobKind::Scroll { control_cli: None }, ..sample() }))
+                .is_ok()
+        );
+        // A soak or screenshot job never sends the keys: refused.
+        let soak = JobKind::Soak { control_cli: "cli".into(), cycles: 2, cycle_minutes: 4 };
+        assert!(parse_job(&text(&Job { modifiers: vec!["ctrl".into()], kind: soak, ..sample() })).unwrap_err().contains("scroll"));
         // A job without these options is written as before them, and such a file still reads.
         let old = text(&sample());
         assert!(!old.contains("modifiers") && !old.contains("affinity"), "{old}");

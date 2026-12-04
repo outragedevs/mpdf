@@ -271,7 +271,8 @@ fn job_from(options: &Options) -> Result<Job, Failure> {
             text.parse::<u32>().map_err(|_| usage(format!("`--affinity` takes a number of processors, 1 to {}, got `{text}`", job::MAX_AFFINITY)))?,
         ),
     };
-    job::check_options(&modifiers, affinity).map_err(usage)?;
+    let kind = kind_from(options)?;
+    job::check_options(&kind, &modifiers, affinity).map_err(usage)?;
     Ok(Job {
         id,
         app,
@@ -281,7 +282,7 @@ fn job_from(options: &Options) -> Result<Job, Failure> {
         pdf: PathBuf::from(options.required("pdf")?),
         client: options.required("client")?.to_owned(),
         plan: Plan::default(),
-        kind: kind_from(options)?,
+        kind,
         force_close: match options.one("close")? {
             None | Some("polite") => false,
             Some("force") => true,
@@ -415,25 +416,28 @@ fn soak_summary(args: &[String]) -> Result<(), Failure> {
     };
     // The run folder is not trusted: its cycle count sizes the picture comparison.
     job::check_soak(cycles, cycle_minutes).map_err(|why| Failure { code: 1, message: format!("{}: {why}", dir.join("job.json").display()) })?;
-    let csv_path = dir.join("soak.csv");
-    let rows = soak::parse_soak_csv(&read_text(&csv_path, counters::MAX_CSV_BYTES)?)
-        .map_err(|e| Failure { code: 1, message: format!("{}: {e}", csv_path.display()) })?;
-    let (diffs, mut notes) = soak::picture_diffs(dir, cycles);
-    let cycles_path = dir.join("cycles.csv");
-    let incomplete = soak::incomplete_cycles(&read_text(&cycles_path, counters::MAX_CSV_BYTES)?, cycles);
-    let cycles_complete = incomplete.is_empty();
-    notes.extend(incomplete);
-    for note in &notes {
-        err!("rds-bench: {note}");
-    }
-    let verdict = soak::verdict(&rows, warmup, &diffs, cycles_complete);
-    let text = serde_json::to_string_pretty(&verdict).map_err(|e| Failure { code: 1, message: format!("verdict: {e}") })?;
-    out!("{text}");
+    // A soak that failed says why, also when it failed before it wrote its rows.
     let error_path = dir.join("error.txt");
     if error_path.exists() {
         let why = read_text(&error_path, MAX_JSON_BYTES)?;
         return Err(Failure { code: 1, message: format!("the soak failed: {}", why.trim()) });
     }
+    let csv_path = dir.join("soak.csv");
+    let rows = soak::parse_soak_csv(&read_text(&csv_path, counters::MAX_CSV_BYTES)?)
+        .map_err(|e| Failure { code: 1, message: format!("{}: {e}", csv_path.display()) })?;
+    let (diffs, mut notes) = soak::picture_diffs(dir, cycles);
+    let cycles_path = dir.join("cycles.csv");
+    let checked = soak::check_cycles(&read_text(&cycles_path, counters::MAX_CSV_BYTES)?, cycles);
+    notes.extend(checked.reasons.iter().cloned());
+    if checked.reconnects == 0 {
+        notes.push("no cycle after the first followed a disconnect, so no picture after a reconnect was checked".into());
+    }
+    for note in &notes {
+        err!("rds-bench: {note}");
+    }
+    let verdict = soak::verdict(&rows, warmup, &diffs, &checked);
+    let text = serde_json::to_string_pretty(&verdict).map_err(|e| Failure { code: 1, message: format!("verdict: {e}") })?;
+    out!("{text}");
     if !verdict.flat {
         return Err(Failure { code: 1, message: "the soak is not flat".into() });
     }
@@ -852,6 +856,7 @@ mod tests {
         let plain = job(&[]).unwrap();
         assert_eq!((plain.modifiers, plain.affinity), (Vec::<String>::new(), None));
         // A scroll job may name the CLI it asks for mPDF's state with.
+        assert!(job(&["--modifiers", "ctrl", "--kind", "soak", "--control-cli", "c", "--cycles", "2", "--cycle-minutes", "4"]).is_err());
         let checked = job(&["--control-cli", "C:/b/mpdf-cli.exe"]).unwrap();
         assert_eq!(checked.kind, JobKind::Scroll { control_cli: Some(PathBuf::from("C:/b/mpdf-cli.exe")) });
     }
@@ -916,7 +921,7 @@ mod tests {
         std::fs::write(dir.join("soak.csv"), csv).unwrap();
         let mut cycles = format!("{}\n", soak::CYCLES_CSV_HEADER);
         for cycle in 1..=3 {
-            cycles.push_str(&format!("{cycle},p,s,0.5,300,true,true,ok,true,\n"));
+            cycles.push_str(&format!("{cycle},p,s,0.5,300,true,true,ok,{},true,\n", cycle > 1));
         }
         std::fs::write(dir.join("cycles.csv"), cycles).unwrap();
         for kind in soak::PICTURES {
@@ -943,7 +948,11 @@ mod tests {
         write_png(&dir.join(soak::picture_name("cycle", 2)), &[7; 16]);
         // A cycle that ended short of its notches fails the soak.
         let cycles = std::fs::read_to_string(dir.join("cycles.csv")).unwrap();
-        std::fs::write(dir.join("cycles.csv"), cycles.replace("2,p,s,0.5,300,true,true,ok,true,", "2,p,s,0.5,120,true,true,ok,false,ended")).unwrap();
+        std::fs::write(
+            dir.join("cycles.csv"),
+            cycles.replace("2,p,s,0.5,300,true,true,ok,true,true,", "2,p,s,0.5,120,true,true,ok,true,false,ended"),
+        )
+        .unwrap();
         assert!(matches!(run(&strings(&["soak-summary", at])), Err(Failure { code: 1, ref message }) if message.contains("not flat")));
         std::fs::write(dir.join("cycles.csv"), cycles).unwrap();
         // A screen that shows the same thing in every cycle, but not what mPDF drew, fails it.
@@ -958,6 +967,10 @@ mod tests {
         // A soak that failed fails whatever its rows say.
         std::fs::write(dir.join("error.txt"), "the app went away in cycle 2\n").unwrap();
         assert!(matches!(run(&strings(&["soak-summary", at])), Err(Failure { code: 1, ref message }) if message.contains("went away")));
+        // Also when it failed before writing its rows: the reason, not the missing file.
+        std::fs::rename(dir.join("soak.csv"), dir.join("soak.bak")).unwrap();
+        assert!(matches!(run(&strings(&["soak-summary", at])), Err(Failure { code: 1, ref message }) if message.contains("went away")));
+        std::fs::rename(dir.join("soak.bak"), dir.join("soak.csv")).unwrap();
         std::fs::remove_file(dir.join("error.txt")).unwrap();
         // A hostile job.json cannot make it compare billions of pictures.
         let job = std::fs::read_to_string(dir.join("job.json")).unwrap();

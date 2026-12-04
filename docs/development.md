@@ -237,7 +237,8 @@ counter names, so it measures only on an English Windows installation; a run els
 with that reason.
 
 `--modifiers ctrl` holds Ctrl down around each notch, in the same `SendInput` call, so the run
-zooms instead of scrolling; no other key is accepted. `--affinity N` limits the run's job object
+zooms instead of scrolling, ten notches in and then ten out, again and again, so the zoom never
+stops at mPDF's smallest or largest; no other key is accepted, and only a scroll job holds one. `--affinity N` limits the run's job object
 to the first N logical processors (1 to 64), from before the app starts, for one-processor runs;
 a machine with fewer processors refuses it. Both are part of the fingerprint, so such runs do not
 compare with plain ones.
@@ -269,7 +270,11 @@ the window's client area from the session's screen with PowerShell's
 `Graphics.CopyFromScreen` (winsafe reads pixels back only through an `unsafe` call). A capture
 that fails or takes over 30 s leaves no picture and is noted in `cycles.csv`, and so does a
 capture whose size is not that of mPDF's buffer. The agent declares itself DPI aware, so window
-rectangles and the capture agree in pixels at any display scaling. A dialog in mPDF,
+rectangles and the capture agree in pixels at any display scaling. `ui state` before the first
+notch and after the last shows whether the view moved. A cycle is `complete` in `cycles.csv`
+when it sent every notch, the view moved, `Home` brought page 1 back and the screen was
+captured, all before the cycle's end; `reconnected` says whether the session was seen
+disconnected (input refused, probed once a second) since the cycle before. A dialog in mPDF,
 or the app's window or process going away, ends the soak with `error.txt`. Every minute a row of
 `soak.csv` sums GDI and USER objects, handles and private bytes over the job's processes (blank
 when one could not be read); a row that cannot be written ends the soak at once.
@@ -292,7 +297,7 @@ Every external tool the agent runs (`cmd`, `wevtutil`, `reg`, `qwinsta`, `taskli
 | `mpdf.log` | what mPDF wrote to its diagnostics log during the run, for mPDF jobs: from the Desktop, or where mPDF puts it when the Desktop cannot be written |
 | `state.json`, `screen.png` | screenshot jobs |
 | `state-before.json`, `state-after.json` | scroll jobs with `--control-cli` |
-| `soak.csv`, `cycles.csv`, `state-<n>.json`, `cycle-<n>.png`, `screen-<n>.png` | soak jobs: resources every minute, each cycle's start, notches, whether the window was still maximised at its start and at the capture, whether the capture worked, and its state, buffer and screen pictures |
+| `soak.csv`, `cycles.csv`, `scroll-<n>-before.json`, `scroll-<n>-after.json`, `state-<n>.json`, `cycle-<n>.png`, `screen-<n>.png` | soak jobs: resources every minute, each cycle's start, notches, whether the window was still maximised at its start and at the capture, whether the capture worked, whether a disconnect came before it and whether it was complete, its state around the notches and after `Home`, and its buffer and screen pictures |
 | `error.txt` | why a run failed |
 
 The folder is called `<id>.partial` while the run is under way and gets its name once the app is
@@ -335,7 +340,8 @@ screen picture to its own cycle's buffer (`png-diff` max 0), and whether every c
 needs GDI and USER ranges of at most 2, at most 10 handles and 2 MiB an hour, a peak at most
 32 MiB over the warm-up's, every picture checked and identical (a missing picture, from a
 failed capture or a cycle that was never connected, is unknown and fails it) and every cycle
-complete. It exits 1 unless the soak is flat, and also when the run has an `error.txt`.
+complete, and at least one cycle after the first must have followed a disconnect (a soak whose
+disconnect loop never ran checked no picture after a reconnect). It exits 1 unless the soak is flat, and also when the run has an `error.txt`.
 
 **What the server sends.** Connected with FreeRDP at `/log-level:TRACE`, `rds-bench gfx-log
 FILE` counts the graphics messages in the client's log: copies within the screen
