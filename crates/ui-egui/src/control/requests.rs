@@ -174,8 +174,9 @@ impl Control {
             }
             events
         };
-        let mut frames = vec![held(vec![egui::Event::PointerMoved(pos), event()])];
-        frames.extend((1..steps).map(|_| held(vec![event()])));
+        // Every step puts the pointer over the point first: the real pointer may move between
+        // frames, and a notch must land where it was asked to.
+        let mut frames: Vec<Vec<egui::Event>> = (0..steps).map(|_| held(vec![egui::Event::PointerMoved(pos), event()])).collect();
         if modifiers != egui::Modifiers::NONE {
             frames.push(vec![egui::Event::ModifiersChanged(egui::Modifiers::NONE)]);
         }

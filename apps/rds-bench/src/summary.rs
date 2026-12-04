@@ -42,9 +42,15 @@ pub const MIN_PHASE_COVERAGE: f64 = 0.8;
 /// Why `rows` (one counter, a value per sample) do not cover the phase from `start` to `end`, if
 /// they don't: a median of a few values would pass the repeatability gate without measuring the
 /// run. Only rows with a value count.
-fn uncovered(samples: &Samples, rows: &[Option<f64>], (start, end): (NaiveDateTime, NaiveDateTime), label: &str) -> Option<String> {
+fn uncovered(samples: &Samples, rows: &[Option<f64>], phase: (NaiveDateTime, NaiveDateTime), label: &str) -> Option<String> {
+    let valued = samples.times.iter().zip(rows).filter(|(_, v)| v.is_some_and(f64::is_finite)).map(|(t, _)| *t);
+    uncovered_times(valued, phase, label)
+}
+
+/// [`uncovered`] for the times that have a value.
+fn uncovered_times(times: impl Iterator<Item = NaiveDateTime>, (start, end): (NaiveDateTime, NaiveDateTime), label: &str) -> Option<String> {
     let seconds = (end - start).num_milliseconds() as f64 / 1000.0;
-    let have = samples.times.iter().zip(rows).filter(|(t, v)| start <= **t && **t < end && v.is_some_and(f64::is_finite)).count();
+    let have = times.filter(|t| start <= *t && *t < end).count();
     let need = (seconds * MIN_PHASE_COVERAGE).ceil();
     ((have as f64) < need).then(|| format!("{label} has {have} values in the {seconds:.0} s phase; at least {need:.0} needed"))
 }
@@ -67,42 +73,108 @@ mod local_time {
     }
 }
 
-/// One reading of the app's GDI and USER objects (`GetGuiResources`), a row of `gdi.csv`; a
-/// count that could not be read is `None` (a blank cell), never 0.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct GdiSample {
+/// One reading of the run's job (every process the agent started for it and every process they
+/// started), a row of `job.csv`: the CPU time the job's processes have used so far, ended ones
+/// included, the processes in it, and their GDI and USER objects (`GetGuiResources`) summed. A
+/// value that could not be read is `None` (a blank cell), never 0.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JobSample {
     pub time: NaiveDateTime,
+    /// User and kernel time of the job, in milliseconds since it was created.
+    pub cpu_ms: Option<u64>,
     pub gdi: Option<u32>,
     pub user: Option<u32>,
+    /// The job's processes at this reading.
+    pub pids: Vec<u32>,
 }
 
-/// The header of `gdi.csv`; each row is a time in [`TIME_FORMAT`] and the two counts, blank
-/// when a reading failed.
-pub const GDI_CSV_HEADER: &str = "time,gdi,user";
+/// The header of `job.csv`; each row is a time in [`TIME_FORMAT`], the job's CPU milliseconds,
+/// the GDI and USER counts (blank when a reading failed) and the pids, separated by spaces.
+pub const JOB_CSV_HEADER: &str = "time,cpu_ms,gdi,user,pids";
 
-/// Parses `gdi.csv`. A row that does not read is an error naming its line.
-pub fn parse_gdi_csv(text: &str) -> Result<Vec<GdiSample>, String> {
-    let count = |cell: &str| match cell.trim() {
-        "" => Ok(None),
-        n => n.parse().map(Some).map_err(|_| ()),
-    };
+/// How far before its first and after its last reading in `job.csv` a process counts as the
+/// job's in typeperf's rows: the job is read once a second, and typeperf samples on its own
+/// second.
+const MEMBER_SLACK_MS: i64 = 1_500;
+
+/// Parses `job.csv`. A row that does not read is an error naming its line.
+pub fn parse_job_csv(text: &str) -> Result<Vec<JobSample>, String> {
+    fn count<T: std::str::FromStr>(cell: &str) -> Result<Option<T>, ()> {
+        match cell.trim() {
+            "" => Ok(None),
+            n => n.parse().map(Some).map_err(|_| ()),
+        }
+    }
     let mut lines = text.lines().enumerate().filter(|(_, l)| !l.trim().is_empty());
     match lines.next() {
-        Some((_, header)) if header.trim() == GDI_CSV_HEADER => {}
-        _ => return Err(format!("gdi.csv: the first line should be `{GDI_CSV_HEADER}`")),
+        Some((_, header)) if header.trim() == JOB_CSV_HEADER => {}
+        _ => return Err(format!("job.csv: the first line should be `{JOB_CSV_HEADER}`")),
     }
     lines
         .map(|(index, line)| {
-            let bad = || format!("gdi.csv line {}: expected `time,gdi,user`, got `{line}`", index + 1);
+            let bad = || format!("job.csv line {}: expected `{JOB_CSV_HEADER}`, got `{line}`", index + 1);
             let mut cells = line.trim().split(',');
-            let (Some(time), Some(gdi), Some(user), None) = (cells.next(), cells.next(), cells.next(), cells.next()) else {
+            let (Some(time), Some(cpu), Some(gdi), Some(user), Some(pids), None) =
+                (cells.next(), cells.next(), cells.next(), cells.next(), cells.next(), cells.next())
+            else {
                 return Err(bad());
             };
-            Ok(GdiSample {
+            Ok(JobSample {
                 time: NaiveDateTime::parse_from_str(time.trim(), TIME_FORMAT).map_err(|_| bad())?,
+                cpu_ms: count(cpu).map_err(|()| bad())?,
                 gdi: count(gdi).map_err(|()| bad())?,
                 user: count(user).map_err(|()| bad())?,
+                pids: pids.split_whitespace().map(str::parse).collect::<Result<_, _>>().map_err(|_| bad())?,
             })
+        })
+        .collect()
+}
+
+/// The app's processes: each pid of the job with the first and last reading that listed it.
+/// typeperf rows count for a pid only around that span, so a pid Windows gives to another
+/// process after the app's ended is not counted for the app.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Members(Vec<(u32, NaiveDateTime, NaiveDateTime)>);
+
+impl Members {
+    pub fn from_samples(samples: &[JobSample]) -> Self {
+        let mut spans: Vec<(u32, NaiveDateTime, NaiveDateTime)> = Vec::new();
+        for sample in samples {
+            for pid in &sample.pids {
+                match spans.iter_mut().find(|(p, ..)| p == pid) {
+                    Some((_, first, last)) => {
+                        *first = (*first).min(sample.time);
+                        *last = (*last).max(sample.time);
+                    }
+                    None => spans.push((*pid, sample.time, sample.time)),
+                }
+            }
+        }
+        Self(spans)
+    }
+
+    /// Whether `pid` was the app's at the time of a typeperf row.
+    fn contains(&self, pid: u32, at: NaiveDateTime) -> bool {
+        let slack = chrono::TimeDelta::milliseconds(MEMBER_SLACK_MS);
+        self.0.iter().any(|(p, first, last)| *p == pid && *first - slack <= at && at <= *last + slack)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+/// The job's CPU in percent of one core over each interval between two readings, at the
+/// interval's end. A reading without CPU time, or an interval that does not move forward, gives
+/// none.
+fn job_cpu(samples: &[JobSample]) -> Vec<(NaiveDateTime, f64)> {
+    samples
+        .windows(2)
+        .filter_map(|pair| {
+            let [a, b] = pair else { return None };
+            let (from, to) = (a.cpu_ms?, b.cpu_ms?);
+            let wall = (b.time - a.time).num_milliseconds();
+            (wall > 0 && to >= from).then(|| (b.time, (to - from) as f64 / wall as f64 * 100.0))
         })
         .collect()
 }
@@ -110,9 +182,15 @@ pub fn parse_gdi_csv(text: &str) -> Result<Vec<GdiSample>, String> {
 /// One run's numbers. CPU is in percent of one core (100 = one core busy).
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct RunSummary {
-    /// The app's processes during the scroll phase, median.
+    /// The run (`run.json`): its id and the setup it measured; `None` for a run recorded before
+    /// the agent wrote it.
+    #[serde(default)]
+    pub run_id: Option<String>,
+    #[serde(default)]
+    pub fingerprint: Option<crate::identity::Fingerprint>,
+    /// The app's job during the scroll phase, median of its per-second CPU.
     pub scroll_cpu_core_pct: Option<f64>,
-    /// The app's processes during the idle phase, median.
+    /// The app's job during the idle phase, median.
     pub idle_cpu_core_pct: Option<f64>,
     /// Frames the server sent per second during the scroll phase, median.
     pub output_fps: Option<f64>,
@@ -124,7 +202,8 @@ pub struct RunSummary {
     pub dwm_cpu_core_pct: Option<f64>,
     /// 95th percentile (nearest rank) of the app's per-process Max Input Delay over the scroll phase.
     pub input_delay_p95_ms: Option<f64>,
-    /// GDI objects at the first and last reading of the measured part (scroll and idle).
+    /// GDI objects of the job's processes at the first and last reading of the measured part
+    /// (scroll and idle).
     pub gdi_first: Option<f64>,
     pub gdi_last: Option<f64>,
     /// Handles of the app's processes at the first and last sample of the measured part.
@@ -148,9 +227,6 @@ pub struct Session {
     /// The session's window station name (`RDP-Tcp#1`); its RemoteFX counters are the instance
     /// of the same name with a space for the `#` (`RDP-Tcp 1`).
     pub name: Option<String>,
-    /// The app's processes in the session (`pids.json`). Without them the app's counters are
-    /// picked by process name, which also counts the same app in another session.
-    pub app_pids: Option<Vec<u32>>,
 }
 
 impl Session {
@@ -160,36 +236,27 @@ impl Session {
     }
 }
 
-/// Works out a run's numbers from its counters, phases and GDI readings.
-pub fn summarize(samples: &Samples, phases: &Phases, process_names: &[String], session: &Session, gdi: &[GdiSample]) -> RunSummary {
+/// Works out a run's numbers from its counters, phases and job readings (`job.csv`). The app is
+/// the run's job: its CPU comes from the job's own accounting, its GDI and USER objects from the
+/// readings, and its Process counters are the rows of the job's pids. `label` names the app in
+/// messages.
+pub fn summarize(samples: &Samples, phases: &Phases, label: &str, session: &Session, job: &[JobSample]) -> RunSummary {
     let mut missing = Vec::new();
-    if session.app_pids.is_none() {
-        missing.push("app_pids (pids.json): the app's counters are picked by process name".into());
-    }
-    let app_label = process_label(process_names);
-    // A Process counter of the app, row by row: by the recorded pids (each row's `ID Process`
-    // decides, since Windows renumbers `name#N` instances when processes come and go), else by
-    // process name.
-    let app_rows = |counter: &str, missing: &mut Vec<String>| match &session.app_pids {
-        Some(pids) => per_row_by_pid(samples, counter, pids, &app_label, missing),
-        None => {
-            let by_name = |p: &CounterPath<'_>| p.instance.is_some_and(|i| process_matches(i, process_names));
-            per_row_sum(samples, names::PROCESS, counter, &by_name, &app_label, missing)
-        }
-    };
-    let app_cpu = app_rows(names::PROCESSOR_TIME, &mut missing);
-    // The metrics the summary is judged by must have values through their phase.
     let mut short = Vec::new();
-    if app_cpu.is_none() {
-        short.push(format!("{app_label} CPU has no values"));
+    let members = Members::from_samples(job);
+    if job.is_empty() {
+        missing.push("the app's job (job.csv)".into());
     }
-    if let Some(rows) = &app_cpu {
-        let label = format!("{app_label} CPU");
-        short.extend(uncovered(samples, rows, (phases.scroll_start, phases.scroll_end), &format!("{label} while scrolling")));
-        short.extend(uncovered(samples, rows, (phases.scroll_end, phases.idle_end), &format!("{label} while idle")));
-    }
-    let scroll_cpu_core_pct = app_cpu.as_ref().and_then(|rows| median_in(samples, rows, |t| phases.scroll(t)));
-    let idle_cpu_core_pct = app_cpu.as_ref().and_then(|rows| median_in(samples, rows, |t| phases.idle(t)));
+    let app_rows = |counter: &str, missing: &mut Vec<String>| per_row_by_pid(samples, counter, &|pid, at| members.contains(pid, at), label, missing);
+
+    // The job counts every process in it, those that ended included, from its own accounting.
+    let cpu = job_cpu(job);
+    let cpu_label = format!("{label} CPU (job.csv)");
+    short.extend(uncovered_times(cpu.iter().map(|(t, _)| *t), (phases.scroll_start, phases.scroll_end), &format!("{cpu_label} while scrolling")));
+    short.extend(uncovered_times(cpu.iter().map(|(t, _)| *t), (phases.scroll_end, phases.idle_end), &format!("{cpu_label} while idle")));
+    let cpu_in = |keep: &dyn Fn(NaiveDateTime) -> bool| median(&cpu.iter().filter(|(t, _)| keep(*t)).map(|(_, v)| *v).collect::<Vec<_>>());
+    let scroll_cpu_core_pct = cpu_in(&|t| phases.scroll(t));
+    let idle_cpu_core_pct = cpu_in(&|t| phases.idle(t));
 
     let mstsc = |p: &CounterPath<'_>| p.instance.is_some_and(|i| base_name(i).eq_ignore_ascii_case(names::MSTSC));
     let client_cpu_core_pct = per_row_sum(samples, names::PROCESS, names::PROCESSOR_TIME, &mstsc, names::MSTSC, &mut missing)
@@ -200,7 +267,7 @@ pub fn summarize(samples: &Samples, phases: &Phases, process_names: &[String], s
             missing.push("session_dwm_pid (tags.json)".into());
             None
         }
-        Some(pid) => per_row_by_pid(samples, names::PROCESSOR_TIME, &[pid], &format!("dwm, pid {pid}"), &mut missing)
+        Some(pid) => per_row_by_pid(samples, names::PROCESSOR_TIME, &|p, _| p == pid, &format!("dwm, pid {pid}"), &mut missing)
             .and_then(|rows| median_in(samples, &rows, |t| phases.scroll(t))),
     };
 
@@ -213,20 +280,38 @@ pub fn summarize(samples: &Samples, phases: &Phases, process_names: &[String], s
         }
     };
 
+    // The slowest of the app's processes in each row, as that is what a person waits for; a
+    // column counts in a row only while its pid is the job's.
     let input_delay_p95_ms = {
-        let delay_app = |p: &CounterPath<'_>| {
-            p.instance.is_some_and(|i| match &session.app_pids {
-                Some(pids) => input_delay_pid(i).is_some_and(|pid| pids.contains(&pid)),
-                None => input_delay_matches(i, process_names),
+        let columns: Vec<(u32, &[Option<f64>])> = samples
+            .columns
+            .iter()
+            .filter_map(|c| {
+                let p = split_path(&c.path)?;
+                if p.object != names::INPUT_DELAY_PER_PROCESS || p.counter != names::MAX_INPUT_DELAY {
+                    return None;
+                }
+                Some((input_delay_pid(p.instance?)?, c.values.as_slice()))
             })
-        };
-        per_row(samples, names::INPUT_DELAY_PER_PROCESS, names::MAX_INPUT_DELAY, &delay_app, &app_label, &mut missing, f64::max).and_then(|rows| {
-            let values: Vec<f64> = in_phase(samples, &rows, |t| phases.scroll(t));
-            p95(&values)
-        })
+            .collect();
+        if columns.is_empty() {
+            missing.push(format!("\\{}({label})\\{}", names::INPUT_DELAY_PER_PROCESS, names::MAX_INPUT_DELAY));
+            None
+        } else {
+            let rows: Vec<f64> = samples
+                .times
+                .iter()
+                .enumerate()
+                .filter(|(_, t)| phases.scroll(**t))
+                .filter_map(|(row, t)| {
+                    columns.iter().filter(|(pid, _)| members.contains(*pid, *t)).filter_map(|(_, v)| v.get(row).copied().flatten()).reduce(f64::max)
+                })
+                .collect();
+            p95(&rows)
+        }
     };
 
-    let handles = app_rows(names::HANDLE_COUNT, &mut missing);
+    let handles = if members.is_empty() { None } else { app_rows(names::HANDLE_COUNT, &mut missing) };
     let (handles_first, handles_last) = match handles {
         Some(rows) => {
             let values = in_phase(samples, &rows, |t| phases.measured(t));
@@ -235,9 +320,9 @@ pub fn summarize(samples: &Samples, phases: &Phases, process_names: &[String], s
         None => (None, None),
     };
 
-    let measured_gdi: Vec<f64> = gdi.iter().filter(|g| phases.measured(g.time)).filter_map(|g| g.gdi.map(f64::from)).collect();
+    let measured_gdi: Vec<f64> = job.iter().filter(|g| phases.measured(g.time)).filter_map(|g| g.gdi.map(f64::from)).collect();
     if measured_gdi.is_empty() {
-        missing.push("GetGuiResources (gdi.csv)".into());
+        missing.push("GetGuiResources (job.csv)".into());
     }
 
     RunSummary {
@@ -255,6 +340,7 @@ pub fn summarize(samples: &Samples, phases: &Phases, process_names: &[String], s
         client_cpu_core_pct,
         missing,
         invalid: (!short.is_empty()).then(|| short.join("; ")),
+        ..RunSummary::default()
     }
 }
 
@@ -298,34 +384,22 @@ fn base_name(instance: &str) -> &str {
     instance.split_once('#').map_or(instance, |(base, _)| base)
 }
 
-fn process_matches(instance: &str, process_names: &[String]) -> bool {
-    process_names.iter().any(|n| base_name(instance).eq_ignore_ascii_case(n))
-}
-
-/// User Input Delay per Process instances look like `1:4242 <mpdf.exe>`.
-fn input_delay_matches(instance: &str, process_names: &[String]) -> bool {
-    let image = instance.rsplit_once('<').and_then(|(_, rest)| rest.strip_suffix('>')).unwrap_or(instance);
-    let image = image.len().checked_sub(4).and_then(|cut| {
-        let (stem, ext) = (image.get(..cut)?, image.get(cut..)?);
-        ext.eq_ignore_ascii_case(".exe").then_some(stem)
-    });
-    image.is_some_and(|stem| process_names.iter().any(|n| stem.eq_ignore_ascii_case(n)))
-}
-
 /// The pid in a User Input Delay per Process instance like `1:4242 <mpdf.exe>`.
 fn input_delay_pid(instance: &str) -> Option<u32> {
     let (_, rest) = instance.split_once(':')?;
     rest.split_whitespace().next()?.parse().ok()
 }
 
-fn process_label(process_names: &[String]) -> String {
-    if process_names.is_empty() { "<no process names in job.json>".into() } else { process_names.join("|") }
-}
-
-/// The sum of `\\Process(*)\\counter` over the instances whose `ID Process` in the same row is
-/// one of `pids`; a row with none stays `None`. With no such instance in any row, notes the
+/// The sum of `\\Process(*)\\counter` over the instances whose `ID Process` in the same row
+/// passes `ours` at that row's time; a row with none stays `None`. With no such instance in any row, notes the
 /// counter as missing and returns `None`.
-fn per_row_by_pid(samples: &Samples, counter: &str, pids: &[u32], label: &str, missing: &mut Vec<String>) -> Option<Vec<Option<f64>>> {
+fn per_row_by_pid(
+    samples: &Samples,
+    counter: &str,
+    ours: &dyn Fn(u32, NaiveDateTime) -> bool,
+    label: &str,
+    missing: &mut Vec<String>,
+) -> Option<Vec<Option<f64>>> {
     let column = |instance: &str, wanted: &str| {
         samples
             .columns
@@ -346,12 +420,14 @@ fn per_row_by_pid(samples: &Samples, counter: &str, pids: &[u32], label: &str, m
             Some((c.values.as_slice(), ids.values.as_slice()))
         })
         .collect();
-    let ours = |id: Option<f64>| id.is_some_and(|id| pids.iter().any(|pid| id == f64::from(*pid)));
+    // `ID Process` is a whole number below 2^32 when it is a pid at all.
+    let pid = |id: Option<f64>| id.filter(|id| id.fract() == 0.0 && (0.0..=f64::from(u32::MAX)).contains(id)).map(|id| id as u32);
     let rows: Vec<Option<f64>> = (0..samples.times.len())
         .map(|row| {
+            let at = samples.times.get(row).copied();
             pairs
                 .iter()
-                .filter(|(_, ids)| ours(ids.get(row).copied().flatten()))
+                .filter(|(_, ids)| pid(ids.get(row).copied().flatten()).zip(at).is_some_and(|(pid, at)| ours(pid, at)))
                 .filter_map(|(values, _)| values.get(row).copied().flatten())
                 .reduce(|a, b| a + b)
         })
@@ -454,12 +530,24 @@ mod tests {
         }
     }
 
-    fn samples_without_input_delay() -> Samples {
-        samples(&[("\\Process(mpdf)\\% Processor Time", &|_| Some(10.0))])
-    }
-
     fn scrolling(value: f64) -> impl Fn(u32) -> Option<f64> {
         move |s| Some(if (2..6).contains(&s) { value } else { 0.0 })
+    }
+
+    /// Job readings at seconds 0..10: `pct(s)` is the job's CPU in the second before `s`, every
+    /// reading lists `pids(s)` and has 100 + s GDI objects.
+    fn job(pct: impl Fn(u32) -> u64, pids: impl Fn(u32) -> Vec<u32>) -> Vec<JobSample> {
+        let mut cpu = 0;
+        (0..10)
+            .map(|s| {
+                cpu += pct(s) * 10;
+                JobSample { time: at(s), cpu_ms: Some(cpu), gdi: Some(100 + s), user: Some(5), pids: pids(s) }
+            })
+            .collect()
+    }
+
+    fn mpdf(_: u32) -> Vec<u32> {
+        vec![4242]
     }
 
     #[test]
@@ -468,69 +556,60 @@ mod tests {
         let session = Session { name: Some("rdp-tcp#0".into()), ..Session::default() };
         let fps = "\\RemoteFX Graphics(RDP-Tcp 0)\\Output Frames/Second";
         let enc = "\\RemoteFX Graphics(RDP-Tcp 0)\\Average Encoding Time";
-        let full = summarize(
-            &samples(&[("\\Process(mpdf)\\% Processor Time", &|_| Some(10.0)), (fps, &|_| Some(30.0)), (enc, &|_| Some(4.0))]),
-            &phases(),
-            &["mpdf".into()],
-            &session,
-            &[],
-        );
+        let counters = samples(&[(fps, &|_| Some(30.0)), (enc, &|_| Some(4.0))]);
+        let full = summarize(&counters, &phases(), "mpdf", &session, &job(|_| 10, mpdf));
         assert_eq!(full.invalid, None);
-        assert_eq!(full.output_fps, Some(30.0));
+        assert_eq!((full.output_fps, full.scroll_cpu_core_pct), (Some(30.0), Some(10.0)));
         // Every row is there, but the frame rate has a value in one of the four scroll seconds.
-        let sparse = summarize(
-            &samples(&[("\\Process(mpdf)\\% Processor Time", &|_| Some(10.0)), (fps, &|s| (s == 2).then_some(30.0)), (enc, &|_| Some(4.0))]),
-            &phases(),
-            &["mpdf".into()],
-            &session,
-            &[],
-        );
+        let sparse =
+            summarize(&samples(&[(fps, &|s| (s == 2).then_some(30.0)), (enc, &|_| Some(4.0))]), &phases(), "mpdf", &session, &job(|_| 10, mpdf));
         assert!(sparse.invalid.unwrap().contains("Output Frames/Second while scrolling has 1 values"));
-        // The app's CPU stops after the scroll (the app is gone while idle).
-        let gone = summarize(
-            &samples(&[("\\Process(mpdf)\\% Processor Time", &|s| (s < 6).then_some(10.0)), (fps, &|_| Some(30.0)), (enc, &|_| Some(4.0))]),
-            &phases(),
-            &["mpdf".into()],
-            &session,
-            &[],
-        );
-        assert!(gone.invalid.unwrap().contains("while idle"));
+        // The job's readings stop after the scroll.
+        let mut readings = job(|_| 10, mpdf);
+        readings.retain(|r| r.time <= at(6));
+        let gone = summarize(&counters, &phases(), "mpdf", &session, &readings);
+        assert!(gone.invalid.unwrap().contains("mpdf CPU (job.csv) while idle"));
+        // No readings at all: no CPU, and the run is not used.
+        let none = summarize(&counters, &phases(), "mpdf", &session, &[]);
+        assert_eq!(none.scroll_cpu_core_pct, None);
+        assert!(none.invalid.unwrap().contains("while scrolling has 0 values"));
+        assert!(none.missing.iter().any(|m| m.contains("job.csv")), "{:?}", none.missing);
     }
 
     #[test]
     fn a_missing_counter_is_reported_missing_not_zero() {
         let session = Session { name: Some("RDP-Tcp#0".into()), ..Session::default() };
-        let s = summarize(&samples_without_input_delay(), &phases(), &["mpdf".into()], &session, &[]);
+        let mut readings = job(|_| 10, mpdf);
+        for r in &mut readings {
+            r.gdi = None;
+        }
+        let s = summarize(&samples(&[]), &phases(), "mpdf", &session, &readings);
         assert_eq!(s.input_delay_p95_ms, None);
         assert!(s.missing.iter().any(|m| m.contains("User Input Delay per Process")));
         assert_eq!(s.output_fps, None);
         assert_eq!(s.gdi_first, None);
+        assert!(s.missing.iter().any(|m| m.contains("GetGuiResources")));
         assert!(s.missing.iter().any(|m| m.contains("Output Frames/Second")));
         assert_eq!(s.scroll_cpu_core_pct, Some(10.0));
     }
 
     #[test]
-    fn scroll_cpu_sums_instances_of_the_named_processes_over_the_scroll_phase() {
-        let s = summarize(
-            &samples(&[
-                ("\\Process(mpdf)\\% Processor Time", &scrolling(80.0)),
-                ("\\Process(mpdf#1)\\% Processor Time", &scrolling(15.0)),
-                ("\\Process(AcroRd32)\\% Processor Time", &|_| Some(50.0)),
-                ("\\Process(mpdfx)\\% Processor Time", &|_| Some(50.0)),
-            ]),
-            &phases(),
-            &["mpdf".into()],
-            &Session::default(),
-            &[],
-        );
-        assert_eq!(s.scroll_cpu_core_pct, Some(95.0));
-        assert!(s.missing.iter().any(|m| m.contains("pids.json")), "{:?}", s.missing);
+    fn cpu_is_the_jobs_own_accounting_over_each_phase() {
+        // 80 % while scrolling (readings 3..=6 end the scroll seconds), nothing while idle; the
+        // job counts a helper that ended, so typeperf's Process rows play no part.
+        let readings = job(|s| if (3..=6).contains(&s) { 80 } else { 0 }, mpdf);
+        let s = summarize(&samples(&[("\\Process(mpdf)\\% Processor Time", &|_| Some(999.0))]), &phases(), "mpdf", &Session::default(), &readings);
+        // Scroll points 2..6 are 0, 80, 80, 80; idle points 6..9 are 80, 0, 0.
+        assert_eq!(s.scroll_cpu_core_pct, Some(80.0));
         assert_eq!(s.idle_cpu_core_pct, Some(0.0));
+        // A reading without CPU time leaves its two intervals out.
+        let mut gap = job(|_| 10, mpdf);
+        gap[4].cpu_ms = None;
+        assert_eq!(job_cpu(&gap).len(), 7);
     }
 
     #[test]
     fn dwm_remotefx_input_delay_handles_and_gdi_come_from_their_own_counters() {
-        let gdi: Vec<GdiSample> = (0..10).map(|s| GdiSample { time: at(s), gdi: Some(100 + s), user: Some(5) }).collect();
         let s = summarize(
             &samples(&[
                 ("\\Process(dwm)\\ID Process", &|_| Some(700.0)),
@@ -538,6 +617,7 @@ mod tests {
                 ("\\Process(dwm)\\% Processor Time", &|_| Some(1.0)),
                 ("\\Process(dwm#1)\\% Processor Time", &scrolling(12.0)),
                 ("\\Process(mstsc)\\% Processor Time", &scrolling(4.0)),
+                ("\\Process(mpdf)\\ID Process", &|_| Some(4242.0)),
                 ("\\Process(mpdf)\\Handle Count", &|s| Some(f64::from(300 + s))),
                 // Another session, busier than the measured one: it never counts.
                 ("\\RemoteFX Graphics(RDP-Tcp 0)\\Output Frames/Second", &scrolling(40.0)),
@@ -548,9 +628,9 @@ mod tests {
                 ("\\User Input Delay per Process(2:4243 <explorer.exe>)\\Max Input Delay", &|_| Some(999.0)),
             ]),
             &phases(),
-            &["mpdf".into()],
-            &Session { dwm_pid: Some(900), name: Some("RDP-Tcp#1".into()), app_pids: None },
-            &gdi,
+            "mpdf",
+            &Session { dwm_pid: Some(900), name: Some("RDP-Tcp#1".into()) },
+            &job(|_| 10, mpdf),
         );
         assert_eq!(s.dwm_cpu_core_pct, Some(12.0));
         assert_eq!(s.client_cpu_core_pct, Some(4.0));
@@ -559,59 +639,56 @@ mod tests {
         assert_eq!(s.input_delay_p95_ms, Some(50.0));
         assert_eq!((s.handles_first, s.handles_last), (Some(302.0), Some(308.0)));
         assert_eq!((s.gdi_first, s.gdi_last), (Some(102.0), Some(108.0)));
-        assert!(s.missing.iter().any(|m| m.contains("% Processor Time")), "mpdf has no CPU column: {:?}", s.missing);
         assert!(!s.missing.iter().any(|m| m.contains("RemoteFX") || m.contains("Input Delay")), "{:?}", s.missing);
     }
 
     #[test]
-    fn recorded_pids_pick_the_app_and_leave_the_same_app_in_another_session_out() {
-        let session = Session { app_pids: Some(vec![4242, 4250]), name: Some("RDP-Tcp#1".into()), ..Session::default() };
+    fn a_pid_counts_only_while_it_is_in_the_job() {
+        // The helper (pid 4250) is in the job until second 3; from second 5 on its pid belongs to
+        // another process, and the same app in another session (5555) never counts.
+        let readings = job(|_| 10, |s| if s <= 3 { vec![4242, 4250] } else { vec![4242] });
         let s = summarize(
             &samples(&[
                 ("\\Process(mpdf)\\ID Process", &|_| Some(4242.0)),
                 ("\\Process(mpdf#1)\\ID Process", &|_| Some(5555.0)),
-                // Windows hands the instance name to another process at second 4.
-                ("\\Process(helper)\\ID Process", &|s| Some(if s < 4 { 4250.0 } else { 7777.0 })),
-                ("\\Process(mpdf)\\% Processor Time", &scrolling(80.0)),
-                ("\\Process(mpdf#1)\\% Processor Time", &scrolling(300.0)),
-                ("\\Process(helper)\\% Processor Time", &scrolling(5.0)),
+                ("\\Process(helper)\\ID Process", &|_| Some(4250.0)),
+                ("\\Process(mpdf)\\Handle Count", &|_| Some(300.0)),
+                ("\\Process(mpdf#1)\\Handle Count", &|_| Some(9000.0)),
+                ("\\Process(helper)\\Handle Count", &|_| Some(50.0)),
                 ("\\User Input Delay per Process(2:4242 <mpdf.exe>)\\Max Input Delay", &|_| Some(30.0)),
                 ("\\User Input Delay per Process(3:5555 <mpdf.exe>)\\Max Input Delay", &|_| Some(900.0)),
+                ("\\User Input Delay per Process(2:4250 <helper.exe>)\\Max Input Delay", &|s| (s >= 5).then_some(800.0)),
             ]),
             &phases(),
-            &["mpdf".into()],
-            &session,
-            &[],
+            "mpdf",
+            &Session { name: Some("RDP-Tcp#1".into()), ..Session::default() },
+            &readings,
         );
-        // Scroll rows 2..6: 85, 85, then 80, 80 once the helper's name belongs to another process.
-        assert_eq!(s.scroll_cpu_core_pct, Some(82.5));
+        // Measured rows 2..9: the helper counts at 2, 3 and (within the slack) 4, not at 8.
+        assert_eq!((s.handles_first, s.handles_last), (Some(350.0), Some(300.0)));
         assert_eq!(s.input_delay_p95_ms, Some(30.0));
-        assert!(!s.missing.iter().any(|m| m.contains("pids.json")), "{:?}", s.missing);
         // Without a session name the RemoteFX metrics are not guessed from another session.
-        let unnamed = summarize(&samples(&[]), &phases(), &["mpdf".into()], &Session::default(), &[]);
+        let unnamed = summarize(&samples(&[]), &phases(), "mpdf", &Session::default(), &readings);
         assert_eq!(unnamed.output_fps, None);
         assert!(unnamed.missing.iter().any(|m| m.contains("session name")), "{:?}", unnamed.missing);
     }
 
     #[test]
-    fn phases_and_gdi_files_read_and_reject_bad_input() {
+    fn phases_and_job_files_read_and_reject_bad_input() {
         let phases_json = r#"{"scroll_start":"12/04/2026 14:00:02.000","scroll_end":"12/04/2026 14:00:06.000","idle_end":"12/04/2026 14:00:09.000"}"#;
         let p: Phases = serde_json::from_str(phases_json).unwrap();
         assert_eq!(p, phases());
         assert_eq!(serde_json::to_string(&p).unwrap(), phases_json);
         assert!(serde_json::from_str::<Phases>(r#"{"scroll_start":"now","scroll_end":"","idle_end":""}"#).is_err());
 
-        let gdi = parse_gdi_csv("time,gdi,user\r\n12/04/2026 14:00:02.000,120,40\r\n").unwrap();
-        assert_eq!(gdi, [GdiSample { time: at(2), gdi: Some(120), user: Some(40) }]);
+        let read = parse_job_csv("time,cpu_ms,gdi,user,pids\r\n12/04/2026 14:00:02.000,1500,120,40,4242 4250\r\n").unwrap();
+        assert_eq!(read, [JobSample { time: at(2), cpu_ms: Some(1500), gdi: Some(120), user: Some(40), pids: vec![4242, 4250] }]);
         // A failed reading is blank, not zero.
-        let failed = parse_gdi_csv("time,gdi,user\n12/04/2026 14:00:02.000,,\n").unwrap();
-        assert_eq!(failed, [GdiSample { time: at(2), gdi: None, user: None }]);
-        let session = Session::default();
-        let s = summarize(&samples_without_input_delay(), &phases(), &["mpdf".into()], &session, &failed);
-        assert_eq!(s.gdi_first, None);
-        assert!(s.missing.iter().any(|m| m.contains("gdi.csv")));
-        assert!(parse_gdi_csv("").is_err());
-        assert!(parse_gdi_csv("time,gdi,user\n12/04/2026 14:00:02.000,-1,40").unwrap_err().contains("line 2"));
+        let failed = parse_job_csv("time,cpu_ms,gdi,user,pids\n12/04/2026 14:00:02.000,,,,\n").unwrap();
+        assert_eq!(failed, [JobSample { time: at(2), cpu_ms: None, gdi: None, user: None, pids: vec![] }]);
+        assert!(parse_job_csv("").is_err());
+        assert!(parse_job_csv("time,cpu_ms,gdi,user,pids\n12/04/2026 14:00:02.000,1,-1,40,1").unwrap_err().contains("line 2"));
+        assert!(parse_job_csv("time,cpu_ms,gdi,user,pids\n12/04/2026 14:00:02.000,1,1,40,x").unwrap_err().contains("line 2"));
     }
 
     #[test]

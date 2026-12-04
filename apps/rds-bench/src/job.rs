@@ -30,8 +30,6 @@ pub struct Job {
     /// Environment variables set for the app.
     pub env: BTreeMap<String, String>,
     pub pdf: PathBuf,
-    /// Process names whose counters belong to this app (an app may start helper processes).
-    pub process_names: Vec<String>,
     /// The Remote Desktop client the session runs in, as a label.
     pub client: String,
     pub plan: Plan,
@@ -110,7 +108,6 @@ mod tests {
             args: vec!["--zoom".into(), "100".into()],
             env: BTreeMap::from([("PDFCRAFT_LOG".into(), "info".into())]),
             pdf: PathBuf::from(r"C:\bench\bench.pdf"),
-            process_names: vec!["mpdf".into()],
             client: "mstsc".into(),
             plan: Plan::default(),
             kind: JobKind::Screenshot { control_cli: PathBuf::from(r"C:\bench\mpdf-cli.exe") },

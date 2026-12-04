@@ -16,6 +16,7 @@ mod counters;
 #[cfg(windows)]
 mod driver;
 mod gfx_log;
+mod identity;
 mod job;
 mod pdf;
 mod png_diff;
@@ -36,14 +37,15 @@ use schedule::Plan;
 const USAGE: &str = "\
 rds-bench make-pdf  --pages N --out FILE         write the synthetic test PDF (1 to 10000 pages)
 rds-bench enqueue   --queue DIR --app NAME --exe PATH --pdf PATH --client NAME
-                    [--id ID] [--env K=V]... [--arg A]... [--process NAME]...
-                    [--kind scroll|screenshot] [--control-cli PATH]
+                    [--id ID] [--env K=V]... [--arg A]... [--title TEXT]
+                    [--kind scroll|screenshot] [--control-cli PATH] [--close polite|force]
                                                   write a job file into the agent's queue folder
 rds-bench summarize RUN_DIR                      write RUN_DIR/summary.json from the run's files and print it
 rds-bench compare   RUN_DIR RUN_DIR...           spread of the key metrics; exits 1 unless repeatable
 rds-bench png-diff  A.png B.png                  largest channel difference and differing pixels
 rds-bench gfx-log   FILE                         count the graphics messages in a FreeRDP debug log
 rds-bench agent     --queue DIR --runs DIR        run queued jobs inside the Remote Desktop session (Windows only)
+rds-bench launch    EXE [ARG]...                  the agent's starter: waits for `go` on its input, starts EXE, prints its pid
 ";
 
 /// The performance counters the agent records, one path per line.
@@ -107,6 +109,7 @@ fn run(args: &[String]) -> Result<(), Failure> {
         "compare" => compare_runs(rest),
         "png-diff" => png_diff(rest),
         "gfx-log" => gfx_log(rest),
+        "launch" => launch(rest),
         other => Err(usage(format!("unknown command `{other}`\n{USAGE}"))),
     }
 }
@@ -183,7 +186,7 @@ fn make_pdf(options: &Options) -> Result<(), Failure> {
 }
 
 fn enqueue(options: &Options) -> Result<(), Failure> {
-    options.only(&["queue", "app", "exe", "pdf", "client", "id", "env", "arg", "process", "kind", "control-cli", "close", "title"])?;
+    options.only(&["queue", "app", "exe", "pdf", "client", "id", "env", "arg", "kind", "control-cli", "close", "title"])?;
     let job = job_from(options)?;
     let queue = PathBuf::from(options.required("queue")?);
     let text = serde_json::to_string_pretty(&job).map_err(|e| Failure { code: 1, message: format!("job: {e}") })?;
@@ -215,20 +218,13 @@ fn job_from(options: &Options) -> Result<Job, Failure> {
         };
         env.insert(key.to_owned(), value.to_owned());
     }
-    let exe = PathBuf::from(options.required("exe")?);
-    // Without `--process`, the started program's own name: the app is then still measured.
-    let mut process_names = options.all("process").to_vec();
-    if process_names.is_empty() {
-        process_names.extend(exe_stem(&exe));
-    }
     Ok(Job {
         id,
         app,
-        exe,
+        exe: PathBuf::from(options.required("exe")?),
         args: options.all("arg").to_vec(),
         env,
         pdf: PathBuf::from(options.required("pdf")?),
-        process_names,
         client: options.required("client")?.to_owned(),
         plan: Plan::default(),
         kind: kind_from(options)?,
@@ -239,16 +235,6 @@ fn job_from(options: &Options) -> Result<Job, Failure> {
         },
         title: options.one("title")?.map(str::to_owned),
     })
-}
-
-/// The file name of `exe` without `.exe`, whichever separator the path uses (a job is written on
-/// Linux or a Mac for a Windows path).
-fn exe_stem(exe: &Path) -> Option<String> {
-    let text = exe.to_string_lossy();
-    let name = text.rsplit(['\\', '/']).next().filter(|n| !n.is_empty())?;
-    let stem =
-        if name.len() > 4 && name.get(name.len() - 4..).is_some_and(|x| x.eq_ignore_ascii_case(".exe")) { name.get(..name.len() - 4)? } else { name };
-    Some(stem.to_owned())
 }
 
 fn kind_from(options: &Options) -> Result<JobKind, Failure> {
@@ -304,12 +290,6 @@ struct Tags {
     session_name: Option<String>,
 }
 
-/// `pids.json`: the app's processes in the measured session, written by the agent.
-#[derive(serde::Deserialize)]
-struct Pids {
-    app_pids: Vec<u32>,
-}
-
 fn summarize(args: &[String]) -> Result<(), Failure> {
     let [dir] = positional("summarize", args, "RUN_DIR", 1..=1)? else {
         return Err(usage("usage: rds-bench summarize RUN_DIR"));
@@ -344,7 +324,7 @@ fn measured_summary(dir: &Path, invalid: Option<String>) -> Result<(), Failure> 
     let csv = read_text(&counters_path, counters::MAX_CSV_BYTES)?;
     let samples = counters::parse_typeperf(&csv).map_err(|e| Failure { code: 1, message: format!("{}: {e}", counters_path.display()) })?;
     let foreign_names = counters::english_counters(csv.lines().next().unwrap_or_default()).err();
-    // tags.json and gdi.csv may be absent; the summary then names them in `missing`.
+    // tags.json, job.csv and run.json may be absent; the summary then names them in `missing`.
     let tags_path = dir.join("tags.json");
     let (dwm_pid, name) = if tags_path.exists() {
         let tags = read_json::<Tags>(&tags_path)?;
@@ -352,19 +332,18 @@ fn measured_summary(dir: &Path, invalid: Option<String>) -> Result<(), Failure> 
     } else {
         (None, None)
     };
-    let pids_path = dir.join("pids.json");
-    let app_pids = if pids_path.exists() { Some(read_json::<Pids>(&pids_path)?.app_pids) } else { None };
-    let session = summary::Session { dwm_pid, name, app_pids };
-    let gdi_path = dir.join("gdi.csv");
-    let gdi = if gdi_path.exists() {
-        summary::parse_gdi_csv(&read_text(&gdi_path, counters::MAX_CSV_BYTES)?)
-            .map_err(|e| Failure { code: 1, message: format!("{}: {e}", gdi_path.display()) })?
+    let session = summary::Session { dwm_pid, name };
+    let job_path = dir.join("job.csv");
+    let readings = if job_path.exists() {
+        summary::parse_job_csv(&read_text(&job_path, counters::MAX_CSV_BYTES)?)
+            .map_err(|e| Failure { code: 1, message: format!("{}: {e}", job_path.display()) })?
     } else {
         Vec::new()
     };
-    let mut result = summary::summarize(&samples, &phases, &job.process_names, &session, &gdi);
+    let mut result = summary::summarize(&samples, &phases, &job.app, &session, &readings);
     result.missing.extend(foreign_names);
     result.invalid = invalid.or(result.invalid);
+    with_identity(dir, &mut result)?;
     write_summary(dir, &result)
 }
 
@@ -374,11 +353,29 @@ fn summarize_failed_run(dir: &Path, why: String) -> Result<(), Failure> {
     match measured_summary(dir, Some(why.clone())) {
         Ok(()) => Ok(()),
         Err(e) => {
-            let result =
+            let mut result =
                 summary::RunSummary { invalid: Some(why), missing: vec![format!("the recorded files: {}", e.message)], ..Default::default() };
+            // A run that failed early may lack even run.json; it is invalid either way.
+            if let Err(e) = with_identity(dir, &mut result) {
+                result.missing.push(e.message);
+            }
             write_summary(dir, &result)
         }
     }
+}
+
+/// Copies the run's id and fingerprint from `run.json` into its summary, or names the file in
+/// `missing` when the run has none.
+fn with_identity(dir: &Path, result: &mut summary::RunSummary) -> Result<(), Failure> {
+    let path = dir.join(identity::RUN_FILE);
+    if !path.exists() {
+        result.missing.push(format!("{} (the run's id and setup)", identity::RUN_FILE));
+        return Ok(());
+    }
+    let run: identity::RunIdentity = read_json(&path)?;
+    result.run_id = Some(run.run_id);
+    result.fingerprint = Some(run.fingerprint);
+    Ok(())
 }
 
 fn write_summary(dir: &Path, result: &summary::RunSummary) -> Result<(), Failure> {
@@ -400,6 +397,19 @@ fn compare_runs(args: &[String]) -> Result<(), Failure> {
         seen.push(real);
     }
     let runs = dirs.iter().map(|d| read_json::<summary::RunSummary>(&Path::new(d).join("summary.json"))).collect::<Result<Vec<_>, _>>()?;
+    // Read from run.json, not the summary, which may be older than the folder's files. A run
+    // without one cannot show that it measured the same setup as the others.
+    let identities = dirs
+        .iter()
+        .map(|d| {
+            let path = Path::new(d).join(identity::RUN_FILE);
+            if !path.exists() {
+                return Err(Failure { code: 1, message: format!("{d} has no {}: its setup is unknown, so it is not compared", identity::RUN_FILE) });
+            }
+            Ok((d.clone(), read_json::<identity::RunIdentity>(&path)?))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    identity::check_group(&identities).map_err(|why| Failure { code: 1, message: format!("these runs are not one group: {why}") })?;
     // error.txt decides even when it came after the summary was written.
     let invalid: Vec<String> = dirs
         .iter()
@@ -430,6 +440,30 @@ fn compare_runs(args: &[String]) -> Result<(), Failure> {
             message: format!("the runs are not repeatable: every metric must spread by less than {:.0} %", compare::MAX_SPREAD * 100.0),
         })
     }
+}
+
+/// The agent's starter. The agent puts this process into the run's job object before it writes
+/// `go`, so the app it then starts, and everything the app starts, is in the job from its first
+/// instruction. Prints the app's pid and returns; the app runs on. Without `go` (the agent ended
+/// or failed to set up the job) nothing is started.
+fn launch(args: &[String]) -> Result<(), Failure> {
+    let Some((exe, rest)) = args.split_first() else {
+        return Err(usage("usage: rds-bench launch EXE [ARG]..."));
+    };
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line).map_err(|e| Failure { code: 1, message: format!("launch: cannot read the go-ahead: {e}") })?;
+    if line.trim() != "go" {
+        return Err(Failure { code: 1, message: "launch: no go-ahead, nothing started".into() });
+    }
+    let child = std::process::Command::new(exe)
+        .args(rest)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| Failure { code: 1, message: format!("cannot start {exe}: {e}") })?;
+    println!("{}", child.id());
+    Ok(())
 }
 
 fn png_diff(args: &[String]) -> Result<(), Failure> {
@@ -535,8 +569,6 @@ mod tests {
             "--zoom",
             "--arg",
             "100",
-            "--process",
-            "mpdf",
             "--kind",
             "screenshot",
             "--control-cli",
@@ -590,22 +622,37 @@ mod tests {
         assert!(matches!(job(&["--close", "now"]), Err(Failure { code: 2, .. })));
     }
 
-    #[test]
-    fn without_process_names_the_program_itself_is_measured() {
-        let job = |exe: &str| job_from(&Options::parse(&strings(&["--app", "a", "--exe", exe, "--pdf", "p", "--client", "c"])).unwrap()).unwrap();
-        assert_eq!(job("C:\\Program Files\\Adobe\\Acrobat.EXE").process_names, ["Acrobat"]);
-        assert_eq!(job("/opt/mpdf").process_names, ["mpdf"]);
-    }
-
-    fn job_json(process: &str) -> String {
-        let args = strings(&["--app", "mpdf", "--exe", "e", "--pdf", "p", "--client", "mstsc", "--id", "x", "--process", process]);
+    fn job_json() -> String {
+        let args = strings(&["--app", "mpdf", "--exe", "e", "--pdf", "p", "--client", "mstsc", "--id", "x"]);
         serde_json::to_string(&job_from(&Options::parse(&args).unwrap()).unwrap()).unwrap()
     }
 
+    /// `run.json` with this id, for the default setup changed by `change`.
+    fn write_identity(dir: &Path, run_id: &str, change: impl Fn(&mut identity::Fingerprint)) {
+        let mut fingerprint = identity::Fingerprint {
+            app: "mpdf".into(),
+            exe: "C:\\bench\\mpdf.exe".into(),
+            exe_sha256: "ab".into(),
+            args: vec![],
+            env: BTreeMap::new(),
+            pdf_sha256: "cd".into(),
+            plan: Plan::default(),
+            client: "mstsc".into(),
+            codec: None,
+            os_build: Some("10.0.26100.1742".into()),
+            session: Some("rdp-tcp#0".into()),
+            screen: [1920, 1080],
+        };
+        change(&mut fingerprint);
+        let run = identity::RunIdentity { run_id: run_id.into(), fingerprint };
+        std::fs::write(dir.join(identity::RUN_FILE), serde_json::to_string(&run).unwrap()).unwrap();
+    }
+
     /// A run folder with five seconds of counters: scroll 1..3, idle 3..5.
-    fn write_run(dir: &Path, cpu: f64, encoding: &str) {
+    fn write_run(dir: &Path, cpu: u64, encoding: &str) {
         std::fs::create_dir_all(dir).unwrap();
-        std::fs::write(dir.join("job.json"), job_json("mpdf")).unwrap();
+        std::fs::write(dir.join("job.json"), job_json()).unwrap();
+        write_identity(dir, &dir.display().to_string(), |_| {});
         std::fs::write(
             dir.join("phases.json"),
             r#"{"scroll_start":"12/04/2026 14:00:01.000","scroll_end":"12/04/2026 14:00:03.000","idle_end":"12/04/2026 14:00:05.000"}"#,
@@ -613,21 +660,26 @@ mod tests {
         .unwrap();
         std::fs::write(dir.join("tags.json"), r#"{"os_build":"10.0.26100.4652","session_dwm_pid":900,"session_name":"RDP-Tcp#0"}"#).unwrap();
         let mut csv = String::from(
-            "\"(PDH-CSV 4.0) (UTC)(0)\",\"\\\\B\\Process(mpdf)\\% Processor Time\",\"\\\\B\\RemoteFX Graphics(RDP-Tcp 0)\\Output Frames/Second\",\"\\\\B\\RemoteFX Graphics(RDP-Tcp 0)\\Average Encoding Time\"\r\n",
+            "\"(PDH-CSV 4.0) (UTC)(0)\",\"\\\\B\\RemoteFX Graphics(RDP-Tcp 0)\\Output Frames/Second\",\"\\\\B\\RemoteFX Graphics(RDP-Tcp 0)\\Average Encoding Time\"\r\n",
         );
         for s in 0..5 {
-            csv.push_str(&format!("\"12/04/2026 14:00:0{s}.000\",\"{cpu}\",\"30\",\"{encoding}\"\r\n"));
+            csv.push_str(&format!("\"12/04/2026 14:00:0{s}.000\",\"30\",\"{encoding}\"\r\n"));
         }
         std::fs::write(dir.join("counters.csv"), csv).unwrap();
-        std::fs::write(dir.join("gdi.csv"), "time,gdi,user\n12/04/2026 14:00:01.000,120,40\n12/04/2026 14:00:04.000,121,40\n").unwrap();
+        // The job uses `cpu` % of a core throughout; GDI 120 at the first measured reading.
+        let mut readings = String::from("time,cpu_ms,gdi,user,pids\n");
+        for s in 0..5u64 {
+            readings.push_str(&format!("12/04/2026 14:00:0{s}.000,{},{},40,4242\n", s * cpu * 10, 119 + s.min(2)));
+        }
+        std::fs::write(dir.join("job.csv"), readings).unwrap();
     }
 
     #[test]
     fn summarize_writes_a_summary_and_compare_judges_the_runs() {
         let root = std::env::temp_dir().join(format!("rds-bench-summarize-{}", std::process::id()));
         let (a, b) = (root.join("a"), root.join("b"));
-        write_run(&a, 50.0, " ");
-        write_run(&b, 51.0, " ");
+        write_run(&a, 50, " ");
+        write_run(&b, 51, " ");
         for dir in [&a, &b] {
             assert!(run(&strings(&["summarize", dir.to_str().unwrap()])).is_ok());
         }
@@ -635,6 +687,7 @@ mod tests {
         assert_eq!(summary.scroll_cpu_core_pct, Some(50.0));
         assert_eq!(summary.output_fps, Some(30.0));
         assert_eq!((summary.gdi_first, summary.gdi_last), (Some(120.0), Some(121.0)));
+        assert_eq!(summary.run_id.as_deref(), Some(a.display().to_string().as_str()));
         // Encoding time is blank in every row: `None`, so the runs cannot be called repeatable.
         assert_eq!(summary.encoding_ms, None);
         let compared = run(&strings(&["compare", a.to_str().unwrap(), b.to_str().unwrap()]));
@@ -652,8 +705,8 @@ mod tests {
     fn a_run_with_an_error_is_summarized_as_invalid_and_not_compared() {
         let root = std::env::temp_dir().join(format!("rds-bench-invalid-{}", std::process::id()));
         let (a, b) = (root.join("a"), root.join("b"));
-        write_run(&a, 50.0, "4");
-        write_run(&b, 50.0, "4");
+        write_run(&a, 50, "4");
+        write_run(&b, 50, "4");
         std::fs::write(b.join("error.txt"), "stopped before notch 7 of 400: another window is under the cursor (pid 9); close first-run dialogs\n")
             .unwrap();
         for dir in [&a, &b] {
@@ -672,7 +725,7 @@ mod tests {
         assert_eq!(read(&early).invalid.as_deref(), Some("cannot start C:/x.exe: not found"));
         // A run still under way is not summarised.
         let partial = root.join("run-9.partial");
-        write_run(&partial, 50.0, "4");
+        write_run(&partial, 50, "4");
         assert!(
             matches!(run(&strings(&["summarize", partial.to_str().unwrap()])), Err(Failure { code: 1, ref message }) if message.contains("under way"))
         );
@@ -693,11 +746,25 @@ mod tests {
             std::fs::create_dir_all(&dir).unwrap();
             let s = summary::RunSummary { scroll_cpu_core_pct: Some(cpu), output_fps: Some(30.0), encoding_ms: Some(5.0), ..Default::default() };
             std::fs::write(dir.join("summary.json"), serde_json::to_string(&s).unwrap()).unwrap();
+            write_identity(&dir, name, |_| {});
             dirs.push(dir.to_str().unwrap().to_owned());
         }
         let mut args = vec!["compare".to_owned()];
         args.extend(dirs.iter().cloned());
         assert!(run(&args).is_ok());
+        // Another setup in the group, one run copied to a second folder, or a run without its
+        // run.json is refused.
+        let b = Path::new(&dirs[1]);
+        write_identity(b, "b", |f| f.pdf_sha256 = "ef".into());
+        let mixed = run(&args);
+        assert!(matches!(mixed, Err(Failure { code: 1, ref message }) if message.contains("pdf_sha256 differ")), "{mixed:?}");
+        write_identity(b, "a", |_| {});
+        let copied = run(&args);
+        assert!(matches!(copied, Err(Failure { code: 1, ref message }) if message.contains("same run")), "{copied:?}");
+        std::fs::remove_file(b.join(identity::RUN_FILE)).unwrap();
+        let unknown = run(&args);
+        assert!(matches!(unknown, Err(Failure { code: 1, ref message }) if message.contains("setup is unknown")), "{unknown:?}");
+        write_identity(b, "b", |_| {});
         // The same run twice, under two spellings, is refused rather than judged repeatable.
         let twice = format!("{}/../a", dirs[0]);
         let refused = run(&strings(&["compare", &dirs[0], &twice]));

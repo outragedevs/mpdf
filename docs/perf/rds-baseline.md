@@ -7,6 +7,12 @@ machine; they are not acceptance numbers for the firm's servers.
 Measured on 2026-12-04 with `apps/rds-bench` at commit `1df9fb82c` of `feat/rds-bench` (how it
 works: [development.md](../development.md), section on rds-bench).
 
+The harness changed after this baseline: the agent now runs each app in a Windows job object, takes
+the app's CPU from the job's own accounting, sums GDI objects over the job's processes and writes
+each run's setup into `run.json`. mPDF's numbers mean the same under both. Acrobat's processes
+were then picked by name in the session; now they are those in Acrobat's job, so its row is
+compared against new runs of Acrobat, not against the table below.
+
 ## Setup
 
 | | |

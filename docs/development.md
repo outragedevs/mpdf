@@ -48,7 +48,8 @@ pdfcraft-cli ui --control /path/to/control.json wheel x=700 y=400 dy=-3
 other values before changing the preference. This changes interface settings only.
 
 `ui.wheel` turns the mouse wheel over a point (`line`, `point` or `page` units, spread over 1 to 60
-`steps`, one a frame; under a frame cap, at most four seconds' worth of frames, so a call ends
+`steps`, one a frame, each setting the pointer over the point first, so a pointer moved between
+steps does not take the rest of the turn elsewhere; under a frame cap, at most four seconds' worth of frames, so a call ends
 within its 5 s; one cut off by the deadline says how many of its frames were applied; one batch goes into
 each frame, never two into repeated passes of one frame; ⌘/Ctrl line notches zoom as far as the
 real wheel's; the reply comes once the request's own last frame of input is drawn); a negative
@@ -190,24 +191,27 @@ from an administrator's console session), or with FreeRDP from another machine
 leaves the session running but without a client, so measure only while connected.
 
 **A job.** `rds-bench enqueue --queue C:\bench\queue --app NAME --exe PATH --pdf PATH --client
-NAME [--process NAME]... [--arg A]... [--env K=V]... [--id ID] [--kind scroll|screenshot]
+NAME [--arg A]... [--env K=V]... [--id ID] [--kind scroll|screenshot]
 [--control-cli PATH] [--close polite|force] [--title TEXT]` writes `<id>.json` into the queue, and refuses an id
-that is already queued or taken by the agent. The agent refuses a job file not named `<id>.json`. `--process` names the app's processes (without `.exe`) whose counters
-count as the app's, besides the started process and those it starts; without it, the program's
-own name. `--arg` goes before
+that is already queued or taken by the agent. The agent refuses a job file not named `<id>.json`. `--arg` goes before
 the PDF path. The agent looks at the queue every 2 s, moves the job to `queue/running/` and, when
 it ends, to `queue/done/`. A job file that does not read, or whose id already has a run folder,
 is refused with a note beside it in `queue/done/`.
 
 A job whose program already runs in the session is refused: the new start could hand the
-document to that instance, and the run would measure and close it. Named helpers that run already
-(a sync service started at logon) are left alone and not counted. Apps that reopen a document where it was
+document to that instance, outside the run's job. Apps that reopen a document where it was
 left need an argument that sets the start (mPDF: `--page 1`), or each run starts further on.
 
-A scroll job starts the app, finds the largest visible window of the started process or one it
-started whose title names the PDF within 30 s (by name alone a process is never the app's: its window is not used and it is
-not closed; a child counts only if it is no older than its parent, as Windows reuses pids, and
-a process is held for closing only while its creation time still matches; mPDF and Acrobat title
+**The app is a job object.** The agent starts the program through `rds-bench launch`, which it
+puts into a new Windows job object before telling it to go, so the program and every process it
+starts, and they in turn, are in the run's job from their first instruction, also after the
+process that started them has ended. The window search, the CPU, GDI and USER readings and
+closing work on the job's processes and on no others: a process outside the job (the same app in
+another session, a helper a service started, an unrelated process given a reused pid) is never
+measured or closed.
+
+A scroll job starts the app, finds the largest visible window of a process in the job whose
+title names the PDF within 30 s (mPDF and Acrobat title
 their window with the open document, so a start screen is passed over; `--title` gives the text
 for a PDF that shows its document title instead of its file name), maximizes it, moves the
 cursor to its centre, clicks there (Windows refuses `SetForegroundWindow` to the agent, and
@@ -219,9 +223,10 @@ disables it: a first-run dialog or prompt, or one that opens mid-run, stops the 
 being measured, with the reason in `error.txt`. So does the window or its process going away
 during the idle phase, and a notch sent more than 250 ms after its
 planned time (a server too busy for the agent to keep the steady stream). typeperf starts after the app's window is up: it expands `\Process(*)`
-only when it starts. At the end the app is asked to close (`taskkill` without `/f`). If it has
-not closed after 10 s it may be asking to save: it is left open and the run fails, unless the job
-says `--close force`, which only throwaway documents should. rds-bench reads Windows' English
+only when it starts. At the end each process in the job is asked to close (`taskkill` without `/f`). If the job
+still has processes after 10 s one may be asking to save: they are left open and the run fails,
+unless the job says `--close force`, which only throwaway documents should; then the job's
+processes, and only they, are ended. rds-bench reads Windows' English
 counter names, so it measures only on an English Windows installation; a run elsewhere fails
 with that reason.
 
@@ -234,10 +239,10 @@ most), and saves that state and `ui screenshot`; each call gets 60 s.
 | File | What |
 |---|---|
 | `job.json` | the job as run |
+| `run.json` | the run's id (job id, start time, agent pid) and its setup fingerprint: program path and SHA-256, arguments, environment, the PDF's SHA-256, plan, client and negotiated graphics mode, Windows build, window station and screen size |
 | `tags.json` | Windows build, client, the last RdpCoreTS graphics events (162, 170), session id and window station name (`RDP-Tcp#1`, from `SESSIONNAME` or else `qwinsta`), the session's dwm process id, screen size |
-| `pids.json` | the app's processes in the session, helpers included, as seen when the counters start, when the scroll ends and at the end |
 | `counters.csv`, `counters.txt` | typeperf's samples, once a second, and the counter list it read |
-| `gdi.csv` | the GDI and USER objects of the process that owns the measured window (not its helper processes), once a second; blank where a reading failed |
+| `job.csv` | the job, once a second: its CPU time so far (ended processes included), GDI and USER objects summed over its processes, and its pids; blank where a reading failed |
 | `wheel.csv` | each notch's planned and actual send time |
 | `phases.json` | start and end of the scroll and idle phases |
 | `mpdf.log` | what mPDF wrote to its diagnostics log during the run, for mPDF jobs: from the Desktop, or where mPDF puts it when the Desktop cannot be written |
@@ -258,12 +263,14 @@ scrolling and idle, frames sent, encoding time, dwm, input delay p95, GDI and ha
 the run lacks is `null` and named in `missing`; a run with an `error.txt` is marked `invalid`,
 also when it failed before it measured anything or its counters were cut off, and so is a run
 in which the app's CPU, the frame rate or the encoding time is missing or has values for less
-than 80 % of its phase). The app's counters are those of the processes
-in `pids.json`, matched by each sample's `ID Process` since Windows renumbers `name#N` instances
-(by process name for a run without it, which also counts the same app in another session), and
-the RemoteFX counters those of the session's own instance: window station `RDP-Tcp#1` is instance `RDP-Tcp 1`. `rds-bench compare
-RUN_DIR RUN_DIR...` says whether repeated runs agree within 10 %, and refuses invalid runs and a
-run given twice.
+than 80 % of its phase). The app's CPU is the job's own accounting in `job.csv`, second by
+second; its handle counts and input delay are typeperf's rows of the job's pids, matched by each
+sample's `ID Process` (Windows renumbers `name#N` instances) and only from 1.5 s before a pid's
+first to 1.5 s after its last reading in `job.csv`; the RemoteFX counters are those of the
+session's own instance: window station `RDP-Tcp#1` is instance `RDP-Tcp 1`. The summary carries
+the run's id and fingerprint. `rds-bench compare RUN_DIR RUN_DIR...` says whether repeated runs
+agree within 10 %, and refuses invalid runs, a run given twice (by path or by run id), a run
+without `run.json`, and runs whose fingerprints differ, naming the fields.
 
 ## Preferences
 

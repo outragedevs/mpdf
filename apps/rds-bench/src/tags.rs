@@ -101,33 +101,6 @@ pub fn session_name(qwinsta: &str, id: u32) -> Option<String> {
     })
 }
 
-/// One process in a listing: pid, parent pid and creation time (any monotonic unit; `None` when
-/// it could not be read).
-pub type ProcessEntry = (u32, u32, Option<u64>);
-
-/// `root` and every process it started, and they in turn. Windows keeps a dead parent's pid in
-/// its children and may give that pid to a new process, so a child counts only when it was
-/// created no earlier than its parent: an older process naming a reused pid is not the app's,
-/// and one whose time is unknown is left out. The walk is bounded so a cycle in the listing ends.
-pub fn descendants(root: u32, processes: &[ProcessEntry]) -> Vec<u32> {
-    let created = |pid: u32| processes.iter().find(|(p, _, _)| *p == pid).and_then(|(_, _, t)| *t);
-    let mut found = vec![root];
-    let mut next = 0;
-    while let Some(&parent) = found.get(next) {
-        next += 1;
-        if found.len() > processes.len() {
-            break;
-        }
-        let Some(born) = created(parent) else { continue };
-        for &(pid, ppid, time) in processes {
-            if ppid == parent && pid != parent && !found.contains(&pid) && time.is_some_and(|t| t >= born) {
-                found.push(pid);
-            }
-        }
-    }
-    found
-}
-
 /// Fails when a notch went out more than `max_late_ms` after its planned time: the agent fell
 /// behind (a busy server), so the input was not the planned steady stream.
 pub fn on_schedule(index: usize, late_ms: f64, max_late_ms: f64) -> Result<(), String> {
@@ -282,18 +255,6 @@ mod tests {
         assert_eq!(session_name(out, 0), None);
         assert_eq!(session_name(out, 17), None);
         assert_eq!(session_name(out, 1), None);
-    }
-
-    #[test]
-    fn descendants_follow_the_tree_and_leave_others_out() {
-        // 10 started 11, 11 started 12; 20 is unrelated; 30 and 31 name each other as parent.
-        let tree = [(10, 1, Some(100)), (11, 10, Some(110)), (12, 11, Some(120)), (20, 1, Some(5)), (30, 31, Some(1)), (31, 30, Some(1))];
-        assert_eq!(descendants(10, &tree), [10, 11, 12]);
-        assert_eq!(descendants(99, &tree), [99]);
-        assert_eq!(descendants(30, &tree), [30, 31]);
-        // 40 is older than 10: its parent pid 10 was another, earlier process. 41's time is unknown.
-        let reused = [(10, 1, Some(100)), (40, 10, Some(50)), (41, 10, None), (42, 10, Some(100))];
-        assert_eq!(descendants(10, &reused), [10, 42]);
     }
 
     #[test]

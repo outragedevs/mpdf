@@ -960,3 +960,31 @@ fn an_expired_request_reports_the_frames_it_applied() {
     assert!(message.contains("1 of its 3 frames of input were applied"), "{message}");
     assert!(!super::pending::expired_input(&super::Expired { request: 6, applied: 0, total: 3 }).contains("applied before"));
 }
+
+/// Each `ui.wheel` step sets the pointer over its point before the notch, so a real pointer move
+/// between two steps does not carry the rest of the turn elsewhere.
+#[test]
+fn every_wheel_step_lands_on_its_point_after_the_pointer_moved() {
+    let ctx = egui::Context::default();
+    let (mut control, _client) = attach(&ctx);
+    let pos = egui::pos2(30.0, 40.0);
+    let params = json!({"x": pos.x, "y": pos.y, "dy": -3.0, "steps": 3});
+    let handled = control.handle(&ctx, &mut NoopHost, "ui.wheel", &params, std::time::Instant::now());
+    assert!(!matches!(handled, Handled::Now(Err(_))), "the request is accepted");
+    let mut notches = 0;
+    for step in 0..6 {
+        // The person moves the mouse away before every frame.
+        let away = egui::pos2(500.0 + step as f32, 500.0);
+        let raw = egui::RawInput { events: vec![egui::Event::PointerMoved(away)], ..Default::default() };
+        ctx.run_ui(raw, |ui| {
+            ui.input(|i| {
+                if i.events.iter().any(|e| matches!(e, egui::Event::MouseWheel { .. })) {
+                    notches += 1;
+                    assert_eq!(i.pointer.hover_pos(), Some(pos), "step {step} lands on its point");
+                }
+            });
+        })
+        .drop_without_applying_deltas();
+    }
+    assert_eq!(notches, 3, "one notch a frame, three in all");
+}

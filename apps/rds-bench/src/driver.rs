@@ -5,6 +5,7 @@
 //! session (a Startup item of the measuring user), not over ssh. Times written to the run
 //! folder are local, like the rows typeperf writes.
 
+use std::os::windows::io::AsRawHandle as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
@@ -16,9 +17,10 @@ use serde::Serialize;
 use winsafe::{self as w, co};
 
 use crate::counters::TIME_FORMAT;
+use crate::identity::{self, Fingerprint, RunIdentity};
 use crate::job::{Job, JobKind};
 use crate::schedule::wheel_offsets;
-use crate::summary::{GDI_CSV_HEADER, Phases};
+use crate::summary::{JOB_CSV_HEADER, Phases};
 use crate::tags;
 
 /// How long the app may take to show its window (or mPDF to write its control file).
@@ -29,8 +31,12 @@ const TYPEPERF_LEAD: Duration = Duration::from_secs(2);
 const TYPEPERF_SPARE_SAMPLES: u64 = 3;
 /// How long the app has to close after a polite `taskkill`.
 const CLOSE_GRACE: Duration = Duration::from_secs(10);
-/// How often GDI and USER objects are read.
-const GDI_INTERVAL: Duration = Duration::from_secs(1);
+/// How long processes ended by force get to go.
+const KILL_GRACE: Duration = Duration::from_secs(5);
+/// How often the job is read (CPU time, processes, GDI and USER objects).
+const JOB_INTERVAL: Duration = Duration::from_secs(1);
+/// How long the starter (`rds-bench launch`) may take to start the app and print its pid.
+const STARTER_TIMEOUT: Duration = Duration::from_secs(15);
 /// One wheel notch down (`WHEEL_DELTA`, negative scrolls towards the end of the document).
 const NOTCH: i32 = -120;
 /// Smallest width and height a window must have to count as the app's main window.
@@ -54,14 +60,13 @@ pub fn scroll(job: &Job, out: &Path) -> Result<(), String> {
     let job = &with_absolute_pdf(job)?;
     write_json(&out.join("job.json"), job)?;
     let clock = Clock::new();
-    write_json(&out.join("tags.json"), &Tags::read(job))?;
-    let before = refuse_running(job)?;
+    write_identity(job, out)?;
+    refuse_running(job)?;
     let log_start = mpdf_log_len(job);
     let launched = Instant::now();
-    let mut app = launch(job, &[])?;
-    let mut held = Held::default();
-    let result = scroll_app(job, out, &clock, &mut app, launched, &before, &mut held);
-    let closed = close(job, &mut app, &mut held);
+    let app = launch(job, &[])?;
+    let result = scroll_app(job, out, &clock, &app, launched);
+    let closed = close(job, &app);
     copy_mpdf_log(job, out, log_start);
     result.and(closed)
 }
@@ -74,31 +79,54 @@ pub fn screenshot(job: &Job, out: &Path) -> Result<(), String> {
         return Err("a screenshot job needs `control_cli`".into());
     };
     write_json(&out.join("job.json"), job)?;
-    write_json(&out.join("tags.json"), &Tags::read(job))?;
+    write_identity(job, out)?;
     refuse_running(job)?;
     let log_start = mpdf_log_len(job);
     let control = out.join("control.json");
-    let mut app = launch(job, &["--control".into(), control.as_os_str().to_string_lossy().into_owned()])?;
-    let mut held = Held::default();
-    let result = screenshot_app(job, out, control_cli, &control, &mut app, &mut held);
-    let closed = close(job, &mut app, &mut held);
+    let app = launch(job, &["--control".into(), control.as_os_str().to_string_lossy().into_owned()])?;
+    let result = screenshot_app(job, out, control_cli, &control, &app);
+    let closed = close(job, &app);
     copy_mpdf_log(job, out, log_start);
     result.and(closed)
 }
 
-fn screenshot_app(job: &Job, out: &Path, cli: &Path, control: &Path, app: &mut Child, held: &mut Held) -> Result<(), String> {
+/// Writes `tags.json` and `run.json`: the run's id and the setup it measures.
+fn write_identity(job: &Job, out: &Path) -> Result<(), String> {
+    let tags = Tags::read(job);
+    write_json(&out.join("tags.json"), &tags)?;
+    let started = DateTime::<Utc>::from(SystemTime::now()).format("%Y%m%dT%H%M%S%.9fZ");
+    let run = RunIdentity {
+        run_id: format!("{}-{started}-{}", job.id, std::process::id()),
+        fingerprint: Fingerprint {
+            app: job.app.clone(),
+            exe: job.exe.to_string_lossy().into_owned(),
+            exe_sha256: identity::sha256_file(&job.exe)?,
+            args: job.args.clone(),
+            env: job.env.clone(),
+            pdf_sha256: identity::sha256_file(&job.pdf)?,
+            plan: job.plan,
+            client: job.client.clone(),
+            codec: identity::codec(&tags.codec_events),
+            os_build: tags.os_build.clone(),
+            session: tags.session_name.clone(),
+            screen: tags.screen,
+        },
+    };
+    write_json(&out.join(identity::RUN_FILE), &run)
+}
+
+fn screenshot_app(job: &Job, out: &Path, cli: &Path, control: &Path, app: &App) -> Result<(), String> {
     let deadline = Instant::now() + WINDOW_TIMEOUT;
     while !control.is_file() {
         if Instant::now() >= deadline {
             return Err(format!("mPDF wrote no control file {} within {} s", control.display(), WINDOW_TIMEOUT.as_secs()));
         }
-        if let Ok(Some(status)) = app.try_wait() {
-            return Err(format!("the app exited ({status}) before it wrote its control file"));
+        if app.pids().is_empty() {
+            return Err("the app exited before it wrote its control file".into());
         }
         std::thread::sleep(Duration::from_millis(200));
     }
-    let (hwnd, pid) = find_window(job, app)?;
-    held.add_owner(pid, &hwnd)?;
+    let (hwnd, _) = find_window(job, app)?;
     maximize(&hwnd);
     // The same settling time a scroll run gives the app before its first notch.
     std::thread::sleep(Duration::from_millis(u64::from(job.plan.warmup_ms)));
@@ -138,22 +166,9 @@ fn run_cli(cli: &Path, args: &[&str]) -> Result<String, String> {
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("cannot run {}: {e}", cli.display()))?;
-    // The pipes are read on their own threads, so a full pipe never stalls the process; a
-    // process it started may keep them open, so the reading too ends at the deadline.
-    let read = |pipe: Option<Box<dyn std::io::Read + Send>>| {
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            use std::io::Read as _;
-            let mut bytes = Vec::new();
-            if let Some(pipe) = pipe {
-                let _ = pipe.take(u64::try_from(MAX_COMMAND_OUTPUT).unwrap_or(u64::MAX)).read_to_end(&mut bytes);
-            }
-            let _ = tx.send(bytes);
-        });
-        rx
-    };
-    let stdout = read(child.stdout.take().map(|p| Box::new(p) as Box<dyn std::io::Read + Send>));
-    let stderr = read(child.stderr.take().map(|p| Box::new(p) as Box<dyn std::io::Read + Send>));
+    // A process it started may keep the pipes open, so the reading too ends at the deadline.
+    let stdout = read_pipe(child.stdout.take().map(|p| Box::new(p) as Box<dyn std::io::Read + Send>));
+    let stderr = read_pipe(child.stderr.take().map(|p| Box::new(p) as Box<dyn std::io::Read + Send>));
     let end = Instant::now() + CLI_TIMEOUT;
     let timed_out = || format!("{} did not finish within {} s and was ended", what(), CLI_TIMEOUT.as_secs());
     let status = loop {
@@ -176,9 +191,8 @@ fn run_cli(cli: &Path, args: &[&str]) -> Result<String, String> {
     Ok(lossy(&stdout))
 }
 
-fn scroll_app(job: &Job, out: &Path, clock: &Clock, app: &mut Child, launched: Instant, before: &[u32], held: &mut Held) -> Result<(), String> {
+fn scroll_app(job: &Job, out: &Path, clock: &Clock, app: &App, launched: Instant) -> Result<(), String> {
     let (hwnd, pid) = find_window(job, app)?;
-    held.add_owner(pid, &hwnd)?;
     maximize(&hwnd);
     let rect = hwnd.GetWindowRect().map_err(|e| format!("GetWindowRect: {e}"))?;
     let (cx, cy) = (rect.left / 2 + rect.right / 2, rect.top / 2 + rect.bottom / 2);
@@ -208,7 +222,7 @@ fn scroll_app(job: &Job, out: &Path, clock: &Clock, app: &mut Child, launched: I
     std::thread::sleep(FOCUS_SETTLE);
     tags::app_has_focus(focused_window(&hwnd))?;
 
-    let gdi = GdiSampler::start(pid, *clock);
+    let readings = JobSampler::start(app, *clock);
     // typeperf expands `\Process(*)` once, when it starts: it starts after the app's window is
     // up, or the app's Process and input-delay columns never appear.
     let plan = &job.plan;
@@ -221,10 +235,6 @@ fn scroll_app(job: &Job, out: &Path, clock: &Clock, app: &mut Child, launched: I
     let seconds = idle_end.saturating_duration_since(typeperf_start).as_millis().div_ceil(1000);
     let samples = u64::try_from(seconds).unwrap_or(u64::MAX).saturating_add(TYPEPERF_SPARE_SAMPLES);
     let mut typeperf = Typeperf::start(out, samples)?;
-    // The app's processes, looked at when the counters start, when the scroll ends and at the
-    // end: a helper that lives only part of the run still counts.
-    let session = own_session();
-    let mut seen = app_pids(job, app, session, before);
     let anchor = (Instant::now(), SystemTime::now());
     let wall = |at: Instant| clock.local(system_at(anchor, at));
 
@@ -251,31 +261,27 @@ fn scroll_app(job: &Job, out: &Path, clock: &Clock, app: &mut Child, launched: I
             break;
         }
     }
-    merge(&mut seen, app_pids(job, app, session, before));
     write_file(&out.join("wheel.csv"), wheel.as_bytes())?;
     if let Some((at, why)) = stopped {
         // The run ends here with its files as far as they go; the agent writes `why` to
         // error.txt, which `summarize` reports as `invalid`. typeperf is ended on drop.
         let end = wall(at.max(first_notch));
         write_json(&out.join("phases.json"), &Phases { scroll_start: wall(first_notch), scroll_end: end, idle_end: end })?;
-        write_file(&out.join("gdi.csv"), gdi.stop().as_bytes())?;
+        write_file(&out.join("job.csv"), readings.stop().as_bytes())?;
         return Err(why);
     }
     // The app must stay through the idle phase too: one that crashes or closes there leaves
     // counters that look like a quiet app.
     while Instant::now() < idle_end {
-        if !hwnd.IsWindow() || !held.alive(pid) {
+        if !hwnd.IsWindow() || !app.pids().contains(&pid) {
             let why = format!("the app's window or its process (pid {pid}) went away during the idle phase");
-            write_file(&out.join("gdi.csv"), gdi.stop().as_bytes())?;
+            write_file(&out.join("job.csv"), readings.stop().as_bytes())?;
             return Err(why);
         }
         std::thread::sleep(idle_end.saturating_duration_since(Instant::now()).min(Duration::from_millis(250)));
     }
-    // `summarize` counts these pids, and not the same app running in another session.
-    merge(&mut seen, app_pids(job, app, session, before));
-    write_json(&out.join("pids.json"), &AppPids { app_pids: seen })?;
     write_json(&out.join("phases.json"), &Phases { scroll_start: wall(first_notch), scroll_end: wall(scroll_end), idle_end: wall(idle_end) })?;
-    write_file(&out.join("gdi.csv"), gdi.stop().as_bytes())?;
+    write_file(&out.join("job.csv"), readings.stop().as_bytes())?;
     typeperf.finish(Duration::from_secs(TYPEPERF_SPARE_SAMPLES + 15))?;
     let header = std::fs::read(out.join("counters.csv")).map_err(|e| format!("typeperf wrote no counters.csv: {e}"))?;
     let header = String::from_utf8_lossy(header.split(|b| *b == b'\n').next().unwrap_or_default()).into_owned();
@@ -294,15 +300,6 @@ fn window_at_cursor(target: &w::HWND) -> Option<tags::WindowAt> {
 fn focused_window(target: &w::HWND) -> Option<tags::WindowAt> {
     let window = w::HWND::GetForegroundWindow()?;
     Some(tags::WindowAt { pid: window.GetWindowThreadProcessId().1, is_target: window == *target, class: window.GetClassName().unwrap_or_default() })
-}
-
-/// Adds the pids of `more` that `pids` lacks.
-fn merge(pids: &mut Vec<u32>, more: Vec<u32>) {
-    for pid in more {
-        if !pids.contains(&pid) {
-            pids.push(pid);
-        }
-    }
 }
 
 /// The system time of an instant, from one reading of both clocks.
@@ -437,65 +434,101 @@ fn with_absolute_pdf(job: &Job) -> Result<Job, String> {
     Ok(Job { pdf, ..job.clone() })
 }
 
-fn launch(job: &Job, extra: &[String]) -> Result<Child, String> {
-    Command::new(&job.exe)
+/// The run's app: a job object that holds every process started for it, from the started
+/// program's first instruction on, and every process those start in turn, also after the one
+/// that started them has ended. The window search, the job readings and closing work on its
+/// processes and on no other: a name or a pid alone never makes a process the app's.
+struct App {
+    job: Arc<win32job::Job>,
+    /// The started program's pid, for messages.
+    root: u32,
+    /// The starter's pid; it ends once it has started the program and is never the app.
+    starter: u32,
+}
+
+impl App {
+    /// The processes in the job now; none when the job cannot be read.
+    fn pids(&self) -> Vec<u32> {
+        job_pids(&self.job, self.starter)
+    }
+}
+
+fn job_pids(job: &win32job::Job, starter: u32) -> Vec<u32> {
+    job.query_process_id_list()
+        .map(|pids| pids.into_iter().filter_map(|p| u32::try_from(p).ok()).filter(|p| *p != starter).collect())
+        .unwrap_or_default()
+}
+
+fn job_error(what: &str, e: win32job::JobError) -> String {
+    format!("{what}: {}", std::io::Error::from(e))
+}
+
+/// Starts the job's program in a new job object, through `rds-bench launch`: the starter is put
+/// into the job before it is told to go, so the program is in the job from its start, and so is
+/// everything it starts (std cannot start a process suspended and resume it).
+fn launch(job: &Job, extra: &[String]) -> Result<App, String> {
+    let object = win32job::Job::create().map_err(|e| job_error("cannot create a job object", e))?;
+    let me = std::env::current_exe().map_err(|e| format!("cannot find rds-bench itself to start the app: {e}"))?;
+    let mut starter = Command::new(me)
+        .arg("launch")
+        .arg(&job.exe)
         .args(&job.args)
         .args(extra)
         .arg(&job.pdf)
         .envs(&job.env)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| format!("cannot start {}: {e}", job.exe.display()))
-}
-
-/// The started process and every process it started, and they in turn: the only processes whose
-/// windows the driver uses and which it closes. A name alone never makes a process the app's.
-fn launched_pids(app: &Child) -> Vec<u32> {
-    launched(app).into_iter().map(|(pid, _)| pid).collect()
-}
-
-/// [`launched_pids`] with each process's creation time, which identifies it beyond its pid.
-fn launched(app: &Child) -> Vec<(u32, Option<u64>)> {
-    let mut tree = Vec::new();
-    if let Ok(mut snapshot) = w::HPROCESSLIST::CreateToolhelp32Snapshot(co::TH32CS::SNAPPROCESS, None) {
-        for entry in snapshot.iter_processes().flatten() {
-            tree.push((entry.th32ProcessID, entry.th32ParentProcessID, created(entry.th32ProcessID)));
+        .map_err(|e| format!("cannot start rds-bench launch for {}: {e}", job.exe.display()))?;
+    let stop = |starter: &mut Child, why: String| {
+        // It waits for `go` and has started nothing; ending it ends the attempt.
+        let _ = starter.kill();
+        let _ = starter.wait();
+        Err(why)
+    };
+    if let Err(e) = object.assign_process(starter.as_raw_handle().addr().cast_signed()) {
+        return stop(&mut starter, job_error("cannot put the starter into the run's job object", e));
+    }
+    let go = starter.stdin.take().map(|mut input| {
+        use std::io::Write as _;
+        input.write_all(b"go\n")
+    });
+    if !matches!(go, Some(Ok(()))) {
+        return stop(&mut starter, "cannot tell the starter to go".into());
+    }
+    let stdout = read_pipe(starter.stdout.take().map(|p| Box::new(p) as Box<dyn std::io::Read + Send>));
+    let stderr = read_pipe(starter.stderr.take().map(|p| Box::new(p) as Box<dyn std::io::Read + Send>));
+    let end = Instant::now() + STARTER_TIMEOUT;
+    let status = loop {
+        match starter.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < end => std::thread::sleep(Duration::from_millis(20)),
+            _ => return stop(&mut starter, format!("rds-bench launch did not start {} within {} s", job.exe.display(), STARTER_TIMEOUT.as_secs())),
         }
+    };
+    let collect = |rx: std::sync::mpsc::Receiver<Vec<u8>>| lossy(&rx.recv_timeout(end.saturating_duration_since(Instant::now())).unwrap_or_default());
+    let (printed, errors) = (collect(stdout), collect(stderr));
+    if !status.success() {
+        return Err(errors.trim().trim_start_matches("rds-bench: ").to_owned());
     }
-    let found = tags::descendants(app.id(), &tree);
-    found.into_iter().map(|pid| (pid, tree.iter().find(|(p, _, _)| *p == pid).and_then(|(_, _, t)| *t))).collect()
+    let root = printed.trim().parse().map_err(|_| format!("rds-bench launch printed no pid for {}: `{}`", job.exe.display(), printed.trim()))?;
+    Ok(App { job: Arc::new(object), root, starter: starter.id() })
 }
 
-/// When the process was created, in 100 ns units; `None` when it cannot be opened.
-fn created(pid: u32) -> Option<u64> {
-    let process = w::HPROCESS::OpenProcess(co::PROCESS::QUERY_LIMITED_INFORMATION, false, pid).ok()?;
-    creation_time(&process)
-}
-
-fn creation_time(process: &w::HPROCESS) -> Option<u64> {
-    let (creation, ..) = process.GetProcessTimes().ok()?;
-    Some((u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime))
-}
-
-/// The pids whose counters count as the app's: the started process and its descendants, and
-/// processes in this session named in `process_names` or after the program (a helper started
-/// through a service), except those that ran before the job (`before`).
-fn app_pids(job: &Job, app: &Child, session: Option<u32>, before: &[u32]) -> Vec<u32> {
-    let mut pids = launched_pids(app);
-    if let Some(session) = session {
-        let found = tags::named_pids(&tasks(&format!("SESSION eq {session}")), &app_names(job));
-        merge(&mut pids, found.into_iter().filter(|p| !before.contains(p)).collect());
-    }
-    pids
-}
-
-/// `process_names` and the started program's own name.
-fn app_names(job: &Job) -> Vec<String> {
-    let mut names = job.process_names.clone();
-    names.extend(exe_name(job));
-    names
+/// Reads a pipe to its end, at most [`MAX_COMMAND_OUTPUT`] bytes, on its own thread, so a full
+/// pipe never stalls the process; the result arrives on the channel.
+fn read_pipe(pipe: Option<Box<dyn std::io::Read + Send>>) -> std::sync::mpsc::Receiver<Vec<u8>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        use std::io::Read as _;
+        let mut bytes = Vec::new();
+        if let Some(pipe) = pipe {
+            let _ = pipe.take(u64::try_from(MAX_COMMAND_OUTPUT).unwrap_or(u64::MAX)).read_to_end(&mut bytes);
+        }
+        let _ = tx.send(bytes);
+    });
+    rx
 }
 
 fn exe_name(job: &Job) -> Option<String> {
@@ -508,11 +541,9 @@ fn own_session() -> Option<u32> {
 }
 
 /// Refuses a job whose program already runs in this session: the new start could hand the
-/// document to that instance, and the run would then measure it and close it, unsaved work and
-/// all. Returns the pids of the job's named processes that run already (helpers such as a sync
-/// service started at logon), which the run then leaves alone. Fails, rather than starting, when
-/// the processes cannot be listed.
-fn refuse_running(job: &Job) -> Result<Vec<u32>, String> {
+/// document to that instance, outside the run's job, and the run would find no window of its
+/// own. Fails, rather than starting, when the processes cannot be listed.
+fn refuse_running(job: &Job) -> Result<(), String> {
     let listing = |filter: &str| -> Result<Vec<tags::Task>, String> {
         command_text("tasklist", &["/fo", "csv", "/nh", "/fi", filter])
             .map(|t| tags::parse_tasklist(&t))
@@ -528,24 +559,18 @@ fn refuse_running(job: &Job) -> Result<Vec<u32>, String> {
     if !running.is_empty() {
         return Err(format!("{program:?} already runs in this session (pids {running:?}); close it first"));
     }
-    Ok(tags::named_pids(&in_session, &app_names(job)))
+    Ok(())
 }
 
-/// `pids.json`.
-#[derive(Serialize)]
-struct AppPids {
-    app_pids: Vec<u32>,
-}
-
-/// The largest visible top-level window of the started process or one it started whose title
+/// The largest visible top-level window of a process in the run's job whose title
 /// names the job's document (its file name, or the job's `title` for a PDF that shows its
 /// document title), and the pid that owns it. mPDF and Acrobat title their window so once the
 /// document is open; a start screen or a window still loading is passed over until then.
-fn find_window(job: &Job, app: &Child) -> Result<(w::HWND, u32), String> {
+fn find_window(job: &Job, app: &App) -> Result<(w::HWND, u32), String> {
     let deadline = Instant::now() + WINDOW_TIMEOUT;
     let expected = job.title.clone().unwrap_or_else(|| tags::file_name(&job.pdf.to_string_lossy()).to_owned());
     loop {
-        let pids = launched_pids(app);
+        let pids = app.pids();
         let mut best: Option<(w::HWND, u32, i64)> = None;
         let mut other_title = None;
         // An error only means no window this round; the loop tries again.
@@ -572,7 +597,11 @@ fn find_window(job: &Job, app: &Child) -> Result<(w::HWND, u32), String> {
             }
             true
         });
-        if let Some((hwnd, pid, _)) = best {
+        // Still the job's process after the search: its pid was not handed on in between.
+        if let Some((hwnd, pid, _)) = best
+            && app.pids().contains(&pid)
+            && hwnd.GetWindowThreadProcessId().1 == pid
+        {
             return Ok((hwnd, pid));
         }
         if Instant::now() >= deadline {
@@ -581,7 +610,7 @@ fn find_window(job: &Job, app: &Child) -> Result<(w::HWND, u32), String> {
                 None => format!(
                     "no visible window of {} (pid {}) or a process it started within {} s",
                     job.exe.display(),
-                    app.id(),
+                    app.root,
                     WINDOW_TIMEOUT.as_secs()
                 ),
             });
@@ -590,118 +619,80 @@ fn find_window(job: &Job, app: &Child) -> Result<(w::HWND, u32), String> {
     }
 }
 
-/// Processes of the app the driver will close, each with an open handle from the moment it was
-/// identified: Windows does not give the pid of a process to another while a handle to it is
-/// open, so closing by pid later cannot reach an unrelated process.
+/// Open handles to processes of the job, each checked to be in the job after it was opened: a
+/// pid listed by the job and still listed once the handle is open names that process, and
+/// Windows gives its pid to no other process while the handle is open, so a pid passed on later
+/// (to `taskkill`) still reaches it.
 #[derive(Default)]
-struct Held(Vec<(u32, w::guard::CloseHandleGuard<w::HPROCESS>)>);
+struct Members(Vec<(u32, w::guard::CloseHandleGuard<w::HPROCESS>)>);
 
-impl Held {
-    /// Opens and keeps a handle to `pid` if the process is still the one identified: created at
-    /// `born` (when known). A pid freed and given to another process in between is refused, and
-    /// so is a process whose creation time cannot be read.
-    fn add(&mut self, pid: u32, born: Option<u64>) -> bool {
-        if self.0.iter().any(|(p, _)| *p == pid) {
-            return true;
-        }
-        let access = co::PROCESS::SYNCHRONIZE | co::PROCESS::TERMINATE | co::PROCESS::QUERY_LIMITED_INFORMATION;
-        let Ok(handle) = w::HPROCESS::OpenProcess(access, false, pid) else { return false };
-        match (born, creation_time(&handle)) {
-            (Some(expected), Some(actual)) if expected == actual => {
-                self.0.push((pid, handle));
-                true
-            }
-            _ => false,
-        }
-    }
-
-    /// Keeps a handle to the process that owns the measured window, checked after opening it:
-    /// the window still belongs to that pid, so the handle is that process's.
-    fn add_owner(&mut self, pid: u32, hwnd: &w::HWND) -> Result<(), String> {
-        let born = created(pid);
-        let held = self.add(pid, born);
-        if !held || hwnd.GetWindowThreadProcessId().1 != pid {
-            return Err(format!("cannot hold the process of the app's window (pid {pid}); it may have just ended"));
-        }
-        Ok(())
-    }
-
-    /// Whether the held process `pid` still runs.
-    fn alive(&self, pid: u32) -> bool {
-        self.0.iter().any(|(p, handle)| *p == pid && !matches!(handle.WaitForSingleObject(Some(0)), Ok(co::WAIT::OBJECT_0)))
-    }
-
-    /// The held processes that have not ended within `timeout` (measured from now, shared).
-    fn running(&self, timeout: Duration) -> Vec<u32> {
-        let end = Instant::now() + timeout;
-        self.0
+impl Members {
+    /// Opens the job's processes not held yet, and drops those that have left it.
+    fn refresh(&mut self, job: &win32job::Job, starter: u32, access: co::PROCESS) {
+        let listed = job_pids(job, starter);
+        let opened: Vec<_> = listed
             .iter()
-            .filter(|(_, handle)| {
-                let millis = u32::try_from(end.saturating_duration_since(Instant::now()).as_millis()).unwrap_or(u32::MAX);
-                !matches!(handle.WaitForSingleObject(Some(millis)), Ok(co::WAIT::OBJECT_0))
-            })
-            .map(|(pid, _)| *pid)
-            .collect()
+            .filter(|pid| !self.0.iter().any(|(p, _)| p == *pid))
+            .filter_map(|pid| w::HPROCESS::OpenProcess(access, false, *pid).ok().map(|h| (*pid, h)))
+            .collect();
+        let confirmed = job_pids(job, starter);
+        self.0.retain(|(pid, _)| confirmed.contains(pid));
+        self.0.extend(opened.into_iter().filter(|(pid, _)| confirmed.contains(pid)));
+    }
+
+    fn pids(&self) -> Vec<u32> {
+        self.0.iter().map(|(pid, _)| *pid).collect()
     }
 }
 
-/// Asks the started process, the processes it started and the window's owner to close, and
-/// waits [`CLOSE_GRACE`]. One still running may be asking to save: it is left open and the run
-/// fails, unless the job allows ending it by force (`--close force`, for throwaway documents).
-/// Processes the job did not start are never closed.
-fn close(job: &Job, app: &mut Child, held: &mut Held) -> Result<(), String> {
-    for (pid, born) in launched(app) {
-        held.add(pid, born);
-    }
-    // Each still runs and is held, so its pid is still its own; the started process is held by
-    // `app` itself even when `Held` could not open it.
-    let root_unheld = !held.0.iter().any(|(p, _)| *p == app.id());
-    let mut asked = held.running(Duration::ZERO);
-    if root_unheld && matches!(app.try_wait(), Ok(None)) {
-        asked.push(app.id());
-    }
-    for pid in asked {
+/// Asks the job's processes to close and waits [`CLOSE_GRACE`] for the job to empty. One still
+/// running may be asking to save: it is left open and the run fails, unless the job allows ending
+/// it by force (`--close force`, for throwaway documents); then the job's processes, and only
+/// they, are ended. A process outside the job is never closed.
+fn close(job: &Job, app: &App) -> Result<(), String> {
+    let access = co::PROCESS::SYNCHRONIZE | co::PROCESS::TERMINATE | co::PROCESS::QUERY_LIMITED_INFORMATION;
+    let mut members = Members::default();
+    members.refresh(&app.job, app.starter, access);
+    for pid in members.pids() {
         let _ = taskkill(pid);
     }
-    let mut open = held.running(CLOSE_GRACE);
-    if root_unheld && matches!(app.try_wait(), Ok(None)) {
-        open.push(app.id());
-    }
+    let open = wait_empty(app, CLOSE_GRACE);
     if !open.is_empty() && !job.force_close {
         return Err(format!(
             "the app (pids {open:?}) did not close within {} s when asked and was left open; it may be asking to save. Close it, then run the next job",
             CLOSE_GRACE.as_secs()
         ));
     }
-    for (pid, handle) in &held.0 {
-        if open.contains(pid) {
+    if open.is_empty() {
+        return Ok(());
+    }
+    // A process may start another while the others end: the job is read again until empty.
+    let end = Instant::now() + KILL_GRACE;
+    while Instant::now() < end && !app.pids().is_empty() {
+        members.refresh(&app.job, app.starter, access);
+        for (_, handle) in &members.0 {
             let _ = handle.TerminateProcess(1);
         }
+        std::thread::sleep(Duration::from_millis(100));
     }
-    if root_unheld && open.contains(&app.id()) {
-        let _ = app.kill();
-    }
-    // Waits for the started process through its own handle too (one `Held` could not open is
-    // not in the list), with a limit: a wait without one would hold up the whole queue.
-    let reap_end = Instant::now() + Duration::from_secs(5);
-    let reaped = loop {
-        match app.try_wait() {
-            Ok(Some(_)) => break true,
-            Ok(None) if Instant::now() < reap_end => std::thread::sleep(Duration::from_millis(100)),
-            _ => break false,
-        }
-    };
-    let mut left = held.running(reap_end.saturating_duration_since(Instant::now()));
-    if !reaped {
-        merge(&mut left, vec![app.id()]);
-    }
+    let left = app.pids();
     if !left.is_empty() {
-        return Err(format!("the app (pids {left:?}) did not close{}", if open.is_empty() { "" } else { ", even by force" }));
+        return Err(format!("the app (pids {left:?}) did not close, even by force"));
     }
-    if !open.is_empty() {
-        eprintln!("rds-bench: closed pids {open:?} by force");
-    }
+    eprintln!("rds-bench: closed pids {open:?} by force");
     Ok(())
+}
+
+/// The job's processes still running after `timeout`, read until the job is empty.
+fn wait_empty(app: &App, timeout: Duration) -> Vec<u32> {
+    let end = Instant::now() + timeout;
+    loop {
+        let left = app.pids();
+        if left.is_empty() || Instant::now() >= end {
+            return left;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 
 fn taskkill(pid: u32) -> bool {
@@ -709,42 +700,53 @@ fn taskkill(pid: u32) -> bool {
     Command::new("taskkill").args(["/pid", &pid]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success())
 }
 
-/// Reads the app's GDI and USER objects once a second on its own thread, until stopped or
-/// dropped.
-struct GdiSampler {
+/// Reads the run's job once a second on its own thread, until stopped or dropped: its CPU time,
+/// its processes and their GDI and USER objects, as the rows of `job.csv`.
+struct JobSampler {
     stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<String>>,
 }
 
-impl GdiSampler {
-    fn start(pid: u32, clock: Clock) -> Self {
+impl JobSampler {
+    fn start(app: &App, clock: Clock) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&stop);
+        let (job, starter) = (Arc::clone(&app.job), app.starter);
         let thread = std::thread::spawn(move || {
-            let mut csv = format!("{GDI_CSV_HEADER}\n");
-            let Ok(process) = w::HPROCESS::OpenProcess(co::PROCESS::QUERY_LIMITED_INFORMATION, false, pid) else {
-                return csv;
-            };
+            let mut csv = format!("{JOB_CSV_HEADER}\n");
+            let mut members = Members::default();
             while !flag.load(Ordering::Relaxed) {
-                // A failed reading is a blank cell, which `summarize` leaves out; written as 0
-                // it would look like the app freed every object.
-                let read = |kind| process.GetGuiResources(kind).map_or_else(|_| String::new(), |n| n.to_string());
-                csv.push_str(&format!("{},{},{}\n", fmt(clock.now()), read(co::GR::GDIOBJECTS), read(co::GR::USEROBJECTS)));
-                std::thread::sleep(GDI_INTERVAL);
+                // A value that cannot be read is a blank cell, which `summarize` leaves out;
+                // written as 0 it would look like an app that costs nothing.
+                let cpu = job.query_basic_and_io_accounting_info().ok().map(|a| (a.total_user_time + a.total_kernel_time).as_millis());
+                members.refresh(&job, starter, co::PROCESS::QUERY_LIMITED_INFORMATION);
+                let sum = |kind: co::GR| -> Option<u32> {
+                    members.0.iter().try_fold(0u32, |total, (_, handle)| handle.GetGuiResources(kind).ok().map(|n| total.saturating_add(n)))
+                };
+                let cell = |v: Option<String>| v.unwrap_or_default();
+                let pids = members.pids().iter().map(u32::to_string).collect::<Vec<_>>().join(" ");
+                csv.push_str(&format!(
+                    "{},{},{},{},{pids}\n",
+                    fmt(clock.now()),
+                    cell(cpu.map(|c| c.to_string())),
+                    cell(sum(co::GR::GDIOBJECTS).map(|n| n.to_string())),
+                    cell(sum(co::GR::USEROBJECTS).map(|n| n.to_string())),
+                ));
+                std::thread::sleep(JOB_INTERVAL);
             }
             csv
         });
         Self { stop, thread: Some(thread) }
     }
 
-    /// Stops reading and returns `gdi.csv`.
+    /// Stops reading and returns `job.csv`.
     fn stop(mut self) -> String {
         self.stop.store(true, Ordering::Relaxed);
-        self.thread.take().and_then(|t| t.join().ok()).unwrap_or_else(|| format!("{GDI_CSV_HEADER}\n"))
+        self.thread.take().and_then(|t| t.join().ok()).unwrap_or_else(|| format!("{JOB_CSV_HEADER}\n"))
     }
 }
 
-impl Drop for GdiSampler {
+impl Drop for JobSampler {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
     }
