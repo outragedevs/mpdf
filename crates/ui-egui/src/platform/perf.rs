@@ -29,6 +29,10 @@ const SLOW: Duration = Duration::from_millis(50);
 /// A pass at least this long gets a record of its own.
 const VERY_SLOW: Duration = Duration::from_millis(150);
 
+/// The most pass durations kept per record for the 95th percentile; passes past it count in
+/// the average only. Bounds the memory a window of very quick passes takes.
+const MAX_PASS_SAMPLES: usize = 4096;
+
 /// Whether anything records. The page cache reports pictures from where it has no app.
 static ENABLED: AtomicBool = AtomicBool::new(false);
 
@@ -188,6 +192,8 @@ pub struct Perf {
     slow_passes: u32,
     seconds: f64,
     longest: f64,
+    /// This record's pass durations in milliseconds, at most [`MAX_PASS_SAMPLES`].
+    samples: Vec<f32>,
     waited: f64,
     input: Input,
 }
@@ -231,6 +237,9 @@ impl Perf {
         self.slow_passes = self.slow_passes.saturating_add(u32::from(took >= SLOW));
         self.seconds += took.as_secs_f64();
         self.longest = self.longest.max(took.as_secs_f64());
+        if self.samples.len() < MAX_PASS_SAMPLES {
+            self.samples.push((1000.0 * took.as_secs_f64()) as f32);
+        }
         self.input.add(pass.input);
         if took >= VERY_SLOW {
             records.push(format!(
@@ -250,10 +259,11 @@ impl Perf {
         records
     }
 
-    fn summary(&self, span: Duration, rasters: &Rasters, (size, pixels_per_point): (egui::Vec2, f32)) -> String {
+    fn summary(&mut self, span: Duration, rasters: &Rasters, (size, pixels_per_point): (egui::Vec2, f32)) -> String {
         let each = if self.passes > 0 { 1000.0 * self.seconds / f64::from(self.passes) } else { 0.0 };
+        let p95 = p95(&mut self.samples).unwrap_or_default();
         format!(
-            "last {:.1} s: {} passes ({each:.1} ms each, {:.1} ms at most, {} of 50 ms or more), {} after scrolling; waited {:.0} ms for the frame cap; input: {}; pictures: {}; window {:.0}x{:.0} points at {pixels_per_point:.2}",
+            "last {:.1} s: {} passes ({each:.1} ms each, {:.1} ms at most, p95 {p95:.1} ms, {} of 50 ms or more), {} after scrolling; waited {:.0} ms for the frame cap; input: {}; pictures: {}; window {:.0}x{:.0} points at {pixels_per_point:.2}",
             span.as_secs_f64(),
             self.passes,
             1000.0 * self.longest,
@@ -266,6 +276,16 @@ impl Perf {
             size.y,
         )
     }
+}
+
+/// The 95th percentile of `samples` by nearest rank (the value at rank `ceil(0.95 n)` in
+/// ascending order), or `None` for no samples. Sorts `samples` in place.
+pub fn p95(samples: &mut [f32]) -> Option<f32> {
+    samples.sort_unstable_by(f32::total_cmp);
+    // ceil(0.95 n) in whole numbers; n is a slice length, so 95 n cannot overflow in practice,
+    // and saturating keeps a huge one in range.
+    let rank = samples.len().saturating_mul(95).div_ceil(100);
+    samples.get(rank.checked_sub(1)?).copied()
 }
 
 #[cfg(test)]
@@ -302,7 +322,10 @@ mod tests {
         assert_eq!(records.len(), 2, "{records:?}");
         assert!(records[0].starts_with("slow pass: 200 ms; 1 pointer moves"), "{records:?}");
         let summary = &records[1];
-        assert!(summary.starts_with("last 5.2 s: 3 passes (70.0 ms each, 200.0 ms at most, 1 of 50 ms or more), 1 after scrolling;"), "{summary}");
+        assert!(
+            summary.starts_with("last 5.2 s: 3 passes (70.0 ms each, 200.0 ms at most, p95 200.0 ms, 1 of 50 ms or more), 1 after scrolling;"),
+            "{summary}"
+        );
         assert!(summary.contains("waited 30 ms for the frame cap"), "{summary}");
         assert!(summary.contains("input: 3 pointer moves, 0 wheel steps, 0 keys, 0 presses, 0 text entries"), "{summary}");
         assert!(summary.ends_with("window 1440x920 points at 1.00"), "{summary}");
@@ -310,6 +333,55 @@ mod tests {
         perf.begin_pass(late + Duration::from_secs(1), None, false, &[]);
         assert!(perf.end_pass(late + Duration::from_secs(1), WINDOW).is_empty());
         assert_eq!(perf.passes, 1);
+    }
+
+    /// Runs `count` passes of `millis` for each pair, in order, spread so the last one closes
+    /// the 5 s window, and returns the summary record.
+    fn run_passes(passes: &[(u64, usize)]) -> String {
+        let mut perf = Perf { enabled: true, ..Perf::default() };
+        let t0 = Instant::now();
+        let total: u64 = passes.iter().map(|&(_, count)| count as u64).sum();
+        let step = EVERY.as_millis() as u64 / total.saturating_sub(1).max(1) + 1;
+        let mut records = Vec::new();
+        let mut started = t0;
+        for &(millis, count) in passes {
+            for _ in 0..count {
+                perf.begin_pass(started, None, false, &[]);
+                records.extend(perf.end_pass(started + Duration::from_millis(millis), WINDOW));
+                started += Duration::from_millis(step);
+            }
+        }
+        records.into_iter().find(|record| record.starts_with("last ")).unwrap_or_else(|| panic!("no summary"))
+    }
+
+    #[test]
+    fn the_95th_percentile_is_taken_by_nearest_rank() {
+        assert_eq!(p95(&mut []), None);
+        assert_eq!(p95(&mut [7.0]), Some(7.0));
+        let mut hundred: Vec<f32> = (1..=100).rev().map(|n| n as f32).collect();
+        assert_eq!(p95(&mut hundred), Some(95.0));
+    }
+
+    #[test]
+    fn pass_samples_are_capped() {
+        let mut perf = Perf { enabled: true, ..Perf::default() };
+        let t0 = Instant::now();
+        for _ in 0..MAX_PASS_SAMPLES + 10 {
+            perf.begin_pass(t0, None, false, &[]);
+            assert!(perf.end_pass(t0 + Duration::from_millis(1), WINDOW).is_empty());
+        }
+        assert_eq!(perf.samples.len(), MAX_PASS_SAMPLES);
+        assert_eq!(perf.passes as usize, MAX_PASS_SAMPLES + 10, "the average still counts every pass");
+    }
+
+    #[test]
+    fn the_summary_reports_the_95th_percentile_pass() {
+        // 19 passes of 2 ms and one of 40 ms: rank 19 of 20 is still 2 ms.
+        let summary = run_passes(&[(2, 19), (40, 1)]);
+        assert!(summary.contains("p95 2.0 ms"), "{summary}");
+        // Two slow passes out of 20 reach rank 19.
+        let summary = run_passes(&[(2, 18), (40, 2)]);
+        assert!(summary.contains("p95 40.0 ms"), "{summary}");
     }
 
     #[test]
