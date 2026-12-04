@@ -155,6 +155,10 @@ While wgpu's adapter is a CPU, PdfCraft reduces effects (`crates/ui-egui/src/pla
 - no dithering from the next start on. egui fixes it when the renderer is created, before the
   adapter is known, so the app saves which adapter the last start drew on
   (`last_start_software_renderer` in `app.ron`) and reads it before the window opens.
+- textures filtered without a sampler (`egui_wgpu::filters_textures_by_hand`): on a CPU adapter
+  egui's pipeline reads texels and blends them itself, so the rasterizer emulates no sampler.
+  It draws what the sampler draws, within one level per channel; storytold/craft-anything#1926
+  measured the sampler's cost on WARP.
 
 `PDFCRAFT_REDUCED_EFFECTS=1` reduces effects on any adapter, `0` never does, and either one also
 decides dithering for that start. The log says which applies: `reduced effects: on (software

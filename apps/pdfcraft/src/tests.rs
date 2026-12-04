@@ -505,6 +505,135 @@ fn pipeline_creation_error_is_returned_and_device_remains_usable() {
     }
 }
 
+/// On a CPU adapter (WARP, lavapipe) the render state mPDF's window gets filters textures by
+/// hand, so the pipeline has no sampler for the software rasterizer to emulate. The flag alone
+/// would not show that: the window's renderer must also draw without reading the sampler.
+#[test]
+fn a_cpu_adapter_gets_textures_filtered_by_hand() {
+    use eframe::{egui_wgpu, wgpu};
+    let _gpu = gpu();
+    let mut native = super::native_options(false, eframe::Renderer::Wgpu, false, egui_wgpu::PartialRepaint::Off);
+    let egui_wgpu::WgpuSetup::CreateNew(setup) = &native.wgpu_options.wgpu_setup else { panic!("default setup creates its own instance") };
+    let device_descriptor = setup.device_descriptor.clone();
+    let instance = pollster::block_on(native.wgpu_options.wgpu_setup.new_instance());
+    let adapters = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::all()));
+    let Some(adapter) = adapters.into_iter().find(|a| a.get_info().device_type == wgpu::DeviceType::Cpu) else {
+        eprintln!("skipping: no CPU adapter (lavapipe, WARP)");
+        return;
+    };
+    let (device, queue) =
+        pollster::block_on(adapter.request_device(&device_descriptor(&adapter))).expect("the CPU adapter must provide a test device");
+    native.wgpu_options.wgpu_setup =
+        egui_wgpu::WgpuSetup::Existing(egui_wgpu::WgpuSetupExisting { instance: instance.clone(), adapter, device, queue });
+    let state = pollster::block_on(egui_wgpu::RenderState::create(&native.wgpu_options, &instance, None, egui_wgpu::RendererOptions::default()))
+        .expect("a render state on the CPU adapter");
+    assert!(state.renderer.read().options().predictable_texture_filtering, "textures are filtered by hand on a CPU adapter");
+
+    // The sampler repeats vertically, while hand filtering takes the wrap mode from the
+    // horizontal address mode, which clamps. Row 4 of 8 lies at v = 1.0 to 1.5: the sampler
+    // wraps back to the first texel row, hand filtering stays on the last.
+    let sampled = {
+        let mut sampler = egui_wgpu::Renderer::new(&state.device, state.target_format, egui_wgpu::RendererOptions::default());
+        assert!(!sampler.options().predictable_texture_filtering, "a renderer made with the default options samples");
+        draw_with_a_repeating_sampler(&mut sampler, &state.device, &state.queue, state.target_format)
+    };
+    let by_hand = draw_with_a_repeating_sampler(&mut state.renderer.write(), &state.device, &state.queue, state.target_format);
+    let near = |a: [u8; 4], b: [u8; 4]| a.iter().zip(b).all(|(a, b)| a.abs_diff(b) <= 8);
+    assert!(near(sampled[4], sampled[0]) && !near(sampled[4], sampled[7]), "the check tells the paths apart: {sampled:?}");
+    assert!(near(by_hand[4], by_hand[7]) && !near(by_hand[4], by_hand[0]), "the window's renderer read the sampler: {by_hand:?}");
+}
+
+/// Draws a 2x2 texture (red row over blue row) over an 8x8 target with v running from 0 to 2,
+/// through a sampler that clamps horizontally and repeats vertically, and returns the middle
+/// pixel of each target row.
+fn draw_with_a_repeating_sampler(
+    renderer: &mut eframe::egui_wgpu::Renderer,
+    device: &eframe::wgpu::Device,
+    queue: &eframe::wgpu::Queue,
+    format: eframe::wgpu::TextureFormat,
+) -> Vec<[u8; 4]> {
+    use eframe::egui::{Color32, Rect, epaint, pos2};
+    use eframe::{egui_wgpu, wgpu};
+    const SIZE: u32 = 8;
+    let extent = |side| wgpu::Extent3d { width: side, height: side, depth_or_array_layers: 1 };
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("two rows"),
+        size: extent(2),
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let texels = [[255, 0, 0, 255], [255, 0, 0, 255], [0, 0, 255, 255], [0, 0, 255, 255]].concat();
+    let layout = wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(8), rows_per_image: None };
+    queue.write_texture(texture.as_image_copy(), &texels, layout, extent(2));
+    let id = renderer.register_native_texture_with_sampler_options(
+        device,
+        &texture.create_view(&wgpu::TextureViewDescriptor::default()),
+        wgpu::SamplerDescriptor {
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            mag_filter: wgpu::FilterMode::Nearest,
+            min_filter: wgpu::FilterMode::Nearest,
+            ..Default::default()
+        },
+    );
+
+    let rect = Rect::from_min_max(pos2(0.0, 0.0), pos2(SIZE as f32, SIZE as f32));
+    let mut mesh = epaint::Mesh::with_texture(id);
+    mesh.add_rect_with_uv(rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 2.0)), Color32::WHITE);
+    let jobs = [epaint::ClippedPrimitive { clip_rect: rect, primitive: epaint::Primitive::Mesh(mesh) }];
+    let screen = egui_wgpu::ScreenDescriptor { size_in_pixels: [SIZE, SIZE], pixels_per_point: 1.0 };
+    let target = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("target"),
+        size: extent(SIZE),
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+    let user_buffers = renderer.update_buffers(device, queue, &mut encoder, &jobs, &screen);
+    {
+        let attachment = wgpu::RenderPassColorAttachment {
+            view: &view,
+            resolve_target: None,
+            ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+            depth_slice: None,
+        };
+        let mut pass =
+            encoder.begin_render_pass(&wgpu::RenderPassDescriptor { color_attachments: &[Some(attachment)], ..Default::default() }).forget_lifetime();
+        renderer.render(&mut pass, &jobs, &screen);
+    }
+    let bytes_per_row = (SIZE * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+    let readback = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("readback"),
+        size: u64::from(bytes_per_row * SIZE),
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let copy = wgpu::TexelCopyBufferInfo {
+        buffer: &readback,
+        layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(bytes_per_row), rows_per_image: None },
+    };
+    encoder.copy_texture_to_buffer(target.as_image_copy(), copy, extent(SIZE));
+    let submission = queue.submit(user_buffers.into_iter().chain([encoder.finish()]));
+    let (sender, receiver) = std::sync::mpsc::channel();
+    readback.slice(..).map_async(wgpu::MapMode::Read, move |result| drop(sender.send(result)));
+    device
+        .poll(wgpu::PollType::Wait { submission_index: Some(submission), timeout: Some(std::time::Duration::from_secs(30)) })
+        .expect("the readback finishes");
+    receiver.recv().expect("the map callback runs").expect("the readback maps");
+    let mapped = readback.slice(..).get_mapped_range().expect("the mapped readback");
+    let middle = (SIZE / 2 * 4) as usize;
+    mapped.chunks_exact(bytes_per_row as usize).map(|row| [row[middle], row[middle + 1], row[middle + 2], row[middle + 3]]).collect()
+}
+
 /// Regression test: winit resolves to 0.30.13 without a published vendor path patch, the retained copy
 /// still carries the W1 Windows 11 monitor-scale fix, and its upstream base is recorded.
 #[test]
