@@ -86,11 +86,14 @@ pub fn document_ready(state: &str, pdf: &str) -> Result<(), String> {
 }
 
 /// What a scroll run reads from `mpdf-cli ui state` before its first notch and after its last:
-/// the active page (1-based) and zoom, and the dialog or prompt holding the window, if any.
+/// the active page (1-based) and zoom, the first page on screen and the top of its rectangle
+/// (so a scroll within one tall page shows as progress), and the dialog or prompt holding the
+/// window, if any.
 #[derive(Debug, Clone, PartialEq)]
 pub struct UiState {
     pub page: Option<u64>,
     pub zoom_percent: Option<f64>,
+    pub view: Option<(u64, f64)>,
     pub modal: Option<String>,
 }
 
@@ -106,12 +109,18 @@ pub fn parse_ui_state(text: &str) -> Result<UiState, String> {
     let active = state.get("active");
     let page = active.and_then(|a| a.get("page")).and_then(serde_json::Value::as_u64);
     let zoom_percent = active.and_then(|a| a.get("zoom_percent")).and_then(serde_json::Value::as_f64);
-    Ok(UiState { page, zoom_percent, modal })
+    let first_on_screen = active.and_then(|a| a.get("pages_on_screen")).and_then(|p| p.get(0));
+    let view = first_on_screen.and_then(|p| {
+        let top = p.get("rect").and_then(|r| r.get(1)).and_then(serde_json::Value::as_f64)?;
+        Some((p.get("page")?.as_u64()?, top))
+    });
+    Ok(UiState { page, zoom_percent, view, modal })
 }
 
 /// Why a scroll run did not measure scrolling, from mPDF's state before the first notch and
 /// after the last: a dialog or prompt held the window (the notches went to it), or neither the
-/// page nor the zoom moved (the notches went nowhere). `None` for a run that moved.
+/// page, the zoom nor the view within the page moved (the notches went nowhere). `None` for a
+/// run that moved.
 pub fn progress_verdict(before: &UiState, after: &UiState) -> Option<String> {
     if let Some(title) = before.modal.as_ref().or(after.modal.as_ref()) {
         return Some(format!("modal: {title}"));
@@ -120,7 +129,8 @@ pub fn progress_verdict(before: &UiState, after: &UiState) -> Option<String> {
         return Some("no progress: no document is active".to_owned());
     };
     let zoomed = matches!((before.zoom_percent, after.zoom_percent), (Some(a), Some(b)) if a != b);
-    if from != to || zoomed {
+    let moved = matches!((before.view, after.view), (Some(a), Some(b)) if a != b);
+    if from != to || zoomed || moved {
         return None;
     }
     Some(match after.zoom_percent {
@@ -251,7 +261,7 @@ mod tests {
     use super::*;
 
     fn state(page: u64, modal: Option<&str>) -> UiState {
-        UiState { page: Some(page), zoom_percent: None, modal: modal.map(str::to_owned) }
+        UiState { page: Some(page), zoom_percent: None, view: None, modal: modal.map(str::to_owned) }
     }
 
     #[test]
@@ -262,11 +272,15 @@ mod tests {
         // A prompt already open before the first notch took the wheel from the start.
         assert_eq!(progress_verdict(&state(1, Some("Save changes?")), &state(37, None)), Some("modal: Save changes?".into()));
         // A zoom series moves the zoom, not necessarily the page.
-        let zoom = |page, zoom| UiState { page: Some(page), zoom_percent: Some(zoom), modal: None };
+        let zoom = |page, zoom| UiState { page: Some(page), zoom_percent: Some(zoom), view: None, modal: None };
         assert_eq!(progress_verdict(&zoom(1, 100.0), &zoom(1, 400.0)), None);
         assert_eq!(progress_verdict(&zoom(1, 100.0), &zoom(1, 100.0)), Some("no progress: page 1 before and after, at 100 %".into()));
-        let none = UiState { page: None, zoom_percent: None, modal: None };
+        let none = UiState { page: None, zoom_percent: None, view: None, modal: None };
         assert_eq!(progress_verdict(&none, &none), Some("no progress: no document is active".into()));
+        // A scroll within one tall page moves the page's rectangle, not the page number.
+        let view = |top| UiState { page: Some(1), zoom_percent: Some(800.0), view: Some((1, top)), modal: None };
+        assert_eq!(progress_verdict(&view(100.0), &view(-2400.0)), None);
+        assert!(progress_verdict(&view(100.0), &view(100.0)).is_some());
     }
 
     #[test]
@@ -279,8 +293,16 @@ mod tests {
     #[test]
     fn ui_state_is_read_from_what_mpdf_cli_printed() {
         let text = r#"{"active": {"page": 3, "zoom_percent": 125.0}, "modal": "Open this web page?", "documents": []}"#;
-        assert_eq!(parse_ui_state(text).unwrap(), UiState { page: Some(3), zoom_percent: Some(125.0), modal: Some("Open this web page?".into()) });
-        assert_eq!(parse_ui_state(r#"{"active": null, "modal": null}"#).unwrap(), UiState { page: None, zoom_percent: None, modal: None });
+        assert_eq!(
+            parse_ui_state(text).unwrap(),
+            UiState { page: Some(3), zoom_percent: Some(125.0), view: None, modal: Some("Open this web page?".into()) }
+        );
+        assert_eq!(
+            parse_ui_state(r#"{"active": null, "modal": null}"#).unwrap(),
+            UiState { page: None, zoom_percent: None, view: None, modal: None }
+        );
+        let text = r#"{"active": {"page": 1, "zoom_percent": 400.0, "pages_on_screen": [{"page": 1, "rect": [0.0, -812.5, 900.0, 3000.0]}]}, "modal": null}"#;
+        assert_eq!(parse_ui_state(text).unwrap().view, Some((1, -812.5)));
         // An mPDF without the `modal` field cannot say whether a prompt is open.
         assert!(parse_ui_state(r#"{"active": {"page": 1}}"#).unwrap_err().contains("modal"));
         assert!(parse_ui_state("not json").is_err());

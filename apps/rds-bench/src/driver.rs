@@ -146,7 +146,16 @@ struct CycleReport {
     maximized_at_capture: Option<bool>,
     /// Whether the screen capture worked; `None` when none was taken.
     screen: Option<bool>,
+    /// Whether `Home` brought page 1 back.
+    home: bool,
     notes: Vec<String>,
+}
+
+impl CycleReport {
+    /// All the cycle should do: every notch sent, page 1 again after `Home`, the screen captured.
+    fn complete(&self) -> bool {
+        self.notches >= soak::NOTCHES_PER_CYCLE && self.home && self.screen == Some(true)
+    }
 }
 
 impl SoakRun<'_> {
@@ -182,7 +191,7 @@ impl SoakRun<'_> {
                 out!("rds-bench soak: cycle {cycle} started scrolling {late:.0} s late");
             }
             let line = format!(
-                "{cycle},{},{},{},{},{},{},{},{}\n",
+                "{cycle},{},{},{},{},{},{},{},{},{}\n",
                 wall(planned),
                 report.scroll_start.map(wall).unwrap_or_default(),
                 late.map(|l| format!("{l:.1}")).unwrap_or_default(),
@@ -190,6 +199,7 @@ impl SoakRun<'_> {
                 report.maximized_before.map(|m| m.to_string()).unwrap_or_default(),
                 report.maximized_at_capture.map(|m| m.to_string()).unwrap_or_default(),
                 report.screen.map(|ok| if ok { "ok" } else { "failed" }).unwrap_or_default(),
+                report.complete(),
                 // One cell: commas and line ends in a note would start new ones.
                 report.notes.join("; ").replace([',', '\n', '\r'], " "),
             );
@@ -221,8 +231,15 @@ impl SoakRun<'_> {
     /// pictures. Disconnects in between are waited out until the cycle's `end`; a dialog over the
     /// app, or a tool that fails, ends the soak.
     fn cycle(&self, hwnd: &w::HWND, cycle: u32, end: Instant) -> Result<CycleReport, String> {
-        let mut report =
-            CycleReport { scroll_start: None, notches: 0, maximized_before: None, maximized_at_capture: None, screen: None, notes: Vec::new() };
+        let mut report = CycleReport {
+            scroll_start: None,
+            notches: 0,
+            maximized_before: None,
+            maximized_at_capture: None,
+            screen: None,
+            home: false,
+            notes: Vec::new(),
+        };
         if !wait_connected(end) {
             report.notes.push("the session was not connected during the cycle".into());
             return Ok(report);
@@ -231,17 +248,18 @@ impl SoakRun<'_> {
         maximize(hwnd);
         report.scroll_start = Some(Instant::now());
         let interval = Duration::from_secs(1) / soak::NOTCHES_PER_SECOND;
-        // `None` until the window has been clicked into, again after each disconnect.
-        let mut paced: Option<(Instant, u32)> = None;
+        // `None` until the window has been clicked into, again after each disconnect: when
+        // pacing started, the notch it started at, and the point clicked.
+        let mut paced: Option<(Instant, u32, (i32, i32))> = None;
         while report.notches < soak::NOTCHES_PER_CYCLE {
             if Instant::now() >= end {
                 report.notes.push(format!("the cycle ended after {} notches", report.notches));
                 break;
             }
-            let (base, first) = match paced {
+            let (base, first, point) = match paced {
                 Some(paced) => paced,
                 None => match click_centre(hwnd) {
-                    Ok(_) => *paced.insert((Instant::now(), report.notches)),
+                    Ok(point) => *paced.insert((Instant::now(), report.notches, point)),
                     Err(why) if !input_reaches_session() => {
                         report.notes.push(format!("disconnected before notch {} ({why})", report.notches));
                         if !wait_connected(end) {
@@ -254,6 +272,20 @@ impl SoakRun<'_> {
             };
             let planned = base + interval.saturating_mul(report.notches - first);
             std::thread::sleep(planned.saturating_duration_since(Instant::now()));
+            // As in a scroll run, before every notch: the cursor still at the point, over the
+            // app's window, which has the focus. Otherwise the window is clicked into again,
+            // which fails the soak if a dialog holds it.
+            let target = tags::cursor_at(w::GetCursorPos().ok().map(|p| (p.x, p.y)), point)
+                .and_then(|()| tags::target_under_cursor(window_at_cursor(hwnd), hwnd.IsWindowEnabled()))
+                .and_then(|()| tags::app_has_focus(focused_window(hwnd)));
+            if let Err(why) = target {
+                report.notes.push(format!("clicked into the window again before notch {} ({why})", report.notches));
+                paced = None;
+                if !wait_connected(end) {
+                    break;
+                }
+                continue;
+            }
             match send_notch(false) {
                 Ok(()) => report.notches += 1,
                 Err(why) => {
@@ -276,7 +308,8 @@ impl SoakRun<'_> {
         if let Some(title) = state.modal {
             return Err(format!("cycle {cycle}: modal: {title}"));
         }
-        if state.page != Some(1) {
+        report.home = state.page == Some(1);
+        if !report.home {
             report.notes.push(format!("page {:?} after Home", state.page));
         }
         let png = self.out.join(soak::picture_name("cycle", cycle));

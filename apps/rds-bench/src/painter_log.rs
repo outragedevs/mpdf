@@ -142,7 +142,8 @@ pub fn typeperf_bias(header: &str) -> Option<TimeDelta> {
     let first = header.split(',').next()?.trim().trim_matches('"');
     let (_, tail) = first.rsplit_once('(')?;
     let minutes: i64 = tail.strip_suffix(')')?.trim().parse().ok()?;
-    (minutes.abs() <= 24 * 60).then(|| TimeDelta::minutes(minutes))
+    // A range check, not `abs()`, which overflows for the smallest i64.
+    (-24 * 60..=24 * 60).contains(&minutes).then(|| TimeDelta::minutes(minutes))
 }
 
 /// `phases` (local time) on the log's clock (UTC), by typeperf's bias in `header`; `None` when
@@ -265,6 +266,8 @@ mod tests {
         assert_eq!(typeperf_bias("\"(PDH-CSV 4.0) (Pacific Standard Time)(480)\""), Some(TimeDelta::hours(8)));
         assert_eq!(typeperf_bias("\"(PDH-CSV 4.0)\""), None);
         assert_eq!(typeperf_bias("\"(PDH-CSV 4.0) (X)(99999)\""), None);
+        // The smallest i64 has no absolute value: refused, not an overflow.
+        assert_eq!(typeperf_bias("\"(PDH-CSV 4.0) (X)(-9223372036854775808)\""), None);
         assert_eq!(typeperf_bias(""), None);
         // A real run: phases at 19:29 local, painter lines at 18:29Z.
         let local = Phases {

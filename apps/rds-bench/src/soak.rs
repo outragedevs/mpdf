@@ -32,13 +32,13 @@ pub const ROW_INTERVAL: Duration = Duration::from_secs(60);
 /// The header of `soak.csv`. Each row sums the app's processes (its job object); a value that
 /// could not be read for every process is a blank cell, which the verdict leaves out.
 pub const SOAK_CSV_HEADER: &str = "time,gdi,user,handles,private_bytes";
-#[cfg(windows)]
 /// The header of `cycles.csv`, one row per cycle: when it was planned to start and when its
 /// scrolling did (`late_s` later, after waiting for the session to be connected), the notches
 /// sent, whether the window was still maximised when the cycle began and when its screen was
 /// captured (a reconnect can un-maximise it, which changes the picture), whether the screen
-/// capture worked (`ok`, `failed`, or blank when none was taken), and what went wrong.
-pub const CYCLES_CSV_HEADER: &str = "cycle,planned,scroll_start,late_s,notches,maximized_before,maximized_at_capture,screen,note";
+/// capture worked (`ok`, `failed`, or blank when none was taken), whether the cycle did all it
+/// should (`complete`: every notch, page 1 after `Home`, a capture), and what went wrong.
+pub const CYCLES_CSV_HEADER: &str = "cycle,planned,scroll_start,late_s,notches,maximized_before,maximized_at_capture,screen,complete,note";
 #[cfg(windows)]
 /// How long an external tool the agent runs (`cmd`, `wevtutil`, `tasklist`, `typeperf`,
 /// `taskkill`) may take before it is ended and the run fails with that as its error.
@@ -174,8 +174,12 @@ pub struct SoakVerdict {
     pub private_mb_per_hour: f64,
     /// The largest private memory after the warm-up less the largest during it, MiB.
     pub private_peak_over_warmup_mb: f64,
-    /// Every cycle's pictures are identical to the first cycle's.
+    /// Every cycle's pictures are identical to the first cycle's, and each cycle's screen
+    /// capture to its own buffer picture.
     pub screenshots_identical: bool,
+    /// Every cycle sent all its notches, came back to page 1 and was captured
+    /// (`cycles.csv`'s `complete`).
+    pub cycles_complete: bool,
     /// All of the limits held. Too few rows after the warm-up to tell (fewer than two with every
     /// value) is not flat; the measures it could not work out are then 0.
     pub flat: bool,
@@ -184,10 +188,12 @@ pub struct SoakVerdict {
 /// The verdict over `rows`, the first `warmup_minutes` (from the first row) being the warm-up,
 /// and `picture_max`: the largest channel difference of each later cycle's pictures against the
 /// first cycle's (255 for one that is missing or cannot be compared). No pictures at all is not
-/// identical.
-pub fn verdict(rows: &[SoakRow], warmup_minutes: u32, picture_max: &[u8]) -> SoakVerdict {
+/// identical. `cycles_complete` is whether every cycle did all it should ([`incomplete_cycles`]).
+pub fn verdict(rows: &[SoakRow], warmup_minutes: u32, picture_max: &[u8], cycles_complete: bool) -> SoakVerdict {
     let first = rows.iter().map(|r| r.time).min();
-    let warmup_end = first.map(|t| t + TimeDelta::minutes(i64::from(warmup_minutes)));
+    // A time near the end of what chrono holds (the file comes from the server) leaves no
+    // warm-up end, and so nothing after it: not flat, never a panic.
+    let warmup_end = first.and_then(|t| t.checked_add_signed(TimeDelta::minutes(i64::from(warmup_minutes))));
     // The row at the boundary belongs to both, so the warm-up always has the first row.
     let warm: Vec<&SoakRow> = rows.iter().filter(|r| warmup_end.is_some_and(|end| r.time <= end)).collect();
     let after: Vec<&SoakRow> = rows.iter().filter(|r| warmup_end.is_some_and(|end| r.time >= end)).collect();
@@ -216,7 +222,8 @@ pub fn verdict(rows: &[SoakRow], warmup_minutes: u32, picture_max: &[u8]) -> Soa
         && handles.is_some_and(|h| h <= MAX_HANDLES_PER_HOUR)
         && private.is_some_and(|p| p <= MAX_PRIVATE_MB_PER_HOUR)
         && over.is_some_and(|o| o <= MAX_PEAK_OVER_WARMUP_MB)
-        && screenshots_identical;
+        && screenshots_identical
+        && cycles_complete;
     SoakVerdict {
         gdi_range,
         user_range,
@@ -224,6 +231,7 @@ pub fn verdict(rows: &[SoakRow], warmup_minutes: u32, picture_max: &[u8]) -> Soa
         private_mb_per_hour: private.unwrap_or(0.0),
         private_peak_over_warmup_mb: over.unwrap_or(0.0),
         screenshots_identical,
+        cycles_complete,
         flat,
     }
 }
@@ -242,12 +250,28 @@ fn least_squares_slope(points: &[(f64, f64)]) -> Option<f64> {
     (sxx > 0.0).then(|| sxy / sxx)
 }
 
-/// Each later cycle's pictures against the first cycle's, both kinds ([`PICTURES`]): the largest
-/// channel difference, 255 for a picture that is missing or cannot be compared, and a note for
-/// each of those.
+/// Each later cycle's pictures against the first cycle's, both kinds ([`PICTURES`]), and each
+/// cycle's screen capture against its own buffer picture, so a screen that stayed black or stale
+/// in every cycle alike does not pass: the largest channel difference, 255 for a picture that is
+/// missing or cannot be compared, and a note for each of those.
 pub fn picture_diffs(dir: &Path, cycles: u32) -> (Vec<u8>, Vec<String>) {
     let mut diffs = Vec::new();
     let mut notes = Vec::new();
+    for cycle in 1..=cycles {
+        let (buffer, screen) = (picture_name("cycle", cycle), picture_name("screen", cycle));
+        match crate::png_diff::compare(&dir.join(&buffer), &dir.join(&screen)) {
+            Ok(diff) => {
+                if diff.max_channel > 0 {
+                    notes.push(format!("{screen} differs from {buffer} in {} pixels", diff.pixels_differing));
+                }
+                diffs.push(diff.max_channel);
+            }
+            Err(why) => {
+                notes.push(format!("{screen} against {buffer}: {why}"));
+                diffs.push(u8::MAX);
+            }
+        }
+    }
     for kind in PICTURES {
         let first = dir.join(picture_name(kind, 1));
         for cycle in 2..=cycles {
@@ -264,10 +288,43 @@ pub fn picture_diffs(dir: &Path, cycles: u32) -> (Vec<u8>, Vec<String>) {
     (diffs, notes)
 }
 
+/// Why cycles in `cycles.csv` are not complete: a row whose `complete` is not `true`, a cycle
+/// with no row, a row for a cycle beyond `cycles`, or a file that does not read. Empty when
+/// every cycle `1..=cycles` has one complete row.
+pub fn incomplete_cycles(text: &str, cycles: u32) -> Vec<String> {
+    let mut lines = text.lines();
+    if lines.next().map(str::trim) != Some(CYCLES_CSV_HEADER) {
+        return vec![format!("cycles.csv: the first line is not `{CYCLES_CSV_HEADER}`")];
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    let mut reasons = Vec::new();
+    for line in lines.filter(|l| !l.trim().is_empty()) {
+        let cells: Vec<&str> = line.splitn(10, ',').collect();
+        let (Some(cycle), Some(complete)) = (cells.first().and_then(|c| c.trim().parse::<u32>().ok()), cells.get(8)) else {
+            reasons.push(format!("cycles.csv: a line that does not read: `{}`", line.chars().take(80).collect::<String>()));
+            continue;
+        };
+        if cycle == 0 || cycle > cycles || !seen.insert(cycle) {
+            reasons.push(format!("cycles.csv: an unexpected row for cycle {cycle}"));
+        } else if complete.trim() != "true" {
+            reasons.push(format!("cycle {cycle} is not complete: {}", cells.get(9).map_or("", |n| n.trim())));
+        }
+        if reasons.len() > 100 {
+            break;
+        }
+    }
+    reasons.extend((1..=cycles).filter(|c| !seen.contains(c)).take(100).map(|c| format!("cycle {c} has no row in cycles.csv")));
+    reasons
+}
+
 #[cfg(any(windows, test))]
 /// Most output kept from a tool; more is read and dropped, so the tool never stalls on a full
 /// pipe.
 const MAX_TOOL_OUTPUT: u64 = 64 * 1024;
+
+#[cfg(any(windows, test))]
+/// How long an ended tool is waited for before it is left behind.
+const REAP_LIMIT: Duration = Duration::from_secs(5);
 
 #[cfg(any(windows, test))]
 /// Why a tool run by [`run_with_timeout`] gave no output.
@@ -305,9 +362,14 @@ pub fn run_with_timeout(command: &mut Command, limit: Duration) -> Result<Output
         .map_err(|e| ToolError::Failed(format!("cannot run {what}: {e}")))?;
     let readers = read_all(child.stdout.take().map(|p| Box::new(p) as Box<dyn std::io::Read + Send>))
         .and_then(|out| Ok((out, read_all(child.stderr.take().map(|p| Box::new(p) as Box<dyn std::io::Read + Send>))?)));
+    // Ended and then waited for at most a few seconds: a tool that cannot be ended (Windows
+    // still cancelling its I/O) must not hold the agent either. It is then left behind.
     let end_child = |child: &mut std::process::Child| {
         let _ = child.kill();
-        let _ = child.wait();
+        let reaped = Instant::now() + REAP_LIMIT;
+        while matches!(child.try_wait(), Ok(None)) && Instant::now() < reaped {
+            std::thread::sleep(Duration::from_millis(50));
+        }
     };
     let (stdout, stderr) = match readers {
         Ok(readers) => readers,
@@ -418,11 +480,11 @@ mod tests {
 
     #[test]
     fn a_flat_soak_passes_and_a_leak_fails() {
-        assert!(verdict(&rows_flat(), 60, &[0, 0, 0]).flat);
+        assert!(verdict(&rows_flat(), 60, &[0, 0, 0], true).flat);
         let leaking = rows_with_private_growth_mb_per_hour(5.0);
-        let v = verdict(&leaking, 60, &[0, 0, 0]);
+        let v = verdict(&leaking, 60, &[0, 0, 0], true);
         assert!(!v.flat && v.private_mb_per_hour > 4.9);
-        assert!(!verdict(&rows_flat(), 60, &[0, 3, 0]).screenshots_identical);
+        assert!(!verdict(&rows_flat(), 60, &[0, 3, 0], true).screenshots_identical);
     }
 
     #[test]
@@ -431,18 +493,18 @@ mod tests {
         for (minute, row) in growing.iter_mut().enumerate() {
             row.handles = Some(400 + u32::try_from(minute).unwrap() / 4); // 15 an hour
         }
-        let v = verdict(&growing, 60, &[0]);
+        let v = verdict(&growing, 60, &[0], true);
         assert!(!v.flat && v.handles_per_hour > 14.0, "{v:?}");
         let mut gdi = rows_flat();
         gdi.last_mut().unwrap().gdi = Some(510);
-        assert_eq!(verdict(&gdi, 60, &[0]).gdi_range, 10);
-        assert!(!verdict(&gdi, 60, &[0]).flat);
+        assert_eq!(verdict(&gdi, 60, &[0], true).gdi_range, 10);
+        assert!(!verdict(&gdi, 60, &[0], true).flat);
         // A jump after the warm-up that then stays is a slope of almost nothing but a new peak.
         let mut jump = rows_flat();
         for row in jump.iter_mut().skip(7 * 60) {
             row.private_bytes = Some(300 * MIB);
         }
-        let v = verdict(&jump, 60, &[0]);
+        let v = verdict(&jump, 60, &[0], true);
         assert!(!v.flat && v.private_peak_over_warmup_mb > 49.0, "{v:?}");
         // Blank cells are left out, not read as 0.
         let mut blanks = rows_flat();
@@ -450,11 +512,31 @@ mod tests {
             row.gdi = None;
             row.private_bytes = None;
         }
-        assert!(verdict(&blanks, 60, &[0]).flat);
+        assert!(verdict(&blanks, 60, &[0], true).flat);
         // Nothing after the warm-up, or no pictures, is not flat.
-        assert!(!verdict(&rows_flat(), 8 * 60, &[0]).flat);
-        assert!(!verdict(&[], 60, &[0]).flat);
-        assert!(!verdict(&rows_flat(), 60, &[]).flat);
+        assert!(!verdict(&rows_flat(), 8 * 60, &[0], true).flat);
+        assert!(!verdict(&[], 60, &[0], true).flat);
+        assert!(!verdict(&rows_flat(), 60, &[], true).flat);
+        // A cycle that did not do all it should is not flat, whatever the rows say.
+        let v = verdict(&rows_flat(), 60, &[0, 0, 0], false);
+        assert!(!v.flat && !v.cycles_complete);
+        // A time at the end of what chrono holds leaves no warm-up end: not flat, no panic.
+        let last = [SoakRow { time: NaiveDateTime::MAX, gdi: Some(1), user: Some(1), handles: Some(1), private_bytes: Some(1) }];
+        assert!(!verdict(&last, 60, &[0], true).flat);
+    }
+
+    #[test]
+    fn a_cycle_short_of_notches_or_not_back_at_page_one_is_not_complete() {
+        let row = |cycle: u32, complete: &str, note: &str| format!("{cycle},p,s,0.5,300,true,true,ok,{complete},{note}\n");
+        let csv = |rows: &[String]| format!("{CYCLES_CSV_HEADER}\n{}", rows.concat());
+        assert!(incomplete_cycles(&csv(&[row(1, "true", ""), row(2, "true", "")]), 2).is_empty());
+        let reasons = incomplete_cycles(&csv(&[row(1, "true", ""), row(2, "false", "the cycle ended after 120 notches")]), 2);
+        assert_eq!(reasons, ["cycle 2 is not complete: the cycle ended after 120 notches"]);
+        assert_eq!(incomplete_cycles(&csv(&[row(1, "true", "")]), 2), ["cycle 2 has no row in cycles.csv"]);
+        assert_eq!(incomplete_cycles(&csv(&[row(1, "true", ""), row(1, "true", ""), row(2, "true", "")]), 2).len(), 1);
+        assert_eq!(incomplete_cycles(&csv(&[row(1, "true", ""), row(2, "true", ""), row(3, "true", "")]), 2).len(), 1);
+        assert!(!incomplete_cycles("cycle,planned\n1,x\n", 1).is_empty());
+        assert!(!incomplete_cycles(&csv(&["x,y\n".into()]), 1).is_empty());
     }
 
     #[test]
@@ -476,12 +558,20 @@ mod tests {
         assert!(parse_soak_csv(&format!("{SOAK_CSV_HEADER}\n12/04/2026 20:00:00.000,99999999999,2,3,4\n")).unwrap_err().contains("too large"));
     }
 
+    /// A shell running `windows` (cmd) or `unix` (sh), so the tool tests run on both.
+    fn shell(windows: &str, unix: &str) -> std::process::Command {
+        let mut command = std::process::Command::new(if cfg!(windows) { "cmd" } else { "sh" });
+        command.args(if cfg!(windows) { ["/c", windows] } else { ["-c", unix] });
+        command
+    }
+
     #[test]
     fn a_tool_that_finishes_gives_its_output() {
-        let mut echo = std::process::Command::new("sh");
-        echo.args(["-c", "echo hello; echo oops >&2; exit 3"]);
+        let mut echo = shell("echo hello& echo oops 1>&2& exit 3", "echo hello; echo oops >&2; exit 3");
         let output = run_with_timeout(&mut echo, std::time::Duration::from_secs(10)).unwrap();
-        assert_eq!((output.stdout.as_slice(), output.stderr.as_slice(), output.status.code()), (&b"hello\n"[..], &b"oops\n"[..], Some(3)));
+        // cmd ends its lines with CR LF.
+        let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).trim_end().to_owned();
+        assert_eq!((text(&output.stdout), text(&output.stderr), output.status.code()), ("hello".into(), "oops".into(), Some(3)));
         assert!(
             run_with_timeout(&mut std::process::Command::new("/nonexistent/tool"), std::time::Duration::from_secs(1))
                 .unwrap_err()
@@ -502,8 +592,7 @@ mod tests {
     #[test]
     fn a_tool_that_never_returns_times_out() {
         let started = std::time::Instant::now();
-        let mut sleeping = std::process::Command::new("sleep");
-        sleeping.arg("30");
+        let mut sleeping = shell("ping -n 31 127.0.0.1 >nul", "sleep 30");
         let why = run_with_timeout(&mut sleeping, std::time::Duration::from_secs(1)).unwrap_err();
         assert!(matches!(&why, ToolError::TimedOut(text) if text.contains("within 1 s")), "{why}");
         assert!(started.elapsed() < std::time::Duration::from_secs(10));

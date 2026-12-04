@@ -418,11 +418,15 @@ fn soak_summary(args: &[String]) -> Result<(), Failure> {
     let csv_path = dir.join("soak.csv");
     let rows = soak::parse_soak_csv(&read_text(&csv_path, counters::MAX_CSV_BYTES)?)
         .map_err(|e| Failure { code: 1, message: format!("{}: {e}", csv_path.display()) })?;
-    let (diffs, notes) = soak::picture_diffs(dir, cycles);
+    let (diffs, mut notes) = soak::picture_diffs(dir, cycles);
+    let cycles_path = dir.join("cycles.csv");
+    let incomplete = soak::incomplete_cycles(&read_text(&cycles_path, counters::MAX_CSV_BYTES)?, cycles);
+    let cycles_complete = incomplete.is_empty();
+    notes.extend(incomplete);
     for note in &notes {
         err!("rds-bench: {note}");
     }
-    let verdict = soak::verdict(&rows, warmup, &diffs);
+    let verdict = soak::verdict(&rows, warmup, &diffs, cycles_complete);
     let text = serde_json::to_string_pretty(&verdict).map_err(|e| Failure { code: 1, message: format!("verdict: {e}") })?;
     out!("{text}");
     let error_path = dir.join("error.txt");
@@ -910,6 +914,11 @@ mod tests {
             csv.push_str(&format!("12/04/2026 {:02}:{:02}:00.000,500,300,400,{}\n", 20 + minute / 60, minute % 60, 200 * soak::MIB));
         }
         std::fs::write(dir.join("soak.csv"), csv).unwrap();
+        let mut cycles = format!("{}\n", soak::CYCLES_CSV_HEADER);
+        for cycle in 1..=3 {
+            cycles.push_str(&format!("{cycle},p,s,0.5,300,true,true,ok,true,\n"));
+        }
+        std::fs::write(dir.join("cycles.csv"), cycles).unwrap();
         for kind in soak::PICTURES {
             for cycle in 1..=3 {
                 write_png(&dir.join(soak::picture_name(kind, cycle)), &[7; 16]);
@@ -932,6 +941,20 @@ mod tests {
         std::fs::remove_file(dir.join(soak::picture_name("cycle", 2))).unwrap();
         assert!(matches!(run(&strings(&["soak-summary", at])), Err(Failure { code: 1, .. })));
         write_png(&dir.join(soak::picture_name("cycle", 2)), &[7; 16]);
+        // A cycle that ended short of its notches fails the soak.
+        let cycles = std::fs::read_to_string(dir.join("cycles.csv")).unwrap();
+        std::fs::write(dir.join("cycles.csv"), cycles.replace("2,p,s,0.5,300,true,true,ok,true,", "2,p,s,0.5,120,true,true,ok,false,ended")).unwrap();
+        assert!(matches!(run(&strings(&["soak-summary", at])), Err(Failure { code: 1, ref message }) if message.contains("not flat")));
+        std::fs::write(dir.join("cycles.csv"), cycles).unwrap();
+        // A screen that shows the same thing in every cycle, but not what mPDF drew, fails it.
+        for cycle in 1..=3 {
+            write_png(&dir.join(soak::picture_name("screen", cycle)), &[0; 16]);
+        }
+        assert!(matches!(run(&strings(&["soak-summary", at])), Err(Failure { code: 1, ref message }) if message.contains("not flat")));
+        for cycle in 1..=3 {
+            write_png(&dir.join(soak::picture_name("screen", cycle)), &[7; 16]);
+        }
+        assert!(run(&strings(&["soak-summary", at])).is_ok());
         // A soak that failed fails whatever its rows say.
         std::fs::write(dir.join("error.txt"), "the app went away in cycle 2\n").unwrap();
         assert!(matches!(run(&strings(&["soak-summary", at])), Err(Failure { code: 1, ref message }) if message.contains("went away")));

@@ -23,16 +23,10 @@ pub fn spread(values: &[f64]) -> Option<f64> {
 /// The resolution of RemoteFX's Average Encoding Time: whole milliseconds.
 pub const ENCODING_STEP_MS: f64 = 1.0;
 
-/// One tick of Windows' CPU accounting in percent of a core over a second (15.625 ms); the scroll
-/// phase's median moves by this over its seconds at the least.
+/// One tick of Windows' CPU accounting (15.625 ms) in percent of a core over one of the job's
+/// one-second readings. The scroll CPU is the median of those readings, not the phase's total,
+/// so it moves in steps of one tick whatever the phase's length.
 pub const CPU_TICK_PCT: f64 = 1.5625;
-
-/// The smallest change the CPU median can show over a scroll phase of `scroll_seconds`, in
-/// percent of a core: one tick a second over the phase. `None` for a phase that is not a
-/// positive number of seconds.
-pub fn cpu_step(scroll_seconds: f64) -> Option<f64> {
-    (scroll_seconds.is_finite() && scroll_seconds > 0.0).then(|| CPU_TICK_PCT * 100.0 / scroll_seconds)
-}
 
 /// `max − min`. `None` below two values or for a value that is not a number or negative, as
 /// [`spread`].
@@ -62,10 +56,9 @@ pub fn repeatable_encoding(values: &[f64]) -> bool {
     agrees(values, Some(ENCODING_STEP_MS))
 }
 
-/// Whether CPU medians (percent of a core) over a scroll phase of `scroll_seconds` agree: by
-/// spread, or within one [`cpu_step`].
-pub fn repeatable_cpu(values: &[f64], scroll_seconds: f64) -> bool {
-    agrees(values, cpu_step(scroll_seconds))
+/// Whether CPU medians (percent of a core) agree: by spread, or within one [`CPU_TICK_PCT`].
+pub fn repeatable_cpu(values: &[f64]) -> bool {
+    agrees(values, Some(CPU_TICK_PCT))
 }
 
 /// One metric's spread across the runs, and the counter step its values may differ by.
@@ -89,7 +82,7 @@ enum Step {
     Spread,
     /// [`ENCODING_STEP_MS`].
     Encoding,
-    /// [`cpu_step`] of the runs' scroll phase.
+    /// [`CPU_TICK_PCT`].
     Cpu,
 }
 
@@ -99,17 +92,6 @@ const GATED: [(&str, Read, Step); 3] = [
     ("output_fps", |s| s.output_fps, Step::Spread),
     ("encoding_ms", |s| s.encoding_ms, Step::Encoding),
 ];
-
-/// The runs' scroll phase in seconds, from the plan in their fingerprints. The runs of a group
-/// share their plan; one without a fingerprint, or plans that differ, give none.
-fn scroll_seconds(runs: &[RunSummary]) -> Option<f64> {
-    let mut plans = runs.iter().map(|r| r.fingerprint.as_ref().map(|f| f.plan.scroll_ms));
-    let first = plans.next()??;
-    if plans.any(|p| p != Some(first)) {
-        return None;
-    }
-    Some(f64::from(first) / 1000.0)
-}
 
 /// The spread of each gated metric. A metric missing from any run has no spread and fails:
 /// a missing number is never taken for an agreeing one.
@@ -123,10 +105,7 @@ pub fn repeatable(runs: &[RunSummary]) -> Vec<Verdict> {
                 (None, _) => (false, None),
                 (Some(v), Step::Spread) => (agrees(v, None), None),
                 (Some(v), Step::Encoding) => (repeatable_encoding(v), Some(ENCODING_STEP_MS)),
-                (Some(v), Step::Cpu) => match scroll_seconds(runs) {
-                    Some(seconds) => (repeatable_cpu(v, seconds), cpu_step(seconds)),
-                    None => (agrees(v, None), None),
-                },
+                (Some(v), Step::Cpu) => (repeatable_cpu(v), Some(CPU_TICK_PCT)),
             };
             Verdict { metric: (*metric).to_owned(), spread, step, ok }
         })
@@ -204,34 +183,35 @@ mod tests {
     fn a_difference_of_one_counter_step_is_repeatable() {
         assert!(repeatable_encoding(&[3.0, 4.0, 4.0]));
         assert!(!repeatable_encoding(&[3.0, 5.0, 4.0]));
-        assert!(repeatable_cpu(&[16.8, 18.3, 18.4], 20.0)); // spread below one 1.6 % tick a second over 20 s
-        // Over 20 s one tick is 7.8125 % of a core; 9 points apart at a median near 20 is neither.
-        assert!(!repeatable_cpu(&[16.0, 20.0, 25.0], 20.0));
+        assert!(repeatable_cpu(&[16.8, 18.3, 18.4])); // a spread below 10 %
+        assert!(repeatable_cpu(&[3.2, 4.7, 4.7])); // one tick apart: a 34 % spread
+        // The median of one-second readings moves by one 1.5625 % tick; 6 points apart near 20
+        // is neither within a tick nor within 10 %.
+        assert!(!repeatable_cpu(&[16.0, 22.0, 18.0]));
+        assert!(!repeatable_cpu(&[16.0, 20.0, 25.0]));
         // A missing or bad value, or an unknown scroll time, never passes by the step.
         assert!(!repeatable_encoding(&[3.0]));
         assert!(!repeatable_encoding(&[3.0, f64::NAN]));
-        assert!(!repeatable_cpu(&[0.0, 1.0], 0.0));
-        assert!(!repeatable_cpu(&[0.0, 9.0], f64::NAN));
+        assert!(!repeatable_cpu(&[0.0, f64::NAN]));
+        assert!(!repeatable_cpu(&[0.0, 9.0]));
         // Zero CPU in every run agrees, by the step.
-        assert!(repeatable_cpu(&[0.0, 0.0, 0.0], 20.0));
+        assert!(repeatable_cpu(&[0.0, 0.0, 0.0]));
     }
 
     #[test]
     fn the_gate_uses_the_counter_step_of_each_metric() {
-        // A 33 % spread, but 6 points apart: within one CPU step over 20 s.
-        let mut runs = runs_with_cpu(&[16.0, 18.3, 22.0]);
+        // A 34 % spread, but one tick apart.
+        let mut runs = runs_with_cpu(&[3.2, 4.7, 4.6]);
         for (r, enc) in runs.iter_mut().zip([3.0, 4.0, 4.0]) {
             r.encoding_ms = Some(enc);
-        }
-        // Without the run's plan the scroll time is unknown: the CPU falls back to the spread.
-        assert!(!repeatable(&runs)[0].ok);
-        for r in &mut runs {
-            r.fingerprint = Some(fingerprint(20_000));
         }
         let verdicts = repeatable(&runs);
         assert!(verdicts.iter().all(|v| v.ok), "{verdicts:?}");
         assert_eq!(verdicts[2].step, Some(1.0));
-        assert_eq!(verdicts[0].step, Some(7.8125));
+        assert_eq!(verdicts[0].step, Some(1.5625));
+        // Six points apart near 20 is a 33 % spread and four ticks: not repeatable.
+        let runs = runs_with_cpu(&[16.0, 18.3, 22.0]);
+        assert!(!repeatable(&runs)[0].ok);
     }
 
     #[test]
@@ -248,14 +228,5 @@ mod tests {
         assert_eq!((paint.values.as_slice(), paint.spread), ([Some(1.0), None].as_slice(), None));
         assert!(info.iter().any(|i| i.metric == "cpu_ms_per_output_frame"));
         assert!(info.iter().any(|i| i.metric == "painter.shifted_mpx_per_frame"));
-    }
-
-    const FINGERPRINT: &str = r#"{"app":"mpdf","exe":"C:/mpdf.exe","exe_sha256":"00","args":[],"env":{},"pdf":"C:/bench.pdf","pdf_sha256":"00",
-        "plan":{"warmup_ms":5000,"scroll_ms":20000,"notches_per_second":20,"idle_ms":10000},"client":"mstsc","os_build":null,"host":"h","session":null,"screen":[1920,1080]}"#;
-
-    fn fingerprint(scroll_ms: u32) -> crate::identity::Fingerprint {
-        let mut f: crate::identity::Fingerprint = serde_json::from_str(FINGERPRINT).unwrap();
-        f.plan.scroll_ms = scroll_ms;
-        f
     }
 }

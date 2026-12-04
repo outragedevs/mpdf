@@ -85,7 +85,10 @@ then three rounds of a plain run and a run limited to the first logical processo
   as its own step (100 per five seconds), and 1.6 points more CPU in the median, one of
   Windows' 1.6 % counter steps. The painter's 95th percentile rises from 2.3 to 2.6 ms. These one-processor
   numbers are the trial's reference for the step-3 painter.
-- `compare` says `repeatable: yes` for both groups.
+- `compare` says `repeatable: yes` for the one-processor runs (CPU 8.5 %, frames 3.2 %) and
+  `repeatable: no` for the plain runs: frames and encoding repeat, the CPU spreads 26.8 %
+  (15.7 to 20.3 %, three of Windows' 1.6 % steps). A few percent of a core is too little for the
+  counter to repeat to 10 %, as with Acrobat in the baseline.
 - At this speed a run reaches the 200-page document's last page at the end of the scroll phase
   (page 200 in every run's `ui state` afterwards), and the frame rate holds until the phase
   ends. A faster build would reach the end earlier and measure idle time as scrolling, so its

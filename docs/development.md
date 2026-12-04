@@ -261,7 +261,9 @@ disconnected and reconnected from outside (a FreeRDP loop on another machine). C
 n − 1 cycle lengths after the first, on the agent's own clock. A cycle starts scrolling only once
 `SendInput` gets through (it fails while the session is disconnected or locked), and
 `cycles.csv` records how late that was. Each cycle sends 300 wheel notches at 20 a second (a
-disconnect part way is waited out and the rest sent after clicking into the window again), then
+disconnect part way is waited out and the rest sent after clicking into the window again; before
+every notch the cursor, window and focus are checked as in a scroll run, and the window is
+clicked into again when they fail), then
 `ui key key=Home`, waits 5 s, saves `ui state` and `ui screenshot` (mPDF's own buffer) and copies
 the window's client area from the session's screen with PowerShell's
 `Graphics.CopyFromScreen` (winsafe reads pixels back only through an `unsafe` call). A capture
@@ -319,18 +321,21 @@ label starting with `mstsc`, and unknown when there were more (or for a client e
 RemoteFX counters are those of the
 session's own instance: window station `RDP-Tcp#1` is instance `RDP-Tcp 1`. The summary carries
 the run's id and fingerprint. `rds-bench compare RUN_DIR RUN_DIR...` says whether repeated runs
-agree within 10 %, and refuses invalid runs, a run given twice (by path or by run id), a run
+agree within 10 % (or, for scroll CPU and encoding time, within one step of their counter: one
+15.625 ms tick of CPU time in a one-second reading, one millisecond), and refuses invalid runs, a run given twice (by path or by run id), a run
 without `run.json`, a `summary.json` that is not the summary of its folder's `run.json`, and runs
 whose fingerprints differ, naming the fields.
 
 `rds-bench soak-summary RUN_DIR [--warmup-minutes N]` (60 unless given) prints a soak's verdict:
 the range of GDI and USER objects after the warm-up, the least-squares growth of handles and of
 private memory per hour after it, the private peak after the warm-up over the peak during it,
-and whether every cycle's buffer and screen pictures are identical to the first cycle's
-(`png-diff` max 0). `flat` needs GDI and USER ranges of at most 2, at most 10 handles and 2 MiB an
-hour, a peak at most 32 MiB over the warm-up's, and every picture checked and identical: a
-missing picture (a failed capture, a cycle that was never connected) is unknown and fails it. It
-exits 1 unless the soak is flat, and also when the run has an `error.txt`.
+whether every cycle's buffer and screen pictures are identical to the first cycle's and each
+screen picture to its own cycle's buffer (`png-diff` max 0), and whether every cycle is
+`complete` in `cycles.csv` (all its notches, page 1 after `Home`, a screen capture). `flat`
+needs GDI and USER ranges of at most 2, at most 10 handles and 2 MiB an hour, a peak at most
+32 MiB over the warm-up's, every picture checked and identical (a missing picture, from a
+failed capture or a cycle that was never connected, is unknown and fails it) and every cycle
+complete. It exits 1 unless the soak is flat, and also when the run has an `error.txt`.
 
 **What the server sends.** Connected with FreeRDP at `/log-level:TRACE`, `rds-bench gfx-log
 FILE` counts the graphics messages in the client's log: copies within the screen
