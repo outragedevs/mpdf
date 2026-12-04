@@ -178,8 +178,6 @@ so nothing measured runs over ssh. A local user (here `bench`) runs `rds-bench a
 Remote Desktop session. Set up once, as an administrator:
 
 - create the user and add it to *Remote Desktop Users*;
-- enable per-process input delay counters:
-  `reg add "HKLM\Software\Policies\Microsoft\Windows NT\Terminal Services" /v EnableLagCounter /t REG_DWORD /d 1 /f`;
 - put a shortcut to `rds-bench.exe agent --queue C:\bench\queue --runs C:\bench\runs` in the
   user's Startup folder, and give the user write access to both folders;
 - let nobody else write to the queue folder: a job names a program, and the agent starts it as
@@ -187,9 +185,9 @@ Remote Desktop session. Set up once, as an administrator:
   `icacls C:\bench\queue /inheritance:r /grant:r "Administrators:(OI)(CI)F" "SYSTEM:(OI)(CI)F" "bench:(OI)(CI)M"`;
 - log the user off and on again.
 
-Windows lets only administrators read the *User Input Delay* counters; a plain user, even in
-*Performance Monitor Users*, gets "No valid counters", and the summary then lists them under
-`missing`.
+Input delay is not measured: Windows lets only administrators read the *User Input Delay*
+counters, a plain user, even in *Performance Monitor Users*, gets "No valid counters", and the
+summary then lists them under `missing`.
 
 **The client.** Connect to the session as that user with `mstsc` (on the server, to `127.0.0.2`,
 from an administrator's console session), or with FreeRDP from another machine
@@ -267,7 +265,9 @@ disconnect part way is waited out and the rest sent after clicking into the wind
 `ui key key=Home`, waits 5 s, saves `ui state` and `ui screenshot` (mPDF's own buffer) and copies
 the window's client area from the session's screen with PowerShell's
 `Graphics.CopyFromScreen` (winsafe reads pixels back only through an `unsafe` call). A capture
-that fails or takes over 30 s leaves no picture and is noted in `cycles.csv`. A dialog in mPDF,
+that fails or takes over 30 s leaves no picture and is noted in `cycles.csv`, and so does a
+capture whose size is not that of mPDF's buffer. The agent declares itself DPI aware, so window
+rectangles and the capture agree in pixels at any display scaling. A dialog in mPDF,
 or the app's window or process going away, ends the soak with `error.txt`. Every minute a row of
 `soak.csv` sums GDI and USER objects, handles and private bytes over the job's processes (blank
 when one could not be read); a row that cannot be written ends the soak at once.
@@ -303,7 +303,7 @@ Times are the server's local time, as typeperf writes them.
 
 **Reading the results.** Copy the run folders to a development machine, then
 `rds-bench summarize RUN_DIR` writes and prints `summary.json` (CPU in percent of one core during
-scrolling and idle, frames sent, encoding time, dwm, input delay p95, GDI and handles (a
+scrolling and idle, frames sent, kilobits sent a second, encoding time, dwm, input delay p95, GDI and handles (a
 typeperf row counts for handles only when every process the job listed on both sides of it has a
 value there, so a helper started after typeperf, which has no column, does not leave a partial sum); a counter
 the run lacks is `null` and named in `missing`; a run with an `error.txt` is marked `invalid`,

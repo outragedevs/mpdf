@@ -174,4 +174,25 @@ Runs left out: two step-0 control runs (default in round 5, `PDFCRAFT_SCROLL_FPS
 that the harness marked invalid because the busy server sent the last of the 400 notches after
 the scroll phase had ended (one 54 ms late). The warm-up run is discarded by rule.
 
-Raw runs stay in the gitignored `plan/rds-runs/`.
+## Summarised again
+
+The kept runs of step 0 and step 1 were summarised again with the harness that measures the
+later steps. It counts the app's CPU only from intervals between two of the job's readings that
+lie wholly inside a phase, where the earlier summaries also used intervals that reached into the
+warm-up or the idle phase. The medians move by less than one counter step:
+
+| Group | Scroll CPU before → again | Output FPS before → again | Encoding ms |
+|---|---|---|---|
+| Acrobat (baseline) | 4.7 → 4.7 | 20.4 → 20.4 | 2 → 2 |
+| step 1 default | 134 → 134 | 10.5 → 10.5 | 3.25 → 3.25 |
+| step 1 `PDFCRAFT_SCROLL_FPS=0` | 133 → 137 | 10.7 → 10.7 | 4 → 4 |
+| step 0 control, default | 509 → 511 | 4.8 → 4.8 | 4 → 4 |
+| step 0 control, `PDFCRAFT_SCROLL_FPS=0` | 503 → 506 | 4.8 → 4.8 | 4 → 4 |
+
+Acrobat's idle CPU is 7.8 % of a core again, against 6 %: the idle phase is 10 s, so one
+interval more or less moves it by more than at scrolling. The tables above keep the published
+figures. The baseline's mPDF rows were measured before the app's job was recorded (no job
+readings), so only their frame rate and encoding time can be summarised again: 4.8 and 4.7
+frames a second, 4 ms, as published.
+
+The raw runs are kept outside the repository.
