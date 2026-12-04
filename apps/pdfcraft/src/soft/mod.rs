@@ -18,7 +18,7 @@
 //!
 //! The Windows painter and the runner that own the window come on top of these.
 
-#![allow(dead_code, reason = "wired in by Task 13")]
+#![allow(dead_code, reason = "the painter and runner that use these are not wired in yet")]
 
 mod damage;
 mod marks;
