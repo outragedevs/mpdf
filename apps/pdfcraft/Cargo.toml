@@ -44,6 +44,11 @@ fmv-macos-events = "=0.1.0"
 pollster = "1.0"
 # Generated window histories for the CPU painter's property test (MIT OR Apache-2.0).
 proptest = { workspace = true }
+# Renders the CPU painter's test scenes with wgpu too, to compare the pictures (MIT OR Apache-2.0;
+# egui's own test harness, already used by pdfcraft-ui-egui's tests).
+egui_kittest = { workspace = true, features = ["wgpu"] }
+# Names the harness's rendered picture (MIT OR Apache-2.0; already in the tree).
+image = { version = "0.25", default-features = false }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 # Which GPU drives which display (EnumDisplayDevices), so the window is drawn on the GPU that

@@ -51,7 +51,7 @@ fn endpoint() -> std::io::Result<Endpoint> {
 /// test (declared before the instance, so it's released after the device is dropped).
 static GPU: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-fn gpu() -> std::sync::MutexGuard<'static, ()> {
+pub(crate) fn gpu() -> std::sync::MutexGuard<'static, ()> {
     // A test that panicked while holding it leaves nothing to clean up.
     GPU.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
