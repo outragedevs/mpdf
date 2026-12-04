@@ -149,6 +149,15 @@ pub fn parse_job(text: &str) -> Result<Job, String> {
     if plan.notches_per_second > MAX_NOTCHES_PER_SECOND {
         return Err(format!("the plan sends {} notches a second; at most {MAX_NOTCHES_PER_SECOND}", plan.notches_per_second));
     }
+    // A zoom run whose notches make whole turns ends at the zoom it started at, which the
+    // progress check takes for no change.
+    let notches = crate::schedule::wheel_offsets(plan).len();
+    if job.modifiers.iter().any(|m| m == "ctrl") && notches > 0 && notches.is_multiple_of(2 * crate::tags::ZOOM_TURN) {
+        return Err(format!(
+            "the plan sends {notches} notches, whole turns of {} in and {0} out, so the zoom would end where it started; send another number",
+            crate::tags::ZOOM_TURN
+        ));
+    }
     // A scroll job with no notch would record idle and call it scrolling.
     if matches!(job.kind, JobKind::Scroll { .. }) && crate::schedule::wheel_offsets(plan).is_empty() {
         return Err(format!(
@@ -224,6 +233,11 @@ mod tests {
             parse_job(&text(&Job { modifiers: vec!["ctrl".into()], affinity: Some(1), kind: JobKind::Scroll { control_cli: None }, ..sample() }))
                 .is_ok()
         );
+        // A zoom plan of whole turns (30 a second for 1 s) would end at its first zoom.
+        let mut turns = Job { modifiers: vec!["ctrl".into()], kind: JobKind::Scroll { control_cli: None }, ..sample() };
+        turns.plan.notches_per_second = 30;
+        turns.plan.scroll_ms = 1000;
+        assert!(parse_job(&text(&turns)).unwrap_err().contains("where it started"));
         // A soak or screenshot job never sends the keys: refused.
         let soak = JobKind::Soak { control_cli: "cli".into(), cycles: 2, cycle_minutes: 4 };
         assert!(parse_job(&text(&Job { modifiers: vec!["ctrl".into()], kind: soak, ..sample() })).unwrap_err().contains("scroll"));

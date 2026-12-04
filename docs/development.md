@@ -237,8 +237,9 @@ counter names, so it measures only on an English Windows installation; a run els
 with that reason.
 
 `--modifiers ctrl` holds Ctrl down around each notch, in the same `SendInput` call, so the run
-zooms instead of scrolling, ten notches in and then ten out, again and again, so the zoom never
-stops at mPDF's smallest or largest; no other key is accepted, and only a scroll job holds one. `--affinity N` limits the run's job object
+zooms instead of scrolling, fifteen notches in and then fifteen out, again and again, so the zoom never
+stops at mPDF's smallest or largest (a plan whose notches make whole turns is refused: it would
+end at the zoom it started at); no other key is accepted, and only a scroll job holds one. `--affinity N` limits the run's job object
 to the first N logical processors (1 to 64), from before the app starts, for one-processor runs;
 a machine with fewer processors refuses it. Both are part of the fingerprint, so such runs do not
 compare with plain ones.
@@ -273,8 +274,11 @@ capture whose size is not that of mPDF's buffer. The agent declares itself DPI a
 rectangles and the capture agree in pixels at any display scaling. `ui state` before the first
 notch and after the last shows whether the view moved. A cycle is `complete` in `cycles.csv`
 when it sent every notch, the view moved, `Home` brought page 1 back and the screen was
-captured, all before the cycle's end; `reconnected` says whether the session was seen
-disconnected (input refused, probed once a second) since the cycle before. A dialog in mPDF,
+captured, all before the cycle's end (a window no longer maximised after a reconnect is maximised
+again first); `reconnected` says whether the session's window station name (`rdp-tcp#N` in
+`qwinsta`, new on every connection, kept by a lock) changed since the cycle before. While the
+session is disconnected the agent checks once a second that mPDF's window and process are still
+there. The screen is captured as 24-bit RGB, so its alpha cannot differ from the buffer's. A dialog in mPDF,
 or the app's window or process going away, ends the soak with `error.txt`. Every minute a row of
 `soak.csv` sums GDI and USER objects, handles and private bytes over the job's processes (blank
 when one could not be read); a row that cannot be written ends the soak at once.

@@ -139,11 +139,13 @@ pub fn progress_verdict(before: &UiState, after: &UiState) -> Option<String> {
     })
 }
 
-/// Notches a zoom run turns the same way before it turns back.
-pub const ZOOM_TURN: usize = 10;
+/// Notches a zoom run turns the same way before it turns back. Not a divisor of the default
+/// plan's 400 notches, so the run does not end at the zoom it started at, which the progress
+/// check would take for no change.
+pub const ZOOM_TURN: usize = 15;
 
 /// The wheel delta of notch `index`: one notch down (`-120`) for scrolling; for a zoom run
-/// (`ctrl`) ten notches in, then ten out, and so on, so the zoom changes with every notch
+/// (`ctrl`) [`ZOOM_TURN`] notches in, then as many out, and so on, so the zoom changes with every notch
 /// instead of stopping at mPDF's smallest or largest zoom after a few seconds.
 pub fn notch_delta(index: usize, ctrl: bool) -> i32 {
     if ctrl && (index / ZOOM_TURN).is_multiple_of(2) { 120 } else { -120 }
@@ -187,6 +189,13 @@ pub fn session_name(qwinsta: &str, id: u32) -> Option<String> {
         let found = rest.iter().take(2).any(|f| f.parse::<u32>().ok() == Some(id));
         (found && name.contains('#')).then(|| (*name).to_owned())
     })
+}
+
+/// Whether the session reconnected between two readings of its window station name: Windows
+/// gives a session a new `rdp-tcp#N` on every connection, and locking or unlocking the desktop
+/// keeps it. An unknown name on either side proves nothing.
+pub fn station_changed(before: Option<&str>, after: Option<&str>) -> bool {
+    matches!((before, after), (Some(b), Some(a)) if a != b)
 }
 
 /// Fails when a notch went out more than `max_late_ms` after its planned time: the agent fell
@@ -296,15 +305,17 @@ mod tests {
     #[test]
     fn a_zoom_run_turns_back_before_it_reaches_a_limit() {
         assert!((0..400).all(|i| notch_delta(i, false) == -120));
-        let zoom: Vec<i32> = (0..40).map(|i| notch_delta(i, true)).collect();
-        assert!(zoom[..10].iter().all(|d| *d == 120) && zoom[10..20].iter().all(|d| *d == -120));
-        assert!(zoom[20..30].iter().all(|d| *d == 120) && zoom[30..].iter().all(|d| *d == -120));
-        // Never more than ten steps from where it started.
+        let zoom: Vec<i32> = (0..60).map(|i| notch_delta(i, true)).collect();
+        assert!(zoom[..15].iter().all(|d| *d == 120) && zoom[15..30].iter().all(|d| *d == -120));
+        assert!(zoom[30..45].iter().all(|d| *d == 120) && zoom[45..].iter().all(|d| *d == -120));
+        // Never more than fifteen steps from where it started, and not back there after the
+        // default plan's 400 notches.
         let mut level = 0i32;
         for i in 0..400 {
             level += notch_delta(i, true).signum();
-            assert!((0..=10).contains(&level), "notch {i}: {level}");
+            assert!((0..=15).contains(&level), "notch {i}: {level}");
         }
+        assert_ne!(level, 0);
     }
 
     #[test]
@@ -401,6 +412,15 @@ mod tests {
         // A PDF that shows its document title: the job names that title.
         assert!(title_names_document("Quarterly report — mPDF", "Quarterly report").is_ok());
         assert!(title_names_document("anything", "").is_err());
+    }
+
+    #[test]
+    fn only_a_new_window_station_counts_as_a_reconnect() {
+        assert!(station_changed(Some("rdp-tcp#3"), Some("rdp-tcp#4")));
+        // Locked and unlocked, or a reading taken while disconnected: no proof.
+        assert!(!station_changed(Some("rdp-tcp#3"), Some("rdp-tcp#3")));
+        assert!(!station_changed(None, Some("rdp-tcp#4")));
+        assert!(!station_changed(Some("rdp-tcp#3"), None));
     }
 
     #[test]

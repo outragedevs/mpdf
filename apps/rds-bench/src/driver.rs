@@ -120,7 +120,7 @@ pub fn soak(job: &Job, out: &Path) -> Result<(), String> {
     let private = PrivateDir::create(&job.id)?;
     let control = private.0.join("control.json");
     let app = launch(job, &["--control".into(), control.as_os_str().to_string_lossy().into_owned()])?;
-    let run = SoakRun { job, out, clock, app: &app, cli: control_cli, control: &control, disconnected: std::cell::Cell::new(false) };
+    let run = SoakRun { job, out, clock, app: &app, cli: control_cli, control: &control, station: std::cell::RefCell::new(station_name()) };
     let result = run.run(*cycles, *cycle_minutes);
     let closed = close(job, &app);
     copy_mpdf_log(job, out, log_start);
@@ -135,8 +135,9 @@ struct SoakRun<'a> {
     app: &'a App,
     cli: &'a Path,
     control: &'a Path,
-    /// Whether the session was seen disconnected (input refused) since the last cycle's report.
-    disconnected: std::cell::Cell<bool>,
+    /// The session's window station name at the last cycle's report: a new one means the client
+    /// connected again in between.
+    station: std::cell::RefCell<Option<String>>,
 }
 
 /// What one cycle did, for `cycles.csv`.
@@ -229,10 +230,6 @@ impl SoakRun<'_> {
             if !hwnd.IsWindow() || !self.app.pids().is_ok_and(|pids| pids.contains(&pid)) {
                 return Err(format!("the app's window or its process (pid {pid}) went away in cycle {cycle}"));
             }
-            // Between cycles too: the disconnect the next cycle's pictures follow happens here.
-            if !input_reaches_session() {
-                self.disconnected.set(true);
-            }
             let left = until.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 return Ok(());
@@ -257,7 +254,7 @@ impl SoakRun<'_> {
             reconnected: false,
             notes: Vec::new(),
         };
-        if !self.wait_connected(end) {
+        if !self.wait_connected(end, hwnd)? {
             report.notes.push("the session was not connected during the cycle".into());
             return Ok(report);
         }
@@ -279,9 +276,8 @@ impl SoakRun<'_> {
                 None => match click_centre(hwnd) {
                     Ok(point) => *paced.insert((Instant::now(), report.notches, point)),
                     Err(why) if !input_reaches_session() => {
-                        self.disconnected.set(true);
                         report.notes.push(format!("disconnected before notch {} ({why})", report.notches));
-                        if !self.wait_connected(end) {
+                        if !self.wait_connected(end, hwnd)? {
                             break;
                         }
                         continue;
@@ -300,7 +296,7 @@ impl SoakRun<'_> {
             if let Err(why) = target {
                 report.notes.push(format!("clicked into the window again before notch {} ({why})", report.notches));
                 paced = None;
-                if !self.wait_connected(end) {
+                if !self.wait_connected(end, hwnd)? {
                     break;
                 }
                 continue;
@@ -309,17 +305,23 @@ impl SoakRun<'_> {
                 Ok(()) => report.notches += 1,
                 Err(why) => {
                     report.notes.push(format!("input stopped after notch {} ({why})", report.notches));
-                    self.disconnected.set(true);
                     paced = None;
-                    if !self.wait_connected(end) {
+                    if !self.wait_connected(end, hwnd)? {
                         break;
                     }
                 }
             }
         }
-        if !self.wait_connected(end) {
+        if !self.wait_connected(end, hwnd)? {
             report.notes.push("the session was not connected for the pictures".into());
             return Ok(report);
+        }
+        // A reconnect during the cycle can take the window out of its maximised state, which
+        // changes both pictures; maximise it again and let it settle before they are taken.
+        if !hwnd.IsZoomed() {
+            report.notes.push("maximised again before the pictures".into());
+            maximize(hwnd);
+            std::thread::sleep(soak::SETTLE_AFTER_HOME);
         }
         // The notches must have moved the view, or the cycle drew nothing new: the cursor over a
         // side panel, or a document that fits the window.
@@ -349,7 +351,7 @@ impl SoakRun<'_> {
         // reconnect. A capture that fails leaves no picture, so the cycle's pixels count as not
         // shown to match, never as matching.
         let screen = self.out.join(soak::picture_name("screen", cycle));
-        let captured = if self.wait_connected(end) {
+        let captured = if self.wait_connected(end, hwnd)? {
             report.maximized_at_capture = Some(hwnd.IsZoomed());
             capture_screen(hwnd, &screen).and_then(|()| soak::capture_size_matches(&png, &screen))
         } else {
@@ -369,16 +371,30 @@ impl SoakRun<'_> {
         if !report.in_time {
             report.notes.push("the pictures were taken after the cycle's end".into());
         }
-        report.reconnected = self.disconnected.replace(false);
+        let station = station_name();
+        report.reconnected = tags::station_changed(self.station.borrow().as_deref(), station.as_deref());
+        if station.is_some() {
+            *self.station.borrow_mut() = station;
+        }
         Ok(report)
     }
 
-    /// [`wait_connected`], noting a disconnect it had to wait out.
-    fn wait_connected(&self, end: Instant) -> bool {
-        if !input_reaches_session() {
-            self.disconnected.set(true);
+    /// Waits, probing once a second, until input reaches the session (`false` if it has not by
+    /// `end`), failing as soon as the app's window or process has gone: a disconnect can last
+    /// hours, and the agent must not wait them out for an app that crashed.
+    fn wait_connected(&self, end: Instant, hwnd: &w::HWND) -> Result<bool, String> {
+        loop {
+            if input_reaches_session() {
+                return Ok(true);
+            }
+            if !hwnd.IsWindow() || self.app.pids().map_or(true, |pids| pids.is_empty()) {
+                return Err("the app's window or its process went away while the session was disconnected".into());
+            }
+            if Instant::now() >= end {
+                return Ok(false);
+            }
+            std::thread::sleep(Duration::from_secs(1).min(end.saturating_duration_since(Instant::now())));
         }
-        wait_connected(end)
     }
 }
 
@@ -420,17 +436,11 @@ fn input_reaches_session() -> bool {
     send(w::HwKbMouse::Mouse(w::MOUSEINPUT { dwFlags: co::MOUSEEVENTF::MOVE, ..Default::default() })).is_ok()
 }
 
-/// Waits, probing once a second, until input reaches the session; `false` if it has not by `end`.
-fn wait_connected(end: Instant) -> bool {
-    loop {
-        if input_reaches_session() {
-            return true;
-        }
-        if Instant::now() >= end {
-            return false;
-        }
-        std::thread::sleep(Duration::from_secs(1).min(end.saturating_duration_since(Instant::now())));
-    }
+/// This session's window station name, from `qwinsta`; `None` while disconnected or when it
+/// cannot be read.
+fn station_name() -> Option<String> {
+    let id = own_session().ok()??;
+    tags::session_name(&command_text("qwinsta", &[]).ok()??, id)
 }
 
 /// Writes a row of the app's resources to `soak.csv` every [`soak::ROW_INTERVAL`] on its own
@@ -641,6 +651,11 @@ fn scroll_app(job: &Job, out: &Path, clock: &Clock, app: &App, launched: Instant
     }
     let (hwnd, pid) = find_window(job, app)?;
     maximize(&hwnd);
+    // The window and the control file can come before the document is open: wait for it, as a
+    // screenshot job does, so the state before the first notch has its page. Within the warm-up.
+    if let Some((cli, control)) = checked {
+        wait_document(job, cli, control, out)?;
+    }
     let (cx, cy) = click_centre(&hwnd)?;
     // The click may have landed on a link and opened mPDF's prompt inside its own window, where
     // the window checks below cannot see it: mPDF says so itself.

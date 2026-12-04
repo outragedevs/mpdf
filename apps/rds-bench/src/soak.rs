@@ -36,8 +36,8 @@ pub const SOAK_CSV_HEADER: &str = "time,gdi,user,handles,private_bytes";
 /// scrolling did (`late_s` later, after waiting for the session to be connected), the notches
 /// sent, whether the window was still maximised when the cycle began and when its screen was
 /// captured (a reconnect can un-maximise it, which changes the picture), whether the screen
-/// capture worked (`ok`, `failed`, or blank when none was taken), whether the session was seen
-/// disconnected since the cycle before (`reconnected`), whether the cycle did all it should
+/// capture worked (`ok`, `failed`, or blank when none was taken), whether the session's window station
+/// name changed since the cycle before, so the client connected again (`reconnected`), whether the cycle did all it should
 /// (`complete`: every notch, the view moved, page 1 after `Home`, a capture, all within the
 /// cycle), and what went wrong.
 pub const CYCLES_CSV_HEADER: &str =
@@ -79,7 +79,7 @@ pub fn capture_script(left: i32, top: i32, width: i32, height: i32) -> Option<St
     }
     Some(format!(
         "$ErrorActionPreference = 'Stop'; Add-Type -AssemblyName System.Drawing; \
-         $bitmap = New-Object System.Drawing.Bitmap({width}, {height}); \
+         $bitmap = New-Object System.Drawing.Bitmap({width}, {height}, [System.Drawing.Imaging.PixelFormat]::Format24bppRgb); \
          $graphics = [System.Drawing.Graphics]::FromImage($bitmap); \
          try {{ $graphics.CopyFromScreen({left}, {top}, 0, 0, $bitmap.Size); \
          $bitmap.Save($env:{CAPTURE_OUT_VAR}, [System.Drawing.Imaging.ImageFormat]::Png) }} \
@@ -637,7 +637,11 @@ mod tests {
     #[test]
     fn the_capture_script_holds_only_the_rectangle() {
         let script = capture_script(-8, 12, 1920, 1080).unwrap();
-        assert!(script.contains("Bitmap(1920, 1080)") && script.contains("CopyFromScreen(-8, 12, 0, 0"), "{script}");
+        assert!(
+            script.contains("Bitmap(1920, 1080, [System.Drawing.Imaging.PixelFormat]::Format24bppRgb)")
+                && script.contains("CopyFromScreen(-8, 12, 0, 0"),
+            "{script}"
+        );
         assert!(script.contains(&format!("$env:{CAPTURE_OUT_VAR}")) && !script.contains(".png"), "{script}");
         assert_eq!(capture_script(0, 0, 0, 1080), None);
         assert_eq!(capture_script(0, 0, 1920, -1), None);
