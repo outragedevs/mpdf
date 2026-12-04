@@ -47,6 +47,26 @@ pub fn app_has_focus(focused: Option<WindowAt>) -> Result<(), String> {
     }
 }
 
+/// Checks what `mpdf-cli ui state` printed: the job's PDF is open and active, nothing else is
+/// still opening, and no password is asked for. Before that, a screenshot would show the start
+/// screen or a prompt, not the document.
+pub fn document_ready(state: &str, pdf: &str) -> Result<(), String> {
+    let state: serde_json::Value = serde_json::from_str(state).map_err(|e| format!("`ui state` printed no state: {e}"))?;
+    if state.get("password_prompt").and_then(serde_json::Value::as_bool) == Some(true) {
+        return Err(format!("mPDF asks for a password to open {pdf}"));
+    }
+    if state.get("pending_opens").and_then(serde_json::Value::as_array).is_some_and(|p| !p.is_empty()) {
+        return Err(format!("mPDF is still opening documents ({pdf} among them?)"));
+    }
+    let documents = state.get("documents").and_then(serde_json::Value::as_array).map_or(&[][..], Vec::as_slice);
+    let active = documents.iter().find(|d| d.get("active").and_then(serde_json::Value::as_bool) == Some(true));
+    match active.and_then(|d| d.get("path")).and_then(serde_json::Value::as_str) {
+        Some(path) if path.replace('/', "\\").eq_ignore_ascii_case(&pdf.replace('/', "\\")) => Ok(()),
+        Some(path) => Err(format!("the active document is {path}, not {pdf}")),
+        None => Err(format!("no document is open; {pdf} did not open")),
+    }
+}
+
 /// `root` and every process it started, and they in turn, from (pid, parent pid) pairs. A pid
 /// that Windows reused for a process younger than its "parent" could be wrongly counted; the
 /// depth is bounded so a cycle in the listing ends.
@@ -175,6 +195,22 @@ mod tests {
         assert!(app_has_focus(window(42, false)).unwrap_err().contains("pid 42"));
         assert!(app_has_focus(window(7, false)).unwrap_err().contains("pid 7"));
         assert!(app_has_focus(None).is_err());
+    }
+
+    #[test]
+    fn a_screenshot_waits_for_the_jobs_document() {
+        let pdf = r"C:\bench\bench.pdf";
+        let state = |docs: &str, pending: &str, password: bool| {
+            format!(r#"{{"documents": {docs}, "pending_opens": {pending}, "password_prompt": {password}}}"#)
+        };
+        let open = r#"[{"active": true, "path": "C:\\Bench\\bench.pdf"}]"#;
+        assert!(document_ready(&state(open, "[]", false), pdf).is_ok());
+        assert!(document_ready(&state("[]", "[]", false), pdf).unwrap_err().contains("did not open"));
+        assert!(document_ready(&state(open, r#"["x.pdf"]"#, false), pdf).unwrap_err().contains("still opening"));
+        assert!(document_ready(&state(open, "[]", true), pdf).unwrap_err().contains("password"));
+        let other = r#"[{"active": false, "path": "C:\\bench\\bench.pdf"}, {"active": true, "path": "C:\\o.pdf"}]"#;
+        assert!(document_ready(&state(other, "[]", false), pdf).unwrap_err().contains("o.pdf"));
+        assert!(document_ready("not json", pdf).is_err());
     }
 
     #[test]

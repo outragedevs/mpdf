@@ -35,6 +35,23 @@ impl Phases {
     }
 }
 
+/// Least share of a phase's seconds that must have a counter sample: typeperf samples once a
+/// second, and a run copied before typeperf finished, or a cut-off file, falls short.
+pub const MIN_PHASE_COVERAGE: f64 = 0.8;
+
+/// Why the samples do not cover the scroll and idle phases, if they don't: medians of a few
+/// seconds would pass the repeatability gate without measuring the run.
+pub fn uncovered(samples: &Samples, phases: &Phases) -> Option<String> {
+    let check = |name: &str, start: NaiveDateTime, end: NaiveDateTime| {
+        let seconds = (end - start).num_milliseconds() as f64 / 1000.0;
+        let have = samples.times.iter().filter(|t| start <= **t && **t < end).count();
+        // A phase shorter than two seconds may hold one sample or none by chance.
+        let need = (seconds * MIN_PHASE_COVERAGE).floor();
+        ((have as f64) < need).then(|| format!("counters cover {have} of the {seconds:.0} s {name} phase; at least {need:.0} samples needed"))
+    };
+    check("scroll", phases.scroll_start, phases.scroll_end).or_else(|| check("idle", phases.scroll_end, phases.idle_end))
+}
+
 /// `NaiveDateTime` as a string in typeperf's format (the workspace's chrono has no serde).
 mod local_time {
     use chrono::NaiveDateTime;
@@ -412,6 +429,22 @@ mod tests {
 
     fn scrolling(value: f64) -> impl Fn(u32) -> Option<f64> {
         move |s| Some(if (2..6).contains(&s) { value } else { 0.0 })
+    }
+
+    #[test]
+    fn samples_must_cover_both_phases() {
+        assert_eq!(uncovered(&samples_without_input_delay(), &phases()), None);
+        // Copied after one second of scrolling: one sample of four in scroll, none in idle.
+        let mut cut = samples_without_input_delay();
+        cut.times.truncate(3);
+        for c in &mut cut.columns {
+            c.values.truncate(3);
+        }
+        assert!(uncovered(&cut, &phases()).unwrap().contains("1 of the 4 s scroll"));
+        // Scroll covered, idle missing.
+        let mut no_idle = samples_without_input_delay();
+        no_idle.times.truncate(6);
+        assert!(uncovered(&no_idle, &phases()).unwrap().contains("idle"));
     }
 
     #[test]

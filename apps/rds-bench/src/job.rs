@@ -80,6 +80,13 @@ pub fn parse_job(text: &str) -> Result<Job, String> {
     if plan.notches_per_second > MAX_NOTCHES_PER_SECOND {
         return Err(format!("the plan sends {} notches a second; at most {MAX_NOTCHES_PER_SECOND}", plan.notches_per_second));
     }
+    // A scroll job with no notch would record idle and call it scrolling.
+    if job.kind == JobKind::Scroll && crate::schedule::wheel_offsets(plan).is_empty() {
+        return Err(format!(
+            "the plan sends no wheel notch ({} a second for {} ms); a scroll job needs at least one",
+            plan.notches_per_second, plan.scroll_ms
+        ));
+    }
     Ok(job)
 }
 
@@ -123,6 +130,10 @@ mod tests {
         assert!(parse_job(&text(&bad_id)).unwrap_err().contains("id"));
         let fast = Job { plan: Plan { notches_per_second: u32::MAX, ..Plan::default() }, ..sample() };
         assert!(parse_job(&text(&fast)).unwrap_err().contains("notches a second"));
+        let silent = Job { kind: JobKind::Scroll, plan: Plan { notches_per_second: 0, ..Plan::default() }, ..sample() };
+        assert!(parse_job(&serde_json::to_string(&silent).unwrap()).unwrap_err().contains("no wheel notch"));
+        let short = Job { kind: JobKind::Scroll, plan: Plan { scroll_ms: 10, ..Plan::default() }, ..sample() };
+        assert!(parse_job(&serde_json::to_string(&short).unwrap()).is_err());
         let at_cap = Job { plan: Plan { notches_per_second: MAX_NOTCHES_PER_SECOND, ..Plan::default() }, ..sample() };
         assert!(parse_job(&text(&at_cap)).is_ok());
         let long = Job { plan: Plan { idle_ms: u32::MAX, ..Plan::default() }, ..sample() };

@@ -5908,6 +5908,7 @@ name = "rds-bench"
 version = "0.22.0"
 dependencies = [
  "chrono",
+ "known-folders",
  "lopdf",
  "png 0.18.1",
  "serde",

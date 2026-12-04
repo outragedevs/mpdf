@@ -345,7 +345,7 @@ fn measured_summary(dir: &Path, invalid: Option<String>) -> Result<(), Failure> 
     };
     let mut result = summary::summarize(&samples, &phases, &job.process_names, &session, &gdi);
     result.missing.extend(foreign_names);
-    result.invalid = invalid;
+    result.invalid = invalid.or_else(|| summary::uncovered(&samples, &phases));
     write_summary(dir, &result)
 }
 

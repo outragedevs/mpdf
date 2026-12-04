@@ -1539,6 +1539,7 @@ fn control_wheel_scrolls_the_page_view_and_rejects_bad_parameters() {
         json!({ "x": p.x, "y": p.y, "dy": f64::NAN }),
         json!({ "x": p.x, "y": p.y, "dy": 1e9 }),
         json!({ "x": p.x, "y": p.y, "dy": -3, "steps": 0 }),
+        json!({ "x": p.x, "y": p.y, "dy": -3, "steps": 61 }),
         json!({ "x": p.x, "y": p.y, "dy": -3, "steps": 10_000 }),
         json!({ "x": p.x, "y": p.y, "dy": -3, "unit": "furlong" }),
         json!({ "x": p.x, "y": p.y, "dy": -3, "speed": 2 }),

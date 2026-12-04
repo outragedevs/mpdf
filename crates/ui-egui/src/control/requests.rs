@@ -1,6 +1,13 @@
 use super::screenshot::Geometry;
 use super::{Action, Control, Host, NodeId, Reply, Value, accesskit, json};
 
+/// Most notches one `ui.wheel` call spreads over, one a frame. At the default frame cap while
+/// scrolling (15 a second) they take 4 s, inside the 5 s every queued request gets
+/// (`NOT_DRAWN_TIMEOUT`), so a valid call is not cut off halfway.
+pub(super) const MAX_WHEEL_STEPS: u64 = 60;
+// The bound above must hold when either number changes.
+const _: () = assert!((MAX_WHEEL_STEPS as f64) / (crate::platform::effects::DEFAULT_SCROLL_FPS as f64) < super::NOT_DRAWN_TIMEOUT);
+
 impl Control {
     /// Validate and dispatch one control method, rejecting unknown methods and malformed parameters with
     /// actionable errors.
@@ -129,10 +136,13 @@ impl Control {
         };
         let steps = match p.get("steps") {
             None => 1,
-            Some(v) => v.as_u64().filter(|n| (1..=120).contains(n)).ok_or_else(|| format!("{METHOD}: steps must be a whole number from 1 to 120"))?,
+            Some(v) => v
+                .as_u64()
+                .filter(|n| (1..=MAX_WHEEL_STEPS).contains(n))
+                .ok_or_else(|| format!("{METHOD}: steps must be a whole number from 1 to {MAX_WHEEL_STEPS}"))?,
         };
         let modifiers = modifiers(p.get("modifiers"), METHOD)?;
-        // `steps` is at most 120, so the conversion is exact.
+        // `steps` is at most MAX_WHEEL_STEPS, so the conversion is exact.
         let notch = egui::vec2(dx, dy) / steps as f32;
         let event =
             || egui::Event::MouseWheel { unit, delta: notch, phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Wheel, modifiers };

@@ -47,8 +47,9 @@ pdfcraft-cli ui --control /path/to/control.json wheel x=700 y=400 dy=-3
 `ui.state.comment_tool_pinned` reports the boolean. `ui.set` accepts `true` or `false` and refuses
 other values before changing the preference. This changes interface settings only.
 
-`ui.wheel` turns the mouse wheel over a point (`line`, `point` or `page` units, spread over 1 to 120
-`steps`); a negative `dy` scrolls the document down.
+`ui.wheel` turns the mouse wheel over a point (`line`, `point` or `page` units, spread over 1 to 60
+`steps`, one a frame, so a call ends within 5 s at the 15 fps scroll cap); a negative `dy` scrolls
+the document down.
 
 ## Interface appearance
 
@@ -218,8 +219,8 @@ counter names, so it measures only on an English Windows installation; a run els
 with that reason.
 
 A screenshot job (`--kind screenshot --control-cli mpdf-cli.exe`, mPDF only) starts mPDF with
-`--control`, waits the warm-up, and saves `mpdf-cli ui state` and `ui screenshot`; each call
-gets 60 s.
+`--control`, waits the warm-up and until `ui state` shows the job's PDF open and active (30 s at
+most), and saves that state and `ui screenshot`; each call gets 60 s.
 
 **The run folder** `runs/<id>/`:
 
@@ -232,7 +233,7 @@ gets 60 s.
 | `gdi.csv` | the app's GDI and USER objects, once a second |
 | `wheel.csv` | each notch's planned and actual send time |
 | `phases.json` | start and end of the scroll and idle phases |
-| `mpdf.log` | what mPDF wrote to its diagnostics log on the Desktop during the run, for mPDF jobs |
+| `mpdf.log` | what mPDF wrote to its diagnostics log during the run, for mPDF jobs: from the Desktop, or where mPDF puts it when the Desktop cannot be written |
 | `state.json`, `screen.png` | screenshot jobs |
 | `error.txt` | why a run failed |
 
@@ -242,7 +243,8 @@ Times are the server's local time, as typeperf writes them.
 `rds-bench summarize RUN_DIR` writes and prints `summary.json` (CPU in percent of one core during
 scrolling and idle, frames sent, encoding time, dwm, input delay p95, GDI and handles; a counter
 the run lacks is `null` and named in `missing`; a run with an `error.txt` is marked `invalid`,
-also when it failed before it measured anything or its counters were cut off). The app's counters are those of the processes
+also when it failed before it measured anything or its counters were cut off, and so is a run
+whose samples cover less than 80 % of the scroll or the idle phase). The app's counters are those of the processes
 in `pids.json`, matched by each sample's `ID Process` since Windows renumbers `name#N` instances
 (by process name for a run without it, which also counts the same app in another session), and
 the RemoteFX counters those of the session's own instance: window station `RDP-Tcp#1` is instance `RDP-Tcp 1`. `rds-bench compare

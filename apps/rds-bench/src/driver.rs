@@ -58,9 +58,9 @@ pub fn scroll(job: &Job, out: &Path) -> Result<(), String> {
     let log_start = mpdf_log_len(job);
     let launched = Instant::now();
     let mut app = launch(job, &[])?;
-    let mut owner = None;
-    let result = scroll_app(job, out, &clock, &mut app, launched, &before, &mut owner);
-    let closed = close(job, &mut app, owner);
+    let mut held = Held::default();
+    let result = scroll_app(job, out, &clock, &mut app, launched, &before, &mut held);
+    let closed = close(job, &mut app, &mut held);
     copy_mpdf_log(job, out, log_start);
     result.and(closed)
 }
@@ -77,14 +77,14 @@ pub fn screenshot(job: &Job, out: &Path) -> Result<(), String> {
     let log_start = mpdf_log_len(job);
     let control = out.join("control.json");
     let mut app = launch(job, &["--control".into(), control.as_os_str().to_string_lossy().into_owned()])?;
-    let mut owner = None;
-    let result = screenshot_app(job, out, control_cli, &control, &mut app, &mut owner);
-    let closed = close(job, &mut app, owner);
+    let mut held = Held::default();
+    let result = screenshot_app(job, out, control_cli, &control, &mut app, &mut held);
+    let closed = close(job, &mut app, &mut held);
     copy_mpdf_log(job, out, log_start);
     result.and(closed)
 }
 
-fn screenshot_app(job: &Job, out: &Path, cli: &Path, control: &Path, app: &mut Child, owner: &mut Option<u32>) -> Result<(), String> {
+fn screenshot_app(job: &Job, out: &Path, cli: &Path, control: &Path, app: &mut Child, held: &mut Held) -> Result<(), String> {
     let deadline = Instant::now() + WINDOW_TIMEOUT;
     while !control.is_file() {
         if Instant::now() >= deadline {
@@ -96,12 +96,25 @@ fn screenshot_app(job: &Job, out: &Path, cli: &Path, control: &Path, app: &mut C
         std::thread::sleep(Duration::from_millis(200));
     }
     let (hwnd, pid) = find_window(job, app)?;
-    *owner = Some(pid);
+    held.add(pid);
     maximize(&hwnd);
     // The same settling time a scroll run gives the app before its first notch.
     std::thread::sleep(Duration::from_millis(u64::from(job.plan.warmup_ms)));
     let control_text = control.as_os_str().to_string_lossy().into_owned();
-    let state = run_cli(cli, &["ui", "--control", &control_text, "state"])?;
+    // The job's document must be open and showing before the picture means anything.
+    let pdf = job.pdf.to_string_lossy();
+    let deadline = Instant::now() + WINDOW_TIMEOUT;
+    let state = loop {
+        let state = run_cli(cli, &["ui", "--control", &control_text, "state"])?;
+        match tags::document_ready(&state, &pdf) {
+            Ok(()) => break state,
+            Err(why) if Instant::now() >= deadline => {
+                write_file(&out.join("state.json"), state.as_bytes())?;
+                return Err(format!("{why} (after {} s)", WINDOW_TIMEOUT.as_secs()));
+            }
+            Err(_) => std::thread::sleep(Duration::from_millis(500)),
+        }
+    };
     write_file(&out.join("state.json"), state.as_bytes())?;
     let png = out.join("screen.png");
     run_cli(cli, &["ui", "--control", &control_text, "screenshot", "--out", &png.as_os_str().to_string_lossy()])?;
@@ -156,17 +169,9 @@ fn run_cli(cli: &Path, args: &[&str]) -> Result<String, String> {
     Ok(lossy(&stdout))
 }
 
-fn scroll_app(
-    job: &Job,
-    out: &Path,
-    clock: &Clock,
-    app: &mut Child,
-    launched: Instant,
-    before: &[u32],
-    owner: &mut Option<u32>,
-) -> Result<(), String> {
+fn scroll_app(job: &Job, out: &Path, clock: &Clock, app: &mut Child, launched: Instant, before: &[u32], held: &mut Held) -> Result<(), String> {
     let (hwnd, pid) = find_window(job, app)?;
-    *owner = Some(pid);
+    held.add(pid);
     maximize(&hwnd);
     let rect = hwnd.GetWindowRect().map_err(|e| format!("GetWindowRect: {e}"))?;
     let (cx, cy) = (rect.left / 2 + rect.right / 2, rect.top / 2 + rect.bottom / 2);
@@ -520,57 +525,77 @@ fn find_window(job: &Job, app: &Child) -> Result<(w::HWND, u32), String> {
     }
 }
 
+/// Processes of the app the driver will close, each with an open handle from the moment it was
+/// identified: Windows does not give the pid of a process to another while a handle to it is
+/// open, so closing by pid later cannot reach an unrelated process.
+#[derive(Default)]
+struct Held(Vec<(u32, w::guard::CloseHandleGuard<w::HPROCESS>)>);
+
+impl Held {
+    fn add(&mut self, pid: u32) {
+        if self.0.iter().any(|(p, _)| *p == pid) {
+            return;
+        }
+        let access = co::PROCESS::SYNCHRONIZE | co::PROCESS::TERMINATE | co::PROCESS::QUERY_LIMITED_INFORMATION;
+        if let Ok(handle) = w::HPROCESS::OpenProcess(access, false, pid) {
+            self.0.push((pid, handle));
+        }
+    }
+
+    /// The held processes that have not ended within `timeout` (measured from now, shared).
+    fn running(&self, timeout: Duration) -> Vec<u32> {
+        let end = Instant::now() + timeout;
+        self.0
+            .iter()
+            .filter(|(_, handle)| {
+                let millis = u32::try_from(end.saturating_duration_since(Instant::now()).as_millis()).unwrap_or(u32::MAX);
+                !matches!(handle.WaitForSingleObject(Some(millis)), Ok(co::WAIT::OBJECT_0))
+            })
+            .map(|(pid, _)| *pid)
+            .collect()
+    }
+}
+
 /// Asks the started process, the processes it started and the window's owner to close, and
 /// waits [`CLOSE_GRACE`]. One still running may be asking to save: it is left open and the run
 /// fails, unless the job allows ending it by force (`--close force`, for throwaway documents).
 /// Processes the job did not start are never closed.
-fn close(job: &Job, app: &mut Child, owner: Option<u32>) -> Result<(), String> {
-    let mut pids = launched_pids(app);
-    merge(&mut pids, owner.into_iter().collect());
-    for pid in &pids {
-        let _ = taskkill(*pid, false);
+fn close(job: &Job, app: &mut Child, held: &mut Held) -> Result<(), String> {
+    for pid in launched_pids(app) {
+        held.add(pid);
     }
-    let deadline = Instant::now() + CLOSE_GRACE;
-    let open: Vec<u32> = pids.iter().copied().filter(|pid| !wait_exit(*pid, deadline.saturating_duration_since(Instant::now()))).collect();
+    // Each still runs and is held, so its pid is still its own.
+    for pid in held.running(Duration::ZERO) {
+        let _ = taskkill(pid);
+    }
+    let open = held.running(CLOSE_GRACE);
     if !open.is_empty() && !job.force_close {
         return Err(format!(
             "the app (pids {open:?}) did not close within {} s when asked and was left open; it may be asking to save. Close it, then run the next job",
             CLOSE_GRACE.as_secs()
         ));
     }
-    for pid in &open {
-        let _ = taskkill(*pid, true);
-    }
-    // Reaps the started process; it is gone by now unless even the forced kill failed.
-    let end = Instant::now() + Duration::from_secs(5);
-    while Instant::now() < end {
-        if !matches!(app.try_wait(), Ok(None)) {
-            break;
+    for (pid, handle) in &held.0 {
+        if open.contains(pid) {
+            let _ = handle.TerminateProcess(1);
         }
-        std::thread::sleep(Duration::from_millis(100));
     }
-    if open.iter().any(|p| !wait_exit(*p, Duration::ZERO)) {
-        return Err(format!("the app (pids {open:?}) did not close, even by force"));
+    // Reaps the started process; it is gone by now unless even the forced end failed.
+    let _ = app.try_wait();
+    let left = held.running(Duration::from_secs(5));
+    if !left.is_empty() {
+        return Err(format!("the app (pids {left:?}) did not close, even by force"));
     }
+    let _ = app.wait();
     if !open.is_empty() {
         eprintln!("rds-bench: closed pids {open:?} by force");
     }
     Ok(())
 }
 
-fn taskkill(pid: u32, force: bool) -> bool {
+fn taskkill(pid: u32) -> bool {
     let pid = pid.to_string();
-    let args: &[&str] = if force { &["/f", "/pid", &pid] } else { &["/pid", &pid] };
-    Command::new("taskkill").args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success())
-}
-
-/// Whether the process has ended within `timeout`; one that cannot be opened has ended.
-fn wait_exit(pid: u32, timeout: Duration) -> bool {
-    let Ok(process) = w::HPROCESS::OpenProcess(co::PROCESS::SYNCHRONIZE, false, pid) else {
-        return true;
-    };
-    let millis = u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX);
-    matches!(process.WaitForSingleObject(Some(millis)), Ok(co::WAIT::OBJECT_0))
+    Command::new("taskkill").args(["/pid", &pid]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success())
 }
 
 /// Reads the app's GDI and USER objects once a second on its own thread, until stopped or
@@ -657,24 +682,51 @@ impl Drop for Typeperf {
     }
 }
 
-/// mPDF's diagnostics log on the Desktop, for mPDF jobs.
-fn mpdf_log(job: &Job) -> Option<PathBuf> {
-    let profile = std::env::var_os("USERPROFILE").filter(|_| job.app.eq_ignore_ascii_case("mpdf"))?;
-    Some(PathBuf::from(profile).join("Desktop").join("mpdf.log"))
+/// Where mPDF may write its diagnostics log, for mPDF jobs: the Desktop (where the system keeps
+/// it, then the profile's), else beside its ordinary log (a portable copy's data folder, else the
+/// installed data folder). The same places, in the same order, as mPDF's `diagnostics.rs`.
+fn mpdf_logs(job: &Job) -> Vec<PathBuf> {
+    if !job.app.eq_ignore_ascii_case("mpdf") {
+        return Vec::new();
+    }
+    let desktop = known_folders::get_known_folder_path(known_folders::KnownFolder::Desktop);
+    let profile = std::env::var_os("USERPROFILE").map(|home| PathBuf::from(home).join("Desktop"));
+    let portable = job.exe.parent().map(|dir| dir.join("mPDFData").join("logs"));
+    let installed = std::env::var_os("APPDATA").map(|dir| PathBuf::from(dir).join("mPDF").join("data").join("logs"));
+    let mut logs: Vec<PathBuf> = desktop.into_iter().chain(profile).map(|dir| dir.join("mpdf.log")).collect();
+    logs.extend(portable.into_iter().chain(installed).map(|dir| dir.join("mpdf-diagnostics.log")));
+    logs.dedup();
+    logs
 }
 
-/// The log's length before the run; mPDF appends to it.
-fn mpdf_log_len(job: &Job) -> u64 {
-    mpdf_log(job).and_then(|log| std::fs::metadata(log).ok()).map_or(0, |m| m.len())
+/// Each possible log's length before the run; mPDF appends to the one it uses.
+fn mpdf_log_len(job: &Job) -> Vec<(PathBuf, u64)> {
+    mpdf_logs(job)
+        .into_iter()
+        .map(|log| {
+            let len = std::fs::metadata(&log).map_or(0, |m| m.len());
+            (log, len)
+        })
+        .collect()
 }
 
-/// Copies what mPDF wrote to its log during this run (from `start` on; all of it if the log is
-/// now shorter, as after a new log was begun), for its pass-time summaries.
-fn copy_mpdf_log(job: &Job, out: &Path, start: u64) {
+/// Copies what mPDF wrote to its log during this run, from the first place whose log changed
+/// length (all of it if the log is now shorter, as after a new log was begun), for its pass-time
+/// summaries.
+fn copy_mpdf_log(job: &Job, out: &Path, before: Vec<(PathBuf, u64)>) {
     use std::io::{Read as _, Seek as _};
-    let Some(log) = mpdf_log(job) else { return };
+    if before.is_empty() {
+        return;
+    }
+    let changed = before.into_iter().find_map(|(log, start)| {
+        let len = std::fs::metadata(&log).ok()?.len();
+        (len != start).then_some((log, if len >= start { start } else { 0 }))
+    });
+    let Some((log, from)) = changed else {
+        eprintln!("rds-bench: mPDF wrote no diagnostics log in any of {:?}", mpdf_logs(job));
+        return;
+    };
     let copied = std::fs::File::open(&log).and_then(|mut file| {
-        let from = if file.metadata()?.len() >= start { start } else { 0 };
         file.seek(std::io::SeekFrom::Start(from))?;
         let mut bytes = Vec::new();
         file.take(MAX_LOG_BYTES).read_to_end(&mut bytes)?;
