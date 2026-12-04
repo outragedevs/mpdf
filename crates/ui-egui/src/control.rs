@@ -170,14 +170,17 @@ struct Shared {
     cancel_gestures: bool,
 }
 
-/// A queued input request cut off by its deadline, and how far it got: a reply that says some of
-/// its input was applied keeps an agent from repeating all of it.
+/// A queued input request cut off by its deadline, or by a change of the input target that it
+/// must not outlive, and how far it got: a reply that says some of its input was applied keeps an
+/// agent from repeating all of it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Expired {
     request: u64,
-    /// Batches (frames of input) applied before the deadline, of `total`.
+    /// Batches (frames of input) applied before it was cut off, of `total`.
     applied: usize,
     total: usize,
+    /// Cut off because the document, dialog or focus changed, not by the deadline.
+    retargeted: bool,
 }
 
 /// A request whose last batch went in, and the presented-pass count when it did.
@@ -197,6 +200,10 @@ struct RequestBatches {
     /// Inverse presses still held by this request. Pointer entries are ownership markers for
     /// cancellation only: replaying one on timeout would click or drop the abandoned gesture.
     release: Vec<egui::Event>,
+    /// A change of the input target after the first batch cancels the rest instead of letting
+    /// it finish: set for requests whose own input never changes the target (`ui.wheel`), so a
+    /// change comes from elsewhere and the rest would land on another document.
+    cancel_on_retarget: bool,
     batches: VecDeque<Vec<egui::Event>>,
 }
 

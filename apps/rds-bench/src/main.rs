@@ -9,6 +9,24 @@
 
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
+/// `println!` that never panics: output that cannot be written (a pipe whose reader has gone)
+/// is dropped, and the work goes on. The agent prints as it runs a job, and must finish and
+/// archive it whatever happened to its console.
+macro_rules! out {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stdout().lock(), $($arg)*);
+    }};
+}
+
+/// [`out!`] for standard error.
+macro_rules! err {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr().lock(), $($arg)*);
+    }};
+}
+
 #[cfg(windows)]
 mod agent;
 mod compare;
@@ -76,7 +94,7 @@ fn main() -> ExitCode {
         match arg.into_string() {
             Ok(a) => args.push(a),
             Err(bad) => {
-                eprintln!("rds-bench: `{}` is not valid UTF-8", bad.to_string_lossy());
+                err!("rds-bench: `{}` is not valid UTF-8", bad.to_string_lossy());
                 return ExitCode::from(2);
             }
         }
@@ -99,7 +117,10 @@ fn run(args: &[String]) -> Result<(), Failure> {
     };
     match command {
         "--help" | "-h" | "help" => {
-            print!("{USAGE}");
+            {
+                use std::io::Write as _;
+                let _ = write!(std::io::stdout().lock(), "{USAGE}");
+            }
             Ok(())
         }
         "make-pdf" => make_pdf(&Options::parse(rest)?),
@@ -198,7 +219,7 @@ fn enqueue(options: &Options) -> Result<(), Failure> {
         }
     }
     write_new(&path, text.as_bytes())?;
-    println!("{}", path.display());
+    out!("{}", path.display());
     Ok(())
 }
 
@@ -340,7 +361,7 @@ fn measured_summary(dir: &Path, invalid: Option<String>) -> Result<(), Failure> 
     } else {
         Vec::new()
     };
-    let mut result = summary::summarize(&samples, &phases, &job.app, &session, &readings);
+    let mut result = summary::summarize(&samples, &phases, &job.app, &job.client, &session, &readings);
     result.missing.extend(foreign_names);
     result.invalid = invalid.or(result.invalid);
     with_identity(dir, &mut result)?;
@@ -381,7 +402,7 @@ fn with_identity(dir: &Path, result: &mut summary::RunSummary) -> Result<(), Fai
 fn write_summary(dir: &Path, result: &summary::RunSummary) -> Result<(), Failure> {
     let text = serde_json::to_string_pretty(result).map_err(|e| Failure { code: 1, message: format!("summary: {e}") })?;
     write_atomically(&dir.join("summary.json"), text.as_bytes())?;
-    println!("{text}");
+    out!("{text}");
     Ok(())
 }
 
@@ -430,17 +451,17 @@ fn compare_runs(args: &[String]) -> Result<(), Failure> {
         .collect();
     if !invalid.is_empty() {
         for line in &invalid {
-            println!("invalid run {line}");
+            out!("invalid run {line}");
         }
         return Err(Failure { code: 1, message: format!("{} of the runs are invalid; leave them out or run them again", invalid.len()) });
     }
     let verdicts = compare::repeatable(&runs);
     for v in &verdicts {
         let spread = v.spread.map_or_else(|| "n/a (missing in a run)".to_owned(), |s| format!("{:.1} %", s * 100.0));
-        println!("{}: spread {spread}, {}", v.metric, if v.ok { "ok" } else { "too wide" });
+        out!("{}: spread {spread}, {}", v.metric, if v.ok { "ok" } else { "too wide" });
     }
     let ok = verdicts.iter().all(|v| v.ok);
-    println!("repeatable: {}", if ok { "yes" } else { "no" });
+    out!("repeatable: {}", if ok { "yes" } else { "no" });
     if ok {
         Ok(())
     } else {
@@ -464,14 +485,23 @@ fn launch(args: &[String]) -> Result<(), Failure> {
     if line.trim() != "go" {
         return Err(Failure { code: 1, message: "launch: no go-ahead, nothing started".into() });
     }
-    let child = std::process::Command::new(exe)
+    let mut child = std::process::Command::new(exe)
         .args(rest)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()
         .map_err(|e| Failure { code: 1, message: format!("cannot start {exe}: {e}") })?;
-    println!("{}", child.id());
+    // The agent finds the app by this pid; without it the app would run where no run sees it.
+    let printed = {
+        use std::io::Write as _;
+        let mut stdout = std::io::stdout().lock();
+        writeln!(stdout, "{}", child.id()).and_then(|()| stdout.flush())
+    };
+    if let Err(e) = printed {
+        let _ = child.kill();
+        return Err(Failure { code: 1, message: format!("launch: cannot report the pid of {exe}, so it was ended again: {e}") });
+    }
     Ok(())
 }
 
@@ -480,7 +510,7 @@ fn png_diff(args: &[String]) -> Result<(), Failure> {
         return Err(usage("usage: rds-bench png-diff A.png B.png"));
     };
     let diff = png_diff::compare(Path::new(a), Path::new(b)).map_err(|message| Failure { code: 1, message })?;
-    println!("max {}, {} pixels differ", diff.max_channel, diff.pixels_differing);
+    out!("max {}, {} pixels differ", diff.max_channel, diff.pixels_differing);
     Ok(())
 }
 
@@ -492,7 +522,7 @@ fn gfx_log(args: &[String]) -> Result<(), Failure> {
     // A debug log may hold bytes from the server that are not UTF-8; they cannot name a PDU.
     let bytes = read_bytes(path, gfx_log::MAX_LOG_BYTES)?;
     for (name, n) in gfx_log::count(&String::from_utf8_lossy(&bytes)) {
-        println!("{name}: {n}");
+        out!("{name}: {n}");
     }
     Ok(())
 }
@@ -644,6 +674,7 @@ mod tests {
             exe_sha256: "ab".into(),
             args: vec![],
             env: BTreeMap::new(),
+            pdf: "C:\\bench\\bench.pdf".into(),
             pdf_sha256: "cd".into(),
             plan: Plan::default(),
             client: "mstsc".into(),

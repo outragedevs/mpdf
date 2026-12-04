@@ -180,7 +180,11 @@ impl Control {
 /// The reply to input cut off by its deadline. When part of it was applied (a multi-step wheel
 /// turn, a drag), it says how much, so the agent checks the state instead of repeating all of it.
 pub(super) fn expired_input(cut: &super::Expired) -> String {
-    let message = not_drawn("handling the input");
+    let message = if cut.retargeted {
+        "the document, dialog or focus changed while the input was being applied, so the rest of it was not sent".to_owned()
+    } else {
+        not_drawn("handling the input")
+    };
     if cut.applied == 0 {
         message
     } else {

@@ -6,9 +6,9 @@ use crate::summary::{RunSummary, median};
 pub const MAX_SPREAD: f64 = 0.10;
 
 /// `(max − min) / median`. `None` below two values, for a median of 0, or for a value that is
-/// not a number.
+/// not a number or negative (no gated metric is: a negative median would make any spread pass).
 pub fn spread(values: &[f64]) -> Option<f64> {
-    if values.len() < 2 || values.iter().any(|v| !v.is_finite()) {
+    if values.len() < 2 || values.iter().any(|v| !v.is_finite() || *v < 0.0) {
         return None;
     }
     let max = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
@@ -71,6 +71,7 @@ mod tests {
         assert!(!repeatable(&runs_with_cpu(&[95.0, 100.0, 105.0]))[0].ok);
         assert_eq!(spread(&[0.0, 0.0, 1.0]), None);
         assert_eq!(spread(&[1.0, f64::NAN]), None);
+        assert_eq!(spread(&[-10.0, -1.0, -5.0]), None);
         let mut runs = runs_with_cpu(&[100.0, 100.0]);
         runs[1].encoding_ms = None;
         let verdicts = repeatable(&runs);

@@ -6,7 +6,7 @@
 use chrono::NaiveDateTime;
 use serde::{Deserialize, Serialize};
 
-use crate::counters::{CounterPath, Samples, TIME_FORMAT, names, split_path};
+use crate::counters::{Samples, TIME_FORMAT, names, split_path};
 
 /// When the run's phases start and end, in local time like typeperf's rows. The agent writes it
 /// as `phases.json`, each time in [`TIME_FORMAT`].
@@ -43,7 +43,8 @@ pub const MIN_PHASE_COVERAGE: f64 = 0.8;
 /// they don't: a median of a few values would pass the repeatability gate without measuring the
 /// run. Only rows with a value count.
 fn uncovered(samples: &Samples, rows: &[Option<f64>], phase: (NaiveDateTime, NaiveDateTime), label: &str) -> Option<String> {
-    let valued = samples.times.iter().zip(rows).filter(|(_, v)| v.is_some_and(f64::is_finite)).map(|(t, _)| *t);
+    // A negative frame rate, time or CPU is not a reading.
+    let valued = samples.times.iter().zip(rows).filter(|(_, v)| v.is_some_and(|v| v.is_finite() && v >= 0.0)).map(|(t, _)| *t);
     uncovered_times(valued, phase, label)
 }
 
@@ -242,8 +243,8 @@ impl Session {
 /// Works out a run's numbers from its counters, phases and job readings (`job.csv`). The app is
 /// the run's job: its CPU comes from the job's own accounting, its GDI and USER objects from the
 /// readings, and its Process counters are the rows of the job's pids. `label` names the app in
-/// messages.
-pub fn summarize(samples: &Samples, phases: &Phases, label: &str, session: &Session, job: &[JobSample]) -> RunSummary {
+/// messages; `client` is the job's client label.
+pub fn summarize(samples: &Samples, phases: &Phases, label: &str, client: &str, session: &Session, job: &[JobSample]) -> RunSummary {
     let mut missing = Vec::new();
     let mut short = Vec::new();
     let members = Members::from_samples(job);
@@ -261,9 +262,7 @@ pub fn summarize(samples: &Samples, phases: &Phases, label: &str, session: &Sess
     let scroll_cpu_core_pct = cpu_in(&|t| phases.scroll(t));
     let idle_cpu_core_pct = cpu_in(&|t| phases.idle(t));
 
-    let mstsc = |p: &CounterPath<'_>| p.instance.is_some_and(|i| base_name(i).eq_ignore_ascii_case(names::MSTSC));
-    let client_cpu_core_pct = per_row_sum(samples, names::PROCESS, names::PROCESSOR_TIME, &mstsc, names::MSTSC, &mut missing)
-        .and_then(|rows| median_in(samples, &rows, |t| phases.scroll(t)));
+    let client_cpu_core_pct = local_client_cpu(samples, phases, client, &mut missing);
 
     let dwm_cpu_core_pct = match session.dwm_pid {
         None => {
@@ -345,6 +344,37 @@ pub fn summarize(samples: &Samples, phases: &Phases, label: &str, session: &Sess
         invalid: (!short.is_empty()).then(|| short.join("; ")),
         ..RunSummary::default()
     }
+}
+
+/// The CPU of the client while scrolling, for a client on the server (a label starting with
+/// `mstsc`): the one `mstsc` process that ran then. With none, or more than one (someone else's
+/// client), whose it is is unknown and it is `None`; a client on another machine is not measured.
+fn local_client_cpu(samples: &Samples, phases: &Phases, client: &str, missing: &mut Vec<String>) -> Option<f64> {
+    if !client.to_ascii_lowercase().starts_with(names::MSTSC) {
+        return None;
+    }
+    let mut pids: Vec<u32> = samples
+        .columns
+        .iter()
+        .filter(|c| {
+            split_path(&c.path).is_some_and(|p| {
+                p.object == names::PROCESS
+                    && p.counter == names::ID_PROCESS
+                    && p.instance.is_some_and(|i| base_name(i).eq_ignore_ascii_case(names::MSTSC))
+            })
+        })
+        .flat_map(|c| samples.times.iter().zip(&c.values).filter(|(t, _)| phases.scroll(**t)).filter_map(|(_, v)| *v))
+        .filter(|id| id.fract() == 0.0 && (0.0..=f64::from(u32::MAX)).contains(id))
+        .map(|id| id as u32)
+        .collect();
+    pids.sort_unstable();
+    pids.dedup();
+    let [pid] = pids[..] else {
+        missing.push(format!("{client} CPU: {} mstsc processes ran on the server while scrolling, so the client's own is unknown", pids.len()));
+        return None;
+    };
+    per_row_by_pid(samples, names::PROCESSOR_TIME, &|p, _| p == pid, names::MSTSC, missing)
+        .and_then(|rows| median_in(samples, &rows, |t| phases.scroll(t)))
 }
 
 /// The three RemoteFX metrics of the measured session's instance; one the file lacks is `None`
@@ -442,42 +472,6 @@ fn per_row_by_pid(
     Some(rows)
 }
 
-fn per_row_sum(
-    samples: &Samples,
-    object: &str,
-    counter: &str,
-    filter: &dyn Fn(&CounterPath<'_>) -> bool,
-    label: &str,
-    missing: &mut Vec<String>,
-) -> Option<Vec<Option<f64>>> {
-    per_row(samples, object, counter, filter, label, missing, |a, b| a + b)
-}
-
-/// Combines the matching columns row by row; a row where none has a value stays `None`. With no
-/// matching column at all, notes `\object(label)\counter` as missing and returns `None`.
-fn per_row(
-    samples: &Samples,
-    object: &str,
-    counter: &str,
-    filter: &dyn Fn(&CounterPath<'_>) -> bool,
-    label: &str,
-    missing: &mut Vec<String>,
-    combine: fn(f64, f64) -> f64,
-) -> Option<Vec<Option<f64>>> {
-    let matching: Vec<&[Option<f64>]> = samples
-        .columns
-        .iter()
-        .filter(|c| split_path(&c.path).is_some_and(|p| p.object == object && p.counter == counter && filter(&p)))
-        .map(|c| c.values.as_slice())
-        .collect();
-    if matching.is_empty() {
-        missing.push(format!("\\{object}({label})\\{counter}"));
-        return None;
-    }
-    let rows = (0..samples.times.len()).map(|row| matching.iter().filter_map(|values| values.get(row).copied().flatten()).reduce(combine)).collect();
-    Some(rows)
-}
-
 /// The values of the rows whose time passes `keep`, in order.
 fn in_phase(samples: &Samples, rows: &[Option<f64>], keep: impl Fn(NaiveDateTime) -> bool) -> Vec<f64> {
     samples.times.iter().zip(rows).filter(|(t, _)| keep(**t)).filter_map(|(_, v)| *v).collect()
@@ -560,20 +554,26 @@ mod tests {
         let fps = "\\RemoteFX Graphics(RDP-Tcp 0)\\Output Frames/Second";
         let enc = "\\RemoteFX Graphics(RDP-Tcp 0)\\Average Encoding Time";
         let counters = samples(&[(fps, &|_| Some(30.0)), (enc, &|_| Some(4.0))]);
-        let full = summarize(&counters, &phases(), "mpdf", &session, &job(|_| 10, mpdf));
+        let full = summarize(&counters, &phases(), "mpdf", "mstsc", &session, &job(|_| 10, mpdf));
         assert_eq!(full.invalid, None);
         assert_eq!((full.output_fps, full.scroll_cpu_core_pct), (Some(30.0), Some(10.0)));
         // Every row is there, but the frame rate has a value in one of the four scroll seconds.
-        let sparse =
-            summarize(&samples(&[(fps, &|s| (s == 2).then_some(30.0)), (enc, &|_| Some(4.0))]), &phases(), "mpdf", &session, &job(|_| 10, mpdf));
+        let sparse = summarize(
+            &samples(&[(fps, &|s| (s == 2).then_some(30.0)), (enc, &|_| Some(4.0))]),
+            &phases(),
+            "mpdf",
+            "mstsc",
+            &session,
+            &job(|_| 10, mpdf),
+        );
         assert!(sparse.invalid.unwrap().contains("Output Frames/Second while scrolling has 1 values"));
         // The job's readings stop after the scroll.
         let mut readings = job(|_| 10, mpdf);
         readings.retain(|r| r.time <= at(6));
-        let gone = summarize(&counters, &phases(), "mpdf", &session, &readings);
+        let gone = summarize(&counters, &phases(), "mpdf", "mstsc", &session, &readings);
         assert!(gone.invalid.unwrap().contains("mpdf CPU (job.csv) while idle"));
         // No readings at all: no CPU, and the run is not used.
-        let none = summarize(&counters, &phases(), "mpdf", &session, &[]);
+        let none = summarize(&counters, &phases(), "mpdf", "mstsc", &session, &[]);
         assert_eq!(none.scroll_cpu_core_pct, None);
         assert!(none.invalid.unwrap().contains("while scrolling has 0 values"));
         assert!(none.missing.iter().any(|m| m.contains("job.csv")), "{:?}", none.missing);
@@ -586,7 +586,7 @@ mod tests {
         for r in &mut readings {
             r.gdi = None;
         }
-        let s = summarize(&samples(&[]), &phases(), "mpdf", &session, &readings);
+        let s = summarize(&samples(&[]), &phases(), "mpdf", "mstsc", &session, &readings);
         assert_eq!(s.input_delay_p95_ms, None);
         assert!(s.missing.iter().any(|m| m.contains("User Input Delay per Process")));
         assert_eq!(s.output_fps, None);
@@ -601,7 +601,14 @@ mod tests {
         // 80 % while scrolling (readings 3..=6 end the scroll seconds), nothing while idle; the
         // job counts a helper that ended, so typeperf's Process rows play no part.
         let readings = job(|s| if (3..=6).contains(&s) { 80 } else { 0 }, mpdf);
-        let s = summarize(&samples(&[("\\Process(mpdf)\\% Processor Time", &|_| Some(999.0))]), &phases(), "mpdf", &Session::default(), &readings);
+        let s = summarize(
+            &samples(&[("\\Process(mpdf)\\% Processor Time", &|_| Some(999.0))]),
+            &phases(),
+            "mpdf",
+            "mstsc",
+            &Session::default(),
+            &readings,
+        );
         // Scroll points 2..6 are 0, 80, 80, 80; idle points 6..9 are 80, 0, 0.
         assert_eq!(s.scroll_cpu_core_pct, Some(80.0));
         assert_eq!(s.idle_cpu_core_pct, Some(0.0));
@@ -620,6 +627,10 @@ mod tests {
                 ("\\Process(dwm)\\% Processor Time", &|_| Some(1.0)),
                 ("\\Process(dwm#1)\\% Processor Time", &scrolling(12.0)),
                 ("\\Process(mstsc)\\% Processor Time", &scrolling(4.0)),
+                ("\\Process(mstsc)\\ID Process", &|_| Some(300.0)),
+                // Someone else's client on the server, gone before the scroll phase.
+                ("\\Process(mstsc#1)\\% Processor Time", &|_| Some(50.0)),
+                ("\\Process(mstsc#1)\\ID Process", &|s| (s < 2).then_some(301.0)),
                 ("\\Process(mpdf)\\ID Process", &|_| Some(4242.0)),
                 ("\\Process(mpdf)\\Handle Count", &|s| Some(f64::from(300 + s))),
                 // Another session, busier than the measured one: it never counts.
@@ -632,6 +643,7 @@ mod tests {
             ]),
             &phases(),
             "mpdf",
+            "mstsc",
             &Session { dwm_pid: Some(900), name: Some("RDP-Tcp#1".into()) },
             &job(|_| 10, mpdf),
         );
@@ -643,6 +655,23 @@ mod tests {
         assert_eq!((s.handles_first, s.handles_last), (Some(302.0), Some(308.0)));
         assert_eq!((s.gdi_first, s.gdi_last), (Some(102.0), Some(108.0)));
         assert!(!s.missing.iter().any(|m| m.contains("RemoteFX") || m.contains("Input Delay")), "{:?}", s.missing);
+    }
+
+    #[test]
+    fn the_client_cpu_is_the_one_local_mstsc_or_unknown() {
+        let two = samples(&[
+            ("\\Process(mstsc)\\% Processor Time", &scrolling(4.0)),
+            ("\\Process(mstsc)\\ID Process", &|_| Some(300.0)),
+            ("\\Process(mstsc#1)\\% Processor Time", &scrolling(50.0)),
+            ("\\Process(mstsc#1)\\ID Process", &|_| Some(301.0)),
+        ]);
+        let s = summarize(&two, &phases(), "mpdf", "mstsc", &Session::default(), &job(|_| 10, mpdf));
+        assert_eq!(s.client_cpu_core_pct, None, "two clients: whose is unknown");
+        assert!(s.missing.iter().any(|m| m.contains("2 mstsc processes")), "{:?}", s.missing);
+        // A client on another machine is not on the server: someone's mstsc is not it.
+        let s = summarize(&two, &phases(), "mpdf", "freerdp", &Session::default(), &job(|_| 10, mpdf));
+        assert_eq!(s.client_cpu_core_pct, None);
+        assert!(!s.missing.iter().any(|m| m.contains("mstsc processes")));
     }
 
     #[test]
@@ -664,6 +693,7 @@ mod tests {
             ]),
             &phases(),
             "mpdf",
+            "mstsc",
             &Session { name: Some("RDP-Tcp#1".into()), ..Session::default() },
             &readings,
         );
@@ -671,7 +701,7 @@ mod tests {
         assert_eq!((s.handles_first, s.handles_last), (Some(350.0), Some(300.0)));
         assert_eq!(s.input_delay_p95_ms, Some(30.0));
         // Without a session name the RemoteFX metrics are not guessed from another session.
-        let unnamed = summarize(&samples(&[]), &phases(), "mpdf", &Session::default(), &readings);
+        let unnamed = summarize(&samples(&[]), &phases(), "mpdf", "mstsc", &Session::default(), &readings);
         assert_eq!(unnamed.output_fps, None);
         assert!(unnamed.missing.iter().any(|m| m.contains("session name")), "{:?}", unnamed.missing);
     }

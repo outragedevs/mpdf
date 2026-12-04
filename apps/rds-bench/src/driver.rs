@@ -57,7 +57,7 @@ const MAX_COMMAND_OUTPUT: usize = 64 * 1024;
 /// Runs a scroll job and writes its files into `out` (see `docs/development.md`, "Measuring
 /// over Remote Desktop").
 pub fn scroll(job: &Job, out: &Path) -> Result<(), String> {
-    let job = &with_absolute_pdf(job)?;
+    let job = &with_absolute_paths(job)?;
     write_json(&out.join("job.json"), job)?;
     let clock = Clock::new();
     write_identity(job, out)?;
@@ -74,7 +74,7 @@ pub fn scroll(job: &Job, out: &Path) -> Result<(), String> {
 /// Runs a screenshot job: mPDF with a control file, then its `state` and a screenshot through
 /// `mpdf-cli ui`.
 pub fn screenshot(job: &Job, out: &Path) -> Result<(), String> {
-    let job = &with_absolute_pdf(job)?;
+    let job = &with_absolute_paths(job)?;
     let JobKind::Screenshot { control_cli } = &job.kind else {
         return Err("a screenshot job needs `control_cli`".into());
     };
@@ -103,6 +103,7 @@ fn write_identity(job: &Job, out: &Path) -> Result<(), String> {
             exe_sha256: identity::sha256_file(&job.exe)?,
             args: job.args.clone(),
             env: job.env.clone(),
+            pdf: job.pdf.to_string_lossy().into_owned(),
             pdf_sha256: identity::sha256_file(&job.pdf)?,
             plan: job.plan,
             client: job.client.clone(),
@@ -426,11 +427,14 @@ fn lossy(bytes: &[u8]) -> String {
     String::from_utf8_lossy(cut).into_owned()
 }
 
-/// The job with its PDF path made absolute against the agent's folder, as the app would make
-/// it: the same path then opens the file and is what the readiness check looks for.
-fn with_absolute_pdf(job: &Job) -> Result<Job, String> {
+/// The job with its program and PDF paths made absolute against the agent's folder. The program
+/// that is hashed is then the one started (a bare name would otherwise be looked up beside
+/// rds-bench and on `PATH`), and the PDF path is the one the app opens and the readiness check
+/// looks for.
+fn with_absolute_paths(job: &Job) -> Result<Job, String> {
+    let exe = std::path::absolute(&job.exe).map_err(|e| format!("the program path {}: {e}", job.exe.display()))?;
     let pdf = std::path::absolute(&job.pdf).map_err(|e| format!("the PDF path {}: {e}", job.pdf.display()))?;
-    Ok(Job { pdf, ..job.clone() })
+    Ok(Job { exe, pdf, ..job.clone() })
 }
 
 /// The run's app: a job object that holds every process started for it, from the started
@@ -644,7 +648,11 @@ fn find_window(job: &Job, app: &App) -> Result<(w::HWND, u32), String> {
 /// Windows gives its pid to no other process while the handle is open, so a pid passed on later
 /// (to `taskkill`) still reaches it.
 #[derive(Default)]
-struct Members(Vec<(u32, w::guard::CloseHandleGuard<w::HPROCESS>)>);
+struct Members {
+    held: Vec<(u32, w::guard::CloseHandleGuard<w::HPROCESS>)>,
+    /// The job's processes at the last reading, held or not (one may refuse to be opened).
+    listed: Vec<u32>,
+}
 
 impl Members {
     /// Opens the job's processes not held yet, and drops those that have left it. When the job
@@ -653,17 +661,23 @@ impl Members {
         let listed = job_pids(job, starter)?;
         let opened: Vec<_> = listed
             .iter()
-            .filter(|pid| !self.0.iter().any(|(p, _)| p == *pid))
+            .filter(|pid| !self.held.iter().any(|(p, _)| p == *pid))
             .filter_map(|pid| w::HPROCESS::OpenProcess(access, false, *pid).ok().map(|h| (*pid, h)))
             .collect();
         let confirmed = job_pids(job, starter)?;
-        self.0.retain(|(pid, _)| confirmed.contains(pid));
-        self.0.extend(opened.into_iter().filter(|(pid, _)| confirmed.contains(pid)));
+        self.held.retain(|(pid, _)| confirmed.contains(pid));
+        self.held.extend(opened.into_iter().filter(|(pid, _)| confirmed.contains(pid)));
+        self.listed = confirmed;
         Ok(())
     }
 
     fn pids(&self) -> Vec<u32> {
-        self.0.iter().map(|(pid, _)| *pid).collect()
+        self.held.iter().map(|(pid, _)| *pid).collect()
+    }
+
+    /// Whether every listed process is held, so a sum over the held ones is the job's.
+    fn complete(&self) -> bool {
+        self.listed.iter().all(|pid| self.held.iter().any(|(p, _)| p == pid))
     }
 }
 
@@ -692,7 +706,7 @@ fn close(job: &Job, app: &App) -> Result<(), String> {
     let end = Instant::now() + KILL_GRACE;
     while Instant::now() < end && !app.pids()?.is_empty() {
         members.refresh(&app.job, app.starter, access)?;
-        for (_, handle) in &members.0 {
+        for (_, handle) in &members.held {
             let _ = handle.TerminateProcess(1);
         }
         std::thread::sleep(Duration::from_millis(100));
@@ -701,7 +715,7 @@ fn close(job: &Job, app: &App) -> Result<(), String> {
     if !left.is_empty() {
         return Err(format!("the app (pids {left:?}) did not close, even by force"));
     }
-    eprintln!("rds-bench: closed pids {open:?} by force");
+    err!("rds-bench: closed pids {open:?} by force");
     Ok(())
 }
 
@@ -748,13 +762,14 @@ impl JobSampler {
                 // A failed reading of the job leaves its processes and their counts blank.
                 let read = members.refresh(&job, starter, co::PROCESS::QUERY_LIMITED_INFORMATION).is_ok();
                 let sum = |kind: co::GR| -> Option<u32> {
-                    if !read {
+                    // A process that could not be opened would be missing from the sum.
+                    if !read || !members.complete() {
                         return None;
                     }
-                    members.0.iter().try_fold(0u32, |total, (_, handle)| gui_resources(handle, kind).map(|n| total.saturating_add(n)))
+                    members.held.iter().try_fold(0u32, |total, (_, handle)| gui_resources(handle, kind).map(|n| total.saturating_add(n)))
                 };
                 let cell = |v: Option<String>| v.unwrap_or_default();
-                let pids = if read { members.pids().iter().map(u32::to_string).collect::<Vec<_>>().join(" ") } else { String::new() };
+                let pids = if read { members.listed.iter().map(u32::to_string).collect::<Vec<_>>().join(" ") } else { String::new() };
                 csv.push_str(&format!(
                     "{},{},{},{},{pids}\n",
                     fmt(clock.now()),
@@ -876,7 +891,7 @@ fn copy_mpdf_log(job: &Job, out: &Path, before: Vec<(PathBuf, u64)>) {
         (len != start).then_some((log, if len >= start { start } else { 0 }))
     });
     let Some((log, from)) = changed else {
-        eprintln!("rds-bench: mPDF wrote no diagnostics log in any of {:?}", mpdf_logs(job));
+        err!("rds-bench: mPDF wrote no diagnostics log in any of {:?}", mpdf_logs(job));
         return;
     };
     let copied = std::fs::File::open(&log).and_then(|mut file| {
@@ -886,7 +901,7 @@ fn copy_mpdf_log(job: &Job, out: &Path, before: Vec<(PathBuf, u64)>) {
         std::fs::write(out.join("mpdf.log"), bytes)
     });
     if let Err(e) = copied {
-        eprintln!("rds-bench: cannot copy {}: {e}", log.display());
+        err!("rds-bench: cannot copy {}: {e}", log.display());
     }
 }
 

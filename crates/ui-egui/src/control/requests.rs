@@ -186,7 +186,7 @@ impl Control {
         if modifiers != egui::Modifiers::NONE {
             frames.push(vec![egui::Event::ModifiersChanged(egui::Modifiers::NONE)]);
         }
-        self.after_input(frames, json!({ "wheel": [dx, dy], "unit": name, "steps": steps }), since)
+        self.after_input_until_retarget(frames, json!({ "wheel": [dx, dy], "unit": name, "steps": steps }), since)
     }
 
     fn inspect(&self, p: &Value) -> Value {

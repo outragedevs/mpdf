@@ -31,6 +31,9 @@ pub struct Fingerprint {
     pub exe_sha256: String,
     pub args: Vec<String>,
     pub env: BTreeMap<String, String>,
+    /// The PDF as the app opened it, absolute, and the SHA-256 of its file: mPDF reopens a
+    /// document at the page and zoom it was left at, which it keeps by path.
+    pub pdf: String,
     pub pdf_sha256: String,
     pub plan: Plan,
     /// The job's client label. The graphics mode the client negotiated is not part of it:
@@ -120,6 +123,7 @@ mod tests {
             exe_sha256: "ab".into(),
             args: vec![],
             env: BTreeMap::new(),
+            pdf: "C:\\bench\\bench.pdf".into(),
             pdf_sha256: "cd".into(),
             plan: Plan::default(),
             client: "mstsc".into(),

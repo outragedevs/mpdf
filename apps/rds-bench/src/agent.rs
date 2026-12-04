@@ -24,7 +24,7 @@ pub fn run(queue: &Path, runs: &Path) -> Result<(), String> {
     for dir in [queue, &running, &done, runs] {
         std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     }
-    println!("rds-bench agent: polling {} every {} s, results in {}", queue.display(), POLL.as_secs(), runs.display());
+    out!("rds-bench agent: polling {} every {} s, results in {}", queue.display(), POLL.as_secs(), runs.display());
     loop {
         for file in queued(queue) {
             run_one(&file, &running, &done, runs);
@@ -39,7 +39,7 @@ fn queued(queue: &Path) -> Vec<PathBuf> {
     let entries = match std::fs::read_dir(queue) {
         Ok(entries) => entries,
         Err(e) => {
-            eprintln!("rds-bench agent: cannot read {}: {e}", queue.display());
+            err!("rds-bench agent: cannot read {}: {e}", queue.display());
             return Vec::new();
         }
     };
@@ -58,17 +58,17 @@ fn run_one(file: &Path, running: &Path, done: &Path, runs: &Path) {
     let Some(name) = file.file_name() else { return };
     let claimed = running.join(name);
     if let Err(e) = std::fs::rename(file, &claimed) {
-        eprintln!("rds-bench agent: cannot move {} to {}: {e}", file.display(), running.display());
+        err!("rds-bench agent: cannot move {} to {}: {e}", file.display(), running.display());
         return;
     }
     // A job that is refused before it runs gets a note beside it in `done`, never a file in a
     // run folder: that folder may hold an earlier run's results. Nor does it replace the job file
     // of that earlier run in `done`: it goes under a name of its own.
     let refuse = |message: String| {
-        eprintln!("rds-bench agent: {}", message.trim_end());
+        err!("rds-bench agent: {}", message.trim_end());
         let archived = name.to_str().and_then(|name| crate::tags::archive_name(name, |file| done.join(file).exists())).map(std::ffi::OsString::from);
         let Some(file) = archived else {
-            eprintln!("rds-bench agent: {} stays in {}: no free name in done", name.to_string_lossy(), running.display());
+            err!("rds-bench agent: {} stays in {}: no free name in done", name.to_string_lossy(), running.display());
             return;
         };
         let mut note = file.clone();
@@ -89,7 +89,7 @@ fn run_one(file: &Path, running: &Path, done: &Path, runs: &Path) {
         }
         Ok(job) => {
             let id = job.id.clone();
-            println!("rds-bench agent: running {id} ({})", job.app);
+            out!("rds-bench agent: running {id} ({})", job.app);
             let result = run_job(&job, &runs.join(partial(&id)));
             (id, result)
         }
@@ -100,15 +100,15 @@ fn run_one(file: &Path, running: &Path, done: &Path, runs: &Path) {
     };
     let mut unpublished = false;
     match &result {
-        Ok(()) => println!("rds-bench agent: {id} done"),
+        Ok(()) => out!("rds-bench agent: {id} done"),
         Err(message) => {
-            eprintln!("rds-bench agent: {id} failed: {message}");
+            err!("rds-bench agent: {id} failed: {message}");
             let out = runs.join(partial(&id));
             let written = std::fs::create_dir_all(&out).and_then(|()| std::fs::write(out.join("error.txt"), format!("{message}\n")));
             if let Err(e) = written {
                 // Without its error the run would read as a good one: it keeps the `.partial`
                 // name, which `summarize` refuses.
-                eprintln!("rds-bench agent: cannot write {}: {e}; the run stays {}", out.join("error.txt").display(), out.display());
+                err!("rds-bench agent: cannot write {}: {e}; the run stays {}", out.join("error.txt").display(), out.display());
                 unpublished = true;
             }
         }
@@ -120,7 +120,7 @@ fn run_one(file: &Path, running: &Path, done: &Path, runs: &Path) {
         && !unpublished
         && let Err(e) = std::fs::rename(&from, &to)
     {
-        eprintln!("rds-bench agent: cannot rename {} to {}: {e}", from.display(), to.display());
+        err!("rds-bench agent: cannot rename {} to {}: {e}", from.display(), to.display());
     }
     // Never over an earlier job's file in `done`.
     let archived = name
@@ -128,7 +128,7 @@ fn run_one(file: &Path, running: &Path, done: &Path, runs: &Path) {
         .and_then(|n| crate::tags::archive_name(n, |file| done.join(file).exists()))
         .unwrap_or_else(|| name.to_string_lossy().into_owned());
     if let Err(e) = std::fs::rename(&claimed, done.join(archived)) {
-        eprintln!("rds-bench agent: cannot move {} to {}: {e}", claimed.display(), done.display());
+        err!("rds-bench agent: cannot move {} to {}: {e}", claimed.display(), done.display());
     }
 }
 
