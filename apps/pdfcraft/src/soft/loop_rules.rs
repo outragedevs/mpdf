@@ -53,6 +53,22 @@ pub(crate) fn retry_after(failures: u32) -> Duration {
     FIRST_RETRY.saturating_mul(1 << doublings).min(LAST_RETRY)
 }
 
+/// The first wait after the app refused a restart before it is asked again; each further refusal
+/// doubles it.
+const FIRST_RESTART_RETRY: Duration = Duration::from_secs(2);
+
+/// The longest wait between two restart requests the app keeps refusing.
+const LAST_RESTART_RETRY: Duration = Duration::from_secs(60);
+
+/// How long after the `refusals`-th refused restart in a row the app is asked again: 2 s,
+/// doubling, at most a minute. Each request writes the unsaved documents' snapshots, so a broken
+/// presenter with work the app can't keep doesn't make it write them over and over.
+pub(crate) fn restart_retry_after(refusals: u32) -> Duration {
+    // 2 s doubled five times is past the last wait already.
+    let doublings = refusals.saturating_sub(1).min(5);
+    FIRST_RESTART_RETRY.saturating_mul(1 << doublings).min(LAST_RESTART_RETRY)
+}
+
 /// What a failed present leads to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Recovery {
@@ -138,6 +154,17 @@ mod tests {
     fn the_presenter_is_recreated_once_then_the_app_restarts() {
         assert_eq!(on_present_failure(false), Recovery::Recreate);
         assert_eq!(on_present_failure(true), Recovery::Restart);
+    }
+
+    #[test]
+    fn a_refused_restart_is_asked_for_again_later_and_later() {
+        assert_eq!(restart_retry_after(1), Duration::from_secs(2));
+        assert_eq!(restart_retry_after(2), Duration::from_secs(4));
+        assert_eq!(restart_retry_after(3), Duration::from_secs(8));
+        assert_eq!(restart_retry_after(5), Duration::from_secs(32));
+        assert_eq!(restart_retry_after(6), Duration::from_secs(60));
+        assert_eq!(restart_retry_after(u32::MAX), Duration::from_secs(60));
+        assert_eq!(restart_retry_after(0), Duration::from_secs(2));
     }
 
     #[test]

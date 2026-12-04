@@ -35,7 +35,10 @@
 //!   again after a growing pause ([`retry_after`]). The first failure makes the presenter anew
 //!   ([`Painter::recreate`]); a failure after that asks the app to get ready for a restart
 //!   (`pdfcraft_ui_egui::restart`), and once it is, the loop ends with [`Ended::Restart`]. If the
-//!   app refuses (unsaved work it couldn't keep), the window stays and the recovery goes on.
+//!   app refuses (unsaved work it couldn't keep), the window stays and is painted as well as it
+//!   can be, and the app is asked again after a growing pause ([`restart_retry_after`]).
+//! - **Shown again.** Restored or reconnected, the window gets its kept pixels at once
+//!   ([`Painter::present_kept`]), then a frame that draws only what changed while it was hidden.
 //! - **Events.** The user-event type is eframe's own [`eframe::UserEvent`], so the event loop can
 //!   be handed to `eframe::create_native` afterwards.
 //! - **Lost pixels.** GDI drops a pending repaint region when a frame is presented, so every frame
@@ -66,7 +69,8 @@ use winit::window::{Window, WindowId};
 use super::compose::FrameInput;
 use super::fault::Fault;
 use super::loop_rules::{
-    PaintAnswer, RESTART_POLL, RESTART_WAIT, Recovery, answer_paint, on_present_failure, retry_after, saves_geometry, session_change, waits_for_retry,
+    PaintAnswer, RESTART_POLL, RESTART_WAIT, Recovery, answer_paint, on_present_failure, restart_retry_after, retry_after, saves_geometry,
+    session_change, waits_for_retry,
 };
 use super::pacing::{HIDDEN_INTERVAL, MISSED_REDRAW, earliest_frame, needs_paint, wake_at};
 use super::painter::Painter;
@@ -129,7 +133,8 @@ pub(crate) fn run<'a>(setup: Setup<'a>, event_loop: &mut EventLoop<UserEvent>) -
         failures: 0,
         retry_at: None,
         recreated: false,
-        last_refusal: None,
+        refusals: 0,
+        restart_not_before: None,
         error: None,
         fallback: None,
         restart: None,
@@ -183,8 +188,11 @@ struct Handler<'a> {
     retry_at: Option<Instant>,
     /// The presenter was made anew since the last frame presented.
     recreated: bool,
-    /// Why the app last refused to restart, so a refusal every retry is one line in the log.
-    last_refusal: Option<String>,
+    /// Restart requests the app refused since the last frame presented.
+    refusals: u32,
+    /// After a refusal, when the app may be asked again; until then the presenter is only made
+    /// anew.
+    restart_not_before: Option<Instant>,
     /// Why the app stopped without a working window.
     error: Option<String>,
     /// Why the painter couldn't start, and the app creator it didn't use.
@@ -228,6 +236,8 @@ impl Handler<'_> {
         self.failures = 0;
         self.retry_at = None;
         self.recreated = false;
+        self.refusals = 0;
+        self.restart_not_before = None;
     }
 
     /// A frame or a kept area couldn't be presented. The window keeps its last picture and the
@@ -243,7 +253,12 @@ impl Handler<'_> {
         self.retry_at = Some(retry);
         self.schedule(retry);
         let Some(running) = self.running.as_mut() else { return };
-        match on_present_failure(self.recreated) {
+        let recovery = match on_present_failure(self.recreated) {
+            // The app refused a restart a moment ago: keep painting with a new presenter instead.
+            Recovery::Restart if waits_for_retry(self.restart_not_before, Instant::now()) => Recovery::Recreate,
+            recovery => recovery,
+        };
+        match recovery {
             Recovery::Recreate => {
                 self.recreated = true;
                 match running.painter.recreate(&running.window) {
@@ -257,9 +272,12 @@ impl Handler<'_> {
 
     /// Asks the app to get ready for a restart, and runs its logic until it is, for at most
     /// [`RESTART_WAIT`]. Ready, the loop ends with [`Ended::Restart`]. If the app refuses, it goes on
-    /// running: the paint already scheduled tries again, with a new presenter, and a later failure
-    /// asks again, at most once per [`retry_after`] pause.
+    /// running and the window is painted as well as it can be: the paint already scheduled tries
+    /// again, with a new presenter, and the app is asked again only after [`restart_retry_after`].
     fn ask_restart(&mut self, event_loop: &ActiveEventLoop, reason: String) {
+        if waits_for_retry(self.restart_not_before, Instant::now()) {
+            return;
+        }
         let Some(running) = self.running.as_mut() else { return };
         log::error!("the window can't be presented: {reason}; asking the app to get ready for a restart");
         restart::request(&running.ctx, &reason);
@@ -272,12 +290,13 @@ impl Handler<'_> {
                 return;
             }
             if let Some(why) = restart::refused(&running.ctx) {
-                if self.last_refusal.as_deref() != Some(why.as_str()) {
-                    log::error!("the app can't restart yet ({why}); the window stays and is tried again");
-                    self.last_refusal = Some(why);
-                }
-                // The next failure makes the presenter anew again before asking once more.
-                self.recreated = false;
+                self.refusals = self.refusals.saturating_add(1);
+                let wait = restart_retry_after(self.refusals);
+                self.restart_not_before = Some(Instant::now() + wait);
+                log::error!(
+                    "the app refused to restart ({why}), attempt {}; the window stays and is painted as it can be, the app is asked again in {wait:?} at the earliest",
+                    self.refusals
+                );
                 return;
             }
             if close {
@@ -329,6 +348,26 @@ impl Handler<'_> {
         }
         let wake = wake_at(self.next_repaint.map(|when| when.max(self.earliest(is_hidden))), self.redraw_deadline);
         event_loop.set_control_flow(wake.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
+    }
+
+    /// The window was shown again (restored, the session reconnected): the kept pixels are copied
+    /// to all of it at once, unless they aren't the window's picture; the frame already asked for
+    /// then draws it whole.
+    fn uncovered(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(running) = self.running.as_mut() else { return };
+        let window = running.pixels();
+        if waits_for_retry(self.retry_at, Instant::now()) {
+            if !window.is_empty() {
+                running.painter.expose(window);
+            }
+            return;
+        }
+        if let PaintAnswer::Kept(area) = answer_paint(false, running.painter.needs_whole(&running.window), None, window) {
+            match running.present_kept(area) {
+                Ok(()) => log::debug!("presented kept pixels {area:?}"),
+                Err(e) => self.paint_failed(event_loop, e),
+            }
+        }
     }
 
     /// A `RedrawRequested`: a frame the loop asked for, or Windows asking for part of the window
@@ -476,7 +515,11 @@ impl ApplicationHandler<UserEvent> for Handler<'_> {
             self.pace(event_loop);
             return;
         }
-        match running.on_window_event(&event) {
+        let reaction = running.on_window_event(&event);
+        if std::mem::take(&mut running.uncovered) {
+            self.uncovered(event_loop);
+        }
+        match reaction {
             Reaction::Close => self.shut_down(event_loop),
             // Windows wants the resized window drawn before the handler returns, or it shows the
             // old picture stretched; not while a failed paint waits for its retry.
@@ -549,6 +592,8 @@ struct Running<'a> {
     stats: Option<PaintStats>,
     /// Whether the session was remote when last read, to log when that changes.
     remote: Option<bool>,
+    /// The window was shown again since the loop last answered that.
+    uncovered: bool,
     /// A frame was painted and the window shown.
     shown: bool,
     /// Closing was asked for and the app didn't cancel it.
@@ -695,6 +740,7 @@ impl<'a> Running<'a> {
             normal_geometry,
             stats,
             remote: Some(remote_session()),
+            uncovered: false,
             shown: false,
             close: false,
         })
@@ -736,14 +782,11 @@ impl<'a> Running<'a> {
         match event {
             WindowEvent::Resized(_) => {
                 self.check_session();
-                // The size in the event can be stale; the painter reads the window's own. A
-                // minimized window reports no size and is not drawn; restored, it is resized again
-                // and painted whole.
+                // The size in the event can be stale; the painter reads the window's own, and
+                // draws whole when it differs from the last frame's. A minimized window reports no
+                // size and is not drawn; restored at its old size, its kept pixels still hold.
                 let size = self.window.inner_size();
-                if size.width > 0 && size.height > 0 {
-                    self.painter.invalidate();
-                    now = true;
-                }
+                now = size.width > 0 && size.height > 0;
             }
             WindowEvent::ScaleFactorChanged { .. } => {
                 self.check_session();
@@ -751,12 +794,14 @@ impl<'a> Running<'a> {
             }
             WindowEvent::Occluded(occluded) => {
                 self.info.occluded = Some(*occluded);
-                // Shown again (restored, or the session reconnected): the whole picture is drawn
-                // and presented. Usually Windows' update area says the same; while winit is busy
-                // it hands the paint on without one, and this is what still gets it drawn.
+                // Shown again (restored, or the session reconnected): the kept picture is copied
+                // to the whole window at once, so nothing is black or stale, and a frame follows
+                // that draws only what changed meanwhile. Usually Windows' update area says the
+                // same; while winit is busy it hands the paint on without one, and this is what
+                // still gets the window shown.
                 if !*occluded {
                     self.check_session();
-                    self.painter.invalidate();
+                    self.uncovered = true;
                     self.ctx.request_repaint_of(ViewportId::ROOT);
                 }
             }
