@@ -41,10 +41,21 @@ The existing opt-in UI control channel uses the same preference:
 ```sh
 pdfcraft-cli ui --control /path/to/control.json set key=comment-tool-pinned value=true
 pdfcraft-cli ui --control /path/to/control.json state
+pdfcraft-cli ui --control /path/to/control.json wheel x=700 y=400 dy=-3
 ```
 
 `ui.state.comment_tool_pinned` reports the boolean. `ui.set` accepts `true` or `false` and refuses
 other values before changing the preference. This changes interface settings only.
+
+`ui.wheel` turns the mouse wheel over a point (`line`, `point` or `page` units, spread over 1 to 60
+`steps`, one a frame, each setting the pointer over the point first, so a pointer moved between
+steps does not take the rest of the turn elsewhere; under a frame cap, at most four seconds' worth of frames, the one that releases held modifiers included, so a call ends
+within its 5 s; one cut off by the deadline, or because the document, dialog or focus changed after its first
+step (the rest would scroll another document), says how many of its frames were applied; one batch goes into
+each frame, never two into repeated passes of one frame; ⌘/Ctrl line notches zoom as far as the
+real wheel's, and modifiers are set as a real keyboard sets them (`command` is ⌘ on macOS and
+Ctrl elsewhere; `mac_cmd` outside macOS means Ctrl), so a notch never both zooms and scrolls; the reply comes once the request's own last frame of input is drawn); a negative
+`dy` scrolls the document down.
 
 ## Interface appearance
 
@@ -151,6 +162,133 @@ renderer), max 30 fps, dithering off`. On the control channel, `ui.set reduced_e
 (or `--reduced_effects`) overrides it for the session, and `ui.state.reduced_effects` reports
 `{mode, active, software_renderer, max_fps}`. OpenGL (glow) reports no adapter, so there only the overrides
 apply.
+
+## Measuring over Remote Desktop
+
+`apps/rds-bench` measures mPDF and other PDF readers on a Windows server in a Remote Desktop
+session: the same wheel input to each app, the server's performance counters, and the app's GDI
+objects. It opens no network connection; jobs and results are files.
+
+**Running inside the session.** Input sent with `SendInput` reaches only an interactive desktop,
+so nothing measured runs over ssh. A local user (here `bench`) runs `rds-bench agent` in its own
+Remote Desktop session. Set up once, as an administrator:
+
+- create the user and add it to *Remote Desktop Users*;
+- enable per-process input delay counters:
+  `reg add "HKLM\Software\Policies\Microsoft\Windows NT\Terminal Services" /v EnableLagCounter /t REG_DWORD /d 1 /f`;
+- put a shortcut to `rds-bench.exe agent --queue C:\bench\queue --runs C:\bench\runs` in the
+  user's Startup folder, and give the user write access to both folders;
+- let nobody else write to the queue folder: a job names a program, and the agent starts it as
+  the measuring user. For example
+  `icacls C:\bench\queue /inheritance:r /grant:r "Administrators:(OI)(CI)F" "SYSTEM:(OI)(CI)F" "bench:(OI)(CI)M"`;
+- log the user off and on again.
+
+Windows lets only administrators read the *User Input Delay* counters; a plain user, even in
+*Performance Monitor Users*, gets "No valid counters", and the summary then lists them under
+`missing`.
+
+**The client.** Connect to the session as that user with `mstsc` (on the server, to `127.0.0.2`,
+from an administrator's console session), or with FreeRDP from another machine
+(`xfreerdp3 /size:1920x1080 /gfx:AVC444`). Each job records which one with `--client`. Disconnecting
+leaves the session running but without a client, so measure only while connected.
+
+**A job.** `rds-bench enqueue --queue C:\bench\queue --app NAME --exe PATH --pdf PATH --client
+NAME [--arg A]... [--env K=V]... [--id ID] [--kind scroll|screenshot]
+[--control-cli PATH] [--close polite|force] [--title TEXT]` writes `<id>.json` into the queue, and refuses an id
+that is already queued or taken by the agent. The agent refuses a job file not named `<id>.json`. `--arg` goes before
+the PDF path. The agent looks at the queue every 2 s, moves the job to `queue/running/` and, when
+it ends, to `queue/done/`. A job file that does not read, or whose id already has a run folder,
+is refused with a note beside it in `queue/done/`.
+
+A job whose program already runs in the session is refused: the new start could hand the
+document to that instance, outside the run's job. Apps that reopen a document where it was
+left need an argument that sets the start (mPDF: `--page 1`), or each run starts further on.
+
+**The app is a job object.** The agent starts the program through `rds-bench launch`, which it
+puts into a new Windows job object before telling it to go, so the program and every process it
+starts, and they in turn, are in the run's job from their first instruction, also after the
+process that started them has ended. The window search, the CPU, GDI and USER readings and
+closing work on the job's processes and on no others: a process outside the job (the same app in
+another session, a helper a service started, an unrelated process given a reused pid) is never
+measured or closed.
+
+A scroll job starts the app, finds the largest visible window of a process in the job whose
+title names the PDF within 30 s (mPDF and Acrobat title
+their window with the open document, so a start screen is passed over; `--title` gives the text
+for a PDF that shows its document title instead of its file name), maximizes it, moves the
+cursor to its centre, clicks there (Windows refuses `SetForegroundWindow` to the agent, and
+mPDF's page view scrolls with the wheel only while its window has the focus; a run whose app did
+not take the focus stops) and, after the warm-up (5 s from launch), sends 20 wheel notches a
+second for 20 s, then records 10 s of idle. Before every notch it checks that the cursor is still at
+that point (on another panel of the same window the notches would scroll the panel), that the
+measured window is the top-level window under the cursor and has the focus, and that no modal dialog of the app
+disables it: a first-run dialog or prompt, or one that opens mid-run, stops the run instead of
+being measured, with the reason in `error.txt`. So does the window or its process going away
+during the idle phase, and a notch sent more than 250 ms after its
+planned time or after the scroll phase ended (a server too busy for the agent to keep the steady stream). typeperf starts after the app's window is up: it expands `\Process(*)`
+only when it starts. At the end each process in the job is asked to close (`taskkill` without `/f`). If the job
+still has processes after 10 s one may be asking to save: they are left open and the run fails,
+unless the job says `--close force`, which only throwaway documents should; then the job's
+processes, and only they, are ended. rds-bench reads Windows' English
+counter names, so it measures only on an English Windows installation; a run elsewhere fails
+with that reason.
+
+A screenshot job (`--kind screenshot --control-cli mpdf-cli.exe`, mPDF only) starts mPDF with
+`--control` (its control file, which holds the token, in a folder of its own under the agent's
+temporary folder, removed after the run, never in the run folder), waits the warm-up and until `ui state` shows the job's PDF open and active (30 s at
+most), and saves that state and `ui screenshot`; each call gets 60 s.
+
+**The run folder** `runs/<id>/`:
+
+| File | What |
+|---|---|
+| `job.json` | the job as run |
+| `run.json` | the run's id (job id, start time, agent pid) and its setup fingerprint: absolute program path and SHA-256 (the program hashed is the one started), the machine (the first 16 hex digits of a SHA-256 of its Windows `MachineGuid`; a run that cannot read it is refused), arguments, environment (the job's variables over the inherited `PDFCRAFT_*`, `WGPU_*` and `WEBVIEW2_*` ones), the PDF's absolute path (mPDF reopens a document where it was left, by path) and SHA-256, plan, client label, Windows build, window station and screen size; not the negotiated graphics mode, which Windows logs for the whole server without naming the session (`tags.json` keeps those events); the program or PDF may be at most 4 GiB |
+| `tags.json` | Windows build, client, the last RdpCoreTS graphics events (162, 170), session id and window station name (`RDP-Tcp#1`, from `SESSIONNAME` or else `qwinsta`), the session's dwm process id, screen size |
+| `counters.csv`, `counters.txt` | typeperf's samples, once a second, and the counter list it read |
+| `job.csv` | the job, once a second: its CPU time so far (ended processes included), GDI and USER objects summed over its processes, and its pids; blank where a reading failed |
+| `wheel.csv` | each notch's planned and actual send time |
+| `phases.json` | start and end of the scroll and idle phases |
+| `mpdf.log` | what mPDF wrote to its diagnostics log during the run, for mPDF jobs: from the Desktop, or where mPDF puts it when the Desktop cannot be written |
+| `state.json`, `screen.png` | screenshot jobs |
+| `error.txt` | why a run failed |
+
+The folder is called `<id>.partial` while the run is under way and gets its name once the app is
+closed and `error.txt`, if any, is written (if it cannot be written the folder keeps the
+`.partial` name), and `summarize` refuses a `.partial` folder, so it never reads a run that may
+still fail;
+`compare` also checks for an `error.txt` written after the summary.
+
+Times are the server's local time, as typeperf writes them.
+
+**Reading the results.** Copy the run folders to a development machine, then
+`rds-bench summarize RUN_DIR` writes and prints `summary.json` (CPU in percent of one core during
+scrolling and idle, frames sent, encoding time, dwm, input delay p95, GDI and handles (a
+typeperf row counts for handles only when every process the job listed on both sides of it has a
+value there, so a helper started after typeperf, which has no column, does not leave a partial sum); a counter
+the run lacks is `null` and named in `missing`; a run with an `error.txt` is marked `invalid`,
+also when it failed before it measured anything or its counters were cut off, and so is a run
+in which the app's CPU, the frame rate or the encoding time is missing or has values for less
+than 80 % of its phase). The app's CPU is the job's own accounting in `job.csv`, second by
+second, from the intervals between two readings that lie wholly inside the phase (one that
+starts in the warm-up or ends in the idle phase is neither's; they must cover 80 % of the phase
+less one second); its handle counts and input delay are typeperf's rows of the job's pids, matched by each
+sample's `ID Process` (Windows renumbers `name#N` instances) and only from 1.5 s before a pid's
+first to 1.5 s after its last reading in `job.csv`; the client's CPU is that of the one `mstsc` process on the server while scrolling, for a client
+label starting with `mstsc`, and unknown when there were more (or for a client elsewhere); the
+RemoteFX counters are those of the
+session's own instance: window station `RDP-Tcp#1` is instance `RDP-Tcp 1`. The summary carries
+the run's id and fingerprint. `rds-bench compare RUN_DIR RUN_DIR...` says whether repeated runs
+agree within 10 %, and refuses invalid runs, a run given twice (by path or by run id), a run
+without `run.json`, a `summary.json` that is not the summary of its folder's `run.json`, and runs
+whose fingerprints differ, naming the fields.
+
+**What the server sends.** Connected with FreeRDP at `/log-level:TRACE`, `rds-bench gfx-log
+FILE` counts the graphics messages in the client's log: copies within the screen
+(`SurfaceToSurface`, how a scroll can arrive without new pixels), new bitmaps (`WireToSurface1`,
+and `WireToSurface2` for progressive tiles), solid fills and cache hits. It reads the `Recv…Pdu`
+lines of a FreeRDP built with rdpgfx debugging and the `gdi_…` lines every FreeRDP 3 build writes
+at that level; SurfaceToCache shows only in the former.
 
 ## Preferences
 

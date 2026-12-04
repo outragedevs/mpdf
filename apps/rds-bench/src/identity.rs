@@ -1,0 +1,219 @@
+//! Which run a folder holds and what it measured: `run.json`, written by the agent when the run
+//! starts. Runs are compared only when they measured the same setup, and never one run twice.
+
+use std::collections::BTreeMap;
+#[cfg(any(windows, test))]
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+
+use crate::schedule::Plan;
+
+/// The file in a run folder.
+pub const RUN_FILE: &str = "run.json";
+
+/// `run.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunIdentity {
+    /// Unique per run, also when two queues reuse a job id: the job id, the start time in UTC and
+    /// the agent's process id.
+    pub run_id: String,
+    pub fingerprint: Fingerprint,
+}
+
+/// Everything about a run's setup that changes what it measures. Two runs compare only when
+/// these are equal field by field.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Fingerprint {
+    pub app: String,
+    /// The program as started, and the SHA-256 of its file.
+    pub exe: String,
+    pub exe_sha256: String,
+    pub args: Vec<String>,
+    pub env: BTreeMap<String, String>,
+    /// The PDF as the app opened it, absolute, and the SHA-256 of its file: mPDF reopens a
+    /// document at the page and zoom it was left at, which it keeps by path.
+    pub pdf: String,
+    pub pdf_sha256: String,
+    pub plan: Plan,
+    /// The job's client label. The graphics mode the client negotiated is not part of it:
+    /// Windows logs it (RdpCoreTS events 162 and 170) for the whole server without naming the
+    /// session, so with a second session connected the newest event may be that session's.
+    /// `tags.json` keeps the events for reading.
+    pub client: String,
+    pub os_build: Option<String>,
+    /// The machine measured on, as [`host_id`]: two servers with the same build and screen may
+    /// still render differently (one with a GPU, one without).
+    pub host: String,
+    /// The session's window station (`rdp-tcp#1`) and screen size.
+    pub session: Option<String>,
+    pub screen: [i32; 2],
+}
+
+// The agent hashes and reads the codec; elsewhere these are built only for their tests.
+
+/// A stable name for the machine that does not reveal it: the first 16 hex digits of the
+/// SHA-256 of its Windows `MachineGuid`, which is unique per installation.
+#[cfg(any(windows, test))]
+pub fn host_id(machine_guid: &str) -> String {
+    use sha2::Digest as _;
+    let digest = sha2::Sha256::digest(format!("rds-bench host {}", machine_guid.trim().to_ascii_lowercase()).as_bytes());
+    digest.iter().take(8).map(|b| format!("{b:02x}")).collect()
+}
+
+/// Largest file hashed; a reader's program or a test PDF is far smaller.
+#[cfg(any(windows, test))]
+const MAX_HASHED_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
+/// The SHA-256 of a file, in lower-case hex, read in pieces. A file larger than
+/// [`MAX_HASHED_BYTES`] is refused rather than hashed in part.
+#[cfg(any(windows, test))]
+pub fn sha256_file(path: &Path) -> Result<String, String> {
+    use sha2::Digest as _;
+    use std::io::Read as _;
+    let file = std::fs::File::open(path).map_err(|e| format!("cannot read {} to hash it: {e}", path.display()))?;
+    let mut reader = file.take(MAX_HASHED_BYTES.saturating_add(1));
+    let mut total: u64 = 0;
+    let mut hasher = sha2::Sha256::new();
+    let mut buffer = vec![0u8; 64 * 1024];
+    loop {
+        let n = reader.read(&mut buffer).map_err(|e| format!("cannot read {} to hash it: {e}", path.display()))?;
+        let Some(chunk) = buffer.get(..n) else { break };
+        if chunk.is_empty() {
+            break;
+        }
+        total = total.saturating_add(u64::try_from(chunk.len()).unwrap_or(u64::MAX));
+        if total > MAX_HASHED_BYTES {
+            return Err(format!("{} is larger than {} GiB; rds-bench does not hash it", path.display(), MAX_HASHED_BYTES >> 30));
+        }
+        hasher.update(chunk);
+    }
+    Ok(hasher.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// The fields in which two fingerprints differ, by name.
+/// Prefixes of the inherited variables that change how the measured programs run: mPDF's own
+/// settings, wgpu's and WebView2's. None of them holds a secret.
+#[cfg(any(windows, test))]
+const MEASURED_ENV: [&str; 3] = ["PDFCRAFT_", "WGPU_", "WEBVIEW2_"];
+
+/// The variables the app sees that change the measurement: those it inherits with a
+/// [`MEASURED_ENV`] prefix, with the job's own on top. Two runs with different inherited settings
+/// then have different fingerprints, even from identical job files.
+#[cfg(any(windows, test))]
+pub fn effective_env(
+    inherited: impl Iterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+    job: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    let mut env: BTreeMap<String, String> = inherited
+        .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+        .filter(|(k, _)| MEASURED_ENV.iter().any(|p| k.to_ascii_uppercase().starts_with(p)))
+        .collect();
+    env.extend(job.iter().map(|(k, v)| (k.clone(), v.clone())));
+    env
+}
+
+pub fn differences(a: &Fingerprint, b: &Fingerprint) -> Vec<String> {
+    let fields = |f: &Fingerprint| match serde_json::to_value(f) {
+        Ok(serde_json::Value::Object(map)) => map,
+        _ => serde_json::Map::new(),
+    };
+    let (a, b) = (fields(a), fields(b));
+    let mut names: Vec<String> = a.keys().chain(b.keys()).cloned().collect();
+    names.sort();
+    names.dedup();
+    names.into_iter().filter(|n| a.get(n) != b.get(n)).collect()
+}
+
+/// Why the runs (each with the folder it came from) cannot be compared as one group: a run id
+/// given twice (one run copied to two folders), or a setup that differs from the first run's.
+pub fn check_group(runs: &[(String, RunIdentity)]) -> Result<(), String> {
+    let mut problems = Vec::new();
+    for (i, (dir, run)) in runs.iter().enumerate() {
+        if let Some((first, _)) = runs.iter().take(i).find(|(_, r)| r.run_id == run.run_id) {
+            problems.push(format!("{dir} and {first} are the same run ({})", run.run_id));
+        }
+    }
+    if let Some((first_dir, first)) = runs.first() {
+        for (dir, run) in runs.iter().skip(1) {
+            let differ = differences(&first.fingerprint, &run.fingerprint);
+            if !differ.is_empty() {
+                problems.push(format!("{dir} measured another setup than {first_dir}: {} differ", differ.join(", ")));
+            }
+        }
+    }
+    if problems.is_empty() { Ok(()) } else { Err(problems.join("; ")) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fingerprint() -> Fingerprint {
+        Fingerprint {
+            app: "mpdf".into(),
+            exe: "C:\\bench\\mpdf.exe".into(),
+            exe_sha256: "ab".into(),
+            args: vec![],
+            env: BTreeMap::new(),
+            pdf: "C:\\bench\\bench.pdf".into(),
+            pdf_sha256: "cd".into(),
+            plan: Plan::default(),
+            client: "mstsc".into(),
+            os_build: Some("10.0.26100.1742".into()),
+            host: "0123456789abcdef".into(),
+            session: Some("rdp-tcp#1".into()),
+            screen: [1920, 1080],
+        }
+    }
+
+    fn run(id: &str, fingerprint: Fingerprint) -> (String, RunIdentity) {
+        (format!("runs/{id}"), RunIdentity { run_id: id.into(), fingerprint })
+    }
+
+    #[test]
+    fn a_group_must_share_its_setup_and_hold_each_run_once() {
+        assert!(check_group(&[run("a", fingerprint()), run("b", fingerprint())]).is_ok());
+        let twice = check_group(&[run("a", fingerprint()), run("a", fingerprint())]).unwrap_err();
+        assert!(twice.contains("same run"), "{twice}");
+        let mut other = fingerprint();
+        other.env.insert("PDFCRAFT_RENDERER".into(), "cpu".into());
+        other.screen = [1280, 720];
+        let mixed = check_group(&[run("a", fingerprint()), run("b", other)]).unwrap_err();
+        assert!(mixed.contains("env, screen differ"), "{mixed}");
+    }
+
+    #[test]
+    fn files_hash_to_their_sha256() {
+        let path = std::env::temp_dir().join(format!("rds-bench-hash-{}", std::process::id()));
+        std::fs::write(&path, b"abc").unwrap();
+        assert_eq!(sha256_file(&path).unwrap(), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        std::fs::remove_file(&path).unwrap();
+        assert!(sha256_file(&path).is_err());
+    }
+
+    #[test]
+    fn inherited_measured_settings_are_part_of_the_fingerprint() {
+        let inherited = [("PDFCRAFT_SCROLL_FPS", "0"), ("PDFCRAFT_LOG", "debug"), ("wgpu_backend", "dx12"), ("PATH", "C:\\x"), ("TOKEN", "s")]
+            .map(|(k, v)| (k.into(), v.into()));
+        let job = BTreeMap::from([("PDFCRAFT_LOG".to_owned(), "info".to_owned())]);
+        let env = super::effective_env(inherited.into_iter(), &job);
+        assert_eq!(
+            env,
+            BTreeMap::from([
+                ("PDFCRAFT_LOG".to_owned(), "info".to_owned()),
+                ("PDFCRAFT_SCROLL_FPS".to_owned(), "0".to_owned()),
+                ("wgpu_backend".to_owned(), "dx12".to_owned()),
+            ])
+        );
+    }
+
+    #[test]
+    fn the_host_id_is_stable_and_does_not_show_the_guid() {
+        let a = super::host_id("6f1a2b3c-0000-4000-8000-123456789abc\r\n");
+        assert_eq!(a, super::host_id("6F1A2B3C-0000-4000-8000-123456789ABC"));
+        assert_eq!(a.len(), 16);
+        assert!(!a.contains("6f1a"));
+        assert_ne!(a, super::host_id("6f1a2b3c-0000-4000-8000-123456789abd"));
+    }
+}

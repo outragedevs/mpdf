@@ -1519,3 +1519,34 @@ fn accessible_labels_on_format_text_and_pin_dialog() {
     let char_spin = ok(&mut h, &c, "ui.inspect", json!({"query": "Character spacing", "role": "SpinButton"}));
     assert!(char_spin["count"].as_u64().unwrap() >= 1, "character spacing spin button has accessible label: {char_spin}");
 }
+
+#[test]
+fn control_wheel_scrolls_the_page_view_and_rejects_bad_parameters() {
+    let (mut h, c) = harness_pages(40);
+    h.run_steps(3);
+    let p = h.state().views[0].viewport_rect().center();
+    let top = h.state().views[0].page_screen_rect(0).unwrap().top();
+    let reply = ok(&mut h, &c, "ui.wheel", json!({ "x": p.x, "y": p.y, "dy": -3, "steps": 3 }));
+    assert_eq!(reply, json!({ "wheel": [0.0, -3.0], "unit": "line", "steps": 3 }));
+    h.run_steps(30);
+    let down = h.state().views[0].page_screen_rect(0).unwrap().top();
+    assert!(down < top - 1.0, "three lines down move the first page up: {top} -> {down}");
+    ok(&mut h, &c, "ui.wheel", json!({ "x": p.x, "y": p.y, "dy": 3 }));
+    h.run_steps(30);
+    assert!(h.state().views[0].page_screen_rect(0).unwrap().top() > down, "and back up");
+    for bad in [
+        json!({ "x": p.x, "y": p.y }),
+        json!({ "x": p.x, "y": p.y, "dy": f64::NAN }),
+        json!({ "x": p.x, "y": p.y, "dy": 1e9 }),
+        json!({ "x": p.x, "y": p.y, "dy": -3, "steps": 0 }),
+        json!({ "x": p.x, "y": p.y, "dy": -3, "steps": 61 }),
+        json!({ "x": p.x, "y": p.y, "dy": -3, "steps": 10_000 }),
+        json!({ "x": p.x, "y": p.y, "dy": -3, "unit": "furlong" }),
+        json!({ "x": p.x, "y": p.y, "dy": -3, "speed": 2 }),
+        json!({ "x": p.x, "y": p.y, "dy": -3, "modifiers": "ctrl" }),
+    ] {
+        let err = call(&mut h, &c, "ui.wheel", bad.clone()).unwrap_err();
+        assert!(err.starts_with("ui.wheel: "), "{bad}: {err}");
+    }
+    assert!(!h.state().session.get(h.state().views[0].id).unwrap().dirty);
+}

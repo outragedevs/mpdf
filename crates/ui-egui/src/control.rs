@@ -156,11 +156,35 @@ struct Shared {
     /// A batch admitted before its deadline may finish this pass. Expiry runs before the next
     /// input hook (or in hidden logic), never after egui has already calculated its interaction.
     in_pass: bool,
-    expired: Vec<u64>,
+    expired: Vec<Expired>,
+    /// The frame the last batch went into. egui may run a frame's pass again (a discarded
+    /// pass); page code reads the wheel once a frame, so a second batch in the same frame would
+    /// be lost while the request still counted it.
+    last_batch_frame: Option<u64>,
+    /// Requests whose last batch went in, with the presented-pass count at that moment: a reply
+    /// waits until that pass is presented, not just for as many frames as it had batches (a
+    /// request queued behind another's batches starts late). The newest `MAX_FINISHED`.
+    finished: VecDeque<(u64, u64)>,
     cleanup: Vec<egui::Event>,
     cancel_pointer: bool,
     cancel_gestures: bool,
 }
+
+/// A queued input request cut off by its deadline, or by a change of the input target that it
+/// must not outlive, and how far it got: a reply that says some of its input was applied keeps an
+/// agent from repeating all of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Expired {
+    request: u64,
+    /// Batches (frames of input) applied before it was cut off, of `total`.
+    applied: usize,
+    total: usize,
+    /// Cut off because the document, dialog or focus changed, not by the deadline.
+    retargeted: bool,
+}
+
+/// A request whose last batch went in, and the presented-pass count when it did.
+type Finished = (u64, u64);
 
 /// One queued synthetic-input request: its batches are injected one per UI pass.
 struct RequestBatches {
@@ -170,10 +194,16 @@ struct RequestBatches {
     /// The first batch was injected, so a focus/dialog change does not reject its own remaining
     /// batches. The admission deadline still cancels a partially delivered gesture.
     started: bool,
+    /// Batches injected so far.
+    applied: usize,
     since: std::time::Instant,
     /// Inverse presses still held by this request. Pointer entries are ownership markers for
     /// cancellation only: replaying one on timeout would click or drop the abandoned gesture.
     release: Vec<egui::Event>,
+    /// A change of the input target after the first batch cancels the rest instead of letting
+    /// it finish: set for requests whose own input never changes the target (`ui.wheel`), so a
+    /// change comes from elsewhere and the rest would land on another document.
+    cancel_on_retarget: bool,
     batches: VecDeque<Vec<egui::Event>>,
 }
 
@@ -269,6 +299,11 @@ pub(crate) trait Host {
 
     /// Drop transient app-owned grabs before widgets observe the canceled pointer as up.
     fn cancel_pointer_gestures(&mut self) {}
+
+    /// The frames a second the app allows while the pages scroll, when a frame cap applies.
+    fn scroll_frame_cap(&self) -> Option<u32> {
+        None
+    }
 }
 
 impl Control {
@@ -436,8 +471,13 @@ impl Control {
     }
 
     /// Expire queued input and collect the batches a pending reply must react to.
-    fn take_finished_shared(&self, ctx: &egui::Context, host: &mut impl Host, now: std::time::Instant) -> (Vec<u64>, Vec<u64>, bool) {
-        let (dropped, expired, in_pass) = self
+    fn take_finished_shared(
+        &self,
+        ctx: &egui::Context,
+        host: &mut impl Host,
+        now: std::time::Instant,
+    ) -> (Vec<u64>, Vec<Expired>, bool, Vec<Finished>) {
+        let (dropped, expired, in_pass, finished) = self
             .shared
             .lock()
             .map(|mut s| {
@@ -447,13 +487,13 @@ impl Control {
                 if std::mem::take(&mut s.cancel_gestures) {
                     host.cancel_pointer_gestures();
                 }
-                (std::mem::take(&mut s.dropped), std::mem::take(&mut s.expired), s.in_pass)
+                (std::mem::take(&mut s.dropped), std::mem::take(&mut s.expired), s.in_pass, s.finished.iter().copied().collect())
             })
             .unwrap_or_default();
         if !expired.is_empty() {
             ctx.request_repaint(); // Run the queued key/modifier cleanup and pointer cancellation.
         }
-        (dropped, expired, in_pass)
+        (dropped, expired, in_pass, finished)
     }
 
     fn passes(&self) -> u64 {

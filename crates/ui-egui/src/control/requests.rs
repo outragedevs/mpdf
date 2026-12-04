@@ -1,6 +1,27 @@
 use super::screenshot::Geometry;
 use super::{Action, Control, Host, NodeId, Reply, Value, accesskit, json};
 
+/// Most notches one `ui.wheel` call spreads over, one a frame. At the default frame cap while
+/// scrolling (15 a second) they take 4 s, inside the 5 s every queued request gets
+/// (`NOT_DRAWN_TIMEOUT`), so a valid call is not cut off halfway.
+pub(super) const MAX_WHEEL_STEPS: u64 = 60;
+
+/// Most `ui.wheel` steps that finish in 4 s under a frame cap of `fps` while scrolling (the
+/// request's 5 s with a second to spare); [`MAX_WHEEL_STEPS`] without a cap. A lower cap
+/// (`PDFCRAFT_MAX_FPS`, `PDFCRAFT_SCROLL_FPS`) allows fewer, rather than a call that times out
+/// halfway and leaves the view scrolled part of the way.
+fn wheel_steps_within_timeout(fps: Option<u32>) -> u64 {
+    fps.map_or(MAX_WHEEL_STEPS, |fps| (u64::from(fps) * 4).clamp(1, MAX_WHEEL_STEPS))
+}
+// The bound above must hold when either number changes.
+const _: () = assert!((MAX_WHEEL_STEPS as f64) / (crate::platform::effects::DEFAULT_SCROLL_FPS as f64) < super::NOT_DRAWN_TIMEOUT);
+
+/// [`wheel_steps_within_timeout`], less the frame that releases held modifiers after the last
+/// step, which falls inside the same deadline.
+fn wheel_steps_fit(fps: Option<u32>, modifiers_held: bool) -> u64 {
+    wheel_steps_within_timeout(fps).saturating_sub(u64::from(modifiers_held)).max(1)
+}
+
 impl Control {
     /// Validate and dispatch one control method, rejecting unknown methods and malformed parameters with
     /// actionable errors.
@@ -70,9 +91,10 @@ impl Control {
                 let name = str_param("key")?;
                 let key = egui::Key::from_name(name)
                     .ok_or_else(|| format!("ui.key: unknown key {name:?} (egui key names: A, Enter, Escape, ArrowDown, F5, …)"))?;
-                let modifiers = modifiers(p.get("modifiers"))?;
+                let modifiers = modifiers(p.get("modifiers"), method)?;
                 self.after_input(key_batches(key, modifiers), json!({ "key": name }), since)
             }
+            "ui.wheel" => self.wheel(p, host.scroll_frame_cap(), ctx.options(|o| o.input_options.line_scroll_speed), since),
             "ui.screenshot" => {
                 let region = match p.get("region") {
                     None | Some(Value::Null) => None,
@@ -82,10 +104,90 @@ impl Control {
                 Ok(Handled::Screenshot(region))
             }
             other => Err(format!(
-                "unknown method {other:?} (ui.state, ui.inspect, ui.click, ui.focus, ui.resize, ui.quit, ui.move, ui.drag, ui.type, ui.key, ui.command, ui.commands, ui.set, ui.open, ui.screenshot)"
+                "unknown method {other:?} (ui.state, ui.inspect, ui.click, ui.focus, ui.resize, ui.quit, ui.move, ui.drag, ui.wheel, ui.type, ui.key, ui.command, ui.commands, ui.set, ui.open, ui.screenshot)"
             )),
         })();
         r.unwrap_or_else(|e| Handled::Now(Err(e)))
+    }
+
+    /// Turn the mouse wheel over a point, as `steps` equal notches over as many frames. Signs follow
+    /// `egui::Event::MouseWheel`: a negative `dy` moves the content up, which scrolls a document down.
+    fn wheel(&mut self, p: &Value, frame_cap: Option<u32>, line_points: f32, since: std::time::Instant) -> Result<Handled, String> {
+        const METHOD: &str = "ui.wheel";
+        // Far beyond any real wheel turn; keeps a typo from flinging the view to the end.
+        const MAX_DELTA: f64 = 10_000.0;
+        only_params(p, METHOD, &["x", "y", "dx", "dy", "unit", "steps", "modifiers"])?;
+        let point = |key: &str| -> Result<f32, String> {
+            p.get(key)
+                .and_then(Value::as_f64)
+                .map(|n| n as f32)
+                .filter(|n| n.is_finite())
+                .ok_or_else(|| format!("{METHOD}: {key} must be a finite coordinate in points"))
+        };
+        // An absent optional delta is 0; anything present must be a finite number within bounds.
+        let delta = |key: &str, optional: bool| -> Result<f32, String> {
+            match p.get(key) {
+                None if optional => Ok(0.0),
+                v => {
+                    let n = v.and_then(Value::as_f64).filter(|n| n.is_finite()).ok_or_else(|| format!("{METHOD}: {key} must be a finite number"))?;
+                    if n.abs() > MAX_DELTA {
+                        return Err(format!("{METHOD}: {key} must be between -{MAX_DELTA} and {MAX_DELTA}"));
+                    }
+                    Ok(n as f32)
+                }
+            }
+        };
+        let pos = egui::pos2(point("x")?, point("y")?);
+        let (dx, dy) = (delta("dx", true)?, delta("dy", false)?);
+        let (unit, name) = match p.get("unit") {
+            None => (egui::MouseWheelUnit::Line, "line"),
+            Some(v) => match v.as_str() {
+                Some("line") => (egui::MouseWheelUnit::Line, "line"),
+                Some("point") => (egui::MouseWheelUnit::Point, "point"),
+                Some("page") => (egui::MouseWheelUnit::Page, "page"),
+                _ => return Err(format!("{METHOD}: unknown unit {v} (line, point, page)")),
+            },
+        };
+        let steps = match p.get("steps") {
+            None => 1,
+            Some(v) => v
+                .as_u64()
+                .filter(|n| (1..=MAX_WHEEL_STEPS).contains(n))
+                .ok_or_else(|| format!("{METHOD}: steps must be a whole number from 1 to {MAX_WHEEL_STEPS}"))?,
+        };
+        let modifiers = modifiers(p.get("modifiers"), METHOD)?;
+        let fit = wheel_steps_fit(frame_cap, modifiers != egui::Modifiers::NONE);
+        if steps > fit {
+            return Err(format!(
+                "{METHOD}: at the current frame cap of {} frames a second while scrolling, at most {fit} steps finish within {:.0} s; got {steps}. Split the turn into several calls",
+                frame_cap.unwrap_or_default(),
+                super::NOT_DRAWN_TIMEOUT
+            ));
+        }
+        // `steps` is at most MAX_WHEEL_STEPS, so the conversion is exact.
+        let notch = egui::vec2(dx, dy) / steps as f32;
+        // The app scales a real wheel's ⌘/Ctrl line notches back to egui's own rate before this
+        // input is injected (`ScrollSpeed::apply`), so a synthetic one gets the same scaling and
+        // zooms as far as the real wheel would.
+        let zooms = crate::canvas::scroll_speed::wheel_zooms(modifiers);
+        let notch = if zooms && unit == egui::MouseWheelUnit::Line { notch * zoom_line_scale(line_points) } else { notch };
+        let event =
+            || egui::Event::MouseWheel { unit, delta: notch, phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Wheel, modifiers };
+        // As `ui.key` and `ui.drag`: the held set goes into the input state first and is released
+        // after, so handlers reading `i.modifiers` (Ctrl+wheel zoom) see it.
+        let held = |mut events: Vec<egui::Event>| {
+            if modifiers != egui::Modifiers::NONE {
+                events.insert(0, egui::Event::ModifiersChanged(modifiers));
+            }
+            events
+        };
+        // Every step puts the pointer over the point first: the real pointer may move between
+        // frames, and a notch must land where it was asked to.
+        let mut frames: Vec<Vec<egui::Event>> = (0..steps).map(|_| held(vec![egui::Event::PointerMoved(pos), event()])).collect();
+        if modifiers != egui::Modifiers::NONE {
+            frames.push(vec![egui::Event::ModifiersChanged(egui::Modifiers::NONE)]);
+        }
+        self.after_input_until_retarget(frames, json!({ "wheel": [dx, dy], "unit": name, "steps": steps }), since)
     }
 
     fn inspect(&self, p: &Value) -> Value {
@@ -134,7 +236,7 @@ impl Control {
             return Err("ui.drag: from and to must be a finite distance apart, in points".into());
         }
         let steps = p.get("steps").and_then(Value::as_u64).unwrap_or(8).clamp(1, 200) as usize;
-        let modifiers = modifiers(p.get("modifiers"))?;
+        let modifiers = modifiers(p.get("modifiers"), "ui.drag")?;
         let which = pointer_button(p, "ui.drag")?;
         // The events carry the modifiers and so does the input state: gestures that read
         // `ui.input(|i| i.modifiers)` (a Ctrl-drag copy, an Alt-drag column select) see them.
@@ -331,27 +433,44 @@ pub(super) fn key_batches(key: egui::Key, modifiers: egui::Modifiers) -> Vec<Vec
     vec![press, release]
 }
 
-fn modifiers(v: Option<&Value>) -> Result<egui::Modifiers, String> {
+fn modifiers(v: Option<&Value>, method: &str) -> Result<egui::Modifiers, String> {
     let mut m = egui::Modifiers::NONE;
-    for name in v.and_then(Value::as_array).into_iter().flatten() {
+    // A modifier given as a bare string ("ctrl") would otherwise be ignored and the input sent
+    // unmodified: a wheel meant to zoom would scroll.
+    let names = match v {
+        None | Some(Value::Null) => &[][..],
+        Some(Value::Array(names)) => names.as_slice(),
+        Some(other) => return Err(format!("{method}: modifiers must be a list such as [\"ctrl\"], got {other}")),
+    };
+    for name in names {
         match name.as_str().unwrap_or("") {
             "command" | "cmd" => m.command = true,
             "shift" => m.shift = true,
             "alt" | "option" => m.alt = true,
             "ctrl" | "control" => m.ctrl = true,
             "mac_cmd" => m.mac_cmd = true,
-            other => return Err(format!("ui.key: unknown modifier {other:?} (command, shift, alt, ctrl)")),
+            other => return Err(format!("{method}: unknown modifier {other:?} (command, shift, alt, ctrl)")),
         }
     }
-    // "command" is ⌘ on macOS and Ctrl elsewhere, as egui expects.
-    if m.command {
-        if cfg!(target_os = "macos") {
-            m.mac_cmd = true;
-        } else {
-            m.ctrl = true;
-        }
+    Ok(as_keyboard_sets(m))
+}
+
+/// The modifiers as a real keyboard reports them to egui: "command" is ⌘ on macOS and Ctrl
+/// elsewhere, and the platform's command key always sets the logical `command` too. Every check
+/// in the app then agrees: one reading only `command` (wheel paging, page scrolling) and one
+/// matching ⌘ or Ctrl (egui's zoom) see the same zoom, so a wheel step never both zooms and
+/// scrolls.
+fn as_keyboard_sets(mut m: egui::Modifiers) -> egui::Modifiers {
+    if cfg!(target_os = "macos") {
+        m.mac_cmd |= m.command;
+        m.command = m.mac_cmd;
+    } else {
+        // No key outside macOS sets mac_cmd: asked for, it means the command key, which is Ctrl.
+        m.ctrl |= m.command || m.mac_cmd;
+        m.mac_cmd = false;
+        m.command = m.ctrl;
     }
-    Ok(m)
+    m
 }
 
 fn rect_param(v: &Value) -> Result<egui::Rect, String> {
@@ -359,5 +478,59 @@ fn rect_param(v: &Value) -> Result<egui::Rect, String> {
     match a.as_slice() {
         [x0, y0, x1, y1] if x1 > x0 && y1 > y0 => Ok(egui::Rect::from_min_max(egui::pos2(*x0, *y0), egui::pos2(*x1, *y1))),
         _ => Err("region must be [x0, y0, x1, y1] in points".into()),
+    }
+}
+
+/// What `ScrollSpeed::apply` multiplies a ⌘/Ctrl line notch by: egui's line points over the
+/// app's current ones (none for a speed of zero or less, which no setting gives).
+fn zoom_line_scale(line_points: f32) -> f32 {
+    if line_points > 0.0 { crate::canvas::scroll_speed::EGUI_LINE_POINTS / line_points } else { 1.0 }
+}
+
+#[cfg(test)]
+mod wheel_tests {
+    use super::{MAX_WHEEL_STEPS, as_keyboard_sets, wheel_steps_fit, wheel_steps_within_timeout, zoom_line_scale};
+
+    #[test]
+    fn modifiers_are_set_as_a_keyboard_sets_them() {
+        let only = |f: fn(&mut egui::Modifiers)| {
+            let mut m = egui::Modifiers::NONE;
+            f(&mut m);
+            as_keyboard_sets(m)
+        };
+        // The logical command key agrees with the platform's, so no check sees a different key.
+        for m in [only(|m| m.mac_cmd = true), only(|m| m.command = true)] {
+            assert!(m.command, "{m:?}");
+            assert_eq!((m.mac_cmd, m.ctrl), if cfg!(target_os = "macos") { (true, false) } else { (false, true) }, "{m:?}");
+        }
+        // Ctrl is the command key outside macOS only.
+        assert_eq!(only(|m| m.ctrl = true).command, !cfg!(target_os = "macos"));
+        assert_eq!(only(|m| m.shift = true), egui::Modifiers::SHIFT);
+    }
+
+    #[test]
+    fn synthetic_zoom_notches_are_scaled_like_real_ones() {
+        // Normal speed off macOS: 100 points a line, so a ⌘/Ctrl notch is scaled to egui's 40.
+        assert!((zoom_line_scale(100.0) - 0.4).abs() < 1e-6);
+        assert!((zoom_line_scale(40.0) - 1.0).abs() < 1e-6);
+        assert!((zoom_line_scale(0.0) - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn wheel_steps_fit_the_frame_cap_while_scrolling() {
+        assert_eq!(wheel_steps_within_timeout(None), MAX_WHEEL_STEPS);
+        assert_eq!(wheel_steps_within_timeout(Some(15)), 60);
+        // PDFCRAFT_MAX_FPS=10: 40 steps take 4 s; 60 would take 6 s and be cut off at 5 s.
+        assert_eq!(wheel_steps_within_timeout(Some(10)), 40);
+        assert_eq!(wheel_steps_within_timeout(Some(30)), MAX_WHEEL_STEPS);
+        assert_eq!(wheel_steps_within_timeout(Some(0)), 1);
+    }
+
+    #[test]
+    fn a_held_modifier_leaves_a_frame_for_its_release() {
+        // PDFCRAFT_MAX_FPS=1: four frames fit, so three steps and the release.
+        assert_eq!(wheel_steps_fit(Some(1), false), 4);
+        assert_eq!(wheel_steps_fit(Some(1), true), 3);
+        assert_eq!(wheel_steps_fit(None, true), MAX_WHEEL_STEPS - 1);
     }
 }

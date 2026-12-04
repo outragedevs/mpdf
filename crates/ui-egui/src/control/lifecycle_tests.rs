@@ -92,8 +92,10 @@ fn a_stale_synthetic_batch_is_dropped_and_reported() {
             request: 41,
             epoch: 1,
             started: false,
+            applied: 0,
             since: std::time::Instant::now(),
             release: Vec::new(),
+            cancel_on_retarget: false,
             batches: VecDeque::from([vec![egui::Event::PointerMoved(egui::pos2(1.0, 1.0))]]),
         });
     }
@@ -118,16 +120,20 @@ fn a_stale_request_does_not_drop_a_later_current_one() {
             request: 41,
             epoch: 1,
             started: false,
+            applied: 0,
             since: std::time::Instant::now(),
             release: Vec::new(),
+            cancel_on_retarget: false,
             batches: VecDeque::from([vec![egui::Event::PointerMoved(egui::pos2(1.0, 1.0))]]),
         });
         s.inject.push_back(RequestBatches {
             request: 42,
             epoch: 2,
             started: false,
+            applied: 0,
             since: std::time::Instant::now(),
             release: Vec::new(),
+            cancel_on_retarget: false,
             batches: VecDeque::from([vec![egui::Event::PointerMoved(egui::pos2(2.0, 2.0))]]),
         });
     }
@@ -156,8 +162,10 @@ fn a_started_request_finishes_its_batches_after_focus_moves() {
             request: 9,
             epoch: 7,
             started: false,
+            applied: 0,
             since: std::time::Instant::now(),
             release: Vec::new(),
+            cancel_on_retarget: false,
             batches: VecDeque::from([
                 vec![egui::Event::Key { key: egui::Key::Tab, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }],
                 vec![egui::Event::Key { key: egui::Key::Tab, physical_key: None, pressed: false, repeat: false, modifiers: egui::Modifiers::NONE }],
@@ -168,8 +176,9 @@ fn a_started_request_finishes_its_batches_after_focus_moves() {
     let mut press = egui::RawInput::default();
     plugin.input_hook(&ctx, &mut press);
     assert!(matches!(press.events.as_slice(), [egui::Event::Key { pressed: true, .. }]));
-    // The press moved focus: the next pass sees another input-target generation.
+    // The press moved focus: the next frame sees another input-target generation.
     shared.lock().unwrap().epoch = 8;
+    next_frame(&ctx);
     let mut release = egui::RawInput::default();
     plugin.input_hook(&ctx, &mut release);
     assert!(matches!(release.events.as_slice(), [egui::Event::Key { pressed: false, .. }]), "the release still arrives");
@@ -868,7 +877,14 @@ fn expired_unissued_screenshots_are_not_issued_and_late_callbacks_are_harmless()
     assert!(rx.try_recv().is_err(), "no second reply");
 }
 
-/// One queued batch is consumed by exactly one UI pass.
+/// Ends the context's frame, as the app's next frame would, so the plugin may inject again.
+fn next_frame(ctx: &egui::Context) {
+    let mut output = ctx.run_ui(egui::RawInput::default(), |_| {});
+    output.textures_delta.clear();
+}
+
+/// One queued batch is consumed by exactly one frame; a repeated pass of the same frame (egui
+/// discarding a pass) gets none, since page code reads the wheel once a frame.
 #[test]
 fn one_batch_is_consumed_by_one_pass() {
     let shared = Arc::new(Mutex::new(Shared::default()));
@@ -880,27 +896,175 @@ fn one_batch_is_consumed_by_one_pass() {
             request: 1,
             epoch: 3,
             started: false,
+            applied: 0,
             since: std::time::Instant::now(),
             release: Vec::new(),
+            cancel_on_retarget: false,
             batches: VecDeque::from([vec![egui::Event::PointerMoved(egui::pos2(2.0, 3.0))]]),
         });
         s.inject.push_back(RequestBatches {
             request: 2,
             epoch: 3,
             started: false,
+            applied: 0,
             since: std::time::Instant::now(),
             release: Vec::new(),
+            cancel_on_retarget: false,
             batches: VecDeque::from([vec![egui::Event::PointerMoved(egui::pos2(4.0, 5.0))]]),
         });
     }
+    let ctx = egui::Context::default();
     let mut first = egui::RawInput::default();
-    plugin.input_hook(&egui::Context::default(), &mut first);
+    plugin.input_hook(&ctx, &mut first);
     assert_eq!(first.events.len(), 1);
+    let mut repeated = egui::RawInput::default();
+    plugin.input_hook(&ctx, &mut repeated);
+    assert!(repeated.events.is_empty(), "a repeated pass of the same frame gets no second batch");
+    next_frame(&ctx);
     let mut second = egui::RawInput::default();
-    plugin.input_hook(&egui::Context::default(), &mut second);
+    plugin.input_hook(&ctx, &mut second);
     assert_eq!(second.events.len(), 1);
     assert_eq!(second.events[0], egui::Event::PointerMoved(egui::pos2(4.0, 5.0)));
+    next_frame(&ctx);
     let mut third = egui::RawInput::default();
-    plugin.input_hook(&egui::Context::default(), &mut third);
+    plugin.input_hook(&ctx, &mut third);
     assert!(third.events.is_empty(), "a consumed batch is never repeated");
+}
+
+/// A multi-frame request cut off by its deadline after some frames reports how many applied, so
+/// an agent does not repeat the whole turn (ui.wheel over a slow window).
+#[test]
+fn an_expired_request_reports_the_frames_it_applied() {
+    let shared = Arc::new(Mutex::new(Shared::default()));
+    let mut plugin = ControlPlugin { shared: shared.clone() };
+    let wheel = || {
+        vec![egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(0.0, -1.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers: egui::Modifiers::NONE,
+        }]
+    };
+    let start = std::time::Instant::now();
+    shared.lock().unwrap().inject.push_back(RequestBatches {
+        request: 5,
+        epoch: 0,
+        started: false,
+        applied: 0,
+        since: start,
+        release: Vec::new(),
+        cancel_on_retarget: false,
+        batches: VecDeque::from([wheel(), wheel(), wheel()]),
+    });
+    let mut raw = egui::RawInput::default();
+    plugin.input_hook(&egui::Context::default(), &mut raw);
+    assert_eq!(raw.events.len(), 1, "one frame of the three applied");
+    let mut s = shared.lock().unwrap();
+    super::plugin::expire_input(&mut s, start + super::timeout() + std::time::Duration::from_millis(1));
+    assert_eq!(s.expired, [super::Expired { request: 5, applied: 1, total: 3, retargeted: false }]);
+    let message = super::pending::expired_input(&s.expired[0]);
+    assert!(message.contains("1 of its 3 frames of input were applied"), "{message}");
+    assert!(!super::pending::expired_input(&super::Expired { request: 6, applied: 0, total: 3, retargeted: false }).contains("applied before"));
+}
+
+/// Each `ui.wheel` step sets the pointer over its point before the notch, so a real pointer move
+/// between two steps does not carry the rest of the turn elsewhere.
+#[test]
+fn every_wheel_step_lands_on_its_point_after_the_pointer_moved() {
+    let ctx = egui::Context::default();
+    let (mut control, _client) = attach(&ctx);
+    let pos = egui::pos2(30.0, 40.0);
+    let params = json!({"x": pos.x, "y": pos.y, "dy": -3.0, "steps": 3});
+    let handled = control.handle(&ctx, &mut NoopHost, "ui.wheel", &params, std::time::Instant::now());
+    assert!(!matches!(handled, Handled::Now(Err(_))), "the request is accepted");
+    let mut notches = 0;
+    for step in 0..6 {
+        // The person moves the mouse away before every frame.
+        let away = egui::pos2(500.0 + step as f32, 500.0);
+        let raw = egui::RawInput { events: vec![egui::Event::PointerMoved(away)], ..Default::default() };
+        ctx.run_ui(raw, |ui| {
+            ui.input(|i| {
+                if i.events.iter().any(|e| matches!(e, egui::Event::MouseWheel { .. })) {
+                    notches += 1;
+                    assert_eq!(i.pointer.hover_pos(), Some(pos), "step {step} lands on its point");
+                }
+            });
+        })
+        .drop_without_applying_deltas();
+    }
+    assert_eq!(notches, 3, "one notch a frame, three in all");
+}
+
+/// A change of document, dialog or focus after a `ui.wheel` turn has started cancels its
+/// remaining steps (they would scroll another document), releases its modifiers and reports how
+/// far it got.
+#[test]
+fn a_wheel_turn_stops_when_the_input_target_changes() {
+    let ctx = egui::Context::default();
+    let (mut control, _client) = attach(&ctx);
+    let params = json!({"x": 30.0, "y": 40.0, "dy": -3.0, "steps": 3, "modifiers": ["ctrl"]});
+    let handled = control.handle(&ctx, &mut NoopHost, "ui.wheel", &params, std::time::Instant::now());
+    assert!(!matches!(handled, Handled::Now(Err(_))), "the request is accepted");
+    let mut notches = 0;
+    let mut released = false;
+    for frame in 0..5 {
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.input(|i| {
+                notches += i.events.iter().filter(|e| matches!(e, egui::Event::MouseWheel { .. })).count();
+                released |= i.events.contains(&egui::Event::ModifiersChanged(egui::Modifiers::NONE));
+            });
+        })
+        .drop_without_applying_deltas();
+        if frame == 0 {
+            // Another tab or a dialog takes over after the first step.
+            control.shared.lock().unwrap().epoch += 1;
+        }
+    }
+    assert_eq!(notches, 1, "no step after the change");
+    assert!(released, "the held modifier is released");
+    let s = control.shared.lock().unwrap();
+    assert!(s.inject.is_empty());
+    let cut = s.expired.iter().find(|e| e.retargeted).copied().expect("the turn is reported as cut off");
+    // Three steps and the frame that releases Ctrl.
+    assert_eq!((cut.applied, cut.total), (1, 4));
+    let message = super::pending::expired_input(&cut);
+    assert!(message.contains("changed") && message.contains("1 of its 4 frames"), "{message}");
+}
+
+/// A synthetic Ctrl+wheel zooms like a physical one: egui zooms on Ctrl as on ⌘, so the line
+/// notch is scaled back to egui's own rate for Ctrl alone too, as `ScrollSpeed::apply` scales the
+/// real wheel's.
+#[test]
+fn a_ctrl_wheel_notch_is_scaled_like_the_real_wheel() {
+    let ctx = egui::Context::default();
+    let speed = crate::canvas::scroll_speed::ScrollSpeed::Normal;
+    ctx.options_mut(|o| o.input_options.line_scroll_speed = speed.line_points());
+    let (mut control, _client) = attach(&ctx);
+    let params = json!({"x": 30.0, "y": 40.0, "dy": -1.0, "steps": 1, "modifiers": ["ctrl"]});
+    let handled = control.handle(&ctx, &mut NoopHost, "ui.wheel", &params, std::time::Instant::now());
+    assert!(!matches!(handled, Handled::Now(Err(_))), "the request is accepted");
+    let mut synthetic = None;
+    ctx.run_ui(egui::RawInput::default(), |ui| {
+        ui.input(|i| {
+            synthetic = i.events.iter().find_map(|e| match e {
+                egui::Event::MouseWheel { delta, .. } => Some(delta.y),
+                _ => None,
+            });
+        });
+    })
+    .drop_without_applying_deltas();
+    let mut real = egui::RawInput::default();
+    real.events.push(egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Line,
+        delta: egui::vec2(0.0, -1.0),
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Wheel,
+        modifiers: egui::Modifiers { ctrl: true, ..egui::Modifiers::NONE },
+    });
+    speed.apply(&ctx, &mut real);
+    let Some(egui::Event::MouseWheel { delta, .. }) = real.events.first() else { panic!("the real event stays") };
+    let synthetic = synthetic.expect("the notch went in");
+    let expected = -crate::canvas::scroll_speed::EGUI_LINE_POINTS / speed.line_points();
+    assert!((synthetic - delta.y).abs() < 1e-6 && (synthetic - expected).abs() < 1e-6, "synthetic {synthetic}, real {}", delta.y);
 }

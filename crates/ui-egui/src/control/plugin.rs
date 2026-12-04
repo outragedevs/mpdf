@@ -40,26 +40,54 @@ fn note_pressed(release: &mut Vec<egui::Event>, events: &[egui::Event]) {
 /// Cancel expired requests before egui computes interaction. Hidden logic calls this too, so
 /// replies do not wait for a visible frame. Never complete an abandoned pointer gesture.
 pub(super) fn expire_input(shared: &mut Shared, now: std::time::Instant) {
+    let mut cut = Vec::new();
     shared.inject.retain_mut(|request| {
         if now.duration_since(request.since) <= timeout() {
             return true;
         }
-        shared.expired.push(request.request);
-        for event in request.release.drain(..) {
-            if matches!(event, egui::Event::PointerButton { .. }) {
-                shared.cancel_pointer = true;
-                shared.cancel_gestures = true;
-            } else {
-                shared.cleanup.push(event);
-            }
-        }
+        cut.push(cut_off(request, false));
         false
     });
+    for c in cut {
+        release_cut(shared, c);
+    }
+}
+
+/// A request cut off: its record, and the presses it still held.
+struct Cut {
+    expired: super::Expired,
+    release: Vec<egui::Event>,
+}
+
+/// Cuts `request` off where it got to.
+fn cut_off(request: &mut super::RequestBatches, retargeted: bool) -> Cut {
+    Cut {
+        expired: super::Expired { request: request.request, applied: request.applied, total: request.applied + request.batches.len(), retargeted },
+        release: std::mem::take(&mut request.release),
+    }
+}
+
+/// Records a cut-off request and releases what it held: keys and modifiers through `cleanup`,
+/// pointer presses by cancelling the pointer (replaying a release would click or drop the
+/// abandoned gesture).
+fn release_cut(shared: &mut Shared, cut: Cut) {
+    shared.expired.push(cut.expired);
+    for event in cut.release {
+        if matches!(event, egui::Event::PointerButton { .. }) {
+            shared.cancel_pointer = true;
+            shared.cancel_gestures = true;
+        } else {
+            shared.cleanup.push(event);
+        }
+    }
 }
 
 /// Synthetic input is bounded like screenshots: a local authenticated client must not be able to
 /// queue unbounded batches (one frame each) and hold the control channel's memory for ever.
 const MAX_QUEUED_BATCHES: usize = 512;
+/// Finished requests remembered for their replies; a reply comes within the 5 s deadline, long
+/// before this many more requests can finish.
+const MAX_FINISHED: usize = 1024;
 
 /// The egui plugin half of the control channel.
 pub struct ControlPlugin {
@@ -86,6 +114,15 @@ impl egui::Plugin for ControlPlugin {
         input.events.append(&mut s.cleanup);
         s.in_pass = true;
         let epoch = s.epoch;
+        let frame = ctx.cumulative_frame_nr();
+        if s.last_batch_frame == Some(frame) {
+            // A repeated pass of the frame that already got a batch: the next waits for the
+            // next frame.
+            if !s.inject.is_empty() {
+                ctx.request_repaint();
+            }
+            return;
+        }
         let Some(front) = s.inject.front_mut() else { return };
         if !front.started {
             if front.epoch != epoch {
@@ -100,22 +137,38 @@ impl egui::Plugin for ControlPlugin {
                 return;
             }
             front.started = true;
+        } else if front.cancel_on_retarget && front.epoch != epoch {
+            // Its own input cannot have changed the target, so something else did; the rest of
+            // it would land on another document. Its held modifiers are released next frame.
+            let Some(mut request) = s.inject.pop_front() else { return };
+            let cut = cut_off(&mut request, true);
+            release_cut(&mut s, cut);
+            ctx.request_repaint();
+            return;
         }
         // A non-expired request's own earlier batch may have changed focus or opened a dialog.
         // Let it finish normally; expiry above cancels held pointer state instead of completing
         // an abandoned click/drop.
         let events = front.batches.pop_front();
+        front.applied += usize::from(events.is_some());
         if let Some(events) = &events {
             // Remember the inverse of what this request presses as it is applied, so a timeout
             // after this batch can still release exactly those inputs.
             note_pressed(&mut front.release, events);
         }
         let done = front.batches.is_empty();
+        let request = front.request;
         if done {
             s.inject.pop_front();
+            let at = s.passes;
+            s.finished.push_back((request, at));
+            while s.finished.len() > MAX_FINISHED {
+                s.finished.pop_front();
+            }
         }
         if let Some(events) = events {
             input.events.extend(events);
+            s.last_batch_frame = Some(frame);
         }
         if !s.inject.is_empty() {
             ctx.request_repaint();
@@ -144,13 +197,21 @@ impl egui::Plugin for ControlPlugin {
 }
 
 impl Control {
+    /// [`Control::inject_request`] for a request that finishes whatever the target does.
+    #[cfg(test)]
+    pub(super) fn inject(&self, batches: Vec<Vec<egui::Event>>, since: std::time::Instant) -> Result<Vec<u64>, String> {
+        self.inject_request(batches, since, false)
+    }
+
     /// Queue one request's event batches (one per UI pass) and return its request id.
     ///
     /// The request is stamped once, at admission: all of its batches share the input-target
     /// generation and the caller's single arrival deadline (`since`), so a deferred startup wait
     /// is not restarted here. A poisoned mutex or a full queue is an error, never a silently empty
-    /// queue that would let the caller answer `Ok` for input that never happened.
-    pub(super) fn inject(&self, batches: Vec<Vec<egui::Event>>, since: std::time::Instant) -> Result<Vec<u64>, String> {
+    /// queue that would let the caller answer `Ok` for input that never happened. With
+    /// `cancel_on_retarget`, a change of the input target after the first batch cancels the rest
+    /// (see `RequestBatches::cancel_on_retarget`).
+    fn inject_request(&self, batches: Vec<Vec<egui::Event>>, since: std::time::Instant, cancel_on_retarget: bool) -> Result<Vec<u64>, String> {
         let mut s = self.shared.lock().map_err(|_| "control state poisoned".to_string())?;
         let queued: usize = s.inject.iter().map(|request| request.batches.len()).sum();
         if queued.saturating_add(batches.len()) > MAX_QUEUED_BATCHES {
@@ -159,14 +220,44 @@ impl Control {
         s.next_batch += 1;
         let id = s.next_batch;
         let epoch = s.epoch;
-        s.inject.push_back(RequestBatches { request: id, epoch, started: false, since, release: Vec::new(), batches: batches.into() });
+        s.inject.push_back(RequestBatches {
+            request: id,
+            epoch,
+            started: false,
+            applied: 0,
+            since,
+            release: Vec::new(),
+            cancel_on_retarget,
+            batches: batches.into(),
+        });
         Ok(vec![id])
     }
 
     /// Queue synthetic input batches and reply only after the requested number of frames has been presented.
     pub(super) fn after_input(&self, batches: Vec<Vec<egui::Event>>, value: Value, since: std::time::Instant) -> Result<Handled, String> {
+        self.after_input_request(batches, value, since, false)
+    }
+
+    /// [`Control::after_input`] for a request whose own input never changes the input target, so
+    /// a change after its first batch cancels the rest.
+    pub(super) fn after_input_until_retarget(
+        &self,
+        batches: Vec<Vec<egui::Event>>,
+        value: Value,
+        since: std::time::Instant,
+    ) -> Result<Handled, String> {
+        self.after_input_request(batches, value, since, true)
+    }
+
+    fn after_input_request(
+        &self,
+        batches: Vec<Vec<egui::Event>>,
+        value: Value,
+        since: std::time::Instant,
+        cancel_on_retarget: bool,
+    ) -> Result<Handled, String> {
         let frames = batches.len() as u32;
-        let batches = self.inject(batches, since)?;
+        let batches = self.inject_request(batches, since, cancel_on_retarget)?;
         Ok(Handled::AfterInput { batches, frames, value })
     }
 }

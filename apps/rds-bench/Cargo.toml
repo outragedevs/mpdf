@@ -1,0 +1,35 @@
+[package]
+name = "rds-bench"
+description = "Measurement harness for mPDF under Remote Desktop: test PDF, wheel schedule, jobs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+# PNG reading for `png-diff`; the 0.18 already in Cargo.lock.
+png = "0.18"
+# Timestamps in run summaries (Task 4); time goes through chrono (AGENTS.md).
+chrono = { workspace = true }
+# Run identity and the setup fingerprint (exe and PDF hashes); the 0.11 the workspace uses.
+sha2 = "0.11"
+
+[target.'cfg(windows)'.dependencies]
+# Input injection, window lookup and GUI resource counts for the Windows agent (Task 5).
+winsafe = { version = "0.0.29", default-features = false, features = ["user"] }
+# The Desktop folder where mPDF writes its diagnostics log, found as mPDF finds it; the 1.4 in
+# Cargo.lock.
+known-folders = "1.4"
+# Job objects: every process the agent starts for a run is in one job, which the window search,
+# the counters, the GDI readings and closing work on (MIT OR Apache-2.0, a safe wrapper; winsafe
+# has no job objects).
+win32job = "2.1"
+
+[dev-dependencies]
+# Parses the generated test PDF in pdf.rs tests.
+lopdf = { workspace = true }

@@ -1,6 +1,10 @@
 use super::{Host, Reply, Value, json};
 
 impl Host for crate::PdfCraftApp {
+    fn scroll_frame_cap(&self) -> Option<u32> {
+        self.effects.scroll_fps()
+    }
+
     /// Cancel any in-progress pointer gesture in every open view.
     fn cancel_pointer_gestures(&mut self) {
         for view in &mut self.views {
@@ -29,8 +33,12 @@ impl Host for crate::PdfCraftApp {
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         let doc = self.active.and_then(|i| self.views.get(i)).map(|v| v.id.0);
         doc.hash(&mut hasher);
+        // Every prompt over the pages counts (a link's confirmation, a script's, the unlock and
+        // full-screen prompts), not only those named here: wheel steps after one opens would go
+        // to it, not the document.
         format!(
-            "{:?}/{:?}/{:?}/{:?}/{:?}",
+            "{:?}/{:?}/{:?}/{:?}/{:?}/{:?}",
+            self.covers_pages(),
             self.dialog,
             self.password_prompt.is_some(),
             self.palette_open,
@@ -197,5 +205,22 @@ impl Host for crate::PdfCraftApp {
             crate::OpenOutcome::Pending => Ok(json!({ "accepted": path, "pending": true })),
             crate::OpenOutcome::Failed => Err(self.toast.as_ref().map(|t| t.0.clone()).unwrap_or_else(|| format!("couldn't open {path}"))),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::control::Host as _;
+
+    /// A link's confirmation opening between two `ui.wheel` steps changes the input target, so
+    /// the rest of the turn is cancelled and does not go to the prompt.
+    #[test]
+    fn a_link_prompt_changes_the_input_target() {
+        let mut app = crate::PdfCraftApp::new();
+        let before = app.capture_epoch();
+        app.pending_link = Some(crate::state::PendingLink { url: "https://example.invalid/".into(), origin: crate::state::LinkOrigin::Link });
+        assert_ne!(app.capture_epoch(), before);
+        app.pending_link = None;
+        assert_eq!(app.capture_epoch(), before);
     }
 }

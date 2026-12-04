@@ -36,22 +36,23 @@ struct PendingFinisher {
     current: Geometry,
     in_pass: bool,
     dropped: Vec<u64>,
-    expired: Vec<u64>,
+    expired: Vec<super::Expired>,
+    finished: Vec<(u64, u64)>,
     reserved_total: usize,
 }
 
 impl PendingFinisher {
     /// Answer or keep one queued-input request, preserving its one arrival deadline.
     fn resolve_frames(&self, until_pass: u64, batches: Vec<u64>, since: std::time::Instant, reply: Sender<Reply>, value: Value) -> Option<Pending> {
-        if batches.iter().any(|id| self.expired.contains(id)) {
-            let _ = reply.send(Err(not_drawn("handling the input")));
+        if let Some(cut) = self.expired.iter().find(|e| batches.contains(&e.request)) {
+            let _ = reply.send(Err(expired_input(cut)));
             return None;
         }
         if batches.iter().any(|id| self.dropped.contains(id)) {
             let _ = reply.send(Err("the document, dialog or focus changed before the input could be applied; nothing was done".into()));
             return None;
         }
-        if self.passes >= until_pass {
+        if self.passes >= until_pass && applied(&batches, &self.finished, self.passes) {
             let _ = reply.send(Ok(value));
             return None;
         }
@@ -149,7 +150,7 @@ impl Control {
     /// retry.
     pub(super) fn finish_pending(&mut self, ctx: &egui::Context, host: &mut impl Host) {
         let now = std::time::Instant::now();
-        let (dropped, expired, in_pass) = self.take_finished_shared(ctx, host, now);
+        let (dropped, expired, in_pass, finished) = self.take_finished_shared(ctx, host, now);
         let mut finisher = PendingFinisher {
             now,
             passes: self.passes(),
@@ -157,6 +158,7 @@ impl Control {
             in_pass,
             dropped,
             expired,
+            finished,
             reserved_total: self.reserved_bytes(),
         };
         let mut keep = Vec::new();
@@ -172,5 +174,41 @@ impl Control {
             }
         }
         self.pending = keep;
+    }
+}
+
+/// The reply to input cut off by its deadline. When part of it was applied (a multi-step wheel
+/// turn, a drag), it says how much, so the agent checks the state instead of repeating all of it.
+pub(super) fn expired_input(cut: &super::Expired) -> String {
+    let message = if cut.retargeted {
+        "the document, dialog or focus changed while the input was being applied, so the rest of it was not sent".to_owned()
+    } else {
+        not_drawn("handling the input")
+    };
+    if cut.applied == 0 {
+        message
+    } else {
+        format!("{message}. {} of its {} frames of input were applied before that; check the state before repeating it", cut.applied, cut.total)
+    }
+}
+
+/// Whether every one of a request's batches has gone in and the pass it went into was presented
+/// (`passes` counts presented passes; one recorded at `at` is presented once `passes > at`).
+fn applied(batches: &[u64], finished: &[(u64, u64)], passes: u64) -> bool {
+    batches.iter().all(|id| finished.iter().any(|(request, at)| request == id && passes > *at))
+}
+
+#[cfg(test)]
+mod reply_tests {
+    use super::applied;
+
+    #[test]
+    fn a_reply_waits_for_its_own_batches_to_be_presented() {
+        // Request 2 queued behind request 1's three batches: its last batch went in at pass 7.
+        let finished = [(1, 6), (2, 7)];
+        assert!(!applied(&[2], &finished[..1], 9), "not yet applied: no reply");
+        assert!(!applied(&[2], &finished, 7), "applied in the pass not yet presented");
+        assert!(applied(&[2], &finished, 8));
+        assert!(applied(&[], &finished, 0), "a request without input waits for frames only");
     }
 }
