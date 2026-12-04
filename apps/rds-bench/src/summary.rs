@@ -259,7 +259,10 @@ fn remotefx(
 ) -> (Option<f64>, Option<f64>, Option<f64>) {
     let mut metric = |counter: &str| {
         let column = samples.columns.iter().find(|c| {
-            split_path(&c.path).is_some_and(|p| p.object == names::REMOTEFX_GRAPHICS && p.instance == Some(instance) && p.counter == counter)
+            // `qwinsta` writes `rdp-tcp#1`, the counter `RDP-Tcp 1`.
+            split_path(&c.path).is_some_and(|p| {
+                p.object == names::REMOTEFX_GRAPHICS && p.instance.is_some_and(|i| i.eq_ignore_ascii_case(instance)) && p.counter == counter
+            })
         });
         match column {
             Some(c) => {
@@ -448,7 +451,8 @@ mod tests {
 
     #[test]
     fn each_judged_metric_must_cover_its_phase() {
-        let session = Session { name: Some("RDP-Tcp#0".into()), ..Session::default() };
+        // As `qwinsta` writes it; the counter instance is `RDP-Tcp 0`.
+        let session = Session { name: Some("rdp-tcp#0".into()), ..Session::default() };
         let fps = "\\RemoteFX Graphics(RDP-Tcp 0)\\Output Frames/Second";
         let enc = "\\RemoteFX Graphics(RDP-Tcp 0)\\Average Encoding Time";
         let full = summarize(
@@ -459,6 +463,7 @@ mod tests {
             &[],
         );
         assert_eq!(full.invalid, None);
+        assert_eq!(full.output_fps, Some(30.0));
         // Every row is there, but the frame rate has a value in one of the four scroll seconds.
         let sparse = summarize(
             &samples(&[("\\Process(mpdf)\\% Processor Time", &|_| Some(10.0)), (fps, &|s| (s == 2).then_some(30.0)), (enc, &|_| Some(4.0))]),

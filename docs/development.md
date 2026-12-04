@@ -228,7 +228,7 @@ most), and saves that state and `ui screenshot`; each call gets 60 s.
 | File | What |
 |---|---|
 | `job.json` | the job as run |
-| `tags.json` | Windows build, client, the last RdpCoreTS graphics events (162, 170), session id and window station name (`RDP-Tcp#1`), the session's dwm process id, screen size |
+| `tags.json` | Windows build, client, the last RdpCoreTS graphics events (162, 170), session id and window station name (`RDP-Tcp#1`, from `SESSIONNAME` or else `qwinsta`), the session's dwm process id, screen size |
 | `pids.json` | the app's processes in the session, helpers included, as seen when the counters start, when the scroll ends and at the end |
 | `counters.csv`, `counters.txt` | typeperf's samples, once a second, and the counter list it read |
 | `gdi.csv` | the app's GDI and USER objects, once a second |

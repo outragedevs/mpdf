@@ -75,6 +75,18 @@ pub fn archive_name(name: &str, taken: impl Fn(&str) -> bool) -> Option<String> 
         .find(|file| !taken(file) && !taken(&format!("{file}.error.txt")))
 }
 
+/// The window station name (`rdp-tcp#1`) of session `id` in what `qwinsta` prints. A session
+/// without one (a disconnected session) gives `None`.
+pub fn session_name(qwinsta: &str, id: u32) -> Option<String> {
+    qwinsta.lines().skip(1).find_map(|line| {
+        let fields: Vec<&str> = line.trim_start_matches(['>', ' ']).split_whitespace().collect();
+        // Name, user and id; a session without a user has only name and id before the state.
+        let (name, rest) = fields.split_first()?;
+        let found = rest.iter().take(2).any(|f| f.parse::<u32>().ok() == Some(id));
+        (found && name.contains('#')).then(|| (*name).to_owned())
+    })
+}
+
 /// `root` and every process it started, and they in turn, from (pid, parent pid) pairs. A pid
 /// that Windows reused for a process younger than its "parent" could be wrongly counted; the
 /// depth is bounded so a cycle in the listing ends.
@@ -227,6 +239,16 @@ mod tests {
         let done = ["a.json", "a.json.refused-1.error.txt"];
         assert_eq!(archive_name("a.json", |f| done.contains(&f)).as_deref(), Some("a.json.refused-2"));
         assert_eq!(archive_name("a.json", |_| true), None);
+    }
+
+    #[test]
+    fn qwinsta_names_the_sessions_window_station() {
+        let out = " SESSIONNAME               USERNAME                 ID  STATE   TYPE        DEVICE \r\n>services                                            0  Disc\r\n rdp-tcp#0                 rdtest                   14  Active\r\n rdp-tcp#1                 bench                    16  Active\r\n rdp-tcp                                         65537  Listen\r\n                           other                    17  Disc\r\n";
+        assert_eq!(session_name(out, 16).as_deref(), Some("rdp-tcp#1"));
+        assert_eq!(session_name(out, 14).as_deref(), Some("rdp-tcp#0"));
+        assert_eq!(session_name(out, 0), None);
+        assert_eq!(session_name(out, 17), None);
+        assert_eq!(session_name(out, 1), None);
     }
 
     #[test]

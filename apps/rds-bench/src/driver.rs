@@ -379,7 +379,12 @@ impl Tags {
         )
         .unwrap_or_default();
         let session_id = own_session();
-        let session_name = std::env::var("SESSIONNAME").ok().filter(|n| !n.is_empty());
+        // A process started by the task scheduler has no SESSIONNAME; `qwinsta` names the
+        // window station of every session.
+        let session_name = std::env::var("SESSIONNAME")
+            .ok()
+            .filter(|n| !n.is_empty())
+            .or_else(|| session_id.and_then(|id| tags::session_name(&command_text("qwinsta", &[]).unwrap_or_default(), id)));
         let session_dwm_pid = session_id.and_then(|session| {
             let found = tasks_where(&["IMAGENAME eq dwm.exe", &format!("SESSION eq {session}")]);
             found.first().map(|t| t.pid)
