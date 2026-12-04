@@ -563,7 +563,7 @@ fn a_confined_rename_moves_inside_the_folder_or_is_refused() {
     let id = search_document(&mut a, 2);
     json(&mut a, "doc_save", json!({"doc": id.0, "path": "first.pdf"}));
     let renamed = a.call("doc_rename", &json!({"doc": id.0, "name": "second"}));
-    if cfg!(target_os = "macos") {
+    if cfg!(any(target_os = "linux", target_os = "macos")) {
         assert!(renamed.is_ok());
         assert_eq!(listing(&dir), ["second.pdf"]);
     } else {
