@@ -1,0 +1,6 @@
+2026-12-04T10:00:04.182Z DEBUG [main] diagnostics: software painter: 13 frames (7 unchanged), 2.4 ms each, p95 20.1 ms, 6.8 Mpx drawn, 7.8 Mpx presented
+2026-12-04T10:00:09.182Z DEBUG [main] diagnostics: software painter: 150 frames (0 unchanged), 1.3 ms each, p95 2.3 ms, 89.3 Mpx drawn, 117.7 Mpx presented
+2026-12-04T10:00:14.182Z DEBUG [main] diagnostics: software painter: 150 frames (0 unchanged), 1.2 ms each, p95 2.0 ms, 79.3 Mpx drawn, 113.9 Mpx presented
+2026-12-04T10:00:19.183Z DEBUG [main] diagnostics: software painter: 150 frames (0 unchanged), 1.2 ms each, p95 2.1 ms, 79.3 Mpx drawn, 112.0 Mpx presented
+2026-12-04T10:00:24.216Z DEBUG [main] diagnostics: software painter: 151 frames (26 unchanged), 1.0 ms each, p95 2.0 ms, 66.6 Mpx drawn, 89.5 Mpx presented
+2026-12-04T10:00:38.873Z DEBUG [main] diagnostics: software painter: 2 frames (2 unchanged), 0.0 ms each, p95 0.1 ms, 0.0 Mpx drawn, 0.0 Mpx presented

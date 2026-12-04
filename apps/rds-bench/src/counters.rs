@@ -20,6 +20,8 @@ pub mod names {
     pub const OUTPUT_FPS: &str = "Output Frames/Second";
     pub const SKIPPED_SERVER_FPS: &str = "Frames Skipped/Second - Insufficient Server Resources";
     pub const ENCODING_TIME: &str = "Average Encoding Time";
+    pub const REMOTEFX_NETWORK: &str = "RemoteFX Network";
+    pub const TOTAL_SENT_RATE: &str = "Total Sent Rate";
     pub const INPUT_DELAY_PER_PROCESS: &str = "User Input Delay per Process";
     pub const MAX_INPUT_DELAY: &str = "Max Input Delay";
     /// The process name of Windows' own Remote Desktop client.

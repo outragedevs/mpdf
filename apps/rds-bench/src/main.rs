@@ -36,6 +36,7 @@ mod driver;
 mod gfx_log;
 mod identity;
 mod job;
+mod painter_log;
 mod pdf;
 mod png_diff;
 mod schedule;
@@ -362,10 +363,33 @@ fn measured_summary(dir: &Path, invalid: Option<String>) -> Result<(), Failure> 
         Vec::new()
     };
     let mut result = summary::summarize(&samples, &phases, &job.app, &job.client, &session, &readings);
+    result.painter = painter_summary(dir, &phases, csv.lines().next().unwrap_or_default(), &mut result.missing)?;
     result.missing.extend(foreign_names);
     result.invalid = invalid.or(result.invalid);
     with_identity(dir, &mut result)?;
     write_summary(dir, &result)
+}
+
+/// The CPU painter's summary from the run's `mpdf.log`, read on the log's clock (UTC) by the bias
+/// in typeperf's `header`. A run without the log (Acrobat, a log mPDF did not write) has none
+/// and is not short of anything; a log whose lines cannot be placed in time names why in
+/// `missing`. The log may end in a cut-off character (the agent copies a bounded part of it).
+fn painter_summary(
+    dir: &Path,
+    phases: &summary::Phases,
+    header: &str,
+    missing: &mut Vec<String>,
+) -> Result<Option<painter_log::PainterSummary>, Failure> {
+    let path = dir.join("mpdf.log");
+    if !path.exists() {
+        return Ok(None);
+    }
+    let log = read_bytes(&path, painter_log::MAX_LOG_BYTES)?;
+    let Some(utc) = painter_log::phases_in_utc(phases, header) else {
+        missing.push("the time zone bias in counters.csv's header, so mpdf.log's painter lines cannot be placed in the phases".into());
+        return Ok(None);
+    };
+    Ok(painter_log::parse(&String::from_utf8_lossy(&log), &utc))
 }
 
 /// For a run with an `error.txt`, the summary of what it recorded; when that cannot be read (a
@@ -457,8 +481,15 @@ fn compare_runs(args: &[String]) -> Result<(), Failure> {
     }
     let verdicts = compare::repeatable(&runs);
     for v in &verdicts {
-        let spread = v.spread.map_or_else(|| "n/a (missing in a run)".to_owned(), |s| format!("{:.1} %", s * 100.0));
-        out!("{}: spread {spread}, {}", v.metric, if v.ok { "ok" } else { "too wide" });
+        let spread = v.spread.map_or_else(|| "n/a".to_owned(), |s| format!("{:.1} %", s * 100.0));
+        let step = v.step.map_or_else(String::new, |s| format!(", counter step {s:.2}"));
+        out!("{}: spread {spread}{step}, {}", v.metric, if v.ok { "ok" } else { "too wide or missing in a run" });
+    }
+    // The numbers steps 3 and 4 change, shown for reading; they do not decide.
+    for info in compare::informational(&runs) {
+        let values: Vec<String> = info.values.iter().map(|v| v.map_or_else(|| "n/a".to_owned(), |v| format!("{v:.2}"))).collect();
+        let spread = info.spread.map_or_else(|| "n/a".to_owned(), |s| format!("{:.1} %", s * 100.0));
+        out!("{}: {} (spread {spread}, not gated)", info.metric, values.join(" "));
     }
     let ok = verdicts.iter().all(|v| v.ok);
     out!("repeatable: {}", if ok { "yes" } else { "no" });
@@ -467,7 +498,10 @@ fn compare_runs(args: &[String]) -> Result<(), Failure> {
     } else {
         Err(Failure {
             code: 1,
-            message: format!("the runs are not repeatable: every metric must spread by less than {:.0} %", compare::MAX_SPREAD * 100.0),
+            message: format!(
+                "the runs are not repeatable: every metric must spread by less than {:.0} %, or differ by no more than its counter step",
+                compare::MAX_SPREAD * 100.0
+            ),
         })
     }
 }
@@ -749,6 +783,40 @@ mod tests {
         assert!(matches!(run(&strings(&["summarize", missing.to_str().unwrap()])), Err(Failure { code: 1, .. })));
         std::fs::write(missing.join("summary.json"), "{").unwrap();
         assert!(matches!(run(&strings(&["compare", missing.to_str().unwrap(), a.to_str().unwrap()])), Err(Failure { code: 1, .. })));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn summarize_reads_the_painter_lines_and_compare_allows_one_counter_step() {
+        let root = std::env::temp_dir().join(format!("rds-bench-painter-{}", std::process::id()));
+        let (a, b) = (root.join("a"), root.join("b"));
+        write_run(&a, 50, "3");
+        write_run(&b, 50, "4");
+        // One line inside the scroll phase (14:00:01 to 14:00:03, UTC by the header's bias 0),
+        // one after it, and a character cut off at the end of the copied log.
+        let mut log = b"2026-12-04T14:00:02.000Z DEBUG [main] diagnostics: software painter: 40 frames (0 unchanged), 1.5 ms each, p95 2.5 ms, 10.0 Mpx drawn, 20.0 Mpx presented\n\
+2026-12-04T14:00:04.000Z DEBUG [main] diagnostics: software painter: 40 frames (0 unchanged), 9.0 ms each, p95 9.0 ms, 10.0 Mpx drawn, 20.0 Mpx presented\n"
+            .to_vec();
+        log.push(0xC3);
+        std::fs::write(a.join("mpdf.log"), log).unwrap();
+        for dir in [&a, &b] {
+            assert!(run(&strings(&["summarize", dir.to_str().unwrap()])).is_ok());
+        }
+        let read = |dir: &Path| serde_json::from_str::<summary::RunSummary>(&std::fs::read_to_string(dir.join("summary.json")).unwrap()).unwrap();
+        let painter = read(&a).painter.unwrap();
+        assert_eq!((painter.lines, painter.paint_ms_mean), (1, 1.5));
+        assert_eq!(read(&b).painter, None, "no log, no painter, and nothing missing for it");
+        assert_eq!(read(&a).cpu_ms_per_output_frame, Some(50.0 * 10.0 / 30.0));
+        // Encoding 3 ms against 4 ms is one counter step apart: repeatable.
+        assert!(run(&strings(&["compare", a.to_str().unwrap(), b.to_str().unwrap()])).is_ok());
+
+        // Without typeperf's bias the log cannot be placed in the phases: named, not guessed.
+        let csv = std::fs::read_to_string(a.join("counters.csv")).unwrap().replace("(UTC)(0)", "(UTC)");
+        std::fs::write(a.join("counters.csv"), csv).unwrap();
+        assert!(run(&strings(&["summarize", a.to_str().unwrap()])).is_ok());
+        let unplaced = read(&a);
+        assert_eq!(unplaced.painter, None);
+        assert!(unplaced.missing.iter().any(|m| m.contains("time zone bias")), "{:?}", unplaced.missing);
         std::fs::remove_dir_all(&root).unwrap();
     }
 

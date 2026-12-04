@@ -1,0 +1,8 @@
+2026-12-04T10:00:00.000Z INFO  [main] diagnostics: renderer: software
+2026-12-04T10:00:00.000Z DEBUG [main] diagnostics: software painter: 13 frames (7 unchanged), 2.4 ms each, p95 20.1 ms, 6.8 Mpx drawn, 7.8 Mpx presented, input to present p95 90.0 ms
+2026-12-04T10:00:04.999Z DEBUG [main] diagnostics: software painter: 40 frames (2 unchanged), 3.0 ms each, p95 9.9 ms, 30.0 Mpx drawn, 40.0 Mpx presented, input to present p95 80.0 ms
+2026-12-04T10:00:10.000Z DEBUG [main] diagnostics: software painter: 150 frames (0 unchanged), 1.2 ms each, p95 2.0 ms, 37.5 Mpx drawn, 45.0 Mpx presented, input to present p95 36.0 ms
+2026-12-04T10:00:12.000Z DEBUG [main] diagnostics: page cache: 12 tiles
+2026-12-04T10:00:15.000Z DEBUG [main] diagnostics: software painter: 150 frames (10 unchanged), 1.1 ms each, p95 2.1 ms, 37.5 Mpx drawn, 45.0 Mpx presented, input to present p95 38.0 ms
+2026-12-04T10:00:20.000Z DEBUG [main] diagnostics: software painter: 100 frames (0 unchanged), 1.0 ms each, p95 2.4 ms, 25.0 Mpx drawn, 30.0 Mpx presented, input to present p95 41.0 ms
+2026-12-04T10:00:25.000Z DEBUG [main] diagnostics: software painter: 151 frames (26 unchanged), 1.0 ms each, p95 2.0 ms, 66.6 Mpx drawn, 89.5 Mpx presented, input to present p95 35.0 ms
