@@ -193,10 +193,10 @@ agent looks at the queue every 2 s, moves the job to `queue/running/` and, when 
 A scroll job starts the app, finds its largest visible window within 30 s, maximizes it, moves the
 cursor to its centre and, after the warm-up (5 s from launch), sends 20 wheel notches a second for
 20 s, then records 10 s of idle. Before every notch it checks that the top-level window under the
-cursor is the app's: a first-run dialog, or one that opens mid-run, stops the run instead of
-being measured, with the reason in `error.txt`. typeperf starts after
-the app's window is up: it expands `\Process(*)` only when it starts. The app is closed with
-`taskkill`, by force after 10 s.
+cursor is the app's and that the app's window is not disabled by a modal dialog of its own: a
+first-run dialog, or one that opens mid-run, stops the run instead of being measured, with the
+reason in `error.txt`. typeperf starts after the app's window is up: it expands `\Process(*)`
+only when it starts. The app is closed with `taskkill`, by force after 10 s.
 
 A screenshot job (`--kind screenshot --control-cli mpdf-cli.exe`, mPDF only) starts mPDF with
 `--control`, waits the warm-up, and saves `mpdf-cli ui state` and `ui screenshot`.

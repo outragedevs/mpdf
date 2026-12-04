@@ -141,7 +141,7 @@ fn scroll_app(job: &Job, out: &Path, clock: &Clock, app: &mut Child, launched: I
         std::thread::sleep(planned.saturating_duration_since(Instant::now()));
         // Before every notch, not only the first: a dialog that opens mid-run would take the
         // rest. A few microseconds, well inside the 50 ms between notches.
-        if let Err(why) = tags::target_under_cursor(pid, owner_at_cursor()) {
+        if let Err(why) = tags::target_under_cursor(pid, owner_at_cursor(), hwnd.IsWindowEnabled()) {
             stopped = Some((Instant::now(), format!("stopped before notch {index} of {}: {why}", offsets.len())));
             break;
         }

@@ -15,11 +15,15 @@ pub fn parse_os_build(ver: &str) -> Option<String> {
     (!build.is_empty() && build.chars().all(|c| c.is_ascii_digit() || c == '.')).then(|| build.to_owned())
 }
 
-/// Checks that the window under the cursor belongs to the app before the first notch: a
-/// first-run dialog or another window there would take the wheel and the run would measure it.
-pub fn target_under_cursor(target_pid: u32, window_pid_at_cursor: Option<u32>) -> Result<(), String> {
+/// Checks that the window under the cursor belongs to the app before each notch: a first-run
+/// dialog or another window there would take the wheel and the run would measure it.
+/// `target_enabled` is whether the app's measured window takes input: a modal dialog of the app's
+/// own disables it (Acrobat's "default PDF application" question is a top-level window of the
+/// same process, so the pid alone lets it pass).
+pub fn target_under_cursor(target_pid: u32, window_pid_at_cursor: Option<u32>, target_enabled: bool) -> Result<(), String> {
     match window_pid_at_cursor {
-        Some(pid) if pid == target_pid => Ok(()),
+        Some(pid) if pid == target_pid && target_enabled => Ok(()),
+        Some(pid) if pid == target_pid => Err("the app's window is disabled by one of its own dialogs; close first-run dialogs".to_owned()),
         Some(pid) => Err(format!("another window is under the cursor (pid {pid}); close first-run dialogs")),
         None => Err("no window is under the cursor; close first-run dialogs".to_owned()),
     }
@@ -82,9 +86,10 @@ mod tests {
 
     #[test]
     fn the_target_must_be_under_the_cursor() {
-        assert!(target_under_cursor(42, Some(42)).is_ok());
-        assert!(target_under_cursor(42, Some(7)).unwrap_err().contains("pid 7"));
-        assert!(target_under_cursor(42, None).is_err());
+        assert!(target_under_cursor(42, Some(42), true).is_ok());
+        assert!(target_under_cursor(42, Some(42), false).unwrap_err().contains("disabled"));
+        assert!(target_under_cursor(42, Some(7), true).unwrap_err().contains("pid 7"));
+        assert!(target_under_cursor(42, None, true).is_err());
     }
 
     #[test]
