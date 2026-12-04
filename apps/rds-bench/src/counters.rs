@@ -32,6 +32,10 @@ pub const MAX_CSV_BYTES: u64 = 64 * 1024 * 1024;
 /// Most counter columns accepted, so a hostile header cannot make every row allocate without end.
 const MAX_COLUMNS: usize = 100_000;
 
+/// Most values (rows × counters) kept, about 256 MiB. Short rows are padded with `None`, so a
+/// file of timestamp-only lines under a wide header would otherwise ask for terabytes.
+const MAX_CELLS: usize = 16 * 1024 * 1024;
+
 /// One counter's values, one per row, `None` where typeperf had no value.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Column {
@@ -102,6 +106,9 @@ pub fn parse_typeperf(csv: &str) -> Result<Samples, String> {
         let cells = split_csv_line(line).map_err(|e| format!("line {number}: {e}"))?;
         let Some(stamp) = cells.first() else { continue };
         let time = NaiveDateTime::parse_from_str(stamp.trim(), TIME_FORMAT).map_err(|e| format!("line {number}: timestamp `{stamp}`: {e}"))?;
+        if times.len().saturating_add(1).saturating_mul(columns.len()) > MAX_CELLS {
+            return Err(format!("line {number}: more than {MAX_CELLS} values (rows × counters)"));
+        }
         times.push(time);
         // A row cut short (typeperf stopped mid-line) leaves the remaining counters empty;
         // cells beyond the header are ignored.
@@ -177,6 +184,17 @@ mod tests {
         let s = parse_typeperf("\"(PDH-CSV 4.0)\",\"\\a\\b\",\"\\c\\d\"\r\n\"12/04/2026 14:03:01.000\",\"NaN\"").unwrap();
         assert_eq!(s.columns[0].values, [None]);
         assert_eq!(s.columns[1].values, [None]);
+    }
+
+    #[test]
+    fn a_wide_header_over_many_short_rows_is_refused_not_padded_without_end() {
+        let mut csv = String::from("\"(PDH-CSV 4.0)\"");
+        csv.push_str(&",\"\\a\\b\"".repeat(MAX_COLUMNS));
+        csv.push_str("\r\n");
+        let rows = MAX_CELLS / MAX_COLUMNS + 1;
+        csv.push_str(&"\"12/04/2026 14:03:01.000\"\r\n".repeat(rows));
+        let err = parse_typeperf(&csv).unwrap_err();
+        assert!(err.contains(&format!("line {}", rows + 1)) && err.contains("values"), "{err}");
     }
 
     #[test]
