@@ -1,8 +1,16 @@
 //! Implementation of software buffering for Windows.
 //!
 //! This module converts the input buffer into a bitmap and then stretches it to the window.
+//!
+//! PdfCraft patch: nothing in this backend panics. A failed bitmap or device context, an
+//! allocator thread that cannot start or has stopped, a poisoned lock, a buffer asked for before
+//! `resize` and a size Windows cannot take are returned as errors. A present validates only the
+//! rectangles it copied, so a region Windows still wants repainted stays pending and arrives as
+//! `WM_PAINT`, which `Surface::present_kept` answers from the kept bitmap.
 
 use crate::backend_interface::*;
+use crate::error::SwResultExt;
+use crate::util::clip_rect;
 use crate::{Rect, SoftBufferError};
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawWindowHandle};
 
@@ -15,7 +23,7 @@ use std::slice;
 use std::sync::{mpsc, Mutex, OnceLock};
 use std::thread;
 
-use windows_sys::Win32::Foundation::HWND;
+use windows_sys::Win32::Foundation::{HWND, RECT};
 use windows_sys::Win32::Graphics::Gdi;
 
 const ZERO_QUAD: Gdi::RGBQUAD = Gdi::RGBQUAD {
@@ -30,8 +38,11 @@ struct Buffer {
     dc: Gdi::HDC,
     bitmap: Gdi::HBITMAP,
     pixels: NonNull<u32>,
-    width: NonZeroI32,
-    height: NonZeroI32,
+    // PdfCraft patch: the size as the interface returns it and the pixel count, both checked once
+    // in `Buffer::new`, so no accessor converts or multiplies (and so none can fail).
+    width: NonZeroU32,
+    height: NonZeroU32,
+    len: usize,
     presented: bool,
 }
 
@@ -43,21 +54,52 @@ impl Drop for Buffer {
             Gdi::DeleteObject(self.bitmap);
         }
 
-        Allocator::get().deallocate(self.dc);
+        // PdfCraft patch: if the allocator is gone the device context is leaked, not a panic.
+        if let Ok(allocator) = Allocator::get() {
+            allocator.deallocate(self.dc).ok();
+        }
     }
 }
 
 impl Buffer {
-    fn new(window_dc: Gdi::HDC, width: NonZeroI32, height: NonZeroI32) -> Self {
-        let dc = Allocator::get().allocate(window_dc);
-        assert!(!dc.is_null());
+    // PdfCraft patch: every failure is returned, and what was made before it is released.
+    fn new(
+        window_dc: Gdi::HDC,
+        width: NonZeroU32,
+        height: NonZeroU32,
+    ) -> Result<Self, SoftBufferError> {
+        let out_of_range = || SoftBufferError::SizeOutOfRange { width, height };
+        let (Ok(gdi_width), Ok(gdi_height)) =
+            (NonZeroI32::try_from(width), NonZeroI32::try_from(height))
+        else {
+            return Err(out_of_range());
+        };
+        // The pixel count, and its size in bytes for `slice::from_raw_parts`, must fit.
+        let len = usize::try_from(width.get())
+            .ok()
+            .zip(usize::try_from(height.get()).ok())
+            .and_then(|(w, h)| w.checked_mul(h))
+            .filter(|len| {
+                len.checked_mul(mem::size_of::<u32>())
+                    .is_some_and(|bytes| isize::try_from(bytes).is_ok())
+            })
+            .ok_or_else(out_of_range)?;
+
+        let allocator = Allocator::get()?;
+        let dc = allocator.allocate(window_dc)?;
+        if dc.is_null() {
+            return Err(SoftBufferError::PlatformError(
+                Some("CreateCompatibleDC failed".into()),
+                None,
+            ));
+        }
 
         // Create a new bitmap info struct.
         let bitmap_info = BitmapInfo {
             bmi_header: Gdi::BITMAPINFOHEADER {
                 biSize: mem::size_of::<Gdi::BITMAPINFOHEADER>() as u32,
-                biWidth: width.get(),
-                biHeight: -height.get(),
+                biWidth: gdi_width.get(),
+                biHeight: -gdi_height.get(),
                 biPlanes: 1,
                 biBitCount: 32,
                 biCompression: Gdi::BI_BITFIELDS,
@@ -85,7 +127,6 @@ impl Buffer {
 
         // XXX alignment?
         // XXX better to use CreateFileMapping, and pass hSection?
-        // XXX test return value?
         let mut pixels: *mut u32 = ptr::null_mut();
         let bitmap = unsafe {
             Gdi::CreateDIBSection(
@@ -97,41 +138,46 @@ impl Buffer {
                 0,
             )
         };
-        assert!(!bitmap.is_null());
-        let pixels = NonNull::new(pixels).unwrap();
+        let failure = |what: &str| {
+            let error = io::Error::last_os_error();
+            if !bitmap.is_null() {
+                unsafe {
+                    Gdi::DeleteObject(bitmap);
+                }
+            }
+            allocator.deallocate(dc).ok();
+            SoftBufferError::PlatformError(Some(what.into()), Some(Box::new(error)))
+        };
+        let Some(pixels) = NonNull::new(pixels).filter(|_| !bitmap.is_null()) else {
+            return Err(failure("CreateDIBSection failed"));
+        };
 
-        unsafe {
-            Gdi::SelectObject(dc, bitmap);
+        // A bitmap is selected into a fresh memory DC; NULL means it could not be.
+        if unsafe { Gdi::SelectObject(dc, bitmap) }.is_null() {
+            return Err(failure("SelectObject failed"));
         }
 
-        Self {
+        Ok(Self {
             dc,
             bitmap,
             width,
             height,
+            len,
             pixels,
             presented: false,
-        }
+        })
     }
 
     #[inline]
     fn pixels(&self) -> &[u32] {
-        unsafe {
-            slice::from_raw_parts(
-                self.pixels.as_ptr(),
-                i32::from(self.width) as usize * i32::from(self.height) as usize,
-            )
-        }
+        // PdfCraft patch: `len` is the pixel count `Buffer::new` checked.
+        unsafe { slice::from_raw_parts(self.pixels.as_ptr(), self.len) }
     }
 
     #[inline]
     fn pixels_mut(&mut self) -> &mut [u32] {
-        unsafe {
-            slice::from_raw_parts_mut(
-                self.pixels.as_ptr(),
-                i32::from(self.width) as usize * i32::from(self.height) as usize,
-            )
-        }
+        // PdfCraft patch: `len` is the pixel count `Buffer::new` checked.
+        unsafe { slice::from_raw_parts_mut(self.pixels.as_ptr(), self.len) }
     }
 }
 
@@ -161,7 +207,10 @@ pub struct Win32Impl<D: ?Sized, W> {
 impl<D: ?Sized, W> Drop for Win32Impl<D, W> {
     fn drop(&mut self) {
         // Release our resources.
-        Allocator::get().release(self.window.0, self.dc.0);
+        // PdfCraft patch: if the allocator is gone the device context is leaked, not a panic.
+        if let Ok(allocator) = Allocator::get() {
+            allocator.release(self.window.0, self.dc.0).ok();
+        }
     }
 }
 
@@ -172,40 +221,63 @@ struct BitmapInfo {
     bmi_colors: [Gdi::RGBQUAD; 3],
 }
 
-impl<D: HasDisplayHandle, W: HasWindowHandle> Win32Impl<D, W> {
-    fn present_with_damage(&mut self, damage: &[Rect]) -> Result<(), SoftBufferError> {
-        let buffer = self.buffer.as_mut().unwrap();
-        unsafe {
-            for rect in damage.iter().copied() {
-                let (x, y, width, height) = (|| {
-                    Some((
-                        i32::try_from(rect.x).ok()?,
-                        i32::try_from(rect.y).ok()?,
-                        i32::try_from(rect.width.get()).ok()?,
-                        i32::try_from(rect.height.get()).ok()?,
-                    ))
-                })()
-                .ok_or(SoftBufferError::DamageOutOfRange { rect })?;
-                Gdi::BitBlt(
-                    self.dc.0,
-                    x,
-                    y,
-                    width,
-                    height,
-                    buffer.dc,
-                    x,
-                    y,
-                    Gdi::SRCCOPY,
-                );
+/// PdfCraft patch: copy `rects` from the buffer to the window and validate exactly what was
+/// copied.
+///
+/// Each rectangle is first clipped to the buffer (`clip_rect`); one wholly outside it is skipped.
+/// Upstream validated the whole window after copying the damage, so a region Windows had
+/// invalidated outside the damage (after a restore from minimized, or a Remote Desktop
+/// reconnect) was marked as painted while it still showed nothing. Now it stays pending and
+/// arrives as `WM_PAINT`. A rectangle whose copy fails is not validated either, so Windows asks
+/// for it again; as upstream, the failed copy itself is not an error.
+fn copy_to_window(
+    window: HWND,
+    window_dc: Gdi::HDC,
+    buffer: &Buffer,
+    rects: &[Rect],
+) -> Result<(), SoftBufferError> {
+    for rect in rects
+        .iter()
+        .filter_map(|rect| clip_rect(*rect, buffer.width, buffer.height))
+    {
+        // Clipped to the buffer, whose sides fit `i32`, so these conversions hold.
+        let (Ok(x), Ok(y), Ok(width), Ok(height)) = (
+            i32::try_from(rect.x),
+            i32::try_from(rect.y),
+            i32::try_from(rect.width.get()),
+            i32::try_from(rect.height.get()),
+        ) else {
+            return Err(SoftBufferError::DamageOutOfRange { rect });
+        };
+        let (Some(right), Some(bottom)) = (x.checked_add(width), y.checked_add(height)) else {
+            return Err(SoftBufferError::DamageOutOfRange { rect });
+        };
+        let copied = unsafe {
+            Gdi::BitBlt(
+                window_dc,
+                x,
+                y,
+                width,
+                height,
+                buffer.dc,
+                x,
+                y,
+                Gdi::SRCCOPY,
+            )
+        };
+        if copied != 0 {
+            let area = RECT {
+                left: x,
+                top: y,
+                right,
+                bottom,
+            };
+            unsafe {
+                Gdi::ValidateRect(window, &area);
             }
-
-            // Validate the window.
-            Gdi::ValidateRect(self.window.0, ptr::null_mut());
         }
-        buffer.presented = true;
-
-        Ok(())
     }
+    Ok(())
 }
 
 impl<D: HasDisplayHandle, W: HasWindowHandle> SurfaceInterface<D, W> for Win32Impl<D, W> {
@@ -225,7 +297,8 @@ impl<D: HasDisplayHandle, W: HasWindowHandle> SurfaceInterface<D, W> for Win32Im
         // Get the handle to the device context.
         // SAFETY: We have confirmed that the window handle is valid.
         let hwnd = handle.hwnd.get() as HWND;
-        let dc = Allocator::get().get_dc(hwnd);
+        // PdfCraft patch: an allocator that cannot start or answer is an error, not a panic.
+        let dc = Allocator::get()?.get_dc(hwnd)?;
 
         // GetDC returns null if there is a platform error.
         if dc.is_null() {
@@ -251,30 +324,47 @@ impl<D: HasDisplayHandle, W: HasWindowHandle> SurfaceInterface<D, W> for Win32Im
     }
 
     fn resize(&mut self, width: NonZeroU32, height: NonZeroU32) -> Result<(), SoftBufferError> {
-        let (width, height) = (|| {
-            let width = NonZeroI32::try_from(width).ok()?;
-            let height = NonZeroI32::try_from(height).ok()?;
-            Some((width, height))
-        })()
-        .ok_or(SoftBufferError::SizeOutOfRange { width, height })?;
-
         if let Some(buffer) = self.buffer.as_ref() {
             if buffer.width == width && buffer.height == height {
                 return Ok(());
             }
         }
 
-        self.buffer = Some(Buffer::new(self.dc.0, width, height));
+        // PdfCraft patch: `Buffer::new` checks the size and returns its failures; on failure the
+        // previous buffer, if any, is kept.
+        self.buffer = Some(Buffer::new(self.dc.0, width, height)?);
 
         Ok(())
     }
 
     fn buffer_mut(&mut self) -> Result<BufferImpl<'_, D, W>, SoftBufferError> {
-        if self.buffer.is_none() {
-            panic!("Must set size of surface before calling `buffer_mut()`");
-        }
+        // PdfCraft patch: an error, not a panic, before `resize`.
+        let buffer = self
+            .buffer
+            .as_mut()
+            .swbuf_err("Must set size of surface before calling `buffer_mut()`")?;
 
-        Ok(BufferImpl(self))
+        Ok(BufferImpl {
+            buffer,
+            window: self.window.0.into(),
+            dc: self.dc.0.into(),
+            _surface: PhantomData,
+        })
+    }
+
+    /// PdfCraft patch: copy `rects` of the kept bitmap to the window again and validate them.
+    fn present_kept(&mut self, rects: &[Rect]) -> Result<(), SoftBufferError> {
+        let buffer = self
+            .buffer
+            .as_ref()
+            .swbuf_err("Must set size of surface before calling `present_kept()`")?;
+        if !buffer.presented {
+            return Err(SoftBufferError::PlatformError(
+                Some("Nothing has been presented yet, so no pixels are kept".into()),
+                None,
+            ));
+        }
+        copy_to_window(self.window.0, self.dc.0, buffer, rects)
     }
 
     /// Fetch the buffer from the window.
@@ -283,50 +373,57 @@ impl<D: HasDisplayHandle, W: HasWindowHandle> SurfaceInterface<D, W> for Win32Im
     }
 }
 
+/// PdfCraft patch: the buffer itself instead of the surface whose `Option` held it, so no method
+/// has to unwrap it; the window and its DC come along for presenting.
 #[derive(Debug)]
-pub struct BufferImpl<'a, D, W>(&'a mut Win32Impl<D, W>);
+pub struct BufferImpl<'a, D, W> {
+    buffer: &'a mut Buffer,
+    window: OnlyUsedFromOrigin<HWND>,
+    dc: OnlyUsedFromOrigin<Gdi::HDC>,
+    _surface: PhantomData<&'a mut Win32Impl<D, W>>,
+}
 
 impl<D: HasDisplayHandle, W: HasWindowHandle> BufferInterface for BufferImpl<'_, D, W> {
     fn width(&self) -> NonZeroU32 {
-        self.0.buffer.as_ref().unwrap().width.try_into().unwrap()
+        self.buffer.width
     }
 
     fn height(&self) -> NonZeroU32 {
-        self.0.buffer.as_ref().unwrap().height.try_into().unwrap()
+        self.buffer.height
     }
 
     #[inline]
     fn pixels(&self) -> &[u32] {
-        self.0.buffer.as_ref().unwrap().pixels()
+        self.buffer.pixels()
     }
 
     #[inline]
     fn pixels_mut(&mut self) -> &mut [u32] {
-        self.0.buffer.as_mut().unwrap().pixels_mut()
+        self.buffer.pixels_mut()
     }
 
     fn age(&self) -> u8 {
-        match self.0.buffer.as_ref() {
-            Some(buffer) if buffer.presented => 1,
-            _ => 0,
+        if self.buffer.presented {
+            1
+        } else {
+            0
         }
     }
 
     fn present(self) -> Result<(), SoftBufferError> {
-        let imp = self.0;
-        let buffer = imp.buffer.as_ref().unwrap();
-        imp.present_with_damage(&[Rect {
+        let whole = Rect {
             x: 0,
             y: 0,
-            // We know width/height will be non-negative
-            width: buffer.width.try_into().unwrap(),
-            height: buffer.height.try_into().unwrap(),
-        }])
+            width: self.buffer.width,
+            height: self.buffer.height,
+        };
+        self.present_with_damage(&[whole])
     }
 
     fn present_with_damage(self, damage: &[Rect]) -> Result<(), SoftBufferError> {
-        let imp = self.0;
-        imp.present_with_damage(damage)
+        copy_to_window(self.window.0, self.dc.0, self.buffer, damage)?;
+        self.buffer.presented = true;
+        Ok(())
     }
 }
 
@@ -340,64 +437,87 @@ struct Allocator {
     sender: Mutex<mpsc::Sender<Command>>,
 }
 
+// PdfCraft patch: every method returns its failure instead of panicking.
 impl Allocator {
     /// Get the global instance of the allocator.
-    fn get() -> &'static Allocator {
+    ///
+    /// PdfCraft patch: a thread that cannot be spawned is an error, and the next call tries
+    /// again. If two calls race, one allocator is kept; the other's thread ends when its sender
+    /// is dropped here.
+    fn get() -> Result<&'static Allocator, SoftBufferError> {
         static ALLOCATOR: OnceLock<Allocator> = OnceLock::new();
-        ALLOCATOR.get_or_init(|| {
-            let (sender, receiver) = mpsc::channel::<Command>();
+        if let Some(allocator) = ALLOCATOR.get() {
+            return Ok(allocator);
+        }
 
-            // Create a thread responsible for DC handling.
-            thread::Builder::new()
-                .name(concat!("softbuffer_", env!("CARGO_PKG_VERSION"), "_dc_allocator").into())
-                .spawn(move || {
-                    while let Ok(command) = receiver.recv() {
-                        command.handle();
-                    }
-                })
-                .expect("failed to spawn the DC allocator thread");
+        let (sender, receiver) = mpsc::channel::<Command>();
 
-            Allocator {
-                sender: Mutex::new(sender),
-            }
-        })
+        // Create a thread responsible for DC handling.
+        thread::Builder::new()
+            .name(concat!("softbuffer_", env!("CARGO_PKG_VERSION"), "_dc_allocator").into())
+            .spawn(move || {
+                while let Ok(command) = receiver.recv() {
+                    command.handle();
+                }
+            })
+            .map_err(|error| {
+                SoftBufferError::PlatformError(
+                    Some("failed to spawn the DC allocator thread".into()),
+                    Some(Box::new(error)),
+                )
+            })?;
+
+        Ok(ALLOCATOR.get_or_init(|| Allocator {
+            sender: Mutex::new(sender),
+        }))
     }
 
     /// Send a command to the allocator thread.
-    fn send_command(&self, cmd: Command) {
-        self.sender.lock().unwrap().send(cmd).unwrap();
+    fn send_command(&self, cmd: Command) -> Result<(), SoftBufferError> {
+        let sender = self.sender.lock().ok().swbuf_err(
+            "the DC allocator's lock is poisoned (a thread panicked while sending to it)",
+        )?;
+        sender
+            .send(cmd)
+            .ok()
+            .swbuf_err("the DC allocator thread has stopped")
+    }
+
+    /// Send a command that answers with a device context, and wait for the answer.
+    fn request(
+        &self,
+        command: impl FnOnce(mpsc::SyncSender<Gdi::HDC>) -> Command,
+    ) -> Result<Gdi::HDC, SoftBufferError> {
+        let (callback, waiter) = mpsc::sync_channel(1);
+
+        // Send command to the allocator.
+        self.send_command(command(callback))?;
+
+        // Wait for the response back.
+        waiter
+            .recv()
+            .ok()
+            .swbuf_err("the DC allocator thread stopped before answering")
     }
 
     /// Get the device context for a window.
-    fn get_dc(&self, window: HWND) -> Gdi::HDC {
-        let (callback, waiter) = mpsc::sync_channel(1);
-
-        // Send command to the allocator.
-        self.send_command(Command::GetDc { window, callback });
-
-        // Wait for the response back.
-        waiter.recv().unwrap()
+    fn get_dc(&self, window: HWND) -> Result<Gdi::HDC, SoftBufferError> {
+        self.request(|callback| Command::GetDc { window, callback })
     }
 
     /// Allocate a new device context.
-    fn allocate(&self, dc: Gdi::HDC) -> Gdi::HDC {
-        let (callback, waiter) = mpsc::sync_channel(1);
-
-        // Send command to the allocator.
-        self.send_command(Command::Allocate { dc, callback });
-
-        // Wait for the response back.
-        waiter.recv().unwrap()
+    fn allocate(&self, dc: Gdi::HDC) -> Result<Gdi::HDC, SoftBufferError> {
+        self.request(|callback| Command::Allocate { dc, callback })
     }
 
     /// Deallocate a device context.
-    fn deallocate(&self, dc: Gdi::HDC) {
-        self.send_command(Command::Deallocate(dc));
+    fn deallocate(&self, dc: Gdi::HDC) -> Result<(), SoftBufferError> {
+        self.send_command(Command::Deallocate(dc))
     }
 
     /// Release a device context.
-    fn release(&self, owner: HWND, dc: Gdi::HDC) {
-        self.send_command(Command::Release { dc, owner });
+    fn release(&self, owner: HWND, dc: Gdi::HDC) -> Result<(), SoftBufferError> {
+        self.send_command(Command::Release { dc, owner })
     }
 }
 

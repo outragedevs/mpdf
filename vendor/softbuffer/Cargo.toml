@@ -91,10 +91,8 @@ x11-dlopen = [
 name = "softbuffer"
 path = "src/lib.rs"
 
-[[bench]]
-name = "buffer_mut"
-path = "benches/buffer_mut.rs"
-harness = false
+# PdfCraft patch: the `buffer_mut` benchmark (`benches/`) is not vendored, so its `[[bench]]`
+# entry is removed. Everything else is the published 0.4.8 manifest (vendor/README.md).
 
 [dependencies.raw_window_handle]
 version = "0.6"

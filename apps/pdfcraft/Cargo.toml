@@ -67,6 +67,10 @@ uds_windows = "=1.2.1"
 # profile moves it, so the path can't be guessed. A safe wrapper over SHGetKnownFolderPath
 # (calling it directly needs unsafe, which our workspace forbids). Apache-2.0 OR MIT.
 known-folders = "1.4"
+# Puts the CPU painter's pixels in the window through GDI behind a safe API (the calls need unsafe,
+# which our workspace forbids). The root manifest patches it with the vendored copy, which returns
+# errors instead of panicking and repaints from the kept pixels (vendor/README.md). MIT OR Apache-2.0.
+softbuffer = { version = "0.4", default-features = false }
 # Full-resolution taskbar and Alt+Tab icon (`ICON_BIG`, issue #3818). Set both window icons
 # directly so eframe cannot replace ICON_BIG with a system-sized copy. Already in the tree
 # through eframe and covered by the workspace's winit patch.

@@ -32,6 +32,11 @@ pub(crate) trait SurfaceInterface<D: HasDisplayHandle + ?Sized, W: HasWindowHand
     fn fetch(&mut self) -> Result<Vec<u32>, SoftBufferError> {
         Err(SoftBufferError::Unimplemented)
     }
+    /// PdfCraft patch: copy `rects` of the last presented buffer to the window again, without a
+    /// new buffer. Only the Win32 backend keeps that buffer where it can do this.
+    fn present_kept(&mut self, _rects: &[Rect]) -> Result<(), SoftBufferError> {
+        Err(SoftBufferError::Unimplemented)
+    }
 }
 
 pub(crate) trait BufferInterface {

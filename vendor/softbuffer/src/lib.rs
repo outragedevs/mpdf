@@ -127,6 +127,27 @@ impl<D: HasDisplayHandle, W: HasWindowHandle> Surface<D, W> {
         self.surface_impl.fetch()
     }
 
+    /// PdfCraft patch: copy `rects` of the buffer presented last to the window again, without
+    /// asking for a new buffer, and mark those rectangles of the window as painted.
+    ///
+    /// This answers the system's request to repaint part of the window (`WM_PAINT`, winit's
+    /// `RedrawRequested`) from the pixels already presented, for example after the window was
+    /// restored from minimized or a Remote Desktop session reconnected. Rectangles are in buffer
+    /// coordinates and clipped to the buffer; a part outside it is left unpainted and still
+    /// pending.
+    ///
+    /// ## Platform Dependent Behavior
+    ///
+    /// - On Windows, this fails with [`SoftBufferError::PlatformError`] before the first present
+    ///   (nothing is kept yet) and before [`Surface::resize`].
+    /// - On every other platform this returns [`SoftBufferError::Unimplemented`].
+    ///
+    /// The approach follows rust-windowing/softbuffer#375, which presents the region Windows asks
+    /// to repaint from the buffer on Win32.
+    pub fn present_kept(&mut self, rects: &[Rect]) -> Result<(), SoftBufferError> {
+        self.surface_impl.present_kept(rects)
+    }
+
     /// Return a [`Buffer`] that the next frame should be rendered into. The size must
     /// be set with [`Surface::resize`] first. The initial contents of the buffer may be zeroed, or
     /// may contain a previous frame. Call [`Buffer::age`] to determine this.

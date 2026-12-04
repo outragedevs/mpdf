@@ -95,6 +95,25 @@ pub(crate) fn union_damage(damage: &[Rect]) -> Option<Rect> {
     })
 }
 
+/// PdfCraft patch: the part of `rect` that lies inside a buffer of `width` × `height` pixels,
+/// or `None` when no pixel of it does.
+///
+/// The Win32 backend copies only this part to the window and validates only it, so a part of the
+/// window the buffer does not cover is not marked as painted. The sums are taken in `u64`, so no
+/// rectangle overflows, however large its coordinates.
+pub(crate) fn clip_rect(rect: Rect, width: NonZeroU32, height: NonZeroU32) -> Option<Rect> {
+    let right = (u64::from(rect.x) + u64::from(rect.width.get())).min(u64::from(width.get()));
+    let bottom = (u64::from(rect.y) + u64::from(rect.height.get())).min(u64::from(height.get()));
+    let clipped_width = right.checked_sub(u64::from(rect.x))?;
+    let clipped_height = bottom.checked_sub(u64::from(rect.y))?;
+    Some(Rect {
+        x: rect.x,
+        y: rect.y,
+        width: NonZeroU32::new(u32::try_from(clipped_width).ok()?)?,
+        height: NonZeroU32::new(u32::try_from(clipped_height).ok()?)?,
+    })
+}
+
 /// A wrapper around a `Vec` of pixels that doesn't print the whole buffer on `Debug`.
 #[derive(PartialEq, Eq, Hash, Clone)]
 pub(crate) struct PixelBuffer(pub Vec<u32>);
@@ -121,6 +140,53 @@ impl ops::DerefMut for PixelBuffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// PdfCraft patch: `clip_rect` against an 800 × 600 buffer, as `(x, y, width, height)`.
+    fn clip(x: u32, y: u32, width: u32, height: u32) -> Option<(u32, u32, u32, u32)> {
+        let rect = Rect {
+            x,
+            y,
+            width: NonZeroU32::new(width).unwrap(),
+            height: NonZeroU32::new(height).unwrap(),
+        };
+        let buffer = (NonZeroU32::new(800).unwrap(), NonZeroU32::new(600).unwrap());
+        clip_rect(rect, buffer.0, buffer.1).map(|r| (r.x, r.y, r.width.get(), r.height.get()))
+    }
+
+    #[test]
+    fn a_rect_inside_the_buffer_is_kept() {
+        assert_eq!(clip(10, 20, 100, 50), Some((10, 20, 100, 50)));
+        assert_eq!(clip(0, 0, 800, 600), Some((0, 0, 800, 600)));
+    }
+
+    #[test]
+    fn one_pixel_rects_in_the_corners_are_kept() {
+        assert_eq!(clip(0, 0, 1, 1), Some((0, 0, 1, 1)));
+        assert_eq!(clip(799, 0, 1, 1), Some((799, 0, 1, 1)));
+        assert_eq!(clip(0, 599, 1, 1), Some((0, 599, 1, 1)));
+        assert_eq!(clip(799, 599, 1, 1), Some((799, 599, 1, 1)));
+    }
+
+    #[test]
+    fn a_rect_crossing_an_edge_is_clipped_to_the_buffer() {
+        assert_eq!(clip(700, 500, 200, 200), Some((700, 500, 100, 100)));
+        assert_eq!(clip(0, 0, 1000, 900), Some((0, 0, 800, 600)));
+        assert_eq!(clip(799, 10, 2, 5), Some((799, 10, 1, 5)));
+    }
+
+    #[test]
+    fn a_rect_outside_the_buffer_is_dropped() {
+        assert_eq!(clip(800, 0, 10, 10), None);
+        assert_eq!(clip(0, 600, 10, 10), None);
+        assert_eq!(clip(900, 700, 100, 100), None);
+    }
+
+    #[test]
+    fn extreme_coordinates_do_not_overflow() {
+        assert_eq!(clip(u32::MAX, u32::MAX, u32::MAX, u32::MAX), None);
+        assert_eq!(clip(0, 0, u32::MAX, u32::MAX), Some((0, 0, 800, 600)));
+        assert_eq!(clip(799, 599, u32::MAX, u32::MAX), Some((799, 599, 1, 1)));
+    }
 
     #[test]
     fn test_borrowstack_slice_int() {

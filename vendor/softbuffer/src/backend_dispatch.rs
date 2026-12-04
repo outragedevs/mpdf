@@ -125,6 +125,16 @@ macro_rules! make_dispatch {
                     )*
                 }
             }
+
+            // PdfCraft patch: dispatch `present_kept` (`Surface::present_kept`).
+            fn present_kept(&mut self, rects: &[Rect]) -> Result<(), SoftBufferError> {
+                match self {
+                    $(
+                        $(#[$attr])*
+                        Self::$name(inner) => inner.present_kept(rects),
+                    )*
+                }
+            }
         }
 
         impl<D: fmt::Debug, W: fmt::Debug> fmt::Debug for SurfaceDispatch<D, W> {

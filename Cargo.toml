@@ -161,6 +161,7 @@ hayro-jbig2 = { git = "https://github.com/storytold/craft-libs", rev = "9eb02be8
 lopdf = { path = "vendor/lopdf" }
 vello_common = { path = "vendor/vello_common" }
 vello_cpu = { path = "vendor/vello_cpu" }
+softbuffer = { path = "vendor/softbuffer" }
 # The egui and winit crates below are pinned to immutable git revisions: egui to mPDF's fork
 # outragedevs/egui (storytold/egui 725a39fca940f77149ffbb9c58eef405a16997bc plus the commits
 # vendor/README.md lists), winit to storytold/winit a517b3846ee8457d84ee4975110bfda6797c44dc.
