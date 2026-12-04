@@ -25,10 +25,6 @@ impl Phases {
         self.scroll_start <= t && t < self.scroll_end
     }
 
-    fn idle(&self, t: NaiveDateTime) -> bool {
-        self.scroll_end <= t && t < self.idle_end
-    }
-
     /// The measured part of the run: scroll and idle, without the warm-up.
     fn measured(&self, t: NaiveDateTime) -> bool {
         self.scroll_start <= t && t < self.idle_end
@@ -55,6 +51,21 @@ fn uncovered_times(times: impl Iterator<Item = NaiveDateTime>, (start, end): (Na
     let need = (seconds * MIN_PHASE_COVERAGE).ceil();
     ((have as f64) < need).then(|| format!("{label} has {have} values in the {seconds:.0} s phase; at least {need:.0} needed"))
 }
+
+/// Why the CPU intervals inside a phase are too few: the time they cover, short of
+/// [`MIN_PHASE_COVERAGE`] of the phase less one reading interval (the part before the phase's
+/// first reading and after its last, which no interval wholly inside it can cover). `None` when
+/// they cover enough.
+fn uncovered_intervals(intervals: &[(NaiveDateTime, NaiveDateTime)], (start, end): (NaiveDateTime, NaiveDateTime), label: &str) -> Option<String> {
+    let seconds = (end - start).num_milliseconds() as f64 / 1000.0;
+    // A fold from 0.0: an empty `sum` of floats is -0.0.
+    let have = intervals.iter().map(|(from, to)| (*to - *from).num_milliseconds() as f64 / 1000.0).fold(0.0, |a, b| a + b);
+    let need = (seconds * MIN_PHASE_COVERAGE - JOB_INTERVAL_S).max(0.0);
+    (have < need).then(|| format!("{label} covers {have:.1} s of the {seconds:.0} s phase; at least {need:.1} s needed"))
+}
+
+/// The agent reads the job once a second (`job.csv`).
+const JOB_INTERVAL_S: f64 = 1.0;
 
 /// `NaiveDateTime` as a string in typeperf's format (the workspace's chrono has no serde).
 mod local_time {
@@ -173,17 +184,17 @@ impl Members {
     }
 }
 
-/// The job's CPU in percent of one core over each interval between two readings, at the
-/// interval's end. A reading without CPU time, or an interval that does not move forward, gives
-/// none.
-fn job_cpu(samples: &[JobSample]) -> Vec<(NaiveDateTime, f64)> {
+/// The job's CPU in percent of one core over each interval between two readings, with the
+/// interval's start and end. A reading without CPU time, or an interval that does not move
+/// forward, gives none.
+fn job_cpu(samples: &[JobSample]) -> Vec<(NaiveDateTime, NaiveDateTime, f64)> {
     samples
         .windows(2)
         .filter_map(|pair| {
             let [a, b] = pair else { return None };
             let (from, to) = (a.cpu_ms?, b.cpu_ms?);
             let wall = (b.time - a.time).num_milliseconds();
-            (wall > 0 && to >= from).then(|| (b.time, (to - from) as f64 / wall as f64 * 100.0))
+            (wall > 0 && to >= from).then(|| (a.time, b.time, (to - from) as f64 / wall as f64 * 100.0))
         })
         .collect()
 }
@@ -266,11 +277,19 @@ pub fn summarize(samples: &Samples, phases: &Phases, label: &str, client: &str, 
     // The job counts every process in it, those that ended included, from its own accounting.
     let cpu = job_cpu(job);
     let cpu_label = format!("{label} CPU (job.csv)");
-    short.extend(uncovered_times(cpu.iter().map(|(t, _)| *t), (phases.scroll_start, phases.scroll_end), &format!("{cpu_label} while scrolling")));
-    short.extend(uncovered_times(cpu.iter().map(|(t, _)| *t), (phases.scroll_end, phases.idle_end), &format!("{cpu_label} while idle")));
-    let cpu_in = |keep: &dyn Fn(NaiveDateTime) -> bool| median(&cpu.iter().filter(|(t, _)| keep(*t)).map(|(_, v)| *v).collect::<Vec<_>>());
-    let scroll_cpu_core_pct = cpu_in(&|t| phases.scroll(t));
-    let idle_cpu_core_pct = cpu_in(&|t| phases.idle(t));
+    // An interval counts for a phase only when it lies wholly inside it: one that starts in the
+    // warm-up or ends in the idle phase would add their CPU to the scroll phase's.
+    let within = |(start, end): (NaiveDateTime, NaiveDateTime)| {
+        cpu.iter().filter(move |(from, to, _)| start <= *from && *to <= end).copied().collect::<Vec<_>>()
+    };
+    let (scroll, idle) = ((phases.scroll_start, phases.scroll_end), (phases.scroll_end, phases.idle_end));
+    let (scroll_cpu, idle_cpu) = (within(scroll), within(idle));
+    let spans = |v: &[(NaiveDateTime, NaiveDateTime, f64)]| v.iter().map(|(from, to, _)| (*from, *to)).collect::<Vec<_>>();
+    short.extend(uncovered_intervals(&spans(&scroll_cpu), scroll, &format!("{cpu_label} while scrolling")));
+    short.extend(uncovered_intervals(&spans(&idle_cpu), idle, &format!("{cpu_label} while idle")));
+    let values = |v: &[(NaiveDateTime, NaiveDateTime, f64)]| v.iter().map(|(.., v)| *v).collect::<Vec<_>>();
+    let scroll_cpu_core_pct = median(&values(&scroll_cpu));
+    let idle_cpu_core_pct = median(&values(&idle_cpu));
 
     let client_cpu_core_pct = local_client_cpu(samples, phases, client, &mut missing);
 
@@ -319,6 +338,14 @@ pub fn summarize(samples: &Samples, phases: &Phases, label: &str, client: &str, 
                     columns.iter().filter(|(pid, _)| members.contains(*pid, *t)).filter_map(|(_, v)| v.get(row).copied().flatten()).reduce(f64::max)
                 })
                 .collect();
+            // Columns of other processes alone are no reading of the app's.
+            if rows.is_empty() {
+                missing.push(format!(
+                    "\\{}({label})\\{}: no value of the app's processes while scrolling",
+                    names::INPUT_DELAY_PER_PROCESS,
+                    names::MAX_INPUT_DELAY
+                ));
+            }
             p95(&rows)
         }
     };
@@ -593,7 +620,8 @@ mod tests {
         // No readings at all: no CPU, and the run is not used.
         let none = summarize(&counters, &phases(), "mpdf", "mstsc", &session, &[]);
         assert_eq!(none.scroll_cpu_core_pct, None);
-        assert!(none.invalid.unwrap().contains("while scrolling has 0 values"));
+        let why = none.invalid.unwrap();
+        assert!(why.contains("while scrolling covers 0.0 s"), "{why}");
         assert!(none.missing.iter().any(|m| m.contains("job.csv")), "{:?}", none.missing);
     }
 
@@ -616,9 +644,21 @@ mod tests {
 
     #[test]
     fn cpu_is_the_jobs_own_accounting_over_each_phase() {
-        // 80 % while scrolling (readings 3..=6 end the scroll seconds), nothing while idle; the
-        // job counts a helper that ended, so typeperf's Process rows play no part.
-        let readings = job(|s| if (3..=6).contains(&s) { 80 } else { 0 }, mpdf);
+        // 80 % while scrolling (readings 3..=6 end the scroll seconds), nothing while idle, and
+        // a busy warm-up second (ending at 2, where scrolling starts) that is not the scroll
+        // phase's; the job counts a helper that ended, so typeperf's Process rows play no part.
+        let readings = job(
+            |s| {
+                if (3..=6).contains(&s) {
+                    80
+                } else if s == 2 {
+                    900
+                } else {
+                    0
+                }
+            },
+            mpdf,
+        );
         let s = summarize(
             &samples(&[("\\Process(mpdf)\\% Processor Time", &|_| Some(999.0))]),
             &phases(),
@@ -627,7 +667,7 @@ mod tests {
             &Session::default(),
             &readings,
         );
-        // Scroll points 2..6 are 0, 80, 80, 80; idle points 6..9 are 80, 0, 0.
+        // Scroll intervals 2-3 .. 5-6 are 80; idle 6-7 .. 8-9 are 0; 1-2 belongs to neither.
         assert_eq!(s.scroll_cpu_core_pct, Some(80.0));
         assert_eq!(s.idle_cpu_core_pct, Some(0.0));
         // A reading without CPU time leaves its two intervals out.
@@ -722,6 +762,20 @@ mod tests {
         let unnamed = summarize(&samples(&[]), &phases(), "mpdf", "mstsc", &Session::default(), &readings);
         assert_eq!(unnamed.output_fps, None);
         assert!(unnamed.missing.iter().any(|m| m.contains("session name")), "{:?}", unnamed.missing);
+    }
+
+    #[test]
+    fn input_delay_of_other_processes_only_is_reported_missing() {
+        let s = summarize(
+            &samples(&[("\\User Input Delay per Process(2:5555 <explorer.exe>)\\Max Input Delay", &|_| Some(40.0))]),
+            &phases(),
+            "mpdf",
+            "mstsc",
+            &Session::default(),
+            &job(|_| 10, mpdf),
+        );
+        assert_eq!(s.input_delay_p95_ms, None);
+        assert!(s.missing.iter().any(|m| m.contains("no value of the app's processes")), "{:?}", s.missing);
     }
 
     #[test]

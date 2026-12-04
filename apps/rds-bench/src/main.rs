@@ -472,6 +472,9 @@ fn compare_runs(args: &[String]) -> Result<(), Failure> {
     }
 }
 
+/// The longest go-ahead line read: `go`, a line end and some spaces.
+const GO_LINE_MAX: u64 = 16;
+
 /// The agent's starter. The agent puts this process into the run's job object before it writes
 /// `go`, so the app it then starts, and everything the app starts, is in the job from its first
 /// instruction. Prints the app's pid and returns; the app runs on. Without `go` (the agent ended
@@ -480,9 +483,17 @@ fn launch(args: &[String]) -> Result<(), Failure> {
     let Some((exe, rest)) = args.split_first() else {
         return Err(usage("usage: rds-bench launch EXE [ARG]..."));
     };
-    let mut line = String::new();
-    std::io::stdin().read_line(&mut line).map_err(|e| Failure { code: 1, message: format!("launch: cannot read the go-ahead: {e}") })?;
-    if line.trim() != "go" {
+    // `go` and a line end; reading is capped so endless input without one cannot grow the buffer.
+    let mut line = Vec::new();
+    {
+        use std::io::{BufRead as _, Read as _};
+        std::io::stdin()
+            .lock()
+            .take(GO_LINE_MAX)
+            .read_until(b'\n', &mut line)
+            .map_err(|e| Failure { code: 1, message: format!("launch: cannot read the go-ahead: {e}") })?;
+    }
+    if line.trim_ascii() != b"go" {
         return Err(Failure { code: 1, message: "launch: no go-ahead, nothing started".into() });
     }
     let mut child = std::process::Command::new(exe)

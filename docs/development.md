@@ -270,7 +270,9 @@ the run lacks is `null` and named in `missing`; a run with an `error.txt` is mar
 also when it failed before it measured anything or its counters were cut off, and so is a run
 in which the app's CPU, the frame rate or the encoding time is missing or has values for less
 than 80 % of its phase). The app's CPU is the job's own accounting in `job.csv`, second by
-second; its handle counts and input delay are typeperf's rows of the job's pids, matched by each
+second, from the intervals between two readings that lie wholly inside the phase (one that
+starts in the warm-up or ends in the idle phase is neither's; they must cover 80 % of the phase
+less one second); its handle counts and input delay are typeperf's rows of the job's pids, matched by each
 sample's `ID Process` (Windows renumbers `name#N` instances) and only from 1.5 s before a pid's
 first to 1.5 s after its last reading in `job.csv`; the client's CPU is that of the one `mstsc` process on the server while scrolling, for a client
 label starting with `mstsc`, and unknown when there were more (or for a client elsewhere); the

@@ -860,6 +860,9 @@ impl JobSampler {
 /// (most of a browser view's helpers) and on failure; winsafe reports both as an error, and only
 /// the one whose last error is not `ERROR_SUCCESS` is a failure.
 fn gui_resources(process: &w::HPROCESS, kind: co::GR) -> Option<u32> {
+    // A count of 0 leaves the last error as it was, so an earlier failure on this thread would
+    // make a real 0 look like a failure.
+    w::SetLastError(co::ERROR::SUCCESS);
     match process.GetGuiResources(kind) {
         Ok(n) => Some(n),
         Err(co::ERROR::SUCCESS) => Some(0),
