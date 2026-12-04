@@ -522,9 +522,25 @@ fn with_identity(dir: &Path, result: &mut summary::RunSummary) -> Result<(), Fai
         result.missing.push(format!("{} (the run's id and setup)", identity::RUN_FILE));
         return Ok(());
     }
-    let run: identity::RunIdentity = read_json(&path)?;
-    result.run_id = Some(run.run_id);
-    result.fingerprint = Some(run.fingerprint);
+    // A run.json written by an older agent lacks fields added since (the PDF's path, the
+    // machine): its numbers are still summarised, with its id, but without a fingerprint, so
+    // `compare`, which reads run.json itself, refuses it rather than group it by a guess.
+    let text = read_text(&path, MAX_JSON_BYTES)?;
+    match serde_json::from_str::<identity::RunIdentity>(&text) {
+        Ok(run) => {
+            result.run_id = Some(run.run_id);
+            result.fingerprint = Some(run.fingerprint);
+        }
+        Err(e) => {
+            #[derive(serde::Deserialize)]
+            struct OlderRun {
+                run_id: String,
+            }
+            let older: OlderRun = serde_json::from_str(&text).map_err(|_| Failure { code: 1, message: format!("{}: {e}", path.display()) })?;
+            result.run_id = Some(older.run_id);
+            result.missing.push(format!("the setup in {} (written by an older agent: {e}), so the run is not compared", identity::RUN_FILE));
+        }
+    }
     Ok(())
 }
 
@@ -1012,6 +1028,25 @@ mod tests {
         assert_eq!(summary.encoding_ms, None);
         let compared = run(&strings(&["compare", a.to_str().unwrap(), b.to_str().unwrap()]));
         assert!(matches!(compared, Err(Failure { code: 1, .. })));
+
+        // A run.json from an older agent (no `pdf`, no `host`) still gives a summary with the
+        // run's id, but no fingerprint, and compare refuses the run.
+        let older = root.join("older");
+        write_run(&older, 50, " ");
+        std::fs::write(
+            older.join(identity::RUN_FILE),
+            r#"{"run_id":"j0-mpdf-default-1-20261204T192020Z-11192","fingerprint":{"app":"mpdf","exe":"C:\\bench\\mpdf.exe"}}"#,
+        )
+        .unwrap();
+        assert!(run(&strings(&["summarize", older.to_str().unwrap()])).is_ok());
+        let summary: summary::RunSummary = serde_json::from_str(&std::fs::read_to_string(older.join("summary.json")).unwrap()).unwrap();
+        assert_eq!(summary.run_id.as_deref(), Some("j0-mpdf-default-1-20261204T192020Z-11192"));
+        assert_eq!((summary.fingerprint.is_none(), summary.scroll_cpu_core_pct), (true, Some(50.0)));
+        assert!(summary.missing.iter().any(|m| m.contains("older agent")), "{:?}", summary.missing);
+        assert!(matches!(run(&strings(&["compare", older.to_str().unwrap(), a.to_str().unwrap()])), Err(Failure { code: 1, .. })));
+        // A run.json that is not a run's at all is still an error.
+        std::fs::write(older.join(identity::RUN_FILE), r#"{"fingerprint":{}}"#).unwrap();
+        assert!(matches!(run(&strings(&["summarize", older.to_str().unwrap()])), Err(Failure { code: 1, .. })));
 
         let missing = root.join("missing");
         std::fs::create_dir_all(&missing).unwrap();
