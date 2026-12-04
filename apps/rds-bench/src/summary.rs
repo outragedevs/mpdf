@@ -310,8 +310,18 @@ pub fn summarize(samples: &Samples, phases: &Phases, label: &str, client: &str, 
             missing.push("session_dwm_pid (tags.json)".into());
             None
         }
-        Some(pid) => per_row_by_pid(samples, names::PROCESSOR_TIME, &|p, _| p == pid, &|_| Vec::new(), &format!("dwm, pid {pid}"), &mut missing)
-            .and_then(|rows| median_in(samples, &rows, |t| phases.scroll(t))),
+        // Matched row by row: a reconnect can renumber `dwm#N`, so no one column is the session's.
+        Some(pid) => {
+            let rows: Vec<Option<f64>> = (0..samples.times.len())
+                .map(|row| process_value(samples, instance_with_pid(samples, row, pid)?, names::PROCESSOR_TIME, row))
+                .collect();
+            if rows.iter().all(Option::is_none) {
+                missing.push(format!("\\{}(dwm, pid {pid})\\{}", names::PROCESS, names::PROCESSOR_TIME));
+                None
+            } else {
+                median_in(samples, &rows, |t| phases.scroll(t))
+            }
+        }
     };
 
     let (output_fps, skipped_server_fps, encoding_ms) = match session.remotefx_instance() {
@@ -499,6 +509,29 @@ fn base_name(instance: &str) -> &str {
 fn input_delay_pid(instance: &str) -> Option<u32> {
     let (_, rest) = instance.split_once(':')?;
     rest.split_whitespace().next()?.parse().ok()
+}
+
+/// The Process instance whose `ID Process` is `pid` in row `row`, if one is. typeperf keeps a
+/// column per instance name, and Windows renumbers `name#N` as processes of the same name come
+/// and go, so the same process can be in different columns in different rows.
+fn instance_with_pid(samples: &Samples, row: usize, pid: u32) -> Option<&str> {
+    let wanted = f64::from(pid);
+    samples.columns.iter().find_map(|c| {
+        let p = split_path(&c.path)?;
+        (p.object == names::PROCESS && p.counter == names::ID_PROCESS && c.values.get(row).copied().flatten() == Some(wanted)).then_some(p.instance?)
+    })
+}
+
+/// The value of `\\Process(instance)\\counter` in row `row`, if it has one.
+fn process_value(samples: &Samples, instance: &str, counter: &str, row: usize) -> Option<f64> {
+    samples
+        .columns
+        .iter()
+        .find(|c| split_path(&c.path).is_some_and(|p| p.object == names::PROCESS && p.instance == Some(instance) && p.counter == counter))?
+        .values
+        .get(row)
+        .copied()
+        .flatten()
 }
 
 /// The sum of `\\Process(*)\\counter` over the instances whose `ID Process` in the same row
@@ -756,6 +789,26 @@ mod tests {
         assert_eq!((s.handles_first, s.handles_last), (Some(302.0), Some(308.0)));
         assert_eq!((s.gdi_first, s.gdi_last), (Some(102.0), Some(108.0)));
         assert!(!s.missing.iter().any(|m| m.contains("RemoteFX") || m.contains("Input Delay")), "{:?}", s.missing);
+    }
+
+    #[test]
+    fn the_session_dwm_is_found_row_by_row_when_a_reconnect_renumbers_it() {
+        // After a reconnect in second 4, the other session's dwm (pid 700) takes the name `dwm`
+        // and the measured session's (pid 900) becomes `dwm#1`: names swap, pids do not.
+        let ours = |s: u32| if s < 4 { 700.0 } else { 900.0 };
+        let theirs = |s: u32| if s < 4 { 900.0 } else { 700.0 };
+        let samples = samples(&[
+            ("\\Process(dwm)\\ID Process", &|s| Some(ours(s))),
+            ("\\Process(dwm#1)\\ID Process", &|s| Some(theirs(s))),
+            ("\\Process(dwm)\\% Processor Time", &|s| Some(if ours(s) == 900.0 { 12.0 } else { 80.0 })),
+            ("\\Process(dwm#1)\\% Processor Time", &|s| Some(if theirs(s) == 900.0 { 12.0 } else { 80.0 })),
+        ]);
+        assert_eq!(instance_with_pid(&samples, 0, 900), Some("dwm#1"));
+        assert_eq!(instance_with_pid(&samples, 5, 900), Some("dwm"));
+        assert_eq!(instance_with_pid(&samples, 5, 901), None);
+        assert_eq!(instance_with_pid(&samples, 99, 900), None);
+        let s = summarize(&samples, &phases(), "mpdf", "mstsc", &Session { dwm_pid: Some(900), name: None }, &job(|_| 10, mpdf));
+        assert_eq!(s.dwm_cpu_core_pct, Some(12.0));
     }
 
     #[test]

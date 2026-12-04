@@ -20,6 +20,7 @@ use crate::counters::TIME_FORMAT;
 use crate::identity::{self, Fingerprint, RunIdentity};
 use crate::job::{Job, JobKind};
 use crate::schedule::wheel_offsets;
+use crate::soak::{self, TOOL_TIMEOUT, ToolError};
 use crate::summary::{JOB_CSV_HEADER, Phases};
 use crate::tags;
 
@@ -102,6 +103,265 @@ pub fn screenshot(job: &Job, out: &Path) -> Result<(), String> {
     result.and(closed)
 }
 
+/// Runs a soak job (`soak.rs`): mPDF with a control file for the job's cycles, a row of its
+/// resources in `soak.csv` every minute, and each cycle's report in `cycles.csv`.
+pub fn soak(job: &Job, out: &Path) -> Result<(), String> {
+    let job = &with_absolute_paths(job)?;
+    let JobKind::Soak { control_cli, cycles, cycle_minutes } = &job.kind else {
+        return Err("a soak job runs only as a soak job".into());
+    };
+    write_json(&out.join("job.json"), job)?;
+    let clock = Clock::new();
+    write_identity(job, out)?;
+    refuse_running(job)?;
+    let log_start = mpdf_log_len(job);
+    // The control file holds the channel's token: a folder of the agent's own, as for a
+    // screenshot job.
+    let private = PrivateDir::create(&job.id)?;
+    let control = private.0.join("control.json");
+    let app = launch(job, &["--control".into(), control.as_os_str().to_string_lossy().into_owned()])?;
+    let run = SoakRun { job, out, clock, app: &app, cli: control_cli, control: &control };
+    let result = run.run(*cycles, *cycle_minutes);
+    let closed = close(job, &app);
+    copy_mpdf_log(job, out, log_start);
+    result.and(closed)
+}
+
+/// What a soak's cycles share.
+struct SoakRun<'a> {
+    job: &'a Job,
+    out: &'a Path,
+    clock: Clock,
+    app: &'a App,
+    cli: &'a Path,
+    control: &'a Path,
+}
+
+/// What one cycle did, for `cycles.csv`.
+struct CycleReport {
+    /// When its scrolling started; `None` when the session was never connected in the cycle.
+    scroll_start: Option<Instant>,
+    notches: u32,
+    maximized_before: Option<bool>,
+    notes: Vec<String>,
+}
+
+impl SoakRun<'_> {
+    fn run(&self, cycles: u32, cycle_minutes: u32) -> Result<(), String> {
+        wait_control_file(self.control, self.app)?;
+        let (hwnd, pid) = find_window(self.job, self.app)?;
+        maximize(&hwnd);
+        wait_document(self.job, self.cli, self.control, self.out)?;
+        let rows = ResourceSampler::start(self.app, self.clock, &self.out.join("soak.csv"))?;
+        let result = self.cycles(&hwnd, pid, cycles, cycle_minutes);
+        let sampled = rows.stop();
+        result.and(sampled)
+    }
+
+    /// The cycles, each on the soak's own clock: cycle `n` is planned to start `n - 1` cycle
+    /// lengths after the first, whatever the session did in between, so a late start shortens
+    /// only that cycle's idle time.
+    fn cycles(&self, hwnd: &w::HWND, pid: u32, cycles: u32, cycle_minutes: u32) -> Result<(), String> {
+        let path = self.out.join("cycles.csv");
+        write_file(&path, format!("{}\n", soak::CYCLES_CSV_HEADER).as_bytes())?;
+        let length = Duration::from_secs(u64::from(cycle_minutes).saturating_mul(60));
+        let start = Instant::now();
+        let anchor = (start, SystemTime::now());
+        let wall = |at: Instant| fmt(self.clock.local(system_at(anchor, at)));
+        for cycle in 1..=cycles {
+            let planned = start + length.saturating_mul(cycle - 1);
+            let end = planned + length;
+            self.keep_alive_until(planned, hwnd, pid, cycle)?;
+            let report = self.cycle(hwnd, cycle, end)?;
+            let late = report.scroll_start.map(|at| at.saturating_duration_since(planned).as_secs_f64());
+            if let Some(late) = late.filter(|late| *late >= 1.0) {
+                out!("rds-bench soak: cycle {cycle} started scrolling {late:.0} s late");
+            }
+            let line = format!(
+                "{cycle},{},{},{},{},{},{}\n",
+                wall(planned),
+                report.scroll_start.map(wall).unwrap_or_default(),
+                late.map(|l| format!("{l:.1}")).unwrap_or_default(),
+                report.notches,
+                report.maximized_before.map(|m| m.to_string()).unwrap_or_default(),
+                // One cell: commas and line ends in a note would start new ones.
+                report.notes.join("; ").replace([',', '\n', '\r'], " "),
+            );
+            append_file(&path, line.as_bytes())?;
+            self.keep_alive_until(end, hwnd, pid, cycle)?;
+        }
+        Ok(())
+    }
+
+    /// Waits until `until`, failing as soon as the app's window or process has gone.
+    fn keep_alive_until(&self, until: Instant, hwnd: &w::HWND, pid: u32, cycle: u32) -> Result<(), String> {
+        loop {
+            if !hwnd.IsWindow() || !self.app.pids().is_ok_and(|pids| pids.contains(&pid)) {
+                return Err(format!("the app's window or its process (pid {pid}) went away in cycle {cycle}"));
+            }
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Ok(());
+            }
+            std::thread::sleep(left.min(Duration::from_secs(1)));
+        }
+    }
+
+    /// One cycle: once input reaches the session, the notches, then `Home`, the state and the
+    /// pictures. Disconnects in between are waited out until the cycle's `end`; a dialog over the
+    /// app, or a tool that fails, ends the soak.
+    fn cycle(&self, hwnd: &w::HWND, cycle: u32, end: Instant) -> Result<CycleReport, String> {
+        let mut report = CycleReport { scroll_start: None, notches: 0, maximized_before: None, notes: Vec::new() };
+        if !wait_connected(end) {
+            report.notes.push("the session was not connected during the cycle".into());
+            return Ok(report);
+        }
+        report.maximized_before = Some(hwnd.IsZoomed());
+        maximize(hwnd);
+        report.scroll_start = Some(Instant::now());
+        let interval = Duration::from_secs(1) / soak::NOTCHES_PER_SECOND;
+        // `None` until the window has been clicked into, again after each disconnect.
+        let mut paced: Option<(Instant, u32)> = None;
+        while report.notches < soak::NOTCHES_PER_CYCLE {
+            if Instant::now() >= end {
+                report.notes.push(format!("the cycle ended after {} notches", report.notches));
+                break;
+            }
+            let (base, first) = match paced {
+                Some(paced) => paced,
+                None => match click_centre(hwnd) {
+                    Ok(_) => *paced.insert((Instant::now(), report.notches)),
+                    Err(why) if !input_reaches_session() => {
+                        report.notes.push(format!("disconnected before notch {} ({why})", report.notches));
+                        if !wait_connected(end) {
+                            break;
+                        }
+                        continue;
+                    }
+                    Err(why) => return Err(format!("cycle {cycle}: {why}")),
+                },
+            };
+            let planned = base + interval.saturating_mul(report.notches - first);
+            std::thread::sleep(planned.saturating_duration_since(Instant::now()));
+            match send_notch(false) {
+                Ok(()) => report.notches += 1,
+                Err(why) => {
+                    report.notes.push(format!("input stopped after notch {} ({why})", report.notches));
+                    paced = None;
+                    if !wait_connected(end) {
+                        break;
+                    }
+                }
+            }
+        }
+        if !wait_connected(end) {
+            report.notes.push("the session was not connected for the pictures".into());
+            return Ok(report);
+        }
+        let control = self.control.as_os_str().to_string_lossy().into_owned();
+        run_cli(self.cli, &["ui", "--control", &control, "key", "key=Home"])?;
+        std::thread::sleep(soak::SETTLE_AFTER_HOME);
+        let state = ui_state(self.cli, self.control, self.out, &format!("state-{cycle}.json"))?;
+        if let Some(title) = state.modal {
+            return Err(format!("cycle {cycle}: modal: {title}"));
+        }
+        if state.page != Some(1) {
+            report.notes.push(format!("page {:?} after Home", state.page));
+        }
+        let png = self.out.join(soak::picture_name("cycle", cycle));
+        run_cli(self.cli, &["ui", "--control", &control, "screenshot", "--out", &png.as_os_str().to_string_lossy()])?;
+        if !png.is_file() {
+            return Err(format!("{} wrote no {}", self.cli.display(), png.display()));
+        }
+        Ok(report)
+    }
+}
+
+/// Whether input reaches the session now: `SendInput` fails while the session is disconnected
+/// or locked. Probed with a mouse move of nothing.
+fn input_reaches_session() -> bool {
+    send(w::HwKbMouse::Mouse(w::MOUSEINPUT { dwFlags: co::MOUSEEVENTF::MOVE, ..Default::default() })).is_ok()
+}
+
+/// Waits, probing once a second, until input reaches the session; `false` if it has not by `end`.
+fn wait_connected(end: Instant) -> bool {
+    loop {
+        if input_reaches_session() {
+            return true;
+        }
+        if Instant::now() >= end {
+            return false;
+        }
+        std::thread::sleep(Duration::from_secs(1).min(end.saturating_duration_since(Instant::now())));
+    }
+}
+
+/// Writes a row of the app's resources to `soak.csv` every [`soak::ROW_INTERVAL`] on its own
+/// thread, the first at once, until stopped or dropped. Each row is appended as it is taken, so
+/// a soak that ends early keeps its rows.
+struct ResourceSampler {
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<Result<(), String>>>,
+}
+
+impl ResourceSampler {
+    fn start(app: &App, clock: Clock, path: &Path) -> Result<Self, String> {
+        write_file(path, format!("{}\n", soak::SOAK_CSV_HEADER).as_bytes())?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&stop);
+        let (job, starter, path) = (Arc::clone(&app.job), app.starter, path.to_owned());
+        let thread = spawn("resource reader", move || {
+            let mut members = Members::default();
+            // GetProcessMemoryInfo needs VM_READ beside the query right.
+            let access = co::PROCESS::QUERY_LIMITED_INFORMATION | co::PROCESS::VM_READ;
+            let mut next = Instant::now();
+            while !flag.load(Ordering::Relaxed) {
+                if Instant::now() < next {
+                    std::thread::sleep(next.saturating_duration_since(Instant::now()).min(Duration::from_millis(250)));
+                    continue;
+                }
+                next += soak::ROW_INTERVAL;
+                // A failed reading of the job, or a process that could not be opened, leaves the
+                // row's values blank; written as 0 they would look like a drop.
+                let complete = members.refresh(&job, starter, access).is_ok() && members.complete();
+                let sum = |read: &dyn Fn(&w::HPROCESS) -> Option<u64>| -> Option<u64> {
+                    if !complete {
+                        return None;
+                    }
+                    members.held.iter().try_fold(0u64, |total, (_, handle)| read(handle).map(|n| total.saturating_add(n)))
+                };
+                let small = |v: Option<u64>| v.and_then(|v| u32::try_from(v).ok());
+                let row = soak::SoakRow {
+                    time: clock.now(),
+                    gdi: small(sum(&|h| gui_resources(h, co::GR::GDIOBJECTS).map(u64::from))),
+                    user: small(sum(&|h| gui_resources(h, co::GR::USEROBJECTS).map(u64::from))),
+                    handles: small(sum(&|h| h.GetProcessHandleCount().ok().map(u64::from))),
+                    private_bytes: sum(&|h| h.GetProcessMemoryInfo().ok().and_then(|m| u64::try_from(m.PrivateUsage).ok())),
+                };
+                append_file(&path, format!("{}\n", row.to_csv()).as_bytes())?;
+            }
+            Ok(())
+        })?;
+        Ok(Self { stop, thread: Some(thread) })
+    }
+
+    /// Stops writing rows; an error is a row that could not be written.
+    fn stop(mut self) -> Result<(), String> {
+        self.stop.store(true, Ordering::Relaxed);
+        match self.thread.take().map(std::thread::JoinHandle::join) {
+            Some(Ok(result)) => result,
+            Some(Err(_)) => Err("the resource reader thread failed".into()),
+            None => Ok(()),
+        }
+    }
+}
+
+impl Drop for ResourceSampler {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
 /// A folder in the agent user's own temporary folder (which other users cannot read), removed
 /// when dropped.
 struct PrivateDir(std::path::PathBuf);
@@ -126,7 +386,7 @@ impl Drop for PrivateDir {
 /// The machine's [`identity::host_id`]; a run that cannot name its machine is refused, since
 /// `compare` could then take runs from two servers as repeats.
 fn machine_host() -> Result<String, String> {
-    command_text("reg", &["query", r"HKLM\SOFTWARE\Microsoft\Cryptography", "/v", "MachineGuid"])
+    command_text("reg", &["query", r"HKLM\SOFTWARE\Microsoft\Cryptography", "/v", "MachineGuid"])?
         .as_deref()
         .and_then(tags::parse_machine_guid)
         .map(|guid| identity::host_id(&guid))
@@ -135,7 +395,7 @@ fn machine_host() -> Result<String, String> {
 
 /// Writes `tags.json` and `run.json`: the run's id and the setup it measures.
 fn write_identity(job: &Job, out: &Path) -> Result<(), String> {
-    let tags = Tags::read(job);
+    let tags = Tags::read(job)?;
     write_json(&out.join("tags.json"), &tags)?;
     let started = DateTime::<Utc>::from(SystemTime::now()).format("%Y%m%dT%H%M%S%.9fZ");
     let run = RunIdentity {
@@ -156,7 +416,7 @@ fn write_identity(job: &Job, out: &Path) -> Result<(), String> {
             screen: tags.screen,
             modifiers: job.modifiers.clone(),
             affinity: job.affinity,
-            control: matches!(job.kind, JobKind::Scroll { control_cli: Some(_) } | JobKind::Screenshot { .. }),
+            control: matches!(job.kind, JobKind::Scroll { control_cli: Some(_) } | JobKind::Screenshot { .. } | JobKind::Soak { .. }),
         },
     };
     write_json(&out.join(identity::RUN_FILE), &run)
@@ -192,21 +452,7 @@ fn screenshot_app(job: &Job, out: &Path, cli: &Path, control: &Path, app: &App) 
     // The same settling time a scroll run gives the app before its first notch.
     std::thread::sleep(Duration::from_millis(u64::from(job.plan.warmup_ms)));
     let control_text = control.as_os_str().to_string_lossy().into_owned();
-    // The job's document must be open and showing before the picture means anything.
-    let pdf = job.pdf.to_string_lossy();
-    let deadline = Instant::now() + WINDOW_TIMEOUT;
-    let state = loop {
-        let state = run_cli(cli, &["ui", "--control", &control_text, "state"])?;
-        match tags::document_ready(&state, &pdf) {
-            Ok(()) => break state,
-            Err(why) if Instant::now() >= deadline => {
-                write_file(&out.join("state.json"), state.as_bytes())?;
-                return Err(format!("{why} (after {} s)", WINDOW_TIMEOUT.as_secs()));
-            }
-            Err(_) => std::thread::sleep(Duration::from_millis(500)),
-        }
-    };
-    write_file(&out.join("state.json"), state.as_bytes())?;
+    wait_document(job, cli, control, out)?;
     let png = out.join("screen.png");
     run_cli(cli, &["ui", "--control", &control_text, "screenshot", "--out", &png.as_os_str().to_string_lossy()])?;
     if !png.is_file() {
@@ -215,49 +461,34 @@ fn screenshot_app(job: &Job, out: &Path, cli: &Path, control: &Path, app: &App) 
     Ok(())
 }
 
+/// Waits for mPDF to show the job's document, which must be open and showing before a picture
+/// means anything, and keeps its last state as `state.json`.
+fn wait_document(job: &Job, cli: &Path, control: &Path, out: &Path) -> Result<(), String> {
+    let control_text = control.as_os_str().to_string_lossy().into_owned();
+    let pdf = job.pdf.to_string_lossy();
+    let deadline = Instant::now() + WINDOW_TIMEOUT;
+    loop {
+        let state = run_cli(cli, &["ui", "--control", &control_text, "state"])?;
+        match tags::document_ready(&state, &pdf) {
+            Ok(()) => return write_file(&out.join("state.json"), state.as_bytes()),
+            Err(why) if Instant::now() >= deadline => {
+                write_file(&out.join("state.json"), state.as_bytes())?;
+                return Err(format!("{why} (after {} s)", WINDOW_TIMEOUT.as_secs()));
+            }
+            Err(_) => std::thread::sleep(Duration::from_millis(500)),
+        }
+    }
+}
+
 /// Runs `mpdf-cli` and returns what it printed; a failure carries its error output. One that
 /// runs longer than [`CLI_TIMEOUT`] (a hung process, or the wrong program) is ended and fails,
 /// so the agent goes on to close the app and take the next job.
 fn run_cli(cli: &Path, args: &[&str]) -> Result<String, String> {
-    let what = || format!("{} {}", cli.display(), args.join(" "));
-    let mut child = Command::new(cli)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("cannot run {}: {e}", cli.display()))?;
-    // A process it started may keep the pipes open, so the reading too ends at the deadline.
-    let readers = read_pipe(child.stdout.take().map(|p| Box::new(p) as Box<dyn std::io::Read + Send>))
-        .and_then(|out| Ok((out, read_pipe(child.stderr.take().map(|p| Box::new(p) as Box<dyn std::io::Read + Send>))?)));
-    let (stdout, stderr) = match readers {
-        Ok(readers) => readers,
-        Err(why) => {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(why);
-        }
-    };
-    let end = Instant::now() + CLI_TIMEOUT;
-    let timed_out = || format!("{} did not finish within {} s and was ended", what(), CLI_TIMEOUT.as_secs());
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if Instant::now() >= end => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(timed_out());
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(100)),
-            Err(e) => return Err(format!("{}: {e}", what())),
-        }
-    };
-    let collect = |rx: std::sync::mpsc::Receiver<Vec<u8>>| rx.recv_timeout(end.saturating_duration_since(Instant::now())).map_err(|_| timed_out());
-    let (stdout, stderr) = (collect(stdout)?, collect(stderr)?);
-    if !status.success() {
-        return Err(format!("{} failed ({status}): {}", what(), lossy(&stderr).trim()));
+    let output = soak::run_with_timeout(Command::new(cli).args(args), CLI_TIMEOUT).map_err(|e| e.to_string())?;
+    if !output.status.success() {
+        return Err(format!("{} {} failed ({}): {}", cli.display(), args.join(" "), output.status, lossy(&output.stderr).trim()));
     }
-    Ok(lossy(&stdout))
+    Ok(lossy(&output.stdout))
 }
 
 /// `checked` is mPDF's CLI and control file, for a run that asks mPDF for its state.
@@ -267,33 +498,7 @@ fn scroll_app(job: &Job, out: &Path, clock: &Clock, app: &App, launched: Instant
     }
     let (hwnd, pid) = find_window(job, app)?;
     maximize(&hwnd);
-    let rect = hwnd.GetWindowRect().map_err(|e| format!("GetWindowRect: {e}"))?;
-    let (cx, cy) = (rect.left / 2 + rect.right / 2, rect.top / 2 + rect.bottom / 2);
-    let (screen_w, screen_h) = screen();
-    send(w::HwKbMouse::Mouse(w::MOUSEINPUT {
-        dx: tags::absolute(cx, screen_w),
-        dy: tags::absolute(cy, screen_h),
-        dwFlags: co::MOUSEEVENTF::MOVE | co::MOUSEEVENTF::ABSOLUTE,
-        ..Default::default()
-    }))?;
-    // SendInput only queues the move: the checks below read the cursor once it is there.
-    let moved = Instant::now() + Duration::from_secs(1);
-    while w::GetCursorPos().ok().is_none_or(|p| (p.x - cx).abs() > 2 || (p.y - cy).abs() > 2) {
-        if Instant::now() >= moved {
-            return Err(format!("the cursor did not reach the window's centre ({cx}, {cy}) within 1 s"));
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    // A person clicks into the window before scrolling, and so does the driver: Windows refuses
-    // SetForegroundWindow to a background process like the agent, and mPDF's page view scrolls
-    // with the wheel only while its window has the focus. Checked first, so the click lands on
-    // the app and not on a dialog.
-    tags::target_under_cursor(window_at_cursor(&hwnd), hwnd.IsWindowEnabled())?;
-    for flags in [co::MOUSEEVENTF::LEFTDOWN, co::MOUSEEVENTF::LEFTUP] {
-        send(w::HwKbMouse::Mouse(w::MOUSEINPUT { dwFlags: flags, ..Default::default() }))?;
-    }
-    std::thread::sleep(FOCUS_SETTLE);
-    tags::app_has_focus(focused_window(&hwnd))?;
+    let (cx, cy) = click_centre(&hwnd)?;
     // The click may have landed on a link and opened mPDF's prompt inside its own window, where
     // the window checks below cannot see it: mPDF says so itself.
     let before = match checked {
@@ -379,7 +584,7 @@ fn scroll_app(job: &Job, out: &Path, clock: &Clock, app: &App, launched: Instant
     }
     write_json(&out.join("phases.json"), &Phases { scroll_start: wall(first_notch), scroll_end: wall(scroll_end), idle_end: wall(idle_end) })?;
     write_file(&out.join("job.csv"), readings.stop().as_bytes())?;
-    typeperf.finish(Duration::from_secs(TYPEPERF_SPARE_SAMPLES + 15))?;
+    typeperf.finish(TOOL_TIMEOUT)?;
     let header = std::fs::read(out.join("counters.csv")).map_err(|e| format!("typeperf wrote no counters.csv: {e}"))?;
     let header = String::from_utf8_lossy(header.split(|b| *b == b'\n').next().unwrap_or_default()).into_owned();
     crate::counters::english_counters(&header)?;
@@ -392,6 +597,38 @@ fn scroll_app(job: &Job, out: &Path, clock: &Clock, app: &App, launched: Instant
         }
     }
     Ok(())
+}
+
+/// Moves the cursor to the window's centre, clicks there and checks the app then has the focus;
+/// returns the centre. A person clicks into the window before scrolling, and so does the driver:
+/// Windows refuses SetForegroundWindow to a background process like the agent, and mPDF's page
+/// view scrolls with the wheel only while its window has the focus.
+fn click_centre(hwnd: &w::HWND) -> Result<(i32, i32), String> {
+    let rect = hwnd.GetWindowRect().map_err(|e| format!("GetWindowRect: {e}"))?;
+    let (cx, cy) = (rect.left / 2 + rect.right / 2, rect.top / 2 + rect.bottom / 2);
+    let (screen_w, screen_h) = screen();
+    send(w::HwKbMouse::Mouse(w::MOUSEINPUT {
+        dx: tags::absolute(cx, screen_w),
+        dy: tags::absolute(cy, screen_h),
+        dwFlags: co::MOUSEEVENTF::MOVE | co::MOUSEEVENTF::ABSOLUTE,
+        ..Default::default()
+    }))?;
+    // SendInput only queues the move: the checks below read the cursor once it is there.
+    let moved = Instant::now() + Duration::from_secs(1);
+    while w::GetCursorPos().ok().is_none_or(|p| (p.x - cx).abs() > 2 || (p.y - cy).abs() > 2) {
+        if Instant::now() >= moved {
+            return Err(format!("the cursor did not reach the window's centre ({cx}, {cy}) within 1 s"));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // Checked first, so the click lands on the app and not on a dialog.
+    tags::target_under_cursor(window_at_cursor(hwnd), hwnd.IsWindowEnabled())?;
+    for flags in [co::MOUSEEVENTF::LEFTDOWN, co::MOUSEEVENTF::LEFTUP] {
+        send(w::HwKbMouse::Mouse(w::MOUSEINPUT { dwFlags: flags, ..Default::default() }))?;
+    }
+    std::thread::sleep(FOCUS_SETTLE);
+    tags::app_has_focus(focused_window(hwnd))?;
+    Ok((cx, cy))
 }
 
 /// The top-level window under the cursor, against the measured window. A child window there may
@@ -498,8 +735,10 @@ struct Tags {
 }
 
 impl Tags {
-    fn read(job: &Job) -> Self {
-        let os_build = command_text("cmd", &["/c", "ver"]).as_deref().and_then(tags::parse_os_build);
+    /// Fails only when a tool it asks does not finish in time ([`TOOL_TIMEOUT`]); a tool that
+    /// fails leaves its value out.
+    fn read(job: &Job) -> Result<Self, String> {
+        let os_build = command_text("cmd", &["/c", "ver"])?.as_deref().and_then(tags::parse_os_build);
         let codec_events = command_text(
             "wevtutil",
             &[
@@ -510,40 +749,44 @@ impl Tags {
                 "/rd:true",
                 "/f:text",
             ],
-        )
+        )?
         .unwrap_or_default();
-        let session_id = own_session();
+        let session_id = own_session()?;
         // A process started by the task scheduler has no SESSIONNAME; `qwinsta` names the
         // window station of every session.
-        let session_name = std::env::var("SESSIONNAME")
-            .ok()
-            .filter(|n| !n.is_empty())
-            .or_else(|| session_id.and_then(|id| tags::session_name(&command_text("qwinsta", &[]).unwrap_or_default(), id)));
-        let session_dwm_pid = session_id.and_then(|session| {
-            let found = tasks_where(&["IMAGENAME eq dwm.exe", &format!("SESSION eq {session}")]);
-            found.first().map(|t| t.pid)
-        });
+        let session_name = match std::env::var("SESSIONNAME").ok().filter(|n| !n.is_empty()) {
+            Some(name) => Some(name),
+            None => match session_id {
+                Some(id) => tags::session_name(&command_text("qwinsta", &[])?.unwrap_or_default(), id),
+                None => None,
+            },
+        };
+        let session_dwm_pid = match session_id {
+            Some(session) => tasks_where(&["IMAGENAME eq dwm.exe", &format!("SESSION eq {session}")])?.first().map(|t| t.pid),
+            None => None,
+        };
         let (w, h) = screen();
-        Self { os_build, client: job.client.clone(), codec_events, session_id, session_name, session_dwm_pid, screen: [w, h] }
+        Ok(Self { os_build, client: job.client.clone(), codec_events, session_id, session_name, session_dwm_pid, screen: [w, h] })
     }
 }
 
-fn tasks(filter: &str) -> Vec<tags::Task> {
-    tasks_where(&[filter])
-}
-
-fn tasks_where(filters: &[&str]) -> Vec<tags::Task> {
+fn tasks_where(filters: &[&str]) -> Result<Vec<tags::Task>, String> {
     let mut args = vec!["/fo", "csv", "/nh"];
     for f in filters {
         args.extend(["/fi", f]);
     }
-    command_text("tasklist", &args).map(|t| tags::parse_tasklist(&t)).unwrap_or_default()
+    Ok(command_text("tasklist", &args)?.map(|t| tags::parse_tasklist(&t)).unwrap_or_default())
 }
 
-/// What a command printed, `None` if it could not run or failed.
-fn command_text(program: &str, args: &[&str]) -> Option<String> {
-    let output = Command::new(program).args(args).stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
-    output.status.success().then(|| lossy(&output.stdout))
+/// What a command printed, `None` if it could not run or failed. One that does not finish within
+/// [`TOOL_TIMEOUT`] is ended and is an error, which fails the run: a hung tool must not hold the
+/// agent.
+fn command_text(program: &str, args: &[&str]) -> Result<Option<String>, String> {
+    match soak::run_with_timeout(Command::new(program).args(args), TOOL_TIMEOUT) {
+        Ok(output) => Ok(output.status.success().then(|| lossy(&output.stdout))),
+        Err(ToolError::TimedOut(why)) => Err(why),
+        Err(ToolError::Failed(_)) => Ok(None),
+    }
 }
 
 fn lossy(bytes: &[u8]) -> String {
@@ -702,8 +945,8 @@ fn exe_name(job: &Job) -> Option<String> {
 }
 
 /// The agent's own session.
-fn own_session() -> Option<u32> {
-    tasks(&format!("PID eq {}", std::process::id())).first().map(|t| t.session)
+fn own_session() -> Result<Option<u32>, String> {
+    Ok(tasks_where(&[&format!("PID eq {}", std::process::id())])?.first().map(|t| t.session))
 }
 
 /// Refuses a job whose program already runs in this session: the new start could hand the
@@ -711,7 +954,7 @@ fn own_session() -> Option<u32> {
 /// own. Fails, rather than starting, when the processes cannot be listed.
 fn refuse_running(job: &Job) -> Result<(), String> {
     let listing = |filter: &str| -> Result<Vec<tags::Task>, String> {
-        command_text("tasklist", &["/fo", "csv", "/nh", "/fi", filter])
+        command_text("tasklist", &["/fo", "csv", "/nh", "/fi", filter])?
             .map(|t| tags::parse_tasklist(&t))
             .ok_or_else(|| format!("cannot list the processes (tasklist /fi \"{filter}\"), so cannot tell whether the app runs already"))
     };
@@ -878,9 +1121,11 @@ fn wait_empty(app: &App, timeout: Duration) -> Result<Vec<u32>, String> {
     }
 }
 
+/// Asks a process to close. A `taskkill` that hangs is ended after [`TOOL_TIMEOUT`]; closing then
+/// goes on as for a process that did not close.
 fn taskkill(pid: u32) -> bool {
     let pid = pid.to_string();
-    Command::new("taskkill").args(["/pid", &pid]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success())
+    soak::run_with_timeout(Command::new("taskkill").args(["/pid", &pid]), TOOL_TIMEOUT).is_ok_and(|o| o.status.success())
 }
 
 /// Reads the run's job once a second on its own thread, until stopped or dropped: its CPU time,
@@ -988,10 +1233,15 @@ impl Typeperf {
 }
 
 impl Drop for Typeperf {
+    /// Ends typeperf and waits at most [`TOOL_TIMEOUT`] for it to go, so a typeperf that does not
+    /// end cannot hold the agent.
     fn drop(&mut self) {
         if matches!(self.0.try_wait(), Ok(None)) {
             let _ = self.0.kill();
-            let _ = self.0.wait();
+            let end = Instant::now() + TOOL_TIMEOUT;
+            while matches!(self.0.try_wait(), Ok(None)) && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(100));
+            }
         }
     }
 }
@@ -1058,4 +1308,13 @@ fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
 
 fn write_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
     std::fs::write(path, bytes).map_err(|e| format!("cannot write {}: {e}", path.display()))
+}
+
+fn append_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write as _;
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(path)
+        .and_then(|mut file| file.write_all(bytes))
+        .map_err(|e| format!("cannot write {}: {e}", path.display()))
 }

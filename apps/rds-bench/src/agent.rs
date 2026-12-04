@@ -150,5 +150,6 @@ fn run_job(job: &Job, out: &Path) -> Result<(), String> {
     match job.kind {
         JobKind::Scroll { .. } => driver::scroll(job, out),
         JobKind::Screenshot { .. } => driver::screenshot(job, out),
+        JobKind::Soak { .. } => driver::soak(job, out),
     }
 }

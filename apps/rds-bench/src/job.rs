@@ -21,6 +21,11 @@ pub enum JobKind {
     },
     /// Take a screenshot through mPDF's control channel with this CLI.
     Screenshot { control_cli: PathBuf },
+    /// Keep mPDF open for `cycles` cycles of `cycle_minutes` each, while the session is
+    /// disconnected and reconnected from outside (`soak.rs`): each cycle turns the wheel, goes
+    /// back to the first page and takes its pictures, and the app's resources are written every
+    /// minute. The job's plan is not used.
+    Soak { control_cli: PathBuf, cycles: u32, cycle_minutes: u32 },
 }
 
 /// One run: which app to start with which PDF, from which client, and what to measure.
@@ -63,6 +68,25 @@ pub struct Job {
 pub const MODIFIERS: &[&str] = &["ctrl"];
 /// Most logical processors an affinity may name: one bit each in the job object's 64-bit mask.
 pub const MAX_AFFINITY: u32 = 64;
+
+/// Longest soak a job may ask for: the spec's 8 to 24 hours.
+pub const MAX_SOAK_MINUTES: u32 = 24 * 60;
+
+/// Checks a soak's cycles: at least two, so later cycles have a first one to match, each at
+/// least a minute (a cycle's scrolling and pictures take about half of one), and no more than
+/// [`MAX_SOAK_MINUTES`] in all. `enqueue` and the agent both refuse what fails.
+pub fn check_soak(cycles: u32, cycle_minutes: u32) -> Result<(), String> {
+    if cycles < 2 {
+        return Err(format!("a soak takes at least 2 cycles, got {cycles}"));
+    }
+    if cycle_minutes == 0 {
+        return Err("a soak cycle takes at least 1 minute".into());
+    }
+    match cycles.checked_mul(cycle_minutes) {
+        Some(total) if total <= MAX_SOAK_MINUTES => Ok(()),
+        _ => Err(format!("{cycles} cycles of {cycle_minutes} minutes run longer than {MAX_SOAK_MINUTES} minutes")),
+    }
+}
 
 /// Checks a job's `modifiers` and `affinity`; `enqueue` and the agent both refuse what fails.
 pub fn check_options(modifiers: &[String], affinity: Option<u32>) -> Result<(), String> {
@@ -109,6 +133,9 @@ pub fn parse_job(text: &str) -> Result<Job, String> {
         return Err(format!("the id `{}` may hold only letters, digits, `-`, `_` and `.`", job.id));
     }
     check_options(&job.modifiers, job.affinity)?;
+    if let JobKind::Soak { cycles, cycle_minutes, .. } = job.kind {
+        check_soak(cycles, cycle_minutes)?;
+    }
     let plan = &job.plan;
     let total = u64::from(plan.warmup_ms) + u64::from(plan.scroll_ms) + u64::from(plan.idle_ms);
     if total > MAX_RUN_MS {
@@ -159,7 +186,8 @@ mod tests {
             affinity: Some(1),
             ..sample()
         };
-        for job in [screenshot, scroll, zoom] {
+        let soak = Job { kind: JobKind::Soak { control_cli: PathBuf::from(r"C:\bench\mpdf-cli.exe"), cycles: 24, cycle_minutes: 20 }, ..sample() };
+        for job in [screenshot, scroll, zoom, soak] {
             let text = serde_json::to_string_pretty(&job).unwrap();
             let back: Job = serde_json::from_str(&text).unwrap();
             assert_eq!(back, job);
@@ -194,6 +222,14 @@ mod tests {
         let scroll = Job { kind: JobKind::Scroll { control_cli: None }, ..sample() };
         assert!(text(&scroll).contains(r#""kind":{"type":"scroll"}"#), "{}", text(&scroll));
         assert_eq!(parse_job(&text(&scroll)).unwrap(), scroll);
+        // A soak needs a first cycle and another to match it, and at most a day.
+        let soak = |cycles, cycle_minutes| Job { kind: JobKind::Soak { control_cli: PathBuf::from("cli"), cycles, cycle_minutes }, ..sample() };
+        assert!(parse_job(&text(&soak(24, 20))).is_ok());
+        assert!(parse_job(&text(&soak(72, 20))).is_ok());
+        assert!(parse_job(&text(&soak(1, 20))).unwrap_err().contains("at least 2 cycles"));
+        assert!(parse_job(&text(&soak(24, 0))).unwrap_err().contains("1 minute"));
+        assert!(parse_job(&text(&soak(73, 20))).unwrap_err().contains("longer than"));
+        assert!(parse_job(&text(&soak(u32::MAX, u32::MAX))).unwrap_err().contains("longer than"));
         let long = Job { plan: Plan { idle_ms: u32::MAX, ..Plan::default() }, ..sample() };
         assert!(parse_job(&text(&long)).unwrap_err().contains("at most"));
         assert!(parse_job("{").is_err());

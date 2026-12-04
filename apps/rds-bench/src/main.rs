@@ -40,6 +40,7 @@ mod painter_log;
 mod pdf;
 mod png_diff;
 mod schedule;
+mod soak;
 mod summary;
 // Parsers and checks of the Windows agent; built elsewhere only for their tests.
 #[cfg(any(windows, test))]
@@ -57,10 +58,14 @@ const USAGE: &str = "\
 rds-bench make-pdf  --pages N --out FILE         write the synthetic test PDF (1 to 10000 pages)
 rds-bench enqueue   --queue DIR --app NAME --exe PATH --pdf PATH --client NAME
                     [--id ID] [--env K=V]... [--arg A]... [--title TEXT]
-                    [--kind scroll|screenshot] [--control-cli PATH] [--close polite|force]
-                    [--modifiers ctrl] [--affinity N]
+                    [--kind scroll|screenshot|soak] [--control-cli PATH] [--close polite|force]
+                    [--modifiers ctrl] [--affinity N] [--cycles N --cycle-minutes M]
                                                   write a job file into the agent's queue folder
+                                                  (a soak needs --control-cli, --cycles and --cycle-minutes)
 rds-bench summarize RUN_DIR                      write RUN_DIR/summary.json from the run's files and print it
+rds-bench soak-summary RUN_DIR [--warmup-minutes N]
+                                                  verdict of a soak run (warm-up 60 minutes unless given);
+                                                  exits 1 unless flat
 rds-bench compare   RUN_DIR RUN_DIR...           spread of the key metrics; exits 1 unless repeatable
 rds-bench png-diff  A.png B.png                  largest channel difference and differing pixels
 rds-bench gfx-log   FILE                         count the graphics messages in a FreeRDP debug log
@@ -129,6 +134,7 @@ fn run(args: &[String]) -> Result<(), Failure> {
         "enqueue" => enqueue(&Options::parse(rest)?),
         "agent" => agent(rest),
         "summarize" => summarize(rest),
+        "soak-summary" => soak_summary(rest),
         "compare" => compare_runs(rest),
         "png-diff" => png_diff(rest),
         "gfx-log" => gfx_log(rest),
@@ -209,7 +215,24 @@ fn make_pdf(options: &Options) -> Result<(), Failure> {
 }
 
 fn enqueue(options: &Options) -> Result<(), Failure> {
-    options.only(&["queue", "app", "exe", "pdf", "client", "id", "env", "arg", "kind", "control-cli", "close", "title", "modifiers", "affinity"])?;
+    options.only(&[
+        "queue",
+        "app",
+        "exe",
+        "pdf",
+        "client",
+        "id",
+        "env",
+        "arg",
+        "kind",
+        "control-cli",
+        "close",
+        "title",
+        "modifiers",
+        "affinity",
+        "cycles",
+        "cycle-minutes",
+    ])?;
     let job = job_from(options)?;
     let queue = PathBuf::from(options.required("queue")?);
     let text = serde_json::to_string_pretty(&job).map_err(|e| Failure { code: 1, message: format!("job: {e}") })?;
@@ -271,11 +294,28 @@ fn job_from(options: &Options) -> Result<Job, Failure> {
 }
 
 fn kind_from(options: &Options) -> Result<JobKind, Failure> {
-    match (options.one("kind")?.unwrap_or("scroll"), options.one("control-cli")?) {
+    let kind = options.one("kind")?.unwrap_or("scroll");
+    // Only a soak has cycles; given to another kind they would be silently ignored.
+    if kind != "soak"
+        && let Some(key) = ["cycles", "cycle-minutes"].into_iter().find(|k| !options.all(k).is_empty())
+    {
+        return Err(usage(format!("`--{key}` is for `--kind soak` only")));
+    }
+    match (kind, options.one("control-cli")?) {
         ("scroll", cli) => Ok(JobKind::Scroll { control_cli: cli.map(PathBuf::from) }),
         ("screenshot", Some(cli)) => Ok(JobKind::Screenshot { control_cli: PathBuf::from(cli) }),
         ("screenshot", None) => Err(usage("`--kind screenshot` needs `--control-cli PATH` (mpdf-cli)")),
-        (other, _) => Err(usage(format!("`--kind` is `scroll` or `screenshot`, got `{other}`"))),
+        ("soak", Some(cli)) => {
+            let number = |key: &str| -> Result<u32, Failure> {
+                let text = options.required(key)?;
+                text.parse().map_err(|_| usage(format!("`--{key}` takes a whole number, got `{text}`")))
+            };
+            let (cycles, cycle_minutes) = (number("cycles")?, number("cycle-minutes")?);
+            job::check_soak(cycles, cycle_minutes).map_err(usage)?;
+            Ok(JobKind::Soak { control_cli: PathBuf::from(cli), cycles, cycle_minutes })
+        }
+        ("soak", None) => Err(usage("`--kind soak` needs `--control-cli PATH` (mpdf-cli)")),
+        (other, _) => Err(usage(format!("`--kind` is `scroll`, `screenshot` or `soak`, got `{other}`"))),
     }
 }
 
@@ -346,6 +386,52 @@ fn summarize(args: &[String]) -> Result<(), Failure> {
         return summarize_failed_run(dir, read_text(&error_path, MAX_JSON_BYTES)?.trim().to_owned());
     }
     measured_summary(dir, None)
+}
+
+/// The warm-up `soak-summary` leaves out unless told otherwise.
+const DEFAULT_WARMUP_MINUTES: u32 = 60;
+
+/// Prints the verdict of a soak run ([`soak::SoakVerdict`]) from its `soak.csv` and pictures.
+/// Fails (exit 1) when the soak is not flat or the run failed (`error.txt`), after printing it.
+fn soak_summary(args: &[String]) -> Result<(), Failure> {
+    let wanted = "RUN_DIR [--warmup-minutes N]";
+    let (dir, options) = match args.split_first() {
+        Some((dir, rest)) if !dir.starts_with("--") => (dir, Options::parse(rest)?),
+        _ => return Err(usage(format!("usage: rds-bench soak-summary {wanted}"))),
+    };
+    options.only(&["warmup-minutes"])?;
+    let warmup = match options.one("warmup-minutes")? {
+        None => DEFAULT_WARMUP_MINUTES,
+        Some(text) => text.parse().map_err(|_| usage(format!("`--warmup-minutes` takes a whole number, got `{text}`")))?,
+    };
+    let dir = Path::new(dir);
+    let real = std::fs::canonicalize(dir).map_err(|e| io_failure("cannot open", dir, &e))?;
+    if real.file_name().is_some_and(|n| n.to_string_lossy().ends_with(".partial")) {
+        return Err(Failure { code: 1, message: format!("{} is a soak still under way; judge it once it has its own name", dir.display()) });
+    }
+    let job: Job = read_json(&dir.join("job.json"))?;
+    let JobKind::Soak { cycles, .. } = job.kind else {
+        return Err(Failure { code: 1, message: format!("{} is not a soak run", dir.display()) });
+    };
+    let csv_path = dir.join("soak.csv");
+    let rows = soak::parse_soak_csv(&read_text(&csv_path, counters::MAX_CSV_BYTES)?)
+        .map_err(|e| Failure { code: 1, message: format!("{}: {e}", csv_path.display()) })?;
+    let (diffs, notes) = soak::picture_diffs(dir, cycles);
+    for note in &notes {
+        err!("rds-bench: {note}");
+    }
+    let verdict = soak::verdict(&rows, warmup, &diffs);
+    let text = serde_json::to_string_pretty(&verdict).map_err(|e| Failure { code: 1, message: format!("verdict: {e}") })?;
+    out!("{text}");
+    let error_path = dir.join("error.txt");
+    if error_path.exists() {
+        let why = read_text(&error_path, MAX_JSON_BYTES)?;
+        return Err(Failure { code: 1, message: format!("the soak failed: {}", why.trim()) });
+    }
+    if !verdict.flat {
+        return Err(Failure { code: 1, message: "the soak is not flat".into() });
+    }
+    Ok(())
 }
 
 /// The summary of the files a run recorded, marked `invalid` with the reason, if one is given.
@@ -746,6 +832,101 @@ mod tests {
         // A scroll job may name the CLI it asks for mPDF's state with.
         let checked = job(&["--control-cli", "C:/b/mpdf-cli.exe"]).unwrap();
         assert_eq!(checked.kind, JobKind::Scroll { control_cli: Some(PathBuf::from("C:/b/mpdf-cli.exe")) });
+    }
+
+    #[test]
+    fn a_soak_job_needs_its_cli_and_cycles() {
+        let base = ["--queue", "q", "--app", "a", "--exe", "e", "--pdf", "p", "--client", "c"];
+        let job = |extra: &[&str]| job_from(&Options::parse(&strings(&[&base[..], extra].concat())).unwrap());
+        let soak = job(&["--kind", "soak", "--control-cli", "C:/b/mpdf-cli.exe", "--cycles", "24", "--cycle-minutes", "20"]).unwrap();
+        assert_eq!(soak.kind, JobKind::Soak { control_cli: PathBuf::from("C:/b/mpdf-cli.exe"), cycles: 24, cycle_minutes: 20 });
+        for bad in [
+            &["--kind", "soak", "--cycles", "24", "--cycle-minutes", "20"][..],
+            &["--kind", "soak", "--control-cli", "x", "--cycle-minutes", "20"],
+            &["--kind", "soak", "--control-cli", "x", "--cycles", "24"],
+            &["--kind", "soak", "--control-cli", "x", "--cycles", "1", "--cycle-minutes", "20"],
+            &["--kind", "soak", "--control-cli", "x", "--cycles", "73", "--cycle-minutes", "20"],
+            &["--kind", "soak", "--control-cli", "x", "--cycles", "two", "--cycle-minutes", "20"],
+            // Cycles on another kind would be ignored without a word.
+            &["--cycles", "24"],
+            &["--kind", "screenshot", "--control-cli", "x", "--cycle-minutes", "20"],
+        ] {
+            assert!(matches!(job(bad), Err(Failure { code: 2, .. })), "{bad:?}");
+        }
+    }
+
+    fn write_png(path: &Path, rgba: &[u8; 16]) {
+        let file = std::fs::File::create(path).unwrap();
+        let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), 2, 2);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.write_header().unwrap().write_image_data(rgba).unwrap();
+    }
+
+    /// A soak run of three cycles with both pictures, and two hours of flat rows.
+    fn write_soak(dir: &Path) {
+        std::fs::create_dir_all(dir).unwrap();
+        let args = strings(&[
+            "--app",
+            "mpdf",
+            "--exe",
+            "e",
+            "--pdf",
+            "p",
+            "--client",
+            "mstsc",
+            "--id",
+            "s",
+            "--kind",
+            "soak",
+            "--control-cli",
+            "cli",
+            "--cycles",
+            "3",
+            "--cycle-minutes",
+            "40",
+        ]);
+        std::fs::write(dir.join("job.json"), serde_json::to_string(&job_from(&Options::parse(&args).unwrap()).unwrap()).unwrap()).unwrap();
+        let mut csv = format!("{}\n", soak::SOAK_CSV_HEADER);
+        for minute in 0..120 {
+            csv.push_str(&format!("12/04/2026 {:02}:{:02}:00.000,500,300,400,{}\n", 20 + minute / 60, minute % 60, 200 * soak::MIB));
+        }
+        std::fs::write(dir.join("soak.csv"), csv).unwrap();
+        for kind in soak::PICTURES {
+            for cycle in 1..=3 {
+                write_png(&dir.join(soak::picture_name(kind, cycle)), &[7; 16]);
+            }
+        }
+    }
+
+    #[test]
+    fn soak_summary_passes_a_flat_soak_and_fails_a_changed_picture() {
+        let root = std::env::temp_dir().join(format!("rds-bench-soak-{}", std::process::id()));
+        let dir = root.join("soak-1");
+        write_soak(&dir);
+        let at = dir.to_str().unwrap();
+        assert!(run(&strings(&["soak-summary", at, "--warmup-minutes", "60"])).is_ok());
+        assert!(run(&strings(&["soak-summary", at])).is_ok());
+        // A screen picture after a reconnect that differs fails the soak, as does a missing one.
+        write_png(&dir.join(soak::picture_name("screen", 3)), &[8; 16]);
+        assert!(matches!(run(&strings(&["soak-summary", at])), Err(Failure { code: 1, ref message }) if message.contains("not flat")));
+        write_png(&dir.join(soak::picture_name("screen", 3)), &[7; 16]);
+        std::fs::remove_file(dir.join(soak::picture_name("cycle", 2))).unwrap();
+        assert!(matches!(run(&strings(&["soak-summary", at])), Err(Failure { code: 1, .. })));
+        write_png(&dir.join(soak::picture_name("cycle", 2)), &[7; 16]);
+        // A soak that failed fails whatever its rows say.
+        std::fs::write(dir.join("error.txt"), "the app went away in cycle 2\n").unwrap();
+        assert!(matches!(run(&strings(&["soak-summary", at])), Err(Failure { code: 1, ref message }) if message.contains("went away")));
+        std::fs::remove_file(dir.join("error.txt")).unwrap();
+        for bad in [
+            &["soak-summary"][..],
+            &["soak-summary", "--warmup-minutes", "6"],
+            &["soak-summary", at, "--warmup-minutes", "x"],
+            &["soak-summary", at, "--colour", "red"],
+        ] {
+            assert!(matches!(run(&strings(bad)), Err(Failure { code: 2, .. })), "{bad:?}");
+        }
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     fn job_json() -> String {

@@ -1,0 +1,434 @@
+//! The soak job: hours of the same cycle with the app open, while the Remote Desktop session is
+//! disconnected and reconnected from outside. Each cycle turns the wheel, goes back to the first
+//! page and takes two pictures of it; a row of the app's resources is written every minute. The
+//! verdict says whether GDI and USER objects, handles and private memory stayed flat after the
+//! warm-up, and whether every cycle's pictures match the first cycle's.
+//!
+//! The Windows side is in `driver.rs`; what is here also runs where the results are read.
+
+use std::path::Path;
+#[cfg(any(windows, test))]
+use std::process::{Command, Output, Stdio};
+#[cfg(any(windows, test))]
+use std::time::{Duration, Instant};
+
+use chrono::{NaiveDateTime, TimeDelta};
+use serde::Serialize;
+
+use crate::counters::TIME_FORMAT;
+
+#[cfg(windows)]
+/// Wheel notches each cycle turns, down the document.
+pub const NOTCHES_PER_CYCLE: u32 = 300;
+#[cfg(windows)]
+/// How fast a cycle turns them.
+pub const NOTCHES_PER_SECOND: u32 = 20;
+#[cfg(windows)]
+/// How long the app gets after `Home` before its pictures are taken.
+pub const SETTLE_AFTER_HOME: Duration = Duration::from_secs(5);
+#[cfg(windows)]
+/// How often a row of `soak.csv` is written.
+pub const ROW_INTERVAL: Duration = Duration::from_secs(60);
+/// The header of `soak.csv`. Each row sums the app's processes (its job object); a value that
+/// could not be read for every process is a blank cell, which the verdict leaves out.
+pub const SOAK_CSV_HEADER: &str = "time,gdi,user,handles,private_bytes";
+#[cfg(windows)]
+/// The header of `cycles.csv`, one row per cycle: when it was planned to start and when its
+/// scrolling did (`late_s` later, after waiting for the session to be connected), the notches
+/// sent, whether the window was still maximised when the cycle began, and what went wrong.
+pub const CYCLES_CSV_HEADER: &str = "cycle,planned,scroll_start,late_s,notches,maximized_before,note";
+#[cfg(windows)]
+/// How long an external tool the agent runs (`cmd`, `wevtutil`, `tasklist`, `typeperf`,
+/// `taskkill`) may take before it is ended and the run fails with that as its error.
+pub const TOOL_TIMEOUT: Duration = Duration::from_secs(30);
+/// Bytes per MB in the verdict: MiB, as Windows counts memory.
+pub const MIB: u64 = 1024 * 1024;
+
+/// The most each measure may move after the warm-up for the soak to count as flat.
+pub const MAX_OBJECT_RANGE: u32 = 2;
+pub const MAX_HANDLES_PER_HOUR: f64 = 10.0;
+pub const MAX_PRIVATE_MB_PER_HOUR: f64 = 2.0;
+pub const MAX_PEAK_OVER_WARMUP_MB: f64 = 32.0;
+
+/// The two pictures each cycle takes: mPDF's own buffer through `ui screenshot`, and the window
+/// as the session's screen shows it, which is what proves the picture after a reconnect.
+pub const PICTURES: [&str; 2] = ["cycle", "screen"];
+
+/// The file of a cycle's picture of one kind: `cycle-3.png`, `screen-3.png`.
+pub fn picture_name(kind: &str, cycle: u32) -> String {
+    format!("{kind}-{cycle}.png")
+}
+
+/// One row of `soak.csv`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SoakRow {
+    /// Local time, typeperf's format.
+    pub time: NaiveDateTime,
+    pub gdi: Option<u32>,
+    pub user: Option<u32>,
+    pub handles: Option<u32>,
+    pub private_bytes: Option<u64>,
+}
+
+impl SoakRow {
+    /// The row as a line of `soak.csv`, without the line end.
+    #[cfg(any(windows, test))]
+    pub fn to_csv(self) -> String {
+        let cell = |v: Option<u64>| v.map_or_else(String::new, |v| v.to_string());
+        format!(
+            "{},{},{},{},{}",
+            self.time.format(TIME_FORMAT),
+            cell(self.gdi.map(u64::from)),
+            cell(self.user.map(u64::from)),
+            cell(self.handles.map(u64::from)),
+            cell(self.private_bytes)
+        )
+    }
+}
+
+/// Most rows read: four days of one a minute. `soak.csv` comes from the server.
+const MAX_ROWS: usize = 4 * 24 * 60;
+
+/// Reads `soak.csv`. A cut-off last line (the agent ended while writing it) is left out.
+pub fn parse_soak_csv(text: &str) -> Result<Vec<SoakRow>, String> {
+    let mut lines = text.lines();
+    if lines.next().map(str::trim) != Some(SOAK_CSV_HEADER) {
+        return Err(format!("the first line is not `{SOAK_CSV_HEADER}`"));
+    }
+    let complete = if text.ends_with('\n') { usize::MAX } else { text.lines().count().saturating_sub(2) };
+    let mut rows = Vec::new();
+    for (index, line) in lines.enumerate().filter(|(_, l)| !l.trim().is_empty()) {
+        if index >= complete {
+            break;
+        }
+        if rows.len() >= MAX_ROWS {
+            return Err(format!("more than {MAX_ROWS} rows"));
+        }
+        let number = index + 2;
+        let cells: Vec<&str> = line.split(',').map(str::trim).collect();
+        let [time, gdi, user, handles, private] = cells.as_slice() else {
+            return Err(format!("line {number}: expected 5 cells, got {}", cells.len()));
+        };
+        let time = NaiveDateTime::parse_from_str(time, TIME_FORMAT).map_err(|e| format!("line {number}: time `{time}`: {e}"))?;
+        let number_in = |cell: &str| -> Result<Option<u64>, String> {
+            if cell.is_empty() { Ok(None) } else { cell.parse().map(Some).map_err(|_| format!("line {number}: `{cell}` is not a count")) }
+        };
+        let small = |cell: &str| -> Result<Option<u32>, String> {
+            number_in(cell)?.map(|v| u32::try_from(v).map_err(|_| format!("line {number}: `{cell}` is too large"))).transpose()
+        };
+        rows.push(SoakRow { time, gdi: small(gdi)?, user: small(user)?, handles: small(handles)?, private_bytes: number_in(private)? });
+    }
+    Ok(rows)
+}
+
+/// What `soak-summary` prints.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct SoakVerdict {
+    /// Largest less smallest GDI objects after the warm-up.
+    pub gdi_range: u32,
+    /// The same for USER objects.
+    pub user_range: u32,
+    /// Handles gained per hour after the warm-up (least-squares slope).
+    pub handles_per_hour: f64,
+    /// Private memory gained per hour after the warm-up, MiB (least-squares slope).
+    pub private_mb_per_hour: f64,
+    /// The largest private memory after the warm-up less the largest during it, MiB.
+    pub private_peak_over_warmup_mb: f64,
+    /// Every cycle's pictures are identical to the first cycle's.
+    pub screenshots_identical: bool,
+    /// All of the limits held. Too few rows after the warm-up to tell (fewer than two with every
+    /// value) is not flat; the measures it could not work out are then 0.
+    pub flat: bool,
+}
+
+/// The verdict over `rows`, the first `warmup_minutes` (from the first row) being the warm-up,
+/// and `picture_max`: the largest channel difference of each later cycle's pictures against the
+/// first cycle's (255 for one that is missing or cannot be compared). No pictures at all is not
+/// identical.
+pub fn verdict(rows: &[SoakRow], warmup_minutes: u32, picture_max: &[u8]) -> SoakVerdict {
+    let first = rows.iter().map(|r| r.time).min();
+    let warmup_end = first.map(|t| t + TimeDelta::minutes(i64::from(warmup_minutes)));
+    // The row at the boundary belongs to both, so the warm-up always has the first row.
+    let warm: Vec<&SoakRow> = rows.iter().filter(|r| warmup_end.is_some_and(|end| r.time <= end)).collect();
+    let after: Vec<&SoakRow> = rows.iter().filter(|r| warmup_end.is_some_and(|end| r.time >= end)).collect();
+    let hours = |r: &SoakRow| first.map_or(0.0, |f| (r.time - f).as_seconds_f64() / 3600.0);
+    let range = |get: fn(&SoakRow) -> Option<u32>| {
+        let values: Vec<u32> = after.iter().filter_map(|r| get(r)).collect();
+        let span = values.iter().max().zip(values.iter().min()).map(|(max, min)| max - min);
+        (span.unwrap_or(0), values.len() >= 2)
+    };
+    let slope = |get: &dyn Fn(&SoakRow) -> Option<f64>| {
+        let points: Vec<(f64, f64)> = after.iter().filter_map(|r| Some((hours(r), get(r)?))).collect();
+        least_squares_slope(&points)
+    };
+    let mb = |bytes: u64| bytes as f64 / MIB as f64;
+    let (gdi_range, gdi_known) = range(|r| r.gdi);
+    let (user_range, user_known) = range(|r| r.user);
+    let handles = slope(&|r| r.handles.map(f64::from));
+    let private = slope(&|r| r.private_bytes.map(mb));
+    let peak = |set: &[&SoakRow]| set.iter().filter_map(|r| r.private_bytes).max();
+    let over = peak(&after).zip(peak(&warm)).map(|(after, warm)| mb(after) - mb(warm));
+    let screenshots_identical = !picture_max.is_empty() && picture_max.iter().all(|max| *max == 0);
+    let flat = gdi_known
+        && user_known
+        && gdi_range <= MAX_OBJECT_RANGE
+        && user_range <= MAX_OBJECT_RANGE
+        && handles.is_some_and(|h| h <= MAX_HANDLES_PER_HOUR)
+        && private.is_some_and(|p| p <= MAX_PRIVATE_MB_PER_HOUR)
+        && over.is_some_and(|o| o <= MAX_PEAK_OVER_WARMUP_MB)
+        && screenshots_identical;
+    SoakVerdict {
+        gdi_range,
+        user_range,
+        handles_per_hour: handles.unwrap_or(0.0),
+        private_mb_per_hour: private.unwrap_or(0.0),
+        private_peak_over_warmup_mb: over.unwrap_or(0.0),
+        screenshots_identical,
+        flat,
+    }
+}
+
+/// The least-squares slope of `points` (x, y); `None` for fewer than two distinct x values.
+fn least_squares_slope(points: &[(f64, f64)]) -> Option<f64> {
+    let points: Vec<(f64, f64)> = points.iter().copied().filter(|(x, y)| x.is_finite() && y.is_finite()).collect();
+    if points.len() < 2 {
+        return None;
+    }
+    let n = points.len() as f64;
+    let mean_x = points.iter().map(|(x, _)| x).sum::<f64>() / n;
+    let mean_y = points.iter().map(|(_, y)| y).sum::<f64>() / n;
+    let sxx: f64 = points.iter().map(|(x, _)| (x - mean_x).powi(2)).sum();
+    let sxy: f64 = points.iter().map(|(x, y)| (x - mean_x) * (y - mean_y)).sum();
+    (sxx > 0.0).then(|| sxy / sxx)
+}
+
+/// Each later cycle's pictures against the first cycle's, both kinds ([`PICTURES`]): the largest
+/// channel difference, 255 for a picture that is missing or cannot be compared, and a note for
+/// each of those.
+pub fn picture_diffs(dir: &Path, cycles: u32) -> (Vec<u8>, Vec<String>) {
+    let mut diffs = Vec::new();
+    let mut notes = Vec::new();
+    for kind in PICTURES {
+        let first = dir.join(picture_name(kind, 1));
+        for cycle in 2..=cycles {
+            let path = dir.join(picture_name(kind, cycle));
+            match crate::png_diff::compare(&first, &path) {
+                Ok(diff) => diffs.push(diff.max_channel),
+                Err(why) => {
+                    notes.push(format!("{} against {}: {why}", picture_name(kind, cycle), picture_name(kind, 1)));
+                    diffs.push(u8::MAX);
+                }
+            }
+        }
+    }
+    (diffs, notes)
+}
+
+#[cfg(any(windows, test))]
+/// Most output kept from a tool; more is read and dropped, so the tool never stalls on a full
+/// pipe.
+const MAX_TOOL_OUTPUT: u64 = 64 * 1024;
+
+#[cfg(any(windows, test))]
+/// Why a tool run by [`run_with_timeout`] gave no output.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ToolError {
+    /// It could not be started, or waiting for it failed.
+    Failed(String),
+    /// It did not finish in time and was ended.
+    TimedOut(String),
+}
+
+#[cfg(any(windows, test))]
+impl std::fmt::Display for ToolError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Failed(why) | Self::TimedOut(why) => f.write_str(why),
+        }
+    }
+}
+
+#[cfg(any(windows, test))]
+/// Runs `command` with no input and its output captured, and ends it when it has not finished
+/// within `limit`, which is then an error: a hung tool fails the run instead of stopping the
+/// agent. The output is cut at 64 KiB. A process the tool started that keeps its output open
+/// past the limit is an error too.
+pub fn run_with_timeout(command: &mut Command, limit: Duration) -> Result<Output, ToolError> {
+    let what =
+        format!("{} {}", command.get_program().to_string_lossy(), command.get_args().map(|a| a.to_string_lossy()).collect::<Vec<_>>().join(" "));
+    let what = what.trim_end().to_owned();
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| ToolError::Failed(format!("cannot run {what}: {e}")))?;
+    let readers = read_all(child.stdout.take().map(|p| Box::new(p) as Box<dyn std::io::Read + Send>))
+        .and_then(|out| Ok((out, read_all(child.stderr.take().map(|p| Box::new(p) as Box<dyn std::io::Read + Send>))?)));
+    let end_child = |child: &mut std::process::Child| {
+        let _ = child.kill();
+        let _ = child.wait();
+    };
+    let (stdout, stderr) = match readers {
+        Ok(readers) => readers,
+        Err(why) => {
+            end_child(&mut child);
+            return Err(ToolError::Failed(why));
+        }
+    };
+    let end = Instant::now() + limit;
+    let timed_out = || ToolError::TimedOut(format!("{what} did not finish within {} s and was ended", limit.as_secs()));
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() >= end => {
+                end_child(&mut child);
+                return Err(timed_out());
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+            Err(e) => {
+                end_child(&mut child);
+                return Err(ToolError::Failed(format!("{what}: {e}")));
+            }
+        }
+    };
+    let collect = |rx: std::sync::mpsc::Receiver<Vec<u8>>| rx.recv_timeout(end.saturating_duration_since(Instant::now())).map_err(|_| timed_out());
+    Ok(Output { status, stdout: collect(stdout)?, stderr: collect(stderr)? })
+}
+
+#[cfg(any(windows, test))]
+/// Reads a pipe to its end on its own thread, keeping the first [`MAX_TOOL_OUTPUT`] bytes; the
+/// result arrives on the channel. A refused thread is an error, not a panic.
+fn read_all(pipe: Option<Box<dyn std::io::Read + Send>>) -> Result<std::sync::mpsc::Receiver<Vec<u8>>, String> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("tool output".into())
+        .spawn(move || {
+            use std::io::Read as _;
+            let mut bytes = Vec::new();
+            if let Some(mut pipe) = pipe {
+                let _ = (&mut pipe).take(MAX_TOOL_OUTPUT).read_to_end(&mut bytes);
+                let _ = std::io::copy(&mut pipe, &mut std::io::sink());
+            }
+            let _ = tx.send(bytes);
+        })
+        .map_err(|e| format!("cannot start a tool output thread: {e}"))?;
+    Ok(rx)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::{NaiveDateTime, TimeDelta};
+
+    fn start() -> NaiveDateTime {
+        NaiveDateTime::parse_from_str("12/04/2026 20:00:00.000", crate::counters::TIME_FORMAT).unwrap()
+    }
+
+    /// Eight hours of rows a minute apart; `private(minute)` gives the private bytes. GDI wobbles
+    /// by one object, as it does when a menu opens and closes.
+    fn rows(private: impl Fn(u32) -> u64) -> Vec<SoakRow> {
+        (0..8 * 60)
+            .map(|minute| SoakRow {
+                time: start() + TimeDelta::minutes(i64::from(minute)),
+                gdi: Some(500 + minute % 2),
+                user: Some(300),
+                handles: Some(400),
+                private_bytes: Some(private(minute)),
+            })
+            .collect()
+    }
+
+    /// Grows by 50 MiB in the first hour (warm-up), then stays.
+    fn rows_flat() -> Vec<SoakRow> {
+        rows(|minute| (200 + u64::from(minute.min(60)) * 50 / 60) * MIB)
+    }
+
+    fn rows_with_private_growth_mb_per_hour(mb: f64) -> Vec<SoakRow> {
+        rows(|minute| 200 * MIB + (f64::from(minute) / 60.0 * mb * MIB as f64) as u64)
+    }
+
+    #[test]
+    fn a_flat_soak_passes_and_a_leak_fails() {
+        assert!(verdict(&rows_flat(), 60, &[0, 0, 0]).flat);
+        let leaking = rows_with_private_growth_mb_per_hour(5.0);
+        let v = verdict(&leaking, 60, &[0, 0, 0]);
+        assert!(!v.flat && v.private_mb_per_hour > 4.9);
+        assert!(!verdict(&rows_flat(), 60, &[0, 3, 0]).screenshots_identical);
+    }
+
+    #[test]
+    fn handles_or_objects_that_grow_fail_and_too_few_rows_prove_nothing() {
+        let mut growing = rows_flat();
+        for (minute, row) in growing.iter_mut().enumerate() {
+            row.handles = Some(400 + u32::try_from(minute).unwrap() / 4); // 15 an hour
+        }
+        let v = verdict(&growing, 60, &[0]);
+        assert!(!v.flat && v.handles_per_hour > 14.0, "{v:?}");
+        let mut gdi = rows_flat();
+        gdi.last_mut().unwrap().gdi = Some(510);
+        assert_eq!(verdict(&gdi, 60, &[0]).gdi_range, 10);
+        assert!(!verdict(&gdi, 60, &[0]).flat);
+        // A jump after the warm-up that then stays is a slope of almost nothing but a new peak.
+        let mut jump = rows_flat();
+        for row in jump.iter_mut().skip(7 * 60) {
+            row.private_bytes = Some(300 * MIB);
+        }
+        let v = verdict(&jump, 60, &[0]);
+        assert!(!v.flat && v.private_peak_over_warmup_mb > 49.0, "{v:?}");
+        // Blank cells are left out, not read as 0.
+        let mut blanks = rows_flat();
+        for row in blanks.iter_mut().step_by(3) {
+            row.gdi = None;
+            row.private_bytes = None;
+        }
+        assert!(verdict(&blanks, 60, &[0]).flat);
+        // Nothing after the warm-up, or no pictures, is not flat.
+        assert!(!verdict(&rows_flat(), 8 * 60, &[0]).flat);
+        assert!(!verdict(&[], 60, &[0]).flat);
+        assert!(!verdict(&rows_flat(), 60, &[]).flat);
+    }
+
+    #[test]
+    fn soak_rows_round_trip_and_a_cut_off_last_line_is_left_out() {
+        let rows = rows_flat();
+        let mut csv = format!("{SOAK_CSV_HEADER}\n");
+        for row in &rows {
+            csv.push_str(&row.to_csv());
+            csv.push('\n');
+        }
+        assert_eq!(parse_soak_csv(&csv).unwrap(), rows);
+        let blank = SoakRow { gdi: None, private_bytes: None, ..rows[0] };
+        assert_eq!(parse_soak_csv(&format!("{SOAK_CSV_HEADER}\n{}\n", blank.to_csv())).unwrap(), [blank]);
+        // The agent may have been ended while writing the last row.
+        assert_eq!(parse_soak_csv(&format!("{csv}12/04/2026 04:00:00.000,50")).unwrap(), rows);
+        assert!(parse_soak_csv("time,gdi\n").is_err());
+        assert!(parse_soak_csv(&format!("{SOAK_CSV_HEADER}\nx,1,2,3,4\n")).unwrap_err().contains("line 2"));
+        assert!(parse_soak_csv(&format!("{SOAK_CSV_HEADER}\n12/04/2026 20:00:00.000,-1,2,3,4\n")).is_err());
+        assert!(parse_soak_csv(&format!("{SOAK_CSV_HEADER}\n12/04/2026 20:00:00.000,99999999999,2,3,4\n")).unwrap_err().contains("too large"));
+    }
+
+    #[test]
+    fn a_tool_that_finishes_gives_its_output() {
+        let mut echo = std::process::Command::new("sh");
+        echo.args(["-c", "echo hello; echo oops >&2; exit 3"]);
+        let output = run_with_timeout(&mut echo, std::time::Duration::from_secs(10)).unwrap();
+        assert_eq!((output.stdout.as_slice(), output.stderr.as_slice(), output.status.code()), (&b"hello\n"[..], &b"oops\n"[..], Some(3)));
+        assert!(
+            run_with_timeout(&mut std::process::Command::new("/nonexistent/tool"), std::time::Duration::from_secs(1))
+                .unwrap_err()
+                .to_string()
+                .contains("cannot run")
+        );
+    }
+
+    #[test]
+    fn a_tool_that_never_returns_times_out() {
+        let started = std::time::Instant::now();
+        let mut sleeping = std::process::Command::new("sleep");
+        sleeping.arg("30");
+        let why = run_with_timeout(&mut sleeping, std::time::Duration::from_secs(1)).unwrap_err();
+        assert!(matches!(&why, ToolError::TimedOut(text) if text.contains("within 1 s")), "{why}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    }
+}
