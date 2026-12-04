@@ -272,6 +272,13 @@ the run's id and fingerprint. `rds-bench compare RUN_DIR RUN_DIR...` says whethe
 agree within 10 %, and refuses invalid runs, a run given twice (by path or by run id), a run
 without `run.json`, and runs whose fingerprints differ, naming the fields.
 
+**What the server sends.** Connected with FreeRDP at `/log-level:TRACE`, `rds-bench gfx-log
+FILE` counts the graphics messages in the client's log: copies within the screen
+(`SurfaceToSurface`, how a scroll can arrive without new pixels), new bitmaps (`WireToSurface1`,
+and `WireToSurface2` for progressive tiles), solid fills and cache hits. It reads the `Recv…Pdu`
+lines of a FreeRDP built with rdpgfx debugging and the `gdi_…` lines every FreeRDP 3 build writes
+at that level; SurfaceToCache shows only in the former.
+
 ## Preferences
 
 The PrintCraft-to-PdfCraft migration runs first. macOS, Windows and portable copies keep their
