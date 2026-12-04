@@ -63,9 +63,18 @@ pub fn scroll(job: &Job, out: &Path) -> Result<(), String> {
     write_identity(job, out)?;
     refuse_running(job)?;
     let log_start = mpdf_log_len(job);
+    // With mPDF's CLI, mPDF gets a control file (in a private folder, as for a screenshot job)
+    // and is asked for its state before the first notch and after the run.
+    let JobKind::Scroll { control_cli } = &job.kind else {
+        return Err("a scroll job runs only as a scroll job".into());
+    };
+    let private = control_cli.as_ref().map(|_| PrivateDir::create(&job.id)).transpose()?;
+    let control = private.as_ref().map(|dir| dir.0.join("control.json"));
+    let extra: Vec<String> = control.iter().flat_map(|c| ["--control".to_owned(), c.as_os_str().to_string_lossy().into_owned()]).collect();
     let launched = Instant::now();
-    let app = launch(job, &[])?;
-    let result = scroll_app(job, out, &clock, &app, launched);
+    let app = launch(job, &extra)?;
+    let checked = control_cli.as_deref().zip(control.as_deref());
+    let result = scroll_app(job, out, &clock, &app, launched, checked);
     let closed = close(job, &app);
     copy_mpdf_log(job, out, log_start);
     result.and(closed)
@@ -145,12 +154,15 @@ fn write_identity(job: &Job, out: &Path) -> Result<(), String> {
             host: machine_host()?,
             session: tags.session_name.clone(),
             screen: tags.screen,
+            modifiers: job.modifiers.clone(),
+            affinity: job.affinity,
         },
     };
     write_json(&out.join(identity::RUN_FILE), &run)
 }
 
-fn screenshot_app(job: &Job, out: &Path, cli: &Path, control: &Path, app: &App) -> Result<(), String> {
+/// Waits for mPDF to write its control file.
+fn wait_control_file(control: &Path, app: &App) -> Result<(), String> {
     let deadline = Instant::now() + WINDOW_TIMEOUT;
     while !control.is_file() {
         if Instant::now() >= deadline {
@@ -161,6 +173,19 @@ fn screenshot_app(job: &Job, out: &Path, cli: &Path, control: &Path, app: &App) 
         }
         std::thread::sleep(Duration::from_millis(200));
     }
+    Ok(())
+}
+
+/// Asks mPDF for its state through `mpdf-cli ui state`, keeps what it printed in the run folder
+/// as `file`, and reads the page, zoom and open dialog from it.
+fn ui_state(cli: &Path, control: &Path, out: &Path, file: &str) -> Result<tags::UiState, String> {
+    let state = run_cli(cli, &["ui", "--control", &control.as_os_str().to_string_lossy(), "state"])?;
+    write_file(&out.join(file), state.as_bytes())?;
+    tags::parse_ui_state(&state)
+}
+
+fn screenshot_app(job: &Job, out: &Path, cli: &Path, control: &Path, app: &App) -> Result<(), String> {
+    wait_control_file(control, app)?;
     let (hwnd, _) = find_window(job, app)?;
     maximize(&hwnd);
     // The same settling time a scroll run gives the app before its first notch.
@@ -234,7 +259,11 @@ fn run_cli(cli: &Path, args: &[&str]) -> Result<String, String> {
     Ok(lossy(&stdout))
 }
 
-fn scroll_app(job: &Job, out: &Path, clock: &Clock, app: &App, launched: Instant) -> Result<(), String> {
+/// `checked` is mPDF's CLI and control file, for a run that asks mPDF for its state.
+fn scroll_app(job: &Job, out: &Path, clock: &Clock, app: &App, launched: Instant, checked: Option<(&Path, &Path)>) -> Result<(), String> {
+    if let Some((_, control)) = checked {
+        wait_control_file(control, app)?;
+    }
     let (hwnd, pid) = find_window(job, app)?;
     maximize(&hwnd);
     let rect = hwnd.GetWindowRect().map_err(|e| format!("GetWindowRect: {e}"))?;
@@ -264,6 +293,18 @@ fn scroll_app(job: &Job, out: &Path, clock: &Clock, app: &App, launched: Instant
     }
     std::thread::sleep(FOCUS_SETTLE);
     tags::app_has_focus(focused_window(&hwnd))?;
+    // The click may have landed on a link and opened mPDF's prompt inside its own window, where
+    // the window checks below cannot see it: mPDF says so itself.
+    let before = match checked {
+        Some((cli, control)) => {
+            let before = ui_state(cli, control, out, "state-before.json")?;
+            if let Some(title) = &before.modal {
+                return Err(format!("modal: {title}"));
+            }
+            Some(before)
+        }
+        None => None,
+    };
 
     // A refused thread fails the run here; the caller then closes the app.
     let readings = JobSampler::start(app, *clock)?;
@@ -282,6 +323,7 @@ fn scroll_app(job: &Job, out: &Path, clock: &Clock, app: &App, launched: Instant
     let anchor = (Instant::now(), SystemTime::now());
     let wall = |at: Instant| clock.local(system_at(anchor, at));
 
+    let ctrl = job.modifiers.iter().any(|m| m == "ctrl");
     let mut wheel = String::from("notch,planned,actual,late_ms\n");
     let mut stopped = None;
     for (index, offset) in offsets.iter().enumerate() {
@@ -304,7 +346,7 @@ fn scroll_app(job: &Job, out: &Path, clock: &Clock, app: &App, launched: Instant
             stopped = Some((Instant::now(), format!("stopped before notch {index} of {}: {why}", offsets.len())));
             break;
         }
-        send(w::HwKbMouse::Mouse(w::MOUSEINPUT { mouseData: NOTCH.cast_unsigned(), dwFlags: co::MOUSEEVENTF::WHEEL, ..Default::default() }))?;
+        send_notch(ctrl)?;
         let actual = Instant::now();
         let late = actual.saturating_duration_since(planned).as_secs_f64() * 1000.0;
         wheel.push_str(&format!("{index},{},{},{late:.1}\n", fmt(wall(planned)), fmt(wall(actual))));
@@ -339,7 +381,16 @@ fn scroll_app(job: &Job, out: &Path, clock: &Clock, app: &App, launched: Instant
     typeperf.finish(Duration::from_secs(TYPEPERF_SPARE_SAMPLES + 15))?;
     let header = std::fs::read(out.join("counters.csv")).map_err(|e| format!("typeperf wrote no counters.csv: {e}"))?;
     let header = String::from_utf8_lossy(header.split(|b| *b == b'\n').next().unwrap_or_default()).into_owned();
-    crate::counters::english_counters(&header)
+    crate::counters::english_counters(&header)?;
+    // Asked once the idle phase is over, so the request is not measured. A prompt opened during
+    // the run is still open, and the page is where the last notch left it.
+    if let (Some((cli, control)), Some(before)) = (checked, before) {
+        let after = ui_state(cli, control, out, "state-after.json")?;
+        if let Some(why) = tags::progress_verdict(&before, &after) {
+            return Err(why);
+        }
+    }
+    Ok(())
 }
 
 /// The top-level window under the cursor, against the measured window. A child window there may
@@ -372,6 +423,24 @@ fn fmt(time: NaiveDateTime) -> String {
 
 fn send(input: w::HwKbMouse) -> Result<(), String> {
     w::SendInput(&[input]).map(|_| ()).map_err(|e| format!("SendInput: {e} (is the agent running in an unlocked session?)"))
+}
+
+/// One wheel notch down; with `ctrl`, Ctrl is pressed before it and released after it in the
+/// same `SendInput` call, which Windows inserts into the input stream without other input in
+/// between, so Ctrl is never left down.
+fn send_notch(ctrl: bool) -> Result<(), String> {
+    let key = |flags| w::HwKbMouse::Kb(w::KEYBDINPUT { wVk: co::VK::CONTROL, dwFlags: flags, ..Default::default() });
+    let wheel = w::HwKbMouse::Mouse(w::MOUSEINPUT { mouseData: NOTCH.cast_unsigned(), dwFlags: co::MOUSEEVENTF::WHEEL, ..Default::default() });
+    let inputs = if ctrl { vec![key(co::KEYEVENTF::NoValue), wheel, key(co::KEYEVENTF::KEYUP)] } else { vec![wheel] };
+    let sent = w::SendInput(&inputs).map_err(|e| format!("SendInput: {e} (is the agent running in an unlocked session?)"))?;
+    if usize::try_from(sent).ok() != Some(inputs.len()) {
+        // Blocked part way (by a window of higher integrity): Ctrl must not stay down.
+        if ctrl {
+            let _ = w::SendInput(&[key(co::KEYEVENTF::KEYUP)]);
+        }
+        return Err(format!("SendInput inserted {sent} of {} inputs", inputs.len()));
+    }
+    Ok(())
 }
 
 fn screen() -> (i32, i32) {
@@ -526,6 +595,14 @@ fn job_error(what: &str, e: win32job::JobError) -> String {
 /// everything it starts (std cannot start a process suspended and resume it).
 fn launch(job: &Job, extra: &[String]) -> Result<App, String> {
     let object = win32job::Job::create().map_err(|e| job_error("cannot create a job object", e))?;
+    // Set before any process is in the job, so every one of them runs only on these processors.
+    if let Some(count) = job.affinity {
+        let limited = object.query_extended_limit_info().and_then(|mut info| {
+            info.limit_affinity(tags::affinity_mask(count));
+            object.set_extended_limit_info(&info)
+        });
+        limited.map_err(|e| job_error(&format!("cannot limit the run's job object to {count} processors (does the machine have that many?)"), e))?;
+    }
     let me = std::env::current_exe().map_err(|e| format!("cannot find rds-bench itself to start the app: {e}"))?;
     let mut starter = Command::new(me)
         .arg("launch")

@@ -198,7 +198,7 @@ leaves the session running but without a client, so measure only while connected
 
 **A job.** `rds-bench enqueue --queue C:\bench\queue --app NAME --exe PATH --pdf PATH --client
 NAME [--arg A]... [--env K=V]... [--id ID] [--kind scroll|screenshot]
-[--control-cli PATH] [--close polite|force] [--title TEXT]` writes `<id>.json` into the queue, and refuses an id
+[--control-cli PATH] [--close polite|force] [--title TEXT] [--modifiers ctrl] [--affinity N]` writes `<id>.json` into the queue, and refuses an id
 that is already queued or taken by the agent. The agent refuses a job file not named `<id>.json`. `--arg` goes before
 the PDF path. The agent looks at the queue every 2 s, moves the job to `queue/running/` and, when
 it ends, to `queue/done/`. A job file that does not read, or whose id already has a run folder,
@@ -237,6 +237,19 @@ processes, and only they, are ended. rds-bench reads Windows' English
 counter names, so it measures only on an English Windows installation; a run elsewhere fails
 with that reason.
 
+`--modifiers ctrl` holds Ctrl down around each notch, in the same `SendInput` call, so the run
+zooms instead of scrolling; no other key is accepted. `--affinity N` limits the run's job object
+to the first N logical processors (1 to 64), from before the app starts, for one-processor runs;
+a machine with fewer processors refuses it. Both are part of the fingerprint, so such runs do not
+compare with plain ones.
+
+A scroll job with `--control-cli mpdf-cli.exe` (mPDF only) starts mPDF with `--control`, as a
+screenshot job does, and saves `ui state` after the focusing click (`state-before.json`) and
+after the idle phase (`state-after.json`). A dialog or prompt inside mPDF's window (a link's
+confirmation opened by the click, a script's question), which the window checks cannot see,
+makes the run invalid (`modal: <title>`, from `ui state`'s `modal`), and so does a run whose
+active page and zoom did not change (`no progress: …`).
+
 A screenshot job (`--kind screenshot --control-cli mpdf-cli.exe`, mPDF only) starts mPDF with
 `--control` (its control file, which holds the token, in a folder of its own under the agent's
 temporary folder, removed after the run, never in the run folder), waits the warm-up and until `ui state` shows the job's PDF open and active (30 s at
@@ -255,6 +268,7 @@ most), and saves that state and `ui screenshot`; each call gets 60 s.
 | `phases.json` | start and end of the scroll and idle phases |
 | `mpdf.log` | what mPDF wrote to its diagnostics log during the run, for mPDF jobs: from the Desktop, or where mPDF puts it when the Desktop cannot be written |
 | `state.json`, `screen.png` | screenshot jobs |
+| `state-before.json`, `state-after.json` | scroll jobs with `--control-cli` |
 | `error.txt` | why a run failed |
 
 The folder is called `<id>.partial` while the run is under way and gets its name once the app is

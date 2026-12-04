@@ -48,6 +48,12 @@ pub struct Fingerprint {
     /// The session's window station (`rdp-tcp#1`) and screen size.
     pub session: Option<String>,
     pub screen: [i32; 2],
+    /// Keys held around each notch (`ctrl`: a zoom run) and the processors the app may use.
+    /// Left out when not set, so runs from before these options keep their fingerprint.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub modifiers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub affinity: Option<u32>,
 }
 
 // The agent hashes and reads the codec; elsewhere these are built only for their tests.
@@ -164,6 +170,8 @@ mod tests {
             host: "0123456789abcdef".into(),
             session: Some("rdp-tcp#1".into()),
             screen: [1920, 1080],
+            modifiers: vec![],
+            affinity: None,
         }
     }
 
@@ -181,6 +189,10 @@ mod tests {
         other.screen = [1280, 720];
         let mixed = check_group(&[run("a", fingerprint()), run("b", other)]).unwrap_err();
         assert!(mixed.contains("env, screen differ"), "{mixed}");
+        // A zoom run on one processor measures another setup than a scroll run on all of them.
+        let limited = Fingerprint { modifiers: vec!["ctrl".into()], affinity: Some(1), ..fingerprint() };
+        let mixed = check_group(&[run("a", fingerprint()), run("b", limited)]).unwrap_err();
+        assert!(mixed.contains("affinity, modifiers differ"), "{mixed}");
     }
 
     #[test]

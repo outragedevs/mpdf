@@ -421,6 +421,32 @@ impl PdfCraftApp {
             || self.pending_remote_link.is_some()
     }
 
+    /// The dialog or prompt that holds the window's input, by its English title (a dialog by its
+    /// kind), for `ui.state`'s `modal`: whatever [`Self::modal_open`] counts, and the full-screen
+    /// question. An agent turning the wheel learns from it that its input went to the prompt.
+    pub(crate) fn modal_title(&self) -> Option<String> {
+        let title = if self.script_pending.as_ref().is_some_and(|pending| pending.has_prompt()) {
+            "Script prompt"
+        } else if let Some(dialog) = self.dialog {
+            return Some(format!("{dialog:?}"));
+        } else if self.close_request.is_some() {
+            "Save changes?"
+        } else if self.password_prompt.is_some() {
+            "Password required"
+        } else if self.unlock_prompt.is_some() {
+            "Unlock"
+        } else if let Some(link) = &self.pending_link {
+            if link.url.get(..7).is_some_and(|s| s.eq_ignore_ascii_case("mailto:")) { "Write this email?" } else { "Open this web page?" }
+        } else if self.pending_remote_link.is_some() {
+            "Open this local PDF?"
+        } else if self.pending_full_screen.is_some() {
+            "Open in Full Screen mode?"
+        } else {
+            return None;
+        };
+        Some(title.to_owned())
+    }
+
     /// Show `msg` in the toast now, in place of whatever it showed. Script messages still waiting
     /// show after it.
     /// Whether pages draw their edge shadows and the viewport its edge fades: the preference,

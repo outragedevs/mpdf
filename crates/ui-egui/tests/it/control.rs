@@ -1550,3 +1550,23 @@ fn control_wheel_scrolls_the_page_view_and_rejects_bad_parameters() {
     }
     assert!(!h.state().session.get(h.state().views[0].id).unwrap().dirty);
 }
+
+/// `ui.state` names the dialog or prompt that holds the window's input, so a measuring agent can
+/// tell that its wheel steps went to a prompt and not the document.
+#[test]
+fn ui_state_names_an_open_modal_dialog() {
+    let (mut h, c) = harness();
+    assert_eq!(ok(&mut h, &c, "ui.state", json!({}))["modal"], Value::Null);
+    ok(&mut h, &c, "ui.command", json!({"id": "page.insert_blank"}));
+    assert_eq!(ok(&mut h, &c, "ui.quit", json!({}))["needs_confirmation"], true);
+    assert_eq!(ok(&mut h, &c, "ui.state", json!({}))["modal"], "Save changes?");
+    ok(&mut h, &c, "ui.click", json!({"label": "Cancel"}));
+    assert_eq!(ok(&mut h, &c, "ui.state", json!({}))["modal"], Value::Null);
+    // A link's confirmation, as a click on a link in the page opens it.
+    h.state_mut().pending_link =
+        Some(pdfcraft_ui_egui::PendingLink { url: "https://example.invalid/".into(), origin: pdfcraft_ui_egui::LinkOrigin::Link });
+    assert_eq!(ok(&mut h, &c, "ui.state", json!({}))["modal"], "Open this web page?");
+    h.state_mut().pending_link =
+        Some(pdfcraft_ui_egui::PendingLink { url: "mailto:a@example.invalid".into(), origin: pdfcraft_ui_egui::LinkOrigin::Link });
+    assert_eq!(ok(&mut h, &c, "ui.state", json!({}))["modal"], "Write this email?");
+}

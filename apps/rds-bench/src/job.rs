@@ -11,8 +11,14 @@ use crate::schedule::Plan;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum JobKind {
-    /// Turn the wheel over the page by the plan and record the counters.
-    Scroll,
+    /// Turn the wheel over the page by the plan and record the counters. With `control_cli`
+    /// (mPDF's CLI), mPDF is started with a control file and asked for its state before the
+    /// first notch and after the run: a run whose page and zoom did not move, or during which
+    /// a dialog or prompt held the window, is invalid.
+    Scroll {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        control_cli: Option<PathBuf>,
+    },
     /// Take a screenshot through mPDF's control channel with this CLI.
     Screenshot { control_cli: PathBuf },
 }
@@ -43,6 +49,30 @@ pub struct Job {
     /// name. A PDF that asks to show its document title gets that title in mPDF's window.
     #[serde(default)]
     pub title: Option<String>,
+    /// Keys held down around each wheel notch: `ctrl` turns a scroll run into a zoom run. No
+    /// other key is accepted ([`MODIFIERS`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub modifiers: Vec<String>,
+    /// How many logical processors the app's job object may use, from processor 0 (1 to
+    /// [`MAX_AFFINITY`]); without it, all of them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub affinity: Option<u32>,
+}
+
+/// The keys a job may hold down around its notches.
+pub const MODIFIERS: &[&str] = &["ctrl"];
+/// Most logical processors an affinity may name: one bit each in the job object's 64-bit mask.
+pub const MAX_AFFINITY: u32 = 64;
+
+/// Checks a job's `modifiers` and `affinity`; `enqueue` and the agent both refuse what fails.
+pub fn check_options(modifiers: &[String], affinity: Option<u32>) -> Result<(), String> {
+    if let Some(bad) = modifiers.iter().find(|m| !MODIFIERS.contains(&m.as_str())) {
+        return Err(format!("the modifier `{bad}` is not one a job may hold; only {}", MODIFIERS.join(", ")));
+    }
+    match affinity {
+        Some(n) if !(1..=MAX_AFFINITY).contains(&n) => Err(format!("the affinity names {n} processors; it takes 1 to {MAX_AFFINITY}")),
+        _ => Ok(()),
+    }
 }
 
 impl Job {
@@ -78,6 +108,7 @@ pub fn parse_job(text: &str) -> Result<Job, String> {
     if !valid_id(&job.id) {
         return Err(format!("the id `{}` may hold only letters, digits, `-`, `_` and `.`", job.id));
     }
+    check_options(&job.modifiers, job.affinity)?;
     let plan = &job.plan;
     let total = u64::from(plan.warmup_ms) + u64::from(plan.scroll_ms) + u64::from(plan.idle_ms);
     if total > MAX_RUN_MS {
@@ -87,7 +118,7 @@ pub fn parse_job(text: &str) -> Result<Job, String> {
         return Err(format!("the plan sends {} notches a second; at most {MAX_NOTCHES_PER_SECOND}", plan.notches_per_second));
     }
     // A scroll job with no notch would record idle and call it scrolling.
-    if job.kind == JobKind::Scroll && crate::schedule::wheel_offsets(plan).is_empty() {
+    if matches!(job.kind, JobKind::Scroll { .. }) && crate::schedule::wheel_offsets(plan).is_empty() {
         return Err(format!(
             "the plan sends no wheel notch ({} a second for {} ms); a scroll job needs at least one",
             plan.notches_per_second, plan.scroll_ms
@@ -113,14 +144,22 @@ mod tests {
             kind: JobKind::Screenshot { control_cli: PathBuf::from(r"C:\bench\mpdf-cli.exe") },
             force_close: false,
             title: None,
+            modifiers: Vec::new(),
+            affinity: None,
         }
     }
 
     #[test]
     fn a_job_round_trips_through_its_file() {
         let screenshot = sample();
-        let scroll = Job { kind: JobKind::Scroll, ..sample() };
-        for job in [screenshot, scroll] {
+        let scroll = Job { kind: JobKind::Scroll { control_cli: None }, ..sample() };
+        let zoom = Job {
+            kind: JobKind::Scroll { control_cli: Some(PathBuf::from(r"C:\bench\mpdf-cli.exe")) },
+            modifiers: vec!["ctrl".into()],
+            affinity: Some(1),
+            ..sample()
+        };
+        for job in [screenshot, scroll, zoom] {
             let text = serde_json::to_string_pretty(&job).unwrap();
             let back: Job = serde_json::from_str(&text).unwrap();
             assert_eq!(back, job);
@@ -138,12 +177,23 @@ mod tests {
         assert!(parse_job(&text(&Job { id: "x.partial".into(), ..sample() })).is_err());
         let fast = Job { plan: Plan { notches_per_second: u32::MAX, ..Plan::default() }, ..sample() };
         assert!(parse_job(&text(&fast)).unwrap_err().contains("notches a second"));
-        let silent = Job { kind: JobKind::Scroll, plan: Plan { notches_per_second: 0, ..Plan::default() }, ..sample() };
+        let silent = Job { kind: JobKind::Scroll { control_cli: None }, plan: Plan { notches_per_second: 0, ..Plan::default() }, ..sample() };
         assert!(parse_job(&serde_json::to_string(&silent).unwrap()).unwrap_err().contains("no wheel notch"));
-        let short = Job { kind: JobKind::Scroll, plan: Plan { scroll_ms: 10, ..Plan::default() }, ..sample() };
+        let short = Job { kind: JobKind::Scroll { control_cli: None }, plan: Plan { scroll_ms: 10, ..Plan::default() }, ..sample() };
         assert!(parse_job(&serde_json::to_string(&short).unwrap()).is_err());
         let at_cap = Job { plan: Plan { notches_per_second: MAX_NOTCHES_PER_SECOND, ..Plan::default() }, ..sample() };
         assert!(parse_job(&text(&at_cap)).is_ok());
+        // Job files are not trusted: the options enqueue checks are checked again here.
+        assert!(parse_job(&text(&Job { modifiers: vec!["alt".into()], ..sample() })).unwrap_err().contains("ctrl"));
+        assert!(parse_job(&text(&Job { affinity: Some(0), ..sample() })).unwrap_err().contains("1 to 64"));
+        assert!(parse_job(&text(&Job { affinity: Some(65), ..sample() })).unwrap_err().contains("1 to 64"));
+        assert!(parse_job(&text(&Job { modifiers: vec!["ctrl".into()], affinity: Some(1), ..sample() })).is_ok());
+        // A job without these options is written as before them, and such a file still reads.
+        let old = text(&sample());
+        assert!(!old.contains("modifiers") && !old.contains("affinity"), "{old}");
+        let scroll = Job { kind: JobKind::Scroll { control_cli: None }, ..sample() };
+        assert!(text(&scroll).contains(r#""kind":{"type":"scroll"}"#), "{}", text(&scroll));
+        assert_eq!(parse_job(&text(&scroll)).unwrap(), scroll);
         let long = Job { plan: Plan { idle_ms: u32::MAX, ..Plan::default() }, ..sample() };
         assert!(parse_job(&text(&long)).unwrap_err().contains("at most"));
         assert!(parse_job("{").is_err());

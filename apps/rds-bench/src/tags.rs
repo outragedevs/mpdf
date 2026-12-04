@@ -85,6 +85,56 @@ pub fn document_ready(state: &str, pdf: &str) -> Result<(), String> {
     }
 }
 
+/// What a scroll run reads from `mpdf-cli ui state` before its first notch and after its last:
+/// the active page (1-based) and zoom, and the dialog or prompt holding the window, if any.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UiState {
+    pub page: Option<u64>,
+    pub zoom_percent: Option<f64>,
+    pub modal: Option<String>,
+}
+
+/// Reads [`UiState`] from what `ui state` printed. An mPDF whose state has no `modal` field
+/// cannot say whether a prompt took the wheel, so it is refused rather than read as "none".
+pub fn parse_ui_state(text: &str) -> Result<UiState, String> {
+    let state: serde_json::Value = serde_json::from_str(text).map_err(|e| format!("`ui state` printed no state: {e}"))?;
+    let modal = match state.get("modal") {
+        Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(title)) => Some(title.clone()),
+        _ => return Err("`ui state` has no `modal` field (an mPDF older than this rds-bench?)".to_owned()),
+    };
+    let active = state.get("active");
+    let page = active.and_then(|a| a.get("page")).and_then(serde_json::Value::as_u64);
+    let zoom_percent = active.and_then(|a| a.get("zoom_percent")).and_then(serde_json::Value::as_f64);
+    Ok(UiState { page, zoom_percent, modal })
+}
+
+/// Why a scroll run did not measure scrolling, from mPDF's state before the first notch and
+/// after the last: a dialog or prompt held the window (the notches went to it), or neither the
+/// page nor the zoom moved (the notches went nowhere). `None` for a run that moved.
+pub fn progress_verdict(before: &UiState, after: &UiState) -> Option<String> {
+    if let Some(title) = before.modal.as_ref().or(after.modal.as_ref()) {
+        return Some(format!("modal: {title}"));
+    }
+    let (Some(from), Some(to)) = (before.page, after.page) else {
+        return Some("no progress: no document is active".to_owned());
+    };
+    let zoomed = matches!((before.zoom_percent, after.zoom_percent), (Some(a), Some(b)) if a != b);
+    if from != to || zoomed {
+        return None;
+    }
+    Some(match after.zoom_percent {
+        Some(zoom) => format!("no progress: page {to} before and after, at {zoom} %"),
+        None => format!("no progress: page {to} before and after"),
+    })
+}
+
+/// The affinity mask of the first `count` logical processors: `count` low bits set, all of them
+/// from 64 on.
+pub fn affinity_mask(count: u32) -> usize {
+    1usize.checked_shl(count).map_or(usize::MAX, |bit| bit - 1)
+}
+
 /// The name a refused job file `name` is archived under in `done`: its own, or with
 /// `.refused-N` added when that (or its note, `<name>.error.txt`) is `taken` by an earlier job.
 pub fn archive_name(name: &str, taken: impl Fn(&str) -> bool) -> Option<String> {
@@ -199,6 +249,42 @@ pub fn local_offset(local: NaiveDateTime, utc: NaiveDateTime) -> TimeDelta {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn state(page: u64, modal: Option<&str>) -> UiState {
+        UiState { page: Some(page), zoom_percent: None, modal: modal.map(str::to_owned) }
+    }
+
+    #[test]
+    fn a_run_whose_page_did_not_move_or_that_shows_a_dialog_is_invalid() {
+        assert_eq!(progress_verdict(&state(1, None), &state(1, None)), Some("no progress: page 1 before and after".into()));
+        assert_eq!(progress_verdict(&state(1, None), &state(37, Some("Open link?"))), Some("modal: Open link?".into()));
+        assert_eq!(progress_verdict(&state(1, None), &state(37, None)), None);
+        // A prompt already open before the first notch took the wheel from the start.
+        assert_eq!(progress_verdict(&state(1, Some("Save changes?")), &state(37, None)), Some("modal: Save changes?".into()));
+        // A zoom series moves the zoom, not necessarily the page.
+        let zoom = |page, zoom| UiState { page: Some(page), zoom_percent: Some(zoom), modal: None };
+        assert_eq!(progress_verdict(&zoom(1, 100.0), &zoom(1, 400.0)), None);
+        assert_eq!(progress_verdict(&zoom(1, 100.0), &zoom(1, 100.0)), Some("no progress: page 1 before and after, at 100 %".into()));
+        let none = UiState { page: None, zoom_percent: None, modal: None };
+        assert_eq!(progress_verdict(&none, &none), Some("no progress: no document is active".into()));
+    }
+
+    #[test]
+    fn an_affinity_names_the_first_processors() {
+        assert_eq!(affinity_mask(1), 0b1);
+        assert_eq!(affinity_mask(4), 0b1111);
+        assert_eq!(affinity_mask(64), usize::MAX);
+    }
+
+    #[test]
+    fn ui_state_is_read_from_what_mpdf_cli_printed() {
+        let text = r#"{"active": {"page": 3, "zoom_percent": 125.0}, "modal": "Open this web page?", "documents": []}"#;
+        assert_eq!(parse_ui_state(text).unwrap(), UiState { page: Some(3), zoom_percent: Some(125.0), modal: Some("Open this web page?".into()) });
+        assert_eq!(parse_ui_state(r#"{"active": null, "modal": null}"#).unwrap(), UiState { page: None, zoom_percent: None, modal: None });
+        // An mPDF without the `modal` field cannot say whether a prompt is open.
+        assert!(parse_ui_state(r#"{"active": {"page": 1}}"#).unwrap_err().contains("modal"));
+        assert!(parse_ui_state("not json").is_err());
+    }
 
     #[test]
     fn the_os_build_is_read_from_ver() {

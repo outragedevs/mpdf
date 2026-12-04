@@ -173,6 +173,8 @@ impl Host for crate::PdfCraftApp {
             "progress": self.progress_notice.as_ref().map(|p| json!({ "label": p.label, "fraction": p.fraction })),
             "password_prompt": self.password_prompt.is_some(),
             "close_prompt": self.close_request.is_some(),
+            // The dialog or prompt holding the window's input, by its title, or null.
+            "modal": self.modal_title(),
         })
     }
 
@@ -222,5 +224,21 @@ mod tests {
         assert_ne!(app.capture_epoch(), before);
         app.pending_link = None;
         assert_eq!(app.capture_epoch(), before);
+    }
+
+    /// Every dialog or prompt that holds the window is named in `ui.state`, so a measuring agent
+    /// whose wheel steps went to one can tell.
+    #[test]
+    fn every_modal_prompt_has_a_title() {
+        let mut app = crate::PdfCraftApp::new();
+        assert_eq!(app.modal_title(), None);
+        app.dialog = Some(crate::Dialog::About);
+        assert_eq!(app.modal_title().as_deref(), Some("About"));
+        assert!(app.modal_open());
+        app.dialog = None;
+        app.unlock_prompt =
+            Some(crate::UnlockPrompt { doc: pdfcraft_engine::DocId(1), name: "a.pdf".into(), input: String::new(), error: None, then: None });
+        assert_eq!(app.modal_title().as_deref(), Some("Unlock"));
+        assert!(app.modal_open());
     }
 }

@@ -148,7 +148,7 @@ fn partial(id: &str) -> String {
 fn run_job(job: &Job, out: &Path) -> Result<(), String> {
     std::fs::create_dir_all(out).map_err(|e| format!("cannot create {}: {e}", out.display()))?;
     match job.kind {
-        JobKind::Scroll => driver::scroll(job, out),
+        JobKind::Scroll { .. } => driver::scroll(job, out),
         JobKind::Screenshot { .. } => driver::screenshot(job, out),
     }
 }

@@ -58,6 +58,7 @@ rds-bench make-pdf  --pages N --out FILE         write the synthetic test PDF (1
 rds-bench enqueue   --queue DIR --app NAME --exe PATH --pdf PATH --client NAME
                     [--id ID] [--env K=V]... [--arg A]... [--title TEXT]
                     [--kind scroll|screenshot] [--control-cli PATH] [--close polite|force]
+                    [--modifiers ctrl] [--affinity N]
                                                   write a job file into the agent's queue folder
 rds-bench summarize RUN_DIR                      write RUN_DIR/summary.json from the run's files and print it
 rds-bench compare   RUN_DIR RUN_DIR...           spread of the key metrics; exits 1 unless repeatable
@@ -208,7 +209,7 @@ fn make_pdf(options: &Options) -> Result<(), Failure> {
 }
 
 fn enqueue(options: &Options) -> Result<(), Failure> {
-    options.only(&["queue", "app", "exe", "pdf", "client", "id", "env", "arg", "kind", "control-cli", "close", "title"])?;
+    options.only(&["queue", "app", "exe", "pdf", "client", "id", "env", "arg", "kind", "control-cli", "close", "title", "modifiers", "affinity"])?;
     let job = job_from(options)?;
     let queue = PathBuf::from(options.required("queue")?);
     let text = serde_json::to_string_pretty(&job).map_err(|e| Failure { code: 1, message: format!("job: {e}") })?;
@@ -240,6 +241,14 @@ fn job_from(options: &Options) -> Result<Job, Failure> {
         };
         env.insert(key.to_owned(), value.to_owned());
     }
+    let modifiers = options.all("modifiers").to_vec();
+    let affinity = match options.one("affinity")? {
+        None => None,
+        Some(text) => Some(
+            text.parse::<u32>().map_err(|_| usage(format!("`--affinity` takes a number of processors, 1 to {}, got `{text}`", job::MAX_AFFINITY)))?,
+        ),
+    };
+    job::check_options(&modifiers, affinity).map_err(usage)?;
     Ok(Job {
         id,
         app,
@@ -256,13 +265,14 @@ fn job_from(options: &Options) -> Result<Job, Failure> {
             Some(other) => return Err(usage(format!("`--close` takes `polite` or `force`, got `{other}`"))),
         },
         title: options.one("title")?.map(str::to_owned),
+        modifiers,
+        affinity,
     })
 }
 
 fn kind_from(options: &Options) -> Result<JobKind, Failure> {
     match (options.one("kind")?.unwrap_or("scroll"), options.one("control-cli")?) {
-        ("scroll", None) => Ok(JobKind::Scroll),
-        ("scroll", Some(_)) => Err(usage("`--control-cli` belongs to `--kind screenshot`")),
+        ("scroll", cli) => Ok(JobKind::Scroll { control_cli: cli.map(PathBuf::from) }),
         ("screenshot", Some(cli)) => Ok(JobKind::Screenshot { control_cli: PathBuf::from(cli) }),
         ("screenshot", None) => Err(usage("`--kind screenshot` needs `--control-cli PATH` (mpdf-cli)")),
         (other, _) => Err(usage(format!("`--kind` is `scroll` or `screenshot`, got `{other}`"))),
@@ -721,6 +731,23 @@ mod tests {
         assert!(matches!(job(&["--close", "now"]), Err(Failure { code: 2, .. })));
     }
 
+    #[test]
+    fn only_ctrl_and_one_to_sixty_four_processors_are_accepted() {
+        let base = ["--queue", "q", "--app", "a", "--exe", "e", "--pdf", "p", "--client", "c"];
+        let job = |extra: &[&str]| job_from(&Options::parse(&strings(&[&base[..], extra].concat())).unwrap());
+        assert!(job(&["--modifiers", "ctrl", "--affinity", "1"]).is_ok());
+        for bad in [&["--modifiers", "alt"][..], &["--affinity", "0"], &["--affinity", "65"]] {
+            assert!(job(bad).is_err(), "{bad:?}");
+        }
+        let limited = job(&["--modifiers", "ctrl", "--affinity", "64"]).unwrap();
+        assert_eq!((limited.modifiers, limited.affinity), (vec!["ctrl".to_owned()], Some(64)));
+        let plain = job(&[]).unwrap();
+        assert_eq!((plain.modifiers, plain.affinity), (Vec::<String>::new(), None));
+        // A scroll job may name the CLI it asks for mPDF's state with.
+        let checked = job(&["--control-cli", "C:/b/mpdf-cli.exe"]).unwrap();
+        assert_eq!(checked.kind, JobKind::Scroll { control_cli: Some(PathBuf::from("C:/b/mpdf-cli.exe")) });
+    }
+
     fn job_json() -> String {
         let args = strings(&["--app", "mpdf", "--exe", "e", "--pdf", "p", "--client", "mstsc", "--id", "x"]);
         serde_json::to_string(&job_from(&Options::parse(&args).unwrap()).unwrap()).unwrap()
@@ -742,6 +769,8 @@ mod tests {
             host: "0123456789abcdef".into(),
             session: Some("rdp-tcp#0".into()),
             screen: [1920, 1080],
+            modifiers: vec![],
+            affinity: None,
         };
         change(&mut fingerprint);
         let run = identity::RunIdentity { run_id: run_id.into(), fingerprint };
