@@ -303,10 +303,12 @@ fn the_cpu_painter_matches_wgpu_within_antialiasing() {
     for scene in [ImageScene::Gallery, ImageScene::PageScales, ImageScene::PageView] {
         let (cpu, gpu) = pictures(scene);
         let d = compare(&cpu, &gpu);
+        // Measured on lavapipe: mean at most 0.09, nothing over 48, flat at most 1. The limits
+        // leave about twice that, and fail a page texture sampled a quarter texel off (mean 0.4).
         // Printed so a passing run still shows how close the painters are.
         println!("{scene:?} ({}×{} pixels): {d:?}", gpu.width(), gpu.height());
-        assert!(d.mean_abs <= 1.5, "{scene:?}: {d:?}");
-        assert!(d.over_48 <= 0.015, "{scene:?}: {d:?}");
-        assert!(d.flat_max <= 2, "{scene:?}: {d:?}");
+        assert!(d.mean_abs <= 0.2, "{scene:?}: {d:?}");
+        assert!(d.over_48 <= 0.001, "{scene:?}: {d:?}");
+        assert!(d.flat_max <= 1, "{scene:?}: {d:?}");
     }
 }
