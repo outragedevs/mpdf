@@ -29,6 +29,21 @@ pub mod names {
 /// Largest typeperf CSV `summarize` reads; a 40 s run with every process is a few megabytes.
 pub const MAX_CSV_BYTES: u64 = 64 * 1024 * 1024;
 
+/// What a run needs to know about counter names: they are English. Windows names its counters in
+/// the system's language, and `counters.txt` and the summary use the English names, so on a
+/// German server, for instance, typeperf finds none or the summary none of what it reads.
+pub const ENGLISH_COUNTERS: &str = "rds-bench reads Windows' English counter names; on a Windows installed in another language the counters have other names, so measure on an English installation";
+
+/// Checks typeperf's header line for the English Process and RemoteFX counters.
+pub fn english_counters(header: &str) -> Result<(), String> {
+    let has = |object: &str, counter: &str| header.contains(&format!("\\{object}(")) && header.contains(&format!(")\\{counter}\""));
+    if has(names::PROCESS, names::PROCESSOR_TIME) && has(names::REMOTEFX_GRAPHICS, names::OUTPUT_FPS) {
+        Ok(())
+    } else {
+        Err(format!("counters.csv lacks the Process and RemoteFX Graphics counters by their English names. {ENGLISH_COUNTERS}"))
+    }
+}
+
 /// Most counter columns accepted, so a hostile header cannot make every row allocate without end.
 const MAX_COLUMNS: usize = 100_000;
 
@@ -156,6 +171,14 @@ pub(crate) fn split_csv_line(line: &str) -> Result<Vec<String>, String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn counter_names_must_be_english() {
+        let english = "\"(PDH-CSV 4.0)\",\"\\\\H\\Process(mpdf)\\% Processor Time\",\"\\\\H\\RemoteFX Graphics(RDP-Tcp 1)\\Output Frames/Second\"";
+        assert!(super::english_counters(english).is_ok());
+        let german = "\"(PDH-CSV 4.0)\",\"\\\\H\\Prozess(mpdf)\\Prozessorzeit (%)\"";
+        assert!(super::english_counters(german).unwrap_err().contains("English"));
+    }
+
     use super::*;
 
     const CSV: &str = "\"(PDH-CSV 4.0) (W. Europe Standard Time)(-60)\",\"\\\\BENCH\\Process(mpdf)\\% Processor Time\",\"\\\\BENCH\\RemoteFX Graphics(RDP-Tcp 0)\\Output Frames/Second\"\r\n\

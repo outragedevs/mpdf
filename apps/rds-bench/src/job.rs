@@ -36,6 +36,11 @@ pub struct Job {
     pub client: String,
     pub plan: Plan,
     pub kind: JobKind,
+    /// Whether the agent may end the app by force when it does not close when asked (it may be
+    /// asking to save). Only for throwaway documents; without it the app is left open and the
+    /// run fails.
+    #[serde(default)]
+    pub force_close: bool,
 }
 
 impl Job {
@@ -94,6 +99,7 @@ mod tests {
             client: "mstsc".into(),
             plan: Plan::default(),
             kind: JobKind::Screenshot { control_cli: PathBuf::from(r"C:\bench\mpdf-cli.exe") },
+            force_close: false,
         }
     }
 

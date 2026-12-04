@@ -47,6 +47,26 @@ pub fn app_has_focus(focused: Option<WindowAt>) -> Result<(), String> {
     }
 }
 
+/// `root` and every process it started, and they in turn, from (pid, parent pid) pairs. A pid
+/// that Windows reused for a process younger than its "parent" could be wrongly counted; the
+/// depth is bounded so a cycle in the listing ends.
+pub fn descendants(root: u32, processes: &[(u32, u32)]) -> Vec<u32> {
+    let mut found = vec![root];
+    let mut next = 0;
+    while let Some(&parent) = found.get(next) {
+        next += 1;
+        if found.len() > processes.len() {
+            break;
+        }
+        for &(pid, ppid) in processes {
+            if ppid == parent && pid != parent && !found.contains(&pid) {
+                found.push(pid);
+            }
+        }
+    }
+    found
+}
+
 /// Fails when a notch went out more than `max_late_ms` after its planned time: the agent fell
 /// behind (a busy server), so the input was not the planned steady stream.
 pub fn on_schedule(index: usize, late_ms: f64, max_late_ms: f64) -> Result<(), String> {
@@ -155,6 +175,15 @@ mod tests {
         assert!(app_has_focus(window(42, false)).unwrap_err().contains("pid 42"));
         assert!(app_has_focus(window(7, false)).unwrap_err().contains("pid 7"));
         assert!(app_has_focus(None).is_err());
+    }
+
+    #[test]
+    fn descendants_follow_the_tree_and_leave_others_out() {
+        // 10 started 11, 11 started 12; 20 is unrelated; 30 and 31 name each other as parent.
+        let tree = [(10, 1), (11, 10), (12, 11), (20, 1), (30, 31), (31, 30)];
+        assert_eq!(descendants(10, &tree), [10, 11, 12]);
+        assert_eq!(descendants(99, &tree), [99]);
+        assert_eq!(descendants(30, &tree), [30, 31]);
     }
 
     #[test]

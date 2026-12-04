@@ -27,7 +27,7 @@ const WINDOW_TIMEOUT: Duration = Duration::from_secs(30);
 const TYPEPERF_LEAD: Duration = Duration::from_secs(2);
 /// Extra samples after the idle phase, for typeperf's own start-up delay.
 const TYPEPERF_SPARE_SAMPLES: u64 = 3;
-/// How long the app has to close after a polite `taskkill` before it is ended by force.
+/// How long the app has to close after a polite `taskkill`.
 const CLOSE_GRACE: Duration = Duration::from_secs(10);
 /// How often GDI and USER objects are read.
 const GDI_INTERVAL: Duration = Duration::from_secs(1);
@@ -41,6 +41,10 @@ const FOCUS_SETTLE: Duration = Duration::from_millis(500);
 /// the default 20 a second. On the test VM, with mPDF taking five of eight cores, notches went out
 /// up to about 100 ms late.
 const MAX_LATE_MS: f64 = 250.0;
+/// Longest `mpdf-cli ui` call of a screenshot job.
+const CLI_TIMEOUT: Duration = Duration::from_secs(60);
+/// Most of mPDF's log one run copies; a run writes a few hundred kilobytes.
+const MAX_LOG_BYTES: u64 = 64 * 1024 * 1024;
 /// The command lines the agent runs print a few kilobytes; more is cut, not kept.
 const MAX_COMMAND_OUTPUT: usize = 64 * 1024;
 
@@ -51,12 +55,13 @@ pub fn scroll(job: &Job, out: &Path) -> Result<(), String> {
     let clock = Clock::new();
     write_json(&out.join("tags.json"), &Tags::read(job))?;
     let before = refuse_running(job)?;
+    let log_start = mpdf_log_len(job);
     let launched = Instant::now();
     let mut app = launch(job, &[])?;
     let mut owner = None;
     let result = scroll_app(job, out, &clock, &mut app, launched, &before, &mut owner);
-    let closed = close(&mut app, owner);
-    copy_mpdf_log(job, out);
+    let closed = close(job, &mut app, owner);
+    copy_mpdf_log(job, out, log_start);
     result.and(closed)
 }
 
@@ -68,17 +73,18 @@ pub fn screenshot(job: &Job, out: &Path) -> Result<(), String> {
     };
     write_json(&out.join("job.json"), job)?;
     write_json(&out.join("tags.json"), &Tags::read(job))?;
-    let before = refuse_running(job)?;
+    refuse_running(job)?;
+    let log_start = mpdf_log_len(job);
     let control = out.join("control.json");
     let mut app = launch(job, &["--control".into(), control.as_os_str().to_string_lossy().into_owned()])?;
     let mut owner = None;
-    let result = screenshot_app(job, out, control_cli, &control, &mut app, &before, &mut owner);
-    let closed = close(&mut app, owner);
-    copy_mpdf_log(job, out);
+    let result = screenshot_app(job, out, control_cli, &control, &mut app, &mut owner);
+    let closed = close(job, &mut app, owner);
+    copy_mpdf_log(job, out, log_start);
     result.and(closed)
 }
 
-fn screenshot_app(job: &Job, out: &Path, cli: &Path, control: &Path, app: &mut Child, before: &[u32], owner: &mut Option<u32>) -> Result<(), String> {
+fn screenshot_app(job: &Job, out: &Path, cli: &Path, control: &Path, app: &mut Child, owner: &mut Option<u32>) -> Result<(), String> {
     let deadline = Instant::now() + WINDOW_TIMEOUT;
     while !control.is_file() {
         if Instant::now() >= deadline {
@@ -89,7 +95,7 @@ fn screenshot_app(job: &Job, out: &Path, cli: &Path, control: &Path, app: &mut C
         }
         std::thread::sleep(Duration::from_millis(200));
     }
-    let (hwnd, pid) = find_window(job, app, before)?;
+    let (hwnd, pid) = find_window(job, app)?;
     *owner = Some(pid);
     maximize(&hwnd);
     // The same settling time a scroll run gives the app before its first notch.
@@ -105,13 +111,49 @@ fn screenshot_app(job: &Job, out: &Path, cli: &Path, control: &Path, app: &mut C
     Ok(())
 }
 
-/// Runs `mpdf-cli` and returns what it printed; a failure carries its error output.
+/// Runs `mpdf-cli` and returns what it printed; a failure carries its error output. One that
+/// runs longer than [`CLI_TIMEOUT`] (a hung process, or the wrong program) is ended and fails,
+/// so the agent goes on to close the app and take the next job.
 fn run_cli(cli: &Path, args: &[&str]) -> Result<String, String> {
-    let output = Command::new(cli).args(args).stdin(Stdio::null()).output().map_err(|e| format!("cannot run {}: {e}", cli.display()))?;
-    if !output.status.success() {
-        return Err(format!("{} {} failed ({}): {}", cli.display(), args.join(" "), output.status, lossy(&output.stderr).trim()));
+    let what = || format!("{} {}", cli.display(), args.join(" "));
+    let mut child = Command::new(cli)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("cannot run {}: {e}", cli.display()))?;
+    // The pipes are read on their own threads, so a full pipe never stalls the process.
+    let read = |pipe: Option<Box<dyn std::io::Read + Send>>| {
+        std::thread::spawn(move || {
+            use std::io::Read as _;
+            let mut bytes = Vec::new();
+            if let Some(pipe) = pipe {
+                let _ = pipe.take(u64::try_from(MAX_COMMAND_OUTPUT).unwrap_or(u64::MAX)).read_to_end(&mut bytes);
+            }
+            bytes
+        })
+    };
+    let stdout = read(child.stdout.take().map(|p| Box::new(p) as Box<dyn std::io::Read + Send>));
+    let stderr = read(child.stderr.take().map(|p| Box::new(p) as Box<dyn std::io::Read + Send>));
+    let end = Instant::now() + CLI_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() >= end => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("{} did not finish within {} s and was ended", what(), CLI_TIMEOUT.as_secs()));
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(100)),
+            Err(e) => return Err(format!("{}: {e}", what())),
+        }
+    };
+    let (stdout, stderr) = (stdout.join().unwrap_or_default(), stderr.join().unwrap_or_default());
+    if !status.success() {
+        return Err(format!("{} failed ({status}): {}", what(), lossy(&stderr).trim()));
     }
-    Ok(lossy(&output.stdout))
+    Ok(lossy(&stdout))
 }
 
 fn scroll_app(
@@ -123,7 +165,7 @@ fn scroll_app(
     before: &[u32],
     owner: &mut Option<u32>,
 ) -> Result<(), String> {
-    let (hwnd, pid) = find_window(job, app, before)?;
+    let (hwnd, pid) = find_window(job, app)?;
     *owner = Some(pid);
     maximize(&hwnd);
     let rect = hwnd.GetWindowRect().map_err(|e| format!("GetWindowRect: {e}"))?;
@@ -206,10 +248,9 @@ fn scroll_app(
     write_json(&out.join("phases.json"), &Phases { scroll_start: wall(first_notch), scroll_end: wall(scroll_end), idle_end: wall(idle_end) })?;
     write_file(&out.join("gdi.csv"), gdi.stop().as_bytes())?;
     typeperf.finish(Duration::from_secs(TYPEPERF_SPARE_SAMPLES + 15))?;
-    if !out.join("counters.csv").is_file() {
-        return Err("typeperf wrote no counters.csv".into());
-    }
-    Ok(())
+    let header = std::fs::read(out.join("counters.csv")).map_err(|e| format!("typeperf wrote no counters.csv: {e}"))?;
+    let header = String::from_utf8_lossy(header.split(|b| *b == b'\n').next().unwrap_or_default()).into_owned();
+    crate::counters::english_counters(&header)
 }
 
 /// The top-level window under the cursor, against the measured window. A child window there may
@@ -368,11 +409,23 @@ fn launch(job: &Job, extra: &[String]) -> Result<Child, String> {
         .map_err(|e| format!("cannot start {}: {e}", job.exe.display()))
 }
 
-/// The pids whose windows count as the app's: the started process, and processes in this
-/// session named in `process_names` or after the program (a launcher may hand over to another
-/// process), except those that ran before the job (`before`).
+/// The started process and every process it started, and they in turn: the only processes whose
+/// windows the driver uses and which it closes. A name alone never makes a process the app's.
+fn launched_pids(app: &Child) -> Vec<u32> {
+    let mut tree = Vec::new();
+    if let Ok(mut snapshot) = w::HPROCESSLIST::CreateToolhelp32Snapshot(co::TH32CS::SNAPPROCESS, None) {
+        for entry in snapshot.iter_processes().flatten() {
+            tree.push((entry.th32ProcessID, entry.th32ParentProcessID));
+        }
+    }
+    tags::descendants(app.id(), &tree)
+}
+
+/// The pids whose counters count as the app's: the started process and its descendants, and
+/// processes in this session named in `process_names` or after the program (a helper started
+/// through a service), except those that ran before the job (`before`).
 fn app_pids(job: &Job, app: &Child, session: Option<u32>, before: &[u32]) -> Vec<u32> {
-    let mut pids = vec![app.id()];
+    let mut pids = launched_pids(app);
     if let Some(session) = session {
         let found = tags::named_pids(&tasks(&format!("SESSION eq {session}")), &app_names(job));
         merge(&mut pids, found.into_iter().filter(|p| !before.contains(p)).collect());
@@ -426,12 +479,12 @@ struct AppPids {
     app_pids: Vec<u32>,
 }
 
-/// The app's largest visible top-level window and the pid that owns it.
-fn find_window(job: &Job, app: &Child, before: &[u32]) -> Result<(w::HWND, u32), String> {
-    let session = own_session();
+/// The largest visible top-level window of the started process or one it started, and the pid
+/// that owns it.
+fn find_window(job: &Job, app: &Child) -> Result<(w::HWND, u32), String> {
     let deadline = Instant::now() + WINDOW_TIMEOUT;
     loop {
-        let pids = app_pids(job, app, session, before);
+        let pids = launched_pids(app);
         let mut best: Option<(w::HWND, u32, i64)> = None;
         // An error only means no window this round; the loop tries again.
         let _ = w::EnumWindows(|hwnd: w::HWND| {
@@ -457,9 +510,9 @@ fn find_window(job: &Job, app: &Child, before: &[u32]) -> Result<(w::HWND, u32),
         }
         if Instant::now() >= deadline {
             return Err(format!(
-                "no visible window of pid {} (or processes named {:?}) within {} s",
+                "no visible window of {} (pid {}) or a process it started within {} s",
+                job.exe.display(),
                 app.id(),
-                job.process_names,
                 WINDOW_TIMEOUT.as_secs()
             ));
         }
@@ -467,22 +520,26 @@ fn find_window(job: &Job, app: &Child, before: &[u32]) -> Result<(w::HWND, u32),
     }
 }
 
-/// Closes the app politely, then by force after [`CLOSE_GRACE`].
-fn close(app: &mut Child, owner: Option<u32>) -> Result<(), String> {
-    let mut pids = vec![app.id()];
-    if let Some(pid) = owner.filter(|p| *p != app.id()) {
-        pids.push(pid);
-    }
+/// Asks the started process, the processes it started and the window's owner to close, and
+/// waits [`CLOSE_GRACE`]. One still running may be asking to save: it is left open and the run
+/// fails, unless the job allows ending it by force (`--close force`, for throwaway documents).
+/// Processes the job did not start are never closed.
+fn close(job: &Job, app: &mut Child, owner: Option<u32>) -> Result<(), String> {
+    let mut pids = launched_pids(app);
+    merge(&mut pids, owner.into_iter().collect());
     for pid in &pids {
         let _ = taskkill(*pid, false);
     }
     let deadline = Instant::now() + CLOSE_GRACE;
-    let mut forced = Vec::new();
-    for pid in &pids {
-        if !wait_exit(*pid, deadline.saturating_duration_since(Instant::now())) {
-            let _ = taskkill(*pid, true);
-            forced.push(*pid);
-        }
+    let open: Vec<u32> = pids.iter().copied().filter(|pid| !wait_exit(*pid, deadline.saturating_duration_since(Instant::now()))).collect();
+    if !open.is_empty() && !job.force_close {
+        return Err(format!(
+            "the app (pids {open:?}) did not close within {} s when asked and was left open; it may be asking to save. Close it, then run the next job",
+            CLOSE_GRACE.as_secs()
+        ));
+    }
+    for pid in &open {
+        let _ = taskkill(*pid, true);
     }
     // Reaps the started process; it is gone by now unless even the forced kill failed.
     let end = Instant::now() + Duration::from_secs(5);
@@ -492,11 +549,11 @@ fn close(app: &mut Child, owner: Option<u32>) -> Result<(), String> {
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    if pids.iter().any(|p| !wait_exit(*p, Duration::ZERO)) {
-        return Err(format!("the app (pids {pids:?}) did not close, even by force"));
+    if open.iter().any(|p| !wait_exit(*p, Duration::ZERO)) {
+        return Err(format!("the app (pids {open:?}) did not close, even by force"));
     }
-    if !forced.is_empty() {
-        eprintln!("rds-bench: closed pids {forced:?} by force");
+    if !open.is_empty() {
+        eprintln!("rds-bench: closed pids {open:?} by force");
     }
     Ok(())
 }
@@ -582,7 +639,7 @@ impl Typeperf {
         loop {
             match self.0.try_wait() {
                 Ok(Some(status)) if status.success() => return Ok(()),
-                Ok(Some(status)) => return Err(format!("typeperf failed ({status})")),
+                Ok(Some(status)) => return Err(format!("typeperf failed ({status}); {}", crate::counters::ENGLISH_COUNTERS)),
                 Ok(None) if Instant::now() >= end => return Err(format!("typeperf did not finish within {} s", timeout.as_secs())),
                 Ok(None) => std::thread::sleep(Duration::from_millis(200)),
                 Err(e) => return Err(format!("typeperf: {e}")),
@@ -600,14 +657,30 @@ impl Drop for Typeperf {
     }
 }
 
-/// mPDF's diagnostics log on the Desktop, copied for its pass-time summaries.
-fn copy_mpdf_log(job: &Job, out: &Path) {
-    if !job.app.eq_ignore_ascii_case("mpdf") {
-        return;
-    }
-    let Some(profile) = std::env::var_os("USERPROFILE") else { return };
-    let log = PathBuf::from(profile).join("Desktop").join("mpdf.log");
-    if let Err(e) = std::fs::copy(&log, out.join("mpdf.log")) {
+/// mPDF's diagnostics log on the Desktop, for mPDF jobs.
+fn mpdf_log(job: &Job) -> Option<PathBuf> {
+    let profile = std::env::var_os("USERPROFILE").filter(|_| job.app.eq_ignore_ascii_case("mpdf"))?;
+    Some(PathBuf::from(profile).join("Desktop").join("mpdf.log"))
+}
+
+/// The log's length before the run; mPDF appends to it.
+fn mpdf_log_len(job: &Job) -> u64 {
+    mpdf_log(job).and_then(|log| std::fs::metadata(log).ok()).map_or(0, |m| m.len())
+}
+
+/// Copies what mPDF wrote to its log during this run (from `start` on; all of it if the log is
+/// now shorter, as after a new log was begun), for its pass-time summaries.
+fn copy_mpdf_log(job: &Job, out: &Path, start: u64) {
+    use std::io::{Read as _, Seek as _};
+    let Some(log) = mpdf_log(job) else { return };
+    let copied = std::fs::File::open(&log).and_then(|mut file| {
+        let from = if file.metadata()?.len() >= start { start } else { 0 };
+        file.seek(std::io::SeekFrom::Start(from))?;
+        let mut bytes = Vec::new();
+        file.take(MAX_LOG_BYTES).read_to_end(&mut bytes)?;
+        std::fs::write(out.join("mpdf.log"), bytes)
+    });
+    if let Err(e) = copied {
         eprintln!("rds-bench: cannot copy {}: {e}", log.display());
     }
 }

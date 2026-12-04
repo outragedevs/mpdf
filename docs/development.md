@@ -187,9 +187,10 @@ leaves the session running but without a client, so measure only while connected
 
 **A job.** `rds-bench enqueue --queue C:\bench\queue --app NAME --exe PATH --pdf PATH --client
 NAME [--process NAME]... [--arg A]... [--env K=V]... [--id ID] [--kind scroll|screenshot]
-[--control-cli PATH]` writes `<id>.json` into the queue, and refuses an id that is already
-queued. `--process` names the app's processes (without `.exe`) for the window search and the
-processes recorded at the end of the run; without it, the program's own name. `--arg` goes before
+[--control-cli PATH] [--close polite|force]` writes `<id>.json` into the queue, and refuses an id
+that is already queued. `--process` names the app's processes (without `.exe`) whose counters
+count as the app's, besides the started process and those it starts; without it, the program's
+own name. `--arg` goes before
 the PDF path. The agent looks at the queue every 2 s, moves the job to `queue/running/` and, when
 it ends, to `queue/done/`. A job file that does not read, or whose id already has a run folder,
 is refused with a note beside it in `queue/done/`.
@@ -199,7 +200,9 @@ document to that instance, and the run would measure and close it. Named helpers
 (a sync service started at logon) are left alone and not counted. Apps that reopen a document where it was
 left need an argument that sets the start (mPDF: `--page 1`), or each run starts further on.
 
-A scroll job starts the app, finds its largest visible window within 30 s, maximizes it, moves the
+A scroll job starts the app, finds the largest visible window of the started process or one it
+started within 30 s (by name alone a process is never the app's: its window is not used and it is
+not closed), maximizes it, moves the
 cursor to its centre, clicks there (Windows refuses `SetForegroundWindow` to the agent, and
 mPDF's page view scrolls with the wheel only while its window has the focus; a run whose app did
 not take the focus stops) and, after the warm-up (5 s from launch), sends 20 wheel notches a
@@ -208,10 +211,15 @@ is the top-level window under the cursor and has the focus, and that no modal di
 disables it: a first-run dialog or prompt, or one that opens mid-run, stops the run instead of
 being measured, with the reason in `error.txt`. So does a notch sent more than 250 ms after its
 planned time (a server too busy for the agent to keep the steady stream). typeperf starts after the app's window is up: it expands `\Process(*)`
-only when it starts. The app is closed with `taskkill`, by force after 10 s.
+only when it starts. At the end the app is asked to close (`taskkill` without `/f`). If it has
+not closed after 10 s it may be asking to save: it is left open and the run fails, unless the job
+says `--close force`, which only throwaway documents should. rds-bench reads Windows' English
+counter names, so it measures only on an English Windows installation; a run elsewhere fails
+with that reason.
 
 A screenshot job (`--kind screenshot --control-cli mpdf-cli.exe`, mPDF only) starts mPDF with
-`--control`, waits the warm-up, and saves `mpdf-cli ui state` and `ui screenshot`.
+`--control`, waits the warm-up, and saves `mpdf-cli ui state` and `ui screenshot`; each call
+gets 60 s.
 
 **The run folder** `runs/<id>/`:
 
@@ -224,7 +232,7 @@ A screenshot job (`--kind screenshot --control-cli mpdf-cli.exe`, mPDF only) sta
 | `gdi.csv` | the app's GDI and USER objects, once a second |
 | `wheel.csv` | each notch's planned and actual send time |
 | `phases.json` | start and end of the scroll and idle phases |
-| `mpdf.log` | mPDF's diagnostics log from the Desktop, for mPDF jobs |
+| `mpdf.log` | what mPDF wrote to its diagnostics log on the Desktop during the run, for mPDF jobs |
 | `state.json`, `screen.png` | screenshot jobs |
 | `error.txt` | why a run failed |
 
@@ -234,11 +242,12 @@ Times are the server's local time, as typeperf writes them.
 `rds-bench summarize RUN_DIR` writes and prints `summary.json` (CPU in percent of one core during
 scrolling and idle, frames sent, encoding time, dwm, input delay p95, GDI and handles; a counter
 the run lacks is `null` and named in `missing`; a run with an `error.txt` is marked `invalid`,
-also when it failed before it measured anything). The app's counters are those of the processes
+also when it failed before it measured anything or its counters were cut off). The app's counters are those of the processes
 in `pids.json`, matched by each sample's `ID Process` since Windows renumbers `name#N` instances
 (by process name for a run without it, which also counts the same app in another session), and
 the RemoteFX counters those of the session's own instance: window station `RDP-Tcp#1` is instance `RDP-Tcp 1`. `rds-bench compare
-RUN_DIR RUN_DIR...` says whether repeated runs agree within 10 %, and refuses invalid runs.
+RUN_DIR RUN_DIR...` says whether repeated runs agree within 10 %, and refuses invalid runs and a
+run given twice.
 
 ## Preferences
 

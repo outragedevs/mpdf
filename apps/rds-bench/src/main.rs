@@ -183,7 +183,7 @@ fn make_pdf(options: &Options) -> Result<(), Failure> {
 }
 
 fn enqueue(options: &Options) -> Result<(), Failure> {
-    options.only(&["queue", "app", "exe", "pdf", "client", "id", "env", "arg", "process", "kind", "control-cli"])?;
+    options.only(&["queue", "app", "exe", "pdf", "client", "id", "env", "arg", "process", "kind", "control-cli", "close"])?;
     let job = job_from(options)?;
     let queue = PathBuf::from(options.required("queue")?);
     let text = serde_json::to_string_pretty(&job).map_err(|e| Failure { code: 1, message: format!("job: {e}") })?;
@@ -226,6 +226,11 @@ fn job_from(options: &Options) -> Result<Job, Failure> {
         client: options.required("client")?.to_owned(),
         plan: Plan::default(),
         kind: kind_from(options)?,
+        force_close: match options.one("close")? {
+            None | Some("polite") => false,
+            Some("force") => true,
+            Some(other) => return Err(usage(format!("`--close` takes `polite` or `force`, got `{other}`"))),
+        },
     })
 }
 
@@ -303,24 +308,23 @@ fn summarize(args: &[String]) -> Result<(), Failure> {
         return Err(usage("usage: rds-bench summarize RUN_DIR"));
     };
     let dir = Path::new(dir);
-    // The agent leaves error.txt when a run failed or was stopped; its numbers are not used. A run
-    // that failed before it measured has no phases or counters, and is still summarised as
-    // invalid, with the reason.
+    // The agent leaves error.txt when a run failed or was stopped; its numbers are not used, and
+    // the run is summarised as invalid with that reason whatever else it left.
     let error_path = dir.join("error.txt");
-    let invalid = if error_path.exists() { Some(read_text(&error_path, MAX_JSON_BYTES)?.trim().to_owned()) } else { None };
-    let counters_path = dir.join("counters.csv");
-    if invalid.is_some() && !(dir.join("phases.json").is_file() && counters_path.is_file()) {
-        let result = summary::RunSummary {
-            invalid,
-            missing: vec!["phases.json, counters.csv: the run failed before it measured".into()],
-            ..Default::default()
-        };
-        return write_summary(dir, &result);
+    if error_path.exists() {
+        return summarize_failed_run(dir, read_text(&error_path, MAX_JSON_BYTES)?.trim().to_owned());
     }
+    measured_summary(dir, None)
+}
+
+/// The summary of the files a run recorded, marked `invalid` with the reason, if one is given.
+fn measured_summary(dir: &Path, invalid: Option<String>) -> Result<(), Failure> {
+    let counters_path = dir.join("counters.csv");
     let job: Job = read_json(&dir.join("job.json"))?;
     let phases: summary::Phases = read_json(&dir.join("phases.json"))?;
-    let samples = counters::parse_typeperf(&read_text(&counters_path, counters::MAX_CSV_BYTES)?)
-        .map_err(|e| Failure { code: 1, message: format!("{}: {e}", counters_path.display()) })?;
+    let csv = read_text(&counters_path, counters::MAX_CSV_BYTES)?;
+    let samples = counters::parse_typeperf(&csv).map_err(|e| Failure { code: 1, message: format!("{}: {e}", counters_path.display()) })?;
+    let foreign_names = counters::english_counters(csv.lines().next().unwrap_or_default()).err();
     // tags.json and gdi.csv may be absent; the summary then names them in `missing`.
     let tags_path = dir.join("tags.json");
     let (dwm_pid, name) = if tags_path.exists() {
@@ -340,8 +344,22 @@ fn summarize(args: &[String]) -> Result<(), Failure> {
         Vec::new()
     };
     let mut result = summary::summarize(&samples, &phases, &job.process_names, &session, &gdi);
+    result.missing.extend(foreign_names);
     result.invalid = invalid;
     write_summary(dir, &result)
+}
+
+/// For a run with an `error.txt`, the summary of what it recorded; when that cannot be read (a
+/// cut-off counters.csv), still a summary marked invalid with the agent's reason.
+fn summarize_failed_run(dir: &Path, why: String) -> Result<(), Failure> {
+    match measured_summary(dir, Some(why.clone())) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let result =
+                summary::RunSummary { invalid: Some(why), missing: vec![format!("the recorded files: {}", e.message)], ..Default::default() };
+            write_summary(dir, &result)
+        }
+    }
 }
 
 fn write_summary(dir: &Path, result: &summary::RunSummary) -> Result<(), Failure> {
@@ -353,6 +371,15 @@ fn write_summary(dir: &Path, result: &summary::RunSummary) -> Result<(), Failure
 
 fn compare_runs(args: &[String]) -> Result<(), Failure> {
     let dirs = positional("compare", args, "RUN_DIR RUN_DIR...", 2..=usize::MAX)?;
+    // The same run given twice would pass the gate with no spread at all.
+    let mut seen = Vec::new();
+    for d in dirs {
+        let real = std::fs::canonicalize(d).map_err(|e| io_failure("cannot open", Path::new(d), &e))?;
+        if seen.contains(&real) {
+            return Err(usage(format!("`{d}` is given more than once; compare different runs")));
+        }
+        seen.push(real);
+    }
     let runs = dirs.iter().map(|d| read_json::<summary::RunSummary>(&Path::new(d).join("summary.json"))).collect::<Result<Vec<_>, _>>()?;
     let invalid: Vec<String> = dirs.iter().zip(&runs).filter_map(|(d, r)| r.invalid.as_ref().map(|why| format!("{d}: {why}"))).collect();
     if !invalid.is_empty() {
@@ -523,6 +550,16 @@ mod tests {
     }
 
     #[test]
+    fn close_takes_polite_or_force() {
+        let base = ["--queue", "q", "--app", "a", "--exe", "e", "--pdf", "p", "--client", "c"];
+        let job = |extra: &[&str]| job_from(&Options::parse(&strings(&[&base[..], extra].concat())).unwrap());
+        assert!(!job(&[]).unwrap().force_close);
+        assert!(!job(&["--close", "polite"]).unwrap().force_close);
+        assert!(job(&["--close", "force"]).unwrap().force_close);
+        assert!(matches!(job(&["--close", "now"]), Err(Failure { code: 2, .. })));
+    }
+
+    #[test]
     fn without_process_names_the_program_itself_is_measured() {
         let job = |exe: &str| job_from(&Options::parse(&strings(&["--app", "a", "--exe", exe, "--pdf", "p", "--client", "c"])).unwrap()).unwrap();
         assert_eq!(job("C:\\Program Files\\Adobe\\Acrobat.EXE").process_names, ["Acrobat"]);
@@ -602,6 +639,11 @@ mod tests {
         std::fs::write(early.join("error.txt"), "cannot start C:/x.exe: not found\n").unwrap();
         assert!(run(&strings(&["summarize", early.to_str().unwrap()])).is_ok());
         assert_eq!(read(&early).invalid.as_deref(), Some("cannot start C:/x.exe: not found"));
+        // One stopped while typeperf wrote: a cut-off counters.csv still gives the reason.
+        std::fs::write(a.join("counters.csv"), "\"(PDH-CSV 4.0)\",\"\\\\h\\Pro").unwrap();
+        std::fs::write(a.join("error.txt"), "typeperf did not finish within 20 s\n").unwrap();
+        assert!(run(&strings(&["summarize", a.to_str().unwrap()])).is_ok());
+        assert_eq!(read(&a).invalid.as_deref(), Some("typeperf did not finish within 20 s"));
         std::fs::remove_dir_all(&root).unwrap();
     }
 
@@ -617,8 +659,12 @@ mod tests {
             dirs.push(dir.to_str().unwrap().to_owned());
         }
         let mut args = vec!["compare".to_owned()];
-        args.extend(dirs);
+        args.extend(dirs.iter().cloned());
         assert!(run(&args).is_ok());
+        // The same run twice, under two spellings, is refused rather than judged repeatable.
+        let twice = format!("{}/../a", dirs[0]);
+        let refused = run(&strings(&["compare", &dirs[0], &twice]));
+        assert!(matches!(refused, Err(Failure { code: 2, ref message }) if message.contains("more than once")), "{refused:?}");
         std::fs::remove_dir_all(&root).unwrap();
     }
 
