@@ -4,8 +4,8 @@ What scrolling a long PDF costs on a Remote Desktop Session Host, measured befor
 mPDF's renderer. Later steps compare against these numbers. They show a direction on one test
 machine; they are not acceptance numbers for the firm's servers.
 
-Measured on 2026-12-04 with `apps/rds-bench` (how it works: [development.md](../development.md),
-section on rds-bench).
+Measured on 2026-12-04 with `apps/rds-bench` at commit `1df9fb82c` of `feat/rds-bench` (how it
+works: [development.md](../development.md), section on rds-bench).
 
 ## Setup
 
@@ -15,36 +15,42 @@ section on rds-bench).
 | Session | a local user without administrator rights, 1920×1080, 32-bit colour |
 | Client | `mstsc` on the same server, connected to `127.0.0.2` (loopback), full screen; the firm uses `mstsc`. Graphics protocol 0xA0600, mode 0, H.264 (AVC) available but not in use: the server's graphics policy is the default, AVC444 is not enabled. `mstsc` itself runs in a second session reached with FreeRDP 3.15 (`/gfx:AVC444`, protocol 0xA0701); that session sent the same frame rate and encoding time as the measured one in every run |
 | Document | `rds-bench make-pdf --pages 200`: 200 synthetic pages of text, a grey band and a table |
-| Input | 20 wheel notches a second for 20 s (400 notches), after 5 s of warm-up, then 10 s idle; the driver clicks into the window first |
-| mPDF | 0.22.0, build `a71c963de-step0` (the `feat/rds-bench` head), started with `--zoom 100 --layout continuous --page 1`; `ui state` confirmed single-page continuous at 100 %. wgpu on WARP (`Microsoft Basic Render Driver`, Direct3D 12, `device_type: Cpu`), reduced effects on, 30 fps cap, 15 fps while scrolling |
+| Input | 20 wheel notches a second for 20 s (400 notches), after 5 s of warm-up, then 10 s idle; the driver clicks into the window first. All 400 notches went out in every run, at most 100 ms late with mPDF (the agent shares the busy server) and 2 ms with Acrobat |
+| mPDF | 0.22.0, build `a71c963de-step0` (the `feat/rds-bench` head when the measurement started; later commits change only the harness), started with `--zoom 100 --layout continuous --page 1`; `ui state` confirmed single-page continuous at 100 %. wgpu on WARP (`Microsoft Basic Render Driver`, Direct3D 12, `device_type: Cpu`), reduced effects on, 30 fps cap, 15 fps while scrolling |
 | Acrobat | Adobe Acrobat (64-bit) 26.003.22110, running as Reader without a licence, opened with `/A zoom=100`. Processes counted: `Acrobat`, `msedgewebview2`, `AdobeCollabSync`. Its "100 %" draws the page about 15 % wider than mPDF's (Acrobat's own screen resolution setting) |
 | Power PDF | not measurable on the VM: both trial installers (Standard and Advanced 2025.3) refuse Windows Server. The owner compares it on the real Remote Desktop server |
 
 ## Results
 
-Each row is the median of three runs; the spread is (max − min) / median of the three gated
-metrics (scroll CPU, output FPS, encoding time), and the step-0 gate is < 10 % for each.
+Each row is the median of three runs, run interleaved (mPDF default, mPDF `PDFCRAFT_SCROLL_FPS=0`,
+Acrobat, three times, 30 s apart). The spread is (max − min) / median of the three gated metrics
+(scroll CPU, output FPS, encoding time), and the step-0 gate is < 10 % for each.
 
 | App | Setting | Client / codec | OS build | Scroll CPU (% of a core) | Output FPS | Skipped FPS (server) | Encoding ms | dwm CPU (% of a core) | Input delay p95 | p95 pass ms | GDI first → last | Spread (CPU / FPS / encoding) |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
-| mPDF | default | mstsc loopback / RemoteFX, AVC not in use | 26100.1742 | 508 | 4.8 | 0 | 4 | 0 (mean 1.6) | not measured (admin-only counter) | 1.3 | 22 → 22 | 1.1 % / 3.6 % / 0 % |
-| mPDF | `PDFCRAFT_SCROLL_FPS=0` | mstsc loopback / RemoteFX, AVC not in use | 26100.1742 | 510 | 4.8 | 0 | 4 | 0 (mean 1.1) | not measured (admin-only counter) | 1.3 | 22 → 22 | 1.4 % / 1.1 % / 0 % |
-| Acrobat | default | mstsc loopback / RemoteFX, AVC not in use | 26100.1742 | 7.6 | 20.6 | 0 | 2 | 0 (mean 2.5) | not measured (admin-only counter) | — | 323 → 333 | 8.9 % / 0.5 % / 0 % |
+| mPDF | default | mstsc loopback / RemoteFX, AVC not in use | 26100.1742 | 507 | 4.8 | 0 | 4 | 0 (mean 1.2) | not measured (admin-only counter) | 1.3 | 22 → 22 | 0.9 % / 0.8 % / 0 % |
+| mPDF | `PDFCRAFT_SCROLL_FPS=0` | mstsc loopback / RemoteFX, AVC not in use | 26100.1742 | 508 | 4.7 | 0 | 4 | 0 (mean 0.9) | not measured (admin-only counter) | 1.3 | 22 → 22 | 2.3 % / 3.1 % / 0 % |
+| Acrobat | default | mstsc loopback / RemoteFX, AVC not in use | 26100.1742 | 6.2 (runs: 6.2, 1.5, 6.2) | 20.5 | 0 | 2 | 0 (mean 6.6) | not measured (admin-only counter) | — | 313 → 333 | **75 %** / 1.0 % / 0 % |
 | Power PDF | — | — | — | not measurable on the VM (installer refuses Windows Server); the owner compares on the real Remote Desktop server | | | | | | | | |
 
-`compare` says `repeatable: yes` for all three groups.
+`compare` says `repeatable: yes` for both mPDF groups and `repeatable: no` for Acrobat: its frame
+rate and encoding time repeat, its CPU does not. Acrobat's scroll CPU is a few percent of one core,
+and Windows counts a process's CPU in steps of about 1.6 % (the 15.6 ms timer tick per second), so
+one run at 1.5 % against two at 6.2 % is the whole difference; the means over the scroll phase were
+6.4, 1.6 and 8.0 %. The direction is not in doubt (mPDF uses about 80 times as much), but the
+Acrobat CPU figure itself is not repeatable to 10 % on this VM.
 
 Notes on the columns:
 
 - **Scroll CPU** is the app's processes during the scroll phase, the median of one-second
-  samples; 100 = one core busy. mPDF's 508 % is about two thirds of the VM's 8 cores: the whole
-  server was 66 % busy while mPDF scrolled, against 2–9 % with Acrobat.
-- **Idle CPU** (10 s after the last notch, not in the table): mPDF 0 %, Acrobat 3 %.
+  samples; 100 = one core busy. mPDF's 507 % is about two thirds of the VM's 8 cores: the whole
+  server was 65–68 % busy while mPDF scrolled, against 2–7 % with Acrobat.
+- **Idle CPU** (10 s after the last notch, not in the table): mPDF 0 %, Acrobat 3 % (1.5–4.5 %).
 - **Encoding ms** is RemoteFX's average encoding time, which the counter reports in whole
   milliseconds; its spread of 0 % is partly that rounding.
 - **dwm CPU** is the session's own `dwm.exe`. Its one-second samples are mostly 0 with short
   bursts, so the median is 0; next to it is the mean over the scroll phase (median of the three
-  runs). The `mstsc` client's own CPU was 2–5 % (mean) with mPDF and 1–18 % with Acrobat.
+  runs). The `mstsc` client's own CPU was 2–5 % (mean) with mPDF and 0–16 % with Acrobat.
 - **Input delay p95** is not measured: Windows lets only administrators read the *User Input
   Delay* counters, and neither the measuring user nor the measured apps were given those rights,
   since a firm user has none.
@@ -52,7 +58,8 @@ Notes on the columns:
   five-second summaries that lie inside the scroll phase (median of those). It covers the pass
   from `begin_pass` to the end of `App::ui` only: not tessellation, not painting, not presenting.
 - **GDI first → last** is the app's GDI objects at the first and last reading of the measured part.
-  Handles: mPDF 390 → 392; Acrobat (all its processes) 6644 → 7471.
+  Handles: mPDF 367 → 369; Acrobat (all its processes) about 870 → 1650, and 4295 → 5282 in the
+  first run, which counted more of its helper processes.
 
 ## What the numbers say
 
@@ -62,22 +69,29 @@ Notes on the columns:
   to draw it on the CPU. The page pictures themselves take 6–7 ms each.
 - **The 15 fps scroll cap does not bind.** At under 5 frames a second mPDF never reaches it, so
   `PDFCRAFT_SCROLL_FPS=0` measures the same as the default (within the spread).
-- **Acrobat sends four times the frames for a sixtieth of the CPU.** 20.6 frames a second at
-  7.6 % of a core, with half mPDF's encoding time per frame.
+- **Acrobat sends four times the frames for a small fraction of the CPU.** 20.5 frames a second
+  at 1.5–6 % of a core, with half mPDF's encoding time per frame.
 - mPDF receives about 5 of the 20 wheel notches a second as separate wheel steps while its frames
   take this long, so a run covers fewer pages than the same input does in Acrobat.
 
 ## Runs left out
 
-- One warm-up run of mPDF and one of Acrobat after the measuring user's logon, discarded by rule.
-- Six mPDF runs (three per setting) started without `--page 1`: mPDF reopens a document where it
-  was left, so each run began further down, and the third of each setting began at the last page
-  and scrolled nothing (`pictures: none` throughout the scroll phase). One of them also followed
-  the previous run after 5 s instead of 30 s. All six were replaced by the runs in the table.
-- Two earlier mPDF runs in which the wheel reached an unfocused window: mPDF's page view scrolls
-  with the wheel only while its window has the focus (Windows sends the wheel to the window under
-  the cursor whether or not it has the focus, and Acrobat scrolls then). The driver now clicks
-  into the window before it starts.
+- One warm-up run of mPDF and one of Acrobat after each start of the measuring agent, discarded by
+  rule.
+- Every run before the final series, measured with earlier versions of the harness (step0-…-1 to
+  -12): they were what found the harness problems below, and their numbers agree with the table
+  (mPDF 508–510 %, 4.8 fps, 4 ms; Acrobat 7.6 %, 20.6 fps, 2 ms), but the final series replaces
+  them. The last of them (-10 to -12) lacked the session's name, so their RemoteFX numbers could
+  not be tied to the measured session; the agent now asks `qwinsta` for it.
+- Six mPDF runs started without `--page 1`: mPDF reopens a document where it was left, so each run
+  began further down, and the third of each setting began at the last page and scrolled nothing
+  (`pictures: none` throughout the scroll phase).
+- Two mPDF runs in which the wheel reached an unfocused window: mPDF's page view scrolls with the
+  wheel only while its window has the focus (Windows sends the wheel to the window under the
+  cursor whether or not it has the focus, and Acrobat scrolls then). The driver now clicks into
+  the window before it starts and stops a run whose app does not take the focus.
+- Four mPDF warm-ups stopped because the driver took winit's small message window for mPDF's
+  window; it now skips tool windows.
 - Acrobat runs before its first-run prompts were settled. On this VM Acrobat asked to become the
   default PDF application in a modal dialog, opened its AI Assistant pane, offered to pin itself
   to the taskbar, and a helper (`CPInstCU.exe`) failed to start with an error box over the page.
@@ -86,5 +100,7 @@ Notes on the columns:
   notifications were switched off for the measuring user, and the helper was kept from starting.
   The driver stopped the run on the default-application dialog ("the app's window is disabled by
   one of its own dialogs").
+
+No run of the final series was dropped.
 
 Raw runs stay in the gitignored `plan/rds-runs/`.
