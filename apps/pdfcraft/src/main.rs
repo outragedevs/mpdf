@@ -43,6 +43,9 @@ mod logging;
 mod motion;
 mod reopen;
 mod single_instance;
+// The CPU painter for Remote Desktop: used on Windows, compiled on the others for its tests.
+#[cfg(any(windows, test))]
+mod soft;
 mod startup;
 #[cfg(test)]
 #[path = "windows_manifest.rs"]

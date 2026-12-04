@@ -1,0 +1,27 @@
+//! mPDF drawn on the processor, for Remote Desktop sessions without a graphics processor.
+//!
+//! On such a machine wgpu still starts: Direct3D 12 offers WARP, a software adapter. But a GPU
+//! renderer draws the whole window for every frame and presents it whole, and Remote Desktop then
+//! encodes and sends the whole window for every frame. Viewers that paint with GDI tell the system
+//! the rectangles they changed, and scroll far faster there.
+//!
+//! This renderer does what those do. Carried over by hand from upstream PdfCraft's software
+//! renderer (storytold/pdfcraft#8129); the modules here hold no platform code, so their tests run
+//! everywhere:
+//!
+//! - [`damage`] finds the parts of the window that differ from the last frame, and the one
+//!   rectangle a frame presents;
+//! - [`marks`] adds a frame's meshes to the damage tiles, the way [`raster`] draws them;
+//! - [`raster`] draws only the changed parts, on the processor, copying page tiles row by row;
+//! - [`pacing`] decides when the next frame may start, and whether a frame needs painting at all;
+//! - [`storage`] reads and writes eframe's settings file, whose own store is private to eframe.
+//!
+//! The Windows painter and the runner that own the window come on top of these.
+
+#![allow(dead_code, reason = "wired in by Task 13")]
+
+mod damage;
+mod marks;
+mod pacing;
+mod raster;
+mod storage;
