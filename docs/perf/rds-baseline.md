@@ -118,4 +118,59 @@ Notes on the columns:
 
 No run of the final series was dropped.
 
+## Step 1: texture filtering without a sampler
+
+Step 1 changes one thing: on a CPU adapter such as WARP, egui's pipeline reads the texels and
+blends them itself instead of asking a sampler to filter them, which WARP emulates at a high cost
+(egui fork `ca1117a7`; [development.md](../development.md), section on software renderers).
+
+Measured on 2026-12-04 with build `671e0756e-step1` (`feat/warp-texture-filtering`, which
+carries the harness of `feat/rds-bench` at `7a01cb70b`), under the same conditions as step 0:
+the same server, user, `mstsc` loopback client (graphics protocol 0xA0600, mode 0, AVC available
+but not in use), document, arguments and input. The step-0 build `a71c963de-step0` ran as a
+control in the same session, interleaved: one warm-up run, then six rounds (two series of three) of step 1 default,
+step 1 `PDFCRAFT_SCROLL_FPS=0`, step 0 default and step 0 `PDFCRAFT_SCROLL_FPS=0`, 30 s apart.
+
+| Build | Setting | Runs | Scroll CPU (% of a core) | Output FPS | Encoding ms | Wait for the surface (ms a painted frame) | p95 pass ms | Wheel steps a second |
+|---|---|---|---|---|---|---|---|---|
+| step 1 | default | 6 | **134** (127–141) | **10.5** (9.9–11.3) | 3.25 (3–4) | 81 | 1.4 | 10.3 |
+| step 1 | `PDFCRAFT_SCROLL_FPS=0` | 6 | **133** (123–137) | **10.7** (9.9–10.8) | 4 (3–4) | 90 | 1.3 | 10.3 |
+| step 0, same session | default | 5 | 509 (508–537) | 4.8 (4.6–4.8) | 4 (3–4) | 213 | 1.25 | 4.9 |
+| step 0, same session | `PDFCRAFT_SCROLL_FPS=0` | 5 | 503 (482–523) | 4.8 (3.8–4.8) | 4 (3–4) | 212 | 1.3 | 4.7 |
+| step 0, baseline above | default | 3 | 507 | 4.8 | 4 | about 220 | 1.3 | about 5 |
+| step 0, baseline above | `PDFCRAFT_SCROLL_FPS=0` | 3 | 508 | 4.7 | 4 | about 220 | 1.3 | about 5 |
+
+Each figure is the median of the runs, with the lowest and highest run in brackets. The wait for
+the surface and the wheel steps come from mPDF's five-second summaries in `mpdf.log` during the
+scroll phase (median per run, then median of the runs). Skipped frames, dwm CPU and idle CPU
+were 0 in every row (for dwm the median of the runs; three single runs read 0.8–1.5 %), GDI
+objects 22 → 22, and the `mstsc` client 0–5 % of a core.
+
+- **Scroll CPU falls by about three quarters** (134 % against 509 % in the same session), and
+  mPDF draws more than twice the frames (10.5 against 4.8 a second), so one frame costs about
+  an eighth of the CPU it cost before. The wait for each frame's surface, the time WARP takes to
+  draw it, falls from about 210 ms to 80–90 ms.
+- **mPDF now takes about 10 of the 20 wheel notches a second** as separate steps, against about
+  5, so the same input covers about twice the pages.
+- **The 15 fps scroll cap still does not bind**: at about 10.5 frames a second
+  `PDFCRAFT_SCROLL_FPS=0` measures the same as the default.
+- **Same picture.** A screenshot job of each build at zoom 100 (`rds-bench png-diff`): step 1
+  against step 0 differs by `max 0` (no pixel). One earlier step-0 screenshot differed from the
+  other three by 24 pixels of the page-back arrow, which was still enabled when that shot was
+  taken; that is the moment of the shot, not the drawing, and two step-0 shots differed by the
+  same 24 pixels.
+- **Repeatability.** `compare` says `repeatable: no` for every group in this session, the step-0
+  controls included. Encoding time fails in every group: the counter reports whole milliseconds
+  and this session's runs read 3 or 4 where the baseline's all read 4. Over the second three
+  rounds, scroll CPU and frame rate repeat within 10 % for both step-1 settings (CPU 4.1 % and
+  7.6 %, frames 8.2 % and 8.4 %); over all six they spread 10.5 % and 13.4 % (default) and
+  10.1 % and 8.6 % (`PDFCRAFT_SCROLL_FPS=0`). One step-0 control (`PDFCRAFT_SCROLL_FPS=0`,
+  first round) ran at 3.8 frames a second with a p95 pass of 4.9 ms, which points to load from
+  elsewhere on the shared host during that run. The change (a quarter of the CPU, more than
+  twice the frames) is many times larger than any spread.
+
+Runs left out: two step-0 control runs (default in round 5, `PDFCRAFT_SCROLL_FPS=0` in round 6)
+that the harness marked invalid because the busy server sent the last of the 400 notches after
+the scroll phase had ended (one 54 ms late). The warm-up run is discarded by rule.
+
 Raw runs stay in the gitignored `plan/rds-runs/`.
