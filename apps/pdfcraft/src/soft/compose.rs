@@ -25,6 +25,7 @@ pub(crate) struct FrameInput<'a> {
     pub clear: egui::Color32,
     /// The part of the window whose pixels moved since the last frame. Not used yet: every
     /// frame is drawn as if nothing had moved.
+    #[cfg_attr(windows, expect(dead_code, reason = "the composer doesn't move pixels yet; every frame is drawn as if nothing moved"))]
     pub scroll: Option<ScrollRegion>,
 }
 

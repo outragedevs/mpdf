@@ -124,6 +124,12 @@ fn opengl_is_the_fallback_unless_a_renderer_was_chosen() {
     for gl in ["gl", "OpenGL", "glow"] {
         assert_eq!(renderer_choice(Some(gl)), RendererChoice::Gl);
     }
+    // The CPU painter exists on Windows alone.
+    let software = if cfg!(target_os = "windows") { RendererChoice::Software } else { RendererChoice::Auto };
+    for cpu in ["software", " Soft ", "CPU"] {
+        assert_eq!(renderer_choice(Some(cpu)), software, "{cpu}");
+    }
+    assert!(!retry_with_gl(RendererChoice::Software, false));
     // Retried with OpenGL only when wgpu failed to start by default, never after the app ran.
     assert!(retry_with_gl(RendererChoice::Auto, false));
     assert!(!retry_with_gl(RendererChoice::Auto, true));

@@ -258,6 +258,10 @@ fn main() -> eframe::Result {
     let apple_events = apple_events::AppleEvents::install();
     // Set once the app is created, which is after the renderer has started.
     let started = Rc::new(Cell::new(false));
+    #[cfg(windows)]
+    if choice == RendererChoice::Software {
+        return run_in_software(launch, started, instance.as_ref());
+    }
     let first = if choice == RendererChoice::Gl { eframe::Renderer::Glow } else { eframe::Renderer::Wgpu };
     let result = eframe::run_native(
         pdfcraft_ui_egui::i18n::product_name(),
@@ -302,13 +306,66 @@ enum RendererChoice {
     Wgpu,
     /// OpenGL only (`gl`, `opengl` or `glow`): for drivers where wgpu starts but misbehaves.
     Gl,
+    /// The CPU painter (`software`, `soft` or `cpu`), on Windows only; wgpu when it can't start.
+    Software,
 }
 
 fn renderer_choice(value: Option<&str>) -> RendererChoice {
     match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
         Some("wgpu") => RendererChoice::Wgpu,
         Some("gl" | "opengl" | "glow") => RendererChoice::Gl,
+        // The painter exists on Windows alone; elsewhere the value is not recognised.
+        Some("software" | "soft" | "cpu") if cfg!(target_os = "windows") => RendererChoice::Software,
         _ => RendererChoice::Auto,
+    }
+}
+
+/// Run the window with the CPU painter, on an event loop that eframe's wgpu path takes over when
+/// the painter can't start on the window (Windows allows one event loop per process). OpenGL is
+/// not tried after that.
+#[cfg(windows)]
+fn run_in_software(launch: Launch, started: Rc<Cell<bool>>, instance: Option<&single_instance::Server>) -> eframe::Result {
+    use winit::platform::run_on_demand::EventLoopExtRunOnDemand as _;
+    let name = pdfcraft_ui_egui::i18n::product_name();
+    let mut event_loop = winit::event_loop::EventLoop::<eframe::UserEvent>::with_user_event().build()?;
+    let options = || native_options(launch.integrated, eframe::Renderer::Wgpu, launch.dithering, partial_repaint(launch.reduced_effects));
+    let eframe::NativeOptions { viewport, persistence_path, clipboard_shortcuts, .. } = options();
+    let setup = soft::runner::Setup {
+        viewport,
+        settings_file: persistence_path,
+        clipboard_shortcuts,
+        frame_interval: soft::pacing::frame_interval(soft::runner::remote_session()),
+        app_creator: app_creator(launch.clone(), Rc::clone(&started), instance),
+        window_created: set_taskbar_icon,
+        fault: soft::fault::Fault::from_process(),
+    };
+    match soft::runner::run(setup, &mut event_loop) {
+        Ok(soft::runner::Ended::Closed) => Ok(()),
+        // Already in the log.
+        Err(e) => Err(eframe::Error::AppCreation(e.into())),
+        Ok(soft::runner::Ended::Fallback { reason, app_creator }) => {
+            log::error!("the CPU painter didn't start: {reason}; drawing with wgpu");
+            let mut app = eframe::create_native(name, options(), app_creator, &event_loop);
+            event_loop.run_app_on_demand(&mut app)?;
+            // eframe logs its own error and ends the loop; an app never created means wgpu failed.
+            if started.get() {
+                Ok(())
+            } else {
+                let e = format!("wgpu didn't start either, after the CPU painter didn't start ({reason}); its error is above");
+                log::error!("{e}");
+                Err(eframe::Error::AppCreation(e.into()))
+            }
+        }
+        // The documents are kept: unsaved ones in the recovery folder, which the next start
+        // offers, and the instance's lock on it is let go.
+        Ok(soft::runner::Ended::Restart { reason, paths }) => {
+            let e = format!(
+                "the window could no longer be shown ({reason}); start mPDF again: it offers the unsaved changes, and {} saved document(s) were open",
+                paths.len()
+            );
+            log::error!("{e}");
+            Err(eframe::Error::AppCreation(e.into()))
+        }
     }
 }
 

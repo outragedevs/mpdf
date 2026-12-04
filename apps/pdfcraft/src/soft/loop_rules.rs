@@ -1,0 +1,166 @@
+//! What the CPU painter's runner does about Windows' paint requests, a frame that couldn't be
+//! presented, and saving the window, decided apart from the window so the tests run anywhere.
+
+use std::time::{Duration, Instant};
+
+use super::raster::PixelRect;
+
+/// The first wait before a failed paint is tried again; each further failure doubles it.
+const FIRST_RETRY: Duration = Duration::from_millis(50);
+
+/// The longest wait between two tries: a presenter that keeps failing is tried once a second.
+const LAST_RETRY: Duration = Duration::from_secs(1);
+
+/// How long the app gets to answer a restart request (keep its unsaved work and let its recovery
+/// folder go) before the window ends without its answer.
+pub(crate) const RESTART_WAIT: Duration = Duration::from_secs(2);
+
+/// The pause between two of the app's logic passes while it is waited for.
+pub(crate) const RESTART_POLL: Duration = Duration::from_millis(10);
+
+/// How a paint request is answered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PaintAnswer {
+    /// A frame: the app's interface pass, then drawn and presented.
+    Frame,
+    /// This part of the window copied again from the pixels presented last, without a pass.
+    Kept(PixelRect),
+    /// Nothing to show: the window has no pixels.
+    Nothing,
+}
+
+/// How a `RedrawRequested` is answered. `requested_by_us` when the runner asked for it to show a
+/// frame; `needs_whole` when the next frame must be drawn whole (the kept pixels are not the
+/// window's picture); `update` is the part of `window` Windows wants drawn again, `None` when it
+/// isn't known (winit handed the paint on later, or Windows reports no area). Windows' own requests
+/// (uncovered, restored, reconnected) are answered from the kept pixels: nothing in the window
+/// changed, so the interface is not run again. An unknown area is the whole window, since winit
+/// counts the whole window as drawn once the request was handled.
+pub(crate) fn answer_paint(requested_by_us: bool, needs_whole: bool, update: Option<PixelRect>, window: PixelRect) -> PaintAnswer {
+    if requested_by_us || needs_whole {
+        return PaintAnswer::Frame;
+    }
+    let area = update.unwrap_or(window).intersect(window);
+    if area.is_empty() { PaintAnswer::Nothing } else { PaintAnswer::Kept(area) }
+}
+
+/// How long after the `failures`-th paint that failed in a row it is tried again: 50 ms, doubling,
+/// at most a second, so a presenter that keeps failing never keeps the loop busy.
+pub(crate) fn retry_after(failures: u32) -> Duration {
+    // 50 ms doubled five times is past the last wait already; capping the doublings keeps the
+    // product far from overflowing.
+    let doublings = failures.saturating_sub(1).min(5);
+    FIRST_RETRY.saturating_mul(1 << doublings).min(LAST_RETRY)
+}
+
+/// What a failed present leads to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Recovery {
+    /// A new presenter on the same window; the next frame is drawn and presented whole.
+    Recreate,
+    /// The app is asked to get ready for a restart on the GPU path, keeping its unsaved work.
+    Restart,
+}
+
+/// What a failed present leads to: the presenter is made anew once; failing again after that
+/// (`recreated_already`) asks for a restart.
+pub(crate) fn on_present_failure(recreated_already: bool) -> Recovery {
+    if recreated_already { Recovery::Restart } else { Recovery::Recreate }
+}
+
+/// Whether the window's size and place are saved: only once it was shown. A window that never
+/// was is still at the size it was created with, which says nothing about where the user wants it.
+pub(crate) fn saves_geometry(shown: bool) -> bool {
+    shown
+}
+
+/// Whether paints wait for the retry of a failed one, due at `retry_at`: until then, Windows' own
+/// requests only add their area to what the retry presents, so they never run failing frames one
+/// after another.
+pub(crate) fn waits_for_retry(retry_at: Option<Instant>, now: Instant) -> bool {
+    retry_at.is_some_and(|at| at > now)
+}
+
+/// The log line when the session turned remote or local since it was last read; `None` when it
+/// didn't change, or isn't known.
+pub(crate) fn session_change(was_remote: Option<bool>, remote: Option<bool>) -> Option<&'static str> {
+    match (was_remote?, remote?) {
+        (false, true) => Some("session became remote"),
+        (true, false) => Some("session became local"),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use super::*;
+
+    fn ms(n: u64) -> Duration {
+        Duration::from_millis(n)
+    }
+
+    #[test]
+    fn a_system_paint_is_answered_without_an_interface_pass() {
+        let window = PixelRect::new(0, 0, 800, 600);
+        let r = PixelRect::new(0, 0, 50, 40);
+        assert_eq!(answer_paint(false, false, Some(r), window), PaintAnswer::Kept(r));
+        assert_eq!(answer_paint(true, false, Some(r), window), PaintAnswer::Frame);
+        assert_eq!(answer_paint(false, true, Some(r), window), PaintAnswer::Frame);
+        // Winit counts the whole window as drawn after the request: an unknown area is all of it.
+        assert_eq!(answer_paint(false, false, None, window), PaintAnswer::Kept(window));
+    }
+
+    #[test]
+    fn a_system_paint_presents_only_pixels_the_window_has() {
+        let window = PixelRect::new(0, 0, 800, 600);
+        assert_eq!(
+            answer_paint(false, false, Some(PixelRect::new(700, 500, 900, 700)), window),
+            PaintAnswer::Kept(PixelRect::new(700, 500, 800, 600))
+        );
+        assert_eq!(answer_paint(false, false, Some(PixelRect::new(10, 10, 10, 20)), window), PaintAnswer::Nothing, "an empty area");
+        assert_eq!(answer_paint(false, false, None, PixelRect::default()), PaintAnswer::Nothing, "a minimized window has no pixels");
+    }
+
+    #[test]
+    fn a_failed_paint_is_retried_sooner_then_later() {
+        assert_eq!(retry_after(1), ms(50));
+        assert_eq!(retry_after(2), ms(100));
+        assert_eq!(retry_after(5), ms(800));
+        assert_eq!(retry_after(6), ms(1000));
+        assert_eq!(retry_after(30), ms(1000));
+        assert_eq!(retry_after(u32::MAX), ms(1000));
+        assert_eq!(retry_after(0), ms(50), "no failure counted yet is the first wait");
+    }
+
+    #[test]
+    fn the_presenter_is_recreated_once_then_the_app_restarts() {
+        assert_eq!(on_present_failure(false), Recovery::Recreate);
+        assert_eq!(on_present_failure(true), Recovery::Restart);
+    }
+
+    #[test]
+    fn a_window_never_shown_keeps_the_saved_geometry() {
+        assert!(!saves_geometry(false));
+        assert!(saves_geometry(true));
+    }
+
+    #[test]
+    fn paints_wait_for_a_pending_retry_and_not_after_it() {
+        let now = Instant::now();
+        assert!(waits_for_retry(Some(now + ms(50)), now));
+        assert!(!waits_for_retry(Some(now), now), "due now");
+        assert!(!waits_for_retry(Some(now - ms(5)), now));
+        assert!(!waits_for_retry(None, now));
+    }
+
+    #[test]
+    fn a_session_change_is_logged_once() {
+        assert_eq!(session_change(Some(false), Some(true)), Some("session became remote"));
+        assert_eq!(session_change(Some(true), Some(false)), Some("session became local"));
+        assert_eq!(session_change(Some(true), Some(true)), None);
+        assert_eq!(session_change(None, Some(true)), None, "nothing to compare with");
+        assert_eq!(session_change(Some(true), None), None);
+    }
+}

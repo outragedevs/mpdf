@@ -16,6 +16,7 @@
 //! - [`marks`] adds a frame's meshes to the damage tiles, the way [`raster`] draws them;
 //! - [`raster`] draws only the changed parts, on the processor, copying page tiles row by row;
 //! - [`pacing`] decides when the next frame may start, and whether a frame needs painting at all;
+//! - [`loop_rules`] decides how the window answers Windows' paint requests and failed frames;
 //! - [`fault`] makes the painter fail on purpose, to try the recovery;
 //! - [`storage`] reads and writes eframe's settings file, whose own store is private to eframe;
 //! - [`stats`] sums up in the log how much the painter draws and presents.
@@ -27,17 +28,17 @@
     not(windows),
     allow(dead_code, reason = "the painter and runner that use these exist only on Windows; other systems compile them for their tests")
 )]
-// Until the runner is added nothing on Windows calls the painter, which uses the rest. `expect`
-// rather than `allow`, so the line has to go once the runner uses them.
-#![cfg_attr(windows, expect(dead_code, reason = "the Windows runner that drives the painter is not added yet"))]
 
 mod compose;
 mod damage;
-mod fault;
+pub(crate) mod fault;
+mod loop_rules;
 mod marks;
-mod pacing;
+pub(crate) mod pacing;
 #[cfg(windows)]
 mod painter;
 mod raster;
+#[cfg(windows)]
+pub(crate) mod runner;
 mod stats;
 mod storage;
