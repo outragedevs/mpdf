@@ -9,9 +9,14 @@
 
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
+mod compare;
+mod counters;
+mod gfx_log;
 mod job;
 mod pdf;
+mod png_diff;
 mod schedule;
+mod summary;
 
 use std::collections::BTreeMap;
 use std::io::Write as _;
@@ -27,7 +32,10 @@ rds-bench enqueue   --queue DIR --app NAME --exe PATH --pdf PATH --client NAME
                     [--id ID] [--env K=V]... [--arg A]... [--process NAME]...
                     [--kind scroll|screenshot] [--control-cli PATH]
                                                   write a job file into the agent's queue folder
-rds-bench summarize | compare | png-diff | gfx-log  (not available in this build yet)
+rds-bench summarize RUN_DIR                      write RUN_DIR/summary.json from the run's files and print it
+rds-bench compare   RUN_DIR RUN_DIR...           spread of the key metrics; exits 1 unless repeatable
+rds-bench png-diff  A.png B.png                  largest channel difference and differing pixels
+rds-bench gfx-log   FILE                         count the graphics messages in a FreeRDP debug log
 rds-bench agent                                   run queued jobs (Windows only)
 ";
 
@@ -39,6 +47,7 @@ pub const COUNTERS: &str = include_str!("../counters.txt");
 const MAX_PAGES: u32 = 10_000;
 
 /// A usage or I/O failure, printed as one line, with the exit code to end with.
+#[derive(Debug)]
 struct Failure {
     code: u8,
     message: String,
@@ -87,7 +96,10 @@ fn run(args: &[String]) -> Result<(), Failure> {
         "make-pdf" => make_pdf(&Options::parse(rest)?),
         "enqueue" => enqueue(&Options::parse(rest)?),
         "agent" => agent(rest),
-        "summarize" | "compare" | "png-diff" | "gfx-log" => Err(usage(format!("`{command}` is not available in this build yet"))),
+        "summarize" => summarize(rest),
+        "compare" => compare_runs(rest),
+        "png-diff" => png_diff(rest),
+        "gfx-log" => gfx_log(rest),
         other => Err(usage(format!("unknown command `{other}`\n{USAGE}"))),
     }
 }
@@ -210,6 +222,116 @@ fn kind_from(options: &Options) -> Result<JobKind, Failure> {
     }
 }
 
+/// Positional arguments only: a stray `--option` is a usage error, not a path.
+fn positional<'a>(command: &str, args: &'a [String], wanted: &str, count: std::ops::RangeInclusive<usize>) -> Result<&'a [String], Failure> {
+    if let Some(option) = args.iter().find(|a| a.starts_with("--")) {
+        return Err(usage(format!("`{command}` takes no options, got `{option}`; usage: rds-bench {command} {wanted}")));
+    }
+    if !count.contains(&args.len()) {
+        return Err(usage(format!("usage: rds-bench {command} {wanted}")));
+    }
+    Ok(args)
+}
+
+/// Reads a file of at most `limit` bytes; files from the server are not trusted to be small.
+fn read_bytes(path: &Path, limit: u64) -> Result<Vec<u8>, Failure> {
+    use std::io::Read as _;
+    let file = std::fs::File::open(path).map_err(|e| io_failure("cannot read", path, &e))?;
+    let mut bytes = Vec::new();
+    file.take(limit.saturating_add(1)).read_to_end(&mut bytes).map_err(|e| io_failure("cannot read", path, &e))?;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > limit {
+        return Err(Failure { code: 1, message: format!("{} is larger than {} MiB", path.display(), limit / (1024 * 1024)) });
+    }
+    Ok(bytes)
+}
+
+fn read_text(path: &Path, limit: u64) -> Result<String, Failure> {
+    String::from_utf8(read_bytes(path, limit)?).map_err(|_| Failure { code: 1, message: format!("{} is not UTF-8 text", path.display()) })
+}
+
+/// Small JSON files of a run (`job.json`, `phases.json`, `tags.json`, `summary.json`).
+const MAX_JSON_BYTES: u64 = 4 * 1024 * 1024;
+
+fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, Failure> {
+    let text = read_text(path, MAX_JSON_BYTES)?;
+    serde_json::from_str(&text).map_err(|e| Failure { code: 1, message: format!("{}: {e}", path.display()) })
+}
+
+/// What `summarize` reads from `tags.json`; the agent writes more, which is ignored here.
+#[derive(serde::Deserialize)]
+struct Tags {
+    session_dwm_pid: Option<u32>,
+}
+
+fn summarize(args: &[String]) -> Result<(), Failure> {
+    let [dir] = positional("summarize", args, "RUN_DIR", 1..=1)? else {
+        return Err(usage("usage: rds-bench summarize RUN_DIR"));
+    };
+    let dir = Path::new(dir);
+    let job: Job = read_json(&dir.join("job.json"))?;
+    let phases: summary::Phases = read_json(&dir.join("phases.json"))?;
+    let counters_path = dir.join("counters.csv");
+    let samples = counters::parse_typeperf(&read_text(&counters_path, counters::MAX_CSV_BYTES)?)
+        .map_err(|e| Failure { code: 1, message: format!("{}: {e}", counters_path.display()) })?;
+    // tags.json and gdi.csv may be absent; the summary then names them in `missing`.
+    let tags_path = dir.join("tags.json");
+    let session_dwm_pid = if tags_path.exists() { read_json::<Tags>(&tags_path)?.session_dwm_pid } else { None };
+    let gdi_path = dir.join("gdi.csv");
+    let gdi = if gdi_path.exists() {
+        summary::parse_gdi_csv(&read_text(&gdi_path, counters::MAX_CSV_BYTES)?)
+            .map_err(|e| Failure { code: 1, message: format!("{}: {e}", gdi_path.display()) })?
+    } else {
+        Vec::new()
+    };
+    let result = summary::summarize(&samples, &phases, &job.process_names, session_dwm_pid, &gdi);
+    let text = serde_json::to_string_pretty(&result).map_err(|e| Failure { code: 1, message: format!("summary: {e}") })?;
+    write_atomically(&dir.join("summary.json"), text.as_bytes())?;
+    println!("{text}");
+    Ok(())
+}
+
+fn compare_runs(args: &[String]) -> Result<(), Failure> {
+    let dirs = positional("compare", args, "RUN_DIR RUN_DIR...", 2..=usize::MAX)?;
+    let runs = dirs.iter().map(|d| read_json::<summary::RunSummary>(&Path::new(d).join("summary.json"))).collect::<Result<Vec<_>, _>>()?;
+    let verdicts = compare::repeatable(&runs);
+    for v in &verdicts {
+        let spread = v.spread.map_or_else(|| "n/a (missing in a run)".to_owned(), |s| format!("{:.1} %", s * 100.0));
+        println!("{}: spread {spread}, {}", v.metric, if v.ok { "ok" } else { "too wide" });
+    }
+    let ok = verdicts.iter().all(|v| v.ok);
+    println!("repeatable: {}", if ok { "yes" } else { "no" });
+    if ok {
+        Ok(())
+    } else {
+        Err(Failure {
+            code: 1,
+            message: format!("the runs are not repeatable: every metric must spread by less than {:.0} %", compare::MAX_SPREAD * 100.0),
+        })
+    }
+}
+
+fn png_diff(args: &[String]) -> Result<(), Failure> {
+    let [a, b] = positional("png-diff", args, "A.png B.png", 2..=2)? else {
+        return Err(usage("usage: rds-bench png-diff A.png B.png"));
+    };
+    let diff = png_diff::compare(Path::new(a), Path::new(b)).map_err(|message| Failure { code: 1, message })?;
+    println!("max {}, {} pixels differ", diff.max_channel, diff.pixels_differing);
+    Ok(())
+}
+
+fn gfx_log(args: &[String]) -> Result<(), Failure> {
+    let [file] = positional("gfx-log", args, "FILE", 1..=1)? else {
+        return Err(usage("usage: rds-bench gfx-log FILE"));
+    };
+    let path = Path::new(file);
+    // A debug log may hold bytes from the server that are not UTF-8; they cannot name a PDU.
+    let bytes = read_bytes(path, gfx_log::MAX_LOG_BYTES)?;
+    for (name, n) in gfx_log::count(&String::from_utf8_lossy(&bytes)) {
+        println!("{name}: {n}");
+    }
+    Ok(())
+}
+
 /// Writes a temporary file beside `path`, then renames it over `path`, so the agent polling the
 /// queue never reads a half-written job.
 fn write_atomically(path: &Path, bytes: &[u8]) -> Result<(), Failure> {
@@ -286,9 +408,90 @@ mod tests {
             &["enqueue", "--queue", "q", "--app", "a", "--exe", "e", "--pdf", "p", "--client", "c", "--id", "../x"],
             &["enqueue", "--queue", "q", "--app", "a", "--exe", "e", "--pdf", "p", "--client", "c", "--kind", "screenshot"],
             &["summarize"],
+            &["summarize", "a", "b"],
+            &["compare", "only-one"],
+            &["png-diff", "--out", "x"],
+            &["gfx-log"],
         ] {
             assert!(matches!(run(&strings(args)), Err(Failure { code: 2, .. })), "{args:?}");
         }
+    }
+
+    fn job_json(process: &str) -> String {
+        let args = strings(&["--app", "mpdf", "--exe", "e", "--pdf", "p", "--client", "mstsc", "--id", "x", "--process", process]);
+        serde_json::to_string(&job_from(&Options::parse(&args).unwrap()).unwrap()).unwrap()
+    }
+
+    /// A run folder with five seconds of counters: scroll 1..3, idle 3..5.
+    fn write_run(dir: &Path, cpu: f64) {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join("job.json"), job_json("mpdf")).unwrap();
+        std::fs::write(
+            dir.join("phases.json"),
+            r#"{"scroll_start":"12/04/2026 14:00:01.000","scroll_end":"12/04/2026 14:00:03.000","idle_end":"12/04/2026 14:00:05.000"}"#,
+        )
+        .unwrap();
+        std::fs::write(dir.join("tags.json"), r#"{"os_build":"10.0.26100.4652","session_dwm_pid":900}"#).unwrap();
+        let mut csv = String::from(
+            "\"(PDH-CSV 4.0) (UTC)(0)\",\"\\\\B\\Process(mpdf)\\% Processor Time\",\"\\\\B\\RemoteFX Graphics(RDP-Tcp 0)\\Output Frames/Second\",\"\\\\B\\RemoteFX Graphics(RDP-Tcp 0)\\Average Encoding Time\"\r\n",
+        );
+        for s in 0..5 {
+            csv.push_str(&format!("\"12/04/2026 14:00:0{s}.000\",\"{cpu}\",\"30\",\" \"\r\n"));
+        }
+        std::fs::write(dir.join("counters.csv"), csv).unwrap();
+        std::fs::write(dir.join("gdi.csv"), "time,gdi,user\n12/04/2026 14:00:01.000,120,40\n12/04/2026 14:00:04.000,121,40\n").unwrap();
+    }
+
+    #[test]
+    fn summarize_writes_a_summary_and_compare_judges_the_runs() {
+        let root = std::env::temp_dir().join(format!("rds-bench-summarize-{}", std::process::id()));
+        let (a, b) = (root.join("a"), root.join("b"));
+        write_run(&a, 50.0);
+        write_run(&b, 51.0);
+        for dir in [&a, &b] {
+            assert!(run(&strings(&["summarize", dir.to_str().unwrap()])).is_ok());
+        }
+        let summary: summary::RunSummary = serde_json::from_str(&std::fs::read_to_string(a.join("summary.json")).unwrap()).unwrap();
+        assert_eq!(summary.scroll_cpu_core_pct, Some(50.0));
+        assert_eq!(summary.output_fps, Some(30.0));
+        assert_eq!((summary.gdi_first, summary.gdi_last), (Some(120.0), Some(121.0)));
+        // Encoding time is blank in every row: `None`, so the runs cannot be called repeatable.
+        assert_eq!(summary.encoding_ms, None);
+        let compared = run(&strings(&["compare", a.to_str().unwrap(), b.to_str().unwrap()]));
+        assert!(matches!(compared, Err(Failure { code: 1, .. })));
+
+        let missing = root.join("missing");
+        std::fs::create_dir_all(&missing).unwrap();
+        assert!(matches!(run(&strings(&["summarize", missing.to_str().unwrap()])), Err(Failure { code: 1, .. })));
+        std::fs::write(missing.join("summary.json"), "{").unwrap();
+        assert!(matches!(run(&strings(&["compare", missing.to_str().unwrap(), a.to_str().unwrap()])), Err(Failure { code: 1, .. })));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn compare_says_yes_for_runs_that_agree() {
+        let root = std::env::temp_dir().join(format!("rds-bench-compare-{}", std::process::id()));
+        let mut dirs = Vec::new();
+        for (name, cpu) in [("a", 100.0), ("b", 102.0)] {
+            let dir = root.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            let s = summary::RunSummary { scroll_cpu_core_pct: Some(cpu), output_fps: Some(30.0), encoding_ms: Some(5.0), ..Default::default() };
+            std::fs::write(dir.join("summary.json"), serde_json::to_string(&s).unwrap()).unwrap();
+            dirs.push(dir.to_str().unwrap().to_owned());
+        }
+        let mut args = vec!["compare".to_owned()];
+        args.extend(dirs);
+        assert!(run(&args).is_ok());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn gfx_log_reads_a_log_that_is_not_utf8() {
+        let path = std::env::temp_dir().join(format!("rds-bench-gfx-{}.log", std::process::id()));
+        std::fs::write(&path, b"\xff\xfe RecvSolidFillPdu: surfaceId: 0\n").unwrap();
+        assert!(run(&strings(&["gfx-log", path.to_str().unwrap()])).is_ok());
+        std::fs::remove_file(&path).unwrap();
+        assert!(matches!(run(&strings(&["gfx-log", path.to_str().unwrap()])), Err(Failure { code: 1, .. })));
     }
 
     #[test]
