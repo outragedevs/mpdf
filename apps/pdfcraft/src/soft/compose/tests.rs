@@ -8,6 +8,33 @@ pub(crate) mod scene {
     use egui::{Color32, TextureHandle, TexturesDelta};
 
     use super::super::{Composed, Composer, FrameInput};
+    use crate::soft::raster::PixelRect;
+
+    /// One thing that happens to the window between two frames.
+    #[derive(Clone, Debug, PartialEq)]
+    pub(crate) enum Step {
+        /// The window's new width and height, in pixels; either may be 0 (minimised).
+        Resize(u32, u32),
+        /// New pixels per point (the window moved to a screen of another scale).
+        Scale(f32),
+        /// The list scrolled by this many points (down when positive).
+        Scroll(f32),
+        /// The menu opens, or closes.
+        ToggleMenu,
+        /// The pointer moved here, in points.
+        Hover(f32, f32),
+        /// A character typed into the focused field.
+        Type(char),
+        /// The clock moves on this many milliseconds (the caret blinks, a tooltip shows).
+        Tick(u32),
+        /// The system lost this part of the window's picture and asks for it again. The scene
+        /// itself does not change.
+        Expose(PixelRect),
+        /// The image's pixels change.
+        TextureEdit,
+        /// A frame where nothing happened.
+        Nothing,
+    }
 
     /// The colour of the square image the scene shows.
     pub(crate) const IMAGE_COLOR: Color32 = Color32::from_rgb(200, 30, 40);
@@ -53,6 +80,18 @@ pub(crate) mod scene {
         /// Seconds on the scene's clock.
         pub time: f64,
         pub text: String,
+        /// Points the list is scrolled down by.
+        pub scroll: f32,
+        /// Whether the menu is open.
+        pub menu: bool,
+        /// Whether the text field holds the keyboard focus (its caret shows, and blinks).
+        pub focused: bool,
+        /// Reduced visual effects: no animations, and a caret that does not blink.
+        pub reduced_effects: bool,
+        /// Where the last pass put the button with the tooltip, in points.
+        pub button: Option<egui::Rect>,
+        /// How often the image was edited.
+        edits: u32,
         image: Option<TextureHandle>,
     }
 
@@ -60,12 +99,66 @@ pub(crate) mod scene {
         pub(crate) fn new(width: u32, height: u32) -> Self {
             let ctx = egui::Context::default();
             ctx.set_visuals(egui::Visuals::light());
-            Self { ctx, size: (width, height), scale: 1.0, time: 0.0, text: String::from("mPDF"), image: None }
+            Self {
+                ctx,
+                size: (width, height),
+                scale: 1.0,
+                time: 0.0,
+                text: String::from("mPDF"),
+                scroll: 0.0,
+                menu: false,
+                focused: false,
+                reduced_effects: false,
+                button: None,
+                edits: 0,
+                image: None,
+            }
         }
 
         /// Runs one pass of the scene with `events` and tessellates it. Texture changes pile up
         /// in the result until a composer takes them in.
+        /// Lets `step` happen and runs the next pass. A window without pixels gives no frame (the
+        /// step still changes the scene).
+        pub(crate) fn step(&mut self, step: &Step) -> Option<FrameData> {
+            let mut events = Vec::new();
+            match step {
+                Step::Resize(width, height) => self.size = (*width, *height),
+                Step::Scale(scale) => self.scale = *scale,
+                Step::Scroll(by) => self.scroll = (self.scroll + by).clamp(0.0, 400.0),
+                Step::ToggleMenu => self.menu = !self.menu,
+                Step::Hover(x, y) => events.push(egui::Event::PointerMoved(egui::pos2(*x, *y))),
+                Step::Type(c) => events.push(egui::Event::Text(c.to_string())),
+                Step::Tick(ms) => self.time += f64::from(*ms) / 1000.0,
+                Step::TextureEdit => self.edit_image(),
+                Step::Expose(_) | Step::Nothing => {}
+            }
+            let (width, height) = self.size;
+            (width > 0 && height > 0).then(|| self.run(events))
+        }
+
+        /// Changes the image's pixels: mostly a patch of one corner, every third time the whole
+        /// image at another size.
+        fn edit_image(&mut self) {
+            self.edits = self.edits.wrapping_add(1);
+            let Some(image) = self.image.as_mut() else { return };
+            let shade = (self.edits.wrapping_mul(53) % 256) as u8;
+            let color = Color32::from_rgb(shade, 255 - shade, 90);
+            if self.edits.is_multiple_of(3) {
+                let side = 2 + (self.edits % 5) as usize;
+                image.set(egui::ColorImage::new([side, side], vec![color; side * side]), egui::TextureOptions::LINEAR);
+            } else {
+                let at = (self.edits % 2) as usize;
+                image.set_partial([at, at], egui::ColorImage::new([2, 2], vec![color; 4]), egui::TextureOptions::NEAREST);
+            }
+        }
+
         pub(crate) fn run(&mut self, events: Vec<egui::Event>) -> FrameData {
+            let reduced = self.reduced_effects;
+            let animation_time = egui::Style::default().animation_time;
+            self.ctx.all_styles_mut(|style| {
+                style.visuals.text_cursor.blink = !reduced;
+                style.animation_time = if reduced { 0.0 } else { animation_time };
+            });
             let (width, height) = self.size;
             let points = egui::vec2(width as f32, height as f32) / self.scale;
             let mut input = egui::RawInput {
@@ -82,7 +175,8 @@ pub(crate) mod scene {
                 self.ctx.load_texture("scene image", pixels, egui::TextureOptions::NEAREST)
             });
             let image_id = image.id();
-            let text = &mut self.text;
+            let (text, scroll, menu, focused) = (&mut self.text, self.scroll, self.menu, self.focused);
+            let mut button = None;
             let output = self.ctx.run_ui(input, |ui| {
                 ui.label("Scene");
                 ui.add_space(4.0);
@@ -90,9 +184,31 @@ pub(crate) mod scene {
                 let rect = egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(IMAGE_SIDE, IMAGE_SIDE));
                 ui.painter().image(image_id, rect, egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)), Color32::WHITE);
                 ui.add_space(IMAGE_SIDE + 8.0);
-                ui.text_edit_singleline(text);
-                let _ = ui.button("Open");
+                let field = ui.text_edit_singleline(text);
+                if focused && !field.has_focus() {
+                    field.request_focus();
+                }
+                button = Some(ui.button("Open").on_hover_text("Opens a document").rect);
+                egui::ScrollArea::vertical().max_height(90.0).vertical_scroll_offset(scroll).show(ui, |ui| {
+                    for line in 0..30 {
+                        ui.label(format!("Line {line} of the list"));
+                    }
+                });
+                if menu {
+                    egui::Area::new(egui::Id::unique("scene menu")).order(egui::Order::Foreground).fixed_pos(egui::pos2(40.0, 20.0)).show(
+                        ui.ctx(),
+                        |ui| {
+                            egui::Frame::menu(ui.style()).show(ui, |ui| {
+                                let _ = ui.button("Save");
+                                let _ = ui.button("Print");
+                                ui.separator();
+                                let _ = ui.button("Close");
+                            });
+                        },
+                    );
+                }
             });
+            self.button = button;
             let pixels_per_point = output.pixels_per_point;
             let primitives = self.ctx.tessellate(output.shapes, pixels_per_point);
             let clear = self.ctx.global_style().visuals.panel_fill;

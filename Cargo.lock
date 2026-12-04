@@ -4715,6 +4715,7 @@ dependencies = [
  "pdfcraft-platform",
  "pdfcraft-ui-egui",
  "pollster 1.0.1",
+ "proptest",
  "ron",
  "serde_json",
  "uds_windows",

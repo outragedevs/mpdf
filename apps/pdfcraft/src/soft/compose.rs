@@ -245,4 +245,6 @@ pub(crate) fn to_color_image(target: &[u32], size: (usize, usize)) -> egui::Colo
 }
 
 #[cfg(test)]
+mod property_tests;
+#[cfg(test)]
 mod tests;

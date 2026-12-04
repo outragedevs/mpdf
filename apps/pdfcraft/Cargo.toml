@@ -42,6 +42,8 @@ fmv-macos-events = "=0.1.0"
 [dev-dependencies]
 # Waits for wgpu's adapter, device and error-scope futures in tests (already in the tree through wgpu).
 pollster = "1.0"
+# Generated window histories for the CPU painter's property test (MIT OR Apache-2.0).
+proptest = { workspace = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 # Which GPU drives which display (EnumDisplayDevices), so the window is drawn on the GPU that
