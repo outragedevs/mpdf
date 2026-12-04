@@ -5904,6 +5904,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "rds-bench"
+version = "0.22.0"
+dependencies = [
+ "chrono",
+ "lopdf",
+ "png 0.18.1",
+ "serde",
+ "serde_json",
+ "winsafe",
+]
+
+[[package]]
 name = "read-fonts"
 version = "0.39.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"

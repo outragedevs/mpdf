@@ -87,6 +87,7 @@ pub const TABLE: &[(&str, Class)] = &[
     // L8 apps + tooling
     ("pdfcraft", Class::Exempt),
     ("cli", Class::Exempt),
+    ("rds-bench", Class::Exempt),
     ("xtask", Class::Exempt),
 ];
 
@@ -353,7 +354,7 @@ mod tests {
 
     #[test]
     fn apps_exempt() {
-        for app in ["pdfcraft", "pdfcraft-cli", "xtask"] {
+        for app in ["pdfcraft", "pdfcraft-cli", "rds-bench", "xtask"] {
             assert!(check(&[c(app, &[("egui", Normal, false), ("pdfcraft-ui-egui", Normal, true)])]).is_empty());
         }
     }
