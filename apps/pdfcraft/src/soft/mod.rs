@@ -12,7 +12,10 @@
 //! - [`damage`] finds the parts of the window that differ from the last frame, and the one
 //!   rectangle a frame presents;
 //! - [`marks`] adds a frame's meshes to the damage tiles, the way [`raster`] draws them;
-//! - [`raster`] draws only the changed parts, on the processor, copying page tiles row by row.
+//! - [`raster`] draws only the changed parts, on the processor, copying page tiles row by row;
+//! - [`pacing`] decides when the next frame may start, and whether a frame needs painting at all;
+//! - [`storage`] reads and writes eframe's settings file, whose own store is private to eframe;
+//! - [`stats`] sums up in the log how much the painter draws and presents.
 //!
 //! On Windows a painter puts a frame's pixels in the window, one rectangle per frame, and a runner
 //! owns the window and its event loop where eframe would.
@@ -27,4 +30,7 @@
 
 mod damage;
 mod marks;
+mod pacing;
 mod raster;
+mod stats;
+mod storage;
