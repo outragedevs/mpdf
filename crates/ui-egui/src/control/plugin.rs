@@ -86,6 +86,15 @@ impl egui::Plugin for ControlPlugin {
         input.events.append(&mut s.cleanup);
         s.in_pass = true;
         let epoch = s.epoch;
+        let frame = ctx.cumulative_frame_nr();
+        if s.last_batch_frame == Some(frame) {
+            // A repeated pass of the frame that already got a batch: the next waits for the
+            // next frame.
+            if !s.inject.is_empty() {
+                ctx.request_repaint();
+            }
+            return;
+        }
         let Some(front) = s.inject.front_mut() else { return };
         if !front.started {
             if front.epoch != epoch {
@@ -117,6 +126,7 @@ impl egui::Plugin for ControlPlugin {
         }
         if let Some(events) = events {
             input.events.extend(events);
+            s.last_batch_frame = Some(frame);
         }
         if !s.inject.is_empty() {
             ctx.request_repaint();

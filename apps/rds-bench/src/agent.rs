@@ -83,14 +83,14 @@ fn run_one(file: &Path, running: &Path, done: &Path, runs: &Path) {
             refuse(format!("the file {} holds the job `{}`; a job's file must be named {}\n", name.to_string_lossy(), job.id, job.file_name()));
             return;
         }
-        Ok(job) if runs.join(&job.id).exists() => {
+        Ok(job) if runs.join(&job.id).exists() || runs.join(partial(&job.id)).exists() => {
             refuse(format!("{} already exists; give the job a new id\n", runs.join(&job.id).display()));
             return;
         }
         Ok(job) => {
             let id = job.id.clone();
             println!("rds-bench agent: running {id} ({})", job.app);
-            let result = run_job(&job, &runs.join(&id));
+            let result = run_job(&job, &runs.join(partial(&id)));
             (id, result)
         }
         Err(e) => {
@@ -102,12 +102,20 @@ fn run_one(file: &Path, running: &Path, done: &Path, runs: &Path) {
         Ok(()) => println!("rds-bench agent: {id} done"),
         Err(message) => {
             eprintln!("rds-bench agent: {id} failed: {message}");
-            let out = runs.join(&id);
+            let out = runs.join(partial(&id));
             let written = std::fs::create_dir_all(&out).and_then(|()| std::fs::write(out.join("error.txt"), format!("{message}\n")));
             if let Err(e) = written {
                 eprintln!("rds-bench agent: cannot write {}: {e}", out.join("error.txt").display());
             }
         }
+    }
+    // The run folder gets its name only now, with the app closed and error.txt written: until
+    // then `summarize` cannot read a run that may still fail.
+    let (from, to) = (runs.join(partial(&id)), runs.join(&id));
+    if from.exists()
+        && let Err(e) = std::fs::rename(&from, &to)
+    {
+        eprintln!("rds-bench agent: cannot rename {} to {}: {e}", from.display(), to.display());
     }
     // Never over an earlier job's file in `done`.
     let archived = name
@@ -125,6 +133,11 @@ fn read_job(path: &Path) -> Result<Job, String> {
     let mut text = String::new();
     file.take(MAX_JOB_BYTES).read_to_string(&mut text).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     crate::job::parse_job(&text).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// The run folder's name while the run is under way.
+fn partial(id: &str) -> String {
+    format!("{id}.partial")
 }
 
 fn run_job(job: &Job, out: &Path) -> Result<(), String> {

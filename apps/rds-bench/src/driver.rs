@@ -431,14 +431,16 @@ fn lossy(bytes: &[u8]) -> String {
     String::from_utf8_lossy(cut).into_owned()
 }
 
-/// Waits until the app's window title names the job's PDF, as mPDF and Acrobat title their
-/// window once the document is open: before that the run would scroll a start screen or a
+/// Waits until the app's window title names the job's PDF (its file name, or the job's `title`
+/// for a PDF that shows its document title), as mPDF and Acrobat title their window once the
+/// document is open: before that the run would scroll a start screen or a
 /// loading page. Fails after [`WINDOW_TIMEOUT`].
 fn wait_for_document(job: &Job, hwnd: &w::HWND) -> Result<(), String> {
     let deadline = Instant::now() + WINDOW_TIMEOUT;
     loop {
         let title = hwnd.GetWindowText().unwrap_or_default();
-        match tags::title_names_document(&title, &job.pdf.to_string_lossy()) {
+        let expected = job.title.clone().unwrap_or_else(|| tags::file_name(&job.pdf.to_string_lossy()).to_owned());
+        match tags::title_names_document(&title, &expected) {
             Ok(()) => return Ok(()),
             Err(why) if Instant::now() >= deadline => return Err(format!("{why} after {} s", WINDOW_TIMEOUT.as_secs())),
             Err(_) => std::thread::sleep(Duration::from_millis(200)),
@@ -472,10 +474,17 @@ fn launched_pids(app: &Child) -> Vec<u32> {
     let mut tree = Vec::new();
     if let Ok(mut snapshot) = w::HPROCESSLIST::CreateToolhelp32Snapshot(co::TH32CS::SNAPPROCESS, None) {
         for entry in snapshot.iter_processes().flatten() {
-            tree.push((entry.th32ProcessID, entry.th32ParentProcessID));
+            tree.push((entry.th32ProcessID, entry.th32ParentProcessID, created(entry.th32ProcessID)));
         }
     }
     tags::descendants(app.id(), &tree)
+}
+
+/// When the process was created, in 100 ns units; `None` when it cannot be opened.
+fn created(pid: u32) -> Option<u64> {
+    let process = w::HPROCESS::OpenProcess(co::PROCESS::QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+    let (creation, ..) = process.GetProcessTimes().ok()?;
+    Some((u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime))
 }
 
 /// The pids whose counters count as the app's: the started process and its descendants, and

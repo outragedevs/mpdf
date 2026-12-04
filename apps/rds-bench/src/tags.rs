@@ -75,10 +75,13 @@ pub fn archive_name(name: &str, taken: impl Fn(&str) -> bool) -> Option<String> 
         .find(|file| !taken(file) && !taken(&format!("{file}.error.txt")))
 }
 
-/// Checks that a window title names the PDF (its file name, `bench.pdf`, case ignored): the
-/// app has opened it. Either separator may divide the path, as a job is written on any system.
-pub fn title_names_document(title: &str, pdf: &str) -> Result<(), String> {
-    let name = pdf.rsplit(['\\', '/']).next().unwrap_or(pdf);
+/// The file name in a path; either separator may divide it, as a job is written on any system.
+pub fn file_name(path: &str) -> &str {
+    path.rsplit(['\\', '/']).next().unwrap_or(path)
+}
+
+/// Checks that a window title contains `name` (case ignored): the app has opened the document.
+pub fn title_names_document(title: &str, name: &str) -> Result<(), String> {
     if !name.is_empty() && title.to_lowercase().contains(&name.to_lowercase()) {
         Ok(())
     } else {
@@ -98,10 +101,16 @@ pub fn session_name(qwinsta: &str, id: u32) -> Option<String> {
     })
 }
 
-/// `root` and every process it started, and they in turn, from (pid, parent pid) pairs. A pid
-/// that Windows reused for a process younger than its "parent" could be wrongly counted; the
-/// depth is bounded so a cycle in the listing ends.
-pub fn descendants(root: u32, processes: &[(u32, u32)]) -> Vec<u32> {
+/// One process in a listing: pid, parent pid and creation time (any monotonic unit; `None` when
+/// it could not be read).
+pub type ProcessEntry = (u32, u32, Option<u64>);
+
+/// `root` and every process it started, and they in turn. Windows keeps a dead parent's pid in
+/// its children and may give that pid to a new process, so a child counts only when it was
+/// created no earlier than its parent: an older process naming a reused pid is not the app's,
+/// and one whose time is unknown is left out. The walk is bounded so a cycle in the listing ends.
+pub fn descendants(root: u32, processes: &[ProcessEntry]) -> Vec<u32> {
+    let created = |pid: u32| processes.iter().find(|(p, _, _)| *p == pid).and_then(|(_, _, t)| *t);
     let mut found = vec![root];
     let mut next = 0;
     while let Some(&parent) = found.get(next) {
@@ -109,8 +118,9 @@ pub fn descendants(root: u32, processes: &[(u32, u32)]) -> Vec<u32> {
         if found.len() > processes.len() {
             break;
         }
-        for &(pid, ppid) in processes {
-            if ppid == parent && pid != parent && !found.contains(&pid) {
+        let Some(born) = created(parent) else { continue };
+        for &(pid, ppid, time) in processes {
+            if ppid == parent && pid != parent && !found.contains(&pid) && time.is_some_and(|t| t >= born) {
                 found.push(pid);
             }
         }
@@ -254,11 +264,14 @@ mod tests {
 
     #[test]
     fn the_title_must_name_the_document() {
-        let pdf = r"C:\bench\bench.pdf";
-        assert!(title_names_document("bench.pdf — mPDF", pdf).is_ok());
-        assert!(title_names_document("Bench.PDF - Adobe Acrobat (64-bit)", pdf).is_ok());
-        assert!(title_names_document("mPDF", pdf).unwrap_err().contains("not open"));
-        assert!(title_names_document("Adobe Acrobat (64-bit)", "C:/bench/bench.pdf").is_err());
+        assert_eq!(file_name(r"C:\bench\bench.pdf"), "bench.pdf");
+        assert_eq!(file_name("C:/bench/bench.pdf"), "bench.pdf");
+        assert!(title_names_document("bench.pdf — mPDF", "bench.pdf").is_ok());
+        assert!(title_names_document("Bench.PDF - Adobe Acrobat (64-bit)", "bench.pdf").is_ok());
+        assert!(title_names_document("mPDF", "bench.pdf").unwrap_err().contains("not open"));
+        // A PDF that shows its document title: the job names that title.
+        assert!(title_names_document("Quarterly report — mPDF", "Quarterly report").is_ok());
+        assert!(title_names_document("anything", "").is_err());
     }
 
     #[test]
@@ -274,10 +287,13 @@ mod tests {
     #[test]
     fn descendants_follow_the_tree_and_leave_others_out() {
         // 10 started 11, 11 started 12; 20 is unrelated; 30 and 31 name each other as parent.
-        let tree = [(10, 1), (11, 10), (12, 11), (20, 1), (30, 31), (31, 30)];
+        let tree = [(10, 1, Some(100)), (11, 10, Some(110)), (12, 11, Some(120)), (20, 1, Some(5)), (30, 31, Some(1)), (31, 30, Some(1))];
         assert_eq!(descendants(10, &tree), [10, 11, 12]);
         assert_eq!(descendants(99, &tree), [99]);
         assert_eq!(descendants(30, &tree), [30, 31]);
+        // 40 is older than 10: its parent pid 10 was another, earlier process. 41's time is unknown.
+        let reused = [(10, 1, Some(100)), (40, 10, Some(50)), (41, 10, None), (42, 10, Some(100))];
+        assert_eq!(descendants(10, &reused), [10, 42]);
     }
 
     #[test]

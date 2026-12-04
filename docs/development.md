@@ -49,7 +49,9 @@ other values before changing the preference. This changes interface settings onl
 
 `ui.wheel` turns the mouse wheel over a point (`line`, `point` or `page` units, spread over 1 to 60
 `steps`, one a frame; under a frame cap, at most four seconds' worth of frames, so a call ends
-within its 5 s; one cut off by the deadline says how many of its frames were applied); a negative
+within its 5 s; one cut off by the deadline says how many of its frames were applied; one batch goes into
+each frame, never two into repeated passes of one frame; ⌘/Ctrl line notches zoom as far as the
+real wheel's); a negative
 `dy` scrolls the document down.
 
 ## Interface appearance
@@ -189,7 +191,7 @@ leaves the session running but without a client, so measure only while connected
 
 **A job.** `rds-bench enqueue --queue C:\bench\queue --app NAME --exe PATH --pdf PATH --client
 NAME [--process NAME]... [--arg A]... [--env K=V]... [--id ID] [--kind scroll|screenshot]
-[--control-cli PATH] [--close polite|force]` writes `<id>.json` into the queue, and refuses an id
+[--control-cli PATH] [--close polite|force] [--title TEXT]` writes `<id>.json` into the queue, and refuses an id
 that is already queued or taken by the agent. The agent refuses a job file not named `<id>.json`. `--process` names the app's processes (without `.exe`) whose counters
 count as the app's, besides the started process and those it starts; without it, the program's
 own name. `--arg` goes before
@@ -204,8 +206,9 @@ left need an argument that sets the start (mPDF: `--page 1`), or each run starts
 
 A scroll job starts the app, finds the largest visible window of the started process or one it
 started within 30 s (by name alone a process is never the app's: its window is not used and it is
-not closed), waits until that window's title names the PDF (mPDF and Acrobat title their window
-with the open document; 30 s at most), maximizes it, moves the
+not closed; a child counts only if it is no older than its parent, as Windows reuses pids), waits until that window's title names the PDF (mPDF and Acrobat title their window
+with the open document; `--title` gives the text for a PDF that shows its document title instead
+of its file name; 30 s at most), maximizes it, moves the
 cursor to its centre, clicks there (Windows refuses `SetForegroundWindow` to the agent, and
 mPDF's page view scrolls with the wheel only while its window has the focus; a run whose app did
 not take the focus stops) and, after the warm-up (5 s from launch), sends 20 wheel notches a
@@ -239,6 +242,10 @@ most), and saves that state and `ui screenshot`; each call gets 60 s.
 | `mpdf.log` | what mPDF wrote to its diagnostics log during the run, for mPDF jobs: from the Desktop, or where mPDF puts it when the Desktop cannot be written |
 | `state.json`, `screen.png` | screenshot jobs |
 | `error.txt` | why a run failed |
+
+The folder is called `<id>.partial` while the run is under way and gets its name once the app is
+closed and `error.txt`, if any, is written, so `summarize` never reads a run that may still fail;
+`compare` also checks for an `error.txt` written after the summary.
 
 Times are the server's local time, as typeperf writes them.
 

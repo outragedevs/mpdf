@@ -88,7 +88,7 @@ impl Control {
                 let modifiers = modifiers(p.get("modifiers"), method)?;
                 self.after_input(key_batches(key, modifiers), json!({ "key": name }), since)
             }
-            "ui.wheel" => self.wheel(p, host.scroll_frame_cap(), since),
+            "ui.wheel" => self.wheel(p, host.scroll_frame_cap(), ctx.options(|o| o.input_options.line_scroll_speed), since),
             "ui.screenshot" => {
                 let region = match p.get("region") {
                     None | Some(Value::Null) => None,
@@ -106,7 +106,7 @@ impl Control {
 
     /// Turn the mouse wheel over a point, as `steps` equal notches over as many frames. Signs follow
     /// `egui::Event::MouseWheel`: a negative `dy` moves the content up, which scrolls a document down.
-    fn wheel(&mut self, p: &Value, frame_cap: Option<u32>, since: std::time::Instant) -> Result<Handled, String> {
+    fn wheel(&mut self, p: &Value, frame_cap: Option<u32>, line_points: f32, since: std::time::Instant) -> Result<Handled, String> {
         const METHOD: &str = "ui.wheel";
         // Far beyond any real wheel turn; keeps a typo from flinging the view to the end.
         const MAX_DELTA: f64 = 10_000.0;
@@ -160,6 +160,10 @@ impl Control {
         let modifiers = modifiers(p.get("modifiers"), METHOD)?;
         // `steps` is at most MAX_WHEEL_STEPS, so the conversion is exact.
         let notch = egui::vec2(dx, dy) / steps as f32;
+        // The app scales a real wheel's ⌘/Ctrl line notches back to egui's own rate before this
+        // input is injected (`ScrollSpeed::apply`), so a synthetic one gets the same scaling and
+        // zooms as far as the real wheel would.
+        let notch = if modifiers.command && unit == egui::MouseWheelUnit::Line { notch * zoom_line_scale(line_points) } else { notch };
         let event =
             || egui::Event::MouseWheel { unit, delta: notch, phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Wheel, modifiers };
         // As `ui.key` and `ui.drag`: the held set goes into the input state first and is released
@@ -459,9 +463,23 @@ fn rect_param(v: &Value) -> Result<egui::Rect, String> {
     }
 }
 
+/// What `ScrollSpeed::apply` multiplies a ⌘/Ctrl line notch by: egui's line points over the
+/// app's current ones (none for a speed of zero or less, which no setting gives).
+fn zoom_line_scale(line_points: f32) -> f32 {
+    if line_points > 0.0 { crate::canvas::scroll_speed::EGUI_LINE_POINTS / line_points } else { 1.0 }
+}
+
 #[cfg(test)]
 mod wheel_tests {
-    use super::{MAX_WHEEL_STEPS, wheel_steps_within_timeout};
+    use super::{MAX_WHEEL_STEPS, wheel_steps_within_timeout, zoom_line_scale};
+
+    #[test]
+    fn synthetic_zoom_notches_are_scaled_like_real_ones() {
+        // Normal speed off macOS: 100 points a line, so a ⌘/Ctrl notch is scaled to egui's 40.
+        assert!((zoom_line_scale(100.0) - 0.4).abs() < 1e-6);
+        assert!((zoom_line_scale(40.0) - 1.0).abs() < 1e-6);
+        assert!((zoom_line_scale(0.0) - 1.0).abs() < 1e-6);
+    }
 
     #[test]
     fn wheel_steps_fit_the_frame_cap_while_scrolling() {

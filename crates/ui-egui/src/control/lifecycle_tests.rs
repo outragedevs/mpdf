@@ -172,8 +172,9 @@ fn a_started_request_finishes_its_batches_after_focus_moves() {
     let mut press = egui::RawInput::default();
     plugin.input_hook(&ctx, &mut press);
     assert!(matches!(press.events.as_slice(), [egui::Event::Key { pressed: true, .. }]));
-    // The press moved focus: the next pass sees another input-target generation.
+    // The press moved focus: the next frame sees another input-target generation.
     shared.lock().unwrap().epoch = 8;
+    next_frame(&ctx);
     let mut release = egui::RawInput::default();
     plugin.input_hook(&ctx, &mut release);
     assert!(matches!(release.events.as_slice(), [egui::Event::Key { pressed: false, .. }]), "the release still arrives");
@@ -872,7 +873,14 @@ fn expired_unissued_screenshots_are_not_issued_and_late_callbacks_are_harmless()
     assert!(rx.try_recv().is_err(), "no second reply");
 }
 
-/// One queued batch is consumed by exactly one UI pass.
+/// Ends the context's frame, as the app's next frame would, so the plugin may inject again.
+fn next_frame(ctx: &egui::Context) {
+    let mut output = ctx.run_ui(egui::RawInput::default(), |_| {});
+    output.textures_delta.clear();
+}
+
+/// One queued batch is consumed by exactly one frame; a repeated pass of the same frame (egui
+/// discarding a pass) gets none, since page code reads the wheel once a frame.
 #[test]
 fn one_batch_is_consumed_by_one_pass() {
     let shared = Arc::new(Mutex::new(Shared::default()));
@@ -899,15 +907,21 @@ fn one_batch_is_consumed_by_one_pass() {
             batches: VecDeque::from([vec![egui::Event::PointerMoved(egui::pos2(4.0, 5.0))]]),
         });
     }
+    let ctx = egui::Context::default();
     let mut first = egui::RawInput::default();
-    plugin.input_hook(&egui::Context::default(), &mut first);
+    plugin.input_hook(&ctx, &mut first);
     assert_eq!(first.events.len(), 1);
+    let mut repeated = egui::RawInput::default();
+    plugin.input_hook(&ctx, &mut repeated);
+    assert!(repeated.events.is_empty(), "a repeated pass of the same frame gets no second batch");
+    next_frame(&ctx);
     let mut second = egui::RawInput::default();
-    plugin.input_hook(&egui::Context::default(), &mut second);
+    plugin.input_hook(&ctx, &mut second);
     assert_eq!(second.events.len(), 1);
     assert_eq!(second.events[0], egui::Event::PointerMoved(egui::pos2(4.0, 5.0)));
+    next_frame(&ctx);
     let mut third = egui::RawInput::default();
-    plugin.input_hook(&egui::Context::default(), &mut third);
+    plugin.input_hook(&ctx, &mut third);
     assert!(third.events.is_empty(), "a consumed batch is never repeated");
 }
 

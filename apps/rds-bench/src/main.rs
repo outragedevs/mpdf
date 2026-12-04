@@ -183,7 +183,7 @@ fn make_pdf(options: &Options) -> Result<(), Failure> {
 }
 
 fn enqueue(options: &Options) -> Result<(), Failure> {
-    options.only(&["queue", "app", "exe", "pdf", "client", "id", "env", "arg", "process", "kind", "control-cli", "close"])?;
+    options.only(&["queue", "app", "exe", "pdf", "client", "id", "env", "arg", "process", "kind", "control-cli", "close", "title"])?;
     let job = job_from(options)?;
     let queue = PathBuf::from(options.required("queue")?);
     let text = serde_json::to_string_pretty(&job).map_err(|e| Failure { code: 1, message: format!("job: {e}") })?;
@@ -237,6 +237,7 @@ fn job_from(options: &Options) -> Result<Job, Failure> {
             Some("force") => true,
             Some(other) => return Err(usage(format!("`--close` takes `polite` or `force`, got `{other}`"))),
         },
+        title: options.one("title")?.map(str::to_owned),
     })
 }
 
@@ -387,7 +388,15 @@ fn compare_runs(args: &[String]) -> Result<(), Failure> {
         seen.push(real);
     }
     let runs = dirs.iter().map(|d| read_json::<summary::RunSummary>(&Path::new(d).join("summary.json"))).collect::<Result<Vec<_>, _>>()?;
-    let invalid: Vec<String> = dirs.iter().zip(&runs).filter_map(|(d, r)| r.invalid.as_ref().map(|why| format!("{d}: {why}"))).collect();
+    // error.txt decides even when it came after the summary was written.
+    let invalid: Vec<String> = dirs
+        .iter()
+        .zip(&runs)
+        .filter_map(|(d, r)| {
+            let late = Path::new(d).join("error.txt").exists().then(|| "the run failed (error.txt) after it was summarised".to_owned());
+            r.invalid.clone().or(late).map(|why| format!("{d}: {why}"))
+        })
+        .collect();
     if !invalid.is_empty() {
         for line in &invalid {
             println!("invalid run {line}");
@@ -675,6 +684,10 @@ mod tests {
         let twice = format!("{}/../a", dirs[0]);
         let refused = run(&strings(&["compare", &dirs[0], &twice]));
         assert!(matches!(refused, Err(Failure { code: 2, ref message }) if message.contains("more than once")), "{refused:?}");
+        // A run whose error.txt came after its summary is still refused.
+        std::fs::write(Path::new(&dirs[1]).join("error.txt"), "the app did not close\n").unwrap();
+        let late = run(&args);
+        assert!(matches!(late, Err(Failure { code: 1, ref message }) if message.contains("invalid")), "{late:?}");
         std::fs::remove_dir_all(&root).unwrap();
     }
 

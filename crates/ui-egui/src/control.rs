@@ -157,6 +157,10 @@ struct Shared {
     /// input hook (or in hidden logic), never after egui has already calculated its interaction.
     in_pass: bool,
     expired: Vec<Expired>,
+    /// The frame the last batch went into. egui may run a frame's pass again (a discarded
+    /// pass); page code reads the wheel once a frame, so a second batch in the same frame would
+    /// be lost while the request still counted it.
+    last_batch_frame: Option<u64>,
     cleanup: Vec<egui::Event>,
     cancel_pointer: bool,
     cancel_gestures: bool,

@@ -41,6 +41,10 @@ pub struct Job {
     /// run fails.
     #[serde(default)]
     pub force_close: bool,
+    /// What the app's window title shows once the document is open; without it, the PDF's file
+    /// name. A PDF that asks to show its document title gets that title in mPDF's window.
+    #[serde(default)]
+    pub title: Option<String>,
 }
 
 impl Job {
@@ -53,7 +57,11 @@ impl Job {
 /// Whether `id` can name a job file and a run folder: letters, digits, `-`, `_` and `.`, not
 /// starting with `.`.
 pub fn valid_id(id: &str) -> bool {
-    !id.is_empty() && !id.starts_with('.') && id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    // `<id>.partial` names a run folder while its run is under way.
+    !id.is_empty()
+        && !id.starts_with('.')
+        && !id.ends_with(".partial")
+        && id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
 }
 
 /// Longest run a job may plan (warm-up, scroll and idle); the default plan takes 35 s.
@@ -107,6 +115,7 @@ mod tests {
             plan: Plan::default(),
             kind: JobKind::Screenshot { control_cli: PathBuf::from(r"C:\bench\mpdf-cli.exe") },
             force_close: false,
+            title: None,
         }
     }
 
@@ -128,6 +137,8 @@ mod tests {
         assert_eq!(parse_job(&text(&sample())).unwrap(), sample());
         let bad_id = Job { id: "../x".into(), ..sample() };
         assert!(parse_job(&text(&bad_id)).unwrap_err().contains("id"));
+        // `<id>.partial` is the folder of a run under way.
+        assert!(parse_job(&text(&Job { id: "x.partial".into(), ..sample() })).is_err());
         let fast = Job { plan: Plan { notches_per_second: u32::MAX, ..Plan::default() }, ..sample() };
         assert!(parse_job(&text(&fast)).unwrap_err().contains("notches a second"));
         let silent = Job { kind: JobKind::Scroll, plan: Plan { notches_per_second: 0, ..Plan::default() }, ..sample() };
