@@ -57,7 +57,7 @@ impl ScrollSpeed {
         let zoom_scale = EGUI_LINE_POINTS / points;
         for event in &mut raw.events {
             if let egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Line, delta, modifiers, .. } = event
-                && modifiers.command
+                && wheel_zooms(*modifiers)
             {
                 *delta *= zoom_scale;
             }
@@ -77,6 +77,13 @@ impl ScrollSpeed {
     }
 }
 
+/// Whether egui turns a wheel event with these modifiers into zoom: its default zoom modifier
+/// (`Modifiers::COMMAND`) matches Ctrl, ⌘ and the logical command key alike, so a synthetic
+/// Ctrl+wheel zooms like a physical one even without `command` set.
+pub(crate) fn wheel_zooms(modifiers: egui::Modifiers) -> bool {
+    modifiers.matches_any(egui::Modifiers::COMMAND)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -90,6 +97,18 @@ mod tests {
             modifiers,
             source: egui::MouseWheelSource::Unknown,
         }
+    }
+
+    #[test]
+    fn ctrl_mac_cmd_and_command_all_zoom() {
+        for m in [
+            egui::Modifiers { ctrl: true, ..egui::Modifiers::NONE },
+            egui::Modifiers { mac_cmd: true, ..egui::Modifiers::NONE },
+            egui::Modifiers { command: true, ..egui::Modifiers::NONE },
+        ] {
+            assert!(wheel_zooms(m), "{m:?}");
+        }
+        assert!(!wheel_zooms(egui::Modifiers::SHIFT) && !wheel_zooms(egui::Modifiers::NONE));
     }
 
     #[test]

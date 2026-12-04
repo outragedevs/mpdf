@@ -1031,3 +1031,40 @@ fn a_wheel_turn_stops_when_the_input_target_changes() {
     let message = super::pending::expired_input(&cut);
     assert!(message.contains("changed") && message.contains("1 of its 4 frames"), "{message}");
 }
+
+/// A synthetic Ctrl+wheel zooms like a physical one: egui zooms on Ctrl as on ⌘, so the line
+/// notch is scaled back to egui's own rate for Ctrl alone too, as `ScrollSpeed::apply` scales the
+/// real wheel's.
+#[test]
+fn a_ctrl_wheel_notch_is_scaled_like_the_real_wheel() {
+    let ctx = egui::Context::default();
+    let speed = crate::canvas::scroll_speed::ScrollSpeed::Normal;
+    ctx.options_mut(|o| o.input_options.line_scroll_speed = speed.line_points());
+    let (mut control, _client) = attach(&ctx);
+    let params = json!({"x": 30.0, "y": 40.0, "dy": -1.0, "steps": 1, "modifiers": ["ctrl"]});
+    let handled = control.handle(&ctx, &mut NoopHost, "ui.wheel", &params, std::time::Instant::now());
+    assert!(!matches!(handled, Handled::Now(Err(_))), "the request is accepted");
+    let mut synthetic = None;
+    ctx.run_ui(egui::RawInput::default(), |ui| {
+        ui.input(|i| {
+            synthetic = i.events.iter().find_map(|e| match e {
+                egui::Event::MouseWheel { delta, .. } => Some(delta.y),
+                _ => None,
+            });
+        });
+    })
+    .drop_without_applying_deltas();
+    let mut real = egui::RawInput::default();
+    real.events.push(egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Line,
+        delta: egui::vec2(0.0, -1.0),
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Wheel,
+        modifiers: egui::Modifiers { ctrl: true, ..egui::Modifiers::NONE },
+    });
+    speed.apply(&ctx, &mut real);
+    let Some(egui::Event::MouseWheel { delta, .. }) = real.events.first() else { panic!("the real event stays") };
+    let synthetic = synthetic.expect("the notch went in");
+    let expected = -crate::canvas::scroll_speed::EGUI_LINE_POINTS / speed.line_points();
+    assert!((synthetic - delta.y).abs() < 1e-6 && (synthetic - expected).abs() < 1e-6, "synthetic {synthetic}, real {}", delta.y);
+}

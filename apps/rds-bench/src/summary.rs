@@ -473,8 +473,10 @@ fn per_row_by_pid(
 }
 
 /// The values of the rows whose time passes `keep`, in order.
+/// The readings of the rows whose time passes `keep`. A negative or non-finite value is not a
+/// reading (no measured metric is negative), the same rule the coverage check applies.
 fn in_phase(samples: &Samples, rows: &[Option<f64>], keep: impl Fn(NaiveDateTime) -> bool) -> Vec<f64> {
-    samples.times.iter().zip(rows).filter(|(t, _)| keep(**t)).filter_map(|(_, v)| *v).collect()
+    samples.times.iter().zip(rows).filter(|(t, _)| keep(**t)).filter_map(|(_, v)| *v).filter(|v| v.is_finite() && *v >= 0.0).collect()
 }
 
 fn median_in(samples: &Samples, rows: &[Option<f64>], keep: impl Fn(NaiveDateTime) -> bool) -> Option<f64> {

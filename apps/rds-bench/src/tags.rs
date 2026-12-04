@@ -103,6 +103,12 @@ pub fn session_name(qwinsta: &str, id: u32) -> Option<String> {
 
 /// Fails when a notch went out more than `max_late_ms` after its planned time: the agent fell
 /// behind (a busy server), so the input was not the planned steady stream.
+/// Whether `at` is still before the end of the scroll phase: a notch at or after it would land in
+/// the idle phase, which counts as time without input.
+pub fn before_end<T: PartialOrd>(at: T, end: T) -> Result<(), ()> {
+    if at < end { Ok(()) } else { Err(()) }
+}
+
 pub fn on_schedule(index: usize, late_ms: f64, max_late_ms: f64) -> Result<(), String> {
     if late_ms <= max_late_ms {
         Ok(())
@@ -288,5 +294,12 @@ mod tests {
         assert_eq!(local_offset(utc, local), TimeDelta::hours(-1));
         assert_eq!(local_offset(utc, utc), TimeDelta::zero());
         assert_eq!(system_time(2026, 13, 1, 0, 0, 0, 0), None);
+    }
+
+    #[test]
+    fn a_notch_at_or_after_the_end_of_scrolling_is_refused() {
+        assert_eq!(super::before_end(9, 10), Ok(()));
+        assert_eq!(super::before_end(10, 10), Err(()));
+        assert_eq!(super::before_end(11, 10), Err(()));
     }
 }

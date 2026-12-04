@@ -80,6 +80,27 @@ pub fn sha256_file(path: &Path) -> Result<String, String> {
 }
 
 /// The fields in which two fingerprints differ, by name.
+/// Prefixes of the inherited variables that change how the measured programs run: mPDF's own
+/// settings, wgpu's and WebView2's. None of them holds a secret.
+#[cfg(any(windows, test))]
+const MEASURED_ENV: [&str; 3] = ["PDFCRAFT_", "WGPU_", "WEBVIEW2_"];
+
+/// The variables the app sees that change the measurement: those it inherits with a
+/// [`MEASURED_ENV`] prefix, with the job's own on top. Two runs with different inherited settings
+/// then have different fingerprints, even from identical job files.
+#[cfg(any(windows, test))]
+pub fn effective_env(
+    inherited: impl Iterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+    job: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    let mut env: BTreeMap<String, String> = inherited
+        .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+        .filter(|(k, _)| MEASURED_ENV.iter().any(|p| k.to_ascii_uppercase().starts_with(p)))
+        .collect();
+    env.extend(job.iter().map(|(k, v)| (k.clone(), v.clone())));
+    env
+}
+
 pub fn differences(a: &Fingerprint, b: &Fingerprint) -> Vec<String> {
     let fields = |f: &Fingerprint| match serde_json::to_value(f) {
         Ok(serde_json::Value::Object(map)) => map,
@@ -156,5 +177,21 @@ mod tests {
         assert_eq!(sha256_file(&path).unwrap(), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
         std::fs::remove_file(&path).unwrap();
         assert!(sha256_file(&path).is_err());
+    }
+
+    #[test]
+    fn inherited_measured_settings_are_part_of_the_fingerprint() {
+        let inherited = [("PDFCRAFT_SCROLL_FPS", "0"), ("PDFCRAFT_LOG", "debug"), ("wgpu_backend", "dx12"), ("PATH", "C:\\x"), ("TOKEN", "s")]
+            .map(|(k, v)| (k.into(), v.into()));
+        let job = BTreeMap::from([("PDFCRAFT_LOG".to_owned(), "info".to_owned())]);
+        let env = super::effective_env(inherited.into_iter(), &job);
+        assert_eq!(
+            env,
+            BTreeMap::from([
+                ("PDFCRAFT_LOG".to_owned(), "info".to_owned()),
+                ("PDFCRAFT_SCROLL_FPS".to_owned(), "0".to_owned()),
+                ("wgpu_backend".to_owned(), "dx12".to_owned()),
+            ])
+        );
     }
 }

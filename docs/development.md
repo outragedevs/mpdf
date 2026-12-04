@@ -232,7 +232,8 @@ counter names, so it measures only on an English Windows installation; a run els
 with that reason.
 
 A screenshot job (`--kind screenshot --control-cli mpdf-cli.exe`, mPDF only) starts mPDF with
-`--control`, waits the warm-up and until `ui state` shows the job's PDF open and active (30 s at
+`--control` (its control file, which holds the token, in a folder of its own under the agent's
+temporary folder, removed after the run, never in the run folder), waits the warm-up and until `ui state` shows the job's PDF open and active (30 s at
 most), and saves that state and `ui screenshot`; each call gets 60 s.
 
 **The run folder** `runs/<id>/`:
@@ -240,7 +241,7 @@ most), and saves that state and `ui screenshot`; each call gets 60 s.
 | File | What |
 |---|---|
 | `job.json` | the job as run |
-| `run.json` | the run's id (job id, start time, agent pid) and its setup fingerprint: absolute program path and SHA-256 (the program hashed is the one started), arguments, environment, the PDF's absolute path (mPDF reopens a document where it was left, by path) and SHA-256, plan, client label, Windows build, window station and screen size; not the negotiated graphics mode, which Windows logs for the whole server without naming the session (`tags.json` keeps those events); the program or PDF may be at most 4 GiB |
+| `run.json` | the run's id (job id, start time, agent pid) and its setup fingerprint: absolute program path and SHA-256 (the program hashed is the one started), arguments, environment (the job's variables over the inherited `PDFCRAFT_*`, `WGPU_*` and `WEBVIEW2_*` ones), the PDF's absolute path (mPDF reopens a document where it was left, by path) and SHA-256, plan, client label, Windows build, window station and screen size; not the negotiated graphics mode, which Windows logs for the whole server without naming the session (`tags.json` keeps those events); the program or PDF may be at most 4 GiB |
 | `tags.json` | Windows build, client, the last RdpCoreTS graphics events (162, 170), session id and window station name (`RDP-Tcp#1`, from `SESSIONNAME` or else `qwinsta`), the session's dwm process id, screen size |
 | `counters.csv`, `counters.txt` | typeperf's samples, once a second, and the counter list it read |
 | `job.csv` | the job, once a second: its CPU time so far (ended processes included), GDI and USER objects summed over its processes, and its pids; blank where a reading failed |

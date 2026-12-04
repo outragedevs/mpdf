@@ -169,7 +169,8 @@ impl Control {
         // The app scales a real wheel's ⌘/Ctrl line notches back to egui's own rate before this
         // input is injected (`ScrollSpeed::apply`), so a synthetic one gets the same scaling and
         // zooms as far as the real wheel would.
-        let notch = if modifiers.command && unit == egui::MouseWheelUnit::Line { notch * zoom_line_scale(line_points) } else { notch };
+        let zooms = crate::canvas::scroll_speed::wheel_zooms(modifiers);
+        let notch = if zooms && unit == egui::MouseWheelUnit::Line { notch * zoom_line_scale(line_points) } else { notch };
         let event =
             || egui::Event::MouseWheel { unit, delta: notch, phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Wheel, modifiers };
         // As `ui.key` and `ui.drag`: the held set goes into the input state first and is released

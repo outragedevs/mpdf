@@ -82,12 +82,36 @@ pub fn screenshot(job: &Job, out: &Path) -> Result<(), String> {
     write_identity(job, out)?;
     refuse_running(job)?;
     let log_start = mpdf_log_len(job);
-    let control = out.join("control.json");
+    // The control file holds the channel's token: it goes in a folder of the agent's own, not in
+    // the run folder that is copied off the server, and is removed however the run ends.
+    let private = PrivateDir::create(&job.id)?;
+    let control = private.0.join("control.json");
     let app = launch(job, &["--control".into(), control.as_os_str().to_string_lossy().into_owned()])?;
     let result = screenshot_app(job, out, control_cli, &control, &app);
     let closed = close(job, &app);
     copy_mpdf_log(job, out, log_start);
     result.and(closed)
+}
+
+/// A folder in the agent user's own temporary folder (which other users cannot read), removed
+/// when dropped.
+struct PrivateDir(std::path::PathBuf);
+
+impl PrivateDir {
+    fn create(id: &str) -> Result<Self, String> {
+        let stamp = DateTime::<Utc>::from(SystemTime::now()).format("%Y%m%dT%H%M%S%.9f");
+        let dir = std::env::temp_dir().join(format!("rds-bench-{id}-{stamp}-{}", std::process::id()));
+        std::fs::create_dir(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+        Ok(Self(dir))
+    }
+}
+
+impl Drop for PrivateDir {
+    fn drop(&mut self) {
+        if let Err(e) = std::fs::remove_dir_all(&self.0) {
+            err!("rds-bench: cannot remove {}: {e}", self.0.display());
+        }
+    }
 }
 
 /// Writes `tags.json` and `run.json`: the run's id and the setup it measures.
@@ -102,7 +126,7 @@ fn write_identity(job: &Job, out: &Path) -> Result<(), String> {
             exe: job.exe.to_string_lossy().into_owned(),
             exe_sha256: identity::sha256_file(&job.exe)?,
             args: job.args.clone(),
-            env: job.env.clone(),
+            env: identity::effective_env(std::env::vars_os(), &job.env),
             pdf: job.pdf.to_string_lossy().into_owned(),
             pdf_sha256: identity::sha256_file(&job.pdf)?,
             plan: job.plan,
@@ -248,6 +272,11 @@ fn scroll_app(job: &Job, out: &Path, clock: &Clock, app: &App, launched: Instant
         // the 50 ms between notches.
         let checked =
             tags::target_under_cursor(window_at_cursor(&hwnd), hwnd.IsWindowEnabled()).and_then(|()| tags::app_has_focus(focused_window(&hwnd)));
+        // A notch sent once the scroll phase is over would land in the idle phase, which counts
+        // as time without input.
+        let checked = checked.and_then(|()| {
+            tags::before_end(Instant::now(), scroll_end).map_err(|()| "the scroll phase is over, so the plan can no longer be kept".to_owned())
+        });
         if let Err(why) = checked {
             stopped = Some((Instant::now(), format!("stopped before notch {index} of {}: {why}", offsets.len())));
             break;
@@ -256,7 +285,9 @@ fn scroll_app(job: &Job, out: &Path, clock: &Clock, app: &App, launched: Instant
         let actual = Instant::now();
         let late = actual.saturating_duration_since(planned).as_secs_f64() * 1000.0;
         wheel.push_str(&format!("{index},{},{},{late:.1}\n", fmt(wall(planned)), fmt(wall(actual))));
-        if let Err(why) = tags::on_schedule(index, late, MAX_LATE_MS) {
+        let on_time = tags::on_schedule(index, late, MAX_LATE_MS)
+            .and_then(|()| tags::before_end(actual, scroll_end).map_err(|()| format!("it went out {late:.1} ms late, after the scroll phase ended")));
+        if let Err(why) = on_time {
             stopped = Some((actual, format!("stopped after notch {index} of {}: {why}", offsets.len())));
             break;
         }
