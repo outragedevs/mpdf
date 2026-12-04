@@ -5,8 +5,9 @@ use std::path::Path;
 
 /// Largest PNG file read; a 5120×2880 screenshot is well under this.
 const MAX_FILE_BYTES: u64 = 256 * 1024 * 1024;
-/// Most bytes the decoder may allocate for one image (RGBA 16384×16384).
-const MAX_DECODED_BYTES: usize = 1024 * 1024 * 1024;
+/// Most bytes one image may take decoded, and again as RGBA (8192×8192 RGBA). `compare` holds
+/// two images and briefly a third buffer, so it stays under 1 GiB.
+const MAX_DECODED_BYTES: usize = 256 * 1024 * 1024;
 
 /// How far two images of the same size are apart.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,7 +50,11 @@ fn read_rgba(path: &Path) -> Result<(u32, u32, Vec<u8>), String> {
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     let mut reader = decoder.read_info().map_err(|e| fail(&format!("not a readable PNG: {e}")))?;
     let size = reader.output_buffer_size().ok_or_else(|| fail("image too large"))?;
-    if size > MAX_DECODED_BYTES {
+    // The RGBA copy made below is 4 bytes a pixel whatever the PNG's own format, so bound that
+    // too, before anything is decoded.
+    let (width, height) = reader.info().size();
+    let rgba_bytes = u64::from(width).saturating_mul(u64::from(height)).saturating_mul(4);
+    if size > MAX_DECODED_BYTES || rgba_bytes > u64::try_from(MAX_DECODED_BYTES).unwrap_or(u64::MAX) {
         return Err(fail("image too large"));
     }
     let mut buf = vec![0; size];
@@ -98,6 +103,38 @@ mod tests {
         write_png(&dir.join("b.png"), 2, 2, &other);
         assert_eq!(compare(&dir.join("a.png"), &dir.join("b.png")).unwrap(), Diff { max_channel: 1, pixels_differing: 1 });
         assert_eq!(compare(&dir.join("a.png"), &dir.join("a.png")).unwrap(), Diff { max_channel: 0, pixels_differing: 0 });
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A PNG chunk with its CRC (the decoder checks it).
+    fn chunk(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
+        let mut crc = 0xFFFF_FFFFu32;
+        for byte in kind.iter().chain(data) {
+            crc ^= u32::from(*byte);
+            for _ in 0..8 {
+                crc = if crc & 1 == 1 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 };
+            }
+        }
+        let mut out = u32::try_from(data.len()).unwrap().to_be_bytes().to_vec();
+        out.extend_from_slice(kind);
+        out.extend_from_slice(data);
+        out.extend_from_slice(&(!crc).to_be_bytes());
+        out
+    }
+
+    #[test]
+    fn a_greyscale_png_too_large_as_rgba_is_refused_before_decoding() {
+        let dir = temp_dir("png-diff-huge");
+        // 9000×8000 greyscale: 72 MB as the PNG stores it, 288 MB as RGBA.
+        let mut ihdr = 9000u32.to_be_bytes().to_vec();
+        ihdr.extend_from_slice(&8000u32.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 0, 0, 0, 0]);
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        png.extend(chunk(b"IHDR", &ihdr));
+        png.extend(chunk(b"IDAT", &[0x78, 0x9c]));
+        std::fs::write(dir.join("huge.png"), png).unwrap();
+        write_png(&dir.join("a.png"), 2, 2, &[0; 16]);
+        assert!(compare(&dir.join("huge.png"), &dir.join("a.png")).unwrap_err().contains("too large"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

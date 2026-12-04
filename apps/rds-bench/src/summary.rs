@@ -143,43 +143,35 @@ impl Session {
 /// Works out a run's numbers from its counters, phases and GDI readings.
 pub fn summarize(samples: &Samples, phases: &Phases, process_names: &[String], session: &Session, gdi: &[GdiSample]) -> RunSummary {
     let mut missing = Vec::new();
-    let app_instances: Option<Vec<String>> = session.app_pids.as_ref().map(|pids| instances_with_pids(samples, pids));
     if session.app_pids.is_none() {
         missing.push("app_pids (pids.json): the app's counters are picked by process name".into());
     }
-    let app = |p: &CounterPath<'_>| {
-        p.instance.is_some_and(|i| match &app_instances {
-            Some(instances) => instances.iter().any(|a| a == i),
-            None => process_matches(i, process_names),
-        })
-    };
-
-    let cpu = |filter: &dyn Fn(&CounterPath<'_>) -> bool, label: &str, missing: &mut Vec<String>| {
-        per_row_sum(samples, names::PROCESS, names::PROCESSOR_TIME, filter, label, missing)
-    };
     let app_label = process_label(process_names);
-    let app_cpu = cpu(&app, &app_label, &mut missing);
+    // A Process counter of the app, row by row: by the recorded pids (each row's `ID Process`
+    // decides, since Windows renumbers `name#N` instances when processes come and go), else by
+    // process name.
+    let app_rows = |counter: &str, missing: &mut Vec<String>| match &session.app_pids {
+        Some(pids) => per_row_by_pid(samples, counter, pids, &app_label, missing),
+        None => {
+            let by_name = |p: &CounterPath<'_>| p.instance.is_some_and(|i| process_matches(i, process_names));
+            per_row_sum(samples, names::PROCESS, counter, &by_name, &app_label, missing)
+        }
+    };
+    let app_cpu = app_rows(names::PROCESSOR_TIME, &mut missing);
     let scroll_cpu_core_pct = app_cpu.as_ref().and_then(|rows| median_in(samples, rows, |t| phases.scroll(t)));
     let idle_cpu_core_pct = app_cpu.as_ref().and_then(|rows| median_in(samples, rows, |t| phases.idle(t)));
 
     let mstsc = |p: &CounterPath<'_>| p.instance.is_some_and(|i| base_name(i).eq_ignore_ascii_case(names::MSTSC));
-    let client_cpu_core_pct = cpu(&mstsc, names::MSTSC, &mut missing).and_then(|rows| median_in(samples, &rows, |t| phases.scroll(t)));
+    let client_cpu_core_pct = per_row_sum(samples, names::PROCESS, names::PROCESSOR_TIME, &mstsc, names::MSTSC, &mut missing)
+        .and_then(|rows| median_in(samples, &rows, |t| phases.scroll(t)));
 
     let dwm_cpu_core_pct = match session.dwm_pid {
         None => {
             missing.push("session_dwm_pid (tags.json)".into());
             None
         }
-        Some(pid) => match instance_with_pid(samples, pid) {
-            None => {
-                missing.push(format!("\\{}(*)\\{} = {pid}", names::PROCESS, names::ID_PROCESS));
-                None
-            }
-            Some(instance) => {
-                let this = |p: &CounterPath<'_>| p.instance == Some(instance.as_str());
-                cpu(&this, &instance, &mut missing).and_then(|rows| median_in(samples, &rows, |t| phases.scroll(t)))
-            }
-        },
+        Some(pid) => per_row_by_pid(samples, names::PROCESSOR_TIME, &[pid], &format!("dwm, pid {pid}"), &mut missing)
+            .and_then(|rows| median_in(samples, &rows, |t| phases.scroll(t))),
     };
 
     let (output_fps, skipped_server_fps, encoding_ms) = match session.remotefx_instance() {
@@ -203,7 +195,7 @@ pub fn summarize(samples: &Samples, phases: &Phases, process_names: &[String], s
         })
     };
 
-    let handles = per_row_sum(samples, names::PROCESS, names::HANDLE_COUNT, &app, &app_label, &mut missing);
+    let handles = app_rows(names::HANDLE_COUNT, &mut missing);
     let (handles_first, handles_last) = match handles {
         Some(rows) => {
             let values = in_phase(samples, &rows, |t| phases.measured(t));
@@ -278,32 +270,49 @@ fn input_delay_pid(instance: &str) -> Option<u32> {
     rest.split_whitespace().next()?.parse().ok()
 }
 
-/// The Process instances whose `ID Process` is one of `pids` in any row.
-fn instances_with_pids(samples: &Samples, pids: &[u32]) -> Vec<String> {
-    samples
-        .columns
-        .iter()
-        .filter_map(|c| {
-            let p = split_path(&c.path)?;
-            let hit = p.object == names::PROCESS
-                && p.counter == names::ID_PROCESS
-                && c.values.iter().flatten().any(|v| pids.iter().any(|pid| *v == f64::from(*pid)));
-            hit.then(|| p.instance.map(str::to_owned)).flatten()
-        })
-        .collect()
-}
-
 fn process_label(process_names: &[String]) -> String {
     if process_names.is_empty() { "<no process names in job.json>".into() } else { process_names.join("|") }
 }
 
-/// The Process instance whose `ID Process` is `pid` in any row.
-fn instance_with_pid(samples: &Samples, pid: u32) -> Option<String> {
-    samples.columns.iter().find_map(|c| {
-        let p = split_path(&c.path)?;
-        let hit = p.object == names::PROCESS && p.counter == names::ID_PROCESS && c.values.iter().flatten().any(|v| *v == f64::from(pid));
-        hit.then(|| p.instance.map(str::to_owned)).flatten()
-    })
+/// The sum of `\\Process(*)\\counter` over the instances whose `ID Process` in the same row is
+/// one of `pids`; a row with none stays `None`. With no such instance in any row, notes the
+/// counter as missing and returns `None`.
+fn per_row_by_pid(samples: &Samples, counter: &str, pids: &[u32], label: &str, missing: &mut Vec<String>) -> Option<Vec<Option<f64>>> {
+    let column = |instance: &str, wanted: &str| {
+        samples
+            .columns
+            .iter()
+            .find(|c| split_path(&c.path).is_some_and(|p| p.object == names::PROCESS && p.instance == Some(instance) && p.counter == wanted))
+    };
+    // Each instance's values with its `ID Process` values.
+    type Pair<'a> = (&'a [Option<f64>], &'a [Option<f64>]);
+    let pairs: Vec<Pair<'_>> = samples
+        .columns
+        .iter()
+        .filter_map(|c| {
+            let p = split_path(&c.path)?;
+            if p.object != names::PROCESS || p.counter != counter {
+                return None;
+            }
+            let ids = column(p.instance?, names::ID_PROCESS)?;
+            Some((c.values.as_slice(), ids.values.as_slice()))
+        })
+        .collect();
+    let ours = |id: Option<f64>| id.is_some_and(|id| pids.iter().any(|pid| id == f64::from(*pid)));
+    let rows: Vec<Option<f64>> = (0..samples.times.len())
+        .map(|row| {
+            pairs
+                .iter()
+                .filter(|(_, ids)| ours(ids.get(row).copied().flatten()))
+                .filter_map(|(values, _)| values.get(row).copied().flatten())
+                .reduce(|a, b| a + b)
+        })
+        .collect();
+    if rows.iter().all(Option::is_none) {
+        missing.push(format!("\\{}({label})\\{counter}", names::PROCESS));
+        return None;
+    }
+    Some(rows)
 }
 
 fn per_row_sum(
@@ -478,7 +487,8 @@ mod tests {
             &samples(&[
                 ("\\Process(mpdf)\\ID Process", &|_| Some(4242.0)),
                 ("\\Process(mpdf#1)\\ID Process", &|_| Some(5555.0)),
-                ("\\Process(helper)\\ID Process", &|_| Some(4250.0)),
+                // Windows hands the instance name to another process at second 4.
+                ("\\Process(helper)\\ID Process", &|s| Some(if s < 4 { 4250.0 } else { 7777.0 })),
                 ("\\Process(mpdf)\\% Processor Time", &scrolling(80.0)),
                 ("\\Process(mpdf#1)\\% Processor Time", &scrolling(300.0)),
                 ("\\Process(helper)\\% Processor Time", &scrolling(5.0)),
@@ -490,7 +500,8 @@ mod tests {
             &session,
             &[],
         );
-        assert_eq!(s.scroll_cpu_core_pct, Some(85.0));
+        // Scroll rows 2..6: 85, 85, then 80, 80 once the helper's name belongs to another process.
+        assert_eq!(s.scroll_cpu_core_pct, Some(82.5));
         assert_eq!(s.input_delay_p95_ms, Some(30.0));
         assert!(!s.missing.iter().any(|m| m.contains("pids.json")), "{:?}", s.missing);
         // Without a session name the RemoteFX metrics are not guessed from another session.

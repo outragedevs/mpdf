@@ -1542,6 +1542,7 @@ fn control_wheel_scrolls_the_page_view_and_rejects_bad_parameters() {
         json!({ "x": p.x, "y": p.y, "dy": -3, "steps": 10_000 }),
         json!({ "x": p.x, "y": p.y, "dy": -3, "unit": "furlong" }),
         json!({ "x": p.x, "y": p.y, "dy": -3, "speed": 2 }),
+        json!({ "x": p.x, "y": p.y, "dy": -3, "modifiers": "ctrl" }),
     ] {
         let err = call(&mut h, &c, "ui.wheel", bad.clone()).unwrap_err();
         assert!(err.starts_with("ui.wheel: "), "{bad}: {err}");

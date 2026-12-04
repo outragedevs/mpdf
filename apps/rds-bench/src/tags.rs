@@ -15,27 +15,43 @@ pub fn parse_os_build(ver: &str) -> Option<String> {
     (!build.is_empty() && build.chars().all(|c| c.is_ascii_digit() || c == '.')).then(|| build.to_owned())
 }
 
-/// Checks that the window under the cursor belongs to the app before each notch: a first-run
-/// dialog or another window there would take the wheel and the run would measure it.
-/// `target_enabled` is whether the app's measured window takes input: a modal dialog of the app's
-/// own disables it (Acrobat's "default PDF application" question is a top-level window of the
-/// same process, so the pid alone lets it pass).
-pub fn target_under_cursor(target_pid: u32, window_pid_at_cursor: Option<u32>, target_enabled: bool) -> Result<(), String> {
-    match window_pid_at_cursor {
-        Some(pid) if pid == target_pid && target_enabled => Ok(()),
-        Some(pid) if pid == target_pid => Err("the app's window is disabled by one of its own dialogs; close first-run dialogs".to_owned()),
-        Some(pid) => Err(format!("another window is under the cursor (pid {pid}); close first-run dialogs")),
+/// A top-level window the driver looked at: its process, and whether it is the window measured.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindowAt {
+    pub pid: u32,
+    pub is_target: bool,
+}
+
+/// Checks that the measured window is the top-level window under the cursor before each notch:
+/// a first-run dialog, a prompt of the app's own or another app's window there would take the
+/// wheel and the run would measure it. `target_enabled` is whether the measured window takes
+/// input: a modal dialog of the app disables it (Acrobat's "default PDF application" question).
+pub fn target_under_cursor(at_cursor: Option<WindowAt>, target_enabled: bool) -> Result<(), String> {
+    match at_cursor {
+        Some(w) if w.is_target && target_enabled => Ok(()),
+        Some(w) if w.is_target => Err("the app's window is disabled by one of its own dialogs; close first-run dialogs".to_owned()),
+        Some(w) => Err(format!("another window (pid {}) is under the cursor; close first-run dialogs and prompts", w.pid)),
         None => Err("no window is under the cursor; close first-run dialogs".to_owned()),
     }
 }
 
-/// Checks that the app's window took the focus after the driver clicked into it: an app without
-/// it may ignore the wheel (mPDF's page view does), and the run would measure nothing.
-pub fn app_has_focus(target_pid: u32, foreground_pid: Option<u32>) -> Result<(), String> {
-    match foreground_pid {
-        Some(pid) if pid == target_pid => Ok(()),
-        Some(pid) => Err(format!("the app's window did not take the focus after a click; pid {pid} has it")),
-        None => Err("no window has the focus after a click into the app's window".to_owned()),
+/// Checks that the measured window has the focus: an app without it may ignore the wheel (mPDF's
+/// page view does), and the run would measure nothing.
+pub fn app_has_focus(focused: Option<WindowAt>) -> Result<(), String> {
+    match focused {
+        Some(w) if w.is_target => Ok(()),
+        Some(w) => Err(format!("the app's window does not have the focus; a window of pid {} has it", w.pid)),
+        None => Err("no window has the focus; the app's window should".to_owned()),
+    }
+}
+
+/// Fails when a notch went out more than `max_late_ms` after its planned time: the agent fell
+/// behind (a busy server), so the input was not the planned steady stream.
+pub fn on_schedule(index: usize, late_ms: f64, max_late_ms: f64) -> Result<(), String> {
+    if late_ms <= max_late_ms {
+        Ok(())
+    } else {
+        Err(format!("notch {index} went out {late_ms:.0} ms late (at most {max_late_ms:.0}); the server was too busy for a steady wheel"))
     }
 }
 
@@ -112,10 +128,13 @@ mod tests {
 
     #[test]
     fn the_target_must_be_under_the_cursor() {
-        assert!(target_under_cursor(42, Some(42), true).is_ok());
-        assert!(target_under_cursor(42, Some(42), false).unwrap_err().contains("disabled"));
-        assert!(target_under_cursor(42, Some(7), true).unwrap_err().contains("pid 7"));
-        assert!(target_under_cursor(42, None, true).is_err());
+        let target = Some(WindowAt { pid: 42, is_target: true });
+        assert!(target_under_cursor(target, true).is_ok());
+        assert!(target_under_cursor(target, false).unwrap_err().contains("disabled"));
+        // A prompt of the app's own process is not the measured window either.
+        assert!(target_under_cursor(Some(WindowAt { pid: 42, is_target: false }), true).unwrap_err().contains("pid 42"));
+        assert!(target_under_cursor(Some(WindowAt { pid: 7, is_target: false }), true).unwrap_err().contains("pid 7"));
+        assert!(target_under_cursor(None, true).is_err());
     }
 
     #[test]
@@ -129,9 +148,16 @@ mod tests {
 
     #[test]
     fn the_app_must_take_the_focus() {
-        assert!(app_has_focus(42, Some(42)).is_ok());
-        assert!(app_has_focus(42, Some(7)).unwrap_err().contains("pid 7"));
-        assert!(app_has_focus(42, None).is_err());
+        assert!(app_has_focus(Some(WindowAt { pid: 42, is_target: true })).is_ok());
+        assert!(app_has_focus(Some(WindowAt { pid: 42, is_target: false })).unwrap_err().contains("pid 42"));
+        assert!(app_has_focus(Some(WindowAt { pid: 7, is_target: false })).unwrap_err().contains("pid 7"));
+        assert!(app_has_focus(None).is_err());
+    }
+
+    #[test]
+    fn a_notch_far_behind_its_time_fails_the_run() {
+        assert!(on_schedule(3, 97.0, 250.0).is_ok());
+        assert!(on_schedule(3, 251.0, 250.0).unwrap_err().contains("notch 3"));
     }
 
     #[test]

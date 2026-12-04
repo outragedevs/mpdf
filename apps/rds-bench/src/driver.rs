@@ -35,6 +35,10 @@ const GDI_INTERVAL: Duration = Duration::from_secs(1);
 const NOTCH: i32 = -120;
 /// Time the app gets to take the focus after the driver's click.
 const FOCUS_SETTLE: Duration = Duration::from_millis(500);
+/// A notch sent later than this after its planned time fails the run: five notch intervals at
+/// the default 20 a second. On the test VM, with mPDF taking five of eight cores, notches went out
+/// up to about 100 ms late.
+const MAX_LATE_MS: f64 = 250.0;
 /// The command lines the agent runs print a few kilobytes; more is cut, not kept.
 const MAX_COMMAND_OUTPUT: usize = 64 * 1024;
 
@@ -44,11 +48,11 @@ pub fn scroll(job: &Job, out: &Path) -> Result<(), String> {
     write_json(&out.join("job.json"), job)?;
     let clock = Clock::new();
     write_json(&out.join("tags.json"), &Tags::read(job))?;
-    refuse_running(job)?;
+    let before = refuse_running(job)?;
     let launched = Instant::now();
     let mut app = launch(job, &[])?;
     let mut owner = None;
-    let result = scroll_app(job, out, &clock, &mut app, launched, &mut owner);
+    let result = scroll_app(job, out, &clock, &mut app, launched, &before, &mut owner);
     let closed = close(&mut app, owner);
     copy_mpdf_log(job, out);
     result.and(closed)
@@ -62,17 +66,17 @@ pub fn screenshot(job: &Job, out: &Path) -> Result<(), String> {
     };
     write_json(&out.join("job.json"), job)?;
     write_json(&out.join("tags.json"), &Tags::read(job))?;
-    refuse_running(job)?;
+    let before = refuse_running(job)?;
     let control = out.join("control.json");
     let mut app = launch(job, &["--control".into(), control.as_os_str().to_string_lossy().into_owned()])?;
     let mut owner = None;
-    let result = screenshot_app(job, out, control_cli, &control, &mut app, &mut owner);
+    let result = screenshot_app(job, out, control_cli, &control, &mut app, &before, &mut owner);
     let closed = close(&mut app, owner);
     copy_mpdf_log(job, out);
     result.and(closed)
 }
 
-fn screenshot_app(job: &Job, out: &Path, cli: &Path, control: &Path, app: &mut Child, owner: &mut Option<u32>) -> Result<(), String> {
+fn screenshot_app(job: &Job, out: &Path, cli: &Path, control: &Path, app: &mut Child, before: &[u32], owner: &mut Option<u32>) -> Result<(), String> {
     let deadline = Instant::now() + WINDOW_TIMEOUT;
     while !control.is_file() {
         if Instant::now() >= deadline {
@@ -83,7 +87,7 @@ fn screenshot_app(job: &Job, out: &Path, cli: &Path, control: &Path, app: &mut C
         }
         std::thread::sleep(Duration::from_millis(200));
     }
-    let (hwnd, pid) = find_window(job, app)?;
+    let (hwnd, pid) = find_window(job, app, before)?;
     *owner = Some(pid);
     maximize(&hwnd);
     // The same settling time a scroll run gives the app before its first notch.
@@ -108,8 +112,16 @@ fn run_cli(cli: &Path, args: &[&str]) -> Result<String, String> {
     Ok(lossy(&output.stdout))
 }
 
-fn scroll_app(job: &Job, out: &Path, clock: &Clock, app: &mut Child, launched: Instant, owner: &mut Option<u32>) -> Result<(), String> {
-    let (hwnd, pid) = find_window(job, app)?;
+fn scroll_app(
+    job: &Job,
+    out: &Path,
+    clock: &Clock,
+    app: &mut Child,
+    launched: Instant,
+    before: &[u32],
+    owner: &mut Option<u32>,
+) -> Result<(), String> {
+    let (hwnd, pid) = find_window(job, app, before)?;
     *owner = Some(pid);
     maximize(&hwnd);
     let rect = hwnd.GetWindowRect().map_err(|e| format!("GetWindowRect: {e}"))?;
@@ -125,12 +137,12 @@ fn scroll_app(job: &Job, out: &Path, clock: &Clock, app: &mut Child, launched: I
     // SetForegroundWindow to a background process like the agent, and mPDF's page view scrolls
     // with the wheel only while its window has the focus. Checked first, so the click lands on
     // the app and not on a dialog.
-    tags::target_under_cursor(pid, owner_at_cursor(), hwnd.IsWindowEnabled())?;
+    tags::target_under_cursor(window_at_cursor(&hwnd), hwnd.IsWindowEnabled())?;
     for flags in [co::MOUSEEVENTF::LEFTDOWN, co::MOUSEEVENTF::LEFTUP] {
         send(w::HwKbMouse::Mouse(w::MOUSEINPUT { dwFlags: flags, ..Default::default() }))?;
     }
     std::thread::sleep(FOCUS_SETTLE);
-    tags::app_has_focus(pid, w::HWND::GetForegroundWindow().map(|h| h.GetWindowThreadProcessId().1))?;
+    tags::app_has_focus(focused_window(&hwnd))?;
 
     let gdi = GdiSampler::start(pid, *clock);
     // typeperf expands `\Process(*)` once, when it starts: it starts after the app's window is
@@ -145,6 +157,10 @@ fn scroll_app(job: &Job, out: &Path, clock: &Clock, app: &mut Child, launched: I
     let seconds = idle_end.saturating_duration_since(typeperf_start).as_millis().div_ceil(1000);
     let samples = u64::try_from(seconds).unwrap_or(u64::MAX).saturating_add(TYPEPERF_SPARE_SAMPLES);
     let mut typeperf = Typeperf::start(out, samples)?;
+    // The app's processes, looked at when the counters start, when the scroll ends and at the
+    // end: a helper that lives only part of the run still counts.
+    let session = own_session();
+    let mut seen = app_pids(job, app, session, before);
     let anchor = (Instant::now(), SystemTime::now());
     let wall = |at: Instant| clock.local(system_at(anchor, at));
 
@@ -156,8 +172,8 @@ fn scroll_app(job: &Job, out: &Path, clock: &Clock, app: &mut Child, launched: I
         // Before every notch, not only the first: a dialog that opens mid-run would take the
         // rest, and an app that lost the focus may ignore it. A few microseconds, well inside
         // the 50 ms between notches.
-        let checked = tags::target_under_cursor(pid, owner_at_cursor(), hwnd.IsWindowEnabled())
-            .and_then(|()| tags::app_has_focus(pid, w::HWND::GetForegroundWindow().map(|h| h.GetWindowThreadProcessId().1)));
+        let checked =
+            tags::target_under_cursor(window_at_cursor(&hwnd), hwnd.IsWindowEnabled()).and_then(|()| tags::app_has_focus(focused_window(&hwnd)));
         if let Err(why) = checked {
             stopped = Some((Instant::now(), format!("stopped before notch {index} of {}: {why}", offsets.len())));
             break;
@@ -166,7 +182,12 @@ fn scroll_app(job: &Job, out: &Path, clock: &Clock, app: &mut Child, launched: I
         let actual = Instant::now();
         let late = actual.saturating_duration_since(planned).as_secs_f64() * 1000.0;
         wheel.push_str(&format!("{index},{},{},{late:.1}\n", fmt(wall(planned)), fmt(wall(actual))));
+        if let Err(why) = tags::on_schedule(index, late, MAX_LATE_MS) {
+            stopped = Some((actual, format!("stopped after notch {index} of {}: {why}", offsets.len())));
+            break;
+        }
     }
+    merge(&mut seen, app_pids(job, app, session, before));
     write_file(&out.join("wheel.csv"), wheel.as_bytes())?;
     if let Some((at, why)) = stopped {
         // The run ends here with its files as far as they go; the agent writes `why` to
@@ -177,9 +198,9 @@ fn scroll_app(job: &Job, out: &Path, clock: &Clock, app: &mut Child, launched: I
         return Err(why);
     }
     std::thread::sleep(idle_end.saturating_duration_since(Instant::now()));
-    // The app's processes now, helpers included: `summarize` counts these pids and not the
-    // same app running in another session.
-    write_json(&out.join("pids.json"), &AppPids { app_pids: app_pids(job, app, own_session()) })?;
+    // `summarize` counts these pids, and not the same app running in another session.
+    merge(&mut seen, app_pids(job, app, session, before));
+    write_json(&out.join("pids.json"), &AppPids { app_pids: seen })?;
     write_json(&out.join("phases.json"), &Phases { scroll_start: wall(first_notch), scroll_end: wall(scroll_end), idle_end: wall(idle_end) })?;
     write_file(&out.join("gdi.csv"), gdi.stop().as_bytes())?;
     typeperf.finish(Duration::from_secs(TYPEPERF_SPARE_SAMPLES + 15))?;
@@ -189,10 +210,27 @@ fn scroll_app(job: &Job, out: &Path, clock: &Clock, app: &mut Child, launched: I
     Ok(())
 }
 
-/// The pid owning the top-level window under the cursor. A child window there may belong to a
-/// helper process of the app (an embedded browser view); a dialog is top-level.
-fn owner_at_cursor() -> Option<u32> {
-    w::GetCursorPos().ok().and_then(w::HWND::WindowFromPoint).map(|h| h.GetAncestor(co::GA::ROOT).unwrap_or(h).GetWindowThreadProcessId().1)
+/// The top-level window under the cursor, against the measured window. A child window there may
+/// belong to a helper process of the app (an embedded browser view), so its top-level ancestor
+/// is what counts; a dialog or prompt is top-level itself.
+fn window_at_cursor(target: &w::HWND) -> Option<tags::WindowAt> {
+    let root = w::GetCursorPos().ok().and_then(w::HWND::WindowFromPoint).map(|h| h.GetAncestor(co::GA::ROOT).unwrap_or(h))?;
+    Some(tags::WindowAt { pid: root.GetWindowThreadProcessId().1, is_target: root == *target })
+}
+
+/// The foreground window, against the measured window.
+fn focused_window(target: &w::HWND) -> Option<tags::WindowAt> {
+    let window = w::HWND::GetForegroundWindow()?;
+    Some(tags::WindowAt { pid: window.GetWindowThreadProcessId().1, is_target: window == *target })
+}
+
+/// Adds the pids of `more` that `pids` lacks.
+fn merge(pids: &mut Vec<u32>, more: Vec<u32>) {
+    for pid in more {
+        if !pids.contains(&pid) {
+            pids.push(pid);
+        }
+    }
 }
 
 /// The system time of an instant, from one reading of both clocks.
@@ -329,16 +367,13 @@ fn launch(job: &Job, extra: &[String]) -> Result<Child, String> {
 }
 
 /// The pids whose windows count as the app's: the started process, and processes in this
-/// session named in `process_names` (a launcher may hand over to another process). None of
-/// those ran before the job ([`refuse_running`]).
-fn app_pids(job: &Job, app: &Child, session: Option<u32>) -> Vec<u32> {
+/// session named in `process_names` or after the program (a launcher may hand over to another
+/// process), except those that ran before the job (`before`).
+fn app_pids(job: &Job, app: &Child, session: Option<u32>, before: &[u32]) -> Vec<u32> {
     let mut pids = vec![app.id()];
     if let Some(session) = session {
-        for pid in tags::named_pids(&tasks(&format!("SESSION eq {session}")), &app_names(job)) {
-            if !pids.contains(&pid) {
-                pids.push(pid);
-            }
-        }
+        let found = tags::named_pids(&tasks(&format!("SESSION eq {session}")), &app_names(job));
+        merge(&mut pids, found.into_iter().filter(|p| !before.contains(p)).collect());
     }
     pids
 }
@@ -346,8 +381,12 @@ fn app_pids(job: &Job, app: &Child, session: Option<u32>) -> Vec<u32> {
 /// `process_names` and the started program's own name.
 fn app_names(job: &Job) -> Vec<String> {
     let mut names = job.process_names.clone();
-    names.extend(job.exe.file_stem().map(|s| s.to_string_lossy().into_owned()));
+    names.extend(exe_name(job));
     names
+}
+
+fn exe_name(job: &Job) -> Option<String> {
+    job.exe.file_stem().map(|s| s.to_string_lossy().into_owned())
 }
 
 /// The agent's own session.
@@ -355,14 +394,28 @@ fn own_session() -> Option<u32> {
     tasks(&format!("PID eq {}", std::process::id())).first().map(|t| t.session)
 }
 
-/// Refuses a job whose app already runs in this session: the new start could hand the document
-/// to that instance, and the run would then measure it and close it, unsaved work and all.
-fn refuse_running(job: &Job) -> Result<(), String> {
-    let Some(session) = own_session() else {
-        return Err("cannot tell which session the agent runs in (tasklist)".into());
+/// Refuses a job whose program already runs in this session: the new start could hand the
+/// document to that instance, and the run would then measure it and close it, unsaved work and
+/// all. Returns the pids of the job's named processes that run already (helpers such as a sync
+/// service started at logon), which the run then leaves alone. Fails, rather than starting, when
+/// the processes cannot be listed.
+fn refuse_running(job: &Job) -> Result<Vec<u32>, String> {
+    let listing = |filter: &str| -> Result<Vec<tags::Task>, String> {
+        command_text("tasklist", &["/fo", "csv", "/nh", "/fi", filter])
+            .map(|t| tags::parse_tasklist(&t))
+            .ok_or_else(|| format!("cannot list the processes (tasklist /fi \"{filter}\"), so cannot tell whether the app runs already"))
     };
-    let running = tags::named_pids(&tasks(&format!("SESSION eq {session}")), &app_names(job));
-    if running.is_empty() { Ok(()) } else { Err(format!("{:?} already run in this session (pids {running:?}); close them first", app_names(job))) }
+    let session = listing(&format!("PID eq {}", std::process::id()))?
+        .first()
+        .map(|t| t.session)
+        .ok_or("tasklist does not list the agent itself, so its session is unknown")?;
+    let in_session = listing(&format!("SESSION eq {session}"))?;
+    let program = exe_name(job).into_iter().collect::<Vec<_>>();
+    let running = tags::named_pids(&in_session, &program);
+    if !running.is_empty() {
+        return Err(format!("{program:?} already runs in this session (pids {running:?}); close it first"));
+    }
+    Ok(tags::named_pids(&in_session, &app_names(job)))
 }
 
 /// `pids.json`.
@@ -372,11 +425,11 @@ struct AppPids {
 }
 
 /// The app's largest visible top-level window and the pid that owns it.
-fn find_window(job: &Job, app: &Child) -> Result<(w::HWND, u32), String> {
+fn find_window(job: &Job, app: &Child, before: &[u32]) -> Result<(w::HWND, u32), String> {
     let session = own_session();
     let deadline = Instant::now() + WINDOW_TIMEOUT;
     loop {
-        let pids = app_pids(job, app, session);
+        let pids = app_pids(job, app, session, before);
         let mut best: Option<(w::HWND, u32, i64)> = None;
         // An error only means no window this round; the loop tries again.
         let _ = w::EnumWindows(|hwnd: w::HWND| {

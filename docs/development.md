@@ -194,18 +194,20 @@ the PDF path. The agent looks at the queue every 2 s, moves the job to `queue/ru
 it ends, to `queue/done/`. A job file that does not read, or whose id already has a run folder,
 is refused with a note beside it in `queue/done/`.
 
-A job whose app already runs in the session is refused: the new start could hand the document to
-that instance, and the run would measure and close it. Apps that reopen a document where it was
+A job whose program already runs in the session is refused: the new start could hand the
+document to that instance, and the run would measure and close it. Named helpers that run already
+(a sync service started at logon) are left alone and not counted. Apps that reopen a document where it was
 left need an argument that sets the start (mPDF: `--page 1`), or each run starts further on.
 
 A scroll job starts the app, finds its largest visible window within 30 s, maximizes it, moves the
 cursor to its centre, clicks there (Windows refuses `SetForegroundWindow` to the agent, and
 mPDF's page view scrolls with the wheel only while its window has the focus; a run whose app did
 not take the focus stops) and, after the warm-up (5 s from launch), sends 20 wheel notches a
-second for 20 s, then records 10 s of idle. Before every notch it checks that the top-level window
-under the cursor is the app's, that the app's window is not disabled by a modal dialog of its own,
-and that the app still has the focus: a first-run dialog, or one that opens mid-run, stops the run
-instead of being measured, with the reason in `error.txt`. typeperf starts after the app's window is up: it expands `\Process(*)`
+second for 20 s, then records 10 s of idle. Before every notch it checks that the measured window
+is the top-level window under the cursor and has the focus, and that no modal dialog of the app
+disables it: a first-run dialog or prompt, or one that opens mid-run, stops the run instead of
+being measured, with the reason in `error.txt`. So does a notch sent more than 250 ms after its
+planned time (a server too busy for the agent to keep the steady stream). typeperf starts after the app's window is up: it expands `\Process(*)`
 only when it starts. The app is closed with `taskkill`, by force after 10 s.
 
 A screenshot job (`--kind screenshot --control-cli mpdf-cli.exe`, mPDF only) starts mPDF with
@@ -217,7 +219,7 @@ A screenshot job (`--kind screenshot --control-cli mpdf-cli.exe`, mPDF only) sta
 |---|---|
 | `job.json` | the job as run |
 | `tags.json` | Windows build, client, the last RdpCoreTS graphics events (162, 170), session id and window station name (`RDP-Tcp#1`), the session's dwm process id, screen size |
-| `pids.json` | the app's processes in the session at the end of the idle phase, helpers included |
+| `pids.json` | the app's processes in the session, helpers included, as seen when the counters start, when the scroll ends and at the end |
 | `counters.csv`, `counters.txt` | typeperf's samples, once a second, and the counter list it read |
 | `gdi.csv` | the app's GDI and USER objects, once a second |
 | `wheel.csv` | each notch's planned and actual send time |
@@ -231,10 +233,11 @@ Times are the server's local time, as typeperf writes them.
 **Reading the results.** Copy the run folders to a development machine, then
 `rds-bench summarize RUN_DIR` writes and prints `summary.json` (CPU in percent of one core during
 scrolling and idle, frames sent, encoding time, dwm, input delay p95, GDI and handles; a counter
-the run lacks is `null` and named in `missing`; a run with an `error.txt` is marked `invalid`).
-The app's counters are those of the processes in `pids.json` (by process name for a run without
-it, which also counts the same app in another session), and the RemoteFX counters those of the
-session's own instance: window station `RDP-Tcp#1` is instance `RDP-Tcp 1`. `rds-bench compare
+the run lacks is `null` and named in `missing`; a run with an `error.txt` is marked `invalid`,
+also when it failed before it measured anything). The app's counters are those of the processes
+in `pids.json`, matched by each sample's `ID Process` since Windows renumbers `name#N` instances
+(by process name for a run without it, which also counts the same app in another session), and
+the RemoteFX counters those of the session's own instance: window station `RDP-Tcp#1` is instance `RDP-Tcp 1`. `rds-bench compare
 RUN_DIR RUN_DIR...` says whether repeated runs agree within 10 %, and refuses invalid runs.
 
 ## Preferences

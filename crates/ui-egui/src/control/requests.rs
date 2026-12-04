@@ -397,7 +397,14 @@ pub(super) fn key_batches(key: egui::Key, modifiers: egui::Modifiers) -> Vec<Vec
 
 fn modifiers(v: Option<&Value>, method: &str) -> Result<egui::Modifiers, String> {
     let mut m = egui::Modifiers::NONE;
-    for name in v.and_then(Value::as_array).into_iter().flatten() {
+    // A modifier given as a bare string ("ctrl") would otherwise be ignored and the input sent
+    // unmodified: a wheel meant to zoom would scroll.
+    let names = match v {
+        None | Some(Value::Null) => &[][..],
+        Some(Value::Array(names)) => names.as_slice(),
+        Some(other) => return Err(format!("{method}: modifiers must be a list such as [\"ctrl\"], got {other}")),
+    };
+    for name in names {
         match name.as_str().unwrap_or("") {
             "command" | "cmd" => m.command = true,
             "shift" => m.shift = true,

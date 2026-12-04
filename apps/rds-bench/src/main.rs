@@ -303,9 +303,22 @@ fn summarize(args: &[String]) -> Result<(), Failure> {
         return Err(usage("usage: rds-bench summarize RUN_DIR"));
     };
     let dir = Path::new(dir);
+    // The agent leaves error.txt when a run failed or was stopped; its numbers are not used. A run
+    // that failed before it measured has no phases or counters, and is still summarised as
+    // invalid, with the reason.
+    let error_path = dir.join("error.txt");
+    let invalid = if error_path.exists() { Some(read_text(&error_path, MAX_JSON_BYTES)?.trim().to_owned()) } else { None };
+    let counters_path = dir.join("counters.csv");
+    if invalid.is_some() && !(dir.join("phases.json").is_file() && counters_path.is_file()) {
+        let result = summary::RunSummary {
+            invalid,
+            missing: vec!["phases.json, counters.csv: the run failed before it measured".into()],
+            ..Default::default()
+        };
+        return write_summary(dir, &result);
+    }
     let job: Job = read_json(&dir.join("job.json"))?;
     let phases: summary::Phases = read_json(&dir.join("phases.json"))?;
-    let counters_path = dir.join("counters.csv");
     let samples = counters::parse_typeperf(&read_text(&counters_path, counters::MAX_CSV_BYTES)?)
         .map_err(|e| Failure { code: 1, message: format!("{}: {e}", counters_path.display()) })?;
     // tags.json and gdi.csv may be absent; the summary then names them in `missing`.
@@ -327,12 +340,12 @@ fn summarize(args: &[String]) -> Result<(), Failure> {
         Vec::new()
     };
     let mut result = summary::summarize(&samples, &phases, &job.process_names, &session, &gdi);
-    // The agent leaves error.txt when a run failed or was stopped; its numbers are not used.
-    let error_path = dir.join("error.txt");
-    if error_path.exists() {
-        result.invalid = Some(read_text(&error_path, MAX_JSON_BYTES)?.trim().to_owned());
-    }
-    let text = serde_json::to_string_pretty(&result).map_err(|e| Failure { code: 1, message: format!("summary: {e}") })?;
+    result.invalid = invalid;
+    write_summary(dir, &result)
+}
+
+fn write_summary(dir: &Path, result: &summary::RunSummary) -> Result<(), Failure> {
+    let text = serde_json::to_string_pretty(result).map_err(|e| Failure { code: 1, message: format!("summary: {e}") })?;
     write_atomically(&dir.join("summary.json"), text.as_bytes())?;
     println!("{text}");
     Ok(())
@@ -387,17 +400,25 @@ fn gfx_log(args: &[String]) -> Result<(), Failure> {
     Ok(())
 }
 
-/// Writes `bytes` to a temporary file beside `path` and returns its path. The temporary name
-/// starts with `.` and does not end in `.json`, so the agent skips it while it is written.
+/// Writes `bytes` to a new temporary file beside `path` and returns its path. The name starts
+/// with `.` and does not end in `.json`, so the agent skips it while it is written; it carries
+/// the process id and a counter and is created exclusively, so two writers never share one.
 fn write_temp(path: &Path, bytes: &[u8]) -> Result<PathBuf, Failure> {
+    use std::io::Write as _;
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let Some(name) = path.file_name() else {
         return Err(usage(format!("`{}` names no file", path.display())));
     };
     let mut temp_name = std::ffi::OsString::from(".");
     temp_name.push(name);
-    temp_name.push(".tmp");
+    temp_name.push(format!(".{}-{}.tmp", std::process::id(), NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
     let temp = path.with_file_name(temp_name);
-    std::fs::write(&temp, bytes).map_err(|e| io_failure("cannot write", &temp, &e))?;
+    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&temp).map_err(|e| io_failure("cannot create", &temp, &e))?;
+    if let Err(e) = file.write_all(bytes) {
+        drop(file);
+        let _ = std::fs::remove_file(&temp);
+        return Err(io_failure("cannot write", &temp, &e));
+    }
     Ok(temp)
 }
 
@@ -575,6 +596,12 @@ mod tests {
         assert!(read(&b).invalid.unwrap().contains("pid 9"));
         let compared = run(&strings(&["compare", a.to_str().unwrap(), b.to_str().unwrap()]));
         assert!(matches!(compared, Err(Failure { code: 1, ref message }) if message.contains("invalid")), "{compared:?}");
+        // A run that failed before it measured has only error.txt (and job.json): still a summary.
+        let early = root.join("early");
+        std::fs::create_dir_all(&early).unwrap();
+        std::fs::write(early.join("error.txt"), "cannot start C:/x.exe: not found\n").unwrap();
+        assert!(run(&strings(&["summarize", early.to_str().unwrap()])).is_ok());
+        assert_eq!(read(&early).invalid.as_deref(), Some("cannot start C:/x.exe: not found"));
         std::fs::remove_dir_all(&root).unwrap();
     }
 
