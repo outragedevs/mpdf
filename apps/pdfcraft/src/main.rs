@@ -322,8 +322,8 @@ fn renderer_choice(value: Option<&str>) -> RendererChoice {
 }
 
 /// Whether an unset `PDFCRAFT_RENDERER` draws on the CPU.
-// trial build, owner 2026-12-04: drawn on the CPU without setting a variable; step 3 replaces this
-// with the remote-session and adapter check
+// The trial build draws on the CPU by default on Windows, so it can be tried without setting a
+// variable; choosing by session type and adapter is still to come.
 const CPU_BY_DEFAULT: bool = cfg!(target_os = "windows");
 
 /// Whether the window is drawn by the CPU painter: when asked for, or by default when
