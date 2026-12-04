@@ -21,15 +21,15 @@
 //! `runner` owns the window and its event loop where eframe would, on eframe's own event loop so
 //! that eframe's wgpu path can take over when the painter can't start.
 
-#![allow(dead_code, reason = "the painter and runner that use these are not wired in yet")]
+#![cfg_attr(not(windows), allow(dead_code, reason = "only the Windows painter and runner use these; their tests run everywhere"))]
 
 mod damage;
 mod marks;
-mod pacing;
+pub(crate) mod pacing;
 #[cfg(windows)]
 mod painter;
 mod raster;
 #[cfg(windows)]
-mod runner;
+pub(crate) mod runner;
 mod stats;
 mod storage;

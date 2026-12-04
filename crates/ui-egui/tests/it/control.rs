@@ -187,6 +187,14 @@ fn reduced_effects_are_observable_and_settable_for_the_session() {
 }
 
 #[test]
+fn the_renderer_is_reported_once_known() {
+    let (mut h, c) = harness();
+    assert_eq!(ok(&mut h, &c, "ui.state", json!({}))["renderer"], Value::Null);
+    h.state_mut().effects.renderer = Some(pdfcraft_ui_egui::effects::Renderer::Software);
+    assert_eq!(ok(&mut h, &c, "ui.state", json!({}))["renderer"], "software");
+}
+
+#[test]
 fn control_resize_reports_observed_dimensions_and_rejects_invalid_sizes() {
     let (mut h, c) = harness();
     for params in [

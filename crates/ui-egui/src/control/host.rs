@@ -164,6 +164,7 @@ impl Host for crate::PdfCraftApp {
                 "software_renderer": self.effects.software_renderer(),
                 "max_fps": self.effects.max_fps(),
             },
+            "renderer": self.effects.renderer.map(crate::effects::Renderer::name),
             "language": self.language,
             "notice": self.toast.as_ref().map(|t| t.0.clone()),
             "progress": self.progress_notice.as_ref().map(|p| json!({ "label": p.label, "fraction": p.fraction })),

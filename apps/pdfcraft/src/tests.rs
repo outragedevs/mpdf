@@ -115,6 +115,29 @@ fn path_from_arg_leaves_plain_paths_and_other_schemes_alone() {
 }
 
 #[test]
+fn the_trial_draws_on_the_cpu_by_default_on_windows_and_a_variable_switches_back() {
+    use super::{RendererChoice, draws_in_software, renderer_choice};
+    let named = if cfg!(target_os = "windows") { RendererChoice::Software } else { RendererChoice::Auto };
+    for v in ["software", " Soft ", "CPU"] {
+        assert_eq!(renderer_choice(Some(v)), named, "{v}");
+    }
+    assert!(draws_in_software(RendererChoice::Auto, true));
+    assert!(!draws_in_software(RendererChoice::Auto, false));
+    assert!(draws_in_software(RendererChoice::Software, false));
+    assert!(!draws_in_software(RendererChoice::Wgpu, true));
+    assert!(!draws_in_software(RendererChoice::Gl, true));
+    assert_eq!(super::CPU_BY_DEFAULT, cfg!(target_os = "windows"));
+}
+
+#[test]
+fn the_cpu_path_keeps_the_30_fps_ceiling_and_drops_the_scroll_cap() {
+    let cpu = super::frame_cap(30, 15, true).unwrap();
+    assert_eq!((cpu.fps(), cpu.scroll_fps()), (30, 30));
+    let gpu = super::frame_cap(30, 15, false).unwrap();
+    assert_eq!((gpu.fps(), gpu.scroll_fps()), (30, 15));
+}
+
+#[test]
 fn opengl_is_the_fallback_unless_a_renderer_was_chosen() {
     use super::{RendererChoice, native_options, renderer_choice, retry_with_gl};
     assert_eq!(renderer_choice(None), RendererChoice::Auto);

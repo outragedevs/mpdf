@@ -157,6 +157,29 @@ renderer), max 30 fps, dithering off`. On the control channel, `ui.set reduced_e
 `{mode, active, software_renderer, max_fps}`. OpenGL (glow) reports no adapter, so there only the overrides
 apply.
 
+### CPU painter (trial branch)
+
+On Windows this branch draws the window on the processor with its own painter
+(`apps/pdfcraft/src/soft/`) instead of wgpu, by default, so that a Remote Desktop session without a
+graphics processor can be tried without setting anything. The painter draws only the parts of the
+window that changed and puts them in the window through GDI (`softbuffer`) as one rectangle per
+frame, which is what Remote Desktop encodes and sends. A frame that looks the same as the one before
+is neither drawn nor presented.
+
+- `PDFCRAFT_RENDERER=wgpu` or `gl` switches back to the GPU renderers; `software` (or `soft`, `cpu`)
+  asks for the painter explicitly. Other systems have no painter and ignore those values.
+- Effects are reduced as on a software adapter, without the notice about drawing without a graphics
+  processor, and without dithering. The 30 frames a second ceiling stays (`PDFCRAFT_MAX_FPS`); the
+  slower rate while scrolling does not apply, and `PDFCRAFT_SCROLL_FPS` is ignored. In a Remote
+  Desktop session frames start at least 33 ms apart.
+- The log says `renderer: software (CPU painter, GDI through softbuffer)`, and `ui.state.renderer`
+  on the control channel reports `software` (`wgpu` and `gl` on the other paths; `null` before the
+  app knows).
+- If the painter can't start on the window, the log says `the CPU painter didn't start: …; drawing
+  with wgpu` and the same window opens with wgpu. OpenGL is not tried after that; if wgpu fails too,
+  mPDF exits with both errors in the log. `PDFCRAFT_SOFTWARE_PROBE_FAIL=1` makes the painter's
+  start-up check fail, to try that fallback on a machine where the painter works.
+
 ## Measuring over Remote Desktop
 
 `apps/rds-bench` measures mPDF and other PDF readers on a Windows server in a Remote Desktop
@@ -270,7 +293,7 @@ preferences in their usual locations.
 | `WGPU_VALIDATION_INDIRECT_CALL` | `1` turns wgpu's check of indirect draw arguments back on. PdfCraft draws nothing indirectly and turns it off, since the compute shader the check needs fails to compile on some drivers (Metal on an Intel Iris Pro), which lost the device at start-up |
 | `PDFCRAFT_REDUCED_EFFECTS` | `1` reduces effects (no shadows, fades, paper under loaded pages, caret blink, system-following animations or dithering) on any adapter; `0` never does; unset, they are reduced while wgpu draws on a CPU (see [Software renderers](#software-renderers)) |
 | `PDFCRAFT_MAX_FPS` | Frames a second while effects are reduced: `1` to `240`, `0` for no cap; unset or anything else, 30 (see [Software renderers](#software-renderers)) |
-| `PDFCRAFT_RENDERER` | `gl` starts with OpenGL (glow) and never loads wgpu; `wgpu` reports a wgpu failure instead of retrying with OpenGL; unset, wgpu is retried with OpenGL when it can't start (see [Renderer fallback](#renderer-fallback)) |
+| `PDFCRAFT_RENDERER` | `gl` starts with OpenGL (glow) and never loads wgpu; `wgpu` reports a wgpu failure instead of retrying with OpenGL; `software` (or `soft`, `cpu`) draws with the CPU painter on Windows, falling back to wgpu (see [CPU painter (trial branch)](#cpu-painter-trial-branch)); unset, the CPU painter on Windows in this trial build, and elsewhere wgpu, retried with OpenGL when it can't start (see [Renderer fallback](#renderer-fallback)) |
 | `PDFCRAFT_BUILD_LABEL` | Build time: a label for a local or patched build (letters, digits, inner dots), shown after the version in `--version`, About and the log (`0.7.1 (titlebar)`). |
 | `CRAFT_FONTS_DIR` | Build time: a [craft-fonts](https://github.com/storytold/craft-fonts) checkout to embed (Japanese fonts) |
 

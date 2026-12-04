@@ -185,6 +185,28 @@ impl FrameCap {
     }
 }
 
+/// What draws the window this start, as the desktop app chose it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Renderer {
+    /// wgpu, on whatever adapter it found.
+    Wgpu,
+    /// OpenGL (glow).
+    OpenGl,
+    /// The desktop app's own painter on the processor, which presents only what changed.
+    Software,
+}
+
+impl Renderer {
+    /// The name the control channel reports (`ui.state.renderer`).
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Wgpu => "wgpu",
+            Self::OpenGl => "gl",
+            Self::Software => "software",
+        }
+    }
+}
+
 /// The app's reduced-effects state. Only [`Self::saved_value`] is saved.
 #[derive(Debug, Default)]
 pub struct Effects {
@@ -201,6 +223,8 @@ pub struct Effects {
     pub frame_cap: Option<FrameCap>,
     /// `PDFCRAFT_RENDER_THREADS`, which decides alone when set.
     pub render_threads: Option<usize>,
+    /// What draws the window; `None` until the desktop app says (tests, the web).
+    pub renderer: Option<Renderer>,
 }
 
 impl Effects {
