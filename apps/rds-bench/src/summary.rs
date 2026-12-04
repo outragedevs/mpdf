@@ -231,8 +231,9 @@ pub struct RunSummary {
     pub handles_last: Option<f64>,
     /// mstsc's CPU during the scroll phase, median; `None` when the client is not on the server.
     pub client_cpu_core_pct: Option<f64>,
-    /// What the server sent the session per second during the scroll phase, median of RemoteFX
-    /// Network's Total Sent Rate (kilobits a second, as Windows documents the counter).
+    /// What the server sent the session per second during the scroll phase, in kilobits a
+    /// second: the median of RemoteFX Network's Total Sent Rate, which Windows reports in bits a
+    /// second (on the test server it reads 8.0 times the growth of Total Sent Bytes a second).
     #[serde(default)]
     pub sent_kbps: Option<f64>,
     /// The app's CPU milliseconds per frame the server sent while scrolling:
@@ -497,7 +498,7 @@ fn sent_rate(samples: &Samples, phases: &Phases, instance: &str, missing: &mut V
         missing.push(format!("\\{}({instance})\\{}", names::REMOTEFX_NETWORK, names::TOTAL_SENT_RATE));
         return None;
     };
-    median_in(samples, &column.values, |t| phases.scroll(t))
+    median_in(samples, &column.values, |t| phases.scroll(t)).map(|bits| bits / 1000.0)
 }
 
 /// A Process instance name without its `#N` suffix.
@@ -770,7 +771,7 @@ mod tests {
                 ("\\RemoteFX Graphics(RDP-Tcp 1)\\Output Frames/Second", &scrolling(28.0)),
                 ("\\RemoteFX Graphics(RDP-Tcp 1)\\Frames Skipped/Second - Insufficient Server Resources", &scrolling(3.0)),
                 ("\\RemoteFX Graphics(RDP-Tcp 1)\\Average Encoding Time", &scrolling(6.5)),
-                ("\\RemoteFX Network(RDP-tcp 1)\\Total Sent Rate", &scrolling(500.0)),
+                ("\\RemoteFX Network(RDP-tcp 1)\\Total Sent Rate", &scrolling(500_000.0)),
                 ("\\User Input Delay per Process(2:4242 <mpdf.exe>)\\Max Input Delay", &|s| Some(f64::from(s * 10))),
                 ("\\User Input Delay per Process(2:4243 <explorer.exe>)\\Max Input Delay", &|_| Some(999.0)),
             ]),
@@ -924,7 +925,7 @@ mod tests {
             &samples(&[
                 ("\\RemoteFX Graphics(RDP-Tcp 1)\\Output Frames/Second", &scrolling(25.0)),
                 // Windows writes the network instance as `RDP-tcp 1`; another session never counts.
-                ("\\RemoteFX Network(RDP-tcp 1)\\Total Sent Rate", &scrolling(6000.0)),
+                ("\\RemoteFX Network(RDP-tcp 1)\\Total Sent Rate", &scrolling(6_000_000.0)),
                 ("\\RemoteFX Network(RDP-tcp 0)\\Total Sent Rate", &scrolling(99999.0)),
             ]),
             &phases(),
@@ -933,6 +934,7 @@ mod tests {
             &Session { name: Some("RDP-Tcp#1".into()), ..Session::default() },
             &job(|_| 50, mpdf),
         );
+        // Bits a second in the counter, kilobits in the summary.
         assert_eq!(s.sent_kbps, Some(6000.0));
         // 50 % of a core is 500 ms a second, over 25 frames a second.
         assert_eq!(s.cpu_ms_per_output_frame, Some(20.0));
