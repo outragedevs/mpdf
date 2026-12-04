@@ -84,6 +84,21 @@ pub fn capture_script(left: i32, top: i32, width: i32, height: i32) -> Option<St
     ))
 }
 
+/// Whether the screen capture shows what mPDF's buffer holds at the same size. The buffer is
+/// the window's client area in pixels; a capture of another size was taken in scaled
+/// coordinates (display scaling above 100 % seen by a process that is not DPI aware) and shows
+/// a part of the window, which compared with the next cycle's same part could pass while the
+/// rest of the window is wrong.
+#[cfg(any(windows, test))]
+pub fn capture_size_matches(buffer: &Path, screen: &Path) -> Result<(), String> {
+    let (bw, bh) = crate::png_diff::size(buffer)?;
+    let (sw, sh) = crate::png_diff::size(screen)?;
+    if (bw, bh) != (sw, sh) {
+        return Err(format!("the capture is {sw}×{sh} pixels but mPDF's buffer is {bw}×{bh}: the screen was read in scaled coordinates"));
+    }
+    Ok(())
+}
+
 /// One row of `soak.csv`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SoakRow {
@@ -345,6 +360,34 @@ fn read_all(pipe: Option<Box<dyn std::io::Read + Send>>) -> Result<std::sync::mp
 mod tests {
     use super::*;
     use chrono::{NaiveDateTime, TimeDelta};
+
+    fn png(path: &Path, width: u32, height: u32) {
+        let file = std::fs::File::create(path).unwrap();
+        let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), width, height);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let pixels = usize::try_from(width * height * 4).unwrap();
+        encoder.write_header().unwrap().write_image_data(&vec![200; pixels]).unwrap();
+    }
+
+    /// At 125 % display scaling a process that is not DPI aware read the window as 1536×792 and
+    /// captured that corner of the 1920×991 window: a capture of another size than mPDF's buffer
+    /// is refused instead of compared.
+    #[test]
+    fn a_capture_of_another_size_than_the_buffer_is_refused() {
+        let dir = std::env::temp_dir().join(format!("rds-bench-capture-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (buffer, screen) = (dir.join("cycle-1.png"), dir.join("screen-1.png"));
+        png(&buffer, 40, 20);
+        png(&screen, 32, 16);
+        let why = capture_size_matches(&buffer, &screen).unwrap_err();
+        assert!(why.contains("32×16") && why.contains("40×20"), "{why}");
+        png(&screen, 40, 20);
+        assert_eq!(capture_size_matches(&buffer, &screen), Ok(()));
+        std::fs::write(&screen, b"not a png").unwrap();
+        assert!(capture_size_matches(&buffer, &screen).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     fn start() -> NaiveDateTime {
         NaiveDateTime::parse_from_str("12/04/2026 20:00:00.000", crate::counters::TIME_FORMAT).unwrap()

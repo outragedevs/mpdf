@@ -290,7 +290,7 @@ impl SoakRun<'_> {
         let screen = self.out.join(soak::picture_name("screen", cycle));
         let captured = if wait_connected(end) {
             report.maximized_at_capture = Some(hwnd.IsZoomed());
-            capture_screen(hwnd, &screen)
+            capture_screen(hwnd, &screen).and_then(|()| soak::capture_size_matches(&png, &screen))
         } else {
             Err("the session was not connected".into())
         };
@@ -330,6 +330,13 @@ fn capture_screen(hwnd: &w::HWND, png: &Path) -> Result<(), String> {
         return Err(format!("powershell wrote no {}", png.display()));
     }
     Ok(())
+}
+
+/// Makes the agent see the screen in pixels. A process that is not DPI aware gets window
+/// rectangles scaled down by the display's scaling (1536×792 for a 1920×991 window at 125 %),
+/// while the screen capture reads pixels: it then took only a corner of the window.
+pub fn see_pixels() -> Result<(), String> {
+    w::SetProcessDPIAware().map_err(|e| format!("SetProcessDPIAware: {e}"))
 }
 
 /// Whether input reaches the session now: `SendInput` fails while the session is disconnected

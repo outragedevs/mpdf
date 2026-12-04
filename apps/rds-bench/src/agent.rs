@@ -24,6 +24,8 @@ pub fn run(queue: &Path, runs: &Path) -> Result<(), String> {
     for dir in [queue, &running, &done, runs] {
         std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     }
+    // Before any window is looked at: rectangles and the screen capture then agree in pixels.
+    driver::see_pixels()?;
     out!("rds-bench agent: polling {} every {} s, results in {}", queue.display(), POLL.as_secs(), runs.display());
     loop {
         for file in queued(queue) {
