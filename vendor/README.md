@@ -50,7 +50,8 @@ The checked-in, resolved Cargo graph pins `winit` to storytold/winit
 `ca1117a77a3ccf766034b2626d27569d87d0fdd2`: storytold/egui
 `725a39fca940f77149ffbb9c58eef405a16997bc` plus the commits that repaint only what
 changed on a software renderer (branch `mpdf/partial-repaint`, ending at `e564680e`),
-plus manual texture filtering on CPU adapters (E24, branch `mpdf/warp-texture-filtering`).
+plus manual texture filtering on CPU adapters (E24, `a3b4ffea`, with its test and doc
+follow-up `ca1117a7`; branch `mpdf/warp-texture-filtering`).
 Neither `vendor/winit` nor `vendor/egui-wgpu` is a root `[patch.crates-io]` path entry. The retained copies
 record the app's earlier patches; their source-reading tests establish provenance,
 while the resolved forks and their behavioral tests establish runtime behavior.

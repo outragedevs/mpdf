@@ -161,8 +161,9 @@ hayro-jbig2 = { git = "https://github.com/storytold/craft-libs", rev = "9eb02be8
 lopdf = { path = "vendor/lopdf" }
 vello_common = { path = "vendor/vello_common" }
 vello_cpu = { path = "vendor/vello_cpu" }
-# The egui and winit crates below are pinned to immutable storytold git revisions (egui
-# 725a39fca940f77149ffbb9c58eef405a16997bc, winit a517b3846ee8457d84ee4975110bfda6797c44dc).
+# The egui and winit crates below are pinned to immutable git revisions: egui to mPDF's fork
+# outragedevs/egui (storytold/egui 725a39fca940f77149ffbb9c58eef405a16997bc plus the commits
+# vendor/README.md lists), winit to storytold/winit a517b3846ee8457d84ee4975110bfda6797c44dc.
 # Only the retained `vendor/winit` and `vendor/egui-wgpu` copies are provenance for the app's
 # earlier patches and their source guards, not path patches; the other `vendor/` entries above
 # remain real path patches. See vendor/README.md and the migration plan.

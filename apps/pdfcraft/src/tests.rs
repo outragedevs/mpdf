@@ -508,7 +508,7 @@ fn pipeline_creation_error_is_returned_and_device_remains_usable() {
 /// On a CPU adapter (WARP, lavapipe) the render state mPDF's window gets filters textures by
 /// hand, so the pipeline has no sampler for the software rasterizer to emulate.
 #[test]
-fn a_cpu_adapter_draws_without_sampling_textures() {
+fn a_cpu_adapter_gets_textures_filtered_by_hand() {
     use eframe::{egui_wgpu, wgpu};
     let _gpu = gpu();
     let mut native = super::native_options(false, eframe::Renderer::Wgpu, false, egui_wgpu::PartialRepaint::Off);
