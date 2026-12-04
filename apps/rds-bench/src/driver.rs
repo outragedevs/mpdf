@@ -114,6 +114,16 @@ impl Drop for PrivateDir {
     }
 }
 
+/// The machine's [`identity::host_id`]; a run that cannot name its machine is refused, since
+/// `compare` could then take runs from two servers as repeats.
+fn machine_host() -> Result<String, String> {
+    command_text("reg", &["query", r"HKLM\SOFTWARE\Microsoft\Cryptography", "/v", "MachineGuid"])
+        .as_deref()
+        .and_then(tags::parse_machine_guid)
+        .map(|guid| identity::host_id(&guid))
+        .ok_or_else(|| "cannot read this machine's MachineGuid, so the run could not say which machine it measured".to_owned())
+}
+
 /// Writes `tags.json` and `run.json`: the run's id and the setup it measures.
 fn write_identity(job: &Job, out: &Path) -> Result<(), String> {
     let tags = Tags::read(job);
@@ -132,6 +142,7 @@ fn write_identity(job: &Job, out: &Path) -> Result<(), String> {
             plan: job.plan,
             client: job.client.clone(),
             os_build: tags.os_build.clone(),
+            host: machine_host()?,
             session: tags.session_name.clone(),
             screen: tags.screen,
         },
@@ -191,8 +202,16 @@ fn run_cli(cli: &Path, args: &[&str]) -> Result<String, String> {
         .spawn()
         .map_err(|e| format!("cannot run {}: {e}", cli.display()))?;
     // A process it started may keep the pipes open, so the reading too ends at the deadline.
-    let stdout = read_pipe(child.stdout.take().map(|p| Box::new(p) as Box<dyn std::io::Read + Send>));
-    let stderr = read_pipe(child.stderr.take().map(|p| Box::new(p) as Box<dyn std::io::Read + Send>));
+    let readers = read_pipe(child.stdout.take().map(|p| Box::new(p) as Box<dyn std::io::Read + Send>))
+        .and_then(|out| Ok((out, read_pipe(child.stderr.take().map(|p| Box::new(p) as Box<dyn std::io::Read + Send>))?)));
+    let (stdout, stderr) = match readers {
+        Ok(readers) => readers,
+        Err(why) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(why);
+        }
+    };
     let end = Instant::now() + CLI_TIMEOUT;
     let timed_out = || format!("{} did not finish within {} s and was ended", what(), CLI_TIMEOUT.as_secs());
     let status = loop {
@@ -246,7 +265,8 @@ fn scroll_app(job: &Job, out: &Path, clock: &Clock, app: &App, launched: Instant
     std::thread::sleep(FOCUS_SETTLE);
     tags::app_has_focus(focused_window(&hwnd))?;
 
-    let readings = JobSampler::start(app, *clock);
+    // A refused thread fails the run here; the caller then closes the app.
+    let readings = JobSampler::start(app, *clock)?;
     // typeperf expands `\Process(*)` once, when it starts: it starts after the app's window is
     // up, or the app's Process and input-delay columns never appear.
     let plan = &job.plan;
@@ -270,8 +290,11 @@ fn scroll_app(job: &Job, out: &Path, clock: &Clock, app: &App, launched: Instant
         // Before every notch, not only the first: a dialog that opens mid-run would take the
         // rest, and an app that lost the focus may ignore it. A few microseconds, well inside
         // the 50 ms between notches.
-        let checked =
-            tags::target_under_cursor(window_at_cursor(&hwnd), hwnd.IsWindowEnabled()).and_then(|()| tags::app_has_focus(focused_window(&hwnd)));
+        // The window under the cursor is the app's also over its side panels, so the point is
+        // checked as well: the notches must reach the page view at the window's centre.
+        let checked = tags::cursor_at(w::GetCursorPos().ok().map(|p| (p.x, p.y)), (cx, cy))
+            .and_then(|()| tags::target_under_cursor(window_at_cursor(&hwnd), hwnd.IsWindowEnabled()))
+            .and_then(|()| tags::app_has_focus(focused_window(&hwnd)));
         // A notch sent once the scroll phase is over would land in the idle phase, which counts
         // as time without input.
         let checked = checked.and_then(|()| {
@@ -525,6 +548,16 @@ fn launch(job: &Job, extra: &[String]) -> Result<App, String> {
     if let Err(e) = object.assign_process(starter.as_raw_handle().addr().cast_signed()) {
         return stop(&mut starter, job_error("cannot put the starter into the run's job object", e));
     }
+    // The app inherits the starter's pipes and keeps them open, so stdout is read up to its
+    // first line (the pid), not to its end; stderr is read only when the starter failed, and
+    // then no app was started. The readers start before `go`, so a refused thread ends the
+    // attempt before anything runs.
+    let readers = first_line(starter.stdout.take())
+        .and_then(|out| Ok((out, read_pipe(starter.stderr.take().map(|p| Box::new(p) as Box<dyn std::io::Read + Send>))?)));
+    let (stdout, stderr) = match readers {
+        Ok(readers) => readers,
+        Err(why) => return stop(&mut starter, why),
+    };
     let go = starter.stdin.take().map(|mut input| {
         use std::io::Write as _;
         input.write_all(b"go\n")
@@ -532,11 +565,6 @@ fn launch(job: &Job, extra: &[String]) -> Result<App, String> {
     if !matches!(go, Some(Ok(()))) {
         return stop(&mut starter, "cannot tell the starter to go".into());
     }
-    // The app inherits the starter's pipes and keeps them open, so stdout is read up to its
-    // first line (the pid), not to its end; stderr is read only when the starter failed, and
-    // then no app was started.
-    let stdout = first_line(starter.stdout.take());
-    let stderr = read_pipe(starter.stderr.take().map(|p| Box::new(p) as Box<dyn std::io::Read + Send>));
     let end = Instant::now() + STARTER_TIMEOUT;
     let status = loop {
         match starter.try_wait() {
@@ -556,9 +584,9 @@ fn launch(job: &Job, extra: &[String]) -> Result<App, String> {
 
 /// Reads a pipe's first line, at most [`MAX_COMMAND_OUTPUT`] bytes, on its own thread; the
 /// result arrives on the channel.
-fn first_line(pipe: Option<std::process::ChildStdout>) -> std::sync::mpsc::Receiver<Vec<u8>> {
+fn first_line(pipe: Option<std::process::ChildStdout>) -> Result<std::sync::mpsc::Receiver<Vec<u8>>, String> {
     let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
+    spawn("pipe reader", move || {
         use std::io::{BufRead as _, Read as _};
         let mut bytes = Vec::new();
         if let Some(pipe) = pipe {
@@ -566,23 +594,29 @@ fn first_line(pipe: Option<std::process::ChildStdout>) -> std::sync::mpsc::Recei
             let _ = reader.read_until(b'\n', &mut bytes);
         }
         let _ = tx.send(bytes);
-    });
-    rx
+    })?;
+    Ok(rx)
+}
+
+/// Starts a thread, as an error rather than a panic when Windows refuses one, so the caller can
+/// end what it started and the agent goes on with the next job.
+fn spawn<T: Send + 'static>(name: &str, work: impl FnOnce() -> T + Send + 'static) -> Result<std::thread::JoinHandle<T>, String> {
+    std::thread::Builder::new().name(name.to_owned()).spawn(work).map_err(|e| format!("cannot start a {name} thread: {e}"))
 }
 
 /// Reads a pipe to its end, at most [`MAX_COMMAND_OUTPUT`] bytes, on its own thread, so a full
 /// pipe never stalls the process; the result arrives on the channel.
-fn read_pipe(pipe: Option<Box<dyn std::io::Read + Send>>) -> std::sync::mpsc::Receiver<Vec<u8>> {
+fn read_pipe(pipe: Option<Box<dyn std::io::Read + Send>>) -> Result<std::sync::mpsc::Receiver<Vec<u8>>, String> {
     let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
+    spawn("pipe reader", move || {
         use std::io::Read as _;
         let mut bytes = Vec::new();
         if let Some(pipe) = pipe {
             let _ = pipe.take(u64::try_from(MAX_COMMAND_OUTPUT).unwrap_or(u64::MAX)).read_to_end(&mut bytes);
         }
         let _ = tx.send(bytes);
-    });
-    rx
+    })?;
+    Ok(rx)
 }
 
 fn exe_name(job: &Job) -> Option<String> {
@@ -779,11 +813,11 @@ struct JobSampler {
 }
 
 impl JobSampler {
-    fn start(app: &App, clock: Clock) -> Self {
+    fn start(app: &App, clock: Clock) -> Result<Self, String> {
         let stop = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&stop);
         let (job, starter) = (Arc::clone(&app.job), app.starter);
-        let thread = std::thread::spawn(move || {
+        let thread = spawn("job reader", move || {
             let mut csv = format!("{JOB_CSV_HEADER}\n");
             let mut members = Members::default();
             while !flag.load(Ordering::Relaxed) {
@@ -811,8 +845,8 @@ impl JobSampler {
                 std::thread::sleep(JOB_INTERVAL);
             }
             csv
-        });
-        Self { stop, thread: Some(thread) }
+        })?;
+        Ok(Self { stop, thread: Some(thread) })
     }
 
     /// Stops reading and returns `job.csv`.

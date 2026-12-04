@@ -679,6 +679,7 @@ mod tests {
             plan: Plan::default(),
             client: "mstsc".into(),
             os_build: Some("10.0.26100.1742".into()),
+            host: "0123456789abcdef".into(),
             session: Some("rdp-tcp#0".into()),
             screen: [1920, 1080],
         };

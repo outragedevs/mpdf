@@ -53,7 +53,8 @@ steps does not take the rest of the turn elsewhere; under a frame cap, at most f
 within its 5 s; one cut off by the deadline, or because the document, dialog or focus changed after its first
 step (the rest would scroll another document), says how many of its frames were applied; one batch goes into
 each frame, never two into repeated passes of one frame; ⌘/Ctrl line notches zoom as far as the
-real wheel's; the reply comes once the request's own last frame of input is drawn); a negative
+real wheel's, and modifiers are set as a real keyboard sets them (`command` is ⌘ on macOS and
+Ctrl elsewhere; `mac_cmd` outside macOS means Ctrl), so a notch never both zooms and scrolls; the reply comes once the request's own last frame of input is drawn); a negative
 `dy` scrolls the document down.
 
 ## Interface appearance
@@ -218,12 +219,13 @@ for a PDF that shows its document title instead of its file name), maximizes it,
 cursor to its centre, clicks there (Windows refuses `SetForegroundWindow` to the agent, and
 mPDF's page view scrolls with the wheel only while its window has the focus; a run whose app did
 not take the focus stops) and, after the warm-up (5 s from launch), sends 20 wheel notches a
-second for 20 s, then records 10 s of idle. Before every notch it checks that the measured window
-is the top-level window under the cursor and has the focus, and that no modal dialog of the app
+second for 20 s, then records 10 s of idle. Before every notch it checks that the cursor is still at
+that point (on another panel of the same window the notches would scroll the panel), that the
+measured window is the top-level window under the cursor and has the focus, and that no modal dialog of the app
 disables it: a first-run dialog or prompt, or one that opens mid-run, stops the run instead of
 being measured, with the reason in `error.txt`. So does the window or its process going away
 during the idle phase, and a notch sent more than 250 ms after its
-planned time (a server too busy for the agent to keep the steady stream). typeperf starts after the app's window is up: it expands `\Process(*)`
+planned time or after the scroll phase ended (a server too busy for the agent to keep the steady stream). typeperf starts after the app's window is up: it expands `\Process(*)`
 only when it starts. At the end each process in the job is asked to close (`taskkill` without `/f`). If the job
 still has processes after 10 s one may be asking to save: they are left open and the run fails,
 unless the job says `--close force`, which only throwaway documents should; then the job's
@@ -241,7 +243,7 @@ most), and saves that state and `ui screenshot`; each call gets 60 s.
 | File | What |
 |---|---|
 | `job.json` | the job as run |
-| `run.json` | the run's id (job id, start time, agent pid) and its setup fingerprint: absolute program path and SHA-256 (the program hashed is the one started), arguments, environment (the job's variables over the inherited `PDFCRAFT_*`, `WGPU_*` and `WEBVIEW2_*` ones), the PDF's absolute path (mPDF reopens a document where it was left, by path) and SHA-256, plan, client label, Windows build, window station and screen size; not the negotiated graphics mode, which Windows logs for the whole server without naming the session (`tags.json` keeps those events); the program or PDF may be at most 4 GiB |
+| `run.json` | the run's id (job id, start time, agent pid) and its setup fingerprint: absolute program path and SHA-256 (the program hashed is the one started), the machine (the first 16 hex digits of a SHA-256 of its Windows `MachineGuid`; a run that cannot read it is refused), arguments, environment (the job's variables over the inherited `PDFCRAFT_*`, `WGPU_*` and `WEBVIEW2_*` ones), the PDF's absolute path (mPDF reopens a document where it was left, by path) and SHA-256, plan, client label, Windows build, window station and screen size; not the negotiated graphics mode, which Windows logs for the whole server without naming the session (`tags.json` keeps those events); the program or PDF may be at most 4 GiB |
 | `tags.json` | Windows build, client, the last RdpCoreTS graphics events (162, 170), session id and window station name (`RDP-Tcp#1`, from `SESSIONNAME` or else `qwinsta`), the session's dwm process id, screen size |
 | `counters.csv`, `counters.txt` | typeperf's samples, once a second, and the counter list it read |
 | `job.csv` | the job, once a second: its CPU time so far (ended processes included), GDI and USER objects summed over its processes, and its pids; blank where a reading failed |
@@ -261,7 +263,9 @@ Times are the server's local time, as typeperf writes them.
 
 **Reading the results.** Copy the run folders to a development machine, then
 `rds-bench summarize RUN_DIR` writes and prints `summary.json` (CPU in percent of one core during
-scrolling and idle, frames sent, encoding time, dwm, input delay p95, GDI and handles; a counter
+scrolling and idle, frames sent, encoding time, dwm, input delay p95, GDI and handles (a
+typeperf row counts for handles only when every process the job listed on both sides of it has a
+value there, so a helper started after typeperf, which has no column, does not leave a partial sum); a counter
 the run lacks is `null` and named in `missing`; a run with an `error.txt` is marked `invalid`,
 also when it failed before it measured anything or its counters were cut off, and so is a run
 in which the app's CPU, the frame rate or the encoding time is missing or has values for less

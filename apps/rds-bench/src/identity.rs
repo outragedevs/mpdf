@@ -42,12 +42,24 @@ pub struct Fingerprint {
     /// `tags.json` keeps the events for reading.
     pub client: String,
     pub os_build: Option<String>,
+    /// The machine measured on, as [`host_id`]: two servers with the same build and screen may
+    /// still render differently (one with a GPU, one without).
+    pub host: String,
     /// The session's window station (`rdp-tcp#1`) and screen size.
     pub session: Option<String>,
     pub screen: [i32; 2],
 }
 
 // The agent hashes and reads the codec; elsewhere these are built only for their tests.
+
+/// A stable name for the machine that does not reveal it: the first 16 hex digits of the
+/// SHA-256 of its Windows `MachineGuid`, which is unique per installation.
+#[cfg(any(windows, test))]
+pub fn host_id(machine_guid: &str) -> String {
+    use sha2::Digest as _;
+    let digest = sha2::Sha256::digest(format!("rds-bench host {}", machine_guid.trim().to_ascii_lowercase()).as_bytes());
+    digest.iter().take(8).map(|b| format!("{b:02x}")).collect()
+}
 
 /// Largest file hashed; a reader's program or a test PDF is far smaller.
 #[cfg(any(windows, test))]
@@ -149,6 +161,7 @@ mod tests {
             plan: Plan::default(),
             client: "mstsc".into(),
             os_build: Some("10.0.26100.1742".into()),
+            host: "0123456789abcdef".into(),
             session: Some("rdp-tcp#1".into()),
             screen: [1920, 1080],
         }
@@ -193,5 +206,14 @@ mod tests {
                 ("wgpu_backend".to_owned(), "dx12".to_owned()),
             ])
         );
+    }
+
+    #[test]
+    fn the_host_id_is_stable_and_does_not_show_the_guid() {
+        let a = super::host_id("6f1a2b3c-0000-4000-8000-123456789abc\r\n");
+        assert_eq!(a, super::host_id("6F1A2B3C-0000-4000-8000-123456789ABC"));
+        assert_eq!(a.len(), 16);
+        assert!(!a.contains("6f1a"));
+        assert_ne!(a, super::host_id("6f1a2b3c-0000-4000-8000-123456789abd"));
     }
 }

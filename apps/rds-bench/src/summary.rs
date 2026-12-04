@@ -166,6 +166,11 @@ impl Members {
     fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
+
+    /// The pids the job listed both at or before and at or after `at`, so running then.
+    fn alive(&self, at: NaiveDateTime) -> Vec<u32> {
+        self.0.iter().filter(|(_, first, last)| *first <= at && at <= *last).map(|(pid, ..)| *pid).collect()
+    }
 }
 
 /// The job's CPU in percent of one core over each interval between two readings, at the
@@ -251,7 +256,12 @@ pub fn summarize(samples: &Samples, phases: &Phases, label: &str, client: &str, 
     if job.is_empty() {
         missing.push("the app's job (job.csv)".into());
     }
-    let app_rows = |counter: &str, missing: &mut Vec<String>| per_row_by_pid(samples, counter, &|pid, at| members.contains(pid, at), label, missing);
+    // A row is the app's sum only when every process the job listed on both sides of it has a
+    // value there: typeperf finds the instances once, when it starts, so a helper started later
+    // has no column and a sum without it would look complete.
+    let app_rows = |counter: &str, missing: &mut Vec<String>| {
+        per_row_by_pid(samples, counter, &|pid, at| members.contains(pid, at), &|at| members.alive(at), label, missing)
+    };
 
     // The job counts every process in it, those that ended included, from its own accounting.
     let cpu = job_cpu(job);
@@ -269,7 +279,7 @@ pub fn summarize(samples: &Samples, phases: &Phases, label: &str, client: &str, 
             missing.push("session_dwm_pid (tags.json)".into());
             None
         }
-        Some(pid) => per_row_by_pid(samples, names::PROCESSOR_TIME, &|p, _| p == pid, &format!("dwm, pid {pid}"), &mut missing)
+        Some(pid) => per_row_by_pid(samples, names::PROCESSOR_TIME, &|p, _| p == pid, &|_| Vec::new(), &format!("dwm, pid {pid}"), &mut missing)
             .and_then(|rows| median_in(samples, &rows, |t| phases.scroll(t))),
     };
 
@@ -373,7 +383,7 @@ fn local_client_cpu(samples: &Samples, phases: &Phases, client: &str, missing: &
         missing.push(format!("{client} CPU: {} mstsc processes ran on the server while scrolling, so the client's own is unknown", pids.len()));
         return None;
     };
-    per_row_by_pid(samples, names::PROCESSOR_TIME, &|p, _| p == pid, names::MSTSC, missing)
+    per_row_by_pid(samples, names::PROCESSOR_TIME, &|p, _| p == pid, &|_| Vec::new(), names::MSTSC, missing)
         .and_then(|rows| median_in(samples, &rows, |t| phases.scroll(t)))
 }
 
@@ -430,6 +440,7 @@ fn per_row_by_pid(
     samples: &Samples,
     counter: &str,
     ours: &dyn Fn(u32, NaiveDateTime) -> bool,
+    required: &dyn Fn(NaiveDateTime) -> Vec<u32>,
     label: &str,
     missing: &mut Vec<String>,
 ) -> Option<Vec<Option<f64>>> {
@@ -457,12 +468,17 @@ fn per_row_by_pid(
     let pid = |id: Option<f64>| id.filter(|id| id.fract() == 0.0 && (0.0..=f64::from(u32::MAX)).contains(id)).map(|id| id as u32);
     let rows: Vec<Option<f64>> = (0..samples.times.len())
         .map(|row| {
-            let at = samples.times.get(row).copied();
-            pairs
+            let at = samples.times.get(row).copied()?;
+            let read: Vec<(u32, f64)> = pairs
                 .iter()
-                .filter(|(_, ids)| pid(ids.get(row).copied().flatten()).zip(at).is_some_and(|(pid, at)| ours(pid, at)))
-                .filter_map(|(values, _)| values.get(row).copied().flatten())
-                .reduce(|a, b| a + b)
+                .filter_map(|(values, ids)| Some((pid(ids.get(row).copied().flatten())?, values.get(row).copied().flatten()?)))
+                .filter(|(pid, _)| ours(*pid, at))
+                .collect();
+            // A process that must be in the sum and has no value here makes the row partial.
+            if required(at).iter().any(|wanted| !read.iter().any(|(pid, _)| pid == wanted)) {
+                return None;
+            }
+            read.iter().map(|(_, v)| *v).reduce(|a, b| a + b)
         })
         .collect();
     if rows.iter().all(Option::is_none) {
@@ -706,6 +722,23 @@ mod tests {
         let unnamed = summarize(&samples(&[]), &phases(), "mpdf", "mstsc", &Session::default(), &readings);
         assert_eq!(unnamed.output_fps, None);
         assert!(unnamed.missing.iter().any(|m| m.contains("session name")), "{:?}", unnamed.missing);
+    }
+
+    #[test]
+    fn a_handle_sum_without_a_running_helper_is_not_reported() {
+        // The helper (4250) joins the job at second 6, after typeperf found its instances, so
+        // it has no column: from then on the sum would leave it out.
+        let readings = job(|_| 10, |s| if s >= 6 { vec![4242, 4250] } else { vec![4242] });
+        let s = summarize(
+            &samples(&[("\\Process(mpdf)\\ID Process", &|_| Some(4242.0)), ("\\Process(mpdf)\\Handle Count", &|s| Some(f64::from(300 + s)))]),
+            &phases(),
+            "mpdf",
+            "mstsc",
+            &Session::default(),
+            &readings,
+        );
+        // Measured rows 2..9: rows 6..9 are partial, so the last is row 5.
+        assert_eq!((s.handles_first, s.handles_last), (Some(302.0), Some(305.0)));
     }
 
     #[test]

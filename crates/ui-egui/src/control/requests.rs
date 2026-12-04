@@ -452,15 +452,25 @@ fn modifiers(v: Option<&Value>, method: &str) -> Result<egui::Modifiers, String>
             other => return Err(format!("{method}: unknown modifier {other:?} (command, shift, alt, ctrl)")),
         }
     }
-    // "command" is ⌘ on macOS and Ctrl elsewhere, as egui expects.
-    if m.command {
-        if cfg!(target_os = "macos") {
-            m.mac_cmd = true;
-        } else {
-            m.ctrl = true;
-        }
+    Ok(as_keyboard_sets(m))
+}
+
+/// The modifiers as a real keyboard reports them to egui: "command" is ⌘ on macOS and Ctrl
+/// elsewhere, and the platform's command key always sets the logical `command` too. Every check
+/// in the app then agrees: one reading only `command` (wheel paging, page scrolling) and one
+/// matching ⌘ or Ctrl (egui's zoom) see the same zoom, so a wheel step never both zooms and
+/// scrolls.
+fn as_keyboard_sets(mut m: egui::Modifiers) -> egui::Modifiers {
+    if cfg!(target_os = "macos") {
+        m.mac_cmd |= m.command;
+        m.command = m.mac_cmd;
+    } else {
+        // No key outside macOS sets mac_cmd: asked for, it means the command key, which is Ctrl.
+        m.ctrl |= m.command || m.mac_cmd;
+        m.mac_cmd = false;
+        m.command = m.ctrl;
     }
-    Ok(m)
+    m
 }
 
 fn rect_param(v: &Value) -> Result<egui::Rect, String> {
@@ -479,7 +489,24 @@ fn zoom_line_scale(line_points: f32) -> f32 {
 
 #[cfg(test)]
 mod wheel_tests {
-    use super::{MAX_WHEEL_STEPS, wheel_steps_fit, wheel_steps_within_timeout, zoom_line_scale};
+    use super::{MAX_WHEEL_STEPS, as_keyboard_sets, wheel_steps_fit, wheel_steps_within_timeout, zoom_line_scale};
+
+    #[test]
+    fn modifiers_are_set_as_a_keyboard_sets_them() {
+        let only = |f: fn(&mut egui::Modifiers)| {
+            let mut m = egui::Modifiers::NONE;
+            f(&mut m);
+            as_keyboard_sets(m)
+        };
+        // The logical command key agrees with the platform's, so no check sees a different key.
+        for m in [only(|m| m.mac_cmd = true), only(|m| m.command = true)] {
+            assert!(m.command, "{m:?}");
+            assert_eq!((m.mac_cmd, m.ctrl), if cfg!(target_os = "macos") { (true, false) } else { (false, true) }, "{m:?}");
+        }
+        // Ctrl is the command key outside macOS only.
+        assert_eq!(only(|m| m.ctrl = true).command, !cfg!(target_os = "macos"));
+        assert_eq!(only(|m| m.shift = true), egui::Modifiers::SHIFT);
+    }
 
     #[test]
     fn synthetic_zoom_notches_are_scaled_like_real_ones() {

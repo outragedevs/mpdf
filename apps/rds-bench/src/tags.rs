@@ -8,6 +8,24 @@ use crate::counters::split_csv_line;
 
 /// The build number in what `cmd /c ver` prints, such as `10.0.26100.4652` from
 /// `Microsoft Windows [Version 10.0.26100.4652]`.
+/// The `MachineGuid` value from `reg query HKLM\SOFTWARE\Microsoft\Cryptography /v MachineGuid`.
+/// Whether the cursor is still where the run put it (within 2 px): moved onto another panel of
+/// the same window, the notches would scroll that panel and not the document.
+pub fn cursor_at(pos: Option<(i32, i32)>, target: (i32, i32)) -> Result<(), String> {
+    match pos {
+        Some((x, y)) if (x - target.0).abs() <= 2 && (y - target.1).abs() <= 2 => Ok(()),
+        Some((x, y)) => Err(format!("the cursor moved from the measured point ({}, {}) to ({x}, {y})", target.0, target.1)),
+        None => Err("the cursor position cannot be read".to_owned()),
+    }
+}
+
+pub fn parse_machine_guid(reg: &str) -> Option<String> {
+    reg.lines().find_map(|line| {
+        let mut words = line.split_whitespace();
+        (words.next()?.eq_ignore_ascii_case("MachineGuid") && words.next()? == "REG_SZ").then(|| words.next().map(str::to_owned)).flatten()
+    })
+}
+
 pub fn parse_os_build(ver: &str) -> Option<String> {
     let (_, rest) = ver.split_once("[Version ")?;
     let (build, _) = rest.split_once(']')?;
@@ -301,5 +319,20 @@ mod tests {
         assert_eq!(super::before_end(9, 10), Ok(()));
         assert_eq!(super::before_end(10, 10), Err(()));
         assert_eq!(super::before_end(11, 10), Err(()));
+    }
+
+    #[test]
+    fn the_machine_guid_is_read_from_reg() {
+        let reg =
+            "\r\nHKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Cryptography\r\n    MachineGuid    REG_SZ    6f1a2b3c-0000-4000-8000-123456789abc\r\n\r\n";
+        assert_eq!(super::parse_machine_guid(reg).as_deref(), Some("6f1a2b3c-0000-4000-8000-123456789abc"));
+        assert_eq!(super::parse_machine_guid("ERROR: not found"), None);
+    }
+
+    #[test]
+    fn a_cursor_moved_off_the_measured_point_stops_the_run() {
+        assert_eq!(super::cursor_at(Some((501, 399)), (500, 400)), Ok(()));
+        assert!(super::cursor_at(Some((120, 400)), (500, 400)).is_err_and(|e| e.contains("(120, 400)")));
+        assert!(super::cursor_at(None, (500, 400)).is_err());
     }
 }
