@@ -351,3 +351,68 @@ fn a_texture_shrunk_one_way_is_filtered_as_shrunk_whichever_way_it_grows() {
     };
     assert_eq!(triangle(&pixels(nearest_enlarging)), triangle(&pixels(TextureOptions::LINEAR)));
 }
+
+/// What a pixel shows depends on that pixel alone, not on where a redrawn rectangle starts: the
+/// same mesh drawn whole, and cut at every column and every row, gives the same pixels past the cut.
+#[test]
+fn a_mesh_cut_by_the_clip_draws_the_same_pixels_past_the_cut() {
+    let (width, height) = (300_usize, 40_usize);
+    let corner = |x: f32, y: f32, u: f32, v: f32, color: Color32| Vertex { pos: pos2(x, y), uv: pos2(u, v), color };
+    // A gradient triangle, colours with steps that aren't whole numbers.
+    let mut gradient = Mesh::default();
+    gradient.vertices.extend([
+        corner(0.3, 0.7, 0.0, 0.0, Color32::from_rgba_premultiplied(250, 3, 40, 255)),
+        corner(297.9, 5.2, 0.0, 0.0, Color32::from_rgba_premultiplied(7, 220, 90, 200)),
+        corner(11.1, 39.6, 0.0, 0.0, Color32::from_rgba_premultiplied(60, 70, 180, 230)),
+    ]);
+    gradient.indices.extend([0, 1, 2]);
+    // A linear-filtered textured triangle, the texture shrunk across and enlarged down.
+    let mut textured_triangle = Mesh::with_texture(TextureId::Managed(1));
+    textured_triangle.vertices.extend([
+        corner(1.2, 0.4, 0.03, 0.0, Color32::WHITE),
+        corner(299.3, 2.9, 0.97, 0.1, Color32::WHITE),
+        corner(3.7, 38.8, 0.11, 0.93, Color32::from_rgba_premultiplied(200, 180, 160, 220)),
+    ]);
+    textured_triangle.indices.extend([0, 1, 2]);
+    // Sampled rectangles: shrunk and enlarged, linear and nearest.
+    let quads = |options: TextureOptions| {
+        let mut mesh =
+            textured(Rect::from_min_max(pos2(0.6, 1.3), pos2(298.7, 19.9)), Rect::from_min_max(pos2(0.01, 0.0), pos2(0.99, 1.0)), Color32::WHITE);
+        mesh.add_rect_with_uv(
+            Rect::from_min_max(pos2(2.2, 20.4), pos2(31.9, 39.1)),
+            Rect::from_min_max(pos2(0.1, 0.2), pos2(0.8, 0.7)),
+            Color32::WHITE,
+        );
+        (mesh, numbered(37, 5, options))
+    };
+    let (linear_quads, linear) = quads(TextureOptions::LINEAR);
+    let (nearest_quads, nearest) = quads(TextureOptions::NEAREST);
+    let shrunk = numbered(6, 6, TextureOptions::LINEAR);
+    let white = solid(Color32::WHITE);
+    let cases: [(&str, &Mesh, &Texture); 4] = [
+        ("gradient triangle", &gradient, &white),
+        ("linear textured triangle", &textured_triangle, &shrunk),
+        ("linear rectangles", &linear_quads, &linear),
+        ("nearest rectangles", &nearest_quads, &nearest),
+    ];
+    for (name, mesh, texture) in cases {
+        let mut whole = Canvas::new(width, height);
+        whole.draw(mesh, texture, whole.all(), 1.0);
+        let mut differing = Vec::new();
+        for cut in 1..width {
+            let mut canvas = Canvas::new(width, height);
+            canvas.draw(mesh, texture, PixelRect::new(cut as i32, 0, width as i32, height as i32), 1.0);
+            if (0..height).any(|y| (cut..width).any(|x| canvas.at(x, y) != whole.at(x, y))) {
+                differing.push(cut);
+            }
+        }
+        for cut in 1..height {
+            let mut canvas = Canvas::new(width, height);
+            canvas.draw(mesh, texture, PixelRect::new(0, cut as i32, width as i32, height as i32), 1.0);
+            if (cut..height).any(|y| (0..width).any(|x| canvas.at(x, y) != whole.at(x, y))) {
+                differing.push(10_000 + cut);
+            }
+        }
+        assert!(differing.is_empty(), "{name}: cuts (column, or 10000 + row) that change pixels past them: {differing:?}");
+    }
+}
