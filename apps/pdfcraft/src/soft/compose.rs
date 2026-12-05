@@ -222,27 +222,22 @@ impl Composer {
         // First pass: what does each tile of the window show?
         self.damage.begin(width, height, mix(u64::from(clear), u64::from(scale.to_bits())), frame.scroll);
         // The buffer holds the region's content where the last frame drew it. Content that
-        // scrolled is moved along with it, and only what scrolled in is drawn; content that moved
-        // farther than the region is big is drawn whole.
+        // scrolled is moved along with it (once the tiles say what of it keeps its pixels), and
+        // only what scrolled in is drawn; content that moved farther than the region is big is
+        // drawn whole.
         let region = self.damage.region();
-        let mut moved = None;
-        let mut shifted = 0_u64;
-        if let (Some(shift), Some(region)) = (self.damage.region_shift(), region)
-            && shift != [0, 0]
+        let mut shift = None;
+        if let (Some(moved), Some(region)) = (self.damage.region_shift(), region)
+            && moved != [0, 0]
         {
             // The offset grows as content scrolls up, so the pixels move the other way.
             #[cfg(test)]
             let width = if self.refuse_shift { 0 } else { width };
-            // A move `shift_rows` refuses leaves the pixels where they were: the region is then
+            // A move `shift_fits` refuses leaves the pixels where they were: the region is then
             // drawn whole, never assumed moved.
-            if let (Ok(dx), Ok(dy)) = (i32::try_from(shift[0].saturating_neg()), i32::try_from(shift[1].saturating_neg()))
-                && let Some((_, count)) = moves(region.rect, dx, dy)
-                && shift_rows(target, width, region.rect, dx, dy)
-            {
-                shifted = u64::try_from(count).unwrap_or(u64::MAX);
-                moved = Some(region.rect);
-            } else {
-                self.damage.forget_region();
+            match (i32::try_from(moved[0].saturating_neg()), i32::try_from(moved[1].saturating_neg())) {
+                (Ok(dx), Ok(dy)) if shift_fits(target.len(), width, region.rect, dx, dy) => shift = Some((region.rect, dx, dy)),
+                _ => self.damage.forget_region(),
             }
         }
         #[cfg(test)]
@@ -291,6 +286,21 @@ impl Composer {
         #[cfg(test)]
         {
             self.phases.finish = lap();
+        }
+        let mut moved = None;
+        let mut shifted = 0_u64;
+        if let Some((rect, dx, dy)) = shift {
+            // Checked above, so it moves. What keeps its pixels stays where it is, and what is
+            // drawn again next needs none of the old ones.
+            let keep: Vec<PixelRect> = self.damage.still().iter().chain(&redrawn).copied().collect();
+            moved = shift_rows_except(target, width, rect, dx, dy, &keep);
+            shifted = moved.map_or(0, |(_, count)| count);
+            moved = moved.filter(|(bounds, _)| !bounds.is_empty());
+        }
+        let moved = moved.map(|(bounds, _)| bounds);
+        #[cfg(test)]
+        {
+            self.phases.shift += lap();
         }
 
         // Second pass: draw the tiles that differ from the last frame.
@@ -396,38 +406,101 @@ fn draw_content(target: &mut Target<'_>, job: &MeshJob<'_>, region: ScrollRegion
 /// nothing: the region is then to be drawn whole. Says whether the pixels moved.
 #[must_use]
 pub(crate) fn shift_rows(target: &mut [u32], width: usize, rect: PixelRect, dx: i32, dy: i32) -> bool {
-    let Some(([across, down], _)) = moves(rect, dx, dy) else { return false };
-    let Some(height) = target.len().checked_div(width).filter(|height| width.checked_mul(*height) == Some(target.len())) else { return false };
-    let (Ok(x0), Ok(y0), Ok(x1), Ok(y1)) = (usize::try_from(rect.x0), usize::try_from(rect.y0), usize::try_from(rect.x1), usize::try_from(rect.y1))
+    shift_fits(target.len(), width, rect, dx, dy) && shift_rows_except(target, width, rect, dx, dy, &[]).is_some()
+}
+
+/// Whether [`shift_rows`] moves `rect` by (`dx`, `dy`) in a buffer of `len` pixels, `width` a row.
+pub(crate) fn shift_fits(len: usize, width: usize, rect: PixelRect, dx: i32, dy: i32) -> bool {
+    shift_plan(len, width, rect, dx, dy).is_some()
+}
+
+/// The window's pixels a move of `rect` by (`dx`, `dy`) writes, in a buffer of `len` pixels and
+/// `width` a row; `None` when [`shift_rows`] refuses it.
+fn shift_plan(len: usize, width: usize, rect: PixelRect, dx: i32, dy: i32) -> Option<PixelRect> {
+    moves(rect, dx, dy)?;
+    let height = len.checked_div(width).filter(|height| width.checked_mul(*height) == Some(len))?;
+    let (Ok(x1), Ok(y1)) = (usize::try_from(rect.x1), usize::try_from(rect.y1)) else { return None };
+    if rect.x0 < 0 || rect.y0 < 0 || x1 > width || y1 > height {
+        return None;
+    }
+    // Inside the buffer, and moved by less than its size: every corner fits an `i32`.
+    Some(PixelRect::new(rect.x0.max(rect.x0 + dx), rect.y0.max(rect.y0 + dy), rect.x1.min(rect.x1 + dx), rect.y1.min(rect.y1 + dy)))
+}
+
+/// As [`shift_rows`], for a move that [`shift_fits`], but the pixels of `keep` (window pixels,
+/// which may overlap) are left as they are: they look the same where they are as in the last
+/// frame, or are drawn again anyway. Only
+/// a move straight up or down leaves pixels: one across moves all of them, as pixels left in a row
+/// could be overwritten by others moving along it. Says what the move wrote (the bounds of the
+/// pixels written, and how many), `None` when it doesn't fit.
+pub(crate) fn shift_rows_except(target: &mut [u32], width: usize, rect: PixelRect, dx: i32, dy: i32, keep: &[PixelRect]) -> Option<(PixelRect, u64)> {
+    let to = shift_plan(target.len(), width, rect, dx, dy)?;
+    let keep = if dx == 0 { keep } else { &[] };
+    let (Ok(to_x0), Ok(to_y0), Ok(to_x1), Ok(to_y1)) =
+        (usize::try_from(to.x0), usize::try_from(to.y0), usize::try_from(to.x1), usize::try_from(to.y1))
     else {
-        return false;
+        return None;
     };
-    if x1 > width || y1 > height {
-        return false;
+    // Where each row's moved part comes from: `dx` and `dy` pixels back.
+    let back = |v: usize, by: i32| if by >= 0 { v.checked_sub(by.unsigned_abs() as usize) } else { v.checked_add(by.unsigned_abs() as usize) };
+    let mut written = PixelRect::default();
+    let mut count = 0_u64;
+    // The rows between the tops and bottoms of what keeps its pixels share their columns to write.
+    let mut edges: Vec<usize> = keep.iter().flat_map(|hole| [hole.y0, hole.y1]).filter_map(|y| usize::try_from(y).ok()).collect();
+    edges.extend([to_y0, to_y1]);
+    edges.retain(|y| (to_y0..=to_y1).contains(y));
+    edges.sort_unstable();
+    edges.dedup();
+    let mut bands: Vec<(usize, usize)> = edges
+        .windows(2)
+        .filter_map(|pair| match pair {
+            [a, b] => Some((*a, *b)),
+            _ => None,
+        })
+        .collect();
+    // Moving down, the rows below are written first, so none is overwritten before it moves.
+    if dy > 0 {
+        bands.reverse();
     }
-    // Every row's ranges are checked before any moves, so a refusal leaves the buffer as it was.
-    let rows = (y1 - y0) - down;
-    let len = (x1 - x0) - across;
-    let fits = |y: usize, x: usize| {
-        y.checked_mul(width).and_then(|at| at.checked_add(x)).and_then(|at| at.checked_add(len)).is_some_and(|end| end <= target.len())
-    };
-    if !fits(y1 - 1, x1 - len) {
-        return false;
-    }
-    // Where each row's moved part starts, before and after.
-    let (from_x, to_x) = if dx >= 0 { (x0, x0 + across) } else { (x0 + across, x0) };
-    for i in 0..rows {
-        // Moving down, the rows below are written first, so none is overwritten before it moves.
-        let i = if dy > 0 { rows - 1 - i } else { i };
-        let (from_y, to_y) = if dy >= 0 { (y0 + i, y0 + i + down) } else { (y0 + down + i, y0 + i) };
-        let at = |y: usize, x: usize| y.checked_mul(width)?.checked_add(x);
-        let (Some(from), Some(to)) = (at(from_y, from_x), at(to_y, to_x)) else { return false };
-        let within = |start: usize| start.checked_add(len).is_some_and(|end| end <= target.len());
-        if within(from) && within(to) {
-            target.copy_within(from..from + len, to);
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    for (band_y0, band_y1) in bands {
+        // The band's columns to write, without what keeps its pixels.
+        spans.clear();
+        spans.push((to_x0, to_x1));
+        let top = i32::try_from(band_y0).unwrap_or(i32::MAX);
+        for hole in keep.iter().filter(|hole| hole.y0 <= top && top < hole.y1) {
+            let (Ok(hx0), Ok(hx1)) = (usize::try_from(hole.x0.max(0)), usize::try_from(hole.x1.max(0))) else { continue };
+            let mut parts = Vec::with_capacity(spans.len() + 1);
+            for &(a, b) in &spans {
+                parts.extend([(a, b.min(hx0)), (a.max(hx1), b)].into_iter().filter(|(a, b)| a < b));
+            }
+            spans = parts;
+        }
+        if spans.is_empty() {
+            continue;
+        }
+        for i in 0..band_y1 - band_y0 {
+            let y = if dy > 0 { band_y1 - 1 - i } else { band_y0 + i };
+            let Some(from_y) = back(y, dy) else { continue };
+            for &(x0, x1) in &spans {
+                let Some(from_x) = back(x0, dx) else { continue };
+                let at = |y: usize, x: usize| y.checked_mul(width)?.checked_add(x);
+                let (Some(from), Some(dest)) = (at(from_y, from_x), at(y, x0)) else { continue };
+                let len = x1 - x0;
+                let within = |start: usize| start.checked_add(len).is_some_and(|end| end <= target.len());
+                if within(from) && within(dest) {
+                    target.copy_within(from..from + len, dest);
+                    count = count.saturating_add(len as u64);
+                }
+            }
+        }
+        for &(x0, x1) in &spans {
+            let pixel = |v: usize| i32::try_from(v).unwrap_or(i32::MAX);
+            let band = PixelRect::new(pixel(x0), pixel(band_y0), pixel(x1), pixel(band_y1));
+            written = if written.is_empty() { band } else { written.union(band) };
         }
     }
-    true
+    Some((written, count))
 }
 
 /// How far (`dx`, `dy`) moves the pixels of `rect`, as whole pixels across and down, and how many

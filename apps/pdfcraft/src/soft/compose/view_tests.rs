@@ -241,6 +241,13 @@ fn scrolls_by_moving_pixels(layout: Layout) {
         // with any painter, and say nothing about scrolling.
         if i >= 45 {
             slow += 1;
+            // The backdrop beside the pages stays where it is: only the pages' pixels move.
+            assert!(
+                frame.painted.shifted * 4 <= region * 3,
+                "{layout:?} frame {i} moved {} pixels of a {region}-pixel region:\n{}",
+                frame.painted.shifted,
+                report()
+            );
             assert!(
                 frame.in_place == window || frame.painted.pixels * 4 <= region,
                 "{layout:?} frame {i} drew {} pixels of a {region}-pixel region:\n{}",

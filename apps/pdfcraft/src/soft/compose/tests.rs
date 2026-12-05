@@ -527,6 +527,43 @@ fn rows_move_by_the_scroll_and_nothing_outside_the_region_changes() {
 }
 
 #[test]
+fn pixels_kept_in_place_neither_move_nor_are_overwritten() {
+    let (width, height) = (8_usize, 6_usize);
+    let before: Vec<u32> = (0..(width * height) as u32).collect();
+    let keep = [PixelRect::new(0, 0, 2, 6), PixelRect::new(5, 2, 8, 4), PixelRect::new(6, 3, 8, 6)];
+    let kept = |x: usize, y: usize| keep.iter().any(|k| (k.x0..k.x1).contains(&(x as i32)) && (k.y0..k.y1).contains(&(y as i32)));
+    for (rect, dx, dy) in [(PixelRect::new(0, 1, 8, 5), 0, -2), (PixelRect::new(0, 1, 8, 6), 0, 2), (PixelRect::new(1, 0, 8, 6), 0, 1)] {
+        let mut buffer = before.clone();
+        let (written, count) = super::shift_rows_except(&mut buffer, width, rect, dx, dy, &keep).expect("the move fits");
+        let moved = shifted_by_hand(&before, width, rect, dx, dy);
+        let mut expected_count = 0;
+        for y in 0..height {
+            for x in 0..width {
+                let at = y * width + x;
+                let (inside, from) = ((rect.y0..rect.y1).contains(&(y as i32)), (rect.y0..rect.y1).contains(&(y as i32 - dy)));
+                let written_here = inside && from && (rect.x0..rect.x1).contains(&(x as i32)) && !kept(x, y);
+                if written_here {
+                    expected_count += 1;
+                    assert_eq!(buffer[at], moved[at], "{rect:?} by ({dx}, {dy}): pixel ({x}, {y}) moved");
+                    assert!(
+                        !written.intersect(PixelRect::new(x as i32, y as i32, x as i32 + 1, y as i32 + 1)).is_empty(),
+                        "({x}, {y}) is in {written:?}"
+                    );
+                } else {
+                    assert_eq!(buffer[at], before[at], "{rect:?} by ({dx}, {dy}): pixel ({x}, {y}) kept");
+                }
+            }
+        }
+        assert_eq!(count, expected_count, "{rect:?} by ({dx}, {dy})");
+    }
+    // A move across moves every pixel, kept or not: pixels left in a row could be overwritten.
+    let rect = PixelRect::new(0, 1, 8, 5);
+    let mut buffer = before.clone();
+    assert!(super::shift_rows_except(&mut buffer, width, rect, 1, -1, &keep).is_some());
+    assert_eq!(buffer, shifted_by_hand(&before, width, rect, 1, -1));
+}
+
+#[test]
 fn a_shift_larger_than_the_region_moves_nothing() {
     let (width, height) = (8_usize, 6_usize);
     let before: Vec<u32> = (0..(width * height) as u32).collect();

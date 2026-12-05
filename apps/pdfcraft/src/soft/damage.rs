@@ -245,6 +245,10 @@ pub(crate) struct Damage {
     /// result tells apart the same things in another order as well as hashing them all in turn.
     previous_inside: Vec<u64>,
     inside: Vec<u64>,
+    /// Of the part of the region whose pixels moved, the window's pixels that look the same
+    /// where they are as in the last frame (`still`): they keep their pixels, neither moved nor
+    /// drawn again.
+    still: Vec<PixelRect>,
     /// This frame's scroll region and its tiles.
     region: Option<RegionGrid>,
     /// The last frame's, when this frame's region is the same rectangle.
@@ -433,11 +437,72 @@ impl Damage {
         if let Some(region) = region {
             rects = rects.into_iter().flat_map(|rect| subtract(rect, region)).collect();
         }
+        self.still = self.still_rects(everything_inside, forced);
         rects.extend(self.region_rects(everything_inside, forced));
         core::mem::swap(&mut self.previous, &mut self.current);
         core::mem::swap(&mut self.previous_inside, &mut self.inside);
         self.last_region = self.region.take();
         merge(rects)
+    }
+
+    /// Window pixel `p` of `region` shows what the last frame showed at `p + shift`: the moved
+    /// pixels are those whose old place was inside the region. All of it without a last region
+    /// there, none when the content didn't move.
+    fn moved(&self, region: ScrollRegion) -> PixelRect {
+        match self.region_shift() {
+            Some([0, 0]) => PixelRect::default(),
+            Some([sx, sy]) => {
+                let back = |v: i32, by: i64| i32::try_from(i64::from(v) - by).unwrap_or(if by > 0 { i32::MIN } else { i32::MAX });
+                region.rect.intersect(PixelRect::new(
+                    back(region.rect.x0, sx),
+                    back(region.rect.y0, sy),
+                    back(region.rect.x1, sx),
+                    back(region.rect.y1, sy),
+                ))
+            }
+            None => region.rect,
+        }
+    }
+
+    /// The window's pixels in the part of the region that moved straight up or down which look
+    /// the same where they are as in the last frame, by the window's tiles with the content in
+    /// them (`inside`): the plain backdrop beside the pages. The buffer already holds them, so
+    /// they are neither moved nor drawn again, and the moved pixels to present are fewer. Their
+    /// tiles hash the content where it is on screen, so a tile the content scrolled through is
+    /// never among them. None when the content moved across: pixels left in place there could be
+    /// overwritten by others moving along the same row.
+    fn still_rects(&self, everything: bool, forced: Option<PixelRect>) -> Vec<PixelRect> {
+        let Some(grid) = self.region.as_ref() else { return Vec::new() };
+        if everything || !matches!(self.region_shift(), Some([0, sy]) if sy != 0) {
+            return Vec::new();
+        }
+        let moved = self.moved(grid.region);
+        let mut rects = Vec::new();
+        let mut open = Vec::new();
+        for row in 0..self.rows {
+            let (y0, y1) = (self.edge(row, self.height), self.edge(row + 1, self.height));
+            if y1 <= moved.y0 || y0 >= moved.y1 {
+                continue;
+            }
+            // The tiles between the runs that changed.
+            let mut from = 0;
+            let mut runs = Vec::new();
+            for (first, end) in self.runs(row, (&self.previous_inside, &self.inside), false, forced).into_iter().chain([(self.columns, self.columns)])
+            {
+                if first > from {
+                    runs.push(PixelRect::new(self.edge(from, self.width), y0, self.edge(first, self.width), y1).intersect(moved));
+                }
+                from = end;
+            }
+            grow(&mut rects, &mut open, runs);
+        }
+        rects
+    }
+
+    /// What of the moved part of this frame's region keeps its pixels (see `still`), as the
+    /// last [`finish`](Self::finish) found it.
+    pub(crate) fn still(&self) -> &[PixelRect] {
+        &self.still
     }
 
     /// The parts of the region to redraw.
@@ -453,21 +518,7 @@ impl Damage {
         let Some(grid) = self.region.as_ref() else { return Vec::new() };
         let (region, visible) = (grid.region, grid.region.visible());
         let last = self.last_region.as_ref();
-        // Window pixel `p` shows what the last frame showed at `p + shift`: the moved pixels are
-        // those whose old place was inside the region.
-        let moved = match self.region_shift() {
-            Some([0, 0]) => PixelRect::default(),
-            Some([sx, sy]) => {
-                let back = |v: i32, by: i64| i32::try_from(i64::from(v) - by).unwrap_or(if by > 0 { i32::MIN } else { i32::MAX });
-                region.rect.intersect(PixelRect::new(
-                    back(region.rect.x0, sx),
-                    back(region.rect.y0, sy),
-                    back(region.rect.x1, sx),
-                    back(region.rect.y1, sy),
-                ))
-            }
-            None => region.rect,
-        };
+        let moved = self.moved(region);
         let scrolled_in = if last.is_some() { subtract(region.rect, moved) } else { Vec::new() };
         // Of a tile in the moved part: everything, when its content changed; else what floated
         // over it then and now (content pixels), which may be nothing.
@@ -516,6 +567,10 @@ impl Damage {
                 }
             }
             grow(&mut rects, &mut open, runs);
+        }
+        // What looks the same where it is keeps its pixels (`still_rects`).
+        for hole in &self.still {
+            rects = rects.into_iter().flat_map(|rect| subtract(rect, *hole)).collect();
         }
         if scrolled_in.is_empty() {
             return rects;
