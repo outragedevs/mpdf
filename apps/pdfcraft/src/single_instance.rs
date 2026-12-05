@@ -94,8 +94,9 @@ impl Server {
     }
 
     /// Take no more files, as dropping it does, and hand back the requests the UI hasn't picked
-    /// up yet, in the order they arrived. The process that starts itself again on wgpu passes
-    /// them on: their launches were told `ok` and opened no window of their own.
+    /// up yet, in the order they arrived. The process that starts itself again on wgpu names
+    /// each such file in its log: their launches were told `ok` and opened no window of their
+    /// own, and from now on a launch is told this window is closing.
     #[cfg_attr(not(windows), allow(dead_code))]
     pub fn close(self) -> Vec<OsEvent> {
         let mut inbox = self.inbox.lock().unwrap_or_else(PoisonError::into_inner);

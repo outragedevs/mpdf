@@ -649,7 +649,7 @@ impl eframe::App for PdfCraftApp {
         self.guarded_frame(|app| app.answer_restart(ctx));
         // Ready to restart, the documents are what their snapshots hold: nothing may change them
         // any more (a queued edit, a job's result, a key), as the next process wouldn't see it.
-        if restart::ready(ctx).is_some() {
+        if restart::ready(ctx) {
             return;
         }
         self.guarded_frame(|app| app.logic_unguarded(ctx));
@@ -661,7 +661,7 @@ impl eframe::App for PdfCraftApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.begin_ui();
         // As in `logic`: after the restart's snapshots, no click or key reaches a document.
-        if restart::ready(ui.ctx()).is_some() {
+        if restart::ready(ui.ctx()) {
             self.end_ui();
             return;
         }
@@ -681,11 +681,21 @@ impl PdfCraftApp {
     /// every unsaved change for the next process and close without the "save changes?" question,
     /// which nobody could see. Typing not yet in its document goes in first, as Save does; every
     /// document with unsaved changes then gets a recovery snapshot, also while autosave is off,
-    /// and the recovery folder is let go, so the next start offers them, with those in no file (a
-    /// compare report), which nothing else would bring back. The saved documents are named to
-    /// open again, in tab order, then the files asked for that aren't open yet. If a snapshot
-    /// can't be written, the restart is refused
-    /// and the window and its documents stay: unsaved work is never left behind.
+    /// which the next start offers through its usual recovery question. The paths of the other
+    /// documents are written to the recovery folder for the next start to open, best effort
+    /// (`RecoveryStore::write_restart_files`), and the recovery folder is let go.
+    ///
+    /// Unsaved work is never left behind: when typing can't go into its document, text is in no
+    /// document, or a snapshot can't be written, the restart is refused and the window and its
+    /// documents stay.
+    ///
+    /// What is not yet or not at all a document is deliberately neither kept nor a reason to
+    /// refuse: the Combine files list, images waiting in "Create PDF from images", files still
+    /// opening or waiting for their password, and saved documents in no file (a compare report,
+    /// an attachment in its own tab). Each still has its source (a file, the attachment in its
+    /// document, the control channel's client), a normal quit drops them without asking
+    /// too, and refusing would keep a window that can no longer be shown waiting on a dialog
+    /// nobody can see (the owner's decision; the pull request's "Known limits").
     pub(crate) fn answer_restart(&mut self, ctx: &egui::Context) {
         let Some(reason) = restart::pending(ctx) else { return };
         log::warn!("getting ready to restart: {reason}");
@@ -716,38 +726,11 @@ impl PdfCraftApp {
                 failed.push(doc.name.clone());
             }
         }
-        // A document being opened from memory alone (an attachment, one waiting for its
-        // password) has no file the next process could open: the restart waits until it is open
-        // or cancelled. A recovery snapshot being opened stays in the recovery folder.
-        let in_memory = self.pending_opens.iter().filter(|p| p.path.is_none() && p.recovered.is_none()).map(|p| &p.name);
-        let in_memory = in_memory.chain(self.password_prompt.iter().filter(|p| p.path.is_none() && p.recovered.is_none()).map(|p| &p.name));
-        for name in in_memory {
-            if !failed.contains(name) {
-                failed.push(name.clone());
-            }
-        }
-        // Staging that is not a document is deliberately neither kept nor a reason to refuse:
-        // the Combine files list and images waiting in "Create PDF from images". A normal quit
-        // drops them without asking too, their files stay where they were, and refusing would
-        // keep a window that can no longer be shown waiting on a dialog nobody can see (the
-        // owner's decision; the pull request's "Known limits").
         // Autosave off: snapshots just for the restart, where the next start looks for them.
         let one_off = self.recovery.is_none();
         let store = self.recovery.clone().or_else(|| self.restart_store.clone()).or_else(|| RecoveryStore::default_dir().map(RecoveryStore::new));
-        let mut without_file: Vec<DocId> = Vec::new();
         if let Some(store) = &store {
             self.autosave_into(store);
-            without_file = self.snapshot_documents_without_file(store, &mut failed);
-        } else {
-            // No recovery folder at all: a document the next process can't open from a file
-            // can't be kept either.
-            for view in &self.views {
-                if let Some(doc) = self.session.get(view.id).filter(|d| !d.dirty && !self.reopens_from_disk(view.id))
-                    && !failed.contains(&doc.name)
-                {
-                    failed.push(doc.name.clone());
-                }
-            }
         }
         // Each document with unsaved changes has its snapshot now, or it names itself here.
         let mut seen: Vec<DocId> = Vec::new();
@@ -765,15 +748,6 @@ impl PdfCraftApp {
         if !failed.is_empty() {
             let why = format!("unsaved changes in {} could not be kept for a restart", failed.join(", "));
             log::error!("{why}; not restarting");
-            if let Some(store) = &store {
-                // The snapshots of documents in no file were only for the restart: nothing
-                // removes them while the documents stay unchanged.
-                for doc in &without_file {
-                    if let Some(key) = self.recovery_keys.remove(doc) {
-                        store.remove(&key);
-                    }
-                }
-            }
             if one_off && let Some(store) = &store {
                 // Nothing removes these once the documents are saved: take them back, and leave
                 // the documents due so the next attempt writes them again.
@@ -785,36 +759,33 @@ impl PdfCraftApp {
             restart::refuse(ctx, why);
             return;
         }
+        // The saved documents, in tab order, for the next start to open as it opens any file.
+        // A saved document in no file (a compare report, an attachment opened in its own tab)
+        // has nothing to open again: like staging, it still has its source, and is dropped.
+        let mut paths: Vec<String> = Vec::new();
+        for view in &self.views {
+            let Some(doc) = self.session.get(view.id).filter(|d| !d.dirty) else { continue };
+            match &doc.path {
+                Some(path) if !paths.contains(path) => paths.push(path.clone()),
+                Some(_) => {}
+                None => log::warn!("{} is in no file and doesn't open again after the restart", doc.name),
+            }
+        }
+        match &store {
+            Some(store) => {
+                if let Err(e) = store.write_restart_files(&paths) {
+                    log::warn!(
+                        "the files to open after the restart couldn't be written down ({e}); {} saved document(s) don't open again",
+                        paths.len()
+                    );
+                }
+            }
+            None => log::warn!("no recovery folder: {} saved document(s) don't open again after the restart", paths.len()),
+        }
         if let Some(store) = &self.recovery {
             store.release();
         }
-        let mut paths: Vec<std::path::PathBuf> = Vec::new();
-        let mut seen: Vec<DocId> = Vec::new();
-        for view in &self.views {
-            if seen.contains(&view.id) {
-                continue;
-            }
-            seen.push(view.id);
-            // A document with unsaved changes waits in the recovery folder, with its path, as
-            // does one whose file is gone (`without_file`). That was decided once, when the
-            // snapshots were written: asking the disk again could find the file gone only now,
-            // and the document would be neither kept nor named.
-            if let Some(path) = self.session.get(view.id).filter(|d| !d.dirty && !without_file.contains(&view.id)).and_then(|d| d.path.as_deref()) {
-                paths.push(std::path::PathBuf::from(path));
-            }
-        }
-        // Files asked for that aren't open yet (read in the background, waiting for room in its
-        // queue, or for their password) open in the next process too, after the tabs. A
-        // recovery snapshot being opened stays in the recovery folder, which offers it again.
-        let asked = self.pending_opens.iter().filter(|p| p.recovered.is_none()).filter_map(|p| p.path.clone());
-        let asked = asked.chain(self.deferred_opens.iter().map(|d| d.path.clone()));
-        let asked = asked.chain(self.password_prompt.iter().filter(|p| p.recovered.is_none()).filter_map(|p| p.path.clone()));
-        for path in asked.map(std::path::PathBuf::from) {
-            if !paths.contains(&path) {
-                paths.push(path);
-            }
-        }
-        restart::answer(ctx, restart::Restart { paths });
+        restart::answer(ctx);
         self.close_request = None;
         self.allow_quit = true;
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);

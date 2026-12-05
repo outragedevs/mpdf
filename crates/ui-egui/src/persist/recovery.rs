@@ -325,6 +325,49 @@ impl RecoveryStore {
     }
 }
 
+/// The file in the recovery folder naming the saved documents to open after a restart.
+const RESTART_FILES: &str = "open-after-restart.list";
+
+/// The most [`RESTART_FILES`] may hold: a JSON list of paths, far shorter for any real set of
+/// tabs; anything longer is not one of ours.
+const MAX_RESTART_FILES_BYTES: u64 = 1 << 20;
+
+impl RecoveryStore {
+    /// Write down `paths`, the saved documents open when the window was lost, for the next start
+    /// to open ([`Self::take_restart_files`]). Best effort: a failure costs reopening them by
+    /// hand, never work. An empty list writes nothing.
+    pub fn write_restart_files(&self, paths: &[String]) -> std::io::Result<()> {
+        if paths.is_empty() {
+            return Ok(());
+        }
+        self.create_dir()?;
+        let json = serde_json::to_vec(paths).map_err(std::io::Error::other)?;
+        crate::editing::write_atomically(&self.dir.join(RESTART_FILES).to_string_lossy(), &json)
+    }
+
+    /// The paths [`Self::write_restart_files`] wrote down, once: the file is removed as it is
+    /// read, so they open at the next start alone. Only a regular file of at most
+    /// [`MAX_RESTART_FILES_BYTES`] is read, as for the sidecars; anything else gives nothing.
+    pub fn take_restart_files(&self) -> Vec<String> {
+        use std::io::Read;
+        let path = self.dir.join(RESTART_FILES);
+        let Ok(meta) = std::fs::symlink_metadata(&path) else { return Vec::new() };
+        let read = (|| {
+            if !meta.is_file() || meta.len() > MAX_RESTART_FILES_BYTES {
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "not a list this app wrote"));
+            }
+            let mut bytes = Vec::new();
+            File::open(&path)?.take(MAX_RESTART_FILES_BYTES).read_to_end(&mut bytes)?;
+            serde_json::from_slice::<Vec<String>>(&bytes).map_err(std::io::Error::other)
+        })();
+        let _ = std::fs::remove_file(&path);
+        read.unwrap_or_else(|e| {
+            log::warn!("the files to open after a restart couldn't be read: {e}");
+            Vec::new()
+        })
+    }
+}
+
 /// The most a sidecar may hold. One PdfCraft writes is a name, a path and a few fields, well under
 /// this; anything longer is not one of ours (#3923).
 const MAX_META_BYTES: u64 = 64 * 1024;
@@ -378,69 +421,11 @@ impl PdfCraftApp {
         }
     }
 
-    /// Snapshots into `store`, for a restart, of the documents with no unsaved change that the
-    /// next process can't open from a file: those in no file (a compare report, a file dropped
-    /// from another program), and those whose file was deleted or can't be read any more, which
-    /// stay open as they are (`file_watch`). Autosave doesn't write them and the restart can't
-    /// name them to open again, so nothing else would bring them back. Returns the documents
-    /// written; the names of those that couldn't be are added to `failed`, and what was written of
-    /// them is removed, so no half-written snapshot is offered later.
-    pub(crate) fn snapshot_documents_without_file(&mut self, store: &RecoveryStore, failed: &mut Vec<String>) -> Vec<pdfcraft_engine::DocId> {
-        let mut ids: Vec<pdfcraft_engine::DocId> = Vec::new();
-        for view in &self.views {
-            if !ids.contains(&view.id) {
-                ids.push(view.id);
-            }
-        }
-        let mut written = Vec::new();
-        for id in ids {
-            if self.reopens_from_disk(id) {
-                continue;
-            }
-            let Some(name) = self.session.get(id).filter(|d| !d.dirty).map(|d| d.name.clone()) else { continue };
-            // Without Password-field values, as autosave writes; none when that copy can't be made.
-            let Some(snapshot) = self.session.restart_snapshot(id) else {
-                log::warn!("couldn't keep {name} for the restart: no copy without its password values");
-                if !failed.contains(&name) {
-                    failed.push(name);
-                }
-                continue;
-            };
-            let key = self.recovery_keys.entry(id).or_insert_with(|| format!("{}-{}-{}", now_secs(), std::process::id(), id.0)).clone();
-            let meta = RecoveryMeta {
-                key: key.clone(),
-                name: snapshot.name,
-                path: snapshot.path,
-                saved_at: now_secs(),
-                encrypted: snapshot.encrypted,
-                instance: store.instance(),
-            };
-            match store.write(&meta, &snapshot.bytes) {
-                Ok(()) => written.push(id),
-                Err(e) => {
-                    log::warn!("couldn't keep {name} for the restart: {e}");
-                    // The PDF may be written without its metadata.
-                    store.remove(&key);
-                    self.recovery_keys.remove(&id);
-                    if !failed.contains(&name) {
-                        failed.push(name);
-                    }
-                }
-            }
-        }
-        written
-    }
-
-    /// Whether a new process can open document `id` again from its file: it has a path, a
-    /// readable file is there, and it is the version the document came from. A document whose
-    /// file was deleted, or overwritten by another program with something it couldn't reload,
-    /// stays open as it is (`file_watch`), with the only copy of it.
-    pub(crate) fn reopens_from_disk(&self, id: pdfcraft_engine::DocId) -> bool {
-        let Some(doc) = self.session.get(id) else { return false };
-        let Some(path) = doc.path.as_deref() else { return false };
-        std::fs::metadata(path).is_ok_and(|m| m.is_file())
-            && std::fs::File::open(path).is_ok()
-            && !self.watch.disk_differs(id, path, Some(doc.saved_bytes()))
+    /// The saved documents a restart left to open ([`RecoveryStore::take_restart_files`]), from
+    /// the recovery folder this app autosaves into; empty without one. The caller opens them as
+    /// it opens any file, so one that is gone gives the usual message.
+    pub fn take_restart_files(&self) -> Vec<String> {
+        self.recovery.as_ref().map(RecoveryStore::take_restart_files).unwrap_or_default()
     }
 
     /// Drop a document's recovery entry (it was saved, discarded or closed).
@@ -793,72 +778,6 @@ mod idle_tests {
 }
 
 #[cfg(test)]
-mod restart_tests {
-    use super::idle_tests::TestDir;
-    use super::*;
-
-    /// A restart-only snapshot whose metadata can't be written leaves nothing behind: its PDF is
-    /// removed with its key, so no half-written snapshot is offered later, and the restart is
-    /// refused naming the document.
-    #[test]
-    fn a_half_written_restart_snapshot_is_removed() {
-        let dir = TestDir::new();
-        let store = RecoveryStore::new(dir.path().join("recovery"));
-        let mut app = PdfCraftApp::new();
-        // Autosave on: a refusal takes back only the restart's own snapshots.
-        app.enable_recovery(store.clone());
-        let bytes = app.session.create_blank(200.0, 300.0, 1).unwrap();
-        app.open_bytes("report.pdf", None, bytes.to_vec()).unwrap();
-        let id = app.views[0].id;
-        // A folder where the metadata goes: the PDF is written, its metadata can't be.
-        app.recovery_keys.insert(id, "half".into());
-        std::fs::create_dir_all(store.dir().join("half.json")).unwrap();
-
-        let ctx = egui::Context::default();
-        crate::restart::request(&ctx, "test");
-        app.answer_restart(&ctx);
-
-        let why = crate::restart::refused(&ctx).unwrap_or_default();
-        assert!(why.contains("report.pdf"), "refused, naming the document: {why}");
-        assert!(!store.dir().join("half.pdf").exists(), "no PDF without its metadata");
-        assert!(!app.recovery_keys.contains_key(&id), "the key is let go");
-    }
-
-    /// A saved form whose file is gone keeps its typed password in the open document; the
-    /// restart's snapshot of it holds no Password-field value, as no file mPDF writes does.
-    #[test]
-    fn a_restart_snapshot_holds_no_password_value() {
-        let dir = TestDir::new();
-        let store = RecoveryStore::new(dir.path().join("recovery"));
-        let mut app = PdfCraftApp::new();
-        app.restart_store = Some(store.clone());
-        let xfa = pdfcraft_xfa::fixtures::shell(&pdfcraft_xfa::fixtures::fields_template(""));
-        app.open_bytes("form.pdf", None, xfa).unwrap();
-        let id = app.views[0].id;
-        let pin = app.session.get(id).unwrap().form.iter().find(|f| f.name.contains("pin")).unwrap().name.clone();
-        app.session
-            .apply(id, pdfcraft_engine::Edit::SetFieldValue { name: pin, value: pdfcraft_engine::FieldValue::Text("hunter2".into()) })
-            .unwrap();
-        // Saved to a file that is then deleted: clean, and the working bytes still hold the value.
-        let gone = dir.path().join("gone.pdf").to_string_lossy().into_owned();
-        let saved = app.session.save_bytes(id).unwrap();
-        app.session.mark_saved(id, saved, Some(gone)).unwrap();
-        assert!(!app.session.get(id).unwrap().dirty);
-        let leaks = |bytes: &[u8]| bytes.windows(7).any(|w| w == b"hunter2");
-        assert!(leaks(&app.session.get(id).unwrap().bytes), "the open document keeps the value");
-
-        let ctx = egui::Context::default();
-        crate::restart::request(&ctx, "test");
-        app.answer_restart(&ctx);
-
-        assert!(crate::restart::ready(&ctx).is_some());
-        let offered = store.list();
-        assert_eq!(offered.len(), 1, "the form whose file is gone is kept");
-        assert!(!leaks(&store.read(&offered[0].key).unwrap()), "no password value in the snapshot");
-    }
-}
-
-#[cfg(test)]
 mod sidecar_tests {
     use super::idle_tests::TestDir;
     use super::*;
@@ -925,5 +844,74 @@ mod sidecar_tests {
         // A sidecar of ordinary size is still read.
         store.write(&RecoveryMeta { name: "work.pdf".into(), ..meta.clone() }, b"%PDF-1.7\n").unwrap();
         assert_eq!(store.list()[0].path, meta.path);
+    }
+}
+
+#[cfg(test)]
+mod restart_files_tests {
+    use super::idle_tests::TestDir;
+    use super::*;
+
+    /// The paths written for a restart are read once, in order; nothing is left for a later start.
+    #[test]
+    fn the_files_to_open_after_a_restart_are_taken_once() {
+        let dir = TestDir::new();
+        let store = RecoveryStore::new(dir.path().join("recovery"));
+        assert!(store.take_restart_files().is_empty(), "nothing written");
+        let paths = vec![r"C:\Docs\Angebot „A“.pdf".to_string(), "/tmp/gone.pdf".to_string()];
+        store.write_restart_files(&paths).unwrap();
+        assert!(store.list().is_empty(), "not taken for a snapshot");
+        assert_eq!(store.take_restart_files(), paths);
+        assert!(store.take_restart_files().is_empty(), "taken once");
+        store.write_restart_files(&[]).unwrap();
+        assert!(!store.dir().join(RESTART_FILES).exists(), "an empty list writes nothing");
+    }
+
+    /// A list that isn't one this app wrote gives nothing and is removed.
+    #[test]
+    fn a_foreign_restart_list_gives_nothing() {
+        let dir = TestDir::new();
+        let store = RecoveryStore::new(dir.path().join("recovery"));
+        std::fs::create_dir_all(store.dir()).unwrap();
+        std::fs::write(store.dir().join(RESTART_FILES), b"not json").unwrap();
+        assert!(store.take_restart_files().is_empty());
+        assert!(!store.dir().join(RESTART_FILES).exists());
+        std::fs::create_dir(store.dir().join(RESTART_FILES)).unwrap();
+        assert!(store.take_restart_files().is_empty(), "a folder is not read");
+    }
+}
+
+#[cfg(test)]
+mod restart_password_tests {
+    use super::idle_tests::TestDir;
+    use super::*;
+
+    /// A restart snapshots a form with unsaved changes, also while autosave is off, without the
+    /// value typed into its Password field (#3926, #3944).
+    #[test]
+    fn a_restart_snapshot_holds_no_password_value() {
+        let dir = TestDir::new();
+        let store = RecoveryStore::new(dir.path().join("recovery"));
+        let mut app = PdfCraftApp::new();
+        app.restart_store = Some(store.clone());
+        let xfa = pdfcraft_xfa::fixtures::shell(&pdfcraft_xfa::fixtures::fields_template(""));
+        app.open_bytes("form.pdf", None, xfa).unwrap();
+        let id = app.views[0].id;
+        let pin = app.session.get(id).unwrap().form.iter().find(|f| f.name.contains("pin")).unwrap().name.clone();
+        app.session
+            .apply(id, pdfcraft_engine::Edit::SetFieldValue { name: pin, value: pdfcraft_engine::FieldValue::Text("hunter2".into()) })
+            .unwrap();
+        assert!(app.session.get(id).unwrap().dirty);
+        let leaks = |bytes: &[u8]| bytes.windows(7).any(|w| w == b"hunter2");
+        assert!(leaks(&app.session.get(id).unwrap().bytes), "the open document keeps the value");
+
+        let ctx = egui::Context::default();
+        crate::restart::request(&ctx, "test");
+        app.answer_restart(&ctx);
+
+        assert!(crate::restart::ready(&ctx));
+        let offered = store.list();
+        assert_eq!(offered.len(), 1, "the unsaved form is kept");
+        assert!(!leaks(&store.read(&offered[0].key).unwrap()), "no password value in the snapshot");
     }
 }

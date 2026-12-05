@@ -225,20 +225,29 @@ impl Session {
         let mut out = Vec::new();
         for d in &mut self.docs {
             if d.dirty && d.generation != d.snapshot_generation {
-                let Some(snapshot) = snapshot_of(d) else { continue };
+                // The working bytes hold typed Password-field values (#3926, #3944): a recovery file
+                // is written from a copy without them, and none is written if that copy fails.
+                let bytes =
+                    match d.editor.as_ref().filter(|e| pdfcraft_forms::has_password_values(&e.cos) || pdfcraft_xfa::has_password_values(&e.cos)) {
+                        Some(e) => match writable(&e.cos)
+                            .and_then(|c| write_incremental(&c, &SaveOptions::default()).map_err(|e| EditError::Write(e.to_string())))
+                        {
+                            Ok(b) => Arc::new(b),
+                            Err(_) => continue,
+                        },
+                        None => d.bytes.clone(),
+                    };
                 d.snapshot_generation = d.generation;
-                out.push(snapshot);
+                out.push(RecoverySnapshot {
+                    doc: d.id,
+                    name: d.name.clone(),
+                    path: d.path.clone(),
+                    bytes,
+                    encrypted: d.info.encrypted || d.editor.as_ref().is_some_and(|e| e.cos.security().is_some()),
+                });
             }
         }
         out
-    }
-
-    /// A recovery snapshot of document `id` as it is now, with or without unsaved changes: for
-    /// a restart, which keeps the documents the next process can't open from a file. Like
-    /// autosave's, it holds no Password-field values. `None` when the document isn't open, or
-    /// when the copy without those values can't be made; then nothing may be written.
-    pub fn restart_snapshot(&self, id: DocId) -> Option<RecoverySnapshot> {
-        self.docs.iter().find(|d| d.id == id).and_then(snapshot_of)
     }
 
     /// The snapshot [`Self::autosave_snapshots`] handed out for `id` could not be stored: the
@@ -481,23 +490,4 @@ fn stream_draws_text(cos: &pdfcraft_cos::Document, s: &pdfcraft_cos::Stream, bud
         }
     }
     false
-}
-
-/// Document `d`'s working file as a recovery snapshot. The working bytes hold typed Password-field
-/// values (#3926, #3944), also after a save marked the document clean: the snapshot is a copy
-/// without them, and `None` when that copy fails. Encrypted documents stay encrypted.
-fn snapshot_of(d: &Document) -> Option<RecoverySnapshot> {
-    let bytes = match d.editor.as_ref().filter(|e| pdfcraft_forms::has_password_values(&e.cos) || pdfcraft_xfa::has_password_values(&e.cos)) {
-        Some(e) => {
-            Arc::new(writable(&e.cos).and_then(|c| write_incremental(&c, &SaveOptions::default()).map_err(|e| EditError::Write(e.to_string()))).ok()?)
-        }
-        None => d.bytes.clone(),
-    };
-    Some(RecoverySnapshot {
-        doc: d.id,
-        name: d.name.clone(),
-        path: d.path.clone(),
-        bytes,
-        encrypted: d.info.encrypted || d.editor.as_ref().is_some_and(|e| e.cos.security().is_some()),
-    })
 }

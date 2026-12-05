@@ -63,6 +63,10 @@ adapter is used.
 
 ### Restart on wgpu
 
+Measured before the handoff was simplified: the relaunch now names no files and the new process
+reads the saved documents' paths from the recovery folder, so the lines about handing files to the
+closing window below describe the earlier build. The restart is to be measured again.
+
 Started with `saved.pdf` and `edited.pdf`, the second rotated once so it had unsaved changes. The
 first present after 20 s (a second rotation) failed, and so did the first after the presenter was
 made anew:

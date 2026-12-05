@@ -187,11 +187,14 @@ If the painter can't start on the window, the same start draws with wgpu (not Op
 fails too, mPDF exits with both errors in the log. If presenting keeps failing once the window
 is shown, the painter's presenter is made anew; if that fails too, mPDF keeps the unsaved
 changes for recovery, closes the window and starts again on wgpu (`PDFCRAFT_RENDERER=wgpu`, so it
-never restarts a second time), with the reason in the log (`restarting on wgpu: …`). The new start
-opens the saved documents that were open and offers the unsaved changes; it doesn't reopen the
-last session on top of them. If the new start can't be launched, mPDF ends with that error in the
-log and the next start offers the changes. If an unsaved change can't be kept, mPDF doesn't
-restart: the window and its documents stay, and the painter keeps trying.
+never restarts a second time), with the reason in the log (`restarting on wgpu: …`). The unsaved
+documents wait in the recovery folder, and the paths of the saved ones are written there too, best
+effort. The new start opens those paths as it opens any file (one that is gone gives the usual
+message) and offers the unsaved changes through its usual recovery question; it doesn't reopen the
+last session on top of them. Files another launch hands over while the window is getting ready to
+restart are not opened, and each is named in the log. If the new start can't be launched, mPDF
+ends with that error in the log and the next start offers the changes. If an unsaved change can't
+be kept, mPDF doesn't restart: the window and its documents stay, and the painter keeps trying.
 
 Effects are reduced as on a software rasterizer, without the notice about a slow adapter, and
 `last_start_software_renderer` is not written, so a later start on a graphics processor doesn't
