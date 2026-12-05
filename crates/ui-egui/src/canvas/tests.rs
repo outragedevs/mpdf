@@ -2055,12 +2055,104 @@ fn a_raster_held_on_screen_without_a_request_sizes_the_allowance() {
 #[test]
 fn the_page_allowance_is_eight_on_screen_rasters_within_its_limits() {
     let mib = 1024 * 1024;
-    assert_eq!(cache::page_budget(0), PAGE_BYTES);
-    assert_eq!(cache::page_budget(10 * mib), PAGE_BYTES);
-    assert_eq!(cache::page_budget(20 * mib), 160 * mib);
-    let ceiling = cache::page_budget(usize::MAX);
-    assert_eq!(cache::page_budget(64 * mib), ceiling);
+    assert_eq!(cache::page_budget(0, None), PAGE_BYTES);
+    assert_eq!(cache::page_budget(10 * mib, None), PAGE_BYTES);
+    assert_eq!(cache::page_budget(20 * mib, None), 160 * mib);
+    let ceiling = cache::page_budget(usize::MAX, None);
+    assert_eq!(cache::page_budget(64 * mib, None), ceiling);
     assert_eq!(ceiling, 384 * mib);
+}
+
+/// A continuous view of `count` pages of `w` by `h` points, drawn with `renderer`.
+fn budget_view(count: usize, w: f32, h: f32, renderer: Option<crate::effects::Renderer>) -> (DocInfo, DocView) {
+    let info = DocInfo {
+        pages: (0..count)
+            .map(|_| pdfcraft_render::PageInfo { width: w, height: h, label: String::new(), crop: [0.0, 0.0, w, h], rotation: 0 })
+            .collect(),
+        ..Default::default()
+    };
+    let mut v = DocView::new(DocId(1), &info, ViewDefaults { continuous: true, ..Default::default() });
+    v.renderer = renderer;
+    (info, v)
+}
+
+/// One frame of a view showing `shown`, scrolling down: demand, admission and every queued
+/// whole-page raster delivered.
+fn budget_frame(ctx: &egui::Context, info: &DocInfo, v: &mut DocView, shown: &[usize]) -> Vec<RenderRequest> {
+    v.begin_render_frame();
+    v.current = shown.first().copied().unwrap_or(0);
+    v.scroll_dir = 1;
+    v.frame_visible = shown.iter().copied().collect();
+    v.frame_queue = scroll_demand(v, shown);
+    let queue = v.prepare_render_queue(info, 1.0);
+    v.last_queue = queue.clone();
+    for r in &queue {
+        let p = &info.pages[r.page];
+        v.receive_result(ctx, solid_result(*r, device_pixels(p.width, r.scale), device_pixels(p.height, r.scale)));
+    }
+    queue
+}
+
+#[test]
+fn page_rasters_stay_within_128_mib_on_the_cpu_painter() {
+    let ctx = egui::Context::default();
+    ctx.input_mut(|i| i.max_texture_side = 4096);
+    // 2000 by 2500 pixels: about 19 MiB a page, so eight of them ask for more than 128 MiB.
+    let (info, mut v) = budget_view(200, 2000.0, 2500.0, Some(crate::effects::Renderer::Software));
+    let mib = 1024 * 1024;
+    let mut peak = 0usize;
+    for top in 0..199 {
+        budget_frame(&ctx, &info, &mut v, &[top, top + 1]);
+        let m = v.raster_memory();
+        let total = m.page_bytes.saturating_add(m.tile_bytes);
+        peak = peak.max(total);
+        assert!(total <= 128 * mib, "{} MiB at page {top}", total / mib);
+        assert!(v.pages.contains_key(&top) && v.pages.contains_key(&(top + 1)), "the pages on screen are drawn at page {top}");
+    }
+    assert!(peak > 32 * mib, "the test held real rasters: {peak}");
+}
+
+#[test]
+fn the_cpu_painter_keeps_pages_on_screen_that_exceed_its_allowance() {
+    let ctx = egui::Context::default();
+    ctx.input_mut(|i| i.max_texture_side = 4096);
+    // Six 4000 by 4000 pages on screen (61 MiB each, 366 MiB together): far past 96 MiB.
+    let (info, mut v) = budget_view(20, 4000.0, 4000.0, Some(crate::effects::Renderer::Software));
+    let shown: Vec<usize> = (5..11).collect();
+    let first = budget_frame(&ctx, &info, &mut v, &shown);
+    assert_eq!(first.iter().map(|r| r.page).collect::<Vec<_>>(), shown, "only the pages on screen, no prefetch");
+    assert!(shown.iter().all(|p| v.pages.contains_key(p)), "every page on screen is taken");
+    // The next frames ask for nothing: the pages on screen are not evicted and rendered again.
+    for _ in 0..3 {
+        assert!(budget_frame(&ctx, &info, &mut v, &shown).is_empty(), "no page on screen is rendered again");
+        assert!(shown.iter().all(|p| v.pages.contains_key(p)));
+    }
+}
+
+#[test]
+fn the_cpu_painter_gets_smaller_raster_allowances_and_the_others_keep_theirs() {
+    use crate::effects::Renderer;
+    let mib = 1024 * 1024;
+    for renderer in [None, Some(Renderer::Wgpu), Some(Renderer::OpenGl)] {
+        assert_eq!(cache::page_budget(0, renderer), PAGE_BYTES);
+        assert_eq!(cache::page_budget(20 * mib, renderer), 160 * mib);
+        assert_eq!(cache::page_budget(usize::MAX, renderer), 384 * mib);
+        assert_eq!(cache::tile_budget(renderer), cache::TILE_BYTES);
+    }
+    let cpu = Some(Renderer::Software);
+    assert_eq!(cache::SOFTWARE_PAGE_BYTES_MAX, 96 * mib);
+    assert_eq!(cache::SOFTWARE_TILE_BYTES, 32 * mib);
+    for largest in [0, 10 * mib, 20 * mib, usize::MAX] {
+        assert_eq!(cache::page_budget(largest, cpu), cache::SOFTWARE_PAGE_BYTES_MAX);
+    }
+    assert_eq!(cache::tile_budget(cpu), cache::SOFTWARE_TILE_BYTES);
+    assert_eq!(cache::SOFTWARE_PAGE_BYTES_MAX + cache::SOFTWARE_TILE_BYTES, 128 * mib);
+    // Tiles off screen are admitted within the CPU painter's tile allowance: eight 4 MiB tiles.
+    let (info, mut v) = budget_view(40, 4000.0, 4000.0, cpu);
+    v.frame_queue = (0..40)
+        .map(|page| RenderRequest { page, scale: 1.0, tag: 1000, tile: Some(Tile { x: 0, y: 0, w: 1024, h: 1024 }), ..Default::default() })
+        .collect();
+    assert_eq!(v.prepare_render_queue(&info, 1.0).len(), 8);
 }
 
 #[test]

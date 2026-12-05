@@ -59,7 +59,7 @@ use cache::{
     GRAYSCALE_TAG, GRID_TAG, MAX_CACHED_TEXT_PAGES, MAX_THUMB_DEMAND, PAGE_BYTES, THUMB_BYTES, THUMB_H, THUMB_TAG, THUMB_W, TILE, grayscale,
     rgba_bytes,
 };
-use cache::{OLD_TILES, PageTex, STALE_TAG, TEXT_TAG, TILE_BYTES, scale_tag, tag_scale, texture_bytes, tile_side};
+use cache::{OLD_TILES, PageTex, STALE_TAG, TEXT_TAG, scale_tag, tag_scale, texture_bytes, tile_side};
 pub use find::Find;
 use find::find_bar;
 pub(crate) use follow::NOT_DONE;
@@ -853,6 +853,9 @@ pub struct DocView {
     scroll_dir: i8,
     /// The content's size when `scroll_dir` was last updated.
     scroll_content: Vec2,
+    /// The painter the window draws with. The CPU painter keeps its own copy of every texture,
+    /// so it gets smaller raster allowances (`cache::page_budget`, `cache::tile_budget`).
+    pub(crate) renderer: Option<crate::effects::Renderer>,
     /// Side-by-side compare: scroll to here this frame, following the other half.
     pub(crate) sync_scroll: Option<Vec2>,
     /// The page widget's id, by which the Hand tool finds its drag before the pages are laid out.
@@ -1192,6 +1195,7 @@ impl DocView {
             last_scroll: Vec2::ZERO,
             scroll_dir: 0,
             scroll_content: Vec2::ZERO,
+            renderer: None,
             sync_scroll: None,
             page_widget: None,
             pan_hold_until: 0.0,
@@ -2575,7 +2579,7 @@ fn plan_renders(ui: &egui::Ui, view: &mut DocView, info: &DocInfo, renders: Page
     // the tiling threshold used to drop the tiles of the zoom just left, so coming back to it
     // was a cold miss and the page re-blurred through the backdrop while every tile was
     // interpreted again. `OLD_TILES` still bounds how many older tiles are kept, nearest scale
-    // first, and admission keeps them inside `TILE_BYTES`.
+    // first, and admission keeps them inside the tile allowance (`cache::tile_budget`).
     let missing: HashSet<usize> = wanted.iter().filter(|w| w.3.is_some()).map(|w| w.0).collect();
     let on_screen: HashSet<usize> = visible_now.iter().copied().collect();
     view.tiles.retain(|(p, t, _, _), _| p.abs_diff(cur) <= 2 && (*t == tag || missing.contains(p) || on_screen.contains(p)));
@@ -2588,10 +2592,11 @@ fn plan_renders(ui: &egui::Ui, view: &mut DocView, info: &DocInfo, renders: Page
     older.sort_by(|a, b| a.0.total_cmp(&b.0));
     let mut kept = 0usize;
     let mut kept_bytes = 0usize;
+    let tile_limit = cache::tile_budget(view.renderer);
     let mut drop: Vec<(usize, u64, u32, u32)> = Vec::new();
     for (_dist, key) in older {
         let bytes = view.tiles.get(&key).map_or(0, texture_bytes);
-        if kept >= OLD_TILES || kept_bytes.saturating_add(bytes) > TILE_BYTES {
+        if kept >= OLD_TILES || kept_bytes.saturating_add(bytes) > tile_limit {
             drop.push(key);
         } else {
             kept = kept.saturating_add(1);

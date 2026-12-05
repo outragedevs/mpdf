@@ -3,6 +3,7 @@ use super::{
     Arc, Color32, DocInfo, DocView, HashSet, PRINT_TAG, PT, PageText, Range, RenderPool, RenderRequest, RequestKind, TextLink, TextureHandle,
     TextureOptions, device_pixels,
 };
+use crate::effects::Renderer;
 
 pub(super) const THUMB_TAG: u64 = 1 << 63;
 
@@ -50,6 +51,14 @@ const MAX_PAGE_BYTES: usize = 384 * 1024 * 1024;
 const BUDGET_PAGES: usize = 8;
 
 pub(super) const TILE_BYTES: usize = 128 * 1024 * 1024;
+
+/// The whole-page allowance on the CPU painter, whatever is on screen ([`page_budget`]). The
+/// painter keeps its own copy of every texture, and a Remote Desktop host runs many windows,
+/// so pages and tiles together stay within 128 MiB a window there.
+pub(super) const SOFTWARE_PAGE_BYTES_MAX: usize = 96 * 1024 * 1024;
+
+/// The tile allowance on the CPU painter ([`tile_budget`]).
+pub(super) const SOFTWARE_TILE_BYTES: usize = 32 * 1024 * 1024;
 
 const UPLOAD_BYTES_PER_FRAME: usize = 16 * 1024 * 1024;
 
@@ -116,9 +125,22 @@ pub(super) fn thumbnail_scale(width: f32, height: f32, density: f32) -> f32 {
 /// The whole-page byte allowance when the largest whole-page raster on screen takes `largest`
 /// bytes: [`BUDGET_PAGES`] such rasters, kept between [`PAGE_BYTES`] and [`MAX_PAGE_BYTES`].
 /// The raster's size follows the zoom, the display density and the page; a tiled page is on
-/// screen as a small backdrop, so it does not raise the allowance.
-pub(super) fn page_budget(largest: usize) -> usize {
-    largest.saturating_mul(BUDGET_PAGES).clamp(PAGE_BYTES, MAX_PAGE_BYTES)
+/// screen as a small backdrop, so it does not raise the allowance. On the CPU painter the
+/// limits are [`SOFTWARE_PAGE_BYTES_MAX`]. Pages on screen are taken past any allowance.
+pub(super) fn page_budget(largest: usize, renderer: Option<Renderer>) -> usize {
+    let (min, max) = match renderer {
+        Some(Renderer::Software) => (PAGE_BYTES.min(SOFTWARE_PAGE_BYTES_MAX), SOFTWARE_PAGE_BYTES_MAX),
+        Some(Renderer::Wgpu | Renderer::OpenGl) | None => (PAGE_BYTES, MAX_PAGE_BYTES),
+    };
+    largest.saturating_mul(BUDGET_PAGES).clamp(min, max)
+}
+
+/// The byte allowance for tiles off screen and for tiles of earlier zooms.
+pub(super) fn tile_budget(renderer: Option<Renderer>) -> usize {
+    match renderer {
+        Some(Renderer::Software) => SOFTWARE_TILE_BYTES,
+        Some(Renderer::Wgpu | Renderer::OpenGl) | None => TILE_BYTES,
+    }
 }
 
 impl DocView {
@@ -433,6 +455,7 @@ impl DocView {
             })
             .fold(0, usize::max);
         let page_limit = self.on_screen_page_budget(demand, None);
+        let tile_limit = tile_budget(self.renderer);
         for req in requests.iter().filter(|r| r.kind == RequestKind::Pixels) {
             let Some(p) = info.pages.get(req.page) else { continue };
             // Organize-grid renders: only the cells in view that need one (organize_grid).
@@ -455,7 +478,7 @@ impl DocView {
                 // (`tile_side`), so grid indices would need the scale to decode.
                 let key = (req.page, req.tag, tile.x, tile.y);
                 let bytes = rgba_bytes(tile.w as usize, tile.h as usize);
-                if (!visible && tile_bytes.saturating_add(bytes) > TILE_BYTES) || !tiles.insert(key) {
+                if (!visible && tile_bytes.saturating_add(bytes) > tile_limit) || !tiles.insert(key) {
                     continue;
                 }
                 tile_bytes = tile_bytes.saturating_add(bytes);
@@ -788,7 +811,7 @@ impl DocView {
             let key = (req.page, req.tag, t.x, t.y);
             self.tiles.remove(&key);
             let retained = self.tiles.values().fold(0usize, |n, tex| n.saturating_add(texture_bytes(tex)));
-            visible || bytes <= TILE_BYTES.saturating_sub(retained)
+            visible || bytes <= tile_budget(self.renderer).saturating_sub(retained)
         } else {
             let thumb = req.tag & THUMB_TAG != 0;
             let page_limit = self.on_screen_page_budget(if visible { bytes } else { 0 }, Some(req.page));
@@ -830,6 +853,7 @@ impl DocView {
                 .filter(|(p, _)| Some(**p) != except && self.frame_visible.contains(p))
                 .map(|(_, p)| texture_bytes(&p.tex))
                 .fold(demand, usize::max),
+            self.renderer,
         )
     }
 
