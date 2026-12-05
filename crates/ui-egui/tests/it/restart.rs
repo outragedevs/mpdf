@@ -225,3 +225,25 @@ fn typing_that_cannot_be_committed_refuses_the_restart() {
     assert!(RecoveryStore::new(&dir).list().is_empty(), "b.pdf's snapshot for the restart is taken back");
     assert!(h.state().session.has_pending_autosave(), "b.pdf is due again");
 }
+
+/// Once the app has answered, its documents are what the snapshots hold: a shortcut pressed in
+/// the same pass (here Undo) is not carried out after them, where the next process would never
+/// see it.
+#[test]
+fn nothing_changes_a_document_after_the_restart_is_ready() {
+    let folder = Folder::new("after");
+    let (mut h, store) = harness_with_recovery(&folder);
+    open_dirty(&mut h, &folder, "b.pdf");
+    let id = h.state().views[0].id;
+    let generation = h.state().session.get(id).unwrap().edit_generation();
+
+    restart::request(&h.ctx, "test");
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
+    h.run_steps(5);
+
+    assert!(restart::ready(&h.ctx).is_some());
+    let doc = h.state().session.get(id).unwrap();
+    assert_eq!(doc.edit_generation(), generation, "no edit after the snapshot");
+    assert!(doc.dirty, "the change the snapshot holds is not undone");
+    assert_eq!(offered_by_a_new_instance(store.dir()), 1);
+}

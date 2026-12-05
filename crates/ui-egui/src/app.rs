@@ -647,6 +647,11 @@ impl eframe::App for PdfCraftApp {
         self.begin_logic();
         // On its own: a frame whose logic panics must not keep the work from the next process.
         self.guarded_frame(|app| app.answer_restart(ctx));
+        // Ready to restart, the documents are what their snapshots hold: nothing may change them
+        // any more (a queued edit, a job's result, a key), as the next process wouldn't see it.
+        if restart::ready(ctx).is_some() {
+            return;
+        }
         self.guarded_frame(|app| app.logic_unguarded(ctx));
         if self.frame_panicked {
             self.close_after_panic(ctx);
@@ -655,6 +660,11 @@ impl eframe::App for PdfCraftApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.begin_ui();
+        // As in `logic`: after the restart's snapshots, no click or key reaches a document.
+        if restart::ready(ui.ctx()).is_some() {
+            self.end_ui();
+            return;
+        }
         self.guarded_frame(|app| app.ui_unguarded(ui));
         self.end_ui();
         if self.perf.enabled() {
