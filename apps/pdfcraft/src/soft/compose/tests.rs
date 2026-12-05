@@ -8,6 +8,7 @@ pub(crate) mod scene {
     use egui::{Color32, TextureHandle, TexturesDelta};
 
     use super::super::{Composed, Composer, FrameInput};
+    use crate::soft::damage::ScrollRegion;
     use crate::soft::raster::PixelRect;
 
     /// One thing that happens to the window between two frames.
@@ -17,8 +18,13 @@ pub(crate) mod scene {
         Resize(u32, u32),
         /// New pixels per point (the window moved to a screen of another scale).
         Scale(f32),
-        /// The list scrolled by this many points (down when positive).
+        /// The list scrolled by this many points (down when positive), without telling the
+        /// painter: its region is not published from now on.
         Scroll(f32),
+        /// The list's content moved this many points on screen (up when negative, as when
+        /// scrolling down), and from now on every frame publishes the list's scroll region and
+        /// offset, as the page view does for the CPU painter.
+        ScrollShifted(f32),
         /// The menu opens, or closes.
         ToggleMenu,
         /// The pointer moved here, in points.
@@ -54,11 +60,13 @@ pub(crate) mod scene {
         pub size: (usize, usize),
         pub scale: f32,
         pub clear: Color32,
+        /// The list's scroll region, when the scene publishes it.
+        pub scroll: Option<ScrollRegion>,
     }
 
     impl FrameData {
         pub(crate) fn frame(&self) -> FrameInput<'_> {
-            FrameInput { primitives: &self.primitives, scale: self.scale, clear: self.clear, scroll: None }
+            FrameInput { primitives: &self.primitives, scale: self.scale, clear: self.clear, scroll: self.scroll }
         }
 
         /// Composes the frame into `buffer`, taking its texture changes into `composer` around it.
@@ -93,6 +101,11 @@ pub(crate) mod scene {
         pub reduced_effects: bool,
         /// Where the last pass put the button with the tooltip, in points.
         pub button: Option<egui::Rect>,
+        /// Whether each frame publishes the list's scroll region.
+        pub publishing: bool,
+        /// The most the list is tall, in points, and how many lines it holds.
+        pub list_height: f32,
+        pub lines: usize,
         /// How often the image was edited.
         edits: u32,
         image: Option<TextureHandle>,
@@ -113,6 +126,9 @@ pub(crate) mod scene {
                 focused: false,
                 reduced_effects: false,
                 button: None,
+                publishing: false,
+                list_height: 90.0,
+                lines: 30,
                 edits: 0,
                 image: None,
             }
@@ -125,7 +141,14 @@ pub(crate) mod scene {
             match step {
                 Step::Resize(width, height) => self.size = (*width, *height),
                 Step::Scale(scale) => self.scale = *scale,
-                Step::Scroll(by) => self.scroll = (self.scroll + by).clamp(0.0, 400.0),
+                Step::Scroll(by) => {
+                    self.scroll = (self.scroll + by).clamp(0.0, MAX_SCROLL);
+                    self.publishing = false;
+                }
+                Step::ScrollShifted(by) => {
+                    self.scroll = (self.scroll - by).clamp(0.0, MAX_SCROLL);
+                    self.publishing = true;
+                }
                 Step::ToggleMenu => self.menu = !self.menu,
                 Step::Hover(x, y) => events.push(egui::Event::PointerMoved(egui::pos2(*x, *y))),
                 Step::HoverButton => events.extend(self.button.map(|button| egui::Event::PointerMoved(button.center()))),
@@ -180,7 +203,10 @@ pub(crate) mod scene {
             });
             let image_id = image.id();
             let (text, scroll, menu, focused) = (&mut self.text, self.scroll, self.menu, self.focused);
+            let (list_height, lines) = (self.list_height, self.lines);
             let mut button = None;
+            // Where the list is on screen and where its content was placed, in points.
+            let mut list = None;
             let output = self.ctx.run_ui(input, |ui| {
                 ui.label("Scene");
                 ui.add_space(4.0);
@@ -193,11 +219,14 @@ pub(crate) mod scene {
                     field.request_focus();
                 }
                 button = Some(ui.button("Open").on_hover_text("Opens a document").rect);
-                egui::ScrollArea::vertical().max_height(90.0).vertical_scroll_offset(scroll).show(ui, |ui| {
-                    for line in 0..30 {
+                let mut content_origin = None;
+                let out = egui::ScrollArea::vertical().max_height(list_height).vertical_scroll_offset(scroll).show_viewport(ui, |ui, _| {
+                    content_origin = Some(ui.max_rect().min);
+                    for line in 0..lines {
                         ui.label(format!("Line {line} of the list"));
                     }
                 });
+                list = content_origin.map(|origin| (out.inner_rect.intersect(ui.clip_rect()), origin));
                 if menu {
                     egui::Area::new(egui::Id::unique("scene menu")).order(egui::Order::Foreground).fixed_pos(egui::pos2(40.0, 20.0)).show(
                         ui.ctx(),
@@ -216,8 +245,26 @@ pub(crate) mod scene {
             let pixels_per_point = output.pixels_per_point;
             let primitives = self.ctx.tessellate(output.shapes, pixels_per_point);
             let clear = self.ctx.global_style().visuals.panel_fill;
-            FrameData { primitives, textures: output.textures_delta, size: (width as usize, height as usize), scale: pixels_per_point, clear }
+            let size = (width as usize, height as usize);
+            let scroll = list
+                .filter(|_| self.publishing)
+                .and_then(|(viewport, origin)| Some((viewport, published_offset(viewport, origin, pixels_per_point)?)))
+                .and_then(|(viewport, offset)| ScrollRegion::from_shift(viewport, offset, pixels_per_point, size));
+            FrameData { primitives, textures: output.textures_delta, size, scale: pixels_per_point, clear, scroll }
         }
+    }
+
+    /// The most the list scrolls, in points.
+    const MAX_SCROLL: f32 = 2000.0;
+
+    /// The offset the page view publishes for content placed at `origin` in `viewport` (both in
+    /// points), measured as it measures it: `None` when the content is off the pixel grid.
+    fn published_offset(viewport: egui::Rect, origin: egui::Pos2, scale: f32) -> Option<[i32; 2]> {
+        let axis = |region: f32, content: f32| {
+            let exact = content * scale;
+            ((exact - exact.round()).abs() <= 1.0 / 16.0).then(|| ((region * scale).round() - exact.round()) as i32)
+        };
+        Some([axis(viewport.min.x, origin.x)?, axis(viewport.min.y, origin.y)?])
     }
 
     /// A composer, a zeroed buffer of `width` × `height` pixels and the scene's first frame,

@@ -5,6 +5,8 @@
 //! drive two composers: one keeps its buffer from frame to frame, as the painter does, and one
 //! starts afresh for every frame with the same textures. After every frame the kept buffer and a
 //! "screen" that only ever receives what a frame presents must both equal the fresh drawing.
+//! Scrolling with the scroll region published is among the steps, so content tiles kept from
+//! one frame to the next are held to the same standard.
 
 use egui::TexturesDelta;
 use proptest::collection::vec;
@@ -12,6 +14,7 @@ use proptest::prelude::*;
 
 use super::tests::scene::{FrameData, Scene, Step};
 use super::{Composed, Composer};
+use crate::soft::damage::TILE;
 use crate::soft::raster::PixelRect;
 
 /// What the system leaves where it lost the window's picture.
@@ -51,6 +54,10 @@ impl Run {
         let mut scene = Scene::new(320, 200);
         scene.focused = true;
         scene.reduced_effects = reduced_effects;
+        Self::of(scene)
+    }
+
+    fn of(scene: Scene) -> Self {
         let mut run = Self {
             scene,
             incremental: Composer::default(),
@@ -154,7 +161,11 @@ fn first_difference(got: &[u32], want: &[u32], width: usize) -> Option<(usize, u
 /// Runs `steps` from a fresh window and fails at the first frame whose kept buffer or screen is
 /// not the full repaint. Returns every frame's result.
 fn check(steps: &[Step], reduced_effects: bool) -> Result<Vec<Option<Composed>>, String> {
-    let mut run = Run::new(reduced_effects);
+    check_run(Run::new(reduced_effects), steps)
+}
+
+fn check_run(mut run: Run, steps: &[Step]) -> Result<Vec<Option<Composed>>, String> {
+    let reduced_effects = run.scene.reduced_effects;
     let mut composed = Vec::new();
     for (at, step) in steps.iter().enumerate() {
         let Some(frame) = run.step(step) else {
@@ -188,6 +199,7 @@ fn step() -> impl Strategy<Value = Step> {
         2 => (side(400), side(300)).prop_map(|(width, height)| Step::Resize(width, height)),
         1 => prop::sample::select(vec![1.0_f32, 1.25, 1.5, 2.0]).prop_map(Step::Scale),
         2 => (-60.0_f32..60.0).prop_map(Step::Scroll),
+        4 => prop_oneof![3 => -8.0_f32..8.0, 1 => -300.0_f32..300.0].prop_map(Step::ScrollShifted),
         1 => Just(Step::ToggleMenu),
         2 => (0.0_f32..400.0, 0.0_f32..300.0).prop_map(|(x, y)| Step::Hover(x, y)),
         1 => Just(Step::HoverButton),
@@ -286,4 +298,73 @@ fn every_generated_kind_of_step_changes_the_picture() {
             "the tooltip shows below the button (reduced effects {reduced_effects}): {tooltip:?}"
         );
     }
+}
+
+/// A window whose list fills it from below its top controls, publishing its scroll region from
+/// the first frame, as the page view does.
+fn tall_scene() -> Scene {
+    let mut scene = Scene::new(320, 600);
+    scene.reduced_effects = true;
+    scene.publishing = true;
+    scene.list_height = 1000.0;
+    scene.lines = 120;
+    scene
+}
+
+/// What [`run_steps`] gave: the last frame's result and the window's width.
+struct Steps {
+    last: Composed,
+    width: u32,
+}
+
+/// Runs `steps` on [`tall_scene`], checking every frame against the full repaint.
+fn run_steps(steps: &[Step]) -> Steps {
+    let scene = tall_scene();
+    let width = scene.size.0;
+    let composed = check_run(Run::of(scene), steps).unwrap_or_else(|message| panic!("{message}"));
+    let Some(Some(last)) = composed.last().cloned() else { panic!("the window has pixels") };
+    Steps { last, width }
+}
+
+#[test]
+fn the_tall_scene_publishes_its_list_as_a_scroll_region() {
+    let mut scene = tall_scene();
+    let mut frame = scene.run(Vec::new());
+    // Nothing composes these passes, so their texture changes are let go on purpose.
+    frame.textures.clear();
+    let Some(region) = frame.scroll else { panic!("the list is published") };
+    assert!(region.rect.y1 - region.rect.y0 > 400, "{region:?}");
+    assert_eq!(region.rect.y1, 600, "clipped to the window");
+    let Some(mut next) = scene.step(&Step::ScrollShifted(-40.0)) else { panic!("the window has pixels") };
+    next.textures.clear();
+    let Some(moved) = next.scroll else { panic!("still published") };
+    assert_eq!(moved.rect, region.rect);
+    assert_eq!(moved.offset[1] - region.offset[1], 40, "the content moved up by 40 pixels");
+    let Some(mut plain) = scene.step(&Step::Scroll(10.0)) else { panic!("the window has pixels") };
+    plain.textures.clear();
+    assert_eq!(plain.scroll, None, "a scroll the painter isn't told about publishes nothing");
+}
+
+#[test]
+fn an_overlay_over_scrolling_pages_is_not_dragged_along() {
+    use Step::{HoverButton, Nothing, ScrollShifted, Tick};
+    // The tooltip shows below the button, over the list; then the list scrolls under it.
+    let mut scene = tall_scene();
+    scene.list_height = 1000.0;
+    let steps = [Nothing, HoverButton, Nothing, Nothing, Tick(1500), ScrollShifted(-10.0), ScrollShifted(-25.0), ScrollShifted(-7.0)];
+    let composed = check_run(Run::of(scene), &steps).unwrap_or_else(|message| panic!("{message}"));
+    let Some(Some(tooltip)) = composed.get(4) else { panic!("the window has pixels") };
+    assert!(!tooltip.redrawn.is_empty(), "the tooltip shows");
+    for (at, frame) in composed.iter().enumerate().skip(5) {
+        let Some(frame) = frame else { panic!("the window has pixels") };
+        assert!(!frame.redrawn.is_empty(), "the list moved at step {at}");
+    }
+}
+
+#[test]
+#[ignore = "needs the row shift"]
+fn a_pure_scroll_redraws_only_the_strip_that_scrolled_in() {
+    use Step::{Nothing, ScrollShifted};
+    let c = run_steps(&[Nothing, ScrollShifted(-40.0)]);
+    assert!(c.last.painted.pixels <= (40 + 2 * TILE as u64) * u64::from(c.width), "{:?}", c.last.painted); // strip plus tile rounding
 }

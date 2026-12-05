@@ -63,13 +63,14 @@ use eframe::UserEvent;
 use egui::{ViewportBuilder, ViewportCommand, ViewportEvent, ViewportId, ViewportInfo};
 use egui_winit::accesskit_winit;
 use egui_winit::{ActionRequested, WindowGeometry, WindowSettings};
-use pdfcraft_ui_egui::{perf, restart};
+use pdfcraft_ui_egui::{perf, restart, scroll_shift};
 use winit::application::ApplicationHandler;
 use winit::event::{DeviceEvent, DeviceId, StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::window::{Window, WindowId};
 
 use super::compose::FrameInput;
+use super::damage::ScrollRegion;
 use super::fault::Fault;
 use super::loop_rules::{
     FAILING_FOR, FailureRun, OwedFrame, PaintAnswer, RESTART_POLL, RESTART_WAIT, Recovery, RestartWait, SessionWatch, answer_paint, drawn_frame,
@@ -1014,6 +1015,11 @@ impl<'a> Running<'a> {
     /// for pixels. `Ok(true)` when something was presented.
     fn paint(&mut self, shapes: Vec<egui::epaint::ClippedShape>, pixels_per_point: f32) -> Result<bool, String> {
         let started = Instant::now();
+        // Where the pages scrolled this pass, taken every pass so none is left for a later one.
+        let size = self.window.inner_size();
+        let window = (usize::try_from(size.width).unwrap_or(0), usize::try_from(size.height).unwrap_or(0));
+        let scroll =
+            scroll_shift::take(&self.ctx).and_then(|shift| ScrollRegion::from_shift(shift.viewport, shift.offset_px, pixels_per_point, window));
         // What Windows wants redrawn (uncovered, restored): presenting this frame validates the
         // whole window, so a region still pending would never be asked for again.
         if let Some(rect) = self.update_area() {
@@ -1044,8 +1050,7 @@ impl<'a> Running<'a> {
             let [r, g, b, _] = self.app.clear_color(&self.ctx.global_style().visuals);
             let channel = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
             let clear = egui::Color32::from_rgb(channel(r), channel(g), channel(b));
-            // Nothing scrolls by moving pixels yet: every frame is drawn as if nothing moved.
-            let input = FrameInput { primitives: &primitives, scale: pixels_per_point, clear, scroll: None };
+            let input = FrameInput { primitives: &primitives, scale: pixels_per_point, clear, scroll };
             let (window, painter, textures) = (&self.window, &mut self.painter, &mut self.textures);
             let screenshot = !screenshots.is_empty();
             // A panic in the painter is not the app's: it is caught here and recovered from like

@@ -30,7 +30,7 @@ impl Canvas {
 
     fn draw(&mut self, mesh: &Mesh, texture: &Texture, clip: PixelRect, scale: f32) {
         let (width, height) = (self.width, self.height);
-        draw_mesh(&mut Target { pixels: &mut self.pixels, width, height }, &MeshJob { mesh, texture, clip, scale });
+        draw_mesh(&mut Target { pixels: &mut self.pixels, width, height, origin: [0, 0] }, &MeshJob { mesh, texture, clip, scale, local: None });
     }
 
     fn all(&self) -> PixelRect {

@@ -240,15 +240,29 @@ pub(crate) struct Target<'a> {
     pub pixels: &'a mut [u32],
     pub width: usize,
     pub height: usize,
+    /// Where the drawing's pixel (0, 0) is in `pixels`: what is drawn at `(x, y)` lands on pixel
+    /// `(x + origin[0], y + origin[1])`. Zero but for meshes drawn in scrolled content's own
+    /// coordinates.
+    pub origin: [i32; 2],
 }
 
 impl Target<'_> {
+    /// The pixels that can be drawn, in the drawing's coordinates.
     pub(crate) fn bounds(&self) -> PixelRect {
-        PixelRect::new(0, 0, i32::try_from(self.width).unwrap_or(i32::MAX), i32::try_from(self.height).unwrap_or(i32::MAX))
+        let (width, height) = (i32::try_from(self.width).unwrap_or(i32::MAX), i32::try_from(self.height).unwrap_or(i32::MAX));
+        let [x, y] = self.origin;
+        PixelRect::new(0_i32.saturating_sub(x), 0_i32.saturating_sub(y), width.saturating_sub(x), height.saturating_sub(y))
     }
 
-    /// Pixels `x0..x1` of row `y`, if all of them exist.
+    /// The same pixels with the drawing's (0, 0) at `origin` of the buffer.
+    pub(crate) fn at(&mut self, origin: [i32; 2]) -> Target<'_> {
+        Target { pixels: self.pixels, width: self.width, height: self.height, origin }
+    }
+
+    /// Pixels `x0..x1` of row `y` (in the drawing's coordinates), if all of them exist.
     fn row(&mut self, y: i32, x0: i32, x1: i32) -> Option<&mut [u32]> {
+        let [dx, dy] = self.origin;
+        let (y, x0, x1) = (y.checked_add(dy)?, x0.checked_add(dx)?, x1.checked_add(dx)?);
         let (y, x0, x1) = (usize::try_from(y).ok()?, usize::try_from(x0).ok()?, usize::try_from(x1).ok()?);
         if y >= self.height || x1 > self.width || x0 >= x1 {
             return None;
@@ -277,6 +291,33 @@ pub(crate) struct MeshJob<'a> {
     pub clip: PixelRect,
     /// Pixels per point.
     pub scale: f32,
+    /// `None` draws the mesh where egui put it. `Some(by)` draws it in other coordinates: each
+    /// position, in pixels, is quantised to 1/[`SUBPIXEL`] pixel and moved by `by` (in those
+    /// units), and `clip` and the target are in the same coordinates. Two meshes whose quantised
+    /// positions come out the same there are drawn alike, pixel for pixel, wherever they were on
+    /// screen; that is what lets scrolled content be compared, and drawn, in its own coordinates.
+    pub local: Option<[i64; 2]>,
+}
+
+impl MeshJob<'_> {
+    /// Where `pos` (points) is drawn, in pixels.
+    fn point(&self, pos: egui::Pos2) -> (f32, f32) {
+        let (x, y) = (pos.x * self.scale, pos.y * self.scale);
+        match self.local {
+            None => (x, y),
+            Some([dx, dy]) => (relocate(x, dx), relocate(y, dy)),
+        }
+    }
+}
+
+/// `v` pixels in 1/[`SUBPIXEL`] pixel, clamped to what is ever drawn (`NaN` gives 0).
+pub(crate) fn quantise(v: f32) -> i64 {
+    (v.clamp(-MAX_COORD, MAX_COORD) * SUBPIXEL as f32).round() as i64
+}
+
+/// `v` pixels quantised and moved by `by` (in 1/[`SUBPIXEL`] pixel), back in pixels.
+fn relocate(v: f32, by: i64) -> f32 {
+    quantise(v).saturating_add(by) as f32 / SUBPIXEL as f32
 }
 
 /// Draws `job.mesh` inside `job.clip`.
@@ -391,7 +432,7 @@ fn draw_quad(target: &mut Target<'_>, job: &MeshJob<'_>, quad: &Quad) {
     if tint == 0 {
         return;
     }
-    let (x0, y0, x1, y1) = (quad.min.x * job.scale, quad.min.y * job.scale, quad.max.x * job.scale, quad.max.y * job.scale);
+    let ((x0, y0), (x1, y1)) = (job.point(quad.min), job.point(quad.max));
     let cover = PixelRect::new(first_center(x0), first_center(y0), first_center(x1), first_center(y1)).intersect(job.clip);
     if cover.is_empty() || !(x1 > x0 && y1 > y0) {
         return;
@@ -466,8 +507,8 @@ fn copy_row(row: &mut [u32], texels: &[u32], tint: u32, opaque: bool) {
     }
 }
 
-/// Fractional bits of the positions the edge functions are computed with.
-const SUBPIXEL: i64 = 256;
+/// Steps per pixel of the positions the edge functions are computed with (8 fractional bits).
+pub(crate) const SUBPIXEL: i64 = 256;
 
 /// One edge of a triangle, as `cx·X + cy·Y + c0`: zero on the edge, positive inside.
 #[derive(Clone, Copy)]
@@ -510,10 +551,6 @@ enum Shade {
     Textured { linear: bool, tint: Option<u32> },
 }
 
-fn fixed(v: f32) -> i64 {
-    (v.clamp(-MAX_COORD, MAX_COORD) * SUBPIXEL as f32).round() as i64
-}
-
 /// The first pixel whose centre is at or after `at` (in subpixels).
 fn first_center_at(at: i64) -> i32 {
     let pixel = (at - SUBPIXEL / 2 + SUBPIXEL - 1).div_euclid(SUBPIXEL);
@@ -528,8 +565,8 @@ fn past_center_at(at: i64) -> i32 {
 
 fn draw_triangle(target: &mut Target<'_>, job: &MeshJob<'_>, vertices: [&Vertex; 3]) {
     let [a, b, c] = vertices;
-    let position = |v: &Vertex| (v.pos.x * job.scale, v.pos.y * job.scale);
-    let fixed_point = |p: (f32, f32)| (fixed(p.0), fixed(p.1));
+    let position = |v: &Vertex| job.point(v.pos);
+    let fixed_point = |p: (f32, f32)| (quantise(p.0), quantise(p.1));
     let (mut fa, mut fb, fc) = (fixed_point(position(a)), fixed_point(position(b)), fixed_point(position(c)));
     // From the same snapped corners the edges are tested with: a corner snapped across a pixel
     // centre would otherwise leave that centre out of the bounds of the triangle that owns it.

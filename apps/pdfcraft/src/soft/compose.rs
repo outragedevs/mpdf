@@ -11,8 +11,8 @@ use egui::epaint::{ClippedPrimitive, ClippedShape, ImageData, Primitive};
 use egui::{TextureId, TexturesDelta};
 
 use super::damage::{Damage, ScrollRegion, area, mix, present_bounds};
-use super::marks::{mark, mesh_seed};
-use super::raster::{MeshJob, PixelRect, Target, Texture, draw_mesh, pack};
+use super::marks::{content_anchor, mark, mark_content, mesh_seed, texture_seed};
+use super::raster::{MeshJob, PixelRect, SUBPIXEL, Target, Texture, draw_mesh, pack};
 use super::stats::Painted;
 
 /// What one frame draws.
@@ -23,9 +23,8 @@ pub(crate) struct FrameInput<'a> {
     pub scale: f32,
     /// The colour behind everything.
     pub clear: egui::Color32,
-    /// The part of the window whose pixels moved since the last frame. Not used yet: every
-    /// frame is drawn as if nothing had moved.
-    #[cfg_attr(windows, expect(dead_code, reason = "the composer doesn't move pixels yet; every frame is drawn as if nothing moved"))]
+    /// Where content scrolls this frame (the page view's region), if anywhere: its meshes are
+    /// compared and drawn in the content's own coordinates.
     pub scroll: Option<ScrollRegion>,
 }
 
@@ -52,6 +51,8 @@ struct Item<'a> {
     clip: PixelRect,
     /// The pixels the mesh may touch.
     bounds: PixelRect,
+    /// For content of the scroll region: the anchor it is drawn from (`content_anchor`).
+    anchor: Option<[i64; 2]>,
 }
 
 pub(crate) struct Composer {
@@ -170,7 +171,13 @@ impl Composer {
         let scale = frame.scale;
 
         // First pass: what does each tile of the window show?
-        self.damage.begin(width, height, mix(u64::from(clear), u64::from(scale.to_bits())));
+        self.damage.begin(width, height, mix(u64::from(clear), u64::from(scale.to_bits())), frame.scroll);
+        // The buffer holds the region's content where the last frame drew it, and nothing here
+        // moves pixels: content that moved is drawn whole.
+        if self.damage.region_shift().is_some_and(|shift| shift != [0, 0]) {
+            self.damage.forget_region();
+        }
+        let region = self.damage.region();
         let mut items: Vec<Item<'_>> = Vec::with_capacity(frame.primitives.len());
         for primitive in frame.primitives {
             let mesh = match &primitive.primitive {
@@ -184,14 +191,22 @@ impl Composer {
             };
             let clip = PixelRect::from_points(primitive.clip_rect, scale).intersect(window);
             let version = self.textures.get(&mesh.texture_id).map_or(0, |stored| stored.version);
-            let seed = mesh_seed(mesh.texture_id, version, clip);
-            let bounds = mark(&mut self.damage, mesh, clip, scale, seed);
-            items.push(Item { mesh, clip, bounds });
+            // Content of the scroll region is what its clip keeps inside the region; anything
+            // else over it (a tooltip, a menu) floats and is drawn where egui put it.
+            let content = region.filter(|region| !clip.is_empty() && clip.intersect(region.rect) == clip);
+            let (bounds, anchor) = match content {
+                Some(region) => {
+                    let anchor = content_anchor(mesh, scale, region);
+                    (mark_content(&mut self.damage, mesh, clip, scale, texture_seed(mesh.texture_id, version), region, anchor), Some(anchor))
+                }
+                None => (mark(&mut self.damage, mesh, clip, scale, mesh_seed(mesh.texture_id, version, clip)), None),
+            };
+            items.push(Item { mesh, clip, bounds, anchor });
         }
         let redrawn = self.damage.finish();
 
         // Second pass: draw the tiles that differ from the last frame.
-        let mut target = Target { pixels: target, width, height };
+        let mut target = Target { pixels: target, width, height, origin: [0, 0] };
         let mut pixels = 0_u64;
         for rect in &redrawn {
             target.fill(*rect, clear);
@@ -201,7 +216,13 @@ impl Composer {
                     continue;
                 }
                 let Some(stored) = self.textures.get(&item.mesh.texture_id) else { continue };
-                draw_mesh(&mut target, &MeshJob { mesh: item.mesh, texture: &stored.texture, clip: item.clip.intersect(*rect), scale });
+                let clip = item.clip.intersect(*rect);
+                match (item.anchor, region) {
+                    (Some(anchor), Some(region)) => {
+                        draw_content(&mut target, &MeshJob { mesh: item.mesh, texture: &stored.texture, clip, scale, local: None }, region, anchor)
+                    }
+                    _ => draw_mesh(&mut target, &MeshJob { mesh: item.mesh, texture: &stored.texture, clip, scale, local: None }),
+                }
             }
         }
 
@@ -233,6 +254,20 @@ impl Composer {
             }
         }
     }
+}
+
+/// Draws `job`'s mesh, content of `region`, in the content's coordinates relative to `anchor`
+/// (content pixels): the same numbers whatever the offset, so a tile drawn in an earlier frame and
+/// one drawn now agree pixel for pixel where their hashes do. A mesh too far away to say where
+/// it lands on screen is not drawn.
+fn draw_content(target: &mut Target<'_>, job: &MeshJob<'_>, region: ScrollRegion, anchor: [i64; 2]) {
+    let [dx, dy] = region.to_content();
+    // Where the anchor is on screen: content pixel `c` is window pixel `c - to_content`.
+    let (Ok(x), Ok(y)) = (i32::try_from(anchor[0].saturating_sub(dx)), i32::try_from(anchor[1].saturating_sub(dy))) else { return };
+    let local = [dx.saturating_sub(anchor[0]).saturating_mul(SUBPIXEL), dy.saturating_sub(anchor[1]).saturating_mul(SUBPIXEL)];
+    let clip =
+        PixelRect::new(job.clip.x0.saturating_sub(x), job.clip.y0.saturating_sub(y), job.clip.x1.saturating_sub(x), job.clip.y1.saturating_sub(y));
+    draw_mesh(&mut target.at([x, y]), &MeshJob { clip, local: Some(local), ..*job });
 }
 
 /// The opaque picture in `target`, `size` (width, height) pixels in rows, as egui's image: what a
