@@ -171,8 +171,10 @@ fn check(steps: &[Step], reduced_effects: bool) -> Result<Vec<Option<Composed>>,
 }
 
 /// [`check`] on a window whose list is several windows wide when `wide`.
-fn check_wide(steps: &[Step], reduced_effects: bool, wide: bool) -> Result<Vec<Option<Composed>>, String> {
-    check_run(Run::wide(reduced_effects, wide), steps)
+fn check_wide(steps: &[Step], reduced_effects: bool, wide: bool, backdrop: bool) -> Result<Vec<Option<Composed>>, String> {
+    let mut run = Run::wide(reduced_effects, wide);
+    run.scene.backdrop = backdrop;
+    check_run(run, steps)
 }
 
 fn check_run(mut run: Run, steps: &[Step]) -> Result<Vec<Option<Composed>>, String> {
@@ -226,9 +228,9 @@ fn step() -> impl Strategy<Value = Step> {
 proptest! {
     #![proptest_config(ProptestConfig { cases: 256, ..ProptestConfig::default() })] // PROPTEST_CASES raises it
     #[test]
-    fn an_incrementally_built_frame_is_the_full_repaint_bit_for_bit(steps in vec(step(), 1..40), wide in any::<bool>()) {
+    fn an_incrementally_built_frame_is_the_full_repaint_bit_for_bit(steps in vec(step(), 1..40), wide in any::<bool>(), backdrop in any::<bool>()) {
         for reduced_effects in [true, false] {
-            if let Err(message) = check_wide(&steps, reduced_effects, wide) {
+            if let Err(message) = check_wide(&steps, reduced_effects, wide, backdrop) {
                 prop_assert!(false, "{}", message);
             }
         }
@@ -396,6 +398,24 @@ fn a_pure_scroll_redraws_only_the_strip_that_scrolled_in() {
     let c = run_steps(&[Nothing, ScrollShifted(-40.0)]);
     assert!(c.last.painted.pixels <= (40 + 2 * TILE as u64) * u64::from(c.width), "{:?}", c.last.painted); // strip plus tile rounding
     assert!(c.last.painted.shifted > 0, "{:?}", c.last.painted);
+}
+
+#[test]
+fn a_stationary_backdrop_under_the_list_does_not_redraw_it_when_it_scrolls() {
+    use Step::{Nothing, ScrollShifted, ScrollShiftedAcross};
+    for wide in [false, true] {
+        let mut scene = if wide { wide_scene() } else { tall_scene() };
+        scene.backdrop = true;
+        let (width, height) = scene.size;
+        let steps = [Nothing, ScrollShifted(-40.0), ScrollShifted(23.0), ScrollShiftedAcross(-30.0)];
+        let composed = check_run(Run::of(scene), &steps).unwrap_or_else(|message| panic!("{message}"));
+        let Some(Some(down)) = composed.get(1) else { panic!("the window has pixels") };
+        // The strip, tile rounding, and the column of tiles at the left edge the backdrop leaves
+        // uncovered.
+        let bound = (40 + 2 * TILE as u64) * u64::from(width) + TILE as u64 * u64::from(height);
+        assert!(down.painted.pixels <= bound, "wide {wide}: {:?}", down.painted);
+        assert!(down.painted.shifted > 0, "{:?}", down.painted);
+    }
 }
 
 /// [`tall_scene`], wider, with a list several windows wide, which scrolls across too.

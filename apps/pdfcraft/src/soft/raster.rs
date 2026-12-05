@@ -378,6 +378,22 @@ pub(crate) struct Quad {
     color: Color32,
 }
 
+impl Quad {
+    /// The pixels this rectangle, drawn where egui put it at `scale` pixels per point, paints all
+    /// alike: every pixel whose centre it holds, when its texture coordinates are one point (a
+    /// plain fill, as egui gives every untextured rectangle). `None` when it is textured.
+    pub(crate) fn uniform_cover(&self, scale: f32) -> Option<PixelRect> {
+        (self.uv_min == self.uv_max && scale.is_finite() && scale > 0.0).then(|| {
+            PixelRect::new(
+                first_center(self.min.x * scale),
+                first_center(self.min.y * scale),
+                first_center(self.max.x * scale),
+                first_center(self.max.y * scale),
+            )
+        })
+    }
+}
+
 /// The rectangle two triangles make, when they make one: four corners, both triangles on the same
 /// diagonal, one colour, and texture coordinates that go with the sides. egui draws every glyph and
 /// image this way (`Mesh::add_rect_with_uv`, and the inside of a filled rectangle).

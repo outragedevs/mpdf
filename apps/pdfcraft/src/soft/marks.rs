@@ -63,7 +63,7 @@ pub(crate) fn mark(damage: &mut Damage, mesh: &egui::Mesh, clip: PixelRect, scal
         return bounds;
     }
     let vertex = |index: &u32| mesh.vertices.get(usize::try_from(*index).ok()?);
-    for (path, [a, b, c]) in triangles(mesh) {
+    for (path, [a, b, c], uniform) in triangles(mesh, scale) {
         let [Some(a), Some(b), Some(c)] = [vertex(a), vertex(b), vertex(c)] else { continue };
         let (x0, x1) = (a.pos.x.min(b.pos.x).min(c.pos.x) * scale, a.pos.x.max(b.pos.x).max(c.pos.x) * scale);
         let (y0, y1) = (a.pos.y.min(b.pos.y).min(c.pos.y) * scale, a.pos.y.max(b.pos.y).max(c.pos.y) * scale);
@@ -72,7 +72,8 @@ pub(crate) fn mark(damage: &mut Damage, mesh: &egui::Mesh, clip: PixelRect, scal
         if area.is_empty() {
             continue;
         }
-        damage.add(area, vertex_hash(vertex_hash(vertex_hash(mix(seed, path), a), b), c));
+        let hash = vertex_hash(vertex_hash(vertex_hash(mix(seed, path), a), b), c);
+        damage.add_covering(area, hash, uniform.map(|cover| cover.intersect(clip)));
         bounds = bounds.union(area);
     }
     bounds
@@ -110,7 +111,7 @@ pub(crate) fn mark_content(
         (x, y)
     };
     let vertex = |index: &u32| mesh.vertices.get(usize::try_from(*index).ok()?);
-    for (path, [a, b, c]) in triangles(mesh) {
+    for (path, [a, b, c], _) in triangles(mesh, scale) {
         let [Some(a), Some(b), Some(c)] = [vertex(a), vertex(b), vertex(c)] else { continue };
         let (pa, pb, pc) = (at(a), at(b), at(c));
         // A pixel wider than the triangle on every side, as for the window's tiles.
@@ -137,14 +138,15 @@ pub(crate) fn mark_content(
 }
 
 /// The triangles of `mesh` in drawing order, each with whether it is drawn as half of a
-/// rectangle (1) or by itself (2).
-fn triangles(mesh: &egui::Mesh) -> impl Iterator<Item = (u64, &[u32; 3])> {
-    pieces(mesh).flat_map(|piece| {
-        let (path, indices) = match piece {
-            Piece::Quad(_, six) => (1, six),
-            Piece::Triangle(three) => (2, three),
+/// rectangle (1) or by itself (2), and for half of a plain rectangle the pixels the rectangle
+/// paints all alike at `scale` (`Quad::uniform_cover`).
+fn triangles(mesh: &egui::Mesh, scale: f32) -> impl Iterator<Item = (u64, &[u32; 3], Option<PixelRect>)> {
+    pieces(mesh).flat_map(move |piece| {
+        let (path, indices, uniform) = match piece {
+            Piece::Quad(quad, six) => (1, six, quad.uniform_cover(scale)),
+            Piece::Triangle(three) => (2, three, None),
         };
-        indices.as_chunks::<3>().0.iter().map(move |triangle| (path, triangle))
+        indices.as_chunks::<3>().0.iter().map(move |triangle| (path, triangle, uniform))
     })
 }
 

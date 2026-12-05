@@ -121,6 +121,9 @@ pub(crate) const TILE: i32 = 64;
 /// pass over the frame's meshes.
 const MAX_RECTS: usize = 12;
 
+/// Marks a content tile as wholly under a plain fill that does not scroll (`Damage::add_covering`).
+const UNIFORM: u64 = 0x5EED_F111_0000_0001;
+
 /// The tiles of a scroll region, anchored to its content.
 struct RegionGrid {
     region: ScrollRegion,
@@ -263,7 +266,16 @@ impl Damage {
     /// Something with the hash `hash` is drawn within `area` (window pixels), not scrolling with
     /// the region's content. Over the region it marks the content tiles under it too, together
     /// with the scroll offset: content moving under it changes what those tiles show.
+    #[cfg(test)]
     pub(crate) fn add(&mut self, area: PixelRect, hash: u64) {
+        self.add_covering(area, hash, None);
+    }
+
+    /// As [`add`](Self::add), for something that paints every pixel of `uniform` (window pixels)
+    /// alike, such as a plain fill behind the region's content. A content tile whose part on
+    /// screen lies inside `uniform` shows the same of it wherever the content scrolled, so it is
+    /// marked without the scroll offset; only tiles across its edges are marked with it.
+    pub(crate) fn add_covering(&mut self, area: PixelRect, hash: u64, uniform: Option<PixelRect>) {
         let area = area.intersect(PixelRect::new(0, 0, self.width, self.height));
         if area.is_empty() {
             return;
@@ -281,8 +293,14 @@ impl Damage {
             let region = grid.region;
             let over = area.intersect(region.rect);
             if !over.is_empty() {
-                let hash = mix(mix(hash, u64::from(region.offset[0] as u32)), u64::from(region.offset[1] as u32));
-                grid.add(region.content_of(over), |_| hash);
+                let moving = mix(mix(hash, u64::from(region.offset[0] as u32)), u64::from(region.offset[1] as u32));
+                // Told apart from every offset's mark, so a tile covered now and one half covered
+                // in the last frame never compare equal.
+                let still = mix(hash, UNIFORM);
+                grid.add(region.content_of(over), |tile| {
+                    let shown = region.screen_of(tile).intersect(region.rect);
+                    if uniform.is_some_and(|cover| !shown.is_empty() && cover.intersect(shown) == shown) { still } else { moving }
+                });
             }
         }
     }

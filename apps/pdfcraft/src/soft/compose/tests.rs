@@ -51,6 +51,8 @@ pub(crate) mod scene {
 
     /// The colour of the square image the scene shows.
     pub(crate) const IMAGE_COLOR: Color32 = Color32::from_rgb(200, 30, 40);
+    /// The colour of the backdrop (`Scene::backdrop`).
+    const BACKDROP: Color32 = Color32::from_rgb(0xE4, 0xE6, 0xEA);
     /// Where the image is, in points from the window's top left corner, and its side.
     pub(crate) const IMAGE_AT: (f32, f32) = (8.0, 30.0);
     pub(crate) const IMAGE_SIDE: f32 = 12.0;
@@ -114,6 +116,9 @@ pub(crate) mod scene {
         /// The most the list is tall, in points, and how many lines it holds.
         pub list_height: f32,
         pub lines: usize,
+        /// A stationary fill behind everything, as the page view's pasteboard: it covers the list
+        /// but for a strip at the window's left edge.
+        pub backdrop: bool,
         /// How often the image was edited.
         edits: u32,
         image: Option<TextureHandle>,
@@ -140,6 +145,7 @@ pub(crate) mod scene {
                 publishing: false,
                 list_height: 90.0,
                 lines: 30,
+                backdrop: false,
                 edits: 0,
                 image: None,
             }
@@ -219,11 +225,16 @@ pub(crate) mod scene {
             let image_id = image.id();
             let (text, scroll, scroll_x, wide, menu, focused) = (&mut self.text, self.scroll, self.scroll_x, self.wide, self.menu, self.focused);
             let menu_at = self.menu_at;
+            let backdrop = self.backdrop;
             let (list_height, lines) = (self.list_height, self.lines);
             let mut button = None;
             // Where the list is on screen and where its content was placed, in points.
             let mut list = None;
             let output = self.ctx.run_ui(input, |ui| {
+                if backdrop {
+                    let screen = ui.ctx().content_rect();
+                    ui.painter().rect_filled(egui::Rect::from_min_max(egui::pos2(screen.min.x + 3.0, screen.min.y), screen.max), 0.0, BACKDROP);
+                }
                 ui.label("Scene");
                 ui.add_space(4.0);
                 let (x, y) = IMAGE_AT;
