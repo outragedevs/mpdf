@@ -198,8 +198,9 @@ the restart, as on a normal quit: documents with no unsaved change that are in n
 report, an attachment in its own tab), files still opening or waiting for their password, the
 Combine files list and the images waiting in "Create PDF from images". Files another launch hands
 over while the window is getting ready to restart are not opened either, and each is named in the
-log. If the new start can't be launched, mPDF
-ends with that error in the log and the next start offers the changes. If an unsaved change can't
+log. A launch the closing window turns away opens a window of its own, which may offer the same
+unsaved changes too, as two windows started after a crash both do. If the new start can't be
+launched, mPDF ends with that error in the log and the next start offers the changes. If an unsaved change can't
 be kept, mPDF doesn't restart: the window and its documents stay, and the painter keeps trying.
 
 Effects are reduced as on a software rasterizer, without the notice about a slow adapter, and

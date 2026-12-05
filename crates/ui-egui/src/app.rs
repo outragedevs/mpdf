@@ -782,6 +782,12 @@ impl PdfCraftApp {
                 None
             }
         };
+        // Let go before the next process starts, so it offers the snapshots as it offers a
+        // crash's. That is the whole handoff, on purpose: a window another launch opens in the
+        // same moment (one turned away by this closing window) may offer them too, as two windows
+        // started after a crash both do; whichever restores a document has it, and nothing is
+        // deleted unasked. Reserving them for the next process would need a handoff of its own
+        // for a rare event on top of a rare event.
         if let Some(store) = &self.recovery {
             store.release();
         }
