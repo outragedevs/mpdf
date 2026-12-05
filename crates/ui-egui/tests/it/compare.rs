@@ -200,8 +200,8 @@ fn compare_dialog_pages_field_rejects_out_of_range() {
 /// Writes a screenshot of the Compare panel when PDFCRAFT_SHOT is set (for review).
 #[test]
 fn compare_panel_screenshot() {
-    let Ok(out) = std::env::var("PDFCRAFT_SHOT") else { return };
     let _gpu = crate::gpu();
+    let Ok(out) = std::env::var("PDFCRAFT_SHOT") else { return };
     let s = Session::new();
     let v1 = s.create_from_text("t", "Delivery within five days. Returns accepted.").unwrap().to_vec();
     let v2 = s.create_from_text("t", "Delivery within three days. Returns accepted for a week.").unwrap().to_vec();

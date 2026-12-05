@@ -111,6 +111,7 @@ fn comments(h: &Harness<'static, PdfCraftApp>) -> Vec<Annotation> {
 /// #3418: choosing a sidebar comment must reveal the annotation, not just its page's top.
 #[test]
 fn sidebar_comment_centres_the_annotation_at_high_zoom() {
+    let _gpu = crate::gpu();
     for (layout, rotation) in [("continuous", 0), ("single", 0), ("two-page", 0), ("continuous", 90), ("continuous", 180), ("continuous", 270)] {
         let mut h = harness(move |app| {
             app.set_option("panel", "comments").unwrap();
@@ -149,7 +150,6 @@ fn sidebar_comment_centres_the_annotation_at_high_zoom() {
             && rotation == 0
             && let Ok(dir) = std::env::var("PDFCRAFT_SHOTS")
         {
-            let _gpu = crate::gpu();
             crate::support::settle(&mut h);
             h.render().unwrap().save(format!("{dir}/comment-centred.png")).unwrap();
         }
@@ -648,7 +648,7 @@ fn selection_note_replaced_by_sticky_note_posts_at_the_new_anchor() {
 
 #[test]
 fn selection_note_posts_highlight_and_hovers_author_and_comment() {
-    let _gpu = std::env::var_os("PDFCRAFT_SHOTS").map(|_| crate::gpu());
+    let _gpu = crate::gpu();
     let mut h = harness(|_| {});
     h.state_mut().views[0].select_text(0, 4, 8);
     let selected = h.state().views[0].selected_text().unwrap();
@@ -1569,6 +1569,7 @@ fn no_thickness_in_text_box_properties_takes_the_circle_away() {
 /// the next rectangle is drawn with a see-through fill and an opaque line.
 #[test]
 fn comment_properties_set_each_parts_opacity() {
+    let _gpu = crate::gpu();
     use pdfcraft_ui_egui::comments::CommentTool;
     let mut h = harness(|app| app.set_option("quick", "square").unwrap());
     h.state_mut().comment_prefs.set_fill(CommentTool::Rectangle, Some([1.0, 1.0, 0.0]));
@@ -1619,7 +1620,6 @@ fn comment_properties_set_each_parts_opacity() {
         h.get_by_role_and_label(egui::accesskit::Role::Slider, label);
     }
     if let Ok(dir) = std::env::var("PDFCRAFT_SHOTS") {
-        let _gpu = crate::gpu();
         h.render().unwrap().save(format!("{dir}/comment-part-opacity.png")).unwrap();
     }
     {
@@ -3213,7 +3213,7 @@ fn hover_markup_at(h: &mut Harness<'static, PdfCraftApp>, x: f32, y: f32) {
 
 #[test]
 fn imported_commented_markup_keeps_author_at_rotated_zoomed_page_edges() {
-    let _gpu = std::env::var_os("PDFCRAFT_SHOTS").map(|_| crate::gpu());
+    let _gpu = crate::gpu();
     for subtype in ["Highlight", "Underline", "StrikeOut", "Squiggly"] {
         for (page_rotation, view_rotation) in [(0, 0), (90, 0), (0, 90), (90, 90)] {
             for zoom in ["50", "125"] {
@@ -4912,8 +4912,8 @@ fn hotbar_floating_picker_does_not_overlap_rendered_bar() {
 }
 
 fn edit_composer_preserves_only_typewriter_whitespace(kind: u8) {
+    let _gpu = crate::gpu();
     let shots = std::env::var_os("PDFCRAFT_COMPOSER_SHOTS").is_some();
-    let _gpu = shots.then(crate::gpu);
     use pdfcraft_engine::{Edit, NewAnnotation, NoteIcon, Shape, Style};
     let mut h = harness(move |app| {
         app.set_option("layout", "single").unwrap();
