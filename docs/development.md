@@ -178,8 +178,6 @@ so nothing measured runs over ssh. A local user (here `bench`) runs `rds-bench a
 Remote Desktop session. Set up once, as an administrator:
 
 - create the user and add it to *Remote Desktop Users*;
-- enable per-process input delay counters:
-  `reg add "HKLM\Software\Policies\Microsoft\Windows NT\Terminal Services" /v EnableLagCounter /t REG_DWORD /d 1 /f`;
 - put a shortcut to `rds-bench.exe agent --queue C:\bench\queue --runs C:\bench\runs` in the
   user's Startup folder, and give the user write access to both folders;
 - let nobody else write to the queue folder: a job names a program, and the agent starts it as
@@ -187,9 +185,9 @@ Remote Desktop session. Set up once, as an administrator:
   `icacls C:\bench\queue /inheritance:r /grant:r "Administrators:(OI)(CI)F" "SYSTEM:(OI)(CI)F" "bench:(OI)(CI)M"`;
 - log the user off and on again.
 
-Windows lets only administrators read the *User Input Delay* counters; a plain user, even in
-*Performance Monitor Users*, gets "No valid counters", and the summary then lists them under
-`missing`.
+Input delay is not measured: Windows lets only administrators read the *User Input Delay*
+counters, a plain user, even in *Performance Monitor Users*, gets "No valid counters", and the
+summary then lists them under `missing`.
 
 **The client.** Connect to the session as that user with `mstsc` (on the server, to `127.0.0.2`,
 from an administrator's console session), or with FreeRDP from another machine
@@ -197,8 +195,9 @@ from an administrator's console session), or with FreeRDP from another machine
 leaves the session running but without a client, so measure only while connected.
 
 **A job.** `rds-bench enqueue --queue C:\bench\queue --app NAME --exe PATH --pdf PATH --client
-NAME [--arg A]... [--env K=V]... [--id ID] [--kind scroll|screenshot]
-[--control-cli PATH] [--close polite|force] [--title TEXT]` writes `<id>.json` into the queue, and refuses an id
+NAME [--arg A]... [--env K=V]... [--id ID] [--kind scroll|screenshot|soak]
+[--control-cli PATH] [--close polite|force] [--title TEXT] [--modifiers ctrl] [--affinity N]
+[--cycles N --cycle-minutes M]` writes `<id>.json` into the queue, and refuses an id
 that is already queued or taken by the agent. The agent refuses a job file not named `<id>.json`. `--arg` goes before
 the PDF path. The agent looks at the queue every 2 s, moves the job to `queue/running/` and, when
 it ends, to `queue/done/`. A job file that does not read, or whose id already has a run folder,
@@ -237,24 +236,73 @@ processes, and only they, are ended. rds-bench reads Windows' English
 counter names, so it measures only on an English Windows installation; a run elsewhere fails
 with that reason.
 
+`--modifiers ctrl` holds Ctrl down around each notch, in the same `SendInput` call, so the run
+zooms instead of scrolling, fifteen notches in and then fifteen out, again and again, so the zoom never
+stops at mPDF's smallest or largest (a plan whose notches make whole turns is refused: it would
+end at the zoom it started at); no other key is accepted, and only a scroll job holds one. `--affinity N` limits the run's job object
+to the first N logical processors (1 to 64), from before the app starts, for one-processor runs;
+a machine with fewer processors refuses it. Both are part of the fingerprint, so such runs do not
+compare with plain ones.
+
+A scroll job with `--control-cli mpdf-cli.exe` (mPDF only) starts mPDF with `--control`, as a
+screenshot job does, and saves `ui state` after the focusing click (`state-before.json`) and
+after the idle phase (`state-after.json`). A dialog or prompt inside mPDF's window (a link's
+confirmation opened by the click, a script's question), which the window checks cannot see,
+makes the run invalid (`modal: <title>`, from `ui state`'s `modal`), and so does a run whose
+active page and zoom did not change (`no progress: …`). The open control channel is part of the
+fingerprint, so such runs compare only with runs that had it too.
+
 A screenshot job (`--kind screenshot --control-cli mpdf-cli.exe`, mPDF only) starts mPDF with
 `--control` (its control file, which holds the token, in a folder of its own under the agent's
 temporary folder, removed after the run, never in the run folder), waits the warm-up and until `ui state` shows the job's PDF open and active (30 s at
 most), and saves that state and `ui screenshot`; each call gets 60 s.
+
+A soak job (`--kind soak --control-cli mpdf-cli.exe --cycles N --cycle-minutes M`, mPDF only, at
+least 2 cycles and at most 24 hours in all) keeps mPDF open for hours while the session is
+disconnected and reconnected from outside (a FreeRDP loop on another machine). Cycle n is planned
+n − 1 cycle lengths after the first, on the agent's own clock. A cycle starts scrolling only once
+`SendInput` gets through (it fails while the session is disconnected or locked), and
+`cycles.csv` records how late that was. Each cycle sends 300 wheel notches at 20 a second (a
+disconnect part way is waited out and the rest sent after clicking into the window again; before
+every notch the cursor, window and focus are checked as in a scroll run, and the window is
+clicked into again when they fail), then
+`ui key key=Home`, waits 5 s, saves `ui state` and `ui screenshot` (mPDF's own buffer) and copies
+the window's client area from the session's screen with PowerShell's
+`Graphics.CopyFromScreen` (winsafe reads pixels back only through an `unsafe` call). A capture
+that fails or takes over 30 s leaves no picture and is noted in `cycles.csv`, and so does a
+capture whose size is not that of mPDF's buffer. The agent declares itself DPI aware, so window
+rectangles and the capture agree in pixels at any display scaling. `ui state` before the first
+notch and after the last shows whether the view moved. A cycle is `complete` in `cycles.csv`
+when it sent every notch, the view moved, `Home` brought page 1 back and the screen was
+captured, all before the cycle's end (a window no longer maximised after a reconnect is maximised
+again first); `reconnected` says whether the cycle's pictures, all taken in one connection,
+followed a disconnect: input refused while `qwinsta` lists the session as `Disc` (a locked
+desktop refuses input but stays `Active`, and a `qwinsta` that fails proves nothing). While the
+session is disconnected the agent checks once a second that mPDF's window and process are still
+there. The screen is captured as 24-bit RGB, so its alpha cannot differ from the buffer's. A dialog in mPDF,
+or the app's window or process going away, ends the soak with `error.txt`. Every minute a row of
+`soak.csv` sums GDI and USER objects, handles and private bytes over the job's processes (blank
+when one could not be read); a row that cannot be written ends the soak at once.
+
+Every external tool the agent runs (`cmd`, `wevtutil`, `reg`, `qwinsta`, `tasklist`, `taskkill`,
+`typeperf`, the capture) is ended after 30 s, and a run whose tool timed out fails with that in
+`error.txt` instead of holding the agent.
 
 **The run folder** `runs/<id>/`:
 
 | File | What |
 |---|---|
 | `job.json` | the job as run |
-| `run.json` | the run's id (job id, start time, agent pid) and its setup fingerprint: absolute program path and SHA-256 (the program hashed is the one started), the machine (the first 16 hex digits of a SHA-256 of its Windows `MachineGuid`; a run that cannot read it is refused), arguments, environment (the job's variables over the inherited `PDFCRAFT_*`, `WGPU_*` and `WEBVIEW2_*` ones), the PDF's absolute path (mPDF reopens a document where it was left, by path) and SHA-256, plan, client label, Windows build, window station and screen size; not the negotiated graphics mode, which Windows logs for the whole server without naming the session (`tags.json` keeps those events); the program or PDF may be at most 4 GiB |
-| `tags.json` | Windows build, client, the last RdpCoreTS graphics events (162, 170), session id and window station name (`RDP-Tcp#1`, from `SESSIONNAME` or else `qwinsta`), the session's dwm process id, screen size |
+| `run.json` | the run's id (job id, start time, agent pid) and its setup fingerprint: absolute program path and SHA-256 (the program hashed is the one started), the machine (the first 16 hex digits of a SHA-256 of its Windows `MachineGuid`; a run that cannot read it is refused), arguments, environment (the job's variables over the inherited `PDFCRAFT_*`, `WGPU_*` and `WEBVIEW2_*` ones), the PDF's absolute path (mPDF reopens a document where it was left, by path) and SHA-256, plan, client label, Windows build, window station and screen size, and, when set, the held keys, the processor limit and whether mPDF ran with its control channel open; not the negotiated graphics mode, which Windows logs for the whole server without naming the session (`tags.json` keeps those events); the program or PDF may be at most 4 GiB |
+| `tags.json` | Windows build, client, the last RdpCoreTS graphics events (162, 170), session id and window station name (`rdp-tcp#1`, from `qwinsta` at the start of the run), the session's dwm process id, screen size |
 | `counters.csv`, `counters.txt` | typeperf's samples, once a second, and the counter list it read |
 | `job.csv` | the job, once a second: its CPU time so far (ended processes included), GDI and USER objects summed over its processes, and its pids; blank where a reading failed |
 | `wheel.csv` | each notch's planned and actual send time |
 | `phases.json` | start and end of the scroll and idle phases |
 | `mpdf.log` | what mPDF wrote to its diagnostics log during the run, for mPDF jobs: from the Desktop, or where mPDF puts it when the Desktop cannot be written |
 | `state.json`, `screen.png` | screenshot jobs |
+| `state-before.json`, `state-after.json` | scroll jobs with `--control-cli` |
+| `soak.csv`, `cycles.csv`, `scroll-<n>-before.json`, `scroll-<n>-after.json`, `state-<n>.json`, `cycle-<n>.png`, `screen-<n>.png` | soak jobs: resources every minute, each cycle's start, notches, whether the window was still maximised at its start and at the capture, whether the capture worked, whether a disconnect came before it and whether it was complete, its state around the notches and after `Home`, and its buffer and screen pictures |
 | `error.txt` | why a run failed |
 
 The folder is called `<id>.partial` while the run is under way and gets its name once the app is
@@ -267,7 +315,7 @@ Times are the server's local time, as typeperf writes them.
 
 **Reading the results.** Copy the run folders to a development machine, then
 `rds-bench summarize RUN_DIR` writes and prints `summary.json` (CPU in percent of one core during
-scrolling and idle, frames sent, encoding time, dwm, input delay p95, GDI and handles (a
+scrolling and idle, frames sent, kilobits sent a second, encoding time, dwm, input delay p95, GDI and handles (a
 typeperf row counts for handles only when every process the job listed on both sides of it has a
 value there, so a helper started after typeperf, which has no column, does not leave a partial sum); a counter
 the run lacks is `null` and named in `missing`; a run with an `error.txt` is marked `invalid`,
@@ -283,9 +331,23 @@ label starting with `mstsc`, and unknown when there were more (or for a client e
 RemoteFX counters are those of the
 session's own instance: window station `RDP-Tcp#1` is instance `RDP-Tcp 1`. The summary carries
 the run's id and fingerprint. `rds-bench compare RUN_DIR RUN_DIR...` says whether repeated runs
-agree within 10 %, and refuses invalid runs, a run given twice (by path or by run id), a run
+agree within 10 % (or, for scroll CPU and encoding time, within one step of their counter: one
+15.625 ms tick of CPU time in a one-second reading plus 0.2 points for the readings' whole
+milliseconds, one millisecond), and refuses invalid runs, a run given twice (by path or by run id), a run
 without `run.json`, a `summary.json` that is not the summary of its folder's `run.json`, and runs
 whose fingerprints differ, naming the fields.
+
+`rds-bench soak-summary RUN_DIR [--warmup-minutes N]` (60 unless given) prints a soak's verdict:
+the range of GDI and USER objects after the warm-up, the least-squares growth of handles and of
+private memory per hour after it, the private peak after the warm-up over the peak during it,
+whether every cycle's buffer and screen pictures are identical to the first cycle's and each
+screen picture to its own cycle's buffer (`png-diff` max 0), and whether every cycle is
+`complete` in `cycles.csv` (all its notches, page 1 after `Home`, a screen capture). `flat`
+needs a row with every value in at least nine in ten of the minutes planned after the warm-up, GDI and USER ranges of at most 2, at most 10 handles and 2 MiB an hour, a peak at most
+32 MiB over the warm-up's, every picture checked and identical (a missing picture, from a
+failed capture or a cycle that was never connected, is unknown and fails it) and every cycle
+complete, and at least one cycle after the first must have taken its pictures in a new connection
+(a soak whose disconnect loop never ran checked no picture after a reconnect). It exits 1 unless the soak is flat, and also when the run has an `error.txt`.
 
 **What the server sends.** Connected with FreeRDP at `/log-level:TRACE`, `rds-bench gfx-log
 FILE` counts the graphics messages in the client's log: copies within the screen

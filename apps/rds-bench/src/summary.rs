@@ -231,6 +231,19 @@ pub struct RunSummary {
     pub handles_last: Option<f64>,
     /// mstsc's CPU during the scroll phase, median; `None` when the client is not on the server.
     pub client_cpu_core_pct: Option<f64>,
+    /// What the server sent the session per second during the scroll phase, in kilobits a
+    /// second: the median of RemoteFX Network's Total Sent Rate, which Windows reports in bits a
+    /// second (on the test server it reads 8.0 times the growth of Total Sent Bytes a second).
+    #[serde(default)]
+    pub sent_kbps: Option<f64>,
+    /// The app's CPU milliseconds per frame the server sent while scrolling:
+    /// `scroll_cpu_core_pct × 10 / output_fps`; `None` without either, or with no frames.
+    #[serde(default)]
+    pub cpu_ms_per_output_frame: Option<f64>,
+    /// The CPU painter's summary lines in `mpdf.log` over the scroll phase; `None` for an app
+    /// that did not paint in software then.
+    #[serde(default)]
+    pub painter: Option<crate::painter_log::PainterSummary>,
     /// Counter paths (and other inputs) the run did not have.
     pub missing: Vec<String>,
     /// Why the run cannot be used (its `error.txt`, such as a window under the cursor that was
@@ -298,8 +311,18 @@ pub fn summarize(samples: &Samples, phases: &Phases, label: &str, client: &str, 
             missing.push("session_dwm_pid (tags.json)".into());
             None
         }
-        Some(pid) => per_row_by_pid(samples, names::PROCESSOR_TIME, &|p, _| p == pid, &|_| Vec::new(), &format!("dwm, pid {pid}"), &mut missing)
-            .and_then(|rows| median_in(samples, &rows, |t| phases.scroll(t))),
+        // Matched row by row: a reconnect can renumber `dwm#N`, so no one column is the session's.
+        Some(pid) => {
+            let rows: Vec<Option<f64>> = (0..samples.times.len())
+                .map(|row| process_value(samples, instance_with_pid(samples, row, pid)?, names::PROCESSOR_TIME, row))
+                .collect();
+            if rows.iter().all(Option::is_none) {
+                missing.push(format!("\\{}(dwm, pid {pid})\\{}", names::PROCESS, names::PROCESSOR_TIME));
+                None
+            } else {
+                median_in(samples, &rows, |t| phases.scroll(t))
+            }
+        }
     };
 
     let (output_fps, skipped_server_fps, encoding_ms) = match session.remotefx_instance() {
@@ -361,8 +384,19 @@ pub fn summarize(samples: &Samples, phases: &Phases, label: &str, client: &str, 
 
     let measured_gdi: Vec<f64> = job.iter().filter(|g| phases.measured(g.time)).filter_map(|g| g.gdi.map(f64::from)).collect();
     if measured_gdi.is_empty() {
-        missing.push("GetGuiResources (job.csv)".into());
+        missing.push("gdi: GetGuiResources (job.csv) has no reading in the measured phase".into());
     }
+
+    let sent_kbps = match session.remotefx_instance() {
+        Some(instance) => sent_rate(samples, phases, &instance, &mut missing),
+        // The session name's absence is already in `missing`.
+        None => None,
+    };
+    // Percent of a core is ten milliseconds a second.
+    let cpu_ms_per_output_frame = match (scroll_cpu_core_pct, output_fps) {
+        (Some(cpu), Some(fps)) if fps > 0.0 => Some(cpu * 10.0 / fps),
+        _ => None,
+    };
 
     RunSummary {
         scroll_cpu_core_pct,
@@ -377,6 +411,8 @@ pub fn summarize(samples: &Samples, phases: &Phases, label: &str, client: &str, 
         handles_first,
         handles_last,
         client_cpu_core_pct,
+        sent_kbps,
+        cpu_ms_per_output_frame,
         missing,
         invalid: (!short.is_empty()).then(|| short.join("; ")),
         ..RunSummary::default()
@@ -449,6 +485,22 @@ fn remotefx(
     (metric(names::OUTPUT_FPS), metric(names::SKIPPED_SERVER_FPS), metric(names::ENCODING_TIME))
 }
 
+/// The session's RemoteFX Network Total Sent Rate, median over the scroll phase. Windows spells
+/// the instance `RDP-tcp 1` there, so it matches without regard to case. Not judged for coverage:
+/// runs recorded before it was read are still compared by their other numbers.
+fn sent_rate(samples: &Samples, phases: &Phases, instance: &str, missing: &mut Vec<String>) -> Option<f64> {
+    let column = samples.columns.iter().find(|c| {
+        split_path(&c.path).is_some_and(|p| {
+            p.object == names::REMOTEFX_NETWORK && p.instance.is_some_and(|i| i.eq_ignore_ascii_case(instance)) && p.counter == names::TOTAL_SENT_RATE
+        })
+    });
+    let Some(column) = column else {
+        missing.push(format!("\\{}({instance})\\{}", names::REMOTEFX_NETWORK, names::TOTAL_SENT_RATE));
+        return None;
+    };
+    median_in(samples, &column.values, |t| phases.scroll(t)).map(|bits| bits / 1000.0)
+}
+
 /// A Process instance name without its `#N` suffix.
 fn base_name(instance: &str) -> &str {
     instance.split_once('#').map_or(instance, |(base, _)| base)
@@ -458,6 +510,29 @@ fn base_name(instance: &str) -> &str {
 fn input_delay_pid(instance: &str) -> Option<u32> {
     let (_, rest) = instance.split_once(':')?;
     rest.split_whitespace().next()?.parse().ok()
+}
+
+/// The Process instance whose `ID Process` is `pid` in row `row`, if one is. typeperf keeps a
+/// column per instance name, and Windows renumbers `name#N` as processes of the same name come
+/// and go, so the same process can be in different columns in different rows.
+fn instance_with_pid(samples: &Samples, row: usize, pid: u32) -> Option<&str> {
+    let wanted = f64::from(pid);
+    samples.columns.iter().find_map(|c| {
+        let p = split_path(&c.path)?;
+        (p.object == names::PROCESS && p.counter == names::ID_PROCESS && c.values.get(row).copied().flatten() == Some(wanted)).then_some(p.instance?)
+    })
+}
+
+/// The value of `\\Process(instance)\\counter` in row `row`, if it has one.
+fn process_value(samples: &Samples, instance: &str, counter: &str, row: usize) -> Option<f64> {
+    samples
+        .columns
+        .iter()
+        .find(|c| split_path(&c.path).is_some_and(|p| p.object == names::PROCESS && p.instance == Some(instance) && p.counter == counter))?
+        .values
+        .get(row)
+        .copied()
+        .flatten()
 }
 
 /// The sum of `\\Process(*)\\counter` over the instances whose `ID Process` in the same row
@@ -696,6 +771,7 @@ mod tests {
                 ("\\RemoteFX Graphics(RDP-Tcp 1)\\Output Frames/Second", &scrolling(28.0)),
                 ("\\RemoteFX Graphics(RDP-Tcp 1)\\Frames Skipped/Second - Insufficient Server Resources", &scrolling(3.0)),
                 ("\\RemoteFX Graphics(RDP-Tcp 1)\\Average Encoding Time", &scrolling(6.5)),
+                ("\\RemoteFX Network(RDP-tcp 1)\\Total Sent Rate", &scrolling(500_000.0)),
                 ("\\User Input Delay per Process(2:4242 <mpdf.exe>)\\Max Input Delay", &|s| Some(f64::from(s * 10))),
                 ("\\User Input Delay per Process(2:4243 <explorer.exe>)\\Max Input Delay", &|_| Some(999.0)),
             ]),
@@ -708,11 +784,32 @@ mod tests {
         assert_eq!(s.dwm_cpu_core_pct, Some(12.0));
         assert_eq!(s.client_cpu_core_pct, Some(4.0));
         assert_eq!((s.output_fps, s.skipped_server_fps, s.encoding_ms), (Some(28.0), Some(3.0), Some(6.5)));
+        assert_eq!(s.sent_kbps, Some(500.0));
         // Scroll rows are seconds 2..6: 20, 30, 40, 50 -> nearest-rank p95 is 50.
         assert_eq!(s.input_delay_p95_ms, Some(50.0));
         assert_eq!((s.handles_first, s.handles_last), (Some(302.0), Some(308.0)));
         assert_eq!((s.gdi_first, s.gdi_last), (Some(102.0), Some(108.0)));
         assert!(!s.missing.iter().any(|m| m.contains("RemoteFX") || m.contains("Input Delay")), "{:?}", s.missing);
+    }
+
+    #[test]
+    fn the_session_dwm_is_found_row_by_row_when_a_reconnect_renumbers_it() {
+        // After a reconnect in second 4, the other session's dwm (pid 700) takes the name `dwm`
+        // and the measured session's (pid 900) becomes `dwm#1`: names swap, pids do not.
+        let ours = |s: u32| if s < 4 { 700.0 } else { 900.0 };
+        let theirs = |s: u32| if s < 4 { 900.0 } else { 700.0 };
+        let samples = samples(&[
+            ("\\Process(dwm)\\ID Process", &|s| Some(ours(s))),
+            ("\\Process(dwm#1)\\ID Process", &|s| Some(theirs(s))),
+            ("\\Process(dwm)\\% Processor Time", &|s| Some(if ours(s) == 900.0 { 12.0 } else { 80.0 })),
+            ("\\Process(dwm#1)\\% Processor Time", &|s| Some(if theirs(s) == 900.0 { 12.0 } else { 80.0 })),
+        ]);
+        assert_eq!(instance_with_pid(&samples, 0, 900), Some("dwm#1"));
+        assert_eq!(instance_with_pid(&samples, 5, 900), Some("dwm"));
+        assert_eq!(instance_with_pid(&samples, 5, 901), None);
+        assert_eq!(instance_with_pid(&samples, 99, 900), None);
+        let s = summarize(&samples, &phases(), "mpdf", "mstsc", &Session { dwm_pid: Some(900), name: None }, &job(|_| 10, mpdf));
+        assert_eq!(s.dwm_cpu_core_pct, Some(12.0));
     }
 
     #[test]
@@ -820,6 +917,49 @@ mod tests {
         assert!(parse_job_csv("").is_err());
         assert!(parse_job_csv("time,cpu_ms,gdi,user,pids\n12/04/2026 14:00:02.000,1,-1,40,1").unwrap_err().contains("line 2"));
         assert!(parse_job_csv("time,cpu_ms,gdi,user,pids\n12/04/2026 14:00:02.000,1,1,40,x").unwrap_err().contains("line 2"));
+    }
+
+    #[test]
+    fn sent_rate_and_cpu_per_frame_come_from_the_sessions_counters() {
+        let s = summarize(
+            &samples(&[
+                ("\\RemoteFX Graphics(RDP-Tcp 1)\\Output Frames/Second", &scrolling(25.0)),
+                // Windows writes the network instance as `RDP-tcp 1`; another session never counts.
+                ("\\RemoteFX Network(RDP-tcp 1)\\Total Sent Rate", &scrolling(6_000_000.0)),
+                ("\\RemoteFX Network(RDP-tcp 0)\\Total Sent Rate", &scrolling(99999.0)),
+            ]),
+            &phases(),
+            "mpdf",
+            "mstsc",
+            &Session { name: Some("RDP-Tcp#1".into()), ..Session::default() },
+            &job(|_| 50, mpdf),
+        );
+        // Bits a second in the counter, kilobits in the summary.
+        assert_eq!(s.sent_kbps, Some(6000.0));
+        // 50 % of a core is 500 ms a second, over 25 frames a second.
+        assert_eq!(s.cpu_ms_per_output_frame, Some(20.0));
+        assert!(!s.missing.iter().any(|m| m.contains("Total Sent Rate")), "{:?}", s.missing);
+        // Without the counter, or without frames, the numbers are unknown, not 0.
+        let none = summarize(
+            &samples(&[("\\RemoteFX Graphics(RDP-Tcp 1)\\Output Frames/Second", &|_| Some(0.0))]),
+            &phases(),
+            "mpdf",
+            "mstsc",
+            &Session { name: Some("RDP-Tcp#1".into()), ..Session::default() },
+            &job(|_| 50, mpdf),
+        );
+        assert_eq!((none.sent_kbps, none.cpu_ms_per_output_frame), (None, None));
+        assert!(none.missing.iter().any(|m| m.contains("RemoteFX Network(RDP-Tcp 1)\\Total Sent Rate")), "{:?}", none.missing);
+    }
+
+    #[test]
+    fn a_run_without_measured_gdi_rows_reports_gdi_missing() {
+        // job.csv with only warm-up rows (before the scroll phase at second 2).
+        let mut readings = job(|_| 10, mpdf);
+        readings.retain(|r| r.time < at(2));
+        let s = summarize(&samples(&[]), &phases(), "mpdf", "mstsc", &Session::default(), &readings);
+        assert_eq!((s.gdi_first, s.gdi_last), (None, None));
+        assert!(s.missing.iter().any(|m| m.starts_with("gdi")), "{:?}", s.missing);
     }
 
     #[test]

@@ -173,6 +173,8 @@ impl Host for crate::PdfCraftApp {
             "progress": self.progress_notice.as_ref().map(|p| json!({ "label": p.label, "fraction": p.fraction })),
             "password_prompt": self.password_prompt.is_some(),
             "close_prompt": self.close_request.is_some(),
+            // The dialog or prompt holding the window's input, by its title, or null.
+            "modal": self.modal_title(),
         })
     }
 
@@ -222,5 +224,74 @@ mod tests {
         assert_ne!(app.capture_epoch(), before);
         app.pending_link = None;
         assert_eq!(app.capture_epoch(), before);
+    }
+
+    /// Every dialog or prompt that holds the window is named in `ui.state`, so a measuring agent
+    /// whose wheel steps went to one can tell; the full-screen question too, which does not
+    /// count as modal. A script's question needs a running script and is left to the shared list
+    /// in `open_modal`.
+    #[test]
+    fn every_modal_prompt_has_a_title() {
+        use pdfcraft_engine::DocId;
+        type Set = fn(&mut crate::PdfCraftApp);
+        let prompts: [(Set, &str, bool); 9] = [
+            (|a| a.dialog = Some(crate::Dialog::About), "About", true),
+            (|a| a.close_request = Some(crate::CloseRequest::All), "Save changes?", true),
+            (
+                |a| {
+                    a.password_prompt = Some(crate::PasswordPrompt {
+                        name: "a.pdf".into(),
+                        path: None,
+                        bytes: Default::default(),
+                        stamp: None,
+                        input: String::new(),
+                        error: None,
+                        activate: true,
+                        recovered: None,
+                        then: None,
+                        after_open: None,
+                        display_override: None,
+                    })
+                },
+                "Password required",
+                true,
+            ),
+            (
+                |a| {
+                    a.unlock_prompt = Some(crate::UnlockPrompt { doc: DocId(1), name: "a.pdf".into(), input: String::new(), error: None, then: None })
+                },
+                "Unlock",
+                true,
+            ),
+            (
+                |a| a.pending_link = Some(crate::PendingLink { url: "https://example.invalid/".into(), origin: crate::LinkOrigin::Link }),
+                "Open this web page?",
+                true,
+            ),
+            (
+                |a| a.pending_link = Some(crate::PendingLink { url: "MAILTO:a@example.invalid".into(), origin: crate::LinkOrigin::Script }),
+                "Write this email?",
+                true,
+            ),
+            (
+                |a| {
+                    a.pending_remote_link = Some(crate::PendingRemoteLink {
+                        source: DocId(1),
+                        path: "b.pdf".into(),
+                        destination: pdfcraft_render::RemoteDestination::Default,
+                    })
+                },
+                "Open this local PDF?",
+                true,
+            ),
+            (|a| a.pending_full_screen = Some(DocId(1)), "Open in Full Screen mode?", false),
+            (|_| {}, "", false),
+        ];
+        for (set, title, modal) in prompts {
+            let mut app = crate::PdfCraftApp::new();
+            set(&mut app);
+            assert_eq!(app.modal_title().as_deref(), (!title.is_empty()).then_some(title), "{title}");
+            assert_eq!(app.modal_open(), modal, "{title}");
+        }
     }
 }

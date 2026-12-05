@@ -36,9 +36,11 @@ mod driver;
 mod gfx_log;
 mod identity;
 mod job;
+mod painter_log;
 mod pdf;
 mod png_diff;
 mod schedule;
+mod soak;
 mod summary;
 // Parsers and checks of the Windows agent; built elsewhere only for their tests.
 #[cfg(any(windows, test))]
@@ -56,9 +58,14 @@ const USAGE: &str = "\
 rds-bench make-pdf  --pages N --out FILE         write the synthetic test PDF (1 to 10000 pages)
 rds-bench enqueue   --queue DIR --app NAME --exe PATH --pdf PATH --client NAME
                     [--id ID] [--env K=V]... [--arg A]... [--title TEXT]
-                    [--kind scroll|screenshot] [--control-cli PATH] [--close polite|force]
+                    [--kind scroll|screenshot|soak] [--control-cli PATH] [--close polite|force]
+                    [--modifiers ctrl] [--affinity N] [--cycles N --cycle-minutes M]
                                                   write a job file into the agent's queue folder
+                                                  (a soak needs --control-cli, --cycles and --cycle-minutes)
 rds-bench summarize RUN_DIR                      write RUN_DIR/summary.json from the run's files and print it
+rds-bench soak-summary RUN_DIR [--warmup-minutes N]
+                                                  verdict of a soak run (warm-up 60 minutes unless given);
+                                                  exits 1 unless flat
 rds-bench compare   RUN_DIR RUN_DIR...           spread of the key metrics; exits 1 unless repeatable
 rds-bench png-diff  A.png B.png                  largest channel difference and differing pixels
 rds-bench gfx-log   FILE                         count the graphics messages in a FreeRDP debug log
@@ -127,6 +134,7 @@ fn run(args: &[String]) -> Result<(), Failure> {
         "enqueue" => enqueue(&Options::parse(rest)?),
         "agent" => agent(rest),
         "summarize" => summarize(rest),
+        "soak-summary" => soak_summary(rest),
         "compare" => compare_runs(rest),
         "png-diff" => png_diff(rest),
         "gfx-log" => gfx_log(rest),
@@ -207,7 +215,24 @@ fn make_pdf(options: &Options) -> Result<(), Failure> {
 }
 
 fn enqueue(options: &Options) -> Result<(), Failure> {
-    options.only(&["queue", "app", "exe", "pdf", "client", "id", "env", "arg", "kind", "control-cli", "close", "title"])?;
+    options.only(&[
+        "queue",
+        "app",
+        "exe",
+        "pdf",
+        "client",
+        "id",
+        "env",
+        "arg",
+        "kind",
+        "control-cli",
+        "close",
+        "title",
+        "modifiers",
+        "affinity",
+        "cycles",
+        "cycle-minutes",
+    ])?;
     let job = job_from(options)?;
     let queue = PathBuf::from(options.required("queue")?);
     let text = serde_json::to_string_pretty(&job).map_err(|e| Failure { code: 1, message: format!("job: {e}") })?;
@@ -239,6 +264,15 @@ fn job_from(options: &Options) -> Result<Job, Failure> {
         };
         env.insert(key.to_owned(), value.to_owned());
     }
+    let modifiers = options.all("modifiers").to_vec();
+    let affinity = match options.one("affinity")? {
+        None => None,
+        Some(text) => Some(
+            text.parse::<u32>().map_err(|_| usage(format!("`--affinity` takes a number of processors, 1 to {}, got `{text}`", job::MAX_AFFINITY)))?,
+        ),
+    };
+    let kind = kind_from(options)?;
+    job::check_options(&kind, &modifiers, affinity).map_err(usage)?;
     Ok(Job {
         id,
         app,
@@ -248,23 +282,41 @@ fn job_from(options: &Options) -> Result<Job, Failure> {
         pdf: PathBuf::from(options.required("pdf")?),
         client: options.required("client")?.to_owned(),
         plan: Plan::default(),
-        kind: kind_from(options)?,
+        kind,
         force_close: match options.one("close")? {
             None | Some("polite") => false,
             Some("force") => true,
             Some(other) => return Err(usage(format!("`--close` takes `polite` or `force`, got `{other}`"))),
         },
         title: options.one("title")?.map(str::to_owned),
+        modifiers,
+        affinity,
     })
 }
 
 fn kind_from(options: &Options) -> Result<JobKind, Failure> {
-    match (options.one("kind")?.unwrap_or("scroll"), options.one("control-cli")?) {
-        ("scroll", None) => Ok(JobKind::Scroll),
-        ("scroll", Some(_)) => Err(usage("`--control-cli` belongs to `--kind screenshot`")),
+    let kind = options.one("kind")?.unwrap_or("scroll");
+    // Only a soak has cycles; given to another kind they would be silently ignored.
+    if kind != "soak"
+        && let Some(key) = ["cycles", "cycle-minutes"].into_iter().find(|k| !options.all(k).is_empty())
+    {
+        return Err(usage(format!("`--{key}` is for `--kind soak` only")));
+    }
+    match (kind, options.one("control-cli")?) {
+        ("scroll", cli) => Ok(JobKind::Scroll { control_cli: cli.map(PathBuf::from) }),
         ("screenshot", Some(cli)) => Ok(JobKind::Screenshot { control_cli: PathBuf::from(cli) }),
         ("screenshot", None) => Err(usage("`--kind screenshot` needs `--control-cli PATH` (mpdf-cli)")),
-        (other, _) => Err(usage(format!("`--kind` is `scroll` or `screenshot`, got `{other}`"))),
+        ("soak", Some(cli)) => {
+            let number = |key: &str| -> Result<u32, Failure> {
+                let text = options.required(key)?;
+                text.parse().map_err(|_| usage(format!("`--{key}` takes a whole number, got `{text}`")))
+            };
+            let (cycles, cycle_minutes) = (number("cycles")?, number("cycle-minutes")?);
+            job::check_soak(cycles, cycle_minutes).map_err(usage)?;
+            Ok(JobKind::Soak { control_cli: PathBuf::from(cli), cycles, cycle_minutes })
+        }
+        ("soak", None) => Err(usage("`--kind soak` needs `--control-cli PATH` (mpdf-cli)")),
+        (other, _) => Err(usage(format!("`--kind` is `scroll`, `screenshot` or `soak`, got `{other}`"))),
     }
 }
 
@@ -337,6 +389,61 @@ fn summarize(args: &[String]) -> Result<(), Failure> {
     measured_summary(dir, None)
 }
 
+/// The warm-up `soak-summary` leaves out unless told otherwise.
+const DEFAULT_WARMUP_MINUTES: u32 = 60;
+
+/// Prints the verdict of a soak run ([`soak::SoakVerdict`]) from its `soak.csv` and pictures.
+/// Fails (exit 1) when the soak is not flat or the run failed (`error.txt`), after printing it.
+fn soak_summary(args: &[String]) -> Result<(), Failure> {
+    let wanted = "RUN_DIR [--warmup-minutes N]";
+    let (dir, options) = match args.split_first() {
+        Some((dir, rest)) if !dir.starts_with("--") => (dir, Options::parse(rest)?),
+        _ => return Err(usage(format!("usage: rds-bench soak-summary {wanted}"))),
+    };
+    options.only(&["warmup-minutes"])?;
+    let warmup = match options.one("warmup-minutes")? {
+        None => DEFAULT_WARMUP_MINUTES,
+        Some(text) => text.parse().map_err(|_| usage(format!("`--warmup-minutes` takes a whole number, got `{text}`")))?,
+    };
+    let dir = Path::new(dir);
+    let real = std::fs::canonicalize(dir).map_err(|e| io_failure("cannot open", dir, &e))?;
+    if real.file_name().is_some_and(|n| n.to_string_lossy().ends_with(".partial")) {
+        return Err(Failure { code: 1, message: format!("{} is a soak still under way; judge it once it has its own name", dir.display()) });
+    }
+    let job: Job = read_json(&dir.join("job.json"))?;
+    let JobKind::Soak { cycles, cycle_minutes, .. } = job.kind else {
+        return Err(Failure { code: 1, message: format!("{} is not a soak run", dir.display()) });
+    };
+    // The run folder is not trusted: its cycle count sizes the picture comparison.
+    job::check_soak(cycles, cycle_minutes).map_err(|why| Failure { code: 1, message: format!("{}: {why}", dir.join("job.json").display()) })?;
+    // A soak that failed says why, also when it failed before it wrote its rows.
+    let error_path = dir.join("error.txt");
+    if error_path.exists() {
+        let why = read_text(&error_path, MAX_JSON_BYTES)?;
+        return Err(Failure { code: 1, message: format!("the soak failed: {}", why.trim()) });
+    }
+    let csv_path = dir.join("soak.csv");
+    let rows = soak::parse_soak_csv(&read_text(&csv_path, counters::MAX_CSV_BYTES)?)
+        .map_err(|e| Failure { code: 1, message: format!("{}: {e}", csv_path.display()) })?;
+    let (diffs, mut notes) = soak::picture_diffs(dir, cycles);
+    let cycles_path = dir.join("cycles.csv");
+    let checked = soak::check_cycles(&read_text(&cycles_path, counters::MAX_CSV_BYTES)?, cycles);
+    notes.extend(checked.reasons.iter().cloned());
+    if checked.reconnects == 0 {
+        notes.push("no cycle after the first followed a disconnect, so no picture after a reconnect was checked".into());
+    }
+    for note in &notes {
+        err!("rds-bench: {note}");
+    }
+    let verdict = soak::verdict(&rows, warmup, &diffs, &checked, cycles.saturating_mul(cycle_minutes));
+    let text = serde_json::to_string_pretty(&verdict).map_err(|e| Failure { code: 1, message: format!("verdict: {e}") })?;
+    out!("{text}");
+    if !verdict.flat {
+        return Err(Failure { code: 1, message: "the soak is not flat".into() });
+    }
+    Ok(())
+}
+
 /// The summary of the files a run recorded, marked `invalid` with the reason, if one is given.
 fn measured_summary(dir: &Path, invalid: Option<String>) -> Result<(), Failure> {
     let counters_path = dir.join("counters.csv");
@@ -362,10 +469,40 @@ fn measured_summary(dir: &Path, invalid: Option<String>) -> Result<(), Failure> 
         Vec::new()
     };
     let mut result = summary::summarize(&samples, &phases, &job.app, &job.client, &session, &readings);
+    result.painter = painter_summary(dir, &phases, csv.lines().next().unwrap_or_default(), &mut result.missing)?;
     result.missing.extend(foreign_names);
     result.invalid = invalid.or(result.invalid);
     with_identity(dir, &mut result)?;
     write_summary(dir, &result)
+}
+
+/// The CPU painter's summary from the run's `mpdf.log`, read on the log's clock (UTC) by the bias
+/// in typeperf's `header`. A run without the log (Acrobat, a log mPDF did not write) has none
+/// and is not short of anything; a log whose lines cannot be placed in time names why in
+/// `missing`. The log may end in a cut-off character (the agent copies a bounded part of it).
+fn painter_summary(
+    dir: &Path,
+    phases: &summary::Phases,
+    header: &str,
+    missing: &mut Vec<String>,
+) -> Result<Option<painter_log::PainterSummary>, Failure> {
+    let path = dir.join("mpdf.log");
+    if !path.exists() {
+        return Ok(None);
+    }
+    // A log too large or unreadable costs the painter numbers, not the run's other numbers.
+    let log = match read_bytes(&path, painter_log::MAX_LOG_BYTES) {
+        Ok(log) => log,
+        Err(e) => {
+            missing.push(format!("the painter lines: {}", e.message));
+            return Ok(None);
+        }
+    };
+    let Some(utc) = painter_log::phases_in_utc(phases, header) else {
+        missing.push("the time zone bias in counters.csv's header, so mpdf.log's painter lines cannot be placed in the phases".into());
+        return Ok(None);
+    };
+    Ok(painter_log::parse(&String::from_utf8_lossy(&log), &utc))
 }
 
 /// For a run with an `error.txt`, the summary of what it recorded; when that cannot be read (a
@@ -393,9 +530,25 @@ fn with_identity(dir: &Path, result: &mut summary::RunSummary) -> Result<(), Fai
         result.missing.push(format!("{} (the run's id and setup)", identity::RUN_FILE));
         return Ok(());
     }
-    let run: identity::RunIdentity = read_json(&path)?;
-    result.run_id = Some(run.run_id);
-    result.fingerprint = Some(run.fingerprint);
+    // A run.json written by an older agent lacks fields added since (the PDF's path, the
+    // machine): its numbers are still summarised, with its id, but without a fingerprint, so
+    // `compare`, which reads run.json itself, refuses it rather than group it by a guess.
+    let text = read_text(&path, MAX_JSON_BYTES)?;
+    match serde_json::from_str::<identity::RunIdentity>(&text) {
+        Ok(run) => {
+            result.run_id = Some(run.run_id);
+            result.fingerprint = Some(run.fingerprint);
+        }
+        Err(e) => {
+            #[derive(serde::Deserialize)]
+            struct OlderRun {
+                run_id: String,
+            }
+            let older: OlderRun = serde_json::from_str(&text).map_err(|_| Failure { code: 1, message: format!("{}: {e}", path.display()) })?;
+            result.run_id = Some(older.run_id);
+            result.missing.push(format!("the setup in {} (written by an older agent: {e}), so the run is not compared", identity::RUN_FILE));
+        }
+    }
     Ok(())
 }
 
@@ -457,8 +610,23 @@ fn compare_runs(args: &[String]) -> Result<(), Failure> {
     }
     let verdicts = compare::repeatable(&runs);
     for v in &verdicts {
-        let spread = v.spread.map_or_else(|| "n/a (missing in a run)".to_owned(), |s| format!("{:.1} %", s * 100.0));
-        out!("{}: spread {spread}, {}", v.metric, if v.ok { "ok" } else { "too wide" });
+        let spread = v.spread.map_or_else(|| "n/a".to_owned(), |s| format!("{:.1} %", s * 100.0));
+        let step = v.step.map_or_else(String::new, |s| format!(", counter step {s:.2}"));
+        out!(
+            "{}: spread {spread}{step}, {}",
+            v.metric,
+            match (v.ok, v.spread) {
+                (true, _) => "ok",
+                (false, Some(_)) => "too wide",
+                (false, None) => "missing in a run, or not comparable",
+            }
+        );
+    }
+    // The per-frame costs, shown for reading; they do not decide.
+    for info in compare::informational(&runs) {
+        let values: Vec<String> = info.values.iter().map(|v| v.map_or_else(|| "n/a".to_owned(), |v| format!("{v:.2}"))).collect();
+        let spread = info.spread.map_or_else(|| "n/a".to_owned(), |s| format!("{:.1} %", s * 100.0));
+        out!("{}: {} (spread {spread}, not gated)", info.metric, values.join(" "));
     }
     let ok = verdicts.iter().all(|v| v.ok);
     out!("repeatable: {}", if ok { "yes" } else { "no" });
@@ -467,7 +635,10 @@ fn compare_runs(args: &[String]) -> Result<(), Failure> {
     } else {
         Err(Failure {
             code: 1,
-            message: format!("the runs are not repeatable: every metric must spread by less than {:.0} %", compare::MAX_SPREAD * 100.0),
+            message: format!(
+                "the runs are not repeatable: every metric must spread by less than {:.0} %, or differ by no more than its counter step",
+                compare::MAX_SPREAD * 100.0
+            ),
         })
     }
 }
@@ -672,6 +843,153 @@ mod tests {
         assert!(matches!(job(&["--close", "now"]), Err(Failure { code: 2, .. })));
     }
 
+    #[test]
+    fn only_ctrl_and_one_to_sixty_four_processors_are_accepted() {
+        let base = ["--queue", "q", "--app", "a", "--exe", "e", "--pdf", "p", "--client", "c"];
+        let job = |extra: &[&str]| job_from(&Options::parse(&strings(&[&base[..], extra].concat())).unwrap());
+        assert!(job(&["--modifiers", "ctrl", "--affinity", "1"]).is_ok());
+        for bad in [&["--modifiers", "alt"][..], &["--affinity", "0"], &["--affinity", "65"]] {
+            assert!(job(bad).is_err(), "{bad:?}");
+        }
+        let limited = job(&["--modifiers", "ctrl", "--affinity", "64"]).unwrap();
+        assert_eq!((limited.modifiers, limited.affinity), (vec!["ctrl".to_owned()], Some(64)));
+        let plain = job(&[]).unwrap();
+        assert_eq!((plain.modifiers, plain.affinity), (Vec::<String>::new(), None));
+        // A scroll job may name the CLI it asks for mPDF's state with.
+        assert!(job(&["--modifiers", "ctrl", "--kind", "soak", "--control-cli", "c", "--cycles", "2", "--cycle-minutes", "4"]).is_err());
+        let checked = job(&["--control-cli", "C:/b/mpdf-cli.exe"]).unwrap();
+        assert_eq!(checked.kind, JobKind::Scroll { control_cli: Some(PathBuf::from("C:/b/mpdf-cli.exe")) });
+    }
+
+    #[test]
+    fn a_soak_job_needs_its_cli_and_cycles() {
+        let base = ["--queue", "q", "--app", "a", "--exe", "e", "--pdf", "p", "--client", "c"];
+        let job = |extra: &[&str]| job_from(&Options::parse(&strings(&[&base[..], extra].concat())).unwrap());
+        let soak = job(&["--kind", "soak", "--control-cli", "C:/b/mpdf-cli.exe", "--cycles", "24", "--cycle-minutes", "20"]).unwrap();
+        assert_eq!(soak.kind, JobKind::Soak { control_cli: PathBuf::from("C:/b/mpdf-cli.exe"), cycles: 24, cycle_minutes: 20 });
+        for bad in [
+            &["--kind", "soak", "--cycles", "24", "--cycle-minutes", "20"][..],
+            &["--kind", "soak", "--control-cli", "x", "--cycle-minutes", "20"],
+            &["--kind", "soak", "--control-cli", "x", "--cycles", "24"],
+            &["--kind", "soak", "--control-cli", "x", "--cycles", "1", "--cycle-minutes", "20"],
+            &["--kind", "soak", "--control-cli", "x", "--cycles", "73", "--cycle-minutes", "20"],
+            &["--kind", "soak", "--control-cli", "x", "--cycles", "two", "--cycle-minutes", "20"],
+            // Cycles on another kind would be ignored without a word.
+            &["--cycles", "24"],
+            &["--kind", "screenshot", "--control-cli", "x", "--cycle-minutes", "20"],
+        ] {
+            assert!(matches!(job(bad), Err(Failure { code: 2, .. })), "{bad:?}");
+        }
+    }
+
+    fn write_png(path: &Path, rgba: &[u8; 16]) {
+        let file = std::fs::File::create(path).unwrap();
+        let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), 2, 2);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.write_header().unwrap().write_image_data(rgba).unwrap();
+    }
+
+    /// A soak run of three cycles with both pictures, and two hours of flat rows.
+    fn write_soak(dir: &Path) {
+        std::fs::create_dir_all(dir).unwrap();
+        let args = strings(&[
+            "--app",
+            "mpdf",
+            "--exe",
+            "e",
+            "--pdf",
+            "p",
+            "--client",
+            "mstsc",
+            "--id",
+            "s",
+            "--kind",
+            "soak",
+            "--control-cli",
+            "cli",
+            "--cycles",
+            "3",
+            "--cycle-minutes",
+            "40",
+        ]);
+        std::fs::write(dir.join("job.json"), serde_json::to_string(&job_from(&Options::parse(&args).unwrap()).unwrap()).unwrap()).unwrap();
+        let mut csv = format!("{}\n", soak::SOAK_CSV_HEADER);
+        for minute in 0..120 {
+            csv.push_str(&format!("12/04/2026 {:02}:{:02}:00.000,500,300,400,{}\n", 20 + minute / 60, minute % 60, 200 * soak::MIB));
+        }
+        std::fs::write(dir.join("soak.csv"), csv).unwrap();
+        let mut cycles = format!("{}\n", soak::CYCLES_CSV_HEADER);
+        for cycle in 1..=3 {
+            cycles.push_str(&format!("{cycle},p,s,0.5,300,true,true,ok,{},true,\n", cycle > 1));
+        }
+        std::fs::write(dir.join("cycles.csv"), cycles).unwrap();
+        for kind in soak::PICTURES {
+            for cycle in 1..=3 {
+                write_png(&dir.join(soak::picture_name(kind, cycle)), &[7; 16]);
+            }
+        }
+    }
+
+    #[test]
+    fn soak_summary_passes_a_flat_soak_and_fails_a_changed_picture() {
+        let root = std::env::temp_dir().join(format!("rds-bench-soak-{}", std::process::id()));
+        let dir = root.join("soak-1");
+        write_soak(&dir);
+        let at = dir.to_str().unwrap();
+        assert!(run(&strings(&["soak-summary", at, "--warmup-minutes", "60"])).is_ok());
+        assert!(run(&strings(&["soak-summary", at])).is_ok());
+        // A screen picture after a reconnect that differs fails the soak, as does a missing one.
+        write_png(&dir.join(soak::picture_name("screen", 3)), &[8; 16]);
+        assert!(matches!(run(&strings(&["soak-summary", at])), Err(Failure { code: 1, ref message }) if message.contains("not flat")));
+        write_png(&dir.join(soak::picture_name("screen", 3)), &[7; 16]);
+        std::fs::remove_file(dir.join(soak::picture_name("cycle", 2))).unwrap();
+        assert!(matches!(run(&strings(&["soak-summary", at])), Err(Failure { code: 1, .. })));
+        write_png(&dir.join(soak::picture_name("cycle", 2)), &[7; 16]);
+        // A cycle that ended short of its notches fails the soak.
+        let cycles = std::fs::read_to_string(dir.join("cycles.csv")).unwrap();
+        std::fs::write(
+            dir.join("cycles.csv"),
+            cycles.replace("2,p,s,0.5,300,true,true,ok,true,true,", "2,p,s,0.5,120,true,true,ok,true,false,ended"),
+        )
+        .unwrap();
+        assert!(matches!(run(&strings(&["soak-summary", at])), Err(Failure { code: 1, ref message }) if message.contains("not flat")));
+        std::fs::write(dir.join("cycles.csv"), cycles).unwrap();
+        // A screen that shows the same thing in every cycle, but not what mPDF drew, fails it.
+        for cycle in 1..=3 {
+            write_png(&dir.join(soak::picture_name("screen", cycle)), &[0; 16]);
+        }
+        assert!(matches!(run(&strings(&["soak-summary", at])), Err(Failure { code: 1, ref message }) if message.contains("not flat")));
+        for cycle in 1..=3 {
+            write_png(&dir.join(soak::picture_name("screen", cycle)), &[7; 16]);
+        }
+        assert!(run(&strings(&["soak-summary", at])).is_ok());
+        // A soak that failed fails whatever its rows say.
+        std::fs::write(dir.join("error.txt"), "the app went away in cycle 2\n").unwrap();
+        assert!(matches!(run(&strings(&["soak-summary", at])), Err(Failure { code: 1, ref message }) if message.contains("went away")));
+        // Also when it failed before writing its rows: the reason, not the missing file.
+        std::fs::rename(dir.join("soak.csv"), dir.join("soak.bak")).unwrap();
+        assert!(matches!(run(&strings(&["soak-summary", at])), Err(Failure { code: 1, ref message }) if message.contains("went away")));
+        std::fs::rename(dir.join("soak.bak"), dir.join("soak.csv")).unwrap();
+        std::fs::remove_file(dir.join("error.txt")).unwrap();
+        // A hostile job.json cannot make it compare billions of pictures.
+        let job = std::fs::read_to_string(dir.join("job.json")).unwrap();
+        std::fs::write(dir.join("job.json"), job.replace(r#""cycles":3"#, r#""cycles":4294967295"#)).unwrap();
+        let started = std::time::Instant::now();
+        assert!(matches!(run(&strings(&["soak-summary", at])), Err(Failure { code: 1, ref message }) if message.contains("longer than")));
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        std::fs::write(dir.join("job.json"), job).unwrap();
+        for bad in [
+            &["soak-summary"][..],
+            &["soak-summary", "--warmup-minutes", "6"],
+            &["soak-summary", at, "--warmup-minutes", "x"],
+            &["soak-summary", at, "--colour", "red"],
+        ] {
+            assert!(matches!(run(&strings(bad)), Err(Failure { code: 2, .. })), "{bad:?}");
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     fn job_json() -> String {
         let args = strings(&["--app", "mpdf", "--exe", "e", "--pdf", "p", "--client", "mstsc", "--id", "x"]);
         serde_json::to_string(&job_from(&Options::parse(&args).unwrap()).unwrap()).unwrap()
@@ -693,6 +1011,9 @@ mod tests {
             host: "0123456789abcdef".into(),
             session: Some("rdp-tcp#0".into()),
             screen: [1920, 1080],
+            modifiers: vec![],
+            affinity: None,
+            control: false,
         };
         change(&mut fingerprint);
         let run = identity::RunIdentity { run_id: run_id.into(), fingerprint };
@@ -744,11 +1065,81 @@ mod tests {
         let compared = run(&strings(&["compare", a.to_str().unwrap(), b.to_str().unwrap()]));
         assert!(matches!(compared, Err(Failure { code: 1, .. })));
 
+        // A run.json from an older agent (no `pdf`, no `host`) still gives a summary with the
+        // run's id, but no fingerprint, and compare refuses the run.
+        let older = root.join("older");
+        write_run(&older, 50, " ");
+        std::fs::write(
+            older.join(identity::RUN_FILE),
+            r#"{"run_id":"j0-mpdf-default-1-20261204T192020Z-11192","fingerprint":{"app":"mpdf","exe":"C:\\bench\\mpdf.exe"}}"#,
+        )
+        .unwrap();
+        assert!(run(&strings(&["summarize", older.to_str().unwrap()])).is_ok());
+        let summary: summary::RunSummary = serde_json::from_str(&std::fs::read_to_string(older.join("summary.json")).unwrap()).unwrap();
+        assert_eq!(summary.run_id.as_deref(), Some("j0-mpdf-default-1-20261204T192020Z-11192"));
+        assert_eq!((summary.fingerprint.is_none(), summary.scroll_cpu_core_pct), (true, Some(50.0)));
+        assert!(summary.missing.iter().any(|m| m.contains("older agent")), "{:?}", summary.missing);
+        assert!(matches!(run(&strings(&["compare", older.to_str().unwrap(), a.to_str().unwrap()])), Err(Failure { code: 1, .. })));
+        // A run.json that is not a run's at all is still an error.
+        std::fs::write(older.join(identity::RUN_FILE), r#"{"fingerprint":{}}"#).unwrap();
+        assert!(matches!(run(&strings(&["summarize", older.to_str().unwrap()])), Err(Failure { code: 1, .. })));
+
         let missing = root.join("missing");
         std::fs::create_dir_all(&missing).unwrap();
         assert!(matches!(run(&strings(&["summarize", missing.to_str().unwrap()])), Err(Failure { code: 1, .. })));
         std::fs::write(missing.join("summary.json"), "{").unwrap();
         assert!(matches!(run(&strings(&["compare", missing.to_str().unwrap(), a.to_str().unwrap()])), Err(Failure { code: 1, .. })));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn summarize_reads_the_painter_lines_and_compare_allows_one_counter_step() {
+        let root = std::env::temp_dir().join(format!("rds-bench-painter-{}", std::process::id()));
+        let (a, b) = (root.join("a"), root.join("b"));
+        write_run(&a, 50, "3");
+        write_run(&b, 50, "4");
+        for dir in [&a, &b] {
+            assert!(run(&strings(&["summarize", dir.to_str().unwrap()])).is_ok());
+        }
+        let read = |dir: &Path| serde_json::from_str::<summary::RunSummary>(&std::fs::read_to_string(dir.join("summary.json")).unwrap()).unwrap();
+        assert_eq!(read(&b).painter, None, "no log, no painter, and nothing missing for it");
+        assert!(!read(&b).missing.iter().any(|m| m.contains("painter")), "{:?}", read(&b).missing);
+        assert_eq!(read(&a).cpu_ms_per_output_frame, Some(50.0 * 10.0 / 30.0));
+        // Encoding 3 ms against 4 ms is one counter step apart: repeatable.
+        assert!(run(&strings(&["compare", a.to_str().unwrap(), b.to_str().unwrap()])).is_ok());
+
+        // A scroll phase long enough for a painter line's 5 s (14:00:00 to 14:00:12, UTC by the
+        // header's bias 0; the counters then fall short, which the painter does not mind): one
+        // line whose period is inside, one after, and a character cut off at the end of the log.
+        std::fs::write(
+            a.join("phases.json"),
+            r#"{"scroll_start":"12/04/2026 14:00:00.000","scroll_end":"12/04/2026 14:00:12.000","idle_end":"12/04/2026 14:00:15.000"}"#,
+        )
+        .unwrap();
+        let mut log = b"2026-12-04T14:00:06.000Z DEBUG [main] diagnostics: software painter: 40 frames (0 unchanged), 1.5 ms each, p95 2.5 ms, 10.0 Mpx drawn, 20.0 Mpx presented\n\
+2026-12-04T14:00:13.000Z DEBUG [main] diagnostics: software painter: 40 frames (0 unchanged), 9.0 ms each, p95 9.0 ms, 10.0 Mpx drawn, 20.0 Mpx presented\n"
+            .to_vec();
+        log.push(0xC3);
+        std::fs::write(a.join("mpdf.log"), log).unwrap();
+        assert!(run(&strings(&["summarize", a.to_str().unwrap()])).is_ok());
+        let painter = read(&a).painter.unwrap();
+        assert_eq!((painter.lines, painter.paint_ms_mean), (1, 1.5));
+
+        // Without typeperf's bias the log cannot be placed in the phases: named, not guessed.
+        let csv = std::fs::read_to_string(a.join("counters.csv")).unwrap().replace("(UTC)(0)", "(UTC)");
+        std::fs::write(a.join("counters.csv"), csv).unwrap();
+        assert!(run(&strings(&["summarize", a.to_str().unwrap()])).is_ok());
+        let unplaced = read(&a);
+        assert_eq!(unplaced.painter, None);
+        assert!(unplaced.missing.iter().any(|m| m.contains("time zone bias")), "{:?}", unplaced.missing);
+
+        // A log that cannot be read costs the painter numbers only; the run is still summarised.
+        std::fs::remove_file(b.join("summary.json")).unwrap();
+        std::fs::create_dir(b.join("mpdf.log")).unwrap();
+        assert!(run(&strings(&["summarize", b.to_str().unwrap()])).is_ok());
+        let unread = read(&b);
+        assert_eq!((unread.painter, unread.output_fps), (None, Some(30.0)));
+        assert!(unread.missing.iter().any(|m| m.starts_with("the painter lines")), "{:?}", unread.missing);
         std::fs::remove_dir_all(&root).unwrap();
     }
 

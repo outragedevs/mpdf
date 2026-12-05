@@ -20,30 +20,133 @@ pub fn spread(values: &[f64]) -> Option<f64> {
     Some((max - min) / mid)
 }
 
-/// One metric's spread across the runs.
+/// The resolution of RemoteFX's Average Encoding Time: whole milliseconds.
+pub const ENCODING_STEP_MS: f64 = 1.0;
+
+/// One tick of Windows' CPU accounting (15.625 ms) in percent of a core over one of the job's
+/// one-second readings. The scroll CPU is the median of those readings, not the phase's total,
+/// so it moves in steps of one tick whatever the phase's length.
+pub const CPU_TICK_PCT: f64 = 1.5625;
+
+/// What CPU medians may differ by and still agree: one tick, plus the rounding of the job's
+/// readings to whole milliseconds at both ends of a one-second interval (one tick reads 15 or
+/// 16 ms, so 3 and 4 ticks can read 47 and 63 ms, 1.6 points apart).
+pub const CPU_STEP_PCT: f64 = CPU_TICK_PCT + 0.2;
+
+/// `max − min`. `None` below two values or for a value that is not a number or negative, as
+/// [`spread`].
+fn range(values: &[f64]) -> Option<f64> {
+    if values.len() < 2 || values.iter().any(|v| !v.is_finite() || *v < 0.0) {
+        return None;
+    }
+    let max = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let min = values.iter().copied().fold(f64::INFINITY, f64::min);
+    Some(max - min)
+}
+
+/// Whether values agree: a spread below [`MAX_SPREAD`], or, with a counter `step`, values no
+/// further apart than one step, which is as close as the counter can tell them (a 3 ms against a
+/// 4 ms encoding time is a 25 % spread of one counter step).
+fn agrees(values: &[f64], step: Option<f64>) -> bool {
+    let by_spread = spread(values).is_some_and(|s| s < MAX_SPREAD);
+    let by_step = match (range(values), step) {
+        (Some(range), Some(step)) => range <= step,
+        _ => false,
+    };
+    by_spread || by_step
+}
+
+/// Whether encoding times agree: by spread, or within one millisecond.
+pub fn repeatable_encoding(values: &[f64]) -> bool {
+    agrees(values, Some(ENCODING_STEP_MS))
+}
+
+/// Whether CPU medians (percent of a core) agree: by spread, or within [`CPU_STEP_PCT`].
+pub fn repeatable_cpu(values: &[f64]) -> bool {
+    agrees(values, Some(CPU_STEP_PCT))
+}
+
+/// One metric's spread across the runs, and the counter step its values may differ by.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Verdict {
     pub metric: String,
     pub spread: Option<f64>,
+    /// The counter step within which values agree whatever their spread; `None` when the metric
+    /// has none or it is unknown (a run without its plan).
+    pub step: Option<f64>,
     pub ok: bool,
 }
 
-/// The metrics the gate checks, with how to read each from a summary.
 /// Reads one metric from a run's summary.
 type Read = fn(&RunSummary) -> Option<f64>;
 
-const GATED: [(&str, Read); 3] =
-    [("scroll_cpu_core_pct", |s| s.scroll_cpu_core_pct), ("output_fps", |s| s.output_fps), ("encoding_ms", |s| s.encoding_ms)];
+/// Which counter step a gated metric may differ by.
+#[derive(Debug, Clone, Copy)]
+enum Step {
+    /// None: the spread alone decides.
+    Spread,
+    /// [`ENCODING_STEP_MS`].
+    Encoding,
+    /// [`CPU_STEP_PCT`].
+    Cpu,
+}
+
+/// The metrics the gate checks, how to read each from a summary, and its counter step.
+const GATED: [(&str, Read, Step); 3] = [
+    ("scroll_cpu_core_pct", |s| s.scroll_cpu_core_pct, Step::Cpu),
+    ("output_fps", |s| s.output_fps, Step::Spread),
+    ("encoding_ms", |s| s.encoding_ms, Step::Encoding),
+];
 
 /// The spread of each gated metric. A metric missing from any run has no spread and fails:
 /// a missing number is never taken for an agreeing one.
 pub fn repeatable(runs: &[RunSummary]) -> Vec<Verdict> {
     GATED
         .iter()
-        .map(|(metric, read)| {
+        .map(|(metric, read, step)| {
             let values: Option<Vec<f64>> = runs.iter().map(read).collect();
             let spread = values.as_deref().and_then(spread);
-            Verdict { metric: (*metric).to_owned(), spread, ok: spread.is_some_and(|s| s < MAX_SPREAD) }
+            let (ok, step) = match (values.as_deref(), step) {
+                (None, _) => (false, None),
+                (Some(v), Step::Spread) => (agrees(v, None), None),
+                (Some(v), Step::Encoding) => (repeatable_encoding(v), Some(ENCODING_STEP_MS)),
+                (Some(v), Step::Cpu) => (repeatable_cpu(v), Some(CPU_STEP_PCT)),
+            };
+            Verdict { metric: (*metric).to_owned(), spread, step, ok }
+        })
+        .collect()
+}
+
+/// A number `compare` shows beside the gate without judging it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Info {
+    pub metric: String,
+    /// Each run's value, in the order given; `None` where the run lacks it.
+    pub values: Vec<Option<f64>>,
+    /// The spread, when every run has the value.
+    pub spread: Option<f64>,
+}
+
+/// The numbers shown but not gated: what a run's encoder and painter cost per frame.
+const SHOWN: [(&str, Read); 8] = [
+    ("sent_kbps", |s| s.sent_kbps),
+    ("cpu_ms_per_output_frame", |s| s.cpu_ms_per_output_frame),
+    ("painter.paint_ms_mean", |s| s.painter.as_ref().map(|p| p.paint_ms_mean)),
+    ("painter.paint_p95_ms_median", |s| s.painter.as_ref().map(|p| p.paint_p95_ms_median)),
+    ("painter.input_p95_ms_median", |s| s.painter.as_ref().and_then(|p| p.input_p95_ms_median)),
+    ("painter.drawn_mpx_per_frame", |s| s.painter.as_ref().map(|p| p.drawn_mpx_per_frame)),
+    ("painter.presented_mpx_per_frame", |s| s.painter.as_ref().map(|p| p.presented_mpx_per_frame)),
+    ("painter.shifted_mpx_per_frame", |s| s.painter.as_ref().and_then(|p| p.shifted_mpx_per_frame)),
+];
+
+/// Each shown number across the runs.
+pub fn informational(runs: &[RunSummary]) -> Vec<Info> {
+    SHOWN
+        .iter()
+        .map(|(metric, read)| {
+            let values: Vec<Option<f64>> = runs.iter().map(read).collect();
+            let all: Option<Vec<f64>> = values.iter().copied().collect();
+            Info { metric: (*metric).to_owned(), spread: all.as_deref().and_then(spread), values }
         })
         .collect()
 }
@@ -77,6 +180,61 @@ mod tests {
         let verdicts = repeatable(&runs);
         assert_eq!(verdicts.iter().map(|v| v.metric.as_str()).collect::<Vec<_>>(), ["scroll_cpu_core_pct", "output_fps", "encoding_ms"]);
         assert!(verdicts[0].ok && verdicts[1].ok);
-        assert_eq!(verdicts[2], Verdict { metric: "encoding_ms".into(), spread: None, ok: false });
+        assert_eq!(verdicts[2].spread, None);
+        assert!(!verdicts[2].ok);
+    }
+
+    #[test]
+    fn a_difference_of_one_counter_step_is_repeatable() {
+        assert!(repeatable_encoding(&[3.0, 4.0, 4.0]));
+        assert!(!repeatable_encoding(&[3.0, 5.0, 4.0]));
+        assert!(repeatable_cpu(&[16.8, 18.3, 18.4])); // a spread below 10 %
+        assert!(repeatable_cpu(&[3.2, 4.7, 4.7])); // one tick apart: a 34 % spread
+        // Three and four ticks as whole-millisecond readings: 47 and 63 ms.
+        assert!(repeatable_cpu(&[4.7, 6.3, 4.7]));
+        assert!(!repeatable_cpu(&[4.7, 6.6, 4.7]));
+        // The median of one-second readings moves by one 1.5625 % tick; 6 points apart near 20
+        // is neither within a tick nor within 10 %.
+        assert!(!repeatable_cpu(&[16.0, 22.0, 18.0]));
+        assert!(!repeatable_cpu(&[16.0, 20.0, 25.0]));
+        // A missing or bad value, or an unknown scroll time, never passes by the step.
+        assert!(!repeatable_encoding(&[3.0]));
+        assert!(!repeatable_encoding(&[3.0, f64::NAN]));
+        assert!(!repeatable_cpu(&[0.0, f64::NAN]));
+        assert!(!repeatable_cpu(&[0.0, 9.0]));
+        // Zero CPU in every run agrees, by the step.
+        assert!(repeatable_cpu(&[0.0, 0.0, 0.0]));
+    }
+
+    #[test]
+    fn the_gate_uses_the_counter_step_of_each_metric() {
+        // A 34 % spread, but one tick apart.
+        let mut runs = runs_with_cpu(&[3.2, 4.7, 4.6]);
+        for (r, enc) in runs.iter_mut().zip([3.0, 4.0, 4.0]) {
+            r.encoding_ms = Some(enc);
+        }
+        let verdicts = repeatable(&runs);
+        assert!(verdicts.iter().all(|v| v.ok), "{verdicts:?}");
+        assert_eq!(verdicts[2].step, Some(1.0));
+        assert_eq!(verdicts[0].step, Some(CPU_STEP_PCT));
+        // Six points apart near 20 is a 33 % spread and four ticks: not repeatable.
+        let runs = runs_with_cpu(&[16.0, 18.3, 22.0]);
+        assert!(!repeatable(&runs)[0].ok);
+    }
+
+    #[test]
+    fn the_new_numbers_are_listed_with_their_spread() {
+        let mut runs = runs_with_cpu(&[10.0, 10.0]);
+        runs[0].sent_kbps = Some(100.0);
+        runs[1].sent_kbps = Some(110.0);
+        runs[0].painter = Some(crate::painter_log::PainterSummary { paint_ms_mean: 1.0, ..Default::default() });
+        let info = informational(&runs);
+        let sent = info.iter().find(|i| i.metric == "sent_kbps").unwrap();
+        assert_eq!(sent.values, [Some(100.0), Some(110.0)]);
+        assert!((sent.spread.unwrap() - 10.0 / 105.0).abs() < 1e-9);
+        let paint = info.iter().find(|i| i.metric == "painter.paint_ms_mean").unwrap();
+        assert_eq!((paint.values.as_slice(), paint.spread), ([Some(1.0), None].as_slice(), None));
+        assert!(info.iter().any(|i| i.metric == "cpu_ms_per_output_frame"));
+        assert!(info.iter().any(|i| i.metric == "painter.shifted_mpx_per_frame"));
     }
 }

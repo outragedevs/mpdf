@@ -37,6 +37,16 @@ pub fn compare(a: &Path, b: &Path) -> Result<Diff, String> {
     Ok(diff)
 }
 
+/// Width and height of a PNG file, from its header; nothing is decoded.
+#[cfg(any(windows, test))]
+pub fn size(path: &Path) -> Result<(u32, u32), String> {
+    let fail = |what: &str| format!("{}: {what}", path.display());
+    let file = std::fs::File::open(path).map_err(|e| fail(&e.to_string()))?;
+    let decoder = png::Decoder::new_with_limits(std::io::BufReader::new(file), png::Limits { bytes: MAX_DECODED_BYTES });
+    let reader = decoder.read_info().map_err(|e| fail(&format!("not a readable PNG: {e}")))?;
+    Ok(reader.info().size())
+}
+
 /// Width, height and 8-bit RGBA pixels of a PNG file.
 fn read_rgba(path: &Path) -> Result<(u32, u32, Vec<u8>), String> {
     let fail = |what: &str| format!("{}: {what}", path.display());
