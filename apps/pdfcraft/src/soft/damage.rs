@@ -14,10 +14,15 @@
 //! Inside a [`ScrollRegion`] (the pages, while they scroll) the tiles sit on a grid anchored to
 //! the content rather than to the window, and what is drawn there is hashed in the content's own
 //! coordinates. A content tile that was on screen in the last frame and hashes the same holds the
-//! same pixels, only moved by how far the content scrolled; a tile that scrolled in has no hash
-//! from the last frame and is drawn. What floats over the region without scrolling with it (a
-//! tooltip, a menu) is hashed together with the scroll offset, so content moving under it is
-//! drawn again.
+//! same pixels, only moved by how far the content scrolled. What floats over the region without
+//! scrolling with it (a tooltip, the page view's edges) is noted per content tile as the pixels it
+//! painted there, which are drawn again wherever the tile moves; a plain fill behind the content
+//! is folded into the hash instead, as it looks the same wherever the content is.
+//!
+//! Where content scrolled in, and all over the region when it didn't move, the buffer still holds
+//! the last frame's pixels at the same place: there the window's tiles judge, with the content
+//! marked in them where it is on screen, so the plain backdrop beside the pages is not drawn
+//! again when it scrolls in, just as it isn't when nothing scrolls.
 
 use super::raster::PixelRect;
 
@@ -53,9 +58,15 @@ impl ContentRect {
         Self { x0: self.x0.max(other.x0), y0: self.y0.max(other.y0), x1: self.x1.min(other.x1), y1: self.y1.min(other.y1) }
     }
 
-    /// Whether every pixel of `other` is in `self`; an empty `other` always is.
-    fn contains(self, other: Self) -> bool {
-        other.is_empty() || (self.x0 <= other.x0 && self.y0 <= other.y0 && other.x1 <= self.x1 && other.y1 <= self.y1)
+    /// The smallest rectangle holding both; an empty one adds nothing.
+    fn union(self, other: Self) -> Self {
+        if self.is_empty() {
+            return other;
+        }
+        if other.is_empty() {
+            return self;
+        }
+        Self { x0: self.x0.min(other.x0), y0: self.y0.min(other.y0), x1: self.x1.max(other.x1), y1: self.y1.max(other.y1) }
     }
 }
 
@@ -105,7 +116,12 @@ impl ScrollRegion {
     pub(crate) fn screen_of(self, rect: ContentRect) -> PixelRect {
         let [dx, dy] = self.to_content();
         let pixel = |v: i64| i32::try_from(v).unwrap_or(if v < 0 { i32::MIN } else { i32::MAX });
-        PixelRect::new(pixel(rect.x0 - dx), pixel(rect.y0 - dy), pixel(rect.x1 - dx), pixel(rect.y1 - dy))
+        PixelRect::new(
+            pixel(rect.x0.saturating_sub(dx)),
+            pixel(rect.y0.saturating_sub(dy)),
+            pixel(rect.x1.saturating_sub(dx)),
+            pixel(rect.y1.saturating_sub(dy)),
+        )
     }
 
     /// The content the region shows, in content coordinates.
@@ -132,6 +148,10 @@ struct RegionGrid {
     columns: usize,
     rows: usize,
     hashes: Vec<u64>,
+    /// Per tile, what something drawn where egui put it painted there, other than a plain fill
+    /// over all of it (content pixels): those pixels show it at a place on screen, not in the
+    /// content, so where the tile moves they are drawn again.
+    floating: Vec<ContentRect>,
 }
 
 /// The tile `v` (content pixels) is in.
@@ -148,7 +168,8 @@ impl RegionGrid {
         let count = |from: i64, last: i64| usize::try_from(last - from + 1).unwrap_or(0);
         let columns = count(first[0], tile_of(visible.x1 - 1));
         let rows = count(first[1], tile_of(visible.y1 - 1));
-        Self { region, first, columns, rows, hashes: vec![seed; columns.saturating_mul(rows)] }
+        let tiles = columns.saturating_mul(rows);
+        Self { region, first, columns, rows, hashes: vec![seed; tiles], floating: vec![ContentRect::default(); tiles] }
     }
 
     /// The content pixels of tile (`column`, `row`) of the grid.
@@ -158,17 +179,31 @@ impl RegionGrid {
         ContentRect::new(x, y, x + i64::from(TILE), y + i64::from(TILE))
     }
 
-    /// The hash of the content tile (`x`, `y`), if the grid holds it.
-    fn hash(&self, x: i64, y: i64) -> Option<u64> {
+    /// Where the grid keeps the content tile (`x`, `y`), if it holds it.
+    fn at(&self, x: i64, y: i64) -> Option<usize> {
         let column = usize::try_from(x.checked_sub(self.first[0])?).ok().filter(|c| *c < self.columns)?;
         let row = usize::try_from(y.checked_sub(self.first[1])?).ok().filter(|r| *r < self.rows)?;
-        self.hashes.get(row.checked_mul(self.columns)?.checked_add(column)?).copied()
+        row.checked_mul(self.columns)?.checked_add(column)
     }
 
-    /// Folds `hash` into the tiles `area` (content pixels) touches, `per_tile` giving what each
-    /// tile gets.
-    fn add(&mut self, area: ContentRect, mut per_tile: impl FnMut(ContentRect) -> u64) {
-        let area = area.intersect(self.region.visible());
+    /// The hash of the content tile (`x`, `y`), if the grid holds it.
+    fn hash(&self, x: i64, y: i64) -> Option<u64> {
+        self.hashes.get(self.at(x, y)?).copied()
+    }
+
+    /// What floated over the content tile (`x`, `y`); empty when nothing did or the grid doesn't
+    /// hold it.
+    fn floating(&self, x: i64, y: i64) -> ContentRect {
+        self.at(x, y).and_then(|at| self.floating.get(at)).copied().unwrap_or_default()
+    }
+
+    /// Visits the tiles `area` (content pixels) touches: `per_tile` gives what to fold into each
+    /// tile's hash, if anything, and what of it to add to what floated over it.
+    fn add(&mut self, area: ContentRect, mut per_tile: impl FnMut(ContentRect) -> (Option<u64>, ContentRect)) {
+        // All of each tile, also what of it is off screen: a tile that hashes the same shows the
+        // same, however much of it is on screen.
+        let (first, last) = (self.tile_box(0, 0), self.tile_box(self.columns.saturating_sub(1), self.rows.saturating_sub(1)));
+        let area = area.intersect(ContentRect::new(first.x0, first.y0, last.x1, last.y1));
         if area.is_empty() {
             return;
         }
@@ -177,9 +212,13 @@ impl RegionGrid {
         for row in index(area.y0, self.first[1])..=index(area.y1 - 1, self.first[1]) {
             for column in first_column..=last_column {
                 let tile = self.tile_box(column, row);
-                let value = per_tile(tile);
-                if let Some(hash) = row.checked_mul(self.columns).and_then(|at| at.checked_add(column)).and_then(|at| self.hashes.get_mut(at)) {
+                let (value, floating) = per_tile(tile);
+                let Some(at) = row.checked_mul(self.columns).and_then(|at| at.checked_add(column)) else { continue };
+                if let (Some(value), Some(hash)) = (value, self.hashes.get_mut(at)) {
                     *hash = mix(*hash, value);
+                }
+                if let Some(rect) = self.floating.get_mut(at) {
+                    *rect = rect.union(floating.intersect(tile));
                 }
             }
         }
@@ -195,6 +234,12 @@ pub(crate) struct Damage {
     /// The last frame's tile hashes; empty when everything must be redrawn.
     previous: Vec<u64>,
     current: Vec<u64>,
+    /// The same tiles with the scroll region's content in them too, where it is on screen: they
+    /// judge the part of the region that scrolled in, while `current` judges what is outside it
+    /// (a tile across the region's edge would otherwise be redrawn outside it whenever the
+    /// content moved).
+    previous_inside: Vec<u64>,
+    inside: Vec<u64>,
     /// This frame's scroll region and its tiles.
     region: Option<RegionGrid>,
     /// The last frame's, when this frame's region is the same rectangle.
@@ -222,6 +267,7 @@ impl Damage {
         let (width, height) = (i32::try_from(width).unwrap_or(i32::MAX), i32::try_from(height).unwrap_or(i32::MAX));
         if (width, height) != (self.width, self.height) {
             self.previous.clear();
+            self.previous_inside.clear();
             self.last_region = None;
         }
         (self.width, self.height) = (width, height);
@@ -229,6 +275,8 @@ impl Damage {
         self.rows = usize::try_from((height.saturating_add(TILE - 1)) / TILE).unwrap_or(0);
         self.current.clear();
         self.current.resize(self.columns.saturating_mul(self.rows), seed);
+        self.inside.clear();
+        self.inside.resize(self.columns.saturating_mul(self.rows), seed);
         let region = region.and_then(|region| region.within(PixelRect::new(0, 0, width, height)));
         // Another rectangle, or none: the last frame's content tiles say nothing about this one,
         // and the window's tiles where the old region was never saw what it drew.
@@ -241,6 +289,7 @@ impl Damage {
     /// The next frame redraws everything: the pixels kept from the last one are gone or stale.
     pub(crate) fn invalidate(&mut self) {
         self.previous.clear();
+        self.previous_inside.clear();
         self.last_region = None;
     }
 
@@ -272,10 +321,43 @@ impl Damage {
     }
 
     /// As [`add`](Self::add), for something that paints every pixel of `uniform` (window pixels)
-    /// alike, such as a plain fill behind the region's content. A content tile whose part on
-    /// screen lies inside `uniform` shows the same of it wherever the content scrolled, so it is
-    /// marked without the scroll offset; only tiles across its edges are marked with it.
+    /// alike, such as a plain fill behind the region's content.
+    ///
+    /// Over the region, what floats is drawn at a place on screen while the content moves: the
+    /// pixels of a content tile under it show it where the tile was. They are noted as what
+    /// floated over the tile, to be drawn again wherever the tile moves. A plain fill over part of
+    /// a content tile shows the same wherever the content is, as long as the content stays under
+    /// it: the tile is marked with the fill (so another fill, or none, is told apart), and only
+    /// what of the tile's part on screen lies outside it is noted as floating.
     pub(crate) fn add_covering(&mut self, area: PixelRect, hash: u64, uniform: Option<PixelRect>) {
+        let area = area.intersect(PixelRect::new(0, 0, self.width, self.height));
+        if area.is_empty() {
+            return;
+        }
+        self.add_screen(area, hash, false);
+        if let Some(grid) = self.region.as_mut() {
+            let region = grid.region;
+            let over = area.intersect(region.rect);
+            if !over.is_empty() {
+                let still = mix(hash, UNIFORM);
+                grid.add(region.content_of(over), |tile| {
+                    let shown = region.screen_of(tile).intersect(region.rect);
+                    match uniform.filter(|cover| !cover.intersect(shown).is_empty()) {
+                        Some(cover) => {
+                            let outside = subtract(shown, cover).into_iter().fold(PixelRect::default(), PixelRect::union);
+                            (Some(still), region.content_of(outside))
+                        }
+                        None => (None, region.content_of(over.intersect(shown))),
+                    }
+                });
+            }
+        }
+    }
+
+    /// Marks the window's tiles alone for something with the hash `hash` drawn within `area`
+    /// (window pixels); only the tiles that see the region's content (`inside`) when it is
+    /// `content` of the region.
+    fn add_screen(&mut self, area: PixelRect, hash: u64, content: bool) {
         let area = area.intersect(PixelRect::new(0, 0, self.width, self.height));
         if area.is_empty() {
             return;
@@ -284,23 +366,12 @@ impl Damage {
         let (first_column, last_column) = (tile(area.x0), tile(area.x1 - 1));
         for row in tile(area.y0)..=tile(area.y1 - 1) {
             let start = row.saturating_mul(self.columns);
-            let Some(tiles) = self.current.get_mut(start.saturating_add(first_column)..=start.saturating_add(last_column)) else { continue };
-            for tile in tiles {
-                *tile = mix(*tile, hash);
+            let range = start.saturating_add(first_column)..=start.saturating_add(last_column);
+            if let Some(tiles) = self.inside.get_mut(range.clone()) {
+                tiles.iter_mut().for_each(|tile| *tile = mix(*tile, hash));
             }
-        }
-        if let Some(grid) = self.region.as_mut() {
-            let region = grid.region;
-            let over = area.intersect(region.rect);
-            if !over.is_empty() {
-                let moving = mix(mix(hash, u64::from(region.offset[0] as u32)), u64::from(region.offset[1] as u32));
-                // Told apart from every offset's mark, so a tile covered now and one half covered
-                // in the last frame never compare equal.
-                let still = mix(hash, UNIFORM);
-                grid.add(region.content_of(over), |tile| {
-                    let shown = region.screen_of(tile).intersect(region.rect);
-                    if uniform.is_some_and(|cover| !shown.is_empty() && cover.intersect(shown) == shown) { still } else { moving }
-                });
+            if !content && let Some(tiles) = self.current.get_mut(range) {
+                tiles.iter_mut().for_each(|tile| *tile = mix(*tile, hash));
             }
         }
     }
@@ -308,16 +379,28 @@ impl Damage {
     /// Something with the hash `hash`, worked out from its content coordinates, is drawn within
     /// `area` (content pixels) of the scroll region. `clip` is its clip rectangle in content
     /// coordinates, or `None` when it is the region's own: what a tile shows of it then changes
-    /// only with what of the tile is on screen, which [`finish`](Self::finish) looks at anyway.
+    /// only with what of the tile is on screen, and the part of a tile its hash judges was on
+    /// screen in both frames ([`finish`](Self::finish)).
+    ///
+    /// The window's tiles under it are marked too, with where on screen the content is: where
+    /// content scrolled in, the buffer holds the last frame's pixels in place, and those tiles
+    /// say whether they still show the same.
     pub(crate) fn add_content(&mut self, area: ContentRect, hash: u64, clip: Option<ContentRect>) {
         if let Some(grid) = self.region.as_mut() {
-            grid.add(area, |tile| clip.map_or(hash, |clip| mix_rect(hash, clip.intersect(tile))));
+            let region = grid.region;
+            grid.add(area, |tile| (Some(clip.map_or(hash, |clip| mix_rect(hash, clip.intersect(tile)))), ContentRect::default()));
+            let [dx, dy] = region.to_content();
+            let rect = region.rect;
+            let placed = [dx as u64, dy as u64, rect.x0 as u64, rect.y0 as u64, rect.x1 as u64, rect.y1 as u64].into_iter().fold(hash, mix);
+            let placed = clip.map_or(placed, |clip| mix_rect(placed, clip));
+            self.add_screen(region.screen_of(area.intersect(region.visible())).intersect(rect), placed, true);
         }
     }
 
     /// Ends the frame: the rectangles to redraw, which don't overlap. Empty when nothing changed.
     pub(crate) fn finish(&mut self) -> Vec<PixelRect> {
         let everything = self.previous.len() != self.current.len();
+        let everything_inside = self.previous_inside.len() != self.inside.len();
         let forced = self.forced.take().map(|rect| rect.intersect(PixelRect::new(0, 0, self.width, self.height)));
         let region = self.region.as_ref().map(|grid| grid.region.rect);
         let mut rects: Vec<PixelRect> = Vec::new();
@@ -326,7 +409,7 @@ impl Damage {
         for row in 0..self.rows {
             let (y0, y1) = (self.edge(row, self.height), self.edge(row + 1, self.height));
             let runs: Vec<PixelRect> = self
-                .runs(row, everything, forced)
+                .runs(row, (&self.previous, &self.current), everything, forced)
                 .into_iter()
                 .map(|(first, end)| PixelRect::new(self.edge(first, self.width), y0, self.edge(end, self.width), y1))
                 .collect();
@@ -336,54 +419,110 @@ impl Damage {
         if let Some(region) = region {
             rects = rects.into_iter().flat_map(|rect| subtract(rect, region)).collect();
         }
-        rects.extend(self.region_rects());
+        rects.extend(self.region_rects(everything_inside, forced));
         core::mem::swap(&mut self.previous, &mut self.current);
+        core::mem::swap(&mut self.previous_inside, &mut self.inside);
         self.last_region = self.region.take();
-        if rects.len() > MAX_RECTS {
-            let all = rects.iter().fold(PixelRect::default(), |all, rect| all.union(*rect));
-            return vec![all];
-        }
-        rects
+        merge(rects)
     }
 
-    /// The parts of the region to redraw: the content tiles that hash differently from the last
-    /// frame, that it didn't have, or of which more is on screen now than then.
-    fn region_rects(&self) -> Vec<PixelRect> {
+    /// The parts of the region to redraw.
+    ///
+    /// Where content that was on screen in the last frame is now (the pixels moved along with
+    /// it): the content tiles that hash differently from the last frame or that it didn't have,
+    /// and in the others what floated over them, then or now. Where content scrolled in, and all
+    /// over the region when it didn't move, the buffer holds the last frame's pixels at the same
+    /// place: the window's tiles that hash differently, as outside the region, so a plain
+    /// backdrop that scrolled in is not drawn again. Without a last frame's region all of it is
+    /// drawn.
+    fn region_rects(&self, everything: bool, forced: Option<PixelRect>) -> Vec<PixelRect> {
         let Some(grid) = self.region.as_ref() else { return Vec::new() };
         let (region, visible) = (grid.region, grid.region.visible());
         let last = self.last_region.as_ref();
-        let changed = |column: usize, row: usize| {
-            let Some(last) = last else { return true };
+        // Window pixel `p` shows what the last frame showed at `p + shift`: the moved pixels are
+        // those whose old place was inside the region.
+        let moved = match self.region_shift() {
+            Some([0, 0]) => PixelRect::default(),
+            Some([sx, sy]) => {
+                let back = |v: i32, by: i64| i32::try_from(i64::from(v) - by).unwrap_or(if by > 0 { i32::MIN } else { i32::MAX });
+                region.rect.intersect(PixelRect::new(
+                    back(region.rect.x0, sx),
+                    back(region.rect.y0, sy),
+                    back(region.rect.x1, sx),
+                    back(region.rect.y1, sy),
+                ))
+            }
+            None => region.rect,
+        };
+        let scrolled_in = if last.is_some() { subtract(region.rect, moved) } else { Vec::new() };
+        // Of a tile in the moved part: everything, when its content changed; else what floated
+        // over it then and now (content pixels), which may be nothing.
+        enum Redraw {
+            Whole,
+            Part(ContentRect),
+        }
+        let redraw = |column: usize, row: usize| {
+            let Some(last) = last else { return Redraw::Whole };
             let tile = grid.tile_box(column, row);
-            let now = grid.hashes.get(row.saturating_mul(grid.columns).saturating_add(column)).copied();
-            let then = last.hash(tile_of(tile.x0), tile_of(tile.y0));
-            then.is_none() || now != then || !last.region.visible().intersect(tile).contains(visible.intersect(tile))
+            let at = row.saturating_mul(grid.columns).saturating_add(column);
+            let (x, y) = (tile_of(tile.x0), tile_of(tile.y0));
+            let then = last.hash(x, y);
+            // Only the part of the tile that was on screen then is judged here (`moved`); the
+            // rest scrolled in and is judged by the window's tiles.
+            if then.is_none() || grid.hashes.get(at).copied() != then {
+                return Redraw::Whole;
+            }
+            Redraw::Part(grid.floating.get(at).copied().unwrap_or_default().union(last.floating(x, y)))
         };
         let mut rects = Vec::new();
         let mut open = Vec::new();
-        for row in 0..grid.rows {
+        let rows = if moved.is_empty() { 0 } else { grid.rows };
+        for row in 0..rows {
             let mut runs = Vec::new();
             let mut first = None;
             for column in 0..=grid.columns {
-                match (column < grid.columns && changed(column, row), first) {
-                    (true, None) => first = Some(column),
-                    (false, Some(from)) => {
-                        let (left, right) = (grid.tile_box(from, row), grid.tile_box(column.saturating_sub(1), row));
-                        let content = ContentRect::new(left.x0, left.y0, right.x1, right.y1).intersect(visible);
-                        runs.push(region.screen_of(content).intersect(region.rect));
-                        first = None;
+                let part = if column < grid.columns { Some(redraw(column, row)) } else { None };
+                if let (Some(from), false) = (first, matches!(part, Some(Redraw::Whole))) {
+                    let (left, right) = (grid.tile_box(from, row), grid.tile_box(column.saturating_sub(1), row));
+                    let content = ContentRect::new(left.x0, left.y0, right.x1, right.y1).intersect(visible);
+                    runs.push(region.screen_of(content).intersect(moved));
+                    first = None;
+                }
+                match part {
+                    Some(Redraw::Whole) if first.is_none() => first = Some(column),
+                    Some(Redraw::Part(floating)) => {
+                        let rect = region.screen_of(floating.intersect(visible)).intersect(moved);
+                        // Floating things across tiles (an edge, a line) become one rectangle.
+                        match runs.last_mut() {
+                            Some(left) if !rect.is_empty() && left.x1 == rect.x0 && left.y0 == rect.y0 && left.y1 == rect.y1 => left.x1 = rect.x1,
+                            _ => runs.push(rect),
+                        }
                     }
                     _ => {}
                 }
             }
             grow(&mut rects, &mut open, runs);
         }
+        if scrolled_in.is_empty() {
+            return rects;
+        }
+        let mut open = Vec::new();
+        for row in 0..self.rows {
+            let (y0, y1) = (self.edge(row, self.height), self.edge(row + 1, self.height));
+            let runs = self
+                .runs(row, (&self.previous_inside, &self.inside), everything, forced)
+                .into_iter()
+                .map(|(first, end)| PixelRect::new(self.edge(first, self.width), y0, self.edge(end, self.width), y1))
+                .flat_map(|run| scrolled_in.iter().map(move |part| run.intersect(*part)))
+                .collect();
+            grow(&mut rects, &mut open, runs);
+        }
         rects
     }
 
-    /// The runs of changed tiles in `row`, as `first..end` columns. Tiles over `forced` count as
-    /// changed.
-    fn runs(&self, row: usize, everything: bool, forced: Option<PixelRect>) -> Vec<(usize, usize)> {
+    /// The runs of tiles in `row` whose hash in `tiles` (the last frame's, this frame's) changed,
+    /// as `first..end` columns. Tiles over `forced` count as changed.
+    fn runs(&self, row: usize, tiles: (&[u64], &[u64]), everything: bool, forced: Option<PixelRect>) -> Vec<(usize, usize)> {
         let start = row.saturating_mul(self.columns);
         let row_y = (self.edge(row, self.height), self.edge(row + 1, self.height));
         let forced_at = |column: usize| {
@@ -392,7 +531,7 @@ impl Damage {
                 !tile.intersect(forced).is_empty()
             })
         };
-        let changed = |column: usize| everything || forced_at(column) || self.previous.get(start + column) != self.current.get(start + column);
+        let changed = |column: usize| everything || forced_at(column) || tiles.0.get(start + column) != tiles.1.get(start + column);
         let mut runs = Vec::new();
         let mut first = None;
         for column in 0..self.columns {
@@ -439,6 +578,31 @@ fn grow(rects: &mut Vec<PixelRect>, open: &mut Vec<usize>, row: Vec<PixelRect>) 
         }
     }
     *open = still_open;
+}
+
+/// `rects`, which don't overlap, as at most [`MAX_RECTS`] that don't overlap and hold them all:
+/// the two whose holding rectangle adds the fewest pixels are merged, and with them whatever
+/// that rectangle then overlaps, until few enough are left.
+fn merge(mut rects: Vec<PixelRect>) -> Vec<PixelRect> {
+    while rects.len() > MAX_RECTS {
+        let mut best: Option<(u64, usize, usize)> = None;
+        for (i, a) in rects.iter().enumerate() {
+            for (j, b) in rects.iter().enumerate().skip(i + 1) {
+                let added = area(a.union(*b)).saturating_sub(area(*a)).saturating_sub(area(*b));
+                if best.is_none_or(|(least, ..)| added < least) {
+                    best = Some((added, i, j));
+                }
+            }
+        }
+        let Some((_, i, j)) = best else { break };
+        let mut held = rects.swap_remove(j).union(rects.swap_remove(i));
+        // Whatever the new rectangle overlaps goes into it, until it overlaps nothing.
+        while let Some(at) = rects.iter().position(|rect| !rect.intersect(held).is_empty()) {
+            held = held.union(rects.swap_remove(at));
+        }
+        rects.push(held);
+    }
+    rects
 }
 
 /// The parts of `rect` outside `hole`: up to four rectangles that don't overlap.
@@ -524,12 +688,19 @@ mod tests {
     }
 
     #[test]
-    fn scattered_changes_become_one_rectangle_and_nothing_outside_the_window_counts() {
+    fn scattered_changes_become_few_rectangles_and_nothing_outside_the_window_counts() {
         let mut damage = Damage::default();
         frame(&mut damage, &[]);
         let dots: Vec<(PixelRect, u64)> =
             (0..5).flat_map(|row| (0..5).map(move |column| (PixelRect::new(column * 128, row * 128, column * 128 + 1, row * 128 + 1), 3))).collect();
-        assert_eq!(frame(&mut damage, &dots), vec![PixelRect::new(0, 0, 576, 320)], "more than the limit: their bounding rectangle");
+        let rects = frame(&mut damage, &dots);
+        assert!(rects.len() <= MAX_RECTS, "no more than the limit: {rects:?}");
+        let all = PixelRect::new(0, 0, 576, 320);
+        assert_eq!(rects.iter().fold(PixelRect::default(), |held, r| held.union(*r)), all, "every dot's tile held: {rects:?}");
+        assert!(rects.iter().map(|r| area(*r)).sum::<u64>() < area(all), "not merged into one: {rects:?}");
+        for (i, a) in rects.iter().enumerate() {
+            assert!(rects.iter().skip(i + 1).all(|b| a.intersect(*b).is_empty()), "none overlap: {rects:?}");
+        }
         frame(&mut damage, &[]);
         assert_eq!(frame(&mut damage, &[(PixelRect::new(-500, -500, -1, -1), 5), (PixelRect::new(640, 0, 900, 10), 5)]), vec![]);
         assert_eq!(frame(&mut damage, &[(PixelRect::new(i32::MIN, 0, i32::MAX, 1), 5)]), vec![PixelRect::new(0, 0, 640, 64)]);
@@ -611,14 +782,45 @@ mod tests {
     }
 
     #[test]
-    fn content_tiles_scrolled_into_view_are_drawn_even_when_empty() {
+    fn what_scrolled_in_is_judged_by_the_window_tiles_it_is_drawn_into() {
         let mut damage = Damage::default();
-        // Content 10..266 shows, the last tile (256..320) only in part; then 40..296, more of it.
+        // Nothing drawn: what scrolled in looks as what was there before.
         region_frame(&mut damage, scrolled(10), |_| {});
-        let rects = region_frame(&mut damage, scrolled(40), |_| {});
-        let strip = PixelRect::new(0, 290, 640, 320);
-        assert!(rects.iter().any(|r| r.intersect(strip) == strip), "{rects:?}");
-        assert!(!covers(&rects, PixelRect::new(0, 64, 640, 256)), "{rects:?}");
+        assert_eq!(region_frame(&mut damage, scrolled(40), |_| {}), vec![]);
+        // A plain backdrop all over the region, and a column of content in the middle.
+        let column = |d: &mut Damage| {
+            d.add_covering(REGION, 9, Some(REGION));
+            for line in 0..40_i64 {
+                let y = line * 50;
+                d.add_content(ContentRect::new(200, y, 400, y + 30), mix(line as u64, y as u64), None);
+            }
+        };
+        region_frame(&mut damage, scrolled(0), column);
+        let rects = region_frame(&mut damage, scrolled(40), column);
+        assert!(covers(&rects, PixelRect::new(200, 280, 400, 320)), "the content that scrolled in: {rects:?}");
+        assert!(
+            !covers(&rects, PixelRect::new(0, 64, 192, 320)) && !covers(&rects, PixelRect::new(448, 64, 640, 320)),
+            "the backdrop beside it: {rects:?}"
+        );
+        assert!(!covers(&rects, PixelRect::new(0, 64, 640, 256)), "content kept from the last frame: {rects:?}");
+    }
+
+    #[test]
+    fn an_edge_that_floats_over_moving_content_is_redrawn_alone() {
+        // A backdrop whose last two rows are an edge drawn on their own, as egui feathers a fill.
+        let frame = |d: &mut Damage| {
+            d.add_covering(REGION, 9, Some(PixelRect::new(0, 64, 640, 318)));
+            d.add_covering(PixelRect::new(0, 317, 640, 320), 10, None);
+            lines(d, None);
+        };
+        let mut damage = Damage::default();
+        region_frame(&mut damage, scrolled(0), frame);
+        let rects = region_frame(&mut damage, scrolled(10), frame);
+        // The rows the edge darkened moved up by 10 with the content; they are drawn again, and
+        // not the whole row of tiles they were in.
+        assert!(covers(&rects, PixelRect::new(10, 307, 600, 310)), "where the edge moved: {rects:?}");
+        let painted: u64 = rects.iter().map(|r| area(*r)).sum();
+        assert!(painted <= 640 * (10 + 3 + 3), "the strip that scrolled in, the edge and where it moved: {rects:?}");
     }
 
     #[test]

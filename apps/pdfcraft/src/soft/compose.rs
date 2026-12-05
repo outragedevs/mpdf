@@ -372,3 +372,5 @@ mod image_tests;
 mod property_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod view_tests;
