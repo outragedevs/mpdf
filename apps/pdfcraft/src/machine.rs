@@ -57,8 +57,16 @@ pub(crate) fn glass_remote(glass_session: Option<u32>, own_session: Option<u32>)
     Some(glass_session? != own_session?)
 }
 
-/// Our session id from the names of the subkeys of `HKCU\Volatile Environment`, which has one,
-/// named after the session. None, several or a name that is not a number: unknown.
+/// Our session id: the one in this process's access token (`token`), which names this session even
+/// when the same account is signed in several times; else from the names of the subkeys of
+/// `HKCU\Volatile Environment`, which has one, named after the session. None, several or a name
+/// that is not a number: unknown.
+#[cfg_attr(not(any(windows, test)), expect(dead_code, reason = "only the Windows probe asks the system"))]
+pub(crate) fn own_session_of<S: AsRef<str>>(token: Option<u32>, subkeys: impl FnOnce() -> Option<Vec<S>>) -> Option<u32> {
+    token.or_else(|| subkeys().and_then(|names| own_session(&names)))
+}
+
+/// Our session id from the subkeys of `HKCU\Volatile Environment` alone ([`own_session_of`]).
 #[cfg_attr(not(any(windows, test)), expect(dead_code, reason = "only the Windows probe asks the system"))]
 pub(crate) fn own_session<S: AsRef<str>>(subkeys: &[S]) -> Option<u32> {
     match subkeys {
@@ -103,9 +111,15 @@ fn glass_session() -> Option<u32> {
     }
 }
 
-/// This session's id: the one subkey of `HKCU\Volatile Environment`.
+/// This session's id: the process token's, else the one subkey of `HKCU\Volatile Environment`.
 #[cfg(windows)]
 fn own_session_id() -> Option<u32> {
+    own_session_of(crate::single_instance::session_id(), volatile_environment_subkeys)
+}
+
+/// The names of the subkeys of `HKCU\Volatile Environment`.
+#[cfg(windows)]
+fn volatile_environment_subkeys() -> Option<Vec<String>> {
     // A user has a handful of sessions at most; the cap only bounds a runaway enumeration.
     const MAX_SUBKEYS: usize = 64;
     let key = winsafe::HKEY::CURRENT_USER
@@ -117,7 +131,7 @@ fn own_session_id() -> Option<u32> {
         .and_then(|names| names.take(MAX_SUBKEYS + 1).collect::<winsafe::SysResult<Vec<String>>>())
         .map_err(|e| log::debug!("own session: {e}"))
         .ok()?;
-    own_session(&names)
+    Some(names)
 }
 
 /// The adapters DXGI lists (`CreateDXGIFactory1`, `EnumAdapters1`, `GetDesc1`).
@@ -167,6 +181,17 @@ mod tests {
         assert!(m(false, Some(true)).shown_remotely(), "another session is on the glass");
         assert!(!m(false, Some(false)).shown_remotely());
         assert!(!m(false, None).shown_remotely(), "unknown is not remote");
+    }
+
+    /// The process token names our session even when the account is signed in several times
+    /// (several subkeys); the registry is asked only without it.
+    #[test]
+    fn our_session_comes_from_the_token_first() {
+        let several = || Some(vec!["1", "3"]);
+        assert_eq!(own_session_of(Some(3), several), Some(3));
+        assert_eq!(own_session_of(None, several), None, "several sign-ins, no token: unknown");
+        assert_eq!(own_session_of(None, || Some(vec!["2"])), Some(2));
+        assert_eq!(own_session_of(Some(4), || -> Option<Vec<&str>> { panic!("not asked") }), Some(4));
     }
 
     #[test]

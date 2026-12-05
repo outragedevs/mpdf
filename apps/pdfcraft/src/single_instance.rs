@@ -229,7 +229,7 @@ fn socket_path() -> Option<std::path::PathBuf> {
 /// The Windows session this process runs in, from its access token: the console, each Remote
 /// Desktop sign-in and session 0 (services) each have their own. `None` if Windows won't say.
 #[cfg(windows)]
-fn session_id() -> Option<u32> {
+pub(crate) fn session_id() -> Option<u32> {
     use winsafe::{HACCESSTOKEN, TokenInfo, co::TOKEN_INFORMATION_CLASS};
     match HACCESSTOKEN::GetCurrentProcessToken().GetTokenInformation(TOKEN_INFORMATION_CLASS::SessionId) {
         Ok(TokenInfo::SessionId(id)) => Some(*id),
