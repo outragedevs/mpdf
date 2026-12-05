@@ -29,14 +29,15 @@ const WINDOW_KEY: &str = "window";
 pub const DEFAULT_SIZE: egui::Vec2 = egui::vec2(1440.0, 920.0);
 /// The smallest stored size taken as a real window, in points. Sizes are stored divided by the
 /// interface zoom, and the window keeps the minimum it was created with (`MIN_WINDOW_SIZE`,
-/// 480 × 520) when the zoom is raised later, so the smallest real window is that minimum at the
-/// largest zoom (300 %): 160 × 173 points. egui's floor for stored sizes is 64 × 64, and a
-/// minimized window is 0 × 0.
-const SANE_MIN: egui::Vec2 = egui::vec2(150.0, 150.0);
-// Checked when compiling: the smallest real window at the largest zoom is above SANE_MIN, and
-// egui's 64-point floor is below it (a change to the minimum size or the zoom range lands here).
+/// 480 × 520, times the zoom at the start) when the zoom changes later. So the smallest real
+/// window was created at the smallest zoom (50 %) and is shown at the largest (300 %): 80 × 87
+/// points. egui's floor for stored sizes is 64 × 64, and a minimized window is 0 × 0.
+const SANE_MIN: egui::Vec2 = egui::vec2(72.0, 72.0);
+// Checked when compiling: the smallest real window is not below SANE_MIN, and egui's 64-point
+// floor is (a change to the minimum size or the zoom range lands here).
 const _: () = {
-    let smallest = [crate::MIN_WINDOW_SIZE[0] / crate::ui_scale::MAX, crate::MIN_WINDOW_SIZE[1] / crate::ui_scale::MAX];
+    let ratio = crate::ui_scale::MIN / crate::ui_scale::MAX;
+    let smallest = [crate::MIN_WINDOW_SIZE[0] * ratio, crate::MIN_WINDOW_SIZE[1] * ratio];
     assert!(smallest[0] >= SANE_MIN.x && smallest[1] >= SANE_MIN.y && SANE_MIN.x > 64.0 && SANE_MIN.y > 64.0);
 };
 /// A window placed further left or up than this, in pixels, is off every screen: Windows parks
@@ -111,8 +112,12 @@ impl WindowState {
     /// Each frame: note how a window shown at a real size is shown. A minimized window, or one
     /// a disconnected Remote Desktop session shrank, says nothing about it. `zoom_factor` is
     /// egui's interface zoom, by which the viewport's rectangles are divided.
+    ///
+    /// Not on macOS: egui-winit doesn't update the maximized and minimized flags there while the
+    /// app runs (they could deadlock), so a maximized window would pass for a normal one. There
+    /// the last good save is all this goes by.
     pub fn observe(&mut self, info: &egui::ViewportInfo, zoom_factor: f32) {
-        if info.minimized == Some(true) {
+        if cfg!(target_os = "macos") || info.minimized == Some(true) {
             return;
         }
         let Some(inner) = info.inner_rect else { return };
@@ -328,6 +333,7 @@ mod tests {
     /// Moved and resized after the last save, then minimized and closed before the next
     /// autosave (an idle window is not autosaved): the start after uses the new size and place.
     #[test]
+    #[cfg_attr(target_os = "macos", ignore = "`observe` does nothing on macOS")]
     fn a_window_resized_after_the_last_save_keeps_its_new_size() {
         let mut store = Store::default();
         let mut state = WindowState::default();
@@ -345,6 +351,7 @@ mod tests {
     /// The viewport's rectangles are divided by the interface zoom; eframe stores the inner size
     /// divided by it too, but the position in pixels.
     #[test]
+    #[cfg_attr(target_os = "macos", ignore = "`observe` does nothing on macOS")]
     fn an_observed_place_is_stored_in_pixels() {
         let mut store = Store::default();
         let mut state = WindowState::default();
@@ -361,6 +368,7 @@ mod tests {
     /// Saved while shown at a normal size, then maximized, minimized and closed before the next
     /// autosave: the start after should be maximized, restoring to the saved size.
     #[test]
+    #[cfg_attr(target_os = "macos", ignore = "`observe` does nothing on macOS")]
     fn a_window_maximized_after_the_last_save_stays_maximized() {
         let mut store = Store::default();
         let mut state = WindowState::default();
@@ -377,6 +385,7 @@ mod tests {
     /// Maximized and minimized before the first autosave, then closed: there is no saved size,
     /// so it opens maximized and restores to the default size.
     #[test]
+    #[cfg_attr(target_os = "macos", ignore = "`observe` does nothing on macOS")]
     fn a_window_maximized_before_any_save_stays_maximized() {
         let mut store = Store::default();
         let mut state = WindowState::started_with(Some(&store));
@@ -390,6 +399,7 @@ mod tests {
 
     /// Shown maximized, restored to a normal size, minimized: the start after is not maximized.
     #[test]
+    #[cfg_attr(target_os = "macos", ignore = "`observe` does nothing on macOS")]
     fn a_window_restored_after_the_last_save_is_not_maximized() {
         let mut store = Store::default();
         let mut state = WindowState::default();
@@ -419,6 +429,7 @@ mod tests {
     /// Resized, then maximized before the next autosave: eframe stores the size to restore to
     /// from its last save at the normal size, which is older than the resize.
     #[test]
+    #[cfg_attr(target_os = "macos", ignore = "`observe` does nothing on macOS")]
     fn a_window_resized_then_maximized_restores_to_the_new_size() {
         let mut store = Store::default();
         let mut state = WindowState::default();
@@ -438,6 +449,7 @@ mod tests {
 
     /// A disconnected session's tiny window says nothing about how the window was shown.
     #[test]
+    #[cfg_attr(target_os = "macos", ignore = "`observe` does nothing on macOS")]
     fn a_tiny_window_is_not_taken_as_shown() {
         let mut store = Store::default();
         let mut state = WindowState::default();
@@ -482,7 +494,8 @@ mod tests {
     fn the_smallest_window_at_the_largest_zoom_is_real() {
         let mut store = Store::default();
         let mut state = WindowState::default();
-        let zoomed = SHOWN.replace("x:1320.0,y:940.0", "x:160.0,y:173.33333");
+        // Created at 50 % interface zoom, shown at 300 %.
+        let zoomed = SHOWN.replace("x:1320.0,y:940.0", "x:80.0,y:86.666664");
         save(&mut store, &mut state, &zoomed, false);
         save(&mut store, &mut state, MINIMIZED, true);
         assert_eq!(store.get_string(WINDOW_KEY), Some(zoomed));
