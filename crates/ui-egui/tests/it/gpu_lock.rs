@@ -21,9 +21,20 @@ use std::path::Path;
 use syn::visit::Visit;
 
 /// Methods of the harness or its builder that create or use a wgpu device, and how many
-/// arguments they take (`PageRenderer::render(request)` is the CPU renderer, not this).
-const RENDER_METHODS: [(&str, usize); 5] =
-    [("render", 0), ("set_render_every_step", 1), ("with_render_every_step", 1), ("wgpu", 0), ("wgpu_setup", 1)];
+/// arguments they take (`PageRenderer::render(request)` is the CPU renderer and
+/// `PdfCraftApp::snapshot(view, page, area)` the app's snapshot tool, not these).
+const RENDER_METHODS: [(&str, usize); 10] = [
+    ("render", 0),
+    ("set_render_every_step", 1),
+    ("with_render_every_step", 1),
+    ("wgpu", 0),
+    ("wgpu_setup", 1),
+    ("snapshot", 1),
+    ("try_snapshot", 1),
+    ("snapshot_options", 2),
+    ("try_snapshot_options", 2),
+    ("debug_open_snapshot", 0),
+];
 
 struct Function {
     /// `support` for the shared helpers in `tests/it/support`, else the file's own path.
@@ -136,8 +147,8 @@ impl<'ast> Visit<'ast> for MentionsHarness {
 }
 
 /// Whether `f` holds the lock for its whole run: its first statement (after `use` items) is
-/// `let _gpu = crate::gpu();` (or `gpu()`), bound to a name, and the guard is never passed to
-/// `drop`. Anything before the guard may already have made a device (`Harness::builder().wgpu()`)
+/// `let _gpu = crate::gpu();` (or `gpu()`), bound to a name, and the guard is not used again
+/// (so not dropped, moved or handed anywhere) and stays in scope to the end. Anything before the guard may already have made a device (`Harness::builder().wgpu()`)
 /// or a harness that outlives it. Not enough: `let _ = gpu()` or `drop(gpu())`, which release it
 /// at once; a guard inside an `if` or a loop; a guard taken only under a condition, which leaves
 /// every other way to a render unguarded; and a guard in a function whose signature names
@@ -157,23 +168,22 @@ fn holds_lock(f: &syn::ItemFn) -> bool {
     if !local.init.as_ref().is_some_and(|init| is_gpu_call(&init.expr)) {
         return false;
     }
-    let mut drops = Drops { guard: guard.ident.to_string(), found: false };
-    drops.visit_block(&f.block);
-    !drops.found
+    let mut uses = GuardUses { guard: guard.ident.to_string(), found: false };
+    uses.visit_block(&f.block);
+    !uses.found
 }
 
-/// Whether a block passes the named guard to `drop` (or `std::mem::drop`).
-struct Drops {
+/// Whether a block names the guard after binding it: `drop(guard)`, `let moved = guard;` and
+/// anything else that could end it early. Holding it needs no use at all.
+struct GuardUses {
     guard: String,
     found: bool,
 }
 
-impl<'ast> Visit<'ast> for Drops {
-    fn visit_expr_call(&mut self, call: &'ast syn::ExprCall) {
-        let is_drop = matches!(&*call.func, syn::Expr::Path(p) if p.path.segments.last().is_some_and(|s| s.ident == "drop"));
-        let of_guard = call.args.iter().any(|a| matches!(a, syn::Expr::Path(p) if p.path.is_ident(self.guard.as_str())));
-        self.found |= is_drop && of_guard;
-        syn::visit::visit_expr_call(self, call);
+impl<'ast> Visit<'ast> for GuardUses {
+    fn visit_expr_path(&mut self, path: &'ast syn::ExprPath) {
+        self.found |= path.path.is_ident(self.guard.as_str());
+        syn::visit::visit_expr_path(self, path);
     }
 }
 
@@ -192,13 +202,23 @@ fn is_gpu_call(expr: &syn::Expr) -> bool {
     call.args.is_empty() && matches!(&*call.func, syn::Expr::Path(p) if p.path.segments.last().is_some_and(|s| s.ident == "gpu"))
 }
 
-/// A test that renders without holding the lock; `misplaced` when it, or a function it calls,
-/// does take the lock, just not where it covers the device.
+/// A test that would crash or hang over the lock.
 #[derive(Debug, PartialEq)]
 struct Finding {
     file: String,
     test: String,
-    misplaced: bool,
+    kind: Kind,
+}
+
+#[derive(Debug, PartialEq, Clone, Copy)]
+enum Kind {
+    /// Renders and nothing on its way takes the lock.
+    Missing,
+    /// Renders, and it or a function it calls takes the lock, just not where it covers the device.
+    Misplaced,
+    /// Holds the lock and calls a function that takes it again: the mutex is not reentrant, so
+    /// the test hangs.
+    Relock,
 }
 
 /// The tests in `files` (path in `tests/it`, source) that render without holding the lock. Calls
@@ -232,10 +252,9 @@ fn unlocked(files: &[(String, String)]) -> syn::Result<Vec<Finding>> {
         }
         needs.extend(more);
     }
-    // Whether a function, or anything it reaches, calls `gpu()` at all.
-    let reaches_lock = |start: &Function| {
+    // Whether anything reached from `todo` calls `gpu()` at all.
+    let reaches_lock = |mut todo: Vec<(String, String)>| {
         let mut seen = BTreeSet::new();
-        let mut todo = vec![key(start)];
         while let Some(k) = todo.pop() {
             if !seen.insert(k.clone()) {
                 continue;
@@ -249,10 +268,20 @@ fn unlocked(files: &[(String, String)]) -> syn::Result<Vec<Finding>> {
         }
         false
     };
+    let callees = |f: &Function| f.calls.iter().filter_map(|c| resolve(f, c)).filter(|k| *k != key(f)).collect::<Vec<_>>();
     let mut out: Vec<Finding> = all
         .iter()
-        .filter(|f| f.is_test && needs.contains(&key(f)))
-        .map(|f| Finding { file: f.scope.clone(), test: f.name.clone(), misplaced: reaches_lock(f) })
+        .filter(|f| f.is_test)
+        .filter_map(|f| {
+            let kind = if needs.contains(&key(f)) {
+                if reaches_lock(vec![key(f)]) { Kind::Misplaced } else { Kind::Missing }
+            } else if f.locked && reaches_lock(callees(f)) {
+                Kind::Relock
+            } else {
+                return None;
+            };
+            Some(Finding { file: f.scope.clone(), test: f.name.clone(), kind })
+        })
         .collect();
     out.dedup();
     Ok(out)
@@ -282,20 +311,22 @@ fn every_test_that_renders_holds_the_gpu_lock() {
     let lines: Vec<String> = findings
         .iter()
         .map(|f| {
-            let fix = if f.misplaced {
-                "takes the lock where it doesn't cover the device (a later statement, a branch, or a helper that \
-                 borrows the harness): move that lock to the test's first statement; don't add a second one, the \
-                 mutex is not reentrant"
-            } else {
-                "has no lock: make `let _gpu = crate::gpu();` its first statement"
+            let fix = match f.kind {
+                Kind::Missing => "renders with no lock: make `let _gpu = crate::gpu();` its first statement",
+                Kind::Misplaced => {
+                    "renders, and takes the lock where it doesn't cover the device (a later statement, a branch, \
+                     a guard used again, or a helper that borrows the harness): move that lock to the test's first \
+                     statement; don't add a second one, the mutex is not reentrant"
+                }
+                Kind::Relock => "holds the lock and calls a function that takes it again, so it hangs: keep one of the two",
             };
             format!("{}::{} {fix}", f.file, f.test)
         })
         .collect();
     assert!(
         lines.is_empty(),
-        "these tests render without holding the GPU lock for their whole run, so they can crash the whole \
-         test binary in the Vulkan loader (see tests/it/gpu_lock.rs):\n{}",
+        "these tests don't hold the GPU lock exactly once for their whole run; without it they can crash the \
+         whole test binary in the Vulkan loader (see tests/it/gpu_lock.rs):\n{}",
         lines.join("\n")
     );
 }
@@ -480,6 +511,27 @@ fn screenshot_inside_json() {
 }
 
 #[test]
+fn snapshot_of_the_harness() {
+    let mut h = harness();
+    h.snapshot("current");
+}
+
+#[test]
+fn locks_twice() {
+    let _gpu = crate::gpu();
+    locked_run(1);
+}
+
+#[test]
+fn guard_moved_and_dropped() {
+    let guard = crate::gpu();
+    let mut h = harness();
+    let moved = guard;
+    drop(moved);
+    h.render().unwrap();
+}
+
+#[test]
 fn only_a_comment_mentions_rendering() {
     // Do not call h.render() here, and no "wgpu()" either.
     let mut h = harness();
@@ -517,10 +569,13 @@ pub fn support_shot(h: &mut Harness<'static, App>) {
             "through_an_imported_support_helper",
             "builder_renders_every_step",
             "screenshot_inside_json",
+            "snapshot_of_the_harness",
+            "locks_twice",
+            "guard_moved_and_dropped",
         ]
     );
     // Where a lock exists but covers nothing, the fix is to move it: a second one would deadlock.
-    let misplaced: Vec<&str> = findings.iter().filter(|f| f.misplaced).map(|f| f.test.as_str()).collect();
+    let misplaced: Vec<&str> = findings.iter().filter(|f| f.kind == Kind::Misplaced).map(|f| f.test.as_str()).collect();
     assert_eq!(
         misplaced,
         [
@@ -531,6 +586,9 @@ pub fn support_shot(h: &mut Harness<'static, App>) {
             "lock_dropped_at_once",
             "device_before_the_lock",
             "guard_dropped_before_the_render",
+            "guard_moved_and_dropped",
         ]
     );
+    let relock: Vec<&str> = findings.iter().filter(|f| f.kind == Kind::Relock).map(|f| f.test.as_str()).collect();
+    assert_eq!(relock, ["locks_twice"]);
 }
