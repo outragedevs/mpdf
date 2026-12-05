@@ -15,6 +15,7 @@ use winit::window::Window;
 
 use super::compose::{Composer, FrameInput, to_color_image};
 use super::fault::{Fault, Schedule};
+use super::loop_rules::flushed;
 use super::raster::PixelRect;
 use super::stats::Painted;
 
@@ -123,7 +124,8 @@ impl Painter {
             self.composer.expose(rect);
             return Ok(());
         }
-        self.surface.present_kept(&[damage]).map_err(|e| {
+        let copied = self.surface.present_kept(&[damage]).map_err(|e| e.to_string());
+        flushed(copied, flush_gdi).map_err(|e| {
             self.composer.present_failed();
             self.composer.expose(rect);
             format!("the window's kept pixels couldn't be shown again: {e}")
@@ -190,7 +192,8 @@ impl Painter {
             let presented = if faults.present_fails() {
                 Err(format!("{}: presenting failed on purpose", super::fault::VAR))
             } else {
-                buffer.present_with_damage(&[damage]).map_err(|e| format!("the window couldn't be updated: {e}"))
+                let copied = buffer.present_with_damage(&[damage]).map_err(|e| e.to_string());
+                flushed(copied, flush_gdi).map_err(|e| format!("the window couldn't be updated: {e}"))
             };
             match presented {
                 Ok(()) => (Ok((painted, image)), true),
@@ -218,6 +221,13 @@ impl Painter {
         }
         Ok(())
     }
+}
+
+/// Carries out the GDI calls this thread has queued, the copies to the window among them, and
+/// says whether any failed. A copy GDI batched has reported success without running; until it
+/// runs, the next frame must not write the pixels it reads.
+fn flush_gdi() -> Result<(), String> {
+    winsafe::GdiFlush().map_err(|e| format!("a queued copy to the window failed: {e}"))
 }
 
 fn surface(window: &Arc<Window>) -> Result<Surface, String> {

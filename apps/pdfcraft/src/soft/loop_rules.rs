@@ -248,6 +248,15 @@ impl FailureRun {
     }
 }
 
+/// A present's outcome once the copies it queued were carried out (`flush`, GDI's `GdiFlush`).
+/// GDI may batch a copy and report success before running it; the flush runs it, so the next frame
+/// doesn't write the pixels it still reads, and says whether it failed. The flush runs whether or
+/// not the present succeeded; the present's own error is reported first.
+pub(crate) fn flushed(presented: Result<(), String>, flush: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+    let flushed = flush();
+    presented.and(flushed)
+}
+
 /// Whether the window's size and place are saved: only once it was shown. A window that never
 /// was is still at the size it was created with, which says nothing about where the user wants it.
 pub(crate) fn saves_geometry(shown: bool) -> bool {
@@ -557,6 +566,22 @@ mod tests {
         let mut fresh = OwedFrame::default();
         fresh.ask(now);
         assert_eq!(fresh.heard(now), None, "still waited for");
+    }
+
+    #[test]
+    fn a_present_counts_only_once_its_queued_copies_ran() {
+        assert_eq!(flushed(Ok(()), || Ok(())), Ok(()));
+        assert_eq!(flushed(Ok(()), || Err("batched copy failed".into())), Err("batched copy failed".into()), "a queued copy that failed");
+        let mut ran = false;
+        assert_eq!(
+            flushed(Err("lost".into()), || {
+                ran = true;
+                Err("also".into())
+            }),
+            Err("lost".into()),
+            "the present's own error first"
+        );
+        assert!(ran, "flushed after a failed present too, before the pixels are written again");
     }
 
     #[test]

@@ -54,8 +54,9 @@ image = { version = "0.25", default-features = false }
 # Which GPU drives which display (EnumDisplayDevices), so the window is drawn on the GPU that
 # shows it (issue #378). Safe wrappers over Win32; only the `user` feature (which brings `kernel` with it),
 # `advapi` for the session id that names the single-instance socket (#3338) and the session
-# registry values, and `dxgi` to list the graphics adapters (src/machine.rs).
-winsafe = { version = "0.0.29", default-features = false, features = ["user", "advapi", "dxgi"] }
+# registry values, `dxgi` to list the graphics adapters (src/machine.rs), and `gdi` for
+# `GdiFlush`, which runs the CPU painter's queued copies before it writes its pixels again.
+winsafe = { version = "0.0.29", default-features = false, features = ["user", "advapi", "dxgi", "gdi"] }
 # Settings ▸ Accessibility ▸ Visual effects ▸ Animation effects (src/motion.rs), through WinRT's
 # `UISettings`, whose bindings are safe to call (winsafe's `SystemParametersInfo` is an unsafe
 # fn). Already in the tree through wgpu's DX12 backend; this adds one small namespace to it.
