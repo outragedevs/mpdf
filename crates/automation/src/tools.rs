@@ -774,6 +774,25 @@ pub fn tools() -> Vec<ToolDef> {
             json!({ "doc": doc(), "page": { "type": "integer", "minimum": 1 }, "path": { "type": "string" }, "rect": { "type": "array", "items": { "type": "number" }, "minItems": 4, "maxItems": 4 }, "behind": { "type": "boolean" } }),
             &["doc", "page", "path"],
         )),
+        t(
+            "cover_sheet_add",
+            "Add the cover sheet",
+            "Put the cover sheet compiled into this build behind the content of page `page`, stretched to the whole page, as the cover sheet button does. A background the page already has is replaced, so calling it again does not stack a second one. Fails when the build has no cover sheet (stamp_picture_list says). Undoable.",
+        )
+        .with(schema(json!({ "doc": doc(), "page": { "type": "integer", "minimum": 1 } }), &["doc", "page"])),
+        t(
+            "stamp_picture_list",
+            "List stamp pictures",
+            "The stamp pictures compiled into this build, by name, in the order the stamp button lists them, and whether it has a cover sheet. Builds without them (made without PDFCRAFT_TEMPLATES_DIR) list none.",
+        )
+        .ro()
+        .with(schema(json!({}), &[])),
+        t(
+            "stamp_picture_add",
+            "Add a stamp picture",
+            "Put the stamp picture `name` (from stamp_picture_list) under the text of page `page`, as the stamp button does: its longer side 35 % of the page width, its centre a little right of the middle; a picture without transparency has its near-white background made transparent. Returns the new item's index and rect (points from the top-left); movable with content_update. Undoable.",
+        )
+        .with(schema(json!({ "doc": doc(), "page": { "type": "integer", "minimum": 1 }, "name": { "type": "string", "minLength": 1 } }), &["doc", "page", "name"])),
         t("content_update", "Edit added content", "Move/resize (rect), retype (text) or restyle (font, size, bold, italic, color or gray or cmyk as page_add_text takes them, align, char_spacing in points) an added item (page, index from content_list). Images: rotate (degrees, multiple of 90, counter-clockwise), flip_h / flip_v (toggle), crop [left, bottom, right, top] as fractions trimmed, image (a file that replaces the picture), behind (true: under the page's own text and images, false: on top, as page_add_image takes it; this changes the item's index, and the result gives the new one). Undoable.")
             .with(schema(
                 json!({
@@ -1166,10 +1185,10 @@ pub fn tools() -> Vec<ToolDef> {
                 }),
                 &["doc"],
             )),
-        t("doc_background", "Add background", "Fill page backgrounds with a colour, or a picture from `file` (an image, or page `file_page` of a PDF) fitted at `scale` (default 1), behind the content. A page that paints its own opaque white backdrop would hide it, so that backdrop is replaced unless replace_backdrop is false (removing the background turns it back on where that is still safe, and doc_remove_marks warns about the pages where it isn't); a scanned page's picture still hides it (doc_backdrops lists both). Undoable.")
+        t("doc_background", "Add background", "Fill page backgrounds with a colour, or a picture from `file` (an image, or page `file_page` of a PDF) fitted at `scale` (default 1; `stretch` fills the page whatever its shape), behind the content. A page that paints its own opaque white backdrop would hide it, so that backdrop is replaced unless replace_backdrop is false (removing the background turns it back on where that is still safe, and doc_remove_marks warns about the pages where it isn't); a scanned page's picture still hides it (doc_backdrops lists both). Undoable.")
             .cmd("edit.background")
             .with(schema(
-                json!({ "doc": doc(), "pages": pages("to fill (default: all)"), "color": { "type": "string" }, "file": { "type": "string" }, "file_page": { "type": "integer", "minimum": 1 }, "scale": { "type": "number", "exclusiveMinimum": 0, "maximum": 1 }, "opacity": { "type": "number", "minimum": 0, "maximum": 1 }, "replace": { "type": "boolean" }, "replace_backdrop": { "type": "boolean", "description": "Replace a white backdrop the page paints itself, which would hide the background. Default true." } }),
+                json!({ "doc": doc(), "pages": pages("to fill (default: all)"), "color": { "type": "string" }, "file": { "type": "string" }, "file_page": { "type": "integer", "minimum": 1 }, "scale": { "type": "number", "exclusiveMinimum": 0, "maximum": 1 }, "opacity": { "type": "number", "minimum": 0, "maximum": 1 }, "replace": { "type": "boolean" }, "replace_backdrop": { "type": "boolean", "description": "Replace a white backdrop the page paints itself, which would hide the background. Default true." }, "stretch": { "type": "boolean", "description": "Stretch the picture over the whole page (times scale) instead of keeping its proportions. Default false." } }),
                 &["doc"],
             )),
         t("doc_backdrops", "List page backdrops", "Pages that paint their own backdrop, which hides a background added behind the content: `fill` (an opaque white fill doc_background can replace) or `image` (a page-sized picture, e.g. a scan, that still hides it). Pages are 1-based; pages without one are left out.")

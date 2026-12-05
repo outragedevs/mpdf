@@ -1,0 +1,212 @@
+//! Office template pictures: a cover sheet put behind a page, and stamp pictures (a signature with
+//! or without an office stamp) put under a page's text. They are compiled in from the private build
+//! input `PDFCRAFT_TEMPLATES_DIR` (`pdfcraft_templates`); a build without it has none. Shared by the
+//! template buttons and their automation tools.
+
+use std::path::Path;
+use std::sync::Arc;
+
+use crate::signature_image::{SignatureImage, SignatureImageError};
+use crate::{Background, Edit, MarkFile};
+
+/// The stamp's longer side as a share of the page width.
+const STAMP_SHARE: f64 = 0.35;
+/// The stamp's centre as shares of the page width and height: a little right of the middle.
+const STAMP_CENTRE: [f64; 2] = [0.58, 0.5];
+/// Near-white paper made transparent in a stamp picture without transparency: fully from this
+/// level of its darkest channel, with a soft edge of [`FEATHER`] levels below it (as Fill & Sign
+/// cleans a signature photo).
+const WHITE_CUTOFF: u8 = 245;
+const FEATHER: u8 = 35;
+
+/// Why a template could not be used.
+#[derive(Debug, thiserror::Error)]
+pub enum TemplateError {
+    #[error("this build has no cover sheet (it is compiled in from PDFCRAFT_TEMPLATES_DIR)")]
+    NoCover,
+    #[error("this build has no stamp pictures (they are compiled in from PDFCRAFT_TEMPLATES_DIR)")]
+    NoStamps,
+    #[error("there is no stamp named {0:?} (see stamp_picture_list)")]
+    NotFound(String),
+    #[error("{0}: {1}")]
+    Picture(String, SignatureImageError),
+}
+
+/// One template picture: the name shown for it and its file.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TemplatePicture {
+    /// The name shown: a stamp's file name without its extension.
+    pub name: String,
+    /// The file name, kept as the picture's name in the document.
+    pub file: String,
+    pub bytes: Arc<Vec<u8>>,
+}
+
+impl TemplatePicture {
+    pub fn new(name: &str, file: &str, bytes: Vec<u8>) -> Self {
+        Self { name: name.to_string(), file: file.to_string(), bytes: Arc::new(bytes) }
+    }
+}
+
+/// The template pictures a build has: a cover sheet, and stamps in the order the list shows them.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Templates {
+    pub cover: Option<TemplatePicture>,
+    pub stamps: Vec<TemplatePicture>,
+}
+
+impl Templates {
+    /// The pictures compiled into this build (none without `PDFCRAFT_TEMPLATES_DIR`).
+    pub fn embedded() -> Self {
+        let own = |t: &pdfcraft_templates::Template| TemplatePicture::new(t.name, t.file, t.bytes.to_vec());
+        Self { cover: pdfcraft_templates::COVER.as_ref().map(own), stamps: pdfcraft_templates::STAMPS.iter().map(own).collect() }
+    }
+
+    /// The names of the stamps, in list order.
+    pub fn stamp_names(&self) -> Vec<&str> {
+        self.stamps.iter().map(|s| s.name.as_str()).collect()
+    }
+
+    /// Put the cover sheet behind the content of `page`, stretched to the whole page, replacing
+    /// a background the page already has (a second click replaces, never stacks).
+    pub fn cover_edit(&self, page: usize) -> Result<Edit, TemplateError> {
+        let cover = self.cover.as_ref().ok_or(TemplateError::NoCover)?;
+        Ok(Edit::AddBackground {
+            pages: vec![page],
+            settings: Background { color: [1.0; 3], opacity: 1.0, scale: 1.0, replace_backdrop: true, stretch: true, source: None },
+            replace: true,
+            file: Some(MarkFile { name: cover.file.clone(), bytes: cover.bytes.clone(), page: 0 }),
+        })
+    }
+
+    /// The stamp named `name`, prepared to place ([`StampPicture::prepare`]).
+    pub fn stamp(&self, name: &str) -> Result<StampPicture, TemplateError> {
+        if self.stamps.is_empty() {
+            return Err(TemplateError::NoStamps);
+        }
+        let found = self.stamps.iter().find(|s| s.name == name).ok_or_else(|| TemplateError::NotFound(name.to_string()))?;
+        StampPicture::prepare(&found.file, &found.bytes)
+    }
+}
+
+/// A stamp picture ready to place: a PNG with transparency, upright and within the size limits
+/// image signatures have.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StampPicture {
+    /// The picture's file name in the document.
+    pub name: String,
+    pub png: Arc<Vec<u8>>,
+    /// Width and height in pixels.
+    pub size: [usize; 2],
+}
+
+impl StampPicture {
+    /// Prepare the picture file `bytes` named `name`. A picture with no transparency at all (a
+    /// scan on white paper) gets its near-white background made transparent, with soft edges; one
+    /// that already has transparency is used as it is.
+    pub fn prepare(name: &str, bytes: &[u8]) -> Result<Self, TemplateError> {
+        let picture = |e| TemplateError::Picture(name.to_string(), e);
+        let image = SignatureImage::from_bytes(bytes).map_err(picture)?;
+        let opaque = image.rgba().as_chunks::<4>().0.iter().all(|px| px[3] == u8::MAX);
+        let image = if opaque { image.remove_white_background(WHITE_CUTOFF, FEATHER).map_err(picture)? } else { image };
+        let png_name = Path::new(name).with_extension("png");
+        let name = png_name.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        Ok(Self { name, png: image.bytes().clone(), size: image.size() })
+    }
+
+    /// Put the picture under the text of `page`, whose displayed size is `page_size` points, at
+    /// [`stamp_rect`].
+    pub fn edit(&self, page: usize, page_size: (f64, f64)) -> Edit {
+        Edit::AddImage { page, rect: Some(stamp_rect(page_size, self.size)), name: self.name.clone(), bytes: self.png.clone(), behind: true }
+    }
+}
+
+/// Where a stamp of `pixels` (width, height) goes on a page displayed `page` points wide and high,
+/// as a display box (left, bottom, right, top; points from the bottom left): its longer side 35 %
+/// of the page width, at most 90 % of either page side, its centre a little right of the middle.
+pub fn stamp_rect(page: (f64, f64), pixels: [usize; 2]) -> [f64; 4] {
+    let usable = |v: f64| if v.is_finite() && v > 0.0 { v } else { 1.0 };
+    let (pw, ph) = (usable(page.0), usable(page.1));
+    let (iw, ih) = (usable(pixels[0] as f64), usable(pixels[1] as f64));
+    let k = (STAMP_SHARE * pw / iw.max(ih)).min(0.9 * pw / iw).min(0.9 * ph / ih);
+    let (w, h) = (iw * k, ih * k);
+    // Centred where it belongs, then moved back onto the page if that runs off an edge.
+    let x = (STAMP_CENTRE[0] * pw - w / 2.0).clamp(0.0, (pw - w).max(0.0));
+    let y = (STAMP_CENTRE[1] * ph - h / 2.0).clamp(0.0, (ph - h).max(0.0));
+    [x, y, x + w, y + h]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn png_of(img: &image::RgbaImage) -> Vec<u8> {
+        let (w, h) = img.dimensions();
+        let img = craft_image_codecs::Image::from_u8(w, h, craft_image_codecs::ChannelLayout::Rgba, img.as_raw().clone()).unwrap();
+        craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap()
+    }
+
+    fn decode(png: &[u8]) -> image::RgbaImage {
+        let d = craft_image_codecs::decode(png).unwrap();
+        image::RgbaImage::from_raw(d.width(), d.height(), d.to_rgba8()).unwrap()
+    }
+
+    /// A white-backed picture loses its white; one with transparency keeps every pixel.
+    #[test]
+    fn white_turns_transparent_only_without_transparency() {
+        let mut img = image::RgbaImage::from_pixel(20, 10, image::Rgba([255, 255, 255, 255]));
+        for x in 5..15 {
+            img.put_pixel(x, 5, image::Rgba([20, 40, 160, 255]));
+        }
+        let stamp = StampPicture::prepare("Anna Muster.jpg", &png_of(&img)).unwrap();
+        assert_eq!(stamp.name, "Anna Muster.png");
+        assert_eq!(stamp.size, [20, 10]);
+        let out = decode(&stamp.png);
+        assert_eq!(out.get_pixel(0, 0)[3], 0, "the paper is transparent");
+        assert_eq!(out.get_pixel(7, 5)[3], 255, "the ink stays");
+
+        // Already transparent somewhere: the white stays white.
+        img.put_pixel(0, 0, image::Rgba([0, 0, 0, 0]));
+        let kept = decode(&StampPicture::prepare("b.png", &png_of(&img)).unwrap().png);
+        assert_eq!(kept.get_pixel(1, 1)[3], 255);
+        assert_eq!(kept.get_pixel(0, 0)[3], 0);
+    }
+
+    /// No templates, an unknown name or a broken picture: an error, never a panic.
+    #[test]
+    fn missing_or_broken_templates_are_errors() {
+        let none = Templates::default();
+        assert!(matches!(none.cover_edit(0), Err(TemplateError::NoCover)));
+        assert!(matches!(none.stamp("Anna"), Err(TemplateError::NoStamps)));
+        let some = Templates { cover: None, stamps: vec![TemplatePicture::new("Anna", "Anna.png", b"not a picture".to_vec())] };
+        assert!(matches!(some.stamp("Bert"), Err(TemplateError::NotFound(_))));
+        assert!(matches!(some.stamp("Anna"), Err(TemplateError::Picture(..))));
+    }
+
+    /// The cover replaces the page's background and is stretched to the page.
+    #[test]
+    fn the_cover_is_a_stretched_replacing_background() {
+        let t = Templates { cover: Some(TemplatePicture::new("cover", "cover.png", vec![1, 2])), stamps: Vec::new() };
+        let Ok(Edit::AddBackground { pages, settings, replace, file }) = t.cover_edit(2) else { panic!("a background") };
+        assert_eq!(pages, [2]);
+        assert!(replace && settings.stretch && settings.opacity == 1.0);
+        assert_eq!(file.map(|f| f.name), Some("cover.png".to_string()));
+    }
+
+    /// The stamp's longer side is 35 % of the page width, its centre right of the middle, and it
+    /// stays on the page for any picture shape.
+    #[test]
+    fn the_stamp_lands_right_of_centre_at_a_third_of_the_width() {
+        let r = stamp_rect((600.0, 800.0), [700, 300]);
+        assert!(((r[2] - r[0]) - 210.0).abs() < 1e-9 && ((r[3] - r[1]) - 90.0).abs() < 1e-9, "{r:?}");
+        assert!(((r[0] + r[2]) / 2.0 - 348.0).abs() < 1e-9 && ((r[1] + r[3]) / 2.0 - 400.0).abs() < 1e-9, "{r:?}");
+        let tall = stamp_rect((600.0, 800.0), [300, 700]);
+        assert!(((tall[3] - tall[1]) - 210.0).abs() < 1e-9, "{tall:?}");
+        for (page, px) in [((300.0, 100.0), [10_000, 10]), ((100.0, 300.0), [10, 10_000]), ((0.0, f64::NAN), [0, 0])] {
+            let r = stamp_rect(page, px);
+            assert!(r.iter().all(|v| v.is_finite()) && r[0] >= 0.0 && r[1] >= 0.0 && r[2] > r[0] && r[3] > r[1], "{r:?}");
+            let (pw, ph) = (if page.0 > 0.0 { page.0 } else { 1.0 }, if page.1.is_finite() && page.1 > 0.0 { page.1 } else { 1.0 });
+            assert!(r[2] <= pw + 1e-9 && r[3] <= ph + 1e-9, "{r:?}");
+        }
+    }
+}

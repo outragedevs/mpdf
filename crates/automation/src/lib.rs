@@ -91,6 +91,8 @@ pub struct Automation {
     evicted: HashSet<DocId>,
     /// What object_copy copied, for object_paste into any open document.
     objects_clipboard: Option<pdfcraft_engine::ObjectClipboard>,
+    /// The office template pictures compiled into this build (cover_sheet_add, stamp_picture_*).
+    templates: pdfcraft_engine::templates::Templates,
 }
 
 impl Default for Automation {
@@ -110,7 +112,14 @@ impl Automation {
             listed: HashMap::new(),
             evicted: HashSet::new(),
             objects_clipboard: None,
+            templates: pdfcraft_engine::templates::Templates::embedded(),
         }
+    }
+
+    /// Use these template pictures instead of the ones compiled in (tests: CI builds have none).
+    pub fn with_templates(mut self, templates: pdfcraft_engine::templates::Templates) -> Self {
+        self.templates = templates;
+        self
     }
 
     /// Confine every path the tools read or write to `root` (relative paths resolve inside it).

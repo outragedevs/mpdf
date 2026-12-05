@@ -15,6 +15,7 @@ mod form_bulk;
 mod hostile_args;
 mod link_javascript;
 mod list_selection;
+mod office_templates;
 mod optimize_content_boundaries;
 mod page_templates;
 mod portfolio_info;
