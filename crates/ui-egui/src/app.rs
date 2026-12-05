@@ -768,8 +768,8 @@ impl PdfCraftApp {
             if let Some(store) = &store {
                 // The snapshots of documents in no file were only for the restart: nothing
                 // removes them while the documents stay unchanged.
-                for doc in without_file {
-                    if let Some(key) = self.recovery_keys.remove(&doc) {
+                for doc in &without_file {
+                    if let Some(key) = self.recovery_keys.remove(doc) {
                         store.remove(&key);
                     }
                 }
@@ -796,8 +796,10 @@ impl PdfCraftApp {
             }
             seen.push(view.id);
             // A document with unsaved changes waits in the recovery folder, with its path, as
-            // does one whose file is gone.
-            if let Some(path) = self.session.get(view.id).filter(|d| !d.dirty && self.reopens_from_disk(view.id)).and_then(|d| d.path.as_deref()) {
+            // does one whose file is gone (`without_file`). That was decided once, when the
+            // snapshots were written: asking the disk again could find the file gone only now,
+            // and the document would be neither kept nor named.
+            if let Some(path) = self.session.get(view.id).filter(|d| !d.dirty && !without_file.contains(&view.id)).and_then(|d| d.path.as_deref()) {
                 paths.push(std::path::PathBuf::from(path));
             }
         }
