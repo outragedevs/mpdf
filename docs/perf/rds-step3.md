@@ -6,13 +6,13 @@ is redrawn after it was hidden, and what session changes do to it. Checked on th
 machine as the baseline ([rds-baseline.md](rds-baseline.md)) and the first CPU painter
 measurement ([rds-trial.md](rds-trial.md)), on 2026-12-05.
 
-Two builds of `feat/cpu-painter` were measured: `d436b463a` for the behaviour sections up to "Unit
-tests on the server", and `8778c3b16` for "Measurement, fuzzing and soak". The code as merged has
-later changes in the present path that neither build had: a restart needs presents failing for at
-least 3 seconds, queued GDI copies are flushed after each present (a failed flush counts as a
-failed present), a redraw Windows never delivers is asked for again only a bounded number of
-times, and the restart hands over through the recovery folder (see "Restart on wgpu"). Those
-changes are not measured in this document.
+Three builds of `feat/cpu-painter` were measured: `d436b463a` for the behaviour sections up to
+"Unit tests on the server", `8778c3b16` for "Measurement, fuzzing and soak", and `7d51e90d6`, the
+code as merged, for "Re-check of the code as merged". That code has later changes in the present
+path than the two earlier builds: a restart needs presents failing for at least 3 seconds, queued
+GDI copies are flushed after each present (a failed flush counts as a failed present), a redraw
+Windows never delivers is asked for again only a bounded number of times, and the restart hands
+over through the recovery folder (see "Restart on wgpu"). The re-check covers them.
 
 ## Setup
 
@@ -116,8 +116,11 @@ and a later launch with a third PDF, as a double-click on a file starts it, hand
 that window and ended (exit code 0).
 
 With the build as merged, the same fault restarts about 3 seconds after the first failure instead
-of 67 ms, and the saved documents come from the restart's list instead of the command line. That
-build has not been measured on the server in this document.
+of 67 ms, and the saved documents come from the restart's list instead of the command line.
+Measured with that code (`7d51e90d6`), the fault set off by the session locking or disconnecting:
+the restart was asked for 3.6 seconds after the first failure, the new process started on wgpu
+right after, and once the session was back it showed the saved document again and offered the
+edited one for recovery. Details in "Re-check of the code as merged".
 
 Every launch, also one that only hands its files over, moves `mpdf.log` to `mpdf.1.log` before it
 knows whether it will show a window, so the running window goes on writing to the renamed file.
@@ -395,3 +398,50 @@ Two things this turned up, neither from the CPU painter (both happen on wgpu too
 | Idle, minimised, disconnected, locked: 0 frames, < 1 % | met (0.03 to 0.08 %) |
 | 10,000 generated sequences: no mismatch | met |
 | Soak 8 h: `flat: true`, no `the window was not redrawn`, no crash | accepted: resources flat over 24 cycles and 22 disconnects, pictures identical from cycle 2 to 24, no failed present, no crash; `flat: false` only from cycle 1's window size (a saved 64×64 window size from earlier checks, a separate window bug) |
+
+## Re-check of the code as merged
+
+Build `7d51e90d6` of `feat/cpu-painter`, release, not portable, on the same server, 2026-12-05,
+with the same harness and method as "Measurement, fuzzing and soak", shorter.
+
+**Scrolling.** Loopback `mstsc`, one warm-up run discarded, then three rounds alternating with
+`8778c3b16` in the same session:
+
+| Build | Scroll CPU (% of a core), median (runs) | Output FPS | Painter p95 ms | Input to present p95 ms |
+|---|---|---|---|---|
+| `7d51e90d6` | 20.3 (25.0, 20.3, 18.8) | 24.5 (24.2–25.1) | 2.7 (2.6–3.0) | 29.9 (28.8–32.5) |
+| `8778c3b16`, same session | 21.8 (21.9, 18.8, 21.8) | 24.6 (24.5–25.3) | 2.7 (2.4–2.8) | 29.1 (26.8–30.5) |
+
+Against `8778c3b16`'s measurement above (19.5 %, 25.1 frames a second, 2.45 ms, 31.9 ms) that is
+4 % more CPU, 2 % fewer frames, a painter p95 0.25 ms higher and a lower input to present p95: no
+regression beyond the spread of the runs. Both builds stayed just under 25 frames a second in this
+session. One zoom run each (Ctrl held around the notches) did the same work on both builds:
+`7d51e90d6` 124 % of a core at 18.9 frames a second, `8778c3b16` 109 % at 17.5.
+
+**Idle, minimised, disconnected and locked**, measured as before: 15, 16, 31 and 62 ms of CPU in
+60 s, no frame drawn in any of them. As before, one small frame when the window lost the focus
+right after the disconnect and the lock.
+
+**Restart on wgpu.** `PDFCRAFT_SOFTWARE_FAULT=present-twice@25` with `saved.pdf` and `edited.pdf`
+open, a page of the second rotated, then the session locked (in one run) or disconnected (in
+another) at 32 s. The first failed present was the focus frame 0.1 s (lock) or 0.5 s (disconnect)
+after the change. The restart was asked for 3.6 s after it in both runs, the app was ready 30 ms
+later, and the new process started on wgpu at once. Once the session was back, the new window had
+`saved.pdf` open and asked whether to restore `edited.pdf`; restored, it was the edited document
+with its unsaved change. Each run logged the failure once (`the window was not redrawn`, the
+injected fault) and `restarting on wgpu` once; the new process logged no failure.
+
+**Several sessions.** Started in two Remote Desktop sessions at the same time, mPDF chose the CPU
+painter in both. One of the sessions was moved to the console: the running window logged `session
+became local` 1.3 s later, a second window started there chose wgpu, and the move back logged
+`session became remote`. Minimised and restored three times, the window drew nothing while
+minimised and came back from its kept pixels each time, with identical pictures.
+
+**Soak, 90 minutes.** 9 cycles of 10 minutes, FreeRDP only, disconnected for 60 s every 8 minutes
+(9 disconnects; cycles 2 to 9 each took their pictures after a reconnect). Every cycle complete;
+the pictures of cycles 2 to 9 are identical to cycle 1's, pixel for pixel, all 1920×1009. GDI 19
+and USER 16 throughout, handles 295 from the end of the warm-up to the end, no `the window was not
+redrawn`, no crash. Private memory went up and down between 116 and 124 MiB after the 20-minute
+warm-up, with its lows level. `soak-summary --warmup-minutes 20` says `flat: false` for one
+reason: over 70 minutes that up and down fits a growth of 2.1 MiB an hour, just above the limit of
+2 that is meant for the 8-hour soak; the 8-hour soak of `8778c3b16` above came to 1.5 MiB an hour.
