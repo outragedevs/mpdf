@@ -146,6 +146,10 @@ impl WindowState {
             return;
         };
         if !minimized && now.normal_geometry.plausible() {
+            // eframe stores the window after applying the frame's viewport commands, so this can
+            // be newer than the last frame's observation: it is how the window is shown now.
+            self.shown = Some(Flags { maximized: now.maximized, fullscreen: now.fullscreen });
+            self.shown_normal = Some(now.normal_geometry);
             self.good = Some(text);
             return;
         }
@@ -375,6 +379,22 @@ mod tests {
         state.observe(&shown(false, false, egui::vec2(1320.0, 940.0)), 1.0);
         save(&mut store, &mut state, MINIMIZED, true);
         assert_eq!(store.get_string(WINDOW_KEY).as_deref(), Some(SHOWN));
+    }
+
+    /// Maximized or moved by a command in the frame before an autosave, then minimized before
+    /// another frame: the save is newer than what the frame saw.
+    #[test]
+    fn a_save_newer_than_the_last_frame_wins() {
+        let mut store = Store::default();
+        let mut state = WindowState::default();
+        state.observe(&shown(false, false, egui::vec2(1320.0, 940.0)), 1.0);
+        save(&mut store, &mut state, SHOWN_MAXIMIZED, false);
+        save(&mut store, &mut state, MINIMIZED, true);
+        assert_eq!(store.get_string(WINDOW_KEY).as_deref(), Some(SHOWN_MAXIMIZED));
+        let moved = SHOWN.replace("200.0", "300.0");
+        save(&mut store, &mut state, &moved, false);
+        save(&mut store, &mut state, MINIMIZED, true);
+        assert_eq!(store.get_string(WINDOW_KEY), Some(moved));
     }
 
     /// A disconnected session's tiny window says nothing about how the window was shown.
