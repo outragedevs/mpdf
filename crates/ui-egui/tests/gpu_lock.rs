@@ -1,4 +1,8 @@
-//! Every test that makes a wgpu device holds `crate::gpu()` for its whole run.
+//! Every test in `tests/it` that makes a wgpu device holds `crate::gpu()` for its whole run.
+//!
+//! This is its own test binary, so `cargo test` runs it, and stops on its failure, before the
+//! `it` binary whose tests it checks: an unlocked test there can kill that binary before any
+//! check inside it reports a name.
 //!
 //! On Linux without a GPU, wgpu runs on Mesa's lavapipe through the Vulkan loader. In debug
 //! builds wgpu names its objects (`vkSetDebugUtilsObjectNameEXT`), and the loader answers that
@@ -37,8 +41,10 @@ const RENDER_METHODS: [(&str, usize); 10] = [
 ];
 
 struct Function {
-    /// `support` for the shared helpers in `tests/it/support`, else the file's own path.
-    scope: String,
+    /// The file, relative to `tests/it`, for messages.
+    file: String,
+    /// Its module path in the test crate: `viewer`, `support`, `editing::helpers`.
+    module: Vec<String>,
     name: String,
     is_test: bool,
     renders: bool,
@@ -52,11 +58,12 @@ struct Function {
     locked: bool,
 }
 
-/// A function named in a body, by its last name; `support` when its path goes through it. Both
-/// calls and functions handed on as callbacks (`step_until(&mut h, ready)`) count.
+/// A function named in a body: the modules its path names (`crate`, `self` and `super` left out)
+/// and its name. Both calls and functions handed on as callbacks (`step_until(&mut h, ready)`)
+/// count.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct Call {
-    support: bool,
+    path: Vec<String>,
     name: String,
 }
 
@@ -80,6 +87,14 @@ impl<'ast> Visit<'ast> for Body {
 
     fn visit_expr_call(&mut self, call: &'ast syn::ExprCall) {
         self.lock_calls += usize::from(is_gpu_call(&syn::Expr::Call(call.clone())));
+        // `Harness::render(&mut h)`: the method called through its type, the receiver first.
+        if let syn::Expr::Path(path) = &*call.func
+            && let [.., ty, method] = path.path.segments.iter().collect::<Vec<_>>()[..]
+            && (ty.ident == "Harness" || ty.ident == "HarnessBuilder")
+            && RENDER_METHODS.iter().any(|(m, args)| method.ident == *m && call.args.len() == args + 1)
+        {
+            self.renders = true;
+        }
         syn::visit::visit_expr_call(self, call);
     }
 
@@ -87,8 +102,9 @@ impl<'ast> Visit<'ast> for Body {
         // `shot(…)`, `helpers::shot(…)`, `crate::support::shot(…)`, or `shot` handed on as a
         // callback; local variables resolve to no function and drop out.
         if let Some(name) = path.path.segments.last() {
-            let support = path.path.segments.iter().any(|s| s.ident == "support");
-            self.calls.insert(Call { support, name: name.ident.to_string() });
+            let modules = path.path.segments.iter().rev().skip(1).rev().map(|s| s.ident.to_string());
+            let path_modules = modules.filter(|m| !matches!(m.as_str(), "crate" | "self" | "super")).collect();
+            self.calls.insert(Call { path: path_modules, name: name.ident.to_string() });
             // `gpu()` and `flag.then(crate::gpu)` both name it.
             self.takes_lock |= name.ident == "gpu";
         }
@@ -120,16 +136,24 @@ impl<'ast> Visit<'ast> for Body {
 /// Every function in a file at any depth, in source order. A helper nested in a test is its own
 /// entry, and what it does also counts for the test around it.
 struct Functions {
-    scope: String,
+    file: String,
+    module: Vec<String>,
     found: Vec<Function>,
 }
 
 impl<'ast> Visit<'ast> for Functions {
+    fn visit_item_mod(&mut self, m: &'ast syn::ItemMod) {
+        self.module.push(m.ident.to_string());
+        syn::visit::visit_item_mod(self, m);
+        self.module.pop();
+    }
+
     fn visit_item_fn(&mut self, f: &'ast syn::ItemFn) {
         let mut body = Body::default();
         body.visit_block(&f.block);
         self.found.push(Function {
-            scope: self.scope.clone(),
+            file: self.file.clone(),
+            module: self.module.clone(),
             name: f.sig.ident.to_string(),
             is_test: f.attrs.iter().any(|a| a.path().is_ident("test")),
             renders: body.renders,
@@ -154,8 +178,9 @@ impl<'ast> Visit<'ast> for MentionsHarness {
 
 /// Whether `f` holds the lock for its whole run: its first statement (after `use` items) is
 /// `let _gpu = crate::gpu();` (or `gpu()`), bound to a name, and the guard is not used again
-/// (so not dropped, moved or handed anywhere) and stays in scope to the end. Anything before the guard may already have made a device (`Harness::builder().wgpu()`)
-/// or a harness that outlives it. Not enough: `let _ = gpu()` or `drop(gpu())`, which release it
+/// (so not dropped, moved or handed anywhere) and stays in scope to the end. Anything before the
+/// guard may already have made a device (`Harness::builder().wgpu()`) or a harness that outlives
+/// it. Not enough: `let _ = gpu()` or `drop(gpu())`, which release it
 /// at once; a guard inside an `if` or a loop; a guard taken only under a condition, which leaves
 /// every other way to a render unguarded; and a guard in a function whose signature names
 /// `Harness`, because that harness outlives it.
@@ -228,71 +253,91 @@ enum Kind {
     Missing,
     /// Renders, and it or a function it calls takes the lock, just not where it covers the device.
     Misplaced,
-    /// Holds the lock and calls a function that takes it again: the mutex is not reentrant, so
-    /// the test hangs.
+    /// Holds the lock and takes it again, itself or through a function it calls, or calls a
+    /// helper that does: the mutex is not reentrant, so the test hangs.
     Relock,
 }
 
-/// The tests in `files` (path in `tests/it`, source) that render without holding the lock. Calls
-/// resolve to a function of the same name in the caller's file, else in `support`.
+/// A function's module path in the test crate, from its file: `viewer.rs` is `viewer`,
+/// `support/mod.rs` is `support`, `main.rs` the root.
+fn file_module(file: &str) -> Vec<String> {
+    let mut parts: Vec<String> = file.trim_end_matches(".rs").split('/').map(str::to_owned).collect();
+    if parts.last().is_some_and(|p| p == "mod" || p == "main") {
+        parts.pop();
+    }
+    parts
+}
+
+/// The tests in `files` (path in `tests/it`, source) that don't hold the lock exactly once for
+/// their whole run. A plain name resolves to a function in the caller's module, else in its file
+/// (brought in by `use`), else in `support`; a path like `helpers::shot` or
+/// `crate::support::shot` to every function whose module path ends with the modules it names.
 fn unlocked(files: &[(String, String)]) -> syn::Result<Vec<Finding>> {
     let mut all = Vec::new();
     for (path, source) in files {
-        let scope = if path.starts_with("support/") { "support".to_owned() } else { path.clone() };
-        let mut functions = Functions { scope, found: Vec::new() };
+        let mut functions = Functions { file: path.clone(), module: file_module(path), found: Vec::new() };
         functions.visit_file(&syn::parse_file(source)?);
         all.extend(functions.found);
     }
-    let defined: BTreeSet<(String, String)> = all.iter().map(|f| (f.scope.clone(), f.name.clone())).collect();
-    let resolve = |from: &Function, call: &Call| -> Option<(String, String)> {
-        let local = (from.scope.clone(), call.name.clone());
-        let shared = ("support".to_owned(), call.name.clone());
-        if !call.support && defined.contains(&local) { Some(local) } else { defined.contains(&shared).then_some(shared) }
+    // Functions are numbered by their place in `all`.
+    let resolve = |from: &Function, call: &Call| -> Vec<usize> {
+        let named = |pick: &dyn Fn(&Function) -> bool| -> Vec<usize> {
+            all.iter().enumerate().filter(|(_, f)| f.name == call.name && pick(f)).map(|(i, _)| i).collect()
+        };
+        if call.path.is_empty() {
+            for pick in
+                [&(|f: &Function| f.module == from.module) as &dyn Fn(&Function) -> bool, &|f: &Function| f.file == from.file, &|f: &Function| {
+                    f.module.first().is_some_and(|m| m == "support")
+                }]
+            {
+                let found = named(pick);
+                if !found.is_empty() {
+                    return found;
+                }
+            }
+            Vec::new()
+        } else {
+            named(&|f: &Function| f.module.ends_with(&call.path))
+        }
     };
-    let key = |f: &Function| (f.scope.clone(), f.name.clone());
+    let callees = |i: usize| -> Vec<usize> {
+        let f = &all[i];
+        f.calls.iter().flat_map(|c| resolve(f, c)).filter(|&k| k != i).collect()
+    };
     // Functions that render and leave the lock to their caller, grown until nothing changes.
-    let mut needs: BTreeSet<(String, String)> = all.iter().filter(|f| !f.locked && f.renders).map(key).collect();
+    let mut needs: BTreeSet<usize> = (0..all.len()).filter(|&i| !all[i].locked && all[i].renders).collect();
     loop {
-        let more: Vec<(String, String)> = all
-            .iter()
-            .filter(|f| !f.locked && !needs.contains(&key(f)))
-            .filter(|f| f.calls.iter().filter_map(|c| resolve(f, c)).any(|k| k != key(f) && needs.contains(&k)))
-            .map(key)
-            .collect();
+        let more: Vec<usize> =
+            (0..all.len()).filter(|&i| !all[i].locked && !needs.contains(&i)).filter(|&i| callees(i).iter().any(|k| needs.contains(k))).collect();
         if more.is_empty() {
             break;
         }
         needs.extend(more);
     }
-    // Whether anything reached from `todo` calls `gpu()` at all.
-    let reaches_lock = |mut todo: Vec<(String, String)>| {
+    // Everything reached from `todo`, the start included.
+    let reach = |mut todo: Vec<usize>| {
         let mut seen = BTreeSet::new();
-        while let Some(k) = todo.pop() {
-            if !seen.insert(k.clone()) {
-                continue;
-            }
-            for f in all.iter().filter(|f| key(f) == k) {
-                if f.takes_lock {
-                    return true;
-                }
-                todo.extend(f.calls.iter().filter_map(|c| resolve(f, c)));
+        while let Some(i) = todo.pop() {
+            if seen.insert(i) {
+                todo.extend(callees(i));
             }
         }
-        false
+        seen
     };
-    let callees = |f: &Function| f.calls.iter().filter_map(|c| resolve(f, c)).filter(|k| *k != key(f)).collect::<Vec<_>>();
-    let mut out: Vec<Finding> = all
-        .iter()
-        .filter(|f| f.is_test)
-        .filter_map(|f| {
-            let kind = if needs.contains(&key(f)) {
-                if reaches_lock(vec![key(f)]) { Kind::Misplaced } else { Kind::Missing }
-            } else if f.locked && (f.lock_calls > 1 || reaches_lock(callees(f))) {
+    let reaches_lock = |todo: Vec<usize>| reach(todo).iter().any(|&i| all[i].takes_lock);
+    // Holds the lock and takes it again before letting go.
+    let relocks = |i: usize| all[i].locked && (all[i].lock_calls > 1 || reaches_lock(callees(i)));
+    let mut out: Vec<Finding> = (0..all.len())
+        .filter(|&i| all[i].is_test)
+        .filter_map(|i| {
+            let kind = if needs.contains(&i) {
+                if reaches_lock(vec![i]) { Kind::Misplaced } else { Kind::Missing }
+            } else if reach(vec![i]).into_iter().any(relocks) {
                 Kind::Relock
             } else {
                 return None;
             };
-            Some(Finding { file: f.scope.clone(), test: f.name.clone(), kind })
+            Some(Finding { file: all[i].file.clone(), test: all[i].name.clone(), kind })
         })
         .collect();
     out.dedup();
@@ -305,7 +350,7 @@ fn sources(root: &Path, dir: &Path, out: &mut Vec<(String, String)>) {
         let path = entry.unwrap().path();
         if path.is_dir() {
             sources(root, &path, out);
-        } else if path.extension().is_some_and(|e| e == "rs") && path.file_name().is_none_or(|n| n != "gpu_lock.rs") {
+        } else if path.extension().is_some_and(|e| e == "rs") {
             let relative = path.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/");
             out.push((relative, std::fs::read_to_string(&path).unwrap()));
         }
@@ -338,7 +383,7 @@ fn every_test_that_renders_holds_the_gpu_lock() {
     assert!(
         lines.is_empty(),
         "these tests don't hold the GPU lock exactly once for their whole run; without it they can crash the \
-         whole test binary in the Vulkan loader (see tests/it/gpu_lock.rs):\n{}",
+         whole test binary in the Vulkan loader (see tests/gpu_lock.rs):\n{}",
         lines.join("\n")
     );
 }
@@ -569,6 +614,32 @@ fn rendering_callback() {
     step_until(&mut h, screenshot_is_ready);
 }
 
+fn locks_then_calls_a_locker() {
+    let _gpu = crate::gpu();
+    locked_run(2);
+}
+
+#[test]
+fn helper_relocks() {
+    locks_then_calls_a_locker();
+}
+
+mod quiet {
+    pub fn shot(_h: &mut Harness<'static, App>) {}
+}
+
+#[test]
+fn same_name_in_another_module() {
+    let mut h = harness();
+    quiet::shot(&mut h);
+}
+
+#[test]
+fn render_through_its_type() {
+    let mut h = harness();
+    Harness::render(&mut h).unwrap();
+}
+
 #[test]
 fn only_a_comment_mentions_rendering() {
     // Do not call h.render() here, and no "wgpu()" either.
@@ -613,6 +684,8 @@ pub fn support_shot(h: &mut Harness<'static, App>) {
             "locks_twice_in_itself",
             "guard_moved_by_a_macro",
             "rendering_callback",
+            "helper_relocks",
+            "render_through_its_type",
         ]
     );
     // Where a lock exists but covers nothing, the fix is to move it: a second one would deadlock.
@@ -632,5 +705,5 @@ pub fn support_shot(h: &mut Harness<'static, App>) {
         ]
     );
     let relock: Vec<&str> = findings.iter().filter(|f| f.kind == Kind::Relock).map(|f| f.test.as_str()).collect();
-    assert_eq!(relock, ["locks_twice", "locks_twice_in_itself"]);
+    assert_eq!(relock, ["locks_twice", "locks_twice_in_itself", "helper_relocks"]);
 }
