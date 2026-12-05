@@ -363,6 +363,27 @@ impl Damage {
         }
     }
 
+    /// As [`add_covering`](Self::add_covering) for something that doesn't paint its pixels alike,
+    /// but of the region's content tiles under it nothing is noted yet: what floated over them
+    /// is noted afterwards for all of a mesh at once ([`add_floating`](Self::add_floating)), as
+    /// it carries no hash and the order doesn't matter.
+    pub(crate) fn add_window(&mut self, area: PixelRect, hash: u64) {
+        self.add_screen(area, hash, false);
+    }
+
+    /// Notes `area` (window pixels) as what floated over the region's content tiles under it, as
+    /// [`add_covering`](Self::add_covering) does for what doesn't paint its pixels alike.
+    pub(crate) fn add_floating(&mut self, area: PixelRect) {
+        let area = area.intersect(PixelRect::new(0, 0, self.width, self.height));
+        if let Some(grid) = self.region.as_mut() {
+            let region = grid.region;
+            let over = area.intersect(region.rect);
+            if !over.is_empty() {
+                grid.add(region.content_of(over), |tile| (None, region.content_of(over.intersect(region.screen_of(tile).intersect(region.rect)))));
+            }
+        }
+    }
+
     /// Whether `area` (window pixels) reaches into this frame's scroll region.
     pub(crate) fn over_region(&self, area: PixelRect) -> bool {
         self.region.as_ref().is_some_and(|grid| !area.intersect(grid.region.rect).is_empty())

@@ -8,7 +8,7 @@
 use egui::TextureId;
 use egui::epaint::Vertex;
 
-use super::damage::{ContentRect, Damage, ScrollRegion, mix};
+use super::damage::{ContentRect, Damage, ScrollRegion, area, mix};
 use super::raster::{Piece, PixelRect, Quad, SUBPIXEL, pieces, quantise};
 
 /// What every triangle of a mesh shares wherever it is drawn: its texture and the texture's
@@ -63,6 +63,7 @@ pub(crate) fn mark(damage: &mut Damage, mesh: &egui::Mesh, clip: PixelRect, scal
         return bounds;
     }
     let vertex = |index: &u32| mesh.vertices.get(usize::try_from(*index).ok()?);
+    let mut floating = Floating::default();
     for (path, [a, b, c], quad) in triangles(mesh) {
         let [Some(a), Some(b), Some(c)] = [vertex(a), vertex(b), vertex(c)] else { continue };
         let (x0, x1) = (a.pos.x.min(b.pos.x).min(c.pos.x) * scale, a.pos.x.max(b.pos.x).max(c.pos.x) * scale);
@@ -74,13 +75,69 @@ pub(crate) fn mark(damage: &mut Damage, mesh: &egui::Mesh, clip: PixelRect, scal
         }
         let hash = vertex_hash(vertex_hash(vertex_hash(mix(seed, path), a), b), c);
         // What a rectangle paints alike matters only over the scroll region; elsewhere it isn't
-        // worked out at all (most rectangles are glyphs outside it).
-        let uniform =
-            if damage.over_region(area) { quad.and_then(|quad| quad.uniform_cover(scale)).map(|cover| cover.intersect(clip)) } else { None };
-        damage.add_covering(area, hash, uniform);
+        // worked out at all (most rectangles are glyphs outside it). What floats over the
+        // region's content tiles without painting alike is noted for the whole mesh at once: the
+        // pixels of all such triangles, or a few more.
+        let over = damage.over_region(area);
+        match quad.filter(|_| over).and_then(|quad| quad.uniform_cover(scale)).map(|cover| cover.intersect(clip)) {
+            Some(cover) => damage.add_covering(area, hash, Some(cover)),
+            None => {
+                damage.add_window(area, hash);
+                if over {
+                    floating.add(area);
+                }
+            }
+        }
         bounds = bounds.union(area);
     }
+    for rect in floating.rects {
+        damage.add_floating(rect);
+    }
     bounds
+}
+
+/// Pixels to note as floating over the region's content tiles, gathered from a mesh's triangles
+/// into a few rectangles that hold them all: neighbours (a line of glyphs) become one, while the
+/// thin edges of a large shape stay apart, so few pixels are added.
+#[derive(Default)]
+struct Floating {
+    rects: Vec<PixelRect>,
+}
+
+impl Floating {
+    /// At most this many rectangles; past it the two whose union adds the fewest pixels merge.
+    const MOST: usize = 8;
+    /// Pixels a merge may add beyond the two rectangles' own: about a tile.
+    const SLACK: u64 = 4096;
+
+    fn add(&mut self, rect: PixelRect) {
+        if rect.is_empty() {
+            return;
+        }
+        let added = |a: PixelRect, b: PixelRect| area(a.union(b)).saturating_sub(area(a)).saturating_sub(area(b));
+        if let Some(near) = self.rects.iter_mut().find(|near| added(**near, rect) <= Self::SLACK) {
+            *near = near.union(rect);
+            return;
+        }
+        self.rects.push(rect);
+        if self.rects.len() > Self::MOST {
+            let mut best: Option<(u64, usize, usize)> = None;
+            for (i, a) in self.rects.iter().enumerate() {
+                for (j, b) in self.rects.iter().enumerate().skip(i + 1) {
+                    let cost = added(*a, *b);
+                    if best.is_none_or(|(least, ..)| cost < least) {
+                        best = Some((cost, i, j));
+                    }
+                }
+            }
+            if let Some((_, i, j)) = best {
+                let b = self.rects.swap_remove(j);
+                if let Some(a) = self.rects.get_mut(i) {
+                    *a = a.union(b);
+                }
+            }
+        }
+    }
 }
 
 /// Adds every triangle of `mesh`, content of `region` whose clip `clip` lies inside it, to the
@@ -237,6 +294,32 @@ mod tests {
         let rects = frame([36.3, 186.9], 80);
         assert!(covers(&rects, PixelRect::new(0, 240, 400, 300)), "the page that landed a pixel off: {rects:?}");
         assert!(!covers(&rects, PixelRect::new(0, 0, 400, 170)), "the page that moved with the scroll: {rects:?}");
+    }
+
+    #[test]
+    fn floating_pixels_hold_every_triangle_in_few_rectangles_without_joining_far_edges() {
+        let mut floating = Floating::default();
+        // A line of glyphs, then the four thin edges of a large frame.
+        let glyphs: Vec<PixelRect> = (0..20).map(|i| PixelRect::new(10 + i * 9, 10, 18 + i * 9, 22)).collect();
+        let edges =
+            [PixelRect::new(0, 0, 1000, 2), PixelRect::new(0, 0, 2, 800), PixelRect::new(998, 0, 1000, 800), PixelRect::new(0, 798, 1000, 800)];
+        for rect in glyphs.iter().chain(&edges) {
+            floating.add(*rect);
+        }
+        for rect in glyphs.iter().chain(&edges) {
+            assert!(floating.rects.iter().any(|held| held.intersect(*rect) == *rect), "{rect:?} is held by {:?}", floating.rects);
+        }
+        assert!(floating.rects.len() <= Floating::MOST);
+        let total: u64 = floating.rects.iter().map(|rect| area(*rect)).sum();
+        assert!(total < 20_000, "the frame's inside is not added: {:?}", floating.rects);
+        // However many far apart, never more than `MOST`, and all of them held.
+        let mut floating = Floating::default();
+        let apart: Vec<PixelRect> = (0..50).map(|i| PixelRect::new(i * 300, i * 300, i * 300 + 4, i * 300 + 4)).collect();
+        for rect in &apart {
+            floating.add(*rect);
+        }
+        assert!(floating.rects.len() <= Floating::MOST);
+        assert!(apart.iter().all(|rect| floating.rects.iter().any(|held| held.intersect(*rect) == *rect)));
     }
 
     #[test]
