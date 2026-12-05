@@ -1,25 +1,29 @@
 //! The page view's scroll region, told to the desktop app's CPU painter.
 //!
 //! While the CPU painter draws the window, the page view says each pass where its pages scroll on
-//! screen and how far they are scrolled, in whole device pixels. Between two frames the painter
-//! can then move the pixels already drawn by the difference and paint only what scrolled in,
-//! instead of painting the whole region again.
+//! screen and how far, in whole device pixels. Between two frames the painter can then move the
+//! pixels already drawn by the difference and paint only what scrolled in, instead of painting
+//! the whole region again.
 //!
-//! The offset is exact because, with the CPU painter, the page view keeps its scroll offset on
-//! whole device pixels ([`snap`]): what egui draws and what is reported never differ by a
-//! fraction of a pixel. Nothing is published with another renderer, or while more than one page
-//! view is on screen (split view): the painter then repaints as before.
+//! The scroll offset itself is left exactly as egui and the page view keep it, fractions
+//! included, so slow motion (auto-scroll, a glide's tail, a touch pan) and egui's own momentum
+//! move as with any other renderer. egui already places the scrolled content on the nearest
+//! device pixel each pass ([`snap`]); what is published is measured from where the content was
+//! actually placed ([`drawn`]), so it is exact by construction. Nothing is published with another
+//! renderer, while more than one page view is on screen (split view), or when the content did
+//! not land on a whole pixel: the painter then repaints as before.
 
 /// Where the pages scroll on screen and how far, as published in one pass.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ScrollShift {
     /// The page view's scroll region on screen, in points (the scroll bars float over it).
     pub viewport: egui::Rect,
-    /// How far the content is scrolled, in device pixels: right and down are positive. egui
-    /// places the content on the pixel nearest to `viewport.min` minus this offset; `viewport`
-    /// itself need not start on a whole pixel (134 points at 1.25 pixels per point are 167.5
-    /// pixels), but the content's pixel phase against it stays the same from frame to frame, so
-    /// two frames' offsets differ by exactly how far the pixels moved.
+    /// How far the content is scrolled, in device pixels: right and down are positive. The
+    /// region's origin in pixels is `(viewport.min * pixels_per_point).round()` per axis, with
+    /// `f32::round` (halves away from zero); `viewport` need not start on a whole pixel (134
+    /// points at 1.25 pixels per point are 167.5 pixels, so the origin is pixel 168). A pixel at
+    /// screen pixel `p` shows content pixel `p - origin + offset_px`. Two frames' offsets differ
+    /// by exactly how far the content moved.
     pub offset_px: [i32; 2],
 }
 
@@ -72,8 +76,9 @@ pub fn take(ctx: &egui::Context) -> Option<ScrollShift> {
     }
 }
 
-/// `offset` points moved to the nearest whole device pixel at `pixels_per_point`. A scale that
-/// isn't a positive finite number leaves the offset as it is.
+/// `offset` points moved to the nearest whole device pixel at `pixels_per_point`, halves away
+/// from zero: how egui places a scroll area's content. A scale that isn't a positive finite number
+/// leaves the offset as it is.
 pub fn snap(offset: f32, pixels_per_point: f32) -> f32 {
     if !(pixels_per_point.is_finite() && pixels_per_point > 0.0) {
         return offset;
@@ -81,10 +86,30 @@ pub fn snap(offset: f32, pixels_per_point: f32) -> f32 {
     (offset * pixels_per_point).round() / pixels_per_point
 }
 
-/// `points` in whole device pixels, rounded; out-of-range values saturate.
-pub(crate) fn to_pixels(points: egui::Vec2, pixels_per_point: f32) -> [i32; 2] {
-    // `as` saturates on overflow and maps NaN to zero, so this can't fail.
-    [(points.x * pixels_per_point).round() as i32, (points.y * pixels_per_point).round() as i32]
+/// How far from a whole device pixel content may start and still count as on one. egui rounds the
+/// content's position to a pixel and then to 1/32 point, which can leave it a few hundredths of a
+/// pixel off at scales like 1.25.
+const ON_PIXEL: f32 = 1.0 / 16.0;
+
+/// The shift for content placed at `content_origin` (points) inside `viewport` (points) at
+/// `pixels_per_point`, or `None` when the content doesn't start on a whole device pixel (the
+/// painter can't move pixels by a fraction) or the numbers are out of range.
+pub(crate) fn drawn(viewport: egui::Rect, content_origin: egui::Pos2, pixels_per_point: f32) -> Option<ScrollShift> {
+    if !(pixels_per_point.is_finite() && pixels_per_point > 0.0) {
+        return None;
+    }
+    let axis = |region: f32, content: f32| -> Option<i32> {
+        let exact = content * pixels_per_point;
+        let content_px = exact.round();
+        if !exact.is_finite() || (exact - content_px).abs() > ON_PIXEL {
+            return None;
+        }
+        let offset = (region * pixels_per_point).round() - content_px;
+        // Only offsets an `i32` holds exactly; anything bigger is no real window.
+        (offset.is_finite() && offset.abs() < 1.0e9).then_some(offset as i32)
+    };
+    let offset_px = [axis(viewport.min.x, content_origin.x)?, axis(viewport.min.y, content_origin.y)?];
+    Some(ScrollShift { viewport, offset_px })
 }
 
 #[cfg(test)]
@@ -134,6 +159,31 @@ mod tests {
         for ppp in [0.0, -1.0, f32::NAN, f32::INFINITY] {
             assert_eq!(snap(10.3, ppp), 10.3, "{ppp}");
         }
-        assert_eq!(to_pixels(egui::vec2(f32::NAN, 1e30), 1.0), [0, i32::MAX]);
+    }
+
+    fn region() -> egui::Rect {
+        egui::Rect::from_min_size(egui::pos2(0.0, 134.0), egui::vec2(800.0, 600.0))
+    }
+
+    #[test]
+    fn the_offset_is_measured_from_where_the_content_was_placed() {
+        // The region starts at pixel 167.5, counted as 168; the content at pixel 103.
+        let s = drawn(region(), egui::pos2(0.0, 103.0 / 1.25), 1.25).expect("on a pixel");
+        assert_eq!(s.offset_px, [0, 65]);
+        assert_eq!(s.viewport, region());
+        // egui's 1/32-point rounding after the pixel rounding still counts as on the pixel.
+        let s = drawn(region(), egui::pos2(0.0, (103.0f32 / 1.25 * 32.0).round() / 32.0), 1.25).expect("on a pixel");
+        assert_eq!(s.offset_px, [0, 65]);
+    }
+
+    #[test]
+    fn content_off_the_pixel_grid_publishes_nothing() {
+        // Half a pixel off (what a rubber band or an unrounded position would draw).
+        assert_eq!(drawn(region(), egui::pos2(0.0, 103.5 / 1.25), 1.25), None);
+        assert_eq!(drawn(region(), egui::pos2(0.3, 82.4), 1.25), None);
+        for ppp in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+            assert_eq!(drawn(region(), egui::pos2(0.0, 80.0), ppp), None, "{ppp}");
+        }
+        assert_eq!(drawn(region(), egui::pos2(0.0, 1.0e30), 1.0), None);
     }
 }

@@ -2728,19 +2728,11 @@ struct ScrollGeometry<'a> {
     avail: Rect,
     middle_gesture: bool,
     hand: bool,
-    /// Pixels per point while the CPU painter draws the window: the offset is then kept on whole
-    /// device pixels ([`crate::scroll_shift`]).
-    snap: Option<f32>,
-}
-
-/// `offset` points on a whole device pixel when `snap` says so, otherwise as it is.
-fn snapped(offset: f32, snap: Option<f32>) -> f32 {
-    snap.map_or(offset, |ppp| crate::scroll_shift::snap(offset, ppp))
 }
 
 /// The page view's scroll area, with the offset this frame's jumps, drags and zoom anchor ask for.
 fn page_scroll_area(ui: &egui::Ui, view: &mut DocView, geometry: &ScrollGeometry<'_>) -> egui::ScrollArea {
-    let ScrollGeometry { rects, y_shift, content_w, content_h, avail, middle_gesture, hand, snap } = *geometry;
+    let ScrollGeometry { rects, y_shift, content_w, content_h, avail, middle_gesture, hand } = *geometry;
     let mut scroll = egui::ScrollArea::both().auto_shrink([false, false]).scroll_source(egui::scroll_area::ScrollSource {
         drag: if middle_gesture {
             egui::scroll_area::DragScroll::Never
@@ -2767,24 +2759,6 @@ fn page_scroll_area(ui: &egui::Ui, view: &mut DocView, geometry: &ScrollGeometry
     // where an earlier session left another document.
     if !std::mem::replace(&mut view.shown, true) {
         scroll = scroll.scroll_offset(Vec2::ZERO);
-    } else if let Some(ppp) = snap {
-        // With the CPU painter the offset stays on whole device pixels, so the painter can move
-        // what it drew by whole pixels (`scroll_shift`). The wheel, a scroll-bar drag and egui's
-        // own scrolling leave it anywhere: it moves to the nearest pixel before the pages are
-        // laid out, never past the end. Only an axis that is off the grid is set, as setting one
-        // stops egui's motion on it.
-        let max = vec2((content_w - avail.width()).max(0.0), (content_h - avail.height()).max(0.0));
-        let to_grid = |v: f32, max: f32| {
-            let s = crate::scroll_shift::snap(v, ppp);
-            if s > max { (max * ppp).floor() / ppp } else { s }
-        };
-        let (x, y) = (to_grid(view.last_scroll.x, max.x), to_grid(view.last_scroll.y, max.y));
-        if x != view.last_scroll.x {
-            scroll = scroll.horizontal_scroll_offset(x);
-        }
-        if y != view.last_scroll.y {
-            scroll = scroll.vertical_scroll_offset(y);
-        }
     }
     // The Hand tool pans here, before the pages are laid out, so the page moves with the pointer
     // in the frame the pointer moves (#924). Scrolling by the drag from inside the area moved the
@@ -2806,17 +2780,15 @@ fn page_scroll_area(ui: &egui::Ui, view: &mut DocView, geometry: &ScrollGeometry
         // Within the content, as egui keeps it: past an end the page would show there for a
         // frame and spring back. `max` is never NaN or below zero, so the clamp can't panic.
         let max = vec2((content_w - avail.width()).max(0.0), (content_h - avail.height()).max(0.0));
-        let to = (view.last_scroll - moved).clamp(Vec2::ZERO, max);
-        scroll = scroll.scroll_offset(vec2(snapped(to.x, snap), snapped(to.y, snap)));
+        scroll = scroll.scroll_offset((view.last_scroll - moved).clamp(Vec2::ZERO, max));
     }
     if let Some(v) = view.sync_scroll.take() {
-        scroll = scroll.scroll_offset(vec2(snapped(v.x, snap), snapped(v.y, snap)));
+        scroll = scroll.scroll_offset(v);
     }
     if let Some((page, fx, fy, rel)) = view.zoom_anchor.take() {
         let r = rects[page.min(rects.len() - 1)];
         let point = pos2(r.left() + fx * r.width(), r.top() - y_shift + fy * r.height());
-        let to = anchored_scroll(point, rel, vec2(content_w, content_h), avail.size());
-        scroll = scroll.scroll_offset(vec2(snapped(to.x, snap), snapped(to.y, snap)));
+        scroll = scroll.scroll_offset(anchored_scroll(point, rel, vec2(content_w, content_h), avail.size()));
     } else if let Some((page, frac)) = view.goto.take() {
         let side = view.goto_side.take();
         let page = page.min(rects.len() - 1);
@@ -2825,7 +2797,7 @@ fn page_scroll_area(ui: &egui::Ui, view: &mut DocView, geometry: &ScrollGeometry
         // too high for a frame and then hopped into place. (`avail` is the viewport, as the
         // scroll bars float.)
         let max_y = (content_h - avail.height()).max(0.0);
-        scroll = scroll.vertical_scroll_offset(snapped((r.top() - y_shift - view.page_gap() + frac * r.height()).max(0.0).min(max_y), snap));
+        scroll = scroll.vertical_scroll_offset((r.top() - y_shift - view.page_gap() + frac * r.height()).max(0.0).min(max_y));
         // Horizontally too, as Acrobat does (#2665): beside a much wider page the others sit off
         // to one side. A page already shown whole, or one filling the window's width, keeps the
         // scroll, so paging through a zoomed-in document stays on the same column. Otherwise a
@@ -2857,7 +2829,7 @@ fn page_scroll_area(ui: &egui::Ui, view: &mut DocView, geometry: &ScrollGeometry
             _ => x.clamp(left, right - w),
         };
         if (target - x).abs() > 0.5 {
-            scroll = scroll.horizontal_scroll_offset(snapped(target.clamp(0.0, (content_w - w).max(0.0)), snap));
+            scroll = scroll.horizontal_scroll_offset(target.clamp(0.0, (content_w - w).max(0.0)));
         }
     }
     scroll
@@ -3235,16 +3207,16 @@ fn hold_sharp_renders(ui: &egui::Ui, view: &mut DocView, scale: f32) -> bool {
 /// A destination's position (bookmarks, links) refines `goto`: its point at the window's top-left,
 /// or the centre of a /FitR rectangle at the window's centre.
 fn refine_goto_point(mut scroll: egui::ScrollArea, view: &mut DocView, geometry: &ScrollGeometry<'_>) -> egui::ScrollArea {
-    let ScrollGeometry { rects, y_shift, content_w, content_h, avail, snap, .. } = *geometry;
+    let ScrollGeometry { rects, y_shift, content_w, content_h, avail, .. } = *geometry;
     if let Some((page, fx, fy, rel)) = view.goto_point.take() {
         let r = rects[page.min(rects.len() - 1)];
         // Within the content, so an unreachable point never shows a frame scrolled past the end.
         let (max_x, max_y) = ((content_w - avail.width()).max(0.0), (content_h - avail.height()).max(0.0));
         if let Some(fx) = fx {
-            scroll = scroll.horizontal_scroll_offset(snapped((r.left() + fx * r.width() - rel.x).clamp(0.0, max_x), snap));
+            scroll = scroll.horizontal_scroll_offset((r.left() + fx * r.width() - rel.x).clamp(0.0, max_x));
         }
         if let Some(fy) = fy {
-            scroll = scroll.vertical_scroll_offset(snapped((r.top() - y_shift + fy * r.height() - rel.y).clamp(0.0, max_y), snap));
+            scroll = scroll.vertical_scroll_offset((r.top() - y_shift + fy * r.height() - rel.y).clamp(0.0, max_y));
         }
     }
     scroll
@@ -3413,14 +3385,12 @@ pub fn document_area(app: &mut PdfCraftApp, index: usize, ui: &mut egui::Ui) {
     let (y_shift, content_h) =
         vertical_placement(view.continuous, &rects, &visible_pages, avail.height(), view.margin(), ui.ctx().pixels_per_point());
 
-    let ppp = ui.ctx().pixels_per_point();
-    let cpu_painter = app.effects.renderer == Some(crate::effects::Renderer::Software);
-    let snap = cpu_painter.then_some(ppp);
     let mut scroll = page_scroll_area(
         ui,
         view,
-        &ScrollGeometry { rects: &rects, y_shift, content_w, content_h, avail, middle_gesture, hand: app.quick_tool == QuickTool::Hand, snap },
+        &ScrollGeometry { rects: &rects, y_shift, content_w, content_h, avail, middle_gesture, hand: app.quick_tool == QuickTool::Hand },
     );
+    let ppp = ui.ctx().pixels_per_point();
     let scale = view.render_scale(ppp);
     let tag = scale_tag(scale);
     // Hold sharp re-renders while the zoom is still moving: a new scale every frame would
@@ -3478,7 +3448,7 @@ pub fn document_area(app: &mut PdfCraftApp, index: usize, ui: &mut egui::Ui) {
     }
     view.move_background.prepare(ui.ctx(), doc, &view.content, scale);
 
-    scroll = refine_goto_point(scroll, view, &ScrollGeometry { rects: &rects, y_shift, content_w, content_h, avail, middle_gesture, hand, snap });
+    scroll = refine_goto_point(scroll, view, &ScrollGeometry { rects: &rects, y_shift, content_w, content_h, avail, middle_gesture, hand });
     let selection_wheel = view.selection_drag && navigation_enabled && unobstructed && !single_paging && ui.rect_contains_pointer(avail);
     let prepare_tab_order = (preparing && view.prepare.show_tab_numbers).then(|| crate::forms_ui::tab_order(&form, info));
     let env = PageEnv {
@@ -3554,20 +3524,21 @@ pub fn document_area(app: &mut PdfCraftApp, index: usize, ui: &mut egui::Ui) {
         can_paste_image,
     };
     let mut page_out = PageOut::default();
-    // The offset the pages are laid out at this pass (egui moves it again only after drawing).
-    let mut drawn_offset = None;
+    // Where the content starts on screen this pass: egui puts it on the nearest device pixel.
+    let mut content_origin = None;
     // Keyed by the view, not the document: with one document in both panes of split view, shared
     // ids gave the main pane's clicks on the page to the second pane's widgets.
     let out = page_scroll(ui, scroll, egui::Id::unique(("page-view-scope", view.view_key())), page_edge_shadows, |ui, viewport| {
-        drawn_offset = Some(viewport.min.to_vec2());
+        content_origin = Some(ui.max_rect().min);
         draw_pages(ui, viewport, view, &env, &mut page_out, &mut app.signature_preview)
     });
-    // The CPU painter is told where the pages scroll and how far, in the pixels it drew them at.
-    // A second page view on screen this pass (split view) withdraws it (`scroll_shift::publish`).
-    if cpu_painter && let Some(offset) = drawn_offset {
-        let viewport = out.inner_rect.intersect(ui.clip_rect());
-        let offset_px = crate::scroll_shift::to_pixels(offset, ppp);
-        crate::scroll_shift::publish(ui.ctx(), crate::scroll_shift::ScrollShift { viewport, offset_px });
+    // The CPU painter is told where the pages scroll and how far, in the pixels they were drawn
+    // at. A second page view on screen this pass (split view) withdraws it
+    // (`scroll_shift::publish`).
+    if app.effects.renderer == Some(crate::effects::Renderer::Software)
+        && let Some(shift) = content_origin.and_then(|origin| crate::scroll_shift::drawn(out.inner_rect.intersect(ui.clip_rect()), origin, ppp))
+    {
+        crate::scroll_shift::publish(ui.ctx(), shift);
     }
     let PageOut {
         canvas_action,
