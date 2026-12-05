@@ -213,6 +213,12 @@ impl Session {
         self.docs.iter().any(|d| d.dirty && d.generation != d.snapshot_generation)
     }
 
+    /// Whether document `id` has unsaved changes no snapshot holds yet: [`Self::has_pending_autosave`]
+    /// for one document.
+    pub fn autosave_due(&self, id: DocId) -> bool {
+        self.docs.iter().any(|d| d.id == id && d.dirty && d.generation != d.snapshot_generation)
+    }
+
     /// Documents with unsaved changes made since the last call: their current working file,
     /// for crash recovery. Encrypted documents stay encrypted in the snapshot.
     pub fn autosave_snapshots(&mut self) -> Vec<RecoverySnapshot> {

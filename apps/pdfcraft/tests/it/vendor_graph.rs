@@ -73,3 +73,23 @@ fn renderer_and_security_vendors_remain() {
         assert!(manifest.contains(&format!("path = \"{vendor}\"")), "{vendor} must stay a path patch");
     }
 }
+
+/// The software renderer's window surface is the vendored, patched softbuffer (vendor/README.md):
+/// the root manifest patches crates.io's softbuffer with the local copy, `Cargo.lock` resolves it
+/// to that path (a path package has no `source`), and the copy keeps upstream's licence files.
+#[test]
+fn softbuffer_is_the_vendored_copy() {
+    let manifest = std::fs::read_to_string(root().join("Cargo.toml")).unwrap();
+    assert!(manifest.contains("softbuffer = { path = \"vendor/softbuffer\" }"));
+    let readme = std::fs::read_to_string(root().join("vendor/README.md")).unwrap();
+    assert!(readme.contains("| softbuffer | 0.4.8 | MIT OR Apache-2.0 |"));
+    for f in ["LICENSE-MIT", "LICENSE-APACHE"] {
+        assert!(root().join("vendor/softbuffer").join(f).exists());
+    }
+    let package = locked("softbuffer");
+    assert!(package.lines().any(|line| line.trim() == "version = \"0.4.8\""), "softbuffer must resolve to 0.4.8: {package}");
+    assert!(
+        !package.lines().any(|line| line.trim().starts_with("source = ")),
+        "softbuffer must resolve to vendor/softbuffer, not a registry or git source: {package}"
+    );
+}

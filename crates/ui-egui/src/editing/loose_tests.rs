@@ -797,3 +797,39 @@ fn undoing_in_an_editor_brings_back_no_password() {
         assert!(!text.contains("hunter"), "{text}");
     }
 }
+
+/// A restart after the window was lost keeps documents, not this text: it is refused while there
+/// is any, set aside or a comment being written, and the text stays.
+#[test]
+fn a_restart_is_refused_over_text_that_is_in_no_document() {
+    let ctx = egui::Context::default();
+    for (comment, autosave) in [(false, false), (true, false), (false, true)] {
+        let (mut app, _) = split();
+        app.unsplit();
+        let dir = std::env::temp_dir().join(format!("pdfcraft-loose-restart-{}-{comment}-{autosave}", std::process::id()));
+        if autosave {
+            app.enable_recovery(crate::RecoveryStore::new(&dir));
+        } else {
+            app.restart_store = Some(crate::RecoveryStore::new(&dir));
+        }
+        if comment {
+            app.views[0].comments.composer = Some(note("half a note"));
+        } else {
+            strand(&mut app.views[0].stranded, "the only copy");
+        }
+        crate::restart::request(&ctx, "test");
+        app.answer_restart(&ctx);
+        assert!(!crate::restart::ready(&ctx), "comment {comment}: no restart");
+        let why = crate::restart::refused(&ctx).unwrap_or_default();
+        assert!(why.contains("form.pdf"), "comment {comment}: names the document: {why}");
+        assert!(app.has_loose_texts(), "comment {comment}: the text stays");
+        assert!(!app.allow_quit, "comment {comment}: the window stays");
+        // form.pdf is in no file but has no unsaved change: the restart writes no snapshot of it,
+        // and the refusal leaves none behind. Counted on disk: `list` leaves out a running
+        // instance's snapshots.
+        let snapshots =
+            std::fs::read_dir(&dir).map(|d| d.flatten().filter(|e| e.path().extension().is_some_and(|x| x == "pdf")).count()).unwrap_or(0);
+        assert_eq!(snapshots, 0, "comment {comment}, autosave {autosave}: no snapshot stays behind");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

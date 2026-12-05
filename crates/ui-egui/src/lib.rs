@@ -142,6 +142,7 @@ use platform::open_worker;
 pub use platform::perf;
 use platform::pickers;
 pub use platform::portable;
+pub use platform::restart;
 pub use platform::ui_scale;
 pub use platform::window_controls;
 #[cfg(test)]
@@ -566,6 +567,11 @@ pub struct PdfCraftApp {
     pub pending_overwrite: Option<editing::PendingOverwrite>,
     /// Save to this path instead of asking (tests and automation).
     pub save_override: Option<String>,
+    /// Where a restart keeps unsaved changes while autosave is off (tests and embedders); unset,
+    /// the default recovery folder, which the next start reads (`platform::restart`). The app
+    /// itself autosaves whenever that folder exists, so it never sets this.
+    #[doc(hidden)]
+    pub restart_store: Option<RecoveryStore>,
     /// Document Properties ▸ Description fields being edited: (document, Title/Author/Subject/Keywords).
     pub props_draft: Option<(DocId, [String; 4])>,
     /// Attachment description being edited: (document, name-tree key, description).

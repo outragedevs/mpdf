@@ -1,0 +1,289 @@
+//! A frame built on the last one is the frame drawn whole, pixel for pixel.
+//!
+//! Generated sequences of what happens to a window (resizes down to nothing, scale changes,
+//! scrolling, a menu, a tooltip, typing, a blinking caret, a stray paint request, an edited image)
+//! drive two composers: one keeps its buffer from frame to frame, as the painter does, and one
+//! starts afresh for every frame with the same textures. After every frame the kept buffer and a
+//! "screen" that only ever receives what a frame presents must both equal the fresh drawing.
+
+use egui::TexturesDelta;
+use proptest::collection::vec;
+use proptest::prelude::*;
+
+use super::tests::scene::{FrameData, Scene, Step};
+use super::{Composed, Composer};
+use crate::soft::raster::PixelRect;
+
+/// What the system leaves where it lost the window's picture.
+const LOST: u32 = 0xDEAD_BEEF;
+
+/// One window, its painter's buffer and what the screen shows of it.
+struct Run {
+    scene: Scene,
+    /// The composer that builds every frame on the last one.
+    incremental: Composer,
+    /// Its buffer, as the system keeps it between frames.
+    buffer: Vec<u32>,
+    /// What the window shows: only what a frame presents reaches it.
+    screen: Vec<u32>,
+    /// Whether `buffer` still holds the last frame (not after a resize).
+    kept: bool,
+    /// Every texture change taken in so far, in order, for the fresh composers.
+    history: Vec<TexturesDelta>,
+    /// The state of the garbage a new buffer starts with.
+    noise: u32,
+}
+
+/// What one frame gave.
+struct Frame {
+    composed: Composed,
+    /// The kept buffer after the frame.
+    buffer: Vec<u32>,
+    /// The screen after the frame.
+    screen: Vec<u32>,
+    /// The same frame drawn whole by a fresh composer into a zeroed buffer.
+    full: Vec<u32>,
+    width: usize,
+}
+
+impl Run {
+    fn new(reduced_effects: bool) -> Self {
+        let mut scene = Scene::new(320, 200);
+        scene.focused = true;
+        scene.reduced_effects = reduced_effects;
+        let mut run = Self {
+            scene,
+            incremental: Composer::default(),
+            buffer: Vec::new(),
+            screen: Vec::new(),
+            kept: false,
+            history: Vec::new(),
+            noise: 0x1234_5678,
+        };
+        run.reallocate();
+        run
+    }
+
+    /// A new buffer and a new screen for the scene's size, both full of garbage, as after a resize.
+    fn reallocate(&mut self) {
+        let len = (self.scene.size.0 as usize) * (self.scene.size.1 as usize);
+        self.buffer = self.garbage(len);
+        self.screen = self.garbage(len);
+        self.kept = false;
+    }
+
+    fn garbage(&mut self, len: usize) -> Vec<u32> {
+        (0..len)
+            .map(|_| {
+                // xorshift32: anything but a picture.
+                self.noise ^= self.noise << 13;
+                self.noise ^= self.noise >> 17;
+                self.noise ^= self.noise << 5;
+                self.noise
+            })
+            .collect()
+    }
+
+    /// Lets `step` happen to the window and composes the frame that follows, if the window has pixels.
+    fn step(&mut self, step: &Step) -> Option<Frame> {
+        match step {
+            Step::Resize(..) => {
+                let frame = self.scene.step(step);
+                self.reallocate();
+                return frame.map(|frame| self.frame(frame));
+            }
+            Step::Expose(rect) => {
+                // A stray paint request: the system lost what the window showed there.
+                let (width, height) = (self.scene.size.0 as i32, self.scene.size.1 as i32);
+                let lost = rect.intersect(PixelRect::new(0, 0, width, height));
+                for y in lost.y0..lost.y1.max(lost.y0) {
+                    for x in lost.x0..lost.x1.max(lost.x0) {
+                        if let Some(pixel) = self.screen.get_mut((y * width + x) as usize) {
+                            *pixel = LOST;
+                        }
+                    }
+                }
+                self.incremental.expose(*rect);
+            }
+            _ => {}
+        }
+        self.scene.step(step).map(|frame| self.frame(frame))
+    }
+
+    fn frame(&mut self, mut frame: FrameData) -> Frame {
+        let delta = frame.textures.clone();
+        let composed = frame.compose(&mut self.incremental, &mut self.buffer, self.kept);
+        self.kept = true;
+        let width = frame.size.0;
+        if let Some(rect) = composed.present {
+            for y in rect.y0 as usize..rect.y1 as usize {
+                let row = y * width + rect.x0 as usize..y * width + rect.x1 as usize;
+                self.screen[row.clone()].copy_from_slice(&self.buffer[row]);
+            }
+        }
+
+        let mut fresh = Composer::default();
+        for earlier in &self.history {
+            fresh.take_in(&mut earlier.clone(), |_| ());
+        }
+        frame.textures = delta.clone();
+        let mut full = frame.buffer();
+        frame.compose(&mut fresh, &mut full, true);
+        self.history.push(delta);
+        Frame { composed, buffer: self.buffer.clone(), screen: self.screen.clone(), full, width }
+    }
+}
+
+impl Drop for Run {
+    /// The history's copies were taken in by composers; egui checks that no change is dropped unseen.
+    fn drop(&mut self) {
+        for delta in &mut self.history {
+            delta.clear();
+        }
+    }
+}
+
+/// The first pixel where `got` differs from `want`: (x, y, got, want).
+fn first_difference(got: &[u32], want: &[u32], width: usize) -> Option<(usize, usize, u32, u32)> {
+    if got.len() != want.len() {
+        return Some((usize::MAX, usize::MAX, got.len() as u32, want.len() as u32));
+    }
+    got.iter().zip(want).position(|(a, b)| a != b).map(|at| (at % width.max(1), at / width.max(1), got[at], want[at]))
+}
+
+/// Runs `steps` from a fresh window and fails at the first frame whose kept buffer or screen is
+/// not the full repaint. Returns every frame's result.
+fn check(steps: &[Step], reduced_effects: bool) -> Result<Vec<Option<Composed>>, String> {
+    let mut run = Run::new(reduced_effects);
+    let mut composed = Vec::new();
+    for (at, step) in steps.iter().enumerate() {
+        let Some(frame) = run.step(step) else {
+            composed.push(None);
+            continue;
+        };
+        if let Some(diff) = first_difference(&frame.buffer, &frame.full, frame.width) {
+            return Err(format!(
+                "buffer after step {at} {step:?} (reduced effects {reduced_effects}): (x, y, got, want) {diff:x?}, {:?}",
+                frame.composed
+            ));
+        }
+        if let Some(diff) = first_difference(&frame.screen, &frame.full, frame.width) {
+            return Err(format!(
+                "screen after step {at} {step:?} (reduced effects {reduced_effects}): (x, y, got, want) {diff:x?}, {:?}",
+                frame.composed
+            ));
+        }
+        composed.push(Some(frame.composed));
+    }
+    Ok(composed)
+}
+
+/// One side of a window, weighted towards nothing and a single pixel.
+fn side(max: u32) -> impl Strategy<Value = u32> {
+    prop_oneof![1 => Just(0_u32), 1 => Just(1_u32), 4 => 2..=max]
+}
+
+fn step() -> impl Strategy<Value = Step> {
+    prop_oneof![
+        2 => (side(400), side(300)).prop_map(|(width, height)| Step::Resize(width, height)),
+        1 => prop::sample::select(vec![1.0_f32, 1.25, 1.5, 2.0]).prop_map(Step::Scale),
+        2 => (-60.0_f32..60.0).prop_map(Step::Scroll),
+        1 => Just(Step::ToggleMenu),
+        2 => (0.0_f32..400.0, 0.0_f32..300.0).prop_map(|(x, y)| Step::Hover(x, y)),
+        1 => Just(Step::HoverButton),
+        2 => prop::sample::select(vec!['a', 'm', 'Z', ' ', '7', 'ä', '€']).prop_map(Step::Type),
+        3 => (0_u32..1500).prop_map(Step::Tick),
+        2 => (0_i32..400, 0_i32..300, 1_i32..200, 1_i32..150).prop_map(|(x, y, w, h)| Step::Expose(PixelRect::new(x, y, x + w, y + h))),
+        1 => Just(Step::TextureEdit),
+        1 => Just(Step::Nothing),
+    ]
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 256, ..ProptestConfig::default() })] // PROPTEST_CASES raises it
+    #[test]
+    fn an_incrementally_built_frame_is_the_full_repaint_bit_for_bit(steps in vec(step(), 1..40)) {
+        for reduced_effects in [true, false] {
+            if let Err(message) = check(&steps, reduced_effects) {
+                prop_assert!(false, "{}", message);
+            }
+        }
+    }
+}
+
+fn whole(width: i32, height: i32) -> Option<PixelRect> {
+    Some(PixelRect::new(0, 0, width, height))
+}
+
+#[test]
+fn a_window_shrunk_to_nothing_and_back_is_painted_whole() {
+    let steps = [Step::Resize(0, 0), Step::Resize(1, 1), Step::Resize(0, 0), Step::Resize(320, 200)];
+    for reduced_effects in [true, false] {
+        let composed = check(&steps, reduced_effects).unwrap_or_else(|message| panic!("{message}"));
+        assert_eq!(composed[0], None, "a window without pixels is not drawn");
+        assert_eq!(composed[1].as_ref().map(|c| c.present), Some(whole(1, 1)));
+        assert_eq!(composed[2], None);
+        assert_eq!(composed[3].as_ref().map(|c| c.present), Some(whole(320, 200)), "the reallocated buffer is drawn whole");
+    }
+}
+
+#[test]
+fn a_stray_paint_request_is_answered_from_the_kept_buffer() {
+    let rect = PixelRect::new(30, 40, 90, 70);
+    let steps = [Step::Nothing, Step::Nothing, Step::Expose(rect), Step::Nothing];
+    let composed = check(&steps, true).unwrap_or_else(|message| panic!("{message}"));
+    let Some(Some(answer)) = composed.get(2) else { panic!("the window has pixels") };
+    assert_eq!(answer.redrawn, Vec::new(), "nothing changed, so nothing is drawn");
+    assert_eq!(answer.present, Some(rect), "the lost part is presented from the kept buffer");
+}
+
+#[test]
+fn a_scale_change_repaints_everything() {
+    let steps = [Step::Scale(1.0), Step::Scale(1.25)];
+    for reduced_effects in [true, false] {
+        let composed = check(&steps, reduced_effects).unwrap_or_else(|message| panic!("{message}"));
+        assert_eq!(composed[1].as_ref().map(|c| c.present), Some(whole(320, 200)));
+    }
+}
+
+/// Every kind of step the property test generates changes the picture, so the test covers what
+/// it claims to: the menu, typing, scrolling, an edited image, a tooltip and the caret's blink.
+#[test]
+fn every_generated_kind_of_step_changes_the_picture() {
+    let redraws = |reduced_effects: bool, steps: &[Step]| {
+        let mut run = Run::new(reduced_effects);
+        run.step(&Step::Nothing);
+        run.step(&Step::Nothing);
+        let mut last = None;
+        for step in steps {
+            last = run.step(step).map(|frame| !frame.composed.redrawn.is_empty());
+        }
+        last
+    };
+    for step in [Step::ToggleMenu, Step::Type('a'), Step::Scroll(30.0), Step::TextureEdit, Step::Scale(2.0), Step::Resize(200, 100)] {
+        assert_eq!(redraws(true, core::slice::from_ref(&step)), Some(true), "{step:?}");
+    }
+    assert_eq!(redraws(true, &[Step::Nothing]), Some(false), "a frame where nothing happened");
+    assert_eq!(redraws(true, &[Step::Tick(600)]), Some(false), "with reduced effects the caret does not blink");
+    assert_eq!(redraws(false, &[Step::Tick(600)]), Some(true), "the caret blinks");
+
+    // The tooltip goes through the same check as everything else: hovering the button, waiting
+    // until the hover has settled and the tooltip shows.
+    let mut layout = Scene::new(320, 200);
+    // Nothing composes this pass, so its texture changes are let go on purpose.
+    layout.run(Vec::new()).textures.clear();
+    let Some(button) = layout.button else { panic!("the scene shows a button") };
+    let steps = [Step::Nothing, Step::HoverButton, Step::Nothing, Step::Nothing, Step::Tick(1500)];
+    for reduced_effects in [true, false] {
+        let composed = check(&steps, reduced_effects).unwrap_or_else(|message| panic!("{message}"));
+        if reduced_effects {
+            let Some(Some(before)) = composed.get(3) else { panic!("the window has pixels") };
+            assert_eq!(before.redrawn, Vec::new(), "the hovered button has settled");
+        }
+        let Some(Some(tooltip)) = composed.get(4) else { panic!("the window has pixels") };
+        assert!(
+            tooltip.redrawn.iter().any(|rect| rect.y1 as f32 > button.max.y + 8.0),
+            "the tooltip shows below the button (reduced effects {reduced_effects}): {tooltip:?}"
+        );
+    }
+}

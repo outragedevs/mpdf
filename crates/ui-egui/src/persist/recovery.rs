@@ -23,7 +23,7 @@
 use std::fs::{File, TryLockError};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use crate::PdfCraftApp;
 
@@ -59,18 +59,34 @@ pub struct RecoveryStore {
 }
 
 /// An open, exclusively locked `instance-<pid>-<n>.lock` in the folder, released and removed
-/// with the last clone of its store.
+/// with the last clone of its store, or earlier by [`RecoveryStore::release`].
 #[derive(Debug)]
 struct InstanceLock {
     name: String,
     path: PathBuf,
-    file: File,
+    /// `None` once released.
+    file: Mutex<Option<File>>,
+}
+
+impl InstanceLock {
+    fn held(&self) -> bool {
+        self.file.lock().unwrap_or_else(PoisonError::into_inner).is_some()
+    }
+
+    fn release(&self) {
+        // Taking the file out can't leave it half-released, so a poisoned lock is still usable.
+        let file = self.file.lock().unwrap_or_else(PoisonError::into_inner).take();
+        if let Some(file) = file {
+            let _ = file.unlock();
+            drop(file);
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
 }
 
 impl Drop for InstanceLock {
     fn drop(&mut self) {
-        let _ = self.file.unlock();
-        let _ = std::fs::remove_file(&self.path);
+        self.release();
     }
 }
 
@@ -118,7 +134,7 @@ impl RecoveryStore {
                 Err(TryLockError::Error(e)) => Err(e),
             });
             match locked {
-                Ok(file) => Some(InstanceLock { name, path, file }),
+                Ok(file) => Some(InstanceLock { name, path, file: Mutex::new(Some(file)) }),
                 Err(e) => {
                     let _ = std::fs::remove_file(&path);
                     log::warn!("recovery folder {} can't be claimed: {e}", self.dir.display());
@@ -128,8 +144,22 @@ impl RecoveryStore {
         });
     }
 
+    /// Let the folder go while this instance still runs, keeping every snapshot: a second
+    /// instance then offers them as a crash's leftovers. For a restart, whose next process
+    /// recovers what this one leaves unsaved. Snapshots written after this name no instance.
+    /// A store never claimed can't claim afterwards.
+    pub fn release(&self) {
+        match self.lock.get() {
+            Some(Some(lock)) => lock.release(),
+            Some(None) => {}
+            None => {
+                let _ = self.lock.set(None);
+            }
+        }
+    }
+
     fn own_lock(&self) -> Option<&InstanceLock> {
-        self.lock.get().and_then(Option::as_ref)
+        self.lock.get().and_then(Option::as_ref).filter(|l| l.held())
     }
 
     /// The name of this instance's lock file, for the snapshots it writes.
@@ -295,6 +325,74 @@ impl RecoveryStore {
     }
 }
 
+/// How the lists of saved documents to open after a restart are named in the recovery folder: this
+/// prefix, an identifier of the restart, and [`RESTART_FILES_END`]. Each restart writes its own,
+/// and the process it starts is told which, so two windows restarting at once, or another launch
+/// meanwhile, never take or overwrite another's.
+const RESTART_FILES_START: &str = "open-after-restart-";
+const RESTART_FILES_END: &str = ".list";
+
+/// The most a list may hold: a JSON list of paths, far shorter for any real set of tabs; anything
+/// longer is not one of ours.
+const MAX_RESTART_FILES_BYTES: u64 = 1 << 20;
+
+/// Whether `name` is one [`RecoveryStore::write_restart_files`] could have given: a plain file name
+/// in the recovery folder, so a name from the command line never reads or removes another file.
+fn is_restart_list_name(name: &str) -> bool {
+    name.strip_prefix(RESTART_FILES_START)
+        .and_then(|rest| rest.strip_suffix(RESTART_FILES_END))
+        .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+}
+
+impl RecoveryStore {
+    /// Write down `paths`, the saved documents open when the window was lost, for the process the
+    /// restart starts to open ([`Self::take_restart_files`]), and give the list's name, which that
+    /// process is told. Best effort: a failure costs reopening them by hand, never work. An empty
+    /// list writes nothing and gives no name.
+    pub fn write_restart_files(&self, paths: &[String]) -> std::io::Result<Option<String>> {
+        if paths.is_empty() {
+            return Ok(None);
+        }
+        self.create_dir()?;
+        let id = format!("{}-{}-{}", now_secs(), std::process::id(), CLAIMS.fetch_add(1, Ordering::Relaxed));
+        let name = format!("{RESTART_FILES_START}{id}{RESTART_FILES_END}");
+        let json = serde_json::to_vec(paths).map_err(std::io::Error::other)?;
+        crate::editing::write_atomically(&self.dir.join(&name).to_string_lossy(), &json)?;
+        Ok(Some(name))
+    }
+
+    /// The paths [`Self::write_restart_files`] wrote down under `name`, once: the list is removed
+    /// as it is read. Only a name it could have given is used, and only a regular file of at most
+    /// [`MAX_RESTART_FILES_BYTES`] is read, as for the sidecars; anything else gives nothing.
+    pub fn take_restart_files(&self, name: &str) -> Vec<String> {
+        use std::io::Read;
+        if !is_restart_list_name(name) {
+            log::warn!("not a list of files to open after a restart: {name}");
+            return Vec::new();
+        }
+        let path = self.dir.join(name);
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            log::warn!("the files to open after the restart are not listed in {}", path.display());
+            return Vec::new();
+        };
+        let read = (|| {
+            if !meta.is_file() || meta.len() > MAX_RESTART_FILES_BYTES {
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "not a list this app wrote"));
+            }
+            let mut bytes = Vec::new();
+            File::open(&path)?.take(MAX_RESTART_FILES_BYTES).read_to_end(&mut bytes)?;
+            serde_json::from_slice::<Vec<String>>(&bytes).map_err(std::io::Error::other)
+        })();
+        if meta.is_file() {
+            let _ = std::fs::remove_file(&path);
+        }
+        read.unwrap_or_else(|e| {
+            log::warn!("the files to open after a restart couldn't be read: {e}");
+            Vec::new()
+        })
+    }
+}
+
 /// The most a sidecar may hold. One PdfCraft writes is a name, a path and a few fields, well under
 /// this; anything longer is not one of ours (#3923).
 const MAX_META_BYTES: u64 = 64 * 1024;
@@ -329,6 +427,12 @@ impl PdfCraftApp {
     /// Write snapshots of documents changed since the last autosave (called periodically).
     pub fn autosave_now(&mut self) {
         let Some(store) = self.recovery.clone() else { return };
+        self.autosave_into(&store);
+    }
+
+    /// [`Self::autosave_now`] into `store`. A snapshot that could not be written leaves its
+    /// document due ([`pdfcraft_engine::Session::autosave_due`]).
+    pub(crate) fn autosave_into(&mut self, store: &RecoveryStore) {
         for snap in self.session.autosave_snapshots() {
             let key = self.recovery_keys.entry(snap.doc).or_insert_with(|| format!("{}-{}-{}", now_secs(), std::process::id(), snap.doc.0)).clone();
             let meta =
@@ -340,6 +444,14 @@ impl PdfCraftApp {
                 self.session.autosave_failed(snap.doc);
             }
         }
+    }
+
+    /// The saved documents the restart that started this process left to open, in the list named
+    /// `name` ([`RecoveryStore::take_restart_files`]), from the recovery folder this app autosaves
+    /// into; empty without one. The caller opens them as it opens any file, so one that is gone
+    /// gives the usual message.
+    pub fn take_restart_files(&self, name: &str) -> Vec<String> {
+        self.recovery.as_ref().map(|store| store.take_restart_files(name)).unwrap_or_default()
     }
 
     /// Drop a document's recovery entry (it was saved, discarded or closed).
@@ -528,6 +640,27 @@ mod idle_tests {
         });
         let distinct: std::collections::HashSet<&PathBuf> = dirs.iter().collect();
         assert_eq!(distinct.len(), 200);
+    }
+
+    /// Releasing lets another instance offer this one's snapshots while it still runs, keeps the
+    /// snapshots, and doesn't claim again.
+    #[test]
+    fn a_released_store_keeps_its_snapshots_for_the_next_instance() {
+        let dir = TestDir::new();
+        let store = RecoveryStore::new(dir.path());
+        store.claim();
+        let meta = RecoveryMeta { key: "k".into(), name: "a.pdf".into(), path: None, saved_at: 0, encrypted: false, instance: store.instance() };
+        store.write(&meta, b"%PDF-1.7").unwrap();
+        assert!(RecoveryStore::new(dir.path()).list().is_empty(), "held by a live instance");
+        store.release();
+        assert_eq!(store.instance(), None);
+        assert_eq!(RecoveryStore::new(dir.path()).list().len(), 1, "offered once let go");
+        store.claim();
+        assert_eq!(store.instance(), None, "not claimed again");
+        let unclaimed = RecoveryStore::new(dir.path());
+        unclaimed.release();
+        unclaimed.claim();
+        assert_eq!(unclaimed.instance(), None, "a released store never claims");
     }
 
     fn frame(app: &mut PdfCraftApp, ctx: &egui::Context, now: std::time::Instant) -> Duration {
@@ -737,5 +870,93 @@ mod sidecar_tests {
         // A sidecar of ordinary size is still read.
         store.write(&RecoveryMeta { name: "work.pdf".into(), ..meta.clone() }, b"%PDF-1.7\n").unwrap();
         assert_eq!(store.list()[0].path, meta.path);
+    }
+}
+
+#[cfg(test)]
+mod restart_files_tests {
+    use super::idle_tests::TestDir;
+    use super::*;
+
+    /// The paths written for a restart are read once, in order, under the name given.
+    #[test]
+    fn the_files_to_open_after_a_restart_are_taken_once() {
+        let dir = TestDir::new();
+        let store = RecoveryStore::new(dir.path().join("recovery"));
+        let paths = vec![r"C:\Docs\Angebot „A“.pdf".to_string(), "/tmp/gone.pdf".to_string()];
+        let name = store.write_restart_files(&paths).unwrap().expect("a list");
+        assert!(store.list().is_empty(), "not taken for a snapshot");
+        assert_eq!(store.take_restart_files(&name), paths);
+        assert!(store.take_restart_files(&name).is_empty(), "taken once");
+        assert_eq!(store.write_restart_files(&[]).unwrap(), None, "an empty list writes nothing");
+    }
+
+    /// Two restarts at once write two lists; each process takes its own.
+    #[test]
+    fn each_restart_has_a_list_of_its_own() {
+        let dir = TestDir::new();
+        let store = RecoveryStore::new(dir.path().join("recovery"));
+        let first = store.write_restart_files(&["a.pdf".to_string()]).unwrap().expect("a list");
+        let second = store.write_restart_files(&["b.pdf".to_string()]).unwrap().expect("a list");
+        assert_ne!(first, second);
+        assert_eq!(store.take_restart_files(&second), ["b.pdf"]);
+        assert_eq!(store.take_restart_files(&first), ["a.pdf"]);
+    }
+
+    /// A list that isn't one this app wrote gives nothing, and a name that isn't one it gives
+    /// reads and removes nothing, inside the recovery folder or out of it.
+    #[test]
+    fn a_foreign_restart_list_gives_nothing() {
+        let dir = TestDir::new();
+        let store = RecoveryStore::new(dir.path().join("recovery"));
+        std::fs::create_dir_all(store.dir()).unwrap();
+        let name = "open-after-restart-1-2-3.list";
+        std::fs::write(store.dir().join(name), b"not json").unwrap();
+        assert!(store.take_restart_files(name).is_empty());
+        assert!(!store.dir().join(name).exists(), "removed");
+        std::fs::create_dir(store.dir().join(name)).unwrap();
+        assert!(store.take_restart_files(name).is_empty(), "a folder is not read");
+        assert!(store.dir().join(name).is_dir(), "nor removed");
+        std::fs::write(dir.path().join("open-after-restart-x.list"), br#"["/etc/passwd"]"#).unwrap();
+        std::fs::write(store.dir().join("k.json"), br#"["a.pdf"]"#).unwrap();
+        for name in ["../open-after-restart-x.list", "k.json", "open-after-restart-.list", "open-after-restart-a/b.list"] {
+            assert!(store.take_restart_files(name).is_empty(), "{name}");
+        }
+        assert!(dir.path().join("open-after-restart-x.list").exists() && store.dir().join("k.json").exists(), "nothing removed");
+    }
+}
+
+#[cfg(test)]
+mod restart_password_tests {
+    use super::idle_tests::TestDir;
+    use super::*;
+
+    /// A restart snapshots a form with unsaved changes, also while autosave is off, without the
+    /// value typed into its Password field (#3926, #3944).
+    #[test]
+    fn a_restart_snapshot_holds_no_password_value() {
+        let dir = TestDir::new();
+        let store = RecoveryStore::new(dir.path().join("recovery"));
+        let mut app = PdfCraftApp::new();
+        app.restart_store = Some(store.clone());
+        let xfa = pdfcraft_xfa::fixtures::shell(&pdfcraft_xfa::fixtures::fields_template(""));
+        app.open_bytes("form.pdf", None, xfa).unwrap();
+        let id = app.views[0].id;
+        let pin = app.session.get(id).unwrap().form.iter().find(|f| f.name.contains("pin")).unwrap().name.clone();
+        app.session
+            .apply(id, pdfcraft_engine::Edit::SetFieldValue { name: pin, value: pdfcraft_engine::FieldValue::Text("hunter2".into()) })
+            .unwrap();
+        assert!(app.session.get(id).unwrap().dirty);
+        let leaks = |bytes: &[u8]| bytes.windows(7).any(|w| w == b"hunter2");
+        assert!(leaks(&app.session.get(id).unwrap().bytes), "the open document keeps the value");
+
+        let ctx = egui::Context::default();
+        crate::restart::request(&ctx, "test");
+        app.answer_restart(&ctx);
+
+        assert!(crate::restart::ready(&ctx));
+        let offered = store.list();
+        assert_eq!(offered.len(), 1, "the unsaved form is kept");
+        assert!(!leaks(&store.read(&offered[0].key).unwrap()), "no password value in the snapshot");
     }
 }

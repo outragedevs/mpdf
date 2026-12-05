@@ -6,6 +6,9 @@ pub(super) struct Arguments {
     pub files: Vec<String>,
     pub options: Vec<(String, String)>,
     pub control_file: Option<String>,
+    /// `--restart-files <name>`: the list of saved documents a restart on wgpu left to open
+    /// (`relaunch_command`).
+    pub restart_files: Option<String>,
     pub create_images: bool,
     /// `--combine`: the files go to the Combine files tab.
     pub combine: bool,
@@ -34,6 +37,7 @@ impl Arguments {
                     break;
                 }
                 "--control" => parsed.control_file = args.next(),
+                "--restart-files" => parsed.restart_files = args.next(),
                 "--create-images" => parsed.create_images = true,
                 // File Explorer's "Combine files in PdfCraft" (#585): the files go to the Combine
                 // files tab, of the running PdfCraft when there is one.

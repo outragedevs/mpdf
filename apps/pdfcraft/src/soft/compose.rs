@@ -1,0 +1,253 @@
+//! Draws egui's output into a pixel buffer and decides what of it to present, without a window.
+//!
+//! The buffer is the window's pixels as the system keeps them between frames. A frame draws the
+//! rectangles [`Damage`] found changed and names one rectangle that holds them all
+//! ([`present_bounds`]): the part of the buffer to hand to the window. Handing it over is the
+//! platform's painter's job; everything up to it lives here, so it runs, and is tested, anywhere.
+
+use std::collections::HashMap;
+
+use egui::epaint::{ClippedPrimitive, ClippedShape, ImageData, Primitive};
+use egui::{TextureId, TexturesDelta};
+
+use super::damage::{Damage, ScrollRegion, area, mix, present_bounds};
+use super::marks::{mark, mesh_seed};
+use super::raster::{MeshJob, PixelRect, Target, Texture, draw_mesh, pack};
+use super::stats::Painted;
+
+/// What one frame draws.
+pub(crate) struct FrameInput<'a> {
+    /// egui's tessellated output.
+    pub primitives: &'a [ClippedPrimitive],
+    /// Pixels per point.
+    pub scale: f32,
+    /// The colour behind everything.
+    pub clear: egui::Color32,
+    /// The part of the window whose pixels moved since the last frame. Not used yet: every
+    /// frame is drawn as if nothing had moved.
+    #[cfg_attr(windows, expect(dead_code, reason = "the composer doesn't move pixels yet; every frame is drawn as if nothing moved"))]
+    pub scroll: Option<ScrollRegion>,
+}
+
+/// What a frame drew, and what of it is to be shown.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct Composed {
+    /// The rectangles drawn again, which don't overlap. Empty when nothing changed.
+    pub redrawn: Vec<PixelRect>,
+    /// The one rectangle to hand to the window; `None` leaves the window's picture as it is.
+    pub present: Option<PixelRect>,
+    pub painted: Painted,
+}
+
+struct Stored {
+    texture: Texture,
+    /// Changes whenever the pixels do, so what is drawn with the texture is redrawn.
+    version: u64,
+}
+
+/// One mesh of a frame, with what the two passes over it share.
+struct Item<'a> {
+    mesh: &'a egui::Mesh,
+    /// The mesh's clip rectangle, in pixels.
+    clip: PixelRect,
+    /// The pixels the mesh may touch.
+    bounds: PixelRect,
+}
+
+pub(crate) struct Composer {
+    /// The size of the last frame drawn.
+    size: (usize, usize),
+    textures: HashMap<TextureId, Stored>,
+    versions: u64,
+    damage: Damage,
+    /// A paint callback was skipped and said so in the log.
+    warned_callback: bool,
+    /// Pixels the system says lost their picture since the last frame, to be presented again.
+    exposed: Option<PixelRect>,
+    /// What the last frame took from `exposed`. Kept until the next frame, so a frame whose
+    /// present failed does not lose it.
+    taken: Option<PixelRect>,
+    /// egui's comparison of a frame's shapes with the last painted frame's, so a frame that looks
+    /// the same is neither tessellated nor painted.
+    tracker: egui::epaint::DamageTracker,
+    /// What the buffer holds is not to be relied on until a frame is drawn whole.
+    invalidated: bool,
+}
+
+impl Default for Composer {
+    fn default() -> Self {
+        Self {
+            size: (0, 0),
+            textures: HashMap::new(),
+            versions: 0,
+            damage: Damage::default(),
+            warned_callback: false,
+            exposed: None,
+            taken: None,
+            tracker: egui::epaint::DamageTracker::default(),
+            invalidated: true,
+        }
+    }
+}
+
+impl Composer {
+    /// Takes in a frame's texture changes around `draw`: the new and changed textures before it,
+    /// the freed ones after it (the frame's meshes may still show them). The changes are taken in
+    /// whatever `draw` does, also when it draws nothing: egui checks that none is dropped unseen.
+    pub(crate) fn take_in<R>(&mut self, delta: &mut TexturesDelta, draw: impl FnOnce(&mut Self) -> R) -> R {
+        self.set_textures(delta);
+        let result = draw(self);
+        for id in &delta.free {
+            self.textures.remove(id);
+        }
+        delta.clear();
+        result
+    }
+
+    /// Whether `shapes` look the same as the last frame's, by egui's [`DamageTracker`]
+    /// (`textures` are the changes to be taken in before they are drawn, `feathering` how far the
+    /// tessellator paints beyond an edge, in pixels). Remembers them for the next frame.
+    ///
+    /// [`DamageTracker`]: egui::epaint::DamageTracker
+    pub(crate) fn unchanged(&mut self, shapes: &[ClippedShape], pixels_per_point: f32, textures: &TexturesDelta, feathering: f32) -> bool {
+        self.tracker.set_feathering(feathering);
+        self.tracker.update(shapes, pixels_per_point, textures) == egui::epaint::Damage::None
+    }
+
+    /// The window was resized, uncovered or restored, or a frame wasn't presented: what the buffer
+    /// holds is not to be relied on, and the next frame is drawn and presented whole. What the
+    /// last frame took of the exposed area is asked for again, in case it never reached the window.
+    pub(crate) fn invalidate(&mut self) {
+        self.damage.invalidate();
+        self.tracker.reset();
+        self.invalidated = true;
+        if let Some(taken) = self.taken.take() {
+            self.expose(taken);
+        }
+    }
+
+    /// Presenting the last frame's `present` failed: the window may show anything, so the next
+    /// frame is drawn whole, and what it should have shown again is still owed.
+    pub(crate) fn present_failed(&mut self) {
+        self.invalidate();
+    }
+
+    /// The system lost what the window showed in `rect` (it was uncovered, or the Remote Desktop
+    /// session reconnected) and asked for it again. The buffer still holds those pixels, so the
+    /// next frame presents them even if nothing in them changed; otherwise that part would stay
+    /// blank until something there moved.
+    pub(crate) fn expose(&mut self, rect: PixelRect) {
+        self.exposed = Some(self.exposed.map_or(rect, |earlier| earlier.union(rect)));
+    }
+
+    /// Whether part of the window was asked for again since the last frame.
+    pub(crate) fn has_exposed(&self) -> bool {
+        self.exposed.is_some()
+    }
+
+    /// Whether the buffer can't be kept from the last frame: it was invalidated, or the window's
+    /// size (`width`, `height`) is not the one last drawn. A window without pixels keeps it.
+    pub(crate) fn needs_whole(&self, size: (u32, u32)) -> bool {
+        let (width, height) = (usize::try_from(size.0).unwrap_or(usize::MAX), usize::try_from(size.1).unwrap_or(usize::MAX));
+        self.invalidated || (width > 0 && height > 0 && (width, height) != self.size)
+    }
+
+    /// Draws `frame` into `target`, `size` (width, height) pixels in rows, and says what to
+    /// present. `kept` is whether `target` still holds the last frame drawn; a buffer the system
+    /// did not keep is drawn whole. A window without pixels, or a target that is not `size`, is
+    /// not drawn into at all.
+    pub(crate) fn compose(&mut self, target: &mut [u32], size: (usize, usize), kept: bool, frame: &FrameInput<'_>) -> Composed {
+        let (width, height) = size;
+        if width == 0 || height == 0 || width.checked_mul(height) != Some(target.len()) {
+            return Composed::default();
+        }
+        if !kept || size != self.size {
+            self.damage.invalidate();
+        }
+        self.size = size;
+        let window = PixelRect::new(0, 0, i32::try_from(width).unwrap_or(i32::MAX), i32::try_from(height).unwrap_or(i32::MAX));
+        let clear = pack(frame.clear) | 0xFF00_0000;
+        let scale = frame.scale;
+
+        // First pass: what does each tile of the window show?
+        self.damage.begin(width, height, mix(u64::from(clear), u64::from(scale.to_bits())));
+        let mut items: Vec<Item<'_>> = Vec::with_capacity(frame.primitives.len());
+        for primitive in frame.primitives {
+            let mesh = match &primitive.primitive {
+                Primitive::Mesh(mesh) => mesh,
+                Primitive::Callback(_) => {
+                    if !core::mem::replace(&mut self.warned_callback, true) {
+                        log::warn!("a paint callback was skipped: the software renderer has no GPU to run it on");
+                    }
+                    continue;
+                }
+            };
+            let clip = PixelRect::from_points(primitive.clip_rect, scale).intersect(window);
+            let version = self.textures.get(&mesh.texture_id).map_or(0, |stored| stored.version);
+            let seed = mesh_seed(mesh.texture_id, version, clip);
+            let bounds = mark(&mut self.damage, mesh, clip, scale, seed);
+            items.push(Item { mesh, clip, bounds });
+        }
+        let redrawn = self.damage.finish();
+
+        // Second pass: draw the tiles that differ from the last frame.
+        let mut target = Target { pixels: target, width, height };
+        let mut pixels = 0_u64;
+        for rect in &redrawn {
+            target.fill(*rect, clear);
+            pixels = pixels.saturating_add(area(*rect));
+            for item in &items {
+                if item.bounds.intersect(*rect).is_empty() {
+                    continue;
+                }
+                let Some(stored) = self.textures.get(&item.mesh.texture_id) else { continue };
+                draw_mesh(&mut target, &MeshJob { mesh: item.mesh, texture: &stored.texture, clip: item.clip.intersect(*rect), scale });
+            }
+        }
+
+        // One rectangle, or nothing: the window then keeps its picture.
+        self.taken = self.exposed.take();
+        let present = present_bounds(&redrawn, self.taken, window);
+        self.invalidated = false;
+        Composed { painted: Painted { pixels, presented: present.map_or(0, area), shifted: 0 }, redrawn, present }
+    }
+
+    fn set_textures(&mut self, delta: &TexturesDelta) {
+        for (id, updates) in &delta.set {
+            for update in updates {
+                let ImageData::Color(image) = &update.image;
+                self.versions += 1;
+                let version = self.versions;
+                match (update.pos, self.textures.get_mut(id)) {
+                    (Some(pos), Some(stored)) => {
+                        stored.texture.patch(pos, image);
+                        stored.texture.options = update.options;
+                        stored.version = version;
+                    }
+                    // A patch of a texture that was never set whole has nothing to patch.
+                    (Some(_), None) => log::debug!("a partial update of the unknown texture {id:?} was dropped"),
+                    (None, _) => {
+                        self.textures.insert(*id, Stored { texture: Texture::new(image, update.options), version });
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The opaque picture in `target`, `size` (width, height) pixels in rows, as egui's image: what a
+/// screenshot shows. A target that is not `size` gives an empty image.
+pub(crate) fn to_color_image(target: &[u32], size: (usize, usize)) -> egui::ColorImage {
+    let (width, height) = size;
+    if width.checked_mul(height) != Some(target.len()) {
+        return egui::ColorImage::new([0, 0], Vec::new());
+    }
+    egui::ColorImage::new([width, height], target.iter().map(|p| egui::Color32::from_rgb((p >> 16) as u8, (p >> 8) as u8, *p as u8)).collect())
+}
+
+#[cfg(test)]
+mod image_tests;
+#[cfg(test)]
+mod property_tests;
+#[cfg(test)]
+mod tests;

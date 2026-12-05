@@ -63,6 +63,21 @@ fn the_software_flag_survives_a_save_and_a_start_without_an_adapter() {
 }
 
 #[test]
+fn the_cpu_painter_reduces_effects_without_remembering_a_software_start() {
+    for last_start_software in [false, true] {
+        let mut e = Effects::default();
+        e.restore(&serde_json::json!({ KEY: last_start_software }));
+        e.use_cpu_painter();
+        assert!(e.reduced(), "the CPU painter reduces effects");
+        assert_eq!(e.software_renderer(), None, "no adapter was reported");
+        assert_eq!(e.saved_value(), last_start_software, "what is saved stays what the last wgpu start said");
+    }
+    let mut forced_off = Effects { mode: ReducedEffects::Off, ..Effects::default() };
+    forced_off.use_cpu_painter();
+    assert!(!forced_off.reduced(), "PDFCRAFT_REDUCED_EFFECTS=0 still wins");
+}
+
+#[test]
 fn the_state_is_handed_to_egui_once_per_change() {
     let ctx = egui::Context::default();
     assert!(!reduced(&ctx));

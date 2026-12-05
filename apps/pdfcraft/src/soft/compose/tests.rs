@@ -1,0 +1,372 @@
+use super::{Composed, Composer};
+use crate::soft::raster::PixelRect;
+
+/// A small egui window to compose: fixed contents and a fixed clock, so the same scene gives the
+/// same meshes.
+pub(crate) mod scene {
+    use egui::epaint::ClippedPrimitive;
+    use egui::{Color32, TextureHandle, TexturesDelta};
+
+    use super::super::{Composed, Composer, FrameInput};
+    use crate::soft::raster::PixelRect;
+
+    /// One thing that happens to the window between two frames.
+    #[derive(Clone, Debug, PartialEq)]
+    pub(crate) enum Step {
+        /// The window's new width and height, in pixels; either may be 0 (minimised).
+        Resize(u32, u32),
+        /// New pixels per point (the window moved to a screen of another scale).
+        Scale(f32),
+        /// The list scrolled by this many points (down when positive).
+        Scroll(f32),
+        /// The menu opens, or closes.
+        ToggleMenu,
+        /// The pointer moved here, in points.
+        Hover(f32, f32),
+        /// The pointer moved onto the middle of the button with the tooltip, where the last pass
+        /// put it (nowhere before the first pass).
+        HoverButton,
+        /// A character typed into the focused field.
+        Type(char),
+        /// The clock moves on this many milliseconds (the caret blinks, a tooltip shows).
+        Tick(u32),
+        /// The system lost this part of the window's picture and asks for it again. The scene
+        /// itself does not change.
+        Expose(PixelRect),
+        /// The image's pixels change.
+        TextureEdit,
+        /// A frame where nothing happened.
+        Nothing,
+    }
+
+    /// The colour of the square image the scene shows.
+    pub(crate) const IMAGE_COLOR: Color32 = Color32::from_rgb(200, 30, 40);
+    /// Where the image is, in points from the window's top left corner, and its side.
+    pub(crate) const IMAGE_AT: (f32, f32) = (8.0, 30.0);
+    pub(crate) const IMAGE_SIDE: f32 = 12.0;
+
+    /// One frame of the scene, ready to compose.
+    pub(crate) struct FrameData {
+        pub primitives: Vec<ClippedPrimitive>,
+        /// Texture changes not yet taken in by a composer.
+        pub textures: TexturesDelta,
+        /// Width and height, in pixels.
+        pub size: (usize, usize),
+        pub scale: f32,
+        pub clear: Color32,
+    }
+
+    impl FrameData {
+        pub(crate) fn frame(&self) -> FrameInput<'_> {
+            FrameInput { primitives: &self.primitives, scale: self.scale, clear: self.clear, scroll: None }
+        }
+
+        /// Composes the frame into `buffer`, taking its texture changes into `composer` around it.
+        pub(crate) fn compose(&mut self, composer: &mut Composer, buffer: &mut [u32], kept: bool) -> Composed {
+            let mut textures = core::mem::take(&mut self.textures);
+            let composed = composer.take_in(&mut textures, |c| c.compose(buffer, self.size, kept, &self.frame()));
+            self.textures = textures;
+            composed
+        }
+
+        /// A zeroed buffer of this frame's size.
+        pub(crate) fn buffer(&self) -> Vec<u32> {
+            vec![0; self.size.0.saturating_mul(self.size.1)]
+        }
+    }
+
+    pub(crate) struct Scene {
+        pub ctx: egui::Context,
+        /// Width and height, in pixels.
+        pub size: (u32, u32),
+        pub scale: f32,
+        /// Seconds on the scene's clock.
+        pub time: f64,
+        pub text: String,
+        /// Points the list is scrolled down by.
+        pub scroll: f32,
+        /// Whether the menu is open.
+        pub menu: bool,
+        /// Whether the text field holds the keyboard focus (its caret shows, and blinks).
+        pub focused: bool,
+        /// Reduced visual effects: no animations, and a caret that does not blink.
+        pub reduced_effects: bool,
+        /// Where the last pass put the button with the tooltip, in points.
+        pub button: Option<egui::Rect>,
+        /// How often the image was edited.
+        edits: u32,
+        image: Option<TextureHandle>,
+    }
+
+    impl Scene {
+        pub(crate) fn new(width: u32, height: u32) -> Self {
+            let ctx = egui::Context::default();
+            ctx.set_visuals(egui::Visuals::light());
+            Self {
+                ctx,
+                size: (width, height),
+                scale: 1.0,
+                time: 0.0,
+                text: String::from("mPDF"),
+                scroll: 0.0,
+                menu: false,
+                focused: false,
+                reduced_effects: false,
+                button: None,
+                edits: 0,
+                image: None,
+            }
+        }
+
+        /// Lets `step` happen and runs the next pass. A window without pixels gives no frame (the
+        /// step still changes the scene).
+        pub(crate) fn step(&mut self, step: &Step) -> Option<FrameData> {
+            let mut events = Vec::new();
+            match step {
+                Step::Resize(width, height) => self.size = (*width, *height),
+                Step::Scale(scale) => self.scale = *scale,
+                Step::Scroll(by) => self.scroll = (self.scroll + by).clamp(0.0, 400.0),
+                Step::ToggleMenu => self.menu = !self.menu,
+                Step::Hover(x, y) => events.push(egui::Event::PointerMoved(egui::pos2(*x, *y))),
+                Step::HoverButton => events.extend(self.button.map(|button| egui::Event::PointerMoved(button.center()))),
+                Step::Type(c) => events.push(egui::Event::Text(c.to_string())),
+                Step::Tick(ms) => self.time += f64::from(*ms) / 1000.0,
+                Step::TextureEdit => self.edit_image(),
+                Step::Expose(_) | Step::Nothing => {}
+            }
+            let (width, height) = self.size;
+            (width > 0 && height > 0).then(|| self.run(events))
+        }
+
+        /// Changes the image's pixels: mostly a patch of one corner, every third time the whole
+        /// image at another size.
+        fn edit_image(&mut self) {
+            self.edits = self.edits.wrapping_add(1);
+            let Some(image) = self.image.as_mut() else { return };
+            let shade = (self.edits.wrapping_mul(53) % 256) as u8;
+            let color = Color32::from_rgb(shade, 255 - shade, 90);
+            if self.edits.is_multiple_of(3) {
+                let side = 2 + (self.edits % 5) as usize;
+                image.set(egui::ColorImage::new([side, side], vec![color; side * side]), egui::TextureOptions::LINEAR);
+            } else {
+                let at = (self.edits % 2) as usize;
+                image.set_partial([at, at], egui::ColorImage::new([2, 2], vec![color; 4]), egui::TextureOptions::NEAREST);
+            }
+        }
+
+        /// Runs one pass of the scene with `events` and tessellates it. Texture changes pile up
+        /// in the result until a composer takes them in.
+        pub(crate) fn run(&mut self, events: Vec<egui::Event>) -> FrameData {
+            let reduced = self.reduced_effects;
+            let animation_time = egui::Style::default().animation_time;
+            self.ctx.all_styles_mut(|style| {
+                style.visuals.text_cursor.blink = !reduced;
+                style.animation_time = if reduced { 0.0 } else { animation_time };
+            });
+            let (width, height) = self.size;
+            let points = egui::vec2(width as f32, height as f32) / self.scale;
+            let mut input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, points)),
+                time: Some(self.time),
+                events,
+                ..egui::RawInput::default()
+            };
+            if let Some(viewport) = input.viewports.get_mut(&input.viewport_id) {
+                viewport.native_pixels_per_point = Some(self.scale);
+            }
+            let image = self.image.get_or_insert_with(|| {
+                let pixels = egui::ColorImage::new([4, 4], vec![IMAGE_COLOR; 16]);
+                self.ctx.load_texture("scene image", pixels, egui::TextureOptions::NEAREST)
+            });
+            let image_id = image.id();
+            let (text, scroll, menu, focused) = (&mut self.text, self.scroll, self.menu, self.focused);
+            let mut button = None;
+            let output = self.ctx.run_ui(input, |ui| {
+                ui.label("Scene");
+                ui.add_space(4.0);
+                let (x, y) = IMAGE_AT;
+                let rect = egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(IMAGE_SIDE, IMAGE_SIDE));
+                ui.painter().image(image_id, rect, egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)), Color32::WHITE);
+                ui.add_space(IMAGE_SIDE + 8.0);
+                let field = ui.text_edit_singleline(text);
+                if focused && !field.has_focus() {
+                    field.request_focus();
+                }
+                button = Some(ui.button("Open").on_hover_text("Opens a document").rect);
+                egui::ScrollArea::vertical().max_height(90.0).vertical_scroll_offset(scroll).show(ui, |ui| {
+                    for line in 0..30 {
+                        ui.label(format!("Line {line} of the list"));
+                    }
+                });
+                if menu {
+                    egui::Area::new(egui::Id::unique("scene menu")).order(egui::Order::Foreground).fixed_pos(egui::pos2(40.0, 20.0)).show(
+                        ui.ctx(),
+                        |ui| {
+                            egui::Frame::menu(ui.style()).show(ui, |ui| {
+                                let _ = ui.button("Save");
+                                let _ = ui.button("Print");
+                                ui.separator();
+                                let _ = ui.button("Close");
+                            });
+                        },
+                    );
+                }
+            });
+            self.button = button;
+            let pixels_per_point = output.pixels_per_point;
+            let primitives = self.ctx.tessellate(output.shapes, pixels_per_point);
+            let clear = self.ctx.global_style().visuals.panel_fill;
+            FrameData { primitives, textures: output.textures_delta, size: (width as usize, height as usize), scale: pixels_per_point, clear }
+        }
+    }
+
+    /// A composer, a zeroed buffer of `width` × `height` pixels and the scene's first frame,
+    /// whose textures the composer has already taken in.
+    pub(crate) fn setup(width: u32, height: u32) -> (Composer, Vec<u32>, FrameData) {
+        let mut scene = Scene::new(width, height);
+        let mut frame = scene.run(Vec::new());
+        let mut composer = Composer::default();
+        composer.take_in(&mut frame.textures, |_| ());
+        let buffer = frame.buffer();
+        (composer, buffer, frame)
+    }
+}
+
+use scene::{IMAGE_AT, IMAGE_COLOR, IMAGE_SIDE, Scene, setup};
+
+fn whole(width: i32, height: i32) -> Option<PixelRect> {
+    Some(PixelRect::new(0, 0, width, height))
+}
+
+#[test]
+fn an_unchanged_second_frame_redraws_and_presents_nothing() {
+    let (mut c, mut buf, scene) = setup(64, 48);
+    let first = c.compose(&mut buf, (64, 48), true, &scene.frame());
+    assert_eq!(first.present, whole(64, 48), "the first frame is drawn whole");
+    assert!(first.painted.pixels > 0);
+    let second = c.compose(&mut buf, (64, 48), true, &scene.frame());
+    assert_eq!(second.redrawn, Vec::new());
+    assert_eq!(second.present, None);
+    assert_eq!(second.painted.pixels, 0);
+}
+
+#[test]
+fn a_failed_present_paints_the_whole_next_frame() {
+    let (mut c, mut buf, scene) = setup(64, 48);
+    c.compose(&mut buf, (64, 48), true, &scene.frame());
+    c.present_failed();
+    assert!(c.needs_whole((64, 48)));
+    let next = c.compose(&mut buf, (64, 48), true, &scene.frame());
+    assert_eq!(next.present, Some(PixelRect::new(0, 0, 64, 48)));
+    assert!(!c.needs_whole((64, 48)), "a frame drawn whole is relied on again");
+}
+
+#[test]
+fn an_exposed_area_whose_present_failed_is_asked_for_again() {
+    let (mut c, mut buf, scene) = setup(64, 48);
+    c.compose(&mut buf, (64, 48), true, &scene.frame());
+    let rect = PixelRect::new(4, 4, 20, 20);
+    c.expose(rect);
+    assert!(c.has_exposed());
+    let answered = c.compose(&mut buf, (64, 48), true, &scene.frame());
+    assert_eq!(answered.present, Some(rect), "nothing changed: the kept pixels are presented");
+    assert!(!c.has_exposed());
+    c.present_failed();
+    assert!(c.has_exposed(), "the area never reached the window");
+    c.compose(&mut buf, (64, 48), true, &scene.frame());
+    assert!(!c.has_exposed());
+}
+
+#[test]
+fn a_buffer_the_system_did_not_keep_is_painted_whole() {
+    let (mut c, mut buf, scene) = setup(64, 48);
+    c.compose(&mut buf, (64, 48), true, &scene.frame());
+    let full = buf.clone();
+    buf.fill(0x00DE_ADBE);
+    let next = c.compose(&mut buf, (64, 48), false, &scene.frame());
+    assert_eq!(next.present, whole(64, 48));
+    assert_eq!(next.redrawn, vec![PixelRect::new(0, 0, 64, 48)]);
+    assert!(buf == full, "the lost pixels are all drawn again");
+}
+
+#[test]
+fn a_resized_window_is_painted_whole() {
+    let mut scene = Scene::new(64, 48);
+    let mut c = Composer::default();
+    let mut frame = scene.run(Vec::new());
+    let mut buf = frame.buffer();
+    frame.compose(&mut c, &mut buf, true);
+    assert!(!c.needs_whole((64, 48)));
+    assert!(!c.needs_whole((0, 0)), "a minimised window keeps its pixels");
+    assert!(c.needs_whole((80, 48)));
+    scene.size = (80, 48);
+    let mut frame = scene.run(Vec::new());
+    let mut buf = frame.buffer();
+    let next = frame.compose(&mut c, &mut buf, true);
+    assert_eq!(next.present, whole(80, 48));
+}
+
+#[test]
+fn a_target_of_the_wrong_length_paints_nothing() {
+    let (mut c, _, scene) = setup(64, 48);
+    let mut short = vec![0_u32; 10];
+    assert_eq!(c.compose(&mut short, (64, 48), true, &scene.frame()), Composed::default());
+    assert_eq!(short, vec![0; 10]);
+    let mut none: Vec<u32> = Vec::new();
+    assert_eq!(c.compose(&mut none, (0, 48), true, &scene.frame()), Composed::default(), "a window without pixels");
+    assert_eq!(c.compose(&mut none, (usize::MAX, 2), true, &scene.frame()), Composed::default(), "a size too large to hold");
+    assert!(c.needs_whole((64, 48)), "nothing was drawn, so nothing is relied on");
+}
+
+#[test]
+fn texture_changes_are_taken_in_even_when_nothing_is_drawn() {
+    let mut scene = Scene::new(64, 48);
+    let mut frame = scene.run(Vec::new());
+    let mut c = Composer::default();
+    let mut buf = frame.buffer();
+    // Without the textures the image draws nothing.
+    let mut bare = Composer::default();
+    bare.compose(&mut buf, (64, 48), true, &frame.frame());
+    let (x, y) = (IMAGE_AT.0 as usize + IMAGE_SIDE as usize / 2, IMAGE_AT.1 as usize + IMAGE_SIDE as usize / 2);
+    let at = y * 64 + x;
+    let image = crate::soft::raster::pack(IMAGE_COLOR) | 0xFF00_0000;
+    assert_ne!(buf.get(at).copied(), Some(image), "a mesh whose texture is unknown is not drawn");
+
+    c.take_in(&mut frame.textures, |_| ());
+    assert!(frame.textures.is_empty(), "the changes are cleared once taken in");
+    // The next pass has no texture changes; the image still comes from the ones taken in.
+    let mut next = scene.run(Vec::new());
+    assert!(next.textures.set.is_empty());
+    let mut buf = next.buffer();
+    next.compose(&mut c, &mut buf, true);
+    assert_eq!(buf.get(at).copied(), Some(image));
+}
+
+#[test]
+fn a_texture_freed_in_a_frame_is_still_drawn_by_that_frame() {
+    let (mut c, _, mut frame) = setup(64, 48);
+    let mut buf = frame.buffer();
+    let image_id = frame.primitives.iter().find_map(|p| match &p.primitive {
+        egui::epaint::Primitive::Mesh(mesh) if mesh.texture_id != egui::TextureId::default() => Some(mesh.texture_id),
+        _ => None,
+    });
+    let Some(image_id) = image_id else { panic!("the scene shows an image") };
+    frame.textures.free.insert(image_id);
+    let (x, y) = (IMAGE_AT.0 as usize + 2, IMAGE_AT.1 as usize + 2);
+    let image = crate::soft::raster::pack(IMAGE_COLOR) | 0xFF00_0000;
+    frame.compose(&mut c, &mut buf, true);
+    assert_eq!(buf.get(y * 64 + x).copied(), Some(image), "freed after drawing");
+    let mut after = frame.buffer();
+    c.invalidate();
+    c.compose(&mut after, (64, 48), true, &frame.frame());
+    assert_ne!(after.get(y * 64 + x).copied(), Some(image), "gone once freed");
+}
+
+#[test]
+fn a_screenshot_is_the_opaque_picture_or_empty() {
+    let image = super::to_color_image(&[0xFF11_2233, 0x0044_5566], (2, 1));
+    assert_eq!(image.size, [2, 1]);
+    assert_eq!(image.pixels, vec![egui::Color32::from_rgb(0x11, 0x22, 0x33), egui::Color32::from_rgb(0x44, 0x55, 0x66)]);
+    assert_eq!(super::to_color_image(&[0; 3], (2, 2)).size, [0, 0]);
+    assert_eq!(super::to_color_image(&[], (usize::MAX, 2)).size, [0, 0]);
+}

@@ -4708,15 +4708,20 @@ dependencies = [
  "chrono",
  "eframe",
  "egui",
+ "egui-winit",
+ "egui_kittest",
  "fmv-macos-events",
+ "image",
  "known-folders",
  "log",
  "pdfcraft-engine",
  "pdfcraft-platform",
  "pdfcraft-ui-egui",
  "pollster 1.0.1",
+ "proptest",
  "ron",
  "serde_json",
+ "softbuffer",
  "uds_windows",
  "windows",
  "winit",
@@ -7084,6 +7089,26 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c3d1e2c7f27f8d4cb10542a02c49005dbd6e93095799d6f3be745fae9f8fedd4"
 dependencies = [
  "libc",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "softbuffer"
+version = "0.4.8"
+dependencies = [
+ "bytemuck",
+ "js-sys",
+ "ndk",
+ "objc2 0.6.5",
+ "objc2-core-foundation",
+ "objc2-core-graphics",
+ "objc2-foundation 0.3.2",
+ "objc2-quartz-core 0.3.2",
+ "raw-window-handle",
+ "redox_syscall 0.5.18",
+ "tracing",
+ "wasm-bindgen",
+ "web-sys",
  "windows-sys 0.61.2",
 ]
 

@@ -9,14 +9,17 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::machine::Machine;
+
 /// The file's name on the Desktop.
 pub const FILE: &str = "mpdf.log";
 /// The file's name beside the ordinary log, which is `mpdf.log` there.
 pub const FALLBACK_FILE: &str = "mpdf-diagnostics.log";
 
 /// Environment variables that change how the app draws, reported at the start when set.
-const SWITCHES: [&str; 10] = [
+const SWITCHES: [&str; 11] = [
     "PDFCRAFT_RENDERER",
+    "PDFCRAFT_SOFTWARE_FAULT",
     "PDFCRAFT_REDUCED_EFFECTS",
     "PDFCRAFT_MAX_FPS",
     "PDFCRAFT_SCROLL_FPS",
@@ -70,9 +73,10 @@ pub fn candidates(desktop: Option<&Path>, logs: Option<&Path>) -> Vec<PathBuf> {
     desktop.map(|dir| dir.join(FILE)).into_iter().chain(logs.map(|dir| dir.join(FALLBACK_FILE))).collect()
 }
 
-/// The lines that open a run in the diagnostics log: the build, the machine and the switches
-/// in force. `var` reads an environment variable.
-pub fn header(version: &str, processors: usize, var: impl Fn(&str) -> Option<String>) -> Vec<String> {
+/// The lines that open a run in the diagnostics log: the build, the machine, the switches in
+/// force and what the machine said about its session and adapters. `var` reads an environment
+/// variable.
+pub fn header(version: &str, processors: usize, machine: &Machine, var: impl Fn(&str) -> Option<String>) -> Vec<String> {
     let set = |names: &[&str]| -> String {
         let pairs: Vec<String> = names.iter().filter_map(|name| var(name).map(|value| format!("{name}={}", value.trim()))).collect();
         if pairs.is_empty() { "none".to_owned() } else { pairs.join(", ") }
@@ -81,6 +85,23 @@ pub fn header(version: &str, processors: usize, var: impl Fn(&str) -> Option<Str
         format!("==== mPDF {version} started ({} {}) ====", std::env::consts::OS, std::env::consts::ARCH),
         format!("processors: {processors} usable; machine: {}", set(&MACHINE)),
         format!("switches: {}", set(&SWITCHES)),
+        format!("remote session: {}", if machine.remote { "yes" } else { "no" }),
+        format!(
+            "glass session: {}",
+            match machine.glass_remote {
+                Some(true) => "remote",
+                Some(false) => "local",
+                None => "unknown",
+            }
+        ),
+        format!(
+            "hardware adapter: {}",
+            match machine.hardware_adapter {
+                Some(true) => "yes",
+                Some(false) => "no",
+                None => "unknown",
+            }
+        ),
     ]
 }
 
@@ -119,11 +140,27 @@ mod tests {
             "USERNAME" | "USERPROFILE" | "HOME" => Some("someone".to_owned()),
             _ => None,
         };
-        let lines = header("0.21.1 (build-1)", 8, var);
+        let lines = header("0.21.1 (build-1)", 8, &Machine::default(), var);
         assert!(lines[0].starts_with("==== mPDF 0.21.1 (build-1) started ("), "{lines:?}");
         assert_eq!(lines[1], "processors: 8 usable; machine: NUMBER_OF_PROCESSORS=8, SESSIONNAME=RDP-Tcp#3");
         assert_eq!(lines[2], "switches: PDFCRAFT_MAX_FPS=20");
         assert!(!lines.join("\n").contains("someone"));
-        assert_eq!(header("1", 2, |_| None)[2], "switches: none");
+        assert_eq!(header("1", 2, &Machine::default(), |_| None)[2], "switches: none");
+        let fault = |name: &str| (name == "PDFCRAFT_SOFTWARE_FAULT").then(|| "present".to_owned());
+        assert_eq!(header("1", 2, &Machine::default(), fault)[2], "switches: PDFCRAFT_SOFTWARE_FAULT=present");
+    }
+
+    #[test]
+    fn the_header_says_what_the_machine_said_about_its_session_and_adapters() {
+        let lines = |machine: Machine| header("1", 2, &machine, |_| None)[3..].to_vec();
+        assert_eq!(
+            lines(Machine { remote: true, glass_remote: Some(true), hardware_adapter: Some(false) }),
+            ["remote session: yes", "glass session: remote", "hardware adapter: no"]
+        );
+        assert_eq!(
+            lines(Machine { remote: false, glass_remote: Some(false), hardware_adapter: Some(true) }),
+            ["remote session: no", "glass session: local", "hardware adapter: yes"]
+        );
+        assert_eq!(lines(Machine::default()), ["remote session: no", "glass session: unknown", "hardware adapter: unknown"]);
     }
 }

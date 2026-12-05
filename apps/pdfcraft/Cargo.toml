@@ -42,12 +42,21 @@ fmv-macos-events = "=0.1.0"
 [dev-dependencies]
 # Waits for wgpu's adapter, device and error-scope futures in tests (already in the tree through wgpu).
 pollster = "1.0"
+# Generated window histories for the CPU painter's property test (MIT OR Apache-2.0).
+proptest = { workspace = true }
+# Renders the CPU painter's test scenes with wgpu too, to compare the pictures (MIT OR Apache-2.0;
+# egui's own test harness, already used by pdfcraft-ui-egui's tests).
+egui_kittest = { workspace = true, features = ["wgpu"] }
+# Names the harness's rendered picture (MIT OR Apache-2.0; already in the tree).
+image = { version = "0.25", default-features = false }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 # Which GPU drives which display (EnumDisplayDevices), so the window is drawn on the GPU that
 # shows it (issue #378). Safe wrappers over Win32; only the `user` feature (which brings `kernel` with it),
-# and `advapi` for the session id that names the single-instance socket (#3338).
-winsafe = { version = "0.0.29", default-features = false, features = ["user", "advapi"] }
+# `advapi` for the session id that names the single-instance socket (#3338) and the session
+# registry values, `dxgi` to list the graphics adapters (src/machine.rs), and `gdi` for
+# `GdiFlush`, which runs the CPU painter's queued copies before it writes its pixels again.
+winsafe = { version = "0.0.29", default-features = false, features = ["user", "advapi", "dxgi", "gdi"] }
 # Settings ▸ Accessibility ▸ Visual effects ▸ Animation effects (src/motion.rs), through WinRT's
 # `UISettings`, whose bindings are safe to call (winsafe's `SystemParametersInfo` is an unsafe
 # fn). Already in the tree through wgpu's DX12 backend; this adds one small namespace to it.
@@ -60,6 +69,14 @@ uds_windows = "=1.2.1"
 # profile moves it, so the path can't be guessed. A safe wrapper over SHGetKnownFolderPath
 # (calling it directly needs unsafe, which our workspace forbids). Apache-2.0 OR MIT.
 known-folders = "1.4"
+# The CPU painter for Remote Desktop (src/soft) owns the window where eframe would, so it speaks to
+# egui-winit itself. Already in the tree through eframe, covered by the workspace's egui patch, with
+# the features eframe turns on.
+egui-winit = { version = "0.37", default-features = false, features = ["accesskit", "clipboard", "clipboard-image", "links", "serde"] }
+# Puts the CPU painter's pixels in the window through GDI behind a safe API (the calls need unsafe,
+# which our workspace forbids). The root manifest patches it with the vendored copy, which returns
+# errors instead of panicking and repaints from the kept pixels (vendor/README.md). MIT OR Apache-2.0.
+softbuffer = { version = "0.4", default-features = false }
 # Full-resolution taskbar and Alt+Tab icon (`ICON_BIG`, issue #3818). Set both window icons
 # directly so eframe cannot replace ICON_BIG with a system-sized copy. Already in the tree
 # through eframe and covered by the workspace's winit patch.
