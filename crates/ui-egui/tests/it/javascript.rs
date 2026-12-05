@@ -346,6 +346,7 @@ fn native_script_prompt_uses_the_german_catalog_when_available() {
 #[test]
 /// A real UI menu followed by input resumes once and does not leak the menu click into the next modal.
 fn native_button_popup_and_response_resume_without_replaying_the_script() {
+    let _gpu = std::env::var_os("PDFCRAFT_COMPAT_SCREENSHOT").is_some().then(crate::gpu);
     for typed in [false, true] {
         let mut h = harness();
         let id = h.state().active_ids().unwrap().1;

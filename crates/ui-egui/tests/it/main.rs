@@ -4,8 +4,9 @@
 mod support;
 
 /// Tests that render pixels (`h.render()`) take this first, so only one wgpu device exists at a
-/// time. Lavapipe crashes when another test creates its Vulkan instance meanwhile (segfault in
-/// `vkCreateSampler` during a concurrent `vkCreateInstance`). On machines without a GPU, wgpu falls
+/// time. On Linux with lavapipe, the Vulkan loader crashes when another test creates or drops its
+/// instance or device meanwhile (segfault in the loader's device lookup behind wgpu's debug object
+/// names; `gpu_lock.rs` says more and checks every test that renders). On machines without a GPU, wgpu falls
 /// back to Microsoft's WARP, whose ARM64 pixel-shader JIT crashes (access violation in
 /// `d3d10warp!PixelJitProgram::ClassifyVars`) when two devices compile at once, as on GitHub's
 /// Windows 11 ARM64 runner. Hold it for the whole test (declared before the harness, so it's
@@ -50,6 +51,7 @@ mod find_replace;
 mod folders;
 mod fonts;
 mod forms;
+mod gpu_lock;
 mod identity;
 mod javascript;
 mod layer_actions;
