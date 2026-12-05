@@ -1020,6 +1020,8 @@ impl<'a> Running<'a> {
         let window = (usize::try_from(size.width).unwrap_or(0), usize::try_from(size.height).unwrap_or(0));
         let scroll =
             scroll_shift::take(&self.ctx).and_then(|shift| ScrollRegion::from_shift(shift.viewport, shift.offset_px, pixels_per_point, window));
+        let floating: Vec<PixelRect> =
+            scroll_shift::take_floating(&self.ctx).into_iter().map(|rect| PixelRect::from_points(rect, pixels_per_point)).collect();
         // What Windows wants redrawn (uncovered, restored): presenting this frame validates the
         // whole window, so a region still pending would never be asked for again.
         if let Some(rect) = self.update_area() {
@@ -1050,7 +1052,7 @@ impl<'a> Running<'a> {
             let [r, g, b, _] = self.app.clear_color(&self.ctx.global_style().visuals);
             let channel = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
             let clear = egui::Color32::from_rgb(channel(r), channel(g), channel(b));
-            let input = FrameInput { primitives: &primitives, scale: pixels_per_point, clear, scroll };
+            let input = FrameInput { primitives: &primitives, scale: pixels_per_point, clear, scroll, floating: &floating };
             let (window, painter, textures) = (&self.window, &mut self.painter, &mut self.textures);
             let screenshot = !screenshots.is_empty();
             // A panic in the painter is not the app's: it is caught here and recovered from like

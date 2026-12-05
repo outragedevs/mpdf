@@ -207,6 +207,20 @@ fn no_shift_is_published_for_wgpu_or_split_views() {
 }
 
 #[test]
+fn the_quick_bar_is_told_as_floating_over_the_pages_on_the_cpu_painter_only() {
+    let mut h = harness_pages_with_renderer(40, Renderer::Software, 1.25);
+    h.step();
+    let floating = scroll_shift::take_floating(&h.ctx);
+    let viewport = h.state().views[0].viewport_rect();
+    assert_eq!(floating.len(), 1, "the quick-action bar: {floating:?}");
+    assert!(floating[0].intersects(viewport) && floating[0].width() < viewport.width() / 4.0, "a small part of the pages: {floating:?} {viewport:?}");
+
+    let mut h = harness_pages_with_renderer(40, Renderer::Wgpu, 1.25);
+    h.step();
+    assert_eq!(scroll_shift::take_floating(&h.ctx), vec![], "wgpu is told nothing");
+}
+
+#[test]
 fn snapping_keeps_whole_device_pixels() {
     assert_eq!(snap(10.3, 1.25), 10.4);
     assert_eq!(snap(0.0, 2.0), 0.0);

@@ -792,6 +792,11 @@ pub(crate) fn show(app: &mut PdfCraftApp, area: Rect, page_left: Option<f32>, ui
     let card_width = 280.0f32.min((screen.width() - card_margin_total).max(180.0));
     let outer_width = card_width + card_margin_total;
     let bar_rect = shown.response.rect;
+    // The bar stays where it is while the pages scroll under it: the CPU painter is told, with
+    // room for its shadow, so it doesn't move the bar's pixels with the pages and draw it again.
+    if app.effects.renderer == Some(crate::effects::Renderer::Software) {
+        crate::scroll_shift::publish_floating(&ctx, bar_rect.expand(24.0));
+    }
     let picker_x =
         if bar_rect.right() + outer_width + 10.0 < screen.right() { bar_rect.right() + 14.0 } else { bar_rect.left() - outer_width - 14.0 };
     let picker_y = if bar.dock.as_deref() == Some("top") {

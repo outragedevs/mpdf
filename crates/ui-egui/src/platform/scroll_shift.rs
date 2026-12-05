@@ -76,6 +76,51 @@ pub fn take(ctx: &egui::Context) -> Option<ScrollShift> {
     }
 }
 
+/// At most this many floating rectangles are told in one pass; more are dropped, which leaves
+/// what is drawn in them to be moved with the pages and drawn again where they float.
+const MAX_FLOATING: usize = 8;
+
+/// What this pass published with [`publish_floating`], and the pass it was written in.
+#[derive(Clone, Debug)]
+struct Floating {
+    pass: u64,
+    rects: Vec<egui::Rect>,
+}
+
+fn floating_key() -> egui::Id {
+    egui::Id::unique("pdfcraft-page-scroll-floating")
+}
+
+/// Something drawn over the page view that stays where it is while the pages scroll, such as the
+/// quick-action bar: `rect` in points, holding everything it draws. The painter draws what lies
+/// wholly inside it where egui put it, instead of moving it with the pages and drawing it again
+/// where it floats. Called during the pass.
+pub fn publish_floating(ctx: &egui::Context, rect: egui::Rect) {
+    let pass = ctx.cumulative_pass_nr();
+    ctx.data_mut(|d| {
+        let mut rects = match d.get_temp::<Floating>(floating_key()) {
+            Some(floating) if floating.pass == pass => floating.rects,
+            _ => Vec::new(),
+        };
+        if rects.len() < MAX_FLOATING {
+            rects.push(rect);
+        }
+        d.insert_temp(floating_key(), Floating { pass, rects });
+    });
+}
+
+/// What the pass that just ended published with [`publish_floating`], once. Called between
+/// passes.
+pub fn take_floating(ctx: &egui::Context) -> Vec<egui::Rect> {
+    let Some(last) = ctx.cumulative_pass_nr().checked_sub(1) else { return Vec::new() };
+    let floating = ctx.data_mut(|d| {
+        let floating = d.get_temp::<Floating>(floating_key());
+        d.remove::<Floating>(floating_key());
+        floating
+    });
+    floating.filter(|floating| floating.pass == last).map(|floating| floating.rects).unwrap_or_default()
+}
+
 /// `offset` points moved to the nearest whole device pixel at `pixels_per_point`, halves away
 /// from zero: how egui places a scroll area's content. A scale that isn't a positive finite number
 /// leaves the offset as it is.
@@ -152,6 +197,24 @@ mod tests {
         assert_eq!(take(&ctx), None);
         pass(&ctx, &[shift(3)]);
         assert_eq!(take(&ctx), Some(shift(3)), "one page view again");
+    }
+
+    #[test]
+    fn floating_rectangles_are_taken_once_after_their_pass_and_capped() {
+        let ctx = egui::Context::default();
+        let rect = |x: f32| egui::Rect::from_min_size(egui::pos2(x, 0.0), egui::vec2(10.0, 10.0));
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            for i in 0..12 {
+                publish_floating(ui.ctx(), rect(i as f32));
+            }
+        });
+        output.textures_delta.clear();
+        assert_eq!(take_floating(&ctx), (0..MAX_FLOATING).map(|i| rect(i as f32)).collect::<Vec<_>>());
+        assert_eq!(take_floating(&ctx), vec![], "taken once");
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| publish_floating(ui.ctx(), rect(1.0)));
+        output.textures_delta.clear();
+        pass(&ctx, &[]);
+        assert_eq!(take_floating(&ctx), vec![], "not from an earlier pass");
     }
 
     #[test]

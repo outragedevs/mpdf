@@ -24,6 +24,7 @@ use pdfcraft_ui_egui::scroll_shift;
 
 use super::{Composer, FrameInput, area};
 use crate::soft::damage::ScrollRegion;
+use crate::soft::raster::PixelRect;
 use crate::soft::stats::Painted;
 
 /// `pages` empty pages of 595×842 points (A4).
@@ -125,11 +126,12 @@ impl View {
         let scale = ctx.pixels_per_point();
         let shapes = self.harness.output().shapes.clone();
         let scroll = scroll_shift::take(&ctx).and_then(|shift| ScrollRegion::from_shift(shift.viewport, shift.offset_px, scale, self.size));
+        let floating: Vec<PixelRect> = scroll_shift::take_floating(&ctx).into_iter().map(|rect| PixelRect::from_points(rect, scale)).collect();
         let primitives = ctx.tessellate(shapes, scale);
         let [r, g, b, _] = self.harness.state().clear_color(&ctx.global_style().visuals);
         let channel = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
         let clear = egui::Color32::from_rgb(channel(r), channel(g), channel(b));
-        let input = FrameInput { primitives: &primitives, scale, clear, scroll };
+        let input = FrameInput { primitives: &primitives, scale, clear, scroll, floating: &floating };
         let mut painters = self.painters.borrow_mut();
         let composed = painters.shifting.compose(&mut self.shifting, self.size, true, &input);
         let in_place = painters.in_place.compose(&mut self.in_place, self.size, true, &FrameInput { scroll: None, ..input });
@@ -218,6 +220,8 @@ fn scrolls_by_moving_pixels(scale: f32, size: egui::Vec2) {
         }
     }
     assert!(fast >= 20 && slow >= 20, "the wheel scrolled the pages by moving pixels:\n{}", report.join("\n"));
+    // Shown with `--nocapture`: the pixels of every frame.
+    eprintln!("{}", report.join("\n"));
 }
 
 #[test]

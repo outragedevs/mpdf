@@ -26,6 +26,9 @@ pub(crate) struct FrameInput<'a> {
     /// Where content scrolls this frame (the page view's region), if anywhere: its meshes are
     /// compared and drawn in the content's own coordinates.
     pub scroll: Option<ScrollRegion>,
+    /// What floats over the scroll region without scrolling (the quick-action bar), in pixels: a
+    /// mesh wholly inside one is drawn where egui put it, not moved with the content.
+    pub floating: &'a [PixelRect],
 }
 
 /// What a frame drew, and what of it is to be shown.
@@ -217,7 +220,7 @@ impl Composer {
             let version = self.textures.get(&mesh.texture_id).map_or(0, |stored| stored.version);
             // Content of the scroll region is what its clip keeps inside the region; anything
             // else over it (a tooltip, a menu) floats and is drawn where egui put it.
-            let content = region.filter(|region| !clip.is_empty() && clip.intersect(region.rect) == clip);
+            let content = region.filter(|region| !clip.is_empty() && clip.intersect(region.rect) == clip && !floats(mesh, scale, frame.floating));
             let (bounds, anchor) = match content {
                 Some(region) => {
                     let anchor = content_anchor(mesh, scale, region);
@@ -282,6 +285,26 @@ impl Composer {
             }
         }
     }
+}
+
+/// Whether `mesh` lies wholly inside one of `floating` (pixels) at `scale`. A mesh with a corner
+/// that is not a number lies nowhere.
+fn floats(mesh: &egui::Mesh, scale: f32, floating: &[PixelRect]) -> bool {
+    if floating.is_empty() || mesh.vertices.is_empty() {
+        return false;
+    }
+    let (mut min, mut max) = (egui::pos2(f32::INFINITY, f32::INFINITY), egui::pos2(f32::NEG_INFINITY, f32::NEG_INFINITY));
+    for vertex in &mesh.vertices {
+        min = min.min(vertex.pos);
+        max = max.max(vertex.pos);
+    }
+    let (min, max) = (min * scale, max * scale);
+    floating.iter().any(|rect| {
+        f64::from(min.x) >= f64::from(rect.x0)
+            && f64::from(min.y) >= f64::from(rect.y0)
+            && f64::from(max.x) <= f64::from(rect.x1)
+            && f64::from(max.y) <= f64::from(rect.y1)
+    })
 }
 
 /// Draws `job`'s mesh, content of `region`, in the content's coordinates relative to `anchor`

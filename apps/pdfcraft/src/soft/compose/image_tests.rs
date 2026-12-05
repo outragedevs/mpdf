@@ -105,7 +105,7 @@ impl TestRenderer for BothPainters {
         let clear = ctx.global_style().visuals.panel_fill;
         let mut buffer = vec![0_u32; size.0.saturating_mul(size.1)];
         let mut cpu = self.cpu.borrow_mut();
-        cpu.composer.compose(&mut buffer, size, false, &FrameInput { primitives: &primitives, scale, clear, scroll: None });
+        cpu.composer.compose(&mut buffer, size, false, &FrameInput { primitives: &primitives, scale, clear, scroll: None, floating: &[] });
         cpu.picture = Some(to_color_image(&buffer, size));
         Ok(picture)
     }

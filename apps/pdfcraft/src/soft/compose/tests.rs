@@ -68,11 +68,14 @@ pub(crate) mod scene {
         pub clear: Color32,
         /// The list's scroll region, when the scene publishes it.
         pub scroll: Option<ScrollRegion>,
+        /// What the scene says floats over the list (`FrameInput::floating`): the open menu, and
+        /// the list's left part, so lines that scroll with the list are drawn as floating too.
+        pub floating: Vec<PixelRect>,
     }
 
     impl FrameData {
         pub(crate) fn frame(&self) -> FrameInput<'_> {
-            FrameInput { primitives: &self.primitives, scale: self.scale, clear: self.clear, scroll: self.scroll }
+            FrameInput { primitives: &self.primitives, scale: self.scale, clear: self.clear, scroll: self.scroll, floating: &self.floating }
         }
 
         /// Composes the frame into `buffer`, taking its texture changes into `composer` around it.
@@ -230,6 +233,7 @@ pub(crate) mod scene {
             let mut button = None;
             // Where the list is on screen and where its content was placed, in points.
             let mut list = None;
+            let mut menu_rect = None;
             let output = self.ctx.run_ui(input, |ui| {
                 if backdrop {
                     let screen = ui.ctx().content_rect();
@@ -261,14 +265,16 @@ pub(crate) mod scene {
                 });
                 list = content_origin.map(|origin| (out.inner_rect.intersect(ui.clip_rect()), origin));
                 if menu {
-                    egui::Area::new(egui::Id::unique("scene menu")).order(egui::Order::Foreground).fixed_pos(menu_at).show(ui.ctx(), |ui| {
-                        egui::Frame::menu(ui.style()).show(ui, |ui| {
-                            let _ = ui.button("Save");
-                            let _ = ui.button("Print");
-                            ui.separator();
-                            let _ = ui.button("Close");
+                    let shown =
+                        egui::Area::new(egui::Id::unique("scene menu")).order(egui::Order::Foreground).fixed_pos(menu_at).show(ui.ctx(), |ui| {
+                            egui::Frame::menu(ui.style()).show(ui, |ui| {
+                                let _ = ui.button("Save");
+                                let _ = ui.button("Print");
+                                ui.separator();
+                                let _ = ui.button("Close");
+                            });
                         });
-                    });
+                    menu_rect = Some(shown.response.rect.expand(8.0));
                 }
             });
             self.button = button;
@@ -280,7 +286,11 @@ pub(crate) mod scene {
                 .filter(|_| self.publishing)
                 .and_then(|(viewport, origin)| Some((viewport, published_offset(viewport, origin, pixels_per_point)?)))
                 .and_then(|(viewport, offset)| ScrollRegion::from_shift(viewport, offset, pixels_per_point, size));
-            FrameData { primitives, textures: output.textures_delta, size, scale: pixels_per_point, clear, scroll }
+            let left = list
+                .filter(|_| self.publishing)
+                .map(|(viewport, _)| egui::Rect::from_min_max(viewport.min, egui::pos2(viewport.min.x + viewport.width() * 0.4, viewport.max.y)));
+            let floating = menu_rect.into_iter().chain(left).map(|rect| PixelRect::from_points(rect, pixels_per_point)).collect();
+            FrameData { primitives, textures: output.textures_delta, size, scale: pixels_per_point, clear, scroll, floating }
         }
     }
 
