@@ -12,6 +12,20 @@ const SUMMARY_EVERY: Duration = Duration::from_secs(5);
 /// without end.
 const MAX_SAMPLES: usize = 4096;
 
+/// How soon after a frame that showed nothing the next frame must start to still be the answer
+/// to the input that frame took in: the frame egui asks for at once when an input's effect shows
+/// a pass later. Later than that the window went quiet and the input changed nothing.
+const FOLLOW_UP: Duration = Duration::from_millis(100);
+
+/// An input not yet answered by a present.
+#[derive(Debug, Clone, Copy)]
+struct Waiting {
+    /// When the input arrived.
+    at: Instant,
+    /// When the last frame since then that showed nothing ended.
+    quiet: Option<Instant>,
+}
+
 /// What one frame did.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Painted {
@@ -38,7 +52,7 @@ pub(crate) struct PaintStats {
     shifted: u64,
     /// The earliest input not yet answered by a present. It outlives a summary period: an input
     /// that waits across one is measured when it is answered.
-    waiting: Option<Instant>,
+    waiting: Option<Waiting>,
     /// Times from an input to the present that showed it, in milliseconds, at most [`MAX_SAMPLES`].
     latencies: Vec<f32>,
 }
@@ -50,15 +64,21 @@ impl PaintStats {
     }
 
     /// Input arrived at `at`. Only the first input since the last present counts: later ones wait
-    /// with it, and the present that answers it answers them all.
+    /// with it, and the present that answers it answers them all. An input a frame already
+    /// answered with nothing to show is replaced: it is not what this present answers.
     pub(crate) fn input(&mut self, at: Instant) {
-        self.waiting.get_or_insert(at);
+        if self.waiting.is_none_or(|waiting| waiting.quiet.is_some()) {
+            self.waiting = Some(Waiting { at, quiet: None });
+        }
     }
 
-    /// One frame that took `took`; `unchanged` when it looked like the last one and was not
-    /// painted. `presented_at` is when its pixels reached the window, `None` when it presented
-    /// nothing; a present answers the input waiting for one, and gives one latency sample.
-    pub(crate) fn add(&mut self, painted: &Painted, took: Duration, unchanged: bool, presented_at: Option<Instant>) {
+    /// One frame that started at `started` and took `took`; `unchanged` when it looked like the
+    /// last one and was not painted. `presented_at` is when its pixels reached the window, `None`
+    /// when it presented nothing. A present answers the input waiting for one, and gives one
+    /// latency sample, unless a frame showed nothing for that input and this one did not follow
+    /// it at once ([`FOLLOW_UP`]): then the input changed nothing on screen, and the present that
+    /// came, maybe seconds later for some other reason, is not its answer.
+    pub(crate) fn add(&mut self, painted: &Painted, started: Instant, took: Duration, unchanged: bool, presented_at: Option<Instant>) {
         self.frames = self.frames.saturating_add(1);
         if unchanged {
             self.unchanged = self.unchanged.saturating_add(1);
@@ -70,11 +90,24 @@ impl PaintStats {
         self.drawn = self.drawn.saturating_add(painted.pixels);
         self.presented = self.presented.saturating_add(painted.presented);
         self.shifted = self.shifted.saturating_add(painted.shifted);
-        if let Some(presented_at) = presented_at
-            && let Some(input) = self.waiting.take()
-            && self.latencies.len() < MAX_SAMPLES
+        if let Some(Waiting { quiet: Some(quiet), .. }) = self.waiting
+            && started.saturating_duration_since(quiet) > FOLLOW_UP
         {
-            self.latencies.push(presented_at.saturating_duration_since(input).as_secs_f32() * 1000.0);
+            self.waiting = None;
+        }
+        match presented_at {
+            Some(presented_at) => {
+                if let Some(input) = self.waiting.take()
+                    && self.latencies.len() < MAX_SAMPLES
+                {
+                    self.latencies.push(presented_at.saturating_duration_since(input.at).as_secs_f32() * 1000.0);
+                }
+            }
+            None => {
+                if let Some(waiting) = &mut self.waiting {
+                    waiting.quiet = Some(started + took);
+                }
+            }
         }
     }
 
@@ -129,9 +162,9 @@ mod tests {
         let t0 = Instant::now();
         s.start(t0);
         for _ in 0..19 {
-            s.add(&Painted { pixels: 1_000_000, presented: 2_000_000, shifted: 500_000 }, ms(2), false, Some(t0));
+            s.add(&Painted { pixels: 1_000_000, presented: 2_000_000, shifted: 500_000 }, t0, ms(2), false, Some(t0));
         }
-        s.add(&Painted::default(), Duration::from_micros(10), true, None);
+        s.add(&Painted::default(), t0, Duration::from_micros(10), true, None);
         let line = s.summary(t0 + Duration::from_secs(5)).unwrap();
         assert!(line.contains("20 frames (1 unchanged)"), "{line}");
         assert!(line.contains("p95 2.0 ms"), "{line}");
@@ -142,7 +175,7 @@ mod tests {
     fn a_summary_waits_for_its_period_and_then_starts_again() {
         let mut s = PaintStats::default();
         let t0 = Instant::now();
-        s.add(&Painted::default(), ms(1), false, None);
+        s.add(&Painted::default(), t0, ms(1), false, None);
         assert_eq!(s.summary(t0 + Duration::from_secs(60)), None, "nothing before the first frame starts a period");
         s.start(t0);
         assert_eq!(s.summary(t0 + Duration::from_secs(4)), None, "the period isn't over");
@@ -160,8 +193,8 @@ mod tests {
         s.start(t0);
         s.input(t0);
         s.input(t0 + ms(10)); // the second input waits with the first
-        s.add(&Painted::default(), ms(1), true, None); // nothing presented: still waiting
-        s.add(&presented(), ms(2), false, Some(t0 + ms(40)));
+        s.add(&Painted::default(), t0 + ms(12), ms(1), true, None); // nothing presented: still waiting
+        s.add(&presented(), t0 + ms(30), ms(2), false, Some(t0 + ms(40))); // the frame asked for at once
         let line = s.summary(t0 + Duration::from_secs(5)).unwrap();
         assert!(line.ends_with("input to present p95 40.0 ms, 0.0 Mpx shifted"), "{line}");
     }
@@ -171,12 +204,34 @@ mod tests {
         let mut s = PaintStats::default();
         let t0 = Instant::now();
         s.start(t0);
-        s.add(&Painted::default(), ms(1), true, None);
+        s.add(&Painted::default(), t0, ms(1), true, None);
         s.input(t0 + ms(4_990));
         let t5 = t0 + Duration::from_secs(5);
         assert!(!s.summary(t5).unwrap().contains("input to present"), "not answered yet");
-        s.add(&presented(), ms(2), false, Some(t5 + ms(20)));
+        s.add(&presented(), t5 + ms(10), ms(2), false, Some(t5 + ms(20)));
         let line = s.summary(t5 + Duration::from_secs(5)).unwrap();
         assert!(line.ends_with("input to present p95 30.0 ms, 0.0 Mpx shifted"), "{line}");
+    }
+
+    #[test]
+    fn an_input_that_changed_nothing_is_not_answered_by_a_present_seconds_later() {
+        let mut s = PaintStats::default();
+        let t0 = Instant::now();
+        s.start(t0);
+        s.input(t0);
+        s.add(&Painted::default(), t0 + ms(5), ms(1), true, None); // the input showed nothing
+        // The window is quiet; 4 s later something else (a page arriving) is presented.
+        s.add(&presented(), t0 + ms(4_000), ms(2), false, Some(t0 + ms(4_010)));
+        let line = s.summary(t0 + Duration::from_secs(5)).unwrap();
+        assert!(!line.contains("input to present"), "no sample of 4 s: {line}");
+
+        // A later input, after one that showed nothing, is measured from itself.
+        let t5 = t0 + Duration::from_secs(5);
+        s.input(t5);
+        s.add(&Painted::default(), t5 + ms(5), ms(1), true, None);
+        s.input(t5 + ms(2_000));
+        s.add(&presented(), t5 + ms(2_005), ms(2), false, Some(t5 + ms(2_015)));
+        let line = s.summary(t5 + Duration::from_secs(5)).unwrap();
+        assert!(line.ends_with("input to present p95 15.0 ms, 0.0 Mpx shifted"), "{line}");
     }
 }

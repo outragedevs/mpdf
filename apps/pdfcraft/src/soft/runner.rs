@@ -1110,7 +1110,7 @@ impl<'a> Running<'a> {
             }
         }
         if let Some(stats) = &mut self.stats {
-            stats.add(&painted, started.elapsed(), !painting, presented_at);
+            stats.add(&painted, started, started.elapsed(), !painting, presented_at);
             if let Some(line) = stats.summary(Instant::now()) {
                 log::debug!(target: perf::TARGET, "{line}");
             }
