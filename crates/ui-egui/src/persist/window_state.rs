@@ -31,9 +31,9 @@ pub const DEFAULT_SIZE: egui::Vec2 = egui::vec2(1440.0, 920.0);
 /// scale divided by the monitor's, and the window keeps the minimum size it was created with, so
 /// a real window can be far smaller than `MIN_WINDOW_SIZE` in points.
 const MIN_SIZE: f32 = 1.0;
-/// A window placed further left or up than this, in pixels, is off every screen: Windows parks
-/// minimized windows at (-32000, -32000).
-const OFF_SCREEN: f32 = -16000.0;
+/// Where Windows parks a minimized window, in pixels. Only this exact place is taken as off
+/// screen: monitors arranged left of or above the main one have real negative positions.
+const MINIMIZED_PLACE: egui::Pos2 = egui::pos2(-32000.0, -32000.0);
 
 /// eframe's `WindowSettings` (egui-winit), as it stores them in RON: the fields read here, with
 /// the same names and types, so a value written back is one eframe reads.
@@ -57,7 +57,7 @@ impl Geometry {
     fn plausible(&self) -> bool {
         let size = self.inner_size_points;
         let size_ok = size.x.is_finite() && size.y.is_finite() && size.x >= MIN_SIZE && size.y >= MIN_SIZE;
-        let place_ok = self.outer_position_pixels.is_none_or(|p| p.x.is_finite() && p.y.is_finite() && p.x > OFF_SCREEN && p.y > OFF_SCREEN);
+        let place_ok = self.outer_position_pixels.is_none_or(|p| p.x.is_finite() && p.y.is_finite() && p != MINIMIZED_PLACE);
         size_ok && place_ok && self.scale_factor.is_finite() && self.scale_factor > 0.0
     }
 
@@ -507,6 +507,17 @@ mod tests {
         save(&mut store, &mut state, &zoomed, false);
         save(&mut store, &mut state, MINIMIZED, true);
         assert_eq!(store.get_string(WINDOW_KEY), Some(zoomed));
+    }
+
+    /// Monitors far left of the main one have large negative positions, and those are real.
+    #[test]
+    fn a_window_far_left_of_the_main_monitor_is_real() {
+        let mut store = Store::default();
+        let mut state = WindowState::default();
+        let far = SHOWN.replace("x:200.0,y:200.0", "x:-20480.0,y:-1200.0");
+        save(&mut store, &mut state, &far, false);
+        save(&mut store, &mut state, MINIMIZED, true);
+        assert_eq!(store.get_string(WINDOW_KEY), Some(far));
     }
 
     #[test]
