@@ -684,7 +684,7 @@ impl PdfCraftApp {
     /// and the recovery folder is let go, so the next start offers them. The saved documents are
     /// named to open again, in tab order. If a snapshot can't be written, the restart is refused
     /// and the window and its documents stay: unsaved work is never left behind.
-    fn answer_restart(&mut self, ctx: &egui::Context) {
+    pub(crate) fn answer_restart(&mut self, ctx: &egui::Context) {
         let Some(reason) = restart::pending(ctx) else { return };
         log::warn!("getting ready to restart: {reason}");
         let mut typing: Vec<DocId> = Vec::new();
@@ -701,6 +701,17 @@ impl PdfCraftApp {
         for id in typing {
             if !self.commit_typing_in(id) {
                 failed.extend(self.session.get(id).map(|d| d.name.clone()));
+            }
+        }
+        // Text in no document (set aside, or a comment being written) is in no snapshot either,
+        // as closing the window asks about it: its document stops the restart until it is
+        // copied, finished or discarded.
+        for view in &self.views {
+            if !view.loose_texts().is_empty()
+                && let Some(doc) = self.session.get(view.id)
+                && !failed.contains(&doc.name)
+            {
+                failed.push(doc.name.clone());
             }
         }
         // Autosave off: snapshots just for the restart, where the next start looks for them.

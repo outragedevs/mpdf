@@ -797,3 +797,29 @@ fn undoing_in_an_editor_brings_back_no_password() {
         assert!(!text.contains("hunter"), "{text}");
     }
 }
+
+/// A restart after the window was lost keeps documents, not this text: it is refused while there
+/// is any, set aside or a comment being written, and the text stays.
+#[test]
+fn a_restart_is_refused_over_text_that_is_in_no_document() {
+    let ctx = egui::Context::default();
+    for comment in [false, true] {
+        let (mut app, _) = split();
+        app.unsplit();
+        let dir = std::env::temp_dir().join(format!("pdfcraft-loose-restart-{}-{comment}", std::process::id()));
+        app.restart_store = Some(crate::RecoveryStore::new(&dir));
+        if comment {
+            app.views[0].comments.composer = Some(note("half a note"));
+        } else {
+            strand(&mut app.views[0].stranded, "the only copy");
+        }
+        crate::restart::request(&ctx, "test");
+        app.answer_restart(&ctx);
+        assert_eq!(crate::restart::ready(&ctx), None, "comment {comment}: no restart");
+        let why = crate::restart::refused(&ctx).unwrap_or_default();
+        assert!(why.contains("form.pdf"), "comment {comment}: names the document: {why}");
+        assert!(app.has_loose_texts(), "comment {comment}: the text stays");
+        assert!(!app.allow_quit, "comment {comment}: the window stays");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
