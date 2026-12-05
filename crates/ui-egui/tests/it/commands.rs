@@ -92,6 +92,10 @@ fn every_registered_command_is_implemented() {
         } else {
             app.open_bytes("doc.pdf", None, fixture(3)).unwrap();
         }
+        // F9 hides Klassisch's menu bar; Modern has none of its own.
+        if spec.id == "view.menu_bar" {
+            app.set_option("ui-layout", "classic").unwrap();
+        }
         // Give undo/redo something to do.
         app.apply_edit(pdfcraft_engine::Edit::RotatePages { pages: vec![0], degrees: 90 });
         if spec.id == "edit.redo" {

@@ -614,6 +614,22 @@ fn card_general(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: &Tokens, ctx: &mut 
     ui.add_space(6.0);
 
     ui.horizontal(|ui| {
+        use crate::classic::UiLayout;
+        ctx.label_primary(ui, tl!("Layout"), t);
+        let mut layout = app.ui_layout;
+        let choices = [UiLayout::Classic, UiLayout::Modern].map(|l| (l, l.label()));
+        if ctx.pill_choice(ui, t, &mut layout, &choices) {
+            app.set_ui_layout(layout);
+        }
+    });
+    ctx.label_secondary(
+        ui,
+        tl!("Classic has a menu bar, one toolbar, the tools at the right and page navigation at the left. In Classic the panels keep these places."),
+        t,
+    );
+    ui.add_space(6.0);
+
+    ui.horizontal(|ui| {
         ctx.label_primary(ui, tl!("Tools panel side"), t);
         let right = app.side_panels.tools_on_right();
         let mut side = if right { ToolsSide::Right } else { ToolsSide::Left };

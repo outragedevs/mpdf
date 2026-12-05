@@ -289,6 +289,9 @@ impl PdfCraftApp {
             window_state: Default::default(),
             styled: false,
             fonts_ready: false,
+            // The library's own arrangement; the desktop app starts from `installed`.
+            ui_layout: classic::UiLayout::Modern,
+            classic_menu_hidden: false,
             fonts_cjk: theme::CjkPreference::Default,
             control: None,
             bookmark_rename: None,
@@ -1050,16 +1053,20 @@ impl PdfCraftApp {
         if self.draws_window_frame() {
             window_controls::resize_edges(&ctx);
         }
-        chrome::tab_strip(self, ui);
-        // A document can hide the toolbars, the menu and the panels around it in its tab (ISO
-        // 32000-2 Table 147); the tab strip stays, and F8 brings the rest back (`viewer_prefs`).
-        let hidden = self.hidden_interface();
-        if !hidden.mode_bar(self.native_menu.is_some()) {
-            chrome::mode_bar(self, ui);
-        }
         // Whichever way another tab came to the front, it shows instead of the expanded view.
         if self.all_tools_full && self.all_tools_tab != self.shown_tab() {
             self.all_tools_full = false;
+        }
+        // A document can hide the toolbars, the menu and the panels around it in its tab (ISO
+        // 32000-2 Table 147); the tab strip stays, and F8 brings the rest back (`viewer_prefs`).
+        let hidden = self.hidden_interface();
+        if self.classic() {
+            classic::top_bars(self, ui);
+        } else {
+            chrome::tab_strip(self, ui);
+            if !hidden.mode_bar(self.native_menu.is_some()) {
+                chrome::mode_bar(self, ui);
+            }
         }
         if !hidden.window_ui {
             side_panels::show(self, ui);

@@ -70,6 +70,17 @@ impl PdfCraftApp {
                 self.select_all_keys(i, ctx);
             }
             self.tool_keys(i, ctx);
+            // Klassisch: Esc on the page closes the open tool, as its row's Close does, once the
+            // pages hold nothing of their own for it to end and no field has the keyboard.
+            if self.classic()
+                && self.classic_open_tool().is_some()
+                && !self.full_screen
+                && ctx.memory(|m| m.focused()).is_none()
+                && !self.pages_take_escape(ctx)
+                && self.page_keys.take(ctx, Key::Escape)
+            {
+                self.close_classic_tool();
+            }
             let keys = self.page_keys;
             if self.quick_tool == QuickTool::EditText
                 && let Some(doc) = self.session.get(self.views[i].id).filter(|d| d.allows_modification())

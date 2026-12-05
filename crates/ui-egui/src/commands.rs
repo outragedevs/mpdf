@@ -102,6 +102,8 @@ impl PdfCraftApp {
                 "comment.paste" => self.comment_clipboard.is_some(),
                 "view.previous_view" => self.active.and_then(|i| self.views.get(i)).is_some_and(|v| !v.back.is_empty()),
                 "view.next_view" => self.active.and_then(|i| self.views.get(i)).is_some_and(|v| !v.forward.is_empty()),
+                // Modern has no menu bar of its own: its menus are in the mode bar.
+                "view.menu_bar" => self.classic() && self.native_menu.is_none(),
                 _ => true,
             }
     }
@@ -278,6 +280,7 @@ impl PdfCraftApp {
             }
             "view.side_panel" => self.toggle_side_panel(),
             "view.tools_pane" => self.left_open = !self.left_open,
+            "view.menu_bar" => self.classic_menu_hidden = !self.classic_menu_hidden,
             "view.focus_page_input" => {
                 if let (Some(ctx), Some(view)) = (self.ctx.clone(), active.and_then(|i| self.views.get_mut(i))) {
                     // The page box in the toolbar (chrome.rs); select its label so typing replaces it.
@@ -831,6 +834,16 @@ impl PdfCraftApp {
         let mac = mac_shortcuts(ctx);
         let mut specs: Vec<_> = COMMANDS.iter().filter_map(|c| c.shortcut_for(mac).map(|s| (c, s))).collect();
         specs.sort_by_key(|(_, s)| std::cmp::Reverse(s.modifier_count()));
+        // Ctrl+F4 closes the document as well as Ctrl+W, as Windows programs do (File ▸ Close in
+        // Klassisch). Not on macOS, where ⌃F4 moves the keyboard between windows. Before F4 alone
+        // (the side panel) is read.
+        if !mac
+            && let Some(close) = commands::command("file.close")
+            && (!typing || close.in_text)
+            && ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::CTRL, Key::F4)))
+        {
+            self.dispatch_command(ctx, close.id);
+        }
         for (spec, s) in specs {
             // Keep the canvas's silent no-op when there is no previous/next view to visit.
             if matches!(spec.id, "view.previous_view" | "view.next_view") && !self.command_enabled(spec) {

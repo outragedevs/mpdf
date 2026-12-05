@@ -1,0 +1,212 @@
+//! Klassisch, the arrangement long-time users of classic desktop editors know: menu row, tabs with
+//! Start and Werkzeuge, one toolbar, a tool row with Close, navigation left, tools right.
+
+use egui::accesskit::Role;
+use egui_kittest::Harness;
+use egui_kittest::kittest::Queryable;
+use pdfcraft_ui_egui::PdfCraftApp;
+
+const WIDTH: f32 = 1400.0;
+
+fn pages(count: usize) -> Vec<u8> {
+    crate::support::fixtures::pdf_pages(count)
+}
+
+fn harness(layout: &'static str, setup: impl FnOnce(&mut PdfCraftApp) + 'static) -> Harness<'static, PdfCraftApp> {
+    let mut h = Harness::builder().with_size(egui::vec2(WIDTH, 900.0)).build_eframe(move |_cc| {
+        let mut app = PdfCraftApp::new();
+        app.set_option("language", "en").unwrap();
+        app.set_option("ui-layout", layout).unwrap();
+        app.open_bytes("doc.pdf", None, pages(5)).unwrap();
+        setup(&mut app);
+        app
+    });
+    h.run_steps(6);
+    h
+}
+
+fn has_button(h: &Harness<'static, PdfCraftApp>, label: &str) -> bool {
+    h.query_by_role_and_label(Role::Button, label).is_some()
+}
+
+#[test]
+fn classic_draws_its_bars_and_no_modern_chrome() {
+    let h = harness("classic", |_| {});
+    // The menu row, the Start and Werkzeuge tabs.
+    for title in ["File", "Edit", "View", "Window", "Help"] {
+        assert!(h.query_by_label(title).is_some(), "the {title} menu shows");
+    }
+    assert!(h.query_by_label("Sign").is_none(), "signing is under Edit, not a menu of its own");
+    assert!(h.query_by_role_and_label(Role::Tab, "Home").is_some(), "Start is a tab");
+    assert!(h.query_by_role_and_label(Role::Tab, "Tools").is_some(), "Werkzeuge is a tab");
+    // The toolbar: page box, zoom box, Select and Hand, Save greyed while nothing changed.
+    assert!(h.query_by_label("Current page").is_some());
+    assert!(h.query_all_by_label("Zoom").count() >= 1, "the zoom box and its presets");
+    assert!(has_button(&h, "Select (V)") && has_button(&h, "Hand (H)"));
+    // The right tool pane, expanded, with its default tools and More tools.
+    for tool in ["Create a PDF", "Combine files", "Organize pages", "Add comments", "Fill & Sign", "Add a stamp", "More tools"] {
+        assert!(has_button(&h, tool), "{tool} is in the tool pane");
+    }
+    // No mode bar, no rail page cluster, no floating bar.
+    assert!(h.query_by_label("Find tools and commands").is_none(), "the mode bar's search is not drawn");
+    assert!(h.query_by_label("Drag hotbar").is_none(), "the floating quick-action bar is not drawn");
+    assert!(!has_button(&h, "Dock navigation rail on Left"), "the rail is not drawn");
+}
+
+#[test]
+fn modern_keeps_its_own_chrome() {
+    let h = harness("modern", |_| {});
+    assert!(h.query_by_label("Find tools and commands").is_some(), "the mode bar shows");
+    assert!(h.query_by_label("Sign").is_some(), "Modern keeps its Sign menu");
+    assert!(h.query_by_role_and_label(Role::Tab, "Tools").is_none(), "no Werkzeuge tab");
+    assert!(!has_button(&h, "More tools"));
+}
+
+#[test]
+fn a_tool_opens_its_row_and_close_returns_to_the_plain_view() {
+    let mut h = harness("classic", |_| {});
+    h.get_by_role_and_label(Role::Button, "Add comments").click();
+    h.run_steps(3);
+    assert_eq!(h.state().left, pdfcraft_ui_egui::LeftPanel::Tool("comment"));
+    // The row: the tool's commands, and Close at its end.
+    assert!(h.query_by_role_and_label(Role::Button, "Close").is_some(), "the tool row has Close");
+    let close = h.get_by_role_and_label(Role::Button, "Close").rect();
+    // Highlight text is in the row (beside Close) and in the tool's panel in the pane.
+    let highlight = h
+        .query_all_by_role_and_label(Role::Button, "Highlight text")
+        .map(|n| n.rect())
+        .find(|r| (r.center().y - close.center().y).abs() < 2.0)
+        .expect("Highlight text is in the tool row");
+    assert!(highlight.right() < close.left(), "the commands are before Close: {highlight:?} {close:?}");
+    h.get_by_role_and_label(Role::Button, "Close").click();
+    h.run_steps(3);
+    assert_eq!(h.state().left, pdfcraft_ui_egui::LeftPanel::AllTools);
+    assert!(h.query_by_role_and_label(Role::Button, "Close").is_none(), "the row is gone");
+}
+
+#[test]
+fn escape_on_the_page_closes_the_open_tool() {
+    let mut h = harness("classic", |app| app.set_option("tool", "organize").unwrap());
+    assert!(h.state().views[0].organize);
+    h.key_press(egui::Key::Escape);
+    h.run_steps(3);
+    assert_eq!(h.state().left, pdfcraft_ui_egui::LeftPanel::AllTools);
+    assert!(!h.state().views[0].organize, "the page grid closes with the tool");
+}
+
+#[test]
+fn the_navigation_strip_opens_panels_at_the_left() {
+    let mut h = harness("classic", |app| app.set_option("panel", "none").unwrap());
+    let strip = h.get_by_role_and_label(Role::Button, "Bookmarks").rect();
+    assert!(strip.left() < 48.0, "the strip is at the window's left edge: {strip:?}");
+    h.get_by_role_and_label(Role::Button, "Bookmarks").click();
+    h.run_steps(3);
+    assert_eq!(h.state().right, Some(pdfcraft_ui_egui::RightPanel::Bookmarks));
+    let panel = h.get_by_label("This document has no bookmarks.").rect();
+    assert!(panel.left() > strip.right() && panel.right() < WIDTH / 2.0, "the panel opens beside the strip: {panel:?}");
+    // F4 closes it again, as in Modern.
+    h.key_press(egui::Key::F4);
+    h.run_steps(3);
+    assert_eq!(h.state().right, None);
+}
+
+#[test]
+fn shift_f4_collapses_the_tool_pane_to_its_strip() {
+    let mut h = harness("classic", |_| {});
+    assert!(has_button(&h, "More tools"));
+    h.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::F4);
+    h.run_steps(3);
+    assert!(!h.state().left_open);
+    assert!(!has_button(&h, "More tools"), "the list is put away");
+    let comments = h.get_by_role_and_label(Role::Button, "Add comments").rect();
+    assert!(comments.right() > WIDTH - 2.0 - 46.0 && comments.width() < 40.0, "an icon in the strip at the right edge: {comments:?}");
+    // An icon opens its tool and the pane with its panel.
+    h.get_by_role_and_label(Role::Button, "Add comments").click();
+    h.run_steps(3);
+    assert!(h.state().left_open);
+    assert_eq!(h.state().left, pdfcraft_ui_egui::LeftPanel::Tool("comment"));
+}
+
+#[test]
+fn f9_hides_and_shows_the_menu_row() {
+    let mut h = harness("classic", |_| {});
+    assert!(h.query_by_label("File").is_some());
+    h.key_press(egui::Key::F9);
+    h.run_steps(3);
+    assert!(h.state().classic_menu_hidden);
+    assert!(h.query_by_label("File").is_none(), "the menus are hidden");
+    h.key_press(egui::Key::F9);
+    h.run_steps(3);
+    assert!(h.query_by_label("File").is_some(), "and back");
+}
+
+#[test]
+fn the_page_box_jumps_on_enter() {
+    let mut h = harness("classic", |_| {});
+    h.get_by_label("Current page").click();
+    h.run_steps(2);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    h.get_by_label("Current page").type_text("4");
+    h.key_press(egui::Key::Enter);
+    h.run_steps(4);
+    assert_eq!(h.state().views[0].current, 3);
+}
+
+#[test]
+fn the_werkzeuge_tab_covers_the_document_until_its_tab_is_chosen() {
+    let mut h = harness("classic", |_| {});
+    h.get_by_role_and_label(Role::Tab, "Tools").click();
+    h.run_steps(3);
+    assert!(h.state().all_tools_full);
+    assert!(h.query_by_label("Current page").is_none(), "no document toolbar over the Werkzeuge tab");
+    h.get_by_label("doc.pdf").click();
+    h.run_steps(3);
+    assert!(!h.state().all_tools_full, "the document's tab brings it back");
+}
+
+#[test]
+fn the_layout_switches_live_through_the_control_option() {
+    let mut h = harness("classic", |_| {});
+    h.state_mut().set_option("ui-layout", "modern").unwrap();
+    h.run_steps(4);
+    assert!(h.query_by_label("Find tools and commands").is_some());
+    h.state_mut().set_option("ui-layout", "classic").unwrap();
+    h.run_steps(4);
+    assert!(h.query_by_label("Find tools and commands").is_none());
+    assert!(h.query_by_label("Current page").is_some());
+}
+
+#[test]
+fn a_tool_chosen_on_the_werkzeuge_tab_without_a_document_shows_its_panel() {
+    let mut h = Harness::builder().with_size(egui::vec2(WIDTH, 900.0)).build_eframe(|_cc| {
+        let mut app = PdfCraftApp::new();
+        app.set_option("language", "en").unwrap();
+        app.set_option("ui-layout", "classic").unwrap();
+        app
+    });
+    h.run_steps(4);
+    h.get_by_role_and_label(Role::Tab, "Tools").click();
+    h.run_steps(3);
+    h.get_by_label("Scan & OCR").click();
+    h.run_steps(3);
+    assert!(!h.state().all_tools_full);
+    assert_eq!(h.state().left, pdfcraft_ui_egui::LeftPanel::Tool("scan"));
+    // Its panel is in the pane, where its entries ask for the file to work on.
+    assert!(h.query_by_label("Back to all tools").is_some(), "the tool's panel shows on Home");
+}
+
+#[test]
+fn the_toolbar_gear_opens_the_quick_tools_window_without_docking_choices() {
+    let mut h = harness("classic", |_| {});
+    h.get_by_role_and_label(Role::Button, "Hotbar settings").click();
+    h.run_steps(3);
+    assert!(h.query_by_label("Add Tools to Hotbar").is_some(), "the tools window opens");
+    assert!(h.query_by_label("Stick to a side:").is_none(), "no docking in Klassisch");
+    // A tool added there joins the toolbar.
+    h.state_mut().set_option("hotbar-tools", "page.rotate").unwrap();
+    h.run_steps(3);
+    let rotate = pdfcraft_engine::commands::command("page.rotate").unwrap().label;
+    let button = h.get_by_role_and_label(Role::Button, rotate).rect();
+    let save = h.get_by_role_and_label(Role::Button, "Select (V)").rect();
+    assert!((button.center().y - save.center().y).abs() < 2.0, "in the toolbar row: {button:?}");
+}

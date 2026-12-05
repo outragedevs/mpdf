@@ -28,6 +28,17 @@ impl PdfCraftApp {
             }
             ("hotbar-tools", _) => self.hotbar.set_tools(value)?,
             ("hotbar-side", _) => self.hotbar.place(value)?,
+            ("ui-layout", _) => {
+                let layout = crate::classic::UiLayout::parse(value).ok_or("ui-layout must be classic or modern")?;
+                self.set_ui_layout(layout);
+            }
+            ("menu-bar", _) => {
+                self.classic_menu_hidden = match value {
+                    "shown" => false,
+                    "hidden" => true,
+                    _ => return Err("menu-bar must be shown or hidden".into()),
+                };
+            }
             ("language", _) => {
                 let language = i18n::normalize_pref(value).ok_or_else(|| {
                     let codes: Vec<&str> = std::iter::once(i18n::AUTO).chain(i18n::Lang::all().map(i18n::Lang::code)).collect();

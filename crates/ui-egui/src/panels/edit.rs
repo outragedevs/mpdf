@@ -129,7 +129,7 @@ pub(super) fn edit_panel(app: &mut PdfCraftApp, ui: &mut egui::Ui, t: &Tokens, g
 
 /// A tool entry with further commands (Add / Update / Remove): a caret at `caret` says it opens a
 /// menu, and each command is enabled by its own needs. Returns the command chosen.
-pub(super) fn actions_menu(
+pub(crate) fn actions_menu(
     app: &PdfCraftApp,
     ui: &egui::Ui,
     resp: &egui::Response,

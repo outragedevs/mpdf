@@ -27,6 +27,7 @@ macro_rules! tl_ctx {
 }
 pub mod canvas;
 mod chrome;
+pub mod classic;
 mod image_engine;
 pub use combine_grid::ThumbState as CombineThumb;
 pub use combine_ui::{Columns as CombineColumns, CombineView, Lock as CombineLock, SortKey};
@@ -752,6 +753,10 @@ pub struct PdfCraftApp {
     pub window_state: window_state::WindowState,
     styled: bool,
     fonts_ready: bool,
+    /// Preferences ▸ Layout: Klassisch or Modern (`classic.rs`). Saved as `layout`.
+    pub ui_layout: classic::UiLayout,
+    /// F9: Klassisch's menu row is hidden. Saved.
+    pub classic_menu_hidden: bool,
     /// The CJK fallback order the interface fonts follow (see `theme::install_fonts_for`).
     fonts_cjk: theme::CjkPreference,
     /// The window title last sent to the platform.
