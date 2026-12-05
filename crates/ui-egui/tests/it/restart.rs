@@ -268,3 +268,23 @@ fn a_file_still_opening_opens_after_the_restart() {
 
     assert_eq!(restart::ready(&h.ctx).map(|r| r.paths), Some(vec![open, later]), "the tab, then the file still opening");
 }
+
+/// A saved document whose file was deleted stays open with the only copy (`file_watch`): the
+/// restart keeps it in the recovery folder, with its path, instead of naming a file that is gone.
+#[test]
+fn a_document_whose_file_is_gone_is_kept_for_the_next_start() {
+    let folder = Folder::new("gone");
+    let (mut h, store) = harness_with_recovery(&folder);
+    let a = open_saved(&mut h, &folder, "a.pdf");
+    let b = open_saved(&mut h, &folder, "b.pdf");
+    std::fs::remove_file(&b).unwrap();
+
+    restart::request(&h.ctx, "test");
+    h.run_steps(5);
+
+    assert_eq!(restart::ready(&h.ctx).map(|r| r.paths), Some(vec![a]), "the file that is gone is not named");
+    let offered = RecoveryStore::new(store.dir()).list();
+    assert_eq!(offered.len(), 1, "the document whose file is gone waits in recovery");
+    assert_eq!((offered[0].name.as_str(), offered[0].path.as_deref()), ("b.pdf", Some(b.to_string_lossy().as_ref())));
+    assert_eq!(store.read(&offered[0].key).unwrap(), pdf_pages(2), "as it was open");
+}

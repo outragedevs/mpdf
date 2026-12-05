@@ -739,9 +739,10 @@ impl PdfCraftApp {
             self.autosave_into(store);
             without_file = self.snapshot_documents_without_file(store, &mut failed);
         } else {
-            // No recovery folder at all: a document in no file can't be kept either.
+            // No recovery folder at all: a document the next process can't open from a file
+            // can't be kept either.
             for view in &self.views {
-                if let Some(doc) = self.session.get(view.id).filter(|d| !d.dirty && d.path.is_none())
+                if let Some(doc) = self.session.get(view.id).filter(|d| !d.dirty && !crate::persist::recovery::reopens_from_disk(d))
                     && !failed.contains(&doc.name)
                 {
                     failed.push(doc.name.clone());
@@ -794,8 +795,11 @@ impl PdfCraftApp {
                 continue;
             }
             seen.push(view.id);
-            // A document with unsaved changes waits in the recovery folder, with its path.
-            if let Some(path) = self.session.get(view.id).filter(|d| !d.dirty).and_then(|d| d.path.as_deref()) {
+            // A document with unsaved changes waits in the recovery folder, with its path, as
+            // does one whose file is gone.
+            if let Some(path) =
+                self.session.get(view.id).filter(|d| !d.dirty && crate::persist::recovery::reopens_from_disk(d)).and_then(|d| d.path.as_deref())
+            {
                 paths.push(std::path::PathBuf::from(path));
             }
         }

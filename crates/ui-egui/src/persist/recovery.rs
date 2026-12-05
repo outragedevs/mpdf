@@ -341,6 +341,13 @@ fn read_meta(path: &Path) -> std::io::Result<RecoveryMeta> {
     serde_json::from_slice(&bytes).map_err(std::io::Error::other)
 }
 
+/// Whether a new process can open `doc` again from its file: it has a path, and a readable file
+/// is there. A document whose file was deleted stays open as it is (`file_watch`), with only this
+/// copy left.
+pub(crate) fn reopens_from_disk(doc: &pdfcraft_engine::Document) -> bool {
+    doc.path.as_deref().is_some_and(|path| std::fs::metadata(path).is_ok_and(|m| m.is_file()) && std::fs::File::open(path).is_ok())
+}
+
 fn now_secs() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
@@ -378,10 +385,13 @@ impl PdfCraftApp {
         }
     }
 
-    /// Snapshots into `store`, for a restart, of the documents in no file that have no unsaved
-    /// change (a compare report, a file dropped from another program): autosave doesn't write
-    /// them and the restart can't name them to open again, so nothing else would bring them back.
-    /// Returns the documents written; the names of those that couldn't be are added to `failed`.
+    /// Snapshots into `store`, for a restart, of the documents with no unsaved change that the
+    /// next process can't open from a file: those in no file (a compare report, a file dropped
+    /// from another program), and those whose file was deleted or can't be read any more, which
+    /// stay open as they are (`file_watch`). Autosave doesn't write them and the restart can't
+    /// name them to open again, so nothing else would bring them back. Returns the documents
+    /// written; the names of those that couldn't be are added to `failed`, and what was written of
+    /// them is removed, so no half-written snapshot is offered later.
     pub(crate) fn snapshot_documents_without_file(&mut self, store: &RecoveryStore, failed: &mut Vec<String>) -> Vec<pdfcraft_engine::DocId> {
         let mut ids: Vec<pdfcraft_engine::DocId> = Vec::new();
         for view in &self.views {
@@ -391,12 +401,12 @@ impl PdfCraftApp {
         }
         let mut written = Vec::new();
         for id in ids {
-            let Some(doc) = self.session.get(id).filter(|d| !d.dirty && d.path.is_none()) else { continue };
+            let Some(doc) = self.session.get(id).filter(|d| !d.dirty && !reopens_from_disk(d)) else { continue };
             let key = self.recovery_keys.entry(id).or_insert_with(|| format!("{}-{}-{}", now_secs(), std::process::id(), id.0)).clone();
             let meta = RecoveryMeta {
-                key,
+                key: key.clone(),
                 name: doc.name.clone(),
-                path: None,
+                path: doc.path.clone(),
                 saved_at: now_secs(),
                 encrypted: doc.info.encrypted,
                 instance: store.instance(),
@@ -405,6 +415,9 @@ impl PdfCraftApp {
                 Ok(()) => written.push(id),
                 Err(e) => {
                     log::warn!("couldn't keep {} for the restart: {e}", doc.name);
+                    // The PDF may be written without its metadata.
+                    store.remove(&key);
+                    self.recovery_keys.remove(&id);
                     if !failed.contains(&doc.name) {
                         failed.push(doc.name.clone());
                     }
@@ -760,6 +773,39 @@ mod idle_tests {
             }
             assert_eq!(delay, Duration::MAX);
         }
+    }
+}
+
+#[cfg(test)]
+mod restart_tests {
+    use super::idle_tests::TestDir;
+    use super::*;
+
+    /// A restart-only snapshot whose metadata can't be written leaves nothing behind: its PDF is
+    /// removed with its key, so no half-written snapshot is offered later, and the restart is
+    /// refused naming the document.
+    #[test]
+    fn a_half_written_restart_snapshot_is_removed() {
+        let dir = TestDir::new();
+        let store = RecoveryStore::new(dir.path().join("recovery"));
+        let mut app = PdfCraftApp::new();
+        // Autosave on: a refusal takes back only the restart's own snapshots.
+        app.enable_recovery(store.clone());
+        let bytes = app.session.create_blank(200.0, 300.0, 1).unwrap();
+        app.open_bytes("report.pdf", None, bytes.to_vec()).unwrap();
+        let id = app.views[0].id;
+        // A folder where the metadata goes: the PDF is written, its metadata can't be.
+        app.recovery_keys.insert(id, "half".into());
+        std::fs::create_dir_all(store.dir().join("half.json")).unwrap();
+
+        let ctx = egui::Context::default();
+        crate::restart::request(&ctx, "test");
+        app.answer_restart(&ctx);
+
+        let why = crate::restart::refused(&ctx).unwrap_or_default();
+        assert!(why.contains("report.pdf"), "refused, naming the document: {why}");
+        assert!(!store.dir().join("half.pdf").exists(), "no PDF without its metadata");
+        assert!(!app.recovery_keys.contains_key(&id), "the key is let go");
     }
 }
 
