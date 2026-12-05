@@ -368,6 +368,7 @@ fn vertex<'a>(mesh: &'a Mesh, indices: &[u32], at: usize) -> Option<&'a Vertex> 
 }
 
 /// An axis-aligned rectangle of one colour whose texture coordinates follow its sides.
+#[derive(Clone, Copy)]
 pub(crate) struct Quad {
     /// In points.
     min: egui::Pos2,

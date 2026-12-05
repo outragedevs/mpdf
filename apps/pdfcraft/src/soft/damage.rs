@@ -238,6 +238,11 @@ pub(crate) struct Damage {
     /// judge the part of the region that scrolled in, while `current` judges what is outside it
     /// (a tile across the region's edge would otherwise be redrawn outside it whenever the
     /// content moved).
+    ///
+    /// While a frame is marked, `inside` holds only the content's marks, each folded in with the
+    /// tile's `current` hash at that moment (what was drawn there before it), so everything else
+    /// is hashed once, not twice. [`finish`](Self::finish) folds in `current` as it ends: the
+    /// result tells apart the same things in another order as well as hashing them all in turn.
     previous_inside: Vec<u64>,
     inside: Vec<u64>,
     /// This frame's scroll region and its tiles.
@@ -354,9 +359,14 @@ impl Damage {
         }
     }
 
+    /// Whether `area` (window pixels) reaches into this frame's scroll region.
+    pub(crate) fn over_region(&self, area: PixelRect) -> bool {
+        self.region.as_ref().is_some_and(|grid| !area.intersect(grid.region.rect).is_empty())
+    }
+
     /// Marks the window's tiles alone for something with the hash `hash` drawn within `area`
-    /// (window pixels); only the tiles that see the region's content (`inside`) when it is
-    /// `content` of the region.
+    /// (window pixels): `current`, or when it is `content` of the region only the tiles that see
+    /// the region's content (`inside`).
     fn add_screen(&mut self, area: PixelRect, hash: u64, content: bool) {
         let area = area.intersect(PixelRect::new(0, 0, self.width, self.height));
         if area.is_empty() {
@@ -367,10 +377,12 @@ impl Damage {
         for row in tile(area.y0)..=tile(area.y1 - 1) {
             let start = row.saturating_mul(self.columns);
             let range = start.saturating_add(first_column)..=start.saturating_add(last_column);
-            if let Some(tiles) = self.inside.get_mut(range.clone()) {
-                tiles.iter_mut().for_each(|tile| *tile = mix(*tile, hash));
-            }
-            if !content && let Some(tiles) = self.current.get_mut(range) {
+            if content {
+                // With what was drawn under it so far, as the order matters.
+                if let (Some(tiles), Some(under)) = (self.inside.get_mut(range.clone()), self.current.get(range)) {
+                    tiles.iter_mut().zip(under).for_each(|(tile, under)| *tile = mix(*tile, mix(hash, *under)));
+                }
+            } else if let Some(tiles) = self.current.get_mut(range) {
                 tiles.iter_mut().for_each(|tile| *tile = mix(*tile, hash));
             }
         }
@@ -399,6 +411,8 @@ impl Damage {
 
     /// Ends the frame: the rectangles to redraw, which don't overlap. Empty when nothing changed.
     pub(crate) fn finish(&mut self) -> Vec<PixelRect> {
+        // The content's marks with everything else drawn in the tile (see `inside`).
+        self.inside.iter_mut().zip(&self.current).for_each(|(inside, current)| *inside = mix(*current, *inside));
         let everything = self.previous.len() != self.current.len();
         let everything_inside = self.previous_inside.len() != self.inside.len();
         let forced = self.forced.take().map(|rect| rect.intersect(PixelRect::new(0, 0, self.width, self.height)));
