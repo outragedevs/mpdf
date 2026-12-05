@@ -683,7 +683,8 @@ impl PdfCraftApp {
     /// document with unsaved changes then gets a recovery snapshot, also while autosave is off,
     /// and the recovery folder is let go, so the next start offers them, with those in no file (a
     /// compare report), which nothing else would bring back. The saved documents are named to
-    /// open again, in tab order. If a snapshot can't be written, the restart is refused
+    /// open again, in tab order, then the files asked for that aren't open yet. If a snapshot
+    /// can't be written, the restart is refused
     /// and the window and its documents stay: unsaved work is never left behind.
     pub(crate) fn answer_restart(&mut self, ctx: &egui::Context) {
         let Some(reason) = restart::pending(ctx) else { return };
@@ -781,6 +782,17 @@ impl PdfCraftApp {
             // A document with unsaved changes waits in the recovery folder, with its path.
             if let Some(path) = self.session.get(view.id).filter(|d| !d.dirty).and_then(|d| d.path.as_deref()) {
                 paths.push(std::path::PathBuf::from(path));
+            }
+        }
+        // Files asked for that aren't open yet (read in the background, waiting for room in its
+        // queue, or for their password) open in the next process too, after the tabs. A
+        // recovery snapshot being opened stays in the recovery folder, which offers it again.
+        let asked = self.pending_opens.iter().filter(|p| p.recovered.is_none()).filter_map(|p| p.path.clone());
+        let asked = asked.chain(self.deferred_opens.iter().map(|d| d.path.clone()));
+        let asked = asked.chain(self.password_prompt.iter().filter(|p| p.recovered.is_none()).filter_map(|p| p.path.clone()));
+        for path in asked.map(std::path::PathBuf::from) {
+            if !paths.contains(&path) {
+                paths.push(path);
             }
         }
         restart::answer(ctx, restart::Restart { paths });

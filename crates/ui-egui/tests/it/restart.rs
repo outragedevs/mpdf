@@ -251,3 +251,20 @@ fn nothing_changes_a_document_after_the_restart_is_ready() {
     assert!(doc.dirty, "the change the snapshot holds is not undone");
     assert_eq!(offered_by_a_new_instance(store.dir()), 1);
 }
+
+/// A file asked for that is still being opened, or waits for its password, opens in the next
+/// process too: the restart doesn't drop it.
+#[test]
+fn a_file_still_opening_opens_after_the_restart() {
+    let folder = Folder::new("opening");
+    let (mut h, _store) = harness_with_recovery(&folder);
+    let open = open_saved(&mut h, &folder, "a.pdf");
+    let later = folder.0.join("later.pdf");
+    std::fs::write(&later, pdf_pages(1)).unwrap();
+    assert_eq!(h.state_mut().open_path(&later.to_string_lossy()), pdfcraft_ui_egui::OpenOutcome::Pending, "read in the background");
+
+    restart::request(&h.ctx, "test");
+    h.run_steps(5);
+
+    assert_eq!(restart::ready(&h.ctx).map(|r| r.paths), Some(vec![open, later]), "the tab, then the file still opening");
+}

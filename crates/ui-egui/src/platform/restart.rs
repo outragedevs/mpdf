@@ -16,8 +16,9 @@ use std::path::PathBuf;
 /// What the app hands over once it is ready to be started again.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Restart {
-    /// The documents saved on disk, in tab order, to open in the new process. Documents with
-    /// unsaved changes are not here: they wait in the recovery folder.
+    /// The documents saved on disk, in tab order, then the files asked for that weren't open
+    /// yet, to open in the new process. Documents with unsaved changes are not here: they wait
+    /// in the recovery folder.
     pub paths: Vec<PathBuf>,
 }
 
