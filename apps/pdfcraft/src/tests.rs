@@ -83,6 +83,18 @@ fn a_relaunch_runs_this_program_with_the_rest_of_its_environment() {
     assert_eq!(args_of(&super::relaunch_command(exe, &[])), ["--new-window"]);
 }
 
+/// Files another launch handed over while the window got ready to restart open in the new
+/// process, after the documents, each once.
+#[test]
+fn a_relaunch_takes_the_files_handed_over_meanwhile() {
+    use pdfcraft_ui_egui::OsEvent;
+    use std::path::PathBuf;
+    let mut paths = vec![PathBuf::from("a.pdf")];
+    let late = vec![OsEvent::Open(vec!["b.pdf".into(), "a.pdf".into()]), OsEvent::Quit, OsEvent::Combine(vec!["c.pdf".into()])];
+    super::add_late_files(&mut paths, late);
+    assert_eq!(paths, [PathBuf::from("a.pdf"), PathBuf::from("b.pdf"), PathBuf::from("c.pdf")]);
+}
+
 /// The new process opens a window of its own: its files are never handed to another running
 /// mPDF, which would open them and leave no window on wgpu offering the unsaved changes.
 #[test]

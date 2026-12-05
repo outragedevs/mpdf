@@ -93,6 +93,16 @@ impl Server {
         Self { inbox: Arc::default() }
     }
 
+    /// Take no more files, as dropping it does, and hand back the requests the UI hasn't picked
+    /// up yet, in the order they arrived. The process that starts itself again on wgpu passes
+    /// them on: their launches were told `ok` and opened no window of their own.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn close(self) -> Vec<OsEvent> {
+        let mut inbox = self.inbox.lock().unwrap_or_else(PoisonError::into_inner);
+        inbox.closed = true;
+        std::mem::take(&mut inbox.events)
+    }
+
     /// The queue the UI drains every frame (`PdfCraftApp::os_events`). Files that arrived before
     /// the window existed are in the first batch. A batch also brings the window forward, as the
     /// new window it replaces would have been.
@@ -649,6 +659,23 @@ mod tests {
         }
         assert!(matches!(claim_at(&path, &["C:\\b.pdf".into()], true, false), Claim::HandedOff));
         assert!(matches!(poll().as_slice(), [OsEvent::Open(p)] if p == &["C:\\b.pdf"]));
+    }
+
+    /// Closed, the server takes no more files, and the requests the UI hadn't picked up come
+    /// back, in order, to go to the process that starts next.
+    #[test]
+    fn a_closed_server_hands_back_what_the_ui_did_not_take() {
+        let server = Server::new();
+        let inbox = Arc::clone(&server.inbox);
+        let mut poll = server.connect(&egui::Context::default());
+        assert!(deliver(&inbox, vec!["taken.pdf".into()], false));
+        assert_eq!(poll().len(), 1, "picked up by the UI");
+        assert!(deliver(&inbox, vec!["a.pdf".into()], false));
+        assert!(deliver(&inbox, vec!["b.pdf".into()], true));
+        let left = server.close();
+        assert_eq!(left, [OsEvent::Open(vec!["a.pdf".into()]), OsEvent::Combine(vec!["b.pdf".into()])]);
+        assert!(!deliver(&inbox, vec!["c.pdf".into()], false), "refused once closed");
+        assert!(poll().is_empty());
     }
 
     #[test]

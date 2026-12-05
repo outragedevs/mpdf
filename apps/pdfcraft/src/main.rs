@@ -273,9 +273,11 @@ fn main() -> eframe::Result {
         return match restart {
             None => Ok(()),
             // Let go of the single-instance socket first, so the new process opens its own window
-            // instead of handing its files to this one, which is closing.
-            Some((reason, paths)) => {
-                drop(instance);
+            // instead of handing its files to this one, which is closing. Files later launches
+            // handed over meanwhile, which the app no longer took, go to the new process too.
+            Some((reason, mut paths)) => {
+                let late = instance.map(single_instance::Server::close).unwrap_or_default();
+                add_late_files(&mut paths, late);
                 relaunch(&reason, &paths)
             }
         };
@@ -363,6 +365,22 @@ fn relaunch_command(exe: &std::path::Path, paths: &[std::path::PathBuf]) -> std:
     let mut command = std::process::Command::new(exe);
     command.arg("--new-window").args(paths).env("PDFCRAFT_RENDERER", "wgpu");
     command
+}
+
+/// Adds to `paths` the files of requests later launches handed over that the app didn't take
+/// before getting ready to restart (`late`, in the order they arrived), each once. Files sent to
+/// Combine files open as documents: the new process takes plain files only, and they are not lost.
+#[cfg_attr(not(any(windows, test)), expect(dead_code, reason = "the CPU painter, and so the restart, is on Windows alone"))]
+fn add_late_files(paths: &mut Vec<std::path::PathBuf>, late: Vec<pdfcraft_ui_egui::OsEvent>) {
+    use pdfcraft_ui_egui::OsEvent;
+    for event in late {
+        let (OsEvent::Open(files) | OsEvent::Combine(files)) = event else { continue };
+        for file in files.into_iter().map(std::path::PathBuf::from) {
+            if !paths.contains(&file) {
+                paths.push(file);
+            }
+        }
+    }
 }
 
 /// Start this program again on wgpu ([`relaunch_command`]) and end this one. The unsaved changes
