@@ -388,21 +388,35 @@ fn relaunch_command(exe: &std::path::Path, restart_files: Option<&str>, control:
 
 /// Start this program again on wgpu ([`relaunch_command`]) and end this one. The unsaved changes
 /// are already in the recovery folder, with this instance's lock on it let go, so if the new
-/// process can't be started nothing is lost: the error is logged, this process ends with it, and
-/// the next start offers them. Never tried twice.
+/// process can't be started nothing is lost: the error is logged ([`relaunch_failed`]), this
+/// process ends with it, and the next start offers them. Never tried twice.
 #[cfg(windows)]
 fn relaunch(reason: &str, restart_files: Option<&str>, control: Option<&str>) -> eframe::Result {
     log::warn!("restarting on wgpu: {reason}");
     match std::env::current_exe().and_then(|exe| relaunch_command(&exe, restart_files, control).spawn()) {
         Ok(_) => Ok(()),
         Err(e) => {
-            let e = format!(
-                "couldn't start mPDF again on wgpu ({e}) after the window could no longer be shown ({reason}); start mPDF again: it offers the unsaved changes and opens the saved documents"
-            );
+            let store = pdfcraft_ui_egui::RecoveryStore::default_dir().map(pdfcraft_ui_egui::RecoveryStore::new);
+            let e = relaunch_failed(&e, reason, restart_files, store.as_ref());
             log::error!("{e}");
             Err(eframe::Error::AppCreation(e.into()))
         }
     }
+}
+
+/// The new process couldn't be started (`error`) after the window was lost (`reason`): the list
+/// of saved documents written for it (`restart_files`, in `store`) is removed, as only that
+/// process would have been told its name and nothing else ever opens it, and the message says
+/// what the next start brings back: the unsaved changes, and the saved documents only through
+/// "reopen last session".
+#[cfg_attr(not(any(windows, test)), expect(dead_code, reason = "the CPU painter, and so the restart, is on Windows alone"))]
+fn relaunch_failed(error: &std::io::Error, reason: &str, restart_files: Option<&str>, store: Option<&pdfcraft_ui_egui::RecoveryStore>) -> String {
+    if let (Some(list), Some(store)) = (restart_files, store) {
+        store.take_restart_files(list);
+    }
+    format!(
+        "couldn't start mPDF again on wgpu ({error}) after the window could no longer be shown ({reason}); start mPDF again: it offers the unsaved changes, and the saved documents open again only with \"reopen last session\" on"
+    )
 }
 
 /// The frame cap while effects are reduced. The CPU painter (`software`) keeps the `max_fps`

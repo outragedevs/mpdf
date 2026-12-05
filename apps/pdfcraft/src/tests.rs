@@ -108,6 +108,24 @@ fn a_relaunch_names_the_list_of_files_to_open() {
     assert!(parsed.files.is_empty() && parsed.options.is_empty());
 }
 
+/// When the new process can't be started, the list written for it is removed (nothing else would
+/// ever open it), and the message promises only what the next start brings back.
+#[test]
+fn a_failed_relaunch_removes_its_list_and_says_what_comes_back() {
+    let dir = std::env::temp_dir().join(format!("mpdf-relaunch-failed-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let store = pdfcraft_ui_egui::RecoveryStore::new(&dir);
+    let list = store.write_restart_files(&["a.pdf".to_string()]).unwrap().expect("a list");
+    let other = store.write_restart_files(&["b.pdf".to_string()]).unwrap().expect("a list");
+    let error = std::io::Error::new(std::io::ErrorKind::NotFound, "no such program");
+    let message = super::relaunch_failed(&error, "lost", Some(&list), Some(&store));
+    assert!(!dir.join(&list).exists(), "the list is removed");
+    assert!(dir.join(&other).exists(), "another restart's list stays");
+    assert!(message.contains("no such program") && message.contains("lost"), "{message}");
+    assert!(message.contains("offers the unsaved changes") && message.contains("reopen last session"), "{message}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The new process opens a window of its own: it never only brings another running mPDF
 /// forward, which would leave no window offering the unsaved changes.
 #[test]
