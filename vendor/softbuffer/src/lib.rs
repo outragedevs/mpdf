@@ -89,14 +89,21 @@ pub struct Scroll {
     pub dy: i32,
 }
 
-/// PdfCraft patch: how [`Buffer::present_with_scroll`] showed the moved pixels.
+/// PdfCraft patch: how [`Buffer::present_with_scroll`] showed the moved pixels, and how many
+/// pixels it copied from the buffer (each rectangle clipped to the buffer; overlaps count twice).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Scrolled {
     /// The window moved its own pixels; only the damage (and what the move could not fill) was
     /// copied from the buffer.
-    InWindow,
+    InWindow {
+        /// Pixels copied from the buffer.
+        copied: u64,
+    },
     /// The moved pixels were copied from the buffer with the damage, as [`Buffer::present_with_damage`] would.
-    Copied,
+    Copied {
+        /// Pixels copied from the buffer.
+        copied: u64,
+    },
 }
 
 /// A surface for drawing to a window with software buffers.

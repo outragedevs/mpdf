@@ -195,12 +195,12 @@ impl Painter {
                 let copied = match composed.scroll.as_ref().and_then(scroll_hand_over) {
                     // The window moves its own pixels and only the rest is copied; what was
                     // copied is what reached the window.
-                    Some((scroll, copy)) => buffer.present_with_scroll(scroll, &copy).map(|scrolled| {
-                        if scrolled == softbuffer::Scrolled::InWindow {
-                            let area = |r: &softbuffer::Rect| u64::from(r.width.get()) * u64::from(r.height.get());
-                            painted.presented = copy.iter().map(area).sum();
-                            painted.moved = area(&scroll.moved);
+                    Some((scroll, copy)) => buffer.present_with_scroll(scroll, &copy).map(|scrolled| match scrolled {
+                        softbuffer::Scrolled::InWindow { copied } => {
+                            painted.presented = copied;
+                            painted.moved = u64::from(scroll.moved.width.get()) * u64::from(scroll.moved.height.get());
                         }
+                        softbuffer::Scrolled::Copied { copied } => painted.presented = copied,
                     }),
                     None => buffer.present_with_damage(&[damage]),
                 };

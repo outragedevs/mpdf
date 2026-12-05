@@ -198,6 +198,16 @@ pub(crate) fn scroll_plan(
     Some((scroll.area, scroll.moved))
 }
 
+/// PdfCraft patch: the pixels of `rects` clipped to a `width` × `height` buffer, as many as a
+/// present copies (overlaps count twice).
+pub(crate) fn copied_pixels(rects: &[Rect], width: NonZeroU32, height: NonZeroU32) -> u64 {
+    rects
+        .iter()
+        .filter_map(|rect| clip_rect(*rect, width, height))
+        .map(|rect| u64::from(rect.width.get()) * u64::from(rect.height.get()))
+        .sum()
+}
+
 /// PdfCraft patch: the rectangle with these edges, `None` when it is empty or starts left of
 /// or above the buffer (a rectangle Windows reports back, such as `ScrollDC`'s update rectangle).
 pub(crate) fn rect_from_edges(left: i32, top: i32, right: i32, bottom: i32) -> Option<Rect> {
@@ -370,6 +380,17 @@ mod tests {
         ] {
             assert_eq!(plan(scroll, SHOWN), None, "{why}");
         }
+    }
+
+    #[test]
+    fn copied_pixels_count_what_lies_in_the_buffer() {
+        let size = (NonZeroU32::new(800).unwrap(), NonZeroU32::new(600).unwrap());
+        let rects = [
+            rect(0, 0, 10, 10),
+            rect(790, 590, 100, 100),
+            rect(900, 0, 5, 5),
+        ];
+        assert_eq!(copied_pixels(&rects, size.0, size.1), 100 + 100);
     }
 
     #[test]

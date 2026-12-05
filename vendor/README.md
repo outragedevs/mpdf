@@ -59,7 +59,7 @@ The patches change the Win32 backend and add one method:
    size) and the move lies in the buffer and writes only where it has a source (`util::scroll_plan`,
    tested on every platform). Otherwise, or when `ScrollDC` fails, `scroll.moved` is copied from
    the buffer with the damage, as on every other backend, and the result says which way it went
-   (`Scrolled`). A locked or disconnected session needs no check: Windows repaints the whole
+   (`Scrolled`, with the pixels it copied from the buffer). A locked or disconnected session needs no check: Windows repaints the whole
    window on return, which `present_kept` answers from the buffer. `Rect` derives `PartialEq` and
    `Eq` for these comparisons. This is the only patch with new `unsafe` (the `ScrollDC`,
    `GetUpdateRect`, `IsIconic` and `GetClientRect` calls, each in its own block with a `SAFETY`

@@ -540,21 +540,26 @@ impl<D: HasDisplayHandle, W: HasWindowHandle> BufferInterface for BufferImpl<'_,
         let state = window_state(self.window.0, self.buffer);
         let plan = scroll_plan(scroll, self.buffer.width, self.buffer.height, state);
         let mut rects = damage.to_vec();
-        let scrolled = match plan
+        let in_window = match plan
             .map(|(area, moved)| scroll_window(self.dc.0, area, moved, scroll.dx, scroll.dy))
         {
             Some(Ok(uncovered)) => {
                 rects.extend(uncovered);
-                Scrolled::InWindow
+                true
             }
             Some(Err(())) | None => {
                 rects.push(scroll.moved);
-                Scrolled::Copied
+                false
             }
         };
         copy_to_window(self.window.0, self.dc.0, self.buffer, &rects)?;
         self.buffer.presented = true;
-        Ok(scrolled)
+        let copied = crate::util::copied_pixels(&rects, self.buffer.width, self.buffer.height);
+        Ok(if in_window {
+            Scrolled::InWindow { copied }
+        } else {
+            Scrolled::Copied { copied }
+        })
     }
 }
 

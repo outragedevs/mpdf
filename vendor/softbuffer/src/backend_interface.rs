@@ -58,6 +58,8 @@ pub(crate) trait BufferInterface {
         Self: Sized,
     {
         let rects: Vec<Rect> = damage.iter().copied().chain([scroll.moved]).collect();
-        self.present_with_damage(&rects).map(|()| Scrolled::Copied)
+        let copied = crate::util::copied_pixels(&rects, self.width(), self.height());
+        self.present_with_damage(&rects)
+            .map(|()| Scrolled::Copied { copied })
     }
 }
