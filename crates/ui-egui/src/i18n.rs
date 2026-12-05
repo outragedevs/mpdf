@@ -512,6 +512,10 @@ fn named_as<'a>(name: &str, s: &'a str) -> &'a str {
 
 /// German for the strings this fork adds, which the shared catalogs don't have.
 const LOCAL_DE: &[(&str, &str)] = &[
+    ("Couldn't add the cover sheet: {e}", "Das Deckblatt konnte nicht eingefügt werden: {e}"),
+    ("Couldn't add the stamp {name}: {e}", "Der Stempel {name} konnte nicht eingefügt werden: {e}"),
+    ("Cover sheet: put it behind this page", "Deckblatt: hinter diese Seite legen"),
+    ("Stamp: put a signature under this page's text", "Stempel: Unterschrift unter den Text dieser Seite legen"),
     ("{name}: use a PNG or JPEG image", "{name}: Verwenden Sie ein PNG- oder JPEG-Bild"),
     (
         "This stamp is a GIF, PCX or JPEG 2000 image, which mPDF no longer reads. Create it again from a PNG, JPEG, TIFF or BMP image, or delete it.",
