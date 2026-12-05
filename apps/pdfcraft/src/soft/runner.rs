@@ -71,8 +71,8 @@ use winit::window::{Window, WindowId};
 use super::compose::FrameInput;
 use super::fault::Fault;
 use super::loop_rules::{
-    OwedFrame, PaintAnswer, RESTART_POLL, RESTART_WAIT, Recovery, SessionWatch, answer_paint, next_wake, on_present_failure, paced_interval,
-    restart_retry_after, retry_after, saves_geometry, waits_for_retry,
+    OwedFrame, PaintAnswer, RESTART_POLL, RESTART_WAIT, Recovery, RestartWait, SessionWatch, answer_paint, next_wake, on_present_failure,
+    paced_interval, restart_retry_after, restart_wait, retry_after, saves_geometry, waits_for_retry,
 };
 use super::pacing::{HIDDEN_INTERVAL, earliest_frame, needs_paint, wake_at};
 use super::painter::Painter;
@@ -116,7 +116,7 @@ pub(crate) enum Ended<'a> {
     Fallback { reason: String, app_creator: eframe::AppCreator<'a> },
     /// The window could no longer be presented, even with a new presenter. The app kept its
     /// unsaved work for the next start and closed; `paths` are the saved documents it had open, in
-    /// tab order. Empty if it didn't answer in time: its last autosave stands.
+    /// tab order.
     Restart { reason: String, paths: Vec<PathBuf> },
 }
 
@@ -291,9 +291,11 @@ impl Handler<'_> {
     }
 
     /// Asks the app to get ready for a restart, and runs its logic until it is, for at most
-    /// [`RESTART_WAIT`]. Ready, the loop ends with [`Ended::Restart`]. If the app refuses, it goes on
-    /// running and the window is painted as well as it can be: the paint already scheduled tries
-    /// again, with a new presenter, and the app is asked again only after [`restart_retry_after`].
+    /// [`RESTART_WAIT`]. Ready, the loop ends with [`Ended::Restart`]. If the app refuses, or
+    /// doesn't answer in time (the request is then taken back, so it never answers later), it goes
+    /// on running and the window is painted as well as it can be: the paint already scheduled
+    /// tries again, with a new presenter, and the app is asked again only after
+    /// [`restart_retry_after`]. Only the app's answer says every unsaved change was kept.
     fn ask_restart(&mut self, event_loop: &ActiveEventLoop, reason: String) {
         if waits_for_retry(self.restart_not_before, Instant::now()) {
             return;
@@ -304,33 +306,35 @@ impl Handler<'_> {
         let deadline = Instant::now() + RESTART_WAIT;
         loop {
             let close = matches!(running.frame(event_loop, true), Ok(Pass { close: true, .. }));
-            if let Some(ready) = restart::ready(&running.ctx) {
-                self.restart = Some((reason, ready.paths));
-                self.shut_down(event_loop);
-                return;
+            let ready = restart::ready(&running.ctx);
+            let refused = restart::refused(&running.ctx);
+            match restart_wait(ready.is_some(), refused.is_some(), close, Instant::now() >= deadline) {
+                RestartWait::Restart => {
+                    self.restart = Some((reason, ready.map(|r| r.paths).unwrap_or_default()));
+                    self.shut_down(event_loop);
+                    return;
+                }
+                RestartWait::KeepRunning => {
+                    let why = refused.unwrap_or_else(|| {
+                        restart::withdraw(&running.ctx);
+                        format!("no answer within {RESTART_WAIT:?}")
+                    });
+                    self.refusals = self.refusals.saturating_add(1);
+                    let wait = restart_retry_after(self.refusals);
+                    self.restart_not_before = Some(Instant::now() + wait);
+                    log::error!(
+                        "the app refused to restart ({why}), attempt {}; the window stays and is painted as it can be, the app is asked again in {wait:?} at the earliest",
+                        self.refusals
+                    );
+                    return;
+                }
+                RestartWait::Closed => {
+                    // The app closed meanwhile without answering (the user quit): nothing to restart.
+                    self.shut_down(event_loop);
+                    return;
+                }
+                RestartWait::Wait => std::thread::sleep(RESTART_POLL),
             }
-            if let Some(why) = restart::refused(&running.ctx) {
-                self.refusals = self.refusals.saturating_add(1);
-                let wait = restart_retry_after(self.refusals);
-                self.restart_not_before = Some(Instant::now() + wait);
-                log::error!(
-                    "the app refused to restart ({why}), attempt {}; the window stays and is painted as it can be, the app is asked again in {wait:?} at the earliest",
-                    self.refusals
-                );
-                return;
-            }
-            if close {
-                // The app closed meanwhile without answering (the user quit): nothing to restart.
-                self.shut_down(event_loop);
-                return;
-            }
-            if Instant::now() >= deadline {
-                log::error!("the app didn't get ready to restart within {RESTART_WAIT:?}; its last autosave stands");
-                self.restart = Some((reason, Vec::new()));
-                self.shut_down(event_loop);
-                return;
-            }
-            std::thread::sleep(RESTART_POLL);
         }
     }
 

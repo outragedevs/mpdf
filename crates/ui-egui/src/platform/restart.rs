@@ -65,6 +65,17 @@ pub fn refused(ctx: &egui::Context) -> Option<String> {
     }
 }
 
+/// Take back a request the app has not answered yet, so it never answers it later: the caller
+/// stopped waiting and keeps the window. Whether a request was taken back; an answer already
+/// given stays.
+pub fn withdraw(ctx: &egui::Context) -> bool {
+    if pending(ctx).is_none() {
+        return false;
+    }
+    ctx.data_mut(|d| d.remove::<State>(id()));
+    true
+}
+
 /// The reason of a request the app has not answered yet.
 pub(crate) fn pending(ctx: &egui::Context) -> Option<String> {
     match state(ctx) {
@@ -120,5 +131,21 @@ mod tests {
         request(&ctx, "again");
         assert_eq!(refused(&ctx), None);
         assert_eq!(pending(&ctx).as_deref(), Some("again"));
+    }
+
+    #[test]
+    fn only_an_unanswered_request_is_withdrawn() {
+        let ctx = egui::Context::default();
+        assert!(!withdraw(&ctx), "nothing to take back");
+        request(&ctx, "first");
+        assert!(withdraw(&ctx));
+        assert_eq!(pending(&ctx), None);
+        assert_eq!(ready(&ctx), None);
+        assert_eq!(refused(&ctx), None);
+        request(&ctx, "second");
+        let restart = Restart { paths: vec![PathBuf::from("a.pdf")] };
+        answer(&ctx, restart.clone());
+        assert!(!withdraw(&ctx), "an answer stays");
+        assert_eq!(ready(&ctx), Some(restart));
     }
 }

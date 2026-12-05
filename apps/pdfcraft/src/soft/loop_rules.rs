@@ -13,7 +13,8 @@ const FIRST_RETRY: Duration = Duration::from_millis(50);
 const LAST_RETRY: Duration = Duration::from_secs(1);
 
 /// How long the app gets to answer a restart request (keep its unsaved work and let its recovery
-/// folder go) before the window ends without its answer.
+/// folder go). Unanswered by then, the request is taken back and the window stays, as after a
+/// refusal: without the answer nothing says the latest changes were kept.
 pub(crate) const RESTART_WAIT: Duration = Duration::from_secs(2);
 
 /// The pause between two of the app's logic passes while it is waited for.
@@ -113,6 +114,35 @@ pub(crate) fn restart_retry_after(refusals: u32) -> Duration {
     // 2 s doubled five times is past the last wait already.
     let doublings = refusals.saturating_sub(1).min(5);
     FIRST_RESTART_RETRY.saturating_mul(1 << doublings).min(LAST_RESTART_RETRY)
+}
+
+/// Where waiting for the app's answer to a restart request stands after one of its passes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RestartWait {
+    /// The app kept its unsaved work and closed: start it again.
+    Restart,
+    /// The app refused, or didn't answer in time: it goes on running with its documents, and is
+    /// asked again later.
+    KeepRunning,
+    /// The app closed without answering (the user quit): nothing to restart.
+    Closed,
+    /// No answer yet: run another pass.
+    Wait,
+}
+
+/// Where the wait stands: `ready` or `refused` when the app answered so, `closed` when its window
+/// closed, `timed_out` once [`RESTART_WAIT`] has passed. A restart needs the app's answer, which
+/// says every unsaved change was kept; running out of time never restarts.
+pub(crate) fn restart_wait(ready: bool, refused: bool, closed: bool, timed_out: bool) -> RestartWait {
+    if ready {
+        RestartWait::Restart
+    } else if refused || (timed_out && !closed) {
+        RestartWait::KeepRunning
+    } else if closed {
+        RestartWait::Closed
+    } else {
+        RestartWait::Wait
+    }
 }
 
 /// What a failed present leads to.
@@ -234,6 +264,17 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::*;
+
+    #[test]
+    fn a_restart_needs_the_apps_answer() {
+        assert_eq!(restart_wait(true, false, false, false), RestartWait::Restart);
+        assert_eq!(restart_wait(true, false, true, true), RestartWait::Restart, "ready, then closed");
+        assert_eq!(restart_wait(false, true, false, false), RestartWait::KeepRunning);
+        assert_eq!(restart_wait(false, false, false, true), RestartWait::KeepRunning, "no answer in time keeps the window");
+        assert_eq!(restart_wait(false, false, true, false), RestartWait::Closed);
+        assert_eq!(restart_wait(false, false, true, true), RestartWait::Closed, "the user quit meanwhile");
+        assert_eq!(restart_wait(false, false, false, false), RestartWait::Wait);
+    }
 
     fn ms(n: u64) -> Duration {
         Duration::from_millis(n)
