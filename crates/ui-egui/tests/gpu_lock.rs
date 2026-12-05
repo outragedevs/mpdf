@@ -71,6 +71,8 @@ struct Call {
 /// functions it calls.
 #[derive(Default)]
 struct Body {
+    /// The `as` names in scope (`use crate::gpu as lock;`), so `lock()` counts as `gpu()`.
+    renames: BTreeMap<String, Call>,
     renders: bool,
     takes_lock: bool,
     lock_calls: usize,
@@ -85,28 +87,29 @@ impl<'ast> Visit<'ast> for Body {
         syn::visit::visit_expr_method_call(self, call);
     }
 
-    fn visit_expr_call(&mut self, call: &'ast syn::ExprCall) {
-        // `Harness::render(&mut h)`: the method called through its type, the receiver first.
-        if let syn::Expr::Path(path) = &*call.func
-            && let [.., ty, method] = path.path.segments.iter().collect::<Vec<_>>()[..]
+    fn visit_expr_path(&mut self, path: &'ast syn::ExprPath) {
+        let segments: Vec<&syn::PathSegment> = path.path.segments.iter().collect();
+        // `Harness::render(&mut h)` or `.map(Harness::render)`: the method named through its type.
+        if let [.., ty, method] = segments[..]
             && (ty.ident == "Harness" || ty.ident == "HarnessBuilder")
-            && RENDER_METHODS.iter().any(|(m, args)| method.ident == *m && call.args.len() == args + 1)
+            && RENDER_METHODS.iter().any(|(m, _)| method.ident == *m)
         {
             self.renders = true;
         }
-        syn::visit::visit_expr_call(self, call);
-    }
-
-    fn visit_expr_path(&mut self, path: &'ast syn::ExprPath) {
         // `shot(…)`, `helpers::shot(…)`, `crate::support::shot(…)`, or `shot` handed on as a
         // callback; local variables resolve to no function and drop out.
-        if let Some(name) = path.path.segments.last() {
-            let modules = path.path.segments.iter().rev().skip(1).rev().map(|s| s.ident.to_string());
-            let path_modules = modules.filter(|m| !matches!(m.as_str(), "crate" | "self" | "super")).collect();
-            self.calls.insert(Call { path: path_modules, name: name.ident.to_string() });
+        if let Some((name, modules)) = segments.split_last() {
+            let path = modules.iter().map(|s| s.ident.to_string()).filter(|m| !matches!(m.as_str(), "crate" | "self" | "super"));
+            let mut call = Call { path: path.collect(), name: name.ident.to_string() };
+            if call.path.is_empty()
+                && let Some(renamed) = self.renames.get(&call.name)
+            {
+                call = renamed.clone();
+            }
             // `gpu()` and `flag.then(crate::gpu)` both name it.
-            self.takes_lock |= name.ident == "gpu";
-            self.lock_calls += usize::from(name.ident == "gpu");
+            self.takes_lock |= call.name == "gpu";
+            self.lock_calls += usize::from(call.name == "gpu");
+            self.calls.insert(call);
         }
         syn::visit::visit_expr_path(self, path);
     }
@@ -139,8 +142,20 @@ struct Functions {
     file: String,
     module: Vec<String>,
     found: Vec<Function>,
-    /// `use crate::support::shot as capture;` anywhere in the file: `capture` names `shot`.
-    renames: BTreeMap<String, Call>,
+    /// The `as` names in scope, innermost last: `use crate::support::shot as capture;` makes
+    /// `capture` name `shot` in its module or block.
+    renames: Vec<BTreeMap<String, Call>>,
+}
+
+/// The `as` names the `use` items of one module or block bring in (not those of nested items).
+fn scope_renames<'a>(items: impl Iterator<Item = &'a syn::Item>) -> BTreeMap<String, Call> {
+    let mut out = BTreeMap::new();
+    for item in items {
+        if let syn::Item::Use(u) = item {
+            renames(&u.tree, &mut Vec::new(), &mut out);
+        }
+    }
+    out
 }
 
 /// Records the `as` names a `use` tree brings in, under the modules before them.
@@ -165,18 +180,30 @@ fn renames(tree: &syn::UseTree, prefix: &mut Vec<String>, out: &mut BTreeMap<Str
 }
 
 impl<'ast> Visit<'ast> for Functions {
-    fn visit_item_use(&mut self, item: &'ast syn::ItemUse) {
-        renames(&item.tree, &mut Vec::new(), &mut self.renames);
+    fn visit_file(&mut self, file: &'ast syn::File) {
+        self.renames.push(scope_renames(file.items.iter()));
+        syn::visit::visit_file(self, file);
+        self.renames.pop();
     }
 
     fn visit_item_mod(&mut self, m: &'ast syn::ItemMod) {
+        // A module sees its own `use` items, not its parent's.
+        let items = m.content.iter().flat_map(|(_, items)| items.iter());
+        self.renames.push(scope_renames(items));
         self.module.push(m.ident.to_string());
         syn::visit::visit_item_mod(self, m);
         self.module.pop();
+        self.renames.pop();
     }
 
     fn visit_item_fn(&mut self, f: &'ast syn::ItemFn) {
-        let mut body = Body::default();
+        // Its body's `use` items over those around it.
+        let mut in_scope = self.renames.last().cloned().unwrap_or_default();
+        in_scope.extend(scope_renames(f.block.stmts.iter().filter_map(|s| match s {
+            syn::Stmt::Item(item) => Some(item),
+            _ => None,
+        })));
+        let mut body = Body { renames: in_scope.clone(), ..Body::default() };
         body.visit_block(&f.block);
         self.found.push(Function {
             file: self.file.clone(),
@@ -189,16 +216,19 @@ impl<'ast> Visit<'ast> for Functions {
             calls: body.calls,
             locked: holds_lock(f),
         });
+        self.renames.push(in_scope);
         syn::visit::visit_item_fn(self, f);
+        self.renames.pop();
     }
 }
 
-/// Whether a signature names `Harness`: one borrowed, taken or returned outlives the guard.
+/// Whether a signature names `Harness` or `HarnessBuilder`: one borrowed, taken or returned
+/// outlives the guard (a builder made with `.wgpu()` already holds its device).
 struct MentionsHarness(bool);
 
 impl<'ast> Visit<'ast> for MentionsHarness {
     fn visit_path_segment(&mut self, segment: &'ast syn::PathSegment) {
-        self.0 |= segment.ident == "Harness";
+        self.0 |= segment.ident == "Harness" || segment.ident == "HarnessBuilder";
         syn::visit::visit_path_segment(self, segment);
     }
 }
@@ -301,17 +331,13 @@ fn file_module(file: &str) -> Vec<String> {
 /// `crate::support::shot` to every function whose module path ends with the modules it names.
 fn unlocked(files: &[(String, String)]) -> syn::Result<Vec<Finding>> {
     let mut all = Vec::new();
-    let mut aliases: BTreeMap<String, BTreeMap<String, Call>> = BTreeMap::new();
     for (path, source) in files {
-        let mut functions = Functions { file: path.clone(), module: file_module(path), found: Vec::new(), renames: BTreeMap::new() };
+        let mut functions = Functions { file: path.clone(), module: file_module(path), found: Vec::new(), renames: Vec::new() };
         functions.visit_file(&syn::parse_file(source)?);
         all.extend(functions.found);
-        aliases.insert(path.clone(), functions.renames);
     }
     // Functions are numbered by their place in `all`.
     let resolve = |from: &Function, call: &Call| -> Vec<usize> {
-        let renamed = aliases.get(&from.file).and_then(|r| r.get(&call.name)).filter(|_| call.path.is_empty());
-        let call = renamed.unwrap_or(call);
         let named = |pick: &dyn Fn(&Function) -> bool| -> Vec<usize> {
             all.iter().enumerate().filter(|(_, f)| f.name == call.name && pick(f)).map(|(i, _)| i).collect()
         };
@@ -685,6 +711,43 @@ fn through_a_renamed_import() {
 }
 
 #[test]
+fn relocks_through_an_alias() {
+    use crate::gpu as lock_gpu;
+    let _gpu = crate::gpu();
+    let _again = lock_gpu();
+}
+
+fn locked_builder() -> HarnessBuilder<App> {
+    let _gpu = crate::gpu();
+    Harness::builder().wgpu()
+}
+
+#[test]
+fn builder_outlives_the_lock() {
+    let _h = locked_builder().build_eframe(|_| App::default());
+}
+
+#[test]
+fn alias_of_a_quiet_helper() {
+    use quiet::shot as capture;
+    let mut h = harness();
+    capture(&mut h);
+}
+
+#[test]
+fn alias_of_a_rendering_helper() {
+    use crate::support::support_shot as capture;
+    let mut h = harness();
+    capture(&mut h);
+}
+
+#[test]
+fn render_method_as_a_value() {
+    let mut h = harness();
+    let _ = Some(&mut h).map(Harness::render);
+}
+
+#[test]
 fn only_a_comment_mentions_rendering() {
     // Do not call h.render() here, and no "wgpu()" either.
     let mut h = harness();
@@ -732,6 +795,10 @@ pub fn support_shot(h: &mut Harness<'static, App>) {
             "render_through_its_type",
             "relocks_through_a_callback",
             "through_a_renamed_import",
+            "relocks_through_an_alias",
+            "builder_outlives_the_lock",
+            "alias_of_a_rendering_helper",
+            "render_method_as_a_value",
         ]
     );
     // Where a lock exists but covers nothing, the fix is to move it: a second one would deadlock.
@@ -748,8 +815,9 @@ pub fn support_shot(h: &mut Harness<'static, App>) {
             "guard_dropped_before_the_render",
             "guard_moved_and_dropped",
             "guard_moved_by_a_macro",
+            "builder_outlives_the_lock",
         ]
     );
     let relock: Vec<&str> = findings.iter().filter(|f| f.kind == Kind::Relock).map(|f| f.test.as_str()).collect();
-    assert_eq!(relock, ["locks_twice", "locks_twice_in_itself", "helper_relocks", "relocks_through_a_callback"]);
+    assert_eq!(relock, ["locks_twice", "locks_twice_in_itself", "helper_relocks", "relocks_through_a_callback", "relocks_through_an_alias"]);
 }
