@@ -95,6 +95,50 @@ struct ViewFrame {
     region: Option<u64>,
     /// Pixels where the painter's buffer differs from the frame drawn whole.
     mismatched: usize,
+    /// Pixels where the window, handed each frame as the painter says (moving its own pixels
+    /// when they moved, on every other such frame copying them instead), differs from the buffer.
+    on_screen: usize,
+}
+
+/// What the window shows after `composed` is handed to it from `buffer` (`width` pixels a row):
+/// the window moves its own pixels as `ScrollPresent` says (as `ScrollDC` does), then copies the
+/// rest from the buffer; or, when `copy_moved`, copies the moved pixels instead, as when the
+/// window can't move them; or copies the one `present` rectangle.
+fn show(window: &mut [u32], buffer: &[u32], width: usize, composed: &super::Composed, copy_moved: bool) {
+    let copy = |window: &mut [u32], rect: PixelRect| {
+        for y in rect.y0.max(0)..rect.y1 {
+            for x in rect.x0.max(0)..rect.x1 {
+                let at = y as usize * width + x as usize;
+                if let (Some(to), Some(from)) = (window.get_mut(at), buffer.get(at)) {
+                    *to = *from;
+                }
+            }
+        }
+    };
+    match (&composed.scroll, copy_moved) {
+        (Some(scroll), false) => {
+            let before = window.to_vec();
+            let area = scroll.area;
+            for y in scroll.moved.y0..scroll.moved.y1 {
+                for x in scroll.moved.x0..scroll.moved.x1 {
+                    let (sx, sy) = (x - scroll.dx, y - scroll.dy);
+                    if (area.x0..area.x1).contains(&sx) && (area.y0..area.y1).contains(&sy) {
+                        window[y as usize * width + x as usize] = before[sy as usize * width + sx as usize];
+                    }
+                }
+            }
+            scroll.copy.iter().for_each(|rect| copy(window, *rect));
+        }
+        (Some(scroll), true) => {
+            copy(window, scroll.moved);
+            scroll.copy.iter().for_each(|rect| copy(window, *rect));
+        }
+        (None, _) => {
+            if let Some(present) = composed.present {
+                copy(window, present);
+            }
+        }
+    }
 }
 
 /// The app with a document in one continuous page view, drawn by the CPU painter.
@@ -103,6 +147,10 @@ struct View {
     painters: Rc<RefCell<Painters>>,
     shifting: Vec<u32>,
     in_place: Vec<u32>,
+    /// What the window shows of the painter's frames (`show`).
+    window: Vec<u32>,
+    /// Frames handed to the window by moving its pixels so far.
+    scrolled: usize,
     size: (usize, usize),
 }
 
@@ -130,7 +178,7 @@ impl View {
         let pixels = size * scale;
         let size = (pixels.x.round() as usize, pixels.y.round() as usize);
         let len = size.0 * size.1;
-        Self { harness, painters, shifting: vec![0; len], in_place: vec![0; len], size }
+        Self { harness, painters, shifting: vec![0; len], in_place: vec![0; len], window: vec![0; len], scrolled: 0, size }
     }
 
     /// Runs one pass with `events` and composes it on the last frame.
@@ -153,7 +201,13 @@ impl View {
         let mut whole = vec![0; self.shifting.len()];
         painters.whole.compose(&mut whole, self.size, false, &input);
         let mismatched = whole.iter().zip(&self.shifting).filter(|(a, b)| a != b).count();
-        ViewFrame { painted: composed.painted, in_place: in_place.painted.pixels, region: scroll.map(|s| area(s.rect)), mismatched }
+        let copy_moved = composed.scroll.is_some() && {
+            self.scrolled += 1;
+            self.scrolled.is_multiple_of(2)
+        };
+        show(&mut self.window, &self.shifting, self.size.0, &composed, copy_moved);
+        let on_screen = self.window.iter().zip(&self.shifting).filter(|(a, b)| a != b).count();
+        ViewFrame { painted: composed.painted, in_place: in_place.painted.pixels, region: scroll.map(|s| area(s.rect)), mismatched, on_screen }
     }
 
     /// Runs passes until the pages' pictures are in and nothing changes any more.
@@ -230,6 +284,7 @@ fn scrolls_by_moving_pixels(layout: Layout) {
         ));
         let report = || report.join("\n");
         assert_eq!(frame.mismatched, 0, "{layout:?} frame {i}: the painter's buffer is the frame drawn whole:\n{}", report());
+        assert_eq!(frame.on_screen, 0, "{layout:?} frame {i}: the window shows the painter's buffer:\n{}", report());
         if frame.painted.shifted == 0 {
             continue;
         }
@@ -259,6 +314,7 @@ fn scrolls_by_moving_pixels(layout: Layout) {
         }
     }
     assert!(fast >= 20 && slow >= 20, "{layout:?}: the wheel scrolled the pages by moving pixels:\n{}", report.join("\n"));
+    assert!(view.scrolled >= fast + slow, "{layout:?}: every frame that moved pixels moved the window's too");
     // Shown with `--nocapture`: the pixels of every frame.
     eprintln!("{layout:?}\n{}", report.join("\n"));
 }
@@ -398,8 +454,10 @@ fn compose_bench() {
             s.unchanged, s.shift, s.mark, s.finish, s.raster, s.total, s.pixels, s.presented
         )
     };
-    for (speed, every) in [("20/s", 3_usize), ("5/s", 6)] {
-        let mut view = View::new(30, BENCH);
+    let maximised = Layout { size: egui::vec2(2560.0, 1377.0), ..BENCH };
+    for (layout, (speed, every)) in [BENCH, maximised].into_iter().flat_map(|layout| [("20/s", 3_usize), ("5/s", 6)].map(|speed| (layout, speed))) {
+        eprintln!("{:?}", layout.size);
+        let mut view = View::new(30, layout);
         view.settle();
         {
             view.harness.step();

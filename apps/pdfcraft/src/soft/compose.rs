@@ -39,7 +39,24 @@ pub(crate) struct Composed {
     pub redrawn: Vec<PixelRect>,
     /// The one rectangle to hand to the window; `None` leaves the window's picture as it is.
     pub present: Option<PixelRect>,
+    /// The same picture handed over another way, when pixels moved: the window moves its own
+    /// pixels as the buffer's moved, and only the rest is copied from the buffer.
+    pub scroll: Option<ScrollPresent>,
     pub painted: Painted,
+}
+
+/// How to show a frame whose pixels moved without copying them all from the buffer: the window
+/// moves the pixels of `area` it shows by (`dx`, `dy`), only into `moved`, as the buffer's moved
+/// (`shift_rows_except`), and then `copy` is copied from the buffer as a frame's `present` is.
+/// Afterwards the window shows the buffer, pixel for pixel, wherever it did before. If the window
+/// can't move its pixels, `moved` and `copy` copied from the buffer show the same.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ScrollPresent {
+    pub area: PixelRect,
+    pub moved: PixelRect,
+    pub dx: i32,
+    pub dy: i32,
+    pub copy: Vec<PixelRect>,
 }
 
 struct Stored {
@@ -289,6 +306,10 @@ impl Composer {
         }
         let mut moved = None;
         let mut shifted = 0_u64;
+        // Where the window's own pixels can move, and what it then still needs from the buffer:
+        // what is drawn again, and what kept its pixels inside the moved part's bounds (the
+        // window's move covers those too).
+        let mut scroll = None;
         if let Some((rect, dx, dy)) = shift {
             // Checked above, so it moves. What keeps its pixels stays where it is, and what is
             // drawn again next needs none of the old ones.
@@ -296,6 +317,10 @@ impl Composer {
             moved = shift_rows_except(target, width, rect, dx, dy, &keep);
             shifted = moved.map_or(0, |(_, count)| count);
             moved = moved.filter(|(bounds, _)| !bounds.is_empty());
+            if let Some((bounds, _)) = moved {
+                let still = self.damage.still().iter().map(|still| still.intersect(bounds)).filter(|still| !still.is_empty());
+                scroll = Some(ScrollPresent { area: rect, moved: bounds, dx, dy, copy: redrawn.iter().copied().chain(still).collect() });
+            }
         }
         let moved = moved.map(|(bounds, _)| bounds);
         #[cfg(test)]
@@ -335,8 +360,11 @@ impl Composer {
         // where they are now.
         self.taken = self.exposed.take();
         let present = present_bounds(&redrawn, [self.taken, moved].into_iter().flatten().reduce(PixelRect::union), window);
+        if let (Some(scroll), Some(taken)) = (scroll.as_mut(), self.taken.map(|taken| taken.intersect(window)).filter(|taken| !taken.is_empty())) {
+            scroll.copy.push(taken);
+        }
         self.invalidated = false;
-        Composed { painted: Painted { pixels, presented: present.map_or(0, area), shifted }, redrawn, present }
+        Composed { painted: Painted { pixels, presented: present.map_or(0, area), shifted }, redrawn, present, scroll }
     }
 
     fn set_textures(&mut self, delta: &TexturesDelta) {
@@ -404,6 +432,7 @@ fn draw_content(target: &mut Target<'_>, job: &MeshJob<'_>, region: ScrollRegion
 /// move out of `rect` is dropped, and what the move leaves behind keeps its old pixels, to be drawn
 /// again. A move as far as `rect` is wide or tall, or a `rect` not inside the buffer, moves
 /// nothing: the region is then to be drawn whole. Says whether the pixels moved.
+#[cfg(test)]
 #[must_use]
 pub(crate) fn shift_rows(target: &mut [u32], width: usize, rect: PixelRect, dx: i32, dy: i32) -> bool {
     shift_fits(target.len(), width, rect, dx, dy) && shift_rows_except(target, width, rect, dx, dy, &[]).is_some()
