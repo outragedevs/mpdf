@@ -620,3 +620,43 @@ fn the_page_views_marks_leave_a_frame_unchanged() {
     composer.unchanged(&with_other, 1.0, &textures, 1.0);
     assert!(!composer.unchanged(&with_other, 1.0, &textures, 1.0), "a callback that paints counts as changed");
 }
+
+/// What the window shows after `composed` is handed to it from `buffer` (`width` pixels a row):
+/// the window moves its own pixels as `ScrollPresent` says (as `ScrollDC` does), then copies the
+/// rest from the buffer; or, when `copy_moved`, copies the moved pixels instead, as when the
+/// window can't move them; or copies the one `present` rectangle.
+pub(super) fn show(window: &mut [u32], buffer: &[u32], width: usize, composed: &super::Composed, copy_moved: bool) {
+    let copy = |window: &mut [u32], rect: PixelRect| {
+        let (x0, x1) = (rect.x0.max(0) as usize, (rect.x1.max(0) as usize).min(width));
+        for y in rect.y0.max(0) as usize..rect.y1.max(0) as usize {
+            let row = y * width + x0..y * width + x1.max(x0);
+            if let (Some(to), Some(from)) = (window.get_mut(row.clone()), buffer.get(row)) {
+                to.copy_from_slice(from);
+            }
+        }
+    };
+    match (&composed.scroll, copy_moved) {
+        (Some(scroll), false) => {
+            let before = window.to_vec();
+            let area = scroll.area;
+            for y in scroll.moved.y0..scroll.moved.y1 {
+                for x in scroll.moved.x0..scroll.moved.x1 {
+                    let (sx, sy) = (x - scroll.dx, y - scroll.dy);
+                    if (area.x0..area.x1).contains(&sx) && (area.y0..area.y1).contains(&sy) {
+                        window[y as usize * width + x as usize] = before[sy as usize * width + sx as usize];
+                    }
+                }
+            }
+            scroll.copy.iter().for_each(|rect| copy(window, *rect));
+        }
+        (Some(scroll), true) => {
+            copy(window, scroll.moved);
+            scroll.copy.iter().for_each(|rect| copy(window, *rect));
+        }
+        (None, _) => {
+            if let Some(present) = composed.present {
+                copy(window, present);
+            }
+        }
+    }
+}

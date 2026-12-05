@@ -100,47 +100,6 @@ struct ViewFrame {
     on_screen: usize,
 }
 
-/// What the window shows after `composed` is handed to it from `buffer` (`width` pixels a row):
-/// the window moves its own pixels as `ScrollPresent` says (as `ScrollDC` does), then copies the
-/// rest from the buffer; or, when `copy_moved`, copies the moved pixels instead, as when the
-/// window can't move them; or copies the one `present` rectangle.
-fn show(window: &mut [u32], buffer: &[u32], width: usize, composed: &super::Composed, copy_moved: bool) {
-    let copy = |window: &mut [u32], rect: PixelRect| {
-        for y in rect.y0.max(0)..rect.y1 {
-            for x in rect.x0.max(0)..rect.x1 {
-                let at = y as usize * width + x as usize;
-                if let (Some(to), Some(from)) = (window.get_mut(at), buffer.get(at)) {
-                    *to = *from;
-                }
-            }
-        }
-    };
-    match (&composed.scroll, copy_moved) {
-        (Some(scroll), false) => {
-            let before = window.to_vec();
-            let area = scroll.area;
-            for y in scroll.moved.y0..scroll.moved.y1 {
-                for x in scroll.moved.x0..scroll.moved.x1 {
-                    let (sx, sy) = (x - scroll.dx, y - scroll.dy);
-                    if (area.x0..area.x1).contains(&sx) && (area.y0..area.y1).contains(&sy) {
-                        window[y as usize * width + x as usize] = before[sy as usize * width + sx as usize];
-                    }
-                }
-            }
-            scroll.copy.iter().for_each(|rect| copy(window, *rect));
-        }
-        (Some(scroll), true) => {
-            copy(window, scroll.moved);
-            scroll.copy.iter().for_each(|rect| copy(window, *rect));
-        }
-        (None, _) => {
-            if let Some(present) = composed.present {
-                copy(window, present);
-            }
-        }
-    }
-}
-
 /// The app with a document in one continuous page view, drawn by the CPU painter.
 struct View {
     harness: Harness<'static, PdfCraftApp>,
@@ -205,7 +164,7 @@ impl View {
             self.scrolled += 1;
             self.scrolled.is_multiple_of(2)
         };
-        show(&mut self.window, &self.shifting, self.size.0, &composed, copy_moved);
+        super::tests::show(&mut self.window, &self.shifting, self.size.0, &composed, copy_moved);
         let on_screen = self.window.iter().zip(&self.shifting).filter(|(a, b)| a != b).count();
         ViewFrame { painted: composed.painted, in_place: in_place.painted.pixels, region: scroll.map(|s| area(s.rect)), mismatched, on_screen }
     }
@@ -351,10 +310,14 @@ struct Spent {
     total: f64,
     pixels: u64,
     presented: u64,
+    /// Pixels copied from the buffer when the window moves its own (`ScrollPresent`), else
+    /// `presented`.
+    copied: u64,
 }
 
 impl Spent {
-    fn of(composer: &Composer, unchanged: std::time::Duration, total: std::time::Duration, painted: &Painted) -> Self {
+    fn of(composer: &Composer, unchanged: std::time::Duration, total: std::time::Duration, composed: &super::Composed) -> Self {
+        let painted = &composed.painted;
         let us = |d: std::time::Duration| d.as_secs_f64() * 1e6;
         let p = composer.phases;
         Self {
@@ -366,6 +329,7 @@ impl Spent {
             total: us(total),
             pixels: painted.pixels,
             presented: painted.presented,
+            copied: composed.scroll.as_ref().map_or(painted.presented, |scroll| scroll.copy.iter().map(|rect| area(*rect)).sum()),
         }
     }
 }
@@ -391,6 +355,7 @@ fn medians(frames: &[Spent]) -> Spent {
         total: median(|s| s.total),
         pixels: median_u(|s| s.pixels),
         presented: median_u(|s| s.presented),
+        copied: median_u(|s| s.copied),
     }
 }
 
@@ -435,8 +400,8 @@ impl View {
         let in_place = painters.in_place.compose(&mut self.in_place, self.size, true, &input);
         let in_place_total = t.elapsed();
         (
-            Spent::of(&painters.shifting, shifting_unchanged, shifting_total, &composed.painted),
-            Spent::of(&painters.in_place, in_place_unchanged, in_place_total, &in_place.painted),
+            Spent::of(&painters.shifting, shifting_unchanged, shifting_total, &composed),
+            Spent::of(&painters.in_place, in_place_unchanged, in_place_total, &in_place),
             composed.painted.shifted > 0,
         )
     }
@@ -450,8 +415,8 @@ impl View {
 fn compose_bench() {
     let line = |name: &str, s: &Spent| {
         format!(
-            "{name:<22} unchanged {:7.1} shift {:7.1} mark {:7.1} finish {:7.1} raster {:7.1} total {:7.1} µs  drawn {:8} presented {:8}",
-            s.unchanged, s.shift, s.mark, s.finish, s.raster, s.total, s.pixels, s.presented
+            "{name:<22} unchanged {:7.1} shift {:7.1} mark {:7.1} finish {:7.1} raster {:7.1} total {:7.1} µs  drawn {:8} presented {:8} copied {:8}",
+            s.unchanged, s.shift, s.mark, s.finish, s.raster, s.total, s.pixels, s.presented, s.copied
         )
     };
     let maximised = Layout { size: egui::vec2(2560.0, 1377.0), ..BENCH };

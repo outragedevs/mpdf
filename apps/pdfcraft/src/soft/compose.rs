@@ -308,7 +308,7 @@ impl Composer {
         let mut shifted = 0_u64;
         // Where the window's own pixels can move, and what it then still needs from the buffer:
         // what is drawn again, and what kept its pixels inside the moved part's bounds (the
-        // window's move covers those too).
+        // window's move writes over those too, with the pixels from above or below them).
         let mut scroll = None;
         if let Some((rect, dx, dy)) = shift {
             // Checked above, so it moves. What keeps its pixels stays where it is, and what is
@@ -360,8 +360,10 @@ impl Composer {
         // where they are now.
         self.taken = self.exposed.take();
         let present = present_bounds(&redrawn, [self.taken, moved].into_iter().flatten().reduce(PixelRect::union), window);
-        if let (Some(scroll), Some(taken)) = (scroll.as_mut(), self.taken.map(|taken| taken.intersect(window)).filter(|taken| !taken.is_empty())) {
-            scroll.copy.push(taken);
+        // Pixels the window lost (`expose`) may lie where the move takes its source from; such a
+        // frame copies everything it presents.
+        if self.taken.is_some_and(|taken| !taken.intersect(window).is_empty()) {
+            scroll = None;
         }
         self.invalidated = false;
         Composed { painted: Painted { pixels, presented: present.map_or(0, area), shifted }, redrawn, present, scroll }

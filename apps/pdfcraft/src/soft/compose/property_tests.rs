@@ -35,6 +35,9 @@ struct Run {
     history: Vec<TexturesDelta>,
     /// The state of the garbage a new buffer starts with.
     noise: u32,
+    /// Frames whose pixels moved so far: every other one the screen moves its own pixels
+    /// (`ScrollPresent`), the others copy them, as when the window can't move them.
+    scrolled: usize,
 }
 
 /// What one frame gave.
@@ -72,6 +75,7 @@ impl Run {
             kept: false,
             history: Vec::new(),
             noise: 0x1234_5678,
+            scrolled: 0,
         };
         run.reallocate();
         run
@@ -128,12 +132,11 @@ impl Run {
         let composed = frame.compose(&mut self.incremental, &mut self.buffer, self.kept);
         self.kept = true;
         let width = frame.size.0;
-        if let Some(rect) = composed.present {
-            for y in rect.y0 as usize..rect.y1 as usize {
-                let row = y * width + rect.x0 as usize..y * width + rect.x1 as usize;
-                self.screen[row.clone()].copy_from_slice(&self.buffer[row]);
-            }
-        }
+        let copy_moved = composed.scroll.is_some() && {
+            self.scrolled += 1;
+            self.scrolled.is_multiple_of(2)
+        };
+        super::tests::show(&mut self.screen, &self.buffer, width, &composed, copy_moved);
 
         let mut fresh = Composer::default();
         for earlier in &self.history {
@@ -524,4 +527,29 @@ fn a_refused_shift_draws_the_whole_region_and_matches_the_full_repaint() {
     let Some(next) = run.step(&Step::ScrollShifted(-40.0)) else { panic!("the window has pixels") };
     assert_eq!(first_difference(&next.buffer, &next.full, next.width), None, "{:?}", next.composed);
     assert!(next.composed.painted.shifted > 0, "{:?}", next.composed);
+}
+
+#[test]
+fn a_scroll_frame_is_handed_over_as_a_move_unless_the_window_lost_pixels_in_it() {
+    let mut run = Run::of(tall_scene());
+    run.step(&Step::Nothing);
+    let Some(moved) = run.step(&Step::ScrollShifted(-40.0)) else { panic!("the window has pixels") };
+    let Some(scroll) = &moved.composed.scroll else { panic!("a pure scroll moves the window's pixels: {:?}", moved.composed) };
+    assert_eq!((scroll.dx, scroll.dy), (0, -40), "{scroll:?}");
+    assert_eq!(first_difference(&moved.screen, &moved.full, moved.width), None, "screen: {:?}", moved.composed);
+
+    // The window loses pixels in the list, and the next frame scrolls before answering that:
+    // moving the window's pixels would carry the lost ones along, so everything is copied.
+    let width = run.scene.size.0 as i32;
+    let lost = PixelRect::new(20, 100, 200, 140);
+    for y in lost.y0..lost.y1 {
+        for x in lost.x0..lost.x1 {
+            run.screen[(y * width + x) as usize] = LOST;
+        }
+    }
+    run.incremental.expose(lost);
+    run.scrolled = 0; // the next scroll frame would move the window's pixels
+    let Some(frame) = run.step(&Step::ScrollShifted(-30.0)) else { panic!("the window has pixels") };
+    assert!(frame.composed.painted.shifted > 0 && frame.composed.scroll.is_none(), "{:?}", frame.composed);
+    assert_eq!(first_difference(&frame.screen, &frame.full, frame.width), None, "screen: {:?}", frame.composed);
 }
