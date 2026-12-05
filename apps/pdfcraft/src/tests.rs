@@ -62,7 +62,7 @@ fn machine_remote_no_gpu() -> super::machine::Machine {
 #[test]
 fn a_relaunch_forces_wgpu_and_never_restarts_again() {
     use std::path::{Path, PathBuf};
-    let c = super::relaunch_command(Path::new("mpdf.exe"), &[PathBuf::from("a.pdf")]);
+    let c = super::relaunch_command(Path::new("mpdf.exe"), &[PathBuf::from("a.pdf")], None);
     assert_eq!(env_of(&c, "PDFCRAFT_RENDERER"), Some("wgpu"));
     assert_eq!(args_of(&c), ["--new-window", "a.pdf"]);
     assert!(!super::draws_in_software(super::renderer_choice(Some("wgpu")), &machine_remote_no_gpu()));
@@ -73,14 +73,29 @@ fn a_relaunch_runs_this_program_with_the_rest_of_its_environment() {
     use std::path::{Path, PathBuf};
     let exe = Path::new(r"C:\Program Files\mPDF\mpdf.exe");
     let paths = [PathBuf::from(r"C:\Docs\Angebot „A“.pdf"), PathBuf::from(r"D:\b.pdf")];
-    let c = super::relaunch_command(exe, &paths);
+    let c = super::relaunch_command(exe, &paths, None);
     assert_eq!(c.get_program(), exe.as_os_str());
     assert_eq!(args_of(&c), ["--new-window", r"C:\Docs\Angebot „A“.pdf", r"D:\b.pdf"], "the paths, in tab order");
     // Only the renderer is set; everything else (diagnostics, data folder) is inherited.
     assert_eq!(c.get_envs().count(), 1);
     assert_eq!(c.get_current_dir(), None, "the working folder is inherited too");
     // Nothing saved to reopen: the start only offers the unsaved changes.
-    assert_eq!(args_of(&super::relaunch_command(exe, &[])), ["--new-window"]);
+    assert_eq!(args_of(&super::relaunch_command(exe, &[], None)), ["--new-window"]);
+}
+
+/// Launched with `--control`, the relaunch keeps the control channel on, at the same file: the
+/// new process writes its fresh port and token there.
+#[test]
+fn a_relaunch_keeps_the_control_channel_asked_for() {
+    use std::path::{Path, PathBuf};
+    let file = r"C:\Users\me\.pdfcraft-control.json";
+    let c = super::relaunch_command(Path::new("mpdf.exe"), &[PathBuf::from(r"C:\Docs\a.pdf")], Some(file));
+    assert_eq!(args_of(&c), ["--new-window", "--control", file, r"C:\Docs\a.pdf"]);
+    let parsed = super::startup::Arguments::parse(args_of(&c).into_iter().map(str::to_owned));
+    assert_eq!(parsed.control_file.as_deref(), Some(file));
+    assert_eq!(parsed.files, [r"C:\Docs\a.pdf"], "the file is not taken for the control file");
+    // Without --control, none is added.
+    assert!(!args_of(&super::relaunch_command(Path::new("mpdf.exe"), &[], None)).contains(&"--control"));
 }
 
 /// Files another launch handed over while the window got ready to restart open in the new
@@ -100,7 +115,7 @@ fn a_relaunch_takes_the_files_handed_over_meanwhile() {
 #[test]
 fn a_relaunch_never_hands_its_files_to_a_running_mpdf() {
     use std::path::{Path, PathBuf};
-    let c = super::relaunch_command(Path::new("mpdf.exe"), &[PathBuf::from(r"C:\Docs\a.pdf")]);
+    let c = super::relaunch_command(Path::new("mpdf.exe"), &[PathBuf::from(r"C:\Docs\a.pdf")], None);
     let parsed = super::startup::Arguments::parse(args_of(&c).into_iter().map(str::to_owned));
     assert_eq!(parsed.files, [r"C:\Docs\a.pdf"]);
     assert!(!parsed.may_hand_off());

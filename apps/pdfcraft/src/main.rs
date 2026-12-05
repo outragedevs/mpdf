@@ -269,6 +269,8 @@ fn main() -> eframe::Result {
     let started = Rc::new(Cell::new(false));
     #[cfg(windows)]
     if software {
+        // The relaunch is this run going on: the control channel asked for stays on.
+        let control = launch.control_file.clone();
         let restart = run_in_software(launch, started, instance.as_ref(), &machine)?;
         return match restart {
             None => Ok(()),
@@ -278,7 +280,7 @@ fn main() -> eframe::Result {
             Some((reason, mut paths)) => {
                 let late = instance.map(single_instance::Server::close).unwrap_or_default();
                 add_late_files(&mut paths, late);
-                relaunch(&reason, &paths)
+                relaunch(&reason, &paths, control.as_deref())
             }
         };
     }
@@ -355,15 +357,22 @@ fn software_renderer_line(choice: RendererChoice, value: Option<&str>) -> String
 /// arguments and `PDFCRAFT_RENDERER=wgpu`; environment and working folder are inherited otherwise.
 /// `--new-window` keeps the files from being handed to another mPDF that is running (this window
 /// may have been one of its own): the new process opens a window, and takes the socket over from
-/// this one, which says it is closing (`single_instance`). The new
+/// this one, which says it is closing (`single_instance`). `control`, the file given with
+/// `--control`, is passed on as it was: the relaunch is the same run going on, so the control
+/// channel the user asked for stays on. The new process writes a fresh port and token to the same
+/// file, owner-only, on loopback as before. The new
 /// process never draws on the CPU, so it never restarts again, and its start offers the unsaved
 /// changes through the recovery prompt. It doesn't reopen the last session on top: the session
 /// saved on closing holds the same documents, and its start skips those named here and those it
 /// offers to recover (`PdfCraftApp::reopen_last_files`).
 #[cfg_attr(not(any(windows, test)), expect(dead_code, reason = "the CPU painter, and so the restart, is on Windows alone"))]
-fn relaunch_command(exe: &std::path::Path, paths: &[std::path::PathBuf]) -> std::process::Command {
+fn relaunch_command(exe: &std::path::Path, paths: &[std::path::PathBuf], control: Option<&str>) -> std::process::Command {
     let mut command = std::process::Command::new(exe);
-    command.arg("--new-window").args(paths).env("PDFCRAFT_RENDERER", "wgpu");
+    command.arg("--new-window");
+    if let Some(file) = control {
+        command.arg("--control").arg(file);
+    }
+    command.args(paths).env("PDFCRAFT_RENDERER", "wgpu");
     command
 }
 
@@ -388,9 +397,9 @@ fn add_late_files(paths: &mut Vec<std::path::PathBuf>, late: Vec<pdfcraft_ui_egu
 /// process can't be started nothing is lost: the error is logged, this process ends with it, and
 /// the next start offers them. Never tried twice.
 #[cfg(windows)]
-fn relaunch(reason: &str, paths: &[std::path::PathBuf]) -> eframe::Result {
+fn relaunch(reason: &str, paths: &[std::path::PathBuf], control: Option<&str>) -> eframe::Result {
     log::warn!("restarting on wgpu: {reason}");
-    match std::env::current_exe().and_then(|exe| relaunch_command(&exe, paths).spawn()) {
+    match std::env::current_exe().and_then(|exe| relaunch_command(&exe, paths, control).spawn()) {
         Ok(_) => Ok(()),
         Err(e) => {
             let e = format!(
