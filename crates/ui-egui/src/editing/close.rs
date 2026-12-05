@@ -233,6 +233,12 @@ impl PdfCraftApp {
             // `first_dirty` counts text typed into a field as an unsaved change.
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.close_request = Some(CloseRequest::Quit);
+            // Closed from the taskbar while minimized: the question is in a window nobody sees,
+            // and closing again only asks again. Bring the window back so it can be answered.
+            if ctx.input(|i| i.viewport().minimized == Some(true)) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            }
         } else {
             // A clean quit: nothing is left to recover.
             self.shutdown_recovery();
