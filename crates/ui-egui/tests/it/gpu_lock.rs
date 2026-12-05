@@ -18,19 +18,31 @@ use std::path::Path;
 /// What makes the harness create or use a wgpu device.
 const RENDERS: [&str; 3] = [".render()", "\"ui.screenshot\"", ".wgpu()"];
 
-/// Whether a function holds the lock for as long as its harness lives: `crate::gpu()`, `gpu()`,
-/// or `flag.then(crate::gpu)` when the rendering is gated by the same flag, as a statement of the
-/// function's own block and before its harness (`let mut h`, `let (mut h, c)`). A guard inside an
-/// `if` or a loop, or one declared after the harness, is dropped first, while the harness still
-/// owns the device it destroys later. `builder.wgpu()` is not a lock.
+/// Whether a function holds the lock for as long as its harness lives. The guard must be bound to
+/// a local (`let _gpu = crate::gpu();`, or `let _gpu = flag.then(crate::gpu);` when the rendering
+/// is gated by the same flag) as a statement of the function's own block, before its harness
+/// (`let mut h`, `let (mut h, c)`). `let _ = gpu()` and `drop(gpu())` release it at once; a guard
+/// inside an `if` or a loop, or one declared after the harness, is dropped first while the
+/// harness still owns the device it destroys later. A function whose signature mentions
+/// `Harness` borrows, takes or returns one that outlives its guard, so its lock covers nothing.
+/// `builder.wgpu()` is not a lock.
 fn locks(body: &str) -> bool {
+    let signature = body.split('{').next().unwrap_or_default();
+    if signature.contains("Harness") {
+        return false;
+    }
     let mut code = Code::default();
     let mut depth = 0usize;
     for line in body.lines() {
         let trimmed = line.trim_start();
         if depth == 1 {
-            if calls(line, "gpu") || line.contains("then(gpu)") || line.contains("then(crate::gpu)") {
-                return true;
+            if let Some((binding, value)) = trimmed.strip_prefix("let ").and_then(|rest| rest.split_once('=')) {
+                let binding = binding.trim().trim_start_matches("mut ").trim();
+                let value = value.split("//").next().unwrap_or_default();
+                let guard = calls(value, "gpu") || value.contains("then(gpu)") || value.contains("then(crate::gpu)");
+                if guard && binding != "_" {
+                    return true;
+                }
             }
             if ["let mut h ", "let h ", "let (mut h,", "let (h,"].iter().any(|p| trimmed.starts_with(p)) {
                 return false;
@@ -199,16 +211,22 @@ fn every_test_that_renders_holds_the_gpu_lock() {
 #[test]
 fn the_gpu_lock_scan_follows_helpers_and_accepts_locks() {
     let source = r#"
-fn shot(h: &mut H) {
+fn shot(h: &mut Harness<'static, App>) {
     h.render().unwrap();
 }
 
-fn locked_helper(h: &mut H) {
+fn locked_helper(h: &mut Harness<'static, App>) {
     let _gpu = crate::gpu();
     h.render().unwrap();
 }
 
-fn eager(pages: usize) -> H {
+fn locked_run(kind: u8) {
+    let _gpu = crate::gpu();
+    let mut h = harness();
+    h.render().unwrap();
+}
+
+fn eager(pages: usize) -> Harness<'static, App> {
     let mut builder = Harness::builder();
     if std::env::var_os("SNAPSHOT").is_some() {
         builder = builder.wgpu();
@@ -247,9 +265,14 @@ fn holds_the_lock() {
 }
 
 #[test]
-fn helper_holds_the_lock() {
+fn helper_locks_a_borrowed_harness() {
     let mut h = harness();
     locked_helper(&mut h);
+}
+
+#[test]
+fn helper_owns_its_harness() {
+    locked_run(0);
 }
 
 #[test]
@@ -284,6 +307,21 @@ fn lock_after_the_harness() {
 }
 
 #[test]
+fn lock_dropped_at_once() {
+    drop(crate::gpu());
+    let _ = crate::gpu();
+    let mut h = harness();
+    h.render().unwrap();
+}
+
+#[test]
+fn lock_commented_out() {
+    // let _gpu = crate::gpu();
+    let mut h = harness();
+    h.render().unwrap();
+}
+
+#[test]
 fn no_rendering() {
     let mut h = harness();
     h.run_steps(2);
@@ -292,6 +330,16 @@ fn no_rendering() {
 "#;
     assert_eq!(
         unlocked(source),
-        ["eager_renderer", "direct", "through_a_helper", "screenshot_over_the_channel", "lock_only_around_the_shot", "lock_after_the_harness"]
+        [
+            "eager_renderer",
+            "direct",
+            "through_a_helper",
+            "screenshot_over_the_channel",
+            "helper_locks_a_borrowed_harness",
+            "lock_only_around_the_shot",
+            "lock_after_the_harness",
+            "lock_dropped_at_once",
+            "lock_commented_out",
+        ]
     );
 }
