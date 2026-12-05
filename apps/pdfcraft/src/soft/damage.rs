@@ -137,6 +137,11 @@ pub(crate) const TILE: i32 = 64;
 /// pass over the frame's meshes.
 const MAX_RECTS: usize = 12;
 
+/// More rectangles than this are not merged pair by pair, which costs the cube of their number,
+/// but into the one that holds them all, as before the pairs were weighed: a frame changed in
+/// hundreds of scattered tiles (a large window) would otherwise take seconds to plan.
+const MAX_WEIGHED: usize = 64;
+
 /// Marks a content tile as wholly under a plain fill that does not scroll (`Damage::add_covering`).
 const UNIFORM: u64 = 0x5EED_F111_0000_0001;
 
@@ -672,8 +677,12 @@ fn grow(rects: &mut Vec<PixelRect>, open: &mut Vec<usize>, row: Vec<PixelRect>) 
 
 /// `rects`, which don't overlap, as at most [`MAX_RECTS`] that don't overlap and hold them all:
 /// the two whose holding rectangle adds the fewest pixels are merged, and with them whatever
-/// that rectangle then overlaps, until few enough are left.
+/// that rectangle then overlaps, until few enough are left. More than [`MAX_WEIGHED`] become the
+/// one rectangle that holds them all.
 fn merge(mut rects: Vec<PixelRect>) -> Vec<PixelRect> {
+    if rects.len() > MAX_WEIGHED {
+        return vec![rects.iter().fold(PixelRect::default(), |all, rect| all.union(*rect))];
+    }
     while rects.len() > MAX_RECTS {
         let mut best: Option<(u64, usize, usize)> = None;
         for (i, a) in rects.iter().enumerate() {
@@ -794,6 +803,20 @@ mod tests {
         frame(&mut damage, &[]);
         assert_eq!(frame(&mut damage, &[(PixelRect::new(-500, -500, -1, -1), 5), (PixelRect::new(640, 0, 900, 10), 5)]), vec![]);
         assert_eq!(frame(&mut damage, &[(PixelRect::new(i32::MIN, 0, i32::MAX, 1), 5)]), vec![PixelRect::new(0, 0, 640, 64)]);
+    }
+
+    #[test]
+    fn hundreds_of_scattered_changes_become_one_rectangle_without_weighing_every_pair() {
+        // Every other tile of a 5120×2880 window, as no row or column run can join them.
+        let dots: Vec<PixelRect> = (0..45)
+            .flat_map(|row| (0..80).filter(move |column| (row + column) % 2 == 0).map(move |column| (row, column)))
+            .map(|(row, column)| PixelRect::new(column * TILE, row * TILE, (column + 1) * TILE, (row + 1) * TILE))
+            .collect();
+        assert!(dots.len() > MAX_WEIGHED);
+        let started = std::time::Instant::now();
+        let rects = merge(dots);
+        assert_eq!(rects, vec![PixelRect::new(0, 0, 80 * TILE, 45 * TILE)], "one rectangle holding them all");
+        assert!(started.elapsed() < std::time::Duration::from_secs(1), "planned at once: {:?}", started.elapsed());
     }
 
     #[test]
