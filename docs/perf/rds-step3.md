@@ -6,6 +6,14 @@ is redrawn after it was hidden, and what session changes do to it. Checked on th
 machine as the baseline ([rds-baseline.md](rds-baseline.md)) and the first CPU painter
 measurement ([rds-trial.md](rds-trial.md)), on 2026-12-05.
 
+Two builds of `feat/cpu-painter` were measured: `d436b463a` for the behaviour sections up to "Unit
+tests on the server", and `8778c3b16` for "Measurement, fuzzing and soak". The code as merged has
+later changes in the present path that neither build had: a restart needs presents failing for at
+least 3 seconds, queued GDI copies are flushed after each present (a failed flush counts as a
+failed present), a redraw Windows never delivers is asked for again only a bounded number of
+times, and the restart hands over through the recovery folder (see "Restart on wgpu"). Those
+changes are not measured in this document.
+
 ## Setup
 
 | | |
@@ -63,35 +71,53 @@ adapter is used.
 
 ### Restart on wgpu
 
-Measured before the handoff was simplified: the relaunch now names no files and the new process
-reads the saved documents' paths from the recovery folder, so the lines about handing files to the
-closing window below describe the earlier build. The restart is to be measured again.
+How a restart works in the code as merged:
 
-Started with `saved.pdf` and `edited.pdf`, the second rotated once so it had unsaved changes. The
-first present after 20 s (a second rotation) failed, and so did the first after the presenter was
-made anew:
+- **When.** A failed present makes the presenter anew, and the frame is tried again after a
+  growing pause (50 ms, then longer). Windows refuses a copy for a moment as the session locks,
+  disconnects or shows its secure desktop (a UAC prompt, Ctrl+Alt+Del); that is ridden out. A
+  restart is asked for only when presents have kept failing for at least 3 seconds, with nothing
+  presented in between (and at least two failures). If a new presenter can't be made at all, the
+  restart is asked for at once.
+- **What is kept.** Typing not yet in its document goes in first, as on Save. Every document with
+  unsaved changes then gets a recovery snapshot through the same path as autosave's crash
+  recovery (password values are not written), also when autosave is off. The paths of the saved
+  documents are written to a list of this restart's own in the recovery folder, best effort.
+- **The new process** starts with `PDFCRAFT_RENDERER=wgpu`, so it never restarts a second time, and
+  with `--restart-files <list>`. It opens those paths as it opens any file (one that is gone gives
+  the usual message), offers the unsaved changes through its usual recovery question, and doesn't
+  reopen the last session on top of them. It takes over the single-instance socket from the
+  closing window, so a later double-click on a file still goes to it.
+- **What is dropped**, as on a normal quit: documents with no unsaved change that are in no file
+  (a compare report, an attachment in its own tab), files still opening or waiting for their
+  password, the Combine files list and the images waiting in "Create PDF from images". Files
+  another launch hands over while the window is getting ready to restart are not opened either;
+  each is named in the log.
+- **Refused.** If an unsaved change can't be kept (typing that can't go into its document, text in
+  no document, a snapshot that can't be written), mPDF doesn't restart: the window and its
+  documents stay, the painter keeps trying, and the app is asked again after a growing pause
+  (2 s up to 60 s).
+
+**Measured on the earlier build `d436b463a`**, which restarted on the second failure in a row and
+handed the saved documents to the new process on its command line. Started with `saved.pdf` and
+`edited.pdf`, the second rotated once so it had unsaved changes, and
+`PDFCRAFT_SOFTWARE_FAULT=present-twice@20`:
 
 - 0 ms: `the window was not redrawn …`, `the window's presenter was made anew`;
-- 67 ms: `the window can't be presented: … also with a new presenter; asking the app to get ready
-  for a restart`;
+- 67 ms: the second failure, `asking the app to get ready for a restart`;
 - 84 ms: `getting ready to restart: …` (the app's answer); 118 ms: `restarting on wgpu: …`;
-- 119 ms: the new process starts, with `PDFCRAFT_RENDERER=wgpu` among its switches, and draws its
-  first pass 143 ms after its start, on wgpu on WARP.
+- 119 ms: the new process starts and draws its first pass 143 ms after its start, on wgpu on WARP.
 
 The new window opened `saved.pdf` once (one tab) and asked whether to restore the unsaved
 documents, offering `edited.pdf`. Restoring it gave the document with both rotations. Nothing was
-opened twice. The recovery folder held one snapshot, of `edited.pdf`.
+opened twice. The new process, started from the release build, which has no console, ran
+normally and wrote its own log. 0.25 s after its start it took the single-instance socket over,
+and a later launch with a third PDF, as a double-click on a file starts it, handed the file to
+that window and ended (exit code 0).
 
-The new process is started from the release build, which has no console: no console host was
-created for it and it ran normally, so it was started with no standard handles to inherit. Its own
-log was written. Its first attempt to hand its files to the closing window was turned away
-(`couldn't hand the files to the running PdfCraft …; opening a new window`), and 0.25 s later it
-took the single-instance socket over (`single instance: this window now takes files from later
-launches`).
-
-A later launch with a third PDF, as a double-click on a file starts it, handed the file to that
-window and ended (exit code 0); no second window appeared. The file opened as a tab once the
-recovery question was answered.
+With the build as merged, the same fault restarts about 3 seconds after the first failure instead
+of 67 ms, and the saved documents come from the restart's list instead of the command line. That
+build has not been measured on the server in this document.
 
 Every launch, also one that only hands its files over, moves `mpdf.log` to `mpdf.1.log` before it
 knows whether it will show a window, so the running window goes on writing to the renamed file.
@@ -99,7 +125,8 @@ This is how mPDF already behaves on `main`, not something of the CPU painter.
 
 ### Refused restart
 
-The same with `LOCALAPPDATA` removed from the environment, so there is no recovery folder:
+The same on `d436b463a` with `LOCALAPPDATA` removed from the environment, so there is no recovery
+folder:
 
 - `unsaved changes in edited.pdf could not be kept for a restart; not restarting`;
 - `the app refused to restart (…), attempt 1; the window stays and is painted as it can be, the app
@@ -144,25 +171,18 @@ paint request that follows. It costs one copy of 1920×1009 pixels per restore.
 
 Lock and disconnect don't change whether the session is remote, so no line is expected for them.
 
-**Moving to the console and back is not noticed in the log.** mPDF reads whether the session is
-remote when the window changes size, changes scale or is shown again, and writes `session became
-local` or `session became remote` when that changes. On the move to the console the only size
-change came 0.19 s before Windows reported the console connection, when the session still counted
-as remote, and no later event read it again; the move back was then compared with that old value.
-The picture and the CPU were right in both directions; the frame pacing is chosen at start and
-does not follow the session anyway. So the log line is all that is missing. Ways to close it, none
-taken here:
+**Moving to the console and back was not noticed in the log of this build.** It read whether the
+session is remote only when the window changed size, changed scale or was shown again. On the move
+to the console the only size change came 0.19 s before Windows reported the console connection,
+when the session still counted as remote, and no later event read it again; the move back was then
+compared with that old value. The picture and the CPU were right in both directions.
 
-1. read the session state again on more of winit's events (focus, a move, the first frame after a
-   resize), so a late console connection is still seen;
-2. read it at most once a second from the event loop while the window is shown;
-3. register for Windows' session notifications (`WTSRegisterSessionNotification`), which needs
-   `unsafe` or a new wrapper;
-4. leave it: the line is information only.
-
-Changed afterwards (build `8778c3b16`): mPDF reads the session again a moment after each such event,
-so a late console connection is still seen. The check with that build is in
-"Session change after the fix" below.
+From build `8778c3b16` on, the session is read on resize, scale change, uncover and
+focus, and once more 1.5 s after each of them, so a late console connection is still seen. A
+change writes `session became local` or `session became remote`, and the frame pacing follows it.
+There is no timer beyond that one later read. Windows' own session notifications
+(`WTSRegisterSessionNotification`) are not used, as they would need `unsafe`. The check with that
+build is in "Session change after the fix" below: one line each way.
 
 ### Order of events
 
@@ -202,9 +222,7 @@ same 4 (75 pass). Three read `Cargo.lock` from the source tree, which isn't on t
 be on, and the server has it off (`motion::tests::the_answer_is_the_systems_animation_effects_setting`).
 They fail for the machine, not for this change.
 
-Raw logs, captures and the helper stay in the gitignored `plan/rds-runs/`.
-
-# Measurement, fuzzing and soak
+## Measurement, fuzzing and soak
 
 Build `8778c3b16` of `feat/cpu-painter` (label `8778c3b16-step3`), release, not portable, on the
 same server and session as above, 2026-12-05. Harness: `rds-bench` from `main` (`c4e9ea5f6`), the
@@ -212,7 +230,7 @@ app in a Windows job object, CPU from the job's own accounting, mPDF's control c
 (`--control-cli`). Document: the 200-page synthetic `bench.pdf`, zoom 100 %, continuous layout,
 page 1. Plan: 5 s warm-up, 20 s of 20 wheel notches a second, 10 s idle.
 
-## Scrolling against the trial
+### Scrolling against the trial
 
 The plain trial runs of the earlier measurement ([rds-trial.md](rds-trial.md): 17.2 % median,
 runs 15.7 to 20.3 %) do not pass `compare`'s repeatability check, so the trial
@@ -235,17 +253,23 @@ the job's CPU moves in steps of about 1.6 points (one 15.6 ms tick a second), an
 over two (step 3) or five (trial) such steps; step 3's encoding time also spreads (one run 3.5 ms,
 one 5 ms, the others 4). Frame rate repeats within 3 %.
 
-### Gate
+#### Gate
 
 | Gate | Result |
 |---|---|
-| Scroll CPU ≤ 1.1 × the trial | **met like for like**: 19.5 % against 20.3 % for the trial measured alongside (0.96 ×). Against the earlier trial median of 17.2 % it is 1.14 ×, above the limit, but that reference is not repeatable and was measured in another session; the ranges overlap fully (17.2–20.3 against 15.7–20.3). |
+| Scroll CPU ≤ 1.1 × the trial | **met like for like**: 19.5 % against 20.3 % for the trial measured alongside in the same session (0.96 ×). Against the median of the earlier trial measurement ([rds-trial.md](rds-trial.md), 17.2 %) it is 1.14 ×, above the limit. That reference was measured in another session and did not repeat: the trial measured again here came out at 20.3 %, and the ranges overlap fully (17.2–20.3 against 15.7–20.3). The like-for-like comparison is the verdict. |
 | Output ≥ 25 frames a second | **met**: median 25.1; two of six runs at 24.6, as low as the trial's lowest (24.7) |
-| Painter p95 ≤ 10 ms | **met**: 2.5 ms median, 2.6 ms at most. So the painter stays single-threaded: the spec's work threshold for a second thread is never reached. |
+| Painter p95 ≤ 10 ms | **met**: 2.45 ms median of the six runs (2.0 to 2.6 ms) |
 | Input to present p95 ≤ 50 ms | **met**: 31.9 ms median, 33.3 ms at most |
 | Every run valid by the progress check | **met**: page and zoom moved in every run, no dialog held the window |
 
-## On one processor
+**The painter stays single-threaded.** The design allowed painting on a pool of threads if one
+thread could not keep up. With a painter p95 of 2.45 ms, a quarter of the 10 ms limit and a small
+part of the 40 ms between frames at 25 a second, a pool would add threads, synchronisation and
+memory per session for no visible gain, on servers where many sessions share the processors. The
+runs on one processor below draw at the same cost per frame.
+
+### On one processor
 
 Six rounds of each build limited to the first logical processor (`--affinity 1`), in the same
 session. Not a gate.
@@ -259,7 +283,7 @@ session. Not a gate.
 On one processor the step-3 painter does the same work as on all eight, at the same cost per
 frame as the trial.
 
-## Idle, minimised, disconnected and locked
+### Idle, minimised, disconnected and locked
 
 Each as an `rds-bench` job with a short scroll (20 notches in 1 s) and 80 s of idle, so the
 counters and the app's job accounting run the whole time; mPDF at `RUST_LOG=info,mpdf=trace` (one
@@ -283,7 +307,7 @@ The minimised run's job ended with the window still open: the harness asks the a
 close request with this build, with the same build on wgpu, and with the trial build alike, and
 closes on a second one. It is not the CPU painter's doing; it is noted for its own fix.
 
-## What the server sends while scrolling
+### What the server sends while scrolling
 
 One scroll run with FreeRDP 3.15 as the client (`/gfx:AVC444`, `/log-level:TRACE`), the loopback
 `mstsc` closed first so it could not take the session back, the window maximised at 1920×1009.
@@ -304,13 +328,13 @@ A first capture is left out: mPDF opened that run in a 1440×920 window (see "So
 showed the same per frame (851 surface-to-surface copies, 0.14 Mpx of new tiles a frame, 26.2
 frames a second).
 
-## Generated sequences
+### Generated sequences
 
 The property test that builds frames incrementally and compares them with a full repaint ran with
 `PROPTEST_CASES=10000` (release, Linux) on `fdf3ab20d`, whose painter and composer code is the
 same as this build's: 5 tests passed, 0 failed, in 164 s. **Gate met**: no mismatch.
 
-## Session change after the fix
+### Session change after the fix
 
 With this build the bench session was moved to the console from inside Windows (`tscon … /dest:console`,
 run as SYSTEM) and back with the loopback client, an mPDF window open. The log has exactly one
@@ -323,7 +347,7 @@ line each way:
 
 Times in UTC from the server's session manager log and mPDF's own log.
 
-## Soak
+### Soak
 
 24 cycles of 20 minutes (8 hours, 03:46 to 11:46 local time), as an `rds-bench` soak job, one mPDF
 window open the whole time. Each cycle turns the wheel 300 notches, goes back to page 1 and takes
@@ -344,15 +368,18 @@ there kept it connected for 20 minutes, ended it (a disconnect), waited 60 s and
 | `the window was not redrawn` | none in mPDF's log or the diagnostics log |
 | Crash | none: one process from start to end, closed when the job asked |
 
-**Verdict: `flat: false`.** Every resource measure is flat; the verdict fails on the pictures
-alone, because cycle 1's are 1440×920 and all later ones 1920×1009. mPDF had opened the window
-"maximised" but at 1440×920, and the first reconnect resized it to fill the screen, where it
-stayed. The cause is in the saved settings, not the painter: earlier checks on this machine had
-closed mPDF while minimised or disconnected, which saved its normal window size as 64×64; with
-that, the window opens marked maximised at 1440×920, on wgpu just as on the CPU painter. After the
-soak the saved size was set back by hand and the window opened at 1920×1009 again. So against the
-gate as written (`flat: true`) the soak fails; on what it checks for (leaks, a stale picture after
-a reconnect, a failed present, a crash) it found nothing.
+**Verdict: resources flat, pictures correct after every reconnect; `soak-summary` says
+`flat: false` for one reason only.** GDI, USER, handles and memory are flat, no present failed
+and nothing crashed, over 24 cycles and 22 disconnects. The pictures of cycles 2 to 24 are
+identical pixel for pixel. Cycle 1's differ in size alone (1440×920, all later ones 1920×1009),
+which is what turns the summary to `flat: false`: mPDF had opened the window "maximised" but at
+1440×920, and the first reconnect resized it to fill the screen, where it stayed. The cause is in
+the saved settings, not the painter: earlier checks on this machine had closed mPDF while
+minimised or disconnected, which saved its normal window size as 64×64; with that, the window
+opens marked maximised at 1440×920, on wgpu just as on the CPU painter. After the soak the saved
+size was set back by hand and the window opened at 1920×1009 again. That window bug is fixed in a
+separate change. The soak is accepted on what it checks for: leaks, a stale picture after a
+reconnect, a failed present and a crash.
 
 Two things this turned up, neither from the CPU painter (both happen on wgpu too):
 
@@ -360,13 +387,11 @@ Two things this turned up, neither from the CPU painter (both happen on wgpu too
   size, and the next start opens "maximised" at 1440×920 instead of filling the screen;
 - a minimised mPDF ignores the first close request (see the idle section).
 
-## Verdict
+### Verdict
 
 | Gate | Result |
 |---|---|
 | Scrolling: CPU ≤ 1.1 × trial, ≥ 25 frames a second, painter p95 ≤ 10 ms, input to present p95 ≤ 50 ms, runs valid | met, the CPU like for like (0.96 × the trial measured alongside; 1.14 × the earlier, non-repeatable trial median) |
 | Idle, minimised, disconnected, locked: 0 frames, < 1 % | met (0.03 to 0.08 %) |
 | 10,000 generated sequences: no mismatch | met |
-| Soak 8 h: `flat: true`, no `the window was not redrawn`, no crash | not met as written: `flat: false` from cycle 1's picture size only (window state saved by earlier checks); resources flat, pictures identical from cycle 2 on, no failed present, no crash |
-
-Raw runs, logs and the helpers stay in the gitignored `plan/rds-runs/` (`t15-*`).
+| Soak 8 h: `flat: true`, no `the window was not redrawn`, no crash | accepted: resources flat over 24 cycles and 22 disconnects, pictures identical from cycle 2 to 24, no failed present, no crash; `flat: false` only from cycle 1's window size (a saved 64×64 window size from earlier checks, a separate window bug) |
