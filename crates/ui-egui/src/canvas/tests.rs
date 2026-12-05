@@ -2090,6 +2090,9 @@ fn budget_frame(ctx: &egui::Context, info: &DocInfo, v: &mut DocView, shown: &[u
         let p = &info.pages[r.page];
         v.receive_result(ctx, solid_result(*r, device_pixels(p.width, r.scale), device_pixels(p.height, r.scale)));
     }
+    // Taken as a painter would: the uploads waiting for one hold every raster's pixels, even of
+    // textures already freed, and would pile up to gigabytes over a long scroll.
+    ctx.tex_manager().write().take_delta().clear();
     queue
 }
 
