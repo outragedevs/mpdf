@@ -681,8 +681,9 @@ impl PdfCraftApp {
     /// every unsaved change for the next process and close without the "save changes?" question,
     /// which nobody could see. Typing not yet in its document goes in first, as Save does; every
     /// document with unsaved changes then gets a recovery snapshot, also while autosave is off,
-    /// and the recovery folder is let go, so the next start offers them. The saved documents are
-    /// named to open again, in tab order. If a snapshot can't be written, the restart is refused
+    /// and the recovery folder is let go, so the next start offers them, with those in no file (a
+    /// compare report), which nothing else would bring back. The saved documents are named to
+    /// open again, in tab order. If a snapshot can't be written, the restart is refused
     /// and the window and its documents stay: unsaved work is never left behind.
     pub(crate) fn answer_restart(&mut self, ctx: &egui::Context) {
         let Some(reason) = restart::pending(ctx) else { return };
@@ -717,8 +718,19 @@ impl PdfCraftApp {
         // Autosave off: snapshots just for the restart, where the next start looks for them.
         let one_off = self.recovery.is_none();
         let store = self.recovery.clone().or_else(|| self.restart_store.clone()).or_else(|| RecoveryStore::default_dir().map(RecoveryStore::new));
+        let mut without_file: Vec<DocId> = Vec::new();
         if let Some(store) = &store {
             self.autosave_into(store);
+            without_file = self.snapshot_documents_without_file(store, &mut failed);
+        } else {
+            // No recovery folder at all: a document in no file can't be kept either.
+            for view in &self.views {
+                if let Some(doc) = self.session.get(view.id).filter(|d| !d.dirty && d.path.is_none())
+                    && !failed.contains(&doc.name)
+                {
+                    failed.push(doc.name.clone());
+                }
+            }
         }
         // Each document with unsaved changes has its snapshot now, or it names itself here.
         let mut seen: Vec<DocId> = Vec::new();
@@ -736,6 +748,15 @@ impl PdfCraftApp {
         if !failed.is_empty() {
             let why = format!("unsaved changes in {} could not be kept for a restart", failed.join(", "));
             log::error!("{why}; not restarting");
+            if let Some(store) = &store {
+                // The snapshots of documents in no file were only for the restart: nothing
+                // removes them while the documents stay unchanged.
+                for doc in without_file {
+                    if let Some(key) = self.recovery_keys.remove(&doc) {
+                        store.remove(&key);
+                    }
+                }
+            }
             if one_off && let Some(store) = &store {
                 // Nothing removes these once the documents are saved: take them back, and leave
                 // the documents due so the next attempt writes them again.

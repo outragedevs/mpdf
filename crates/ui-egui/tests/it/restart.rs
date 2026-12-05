@@ -106,7 +106,8 @@ fn a_restart_with_nothing_unsaved_names_the_open_files_once() {
     let (mut h, store) = harness_with_recovery(&folder);
     let a = open_saved(&mut h, &folder, "a.pdf");
     let b = open_saved(&mut h, &folder, "b.pdf");
-    // A document opened without a file on disk has nothing to open again.
+    // A document opened without a file on disk (a compare report) has no path to open again:
+    // it waits in the recovery folder, unchanged as it is.
     h.state_mut().open_bytes("loose.pdf", None, pdf_pages(1)).unwrap();
     h.run_steps(2);
 
@@ -114,7 +115,10 @@ fn a_restart_with_nothing_unsaved_names_the_open_files_once() {
     h.run_steps(5);
 
     assert_eq!(restart::ready(&h.ctx).map(|r| r.paths), Some(vec![a, b]));
-    assert_eq!(offered_by_a_new_instance(store.dir()), 0, "nothing to recover");
+    let offered = RecoveryStore::new(store.dir()).list();
+    assert_eq!(offered.len(), 1, "only the document in no file is offered");
+    assert_eq!((offered[0].name.as_str(), offered[0].path.as_deref()), ("loose.pdf", None));
+    assert_eq!(store.read(&offered[0].key).unwrap(), pdf_pages(1), "as it was opened");
 }
 
 /// With autosave off, a restart still writes the unsaved document where the next start looks.

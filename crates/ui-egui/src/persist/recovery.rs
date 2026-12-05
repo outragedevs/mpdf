@@ -378,6 +378,42 @@ impl PdfCraftApp {
         }
     }
 
+    /// Snapshots into `store`, for a restart, of the documents in no file that have no unsaved
+    /// change (a compare report, a file dropped from another program): autosave doesn't write
+    /// them and the restart can't name them to open again, so nothing else would bring them back.
+    /// Returns the documents written; the names of those that couldn't be are added to `failed`.
+    pub(crate) fn snapshot_documents_without_file(&mut self, store: &RecoveryStore, failed: &mut Vec<String>) -> Vec<pdfcraft_engine::DocId> {
+        let mut ids: Vec<pdfcraft_engine::DocId> = Vec::new();
+        for view in &self.views {
+            if !ids.contains(&view.id) {
+                ids.push(view.id);
+            }
+        }
+        let mut written = Vec::new();
+        for id in ids {
+            let Some(doc) = self.session.get(id).filter(|d| !d.dirty && d.path.is_none()) else { continue };
+            let key = self.recovery_keys.entry(id).or_insert_with(|| format!("{}-{}-{}", now_secs(), std::process::id(), id.0)).clone();
+            let meta = RecoveryMeta {
+                key,
+                name: doc.name.clone(),
+                path: None,
+                saved_at: now_secs(),
+                encrypted: doc.info.encrypted,
+                instance: store.instance(),
+            };
+            match store.write(&meta, &doc.bytes) {
+                Ok(()) => written.push(id),
+                Err(e) => {
+                    log::warn!("couldn't keep {} for the restart: {e}", doc.name);
+                    if !failed.contains(&doc.name) {
+                        failed.push(doc.name.clone());
+                    }
+                }
+            }
+        }
+        written
+    }
+
     /// Drop a document's recovery entry (it was saved, discarded or closed).
     pub(crate) fn forget_recovery(&mut self, doc: pdfcraft_engine::DocId) {
         // Saved (to a destination the user chose), closed or reloaded from its file: the path is
