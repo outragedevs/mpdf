@@ -341,13 +341,6 @@ fn read_meta(path: &Path) -> std::io::Result<RecoveryMeta> {
     serde_json::from_slice(&bytes).map_err(std::io::Error::other)
 }
 
-/// Whether a new process can open `doc` again from its file: it has a path, and a readable file
-/// is there. A document whose file was deleted stays open as it is (`file_watch`), with only this
-/// copy left.
-pub(crate) fn reopens_from_disk(doc: &pdfcraft_engine::Document) -> bool {
-    doc.path.as_deref().is_some_and(|path| std::fs::metadata(path).is_ok_and(|m| m.is_file()) && std::fs::File::open(path).is_ok())
-}
-
 fn now_secs() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
@@ -401,7 +394,10 @@ impl PdfCraftApp {
         }
         let mut written = Vec::new();
         for id in ids {
-            let Some(name) = self.session.get(id).filter(|d| !d.dirty && !reopens_from_disk(d)).map(|d| d.name.clone()) else { continue };
+            if self.reopens_from_disk(id) {
+                continue;
+            }
+            let Some(name) = self.session.get(id).filter(|d| !d.dirty).map(|d| d.name.clone()) else { continue };
             // Without Password-field values, as autosave writes; none when that copy can't be made.
             let Some(snapshot) = self.session.restart_snapshot(id) else {
                 log::warn!("couldn't keep {name} for the restart: no copy without its password values");
@@ -433,6 +429,18 @@ impl PdfCraftApp {
             }
         }
         written
+    }
+
+    /// Whether a new process can open document `id` again from its file: it has a path, a
+    /// readable file is there, and it is the version the document came from. A document whose
+    /// file was deleted, or overwritten by another program with something it couldn't reload,
+    /// stays open as it is (`file_watch`), with the only copy of it.
+    pub(crate) fn reopens_from_disk(&self, id: pdfcraft_engine::DocId) -> bool {
+        let Some(doc) = self.session.get(id) else { return false };
+        let Some(path) = doc.path.as_deref() else { return false };
+        std::fs::metadata(path).is_ok_and(|m| m.is_file())
+            && std::fs::File::open(path).is_ok()
+            && !self.watch.disk_differs(id, path, Some(doc.saved_bytes()))
     }
 
     /// Drop a document's recovery entry (it was saved, discarded or closed).

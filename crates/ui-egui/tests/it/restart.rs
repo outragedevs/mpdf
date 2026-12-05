@@ -288,3 +288,32 @@ fn a_document_whose_file_is_gone_is_kept_for_the_next_start() {
     assert_eq!((offered[0].name.as_str(), offered[0].path.as_deref()), ("b.pdf", Some(b.to_string_lossy().as_ref())));
     assert_eq!(store.read(&offered[0].key).unwrap(), pdf_pages(2), "as it was open");
 }
+
+/// A saved document whose file another program overwrote with something it couldn't reload
+/// stays open as it was (`file_watch`): the restart keeps that copy instead of naming the file.
+#[test]
+fn a_document_whose_file_was_overwritten_is_kept_for_the_next_start() {
+    let folder = Folder::new("overwritten");
+    let (mut h, store) = harness_with_recovery(&folder);
+    // Opened from its file, as File > Open does, so the version read is recorded.
+    let a = folder.0.join("a.pdf");
+    std::fs::write(&a, pdf_pages(2)).unwrap();
+    h.state_mut().open_path(&a.to_string_lossy());
+    for _ in 0..200 {
+        if !h.state().views.is_empty() {
+            break;
+        }
+        h.run_steps(1);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(h.state().views.len(), 1, "opened");
+    std::fs::write(&a, b"not a PDF any more, and longer than nothing").unwrap();
+
+    restart::request(&h.ctx, "test");
+    h.run_steps(5);
+
+    assert_eq!(restart::ready(&h.ctx).map(|r| r.paths), Some(Vec::new()), "the overwritten file is not named");
+    let offered = RecoveryStore::new(store.dir()).list();
+    assert_eq!(offered.len(), 1, "the document as it was open waits in recovery");
+    assert_eq!(store.read(&offered[0].key).unwrap(), pdf_pages(2));
+}
