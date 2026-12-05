@@ -1,5 +1,19 @@
 //! Every test in `tests/it` that makes a wgpu device holds `crate::gpu()` for its whole run.
 //!
+//! The rule: a test that renders takes `let _gpu = crate::gpu();` as its first statement.
+//!
+//! This scan is a guard, not a proof. It recognises the harness idioms this repository uses and
+//! catches a lock that is missing, misplaced or taken twice in them. Known blind spots, which no
+//! test here uses:
+//! - a module imported under another name (`use crate::support as helpers;`, then
+//!   `helpers::shot(…)`);
+//! - two nested helpers with the same name in one module (calls to that name reach both);
+//! - a renderer built directly (`.renderer(WgpuTestRenderer::new())`) instead of `.wgpu()`;
+//! - a type alias for `Harness` or `HarnessBuilder` in a helper's signature.
+//!
+//! Code written in one of those shapes needs the lock by the rule above, whether or not the scan
+//! notices.
+//!
 //! This is its own test binary, so `cargo test` runs it, and stops on its failure, before the
 //! `it` binary whose tests it checks: an unlocked test there can kill that binary before any
 //! check inside it reports a name.
