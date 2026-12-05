@@ -46,6 +46,12 @@ pub(crate) fn answer_paint(requested_by_us: bool, needs_whole: bool, update: Opt
     if area.is_empty() { PaintAnswer::Nothing } else { PaintAnswer::Kept(area) }
 }
 
+/// How many times in a row a redraw that never arrives is asked for again before the loop stops
+/// asking until the window hears from the system again: two seconds' worth. A window Windows has
+/// stopped drawing (a disconnected session) gets no redraw however often it asks, and asking
+/// would only run the app's logic four times a second for nothing.
+pub(crate) const MAX_ASKS_AGAIN: u32 = 8;
+
 /// A frame the loop asked Windows for (`request_redraw`), which arrives as a `RedrawRequested`.
 #[derive(Debug, Default)]
 pub(crate) struct OwedFrame {
@@ -53,6 +59,9 @@ pub(crate) struct OwedFrame {
     deadline: Option<Instant>,
     /// A frame is due: egui asked for one and no interface pass has run since.
     due: bool,
+    /// Times the redraw was asked for again ([`Self::ask_again_at`]) since a redraw arrived, a
+    /// frame was drawn or the window had an event.
+    asked_again: u32,
 }
 
 impl OwedFrame {
@@ -83,19 +92,34 @@ impl OwedFrame {
     /// to ask for the redraw again, `now`, while the frame is still due. The request was taken
     /// from the schedule when it was made, so without this a redraw the system never delivers
     /// would leave the frame owed and never asked for again.
-    pub(crate) fn ask_again_at(&self, now: Instant) -> Option<Instant> {
-        (self.due && self.deadline.is_none()).then_some(now)
+    /// After [`MAX_ASKS_AGAIN`] such asks in a row it stops, until [`Self::heard`].
+    pub(crate) fn ask_again_at(&mut self, now: Instant) -> Option<Instant> {
+        if !self.due || self.deadline.is_some() || self.asked_again >= MAX_ASKS_AGAIN {
+            return None;
+        }
+        self.asked_again = self.asked_again.saturating_add(1);
+        Some(now)
+    }
+
+    /// The window had an event from the system at `now` (it may be drawn again): asking again
+    /// starts afresh, and a frame still due whose asking had stopped is asked for at `now`.
+    pub(crate) fn heard(&mut self, now: Instant) -> Option<Instant> {
+        let stopped = self.asked_again >= MAX_ASKS_AGAIN;
+        self.asked_again = 0;
+        (stopped && self.due && self.deadline.is_none()).then_some(now)
     }
 
     /// A `RedrawRequested` arrived: whether it is to draw a frame the loop wanted.
     pub(crate) fn arrived(&mut self) -> bool {
         self.deadline = None;
+        self.asked_again = 0;
         core::mem::replace(&mut self.due, false)
     }
 
     /// An interface pass ran: no frame is due any more.
     pub(crate) fn drawn(&mut self) {
         self.due = false;
+        self.asked_again = 0;
     }
 }
 
@@ -183,10 +207,45 @@ pub(crate) enum Recovery {
     Restart,
 }
 
-/// What a failed present leads to: the presenter is made anew once; failing again after that
-/// (`recreated_already`) asks for a restart.
-pub(crate) fn on_present_failure(recreated_already: bool) -> Recovery {
-    if recreated_already { Recovery::Restart } else { Recovery::Recreate }
+/// How long presents have to keep failing, with no present reaching the window in between, before
+/// a restart is asked for. Windows refuses a copy for a moment as the session locks, disconnects or
+/// shows its secure desktop (the UAC prompt, Ctrl+Alt+Del); a new presenter and the retries ride
+/// that out, and only a presenter that stays broken is worth a new process.
+pub(crate) const FAILING_FOR: Duration = Duration::from_secs(3);
+
+/// The presents that failed since the last one that reached the window.
+#[derive(Debug, Default)]
+pub(crate) struct FailureRun {
+    /// When the first of them failed.
+    since: Option<Instant>,
+    /// How many failed.
+    count: u32,
+}
+
+impl FailureRun {
+    /// A present failed at `now`: what it leads to. The presenter is made anew while the failures
+    /// are recent; once at least two have failed and the first was [`FAILING_FOR`] ago, a restart
+    /// is asked for.
+    pub(crate) fn failed(&mut self, now: Instant) -> Recovery {
+        let since = *self.since.get_or_insert(now);
+        self.count = self.count.saturating_add(1);
+        // A start too far back to measure from is no reason to restart.
+        if self.count >= 2 && now.checked_duration_since(since).is_some_and(|failing| failing >= FAILING_FOR) {
+            Recovery::Restart
+        } else {
+            Recovery::Recreate
+        }
+    }
+
+    /// A present reached the window: the failures before it are forgotten.
+    pub(crate) fn presented(&mut self) {
+        *self = Self::default();
+    }
+
+    /// How many presents failed since the last one that reached the window.
+    pub(crate) fn count(&self) -> u32 {
+        self.count
+    }
 }
 
 /// Whether the window's size and place are saved: only once it was shown. A window that never
@@ -379,9 +438,35 @@ mod tests {
     }
 
     #[test]
-    fn the_presenter_is_recreated_once_then_the_app_restarts() {
-        assert_eq!(on_present_failure(false), Recovery::Recreate);
-        assert_eq!(on_present_failure(true), Recovery::Restart);
+    fn a_short_burst_of_failed_presents_never_restarts() {
+        let t0 = Instant::now();
+        let mut run = FailureRun::default();
+        // Failures 50 ms, then 100 ms, 200 ms ... apart, as the retries come: all within 3 s.
+        let mut at = t0;
+        for n in 1..=6u32 {
+            assert_eq!(run.failed(at), Recovery::Recreate, "failure {n} at {:?}", at - t0);
+            at += retry_after(n);
+        }
+        assert_eq!(run.count(), 6);
+        // The copy works again (the lock screen is gone): everything before is forgotten.
+        run.presented();
+        assert_eq!(run.count(), 0);
+        let later = t0 + Duration::from_secs(10);
+        assert_eq!(run.failed(later), Recovery::Recreate, "a new run starts with a new presenter");
+        assert_eq!(run.failed(later + FAILING_FOR - ms(1)), Recovery::Recreate, "counted from the new run's first failure");
+    }
+
+    #[test]
+    fn presents_failing_for_three_seconds_ask_for_a_restart() {
+        let t0 = Instant::now();
+        let mut run = FailureRun::default();
+        assert_eq!(run.failed(t0), Recovery::Recreate);
+        assert_eq!(run.failed(t0 + ms(2999)), Recovery::Recreate);
+        assert_eq!(run.failed(t0 + FAILING_FOR), Recovery::Restart);
+        assert_eq!(run.failed(t0 + FAILING_FOR + ms(1000)), Recovery::Restart, "still failing");
+        // One failure alone never restarts, however late it comes.
+        let mut single = FailureRun::default();
+        assert_eq!(single.failed(t0 + Duration::from_secs(60)), Recovery::Recreate);
     }
 
     #[test]
@@ -438,6 +523,40 @@ mod tests {
         assert!(owed.expired(later + MISSED_REDRAW));
         owed.drawn();
         assert_eq!(owed.ask_again_at(later + MISSED_REDRAW), None, "drawn another way");
+    }
+
+    /// A redraw that never comes (a disconnected session) is asked for again only for a while;
+    /// the next event from the system asks once more and starts the count afresh.
+    #[test]
+    fn asking_again_for_a_redraw_that_never_arrives_stops_until_the_window_hears_something() {
+        let mut now = Instant::now();
+        let mut owed = OwedFrame::default();
+        owed.ask(now);
+        let mut asks = 0;
+        for _ in 0..100 {
+            now += MISSED_REDRAW;
+            assert!(owed.expired(now));
+            match owed.ask_again_at(now) {
+                Some(when) => {
+                    asks += 1;
+                    owed.ask(when);
+                }
+                None => break,
+            }
+        }
+        assert_eq!(asks, MAX_ASKS_AGAIN, "asked again a bounded number of times");
+        assert_eq!(owed.deadline(), None, "nothing awaited: the loop sleeps until an event");
+        assert_eq!(owed.ask_again_at(now), None, "and stays stopped");
+        // The session reconnects: the window hears from the system, and the frame is asked again.
+        assert_eq!(owed.heard(now), Some(now));
+        assert_eq!(owed.heard(now), None, "asked once for that event");
+        owed.ask(now);
+        assert!(owed.expired(now + MISSED_REDRAW));
+        assert_eq!(owed.ask_again_at(now + MISSED_REDRAW), Some(now + MISSED_REDRAW), "the count starts afresh");
+        // An event while asking goes on as usual asks nothing extra.
+        let mut fresh = OwedFrame::default();
+        fresh.ask(now);
+        assert_eq!(fresh.heard(now), None, "still waited for");
     }
 
     #[test]

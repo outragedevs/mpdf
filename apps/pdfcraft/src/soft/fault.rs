@@ -1,7 +1,9 @@
 //! Faults the CPU painter can be told to have, to try how mPDF recovers from them.
 //!
 //! `PDFCRAFT_SOFTWARE_FAULT` names one: `probe`, `present`, `present-twice` or `panic`. Only for
-//! testing: a painter told to fail behaves as if Windows had refused it.
+//! testing: a painter told to fail behaves as if Windows had refused it. `present` fails one
+//! present, which a new presenter rides out without a restart; `present-twice` fails that one and
+//! every one after it, so the failures persist and mPDF restarts on wgpu.
 //!
 //! A fault that hits a frame can wait: `<fault>@<seconds>` (for example `present-twice@20`) arms it
 //! on the first present (or, for `panic`, the first frame) at least that many whole seconds after
@@ -25,10 +27,10 @@ pub(crate) enum Kind {
     None,
     /// `probe` fails, so the window is never drawn on the processor (`probe`).
     Probe,
-    /// The first present fails (`present`).
+    /// The first present fails (`present`): a short failure, ridden out by a new presenter.
     Present,
-    /// The first present fails, and the first one after the presenter is recreated
-    /// (`present-twice`).
+    /// The first present fails, and so does every one after it, with a new presenter too
+    /// (`present-twice`): the failures persist, and a restart is asked for.
     PresentTwice,
     /// The first frame panics while it is painted (`panic`).
     Panic,
@@ -117,10 +119,6 @@ pub(crate) struct Schedule {
     armed: bool,
     /// Presents tried since the fault was armed.
     presents: u32,
-    /// Presents tried since the presenter was last recreated, after the fault was armed.
-    presents_since_recreate: u32,
-    /// Recreates since the fault was armed.
-    recreates: u32,
     panicked: bool,
 }
 
@@ -137,7 +135,7 @@ impl Schedule {
 
     /// As [`Self::new`], with the painter started at `start`.
     pub(crate) fn new_at(fault: Fault, start: Instant) -> Self {
-        Self { fault, start, armed: false, presents: 0, presents_since_recreate: 0, recreates: 0, panicked: false }
+        Self { fault, start, armed: false, presents: 0, panicked: false }
     }
 
     /// Whether the fault is armed at `now`; once armed, it stays.
@@ -174,19 +172,10 @@ impl Schedule {
             return false;
         }
         self.presents = self.presents.saturating_add(1);
-        self.presents_since_recreate = self.presents_since_recreate.saturating_add(1);
         match self.fault.kind {
             Kind::Present => self.presents == 1,
-            Kind::PresentTwice => self.presents == 1 || (self.recreates == 1 && self.presents_since_recreate == 1),
+            Kind::PresentTwice => true,
             Kind::None | Kind::Probe | Kind::Panic => false,
-        }
-    }
-
-    /// The presenter was recreated; counted once the fault is armed.
-    pub(crate) fn recreated(&mut self) {
-        if self.armed {
-            self.recreates = self.recreates.saturating_add(1);
-            self.presents_since_recreate = 0;
         }
     }
 }
@@ -201,28 +190,20 @@ mod tests {
         Fault { kind, after: None }
     }
 
-    /// Which of `presents` presents fail, with a recreate before the presents `recreate_before`
-    /// names (counted from 0).
-    fn failures(fault: Fault, presents: usize, recreate_before: &[usize]) -> Vec<bool> {
+    /// Which of `presents` presents fail.
+    fn failures(fault: Fault, presents: usize) -> Vec<bool> {
         let mut schedule = Schedule::new(fault);
-        (0..presents)
-            .map(|i| {
-                if recreate_before.contains(&i) {
-                    schedule.recreated();
-                }
-                schedule.present_fails()
-            })
-            .collect()
+        (0..presents).map(|_| schedule.present_fails()).collect()
     }
 
+    /// `present` is a short failure a new presenter rides out; `present-twice` keeps failing, so
+    /// the failures last long enough to ask for a restart.
     #[test]
-    fn a_present_fault_fails_once_and_present_twice_again_after_the_first_recreate() {
-        assert_eq!(failures(now(Kind::None), 3, &[1]), [false, false, false]);
-        assert_eq!(failures(now(Kind::Probe), 3, &[1]), [false, false, false]);
-        assert_eq!(failures(now(Kind::Present), 3, &[1]), [true, false, false]);
-        assert_eq!(failures(now(Kind::PresentTwice), 4, &[1]), [true, true, false, false]);
-        assert_eq!(failures(now(Kind::PresentTwice), 4, &[1, 3]), [true, true, false, false], "only the first recreate fails again");
-        assert_eq!(failures(now(Kind::PresentTwice), 3, &[]), [true, false, false]);
+    fn a_present_fault_fails_once_and_present_twice_keeps_failing() {
+        assert_eq!(failures(now(Kind::None), 3), [false, false, false]);
+        assert_eq!(failures(now(Kind::Probe), 3), [false, false, false]);
+        assert_eq!(failures(now(Kind::Present), 3), [true, false, false]);
+        assert_eq!(failures(now(Kind::PresentTwice), 10), [true; 10]);
     }
 
     #[test]
@@ -243,14 +224,15 @@ mod tests {
         let fault = Fault { kind: Kind::PresentTwice, after: Some(Duration::from_secs(20)) };
         let mut schedule = Schedule::new_at(fault, start);
         assert!(!schedule.present_fails_at(at(1)));
-        // A recreate before the fault is armed doesn't count as the first one.
-        schedule.recreated();
         assert!(!schedule.present_fails_at(at(19)));
         assert!(schedule.present_fails_at(at(20)), "armed at the delay");
-        schedule.recreated();
-        assert!(schedule.present_fails_at(at(21)), "the first present after the first recreate");
-        assert!(!schedule.present_fails_at(at(22)));
-        assert!(!schedule.present_fails_at(at(5)), "armed stays armed; the fault was spent");
+        assert!(schedule.present_fails_at(at(21)), "and failing from then on");
+        assert!(schedule.present_fails_at(at(5)), "armed stays armed");
+
+        let mut once = Schedule::new_at(Fault { kind: Kind::Present, after: Some(Duration::from_secs(20)) }, start);
+        assert!(!once.present_fails_at(at(19)), "a present before the delay doesn't count");
+        assert!(once.present_fails_at(at(20)));
+        assert!(!once.present_fails_at(at(21)), "the fault was spent");
 
         let mut panic = Schedule::new_at(Fault { kind: Kind::Panic, after: Some(Duration::from_secs(3)) }, start);
         assert!(!panic.panics_at(at(2)));

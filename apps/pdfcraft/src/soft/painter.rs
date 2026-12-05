@@ -75,7 +75,6 @@ impl Painter {
         self.size = (0, 0);
         self.kept = false;
         self.composer.invalidate();
-        self.faults.recreated();
         Ok(())
     }
 

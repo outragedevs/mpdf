@@ -34,8 +34,9 @@
 //!   hands the untouched app creator back ([`Ended::Fallback`]), so the same event loop can run
 //!   eframe's wgpu path: Windows allows one event loop per process.
 //! - **Recovery.** A frame that couldn't be painted (also one whose painter panicked) is tried
-//!   again after a growing pause ([`retry_after`]). The first failure makes the presenter anew
-//!   ([`Painter::recreate`]); a failure after that asks the app to get ready for a restart
+//!   again after a growing pause ([`retry_after`]), each time with a new presenter
+//!   ([`Painter::recreate`]). Only failures that persist ([`FailureRun`]: for [`FAILING_FOR`] with
+//!   nothing presented in between) ask the app to get ready for a restart
 //!   (`pdfcraft_ui_egui::restart`), and once it is, the loop ends with [`Ended::Restart`]. If the
 //!   app refuses (unsaved work it couldn't keep), the window stays and is painted as well as it
 //!   can be, and the app is asked again after a growing pause ([`restart_retry_after`]).
@@ -71,8 +72,8 @@ use winit::window::{Window, WindowId};
 use super::compose::FrameInput;
 use super::fault::Fault;
 use super::loop_rules::{
-    OwedFrame, PaintAnswer, RESTART_POLL, RESTART_WAIT, Recovery, RestartWait, SessionWatch, answer_paint, drawn_frame, next_wake,
-    on_present_failure, paced_interval, pass_input, restart_retry_after, restart_wait, retry_after, saves_geometry, waits_for_retry,
+    FAILING_FOR, FailureRun, OwedFrame, PaintAnswer, RESTART_POLL, RESTART_WAIT, Recovery, RestartWait, SessionWatch, answer_paint, drawn_frame,
+    next_wake, paced_interval, pass_input, restart_retry_after, restart_wait, retry_after, saves_geometry, waits_for_retry,
 };
 use super::pacing::{HIDDEN_INTERVAL, earliest_frame, needs_paint, wake_at};
 use super::painter::Painter;
@@ -135,9 +136,8 @@ pub(crate) fn run<'a>(setup: Setup<'a>, event_loop: &mut EventLoop<UserEvent>) -
         owed: OwedFrame::default(),
         hidden_until: None,
         last_paint_error: None,
-        failures: 0,
+        failures: FailureRun::default(),
         retry_at: None,
-        recreated: false,
         refusals: 0,
         restart_not_before: None,
         recreate_logged: None,
@@ -190,11 +190,9 @@ struct Handler<'a> {
     /// The last painting failure logged, so a failure every frame is one line in the log.
     last_paint_error: Option<String>,
     /// Paints that failed since the last one presented.
-    failures: u32,
+    failures: FailureRun,
     /// When a failed paint is tried again; no frame is painted before.
     retry_at: Option<Instant>,
-    /// The presenter was made anew since the last frame presented.
-    recreated: bool,
     /// Restart requests the app refused since the last frame presented.
     refusals: u32,
     /// After a refusal, when the app may be asked again; until then the presenter is only made
@@ -246,35 +244,34 @@ impl Handler<'_> {
 
     /// Something reached the window: the recovery starts afresh.
     fn presented(&mut self) {
-        self.failures = 0;
+        self.failures.presented();
         self.retry_at = None;
-        self.recreated = false;
         self.refusals = 0;
         self.restart_not_before = None;
         self.recreate_logged = None;
     }
 
     /// A frame or a kept area couldn't be presented. The window keeps its last picture and the
-    /// documents stay open; the paint is tried again after a pause, with a new presenter the first
-    /// time, and a restart is asked for after that.
+    /// documents stay open; the paint is tried again after a pause, with a new presenter, and a
+    /// restart is asked for only once presents have kept failing for [`FAILING_FOR`].
     fn paint_failed(&mut self, event_loop: &ActiveEventLoop, e: String) {
         if self.last_paint_error.as_deref() != Some(e.as_str()) {
             log::error!("the window was not redrawn: {e}");
             self.last_paint_error = Some(e.clone());
         }
-        self.failures = self.failures.saturating_add(1);
-        let retry = Instant::now() + retry_after(self.failures);
+        let now = Instant::now();
+        let recovery = self.failures.failed(now);
+        let retry = now + retry_after(self.failures.count());
         self.retry_at = Some(retry);
         self.schedule(retry);
         let Some(running) = self.running.as_mut() else { return };
-        let recovery = match on_present_failure(self.recreated) {
+        let recovery = match recovery {
             // The app refused a restart a moment ago: keep painting with a new presenter instead.
             Recovery::Restart if waits_for_retry(self.restart_not_before, Instant::now()) => Recovery::Recreate,
             recovery => recovery,
         };
         match recovery {
             Recovery::Recreate => {
-                self.recreated = true;
                 let (painter, window) = (&mut running.painter, &running.window);
                 match guarded(|| painter.recreate(window)).and_then(|made| made) {
                     Ok(()) => {
@@ -286,7 +283,9 @@ impl Handler<'_> {
                     Err(again) => self.ask_restart(event_loop, format!("{e}; a new presenter couldn't be made: {again}")),
                 }
             }
-            Recovery::Restart => self.ask_restart(event_loop, format!("{e}, also with a new presenter")),
+            Recovery::Restart => {
+                self.ask_restart(event_loop, format!("{e}; presents kept failing for at least {FAILING_FOR:?}, with a new presenter too"))
+            }
         }
     }
 
@@ -580,6 +579,12 @@ impl ApplicationHandler<UserEvent> for Handler<'_> {
             self.pace(event_loop);
             return;
         }
+        // The window hears from the system again: a frame whose redraw was given up on is asked
+        // for once more.
+        if let Some(when) = self.owed.heard(Instant::now()) {
+            self.schedule(when);
+        }
+        let Some(running) = self.running.as_mut() else { return };
         let reaction = running.on_window_event(&event);
         if std::mem::take(&mut running.uncovered) {
             self.uncovered(event_loop);
