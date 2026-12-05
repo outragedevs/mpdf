@@ -198,7 +198,7 @@ fn main() -> eframe::Result {
     }
     startup.files = rejoin_split_paths(startup.files, |p| std::path::Path::new(p).is_file());
     let may_hand_off = startup.may_hand_off();
-    let startup::Arguments { files, options, control_file, create_images, combine, two_paged, .. } = startup;
+    let startup::Arguments { files, options, control_file, restart_files, create_images, combine, two_paged, .. } = startup;
     let integrated = cfg!(target_os = "macos");
     // The log file stays in the data folder; opened after the arguments (so `--version` leaves
     // no file behind).
@@ -249,6 +249,7 @@ fn main() -> eframe::Result {
         files,
         options,
         control_file,
+        restart_files,
         create_images,
         combine,
         integrated,
@@ -278,7 +279,7 @@ fn main() -> eframe::Result {
             // window is closing, and opens its own or waits to take the socket over, as the new
             // process does. Files a launch handed over just before, which the app didn't take
             // any more, are not passed on: each is logged, and opens again with a double-click.
-            Some(reason) => {
+            Some((reason, list)) => {
                 for event in instance.map(single_instance::Server::close).unwrap_or_default() {
                     if let pdfcraft_ui_egui::OsEvent::Open(files) | pdfcraft_ui_egui::OsEvent::Combine(files) = event {
                         for file in files {
@@ -286,7 +287,7 @@ fn main() -> eframe::Result {
                         }
                     }
                 }
-                relaunch(&reason, control.as_deref())
+                relaunch(&reason, list.as_deref(), control.as_deref())
             }
         };
     }
@@ -360,9 +361,10 @@ fn software_renderer_line(choice: RendererChoice, value: Option<&str>) -> String
 
 /// The command that starts this program again on wgpu after the CPU painter's window was lost:
 /// `exe` with `PDFCRAFT_RENDERER=wgpu`; environment and working folder are inherited otherwise.
-/// It names no files: the saved documents are written down in the recovery folder, which the
-/// new process opens as it opens any file (`PdfCraftApp::take_restart_files`), and it offers the
-/// unsaved ones through its usual recovery question. `--new-window` makes it open a window of
+/// It names no files: the saved documents are written down in the recovery folder, in the list
+/// `restart_files` names (`--restart-files`), which the new process opens as it opens any file
+/// (`PdfCraftApp::take_restart_files`), and it offers the unsaved ones through its usual recovery
+/// question. The list is this restart's own, so another launch never takes it. `--new-window` makes it open a window of
 /// its own instead of only bringing another running mPDF forward (this window may have been
 /// one of its own), so that question is asked; it takes the single-instance socket over once
 /// this one has let it go.
@@ -371,9 +373,12 @@ fn software_renderer_line(choice: RendererChoice, value: Option<&str>) -> String
 /// fresh port and token to the same file, owner-only, on loopback as before. It never draws on
 /// the CPU, so it never restarts again.
 #[cfg_attr(not(any(windows, test)), expect(dead_code, reason = "the CPU painter, and so the restart, is on Windows alone"))]
-fn relaunch_command(exe: &std::path::Path, control: Option<&str>) -> std::process::Command {
+fn relaunch_command(exe: &std::path::Path, restart_files: Option<&str>, control: Option<&str>) -> std::process::Command {
     let mut command = std::process::Command::new(exe);
     command.arg("--new-window");
+    if let Some(list) = restart_files {
+        command.arg("--restart-files").arg(list);
+    }
     if let Some(file) = control {
         command.arg("--control").arg(file);
     }
@@ -386,9 +391,9 @@ fn relaunch_command(exe: &std::path::Path, control: Option<&str>) -> std::proces
 /// process can't be started nothing is lost: the error is logged, this process ends with it, and
 /// the next start offers them. Never tried twice.
 #[cfg(windows)]
-fn relaunch(reason: &str, control: Option<&str>) -> eframe::Result {
+fn relaunch(reason: &str, restart_files: Option<&str>, control: Option<&str>) -> eframe::Result {
     log::warn!("restarting on wgpu: {reason}");
-    match std::env::current_exe().and_then(|exe| relaunch_command(&exe, control).spawn()) {
+    match std::env::current_exe().and_then(|exe| relaunch_command(&exe, restart_files, control).spawn()) {
         Ok(_) => Ok(()),
         Err(e) => {
             let e = format!(
@@ -428,7 +433,7 @@ fn run_in_software(
     started: Rc<Cell<bool>>,
     instance: Option<&single_instance::Server>,
     machine: &machine::Machine,
-) -> eframe::Result<Option<String>> {
+) -> eframe::Result<Option<(String, Option<String>)>> {
     use winit::platform::run_on_demand::EventLoopExtRunOnDemand as _;
     let name = pdfcraft_ui_egui::i18n::product_name();
     let mut event_loop = winit::event_loop::EventLoop::<eframe::UserEvent>::with_user_event().build()?;
@@ -464,7 +469,7 @@ fn run_in_software(
         }
         // The documents are kept: unsaved ones in the recovery folder, which the next start
         // offers, and the instance's lock on it is let go. `main` starts the program again.
-        Ok(soft::runner::Ended::Restart { reason }) => Ok(Some(reason)),
+        Ok(soft::runner::Ended::Restart { reason, list }) => Ok(Some((reason, list))),
     }
 }
 
@@ -630,6 +635,8 @@ struct Launch {
     files: Vec<String>,
     options: Vec<(String, String)>,
     control_file: Option<String>,
+    /// `--restart-files`: the saved documents a restart left to open.
+    restart_files: Option<String>,
     create_images: bool,
     /// `--combine`: the files go to the Combine files tab.
     combine: bool,
@@ -704,6 +711,7 @@ fn app_creator<'a>(
         files,
         options,
         control_file,
+        restart_files,
         create_images,
         combine,
         integrated,
@@ -804,7 +812,7 @@ fn app_creator<'a>(
         let defer_layout = two_paged && !files.is_empty() && !create_images;
         // The saved documents a restart on wgpu left to open (`relaunch_command`): opened as
         // files named on the command line are, before them.
-        let restarted = app.take_restart_files();
+        let restarted = restart_files.map(|list| app.take_restart_files(&list)).unwrap_or_default();
         if create_images {
             startup::open_files(&mut app, &restarted, false);
             if let Err(e) = app.begin_image_import_paths(&files) {

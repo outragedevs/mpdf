@@ -325,33 +325,56 @@ impl RecoveryStore {
     }
 }
 
-/// The file in the recovery folder naming the saved documents to open after a restart.
-const RESTART_FILES: &str = "open-after-restart.list";
+/// How the lists of saved documents to open after a restart are named in the recovery folder: this
+/// prefix, an identifier of the restart, and [`RESTART_FILES_END`]. Each restart writes its own,
+/// and the process it starts is told which, so two windows restarting at once, or another launch
+/// meanwhile, never take or overwrite another's.
+const RESTART_FILES_START: &str = "open-after-restart-";
+const RESTART_FILES_END: &str = ".list";
 
-/// The most [`RESTART_FILES`] may hold: a JSON list of paths, far shorter for any real set of
-/// tabs; anything longer is not one of ours.
+/// The most a list may hold: a JSON list of paths, far shorter for any real set of tabs; anything
+/// longer is not one of ours.
 const MAX_RESTART_FILES_BYTES: u64 = 1 << 20;
 
+/// Whether `name` is one [`RecoveryStore::write_restart_files`] could have given: a plain file name
+/// in the recovery folder, so a name from the command line never reads or removes another file.
+fn is_restart_list_name(name: &str) -> bool {
+    name.strip_prefix(RESTART_FILES_START)
+        .and_then(|rest| rest.strip_suffix(RESTART_FILES_END))
+        .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+}
+
 impl RecoveryStore {
-    /// Write down `paths`, the saved documents open when the window was lost, for the next start
-    /// to open ([`Self::take_restart_files`]). Best effort: a failure costs reopening them by
-    /// hand, never work. An empty list writes nothing.
-    pub fn write_restart_files(&self, paths: &[String]) -> std::io::Result<()> {
+    /// Write down `paths`, the saved documents open when the window was lost, for the process the
+    /// restart starts to open ([`Self::take_restart_files`]), and give the list's name, which that
+    /// process is told. Best effort: a failure costs reopening them by hand, never work. An empty
+    /// list writes nothing and gives no name.
+    pub fn write_restart_files(&self, paths: &[String]) -> std::io::Result<Option<String>> {
         if paths.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
         self.create_dir()?;
+        let id = format!("{}-{}-{}", now_secs(), std::process::id(), CLAIMS.fetch_add(1, Ordering::Relaxed));
+        let name = format!("{RESTART_FILES_START}{id}{RESTART_FILES_END}");
         let json = serde_json::to_vec(paths).map_err(std::io::Error::other)?;
-        crate::editing::write_atomically(&self.dir.join(RESTART_FILES).to_string_lossy(), &json)
+        crate::editing::write_atomically(&self.dir.join(&name).to_string_lossy(), &json)?;
+        Ok(Some(name))
     }
 
-    /// The paths [`Self::write_restart_files`] wrote down, once: the file is removed as it is
-    /// read, so they open at the next start alone. Only a regular file of at most
+    /// The paths [`Self::write_restart_files`] wrote down under `name`, once: the list is removed
+    /// as it is read. Only a name it could have given is used, and only a regular file of at most
     /// [`MAX_RESTART_FILES_BYTES`] is read, as for the sidecars; anything else gives nothing.
-    pub fn take_restart_files(&self) -> Vec<String> {
+    pub fn take_restart_files(&self, name: &str) -> Vec<String> {
         use std::io::Read;
-        let path = self.dir.join(RESTART_FILES);
-        let Ok(meta) = std::fs::symlink_metadata(&path) else { return Vec::new() };
+        if !is_restart_list_name(name) {
+            log::warn!("not a list of files to open after a restart: {name}");
+            return Vec::new();
+        }
+        let path = self.dir.join(name);
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            log::warn!("the files to open after the restart are not listed in {}", path.display());
+            return Vec::new();
+        };
         let read = (|| {
             if !meta.is_file() || meta.len() > MAX_RESTART_FILES_BYTES {
                 return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "not a list this app wrote"));
@@ -360,7 +383,9 @@ impl RecoveryStore {
             File::open(&path)?.take(MAX_RESTART_FILES_BYTES).read_to_end(&mut bytes)?;
             serde_json::from_slice::<Vec<String>>(&bytes).map_err(std::io::Error::other)
         })();
-        let _ = std::fs::remove_file(&path);
+        if meta.is_file() {
+            let _ = std::fs::remove_file(&path);
+        }
         read.unwrap_or_else(|e| {
             log::warn!("the files to open after a restart couldn't be read: {e}");
             Vec::new()
@@ -421,11 +446,12 @@ impl PdfCraftApp {
         }
     }
 
-    /// The saved documents a restart left to open ([`RecoveryStore::take_restart_files`]), from
-    /// the recovery folder this app autosaves into; empty without one. The caller opens them as
-    /// it opens any file, so one that is gone gives the usual message.
-    pub fn take_restart_files(&self) -> Vec<String> {
-        self.recovery.as_ref().map(RecoveryStore::take_restart_files).unwrap_or_default()
+    /// The saved documents the restart that started this process left to open, in the list named
+    /// `name` ([`RecoveryStore::take_restart_files`]), from the recovery folder this app autosaves
+    /// into; empty without one. The caller opens them as it opens any file, so one that is gone
+    /// gives the usual message.
+    pub fn take_restart_files(&self, name: &str) -> Vec<String> {
+        self.recovery.as_ref().map(|store| store.take_restart_files(name)).unwrap_or_default()
     }
 
     /// Drop a document's recovery entry (it was saved, discarded or closed).
@@ -852,32 +878,51 @@ mod restart_files_tests {
     use super::idle_tests::TestDir;
     use super::*;
 
-    /// The paths written for a restart are read once, in order; nothing is left for a later start.
+    /// The paths written for a restart are read once, in order, under the name given.
     #[test]
     fn the_files_to_open_after_a_restart_are_taken_once() {
         let dir = TestDir::new();
         let store = RecoveryStore::new(dir.path().join("recovery"));
-        assert!(store.take_restart_files().is_empty(), "nothing written");
         let paths = vec![r"C:\Docs\Angebot „A“.pdf".to_string(), "/tmp/gone.pdf".to_string()];
-        store.write_restart_files(&paths).unwrap();
+        let name = store.write_restart_files(&paths).unwrap().expect("a list");
         assert!(store.list().is_empty(), "not taken for a snapshot");
-        assert_eq!(store.take_restart_files(), paths);
-        assert!(store.take_restart_files().is_empty(), "taken once");
-        store.write_restart_files(&[]).unwrap();
-        assert!(!store.dir().join(RESTART_FILES).exists(), "an empty list writes nothing");
+        assert_eq!(store.take_restart_files(&name), paths);
+        assert!(store.take_restart_files(&name).is_empty(), "taken once");
+        assert_eq!(store.write_restart_files(&[]).unwrap(), None, "an empty list writes nothing");
     }
 
-    /// A list that isn't one this app wrote gives nothing and is removed.
+    /// Two restarts at once write two lists; each process takes its own.
+    #[test]
+    fn each_restart_has_a_list_of_its_own() {
+        let dir = TestDir::new();
+        let store = RecoveryStore::new(dir.path().join("recovery"));
+        let first = store.write_restart_files(&["a.pdf".to_string()]).unwrap().expect("a list");
+        let second = store.write_restart_files(&["b.pdf".to_string()]).unwrap().expect("a list");
+        assert_ne!(first, second);
+        assert_eq!(store.take_restart_files(&second), ["b.pdf"]);
+        assert_eq!(store.take_restart_files(&first), ["a.pdf"]);
+    }
+
+    /// A list that isn't one this app wrote gives nothing, and a name that isn't one it gives
+    /// reads and removes nothing, inside the recovery folder or out of it.
     #[test]
     fn a_foreign_restart_list_gives_nothing() {
         let dir = TestDir::new();
         let store = RecoveryStore::new(dir.path().join("recovery"));
         std::fs::create_dir_all(store.dir()).unwrap();
-        std::fs::write(store.dir().join(RESTART_FILES), b"not json").unwrap();
-        assert!(store.take_restart_files().is_empty());
-        assert!(!store.dir().join(RESTART_FILES).exists());
-        std::fs::create_dir(store.dir().join(RESTART_FILES)).unwrap();
-        assert!(store.take_restart_files().is_empty(), "a folder is not read");
+        let name = "open-after-restart-1-2-3.list";
+        std::fs::write(store.dir().join(name), b"not json").unwrap();
+        assert!(store.take_restart_files(name).is_empty());
+        assert!(!store.dir().join(name).exists(), "removed");
+        std::fs::create_dir(store.dir().join(name)).unwrap();
+        assert!(store.take_restart_files(name).is_empty(), "a folder is not read");
+        assert!(store.dir().join(name).is_dir(), "nor removed");
+        std::fs::write(dir.path().join("open-after-restart-x.list"), br#"["/etc/passwd"]"#).unwrap();
+        std::fs::write(store.dir().join("k.json"), br#"["a.pdf"]"#).unwrap();
+        for name in ["../open-after-restart-x.list", "k.json", "open-after-restart-.list", "open-after-restart-a/b.list"] {
+            assert!(store.take_restart_files(name).is_empty(), "{name}");
+        }
+        assert!(dir.path().join("open-after-restart-x.list").exists() && store.dir().join("k.json").exists(), "nothing removed");
     }
 }
 

@@ -65,9 +65,10 @@ fn close_prompt_open(h: &Harness<'static, PdfCraftApp>) -> bool {
     h.state().close_request.is_some()
 }
 
-/// The paths a restart wrote down in `dir` for the next start to open, as that start reads them.
-fn left_to_open(dir: &Path) -> Vec<PathBuf> {
-    RecoveryStore::new(dir).take_restart_files().into_iter().map(PathBuf::from).collect()
+/// The paths a restart wrote down in `dir` for the process it starts, as that process reads them.
+fn left_to_open(h: &Harness<'static, PdfCraftApp>, dir: &Path) -> Vec<PathBuf> {
+    let Some(list) = restart::files_to_open(&h.ctx) else { return Vec::new() };
+    RecoveryStore::new(dir).take_restart_files(&list).into_iter().map(PathBuf::from).collect()
 }
 
 /// What a second instance, starting now, would offer to recover from `dir`.
@@ -93,7 +94,7 @@ fn a_lost_window_restarts_with_documents_kept() {
     h.run_steps(5);
 
     assert!(restart::ready(&h.ctx));
-    assert_eq!(left_to_open(store.dir()), vec![saved], "the saved document opens again, the unsaved one is not named");
+    assert_eq!(left_to_open(&h, store.dir()), vec![saved], "the saved document opens again, the unsaved one is not named");
     assert_eq!(offered_by_a_new_instance(store.dir()), 1, "the unsaved document waits in recovery, offered to the next start");
     let after = store.read(&store.list().remove(0).key).unwrap();
     assert_ne!(after, before, "the snapshot holds the change made after the last autosave");
@@ -121,8 +122,8 @@ fn a_restart_with_nothing_unsaved_names_the_open_files_once() {
     h.run_steps(5);
 
     assert!(restart::ready(&h.ctx));
-    assert_eq!(left_to_open(store.dir()), vec![a, b]);
-    assert!(left_to_open(store.dir()).is_empty(), "read once");
+    assert_eq!(left_to_open(&h, store.dir()), vec![a, b]);
+    assert!(left_to_open(&h, store.dir()).is_empty(), "read once");
     assert_eq!(offered_by_a_new_instance(store.dir()), 0, "nothing unsaved, nothing offered");
 }
 
@@ -139,7 +140,7 @@ fn a_saved_document_is_named_even_when_its_file_is_gone() {
     h.run_steps(5);
 
     assert!(restart::ready(&h.ctx));
-    assert_eq!(left_to_open(store.dir()), vec![a]);
+    assert_eq!(left_to_open(&h, store.dir()), vec![a]);
     assert_eq!(offered_by_a_new_instance(store.dir()), 0, "no snapshot of a saved document");
 }
 
@@ -165,7 +166,7 @@ fn a_restart_keeps_unsaved_work_while_autosave_is_off() {
     h.run_steps(5);
 
     assert!(restart::ready(&h.ctx));
-    assert!(left_to_open(&dir).is_empty(), "no saved document to name");
+    assert!(left_to_open(&h, &dir).is_empty(), "no saved document to name");
     let offered = RecoveryStore::new(&dir).list();
     assert_eq!(offered.len(), 1, "the unsaved document is offered to the next start");
     assert_eq!(offered[0].name, "b.pdf");
@@ -250,7 +251,11 @@ fn typing_that_cannot_be_committed_refuses_the_restart() {
     let draft = h.state().views[0].content.draft.as_ref().map(|d| d.text.clone());
     assert_eq!(draft.as_deref(), Some("Hello 世界"), "the typed text is kept");
     assert!(RecoveryStore::new(&dir).list().is_empty(), "b.pdf's snapshot for the restart is taken back");
-    assert!(left_to_open(&dir).is_empty(), "nothing is left for a later start to open");
+    assert_eq!(restart::files_to_open(&h.ctx), None);
+    let lists = std::fs::read_dir(&dir)
+        .map(|d| d.flatten().filter(|e| e.file_name().to_string_lossy().starts_with("open-after-restart")).count())
+        .unwrap_or(0);
+    assert_eq!(lists, 0, "no list is left for a later start to open");
     assert!(h.state().session.has_pending_autosave(), "b.pdf is due again");
 }
 
@@ -285,15 +290,15 @@ fn the_next_start_opens_the_files_a_restart_left() {
     let a = folder.0.join("a.pdf");
     std::fs::write(&a, pdf_pages(1)).unwrap();
     let gone = folder.0.join("gone.pdf");
-    store.write_restart_files(&[a.to_string_lossy().into_owned(), gone.to_string_lossy().into_owned()]).unwrap();
+    let list = store.write_restart_files(&[a.to_string_lossy().into_owned(), gone.to_string_lossy().into_owned()]).unwrap().unwrap();
 
     let mut h = Harness::builder().with_size(egui::vec2(1200.0, 800.0)).build_eframe({
-        let store = store.clone();
+        let (store, list) = (store.clone(), list.clone());
         move |_cc| {
             let mut app = PdfCraftApp::new();
             app.set_option("language", "en").unwrap();
             app.enable_recovery(store);
-            for path in app.take_restart_files() {
+            for path in app.take_restart_files(&list) {
                 app.open_path(&path);
             }
             app
@@ -310,5 +315,5 @@ fn the_next_start_opens_the_files_a_restart_left() {
     assert_eq!(open, vec![a.to_string_lossy().into_owned()]);
     let toast = h.state().toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
     assert!(toast.contains("gone.pdf"), "the missing file gets the usual message: {toast}");
-    assert!(left_to_open(store.dir()).is_empty(), "taken once");
+    assert!(store.take_restart_files(&list).is_empty(), "taken once");
 }

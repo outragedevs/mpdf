@@ -115,8 +115,9 @@ pub(crate) enum Ended<'a> {
     /// `app_creator` was not called, and can be handed to eframe on the same event loop.
     Fallback { reason: String, app_creator: eframe::AppCreator<'a> },
     /// The window could no longer be presented, even with a new presenter. The app kept its
-    /// unsaved work and the paths of its saved documents for the next start, and closed.
-    Restart { reason: String },
+    /// unsaved work for the next start, and closed; `list` names its saved documents to open
+    /// (`pdfcraft_ui_egui::restart::files_to_open`).
+    Restart { reason: String, list: Option<String> },
 }
 
 /// Opens the window and runs until it is closed, on `event_loop`, which is left to be run again.
@@ -152,8 +153,8 @@ pub(crate) fn run<'a>(setup: Setup<'a>, event_loop: &mut EventLoop<UserEvent>) -
     if let Some((reason, app_creator)) = handler.fallback.take() {
         return Ok(Ended::Fallback { reason, app_creator });
     }
-    if let Some(reason) = handler.restart.take() {
-        return Ok(Ended::Restart { reason });
+    if let Some((reason, list)) = handler.restart.take() {
+        return Ok(Ended::Restart { reason, list });
     }
     let failed = handler.error.take().or_else(|| ran.err().map(|e| format!("the event loop stopped: {e}")));
     if let Some(e) = failed {
@@ -207,7 +208,7 @@ struct Handler<'a> {
     /// Why the painter couldn't start, and the app creator it didn't use.
     fallback: Option<(String, eframe::AppCreator<'a>)>,
     /// Why the app is to be started again, and the saved documents to open.
-    restart: Option<String>,
+    restart: Option<(String, Option<String>)>,
 }
 
 impl Handler<'_> {
@@ -308,7 +309,7 @@ impl Handler<'_> {
             let refused = restart::refused(&running.ctx);
             match restart_wait(restart::ready(&running.ctx), refused.is_some(), close, Instant::now() >= deadline) {
                 RestartWait::Restart => {
-                    self.restart = Some(reason);
+                    self.restart = Some((reason, restart::files_to_open(&running.ctx)));
                     self.shut_down(event_loop);
                     return;
                 }

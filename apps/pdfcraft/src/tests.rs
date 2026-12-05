@@ -62,7 +62,7 @@ fn machine_remote_no_gpu() -> super::machine::Machine {
 #[test]
 fn a_relaunch_forces_wgpu_and_never_restarts_again() {
     use std::path::Path;
-    let c = super::relaunch_command(Path::new("mpdf.exe"), None);
+    let c = super::relaunch_command(Path::new("mpdf.exe"), None, None);
     assert_eq!(env_of(&c, "PDFCRAFT_RENDERER"), Some("wgpu"));
     assert!(!super::draws_in_software(super::renderer_choice(Some("wgpu")), &machine_remote_no_gpu()));
 }
@@ -73,7 +73,7 @@ fn a_relaunch_forces_wgpu_and_never_restarts_again() {
 fn a_relaunch_runs_this_program_with_the_rest_of_its_environment() {
     use std::path::Path;
     let exe = Path::new(r"C:\Program Files\mPDF\mpdf.exe");
-    let c = super::relaunch_command(exe, None);
+    let c = super::relaunch_command(exe, None, None);
     assert_eq!(c.get_program(), exe.as_os_str());
     assert_eq!(args_of(&c), ["--new-window"]);
     assert_eq!(c.get_envs().count(), 1);
@@ -86,11 +86,26 @@ fn a_relaunch_runs_this_program_with_the_rest_of_its_environment() {
 fn a_relaunch_keeps_the_control_channel_asked_for() {
     use std::path::Path;
     let file = r"C:\Users\me\.pdfcraft-control.json";
-    let c = super::relaunch_command(Path::new("mpdf.exe"), Some(file));
+    let c = super::relaunch_command(Path::new("mpdf.exe"), None, Some(file));
     assert_eq!(args_of(&c), ["--new-window", "--control", file]);
     let parsed = super::startup::Arguments::parse(args_of(&c).into_iter().map(str::to_owned));
     assert_eq!(parsed.control_file.as_deref(), Some(file));
     assert!(parsed.files.is_empty(), "no file is handed over");
+}
+
+/// The new process is told which list of saved documents is its own, and reads it as that list,
+/// not as a file to open, also next to `--control`.
+#[test]
+fn a_relaunch_names_the_list_of_files_to_open() {
+    use std::path::Path;
+    let list = "open-after-restart-1-2-3.list";
+    let file = r"C:\Users\me\.pdfcraft-control.json";
+    let c = super::relaunch_command(Path::new("mpdf.exe"), Some(list), Some(file));
+    assert_eq!(args_of(&c), ["--new-window", "--restart-files", list, "--control", file]);
+    let parsed = super::startup::Arguments::parse(args_of(&c).into_iter().map(str::to_owned));
+    assert_eq!(parsed.restart_files.as_deref(), Some(list));
+    assert_eq!(parsed.control_file.as_deref(), Some(file));
+    assert!(parsed.files.is_empty() && parsed.options.is_empty());
 }
 
 /// The new process opens a window of its own: it never only brings another running mPDF
@@ -98,7 +113,7 @@ fn a_relaunch_keeps_the_control_channel_asked_for() {
 #[test]
 fn a_relaunch_never_hands_off_to_a_running_mpdf() {
     use std::path::Path;
-    let c = super::relaunch_command(Path::new("mpdf.exe"), None);
+    let c = super::relaunch_command(Path::new("mpdf.exe"), None, None);
     let parsed = super::startup::Arguments::parse(args_of(&c).into_iter().map(str::to_owned));
     assert!(!parsed.may_hand_off());
 }

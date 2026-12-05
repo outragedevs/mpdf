@@ -16,7 +16,8 @@
 #[derive(Clone, Debug)]
 enum State {
     Requested(String),
-    Ready,
+    /// The name of the list of saved documents to open, when one was written.
+    Ready(Option<String>),
     Refused(String),
 }
 
@@ -31,7 +32,7 @@ fn state(ctx: &egui::Context) -> Option<State> {
 /// Ask the app to get ready for a restart, for `reason` (logged). A second request while one
 /// stands, or after the app got ready, changes nothing; after a refusal it asks again.
 pub fn request(ctx: &egui::Context, reason: &str) {
-    if matches!(state(ctx), Some(State::Requested(_) | State::Ready)) {
+    if matches!(state(ctx), Some(State::Requested(_) | State::Ready(_))) {
         return;
     }
     ctx.data_mut(|d| d.insert_temp(id(), State::Requested(reason.to_owned())));
@@ -41,7 +42,16 @@ pub fn request(ctx: &egui::Context, reason: &str) {
 /// Whether the app answered [`request`]: it kept its unsaved work for the next process and
 /// closed its window.
 pub fn ready(ctx: &egui::Context) -> bool {
-    matches!(state(ctx), Some(State::Ready))
+    matches!(state(ctx), Some(State::Ready(_)))
+}
+
+/// Once [`ready`], the name of the list of saved documents the next process is to open
+/// (`RecoveryStore::take_restart_files`); `None` when there were none, or it couldn't be written.
+pub fn files_to_open(ctx: &egui::Context) -> Option<String> {
+    match state(ctx) {
+        Some(State::Ready(list)) => list,
+        _ => None,
+    }
 }
 
 /// Why the app refused the last request: unsaved changes could not be kept for the next
@@ -72,9 +82,10 @@ pub(crate) fn pending(ctx: &egui::Context) -> Option<String> {
     }
 }
 
-/// Record the app's answer; [`ready`] says so from now on.
-pub(crate) fn answer(ctx: &egui::Context) {
-    ctx.data_mut(|d| d.insert_temp(id(), State::Ready));
+/// Record the app's answer, with the name of the list of saved documents to open; [`ready`] says
+/// so from now on.
+pub(crate) fn answer(ctx: &egui::Context, list: Option<String>) {
+    ctx.data_mut(|d| d.insert_temp(id(), State::Ready(list)));
 }
 
 /// Refuse the request: [`refused`] says why until the next request.
@@ -102,10 +113,12 @@ mod tests {
         request(&ctx, "first");
         request(&ctx, "second");
         assert_eq!(pending(&ctx).as_deref(), Some("first"), "the first reason stands");
-        answer(&ctx);
+        assert_eq!(files_to_open(&ctx), None, "not answered");
+        answer(&ctx, Some("list".into()));
         request(&ctx, "third");
         assert_eq!(pending(&ctx), None);
         assert!(ready(&ctx));
+        assert_eq!(files_to_open(&ctx).as_deref(), Some("list"));
     }
 
     #[test]
@@ -130,7 +143,7 @@ mod tests {
         assert!(!ready(&ctx));
         assert_eq!(refused(&ctx), None);
         request(&ctx, "second");
-        answer(&ctx);
+        answer(&ctx, None);
         assert!(!withdraw(&ctx), "an answer stays");
         assert!(ready(&ctx));
     }

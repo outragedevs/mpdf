@@ -682,8 +682,9 @@ impl PdfCraftApp {
     /// which nobody could see. Typing not yet in its document goes in first, as Save does; every
     /// document with unsaved changes then gets a recovery snapshot, also while autosave is off,
     /// which the next start offers through its usual recovery question. The paths of the other
-    /// documents are written to the recovery folder for the next start to open, best effort
-    /// (`RecoveryStore::write_restart_files`), and the recovery folder is let go.
+    /// documents are written to the recovery folder, best effort, in a list of this restart's own
+    /// (`RecoveryStore::write_restart_files`, named by `restart::files_to_open`) for the process
+    /// it starts to open, and the recovery folder is let go.
     ///
     /// Unsaved work is never left behind: when typing can't go into its document, text is in no
     /// document, or a snapshot can't be written, the restart is refused and the window and its
@@ -771,21 +772,20 @@ impl PdfCraftApp {
                 None => log::warn!("{} is in no file and doesn't open again after the restart", doc.name),
             }
         }
-        match &store {
-            Some(store) => {
-                if let Err(e) = store.write_restart_files(&paths) {
-                    log::warn!(
-                        "the files to open after the restart couldn't be written down ({e}); {} saved document(s) don't open again",
-                        paths.len()
-                    );
-                }
+        let list = match &store {
+            Some(store) => store.write_restart_files(&paths).unwrap_or_else(|e| {
+                log::warn!("the files to open after the restart couldn't be written down ({e}); {} saved document(s) don't open again", paths.len());
+                None
+            }),
+            None => {
+                log::warn!("no recovery folder: {} saved document(s) don't open again after the restart", paths.len());
+                None
             }
-            None => log::warn!("no recovery folder: {} saved document(s) don't open again after the restart", paths.len()),
-        }
+        };
         if let Some(store) = &self.recovery {
             store.release();
         }
-        restart::answer(ctx);
+        restart::answer(ctx, list);
         self.close_request = None;
         self.allow_quit = true;
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
