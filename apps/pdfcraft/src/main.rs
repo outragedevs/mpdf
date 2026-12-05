@@ -247,6 +247,7 @@ fn main() -> eframe::Result {
         log::warn!("{warning}");
     }
     let render_threads = render_threads_choice(std::env::var("PDFCRAFT_RENDER_THREADS").ok().as_deref());
+    let zoom_stretch = zoom_stretch_choice(std::env::var("PDFCRAFT_ZOOM_STRETCH").ok().as_deref());
     let launch = Launch {
         files,
         options,
@@ -260,6 +261,7 @@ fn main() -> eframe::Result {
         dithering,
         max_fps,
         render_threads,
+        zoom_stretch,
         diagnostics: diagnostics.then_some(process_started),
         software: software.then(|| software_renderer_line(choice, renderer.as_deref())),
     };
@@ -531,6 +533,20 @@ fn scroll_fps_warning(value: Option<&str>) -> Option<&'static str> {
     value.map(|_| "PDFCRAFT_SCROLL_FPS is no longer read")
 }
 
+/// `PDFCRAFT_ZOOM_STRETCH`: `1` makes the CPU painter stretch a zoomed page's old raster until the
+/// new one arrives, as wgpu does, instead of showing the page's paper. Said in the log when set.
+fn zoom_stretch_choice(value: Option<&str>) -> bool {
+    let stretch = effects::zoom_stretch_from_env(value);
+    match value.map(str::trim) {
+        _ if stretch => log::info!("PDFCRAFT_ZOOM_STRETCH=1: the CPU painter stretches a zoomed page's old raster until the new one arrives"),
+        None | Some("" | "0") => {}
+        Some(v) => {
+            log::warn!("PDFCRAFT_ZOOM_STRETCH={v:?} is neither 0 nor 1; the CPU painter shows a zoomed page's paper until its new raster arrives")
+        }
+    }
+    stretch
+}
+
 /// `PDFCRAFT_RENDER_THREADS`: how many threads draw page pictures; unset leaves it to the
 /// machine and the adapter. Anything else is reported and left to them too.
 fn render_threads_choice(value: Option<&str>) -> Option<usize> {
@@ -651,6 +667,8 @@ struct Launch {
     reduced_effects: effects::ReducedEffects,
     /// `PDFCRAFT_RENDER_THREADS`.
     render_threads: Option<usize>,
+    /// `PDFCRAFT_ZOOM_STRETCH`.
+    zoom_stretch: bool,
     /// When the process started, while the diagnostics log is kept.
     diagnostics: Option<std::time::Instant>,
     /// Whether egui dithers ([`effects::ReducedEffects::dithering_at_start`]).
@@ -723,6 +741,7 @@ fn app_creator<'a>(
         dithering,
         max_fps,
         render_threads,
+        zoom_stretch,
         diagnostics,
         software,
     } = launch;
@@ -738,6 +757,7 @@ fn app_creator<'a>(
         app.effects.mode = reduced_effects;
         app.effects.frame_cap = frame_cap(max_fps);
         app.effects.render_threads = render_threads;
+        app.effects.zoom_stretch = zoom_stretch;
         if let Some(process_started) = diagnostics {
             app.perf.enable(Some(process_started));
         }

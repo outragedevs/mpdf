@@ -1424,6 +1424,9 @@ struct PageEnv<'a> {
     show_page_edge_shadows: bool,
     /// Reduced effects (`platform/effects.rs`): no paper under a page's loaded raster.
     reduced_effects: bool,
+    /// A page shows its paper, not its old raster stretched, until the raster at a new scale
+    /// arrives (`Effects::zoom_shows_paper`: the CPU painter).
+    zoom_shows_paper: bool,
     ppp: f32,
     precise_scroll: Vec2,
     prefs: &'a comments::CommentPrefs,
@@ -1676,10 +1679,13 @@ fn paint_page_surface(ui: &mut egui::Ui, view: &mut DocView, frame: &mut PageFra
                         painter.set(paper_shape, egui::Shape::Noop);
                     }
                     paint_image_suppressed(&xf.texel_aligned(p.tex.size(), ppp), painter, p.tex.id(), 0.0, 0.0, 1.0, 1.0, active_drag_suppress, true);
-                } else {
-                    // A backdrop, or a raster at an older scale until the new one arrives.
+                } else if tiled || p.tag == STALE_TAG || !frame.env.zoom_shows_paper {
+                    // A backdrop, a raster kept while an edit is drawn again, or a raster at an
+                    // older scale until the new one arrives.
                     paint_image_suppressed(&xf, painter, p.tex.id(), 0.0, 0.0, 1.0, 1.0, active_drag_suppress, true);
                 }
+                // Otherwise a raster at an older scale on the CPU painter: the paper alone until
+                // the new one arrives, a flat fill rather than a stretched picture every frame.
             }
             None => {
                 let now = ui.input(|inp| inp.time);
@@ -1694,8 +1700,9 @@ fn paint_page_surface(ui: &mut egui::Ui, view: &mut DocView, frame: &mut PageFra
     }
 }
 
-/// Paints the tiles of a page too big to draw whole: the tiles of earlier zooms first, stretched,
-/// then the visible tiles of this one, nearest the viewport centre first, asking for those missing.
+/// Paints the tiles of a page too big to draw whole: the tiles of earlier zooms first, stretched
+/// (except on the CPU painter), then the visible tiles of this one, nearest the viewport centre
+/// first, asking for those missing.
 fn paint_page_tiles(
     ui: &egui::Ui,
     view: &mut DocView,
@@ -1724,9 +1731,14 @@ fn paint_page_tiles(
     let (vx0, vy0) = ((u0.max(0.0) * dw as f32) as u32, (v0.max(0.0) * dh as f32) as u32);
     let (vx1, vy1) = (((u1.min(1.0) * dw as f32).ceil() as u32).min(dw), ((v1.min(1.0) * dh as f32).ceil() as u32).min(dh));
     // Tiles of earlier zooms first, stretched, the nearest scale last (on top):
-    // until the current tiles arrive, a zoom shows them rather than the backdrop.
-    let mut older: Vec<(f32, u32, u32, &TextureHandle)> =
-        view.tiles.iter().filter(|((p, t, _, _), _)| *p == i && *t != tag).map(|((_, t, ox, oy), tex)| (tag_scale(*t), *ox, *oy, tex)).collect();
+    // until the current tiles arrive, a zoom shows them rather than the backdrop. Not on the
+    // CPU painter, which shows the backdrop alone meanwhile (`zoom_shows_paper`).
+    let mut older: Vec<(f32, u32, u32, &TextureHandle)> = view
+        .tiles
+        .iter()
+        .filter(|((p, t, _, _), _)| *p == i && *t != tag && !frame.env.zoom_shows_paper)
+        .map(|((_, t, ox, oy), tex)| (tag_scale(*t), *ox, *oy, tex))
+        .collect();
     older.sort_by(|a, b| (b.0 / scale).ln().abs().total_cmp(&(a.0 / scale).ln().abs()));
     for (s, ox, oy, tex) in older {
         let (ow, oh) = (device_pixels(pw_pt, s) as f32, device_pixels(ph_pt, s) as f32);
@@ -3272,6 +3284,7 @@ pub fn document_area(app: &mut PdfCraftApp, index: usize, ui: &mut egui::Ui) {
     // Read before the view is borrowed: decoration and motion as they apply now.
     let page_edge_shadows = app.page_edge_shadows();
     let reduced_effects = app.effects.reduced();
+    let zoom_shows_paper = app.effects.zoom_shows_paper();
     let animation_effects = app.effective_animation_effects();
     // The Search panel closed: its search moves to the find bar.
     let search_open = app.right == Some(crate::RightPanel::Search);
@@ -3495,6 +3508,7 @@ pub fn document_area(app: &mut PdfCraftApp, index: usize, ui: &mut egui::Ui) {
         paper,
         show_page_edge_shadows: page_edge_shadows,
         reduced_effects,
+        zoom_shows_paper,
         ppp,
         precise_scroll,
         prefs,

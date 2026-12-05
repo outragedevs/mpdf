@@ -3658,3 +3658,68 @@ fn a_reset_discards_the_typing_of_the_fields_it_resets_alone() {
         assert_eq!(doc.form.iter().find(|f| f.name == "name").unwrap().value.join(""), value, "all but it: {exclude}");
     }
 }
+
+/// Task 22: zooming on the CPU painter, a page shows its paper until the raster at the new scale
+/// arrives, rather than its old raster stretched: over Remote Desktop, blank paper is a flat fill
+/// that is cheap to paint and to send, and a stretched raster is new picture content in every
+/// frame. wgpu keeps stretching it, as pdf.js does.
+#[test]
+fn a_zoomed_page_shows_its_background_until_the_new_raster_on_the_cpu_painter() {
+    use egui_kittest::Harness;
+    /// Whether a shape this frame draws with `tex`.
+    fn drawn(shapes: &[egui::epaint::ClippedShape], tex: egui::TextureId) -> bool {
+        fn has(shape: &egui::Shape, tex: egui::TextureId) -> bool {
+            match shape {
+                egui::Shape::Vec(shapes) => shapes.iter().any(|s| has(s, tex)),
+                other => other.texture_id() == tex,
+            }
+        }
+        shapes.iter().any(|c| has(&c.shape, tex))
+    }
+    /// The page's raster once it is at the view's scale and nothing is left to render.
+    fn settled(h: &mut Harness<'static, PdfCraftApp>) -> egui::TextureId {
+        for _ in 0..3000 {
+            h.step();
+            let v = &h.state().views[0];
+            if let Some(p) = v.pages.get(&0).filter(|p| p.tag == v.current_scale_tag && !v.render_pending()) {
+                return p.tex.id();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        panic!("the page was never rendered at the view's scale");
+    }
+    for cpu in [true, false] {
+        let mut h = Harness::builder().with_size(egui::vec2(1000.0, 800.0)).with_step_dt(1.0 / 60.0).build_eframe(move |_cc| {
+            let mut app = PdfCraftApp::new();
+            app.set_option("language", "en").unwrap();
+            if cpu {
+                app.effects.renderer = Some(crate::effects::Renderer::Software);
+                app.effects.use_cpu_painter();
+            }
+            app.open_bytes("zoom.pdf", None, text_pages_pdf(&["Zoom"])).unwrap();
+            for (k, v) in [("left", "closed"), ("panel", "none"), ("zoom", "100")] {
+                app.set_option(k, v).unwrap();
+            }
+            app
+        });
+        let old = settled(&mut h);
+        let old_tag = h.state().views[0].current_scale_tag;
+        assert!(drawn(&h.output().shapes, old), "cpu {cpu}: the raster at the view's scale is drawn");
+
+        h.state_mut().set_option("zoom", "150").unwrap();
+        h.step();
+        let v = &h.state().views[0];
+        assert_ne!(v.current_scale_tag, old_tag, "cpu {cpu}: the view zoomed");
+        assert!(v.pages.get(&0).is_some_and(|p| p.tex.id() == old && p.tag == old_tag), "cpu {cpu}: the new raster hasn't arrived yet");
+        assert!(v.page_screen_rect(0).is_some(), "cpu {cpu}: the page is on screen");
+        assert_eq!(
+            drawn(&h.output().shapes, old),
+            !cpu,
+            "cpu {cpu}: the old raster is stretched with wgpu, and the CPU painter shows the paper alone"
+        );
+
+        let new = settled(&mut h);
+        assert_ne!(new, old);
+        assert!(drawn(&h.output().shapes, new), "cpu {cpu}: the new raster is drawn once it arrives");
+    }
+}

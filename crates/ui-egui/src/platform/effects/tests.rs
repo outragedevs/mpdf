@@ -188,3 +188,18 @@ fn a_software_rasterizer_leaves_processors_to_drawing_the_window() {
         assert_eq!(render_threads_from_env(other), None, "{other:?}");
     }
 }
+
+#[test]
+fn only_the_cpu_painter_shows_a_zoomed_pages_paper_unless_told_to_stretch() {
+    assert!(!Effects::default().zoom_shows_paper(), "wgpu, or no renderer said, keeps stretching");
+    assert!(!effects(ReducedEffects::Auto, Some(true)).zoom_shows_paper(), "so does wgpu on a software rasterizer");
+    let mut cpu = Effects::default();
+    cpu.use_cpu_painter();
+    assert!(cpu.zoom_shows_paper());
+    cpu.zoom_stretch = true;
+    assert!(!cpu.zoom_shows_paper(), "PDFCRAFT_ZOOM_STRETCH=1");
+
+    for (value, stretch) in [(Some("1"), true), (Some(" 1 "), true), (Some("0"), false), (Some("yes"), false), (Some(""), false), (None, false)] {
+        assert_eq!(zoom_stretch_from_env(value), stretch, "{value:?}");
+    }
+}
