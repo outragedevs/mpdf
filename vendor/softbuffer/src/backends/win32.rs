@@ -240,8 +240,9 @@ struct BitmapInfo {
 /// Upstream validated the whole window after copying the damage, so a region Windows had
 /// invalidated outside the damage (after a restore from minimized, or a Remote Desktop
 /// reconnect) was marked as painted while it still showed nothing. Now it stays pending and
-/// arrives as `WM_PAINT`. A rectangle whose copy fails is not validated either, so Windows asks
-/// for it again; as upstream, the failed copy itself is not an error.
+/// arrives as `WM_PAINT`. A rectangle whose copy fails is not validated either, and, unlike
+/// upstream, the failed copy is an error (`util::copy_outcome`): the frame doesn't count as
+/// presented, so the caller tries again with a new presenter instead of keeping a stale window.
 fn copy_to_window(
     window: HWND,
     window_dc: Gdi::HDC,
@@ -277,16 +278,15 @@ fn copy_to_window(
                 Gdi::SRCCOPY,
             )
         };
-        if copied != 0 {
-            let area = RECT {
-                left: x,
-                top: y,
-                right,
-                bottom,
-            };
-            unsafe {
-                Gdi::ValidateRect(window, &area);
-            }
+        crate::util::copy_outcome(copied != 0, rect, io::Error::last_os_error)?;
+        let area = RECT {
+            left: x,
+            top: y,
+            right,
+            bottom,
+        };
+        unsafe {
+            Gdi::ValidateRect(window, &area);
         }
     }
     Ok(())

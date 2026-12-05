@@ -114,6 +114,27 @@ pub(crate) fn clip_rect(rect: Rect, width: NonZeroU32, height: NonZeroU32) -> Op
     })
 }
 
+/// PdfCraft patch: what copying `rect` to the window comes to. `copied` is whether the copy
+/// (`BitBlt`) succeeded, `os_error` reads the system's error right after it. A failed copy is an
+/// error, so the caller doesn't count the window as presented: it tries again, with a new
+/// presenter, instead of leaving the window showing old pixels.
+pub(crate) fn copy_outcome(
+    copied: bool,
+    rect: Rect,
+    os_error: impl FnOnce() -> std::io::Error,
+) -> Result<(), SoftBufferError> {
+    if copied {
+        return Ok(());
+    }
+    Err(SoftBufferError::PlatformError(
+        Some(format!(
+            "copying {}x{} pixels at ({}, {}) to the window failed",
+            rect.width, rect.height, rect.x, rect.y
+        )),
+        Some(Box::new(os_error())),
+    ))
+}
+
 /// A wrapper around a `Vec` of pixels that doesn't print the whole buffer on `Debug`.
 #[derive(PartialEq, Eq, Hash, Clone)]
 pub(crate) struct PixelBuffer(pub Vec<u32>);
@@ -151,6 +172,21 @@ mod tests {
         };
         let buffer = (NonZeroU32::new(800).unwrap(), NonZeroU32::new(600).unwrap());
         clip_rect(rect, buffer.0, buffer.1).map(|r| (r.x, r.y, r.width.get(), r.height.get()))
+    }
+
+    #[test]
+    fn a_failed_copy_is_an_error() {
+        let rect = Rect {
+            x: 10,
+            y: 20,
+            width: NonZeroU32::new(30).unwrap(),
+            height: NonZeroU32::new(40).unwrap(),
+        };
+        assert!(copy_outcome(true, rect, || unreachable!("read only after a failure")).is_ok());
+        let err = copy_outcome(false, rect, || std::io::Error::other("no device"))
+            .expect_err("a failed copy is not a presented frame");
+        let text = err.to_string();
+        assert!(text.contains("30x40 pixels at (10, 20)") && text.contains("no device"), "{text}");
     }
 
     #[test]
