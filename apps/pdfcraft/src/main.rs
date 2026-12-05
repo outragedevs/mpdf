@@ -459,9 +459,6 @@ fn native_options(
     // the CPU, so it is left out after a start that drew in software (`effects`).
     native.dithering = dithering;
     native.wgpu_options.partial_repaint = partial_repaint;
-    // A size stored while the window was minimized or its Remote Desktop session disconnected
-    // (before the app checked what it stores) opens at the smallest window instead of a sliver.
-    native.window_builder = Some(Box::new(pdfcraft_ui_egui::window_state::sane_start));
     if renderer == eframe::Renderer::Wgpu {
         configure_gpu(&mut native);
     }

@@ -17,8 +17,9 @@
 //! So the app notes each frame how the window is shown ([`WindowState::observe`]), and what
 //! eframe stores is checked after each save: a size or place no shown window has, or flags read
 //! from a minimized window, are replaced by those of the last time the window was shown (or of
-//! the last good save). A start from settings that are still bad (stored before this check)
-//! opens at the default size ([`sane_start`]).
+//! the last good save). Settings stored badly before this check need nothing at the start:
+//! eframe raises a stored size to 64 points and fits it to the screens, the window's minimum
+//! size (`MIN_WINDOW_SIZE`) does the rest, and the first save after is repaired here.
 
 use serde::{Deserialize, Serialize};
 
@@ -38,10 +39,6 @@ const _: () = {
     let smallest = [crate::MIN_WINDOW_SIZE[0] / crate::ui_scale::MAX, crate::MIN_WINDOW_SIZE[1] / crate::ui_scale::MAX];
     assert!(smallest[0] >= SANE_MIN.x && smallest[1] >= SANE_MIN.y && SANE_MIN.x > 64.0 && SANE_MIN.y > 64.0);
 };
-/// The size a start from a bad stored size opens at: the smallest window mPDF allows, which the
-/// app's minimum size already requires to fit. eframe has fitted the stored size to the screens
-/// before [`sane_start`] sees it, so anything larger could open off a small screen.
-const REPAIRED_START: egui::Vec2 = egui::vec2(crate::MIN_WINDOW_SIZE[0], crate::MIN_WINDOW_SIZE[1]);
 /// A window placed further left or up than this, in pixels, is off every screen: Windows parks
 /// minimized windows at (-32000, -32000).
 const OFF_SCREEN: f32 = -16000.0;
@@ -187,15 +184,6 @@ impl WindowState {
             }
         }
     }
-}
-
-/// The window's start size: one restored from settings below [`SANE_MIN`] (stored while
-/// minimized or disconnected, before [`WindowState::keep`] checked them) is replaced by the
-/// smallest window mPDF allows ([`REPAIRED_START`]). For `NativeOptions::window_builder`, which
-/// sees the builder after eframe applied the stored settings and fitted them to the screens.
-pub fn sane_start(builder: egui::ViewportBuilder) -> egui::ViewportBuilder {
-    let too_small = builder.inner_size.is_some_and(|s| !(s.x.is_finite() && s.y.is_finite() && s.x >= SANE_MIN.x && s.y >= SANE_MIN.y));
-    if too_small { builder.with_inner_size(REPAIRED_START) } else { builder }
 }
 
 #[cfg(test)]
@@ -447,19 +435,5 @@ mod tests {
         let mut state = WindowState::default();
         save(&mut store, &mut state, "(something:new)", true);
         assert_eq!(store.get_string(WINDOW_KEY).as_deref(), Some("(something:new)"));
-    }
-
-    #[test]
-    fn a_start_from_a_tiny_stored_size_opens_at_the_smallest_window() {
-        let size = |b: egui::ViewportBuilder| b.inner_size;
-        let builder = |w: f32, h: f32| egui::ViewportBuilder::default().with_inner_size([w, h]);
-        let smallest = egui::vec2(crate::MIN_WINDOW_SIZE[0], crate::MIN_WINDOW_SIZE[1]);
-        assert_eq!(size(sane_start(builder(64.0, 64.0))), Some(smallest));
-        assert_eq!(size(sane_start(builder(0.0, 0.0))), Some(smallest));
-        assert_eq!(size(sane_start(builder(1600.0, 64.0))), Some(smallest));
-        assert_eq!(size(sane_start(builder(820.0, 520.0))), Some(egui::vec2(820.0, 520.0)), "a small window someone chose stays");
-        // The minimum window at 300 % interface zoom, stored divided by the zoom.
-        assert_eq!(size(sane_start(builder(160.0, 173.0))), Some(egui::vec2(160.0, 173.0)));
-        assert_eq!(size(sane_start(egui::ViewportBuilder::default())), None);
     }
 }
