@@ -8,34 +8,50 @@
 //! enough to bring down all 1900 tests, so this scan names it instead.
 //!
 //! The scan parses each file with `syn`, so comments and strings that merely mention rendering
-//! don't count. A test needs the lock when it, or a function in the same file that it calls,
-//! renders: `h.render()`, `set_render_every_step` (every later step renders), a renderer built
-//! with `.wgpu()` or `.wgpu_setup()`, or a `"ui.screenshot"` request over the control channel
-//! (the harness renders to answer it). The lock counts when it is held for the function's whole
-//! run: see [`holds_lock`].
+//! don't count. A test needs the lock when it, or a function it calls (in its own file or in the
+//! shared `support` module), renders: `h.render()`, `set_render_every_step` or the builder's
+//! `with_render_every_step` (every later step renders), a renderer built with `.wgpu()` or
+//! `.wgpu_setup()`, or a `"ui.screenshot"` request over the control channel (the harness renders
+//! to answer it). The lock counts when it is held for the function's whole run: see
+//! [`holds_lock`].
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::path::Path;
 
 use syn::visit::Visit;
 
 /// Methods of the harness or its builder that create or use a wgpu device, and how many
 /// arguments they take (`PageRenderer::render(request)` is the CPU renderer, not this).
-const RENDER_METHODS: [(&str, usize); 4] = [("render", 0), ("set_render_every_step", 1), ("wgpu", 0), ("wgpu_setup", 1)];
+const RENDER_METHODS: [(&str, usize); 5] =
+    [("render", 0), ("set_render_every_step", 1), ("with_render_every_step", 1), ("wgpu", 0), ("wgpu_setup", 1)];
 
 struct Function {
+    /// `support` for the shared helpers in `tests/it/support`, else the file's own path.
+    scope: String,
     name: String,
     is_test: bool,
     renders: bool,
-    calls: BTreeSet<String>,
+    /// Calls `gpu()` anywhere, held right or not: a test that reaches one must move it, not add
+    /// a second (the mutex is not reentrant).
+    takes_lock: bool,
+    calls: BTreeSet<Call>,
     locked: bool,
 }
 
-/// What a function body does: whether it renders, and which plain functions it calls.
+/// A call to a plain function, by its last name; `support` when its path goes through it.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct Call {
+    support: bool,
+    name: String,
+}
+
+/// What a function body does: whether it renders, whether it takes the lock, and which plain
+/// functions it calls.
 #[derive(Default)]
 struct Body {
     renders: bool,
-    calls: BTreeSet<String>,
+    takes_lock: bool,
+    calls: BTreeSet<Call>,
 }
 
 impl<'ast> Visit<'ast> for Body {
@@ -47,13 +63,20 @@ impl<'ast> Visit<'ast> for Body {
     }
 
     fn visit_expr_call(&mut self, call: &'ast syn::ExprCall) {
-        // `shot(…)` or `helpers::shot(…)`: helpers are matched by their last name.
+        // `shot(…)`, `helpers::shot(…)` or `crate::support::shot(…)`.
         if let syn::Expr::Path(path) = &*call.func
             && let Some(name) = path.path.segments.last()
         {
-            self.calls.insert(name.ident.to_string());
+            let support = path.path.segments.iter().any(|s| s.ident == "support");
+            self.calls.insert(Call { support, name: name.ident.to_string() });
         }
         syn::visit::visit_expr_call(self, call);
+    }
+
+    fn visit_expr_path(&mut self, path: &'ast syn::ExprPath) {
+        // `gpu()` and `flag.then(crate::gpu)` both name it.
+        self.takes_lock |= path.path.segments.last().is_some_and(|s| s.ident == "gpu");
+        syn::visit::visit_expr_path(self, path);
     }
 
     fn visit_lit_str(&mut self, text: &'ast syn::LitStr) {
@@ -70,23 +93,31 @@ impl<'ast> Visit<'ast> for Body {
             for arg in &args {
                 self.visit_expr(arg);
             }
+        } else {
+            // Not expressions (`json!({ … })`): look at its tokens, where comments are gone.
+            let tokens: String = mac.tokens.to_string().split_whitespace().collect();
+            self.renders |= tokens.contains("\"ui.screenshot\"") || tokens.contains(".render()");
         }
     }
 }
 
 /// Every function in a file at any depth, in source order. A helper nested in a test is its own
 /// entry, and what it does also counts for the test around it.
-#[derive(Default)]
-struct Functions(Vec<Function>);
+struct Functions {
+    scope: String,
+    found: Vec<Function>,
+}
 
 impl<'ast> Visit<'ast> for Functions {
     fn visit_item_fn(&mut self, f: &'ast syn::ItemFn) {
         let mut body = Body::default();
         body.visit_block(&f.block);
-        self.0.push(Function {
+        self.found.push(Function {
+            scope: self.scope.clone(),
             name: f.sig.ident.to_string(),
             is_test: f.attrs.iter().any(|a| a.path().is_ident("test")),
             renders: body.renders,
+            takes_lock: body.takes_lock,
             calls: body.calls,
             locked: holds_lock(f),
         });
@@ -161,51 +192,111 @@ fn is_gpu_call(expr: &syn::Expr) -> bool {
     call.args.is_empty() && matches!(&*call.func, syn::Expr::Path(p) if p.path.segments.last().is_some_and(|s| s.ident == "gpu"))
 }
 
-/// The tests in `source` that render without holding the lock.
-fn unlocked(source: &str) -> syn::Result<Vec<String>> {
-    let mut functions = Functions::default();
-    functions.visit_file(&syn::parse_file(source)?);
-    let all = functions.0;
+/// A test that renders without holding the lock; `misplaced` when it, or a function it calls,
+/// does take the lock, just not where it covers the device.
+#[derive(Debug, PartialEq)]
+struct Finding {
+    file: String,
+    test: String,
+    misplaced: bool,
+}
+
+/// The tests in `files` (path in `tests/it`, source) that render without holding the lock. Calls
+/// resolve to a function of the same name in the caller's file, else in `support`.
+fn unlocked(files: &[(String, String)]) -> syn::Result<Vec<Finding>> {
+    let mut all = Vec::new();
+    for (path, source) in files {
+        let scope = if path.starts_with("support/") { "support".to_owned() } else { path.clone() };
+        let mut functions = Functions { scope, found: Vec::new() };
+        functions.visit_file(&syn::parse_file(source)?);
+        all.extend(functions.found);
+    }
+    let defined: BTreeSet<(String, String)> = all.iter().map(|f| (f.scope.clone(), f.name.clone())).collect();
+    let resolve = |from: &Function, call: &Call| -> Option<(String, String)> {
+        let local = (from.scope.clone(), call.name.clone());
+        let shared = ("support".to_owned(), call.name.clone());
+        if !call.support && defined.contains(&local) { Some(local) } else { defined.contains(&shared).then_some(shared) }
+    };
+    let key = |f: &Function| (f.scope.clone(), f.name.clone());
     // Functions that render and leave the lock to their caller, grown until nothing changes.
-    let mut needs: BTreeSet<String> = all.iter().filter(|f| !f.locked && f.renders).map(|f| f.name.clone()).collect();
+    let mut needs: BTreeSet<(String, String)> = all.iter().filter(|f| !f.locked && f.renders).map(key).collect();
     loop {
-        let more: Vec<String> = all
+        let more: Vec<(String, String)> = all
             .iter()
-            .filter(|f| !f.locked && !needs.contains(&f.name) && f.calls.iter().any(|c| *c != f.name && needs.contains(c)))
-            .map(|f| f.name.clone())
+            .filter(|f| !f.locked && !needs.contains(&key(f)))
+            .filter(|f| f.calls.iter().filter_map(|c| resolve(f, c)).any(|k| k != key(f) && needs.contains(&k)))
+            .map(key)
             .collect();
         if more.is_empty() {
             break;
         }
         needs.extend(more);
     }
-    let mut out: Vec<String> = all.iter().filter(|f| f.is_test && needs.contains(&f.name)).map(|f| f.name.clone()).collect();
+    // Whether a function, or anything it reaches, calls `gpu()` at all.
+    let reaches_lock = |start: &Function| {
+        let mut seen = BTreeSet::new();
+        let mut todo = vec![key(start)];
+        while let Some(k) = todo.pop() {
+            if !seen.insert(k.clone()) {
+                continue;
+            }
+            for f in all.iter().filter(|f| key(f) == k) {
+                if f.takes_lock {
+                    return true;
+                }
+                todo.extend(f.calls.iter().filter_map(|c| resolve(f, c)));
+            }
+        }
+        false
+    };
+    let mut out: Vec<Finding> = all
+        .iter()
+        .filter(|f| f.is_test && needs.contains(&key(f)))
+        .map(|f| Finding { file: f.scope.clone(), test: f.name.clone(), misplaced: reaches_lock(f) })
+        .collect();
     out.dedup();
     Ok(out)
 }
 
-#[test]
-fn every_test_that_renders_holds_the_gpu_lock() {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/it");
-    let mut missing: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut scanned = 0;
-    for entry in std::fs::read_dir(&dir).unwrap() {
+/// The `.rs` files under `dir`, as (path relative to `root`, source).
+fn sources(root: &Path, dir: &Path, out: &mut Vec<(String, String)>) {
+    for entry in std::fs::read_dir(dir).unwrap() {
         let path = entry.unwrap().path();
-        if path.extension().is_none_or(|e| e != "rs") || path.file_name().is_some_and(|n| n == "gpu_lock.rs") {
-            continue;
-        }
-        let source = std::fs::read_to_string(&path).unwrap();
-        scanned += 1;
-        let tests = unlocked(&source).unwrap_or_else(|e| panic!("{} parses: {e}", path.display()));
-        if !tests.is_empty() {
-            missing.insert(path.file_name().unwrap().to_string_lossy().into_owned(), tests);
+        if path.is_dir() {
+            sources(root, &path, out);
+        } else if path.extension().is_some_and(|e| e == "rs") && path.file_name().is_none_or(|n| n != "gpu_lock.rs") {
+            let relative = path.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/");
+            out.push((relative, std::fs::read_to_string(&path).unwrap()));
         }
     }
-    assert!(scanned > 50, "the scan reads the test files ({scanned} found in {})", dir.display());
+}
+
+#[test]
+fn every_test_that_renders_holds_the_gpu_lock() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/it");
+    let mut files = Vec::new();
+    sources(&root, &root, &mut files);
+    assert!(files.len() > 50, "the scan reads the test files ({} found in {})", files.len(), root.display());
+    assert!(files.iter().any(|(p, _)| p.starts_with("support/")), "the scan reads the shared support module");
+    let findings = unlocked(&files).unwrap_or_else(|e| panic!("the test files parse: {e}"));
+    let lines: Vec<String> = findings
+        .iter()
+        .map(|f| {
+            let fix = if f.misplaced {
+                "takes the lock where it doesn't cover the device (a later statement, a branch, or a helper that \
+                 borrows the harness): move that lock to the test's first statement; don't add a second one, the \
+                 mutex is not reentrant"
+            } else {
+                "has no lock: make `let _gpu = crate::gpu();` its first statement"
+            };
+            format!("{}::{} {fix}", f.file, f.test)
+        })
+        .collect();
     assert!(
-        missing.is_empty(),
-        "these tests render without `let _gpu = crate::gpu();` before their harness, so they can crash \
-         the whole test binary in the Vulkan loader (see tests/it/gpu_lock.rs): {missing:#?}"
+        lines.is_empty(),
+        "these tests render without holding the GPU lock for their whole run, so they can crash the whole \
+         test binary in the Vulkan loader (see tests/it/gpu_lock.rs):\n{}",
+        lines.join("\n")
     );
 }
 
@@ -365,6 +456,30 @@ fn lock_after_a_use() {
 }
 
 #[test]
+fn through_the_support_module() {
+    let mut h = harness();
+    crate::support::support_shot(&mut h);
+}
+
+#[test]
+fn through_an_imported_support_helper() {
+    let mut h = harness();
+    support_shot(&mut h);
+}
+
+#[test]
+fn builder_renders_every_step() {
+    let mut h = Harness::builder().with_render_every_step(true).build();
+    h.run_steps(1);
+}
+
+#[test]
+fn screenshot_inside_json() {
+    let (mut h, c) = harness();
+    send(&c, json!({ "method": "ui.screenshot" }));
+}
+
+#[test]
 fn only_a_comment_mentions_rendering() {
     // Do not call h.render() here, and no "wgpu()" either.
     let mut h = harness();
@@ -372,8 +487,16 @@ fn only_a_comment_mentions_rendering() {
     h.state_mut().snapshot(0, 0, [0.0; 4]);
 }
 "#;
+    let support = r#"
+pub fn support_shot(h: &mut Harness<'static, App>) {
+    h.render().unwrap();
+}
+"#;
+    let files = [("a.rs".to_owned(), source.to_owned()), ("support/mod.rs".to_owned(), support.to_owned())];
+    let findings = unlocked(&files).unwrap();
+    let tests: Vec<&str> = findings.iter().map(|f| f.test.as_str()).collect();
     assert_eq!(
-        unlocked(source).unwrap(),
+        tests,
         [
             "eager_renderer",
             "direct",
@@ -390,6 +513,24 @@ fn only_a_comment_mentions_rendering() {
             "device_before_the_lock",
             "guard_dropped_before_the_render",
             "through_a_module_path",
+            "through_the_support_module",
+            "through_an_imported_support_helper",
+            "builder_renders_every_step",
+            "screenshot_inside_json",
+        ]
+    );
+    // Where a lock exists but covers nothing, the fix is to move it: a second one would deadlock.
+    let misplaced: Vec<&str> = findings.iter().filter(|f| f.misplaced).map(|f| f.test.as_str()).collect();
+    assert_eq!(
+        misplaced,
+        [
+            "helper_locks_a_borrowed_harness",
+            "lock_only_under_a_condition",
+            "lock_only_around_the_shot",
+            "lock_after_the_harness",
+            "lock_dropped_at_once",
+            "device_before_the_lock",
+            "guard_dropped_before_the_render",
         ]
     );
 }
