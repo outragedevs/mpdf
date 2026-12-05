@@ -71,8 +71,8 @@ use winit::window::{Window, WindowId};
 use super::compose::FrameInput;
 use super::fault::Fault;
 use super::loop_rules::{
-    OwedFrame, PaintAnswer, RESTART_POLL, RESTART_WAIT, Recovery, RestartWait, SessionWatch, answer_paint, next_wake, on_present_failure,
-    paced_interval, restart_retry_after, restart_wait, retry_after, saves_geometry, waits_for_retry,
+    OwedFrame, PaintAnswer, RESTART_POLL, RESTART_WAIT, Recovery, RestartWait, SessionWatch, answer_paint, drawn_frame, next_wake,
+    on_present_failure, paced_interval, restart_retry_after, restart_wait, retry_after, saves_geometry, waits_for_retry,
 };
 use super::pacing::{HIDDEN_INTERVAL, earliest_frame, needs_paint, wake_at};
 use super::painter::Painter;
@@ -985,7 +985,10 @@ impl<'a> Running<'a> {
             self.save();
         }
         self.rest_if_hidden();
-        painted.map(|presented| Pass { close: self.close, presented, drawn: true })
+        if let (Err(e), true) = (&painted, self.close) {
+            log::info!("the window closes; its last frame was not presented: {e}");
+        }
+        drawn_frame(painted, self.close).map(|presented| Pass { close: self.close, presented, drawn: true })
     }
 
     /// Closing was asked for in this pass: it goes ahead unless the app cancelled it.

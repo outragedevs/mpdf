@@ -145,6 +145,17 @@ pub(crate) fn restart_wait(ready: bool, refused: bool, closed: bool, timed_out: 
     }
 }
 
+/// What a drawn frame comes to: whether it was presented (`painted`, or why it wasn't), with
+/// `close` when the app accepted closing the window in the same pass. A window that is closing
+/// needs no picture: a failed paint then is not an error, so it doesn't start the recovery (a new
+/// presenter, a restart on wgpu) in place of the close the user asked for.
+pub(crate) fn drawn_frame(painted: Result<bool, String>, close: bool) -> Result<bool, String> {
+    match painted {
+        Err(_) if close => Ok(false),
+        painted => painted,
+    }
+}
+
 /// What a failed present leads to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Recovery {
@@ -264,6 +275,14 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::*;
+
+    #[test]
+    fn a_failed_paint_never_stands_in_the_way_of_a_close() {
+        assert_eq!(drawn_frame(Err("lost".into()), true), Ok(false), "the window closes, nothing to recover");
+        assert_eq!(drawn_frame(Err("lost".into()), false), Err("lost".into()), "open, the recovery starts");
+        assert_eq!(drawn_frame(Ok(true), true), Ok(true));
+        assert_eq!(drawn_frame(Ok(false), false), Ok(false));
+    }
 
     #[test]
     fn a_restart_needs_the_apps_answer() {
