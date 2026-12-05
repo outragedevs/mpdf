@@ -13,9 +13,10 @@ const SUMMARY_EVERY: Duration = Duration::from_secs(5);
 const MAX_SAMPLES: usize = 4096;
 
 /// How soon after a frame that showed nothing the next frame must start to still be the answer
-/// to the input that frame took in: the frame egui asks for at once when an input's effect shows
-/// a pass later. Later than that the window went quiet and the input changed nothing. Frames
-/// paced farther apart get twice their interval instead ([`PaintStats::paced`]).
+/// to the input that frame took in: the one frame egui asks for at once after a pass with input,
+/// in which an input's effect may show a pass later. Later than that the window went quiet and
+/// the input changed nothing. Frames paced farther apart get twice their interval instead
+/// ([`PaintStats::paced`]). The input gets that one follow-up and no more ([`PaintStats::add`]).
 const FOLLOW_UP: Duration = Duration::from_millis(100);
 
 /// An input not yet answered by a present.
@@ -23,7 +24,7 @@ const FOLLOW_UP: Duration = Duration::from_millis(100);
 struct Waiting {
     /// When the input arrived.
     at: Instant,
-    /// When the last frame since then that showed nothing ended.
+    /// When the frame that took the input in ended, if it showed nothing.
     quiet: Option<Instant>,
 }
 
@@ -94,9 +95,10 @@ impl PaintStats {
     /// One frame that started at `started` and took `took`; `unchanged` when it looked like the
     /// last one and was not painted. `presented_at` is when its pixels reached the window, `None`
     /// when it presented nothing. A present answers the input waiting for one, and gives one
-    /// latency sample, unless a frame showed nothing for that input and this one did not follow
-    /// it at once ([`FOLLOW_UP`]): then the input changed nothing on screen, and the present that
-    /// came, maybe seconds later for some other reason, is not its answer.
+    /// latency sample, if it is the frame that took the input in or the one follow-up egui asks
+    /// for at once after it ([`FOLLOW_UP`]). When both showed nothing, or the follow-up came late,
+    /// the input changed nothing on screen, and the present that came, maybe seconds later for
+    /// some other reason, is not its answer.
     pub(crate) fn add(&mut self, painted: &Painted, started: Instant, took: Duration, unchanged: bool, presented_at: Option<Instant>) {
         self.frames = self.frames.saturating_add(1);
         if unchanged {
@@ -123,11 +125,14 @@ impl PaintStats {
                     self.latencies.push(presented_at.saturating_duration_since(input.at).as_secs_f32() * 1000.0);
                 }
             }
-            None => {
-                if let Some(waiting) = &mut self.waiting {
-                    waiting.quiet = Some(started + took);
-                }
-            }
+            None => match &mut self.waiting {
+                // The follow-up showed nothing either: the input changed nothing on screen. The
+                // frames after it are someone else's (the pointer moving on asks for one after
+                // every pass), and a present they lead to, a hover seconds later, is not its answer.
+                Some(Waiting { quiet: Some(_), .. }) => self.waiting = None,
+                Some(waiting) => waiting.quiet = Some(started + took),
+                None => {}
+            },
         }
     }
 
@@ -261,6 +266,26 @@ mod tests {
         s.add(&moved, t0, ms(1), false, Some(t0));
         let line = s.summary(t0 + Duration::from_secs(5)).unwrap();
         assert!(line.ends_with("0.0 Mpx shifted, 2.0 Mpx moved on screen"), "{line}");
+    }
+
+    #[test]
+    fn frames_the_pointer_keeps_asking_for_do_not_carry_an_input_to_a_later_present() {
+        let mut s = PaintStats::default();
+        s.paced(ms(33));
+        let t0 = Instant::now();
+        s.start(t0);
+        s.input(t0); // a click that changes nothing on screen
+        // Its pass and egui's one follow-up show nothing; the pointer keeps moving, and each of its
+        // frames, close behind the last, shows nothing either.
+        let mut at = t0 + ms(2);
+        while at < t0 + ms(2_300) {
+            s.add(&Painted::default(), at, ms(1), true, None);
+            at += ms(34);
+        }
+        // The pointer comes to rest on a button, whose hover is presented.
+        s.add(&presented(), at, ms(2), false, Some(at + ms(3)));
+        let line = s.summary(t0 + Duration::from_secs(5)).unwrap();
+        assert!(!line.contains("input to present"), "the hover is not the click's answer: {line}");
     }
 
     #[test]
