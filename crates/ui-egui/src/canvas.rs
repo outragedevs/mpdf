@@ -2861,7 +2861,7 @@ fn track_scroll<T>(ui: &egui::Ui, view: &mut DocView, out: &egui::containers::sc
     }
     let now_settle = ui.input(|i| i.time);
     if (scroll_offset - view.last_scroll).length() > 0.01 {
-        // A software rasterizer draws scrolling frames less often (`effects::FrameCap`).
+        // The diagnostics count the passes after a scroll (`perf`).
         crate::platform::effects::note_scroll(ui.ctx());
     }
     if (scroll_offset - view.last_scroll).length() > 2.0 {

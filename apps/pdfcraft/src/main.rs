@@ -243,7 +243,9 @@ fn main() -> eframe::Result {
     // Fixed before the adapter is known, so it follows the adapter the last start drew on.
     let dithering = reduced_effects.dithering_at_start(saved_settings().is_some_and(|s| effects::saved(&s)));
     let max_fps = max_fps_choice(std::env::var("PDFCRAFT_MAX_FPS").ok().as_deref());
-    let scroll_fps = scroll_fps_choice(std::env::var("PDFCRAFT_SCROLL_FPS").ok().as_deref());
+    if let Some(warning) = scroll_fps_warning(std::env::var("PDFCRAFT_SCROLL_FPS").ok().as_deref()) {
+        log::warn!("{warning}");
+    }
     let render_threads = render_threads_choice(std::env::var("PDFCRAFT_RENDER_THREADS").ok().as_deref());
     let launch = Launch {
         files,
@@ -257,7 +259,6 @@ fn main() -> eframe::Result {
         reduced_effects,
         dithering,
         max_fps,
-        scroll_fps,
         render_threads,
         diagnostics: diagnostics.then_some(process_started),
         software: software.then(|| software_renderer_line(choice, renderer.as_deref())),
@@ -419,12 +420,10 @@ fn relaunch_failed(error: &std::io::Error, reason: &str, restart_files: Option<&
     )
 }
 
-/// The frame cap while effects are reduced. The CPU painter (`software`) keeps the `max_fps`
-/// ceiling but not the slower rate while scrolling (`scroll_fps`, `PDFCRAFT_SCROLL_FPS`): it
-/// presents only what changed, so a scrolled frame costs no more than another.
-fn frame_cap(max_fps: u32, scroll_fps: u32, software: bool) -> Option<effects::FrameCap> {
-    let cap = effects::FrameCap::per_second(max_fps);
-    if software { cap } else { cap.map(|cap| cap.with_scroll_fps(scroll_fps)) }
+/// The frame cap while effects are reduced, the same for every frame on the CPU painter and on
+/// wgpu: `max_fps` frames a second, `None` for 0.
+fn frame_cap(max_fps: u32) -> Option<effects::FrameCap> {
+    effects::FrameCap::per_second(max_fps)
 }
 
 fn renderer_choice(value: Option<&str>) -> RendererChoice {
@@ -526,18 +525,10 @@ fn max_fps_choice(value: Option<&str>) -> u32 {
     }
 }
 
-/// `PDFCRAFT_SCROLL_FPS`: frames a second while the pages scroll and effects are reduced (`0`:
-/// the same as other frames); otherwise [`effects::DEFAULT_SCROLL_FPS`]. Anything else is
-/// reported and gets the default.
-fn scroll_fps_choice(value: Option<&str>) -> u32 {
-    match (effects::scroll_fps_from_env(value), value) {
-        (Some(fps), _) => fps,
-        (None, Some(v)) if !v.trim().is_empty() => {
-            log::warn!("PDFCRAFT_SCROLL_FPS={v:?} is not 0 to {}; using {}", effects::MAX_FPS_LIMIT, effects::DEFAULT_SCROLL_FPS);
-            effects::DEFAULT_SCROLL_FPS
-        }
-        _ => effects::DEFAULT_SCROLL_FPS,
-    }
+/// The warning for `PDFCRAFT_SCROLL_FPS` when it is set at all: scrolled frames once came less
+/// often than others, and a setting left over from then changes nothing.
+fn scroll_fps_warning(value: Option<&str>) -> Option<&'static str> {
+    value.map(|_| "PDFCRAFT_SCROLL_FPS is no longer read")
 }
 
 /// `PDFCRAFT_RENDER_THREADS`: how many threads draw page pictures; unset leaves it to the
@@ -658,8 +649,6 @@ struct Launch {
     two_paged: bool,
     /// `PDFCRAFT_REDUCED_EFFECTS`.
     reduced_effects: effects::ReducedEffects,
-    /// Frames a second while the pages scroll and effects are reduced; 0 for no separate rate.
-    scroll_fps: u32,
     /// `PDFCRAFT_RENDER_THREADS`.
     render_threads: Option<usize>,
     /// When the process started, while the diagnostics log is kept.
@@ -733,7 +722,6 @@ fn app_creator<'a>(
         reduced_effects,
         dithering,
         max_fps,
-        scroll_fps,
         render_threads,
         diagnostics,
         software,
@@ -747,7 +735,7 @@ fn app_creator<'a>(
         app.units = pdfcraft_ui_egui::units::Unit::system();
         // `--reduced_effects` (an option, applied below) overrides the environment.
         app.effects.mode = reduced_effects;
-        app.effects.frame_cap = frame_cap(max_fps, scroll_fps, software.is_some());
+        app.effects.frame_cap = frame_cap(max_fps);
         app.effects.render_threads = render_threads;
         if let Some(process_started) = diagnostics {
             app.perf.enable(Some(process_started));
@@ -887,10 +875,9 @@ fn effects_line(app: &PdfCraftApp, dithering: bool, threads: usize) -> String {
         effects::ReducedEffects::Auto if app.effects.reduced() => "software renderer",
         effects::ReducedEffects::Auto => "graphics processor",
     };
-    let cap = match (app.effects.max_fps(), app.effects.scroll_fps()) {
-        (Some(fps), Some(scroll)) if scroll < fps => format!("max {fps} fps, {scroll} while scrolling"),
-        (Some(fps), _) => format!("max {fps} fps"),
-        _ => "no frame cap".to_string(),
+    let cap = match app.effects.max_fps() {
+        Some(fps) => format!("max {fps} fps"),
+        None => "no frame cap".to_string(),
     };
     let state = if app.effects.reduced() { "on" } else { "off" };
     // The CPU painter tracks what changed itself; with wgpu, egui decides whether partial repaint

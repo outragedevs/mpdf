@@ -94,17 +94,6 @@ pub fn max_fps_from_env(value: Option<&str>) -> Option<u32> {
     value?.trim().parse::<u32>().ok().filter(|fps| *fps <= MAX_FPS_LIMIT)
 }
 
-/// Frames a second while the pages scroll and effects are reduced, unless `PDFCRAFT_SCROLL_FPS`
-/// says otherwise. Scrolling changes most of the window, so each of its frames costs a software
-/// rasterizer the most; half the rate halves that, and a wheel rarely steps faster.
-pub const DEFAULT_SCROLL_FPS: u32 = 15;
-
-/// `PDFCRAFT_SCROLL_FPS`: frames a second while the pages scroll, `0` for the same as other
-/// frames. `None` for anything else (unset, not a number, above [`MAX_FPS_LIMIT`]).
-pub fn scroll_fps_from_env(value: Option<&str>) -> Option<u32> {
-    max_fps_from_env(value)
-}
-
 /// `PDFCRAFT_RENDER_THREADS`: how many threads draw page pictures, 1 to [`MAX_RENDER_THREADS`].
 /// `None` for anything else.
 pub fn render_threads_from_env(value: Option<&str>) -> Option<usize> {
@@ -132,8 +121,6 @@ pub fn software_render_threads(cores: usize) -> usize {
 #[derive(Debug, Clone)]
 pub struct FrameCap {
     interval: Duration,
-    /// The interval after a frame that scrolled the pages, when it is longer.
-    scroll_interval: Option<Duration>,
     last: Option<Instant>,
     /// The window size at the last frame: a resize is drawn at once.
     size: Option<egui::Vec2>,
@@ -143,21 +130,7 @@ impl FrameCap {
     /// A cap of `fps` frames a second; `None` for 0 (no cap). Above [`MAX_FPS_LIMIT`] is limited.
     pub fn per_second(fps: u32) -> Option<Self> {
         let fps = fps.min(MAX_FPS_LIMIT);
-        (fps > 0).then(|| Self { interval: Duration::from_secs(1) / fps, scroll_interval: None, last: None, size: None })
-    }
-
-    /// At most `fps` frames a second while the pages scroll; 0, or no fewer than the cap's own,
-    /// leaves scrolling at the cap's rate.
-    #[must_use]
-    pub fn with_scroll_fps(mut self, fps: u32) -> Self {
-        self.scroll_interval = (fps > 0).then(|| Duration::from_secs(1) / fps).filter(|interval| *interval > self.interval);
-        self
-    }
-
-    /// Frames a second this cap allows while the pages scroll.
-    pub fn scroll_fps(&self) -> u32 {
-        let nanos = self.scroll_interval.unwrap_or(self.interval).as_nanos().max(1);
-        u32::try_from(1_000_000_000 / nanos).unwrap_or(u32::MAX)
+        (fps > 0).then(|| Self { interval: Duration::from_secs(1) / fps, last: None, size: None })
     }
 
     /// Frames a second this cap allows.
@@ -167,15 +140,14 @@ impl FrameCap {
     }
 
     /// How long to wait before a frame of a window of `size` that starts `now`; `None` for none:
-    /// the first frame, a resize, or the interval has passed. `scrolled`: the frame before
-    /// scrolled the pages, so this one likely does too.
-    pub(crate) fn wait(&self, now: Instant, size: egui::Vec2, scrolled: bool) -> Option<Duration> {
+    /// the first frame, a resize, or the interval has passed. Every frame waits the same, a
+    /// scrolled one too.
+    pub(crate) fn wait(&self, now: Instant, size: egui::Vec2) -> Option<Duration> {
         if self.size != Some(size) {
             return None;
         }
         let elapsed = now.checked_duration_since(self.last?)?;
-        let interval = if scrolled { self.scroll_interval.unwrap_or(self.interval) } else { self.interval };
-        interval.checked_sub(elapsed).filter(|wait| !wait.is_zero())
+        self.interval.checked_sub(elapsed).filter(|wait| !wait.is_zero())
     }
 
     /// A frame of a window of `size` started at `at`.
@@ -273,12 +245,11 @@ impl Effects {
     }
 
     /// How long to wait before this frame: only while effects are reduced and a cap is installed.
-    /// Records the frame, so call it once a frame, then wait. `scrolled`: the frame before
-    /// scrolled the pages ([`take_scrolled`]).
-    pub(crate) fn frame_wait(&mut self, now: Instant, size: egui::Vec2, scrolled: bool) -> Option<Duration> {
+    /// Records the frame, so call it once a frame, then wait.
+    pub(crate) fn frame_wait(&mut self, now: Instant, size: egui::Vec2) -> Option<Duration> {
         let reduced = self.reduced();
         let cap = self.frame_cap.as_mut()?;
-        let wait = if reduced { cap.wait(now, size, scrolled) } else { None };
+        let wait = if reduced { cap.wait(now, size) } else { None };
         cap.frame_started(now + wait.unwrap_or_default(), size);
         wait
     }
@@ -286,11 +257,6 @@ impl Effects {
     /// The cap's frames a second while it applies.
     pub fn max_fps(&self) -> Option<u32> {
         self.frame_cap.as_ref().filter(|_| self.reduced()).map(FrameCap::fps)
-    }
-
-    /// The cap's frames a second while the pages scroll, while it applies.
-    pub fn scroll_fps(&self) -> Option<u32> {
-        self.frame_cap.as_ref().filter(|_| self.reduced()).map(FrameCap::scroll_fps)
     }
 
     /// Hand the current state to egui's context, where the theme and the painting code read it
@@ -321,7 +287,7 @@ fn scrolled_key() -> egui::Id {
     egui::Id::unique("pdfcraft-pages-scrolled")
 }
 
-/// The page view moved this frame.
+/// The page view moved this frame; the diagnostics count the passes after one (`perf`).
 pub(crate) fn note_scroll(ctx: &egui::Context) {
     ctx.data_mut(|d| d.insert_temp(scrolled_key(), true));
 }

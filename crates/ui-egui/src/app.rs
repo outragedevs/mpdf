@@ -608,9 +608,8 @@ impl eframe::App for PdfCraftApp {
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
         // A software rasterizer draws at most so many frames a second (`effects::FrameCap`). The
         // wait is at most one frame's interval; input meanwhile queues for the next frame.
-        // Scrolling frames change most of the window, so they come less often still.
         let scrolled = effects::take_scrolled(ctx);
-        let wait = self.effects.frame_wait(std::time::Instant::now(), raw.screen_rect.map_or(egui::Vec2::ZERO, |r| r.size()), scrolled);
+        let wait = self.effects.frame_wait(std::time::Instant::now(), raw.screen_rect.map_or(egui::Vec2::ZERO, |r| r.size()));
         if let Some(wait) = wait {
             std::thread::sleep(wait);
         }

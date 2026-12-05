@@ -1,20 +1,19 @@
 use super::screenshot::Geometry;
 use super::{Action, Control, Host, NodeId, Reply, Value, accesskit, json};
 
-/// Most notches one `ui.wheel` call spreads over, one a frame. At the default frame cap while
-/// scrolling (15 a second) they take 4 s, inside the 5 s every queued request gets
-/// (`NOT_DRAWN_TIMEOUT`), so a valid call is not cut off halfway.
+/// Most notches one `ui.wheel` call spreads over, one a frame. At the default frame cap (30 a
+/// second) they take 2 s, inside the 5 s every queued request gets (`NOT_DRAWN_TIMEOUT`), so a
+/// valid call is not cut off halfway.
 pub(super) const MAX_WHEEL_STEPS: u64 = 60;
 
-/// Most `ui.wheel` steps that finish in 4 s under a frame cap of `fps` while scrolling (the
-/// request's 5 s with a second to spare); [`MAX_WHEEL_STEPS`] without a cap. A lower cap
-/// (`PDFCRAFT_MAX_FPS`, `PDFCRAFT_SCROLL_FPS`) allows fewer, rather than a call that times out
-/// halfway and leaves the view scrolled part of the way.
+/// Most `ui.wheel` steps that finish in 4 s under a frame cap of `fps` (the request's 5 s with a
+/// second to spare); [`MAX_WHEEL_STEPS`] without a cap. A lower cap (`PDFCRAFT_MAX_FPS`) allows
+/// fewer, rather than a call that times out halfway and leaves the view scrolled part of the way.
 fn wheel_steps_within_timeout(fps: Option<u32>) -> u64 {
     fps.map_or(MAX_WHEEL_STEPS, |fps| (u64::from(fps) * 4).clamp(1, MAX_WHEEL_STEPS))
 }
 // The bound above must hold when either number changes.
-const _: () = assert!((MAX_WHEEL_STEPS as f64) / (crate::platform::effects::DEFAULT_SCROLL_FPS as f64) < super::NOT_DRAWN_TIMEOUT);
+const _: () = assert!((MAX_WHEEL_STEPS as f64) / (crate::platform::effects::DEFAULT_MAX_FPS as f64) < super::NOT_DRAWN_TIMEOUT);
 
 /// [`wheel_steps_within_timeout`], less the frame that releases held modifiers after the last
 /// step, which falls inside the same deadline.
@@ -94,7 +93,7 @@ impl Control {
                 let modifiers = modifiers(p.get("modifiers"), method)?;
                 self.after_input(key_batches(key, modifiers), json!({ "key": name }), since)
             }
-            "ui.wheel" => self.wheel(p, host.scroll_frame_cap(), ctx.options(|o| o.input_options.line_scroll_speed), since),
+            "ui.wheel" => self.wheel(p, host.frame_cap(), ctx.options(|o| o.input_options.line_scroll_speed), since),
             "ui.screenshot" => {
                 let region = match p.get("region") {
                     None | Some(Value::Null) => None,
@@ -159,7 +158,7 @@ impl Control {
         let fit = wheel_steps_fit(frame_cap, modifiers != egui::Modifiers::NONE);
         if steps > fit {
             return Err(format!(
-                "{METHOD}: at the current frame cap of {} frames a second while scrolling, at most {fit} steps finish within {:.0} s; got {steps}. Split the turn into several calls",
+                "{METHOD}: at the current frame cap of {} frames a second, at most {fit} steps finish within {:.0} s; got {steps}. Split the turn into several calls",
                 frame_cap.unwrap_or_default(),
                 super::NOT_DRAWN_TIMEOUT
             ));
@@ -517,7 +516,7 @@ mod wheel_tests {
     }
 
     #[test]
-    fn wheel_steps_fit_the_frame_cap_while_scrolling() {
+    fn wheel_steps_fit_the_frame_cap() {
         assert_eq!(wheel_steps_within_timeout(None), MAX_WHEEL_STEPS);
         assert_eq!(wheel_steps_within_timeout(Some(15)), 60);
         // PDFCRAFT_MAX_FPS=10: 40 steps take 4 s; 60 would take 6 s and be cut off at 5 s.

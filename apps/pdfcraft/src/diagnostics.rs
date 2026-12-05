@@ -17,12 +17,11 @@ pub const FILE: &str = "mpdf.log";
 pub const FALLBACK_FILE: &str = "mpdf-diagnostics.log";
 
 /// Environment variables that change how the app draws, reported at the start when set.
-const SWITCHES: [&str; 11] = [
+const SWITCHES: [&str; 10] = [
     "PDFCRAFT_RENDERER",
     "PDFCRAFT_SOFTWARE_FAULT",
     "PDFCRAFT_REDUCED_EFFECTS",
     "PDFCRAFT_MAX_FPS",
-    "PDFCRAFT_SCROLL_FPS",
     "PDFCRAFT_RENDER_THREADS",
     "WGPU_BACKEND",
     "WGPU_POWER_PREF",
