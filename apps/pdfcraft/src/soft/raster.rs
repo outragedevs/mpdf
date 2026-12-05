@@ -622,19 +622,17 @@ type Attributes = [f32; 6];
 /// The same attributes as a plane over a row: their value at one point, or their change per pixel.
 type Plane = [f64; 6];
 
-/// The attributes in fixed point, [`FIXED_BITS`] fractional bits: stepped along a row exactly, so
-/// a pixel's value is the same whichever pixel of the row the stepping starts from.
-type Fixed = [i64; 6];
-
-/// Fractional bits of [`Fixed`].
+/// Fractional bits of the fixed-point texture coordinates a rectangle is sampled with: stepped
+/// along a row exactly, so a pixel's value is the same whichever pixel of the row the stepping
+/// starts from.
 const FIXED_BITS: u32 = 24;
 
-/// The most an attribute may change from one pixel to the next, in fixed point (65536 colour
-/// steps or texels): a triangle that changes faster is degenerate, and is drawn with this. Keeps
+/// The most a texture coordinate may change from one pixel to the next, in fixed point (65536
+/// texels): a rectangle that changes faster is degenerate, and is drawn with this. Keeps
 /// `origin + x · step` inside an `i64` for every pixel a window has.
 const MAX_STEP: f64 = (1_i64 << 40) as f64;
 
-/// The furthest an attribute's value at a row's pixel 0 may be, in fixed point.
+/// The furthest a texture coordinate at a row's pixel 0 may be, in fixed point.
 const MAX_ORIGIN: f64 = (1_i64 << 60) as f64;
 
 /// `v` in fixed point, no further from zero than `limit` (`NaN` gives 0).
@@ -670,6 +668,39 @@ fn steps_fit(origin: i64, step: i64, x0: i32, x1: i32) -> bool {
 #[inline]
 fn step_to(value: i64, origin: i64, step: i64, x: i32, exact_steps: bool) -> i64 {
     if exact_steps { value.saturating_add(step) } else { fixed_at(origin, step, x.saturating_add(1)) }
+}
+
+/// Blends `source` of each pixel's attributes over the pixels `columns` of `row`: the attributes
+/// `FROM..TO` at pixel `x` are `origin + step · x`, worked out for each pixel from its own column,
+/// so a pixel is the same wherever its row starts.
+#[inline]
+fn shade_pixels<const FROM: usize, const TO: usize>(
+    row: &mut [u32],
+    columns: core::ops::Range<i32>,
+    origin: &Plane,
+    step: &Plane,
+    source: impl Fn(&Plane) -> u32,
+) {
+    let mut at: Plane = [0.0; 6];
+    for (pixel, x) in row.iter_mut().zip(columns) {
+        let x = f64::from(x);
+        for slot in FROM..TO {
+            at[slot] = origin[slot] + step[slot] * x;
+        }
+        *pixel = over(*pixel, source(&at));
+    }
+}
+
+impl Shade {
+    /// The attributes (`Attributes`' slots) its pixels are worked out from.
+    fn slots(&self) -> core::ops::Range<usize> {
+        match self {
+            Shade::Flat(_) => 0..0,
+            Shade::Gradient(_) => 0..4,
+            Shade::Textured { tint: Some(_), .. } => 4..6,
+            Shade::Textured { tint: None, .. } => 0..6,
+        }
+    }
 }
 
 /// What a pixel of a triangle is, decided once for the triangle.
@@ -757,7 +788,21 @@ fn draw_triangle(target: &mut Target<'_>, job: &MeshJob<'_>, vertices: [&Vertex;
     } else {
         Shade::Textured { linear: texture.linear_at(texels_per_pixel), tint: one_color.then(|| pack(a.color)) }
     };
-    let step: Fixed = per_pixel.map(|v| to_fixed(v, MAX_STEP));
+    // The attributes the shade reads, at the centre of pixel 0 of the row whose centre is at
+    // `center_y` (subpixels): `row_base + per_center · center_y`, as each edge's weight there is
+    // `edge.at(SUBPIXEL / 2, 0) + edge.cy · center_y`. Worked out once for the triangle, not per row.
+    let slots = shade.slots();
+    let mut row_base: Plane = [0.0; 6];
+    let mut per_center: Plane = [0.0; 6];
+    for slot in slots.clone() {
+        let corner = |corner: &Attributes| f64::from(corner.get(slot).copied().unwrap_or(0.0));
+        if let Some(base) = row_base.get_mut(slot) {
+            *base = edges.iter().zip(&corners).map(|(edge, c)| edge.at(SUBPIXEL / 2, 0) as f64 / area * corner(c)).sum::<f64>();
+        }
+        if let Some(down) = per_center.get_mut(slot) {
+            *down = edges.iter().zip(&corners).map(|(edge, c)| edge.cy as f64 / area * corner(c)).sum::<f64>();
+        }
+    }
     for y in bounds.y0..bounds.y1 {
         let center_y = i64::from(y) * SUBPIXEL + SUBPIXEL / 2;
         let Some((x0, x1)) = span(&edges, center_y, bounds) else { continue };
@@ -769,12 +814,11 @@ fn draw_triangle(target: &mut Target<'_>, job: &MeshJob<'_>, vertices: [&Vertex;
         // The attributes at the centre of the row's pixel 0, whether or not it is drawn: each
         // pixel's are worked out from there and its own column, so they don't depend on where
         // the clip starts the row.
-        let mut origin: Plane = [0.0; 6];
-        for (slot, value) in origin.iter_mut().enumerate() {
-            *value =
-                edges.iter().zip(&corners).map(|(edge, corner)| edge.at(SUBPIXEL / 2, center_y) as f64 / area * f64::from(corner[slot])).sum::<f64>();
-        }
-        shade_row(row, x0..x1, texture, &shade, &origin.map(|v| to_fixed(v, MAX_ORIGIN)), &step);
+        // A function of the row alone, so a row drawn under any clip gets the same numbers. All
+        // six, read or not (those not read are 0): straight-line work, which runs much faster.
+        let center_y = center_y as f64;
+        let origin: Plane = core::array::from_fn(|slot| row_base[slot] + per_center[slot] * center_y);
+        shade_row(row, x0..x1, texture, &shade, &origin, &per_pixel);
     }
 }
 
@@ -796,45 +840,19 @@ fn span(edges: &[Edge; 3], center_y: i64, bounds: PixelRect) -> Option<(i32, i32
 }
 
 /// Shades the pixels `columns` of a row of a triangle whose attributes are `origin` at pixel 0
-/// and change by `step` per pixel, in fixed point. Integer steps are exact, and saturate as
-/// [`fixed_at`] does (see [`step_to`]), so each pixel gets the value of the triangle's plane at its
-/// own column, wherever the row starts.
-fn shade_row(row: &mut [u32], columns: core::ops::Range<i32>, texture: &Texture, shade: &Shade, origin: &Fixed, step: &Fixed) {
-    let x0 = columns.start;
-    let mut at: Fixed = [0; 6];
-    for ((value, origin), step) in at.iter_mut().zip(origin).zip(step) {
-        *value = fixed_at(*origin, *step, x0);
-    }
-    let exact_steps = origin.iter().zip(step).all(|(origin, step)| steps_fit(*origin, *step, columns.start, columns.end));
-    let channel = |v: i64| (v >> FIXED_BITS).clamp(0, 255) as u32;
-    let color = |at: &Fixed| channel(at[3]) << 24 | channel(at[0]) << 16 | channel(at[1]) << 8 | channel(at[2]);
-    // Only the attributes the shade reads are stepped.
-    let advance = |at: &mut Fixed, slots: core::ops::Range<usize>, x: i32| {
-        for slot in slots {
-            if let (Some(value), Some(origin), Some(step)) = (at.get_mut(slot), origin.get(slot), step.get(slot)) {
-                *value = step_to(*value, *origin, *step, x, exact_steps);
-            }
-        }
-    };
+/// and change by `step` per pixel. Each pixel's attributes come from its own column, so it is the
+/// same wherever the row starts. Only the attributes the shade reads (`Shade::slots`) are used.
+fn shade_row(row: &mut [u32], columns: core::ops::Range<i32>, texture: &Texture, shade: &Shade, origin: &Plane, step: &Plane) {
+    let channel = |v: f64| v.clamp(0.0, 255.0) as u32;
+    let color = |at: &Plane| channel(at[3]) << 24 | channel(at[0]) << 16 | channel(at[1]) << 8 | channel(at[2]);
     match shade {
         Shade::Flat(color) => fill_row(row, *color),
-        Shade::Gradient(texel) => {
-            for (pixel, x) in row.iter_mut().zip(columns.clone()) {
-                *pixel = over(*pixel, modulate(*texel, color(&at)));
-                advance(&mut at, 0..4, x);
-            }
-        }
+        Shade::Gradient(texel) => shade_pixels::<0, 4>(row, columns, origin, step, |at| modulate(*texel, color(at))),
         Shade::Textured { linear, tint: Some(tint) } => {
-            for (pixel, x) in row.iter_mut().zip(columns.clone()) {
-                *pixel = over(*pixel, modulate(texture.sample(from_fixed(at[4]), from_fixed(at[5]), *linear), *tint));
-                advance(&mut at, 4..6, x);
-            }
+            shade_pixels::<4, 6>(row, columns, origin, step, |at| modulate(texture.sample(at[4] as f32, at[5] as f32, *linear), *tint));
         }
         Shade::Textured { linear, tint: None } => {
-            for (pixel, x) in row.iter_mut().zip(columns.clone()) {
-                *pixel = over(*pixel, modulate(texture.sample(from_fixed(at[4]), from_fixed(at[5]), *linear), color(&at)));
-                advance(&mut at, 0..6, x);
-            }
+            shade_pixels::<0, 6>(row, columns, origin, step, |at| modulate(texture.sample(at[4] as f32, at[5] as f32, *linear), color(at)));
         }
     }
 }
