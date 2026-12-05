@@ -668,6 +668,9 @@ impl PdfCraftApp {
         #[cfg(test)]
         self.injected_panic(crate::frame_guard::FramePart::Logic);
         self.ctx = Some(ctx.clone());
+        // How the window is shown, for a save while it is minimized (`window_state`).
+        let zoom = ctx.zoom_factor();
+        ctx.input(|i| self.window_state.observe(i.viewport(), zoom));
         self.poll_script_dialog(ctx);
         self.dialog_epoch();
         // Notices raised outside `ui` (opened files, OS events, the control channel) translate too.

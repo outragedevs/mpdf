@@ -11,10 +11,14 @@
 //! - A Remote Desktop session that is disconnected or logged off can leave the window just as
 //!   small, without the window being minimized at all.
 //!
-//! So what eframe stores is checked after each save: a size or place no shown window has is
-//! replaced by the last good one, and the maximized and full-screen flags come from the last
-//! shown window when the window was minimized. A start from settings that are still bad (stored
-//! before this check) opens at the default size ([`sane_start`]).
+//! - An idle window is not autosaved, so a window maximized, moved or resized after the last
+//!   autosave and then closed while minimized had nothing good stored for how it was shown.
+//!
+//! So the app notes each frame how the window is shown ([`WindowState::observe`]), and what
+//! eframe stores is checked after each save: a size or place no shown window has, or flags read
+//! from a minimized window, are replaced by those of the last time the window was shown (or of
+//! the last good save). A start from settings that are still bad (stored before this check)
+//! opens at the default size ([`sane_start`]).
 
 use serde::{Deserialize, Serialize};
 
@@ -71,6 +75,20 @@ fn parse(text: &str) -> Option<Stored> {
 pub struct WindowState {
     /// The last stored settings whose normal size and place were good, as eframe wrote them.
     good: Option<String>,
+    /// How the window was shown the last time it was shown at a real size. A save while
+    /// minimized can't tell: minimizing clears winit's maximized flag, and an idle window is not
+    /// autosaved, so it may have been maximized, moved or resized after the last good save.
+    shown: Option<Flags>,
+    /// The size and place of the window the last time it was shown at a real size, neither
+    /// maximized nor full screen, in eframe's units.
+    shown_normal: Option<Geometry>,
+}
+
+/// The maximized and full-screen flags of a shown window.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Flags {
+    maximized: bool,
+    fullscreen: bool,
 }
 
 impl WindowState {
@@ -78,7 +96,35 @@ impl WindowState {
     /// state before eframe stores a good one. Settings that are bad themselves are not kept.
     pub fn started_with(storage: Option<&dyn eframe::Storage>) -> Self {
         let good = storage.and_then(|s| s.get_string(WINDOW_KEY)).filter(|text| parse(text).is_some_and(|s| s.normal_geometry.plausible()));
-        Self { good }
+        Self { good, shown: None, shown_normal: None }
+    }
+
+    /// Each frame: note how a window shown at a real size is shown. A minimized window, or one
+    /// a disconnected Remote Desktop session shrank, says nothing about it. `zoom_factor` is
+    /// egui's interface zoom, by which the viewport's rectangles are divided.
+    pub fn observe(&mut self, info: &egui::ViewportInfo, zoom_factor: f32) {
+        if info.minimized == Some(true) {
+            return;
+        }
+        let Some(inner) = info.inner_rect else { return };
+        let size = inner.size();
+        if !(size.x.is_finite() && size.y.is_finite() && size.x >= SANE_MIN.x && size.y >= SANE_MIN.y) {
+            return;
+        }
+        let flags = Flags { maximized: info.maximized == Some(true), fullscreen: info.fullscreen == Some(true) };
+        self.shown = Some(flags);
+        if flags.maximized || flags.fullscreen {
+            return;
+        }
+        // As egui-winit's `WindowGeometry::from_window` computes it: the inner size in points
+        // (the viewport's, also divided by the zoom) and the outer position in pixels.
+        let Some(scale_factor) = info.native_pixels_per_point else { return };
+        let pixels_per_point = zoom_factor * scale_factor;
+        let outer_position_pixels = info.outer_rect.map(|r| (r.min.to_vec2() * pixels_per_point).round().to_pos2());
+        let geometry = Geometry { outer_position_pixels, scale_factor, inner_size_points: size };
+        if geometry.plausible() {
+            self.shown_normal = Some(geometry);
+        }
     }
 
     /// After eframe has stored the window: remember settings with a good size and place, and
@@ -94,24 +140,30 @@ impl WindowState {
             self.good = Some(text);
             return;
         }
-        let good = self.good.as_deref().and_then(|g| parse(g).map(|s| (g, s)));
-        if minimized || !(now.maximized || now.fullscreen) {
-            // The window is not shown, or shown at a size no window has: put the last good
-            // settings back as they were, with the maximized flag they had then (minimizing
-            // clears it), or store none so the next start opens at the default size.
-            match good {
-                Some((text, _)) => storage.set_string(WINDOW_KEY, text.to_string()),
-                None => storage.remove_string(WINDOW_KEY),
-            }
-            return;
-        }
-        // Maximized or full screen, with a bad size to restore to (eframe kept one stored while
-        // minimized): keep the flags, take the size and place from the last good settings.
-        let normal_geometry = match good {
-            Some((_, good)) => good.normal_geometry,
-            None => Geometry::default_size(now.normal_geometry.scale_factor),
+        let good = self.good.as_deref().and_then(parse);
+        // The flags: a window shown maximized or full screen says so itself; otherwise they come
+        // from the last time it was shown (minimizing clears the maximized flag), else from the
+        // last good settings.
+        let flags = if !minimized && (now.maximized || now.fullscreen) {
+            Flags { maximized: now.maximized, fullscreen: now.fullscreen }
+        } else {
+            self.shown
+                .or(good.as_ref().map(|g| Flags { maximized: g.maximized, fullscreen: g.fullscreen }))
+                .unwrap_or(Flags { maximized: false, fullscreen: false })
         };
-        let fixed = Stored { normal_geometry, ..now };
+        // The size and place to restore to: the last ones the window was shown at, else the last
+        // good stored ones. Without either, a window that is neither maximized nor full screen
+        // stores none, so the next start opens at the default size; one that is gets the
+        // default size, placed by the system, to restore to.
+        let normal_geometry = match self.shown_normal.clone().or(good.map(|g| g.normal_geometry)) {
+            Some(geometry) => geometry,
+            None if flags.maximized || flags.fullscreen => Geometry::default_size(now.normal_geometry.scale_factor),
+            None => {
+                storage.remove_string(WINDOW_KEY);
+                return;
+            }
+        };
+        let fixed = Stored { normal_geometry, fullscreen: flags.fullscreen, maximized: flags.maximized };
         match ron::to_string(&fixed) {
             Ok(text) => {
                 storage.set_string(WINDOW_KEY, text.clone());
@@ -230,6 +282,111 @@ mod tests {
         let now = stored(&store).unwrap();
         assert!(now.maximized);
         assert_eq!(now.normal_geometry, parse(SHOWN).unwrap().normal_geometry);
+    }
+
+    /// The viewport as egui-winit reports it, at scale 1 with no zoom: the outer rectangle at
+    /// `at`, the inner one below an 8-pixel frame and a 31-pixel title bar.
+    fn shown_at(maximized: bool, minimized: bool, at: egui::Pos2, size: egui::Vec2) -> egui::ViewportInfo {
+        egui::ViewportInfo {
+            maximized: Some(maximized),
+            minimized: Some(minimized),
+            fullscreen: Some(false),
+            native_pixels_per_point: Some(1.0),
+            outer_rect: Some(egui::Rect::from_min_size(at, size + egui::vec2(16.0, 39.0))),
+            inner_rect: Some(egui::Rect::from_min_size(at + egui::vec2(8.0, 31.0), size)),
+            ..Default::default()
+        }
+    }
+
+    fn shown(maximized: bool, minimized: bool, size: egui::Vec2) -> egui::ViewportInfo {
+        shown_at(maximized, minimized, egui::pos2(200.0, 200.0), size)
+    }
+
+    /// Moved and resized after the last save, then minimized and closed before the next
+    /// autosave (an idle window is not autosaved): the start after uses the new size and place.
+    #[test]
+    fn a_window_resized_after_the_last_save_keeps_its_new_size() {
+        let mut store = Store::default();
+        let mut state = WindowState::default();
+        state.observe(&shown(false, false, egui::vec2(1320.0, 940.0)), 1.0);
+        save(&mut store, &mut state, SHOWN, false);
+        state.observe(&shown_at(false, false, egui::pos2(300.0, 150.0), egui::vec2(1084.0, 761.0)), 1.0);
+        state.observe(&shown_at(false, true, egui::pos2(-32000.0, -32000.0), egui::Vec2::ZERO), 1.0);
+        save(&mut store, &mut state, MINIMIZED, true);
+        let now = stored(&store).unwrap();
+        assert!(!now.maximized);
+        assert_eq!(now.normal_geometry.outer_position_pixels, Some(egui::pos2(300.0, 150.0)));
+        assert_eq!(now.normal_geometry.inner_size_points, egui::vec2(1084.0, 761.0));
+    }
+
+    /// The viewport's rectangles are divided by the interface zoom; eframe stores the inner size
+    /// divided by it too, but the position in pixels.
+    #[test]
+    fn an_observed_place_is_stored_in_pixels() {
+        let mut store = Store::default();
+        let mut state = WindowState::default();
+        let mut info = shown_at(false, false, egui::pos2(150.0, 75.0), egui::vec2(600.0, 400.0));
+        info.native_pixels_per_point = Some(1.5);
+        state.observe(&info, 2.0);
+        save(&mut store, &mut state, MINIMIZED, true);
+        let now = stored(&store).unwrap();
+        assert_eq!(now.normal_geometry.outer_position_pixels, Some(egui::pos2(450.0, 225.0)));
+        assert_eq!(now.normal_geometry.inner_size_points, egui::vec2(600.0, 400.0));
+        assert_eq!(now.normal_geometry.scale_factor, 1.5);
+    }
+
+    /// Saved while shown at a normal size, then maximized, minimized and closed before the next
+    /// autosave: the start after should be maximized, restoring to the saved size.
+    #[test]
+    fn a_window_maximized_after_the_last_save_stays_maximized() {
+        let mut store = Store::default();
+        let mut state = WindowState::default();
+        state.observe(&shown(false, false, egui::vec2(1320.0, 940.0)), 1.0);
+        save(&mut store, &mut state, SHOWN, false);
+        state.observe(&shown(true, false, egui::vec2(1920.0, 1040.0)), 1.0);
+        // Minimized: winit reports it neither maximized nor of any size, which changes nothing.
+        state.observe(&shown(false, true, egui::Vec2::ZERO), 1.0);
+        state.observe(&shown(false, false, egui::Vec2::ZERO), 1.0);
+        save(&mut store, &mut state, MINIMIZED, true);
+        assert_eq!(store.get_string(WINDOW_KEY).as_deref(), Some(SHOWN_MAXIMIZED));
+    }
+
+    /// Maximized and minimized before the first autosave, then closed: there is no saved size,
+    /// so it opens maximized and restores to the default size.
+    #[test]
+    fn a_window_maximized_before_any_save_stays_maximized() {
+        let mut store = Store::default();
+        let mut state = WindowState::started_with(Some(&store));
+        state.observe(&shown(true, false, egui::vec2(1920.0, 1040.0)), 1.0);
+        save(&mut store, &mut state, MINIMIZED, true);
+        let now = stored(&store).unwrap();
+        assert!(now.maximized);
+        assert_eq!(now.normal_geometry.inner_size_points, DEFAULT_SIZE);
+        assert_eq!(now.normal_geometry.outer_position_pixels, None);
+    }
+
+    /// Shown maximized, restored to a normal size, minimized: the start after is not maximized.
+    #[test]
+    fn a_window_restored_after_the_last_save_is_not_maximized() {
+        let mut store = Store::default();
+        let mut state = WindowState::default();
+        state.observe(&shown(true, false, egui::vec2(1920.0, 1040.0)), 1.0);
+        save(&mut store, &mut state, SHOWN_MAXIMIZED, false);
+        state.observe(&shown(false, false, egui::vec2(1320.0, 940.0)), 1.0);
+        save(&mut store, &mut state, MINIMIZED, true);
+        assert_eq!(store.get_string(WINDOW_KEY).as_deref(), Some(SHOWN));
+    }
+
+    /// A disconnected session's tiny window says nothing about how the window was shown.
+    #[test]
+    fn a_tiny_window_is_not_taken_as_shown() {
+        let mut store = Store::default();
+        let mut state = WindowState::default();
+        state.observe(&shown(true, false, egui::vec2(1920.0, 1040.0)), 1.0);
+        save(&mut store, &mut state, SHOWN_MAXIMIZED, false);
+        state.observe(&shown(false, false, egui::vec2(64.0, 64.0)), 1.0);
+        save(&mut store, &mut state, DISCONNECTED, false);
+        assert_eq!(store.get_string(WINDOW_KEY).as_deref(), Some(SHOWN_MAXIMIZED));
     }
 
     #[test]
