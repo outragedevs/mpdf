@@ -3706,6 +3706,9 @@ fn a_zoomed_page_shows_its_background_until_the_new_raster_on_the_cpu_painter() 
         let old_tag = h.state().views[0].current_scale_tag;
         assert!(drawn(&h.output().shapes, old), "cpu {cpu}: the raster at the view's scale is drawn");
 
+        // Rasters stay with the pool while the zoomed frame is judged: one drawn quickly
+        // would otherwise arrive in that very frame.
+        h.state_mut().views[0].hold_rasters = true;
         h.state_mut().set_option("zoom", "150").unwrap();
         h.step();
         let v = &h.state().views[0];
@@ -3718,6 +3721,7 @@ fn a_zoomed_page_shows_its_background_until_the_new_raster_on_the_cpu_painter() 
             "cpu {cpu}: the old raster is stretched with wgpu, and the CPU painter shows the paper alone"
         );
 
+        h.state_mut().views[0].hold_rasters = false;
         let new = settled(&mut h);
         assert_ne!(new, old);
         assert!(drawn(&h.output().shapes, new), "cpu {cpu}: the new raster is drawn once it arrives");
