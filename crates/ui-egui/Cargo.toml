@@ -34,6 +34,9 @@ egui_extras = { workspace = true }
 eframe = { workspace = true, features = ["default_fonts", "wgpu", "glow", "accesskit", "persistence", "links", "clipboard"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
+# Reads and fixes the window settings eframe stores in RON (`persist::window_state`). Already in
+# the tree through eframe's persistence, at the version eframe writes them with.
+ron = "0.12"
 log = { workspace = true }
 zeroize = { workspace = true }
 # UTC/calendar display (combine modified-time stamp, the form date picker) goes through chrono

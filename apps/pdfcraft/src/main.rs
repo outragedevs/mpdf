@@ -608,7 +608,7 @@ fn native_options(
 ) -> eframe::NativeOptions {
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(pdfcraft_ui_egui::i18n::product_name())
-        .with_inner_size([1440.0, 920.0])
+        .with_inner_size(pdfcraft_ui_egui::window_state::DEFAULT_SIZE)
         .with_min_inner_size(pdfcraft_ui_egui::MIN_WINDOW_SIZE)
         .with_drag_and_drop(true);
     // eframe replaces ICON_BIG with a system-sized icon on its first active frame.

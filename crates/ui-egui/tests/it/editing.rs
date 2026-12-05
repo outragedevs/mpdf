@@ -835,6 +835,39 @@ fn a_save_prompt_opened_in_the_background_asks_for_attention_until_the_user_retu
     assert!(attention_over(&mut h, 3).is_empty());
 }
 
+/// The window commands one frame sent.
+fn window_commands(h: &mut Harness<'static, PdfCraftApp>) -> Vec<egui::ViewportCommand> {
+    h.step();
+    h.output().viewport_output.values().flat_map(|v| v.commands.iter().cloned()).collect()
+}
+
+/// Closed from the taskbar while minimized with unsaved changes: the "save changes?" question
+/// was asked in a window nobody could see, and every further close asked it again. The window
+/// comes back so it can be answered; a minimized window with nothing unsaved just closes.
+#[test]
+fn a_close_while_minimized_with_unsaved_changes_brings_the_window_back() {
+    let mut h = harness(2, |_| {});
+    h.input_mut().viewports.entry(egui::ViewportId::ROOT).or_default().minimized = Some(true);
+    close_window(&mut h);
+    let commands = window_commands(&mut h);
+    assert!(!commands.contains(&egui::ViewportCommand::CancelClose), "nothing unsaved: {commands:?}");
+    assert!(!commands.contains(&egui::ViewportCommand::Minimized(false)), "{commands:?}");
+    h.state_mut().views[0].select_pages(&[0]);
+    h.state_mut().apply_edit(pdfcraft_engine::Edit::RotatePages { pages: vec![0], degrees: 90 });
+    close_window(&mut h);
+    let commands = window_commands(&mut h);
+    assert!(commands.contains(&egui::ViewportCommand::CancelClose), "{commands:?}");
+    assert!(commands.contains(&egui::ViewportCommand::Minimized(false)), "{commands:?}");
+    assert!(commands.contains(&egui::ViewportCommand::Focus), "{commands:?}");
+    assert_eq!(h.state().close_request, Some(CloseRequest::Quit));
+    // In front, the prompt is in plain sight: the window is left as it is.
+    h.input_mut().viewports.entry(egui::ViewportId::ROOT).or_default().minimized = Some(false);
+    close_window(&mut h);
+    let commands = window_commands(&mut h);
+    assert!(commands.contains(&egui::ViewportCommand::CancelClose), "{commands:?}");
+    assert!(!commands.contains(&egui::ViewportCommand::Minimized(false)), "{commands:?}");
+}
+
 /// PDFs written to a fresh temp folder, removed when the test ends.
 struct TempPdfs(std::path::PathBuf);
 
