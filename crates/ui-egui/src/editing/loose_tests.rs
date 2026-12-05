@@ -832,3 +832,40 @@ fn a_restart_is_refused_over_text_that_is_in_no_document() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// A document waiting to open from memory alone (an encrypted attachment asking for its password)
+/// has no file the next process could open: the restart is refused while it waits, and goes
+/// ahead once it is cancelled.
+#[test]
+fn a_restart_is_refused_while_a_document_waits_to_open_from_memory() {
+    let ctx = egui::Context::default();
+    let (mut app, _) = split();
+    app.unsplit();
+    let dir = std::env::temp_dir().join(format!("pdfcraft-memory-restart-{}", std::process::id()));
+    app.restart_store = Some(crate::RecoveryStore::new(&dir));
+    app.password_prompt = Some(crate::PasswordPrompt {
+        name: "attachment.pdf".into(),
+        path: None,
+        bytes: Default::default(),
+        stamp: None,
+        input: String::new(),
+        error: None,
+        activate: true,
+        recovered: None,
+        then: None,
+        after_open: None,
+        display_override: None,
+    });
+    crate::restart::request(&ctx, "test");
+    app.answer_restart(&ctx);
+    assert_eq!(crate::restart::ready(&ctx), None, "no restart");
+    let why = crate::restart::refused(&ctx).unwrap_or_default();
+    assert!(why.contains("attachment.pdf"), "names the document: {why}");
+    assert!(app.password_prompt.is_some(), "the prompt stays");
+
+    app.password_prompt = None;
+    crate::restart::request(&ctx, "again");
+    app.answer_restart(&ctx);
+    assert!(crate::restart::ready(&ctx).is_some(), "cancelled, the restart goes ahead");
+    let _ = std::fs::remove_dir_all(&dir);
+}

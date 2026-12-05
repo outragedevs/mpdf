@@ -716,6 +716,16 @@ impl PdfCraftApp {
                 failed.push(doc.name.clone());
             }
         }
+        // A document being opened from memory alone (an attachment, one waiting for its
+        // password) has no file the next process could open: the restart waits until it is open
+        // or cancelled. A recovery snapshot being opened stays in the recovery folder.
+        let in_memory = self.pending_opens.iter().filter(|p| p.path.is_none() && p.recovered.is_none()).map(|p| &p.name);
+        let in_memory = in_memory.chain(self.password_prompt.iter().filter(|p| p.path.is_none() && p.recovered.is_none()).map(|p| &p.name));
+        for name in in_memory {
+            if !failed.contains(name) {
+                failed.push(name.clone());
+            }
+        }
         // Autosave off: snapshots just for the restart, where the next start looks for them.
         let one_off = self.recovery.is_none();
         let store = self.recovery.clone().or_else(|| self.restart_store.clone()).or_else(|| RecoveryStore::default_dir().map(RecoveryStore::new));
