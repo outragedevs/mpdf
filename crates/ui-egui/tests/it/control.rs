@@ -452,6 +452,7 @@ fn control_quit_clean_document_requests_normal_window_close() {
 
 #[test]
 fn bookmark_titles_can_be_searched_over_control() {
+    let _gpu = std::env::var_os("PDFCRAFT_BOOKMARK_SHOTS").is_some().then(crate::gpu);
     let (mut h, c) = harness();
     for (index, title, page) in [(0, "Background", 0), (1, "Target chapter", 3)] {
         h.state_mut().apply_edit(pdfcraft_engine::Edit::AddBookmark { parent: vec![], index, title: title.into(), page, left: None, top: None });
@@ -469,14 +470,12 @@ fn bookmark_titles_can_be_searched_over_control() {
     ok(&mut h, &c, "ui.click", json!({ "label": "Target chapter" }));
     assert_eq!(h.state().views[0].current, 3);
     if let Ok(dir) = std::env::var("PDFCRAFT_BOOKMARK_SHOTS") {
-        let _gpu = crate::gpu();
         h.render().unwrap().save(format!("{dir}/control-filtered-bookmarks.png")).unwrap();
     }
     ok(&mut h, &c, "ui.click", json!({ "label": "Clear" }));
     h.get_by_label("Background");
     h.get_by_label("Target chapter");
     if let Ok(dir) = std::env::var("PDFCRAFT_BOOKMARK_SHOTS") {
-        let _gpu = crate::gpu();
         h.render().unwrap().save(format!("{dir}/control-cleared-bookmarks.png")).unwrap();
     }
 }
@@ -1349,6 +1348,7 @@ fn click_and_drag_refuse_coordinates_that_overflow_like_move() {
 
 #[test]
 fn page_size_shows_while_the_pointer_is_in_the_bottom_left_quadrant() {
+    let _gpu = std::env::var_os("PDFCRAFT_SHOT_DIR").is_some().then(crate::gpu);
     let (mut h, _c) = harness();
     let area = h.state().views[0].viewport_rect();
     let shown = |h: &Harness<'static, PdfCraftApp>| {
@@ -1363,7 +1363,6 @@ fn page_size_shows_while_the_pointer_is_in_the_bottom_left_quadrant() {
     h.run_steps(3);
     assert!(shown(&h), "bottom-left: shown");
     if let Ok(dir) = std::env::var("PDFCRAFT_SHOT_DIR") {
-        let _gpu = crate::gpu();
         h.render().unwrap().save(format!("{dir}/page-size-hint.png")).unwrap();
     }
     h.event(egui::Event::PointerMoved(away));

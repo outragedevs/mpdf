@@ -9,6 +9,7 @@ fn png() -> Vec<u8> {
 
 #[test]
 fn image_import_dialog_chooses_dpi_and_cancels() {
+    let _gpu = std::env::var_os("PDFCRAFT_IMAGE_IMPORT_SHOT").is_some().then(crate::gpu);
     use egui_kittest::{Harness, kittest::Queryable};
     let mut h = Harness::builder().with_size(egui::vec2(1200.0, 800.0)).build_eframe(|_cc| {
         let mut app = PdfCraftApp::new();
@@ -18,7 +19,6 @@ fn image_import_dialog_chooses_dpi_and_cancels() {
     });
     h.run_steps(3);
     if let Ok(path) = std::env::var("PDFCRAFT_IMAGE_IMPORT_SHOT") {
-        let _gpu = crate::gpu();
         h.render().unwrap().save(path).unwrap();
     }
     h.get_by_label("Use 72 DPI (one point per pixel)").click();
@@ -214,6 +214,7 @@ fn separate_batch_command_picks_files_and_writes_to_the_chosen_folder() {
 
 #[test]
 fn multiple_files_open_as_one_document_in_the_page_grid() {
+    let _gpu = std::env::var_os("PDFCRAFT_CREATE_MULTIPLE_SHOT").is_some().then(crate::gpu);
     use egui_kittest::{Harness, kittest::Queryable};
     let path = std::env::temp_dir().join(format!("pdfcraft-create-multiple-{}.pdf", std::process::id()));
     let mut h = Harness::builder().with_size(egui::vec2(1000.0, 720.0)).build_eframe(|_cc| {
@@ -237,7 +238,6 @@ fn multiple_files_open_as_one_document_in_the_page_grid() {
     h.get_by_label_contains("left out: report.docx");
     h.get_by_label("Insert a file before page 2");
     if let Ok(path) = std::env::var("PDFCRAFT_CREATE_MULTIPLE_SHOT") {
-        let _gpu = crate::gpu();
         h.run_steps(20);
         h.render().unwrap().save(path).unwrap();
     }

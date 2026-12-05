@@ -111,6 +111,7 @@ fn comments(h: &Harness<'static, PdfCraftApp>) -> Vec<Annotation> {
 /// #3418: choosing a sidebar comment must reveal the annotation, not just its page's top.
 #[test]
 fn sidebar_comment_centres_the_annotation_at_high_zoom() {
+    let _gpu = std::env::var_os("PDFCRAFT_SHOTS").is_some().then(crate::gpu);
     for (layout, rotation) in [("continuous", 0), ("single", 0), ("two-page", 0), ("continuous", 90), ("continuous", 180), ("continuous", 270)] {
         let mut h = harness(move |app| {
             app.set_option("panel", "comments").unwrap();
@@ -149,7 +150,6 @@ fn sidebar_comment_centres_the_annotation_at_high_zoom() {
             && rotation == 0
             && let Ok(dir) = std::env::var("PDFCRAFT_SHOTS")
         {
-            let _gpu = crate::gpu();
             crate::support::settle(&mut h);
             h.render().unwrap().save(format!("{dir}/comment-centred.png")).unwrap();
         }
@@ -1569,6 +1569,7 @@ fn no_thickness_in_text_box_properties_takes_the_circle_away() {
 /// the next rectangle is drawn with a see-through fill and an opaque line.
 #[test]
 fn comment_properties_set_each_parts_opacity() {
+    let _gpu = std::env::var_os("PDFCRAFT_SHOTS").is_some().then(crate::gpu);
     use pdfcraft_ui_egui::comments::CommentTool;
     let mut h = harness(|app| app.set_option("quick", "square").unwrap());
     h.state_mut().comment_prefs.set_fill(CommentTool::Rectangle, Some([1.0, 1.0, 0.0]));
@@ -1619,7 +1620,6 @@ fn comment_properties_set_each_parts_opacity() {
         h.get_by_role_and_label(egui::accesskit::Role::Slider, label);
     }
     if let Ok(dir) = std::env::var("PDFCRAFT_SHOTS") {
-        let _gpu = crate::gpu();
         h.render().unwrap().save(format!("{dir}/comment-part-opacity.png")).unwrap();
     }
     {

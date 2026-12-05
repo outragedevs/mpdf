@@ -6,6 +6,7 @@ use pdfcraft_ui_egui::{PdfCraftApp, QuickTool};
 
 #[test]
 fn choosing_and_placing_stamps() {
+    let _gpu = std::env::var_os("PDFCRAFT_SHOTS").is_some().then(crate::gpu);
     let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_eframe(|_cc| {
         let mut app = PdfCraftApp::new();
         app.set_option("language", "en").unwrap();
@@ -40,7 +41,6 @@ fn choosing_and_placing_stamps() {
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
     if let Ok(dir) = std::env::var("PDFCRAFT_SHOTS") {
-        let _gpu = crate::gpu();
         h.render().unwrap().save(format!("{dir}/stamps.png")).unwrap();
     }
 }

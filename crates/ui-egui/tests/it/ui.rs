@@ -645,6 +645,7 @@ fn a_link_prompt_above_a_save_prompt_owns_its_keys() {
 
 #[test]
 fn overflowing_tabs_can_be_reached_by_scrolling() {
+    let _gpu = std::env::var_os("PDFCRAFT_TAB_SHOTS").is_some().then(crate::gpu);
     let mut h = harness(|app| {
         for i in 0..20 {
             app.open_bytes(&format!("document-{i:02}.pdf"), None, FIXTURE.to_vec()).unwrap();
@@ -682,7 +683,6 @@ fn overflowing_tabs_can_be_reached_by_scrolling() {
     assert_eq!(h.state().views.len(), 19);
     assert!(h.state().active.is_some_and(|i| i < 19));
     if let Ok(dir) = std::env::var("PDFCRAFT_TAB_SHOTS") {
-        let _gpu = crate::gpu();
         crate::support::settle(&mut h);
         h.render().unwrap().save(format!("{dir}/overflow-tabs.png")).unwrap();
     }
@@ -866,6 +866,7 @@ fn a_mirrored_strip_that_starts_to_scroll_keeps_the_active_tab_in_view() {
 
 #[test]
 fn narrow_tab_strips_accept_vertical_wheel_scrolling() {
+    let _gpu = std::env::var_os("PDFCRAFT_TAB_SHOTS").is_some().then(crate::gpu);
     for width in [600.0, 900.0] {
         let mut h = Harness::builder().with_size(egui::vec2(width, 700.0)).build_eframe(|_cc| {
             let mut app = PdfCraftApp::new();
@@ -900,7 +901,6 @@ fn narrow_tab_strips_accept_vertical_wheel_scrolling() {
         assert_eq!(h.state().active, Some(11));
         assert!(h.get_by_label_contains("Display theme:").rect().right() <= width);
         if let Ok(dir) = std::env::var("PDFCRAFT_TAB_SHOTS") {
-            let _gpu = crate::gpu();
             crate::support::settle(&mut h);
             h.render().unwrap().save(format!("{dir}/tabs-{width}.png")).unwrap();
         }
@@ -1820,6 +1820,7 @@ fn long_german_tool_labels_stay_within_the_sidebar() {
 
 #[test]
 fn document_tabs_expose_selection_and_activate_from_keyboard() {
+    let _gpu = std::env::var_os("PDFCRAFT_TAB_SHOTS").is_some().then(crate::gpu);
     use egui::accesskit::Role;
     for key in [egui::Key::Enter, egui::Key::Space] {
         let mut h = three_tab_harness();
@@ -1840,7 +1841,6 @@ fn document_tabs_expose_selection_and_activate_from_keyboard() {
             assert!(!doc.dirty);
         }
         if let Ok(dir) = std::env::var("PDFCRAFT_TAB_SHOTS") {
-            let _gpu = crate::gpu();
             crate::support::settle(&mut h);
             h.render().unwrap().save(format!("{dir}/focused-tab-{key:?}.png")).unwrap();
         }
@@ -1906,6 +1906,7 @@ fn drag_named_tab(h: &mut Harness<'static, PdfCraftApp>, name: &str, to: egui::P
 
 #[test]
 fn dragging_a_tab_moves_it_and_keeps_the_same_document_active() {
+    let _gpu = std::env::var_os("PDFCRAFT_TAB_SHOTS").is_some().then(crate::gpu);
     use egui::accesskit::Role;
     let mut h = three_tab_harness();
     let ids: Vec<_> = h.state().views.iter().map(|view| view.id).collect();
@@ -1929,7 +1930,6 @@ fn dragging_a_tab_moves_it_and_keeps_the_same_document_active() {
         assert!(!doc.dirty);
     }
     if let Ok(dir) = std::env::var("PDFCRAFT_TAB_SHOTS") {
-        let _gpu = crate::gpu();
         let to = tab(&h, "first.pdf").left_center() - egui::vec2(10.0, 0.0);
         drag_named_tab(&mut h, "last.pdf", to, false);
         h.render().unwrap().save(format!("{dir}/dragging-tab.png")).unwrap();

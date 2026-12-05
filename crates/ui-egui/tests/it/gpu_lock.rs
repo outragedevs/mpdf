@@ -9,8 +9,8 @@
 //!
 //! A test needs the lock when it, or a function in the same file that it calls, renders:
 //! `h.render()`, a `ui.screenshot` over the control channel (the harness renders to answer it),
-//! or a renderer built eagerly with `.wgpu()`. A function that takes the lock itself covers
-//! what it calls.
+//! or a renderer built eagerly with `.wgpu()`. A function that takes the lock itself, at the top
+//! of its body and before its harness, covers what it calls.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -18,10 +18,82 @@ use std::path::Path;
 /// What makes the harness create or use a wgpu device.
 const RENDERS: [&str; 3] = [".render()", "\"ui.screenshot\"", ".wgpu()"];
 
-/// Whether a function takes the lock: `crate::gpu()`, `gpu()`, or `flag.then(crate::gpu)` when
-/// the rendering is gated by the same flag. `builder.wgpu()` is not a lock.
+/// Whether a function holds the lock for as long as its harness lives: `crate::gpu()`, `gpu()`,
+/// or `flag.then(crate::gpu)` when the rendering is gated by the same flag, as a statement of the
+/// function's own block and before its harness (`let mut h`, `let (mut h, c)`). A guard inside an
+/// `if` or a loop, or one declared after the harness, is dropped first, while the harness still
+/// owns the device it destroys later. `builder.wgpu()` is not a lock.
 fn locks(body: &str) -> bool {
-    calls(body, "gpu") || body.contains("then(gpu)") || body.contains("then(crate::gpu)")
+    let mut code = Code::default();
+    let mut depth = 0usize;
+    for line in body.lines() {
+        let trimmed = line.trim_start();
+        if depth == 1 {
+            if calls(line, "gpu") || line.contains("then(gpu)") || line.contains("then(crate::gpu)") {
+                return true;
+            }
+            if ["let mut h ", "let h ", "let (mut h,", "let (h,"].iter().any(|p| trimmed.starts_with(p)) {
+                return false;
+            }
+        }
+        let (open, close) = code.braces(line);
+        depth = (depth + open).saturating_sub(close);
+    }
+    false
+}
+
+/// Counts the braces of Rust code line by line, skipping string and char literals and `//`
+/// comments, so `"{not json"` in a test does not end a function's body somewhere else. A string
+/// left open at the end of a line (a multi-line literal) carries over to the next.
+#[derive(Default)]
+struct Code {
+    string: bool,
+    raw: Option<usize>,
+}
+
+impl Code {
+    fn braces(&mut self, line: &str) -> (usize, usize) {
+        let chars: Vec<char> = line.chars().collect();
+        let (mut open, mut close, mut i) = (0, 0, 0);
+        while let Some(&c) = chars.get(i) {
+            if let Some(hashes) = self.raw {
+                if c == '"' && (1..=hashes).all(|k| chars.get(i + k) == Some(&'#')) {
+                    self.raw = None;
+                    i += hashes;
+                }
+            } else if self.string {
+                match c {
+                    '\\' => i += 1,
+                    '"' => self.string = false,
+                    _ => {}
+                }
+            } else {
+                let prev = i.checked_sub(1).and_then(|j| chars.get(j)).copied();
+                let starts_word = !matches!(prev, Some(p) if (p.is_alphanumeric() || p == '_') && p != 'b');
+                match c {
+                    '/' if chars.get(i + 1) == Some(&'/') => break,
+                    '"' => self.string = true,
+                    'r' if starts_word => {
+                        let hashes = chars[i + 1..].iter().take_while(|&&h| h == '#').count();
+                        if chars.get(i + 1 + hashes) == Some(&'"') {
+                            self.raw = Some(hashes);
+                            i += 1 + hashes;
+                        }
+                    }
+                    // 'x' and '\x': a char literal, not a lifetime.
+                    '\'' if chars.get(i + 2) == Some(&'\'') => i += 2,
+                    '\'' if chars.get(i + 1) == Some(&'\\') => {
+                        i += 2 + chars[i + 2..].iter().take_while(|&&q| q != '\'').count();
+                    }
+                    '{' => open += 1,
+                    '}' => close += 1,
+                    _ => {}
+                }
+            }
+            i += 1;
+        }
+        (open, close)
+    }
 }
 
 struct Function {
@@ -31,8 +103,7 @@ struct Function {
 }
 
 /// Splits a file into its functions at any depth (a helper nested in a test is its own entry,
-/// and its text is also part of the test's body). Brace counting ignores braces in strings and
-/// comments well enough for this code base: a mismatch only shifts where a body ends.
+/// and its text is also part of the test's body).
 fn functions(source: &str) -> Vec<Function> {
     let lines: Vec<&str> = source.lines().collect();
     let mut found = Vec::new();
@@ -47,23 +118,17 @@ fn functions(source: &str) -> Vec<Function> {
             continue;
         }
         let is_test = lines[..i].iter().rev().map(|l| l.trim()).take_while(|l| l.starts_with("#[") || l.starts_with("///")).any(|l| l == "#[test]");
-        let mut depth = 0i32;
+        let mut code = Code::default();
+        let mut depth = 0usize;
         let mut opened = false;
         let mut body = String::new();
         for l in &lines[i..] {
             body.push_str(l);
             body.push('\n');
-            for c in l.chars() {
-                match c {
-                    '{' => {
-                        depth += 1;
-                        opened = true;
-                    }
-                    '}' => depth -= 1,
-                    _ => {}
-                }
-            }
-            if opened && depth <= 0 {
+            let (open, close) = code.braces(l);
+            opened |= open > 0;
+            depth = (depth + open).saturating_sub(close);
+            if opened && depth == 0 {
                 break;
             }
         }
@@ -196,11 +261,37 @@ fn gated_lock() {
 }
 
 #[test]
+fn braces_in_strings_and_chars() {
+    let mut app = App::new();
+    app.restore("{not json");
+    assert_eq!('{', '{');
+}
+
+#[test]
+fn lock_only_around_the_shot() {
+    let mut h = harness();
+    if let Ok(dir) = std::env::var("SHOTS") {
+        let _gpu = crate::gpu();
+        h.render().unwrap();
+    }
+}
+
+#[test]
+fn lock_after_the_harness() {
+    let mut h = harness();
+    let _gpu = crate::gpu();
+    h.render().unwrap();
+}
+
+#[test]
 fn no_rendering() {
     let mut h = harness();
     h.run_steps(2);
     h.snapshot_tool();
 }
 "#;
-    assert_eq!(unlocked(source), ["eager_renderer", "direct", "through_a_helper", "screenshot_over_the_channel"]);
+    assert_eq!(
+        unlocked(source),
+        ["eager_renderer", "direct", "through_a_helper", "screenshot_over_the_channel", "lock_only_around_the_shot", "lock_after_the_harness"]
+    );
 }
