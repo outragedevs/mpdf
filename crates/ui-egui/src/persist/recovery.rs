@@ -401,25 +401,33 @@ impl PdfCraftApp {
         }
         let mut written = Vec::new();
         for id in ids {
-            let Some(doc) = self.session.get(id).filter(|d| !d.dirty && !reopens_from_disk(d)) else { continue };
+            let Some(name) = self.session.get(id).filter(|d| !d.dirty && !reopens_from_disk(d)).map(|d| d.name.clone()) else { continue };
+            // Without Password-field values, as autosave writes; none when that copy can't be made.
+            let Some(snapshot) = self.session.restart_snapshot(id) else {
+                log::warn!("couldn't keep {name} for the restart: no copy without its password values");
+                if !failed.contains(&name) {
+                    failed.push(name);
+                }
+                continue;
+            };
             let key = self.recovery_keys.entry(id).or_insert_with(|| format!("{}-{}-{}", now_secs(), std::process::id(), id.0)).clone();
             let meta = RecoveryMeta {
                 key: key.clone(),
-                name: doc.name.clone(),
-                path: doc.path.clone(),
+                name: snapshot.name,
+                path: snapshot.path,
                 saved_at: now_secs(),
-                encrypted: doc.info.encrypted,
+                encrypted: snapshot.encrypted,
                 instance: store.instance(),
             };
-            match store.write(&meta, &doc.bytes) {
+            match store.write(&meta, &snapshot.bytes) {
                 Ok(()) => written.push(id),
                 Err(e) => {
-                    log::warn!("couldn't keep {} for the restart: {e}", doc.name);
+                    log::warn!("couldn't keep {name} for the restart: {e}");
                     // The PDF may be written without its metadata.
                     store.remove(&key);
                     self.recovery_keys.remove(&id);
-                    if !failed.contains(&doc.name) {
-                        failed.push(doc.name.clone());
+                    if !failed.contains(&name) {
+                        failed.push(name);
                     }
                 }
             }
@@ -806,6 +814,39 @@ mod restart_tests {
         assert!(why.contains("report.pdf"), "refused, naming the document: {why}");
         assert!(!store.dir().join("half.pdf").exists(), "no PDF without its metadata");
         assert!(!app.recovery_keys.contains_key(&id), "the key is let go");
+    }
+
+    /// A saved form whose file is gone keeps its typed password in the open document; the
+    /// restart's snapshot of it holds no Password-field value, as no file mPDF writes does.
+    #[test]
+    fn a_restart_snapshot_holds_no_password_value() {
+        let dir = TestDir::new();
+        let store = RecoveryStore::new(dir.path().join("recovery"));
+        let mut app = PdfCraftApp::new();
+        app.restart_store = Some(store.clone());
+        let xfa = pdfcraft_xfa::fixtures::shell(&pdfcraft_xfa::fixtures::fields_template(""));
+        app.open_bytes("form.pdf", None, xfa).unwrap();
+        let id = app.views[0].id;
+        let pin = app.session.get(id).unwrap().form.iter().find(|f| f.name.contains("pin")).unwrap().name.clone();
+        app.session
+            .apply(id, pdfcraft_engine::Edit::SetFieldValue { name: pin, value: pdfcraft_engine::FieldValue::Text("hunter2".into()) })
+            .unwrap();
+        // Saved to a file that is then deleted: clean, and the working bytes still hold the value.
+        let gone = dir.path().join("gone.pdf").to_string_lossy().into_owned();
+        let saved = app.session.save_bytes(id).unwrap();
+        app.session.mark_saved(id, saved, Some(gone)).unwrap();
+        assert!(!app.session.get(id).unwrap().dirty);
+        let leaks = |bytes: &[u8]| bytes.windows(7).any(|w| w == b"hunter2");
+        assert!(leaks(&app.session.get(id).unwrap().bytes), "the open document keeps the value");
+
+        let ctx = egui::Context::default();
+        crate::restart::request(&ctx, "test");
+        app.answer_restart(&ctx);
+
+        assert!(crate::restart::ready(&ctx).is_some());
+        let offered = store.list();
+        assert_eq!(offered.len(), 1, "the form whose file is gone is kept");
+        assert!(!leaks(&store.read(&offered[0].key).unwrap()), "no password value in the snapshot");
     }
 }
 

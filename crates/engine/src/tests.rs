@@ -3333,6 +3333,8 @@ fn xfa_password_field_values_are_not_saved_in_datasets_or_widgets() {
     assert!(!s.get(id).unwrap().dirty);
     for leak in ["hunter2", "secret1", "*******"] {
         assert!(!appears_in_pdf(&s.save_bytes(id).unwrap(), leak), "save after mark_saved leaked {leak}");
+        // A restart snapshots clean documents too (their file may be gone): without the value.
+        assert!(!appears_in_pdf(&s.restart_snapshot(id).unwrap().bytes, leak), "restart snapshot leaked {leak}");
     }
 
     // Undo past `mark_saved` and edit again: the datasets stream in the restored overlay is
