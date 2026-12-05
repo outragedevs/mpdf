@@ -12,7 +12,7 @@ use egui::{TextureId, TexturesDelta};
 
 use super::damage::{Damage, ScrollRegion, area, mix, present_bounds};
 use super::marks::{content_anchor, mark, mark_content, mesh_seed, texture_seed};
-use super::raster::{MeshJob, PixelRect, SUBPIXEL, Target, Texture, draw_mesh, pack};
+use super::raster::{MeshJob, PixelRect, SUBPIXEL, Target, Texture, blit_exact, draw_mesh, pack};
 use super::stats::Painted;
 
 /// What one frame draws.
@@ -172,12 +172,26 @@ impl Composer {
 
         // First pass: what does each tile of the window show?
         self.damage.begin(width, height, mix(u64::from(clear), u64::from(scale.to_bits())), frame.scroll);
-        // The buffer holds the region's content where the last frame drew it, and nothing here
-        // moves pixels: content that moved is drawn whole.
-        if self.damage.region_shift().is_some_and(|shift| shift != [0, 0]) {
-            self.damage.forget_region();
-        }
+        // The buffer holds the region's content where the last frame drew it. Content that
+        // scrolled is moved along with it, and only what scrolled in is drawn; content that moved
+        // farther than the region is big is drawn whole.
         let region = self.damage.region();
+        let mut moved = None;
+        let mut shifted = 0_u64;
+        if let (Some(shift), Some(region)) = (self.damage.region_shift(), region)
+            && shift != [0, 0]
+        {
+            // The offset grows as content scrolls up, so the pixels move the other way.
+            if let (Ok(dx), Ok(dy)) = (i32::try_from(shift[0].saturating_neg()), i32::try_from(shift[1].saturating_neg()))
+                && let Some((_, count)) = moves(region.rect, dx, dy)
+            {
+                shift_rows(target, width, region.rect, dx, dy);
+                shifted = u64::try_from(count).unwrap_or(u64::MAX);
+                moved = Some(region.rect);
+            } else {
+                self.damage.forget_region();
+            }
+        }
         let mut items: Vec<Item<'_>> = Vec::with_capacity(frame.primitives.len());
         for primitive in frame.primitives {
             let mesh = match &primitive.primitive {
@@ -217,20 +231,24 @@ impl Composer {
                 }
                 let Some(stored) = self.textures.get(&item.mesh.texture_id) else { continue };
                 let clip = item.clip.intersect(*rect);
+                let job = MeshJob { mesh: item.mesh, texture: &stored.texture, clip, scale, local: None };
                 match (item.anchor, region) {
-                    (Some(anchor), Some(region)) => {
-                        draw_content(&mut target, &MeshJob { mesh: item.mesh, texture: &stored.texture, clip, scale, local: None }, region, anchor)
+                    (Some(anchor), Some(region)) => draw_content(&mut target, &job, region, anchor),
+                    _ => {
+                        if !blit_exact(&mut target, &job, [0, 0]) {
+                            draw_mesh(&mut target, &job);
+                        }
                     }
-                    _ => draw_mesh(&mut target, &MeshJob { mesh: item.mesh, texture: &stored.texture, clip, scale, local: None }),
                 }
             }
         }
 
-        // One rectangle, or nothing: the window then keeps its picture.
+        // One rectangle, or nothing: the window then keeps its picture. Pixels that moved are shown
+        // where they are now.
         self.taken = self.exposed.take();
-        let present = present_bounds(&redrawn, self.taken, window);
+        let present = present_bounds(&redrawn, [self.taken, moved].into_iter().flatten().reduce(PixelRect::union), window);
         self.invalidated = false;
-        Composed { painted: Painted { pixels, presented: present.map_or(0, area), shifted: 0 }, redrawn, present }
+        Composed { painted: Painted { pixels, presented: present.map_or(0, area), shifted }, redrawn, present }
     }
 
     fn set_textures(&mut self, delta: &TexturesDelta) {
@@ -267,7 +285,55 @@ fn draw_content(target: &mut Target<'_>, job: &MeshJob<'_>, region: ScrollRegion
     let local = [dx.saturating_sub(anchor[0]).saturating_mul(SUBPIXEL), dy.saturating_sub(anchor[1]).saturating_mul(SUBPIXEL)];
     let clip =
         PixelRect::new(job.clip.x0.saturating_sub(x), job.clip.y0.saturating_sub(y), job.clip.x1.saturating_sub(x), job.clip.y1.saturating_sub(y));
-    draw_mesh(&mut target.at([x, y]), &MeshJob { clip, local: Some(local), ..*job });
+    let job = MeshJob { clip, local: Some(local), ..*job };
+    if !blit_exact(target, &job, [x, y]) {
+        draw_mesh(&mut target.at([x, y]), &job);
+    }
+}
+
+/// Moves the pixels of `rect`, in `target` of `width` pixels a row, by `dx` across and `dy` down
+/// (negative is left and up), as the content of a scroll region moves when it scrolls. What would
+/// move out of `rect` is dropped, and what the move leaves behind keeps its old pixels, to be drawn
+/// again. A move as far as `rect` is wide or tall, or a `rect` not inside the buffer, moves
+/// nothing: the region is then drawn whole.
+pub(crate) fn shift_rows(target: &mut [u32], width: usize, rect: PixelRect, dx: i32, dy: i32) {
+    let Some(([across, down], _)) = moves(rect, dx, dy) else { return };
+    let Some(height) = target.len().checked_div(width).filter(|height| width.checked_mul(*height) == Some(target.len())) else { return };
+    let (Ok(x0), Ok(y0), Ok(x1), Ok(y1)) = (usize::try_from(rect.x0), usize::try_from(rect.y0), usize::try_from(rect.x1), usize::try_from(rect.y1))
+    else {
+        return;
+    };
+    if x1 > width || y1 > height {
+        return;
+    }
+    // Where each row's moved part starts, before and after.
+    let (from_x, to_x) = if dx >= 0 { (x0, x0 + across) } else { (x0 + across, x0) };
+    let (len, rows) = ((x1 - x0) - across, (y1 - y0) - down);
+    for i in 0..rows {
+        // Moving down, the rows below are written first, so none is overwritten before it moves.
+        let i = if dy > 0 { rows - 1 - i } else { i };
+        let (from_y, to_y) = if dy >= 0 { (y0 + i, y0 + i + down) } else { (y0 + down + i, y0 + i) };
+        let at = |y: usize, x: usize| y.checked_mul(width)?.checked_add(x);
+        let (Some(from), Some(to)) = (at(from_y, from_x), at(to_y, to_x)) else { return };
+        let fits = |start: usize| start.checked_add(len).is_some_and(|end| end <= target.len());
+        if fits(from) && fits(to) {
+            target.copy_within(from..from + len, to);
+        }
+    }
+}
+
+/// How far (`dx`, `dy`) moves the pixels of `rect`, as whole pixels across and down, and how many
+/// pixels stay inside it: `None` when nothing moves, or nothing of `rect` stays in it.
+fn moves(rect: PixelRect, dx: i32, dy: i32) -> Option<([usize; 2], usize)> {
+    if rect.is_empty() || (dx == 0 && dy == 0) {
+        return None;
+    }
+    let (width, height) = (usize::try_from(rect.x1.abs_diff(rect.x0)).ok()?, usize::try_from(rect.y1.abs_diff(rect.y0)).ok()?);
+    let (across, down) = (usize::try_from(dx.unsigned_abs()).ok()?, usize::try_from(dy.unsigned_abs()).ok()?);
+    if across >= width || down >= height {
+        return None;
+    }
+    Some(([across, down], (width - across).checked_mul(height - down)?))
 }
 
 /// The opaque picture in `target`, `size` (width, height) pixels in rows, as egui's image: what a

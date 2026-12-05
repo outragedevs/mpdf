@@ -51,9 +51,15 @@ struct Frame {
 
 impl Run {
     fn new(reduced_effects: bool) -> Self {
+        Self::wide(reduced_effects, false)
+    }
+
+    /// The window of [`new`](Self::new), its list several windows wide when `wide`.
+    fn wide(reduced_effects: bool, wide: bool) -> Self {
         let mut scene = Scene::new(320, 200);
         scene.focused = true;
         scene.reduced_effects = reduced_effects;
+        scene.wide = wide;
         Self::of(scene)
     }
 
@@ -164,8 +170,13 @@ fn check(steps: &[Step], reduced_effects: bool) -> Result<Vec<Option<Composed>>,
     check_run(Run::new(reduced_effects), steps)
 }
 
+/// [`check`] on a window whose list is several windows wide when `wide`.
+fn check_wide(steps: &[Step], reduced_effects: bool, wide: bool) -> Result<Vec<Option<Composed>>, String> {
+    check_run(Run::wide(reduced_effects, wide), steps)
+}
+
 fn check_run(mut run: Run, steps: &[Step]) -> Result<Vec<Option<Composed>>, String> {
-    let reduced_effects = run.scene.reduced_effects;
+    let (reduced_effects, wide) = (run.scene.reduced_effects, run.scene.wide);
     let mut composed = Vec::new();
     for (at, step) in steps.iter().enumerate() {
         let Some(frame) = run.step(step) else {
@@ -174,13 +185,13 @@ fn check_run(mut run: Run, steps: &[Step]) -> Result<Vec<Option<Composed>>, Stri
         };
         if let Some(diff) = first_difference(&frame.buffer, &frame.full, frame.width) {
             return Err(format!(
-                "buffer after step {at} {step:?} (reduced effects {reduced_effects}): (x, y, got, want) {diff:x?}, {:?}",
+                "buffer after step {at} {step:?} (reduced effects {reduced_effects}, wide {wide}): (x, y, got, want) {diff:x?}, {:?}",
                 frame.composed
             ));
         }
         if let Some(diff) = first_difference(&frame.screen, &frame.full, frame.width) {
             return Err(format!(
-                "screen after step {at} {step:?} (reduced effects {reduced_effects}): (x, y, got, want) {diff:x?}, {:?}",
+                "screen after step {at} {step:?} (reduced effects {reduced_effects}, wide {wide}): (x, y, got, want) {diff:x?}, {:?}",
                 frame.composed
             ));
         }
@@ -200,6 +211,7 @@ fn step() -> impl Strategy<Value = Step> {
         1 => prop::sample::select(vec![1.0_f32, 1.25, 1.5, 2.0]).prop_map(Step::Scale),
         2 => (-60.0_f32..60.0).prop_map(Step::Scroll),
         4 => prop_oneof![3 => -8.0_f32..8.0, 1 => -300.0_f32..300.0].prop_map(Step::ScrollShifted),
+        3 => prop_oneof![3 => -8.0_f32..8.0, 1 => -400.0_f32..400.0].prop_map(Step::ScrollShiftedAcross),
         1 => Just(Step::ToggleMenu),
         2 => (0.0_f32..400.0, 0.0_f32..300.0).prop_map(|(x, y)| Step::Hover(x, y)),
         1 => Just(Step::HoverButton),
@@ -214,9 +226,9 @@ fn step() -> impl Strategy<Value = Step> {
 proptest! {
     #![proptest_config(ProptestConfig { cases: 256, ..ProptestConfig::default() })] // PROPTEST_CASES raises it
     #[test]
-    fn an_incrementally_built_frame_is_the_full_repaint_bit_for_bit(steps in vec(step(), 1..40)) {
+    fn an_incrementally_built_frame_is_the_full_repaint_bit_for_bit(steps in vec(step(), 1..40), wide in any::<bool>()) {
         for reduced_effects in [true, false] {
-            if let Err(message) = check(&steps, reduced_effects) {
+            if let Err(message) = check_wide(&steps, reduced_effects, wide) {
                 prop_assert!(false, "{}", message);
             }
         }
@@ -347,7 +359,7 @@ fn the_tall_scene_publishes_its_list_as_a_scroll_region() {
 
 #[test]
 fn an_overlay_over_scrolling_pages_is_not_dragged_along() {
-    use Step::{HoverButton, Nothing, ScrollShifted, Tick};
+    use Step::{HoverButton, Nothing, ScrollShifted, ScrollShiftedAcross, Tick, ToggleMenu};
     // The tooltip shows below the button, over the list; then the list scrolls under it.
     let mut scene = tall_scene();
     scene.list_height = 1000.0;
@@ -359,12 +371,70 @@ fn an_overlay_over_scrolling_pages_is_not_dragged_along() {
         let Some(frame) = frame else { panic!("the window has pixels") };
         assert!(!frame.redrawn.is_empty(), "the list moved at step {at}");
     }
+    // A menu in the middle of the list, away from its edges, while the list scrolls under it
+    // down, up and across.
+    for wide in [false, true] {
+        let mut scene = if wide { wide_scene() } else { tall_scene() };
+        scene.menu_at = egui::pos2(60.0, 300.0);
+        let steps = [
+            Nothing,
+            ToggleMenu,
+            Nothing,
+            ScrollShifted(-10.0),
+            ScrollShifted(-25.0),
+            ScrollShifted(17.0),
+            ScrollShiftedAcross(-12.0),
+            ScrollShiftedAcross(5.0),
+        ];
+        check_run(Run::of(scene), &steps).unwrap_or_else(|message| panic!("{message}"));
+    }
 }
 
 #[test]
-#[ignore = "needs the row shift"]
 fn a_pure_scroll_redraws_only_the_strip_that_scrolled_in() {
     use Step::{Nothing, ScrollShifted};
     let c = run_steps(&[Nothing, ScrollShifted(-40.0)]);
     assert!(c.last.painted.pixels <= (40 + 2 * TILE as u64) * u64::from(c.width), "{:?}", c.last.painted); // strip plus tile rounding
+    assert!(c.last.painted.shifted > 0, "{:?}", c.last.painted);
+}
+
+/// [`tall_scene`], wider, with a list several windows wide, which scrolls across too.
+fn wide_scene() -> Scene {
+    let mut scene = tall_scene();
+    scene.size.0 = 800;
+    scene.wide = true;
+    scene
+}
+
+#[test]
+fn the_wide_scene_scrolls_across_and_publishes_it() {
+    let mut scene = wide_scene();
+    let mut frame = scene.run(Vec::new());
+    frame.textures.clear();
+    let Some(region) = frame.scroll else { panic!("the list is published") };
+    let Some(mut next) = scene.step(&Step::ScrollShiftedAcross(-50.0)) else { panic!("the window has pixels") };
+    next.textures.clear();
+    let Some(moved) = next.scroll else { panic!("still published") };
+    assert_eq!(moved.rect, region.rect);
+    assert_eq!((moved.offset[0] - region.offset[0], moved.offset[1] - region.offset[1]), (50, 0), "the content moved left by 50 pixels");
+}
+
+#[test]
+fn a_sideways_scroll_redraws_only_the_strip_that_scrolled_in() {
+    use Step::{Nothing, ScrollShifted, ScrollShiftedAcross};
+    let mut scene = wide_scene();
+    let (width, height) = scene.size;
+    let mut first = scene.run(Vec::new());
+    first.textures.clear();
+    let Some(region) = first.scroll else { panic!("the list is published") };
+    let steps = [Nothing, ScrollShiftedAcross(-50.0), ScrollShiftedAcross(30.0), ScrollShifted(-20.0), ScrollShiftedAcross(-7.0)];
+    let composed = check_run(Run::of(wide_scene()), &steps).unwrap_or_else(|message| panic!("{message}"));
+    let Some(Some(across)) = composed.get(1) else { panic!("the window has pixels") };
+    let region_height = u64::from(region.rect.y1.abs_diff(region.rect.y0));
+    // The strip, a tile of rounding, the tiles at the far edge whose glyphs egui culls, and the
+    // row of tiles under the scroll bar, which floats over the list.
+    let bound = (50 + 3 * TILE as u64) * region_height + TILE as u64 * u64::from(width);
+    assert!(across.painted.pixels <= bound, "{across:?}");
+    assert!(bound < u64::from(width) * u64::from(height) / 2, "the bound is well below the window");
+    assert!(across.painted.shifted > 0, "{:?}", across.painted);
 }

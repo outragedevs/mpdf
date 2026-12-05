@@ -25,6 +25,10 @@ pub(crate) mod scene {
         /// scrolling down), and from now on every frame publishes the list's scroll region and
         /// offset, as the page view does for the CPU painter.
         ScrollShifted(f32),
+        /// The list's content moved this many points across the screen (left when negative, as
+        /// when scrolling right), and from now on every frame publishes the list's scroll region.
+        /// Only a [`Scene::wide`] list scrolls across.
+        ScrollShiftedAcross(f32),
         /// The menu opens, or closes.
         ToggleMenu,
         /// The pointer moved here, in points.
@@ -91,10 +95,14 @@ pub(crate) mod scene {
         /// Seconds on the scene's clock.
         pub time: f64,
         pub text: String,
-        /// Points the list is scrolled down by.
+        /// Points the list is scrolled down by, and right by.
         pub scroll: f32,
-        /// Whether the menu is open.
+        pub scroll_x: f32,
+        /// The list's lines are several windows wide, and it scrolls across as well as down.
+        pub wide: bool,
+        /// Whether the menu is open, and where, in points.
         pub menu: bool,
+        pub menu_at: egui::Pos2,
         /// Whether the text field holds the keyboard focus (its caret shows, and blinks).
         pub focused: bool,
         /// Reduced visual effects: no animations, and a caret that does not blink.
@@ -122,7 +130,10 @@ pub(crate) mod scene {
                 time: 0.0,
                 text: String::from("mPDF"),
                 scroll: 0.0,
+                scroll_x: 0.0,
+                wide: false,
                 menu: false,
+                menu_at: egui::pos2(40.0, 20.0),
                 focused: false,
                 reduced_effects: false,
                 button: None,
@@ -147,6 +158,10 @@ pub(crate) mod scene {
                 }
                 Step::ScrollShifted(by) => {
                     self.scroll = (self.scroll - by).clamp(0.0, MAX_SCROLL);
+                    self.publishing = true;
+                }
+                Step::ScrollShiftedAcross(by) => {
+                    self.scroll_x = (self.scroll_x - by).clamp(0.0, MAX_SCROLL);
                     self.publishing = true;
                 }
                 Step::ToggleMenu => self.menu = !self.menu,
@@ -202,7 +217,8 @@ pub(crate) mod scene {
                 self.ctx.load_texture("scene image", pixels, egui::TextureOptions::NEAREST)
             });
             let image_id = image.id();
-            let (text, scroll, menu, focused) = (&mut self.text, self.scroll, self.menu, self.focused);
+            let (text, scroll, scroll_x, wide, menu, focused) = (&mut self.text, self.scroll, self.scroll_x, self.wide, self.menu, self.focused);
+            let menu_at = self.menu_at;
             let (list_height, lines) = (self.list_height, self.lines);
             let mut button = None;
             // Where the list is on screen and where its content was placed, in points.
@@ -220,25 +236,28 @@ pub(crate) mod scene {
                 }
                 button = Some(ui.button("Open").on_hover_text("Opens a document").rect);
                 let mut content_origin = None;
-                let out = egui::ScrollArea::vertical().max_height(list_height).vertical_scroll_offset(scroll).show_viewport(ui, |ui, _| {
+                let area = if wide { egui::ScrollArea::both().horizontal_scroll_offset(scroll_x) } else { egui::ScrollArea::vertical() };
+                let out = area.max_height(list_height).vertical_scroll_offset(scroll).show_viewport(ui, |ui, _| {
                     content_origin = Some(ui.max_rect().min);
                     for line in 0..lines {
-                        ui.label(format!("Line {line} of the list"));
+                        if wide {
+                            // Never wrapped, so the line is as wide as its words.
+                            ui.add(egui::Label::new(format!("Line {line} of the list, {}", "and it goes on to the right, ".repeat(12))).extend());
+                        } else {
+                            ui.label(format!("Line {line} of the list"));
+                        }
                     }
                 });
                 list = content_origin.map(|origin| (out.inner_rect.intersect(ui.clip_rect()), origin));
                 if menu {
-                    egui::Area::new(egui::Id::unique("scene menu")).order(egui::Order::Foreground).fixed_pos(egui::pos2(40.0, 20.0)).show(
-                        ui.ctx(),
-                        |ui| {
-                            egui::Frame::menu(ui.style()).show(ui, |ui| {
-                                let _ = ui.button("Save");
-                                let _ = ui.button("Print");
-                                ui.separator();
-                                let _ = ui.button("Close");
-                            });
-                        },
-                    );
+                    egui::Area::new(egui::Id::unique("scene menu")).order(egui::Order::Foreground).fixed_pos(menu_at).show(ui.ctx(), |ui| {
+                        egui::Frame::menu(ui.style()).show(ui, |ui| {
+                            let _ = ui.button("Save");
+                            let _ = ui.button("Print");
+                            ui.separator();
+                            let _ = ui.button("Close");
+                        });
+                    });
                 }
             });
             self.button = button;
@@ -416,4 +435,64 @@ fn a_screenshot_is_the_opaque_picture_or_empty() {
     assert_eq!(image.pixels, vec![egui::Color32::from_rgb(0x11, 0x22, 0x33), egui::Color32::from_rgb(0x44, 0x55, 0x66)]);
     assert_eq!(super::to_color_image(&[0; 3], (2, 2)).size, [0, 0]);
     assert_eq!(super::to_color_image(&[], (usize::MAX, 2)).size, [0, 0]);
+}
+
+/// `rect` of a `width`-wide buffer of numbered pixels, moved by (`dx`, `dy`) as `shift_rows` should:
+/// a pixel whose source was inside the region takes it, anything else keeps what it held.
+fn shifted_by_hand(before: &[u32], width: usize, rect: PixelRect, dx: i32, dy: i32) -> Vec<u32> {
+    let mut after = before.to_vec();
+    for y in rect.y0..rect.y1 {
+        for x in rect.x0..rect.x1 {
+            let (sx, sy) = (x - dx, y - dy);
+            if (rect.x0..rect.x1).contains(&sx) && (rect.y0..rect.y1).contains(&sy) {
+                after[y as usize * width + x as usize] = before[sy as usize * width + sx as usize];
+            }
+        }
+    }
+    after
+}
+
+#[test]
+fn rows_move_by_the_scroll_and_nothing_outside_the_region_changes() {
+    let (width, height) = (8_usize, 6_usize);
+    let before: Vec<u32> = (0..(width * height) as u32).collect();
+    for (rect, dx, dy) in [
+        (PixelRect::new(0, 1, 8, 5), 0, -2),
+        (PixelRect::new(0, 1, 8, 5), 0, 2),
+        (PixelRect::new(0, 1, 8, 5), 1, 0),
+        (PixelRect::new(2, 1, 7, 5), 1, -2),
+        (PixelRect::new(2, 1, 7, 5), -3, 1),
+        (PixelRect::new(1, 0, 8, 6), -1, 5),
+    ] {
+        let mut buffer = before.clone();
+        super::shift_rows(&mut buffer, width, rect, dx, dy);
+        assert_eq!(buffer, shifted_by_hand(&before, width, rect, dx, dy), "{rect:?} by ({dx}, {dy})");
+    }
+}
+
+#[test]
+fn a_shift_larger_than_the_region_moves_nothing() {
+    let (width, height) = (8_usize, 6_usize);
+    let before: Vec<u32> = (0..(width * height) as u32).collect();
+    let rect = PixelRect::new(2, 1, 7, 5);
+    for (dx, dy) in [(0, 4), (0, -4), (5, 0), (-5, 1), (i32::MIN, 0), (0, i32::MIN), (i32::MAX, i32::MAX), (0, 0)] {
+        let mut buffer = before.clone();
+        super::shift_rows(&mut buffer, width, rect, dx, dy);
+        assert_eq!(buffer, before, "by ({dx}, {dy})");
+    }
+    // Regions that aren't inside the buffer, and buffers that aren't `width` wide: nothing moves.
+    for (rect, width) in [
+        (PixelRect::new(-1, 1, 7, 5), 8),
+        (PixelRect::new(2, 1, 9, 5), 8),
+        (PixelRect::new(2, 1, 7, 7), 8),
+        (PixelRect::new(i32::MIN, i32::MIN, i32::MAX, i32::MAX), 8),
+        (PixelRect::new(5, 1, 2, 5), 8),
+        (PixelRect::new(2, 1, 7, 5), 0),
+        (PixelRect::new(2, 1, 7, 5), 7),
+        (PixelRect::new(2, 1, 7, 5), usize::MAX),
+    ] {
+        let mut buffer = before.clone();
+        super::shift_rows(&mut buffer, width, rect, 1, 1);
+        assert_eq!(buffer, before, "{rect:?} in a buffer {width} wide");
+    }
 }

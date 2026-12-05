@@ -487,6 +487,59 @@ fn draw_quad(target: &mut Target<'_>, job: &MeshJob<'_>, quad: &Quad) {
     }
 }
 
+/// How far from whole numbers, in pixels and texels, a page tile may be and still be copied by
+/// [`blit_exact`].
+const EXACT: f32 = 1.0 / 1024.0;
+
+/// Draws `job`'s mesh, with the drawing's (0, 0) at `origin` of `target` (as [`Target::at`]), by
+/// copying its texture's rows straight into the target, when that is what [`draw_mesh`] would draw
+/// anyway: one rectangle (four vertices, six indices), axis-aligned, untinted, at whole pixels,
+/// its texture at its own size and inside the texture. That is a page tile. Says whether it did;
+/// otherwise nothing is touched, and the mesh is for [`draw_mesh`].
+pub(crate) fn blit_exact(target: &mut Target<'_>, job: &MeshJob<'_>, origin: [i32; 2]) -> bool {
+    let mesh = job.mesh;
+    if mesh.vertices.len() != 4 || mesh.indices.len() != 6 || !job.scale.is_finite() || job.scale <= 0.0 {
+        return false;
+    }
+    let Some(quad) = quad_of(mesh, &mesh.indices) else { return false };
+    if pack(quad.color) != WHITE {
+        return false;
+    }
+    let ((x0, y0), (x1, y1)) = (job.point(quad.min), job.point(quad.max));
+    let texture = job.texture;
+    let (width, height) = (texture.width() as f32, texture.height() as f32);
+    let (u0, v0, u1, v1) = (quad.uv_min.x * width, quad.uv_min.y * height, quad.uv_max.x * width, quad.uv_max.y * height);
+    // Whole numbers within `EXACT`, and none beyond what is ever drawn (`NaN` is none).
+    let whole = |v: f32| v.abs() <= MAX_COORD && (v - v.round()).abs() < EXACT;
+    let exact = [x0, y0, x1, y1, u0, v0].into_iter().all(whole)
+        && ((u1 - u0) - (x1 - x0)).abs() < EXACT
+        && ((v1 - v0) - (y1 - y0)).abs() < EXACT
+        && x1 > x0
+        && y1 > y0;
+    if !exact {
+        return false;
+    }
+    // Whole numbers no larger than `MAX_COORD`, so the conversions are exact.
+    let (px0, py0, px1, py1) = (x0.round() as i32, y0.round() as i32, x1.round() as i32, y1.round() as i32);
+    let (tx0, ty0) = (u0.round() as i64, v0.round() as i64);
+    let (Ok(texture_width), Ok(texture_height)) = (i64::try_from(texture.width()), i64::try_from(texture.height())) else { return false };
+    // Texels past the texture's edge are wrapped or clamped by sampling: not a copy.
+    if tx0 < 0 || ty0 < 0 || tx0 + i64::from(px1 - px0) > texture_width || ty0 + i64::from(py1 - py0) > texture_height {
+        return false;
+    }
+    let mut target = target.at(origin);
+    let cover = PixelRect::new(px0, py0, px1, py1).intersect(job.clip).intersect(target.bounds());
+    // From pixel to texel.
+    let (shift_x, shift_y) = (tx0 - i64::from(px0), ty0 - i64::from(py0));
+    for y in cover.y0..cover.y1 {
+        let texels = texture.row(i64::from(y) + shift_y, i64::from(cover.x0) + shift_x, i64::from(cover.x1) + shift_x);
+        if let (Some(texels), Some(row)) = (texels, target.row(y, cover.x0, cover.x1)) {
+            copy_row(row, texels, WHITE, texture.opaque);
+        }
+    }
+    true
+}
+
 /// One colour over a row.
 fn fill_row(row: &mut [u32], color: u32) {
     if color >> 24 == 255 {

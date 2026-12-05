@@ -416,3 +416,113 @@ fn a_mesh_cut_by_the_clip_draws_the_same_pixels_past_the_cut() {
         assert!(differing.is_empty(), "{name}: cuts (column, or 10000 + row) that change pixels past them: {differing:?}");
     }
 }
+
+/// A page tile: an opaque texture over a rectangle of its own size, at whole pixels.
+fn page_quad(at: (f32, f32), texture: &Texture) -> Mesh {
+    let (w, h) = (texture.width() as f32, texture.height() as f32);
+    textured(Rect::from_min_size(pos2(at.0, at.1), egui::vec2(w, h)), WHOLE, Color32::WHITE)
+}
+
+#[test]
+fn an_exact_page_quad_is_copied_and_matches_the_sampled_path() {
+    let texture = numbered(5, 4, TextureOptions::LINEAR);
+    let see_through = Texture::new(
+        &egui::ColorImage::new([3, 2], (0..6).map(|i| Color32::from_rgba_premultiplied(i * 20, 0, 0, i * 40)).collect()),
+        TextureOptions::NEAREST,
+    );
+    let clips = [PixelRect::new(0, 0, 12, 10), PixelRect::new(4, 3, 7, 9), PixelRect::new(-5, -5, 50, 50)];
+    for (texture, at) in [(&texture, (2.0, 3.0)), (&texture, (-2.0, 7.0)), (&see_through, (6.0, 1.0))] {
+        let mesh = page_quad(at, texture);
+        for clip in clips {
+            let mut sampled = Canvas::new(12, 10);
+            sampled.draw(&mesh, texture, clip, 1.0);
+            let mut copied = Canvas::new(12, 10);
+            let blitted = blit_exact(
+                &mut Target { pixels: &mut copied.pixels, width: 12, height: 10, origin: [0, 0] },
+                &MeshJob { mesh: &mesh, texture, clip, scale: 1.0, local: None },
+                [0, 0],
+            );
+            assert!(blitted, "a page tile at {at:?} is copied");
+            assert_eq!(copied.pixels, sampled.pixels, "at {at:?} within {clip:?}");
+        }
+    }
+    // In content coordinates, moved by `local` and drawn at another origin.
+    let mesh = page_quad((2.0, 3.0), &texture);
+    let local = Some([-SUBPIXEL, 2 * SUBPIXEL]);
+    let mut sampled = Canvas::new(12, 10);
+    draw_mesh(
+        &mut Target { pixels: &mut sampled.pixels, width: 12, height: 10, origin: [3, -1] },
+        &MeshJob { mesh: &mesh, texture: &texture, clip: PixelRect::new(-3, 1, 9, 11), scale: 1.0, local },
+    );
+    let mut copied = Canvas::new(12, 10);
+    assert!(blit_exact(
+        &mut Target { pixels: &mut copied.pixels, width: 12, height: 10, origin: [0, 0] },
+        &MeshJob { mesh: &mesh, texture: &texture, clip: PixelRect::new(-3, 1, 9, 11), scale: 1.0, local },
+        [3, -1],
+    ));
+    assert_eq!(copied.pixels, sampled.pixels, "in content coordinates");
+    assert_ne!(copied.touched(), Vec::new());
+}
+
+#[test]
+fn a_scaled_or_tinted_quad_is_not_copied() {
+    let texture = numbered(5, 4, TextureOptions::LINEAR);
+    let at = |mesh: &Mesh, scale: f32| {
+        let mut canvas = Canvas::new(12, 10);
+        let all = canvas.all();
+        let copied = blit_exact(
+            &mut Target { pixels: &mut canvas.pixels, width: 12, height: 10, origin: [0, 0] },
+            &MeshJob { mesh, texture: &texture, clip: all, scale, local: None },
+            [0, 0],
+        );
+        (copied, canvas.touched().is_empty())
+    };
+    let size = egui::vec2(5.0, 4.0);
+    let cases = [
+        ("scaled by the pixels per point", textured(Rect::from_min_size(pos2(1.0, 1.0), size), WHOLE, Color32::WHITE), 1.25),
+        ("enlarged", textured(Rect::from_min_size(pos2(1.0, 1.0), egui::vec2(6.0, 4.0)), WHOLE, Color32::WHITE), 1.0),
+        ("off by a 512th of a texel", textured(Rect::from_min_size(pos2(1.0, 1.0), size + egui::vec2(1.0 / 512.0, 0.0)), WHOLE, Color32::WHITE), 1.0),
+        ("between pixels", textured(Rect::from_min_size(pos2(1.5, 1.0), size), WHOLE, Color32::WHITE), 1.0),
+        ("tinted", textured(Rect::from_min_size(pos2(1.0, 1.0), size), WHOLE, Color32::from_rgb(200, 255, 255)), 1.0),
+        (
+            "part of the texture past its edge",
+            textured(Rect::from_min_size(pos2(1.0, 1.0), size), Rect::from_min_max(pos2(0.2, 0.0), pos2(1.2, 1.0)), Color32::WHITE),
+            1.0,
+        ),
+        (
+            "not a rectangle",
+            {
+                let mut mesh = textured(Rect::from_min_size(pos2(1.0, 1.0), size), WHOLE, Color32::WHITE);
+                mesh.vertices[1].pos.x += 0.5;
+                mesh
+            },
+            1.0,
+        ),
+        (
+            "two rectangles",
+            {
+                let mut mesh = textured(Rect::from_min_size(pos2(1.0, 1.0), size), WHOLE, Color32::WHITE);
+                mesh.add_rect_with_uv(Rect::from_min_size(pos2(6.0, 1.0), size), WHOLE, Color32::WHITE);
+                mesh
+            },
+            1.0,
+        ),
+        ("NaN", textured(Rect::from_min_size(pos2(f32::NAN, 1.0), size), WHOLE, Color32::WHITE), 1.0),
+        ("a nonsense scale", textured(Rect::from_min_size(pos2(1.0, 1.0), size), WHOLE, Color32::WHITE), f32::INFINITY),
+    ];
+    for (name, mesh, scale) in cases {
+        assert_eq!(at(&mesh, scale), (false, true), "{name}: not copied, and nothing drawn");
+    }
+    // Far outside the buffer, or at an origin past what an i32 holds: copied as nothing, no panic.
+    let mesh = page_quad((1.0e6, -1.0e6), &texture);
+    let mut canvas = Canvas::new(12, 10);
+    let all = canvas.all();
+    for origin in [[0, 0], [i32::MAX, i32::MIN], [i32::MIN, i32::MAX]] {
+        blit_exact(
+            &mut Target { pixels: &mut canvas.pixels, width: 12, height: 10, origin: [0, 0] },
+            &MeshJob { mesh: &mesh, texture: &texture, clip: all, scale: 1.0, local: None },
+            origin,
+        );
+    }
+    assert!(canvas.touched().is_empty());
+}
