@@ -156,6 +156,16 @@ pub(crate) fn drawn_frame(painted: Result<bool, String>, close: bool) -> Result<
     }
 }
 
+/// The input for a pass: `pending`, what earlier logic-only passes couldn't hand to egui, then
+/// `fresh`, what arrived since. Only `fresh` goes through `hook` (the app's `raw_input_hook`):
+/// `pending` went through it in the pass that kept it, and the hook changes events (it scales
+/// Ctrl+wheel zooming), so running it twice would apply that twice.
+pub(crate) fn pass_input(mut pending: egui::RawInput, mut fresh: egui::RawInput, hook: impl FnOnce(&mut egui::RawInput)) -> egui::RawInput {
+    hook(&mut fresh);
+    pending.append(fresh);
+    pending
+}
+
 /// What a failed present leads to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Recovery {
@@ -275,6 +285,34 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::*;
+
+    #[test]
+    fn input_kept_from_a_logic_pass_goes_through_the_hook_once() {
+        let wheel = |y: f32| egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(0.0, y),
+            modifiers: egui::Modifiers::COMMAND,
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
+        };
+        // A hook that doubles each wheel step, as a scroll speed setting would.
+        let double = |raw: &mut egui::RawInput| {
+            for event in &mut raw.events {
+                if let egui::Event::MouseWheel { delta, .. } = event {
+                    *delta *= 2.0;
+                }
+            }
+        };
+        // The first logic-only pass: its input went through the hook and is kept.
+        let mut kept = egui::RawInput { events: vec![wheel(1.0)], ..Default::default() };
+        double(&mut kept);
+        let fresh = egui::RawInput { events: vec![wheel(1.0)], time: Some(2.0), ..Default::default() };
+        let input = pass_input(kept, fresh, double);
+        let steps: Vec<f32> =
+            input.events.iter().filter_map(|e| if let egui::Event::MouseWheel { delta, .. } = e { Some(delta.y) } else { None }).collect();
+        assert_eq!(steps, [2.0, 2.0], "each step doubled once, the kept one too");
+        assert_eq!(input.time, Some(2.0), "the latest time");
+    }
 
     #[test]
     fn a_failed_paint_never_stands_in_the_way_of_a_close() {

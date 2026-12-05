@@ -72,7 +72,7 @@ use super::compose::FrameInput;
 use super::fault::Fault;
 use super::loop_rules::{
     OwedFrame, PaintAnswer, RESTART_POLL, RESTART_WAIT, Recovery, RestartWait, SessionWatch, answer_paint, drawn_frame, next_wake,
-    on_present_failure, paced_interval, restart_retry_after, restart_wait, retry_after, saves_geometry, waits_for_retry,
+    on_present_failure, paced_interval, pass_input, restart_retry_after, restart_wait, retry_after, saves_geometry, waits_for_retry,
 };
 use super::pacing::{HIDDEN_INTERVAL, earliest_frame, needs_paint, wake_at};
 use super::painter::Painter;
@@ -917,16 +917,15 @@ impl<'a> Running<'a> {
     }
 
     /// The input for a pass: what egui-winit collected, after what earlier logic-only passes
-    /// couldn't hand to egui.
+    /// couldn't hand to egui ([`pass_input`]).
     fn take_input(&mut self) -> egui::RawInput {
         let mut fresh = self.state.take_egui_input(&self.window);
         fresh.viewports = std::iter::once((ViewportId::ROOT, self.info.clone())).collect();
-        let mut input = std::mem::take(&mut self.pending_input);
-        input.append(fresh);
-        input.time = Some(self.beginning.elapsed().as_secs_f64());
-        // The app's frame cap and diagnostics, as on eframe's path.
-        self.app.raw_input_hook(&self.ctx, &mut input);
-        input
+        fresh.time = Some(self.beginning.elapsed().as_secs_f64());
+        // The app's frame cap and diagnostics, as on eframe's path, on the new input alone: the
+        // kept input went through the hook in the pass that kept it.
+        let (app, ctx) = (&mut self.app, &self.ctx);
+        pass_input(std::mem::take(&mut self.pending_input), fresh, |input| app.raw_input_hook(ctx, input))
     }
 
     /// Runs one pass and paints it. `logic_only` runs the app's logic without its interface.
