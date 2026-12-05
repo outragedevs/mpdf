@@ -1,3 +1,60 @@
+#[test]
+fn the_cpu_path_is_chosen_in_a_remote_session_without_a_graphics_adapter() {
+    use super::machine::Machine;
+    use super::{RendererChoice::*, draws_in_software};
+    let m = |remote, glass, hw| Machine { remote, glass_remote: glass, hardware_adapter: hw };
+    assert!(draws_in_software(Auto, &m(true, None, Some(false))));
+    assert!(draws_in_software(Auto, &m(false, Some(true), Some(false))));
+    assert!(!draws_in_software(Auto, &m(true, None, Some(true))));
+    assert!(!draws_in_software(Auto, &m(false, Some(false), Some(false))));
+    assert!(draws_in_software(Software, &m(false, None, Some(true))));
+    assert!(!draws_in_software(Wgpu, &m(true, None, Some(false))));
+    assert!(!draws_in_software(Gl, &m(true, None, Some(false))));
+}
+
+#[test]
+fn an_unknown_machine_keeps_wgpu() {
+    use super::machine::Machine;
+    use super::{RendererChoice, draws_in_software};
+    assert!(!draws_in_software(RendererChoice::Auto, &Machine { remote: true, glass_remote: None, hardware_adapter: None }));
+    assert!(!draws_in_software(RendererChoice::Auto, &Machine::default()), "a machine nobody asked about");
+}
+
+#[test]
+fn the_cpu_path_keeps_its_frame_cap_while_scrolling() {
+    assert_eq!(super::frame_cap(30, 15, false).map(|cap| (cap.fps(), cap.scroll_fps())), Some((30, 15)));
+    assert_eq!(super::frame_cap(30, 15, true).map(|cap| (cap.fps(), cap.scroll_fps())), Some((30, 30)));
+    assert!(super::frame_cap(0, 15, true).is_none(), "0 means no cap");
+}
+
+#[test]
+fn the_renderer_line_names_why_the_cpu_draws() {
+    use super::RendererChoice;
+    assert_eq!(super::software_renderer_line(RendererChoice::Auto), "renderer: software (CPU painter, remote session without a graphics adapter)");
+    assert_eq!(super::software_renderer_line(RendererChoice::Software), "renderer: software (CPU painter, PDFCRAFT_RENDERER=software)");
+}
+
+#[test]
+fn the_cpu_painter_reduces_effects_quietly_and_reports_itself() {
+    use pdfcraft_ui_egui::effects::{self, Renderer};
+    let mut app = super::PdfCraftApp::new();
+    app.effects.frame_cap = super::frame_cap(effects::DEFAULT_MAX_FPS, effects::DEFAULT_SCROLL_FPS, true);
+    super::cpu_painter_started(&mut app);
+    assert_eq!(app.effects.renderer, Some(Renderer::Software));
+    assert!(app.effects.reduced());
+    assert!(app.toast.is_none(), "drawing on the CPU was chosen; no notice about a slow adapter");
+    let saved: serde_json::Value = serde_json::from_str(&app.persist()).unwrap_or_default();
+    assert_eq!(saved[effects::KEY], false, "a later wgpu start on a GPU doesn't begin reduced");
+    let line = super::effects_line(&app, false, 2);
+    assert!(line.contains("own damage tracking"), "{line}");
+    assert!(!line.contains("partial repaint"), "{line}");
+    assert!(line.contains("max 30 fps,"), "no slower rate while scrolling: {line}");
+
+    let mut gpu = super::PdfCraftApp::new();
+    super::adapter_found(&mut gpu, eframe::wgpu::DeviceType::Cpu);
+    assert!(super::effects_line(&gpu, false, 2).contains("partial repaint requested"));
+}
+
 /// The lockfile package block for `name`, or a panic naming the missing package.
 fn locked_package(root: &std::path::Path, name: &str) -> String {
     let lock = std::fs::read_to_string(root.join("Cargo.lock")).expect("Cargo.lock");

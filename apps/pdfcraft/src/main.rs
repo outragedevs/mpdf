@@ -39,6 +39,7 @@ use pdfcraft_ui_egui::effects;
 mod apple_events;
 mod diagnostics;
 mod logging;
+mod machine;
 #[cfg(target_os = "windows")]
 mod motion;
 mod reopen;
@@ -225,12 +226,18 @@ fn main() -> eframe::Result {
         single_instance::Claim::Primary(server) => Some(server),
         single_instance::Claim::Alone => None,
     };
+    // What the session and the adapters are, for the renderer and the diagnostics log.
+    #[cfg(windows)]
+    let machine = machine::probe();
+    #[cfg(not(windows))]
+    let machine = machine::Machine::default();
     // After the hand-off, so only the launch that shows the window writes the diagnostics log.
     let diagnostics = logger.is_some_and(|logger| logger.diagnostics());
     if let (true, Some(logger)) = (diagnostics, logger) {
-        start_diagnostics(logger, logs.as_deref());
+        start_diagnostics(logger, logs.as_deref(), &machine);
     }
     let choice = renderer_choice(std::env::var("PDFCRAFT_RENDERER").ok().as_deref());
+    let software = draws_in_software(choice, &machine);
     let reduced_effects = reduced_effects_choice(std::env::var("PDFCRAFT_REDUCED_EFFECTS").ok().as_deref());
     // Fixed before the adapter is known, so it follows the adapter the last start drew on.
     let dithering = reduced_effects.dithering_at_start(saved_settings().is_some_and(|s| effects::saved(&s)));
@@ -251,6 +258,7 @@ fn main() -> eframe::Result {
         scroll_fps,
         render_threads,
         diagnostics: diagnostics.then_some(process_started),
+        software: software.then_some(choice),
     };
     // Finder, Open With and the Dock deliver files as Apple events, not arguments; catch the one
     // that launched us as well as later ones. Lives until the event loop returns.
@@ -259,8 +267,8 @@ fn main() -> eframe::Result {
     // Set once the app is created, which is after the renderer has started.
     let started = Rc::new(Cell::new(false));
     #[cfg(windows)]
-    if choice == RendererChoice::Software {
-        return run_in_software(launch, started, instance.as_ref());
+    if software {
+        return run_in_software(launch, started, instance.as_ref(), &machine);
     }
     let first = if choice == RendererChoice::Gl { eframe::Renderer::Glow } else { eframe::Renderer::Wgpu };
     let result = eframe::run_native(
@@ -310,6 +318,34 @@ enum RendererChoice {
     Software,
 }
 
+/// Whether the window is drawn by the CPU painter: when asked for (`PDFCRAFT_RENDERER=software`),
+/// or, unasked, in a remote session on a machine without a graphics processor, where wgpu would
+/// draw on WARP. Never when wgpu or OpenGL was asked for, and never on a machine that didn't say.
+fn draws_in_software(choice: RendererChoice, machine: &machine::Machine) -> bool {
+    match choice {
+        RendererChoice::Software => true,
+        RendererChoice::Wgpu | RendererChoice::Gl => false,
+        RendererChoice::Auto => (machine.remote || machine.glass_remote == Some(true)) && machine.hardware_adapter == Some(false),
+    }
+}
+
+/// The diagnostics line naming the CPU painter and why it draws (`choice`).
+fn software_renderer_line(choice: RendererChoice) -> String {
+    let why = match choice {
+        RendererChoice::Software => "PDFCRAFT_RENDERER=software",
+        _ => "remote session without a graphics adapter",
+    };
+    format!("renderer: software (CPU painter, {why})")
+}
+
+/// The frame cap while effects are reduced. The CPU painter (`software`) keeps the `max_fps`
+/// ceiling but not the slower rate while scrolling (`scroll_fps`, `PDFCRAFT_SCROLL_FPS`): it
+/// presents only what changed, so a scrolled frame costs no more than another.
+fn frame_cap(max_fps: u32, scroll_fps: u32, software: bool) -> Option<effects::FrameCap> {
+    let cap = effects::FrameCap::per_second(max_fps);
+    if software { cap } else { cap.map(|cap| cap.with_scroll_fps(scroll_fps)) }
+}
+
 fn renderer_choice(value: Option<&str>) -> RendererChoice {
     match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
         Some("wgpu") => RendererChoice::Wgpu,
@@ -324,7 +360,12 @@ fn renderer_choice(value: Option<&str>) -> RendererChoice {
 /// the painter can't start on the window (Windows allows one event loop per process). OpenGL is
 /// not tried after that.
 #[cfg(windows)]
-fn run_in_software(launch: Launch, started: Rc<Cell<bool>>, instance: Option<&single_instance::Server>) -> eframe::Result {
+fn run_in_software(
+    launch: Launch,
+    started: Rc<Cell<bool>>,
+    instance: Option<&single_instance::Server>,
+    machine: &machine::Machine,
+) -> eframe::Result {
     use winit::platform::run_on_demand::EventLoopExtRunOnDemand as _;
     let name = pdfcraft_ui_egui::i18n::product_name();
     let mut event_loop = winit::event_loop::EventLoop::<eframe::UserEvent>::with_user_event().build()?;
@@ -334,7 +375,8 @@ fn run_in_software(launch: Launch, started: Rc<Cell<bool>>, instance: Option<&si
         viewport,
         settings_file: persistence_path,
         clipboard_shortcuts,
-        frame_interval: soft::pacing::frame_interval(soft::runner::remote_session()),
+        // A session shown elsewhere than on the machine's own screen is paced as a remote one.
+        frame_interval: soft::pacing::frame_interval(machine.remote || machine.glass_remote == Some(true)),
         app_creator: app_creator(launch.clone(), Rc::clone(&started), instance),
         window_created: set_taskbar_icon,
         fault: soft::fault::Fault::from_process(),
@@ -436,7 +478,7 @@ fn render_threads_choice(value: Option<&str>) -> Option<usize> {
 
 /// Open the diagnostics log (the Desktop, else beside the ordinary log) and write the start of
 /// this run to it. Without a place for it the records stay in memory, bounded, and are lost.
-fn start_diagnostics(logger: &logging::AppLogger, logs: Option<&std::path::Path>) {
+fn start_diagnostics(logger: &logging::AppLogger, logs: Option<&std::path::Path>, machine: &machine::Machine) {
     let desktop = diagnostics::desktop();
     let opened = diagnostics::candidates(desktop.as_deref(), logs).into_iter().find_map(|path| match logger.attach_diagnostics(&path) {
         Ok(()) => Some(path),
@@ -448,7 +490,7 @@ fn start_diagnostics(logger: &logging::AppLogger, logs: Option<&std::path::Path>
     if let Some(path) = opened {
         log::info!("diagnostics log {}", path.display());
     }
-    for line in diagnostics::header(&pdfcraft_engine::build_info::version(), effects::processors(), |name| std::env::var(name).ok()) {
+    for line in diagnostics::header(&pdfcraft_engine::build_info::version(), effects::processors(), machine, |name| std::env::var(name).ok()) {
         log::info!(target: pdfcraft_ui_egui::perf::TARGET, "{line}");
     }
 }
@@ -548,6 +590,8 @@ struct Launch {
     dithering: bool,
     /// `PDFCRAFT_MAX_FPS`: the frame cap while effects are reduced.
     max_fps: u32,
+    /// The choice the CPU painter draws by ([`draws_in_software`]), or `None` when it doesn't.
+    software: Option<RendererChoice>,
 }
 
 /// Decode `png` as a [`winit::window::Icon`] for the Windows taskbar and Alt+Tab (`ICON_BIG`).
@@ -612,15 +656,18 @@ fn app_creator<'a>(
         scroll_fps,
         render_threads,
         diagnostics,
+        software,
     } = launch;
     Box::new(move |cc| {
         started.set(true);
+        // A software launch whose painter didn't start runs on wgpu, with this same creator.
+        let software = software.filter(|_| cc.wgpu_render_state.is_none());
         let mut app = PdfCraftApp::new();
         // First start (or settings from before Units existed): the region's unit.
         app.units = pdfcraft_ui_egui::units::Unit::system();
         // `--reduced_effects` (an option, applied below) overrides the environment.
         app.effects.mode = reduced_effects;
-        app.effects.frame_cap = effects::FrameCap::per_second(max_fps).map(|cap| cap.with_scroll_fps(scroll_fps));
+        app.effects.frame_cap = frame_cap(max_fps, scroll_fps, software.is_some());
         app.effects.render_threads = render_threads;
         if let Some(process_started) = diagnostics {
             app.perf.enable(Some(process_started));
@@ -674,9 +721,18 @@ fn app_creator<'a>(
             );
             log::info!("{renderer}");
             log::info!(target: pdfcraft_ui_egui::perf::TARGET, "{renderer}");
+            app.effects.renderer = Some(effects::Renderer::Wgpu);
             adapter_found(&mut app, adapter.device_type);
             log_effects(&app, dithering);
+        } else if let Some(choice) = software {
+            let renderer = software_renderer_line(choice);
+            log::info!("{renderer}");
+            log::info!(target: pdfcraft_ui_egui::perf::TARGET, "{renderer}");
+            cpu_painter_started(&mut app);
+            // The painter doesn't dither.
+            log_effects(&app, false);
         } else {
+            app.effects.renderer = Some(effects::Renderer::OpenGl);
             log::info!("renderer: OpenGL (glow)");
             log::info!(target: pdfcraft_ui_egui::perf::TARGET, "renderer: OpenGL (glow)");
             log_effects(&app, dithering);
@@ -719,11 +775,30 @@ fn adapter_found(app: &mut PdfCraftApp, device_type: eframe::wgpu::DeviceType) {
     app.effects.set_software_renderer(device_type == eframe::wgpu::DeviceType::Cpu);
 }
 
+/// What the app does when the CPU painter draws the window: reduced effects, without the notice
+/// about a slow adapter (drawing on the CPU was chosen), and nothing saved that would make a later
+/// start on a graphics processor begin reduced.
+fn cpu_painter_started(app: &mut PdfCraftApp) {
+    app.effects.renderer = Some(effects::Renderer::Software);
+    app.effects.use_cpu_painter();
+}
+
 /// Say in the log whether effects are reduced and why, so a report shows it.
 fn log_effects(app: &PdfCraftApp, dithering: bool) {
+    // The limit as documents opened from now on get it; the app sets it again every pass.
+    pdfcraft_engine::set_render_thread_limit(app.effects.render_thread_limit(effects::processors()));
+    let effects = effects_line(app, dithering, pdfcraft_engine::render_thread_count());
+    log::info!("{effects}");
+    log::info!(target: pdfcraft_ui_egui::perf::TARGET, "{effects}");
+}
+
+/// The log line about effects, with `threads` drawing page pictures.
+fn effects_line(app: &PdfCraftApp, dithering: bool, threads: usize) -> String {
+    let cpu_painter = app.effects.renderer == Some(effects::Renderer::Software);
     let why = match app.effects.mode {
         effects::ReducedEffects::On => "PDFCRAFT_REDUCED_EFFECTS=1",
         effects::ReducedEffects::Off => "PDFCRAFT_REDUCED_EFFECTS=0",
+        effects::ReducedEffects::Auto if cpu_painter && app.effects.reduced() => "CPU painter",
         effects::ReducedEffects::Auto if app.effects.reduced() => "software renderer",
         effects::ReducedEffects::Auto => "graphics processor",
     };
@@ -732,18 +807,17 @@ fn log_effects(app: &PdfCraftApp, dithering: bool) {
         (Some(fps), _) => format!("max {fps} fps"),
         _ => "no frame cap".to_string(),
     };
-    // The limit as documents opened from now on get it; the app sets it again every pass.
-    pdfcraft_engine::set_render_thread_limit(app.effects.render_thread_limit(effects::processors()));
-    let threads = pdfcraft_engine::render_thread_count();
     let state = if app.effects.reduced() { "on" } else { "off" };
-    // egui decides whether partial repaint applies, and warns when it can't.
-    let partial = if app.effects.reduced() && app.effects.software_renderer().is_some() { "requested" } else { "off" };
-    let effects = format!(
-        "reduced effects: {state} ({why}), {cap}, dithering {}, partial repaint {partial}, {threads} page render threads",
-        if dithering { "on" } else { "off" }
-    );
-    log::info!("{effects}");
-    log::info!(target: pdfcraft_ui_egui::perf::TARGET, "{effects}");
+    // The CPU painter tracks what changed itself; with wgpu, egui decides whether partial repaint
+    // applies, and warns when it can't.
+    let repaint = if cpu_painter {
+        "own damage tracking"
+    } else if app.effects.reduced() && app.effects.software_renderer().is_some() {
+        "partial repaint requested"
+    } else {
+        "partial repaint off"
+    };
+    format!("reduced effects: {state} ({why}), {cap}, dithering {}, {repaint}, {threads} page render threads", if dithering { "on" } else { "off" })
 }
 
 /// Tell the user when wgpu draws on the processor (WARP on Windows, llvmpipe on Linux) rather than
