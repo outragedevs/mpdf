@@ -552,3 +552,34 @@ fn a_shift_larger_than_the_region_moves_nothing() {
         assert_eq!(buffer, before, "{rect:?} in a buffer {width} wide");
     }
 }
+
+#[test]
+fn the_page_views_marks_leave_a_frame_unchanged() {
+    use egui::epaint::ClippedShape;
+    use pdfcraft_ui_egui::scroll_shift::ContentMark;
+    let clip = egui::Rect::from_min_size(egui::pos2(10.0, 10.0), egui::vec2(100.0, 80.0));
+    let mark = |mark: ContentMark| ClippedShape {
+        clip_rect: clip,
+        shape: egui::Shape::Callback(egui::PaintCallback { rect: clip, callback: std::sync::Arc::new(mark) }),
+        transform_after_tessellation: Default::default(),
+    };
+    let fill = ClippedShape {
+        clip_rect: clip,
+        shape: egui::Shape::rect_filled(clip.shrink(5.0), 0.0, egui::Color32::WHITE),
+        transform_after_tessellation: Default::default(),
+    };
+    let shapes = vec![mark(ContentMark::Start), fill.clone(), mark(ContentMark::End)];
+    let mut composer = Composer::default();
+    let textures = egui::TexturesDelta::default();
+    assert!(!composer.unchanged(&shapes, 1.0, &textures, 1.0), "the first frame is new");
+    assert!(composer.unchanged(&shapes, 1.0, &textures, 1.0), "the same frame again, marks and all, is unchanged");
+    // Any other callback still counts as changed, as egui's tracker has it.
+    let other = ClippedShape {
+        clip_rect: clip,
+        shape: egui::Shape::Callback(egui::PaintCallback { rect: clip, callback: std::sync::Arc::new(()) }),
+        transform_after_tessellation: Default::default(),
+    };
+    let with_other = vec![fill.clone(), other];
+    composer.unchanged(&with_other, 1.0, &textures, 1.0);
+    assert!(!composer.unchanged(&with_other, 1.0, &textures, 1.0), "a callback that paints counts as changed");
+}

@@ -120,9 +120,21 @@ impl Composer {
     /// tessellator paints beyond an edge, in pixels). Remembers them for the next frame.
     ///
     /// [`DamageTracker`]: egui::epaint::DamageTracker
+    ///
+    /// The page view's marks (`scroll_shift::ContentMark`) are left out: they paint nothing, and
+    /// the tracker counts every paint callback as changed, so with them no frame would ever be
+    /// the same as the last.
     pub(crate) fn unchanged(&mut self, shapes: &[ClippedShape], pixels_per_point: f32, textures: &TexturesDelta, feathering: f32) -> bool {
+        let is_mark =
+            |clipped: &ClippedShape| matches!(&clipped.shape, egui::Shape::Callback(callback) if scroll_shift::content_mark(callback).is_some());
         self.tracker.set_feathering(feathering);
-        self.tracker.update(shapes, pixels_per_point, textures) == egui::epaint::Damage::None
+        let damage = if shapes.iter().any(is_mark) {
+            let painting: Vec<ClippedShape> = shapes.iter().filter(|clipped| !is_mark(clipped)).cloned().collect();
+            self.tracker.update(&painting, pixels_per_point, textures)
+        } else {
+            self.tracker.update(shapes, pixels_per_point, textures)
+        };
+        damage == egui::epaint::Damage::None
     }
 
     /// The window was resized, uncovered or restored, or a frame wasn't presented: what the buffer
