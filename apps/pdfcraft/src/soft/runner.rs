@@ -163,9 +163,10 @@ pub(crate) fn run<'a>(setup: Setup<'a>, event_loop: &mut EventLoop<UserEvent>) -
     Ok(Ended::Closed)
 }
 
-/// Whether this process runs in a Remote Desktop session.
-pub(crate) fn remote_session() -> bool {
-    winsafe::GetSystemMetrics(winsafe::co::SM::REMOTESESSION) != 0
+/// Whether the session is shown remotely now, by the same definition the painter was chosen and
+/// paced by ([`Machine::shown_remotely`](crate::machine::Machine::shown_remotely)).
+fn remote_session() -> bool {
+    crate::machine::session().shown_remotely()
 }
 
 struct Handler<'a> {

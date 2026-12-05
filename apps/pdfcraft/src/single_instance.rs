@@ -60,37 +60,29 @@ struct Inbox {
     /// it, and that Open comes to the front instead of opening behind the Combine files tab.
     events: Vec<OsEvent>,
     wake: Option<Box<dyn Fn() + Send>>,
+    /// The [`Server`] was dropped: the window is going away, so files are no longer taken.
+    closed: bool,
 }
 
 /// The first PdfCraft's end of the socket. A background thread accepts launches until the
-/// process exits; the UI picks their files up through [`Server::connect`].
+/// process exits; the UI picks their files up through [`Server::connect`]. Dropped, it takes no
+/// more files: a launch is refused and opens its own window, as when this process has exited.
+/// The process that starts itself again on wgpu drops it first, so the new process doesn't hand
+/// its files to the window that is closing.
 pub struct Server {
     inbox: Arc<Mutex<Inbox>>,
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.inbox.lock().unwrap_or_else(PoisonError::into_inner).closed = true;
+    }
 }
 
 impl Server {
     #[cfg_attr(not(windows), allow(dead_code))]
     fn new() -> Self {
         Self { inbox: Arc::default() }
-    }
-
-    /// Queue files from another launch (to open, or to combine) and wake the UI.
-    #[cfg_attr(not(windows), allow(dead_code))]
-    fn deliver(&self, paths: Vec<String>, combine: bool) {
-        if paths.is_empty() {
-            return;
-        }
-        let mut inbox = self.inbox.lock().unwrap_or_else(PoisonError::into_inner);
-        // A run of requests of one kind (File Explorer starts one launch per selected file) stays
-        // one event; a request of the other kind starts a new one after it.
-        match (inbox.events.last_mut(), combine) {
-            (Some(OsEvent::Combine(queued)), true) | (Some(OsEvent::Open(queued)), false) => queued.extend(paths),
-            (_, true) => inbox.events.push(OsEvent::Combine(paths)),
-            (_, false) => inbox.events.push(OsEvent::Open(paths)),
-        }
-        if let Some(wake) = &inbox.wake {
-            wake();
-        }
     }
 
     /// The queue the UI drains every frame (`PdfCraftApp::os_events`). Files that arrived before
@@ -111,6 +103,30 @@ impl Server {
             events
         })
     }
+}
+
+/// Queue files from another launch (to open, or to combine) and wake the UI; `false`, queueing
+/// nothing, once the [`Server`] is dropped.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn deliver(inbox: &Mutex<Inbox>, paths: Vec<String>, combine: bool) -> bool {
+    let mut inbox = inbox.lock().unwrap_or_else(PoisonError::into_inner);
+    if inbox.closed {
+        return false;
+    }
+    if paths.is_empty() {
+        return true;
+    }
+    // A run of requests of one kind (File Explorer starts one launch per selected file) stays
+    // one event; a request of the other kind starts a new one after it.
+    match (inbox.events.last_mut(), combine) {
+        (Some(OsEvent::Combine(queued)), true) | (Some(OsEvent::Open(queued)), false) => queued.extend(paths),
+        (_, true) => inbox.events.push(OsEvent::Combine(paths)),
+        (_, false) => inbox.events.push(OsEvent::Open(paths)),
+    }
+    if let Some(wake) = &inbox.wake {
+        wake();
+    }
+    true
 }
 
 /// The request a launch sends: `{"open":[…]}` (with `"combine":true` for `--combine`) and a
@@ -317,7 +333,7 @@ fn hand_off(stream: &UnixStream, files: &[String], combine: bool) -> std::io::Re
 #[cfg(windows)]
 fn serve(listener: UnixListener) -> Claim {
     let server = Server::new();
-    let inbox = Server { inbox: Arc::clone(&server.inbox) };
+    let inbox = Arc::clone(&server.inbox);
     let started = std::thread::Builder::new().name("single-instance".into()).spawn(move || {
         for stream in listener.incoming() {
             let result = stream.and_then(|s| receive(&s, &inbox));
@@ -339,7 +355,7 @@ fn serve(listener: UnixListener) -> Claim {
 
 /// Read one launch's request, queue its files and confirm.
 #[cfg(windows)]
-fn receive(stream: &UnixStream, server: &Server) -> std::io::Result<()> {
+fn receive(stream: &UnixStream, inbox: &Mutex<Inbox>) -> std::io::Result<()> {
     use std::io::{BufRead, Read, Write};
     stream.set_read_timeout(Some(TIMEOUT))?;
     stream.set_write_timeout(Some(TIMEOUT))?;
@@ -350,7 +366,10 @@ fn receive(stream: &UnixStream, server: &Server) -> std::io::Result<()> {
         return Ok(());
     }
     let (paths, combine) = parse_request(&line).ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "not an open request"))?;
-    server.deliver(paths, combine);
+    // No `ok`: the launch opens its own window instead.
+    if !deliver(inbox, paths, combine) {
+        return Err(std::io::Error::other("closing, so the launch opens its own window"));
+    }
     let mut writer = stream;
     writer.write_all(b"ok\n")
 }
@@ -439,31 +458,53 @@ mod tests {
     fn delivered_files_reach_the_ui_once_wake_it_and_bring_the_window_forward() {
         let server = Server::new();
         // Before the window exists: queued, nothing to wake yet.
-        server.deliver(vec!["a.pdf".into()], false);
+        deliver(&server.inbox, vec!["a.pdf".into()], false);
         let ctx = egui::Context::default();
         let mut poll = server.connect(&ctx);
-        server.deliver(vec!["b.pdf".into()], false);
+        deliver(&server.inbox, vec!["b.pdf".into()], false);
         let events = poll();
         assert!(matches!(events.as_slice(), [OsEvent::Open(p)] if p == &["a.pdf", "b.pdf"]));
         assert!(poll().is_empty(), "each file is delivered once");
         // Files to combine (one launch each, from File Explorer) arrive as one Combine event,
         // apart from files to open.
-        server.deliver(vec!["c.pdf".into()], true);
-        server.deliver(vec!["e.pdf".into()], true);
+        deliver(&server.inbox, vec!["c.pdf".into()], true);
+        deliver(&server.inbox, vec!["e.pdf".into()], true);
         let events = poll();
         assert!(matches!(events.as_slice(), [OsEvent::Combine(c)] if c == &["c.pdf", "e.pdf"]), "{events:?}");
         // #2503 review: requests reach the UI in the order they arrived, so an Open after a
         // Combine is handled after it and comes to the front instead of opening behind the
         // Combine files tab.
-        server.deliver(vec!["f.pdf".into()], true);
-        server.deliver(vec!["g.pdf".into()], false);
-        server.deliver(vec!["h.pdf".into()], true);
+        deliver(&server.inbox, vec!["f.pdf".into()], true);
+        deliver(&server.inbox, vec!["g.pdf".into()], false);
+        deliver(&server.inbox, vec!["h.pdf".into()], true);
         let events = poll();
         assert!(
             matches!(events.as_slice(), [OsEvent::Combine(f), OsEvent::Open(g), OsEvent::Combine(h)] if f == &["f.pdf"] && g == &["g.pdf"] && h == &["h.pdf"]),
             "{events:?}"
         );
         assert!(poll().is_empty());
+    }
+
+    #[test]
+    fn a_dropped_server_takes_no_more_files() {
+        let server = Server::new();
+        let inbox = Arc::clone(&server.inbox);
+        assert!(deliver(&inbox, vec!["a.pdf".into()], false));
+        drop(server);
+        assert!(!deliver(&inbox, vec!["b.pdf".into()], false), "refused once the window is going away");
+        let events = std::mem::take(&mut inbox.lock().unwrap().events);
+        assert!(matches!(events.as_slice(), [OsEvent::Open(p)] if p == &["a.pdf"]), "{events:?}");
+    }
+
+    /// The process that starts itself again drops its server first: the new process's files must
+    /// not go to the window that is closing, even while the old process still listens.
+    #[cfg(windows)]
+    #[test]
+    fn a_launch_opens_its_own_window_once_the_first_drops_its_server() {
+        let path = socket("dropped");
+        let Claim::Primary(first) = claim_at(&path, &[], true, false) else { panic!("the first launch listens") };
+        drop(first);
+        assert!(matches!(claim_at(&path, &["C:\\a.pdf".into()], true, false), Claim::Alone));
     }
 
     /// The socket is named by the session the process runs in, which Windows always gives.

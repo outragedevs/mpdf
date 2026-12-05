@@ -186,7 +186,12 @@ It is chosen at start-up:
 If the painter can't start on the window, the same start draws with wgpu (not OpenGL); if wgpu
 fails too, mPDF exits with both errors in the log. If presenting keeps failing once the window
 is shown, the painter's presenter is made anew; if that fails too, mPDF keeps the unsaved
-changes for recovery and ends with the reason in the log, and the next start offers them.
+changes for recovery, closes the window and starts again on wgpu (`PDFCRAFT_RENDERER=wgpu`, so it
+never restarts a second time), with the reason in the log (`restarting on wgpu: …`). The new start
+opens the saved documents that were open and offers the unsaved changes; it doesn't reopen the
+last session on top of them. If the new start can't be launched, mPDF ends with that error in the
+log and the next start offers the changes. If an unsaved change can't be kept, mPDF doesn't
+restart: the window and its documents stay, and the painter keeps trying.
 
 Effects are reduced as on a software rasterizer, without the notice about a slow adapter, and
 `last_start_software_renderer` is not written, so a later start on a graphics processor doesn't
@@ -197,7 +202,7 @@ doesn't dither.
 The diagnostics log says what the machine answered (`remote session: yes|no`, `glass session:
 remote|local|unknown`, `hardware adapter: yes|no|unknown`) and why the painter draws
 (`renderer: software (CPU painter, remote session without a graphics adapter)` or
-`(CPU painter, PDFCRAFT_RENDERER=software)`). The effects line says `own damage tracking` there
+`(CPU painter, PDFCRAFT_RENDERER=software)`, naming the value as it was set, `soft` or `cpu` too). The effects line says `own damage tracking` there
 instead of `partial repaint`. On the control channel, `ui.state.renderer` is `wgpu`, `gl` or
 `software`.
 

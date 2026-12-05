@@ -236,7 +236,8 @@ fn main() -> eframe::Result {
     if let (true, Some(logger)) = (diagnostics, logger) {
         start_diagnostics(logger, logs.as_deref(), &machine);
     }
-    let choice = renderer_choice(std::env::var("PDFCRAFT_RENDERER").ok().as_deref());
+    let renderer = std::env::var("PDFCRAFT_RENDERER").ok();
+    let choice = renderer_choice(renderer.as_deref());
     let software = draws_in_software(choice, &machine);
     let reduced_effects = reduced_effects_choice(std::env::var("PDFCRAFT_REDUCED_EFFECTS").ok().as_deref());
     // Fixed before the adapter is known, so it follows the adapter the last start drew on.
@@ -258,7 +259,7 @@ fn main() -> eframe::Result {
         scroll_fps,
         render_threads,
         diagnostics: diagnostics.then_some(process_started),
-        software: software.then_some(choice),
+        software: software.then(|| software_renderer_line(choice, renderer.as_deref())),
     };
     // Finder, Open With and the Dock deliver files as Apple events, not arguments; catch the one
     // that launched us as well as later ones. Lives until the event loop returns.
@@ -268,7 +269,16 @@ fn main() -> eframe::Result {
     let started = Rc::new(Cell::new(false));
     #[cfg(windows)]
     if software {
-        return run_in_software(launch, started, instance.as_ref(), &machine);
+        let restart = run_in_software(launch, started, instance.as_ref(), &machine)?;
+        return match restart {
+            None => Ok(()),
+            // Let go of the single-instance socket first, so the new process opens its own window
+            // instead of handing its files to this one, which is closing.
+            Some((reason, paths)) => {
+                drop(instance);
+                relaunch(&reason, &paths)
+            }
+        };
     }
     let first = if choice == RendererChoice::Gl { eframe::Renderer::Glow } else { eframe::Renderer::Wgpu };
     let result = eframe::run_native(
@@ -325,17 +335,51 @@ fn draws_in_software(choice: RendererChoice, machine: &machine::Machine) -> bool
     match choice {
         RendererChoice::Software => true,
         RendererChoice::Wgpu | RendererChoice::Gl => false,
-        RendererChoice::Auto => (machine.remote || machine.glass_remote == Some(true)) && machine.hardware_adapter == Some(false),
+        RendererChoice::Auto => machine.shown_remotely() && machine.hardware_adapter == Some(false),
     }
 }
 
-/// The diagnostics line naming the CPU painter and why it draws (`choice`).
-fn software_renderer_line(choice: RendererChoice) -> String {
-    let why = match choice {
-        RendererChoice::Software => "PDFCRAFT_RENDERER=software",
-        _ => "remote session without a graphics adapter",
-    };
-    format!("renderer: software (CPU painter, {why})")
+/// The diagnostics line naming the CPU painter and why it draws (`choice`, from `PDFCRAFT_RENDERER`
+/// set to `value`, which the line names as it was set).
+fn software_renderer_line(choice: RendererChoice, value: Option<&str>) -> String {
+    match (choice, value) {
+        (RendererChoice::Software, Some(value)) => format!("renderer: software (CPU painter, PDFCRAFT_RENDERER={})", value.trim()),
+        _ => "renderer: software (CPU painter, remote session without a graphics adapter)".to_owned(),
+    }
+}
+
+/// The command that starts this program again on wgpu after the CPU painter's window was lost:
+/// `exe` with `paths` (the saved documents that were open, in tab order) as its arguments and
+/// `PDFCRAFT_RENDERER=wgpu`; environment and working folder are inherited otherwise. The new
+/// process never draws on the CPU, so it never restarts again, and its start offers the unsaved
+/// changes through the recovery prompt. It doesn't reopen the last session on top: the session
+/// saved on closing holds the same documents, and its start skips those named here and those it
+/// offers to recover (`PdfCraftApp::reopen_last_files`).
+#[cfg_attr(not(any(windows, test)), expect(dead_code, reason = "the CPU painter, and so the restart, is on Windows alone"))]
+fn relaunch_command(exe: &std::path::Path, paths: &[std::path::PathBuf]) -> std::process::Command {
+    let mut command = std::process::Command::new(exe);
+    command.args(paths).env("PDFCRAFT_RENDERER", "wgpu");
+    command
+}
+
+/// Start this program again on wgpu ([`relaunch_command`]) and end this one. The unsaved changes
+/// are already in the recovery folder, with this instance's lock on it let go, so if the new
+/// process can't be started nothing is lost: the error is logged, this process ends with it, and
+/// the next start offers them. Never tried twice.
+#[cfg(windows)]
+fn relaunch(reason: &str, paths: &[std::path::PathBuf]) -> eframe::Result {
+    log::warn!("restarting on wgpu: {reason}");
+    match std::env::current_exe().and_then(|exe| relaunch_command(&exe, paths).spawn()) {
+        Ok(_) => Ok(()),
+        Err(e) => {
+            let e = format!(
+                "couldn't start mPDF again on wgpu ({e}) after the window could no longer be shown ({reason}); start mPDF again: it offers the unsaved changes, and {} saved document(s) were open",
+                paths.len()
+            );
+            log::error!("{e}");
+            Err(eframe::Error::AppCreation(e.into()))
+        }
+    }
 }
 
 /// The frame cap while effects are reduced. The CPU painter (`software`) keeps the `max_fps`
@@ -358,14 +402,15 @@ fn renderer_choice(value: Option<&str>) -> RendererChoice {
 
 /// Run the window with the CPU painter, on an event loop that eframe's wgpu path takes over when
 /// the painter can't start on the window (Windows allows one event loop per process). OpenGL is
-/// not tried after that.
+/// not tried after that. `Some` when the window was lost and the program should start again on
+/// wgpu ([`relaunch`]): why, and the saved documents that were open.
 #[cfg(windows)]
 fn run_in_software(
     launch: Launch,
     started: Rc<Cell<bool>>,
     instance: Option<&single_instance::Server>,
     machine: &machine::Machine,
-) -> eframe::Result {
+) -> eframe::Result<Option<(String, Vec<std::path::PathBuf>)>> {
     use winit::platform::run_on_demand::EventLoopExtRunOnDemand as _;
     let name = pdfcraft_ui_egui::i18n::product_name();
     let mut event_loop = winit::event_loop::EventLoop::<eframe::UserEvent>::with_user_event().build()?;
@@ -376,13 +421,13 @@ fn run_in_software(
         settings_file: persistence_path,
         clipboard_shortcuts,
         // A session shown elsewhere than on the machine's own screen is paced as a remote one.
-        frame_interval: soft::pacing::frame_interval(machine.remote || machine.glass_remote == Some(true)),
+        frame_interval: soft::pacing::frame_interval(machine.shown_remotely()),
         app_creator: app_creator(launch.clone(), Rc::clone(&started), instance),
         window_created: set_taskbar_icon,
         fault: soft::fault::Fault::from_process(),
     };
     match soft::runner::run(setup, &mut event_loop) {
-        Ok(soft::runner::Ended::Closed) => Ok(()),
+        Ok(soft::runner::Ended::Closed) => Ok(None),
         // Already in the log.
         Err(e) => Err(eframe::Error::AppCreation(e.into())),
         Ok(soft::runner::Ended::Fallback { reason, app_creator }) => {
@@ -391,7 +436,7 @@ fn run_in_software(
             event_loop.run_app_on_demand(&mut app)?;
             // eframe logs its own error and ends the loop; an app never created means wgpu failed.
             if started.get() {
-                Ok(())
+                Ok(None)
             } else {
                 let e = format!("wgpu didn't start either, after the CPU painter didn't start ({reason}); its error is above");
                 log::error!("{e}");
@@ -399,15 +444,8 @@ fn run_in_software(
             }
         }
         // The documents are kept: unsaved ones in the recovery folder, which the next start
-        // offers, and the instance's lock on it is let go.
-        Ok(soft::runner::Ended::Restart { reason, paths }) => {
-            let e = format!(
-                "the window could no longer be shown ({reason}); start mPDF again: it offers the unsaved changes, and {} saved document(s) were open",
-                paths.len()
-            );
-            log::error!("{e}");
-            Err(eframe::Error::AppCreation(e.into()))
-        }
+        // offers, and the instance's lock on it is let go. `main` starts the program again.
+        Ok(soft::runner::Ended::Restart { reason, paths }) => Ok(Some((reason, paths))),
     }
 }
 
@@ -590,8 +628,9 @@ struct Launch {
     dithering: bool,
     /// `PDFCRAFT_MAX_FPS`: the frame cap while effects are reduced.
     max_fps: u32,
-    /// The choice the CPU painter draws by ([`draws_in_software`]), or `None` when it doesn't.
-    software: Option<RendererChoice>,
+    /// The diagnostics line saying why the CPU painter draws ([`software_renderer_line`]), or
+    /// `None` when it doesn't ([`draws_in_software`]).
+    software: Option<String>,
 }
 
 /// Decode `png` as a [`winit::window::Icon`] for the Windows taskbar and Alt+Tab (`ICON_BIG`).
@@ -724,8 +763,7 @@ fn app_creator<'a>(
             app.effects.renderer = Some(effects::Renderer::Wgpu);
             adapter_found(&mut app, adapter.device_type);
             log_effects(&app, dithering);
-        } else if let Some(choice) = software {
-            let renderer = software_renderer_line(choice);
+        } else if let Some(renderer) = software {
             log::info!("{renderer}");
             log::info!(target: pdfcraft_ui_egui::perf::TARGET, "{renderer}");
             cpu_painter_started(&mut app);

@@ -30,8 +30,57 @@ fn the_cpu_path_keeps_its_frame_cap_while_scrolling() {
 #[test]
 fn the_renderer_line_names_why_the_cpu_draws() {
     use super::RendererChoice;
-    assert_eq!(super::software_renderer_line(RendererChoice::Auto), "renderer: software (CPU painter, remote session without a graphics adapter)");
-    assert_eq!(super::software_renderer_line(RendererChoice::Software), "renderer: software (CPU painter, PDFCRAFT_RENDERER=software)");
+    assert_eq!(
+        super::software_renderer_line(RendererChoice::Auto, None),
+        "renderer: software (CPU painter, remote session without a graphics adapter)"
+    );
+    assert_eq!(
+        super::software_renderer_line(RendererChoice::Software, Some("software")),
+        "renderer: software (CPU painter, PDFCRAFT_RENDERER=software)"
+    );
+    // The value as it was set, so the log matches what the user typed.
+    assert_eq!(super::software_renderer_line(RendererChoice::Software, Some(" Soft ")), "renderer: software (CPU painter, PDFCRAFT_RENDERER=Soft)");
+    assert_eq!(super::software_renderer_line(RendererChoice::Software, Some("cpu")), "renderer: software (CPU painter, PDFCRAFT_RENDERER=cpu)");
+}
+
+/// The value `name` is set to in `c`'s environment, if the command sets it.
+fn env_of<'a>(c: &'a std::process::Command, name: &str) -> Option<&'a str> {
+    c.get_envs().find(|(k, _)| *k == std::ffi::OsStr::new(name)).and_then(|(_, v)| v).and_then(|v| v.to_str())
+}
+
+/// `c`'s arguments, after the program.
+fn args_of(c: &std::process::Command) -> Vec<&str> {
+    c.get_args().filter_map(|a| a.to_str()).collect()
+}
+
+/// A Remote Desktop session on a machine without a graphics processor: where the CPU painter
+/// draws unasked.
+fn machine_remote_no_gpu() -> super::machine::Machine {
+    super::machine::Machine { remote: true, glass_remote: Some(true), hardware_adapter: Some(false) }
+}
+
+#[test]
+fn a_relaunch_forces_wgpu_and_never_restarts_again() {
+    use std::path::{Path, PathBuf};
+    let c = super::relaunch_command(Path::new("mpdf.exe"), &[PathBuf::from("a.pdf")]);
+    assert_eq!(env_of(&c, "PDFCRAFT_RENDERER"), Some("wgpu"));
+    assert_eq!(args_of(&c), ["a.pdf"]);
+    assert!(!super::draws_in_software(super::renderer_choice(Some("wgpu")), &machine_remote_no_gpu()));
+}
+
+#[test]
+fn a_relaunch_runs_this_program_with_the_rest_of_its_environment() {
+    use std::path::{Path, PathBuf};
+    let exe = Path::new(r"C:\Program Files\mPDF\mpdf.exe");
+    let paths = [PathBuf::from(r"C:\Docs\Angebot „A“.pdf"), PathBuf::from(r"D:\b.pdf")];
+    let c = super::relaunch_command(exe, &paths);
+    assert_eq!(c.get_program(), exe.as_os_str());
+    assert_eq!(args_of(&c), [r"C:\Docs\Angebot „A“.pdf", r"D:\b.pdf"], "the paths alone, in tab order");
+    // Only the renderer is set; everything else (diagnostics, data folder) is inherited.
+    assert_eq!(c.get_envs().count(), 1);
+    assert_eq!(c.get_current_dir(), None, "the working folder is inherited too");
+    // Nothing saved to reopen: the start only offers the unsaved changes.
+    assert!(args_of(&super::relaunch_command(exe, &[])).is_empty());
 }
 
 #[test]

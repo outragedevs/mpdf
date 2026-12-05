@@ -30,6 +30,15 @@ pub(crate) struct Machine {
     pub hardware_adapter: Option<bool>,
 }
 
+impl Machine {
+    /// Whether the session is shown elsewhere than on the machine's own screen: Remote Desktop
+    /// says so, or the glass shows another session. The one definition of a remote session, for
+    /// choosing the painter, pacing its frames and noticing the session change while it runs.
+    pub(crate) fn shown_remotely(&self) -> bool {
+        self.remote || self.glass_remote == Some(true)
+    }
+}
+
 /// Microsoft's PCI vendor id: the Basic Render Driver, WARP and the Remote Display adapter, none
 /// of which is a graphics processor.
 #[cfg_attr(not(any(windows, test)), expect(dead_code, reason = "only the Windows probe asks the system"))]
@@ -62,10 +71,17 @@ pub(crate) fn own_session<S: AsRef<str>>(subkeys: &[S]) -> Option<u32> {
 /// adapters DXGI lists. Any failure gives `None` for that field (logged at debug level).
 #[cfg(windows)]
 pub(crate) fn probe() -> Machine {
+    Machine { hardware_adapter: adapters().map(|list| has_hardware(&list)), ..session() }
+}
+
+/// Ask Windows about the session alone, as it is now (no adapters: `hardware_adapter` is `None`).
+/// Cheap enough to ask again whenever the window's size or scale changes.
+#[cfg(windows)]
+pub(crate) fn session() -> Machine {
     Machine {
         remote: winsafe::GetSystemMetrics(winsafe::co::SM::REMOTESESSION) != 0,
         glass_remote: glass_remote(glass_session(), own_session_id()),
-        hardware_adapter: adapters().map(|list| has_hardware(&list)),
+        hardware_adapter: None,
     }
 }
 
@@ -113,6 +129,9 @@ fn adapters() -> Option<Vec<Adapter>> {
     let factory = winsafe::CreateDXGIFactory1().map_err(|e| log::debug!("graphics adapters: {e}")).ok()?;
     let mut list = Vec::new();
     for adapter in factory.EnumAdapters1().take(MAX_ADAPTERS) {
+        // One adapter that can't be read makes the whole list unknown, not shorter: a list
+        // without it could look like Microsoft's adapters alone and pick the CPU painter on a
+        // machine with a graphics processor. Unknown keeps wgpu, which is safe either way.
         let desc = adapter.and_then(|a| a.GetDesc1()).map_err(|e| log::debug!("graphics adapters: {e}")).ok()?;
         list.push(Adapter { vendor_id: desc.VendorId, software: desc.flags.has(winsafe::co::DXGI_ADAPTER_FLAG::SOFTWARE) });
     }
@@ -138,6 +157,16 @@ mod tests {
         assert_eq!(glass_remote(Some(2), Some(2)), Some(false));
         assert_eq!(glass_remote(None, Some(2)), None);
         assert_eq!(glass_remote(Some(1), None), None);
+    }
+
+    #[test]
+    fn a_session_is_remote_when_remote_desktop_or_the_glass_says_so() {
+        let m = |remote, glass_remote| Machine { remote, glass_remote, hardware_adapter: None };
+        assert!(m(true, None).shown_remotely());
+        assert!(m(true, Some(false)).shown_remotely(), "Remote Desktop says so");
+        assert!(m(false, Some(true)).shown_remotely(), "another session is on the glass");
+        assert!(!m(false, Some(false)).shown_remotely());
+        assert!(!m(false, None).shown_remotely(), "unknown is not remote");
     }
 
     #[test]
