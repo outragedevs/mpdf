@@ -1,0 +1,177 @@
+//! How much the CPU painter draws and presents, summed up in the log every few seconds.
+
+use std::time::{Duration, Instant};
+
+use pdfcraft_ui_egui::perf::p95;
+
+/// How often the summary is written while frames are painted.
+const SUMMARY_EVERY: Duration = Duration::from_secs(5);
+
+/// Frame times (and input latencies) kept per summary for the percentile. Frames past this still
+/// count in the average; the cap keeps a window that paints without pause from growing the lists
+/// without end.
+const MAX_SAMPLES: usize = 4096;
+
+/// What one frame did.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Painted {
+    /// Pixels drawn; 0 when the frame looked like the last one.
+    pub pixels: u64,
+    /// Pixels handed to the window: the one rectangle the frame presented.
+    pub presented: u64,
+    /// Pixels moved within the kept picture instead of being drawn again.
+    pub shifted: u64,
+}
+
+/// Frames, their times and their pixels since the last summary.
+#[derive(Debug, Default)]
+pub(crate) struct PaintStats {
+    /// When the current summary period began; nothing is summed up before the first frame.
+    since: Option<Instant>,
+    frames: u64,
+    unchanged: u64,
+    total: Duration,
+    /// Frame times in milliseconds, at most [`MAX_SAMPLES`].
+    samples: Vec<f32>,
+    drawn: u64,
+    presented: u64,
+    /// The earliest input not yet answered by a present. It outlives a summary period: an input
+    /// that waits across one is measured when it is answered.
+    waiting: Option<Instant>,
+    /// Times from an input to the present that showed it, in milliseconds, at most [`MAX_SAMPLES`].
+    latencies: Vec<f32>,
+}
+
+impl PaintStats {
+    /// The window's first frame: the first summary period starts here.
+    pub(crate) fn start(&mut self, at: Instant) {
+        self.since = Some(at);
+    }
+
+    /// Input arrived at `at`. Only the first input since the last present counts: later ones wait
+    /// with it, and the present that answers it answers them all.
+    pub(crate) fn input(&mut self, at: Instant) {
+        self.waiting.get_or_insert(at);
+    }
+
+    /// One frame that took `took`; `unchanged` when it looked like the last one and was not
+    /// painted. `presented_at` is when its pixels reached the window, `None` when it presented
+    /// nothing; a present answers the input waiting for one, and gives one latency sample.
+    pub(crate) fn add(&mut self, painted: &Painted, took: Duration, unchanged: bool, presented_at: Option<Instant>) {
+        self.frames = self.frames.saturating_add(1);
+        if unchanged {
+            self.unchanged = self.unchanged.saturating_add(1);
+        }
+        self.total = self.total.saturating_add(took);
+        if self.samples.len() < MAX_SAMPLES {
+            self.samples.push(took.as_secs_f32() * 1000.0);
+        }
+        self.drawn = self.drawn.saturating_add(painted.pixels);
+        self.presented = self.presented.saturating_add(painted.presented);
+        if let Some(presented_at) = presented_at
+            && let Some(input) = self.waiting.take()
+            && self.latencies.len() < MAX_SAMPLES
+        {
+            self.latencies.push(presented_at.saturating_duration_since(input).as_secs_f32() * 1000.0);
+        }
+    }
+
+    /// The line for the log once a summary period is over and frames were painted in it; the
+    /// counts then start again from `now`. The input latency is written when an input was
+    /// answered in the period.
+    pub(crate) fn summary(&mut self, now: Instant) -> Option<String> {
+        let since = self.since?;
+        if now.saturating_duration_since(since) < SUMMARY_EVERY {
+            return None;
+        }
+        let taken = std::mem::take(self);
+        self.since = Some(now);
+        self.waiting = taken.waiting;
+        if taken.frames == 0 {
+            return None;
+        }
+        let PaintStats { frames, unchanged, total, mut samples, drawn, presented, mut latencies, .. } = taken;
+        // Frame counts are far below 2^52, so the conversion is exact.
+        let each = total.as_secs_f64() * 1000.0 / frames as f64;
+        let p95_ms = p95(&mut samples).unwrap_or(0.0);
+        let (drawn, presented) = (drawn as f64 / 1e6, presented as f64 / 1e6);
+        let mut line = format!(
+            "software painter: {frames} frames ({unchanged} unchanged), {each:.1} ms each, p95 {p95_ms:.1} ms, {drawn:.1} Mpx drawn, {presented:.1} Mpx presented"
+        );
+        if let Some(latency) = p95(&mut latencies) {
+            line.push_str(&format!(", input to present p95 {latency:.1} ms"));
+        }
+        Some(line)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use super::{PaintStats, Painted};
+
+    fn ms(n: u64) -> Duration {
+        Duration::from_millis(n)
+    }
+
+    /// A frame that drew and presented something.
+    fn presented() -> Painted {
+        Painted { pixels: 1_000, presented: 1_000, shifted: 0 }
+    }
+
+    #[test]
+    fn the_painter_summary_counts_frames_pixels_and_p95() {
+        let mut s = PaintStats::default();
+        let t0 = Instant::now();
+        s.start(t0);
+        for _ in 0..19 {
+            s.add(&Painted { pixels: 1_000_000, presented: 2_000_000, shifted: 0 }, ms(2), false, Some(t0));
+        }
+        s.add(&Painted::default(), Duration::from_micros(10), true, None);
+        let line = s.summary(t0 + Duration::from_secs(5)).unwrap();
+        assert!(line.contains("20 frames (1 unchanged)"), "{line}");
+        assert!(line.contains("p95 2.0 ms"), "{line}");
+        assert!(line.ends_with("19.0 Mpx drawn, 38.0 Mpx presented"), "no input, no latency part: {line}");
+    }
+
+    #[test]
+    fn a_summary_waits_for_its_period_and_then_starts_again() {
+        let mut s = PaintStats::default();
+        let t0 = Instant::now();
+        s.add(&Painted::default(), ms(1), false, None);
+        assert_eq!(s.summary(t0 + Duration::from_secs(60)), None, "nothing before the first frame starts a period");
+        s.start(t0);
+        assert_eq!(s.summary(t0 + Duration::from_secs(4)), None, "the period isn't over");
+        let t5 = t0 + Duration::from_secs(5);
+        assert!(s.summary(t5).unwrap().starts_with("software painter: 1 frames (0 unchanged)"));
+        assert_eq!(s.summary(t5 + Duration::from_secs(5)), None, "a period without frames writes nothing");
+    }
+
+    #[test]
+    fn input_to_present_is_measured_from_the_first_input_not_yet_presented() {
+        let mut s = PaintStats::default();
+        let t0 = Instant::now();
+        s.start(t0);
+        s.input(t0);
+        s.input(t0 + ms(10)); // the second input waits with the first
+        s.add(&Painted::default(), ms(1), true, None); // nothing presented: still waiting
+        s.add(&presented(), ms(2), false, Some(t0 + ms(40)));
+        let line = s.summary(t0 + Duration::from_secs(5)).unwrap();
+        assert!(line.ends_with("input to present p95 40.0 ms"), "{line}");
+    }
+
+    #[test]
+    fn an_input_waiting_across_a_summary_is_measured_when_it_is_presented() {
+        let mut s = PaintStats::default();
+        let t0 = Instant::now();
+        s.start(t0);
+        s.add(&Painted::default(), ms(1), true, None);
+        s.input(t0 + ms(4_990));
+        let t5 = t0 + Duration::from_secs(5);
+        assert!(!s.summary(t5).unwrap().contains("input to present"), "not answered yet");
+        s.add(&presented(), ms(2), false, Some(t5 + ms(20)));
+        let line = s.summary(t5 + Duration::from_secs(5)).unwrap();
+        assert!(line.ends_with("input to present p95 30.0 ms"), "{line}");
+    }
+}

@@ -187,6 +187,20 @@ fn reduced_effects_are_observable_and_settable_for_the_session() {
 }
 
 #[test]
+fn the_renderer_is_reported_once_known() {
+    let (mut h, c) = harness();
+    assert_eq!(ok(&mut h, &c, "ui.state", json!({}))["renderer"], Value::Null);
+    for (renderer, name) in [
+        (pdfcraft_ui_egui::effects::Renderer::Software, "software"),
+        (pdfcraft_ui_egui::effects::Renderer::Wgpu, "wgpu"),
+        (pdfcraft_ui_egui::effects::Renderer::OpenGl, "gl"),
+    ] {
+        h.state_mut().effects.renderer = Some(renderer);
+        assert_eq!(ok(&mut h, &c, "ui.state", json!({}))["renderer"], name);
+    }
+}
+
+#[test]
 fn control_resize_reports_observed_dimensions_and_rejects_invalid_sizes() {
     let (mut h, c) = harness();
     for params in [

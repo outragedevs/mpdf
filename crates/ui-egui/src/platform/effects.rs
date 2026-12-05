@@ -185,6 +185,28 @@ impl FrameCap {
     }
 }
 
+/// What draws the window this start, as the desktop app chose it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Renderer {
+    /// wgpu, on whatever adapter it found.
+    Wgpu,
+    /// OpenGL (glow).
+    OpenGl,
+    /// The desktop app's own painter on the processor, which presents only what changed.
+    Software,
+}
+
+impl Renderer {
+    /// The name the control channel reports (`ui.state.renderer`).
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Wgpu => "wgpu",
+            Self::OpenGl => "gl",
+            Self::Software => "software",
+        }
+    }
+}
+
 /// The app's reduced-effects state. Only [`Self::saved_value`] is saved.
 #[derive(Debug, Default)]
 pub struct Effects {
@@ -201,6 +223,10 @@ pub struct Effects {
     pub frame_cap: Option<FrameCap>,
     /// `PDFCRAFT_RENDER_THREADS`, which decides alone when set.
     pub render_threads: Option<usize>,
+    /// What draws the window; `None` until the desktop app says (tests, the web).
+    pub renderer: Option<Renderer>,
+    /// Whether the desktop app's CPU painter draws the window ([`Self::use_cpu_painter`]).
+    cpu_painter: bool,
 }
 
 impl Effects {
@@ -209,8 +235,15 @@ impl Effects {
         match self.mode {
             ReducedEffects::On => true,
             ReducedEffects::Off => false,
-            ReducedEffects::Auto => self.software_renderer == Some(true),
+            ReducedEffects::Auto => self.software_renderer == Some(true) || self.cpu_painter,
         }
+    }
+
+    /// The desktop app's CPU painter draws the window: effects are reduced as on a software
+    /// rasterizer. No adapter is reported, so what is saved stays what the last wgpu start said;
+    /// a later start on a graphics processor doesn't begin with reduced effects because of this one.
+    pub fn use_cpu_painter(&mut self) {
+        self.cpu_painter = true;
     }
 
     /// The adapter of this start, as the desktop app found it.

@@ -175,6 +175,8 @@ impl Host for crate::PdfCraftApp {
             "close_prompt": self.close_request.is_some(),
             // The dialog or prompt holding the window's input, by its title, or null.
             "modal": self.modal_title(),
+            // What draws the window (`wgpu`, `gl` or `software`), or null before the app says.
+            "renderer": self.effects.renderer.map(crate::effects::Renderer::name),
         })
     }
 

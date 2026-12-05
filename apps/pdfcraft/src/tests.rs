@@ -1,3 +1,162 @@
+#[test]
+fn the_cpu_path_is_chosen_in_a_remote_session_without_a_graphics_adapter() {
+    use super::machine::Machine;
+    use super::{RendererChoice::*, draws_in_software};
+    let m = |remote, glass, hw| Machine { remote, glass_remote: glass, hardware_adapter: hw };
+    assert!(draws_in_software(Auto, &m(true, None, Some(false))));
+    assert!(draws_in_software(Auto, &m(false, Some(true), Some(false))));
+    assert!(!draws_in_software(Auto, &m(true, None, Some(true))));
+    assert!(!draws_in_software(Auto, &m(false, Some(false), Some(false))));
+    assert!(draws_in_software(Software, &m(false, None, Some(true))));
+    assert!(!draws_in_software(Wgpu, &m(true, None, Some(false))));
+    assert!(!draws_in_software(Gl, &m(true, None, Some(false))));
+}
+
+#[test]
+fn an_unknown_machine_keeps_wgpu() {
+    use super::machine::Machine;
+    use super::{RendererChoice, draws_in_software};
+    assert!(!draws_in_software(RendererChoice::Auto, &Machine { remote: true, glass_remote: None, hardware_adapter: None }));
+    assert!(!draws_in_software(RendererChoice::Auto, &Machine::default()), "a machine nobody asked about");
+}
+
+#[test]
+fn the_cpu_path_keeps_its_frame_cap_while_scrolling() {
+    assert_eq!(super::frame_cap(30, 15, false).map(|cap| (cap.fps(), cap.scroll_fps())), Some((30, 15)));
+    assert_eq!(super::frame_cap(30, 15, true).map(|cap| (cap.fps(), cap.scroll_fps())), Some((30, 30)));
+    assert!(super::frame_cap(0, 15, true).is_none(), "0 means no cap");
+}
+
+#[test]
+fn the_renderer_line_names_why_the_cpu_draws() {
+    use super::RendererChoice;
+    assert_eq!(
+        super::software_renderer_line(RendererChoice::Auto, None),
+        "renderer: software (CPU painter, remote session without a graphics adapter)"
+    );
+    assert_eq!(
+        super::software_renderer_line(RendererChoice::Software, Some("software")),
+        "renderer: software (CPU painter, PDFCRAFT_RENDERER=software)"
+    );
+    // The value as it was set, so the log matches what the user typed.
+    assert_eq!(super::software_renderer_line(RendererChoice::Software, Some(" Soft ")), "renderer: software (CPU painter, PDFCRAFT_RENDERER=Soft)");
+    assert_eq!(super::software_renderer_line(RendererChoice::Software, Some("cpu")), "renderer: software (CPU painter, PDFCRAFT_RENDERER=cpu)");
+}
+
+/// The value `name` is set to in `c`'s environment, if the command sets it.
+fn env_of<'a>(c: &'a std::process::Command, name: &str) -> Option<&'a str> {
+    c.get_envs().find(|(k, _)| *k == std::ffi::OsStr::new(name)).and_then(|(_, v)| v).and_then(|v| v.to_str())
+}
+
+/// `c`'s arguments, after the program.
+fn args_of(c: &std::process::Command) -> Vec<&str> {
+    c.get_args().filter_map(|a| a.to_str()).collect()
+}
+
+/// A Remote Desktop session on a machine without a graphics processor: where the CPU painter
+/// draws unasked.
+fn machine_remote_no_gpu() -> super::machine::Machine {
+    super::machine::Machine { remote: true, glass_remote: Some(true), hardware_adapter: Some(false) }
+}
+
+#[test]
+fn a_relaunch_forces_wgpu_and_never_restarts_again() {
+    use std::path::Path;
+    let c = super::relaunch_command(Path::new("mpdf.exe"), None, None);
+    assert_eq!(env_of(&c, "PDFCRAFT_RENDERER"), Some("wgpu"));
+    assert!(!super::draws_in_software(super::renderer_choice(Some("wgpu")), &machine_remote_no_gpu()));
+}
+
+/// The relaunch names no files (they wait in the recovery folder) and inherits the rest of this
+/// process: environment apart from the renderer, and working folder.
+#[test]
+fn a_relaunch_runs_this_program_with_the_rest_of_its_environment() {
+    use std::path::Path;
+    let exe = Path::new(r"C:\Program Files\mPDF\mpdf.exe");
+    let c = super::relaunch_command(exe, None, None);
+    assert_eq!(c.get_program(), exe.as_os_str());
+    assert_eq!(args_of(&c), ["--new-window"]);
+    assert_eq!(c.get_envs().count(), 1);
+    assert_eq!(c.get_current_dir(), None, "the working folder is inherited too");
+}
+
+/// Launched with `--control`, the relaunch keeps the control channel on, at the same file: the
+/// new process writes its fresh port and token there.
+#[test]
+fn a_relaunch_keeps_the_control_channel_asked_for() {
+    use std::path::Path;
+    let file = r"C:\Users\me\.pdfcraft-control.json";
+    let c = super::relaunch_command(Path::new("mpdf.exe"), None, Some(file));
+    assert_eq!(args_of(&c), ["--new-window", "--control", file]);
+    let parsed = super::startup::Arguments::parse(args_of(&c).into_iter().map(str::to_owned));
+    assert_eq!(parsed.control_file.as_deref(), Some(file));
+    assert!(parsed.files.is_empty(), "no file is handed over");
+}
+
+/// The new process is told which list of saved documents is its own, and reads it as that list,
+/// not as a file to open, also next to `--control`.
+#[test]
+fn a_relaunch_names_the_list_of_files_to_open() {
+    use std::path::Path;
+    let list = "open-after-restart-1-2-3.list";
+    let file = r"C:\Users\me\.pdfcraft-control.json";
+    let c = super::relaunch_command(Path::new("mpdf.exe"), Some(list), Some(file));
+    assert_eq!(args_of(&c), ["--new-window", "--restart-files", list, "--control", file]);
+    let parsed = super::startup::Arguments::parse(args_of(&c).into_iter().map(str::to_owned));
+    assert_eq!(parsed.restart_files.as_deref(), Some(list));
+    assert_eq!(parsed.control_file.as_deref(), Some(file));
+    assert!(parsed.files.is_empty() && parsed.options.is_empty());
+}
+
+/// When the new process can't be started, the list written for it is removed (nothing else would
+/// ever open it), and the message promises only what the next start brings back.
+#[test]
+fn a_failed_relaunch_removes_its_list_and_says_what_comes_back() {
+    let dir = std::env::temp_dir().join(format!("mpdf-relaunch-failed-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let store = pdfcraft_ui_egui::RecoveryStore::new(&dir);
+    let list = store.write_restart_files(&["a.pdf".to_string()]).unwrap().expect("a list");
+    let other = store.write_restart_files(&["b.pdf".to_string()]).unwrap().expect("a list");
+    let error = std::io::Error::new(std::io::ErrorKind::NotFound, "no such program");
+    let message = super::relaunch_failed(&error, "lost", Some(&list), Some(&store));
+    assert!(!dir.join(&list).exists(), "the list is removed");
+    assert!(dir.join(&other).exists(), "another restart's list stays");
+    assert!(message.contains("no such program") && message.contains("lost"), "{message}");
+    assert!(message.contains("offers the unsaved changes") && message.contains("reopen last session"), "{message}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The new process opens a window of its own: it never only brings another running mPDF
+/// forward, which would leave no window offering the unsaved changes.
+#[test]
+fn a_relaunch_never_hands_off_to_a_running_mpdf() {
+    use std::path::Path;
+    let c = super::relaunch_command(Path::new("mpdf.exe"), None, None);
+    let parsed = super::startup::Arguments::parse(args_of(&c).into_iter().map(str::to_owned));
+    assert!(!parsed.may_hand_off());
+}
+
+#[test]
+fn the_cpu_painter_reduces_effects_quietly_and_reports_itself() {
+    use pdfcraft_ui_egui::effects::{self, Renderer};
+    let mut app = super::PdfCraftApp::new();
+    app.effects.frame_cap = super::frame_cap(effects::DEFAULT_MAX_FPS, effects::DEFAULT_SCROLL_FPS, true);
+    super::cpu_painter_started(&mut app);
+    assert_eq!(app.effects.renderer, Some(Renderer::Software));
+    assert!(app.effects.reduced());
+    assert!(app.toast.is_none(), "drawing on the CPU was chosen; no notice about a slow adapter");
+    let saved: serde_json::Value = serde_json::from_str(&app.persist()).unwrap_or_default();
+    assert_eq!(saved[effects::KEY], false, "a later wgpu start on a GPU doesn't begin reduced");
+    let line = super::effects_line(&app, false, 2);
+    assert!(line.contains("own damage tracking"), "{line}");
+    assert!(!line.contains("partial repaint"), "{line}");
+    assert!(line.contains("max 30 fps,"), "no slower rate while scrolling: {line}");
+
+    let mut gpu = super::PdfCraftApp::new();
+    super::adapter_found(&mut gpu, eframe::wgpu::DeviceType::Cpu);
+    assert!(super::effects_line(&gpu, false, 2).contains("partial repaint requested"));
+}
+
 /// The lockfile package block for `name`, or a panic naming the missing package.
 fn locked_package(root: &std::path::Path, name: &str) -> String {
     let lock = std::fs::read_to_string(root.join("Cargo.lock")).expect("Cargo.lock");
@@ -51,7 +210,7 @@ fn endpoint() -> std::io::Result<Endpoint> {
 /// test (declared before the instance, so it's released after the device is dropped).
 static GPU: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-fn gpu() -> std::sync::MutexGuard<'static, ()> {
+pub(crate) fn gpu() -> std::sync::MutexGuard<'static, ()> {
     // A test that panicked while holding it leaves nothing to clean up.
     GPU.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
@@ -124,6 +283,12 @@ fn opengl_is_the_fallback_unless_a_renderer_was_chosen() {
     for gl in ["gl", "OpenGL", "glow"] {
         assert_eq!(renderer_choice(Some(gl)), RendererChoice::Gl);
     }
+    // The CPU painter exists on Windows alone.
+    let software = if cfg!(target_os = "windows") { RendererChoice::Software } else { RendererChoice::Auto };
+    for cpu in ["software", " Soft ", "CPU"] {
+        assert_eq!(renderer_choice(Some(cpu)), software, "{cpu}");
+    }
+    assert!(!retry_with_gl(RendererChoice::Software, false));
     // Retried with OpenGL only when wgpu failed to start by default, never after the app ran.
     assert!(retry_with_gl(RendererChoice::Auto, false));
     assert!(!retry_with_gl(RendererChoice::Auto, true));

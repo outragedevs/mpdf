@@ -192,6 +192,7 @@ impl PdfCraftApp {
             save_prompt_attention: false,
             pending_overwrite: None,
             save_override: None,
+            restart_store: None,
             props_draft: None,
             attachment_description_draft: None,
             view_draft: None,
@@ -644,6 +645,13 @@ impl eframe::App for PdfCraftApp {
     /// every open tab, keeps running; see `frame_guard`.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.begin_logic();
+        // On its own: a frame whose logic panics must not keep the work from the next process.
+        self.guarded_frame(|app| app.answer_restart(ctx));
+        // Ready to restart, the documents are what their snapshots hold: nothing may change them
+        // any more (a queued edit, a job's result, a key), as the next process wouldn't see it.
+        if restart::ready(ctx) {
+            return;
+        }
         self.guarded_frame(|app| app.logic_unguarded(ctx));
         if self.frame_panicked {
             self.close_after_panic(ctx);
@@ -652,6 +660,11 @@ impl eframe::App for PdfCraftApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.begin_ui();
+        // As in `logic`: after the restart's snapshots, no click or key reaches a document.
+        if restart::ready(ui.ctx()) {
+            self.end_ui();
+            return;
+        }
         self.guarded_frame(|app| app.ui_unguarded(ui));
         self.end_ui();
         if self.perf.enabled() {
@@ -664,6 +677,126 @@ impl eframe::App for PdfCraftApp {
 }
 
 impl PdfCraftApp {
+    /// The window can no longer be shown and a restart was asked for (`platform::restart`): keep
+    /// every unsaved change for the next process and close without the "save changes?" question,
+    /// which nobody could see. Typing not yet in its document goes in first, as Save does; every
+    /// document with unsaved changes then gets a recovery snapshot, also while autosave is off,
+    /// which the next start offers through its usual recovery question. The paths of the other
+    /// documents are written to the recovery folder, best effort, in a list of this restart's own
+    /// (`RecoveryStore::write_restart_files`, named by `restart::files_to_open`) for the process
+    /// it starts to open, and the recovery folder is let go.
+    ///
+    /// Unsaved work is never left behind: when typing can't go into its document, text is in no
+    /// document, or a snapshot can't be written, the restart is refused and the window and its
+    /// documents stay.
+    ///
+    /// What is not yet or not at all a document is deliberately neither kept nor a reason to
+    /// refuse: the Combine files list, images waiting in "Create PDF from images", files still
+    /// opening or waiting for their password, and saved documents in no file (a compare report,
+    /// an attachment in its own tab). Each still has its source (a file, the attachment in its
+    /// document, the control channel's client), a normal quit drops them without asking
+    /// too, and refusing would keep a window that can no longer be shown waiting on a dialog
+    /// nobody can see.
+    pub(crate) fn answer_restart(&mut self, ctx: &egui::Context) {
+        let Some(reason) = restart::pending(ctx) else { return };
+        log::warn!("getting ready to restart: {reason}");
+        let mut typing: Vec<DocId> = Vec::new();
+        for i in 0..self.views.len() {
+            if let Some(id) = self.views.get(i).map(|v| v.id).filter(|id| !typing.contains(id))
+                && self.has_unsaved_typing(i)
+            {
+                typing.push(id);
+            }
+        }
+        // Typing that can't go into its document (text the standard fonts can't draw) would be
+        // lost with the window, as Save refuses it too: such a document stops the restart.
+        let mut failed: Vec<String> = Vec::new();
+        for id in typing {
+            if !self.commit_typing_in(id) {
+                failed.extend(self.session.get(id).map(|d| d.name.clone()));
+            }
+        }
+        // Text in no document (set aside, or a comment being written) is in no snapshot either,
+        // as closing the window asks about it: its document stops the restart until it is
+        // copied, finished or discarded.
+        for view in &self.views {
+            if !view.loose_texts().is_empty()
+                && let Some(doc) = self.session.get(view.id)
+                && !failed.contains(&doc.name)
+            {
+                failed.push(doc.name.clone());
+            }
+        }
+        // Autosave off: snapshots just for the restart, where the next start looks for them.
+        let one_off = self.recovery.is_none();
+        let store = self.recovery.clone().or_else(|| self.restart_store.clone()).or_else(|| RecoveryStore::default_dir().map(RecoveryStore::new));
+        if let Some(store) = &store {
+            self.autosave_into(store);
+        }
+        // Each document with unsaved changes has its snapshot now, or it names itself here.
+        let mut seen: Vec<DocId> = Vec::new();
+        for view in &self.views {
+            if seen.contains(&view.id) {
+                continue;
+            }
+            seen.push(view.id);
+            if let Some(doc) = self.session.get(view.id).filter(|d| d.dirty && (store.is_none() || self.session.autosave_due(view.id)))
+                && !failed.contains(&doc.name)
+            {
+                failed.push(doc.name.clone());
+            }
+        }
+        if !failed.is_empty() {
+            let why = format!("unsaved changes in {} could not be kept for a restart", failed.join(", "));
+            log::error!("{why}; not restarting");
+            if one_off && let Some(store) = &store {
+                // Nothing removes these once the documents are saved: take them back, and leave
+                // the documents due so the next attempt writes them again.
+                for (doc, key) in std::mem::take(&mut self.recovery_keys) {
+                    store.remove(&key);
+                    self.session.autosave_failed(doc);
+                }
+            }
+            restart::refuse(ctx, why);
+            return;
+        }
+        // The saved documents, in tab order, for the next start to open as it opens any file.
+        // A saved document in no file (a compare report, an attachment opened in its own tab)
+        // has nothing to open again: like staging, it still has its source, and is dropped.
+        let mut paths: Vec<String> = Vec::new();
+        for view in &self.views {
+            let Some(doc) = self.session.get(view.id).filter(|d| !d.dirty) else { continue };
+            match &doc.path {
+                Some(path) if !paths.contains(path) => paths.push(path.clone()),
+                Some(_) => {}
+                None => log::warn!("{} is in no file and doesn't open again after the restart", doc.name),
+            }
+        }
+        let list = match &store {
+            Some(store) => store.write_restart_files(&paths).unwrap_or_else(|e| {
+                log::warn!("the files to open after the restart couldn't be written down ({e}); {} saved document(s) don't open again", paths.len());
+                None
+            }),
+            None => {
+                log::warn!("no recovery folder: {} saved document(s) don't open again after the restart", paths.len());
+                None
+            }
+        };
+        // Let go before the next process starts, so it offers the snapshots as it offers a
+        // crash's. That is the whole handoff, on purpose: a window another launch opens in the
+        // same moment (one turned away by this closing window) may offer them too, as two windows
+        // started after a crash both do; whichever restores a document has it, and nothing is
+        // deleted unasked. Reserving them for the next process would need a handoff of its own
+        // for a rare event on top of a rare event.
+        if let Some(store) = &self.recovery {
+            store.release();
+        }
+        restart::answer(ctx, list);
+        self.close_request = None;
+        self.allow_quit = true;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+
     fn logic_unguarded(&mut self, ctx: &egui::Context) {
         #[cfg(test)]
         self.injected_panic(crate::frame_guard::FramePart::Logic);
