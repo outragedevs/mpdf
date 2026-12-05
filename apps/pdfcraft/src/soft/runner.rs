@@ -18,7 +18,9 @@
 //!
 //! - **Pacing.** Frames are [`Setup::frame_interval`] apart ([`super::pacing::frame_interval`]), as
 //!   there is no display to wait for. Over Remote Desktop that keeps a burst of wheel events from
-//!   becoming a queue of frames each to be encoded and sent.
+//!   becoming a queue of frames each to be encoded and sent. The session is read again on
+//!   resize, scale change, uncover and focus, and once more 1.5 s later ([`SessionWatch`]); a move
+//!   between Remote Desktop and the console changes the pacing with it.
 //! - **Unchanged frames.** Each frame asks egui's `DamageTracker` whether its shapes look like the
 //!   last frame's; such a frame is neither tessellated nor painted nor presented
 //!   ([`needs_paint`]), but its texture changes are still taken in ([`Painter::skip`]).
@@ -69,10 +71,10 @@ use winit::window::{Window, WindowId};
 use super::compose::FrameInput;
 use super::fault::Fault;
 use super::loop_rules::{
-    OwedFrame, PaintAnswer, RESTART_POLL, RESTART_WAIT, Recovery, answer_paint, on_present_failure, restart_retry_after, retry_after, saves_geometry,
-    session_change, waits_for_retry,
+    OwedFrame, PaintAnswer, RESTART_POLL, RESTART_WAIT, Recovery, SessionWatch, answer_paint, on_present_failure, restart_retry_after, retry_after,
+    saves_geometry, waits_for_retry,
 };
-use super::pacing::{HIDDEN_INTERVAL, earliest_frame, needs_paint, wake_at};
+use super::pacing::{HIDDEN_INTERVAL, earliest_frame, frame_interval, needs_paint, wake_at};
 use super::painter::Painter;
 use super::raster::PixelRect;
 use super::stats::{PaintStats, Painted};
@@ -329,6 +331,15 @@ impl Handler<'_> {
         }
     }
 
+    /// Frames are paced for the session as last read: one that turned remote is paced as a
+    /// remote one from now on, and the other way round.
+    fn follow_session(&mut self) {
+        if let Some(remote) = self.running.as_mut().and_then(|running| running.session_changed.take()) {
+            self.frame_interval = frame_interval(remote);
+            log::debug!("frames are now at least {:?} apart", self.frame_interval);
+        }
+    }
+
     fn earliest(&self, hidden: bool) -> Instant {
         let paced = earliest_frame(self.last_frame, self.frame_interval, self.hidden_until, hidden);
         // After a failed paint, nothing is painted before its retry is due.
@@ -344,6 +355,12 @@ impl Handler<'_> {
             // due, so the redraw still draws it if it comes late.
             self.frame(event_loop, true);
         }
+        if let Some(running) = self.running.as_mut()
+            && running.session.due(now)
+        {
+            running.read_session();
+        }
+        self.follow_session();
         let window = self.running.as_ref().map(|running| Arc::clone(&running.window));
         let is_hidden = window.as_deref().is_some_and(hidden);
         if let (Some(when), Some(window)) = (self.next_repaint, &window)
@@ -362,6 +379,12 @@ impl Handler<'_> {
             }
         }
         let wake = wake_at(self.next_repaint.map(|when| when.max(self.earliest(is_hidden))), self.owed.deadline());
+        // The later read of the session, the only wake-up while nothing else is due.
+        let recheck = self.running.as_ref().and_then(|running| running.session.recheck_at());
+        let wake = match (wake, recheck) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
         event_loop.set_control_flow(wake.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }
 
@@ -624,8 +647,11 @@ struct Running<'a> {
     normal_geometry: Option<WindowGeometry>,
     /// What the painter drew, summed up in the diagnostics log; `None` while diagnostics are off.
     stats: Option<PaintStats>,
-    /// Whether the session was remote when last read, to log when that changes.
-    remote: Option<bool>,
+    /// Whether the session is shown remotely, read again after events that may change it.
+    session: SessionWatch,
+    /// The session turned remote or local since the loop last looked: the new value, for the
+    /// frame pacing.
+    session_changed: Option<bool>,
     /// The window was shown again since the loop last answered that.
     uncovered: bool,
     /// A frame was painted and the window shown.
@@ -773,7 +799,8 @@ impl<'a> Running<'a> {
             restored,
             normal_geometry,
             stats,
-            remote: Some(remote_session()),
+            session: SessionWatch::new(Some(remote_session())),
+            session_changed: None,
             uncovered: false,
             shown: false,
             close: false,
@@ -806,21 +833,28 @@ impl<'a> Running<'a> {
         guarded(|| painter.expose(area))
     }
 
-    /// The session turned remote or local: logged once. The frame interval stays as it was
-    /// chosen at start, and the picture is not invalidated: the kept pixels still hold.
-    fn check_session(&mut self) {
+    /// An event that may mean the session changed: it is read now and once more a moment later,
+    /// as Windows may report the change after the window's last event about it.
+    fn session_event(&mut self) {
+        self.session.trigger(Instant::now());
+        self.read_session();
+    }
+
+    /// Reads the session. A change is logged once and handed to the loop, whose frame pacing
+    /// follows it; the picture is not invalidated: the kept pixels still hold.
+    fn read_session(&mut self) {
         let remote = Some(remote_session());
-        if let Some(line) = session_change(self.remote, remote) {
+        if let Some(line) = self.session.read(remote) {
             log::info!("{line}");
+            self.session_changed = remote;
         }
-        self.remote = remote;
     }
 
     fn on_window_event(&mut self, event: &WindowEvent) -> Reaction {
         let mut now = false;
         match event {
             WindowEvent::Resized(_) => {
-                self.check_session();
+                self.session_event();
                 // The size in the event can be stale; the painter reads the window's own, and
                 // draws whole when it differs from the last frame's. A minimized window reports no
                 // size and is not drawn; restored at its old size, its kept pixels still hold.
@@ -828,7 +862,7 @@ impl<'a> Running<'a> {
                 now = size.width > 0 && size.height > 0;
             }
             WindowEvent::ScaleFactorChanged { .. } => {
-                self.check_session();
+                self.session_event();
                 self.painter.invalidate();
             }
             WindowEvent::Occluded(occluded) => {
@@ -839,11 +873,13 @@ impl<'a> Running<'a> {
                 // same; while winit is busy it hands the paint on without one, and this is what
                 // still gets the window shown.
                 if !*occluded {
-                    self.check_session();
+                    self.session_event();
                     self.uncovered = true;
                     self.ctx.request_repaint_of(ViewportId::ROOT);
                 }
             }
+            // Back at the keyboard (also after a move to another session): read the session again.
+            WindowEvent::Focused(true) => self.session_event(),
             WindowEvent::CloseRequested => {
                 if self.close {
                     return Reaction::Close;

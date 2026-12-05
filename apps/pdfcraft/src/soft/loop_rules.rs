@@ -153,6 +153,66 @@ pub(crate) fn session_change(was_remote: Option<bool>, remote: Option<bool>) -> 
     }
 }
 
+/// How long after an event that may mean a session change the session is read once more. Windows
+/// can report a move to another session (to the console, back to Remote Desktop) after the
+/// window's last event about it: a move to the console resized the window 0.19 s before the
+/// session counted as the console's.
+pub(crate) const SESSION_RECHECK: Duration = Duration::from_millis(1500);
+
+/// Whether the session is shown remotely, read again after the events that may mean it changed.
+#[derive(Debug)]
+pub(crate) struct SessionWatch {
+    /// The value last read.
+    remote: Option<bool>,
+    /// When to read it once more after the last such event.
+    recheck_at: Option<Instant>,
+}
+
+impl SessionWatch {
+    /// Watches a session read as `remote` at start.
+    pub(crate) fn new(remote: Option<bool>) -> Self {
+        Self { remote, recheck_at: None }
+    }
+
+    /// An event that may mean the session changed came at `now`: besides reading it now, read it
+    /// once more [`SESSION_RECHECK`] later. A later event moves that read later still.
+    pub(crate) fn trigger(&mut self, now: Instant) {
+        // A delay too long to add is a read never due.
+        self.recheck_at = now.checked_add(SESSION_RECHECK);
+    }
+
+    /// When the loop has to wake for the next read; `None` while none is pending.
+    pub(crate) fn recheck_at(&self) -> Option<Instant> {
+        self.recheck_at
+    }
+
+    /// Whether the pending read is due at `now`; it is then taken.
+    pub(crate) fn due(&mut self, now: Instant) -> bool {
+        if self.recheck_at.is_some_and(|at| at <= now) {
+            self.recheck_at = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// The session was read as `remote`: the log line if that changed it, which is then the
+    /// value compared with.
+    pub(crate) fn read(&mut self, remote: Option<bool>) -> Option<&'static str> {
+        let line = session_change(self.remote, remote);
+        if remote.is_some() {
+            self.remote = remote;
+        }
+        line
+    }
+
+    /// The value last read.
+    #[cfg(test)]
+    pub(crate) fn remote(&self) -> Option<bool> {
+        self.remote
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::{Duration, Instant};
@@ -264,5 +324,38 @@ mod tests {
         assert_eq!(session_change(Some(true), Some(true)), None);
         assert_eq!(session_change(None, Some(true)), None, "nothing to compare with");
         assert_eq!(session_change(Some(true), None), None);
+    }
+
+    #[test]
+    fn a_session_change_after_the_last_event_is_found_by_the_later_read() {
+        let t0 = Instant::now();
+        let mut watch = SessionWatch::new(Some(true));
+        // A resize as the session moves to the console: read at once, still remote.
+        watch.trigger(t0);
+        assert_eq!(watch.read(Some(true)), None);
+        assert_eq!(watch.recheck_at(), Some(t0 + SESSION_RECHECK), "the loop wakes for the later read");
+        // Windows counts the session as the console's only now; no event says so.
+        assert!(!watch.due(t0 + Duration::from_millis(190)));
+        assert!(watch.due(t0 + SESSION_RECHECK));
+        assert_eq!(watch.read(Some(false)), Some("session became local"));
+        assert_eq!(watch.remote(), Some(false));
+        assert!(!watch.due(t0 + SESSION_RECHECK * 2), "one later read per event, no polling");
+        assert_eq!(watch.recheck_at(), None);
+        assert_eq!(watch.read(Some(false)), None, "logged once");
+        // Back to Remote Desktop: compared with the value read last, not the one from the start.
+        watch.trigger(t0 + SESSION_RECHECK * 3);
+        assert_eq!(watch.read(Some(true)), Some("session became remote"));
+    }
+
+    #[test]
+    fn a_later_event_moves_the_later_read() {
+        let t0 = Instant::now();
+        let mut watch = SessionWatch::new(None);
+        watch.trigger(t0);
+        watch.trigger(t0 + Duration::from_secs(1));
+        assert!(!watch.due(t0 + SESSION_RECHECK));
+        assert!(watch.due(t0 + Duration::from_secs(1) + SESSION_RECHECK));
+        assert_eq!(watch.read(None), None);
+        assert_eq!(watch.remote(), None, "an unknown read changes nothing");
     }
 }
