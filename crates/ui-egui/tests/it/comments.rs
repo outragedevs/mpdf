@@ -4912,8 +4912,8 @@ fn hotbar_floating_picker_does_not_overlap_rendered_bar() {
 }
 
 fn edit_composer_preserves_only_typewriter_whitespace(kind: u8) {
-    let shots = std::env::var_os("PDFCRAFT_COMPOSER_SHOTS").is_some();
     let _gpu = crate::gpu();
+    let shots = std::env::var_os("PDFCRAFT_COMPOSER_SHOTS").is_some();
     use pdfcraft_engine::{Edit, NewAnnotation, NoteIcon, Shape, Style};
     let mut h = harness(move |app| {
         app.set_option("layout", "single").unwrap();

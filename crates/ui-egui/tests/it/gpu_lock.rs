@@ -11,8 +11,8 @@
 //! don't count. A test needs the lock when it, or a function in the same file that it calls,
 //! renders: `h.render()`, `set_render_every_step` (every later step renders), a renderer built
 //! with `.wgpu()` or `.wgpu_setup()`, or a `"ui.screenshot"` request over the control channel
-//! (the harness renders to answer it). The lock counts when it is held for as long as the
-//! harness lives: see [`holds_lock`].
+//! (the harness renders to answer it). The lock counts when it is held for the function's whole
+//! run: see [`holds_lock`].
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -47,10 +47,11 @@ impl<'ast> Visit<'ast> for Body {
     }
 
     fn visit_expr_call(&mut self, call: &'ast syn::ExprCall) {
+        // `shot(…)` or `helpers::shot(…)`: helpers are matched by their last name.
         if let syn::Expr::Path(path) = &*call.func
-            && let Some(name) = path.path.get_ident()
+            && let Some(name) = path.path.segments.last()
         {
-            self.calls.insert(name.to_string());
+            self.calls.insert(name.ident.to_string());
         }
         syn::visit::visit_expr_call(self, call);
     }
@@ -103,12 +104,12 @@ impl<'ast> Visit<'ast> for MentionsHarness {
     }
 }
 
-/// Whether `f` holds the lock for as long as its harness lives: a statement of its own block,
-/// `let _gpu = crate::gpu();` (or `gpu()`), bound to a name and before the harness (`let mut h`,
-/// `let (mut h, c)`). Not enough: `let _ = gpu()` or `drop(gpu())`, which release it at once; a
-/// guard inside an `if` or a loop, or one declared after the harness, which is dropped while the
-/// harness still owns the device it destroys later; a guard taken only under a condition, which
-/// leaves every other way to a render unguarded; and a guard in a function whose signature names
+/// Whether `f` holds the lock for its whole run: its first statement (after `use` items) is
+/// `let _gpu = crate::gpu();` (or `gpu()`), bound to a name, and the guard is never passed to
+/// `drop`. Anything before the guard may already have made a device (`Harness::builder().wgpu()`)
+/// or a harness that outlives it. Not enough: `let _ = gpu()` or `drop(gpu())`, which release it
+/// at once; a guard inside an `if` or a loop; a guard taken only under a condition, which leaves
+/// every other way to a render unguarded; and a guard in a function whose signature names
 /// `Harness`, because that harness outlives it.
 fn holds_lock(f: &syn::ItemFn) -> bool {
     let mut harness = MentionsHarness(false);
@@ -116,18 +117,40 @@ fn holds_lock(f: &syn::ItemFn) -> bool {
     if harness.0 {
         return false;
     }
-    for stmt in &f.block.stmts {
-        let syn::Stmt::Local(local) = stmt else {
-            continue;
-        };
-        if binds_harness(&local.pat) {
-            return false;
-        }
-        if local.init.as_ref().is_some_and(|init| is_gpu_call(&init.expr)) && !is_wild(&local.pat) {
-            return true;
-        }
+    let Some(syn::Stmt::Local(local)) = f.block.stmts.iter().find(|s| !matches!(s, syn::Stmt::Item(syn::Item::Use(_)))) else {
+        return false;
+    };
+    let syn::Pat::Ident(guard) = strip_type(&local.pat) else {
+        return false;
+    };
+    if !local.init.as_ref().is_some_and(|init| is_gpu_call(&init.expr)) {
+        return false;
     }
-    false
+    let mut drops = Drops { guard: guard.ident.to_string(), found: false };
+    drops.visit_block(&f.block);
+    !drops.found
+}
+
+/// Whether a block passes the named guard to `drop` (or `std::mem::drop`).
+struct Drops {
+    guard: String,
+    found: bool,
+}
+
+impl<'ast> Visit<'ast> for Drops {
+    fn visit_expr_call(&mut self, call: &'ast syn::ExprCall) {
+        let is_drop = matches!(&*call.func, syn::Expr::Path(p) if p.path.segments.last().is_some_and(|s| s.ident == "drop"));
+        let of_guard = call.args.iter().any(|a| matches!(a, syn::Expr::Path(p) if p.path.is_ident(self.guard.as_str())));
+        self.found |= is_drop && of_guard;
+        syn::visit::visit_expr_call(self, call);
+    }
+}
+
+fn strip_type(pat: &syn::Pat) -> &syn::Pat {
+    match pat {
+        syn::Pat::Type(typed) => strip_type(&typed.pat),
+        other => other,
+    }
 }
 
 /// `gpu()` or `crate::gpu()`, called with nothing and not wrapped in anything.
@@ -136,23 +159,6 @@ fn is_gpu_call(expr: &syn::Expr) -> bool {
         return false;
     };
     call.args.is_empty() && matches!(&*call.func, syn::Expr::Path(p) if p.path.segments.last().is_some_and(|s| s.ident == "gpu"))
-}
-
-fn binds_harness(pat: &syn::Pat) -> bool {
-    match pat {
-        syn::Pat::Ident(binding) => binding.ident == "h",
-        syn::Pat::Tuple(tuple) => tuple.elems.iter().any(binds_harness),
-        syn::Pat::Type(typed) => binds_harness(&typed.pat),
-        _ => false,
-    }
-}
-
-fn is_wild(pat: &syn::Pat) -> bool {
-    match pat {
-        syn::Pat::Wild(_) => true,
-        syn::Pat::Type(typed) => is_wild(&typed.pat),
-        _ => false,
-    }
 }
 
 /// The tests in `source` that render without holding the lock.
@@ -324,6 +330,41 @@ fn lock_commented_out() {
 }
 
 #[test]
+fn device_before_the_lock() {
+    let builder = Harness::builder().wgpu();
+    let _gpu = crate::gpu();
+    let mut h = builder.build();
+}
+
+#[test]
+fn guard_dropped_before_the_render() {
+    let _gpu = crate::gpu();
+    let mut h = harness();
+    drop(_gpu);
+    h.render().unwrap();
+}
+
+mod helpers {
+    pub fn module_shot(h: &mut Harness<'static, App>) {
+        h.render().unwrap();
+    }
+}
+
+#[test]
+fn through_a_module_path() {
+    let mut h = harness();
+    helpers::module_shot(&mut h);
+}
+
+#[test]
+fn lock_after_a_use() {
+    use std::fmt::Write;
+    let _gpu = crate::gpu();
+    let mut h = harness();
+    h.render().unwrap();
+}
+
+#[test]
 fn only_a_comment_mentions_rendering() {
     // Do not call h.render() here, and no "wgpu()" either.
     let mut h = harness();
@@ -346,6 +387,9 @@ fn only_a_comment_mentions_rendering() {
             "lock_after_the_harness",
             "lock_dropped_at_once",
             "lock_commented_out",
+            "device_before_the_lock",
+            "guard_dropped_before_the_render",
+            "through_a_module_path",
         ]
     );
 }
