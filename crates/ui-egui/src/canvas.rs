@@ -3531,16 +3531,26 @@ pub fn document_area(app: &mut PdfCraftApp, index: usize, ui: &mut egui::Ui) {
     let mut page_out = PageOut::default();
     // Where the content starts on screen this pass: egui puts it on the nearest device pixel.
     let mut content_origin = None;
+    let software = app.effects.renderer == Some(crate::effects::Renderer::Software);
     // Keyed by the view, not the document: with one document in both panes of split view, shared
     // ids gave the main pane's clicks on the page to the second pane's widgets.
     let out = page_scroll(ui, scroll, egui::Id::unique(("page-view-scope", view.view_key())), page_edge_shadows, |ui, viewport| {
         content_origin = Some(ui.max_rect().min);
-        draw_pages(ui, viewport, view, &env, &mut page_out, &mut app.signature_preview)
+        // What the CPU painter moves with the pages: this closure's shapes, not the backdrop
+        // behind them or the scroll bars over them (`scroll_shift::ContentMark`).
+        if software {
+            crate::scroll_shift::mark_content(ui, crate::scroll_shift::ContentMark::Start);
+        }
+        let drawn = draw_pages(ui, viewport, view, &env, &mut page_out, &mut app.signature_preview);
+        if software {
+            crate::scroll_shift::mark_content(ui, crate::scroll_shift::ContentMark::End);
+        }
+        drawn
     });
     // The CPU painter is told where the pages scroll and how far, in the pixels they were drawn
     // at. A second page view on screen this pass (split view) withdraws it
     // (`scroll_shift::publish`).
-    if app.effects.renderer == Some(crate::effects::Renderer::Software)
+    if software
         && let Some(shift) = content_origin.and_then(|origin| crate::scroll_shift::drawn(out.inner_rect.intersect(ui.clip_rect()), origin, ppp))
     {
         crate::scroll_shift::publish(ui.ctx(), shift);

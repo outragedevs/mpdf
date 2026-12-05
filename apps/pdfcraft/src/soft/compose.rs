@@ -14,6 +14,7 @@ use super::damage::{Damage, ScrollRegion, area, mix, present_bounds};
 use super::marks::{content_anchor, mark, mark_content, mesh_seed, texture_seed};
 use super::raster::{MeshJob, PixelRect, SUBPIXEL, Target, Texture, blit_exact, draw_mesh, pack};
 use super::stats::Painted;
+use pdfcraft_ui_egui::scroll_shift::{self, ContentMark};
 
 /// What one frame draws.
 pub(crate) struct FrameInput<'a> {
@@ -206,9 +207,15 @@ impl Composer {
             }
         }
         let mut items: Vec<Item<'_>> = Vec::with_capacity(frame.primitives.len());
+        // Whether the page view's own shapes are being read (`scroll_shift::ContentMark`).
+        let mut in_view = false;
         for primitive in frame.primitives {
             let mesh = match &primitive.primitive {
                 Primitive::Mesh(mesh) => mesh,
+                Primitive::Callback(callback) if let Some(mark) = scroll_shift::content_mark(callback) => {
+                    in_view = mark == ContentMark::Start;
+                    continue;
+                }
                 Primitive::Callback(_) => {
                     if !core::mem::replace(&mut self.warned_callback, true) {
                         log::warn!("a paint callback was skipped: the software renderer has no GPU to run it on");
@@ -218,9 +225,12 @@ impl Composer {
             };
             let clip = PixelRect::from_points(primitive.clip_rect, scale).intersect(window);
             let version = self.textures.get(&mesh.texture_id).map_or(0, |stored| stored.version);
-            // Content of the scroll region is what its clip keeps inside the region; anything
-            // else over it (a tooltip, a menu) floats and is drawn where egui put it.
-            let content = region.filter(|region| !clip.is_empty() && clip.intersect(region.rect) == clip && !floats(mesh, scale, frame.floating));
+            // Content of the scroll region is what the page view paints in its scroll area and
+            // its clip keeps inside the region. Anything else over it floats and is drawn where
+            // egui put it: the backdrop behind the pages and the scroll bars over them, which
+            // stay put although they share the region's clip, and a tooltip or a menu.
+            let content =
+                region.filter(|region| in_view && !clip.is_empty() && clip.intersect(region.rect) == clip && !floats(mesh, scale, frame.floating));
             let (bounds, anchor) = match content {
                 Some(region) => {
                     let anchor = content_anchor(mesh, scale, region);

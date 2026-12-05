@@ -27,17 +27,31 @@ use crate::soft::damage::ScrollRegion;
 use crate::soft::raster::PixelRect;
 use crate::soft::stats::Painted;
 
-/// `pages` empty pages of 595×842 points (A4).
-fn pages_pdf(pages: usize) -> Vec<u8> {
+/// `pages` empty pages of 595×842 points (A4). Without a cross-reference table when `damaged`:
+/// the file opens repaired, with a notice above the pages that moves the page view down.
+fn pages_pdf(pages: usize, damaged: bool) -> Vec<u8> {
     let kids: Vec<String> = (0..pages).map(|i| format!("{} 0 R", 3 + i)).collect();
-    let mut pdf = format!(
-        "%PDF-1.7\n1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n2 0 obj << /Type /Pages /Kids [{}] /Count {pages} /MediaBox [0 0 595 842] >> endobj\n",
-        kids.join(" ")
-    );
-    for i in 0..pages {
-        pdf.push_str(&format!("{} 0 obj << /Type /Page /Parent 2 0 R >> endobj\n", 3 + i));
+    let mut objects = vec![
+        "<< /Type /Catalog /Pages 2 0 R >>".to_owned(),
+        format!("<< /Type /Pages /Kids [{}] /Count {pages} /MediaBox [0 0 595 842] >>", kids.join(" ")),
+    ];
+    objects.extend((0..pages).map(|_| "<< /Type /Page /Parent 2 0 R >>".to_owned()));
+    let mut pdf = String::from("%PDF-1.7\n");
+    let mut offsets = Vec::new();
+    for (i, object) in objects.iter().enumerate() {
+        offsets.push(pdf.len());
+        pdf.push_str(&format!("{} 0 obj {object} endobj\n", i + 1));
     }
-    pdf.push_str("trailer << /Root 1 0 R >>\n%%EOF");
+    if damaged {
+        pdf.push_str("trailer << /Root 1 0 R >>\n%%EOF");
+        return pdf.into_bytes();
+    }
+    let xref = pdf.len();
+    pdf.push_str(&format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1));
+    for offset in offsets {
+        pdf.push_str(&format!("{offset:010} 00000 n \n"));
+    }
+    pdf.push_str(&format!("trailer << /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF", objects.len() + 1));
     pdf.into_bytes()
 }
 
@@ -94,7 +108,8 @@ struct View {
 
 impl View {
     /// `pages` pages at `scale` pixels per point in a window of `size` points.
-    fn new(pages: usize, scale: f32, size: egui::Vec2) -> Self {
+    fn new(pages: usize, layout: Layout) -> Self {
+        let Layout { scale, size, left, panel, damaged } = layout;
         let painters = Rc::new(RefCell::new(Painters::default()));
         let harness = Harness::builder()
             .with_size(size)
@@ -106,8 +121,8 @@ impl View {
                 app.set_option("language", "en").expect("a known option");
                 app.effects.renderer = Some(Renderer::Software);
                 app.effects.use_cpu_painter();
-                app.open_bytes("pages.pdf", None, pages_pdf(pages)).expect("the document opens");
-                for (k, v) in [("left", "closed"), ("panel", "none"), ("layout", "continuous"), ("zoom", "100")] {
+                app.open_bytes("pages.pdf", None, pages_pdf(pages, damaged)).expect("the document opens");
+                for (k, v) in [("left", left), ("panel", panel), ("layout", "continuous"), ("zoom", "100")] {
                     app.set_option(k, v).expect("a known option");
                 }
                 app
@@ -175,10 +190,27 @@ impl View {
     }
 }
 
-/// Scrolls a page view of `size` points at `scale` by the wheel, fast and then slowly, and
-/// checks every frame.
-fn scrolls_by_moving_pixels(scale: f32, size: egui::Vec2) {
-    let mut view = View::new(30, scale, size);
+/// Where the page view sits in the window: the window's size in points and its scale, the
+/// tools panel on the left (`"open"` or `"closed"`), the panel on the right (`"none"` or one of
+/// them), and whether a notice about a repaired file sits above the pages.
+#[derive(Clone, Copy, Debug)]
+struct Layout {
+    scale: f32,
+    size: egui::Vec2,
+    left: &'static str,
+    panel: &'static str,
+    damaged: bool,
+}
+
+/// The Remote Desktop measurements' window: 1920×1009 at 100 %, the tools panel open beside the
+/// pages and nothing above them, so the page area's backdrop has the scroll region's clip and
+/// the region starts at (273, 86), off the tiles.
+const BENCH: Layout = Layout { scale: 1.0, size: egui::vec2(1920.0, 1009.0), left: "open", panel: "none", damaged: false };
+
+/// Scrolls a page view laid out as `layout` by the wheel, fast and then slowly, and checks every
+/// frame.
+fn scrolls_by_moving_pixels(layout: Layout) {
+    let mut view = View::new(30, layout);
     view.settle();
     let window = (view.size.0 * view.size.1) as u64;
     let mut report = Vec::new();
@@ -197,13 +229,13 @@ fn scrolls_by_moving_pixels(scale: f32, size: egui::Vec2) {
             frame.painted.pixels, frame.painted.shifted, frame.in_place, frame.region
         ));
         let report = || report.join("\n");
-        assert_eq!(frame.mismatched, 0, "frame {i}: the painter's buffer is the frame drawn whole:\n{}", report());
+        assert_eq!(frame.mismatched, 0, "{layout:?} frame {i}: the painter's buffer is the frame drawn whole:\n{}", report());
         if frame.painted.shifted == 0 {
             continue;
         }
         let region = frame.region.expect("pixels move only in a scroll region");
         // Whatever the speed: no more than comparing tiles in place draws.
-        assert!(frame.painted.pixels <= frame.in_place, "frame {i} drew more than comparing tiles in place:\n{}", report());
+        assert!(frame.painted.pixels <= frame.in_place, "{layout:?} frame {i} drew more than comparing tiles in place:\n{}", report());
         // Slowly, the strip that scrolled in and the page view's edges: a small part of it.
         // Frames where the font texture grew (a page number's new digit) redraw the window whole
         // with any painter, and say nothing about scrolling.
@@ -211,7 +243,7 @@ fn scrolls_by_moving_pixels(scale: f32, size: egui::Vec2) {
             slow += 1;
             assert!(
                 frame.in_place == window || frame.painted.pixels * 4 <= region,
-                "frame {i} drew {} pixels of a {region}-pixel region:\n{}",
+                "{layout:?} frame {i} drew {} pixels of a {region}-pixel region:\n{}",
                 frame.painted.pixels,
                 report()
             );
@@ -219,17 +251,28 @@ fn scrolls_by_moving_pixels(scale: f32, size: egui::Vec2) {
             fast += 1;
         }
     }
-    assert!(fast >= 20 && slow >= 20, "the wheel scrolled the pages by moving pixels:\n{}", report.join("\n"));
+    assert!(fast >= 20 && slow >= 20, "{layout:?}: the wheel scrolled the pages by moving pixels:\n{}", report.join("\n"));
     // Shown with `--nocapture`: the pixels of every frame.
-    eprintln!("{}", report.join("\n"));
+    eprintln!("{layout:?}\n{}", report.join("\n"));
 }
 
 #[test]
-fn the_real_page_view_scrolls_by_moving_pixels() {
-    scrolls_by_moving_pixels(1.0, egui::vec2(1920.0, 1009.0));
+fn the_real_page_view_scrolls_by_moving_pixels_in_the_measured_window() {
+    scrolls_by_moving_pixels(BENCH);
 }
 
+/// The region starts wherever the panels and a notice put it, at 100 % and 125 %: on the tiles
+/// and off them, across and down.
 #[test]
-fn the_real_page_view_scrolls_by_moving_pixels_at_125_percent() {
-    scrolls_by_moving_pixels(1.25, egui::vec2(1400.0, 900.0));
+fn the_real_page_view_scrolls_by_moving_pixels_wherever_it_sits() {
+    for scale in [1.0, 1.25] {
+        for left in ["open", "closed"] {
+            for panel in ["none", "bookmarks"] {
+                for damaged in [false, true] {
+                    scrolls_by_moving_pixels(Layout { scale, left, panel, damaged, ..BENCH });
+                }
+            }
+        }
+    }
+    scrolls_by_moving_pixels(Layout { scale: 1.25, size: egui::vec2(1400.0, 900.0), left: "closed", ..BENCH });
 }

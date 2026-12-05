@@ -10,6 +10,7 @@ pub(crate) mod scene {
     use super::super::{Composed, Composer, FrameInput};
     use crate::soft::damage::ScrollRegion;
     use crate::soft::raster::PixelRect;
+    use pdfcraft_ui_egui::scroll_shift::{self, ContentMark};
 
     /// One thing that happens to the window between two frames.
     #[derive(Clone, Debug, PartialEq)]
@@ -53,6 +54,8 @@ pub(crate) mod scene {
     pub(crate) const IMAGE_COLOR: Color32 = Color32::from_rgb(200, 30, 40);
     /// The colour of the backdrop (`Scene::backdrop`).
     const BACKDROP: Color32 = Color32::from_rgb(0xE4, 0xE6, 0xEA);
+    /// The colour of the fill under the list alone (`Scene::view_backdrop`).
+    const VIEW_BACKDROP: Color32 = Color32::from_rgb(0xD8, 0xDC, 0xE2);
     /// Where the image is, in points from the window's top left corner, and its side.
     pub(crate) const IMAGE_AT: (f32, f32) = (8.0, 30.0);
     pub(crate) const IMAGE_SIDE: f32 = 12.0;
@@ -122,6 +125,14 @@ pub(crate) mod scene {
         /// A stationary fill behind everything, as the page view's pasteboard: it covers the list
         /// but for a strip at the window's left edge.
         pub backdrop: bool,
+        /// How far, in points, the list sits right of and below where the layout puts it, so
+        /// its region starts anywhere against the tiles.
+        pub list_inset: egui::Vec2,
+        /// A stationary fill under the list alone, painted before it with the list's own clip, as
+        /// the page area's backdrop is when nothing sits above the pages.
+        pub view_backdrop: bool,
+        /// Whether the list's left part is told as floating while it is published.
+        pub floating_left: bool,
         /// How often the image was edited.
         edits: u32,
         image: Option<TextureHandle>,
@@ -149,6 +160,9 @@ pub(crate) mod scene {
                 list_height: 90.0,
                 lines: 30,
                 backdrop: false,
+                list_inset: egui::Vec2::ZERO,
+                view_backdrop: false,
+                floating_left: true,
                 edits: 0,
                 image: None,
             }
@@ -228,7 +242,7 @@ pub(crate) mod scene {
             let image_id = image.id();
             let (text, scroll, scroll_x, wide, menu, focused) = (&mut self.text, self.scroll, self.scroll_x, self.wide, self.menu, self.focused);
             let menu_at = self.menu_at;
-            let backdrop = self.backdrop;
+            let (backdrop, list_inset, view_backdrop) = (self.backdrop, self.list_inset, self.view_backdrop);
             let (list_height, lines) = (self.list_height, self.lines);
             let mut button = None;
             // Where the list is on screen and where its content was placed, in points.
@@ -251,19 +265,40 @@ pub(crate) mod scene {
                 }
                 button = Some(ui.button("Open").on_hover_text("Opens a document").rect);
                 let mut content_origin = None;
+                ui.add_space(list_inset.y);
+                let behind = ui.painter().add(egui::Shape::Noop);
+                let mut room = ui.available_rect_before_wrap();
+                room.min.x += list_inset.x;
                 let area = if wide { egui::ScrollArea::both().horizontal_scroll_offset(scroll_x) } else { egui::ScrollArea::vertical() };
-                let out = area.max_height(list_height).vertical_scroll_offset(scroll).show_viewport(ui, |ui, _| {
-                    content_origin = Some(ui.max_rect().min);
-                    for line in 0..lines {
-                        if wide {
-                            // Never wrapped, so the line is as wide as its words.
-                            ui.add(egui::Label::new(format!("Line {line} of the list, {}", "and it goes on to the right, ".repeat(12))).extend());
-                        } else {
-                            ui.label(format!("Line {line} of the list"));
-                        }
-                    }
-                });
-                list = content_origin.map(|origin| (out.inner_rect.intersect(ui.clip_rect()), origin));
+                let area = area.max_height(list_height).vertical_scroll_offset(scroll);
+                // Clipped to where it was put, as a panel clips what it holds: the list's own clip
+                // starts where the list does.
+                let out = ui
+                    .scope_builder(egui::UiBuilder::new().max_rect(room), |ui| {
+                        ui.set_clip_rect(room.intersect(ui.clip_rect()));
+                        area.show_viewport(ui, |ui, _| {
+                            content_origin = Some(ui.max_rect().min);
+                            // As the page view marks its own shapes (`scroll_shift::ContentMark`).
+                            scroll_shift::mark_content(ui, ContentMark::Start);
+                            for line in 0..lines {
+                                if wide {
+                                    // Never wrapped, so the line is as wide as its words.
+                                    ui.add(
+                                        egui::Label::new(format!("Line {line} of the list, {}", "and it goes on to the right, ".repeat(12))).extend(),
+                                    );
+                                } else {
+                                    ui.label(format!("Line {line} of the list"));
+                                }
+                            }
+                            scroll_shift::mark_content(ui, ContentMark::End);
+                        })
+                    })
+                    .inner;
+                let viewport = out.inner_rect.intersect(ui.clip_rect());
+                if view_backdrop {
+                    ui.painter().with_clip_rect(viewport).set(behind, egui::Shape::rect_filled(viewport, 0.0, VIEW_BACKDROP));
+                }
+                list = content_origin.map(|origin| (viewport, origin));
                 if menu {
                     let shown =
                         egui::Area::new(egui::Id::unique("scene menu")).order(egui::Order::Foreground).fixed_pos(menu_at).show(ui.ctx(), |ui| {
@@ -287,7 +322,7 @@ pub(crate) mod scene {
                 .and_then(|(viewport, origin)| Some((viewport, published_offset(viewport, origin, pixels_per_point)?)))
                 .and_then(|(viewport, offset)| ScrollRegion::from_shift(viewport, offset, pixels_per_point, size));
             let left = list
-                .filter(|_| self.publishing)
+                .filter(|_| self.publishing && self.floating_left)
                 .map(|(viewport, _)| egui::Rect::from_min_max(viewport.min, egui::pos2(viewport.min.x + viewport.width() * 0.4, viewport.max.y)));
             let floating = menu_rect.into_iter().chain(left).map(|rect| PixelRect::from_points(rect, pixels_per_point)).collect();
             FrameData { primitives, textures: output.textures_delta, size, scale: pixels_per_point, clear, scroll, floating }

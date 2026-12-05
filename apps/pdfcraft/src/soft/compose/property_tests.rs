@@ -170,10 +170,22 @@ fn check(steps: &[Step], reduced_effects: bool) -> Result<Vec<Option<Composed>>,
     check_run(Run::new(reduced_effects), steps)
 }
 
-/// [`check`] on a window whose list is several windows wide when `wide`.
-fn check_wide(steps: &[Step], reduced_effects: bool, wide: bool, backdrop: bool) -> Result<Vec<Option<Composed>>, String> {
+/// Where the list sits and what is drawn under it alone (`Scene::list_inset`,
+/// `Scene::view_backdrop`).
+#[derive(Clone, Copy, Debug, Default)]
+struct Placement {
+    inset: (f32, f32),
+    view_backdrop: bool,
+}
+
+/// [`check`] on a window whose list is several windows wide when `wide`, with a stationary fill
+/// behind everything when `backdrop`, the list moved by `placement.inset` points and, when asked,
+/// a stationary fill under it painted with its own clip.
+fn check_placed(steps: &[Step], reduced_effects: bool, wide: bool, backdrop: bool, placement: Placement) -> Result<Vec<Option<Composed>>, String> {
     let mut run = Run::wide(reduced_effects, wide);
     run.scene.backdrop = backdrop;
+    run.scene.list_inset = egui::vec2(placement.inset.0, placement.inset.1);
+    run.scene.view_backdrop = placement.view_backdrop;
     check_run(run, steps)
 }
 
@@ -228,9 +240,16 @@ fn step() -> impl Strategy<Value = Step> {
 proptest! {
     #![proptest_config(ProptestConfig { cases: 256, ..ProptestConfig::default() })] // PROPTEST_CASES raises it
     #[test]
-    fn an_incrementally_built_frame_is_the_full_repaint_bit_for_bit(steps in vec(step(), 1..40), wide in any::<bool>(), backdrop in any::<bool>()) {
+    fn an_incrementally_built_frame_is_the_full_repaint_bit_for_bit(
+        steps in vec(step(), 1..40),
+        wide in any::<bool>(),
+        backdrop in any::<bool>(),
+        inset in prop_oneof![1 => Just((0.0_f32, 0.0_f32)), 3 => (0.0_f32..70.0, 0.0_f32..70.0)],
+        view_backdrop in any::<bool>(),
+    ) {
+        let placement = Placement { inset, view_backdrop };
         for reduced_effects in [true, false] {
-            if let Err(message) = check_wide(&steps, reduced_effects, wide, backdrop) {
+            if let Err(message) = check_placed(&steps, reduced_effects, wide, backdrop, placement) {
                 prop_assert!(false, "{}", message);
             }
         }
@@ -415,6 +434,34 @@ fn a_stationary_backdrop_under_the_list_does_not_redraw_it_when_it_scrolls() {
         let bound = (40 + 2 * TILE as u64) * u64::from(width) + TILE as u64 * u64::from(height);
         assert!(down.painted.pixels <= bound, "wide {wide}: {:?}", down.painted);
         assert!(down.painted.shifted > 0, "{:?}", down.painted);
+    }
+}
+
+#[test]
+fn a_backdrop_with_the_lists_own_clip_does_not_redraw_it_when_it_scrolls_wherever_it_sits() {
+    use Step::{Nothing, ScrollShifted};
+    for (x, y) in [(0.0, 0.0), (13.0, 7.0), (37.5, 21.25), (64.0, 64.0)] {
+        for scale in [1.0, 1.25] {
+            let mut scene = tall_scene();
+            scene.view_backdrop = true;
+            scene.floating_left = false;
+            scene.list_inset = egui::vec2(x, y);
+            let (width, height) = scene.size;
+            let steps = [Step::Scale(scale), Nothing, ScrollShifted(-40.0), ScrollShifted(-3.0)];
+            let composed = check_run(Run::of(scene), &steps).unwrap_or_else(|message| panic!("{message}"));
+            for (at, by) in [(2, 40.0), (3, 3.0)] {
+                let Some(Some(frame)) = composed.get(at) else { panic!("the window has pixels") };
+                // The strip in pixels and a row of tiles on either side of it; the fill under the
+                // list stays put, so the rest of the list is moved, not drawn.
+                let strip = (by * scale).ceil() as u64 + 2 * TILE as u64;
+                assert!(
+                    frame.painted.pixels <= strip * u64::from(width) && frame.painted.pixels < u64::from(width) * u64::from(height) / 2,
+                    "inset ({x}, {y}) at {scale}, {by} points: {:?}",
+                    frame.painted
+                );
+                assert!(frame.painted.shifted > 0, "{:?}", frame.painted);
+            }
+        }
     }
 }
 

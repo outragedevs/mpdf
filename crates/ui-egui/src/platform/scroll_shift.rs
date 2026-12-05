@@ -76,6 +76,35 @@ pub fn take(ctx: &egui::Context) -> Option<ScrollShift> {
     }
 }
 
+/// Where the page view's own shapes start and end among the window's shapes.
+///
+/// The CPU painter moves only what the page view draws inside its scroll area with the pages.
+/// Its clip alone does not say so: the page area's backdrop behind the scroll area, and the
+/// scroll bars and edge shades over it, are drawn with the same clip whenever nothing sits above
+/// the pages in their column, yet they stay put on screen. Treated as pages they moved with the
+/// pages in the painter's eyes, and the whole view was drawn again every scroll frame. Between a
+/// [`ContentMark::Start`] and a [`ContentMark::End`] egui keeps the scroll area's own shapes,
+/// in the order they were painted, and they never share a mesh with what is outside.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ContentMark {
+    /// The page view's shapes start after this.
+    Start,
+    /// The page view's shapes end before this.
+    End,
+}
+
+/// Puts `mark` among the shapes `ui` paints, as a paint callback no renderer draws: the CPU
+/// painter reads it ([`content_mark`]) and the GPU renderers skip callbacks that are not theirs.
+/// Only the CPU painter's passes paint one.
+pub fn mark_content(ui: &egui::Ui, mark: ContentMark) {
+    ui.painter().add(egui::Shape::Callback(egui::PaintCallback { rect: ui.clip_rect(), callback: std::sync::Arc::new(mark) }));
+}
+
+/// The mark `callback` carries, when it is one of [`mark_content`]'s.
+pub fn content_mark(callback: &egui::PaintCallback) -> Option<ContentMark> {
+    callback.callback.downcast_ref::<ContentMark>().copied()
+}
+
 /// At most this many floating rectangles are told in one pass; more are dropped, which leaves
 /// what is drawn in them to be moved with the pages and drawn again where they float.
 const MAX_FLOATING: usize = 8;

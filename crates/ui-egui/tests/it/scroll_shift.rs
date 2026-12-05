@@ -220,6 +220,36 @@ fn the_quick_bar_is_told_as_floating_over_the_pages_on_the_cpu_painter_only() {
     assert_eq!(scroll_shift::take_floating(&h.ctx), vec![], "wgpu is told nothing");
 }
 
+/// The marks around the page view's own shapes in one pass's output, in order.
+fn content_marks(output: &egui::FullOutput) -> Vec<(scroll_shift::ContentMark, egui::Rect)> {
+    output
+        .shapes
+        .iter()
+        .filter_map(|clipped| match &clipped.shape {
+            egui::Shape::Callback(callback) => scroll_shift::content_mark(callback).map(|mark| (mark, clipped.clip_rect)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn the_page_view_marks_its_own_shapes_on_the_cpu_painter_only() {
+    use scroll_shift::ContentMark::{End, Start};
+    let mut h = harness_pages_with_renderer(40, Renderer::Software, 1.25);
+    h.step();
+    let marks = content_marks(h.output());
+    let viewport = h.state().views[0].viewport_rect();
+    assert_eq!(marks.iter().map(|(mark, _)| *mark).collect::<Vec<_>>(), vec![Start, End], "one start and one end: {marks:?}");
+    // Both carry the clip the pages are drawn with: the scroll region the painter is told.
+    for (mark, clip) in &marks {
+        assert!(clip.intersects(viewport) && viewport.contains_rect(clip.shrink(0.5)), "{mark:?}: {clip:?} in {viewport:?}");
+    }
+
+    let mut h = harness_pages_with_renderer(40, Renderer::Wgpu, 1.25);
+    h.step();
+    assert_eq!(content_marks(h.output()), vec![], "wgpu gets no callbacks it cannot run");
+}
+
 #[test]
 fn snapping_keeps_whole_device_pixels() {
     assert_eq!(snap(10.3, 1.25), 10.4);
