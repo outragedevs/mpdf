@@ -146,11 +146,26 @@ impl WindowState {
             return;
         };
         if !minimized && now.normal_geometry.plausible() {
-            // eframe stores the window after applying the frame's viewport commands, so this can
-            // be newer than the last frame's observation: it is how the window is shown now.
+            // eframe stores the window after applying the frame's viewport commands, so the flags
+            // can be newer than the last frame's observation: they are how the window is shown now.
             self.shown = Some(Flags { maximized: now.maximized, fullscreen: now.fullscreen });
-            self.shown_normal = Some(now.normal_geometry);
-            self.good = Some(text);
+            if !(now.maximized || now.fullscreen) {
+                // So is the size and place of a window shown at its normal size.
+                self.shown_normal = Some(now.normal_geometry);
+                self.good = Some(text);
+                return;
+            }
+            // Maximized or full screen: eframe's size to restore to is the one from its last save
+            // at the normal size, older than a resize the frames saw since. Keep the newer one.
+            match self.shown_normal.clone() {
+                Some(normal_geometry) if normal_geometry != now.normal_geometry => {
+                    self.store(storage, Stored { normal_geometry, ..now });
+                }
+                _ => {
+                    self.shown_normal = Some(now.normal_geometry);
+                    self.good = Some(text);
+                }
+            }
             return;
         }
         let good = self.good.as_deref().and_then(parse);
@@ -176,8 +191,12 @@ impl WindowState {
                 return;
             }
         };
-        let fixed = Stored { normal_geometry, fullscreen: flags.fullscreen, maximized: flags.maximized };
-        match ron::to_string(&fixed) {
+        self.store(storage, Stored { normal_geometry, fullscreen: flags.fullscreen, maximized: flags.maximized });
+    }
+
+    /// Store settings this put together, and take them as the last good ones.
+    fn store(&mut self, storage: &mut dyn eframe::Storage, settings: Stored) {
+        match ron::to_string(&settings) {
             Ok(text) => {
                 storage.set_string(WINDOW_KEY, text.clone());
                 self.good = Some(text);
@@ -395,6 +414,26 @@ mod tests {
         save(&mut store, &mut state, &moved, false);
         save(&mut store, &mut state, MINIMIZED, true);
         assert_eq!(store.get_string(WINDOW_KEY), Some(moved));
+    }
+
+    /// Resized, then maximized before the next autosave: eframe stores the size to restore to
+    /// from its last save at the normal size, which is older than the resize.
+    #[test]
+    fn a_window_resized_then_maximized_restores_to_the_new_size() {
+        let mut store = Store::default();
+        let mut state = WindowState::default();
+        state.observe(&shown(false, false, egui::vec2(1320.0, 940.0)), 1.0);
+        save(&mut store, &mut state, SHOWN, false);
+        state.observe(&shown_at(false, false, egui::pos2(300.0, 150.0), egui::vec2(1084.0, 761.0)), 1.0);
+        state.observe(&shown(true, false, egui::vec2(1920.0, 1040.0)), 1.0);
+        save(&mut store, &mut state, SHOWN_MAXIMIZED, false);
+        let resized = "(normal_geometry:(outer_position_pixels:Some((x:300.0,y:150.0)),scale_factor:1.0,inner_size_points:(x:1084.0,y:761.0)),fullscreen:false,maximized:true)";
+        assert_eq!(store.get_string(WINDOW_KEY).as_deref(), Some(resized));
+        save(&mut store, &mut state, MINIMIZED, true);
+        assert_eq!(store.get_string(WINDOW_KEY).as_deref(), Some(resized));
+        // Saved maximized again, with eframe's older size: still the new one.
+        save(&mut store, &mut state, SHOWN_MAXIMIZED, false);
+        assert_eq!(store.get_string(WINDOW_KEY).as_deref(), Some(resized));
     }
 
     /// A disconnected session's tiny window says nothing about how the window was shown.
