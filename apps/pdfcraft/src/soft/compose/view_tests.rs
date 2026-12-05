@@ -276,3 +276,167 @@ fn the_real_page_view_scrolls_by_moving_pixels_wherever_it_sits() {
     }
     scrolls_by_moving_pixels(Layout { scale: 1.25, size: egui::vec2(1400.0, 900.0), left: "closed", ..BENCH });
 }
+
+/// What one composer spent on a frame, in microseconds: the phases of `compose` and the whole call.
+#[derive(Clone, Copy, Default)]
+struct Spent {
+    unchanged: f64,
+    shift: f64,
+    mark: f64,
+    finish: f64,
+    raster: f64,
+    total: f64,
+    pixels: u64,
+    presented: u64,
+}
+
+impl Spent {
+    fn of(composer: &Composer, unchanged: std::time::Duration, total: std::time::Duration, painted: &Painted) -> Self {
+        let us = |d: std::time::Duration| d.as_secs_f64() * 1e6;
+        let p = composer.phases;
+        Self {
+            unchanged: us(unchanged),
+            shift: us(p.shift),
+            mark: us(p.mark),
+            finish: us(p.finish),
+            raster: us(p.raster),
+            total: us(total),
+            pixels: painted.pixels,
+            presented: painted.presented,
+        }
+    }
+}
+
+/// The median of each field of `frames`.
+fn medians(frames: &[Spent]) -> Spent {
+    let median = |f: fn(&Spent) -> f64| {
+        let mut v: Vec<f64> = frames.iter().map(f).collect();
+        v.sort_by(f64::total_cmp);
+        v.get(v.len() / 2).copied().unwrap_or(0.0)
+    };
+    let median_u = |f: fn(&Spent) -> u64| {
+        let mut v: Vec<u64> = frames.iter().map(f).collect();
+        v.sort_unstable();
+        v.get(v.len() / 2).copied().unwrap_or(0)
+    };
+    Spent {
+        unchanged: median(|s| s.unchanged),
+        shift: median(|s| s.shift),
+        mark: median(|s| s.mark),
+        finish: median(|s| s.finish),
+        raster: median(|s| s.raster),
+        total: median(|s| s.total),
+        pixels: median_u(|s| s.pixels),
+        presented: median_u(|s| s.presented),
+    }
+}
+
+impl View {
+    /// One pass with `events`, composed by the painter told the scroll region and by the one that
+    /// compares tiles in place, each timed: (shifting, in place, whether pixels moved).
+    fn timed_frame(&mut self, events: Vec<egui::Event>) -> (Spent, Spent, bool) {
+        use std::time::Instant;
+        self.harness.input_mut().events.extend(events);
+        self.harness.step();
+        let ctx = self.harness.ctx.clone();
+        let scale = ctx.pixels_per_point();
+        let shapes = self.harness.output().shapes.clone();
+        let scroll = scroll_shift::take(&ctx).and_then(|shift| ScrollRegion::from_shift(shift.viewport, shift.offset_px, scale, self.size));
+        let floating: Vec<PixelRect> = scroll_shift::take_floating(&ctx).into_iter().map(|rect| PixelRect::from_points(rect, scale)).collect();
+        // The painter that compares tiles in place never sees the page view's marks, as before them.
+        let unmarked: Vec<egui::epaint::ClippedShape> =
+            shapes.iter().filter(|c| !matches!(&c.shape, egui::Shape::Callback(cb) if scroll_shift::content_mark(cb).is_some())).cloned().collect();
+        let none = TexturesDelta::default();
+        let mut painters = self.painters.borrow_mut();
+        let t = Instant::now();
+        painters.shifting.unchanged(&shapes, scale, &none, 1.0);
+        let shifting_unchanged = t.elapsed();
+        let t = Instant::now();
+        painters.in_place.unchanged(&unmarked, scale, &none, 1.0);
+        let in_place_unchanged = t.elapsed();
+        let primitives = ctx.tessellate(shapes, scale);
+        let [r, g, b, _] = self.harness.state().clear_color(&ctx.global_style().visuals);
+        let channel = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+        let clear = egui::Color32::from_rgb(channel(r), channel(g), channel(b));
+        let input = FrameInput { primitives: &primitives, scale, clear, scroll, floating: &floating };
+        let t = Instant::now();
+        let composed = painters.shifting.compose(&mut self.shifting, self.size, true, &input);
+        let shifting_total = t.elapsed();
+        let unmarked_primitives: Vec<_> = primitives
+            .iter()
+            .filter(|p| !matches!(&p.primitive, egui::epaint::Primitive::Callback(cb) if scroll_shift::content_mark(cb).is_some()))
+            .cloned()
+            .collect();
+        let input = FrameInput { primitives: &unmarked_primitives, scroll: None, floating: &[], ..input };
+        let t = Instant::now();
+        let in_place = painters.in_place.compose(&mut self.in_place, self.size, true, &input);
+        let in_place_total = t.elapsed();
+        (
+            Spent::of(&painters.shifting, shifting_unchanged, shifting_total, &composed.painted),
+            Spent::of(&painters.in_place, in_place_unchanged, in_place_total, &in_place.painted),
+            composed.painted.shifted > 0,
+        )
+    }
+}
+
+/// Times the painter told the scroll region against the one comparing tiles in place, in the
+/// measured window, at 20 and at 5 notches a second. Run with
+/// `cargo test --release -p pdfcraft compose_bench -- --ignored --nocapture`.
+#[test]
+#[ignore = "a benchmark: run it in release with --ignored --nocapture"]
+fn compose_bench() {
+    let line = |name: &str, s: &Spent| {
+        format!(
+            "{name:<22} unchanged {:7.1} shift {:7.1} mark {:7.1} finish {:7.1} raster {:7.1} total {:7.1} µs  drawn {:8} presented {:8}",
+            s.unchanged, s.shift, s.mark, s.finish, s.raster, s.total, s.pixels, s.presented
+        )
+    };
+    for (speed, every) in [("20/s", 3_usize), ("5/s", 6)] {
+        let mut view = View::new(30, BENCH);
+        view.settle();
+        {
+            view.harness.step();
+            let ctx = view.harness.ctx.clone();
+            let shapes = view.harness.output().shapes.clone();
+            let scroll = scroll_shift::take(&ctx).and_then(|shift| ScrollRegion::from_shift(shift.viewport, shift.offset_px, 1.0, view.size));
+            let floating: Vec<PixelRect> = scroll_shift::take_floating(&ctx).into_iter().map(|rect| PixelRect::from_points(rect, 1.0)).collect();
+            let primitives = ctx.tessellate(shapes, 1.0);
+            for (name, scroll) in [("step4", scroll), ("in-place", None)] {
+                let input =
+                    FrameInput { primitives: &primitives, scale: 1.0, clear: egui::Color32::from_rgb(30, 30, 30), scroll, floating: &floating };
+                let mut painters = view.painters.borrow_mut();
+                let c = &mut painters.in_place;
+                let mut v: Vec<(f64, f64)> = (0..60)
+                    .map(|_| {
+                        c.invalidate();
+                        c.compose(&mut view.in_place, view.size, true, &input);
+                        (c.phases.mark.as_secs_f64() * 1e6, c.phases.raster.as_secs_f64() * 1e6)
+                    })
+                    .collect();
+                v.sort_by(|a, b| a.1.total_cmp(&b.1));
+                let raster = v[30].1;
+                v.sort_by(|a, b| a.0.total_cmp(&b.0));
+                eprintln!("{speed}: whole-window redraw x60 ({name}): mark {:.1} raster {:.1} µs", v[30].0, raster);
+            }
+        }
+        let (mut scroll, mut quiet) = ((Vec::new(), Vec::new()), (Vec::new(), Vec::new()));
+        for i in 0..300 {
+            // 20 a second: a notch in two frames of three; 5 a second: one in six.
+            let notch = if every == 3 { i % 3 != 2 } else { i % 6 == 0 };
+            let events = if notch { view.wheel(egui::MouseWheelUnit::Line, -1.0) } else { Vec::new() };
+            let (shifting, in_place, moved) = view.timed_frame(events);
+            if moved {
+                scroll.0.push(shifting);
+                scroll.1.push(in_place);
+            } else if in_place.pixels == 0 && shifting.pixels == 0 {
+                quiet.0.push(shifting);
+                quiet.1.push(in_place);
+            }
+        }
+        eprintln!("{speed}: {} scroll frames, {} quiet frames", scroll.0.len(), quiet.0.len());
+        eprintln!("{}", line("scroll step4", &medians(&scroll.0)));
+        eprintln!("{}", line("scroll in-place", &medians(&scroll.1)));
+        eprintln!("{}", line("quiet step4", &medians(&quiet.0)));
+        eprintln!("{}", line("quiet in-place", &medians(&quiet.1)));
+    }
+}

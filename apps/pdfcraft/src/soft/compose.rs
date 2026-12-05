@@ -81,6 +81,23 @@ pub(crate) struct Composer {
     /// as the window.
     #[cfg(test)]
     pub refuse_shift: bool,
+    /// Tests: how long the last `compose` spent in each phase (`Phases`).
+    #[cfg(test)]
+    pub phases: Phases,
+}
+
+/// Tests: how long one `compose` spent in each of its phases.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Phases {
+    /// Starting the damage and moving the scroll region's pixels.
+    pub shift: std::time::Duration,
+    /// Hashing the meshes into the tiles.
+    pub mark: std::time::Duration,
+    /// Turning the tiles into rectangles.
+    pub finish: std::time::Duration,
+    /// Drawing the rectangles.
+    pub raster: std::time::Duration,
 }
 
 impl Default for Composer {
@@ -97,6 +114,8 @@ impl Default for Composer {
             invalidated: true,
             #[cfg(test)]
             refuse_shift: false,
+            #[cfg(test)]
+            phases: Phases::default(),
         }
     }
 }
@@ -188,6 +207,14 @@ impl Composer {
             self.damage.invalidate();
         }
         self.size = size;
+        #[cfg(test)]
+        let mut lap = {
+            let mut last = std::time::Instant::now();
+            move || {
+                let now = std::time::Instant::now();
+                core::mem::replace(&mut last, now).elapsed()
+            }
+        };
         let window = PixelRect::new(0, 0, i32::try_from(width).unwrap_or(i32::MAX), i32::try_from(height).unwrap_or(i32::MAX));
         let clear = pack(frame.clear) | 0xFF00_0000;
         let scale = frame.scale;
@@ -217,6 +244,10 @@ impl Composer {
             } else {
                 self.damage.forget_region();
             }
+        }
+        #[cfg(test)]
+        {
+            self.phases.shift = lap();
         }
         let mut items: Vec<Item<'_>> = Vec::with_capacity(frame.primitives.len());
         // Whether the page view's own shapes are being read (`scroll_shift::ContentMark`).
@@ -252,7 +283,15 @@ impl Composer {
             };
             items.push(Item { mesh, clip, bounds, anchor });
         }
+        #[cfg(test)]
+        {
+            self.phases.mark = lap();
+        }
         let redrawn = self.damage.finish();
+        #[cfg(test)]
+        {
+            self.phases.finish = lap();
+        }
 
         // Second pass: draw the tiles that differ from the last frame.
         let mut target = Target { pixels: target, width, height, origin: [0, 0] };
@@ -278,6 +317,10 @@ impl Composer {
             }
         }
 
+        #[cfg(test)]
+        {
+            self.phases.raster = lap();
+        }
         // One rectangle, or nothing: the window then keeps its picture. Pixels that moved are shown
         // where they are now.
         self.taken = self.exposed.take();
