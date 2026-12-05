@@ -64,7 +64,7 @@ fn a_relaunch_forces_wgpu_and_never_restarts_again() {
     use std::path::{Path, PathBuf};
     let c = super::relaunch_command(Path::new("mpdf.exe"), &[PathBuf::from("a.pdf")]);
     assert_eq!(env_of(&c, "PDFCRAFT_RENDERER"), Some("wgpu"));
-    assert_eq!(args_of(&c), ["a.pdf"]);
+    assert_eq!(args_of(&c), ["--new-window", "a.pdf"]);
     assert!(!super::draws_in_software(super::renderer_choice(Some("wgpu")), &machine_remote_no_gpu()));
 }
 
@@ -75,12 +75,23 @@ fn a_relaunch_runs_this_program_with_the_rest_of_its_environment() {
     let paths = [PathBuf::from(r"C:\Docs\Angebot „A“.pdf"), PathBuf::from(r"D:\b.pdf")];
     let c = super::relaunch_command(exe, &paths);
     assert_eq!(c.get_program(), exe.as_os_str());
-    assert_eq!(args_of(&c), [r"C:\Docs\Angebot „A“.pdf", r"D:\b.pdf"], "the paths alone, in tab order");
+    assert_eq!(args_of(&c), ["--new-window", r"C:\Docs\Angebot „A“.pdf", r"D:\b.pdf"], "the paths, in tab order");
     // Only the renderer is set; everything else (diagnostics, data folder) is inherited.
     assert_eq!(c.get_envs().count(), 1);
     assert_eq!(c.get_current_dir(), None, "the working folder is inherited too");
     // Nothing saved to reopen: the start only offers the unsaved changes.
-    assert!(args_of(&super::relaunch_command(exe, &[])).is_empty());
+    assert_eq!(args_of(&super::relaunch_command(exe, &[])), ["--new-window"]);
+}
+
+/// The new process opens a window of its own: its files are never handed to another running
+/// mPDF, which would open them and leave no window on wgpu offering the unsaved changes.
+#[test]
+fn a_relaunch_never_hands_its_files_to_a_running_mpdf() {
+    use std::path::{Path, PathBuf};
+    let c = super::relaunch_command(Path::new("mpdf.exe"), &[PathBuf::from(r"C:\Docs\a.pdf")]);
+    let parsed = super::startup::Arguments::parse(args_of(&c).into_iter().map(str::to_owned));
+    assert_eq!(parsed.files, [r"C:\Docs\a.pdf"]);
+    assert!(!parsed.may_hand_off());
 }
 
 #[test]

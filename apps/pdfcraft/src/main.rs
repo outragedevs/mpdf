@@ -349,8 +349,11 @@ fn software_renderer_line(choice: RendererChoice, value: Option<&str>) -> String
 }
 
 /// The command that starts this program again on wgpu after the CPU painter's window was lost:
-/// `exe` with `paths` (the saved documents that were open, in tab order) as its arguments and
-/// `PDFCRAFT_RENDERER=wgpu`; environment and working folder are inherited otherwise. The new
+/// `exe` with `--new-window` and `paths` (the saved documents that were open, in tab order) as its
+/// arguments and `PDFCRAFT_RENDERER=wgpu`; environment and working folder are inherited otherwise.
+/// `--new-window` keeps the files from being handed to another mPDF that is running (this window
+/// may have been one of its own): the new process opens a window, and takes the socket over from
+/// this one, which says it is closing (`single_instance`). The new
 /// process never draws on the CPU, so it never restarts again, and its start offers the unsaved
 /// changes through the recovery prompt. It doesn't reopen the last session on top: the session
 /// saved on closing holds the same documents, and its start skips those named here and those it
@@ -358,7 +361,7 @@ fn software_renderer_line(choice: RendererChoice, value: Option<&str>) -> String
 #[cfg_attr(not(any(windows, test)), expect(dead_code, reason = "the CPU painter, and so the restart, is on Windows alone"))]
 fn relaunch_command(exe: &std::path::Path, paths: &[std::path::PathBuf]) -> std::process::Command {
     let mut command = std::process::Command::new(exe);
-    command.args(paths).env("PDFCRAFT_RENDERER", "wgpu");
+    command.arg("--new-window").args(paths).env("PDFCRAFT_RENDERER", "wgpu");
     command
 }
 
