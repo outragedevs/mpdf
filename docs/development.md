@@ -276,8 +276,8 @@ notch and after the last shows whether the view moved. A cycle is `complete` in 
 when it sent every notch, the view moved, `Home` brought page 1 back and the screen was
 captured, all before the cycle's end (a window no longer maximised after a reconnect is maximised
 again first); `reconnected` says whether the cycle's pictures, all taken in one connection,
-followed a disconnect: input refused while `qwinsta` shows the session without a window station
-(a locked desktop refuses input but keeps its station). While the
+followed a disconnect: input refused while `qwinsta` lists the session as `Disc` (a locked
+desktop refuses input but stays `Active`, and a `qwinsta` that fails proves nothing). While the
 session is disconnected the agent checks once a second that mPDF's window and process are still
 there. The screen is captured as 24-bit RGB, so its alpha cannot differ from the buffer's. A dialog in mPDF,
 or the app's window or process going away, ends the soak with `error.txt`. Every minute a row of

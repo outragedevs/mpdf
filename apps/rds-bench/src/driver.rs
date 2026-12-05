@@ -386,10 +386,11 @@ impl SoakRun<'_> {
         Ok(report)
     }
 
-    /// Notes a disconnect when input does not reach the session and `qwinsta` shows it without a
-    /// window station; a locked desktop refuses input too but keeps its station.
+    /// Notes a disconnect when input does not reach the session and `qwinsta` lists it as
+    /// `Disc`; a locked desktop refuses input too but stays `Active`, and a `qwinsta` that fails
+    /// proves nothing.
     fn note_disconnect(&self) {
-        if !self.disconnected.get() && !input_reaches_session() && station_name().is_none() {
+        if !self.disconnected.get() && !input_reaches_session() && session_disc() {
             self.disconnected.set(true);
         }
     }
@@ -450,6 +451,14 @@ pub fn see_pixels() -> Result<(), String> {
 /// or locked. Probed with a mouse move of nothing.
 fn input_reaches_session() -> bool {
     send(w::HwKbMouse::Mouse(w::MOUSEINPUT { dwFlags: co::MOUSEEVENTF::MOVE, ..Default::default() })).is_ok()
+}
+
+/// Whether `qwinsta` lists this session as disconnected; `false` when it cannot be read.
+fn session_disc() -> bool {
+    match (own_session(), command_text("qwinsta", &[])) {
+        (Ok(Some(id)), Ok(Some(text))) => tags::session_disconnected(&text, id),
+        _ => false,
+    }
 }
 
 /// This session's window station name, from `qwinsta`; `None` while disconnected or when it

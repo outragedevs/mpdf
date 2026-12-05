@@ -191,6 +191,15 @@ pub fn session_name(qwinsta: &str, id: u32) -> Option<String> {
     })
 }
 
+/// Whether `qwinsta` lists session `id` as disconnected (`Disc`). A session it does not list,
+/// or output that does not read, is not shown disconnected.
+pub fn session_disconnected(qwinsta: &str, id: u32) -> bool {
+    qwinsta.lines().skip(1).any(|line| {
+        let fields: Vec<&str> = line.trim_start_matches(['>', ' ']).split_whitespace().collect();
+        fields.iter().position(|f| f.parse::<u32>().ok() == Some(id)).is_some_and(|at| fields.get(at + 1) == Some(&"Disc"))
+    })
+}
+
 /// Fails when a notch went out more than `max_late_ms` after its planned time: the agent fell
 /// behind (a busy server), so the input was not the planned steady stream.
 /// Whether `at` is still before the end of the scroll phase: a notch at or after it would land in
@@ -405,6 +414,16 @@ mod tests {
         // A PDF that shows its document title: the job names that title.
         assert!(title_names_document("Quarterly report — mPDF", "Quarterly report").is_ok());
         assert!(title_names_document("anything", "").is_err());
+    }
+
+    #[test]
+    fn only_a_session_listed_as_disc_is_disconnected() {
+        let out = " SESSIONNAME   USERNAME   ID  STATE\r\n rdp-tcp#0     bench      27  Active\r\n               other      17  Disc\r\n";
+        assert!(session_disconnected(out, 17));
+        // Active (a locked desktop stays Active), not listed, or no output: not shown.
+        assert!(!session_disconnected(out, 27));
+        assert!(!session_disconnected(out, 5));
+        assert!(!session_disconnected("", 17));
     }
 
     #[test]
