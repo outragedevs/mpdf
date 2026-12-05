@@ -726,6 +726,11 @@ impl PdfCraftApp {
                 failed.push(name.clone());
             }
         }
+        // Staging that is not a document is deliberately neither kept nor a reason to refuse:
+        // the Combine files list and images waiting in "Create PDF from images". A normal quit
+        // drops them without asking too, their files stay where they were, and refusing would
+        // keep a window that can no longer be shown waiting on a dialog nobody can see (the
+        // owner's decision; the pull request's "Known limits").
         // Autosave off: snapshots just for the restart, where the next start looks for them.
         let one_off = self.recovery.is_none();
         let store = self.recovery.clone().or_else(|| self.restart_store.clone()).or_else(|| RecoveryStore::default_dir().map(RecoveryStore::new));
