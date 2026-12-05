@@ -19,7 +19,7 @@
 //! to answer it). The lock counts when it is held for the function's whole run: see
 //! [`holds_lock`].
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use syn::visit::Visit;
@@ -51,8 +51,8 @@ struct Function {
     /// Calls `gpu()` anywhere, held right or not: a test that reaches one must move it, not add
     /// a second (the mutex is not reentrant).
     takes_lock: bool,
-    /// How many times its body calls `gpu()`: a function that holds the lock and calls it again
-    /// hangs.
+    /// How many times its body names `gpu`, called or handed on (`flag.then(crate::gpu)`): a
+    /// function that holds the lock and takes it again hangs.
     lock_calls: usize,
     calls: BTreeSet<Call>,
     locked: bool,
@@ -86,7 +86,6 @@ impl<'ast> Visit<'ast> for Body {
     }
 
     fn visit_expr_call(&mut self, call: &'ast syn::ExprCall) {
-        self.lock_calls += usize::from(is_gpu_call(&syn::Expr::Call(call.clone())));
         // `Harness::render(&mut h)`: the method called through its type, the receiver first.
         if let syn::Expr::Path(path) = &*call.func
             && let [.., ty, method] = path.path.segments.iter().collect::<Vec<_>>()[..]
@@ -107,6 +106,7 @@ impl<'ast> Visit<'ast> for Body {
             self.calls.insert(Call { path: path_modules, name: name.ident.to_string() });
             // `gpu()` and `flag.then(crate::gpu)` both name it.
             self.takes_lock |= name.ident == "gpu";
+            self.lock_calls += usize::from(name.ident == "gpu");
         }
         syn::visit::visit_expr_path(self, path);
     }
@@ -139,9 +139,36 @@ struct Functions {
     file: String,
     module: Vec<String>,
     found: Vec<Function>,
+    /// `use crate::support::shot as capture;` anywhere in the file: `capture` names `shot`.
+    renames: BTreeMap<String, Call>,
+}
+
+/// Records the `as` names a `use` tree brings in, under the modules before them.
+fn renames(tree: &syn::UseTree, prefix: &mut Vec<String>, out: &mut BTreeMap<String, Call>) {
+    match tree {
+        syn::UseTree::Path(p) => {
+            prefix.push(p.ident.to_string());
+            renames(&p.tree, prefix, out);
+            prefix.pop();
+        }
+        syn::UseTree::Rename(r) => {
+            let path = prefix.iter().filter(|m| !matches!(m.as_str(), "crate" | "self" | "super")).cloned().collect();
+            out.insert(r.rename.to_string(), Call { path, name: r.ident.to_string() });
+        }
+        syn::UseTree::Group(g) => {
+            for item in &g.items {
+                renames(item, prefix, out);
+            }
+        }
+        syn::UseTree::Name(_) | syn::UseTree::Glob(_) => {}
+    }
 }
 
 impl<'ast> Visit<'ast> for Functions {
+    fn visit_item_use(&mut self, item: &'ast syn::ItemUse) {
+        renames(&item.tree, &mut Vec::new(), &mut self.renames);
+    }
+
     fn visit_item_mod(&mut self, m: &'ast syn::ItemMod) {
         self.module.push(m.ident.to_string());
         syn::visit::visit_item_mod(self, m);
@@ -274,13 +301,17 @@ fn file_module(file: &str) -> Vec<String> {
 /// `crate::support::shot` to every function whose module path ends with the modules it names.
 fn unlocked(files: &[(String, String)]) -> syn::Result<Vec<Finding>> {
     let mut all = Vec::new();
+    let mut aliases: BTreeMap<String, BTreeMap<String, Call>> = BTreeMap::new();
     for (path, source) in files {
-        let mut functions = Functions { file: path.clone(), module: file_module(path), found: Vec::new() };
+        let mut functions = Functions { file: path.clone(), module: file_module(path), found: Vec::new(), renames: BTreeMap::new() };
         functions.visit_file(&syn::parse_file(source)?);
         all.extend(functions.found);
+        aliases.insert(path.clone(), functions.renames);
     }
     // Functions are numbered by their place in `all`.
     let resolve = |from: &Function, call: &Call| -> Vec<usize> {
+        let renamed = aliases.get(&from.file).and_then(|r| r.get(&call.name)).filter(|_| call.path.is_empty());
+        let call = renamed.unwrap_or(call);
         let named = |pick: &dyn Fn(&Function) -> bool| -> Vec<usize> {
             all.iter().enumerate().filter(|(_, f)| f.name == call.name && pick(f)).map(|(i, _)| i).collect()
         };
@@ -641,6 +672,19 @@ fn render_through_its_type() {
 }
 
 #[test]
+fn relocks_through_a_callback(shots: bool) {
+    let _gpu = crate::gpu();
+    let _again = shots.then(crate::gpu);
+}
+
+#[test]
+fn through_a_renamed_import() {
+    use crate::support::support_shot as capture;
+    let mut h = harness();
+    capture(&mut h);
+}
+
+#[test]
 fn only_a_comment_mentions_rendering() {
     // Do not call h.render() here, and no "wgpu()" either.
     let mut h = harness();
@@ -686,6 +730,8 @@ pub fn support_shot(h: &mut Harness<'static, App>) {
             "rendering_callback",
             "helper_relocks",
             "render_through_its_type",
+            "relocks_through_a_callback",
+            "through_a_renamed_import",
         ]
     );
     // Where a lock exists but covers nothing, the fix is to move it: a second one would deadlock.
@@ -705,5 +751,5 @@ pub fn support_shot(h: &mut Harness<'static, App>) {
         ]
     );
     let relock: Vec<&str> = findings.iter().filter(|f| f.kind == Kind::Relock).map(|f| f.test.as_str()).collect();
-    assert_eq!(relock, ["locks_twice", "locks_twice_in_itself", "helper_relocks"]);
+    assert_eq!(relock, ["locks_twice", "locks_twice_in_itself", "helper_relocks", "relocks_through_a_callback"]);
 }
