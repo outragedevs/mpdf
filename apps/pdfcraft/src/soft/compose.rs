@@ -366,7 +366,7 @@ impl Composer {
             scroll = None;
         }
         self.invalidated = false;
-        Composed { painted: Painted { pixels, presented: present.map_or(0, area), shifted }, redrawn, present, scroll }
+        Composed { painted: Painted { pixels, presented: present.map_or(0, area), shifted, moved: 0 }, redrawn, present, scroll }
     }
 
     fn set_textures(&mut self, delta: &TexturesDelta) {

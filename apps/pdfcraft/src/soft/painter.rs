@@ -197,7 +197,9 @@ impl Painter {
                     // copied is what reached the window.
                     Some((scroll, copy)) => buffer.present_with_scroll(scroll, &copy).map(|scrolled| {
                         if scrolled == softbuffer::Scrolled::InWindow {
-                            painted.presented = copy.iter().map(|r| u64::from(r.width.get()) * u64::from(r.height.get())).sum();
+                            let area = |r: &softbuffer::Rect| u64::from(r.width.get()) * u64::from(r.height.get());
+                            painted.presented = copy.iter().map(area).sum();
+                            painted.moved = area(&scroll.moved);
                         }
                     }),
                     None => buffer.present_with_damage(&[damage]),

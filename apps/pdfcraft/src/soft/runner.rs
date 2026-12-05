@@ -227,6 +227,9 @@ impl Handler<'_> {
     fn frame(&mut self, event_loop: &ActiveEventLoop, logic_only: bool) {
         let Some(running) = self.running.as_mut() else { return };
         self.last_frame = Instant::now();
+        if let Some(stats) = &mut running.stats {
+            stats.paced(self.frame_interval);
+        }
         match running.frame(event_loop, logic_only) {
             Ok(pass) => {
                 if pass.drawn {
@@ -1060,7 +1063,7 @@ impl<'a> Running<'a> {
             let result = guarded(|| painter.paint(window, &input, textures, screenshot)).and_then(|painted| painted);
             match result {
                 Ok((painted, image)) => {
-                    let presented_at = (painted.presented > 0).then(Instant::now);
+                    let presented_at = painted.reached_window().then(Instant::now);
                     log::trace!("painted {} pixels of {} meshes in {:?}", painted.pixels, primitives.len(), started.elapsed());
                     if let Some(image) = image.map(Arc::new) {
                         for callback in screenshots.drain(..) {

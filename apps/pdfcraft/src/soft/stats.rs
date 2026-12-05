@@ -14,7 +14,8 @@ const MAX_SAMPLES: usize = 4096;
 
 /// How soon after a frame that showed nothing the next frame must start to still be the answer
 /// to the input that frame took in: the frame egui asks for at once when an input's effect shows
-/// a pass later. Later than that the window went quiet and the input changed nothing.
+/// a pass later. Later than that the window went quiet and the input changed nothing. Frames
+/// paced farther apart get twice their interval instead ([`PaintStats::paced`]).
 const FOLLOW_UP: Duration = Duration::from_millis(100);
 
 /// An input not yet answered by a present.
@@ -35,6 +36,16 @@ pub(crate) struct Painted {
     pub presented: u64,
     /// Pixels moved within the kept picture instead of being drawn again.
     pub shifted: u64,
+    /// Pixels the window moved on screen itself instead of being handed them; a frame that only
+    /// moved pixels was presented all the same.
+    pub moved: u64,
+}
+
+impl Painted {
+    /// Whether anything reached the window.
+    pub(crate) fn reached_window(&self) -> bool {
+        self.presented > 0 || self.moved > 0
+    }
 }
 
 /// Frames, their times and their pixels since the last summary.
@@ -50,17 +61,25 @@ pub(crate) struct PaintStats {
     drawn: u64,
     presented: u64,
     shifted: u64,
+    moved: u64,
     /// The earliest input not yet answered by a present. It outlives a summary period: an input
     /// that waits across one is measured when it is answered.
     waiting: Option<Waiting>,
     /// Times from an input to the present that showed it, in milliseconds, at most [`MAX_SAMPLES`].
     latencies: Vec<f32>,
+    /// The frames' pacing interval, for [`FOLLOW_UP`].
+    interval: Duration,
 }
 
 impl PaintStats {
     /// The window's first frame: the first summary period starts here.
     pub(crate) fn start(&mut self, at: Instant) {
         self.since = Some(at);
+    }
+
+    /// Frames are paced at least `interval` apart.
+    pub(crate) fn paced(&mut self, interval: Duration) {
+        self.interval = interval;
     }
 
     /// Input arrived at `at`. Only the first input since the last present counts: later ones wait
@@ -90,8 +109,9 @@ impl PaintStats {
         self.drawn = self.drawn.saturating_add(painted.pixels);
         self.presented = self.presented.saturating_add(painted.presented);
         self.shifted = self.shifted.saturating_add(painted.shifted);
+        self.moved = self.moved.saturating_add(painted.moved);
         if let Some(Waiting { quiet: Some(quiet), .. }) = self.waiting
-            && started.saturating_duration_since(quiet) > FOLLOW_UP
+            && started.saturating_duration_since(quiet) > FOLLOW_UP.max(self.interval.saturating_mul(2))
         {
             self.waiting = None;
         }
@@ -122,10 +142,11 @@ impl PaintStats {
         let taken = std::mem::take(self);
         self.since = Some(now);
         self.waiting = taken.waiting;
+        self.interval = taken.interval;
         if taken.frames == 0 {
             return None;
         }
-        let PaintStats { frames, unchanged, total, mut samples, drawn, presented, shifted, mut latencies, .. } = taken;
+        let PaintStats { frames, unchanged, total, mut samples, drawn, presented, shifted, moved, mut latencies, .. } = taken;
         // Frame counts are far below 2^52, so the conversion is exact.
         let each = total.as_secs_f64() * 1000.0 / frames as f64;
         let p95_ms = p95(&mut samples).unwrap_or(0.0);
@@ -137,6 +158,10 @@ impl PaintStats {
             line.push_str(&format!(", input to present p95 {latency:.1} ms"));
         }
         line.push_str(&format!(", {shifted:.1} Mpx shifted"));
+        if moved > 0 {
+            // Frame counts and pixels are far below 2^52, so the conversion is exact.
+            line.push_str(&format!(", {:.1} Mpx moved on screen", moved as f64 / 1e6));
+        }
         Some(line)
     }
 }
@@ -153,7 +178,7 @@ mod tests {
 
     /// A frame that drew and presented something.
     fn presented() -> Painted {
-        Painted { pixels: 1_000, presented: 1_000, shifted: 0 }
+        Painted { pixels: 1_000, presented: 1_000, shifted: 0, moved: 0 }
     }
 
     #[test]
@@ -162,7 +187,7 @@ mod tests {
         let t0 = Instant::now();
         s.start(t0);
         for _ in 0..19 {
-            s.add(&Painted { pixels: 1_000_000, presented: 2_000_000, shifted: 500_000 }, t0, ms(2), false, Some(t0));
+            s.add(&Painted { pixels: 1_000_000, presented: 2_000_000, shifted: 500_000, moved: 0 }, t0, ms(2), false, Some(t0));
         }
         s.add(&Painted::default(), t0, Duration::from_micros(10), true, None);
         let line = s.summary(t0 + Duration::from_secs(5)).unwrap();
@@ -211,6 +236,31 @@ mod tests {
         s.add(&presented(), t5 + ms(10), ms(2), false, Some(t5 + ms(20)));
         let line = s.summary(t5 + Duration::from_secs(5)).unwrap();
         assert!(line.ends_with("input to present p95 30.0 ms, 0.0 Mpx shifted"), "{line}");
+    }
+
+    #[test]
+    fn frames_paced_far_apart_still_answer_the_input_of_the_frame_before() {
+        let mut s = PaintStats::default();
+        s.paced(Duration::from_millis(200)); // 5 frames a second
+        let t0 = Instant::now();
+        s.start(t0);
+        s.input(t0);
+        s.add(&Painted::default(), t0 + ms(5), ms(1), true, None);
+        s.add(&presented(), t0 + ms(206), ms(2), false, Some(t0 + ms(210))); // the next paced frame
+        let line = s.summary(t0 + Duration::from_secs(5)).unwrap();
+        assert!(line.ends_with("input to present p95 210.0 ms, 0.0 Mpx shifted"), "{line}");
+    }
+
+    #[test]
+    fn a_frame_the_window_only_moved_reached_it() {
+        let moved = Painted { pixels: 0, presented: 0, shifted: 4_000, moved: 2_000_000 };
+        assert!(moved.reached_window() && presented().reached_window() && !Painted::default().reached_window());
+        let mut s = PaintStats::default();
+        let t0 = Instant::now();
+        s.start(t0);
+        s.add(&moved, t0, ms(1), false, Some(t0));
+        let line = s.summary(t0 + Duration::from_secs(5)).unwrap();
+        assert!(line.ends_with("0.0 Mpx shifted, 2.0 Mpx moved on screen"), "{line}");
     }
 
     #[test]
