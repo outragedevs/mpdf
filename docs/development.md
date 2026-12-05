@@ -184,15 +184,21 @@ It is chosen at start-up:
 - `PDFCRAFT_RENDERER=wgpu` or `gl`: never.
 
 If the painter can't start on the window, the same start draws with wgpu (not OpenGL); if wgpu
-fails too, mPDF exits with both errors in the log. If presenting keeps failing once the window
-is shown, the painter's presenter is made anew; if that fails too, mPDF keeps the unsaved
-changes for recovery, closes the window and starts again on wgpu (`PDFCRAFT_RENDERER=wgpu`, so it
-never restarts a second time), with the reason in the log (`restarting on wgpu: …`). The unsaved
-documents wait in the recovery folder, and the paths of the saved ones are written there too, best
-effort. The new start opens those paths as it opens any file (one that is gone gives the usual
-message) and offers the unsaved changes through its usual recovery question; it doesn't reopen the
-last session on top of them. Files another launch hands over while the window is getting ready to
-restart are not opened, and each is named in the log. If the new start can't be launched, mPDF
+fails too, mPDF exits with both errors in the log. If a present fails once the window is shown,
+the painter's presenter is made anew and the frame is tried again, sooner, then later. Windows
+refuses a copy for a moment as the session locks, disconnects or shows its secure desktop, and
+that is ridden out: only when presents have kept failing for at least 3 seconds, with nothing
+presented in between, does mPDF keep the unsaved changes for recovery, close the window and start
+again on wgpu (`PDFCRAFT_RENDERER=wgpu`, so it never restarts a second time), with the reason in
+the log (`restarting on wgpu: …`). The unsaved documents wait in the recovery folder, and the
+paths of the saved ones are written there too, best effort. The new start opens those paths as it
+opens any file (one that is gone gives the usual message) and offers the unsaved changes through
+its usual recovery question; it doesn't reopen the last session on top of them. Not kept across
+the restart, as on a normal quit: documents with no unsaved change that are in no file (a compare
+report, an attachment in its own tab), files still opening or waiting for their password, the
+Combine files list and the images waiting in "Create PDF from images". Files another launch hands
+over while the window is getting ready to restart are not opened either, and each is named in the
+log. If the new start can't be launched, mPDF
 ends with that error in the log and the next start offers the changes. If an unsaved change can't
 be kept, mPDF doesn't restart: the window and its documents stay, and the painter keeps trying.
 
@@ -210,8 +216,9 @@ too). The effects line says `own damage tracking` there instead of `partial repa
 control channel, `ui.state.renderer` is `wgpu`, `gl` or `software`.
 
 `PDFCRAFT_SOFTWARE_FAULT` makes the painter fail on purpose, to try the fallback and the
-recovery: `probe` (it never starts, so wgpu draws), `present`, `present-twice` or `panic`. A
-fault other than `probe` can wait, `<fault>@<seconds>` (for example `present-twice@20`), to leave
+recovery: `probe` (it never starts, so wgpu draws), `present` (one present fails, and a new
+presenter rides it out), `present-twice` (the first present fails and so does every one after it,
+so after 3 seconds mPDF restarts on wgpu) or `panic`. A fault other than `probe` can wait, `<fault>@<seconds>` (for example `present-twice@20`), to leave
 time to open and edit documents first. Only for testing.
 
 ## Measuring over Remote Desktop

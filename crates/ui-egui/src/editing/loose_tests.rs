@@ -824,8 +824,9 @@ fn a_restart_is_refused_over_text_that_is_in_no_document() {
         assert!(why.contains("form.pdf"), "comment {comment}: names the document: {why}");
         assert!(app.has_loose_texts(), "comment {comment}: the text stays");
         assert!(!app.allow_quit, "comment {comment}: the window stays");
-        // form.pdf is in no file, so it was written for the restart; refused, it is taken back.
-        // Counted on disk: `list` leaves out a running instance's snapshots.
+        // form.pdf is in no file but has no unsaved change: the restart writes no snapshot of it,
+        // and the refusal leaves none behind. Counted on disk: `list` leaves out a running
+        // instance's snapshots.
         let snapshots =
             std::fs::read_dir(&dir).map(|d| d.flatten().filter(|e| e.path().extension().is_some_and(|x| x == "pdf")).count()).unwrap_or(0);
         assert_eq!(snapshots, 0, "comment {comment}, autosave {autosave}: no snapshot stays behind");

@@ -696,7 +696,7 @@ impl PdfCraftApp {
     /// an attachment in its own tab). Each still has its source (a file, the attachment in its
     /// document, the control channel's client), a normal quit drops them without asking
     /// too, and refusing would keep a window that can no longer be shown waiting on a dialog
-    /// nobody can see (the owner's decision; the pull request's "Known limits").
+    /// nobody can see.
     pub(crate) fn answer_restart(&mut self, ctx: &egui::Context) {
         let Some(reason) = restart::pending(ctx) else { return };
         log::warn!("getting ready to restart: {reason}");
