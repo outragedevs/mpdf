@@ -645,7 +645,7 @@ fn a_link_prompt_above_a_save_prompt_owns_its_keys() {
 
 #[test]
 fn overflowing_tabs_can_be_reached_by_scrolling() {
-    let _gpu = std::env::var_os("PDFCRAFT_TAB_SHOTS").is_some().then(crate::gpu);
+    let _gpu = crate::gpu();
     let mut h = harness(|app| {
         for i in 0..20 {
             app.open_bytes(&format!("document-{i:02}.pdf"), None, FIXTURE.to_vec()).unwrap();
@@ -866,7 +866,7 @@ fn a_mirrored_strip_that_starts_to_scroll_keeps_the_active_tab_in_view() {
 
 #[test]
 fn narrow_tab_strips_accept_vertical_wheel_scrolling() {
-    let _gpu = std::env::var_os("PDFCRAFT_TAB_SHOTS").is_some().then(crate::gpu);
+    let _gpu = crate::gpu();
     for width in [600.0, 900.0] {
         let mut h = Harness::builder().with_size(egui::vec2(width, 700.0)).build_eframe(|_cc| {
             let mut app = PdfCraftApp::new();
@@ -1820,7 +1820,7 @@ fn long_german_tool_labels_stay_within_the_sidebar() {
 
 #[test]
 fn document_tabs_expose_selection_and_activate_from_keyboard() {
-    let _gpu = std::env::var_os("PDFCRAFT_TAB_SHOTS").is_some().then(crate::gpu);
+    let _gpu = crate::gpu();
     use egui::accesskit::Role;
     for key in [egui::Key::Enter, egui::Key::Space] {
         let mut h = three_tab_harness();
@@ -1906,7 +1906,7 @@ fn drag_named_tab(h: &mut Harness<'static, PdfCraftApp>, name: &str, to: egui::P
 
 #[test]
 fn dragging_a_tab_moves_it_and_keeps_the_same_document_active() {
-    let _gpu = std::env::var_os("PDFCRAFT_TAB_SHOTS").is_some().then(crate::gpu);
+    let _gpu = crate::gpu();
     use egui::accesskit::Role;
     let mut h = three_tab_harness();
     let ids: Vec<_> = h.state().views.iter().map(|view| view.id).collect();

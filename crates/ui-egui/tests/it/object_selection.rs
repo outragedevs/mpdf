@@ -118,7 +118,7 @@ fn drag(h: &mut Harness<'static, PdfCraftApp>, a: Pos2, b: Pos2) {
 
 #[test]
 fn marquee_and_mixed_group_drag_move_once_and_undo_together() {
-    let _gpu = std::env::var_os("PDFCRAFT_GROUP_SHOT").is_some().then(crate::gpu);
+    let _gpu = crate::gpu();
     let mut h = harness();
     let before = objects(&h);
     marquee(&mut h);

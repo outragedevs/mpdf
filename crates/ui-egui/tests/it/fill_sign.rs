@@ -2843,7 +2843,7 @@ fn fill_key(h: &mut Harness<'static, PdfCraftApp>, key: egui::Key) {
 #[test]
 fn fill_sign_enter_adds_lines_outside_click_commits_and_escape_cancels() {
     let shots = std::env::var_os("PDFCRAFT_FILL_SIGN_SHOTS").is_some();
-    let _gpu = shots.then(gpu);
+    let _gpu = gpu();
     let mut h = harness();
     assert!(h.state_mut().execute("sign.fill.text"));
     click(&mut h, 50.0, 300.0);

@@ -1997,7 +1997,7 @@ fn in_panel_view(h: &Harness<'static, PdfCraftApp>, r: egui::Rect) -> bool {
 
 #[test]
 fn pages_panel_thumbnail_size_controls_show_more_pages_and_keep_the_selection() {
-    let _gpu = std::env::var_os("PDFCRAFT_THUMBNAIL_SHOTS").is_some().then(crate::gpu);
+    let _gpu = crate::gpu();
     let mut h = pages_panel_harness(&[(200, 300); 30]);
     h.state_mut().views[0].select_pages(&[0, 1]);
     h.run_steps(2);

@@ -9,7 +9,7 @@ fn png() -> Vec<u8> {
 
 #[test]
 fn image_import_dialog_chooses_dpi_and_cancels() {
-    let _gpu = std::env::var_os("PDFCRAFT_IMAGE_IMPORT_SHOT").is_some().then(crate::gpu);
+    let _gpu = crate::gpu();
     use egui_kittest::{Harness, kittest::Queryable};
     let mut h = Harness::builder().with_size(egui::vec2(1200.0, 800.0)).build_eframe(|_cc| {
         let mut app = PdfCraftApp::new();
@@ -214,7 +214,7 @@ fn separate_batch_command_picks_files_and_writes_to_the_chosen_folder() {
 
 #[test]
 fn multiple_files_open_as_one_document_in_the_page_grid() {
-    let _gpu = std::env::var_os("PDFCRAFT_CREATE_MULTIPLE_SHOT").is_some().then(crate::gpu);
+    let _gpu = crate::gpu();
     use egui_kittest::{Harness, kittest::Queryable};
     let path = std::env::temp_dir().join(format!("pdfcraft-create-multiple-{}.pdf", std::process::id()));
     let mut h = Harness::builder().with_size(egui::vec2(1000.0, 720.0)).build_eframe(|_cc| {

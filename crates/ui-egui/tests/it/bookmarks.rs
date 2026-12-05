@@ -186,7 +186,7 @@ fn number_pages_dialog_labels_the_selected_pages() {
 
 #[test]
 fn search_finds_collapsed_bookmarks_and_keeps_original_paths() {
-    let _gpu = std::env::var_os("PDFCRAFT_BOOKMARK_SHOTS").is_some().then(crate::gpu);
+    let _gpu = crate::gpu();
     use pdfcraft_engine::Edit;
     let mut h = harness();
     for (parent, index, title, page) in
@@ -255,7 +255,7 @@ fn bookmark_search_is_per_document() {
 
 #[test]
 fn new_bookmarks_from_structure_nest_the_tagged_headings() {
-    let _gpu = std::env::var_os("PDFCRAFT_BOOKMARK_SHOTS").is_some().then(crate::gpu);
+    let _gpu = crate::gpu();
     const TAGGED: &[u8] = b"%PDF-1.7
 1 0 obj << /Type /Catalog /Pages 2 0 R /StructTreeRoot 5 0 R >> endobj
 2 0 obj << /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 /MediaBox [0 0 300 400] >> endobj

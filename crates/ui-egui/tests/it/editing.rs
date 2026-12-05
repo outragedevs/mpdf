@@ -11370,7 +11370,7 @@ fn affine_review_resize_uses_press_delta_and_affine_frame() {
 
 #[test]
 fn affine_review_cropped_rotation_preview_matches_saved_corners() {
-    let _gpu = std::env::var_os("PDFCRAFT_AFFINE_SHOTS").is_some().then(gpu);
+    let _gpu = gpu();
     let matrix = [70.710678, 70.710678, -70.710678, 70.710678, 170.710678, 100.0];
     for (clip, rotation) in [(None, 0), (Some([100.0, 170.0, 241.421356, 241.421356]), 0), (Some([100.0, 170.0, 241.421356, 241.421356]), 90)] {
         let mut h = affine_review_harness(affine_review_image_fixture(matrix, clip, rotation));
