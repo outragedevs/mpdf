@@ -202,9 +202,9 @@ doesn't dither.
 The diagnostics log says what the machine answered (`remote session: yes|no`, `glass session:
 remote|local|unknown`, `hardware adapter: yes|no|unknown`) and why the painter draws
 (`renderer: software (CPU painter, remote session without a graphics adapter)` or
-`(CPU painter, PDFCRAFT_RENDERER=software)`, naming the value as it was set, `soft` or `cpu` too). The effects line says `own damage tracking` there
-instead of `partial repaint`. On the control channel, `ui.state.renderer` is `wgpu`, `gl` or
-`software`.
+`(CPU painter, PDFCRAFT_RENDERER=software)`, naming the value as it was set, `soft` or `cpu`
+too). The effects line says `own damage tracking` there instead of `partial repaint`. On the
+control channel, `ui.state.renderer` is `wgpu`, `gl` or `software`.
 
 `PDFCRAFT_SOFTWARE_FAULT` makes the painter fail on purpose, to try the fallback and the
 recovery: `probe` (it never starts, so wgpu draws), `present`, `present-twice` or `panic`. A
