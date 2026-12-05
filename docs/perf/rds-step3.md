@@ -160,6 +160,10 @@ taken here:
    `unsafe` or a new wrapper;
 4. leave it: the line is information only.
 
+Changed afterwards (build `8778c3b16`): mPDF reads the session again a moment after each such event,
+so a late console connection is still seen. The check with that build is in
+"Session change after the fix" below.
+
 ### Order of events
 
 | Event | Timeline |
@@ -199,3 +203,170 @@ be on, and the server has it off (`motion::tests::the_answer_is_the_systems_anim
 They fail for the machine, not for this change.
 
 Raw logs, captures and the helper stay in the gitignored `plan/rds-runs/`.
+
+# Measurement, fuzzing and soak
+
+Build `8778c3b16` of `feat/cpu-painter` (label `8778c3b16-step3`), release, not portable, on the
+same server and session as above, 2026-12-05. Harness: `rds-bench` from `main` (`c4e9ea5f6`), the
+app in a Windows job object, CPU from the job's own accounting, mPDF's control channel open
+(`--control-cli`). Document: the 200-page synthetic `bench.pdf`, zoom 100 %, continuous layout,
+page 1. Plan: 5 s warm-up, 20 s of 20 wheel notches a second, 10 s idle.
+
+## Scrolling against the trial
+
+The plain trial runs of the earlier measurement ([rds-trial.md](rds-trial.md): 17.2 % median,
+runs 15.7 to 20.3 %) do not pass `compare`'s repeatability check, so the trial
+(`7e8b0432b-trial-modal`) was measured again in the same session, alternating with the step-3
+build run by run. Client: the loopback `mstsc`, full screen, as for the trial. One warm-up run of
+the step-3 build was discarded; then six rounds of step 3 and trial. No run was dropped.
+
+| Build | Scroll CPU (% of a core), median (min–max) | Output FPS | Encoding ms | Painter p95 ms | Input to present p95 ms | CPU ms per frame sent | Sent kbit/s |
+|---|---|---|---|---|---|---|---|
+| step 3 | **19.5** (17.2–20.3), mean 19.3 | **25.1** (24.6–25.3) | 4 (3.5–5) | **2.5** (2.0–2.6) | **31.9** (29.0–33.3) | 7.8 (6.9–8.3) | 676 (660–694) |
+| trial, same session | 20.3 (17.2–25.0), mean 20.3 | 24.9 (24.7–25.3) | 4 (4–4.5) | 2.4 (2.3–3.2) | not logged by the trial | 8.1 (6.9–10.0) | 651 (625–682) |
+
+Per run, step 3: 20.3, 18.7, 17.2, 20.3, 18.8, 20.3 %; trial: 17.2, 25.0, 20.3, 18.8, 20.3, 20.3 %.
+Both draw and present the same per frame (0.54 Mpx drawn, 0.75 Mpx presented). Every run of both
+builds reached the document's last page at the end of the scroll phase, as in the trial
+measurement, and idle after scrolling was 0 % in every run.
+
+**Repeatability.** `compare` says `repeatable: no` for both sets of six, as for the trial before:
+the job's CPU moves in steps of about 1.6 points (one 15.6 ms tick a second), and the runs spread
+over two (step 3) or five (trial) such steps; step 3's encoding time also spreads (one run 3.5 ms,
+one 5 ms, the others 4). Frame rate repeats within 3 %.
+
+### Gate
+
+| Gate | Result |
+|---|---|
+| Scroll CPU ≤ 1.1 × the trial | **met like for like**: 19.5 % against 20.3 % for the trial measured alongside (0.96 ×). Against the earlier trial median of 17.2 % it is 1.14 ×, above the limit, but that reference is not repeatable and was measured in another session; the ranges overlap fully (17.2–20.3 against 15.7–20.3). |
+| Output ≥ 25 frames a second | **met**: median 25.1; two of six runs at 24.6, as low as the trial's lowest (24.7) |
+| Painter p95 ≤ 10 ms | **met**: 2.5 ms median, 2.6 ms at most. So the painter stays single-threaded: the spec's work threshold for a second thread is never reached. |
+| Input to present p95 ≤ 50 ms | **met**: 31.9 ms median, 33.3 ms at most |
+| Every run valid by the progress check | **met**: page and zoom moved in every run, no dialog held the window |
+
+## On one processor
+
+Six rounds of each build limited to the first logical processor (`--affinity 1`), in the same
+session. Not a gate.
+
+| Build | Scroll CPU | Output FPS | Painter p95 ms | Input to present p95 ms | CPU ms per frame |
+|---|---|---|---|---|---|
+| step 3 | 17.2 (15.7–20.3) | 24.7 (24.4–25.3) | 2.2 (1.9–2.9) | 32.2 (30.9–33.1) | 7.0 |
+| trial, same session | 17.2 (14.1–21.9) | 25.3 (24.7–25.4) | 2.2 (2.1–3.2) | — | 6.8 |
+| trial, earlier ([rds-trial.md](rds-trial.md)) | 18.8 (17.2–18.8) | 25.0 | 2.6 | — | 7.4 |
+
+On one processor the step-3 painter does the same work as on all eight, at the same cost per
+frame as the trial.
+
+## Idle, minimised, disconnected and locked
+
+Each as an `rds-bench` job with a short scroll (20 notches in 1 s) and 80 s of idle, so the
+counters and the app's job accounting run the whole time; mPDF at `RUST_LOG=info,mpdf=trace` (one
+log line per frame drawn). A helper in the session minimised the window or locked the session
+about 5 s into the idle phase; for the disconnect, the loopback client was closed. Measured over
+the 60 s starting 5 s after that.
+
+| State | CPU in 60 s | Frames drawn | Copies of kept pixels | Painter summaries |
+|---|---|---|---|---|
+| Idle, window visible | 15 ms (0.03 % of a core) | 0 | 0 | 0 |
+| Minimised | 31 ms (0.05 %) | 0 | 0 | 0 |
+| Client disconnected | 47 ms (0.08 %) | 0 | 0 | 0 |
+| Session locked | 47 ms (0.08 %) | 0 | 0 | 0 |
+
+**Gate met**: 0 frames and below 1 % of a core in all four. On the disconnect and the lock, one
+small frame (60,480 and 54,784 pixels) was drawn 0.2 to 0.7 s after the change, when the window
+lost the focus; nothing after that.
+
+The minimised run's job ended with the window still open: the harness asks the app to close
+(`taskkill` without force) and waits 10 s. Repeated by hand: a minimised mPDF ignores the first
+close request with this build, with the same build on wgpu, and with the trial build alike, and
+closes on a second one. It is not the CPU painter's doing; it is noted for its own fix.
+
+## What the server sends while scrolling
+
+One scroll run with FreeRDP 3.15 as the client (`/gfx:AVC444`, `/log-level:TRACE`), the loopback
+`mstsc` closed first so it could not take the session back, the window maximised at 1920×1009.
+The client's clock was 0.438 s behind the server's (0.417 to 0.456 s, from three readings before
+and three after the run, round trip about 0.97 s); the log was cut to the 20 s scroll phase with
+that offset.
+
+| Build | Frames sent | SurfaceToSurface | New bitmaps (WireToSurface1 / 2) | New bitmap pixels | Cache to surface | Solid fills |
+|---|---|---|---|---|---|---|
+| step 3 | 26.3 a second, ≈ 526 | 842 | 8,427 ClearCodec + 12 uncompressed / 138 progressive | 72.9 Mpx (3.6 Mpx a second, 0.14 Mpx a frame) | 27,872 | 865 |
+| trial ([rds-trial.md](rds-trial.md)) | 25.9 a second, ≈ 520 | 897 | 8,791 ClearCodec + 10 uncompressed / 144 progressive | 74 Mpx (0.14 Mpx a frame) | 29,480 | 880 |
+
+The server sends step 3's scrolling exactly as it sent the trial's: one or two surface-to-surface
+copies a frame and about 0.14 Mpx of new tiles. In this run mPDF took 18.8 % of a core at 26.3
+frames a second, 4 ms encoding.
+
+A first capture is left out: mPDF opened that run in a 1440×920 window (see "Soak" for why). It
+showed the same per frame (851 surface-to-surface copies, 0.14 Mpx of new tiles a frame, 26.2
+frames a second).
+
+## Generated sequences
+
+The property test that builds frames incrementally and compares them with a full repaint ran with
+`PROPTEST_CASES=10000` (release, Linux) on `fdf3ab20d`, whose painter and composer code is the
+same as this build's: 5 tests passed, 0 failed, in 164 s. **Gate met**: no mismatch.
+
+## Session change after the fix
+
+With this build the bench session was moved to the console from inside Windows (`tscon … /dest:console`,
+run as SYSTEM) and back with the loopback client, an mPDF window open. The log has exactly one
+line each way:
+
+| Move | Windows' event | mPDF's line |
+|---|---|---|
+| to the console | session reconnected to the console at 02:43:19.099 | `session became local` at 02:43:19.277 (0.18 s later) |
+| back over Remote Desktop | console session disconnected at 02:43:46.532, reconnected over Remote Desktop at 02:43:46.976 | `session became remote` at 02:43:46.927 (0.40 s after the disconnect) |
+
+Times in UTC from the server's session manager log and mPDF's own log.
+
+## Soak
+
+24 cycles of 20 minutes (8 hours, 03:46 to 11:46 local time), as an `rds-bench` soak job, one mPDF
+window open the whole time. Each cycle turns the wheel 300 notches, goes back to page 1 and takes
+two pictures: mPDF's own buffer (`ui screenshot`) and the window from the session's screen. The
+loopback `mstsc` was closed first; FreeRDP from the Linux machine was the only client. A loop
+there kept it connected for 20 minutes, ended it (a disconnect), waited 60 s and connected again:
+22 disconnects, the first 20 minutes after the first cycle began. Clock offset server − client
++0.446 s at the start and +0.439 s at the end. `rds-bench soak-summary --warmup-minutes 60`:
+
+| Measure | Result |
+|---|---|
+| GDI objects | 19 from start to end (range 0) |
+| USER objects | 16 (17 for two minutes in the warm-up; range 0 after it) |
+| Handles | 306 at the start, 295 after the warm-up and at the end (0 an hour) |
+| Private memory | 28 MiB at the start, 117 MiB after the warm-up, 131 MiB at the end: 1.5 MiB an hour (limit 2), peak 9.7 MiB over the warm-up's (limit 32) |
+| Cycles | all 24 complete, each started within 1.6 s of its plan, 300 notches each; 21 cycles found the session reconnected since the cycle before |
+| Pictures | cycles 2 to 24: buffer and screen captures identical to cycle 2's, pixel for pixel (`png-diff`: 0 pixels differ), 22 reconnects in between |
+| `the window was not redrawn` | none in mPDF's log or the diagnostics log |
+| Crash | none: one process from start to end, closed when the job asked |
+
+**Verdict: `flat: false`.** Every resource measure is flat; the verdict fails on the pictures
+alone, because cycle 1's are 1440×920 and all later ones 1920×1009. mPDF had opened the window
+"maximised" but at 1440×920, and the first reconnect resized it to fill the screen, where it
+stayed. The cause is in the saved settings, not the painter: earlier checks on this machine had
+closed mPDF while minimised or disconnected, which saved its normal window size as 64×64; with
+that, the window opens marked maximised at 1440×920, on wgpu just as on the CPU painter. After the
+soak the saved size was set back by hand and the window opened at 1920×1009 again. So against the
+gate as written (`flat: true`) the soak fails; on what it checks for (leaks, a stale picture after
+a reconnect, a failed present, a crash) it found nothing.
+
+Two things this turned up, neither from the CPU painter (both happen on wgpu too):
+
+- closing mPDF while it is minimised or the session is disconnected saves a 64×64 normal window
+  size, and the next start opens "maximised" at 1440×920 instead of filling the screen;
+- a minimised mPDF ignores the first close request (see the idle section).
+
+## Verdict
+
+| Gate | Result |
+|---|---|
+| Scrolling: CPU ≤ 1.1 × trial, ≥ 25 frames a second, painter p95 ≤ 10 ms, input to present p95 ≤ 50 ms, runs valid | met, the CPU like for like (0.96 × the trial measured alongside; 1.14 × the earlier, non-repeatable trial median) |
+| Idle, minimised, disconnected, locked: 0 frames, < 1 % | met (0.03 to 0.08 %) |
+| 10,000 generated sequences: no mismatch | met |
+| Soak 8 h: `flat: true`, no `the window was not redrawn`, no crash | not met as written: `flat: false` from cycle 1's picture size only (window state saved by earlier checks); resources flat, pictures identical from cycle 2 on, no failed present, no crash |
+
+Raw runs, logs and the helpers stay in the gitignored `plan/rds-runs/` (`t15-*`).
