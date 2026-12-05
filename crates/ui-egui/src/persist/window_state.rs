@@ -1,64 +1,137 @@
 //! The window's saved size and place across starts. eframe stores them just before
-//! `App::save`, from the window as it is at that moment. A minimized window has neither: Windows
-//! reports it as 0 × 0 at (-32000, -32000), and the next start then opened at egui's 64-point
-//! floor in the screen's corner. So while the window is minimized the last settings it was shown
-//! with are put back, and a window that opens at that floor is given a usable size.
+//! `App::save`, from the window as it is at that moment, and that moment can be a bad one:
+//!
+//! - A minimized window has no size: Windows reports it as 0 × 0 at (-32000, -32000), and
+//!   minimizing a maximized window clears winit's maximized flag. So a close while minimized
+//!   stored a 0 × 0 window that was not maximized.
+//! - eframe keeps the last normal geometry it stored while the window is maximized, so once an
+//!   autosave ran while the window was minimized, every later save while maximized carried that
+//!   0 × 0 as the size to restore to. The next start opened "maximized" with a tiny restore size
+//!   (egui raises a stored size to 64 points), or at 1440 × 920 once it was repaired at runtime.
+//! - A Remote Desktop session that is disconnected or logged off can leave the window just as
+//!   small, without the window being minimized at all.
+//!
+//! So what eframe stores is checked after each save: a size or place no shown window has is
+//! replaced by the last good one, and the maximized and full-screen flags come from the last
+//! shown window when the window was minimized. A start from settings that are still bad (stored
+//! before this check) opens at the default size ([`sane_start`]).
+
+use serde::{Deserialize, Serialize};
 
 /// eframe's storage key for the window settings.
 const WINDOW_KEY: &str = "window";
-/// The size egui opens a stored size below (its floor for "ridiculously small" windows), in points.
-const EGUI_FLOOR: f32 = 64.0;
-/// The size a window that opened at [`EGUI_FLOOR`] is given (apps/pdfcraft opens a first start at
-/// this size too), at most nine tenths of the monitor.
-const USABLE: egui::Vec2 = egui::vec2(1440.0, 920.0);
+/// The size the window opens at without settings (apps/pdfcraft opens a first start at it too).
+pub const DEFAULT_SIZE: egui::Vec2 = egui::vec2(1440.0, 920.0);
+/// The smallest stored size taken as a real window, in points. The window can't be made smaller
+/// than `MIN_WINDOW_SIZE` (480 × 520), even at twice the interface zoom; egui's floor for stored
+/// sizes is 64 × 64 and a minimized window is 0 × 0.
+const SANE_MIN: egui::Vec2 = egui::vec2(200.0, 200.0);
+/// A window placed further left or up than this, in pixels, is off every screen: Windows parks
+/// minimized windows at (-32000, -32000).
+const OFF_SCREEN: f32 = -16000.0;
+
+/// eframe's `WindowSettings` (egui-winit), as it stores them in RON: the fields read here, with
+/// the same names and types, so a value written back is one eframe reads.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct Stored {
+    normal_geometry: Geometry,
+    fullscreen: bool,
+    maximized: bool,
+}
+
+/// eframe's `WindowGeometry`: the window's place and size when neither maximized nor full screen.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct Geometry {
+    outer_position_pixels: Option<egui::Pos2>,
+    scale_factor: f32,
+    inner_size_points: egui::Vec2,
+}
+
+impl Geometry {
+    /// A size and place a shown window has: at least [`SANE_MIN`], on a screen, finite.
+    fn plausible(&self) -> bool {
+        let size = self.inner_size_points;
+        let size_ok = size.x.is_finite() && size.y.is_finite() && size.x >= SANE_MIN.x && size.y >= SANE_MIN.y;
+        let place_ok = self.outer_position_pixels.is_none_or(|p| p.x.is_finite() && p.y.is_finite() && p.x > OFF_SCREEN && p.y > OFF_SCREEN);
+        size_ok && place_ok && self.scale_factor.is_finite() && self.scale_factor > 0.0
+    }
+
+    /// The default size, placed by the system.
+    fn default_size(scale_factor: f32) -> Self {
+        let scale_factor = if scale_factor.is_finite() && scale_factor > 0.0 { scale_factor } else { 1.0 };
+        Geometry { outer_position_pixels: None, scale_factor, inner_size_points: DEFAULT_SIZE }
+    }
+}
+
+fn parse(text: &str) -> Option<Stored> {
+    ron::from_str(text).ok()
+}
 
 #[derive(Debug, Default)]
 pub struct WindowState {
-    /// The settings eframe last stored for a shown (not minimized) window.
-    shown: Option<String>,
-    /// The size at start has been checked ([`Self::repair`]).
-    checked: bool,
+    /// The last stored settings whose normal size and place were good, as eframe wrote them.
+    good: Option<String>,
 }
 
 impl WindowState {
-    /// The settings the window started with: what to put back if it is minimized before eframe
-    /// stores a shown one.
+    /// The settings the window started with: what to put back if the window is saved in a bad
+    /// state before eframe stores a good one. Settings that are bad themselves are not kept.
     pub fn started_with(storage: Option<&dyn eframe::Storage>) -> Self {
-        Self { shown: storage.and_then(|s| s.get_string(WINDOW_KEY)), checked: false }
+        let good = storage.and_then(|s| s.get_string(WINDOW_KEY)).filter(|text| parse(text).is_some_and(|s| s.normal_geometry.plausible()));
+        Self { good }
     }
 
-    /// After eframe has stored the window: remember it while the window is shown, and while it
-    /// is minimized put the last shown settings back (or none, so the next start opens at the
-    /// default size).
+    /// After eframe has stored the window: remember settings with a good size and place, and
+    /// replace bad ones. `minimized` is whether the window is minimized, as far as the app knows;
+    /// a minimized window that the app still thinks is shown is caught by its size and place.
     pub fn keep(&mut self, storage: &mut dyn eframe::Storage, minimized: bool) {
-        if !minimized {
-            self.shown = storage.get_string(WINDOW_KEY);
-        } else if let Some(shown) = &self.shown {
-            storage.set_string(WINDOW_KEY, shown.clone());
-        } else {
-            storage.remove_string(WINDOW_KEY);
+        let Some(text) = storage.get_string(WINDOW_KEY) else { return };
+        let Some(now) = parse(&text) else {
+            // A format this doesn't know (a newer eframe): leave it to eframe.
+            return;
+        };
+        if !minimized && now.normal_geometry.plausible() {
+            self.good = Some(text);
+            return;
+        }
+        let good = self.good.as_deref().and_then(|g| parse(g).map(|s| (g, s)));
+        if minimized || !(now.maximized || now.fullscreen) {
+            // The window is not shown, or shown at a size no window has: put the last good
+            // settings back as they were, with the maximized flag they had then (minimizing
+            // clears it), or store none so the next start opens at the default size.
+            match good {
+                Some((text, _)) => storage.set_string(WINDOW_KEY, text.to_string()),
+                None => storage.remove_string(WINDOW_KEY),
+            }
+            return;
+        }
+        // Maximized or full screen, with a bad size to restore to (eframe kept one stored while
+        // minimized): keep the flags, take the size and place from the last good settings.
+        let normal_geometry = match good {
+            Some((_, good)) => good.normal_geometry,
+            None => Geometry::default_size(now.normal_geometry.scale_factor),
+        };
+        let fixed = Stored { normal_geometry, ..now };
+        match ron::to_string(&fixed) {
+            Ok(text) => {
+                storage.set_string(WINDOW_KEY, text.clone());
+                self.good = Some(text);
+            }
+            Err(e) => {
+                log::warn!("window settings: {e}");
+                storage.remove_string(WINDOW_KEY);
+            }
         }
     }
+}
 
-    /// Once the window's size is known: a shown window at egui's floor in both directions came
-    /// from settings stored while it was minimized (before this fix), so give it a usable size.
-    pub fn repair(&mut self, ctx: &egui::Context) {
-        if self.checked {
-            return;
-        }
-        let (rect, minimized, monitor) = ctx.input(|i| (i.viewport().inner_rect, i.viewport().minimized, i.viewport().monitor_size));
-        let Some(rect) = rect else { return };
-        if minimized == Some(true) {
-            return;
-        }
-        self.checked = true;
-        if rect.width() <= EGUI_FLOOR + 0.5 && rect.height() <= EGUI_FLOOR + 0.5 {
-            // The stored settings are the broken ones: never put them back.
-            self.shown = None;
-            let size = monitor.map_or(USABLE, |m| USABLE.min(m * 0.9));
-            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
-        }
-    }
+/// The window's start size: one restored from settings below [`SANE_MIN`] (stored while
+/// minimized or disconnected, before [`WindowState::keep`] checked them) is replaced by the
+/// default. For `NativeOptions::window_builder`, which sees the builder after eframe applied
+/// the stored settings.
+pub fn sane_start(builder: egui::ViewportBuilder) -> egui::ViewportBuilder {
+    let too_small = builder.inner_size.is_some_and(|s| !(s.x.is_finite() && s.y.is_finite() && s.x >= SANE_MIN.x && s.y >= SANE_MIN.y));
+    if too_small { builder.with_inner_size(DEFAULT_SIZE) } else { builder }
 }
 
 #[cfg(test)]
@@ -82,56 +155,128 @@ mod tests {
         fn flush(&mut self) {}
     }
 
-    const SHOWN: &str = "(outer_position_pixels:Some((x:200.0,y:200.0)),inner_size_points:Some((x:1320.0,y:940.0)))";
-    const MINIMIZED: &str = "(outer_position_pixels:Some((x:-32000.0,y:-32000.0)),inner_size_points:Some((x:0.0,y:0.0)))";
+    /// As eframe 0.37 (mPDF's egui fork) writes them; copied from an `app.ron` of a Windows run.
+    const SHOWN: &str = "(normal_geometry:(outer_position_pixels:Some((x:200.0,y:200.0)),scale_factor:1.0,inner_size_points:(x:1320.0,y:940.0)),fullscreen:false,maximized:false)";
+    const SHOWN_MAXIMIZED: &str = "(normal_geometry:(outer_position_pixels:Some((x:200.0,y:200.0)),scale_factor:1.0,inner_size_points:(x:1320.0,y:940.0)),fullscreen:false,maximized:true)";
+    /// A minimized window: winit reports it 0 × 0 at (-32000, -32000), and not maximized.
+    const MINIMIZED: &str = "(normal_geometry:(outer_position_pixels:Some((x:-32000.0,y:-32000.0)),scale_factor:1.0,inner_size_points:(x:0.0,y:0.0)),fullscreen:false,maximized:false)";
+    /// Maximized again after an autosave while minimized: eframe's kept normal size is the 0 × 0.
+    const MAXIMIZED_WITH_BAD_RESTORE: &str = "(normal_geometry:(outer_position_pixels:Some((x:-32000.0,y:-32000.0)),scale_factor:1.0,inner_size_points:(x:0.0,y:0.0)),fullscreen:false,maximized:true)";
+    /// What a disconnected Remote Desktop session left: a tiny window that is not minimized.
+    const DISCONNECTED: &str = "(normal_geometry:(outer_position_pixels:Some((x:0.0,y:0.0)),scale_factor:1.0,inner_size_points:(x:64.0,y:64.0)),fullscreen:false,maximized:false)";
 
-    /// Closing PdfCraft while it was minimized stored a 0 × 0 window off screen.
+    fn stored(store: &Store) -> Option<Stored> {
+        store.get_string(WINDOW_KEY).as_deref().and_then(parse)
+    }
+
+    /// Save as eframe does: store the window as it is now, then the app's `save`.
+    fn save(store: &mut Store, state: &mut WindowState, window: &str, minimized: bool) {
+        store.set_string(WINDOW_KEY, window.into());
+        state.keep(store, minimized);
+    }
+
+    #[test]
+    fn the_fixtures_are_what_eframe_stores() {
+        for text in [SHOWN, SHOWN_MAXIMIZED, MINIMIZED, MAXIMIZED_WITH_BAD_RESTORE, DISCONNECTED] {
+            let parsed = parse(text).unwrap();
+            assert_eq!(ron::to_string(&parsed).unwrap(), text, "written back as eframe writes it");
+        }
+    }
+
+    /// Closing mPDF while it was minimized stored a 0 × 0 window off screen.
     #[test]
     fn a_minimized_window_keeps_the_last_shown_settings() {
         let mut store = Store::default();
         store.set_string(WINDOW_KEY, SHOWN.into());
         let mut state = WindowState::started_with(Some(&store));
-        // eframe stores the minimized window, then the app saves.
-        store.set_string(WINDOW_KEY, MINIMIZED.into());
-        state.keep(&mut store, true);
+        save(&mut store, &mut state, MINIMIZED, true);
         assert_eq!(store.get_string(WINDOW_KEY).as_deref(), Some(SHOWN));
-        // Shown again and resized: that is what is kept from then on.
+        // Shown again and moved: that is what is kept from then on.
         let moved = SHOWN.replace("200.0", "300.0");
-        store.set_string(WINDOW_KEY, moved.clone());
-        state.keep(&mut store, false);
-        store.set_string(WINDOW_KEY, MINIMIZED.into());
-        state.keep(&mut store, true);
+        save(&mut store, &mut state, &moved, false);
+        save(&mut store, &mut state, MINIMIZED, true);
         assert_eq!(store.get_string(WINDOW_KEY), Some(moved));
+    }
+
+    /// The app's own "minimized" comes from the last frame, which can predate the minimize: the
+    /// size and place alone show it.
+    #[test]
+    fn a_minimized_window_the_app_thinks_shown_keeps_the_last_shown_settings() {
+        let mut store = Store::default();
+        let mut state = WindowState::default();
+        save(&mut store, &mut state, SHOWN_MAXIMIZED, false);
+        save(&mut store, &mut state, MINIMIZED, false);
+        assert_eq!(store.get_string(WINDOW_KEY).as_deref(), Some(SHOWN_MAXIMIZED), "maximized, as when last shown");
+    }
+
+    #[test]
+    fn a_disconnected_session_keeps_the_last_shown_settings() {
+        let mut store = Store::default();
+        let mut state = WindowState::default();
+        save(&mut store, &mut state, SHOWN, false);
+        save(&mut store, &mut state, DISCONNECTED, false);
+        assert_eq!(store.get_string(WINDOW_KEY).as_deref(), Some(SHOWN));
+    }
+
+    /// Minimized while maximized, autosaved, maximized again, closed: the start after opened
+    /// maximized with a 64-point restore size.
+    #[test]
+    fn a_maximized_window_keeps_the_last_good_restore_size() {
+        let mut store = Store::default();
+        let mut state = WindowState::default();
+        save(&mut store, &mut state, SHOWN_MAXIMIZED, false);
+        save(&mut store, &mut state, MINIMIZED, true);
+        save(&mut store, &mut state, MAXIMIZED_WITH_BAD_RESTORE, false);
+        let now = stored(&store).unwrap();
+        assert!(now.maximized);
+        assert_eq!(now.normal_geometry, parse(SHOWN).unwrap().normal_geometry);
+    }
+
+    #[test]
+    fn a_maximized_window_with_no_good_size_restores_to_the_default() {
+        let mut store = Store::default();
+        let mut state = WindowState::default();
+        save(&mut store, &mut state, MAXIMIZED_WITH_BAD_RESTORE, false);
+        let now = stored(&store).unwrap();
+        assert!(now.maximized);
+        assert_eq!(now.normal_geometry.inner_size_points, DEFAULT_SIZE);
+        assert_eq!(now.normal_geometry.outer_position_pixels, None);
     }
 
     #[test]
     fn with_nothing_shown_yet_a_minimized_save_stores_no_window() {
         let mut store = Store::default();
         let mut state = WindowState::started_with(Some(&store));
-        store.set_string(WINDOW_KEY, MINIMIZED.into());
-        state.keep(&mut store, true);
+        save(&mut store, &mut state, MINIMIZED, true);
         assert_eq!(store.get_string(WINDOW_KEY), None, "the next start opens at the default size");
     }
 
-    fn repaired(size: egui::Vec2, minimized: Option<bool>) -> Vec<egui::ViewportCommand> {
-        let ctx = egui::Context::default();
-        let mut input = egui::RawInput::default();
-        let info = input.viewports.entry(egui::ViewportId::ROOT).or_default();
-        info.inner_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size));
-        info.minimized = minimized;
-        info.monitor_size = Some(egui::vec2(2674.0, 1504.0));
-        let mut state = WindowState { shown: Some(MINIMIZED.into()), checked: false };
-        let out = ctx.run_logic(&input, |ctx| state.repair(ctx));
-        let commands = out.viewport_commands.get(&egui::ViewportId::ROOT).cloned().unwrap_or_default();
-        // Repaired: the settings it started with are not put back by a minimized close.
-        assert_eq!(state.shown.is_none(), !commands.is_empty());
-        commands
+    /// Settings stored badly before this check are not what a minimized close puts back.
+    #[test]
+    fn bad_settings_at_start_are_not_kept() {
+        let mut store = Store::default();
+        store.set_string(WINDOW_KEY, DISCONNECTED.into());
+        let mut state = WindowState::started_with(Some(&store));
+        save(&mut store, &mut state, MINIMIZED, true);
+        assert_eq!(store.get_string(WINDOW_KEY), None);
     }
 
     #[test]
-    fn a_window_at_eguis_floor_gets_a_usable_size() {
-        assert_eq!(repaired(egui::vec2(64.0, 64.0), Some(false)), [egui::ViewportCommand::InnerSize(USABLE)]);
-        assert!(repaired(egui::vec2(820.0, 520.0), Some(false)).is_empty(), "a small window someone chose stays");
-        assert!(repaired(egui::vec2(64.0, 64.0), Some(true)).is_empty(), "not while minimized");
+    fn settings_in_an_unknown_format_are_left_alone() {
+        let mut store = Store::default();
+        let mut state = WindowState::default();
+        save(&mut store, &mut state, "(something:new)", true);
+        assert_eq!(store.get_string(WINDOW_KEY).as_deref(), Some("(something:new)"));
+    }
+
+    #[test]
+    fn a_start_from_a_tiny_stored_size_opens_at_the_default_size() {
+        let size = |b: egui::ViewportBuilder| b.inner_size;
+        let builder = |w: f32, h: f32| egui::ViewportBuilder::default().with_inner_size([w, h]);
+        assert_eq!(size(sane_start(builder(64.0, 64.0))), Some(DEFAULT_SIZE));
+        assert_eq!(size(sane_start(builder(0.0, 0.0))), Some(DEFAULT_SIZE));
+        assert_eq!(size(sane_start(builder(1600.0, 64.0))), Some(DEFAULT_SIZE));
+        assert_eq!(size(sane_start(builder(820.0, 520.0))), Some(egui::vec2(820.0, 520.0)), "a small window someone chose stays");
+        assert_eq!(size(sane_start(egui::ViewportBuilder::default())), None);
     }
 }
