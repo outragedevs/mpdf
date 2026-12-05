@@ -3,7 +3,7 @@
 
 use std::time::{Duration, Instant};
 
-use super::pacing::MISSED_REDRAW;
+use super::pacing::{MISSED_REDRAW, frame_interval};
 use super::raster::PixelRect;
 
 /// The first wait before a failed paint is tried again; each further failure doubles it.
@@ -213,6 +213,22 @@ impl SessionWatch {
     }
 }
 
+/// When the loop wakes next: the earlier of the frame or redraw it waits for (`frame`, from
+/// [`super::pacing::wake_at`]) and the later read of the session (`recheck`). `None` when neither is
+/// pending: the loop then waits for an event, so an idle window wakes nothing.
+pub(crate) fn next_wake(frame: Option<Instant>, recheck: Option<Instant>) -> Option<Instant> {
+    match (frame, recheck) {
+        (Some(frame), Some(recheck)) => Some(frame.min(recheck)),
+        (frame, recheck) => frame.or(recheck),
+    }
+}
+
+/// The least time between frames: as it was (`current`) unless the session turned remote or
+/// local (`changed`), and then the interval for the session as read.
+pub(crate) fn paced_interval(current: Duration, changed: Option<bool>) -> Duration {
+    changed.map_or(current, frame_interval)
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::{Duration, Instant};
@@ -357,5 +373,24 @@ mod tests {
         assert!(watch.due(t0 + Duration::from_secs(1) + SESSION_RECHECK));
         assert_eq!(watch.read(None), None);
         assert_eq!(watch.remote(), None, "an unknown read changes nothing");
+    }
+
+    #[test]
+    fn an_idle_window_waits_for_an_event_and_wakes_only_for_what_is_pending() {
+        let t = Instant::now();
+        let (sooner, later) = (t + ms(10), t + SESSION_RECHECK);
+        assert_eq!(next_wake(None, None), None, "idle: no wake-up at all");
+        assert_eq!(next_wake(Some(sooner), None), Some(sooner));
+        assert_eq!(next_wake(None, Some(later)), Some(later), "the later session read alone");
+        assert_eq!(next_wake(Some(sooner), Some(later)), Some(sooner));
+        assert_eq!(next_wake(Some(later), Some(sooner)), Some(sooner));
+    }
+
+    #[test]
+    fn frames_are_paced_for_the_session_as_read() {
+        let start = super::super::pacing::frame_interval(true);
+        assert_eq!(paced_interval(start, None), start, "no change, no new pace");
+        assert_eq!(paced_interval(start, Some(false)), super::super::pacing::frame_interval(false));
+        assert_eq!(paced_interval(Duration::from_millis(7), Some(true)), super::super::pacing::frame_interval(true));
     }
 }

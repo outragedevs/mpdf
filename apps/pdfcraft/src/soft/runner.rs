@@ -71,10 +71,10 @@ use winit::window::{Window, WindowId};
 use super::compose::FrameInput;
 use super::fault::Fault;
 use super::loop_rules::{
-    OwedFrame, PaintAnswer, RESTART_POLL, RESTART_WAIT, Recovery, SessionWatch, answer_paint, on_present_failure, restart_retry_after, retry_after,
-    saves_geometry, waits_for_retry,
+    OwedFrame, PaintAnswer, RESTART_POLL, RESTART_WAIT, Recovery, SessionWatch, answer_paint, next_wake, on_present_failure, paced_interval,
+    restart_retry_after, retry_after, saves_geometry, waits_for_retry,
 };
-use super::pacing::{HIDDEN_INTERVAL, earliest_frame, frame_interval, needs_paint, wake_at};
+use super::pacing::{HIDDEN_INTERVAL, earliest_frame, needs_paint, wake_at};
 use super::painter::Painter;
 use super::raster::PixelRect;
 use super::stats::{PaintStats, Painted};
@@ -102,6 +102,9 @@ pub(crate) struct Setup<'a> {
     pub window_created: fn(&Window),
     /// The fault the painter has on purpose, to try the fallback and the recovery.
     pub fault: Fault,
+    /// Whether the session was shown remotely when `frame_interval` was chosen: the value later
+    /// reads of the session are compared with, so a change in between is noticed.
+    pub remote: bool,
 }
 
 /// How the loop ended.
@@ -334,8 +337,9 @@ impl Handler<'_> {
     /// Frames are paced for the session as last read: one that turned remote is paced as a
     /// remote one from now on, and the other way round.
     fn follow_session(&mut self) {
-        if let Some(remote) = self.running.as_mut().and_then(|running| running.session_changed.take()) {
-            self.frame_interval = frame_interval(remote);
+        let changed = self.running.as_mut().and_then(|running| running.session_changed.take());
+        if changed.is_some() {
+            self.frame_interval = paced_interval(self.frame_interval, changed);
             log::debug!("frames are now at least {:?} apart", self.frame_interval);
         }
     }
@@ -381,10 +385,7 @@ impl Handler<'_> {
         let wake = wake_at(self.next_repaint.map(|when| when.max(self.earliest(is_hidden))), self.owed.deadline());
         // The later read of the session, the only wake-up while nothing else is due.
         let recheck = self.running.as_ref().and_then(|running| running.session.recheck_at());
-        let wake = match (wake, recheck) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        };
+        let wake = next_wake(wake, recheck);
         event_loop.set_control_flow(wake.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }
 
@@ -492,7 +493,10 @@ impl ApplicationHandler<UserEvent> for Handler<'_> {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         let Some(setup) = self.setup.take() else { return };
         match Running::start(setup, event_loop, &self.proxy) {
-            Ok(running) => {
+            Ok(mut running) => {
+                // Compared with the read the pacing was chosen by: a change since is logged and
+                // paced at once.
+                running.read_session();
                 self.running = Some(running);
                 self.frame(event_loop, false);
                 self.pace(event_loop);
@@ -690,7 +694,7 @@ fn open_window(ctx: &egui::Context, event_loop: &ActiveEventLoop, builder: &View
 
 impl<'a> Running<'a> {
     fn start(setup: Setup<'a>, event_loop: &ActiveEventLoop, proxy: &EventLoopProxy<UserEvent>) -> Result<Self, Failed<'a>> {
-        let Setup { viewport, settings_file, clipboard_shortcuts, frame_interval: _, app_creator, window_created, fault } = setup;
+        let Setup { viewport, settings_file, clipboard_shortcuts, frame_interval: _, app_creator, window_created, fault, remote } = setup;
         let store = settings_file.map(FileStore::open);
         let stored = store.as_ref().map(|store| store as &dyn eframe::Storage);
 
@@ -799,7 +803,7 @@ impl<'a> Running<'a> {
             restored,
             normal_geometry,
             stats,
-            session: SessionWatch::new(Some(remote_session())),
+            session: SessionWatch::new(Some(remote)),
             session_changed: None,
             uncovered: false,
             shown: false,
@@ -878,7 +882,9 @@ impl<'a> Running<'a> {
                     self.ctx.request_repaint_of(ViewportId::ROOT);
                 }
             }
-            // Back at the keyboard (also after a move to another session): read the session again.
+            // The window got the keyboard back. Windows isn't known to send this on a move between
+            // sessions; it is one more chance to notice a change the events above missed, and is
+            // deliberate: a few system calls and one wake-up 1.5 s later per focus, never polling.
             WindowEvent::Focused(true) => self.session_event(),
             WindowEvent::CloseRequested => {
                 if self.close {

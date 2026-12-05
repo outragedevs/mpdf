@@ -425,6 +425,7 @@ fn run_in_software(
         app_creator: app_creator(launch.clone(), Rc::clone(&started), instance),
         window_created: set_taskbar_icon,
         fault: soft::fault::Fault::from_process(),
+        remote: machine.shown_remotely(),
     };
     match soft::runner::run(setup, &mut event_loop) {
         Ok(soft::runner::Ended::Closed) => Ok(None),
