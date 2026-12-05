@@ -438,3 +438,23 @@ fn a_sideways_scroll_redraws_only_the_strip_that_scrolled_in() {
     assert!(bound < u64::from(width) * u64::from(height) / 2, "the bound is well below the window");
     assert!(across.painted.shifted > 0, "{:?}", across.painted);
 }
+
+#[test]
+fn a_refused_shift_draws_the_whole_region_and_matches_the_full_repaint() {
+    let mut run = Run::of(tall_scene());
+    let Some(first) = run.step(&Step::Nothing) else { panic!("the window has pixels") };
+    let Some(region) = run.scene.run(Vec::new()).scroll.map(|region| region.rect) else { panic!("the list is published") };
+    assert_eq!(first_difference(&first.buffer, &first.full, first.width), None);
+    run.incremental.refuse_shift = true;
+    let Some(frame) = run.step(&Step::ScrollShifted(-40.0)) else { panic!("the window has pixels") };
+    assert_eq!(first_difference(&frame.buffer, &frame.full, frame.width), None, "buffer: {:?}", frame.composed);
+    assert_eq!(first_difference(&frame.screen, &frame.full, frame.width), None, "screen: {:?}", frame.composed);
+    assert_eq!(frame.composed.painted.shifted, 0, "nothing moved");
+    let drawn: u64 = frame.composed.redrawn.iter().map(|rect| crate::soft::damage::area(rect.intersect(region))).sum();
+    assert_eq!(drawn, crate::soft::damage::area(region), "the whole region is drawn: {:?}", frame.composed);
+    // Moves work again once they are not refused.
+    run.incremental.refuse_shift = false;
+    let Some(next) = run.step(&Step::ScrollShifted(-40.0)) else { panic!("the window has pixels") };
+    assert_eq!(first_difference(&next.buffer, &next.full, next.width), None, "{:?}", next.composed);
+    assert!(next.composed.painted.shifted > 0, "{:?}", next.composed);
+}

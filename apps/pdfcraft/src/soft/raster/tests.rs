@@ -526,3 +526,31 @@ fn a_scaled_or_tinted_quad_is_not_copied() {
     }
     assert!(canvas.touched().is_empty());
 }
+
+/// Stepping along a row gives [`fixed_at`]'s value at every pixel, whatever pixel the row starts
+/// at, also where the values run past what an `i64` holds and are held at its edge.
+#[test]
+fn row_steps_give_the_value_at_each_column_even_past_the_limits() {
+    let cases = [
+        (0_i64, 1_i64 << 20),
+        (-(1_i64 << 60), 1_i64 << 40),
+        (i64::MAX - 5, 3),
+        (i64::MAX, -(1_i64 << 40)),
+        (i64::MIN, 1_i64 << 40),
+        (i64::MIN + 7, -2),
+        (i64::MAX, i64::MAX),
+        (i64::MIN, i64::MIN),
+    ];
+    for (origin, step) in cases {
+        for (x0, x1) in [(0, 40), (-20, 20), (i32::MAX - 30, i32::MAX), (i32::MIN, i32::MIN + 30), (1 << 23, (1 << 23) + 30)] {
+            for start in x0..x1 {
+                let exact = steps_fit(origin, step, start, x1);
+                let mut value = fixed_at(origin, step, start);
+                for x in start..x1 {
+                    assert_eq!(value, fixed_at(origin, step, x), "origin {origin}, step {step}, row from {start}, pixel {x}");
+                    value = step_to(value, origin, step, x, exact);
+                }
+            }
+        }
+    }
+}

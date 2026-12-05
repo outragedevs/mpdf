@@ -465,7 +465,7 @@ fn rows_move_by_the_scroll_and_nothing_outside_the_region_changes() {
         (PixelRect::new(1, 0, 8, 6), -1, 5),
     ] {
         let mut buffer = before.clone();
-        super::shift_rows(&mut buffer, width, rect, dx, dy);
+        assert!(super::shift_rows(&mut buffer, width, rect, dx, dy), "{rect:?} by ({dx}, {dy}) moves");
         assert_eq!(buffer, shifted_by_hand(&before, width, rect, dx, dy), "{rect:?} by ({dx}, {dy})");
     }
 }
@@ -477,7 +477,7 @@ fn a_shift_larger_than_the_region_moves_nothing() {
     let rect = PixelRect::new(2, 1, 7, 5);
     for (dx, dy) in [(0, 4), (0, -4), (5, 0), (-5, 1), (i32::MIN, 0), (0, i32::MIN), (i32::MAX, i32::MAX), (0, 0)] {
         let mut buffer = before.clone();
-        super::shift_rows(&mut buffer, width, rect, dx, dy);
+        assert!(!super::shift_rows(&mut buffer, width, rect, dx, dy), "by ({dx}, {dy}) is refused");
         assert_eq!(buffer, before, "by ({dx}, {dy})");
     }
     // Regions that aren't inside the buffer, and buffers that aren't `width` wide: nothing moves.
@@ -492,7 +492,7 @@ fn a_shift_larger_than_the_region_moves_nothing() {
         (PixelRect::new(2, 1, 7, 5), usize::MAX),
     ] {
         let mut buffer = before.clone();
-        super::shift_rows(&mut buffer, width, rect, 1, 1);
+        assert!(!super::shift_rows(&mut buffer, width, rect, 1, 1), "{rect:?} in a buffer {width} wide is refused");
         assert_eq!(buffer, before, "{rect:?} in a buffer {width} wide");
     }
 }

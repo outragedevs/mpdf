@@ -73,6 +73,10 @@ pub(crate) struct Composer {
     tracker: egui::epaint::DamageTracker,
     /// What the buffer holds is not to be relied on until a frame is drawn whole.
     invalidated: bool,
+    /// Tests: every move of the scroll region's pixels is refused, as by a buffer not as wide
+    /// as the window.
+    #[cfg(test)]
+    pub refuse_shift: bool,
 }
 
 impl Default for Composer {
@@ -87,6 +91,8 @@ impl Default for Composer {
             taken: None,
             tracker: egui::epaint::DamageTracker::default(),
             invalidated: true,
+            #[cfg(test)]
+            refuse_shift: false,
         }
     }
 }
@@ -182,10 +188,14 @@ impl Composer {
             && shift != [0, 0]
         {
             // The offset grows as content scrolls up, so the pixels move the other way.
+            #[cfg(test)]
+            let width = if self.refuse_shift { 0 } else { width };
+            // A move `shift_rows` refuses leaves the pixels where they were: the region is then
+            // drawn whole, never assumed moved.
             if let (Ok(dx), Ok(dy)) = (i32::try_from(shift[0].saturating_neg()), i32::try_from(shift[1].saturating_neg()))
                 && let Some((_, count)) = moves(region.rect, dx, dy)
+                && shift_rows(target, width, region.rect, dx, dy)
             {
-                shift_rows(target, width, region.rect, dx, dy);
                 shifted = u64::try_from(count).unwrap_or(u64::MAX);
                 moved = Some(region.rect);
             } else {
@@ -295,31 +305,41 @@ fn draw_content(target: &mut Target<'_>, job: &MeshJob<'_>, region: ScrollRegion
 /// (negative is left and up), as the content of a scroll region moves when it scrolls. What would
 /// move out of `rect` is dropped, and what the move leaves behind keeps its old pixels, to be drawn
 /// again. A move as far as `rect` is wide or tall, or a `rect` not inside the buffer, moves
-/// nothing: the region is then drawn whole.
-pub(crate) fn shift_rows(target: &mut [u32], width: usize, rect: PixelRect, dx: i32, dy: i32) {
-    let Some(([across, down], _)) = moves(rect, dx, dy) else { return };
-    let Some(height) = target.len().checked_div(width).filter(|height| width.checked_mul(*height) == Some(target.len())) else { return };
+/// nothing: the region is then to be drawn whole. Says whether the pixels moved.
+#[must_use]
+pub(crate) fn shift_rows(target: &mut [u32], width: usize, rect: PixelRect, dx: i32, dy: i32) -> bool {
+    let Some(([across, down], _)) = moves(rect, dx, dy) else { return false };
+    let Some(height) = target.len().checked_div(width).filter(|height| width.checked_mul(*height) == Some(target.len())) else { return false };
     let (Ok(x0), Ok(y0), Ok(x1), Ok(y1)) = (usize::try_from(rect.x0), usize::try_from(rect.y0), usize::try_from(rect.x1), usize::try_from(rect.y1))
     else {
-        return;
+        return false;
     };
     if x1 > width || y1 > height {
-        return;
+        return false;
+    }
+    // Every row's ranges are checked before any moves, so a refusal leaves the buffer as it was.
+    let rows = (y1 - y0) - down;
+    let len = (x1 - x0) - across;
+    let fits = |y: usize, x: usize| {
+        y.checked_mul(width).and_then(|at| at.checked_add(x)).and_then(|at| at.checked_add(len)).is_some_and(|end| end <= target.len())
+    };
+    if !fits(y1 - 1, x1 - len) {
+        return false;
     }
     // Where each row's moved part starts, before and after.
     let (from_x, to_x) = if dx >= 0 { (x0, x0 + across) } else { (x0 + across, x0) };
-    let (len, rows) = ((x1 - x0) - across, (y1 - y0) - down);
     for i in 0..rows {
         // Moving down, the rows below are written first, so none is overwritten before it moves.
         let i = if dy > 0 { rows - 1 - i } else { i };
         let (from_y, to_y) = if dy >= 0 { (y0 + i, y0 + i + down) } else { (y0 + down + i, y0 + i) };
         let at = |y: usize, x: usize| y.checked_mul(width)?.checked_add(x);
-        let (Some(from), Some(to)) = (at(from_y, from_x), at(to_y, to_x)) else { return };
-        let fits = |start: usize| start.checked_add(len).is_some_and(|end| end <= target.len());
-        if fits(from) && fits(to) {
+        let (Some(from), Some(to)) = (at(from_y, from_x), at(to_y, to_x)) else { return false };
+        let within = |start: usize| start.checked_add(len).is_some_and(|end| end <= target.len());
+        if within(from) && within(to) {
             target.copy_within(from..from + len, to);
         }
     }
+    true
 }
 
 /// How far (`dx`, `dy`) moves the pixels of `rect`, as whole pixels across and down, and how many
