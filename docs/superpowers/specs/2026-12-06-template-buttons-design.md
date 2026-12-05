@@ -24,18 +24,25 @@ image, a file picker and manual placement. Two buttons cut each job to one or tw
 
 ## Where the files come from
 
-- **Nothing personal is shipped.** No picture, name or path of the office goes into the
-  repository or the binary.
-- **Two settings: a cover-sheet file and a stamp folder.** Both are read when the app starts.
-  Preferences gets a section for them, German labels in `LOCAL_DE`. A machine-wide default comes
-  from an environment variable, so an administrator can set it once for every user on a terminal
-  server; the per-user preference overrides it.
-- **The list shows file names.** Each PNG or JPEG in the stamp folder is one entry, and the list
-  shows its file name without the extension, sorted alphabetically. Adding a person means adding
-  a file; no rebuild.
+Changed by the owner on 2026-12-06: the pictures are compiled into the binary.
+
+- **A private build input, like `CRAFT_FONTS_DIR`.** `PDFCRAFT_TEMPLATES_DIR` names a folder at
+  build time. `crates/templates/build.rs` embeds `cover.png` (or `cover.jpg`) and every PNG or
+  JPEG in its `stamps/` subfolder, each stamp named by its file stem. The layout and its checks
+  are in `crates/templates/src/embed.rs`.
+- **Nothing personal is in the repository.** The repository is public, so the folder lives
+  outside it and is never committed. CI never sets the variable.
+- **Unset, nothing is embedded.** Both buttons are hidden, and everything builds and tests
+  pass. Tests use synthetic pictures.
+- **Set, it must be right.** An unreadable file, a file that is not a PNG or JPEG, a picture over
+  its size limit (16 MiB for the cover, 4 MiB for a stamp), an empty, repeated or badly spaced
+  name, or a stray file fails the build with a message.
+- **The list shows the names** in alphabetical order. Adding a person means adding a file and
+  building again.
 - **White backgrounds become transparent.** A stamp picture without transparency gets its
-  near-white background made transparent when it is loaded, so new files scanned on white paper
-  work without preparation. A picture that already has transparency is used as it is.
+  near-white background made transparent when it is placed, so a scan on white paper works. A
+  picture that already has transparency is used as it is.
+- **No runtime setting.** There is no folder preference and no machine-wide variable.
 
 ## Placement in the interface
 
@@ -51,17 +58,21 @@ image, a file picker and manual placement. Two buttons cut each job to one or tw
   The buttons call these and need no new PDF writing. Whether stretching to fill needs a new
   option on the background command is the builder's call.
 - **Headless.** Per AGENTS.md §3 the two actions are also automation tools with end-to-end tests:
-  cover sheet on page N; stamp by entry name on page N; list stamp entries.
-- **Never crash.** A missing folder, an unreadable or huge picture, or an empty folder gives a
-  message the user can act on, and the button never crashes or loses work.
+  cover sheet on page N (`cover_sheet_add`); stamp by name on page N (`stamp_picture_add`); list
+  the stamps (`stamp_picture_list`). Whether stretching to fill needed a new option: it did,
+  `stretch` on the background (also on `doc_background`).
+- **Never crash.** A broken build input fails the build, not the app. A picture the app still
+  can't use gives a message, and the button never crashes or loses work.
 - **Synthetic test pictures only**, made for the tests.
 
 ## Approaches considered
 
-1. **Buttons calling the existing background and add-image commands with configured files
-   (chosen).** Small, reuses tested code, and undo and saving behave like the manual way.
-2. Office pictures compiled into the build. Rejected: the repository is public, and every new
-   person would need a new build.
+1. **Buttons calling the existing background and add-image commands (chosen).** Small, reuses
+   tested code, and undo and saving behave like the manual way. The pictures were first to come
+   from configured files; they are now embedded (approach 2).
+2. Office pictures compiled into the build from a private folder. First rejected, because
+   every new person needs a new build; chosen by the owner on 2026-12-06 instead of
+   configured files.
 3. A general "macro" or action recorder. Rejected for now: far bigger, and the owner asked for
    these two jobs.
 
@@ -69,5 +80,4 @@ image, a file picker and manual placement. Two buttons cut each job to one or tw
 
 - Exact stamp size: proposal, the picture's longer side at about 35 % of the page width.
 - The near-white threshold.
-- The environment variable's name, `PDFCRAFT_*` like the others.
 - Icons: Lucide, coloured to match the right tool strip.

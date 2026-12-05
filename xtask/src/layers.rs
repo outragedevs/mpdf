@@ -42,6 +42,7 @@ pub const TABLE: &[(&str, Class)] = &[
     ("model", Class::Layer(2)),
     ("color", Class::Layer(2)),
     ("fonts", Class::Layer(2)),
+    ("templates", Class::Layer(2)),
     ("ops", Class::Layer(2)),
     // L3 core services
     ("render", Class::Layer(3)),
