@@ -169,7 +169,10 @@ impl WindowState {
         // from the last time it was shown (minimizing clears the maximized flag), else from the
         // last good settings.
         let flags = if !minimized && (now.maximized || now.fullscreen) {
-            Flags { maximized: now.maximized, fullscreen: now.fullscreen }
+            // Newer than the last frame's observation, like a good save.
+            let flags = Flags { maximized: now.maximized, fullscreen: now.fullscreen };
+            self.shown = Some(flags);
+            flags
         } else {
             self.shown
                 .or(good.as_ref().map(|g| Flags { maximized: g.maximized, fullscreen: g.fullscreen }))
@@ -437,6 +440,19 @@ mod tests {
         // Saved maximized again, with eframe's older size: still the new one.
         save(&mut store, &mut state, SHOWN_MAXIMIZED, false);
         assert_eq!(store.get_string(WINDOW_KEY).as_deref(), Some(resized));
+    }
+
+    /// Maximized by a command before an autosave that carried eframe's bad restore size, then
+    /// minimized before another frame: still maximized.
+    #[test]
+    fn a_repaired_maximized_save_is_newer_than_the_last_frame() {
+        let mut store = Store::default();
+        let mut state = WindowState::default();
+        state.observe(&shown(false, false, egui::vec2(1320.0, 940.0)), 1.0);
+        save(&mut store, &mut state, SHOWN, false);
+        save(&mut store, &mut state, MAXIMIZED_WITH_BAD_RESTORE, false);
+        save(&mut store, &mut state, MINIMIZED, true);
+        assert_eq!(store.get_string(WINDOW_KEY).as_deref(), Some(SHOWN_MAXIMIZED));
     }
 
     /// A disconnected session's window without a size says nothing about how it was shown.
