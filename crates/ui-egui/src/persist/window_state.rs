@@ -8,9 +8,8 @@
 //!   autosave ran while the window was minimized, every later save while maximized carried that
 //!   0 × 0 as the size to restore to. The next start opened "maximized" with a tiny restore size
 //!   (egui raises a stored size to 64 points), or at 1440 × 920 once it was repaired at runtime.
-//! - A Remote Desktop session that is disconnected or logged off can leave the window just as
-//!   small, without the window being minimized at all.
-//!
+//! - A Remote Desktop session that is disconnected or logged off may leave the window without a
+//!   size, without the window being reported minimized.
 //! - An idle window is not autosaved, so a window maximized, moved or resized after the last
 //!   autosave and then closed while minimized had nothing good stored for how it was shown.
 //!
@@ -27,19 +26,11 @@ use serde::{Deserialize, Serialize};
 const WINDOW_KEY: &str = "window";
 /// The size the window opens at without settings (apps/pdfcraft opens a first start at it too).
 pub const DEFAULT_SIZE: egui::Vec2 = egui::vec2(1440.0, 920.0);
-/// The smallest stored size taken as a real window, in points. Sizes are stored divided by the
-/// interface zoom, and the window keeps the minimum it was created with (`MIN_WINDOW_SIZE`,
-/// 480 × 520, times the zoom at the start) when the zoom changes later. So the smallest real
-/// window was created at the smallest zoom (50 %) and is shown at the largest (300 %): 80 × 87
-/// points. egui's floor for stored sizes is 64 × 64, and a minimized window is 0 × 0.
-const SANE_MIN: egui::Vec2 = egui::vec2(72.0, 72.0);
-// Checked when compiling: the smallest real window is not below SANE_MIN, and egui's 64-point
-// floor is (a change to the minimum size or the zoom range lands here).
-const _: () = {
-    let ratio = crate::ui_scale::MIN / crate::ui_scale::MAX;
-    let smallest = [crate::MIN_WINDOW_SIZE[0] * ratio, crate::MIN_WINDOW_SIZE[1] * ratio];
-    assert!(smallest[0] >= SANE_MIN.x && smallest[1] >= SANE_MIN.y && SANE_MIN.x > 64.0 && SANE_MIN.y > 64.0);
-};
+/// The smallest size, in points each way, a shown window has. A minimized window is 0 × 0. No
+/// larger floor: sizes are stored divided by the interface zoom, which is the chosen interface
+/// scale divided by the monitor's, and the window keeps the minimum size it was created with, so
+/// a real window can be far smaller than `MIN_WINDOW_SIZE` in points.
+const MIN_SIZE: f32 = 1.0;
 /// A window placed further left or up than this, in pixels, is off every screen: Windows parks
 /// minimized windows at (-32000, -32000).
 const OFF_SCREEN: f32 = -16000.0;
@@ -62,10 +53,10 @@ struct Geometry {
 }
 
 impl Geometry {
-    /// A size and place a shown window has: at least [`SANE_MIN`], on a screen, finite.
+    /// A size and place a shown window has: at least [`MIN_SIZE`], on a screen, finite.
     fn plausible(&self) -> bool {
         let size = self.inner_size_points;
-        let size_ok = size.x.is_finite() && size.y.is_finite() && size.x >= SANE_MIN.x && size.y >= SANE_MIN.y;
+        let size_ok = size.x.is_finite() && size.y.is_finite() && size.x >= MIN_SIZE && size.y >= MIN_SIZE;
         let place_ok = self.outer_position_pixels.is_none_or(|p| p.x.is_finite() && p.y.is_finite() && p.x > OFF_SCREEN && p.y > OFF_SCREEN);
         size_ok && place_ok && self.scale_factor.is_finite() && self.scale_factor > 0.0
     }
@@ -122,7 +113,7 @@ impl WindowState {
         }
         let Some(inner) = info.inner_rect else { return };
         let size = inner.size();
-        if !(size.x.is_finite() && size.y.is_finite() && size.x >= SANE_MIN.x && size.y >= SANE_MIN.y) {
+        if !(size.x.is_finite() && size.y.is_finite() && size.x >= MIN_SIZE && size.y >= MIN_SIZE) {
             return;
         }
         let flags = Flags { maximized: info.maximized == Some(true), fullscreen: info.fullscreen == Some(true) };
@@ -242,8 +233,9 @@ mod tests {
     const MINIMIZED: &str = "(normal_geometry:(outer_position_pixels:Some((x:-32000.0,y:-32000.0)),scale_factor:1.0,inner_size_points:(x:0.0,y:0.0)),fullscreen:false,maximized:false)";
     /// Maximized again after an autosave while minimized: eframe's kept normal size is the 0 × 0.
     const MAXIMIZED_WITH_BAD_RESTORE: &str = "(normal_geometry:(outer_position_pixels:Some((x:-32000.0,y:-32000.0)),scale_factor:1.0,inner_size_points:(x:0.0,y:0.0)),fullscreen:false,maximized:true)";
-    /// What a disconnected Remote Desktop session left: a tiny window that is not minimized.
-    const DISCONNECTED: &str = "(normal_geometry:(outer_position_pixels:Some((x:0.0,y:0.0)),scale_factor:1.0,inner_size_points:(x:64.0,y:64.0)),fullscreen:false,maximized:false)";
+    /// A window without a size that is not reported minimized, as a disconnected Remote Desktop
+    /// session may leave it.
+    const DISCONNECTED: &str = "(normal_geometry:(outer_position_pixels:Some((x:0.0,y:0.0)),scale_factor:1.0,inner_size_points:(x:0.0,y:0.0)),fullscreen:false,maximized:false)";
 
     fn stored(store: &Store) -> Option<Stored> {
         store.get_string(WINDOW_KEY).as_deref().and_then(parse)
@@ -447,7 +439,7 @@ mod tests {
         assert_eq!(store.get_string(WINDOW_KEY).as_deref(), Some(resized));
     }
 
-    /// A disconnected session's tiny window says nothing about how the window was shown.
+    /// A disconnected session's window without a size says nothing about how it was shown.
     #[test]
     #[cfg_attr(target_os = "macos", ignore = "`observe` does nothing on macOS")]
     fn a_tiny_window_is_not_taken_as_shown() {
@@ -455,7 +447,7 @@ mod tests {
         let mut state = WindowState::default();
         state.observe(&shown(true, false, egui::vec2(1920.0, 1040.0)), 1.0);
         save(&mut store, &mut state, SHOWN_MAXIMIZED, false);
-        state.observe(&shown(false, false, egui::vec2(64.0, 64.0)), 1.0);
+        state.observe(&shown(false, false, egui::Vec2::ZERO), 1.0);
         save(&mut store, &mut state, DISCONNECTED, false);
         assert_eq!(store.get_string(WINDOW_KEY).as_deref(), Some(SHOWN_MAXIMIZED));
     }
@@ -489,13 +481,13 @@ mod tests {
         assert_eq!(store.get_string(WINDOW_KEY), None);
     }
 
-    /// The smallest window, at the largest interface zoom, is still taken as a real window.
+    /// A small window is a real one: created at 50 % interface scale on a 200 % monitor, then
+    /// shown at 300 % on a 100 % monitor, the 480 × 520 minimum is 40 × 43 points.
     #[test]
-    fn the_smallest_window_at_the_largest_zoom_is_real() {
+    fn a_small_window_at_a_large_zoom_is_real() {
         let mut store = Store::default();
         let mut state = WindowState::default();
-        // Created at 50 % interface zoom, shown at 300 %.
-        let zoomed = SHOWN.replace("x:1320.0,y:940.0", "x:80.0,y:86.666664");
+        let zoomed = SHOWN.replace("x:1320.0,y:940.0", "x:40.0,y:43.333332");
         save(&mut store, &mut state, &zoomed, false);
         save(&mut store, &mut state, MINIMIZED, true);
         assert_eq!(store.get_string(WINDOW_KEY), Some(zoomed));
