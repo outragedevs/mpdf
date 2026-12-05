@@ -45,11 +45,15 @@ struct Function {
     /// Calls `gpu()` anywhere, held right or not: a test that reaches one must move it, not add
     /// a second (the mutex is not reentrant).
     takes_lock: bool,
+    /// How many times its body calls `gpu()`: a function that holds the lock and calls it again
+    /// hangs.
+    lock_calls: usize,
     calls: BTreeSet<Call>,
     locked: bool,
 }
 
-/// A call to a plain function, by its last name; `support` when its path goes through it.
+/// A function named in a body, by its last name; `support` when its path goes through it. Both
+/// calls and functions handed on as callbacks (`step_until(&mut h, ready)`) count.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct Call {
     support: bool,
@@ -62,6 +66,7 @@ struct Call {
 struct Body {
     renders: bool,
     takes_lock: bool,
+    lock_calls: usize,
     calls: BTreeSet<Call>,
 }
 
@@ -74,19 +79,19 @@ impl<'ast> Visit<'ast> for Body {
     }
 
     fn visit_expr_call(&mut self, call: &'ast syn::ExprCall) {
-        // `shot(…)`, `helpers::shot(…)` or `crate::support::shot(…)`.
-        if let syn::Expr::Path(path) = &*call.func
-            && let Some(name) = path.path.segments.last()
-        {
-            let support = path.path.segments.iter().any(|s| s.ident == "support");
-            self.calls.insert(Call { support, name: name.ident.to_string() });
-        }
+        self.lock_calls += usize::from(is_gpu_call(&syn::Expr::Call(call.clone())));
         syn::visit::visit_expr_call(self, call);
     }
 
     fn visit_expr_path(&mut self, path: &'ast syn::ExprPath) {
-        // `gpu()` and `flag.then(crate::gpu)` both name it.
-        self.takes_lock |= path.path.segments.last().is_some_and(|s| s.ident == "gpu");
+        // `shot(…)`, `helpers::shot(…)`, `crate::support::shot(…)`, or `shot` handed on as a
+        // callback; local variables resolve to no function and drop out.
+        if let Some(name) = path.path.segments.last() {
+            let support = path.path.segments.iter().any(|s| s.ident == "support");
+            self.calls.insert(Call { support, name: name.ident.to_string() });
+            // `gpu()` and `flag.then(crate::gpu)` both name it.
+            self.takes_lock |= name.ident == "gpu";
+        }
         syn::visit::visit_expr_path(self, path);
     }
 
@@ -129,6 +134,7 @@ impl<'ast> Visit<'ast> for Functions {
             is_test: f.attrs.iter().any(|a| a.path().is_ident("test")),
             renders: body.renders,
             takes_lock: body.takes_lock,
+            lock_calls: body.lock_calls,
             calls: body.calls,
             locked: holds_lock(f),
         });
@@ -184,6 +190,12 @@ impl<'ast> Visit<'ast> for GuardUses {
     fn visit_expr_path(&mut self, path: &'ast syn::ExprPath) {
         self.found |= path.path.is_ident(self.guard.as_str());
         syn::visit::visit_expr_path(self, path);
+    }
+
+    fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+        // `dbg!(guard)` moves it too: any macro that names it counts.
+        let tokens = mac.tokens.to_string();
+        self.found |= tokens.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|t| t == self.guard);
     }
 }
 
@@ -275,7 +287,7 @@ fn unlocked(files: &[(String, String)]) -> syn::Result<Vec<Finding>> {
         .filter_map(|f| {
             let kind = if needs.contains(&key(f)) {
                 if reaches_lock(vec![key(f)]) { Kind::Misplaced } else { Kind::Missing }
-            } else if f.locked && reaches_lock(callees(f)) {
+            } else if f.locked && (f.lock_calls > 1 || reaches_lock(callees(f))) {
                 Kind::Relock
             } else {
                 return None;
@@ -532,6 +544,32 @@ fn guard_moved_and_dropped() {
 }
 
 #[test]
+fn locks_twice_in_itself() {
+    let _gpu = crate::gpu();
+    let mut h = harness();
+    let _again = crate::gpu();
+    h.render().unwrap();
+}
+
+#[test]
+fn guard_moved_by_a_macro() {
+    let guard = crate::gpu();
+    let mut h = harness();
+    dbg!(guard);
+    h.render().unwrap();
+}
+
+fn screenshot_is_ready(h: &mut Harness<'static, App>) -> bool {
+    h.render().is_ok()
+}
+
+#[test]
+fn rendering_callback() {
+    let mut h = harness();
+    step_until(&mut h, screenshot_is_ready);
+}
+
+#[test]
 fn only_a_comment_mentions_rendering() {
     // Do not call h.render() here, and no "wgpu()" either.
     let mut h = harness();
@@ -572,6 +610,9 @@ pub fn support_shot(h: &mut Harness<'static, App>) {
             "snapshot_of_the_harness",
             "locks_twice",
             "guard_moved_and_dropped",
+            "locks_twice_in_itself",
+            "guard_moved_by_a_macro",
+            "rendering_callback",
         ]
     );
     // Where a lock exists but covers nothing, the fix is to move it: a second one would deadlock.
@@ -587,8 +628,9 @@ pub fn support_shot(h: &mut Harness<'static, App>) {
             "device_before_the_lock",
             "guard_dropped_before_the_render",
             "guard_moved_and_dropped",
+            "guard_moved_by_a_macro",
         ]
     );
     let relock: Vec<&str> = findings.iter().filter(|f| f.kind == Kind::Relock).map(|f| f.test.as_str()).collect();
-    assert_eq!(relock, ["locks_twice"]);
+    assert_eq!(relock, ["locks_twice", "locks_twice_in_itself"]);
 }
