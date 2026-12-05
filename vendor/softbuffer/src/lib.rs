@@ -60,7 +60,8 @@ impl<D: HasDisplayHandle> Context<D> {
 }
 
 /// A rectangular region of the buffer coordinate space.
-#[derive(Clone, Copy, Debug)]
+// PdfCraft patch: `PartialEq` and `Eq`, so a `Scroll` and the move plan can be compared.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Rect {
     /// x coordinate of top left corner
     pub x: u32,
@@ -70,6 +71,32 @@ pub struct Rect {
     pub width: NonZeroU32,
     /// height
     pub height: NonZeroU32,
+}
+
+/// PdfCraft patch: pixels of the window that moved since the last present, for
+/// [`Buffer::present_with_scroll`]. The window's pixels of `area` move by `dx` across and `dy`
+/// down (negative is left and up), and only those landing in `moved` are written, as the buffer's
+/// pixels were moved before presenting. All of it is in buffer coordinates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Scroll {
+    /// Where the moved pixels come from.
+    pub area: Rect,
+    /// Where moved pixels are written.
+    pub moved: Rect,
+    /// How far they move across; negative is left.
+    pub dx: i32,
+    /// How far they move down; negative is up.
+    pub dy: i32,
+}
+
+/// PdfCraft patch: how [`Buffer::present_with_scroll`] showed the moved pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scrolled {
+    /// The window moved its own pixels; only the damage (and what the move could not fill) was
+    /// copied from the buffer.
+    InWindow,
+    /// The moved pixels were copied from the buffer with the damage, as [`Buffer::present_with_damage`] would.
+    Copied,
 }
 
 /// A surface for drawing to a window with software buffers.
@@ -290,6 +317,29 @@ impl<D: HasDisplayHandle, W: HasWindowHandle> Buffer<'_, D, W> {
     /// Otherwise this is equivalent to [`Self::present`].
     pub fn present_with_damage(self, damage: &[Rect]) -> Result<(), SoftBufferError> {
         self.buffer_impl.present_with_damage(damage)
+    }
+
+    /// PdfCraft patch: presents a buffer whose pixels of `scroll.area` were moved since the last
+    /// present (by `scroll.dx`, `scroll.dy`, into `scroll.moved`), with `damage` changed besides:
+    /// the window moves its own pixels the same way, and only `damage` is copied from the buffer.
+    /// Over Remote Desktop that spares sending the moved pixels again.
+    ///
+    /// The buffer stays the truth: whenever the window's pixels can't be trusted to be the last
+    /// present's (nothing presented yet, part of the window waiting to be repainted, the move out
+    /// of the buffer) or moving them fails, `scroll.moved` is copied from the buffer with
+    /// `damage` instead, and the result says so.
+    ///
+    /// ## Platform Dependent Behavior
+    ///
+    /// - On Windows the window's pixels move with `ScrollDC`, and what it reports it could not
+    ///   fill (a part of the window that was covered) is copied from the buffer as well.
+    /// - On every other platform this is [`Self::present_with_damage`] with `scroll.moved` added.
+    pub fn present_with_scroll(
+        self,
+        scroll: Scroll,
+        damage: &[Rect],
+    ) -> Result<Scrolled, SoftBufferError> {
+        self.buffer_impl.present_with_scroll(scroll, damage)
     }
 }
 
