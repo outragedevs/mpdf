@@ -143,6 +143,7 @@ pub use platform::perf;
 use platform::pickers;
 pub use platform::portable;
 pub use platform::restart;
+pub use platform::scroll_shift;
 pub use platform::ui_scale;
 pub use platform::window_controls;
 #[cfg(test)]

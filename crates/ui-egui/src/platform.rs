@@ -9,5 +9,6 @@ pub mod perf;
 pub(super) mod pickers;
 pub mod portable;
 pub mod restart;
+pub mod scroll_shift;
 pub mod ui_scale;
 pub mod window_controls;

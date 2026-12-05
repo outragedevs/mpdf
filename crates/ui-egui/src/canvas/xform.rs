@@ -17,6 +17,11 @@ impl DocView {
         self.viewport_screen
     }
 
+    /// How far the page view is scrolled, in points, as of the last frame.
+    pub fn scroll_offset(&self) -> egui::Vec2 {
+        self.last_scroll
+    }
+
     /// Pages drawn last frame and their screen rectangles.
     pub fn visible_page_rects(&self) -> Vec<(usize, Rect)> {
         self.screen_xforms.iter().map(|(p, xf)| (*p, xf.rect)).collect()
