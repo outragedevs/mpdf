@@ -358,8 +358,11 @@ impl Handler<'_> {
         if self.owed.expired(now) {
             // The system didn't deliver the redraw (the window was hidden meanwhile, or its
             // messages are queued behind others): keep the app's own work going. The frame stays
-            // due, so the redraw still draws it if it comes late.
+            // due, so the redraw still draws it if it comes late, and is asked for again below.
             self.frame(event_loop, true);
+            if let Some(when) = self.owed.ask_again_at(now) {
+                self.schedule(when);
+            }
         }
         if let Some(running) = self.running.as_mut()
             && running.session.due(now)

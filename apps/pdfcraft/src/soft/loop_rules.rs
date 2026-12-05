@@ -79,6 +79,14 @@ impl OwedFrame {
         }
     }
 
+    /// After a wait that ran out ([`Self::expired`]) and the logic pass run in its place: when
+    /// to ask for the redraw again, `now`, while the frame is still due. The request was taken
+    /// from the schedule when it was made, so without this a redraw the system never delivers
+    /// would leave the frame owed and never asked for again.
+    pub(crate) fn ask_again_at(&self, now: Instant) -> Option<Instant> {
+        (self.due && self.deadline.is_none()).then_some(now)
+    }
+
     /// A `RedrawRequested` arrived: whether it is to draw a frame the loop wanted.
     pub(crate) fn arrived(&mut self) -> bool {
         self.deadline = None;
@@ -412,6 +420,24 @@ mod tests {
         assert!(!owed.arrived(), "a late redraw after the frame was drawn is Windows' own");
         owed.ask(now);
         assert!(owed.arrived(), "in time");
+    }
+
+    /// A redraw the system never delivers is asked for again, each time the wait runs out, until
+    /// one arrives or the frame is drawn another way.
+    #[test]
+    fn a_redraw_that_never_arrives_is_asked_for_again() {
+        let now = Instant::now();
+        let mut owed = OwedFrame::default();
+        assert_eq!(owed.ask_again_at(now), None, "nothing owed");
+        owed.ask(now);
+        assert_eq!(owed.ask_again_at(now), None, "still waited for");
+        let later = now + MISSED_REDRAW;
+        assert!(owed.expired(later));
+        assert_eq!(owed.ask_again_at(later), Some(later), "the frame is still due");
+        owed.ask(later);
+        assert!(owed.expired(later + MISSED_REDRAW));
+        owed.drawn();
+        assert_eq!(owed.ask_again_at(later + MISSED_REDRAW), None, "drawn another way");
     }
 
     #[test]
