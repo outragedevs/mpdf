@@ -25,8 +25,7 @@
 //! workspace forbids.
 
 use std::sync::{Arc, Mutex, PoisonError};
-#[cfg(windows)]
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[cfg(windows)]
 use uds_windows::{UnixListener, UnixStream};
@@ -40,6 +39,14 @@ const MAX_REQUEST: u64 = 1 << 20;
 /// How long either side waits for the other before giving up.
 #[cfg(windows)]
 const TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How often a launch whose files were refused tries to take the socket over ([`wait_to_serve`]).
+#[cfg(windows)]
+const TAKE_OVER_EVERY: Duration = Duration::from_millis(250);
+
+/// How long it keeps trying: a PdfCraft that refuses files is closing, and is gone well before.
+#[cfg(windows)]
+const TAKE_OVER_FOR: Duration = Duration::from_secs(15);
 
 /// What this launch should do.
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -274,9 +281,12 @@ fn claim_at(path: &std::path::Path, files: &[String], may_hand_off: bool, combin
                 }
                 return match hand_off(&stream, files, combine) {
                     Ok(()) => Claim::HandedOff,
+                    // Refused by a PdfCraft that is closing (the one that starts itself again on
+                    // wgpu), or it didn't answer: this window takes the socket over once it is
+                    // free, so a later double-click doesn't open yet another window.
                     Err(e) => {
                         log::warn!("couldn't hand the files to the running PdfCraft ({e}); opening a new window");
-                        Claim::Alone
+                        wait_to_serve(path.to_owned())
                     }
                 };
             }
@@ -334,16 +344,7 @@ fn hand_off(stream: &UnixStream, files: &[String], combine: bool) -> std::io::Re
 fn serve(listener: UnixListener) -> Claim {
     let server = Server::new();
     let inbox = Arc::clone(&server.inbox);
-    let started = std::thread::Builder::new().name("single-instance".into()).spawn(move || {
-        for stream in listener.incoming() {
-            let result = stream.and_then(|s| receive(&s, &inbox));
-            if let Err(e) = result {
-                log::warn!("single instance: a launch's request failed ({e})");
-                // Don't spin if accepting keeps failing.
-                std::thread::sleep(Duration::from_millis(100));
-            }
-        }
-    });
+    let started = std::thread::Builder::new().name("single-instance".into()).spawn(move || accept(&listener, &inbox));
     match started {
         Ok(_) => Claim::Primary(server),
         Err(e) => {
@@ -351,6 +352,86 @@ fn serve(listener: UnixListener) -> Claim {
             Claim::Alone
         }
     }
+}
+
+/// Take launches' files from `listener` into `inbox` until the [`Server`] is dropped. The first
+/// launch refused after that ends it, and the socket is let go, so that launch can take it over.
+#[cfg(windows)]
+fn accept(listener: &UnixListener, inbox: &Mutex<Inbox>) {
+    for stream in listener.incoming() {
+        let result = stream.and_then(|s| receive(&s, inbox));
+        if inbox.lock().unwrap_or_else(PoisonError::into_inner).closed {
+            return;
+        }
+        if let Err(e) = result {
+            log::warn!("single instance: a launch's request failed ({e})");
+            // Don't spin if accepting keeps failing.
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
+/// A window whose files the running PdfCraft refused: it opens on its own, and a background
+/// thread takes the socket over as soon as nobody listens there ([`take_over`]), then serves later
+/// launches as the first PdfCraft would. Its [`Server`] queues their files meanwhile.
+#[cfg(windows)]
+fn wait_to_serve(path: std::path::PathBuf) -> Claim {
+    let server = Server::new();
+    let inbox = Arc::clone(&server.inbox);
+    let started = std::thread::Builder::new().name("single-instance-wait".into()).spawn(move || {
+        let listen = || {
+            // As a launch does, so two windows waiting never both bind.
+            let _election = election(&path);
+            listen_if_free(&path)
+        };
+        take_over(&inbox, TAKE_OVER_EVERY, TAKE_OVER_FOR, listen, |listener, inbox| accept(&listener, inbox));
+    });
+    match started {
+        Ok(_) => Claim::Primary(server),
+        Err(e) => {
+            log::warn!("single instance off: no thread to wait for the socket ({e})");
+            Claim::Alone
+        }
+    }
+}
+
+/// Every `every`, for up to `wait`, try `listen`; once it gives a listener, `serve` with it and
+/// `inbox`. Stops at once when the [`Server`] is dropped, and gives up after `wait` with one log
+/// line. Runs on its own thread: it sleeps between tries.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn take_over<L>(inbox: &Mutex<Inbox>, every: Duration, wait: Duration, mut listen: impl FnMut() -> Option<L>, serve: impl FnOnce(L, &Mutex<Inbox>)) {
+    let deadline = Instant::now() + wait;
+    loop {
+        std::thread::sleep(every);
+        if inbox.lock().unwrap_or_else(PoisonError::into_inner).closed {
+            return;
+        }
+        if let Some(listener) = listen() {
+            log::info!("single instance: this window now takes files from later launches");
+            serve(listener, inbox);
+            return;
+        }
+        if Instant::now() >= deadline {
+            log::info!("single instance: the socket stayed taken for {} s; this window takes no files from later launches", wait.as_secs());
+            return;
+        }
+    }
+}
+
+/// Listen at `path` if nobody does: `None` while a PdfCraft still accepts there, or the socket
+/// can't be cleared or bound.
+#[cfg(windows)]
+fn listen_if_free(path: &std::path::Path) -> Option<UnixListener> {
+    // Someone listens: the closing PdfCraft (it reads an empty line as a check and goes on).
+    if UnixStream::connect(path).is_ok() {
+        return None;
+    }
+    match std::fs::remove_file(path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return None,
+    }
+    UnixListener::bind(path).ok()
 }
 
 /// Read one launch's request, queue its files and confirm.
@@ -497,14 +578,74 @@ mod tests {
     }
 
     /// The process that starts itself again drops its server first: the new process's files must
-    /// not go to the window that is closing, even while the old process still listens.
+    /// not go to the window that is closing, even while the old process still listens. The new
+    /// window then takes the socket over, so a later double-click opens no second window.
     #[cfg(windows)]
     #[test]
-    fn a_launch_opens_its_own_window_once_the_first_drops_its_server() {
+    fn a_refused_launch_takes_over_once_the_first_drops_its_server() {
         let path = socket("dropped");
         let Claim::Primary(first) = claim_at(&path, &[], true, false) else { panic!("the first launch listens") };
+        let mut first_poll = first.connect(&egui::Context::default());
         drop(first);
-        assert!(matches!(claim_at(&path, &["C:\\a.pdf".into()], true, false), Claim::Alone));
+        let Claim::Primary(second) = claim_at(&path, &["C:\\a.pdf".into()], true, false) else {
+            panic!("refused, the launch opens its own window and waits for the socket")
+        };
+        assert!(first_poll().is_empty(), "the closing window took nothing");
+        let mut poll = second.connect(&egui::Context::default());
+        // Listening within a few tries once the first let go.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while UnixStream::connect(&path).is_err() {
+            assert!(Instant::now() < deadline, "the second window took the socket over");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(matches!(claim_at(&path, &["C:\\b.pdf".into()], true, false), Claim::HandedOff));
+        assert!(matches!(poll().as_slice(), [OsEvent::Open(p)] if p == &["C:\\b.pdf"]));
+    }
+
+    #[test]
+    fn a_waiting_window_takes_over_once_the_socket_is_free() {
+        let inbox = Mutex::new(Inbox::default());
+        let mut tries = 0;
+        let mut served = None;
+        let listen = || {
+            tries += 1;
+            (tries == 3).then_some("listener")
+        };
+        take_over(&inbox, Duration::from_millis(1), Duration::from_secs(5), listen, |l, _| served = Some(l));
+        assert_eq!(served, Some("listener"), "served once the third try got the socket");
+    }
+
+    #[test]
+    fn a_waiting_window_gives_up_quietly_and_stops_when_closed() {
+        let inbox = Mutex::new(Inbox::default());
+        let mut tries = 0_u32;
+        let started = Instant::now();
+        take_over(
+            &inbox,
+            Duration::from_millis(5),
+            Duration::from_millis(50),
+            || -> Option<()> {
+                tries += 1;
+                None
+            },
+            |_, _| panic!("never served"),
+        );
+        assert!(started.elapsed() >= Duration::from_millis(50), "tried for the whole wait");
+        assert!((2..=20).contains(&tries), "one try per interval, no hot loop: {tries}");
+        // Dropped server: no more tries at all.
+        inbox.lock().unwrap().closed = true;
+        let mut tried = false;
+        take_over(
+            &inbox,
+            Duration::from_millis(1),
+            Duration::from_secs(5),
+            || -> Option<()> {
+                tried = true;
+                None
+            },
+            |_, _| panic!("never served"),
+        );
+        assert!(!tried);
     }
 
     /// The socket is named by the session the process runs in, which Windows always gives.
