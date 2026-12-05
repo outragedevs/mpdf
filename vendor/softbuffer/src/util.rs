@@ -7,6 +7,7 @@ use std::num::NonZeroU32;
 use std::ops;
 
 use crate::Rect;
+use crate::Scroll;
 use crate::SoftBufferError;
 
 /// Takes a mutable reference to a container and a function deriving a
@@ -135,6 +136,95 @@ pub(crate) fn copy_outcome(
     ))
 }
 
+/// PdfCraft patch: what is known of the window before `present_with_scroll` moves its pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WindowState {
+    /// The buffer was presented before, so the window shows its pixels.
+    pub presented: bool,
+    /// Part of the window waits to be repainted (after a restore, a reconnect, an uncovering):
+    /// what it shows there is not the buffer's.
+    pub pending: bool,
+    /// The window is minimized.
+    pub minimized: bool,
+    /// The window's client area, `None` when it could not be read.
+    pub client: Option<(u32, u32)>,
+}
+
+/// PdfCraft patch: whether the window's own pixels may move for `scroll` (`Some` with the
+/// source and destination rectangles), or `None` when the moved pixels must be copied from the
+/// buffer instead.
+///
+/// They may move only when the window shows exactly the last present: presented before, nothing
+/// pending, not minimized, a client area the size of the buffer (else the size or the DPI
+/// changed). The move must lie in the buffer, be a real move smaller than the buffer, and write
+/// only where it finds a source: `moved` within `area` and within `area` moved by (`dx`, `dy`).
+pub(crate) fn scroll_plan(
+    scroll: Scroll,
+    width: NonZeroU32,
+    height: NonZeroU32,
+    window: WindowState,
+) -> Option<(Rect, Rect)> {
+    let size = (width.get(), height.get());
+    if !window.presented || window.pending || window.minimized || window.client != Some(size) {
+        return None;
+    }
+    if (scroll.dx, scroll.dy) == (0, 0)
+        || scroll.dx.unsigned_abs() >= size.0
+        || scroll.dy.unsigned_abs() >= size.1
+    {
+        return None;
+    }
+    let inside = |rect: Rect| clip_rect(rect, width, height) == Some(rect);
+    if !inside(scroll.area) || !inside(scroll.moved) {
+        return None;
+    }
+    let edges = |rect: Rect| {
+        let (x, y) = (i64::from(rect.x), i64::from(rect.y));
+        (
+            x,
+            y,
+            x + i64::from(rect.width.get()),
+            y + i64::from(rect.height.get()),
+        )
+    };
+    let (ax0, ay0, ax1, ay1) = edges(scroll.area);
+    let (dx, dy) = (i64::from(scroll.dx), i64::from(scroll.dy));
+    let (mx0, my0, mx1, my1) = edges(scroll.moved);
+    let within =
+        |(x0, y0, x1, y1): (i64, i64, i64, i64)| mx0 >= x0 && my0 >= y0 && mx1 <= x1 && my1 <= y1;
+    if !within((ax0, ay0, ax1, ay1)) || !within((ax0 + dx, ay0 + dy, ax1 + dx, ay1 + dy)) {
+        return None;
+    }
+    Some((scroll.area, scroll.moved))
+}
+
+/// PdfCraft patch: the pixels of `rects` clipped to a `width` × `height` buffer, as many as a
+/// present copies (overlaps count twice).
+pub(crate) fn copied_pixels(rects: &[Rect], width: NonZeroU32, height: NonZeroU32) -> u64 {
+    rects
+        .iter()
+        .filter_map(|rect| clip_rect(*rect, width, height))
+        .map(|rect| u64::from(rect.width.get()) * u64::from(rect.height.get()))
+        .sum()
+}
+
+/// PdfCraft patch: the rectangle with these edges, `None` when it is empty or starts left of
+/// or above the buffer (a rectangle Windows reports back, such as `ScrollDC`'s update rectangle).
+pub(crate) fn rect_from_edges(left: i32, top: i32, right: i32, bottom: i32) -> Option<Rect> {
+    let width = right
+        .checked_sub(left)
+        .and_then(|w| u32::try_from(w).ok())?;
+    let height = bottom
+        .checked_sub(top)
+        .and_then(|h| u32::try_from(h).ok())?;
+    Some(Rect {
+        x: u32::try_from(left).ok()?,
+        y: u32::try_from(top).ok()?,
+        width: NonZeroU32::new(width)?,
+        height: NonZeroU32::new(height)?,
+    })
+}
+
 /// A wrapper around a `Vec` of pixels that doesn't print the whole buffer on `Debug`.
 #[derive(PartialEq, Eq, Hash, Clone)]
 pub(crate) struct PixelBuffer(pub Vec<u32>);
@@ -161,6 +251,164 @@ impl ops::DerefMut for PixelBuffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn rect(x: u32, y: u32, width: u32, height: u32) -> Rect {
+        Rect {
+            x,
+            y,
+            width: NonZeroU32::new(width).unwrap(),
+            height: NonZeroU32::new(height).unwrap(),
+        }
+    }
+
+    /// PdfCraft patch: a window showing the last present of an 800 × 600 buffer.
+    const SHOWN: WindowState = WindowState {
+        presented: true,
+        pending: false,
+        minimized: false,
+        client: Some((800, 600)),
+    };
+
+    /// PdfCraft patch: the view's pixels move 40 up: rows 40..500 of the area land in 0..460.
+    fn up() -> Scroll {
+        Scroll {
+            area: rect(0, 0, 700, 500),
+            moved: rect(0, 0, 700, 460),
+            dx: 0,
+            dy: -40,
+        }
+    }
+
+    fn plan(scroll: Scroll, window: WindowState) -> Option<(Rect, Rect)> {
+        scroll_plan(
+            scroll,
+            NonZeroU32::new(800).unwrap(),
+            NonZeroU32::new(600).unwrap(),
+            window,
+        )
+    }
+
+    #[test]
+    fn the_window_moves_its_pixels_only_when_it_shows_the_last_present() {
+        assert_eq!(plan(up(), SHOWN), Some((up().area, up().moved)));
+        let down = Scroll {
+            moved: rect(0, 40, 700, 460),
+            dy: 40,
+            ..up()
+        };
+        assert_eq!(
+            plan(down, SHOWN),
+            Some((down.area, down.moved)),
+            "moving down"
+        );
+        for (window, why) in [
+            (
+                WindowState {
+                    presented: false,
+                    ..SHOWN
+                },
+                "nothing presented yet",
+            ),
+            (
+                WindowState {
+                    pending: true,
+                    ..SHOWN
+                },
+                "part of the window waits to be repainted",
+            ),
+            (
+                WindowState {
+                    minimized: true,
+                    ..SHOWN
+                },
+                "minimized",
+            ),
+            (
+                WindowState {
+                    client: None,
+                    ..SHOWN
+                },
+                "the client area unknown",
+            ),
+            (
+                WindowState {
+                    client: Some((1000, 600)),
+                    ..SHOWN
+                },
+                "the window was resized",
+            ),
+        ] {
+            assert_eq!(plan(up(), window), None, "{why}: copied from the buffer");
+        }
+    }
+
+    #[test]
+    fn a_move_that_could_write_what_it_has_no_source_for_is_copied() {
+        for (scroll, why) in [
+            (Scroll { dy: 0, ..up() }, "no move at all"),
+            (Scroll { dy: -600, ..up() }, "a move as tall as the buffer"),
+            (Scroll { dx: 900, ..up() }, "a move wider than the buffer"),
+            (
+                Scroll {
+                    area: rect(0, 200, 700, 500),
+                    ..up()
+                },
+                "an area past the bottom of the buffer",
+            ),
+            (
+                Scroll {
+                    moved: rect(0, 0, 900, 460),
+                    ..up()
+                },
+                "a destination past the right of the buffer",
+            ),
+            (
+                Scroll {
+                    moved: rect(0, 0, 700, 500),
+                    ..up()
+                },
+                "a destination with no source below it",
+            ),
+            (
+                Scroll {
+                    moved: rect(0, 0, 750, 460),
+                    area: rect(0, 0, 700, 500),
+                    ..up()
+                },
+                "a destination wider than the area",
+            ),
+        ] {
+            assert_eq!(plan(scroll, SHOWN), None, "{why}");
+        }
+    }
+
+    #[test]
+    fn copied_pixels_count_what_lies_in_the_buffer() {
+        let size = (NonZeroU32::new(800).unwrap(), NonZeroU32::new(600).unwrap());
+        let rects = [
+            rect(0, 0, 10, 10),
+            rect(790, 590, 100, 100),
+            rect(900, 0, 5, 5),
+        ];
+        assert_eq!(copied_pixels(&rects, size.0, size.1), 100 + 100);
+    }
+
+    #[test]
+    fn rectangles_windows_reports_become_buffer_rectangles_or_none() {
+        assert_eq!(
+            rect_from_edges(10, 20, 110, 70),
+            Some(rect(10, 20, 100, 50))
+        );
+        assert_eq!(rect_from_edges(10, 20, 10, 70), None, "empty across");
+        assert_eq!(rect_from_edges(10, 20, 110, 20), None, "empty down");
+        assert_eq!(rect_from_edges(110, 20, 10, 70), None, "inside out");
+        assert_eq!(rect_from_edges(-5, 20, 10, 70), None, "left of the buffer");
+        assert_eq!(
+            rect_from_edges(i32::MIN, 0, i32::MAX, 1),
+            None,
+            "too wide to measure"
+        );
+    }
 
     /// PdfCraft patch: `clip_rect` against an 800 × 600 buffer, as `(x, y, width, height)`.
     fn clip(x: u32, y: u32, width: u32, height: u32) -> Option<(u32, u32, u32, u32)> {

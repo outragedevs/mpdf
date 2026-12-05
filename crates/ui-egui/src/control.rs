@@ -300,8 +300,8 @@ pub(crate) trait Host {
     /// Drop transient app-owned grabs before widgets observe the canceled pointer as up.
     fn cancel_pointer_gestures(&mut self) {}
 
-    /// The frames a second the app allows while the pages scroll, when a frame cap applies.
-    fn scroll_frame_cap(&self) -> Option<u32> {
+    /// The frames a second the app allows, when a frame cap applies.
+    fn frame_cap(&self) -> Option<u32> {
         None
     }
 }

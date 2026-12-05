@@ -1,6 +1,6 @@
 //! Interface implemented by backends
 
-use crate::{InitError, Rect, SoftBufferError};
+use crate::{InitError, Rect, Scroll, Scrolled, SoftBufferError};
 
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use std::num::NonZeroU32;
@@ -47,4 +47,19 @@ pub(crate) trait BufferInterface {
     fn age(&self) -> u8;
     fn present_with_damage(self, damage: &[Rect]) -> Result<(), SoftBufferError>;
     fn present(self) -> Result<(), SoftBufferError>;
+    /// PdfCraft patch: `Buffer::present_with_scroll`. Without a way to move the window's own
+    /// pixels, the moved pixels are copied with the damage.
+    fn present_with_scroll(
+        self,
+        scroll: Scroll,
+        damage: &[Rect],
+    ) -> Result<Scrolled, SoftBufferError>
+    where
+        Self: Sized,
+    {
+        let rects: Vec<Rect> = damage.iter().copied().chain([scroll.moved]).collect();
+        let copied = crate::util::copied_pixels(&rects, self.width(), self.height());
+        self.present_with_damage(&rects)
+            .map(|()| Scrolled::Copied { copied })
+    }
 }

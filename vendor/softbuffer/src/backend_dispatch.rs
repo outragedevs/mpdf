@@ -1,6 +1,6 @@
 //! Implements `buffer_interface::*` traits for enums dispatching to backends
 
-use crate::{backend_interface::*, backends, InitError, Rect, SoftBufferError};
+use crate::{backend_interface::*, backends, InitError, Rect, Scroll, Scrolled, SoftBufferError};
 
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use std::fmt;
@@ -219,6 +219,16 @@ macro_rules! make_dispatch {
                     $(
                         $(#[$attr])*
                         Self::$name(inner) => inner.present_with_damage(damage),
+                    )*
+                }
+            }
+
+            // PdfCraft patch: dispatch `present_with_scroll` (`Buffer::present_with_scroll`).
+            fn present_with_scroll(self, scroll: Scroll, damage: &[Rect]) -> Result<Scrolled, SoftBufferError> {
+                match self {
+                    $(
+                        $(#[$attr])*
+                        Self::$name(inner) => inner.present_with_scroll(scroll, damage),
                     )*
                 }
             }

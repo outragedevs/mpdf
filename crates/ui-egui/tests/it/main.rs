@@ -86,6 +86,7 @@ mod restart;
 mod scan_clean;
 mod script_noop;
 mod scroll_prefetch;
+mod scroll_shift;
 mod search_position;
 mod side_panels;
 mod signing;

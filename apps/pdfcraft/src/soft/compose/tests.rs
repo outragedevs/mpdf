@@ -8,7 +8,9 @@ pub(crate) mod scene {
     use egui::{Color32, TextureHandle, TexturesDelta};
 
     use super::super::{Composed, Composer, FrameInput};
+    use crate::soft::damage::ScrollRegion;
     use crate::soft::raster::PixelRect;
+    use pdfcraft_ui_egui::scroll_shift::{self, ContentMark};
 
     /// One thing that happens to the window between two frames.
     #[derive(Clone, Debug, PartialEq)]
@@ -17,8 +19,17 @@ pub(crate) mod scene {
         Resize(u32, u32),
         /// New pixels per point (the window moved to a screen of another scale).
         Scale(f32),
-        /// The list scrolled by this many points (down when positive).
+        /// The list scrolled by this many points (down when positive), without telling the
+        /// painter: its region is not published from now on.
         Scroll(f32),
+        /// The list's content moved this many points on screen (up when negative, as when
+        /// scrolling down), and from now on every frame publishes the list's scroll region and
+        /// offset, as the page view does for the CPU painter.
+        ScrollShifted(f32),
+        /// The list's content moved this many points across the screen (left when negative, as
+        /// when scrolling right), and from now on every frame publishes the list's scroll region.
+        /// Only a [`Scene::wide`] list scrolls across.
+        ScrollShiftedAcross(f32),
         /// The menu opens, or closes.
         ToggleMenu,
         /// The pointer moved here, in points.
@@ -41,6 +52,10 @@ pub(crate) mod scene {
 
     /// The colour of the square image the scene shows.
     pub(crate) const IMAGE_COLOR: Color32 = Color32::from_rgb(200, 30, 40);
+    /// The colour of the backdrop (`Scene::backdrop`).
+    const BACKDROP: Color32 = Color32::from_rgb(0xE4, 0xE6, 0xEA);
+    /// The colour of the fill under the list alone (`Scene::view_backdrop`).
+    const VIEW_BACKDROP: Color32 = Color32::from_rgb(0xD8, 0xDC, 0xE2);
     /// Where the image is, in points from the window's top left corner, and its side.
     pub(crate) const IMAGE_AT: (f32, f32) = (8.0, 30.0);
     pub(crate) const IMAGE_SIDE: f32 = 12.0;
@@ -54,11 +69,16 @@ pub(crate) mod scene {
         pub size: (usize, usize),
         pub scale: f32,
         pub clear: Color32,
+        /// The list's scroll region, when the scene publishes it.
+        pub scroll: Option<ScrollRegion>,
+        /// What the scene says floats over the list (`FrameInput::floating`): the open menu, and
+        /// the list's left part, so lines that scroll with the list are drawn as floating too.
+        pub floating: Vec<PixelRect>,
     }
 
     impl FrameData {
         pub(crate) fn frame(&self) -> FrameInput<'_> {
-            FrameInput { primitives: &self.primitives, scale: self.scale, clear: self.clear, scroll: None }
+            FrameInput { primitives: &self.primitives, scale: self.scale, clear: self.clear, scroll: self.scroll, floating: &self.floating }
         }
 
         /// Composes the frame into `buffer`, taking its texture changes into `composer` around it.
@@ -83,16 +103,36 @@ pub(crate) mod scene {
         /// Seconds on the scene's clock.
         pub time: f64,
         pub text: String,
-        /// Points the list is scrolled down by.
+        /// Points the list is scrolled down by, and right by.
         pub scroll: f32,
-        /// Whether the menu is open.
+        pub scroll_x: f32,
+        /// The list's lines are several windows wide, and it scrolls across as well as down.
+        pub wide: bool,
+        /// Whether the menu is open, and where, in points.
         pub menu: bool,
+        pub menu_at: egui::Pos2,
         /// Whether the text field holds the keyboard focus (its caret shows, and blinks).
         pub focused: bool,
         /// Reduced visual effects: no animations, and a caret that does not blink.
         pub reduced_effects: bool,
         /// Where the last pass put the button with the tooltip, in points.
         pub button: Option<egui::Rect>,
+        /// Whether each frame publishes the list's scroll region.
+        pub publishing: bool,
+        /// The most the list is tall, in points, and how many lines it holds.
+        pub list_height: f32,
+        pub lines: usize,
+        /// A stationary fill behind everything, as the page view's pasteboard: it covers the list
+        /// but for a strip at the window's left edge.
+        pub backdrop: bool,
+        /// How far, in points, the list sits right of and below where the layout puts it, so
+        /// its region starts anywhere against the tiles.
+        pub list_inset: egui::Vec2,
+        /// A stationary fill under the list alone, painted before it with the list's own clip, as
+        /// the page area's backdrop is when nothing sits above the pages.
+        pub view_backdrop: bool,
+        /// Whether the list's left part is told as floating while it is published.
+        pub floating_left: bool,
         /// How often the image was edited.
         edits: u32,
         image: Option<TextureHandle>,
@@ -109,10 +149,20 @@ pub(crate) mod scene {
                 time: 0.0,
                 text: String::from("mPDF"),
                 scroll: 0.0,
+                scroll_x: 0.0,
+                wide: false,
                 menu: false,
+                menu_at: egui::pos2(40.0, 20.0),
                 focused: false,
                 reduced_effects: false,
                 button: None,
+                publishing: false,
+                list_height: 90.0,
+                lines: 30,
+                backdrop: false,
+                list_inset: egui::Vec2::ZERO,
+                view_backdrop: false,
+                floating_left: true,
                 edits: 0,
                 image: None,
             }
@@ -125,7 +175,18 @@ pub(crate) mod scene {
             match step {
                 Step::Resize(width, height) => self.size = (*width, *height),
                 Step::Scale(scale) => self.scale = *scale,
-                Step::Scroll(by) => self.scroll = (self.scroll + by).clamp(0.0, 400.0),
+                Step::Scroll(by) => {
+                    self.scroll = (self.scroll + by).clamp(0.0, MAX_SCROLL);
+                    self.publishing = false;
+                }
+                Step::ScrollShifted(by) => {
+                    self.scroll = (self.scroll - by).clamp(0.0, MAX_SCROLL);
+                    self.publishing = true;
+                }
+                Step::ScrollShiftedAcross(by) => {
+                    self.scroll_x = (self.scroll_x - by).clamp(0.0, MAX_SCROLL);
+                    self.publishing = true;
+                }
                 Step::ToggleMenu => self.menu = !self.menu,
                 Step::Hover(x, y) => events.push(egui::Event::PointerMoved(egui::pos2(*x, *y))),
                 Step::HoverButton => events.extend(self.button.map(|button| egui::Event::PointerMoved(button.center()))),
@@ -179,9 +240,19 @@ pub(crate) mod scene {
                 self.ctx.load_texture("scene image", pixels, egui::TextureOptions::NEAREST)
             });
             let image_id = image.id();
-            let (text, scroll, menu, focused) = (&mut self.text, self.scroll, self.menu, self.focused);
+            let (text, scroll, scroll_x, wide, menu, focused) = (&mut self.text, self.scroll, self.scroll_x, self.wide, self.menu, self.focused);
+            let menu_at = self.menu_at;
+            let (backdrop, list_inset, view_backdrop) = (self.backdrop, self.list_inset, self.view_backdrop);
+            let (list_height, lines) = (self.list_height, self.lines);
             let mut button = None;
+            // Where the list is on screen and where its content was placed, in points.
+            let mut list = None;
+            let mut menu_rect = None;
             let output = self.ctx.run_ui(input, |ui| {
+                if backdrop {
+                    let screen = ui.ctx().content_rect();
+                    ui.painter().rect_filled(egui::Rect::from_min_max(egui::pos2(screen.min.x + 3.0, screen.min.y), screen.max), 0.0, BACKDROP);
+                }
                 ui.label("Scene");
                 ui.add_space(4.0);
                 let (x, y) = IMAGE_AT;
@@ -193,31 +264,82 @@ pub(crate) mod scene {
                     field.request_focus();
                 }
                 button = Some(ui.button("Open").on_hover_text("Opens a document").rect);
-                egui::ScrollArea::vertical().max_height(90.0).vertical_scroll_offset(scroll).show(ui, |ui| {
-                    for line in 0..30 {
-                        ui.label(format!("Line {line} of the list"));
-                    }
-                });
+                let mut content_origin = None;
+                ui.add_space(list_inset.y);
+                let behind = ui.painter().add(egui::Shape::Noop);
+                let mut room = ui.available_rect_before_wrap();
+                room.min.x += list_inset.x;
+                let area = if wide { egui::ScrollArea::both().horizontal_scroll_offset(scroll_x) } else { egui::ScrollArea::vertical() };
+                let area = area.max_height(list_height).vertical_scroll_offset(scroll);
+                // Clipped to where it was put, as a panel clips what it holds: the list's own clip
+                // starts where the list does.
+                let out = ui
+                    .scope_builder(egui::UiBuilder::new().max_rect(room), |ui| {
+                        ui.set_clip_rect(room.intersect(ui.clip_rect()));
+                        area.show_viewport(ui, |ui, _| {
+                            content_origin = Some(ui.max_rect().min);
+                            // As the page view marks its own shapes (`scroll_shift::ContentMark`).
+                            scroll_shift::mark_content(ui, ContentMark::Start);
+                            for line in 0..lines {
+                                if wide {
+                                    // Never wrapped, so the line is as wide as its words.
+                                    ui.add(
+                                        egui::Label::new(format!("Line {line} of the list, {}", "and it goes on to the right, ".repeat(12))).extend(),
+                                    );
+                                } else {
+                                    ui.label(format!("Line {line} of the list"));
+                                }
+                            }
+                            scroll_shift::mark_content(ui, ContentMark::End);
+                        })
+                    })
+                    .inner;
+                let viewport = out.inner_rect.intersect(ui.clip_rect());
+                if view_backdrop {
+                    ui.painter().with_clip_rect(viewport).set(behind, egui::Shape::rect_filled(viewport, 0.0, VIEW_BACKDROP));
+                }
+                list = content_origin.map(|origin| (viewport, origin));
                 if menu {
-                    egui::Area::new(egui::Id::unique("scene menu")).order(egui::Order::Foreground).fixed_pos(egui::pos2(40.0, 20.0)).show(
-                        ui.ctx(),
-                        |ui| {
+                    let shown =
+                        egui::Area::new(egui::Id::unique("scene menu")).order(egui::Order::Foreground).fixed_pos(menu_at).show(ui.ctx(), |ui| {
                             egui::Frame::menu(ui.style()).show(ui, |ui| {
                                 let _ = ui.button("Save");
                                 let _ = ui.button("Print");
                                 ui.separator();
                                 let _ = ui.button("Close");
                             });
-                        },
-                    );
+                        });
+                    menu_rect = Some(shown.response.rect.expand(8.0));
                 }
             });
             self.button = button;
             let pixels_per_point = output.pixels_per_point;
             let primitives = self.ctx.tessellate(output.shapes, pixels_per_point);
             let clear = self.ctx.global_style().visuals.panel_fill;
-            FrameData { primitives, textures: output.textures_delta, size: (width as usize, height as usize), scale: pixels_per_point, clear }
+            let size = (width as usize, height as usize);
+            let scroll = list
+                .filter(|_| self.publishing)
+                .and_then(|(viewport, origin)| Some((viewport, published_offset(viewport, origin, pixels_per_point)?)))
+                .and_then(|(viewport, offset)| ScrollRegion::from_shift(viewport, offset, pixels_per_point, size));
+            let left = list
+                .filter(|_| self.publishing && self.floating_left)
+                .map(|(viewport, _)| egui::Rect::from_min_max(viewport.min, egui::pos2(viewport.min.x + viewport.width() * 0.4, viewport.max.y)));
+            let floating = menu_rect.into_iter().chain(left).map(|rect| PixelRect::from_points(rect, pixels_per_point)).collect();
+            FrameData { primitives, textures: output.textures_delta, size, scale: pixels_per_point, clear, scroll, floating }
         }
+    }
+
+    /// The most the list scrolls, in points.
+    const MAX_SCROLL: f32 = 2000.0;
+
+    /// The offset the page view publishes for content placed at `origin` in `viewport` (both in
+    /// points), measured as it measures it: `None` when the content is off the pixel grid.
+    fn published_offset(viewport: egui::Rect, origin: egui::Pos2, scale: f32) -> Option<[i32; 2]> {
+        let axis = |region: f32, content: f32| {
+            let exact = content * scale;
+            ((exact - exact.round()).abs() <= 1.0 / 16.0).then(|| ((region * scale).round() - exact.round()) as i32)
+        };
+        Some([axis(viewport.min.x, origin.x)?, axis(viewport.min.y, origin.y)?])
     }
 
     /// A composer, a zeroed buffer of `width` × `height` pixels and the scene's first frame,
@@ -369,4 +491,172 @@ fn a_screenshot_is_the_opaque_picture_or_empty() {
     assert_eq!(image.pixels, vec![egui::Color32::from_rgb(0x11, 0x22, 0x33), egui::Color32::from_rgb(0x44, 0x55, 0x66)]);
     assert_eq!(super::to_color_image(&[0; 3], (2, 2)).size, [0, 0]);
     assert_eq!(super::to_color_image(&[], (usize::MAX, 2)).size, [0, 0]);
+}
+
+/// `rect` of a `width`-wide buffer of numbered pixels, moved by (`dx`, `dy`) as `shift_rows` should:
+/// a pixel whose source was inside the region takes it, anything else keeps what it held.
+fn shifted_by_hand(before: &[u32], width: usize, rect: PixelRect, dx: i32, dy: i32) -> Vec<u32> {
+    let mut after = before.to_vec();
+    for y in rect.y0..rect.y1 {
+        for x in rect.x0..rect.x1 {
+            let (sx, sy) = (x - dx, y - dy);
+            if (rect.x0..rect.x1).contains(&sx) && (rect.y0..rect.y1).contains(&sy) {
+                after[y as usize * width + x as usize] = before[sy as usize * width + sx as usize];
+            }
+        }
+    }
+    after
+}
+
+#[test]
+fn rows_move_by_the_scroll_and_nothing_outside_the_region_changes() {
+    let (width, height) = (8_usize, 6_usize);
+    let before: Vec<u32> = (0..(width * height) as u32).collect();
+    for (rect, dx, dy) in [
+        (PixelRect::new(0, 1, 8, 5), 0, -2),
+        (PixelRect::new(0, 1, 8, 5), 0, 2),
+        (PixelRect::new(0, 1, 8, 5), 1, 0),
+        (PixelRect::new(2, 1, 7, 5), 1, -2),
+        (PixelRect::new(2, 1, 7, 5), -3, 1),
+        (PixelRect::new(1, 0, 8, 6), -1, 5),
+    ] {
+        let mut buffer = before.clone();
+        assert!(super::shift_rows(&mut buffer, width, rect, dx, dy), "{rect:?} by ({dx}, {dy}) moves");
+        assert_eq!(buffer, shifted_by_hand(&before, width, rect, dx, dy), "{rect:?} by ({dx}, {dy})");
+    }
+}
+
+#[test]
+fn pixels_kept_in_place_neither_move_nor_are_overwritten() {
+    let (width, height) = (8_usize, 6_usize);
+    let before: Vec<u32> = (0..(width * height) as u32).collect();
+    let keep = [PixelRect::new(0, 0, 2, 6), PixelRect::new(5, 2, 8, 4), PixelRect::new(6, 3, 8, 6)];
+    let kept = |x: usize, y: usize| keep.iter().any(|k| (k.x0..k.x1).contains(&(x as i32)) && (k.y0..k.y1).contains(&(y as i32)));
+    for (rect, dx, dy) in [(PixelRect::new(0, 1, 8, 5), 0, -2), (PixelRect::new(0, 1, 8, 6), 0, 2), (PixelRect::new(1, 0, 8, 6), 0, 1)] {
+        let mut buffer = before.clone();
+        let (written, count) = super::shift_rows_except(&mut buffer, width, rect, dx, dy, &keep).expect("the move fits");
+        let moved = shifted_by_hand(&before, width, rect, dx, dy);
+        let mut expected_count = 0;
+        for y in 0..height {
+            for x in 0..width {
+                let at = y * width + x;
+                let (inside, from) = ((rect.y0..rect.y1).contains(&(y as i32)), (rect.y0..rect.y1).contains(&(y as i32 - dy)));
+                let written_here = inside && from && (rect.x0..rect.x1).contains(&(x as i32)) && !kept(x, y);
+                if written_here {
+                    expected_count += 1;
+                    assert_eq!(buffer[at], moved[at], "{rect:?} by ({dx}, {dy}): pixel ({x}, {y}) moved");
+                    assert!(
+                        !written.intersect(PixelRect::new(x as i32, y as i32, x as i32 + 1, y as i32 + 1)).is_empty(),
+                        "({x}, {y}) is in {written:?}"
+                    );
+                } else {
+                    assert_eq!(buffer[at], before[at], "{rect:?} by ({dx}, {dy}): pixel ({x}, {y}) kept");
+                }
+            }
+        }
+        assert_eq!(count, expected_count, "{rect:?} by ({dx}, {dy})");
+    }
+    // A move across moves every pixel, kept or not: pixels left in a row could be overwritten.
+    let rect = PixelRect::new(0, 1, 8, 5);
+    let mut buffer = before.clone();
+    assert!(super::shift_rows_except(&mut buffer, width, rect, 1, -1, &keep).is_some());
+    assert_eq!(buffer, shifted_by_hand(&before, width, rect, 1, -1));
+}
+
+#[test]
+fn a_shift_larger_than_the_region_moves_nothing() {
+    let (width, height) = (8_usize, 6_usize);
+    let before: Vec<u32> = (0..(width * height) as u32).collect();
+    let rect = PixelRect::new(2, 1, 7, 5);
+    for (dx, dy) in [(0, 4), (0, -4), (5, 0), (-5, 1), (i32::MIN, 0), (0, i32::MIN), (i32::MAX, i32::MAX), (0, 0)] {
+        let mut buffer = before.clone();
+        assert!(!super::shift_rows(&mut buffer, width, rect, dx, dy), "by ({dx}, {dy}) is refused");
+        assert_eq!(buffer, before, "by ({dx}, {dy})");
+    }
+    // Regions that aren't inside the buffer, and buffers that aren't `width` wide: nothing moves.
+    for (rect, width) in [
+        (PixelRect::new(-1, 1, 7, 5), 8),
+        (PixelRect::new(2, 1, 9, 5), 8),
+        (PixelRect::new(2, 1, 7, 7), 8),
+        (PixelRect::new(i32::MIN, i32::MIN, i32::MAX, i32::MAX), 8),
+        (PixelRect::new(5, 1, 2, 5), 8),
+        (PixelRect::new(2, 1, 7, 5), 0),
+        (PixelRect::new(2, 1, 7, 5), 7),
+        (PixelRect::new(2, 1, 7, 5), usize::MAX),
+    ] {
+        let mut buffer = before.clone();
+        assert!(!super::shift_rows(&mut buffer, width, rect, 1, 1), "{rect:?} in a buffer {width} wide is refused");
+        assert_eq!(buffer, before, "{rect:?} in a buffer {width} wide");
+    }
+}
+
+#[test]
+fn the_page_views_marks_leave_a_frame_unchanged() {
+    use egui::epaint::ClippedShape;
+    use pdfcraft_ui_egui::scroll_shift::ContentMark;
+    let clip = egui::Rect::from_min_size(egui::pos2(10.0, 10.0), egui::vec2(100.0, 80.0));
+    let mark = |mark: ContentMark| ClippedShape {
+        clip_rect: clip,
+        shape: egui::Shape::Callback(egui::PaintCallback { rect: clip, callback: std::sync::Arc::new(mark) }),
+        transform_after_tessellation: Default::default(),
+    };
+    let fill = ClippedShape {
+        clip_rect: clip,
+        shape: egui::Shape::rect_filled(clip.shrink(5.0), 0.0, egui::Color32::WHITE),
+        transform_after_tessellation: Default::default(),
+    };
+    let shapes = vec![mark(ContentMark::Start), fill.clone(), mark(ContentMark::End)];
+    let mut composer = Composer::default();
+    let textures = egui::TexturesDelta::default();
+    assert!(!composer.unchanged(&shapes, 1.0, &textures, 1.0), "the first frame is new");
+    assert!(composer.unchanged(&shapes, 1.0, &textures, 1.0), "the same frame again, marks and all, is unchanged");
+    // Any other callback still counts as changed, as egui's tracker has it.
+    let other = ClippedShape {
+        clip_rect: clip,
+        shape: egui::Shape::Callback(egui::PaintCallback { rect: clip, callback: std::sync::Arc::new(()) }),
+        transform_after_tessellation: Default::default(),
+    };
+    let with_other = vec![fill.clone(), other];
+    composer.unchanged(&with_other, 1.0, &textures, 1.0);
+    assert!(!composer.unchanged(&with_other, 1.0, &textures, 1.0), "a callback that paints counts as changed");
+}
+
+/// What the window shows after `composed` is handed to it from `buffer` (`width` pixels a row):
+/// the window moves its own pixels as `ScrollPresent` says (as `ScrollDC` does), then copies the
+/// rest from the buffer; or, when `copy_moved`, copies the moved pixels instead, as when the
+/// window can't move them; or copies the one `present` rectangle.
+pub(super) fn show(window: &mut [u32], buffer: &[u32], width: usize, composed: &super::Composed, copy_moved: bool) {
+    let copy = |window: &mut [u32], rect: PixelRect| {
+        let (x0, x1) = (rect.x0.max(0) as usize, (rect.x1.max(0) as usize).min(width));
+        for y in rect.y0.max(0) as usize..rect.y1.max(0) as usize {
+            let row = y * width + x0..y * width + x1.max(x0);
+            if let (Some(to), Some(from)) = (window.get_mut(row.clone()), buffer.get(row)) {
+                to.copy_from_slice(from);
+            }
+        }
+    };
+    match (&composed.scroll, copy_moved) {
+        (Some(scroll), false) => {
+            let before = window.to_vec();
+            let area = scroll.area;
+            for y in scroll.moved.y0..scroll.moved.y1 {
+                for x in scroll.moved.x0..scroll.moved.x1 {
+                    let (sx, sy) = (x - scroll.dx, y - scroll.dy);
+                    if (area.x0..area.x1).contains(&sx) && (area.y0..area.y1).contains(&sy) {
+                        window[y as usize * width + x as usize] = before[sy as usize * width + sx as usize];
+                    }
+                }
+            }
+            scroll.copy.iter().for_each(|rect| copy(window, *rect));
+        }
+        (Some(scroll), true) => {
+            copy(window, scroll.moved);
+            scroll.copy.iter().for_each(|rect| copy(window, *rect));
+        }
+        (None, _) => {
+            if let Some(present) = composed.present {
+                copy(window, present);
+            }
+        }
+    }
 }

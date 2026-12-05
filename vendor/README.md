@@ -48,6 +48,23 @@ The patches change the Win32 backend and add one method:
    window and validates them, without a new buffer: the answer to `WM_PAINT` from the kept
    pixels. It fails before the first present and returns `SoftBufferError::Unimplemented` on
    every backend but Win32.
+4. `Buffer::present_with_scroll(scroll, damage)` presents a buffer whose pixels of `scroll.area`
+   the caller moved by (`dx`, `dy`) into `scroll.moved` since the last present: on Win32 the
+   window moves its own pixels the same way with `ScrollDC`, and only `damage` (plus whatever
+   `ScrollDC` reports it could not fill) is copied from the buffer. Over Remote Desktop a move
+   within the screen is sent as one order instead of the moved pixels, which made up most of what
+   a scroll frame sent (measured on the firm's terminal server, 2026-12-05). The buffer stays the
+   truth: the window moves its pixels only when it is known to show the last present (presented
+   before, no part of it waiting to be repainted, not minimized, its client area the buffer's
+   size) and the move lies in the buffer and writes only where it has a source (`util::scroll_plan`,
+   tested on every platform). Otherwise, or when `ScrollDC` fails, `scroll.moved` is copied from
+   the buffer with the damage, as on every other backend, and the result says which way it went
+   (`Scrolled`, with the pixels it copied from the buffer). A locked or disconnected session needs no check: Windows repaints the whole
+   window on return, which `present_kept` answers from the buffer. `Rect` derives `PartialEq` and
+   `Eq` for these comparisons. This is the only patch with new `unsafe` (the `ScrollDC`,
+   `GetUpdateRect`, `IsIconic` and `GetClientRect` calls, each in its own block with a `SAFETY`
+   comment); the owner approved `unsafe` in this vendored crate, and only here, on 2026-12-05.
+   mPDF's own crates still forbid it.
 
 Patches 2 and 3 take their idea from rust-windowing/softbuffer#375, which presents the region
 Windows asks to repaint from the buffer; they were written by hand for this copy under softbuffer's

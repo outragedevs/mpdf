@@ -30,7 +30,7 @@ impl Canvas {
 
     fn draw(&mut self, mesh: &Mesh, texture: &Texture, clip: PixelRect, scale: f32) {
         let (width, height) = (self.width, self.height);
-        draw_mesh(&mut Target { pixels: &mut self.pixels, width, height }, &MeshJob { mesh, texture, clip, scale });
+        draw_mesh(&mut Target { pixels: &mut self.pixels, width, height, origin: [0, 0] }, &MeshJob { mesh, texture, clip, scale, local: None });
     }
 
     fn all(&self) -> PixelRect {
@@ -350,4 +350,207 @@ fn a_texture_shrunk_one_way_is_filtered_as_shrunk_whichever_way_it_grows() {
         Texture::new(&egui::ColorImage::new([4, 8], pixels), options)
     };
     assert_eq!(triangle(&pixels(nearest_enlarging)), triangle(&pixels(TextureOptions::LINEAR)));
+}
+
+/// What a pixel shows depends on that pixel alone, not on where a redrawn rectangle starts: the
+/// same mesh drawn whole, and cut at every column and every row, gives the same pixels past the cut.
+#[test]
+fn a_mesh_cut_by_the_clip_draws_the_same_pixels_past_the_cut() {
+    let (width, height) = (300_usize, 40_usize);
+    let corner = |x: f32, y: f32, u: f32, v: f32, color: Color32| Vertex { pos: pos2(x, y), uv: pos2(u, v), color };
+    // A gradient triangle, colours with steps that aren't whole numbers.
+    let mut gradient = Mesh::default();
+    gradient.vertices.extend([
+        corner(0.3, 0.7, 0.0, 0.0, Color32::from_rgba_premultiplied(250, 3, 40, 255)),
+        corner(297.9, 5.2, 0.0, 0.0, Color32::from_rgba_premultiplied(7, 220, 90, 200)),
+        corner(11.1, 39.6, 0.0, 0.0, Color32::from_rgba_premultiplied(60, 70, 180, 230)),
+    ]);
+    gradient.indices.extend([0, 1, 2]);
+    // A linear-filtered textured triangle, the texture shrunk across and enlarged down.
+    let mut textured_triangle = Mesh::with_texture(TextureId::Managed(1));
+    textured_triangle.vertices.extend([
+        corner(1.2, 0.4, 0.03, 0.0, Color32::WHITE),
+        corner(299.3, 2.9, 0.97, 0.1, Color32::WHITE),
+        corner(3.7, 38.8, 0.11, 0.93, Color32::from_rgba_premultiplied(200, 180, 160, 220)),
+    ]);
+    textured_triangle.indices.extend([0, 1, 2]);
+    // Sampled rectangles: shrunk and enlarged, linear and nearest.
+    let quads = |options: TextureOptions| {
+        let mut mesh =
+            textured(Rect::from_min_max(pos2(0.6, 1.3), pos2(298.7, 19.9)), Rect::from_min_max(pos2(0.01, 0.0), pos2(0.99, 1.0)), Color32::WHITE);
+        mesh.add_rect_with_uv(
+            Rect::from_min_max(pos2(2.2, 20.4), pos2(31.9, 39.1)),
+            Rect::from_min_max(pos2(0.1, 0.2), pos2(0.8, 0.7)),
+            Color32::WHITE,
+        );
+        (mesh, numbered(37, 5, options))
+    };
+    let (linear_quads, linear) = quads(TextureOptions::LINEAR);
+    let (nearest_quads, nearest) = quads(TextureOptions::NEAREST);
+    let shrunk = numbered(6, 6, TextureOptions::LINEAR);
+    let white = solid(Color32::WHITE);
+    let cases: [(&str, &Mesh, &Texture); 4] = [
+        ("gradient triangle", &gradient, &white),
+        ("linear textured triangle", &textured_triangle, &shrunk),
+        ("linear rectangles", &linear_quads, &linear),
+        ("nearest rectangles", &nearest_quads, &nearest),
+    ];
+    for (name, mesh, texture) in cases {
+        let mut whole = Canvas::new(width, height);
+        whole.draw(mesh, texture, whole.all(), 1.0);
+        let mut differing = Vec::new();
+        for cut in 1..width {
+            let mut canvas = Canvas::new(width, height);
+            canvas.draw(mesh, texture, PixelRect::new(cut as i32, 0, width as i32, height as i32), 1.0);
+            if (0..height).any(|y| (cut..width).any(|x| canvas.at(x, y) != whole.at(x, y))) {
+                differing.push(cut);
+            }
+        }
+        for cut in 1..height {
+            let mut canvas = Canvas::new(width, height);
+            canvas.draw(mesh, texture, PixelRect::new(0, cut as i32, width as i32, height as i32), 1.0);
+            if (cut..height).any(|y| (0..width).any(|x| canvas.at(x, y) != whole.at(x, y))) {
+                differing.push(10_000 + cut);
+            }
+        }
+        assert!(differing.is_empty(), "{name}: cuts (column, or 10000 + row) that change pixels past them: {differing:?}");
+    }
+}
+
+/// A page tile: an opaque texture over a rectangle of its own size, at whole pixels.
+fn page_quad(at: (f32, f32), texture: &Texture) -> Mesh {
+    let (w, h) = (texture.width() as f32, texture.height() as f32);
+    textured(Rect::from_min_size(pos2(at.0, at.1), egui::vec2(w, h)), WHOLE, Color32::WHITE)
+}
+
+#[test]
+fn an_exact_page_quad_is_copied_and_matches_the_sampled_path() {
+    let texture = numbered(5, 4, TextureOptions::LINEAR);
+    let see_through = Texture::new(
+        &egui::ColorImage::new([3, 2], (0..6).map(|i| Color32::from_rgba_premultiplied(i * 20, 0, 0, i * 40)).collect()),
+        TextureOptions::NEAREST,
+    );
+    let clips = [PixelRect::new(0, 0, 12, 10), PixelRect::new(4, 3, 7, 9), PixelRect::new(-5, -5, 50, 50)];
+    for (texture, at) in [(&texture, (2.0, 3.0)), (&texture, (-2.0, 7.0)), (&see_through, (6.0, 1.0))] {
+        let mesh = page_quad(at, texture);
+        for clip in clips {
+            let mut sampled = Canvas::new(12, 10);
+            sampled.draw(&mesh, texture, clip, 1.0);
+            let mut copied = Canvas::new(12, 10);
+            let blitted = blit_exact(
+                &mut Target { pixels: &mut copied.pixels, width: 12, height: 10, origin: [0, 0] },
+                &MeshJob { mesh: &mesh, texture, clip, scale: 1.0, local: None },
+                [0, 0],
+            );
+            assert!(blitted, "a page tile at {at:?} is copied");
+            assert_eq!(copied.pixels, sampled.pixels, "at {at:?} within {clip:?}");
+        }
+    }
+    // In content coordinates, moved by `local` and drawn at another origin.
+    let mesh = page_quad((2.0, 3.0), &texture);
+    let local = Some([-SUBPIXEL, 2 * SUBPIXEL]);
+    let mut sampled = Canvas::new(12, 10);
+    draw_mesh(
+        &mut Target { pixels: &mut sampled.pixels, width: 12, height: 10, origin: [3, -1] },
+        &MeshJob { mesh: &mesh, texture: &texture, clip: PixelRect::new(-3, 1, 9, 11), scale: 1.0, local },
+    );
+    let mut copied = Canvas::new(12, 10);
+    assert!(blit_exact(
+        &mut Target { pixels: &mut copied.pixels, width: 12, height: 10, origin: [0, 0] },
+        &MeshJob { mesh: &mesh, texture: &texture, clip: PixelRect::new(-3, 1, 9, 11), scale: 1.0, local },
+        [3, -1],
+    ));
+    assert_eq!(copied.pixels, sampled.pixels, "in content coordinates");
+    assert_ne!(copied.touched(), Vec::new());
+}
+
+#[test]
+fn a_scaled_or_tinted_quad_is_not_copied() {
+    let texture = numbered(5, 4, TextureOptions::LINEAR);
+    let at = |mesh: &Mesh, scale: f32| {
+        let mut canvas = Canvas::new(12, 10);
+        let all = canvas.all();
+        let copied = blit_exact(
+            &mut Target { pixels: &mut canvas.pixels, width: 12, height: 10, origin: [0, 0] },
+            &MeshJob { mesh, texture: &texture, clip: all, scale, local: None },
+            [0, 0],
+        );
+        (copied, canvas.touched().is_empty())
+    };
+    let size = egui::vec2(5.0, 4.0);
+    let cases = [
+        ("scaled by the pixels per point", textured(Rect::from_min_size(pos2(1.0, 1.0), size), WHOLE, Color32::WHITE), 1.25),
+        ("enlarged", textured(Rect::from_min_size(pos2(1.0, 1.0), egui::vec2(6.0, 4.0)), WHOLE, Color32::WHITE), 1.0),
+        ("off by a 512th of a texel", textured(Rect::from_min_size(pos2(1.0, 1.0), size + egui::vec2(1.0 / 512.0, 0.0)), WHOLE, Color32::WHITE), 1.0),
+        ("between pixels", textured(Rect::from_min_size(pos2(1.5, 1.0), size), WHOLE, Color32::WHITE), 1.0),
+        ("tinted", textured(Rect::from_min_size(pos2(1.0, 1.0), size), WHOLE, Color32::from_rgb(200, 255, 255)), 1.0),
+        (
+            "part of the texture past its edge",
+            textured(Rect::from_min_size(pos2(1.0, 1.0), size), Rect::from_min_max(pos2(0.2, 0.0), pos2(1.2, 1.0)), Color32::WHITE),
+            1.0,
+        ),
+        (
+            "not a rectangle",
+            {
+                let mut mesh = textured(Rect::from_min_size(pos2(1.0, 1.0), size), WHOLE, Color32::WHITE);
+                mesh.vertices[1].pos.x += 0.5;
+                mesh
+            },
+            1.0,
+        ),
+        (
+            "two rectangles",
+            {
+                let mut mesh = textured(Rect::from_min_size(pos2(1.0, 1.0), size), WHOLE, Color32::WHITE);
+                mesh.add_rect_with_uv(Rect::from_min_size(pos2(6.0, 1.0), size), WHOLE, Color32::WHITE);
+                mesh
+            },
+            1.0,
+        ),
+        ("NaN", textured(Rect::from_min_size(pos2(f32::NAN, 1.0), size), WHOLE, Color32::WHITE), 1.0),
+        ("a nonsense scale", textured(Rect::from_min_size(pos2(1.0, 1.0), size), WHOLE, Color32::WHITE), f32::INFINITY),
+    ];
+    for (name, mesh, scale) in cases {
+        assert_eq!(at(&mesh, scale), (false, true), "{name}: not copied, and nothing drawn");
+    }
+    // Far outside the buffer, or at an origin past what an i32 holds: copied as nothing, no panic.
+    let mesh = page_quad((1.0e6, -1.0e6), &texture);
+    let mut canvas = Canvas::new(12, 10);
+    let all = canvas.all();
+    for origin in [[0, 0], [i32::MAX, i32::MIN], [i32::MIN, i32::MAX]] {
+        blit_exact(
+            &mut Target { pixels: &mut canvas.pixels, width: 12, height: 10, origin: [0, 0] },
+            &MeshJob { mesh: &mesh, texture: &texture, clip: all, scale: 1.0, local: None },
+            origin,
+        );
+    }
+    assert!(canvas.touched().is_empty());
+}
+
+/// Stepping along a row gives [`fixed_at`]'s value at every pixel, whatever pixel the row starts
+/// at, also where the values run past what an `i64` holds and are held at its edge.
+#[test]
+fn row_steps_give_the_value_at_each_column_even_past_the_limits() {
+    let cases = [
+        (0_i64, 1_i64 << 20),
+        (-(1_i64 << 60), 1_i64 << 40),
+        (i64::MAX - 5, 3),
+        (i64::MAX, -(1_i64 << 40)),
+        (i64::MIN, 1_i64 << 40),
+        (i64::MIN + 7, -2),
+        (i64::MAX, i64::MAX),
+        (i64::MIN, i64::MIN),
+    ];
+    for (origin, step) in cases {
+        for (x0, x1) in [(0, 40), (-20, 20), (i32::MAX - 30, i32::MAX), (i32::MIN, i32::MIN + 30), (1 << 23, (1 << 23) + 30)] {
+            for start in x0..x1 {
+                let exact = steps_fit(origin, step, start, x1);
+                let mut value = fixed_at(origin, step, start);
+                for x in start..x1 {
+                    assert_eq!(value, fixed_at(origin, step, x), "origin {origin}, step {step}, row from {start}, pixel {x}");
+                    value = step_to(value, origin, step, x, exact);
+                }
+            }
+        }
+    }
 }

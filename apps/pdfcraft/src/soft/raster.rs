@@ -240,15 +240,29 @@ pub(crate) struct Target<'a> {
     pub pixels: &'a mut [u32],
     pub width: usize,
     pub height: usize,
+    /// Where the drawing's pixel (0, 0) is in `pixels`: what is drawn at `(x, y)` lands on pixel
+    /// `(x + origin[0], y + origin[1])`. Zero but for meshes drawn in scrolled content's own
+    /// coordinates.
+    pub origin: [i32; 2],
 }
 
 impl Target<'_> {
+    /// The pixels that can be drawn, in the drawing's coordinates.
     pub(crate) fn bounds(&self) -> PixelRect {
-        PixelRect::new(0, 0, i32::try_from(self.width).unwrap_or(i32::MAX), i32::try_from(self.height).unwrap_or(i32::MAX))
+        let (width, height) = (i32::try_from(self.width).unwrap_or(i32::MAX), i32::try_from(self.height).unwrap_or(i32::MAX));
+        let [x, y] = self.origin;
+        PixelRect::new(0_i32.saturating_sub(x), 0_i32.saturating_sub(y), width.saturating_sub(x), height.saturating_sub(y))
     }
 
-    /// Pixels `x0..x1` of row `y`, if all of them exist.
+    /// The same pixels with the drawing's (0, 0) at `origin` of the buffer.
+    pub(crate) fn at(&mut self, origin: [i32; 2]) -> Target<'_> {
+        Target { pixels: self.pixels, width: self.width, height: self.height, origin }
+    }
+
+    /// Pixels `x0..x1` of row `y` (in the drawing's coordinates), if all of them exist.
     fn row(&mut self, y: i32, x0: i32, x1: i32) -> Option<&mut [u32]> {
+        let [dx, dy] = self.origin;
+        let (y, x0, x1) = (y.checked_add(dy)?, x0.checked_add(dx)?, x1.checked_add(dx)?);
         let (y, x0, x1) = (usize::try_from(y).ok()?, usize::try_from(x0).ok()?, usize::try_from(x1).ok()?);
         if y >= self.height || x1 > self.width || x0 >= x1 {
             return None;
@@ -277,6 +291,33 @@ pub(crate) struct MeshJob<'a> {
     pub clip: PixelRect,
     /// Pixels per point.
     pub scale: f32,
+    /// `None` draws the mesh where egui put it. `Some(by)` draws it in other coordinates: each
+    /// position, in pixels, is quantised to 1/[`SUBPIXEL`] pixel and moved by `by` (in those
+    /// units), and `clip` and the target are in the same coordinates. Two meshes whose quantised
+    /// positions come out the same there are drawn alike, pixel for pixel, wherever they were on
+    /// screen; that is what lets scrolled content be compared, and drawn, in its own coordinates.
+    pub local: Option<[i64; 2]>,
+}
+
+impl MeshJob<'_> {
+    /// Where `pos` (points) is drawn, in pixels.
+    fn point(&self, pos: egui::Pos2) -> (f32, f32) {
+        let (x, y) = (pos.x * self.scale, pos.y * self.scale);
+        match self.local {
+            None => (x, y),
+            Some([dx, dy]) => (relocate(x, dx), relocate(y, dy)),
+        }
+    }
+}
+
+/// `v` pixels in 1/[`SUBPIXEL`] pixel, clamped to what is ever drawn (`NaN` gives 0).
+pub(crate) fn quantise(v: f32) -> i64 {
+    (v.clamp(-MAX_COORD, MAX_COORD) * SUBPIXEL as f32).round() as i64
+}
+
+/// `v` pixels quantised and moved by `by` (in 1/[`SUBPIXEL`] pixel), back in pixels.
+fn relocate(v: f32, by: i64) -> f32 {
+    quantise(v).saturating_add(by) as f32 / SUBPIXEL as f32
 }
 
 /// Draws `job.mesh` inside `job.clip`.
@@ -327,6 +368,7 @@ fn vertex<'a>(mesh: &'a Mesh, indices: &[u32], at: usize) -> Option<&'a Vertex> 
 }
 
 /// An axis-aligned rectangle of one colour whose texture coordinates follow its sides.
+#[derive(Clone, Copy)]
 pub(crate) struct Quad {
     /// In points.
     min: egui::Pos2,
@@ -335,6 +377,22 @@ pub(crate) struct Quad {
     uv_min: egui::Pos2,
     uv_max: egui::Pos2,
     color: Color32,
+}
+
+impl Quad {
+    /// The pixels this rectangle, drawn where egui put it at `scale` pixels per point, paints all
+    /// alike: every pixel whose centre it holds, when its texture coordinates are one point (a
+    /// plain fill, as egui gives every untextured rectangle). `None` when it is textured.
+    pub(crate) fn uniform_cover(&self, scale: f32) -> Option<PixelRect> {
+        (self.uv_min == self.uv_max && scale.is_finite() && scale > 0.0).then(|| {
+            PixelRect::new(
+                first_center(self.min.x * scale),
+                first_center(self.min.y * scale),
+                first_center(self.max.x * scale),
+                first_center(self.max.y * scale),
+            )
+        })
+    }
 }
 
 /// The rectangle two triangles make, when they make one: four corners, both triangles on the same
@@ -391,8 +449,10 @@ fn draw_quad(target: &mut Target<'_>, job: &MeshJob<'_>, quad: &Quad) {
     if tint == 0 {
         return;
     }
-    let (x0, y0, x1, y1) = (quad.min.x * job.scale, quad.min.y * job.scale, quad.max.x * job.scale, quad.max.y * job.scale);
-    let cover = PixelRect::new(first_center(x0), first_center(y0), first_center(x1), first_center(y1)).intersect(job.clip);
+    let ((x0, y0), (x1, y1)) = (job.point(quad.min), job.point(quad.max));
+    // Every pixel whose centre the rectangle holds, and the part of them inside the clip.
+    let whole = PixelRect::new(first_center(x0), first_center(y0), first_center(x1), first_center(y1));
+    let cover = whole.intersect(job.clip);
     if cover.is_empty() || !(x1 > x0 && y1 > y0) {
         return;
     }
@@ -417,6 +477,10 @@ fn draw_quad(target: &mut Target<'_>, job: &MeshJob<'_>, quad: &Quad) {
         && (shift_y - shift_y.round()).abs() < COPY_TOLERANCE;
     let (shift_x, shift_y) = (shift_x.round() as i64, shift_y.round() as i64);
     let linear = texture.linear_at(step_x.abs().max(step_y.abs()));
+    // Across a row `u` is `u0 + (x + 0.5 - x0) · step_x` at pixel `x`, stepped exactly in fixed
+    // point, so it is the same whichever pixel the row starts at.
+    let u_step = to_fixed(f64::from(step_x), MAX_STEP);
+    let u_origin = to_fixed(f64::from(u0) + (0.5 - f64::from(x0)) * f64::from(step_x), MAX_ORIGIN);
     for y in cover.y0..cover.y1 {
         let Some(row) = target.row(y, cover.x0, cover.x1) else { continue };
         // The shifts come from the mesh's texture coordinates, which may be anything: a shift that
@@ -424,18 +488,74 @@ fn draw_quad(target: &mut Target<'_>, job: &MeshJob<'_>, quad: &Quad) {
         let texels = |row: i32, from: i32, to: i32| {
             texture.row(i64::from(row).checked_add(shift_y)?, i64::from(from).checked_add(shift_x)?, i64::from(to).checked_add(shift_x)?)
         };
-        let copied = if own_size { texels(y, cover.x0, cover.x1) } else { None };
+        // Whether a row is copied is decided for the whole row, clipped or not, so a pixel is
+        // the same whoever draws it.
+        let copied = if own_size && texels(y, whole.x0, whole.x1).is_some() { texels(y, cover.x0, cover.x1) } else { None };
         if let Some(texels) = copied {
             copy_row(row, texels, tint, texture.opaque);
             continue;
         }
         let v = v0 + (y as f32 + 0.5 - y0) * step_y;
-        let mut u = u0 + (cover.x0 as f32 + 0.5 - x0) * step_x;
-        for pixel in row {
-            *pixel = over(*pixel, modulate(texture.sample(u, v, linear), tint));
-            u += step_x;
+        let mut u = fixed_at(u_origin, u_step, cover.x0);
+        let exact_steps = steps_fit(u_origin, u_step, cover.x0, cover.x1);
+        for (pixel, x) in row.iter_mut().zip(cover.x0..cover.x1) {
+            *pixel = over(*pixel, modulate(texture.sample(from_fixed(u), v, linear), tint));
+            u = step_to(u, u_origin, u_step, x, exact_steps);
         }
     }
+}
+
+/// How far from whole numbers, in pixels and texels, a page tile may be and still be copied by
+/// [`blit_exact`].
+const EXACT: f32 = 1.0 / 1024.0;
+
+/// Draws `job`'s mesh, with the drawing's (0, 0) at `origin` of `target` (as [`Target::at`]), by
+/// copying its texture's rows straight into the target, when that is what [`draw_mesh`] would draw
+/// anyway: one rectangle (four vertices, six indices), axis-aligned, untinted, at whole pixels,
+/// its texture at its own size and inside the texture. That is a page tile. Says whether it did;
+/// otherwise nothing is touched, and the mesh is for [`draw_mesh`].
+pub(crate) fn blit_exact(target: &mut Target<'_>, job: &MeshJob<'_>, origin: [i32; 2]) -> bool {
+    let mesh = job.mesh;
+    if mesh.vertices.len() != 4 || mesh.indices.len() != 6 || !job.scale.is_finite() || job.scale <= 0.0 {
+        return false;
+    }
+    let Some(quad) = quad_of(mesh, &mesh.indices) else { return false };
+    if pack(quad.color) != WHITE {
+        return false;
+    }
+    let ((x0, y0), (x1, y1)) = (job.point(quad.min), job.point(quad.max));
+    let texture = job.texture;
+    let (width, height) = (texture.width() as f32, texture.height() as f32);
+    let (u0, v0, u1, v1) = (quad.uv_min.x * width, quad.uv_min.y * height, quad.uv_max.x * width, quad.uv_max.y * height);
+    // Whole numbers within `EXACT`, and none beyond what is ever drawn (`NaN` is none).
+    let whole = |v: f32| v.abs() <= MAX_COORD && (v - v.round()).abs() < EXACT;
+    let exact = [x0, y0, x1, y1, u0, v0].into_iter().all(whole)
+        && ((u1 - u0) - (x1 - x0)).abs() < EXACT
+        && ((v1 - v0) - (y1 - y0)).abs() < EXACT
+        && x1 > x0
+        && y1 > y0;
+    if !exact {
+        return false;
+    }
+    // Whole numbers no larger than `MAX_COORD`, so the conversions are exact.
+    let (px0, py0, px1, py1) = (x0.round() as i32, y0.round() as i32, x1.round() as i32, y1.round() as i32);
+    let (tx0, ty0) = (u0.round() as i64, v0.round() as i64);
+    let (Ok(texture_width), Ok(texture_height)) = (i64::try_from(texture.width()), i64::try_from(texture.height())) else { return false };
+    // Texels past the texture's edge are wrapped or clamped by sampling: not a copy.
+    if tx0 < 0 || ty0 < 0 || tx0 + i64::from(px1 - px0) > texture_width || ty0 + i64::from(py1 - py0) > texture_height {
+        return false;
+    }
+    let mut target = target.at(origin);
+    let cover = PixelRect::new(px0, py0, px1, py1).intersect(job.clip).intersect(target.bounds());
+    // From pixel to texel.
+    let (shift_x, shift_y) = (tx0 - i64::from(px0), ty0 - i64::from(py0));
+    for y in cover.y0..cover.y1 {
+        let texels = texture.row(i64::from(y) + shift_y, i64::from(cover.x0) + shift_x, i64::from(cover.x1) + shift_x);
+        if let (Some(texels), Some(row)) = (texels, target.row(y, cover.x0, cover.x1)) {
+            copy_row(row, texels, WHITE, texture.opaque);
+        }
+    }
+    true
 }
 
 /// One colour over a row.
@@ -466,8 +586,8 @@ fn copy_row(row: &mut [u32], texels: &[u32], tint: u32, opaque: bool) {
     }
 }
 
-/// Fractional bits of the positions the edge functions are computed with.
-const SUBPIXEL: i64 = 256;
+/// Steps per pixel of the positions the edge functions are computed with (8 fractional bits).
+pub(crate) const SUBPIXEL: i64 = 256;
 
 /// One edge of a triangle, as `cx·X + cy·Y + c0`: zero on the edge, positive inside.
 #[derive(Clone, Copy)]
@@ -500,6 +620,90 @@ impl Edge {
 /// Per vertex: red, green, blue, alpha (0..=255), then the texture coordinate in texels.
 type Attributes = [f32; 6];
 
+/// The same attributes as a plane over a row: their value at one point, or their change per pixel.
+type Plane = [f64; 6];
+
+/// Fractional bits of the fixed-point texture coordinates a rectangle is sampled with: stepped
+/// along a row exactly, so a pixel's value is the same whichever pixel of the row the stepping
+/// starts from.
+const FIXED_BITS: u32 = 24;
+
+/// The most a texture coordinate may change from one pixel to the next, in fixed point (65536
+/// texels): a rectangle that changes faster is degenerate, and is drawn with this. Keeps
+/// `origin + x · step` inside an `i64` for every pixel a window has.
+const MAX_STEP: f64 = (1_i64 << 40) as f64;
+
+/// The furthest a texture coordinate at a row's pixel 0 may be, in fixed point.
+const MAX_ORIGIN: f64 = (1_i64 << 60) as f64;
+
+/// `v` in fixed point, no further from zero than `limit` (`NaN` gives 0).
+fn to_fixed(v: f64, limit: f64) -> i64 {
+    (v * f64::from(1_u32 << FIXED_BITS)).round().clamp(-limit, limit) as i64
+}
+
+/// A fixed-point value back as a float.
+#[inline]
+fn from_fixed(v: i64) -> f32 {
+    v as f32 * (1.0 / (1_u32 << FIXED_BITS) as f32)
+}
+
+/// The fixed-point value at pixel `x` of what is `origin` at pixel 0 and changes by `step` per
+/// pixel, exactly; held at the edge of an `i64` rather than wrapped.
+fn fixed_at(origin: i64, step: i64, x: i32) -> i64 {
+    let exact = i128::from(origin) + i128::from(step) * i128::from(x);
+    i64::try_from(exact).unwrap_or(if exact < 0 { i64::MIN } else { i64::MAX })
+}
+
+/// Whether `origin + x · step` fits an `i64` at both ends of the pixels `x0..x1`, and so at every
+/// pixel between: stepping from one pixel to the next then never saturates, and gives exactly
+/// [`fixed_at`]. The limits on origins and steps make this so for every row a window has.
+fn steps_fit(origin: i64, step: i64, x0: i32, x1: i32) -> bool {
+    let fits = |x: i32| i64::try_from(i128::from(origin) + i128::from(step) * i128::from(x)).is_ok();
+    fits(x0) && fits(x1.saturating_sub(1))
+}
+
+/// The value at the pixel after `x`, given `value` at `x`: one saturating step when the row's
+/// steps fit (`exact_steps`, from [`steps_fit`]), otherwise worked out from `origin` as
+/// [`fixed_at`] does. Either way it is [`fixed_at`]'s value, so a pixel never depends on where
+/// its row starts, even past the limits.
+#[inline]
+fn step_to(value: i64, origin: i64, step: i64, x: i32, exact_steps: bool) -> i64 {
+    if exact_steps { value.saturating_add(step) } else { fixed_at(origin, step, x.saturating_add(1)) }
+}
+
+/// Blends `source` of each pixel's attributes over the pixels `columns` of `row`: the attributes
+/// `FROM..TO` at pixel `x` are `origin + step · x`, worked out for each pixel from its own column,
+/// so a pixel is the same wherever its row starts.
+#[inline]
+fn shade_pixels<const FROM: usize, const TO: usize>(
+    row: &mut [u32],
+    columns: core::ops::Range<i32>,
+    origin: &Plane,
+    step: &Plane,
+    source: impl Fn(&Plane) -> u32,
+) {
+    let mut at: Plane = [0.0; 6];
+    for (pixel, x) in row.iter_mut().zip(columns) {
+        let x = f64::from(x);
+        for slot in FROM..TO {
+            at[slot] = origin[slot] + step[slot] * x;
+        }
+        *pixel = over(*pixel, source(&at));
+    }
+}
+
+impl Shade {
+    /// The attributes (`Attributes`' slots) its pixels are worked out from.
+    fn slots(&self) -> core::ops::Range<usize> {
+        match self {
+            Shade::Flat(_) => 0..0,
+            Shade::Gradient(_) => 0..4,
+            Shade::Textured { tint: Some(_), .. } => 4..6,
+            Shade::Textured { tint: None, .. } => 0..6,
+        }
+    }
+}
+
 /// What a pixel of a triangle is, decided once for the triangle.
 enum Shade {
     /// One colour.
@@ -508,10 +712,6 @@ enum Shade {
     Gradient(u32),
     /// Texels interpolated; `Some` colour when the three vertices share it.
     Textured { linear: bool, tint: Option<u32> },
-}
-
-fn fixed(v: f32) -> i64 {
-    (v.clamp(-MAX_COORD, MAX_COORD) * SUBPIXEL as f32).round() as i64
 }
 
 /// The first pixel whose centre is at or after `at` (in subpixels).
@@ -528,8 +728,8 @@ fn past_center_at(at: i64) -> i32 {
 
 fn draw_triangle(target: &mut Target<'_>, job: &MeshJob<'_>, vertices: [&Vertex; 3]) {
     let [a, b, c] = vertices;
-    let position = |v: &Vertex| (v.pos.x * job.scale, v.pos.y * job.scale);
-    let fixed_point = |p: (f32, f32)| (fixed(p.0), fixed(p.1));
+    let position = |v: &Vertex| job.point(v.pos);
+    let fixed_point = |p: (f32, f32)| (quantise(p.0), quantise(p.1));
     let (mut fa, mut fb, fc) = (fixed_point(position(a)), fixed_point(position(b)), fixed_point(position(c)));
     // From the same snapped corners the edges are tested with: a corner snapped across a pixel
     // centre would otherwise leave that centre out of the bounds of the triangle that owns it.
@@ -573,22 +773,37 @@ fn draw_triangle(target: &mut Target<'_>, job: &MeshJob<'_>, vertices: [&Vertex;
     }
     let area = area as f64;
     // How much each attribute changes from one pixel to the next along a row.
-    let mut per_pixel: Attributes = [0.0; 6];
+    let mut per_pixel: Plane = [0.0; 6];
     for (slot, step) in per_pixel.iter_mut().enumerate() {
-        *step = edges.iter().zip(&corners).map(|(edge, corner)| (edge.cx * SUBPIXEL) as f64 / area * f64::from(corner[slot])).sum::<f64>() as f32;
+        *step = edges.iter().zip(&corners).map(|(edge, corner)| (edge.cx * SUBPIXEL) as f64 / area * f64::from(corner[slot])).sum::<f64>();
     }
     // And from one row to the next: with both, the filter sees how many texels a pixel covers
     // across and down. A texture enlarged across but shrunk down is shrunk.
     let per_row = |slot: usize| -> f32 {
         edges.iter().zip(&corners).map(|(edge, corner)| (edge.cy * SUBPIXEL) as f64 / area * f64::from(corner[slot])).sum::<f64>() as f32
     };
-    let texels_per_pixel = per_pixel[4].abs().max(per_pixel[5].abs()).max(per_row(4).abs()).max(per_row(5).abs());
+    let texels_per_pixel = (per_pixel[4] as f32).abs().max((per_pixel[5] as f32).abs()).max(per_row(4).abs()).max(per_row(5).abs());
     let shade = if one_texel {
         let texel = texture.nearest(corners[0][4], corners[0][5]);
         if one_color { Shade::Flat(modulate(texel, pack(a.color))) } else { Shade::Gradient(texel) }
     } else {
         Shade::Textured { linear: texture.linear_at(texels_per_pixel), tint: one_color.then(|| pack(a.color)) }
     };
+    // The attributes the shade reads, at the centre of pixel 0 of the row whose centre is at
+    // `center_y` (subpixels): `row_base + per_center · center_y`, as each edge's weight there is
+    // `edge.at(SUBPIXEL / 2, 0) + edge.cy · center_y`. Worked out once for the triangle, not per row.
+    let slots = shade.slots();
+    let mut row_base: Plane = [0.0; 6];
+    let mut per_center: Plane = [0.0; 6];
+    for slot in slots.clone() {
+        let corner = |corner: &Attributes| f64::from(corner.get(slot).copied().unwrap_or(0.0));
+        if let Some(base) = row_base.get_mut(slot) {
+            *base = edges.iter().zip(&corners).map(|(edge, c)| edge.at(SUBPIXEL / 2, 0) as f64 / area * corner(c)).sum::<f64>();
+        }
+        if let Some(down) = per_center.get_mut(slot) {
+            *down = edges.iter().zip(&corners).map(|(edge, c)| edge.cy as f64 / area * corner(c)).sum::<f64>();
+        }
+    }
     for y in bounds.y0..bounds.y1 {
         let center_y = i64::from(y) * SUBPIXEL + SUBPIXEL / 2;
         let Some((x0, x1)) = span(&edges, center_y, bounds) else { continue };
@@ -597,14 +812,14 @@ fn draw_triangle(target: &mut Target<'_>, job: &MeshJob<'_>, vertices: [&Vertex;
             fill_row(row, color);
             continue;
         }
-        // The attributes at the centre of the row's first pixel.
-        let center_x = i64::from(x0) * SUBPIXEL + SUBPIXEL / 2;
-        let mut start: Attributes = [0.0; 6];
-        for (slot, value) in start.iter_mut().enumerate() {
-            *value = edges.iter().zip(&corners).map(|(edge, corner)| edge.at(center_x, center_y) as f64 / area * f64::from(corner[slot])).sum::<f64>()
-                as f32;
-        }
-        shade_row(row, texture, &shade, start, &per_pixel);
+        // The attributes at the centre of the row's pixel 0, whether or not it is drawn: each
+        // pixel's are worked out from there and its own column, so they don't depend on where
+        // the clip starts the row.
+        // A function of the row alone, so a row drawn under any clip gets the same numbers. All
+        // six, read or not (those not read are 0): straight-line work, which runs much faster.
+        let center_y = center_y as f64;
+        let origin: Plane = core::array::from_fn(|slot| row_base[slot] + per_center[slot] * center_y);
+        shade_row(row, x0..x1, texture, &shade, &origin, &per_pixel);
     }
 }
 
@@ -625,18 +840,20 @@ fn span(edges: &[Edge; 3], center_y: i64, bounds: PixelRect) -> Option<(i32, i32
     (first < end).then_some((first as i32, end as i32))
 }
 
-fn shade_row(row: &mut [u32], texture: &Texture, shade: &Shade, mut at: Attributes, per_pixel: &Attributes) {
-    let channel = |v: f32| v.clamp(0.0, 255.0) as u32;
-    let color = |at: &Attributes| channel(at[3]) << 24 | channel(at[0]) << 16 | channel(at[1]) << 8 | channel(at[2]);
-    for pixel in row {
-        let source = match shade {
-            Shade::Flat(color) => *color,
-            Shade::Gradient(texel) => modulate(*texel, color(&at)),
-            Shade::Textured { linear, tint } => modulate(texture.sample(at[4], at[5], *linear), tint.unwrap_or_else(|| color(&at))),
-        };
-        *pixel = over(*pixel, source);
-        for (value, step) in at.iter_mut().zip(per_pixel) {
-            *value += step;
+/// Shades the pixels `columns` of a row of a triangle whose attributes are `origin` at pixel 0
+/// and change by `step` per pixel. Each pixel's attributes come from its own column, so it is the
+/// same wherever the row starts. Only the attributes the shade reads (`Shade::slots`) are used.
+fn shade_row(row: &mut [u32], columns: core::ops::Range<i32>, texture: &Texture, shade: &Shade, origin: &Plane, step: &Plane) {
+    let channel = |v: f64| v.clamp(0.0, 255.0) as u32;
+    let color = |at: &Plane| channel(at[3]) << 24 | channel(at[0]) << 16 | channel(at[1]) << 8 | channel(at[2]);
+    match shade {
+        Shade::Flat(color) => fill_row(row, *color),
+        Shade::Gradient(texel) => shade_pixels::<0, 4>(row, columns, origin, step, |at| modulate(*texel, color(at))),
+        Shade::Textured { linear, tint: Some(tint) } => {
+            shade_pixels::<4, 6>(row, columns, origin, step, |at| modulate(texture.sample(at[4] as f32, at[5] as f32, *linear), *tint));
+        }
+        Shade::Textured { linear, tint: None } => {
+            shade_pixels::<0, 6>(row, columns, origin, step, |at| modulate(texture.sample(at[4] as f32, at[5] as f32, *linear), color(at)));
         }
     }
 }

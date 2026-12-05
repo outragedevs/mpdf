@@ -13,7 +13,7 @@ use egui::TexturesDelta;
 use egui::epaint::ClippedShape;
 use winit::window::Window;
 
-use super::compose::{Composer, FrameInput, to_color_image};
+use super::compose::{Composer, FrameInput, ScrollPresent, to_color_image};
 use super::fault::{Fault, Schedule};
 use super::loop_rules::flushed;
 use super::raster::PixelRect;
@@ -192,8 +192,19 @@ impl Painter {
             let presented = if faults.present_fails() {
                 Err(format!("{}: presenting failed on purpose", super::fault::VAR))
             } else {
-                let copied = buffer.present_with_damage(&[damage]).map_err(|e| e.to_string());
-                flushed(copied, flush_gdi).map_err(|e| format!("the window couldn't be updated: {e}"))
+                let copied = match composed.scroll.as_ref().and_then(scroll_hand_over) {
+                    // The window moves its own pixels and only the rest is copied; what was
+                    // copied is what reached the window.
+                    Some((scroll, copy)) => buffer.present_with_scroll(scroll, &copy).map(|scrolled| match scrolled {
+                        softbuffer::Scrolled::InWindow { copied } => {
+                            painted.presented = copied;
+                            painted.moved = u64::from(scroll.moved.width.get()) * u64::from(scroll.moved.height.get());
+                        }
+                        softbuffer::Scrolled::Copied { copied } => painted.presented = copied,
+                    }),
+                    None => buffer.present_with_damage(&[damage]),
+                };
+                flushed(copied.map_err(|e| e.to_string()), flush_gdi).map_err(|e| format!("the window couldn't be updated: {e}"))
             };
             match presented {
                 Ok(()) => (Ok((painted, image)), true),
@@ -262,6 +273,16 @@ fn hand_over(present: Option<PixelRect>) -> HandOver {
     }
 }
 
+/// The composer's `ScrollPresent` as softbuffer's move and the rectangles to copy besides, or
+/// `None` (the frame's one `present` rectangle is copied instead) when any of it can't be
+/// handed over: never when the composer is right, so `None` costs only the copy it would spare.
+/// Rectangles to copy that are empty are left out; they hold no pixels.
+fn scroll_hand_over(scroll: &ScrollPresent) -> Option<(softbuffer::Scroll, Vec<softbuffer::Rect>)> {
+    let copy = scroll.copy.iter().filter(|rect| !rect.is_empty()).map(|rect| present_rect(*rect)).collect::<Option<Vec<_>>>()?;
+    let moves = softbuffer::Scroll { area: present_rect(scroll.area)?, moved: present_rect(scroll.moved)?, dx: scroll.dx, dy: scroll.dy };
+    Some((moves, copy))
+}
+
 /// `rect` as softbuffer's rectangle; `None` when it is empty or starts left of or above the
 /// window.
 fn present_rect(rect: PixelRect) -> Option<softbuffer::Rect> {
@@ -275,7 +296,25 @@ fn present_rect(rect: PixelRect) -> Option<softbuffer::Rect> {
 
 #[cfg(test)]
 mod tests {
-    use super::{HandOver, PixelRect, hand_over, present_rect};
+    use super::{HandOver, PixelRect, ScrollPresent, hand_over, present_rect, scroll_hand_over};
+
+    #[test]
+    fn a_scroll_is_handed_over_whole_or_not_at_all() {
+        let scroll = ScrollPresent {
+            area: PixelRect::new(0, 40, 800, 600),
+            moved: PixelRect::new(0, 40, 800, 560),
+            dx: 0,
+            dy: -40,
+            copy: vec![PixelRect::new(0, 560, 800, 600), PixelRect::new(5, 5, 5, 9)],
+        };
+        let (moves, copy) = scroll_hand_over(&scroll).expect("a scroll the composer named");
+        assert_eq!((moves.area.y, moves.moved.height.get(), moves.dy), (40, 520, -40));
+        assert_eq!(copy.iter().map(|r| (r.y, r.height.get())).collect::<Vec<_>>(), vec![(560, 40)], "the empty rectangle is left out");
+        let outside = ScrollPresent { copy: vec![PixelRect::new(-4, 0, 8, 8)], ..scroll.clone() };
+        assert!(scroll_hand_over(&outside).is_none(), "a rectangle starting outside the window");
+        let empty = ScrollPresent { moved: PixelRect::new(0, 40, 0, 560), ..scroll };
+        assert!(scroll_hand_over(&empty).is_none(), "nothing moved");
+    }
 
     #[test]
     fn a_present_rectangle_is_refused_when_empty_or_negative() {

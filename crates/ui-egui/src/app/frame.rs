@@ -88,6 +88,10 @@ impl PdfCraftApp {
         // On screen: the active tab, the comparison's old file side by side with it, and what
         // split view's other pane shows.
         let shown = self.views_on_screen();
+        // The raster allowances follow the painter (the CPU painter keeps a copy of each texture).
+        for view in &mut self.views {
+            view.renderer = self.effects.renderer;
+        }
         let shown_docs: std::collections::HashSet<DocId> = shown.iter().filter_map(|&i| self.views.get(i)).map(|v| v.id).collect();
         for (i, view) in self.views.iter_mut().enumerate() {
             if shown.contains(&i) {

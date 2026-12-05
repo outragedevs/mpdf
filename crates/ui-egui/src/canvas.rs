@@ -59,7 +59,7 @@ use cache::{
     GRAYSCALE_TAG, GRID_TAG, MAX_CACHED_TEXT_PAGES, MAX_THUMB_DEMAND, PAGE_BYTES, THUMB_BYTES, THUMB_H, THUMB_TAG, THUMB_W, TILE, grayscale,
     rgba_bytes,
 };
-use cache::{OLD_TILES, PageTex, STALE_TAG, TEXT_TAG, TILE_BYTES, scale_tag, tag_scale, texture_bytes, tile_side};
+use cache::{OLD_TILES, PageTex, STALE_TAG, TEXT_TAG, scale_tag, tag_scale, texture_bytes, tile_side};
 pub use find::Find;
 use find::find_bar;
 pub(crate) use follow::NOT_DONE;
@@ -853,6 +853,9 @@ pub struct DocView {
     scroll_dir: i8,
     /// The content's size when `scroll_dir` was last updated.
     scroll_content: Vec2,
+    /// The painter the window draws with. The CPU painter keeps its own copy of every texture,
+    /// so it gets smaller raster allowances (`cache::page_budget`, `cache::tile_budget`).
+    pub(crate) renderer: Option<crate::effects::Renderer>,
     /// Side-by-side compare: scroll to here this frame, following the other half.
     pub(crate) sync_scroll: Option<Vec2>,
     /// The page widget's id, by which the Hand tool finds its drag before the pages are laid out.
@@ -1192,6 +1195,7 @@ impl DocView {
             last_scroll: Vec2::ZERO,
             scroll_dir: 0,
             scroll_content: Vec2::ZERO,
+            renderer: None,
             sync_scroll: None,
             page_widget: None,
             pan_hold_until: 0.0,
@@ -2575,7 +2579,7 @@ fn plan_renders(ui: &egui::Ui, view: &mut DocView, info: &DocInfo, renders: Page
     // the tiling threshold used to drop the tiles of the zoom just left, so coming back to it
     // was a cold miss and the page re-blurred through the backdrop while every tile was
     // interpreted again. `OLD_TILES` still bounds how many older tiles are kept, nearest scale
-    // first, and admission keeps them inside `TILE_BYTES`.
+    // first, and admission keeps them inside the tile allowance (`cache::tile_budget`).
     let missing: HashSet<usize> = wanted.iter().filter(|w| w.3.is_some()).map(|w| w.0).collect();
     let on_screen: HashSet<usize> = visible_now.iter().copied().collect();
     view.tiles.retain(|(p, t, _, _), _| p.abs_diff(cur) <= 2 && (*t == tag || missing.contains(p) || on_screen.contains(p)));
@@ -2588,10 +2592,11 @@ fn plan_renders(ui: &egui::Ui, view: &mut DocView, info: &DocInfo, renders: Page
     older.sort_by(|a, b| a.0.total_cmp(&b.0));
     let mut kept = 0usize;
     let mut kept_bytes = 0usize;
+    let tile_limit = cache::tile_budget(view.renderer);
     let mut drop: Vec<(usize, u64, u32, u32)> = Vec::new();
     for (_dist, key) in older {
         let bytes = view.tiles.get(&key).map_or(0, texture_bytes);
-        if kept >= OLD_TILES || kept_bytes.saturating_add(bytes) > TILE_BYTES {
+        if kept >= OLD_TILES || kept_bytes.saturating_add(bytes) > tile_limit {
             drop.push(key);
         } else {
             kept = kept.saturating_add(1);
@@ -2856,7 +2861,7 @@ fn track_scroll<T>(ui: &egui::Ui, view: &mut DocView, out: &egui::containers::sc
     }
     let now_settle = ui.input(|i| i.time);
     if (scroll_offset - view.last_scroll).length() > 0.01 {
-        // A software rasterizer draws scrolling frames less often (`effects::FrameCap`).
+        // The diagnostics count the passes after a scroll (`perf`).
         crate::platform::effects::note_scroll(ui.ctx());
     }
     if (scroll_offset - view.last_scroll).length() > 2.0 {
@@ -3524,11 +3529,32 @@ pub fn document_area(app: &mut PdfCraftApp, index: usize, ui: &mut egui::Ui) {
         can_paste_image,
     };
     let mut page_out = PageOut::default();
+    // Where the content starts on screen this pass: egui puts it on the nearest device pixel.
+    let mut content_origin = None;
+    let software = app.effects.renderer == Some(crate::effects::Renderer::Software);
     // Keyed by the view, not the document: with one document in both panes of split view, shared
     // ids gave the main pane's clicks on the page to the second pane's widgets.
     let out = page_scroll(ui, scroll, egui::Id::unique(("page-view-scope", view.view_key())), page_edge_shadows, |ui, viewport| {
-        draw_pages(ui, viewport, view, &env, &mut page_out, &mut app.signature_preview)
+        content_origin = Some(ui.max_rect().min);
+        // What the CPU painter moves with the pages: this closure's shapes, not the backdrop
+        // behind them or the scroll bars over them (`scroll_shift::ContentMark`).
+        if software {
+            crate::scroll_shift::mark_content(ui, crate::scroll_shift::ContentMark::Start);
+        }
+        let drawn = draw_pages(ui, viewport, view, &env, &mut page_out, &mut app.signature_preview);
+        if software {
+            crate::scroll_shift::mark_content(ui, crate::scroll_shift::ContentMark::End);
+        }
+        drawn
     });
+    // The CPU painter is told where the pages scroll and how far, in the pixels they were drawn
+    // at. A second page view on screen this pass (split view) withdraws it
+    // (`scroll_shift::publish`).
+    if software
+        && let Some(shift) = content_origin.and_then(|origin| crate::scroll_shift::drawn(out.inner_rect.intersect(ui.clip_rect()), origin, ppp))
+    {
+        crate::scroll_shift::publish(ui.ctx(), shift);
+    }
     let PageOut {
         canvas_action,
         clicked_link,

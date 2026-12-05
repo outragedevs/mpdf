@@ -21,10 +21,17 @@ fn an_unknown_machine_keeps_wgpu() {
 }
 
 #[test]
-fn the_cpu_path_keeps_its_frame_cap_while_scrolling() {
-    assert_eq!(super::frame_cap(30, 15, false).map(|cap| (cap.fps(), cap.scroll_fps())), Some((30, 15)));
-    assert_eq!(super::frame_cap(30, 15, true).map(|cap| (cap.fps(), cap.scroll_fps())), Some((30, 30)));
-    assert!(super::frame_cap(0, 15, true).is_none(), "0 means no cap");
+fn the_frame_cap_has_no_slower_rate_while_scrolling() {
+    let cap = super::frame_cap(30).unwrap();
+    assert_eq!(cap.fps(), 30);
+    assert!(super::frame_cap(0).is_none(), "0 means no cap");
+}
+
+#[test]
+fn a_set_scroll_rate_is_reported_as_no_longer_read() {
+    assert_eq!(super::scroll_fps_warning(Some("15")), Some("PDFCRAFT_SCROLL_FPS is no longer read"));
+    assert_eq!(super::scroll_fps_warning(Some("")), Some("PDFCRAFT_SCROLL_FPS is no longer read"));
+    assert_eq!(super::scroll_fps_warning(None), None);
 }
 
 #[test]
@@ -140,7 +147,7 @@ fn a_relaunch_never_hands_off_to_a_running_mpdf() {
 fn the_cpu_painter_reduces_effects_quietly_and_reports_itself() {
     use pdfcraft_ui_egui::effects::{self, Renderer};
     let mut app = super::PdfCraftApp::new();
-    app.effects.frame_cap = super::frame_cap(effects::DEFAULT_MAX_FPS, effects::DEFAULT_SCROLL_FPS, true);
+    app.effects.frame_cap = super::frame_cap(effects::DEFAULT_MAX_FPS);
     super::cpu_painter_started(&mut app);
     assert_eq!(app.effects.renderer, Some(Renderer::Software));
     assert!(app.effects.reduced());
@@ -150,7 +157,7 @@ fn the_cpu_painter_reduces_effects_quietly_and_reports_itself() {
     let line = super::effects_line(&app, false, 2);
     assert!(line.contains("own damage tracking"), "{line}");
     assert!(!line.contains("partial repaint"), "{line}");
-    assert!(line.contains("max 30 fps,"), "no slower rate while scrolling: {line}");
+    assert!(line.contains("max 30 fps,") && !line.contains("while scrolling"), "no slower rate while scrolling: {line}");
 
     let mut gpu = super::PdfCraftApp::new();
     super::adapter_found(&mut gpu, eframe::wgpu::DeviceType::Cpu);

@@ -6,12 +6,13 @@
 //! allocator thread that cannot start or has stopped, a poisoned lock, a buffer asked for before
 //! `resize` and a size Windows cannot take are returned as errors. A present validates only the
 //! rectangles it copied, so a region Windows still wants repainted stays pending and arrives as
-//! `WM_PAINT`, which `Surface::present_kept` answers from the kept bitmap.
+//! `WM_PAINT`, which `Surface::present_kept` answers from the kept bitmap. `present_with_scroll`
+//! moves the window's own pixels with `ScrollDC` when the window shows the last present.
 
 use crate::backend_interface::*;
 use crate::error::SwResultExt;
-use crate::util::clip_rect;
-use crate::{Rect, SoftBufferError};
+use crate::util::{clip_rect, rect_from_edges, scroll_plan, WindowState};
+use crate::{Rect, Scroll, Scrolled, SoftBufferError};
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawWindowHandle};
 
 use std::io;
@@ -25,6 +26,7 @@ use std::thread;
 
 use windows_sys::Win32::Foundation::{HWND, RECT};
 use windows_sys::Win32::Graphics::Gdi;
+use windows_sys::Win32::UI::WindowsAndMessaging;
 
 const ZERO_QUAD: Gdi::RGBQUAD = Gdi::RGBQUAD {
     rgbBlue: 0,
@@ -292,6 +294,93 @@ fn copy_to_window(
     Ok(())
 }
 
+/// PdfCraft patch: the `RECT` of a buffer rectangle, `None` if a side doesn't fit `i32`.
+fn gdi_rect(rect: Rect) -> Option<RECT> {
+    let left = i32::try_from(rect.x).ok()?;
+    let top = i32::try_from(rect.y).ok()?;
+    let right = left.checked_add(i32::try_from(rect.width.get()).ok()?)?;
+    let bottom = top.checked_add(i32::try_from(rect.height.get()).ok()?)?;
+    Some(RECT {
+        left,
+        top,
+        right,
+        bottom,
+    })
+}
+
+/// PdfCraft patch: what the window is known to show before its pixels move (`scroll_plan`).
+fn window_state(window: HWND, buffer: &Buffer) -> WindowState {
+    // SAFETY: `window` is the live window this surface was made for; a null rectangle pointer
+    // asks only whether an update region exists, and `FALSE` erases nothing.
+    let pending = unsafe { Gdi::GetUpdateRect(window, ptr::null_mut(), 0) } != 0;
+    // SAFETY: as above; `IsIconic` only reads the window's state.
+    let minimized = unsafe { WindowsAndMessaging::IsIconic(window) } != 0;
+    let mut client = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    // SAFETY: as above; `client` is a valid `RECT` the call writes into.
+    let read = unsafe { WindowsAndMessaging::GetClientRect(window, &mut client) } != 0;
+    let client = read
+        .then(|| rect_from_edges(client.left, client.top, client.right, client.bottom))
+        .flatten()
+        .filter(|rect| (rect.x, rect.y) == (0, 0))
+        .map(|rect| (rect.width.get(), rect.height.get()));
+    WindowState {
+        presented: buffer.presented,
+        pending,
+        minimized,
+        client,
+    }
+}
+
+/// PdfCraft patch: move the window's pixels of `area` by (`dx`, `dy`) into `moved` with
+/// `ScrollDC`, a copy within the screen that Remote Desktop sends as one order instead of the
+/// pixels. Returns what the move could not fill (a source part that was covered or off screen,
+/// bounded by one rectangle, to be copied from the buffer), or `Err` if it failed, in which case
+/// all of `moved` must be copied from the buffer.
+fn scroll_window(
+    window_dc: Gdi::HDC,
+    area: Rect,
+    moved: Rect,
+    dx: i32,
+    dy: i32,
+) -> Result<Option<Rect>, ()> {
+    let (Some(source), Some(clip)) = (gdi_rect(area), gdi_rect(moved)) else {
+        return Err(());
+    };
+    let mut uncovered = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    // SAFETY: `window_dc` is this surface's live window DC; `source`, `clip` and `uncovered`
+    // are valid `RECT`s for the call's duration, and a null region asks for no `HRGN`.
+    let scrolled = unsafe {
+        WindowsAndMessaging::ScrollDC(
+            window_dc,
+            dx,
+            dy,
+            &source,
+            &clip,
+            ptr::null_mut(),
+            &mut uncovered,
+        )
+    };
+    if scrolled == 0 {
+        return Err(());
+    }
+    Ok(rect_from_edges(
+        uncovered.left,
+        uncovered.top,
+        uncovered.right,
+        uncovered.bottom,
+    ))
+}
+
 impl<D: HasDisplayHandle, W: HasWindowHandle> SurfaceInterface<D, W> for Win32Impl<D, W> {
     type Context = D;
     type Buffer<'a>
@@ -436,6 +525,41 @@ impl<D: HasDisplayHandle, W: HasWindowHandle> BufferInterface for BufferImpl<'_,
         copy_to_window(self.window.0, self.dc.0, self.buffer, damage)?;
         self.buffer.presented = true;
         Ok(())
+    }
+
+    /// PdfCraft patch: the window moves its own pixels when it is known to show the last present
+    /// (`scroll_plan`); otherwise, or if `ScrollDC` fails, the moved pixels are copied from the
+    /// buffer like the damage. A session that is locked or disconnected needs no check of its
+    /// own: Windows repaints the whole window on return (`WM_PAINT`, answered by `present_kept`
+    /// from the buffer), so whatever a move did meanwhile is replaced.
+    fn present_with_scroll(
+        self,
+        scroll: Scroll,
+        damage: &[Rect],
+    ) -> Result<Scrolled, SoftBufferError> {
+        let state = window_state(self.window.0, self.buffer);
+        let plan = scroll_plan(scroll, self.buffer.width, self.buffer.height, state);
+        let mut rects = damage.to_vec();
+        let in_window = match plan
+            .map(|(area, moved)| scroll_window(self.dc.0, area, moved, scroll.dx, scroll.dy))
+        {
+            Some(Ok(uncovered)) => {
+                rects.extend(uncovered);
+                true
+            }
+            Some(Err(())) | None => {
+                rects.push(scroll.moved);
+                false
+            }
+        };
+        copy_to_window(self.window.0, self.dc.0, self.buffer, &rects)?;
+        self.buffer.presented = true;
+        let copied = crate::util::copied_pixels(&rects, self.buffer.width, self.buffer.height);
+        Ok(if in_window {
+            Scrolled::InWindow { copied }
+        } else {
+            Scrolled::Copied { copied }
+        })
     }
 }
 

@@ -1,8 +1,8 @@
 use super::{Host, Reply, Value, json};
 
 impl Host for crate::PdfCraftApp {
-    fn scroll_frame_cap(&self) -> Option<u32> {
-        self.effects.scroll_fps()
+    fn frame_cap(&self) -> Option<u32> {
+        self.effects.max_fps()
     }
 
     /// Cancel any in-progress pointer gesture in every open view.

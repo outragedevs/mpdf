@@ -205,9 +205,8 @@ be kept, mPDF doesn't restart: the window and its documents stay, and the painte
 
 Effects are reduced as on a software rasterizer, without the notice about a slow adapter, and
 `last_start_software_renderer` is not written, so a later start on a graphics processor doesn't
-begin reduced. Frames stay at 30 a second at most (`PDFCRAFT_MAX_FPS`), and
-`PDFCRAFT_SCROLL_FPS` doesn't apply: a scrolled frame presents only what changed. The painter
-doesn't dither.
+begin reduced. Frames stay at 30 a second at most (`PDFCRAFT_MAX_FPS`), and a scrolled frame
+presents only what changed. The painter doesn't dither.
 
 The diagnostics log says what the machine answered (`remote session: yes|no`, `glass session:
 remote|local|unknown`, `hardware adapter: yes|no|unknown`) and why the painter draws
