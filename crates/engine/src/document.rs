@@ -13,13 +13,6 @@ use crate::{
 #[cfg(test)]
 use crate::{record_link_scan, record_marker_scan};
 
-/// Parsed COS document verified by [`Session::check_save`], held until the matching
-/// [`Session::mark_saved`] consumes it or the document changes.
-pub(crate) struct CheckedSave {
-    pub(crate) reopen_key: Option<String>,
-    pub(crate) cos: pdfcraft_cos::Document,
-}
-
 pub struct Document {
     pub id: DocId,
     pub name: String,
@@ -94,8 +87,6 @@ pub struct Document {
     /// applied redactions left that still hold the removed text. The interface shows it; tools
     /// return it.
     pub edit_notices: Vec<EditNotice>,
-    /// Verified COS parse from the last [`Session::check_save`], reused by [`Session::mark_saved`].
-    pub(crate) checked_save: Mutex<Option<CheckedSave>>,
     /// Weak pointer to incremental bytes produced by [`Session::save_bytes`] at `generation`.
     pub(crate) prepared_save: Mutex<Option<(Weak<Vec<u8>>, u64)>>,
 }
@@ -399,16 +390,6 @@ pub(crate) fn undrawn_notices(prev: &pdfcraft_cos::Document, next: &pdfcraft_cos
 }
 
 impl Document {
-    pub(crate) fn note_checked_save(&self, reopen_key: Option<String>, cos: pdfcraft_cos::Document) {
-        *self.checked_save.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(CheckedSave { reopen_key, cos });
-    }
-
-    pub(crate) fn take_checked_save(&self, bytes: &Arc<Vec<u8>>, reopen_key: Option<&str>) -> Option<pdfcraft_cos::Document> {
-        let mut slot = self.checked_save.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let matches = slot.as_ref().is_some_and(|c| Arc::ptr_eq(c.cos.bytes(), bytes) && c.reopen_key.as_deref() == reopen_key);
-        if matches { slot.take().map(|c| c.cos) } else { None }
-    }
-
     pub(crate) fn note_prepared_save(&self, bytes: &Arc<Vec<u8>>) {
         *self.prepared_save.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some((Arc::downgrade(bytes), self.generation));
     }
@@ -422,7 +403,6 @@ impl Document {
     }
 
     pub(crate) fn clear_save_caches(&self) {
-        *self.checked_save.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         *self.prepared_save.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }
 

@@ -17404,17 +17404,26 @@ fn incremental_ctrl_s_skips_full_reinspection_and_unchanged_keeps_pool() {
     let mut s = Session::new().with_clock(|| 1_700_000_000);
     let id = s.open("save.pdf", None, Arc::new(fixture(2)), None).unwrap();
 
-    // Edit, save incrementally with check_save + mark_saved: must not run a full re-inspection.
+    // Edit, verify and drop without marking saved (simulating a failed disk write): the session
+    // must not retain the candidate buffer or its parsed COS document.
     s.apply(id, Edit::SetInfo { key: "Title".into(), value: "Updated".into() }).unwrap();
+    let aborted = s.save_bytes(id).unwrap();
+    let aborted_weak = Arc::downgrade(&aborted);
+    let verified_aborted = s.verify_save(id, aborted).unwrap();
+    drop(verified_aborted);
+    assert!(aborted_weak.upgrade().is_none(), "dropping VerifiedSave must release the candidate save buffer");
+
+    // Save incrementally with verify_save + mark_verified_saved: must not run a full re-inspection.
     let saved = s.save_bytes(id).unwrap();
-    s.check_save(id, &saved).unwrap();
+    let expected = saved.clone();
+    let verified = s.verify_save(id, saved).unwrap();
     take_full_refreshes();
-    s.mark_saved(id, saved.clone(), Some("save.pdf".into())).unwrap();
+    s.mark_verified_saved(id, verified, Some("save.pdf".into())).unwrap();
     assert_eq!(take_full_refreshes(), 0, "incremental Ctrl+S must skip full re-inspection");
     let doc = s.get(id).unwrap();
     assert!(!doc.dirty);
     assert_eq!(doc.info.title.as_deref(), Some("Updated"));
-    assert_eq!(doc.bytes.as_ref(), saved.as_ref());
+    assert_eq!(doc.bytes.as_ref(), expected.as_ref());
 
     // Render once, then Ctrl+S again with no changes: must keep the existing RenderPool and parser.
     let req = pdfcraft_render::RenderRequest { page: 0, scale: 1.0, ..Default::default() };
@@ -17430,9 +17439,9 @@ fn incremental_ctrl_s_skips_full_reinspection_and_unchanged_keeps_pool() {
     assert_eq!(s.get(id).unwrap().renderer.stats().parser_builds, 1);
 
     let unchanged = s.save_bytes(id).unwrap();
-    s.check_save(id, &unchanged).unwrap();
+    let verified_unchanged = s.verify_save(id, unchanged).unwrap();
     take_full_refreshes();
-    s.mark_saved(id, unchanged, Some("save.pdf".into())).unwrap();
+    s.mark_verified_saved(id, verified_unchanged, Some("save.pdf".into())).unwrap();
     assert_eq!(take_full_refreshes(), 0, "unchanged Ctrl+S must skip full re-inspection");
     assert_eq!(s.get(id).unwrap().renderer.stats().parser_builds, 1, "unchanged Ctrl+S must keep the existing RenderPool");
 }

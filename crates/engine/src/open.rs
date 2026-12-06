@@ -410,7 +410,6 @@ impl Session {
             fonts_stale: false,
             xfa_warnings: Vec::new(),
             edit_notices: Vec::new(),
-            checked_save: Default::default(),
             prepared_save: Default::default(),
         }
     }

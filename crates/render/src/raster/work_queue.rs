@@ -193,6 +193,7 @@ impl WorkQueue {
 
     /// A failed shared parser invalidates its token. Such results are retried by a worker
     /// using the pool's fallback parser, including when failure occurs after enqueueing.
+    #[cfg(test)]
     pub(super) fn send_valid(&self, page: RenderedPage, token: Option<Arc<AtomicBool>>) -> Result<(), ()> {
         self.send_valid_with_tokens(page, token.into_iter().collect())
     }
@@ -263,11 +264,17 @@ impl WorkQueue {
 
     /// Watchdog errors contain no page payload. They must never block the UI thread behind
     /// a full result buffer; evict/retry one completed request if necessary.
-    pub(super) fn abandon(&self, page: RenderedPage) {
+    pub(super) fn abandon(&self, page: RenderedPage, tokens: Vec<Arc<AtomicBool>>) {
         let mut state = lock(&self.state);
         let req = page.request;
         state.active.remove(&Key::from(req));
         if state.closed || !state.desired.contains_key(&Key::from(req)) {
+            return;
+        }
+        if !valid(&tokens) {
+            state.retry(req);
+            drop(state);
+            self.changed.notify_all();
             return;
         }
         let bytes = result_bytes(&page);
@@ -278,7 +285,7 @@ impl WorkQueue {
             }
         }
         state.bytes = state.bytes.saturating_add(bytes);
-        state.results.push_front(Completed { page, bytes, valid: Vec::new() });
+        state.results.push_front(Completed { page, bytes, valid: tokens });
         drop(state);
         self.changed.notify_all();
     }
@@ -482,7 +489,7 @@ mod tests {
         q.replace(vec![visible, text, stuck]);
         let mut error = page(stuck, 0);
         error.error = Some("watchdog".into());
-        q.abandon(error);
+        q.abandon(error, Vec::new());
         assert_eq!(recv.try_recv().unwrap().request, stuck);
         assert_eq!(q.pop(), Some(visible));
         assert_eq!(q.pop(), Some(text));

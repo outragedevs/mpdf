@@ -246,20 +246,20 @@ impl PdfCraftApp {
             return false;
         };
         let bytes = if full { self.session.save_full_bytes(id) } else { self.session.save_bytes(id) };
-        let bytes = match bytes.and_then(|b| self.session.check_save(id, &b).map(|()| b)) {
-            Ok(b) => b,
+        let verified = match bytes.and_then(|b| self.session.verify_save(id, b)) {
+            Ok(v) => v,
             Err(e) => {
                 self.notify_fmt("Couldn't save {name}: {e}", &[("name", &name), ("e", &e.to_string())]);
                 return false;
             }
         };
-        if let Err(e) = write_atomically(dest, &bytes) {
+        if let Err(e) = write_atomically(dest, verified.as_bytes()) {
             self.notify_fmt("Couldn't save {name}: {e}", &[("name", dest), ("e", &e.to_string())]);
             return false;
         }
         // Our own write is not a change on disk to reload (#431).
         self.watch.known_now(id, dest);
-        match self.session.mark_saved(id, bytes, Some(dest.to_string())) {
+        match self.session.mark_verified_saved(id, verified, Some(dest.to_string())) {
             Ok(()) => {
                 self.forget_recovery(id);
                 self.placed_signatures.remove(&id);

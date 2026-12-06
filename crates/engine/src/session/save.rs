@@ -3,6 +3,29 @@ use super::{
     display_bytes, display_config, guard, info_fields, render_threads, signatures_of, writable, write_full, write_incremental, xfa_sync_datasets,
 };
 
+/// Candidate save bytes verified by [`Session::verify_save`], carrying the parsed COS document
+/// so [`Session::mark_verified_saved`] reuses it without reopening the PDF a second time.
+/// Dropping this handle (for instance if writing to disk fails) immediately releases the parsed
+/// document and buffer.
+pub struct VerifiedSave {
+    doc: DocId,
+    bytes: Arc<Vec<u8>>,
+    reopen_key: Option<String>,
+    cos: Option<pdfcraft_cos::Document>,
+}
+
+impl VerifiedSave {
+    /// The verified PDF bytes to write to disk.
+    pub fn bytes(&self) -> &Arc<Vec<u8>> {
+        &self.bytes
+    }
+
+    /// The verified PDF bytes as a slice.
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
 impl Session {
     /// The bytes to write for Save: an incremental update of the file as opened/last saved,
     /// with `/ModDate` stamped. Call `mark_saved` after writing them successfully.
@@ -58,25 +81,54 @@ impl Session {
     }
 
     /// Check that `bytes`, from [`Self::save_bytes`] or [`Self::save_full_bytes`], reopen as this
-    /// document before they are written (#1698): [`Self::mark_saved`] only finds out after the
-    /// file has been replaced. Same error as `mark_saved`.
-    pub fn check_save(&self, id: DocId, bytes: &Arc<Vec<u8>>) -> Result<(), EditError> {
+    /// document before they are written (#1698), returning a [`VerifiedSave`] whose parsed COS
+    /// document [`Self::mark_verified_saved`] can reuse. Dropping the handle releases the buffer
+    /// immediately if the disk write fails.
+    pub fn verify_save(&self, id: DocId, bytes: Arc<Vec<u8>>) -> Result<VerifiedSave, EditError> {
         let doc = self.get(id).ok_or(EditError::NoDocument)?;
-        let Some(editor) = doc.editor.as_ref() else { return Ok(()) };
+        let Some(editor) = doc.editor.as_ref() else {
+            return Ok(VerifiedSave { doc: id, bytes, reopen_key: None, cos: None });
+        };
         let cos =
             pdfcraft_cos::Document::open_with_password(bytes.clone(), editor.keys.reopen.as_deref()).map_err(|e| EditError::Reopen(e.to_string()))?;
         pdfcraft_render::check_pages(bytes.clone(), doc.password.as_deref(), doc.info.pages.len()).map_err(|e| EditError::Reopen(e.to_string()))?;
-        doc.note_checked_save(editor.keys.reopen.clone(), cos);
-        Ok(())
+        Ok(VerifiedSave { doc: id, bytes, reopen_key: editor.keys.reopen.clone(), cos: Some(cos) })
+    }
+
+    /// Check that `bytes`, from [`Self::save_bytes`] or [`Self::save_full_bytes`], reopen as this
+    /// document before they are written (#1698): [`Self::mark_saved`] only finds out after the
+    /// file has been replaced. Same error as `mark_saved`.
+    pub fn check_save(&self, id: DocId, bytes: &Arc<Vec<u8>>) -> Result<(), EditError> {
+        self.verify_save(id, bytes.clone()).map(drop)
+    }
+
+    /// Record a successful save of `verified` (from [`Self::verify_save`]) to `path`, reusing its
+    /// verified COS document without reopening the saved bytes.
+    pub fn mark_verified_saved(&mut self, id: DocId, verified: VerifiedSave, path: Option<String>) -> Result<(), EditError> {
+        let VerifiedSave { doc: verified_doc, bytes, reopen_key, cos } = verified;
+        let checked = (verified_doc == id).then_some(cos).flatten().map(|cos| (reopen_key, cos));
+        self.mark_saved_with(id, bytes, checked, path)
     }
 
     /// Record a successful save of `bytes` (to `path`, if any): rebase editing on the saved file
     /// so the next save appends only newer edits. Undo history is kept.
     pub fn mark_saved(&mut self, id: DocId, bytes: Arc<Vec<u8>>, path: Option<String>) -> Result<(), EditError> {
+        self.mark_saved_with(id, bytes, None, path)
+    }
+
+    fn mark_saved_with(
+        &mut self,
+        id: DocId,
+        bytes: Arc<Vec<u8>>,
+        checked: Option<(Option<String>, pdfcraft_cos::Document)>,
+        path: Option<String>,
+    ) -> Result<(), EditError> {
         let doc = self.doc_mut(id)?;
         let from_save_bytes = doc.take_prepared_save(&bytes);
-        let checked_reopen_key = doc.editor.as_ref().and_then(|e| e.keys.reopen.clone());
-        let checked_cos = doc.take_checked_save(&bytes, checked_reopen_key.as_deref());
+        let checked_cos = checked.and_then(|(reopen_key, cos)| {
+            let matches = doc.editor.as_ref().is_some_and(|e| e.keys.reopen == reopen_key) && Arc::ptr_eq(cos.bytes(), &bytes);
+            matches.then_some(cos)
+        });
         doc.clear_save_caches();
         let mut renumbered = false;
         let mut fast_unchanged = false;
@@ -150,6 +202,11 @@ impl Session {
             // the same object graph: update `/Info`, file size, display bytes and release the old
             // working buffer without re-inspecting the entire PDF.
             let bytes = editor.saved.clone();
+            // Drop obsolete working/display buffers and worker pool before constructing the new
+            // display copy, matching `Session::release_working` so peak memory does not double.
+            doc.renderer = RenderPool::new_inline(Arc::new(Vec::new()), doc.config.clone());
+            doc.display = bytes.clone();
+            doc.bytes = bytes.clone();
             for (field, value) in info_fields(&mut doc.info, &editor.cos) {
                 *field = value;
             }
@@ -157,7 +214,6 @@ impl Session {
             doc.info.file_size = bytes.len();
             doc.display = display_bytes(Some(editor), &bytes, &mut [], &doc.captions);
             doc.renderer = RenderPool::new(doc.display.clone(), render_threads(), display_config(&doc.config));
-            doc.bytes = bytes;
             return Ok(());
         }
         let refreshed = if renumbered { Self::refresh_renumbered(doc) } else { Self::refresh(doc) };

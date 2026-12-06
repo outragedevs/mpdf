@@ -25,6 +25,8 @@ pub(super) struct Busy {
     stage: BusyStage,
     pub(super) cancelled: Arc<AtomicBool>,
     valid: Arc<AtomicBool>,
+    config_valid: Arc<AtomicBool>,
+    parser_valid: Option<Arc<AtomicBool>>,
 }
 
 #[cfg(test)]
@@ -131,9 +133,10 @@ impl Shared {
     }
 }
 
-fn set_busy_stage(shared: &Shared, id: usize, stage: BusyStage) -> bool {
+fn set_busy_stage(shared: &Shared, id: usize, stage: BusyStage, parser_valid: Option<Arc<AtomicBool>>) -> bool {
     let mut slots = lock(&shared.busy);
     let Some(Some(busy)) = slots.get_mut(id) else { return false };
+    busy.parser_valid = parser_valid;
     if busy.stage != stage {
         busy.stage = stage;
         busy.since = std::time::Instant::now();
@@ -160,74 +163,87 @@ pub(super) enum ParserState {
     Failed,
 }
 
-pub(super) struct PoolParser {
-    pub(super) state: Mutex<ParserState>,
-    ready: std::sync::Condvar,
+pub(super) struct ParserInner {
+    pub(super) state: ParserState,
+    generation: u64,
     pub(super) valid: Arc<AtomicBool>,
 }
 
-impl Default for PoolParser {
+impl Default for ParserInner {
     fn default() -> Self {
-        Self { state: Mutex::default(), ready: std::sync::Condvar::new(), valid: Arc::new(AtomicBool::new(true)) }
+        Self { state: ParserState::Empty, generation: 0, valid: Arc::new(AtomicBool::new(true)) }
     }
 }
 
+#[derive(Default)]
+pub(super) struct PoolParser {
+    pub(super) inner: Mutex<ParserInner>,
+    ready: std::sync::Condvar,
+}
+
 impl PoolParser {
-    /// `None` means use a private parser. `Some(None)` is a terminal parse failure.
-    pub(super) fn acquire(&self, load: impl FnOnce() -> Option<Pdf>, cancelled: impl Fn() -> bool) -> Option<Option<Arc<Pdf>>> {
-        let mut state = lock(&self.state);
-        loop {
+    /// `None` means use a private parser. `Some((None, valid))` is a terminal parse failure or a
+    /// cancelled/superseded generation (when `valid` is `false`).
+    pub(super) fn acquire(&self, load: impl FnOnce() -> Option<Pdf>, cancelled: impl Fn() -> bool) -> Option<(Option<Arc<Pdf>>, Arc<AtomicBool>)> {
+        let mut inner = lock(&self.inner);
+        let (generation, valid) = loop {
             if cancelled() {
-                return Some(None);
+                return Some((None, inner.valid.clone()));
             }
-            match &*state {
-                ParserState::Ready(pdf) => return Some(pdf.clone()),
+            match &inner.state {
+                ParserState::Ready(pdf) => return Some((pdf.clone(), inner.valid.clone())),
                 ParserState::Private => return None,
-                ParserState::Failed => return Some(None),
+                ParserState::Failed => return Some((None, inner.valid.clone())),
                 ParserState::Loading { .. } => {
                     // Drop never joins a parser. A waiting worker must still notice
                     // its pool's disconnected wake channel while another thread is
                     // stuck in initialization and cannot signal this condition.
-                    state = self.ready.wait_timeout(state, std::time::Duration::from_millis(50)).unwrap_or_else(std::sync::PoisonError::into_inner).0;
+                    inner = self.ready.wait_timeout(inner, std::time::Duration::from_millis(50)).unwrap_or_else(std::sync::PoisonError::into_inner).0;
                 }
                 ParserState::Empty | ParserState::Parked => {
-                    *state = ParserState::Loading { release_after: false };
-                    break;
+                    inner.state = ParserState::Loading { release_after: false };
+                    break (inner.generation, inner.valid.clone());
                 }
             }
-        }
-        drop(state);
+        };
+        drop(inner);
         // Parsing cannot hold the lifecycle mutex: watchdog/drop must remain nonblocking.
         // Even a panic in initialization publishes one terminal failure and wakes waiters.
         let pdf = catch_unwind(AssertUnwindSafe(load)).ok().flatten().map(Arc::new);
-        let mut state = lock(&self.state);
-        let result = match &*state {
-            ParserState::Loading { release_after: false } => {
-                *state = ParserState::Ready(pdf.clone());
-                Some(pdf)
+        let mut inner = lock(&self.inner);
+        let result = if inner.generation != generation {
+            // Password changed while parsing: leave the newer generation's state untouched.
+            Some((None, valid))
+        } else {
+            match &inner.state {
+                ParserState::Loading { release_after: false } => {
+                    inner.state = ParserState::Ready(pdf.clone());
+                    Some((pdf, valid))
+                }
+                ParserState::Loading { release_after: true } => {
+                    inner.state = ParserState::Empty;
+                    Some((None, valid))
+                }
+                ParserState::Private => None,
+                _ => Some((None, valid)), // the watchdog retired initialization while it ran
             }
-            ParserState::Loading { release_after: true } => {
-                *state = ParserState::Empty;
-                Some(None)
-            }
-            ParserState::Private => None,
-            _ => Some(None), // the watchdog retired initialization while it ran
         };
         self.ready.notify_all();
         result
     }
 
+    #[cfg(test)]
     pub(super) fn abandon(&self) {
-        self.retire();
+        self.retire_if_current(None);
     }
 
     /// Release a cached shared `Pdf` while the pool is parked so background tabs drop parser
     /// memory; if parsing is currently in flight, mark it to drop once it finishes so a parked
     /// pool never pins the parsed document indefinitely.
     pub(super) fn park_release(&self) {
-        let mut state = lock(&self.state);
-        match &mut *state {
-            ParserState::Ready(_) => *state = ParserState::Parked,
+        let mut inner = lock(&self.inner);
+        match &mut inner.state {
+            ParserState::Ready(_) => inner.state = ParserState::Parked,
             ParserState::Loading { release_after } => *release_after = true,
             ParserState::Empty | ParserState::Parked | ParserState::Private | ParserState::Failed => {}
         }
@@ -235,28 +251,36 @@ impl PoolParser {
 
     /// Cancel any deferred parser release when the pool wakes before in-flight parsing finishes.
     pub(super) fn unpark(&self) {
-        let mut state = lock(&self.state);
-        if let ParserState::Loading { release_after } = &mut *state {
+        let mut inner = lock(&self.inner);
+        if let ParserState::Loading { release_after } = &mut inner.state {
             *release_after = false;
         }
     }
 
     /// Reset parser state when the password changes so subsequent renders re-decrypt with the new
-    /// credentials.
+    /// credentials, invalidating the previous generation's token and issuing a fresh valid token.
     pub(super) fn reset_for_password(&self) {
-        let mut state = lock(&self.state);
-        self.valid.store(false, Ordering::Release);
-        *state = ParserState::Empty;
+        let mut inner = lock(&self.inner);
+        inner.valid.store(false, Ordering::Release);
+        inner.generation = inner.generation.wrapping_add(1);
+        inner.valid = Arc::new(AtomicBool::new(true));
+        inner.state = ParserState::Empty;
         self.ready.notify_all();
     }
 
     /// After a shared render failed or timed out: later work parses privately, per worker
     /// (for the rest of the pool's life: the old one-parser-per-worker memory use). A parser
-    /// that never became ready stays failed.
-    fn retire(&self) {
-        let mut state = lock(&self.state);
-        self.valid.store(false, Ordering::Release);
-        *state = match &*state {
+    /// that never became ready stays failed. When `expected_valid` is `Some`, skips retirement if
+    /// a newer password generation has already replaced the parser.
+    fn retire_if_current(&self, expected_valid: Option<&Arc<AtomicBool>>) {
+        let mut inner = lock(&self.inner);
+        if let Some(expected) = expected_valid
+            && !Arc::ptr_eq(&inner.valid, expected)
+        {
+            return;
+        }
+        inner.valid.store(false, Ordering::Release);
+        inner.state = match &inner.state {
             ParserState::Loading { .. } | ParserState::Empty | ParserState::Failed => ParserState::Failed,
             _ => ParserState::Private,
         };
@@ -673,30 +697,44 @@ impl RenderPool {
         }
         for busy in gave_up {
             let req = busy.request;
-            self.shared.parser.retire();
-            if busy.stage == BusyStage::SharedRender {
-                // The shared cold-decode gate can make a healthy page wait
-                // behind another page. Only its private retry can attribute
-                // the timeout to this page; do not blacklist it here.
-                self.shared.queue.retry(req);
+            let config_current = busy.config_valid.load(Ordering::Acquire);
+            if config_current {
+                self.shared.parser.retire_if_current(busy.parser_valid.as_ref());
+                if busy.stage == BusyStage::SharedRender {
+                    // The shared cold-decode gate can make a healthy page wait
+                    // behind another page. Only its private retry can attribute
+                    // the timeout to this page; do not blacklist it here.
+                    self.shared.queue.retry(req);
+                } else {
+                    lock(&self.shared.stuck).insert(req.into());
+                    let what = if req.kind == RequestKind::Text { "text extraction for page" } else { "page" };
+                    let error = format!(
+                        "{what} {} took longer than {:.0} s and was skipped; the page may be damaged or extremely complex",
+                        req.page + 1,
+                        self.stuck_after.as_secs_f32().max(1.0)
+                    );
+                    self.shared.queue.abandon(
+                        RenderedPage {
+                            request: req,
+                            width: 0,
+                            height: 0,
+                            rgba: Pixels::default(),
+                            error: Some(error),
+                            text: None,
+                            warnings: Vec::new(),
+                            millis: 0,
+                        },
+                        vec![busy.config_valid],
+                    );
+                }
             } else {
-                lock(&self.shared.stuck).insert(req.into());
-                let what = if req.kind == RequestKind::Text { "text extraction for page" } else { "page" };
-                let error = format!(
-                    "{what} {} took longer than {:.0} s and was skipped; the page may be damaged or extremely complex",
-                    req.page + 1,
-                    self.stuck_after.as_secs_f32().max(1.0)
-                );
-                self.shared.queue.abandon(RenderedPage {
-                    request: req,
-                    width: 0,
-                    height: 0,
-                    rgba: Pixels::default(),
-                    error: Some(error),
-                    text: None,
-                    warnings: Vec::new(),
-                    millis: 0,
-                });
+                // This render belonged to an older configuration: retire its stuck worker thread,
+                // retire the shared parser only if still on the same generation, and retry `req`
+                // under the new configuration without blacklisting or reporting a stale error.
+                if let Some(pv) = &busy.parser_valid {
+                    self.shared.parser.retire_if_current(Some(pv));
+                }
+                self.shared.queue.retry(req);
             }
             let mut left = lock(&self.replacements_left);
             if *left > 0 && self.spawn_worker() {
@@ -771,7 +809,16 @@ pub(super) fn worker_settings(config: &RenderConfig, stop: &Arc<std::sync::atomi
     InterpreterSettings { cancelled: Some(stop.clone()), ..config.settings() }
 }
 
+struct WorkerEpoch<'a> {
+    pdf: Option<Arc<Pdf>>,
+    cache: RenderCache<'a>,
+    text_cache: InterpreterCache<'a>,
+    parser_valid: Option<Arc<AtomicBool>>,
+    password: Option<Arc<str>>,
+}
+
 /// Load or acquire the parsed `Pdf` and fresh caches for one worker epoch.
+#[allow(clippy::too_many_arguments)]
 fn acquire_worker_pdf<'a>(
     id: usize,
     bytes: &Arc<Vec<u8>>,
@@ -779,13 +826,15 @@ fn acquire_worker_pdf<'a>(
     shared: &Shared,
     wake: &Receiver<()>,
     request_cancelled: &AtomicBool,
+    config_valid: &AtomicBool,
     stop: &AtomicBool,
-) -> (Option<Arc<Pdf>>, RenderCache<'a>, InterpreterCache<'a>, bool, Option<Arc<str>>) {
+) -> WorkerEpoch<'a> {
     let load = || {
         #[cfg(test)]
         {
             shared.parses.fetch_add(1, Ordering::Relaxed);
-            if let Some(gate) = lock(&shared.parse_gate).clone() {
+            let gate = lock(&shared.parse_gate).clone();
+            if let Some(gate) = gate {
                 gate.entered.wait();
                 gate.release.wait();
             }
@@ -799,21 +848,25 @@ fn acquire_worker_pdf<'a>(
     };
     match shared.parser.acquire(load, || {
         request_cancelled.load(Ordering::Acquire)
+            || !config_valid.load(Ordering::Acquire)
             || stop.load(Ordering::Acquire)
             || matches!(wake.try_recv(), Err(std::sync::mpsc::TryRecvError::Disconnected))
     }) {
-        Some(pdf) => {
-            let shared_generation = pdf.is_some();
-            (pdf, RenderCache::new(), InterpreterCache::new(), shared_generation, password)
+        Some((pdf, parser_valid)) => {
+            let token = pdf.is_some().then_some(parser_valid.clone()).or_else(|| (!parser_valid.load(Ordering::Acquire)).then_some(parser_valid));
+            WorkerEpoch { pdf, cache: RenderCache::new(), text_cache: InterpreterCache::new(), parser_valid: token, password }
         }
         None => {
-            let pdf = if !request_cancelled.load(Ordering::Acquire) && !stop.load(Ordering::Acquire) && set_busy_stage(shared, id, BusyStage::Parsing)
+            let pdf = if !request_cancelled.load(Ordering::Acquire)
+                && config_valid.load(Ordering::Acquire)
+                && !stop.load(Ordering::Acquire)
+                && set_busy_stage(shared, id, BusyStage::Parsing, None)
             {
                 load().map(Arc::new)
             } else {
                 None
             };
-            (pdf, RenderCache::new(), InterpreterCache::new(), false, password)
+            WorkerEpoch { pdf, cache: RenderCache::new(), text_cache: InterpreterCache::new(), parser_valid: None, password }
         }
     }
 }
@@ -831,9 +884,9 @@ pub(super) fn worker(
     // epoch change/panic before publishing an error or taking another request.
     loop {
         let reset_result = {
-            let parsed = std::cell::OnceCell::new();
+            let parsed: std::cell::OnceCell<WorkerEpoch<'_>> = std::cell::OnceCell::new();
             loop {
-                if parsed.get().is_some_and(|(_, _, _, shared_generation, _)| *shared_generation) && !shared.parser.valid.load(Ordering::Acquire) {
+                if parsed.get().is_some_and(|e| e.parser_valid.as_ref().is_some_and(|v| !v.load(Ordering::Acquire))) {
                     break None;
                 }
                 let next = shared.queue.pop();
@@ -850,7 +903,7 @@ pub(super) fn worker(
                     let state = lock(&shared.config);
                     (state.config.clone(), state.valid.clone())
                 };
-                if parsed.get().is_some_and(|(_, _, _, _, pw)| *pw != config.password) {
+                if parsed.get().is_some_and(|e| e.password != config.password) {
                     shared.queue.retry(req);
                     break None;
                 }
@@ -873,19 +926,16 @@ pub(super) fn worker(
                         warnings: Vec::new(),
                         millis: 0,
                     };
-                    if out.send_valid(page, None).is_err() {
+                    if out.send_valid_with_tokens(page, vec![config_valid]).is_err() {
                         return;
                     }
                     continue;
                 }
                 let start = Stopwatch::start();
                 shared.stats.record_request(req);
-                let stage = parsed.get().map_or(
-                    BusyStage::Parsing,
-                    |(_, _, _, shared_generation, _)| {
-                        if *shared_generation { BusyStage::SharedRender } else { BusyStage::Private }
-                    },
-                );
+                let (stage, initial_parser_valid) = parsed.get().map_or((BusyStage::Parsing, None), |e| {
+                    if e.parser_valid.is_some() { (BusyStage::SharedRender, e.parser_valid.clone()) } else { (BusyStage::Private, None) }
+                });
                 {
                     let mut busy = lock(&shared.busy);
                     if stop.load(Ordering::Acquire) {
@@ -900,6 +950,8 @@ pub(super) fn worker(
                             stage,
                             cancelled: request_cancelled.clone(),
                             valid: request_valid.clone(),
+                            config_valid: config_valid.clone(),
+                            parser_valid: initial_parser_valid,
                         });
                     }
                 }
@@ -913,10 +965,11 @@ pub(super) fn worker(
                 lock(&shared.parser_stage_entries).push(req);
                 // A request cancelled while it waited for the parser must not leave its abort
                 // behind as this worker's parse: every later request would then fail as unparsable.
-                let aborted = || request_cancelled.load(Ordering::Acquire) || stop.load(Ordering::Acquire);
+                let aborted = || request_cancelled.load(Ordering::Acquire) || !config_valid.load(Ordering::Acquire) || stop.load(Ordering::Acquire);
                 if parsed.get().is_none() {
-                    let init = acquire_worker_pdf(id, &bytes, config.password.clone(), &shared, &wake, &request_cancelled, &stop);
-                    if aborted() {
+                    let init = acquire_worker_pdf(id, &bytes, config.password.clone(), &shared, &wake, &request_cancelled, &config_valid, &stop);
+                    let stale_gen = init.parser_valid.as_ref().is_some_and(|v| !v.load(Ordering::Acquire));
+                    if aborted() || stale_gen {
                         if lock(&shared.busy).get_mut(id).is_none_or(|slot| slot.take().is_none()) {
                             return;
                         }
@@ -927,17 +980,18 @@ pub(super) fn worker(
                     let _ = parsed.set(init);
                 }
                 // Set just above when it was empty.
-                let Some((pdf, cache, text_cache, shared_generation, _)) = parsed.get() else {
+                let Some(WorkerEpoch { pdf, cache, text_cache, parser_valid, .. }) = parsed.get() else {
                     if lock(&shared.busy).get_mut(id).is_none_or(|slot| slot.take().is_none()) {
                         return;
                     }
                     continue;
                 };
+                let shared_generation = parser_valid.is_some();
                 // Acquisition may have waited or parsed privately after shared
                 // fallback. Retire before any render work if the watchdog gave
                 // this request to a replacement while initialization ran.
-                let stage = if *shared_generation { BusyStage::SharedRender } else { BusyStage::Private };
-                if !set_busy_stage(&shared, id, stage) {
+                let stage = if shared_generation { BusyStage::SharedRender } else { BusyStage::Private };
+                if !set_busy_stage(&shared, id, stage, parser_valid.clone()) {
                     return;
                 }
                 if shared.queue.cancel_obsolete(req) {
@@ -946,20 +1000,22 @@ pub(super) fn worker(
                     }
                     continue;
                 }
-                if *shared_generation && !shared.parser.valid.load(Ordering::Acquire) {
+                if let Some(pv) = parser_valid
+                    && !pv.load(Ordering::Acquire)
+                {
                     if lock(&shared.busy).get_mut(id).is_none_or(|slot| slot.take().is_none()) {
                         return;
                     }
                     break Some((
                         finish(req, start, Err(("the shared parser was retired".into(), false)), Vec::new()),
-                        vec![request_valid, shared.parser.valid.clone()],
+                        vec![request_valid, config_valid, pv.clone()],
                     ));
                 }
                 #[cfg(test)]
                 {
                     shared.render_started.fetch_add(1, Ordering::Relaxed);
                     let shared_delay = *lock(&shared.shared_render_delay);
-                    if *shared_generation && let Some(delay) = shared_delay {
+                    if shared_generation && let Some(delay) = shared_delay {
                         std::thread::sleep(delay);
                     }
                     // Copy out first: a guard held in the `if let` would block the other workers.
@@ -978,7 +1034,7 @@ pub(super) fn worker(
                     .iter()
                     .find(|gate| {
                         gate.page == req.page
-                            && gate.shared_generation == *shared_generation
+                            && gate.shared_generation == shared_generation
                             && gate.claimed.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_ok()
                     })
                     .cloned();
@@ -1008,8 +1064,8 @@ pub(super) fn worker(
                 // and race a fresh `Loading` generation against this worker's `abandon()`.
                 let abandoned = {
                     let mut slots = lock(&shared.busy);
-                    if panicked && slots.get(id).is_some_and(Option::is_some) {
-                        shared.parser.abandon();
+                    if panicked && config_valid.load(Ordering::Acquire) && slots.get(id).is_some_and(Option::is_some) {
+                        shared.parser.retire_if_current(parser_valid.as_ref());
                     }
                     slots.get_mut(id).is_none_or(|slot| slot.take().is_none())
                 };
@@ -1027,11 +1083,11 @@ pub(super) fn worker(
                     break Some((finish(req, start, r, request_warnings), vec![request_valid, config_valid]));
                 }
                 let mut valid = vec![request_valid, config_valid];
-                if *shared_generation {
-                    valid.push(shared.parser.valid.clone());
-                }
-                if *shared_generation && !shared.parser.valid.load(Ordering::Acquire) {
-                    break Some((finish(req, start, r, request_warnings), valid));
+                if let Some(pv) = parser_valid {
+                    valid.push(pv.clone());
+                    if !pv.load(Ordering::Acquire) {
+                        break Some((finish(req, start, r, request_warnings), valid));
+                    }
                 }
                 if out.send_valid_with_tokens(finish(req, start, r, request_warnings), valid).is_err() {
                     return;
