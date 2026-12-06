@@ -724,6 +724,9 @@ pub struct PdfCraftApp {
     pub field_table_draft: Option<field_table_ui::FieldTableDraft>,
     /// Prepare a form ▸ Preview: fill the form instead of editing its fields.
     pub form_preview: bool,
+    /// Background writer for periodic recovery snapshots (declared before `recovery` so its
+    /// worker joins before `recovery`'s instance lock is dropped).
+    autosave_writer: recovery::AutosaveWriter,
     /// Where autosaves go (`None`: autosave off, e.g. in tests).
     pub recovery: Option<RecoveryStore>,
     /// Entries left by a previous session, offered in the Recovery dialog.
