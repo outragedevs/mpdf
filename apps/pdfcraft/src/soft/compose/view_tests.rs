@@ -536,7 +536,7 @@ fn format_spent(name: &str, s: &Spent) -> String {
 }
 
 /// Times zooming 100 % → deep tiled zoom (~1000 %) → back to 100 % in a maximised 2560×1377
-/// Klassisch window. Run with
+/// Klassisch window at 30 fps (the Remote Desktop cadence). Run with
 /// `cargo test --release -p pdfcraft zoom_bench -- --ignored --nocapture`.
 #[test]
 #[ignore = "a benchmark: run it in release with --ignored --nocapture"]
@@ -554,16 +554,32 @@ fn zoom_bench() {
         std::thread::sleep(std::time::Duration::from_millis(20));
         zoom_frames.push(view.timed_shifting(Vec::new()));
     }
-    let final_zoom = view.harness.state().views[0].zoom;
+    // Drain any remaining wheel-zoom easing before checking the settled scale.
+    let mut final_zoom = view.harness.state().views[0].zoom;
+    for _ in 0..15 {
+        view.timed_shifting(Vec::new());
+        let next = view.harness.state().views[0].zoom;
+        if (next - final_zoom).abs() < 1e-4 {
+            final_zoom = next;
+            break;
+        }
+        final_zoom = next;
+    }
     assert!(peak_zoom > 5.0 && peak_zoom < 20.0, "peak zoom {peak_zoom} should cross into tiled zoom without hitting the 64x cap");
     assert!((final_zoom - 1.0).abs() < 0.05, "final zoom {final_zoom} should return near 100 %");
-    eprintln!("zoom_bench 2560x1377 Klassisch ({} frames, peak {:.0}%, final {:.0}%)", zoom_frames.len(), peak_zoom * 100.0, final_zoom * 100.0);
+    eprintln!(
+        "zoom_bench 2560x1377 Klassisch 30 fps ({} frames, peak {:.0}%, final {:.0}%)",
+        zoom_frames.len(),
+        peak_zoom * 100.0,
+        final_zoom * 100.0
+    );
     eprintln!("{}", format_spent("zoom p50", &percentile(&zoom_frames, 50)));
     eprintln!("{}", format_spent("zoom p95", &percentile(&zoom_frames, 95)));
 }
 
-/// Times Klassisch with the left Pages panel open on a 200-page document at 2560×1377:
-/// 5/s scrolling, pointer hover over the page, and alternating top-toolbar / left-panel hover.
+/// Times Klassisch with the left Pages panel open on a 200-page document at 2560×1377 and 30 fps
+/// (the Remote Desktop cadence: one notch every 6 frames = 5/s): scrolling, pointer hover over
+/// the page, and alternating top-toolbar / left-panel hover.
 /// Run with `cargo test --release -p pdfcraft classic_bench -- --ignored --nocapture`.
 #[test]
 #[ignore = "a benchmark: run it in release with --ignored --nocapture"]
@@ -592,7 +608,7 @@ fn classic_bench() {
     let bottom_left = egui::pos2(120.0, 1300.0);
     let opposite_hover: Vec<Spent> =
         (0..40).map(|i| view.timed_shifting(vec![egui::Event::PointerMoved(if i % 2 == 0 { top_btn } else { bottom_left })])).collect();
-    eprintln!("classic_bench 2560x1377 Klassisch 200 pages ({} scroll, {} quiet)", scroll.len(), quiet.len());
+    eprintln!("classic_bench 2560x1377 Klassisch 30 fps 200 pages ({} scroll, {} quiet)", scroll.len(), quiet.len());
     eprintln!("{}", format_spent("scroll 5/s p50", &percentile(&scroll, 50)));
     eprintln!("{}", format_spent("scroll 5/s p95", &percentile(&scroll, 95)));
     eprintln!("{}", format_spent("quiet p50", &percentile(&quiet, 50)));
