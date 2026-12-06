@@ -23,7 +23,7 @@ use work_queue::{ResultReceiver, WorkQueue};
 
 use craft_pdf::interpret::font::{FontData, FontQuery};
 use craft_pdf::interpret::hayro_cmap::CidFamily;
-use craft_pdf::interpret::{ExtendedWarning, InterpreterSettings, InterpreterWarning};
+use craft_pdf::interpret::{ExtendedWarning, InterpreterCache, InterpreterSettings, InterpreterWarning};
 use craft_pdf::raster::{self as shared_raster, Options as RasterOptions, RenderCache};
 use craft_pdf::syntax::Pdf;
 #[cfg(test)]
@@ -342,6 +342,7 @@ type Output = (u32, u32, Pixels, Option<Arc<crate::text::PageText>>);
 fn render_page<'a>(
     pdf: &'a Pdf,
     cache: &RenderCache<'a>,
+    text_cache: &InterpreterCache<'a>,
     settings: &InterpreterSettings,
     config: &RenderConfig,
     req: RenderRequest,
@@ -351,18 +352,20 @@ fn render_page<'a>(
     // fresh cache is essential: nothing drawn with the viewer's layers is reused.
     let print_settings;
     let print_cache;
+    let print_text_cache;
     let print = req.tag & PRINT_TAG != 0;
     let print_layers = config.print_layers.as_ref().filter(|_| print);
-    let (settings, cache) = if let Some(print_layers) = print_layers {
+    let (settings, cache, text_cache) = if let Some(print_layers) = print_layers {
         print_settings = InterpreterSettings { ocg_overrides: print_layers.clone(), ..settings.clone() };
         print_cache = RenderCache::new();
-        (&print_settings, &print_cache)
+        print_text_cache = InterpreterCache::new();
+        (&print_settings, &print_cache, &print_text_cache)
     } else {
-        (settings, cache)
+        (settings, cache, text_cache)
     };
     let reading = request_reading(config, &req);
     if req.kind == RequestKind::Text {
-        return match catch_unwind(AssertUnwindSafe(|| crate::text::extract_page(pdf, req.page, settings))) {
+        return match catch_unwind(AssertUnwindSafe(|| crate::text::extract_page_with_cache(pdf, req.page, settings, text_cache))) {
             Ok(Some(t)) => Ok((0, 0, Pixels::default(), Some(Arc::new(t)))),
             Ok(None) => Err((format!("page {} does not exist", req.page.saturating_add(1)), false)),
             Err(panic) => Err((format!("text extraction crashed on page {}: {}", req.page.saturating_add(1), panic_message(&panic)), true)),
@@ -522,41 +525,130 @@ impl PageRenderer {
         self.stats
     }
 
+    /// Run multiple renders or filtered-text extractions sharing one `RenderCache` and one
+    /// text `InterpreterCache` over this renderer's parsed document. Any backend panic discards
+    /// the caches immediately and rebuilds the parser when the closure returns.
+    pub fn with_cache<T>(&mut self, f: impl FnOnce(&mut CachedRenderer<'_>) -> T) -> T {
+        let mut panicked = false;
+        let out = {
+            let mut session = CachedRenderer {
+                bytes: &self.bytes,
+                pdf: self.pdf.as_ref(),
+                config: &self.config,
+                settings: &self.settings,
+                stats: &mut self.stats,
+                cache: RenderCache::new(),
+                text_cache: InterpreterCache::new(),
+                panicked: &mut panicked,
+            };
+            f(&mut session)
+        };
+        if panicked {
+            self.pdf = parse(&self.bytes, self.config.password.as_deref());
+            self.stats.parser_builds += 1;
+        }
+        out
+    }
+
     /// Extract one page for statistics, with semantic exclusions. Never rasterizes or panics.
     pub fn filtered_text(&mut self, page: usize, filter: crate::text::TextFilter) -> Result<crate::PageText, String> {
-        let pdf = self.pdf.as_ref().ok_or("the document could not be parsed")?;
-        self.stats.text_interpretations = self.stats.text_interpretations.saturating_add(1);
-        catch_unwind(AssertUnwindSafe(|| crate::text::extract_page_filtered(pdf, page, &self.settings, filter)))
-            .map_err(|e| format!("text extraction failed: {}", panic_message(&e)))?
+        self.with_cache(|r| r.filtered_text(page, filter))
     }
 
     /// Render one page. Never panics.
     pub fn render(&mut self, req: RenderRequest) -> RenderedPage {
-        let start = Stopwatch::start();
-        if self.pdf.is_some() {
-            self.stats.render_requests += 1;
-            if req.tile.is_some() {
-                self.stats.tile_requests += 1;
+        self.with_cache(|r| r.render(req))
+    }
+}
+
+/// A borrowed rendering session over a [`PageRenderer`] that reuses [`RenderCache`] and text
+/// [`InterpreterCache`] across pages and tiles.
+pub struct CachedRenderer<'a> {
+    bytes: &'a Arc<Vec<u8>>,
+    pdf: Option<&'a Pdf>,
+    config: &'a RenderConfig,
+    settings: &'a InterpreterSettings,
+    stats: &'a mut RenderStats,
+    cache: RenderCache<'a>,
+    text_cache: InterpreterCache<'a>,
+    panicked: &'a mut bool,
+}
+
+impl CachedRenderer<'_> {
+    pub fn page_count(&self) -> usize {
+        self.pdf.map(|p| p.pages().len()).unwrap_or(0)
+    }
+
+    fn record_request(&mut self, req: RenderRequest) {
+        self.stats.render_requests += 1;
+        if req.tile.is_some() {
+            self.stats.tile_requests += 1;
+        }
+        match req.kind {
+            RequestKind::Pixels => {
+                self.stats.page_interpretations += 1;
+                self.stats.rasterizations += 1;
             }
-            match req.kind {
-                RequestKind::Pixels => {
-                    self.stats.page_interpretations += 1;
-                    self.stats.rasterizations += 1;
-                }
-                RequestKind::Text => self.stats.text_interpretations += 1,
+            RequestKind::Text => self.stats.text_interpretations += 1,
+        }
+    }
+
+    /// Extract one page for statistics, with semantic exclusions, reusing this session's text
+    /// cache. Never rasterizes or panics.
+    pub fn filtered_text(&mut self, page: usize, filter: crate::text::TextFilter) -> Result<crate::PageText, String> {
+        if *self.panicked {
+            let Some(pdf) = parse(self.bytes, self.config.password.as_deref()) else {
+                return Err("the document could not be parsed".into());
+            };
+            self.stats.parser_builds += 1;
+            self.stats.text_interpretations = self.stats.text_interpretations.saturating_add(1);
+            let cache = InterpreterCache::new();
+            return catch_unwind(AssertUnwindSafe(|| crate::text::extract_page_filtered_with_cache(&pdf, page, self.settings, filter, &cache)))
+                .map_err(|e| format!("text extraction failed: {}", panic_message(&e)))?;
+        }
+        let pdf = self.pdf.ok_or("the document could not be parsed")?;
+        self.stats.text_interpretations = self.stats.text_interpretations.saturating_add(1);
+        match catch_unwind(AssertUnwindSafe(|| crate::text::extract_page_filtered_with_cache(pdf, page, self.settings, filter, &self.text_cache))) {
+            Ok(result) => result,
+            Err(e) => {
+                *self.panicked = true;
+                self.cache = RenderCache::new();
+                self.text_cache = InterpreterCache::new();
+                Err(format!("text extraction failed: {}", panic_message(&e)))
             }
         }
-        let Some(pdf) = self.pdf.as_ref() else {
+    }
+
+    /// Render one page or tile, reusing this session's caches. Never panics.
+    pub fn render(&mut self, req: RenderRequest) -> RenderedPage {
+        let start = Stopwatch::start();
+        if *self.panicked {
+            let fresh = parse(self.bytes, self.config.password.as_deref());
+            self.stats.parser_builds += 1;
+            let Some(pdf) = fresh.as_ref() else {
+                return finish(req, start, Err(("the document could not be parsed".into(), false)), Vec::new());
+            };
+            self.record_request(req);
+            let cache = RenderCache::new();
+            let text_cache = InterpreterCache::new();
+            let warnings = Arc::new(Mutex::new(Vec::new()));
+            let settings = warning_settings(self.settings, warnings.clone());
+            let r = render_page(pdf, &cache, &text_cache, &settings, self.config, req);
+            let warnings = take_warnings(&warnings);
+            return finish(req, start, r, warnings);
+        }
+        let Some(pdf) = self.pdf else {
             return finish(req, start, Err(("the document could not be parsed".into(), false)), Vec::new());
         };
-        let cache = RenderCache::new();
+        self.record_request(req);
         let warnings = Arc::new(Mutex::new(Vec::new()));
-        let settings = warning_settings(&self.settings, warnings.clone());
-        let r = render_page(pdf, &cache, &settings, &self.config, req);
+        let settings = warning_settings(self.settings, warnings.clone());
+        let r = render_page(pdf, &self.cache, &self.text_cache, &settings, self.config, req);
         let warnings = take_warnings(&warnings);
         if matches!(r, Err((_, true))) {
-            self.pdf = parse(&self.bytes, self.config.password.as_deref());
-            self.stats.parser_builds += 1;
+            *self.panicked = true;
+            self.cache = RenderCache::new();
+            self.text_cache = InterpreterCache::new();
         }
         finish(req, start, r, warnings)
     }

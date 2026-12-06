@@ -67,26 +67,29 @@ fn count_inner(source: ExportSource, pages: &[usize], options: Options, mut prog
     let mut renderer = PageRenderer::new(source.bytes, source.config);
     let mut report = Report { unclassified_structure: unclassified, ..Report::default() };
     let mut seen = HashSet::new();
-    for &page in pages {
-        if !seen.insert(page) {
-            continue;
+    renderer.with_cache(|renderer| -> Result<(), String> {
+        for &page in pages {
+            if !seen.insert(page) {
+                continue;
+            }
+            if !progress(report.pages.len()) {
+                return Err("word count cancelled".into());
+            }
+            let filter = TextFilter {
+                tables: options.exclude_tables,
+                code: options.exclude_code,
+                images: options.exclude_images,
+                painted: false,
+                mcids: excluded.remove(&page).unwrap_or_default(),
+            };
+            let text = renderer.filtered_text(page, filter).map_err(|e| format!("page {}: {e}", page.saturating_add(1)))?.plain_text();
+            let counts = Counts::of(&text);
+            report.pages_without_text += usize::from(text.trim().is_empty());
+            report.total.add(counts);
+            report.pages.push((page, counts));
         }
-        if !progress(report.pages.len()) {
-            return Err("word count cancelled".into());
-        }
-        let filter = TextFilter {
-            tables: options.exclude_tables,
-            code: options.exclude_code,
-            images: options.exclude_images,
-            painted: false,
-            mcids: excluded.remove(&page).unwrap_or_default(),
-        };
-        let text = renderer.filtered_text(page, filter).map_err(|e| format!("page {}: {e}", page.saturating_add(1)))?.plain_text();
-        let counts = Counts::of(&text);
-        report.pages_without_text += usize::from(text.trim().is_empty());
-        report.total.add(counts);
-        report.pages.push((page, counts));
-    }
+        Ok(())
+    })?;
     if !progress(report.pages.len()) {
         return Err("word count cancelled".into());
     }

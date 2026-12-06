@@ -1,7 +1,7 @@
 use super::{
-    Arc, AssertUnwindSafe, AtomicRenderStats, InterpreterSettings, JoinHandle, Mutex, Ordering, PageRenderer, Pdf, Pixels, RenderCache, RenderConfig,
-    RenderRequest, RenderStats, RenderedPage, RequestFailureKey, RequestKind, ResultReceiver, Stopwatch, SyncSender, WorkQueue, catch_unwind, finish,
-    panic_message, parse, render_page, take_warnings, warning_settings,
+    Arc, AssertUnwindSafe, AtomicRenderStats, InterpreterCache, InterpreterSettings, JoinHandle, Mutex, Ordering, PageRenderer, Pdf, Pixels,
+    RenderCache, RenderConfig, RenderRequest, RenderStats, RenderedPage, RequestFailureKey, RequestKind, ResultReceiver, Stopwatch, SyncSender,
+    WorkQueue, catch_unwind, finish, panic_message, parse, render_page, take_warnings, warning_settings,
 };
 use super::{AtomicBool, Receiver, sync_channel};
 
@@ -507,7 +507,7 @@ pub(super) fn worker(
         let reset_result = {
             let parsed = std::cell::OnceCell::new();
             loop {
-                if parsed.get().is_some_and(|(_, _, shared_generation)| *shared_generation) && !shared.parser.valid.load(Ordering::Acquire) {
+                if parsed.get().is_some_and(|(_, _, _, shared_generation)| *shared_generation) && !shared.parser.valid.load(Ordering::Acquire) {
                     break None;
                 }
                 let next = shared.queue.pop();
@@ -548,7 +548,7 @@ pub(super) fn worker(
                 shared.stats.record_request(req);
                 let stage = parsed.get().map_or(
                     BusyStage::Parsing,
-                    |(_, _, shared_generation)| {
+                    |(_, _, _, shared_generation)| {
                         if *shared_generation { BusyStage::SharedRender } else { BusyStage::Private }
                     },
                 );
@@ -597,7 +597,7 @@ pub(super) fn worker(
                         }) {
                             Some(pdf) => {
                                 let shared_generation = pdf.is_some();
-                                (pdf, RenderCache::new(), shared_generation)
+                                (pdf, RenderCache::new(), InterpreterCache::new(), shared_generation)
                             }
                             None => {
                                 let pdf = if !request_cancelled.load(Ordering::Acquire)
@@ -608,7 +608,7 @@ pub(super) fn worker(
                                 } else {
                                     None
                                 };
-                                (pdf, RenderCache::new(), false)
+                                (pdf, RenderCache::new(), InterpreterCache::new(), false)
                             }
                         }
                     };
@@ -623,7 +623,7 @@ pub(super) fn worker(
                     let _ = parsed.set(init);
                 }
                 // Set just above when it was empty.
-                let Some((pdf, cache, shared_generation)) = parsed.get() else {
+                let Some((pdf, cache, text_cache, shared_generation)) = parsed.get() else {
                     if lock(&shared.busy).get_mut(id).is_none_or(|slot| slot.take().is_none()) {
                         return;
                     }
@@ -691,7 +691,7 @@ pub(super) fn worker(
                         panic!("injected page panic");
                     }
                     match pdf {
-                        Some(pdf) => render_page(pdf, cache, &settings, &config, req),
+                        Some(pdf) => render_page(pdf, cache, text_cache, &settings, &config, req),
                         None => Err(("the document could not be parsed".into(), false)),
                     }
                 }))

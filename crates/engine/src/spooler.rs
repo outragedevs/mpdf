@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use pdfcraft_cos::{Dict, Object, SaveOptions, Stream, write_full};
-use pdfcraft_render::{PRINT_TAG, PageRenderer, RenderConfig, RenderRequest, Tile};
+use pdfcraft_render::{CachedRenderer, PRINT_TAG, PageRenderer, RenderConfig, RenderRequest, Tile};
 
 use crate::guard;
 
@@ -141,26 +141,28 @@ pub fn flattened(bytes: Arc<Vec<u8>>, dpi: f64) -> Option<Vec<u8>> {
         let dpi = if dpi.is_finite() { dpi.clamp(72.0, 600.0) } else { FLATTEN_DPI };
         let mut budget = MAX_FLATTENED_BYTES;
         let mut done = 0usize;
-        for i in transparent {
-            let Some(page) = pages.get(i) else { continue };
-            let Some(picture) = sheet_picture(&doc, &mut renderer, page, i, dpi, &mut budget) else { continue };
-            let mut xobjects = Dict::new();
-            for (name, image) in picture.tiles {
-                xobjects.set(name, Object::Ref(doc.add(Object::Stream(image))));
+        renderer.with_cache(|renderer| {
+            for i in transparent {
+                let Some(page) = pages.get(i) else { continue };
+                let Some(picture) = sheet_picture(&doc, renderer, page, i, dpi, &mut budget) else { continue };
+                let mut xobjects = Dict::new();
+                for (name, image) in picture.tiles {
+                    xobjects.set(name, Object::Ref(doc.add(Object::Stream(image))));
+                }
+                let mut resources = Dict::new();
+                resources.set("XObject", Object::Dict(xobjects));
+                let contents = doc.add(Object::Stream(Stream::flate(Dict::new(), &picture.content)));
+                let replaced = doc.update_dict(page.obj, |d| {
+                    d.set("Contents", Object::Ref(contents));
+                    d.set("Resources", Object::Dict(resources));
+                    d.remove(b"Annots");
+                    d.remove(b"Group");
+                });
+                if replaced.is_ok() {
+                    done += 1;
+                }
             }
-            let mut resources = Dict::new();
-            resources.set("XObject", Object::Dict(xobjects));
-            let contents = doc.add(Object::Stream(Stream::flate(Dict::new(), &picture.content)));
-            let replaced = doc.update_dict(page.obj, |d| {
-                d.set("Contents", Object::Ref(contents));
-                d.set("Resources", Object::Dict(resources));
-                d.remove(b"Annots");
-                d.remove(b"Group");
-            });
-            if replaced.is_ok() {
-                done += 1;
-            }
-        }
+        });
         (done > 0).then(|| write_full(&doc, &SaveOptions::default()).ok()).flatten()
     })
     .ok()
@@ -186,7 +188,7 @@ fn flatten_scale(w: f64, h: f64, dpi: f64) -> f64 {
 /// charged.
 fn sheet_picture(
     doc: &pdfcraft_cos::Document,
-    renderer: &mut PageRenderer,
+    renderer: &mut CachedRenderer<'_>,
     page: &pdfcraft_model::Page,
     index: usize,
     dpi: f64,

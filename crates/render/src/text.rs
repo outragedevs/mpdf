@@ -817,7 +817,9 @@ mod order;
 use device::{CELL_GAP, WORD_GAP};
 #[cfg(test)]
 use device::{MAX_REDRAW_TEXT, REDRAW_TEXT_BYTES, Replaced, TextDevice, ligature_letters};
+#[cfg(test)]
 pub(crate) use device::{extract_page, extract_page_filtered};
+pub(crate) use device::{extract_page_filtered_with_cache, extract_page_with_cache};
 pub use layout::layout;
 #[cfg(test)]
 use layout::{from_upright, to_upright};
