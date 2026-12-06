@@ -790,7 +790,7 @@ pub fn tools() -> Vec<ToolDef> {
         t(
             "stamp_picture_add",
             "Add a stamp picture",
-            "Put the stamp picture `name` (from stamp_picture_list) under the text of page `page`, as the stamp button does: its longer side 35 % of the page width, its centre a little right of the middle; a picture without transparency has its near-white background made transparent. Returns the new item's index and rect (points from the top-left); movable with content_update. Undoable.",
+            "Put the stamp picture `name` (from stamp_picture_list) under the text of page `page`, as the stamp button does: its longer side 35 % of the page width, its centre a little right of the middle; a picture without transparency has its near-white background made transparent. Returns the new item's index and rect (points from the top-left), and hidden_behind: true when a picture covering the page (a scan) still hides it. Movable with content_update. Undoable.",
         )
         .with(schema(json!({ "doc": doc(), "page": { "type": "integer", "minimum": 1 }, "name": { "type": "string", "minLength": 1 } }), &["doc", "page", "name"])),
         t("content_update", "Edit added content", "Move/resize (rect), retype (text) or restyle (font, size, bold, italic, color or gray or cmyk as page_add_text takes them, align, char_spacing in points) an added item (page, index from content_list). Images: rotate (degrees, multiple of 90, counter-clockwise), flip_h / flip_v (toggle), crop [left, bottom, right, top] as fractions trimmed, image (a file that replaces the picture), behind (true: under the page's own text and images, false: on top, as page_add_image takes it; this changes the item's index, and the result gives the new one). Undoable.")

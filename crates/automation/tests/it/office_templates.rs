@@ -7,17 +7,23 @@ use pdfcraft_automation::{Automation, Content};
 use pdfcraft_engine::templates::{TemplatePicture, Templates};
 use serde_json::{Value, json};
 
-/// Two 200 × 100 pt pages saying "Hi" on bare paper.
+/// Three 200 × 100 pt pages saying "Hi": two on bare paper, the third a scan (a grey picture over
+/// the whole page under the text).
 fn fixture() -> Vec<u8> {
     let text = "0 g BT /F1 24 Tf 20 40 Td (Hi) Tj ET";
-    let mut objs: Vec<String> =
-        vec!["<< /Type /Catalog /Pages 2 0 R >>".into(), "<< /Type /Pages /Kids [3 0 R 5 0 R] /Count 2 /MediaBox [0 0 200 100] >>".into()];
-    for i in 0..2 {
+    let contents = [text.to_string(), text.to_string(), format!("q 200 0 0 100 0 0 cm /Im0 Do Q {text}")];
+    let mut objs: Vec<String> = vec![
+        "<< /Type /Catalog /Pages 2 0 R >>".into(),
+        "<< /Type /Pages /Kids [4 0 R 6 0 R 8 0 R] /Count 3 /MediaBox [0 0 200 100] >>".into(),
+        "<< /Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8 /Length 1 >>\nstream\n\u{80}\nendstream"
+            .into(),
+    ];
+    for (i, c) in contents.iter().enumerate() {
         objs.push(format!(
-            "<< /Type /Page /Parent 2 0 R /Contents {} 0 R /Resources << /Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> >> >>",
-            4 + 2 * i
+            "<< /Type /Page /Parent 2 0 R /Contents {} 0 R /Resources << /Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> /XObject << /Im0 3 0 R >> >> >>",
+            5 + 2 * i
         ));
-        objs.push(format!("<< /Length {} >>\nstream\n{text}\nendstream", text.len()));
+        objs.push(format!("<< /Length {} >>\nstream\n{c}\nendstream", c.len()));
     }
     let mut out = b"%PDF-1.7\n".to_vec();
     let mut offs = Vec::new();
@@ -111,7 +117,7 @@ fn the_stamps_are_listed_by_name_and_a_build_without_them_says_so() {
     ok(&mut a, "doc_open", json!({ "path": "a.pdf" }));
     let e = call(&mut a, "stamp_picture_add", json!({ "doc": 1, "page": 1, "name": "Nobody" })).unwrap_err();
     assert!(e.contains("Nobody") && e.contains("stamp_picture_list"), "{e}");
-    let e = call(&mut a, "cover_sheet_add", json!({ "doc": 1, "page": 3 })).unwrap_err();
+    let e = call(&mut a, "cover_sheet_add", json!({ "doc": 1, "page": 4 })).unwrap_err();
     assert!(e.contains("page"), "{e}");
     assert!(!ok(&mut a, "doc_list", json!({}))["documents"][0]["modified"].as_bool().unwrap_or(false), "refused calls change nothing");
     let _ = std::fs::remove_dir_all(&dir);
@@ -153,7 +159,7 @@ fn a_stamp_lands_behind_the_text_with_its_paper_transparent() {
     // A coloured page, so a white stamp paper would show.
     ok(&mut a, "doc_background", json!({ "doc": 1, "pages": [2], "color": "#FF0000" }));
     let r = ok(&mut a, "stamp_picture_add", json!({ "doc": 1, "page": 2, "name": "Zoe" }));
-    assert_eq!(r["index"], 1);
+    assert_eq!((r["index"].as_u64(), r["hidden_behind"].as_bool()), (Some(1), Some(false)), "{r}");
     let rect: Vec<f64> = r["rect"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect();
     // 20 × 10 pixels: 70 × 35 points, centred at 116 across and 50 down.
     let want = [81.0, 32.5, 151.0, 67.5];
@@ -168,6 +174,11 @@ fn a_stamp_lands_behind_the_text_with_its_paper_transparent() {
     // 10 × 10 pixels: 35 points square at 116, 50; its left half is transparent.
     assert_eq!(pixel(&mut a, 1, 104, 50), WHITE);
     assert!(near(pixel(&mut a, 1, 128, 50), GREEN), "{:?}", pixel(&mut a, 1, 128, 50));
+
+    // On a scan the stamp is under the picture covering the page, and the result says so.
+    let r = ok(&mut a, "stamp_picture_add", json!({ "doc": 1, "page": 3, "name": "Zoe" }));
+    assert_eq!(r["hidden_behind"].as_bool(), Some(true), "{r}");
+    ok(&mut a, "edit_undo", json!({ "doc": 1 }));
 
     ok(&mut a, "edit_undo", json!({ "doc": 1 }));
     ok(&mut a, "edit_undo", json!({ "doc": 1 }));

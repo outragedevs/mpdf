@@ -238,6 +238,7 @@ impl Automation {
         let new = mine.iter().position(|x| !before.contains(&x.obj));
         out["index"] = json!(new.map(|i| i + 1));
         out["rect"] = json!(new.and_then(|i| mine.get(i)).map(|x| to_view(x.content.rect(), ph)));
+        out["hidden_behind"] = json!(hidden_behind(self.doc(a)?, page));
         Ok(out)
     }
 
