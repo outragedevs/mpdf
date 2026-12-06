@@ -840,6 +840,7 @@ pub struct DocView {
     /// arrives. The stale raster stays on screen stretched meanwhile.
     last_scale: f32,
     sharp_hold_until: f64,
+    software_sharp_hold_until: f64,
     /// Pan-settle debounce for tiled pages: the scroll offset last frame, and the egui time
     /// until which sharp tile re-renders are held back. Each tile costs a full page
     /// interpret, so a drag would otherwise queue a storm of them (one per frame) while the
@@ -861,6 +862,7 @@ pub struct DocView {
     /// The page widget's id, by which the Hand tool finds its drag before the pages are laid out.
     page_widget: Option<egui::Id>,
     pan_hold_until: f64,
+    software_pan_hold_until: f64,
     /// Pages whose raster proved slow (see `SLOW_MILLIS`): only these get the zoom/pan
     /// settle holds. Fast pages render straight through, with no added latency.
     slow_pages: HashSet<usize>,
@@ -1192,6 +1194,7 @@ impl DocView {
             grid_pages: HashMap::new(),
             last_scale: 0.0,
             sharp_hold_until: 0.0,
+            software_sharp_hold_until: 0.0,
             last_scroll: Vec2::ZERO,
             scroll_dir: 0,
             scroll_content: Vec2::ZERO,
@@ -1199,6 +1202,7 @@ impl DocView {
             sync_scroll: None,
             page_widget: None,
             pan_hold_until: 0.0,
+            software_pan_hold_until: 0.0,
             slow_pages: HashSet::new(),
             comments: crate::comments::CommentView::from_info(info),
             forms: Default::default(),
@@ -1762,7 +1766,7 @@ fn plan_page_tiles(view: &DocView, env: &PageEnv<'_>, slot: &PageSlot, visible: 
     // a zoomed viewport or a giant sheet is covered by a few large tiles
     // instead of many small ones, and each tile costs one full page interpret.
     // Never zero (u32 division below).
-    let ts = tile_side(scale, dw.max(dh)).min(max_side as u32).max(64);
+    let ts = tile_side(scale, dw.max(dh), view.renderer).min(max_side as u32).max(64);
     let vis = r.intersect(visible);
     let corners = [vis.left_top(), vis.right_top(), vis.right_bottom(), vis.left_bottom()].map(|c| xf.screen_to_norm(c));
     let (u0, u1) = corners.iter().fold((1.0f32, 0.0f32), |(a, b), c| (a.min(c.0), b.max(c.0)));
@@ -2609,14 +2613,32 @@ fn order_demand(view: &DocView, wanted: &mut [(usize, f32, u64, Option<Tile>)], 
     });
 }
 
+/// Zoom/pan settle hold durations (seconds). Heavy pages (`slow_pages`) wait longer on all
+/// renderers; on the CPU painter, fast pages also get a short settle window so rapid Ctrl+wheel
+/// bursts or deep-zoom pans do not render and upload discarded intermediate scales/tiles.
+const SLOW_ZOOM_HOLD: f64 = 0.35;
+const SOFTWARE_ZOOM_HOLD: f64 = 0.15;
+const SLOW_PAN_HOLD: f64 = 0.25;
+const SOFTWARE_PAN_HOLD: f64 = 0.12;
+
+/// Whether renders are currently held while a zoom or pan settles.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct RenderHold {
+    /// Applies to heavy pages (`view.slow_pages`) on every renderer.
+    slow: bool,
+    /// Applies to fast pages on the CPU painter (`Renderer::Software`).
+    software: bool,
+}
+
 /// What decides which renders a frame asks for.
 #[derive(Clone, Copy)]
 struct RenderPlan<'a> {
     visible_pages: &'a [usize],
     tag: u64,
     scale: f32,
-    sharp_held: bool,
-    pan_held: bool,
+    sharp_held: RenderHold,
+    pan_held: RenderHold,
+    zoom_shows_paper: bool,
     hand: bool,
 }
 
@@ -2625,7 +2647,7 @@ struct RenderPlan<'a> {
 /// pages and old zooms, and asks for the text layers.
 fn plan_renders(ui: &egui::Ui, view: &mut DocView, info: &DocInfo, renders: PageRenders, plan: &RenderPlan<'_>) {
     let (mut wanted, visible_now) = renders;
-    let RenderPlan { visible_pages, tag, scale, sharp_held, pan_held, hand } = *plan;
+    let RenderPlan { visible_pages, tag, scale, sharp_held, pan_held, zoom_shows_paper, hand } = *plan;
     // Single-page and two-page views draw only the current row, so the next one was first asked
     // for on the turn and showed blank paper until it rendered. Prefetch the rows either side,
     // as continuous scrolling does for the pages just off screen.
@@ -2651,38 +2673,41 @@ fn plan_renders(ui: &egui::Ui, view: &mut DocView, info: &DocInfo, renders: Page
     }
     let cur = view.current;
     order_demand(view, &mut wanted, &visible_now);
-    // Tiles of far-away pages are useless: free them. Tiles of an earlier zoom stay for a page
-    // that is on screen, whether or not the page is tiled at this zoom (#2196): a zoom out below
-    // the tiling threshold used to drop the tiles of the zoom just left, so coming back to it
-    // was a cold miss and the page re-blurred through the backdrop while every tile was
-    // interpreted again. `OLD_TILES` still bounds how many older tiles are kept, nearest scale
-    // first, and admission keeps them inside the tile allowance (`cache::tile_budget`).
-    let missing: HashSet<usize> = wanted.iter().filter(|w| w.3.is_some()).map(|w| w.0).collect();
-    let on_screen: HashSet<usize> = visible_now.iter().copied().collect();
-    view.tiles.retain(|(p, t, _, _), _| p.abs_diff(cur) <= 2 && (*t == tag || missing.contains(p) || on_screen.contains(p)));
-    let mut older: Vec<(f32, (usize, u64, u32, u32))> =
-        view.tiles.keys().filter(|k| k.1 != tag).map(|k| ((tag_scale(k.1) / scale).ln().abs(), *k)).collect();
-    // Tiles of earlier zooms are kept nearest scale first, and bounded by count *and* bytes: a
-    // large scan renders a tile up to 4096² (about 67 MiB), so a count alone let a few tiles of
-    // a few zooms run far past the tile allowance. #2196 keeps a zoom already visited, which
-    // makes that reachable in ordinary zooming, so the byte bound has to be here too.
-    older.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let mut kept = 0usize;
-    let mut kept_bytes = 0usize;
-    let tile_limit = cache::tile_budget(view.renderer);
-    let mut drop: Vec<(usize, u64, u32, u32)> = Vec::new();
-    for (_dist, key) in older {
-        let bytes = view.tiles.get(&key).map_or(0, texture_bytes);
-        if kept >= OLD_TILES || kept_bytes.saturating_add(bytes) > tile_limit {
-            drop.push(key);
-        } else {
-            kept = kept.saturating_add(1);
-            kept_bytes = kept_bytes.saturating_add(bytes);
+    // Tiles of far-away pages are useless: free them. When `zoom_shows_paper` is active (CPU
+    // painter), tiles from earlier zoom scales are never stretched on screen, so drop them at
+    // once instead of holding up to `OLD_TILES` mirrored in software texture memory. Otherwise
+    // keep a bounded set of earlier-zoom tiles nearest the current scale (#2196).
+    if zoom_shows_paper {
+        view.tiles.retain(|(p, t, _, _), _| p.abs_diff(cur) <= 2 && *t == tag);
+    } else {
+        let missing: HashSet<usize> = wanted.iter().filter(|w| w.3.is_some()).map(|w| w.0).collect();
+        let on_screen: HashSet<usize> = visible_now.iter().copied().collect();
+        view.tiles.retain(|(p, t, _, _), _| p.abs_diff(cur) <= 2 && (*t == tag || missing.contains(p) || on_screen.contains(p)));
+        let mut older: Vec<(f32, (usize, u64, u32, u32))> =
+            view.tiles.keys().filter(|k| k.1 != tag).map(|k| ((tag_scale(k.1) / scale).ln().abs(), *k)).collect();
+        // Tiles of earlier zooms are kept nearest scale first, and bounded by count *and* bytes: a
+        // large scan renders a tile up to 4096² (about 67 MiB), so a count alone let a few tiles of
+        // a few zooms run far past the tile allowance. #2196 keeps a zoom already visited, which
+        // makes that reachable in ordinary zooming, so the byte bound has to be here too.
+        older.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut kept = 0usize;
+        let mut kept_bytes = 0usize;
+        let tile_limit = cache::tile_budget(view.renderer);
+        let mut drop: Vec<(usize, u64, u32, u32)> = Vec::new();
+        for (_dist, key) in older {
+            let bytes = view.tiles.get(&key).map_or(0, texture_bytes);
+            if kept >= OLD_TILES || kept_bytes.saturating_add(bytes) > tile_limit {
+                drop.push(key);
+            } else {
+                kept = kept.saturating_add(1);
+                kept_bytes = kept_bytes.saturating_add(bytes);
+            }
+        }
+        for key in drop {
+            view.tiles.remove(&key);
         }
     }
-    for key in drop {
-        view.tiles.remove(&key);
-    }
+    view.stale_tiles.retain(|key| view.tiles.contains_key(key));
     let mut queue: Vec<RenderRequest> = wanted
         .iter()
         .map(|&(page, wanted_scale, wanted_tag, tile)| RenderRequest {
@@ -2698,16 +2723,23 @@ fn plan_renders(ui: &egui::Ui, view: &mut DocView, info: &DocInfo, renders: Page
         })
         .collect();
     // While the zoom or pan is settling, hold back sharp re-renders of pages that already
-    // show something (a stale whole-page raster or older tiles, drawn stretched): each new
-    // scale would cancel the running full-page interpret and restart it from scratch, and
-    // each pan frame would queue a storm of full-page tile interprets.
-    // Pages with nothing on screen yet still queue, so panning to a fresh page draws it.
-    if sharp_held || pan_held {
+    // show something: each new scale would cancel the running full-page interpret and restart it
+    // from scratch, and each pan frame would queue a storm of full-page tile interprets.
+    // Pages with nothing on screen yet still queue, so opening or scrolling to a fresh page draws
+    // it without delay.
+    if sharp_held.slow || pan_held.slow || sharp_held.software || pan_held.software {
         let main_tag = tag;
         queue.retain(|req| {
-            // Fast pages render straight through: the hold only protects heavy pages
-            // whose full-page interpret costs seconds.
-            if !view.slow_pages.contains(&req.page) {
+            let is_slow = view.slow_pages.contains(&req.page);
+            let hold = if is_slow {
+                sharp_held.slow || pan_held.slow
+            } else {
+                // On the CPU painter, fast pages also defer sharp re-renders briefly while zooming
+                // and defer tiled renders briefly while panning at deep zoom; normal whole-page
+                // scrolling is never held for fast pages, and invalidated edits still refresh.
+                (sharp_held.software || (pan_held.software && req.tile.is_some())) && !view.page_out_of_date(req.page)
+            };
+            if !hold {
                 return true;
             }
             if req.tile.is_some() {
@@ -2921,7 +2953,7 @@ fn page_scroll_area(ui: &egui::Ui, view: &mut DocView, geometry: &ScrollGeometry
 /// search following, a pan holds back fresh tile renders until it settles, a glide keeps going or
 /// stops, and the vertical direction is kept for continuous view's prefetch. Whether a pan is
 /// still settling.
-fn track_scroll<T>(ui: &egui::Ui, view: &mut DocView, out: &egui::containers::scroll_area::ScrollAreaOutput<T>, glide: Vec2) -> bool {
+fn track_scroll<T>(ui: &egui::Ui, view: &mut DocView, out: &egui::containers::scroll_area::ScrollAreaOutput<T>, glide: Vec2) -> RenderHold {
     let scroll_offset = out.state.clamped_offset();
     // The document ScrollArea's own scroll surfaces move the offset without the wheel deltas
     // above: its two scroll-bar tracks/handles and, for touch or the Hand tool, its drag
@@ -2937,21 +2969,23 @@ fn track_scroll<T>(ui: &egui::Ui, view: &mut DocView, out: &egui::containers::sc
         view.end_find_following();
     }
     let now_settle = ui.input(|i| i.time);
+    let software = view.renderer == Some(crate::effects::Renderer::Software);
     if (scroll_offset - view.last_scroll).length() > 0.01 {
         // The diagnostics count the passes after a scroll (`perf`).
         crate::platform::effects::note_scroll(ui.ctx());
     }
     if (scroll_offset - view.last_scroll).length() > 2.0 {
-        view.pan_hold_until = now_settle + 0.25;
-        ui.ctx().request_repaint_after(std::time::Duration::from_millis(280));
+        view.pan_hold_until = now_settle + SLOW_PAN_HOLD;
+        view.software_pan_hold_until = now_settle + SOFTWARE_PAN_HOLD;
     }
+    request_hold_wake(ui.ctx(), now_settle, view.software_pan_hold_until, view.pan_hold_until, software, !view.slow_pages.is_empty());
     if glide != Vec2::ZERO {
         view.fling.moved((scroll_offset - view.last_scroll).length() > 0.01);
     }
     view.scroll_dir = scroll_direction(view.scroll_dir, scroll_offset.y - view.last_scroll.y, out.content_size != view.scroll_content);
     view.scroll_content = out.content_size;
     view.last_scroll = scroll_offset;
-    now_settle < view.pan_hold_until
+    RenderHold { slow: now_settle < view.pan_hold_until, software: software && now_settle < view.software_pan_hold_until }
 }
 
 /// The way the view moves after a frame whose offset changed by `dy` points: down (1) or up (-1)
@@ -3272,18 +3306,37 @@ fn tool_selects_text(tool: QuickTool, preparing: bool) -> bool {
     }
 }
 
+/// Re-requests a repaint for the next active hold boundary on every frame while a hold is active,
+/// so an earlier wake-up (such as a pointer move) cannot drop the scheduled post-settle render.
+fn request_hold_wake(ctx: &egui::Context, now: f64, software_until: f64, slow_until: f64, software: bool, has_slow: bool) {
+    let wake_at = if software && now < software_until {
+        Some(software_until)
+    } else if has_slow && now < slow_until {
+        Some(slow_until)
+    } else {
+        None
+    };
+    if let Some(until) = wake_at {
+        let delay = (until - now + 0.015).clamp(0.015, SLOW_ZOOM_HOLD + 0.03);
+        ctx.request_repaint_after(std::time::Duration::from_secs_f64(delay));
+    }
+}
+
 /// Holds sharp re-renders while the zoom is still moving: a new scale every frame would cancel the
 /// in-flight full-page interpret and restart it, so on a heavy page (a CAD plot with ~1000 images
 /// renders for seconds) the sharp raster never arrives and the view looks stuck on a soft image.
-/// The stale raster stays stretched meanwhile; the sharp request goes out once the zoom settles.
-fn hold_sharp_renders(ui: &egui::Ui, view: &mut DocView, scale: f32) -> bool {
+/// On the CPU painter, fast pages also get a short settle window (`SOFTWARE_ZOOM_HOLD`) so rapid
+/// Ctrl+wheel bursts do not render and upload discarded intermediate scales.
+fn hold_sharp_renders(ui: &egui::Ui, view: &mut DocView, scale: f32) -> RenderHold {
     let now_scale = ui.input(|i| i.time);
+    let software = view.renderer == Some(crate::effects::Renderer::Software);
     if (scale - view.last_scale).abs() > f32::EPSILON {
         view.last_scale = scale;
-        view.sharp_hold_until = now_scale + 0.35;
-        ui.ctx().request_repaint_after(std::time::Duration::from_millis(380));
+        view.sharp_hold_until = now_scale + SLOW_ZOOM_HOLD;
+        view.software_sharp_hold_until = now_scale + SOFTWARE_ZOOM_HOLD;
     }
-    now_scale < view.sharp_hold_until
+    request_hold_wake(ui.ctx(), now_scale, view.software_sharp_hold_until, view.sharp_hold_until, software, !view.slow_pages.is_empty());
+    RenderHold { slow: now_scale < view.sharp_hold_until, software: software && now_scale < view.software_sharp_hold_until }
 }
 
 /// A destination's position (bookmarks, links) refines `goto`: its point at the window's top-left,
@@ -3346,7 +3399,10 @@ pub fn document_area(app: &mut PdfCraftApp, index: usize, ui: &mut egui::Ui) {
     if key_scroll != 0.0 || key_side != 0.0 {
         app.views[index].end_find_following();
     }
-    // Read before the view is borrowed: decoration and motion as they apply now.
+    // Read before the view is borrowed: decoration and motion as they apply now. Sync the active
+    // renderer before planning the tile grid or render holds so frame 0 uses the software tile
+    // cap and debounce immediately.
+    app.views[index].renderer = app.effects.renderer;
     let page_edge_shadows = app.page_edge_shadows();
     let reduced_effects = app.effects.reduced();
     let zoom_shows_paper = app.effects.zoom_shows_paper();
@@ -3574,7 +3630,7 @@ pub fn document_area(app: &mut PdfCraftApp, index: usize, ui: &mut egui::Ui) {
         show_page_edge_shadows: page_edge_shadows,
         reduced_effects,
         zoom_shows_paper,
-        zooming: sharp_held,
+        zooming: sharp_held.slow,
         ppp,
         precise_scroll,
         prefs,
@@ -3690,7 +3746,7 @@ pub fn document_area(app: &mut PdfCraftApp, index: usize, ui: &mut egui::Ui) {
     // the workers cannot cancel mid-operator. Fresh tiles go out once the pan settles;
     // pages with nothing on screen yet still queue.
     let pan_held = track_scroll(ui, view, &out, glide);
-    plan_renders(ui, view, info, out.inner, &RenderPlan { visible_pages: &visible_pages, tag, scale, sharp_held, pan_held, hand });
+    plan_renders(ui, view, info, out.inner, &RenderPlan { visible_pages: &visible_pages, tag, scale, sharp_held, pan_held, zoom_shows_paper, hand });
 
     let text_done = frame_overlays(ui, view, &env, primary_down, hover_text);
     if let Some(why) = view.objects.notice.take() {
