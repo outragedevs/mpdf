@@ -202,7 +202,9 @@ impl Watcher {
     }
 
     /// Check entries whose `next_check <= now`, returning found changes and the duration until the
-    /// next due check (`None` when no files are watched).
+    /// next due check (`None` when no files are watched). Each entry's next deadline (including
+    /// the [`SETTLE`] window) is measured from the completion of its own metadata/read call so a
+    /// slow earlier SMB call never shortens a later file's settle interval.
     fn tick_at(&mut self, now: Instant) -> (Vec<Changed>, Option<Duration>) {
         let mut found = Vec::new();
         for e in &mut self.files {
@@ -210,47 +212,52 @@ impl Watcher {
                 continue;
             }
             // Missing (deleted, or being replaced) or unreadable: the document stays as it is.
-            let Some(now_stamp) = Stamp::at(&e.path) else {
+            let stamp = Stamp::at(&e.path);
+            let checked = Instant::now();
+            let Some(now_stamp) = stamp else {
                 e.pending = None;
                 e.unchanged_ticks = e.unchanged_ticks.saturating_add(1);
-                e.next_check = now + next_interval(e.visible, e.remote, e.unchanged_ticks);
+                e.next_check = checked + next_interval(e.visible, e.remote, e.unchanged_ticks);
                 continue;
             };
             let known = *e.known.get_or_insert(now_stamp);
             if now_stamp == known {
                 e.pending = None;
                 e.unchanged_ticks = e.unchanged_ticks.saturating_add(1);
-                e.next_check = now + next_interval(e.visible, e.remote, e.unchanged_ticks);
+                e.next_check = checked + next_interval(e.visible, e.remote, e.unchanged_ticks);
                 continue;
             }
             if e.pending != Some(now_stamp) {
                 // Changed since the last look: read it once it stops changing.
                 e.pending = Some(now_stamp);
                 e.unchanged_ticks = 0;
-                e.next_check = now + SETTLE;
+                e.next_check = checked + SETTLE;
                 continue;
             }
             e.pending = None;
             e.unchanged_ticks = 0;
-            match read_whole_pdf(&e.path, now_stamp) {
+            let version = read_whole_pdf(&e.path, now_stamp);
+            let finished = Instant::now();
+            match version {
                 Version::Ready(bytes) => {
                     e.known = Some(now_stamp);
-                    e.next_check = now + next_interval(e.visible, e.remote, 0);
+                    e.next_check = finished + next_interval(e.visible, e.remote, 0);
                     found.push(Changed { doc: e.doc, path: e.path.clone(), epoch: e.epoch, stamp: now_stamp, bytes });
                 }
                 // Not a whole PDF in this version (a build that failed or paused): wait for the
                 // next one.
                 Version::Incomplete => {
                     e.known = Some(now_stamp);
-                    e.next_check = now + next_interval(e.visible, e.remote, 0);
+                    e.next_check = finished + next_interval(e.visible, e.remote, 0);
                 }
                 // Changed again while being read, or held by its writer: look again soon.
                 Version::Busy => {
-                    e.next_check = now + SETTLE;
+                    e.next_check = finished + SETTLE;
                 }
             }
         }
-        let next = self.files.iter().map(|e| e.next_check.saturating_duration_since(now)).min();
+        let after = Instant::now();
+        let next = self.files.iter().map(|e| e.next_check.saturating_duration_since(after)).min();
         (found, next)
     }
 }
@@ -332,25 +339,30 @@ fn run(inbox: mpsc::Receiver<WatchState>, out: Arc<Mutex<Vec<Changed>>>, ctx: eg
             None => inbox.recv().map_err(|_| RecvTimeoutError::Disconnected),
             Some(wait) => inbox.recv_timeout(wait),
         };
-        let was_active = active;
-        match message {
-            Ok(state) => {
-                active = state.active;
-                watcher.set(state.files);
+        let mut refocused = false;
+        let mut apply = |state: WatchState| {
+            // Detect any false -> true transition even when focus loss and regain are queued
+            // back-to-back during a slow metadata read.
+            if !active && state.active {
+                refocused = true;
             }
+            active = state.active;
+            watcher.set(state.files);
+        };
+        match message {
+            Ok(state) => apply(state),
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return,
         }
         while let Ok(state) = inbox.try_recv() {
-            active = state.active;
-            watcher.set(state.files);
+            apply(state);
         }
         if !active || watcher.files.is_empty() {
             wait = None;
             continue;
         }
         let now = Instant::now();
-        if !was_active {
+        if refocused {
             // Focus just returned (or the worker just started): check every open file right away.
             watcher.check_all_now(now);
         }
@@ -1017,6 +1029,37 @@ mod tests {
             std::thread::sleep(Duration::from_millis(15));
         }
         assert_eq!(out.lock().unwrap().len(), 1, "refocusing must detect changes made while paused");
+        drop(tx);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn queued_unfocus_then_refocus_checks_background_tabs_immediately() {
+        let (_dir, path) = TempDir::new("queued-refocus", &fixture(1));
+        let initial = Stamp::at(&path);
+        // Background tab (`visible: false`): next scheduled check is BACKGROUND_IDLE (10 s) away.
+        let entry = Watched { doc: DocId(2), path: path.clone(), known: initial, epoch: 1, visible: false };
+        let (tx, rx) = mpsc::channel();
+        let out: Arc<Mutex<Vec<Changed>>> = Arc::new(Mutex::new(Vec::new()));
+        let worker_out = Arc::clone(&out);
+        let ctx = egui::Context::default();
+        let handle = std::thread::spawn(move || run(rx, worker_out, ctx));
+
+        tx.send(WatchState { files: vec![entry.clone()], active: true }).unwrap();
+        std::thread::sleep(Duration::from_millis(80));
+        rebuild(&path, &fixture(2));
+        // Queue focus loss and immediate regain back-to-back.
+        tx.send(WatchState { files: vec![entry.clone()], active: false }).unwrap();
+        tx.send(WatchState { files: vec![entry], active: true }).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if !out.lock().unwrap().is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert_eq!(out.lock().unwrap().len(), 1, "coalesced false -> true focus transition must re-check immediately");
         drop(tx);
         handle.join().unwrap();
     }
