@@ -493,11 +493,13 @@ impl RenderPool {
                 ps.deferred_threads = 0;
                 return false;
             }
-            ps.deferred_threads = target.saturating_sub(spawned);
+            // Only defer workers withheld for still-draining threads; do not spin-retry OS spawn
+            // failures on every subsequent `try_recv`.
+            ps.deferred_threads = target.saturating_sub(to_spawn);
             return true;
         }
         // Pool already resumed partially while draining threads were finishing; restore deferred
-        // workers as soon as draining threads exit.
+        // workers once as draining threads exit.
         let active = lock(&self._workers).len().saturating_sub(*lock(&self.retired_workers));
         let target = active.saturating_add(ps.deferred_threads);
         let live = active.saturating_add(draining);
@@ -511,7 +513,7 @@ impl RenderPool {
                 spawned += 1;
             }
         }
-        ps.deferred_threads = ps.deferred_threads.saturating_sub(spawned);
+        ps.deferred_threads = ps.deferred_threads.saturating_sub(to_spawn);
         spawned > 0
     }
 
@@ -527,6 +529,9 @@ impl RenderPool {
             self.wake_workers();
         }
         if let Some(r) = self.inline.borrow_mut().as_mut() {
+            if let Ok(page) = self.results.try_recv() {
+                return Some(page);
+            }
             let req = self.shared.queue.pop()?;
             let page = r.render(req);
             self.shared.queue.finish_inline(req);

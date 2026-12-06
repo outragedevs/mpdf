@@ -12062,3 +12062,33 @@ fn spawn_failure_on_unpark_falls_back_to_inline() {
     assert!(page.error.is_none());
     assert!(page.width > 0 && page.height > 0);
 }
+
+#[test]
+fn inline_fallback_on_unpark_delivers_previously_buffered_results() {
+    let bytes = Arc::new(shared_font_pdf(2));
+    let pool = RenderPool::new(bytes, 1, RenderConfig::default());
+    let req0 = RenderRequest { page: 0, kind: RequestKind::Pixels, scale: 1.0, ..Default::default() };
+
+    // Render page 0 into the completed buffer, wait until the worker is idle, then park without
+    // draining the completed result first.
+    pool.set_queue(vec![req0]);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !pool.park() {
+        assert!(std::time::Instant::now() < deadline, "pool did not become idle after rendering page 0");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while pool.threads() > 0 {
+        assert!(std::time::Instant::now() < deadline, "parked worker did not exit");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+
+    // Resubmitting page 0 with spawn failure falls back to inline and must still deliver the
+    // buffered result instead of returning None forever.
+    pool.fail_spawn.store(true, std::sync::atomic::Ordering::Release);
+    pool.set_queue(vec![req0]);
+    assert!(pool.is_inline());
+    let page = pool.try_recv().expect("buffered result must be delivered after switching to inline");
+    assert!(page.error.is_none());
+    assert!(page.width > 0 && page.height > 0);
+}
