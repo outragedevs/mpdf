@@ -11988,3 +11988,57 @@ fn park_while_request_in_flight_retries_cleanly_on_unpark() {
     assert!(page.error.is_none());
     assert!(page.width > 0 && page.height > 0);
 }
+
+#[test]
+fn park_during_in_flight_parse_releases_parser_once_load_finishes() {
+    let bytes = Arc::new(shared_font_pdf(2));
+    let pool = RenderPool::new(bytes, 1, RenderConfig::default());
+    let entered = Arc::new(std::sync::Barrier::new(2));
+    let release = Arc::new(std::sync::Barrier::new(2));
+    *lock(&pool.shared.parse_gate) = Some(ParseGate { entered: entered.clone(), release: release.clone() });
+    let req = RenderRequest { page: 0, kind: RequestKind::Pixels, scale: 1.0, ..Default::default() };
+    pool.set_queue(vec![req]);
+
+    // Wait until the worker enters parser initialization (`ParserState::Loading`).
+    entered.wait();
+    pool.set_queue(Vec::new());
+    pool.park();
+    assert!(pool.is_parked());
+    // Let parsing finish while the pool remains parked.
+    release.wait();
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while pool.threads() > 0 {
+        assert!(std::time::Instant::now() < deadline, "parked worker did not exit after parse finished");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert!(
+        matches!(&*lock(&pool.shared.parser.state), ParserState::Empty),
+        "parser finishing after park must drop to Empty instead of pinning Pdf in Ready"
+    );
+}
+
+#[test]
+fn try_recv_retries_unpark_when_demand_remains_pending() {
+    let bytes = Arc::new(shared_font_pdf(2));
+    let pool = RenderPool::new(bytes, 1, RenderConfig::default());
+    let req = RenderRequest { page: 0, kind: RequestKind::Pixels, scale: 1.0, ..Default::default() };
+
+    // Queue work, then park while demand remains in the queue (models a failed unpark on tab return).
+    pool.set_queue(vec![req]);
+    pool.park();
+    assert!(pool.is_parked());
+
+    // Calling try_recv alone (without another set_queue) must unpark and deliver the page.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let page = loop {
+        assert!(std::time::Instant::now() < deadline, "try_recv did not retry unpark for pending demand");
+        if let Some(page) = pool.try_recv() {
+            break page;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    };
+    assert!(!pool.is_parked());
+    assert!(page.error.is_none());
+    assert!(page.width > 0 && page.height > 0);
+}

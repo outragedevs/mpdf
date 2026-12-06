@@ -132,7 +132,10 @@ fn set_busy_stage(shared: &Shared, id: usize, stage: BusyStage) -> bool {
 pub(super) enum ParserState {
     #[default]
     Empty,
-    Loading,
+    Loading {
+        /// Set when the pool parks mid-parse so the completed `Pdf` is dropped instead of pinned.
+        release_after: bool,
+    },
     Ready(Option<Arc<Pdf>>),
     /// A page failed after initialization: isolate subsequent work per worker.
     Private,
@@ -165,14 +168,14 @@ impl PoolParser {
                 ParserState::Ready(pdf) => return Some(pdf.clone()),
                 ParserState::Private => return None,
                 ParserState::Failed => return Some(None),
-                ParserState::Loading => {
+                ParserState::Loading { .. } => {
                     // Drop never joins a parser. A waiting worker must still notice
                     // its pool's disconnected wake channel while another thread is
                     // stuck in initialization and cannot signal this condition.
                     state = self.ready.wait_timeout(state, std::time::Duration::from_millis(50)).unwrap_or_else(std::sync::PoisonError::into_inner).0;
                 }
                 ParserState::Empty => {
-                    *state = ParserState::Loading;
+                    *state = ParserState::Loading { release_after: false };
                     break;
                 }
             }
@@ -183,9 +186,13 @@ impl PoolParser {
         let pdf = catch_unwind(AssertUnwindSafe(load)).ok().flatten().map(Arc::new);
         let mut state = lock(&self.state);
         let result = match &*state {
-            ParserState::Loading => {
+            ParserState::Loading { release_after: false } => {
                 *state = ParserState::Ready(pdf.clone());
                 Some(pdf)
+            }
+            ParserState::Loading { release_after: true } => {
+                *state = ParserState::Empty;
+                Some(None)
             }
             ParserState::Private => None,
             _ => Some(None), // the watchdog retired initialization while it ran
@@ -199,11 +206,22 @@ impl PoolParser {
     }
 
     /// Release a cached shared `Pdf` while the pool is parked so background tabs drop parser
-    /// memory; preserves `Private`, `Failed` and in-progress `Loading` states.
-    pub(super) fn release_if_ready(&self) {
+    /// memory; if parsing is currently in flight, mark it to drop once it finishes so a parked
+    /// pool never pins the parsed document indefinitely.
+    pub(super) fn park_release(&self) {
         let mut state = lock(&self.state);
-        if matches!(&*state, ParserState::Ready(_)) {
-            *state = ParserState::Empty;
+        match &mut *state {
+            ParserState::Ready(_) => *state = ParserState::Empty,
+            ParserState::Loading { release_after } => *release_after = true,
+            ParserState::Empty | ParserState::Private | ParserState::Failed => {}
+        }
+    }
+
+    /// Cancel any deferred parser release when the pool wakes before in-flight parsing finishes.
+    pub(super) fn unpark(&self) {
+        let mut state = lock(&self.state);
+        if let ParserState::Loading { release_after } = &mut *state {
+            *release_after = false;
         }
     }
 
@@ -214,7 +232,7 @@ impl PoolParser {
         let mut state = lock(&self.state);
         self.valid.store(false, Ordering::Release);
         *state = match &*state {
-            ParserState::Loading | ParserState::Empty | ParserState::Failed => ParserState::Failed,
+            ParserState::Loading { .. } | ParserState::Empty | ParserState::Failed => ParserState::Failed,
             _ => ParserState::Private,
         };
         self.ready.notify_all();
@@ -400,7 +418,7 @@ impl RenderPool {
         for req in cancelled_reqs {
             self.shared.queue.retry(req);
         }
-        self.shared.parser.release_if_ready();
+        self.shared.parser.park_release();
     }
 
     fn unpark(&self) {
@@ -422,6 +440,7 @@ impl RenderPool {
         }
         let count = ps.resume_threads.max(1);
         ps.parked = false;
+        self.shared.parser.unpark();
         let mut spawned = 0usize;
         for _ in 0..count {
             if self.spawn_worker() {
@@ -430,6 +449,7 @@ impl RenderPool {
         }
         if spawned == 0 {
             ps.parked = true;
+            self.shared.parser.park_release();
         }
     }
 
@@ -448,7 +468,13 @@ impl RenderPool {
             return Some(page);
         }
         if self.is_parked() {
-            return self.results.try_recv().ok();
+            if self.shared.queue.has_demand() {
+                self.unpark();
+                self.wake_workers();
+            }
+            if self.is_parked() {
+                return self.results.try_recv().ok();
+            }
         }
         self.watchdog();
         let page = self.results.try_recv().ok();

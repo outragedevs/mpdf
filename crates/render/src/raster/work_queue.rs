@@ -148,6 +148,11 @@ impl WorkQueue {
         obsolete
     }
 
+    pub(super) fn has_demand(&self) -> bool {
+        let state = lock(&self.state);
+        !state.closed && !state.desired.is_empty()
+    }
+
     pub(super) fn pop(&self) -> Option<RenderRequest> {
         let mut state = lock(&self.state);
         if state.closed || state.results.len() >= self.max_count || state.bytes >= self.max_bytes {
