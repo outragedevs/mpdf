@@ -27,10 +27,11 @@ pub(crate) fn reachable_commands(app: &PdfCraftApp) -> Vec<&'static str> {
     ids
 }
 
-/// Save is offered while the document has changed, or has an edit still in progress (text being
-/// edited, a field being filled in), which saving commits first.
+/// Save is offered while the document has changed, has an edit still in progress (text being
+/// edited, a field being filled in), which saving commits first, or has no file yet (a comparison
+/// report, an attachment opened in its own tab), which Save puts on disk.
 pub(crate) fn may_save(app: &PdfCraftApp) -> bool {
-    app.active_ids().is_some_and(|(_, id)| app.document_has_unsaved_work(id))
+    app.active_ids().is_some_and(|(_, id)| app.document_has_unsaved_work(id) || app.session.get(id).is_some_and(|d| d.path.is_none()))
 }
 
 /// A thin upright line between groups of buttons.

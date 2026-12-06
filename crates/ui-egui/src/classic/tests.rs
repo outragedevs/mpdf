@@ -201,11 +201,19 @@ fn choosing_another_tool_puts_the_open_ones_pointer_down() {
 
 #[test]
 fn save_is_offered_while_an_edit_is_in_progress() {
-    let mut app = app(UiLayout::Classic);
+    // A file on disk, unchanged (the path is only a name here: nothing is read or written).
+    let mut app = PdfCraftApp::new();
+    app.set_ui_layout(UiLayout::Classic);
+    app.open_bytes("a.pdf", Some("/nowhere/a.pdf".into()), PDF.to_vec()).unwrap();
     assert!(!toolbar::may_save(&app), "nothing to save yet");
     // Typed into a field, not committed yet: the document itself isn't changed.
     app.views[0].pending_edit =
         Some(pdfcraft_engine::Edit::SetFieldValue { name: "name".into(), value: pdfcraft_engine::FieldValue::Text("typed".into()) });
     assert!(!app.session.get(app.views[0].id).unwrap().dirty);
     assert!(toolbar::may_save(&app));
+    // A document with no file yet (here: opened from bytes) can always be put on disk.
+    let mut unsaved = PdfCraftApp::new();
+    unsaved.set_ui_layout(UiLayout::Classic);
+    unsaved.open_bytes("report.pdf", None, PDF.to_vec()).unwrap();
+    assert!(toolbar::may_save(&unsaved));
 }
