@@ -4916,6 +4916,7 @@ dependencies = [
  "pdfcraft-redact",
  "pdfcraft-render",
  "pdfcraft-sign",
+ "pdfcraft-templates",
  "pdfcraft-testkit",
  "pdfcraft-xfa",
  "pdfcraft-xfdf",
@@ -5161,6 +5162,13 @@ dependencies = [
  "sha3",
  "thiserror 2.0.21",
  "zeroize",
+]
+
+[[package]]
+name = "pdfcraft-templates"
+version = "0.22.0"
+dependencies = [
+ "craft-image-codecs",
 ]
 
 [[package]]

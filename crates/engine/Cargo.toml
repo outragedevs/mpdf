@@ -33,6 +33,7 @@ pdfcraft-compare = { workspace = true }
 pdfcraft-preflight = { workspace = true }
 pdfcraft-export = { workspace = true }
 pdfcraft-fonts = { workspace = true }
+pdfcraft-templates = { workspace = true }
 pdfcraft-create = { workspace = true }
 pdfcraft-model = { workspace = true }
 pdfcraft-geom = { workspace = true }

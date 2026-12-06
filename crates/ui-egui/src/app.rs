@@ -161,6 +161,7 @@ impl PdfCraftApp {
             reload_changed_files: true,
             show_secured_notice: true,
             text_links: true,
+            templates: pdfcraft_engine::templates::Templates::embedded(),
             always_default_view: false,
             watch: Default::default(),
             open_worker: None,

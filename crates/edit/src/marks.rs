@@ -255,30 +255,45 @@ pub struct Background {
     /// ([`backdrop`](crate::backdrop)). Removing the background turns it back on where that is
     /// still safe ([`backdrops_left_off`](crate::backdrops_left_off) are the pages where it isn't).
     pub replace_backdrop: bool,
+    /// Pictures: stretch to the page box (times `scale`) instead of keeping their proportions,
+    /// so a cover sheet fills a page of another shape.
+    pub stretch: bool,
 }
 
 impl Default for Background {
     /// A light yellow that still reads as a colour on screen (a near-white default looked as if
     /// nothing had happened).
     fn default() -> Self {
-        Self { color: [1.0, 0.95, 0.7], opacity: 1.0, source: None, scale: 1.0, replace_backdrop: true }
+        Self { color: [1.0, 0.95, 0.7], opacity: 1.0, source: None, scale: 1.0, replace_backdrop: true, stretch: false }
     }
 }
 
 /// Drawing a picture mark: fitted to the page at `scale`, centred (plus `offset`), turned by
 /// `rotation` degrees. Returns the content and the resource name it uses.
 pub(crate) fn picture(src: &MarkSource, page: (f64, f64), scale: f64, rotation: f64, offset: [f64; 2]) -> String {
+    picture_in(src, page, scale, rotation, offset, false)
+}
+
+/// [`picture`], or with `stretch` drawn over the whole page box (times `scale`), its width and
+/// height scaled apart.
+pub(crate) fn picture_in(src: &MarkSource, page: (f64, f64), scale: f64, rotation: f64, offset: [f64; 2], stretch: bool) -> String {
     let (w, h) = page;
     let (sw, sh) = (src.size.0.max(0.01), src.size.1.max(0.01));
-    let k = (w / sw).min(h / sh) * if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
-    let (dw, dh) = (sw * k, sh * k);
+    let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+    let (kx, ky) = if stretch {
+        (w / sw * scale, h / sh * scale)
+    } else {
+        let k = (w / sw).min(h / sh) * scale;
+        (k, k)
+    };
+    let (dw, dh) = (sw * kx, sh * ky);
     let (s, c) = rotation.to_radians().sin_cos();
     let (cx, cy) = (w / 2.0 + offset[0], h / 2.0 + offset[1]);
     // Centre, rotate, then place the picture's box (unit square for images).
     let place = if src.image {
         format!("{} 0 0 {} {} {} cm", n(dw), n(dh), n(-dw / 2.0), n(-dh / 2.0))
     } else {
-        format!("{} 0 0 {} {} {} cm", n(k), n(k), n(-dw / 2.0), n(-dh / 2.0))
+        format!("{} 0 0 {} {} {} cm", n(kx), n(ky), n(-dw / 2.0), n(-dh / 2.0))
     };
     format!("{} {} {} {} {} {} cm\n{place}\n/PCPic{} Do\n", n(c), n(s), n(-s), n(c), n(cx), n(cy), src.xobject.num)
 }
@@ -426,6 +441,29 @@ fn bates_scan(template: &str) -> (bool, usize) {
         pos = if token_value(token, 1, 1, &cx).is_some() { end + 2 } else { start + 1 };
     };
     (found, work)
+}
+
+#[cfg(test)]
+mod picture_tests {
+    use super::*;
+
+    fn source(image: bool) -> MarkSource {
+        MarkSource { xobject: pdfcraft_cos::ObjRef::new(9, 0), size: (200.0, 100.0), image }
+    }
+
+    /// A 2:1 picture on a portrait page: fitted it keeps its shape, stretched it covers the page.
+    #[test]
+    fn a_stretched_picture_covers_the_page_box() {
+        let page = (600.0, 800.0);
+        let fitted = picture_in(&source(true), page, 1.0, 0.0, [0.0; 2], false);
+        assert!(fitted.contains("\n600 0 0 300 -300 -150 cm\n"), "{fitted}");
+        let stretched = picture_in(&source(true), page, 1.0, 0.0, [0.0; 2], true);
+        assert!(stretched.contains("\n600 0 0 800 -300 -400 cm\n"), "{stretched}");
+        // A page of a PDF is a form drawn at its natural size: scaled apart along each side.
+        let form = picture_in(&source(false), page, 1.0, 0.0, [0.0; 2], true);
+        assert!(form.contains("\n3 0 0 8 -300 -400 cm\n"), "{form}");
+        assert_eq!(picture(&source(true), page, 1.0, 0.0, [0.0; 2]), fitted);
+    }
 }
 
 #[cfg(test)]

@@ -40,6 +40,10 @@ disagree, this section wins.
   (`why/live-scripts-off.md`).
 - **Removed features.** Features the owner chose to cut are gone from mPDF, listed in
   `why/removed-features.md`. Do not carry them back from upstream.
+- **Template pictures.** The cover sheet and stamp buttons show pictures compiled in from the
+  private build input `PDFCRAFT_TEMPLATES_DIR` (`crates/templates`, docs/development.md
+  "Template pictures"). Those files belong to whoever builds: never commit them, copy them into
+  tests, logs or screenshots, or list them in `ATTRIBUTION.toml`. Tests use synthetic pictures.
 
 ## House rules
 

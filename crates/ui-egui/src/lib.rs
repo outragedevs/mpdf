@@ -86,6 +86,7 @@ mod platform;
 mod script_dialog;
 mod script_pane;
 mod state;
+mod template_buttons;
 mod tools;
 mod workflows;
 
@@ -485,6 +486,9 @@ pub struct PdfCraftApp {
     /// Preferences: web and email addresses written as plain page text open on a click, like
     /// links (#4207).
     pub text_links: bool,
+    /// The office template pictures compiled into this build (none without
+    /// `PDFCRAFT_TEMPLATES_DIR`): the template buttons show only for what is here.
+    pub templates: pdfcraft_engine::templates::Templates,
     /// Preferences: open every document at Default zoom and Default page display, whatever
     /// layout or zoom it asks for (#1618).
     pub always_default_view: bool,

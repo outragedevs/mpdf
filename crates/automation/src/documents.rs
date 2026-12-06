@@ -679,6 +679,7 @@ impl Automation {
                     opacity: a.opt_num("opacity")?.unwrap_or(1.0),
                     scale: a.opt_num("scale")?.unwrap_or(1.0).clamp(0.01, 1.0),
                     replace_backdrop: a.opt_bool("replace_backdrop")?.unwrap_or(true),
+                    stretch: a.opt_bool("stretch")?.unwrap_or(false),
                     ..Background::default()
                 },
                 replace,

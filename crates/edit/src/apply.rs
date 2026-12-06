@@ -1,8 +1,8 @@
 use pdfcraft_fonts::shaped_text::{is_thai, thai_refusal, thai_width};
 
 use super::marks::{
-    BATES_REMOVED, Background, Context, HeaderFooter, MarkKind, MarkText, Watermark, add_picture_resource, expand, matrix_number, n, picture, rgb,
-    shrink_matrix,
+    BATES_REMOVED, Background, Context, HeaderFooter, MarkKind, MarkText, Watermark, add_picture_resource, expand, matrix_number, n, picture,
+    picture_in, rgb, shrink_matrix,
 };
 use super::place::{
     END, Isolation, add_page_resources, add_resources, begin, check, check_on_top, contents, free_font_name, isolation, page_fonts, page_list, place,
@@ -273,7 +273,7 @@ fn add_background_in_place(doc: &mut Document, pages: &[usize], bg: &Background,
         match &bg.source {
             Some(src) => {
                 content.push_str(&format!("/PCGS{} gs\n", (opacity * 100.0).round() as i64));
-                content.push_str(&picture(src, (w, h), bg.scale, 0.0, [0.0; 2]));
+                content.push_str(&picture_in(src, (w, h), bg.scale, 0.0, [0.0; 2], bg.stretch));
             }
             None => content.push_str(&format!("/PCGS{} gs\n{}\n0 0 {} {} re f\n", (opacity * 100.0).round() as i64, rgb(bg.color), n(w), n(h))),
         }

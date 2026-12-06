@@ -99,6 +99,7 @@ mod split_view_find;
 mod split_view_render;
 mod stamps;
 mod status_layers;
+mod template_buttons;
 mod text_select;
 mod theme;
 mod theme_button;

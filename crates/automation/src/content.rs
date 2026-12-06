@@ -215,6 +215,33 @@ impl Automation {
         Ok(out)
     }
 
+    /// `cover_sheet_add`: the build's cover sheet behind page `page`, stretched to the page,
+    /// replacing the page's background.
+    pub(crate) fn cover_sheet_add(&mut self, a: &Args) -> Result<Value> {
+        let page = self.page(a)?;
+        let edit = self.templates.cover_edit(page).map_err(failed)?;
+        let mut out = self.apply(a, edit)?;
+        out["page"] = json!(page + 1);
+        Ok(out)
+    }
+
+    /// `stamp_picture_add`: the stamp picture `name` under the text of page `page`, as
+    /// page_add_image with behind places it.
+    pub(crate) fn stamp_picture_add(&mut self, a: &Args) -> Result<Value> {
+        let page = self.page(a)?;
+        let stamp = self.templates.stamp(a.str("name")?).map_err(failed)?;
+        let info = &self.doc(a)?.info.pages[page];
+        let (pw, ph) = (info.width as f64, info.height as f64);
+        let before: Vec<_> = self.doc(a)?.added().iter().filter(|x| x.page == page).map(|x| x.obj).collect();
+        let mut out = self.apply(a, stamp.edit(page, (pw, ph)))?;
+        let mine: Vec<_> = self.doc(a)?.added().iter().filter(|x| x.page == page).collect();
+        let new = mine.iter().position(|x| !before.contains(&x.obj));
+        out["index"] = json!(new.map(|i| i + 1));
+        out["rect"] = json!(new.and_then(|i| mine.get(i)).map(|x| to_view(x.content.rect(), ph)));
+        out["hidden_behind"] = json!(hidden_behind(self.doc(a)?, page));
+        Ok(out)
+    }
+
     fn item(&self, a: &Args) -> Result<(usize, usize, AddedContent, f64)> {
         let page = self.page(a)?;
         let doc = self.doc(a)?;

@@ -169,6 +169,18 @@ pub(crate) fn decode_source(bytes: &[u8]) -> Result<DynamicImage, SignatureImage
     Ok(image)
 }
 
+/// Make near-white pixels of RGBA `raw` transparent: fully from `cutoff` (the darkest channel's
+/// level), fading over `feather` levels below it, keeping darker ink.
+pub(crate) fn clear_white(raw: &mut [u8], cutoff: u8, feather: u8) {
+    let high = f32::from(cutoff);
+    let span = f32::from(feather.max(1));
+    for px in raw.as_chunks_mut::<4>().0 {
+        let whiteness = f32::from(px[0].min(px[1]).min(px[2]));
+        let keep = ((high - whiteness) / span).clamp(0.0, 1.0);
+        px[3] = (f32::from(px[3]) * keep).round() as u8;
+    }
+}
+
 fn encode_png(w: u32, h: u32, raw: Vec<u8>) -> Result<(Vec<u8>, Vec<u8>), SignatureImageError> {
     let img = craft_image_codecs::Image::from_u8(w, h, craft_image_codecs::ChannelLayout::Rgba, raw.clone())
         .map_err(|e| SignatureImageError::Decode(e.to_string()))?;
@@ -220,13 +232,7 @@ impl SignatureImage {
         let [w, h] = self.size;
         let (w32, h32) = (u32::try_from(w).map_err(|_| SignatureImageError::Size)?, u32::try_from(h).map_err(|_| SignatureImageError::Size)?);
         let mut raw = self.rgba.as_ref().clone();
-        let high = f32::from(cutoff);
-        let span = f32::from(feather.max(1));
-        for px in raw.as_chunks_mut::<4>().0 {
-            let whiteness = f32::from(px[0].min(px[1]).min(px[2]));
-            let keep = ((high - whiteness) / span).clamp(0.0, 1.0);
-            px[3] = (f32::from(px[3]) * keep).round() as u8;
-        }
+        clear_white(&mut raw, cutoff, feather);
         let (bytes, raw) = encode_png(w32, h32, raw)?;
         Ok(Self { bytes: Arc::new(bytes), rgba: Arc::new(raw), size: [w, h] })
     }

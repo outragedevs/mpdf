@@ -1158,7 +1158,13 @@ impl crate::PdfCraftApp {
 
     /// [`Self::add_image`], over the page (`behind` false) or under its own text and pictures.
     pub fn add_image_on_layer(&mut self, name: String, bytes: Vec<u8>, behind: bool) {
-        let Some((i, id)) = self.active_ids() else { return };
+        self.add_image_at(name, std::sync::Arc::new(bytes), behind, None);
+    }
+
+    /// [`Self::add_image_on_layer`] in the display box `rect` of the current page (`None`: in the
+    /// middle at its natural size). Returns whether it was added.
+    pub(crate) fn add_image_at(&mut self, name: String, bytes: std::sync::Arc<Vec<u8>>, behind: bool, rect: Option<[f64; 4]>) -> bool {
+        let Some((i, id)) = self.active_ids() else { return false };
         let page = self.views[i].current;
         let before_img = self.session.get(id).map_or(0, |d| d.page_images(page).len());
         // An image behind the content is listed after the ones already there and before every
@@ -1167,20 +1173,22 @@ impl crate::PdfCraftApp {
             let on_page = d.added().iter().filter(|a| a.page == page);
             if behind { on_page.filter(|a| matches!(&a.content, AddedContent::Image(img) if img.behind)).count() } else { on_page.count() }
         });
-        if self.apply_edit(Edit::AddImage { page, rect: None, name, bytes: std::sync::Arc::new(bytes), behind }) {
-            self.views[i].content.selected = Some((page, before_added));
-            self.views[i].content.select_added = Some((page, before_added));
-            // The image controller follows the page's pictures in drawing order, where one behind
-            // the content is not the last: find the new item's own picture.
-            let drawn = self.session.get(id).and_then(|d| {
-                let AddedContent::Image(new) = &d.added().iter().filter(|a| a.page == page).nth(before_added)?.content else { return None };
-                d.page_images(page).iter().position(|picture| picture.object == Some(new.image))
-            });
-            self.views[i].image_selection = Some(crate::edit_text_ui::ImageSelection::at(page, drawn.unwrap_or(before_img)));
-            self.quick_tool = crate::QuickTool::EditText;
-            self.left = crate::LeftPanel::Tool("edit");
-            self.left_open = true;
+        if !self.apply_edit(Edit::AddImage { page, rect, name, bytes, behind }) {
+            return false;
         }
+        self.views[i].content.selected = Some((page, before_added));
+        self.views[i].content.select_added = Some((page, before_added));
+        // The image controller follows the page's pictures in drawing order, where one behind
+        // the content is not the last: find the new item's own picture.
+        let drawn = self.session.get(id).and_then(|d| {
+            let AddedContent::Image(new) = &d.added().iter().filter(|a| a.page == page).nth(before_added)?.content else { return None };
+            d.page_images(page).iter().position(|picture| picture.object == Some(new.image))
+        });
+        self.views[i].image_selection = Some(crate::edit_text_ui::ImageSelection::at(page, drawn.unwrap_or(before_img)));
+        self.quick_tool = crate::QuickTool::EditText;
+        self.left = crate::LeftPanel::Tool("edit");
+        self.left_open = true;
+        true
     }
 
     /// Whether there is an image in the in-memory clipboard or system clipboard ready to paste.
