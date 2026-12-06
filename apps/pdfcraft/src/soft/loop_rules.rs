@@ -31,6 +31,14 @@ pub(crate) enum PaintAnswer {
     Nothing,
 }
 
+/// Whether a `Resized` event needs an immediate synchronous frame before the handler returns:
+/// only when the window has pixels and the kept picture no longer matches it (`needs_whole`).
+/// Restoring a minimized window at its previous size keeps its pixels valid, so the uncover or
+/// redraw path can present them once without a synchronous full repaint beforehand.
+pub(crate) fn resize_repaints_now(width: u32, height: u32, needs_whole: bool) -> bool {
+    width > 0 && height > 0 && needs_whole
+}
+
 /// How a `RedrawRequested` is answered. `requested_by_us` when the runner asked for it to show a
 /// frame; `needs_whole` when the next frame must be drawn whole (the kept pixels are not the
 /// window's picture); `update` is the part of `window` Windows wants drawn again, `None` when it
@@ -426,6 +434,14 @@ mod tests {
         assert_eq!(answer_paint(false, true, Some(r), window), PaintAnswer::Frame);
         // Winit counts the whole window as drawn after the request: an unknown area is all of it.
         assert_eq!(answer_paint(false, false, None, window), PaintAnswer::Kept(window));
+    }
+
+    #[test]
+    fn only_a_real_resize_repaints_synchronously() {
+        assert!(resize_repaints_now(1920, 1080, true), "new size needs an immediate frame");
+        assert!(!resize_repaints_now(1920, 1080, false), "restore at the same size reuses kept pixels");
+        assert!(!resize_repaints_now(0, 0, true), "minimized window has no pixels");
+        assert!(!resize_repaints_now(1920, 0, true), "degenerate size has no pixels");
     }
 
     #[test]

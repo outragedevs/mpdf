@@ -74,7 +74,7 @@ use super::damage::ScrollRegion;
 use super::fault::Fault;
 use super::loop_rules::{
     FAILING_FOR, FailureRun, OwedFrame, PaintAnswer, RESTART_POLL, RESTART_WAIT, Recovery, RestartWait, SessionWatch, answer_paint, drawn_frame,
-    next_wake, paced_interval, pass_input, restart_retry_after, restart_wait, retry_after, saves_geometry, waits_for_retry,
+    next_wake, paced_interval, pass_input, resize_repaints_now, restart_retry_after, restart_wait, retry_after, saves_geometry, waits_for_retry,
 };
 use super::pacing::{HIDDEN_INTERVAL, earliest_frame, interval_fps, needs_paint, wake_at};
 use super::painter::Painter;
@@ -434,10 +434,11 @@ impl Handler<'_> {
     fn present_kept(&mut self, event_loop: &ActiveEventLoop, area: PixelRect) {
         let Some(running) = self.running.as_mut() else { return };
         match running.present_kept(area) {
-            Ok(()) => {
+            Ok(true) => {
                 log::debug!("presented kept pixels {area:?}");
                 self.presented();
             }
+            Ok(false) => {}
             Err(e) => self.paint_failed(event_loop, e),
         }
     }
@@ -852,11 +853,28 @@ impl<'a> Running<'a> {
         self.hwnd.as_ref().and_then(|hwnd| hwnd.GetUpdateRect(false)).map(update_area)
     }
 
-    /// Copies `area` again from the pixels presented last. A panic in the painter is an error
-    /// here, like a failed copy.
-    fn present_kept(&mut self, area: PixelRect) -> Result<(), String> {
+    /// Tells Windows that `area` (clipped to the current window) has been painted and flushed to
+    /// the window, preventing a duplicate full-window `WM_PAINT` / `expose` copy right after a
+    /// restore or resize present.
+    fn validate_area(&self, area: PixelRect) {
+        let area = area.intersect(self.pixels());
+        if let Some(hwnd) = &self.hwnd
+            && !area.is_empty()
+        {
+            let rect = winsafe::RECT { left: area.x0, top: area.y0, right: area.x1, bottom: area.y1 };
+            let _ = hwnd.ValidateRect(Some(rect));
+        }
+    }
+
+    /// Copies `area` again from the kept pixels. Returns `Ok(true)` when pixels reached the
+    /// window (and validates `area` with Windows). A panic in the painter is an error here.
+    fn present_kept(&mut self, area: PixelRect) -> Result<bool, String> {
         let painter = &mut self.painter;
-        guarded(|| painter.present_kept(area)).and_then(|copied| copied)
+        let copied = guarded(|| painter.present_kept(area)).and_then(|copied| copied)?;
+        if copied {
+            self.validate_area(area);
+        }
+        Ok(copied)
     }
 
     /// Adds `area` to what the next frame presents. A panic in the painter is an error here.
@@ -889,9 +907,10 @@ impl<'a> Running<'a> {
                 self.session_event();
                 // The size in the event can be stale; the painter reads the window's own, and
                 // draws whole when it differs from the last frame's. A minimized window reports no
-                // size and is not drawn; restored at its old size, its kept pixels still hold.
+                // size and is not drawn; restored at its old size, its kept pixels still hold so
+                // it does not need an immediate synchronous repaint before the uncover/redraw.
                 let size = self.window.inner_size();
-                now = size.width > 0 && size.height > 0;
+                now = resize_repaints_now(size.width, size.height, self.painter.needs_whole(&self.window));
             }
             WindowEvent::ScaleFactorChanged { .. } => {
                 self.session_event();
@@ -1038,9 +1057,10 @@ impl<'a> Running<'a> {
         let scroll = scroll_shift::take(&self.ctx).and_then(|shift| ScrollRegion::from_published(shift, pixels_per_point, window));
         let floating: Vec<PixelRect> =
             scroll_shift::take_floating(&self.ctx).into_iter().map(|rect| PixelRect::from_points(rect, pixels_per_point)).collect();
-        // What Windows wants redrawn (uncovered, restored): presenting this frame validates the
-        // whole window, so a region still pending would never be asked for again.
-        if let Some(rect) = self.update_area() {
+        // What Windows wants redrawn (uncovered, restored): presenting this frame covers it, and
+        // validating it once presented avoids a duplicate full-window `WM_PAINT` after resize.
+        let exposed = self.update_area();
+        if let Some(rect) = exposed {
             self.expose(rect)?;
         }
         let mut screenshots = Vec::new();
@@ -1077,6 +1097,9 @@ impl<'a> Running<'a> {
             match result {
                 Ok((painted, image)) => {
                     let presented_at = painted.reached_window().then(Instant::now);
+                    if let (true, Some(rect)) = (painted.reached_window(), exposed) {
+                        self.validate_area(rect);
+                    }
                     log::trace!("painted {} pixels of {} meshes in {:?}", painted.pixels, primitives.len(), started.elapsed());
                     if let Some(image) = image.map(Arc::new) {
                         for callback in screenshots.drain(..) {
