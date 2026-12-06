@@ -76,10 +76,10 @@ impl PdfCraftApp {
     }
 
     /// Whether tool `panel` is open and at work. Modern: while its panel shows in the Tools pane.
-    /// Klassisch: while its row shows, the pane expanded or collapsed (the row is the tool), not in
-    /// Read mode, which hides the row. The one test for every "is this tool in use" question.
+    /// Klassisch: while its row shows, the pane expanded or collapsed (the row is the tool): not in
+    /// Read mode, which hides the row, nor under the Werkzeuge tab, which hides the document. The one test for every "is this tool in use" question.
     pub fn tool_in_use(&self, panel: LeftPanel) -> bool {
-        self.left == panel && if self.classic() { self.mode != crate::Mode::Read } else { self.left_open }
+        self.left == panel && if self.classic() { self.mode != crate::Mode::Read && self.classic_document_shown() } else { self.left_open }
     }
 
     /// The tool whose row shows under the toolbar: an open tool's catalog group, or Organize pages

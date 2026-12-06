@@ -251,3 +251,16 @@ fn space_let_go_after_closing_a_tool_gives_back_select() {
     app.close_classic_tool();
     assert_eq!(app.space_hand, Some(QuickTool::Select), "letting go of Space won't bring the highlighter back");
 }
+
+#[test]
+fn klassischs_file_close_shows_ctrl_f4() {
+    let ctx = egui::Context::default();
+    let close = |app: &PdfCraftApp| {
+        let bar = craft_menu::layout(&app.menu_bar(&ctx), Target::Linux, &crate::menus::layout_options()).bar;
+        bar.items().iter().find(|it| it.command.id == "file.close").and_then(|it| it.shortcut)
+    };
+    let f4 = crate::menus::chord(commands::Shortcut::cmd("F4"));
+    assert!(f4.is_some());
+    assert_eq!(close(&app(UiLayout::Classic)), f4, "Ctrl+F4, as Windows programs show it");
+    assert_ne!(close(&app(UiLayout::Modern)), f4, "Modern keeps Ctrl+W");
+}

@@ -414,6 +414,9 @@ impl PdfCraftApp {
                 None => (id.to_owned(), None),
             },
         };
+        // Klassisch's File ▸ Close shows Ctrl+F4, as Windows programs do (Ctrl+W works as well,
+        // `registry_shortcuts`). Not on macOS, where ⌃F4 moves between windows.
+        let shortcut = if id == "file.close" && self.classic() && !mac { Some(commands::Shortcut::cmd("F4")) } else { shortcut };
         let mut item = Item::new(id, label.map_or(english, str::to_owned));
         if let Some(c) = shortcut.and_then(chord) {
             item = item.shortcut(c);

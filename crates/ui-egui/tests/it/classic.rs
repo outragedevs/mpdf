@@ -576,6 +576,11 @@ fn edit_a_pdf_stays_at_work_with_the_pane_collapsed() {
     h.state_mut().execute("view.read_mode");
     h.run_steps(2);
     assert!(!h.state().tool_in_use(pdfcraft_ui_egui::LeftPanel::Tool("edit")), "not under Read mode");
+    h.state_mut().execute("view.read_mode");
+    h.run_steps(2);
+    h.get_by_role_and_label(Role::Tab, "Tools").click();
+    h.run_steps(3);
+    assert!(!h.state().tool_in_use(pdfcraft_ui_egui::LeftPanel::Tool("edit")), "nor under the Werkzeuge tab (no OCR of a hidden page)");
 }
 
 #[test]
