@@ -111,6 +111,9 @@ pub(crate) fn tool_list(app: &mut PdfCraftApp, ui: &mut egui::Ui, t: &Tokens) {
             app.left_open = false;
         }
         ui.label(egui::RichText::new(tl!("Tools")).font(theme::semibold(15.5)).color(t.text));
+        // The office template buttons, in a group of their own at the pane's top (only in a build
+        // with the pictures).
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| crate::template_buttons::buttons(app, ui));
     });
     ui.add_space(6.0);
     let search_id = egui::Id::unique("classic-tool-search");
@@ -193,6 +196,14 @@ pub(crate) fn tool_strip(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
         .frame(egui::Frame::NONE.fill(t.chrome).inner_margin(egui::Margin::symmetric(0, 6)).stroke(Stroke::new(1.0, t.divider)))
         .show(ui, |ui| {
             ui.vertical_centered(|ui| {
+                // The office template buttons, a group of their own at the strip's top (only in a
+                // build with the pictures).
+                if crate::template_buttons::height(app) > 0.0 {
+                    ui.scope(|ui| crate::template_buttons::buttons(app, ui));
+                    let y = ui.cursor().top() + 2.0;
+                    ui.painter().hline(ui.max_rect().x_range().shrink(8.0), y, Stroke::new(1.0, t.divider));
+                    ui.add_space(6.0);
+                }
                 ui.spacing_mut().item_spacing.y = 4.0;
                 let tip = crate::commands::command_tip(ui.ctx(), tl!("Expand the tools pane ({key})"), "view.tools_pane");
                 if icons::button(ui, "chevrons-left", 28.0, false, &tip).clicked() {

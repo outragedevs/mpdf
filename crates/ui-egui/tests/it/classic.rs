@@ -361,3 +361,50 @@ fn the_tool_row_closes_with_the_page_grid_while_the_pane_is_collapsed() {
     h.run_steps(3);
     assert_eq!(h.state().left, pdfcraft_ui_egui::LeftPanel::AllTools, "the tool closes with its grid");
 }
+
+const COVER_TIP: &str = "Cover sheet: put it behind this page";
+const STAMP_TIP: &str = "Stamp: put a signature under this page's text";
+
+fn templates() -> pdfcraft_engine::templates::Templates {
+    use pdfcraft_engine::templates::{TemplatePicture, Templates};
+    let png = |w: u32, h: u32, rgba: [u8; 4]| {
+        let img = craft_image_codecs::Image::from_u8(w, h, craft_image_codecs::ChannelLayout::Rgba, rgba.repeat((w * h) as usize)).unwrap();
+        craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap()
+    };
+    Templates {
+        cover: Some(TemplatePicture::new("cover", "cover.png", png(4, 6, [30, 90, 200, 255]))),
+        stamps: vec![TemplatePicture::new("Anna Muster", "Anna Muster.png", png(20, 10, [200, 30, 30, 255]))],
+    }
+}
+
+#[test]
+fn the_template_buttons_head_the_tool_pane_expanded_and_collapsed() {
+    let mut h = harness("classic", |app| app.templates = templates());
+    let more = h.get_by_role_and_label(Role::Button, "More tools").rect();
+    let cover = h.get_by_label(COVER_TIP).rect();
+    assert!(
+        cover.left() > WIDTH - 320.0 && cover.bottom() < h.get_by_role_and_label(Role::Button, "Create a PDF").rect().top(),
+        "at the pane's top: {cover:?}"
+    );
+    assert!(more.left() > WIDTH - 320.0);
+    assert!(h.query_by_label(STAMP_TIP).is_some());
+    h.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::F4);
+    h.run_steps(3);
+    let cover = h.get_by_label(COVER_TIP).rect();
+    let first = h.get_by_role_and_label(Role::Button, "Create a PDF").rect();
+    assert!(cover.right() > WIDTH - 46.0 && cover.bottom() < first.top(), "above the tools in the strip: {cover:?} {first:?}");
+    // They act as in Modern: the cover goes behind the page.
+    h.get_by_label(COVER_TIP).click();
+    h.run_steps(3);
+    let s = h.state();
+    assert!(s.session.get(s.views[0].id).unwrap().can_undo().is_some(), "the cover sheet was added");
+}
+
+#[test]
+fn a_build_without_template_pictures_shows_no_template_buttons() {
+    let mut h = harness("classic", |app| app.templates = Default::default());
+    assert!(h.query_by_label(COVER_TIP).is_none());
+    h.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::F4);
+    h.run_steps(3);
+    assert!(h.query_by_label(COVER_TIP).is_none() && h.query_by_label(STAMP_TIP).is_none());
+}
