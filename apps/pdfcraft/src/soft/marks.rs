@@ -11,20 +11,24 @@ use egui::epaint::Vertex;
 use super::damage::{ContentRect, Damage, ScrollRegion, area, mix};
 use super::raster::{Piece, PixelRect, Quad, SUBPIXEL, pieces, quantise};
 
-/// What every triangle of a mesh shares wherever it is drawn: its texture and the texture's
-/// contents (`version`, which changes whenever its pixels do).
-pub(crate) fn texture_seed(texture: TextureId, version: u64) -> u64 {
-    let id = match texture {
+/// What every triangle of a mesh shares wherever it is drawn: its texture. Each triangle folds
+/// in the version of the texture region its UVs sample (`texture_version`).
+pub(crate) fn texture_seed(texture: TextureId) -> u64 {
+    match texture {
         TextureId::Managed(id) => mix(1, id),
         TextureId::User(id) => mix(2, id),
-    };
-    mix(id, version)
+    }
 }
 
-/// What every triangle of a mesh drawn where egui put it shares: its texture, the texture's
-/// contents and the clip.
-pub(crate) fn mesh_seed(texture: TextureId, version: u64, clip: PixelRect) -> u64 {
-    [clip.x0 as u64, clip.y0 as u64, clip.x1 as u64, clip.y1 as u64].into_iter().fold(texture_seed(texture, version), mix)
+/// What every triangle of a mesh drawn where egui put it shares: its texture and the clip.
+pub(crate) fn mesh_seed(texture: TextureId, clip: PixelRect) -> u64 {
+    [clip.x0 as u64, clip.y0 as u64, clip.x1 as u64, clip.y1 as u64].into_iter().fold(texture_seed(texture), mix)
+}
+
+/// What every triangle of a scroll region's content mesh shares: its texture and the content
+/// anchor it is drawn relative to.
+pub(crate) fn content_seed(texture: TextureId, anchor: [i64; 2]) -> u64 {
+    [3, anchor[0] as u64, anchor[1] as u64].into_iter().fold(texture_seed(texture), mix)
 }
 
 /// Content pixels between the anchors meshes of scrolled content are drawn from.
@@ -57,7 +61,14 @@ fn vertex_hash(hash: u64, vertex: &Vertex) -> u64 {
 /// `draw_mesh` draws), as the two can differ by a pixel's blend. Indices themselves are left out:
 /// they shift whenever anything earlier in the mesh changes, and everything after it would be
 /// redrawn.
-pub(crate) fn mark(damage: &mut Damage, mesh: &egui::Mesh, clip: PixelRect, scale: f32, seed: u64) -> PixelRect {
+pub(crate) fn mark(
+    damage: &mut Damage,
+    mesh: &egui::Mesh,
+    clip: PixelRect,
+    scale: f32,
+    seed: u64,
+    texture_version: impl Fn(&Vertex, &Vertex, &Vertex) -> u64,
+) -> PixelRect {
     let mut bounds = PixelRect::default();
     if clip.is_empty() {
         return bounds;
@@ -73,7 +84,7 @@ pub(crate) fn mark(damage: &mut Damage, mesh: &egui::Mesh, clip: PixelRect, scal
         if area.is_empty() {
             continue;
         }
-        let hash = vertex_hash(vertex_hash(vertex_hash(mix(seed, path), a), b), c);
+        let hash = vertex_hash(vertex_hash(vertex_hash(mix(mix(seed, path), texture_version(a, b, c)), a), b), c);
         // What a rectangle paints alike matters only over the scroll region; elsewhere it isn't
         // worked out at all (most rectangles are glyphs outside it). What floats over the
         // region's content tiles without painting alike is noted for the whole mesh at once: the
@@ -144,9 +155,9 @@ impl Floating {
 /// region's content tiles. Returns the window pixels the mesh may touch.
 ///
 /// A triangle is hashed from its corners in content coordinates, quantised to 1/[`SUBPIXEL`]
-/// pixel as the rasteriser draws them there (`MeshJob::local`), and from `anchor`, which they are
-/// drawn relative to. A mesh that scrolled by whole pixels hashes the same; one that landed a
-/// fraction or a pixel off, or whose anchor moved, does not.
+/// pixel as the rasteriser draws them there (`MeshJob::local`), and from `seed` (which carries
+/// the texture and the anchor from [`content_seed`]). A mesh that scrolled by whole pixels hashes
+/// the same; one that landed a fraction or a pixel off, or whose anchor moved, does not.
 pub(crate) fn mark_content(
     damage: &mut Damage,
     mesh: &egui::Mesh,
@@ -154,13 +165,12 @@ pub(crate) fn mark_content(
     scale: f32,
     seed: u64,
     region: ScrollRegion,
-    anchor: [i64; 2],
+    texture_version: impl Fn(&Vertex, &Vertex, &Vertex) -> u64,
 ) -> PixelRect {
     let mut bounds = PixelRect::default();
     if clip.is_empty() {
         return bounds;
     }
-    let seed = [3, anchor[0] as u64, anchor[1] as u64].into_iter().fold(seed, mix);
     let content_clip = region.content_of(clip);
     // A clip that is the region itself is what of a tile is on screen, which the damage looks
     // at by itself; any other clip is part of what a tile shows.
@@ -192,7 +202,8 @@ pub(crate) fn mark_content(
             let uv = u64::from(v.uv.x.to_bits()) << 32 | u64::from(v.uv.y.to_bits());
             mix(mix(mix(mix(hash, p.0 as u64), p.1 as u64), uv), u64::from(u32::from_le_bytes(v.color.to_array())))
         };
-        damage.add_content(area, corner(corner(corner(mix(seed, path), a, pa), b, pb), c, pc), own_clip);
+        let hash = corner(corner(corner(mix(mix(seed, path), texture_version(a, b, c)), a, pa), b, pb), c, pc);
+        damage.add_content(area, hash, own_clip);
         bounds = bounds.union(region.screen_of(area).intersect(region.rect));
     }
     bounds
@@ -224,7 +235,7 @@ mod tests {
     fn redrawn(damage: &mut Damage, mesh: &egui::Mesh) -> Vec<PixelRect> {
         let clip = PixelRect::new(0, 0, 128, 128);
         damage.begin(128, 128, 7, None);
-        mark(damage, mesh, clip, 1.0, 11);
+        mark(damage, mesh, clip, 1.0, 11, |_, _, _| 1);
         damage.finish()
     }
 
@@ -282,7 +293,7 @@ mod tests {
             for top in pages {
                 let mesh = page(top);
                 let anchor = content_anchor(&mesh, scale, region);
-                mark_content(&mut damage, &mesh, region.rect, scale, 11, region, anchor);
+                mark_content(&mut damage, &mesh, region.rect, scale, content_seed(mesh.texture_id, anchor), region, |_, _, _| 1);
             }
             damage.finish()
         };
@@ -331,7 +342,7 @@ mod tests {
         let mut damage = Damage::default();
         damage.begin(100, 100, 7, Some(region));
         let anchor = content_anchor(&mesh, 1.0, region);
-        let bounds = mark_content(&mut damage, &mesh, region.rect, 1.0, 11, region, anchor);
+        let bounds = mark_content(&mut damage, &mesh, region.rect, 1.0, content_seed(mesh.texture_id, anchor), region, |_, _, _| 1);
         assert!(bounds.is_empty() || bounds.intersect(region.rect) == bounds, "{bounds:?}");
         assert!(damage.finish().iter().all(|r| r.intersect(PixelRect::new(0, 0, 100, 100)) == *r));
     }

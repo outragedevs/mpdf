@@ -7,11 +7,11 @@
 
 use std::collections::HashMap;
 
-use egui::epaint::{ClippedPrimitive, ClippedShape, ImageData, Primitive};
-use egui::{TextureId, TexturesDelta};
+use egui::epaint::{ClippedPrimitive, ClippedShape, ImageData, Primitive, Vertex};
+use egui::{TextureId, TextureOptions, TextureWrapMode, TexturesDelta};
 
 use super::damage::{Damage, ScrollRegion, area, mix, present_bounds};
-use super::marks::{content_anchor, mark, mark_content, mesh_seed, texture_seed};
+use super::marks::{content_anchor, content_seed, mark, mark_content, mesh_seed};
 use super::raster::{MeshJob, PixelRect, SUBPIXEL, Target, Texture, blit_exact, draw_mesh, pack};
 use super::stats::Painted;
 use pdfcraft_ui_egui::scroll_shift::{self, ContentMark};
@@ -59,10 +59,167 @@ pub(crate) struct ScrollPresent {
     pub copy: Vec<PixelRect>,
 }
 
+/// Side of one versioned texel block in [`Stored`]. Small enough that a glyph patch in the font
+/// atlas touches only one or two blocks, and coarse enough that a 2048×512 atlas needs only 2 KiB
+/// of block versions.
+const TEX_BLOCK: usize = 64;
+
+/// Maximum number of blocks [`Stored::version_for_triangle`] scans before falling back to the
+/// texture's latest version (sound, and avoids scanning wide grids on large meshes).
+const MAX_SCANNED_BLOCKS: usize = 64;
+
 struct Stored {
     texture: Texture,
-    /// Changes whenever the pixels do, so what is drawn with the texture is redrawn.
+    /// Latest change counter on this texture; returned conservatively when block lookup falls back.
     version: u64,
+    /// Version shared by every texel while `blocks` is empty (textures uploaded whole and never
+    /// patched — e.g. page tiles — keep `blocks` empty and pay zero per-block memory).
+    base_version: u64,
+    /// Per-[`TEX_BLOCK`]×[`TEX_BLOCK`] version grid, populated lazily on the first partial patch
+    /// or height-preserving growth of a `ClampToEdge` texture.
+    blocks: Vec<u64>,
+    block_cols: usize,
+    block_rows: usize,
+}
+
+impl Stored {
+    fn whole(texture: Texture, version: u64) -> Self {
+        Self { texture, version, base_version: version, blocks: Vec::new(), block_cols: 0, block_rows: 0 }
+    }
+
+    fn bump_all(&mut self, version: u64) {
+        self.version = version;
+        self.base_version = version;
+        self.blocks.clear();
+        self.block_cols = 0;
+        self.block_rows = 0;
+    }
+
+    fn apply_patch(&mut self, pos: [usize; 2], image: &egui::ColorImage, options: TextureOptions, version: u64) {
+        let options_changed = self.texture.options != options;
+        self.texture.patch(pos, image);
+        self.texture.options = options;
+        self.version = version;
+        let (w, h) = (self.texture.width(), self.texture.height());
+        if options_changed || self.texture.options.wrap_mode != TextureWrapMode::ClampToEdge || w == 0 || h == 0 {
+            self.bump_all(version);
+            return;
+        }
+        let [x, y] = pos;
+        let patch_w = image.size[0];
+        let actual_w = patch_w.min(w.saturating_sub(x));
+        let actual_h = image.pixels.len().checked_div(patch_w).unwrap_or(0).min(h.saturating_sub(y));
+        if actual_w == 0 || actual_h == 0 {
+            return;
+        }
+        let cols = w.div_ceil(TEX_BLOCK);
+        let rows = h.div_ceil(TEX_BLOCK);
+        if self.blocks.is_empty() {
+            let Some(len) = cols.checked_mul(rows) else {
+                self.bump_all(version);
+                return;
+            };
+            self.blocks = vec![self.base_version; len];
+            self.block_cols = cols;
+            self.block_rows = rows;
+        }
+        let bx0 = x / TEX_BLOCK;
+        let bx1 = (x + actual_w - 1) / TEX_BLOCK;
+        let by0 = y / TEX_BLOCK;
+        let by1 = (y + actual_h - 1) / TEX_BLOCK;
+        for by in by0..=by1 {
+            let Some(row_start) = by.checked_mul(self.block_cols) else { continue };
+            if let Some(row) = self.blocks.get_mut(row_start..row_start.saturating_add(self.block_cols))
+                && let Some(slice) = row.get_mut(bx0..=bx1)
+            {
+                slice.fill(version);
+            }
+        }
+    }
+
+    fn version_for_triangle(&self, a: &Vertex, b: &Vertex, c: &Vertex) -> u64 {
+        let (w, h) = (self.texture.width(), self.texture.height());
+        if w == 0 || h == 0 {
+            return self.version;
+        }
+        // Any triangle with `v == 0.0` at all three vertices samples only texel row 0 regardless
+        // of texture height (`0.0 * h == 0.0` for both nearest and bilinear with `ClampToEdge`).
+        // All other triangles mix in `h` so any height growth invalidates them automatically.
+        let v_zero = a.uv.y == 0.0 && b.uv.y == 0.0 && c.uv.y == 0.0;
+        let finalize = |ver: u64| if v_zero { ver } else { mix(ver, h as u64) };
+        if self.blocks.is_empty() {
+            return finalize(self.base_version);
+        }
+        const UV_LIMIT: f32 = 1.0e6;
+        let uv_ok = |uv: egui::Pos2| uv.x.is_finite() && uv.y.is_finite() && uv.x.abs() <= UV_LIMIT && uv.y.abs() <= UV_LIMIT;
+        if !(uv_ok(a.uv) && uv_ok(b.uv) && uv_ok(c.uv)) {
+            return finalize(self.version);
+        }
+        let (wf, hf) = (w as f32, h as f32);
+        let (max_x, max_y) = ((w - 1) as f32, (h - 1) as f32);
+        let clamp_idx = |v: f32, max_f: f32, limit: usize| (v.clamp(0.0, max_f) as usize).min(limit);
+        let constant_uv = a.uv.x == b.uv.x && b.uv.x == c.uv.x && a.uv.y == b.uv.y && b.uv.y == c.uv.y;
+        let (tx0, tx1, ty0, ty1) = if constant_uv {
+            // `draw_quad` (`u0 == u1 && v0 == v1`) and `draw_triangle` (`one_texel`) both sample
+            // only `Texture::nearest(u * w, v * h)`.
+            let tx = clamp_idx((a.uv.x * wf).floor(), max_x, w - 1);
+            let ty = clamp_idx((a.uv.y * hf).floor(), max_y, h - 1);
+            (tx, tx, ty, ty)
+        } else {
+            let u_min = a.uv.x.min(b.uv.x).min(c.uv.x);
+            let u_max = a.uv.x.max(b.uv.x).max(c.uv.x);
+            let v_min = a.uv.y.min(b.uv.y).min(c.uv.y);
+            let v_max = a.uv.y.max(b.uv.y).max(c.uv.y);
+            // Expand by 1 texel on every side to cover bilinear taps (`floor(u - 0.5)` .. `+1`),
+            // `own_size` copy tolerance, and floating-point interpolation rounding.
+            let tx0 = clamp_idx((u_min * wf).floor() - 1.0, max_x, w - 1);
+            let tx1 = clamp_idx((u_max * wf).ceil() + 1.0, max_x, w - 1);
+            let ty0 = clamp_idx((v_min * hf).floor() - 1.0, max_y, h - 1);
+            let ty1 = clamp_idx((v_max * hf).ceil() + 1.0, max_y, h - 1);
+            (tx0, tx1, ty0, ty1)
+        };
+        let (bx0, bx1) = (tx0 / TEX_BLOCK, tx1 / TEX_BLOCK);
+        let (by0, by1) = (ty0 / TEX_BLOCK, ty1 / TEX_BLOCK);
+        if by1 >= self.block_rows || bx1 >= self.block_cols {
+            return finalize(self.version);
+        }
+        let count = (bx1 - bx0 + 1).saturating_mul(by1 - by0 + 1);
+        if count > MAX_SCANNED_BLOCKS {
+            return finalize(self.version);
+        }
+        let mut all_same = true;
+        let mut first = 0_u64;
+        let mut folded = 0_u64;
+        let mut seen = false;
+        for by in by0..=by1 {
+            let Some(row_start) = by.checked_mul(self.block_cols) else {
+                return finalize(self.version);
+            };
+            let Some(row) = self.blocks.get(row_start..row_start.saturating_add(self.block_cols)) else {
+                return finalize(self.version);
+            };
+            let Some(slice) = row.get(bx0..=bx1) else {
+                return finalize(self.version);
+            };
+            for &bv in slice {
+                if !seen {
+                    first = bv;
+                    seen = true;
+                } else if bv != first {
+                    all_same = false;
+                }
+                folded = mix(folded, bv);
+            }
+        }
+        let ver = if !seen {
+            self.version
+        } else if all_same {
+            first
+        } else {
+            folded
+        };
+        finalize(ver)
+    }
 }
 
 /// One mesh of a frame, with what the two passes over it share.
@@ -279,7 +436,8 @@ impl Composer {
                 }
             };
             let clip = PixelRect::from_points(primitive.clip_rect, scale).intersect(window);
-            let version = self.textures.get(&mesh.texture_id).map_or(0, |stored| stored.version);
+            let stored = self.textures.get(&mesh.texture_id);
+            let tex_ver = |a: &Vertex, b: &Vertex, c: &Vertex| stored.map_or(0, |s| s.version_for_triangle(a, b, c));
             // Content of the scroll region is what the page view paints in its scroll area and
             // its clip keeps inside the region. Anything else over it floats and is drawn where
             // egui put it: the backdrop behind the pages and the scroll bars over them, which
@@ -289,9 +447,9 @@ impl Composer {
             let (bounds, anchor) = match content {
                 Some(region) => {
                     let anchor = content_anchor(mesh, scale, region);
-                    (mark_content(&mut self.damage, mesh, clip, scale, texture_seed(mesh.texture_id, version), region, anchor), Some(anchor))
+                    (mark_content(&mut self.damage, mesh, clip, scale, content_seed(mesh.texture_id, anchor), region, tex_ver), Some(anchor))
                 }
-                None => (mark(&mut self.damage, mesh, clip, scale, mesh_seed(mesh.texture_id, version, clip)), None),
+                None => (mark(&mut self.damage, mesh, clip, scale, mesh_seed(mesh.texture_id, clip), tex_ver), None),
             };
             items.push(Item { mesh, clip, bounds, anchor });
         }
@@ -377,14 +535,37 @@ impl Composer {
                 let version = self.versions;
                 match (update.pos, self.textures.get_mut(id)) {
                     (Some(pos), Some(stored)) => {
-                        stored.texture.patch(pos, image);
-                        stored.texture.options = update.options;
-                        stored.version = version;
+                        stored.apply_patch(pos, image, update.options, version);
                     }
                     // A patch of a texture that was never set whole has nothing to patch.
                     (Some(_), None) => log::debug!("a partial update of the unknown texture {id:?} was dropped"),
                     (None, _) => {
-                        self.textures.insert(*id, Stored { texture: Texture::new(image, update.options), version });
+                        let texture = Texture::new(image, update.options);
+                        let next = match self.textures.get(id) {
+                            Some(old) if old.texture.grew_preserving_prefix(&texture) => {
+                                let cols = texture.width().div_ceil(TEX_BLOCK);
+                                let rows = texture.height().div_ceil(TEX_BLOCK);
+                                match cols.checked_mul(rows) {
+                                    Some(len) => {
+                                        let mut blocks = vec![version; len];
+                                        // Row 0's texels are preserved verbatim, so shapes sampling
+                                        // `v == 0.0` (e.g. egui's solid fill at `(0, 0)`) keep their
+                                        // prior block versions instead of redrawing the window.
+                                        if let Some(first_row) = blocks.get_mut(..cols) {
+                                            if old.blocks.is_empty() {
+                                                first_row.fill(old.base_version);
+                                            } else if let Some(old_first_row) = old.blocks.get(..cols) {
+                                                first_row.copy_from_slice(old_first_row);
+                                            }
+                                        }
+                                        Stored { texture, version, base_version: version, blocks, block_cols: cols, block_rows: rows }
+                                    }
+                                    None => Stored::whole(texture, version),
+                                }
+                            }
+                            _ => Stored::whole(texture, version),
+                        };
+                        self.textures.insert(*id, next);
                     }
                 }
             }
