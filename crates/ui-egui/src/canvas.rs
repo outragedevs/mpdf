@@ -498,6 +498,10 @@ pub(crate) fn snapshot_tab_name(title: &str, file_name: &str, snapshot: &Snapsho
 /// Markup quadrilaterals in user space, one entry per page: (page, quads).
 pub type PageMarks = Vec<(usize, Vec<[f64; 8]>)>;
 
+/// How long a tab must stay hidden (with no view of its document on screen) before its
+/// [`RenderPool`] is parked to release OS threads, parsed `Pdf` state and per-worker image caches.
+pub(crate) const PARK_POOL_AFTER: std::time::Duration = std::time::Duration::from_secs(25);
+
 pub struct DocView {
     /// Where the tab shows (split view's panes) and the key that tells two
     /// views of one document apart (`crate::panes`).
@@ -645,6 +649,8 @@ pub struct DocView {
     /// out the double-click time, as the click may be the first of a double-click selecting a word.
     present_turn: Option<(f64, bool)>,
     last_queue: Vec<RenderRequest>,
+    /// When this tab was last seen hidden without another view of its document on screen.
+    pub(crate) hidden_since: Option<std::time::Instant>,
     /// Finished renders wait in the pool instead of reaching the view (tests): what the view
     /// shows before a raster arrives can be looked at however fast the renderer is.
     pub hold_rasters: bool,
@@ -1139,6 +1145,7 @@ impl DocView {
             last_press_pos: None,
             present_turn: None,
             last_queue: Vec::new(),
+            hidden_since: None,
             hold_rasters: false,
             viewport_w: 800.0,
             viewport_h: 600.0,

@@ -11904,3 +11904,184 @@ fn text_extract_200_pages_bench() {
         fresh_us as f64 / cached_us.max(1) as f64,
     );
 }
+
+#[test]
+fn park_shuts_down_workers_releases_parser_and_unparks_on_new_work() {
+    let bytes = Arc::new(shared_font_pdf(2));
+    let pool = RenderPool::new(bytes, 2, RenderConfig::default());
+    let req = RenderRequest { page: 0, kind: RequestKind::Pixels, scale: 1.0, ..Default::default() };
+
+    pool.set_queue(vec![req]);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let first = loop {
+        assert!(std::time::Instant::now() < deadline, "timed out on first render");
+        if let Some(page) = pool.try_recv() {
+            break page;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    };
+    assert!(first.error.is_none());
+    assert_eq!(pool.threads(), 2);
+    assert_eq!(pool.stats().parser_builds, 1);
+
+    // Clear queue and park: workers exit and drop the cached shared Pdf.
+    pool.set_queue(Vec::new());
+    pool.park();
+    assert!(pool.is_parked());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while pool.threads() > 0 {
+        assert!(std::time::Instant::now() < deadline, "parked workers did not exit");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    // Empty queues and try_recv leave the pool parked without spurious errors.
+    pool.set_queue(Vec::new());
+    assert!(pool.is_parked());
+    assert_eq!(pool.threads(), 0);
+    assert!(pool.try_recv().is_none());
+
+    // New work transparently unparks the pool with the original worker count.
+    pool.set_queue(vec![req]);
+    assert!(!pool.is_parked());
+    assert_eq!(pool.threads(), 2);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let second = loop {
+        assert!(std::time::Instant::now() < deadline, "timed out after unpark");
+        if let Some(page) = pool.try_recv() {
+            break page;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    };
+    assert!(second.error.is_none());
+    assert_eq!(second.rgba.as_ref(), first.rgba.as_ref(), "re-rendered pixels after unpark must match");
+    assert_eq!(pool.stats().parser_builds, 2, "parking released the cached shared Pdf");
+}
+
+#[test]
+fn park_while_request_in_flight_retries_cleanly_on_unpark() {
+    let bytes = Arc::new(shared_font_pdf(2));
+    let pool = RenderPool::new(bytes, 1, RenderConfig::default());
+    *lock(&pool.shared.slow_page) = Some((0, std::time::Duration::from_millis(200)));
+    let req = RenderRequest { page: 0, kind: RequestKind::Pixels, scale: 1.0, ..Default::default() };
+
+    pool.set_queue(vec![req]);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while pool.shared.render_started.load(std::sync::atomic::Ordering::Acquire) == 0 {
+        assert!(std::time::Instant::now() < deadline, "worker did not start rendering");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    // Park while page 0 is mid-render: its in-flight key must be returned from `active`.
+    pool.park();
+    assert!(pool.is_parked());
+    *lock(&pool.shared.slow_page) = None;
+
+    // Resubmitting the exact same request unparks and completes without getting stuck.
+    pool.set_queue(vec![req]);
+    assert!(!pool.is_parked());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let page = loop {
+        assert!(std::time::Instant::now() < deadline, "timed out waiting for retried request after park");
+        if let Some(page) = pool.try_recv() {
+            break page;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    };
+    assert!(page.error.is_none());
+    assert!(page.width > 0 && page.height > 0);
+}
+
+#[test]
+fn park_during_in_flight_parse_releases_parser_once_load_finishes() {
+    let bytes = Arc::new(shared_font_pdf(2));
+    let pool = RenderPool::new(bytes, 1, RenderConfig::default());
+    let entered = Arc::new(std::sync::Barrier::new(2));
+    let release = Arc::new(std::sync::Barrier::new(2));
+    *lock(&pool.shared.parse_gate) = Some(ParseGate { entered: entered.clone(), release: release.clone() });
+    let req = RenderRequest { page: 0, kind: RequestKind::Pixels, scale: 1.0, ..Default::default() };
+    pool.set_queue(vec![req]);
+
+    // Wait until the worker enters parser initialization (`ParserState::Loading`).
+    entered.wait();
+    pool.set_queue(Vec::new());
+    pool.park();
+    assert!(pool.is_parked());
+    // Let parsing finish while the pool remains parked.
+    release.wait();
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while pool.threads() > 0 {
+        assert!(std::time::Instant::now() < deadline, "parked worker did not exit after parse finished");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert!(
+        matches!(&*lock(&pool.shared.parser.state), ParserState::Empty),
+        "parser finishing after park must drop to Empty instead of pinning Pdf in Ready"
+    );
+}
+
+#[test]
+fn try_recv_retries_unpark_when_demand_remains_pending() {
+    let bytes = Arc::new(shared_font_pdf(2));
+    let pool = RenderPool::new(bytes, 1, RenderConfig::default());
+    let req = RenderRequest { page: 0, kind: RequestKind::Pixels, scale: 1.0, ..Default::default() };
+
+    // Queue work, then park while demand remains in the queue (models a failed unpark on tab return).
+    pool.set_queue(vec![req]);
+    pool.park();
+    assert!(pool.is_parked());
+
+    // Calling try_recv alone (without another set_queue) must unpark and deliver the page.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let page = loop {
+        assert!(std::time::Instant::now() < deadline, "try_recv did not retry unpark for pending demand");
+        if let Some(page) = pool.try_recv() {
+            break page;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    };
+    assert!(!pool.is_parked());
+    assert!(page.error.is_none());
+    assert!(page.width > 0 && page.height > 0);
+}
+
+#[test]
+fn repeated_park_unpark_with_blocked_worker_respects_thread_cap() {
+    let bytes = Arc::new(shared_font_pdf(2));
+    let pool = RenderPool::new(bytes, 1, RenderConfig::default()).without_replacements();
+    let entered = Arc::new(std::sync::Barrier::new(2));
+    let release = Arc::new(std::sync::Barrier::new(2));
+    let finished = Arc::new(std::sync::Barrier::new(2));
+    lock(&pool.shared.render_gates).push(RenderGate {
+        page: 0,
+        shared_generation: true,
+        claimed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        entered: entered.clone(),
+        release: release.clone(),
+        finished: finished.clone(),
+    });
+    let req = RenderRequest { page: 0, kind: RequestKind::Pixels, scale: 1.0, ..Default::default() };
+    pool.set_queue(vec![req]);
+    entered.wait();
+
+    // Repeated park/unpark while the single allowed worker is blocked must not spawn extras.
+    for _ in 0..5 {
+        pool.park();
+        pool.set_queue(vec![req]);
+        assert!(pool.threads() <= 1, "without_replacements pool must never exceed 1 thread, got {}", pool.threads());
+    }
+    assert!(pool.is_parked(), "pool stays parked while its sole thread budget is still draining");
+
+    // Once the blocked worker finishes and exits, try_recv unparks and completes the request.
+    release.wait();
+    finished.wait();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let page = loop {
+        assert!(std::time::Instant::now() < deadline, "pool did not resume after blocked worker exited");
+        if let Some(page) = pool.try_recv() {
+            break page;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    };
+    assert!(page.error.is_none());
+    assert!(!pool.is_parked());
+    assert_eq!(pool.threads(), 1);
+}
