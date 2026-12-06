@@ -19,7 +19,6 @@ use std::time::{Duration, Instant, SystemTime};
 use pdfcraft_engine::DocId;
 
 use crate::PdfCraftApp;
-use crate::panes::Place;
 
 /// Initial cadence for a focused, visible local file right after focus or a change.
 pub const IDLE: Duration = Duration::from_millis(250);
@@ -490,16 +489,24 @@ impl FileWatch {
 }
 
 impl PdfCraftApp {
-    /// The documents currently shown in a visible pane (main pane and, in split view, second pane).
-    fn visible_docs(&self) -> [Option<DocId>; 2] {
-        [
-            self.pane_front(Place::Main).and_then(|i| self.views.get(i)).map(|v| v.id),
-            self.pane_front(Place::Second).and_then(|i| self.views.get(i)).map(|v| v.id),
-        ]
+    /// The documents currently shown on screen (matching [`Self::views_on_screen`]: active/main
+    /// pane, split pane, and side-by-side comparison partner) without per-frame heap allocation.
+    fn visible_docs(&self) -> [Option<DocId>; 3] {
+        let mut docs = [None; 3];
+        let mut count = 0_usize;
+        self.for_each_view_on_screen(|i| {
+            if let Some(v) = self.views.get(i)
+                && let Some(slot) = docs.get_mut(count)
+            {
+                *slot = Some(v.id);
+                count += 1;
+            }
+        });
+        docs
     }
 
     /// The documents to watch: every unique open document with a file, while the preference is on.
-    fn watched(&self, visible: [Option<DocId>; 2]) -> impl Iterator<Item = (DocId, &str, Option<Stamp>, u64, bool)> {
+    fn watched(&self, visible: [Option<DocId>; 3]) -> impl Iterator<Item = (DocId, &str, Option<Stamp>, u64, bool)> {
         self.views.iter().enumerate().filter(|_| self.reload_changed_files).filter_map(move |(idx, v)| {
             // Deduplicate split-view tabs that show the same document.
             if self.views.get(..idx).is_some_and(|earlier| earlier.iter().any(|e| e.id == v.id)) {
