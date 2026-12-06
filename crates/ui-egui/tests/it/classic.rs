@@ -545,3 +545,20 @@ fn ctrl_tab_steps_through_start_werkzeuge_and_the_documents_in_order() {
     }
     assert_eq!(back, ["doc1", "doc0", "tools", "start"]);
 }
+
+#[test]
+fn ctrl_tab_from_werkzeuge_steps_the_main_strip_in_split_view() {
+    let mut h = harness("classic", |app| {
+        app.open_bytes("second.pdf", None, pages(2)).unwrap();
+        // The first document moves to the second pane, where it is the active one.
+        app.split_tab(0, false);
+        app.active = Some(0);
+    });
+    h.get_by_role_and_label(Role::Tab, "Tools").click();
+    h.run_steps(3);
+    assert!(h.state().all_tools_full);
+    h.state_mut().execute("view.next_tab");
+    h.run_steps(3);
+    assert!(!h.state().all_tools_full, "Werkzeuge is left");
+    assert_eq!(h.state().active, Some(1), "for the main strip's document, the one after Werkzeuge");
+}

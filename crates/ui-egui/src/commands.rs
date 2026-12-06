@@ -814,7 +814,12 @@ impl PdfCraftApp {
     /// next tab is the first and the previous one the last.
     fn step_tab(&mut self, forward: bool) {
         // The tabs of the strip being worked in: split view's second pane steps through its own.
-        let place = self.active.and_then(|i| self.place_of(i)).unwrap_or_default();
+        // Klassisch's Werkzeuge tab is on the main strip, whichever pane's document was active.
+        let place = if self.classic() && self.all_tools_full {
+            crate::panes::Place::Main
+        } else {
+            self.active.and_then(|i| self.place_of(i)).unwrap_or_default()
+        };
         let tabs = self.tabs_in(place);
         if self.classic() && place == crate::panes::Place::Main {
             self.step_classic_tab(&tabs, forward);
