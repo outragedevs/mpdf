@@ -1354,6 +1354,20 @@ impl DocView {
         self.pane.key
     }
 
+    /// Key identifying this view's content layout and scale for CPU scroll-shift tracking. When it
+    /// changes (zoom, tab switch, layout or rotation change), the painter compares tiles in place
+    /// instead of shifting pixels from the previous layout.
+    fn scroll_layout_key(&self) -> u64 {
+        let mut h = self.pane.key.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        h = (h.rotate_left(5) ^ u64::from(self.zoom.to_bits())).wrapping_mul(0x517c_c1b7_2722_0a95);
+        let flags = u64::from(matches!(self.layout, PageLayout::TwoUp))
+            | (u64::from(self.continuous) << 1)
+            | (u64::from(self.cover) << 2)
+            | (u64::from(self.show_page_gaps) << 3)
+            | (u64::from(self.rotation) << 4);
+        (h.rotate_left(5) ^ flags).wrapping_mul(0x517c_c1b7_2722_0a95)
+    }
+
     /// Where this tab shows: the main pane or split view's second pane.
     pub fn place(&self) -> crate::panes::Place {
         self.pane.place
@@ -1427,6 +1441,10 @@ struct PageEnv<'a> {
     /// A page shows its paper, not its old raster stretched, until the raster at a new scale
     /// arrives (`Effects::zoom_shows_paper`: the CPU painter).
     zoom_shows_paper: bool,
+    /// The zoom scale changed recently and is still settling (`hold_sharp_renders`). Used with
+    /// `zoom_shows_paper` to suppress the stretched backdrop while zooming without hiding it
+    /// during fixed-zoom scrolling to unloaded tiles.
+    zooming: bool,
     ppp: f32,
     precise_scroll: Vec2,
     prefs: &'a comments::CommentPrefs,
@@ -1669,52 +1687,73 @@ fn paint_page_surface(ui: &mut egui::Ui, view: &mut DocView, frame: &mut PageFra
         } else {
             None
         };
-        match view.pages.get(&i) {
-            Some(p) => {
-                if !tiled && p.tag == want_tag {
-                    // The raster is opaque and covers the page, so the paper under it is only
-                    // pixels to fill; with reduced effects it goes. Kept while an image drag
-                    // cuts holes in the raster, and under backdrops and tiles.
-                    if frame.env.reduced_effects && active_drag_suppress.is_none() {
-                        painter.set(paper_shape, egui::Shape::Noop);
-                    }
-                    paint_image_suppressed(&xf.texel_aligned(p.tex.size(), ppp), painter, p.tex.id(), 0.0, 0.0, 1.0, 1.0, active_drag_suppress, true);
-                } else if tiled || p.tag == STALE_TAG || !frame.env.zoom_shows_paper {
-                    // A backdrop, a raster kept while an edit is drawn again, or a raster at an
-                    // older scale until the new one arrives.
-                    paint_image_suppressed(&xf, painter, p.tex.id(), 0.0, 0.0, 1.0, 1.0, active_drag_suppress, true);
-                }
-                // Otherwise a raster at an older scale on the CPU painter: the paper alone until
-                // the new one arrives, a flat fill rather than a stretched picture every frame.
+        let tile_plan = (tiled && r.intersects(visible)).then(|| plan_page_tiles(view, &frame.env, slot, visible, (pw_pt, ph_pt, max_side)));
+        let all_visible_tiles_loaded = tile_plan.as_ref().is_some_and(|plan| plan.all_loaded);
+        if all_visible_tiles_loaded {
+            // Every visible pixel of the page is covered by opaque sharp tiles at `tag`, so
+            // neither the paper fill (with reduced effects) nor the low-res backdrop is needed.
+            if frame.env.reduced_effects && active_drag_suppress.is_none() {
+                painter.set(paper_shape, egui::Shape::Noop);
             }
-            None => {
-                let now = ui.input(|inp| inp.time);
-                let since = *view.waiting_since.entry(i).or_insert(now);
-                let msg = if now - since > 6.0 { "Still rendering — this page is unusually complex…" } else { "Rendering…" };
-                painter.text(r.center(), Align2::CENTER_CENTER, tl!(msg), theme::regular(12.0), t.text_faint);
+        } else {
+            match view.pages.get(&i) {
+                Some(p) => {
+                    if !tiled && p.tag == want_tag {
+                        // The raster is opaque and covers the page, so the paper under it is only
+                        // pixels to fill; with reduced effects it goes. Kept while an image drag
+                        // cuts holes in the raster, and while tiles are still loading.
+                        if frame.env.reduced_effects && active_drag_suppress.is_none() {
+                            painter.set(paper_shape, egui::Shape::Noop);
+                        }
+                        paint_image_suppressed(
+                            &xf.texel_aligned(p.tex.size(), ppp),
+                            painter,
+                            p.tex.id(),
+                            0.0,
+                            0.0,
+                            1.0,
+                            1.0,
+                            active_drag_suppress,
+                            true,
+                        );
+                    } else if (tiled && !frame.env.zooming) || p.tag == STALE_TAG || !frame.env.zoom_shows_paper {
+                        // A backdrop while scrolling at a fixed zoom to unloaded tiles, a raster
+                        // kept while an edit is drawn again, or a raster at an older scale until
+                        // the new one arrives. On the CPU painter with `zoom_shows_paper`, active
+                        // tiled zoom shows flat paper (plus any sharp tiles already loaded)
+                        // instead of stretching the low-res backdrop every frame.
+                        paint_image_suppressed(&xf, painter, p.tex.id(), 0.0, 0.0, 1.0, 1.0, active_drag_suppress, true);
+                    }
+                    // Otherwise a raster at an older scale on the CPU painter: the paper alone until
+                    // the new one arrives, a flat fill rather than a stretched picture every frame.
+                }
+                None => {
+                    let now = ui.input(|inp| inp.time);
+                    let since = *view.waiting_since.entry(i).or_insert(now);
+                    let msg = if now - since > 6.0 { "Still rendering — this page is unusually complex…" } else { "Rendering…" };
+                    painter.text(r.center(), Align2::CENTER_CENTER, tl!(msg), theme::regular(12.0), t.text_faint);
+                }
             }
         }
-        if tiled && r.intersects(visible) {
-            paint_page_tiles(ui, view, frame, slot, (pw_pt, ph_pt, max_side), active_drag_suppress);
+        if let Some(plan) = tile_plan {
+            paint_page_tiles(ui, view, frame, slot, (pw_pt, ph_pt), plan, active_drag_suppress);
         }
     }
 }
 
-/// Paints the tiles of a page too big to draw whole: the tiles of earlier zooms first, stretched
-/// (except on the CPU painter), then the visible tiles of this one, nearest the viewport centre
-/// first, asking for those missing.
-fn paint_page_tiles(
-    ui: &egui::Ui,
-    view: &mut DocView,
-    frame: &mut PageFrame<'_>,
-    slot: &PageSlot,
-    (pw_pt, ph_pt, max_side): (f32, f32, f32),
-    active_drag_suppress: Option<[f32; 4]>,
-) {
-    let PageEnv { ppp, scale, tag, .. } = frame.env;
+/// Visible tile grid for a tiled page, planned before painting so `paint_page` knows whether the
+/// sharp tiles already cover the visible area and can skip the paper fill and backdrop.
+struct PageTilePlan {
+    dw: u32,
+    dh: u32,
+    ts: u32,
+    coords: Vec<(u32, u32)>,
+    all_loaded: bool,
+}
+
+fn plan_page_tiles(view: &DocView, env: &PageEnv<'_>, slot: &PageSlot, visible: Rect, (pw_pt, ph_pt, max_side): (f32, f32, f32)) -> PageTilePlan {
+    let PageEnv { scale, tag, .. } = *env;
     let PageSlot { i, r, xf } = *slot;
-    let visible = frame.visible;
-    let painter = ui.painter();
     // Device-pixel geometry of the scaled page, and the visible part of it
     // (found by mapping the visible screen corners back into the page). Sides round
     // up as whole-page rasters do, so the last partial row and column get tiles.
@@ -1730,36 +1769,62 @@ fn paint_page_tiles(
     let (v0, v1) = corners.iter().fold((1.0f32, 0.0f32), |(a, b), c| (a.min(c.1), b.max(c.1)));
     let (vx0, vy0) = ((u0.max(0.0) * dw as f32) as u32, (v0.max(0.0) * dh as f32) as u32);
     let (vx1, vy1) = (((u1.min(1.0) * dw as f32).ceil() as u32).min(dw), ((v1.min(1.0) * dh as f32).ceil() as u32).min(dh));
-    // Tiles of earlier zooms first, stretched, the nearest scale last (on top):
-    // until the current tiles arrive, a zoom shows them rather than the backdrop. Not on the
-    // CPU painter, which shows the backdrop alone meanwhile (`zoom_shows_paper`).
-    let mut older: Vec<(f32, u32, u32, &TextureHandle)> = view
-        .tiles
-        .iter()
-        .filter(|((p, t, _, _), _)| *p == i && *t != tag && !frame.env.zoom_shows_paper)
-        .map(|((_, t, ox, oy), tex)| (tag_scale(*t), *ox, *oy, tex))
-        .collect();
-    older.sort_by(|a, b| (b.0 / scale).ln().abs().total_cmp(&(a.0 / scale).ln().abs()));
-    for (s, ox, oy, tex) in older {
-        let (ow, oh) = (device_pixels(pw_pt, s) as f32, device_pixels(ph_pt, s) as f32);
-        let [w, h] = tex.size();
-        let (x, y) = (ox as f32, oy as f32);
-        paint_image_suppressed(&xf, painter, tex.id(), x / ow, y / oh, (x + w as f32) / ow, (y + h as f32) / oh, active_drag_suppress, false);
-    }
     // Visible tiles, nearest the viewport centre first: each tile costs a full
     // page interpret, so the workers sharpen what is looked at before the edges.
-    let (vcx, vcy) = ((vx0 + vx1) as f32 / 2.0, (vy0 + vy1) as f32 / 2.0);
     let mut coords: Vec<(u32, u32)> = Vec::new();
-    for ty in vy0 / ts..=(vy1.saturating_sub(1)) / ts {
-        for tx in vx0 / ts..=(vx1.saturating_sub(1)) / ts {
-            coords.push((tx, ty));
+    let mut all_loaded = false;
+    if vx0 < vx1 && vy0 < vy1 {
+        let (vcx, vcy) = ((vx0 + vx1) as f32 / 2.0, (vy0 + vy1) as f32 / 2.0);
+        for ty in vy0 / ts..=(vy1 - 1) / ts {
+            for tx in vx0 / ts..=(vx1 - 1) / ts {
+                coords.push((tx, ty));
+            }
+        }
+        coords.sort_by(|a, b| {
+            let da = ((a.0 * ts + ts / 2) as f32 - vcx).abs() + ((a.1 * ts + ts / 2) as f32 - vcy).abs();
+            let db = ((b.0 * ts + ts / 2) as f32 - vcx).abs() + ((b.1 * ts + ts / 2) as f32 - vcy).abs();
+            da.total_cmp(&db)
+        });
+        all_loaded = !coords.is_empty()
+            && coords.iter().all(|&(tx, ty)| {
+                let (x, y) = (tx * ts, ty * ts);
+                let (w, h) = (ts.min(dw.saturating_sub(x)), ts.min(dh.saturating_sub(y)));
+                w > 0 && h > 0 && view.tiles.get(&(i, tag, x, y)).is_some_and(|tex| tex.size() == [w as usize, h as usize])
+            });
+    }
+    PageTilePlan { dw, dh, ts, coords, all_loaded }
+}
+
+/// Paints the tiles of a page too big to draw whole: the tiles of earlier zooms first, stretched
+/// (except on the CPU painter or once all visible tiles at `tag` are loaded), then the visible
+/// tiles of this one, nearest the viewport centre first, asking for those missing.
+fn paint_page_tiles(
+    ui: &egui::Ui,
+    view: &mut DocView,
+    frame: &mut PageFrame<'_>,
+    slot: &PageSlot,
+    (pw_pt, ph_pt): (f32, f32),
+    plan: PageTilePlan,
+    active_drag_suppress: Option<[f32; 4]>,
+) {
+    let PageEnv { ppp, scale, tag, .. } = frame.env;
+    let PageSlot { i, xf, .. } = *slot;
+    let PageTilePlan { dw, dh, ts, coords, all_loaded } = plan;
+    let painter = ui.painter();
+    // Tiles of earlier zooms first, stretched, the nearest scale last (on top):
+    // until the current tiles arrive, a zoom shows them rather than the backdrop. Not on the
+    // CPU painter (`zoom_shows_paper`), and not once all visible current tiles are loaded.
+    if !all_loaded && !frame.env.zoom_shows_paper {
+        let mut older: Vec<(f32, u32, u32, &TextureHandle)> =
+            view.tiles.iter().filter(|((p, t, _, _), _)| *p == i && *t != tag).map(|((_, t, ox, oy), tex)| (tag_scale(*t), *ox, *oy, tex)).collect();
+        older.sort_by(|a, b| (b.0 / scale).ln().abs().total_cmp(&(a.0 / scale).ln().abs()));
+        for (s, ox, oy, tex) in older {
+            let (ow, oh) = (device_pixels(pw_pt, s) as f32, device_pixels(ph_pt, s) as f32);
+            let [w, h] = tex.size();
+            let (x, y) = (ox as f32, oy as f32);
+            paint_image_suppressed(&xf, painter, tex.id(), x / ow, y / oh, (x + w as f32) / ow, (y + h as f32) / oh, active_drag_suppress, false);
         }
     }
-    coords.sort_by(|a, b| {
-        let da = ((a.0 * ts + ts / 2) as f32 - vcx).abs() + ((a.1 * ts + ts / 2) as f32 - vcy).abs();
-        let db = ((b.0 * ts + ts / 2) as f32 - vcx).abs() + ((b.1 * ts + ts / 2) as f32 - vcy).abs();
-        da.total_cmp(&db)
-    });
     for (tx, ty) in coords {
         let (x, y) = (tx * ts, ty * ts);
         let (w, h) = (ts.min(dw.saturating_sub(x)), ts.min(dh.saturating_sub(y)));
@@ -3509,6 +3574,7 @@ pub fn document_area(app: &mut PdfCraftApp, index: usize, ui: &mut egui::Ui) {
         show_page_edge_shadows: page_edge_shadows,
         reduced_effects,
         zoom_shows_paper,
+        zooming: sharp_held,
         ppp,
         precise_scroll,
         prefs,
@@ -3564,8 +3630,9 @@ pub fn document_area(app: &mut PdfCraftApp, index: usize, ui: &mut egui::Ui) {
     // at. A second page view on screen this pass (split view) withdraws it
     // (`scroll_shift::publish`).
     if software
-        && let Some(shift) = content_origin.and_then(|origin| crate::scroll_shift::drawn(out.inner_rect.intersect(ui.clip_rect()), origin, ppp))
+        && let Some(mut shift) = content_origin.and_then(|origin| crate::scroll_shift::drawn(out.inner_rect.intersect(ui.clip_rect()), origin, ppp))
     {
+        shift.layout_key = view.scroll_layout_key();
         crate::scroll_shift::publish(ui.ctx(), shift);
     }
     let PageOut {

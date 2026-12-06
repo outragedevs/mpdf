@@ -1035,8 +1035,7 @@ impl<'a> Running<'a> {
         // Where the pages scrolled this pass, taken every pass so none is left for a later one.
         let size = self.window.inner_size();
         let window = (usize::try_from(size.width).unwrap_or(0), usize::try_from(size.height).unwrap_or(0));
-        let scroll =
-            scroll_shift::take(&self.ctx).and_then(|shift| ScrollRegion::from_shift(shift.viewport, shift.offset_px, pixels_per_point, window));
+        let scroll = scroll_shift::take(&self.ctx).and_then(|shift| ScrollRegion::from_published(shift, pixels_per_point, window));
         let floating: Vec<PixelRect> =
             scroll_shift::take_floating(&self.ctx).into_iter().map(|rect| PixelRect::from_points(rect, pixels_per_point)).collect();
         // What Windows wants redrawn (uncovered, restored): presenting this frame validates the
