@@ -221,14 +221,15 @@ impl View {
         ]
     }
 
-    /// Ctrl+wheel turned by `delta` over the centre of the pages.
-    fn zoom_wheel(&self, delta: f32) -> Vec<egui::Event> {
+    /// Ctrl+wheel turned by `notches` over the centre of the pages, using egui's 40 pt/notch
+    /// zoom rate (matching `ScrollSpeed::apply` on desktop without relying on `raw_input_hook`).
+    fn zoom_wheel(&self, notches: f32) -> Vec<egui::Event> {
         let at = self.harness.state().views[0].viewport_rect().center();
         vec![
             egui::Event::PointerMoved(at),
             egui::Event::MouseWheel {
-                unit: egui::MouseWheelUnit::Line,
-                delta: egui::vec2(0.0, delta),
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, notches * 40.0),
                 modifiers: egui::Modifiers::COMMAND,
                 phase: egui::TouchPhase::Move,
                 source: egui::MouseWheelSource::Unknown,
@@ -534,8 +535,9 @@ fn format_spent(name: &str, s: &Spent) -> String {
     )
 }
 
-/// Times zooming 100 % → deep tiled zoom → back in a maximised 2560×1377 Klassisch window.
-/// Run with `cargo test --release -p pdfcraft zoom_bench -- --ignored --nocapture`.
+/// Times zooming 100 % → deep tiled zoom (~1000 %) → back to 100 % in a maximised 2560×1377
+/// Klassisch window. Run with
+/// `cargo test --release -p pdfcraft zoom_bench -- --ignored --nocapture`.
 #[test]
 #[ignore = "a benchmark: run it in release with --ignored --nocapture"]
 fn zoom_bench() {
@@ -543,14 +545,19 @@ fn zoom_bench() {
     let mut view = View::new(30, layout);
     view.settle();
     let mut zoom_frames = Vec::new();
-    // 14 notches in (crosses TILE_THRESHOLD into deep tiled zoom), then 14 notches back out,
-    // with one settle frame after each notch so newly arrived rasters are also measured.
-    for delta in std::iter::repeat_n(1.0_f32, 14).chain(std::iter::repeat_n(-1.0_f32, 14)) {
+    let mut peak_zoom = 1.0_f32;
+    // 12 notches in (1.2214^12 ≈ 11.0x, crossing TILE_THRESHOLD into deep tiled zoom), then 12
+    // notches back out to ~100 %, with one settle frame after each notch.
+    for delta in std::iter::repeat_n(1.0_f32, 12).chain(std::iter::repeat_n(-1.0_f32, 12)) {
         zoom_frames.push(view.timed_shifting(view.zoom_wheel(delta)));
+        peak_zoom = peak_zoom.max(view.harness.state().views[0].zoom);
         std::thread::sleep(std::time::Duration::from_millis(20));
         zoom_frames.push(view.timed_shifting(Vec::new()));
     }
-    eprintln!("zoom_bench 2560x1377 Klassisch ({} frames)", zoom_frames.len());
+    let final_zoom = view.harness.state().views[0].zoom;
+    assert!(peak_zoom > 5.0 && peak_zoom < 20.0, "peak zoom {peak_zoom} should cross into tiled zoom without hitting the 64x cap");
+    assert!((final_zoom - 1.0).abs() < 0.05, "final zoom {final_zoom} should return near 100 %");
+    eprintln!("zoom_bench 2560x1377 Klassisch ({} frames, peak {:.0}%, final {:.0}%)", zoom_frames.len(), peak_zoom * 100.0, final_zoom * 100.0);
     eprintln!("{}", format_spent("zoom p50", &percentile(&zoom_frames, 50)));
     eprintln!("{}", format_spent("zoom p95", &percentile(&zoom_frames, 95)));
 }
