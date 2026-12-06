@@ -920,9 +920,18 @@ pub(super) fn worker(
                 }))
                 .unwrap_or_else(|panic| Err((format!("renderer crashed on page {}: {}", req.page + 1, panic_message(&panic)), true)));
                 let request_warnings = take_warnings(&warnings);
+                let panicked = matches!(r, Err((_, true)));
                 // If the watchdog cleared our slot meanwhile, it already answered for this request
-                // and started a replacement: drop the late result and retire.
-                let abandoned = lock(&shared.busy).get_mut(id).is_none_or(|slot| slot.take().is_none());
+                // and started a replacement: drop the late result and retire. Retire the shared
+                // parser *before* clearing `busy[id]` so `park()` can never observe an idle slot
+                // and race a fresh `Loading` generation against this worker's `abandon()`.
+                let abandoned = {
+                    let mut slots = lock(&shared.busy);
+                    if panicked && slots.get(id).is_some_and(Option::is_some) {
+                        shared.parser.abandon();
+                    }
+                    slots.get_mut(id).is_none_or(|slot| slot.take().is_none())
+                };
                 if abandoned {
                     #[cfg(test)]
                     if let Some(gate) = render_gate {
@@ -930,9 +939,7 @@ pub(super) fn worker(
                     }
                     return;
                 }
-                let panicked = matches!(r, Err((_, true)));
                 if panicked {
-                    shared.parser.abandon();
                     lock(&shared.stuck).insert(req.into());
                     break Some((finish(req, start, r, request_warnings), vec![request_valid]));
                 }
