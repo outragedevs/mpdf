@@ -9465,10 +9465,12 @@ fn decoded_images_with_identical_dictionaries_keep_their_own_pixels() {
     // One cache across a preview and then a final render, as a render worker keeps it.
     let pdf = parse(&Arc::new(pdf), None).expect("parses");
     let cache = RenderCache::new();
+    let text_cache = InterpreterCache::new();
     let settings = InterpreterSettings::default();
-    let preview = render_page(&pdf, &cache, &settings, &RenderConfig::default(), req(true)).expect("preview renders");
-    let fin = render_page(&pdf, &cache, &settings, &RenderConfig::default(), req(false)).expect("final renders");
-    let fresh = render_page(&pdf, &RenderCache::new(), &settings, &RenderConfig::default(), req(false)).expect("final renders");
+    let preview = render_page(&pdf, &cache, &text_cache, &settings, &RenderConfig::default(), req(true)).expect("preview renders");
+    let fin = render_page(&pdf, &cache, &text_cache, &settings, &RenderConfig::default(), req(false)).expect("final renders");
+    let fresh =
+        render_page(&pdf, &RenderCache::new(), &InterpreterCache::new(), &settings, &RenderConfig::default(), req(false)).expect("final renders");
     assert_eq!(rgb_at(&preview.2, w, 35, 35), [0, 0, 255]);
     assert_eq!(&fin.2[..], &fresh.2[..], "a final render after a preview matches one with a fresh cache");
 }
@@ -11724,4 +11726,181 @@ fn a_to_unicode_cmap_reads_its_mappings_past_a_token_it_cannot_parse() {
     // hayro-postscript's `parse_object_or_skip_does_not_read_a_failed_read_again`.)
     let unclosed = format!("{body}{}{}", "(".repeat(4096), "x".repeat(1 << 16));
     assert!(CMap::parse(unclosed.as_bytes(), |_| None).is_some_and(|c| c.lookup_bf_string(0x48).is_some()));
+}
+
+/// Multi-page PDF sharing one Type 1 font and a 64-entry ToUnicode CMap across `page_count` pages.
+fn shared_font_pdf(page_count: usize) -> Vec<u8> {
+    let mut cmap = String::from(
+        "/CIDInit /ProcSet findresource begin 12 dict begin begincmap\n\
+         /CIDSystemInfo << /Registry (Test) /Ordering (UCS) /Supplement 0 >> def\n\
+         /CMapName /Test-UCS def /CMapType 2 def\n\
+         1 begincodespacerange <00> <FF> endcodespacerange\n\
+         64 beginbfchar\n",
+    );
+    cmap.push_str("<61> <0041>\n<62> <0042>\n");
+    for code in 0x63u8..0xA1u8 {
+        cmap.push_str(&format!("<{code:02X}> <{:04X}>\n", u16::from(code)));
+    }
+    cmap.push_str("endbfchar\nendcmap CMapName currentdict /CMap defineresource pop end end");
+    let font_obj = 3usize;
+    let cmap_obj = 4usize;
+    let first_page_obj = 5usize;
+    let mut objects: Vec<String> = Vec::with_capacity(first_page_obj - 1 + page_count * 2);
+    let kids: String = (0..page_count).map(|i| format!("{} 0 R", first_page_obj + i * 2)).collect::<Vec<_>>().join(" ");
+    objects.push("<< /Type /Catalog /Pages 2 0 R >>".to_string());
+    objects.push(format!("<< /Type /Pages /Kids [{kids}] /Count {page_count} >>"));
+    objects.push(format!("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /ToUnicode {cmap_obj} 0 R >>"));
+    objects.push(format!("<< /Length {} >>\nstream\n{cmap}\nendstream", cmap.len()));
+    for i in 0..page_count {
+        let page_num = first_page_obj + i * 2;
+        let content_num = page_num + 1;
+        let text = if i % 2 == 0 { "aabb" } else { "baba" };
+        let content = format!("BT /F1 20 Tf 20 100 Td ({text}) Tj ET");
+        objects.push(format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] \
+             /Resources << /Font << /F1 {font_obj} 0 R >> >> /Contents {content_num} 0 R >>"
+        ));
+        objects.push(format!("<< /Length {} >>\nstream\n{content}\nendstream", content.len()));
+    }
+    let mut pdf = b"%PDF-1.7\n".to_vec();
+    let mut offsets = Vec::with_capacity(objects.len());
+    for (i, object) in objects.iter().enumerate() {
+        offsets.push(pdf.len());
+        pdf.extend(format!("{} 0 obj\n{object}\nendobj\n", i + 1).into_bytes());
+    }
+    let xref = pdf.len();
+    pdf.extend(format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).into_bytes());
+    for offset in offsets {
+        pdf.extend(format!("{offset:010} 00000 n \n").into_bytes());
+    }
+    pdf.extend(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objects.len() + 1).into_bytes());
+    pdf
+}
+
+#[test]
+fn text_extraction_and_page_renderer_session_reuse_caches() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let bytes = Arc::new(shared_font_pdf(4));
+    let parsed = Pdf::new(bytes.clone()).expect("parses");
+    let counting_settings = || {
+        let count = Arc::new(AtomicUsize::new(0));
+        let defaults = InterpreterSettings::default();
+        let inner = defaults.font_resolver.clone();
+        let counter = count.clone();
+        let settings = InterpreterSettings {
+            font_resolver: Arc::new(move |query| {
+                counter.fetch_add(1, Ordering::Relaxed);
+                inner(query)
+            }),
+            ..defaults
+        };
+        (settings, count)
+    };
+
+    // Fresh cache resolves the shared font once per page; reused InterpreterCache resolves it once total.
+    let (fresh_settings, fresh_resolves) = counting_settings();
+    let (cached_settings, cached_resolves) = counting_settings();
+    let shared_cache = InterpreterCache::new();
+    let mut expected_texts = Vec::new();
+    for page in 0..4 {
+        let fresh = crate::text::extract_page(&parsed, page, &fresh_settings).expect("fresh text");
+        let cached = crate::text::extract_page_with_cache(&parsed, page, &cached_settings, &shared_cache).expect("cached text");
+        assert_eq!(cached, fresh, "page {page} text must match fresh cache");
+        expected_texts.push(fresh);
+    }
+    assert_eq!(expected_texts[0].plain_text(), "AABB");
+    assert_eq!(expected_texts[1].plain_text(), "BABA");
+    assert_eq!(fresh_resolves.load(Ordering::Relaxed), 4, "fresh cache resolves the font on every page");
+    assert_eq!(cached_resolves.load(Ordering::Relaxed), 1, "reused InterpreterCache resolves the shared font once across 4 pages");
+
+    // PageRenderer::with_cache matches single-shot PageRenderer::render for text, pages and tiles.
+    let mut reference = PageRenderer::new(bytes.clone(), RenderConfig::default());
+    let mut batched = PageRenderer::new(bytes.clone(), RenderConfig::default());
+    batched.with_cache(|session| {
+        assert_eq!(session.page_count(), 4);
+        for (page, expected) in expected_texts.iter().enumerate() {
+            let text_out = session.render(RenderRequest { page, kind: RequestKind::Text, scale: 1.0, ..Default::default() });
+            assert!(text_out.error.is_none());
+            assert_eq!(text_out.text.as_deref(), Some(expected));
+
+            let filtered = session.filtered_text(page, crate::text::TextFilter::default()).expect("filtered text");
+            assert_eq!(&filtered, expected);
+
+            for tile_x in [0, 100] {
+                let req = RenderRequest {
+                    page,
+                    kind: RequestKind::Pixels,
+                    scale: 1.0,
+                    tile: Some(Tile { x: tile_x, y: 0, w: 100, h: 100 }),
+                    ..Default::default()
+                };
+                let got = session.render(req);
+                let ref_out = reference.render(req);
+                assert!(got.error.is_none());
+                assert_eq!(got.rgba.as_ref(), ref_out.rgba.as_ref(), "tile ({page}, {tile_x}) pixels must match");
+            }
+        }
+    });
+    let stats = batched.stats();
+    assert_eq!(stats.text_interpretations, 8);
+    assert_eq!(stats.rasterizations, 8);
+    assert_eq!(stats.tile_requests, 8);
+    assert_eq!(stats.parser_builds, 1);
+
+    // RenderPool workers also reuse InterpreterCache across RequestKind::Text requests.
+    let pool = RenderPool::new(bytes, 1, RenderConfig::default());
+    let requests: Vec<_> = (0..4).map(|page| RenderRequest { page, kind: RequestKind::Text, scale: 1.0, ..Default::default() }).collect();
+    pool.set_queue(requests);
+    let mut got: Vec<Option<crate::PageText>> = vec![None; 4];
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while got.iter().any(Option::is_none) {
+        assert!(std::time::Instant::now() < deadline, "timed out waiting for RenderPool text");
+        if let Some(res) = pool.try_recv() {
+            assert!(res.error.is_none());
+            got[res.request.page] = res.text.map(|t| (*t).clone());
+        } else {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+    for (page, expected) in expected_texts.iter().enumerate() {
+        assert_eq!(got[page].as_ref(), Some(expected), "pool text mismatch on page {page}");
+    }
+}
+
+#[test]
+#[ignore = "benchmark"]
+fn text_extract_200_pages_bench() {
+    let bytes = Arc::new(shared_font_pdf(200));
+    let parsed = Pdf::new(bytes.clone()).expect("parses");
+    let settings = InterpreterSettings::default();
+
+    let t0 = std::time::Instant::now();
+    for page in 0..200 {
+        let text = crate::text::extract_page(&parsed, page, &settings).expect("text");
+        std::hint::black_box(text.glyphs.len());
+    }
+    let fresh_us = t0.elapsed().as_micros();
+
+    let t1 = std::time::Instant::now();
+    let cache = InterpreterCache::new();
+    for page in 0..200 {
+        let text = crate::text::extract_page_with_cache(&parsed, page, &settings, &cache).expect("text");
+        std::hint::black_box(text.glyphs.len());
+    }
+    let cached_us = t1.elapsed().as_micros();
+
+    let t2 = std::time::Instant::now();
+    let mut renderer = PageRenderer::new(bytes, RenderConfig::default());
+    renderer.with_cache(|session| {
+        for page in 0..200 {
+            let out = session.render(RenderRequest { page, kind: RequestKind::Text, scale: 1.0, ..Default::default() });
+            std::hint::black_box(out.text.map(|t| t.glyphs.len()));
+        }
+    });
+    let session_us = t2.elapsed().as_micros();
+    eprintln!(
+        "text_extract_200_pages_bench: fresh={fresh_us} us, cached={cached_us} us ({:.2}x), with_cache={session_us} us",
+        fresh_us as f64 / cached_us.max(1) as f64,
+    );
 }

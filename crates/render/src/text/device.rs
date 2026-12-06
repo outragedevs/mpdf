@@ -596,15 +596,37 @@ impl<'a> Device<'a> for TextDevice {
 }
 
 /// Extract the text of one page. Panics inside the interpreter are the caller's to catch.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn extract_page(pdf: &Pdf, page: usize, settings: &InterpreterSettings) -> Option<PageText> {
     extract_page_filtered(pdf, page, settings, TextFilter::default()).ok()
 }
 
+/// Extract the text of one page reusing a caller-owned `InterpreterCache`.
+pub(crate) fn extract_page_with_cache<'a>(
+    pdf: &'a Pdf,
+    page: usize,
+    settings: &InterpreterSettings,
+    cache: &InterpreterCache<'a>,
+) -> Option<PageText> {
+    extract_page_filtered_with_cache(pdf, page, settings, TextFilter::default(), cache).ok()
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn extract_page_filtered(pdf: &Pdf, page: usize, settings: &InterpreterSettings, filter: TextFilter) -> Result<PageText, String> {
+    let cache = InterpreterCache::new();
+    extract_page_filtered_with_cache(pdf, page, settings, filter, &cache)
+}
+
+pub(crate) fn extract_page_filtered_with_cache<'a>(
+    pdf: &'a Pdf,
+    page: usize,
+    settings: &InterpreterSettings,
+    filter: TextFilter,
+    cache: &InterpreterCache<'a>,
+) -> Result<PageText, String> {
     let pages = pdf.pages();
     let p = pages.get(page).ok_or("the page could not be read")?;
     let (w, h) = p.render_dimensions();
-    let cache = InterpreterCache::new();
     // Annotation appearances are included: form-field values and comment text are searchable,
     // as in Acrobat, and match what other extractors report.
     // The interpreter says when the content was cut at its limits (#623): the text is then
@@ -625,7 +647,7 @@ pub(crate) fn extract_page_filtered(pdf: &Pdf, page: usize, settings: &Interpret
     };
     let initial = p.initial_transform(true).to_kurbo();
     let c = p.intersected_crop_box();
-    let mut ctx = Context::new(initial, Rect::new(0.0, 0.0, f64::from(w), f64::from(h)), &cache, p.xref(), settings);
+    let mut ctx = Context::new(initial, Rect::new(0.0, 0.0, f64::from(w), f64::from(h)), cache, p.xref(), settings);
     let mut dev = TextDevice::new();
     dev.page = initial.transform_rect_bbox(Rect::new(c.x0, c.y0, c.x1, c.y1));
     dev.filter = filter;

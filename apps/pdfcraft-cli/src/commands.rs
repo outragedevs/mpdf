@@ -135,18 +135,21 @@ pub(crate) fn text(args: &[String]) -> Result<(), CliError> {
         None => (0..r.page_count()).collect(),
     };
     let mut failed: Vec<usize> = Vec::new();
-    for (n, p) in pages.iter().enumerate() {
-        let out = r.render(RenderRequest { page: *p, kind: RequestKind::Text, tile: None, scale: 1.0, tag: 0, preview: false });
-        if let Some(e) = out.error {
-            let _ = writeln!(std::io::stderr().lock(), "page {}: {e}", p + 1);
-            failed.push(p + 1);
-            continue;
+    r.with_cache(|r| -> Result<(), CliError> {
+        for (n, p) in pages.iter().enumerate() {
+            let out = r.render(RenderRequest { page: *p, kind: RequestKind::Text, tile: None, scale: 1.0, tag: 0, preview: false });
+            if let Some(e) = out.error {
+                let _ = writeln!(std::io::stderr().lock(), "page {}: {e}", p + 1);
+                failed.push(p + 1);
+                continue;
+            }
+            if n > 0 {
+                stdout_line(format_args!("\u{c}"))?;
+            }
+            stdout_line(format_args!("{}", out.text.map(|t| t.plain_text()).unwrap_or_default()))?;
         }
-        if n > 0 {
-            stdout_line(format_args!("\u{c}"))?;
-        }
-        stdout_line(format_args!("{}", out.text.map(|t| t.plain_text()).unwrap_or_default()))?;
-    }
+        Ok(())
+    })?;
     if failed.is_empty() {
         Ok(())
     } else {
