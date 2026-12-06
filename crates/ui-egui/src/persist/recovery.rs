@@ -20,10 +20,12 @@
 //! crash's leftovers and neither offers nor discards them (#2166). The OS releases the lock
 //! when the process dies.
 
+use std::collections::{HashMap, VecDeque};
 use std::fs::{File, TryLockError};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
+use std::thread::JoinHandle;
 
 use crate::PdfCraftApp;
 
@@ -413,9 +415,221 @@ fn now_secs() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
+fn lock_writer<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[cfg(test)]
+type WriteHook = Arc<dyn Fn(&str) + Send + Sync>;
+
+struct PendingWrite {
+    seq: u64,
+    doc: pdfcraft_engine::DocId,
+    store: RecoveryStore,
+    meta: RecoveryMeta,
+    bytes: Arc<Vec<u8>>,
+    wake: Option<egui::Context>,
+}
+
+#[derive(Default)]
+struct WriterState {
+    /// Queued snapshots awaiting disk write; at most one entry per `meta.key` (newer replaces
+    /// older in place so superseded snapshots drop their bytes immediately).
+    pending: VecDeque<PendingWrite>,
+    /// Key and sequence currently being written to disk by the worker thread, if any.
+    in_flight: Option<(String, u64)>,
+    /// Latest sequence number enqueued for each key (removed when cancelled by `forget_recovery`).
+    latest_seq: HashMap<String, u64>,
+    /// Failed writes `(doc, key)` waiting to be polled on the UI thread.
+    failed: Vec<(pdfcraft_engine::DocId, String)>,
+    next_seq: u64,
+    closed: bool,
+    #[cfg(test)]
+    write_hook: Option<WriteHook>,
+}
+
+#[derive(Default)]
+struct WriterShared {
+    state: Mutex<WriterState>,
+    changed: Condvar,
+    /// Fast-path flag so per-frame `poll_autosave_failures` avoids taking the mutex when no write
+    /// has failed.
+    has_failures: AtomicBool,
+}
+
+/// Single ordered background writer for periodic recovery snapshots.
+///
+/// Spawned lazily on the first periodic autosave so read-only sessions start no extra thread.
+/// Coalesces multiple snapshots for the same recovery key, preserves ordering against
+/// [`PdfCraftApp::forget_recovery`], reports write errors back to the UI thread so failed
+/// documents remain due, and joins cleanly on drop.
+#[derive(Default)]
+pub(crate) struct AutosaveWriter {
+    shared: Arc<WriterShared>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl AutosaveWriter {
+    fn ensure_thread(&mut self) -> bool {
+        if self.thread.is_some() {
+            return true;
+        }
+        let shared = self.shared.clone();
+        match std::thread::Builder::new().name("pdfcraft-autosave".into()).spawn(move || autosave_worker(shared)) {
+            Ok(handle) => {
+                self.thread = Some(handle);
+                true
+            }
+            Err(e) => {
+                log::warn!("could not start autosave writer thread: {e}");
+                false
+            }
+        }
+    }
+
+    /// Queue a snapshot write on the background thread (replacing any older queued write for the
+    /// same key). Falls back to writing synchronously if the worker thread could not be spawned.
+    fn enqueue(
+        &mut self,
+        doc: pdfcraft_engine::DocId,
+        store: RecoveryStore,
+        meta: RecoveryMeta,
+        bytes: Arc<Vec<u8>>,
+        wake: Option<egui::Context>,
+    ) -> std::io::Result<()> {
+        if !self.ensure_thread() {
+            return store.write(&meta, &bytes);
+        }
+        let mut state = lock_writer(&self.shared.state);
+        state.next_seq = state.next_seq.wrapping_add(1);
+        let seq = state.next_seq;
+        state.latest_seq.insert(meta.key.clone(), seq);
+        state.failed.retain(|(_, k)| k != &meta.key);
+        self.shared.has_failures.store(!state.failed.is_empty(), Ordering::Release);
+        let job = PendingWrite { seq, doc, store, meta, bytes, wake };
+        if let Some(existing) = state.pending.iter_mut().find(|p| p.meta.key == job.meta.key) {
+            *existing = job;
+        } else {
+            state.pending.push_back(job);
+        }
+        drop(state);
+        self.shared.changed.notify_all();
+        Ok(())
+    }
+
+    /// Cancel any queued write for `key` and wait if a write for `key` is currently in flight, so
+    /// a subsequent `RecoveryStore::remove(&key)` can never be raced and resurrected by an older
+    /// background write.
+    fn cancel_and_wait_key(&self, key: &str) {
+        if self.thread.is_none() {
+            return;
+        }
+        let mut state = lock_writer(&self.shared.state);
+        state.latest_seq.remove(key);
+        state.pending.retain(|p| p.meta.key != key);
+        state.failed.retain(|(_, k)| k != key);
+        while state.in_flight.as_ref().is_some_and(|(k, _)| k == key) {
+            state = self.shared.changed.wait(state).unwrap_or_else(PoisonError::into_inner);
+        }
+        state.failed.retain(|(_, k)| k != key);
+        self.shared.has_failures.store(!state.failed.is_empty(), Ordering::Release);
+    }
+
+    /// Wait until all queued and in-flight writes finish, returning any recorded failures.
+    fn flush(&self) -> Vec<(pdfcraft_engine::DocId, String)> {
+        if self.thread.is_none() {
+            return Vec::new();
+        }
+        let mut state = lock_writer(&self.shared.state);
+        while !state.pending.is_empty() || state.in_flight.is_some() {
+            state = self.shared.changed.wait(state).unwrap_or_else(PoisonError::into_inner);
+        }
+        self.shared.has_failures.store(false, Ordering::Release);
+        std::mem::take(&mut state.failed)
+    }
+
+    /// Drain failed writes reported by the background thread without blocking.
+    fn take_failures(&self) -> Vec<(pdfcraft_engine::DocId, String)> {
+        if !self.shared.has_failures.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        let mut state = lock_writer(&self.shared.state);
+        self.shared.has_failures.store(false, Ordering::Release);
+        std::mem::take(&mut state.failed)
+    }
+
+    #[cfg(test)]
+    fn set_write_hook(&self, hook: Option<WriteHook>) {
+        lock_writer(&self.shared.state).write_hook = hook;
+    }
+}
+
+impl Drop for AutosaveWriter {
+    fn drop(&mut self) {
+        if let Some(handle) = self.thread.take() {
+            {
+                let mut state = lock_writer(&self.shared.state);
+                state.closed = true;
+            }
+            self.shared.changed.notify_all();
+            let _ = handle.join();
+        }
+    }
+}
+
+fn autosave_worker(shared: Arc<WriterShared>) {
+    loop {
+        let (job, hook) = {
+            let mut state = lock_writer(&shared.state);
+            loop {
+                if let Some(job) = state.pending.pop_front() {
+                    state.in_flight = Some((job.meta.key.clone(), job.seq));
+                    #[cfg(test)]
+                    let hook = state.write_hook.clone();
+                    #[cfg(not(test))]
+                    let hook: Option<()> = None;
+                    break (job, hook);
+                }
+                if state.closed {
+                    return;
+                }
+                state = shared.changed.wait(state).unwrap_or_else(PoisonError::into_inner);
+            }
+        };
+        #[cfg(test)]
+        if let Some(hook) = hook {
+            hook(&job.meta.key);
+        }
+        #[cfg(not(test))]
+        let _ = hook;
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job.store.write(&job.meta, &job.bytes)))
+            .unwrap_or_else(|_| Err(std::io::Error::other("autosave writer panicked")));
+        let mut notify_wake = None;
+        {
+            let mut state = lock_writer(&shared.state);
+            state.in_flight = None;
+            if let Err(e) = result {
+                log::warn!("autosave failed: {e}");
+                // Only report the failure if this write is still the latest for its key (not
+                // superseded by a newer queued snapshot or cancelled by `forget_recovery`).
+                if state.latest_seq.get(&job.meta.key) == Some(&job.seq) {
+                    state.failed.push((job.doc, job.meta.key.clone()));
+                    shared.has_failures.store(true, Ordering::Release);
+                    notify_wake = job.wake;
+                }
+            }
+            shared.changed.notify_all();
+        }
+        if let Some(ctx) = notify_wake {
+            ctx.request_repaint();
+        }
+    }
+}
+
 impl PdfCraftApp {
     /// Turn on autosave into `store`, and look for documents a previous session left behind.
     pub fn enable_recovery(&mut self, store: RecoveryStore) {
+        self.flush_autosave();
         store.claim();
         self.recoverable = store.list();
         if !self.recoverable.is_empty() {
@@ -424,10 +638,53 @@ impl PdfCraftApp {
         self.recovery = Some(store);
     }
 
-    /// Write snapshots of documents changed since the last autosave (called periodically).
+    /// Apply any background autosave failures reported by the writer thread so the affected
+    /// documents remain due for the next autosave tick.
+    fn apply_autosave_failures(&mut self, failures: Vec<(pdfcraft_engine::DocId, String)>) {
+        for (doc, key) in failures {
+            if self.recovery_keys.get(&doc).is_some_and(|k| k == &key) {
+                self.session.autosave_failed(doc);
+            }
+        }
+    }
+
+    /// Non-blocking poll for background autosave failures.
+    fn poll_autosave_failures(&mut self) {
+        let failures = self.autosave_writer.take_failures();
+        if !failures.is_empty() {
+            self.apply_autosave_failures(failures);
+        }
+    }
+
+    /// Wait for any queued or in-flight background autosaves to complete and record any failures.
+    pub(crate) fn flush_autosave(&mut self) {
+        let failures = self.autosave_writer.flush();
+        if !failures.is_empty() {
+            self.apply_autosave_failures(failures);
+        }
+    }
+
+    /// Write snapshots of documents changed since the last autosave synchronously (used on crash
+    /// guard, after redactions, and in tests).
     pub fn autosave_now(&mut self) {
+        self.flush_autosave();
         let Some(store) = self.recovery.clone() else { return };
         self.autosave_into(&store);
+    }
+
+    /// Queue snapshots of documents changed since the last autosave onto the background writer
+    /// thread so periodic autosave disk I/O does not stall the UI thread.
+    fn autosave_async(&mut self, ctx: &egui::Context) {
+        let Some(store) = self.recovery.clone() else { return };
+        for snap in self.session.autosave_snapshots() {
+            let key = self.recovery_keys.entry(snap.doc).or_insert_with(|| format!("{}-{}-{}", now_secs(), std::process::id(), snap.doc.0)).clone();
+            let meta =
+                RecoveryMeta { key, name: snap.name, path: snap.path, saved_at: now_secs(), encrypted: snap.encrypted, instance: store.instance() };
+            if let Err(e) = self.autosave_writer.enqueue(snap.doc, store.clone(), meta, snap.bytes, Some(ctx.clone())) {
+                log::warn!("autosave failed: {e}");
+                self.session.autosave_failed(snap.doc);
+            }
+        }
     }
 
     /// [`Self::autosave_now`] into `store`. A snapshot that could not be written leaves its
@@ -460,6 +717,7 @@ impl PdfCraftApp {
         // no longer only what the sidecar said.
         self.recovered_paths.remove(&doc);
         if let (Some(store), Some(key)) = (&self.recovery, self.recovery_keys.remove(&doc)) {
+            self.autosave_writer.cancel_and_wait_key(&key);
             store.remove(&key);
         }
     }
@@ -480,6 +738,7 @@ impl PdfCraftApp {
         if self.recovery.is_none() {
             return;
         }
+        self.poll_autosave_failures();
         // The first tick starts the interval, as the old zero clock did: it does not snapshot
         // immediately just because no deadline had been recorded yet.
         let Some(last) = self.last_autosave else {
@@ -491,7 +750,11 @@ impl PdfCraftApp {
         };
         if now.duration_since(last).as_secs_f64() >= AUTOSAVE_SECS {
             self.last_autosave = Some(now);
-            self.autosave_now();
+            if self.ctx.is_some() && !self.run_inline {
+                self.autosave_async(ctx);
+            } else {
+                self.autosave_now();
+            }
         }
         // An idle native window has no input-driven frames. Wake it at the existing
         // autosave deadline, without keeping clean or already-snapshotted documents awake.
@@ -581,10 +844,14 @@ impl PdfCraftApp {
         if self.first_dirty().is_none()
             && let Some(store) = &self.recovery
         {
-            for key in self.recovery_keys.values() {
+            let keys: Vec<String> = self.recovery_keys.values().cloned().collect();
+            for key in &keys {
+                self.autosave_writer.cancel_and_wait_key(key);
                 store.remove(key);
             }
             self.recovery_keys.clear();
+        } else {
+            self.flush_autosave();
         }
     }
 }
@@ -958,5 +1225,213 @@ mod restart_password_tests {
         let offered = store.list();
         assert_eq!(offered.len(), 1, "the unsaved form is kept");
         assert!(!leaks(&store.read(&offered[0].key).unwrap()), "no password value in the snapshot");
+    }
+}
+
+#[cfg(test)]
+mod async_autosave_tests {
+    use super::idle_tests::TestDir;
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+    use std::time::{Duration, Instant};
+
+    /// Unwind-safe gate for holding the background writer inside its test hook: dropping the
+    /// guard always releases the worker so a failing assertion never deadlocks
+    /// `AutosaveWriter::drop`.
+    struct GateGuard {
+        state: Arc<(Mutex<bool>, Condvar)>,
+    }
+
+    impl GateGuard {
+        fn release(&self) {
+            let mut released = lock_writer(&self.state.0);
+            *released = true;
+            self.state.1.notify_all();
+        }
+    }
+
+    impl Drop for GateGuard {
+        fn drop(&mut self) {
+            self.release();
+        }
+    }
+
+    fn test_gate() -> (std::sync::mpsc::Receiver<()>, GateGuard, WriteHook) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let state = Arc::new((Mutex::new(false), Condvar::new()));
+        let guard = GateGuard { state: state.clone() };
+        let hook: WriteHook = Arc::new(move |_| {
+            let _ = tx.send(());
+            let mut released = lock_writer(&state.0);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !*released {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                released = state.1.wait_timeout(released, remaining).unwrap_or_else(PoisonError::into_inner).0;
+            }
+        });
+        (rx, guard, hook)
+    }
+
+    fn frame(app: &mut PdfCraftApp, ctx: &egui::Context, now: Instant) -> Duration {
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            app.autosave_tick(ui.ctx(), now);
+        });
+        out.textures_delta.clear();
+        out.viewport_output[&egui::ViewportId::ROOT].repaint_delay
+    }
+
+    #[test]
+    fn periodic_autosave_writes_asynchronously_without_waking_idle_window() {
+        let dir = TestDir::new();
+        let store = RecoveryStore::new(dir.path().join("recovery"));
+        let ctx = egui::Context::default();
+        let mut app = PdfCraftApp::new();
+        app.ctx = Some(ctx.clone());
+        app.enable_recovery(store.clone());
+
+        let (entered, gate, hook) = test_gate();
+        app.autosave_writer.set_write_hook(Some(hook));
+
+        let bytes = app.session.create_blank(200.0, 300.0, 1).unwrap();
+        let id = app.session.open_new("Work.pdf", bytes).unwrap();
+        let base = Instant::now();
+        frame(&mut app, &ctx, base);
+
+        // Reaching AUTOSAVE_SECS returns immediately on the UI thread while the background writer
+        // is still blocked in the write hook.
+        frame(&mut app, &ctx, base + Duration::from_secs(60));
+        entered.recv_timeout(Duration::from_secs(5)).expect("background writer started");
+        assert!(store.list().is_empty(), "disk write happens on the background thread, not inline");
+        gate.release();
+
+        app.flush_autosave();
+        assert_eq!(store.list().len(), 1);
+        assert!(app.session.get(id).unwrap().dirty);
+        assert!(!app.session.has_pending_autosave());
+        let mut delay = Duration::ZERO;
+        for _ in 0..4 {
+            delay = frame(&mut app, &ctx, base + Duration::from_secs(61));
+        }
+        assert_eq!(delay, Duration::MAX, "completed async autosave keeps the idle window asleep");
+    }
+
+    #[test]
+    fn coalesces_superseded_snapshots_for_same_key_while_busy() {
+        let dir = TestDir::new();
+        let store = RecoveryStore::new(dir.path().join("recovery"));
+        let mut writer = AutosaveWriter::default();
+
+        let (entered, gate, k1_hook) = test_gate();
+        let k2_writes = Arc::new(AtomicUsize::new(0));
+        let count = k2_writes.clone();
+        writer.set_write_hook(Some(Arc::new(move |key| {
+            if key == "k1" {
+                k1_hook(key);
+            } else if key == "k2" {
+                count.fetch_add(1, Ordering::Relaxed);
+            }
+        })));
+
+        let meta =
+            |key: &str| RecoveryMeta { key: key.into(), name: format!("{key}.pdf"), path: None, saved_at: 1, encrypted: false, instance: None };
+        writer.enqueue(pdfcraft_engine::DocId(1), store.clone(), meta("k1"), Arc::new(b"%PDF-1.7-k1".to_vec()), None).unwrap();
+        entered.recv_timeout(Duration::from_secs(5)).expect("k1 write started");
+
+        // While k1 is blocked in flight, enqueue two versions of k2; the first must be coalesced
+        // away and only the newest bytes written once.
+        let v1 = Arc::new(b"%PDF-1.7-v1".to_vec());
+        let v1_weak = Arc::downgrade(&v1);
+        writer.enqueue(pdfcraft_engine::DocId(2), store.clone(), meta("k2"), v1, None).unwrap();
+        writer.enqueue(pdfcraft_engine::DocId(2), store.clone(), meta("k2"), Arc::new(b"%PDF-1.7-v2".to_vec()), None).unwrap();
+        assert!(v1_weak.upgrade().is_none(), "superseded snapshot buffer must be dropped immediately");
+
+        gate.release();
+        assert!(writer.flush().is_empty());
+        assert_eq!(k2_writes.load(Ordering::Relaxed), 1, "coalesced key must write only once");
+        assert_eq!(store.read("k2").unwrap(), b"%PDF-1.7-v2");
+    }
+
+    #[test]
+    fn forget_recovery_prevents_in_flight_write_from_resurrecting_snapshot() {
+        let dir = TestDir::new();
+        let store = RecoveryStore::new(dir.path().join("recovery"));
+        let ctx = egui::Context::default();
+        let mut app = PdfCraftApp::new();
+        app.ctx = Some(ctx.clone());
+        app.enable_recovery(store.clone());
+
+        let (entered, gate, hook) = test_gate();
+        app.autosave_writer.set_write_hook(Some(hook));
+
+        let bytes = app.session.create_blank(200.0, 300.0, 1).unwrap();
+        let id = app.session.open_new("Work.pdf", bytes).unwrap();
+        let base = Instant::now();
+        frame(&mut app, &ctx, base);
+        frame(&mut app, &ctx, base + Duration::from_secs(60));
+        entered.recv_timeout(Duration::from_secs(5)).expect("in-flight write started");
+
+        // Release the in-flight write concurrently with `forget_recovery`: forgetting must wait
+        // for the in-flight write to finish before removing the files so they are never resurrected.
+        let unblocker = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            gate.release();
+        });
+        app.forget_recovery(id);
+        unblocker.join().unwrap();
+        app.flush_autosave();
+        assert!(store.list().is_empty(), "forgotten snapshot must not be resurrected by an in-flight write");
+    }
+
+    #[test]
+    fn failed_async_autosave_marks_document_due_and_retries_next_interval() {
+        let dir = TestDir::new();
+        let store_dir = dir.path().join("recovery");
+        // Block directory creation with a regular file so the background write fails.
+        std::fs::write(&store_dir, b"").unwrap();
+        let store = RecoveryStore::new(&store_dir);
+        let ctx = egui::Context::default();
+        let repainted = Arc::new(AtomicBool::new(false));
+        let repainted_flag = repainted.clone();
+        ctx.set_request_repaint_callback(move |info| {
+            if info.delay.is_zero() {
+                repainted_flag.store(true, Ordering::Release);
+            }
+        });
+        let mut app = PdfCraftApp::new();
+        app.ctx = Some(ctx.clone());
+        app.enable_recovery(store.clone());
+
+        let bytes = app.session.create_blank(200.0, 300.0, 1).unwrap();
+        let _id = app.session.open_new("Retry.pdf", bytes).unwrap();
+        let base = Instant::now();
+        frame(&mut app, &ctx, base);
+        repainted.store(false, Ordering::Release);
+        frame(&mut app, &ctx, base + Duration::from_secs(60));
+
+        // Wait for both the failure flag and the worker's immediate `request_repaint()` callback
+        // before polling so settling frames cannot race with the repaint notification.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !app.autosave_writer.shared.has_failures.load(Ordering::Acquire) || !repainted.load(Ordering::Acquire) {
+            assert!(Instant::now() < deadline, "background write did not report failure and request repaint");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let mut delay = frame(&mut app, &ctx, base + Duration::from_secs(61));
+        assert!(app.session.has_pending_autosave(), "failed async write must leave document due");
+        // Settle egui's immediate wakeup from the worker's `request_repaint()` so the bounded retry
+        // deadline is reported.
+        for _ in 0..4 {
+            delay = frame(&mut app, &ctx, base + Duration::from_secs(61));
+        }
+        assert!(delay > Duration::ZERO && delay <= Duration::from_secs(60), "retry deadline: {delay:?}");
+
+        // Unblock the folder and advance to the next interval: retry must succeed asynchronously.
+        std::fs::remove_file(&store_dir).unwrap();
+        frame(&mut app, &ctx, base + Duration::from_secs(120));
+        app.flush_autosave();
+        assert_eq!(store.list().len(), 1, "next interval must write the snapshot once unblocked");
+        assert!(!app.session.has_pending_autosave());
     }
 }

@@ -284,6 +284,7 @@ impl PdfCraftApp {
             form_preview: false,
             window_title: String::new(),
             page_title: String::new(),
+            autosave_writer: Default::default(),
             recovery: None,
             recoverable: Vec::new(),
             recovery_keys: Default::default(),
@@ -741,6 +742,9 @@ impl PdfCraftApp {
                 failed.push(doc.name.clone());
             }
         }
+        // Finish any background periodic autosave before checking which documents are still due
+        // and releasing the recovery store for the restarted process.
+        self.flush_autosave();
         // Autosave off: snapshots just for the restart, where the next start looks for them.
         let one_off = self.recovery.is_none();
         let store = self.recovery.clone().or_else(|| self.restart_store.clone()).or_else(|| RecoveryStore::default_dir().map(RecoveryStore::new));
