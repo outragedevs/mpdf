@@ -64,8 +64,12 @@ struct Painters {
     in_place: Composer,
     /// Draws every frame whole into a fresh buffer.
     whole: Composer,
+    /// Single-painter benchmarks defer texture ingestion to `timed_shifting` instead of
+    /// converting textures three times inside `harness.step()`.
+    defer_textures: bool,
     /// Texture updates delivered during the last `harness.step()`, kept so `timed_shifting`
-    /// feeds `Composer::unchanged` the same delta the real runner does.
+    /// feeds `Composer::unchanged` (and `Composer::take_in` when deferred) the same delta the
+    /// real runner does.
     last_delta: TexturesDelta,
 }
 
@@ -81,6 +85,10 @@ struct Textures(Rc<RefCell<Painters>>);
 impl TestRenderer for Textures {
     fn handle_delta(&mut self, delta: &mut TexturesDelta) {
         let mut painters = self.0.borrow_mut();
+        if painters.defer_textures {
+            painters.last_delta.append(std::mem::take(delta));
+            return;
+        }
         painters.last_delta.append(delta.clone());
         let Painters { shifting, in_place, whole, .. } = &mut *painters;
         for composer in [whole, in_place] {
@@ -333,6 +341,7 @@ struct Spent {
     ui: f64,
     unchanged: f64,
     tessellate: f64,
+    textures: f64,
     shift: f64,
     mark: f64,
     finish: f64,
@@ -352,6 +361,7 @@ impl Spent {
         ui: std::time::Duration,
         unchanged: std::time::Duration,
         tessellate: std::time::Duration,
+        textures: std::time::Duration,
         total: std::time::Duration,
         composed: &super::Composed,
     ) -> Self {
@@ -362,6 +372,7 @@ impl Spent {
             ui: us(ui),
             unchanged: us(unchanged),
             tessellate: us(tessellate),
+            textures: us(textures),
             shift: us(p.shift),
             mark: us(p.mark),
             finish: us(p.finish),
@@ -393,6 +404,7 @@ fn percentile(frames: &[Spent], pct: usize) -> Spent {
         ui: pick(|s| s.ui),
         unchanged: pick(|s| s.unchanged),
         tessellate: pick(|s| s.tessellate),
+        textures: pick(|s| s.textures),
         shift: pick(|s| s.shift),
         mark: pick(|s| s.mark),
         finish: pick(|s| s.finish),
@@ -456,17 +468,19 @@ impl View {
         let in_place = painters.in_place.compose(&mut self.in_place, self.size, true, &input);
         let in_place_total = t.elapsed();
         (
-            Spent::of(&painters.shifting, ui, shifting_unchanged, tessellate, shifting_total, &composed),
-            Spent::of(&painters.in_place, ui, in_place_unchanged, tessellate, in_place_total, &in_place),
+            Spent::of(&painters.shifting, ui, shifting_unchanged, tessellate, std::time::Duration::ZERO, shifting_total, &composed),
+            Spent::of(&painters.in_place, ui, in_place_unchanged, tessellate, std::time::Duration::ZERO, in_place_total, &in_place),
             composed.painted.shifted > 0,
         )
     }
 
     /// One pass with `events`, timed on the shifting painter alone (for zoom and Klassisch
-    /// benchmarks where the in-place comparison is not needed). Mirrors `soft/runner.rs`: an
-    /// unchanged frame skips tessellation and composition and records zero rendering cost.
+    /// benchmarks where the in-place comparison is not needed). Mirrors `soft/runner.rs`:
+    /// texture ingestion is deferred out of `harness.step()` and timed on the single shifting
+    /// composer, and an unchanged frame skips tessellation and composition.
     fn timed_shifting(&mut self, events: Vec<egui::Event>) -> Spent {
-        use std::time::Instant;
+        use std::time::{Duration, Instant};
+        self.painters.borrow_mut().defer_textures = true;
         self.harness.input_mut().events.extend(events);
         let t = Instant::now();
         self.harness.step();
@@ -481,10 +495,17 @@ impl View {
         let t = Instant::now();
         let unchanged = painters.shifting.unchanged(&shapes, scale, &delta, 1.0);
         let unchanged_time = t.elapsed();
-        delta.clear();
         let size_u32 = (self.size.0 as u32, self.size.1 as u32);
         if unchanged && !painters.shifting.needs_whole(size_u32) {
-            return Spent { ui: ui.as_secs_f64() * 1e6, unchanged: unchanged_time.as_secs_f64() * 1e6, ..Spent::default() };
+            let t = Instant::now();
+            painters.shifting.take_in(&mut delta, |_| ());
+            let textures = t.elapsed();
+            return Spent {
+                ui: ui.as_secs_f64() * 1e6,
+                unchanged: unchanged_time.as_secs_f64() * 1e6,
+                textures: textures.as_secs_f64() * 1e6,
+                ..Spent::default()
+            };
         }
         let t = Instant::now();
         let primitives = ctx.tessellate(shapes, scale);
@@ -493,17 +514,23 @@ impl View {
         let channel = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
         let clear = egui::Color32::from_rgb(channel(r), channel(g), channel(b));
         let input = FrameInput { primitives: &primitives, scale, clear, scroll, floating: &floating };
-        let t = Instant::now();
-        let composed = painters.shifting.compose(&mut self.shifting, self.size, true, &input);
-        let total = t.elapsed();
-        Spent::of(&painters.shifting, ui, unchanged_time, tessellate, total, &composed)
+        let t_all = Instant::now();
+        let mut compose_time = Duration::ZERO;
+        let composed = painters.shifting.take_in(&mut delta, |composer| {
+            let t = Instant::now();
+            let composed = composer.compose(&mut self.shifting, self.size, true, &input);
+            compose_time = t.elapsed();
+            composed
+        });
+        let textures = t_all.elapsed().saturating_sub(compose_time);
+        Spent::of(&painters.shifting, ui, unchanged_time, tessellate, textures, compose_time, &composed)
     }
 }
 
 fn format_spent(name: &str, s: &Spent) -> String {
     format!(
-        "{name:<22} ui {:7.1} unchanged {:6.1} tess {:6.1} shift {:6.1} mark {:6.1} finish {:5.1} raster {:7.1} compose {:7.1} µs  drawn {:8} presented {:8} copied {:8} shifted {:8}",
-        s.ui, s.unchanged, s.tessellate, s.shift, s.mark, s.finish, s.raster, s.total, s.pixels, s.presented, s.copied, s.shifted
+        "{name:<22} ui {:7.1} unchanged {:6.1} tess {:6.1} tex {:7.1} shift {:6.1} mark {:6.1} finish {:5.1} raster {:7.1} compose {:7.1} µs  drawn {:8} presented {:8} copied {:8} shifted {:8}",
+        s.ui, s.unchanged, s.tessellate, s.textures, s.shift, s.mark, s.finish, s.raster, s.total, s.pixels, s.presented, s.copied, s.shifted
     )
 }
 
@@ -540,14 +567,17 @@ fn classic_bench() {
     let mut scroll = Vec::new();
     let mut quiet = Vec::new();
     for i in 0..120 {
-        let events = if i % 6 == 0 { view.wheel(egui::MouseWheelUnit::Line, -1.0) } else { Vec::new() };
+        let notch = i % 6 == 0;
+        let events = if notch { view.wheel(egui::MouseWheelUnit::Line, -1.0) } else { Vec::new() };
         let s = view.timed_shifting(events);
-        if s.shifted > 0 {
+        if notch || s.shifted > 0 || s.pixels > 0 {
             scroll.push(s);
-        } else if s.pixels == 0 {
+        } else {
             quiet.push(s);
         }
     }
+    assert!(!scroll.is_empty(), "scroll frames recorded");
+    assert!(!quiet.is_empty(), "quiet frames recorded");
     let center = view.harness.state().views[0].viewport_rect().center();
     let hover: Vec<Spent> =
         (0..60).map(|i| view.timed_shifting(vec![egui::Event::PointerMoved(center + egui::vec2((i % 20) as f32 * 4.0, 0.0))])).collect();
@@ -555,8 +585,9 @@ fn classic_bench() {
     let bottom_left = egui::pos2(120.0, 1300.0);
     let opposite_hover: Vec<Spent> =
         (0..40).map(|i| view.timed_shifting(vec![egui::Event::PointerMoved(if i % 2 == 0 { top_btn } else { bottom_left })])).collect();
-    eprintln!("classic_bench 2560x1377 Klassisch 200 pages");
+    eprintln!("classic_bench 2560x1377 Klassisch 200 pages ({} scroll, {} quiet)", scroll.len(), quiet.len());
     eprintln!("{}", format_spent("scroll 5/s p50", &percentile(&scroll, 50)));
+    eprintln!("{}", format_spent("scroll 5/s p95", &percentile(&scroll, 95)));
     eprintln!("{}", format_spent("quiet p50", &percentile(&quiet, 50)));
     eprintln!("{}", format_spent("hover page p50", &percentile(&hover, 50)));
     eprintln!("{}", format_spent("hover corners p50", &percentile(&opposite_hover, 50)));
