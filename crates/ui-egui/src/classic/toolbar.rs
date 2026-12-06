@@ -172,12 +172,20 @@ fn zoom_controls(app: &mut PdfCraftApp, ui: &mut egui::Ui, t: &Tokens) {
     }
 }
 
+/// Fit `fit` as View ▸ Zoom does: the zoom change keeps the reading position, except that fitting
+/// the height brings the current page's top into view.
+pub(crate) fn set_fit(view: &mut DocView, fit: Fit) {
+    view.fit = fit;
+    if fit == Fit::Height {
+        view.goto = Some((view.current, 0.0));
+    }
+}
+
 /// Fit the page, the width or the height to the window, as View ▸ Zoom does.
 fn fit_choices(ui: &mut egui::Ui, view: &mut DocView) {
     for (fit, label) in [(Fit::Page, "Zoom to page level"), (Fit::Width, "Fit to width"), (Fit::Height, "Fit to height")] {
         if ui.add(egui::Button::selectable(view.fit == fit, tl!(label))).clicked() {
-            view.fit = fit;
-            view.goto = Some((view.current, 0.0));
+            set_fit(view, fit);
         }
     }
 }

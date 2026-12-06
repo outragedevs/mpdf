@@ -226,3 +226,15 @@ fn the_tool_row_follows_the_page_grid_however_it_opens_and_closes() {
     app.execute("page.organize");
     assert!(app.classic_open_tool().is_none());
 }
+
+#[test]
+fn the_toolbar_fit_choices_keep_the_reading_position_as_the_view_menu_does() {
+    let mut app = app(UiLayout::Classic);
+    let view = &mut app.views[0];
+    toolbar::set_fit(view, crate::canvas::Fit::Width);
+    assert_eq!(view.goto, None, "fit width keeps the place on the page");
+    toolbar::set_fit(view, crate::canvas::Fit::Page);
+    assert_eq!(view.goto, None);
+    toolbar::set_fit(view, crate::canvas::Fit::Height);
+    assert!(view.goto.is_some(), "fit height shows the page's top, as View ▸ Zoom does");
+}
