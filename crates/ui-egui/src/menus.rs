@@ -581,6 +581,10 @@ impl PdfCraftApp {
             DOCUMENT => {
                 if let Some(i) = index.filter(|&i| i < self.views.len()) {
                     self.active = Some(i);
+                    // Klassisch: the document shows instead of the Werkzeuge tab.
+                    if self.classic() {
+                        self.all_tools_full = false;
+                    }
                 }
             }
             "edit.copy" => self.menu_input.push(egui::Event::Copy),

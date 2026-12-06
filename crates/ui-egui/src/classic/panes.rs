@@ -91,6 +91,15 @@ fn panel_face(panel: RightPanel) -> (&'static str, &'static str) {
     }
 }
 
+/// The office template buttons as a group of their own at the top of the expanded tool pane, over
+/// whatever it shows (the tool list or an open tool's panel), with a line under them.
+pub(crate) fn template_group(app: &mut PdfCraftApp, ui: &mut egui::Ui, t: &Tokens) {
+    ui.horizontal(|ui| crate::template_buttons::buttons(app, ui));
+    let y = ui.cursor().top() + 2.0;
+    ui.painter().hline(ui.max_rect().x_range(), y, Stroke::new(1.0, t.divider));
+    ui.add_space(8.0);
+}
+
 /// The tools in the pane, filtered by what is typed in its search field (their names in the
 /// interface language or English).
 fn pane_tools(query: &str) -> Vec<&'static pdfcraft_engine::catalog::ToolGroup> {
@@ -111,9 +120,6 @@ pub(crate) fn tool_list(app: &mut PdfCraftApp, ui: &mut egui::Ui, t: &Tokens) {
             app.left_open = false;
         }
         ui.label(egui::RichText::new(tl!("Tools")).font(theme::semibold(15.5)).color(t.text));
-        // The office template buttons, in a group of their own at the pane's top (only in a build
-        // with the pictures).
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| crate::template_buttons::buttons(app, ui));
     });
     ui.add_space(6.0);
     let search_id = egui::Id::unique("classic-tool-search");

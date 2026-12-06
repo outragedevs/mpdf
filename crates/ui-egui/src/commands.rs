@@ -813,6 +813,11 @@ impl PdfCraftApp {
     /// end (#1542). The Combine files tab, when open, comes after the documents. From Home the
     /// next tab is the first and the previous one the last.
     fn step_tab(&mut self, forward: bool) {
+        // Klassisch's Werkzeuge tab: stepping leaves it for the tab behind it.
+        if self.classic() && self.all_tools_full {
+            self.all_tools_full = false;
+            return;
+        }
         // The tabs of the strip being worked in: split view's second pane steps through its own.
         let place = self.active.and_then(|i| self.place_of(i)).unwrap_or_default();
         let tabs = self.tabs_in(place);

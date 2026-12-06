@@ -51,16 +51,23 @@ pub fn left_panel(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
     app.close_organize_with_its_grid();
     egui::Frame::NONE.fill(t.panel).inner_margin(egui::Margin { left: 14, right: 14, top: 12, bottom: 10 }).stroke(Stroke::new(1.0, t.divider)).show(
         ui,
-        |ui| match app.left {
-            // Organize pages has its own panel whenever the grid shows (with a document open).
-            _ if app.active.is_some() && crate::organize_panel::showing(app) => crate::organize_panel::panel(app, ui, &t),
-            LeftPanel::AllTools if app.classic() => crate::classic::panes::tool_list(app, ui, &t),
-            LeftPanel::AllTools => all_tools(app, ui, &t),
-            LeftPanel::Tool(id) => match catalog::group(id) {
-                Some(g) => tool_detail(app, ui, &t, g),
-                None => app.left = LeftPanel::AllTools,
-            },
-            LeftPanel::CalculationOrder => crate::calc_order_ui::panel(app, ui, &t),
+        |ui| {
+            // Klassisch: the office template buttons head the tool pane, whatever it shows (only
+            // in a build with the pictures).
+            if app.classic() && crate::template_buttons::height(app) > 0.0 {
+                crate::classic::panes::template_group(app, ui, &t);
+            }
+            match app.left {
+                // Organize pages has its own panel whenever the grid shows (with a document open).
+                _ if app.active.is_some() && crate::organize_panel::showing(app) => crate::organize_panel::panel(app, ui, &t),
+                LeftPanel::AllTools if app.classic() => crate::classic::panes::tool_list(app, ui, &t),
+                LeftPanel::AllTools => all_tools(app, ui, &t),
+                LeftPanel::Tool(id) => match catalog::group(id) {
+                    Some(g) => tool_detail(app, ui, &t, g),
+                    None => app.left = LeftPanel::AllTools,
+                },
+                LeftPanel::CalculationOrder => crate::calc_order_ui::panel(app, ui, &t),
+            }
         },
     );
 }

@@ -381,6 +381,12 @@ fn templates() -> pdfcraft_engine::templates::Templates {
 fn the_template_buttons_head_the_tool_pane_expanded_and_collapsed() {
     let mut h = harness("classic", |app| app.templates = templates());
     let more = h.get_by_role_and_label(Role::Button, "More tools").rect();
+    // Over an open tool's panel too.
+    h.get_by_role_and_label(Role::Button, "Add comments").click();
+    h.run_steps(3);
+    assert!(h.query_by_label(COVER_TIP).is_some(), "the group stays over a tool's panel");
+    h.get_by_role_and_label(Role::Button, "Close").click();
+    h.run_steps(3);
     let cover = h.get_by_label(COVER_TIP).rect();
     assert!(
         cover.left() > WIDTH - 320.0 && cover.bottom() < h.get_by_role_and_label(Role::Button, "Create a PDF").rect().top(),
@@ -407,4 +413,20 @@ fn a_build_without_template_pictures_shows_no_template_buttons() {
     h.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::F4);
     h.run_steps(3);
     assert!(h.query_by_label(COVER_TIP).is_none() && h.query_by_label(STAMP_TIP).is_none());
+}
+
+#[test]
+fn ctrl_tab_and_the_window_menu_leave_the_werkzeuge_tab() {
+    let mut h = harness("classic", |_| {});
+    h.get_by_role_and_label(Role::Tab, "Tools").click();
+    h.run_steps(3);
+    h.state_mut().execute("view.next_tab");
+    h.run_steps(3);
+    assert!(!h.state().all_tools_full, "Ctrl+Tab shows the document");
+    h.get_by_role_and_label(Role::Tab, "Tools").click();
+    h.run_steps(3);
+    let ctx = h.ctx.clone();
+    h.state_mut().run_menu_command(&ctx, &craft_menu::CommandRef::with_params("window.document", serde_json::json!({ "index": 0 })));
+    h.run_steps(3);
+    assert!(!h.state().all_tools_full, "Window ▸ the document shows it");
 }
