@@ -430,3 +430,22 @@ fn ctrl_tab_and_the_window_menu_leave_the_werkzeuge_tab() {
     h.run_steps(3);
     assert!(!h.state().all_tools_full, "Window ▸ the document shows it");
 }
+
+#[test]
+fn read_mode_keeps_the_template_buttons() {
+    let mut h = harness("classic", |app| app.templates = templates());
+    h.state_mut().execute("view.read_mode");
+    h.run_steps(3);
+    let cover = h.get_by_label(COVER_TIP).rect();
+    assert!(cover.right() > WIDTH - 46.0, "in a strip at the right edge: {cover:?}");
+    assert!(!has_button(&h, "Add comments"), "the tools stay away");
+}
+
+#[test]
+fn f9_does_nothing_in_modern() {
+    let mut h = harness("modern", |_| {});
+    h.key_press(egui::Key::F9);
+    h.run_steps(3);
+    assert!(!h.state().classic_menu_hidden);
+    assert!(h.query_by_label("Open a document first").is_none(), "no notice for a key with nothing to do");
+}

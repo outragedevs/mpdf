@@ -850,8 +850,9 @@ impl PdfCraftApp {
             self.dispatch_command(ctx, close.id);
         }
         for (spec, s) in specs {
-            // Keep the canvas's silent no-op when there is no previous/next view to visit.
-            if matches!(spec.id, "view.previous_view" | "view.next_view") && !self.command_enabled(spec) {
+            // Keep the canvas's silent no-op when there is no previous/next view to visit, and
+            // F9 silent where there is no menu bar of Klassisch's own to hide (Modern, macOS).
+            if matches!(spec.id, "view.previous_view" | "view.next_view" | "view.menu_bar") && !self.command_enabled(spec) {
                 continue;
             }
             // A box typed into on the page (a paragraph being edited, added text) keeps Undo and

@@ -100,6 +100,20 @@ pub(crate) fn template_group(app: &mut PdfCraftApp, ui: &mut egui::Ui, t: &Token
     ui.add_space(8.0);
 }
 
+/// In Read mode, which puts the tool pane away: a strip with the office template buttons alone,
+/// when the build has their pictures.
+pub(crate) fn template_strip(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
+    if crate::template_buttons::height(app) <= 0.0 {
+        return;
+    }
+    let t = Tokens::get(ui.ctx());
+    egui::Panel::right("classic_template_strip")
+        .exact_size(STRIP_WIDTH)
+        .resizable(false)
+        .frame(egui::Frame::NONE.fill(t.chrome).inner_margin(egui::Margin::symmetric(0, 6)).stroke(Stroke::new(1.0, t.divider)))
+        .show(ui, |ui| ui.vertical_centered(|ui| crate::template_buttons::buttons(app, ui)));
+}
+
 /// The tools in the pane, filtered by what is typed in its search field (their names in the
 /// interface language or English).
 fn pane_tools(query: &str) -> Vec<&'static pdfcraft_engine::catalog::ToolGroup> {

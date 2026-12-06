@@ -433,6 +433,10 @@ pub fn show(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
             crate::classic::panes::nav_strip(app, ui);
             if !app.left_open && app.mode != Mode::Read {
                 crate::classic::panes::tool_strip(app, ui);
+            } else if app.mode == Mode::Read {
+                // Read mode puts the tools away, but the office template buttons stay, as on
+                // Modern's rail.
+                crate::classic::panes::template_strip(app, ui);
             }
         }
     } else if app.active.is_some() {
