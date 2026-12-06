@@ -38,7 +38,7 @@ pub(crate) fn may_save(app: &PdfCraftApp) -> bool {
 fn divider(ui: &mut egui::Ui, t: &Tokens) {
     ui.add_space(5.0);
     let x = ui.cursor().left();
-    ui.painter().vline(x, ui.max_rect().y_range().shrink(9.0), Stroke::new(1.0, t.divider));
+    ui.painter().vline(x, ui.max_rect().y_range().shrink(9.0), Stroke::new(1.0, super::look::Look::of(t).divider));
     ui.add_space(6.0);
 }
 
@@ -62,7 +62,10 @@ pub(crate) fn show(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
     let was_open = app.hotbar.picker_open;
     egui::Panel::top("classic_toolbar")
         .exact_size(HEIGHT)
-        .frame(egui::Frame::NONE.fill(t.chrome).inner_margin(egui::Margin::symmetric(8, 0)).stroke(Stroke::new(1.0, t.divider)))
+        .frame({
+            let look = super::look::Look::of(&t);
+            egui::Frame::NONE.fill(look.bar).inner_margin(egui::Margin::symmetric(8, 0)).stroke(Stroke::new(1.0, look.divider))
+        })
         .show(ui, |ui| {
             // Under the buttons, so a right-click on the bar between them offers its menu.
             let background = ui.interact(ui.max_rect(), ui.scope_id().with("classic-toolbar-menu"), Sense::click());

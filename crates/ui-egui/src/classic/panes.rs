@@ -35,6 +35,7 @@ pub(crate) const NAV_PANELS: &[RightPanel] = &[
 /// opens its panel to the right of the strip, a second click closes it, and F4 does either.
 pub(crate) fn nav_strip(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
     let t = Tokens::get(ui.ctx());
+    let look = super::look::Look::of(&t);
     let Some((_, id)) = app.active_ids() else { return };
     let Some(doc) = app.session.get(id) else { return };
     let marker = |panel: RightPanel| match panel {
@@ -65,7 +66,7 @@ pub(crate) fn nav_strip(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
     let rail = Rail::new(egui::Id::unique("classic-nav"))
         .edge(Edge::Start)
         .width(NAV_WIDTH)
-        .frame(egui::Frame::NONE.fill(t.chrome).inner_margin(egui::Margin::symmetric(1, 8)).stroke(Stroke::new(1.0, t.divider)))
+        .frame(egui::Frame::NONE.fill(look.bar).inner_margin(egui::Margin::symmetric(1, 8)).stroke(Stroke::new(1.0, look.divider)))
         .show(ui, &items, app.right.as_ref(), |_| {});
     match rail.request {
         Some(RailRequest::Open(panel)) => app.choose_right_panel(Some(panel)),
@@ -107,10 +108,11 @@ pub(crate) fn template_strip(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
         return;
     }
     let t = Tokens::get(ui.ctx());
+    let look = super::look::Look::of(&t);
     egui::Panel::right("classic_template_strip")
         .exact_size(STRIP_WIDTH)
         .resizable(false)
-        .frame(egui::Frame::NONE.fill(t.chrome).inner_margin(egui::Margin::symmetric(0, 6)).stroke(Stroke::new(1.0, t.divider)))
+        .frame(egui::Frame::NONE.fill(look.bar).inner_margin(egui::Margin::symmetric(0, 6)).stroke(Stroke::new(1.0, look.divider)))
         .show(ui, |ui| ui.vertical_centered(|ui| crate::template_buttons::buttons(app, ui)));
 }
 
@@ -177,7 +179,7 @@ pub(crate) fn tool_list(app: &mut PdfCraftApp, ui: &mut egui::Ui, t: &Tokens) {
             let press = theme::Press::track(ui, &resp);
             press.wash(ui, rect, 6, false);
             let body = rect.translate(press.offset());
-            icons::paint(ui, Rect::from_min_size(body.min + vec2(6.0, 6.0), vec2(22.0, 22.0)), g.icon, 21.0, hue(g));
+            icons::paint(ui, Rect::from_min_size(body.min + vec2(6.0, 6.0), vec2(22.0, 22.0)), g.icon, 21.0, hue(t, g));
             crate::widgets::paint_left(
                 ui,
                 body.left_center() + vec2(38.0, 0.0),
@@ -207,13 +209,14 @@ pub(crate) fn tool_list(app: &mut PdfCraftApp, ui: &mut egui::Ui, t: &Tokens) {
 /// its colour. A click opens that tool and expands the pane with its panel.
 pub(crate) fn tool_strip(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
     let t = Tokens::get(ui.ctx());
+    let look = super::look::Look::of(&t);
     let open = app.classic_open_tool().map(|g| g.id);
     let mut chosen = None;
     let mut expand = false;
     egui::Panel::right("classic_tool_strip")
         .exact_size(STRIP_WIDTH)
         .resizable(false)
-        .frame(egui::Frame::NONE.fill(t.chrome).inner_margin(egui::Margin::symmetric(0, 6)).stroke(Stroke::new(1.0, t.divider)))
+        .frame(egui::Frame::NONE.fill(look.bar).inner_margin(egui::Margin::symmetric(0, 6)).stroke(Stroke::new(1.0, look.divider)))
         .show(ui, |ui| {
             ui.vertical_centered(|ui| {
                 // The office template buttons, a group of their own at the strip's top (only in a
@@ -244,11 +247,11 @@ pub(crate) fn tool_strip(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
                             resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, on, tl!(g.label)));
                             let press = theme::Press::track(ui, &resp);
                             if on {
-                                ui.painter().rect_filled(rect, CornerRadius::same(6), hue(g));
+                                ui.painter().rect_filled(rect, CornerRadius::same(6), hue(&t, g));
                             } else {
                                 press.wash(ui, rect, 6, false);
                             }
-                            let tint = if on { egui::Color32::WHITE } else { hue(g) };
+                            let tint = if on { egui::Color32::WHITE } else { hue(&t, g) };
                             icons::paint(ui, rect.translate(press.offset()), g.icon, 20.0, tint);
                             if theme::hand(resp).on_hover_text(tl!(g.label)).clicked() {
                                 chosen = Some(g.id);

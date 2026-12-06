@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{LeftPanel, PdfCraftApp, QuickTool};
 
+pub(crate) mod look;
 pub(crate) mod panes;
 pub(crate) mod tool_row;
 pub(crate) mod toolbar;
@@ -139,10 +140,10 @@ pub(crate) const MENU_ROW: f32 = 28.0;
 /// Klassisch's menu bar: a row of its own above the tabs (below them when the tab strip is the
 /// window's title bar).
 pub(crate) fn menu_row(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
-    let t = crate::theme::Tokens::get(ui.ctx());
+    let look = look::Look::of(&crate::theme::Tokens::get(ui.ctx()));
     egui::Panel::top("classic_menu_row")
         .exact_size(MENU_ROW)
-        .frame(egui::Frame::NONE.fill(t.chrome).inner_margin(egui::Margin::symmetric(6, 0)))
+        .frame(egui::Frame::NONE.fill(look.menu).inner_margin(egui::Margin::symmetric(6, 0)))
         .show(ui, |ui| {
             ui.horizontal_centered(|ui| app.menu_bar_ui(ui));
         });

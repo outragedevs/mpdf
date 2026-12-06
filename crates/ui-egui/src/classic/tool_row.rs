@@ -12,10 +12,13 @@ use crate::{PdfCraftApp, QuickTool, icons, theme};
 pub(crate) const HEIGHT: f32 = 40.0;
 /// A command button's height.
 const ITEM: f32 = 30.0;
+/// An entry's icon, as the spec's 20–24 px asks, and its label's size.
+const ICON: f32 = 20.0;
+const LABEL: f32 = 13.5;
 
-/// A tool's colour, as its icons in the tool lists are tinted.
-pub(crate) fn hue(g: &ToolGroup) -> Color32 {
-    Color32::from_rgb(g.hue[0], g.hue[1], g.hue[2])
+/// A tool's colour in theme `t`, as its icons, its row's accent and its square are tinted.
+pub(crate) fn hue(t: &Tokens, g: &ToolGroup) -> Color32 {
+    super::look::Look::of(t).tool(g)
 }
 
 /// The commands the row offers for `g`: its catalog entries, without the Fill & Sign signature
@@ -39,20 +42,24 @@ fn active(app: &PdfCraftApp, item: &ToolItem) -> bool {
 
 /// The width an entry takes: icon, gap, label and padding.
 fn item_width(ui: &egui::Ui, label: &str, caret: bool) -> f32 {
-    crate::widgets::text_width(ui, label, &theme::regular(13.0)) + 18.0 + 6.0 + 20.0 + if caret { 14.0 } else { 0.0 }
+    crate::widgets::text_width(ui, label, &theme::regular(LABEL)) + ICON + 6.0 + 20.0 + if caret { 14.0 } else { 0.0 }
 }
 
 /// Draw the row for the open tool, when there is one.
 pub(crate) fn show(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
     let Some(g) = app.classic_open_tool() else { return };
     let t = Tokens::get(ui.ctx());
-    let color = hue(g);
+    let color = hue(&t, g);
+    let look = super::look::Look::of(&t);
     let mut run = None;
     let mut close = false;
     egui::Panel::top("classic_tool_row")
         .exact_size(HEIGHT)
         .frame(
-            egui::Frame::NONE.fill(t.panel).inner_margin(egui::Margin { left: 0, right: 10, top: 0, bottom: 0 }).stroke(Stroke::new(1.0, t.divider)),
+            egui::Frame::NONE
+                .fill(look.bar)
+                .inner_margin(egui::Margin { left: 0, right: 10, top: 0, bottom: 0 })
+                .stroke(Stroke::new(1.0, look.divider)),
         )
         .show(ui, |ui| {
             let full = ui.max_rect();
@@ -107,10 +114,10 @@ fn entry(app: &PdfCraftApp, ui: &mut egui::Ui, t: &Tokens, g: &ToolGroup, item: 
     let press = theme::Press::track(ui, &resp);
     press.wash(ui, rect, 6, on);
     let body = rect.translate(press.offset());
-    let tint = if enabled { hue(g) } else { t.text_faint };
-    icons::paint(ui, Rect::from_min_size(body.min + vec2(8.0, (ITEM - 18.0) / 2.0), vec2(18.0, 18.0)), item.icon, 17.0, tint);
+    let tint = if enabled { hue(t, g) } else { t.text_faint };
+    icons::paint(ui, Rect::from_min_size(body.min + vec2(7.0, (ITEM - ICON) / 2.0), vec2(ICON, ICON)), item.icon, ICON, tint);
     let text = if enabled { t.text } else { t.text_faint };
-    ui.painter().text(body.left_center() + vec2(32.0, 0.0), egui::Align2::LEFT_CENTER, label, theme::regular(13.0), text);
+    ui.painter().text(body.left_center() + vec2(7.0 + ICON + 6.0, 0.0), egui::Align2::LEFT_CENTER, label, theme::regular(LABEL), text);
     let resp = theme::hand(resp);
     if caret {
         let at = body.right_center() - vec2(10.0, 0.0);
