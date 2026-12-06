@@ -813,20 +813,48 @@ impl PdfCraftApp {
     /// end (#1542). The Combine files tab, when open, comes after the documents. From Home the
     /// next tab is the first and the previous one the last.
     fn step_tab(&mut self, forward: bool) {
-        // Klassisch's Werkzeuge tab: stepping leaves it for the tab behind it.
-        if self.classic() && self.all_tools_full {
-            self.all_tools_full = false;
-            return;
-        }
         // The tabs of the strip being worked in: split view's second pane steps through its own.
         let place = self.active.and_then(|i| self.place_of(i)).unwrap_or_default();
         let tabs = self.tabs_in(place);
+        if self.classic() && place == crate::panes::Place::Main {
+            self.step_classic_tab(&tabs, forward);
+            return;
+        }
         let count = tabs.len() + usize::from(place == crate::panes::Place::Main && self.combine_tab.open);
         let current = if self.combine_showing() { Some(tabs.len()) } else { self.active.and_then(|a| tabs.iter().position(|&i| i == a)) };
         let Some(next) = tab_after(current, count, forward) else { return };
         match tabs.get(next) {
             Some(&i) => self.active = Some(i),
             None => self.open_combine_tab(),
+        }
+    }
+
+    /// Klassisch's main strip in order: Start, Werkzeuge, the documents, Combine files when open.
+    fn step_classic_tab(&mut self, tabs: &[usize], forward: bool) {
+        let combine = usize::from(self.combine_tab.open);
+        let count = 2 + tabs.len() + combine;
+        let current = if self.all_tools_full {
+            1
+        } else if self.combine_showing() {
+            2 + tabs.len()
+        } else {
+            self.active.and_then(|a| tabs.iter().position(|&i| i == a)).map_or(0, |p| 2 + p)
+        };
+        let Some(next) = tab_after(Some(current), count, forward) else { return };
+        match next {
+            0 => {
+                self.active = None;
+                self.combine_tab.focused = false;
+                self.all_tools_full = false;
+            }
+            1 => self.expand_all_tools(),
+            n => {
+                self.all_tools_full = false;
+                match tabs.get(n - 2) {
+                    Some(&i) => self.active = Some(i),
+                    None => self.open_combine_tab(),
+                }
+            }
         }
     }
 

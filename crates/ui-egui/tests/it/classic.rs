@@ -517,3 +517,31 @@ fn customize_quick_tools_is_greyed_in_read_mode() {
     h.run_steps(3);
     assert!(h.get_by_label("Customize quick tools…").accesskit_node().is_disabled(), "nothing to customise while reading");
 }
+
+#[test]
+fn ctrl_tab_steps_through_start_werkzeuge_and_the_documents_in_order() {
+    let mut h = harness("classic", |app| {
+        app.open_bytes("second.pdf", None, pages(2)).unwrap();
+        app.active = None;
+    });
+    // Where each step lands: Start, Werkzeuge, then each document, and round again.
+    let at = |h: &Harness<'static, PdfCraftApp>| match (h.state().all_tools_full, h.state().active) {
+        (true, _) => "tools".to_owned(),
+        (false, None) => "start".to_owned(),
+        (false, Some(i)) => format!("doc{i}"),
+    };
+    let mut seen = vec![at(&h)];
+    for _ in 0..4 {
+        h.state_mut().execute("view.next_tab");
+        h.run_steps(2);
+        seen.push(at(&h));
+    }
+    assert_eq!(seen, ["start", "tools", "doc0", "doc1", "start"]);
+    let mut back = Vec::new();
+    for _ in 0..4 {
+        h.state_mut().execute("view.previous_tab");
+        h.run_steps(2);
+        back.push(at(&h));
+    }
+    assert_eq!(back, ["doc1", "doc0", "tools", "start"]);
+}
