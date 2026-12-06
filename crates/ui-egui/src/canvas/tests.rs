@@ -440,6 +440,47 @@ fn software_renderer_debounces_fast_zoom_and_drops_unused_old_tiles() {
     assert!(!hold.software && hold.slow);
     assert!(v.frame_queue.iter().any(|r| r.page == 0 && r.kind == RequestKind::Pixels), "wgpu renders fast pages immediately");
     assert!(v.tiles.contains_key(&(0, old_tag, 0, 0)), "wgpu retains older-zoom tiles");
+
+    // A cached tile whose dimensions no longer match the planned tile grid is re-queued.
+    let tile_tag = scale_tag(12.0);
+    v.tiles.insert((0, tile_tag, 0, 0), tex("wrong-size-tile"));
+    v.frame_visible = [0].into_iter().collect();
+    v.frame_queue = vec![RenderRequest {
+        page: 0,
+        kind: RequestKind::Pixels,
+        tile: Some(pdfcraft_render::Tile { x: 0, y: 0, w: 1536, h: 1536 }),
+        scale: 12.0,
+        tag: tile_tag,
+        preview: false,
+    }];
+    let queued = v.prepare_render_queue(&info, 1.0);
+    assert!(
+        queued.iter().any(|r| r.tile == Some(pdfcraft_render::Tile { x: 0, y: 0, w: 1536, h: 1536 })),
+        "dimension mismatch at the same tile origin must be re-queued"
+    );
+}
+
+#[test]
+fn deeply_zoomed_software_view_uses_software_tile_cap_on_first_frame() {
+    use crate::effects::Renderer;
+    let pdf = text_pages_pdf(&["Zoomed page"]);
+    let mut h = egui_kittest::Harness::builder().with_size(vec2(1280.0, 800.0)).build_eframe(move |_cc| {
+        let mut app = PdfCraftApp::new();
+        app.effects.renderer = Some(Renderer::Software);
+        app.effects.use_cpu_painter();
+        app.open_bytes("zoomed.pdf", None, pdf.clone()).expect("opens");
+        app.set_option("zoom", "1000").expect("zoom");
+        app
+    });
+    h.step();
+    let view = &h.state().views[0];
+    assert_eq!(view.renderer, Some(Renderer::Software), "renderer synced before first-frame planning");
+    let tile_reqs: Vec<_> = view.last_queue.iter().filter_map(|r| r.tile).collect();
+    assert!(!tile_reqs.is_empty(), "1000 % zoom plans tiled requests on frame 0");
+    assert!(
+        tile_reqs.iter().all(|t| t.w <= cache::SOFTWARE_TILE_MAX && t.h <= cache::SOFTWARE_TILE_MAX),
+        "first-frame software tiles stay within SOFTWARE_TILE_MAX: {tile_reqs:?}"
+    );
 }
 
 #[test]

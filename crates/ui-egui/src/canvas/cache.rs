@@ -483,7 +483,7 @@ impl DocView {
                 }
                 tile_bytes = tile_bytes.saturating_add(bytes);
                 tile_tags.insert(req.tag);
-                if !self.tiles.contains_key(&key) || self.stale_tiles.contains(&key) {
+                if self.tiles.get(&key).is_none_or(|tex| tex.size() != [tile.w as usize, tile.h as usize]) || self.stale_tiles.contains(&key) {
                     queue.push(*req);
                 }
             } else {

@@ -3399,7 +3399,10 @@ pub fn document_area(app: &mut PdfCraftApp, index: usize, ui: &mut egui::Ui) {
     if key_scroll != 0.0 || key_side != 0.0 {
         app.views[index].end_find_following();
     }
-    // Read before the view is borrowed: decoration and motion as they apply now.
+    // Read before the view is borrowed: decoration and motion as they apply now. Sync the active
+    // renderer before planning the tile grid or render holds so frame 0 uses the software tile
+    // cap and debounce immediately.
+    app.views[index].renderer = app.effects.renderer;
     let page_edge_shadows = app.page_edge_shadows();
     let reduced_effects = app.effects.reduced();
     let zoom_shows_paper = app.effects.zoom_shows_paper();
