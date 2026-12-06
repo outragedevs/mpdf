@@ -1985,9 +1985,14 @@ fn pages_panel_thumbnails_have_a_context_menu() {
     assert_eq!(h.state().page_clipboard.as_ref().map(|c| c.pages.clone()), Some(vec![2]));
 }
 
+/// Where the Pages panel draws page `n`'s thumbnail, if it is currently laid out near the viewport.
+fn try_thumbnail_rect(h: &Harness<'static, PdfCraftApp>, n: usize) -> Option<egui::Rect> {
+    h.query_all_by_label(&format!("Page {n}")).find(|t| t.rect().left() > 1000.0).map(|t| t.rect())
+}
+
 /// Where the Pages panel draws page `n`'s thumbnail.
 fn thumbnail_rect(h: &Harness<'static, PdfCraftApp>, n: usize) -> egui::Rect {
-    h.get_all_by_label(&format!("Page {n}")).find(|t| t.rect().left() > 1000.0).expect("the Pages panel thumbnail").rect()
+    try_thumbnail_rect(h, n).expect("the Pages panel thumbnail")
 }
 
 /// Whether `r` lies wholly in the part of the Pages panel in view.
@@ -2002,7 +2007,7 @@ fn pages_panel_thumbnail_size_controls_show_more_pages_and_keep_the_selection() 
     h.run_steps(2);
     let usual = thumbnail_rect(&h, 1).width();
     let zoom = h.state().views[0].zoom;
-    let visible = |h: &Harness<'static, PdfCraftApp>| (1..=30).filter(|n| in_panel_view(h, thumbnail_rect(h, *n))).count();
+    let visible = |h: &Harness<'static, PdfCraftApp>| (1..=30).filter(|n| try_thumbnail_rect(h, *n).is_some_and(|r| in_panel_view(h, r))).count();
     let before = visible(&h);
     h.get_by_label("Smaller thumbnails").click();
     h.run_steps(4);
@@ -2082,7 +2087,7 @@ fn pages_panel_thumbnail_zoom_keeps_a_far_current_page_visible() {
 #[test]
 fn going_to_a_far_page_scrolls_its_thumbnail_into_view() {
     let mut h = pages_panel_harness(&[(200, 300); 30]);
-    assert!(!in_panel_view(&h, thumbnail_rect(&h, 25)), "page 25 starts out of sight");
+    assert!(try_thumbnail_rect(&h, 25).is_none_or(|r| !in_panel_view(&h, r)), "page 25 starts out of sight");
     h.state_mut().views[0].go_to_page(24);
     h.run_steps(4);
     assert_eq!(h.state().views[0].current, 24);
@@ -2099,8 +2104,10 @@ fn going_to_a_page_in_view_leaves_the_pages_panel_still() {
     h.run_steps(4);
     let clip = h.state().views[0].pages_panel.expect("the Pages panel is shown");
     // The topmost thumbnail wholly in view, other than the current page's.
-    let (n, before) =
-        (1..=30).map(|n| (n, thumbnail_rect(&h, n))).find(|(n, r)| *n != 15 && in_panel_view(&h, *r)).expect("another thumbnail in view");
+    let (n, before) = (1..=30)
+        .filter_map(|n| try_thumbnail_rect(&h, n).map(|r| (n, r)))
+        .find(|(n, r)| *n != 15 && in_panel_view(&h, *r))
+        .expect("another thumbnail in view");
     assert!(
         (before.center().y - clip.center().y).abs() > 50.0,
         "page {n} at {before:?} is away from the middle of {clip:?}, where centring would move it"

@@ -23,28 +23,19 @@ pub(crate) struct Look {
     /// The lines between them.
     pub divider: Color32,
     dark: bool,
+    bar_lum: f32,
+    pane_lum: f32,
 }
 
 impl Look {
     /// The look for the theme `t` shows.
     pub(crate) fn of(t: &Tokens) -> Self {
-        if t.dark() {
-            Self {
-                menu: Color32::from_rgb(0x29, 0x29, 0x2D),
-                bar: Color32::from_rgb(0x2E, 0x2E, 0x33),
-                pane: t.panel,
-                divider: Color32::from_rgb(0x3E, 0x3E, 0x45),
-                dark: true,
-            }
+        let (menu, bar, pane, divider, dark) = if t.dark() {
+            (Color32::from_rgb(0x29, 0x29, 0x2D), Color32::from_rgb(0x2E, 0x2E, 0x33), t.panel, Color32::from_rgb(0x3E, 0x3E, 0x45), true)
         } else {
-            Self {
-                menu: Color32::from_rgb(0xFA, 0xFA, 0xFB),
-                bar: Color32::from_rgb(0xF3, 0xF3, 0xF5),
-                pane: t.panel,
-                divider: Color32::from_rgb(0xDC, 0xDC, 0xE0),
-                dark: false,
-            }
-        }
+            (Color32::from_rgb(0xFA, 0xFA, 0xFB), Color32::from_rgb(0xF3, 0xF3, 0xF5), t.panel, Color32::from_rgb(0xDC, 0xDC, 0xE0), false)
+        };
+        Self { menu, bar, pane, divider, dark, bar_lum: luminance(bar), pane_lum: luminance(pane) }
     }
 
     /// Tool `g`'s colour: its catalog hue, darkened (Light) or lightened (Dark) just as far as it
@@ -55,7 +46,10 @@ impl Look {
         // At most 20 steps of 5 %: the end colour (black or white) always clears 3:1 on these.
         (0..=20)
             .map(|step| mix(hue, toward, step as f32 / 20.0))
-            .find(|&c| contrast(c, self.bar) >= TOOL_CONTRAST && contrast(c, self.pane) >= TOOL_CONTRAST)
+            .find(|&c| {
+                let lc = luminance(c);
+                contrast_lums(lc, self.bar_lum) >= TOOL_CONTRAST && contrast_lums(lc, self.pane_lum) >= TOOL_CONTRAST
+            })
             .unwrap_or(toward)
     }
 }
@@ -66,19 +60,31 @@ fn mix(a: Color32, b: Color32, amount: f32) -> Color32 {
     Color32::from_rgb(lerp(a.r(), b.r()), lerp(a.g(), b.g()), lerp(a.b(), b.b()))
 }
 
+/// Linearised sRGB channel lookup table (avoids repeated `powf(2.4)` on every UI frame).
+fn srgb_lut() -> &'static [f32; 256] {
+    static LUT: std::sync::OnceLock<[f32; 256]> = std::sync::OnceLock::new();
+    LUT.get_or_init(|| {
+        core::array::from_fn(|i| {
+            let v = i as f32 / 255.0;
+            if v <= 0.040_45 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+        })
+    })
+}
+
 /// WCAG relative luminance of an sRGB colour.
 fn luminance(c: Color32) -> f32 {
-    let channel = |v: u8| {
-        let v = f32::from(v) / 255.0;
-        if v <= 0.040_45 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
-    };
-    0.2126 * channel(c.r()) + 0.7152 * channel(c.g()) + 0.0722 * channel(c.b())
+    let lut = srgb_lut();
+    0.2126 * lut[usize::from(c.r())] + 0.7152 * lut[usize::from(c.g())] + 0.0722 * lut[usize::from(c.b())]
+}
+
+fn contrast_lums(la: f32, lb: f32) -> f32 {
+    (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
 }
 
 /// WCAG contrast ratio of two colours, 1 to 21.
+#[cfg(test)]
 pub(crate) fn contrast(a: Color32, b: Color32) -> f32 {
-    let (la, lb) = (luminance(a), luminance(b));
-    (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+    contrast_lums(luminance(a), luminance(b))
 }
 
 #[cfg(test)]

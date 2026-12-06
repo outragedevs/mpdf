@@ -333,15 +333,24 @@ impl DocView {
     /// then a position in parentheses ("(3)", as print ranges take it), then a physical page
     /// number. `false` when it names no page.
     pub fn go_to_typed(&mut self, typed: &str, labels: &[String]) -> bool {
+        self.go_to_typed_by_label(typed, labels.len(), |i| labels.get(i).map(String::as_str))
+    }
+
+    /// Like [`Self::go_to_typed`], borrowing labels directly from [`pdfcraft_render::PageInfo`]
+    /// without cloning a `Vec<String>` every frame.
+    pub fn go_to_typed_pages(&mut self, typed: &str, pages: &[pdfcraft_render::PageInfo]) -> bool {
+        self.go_to_typed_by_label(typed, pages.len(), |i| pages.get(i).map(|p| p.label.as_str()))
+    }
+
+    fn go_to_typed_by_label<'a>(&mut self, typed: &str, len: usize, label_at: impl Fn(usize) -> Option<&'a str>) -> bool {
         // Compare the displayed value before trimming: a label may itself contain spaces.
         // Repeated labels occur in restarted sections and prefix-only ranges.
-        if self.current < self.page_count && self.current_page_label(labels.get(self.current).map(String::as_str)) == typed {
+        if self.current < self.page_count && self.current_page_label(label_at(self.current)) == typed {
             return true;
         }
         let t = typed.trim();
-        let page = labels
-            .iter()
-            .position(|l| !l.is_empty() && l.eq_ignore_ascii_case(t))
+        let page = (0..len)
+            .position(|i| label_at(i).is_some_and(|l| !l.is_empty() && l.eq_ignore_ascii_case(t)))
             .or_else(|| pdfcraft_engine::print::position(t).or_else(|| t.parse::<usize>().ok()).filter(|n| *n >= 1).map(|n| n - 1));
         match page {
             Some(p) if p < self.page_count => {

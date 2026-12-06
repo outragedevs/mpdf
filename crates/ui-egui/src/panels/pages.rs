@@ -130,112 +130,159 @@ pub(super) fn pages(
     let usual = (ui.available_width() - 40.0).clamp(1.0, 150.0);
     let w = (usual * view.thumbnail_zoom()).min(available);
     let count = info.pages.len();
-    let mut rows: Vec<Rect> = Vec::with_capacity(info.pages.len());
-    let mut dropped = false;
+    let clip = ui.clip_rect();
+    let fetch_zone = clip.expand(200.0);
+    let origin = ui.cursor().min;
+    let avail_w = ui.available_width();
+    let box_w = w + 16.0;
+    let box_x = origin.x + ((avail_w - box_w) * 0.5).max(0.0);
+    let label_font = theme::medium(12.0);
+    let label_h = ui.fonts_mut(|f| f.row_height(&label_font));
+    let gap_label = ui.spacing().item_spacing.y;
+    let gap_row = 4.0 + ui.spacing().item_spacing.y;
+
+    // Virtualised vertical layout: compute exact coordinates for all pages with pure arithmetic,
+    // reserve the scroll height once, and only instantiate widgets/shapes/labels for pages near
+    // the viewport (plus any thumbnail actively being dragged off-screen).
+    let needs_rows = view.panel_drag.is_some() || (editable && !modal && ui.input(|i| i.pointer.hover_pos()).is_some_and(|p| clip.contains(p)));
+    let mut rows: Vec<Rect> = if needs_rows { Vec::with_capacity(count) } else { Vec::new() };
+    let mut follow_rect: Option<Rect> = None;
+    let dragged_id = ui.ctx().dragged_id();
+    let drag_stopped_id = ui.ctx().drag_stopped_id();
+    let mut visible: Vec<(usize, Rect, Rect)> = Vec::new();
+    let mut y = origin.y;
     for (i, p) in info.pages.iter().enumerate() {
-        ui.vertical_centered(|ui| {
-            let h = w * p.height / p.width.max(1.0);
-            let sense = if editable { Sense::click_and_drag() } else { Sense::click() };
-            let (rect, resp) = ui.allocate_exact_size(vec2(w + 16.0, h + 16.0), sense);
-            rows.push(rect);
-            if rect.intersects(ui.clip_rect().expand(200.0)) {
-                view.need_thumbnail(i, rect.intersects(ui.clip_rect()));
+        let h = w * p.height / p.width.max(1.0);
+        let thumb_h = h + 16.0;
+        let thumb_rect = Rect::from_min_size(pos2(box_x, y), vec2(box_w, thumb_h));
+        let label_rect = Rect::from_min_size(pos2(origin.x, y + thumb_h + gap_label), vec2(avail_w, label_h));
+        let item_rect = Rect::from_min_max(pos2(origin.x, y), pos2(origin.x + avail_w, label_rect.max.y));
+        if needs_rows {
+            rows.push(thumb_rect);
+        }
+        if follow && i == view.current {
+            follow_rect = Some(thumb_rect.union(label_rect));
+        }
+        let near_view = thumb_rect.intersects(fetch_zone) || label_rect.intersects(fetch_zone);
+        if near_view {
+            view.need_thumbnail(i, thumb_rect.intersects(clip));
+        }
+        let thumb_id = ui.make_persistent_id(("page-thumb", view.id, i));
+        let active_drag = dragged_id == Some(thumb_id) || drag_stopped_id == Some(thumb_id);
+        if near_view || active_drag {
+            visible.push((i, thumb_rect, label_rect));
+        }
+        y = item_rect.max.y + gap_row;
+    }
+    let total_h = (y - origin.y).max(0.0);
+    ui.allocate_space(vec2(avail_w, total_h));
+    if let Some(target) = follow_rect {
+        ui.scroll_to_rect(target, None);
+    }
+
+    let sense = if editable { Sense::click_and_drag() } else { Sense::click() };
+    let mut dropped = false;
+    for (i, rect, label_rect) in visible {
+        let Some(p) = info.pages.get(i) else { continue };
+        let thumb_id = ui.make_persistent_id(("page-thumb", view.id, i));
+        let resp = ui.interact(rect, thumb_id, sense);
+        // Only the primary button drags pages (the middle button scrolls, the secondary one opens the menu).
+        if resp.drag_started_by(egui::PointerButton::Primary) {
+            if !view.target_pages().contains(&i) {
+                view.click_page(i, egui::Modifiers::NONE, true);
             }
-            // Only the primary button drags pages (the middle button scrolls, the secondary one opens the menu).
-            if resp.drag_started_by(egui::PointerButton::Primary) {
-                if !view.target_pages().contains(&i) {
-                    view.click_page(i, egui::Modifiers::NONE, true);
-                }
-                view.panel_drag = Some(view.target_pages());
-            }
-            if resp.drag_stopped() {
-                dropped = true;
-            }
-            let info = crate::i18n::fmt(tl!("Page {label}"), &[("label", &p.label)]);
-            let picked = view.selected.contains(&i);
-            resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, picked, info.clone()));
-            // The current page keeps its heavier border; picked pages share its fill.
-            let selected = i == view.current;
-            let press = theme::Press::track(ui, &resp);
-            press.wash(ui, rect, 8, selected || picked);
-            if picked {
-                ui.painter().rect_stroke(rect, CornerRadius::same(8), Stroke::new(1.5, t.accent), egui::StrokeKind::Inside);
-            }
-            let pr = rect.translate(press.offset()).shrink(8.0);
-            ui.painter().rect_filled(pr, CornerRadius::ZERO, Color32::WHITE);
-            if let Some(tex) = view.thumb(i) {
-                ui.painter().image(tex.id(), pr, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
-            }
-            ui.painter().rect_stroke(
-                pr,
-                CornerRadius::ZERO,
-                Stroke::new(if selected { 2.0 } else { 1.0 }, if selected { t.accent } else { t.border }),
-                egui::StrokeKind::Outside,
-            );
-            let label = ui.label(egui::RichText::new(&p.label).font(theme::medium(12.0)).color(if selected || picked {
+            view.panel_drag = Some(view.target_pages());
+        }
+        if resp.drag_stopped() {
+            dropped = true;
+        }
+        let picked = view.selected.contains(&i);
+        let label_str = p.label.as_str();
+        resp.widget_info(|| {
+            let text = crate::i18n::fmt(tl!("Page {label}"), &[("label", label_str)]);
+            egui::WidgetInfo::selected(egui::Role::Button, true, picked, text)
+        });
+        // The current page keeps its heavier border; picked pages share its fill.
+        let selected = i == view.current;
+        let press = theme::Press::track(ui, &resp);
+        press.wash(ui, rect, 8, selected || picked);
+        if picked {
+            ui.painter().rect_stroke(rect, CornerRadius::same(8), Stroke::new(1.5, t.accent), egui::StrokeKind::Inside);
+        }
+        let pr = rect.translate(press.offset()).shrink(8.0);
+        ui.painter().rect_filled(pr, CornerRadius::ZERO, Color32::WHITE);
+        if let Some(tex) = view.thumb(i) {
+            ui.painter().image(tex.id(), pr, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+        }
+        ui.painter().rect_stroke(
+            pr,
+            CornerRadius::ZERO,
+            Stroke::new(if selected { 2.0 } else { 1.0 }, if selected { t.accent } else { t.border }),
+            egui::StrokeKind::Outside,
+        );
+        ui.put(
+            label_rect,
+            egui::Label::new(egui::RichText::new(label_str).font(label_font.clone()).color(if selected || picked {
                 t.accent_text
             } else {
                 t.text_muted
-            }));
-            if follow && selected {
-                ui.scroll_to_rect(rect.union(label.rect), None);
+            }))
+            .selectable(false),
+        );
+        let resp = theme::hand(resp);
+        if resp.clicked() {
+            ui.memory_mut(|m| m.request_focus(focus_id));
+            let m = ui.input(|i| i.modifiers);
+            if m.shift || m.command {
+                view.click_page(i, m, true);
+            } else {
+                view.clear_page_selection(Some(i));
+                // A page clicked here is in view already: the panel stays put.
+                view.panel_followed = Some(i);
+                *nav = Some(Nav::Page(i));
             }
-            let resp = theme::hand(resp);
-            if resp.clicked() {
-                ui.memory_mut(|m| m.request_focus(focus_id));
-                let m = ui.input(|i| i.modifiers);
-                if m.shift || m.command {
-                    view.click_page(i, m, true);
-                } else {
-                    view.clear_page_selection(Some(i));
-                    // A page clicked here is in view already: the panel stays put.
-                    view.panel_followed = Some(i);
-                    *nav = Some(Nav::Page(i));
-                }
+        }
+        resp.context_menu(|ui| {
+            // A page outside the selection becomes the selection, as in the organize grid.
+            if !view.target_pages().contains(&i) {
+                view.click_page(i, egui::Modifiers::NONE, true);
             }
-            resp.context_menu(|ui| {
-                // A page outside the selection becomes the selection, as in the organize grid.
-                if !view.target_pages().contains(&i) {
-                    view.click_page(i, egui::Modifiers::NONE, true);
+            if ui.button(tl!("Extract pages")).clicked() {
+                view.pending_action = Some(crate::canvas::ViewAction::Extract);
+                ui.close();
+            }
+            if ui.button(tl!("Split document…")).clicked() {
+                if view.selected.is_empty() {
+                    view.select_pages(&[i]);
                 }
-                if ui.button(tl!("Extract pages")).clicked() {
-                    view.pending_action = Some(crate::canvas::ViewAction::Extract);
-                    ui.close();
-                }
-                if ui.button(tl!("Split document…")).clicked() {
-                    if view.selected.is_empty() {
-                        view.select_pages(&[i]);
-                    }
-                    view.pending_action = Some(crate::canvas::ViewAction::SplitBeforeSelected);
-                    ui.close();
-                }
-                if ui.add_enabled(editable, egui::Button::new(tl!("Replace pages…"))).clicked() {
-                    view.pending_action = Some(crate::canvas::ViewAction::ReplacePages);
-                    ui.close();
-                }
-                ui.separator();
-                if ui.add_enabled(editable, egui::Button::new(tl!("Cut"))).clicked() {
-                    view.pending_action = Some(crate::canvas::ViewAction::CopyPages { cut: true });
-                    ui.close();
-                }
-                if ui.button(tl!("Copy")).clicked() {
-                    view.pending_action = Some(crate::canvas::ViewAction::CopyPages { cut: false });
-                    ui.close();
-                }
-                if ui.add_enabled(editable, egui::Button::new(tl!("Paste after"))).clicked() {
-                    view.pending_action = Some(crate::canvas::ViewAction::PastePages);
-                    ui.close();
-                }
-                ui.separator();
-                let some_left = view.target_pages().len() < count;
-                // Never every page: a document keeps at least one.
-                if ui.add_enabled(editable && some_left, egui::Button::new(tl!("Delete pages"))).clicked() {
-                    delete_pages(view, count);
-                    ui.close();
-                }
-            });
+                view.pending_action = Some(crate::canvas::ViewAction::SplitBeforeSelected);
+                ui.close();
+            }
+            if ui.add_enabled(editable, egui::Button::new(tl!("Replace pages…"))).clicked() {
+                view.pending_action = Some(crate::canvas::ViewAction::ReplacePages);
+                ui.close();
+            }
+            ui.separator();
+            if ui.add_enabled(editable, egui::Button::new(tl!("Cut"))).clicked() {
+                view.pending_action = Some(crate::canvas::ViewAction::CopyPages { cut: true });
+                ui.close();
+            }
+            if ui.button(tl!("Copy")).clicked() {
+                view.pending_action = Some(crate::canvas::ViewAction::CopyPages { cut: false });
+                ui.close();
+            }
+            if ui.add_enabled(editable, egui::Button::new(tl!("Paste after"))).clicked() {
+                view.pending_action = Some(crate::canvas::ViewAction::PastePages);
+                ui.close();
+            }
+            ui.separator();
+            let some_left = view.target_pages().len() < count;
+            // Never every page: a document keeps at least one.
+            if ui.add_enabled(editable && some_left, egui::Button::new(tl!("Delete pages"))).clicked() {
+                delete_pages(view, count);
+                ui.close();
+            }
         });
-        ui.add_space(4.0);
     }
     page_drag(ui, t, view, &rows, dropped);
     file_drop(ui, t, view, &rows, editable && !modal);
