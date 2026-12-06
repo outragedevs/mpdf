@@ -243,6 +243,8 @@ impl PoolParser {
 struct ParkState {
     parked: bool,
     resume_threads: usize,
+    /// Workers withheld during a constrained `unpark()` while draining threads were still running.
+    deferred_threads: usize,
     parked_workers: Vec<JoinHandle<()>>,
 }
 
@@ -396,7 +398,7 @@ impl RenderPool {
             let mut workers = lock(&self._workers);
             let mut retired = lock(&self.retired_workers);
             let active = workers.len().saturating_sub(*retired);
-            if active == 0 {
+            if active == 0 && ps.deferred_threads == 0 {
                 return;
             }
             for slot in busy.iter_mut() {
@@ -412,7 +414,8 @@ impl RenderPool {
             wake.clear();
             ps.parked_workers.extend(workers.drain(..).filter(|h| !h.is_finished()));
             *retired = 0;
-            ps.resume_threads = active;
+            ps.resume_threads = active.saturating_add(ps.deferred_threads);
+            ps.deferred_threads = 0;
             ps.parked = true;
         }
         for req in cancelled_reqs {
@@ -439,10 +442,21 @@ impl RenderPool {
             stop.clear();
         }
         let count = ps.resume_threads.max(1);
+        let draining = ps.parked_workers.len();
+        // Count still-draining parked threads against the pool's thread budget so repeated
+        // park/unpark cycles during an uninterruptible render can never exceed the pool's
+        // original worker + replacement cap.
+        let free_slots = count.saturating_sub(draining);
+        let extra_needed = count.saturating_sub(free_slots);
+        let from_replacements = extra_needed.min(*lock(&self.replacements_left));
+        let to_spawn = free_slots.saturating_add(from_replacements);
+        if to_spawn == 0 {
+            return;
+        }
         ps.parked = false;
         self.shared.parser.unpark();
         let mut spawned = 0usize;
-        for _ in 0..count {
+        for _ in 0..to_spawn {
             if self.spawn_worker() {
                 spawned += 1;
             }
@@ -450,6 +464,13 @@ impl RenderPool {
         if spawned == 0 {
             ps.parked = true;
             self.shared.parser.park_release();
+        } else {
+            let used_replacements = spawned.saturating_sub(free_slots);
+            if used_replacements > 0 {
+                let mut left = lock(&self.replacements_left);
+                *left = left.saturating_sub(used_replacements);
+            }
+            ps.deferred_threads = count.saturating_sub(spawned);
         }
     }
 

@@ -12042,3 +12042,46 @@ fn try_recv_retries_unpark_when_demand_remains_pending() {
     assert!(page.error.is_none());
     assert!(page.width > 0 && page.height > 0);
 }
+
+#[test]
+fn repeated_park_unpark_with_blocked_worker_respects_thread_cap() {
+    let bytes = Arc::new(shared_font_pdf(2));
+    let pool = RenderPool::new(bytes, 1, RenderConfig::default()).without_replacements();
+    let entered = Arc::new(std::sync::Barrier::new(2));
+    let release = Arc::new(std::sync::Barrier::new(2));
+    let finished = Arc::new(std::sync::Barrier::new(2));
+    lock(&pool.shared.render_gates).push(RenderGate {
+        page: 0,
+        shared_generation: true,
+        claimed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        entered: entered.clone(),
+        release: release.clone(),
+        finished: finished.clone(),
+    });
+    let req = RenderRequest { page: 0, kind: RequestKind::Pixels, scale: 1.0, ..Default::default() };
+    pool.set_queue(vec![req]);
+    entered.wait();
+
+    // Repeated park/unpark while the single allowed worker is blocked must not spawn extras.
+    for _ in 0..5 {
+        pool.park();
+        pool.set_queue(vec![req]);
+        assert!(pool.threads() <= 1, "without_replacements pool must never exceed 1 thread, got {}", pool.threads());
+    }
+    assert!(pool.is_parked(), "pool stays parked while its sole thread budget is still draining");
+
+    // Once the blocked worker finishes and exits, try_recv unparks and completes the request.
+    release.wait();
+    finished.wait();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let page = loop {
+        assert!(std::time::Instant::now() < deadline, "pool did not resume after blocked worker exited");
+        if let Some(page) = pool.try_recv() {
+            break page;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    };
+    assert!(page.error.is_none());
+    assert!(!pool.is_parked());
+    assert_eq!(pool.threads(), 1);
+}
