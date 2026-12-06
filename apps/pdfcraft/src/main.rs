@@ -779,7 +779,6 @@ fn app_creator<'a>(
         app.units = pdfcraft_ui_egui::units::Unit::system();
         // `--reduced_effects` (an option, applied below) overrides the environment.
         app.effects.mode = reduced_effects;
-        app.effects.frame_cap = frame_cap(effective_max_fps(software.is_some(), remote, max_fps));
         app.effects.render_threads = render_threads;
         app.effects.zoom_stretch = zoom_stretch;
         if let Some(process_started) = diagnostics {
@@ -835,16 +834,19 @@ fn app_creator<'a>(
             log::info!("{renderer}");
             log::info!(target: pdfcraft_ui_egui::perf::TARGET, "{renderer}");
             app.effects.renderer = Some(effects::Renderer::Wgpu);
+            app.effects.frame_cap = frame_cap(effective_max_fps(false, remote, max_fps));
             adapter_found(&mut app, adapter.device_type);
             log_effects(&app, dithering);
         } else if let Some(renderer) = software {
             log::info!("{renderer}");
             log::info!(target: pdfcraft_ui_egui::perf::TARGET, "{renderer}");
+            app.effects.frame_cap = frame_cap(effective_max_fps(true, remote, max_fps));
             cpu_painter_started(&mut app);
             // The painter doesn't dither.
             log_effects(&app, false);
         } else {
             app.effects.renderer = Some(effects::Renderer::OpenGl);
+            app.effects.frame_cap = frame_cap(effective_max_fps(false, remote, max_fps));
             log::info!("renderer: OpenGL (glow)");
             log::info!(target: pdfcraft_ui_egui::perf::TARGET, "renderer: OpenGL (glow)");
             log_effects(&app, dithering);

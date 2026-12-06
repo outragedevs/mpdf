@@ -277,14 +277,20 @@ impl Effects {
         wait
     }
 
-    /// The cap's frames a second while it applies.
+    /// The cap's frames a second while it applies: while effects are reduced, or always on the CPU
+    /// painter whose event loop paces frames independently of reduced effects.
     pub fn max_fps(&self) -> Option<u32> {
-        self.frame_cap.as_ref().filter(|_| self.reduced()).map(FrameCap::fps)
+        self.frame_cap.as_ref().filter(|_| self.reduced() || self.cpu_painter).map(FrameCap::fps)
     }
 
     /// Hand the current state to egui's context, where the theme and the painting code read it
-    /// ([`reduced`]). True when it changed, so the theme is applied again.
+    /// ([`reduced`]). Also absorbs any frame-cap update published by the CPU painter's runner on a
+    /// session change ([`set_frame_cap`]). True when reduced effects changed, so the theme is
+    /// applied again.
     pub(crate) fn publish(&mut self, ctx: &egui::Context) -> bool {
+        if let Some(fps) = ctx.data_mut(|d| d.remove_temp::<u32>(frame_cap_key())) {
+            self.frame_cap = FrameCap::per_second(fps);
+        }
         let reduced = self.reduced();
         if self.published == Some(reduced) {
             return false;
@@ -298,6 +304,17 @@ impl Effects {
 /// Return the stable egui id holding whether effects are reduced.
 fn key() -> egui::Id {
     egui::Id::unique("pdfcraft-reduced-effects")
+}
+
+/// Return the stable egui id holding a pending frame-cap update from the CPU painter's runner.
+fn frame_cap_key() -> egui::Id {
+    egui::Id::unique("pdfcraft-frame-cap")
+}
+
+/// Publish a new frame cap (`0` for uncapped) from the CPU painter's runner after its session
+/// switches between remote and local; [`Effects::publish`] applies it on the next pass.
+pub fn set_frame_cap(ctx: &egui::Context, fps: u32) {
+    ctx.data_mut(|d| d.insert_temp(frame_cap_key(), fps));
 }
 
 /// Whether effects are reduced, as last published ([`Effects::publish`]); false before that.

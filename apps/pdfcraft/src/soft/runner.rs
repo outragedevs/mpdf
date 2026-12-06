@@ -76,7 +76,7 @@ use super::loop_rules::{
     FAILING_FOR, FailureRun, OwedFrame, PaintAnswer, RESTART_POLL, RESTART_WAIT, Recovery, RestartWait, SessionWatch, answer_paint, drawn_frame,
     next_wake, paced_interval, pass_input, restart_retry_after, restart_wait, retry_after, saves_geometry, waits_for_retry,
 };
-use super::pacing::{HIDDEN_INTERVAL, earliest_frame, needs_paint, wake_at};
+use super::pacing::{HIDDEN_INTERVAL, earliest_frame, interval_fps, needs_paint, wake_at};
 use super::painter::Painter;
 use super::raster::PixelRect;
 use super::stats::{PaintStats, Painted};
@@ -354,6 +354,9 @@ impl Handler<'_> {
             let updated = paced_interval(self.frame_interval, changed, self.max_fps);
             if updated != self.frame_interval {
                 self.frame_interval = updated;
+                if let Some(running) = self.running.as_ref() {
+                    pdfcraft_ui_egui::effects::set_frame_cap(&running.ctx, interval_fps(updated));
+                }
                 log::debug!("frames are now at least {:?} apart", self.frame_interval);
             }
         }
@@ -516,6 +519,7 @@ impl ApplicationHandler<UserEvent> for Handler<'_> {
                 // paced at once.
                 running.read_session();
                 self.running = Some(running);
+                self.follow_session();
                 self.frame(event_loop, false);
                 self.pace(event_loop);
             }

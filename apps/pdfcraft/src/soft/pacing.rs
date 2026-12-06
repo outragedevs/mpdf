@@ -29,6 +29,15 @@ pub(crate) fn frame_interval(remote: bool, max_fps: Option<u32>) -> Duration {
     }
 }
 
+/// Whole frames a second corresponding to `interval`, or `0` when uncapped (`Duration::ZERO`).
+pub(crate) fn interval_fps(interval: Duration) -> u32 {
+    if interval.is_zero() {
+        return 0;
+    }
+    let nanos = interval.as_nanos().max(1);
+    u32::try_from(1_000_000_000 / nanos).unwrap_or(u32::MAX).min(pdfcraft_ui_egui::effects::MAX_FPS_LIMIT)
+}
+
 /// When the loop wakes next: when the frame egui wants is due (`repaint`), unless the system still
 /// owes a `RedrawRequested`. Then only that redraw's deadline counts: a frame due meanwhile can't be
 /// asked for, and a wake time already past would spin the loop until the redraw came. The frame is
@@ -98,6 +107,10 @@ mod tests {
         assert_eq!(frame_interval(true, Some(20)), Duration::from_millis(50));
         assert_eq!(frame_interval(false, Some(20)), Duration::from_millis(50));
         assert_eq!(frame_interval(true, Some(10_000)), Duration::from_secs(1) / pdfcraft_ui_egui::effects::MAX_FPS_LIMIT);
+        assert_eq!(interval_fps(frame_interval(true, None)), 30);
+        assert_eq!(interval_fps(frame_interval(false, None)), 60);
+        assert_eq!(interval_fps(frame_interval(true, Some(0))), 0);
+        assert_eq!(interval_fps(frame_interval(true, Some(20))), 20);
     }
 
     #[test]
