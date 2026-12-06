@@ -357,26 +357,6 @@ fn tiles_stay_granular_up_close_and_cover_giant_sheets_in_a_handful() {
 }
 
 #[test]
-fn wheel_zoom_quantization_snaps_round_trip_drift_without_blocking_fine_pinch() {
-    let up = (40.0_f32 / 200.0).exp();
-    let down = (-40.0_f32 / 200.0).exp();
-    let mut z = 1.0_f32;
-    for _ in 0..12 {
-        z = quantize_wheel_zoom(z * up);
-    }
-    for _ in 0..12 {
-        z = quantize_wheel_zoom(z * down);
-    }
-    assert_eq!(z, 1.0, "12 notches in and out returns to exact 100 % for a cache hit");
-    // A fine 0.3 % trackpad pinch must not stick on 100 %.
-    assert!((quantize_wheel_zoom(1.003) - 1.003).abs() < 1e-6);
-    assert!((quantize_wheel_zoom(0.08 * 1.003) - 0.08 * 1.003).abs() < 1e-6);
-    // Non-finite / non-positive values pass through unchanged.
-    assert!(quantize_wheel_zoom(f32::NAN).is_nan());
-    assert_eq!(quantize_wheel_zoom(0.0), 0.0);
-}
-
-#[test]
 fn software_renderer_debounces_fast_zoom_and_drops_unused_old_tiles() {
     use crate::effects::Renderer;
     let info = pdfcraft_render::DocInfo {

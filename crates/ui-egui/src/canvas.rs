@@ -3196,21 +3196,10 @@ fn presentation_click_state(ui: &egui::Ui, view: &DocView, navigation_rect: Rect
     })
 }
 
-/// Snaps a wheel/pinch zoom factor to an exact integer percentage when within 0.01 % relative
-/// error, eliminating floating-point round-trip drift after repeated Ctrl+wheel notches so
-/// returning to 100 % hits the cached `scale_tag` without re-rendering.
-fn quantize_wheel_zoom(zoom: f32) -> f32 {
-    if !zoom.is_finite() || zoom <= 0.0 {
-        return zoom;
-    }
-    let nearest = (zoom * 100.0).round() / 100.0;
-    if nearest > 0.0 && (zoom - nearest).abs() <= zoom * 1e-4 { nearest } else { zoom }
-}
-
 /// Pinch / ctrl+scroll zoom, anchored on the pointer or the current page.
 fn pinch_zoom(ui: &egui::Ui, view: &mut DocView, zoom_delta: f32, navigation_rect: Rect, enabled: bool) {
     if zoom_delta.is_finite() && zoom_delta > 0.0 && zoom_delta != 1.0 && enabled && ui.rect_contains_pointer(navigation_rect) {
-        let z = quantize_wheel_zoom(view.zoom * zoom_delta);
+        let z = view.zoom * zoom_delta;
         match zoom_anchor(ui) {
             Some(p) => view.zoom_at(z, p),
             None => view.set_zoom(z),
