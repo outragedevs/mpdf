@@ -245,6 +245,9 @@ impl PoolParser {
 #[derive(Default)]
 struct ParkState {
     parked: bool,
+    /// Set by a non-empty `set_queue()` while parked so `try_recv()` finishes resuming once any
+    /// draining parked workers exit, without waking an explicitly parked pool on mere polling.
+    wake_requested: bool,
     resume_threads: usize,
     /// Workers withheld during a constrained `unpark()` while draining threads were still running.
     deferred_threads: usize,
@@ -379,7 +382,10 @@ impl RenderPool {
         let obsolete = self.shared.queue.replace(requests);
         self.shared.cancel_in_flight(&obsolete);
         if has_work {
-            self.ensure_workers(true);
+            lock(&self.park_state).wake_requested = true;
+            self.ensure_workers();
+        } else {
+            lock(&self.park_state).wake_requested = false;
         }
         self.wake_workers();
     }
@@ -431,6 +437,7 @@ impl RenderPool {
             *retired = 0;
             ps.resume_threads = active.saturating_add(ps.deferred_threads);
             ps.deferred_threads = 0;
+            ps.wake_requested = false;
             ps.parked = true;
         }
         self.shared.parser.park_release();
@@ -452,7 +459,7 @@ impl RenderPool {
         workers > retired || ps.deferred_threads > 0
     }
 
-    fn ensure_workers(&self, allow_unpark: bool) -> bool {
+    fn ensure_workers(&self) -> bool {
         if self.is_inline() {
             return false;
         }
@@ -460,7 +467,7 @@ impl RenderPool {
         if !ps.parked && ps.deferred_threads == 0 {
             return false;
         }
-        if ps.parked && !allow_unpark {
+        if ps.parked && !ps.wake_requested {
             return false;
         }
         ps.parked_workers.retain(|h| !h.is_finished());
@@ -482,6 +489,7 @@ impl RenderPool {
                 return false;
             }
             ps.parked = false;
+            ps.wake_requested = false;
             self.shared.parser.unpark();
             let mut spawned = 0usize;
             for _ in 0..to_spawn {
@@ -528,7 +536,7 @@ impl RenderPool {
     }
 
     pub fn try_recv(&self) -> Option<RenderedPage> {
-        if self.ensure_workers(self.shared.queue.has_demand()) {
+        if self.ensure_workers() {
             self.wake_workers();
         }
         if let Some(r) = self.inline.borrow_mut().as_mut() {

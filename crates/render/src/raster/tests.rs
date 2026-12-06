@@ -11990,13 +11990,20 @@ fn park_refuses_while_worker_busy_and_parks_once_idle() {
         std::thread::sleep(std::time::Duration::from_millis(2));
     };
     assert!(page.error.is_none());
-    pool.set_queue(Vec::new());
+    // Park without clearing `desired`: polling try_recv afterwards must not wake the parked pool.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     while !pool.park() {
         assert!(std::time::Instant::now() < deadline, "pool did not park once idle");
         std::thread::sleep(std::time::Duration::from_millis(2));
     }
-    assert!(pool.is_parked());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while pool.threads() > 0 {
+        assert!(std::time::Instant::now() < deadline, "parked worker did not exit");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert!(pool.try_recv().is_none());
+    assert!(pool.is_parked(), "polling try_recv on a parked pool must keep it parked");
+    assert_eq!(pool.threads(), 0);
     assert!(matches!(&*lock(&pool.shared.parser.state), ParserState::Parked));
 }
 

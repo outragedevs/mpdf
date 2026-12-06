@@ -148,11 +148,6 @@ impl WorkQueue {
         obsolete
     }
 
-    pub(super) fn has_demand(&self) -> bool {
-        let state = lock(&self.state);
-        !state.closed && !state.desired.is_empty()
-    }
-
     #[cfg(test)]
     pub(super) fn has_results(&self) -> bool {
         !lock(&self.state).results.is_empty()
