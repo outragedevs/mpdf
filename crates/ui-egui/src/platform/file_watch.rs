@@ -165,13 +165,16 @@ impl Watcher {
                 let prev = old.iter().find(|e| e.doc == w.doc && e.path == w.path);
                 let became_visible = w.visible && !prev.is_some_and(|e| e.visible);
                 let remote = is_remote_path(&w.path);
+                let pending = prev.and_then(|e| e.pending);
                 let (unchanged_ticks, next_check) = match prev {
+                    // Never shorten an active settle window when a tab becomes visible or updates.
+                    Some(prev) if pending.is_some() => (0, prev.next_check),
                     Some(prev) if !became_visible && prev.epoch == w.epoch => (prev.unchanged_ticks, prev.next_check),
                     _ => (0, now),
                 };
                 Entry {
                     known: w.known.or(prev.and_then(|e| e.known)),
-                    pending: prev.and_then(|e| e.pending),
+                    pending,
                     doc: w.doc,
                     path: w.path,
                     epoch: w.epoch,
@@ -184,18 +187,24 @@ impl Watcher {
             .collect();
     }
 
-    /// Mark every watched entry due for an immediate check (e.g. when the window regains focus).
+    /// Mark every watched entry due for an immediate check (e.g. when the window regains focus),
+    /// preserving any in-flight [`SETTLE`] deadline so a fast focus toggle never reads a file
+    /// before its stability window expires.
     fn check_all_now(&mut self, now: Instant) {
         for e in &mut self.files {
             e.unchanged_ticks = 0;
-            e.next_check = now;
+            if e.pending.is_none() {
+                e.next_check = now;
+            }
         }
     }
 
     /// Look at every file unconditionally (used by inline tests).
     fn tick(&mut self) -> (Vec<Changed>, bool) {
         let now = Instant::now();
-        self.check_all_now(now);
+        for e in &mut self.files {
+            e.next_check = now;
+        }
         let (found, _) = self.tick_at(now);
         let settling = self.files.iter().any(|e| e.pending.is_some());
         (found, settling)
