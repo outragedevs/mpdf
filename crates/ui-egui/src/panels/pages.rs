@@ -138,6 +138,10 @@ pub(super) fn pages(
     let box_x = origin.x + ((avail_w - box_w) * 0.5).max(0.0);
     let label_font = theme::medium(12.0);
     let label_h = ui.fonts_mut(|f| f.row_height(&label_font));
+    // Conservative upper bound on single-line glyph advance (~1.2× font size): labels within this
+    // bound and free of newlines cannot wrap, avoiding off-screen text layout for normal labels
+    // while measuring exact wrapped height for long custom page labels.
+    let single_line_limit = (avail_w / 14.4).floor().max(0.0) as usize;
     let gap_label = ui.spacing().item_spacing.y;
     let gap_row = 4.0 + ui.spacing().item_spacing.y;
 
@@ -154,8 +158,13 @@ pub(super) fn pages(
     for (i, p) in info.pages.iter().enumerate() {
         let h = w * p.height / p.width.max(1.0);
         let thumb_h = h + 16.0;
+        let this_label_h = if p.label.len() <= single_line_limit && p.label.is_ascii() && !p.label.contains('\n') {
+            label_h
+        } else {
+            ui.fonts_mut(|f| f.layout(p.label.clone(), label_font.clone(), Color32::WHITE, avail_w).size().y).max(label_h)
+        };
         let thumb_rect = Rect::from_min_size(pos2(box_x, y), vec2(box_w, thumb_h));
-        let label_rect = Rect::from_min_size(pos2(origin.x, y + thumb_h + gap_label), vec2(avail_w, label_h));
+        let label_rect = Rect::from_min_size(pos2(origin.x, y + thumb_h + gap_label), vec2(avail_w, this_label_h));
         let item_rect = Rect::from_min_max(pos2(origin.x, y), pos2(origin.x + avail_w, label_rect.max.y));
         if needs_rows {
             rows.push(thumb_rect);
@@ -227,7 +236,7 @@ pub(super) fn pages(
             } else {
                 t.text_muted
             }))
-            .truncate()
+            .wrap()
             .selectable(false),
         );
         let resp = theme::hand(resp);
