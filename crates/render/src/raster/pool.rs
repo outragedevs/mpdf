@@ -272,7 +272,7 @@ pub struct RenderPool {
     pub(super) config: RenderConfig,
     pub(super) _workers: Mutex<Vec<JoinHandle<()>>>,
     stuck_after: std::time::Duration,
-    replacements_left: Mutex<usize>,
+    pub(super) replacements_left: Mutex<usize>,
     pub(super) retired_workers: Mutex<usize>,
     /// Used when threads are unavailable (spawn failure): requests are
     /// rendered on the calling thread inside `try_recv`, one per call.
@@ -368,7 +368,7 @@ impl RenderPool {
         let obsolete = self.shared.queue.replace(requests);
         self.shared.cancel_in_flight(&obsolete);
         if has_work {
-            self.unpark();
+            self.ensure_workers(true);
         }
         self.wake_workers();
     }
@@ -424,54 +424,68 @@ impl RenderPool {
         self.shared.parser.park_release();
     }
 
-    fn unpark(&self) {
+    fn ensure_workers(&self, allow_unpark: bool) -> bool {
         if self.inline.is_some() {
-            return;
+            return false;
         }
         let mut ps = lock(&self.park_state);
+        if !ps.parked && ps.deferred_threads == 0 {
+            return false;
+        }
+        if ps.parked && !allow_unpark {
+            return false;
+        }
         ps.parked_workers.retain(|h| !h.is_finished());
-        if !ps.parked {
-            return;
-        }
-        // Only recycle `busy`/`stop` slots once every previously parked worker has exited so an
-        // exiting worker can never touch a newly spawned worker's slot.
-        if ps.parked_workers.is_empty() {
-            let mut busy = lock(&self.shared.busy);
-            let mut stop = lock(&self.shared.stop);
-            busy.clear();
-            stop.clear();
-        }
-        let count = ps.resume_threads.max(1);
         let draining = ps.parked_workers.len();
-        // Count still-draining parked threads against the pool's thread budget so repeated
-        // park/unpark cycles during an uninterruptible render can never exceed the pool's
-        // original worker + replacement cap.
-        let free_slots = count.saturating_sub(draining);
-        let extra_needed = count.saturating_sub(free_slots);
-        let from_replacements = extra_needed.min(*lock(&self.replacements_left));
-        let to_spawn = free_slots.saturating_add(from_replacements);
-        if to_spawn == 0 {
-            return;
+        if ps.parked {
+            // Only recycle `busy`/`stop` slots once every previously parked worker has exited so
+            // an exiting worker can never touch a newly spawned worker's slot.
+            if draining == 0 {
+                let mut busy = lock(&self.shared.busy);
+                let mut stop = lock(&self.shared.stop);
+                busy.clear();
+                stop.clear();
+            }
+            let target = ps.resume_threads.max(1);
+            // Never exceed the pool's active worker count while draining threads are still
+            // running, and never deduct temporary overlap from the watchdog's replacement cap.
+            let to_spawn = target.saturating_sub(draining);
+            if to_spawn == 0 {
+                return false;
+            }
+            ps.parked = false;
+            self.shared.parser.unpark();
+            let mut spawned = 0usize;
+            for _ in 0..to_spawn {
+                if self.spawn_worker() {
+                    spawned += 1;
+                }
+            }
+            if spawned == 0 {
+                ps.parked = true;
+                self.shared.parser.park_release();
+                return false;
+            }
+            ps.deferred_threads = target.saturating_sub(spawned);
+            return true;
         }
-        ps.parked = false;
-        self.shared.parser.unpark();
+        // Pool already resumed partially while draining threads were finishing; restore deferred
+        // workers as soon as draining threads exit.
+        let active = lock(&self._workers).len().saturating_sub(*lock(&self.retired_workers));
+        let target = active.saturating_add(ps.deferred_threads);
+        let live = active.saturating_add(draining);
+        let to_spawn = target.saturating_sub(live).min(ps.deferred_threads);
+        if to_spawn == 0 {
+            return false;
+        }
         let mut spawned = 0usize;
         for _ in 0..to_spawn {
             if self.spawn_worker() {
                 spawned += 1;
             }
         }
-        if spawned == 0 {
-            ps.parked = true;
-            self.shared.parser.park_release();
-        } else {
-            let used_replacements = spawned.saturating_sub(free_slots);
-            if used_replacements > 0 {
-                let mut left = lock(&self.replacements_left);
-                *left = left.saturating_sub(used_replacements);
-            }
-            ps.deferred_threads = count.saturating_sub(spawned);
-        }
+        ps.deferred_threads = ps.deferred_threads.saturating_sub(spawned);
+        spawned > 0
     }
 
     fn wake_workers(&self) {
@@ -488,14 +502,11 @@ impl RenderPool {
             self.shared.queue.finish_inline(req);
             return Some(page);
         }
+        if self.ensure_workers(self.shared.queue.has_demand()) {
+            self.wake_workers();
+        }
         if self.is_parked() {
-            if self.shared.queue.has_demand() {
-                self.unpark();
-                self.wake_workers();
-            }
-            if self.is_parked() {
-                return self.results.try_recv().ok();
-            }
+            return self.results.try_recv().ok();
         }
         self.watchdog();
         let page = self.results.try_recv().ok();
