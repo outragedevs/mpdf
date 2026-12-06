@@ -34,6 +34,9 @@ use super::raster::PixelRect;
 pub(crate) struct ScrollRegion {
     pub rect: PixelRect,
     pub offset: [i32; 2],
+    /// Identifies the content's view, zoom and layout mode. A change between frames disables
+    /// pixel shifting and compares tiles in place instead.
+    pub layout_key: u64,
 }
 
 /// A rectangle in content coordinates, in pixels: wide enough for any offset.
@@ -71,6 +74,14 @@ impl ContentRect {
 }
 
 impl ScrollRegion {
+    /// The region a page view published (`ScrollShift`) at `scale` pixels per point, clipped to a
+    /// window of `window` (width, height) pixels.
+    pub(crate) fn from_published(shift: pdfcraft_ui_egui::scroll_shift::ScrollShift, scale: f32, window: (usize, usize)) -> Option<Self> {
+        let mut region = Self::from_shift(shift.viewport, shift.offset_px, scale, window)?;
+        region.layout_key = shift.layout_key;
+        Some(region)
+    }
+
     /// The region a page view published: `viewport` in points at `scale` pixels per point, with
     /// its origin at `(viewport.min * scale).round()` per axis and the content scrolled by
     /// `offset_px` from there, clipped to a window of `window` (width, height) pixels. `None`
@@ -86,7 +97,7 @@ impl ScrollRegion {
         }
         let whole = PixelRect::new(pixel(viewport.min.x)?, pixel(viewport.min.y)?, pixel(viewport.max.x)?, pixel(viewport.max.y)?);
         let window = PixelRect::new(0, 0, i32::try_from(window.0).unwrap_or(i32::MAX), i32::try_from(window.1).unwrap_or(i32::MAX));
-        Self { rect: whole, offset: offset_px }.within(window)
+        Self { rect: whole, offset: offset_px, layout_key: 0 }.within(window)
     }
 
     /// The part of the region inside `window`, with the offset counted from its new origin.
@@ -98,7 +109,7 @@ impl ScrollRegion {
         }
         let x = self.offset[0].checked_add(rect.x0.checked_sub(self.rect.x0)?)?;
         let y = self.offset[1].checked_add(rect.y0.checked_sub(self.rect.y0)?)?;
-        Some(Self { rect, offset: [x, y] })
+        Some(Self { rect, offset: [x, y], layout_key: self.layout_key })
     }
 
     /// What is added to a window pixel inside the region to give its content pixel.
@@ -314,10 +325,14 @@ impl Damage {
 
     /// How far the region's content moved since the last frame, in pixels (right and up are
     /// positive, as the offset grows when content scrolls up): `None` when the last frame had no
-    /// region there.
+    /// region there, and `[0, 0]` when the content's `layout_key` changed (e.g. zoom or tab
+    /// switch) so tiles are compared in place instead of shifting pixels from another scale.
     pub(crate) fn region_shift(&self) -> Option<[i64; 2]> {
-        let (now, last) = (self.region.as_ref()?.region.offset, self.last_region.as_ref()?.region.offset);
-        Some([i64::from(now[0]) - i64::from(last[0]), i64::from(now[1]) - i64::from(last[1])])
+        let (now, last) = (&self.region.as_ref()?.region, &self.last_region.as_ref()?.region);
+        if now.layout_key != last.layout_key {
+            return Some([0, 0]);
+        }
+        Some([i64::from(now.offset[0]) - i64::from(last.offset[0]), i64::from(now.offset[1]) - i64::from(last.offset[1])])
     }
 
     /// The region is drawn whole this frame: what the buffer holds there is not the last frame's
@@ -844,7 +859,7 @@ mod tests {
     const REGION: PixelRect = PixelRect::new(0, 64, 640, 320);
 
     fn scrolled(y: i32) -> Option<ScrollRegion> {
-        Some(ScrollRegion { rect: REGION, offset: [0, y] })
+        Some(ScrollRegion { rect: REGION, offset: [0, y], layout_key: 0 })
     }
 
     /// Lines of content every 50 pixels, 30 high, the same content whatever the offset.
@@ -966,7 +981,7 @@ mod tests {
         let painted: u64 = rects.iter().map(|r| area(*r)).sum();
         assert!(painted >= area(REGION) && rects.iter().all(|r| r.intersect(REGION) == *r || r.y1 <= 128), "{rects:?}");
         region_frame(&mut damage, scrolled(0), lines_only);
-        let moved = Some(ScrollRegion { rect: PixelRect::new(0, 100, 640, 320), offset: [0, 0] });
+        let moved = Some(ScrollRegion { rect: PixelRect::new(0, 100, 640, 320), offset: [0, 0], layout_key: 0 });
         let rects = region_frame(&mut damage, moved, lines_only);
         assert!(rects.iter().map(|r| area(*r)).sum::<u64>() >= area(REGION), "the old rectangle and the new: {rects:?}");
         assert_eq!(damage.region_shift(), None, "nothing to shift from another rectangle");
@@ -989,12 +1004,12 @@ mod tests {
         // 134 points at 1.25 is pixel 167.5, counted as 168.
         let viewport = egui::Rect::from_min_max(egui::pos2(0.0, 134.0), egui::pos2(400.0, 600.0));
         let region = ScrollRegion::from_shift(viewport, [0, 65], 1.25, (800, 600));
-        assert_eq!(region, Some(ScrollRegion { rect: PixelRect::new(0, 168, 500, 600), offset: [0, 65] }), "clipped to the window");
+        assert_eq!(region, Some(ScrollRegion { rect: PixelRect::new(0, 168, 500, 600), offset: [0, 65], layout_key: 0 }), "clipped to the window");
         // Starting above the window: the offset is counted from the window's edge.
         let above = egui::Rect::from_min_max(egui::pos2(0.0, -20.0), egui::pos2(100.0, 100.0));
         assert_eq!(
             ScrollRegion::from_shift(above, [0, 5], 1.0, (800, 600)),
-            Some(ScrollRegion { rect: PixelRect::new(0, 0, 100, 100), offset: [0, 25] })
+            Some(ScrollRegion { rect: PixelRect::new(0, 0, 100, 100), offset: [0, 25], layout_key: 0 })
         );
         let outside = egui::Rect::from_min_max(egui::pos2(900.0, 0.0), egui::pos2(1000.0, 100.0));
         assert_eq!(ScrollRegion::from_shift(outside, [0, 0], 1.0, (800, 600)), None);
@@ -1011,11 +1026,11 @@ mod tests {
     fn hostile_regions_neither_crash_nor_draw_outside_the_window() {
         let window = PixelRect::new(0, 0, 640, 320);
         let regions = [
-            ScrollRegion { rect: REGION, offset: [i32::MAX, i32::MAX] },
-            ScrollRegion { rect: REGION, offset: [i32::MIN, i32::MIN] },
-            ScrollRegion { rect: PixelRect::new(i32::MIN, i32::MIN, i32::MAX, i32::MAX), offset: [i32::MAX, i32::MIN] },
-            ScrollRegion { rect: PixelRect::new(5, 5, 5, 400), offset: [0, 0] },
-            ScrollRegion { rect: PixelRect::new(700, 0, 800, 100), offset: [0, 0] },
+            ScrollRegion { rect: REGION, offset: [i32::MAX, i32::MAX], layout_key: 0 },
+            ScrollRegion { rect: REGION, offset: [i32::MIN, i32::MIN], layout_key: 0 },
+            ScrollRegion { rect: PixelRect::new(i32::MIN, i32::MIN, i32::MAX, i32::MAX), offset: [i32::MAX, i32::MIN], layout_key: 0 },
+            ScrollRegion { rect: PixelRect::new(5, 5, 5, 400), offset: [0, 0], layout_key: 0 },
+            ScrollRegion { rect: PixelRect::new(700, 0, 800, 100), offset: [0, 0], layout_key: 0 },
         ];
         let mut damage = Damage::default();
         for region in regions.into_iter().chain(regions) {
@@ -1026,5 +1041,23 @@ mod tests {
             });
             assert!(rects.iter().all(|r| r.intersect(window) == *r && !r.is_empty()), "{region:?}: {rects:?}");
         }
+    }
+
+    #[test]
+    fn changing_layout_key_disables_pixel_shift_and_compares_in_place() {
+        let mut damage = Damage::default();
+        let zoom1 = Some(ScrollRegion { rect: REGION, offset: [0, 0], layout_key: 1 });
+        region_frame(&mut damage, zoom1, lines_only);
+        // Zoom changes both layout_key and offset (pointer-anchored zoom): no pixel shift.
+        let zoom2 = Some(ScrollRegion { rect: REGION, offset: [40, 80], layout_key: 2 });
+        damage.begin(640, 320, 7, zoom2);
+        assert_eq!(damage.region_shift(), Some([0, 0]));
+        lines(&mut damage, None);
+        let rects = damage.finish();
+        assert!(!rects.is_empty(), "content moved in window space so tiles that changed redraw");
+        // Scrolling immediately afterwards at the new zoom shifts normally again.
+        let scrolled = Some(ScrollRegion { rect: REGION, offset: [40, 120], layout_key: 2 });
+        damage.begin(640, 320, 7, scrolled);
+        assert_eq!(damage.region_shift(), Some([0, 40]));
     }
 }

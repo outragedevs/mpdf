@@ -25,6 +25,10 @@ pub struct ScrollShift {
     /// screen pixel `p` shows content pixel `p - origin + offset_px`. Two frames' offsets differ
     /// by exactly how far the content moved.
     pub offset_px: [i32; 2],
+    /// Identifies the scrolled content's view, zoom and layout mode. When this changes between
+    /// frames, the content was rescaled or replaced rather than rigidly scrolled, so the CPU
+    /// painter compares tiles in place instead of shifting pixels from the previous layout.
+    pub layout_key: u64,
 }
 
 /// What this pass published so far.
@@ -183,7 +187,7 @@ pub(crate) fn drawn(viewport: egui::Rect, content_origin: egui::Pos2, pixels_per
         (offset.is_finite() && offset.abs() < 1.0e9).then_some(offset as i32)
     };
     let offset_px = [axis(viewport.min.x, content_origin.x)?, axis(viewport.min.y, content_origin.y)?];
-    Some(ScrollShift { viewport, offset_px })
+    Some(ScrollShift { viewport, offset_px, layout_key: 0 })
 }
 
 #[cfg(test)]
@@ -191,7 +195,7 @@ mod tests {
     use super::*;
 
     fn shift(y: i32) -> ScrollShift {
-        ScrollShift { viewport: egui::Rect::from_min_size(egui::pos2(0.0, 40.0), egui::vec2(800.0, 600.0)), offset_px: [0, y] }
+        ScrollShift { viewport: egui::Rect::from_min_size(egui::pos2(0.0, 40.0), egui::vec2(800.0, 600.0)), offset_px: [0, y], layout_key: 0 }
     }
 
     fn pass(ctx: &egui::Context, publishing: &[ScrollShift]) {

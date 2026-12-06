@@ -165,7 +165,7 @@ impl View {
         let ctx = self.harness.ctx.clone();
         let scale = ctx.pixels_per_point();
         let shapes = self.harness.output().shapes.clone();
-        let scroll = scroll_shift::take(&ctx).and_then(|shift| ScrollRegion::from_shift(shift.viewport, shift.offset_px, scale, self.size));
+        let scroll = scroll_shift::take(&ctx).and_then(|shift| ScrollRegion::from_published(shift, scale, self.size));
         let floating: Vec<PixelRect> = scroll_shift::take_floating(&ctx).into_iter().map(|rect| PixelRect::from_points(rect, scale)).collect();
         let primitives = ctx.tessellate(shapes, scale);
         let [r, g, b, _] = self.harness.state().clear_color(&ctx.global_style().visuals);
@@ -435,7 +435,7 @@ impl View {
         let ctx = self.harness.ctx.clone();
         let scale = ctx.pixels_per_point();
         let shapes = self.harness.output().shapes.clone();
-        let scroll = scroll_shift::take(&ctx).and_then(|shift| ScrollRegion::from_shift(shift.viewport, shift.offset_px, scale, self.size));
+        let scroll = scroll_shift::take(&ctx).and_then(|shift| ScrollRegion::from_published(shift, scale, self.size));
         let floating: Vec<PixelRect> = scroll_shift::take_floating(&ctx).into_iter().map(|rect| PixelRect::from_points(rect, scale)).collect();
         // The painter that compares tiles in place never sees the page view's marks, as before them.
         let unmarked: Vec<egui::epaint::ClippedShape> =
@@ -489,7 +489,7 @@ impl View {
         let ctx = self.harness.ctx.clone();
         let scale = ctx.pixels_per_point();
         let shapes = self.harness.output().shapes.clone();
-        let scroll = scroll_shift::take(&ctx).and_then(|shift| ScrollRegion::from_shift(shift.viewport, shift.offset_px, scale, self.size));
+        let scroll = scroll_shift::take(&ctx).and_then(|shift| ScrollRegion::from_published(shift, scale, self.size));
         let floating: Vec<PixelRect> = scroll_shift::take_floating(&ctx).into_iter().map(|rect| PixelRect::from_points(rect, scale)).collect();
         let mut painters = self.painters.borrow_mut();
         let mut delta = std::mem::take(&mut painters.last_delta);
@@ -638,7 +638,7 @@ fn compose_bench() {
             view.harness.step();
             let ctx = view.harness.ctx.clone();
             let shapes = view.harness.output().shapes.clone();
-            let scroll = scroll_shift::take(&ctx).and_then(|shift| ScrollRegion::from_shift(shift.viewport, shift.offset_px, 1.0, view.size));
+            let scroll = scroll_shift::take(&ctx).and_then(|shift| ScrollRegion::from_published(shift, 1.0, view.size));
             let floating: Vec<PixelRect> = scroll_shift::take_floating(&ctx).into_iter().map(|rect| PixelRect::from_points(rect, 1.0)).collect();
             let primitives = ctx.tessellate(shapes, 1.0);
             for (name, scroll) in [("step4", scroll), ("in-place", None)] {
@@ -704,4 +704,90 @@ fn a_quiet_classic_window_draws_nothing() {
 fn the_classic_page_view_scrolls_by_moving_pixels() {
     scrolls_by_moving_pixels(Layout { ui: "classic", ..BENCH });
     scrolls_by_moving_pixels(Layout { scale: 1.25, left: "closed", panel: "bookmarks", ui: "classic", ..BENCH });
+}
+
+/// Counts non-font textured meshes (`TextureId != Managed(0)`) painted inside the page view's
+/// `ContentMark::Start..End` range in the last harness pass.
+fn page_content_image_meshes(shapes: &[egui::epaint::ClippedShape]) -> usize {
+    let mut in_view = false;
+    let mut count = 0;
+    for clipped in shapes {
+        match &clipped.shape {
+            egui::Shape::Callback(cb) if let Some(mark) = scroll_shift::content_mark(cb) => {
+                in_view = mark == scroll_shift::ContentMark::Start;
+            }
+            egui::Shape::Mesh(mesh) if in_view && mesh.texture_id != egui::TextureId::Managed(0) => {
+                count += 1;
+            }
+            _ => {}
+        }
+    }
+    count
+}
+
+/// Deep tiled zoom on the CPU painter shows flat paper instead of stretching the low-res backdrop
+/// every frame, never shifts pixels on zoom-change frames, skips the paper fill and backdrop once
+/// all visible tiles arrive, and stays bit-for-bit equal to a full repaint (including scrolling
+/// at deep tiled zoom afterwards).
+#[test]
+fn deep_tiled_zoom_skips_backdrop_and_pixel_shifts_and_matches_full_repaint() {
+    let layout = Layout { size: egui::vec2(1280.0, 800.0), ui: "classic", left: "closed", panel: "none", ..BENCH };
+    let mut view = View::new(10, layout);
+    view.settle();
+    // Zoom in 10 notches (~7.4x on A4, crossing TILE_THRESHOLD into tiled zoom).
+    let mut saw_tiled_paper_only = false;
+    for step in 0..10 {
+        let before = view.harness.state().views[0].zoom;
+        let frame = view.frame(view.zoom_wheel(1.0));
+        let after = view.harness.state().views[0].zoom;
+        assert!(after > before, "step {step} zoomed in ({before} -> {after})");
+        assert_eq!(frame.mismatched, 0, "zoom-in step {step} matched full repaint");
+        assert_eq!(frame.on_screen, 0, "zoom-in step {step} matched on screen");
+        assert_eq!(frame.painted.shifted, 0, "zoom-in step {step} must not shift pixels while zooming");
+        // Past TILE_THRESHOLD (> 5.0x on A4), the newly zoomed scale has no tiles yet and
+        // `zoom_shows_paper` must suppress the stretched low-res backdrop.
+        if after > 5.0 {
+            let images = page_content_image_meshes(&view.harness.output().shapes);
+            assert_eq!(images, 0, "tiled zoom step {step} at {after:.2}x must not paint stretched backdrop");
+            saw_tiled_paper_only = true;
+        }
+    }
+    assert!(saw_tiled_paper_only, "reached tiled zoom");
+    // Let sharp tiles at the deep zoom arrive and settle.
+    view.settle();
+    let settled_images = page_content_image_meshes(&view.harness.output().shapes);
+    assert!(settled_images > 0, "sharp tiles painted once settled");
+    // Once all visible tiles are loaded, no white paper rectangle is left underneath them.
+    let mut in_view = false;
+    let mut has_paper_rect = false;
+    for clipped in &view.harness.output().shapes {
+        match &clipped.shape {
+            egui::Shape::Callback(cb) if let Some(mark) = scroll_shift::content_mark(cb) => {
+                in_view = mark == scroll_shift::ContentMark::Start;
+            }
+            egui::Shape::Rect(rect) if in_view && rect.fill == egui::Color32::WHITE && rect.rect.area() > 10_000.0 => {
+                has_paper_rect = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(!has_paper_rect, "paper fill under fully loaded tiles must be suppressed with reduced effects");
+    // Scrolling at deep tiled zoom still shifts pixels cleanly without mismatches.
+    let mut scrolled = false;
+    for step in 0..4 {
+        let frame = view.frame(view.wheel(egui::MouseWheelUnit::Line, -1.0));
+        assert_eq!(frame.mismatched, 0, "deep-zoom scroll step {step} matched full repaint");
+        assert_eq!(frame.on_screen, 0, "deep-zoom scroll step {step} matched on screen");
+        if frame.painted.shifted > 0 {
+            scrolled = true;
+        }
+    }
+    assert!(scrolled, "scrolling after zoom still shifts pixels");
+    // Zoom back out: no pixel shifts and bit-for-bit equality throughout.
+    for step in 0..10 {
+        let frame = view.frame(view.zoom_wheel(-1.0));
+        assert_eq!(frame.mismatched, 0, "zoom-out step {step} matched full repaint");
+        assert_eq!(frame.on_screen, 0, "zoom-out step {step} matched on screen");
+        assert_eq!(frame.painted.shifted, 0, "zoom-out step {step} must not shift pixels while zooming");
+    }
 }

@@ -267,7 +267,7 @@ mod tests {
     #[test]
     fn scrolled_content_hashes_the_same_after_whole_pixels_and_not_a_pixel_off() {
         let scale = 1.25;
-        let region = |y: i32| ScrollRegion { rect: PixelRect::new(0, 0, 400, 400), offset: [0, y] };
+        let region = |y: i32| ScrollRegion { rect: PixelRect::new(0, 0, 400, 400), offset: [0, y], layout_key: 0 };
         // A page at fractional points, as egui places them.
         let page = |top: f32| {
             let mut mesh = egui::Mesh::default();
@@ -324,7 +324,7 @@ mod tests {
 
     #[test]
     fn hostile_meshes_in_a_region_neither_crash_nor_mark_outside_it() {
-        let region = ScrollRegion { rect: PixelRect::new(0, 10, 100, 90), offset: [i32::MAX, i32::MIN] };
+        let region = ScrollRegion { rect: PixelRect::new(0, 10, 100, 90), offset: [i32::MAX, i32::MIN], layout_key: 0 };
         let mut mesh = egui::Mesh::default();
         rectangle(&mut mesh, egui::pos2(f32::NAN, -1.0e30), egui::pos2(f32::INFINITY, 1.0e30));
         mesh.indices.extend([0, 1, 99]);
