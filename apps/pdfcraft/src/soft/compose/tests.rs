@@ -660,3 +660,211 @@ pub(super) fn show(window: &mut [u32], buffer: &[u32], width: usize, composed: &
         }
     }
 }
+
+#[test]
+fn patching_one_atlas_block_only_redraws_shapes_sampling_that_block() {
+    use egui::epaint::{ClippedPrimitive, ImageDelta, Mesh, Primitive};
+    use egui::{Color32, ColorImage, Rect, TextureId, TextureOptions, TexturesDelta, pos2};
+
+    let size = (256_usize, 256_usize);
+    let screen = Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(256.0, 256.0));
+    let id = TextureId::Managed(0);
+
+    let build_primitives = || {
+        let mut mesh = Mesh::with_texture(id);
+        // Solid fill at UV (0, 0) in top-left tile (0..64, 0..64).
+        mesh.add_rect_with_uv(Rect::from_min_max(pos2(8.0, 8.0), pos2(40.0, 40.0)), Rect::ZERO, Color32::from_rgb(200, 180, 160));
+        // Textured quad sampling block (0, 0) in top-right tile (128..192, 0..64).
+        mesh.add_rect_with_uv(
+            Rect::from_min_max(pos2(136.0, 8.0), pos2(168.0, 40.0)),
+            Rect::from_min_max(pos2(10.0 / 256.0, 10.0 / 128.0), pos2(30.0 / 256.0, 30.0 / 128.0)),
+            Color32::WHITE,
+        );
+        // Textured quad sampling block (2, 1) in bottom-right tile (128..192, 128..192).
+        mesh.add_rect_with_uv(
+            Rect::from_min_max(pos2(136.0, 136.0), pos2(168.0, 168.0)),
+            Rect::from_min_max(pos2(140.0 / 256.0, 70.0 / 128.0), pos2(170.0 / 256.0, 100.0 / 128.0)),
+            Color32::WHITE,
+        );
+        vec![ClippedPrimitive { clip_rect: screen, primitive: Primitive::Mesh(mesh) }]
+    };
+
+    let primitives = build_primitives();
+    let frame = super::FrameInput { primitives: &primitives, scale: 1.0, clear: Color32::from_rgb(240, 240, 240), scroll: None, floating: &[] };
+    let mut composer = Composer::default();
+    let mut buffer = vec![0_u32; size.0 * size.1];
+
+    let delta_with = |update: ImageDelta| {
+        let mut delta = TexturesDelta::default();
+        delta.set.entry(id).or_default().push(update);
+        delta
+    };
+
+    // Frame 1: initial 256x128 atlas.
+    let mut init = delta_with(ImageDelta::full(ColorImage::new([256, 128], vec![Color32::WHITE; 256 * 128]), TextureOptions::LINEAR));
+    composer.take_in(&mut init, |c| c.compose(&mut buffer, size, true, &frame));
+
+    // Frame 2: partial patch in block (2, 1) only.
+    let mut patch_c =
+        delta_with(ImageDelta::partial([140, 70], ColorImage::new([30, 30], vec![Color32::from_rgb(20, 120, 220); 30 * 30]), TextureOptions::LINEAR));
+    let composed = composer.take_in(&mut patch_c, |c| c.compose(&mut buffer, size, true, &frame));
+    let touches = |rect: PixelRect| composed.redrawn.iter().any(|r| !r.intersect(rect).is_empty());
+    assert!(touches(PixelRect::new(136, 136, 168, 168)), "patched block's quad must redraw: {:?}", composed.redrawn);
+    assert!(!touches(PixelRect::new(8, 8, 40, 40)), "unrelated solid fill must not redraw: {:?}", composed.redrawn);
+    assert!(!touches(PixelRect::new(136, 8, 168, 40)), "unrelated textured quad must not redraw: {:?}", composed.redrawn);
+    let mut full = vec![0_u32; size.0 * size.1];
+    composer.compose(&mut full, size, false, &frame);
+    assert_eq!(buffer, full, "incremental block patch matches full repaint");
+
+    // Frame 3: partial patch in block (0, 0) only; quad C in block (2, 1) stays untouched.
+    let mut patch_b =
+        delta_with(ImageDelta::partial([10, 10], ColorImage::new([20, 20], vec![Color32::from_rgb(220, 40, 60); 20 * 20]), TextureOptions::LINEAR));
+    let composed = composer.take_in(&mut patch_b, |c| c.compose(&mut buffer, size, true, &frame));
+    let touches = |rect: PixelRect| composed.redrawn.iter().any(|r| !r.intersect(rect).is_empty());
+    assert!(touches(PixelRect::new(136, 8, 168, 40)), "quad in patched block (0, 0) must redraw: {:?}", composed.redrawn);
+    assert!(!touches(PixelRect::new(136, 136, 168, 168)), "quad in unpatched block (2, 1) must not redraw: {:?}", composed.redrawn);
+    composer.compose(&mut full, size, false, &frame);
+    assert_eq!(buffer, full, "incremental block (0, 0) patch matches full repaint");
+
+    // Frame 4: partial patch that changes TextureOptions must invalidate the whole texture.
+    let mut opts_change = delta_with(ImageDelta::partial([140, 70], ColorImage::new([2, 2], vec![Color32::BLACK; 4]), TextureOptions::NEAREST));
+    let composed = composer.take_in(&mut opts_change, |c| c.compose(&mut buffer, size, true, &frame));
+    let touches = |rect: PixelRect| composed.redrawn.iter().any(|r| !r.intersect(rect).is_empty());
+    assert!(touches(PixelRect::new(136, 8, 168, 40)), "options change must invalidate all quads: {:?}", composed.redrawn);
+    assert!(touches(PixelRect::new(136, 136, 168, 168)), "options change must invalidate all quads: {:?}", composed.redrawn);
+    composer.compose(&mut full, size, false, &frame);
+    assert_eq!(buffer, full, "options-change patch matches full repaint");
+}
+
+#[test]
+fn growing_atlas_preserving_prefix_keeps_solid_fills_and_redraws_textured_quads() {
+    use egui::epaint::{ClippedPrimitive, ImageDelta, Mesh, Primitive};
+    use egui::{Color32, ColorImage, Rect, TextureId, TextureOptions, TexturesDelta, pos2};
+
+    let size = (256_usize, 256_usize);
+    let screen = Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(256.0, 256.0));
+    let id = TextureId::Managed(0);
+    let delta_with = |update: ImageDelta| {
+        let mut delta = TexturesDelta::default();
+        delta.set.entry(id).or_default().push(update);
+        delta
+    };
+
+    let mut mesh = Mesh::with_texture(id);
+    // Solid fill at UV (0, 0) (`v == 0.0`).
+    mesh.add_rect_with_uv(Rect::from_min_max(pos2(8.0, 8.0), pos2(40.0, 40.0)), Rect::ZERO, Color32::from_rgb(50, 90, 180));
+    // Textured quad with `v > 0.0` whose sampled texels shift when height doubles.
+    mesh.add_rect_with_uv(
+        Rect::from_min_max(pos2(136.0, 136.0), pos2(168.0, 168.0)),
+        Rect::from_min_max(pos2(0.1, 0.25), pos2(0.3, 0.75)),
+        Color32::WHITE,
+    );
+    let primitives = vec![ClippedPrimitive { clip_rect: screen, primitive: Primitive::Mesh(mesh) }];
+    let frame = super::FrameInput { primitives: &primitives, scale: 1.0, clear: Color32::WHITE, scroll: None, floating: &[] };
+    let mut composer = Composer::default();
+    let mut buffer = vec![0_u32; size.0 * size.1];
+
+    // Frame 1: 256x64 atlas.
+    let top_rows = vec![Color32::WHITE; 256 * 64];
+    let mut init = delta_with(ImageDelta::full(ColorImage::new([256, 64], top_rows.clone()), TextureOptions::LINEAR));
+    composer.take_in(&mut init, |c| c.compose(&mut buffer, size, true, &frame));
+
+    // Frame 2: grow to 256x128 preserving the top 64 rows verbatim.
+    let mut grown = top_rows;
+    grown.extend(vec![Color32::from_rgb(20, 160, 80); 256 * 64]);
+    let mut grow_delta = delta_with(ImageDelta::full(ColorImage::new([256, 128], grown), TextureOptions::LINEAR));
+    let composed = composer.take_in(&mut grow_delta, |c| c.compose(&mut buffer, size, true, &frame));
+    let touches = |rect: PixelRect| composed.redrawn.iter().any(|r| !r.intersect(rect).is_empty());
+    assert!(!touches(PixelRect::new(8, 8, 40, 40)), "solid fill at v == 0 must not redraw on prefix-preserving growth: {:?}", composed.redrawn);
+    assert!(touches(PixelRect::new(136, 136, 168, 168)), "textured quad with v > 0 must redraw on height growth: {:?}", composed.redrawn);
+    let mut full = vec![0_u32; size.0 * size.1];
+    composer.compose(&mut full, size, false, &frame);
+    assert_eq!(buffer, full, "prefix-preserving growth matches full repaint");
+
+    // Frame 3: full replacement changing row 0 must redraw the solid fill too.
+    let mut changed_top = vec![Color32::from_rgb(10, 20, 30); 256 * 256];
+    changed_top[0] = Color32::from_rgb(255, 0, 0);
+    let mut replace_delta = delta_with(ImageDelta::full(ColorImage::new([256, 256], changed_top), TextureOptions::LINEAR));
+    let composed = composer.take_in(&mut replace_delta, |c| c.compose(&mut buffer, size, true, &frame));
+    let touches = |rect: PixelRect| composed.redrawn.iter().any(|r| !r.intersect(rect).is_empty());
+    assert!(touches(PixelRect::new(8, 8, 40, 40)), "changing row 0 must redraw solid fill: {:?}", composed.redrawn);
+    composer.compose(&mut full, size, false, &frame);
+    assert_eq!(buffer, full, "changed-prefix replacement matches full repaint");
+}
+
+#[test]
+fn repeat_texture_patch_still_redraws_wrapped_triangles() {
+    use egui::epaint::{ClippedPrimitive, ImageDelta, Mesh, Primitive};
+    use egui::{Color32, ColorImage, Rect, TextureId, TextureOptions, TextureWrapMode, TexturesDelta, pos2};
+
+    let size = (128_usize, 128_usize);
+    let screen = Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(128.0, 128.0));
+    let id = TextureId::User(7);
+    let opts = TextureOptions { wrap_mode: TextureWrapMode::Repeat, ..TextureOptions::LINEAR };
+    let delta_with = |update: ImageDelta| {
+        let mut delta = TexturesDelta::default();
+        delta.set.entry(id).or_default().push(update);
+        delta
+    };
+
+    let mut mesh = Mesh::with_texture(id);
+    // Samples right at u = 0.0 with bilinear filtering, which wraps to x = width - 1 under Repeat.
+    mesh.add_rect_with_uv(Rect::from_min_max(pos2(8.0, 8.0), pos2(40.0, 40.0)), Rect::from_min_max(pos2(0.0, 0.0), pos2(0.1, 0.1)), Color32::WHITE);
+    let primitives = vec![ClippedPrimitive { clip_rect: screen, primitive: Primitive::Mesh(mesh) }];
+    let frame = super::FrameInput { primitives: &primitives, scale: 1.0, clear: Color32::WHITE, scroll: None, floating: &[] };
+    let mut composer = Composer::default();
+    let mut buffer = vec![0_u32; size.0 * size.1];
+
+    let mut init = delta_with(ImageDelta::full(ColorImage::new([128, 128], vec![Color32::WHITE; 128 * 128]), opts));
+    composer.take_in(&mut init, |c| c.compose(&mut buffer, size, true, &frame));
+
+    // Patch the far-right border x = 120..128; Repeat wraps u = 0.0's bilinear tap onto x = 127.
+    let mut border_patch = delta_with(ImageDelta::partial([120, 0], ColorImage::new([8, 16], vec![Color32::from_rgb(200, 30, 30); 8 * 16]), opts));
+    let composed = composer.take_in(&mut border_patch, |c| c.compose(&mut buffer, size, true, &frame));
+    assert!(!composed.redrawn.is_empty(), "Repeat texture patch must invalidate wrapped quad");
+    let mut full = vec![0_u32; size.0 * size.1];
+    composer.compose(&mut full, size, false, &frame);
+    assert_eq!(buffer, full, "Repeat texture patch matches full repaint");
+}
+
+#[test]
+fn saturated_quad_step_falls_back_to_whole_texture_version() {
+    use egui::epaint::{ClippedPrimitive, ImageDelta, Mesh, Primitive};
+    use egui::{Color32, ColorImage, Rect, TextureId, TextureOptions, TexturesDelta, pos2};
+
+    let size = (128_usize, 128_usize);
+    let screen = Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(128.0, 128.0));
+    let id = TextureId::User(9);
+    let delta_with = |update: ImageDelta| {
+        let mut delta = TexturesDelta::default();
+        delta.set.entry(id).or_default().push(update);
+        delta
+    };
+
+    // Ultra-thin quad covering pixel column 10 (`10.4999..10.5001`) with UVs in blocks (2..3, 1):
+    // `step_x = (0.4 * 256) / 0.0002 = 512_000` exceeds `draw_quad`'s fixed-point `MAX_STEP`
+    // (65,536 texels/pixel), so the saturated step samples texel `x = 0` in block (0, 1) instead.
+    let mut mesh = Mesh::with_texture(id);
+    mesh.add_rect_with_uv(
+        Rect::from_min_max(pos2(10.4999, 8.0), pos2(10.5001, 40.0)),
+        Rect::from_min_max(pos2(0.5, 0.5), pos2(0.9, 0.9)),
+        Color32::WHITE,
+    );
+    let primitives = vec![ClippedPrimitive { clip_rect: screen, primitive: Primitive::Mesh(mesh) }];
+    let frame = super::FrameInput { primitives: &primitives, scale: 1.0, clear: Color32::WHITE, scroll: None, floating: &[] };
+    let mut composer = Composer::default();
+    let mut buffer = vec![0_u32; size.0 * size.1];
+
+    let mut init = delta_with(ImageDelta::full(ColorImage::new([256, 128], vec![Color32::WHITE; 256 * 128]), TextureOptions::LINEAR));
+    composer.take_in(&mut init, |c| c.compose(&mut buffer, size, true, &frame));
+
+    // Patch block (0, 1) — outside the quad's nominal UV blocks (2..3, 1), but actually sampled
+    // after `draw_quad` clamps `u_step`.
+    let mut patch =
+        delta_with(ImageDelta::partial([0, 64], ColorImage::new([32, 64], vec![Color32::from_rgb(20, 40, 200); 32 * 64]), TextureOptions::LINEAR));
+    let composed = composer.take_in(&mut patch, |c| c.compose(&mut buffer, size, true, &frame));
+    assert!(!composed.redrawn.is_empty(), "saturated-step quad must invalidate on block (0, 1) patch");
+    let mut full = vec![0_u32; size.0 * size.1];
+    composer.compose(&mut full, size, false, &frame);
+    assert_eq!(buffer, full, "saturated-step quad incremental repaint matches full repaint");
+}

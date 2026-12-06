@@ -308,27 +308,31 @@ fn every_generated_kind_of_step_changes_the_picture() {
         }
         last
     };
-    for step in [Step::ToggleMenu, Step::Type('a'), Step::Scroll(30.0), Step::TextureEdit, Step::Scale(2.0), Step::Resize(200, 100)] {
+    for step in [Step::Type('a'), Step::Scroll(30.0), Step::TextureEdit, Step::Scale(2.0), Step::Resize(200, 100)] {
         assert_eq!(redraws(true, core::slice::from_ref(&step)), Some(true), "{step:?}");
     }
+    // A brand-new egui `Area` (menu) runs an invisible sizing pass on its first frame (which only
+    // allocates its glyphs in the font atlas) and paints visibly on the next pass.
+    assert_eq!(redraws(true, &[Step::ToggleMenu, Step::Nothing]), Some(true), "ToggleMenu");
     assert_eq!(redraws(true, &[Step::Nothing]), Some(false), "a frame where nothing happened");
     assert_eq!(redraws(true, &[Step::Tick(600)]), Some(false), "with reduced effects the caret does not blink");
     assert_eq!(redraws(false, &[Step::Tick(600)]), Some(true), "the caret blinks");
 
     // The tooltip goes through the same check as everything else: hovering the button, waiting
-    // until the hover has settled and the tooltip shows.
+    // until the hover has settled and the tooltip shows (sizing pass on `Tick`, visible on the
+    // following pass).
     let mut layout = Scene::new(320, 200);
     // Nothing composes this pass, so its texture changes are let go on purpose.
     layout.run(Vec::new()).textures.clear();
     let Some(button) = layout.button else { panic!("the scene shows a button") };
-    let steps = [Step::Nothing, Step::HoverButton, Step::Nothing, Step::Nothing, Step::Tick(1500)];
+    let steps = [Step::Nothing, Step::HoverButton, Step::Nothing, Step::Nothing, Step::Tick(1500), Step::Nothing];
     for reduced_effects in [true, false] {
         let composed = check(&steps, reduced_effects).unwrap_or_else(|message| panic!("{message}"));
         if reduced_effects {
             let Some(Some(before)) = composed.get(3) else { panic!("the window has pixels") };
             assert_eq!(before.redrawn, Vec::new(), "the hovered button has settled");
         }
-        let Some(Some(tooltip)) = composed.get(4) else { panic!("the window has pixels") };
+        let Some(Some(tooltip)) = composed.get(5) else { panic!("the window has pixels") };
         assert!(
             tooltip.redrawn.iter().any(|rect| rect.y1 as f32 > button.max.y + 8.0),
             "the tooltip shows below the button (reduced effects {reduced_effects}): {tooltip:?}"
@@ -387,11 +391,11 @@ fn an_overlay_over_scrolling_pages_is_not_dragged_along() {
     // The tooltip shows below the button, over the list; then the list scrolls under it.
     let mut scene = tall_scene();
     scene.list_height = 1000.0;
-    let steps = [Nothing, HoverButton, Nothing, Nothing, Tick(1500), ScrollShifted(-10.0), ScrollShifted(-25.0), ScrollShifted(-7.0)];
+    let steps = [Nothing, HoverButton, Nothing, Nothing, Tick(1500), Nothing, ScrollShifted(-10.0), ScrollShifted(-25.0), ScrollShifted(-7.0)];
     let composed = check_run(Run::of(scene), &steps).unwrap_or_else(|message| panic!("{message}"));
-    let Some(Some(tooltip)) = composed.get(4) else { panic!("the window has pixels") };
+    let Some(Some(tooltip)) = composed.get(5) else { panic!("the window has pixels") };
     assert!(!tooltip.redrawn.is_empty(), "the tooltip shows");
-    for (at, frame) in composed.iter().enumerate().skip(5) {
+    for (at, frame) in composed.iter().enumerate().skip(6) {
         let Some(frame) = frame else { panic!("the window has pixels") };
         assert!(!frame.redrawn.is_empty(), "the list moved at step {at}");
     }

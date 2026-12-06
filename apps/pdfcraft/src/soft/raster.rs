@@ -196,6 +196,19 @@ impl Texture {
         self.height
     }
 
+    /// Whether `other` has the same width, sampling options (with `ClampToEdge`) and a greater
+    /// height, with all of `self`'s rows preserved verbatim at the top (as when egui's font atlas
+    /// grows taller to hold more glyphs).
+    pub(crate) fn grew_preserving_prefix(&self, other: &Self) -> bool {
+        self.width > 0
+            && self.height > 0
+            && self.width == other.width
+            && other.height > self.height
+            && self.options == other.options
+            && self.options.wrap_mode == TextureWrapMode::ClampToEdge
+            && other.pixels.get(..self.pixels.len()) == Some(self.pixels.as_slice())
+    }
+
     /// Texels `x0..x1` of row `y`, if all of them exist.
     fn row(&self, y: i64, x0: i64, x1: i64) -> Option<&[u32]> {
         let (y, x0, x1) = (usize::try_from(y).ok()?, usize::try_from(x0).ok()?, usize::try_from(x1).ok()?);
