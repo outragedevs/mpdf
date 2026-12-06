@@ -221,7 +221,8 @@ fn quick_tools(app: &mut PdfCraftApp, ui: &mut egui::Ui, t: &Tokens) -> bool {
 fn toolbar_menu(app: &mut PdfCraftApp, ui: &mut egui::Ui) -> bool {
     ui.set_min_width(220.0);
     let mut customize = false;
-    if ui.button(tl!("Customize quick tools…")).clicked() {
+    // Read mode puts the quick tools away, and their window with them.
+    if ui.add_enabled(!app.hotbar_hidden(), egui::Button::new(tl!("Customize quick tools…"))).clicked() {
         app.hotbar.picker_open = true;
         customize = true;
         ui.close();

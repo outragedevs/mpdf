@@ -3,7 +3,7 @@
 
 use egui::accesskit::Role;
 use egui_kittest::Harness;
-use egui_kittest::kittest::Queryable;
+use egui_kittest::kittest::{NodeT, Queryable};
 use pdfcraft_ui_egui::PdfCraftApp;
 
 const WIDTH: f32 = 1400.0;
@@ -502,4 +502,18 @@ fn the_tool_pane_collapses_to_its_strip_on_home_too() {
     h.run_steps(3);
     assert!(!h.state().left_open);
     assert!(h.query_by_label("Expand the tools pane (Shift+F4)").is_some(), "the strip stays to expand it again");
+}
+
+#[test]
+fn customize_quick_tools_is_greyed_in_read_mode() {
+    let mut h = harness("classic", |_| {});
+    h.state_mut().execute("view.read_mode");
+    h.run_steps(3);
+    let select = h.get_by_role_and_label(Role::Button, "Select (V)").rect();
+    let at = egui::pos2(WIDTH - 60.0, select.center().y);
+    h.hover_at(at);
+    h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Secondary, pressed: true, modifiers: Default::default() });
+    h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Secondary, pressed: false, modifiers: Default::default() });
+    h.run_steps(3);
+    assert!(h.get_by_label("Customize quick tools…").accesskit_node().is_disabled(), "nothing to customise while reading");
 }
