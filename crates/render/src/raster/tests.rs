@@ -11997,7 +11997,7 @@ fn park_refuses_while_worker_busy_and_parks_once_idle() {
         std::thread::sleep(std::time::Duration::from_millis(2));
     }
     assert!(pool.is_parked());
-    assert!(matches!(&*lock(&pool.shared.parser.state), ParserState::Empty));
+    assert!(matches!(&*lock(&pool.shared.parser.state), ParserState::Parked));
 }
 
 #[test]
@@ -12069,9 +12069,14 @@ fn inline_fallback_on_unpark_delivers_previously_buffered_results() {
     let pool = RenderPool::new(bytes, 1, RenderConfig::default());
     let req0 = RenderRequest { page: 0, kind: RequestKind::Pixels, scale: 1.0, ..Default::default() };
 
-    // Render page 0 into the completed buffer, wait until the worker is idle, then park without
-    // draining the completed result first.
+    // Render page 0 into the completed buffer, wait until the completed result is actually
+    // buffered and the worker is idle, then park without draining the result first.
     pool.set_queue(vec![req0]);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !pool.shared.queue.has_results() {
+        assert!(std::time::Instant::now() < deadline, "page 0 did not finish into the result buffer");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     while !pool.park() {
         assert!(std::time::Instant::now() < deadline, "pool did not become idle after rendering page 0");
@@ -12084,11 +12089,12 @@ fn inline_fallback_on_unpark_delivers_previously_buffered_results() {
     }
 
     // Resubmitting page 0 with spawn failure falls back to inline and must still deliver the
-    // buffered result instead of returning None forever.
+    // buffered result instead of returning None forever (without re-rasterizing inline).
     pool.fail_spawn.store(true, std::sync::atomic::Ordering::Release);
     pool.set_queue(vec![req0]);
     assert!(pool.is_inline());
     let page = pool.try_recv().expect("buffered result must be delivered after switching to inline");
     assert!(page.error.is_none());
     assert!(page.width > 0 && page.height > 0);
+    assert_eq!(pool.stats().rasterizations, 0, "result came from the pre-park buffer, not an inline re-render");
 }

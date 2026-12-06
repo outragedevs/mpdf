@@ -132,6 +132,9 @@ fn set_busy_stage(shared: &Shared, id: usize, stage: BusyStage) -> bool {
 pub(super) enum ParserState {
     #[default]
     Empty,
+    /// Previously `Ready`, released when the pool parked; retries as `Loading` on next work and
+    /// transitions to `Private` (not `Failed`) if a racing panic calls `abandon()`.
+    Parked,
     Loading {
         /// Set when the pool parks mid-parse so the completed `Pdf` is dropped instead of pinned.
         release_after: bool,
@@ -174,7 +177,7 @@ impl PoolParser {
                     // stuck in initialization and cannot signal this condition.
                     state = self.ready.wait_timeout(state, std::time::Duration::from_millis(50)).unwrap_or_else(std::sync::PoisonError::into_inner).0;
                 }
-                ParserState::Empty => {
+                ParserState::Empty | ParserState::Parked => {
                     *state = ParserState::Loading { release_after: false };
                     break;
                 }
@@ -211,9 +214,9 @@ impl PoolParser {
     pub(super) fn park_release(&self) {
         let mut state = lock(&self.state);
         match &mut *state {
-            ParserState::Ready(_) => *state = ParserState::Empty,
+            ParserState::Ready(_) => *state = ParserState::Parked,
             ParserState::Loading { release_after } => *release_after = true,
-            ParserState::Empty | ParserState::Private | ParserState::Failed => {}
+            ParserState::Empty | ParserState::Parked | ParserState::Private | ParserState::Failed => {}
         }
     }
 
