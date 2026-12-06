@@ -1584,3 +1584,18 @@ fn ui_state_names_an_open_modal_dialog() {
         Some(pdfcraft_ui_egui::PendingLink { url: "mailto:a@example.invalid".into(), origin: pdfcraft_ui_egui::LinkOrigin::Link });
     assert_eq!(ok(&mut h, &c, "ui.state", json!({}))["modal"], "Write this email?");
 }
+
+/// Klassisch's panes have fixed places, and `ui.state` says where they are; Modern's stored choice
+/// comes back with Modern.
+#[test]
+fn ui_state_reports_klassischs_pane_places() {
+    let (mut h, c) = harness();
+    ok(&mut h, &c, "ui.set", json!({"key":"tools-side", "value":"left"}));
+    ok(&mut h, &c, "ui.set", json!({"key":"ui-layout", "value":"classic"}));
+    let state = ok(&mut h, &c, "ui.state", json!({}));
+    assert_eq!((state["tools_side"].clone(), state["rail_side"].clone()), (json!("right"), json!("left")));
+    assert_eq!(state["side_panels"]["tools_side"], "right");
+    ok(&mut h, &c, "ui.set", json!({"key":"ui-layout", "value":"modern"}));
+    let state = ok(&mut h, &c, "ui.state", json!({}));
+    assert_eq!(state["tools_side"], "left", "Modern keeps its own choice");
+}

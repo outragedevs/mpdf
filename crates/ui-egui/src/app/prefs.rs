@@ -178,6 +178,8 @@ impl PdfCraftApp {
         // Read by the desktop app before the next window opens (egui's dithering).
         v[effects::KEY] = self.effects.saved_value().into();
         v["hotbar"] = serde_json::to_value(&self.hotbar).unwrap_or_default();
+        v["layout"] = serde_json::json!(self.ui_layout);
+        v["classic_menu_hidden"] = serde_json::Value::Bool(self.classic_menu_hidden);
         v["comment_tool_pinned"] = serde_json::Value::Bool(self.comment_prefs.pinned);
         v["show_secured_notice"] = serde_json::Value::Bool(self.show_secured_notice);
         v["text_links"] = serde_json::Value::Bool(self.text_links);
@@ -278,6 +280,14 @@ impl PdfCraftApp {
                 }
             }
             self.pinned_tools = tools;
+        }
+        // Settings without a layout keep the one the app started with: `installed` starts
+        // Klassisch, so an installation updated from before it existed switches once.
+        if let Some(layout) = v["layout"].as_str().and_then(crate::classic::UiLayout::parse) {
+            self.ui_layout = layout;
+        }
+        if let Some(hidden) = v["classic_menu_hidden"].as_bool() {
+            self.classic_menu_hidden = hidden;
         }
         if let Ok(preference) = serde_json::from_value::<ThemePreference>(v["theme"].clone()) {
             self.set_theme_preference(preference);

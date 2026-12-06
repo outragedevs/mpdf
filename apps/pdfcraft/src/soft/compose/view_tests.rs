@@ -116,7 +116,7 @@ struct View {
 impl View {
     /// `pages` pages at `scale` pixels per point in a window of `size` points.
     fn new(pages: usize, layout: Layout) -> Self {
-        let Layout { scale, size, left, panel, damaged } = layout;
+        let Layout { scale, size, left, panel, damaged, ui } = layout;
         let painters = Rc::new(RefCell::new(Painters::default()));
         let harness = Harness::builder()
             .with_size(size)
@@ -129,7 +129,7 @@ impl View {
                 app.effects.renderer = Some(Renderer::Software);
                 app.effects.use_cpu_painter();
                 app.open_bytes("pages.pdf", None, pages_pdf(pages, damaged)).expect("the document opens");
-                for (k, v) in [("left", left), ("panel", panel), ("layout", "continuous"), ("zoom", "100")] {
+                for (k, v) in [("ui-layout", ui), ("left", left), ("panel", panel), ("layout", "continuous"), ("zoom", "100")] {
                     app.set_option(k, v).expect("a known option");
                 }
                 app
@@ -213,12 +213,14 @@ struct Layout {
     left: &'static str,
     panel: &'static str,
     damaged: bool,
+    /// The window's arrangement: `"modern"` or `"classic"`.
+    ui: &'static str,
 }
 
 /// The Remote Desktop measurements' window: 1920×1009 at 100 %, the tools panel open beside the
 /// pages and nothing above them, so the page area's backdrop has the scroll region's clip and
 /// the region starts at (273, 86), off the tiles.
-const BENCH: Layout = Layout { scale: 1.0, size: egui::vec2(1920.0, 1009.0), left: "open", panel: "none", damaged: false };
+const BENCH: Layout = Layout { scale: 1.0, size: egui::vec2(1920.0, 1009.0), left: "open", panel: "none", damaged: false, ui: "modern" };
 
 /// Scrolls a page view laid out as `layout` by the wheel, fast and then slowly, and checks every
 /// frame.
@@ -469,4 +471,29 @@ fn compose_bench() {
         eprintln!("{}", line("quiet step4", &medians(&quiet.0)));
         eprintln!("{}", line("quiet in-place", &medians(&quiet.1)));
     }
+}
+
+/// Klassisch's fixed toolbar, tool row and side strips draw nothing while nothing changes: a quiet
+/// window stays at 0 drawn pixels, at 100 % and 125 %, with the tool pane expanded or collapsed and
+/// a panel open beside the navigation strip.
+#[test]
+fn a_quiet_classic_window_draws_nothing() {
+    for scale in [1.0, 1.25] {
+        for (left, panel) in [("open", "none"), ("closed", "bookmarks")] {
+            let layout = Layout { scale, left, panel, ui: "classic", ..BENCH };
+            let mut view = View::new(30, layout);
+            view.settle();
+            for i in 0..30 {
+                let frame = view.frame(Vec::new());
+                assert_eq!(frame.painted.pixels, 0, "{layout:?} quiet frame {i} drew pixels");
+            }
+        }
+    }
+}
+
+/// Klassisch's page view scrolls by moving pixels, as Modern's does.
+#[test]
+fn the_classic_page_view_scrolls_by_moving_pixels() {
+    scrolls_by_moving_pixels(Layout { ui: "classic", ..BENCH });
+    scrolls_by_moving_pixels(Layout { scale: 1.25, left: "closed", panel: "bookmarks", ui: "classic", ..BENCH });
 }

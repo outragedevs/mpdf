@@ -44,6 +44,8 @@
 //!   `comment-tool-pinned=true|false` remembers the annotation quick bar's pin across restarts;
 //!   `hotbar-tools` accepts comma-separated command IDs (empty clears the bar), and
 //!   `hotbar-side=float|left|right|top|bottom` floats or docks the customizable hotbar;
+//!   `ui-layout=classic|modern` arranges the window (Preferences ▸ Layout; `ui.state.layout`), and
+//!   `menu-bar=shown|hidden` is Klassisch's F9 (`ui.state.menu_bar_hidden`); both persist.
 //!   `hotbar-full-side=true|false` extends a docked bar along the entire side.
 //!   `hotbar-size=24..64` controls its button size in logical pixels; `ui.state.hotbar`
 //!   reports its tools, relative position, orientation and strip preference. These options persist across restarts.

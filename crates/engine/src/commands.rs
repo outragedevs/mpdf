@@ -272,6 +272,16 @@ pub const COMMANDS: &[CommandSpec] = &[
         Nothing,
         "panel-left",
     ),
+    // F9 hides and shows the menu bar of the Klassisch layout (mPDF), as in classic desktop editors.
+    // Listed by that layout's View menu only, so no menu of its own here.
+    c(
+        "view.menu_bar",
+        "Show or hide the menu bar",
+        None,
+        Some(Shortcut { command: false, shift: false, mac_ctrl: false, key: "F9" }),
+        Nothing,
+        "panels-top-left",
+    ),
     c("ui.dock.reset", "Reset side panels", VIEW, None, Nothing, "settings"),
     c("view.theme", "Switch light / dark theme", None, None, Nothing, "moon"),
     c("view.theme.system", "Use system setting", None, None, Nothing, "settings"),

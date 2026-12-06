@@ -22,7 +22,7 @@ pub(crate) struct Hotbar {
     #[serde(skip)]
     search: String,
     #[serde(skip)]
-    picker_open: bool,
+    pub(crate) picker_open: bool,
     /// Where the Hotbar tools window stays while the Toolbar size slider is being adjusted.
     #[serde(skip)]
     picker_drag_pos: Option<egui::Pos2>,
@@ -151,7 +151,7 @@ impl Hotbar {
 }
 
 /// Render the hotbar settings gear button and open the tool picker when clicked.
-fn settings_button(ui: &mut egui::Ui, cell: f32, picker_open: &mut bool) -> bool {
+pub(crate) fn settings_button(ui: &mut egui::Ui, cell: f32, picker_open: &mut bool) -> bool {
     let settings = ui
         .push_id("hotbar-settings", |ui| {
             icons::labeled_button(ui, "settings", cell, false, tl!("Hotbar settings"), tl!("Hotbar settings / add tools"))
@@ -188,8 +188,34 @@ fn matches_search(spec: &pdfcraft_engine::commands::CommandSpec, query: &str) ->
     tl!(spec.label).to_lowercase().contains(&search) || spec.label.to_lowercase().contains(&search) || spec.id.to_lowercase().contains(&search)
 }
 
+/// The registry commands the quick-action bar runs: Crop, every comment and Fill & Sign tool in its
+/// groups, the signature entries and the tools added to it.
+#[cfg(test)]
+pub(crate) fn reachable_commands(app: &PdfCraftApp) -> Vec<&'static str> {
+    let mut ids = vec!["page.crop"];
+    ids.extend(cluster_commands(app));
+    ids
+}
+
+/// The comment groups, Fill & Sign and the tools added to the bar: what Klassisch's toolbar
+/// cluster runs as well.
+#[cfg(test)]
+pub(crate) fn cluster_commands(app: &PdfCraftApp) -> Vec<&'static str> {
+    let mut ids: Vec<&'static str> = comments::GROUPS.iter().flat_map(|g| g.iter()).map(|t| t.command()).collect();
+    ids.extend(crate::fill_sign::FILL_TOOLS.iter().map(|f| f.command()));
+    ids.extend(app.hotbar.tools.iter().filter_map(|id| command(id)).map(|spec| spec.id));
+    ids
+}
+
 /// Render the configured custom tool shortcut buttons and their removal context menus.
-fn tool_buttons(ui: &mut egui::Ui, app: &PdfCraftApp, tools: &[String], cell: f32, run: &mut Option<&'static str>, remove: &mut Option<usize>) {
+pub(crate) fn tool_buttons(
+    ui: &mut egui::Ui,
+    app: &PdfCraftApp,
+    tools: &[String],
+    cell: f32,
+    run: &mut Option<&'static str>,
+    remove: &mut Option<usize>,
+) {
     for (index, id) in tools.iter().enumerate() {
         let Some(spec) = command(id) else { continue };
         let active = crate::comments::CommentTool::from_command(id).is_some_and(|tool| app.quick_tool == crate::QuickTool::Comment(tool));
@@ -220,8 +246,25 @@ fn core_tool_buttons(ui: &mut egui::Ui, app: &mut PdfCraftApp, cell: f32, popup_
             app.execute("page.crop");
         }
     });
-    // Comment ▸, Highlight ▸, Draw ▸ (Acrobat's comment toolbar groups). Clicking a
-    // group selects its last-used tool; clicking it again opens the flyout.
+    comment_group_buttons(ui, app, cell, popup_align, t);
+    // Edit text & images, while the Edit workspace is open (Acrobat's Edit toolbar)
+    // or the tool is in use.
+    if app.mode == crate::Mode::Edit || app.quick_tool == QuickTool::EditText {
+        let on = app.quick_tool == QuickTool::EditText;
+        if icons::button(ui, "text-cursor-input", cell, on, tl!("Edit text & images")).clicked() {
+            if on {
+                app.put_down_edit_text();
+            } else {
+                app.quick_tool = QuickTool::EditText;
+            }
+        }
+    }
+    fill_sign_button(ui, app, cell, popup_align, t);
+}
+
+/// Comment ▸, Highlight ▸, Draw ▸ (Acrobat's comment toolbar groups). Clicking a group selects
+/// its last-used tool; clicking it again opens the flyout. Klassisch's toolbar has them too.
+pub(crate) fn comment_group_buttons(ui: &mut egui::Ui, app: &mut PdfCraftApp, cell: f32, popup_align: egui::RectAlign, t: &Tokens) {
     for g in 0..comments::GROUPS.len() {
         let current = app.comment_prefs.group_tool[g];
         let active = matches!(app.quick_tool, QuickTool::Comment(t) if t.group() == g);
@@ -270,19 +313,10 @@ fn core_tool_buttons(ui: &mut egui::Ui, app: &mut PdfCraftApp, cell: f32, popup_
             }
         });
     }
-    // Edit text & images, while the Edit workspace is open (Acrobat's Edit toolbar)
-    // or the tool is in use.
-    if app.mode == crate::Mode::Edit || app.quick_tool == QuickTool::EditText {
-        let on = app.quick_tool == QuickTool::EditText;
-        if icons::button(ui, "text-cursor-input", cell, on, tl!("Edit text & images")).clicked() {
-            if on {
-                app.put_down_edit_text();
-            } else {
-                app.quick_tool = QuickTool::EditText;
-            }
-        }
-    }
-    // Fill & Sign ▸ (text, marks, date, signature).
+}
+
+/// Fill & Sign ▸ (text, marks, date, signature): the last tool used, and a flyout of the others.
+pub(crate) fn fill_sign_button(ui: &mut egui::Ui, app: &mut PdfCraftApp, cell: f32, popup_align: egui::RectAlign, t: &Tokens) {
     let current_fill = match app.quick_tool {
         QuickTool::Fill(f) => Some(f),
         _ => None,
@@ -462,7 +496,7 @@ fn fill_text_border_controls(ui: &mut egui::Ui, app: &mut PdfCraftApp, picked: O
 }
 
 /// Extra controls rendered below/beside the buttons when a comment or fill tool is active.
-fn active_tool_controls(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: &Tokens, vertical: bool) {
+pub(crate) fn active_tool_controls(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: &Tokens, vertical: bool) {
     let current_fill = match app.quick_tool {
         QuickTool::Fill(f) => Some(f),
         _ => None,
@@ -781,22 +815,38 @@ pub(crate) fn show(app: &mut PdfCraftApp, area: Rect, page_left: Option<f32>, ui
             }
         }
     });
-    let picker_id = egui::Id::unique("hotbar-picker");
-    // A remembered collapsed state can survive disabling the collapse affordance.
-    let mut expanded = egui::collapsing_header::CollapsingState::load_with_default_open(&ctx, picker_id.with("collapsing"), true);
-    expanded.set_open(true);
-    expanded.store(&ctx);
-    let screen = ctx.content_rect().shrink(12.0);
-    let margin_x = 14.0;
-    let card_margin_total = margin_x * 2.0;
-    let card_width = 280.0f32.min((screen.width() - card_margin_total).max(180.0));
-    let outer_width = card_width + card_margin_total;
     let bar_rect = shown.response.rect;
     // The bar stays where it is while the pages scroll under it: the CPU painter is told, with
     // room for its shadow, so it doesn't move the bar's pixels with the pages and draw it again.
     if app.effects.renderer == Some(crate::effects::Renderer::Software) {
         crate::scroll_shift::publish_floating(&ctx, bar_rect.expand(24.0));
     }
+    picker(&ctx, &mut bar, &t, bar_rect, (was_picker_open, settings_clicked, picker_open), false);
+    ctx.data_mut(|data| {
+        data.insert_temp(id, shown.response.rect.size());
+        data.insert_temp(egui::Id::unique("custom-hotbar"), shown.response.rect.size());
+    });
+    app.hotbar = bar;
+    if let Some(id) = run {
+        app.execute(id);
+    }
+}
+
+/// The Hotbar tools window beside `bar_rect` (the bar, or Klassisch's toolbar cluster). `state` is
+/// whether it was open before this pass, whether its gear was clicked on this pass and whether it
+/// is open now. Klassisch (`classic`) leaves out the size and docking choices.
+pub(crate) fn picker(ctx: &egui::Context, bar: &mut Hotbar, t: &Tokens, bar_rect: Rect, state: (bool, bool, bool), classic: bool) {
+    let (was_picker_open, settings_clicked, mut picker_open) = state;
+    let picker_id = egui::Id::unique("hotbar-picker");
+    // A remembered collapsed state can survive disabling the collapse affordance.
+    let mut expanded = egui::collapsing_header::CollapsingState::load_with_default_open(ctx, picker_id.with("collapsing"), true);
+    expanded.set_open(true);
+    expanded.store(ctx);
+    let screen = ctx.content_rect().shrink(12.0);
+    let margin_x = 14.0;
+    let card_margin_total = margin_x * 2.0;
+    let card_width = 280.0f32.min((screen.width() - card_margin_total).max(180.0));
+    let outer_width = card_width + card_margin_total;
     let picker_x =
         if bar_rect.right() + outer_width + 10.0 < screen.right() { bar_rect.right() + 14.0 } else { bar_rect.left() - outer_width - 14.0 };
     let picker_y = if bar.dock.as_deref() == Some("top") {
@@ -826,12 +876,12 @@ pub(crate) fn show(app: &mut PdfCraftApp, area: Rect, page_left: Option<f32>, ui
                 .stroke(Stroke::new(1.0, t.border))
                 .corner_radius(CornerRadius::same(10))
                 .shadow(crate::theme::shadow(
-                    ui.ctx(),
+                    ctx,
                     egui::Shadow { offset: [0, 6], blur: 20, spread: 0, color: Color32::from_black_alpha(if t.dark() { 120 } else { 35 }) },
                 ))
                 .inner_margin(egui::Margin::symmetric(14, 12)),
         )
-        .show(&ctx, |ui| {
+        .show(ctx, |ui| {
             ui.set_width(card_width);
 
             // Title bar: "Hotbar Tools" on the left, "X" close button on the right
@@ -846,54 +896,56 @@ pub(crate) fn show(app: &mut PdfCraftApp, area: Rect, page_left: Option<f32>, ui
 
             ui.add_space(10.0);
 
-            // Section 1: Layout & Sizing
-            ui.label(egui::RichText::new(tl!("Layout & Sizing")).size(13.0).strong().color(t.text));
-            ui.add_space(6.0);
+            // Klassisch has the tools in its toolbar row: no size, side or strip to choose.
+            if !classic {
+                // Section 1: Layout & Sizing
+                ui.label(egui::RichText::new(tl!("Layout & Sizing")).size(13.0).strong().color(t.text));
+                ui.add_space(6.0);
 
-            // Toolbar size slider row
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(tl!("Toolbar size")).size(12.5).color(t.text));
-                let slider_width = (ui.available_width() - 55.0).clamp(50.0, 140.0);
-                ui.spacing_mut().slider_width = slider_width;
-                let key_pressed = size_slider_key_pressed(ui);
-                let slider = ui.add(egui::Slider::new(&mut bar.button_size, 24.0..=64.0).show_value(false));
-                sizing = size_slider_adjusting(&slider, key_pressed, &mut bar.keyboard_sizing);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(egui::RichText::new(format!("{:.0} px", bar.button_size)).size(12.0).color(t.text_muted));
+                // Toolbar size slider row
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(tl!("Toolbar size")).size(12.5).color(t.text));
+                    let slider_width = (ui.available_width() - 55.0).clamp(50.0, 140.0);
+                    ui.spacing_mut().slider_width = slider_width;
+                    let key_pressed = size_slider_key_pressed(ui);
+                    let slider = ui.add(egui::Slider::new(&mut bar.button_size, 24.0..=64.0).show_value(false));
+                    sizing = size_slider_adjusting(&slider, key_pressed, &mut bar.keyboard_sizing);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(egui::RichText::new(format!("{:.0} px", bar.button_size)).size(12.0).color(t.text_muted));
+                    });
                 });
-            });
 
-            ui.add_space(8.0);
+                ui.add_space(8.0);
 
-            // Vertical layout toggle switch row
-            ui.horizontal(|ui| {
-                ui.add_enabled_ui(bar.dock.is_none(), |ui| {
-                    let label = tl!("Vertical layout");
-                    toggle_switch(ui, &mut bar.vertical, label, &t);
-                    ui.add_space(8.0);
-                    ui.label(egui::RichText::new(label).size(12.5).color(t.text));
+                // Vertical layout toggle switch row
+                ui.horizontal(|ui| {
+                    ui.add_enabled_ui(bar.dock.is_none(), |ui| {
+                        let label = tl!("Vertical layout");
+                        toggle_switch(ui, &mut bar.vertical, label, t);
+                        ui.add_space(8.0);
+                        ui.label(egui::RichText::new(label).size(12.5).color(t.text));
+                    });
                 });
-            });
 
-            ui.add_space(10.0);
+                ui.add_space(10.0);
 
-            // Stick to a side section with segmented control
-            ui.label(egui::RichText::new(tl!("Stick to a side:")).size(12.5).color(t.text));
-            ui.add_space(6.0);
-            segmented_dock_picker(ui, &mut bar, &t);
+                // Stick to a side section with segmented control
+                ui.label(egui::RichText::new(tl!("Stick to a side:")).size(12.5).color(t.text));
+                ui.add_space(6.0);
+                segmented_dock_picker(ui, bar, t);
 
-            ui.add_space(8.0);
+                ui.add_space(8.0);
 
-            // Full-side strip checkbox
-            let strip_hint = tl!("Extend the docked toolbar along the entire side. Choose a side above to enable.");
-            ui.add_enabled(bar.dock.is_some(), crate::widgets::checkbox(&mut bar.full_side, tl!("Full-side strip")))
-                .on_hover_text(strip_hint)
-                .on_disabled_hover_text(strip_hint);
+                // Full-side strip checkbox
+                let strip_hint = tl!("Extend the docked toolbar along the entire side. Choose a side above to enable.");
+                ui.add_enabled(bar.dock.is_some(), crate::widgets::checkbox(&mut bar.full_side, tl!("Full-side strip")))
+                    .on_hover_text(strip_hint)
+                    .on_disabled_hover_text(strip_hint);
 
-            ui.add_space(12.0);
-            ui.separator();
-            ui.add_space(10.0);
-
+                ui.add_space(12.0);
+                ui.separator();
+                ui.add_space(10.0);
+            }
             // Section 2: Add Tools to Hotbar
             ui.label(egui::RichText::new(tl!("Add Tools to Hotbar")).size(13.0).strong().color(t.text));
             ui.add_space(8.0);
@@ -954,16 +1006,8 @@ pub(crate) fn show(app: &mut PdfCraftApp, area: Rect, page_left: Option<f32>, ui
         bar.keyboard_sizing = false;
     }
     bar.picker_drag_pos = (picker_open && sizing).then_some(picker_pos);
-    ctx.data_mut(|data| {
-        data.insert_temp(id, shown.response.rect.size());
-        data.insert_temp(egui::Id::unique("custom-hotbar"), shown.response.rect.size());
-    });
     bar.picker_open = picker_open;
     bar.picker_shown = picker_open.then(|| ctx.cumulative_pass_nr());
-    app.hotbar = bar;
-    if let Some(id) = run {
-        app.execute(id);
-    }
 }
 
 #[cfg(test)]

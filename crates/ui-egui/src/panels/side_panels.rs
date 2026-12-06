@@ -284,11 +284,13 @@ fn migrate(old: &Value) -> Option<Restored> {
     Some(Restored { panels, tools_open: Some(tools_open), side_closed: !side_open })
 }
 
-/// What `ui.panel` and `ui.state` report.
+/// What `ui.panel` and `ui.state` report: where the panes are (Klassisch's fixed places, while
+/// Modern's own choice stays stored for Modern).
 pub fn state(app: &PdfCraftApp) -> Value {
     let panels = &app.side_panels;
+    let tools_side = if app.classic() { ToolsSide::Right } else { panels.tools_side };
     json!({
-        "tools_side": panels.tools_side,
+        "tools_side": tools_side,
         "tools_open": app.left_open,
         "tools_width": panels.tools_width,
         "side_open": app.right.is_some(),
@@ -350,7 +352,7 @@ impl PaneContent<Pane> for Content<'_> {
     }
 
     fn default_state(&self, pane: &Pane) -> PaneState {
-        state_of(&self.app.side_panels, *pane)
+        state_of(&self.app.side_panels, *pane, self.app.classic())
     }
 
     fn size_range(&self, pane: &Pane) -> RangeInclusive<f32> {
@@ -367,11 +369,14 @@ impl PaneContent<Pane> for Content<'_> {
     }
 }
 
-/// Return the docked [`PaneState`] (edge and width) for `pane`.
-fn state_of(panels: &SidePanels, pane: Pane) -> PaneState {
-    let edge = match pane {
-        Pane::Tools => panels.tools_edge(),
-        Pane::Side => panels.rail_edge(),
+/// Return the docked [`PaneState`] (edge and width) for `pane`. Klassisch's places are fixed:
+/// tools on the right, navigation on the left, whatever the side switches say.
+fn state_of(panels: &SidePanels, pane: Pane, classic: bool) -> PaneState {
+    let edge = match (pane, classic) {
+        (Pane::Tools, true) => Edge::End,
+        (Pane::Side, true) => Edge::Start,
+        (Pane::Tools, false) => panels.tools_edge(),
+        (Pane::Side, false) => panels.rail_edge(),
     };
     PaneState::docked(edge, panels.width(pane))
 }
@@ -379,8 +384,9 @@ fn state_of(panels: &SidePanels, pane: Pane) -> PaneState {
 /// The panes that show this frame, outermost first on a shared edge.
 fn open_panes(app: &PdfCraftApp) -> Vec<Pane> {
     let mut open = Vec::new();
-    // Read mode hides the tools, not the navigation panes.
-    if app.left_open && app.mode != Mode::Read {
+    // Read mode hides the tools, not the navigation panes. Klassisch's tool pane is a document's,
+    // as its toolbar is.
+    if app.left_open && app.mode != Mode::Read && (!app.classic() || app.classic_tool_pane_shown()) {
         open.push(Pane::Tools);
     }
     // Home and Combine files have no side panel; the choice is kept for the next document.
@@ -420,12 +426,30 @@ pub fn show(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
     if let Some(panel) = app.right {
         app.last_right = panel;
     }
-    // The rail first: it is the outermost panel on the right.
-    if app.active.is_some() {
+    // The expanded All tools view covers the panes.
+    let covered = app.mode == Mode::AllTools && app.all_tools_full;
+    if app.classic() {
+        // Klassisch: the navigation strip outermost on the left, and the collapsed tool strip
+        // outermost on the right; page number and zoom are in its toolbar, so no rail.
+        if app.classic_document_shown() {
+            crate::classic::panes::nav_strip(app, ui);
+        }
+        // The collapsed pane wherever the expanded one would show (also on Home with a tool chosen
+        // there), so it can always be expanded again.
+        if app.classic_tool_pane_shown() {
+            if !app.left_open && app.mode != Mode::Read {
+                crate::classic::panes::tool_strip(app, ui);
+            } else if app.mode == Mode::Read {
+                // Read mode puts the tools away, but the office template buttons stay, as on
+                // Modern's rail.
+                crate::classic::panes::template_strip(app, ui);
+            }
+        }
+    } else if app.active.is_some() {
+        // The rail first: it is the outermost panel on the right.
         crate::chrome::right_rail(app, ui);
     }
-    // The expanded All tools view covers the panes.
-    if app.mode == Mode::AllTools && app.all_tools_full {
+    if covered {
         return;
     }
     let open = open_panes(app);
@@ -435,6 +459,7 @@ pub fn show(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
     let t = crate::theme::Tokens::get(ui.ctx());
     let labels = PaneLabels { resize: crate::i18n::t("Resize panels").to_owned(), ..PaneLabels::default() };
     let panels = app.side_panels;
+    let classic = app.classic();
     // Columns: both panes may share the right edge, Tools outermost, as `open` lists them.
     let host = egui::Id::unique("pdfcraft-side-panels");
     let output = PaneHost::new(host)
@@ -443,7 +468,7 @@ pub fn show(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
         .labels(labels)
         .frame(egui::Frame::NONE.fill(t.panel))
         .body_margin(egui::Margin::ZERO)
-        .show(ui, &open, |pane| Some(state_of(&panels, *pane)), &mut Content { app });
+        .show(ui, &open, |pane| Some(state_of(&panels, *pane, classic)), &mut Content { app });
 
     keep_resize_edges_off_scrollbars(ui, host, &open);
     for request in output.requests {

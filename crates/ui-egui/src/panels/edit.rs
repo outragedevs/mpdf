@@ -26,8 +26,13 @@ pub(super) fn edit_panel(app: &mut PdfCraftApp, ui: &mut egui::Ui, t: &Tokens, g
     let from_all_tools = app.mode != crate::Mode::Edit;
     ui.horizontal(|ui| {
         if from_all_tools && icons::button(ui, "chevron-left", 26.0, false, tl!("Back to all tools")).clicked() {
-            app.left = LeftPanel::AllTools;
-            app.enter_mode(crate::Mode::AllTools);
+            if app.classic() {
+                // Klassisch: Back closes the tool as its row's Close does.
+                app.close_classic_tool();
+            } else {
+                app.left = LeftPanel::AllTools;
+                app.enter_mode(crate::Mode::AllTools);
+            }
         }
         // "Edit" under the Edit tab, as Acrobat titles it; the tool's own name from All tools.
         let title = if from_all_tools { tl!(g.label) } else { tl!("Edit") };
@@ -129,7 +134,7 @@ pub(super) fn edit_panel(app: &mut PdfCraftApp, ui: &mut egui::Ui, t: &Tokens, g
 
 /// A tool entry with further commands (Add / Update / Remove): a caret at `caret` says it opens a
 /// menu, and each command is enabled by its own needs. Returns the command chosen.
-pub(super) fn actions_menu(
+pub(crate) fn actions_menu(
     app: &PdfCraftApp,
     ui: &egui::Ui,
     resp: &egui::Response,

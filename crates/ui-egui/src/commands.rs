@@ -102,6 +102,8 @@ impl PdfCraftApp {
                 "comment.paste" => self.comment_clipboard.is_some(),
                 "view.previous_view" => self.active.and_then(|i| self.views.get(i)).is_some_and(|v| !v.back.is_empty()),
                 "view.next_view" => self.active.and_then(|i| self.views.get(i)).is_some_and(|v| !v.forward.is_empty()),
+                // Modern has no menu bar of its own: its menus are in the mode bar.
+                "view.menu_bar" => self.classic() && self.native_menu.is_none(),
                 _ => true,
             }
     }
@@ -278,6 +280,7 @@ impl PdfCraftApp {
             }
             "view.side_panel" => self.toggle_side_panel(),
             "view.tools_pane" => self.left_open = !self.left_open,
+            "view.menu_bar" => self.classic_menu_hidden = !self.classic_menu_hidden,
             "view.focus_page_input" => {
                 if let (Some(ctx), Some(view)) = (self.ctx.clone(), active.and_then(|i| self.views.get_mut(i))) {
                     // The page box in the toolbar (chrome.rs); select its label so typing replaces it.
@@ -811,14 +814,52 @@ impl PdfCraftApp {
     /// next tab is the first and the previous one the last.
     fn step_tab(&mut self, forward: bool) {
         // The tabs of the strip being worked in: split view's second pane steps through its own.
-        let place = self.active.and_then(|i| self.place_of(i)).unwrap_or_default();
+        // Klassisch's Werkzeuge tab is on the main strip, whichever pane's document was active.
+        let place = if self.classic() && self.all_tools_full {
+            crate::panes::Place::Main
+        } else {
+            self.active.and_then(|i| self.place_of(i)).unwrap_or_default()
+        };
         let tabs = self.tabs_in(place);
+        if self.classic() && place == crate::panes::Place::Main {
+            self.step_classic_tab(&tabs, forward);
+            return;
+        }
         let count = tabs.len() + usize::from(place == crate::panes::Place::Main && self.combine_tab.open);
         let current = if self.combine_showing() { Some(tabs.len()) } else { self.active.and_then(|a| tabs.iter().position(|&i| i == a)) };
         let Some(next) = tab_after(current, count, forward) else { return };
         match tabs.get(next) {
             Some(&i) => self.active = Some(i),
             None => self.open_combine_tab(),
+        }
+    }
+
+    /// Klassisch's main strip in order: Start, Werkzeuge, the documents, Combine files when open.
+    fn step_classic_tab(&mut self, tabs: &[usize], forward: bool) {
+        let combine = usize::from(self.combine_tab.open);
+        let count = 2 + tabs.len() + combine;
+        let current = if self.all_tools_full {
+            1
+        } else if self.combine_showing() {
+            2 + tabs.len()
+        } else {
+            self.active.and_then(|a| tabs.iter().position(|&i| i == a)).map_or(0, |p| 2 + p)
+        };
+        let Some(next) = tab_after(Some(current), count, forward) else { return };
+        match next {
+            0 => {
+                self.active = None;
+                self.combine_tab.focused = false;
+                self.all_tools_full = false;
+            }
+            1 => self.expand_all_tools(),
+            n => {
+                self.all_tools_full = false;
+                match tabs.get(n - 2) {
+                    Some(&i) => self.active = Some(i),
+                    None => self.open_combine_tab(),
+                }
+            }
         }
     }
 
@@ -831,9 +872,20 @@ impl PdfCraftApp {
         let mac = mac_shortcuts(ctx);
         let mut specs: Vec<_> = COMMANDS.iter().filter_map(|c| c.shortcut_for(mac).map(|s| (c, s))).collect();
         specs.sort_by_key(|(_, s)| std::cmp::Reverse(s.modifier_count()));
+        // Ctrl+F4 closes the document as well as Ctrl+W, as Windows programs do (File ▸ Close in
+        // Klassisch). Not on macOS, where ⌃F4 moves the keyboard between windows. Before F4 alone
+        // (the side panel) is read.
+        if !mac
+            && let Some(close) = commands::command("file.close")
+            && (!typing || close.in_text)
+            && ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::CTRL, Key::F4)))
+        {
+            self.dispatch_command(ctx, close.id);
+        }
         for (spec, s) in specs {
-            // Keep the canvas's silent no-op when there is no previous/next view to visit.
-            if matches!(spec.id, "view.previous_view" | "view.next_view") && !self.command_enabled(spec) {
+            // Keep the canvas's silent no-op when there is no previous/next view to visit, and
+            // F9 silent where there is no menu bar of Klassisch's own to hide (Modern, macOS).
+            if matches!(spec.id, "view.previous_view" | "view.next_view" | "view.menu_bar") && !self.command_enabled(spec) {
                 continue;
             }
             // A box typed into on the page (a paragraph being edited, added text) keeps Undo and

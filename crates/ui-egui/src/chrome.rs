@@ -104,7 +104,18 @@ pub fn tab_strip(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
                     });
                     ui.add_space(window_controls::SIDE_GAP - 4.0);
                 }
-                if icons::button(ui, "house", button, app.active.is_none() && !app.combine_showing(), tl!("Home")).clicked() {
+                if app.classic() {
+                    // Klassisch: Start (Home) and Werkzeuge (the All tools view) are tabs of their own.
+                    let tools = app.all_tools_full;
+                    if home_tab(ui, &t, tl!("Home"), app.active.is_none() && !app.combine_showing() && !tools, tab_h).clicked() {
+                        app.active = None;
+                        app.combine_tab.focused = false;
+                        app.all_tools_full = false;
+                    }
+                    if home_tab(ui, &t, tl!("Tools"), tools, tab_h).clicked() && !tools {
+                        app.expand_all_tools();
+                    }
+                } else if icons::button(ui, "house", button, app.active.is_none() && !app.combine_showing(), tl!("Home")).clicked() {
                     app.active = None;
                     app.combine_tab.focused = false;
                 }
@@ -195,7 +206,8 @@ pub fn tab_strip(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
                                         name: &name,
                                         file,
                                         dirty,
-                                        active: app.pane_front(Place::Main) == Some(i),
+                                        // Klassisch's Werkzeuge tab, when it shows, is the active one.
+                                        active: app.pane_front(Place::Main) == Some(i) && !(app.classic() && app.all_tools_full),
                                         index: i,
                                         cap,
                                         height: tab_h,
@@ -217,6 +229,10 @@ pub fn tab_strip(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
                                 }
                                 if response.clicked() {
                                     app.active = Some(i);
+                                    // Klassisch: a document's tab brings it forward from the Werkzeuge tab.
+                                    if app.classic() {
+                                        app.all_tools_full = false;
+                                    }
                                 }
                                 // A middle click closes the tab, as in Acrobat and browsers (#1853);
                                 // unsaved changes ask first, as the close button does.
@@ -344,7 +360,7 @@ fn combine_tab(app: &mut PdfCraftApp, ui: &mut egui::Ui, t: &Tokens, cap: Option
             name: tl!("Combine files"),
             file: None,
             dirty: false,
-            active: app.combine_showing(),
+            active: app.combine_showing() && !(app.classic() && app.all_tools_full),
             index: usize::MAX,
             cap,
             height,
@@ -357,6 +373,8 @@ fn combine_tab(app: &mut PdfCraftApp, ui: &mut egui::Ui, t: &Tokens, cap: Option
     }
     if response.clicked() {
         app.open_combine_tab();
+        // Klassisch: it shows instead of the Werkzeuge tab, as a document's tab does.
+        app.all_tools_full = false;
     }
     // A middle click closes it too, as it does a document tab (#1853).
     if close.is_some() || response.middle_clicked() {
@@ -701,6 +719,26 @@ fn tab(ui: &mut egui::Ui, spec: TabSpec<'_>, close: &mut Option<usize>) -> egui:
     theme::hand(resp).on_hover_text(if dirty { crate::i18n::fmt(tl!("{name} — unsaved changes"), &[("name", &shown)]) } else { shown })
 }
 
+/// One of Klassisch's fixed tabs at the start of the strip (Start, Werkzeuge): its name, and a
+/// line in the accent colour under the one that shows.
+fn home_tab(ui: &mut egui::Ui, t: &Tokens, label: &str, active: bool, height: f32) -> egui::Response {
+    let font = if active { theme::semibold(13.0) } else { theme::medium(13.0) };
+    let width = widgets::text_width(ui, label, &theme::semibold(13.0)) + 24.0;
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, height), Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, true, active, label));
+    let press = theme::Press::track(ui, &resp);
+    if active {
+        ui.painter().rect_filled(rect, CornerRadius { nw: 6, ne: 6, sw: 0, se: 0 }, t.chrome);
+        let line = Rect::from_min_max(rect.left_bottom() - vec2(-8.0, 2.0), rect.right_bottom() - vec2(8.0, 0.0));
+        ui.painter().rect_filled(line, CornerRadius::ZERO, t.accent);
+    } else {
+        press.wash(ui, rect.shrink(2.0), 6, false);
+    }
+    let body = rect.translate(press.offset());
+    ui.painter().text(body.center(), egui::Align2::CENTER_CENTER, label, font, if active { t.text } else { t.text_muted });
+    theme::hand(resp)
+}
+
 /// Width the print, save and info buttons and their gaps take in the mode bar: three buttons, the
 /// 4 pt `item_spacing` after each of them (three gaps, not two), and the 8 pt spacer.
 const MODE_BAR_RIGHT: f32 = 3.0 * 32.0 + 3.0 * 4.0 + 8.0;
@@ -806,16 +844,85 @@ const RAIL_FIELD_MARGIN: egui::Vec2 = egui::vec2(1.0, 4.0);
 
 /// A field the rail can type in: boxed, and the same size whatever it holds, so the page and zoom
 /// fields match and fit the rail's width. Sized outright: a text field is at least a control wide.
-fn rail_field(ui: &mut egui::Ui, t: &Tokens, edit: egui::TextEdit<'_>) -> egui::Response {
+fn rail_field(ui: &mut egui::Ui, t: &Tokens, size: [f32; 2], edit: egui::TextEdit<'_>) -> egui::Response {
     egui::Frame::NONE
         .fill(t.field)
         .stroke(Stroke::new(1.0, t.border))
         .corner_radius(CornerRadius::same(5))
         .show(ui, |ui| {
             ui.spacing_mut().interact_size.x = 0.0;
-            ui.add_sized(RAIL_FIELD_SIZE, edit)
+            ui.add_sized(size, edit)
         })
         .inner
+}
+
+/// The zoom field: the view's zoom as a percentage, and a typed one applied on Enter. The rail
+/// and Klassisch's toolbar each draw it at their own `size`.
+pub(crate) fn zoom_field(ui: &mut egui::Ui, t: &Tokens, view: &mut DocView, size: [f32; 2]) {
+    let id = egui::Id::unique("zoom-input");
+    let draft = id.with("draft");
+    let mut typed = ui.data(|d| d.get_temp::<String>(draft)).unwrap_or_else(|| format!("{:.0}%", view.zoom * 100.0));
+    let edit = egui::TextEdit::singleline(&mut typed)
+        .id(id)
+        .align(egui::Align2::CENTER_CENTER)
+        .font(theme::medium(12.0))
+        .text_color(t.text)
+        .frame(egui::Frame::NONE)
+        .margin(RAIL_FIELD_MARGIN);
+    let r = rail_field(ui, t, size, edit).on_hover_text(tl!("Zoom — type a percentage and press Enter"));
+    ui.ctx().accesskit_node_builder(id, |node| node.set_label(tl!("Zoom")));
+    if r.gained_focus() {
+        let mut state = egui::TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
+        let all = egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(typed.chars().count()));
+        state.cursor.set_char_range(Some(all));
+        state.store(ui.ctx(), id);
+    }
+    if r.has_focus() {
+        ui.data_mut(|d| d.insert_temp(draft, typed.clone()));
+    } else {
+        ui.data_mut(|d| d.remove::<String>(draft));
+        if r.lost_focus()
+            && ui.input(|i| i.key_pressed(egui::Key::Enter))
+            && let Some(zoom) = DocView::parse_zoom_percent(&typed)
+        {
+            view.set_zoom(zoom);
+        }
+    }
+}
+
+/// The current page field: the page's label or number, and a typed one gone to on Enter. The rail
+/// and Klassisch's toolbar each draw it at their own `size`.
+pub(crate) fn page_field(ui: &mut egui::Ui, t: &Tokens, view: &mut DocView, labels: &[String], size: [f32; 2]) {
+    let page_input_id = view.page_input_id();
+    // Consume replacement selection once, including when the editor has lost focus.
+    let reselect = std::mem::take(&mut view.page_input_reselect);
+    // Navigation updates the idle display, never the text being edited.
+    if !ui.memory(|m| m.has_focus(page_input_id)) {
+        view.page_input = view.current_page_label(labels.get(view.current).map(String::as_str));
+    } else if reselect {
+        // The replacement changed the label while egui retained this editor's cursor.
+        let mut state = egui::TextEdit::load_state(ui.ctx(), page_input_id).unwrap_or_default();
+        let end = egui::text::CCursor::new(view.page_input.chars().count());
+        state.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), end)));
+        state.store(ui.ctx(), page_input_id);
+    }
+    let edit = egui::TextEdit::singleline(&mut view.page_input)
+        .id(page_input_id)
+        .align(egui::Align2::CENTER_CENTER)
+        .font(theme::medium(12.0))
+        .frame(egui::Frame::NONE)
+        .margin(RAIL_FIELD_MARGIN);
+    let r = rail_field(ui, t, size, edit)
+        .on_hover_text(tl!("Current page — type a page number or label (such as iv) and press Enter"))
+        .accessible_name(tl!("Current page"));
+    if r.lost_focus() {
+        if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            // A page label first (logical page numbers, as Acrobat), then a number.
+            let typed = view.page_input.clone();
+            view.go_to_typed(&typed, labels);
+        }
+        view.page_input = view.current_page_label(labels.get(view.current).map(String::as_str));
+    }
 }
 
 /// Draw the right tool rail with page navigation, history, zoom, rotation and page-display controls for the
@@ -908,35 +1015,7 @@ pub fn right_rail(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
                         view.zoom_step(true);
                     }
                 });
-                let id = egui::Id::unique("zoom-input");
-                let draft = id.with("draft");
-                let mut typed = ui.data(|d| d.get_temp::<String>(draft)).unwrap_or_else(|| format!("{:.0}%", view.zoom * 100.0));
-                let edit = egui::TextEdit::singleline(&mut typed)
-                    .id(id)
-                    .align(egui::Align2::CENTER_CENTER)
-                    .font(theme::medium(12.0))
-                    .text_color(t.text)
-                    .frame(egui::Frame::NONE)
-                    .margin(RAIL_FIELD_MARGIN);
-                let r = rail_field(ui, &t, edit).on_hover_text(tl!("Zoom — type a percentage and press Enter"));
-                ui.ctx().accesskit_node_builder(id, |node| node.set_label(tl!("Zoom")));
-                if r.gained_focus() {
-                    let mut state = egui::TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
-                    let all = egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(typed.chars().count()));
-                    state.cursor.set_char_range(Some(all));
-                    state.store(ui.ctx(), id);
-                }
-                if r.has_focus() {
-                    ui.data_mut(|d| d.insert_temp(draft, typed.clone()));
-                } else {
-                    ui.data_mut(|d| d.remove::<String>(draft));
-                    if r.lost_focus()
-                        && ui.input(|i| i.key_pressed(egui::Key::Enter))
-                        && let Some(zoom) = DocView::parse_zoom_percent(&typed)
-                    {
-                        view.set_zoom(zoom);
-                    }
-                }
+                zoom_field(ui, &t, view, RAIL_FIELD_SIZE);
                 ui.add_space(6.0);
                 if icons::button(ui, "chevron-down", 30.0, false, tl!("Next page")).clicked() {
                     view.step_page(true);
@@ -963,36 +1042,7 @@ pub fn right_rail(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
                 let shown = if view.current < page_count { view.current + 1 } else { page_count };
                 let of = crate::i18n::fmt(tl!("Page {p} of {n}"), &[("p", &shown.to_string()), ("n", &page_count.to_string())]);
                 ui.label(egui::RichText::new(position).font(font).color(t.text_muted)).on_hover_text(of);
-                let page_input_id = view.page_input_id();
-                // Consume replacement selection once, including when the editor has lost focus.
-                let reselect = std::mem::take(&mut view.page_input_reselect);
-                // Navigation updates the idle display, never the text being edited.
-                if !ui.memory(|m| m.has_focus(page_input_id)) {
-                    view.page_input = view.current_page_label(labels.get(view.current).map(String::as_str));
-                } else if reselect {
-                    // The replacement changed the label while egui retained this editor's cursor.
-                    let mut state = egui::TextEdit::load_state(ui.ctx(), page_input_id).unwrap_or_default();
-                    let end = egui::text::CCursor::new(view.page_input.chars().count());
-                    state.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), end)));
-                    state.store(ui.ctx(), page_input_id);
-                }
-                let edit = egui::TextEdit::singleline(&mut view.page_input)
-                    .id(page_input_id)
-                    .align(egui::Align2::CENTER_CENTER)
-                    .font(theme::medium(12.0))
-                    .frame(egui::Frame::NONE)
-                    .margin(RAIL_FIELD_MARGIN);
-                let r = rail_field(ui, &t, edit)
-                    .on_hover_text(tl!("Current page — type a page number or label (such as iv) and press Enter"))
-                    .accessible_name(tl!("Current page"));
-                if r.lost_focus() {
-                    if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                        // A page label first (logical page numbers, as Acrobat), then a number.
-                        let typed = view.page_input.clone();
-                        view.go_to_typed(&typed, &labels);
-                    }
-                    view.page_input = view.current_page_label(labels.get(view.current).map(String::as_str));
-                }
+                page_field(ui, &t, view, &labels, RAIL_FIELD_SIZE);
             });
         });
     if templates > 0.0 {

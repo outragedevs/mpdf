@@ -1044,6 +1044,25 @@ const LOCAL_DE: &[(&str, &str)] = &[
         "Die XMP-Metadaten des Dokuments enthielten den geschwärzten Text und wurden entfernt.",
     ),
     ("{list} and {last}", "{list} und {last}"),
+    // The Klassisch layout (`classic.rs`).
+    (
+        "Classic has a menu bar, one toolbar, the tools at the right and page navigation at the left. In Classic the panels keep these places.",
+        "Klassisch hat eine Menüleiste, eine Werkzeugleiste, die Werkzeuge rechts und die Seitennavigation links. In Klassisch bleiben die Fenster an diesen Plätzen.",
+    ),
+    ("Close the tool", "Werkzeug schließen"),
+    ("Collapse the tools pane ({key})", "Werkzeugfenster einklappen ({key})"),
+    ("Expand the tools pane ({key})", "Werkzeugfenster ausklappen ({key})"),
+    ("Customize quick tools…", "Schnellwerkzeuge anpassen …"),
+    ("Find ({key})", "Suchen ({key})"),
+    ("Hide toolbars ({key})", "Werkzeugleisten ausblenden ({key})"),
+    ("Show menu bar ({key})", "Menüleiste einblenden ({key})"),
+    ("Show or hide the menu bar", "Menüleiste ein- oder ausblenden"),
+    ("More tools", "Weitere Werkzeuge"),
+    ("No tools match", "Kein Werkzeug passt"),
+    ("Search tools", "Werkzeuge suchen"),
+    ("Previous page ({key})", "Vorherige Seite ({key})"),
+    ("Next page ({key})", "Nächste Seite ({key})"),
+    ("Read mode ({key})", "Lesemodus ({key})"),
 ];
 
 /// This fork's German for plural wordings ([`trn`]) no catalog has as a plural: the English
@@ -1098,7 +1117,29 @@ pub fn words(wording: &str) -> String {
 
 /// Like [`tr`], for an English string that needs a disambiguating `context`.
 pub fn tr_ctx<'a>(lang: Lang, context: &str, s: &'a str) -> &'a str {
-    named(lang.i18n().tc(lang.lang, context, s))
+    let said = named(lang.i18n().tc(lang.lang, context, s));
+    // This fork's own wording for a context the shared catalogs don't have.
+    if let Some(own) = local_ctx(lang, context, s)
+        && said == tr(lang, s)
+    {
+        return own;
+    }
+    said
+}
+
+/// This fork's German for an English string in a `context` of its own, which reads differently
+/// from the string's usual German.
+const LOCAL_DE_CTX: &[(&str, &str, &str)] = &[
+    // Klassisch's View menu, by the name long-time users of classic editors know it.
+    ("classic menu", "View", "Anzeige"),
+];
+
+/// [`LOCAL_DE_CTX`] for `lang`.
+fn local_ctx(lang: Lang, context: &str, s: &str) -> Option<&'static str> {
+    if lang.code() != "de" {
+        return None;
+    }
+    LOCAL_DE_CTX.iter().find(|(c, english, _)| *c == context && *english == s).map(|(.., said)| *said)
 }
 
 /// A string keyed by its command id, falling back to the translation of the English `label`. Only

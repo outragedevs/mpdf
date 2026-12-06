@@ -418,16 +418,16 @@ impl PdfCraftApp {
             // document yet (files opened together) keeps the front.
             self.portfolio_initial = portfolio_initial.map(|key| (id, key));
         }
+        // The document shows, not the expanded All tools view over it (whichever workspace opens).
+        // First, so Klassisch's open tool counts as in use for it (`tool_in_use`).
+        if activate {
+            self.all_tools_full = false;
+        }
         if activate
-            && self.left_open
-            && self.left == LeftPanel::Tool("organize")
+            && self.tool_in_use(LeftPanel::Tool("organize"))
             && let Some(view) = self.views.last_mut()
         {
             view.open_organize();
-        }
-        // The document shows, not the expanded All tools view over it (whichever workspace opens).
-        if activate {
-            self.all_tools_full = false;
         }
         if activate && let Some(mode) = self.mode_override {
             // Explicit mode options do not reset independent --tool / --left choices.

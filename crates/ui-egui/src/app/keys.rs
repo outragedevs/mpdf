@@ -70,6 +70,18 @@ impl PdfCraftApp {
                 self.select_all_keys(i, ctx);
             }
             self.tool_keys(i, ctx);
+            // Klassisch: Esc on the page closes the open tool, as its row's Close does, once the
+            // pages hold nothing of their own for it to end and no field has the keyboard. Not in
+            // Read mode, which hides the row and puts the tool down until it ends.
+            if self.classic()
+                && self.classic_tools_at_work()
+                && self.classic_open_tool().is_some()
+                && ctx.memory(|m| m.focused()).is_none()
+                && !self.pages_take_escape(ctx)
+                && self.page_keys.take(ctx, Key::Escape)
+            {
+                self.close_classic_tool();
+            }
             let keys = self.page_keys;
             if self.quick_tool == QuickTool::EditText
                 && let Some(doc) = self.session.get(self.views[i].id).filter(|d| d.allows_modification())
@@ -145,8 +157,7 @@ impl PdfCraftApp {
             return !view.selected.is_empty() && doc.is_some_and(|d| d.allows_assembly());
         }
         let held = view.holds_press_for_escape(ctx, self.modal_open());
-        let editing_content =
-            (self.left_open && self.left == LeftPanel::Tool("edit")) || matches!(self.quick_tool, QuickTool::AddText | QuickTool::EditText);
+        let editing_content = self.tool_in_use(LeftPanel::Tool("edit")) || matches!(self.quick_tool, QuickTool::AddText | QuickTool::EditText);
         // As `content_ui::keys` reads it: not while its text is being typed (asked above) or a
         // picture of the page is selected with it, which keeps the keys.
         let content = editing_content

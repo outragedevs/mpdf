@@ -173,7 +173,12 @@ pub(crate) fn panel(app: &mut PdfCraftApp, ui: &mut egui::Ui, t: &Tokens) {
     // Leaving the workspace needs the whole app, so it waits until the view is done with: leaving
     // Edit puts Edit text down and applies a paragraph still open on the page.
     if back && !close {
-        app.enter_mode(crate::Mode::AllTools);
+        if app.classic() {
+            // Klassisch: Back closes the tool as its row's Close does.
+            app.close_classic_tool();
+        } else {
+            app.enter_mode(crate::Mode::AllTools);
+        }
     }
 }
 

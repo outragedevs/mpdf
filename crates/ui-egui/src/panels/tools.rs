@@ -34,24 +34,40 @@ fn hue(g: &ToolGroup) -> Color32 {
     Color32::from_rgb(g.hue[0], g.hue[1], g.hue[2])
 }
 
+impl PdfCraftApp {
+    /// Organize closed another way (the grid's Close, or a page opened from it) closes the tool
+    /// too, as its panel's Close does, back to the workspace's own panel.
+    pub(crate) fn close_organize_with_its_grid(&mut self) {
+        if self.left == LeftPanel::Tool("organize") && self.active.and_then(|i| self.views.get(i)).is_some_and(|v| !v.organize) {
+            self.left = crate::organize_panel::workspace_panel(self.mode);
+        }
+    }
+}
+
 pub fn left_panel(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
     let t = Tokens::get(ui.ctx());
     // Organize closed another way (the grid's Close, or a page opened from it) closes the tool too,
     // as its panel's Close does, back to the workspace's own panel.
-    if app.left == LeftPanel::Tool("organize") && app.active.and_then(|i| app.views.get(i)).is_some_and(|v| !v.organize) {
-        app.left = crate::organize_panel::workspace_panel(app.mode);
-    }
+    app.close_organize_with_its_grid();
     egui::Frame::NONE.fill(t.panel).inner_margin(egui::Margin { left: 14, right: 14, top: 12, bottom: 10 }).stroke(Stroke::new(1.0, t.divider)).show(
         ui,
-        |ui| match app.left {
-            // Organize pages has its own panel whenever the grid shows (with a document open).
-            _ if app.active.is_some() && crate::organize_panel::showing(app) => crate::organize_panel::panel(app, ui, &t),
-            LeftPanel::AllTools => all_tools(app, ui, &t),
-            LeftPanel::Tool(id) => match catalog::group(id) {
-                Some(g) => tool_detail(app, ui, &t, g),
-                None => app.left = LeftPanel::AllTools,
-            },
-            LeftPanel::CalculationOrder => crate::calc_order_ui::panel(app, ui, &t),
+        |ui| {
+            // Klassisch: the office template buttons head the tool pane, whatever it shows (only
+            // in a build with the pictures).
+            if app.classic() && crate::template_buttons::height(app) > 0.0 {
+                crate::classic::panes::template_group(app, ui, &t);
+            }
+            match app.left {
+                // Organize pages has its own panel whenever the grid shows (with a document open).
+                _ if app.active.is_some() && crate::organize_panel::showing(app) => crate::organize_panel::panel(app, ui, &t),
+                LeftPanel::AllTools if app.classic() => crate::classic::panes::tool_list(app, ui, &t),
+                LeftPanel::AllTools => all_tools(app, ui, &t),
+                LeftPanel::Tool(id) => match catalog::group(id) {
+                    Some(g) => tool_detail(app, ui, &t, g),
+                    None => app.left = LeftPanel::AllTools,
+                },
+                LeftPanel::CalculationOrder => crate::calc_order_ui::panel(app, ui, &t),
+            }
         },
     );
 }
@@ -192,7 +208,10 @@ fn tool_detail(app: &mut PdfCraftApp, ui: &mut egui::Ui, t: &Tokens, g: &'static
         return;
     }
     let (back, close) = panel_header(ui, t, g.label, Some(("chevron-left", tl!("Back to all tools"))));
-    if back {
+    if back && app.classic() {
+        // Klassisch: Back closes the tool as its row's Close does.
+        app.close_classic_tool();
+    } else if back {
         app.left = LeftPanel::AllTools;
         app.enter_mode(crate::Mode::AllTools);
     }

@@ -730,7 +730,8 @@ fn app_creator<'a>(
         started.set(true);
         // A software launch whose painter didn't start runs on wgpu, with this same creator.
         let software = software.filter(|_| cc.wgpu_render_state.is_none());
-        let mut app = PdfCraftApp::new();
+        // Klassisch unless the saved settings choose Modern (`PdfCraftApp::installed`).
+        let mut app = PdfCraftApp::installed();
         // First start (or settings from before Units existed): the region's unit.
         app.units = pdfcraft_ui_egui::units::Unit::system();
         // `--reduced_effects` (an option, applied below) overrides the environment.

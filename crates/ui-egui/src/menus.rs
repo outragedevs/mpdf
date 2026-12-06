@@ -35,6 +35,8 @@ pub(crate) const NO_RECENT: &str = "file.no_recent";
 pub(crate) const DOCUMENT: &str = "window.document";
 /// A side panel, `{"panel": name}` ([`PANELS`]).
 pub(crate) const PANEL: &str = "view.panel";
+/// View ▸ Layout: the window's arrangement, `{"layout": "classic"|"modern"}`.
+pub(crate) const LAYOUT: &str = "view.ui_layout";
 const ACTUAL_SIZE: &str = "view.zoom.actual_size";
 const PAGE_LEVEL: &str = "view.zoom.page_level";
 const FIT_WIDTH: &str = "view.zoom.fit_width";
@@ -98,6 +100,7 @@ const TITLES: &[&str] = &[
     "Display theme",
     "Tools",
     "Fill & Sign",
+    "Layout",
 ];
 
 /// Separator.
@@ -336,6 +339,12 @@ impl PdfCraftApp {
                 .collect(),
         )];
         sign.extend(list(SIGN, &mut used));
+        // Klassisch has the five menus of classic desktop editors: signing is under Edit.
+        let classic = self.classic();
+        if classic {
+            edit.push(Node::Separator);
+            edit.push(Node::submenu(tl!("Sign"), std::mem::take(&mut sign)));
+        }
         let window = list(WINDOW, &mut used);
         let help = list(HELP, &mut used);
         let mut view = vec![
@@ -358,21 +367,33 @@ impl PdfCraftApp {
         view.extend(list(PANE_COMMANDS, &mut used));
         view.push(Node::Separator);
         view.extend(list(MODES, &mut used));
+        if classic {
+            view.extend(list(&["view.menu_bar"], &mut used));
+        }
+        view.push(Node::submenu(
+            tl!("Layout"),
+            [crate::classic::UiLayout::Classic, crate::classic::UiLayout::Modern]
+                .into_iter()
+                .map(|layout| {
+                    Item::new(CommandRef::with_params(LAYOUT, serde_json::json!({ "layout": layout.name() })), layout.label()).radio(false).into()
+                })
+                .collect(),
+        ));
         view.push(Node::submenu(tl!("Display theme"), list(THEMES, &mut used)));
         view.push(Node::Separator);
         view.push(Node::submenu(tl!("Tools"), self.tools_menu(&used, mac)));
         view.extend(list(&["view.palette"], &mut used));
-        let mut bar = MenuBar {
-            menus: vec![
-                Menu::new(tl!("File"), craft_menu::tidy(file)).role(MenuRole::File),
-                Menu::new(tl!("Edit"), craft_menu::tidy(edit)).role(MenuRole::Edit),
-                Menu::new(tl!("View"), craft_menu::tidy(view)).role(MenuRole::View),
-                Menu::new(tl!("Sign"), craft_menu::tidy(sign)),
-                Menu::new(tl!("Window"), window).role(MenuRole::Window),
-                Menu::new(tl!("Help"), craft_menu::tidy(help)).role(MenuRole::Help),
-            ],
-            documents: self.menu_documents(),
-        };
+        let mut menus = vec![
+            Menu::new(tl!("File"), craft_menu::tidy(file)).role(MenuRole::File),
+            Menu::new(tl!("Edit"), craft_menu::tidy(edit)).role(MenuRole::Edit),
+            Menu::new(if classic { tl_ctx!("classic menu", "View") } else { tl!("View") }, craft_menu::tidy(view)).role(MenuRole::View),
+        ];
+        if !classic {
+            menus.push(Menu::new(tl!("Sign"), craft_menu::tidy(sign)));
+        }
+        menus.push(Menu::new(tl!("Window"), window).role(MenuRole::Window));
+        menus.push(Menu::new(tl!("Help"), craft_menu::tidy(help)).role(MenuRole::Help));
+        let mut bar = MenuBar { menus, documents: self.menu_documents() };
         bar.tag_item(&CommandRef::new("help.about"), ItemRole::About);
         bar.tag_item(&CommandRef::new("app.preferences"), ItemRole::Settings);
         craft_menu::apply_state(&mut bar, |command| self.menu_state(ctx, command));
@@ -393,6 +414,9 @@ impl PdfCraftApp {
                 None => (id.to_owned(), None),
             },
         };
+        // Klassisch's File ▸ Close shows Ctrl+F4, as Windows programs do (Ctrl+W works as well,
+        // `registry_shortcuts`). Not on macOS, where ⌃F4 moves between windows.
+        let shortcut = if id == "file.close" && self.classic() && !mac { Some(commands::Shortcut::cmd("F4")) } else { shortcut };
         let mut item = Item::new(id, label.map_or(english, str::to_owned));
         if let Some(c) = shortcut.and_then(chord) {
             item = item.shortcut(c);
@@ -509,6 +533,7 @@ impl PdfCraftApp {
                 SELECT_ALL | DELETE => has_doc,
                 ACTUAL_SIZE | PAGE_LEVEL | FIT_WIDTH | FIT_HEIGHT | ZOOM_IN | ZOOM_OUT | ROTATE_CW | ROTATE_CCW => has_doc,
                 PANEL => panel(command).is_some(),
+                LAYOUT => layout(command).is_some(),
                 id => enabled_id(id),
             };
         let checked = match command.id.as_str() {
@@ -526,6 +551,8 @@ impl PdfCraftApp {
             "view.theme.light" => Some(self.theme_preference == ThemePreference::Light),
             "view.theme.dark" => Some(self.theme_preference == ThemePreference::Dark),
             PANEL => Some(panel(command).is_some_and(|p| self.right == Some(p))),
+            LAYOUT => Some(layout(command) == Some(self.ui_layout)),
+            "view.menu_bar" => Some(!self.classic_menu_hidden),
             _ => None,
         };
         ItemState { enabled, checked }
@@ -557,6 +584,10 @@ impl PdfCraftApp {
             DOCUMENT => {
                 if let Some(i) = index.filter(|&i| i < self.views.len()) {
                     self.active = Some(i);
+                    // Klassisch: the document shows instead of the Werkzeuge tab.
+                    if self.classic() {
+                        self.all_tools_full = false;
+                    }
                 }
             }
             "edit.copy" => self.menu_input.push(egui::Event::Copy),
@@ -565,6 +596,11 @@ impl PdfCraftApp {
             SELECT_ALL => self.menu_input.extend(key(egui::Key::A, egui::Modifiers::COMMAND)),
             DELETE => self.menu_input.extend(key(egui::Key::Delete, egui::Modifiers::NONE)),
             PANEL => self.choose_right_panel(panel(command)),
+            LAYOUT => {
+                if let Some(layout) = layout(command) {
+                    self.set_ui_layout(layout);
+                }
+            }
             ACTUAL_SIZE | PAGE_LEVEL | FIT_WIDTH | FIT_HEIGHT | ZOOM_IN | ZOOM_OUT | ROTATE_CW | ROTATE_CCW => {
                 let Some(v) = self.active.and_then(|i| self.views.get_mut(i)) else { return };
                 match command.id.as_str() {
@@ -598,7 +634,9 @@ impl PdfCraftApp {
         let gate = self.menu_gate(&ctx);
         // The mode tabs, search and buttons follow the bar in the same row: it takes its titles'
         // width, less when the row is short, where the menus that don't fit move into its "⋯".
-        let fit = (ui.available_width() - ROW_AFTER_MENUS).max(MIN_MENUS_WIDTH);
+        // Klassisch gives the menus a row of their own.
+        let after = if self.classic() { 0.0 } else { ROW_AFTER_MENUS };
+        let fit = (ui.available_width() - after).max(MIN_MENUS_WIDTH);
         let chosen = craft_menu::MenuBarUi::new(&bar)
             .gate(gate)
             .label(&translate)
@@ -651,6 +689,11 @@ impl PdfCraftApp {
 /// A command's `{"index": n}` parameter.
 fn param_index(command: &CommandRef) -> Option<usize> {
     command.params.get("index").and_then(serde_json::Value::as_u64).and_then(|i| usize::try_from(i).ok())
+}
+
+/// The arrangement a [`LAYOUT`] command names.
+fn layout(command: &CommandRef) -> Option<crate::classic::UiLayout> {
+    command.params.get("layout").and_then(serde_json::Value::as_str).and_then(crate::classic::UiLayout::parse)
 }
 
 /// The side panel a [`PANEL`] command names.
@@ -725,7 +768,10 @@ mod tests {
         for it in items {
             let id = it.command.id.as_str();
             assert!(
-                commands::command(id).is_some() || extra(id).is_some() || [PANEL, DOCUMENT].contains(&id) || Builtin::of(&it.command).is_some(),
+                commands::command(id).is_some()
+                    || extra(id).is_some()
+                    || [PANEL, DOCUMENT, LAYOUT].contains(&id)
+                    || Builtin::of(&it.command).is_some(),
                 "{id} runs something"
             );
         }
