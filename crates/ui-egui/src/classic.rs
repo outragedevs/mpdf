@@ -182,11 +182,15 @@ pub(crate) fn top_bars(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
 }
 
 impl PdfCraftApp {
-    /// Klassisch's open tool is at work: its document shows (not under the Werkzeuge tab), and
-    /// neither Read mode nor full screen has put the tools away (both hide its row). The one
-    /// condition for the row, Esc closing the tool, and [`Self::tool_in_use`].
+    /// Klassisch's open tool is at work while something of it shows: its document shows (not
+    /// under the Werkzeuge tab), neither Read mode nor full screen has put the tools away, and its
+    /// row (unless F8 or the document hides the toolbars) or its expanded panel (unless they hide
+    /// the panels) is on screen. The one condition for Esc closing the tool and
+    /// [`Self::tool_in_use`]; the row draws under it.
     pub(crate) fn classic_tools_at_work(&self) -> bool {
-        self.classic_document_shown() && self.mode != crate::Mode::Read && !self.full_screen
+        let hidden = self.hidden_interface();
+        let seen = !hidden.toolbar || (self.left_open && !hidden.window_ui);
+        self.classic_document_shown() && self.mode != crate::Mode::Read && !self.full_screen && seen
     }
 
     /// A document's pages show (not Home, Combine files or the Werkzeuge tab): the toolbar, the

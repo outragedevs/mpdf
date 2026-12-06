@@ -623,3 +623,19 @@ fn a_document_opened_over_werkzeuge_keeps_organize_pages_open() {
     assert!(s.views.last().unwrap().organize, "the new document opens in the page grid");
     assert_eq!(s.left, pdfcraft_ui_egui::LeftPanel::Tool("organize"), "the tool stays open");
 }
+
+#[test]
+fn hiding_the_toolbars_with_the_pane_collapsed_ends_preparing_a_form() {
+    let mut h = harness("classic", |app| {
+        app.set_option("tool", "form").unwrap();
+        app.set_option("left", "closed").unwrap();
+    });
+    assert!(h.state().is_preparing());
+    h.state_mut().execute("view.toggle_interface");
+    h.run_steps(2);
+    assert!(h.state().hidden_interface().toolbar, "F8 hid the toolbars");
+    assert!(!h.state().is_preparing(), "nothing of the tool shows, so fields are filled in");
+    h.state_mut().execute("view.toggle_interface");
+    h.run_steps(2);
+    assert!(h.state().is_preparing(), "and back with the row");
+}
