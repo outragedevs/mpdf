@@ -64,6 +64,15 @@ struct Painters {
     in_place: Composer,
     /// Draws every frame whole into a fresh buffer.
     whole: Composer,
+    /// Texture updates delivered during the last `harness.step()`, kept so `timed_shifting`
+    /// feeds `Composer::unchanged` the same delta the real runner does.
+    last_delta: TexturesDelta,
+}
+
+impl Drop for Painters {
+    fn drop(&mut self) {
+        self.last_delta.clear();
+    }
 }
 
 /// The harness's renderer: hands every pass's texture changes to the composers.
@@ -72,7 +81,8 @@ struct Textures(Rc<RefCell<Painters>>);
 impl TestRenderer for Textures {
     fn handle_delta(&mut self, delta: &mut TexturesDelta) {
         let mut painters = self.0.borrow_mut();
-        let Painters { shifting, in_place, whole } = &mut *painters;
+        painters.last_delta.append(delta.clone());
+        let Painters { shifting, in_place, whole, .. } = &mut *painters;
         for composer in [whole, in_place] {
             let mut copy = delta.clone();
             composer.take_in(&mut copy, |_| ());
@@ -155,6 +165,7 @@ impl View {
         let clear = egui::Color32::from_rgb(channel(r), channel(g), channel(b));
         let input = FrameInput { primitives: &primitives, scale, clear, scroll, floating: &floating };
         let mut painters = self.painters.borrow_mut();
+        painters.last_delta.clear();
         let composed = painters.shifting.compose(&mut self.shifting, self.size, true, &input);
         let in_place = painters.in_place.compose(&mut self.in_place, self.size, true, &FrameInput { scroll: None, ..input });
         let mut whole = vec![0; self.shifting.len()];
@@ -416,14 +427,15 @@ impl View {
         // The painter that compares tiles in place never sees the page view's marks, as before them.
         let unmarked: Vec<egui::epaint::ClippedShape> =
             shapes.iter().filter(|c| !matches!(&c.shape, egui::Shape::Callback(cb) if scroll_shift::content_mark(cb).is_some())).cloned().collect();
-        let none = TexturesDelta::default();
         let mut painters = self.painters.borrow_mut();
+        let mut delta = std::mem::take(&mut painters.last_delta);
         let t = Instant::now();
-        painters.shifting.unchanged(&shapes, scale, &none, 1.0);
+        painters.shifting.unchanged(&shapes, scale, &delta, 1.0);
         let shifting_unchanged = t.elapsed();
         let t = Instant::now();
-        painters.in_place.unchanged(&unmarked, scale, &none, 1.0);
+        painters.in_place.unchanged(&unmarked, scale, &delta, 1.0);
         let in_place_unchanged = t.elapsed();
+        delta.clear();
         let t = Instant::now();
         let primitives = ctx.tessellate(shapes, scale);
         let tessellate = t.elapsed();
@@ -451,7 +463,8 @@ impl View {
     }
 
     /// One pass with `events`, timed on the shifting painter alone (for zoom and Klassisch
-    /// benchmarks where the in-place comparison is not needed).
+    /// benchmarks where the in-place comparison is not needed). Mirrors `soft/runner.rs`: an
+    /// unchanged frame skips tessellation and composition and records zero rendering cost.
     fn timed_shifting(&mut self, events: Vec<egui::Event>) -> Spent {
         use std::time::Instant;
         self.harness.input_mut().events.extend(events);
@@ -463,11 +476,16 @@ impl View {
         let shapes = self.harness.output().shapes.clone();
         let scroll = scroll_shift::take(&ctx).and_then(|shift| ScrollRegion::from_shift(shift.viewport, shift.offset_px, scale, self.size));
         let floating: Vec<PixelRect> = scroll_shift::take_floating(&ctx).into_iter().map(|rect| PixelRect::from_points(rect, scale)).collect();
-        let none = TexturesDelta::default();
         let mut painters = self.painters.borrow_mut();
+        let mut delta = std::mem::take(&mut painters.last_delta);
         let t = Instant::now();
-        painters.shifting.unchanged(&shapes, scale, &none, 1.0);
-        let unchanged = t.elapsed();
+        let unchanged = painters.shifting.unchanged(&shapes, scale, &delta, 1.0);
+        let unchanged_time = t.elapsed();
+        delta.clear();
+        let size_u32 = (self.size.0 as u32, self.size.1 as u32);
+        if unchanged && !painters.shifting.needs_whole(size_u32) {
+            return Spent { ui: ui.as_secs_f64() * 1e6, unchanged: unchanged_time.as_secs_f64() * 1e6, ..Spent::default() };
+        }
         let t = Instant::now();
         let primitives = ctx.tessellate(shapes, scale);
         let tessellate = t.elapsed();
@@ -478,7 +496,7 @@ impl View {
         let t = Instant::now();
         let composed = painters.shifting.compose(&mut self.shifting, self.size, true, &input);
         let total = t.elapsed();
-        Spent::of(&painters.shifting, ui, unchanged, tessellate, total, &composed)
+        Spent::of(&painters.shifting, ui, unchanged_time, tessellate, total, &composed)
     }
 }
 
