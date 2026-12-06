@@ -173,7 +173,7 @@ impl Painter {
             let composed = composer.compose(&mut buffer, pixels_size, kept_buffer, frame);
             let image = screenshot.then(|| to_color_image(&buffer, pixels_size));
             let mut painted = composed.painted;
-            let damage = match hand_over(composed.present) {
+            let damage = match hand_over(&composed.present) {
                 HandOver::Nothing => {
                     painted.presented = 0;
                     return (Ok((painted, image)), false);
@@ -203,7 +203,7 @@ impl Painter {
                         }
                         softbuffer::Scrolled::Copied { copied } => painted.presented = copied,
                     }),
-                    None => buffer.present_with_damage(&[damage]),
+                    None => buffer.present_with_damage(&damage),
                 };
                 flushed(copied.map_err(|e| e.to_string()), flush_gdi).map_err(|e| format!("the window couldn't be updated: {e}"))
             };
@@ -259,19 +259,26 @@ fn fail_on_purpose() {
 enum HandOver {
     /// Nothing changed: the window keeps its picture.
     Nothing,
-    /// This rectangle of the buffer.
-    Present(softbuffer::Rect),
+    /// These disjoint rectangles of the buffer.
+    Present(Vec<softbuffer::Rect>),
     /// The composer named a rectangle softbuffer can't take (empty, or starting outside the
     /// window); it never should.
     Refused(PixelRect),
 }
 
 /// What to hand to the window for the composer's `present`.
-fn hand_over(present: Option<PixelRect>) -> HandOver {
-    match present {
-        None => HandOver::Nothing,
-        Some(rect) => present_rect(rect).map_or(HandOver::Refused(rect), HandOver::Present),
+fn hand_over(present: &[PixelRect]) -> HandOver {
+    if present.is_empty() {
+        return HandOver::Nothing;
     }
+    let mut out = Vec::with_capacity(present.len());
+    for &rect in present {
+        match present_rect(rect) {
+            Some(rect) => out.push(rect),
+            None => return HandOver::Refused(rect),
+        }
+    }
+    HandOver::Present(out)
 }
 
 /// The composer's `ScrollPresent` as softbuffer's move and the rectangles to copy besides, or
@@ -327,9 +334,13 @@ mod tests {
 
     #[test]
     fn a_rectangle_softbuffer_cannot_take_is_told_apart_from_nothing_to_present() {
-        assert!(matches!(hand_over(None), HandOver::Nothing));
+        assert!(matches!(hand_over(&[]), HandOver::Nothing));
         let refused = PixelRect::new(-3, 0, 4, 5);
-        assert!(matches!(hand_over(Some(refused)), HandOver::Refused(r) if r == refused));
-        assert!(matches!(hand_over(Some(PixelRect::new(0, 0, 4, 5))), HandOver::Present(r) if (r.x, r.width.get()) == (0, 4)));
+        assert!(matches!(hand_over(&[refused]), HandOver::Refused(r) if r == refused));
+        assert!(matches!(hand_over(&[PixelRect::new(0, 0, 4, 5), refused]), HandOver::Refused(r) if r == refused));
+        assert!(matches!(
+            hand_over(&[PixelRect::new(0, 0, 4, 5), PixelRect::new(100, 100, 110, 112)]),
+            HandOver::Present(rects) if rects.len() == 2 && (rects[0].x, rects[0].width.get()) == (0, 4) && (rects[1].x, rects[1].width.get()) == (100, 10)
+        ));
     }
 }
