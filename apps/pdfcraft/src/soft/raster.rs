@@ -622,13 +622,13 @@ fn draw_quad(target: &mut Target<'_>, job: &MeshJob<'_>, quad: &Quad) {
             let mut u = u_start;
             if opaque_untinted {
                 for pixel in row.iter_mut() {
-                    let xi = (u >> FIXED_BITS).clamp(0, max_x_i64) as usize;
+                    let xi = (from_fixed(u).floor() as i64).clamp(0, max_x_i64) as usize;
                     *pixel = row0.get(xi).copied().unwrap_or(0);
                     u = u.saturating_add(u_step);
                 }
             } else {
                 for pixel in row.iter_mut() {
-                    let xi = (u >> FIXED_BITS).clamp(0, max_x_i64) as usize;
+                    let xi = (from_fixed(u).floor() as i64).clamp(0, max_x_i64) as usize;
                     *pixel = over(*pixel, modulate(row0.get(xi).copied().unwrap_or(0), tint));
                     u = u.saturating_add(u_step);
                 }
