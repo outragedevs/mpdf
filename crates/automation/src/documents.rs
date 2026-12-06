@@ -222,12 +222,13 @@ impl Automation {
         incremental: bool,
         write: impl FnOnce(&Path, &[u8]) -> Result<()>,
     ) -> Result<Value> {
-        self.session.check_save(id, &bytes).map_err(failed)?;
-        write(target, &bytes)?;
+        let verified = self.session.verify_save(id, bytes).map_err(failed)?;
+        let len = verified.as_bytes().len();
+        write(target, verified.as_bytes())?;
         let path = target.to_string_lossy().into_owned();
-        self.session.mark_saved(id, bytes.clone(), Some(path.clone())).map_err(failed)?;
+        self.session.mark_verified_saved(id, verified, Some(path.clone())).map_err(failed)?;
         let doc = self.session.get(id).ok_or_else(|| failed("the saved document is no longer open"))?;
-        Ok(json!({ "path": path, "bytes": bytes.len(), "incremental": incremental, "document": summary(doc) }))
+        Ok(json!({ "path": path, "bytes": len, "incremental": incremental, "document": summary(doc) }))
     }
 
     pub(crate) fn doc_revisions(&mut self, a: &Args) -> Result<Value> {

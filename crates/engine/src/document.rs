@@ -1,6 +1,6 @@
 //! An open document: its working file, view data and edit state.
 
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use pdfcraft_cos::{SaveOptions, write_incremental};
 use pdfcraft_render::{DocInfo, RenderConfig, RenderPool};
@@ -79,6 +79,10 @@ pub struct Document {
     /// A content-only refresh keeps `info` from before the edit; an edit may have added or
     /// embedded fonts, so the font list is read again on demand ([`Session::refresh_fonts`]).
     pub(crate) fonts_stale: bool,
+    /// A scoped refresh left derived `DocInfo` fields (e.g. `info.fields` widget geometry/actions
+    /// after `Scope::Form` or `info.links` `/Annots` indexes after `Scope::Comments`) out of sync
+    /// with the COS graph until a full inspection refreshes them.
+    pub(crate) info_stale: bool,
     /// XFA forms: what was approximated, rewritten or could not be written to the XFA data
     /// (also in `info.warnings`, kept there when the document is re-read).
     pub xfa_warnings: Vec<String>,
@@ -87,6 +91,8 @@ pub struct Document {
     /// applied redactions left that still hold the removed text. The interface shows it; tools
     /// return it.
     pub edit_notices: Vec<EditNotice>,
+    /// Weak pointer to incremental bytes produced by [`Session::save_bytes`] at `generation`.
+    pub(crate) prepared_save: Mutex<Option<(Weak<Vec<u8>>, u64)>>,
 }
 
 /// Something the last successful edit did that the user should hear about, never left silent
@@ -388,6 +394,22 @@ pub(crate) fn undrawn_notices(prev: &pdfcraft_cos::Document, next: &pdfcraft_cos
 }
 
 impl Document {
+    pub(crate) fn note_prepared_save(&self, bytes: &Arc<Vec<u8>>) {
+        *self.prepared_save.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some((Arc::downgrade(bytes), self.generation));
+    }
+
+    pub(crate) fn take_prepared_save(&self, bytes: &Arc<Vec<u8>>) -> bool {
+        let mut slot = self.prepared_save.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let matches =
+            slot.as_ref().is_some_and(|(weak, generation)| *generation == self.generation && weak.upgrade().is_some_and(|b| Arc::ptr_eq(&b, bytes)));
+        *slot = None;
+        matches
+    }
+
+    pub(crate) fn clear_save_caches(&self) {
+        *self.prepared_save.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+
     /// The places the last edit's applied redactions left that still hold the removed text
     /// ([`EditNotice::RedactionElsewhere`]), or `None` when there are none or the last edit
     /// applied none.

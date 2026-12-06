@@ -37,7 +37,7 @@ mod pool;
 
 use pool::lock;
 #[cfg(test)]
-use pool::{BusyPublishGate, ParseGate, ParserState, PoolParser, RenderGate, Shared, same_request, worker, worker_settings};
+use pool::{AcquiredParser, BusyPublishGate, ParseGate, ParserState, PoolParser, RenderGate, Shared, same_request, worker, worker_settings};
 pub use pool::{RenderPool, Retiring};
 
 /// Milliseconds since a start.
@@ -518,6 +518,18 @@ impl PageRenderer {
 
     pub fn page_count(&self) -> usize {
         self.pdf.as_ref().map(|p| p.pages().len()).unwrap_or(0)
+    }
+
+    /// Update rendering settings in place, preserving the parsed `Pdf` when the password did not
+    /// change.
+    pub(crate) fn set_config(&mut self, config: RenderConfig) {
+        let password_changed = self.config.password != config.password;
+        self.settings = config.settings();
+        self.config = config;
+        if password_changed {
+            self.pdf = parse(&self.bytes, self.config.password.as_deref());
+            self.stats.parser_builds += 1;
+        }
     }
 
     /// Snapshot the work counters collected by this renderer.

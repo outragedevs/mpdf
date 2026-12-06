@@ -39,16 +39,16 @@ fn shared_parser_is_lazy_and_initializes_once_under_contention() {
             let (parser, loads, barrier) = (parser.clone(), loads.clone(), barrier.clone());
             std::thread::spawn(move || {
                 barrier.wait();
-                parser
-                    .acquire(
-                        || {
-                            loads.fetch_add(1, Ordering::Relaxed);
-                            Pdf::new(ONE_PAGE.to_vec()).ok()
-                        },
-                        || false,
-                    )
-                    .unwrap()
-                    .unwrap()
+                match parser.acquire(
+                    || {
+                        loads.fetch_add(1, Ordering::Relaxed);
+                        Pdf::new(ONE_PAGE.to_vec()).ok()
+                    },
+                    || false,
+                ) {
+                    AcquiredParser::Shared(Some(pdf), _) => pdf,
+                    _ => panic!("expected shared pdf"),
+                }
             })
         })
         .collect();
@@ -68,18 +68,16 @@ fn initializer_panic_publishes_one_failure_and_wakes_waiters() {
             let (parser, loads, barrier) = (parser.clone(), loads.clone(), barrier.clone());
             std::thread::spawn(move || {
                 barrier.wait();
-                assert!(
-                    parser
-                        .acquire(
-                            || {
-                                loads.fetch_add(1, Ordering::Relaxed);
-                                panic!("injected parser panic");
-                            },
-                            || false
-                        )
-                        .unwrap()
-                        .is_none()
-                );
+                assert!(matches!(
+                    parser.acquire(
+                        || {
+                            loads.fetch_add(1, Ordering::Relaxed);
+                            panic!("injected parser panic");
+                        },
+                        || false,
+                    ),
+                    AcquiredParser::Shared(None, _)
+                ));
             })
         })
         .collect();
@@ -87,7 +85,7 @@ fn initializer_panic_publishes_one_failure_and_wakes_waiters() {
         job.join().unwrap();
     }
     assert_eq!(loads.load(Ordering::Relaxed), 1);
-    assert!(parser.acquire(|| panic!("must not retry"), || false).unwrap().is_none());
+    assert!(matches!(parser.acquire(|| panic!("must not retry"), || false), AcquiredParser::Shared(None, _)));
 }
 
 /// The waits here only guard against a hang; they don't time anything. The initializer is
@@ -133,7 +131,7 @@ fn waiting_worker_can_cancel_before_initializer_returns() {
                     cancelled.load(Ordering::Acquire)
                 },
             );
-            done_tx.send(result.unwrap().is_none()).unwrap();
+            done_tx.send(matches!(result, AcquiredParser::Retry)).unwrap();
         })
     };
     let deadline = std::time::Instant::now() + HANG_GUARD;
@@ -145,7 +143,7 @@ fn waiting_worker_can_cancel_before_initializer_returns() {
     assert!(done_rx.recv_timeout(HANG_GUARD).expect("the waiter cancels while the initializer is held"));
     waiter.join().unwrap();
     release_tx.send(()).unwrap();
-    assert!(initializer.join().unwrap().unwrap().is_some());
+    assert!(matches!(initializer.join().unwrap(), AcquiredParser::Shared(Some(_), _)));
 }
 
 #[test]
@@ -217,8 +215,8 @@ fn page_panic_retires_shared_generation_and_healthy_pages_use_private_parsers() 
     assert!(pages[0].error.as_deref().is_some_and(|message| message.contains("crashed")));
     assert!(pages[1].error.is_none(), "{:?}", pages[1].error);
     assert_eq!((pages[1].width, pages[1].height), (100, 50));
-    assert!(!pool.shared.parser.valid.load(Ordering::Acquire));
-    assert!(matches!(*lock(&pool.shared.parser.state), ParserState::Private));
+    assert!(!lock(&pool.shared.parser.inner).valid.load(Ordering::Acquire));
+    assert!(matches!(lock(&pool.shared.parser.inner).state, ParserState::Private));
     assert!((2..=4).contains(&pool.shared.parses.load(Ordering::Relaxed)));
     let before = pool.shared.parses.load(Ordering::Relaxed);
     // A new generation (tag) and scale of the failed page is still refused without parsing again.
@@ -234,7 +232,8 @@ fn results_queued_before_invalidation_are_retried_privately() {
     let mut old = pool.results.recv_timeout(std::time::Duration::from_secs(8)).unwrap();
     old.width = 999; // a stale surface must never reach the caller
     pool.shared.parser.abandon();
-    pool.results_tx.send_valid(old, Some(pool.shared.parser.valid.clone())).unwrap();
+    let invalid = lock(&pool.shared.parser.inner).valid.clone();
+    pool.results_tx.send_valid(old, Some(invalid)).unwrap();
     let page = receive_before_deadline(&pool);
     assert_eq!((page.width, page.height, page.request.tag), (100, 50, 77));
     assert!(page.error.is_none());
@@ -248,8 +247,9 @@ fn a_slow_parse_is_not_a_timeout_and_its_pages_render() {
     for private in [false, true] {
         let mut pool = RenderPool::new(Arc::new(ONE_PAGE_TWICE.to_vec()), 2, RenderConfig::default());
         if private {
-            *lock(&pool.shared.parser.state) = ParserState::Private;
-            pool.shared.parser.valid.store(false, Ordering::Release);
+            let mut inner = lock(&pool.shared.parser.inner);
+            inner.state = ParserState::Private;
+            inner.valid.store(false, Ordering::Release);
         }
         let gate = parse_gate();
         *lock(&pool.shared.parse_gate) = Some(gate.clone());
@@ -267,7 +267,7 @@ fn a_slow_parse_is_not_a_timeout_and_its_pages_render() {
         assert!(pool.try_recv().is_none(), "the watchdog must leave parsing alone");
         assert!(lock(&pool.shared.stuck).is_empty());
         assert_eq!(*lock(&pool.retired_workers), 0);
-        assert!(!matches!(*lock(&pool.shared.parser.state), ParserState::Failed));
+        assert!(!matches!(lock(&pool.shared.parser.inner).state, ParserState::Failed));
         // Rendering gets its own deadline after initialization completes.
         pool.set_stuck_after(Duration::from_secs(60));
         gate.release.wait();
@@ -279,7 +279,7 @@ fn a_slow_parse_is_not_a_timeout_and_its_pages_render() {
         }
         if !private {
             assert_eq!(pool.shared.parses.load(Ordering::Relaxed), 1, "one shared parse");
-            assert!(matches!(*lock(&pool.shared.parser.state), ParserState::Ready(Some(_))));
+            assert!(matches!(lock(&pool.shared.parser.inner).state, ParserState::Ready(Some(_))));
         }
     }
 }
@@ -428,7 +428,7 @@ fn idle_and_skipped_workers_release_source_without_parsing() {
         // A dropped pool disconnects this channel. Running synchronously makes this check
         // deterministic even when a worker starts after the pool has already been replaced.
         drop(wake_tx);
-        worker(0, bytes, RenderConfig::default(), shared.clone(), wake_rx, out, Arc::new(std::sync::atomic::AtomicBool::new(false)));
+        worker(0, bytes, shared.clone(), wake_rx, out, Arc::new(std::sync::atomic::AtomicBool::new(false)));
         assert_eq!(shared.parses.load(std::sync::atomic::Ordering::Relaxed), 0);
         assert!(source.upgrade().is_none(), "retired workers release their source bytes");
         if skipped {
@@ -1257,8 +1257,11 @@ fn watchdog_skips_a_stuck_page_and_keeps_rendering() {
     let mut pool = RenderPool::new(Arc::new(ONE_PAGE_TWICE.to_vec()), 1, RenderConfig::default());
     // Exercise the original private-worker replacement guarantee. Shared
     // contention gets one isolated attempt, covered by the tests above.
-    *lock(&pool.shared.parser.state) = ParserState::Private;
-    pool.shared.parser.valid.store(false, Ordering::Release);
+    {
+        let mut inner = lock(&pool.shared.parser.inner);
+        inner.state = ParserState::Private;
+        inner.valid.store(false, Ordering::Release);
+    }
     pool.set_stuck_after(std::time::Duration::ZERO);
     let gate = render_gate(0, false);
     *lock(&pool.shared.render_gates) = vec![gate.clone()];
@@ -2803,7 +2806,7 @@ trailer << /Root 1 0 R >>
 %%EOF";
     let pool = RenderPool::new(Arc::new(ONE_PAGE.to_vec()), 1, RenderConfig::default());
     let flag = lock(&pool.shared.stop).first().cloned().expect("one worker");
-    let settings = worker_settings(&pool.config, &flag);
+    let settings = worker_settings(&lock(&pool.shared.config).config, &flag);
     assert!(settings.cancelled.as_ref().is_some_and(|c| Arc::ptr_eq(c, &flag)));
     let shapes = Pdf::new(Arc::new(ONE_PAGE.to_vec())).expect("parses");
     let text = Pdf::new(Arc::new(TEXT.to_vec())).expect("parses");
@@ -2826,8 +2829,11 @@ fn the_watchdog_stops_the_render_it_gives_up_on() {
     let mut pool = RenderPool::new(Arc::new(ONE_PAGE_TWICE.to_vec()), 1, RenderConfig::default());
     // Private parsers: a shared render's first timeout is retried privately, which would
     // give up on (and stop) a second worker too.
-    *lock(&pool.shared.parser.state) = ParserState::Private;
-    pool.shared.parser.valid.store(false, Ordering::Release);
+    {
+        let mut inner = lock(&pool.shared.parser.inner);
+        inner.state = ParserState::Private;
+        inner.valid.store(false, Ordering::Release);
+    }
     pool.set_stuck_after(std::time::Duration::ZERO);
     let gate = render_gate(0, false);
     *lock(&pool.shared.render_gates) = vec![gate.clone()];
@@ -12004,7 +12010,7 @@ fn park_refuses_while_worker_busy_and_parks_once_idle() {
     assert!(pool.try_recv().is_none());
     assert!(pool.is_parked(), "polling try_recv on a parked pool must keep it parked");
     assert_eq!(pool.threads(), 0);
-    assert!(matches!(&*lock(&pool.shared.parser.state), ParserState::Parked));
+    assert!(matches!(lock(&pool.shared.parser.inner).state, ParserState::Parked));
 }
 
 #[test]
@@ -12104,4 +12110,110 @@ fn inline_fallback_on_unpark_delivers_previously_buffered_results() {
     assert!(page.error.is_none());
     assert!(page.width > 0 && page.height > 0);
     assert_eq!(pool.stats().rasterizations, 0, "result came from the pre-park buffer, not an inline re-render");
+}
+
+#[test]
+fn set_config_keeps_workers_and_parser_and_applies_new_settings() {
+    let bytes = Arc::new(shared_font_pdf(2));
+    let pool = RenderPool::new(bytes, 2, RenderConfig::default());
+    let req = RenderRequest { page: 0, kind: RequestKind::Pixels, scale: 1.0, ..Default::default() };
+
+    pool.set_queue(vec![req]);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let light = loop {
+        assert!(std::time::Instant::now() < deadline, "timed out on default config");
+        if let Some(page) = pool.try_recv() {
+            break page;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    };
+    assert!(light.error.is_none());
+    assert_eq!(pool.stats().parser_builds, 1);
+    assert_eq!(pool.threads(), 2);
+
+    // Switch reading colours in place: workers and parsed Pdf must stay alive, and the newly
+    // rendered page must reflect the dark reading background without re-parsing.
+    let dark_cfg = RenderConfig { reading_colors: crate::ReadingColors::WHITE_ON_BLACK, ..RenderConfig::default() };
+    pool.set_config(dark_cfg);
+    pool.set_queue(vec![RenderRequest { tag: 1, ..req }]);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let dark = loop {
+        assert!(std::time::Instant::now() < deadline, "timed out on updated config");
+        if let Some(page) = pool.try_recv() {
+            break page;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    };
+    assert!(dark.error.is_none());
+    assert_ne!(dark.rgba.as_ref(), light.rgba.as_ref(), "dark reading colours must redraw with the new config");
+    assert_eq!(pool.stats().parser_builds, 1, "set_config must not re-parse the shared Pdf");
+    assert_eq!(pool.threads(), 2, "set_config must keep the existing workers alive");
+}
+
+#[test]
+fn set_config_password_change_restores_parser_validity_and_ignores_stale_parse() {
+    let pool = RenderPool::new(Arc::new(ONE_PAGE.to_vec()), 2, RenderConfig { password: Some("first".into()), ..RenderConfig::default() });
+    let gate = parse_gate();
+    *lock(&pool.shared.parse_gate) = Some(gate.clone());
+    let req0 = RenderRequest { page: 0, kind: RequestKind::Pixels, scale: 1.0, tag: 0, ..Default::default() };
+    pool.set_queue(vec![req0]);
+    // Worker 0 is now parsing under the first password generation.
+    gate.entered.wait();
+
+    // Change password while generation 0 is still parsing; clear the gate and enqueue a fresh
+    // request so worker 1 parses generation 1 concurrently while worker 0 is still blocked in
+    // generation 0's `load()`.
+    *lock(&pool.shared.parse_gate) = None;
+    pool.set_config(RenderConfig { password: Some("second".into()), ..RenderConfig::default() });
+    assert!(lock(&pool.shared.parser.inner).valid.load(Ordering::Acquire), "password reset must issue a fresh valid token");
+
+    pool.set_queue(vec![RenderRequest { tag: 1, ..req0 }]);
+    let page = receive_before_deadline(&pool);
+    assert!(page.error.is_none(), "{:?}", page.error);
+    assert_eq!((page.width, page.height, page.request.tag), (100, 50, 1));
+
+    // Release the stale generation-0 parse, wait until it finishes its `load()` and clears its
+    // busy slot, then confirm it did not overwrite or invalidate generation 1.
+    gate.release.wait();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while pool.stats().parser_builds < 2 || lock(&pool.shared.busy).iter().any(Option::is_some) {
+        assert!(std::time::Instant::now() < deadline, "stale generation-0 parse did not finish");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    pool.set_queue(vec![RenderRequest { tag: 2, ..req0 }]);
+    let after = receive_before_deadline(&pool);
+    assert!(after.error.is_none(), "{:?}", after.error);
+    assert_eq!((after.width, after.height, after.request.tag), (100, 50, 2));
+    assert!(lock(&pool.shared.parser.inner).valid.load(Ordering::Acquire));
+    assert_eq!(pool.stats().parser_builds, 2, "one parse per password generation, no retry loop");
+}
+
+#[test]
+fn watchdog_timeout_after_set_config_does_not_blacklist_or_fail_new_config() {
+    let mut pool = RenderPool::new(Arc::new(ONE_PAGE_TWICE.to_vec()), 1, RenderConfig::default());
+    {
+        let mut inner = lock(&pool.shared.parser.inner);
+        inner.state = ParserState::Private;
+        inner.valid.store(false, Ordering::Release);
+    }
+    let gate = render_gate(0, false);
+    *lock(&pool.shared.render_gates) = vec![gate.clone()];
+    let req = RenderRequest { page: 0, kind: RequestKind::Pixels, scale: 0.5, tag: 0, ..Default::default() };
+    pool.set_queue(vec![req]);
+    gate.entered.wait();
+
+    // Change config while the private render is held, then let the watchdog retire the stuck
+    // worker. Because the timed-out render belonged to the previous configuration, the request
+    // must be retried cleanly under the new configuration without blacklisting or erroring.
+    pool.set_config(RenderConfig { reading_colors: crate::ReadingColors::WHITE_ON_BLACK, ..RenderConfig::default() });
+    pool.set_stuck_after(std::time::Duration::ZERO);
+    pool.watchdog();
+    pool.set_stuck_after(std::time::Duration::from_secs(60));
+    let page = receive_before_deadline(&pool);
+    assert!(page.error.is_none(), "stale watchdog timeout must not fail new config: {:?}", page.error);
+    assert_eq!((page.width, page.height), (50, 25));
+    assert!(lock(&pool.shared.stuck).is_empty(), "stale watchdog timeout must not blacklist the request");
+
+    gate.release.wait();
+    gate.finished.wait();
 }

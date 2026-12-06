@@ -17366,3 +17366,90 @@ fn named_colour_spaces_export_as_the_page_shows() {
         }
     }
 }
+
+#[test]
+fn config_only_view_changes_keep_render_pool_and_parser() {
+    let mut s = Session::new();
+    let id = s.open("doc.pdf", None, Arc::new(fixture(2)), None).unwrap();
+    let render_once = |s: &Session, tag: u64| -> Vec<u8> {
+        let doc = s.get(id).unwrap();
+        let req = pdfcraft_render::RenderRequest { page: 0, scale: 1.0, tag, ..Default::default() };
+        doc.renderer.set_queue(vec![req]);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            assert!(std::time::Instant::now() < deadline, "timed out rendering tag {tag}");
+            if let Some(page) = doc.renderer.try_recv() {
+                assert!(page.error.is_none());
+                return page.rgba.to_vec();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    };
+
+    let light = render_once(&s, 1);
+    assert_eq!(s.get(id).unwrap().renderer.stats().parser_builds, 1);
+
+    assert!(s.set_reading_colors(id, ReadingColors::WHITE_ON_BLACK));
+    let dark = render_once(&s, 2);
+    assert_ne!(dark, light, "reading colours update must change rendered pixels");
+    assert_eq!(s.get(id).unwrap().renderer.stats().parser_builds, 1, "reading colours must reuse the existing pool and parser");
+
+    assert!(s.set_hide_comments(id, true));
+    let _ = render_once(&s, 3);
+    assert_eq!(s.get(id).unwrap().renderer.stats().parser_builds, 1, "hide_comments must reuse the existing pool and parser");
+}
+
+#[test]
+fn incremental_ctrl_s_skips_full_reinspection_and_unchanged_keeps_pool() {
+    let mut s = Session::new().with_clock(|| 1_700_000_000);
+    let id = s.open("save.pdf", None, Arc::new(fixture(2)), None).unwrap();
+
+    // Edit, verify and drop without marking saved (simulating a failed disk write): the session
+    // must not retain the candidate buffer or its parsed COS document.
+    s.apply(id, Edit::SetInfo { key: "Title".into(), value: "Updated".into() }).unwrap();
+    let aborted = s.save_bytes(id).unwrap();
+    let aborted_weak = Arc::downgrade(&aborted);
+    let verified_aborted = s.verify_save(id, aborted).unwrap();
+    drop(verified_aborted);
+    assert!(aborted_weak.upgrade().is_none(), "dropping VerifiedSave must release the candidate save buffer");
+
+    // Save incrementally with verify_save + mark_verified_saved: must not run a full re-inspection.
+    let saved = s.save_bytes(id).unwrap();
+    let expected = saved.clone();
+    let verified = s.verify_save(id, saved).unwrap();
+    take_full_refreshes();
+    s.mark_verified_saved(id, verified, Some("save.pdf".into())).unwrap();
+    assert_eq!(take_full_refreshes(), 0, "incremental Ctrl+S must skip full re-inspection");
+    let doc = s.get(id).unwrap();
+    assert!(!doc.dirty);
+    assert_eq!(doc.info.title.as_deref(), Some("Updated"));
+    assert_eq!(doc.bytes.as_ref(), expected.as_ref());
+
+    // Render once, then Ctrl+S again with no changes: must keep the existing RenderPool and parser.
+    let req = pdfcraft_render::RenderRequest { page: 0, scale: 1.0, ..Default::default() };
+    doc.renderer.set_queue(vec![req]);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        assert!(std::time::Instant::now() < deadline, "timed out rendering saved doc");
+        if doc.renderer.try_recv().is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert_eq!(s.get(id).unwrap().renderer.stats().parser_builds, 1);
+
+    let unchanged = s.save_bytes(id).unwrap();
+    // Pass an independently allocated copy with identical bytes to verify saved-buffer identity is preserved.
+    let independent = Arc::new((*unchanged).clone());
+    let verified_unchanged = s.verify_save(id, independent).unwrap();
+    take_full_refreshes();
+    s.mark_verified_saved(id, verified_unchanged, Some("save.pdf".into())).unwrap();
+    assert_eq!(take_full_refreshes(), 0, "unchanged Ctrl+S must skip full re-inspection");
+    assert_eq!(s.get(id).unwrap().renderer.stats().parser_builds, 1, "unchanged Ctrl+S must keep the existing RenderPool");
+    // A subsequent edit + undo must still recognize the saved baseline as clean (not dirty).
+    s.apply(id, Edit::SetInfo { key: "Title".into(), value: "Temp".into() }).unwrap();
+    assert!(s.get(id).unwrap().dirty);
+    s.undo(id).unwrap();
+    assert!(!s.get(id).unwrap().dirty, "undoing back to an unchanged save must keep the document clean");
+    assert!(Arc::ptr_eq(&s.save_bytes(id).unwrap(), &s.get(id).unwrap().bytes), "baseline Arc identity must survive unchanged mark_saved");
+}

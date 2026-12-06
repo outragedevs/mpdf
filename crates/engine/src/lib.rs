@@ -174,7 +174,7 @@ use pictures::{embed_image, fit_picture, mark_source};
 use protection::unrestricted;
 pub use protection::{Changes, Printing, Protection, SecuritySummary};
 pub use rename::{InvalidName, RenameError, RenameFailure, kept_extension, new_file_name, rename_target};
-pub use session::Session;
+pub use session::{Session, VerifiedSave};
 pub use sources::{CombineSource, Combined, combine_source_check, source_page_count};
 use sources::{open_source, open_source_with};
 #[cfg(test)]
@@ -202,6 +202,18 @@ use doc_state::{LOW_RESOLUTION_PRINT_DPI, render_threads, renderer_password, sig
 /// installed on the machine, on screen or anywhere else.
 fn display_config(config: &pdfcraft_render::RenderConfig) -> pdfcraft_render::RenderConfig {
     config.clone()
+}
+
+/// Apply `doc.config` to `doc.renderer` in place, keeping workers, the parsed `Pdf` and caches
+/// alive unless every worker was retired by the watchdog (in which case a fresh pool restores
+/// rendering).
+pub(crate) fn apply_renderer_config(doc: &mut Document) {
+    let config = display_config(&doc.config);
+    if doc.renderer.is_exhausted() {
+        doc.renderer = pdfcraft_render::RenderPool::new(doc.display.clone(), render_threads(), config);
+    } else {
+        doc.renderer.set_config(config);
+    }
 }
 
 /// How long a custom stamp's text line may be, in characters (#1741).

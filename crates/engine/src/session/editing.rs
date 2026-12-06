@@ -622,6 +622,7 @@ impl Session {
             return Self::refresh_links(doc);
         }
         // Metadata edits keep the renderer, which holds the working file anyway.
+        doc.clear_save_caches();
         if scope != Scope::Metadata {
             Self::release_working(doc);
         }
@@ -665,10 +666,13 @@ impl Session {
             Scope::Metadata => return Ok(()),
             Scope::Comments => {
                 doc.info.annotations = comment_list(&editor.cos);
-                // Link indexes are positions in /Annots, so comment insertion/deletion can move them.
+                // Link and file-attachment annotation indexes are positions in /Annots, and full
+                // inspection applies deduplication and memory budgets beyond `comment_list`.
                 doc.links = OnceLock::new();
+                doc.info_stale = true;
             }
             Scope::Form => {
+                doc.info_stale = true;
                 // PERF: keystroke path, index once. A linear find per field is O(F^2);
                 // forms reach 10k fields.
                 let mut by_name = std::collections::HashMap::with_capacity(form.len());
@@ -772,6 +776,7 @@ impl Session {
     /// still fails, [`Self::show_released`] draws the original rather than nothing. Save writes
     /// from the editor, never from these.
     pub(crate) fn release_working(doc: &mut Document) {
+        doc.clear_save_caches();
         let Some(original) = doc.editor.as_ref().map(|e| e.cos.bytes().clone()) else { return };
         // Dropping the pool stops its workers; each lets go of the file when it exits.
         doc.renderer = RenderPool::new_inline(Arc::new(Vec::new()), doc.config.clone());
@@ -853,6 +858,7 @@ impl Session {
         doc.info = info;
         doc.config.print_layers = print_preview_layers(Some(&editor.cos), &doc.info.layers);
         doc.fonts_stale = false;
+        doc.info_stale = false;
         let mut form = pdfcraft_forms::fields(&editor.cos);
         xfa::mark_script_buttons(&editor.cos, &mut form);
         doc.form = Arc::new(form);

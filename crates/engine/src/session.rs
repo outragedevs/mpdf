@@ -23,6 +23,8 @@ mod files;
 mod save;
 mod view;
 
+pub use save::VerifiedSave;
+
 #[derive(Default)]
 pub struct Session {
     pub(crate) docs: Vec<Document>,
