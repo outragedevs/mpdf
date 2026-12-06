@@ -562,3 +562,18 @@ fn ctrl_tab_from_werkzeuge_steps_the_main_strip_in_split_view() {
     assert!(!h.state().all_tools_full, "Werkzeuge is left");
     assert_eq!(h.state().active, Some(1), "for the main strip's document, the one after Werkzeuge");
 }
+
+#[test]
+fn edit_a_pdf_stays_at_work_with_the_pane_collapsed() {
+    let mut h = harness("classic", |app| {
+        app.set_option("tool", "edit").unwrap();
+        app.set_option("left", "closed").unwrap();
+    });
+    // Added text puts the pointer back to Select; the open Edit tool still edits the page.
+    h.state_mut().quick_tool = pdfcraft_ui_egui::QuickTool::Select;
+    h.run_steps(2);
+    assert!(h.state().tool_in_use(pdfcraft_ui_egui::LeftPanel::Tool("edit")), "the row shows, so Edit is at work");
+    h.state_mut().execute("view.read_mode");
+    h.run_steps(2);
+    assert!(!h.state().tool_in_use(pdfcraft_ui_egui::LeftPanel::Tool("edit")), "not under Read mode");
+}

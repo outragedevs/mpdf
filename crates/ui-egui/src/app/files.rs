@@ -419,8 +419,7 @@ impl PdfCraftApp {
             self.portfolio_initial = portfolio_initial.map(|key| (id, key));
         }
         if activate
-            && self.left_open
-            && self.left == LeftPanel::Tool("organize")
+            && self.tool_in_use(LeftPanel::Tool("organize"))
             && let Some(view) = self.views.last_mut()
         {
             view.open_organize();

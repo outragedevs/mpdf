@@ -75,6 +75,13 @@ impl PdfCraftApp {
         self.native_menu.is_none() && !self.classic_menu_hidden && !self.hidden_interface().menubar
     }
 
+    /// Whether tool `panel` is open and at work. Modern: while its panel shows in the Tools pane.
+    /// Klassisch: while its row shows, the pane expanded or collapsed (the row is the tool), not in
+    /// Read mode, which hides the row. The one test for every "is this tool in use" question.
+    pub fn tool_in_use(&self, panel: LeftPanel) -> bool {
+        self.left == panel && if self.classic() { self.mode != crate::Mode::Read } else { self.left_open }
+    }
+
     /// The tool whose row shows under the toolbar: an open tool's catalog group, or Organize pages
     /// while the page grid shows however it was opened (View ▸ Organize pages too).
     pub(crate) fn classic_open_tool(&self) -> Option<&'static pdfcraft_engine::catalog::ToolGroup> {
