@@ -334,20 +334,115 @@ trailer << /Root 1 0 R >>
 
 #[test]
 fn tiles_stay_granular_up_close_and_cover_giant_sheets_in_a_handful() {
+    use crate::effects::Renderer;
     // Ordinary zooms keep 1024 px tiles; degenerate scales fall back to it, never zero.
-    assert_eq!(tile_side(1.0, 2000), TILE);
-    assert_eq!(tile_side(4.0, 2000), TILE);
-    assert_eq!(tile_side(f32::NAN, 2000), TILE);
-    assert_eq!(tile_side(f32::INFINITY, 2000), TILE);
-    assert_eq!(tile_side(0.0, 2000), TILE);
+    assert_eq!(tile_side(1.0, 2000, None), TILE);
+    assert_eq!(tile_side(4.0, 2000, None), TILE);
+    assert_eq!(tile_side(f32::NAN, 2000, None), TILE);
+    assert_eq!(tile_side(f32::INFINITY, 2000, None), TILE);
+    assert_eq!(tile_side(0.0, 2000, None), TILE);
     // Zoomed viewports need a few large tiles instead of many small ones.
-    assert_eq!(tile_side(12.0, 2000), 2048);
-    assert_eq!(tile_side(20.0, 2000), 3413);
-    assert_eq!(tile_side(100.0, 2000), 4096);
+    assert_eq!(tile_side(12.0, 2000, None), 2048);
+    assert_eq!(tile_side(20.0, 2000, None), 3413);
+    assert_eq!(tile_side(100.0, 2000, None), 4096);
     // A giant sheet at fit width (6740 px long side) is covered four tiles a side.
-    assert_eq!(tile_side(96.0 / 72.0, 6740), 1685);
+    assert_eq!(tile_side(96.0 / 72.0, 6740, None), 1685);
     // The backend clamps tile sides at 4096.
-    assert_eq!(tile_side(20.0, 100_000), 4096);
+    assert_eq!(tile_side(20.0, 100_000, None), 4096);
+    // The CPU painter caps tiles at SOFTWARE_TILE_MAX (1536 px = 9 MiB) so SOFTWARE_TILE_BYTES
+    // holds a full viewport of tiles without thrashing or multi-millisecond texture uploads.
+    assert_eq!(tile_side(4.0, 2000, Some(Renderer::Software)), TILE);
+    assert_eq!(tile_side(12.0, 2000, Some(Renderer::Software)), cache::SOFTWARE_TILE_MAX);
+    assert_eq!(tile_side(100.0, 100_000, Some(Renderer::Software)), cache::SOFTWARE_TILE_MAX);
+}
+
+#[test]
+fn wheel_zoom_quantization_snaps_round_trip_drift_without_blocking_fine_pinch() {
+    let up = (40.0_f32 / 200.0).exp();
+    let down = (-40.0_f32 / 200.0).exp();
+    let mut z = 1.0_f32;
+    for _ in 0..12 {
+        z = quantize_wheel_zoom(z * up);
+    }
+    for _ in 0..12 {
+        z = quantize_wheel_zoom(z * down);
+    }
+    assert_eq!(z, 1.0, "12 notches in and out returns to exact 100 % for a cache hit");
+    // A fine 0.3 % trackpad pinch must not stick on 100 %.
+    assert!((quantize_wheel_zoom(1.003) - 1.003).abs() < 1e-6);
+    assert!((quantize_wheel_zoom(0.08 * 1.003) - 0.08 * 1.003).abs() < 1e-6);
+    // Non-finite / non-positive values pass through unchanged.
+    assert!(quantize_wheel_zoom(f32::NAN).is_nan());
+    assert_eq!(quantize_wheel_zoom(0.0), 0.0);
+}
+
+#[test]
+fn software_renderer_debounces_fast_zoom_and_drops_unused_old_tiles() {
+    use crate::effects::Renderer;
+    let info = pdfcraft_render::DocInfo {
+        pages: (0..2)
+            .map(|_| pdfcraft_render::PageInfo { width: 300.0, height: 400.0, label: String::new(), crop: [0.0, 0.0, 300.0, 400.0], rotation: 0 })
+            .collect(),
+        ..Default::default()
+    };
+    let ctx = egui::Context::default();
+    let tex = |name: &str| ctx.load_texture(name, egui::ColorImage::new([4, 4], vec![Color32::WHITE; 16]), TextureOptions::LINEAR);
+    let mut v = DocView::new(DocId(1), &info, ViewDefaults::default());
+    v.renderer = Some(Renderer::Software);
+    let old_tag = scale_tag(1.0);
+    let new_tag = scale_tag(2.0);
+    v.pages.insert(0, PageTex { tag: old_tag, tex: tex("p0") });
+    v.tiles.insert((0, old_tag, 0, 0), tex("old-tile"));
+    v.stale_tiles.insert((0, old_tag, 0, 0));
+    v.tiles.insert((0, new_tag, 0, 0), tex("new-tile"));
+
+    let run = |v: &mut DocView, time: f64, scale: f32, tag: u64, zoom_shows_paper: bool| -> RenderHold {
+        let mut hold = RenderHold::default();
+        let mut out = ctx.run_ui(egui::RawInput { time: Some(time), ..Default::default() }, |ui| {
+            hold = hold_sharp_renders(ui, v, scale);
+            let wanted = vec![(0, scale, tag, None), (1, scale, tag, None)];
+            plan_renders(
+                ui,
+                v,
+                &info,
+                (wanted, vec![0, 1]),
+                &RenderPlan { visible_pages: &[0, 1], tag, scale, sharp_held: hold, pan_held: RenderHold::default(), zoom_shows_paper, hand: false },
+            );
+        });
+        out.textures_delta.clear();
+        hold
+    };
+
+    // Scale changes at t=1.0: fast page 0 (already has surface) is held on Software, while page 1
+    // (no surface yet) still queues immediately. Old-zoom tiles are dropped when zoom_shows_paper.
+    let hold = run(&mut v, 1.0, 2.0, new_tag, true);
+    assert!(hold.software && hold.slow);
+    assert!(!v.frame_queue.iter().any(|r| r.page == 0 && r.kind == RequestKind::Pixels), "fast page 0 held during software zoom");
+    assert!(v.frame_queue.iter().any(|r| r.page == 1 && r.kind == RequestKind::Pixels), "unrendered page 1 still queues");
+    assert!(!v.tiles.contains_key(&(0, old_tag, 0, 0)), "old-zoom tiles dropped with zoom_shows_paper");
+    assert!(!v.stale_tiles.contains(&(0, old_tag, 0, 0)), "stale_tiles stays synced");
+    assert!(v.tiles.contains_key(&(0, new_tag, 0, 0)), "current-zoom tile kept");
+
+    // Invalidated edits (STALE_TAG) bypass the software hold for fast pages.
+    v.pages.insert(0, PageTex { tag: STALE_TAG, tex: tex("p0-stale") });
+    let hold = run(&mut v, 1.05, 2.0, new_tag, true);
+    assert!(hold.software);
+    assert!(v.frame_queue.iter().any(|r| r.page == 0 && r.kind == RequestKind::Pixels), "stale edit bypasses fast software hold");
+
+    // Restoring a fresh older surface, after SOFTWARE_ZOOM_HOLD (0.15 s) fast page 0 queues again
+    // even while slow hold (0.35 s) is still active.
+    v.pages.insert(0, PageTex { tag: old_tag, tex: tex("p0-fresh") });
+    let hold = run(&mut v, 1.16, 2.0, new_tag, true);
+    assert!(!hold.software && hold.slow);
+    assert!(v.frame_queue.iter().any(|r| r.page == 0 && r.kind == RequestKind::Pixels), "fast page queues once software hold expires");
+
+    // On Wgpu, fast pages are not held during zoom and older tiles stay cached (#2196).
+    v.renderer = Some(Renderer::Wgpu);
+    v.tiles.insert((0, old_tag, 0, 0), tex("old-tile-wgpu"));
+    let hold = run(&mut v, 2.0, 3.0, scale_tag(3.0), false);
+    assert!(!hold.software && hold.slow);
+    assert!(v.frame_queue.iter().any(|r| r.page == 0 && r.kind == RequestKind::Pixels), "wgpu renders fast pages immediately");
+    assert!(v.tiles.contains_key(&(0, old_tag, 0, 0)), "wgpu retains older-zoom tiles");
 }
 
 #[test]

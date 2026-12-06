@@ -930,19 +930,26 @@ pub(super) fn tag_scale(tag: u64) -> f32 {
     (tag as f64 / 65536.0) as f32
 }
 
+/// Longest side of a page tile on the CPU painter: 1536 × 1536 × 4 B = 9 MiB (vs 64 MiB at 4096),
+/// so `SOFTWARE_TILE_BYTES` (32 MiB) holds a full 2560×1377 viewport of tiles without thrashing
+/// or multi-millisecond texture uploads.
+pub(super) const SOFTWARE_TILE_MAX: u32 = 1536;
+
 /// Device-pixel side of a page tile at `scale` for a page `page_max_px` device pixels on
 /// its long side. Each tile costs a full page interpret, so tiles grow with the zoom and
 /// with the page: a zoomed viewport, or a giant sheet shown whole, is covered by a few
 /// large tiles instead of dozens of small ones. Bounded by the render backend (tile sides
-/// above 4096 are clamped there) and kept granular at ordinary zooms.
-pub(super) fn tile_side(scale: f32, page_max_px: u32) -> u32 {
+/// above 4096 are clamped there, and [`SOFTWARE_TILE_MAX`] on the CPU painter) and kept
+/// granular at ordinary zooms.
+pub(super) fn tile_side(scale: f32, page_max_px: u32, renderer: Option<Renderer>) -> u32 {
     if !scale.is_finite() || scale <= 0.0 {
         return TILE;
     }
-    let by_zoom = (TILE as f32 * (scale / 6.0)).clamp(TILE as f32, 4096.0) as u32;
+    let max_tile = if renderer == Some(Renderer::Software) { SOFTWARE_TILE_MAX } else { 4096 };
+    let by_zoom = (TILE as f32 * (scale / 6.0)).clamp(TILE as f32, max_tile as f32) as u32;
     // At most four tiles along the long side, so a giant sheet needs a handful of
     // interprets instead of dozens.
-    by_zoom.max(page_max_px.div_ceil(4).min(4096))
+    by_zoom.max(page_max_px.div_ceil(4).min(max_tile))
 }
 
 /// Tiles of earlier zooms kept for a page while its current tiles are rendered.
