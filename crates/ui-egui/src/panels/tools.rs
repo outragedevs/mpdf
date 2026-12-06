@@ -208,7 +208,10 @@ fn tool_detail(app: &mut PdfCraftApp, ui: &mut egui::Ui, t: &Tokens, g: &'static
         return;
     }
     let (back, close) = panel_header(ui, t, g.label, Some(("chevron-left", tl!("Back to all tools"))));
-    if back {
+    if back && app.classic() {
+        // Klassisch: Back closes the tool as its row's Close does.
+        app.close_classic_tool();
+    } else if back {
         app.left = LeftPanel::AllTools;
         app.enter_mode(crate::Mode::AllTools);
     }

@@ -449,3 +449,26 @@ fn f9_does_nothing_in_modern() {
     assert!(!h.state().classic_menu_hidden);
     assert!(h.query_by_label("Open a document first").is_none(), "no notice for a key with nothing to do");
 }
+
+#[test]
+fn back_to_all_tools_closes_the_tool_as_close_does() {
+    let mut h = harness("classic", |_| {});
+    h.get_by_role_and_label(Role::Button, "Add comments").click();
+    h.run_steps(3);
+    h.state_mut().execute("comment.highlight");
+    h.run_steps(2);
+    h.get_by_label("Back to all tools").click();
+    h.run_steps(3);
+    assert_eq!(h.state().left, pdfcraft_ui_egui::LeftPanel::AllTools);
+    assert_eq!(h.state().quick_tool, pdfcraft_ui_egui::QuickTool::Select, "the highlighter is put down");
+}
+
+#[test]
+fn preparing_a_form_goes_on_with_the_pane_collapsed() {
+    let mut h = harness("classic", |app| app.set_option("tool", "form").unwrap());
+    assert!(h.state().is_preparing());
+    h.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::F4);
+    h.run_steps(3);
+    assert!(!h.state().left_open);
+    assert!(h.state().is_preparing(), "the tool row still shows, so the form is still being prepared");
+}
