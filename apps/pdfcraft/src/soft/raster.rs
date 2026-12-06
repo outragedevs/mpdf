@@ -78,10 +78,12 @@ fn first_center(v: f32) -> i32 {
 
 const WHITE: u32 = 0xFFFF_FFFF;
 
-/// `color` (premultiplied) as a pixel.
+/// `color` (premultiplied) as a pixel (`0xAARRGGBB`). Uses a single SWAR swizzle so loops over
+/// multi-megabyte page rasters auto-vectorize cleanly.
+#[inline]
 pub(crate) fn pack(color: Color32) -> u32 {
-    let [r, g, b, a] = color.to_array();
-    u32::from(a) << 24 | u32::from(r) << 16 | u32::from(g) << 8 | u32::from(b)
+    let rgba = u32::from_le_bytes(color.to_array());
+    (rgba & 0xFF00_FF00) | ((rgba & 0x00FF_0000) >> 16) | ((rgba & 0x0000_00FF) << 16)
 }
 
 /// One channel of `texel × tint`, both 0..=255.
@@ -148,11 +150,20 @@ pub(crate) struct Texture {
 impl Texture {
     pub(crate) fn new(image: &egui::ColorImage, options: TextureOptions) -> Self {
         let [width, height] = image.size;
-        let mut pixels: Vec<u32> = image.pixels.iter().map(|c| pack(*c)).collect();
         // An image that says it is taller than its pixels is as tall as they go.
-        let height = pixels.len().checked_div(width).map_or(0, |rows| height.min(rows));
-        pixels.truncate(width.saturating_mul(height));
-        let opaque = pixels.iter().all(|p| p >> 24 == 255);
+        let height = image.pixels.len().checked_div(width).map_or(0, |rows| height.min(rows));
+        let len = width.saturating_mul(height);
+        let src = image.pixels.get(..len).unwrap_or(&[]);
+        // Single-pass swizzle + branchless alpha-AND check without zero-filling first, so LLVM
+        // writes directly into the buffer and avoids a second read pass over large page rasters.
+        let mut alpha_and = 0xFF00_0000_u32;
+        let mut pixels = Vec::with_capacity(len);
+        pixels.extend(src.iter().map(|&c| {
+            let p = pack(c);
+            alpha_and &= p;
+            p
+        }));
+        let opaque = alpha_and == 0xFF00_0000;
         Self { width, height, pixels, opaque, options }
     }
 
@@ -164,14 +175,17 @@ impl Texture {
             return;
         }
         let copied = patch_width.min(self.width - x);
+        let mut alpha_and = 0xFF00_0000_u32;
         for (row, source) in patch.pixels.chunks_exact(patch_width).enumerate() {
-            let Some(start) = y.checked_add(row).and_then(|row| row.checked_mul(self.width)).and_then(|at| at.checked_add(x)) else { return };
-            let Some(target) = start.checked_add(copied).and_then(|end| self.pixels.get_mut(start..end)) else { return };
-            for (to, from) in target.iter_mut().zip(source) {
-                *to = pack(*from);
-                self.opaque &= from.a() == 255;
+            let Some(start) = y.checked_add(row).and_then(|row| row.checked_mul(self.width)).and_then(|at| at.checked_add(x)) else { break };
+            let Some(target) = start.checked_add(copied).and_then(|end| self.pixels.get_mut(start..end)) else { break };
+            for (to, &from) in target.iter_mut().zip(source) {
+                let p = pack(from);
+                *to = p;
+                alpha_and &= p;
             }
         }
+        self.opaque &= alpha_and == 0xFF00_0000;
     }
 
     pub(crate) fn width(&self) -> usize {

@@ -484,6 +484,15 @@ fn deeply_zoomed_software_view_uses_software_tile_cap_on_first_frame() {
 }
 
 #[test]
+fn software_renderer_uses_tighter_per_frame_upload_budget() {
+    use crate::effects::Renderer;
+    assert_eq!(cache::upload_budget(Some(Renderer::Software)), cache::SOFTWARE_UPLOAD_BYTES_PER_FRAME);
+    assert_eq!(cache::upload_budget(Some(Renderer::Wgpu)), cache::UPLOAD_BYTES_PER_FRAME);
+    assert_eq!(cache::upload_budget(None), cache::UPLOAD_BYTES_PER_FRAME);
+    assert!(cache::upload_budget(Some(Renderer::Software)) < cache::upload_budget(Some(Renderer::Wgpu)));
+}
+
+#[test]
 fn grid_zoom_is_clamped_and_sharp_renders_tolerate_a_pinch() {
     assert!(sharp_enough(900, 876.0) && sharp_enough(800, 876.0) && sharp_enough(1300, 876.0));
     assert!(!sharp_enough(264, 876.0), "a thumbnail stretched over a zoomed page");

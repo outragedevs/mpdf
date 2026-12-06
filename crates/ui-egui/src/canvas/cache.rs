@@ -60,7 +60,16 @@ pub(super) const SOFTWARE_PAGE_BYTES_MAX: usize = 96 * 1024 * 1024;
 /// The tile allowance on the CPU painter ([`tile_budget`]).
 pub(super) const SOFTWARE_TILE_BYTES: usize = 32 * 1024 * 1024;
 
-const UPLOAD_BYTES_PER_FRAME: usize = 16 * 1024 * 1024;
+pub(super) const UPLOAD_BYTES_PER_FRAME: usize = 16 * 1024 * 1024;
+
+/// Per-frame upload allowance on the CPU painter: every uploaded raster is also swizzled into
+/// `Composer`'s own texture map on the UI thread, so capping at 6 MiB spreads large tile bursts
+/// across frames while still admitting the first result so progress never stalls.
+pub(super) const SOFTWARE_UPLOAD_BYTES_PER_FRAME: usize = 6 * 1024 * 1024;
+
+pub(super) fn upload_budget(renderer: Option<Renderer>) -> usize {
+    if renderer == Some(Renderer::Software) { SOFTWARE_UPLOAD_BYTES_PER_FRAME } else { UPLOAD_BYTES_PER_FRAME }
+}
 
 const RESULTS_PER_FRAME: usize = 8;
 
@@ -654,7 +663,8 @@ impl DocView {
         }
         // A result can go to both views, so one view holding its rasters holds them for both.
         if !group.iter().any(|&i| views.get(i).is_some_and(|v| v.hold_rasters)) {
-            receive_batch(pool, |r| {
+            let limit = group.iter().filter_map(|&i| views.get(i).map(|v| upload_budget(v.renderer))).min().unwrap_or(UPLOAD_BYTES_PER_FRAME);
+            receive_batch(pool, limit, |r| {
                 let wanting: Vec<usize> =
                     group.iter().copied().filter(|&i| views.get(i).is_some_and(|v| v.last_queue.contains(&r.request))).collect();
                 let Some((&last, rest)) = wanting.split_last() else { return 0 };
@@ -678,7 +688,8 @@ impl DocView {
     /// Pull a bounded batch of current results into textures. Demand is committed first, so
     /// offscreen results and obsolete scale/configuration tags never allocate a ColorImage.
     pub fn receive(&mut self, ctx: &egui::Context, pool: &RenderPool) {
-        receive_batch(pool, |r| {
+        let limit = upload_budget(self.renderer);
+        receive_batch(pool, limit, |r| {
             // Every picture a render thread drew cost its time, shown or not.
             let kind = if r.request.kind != RequestKind::Pixels {
                 crate::perf::Raster::Text
@@ -885,17 +896,16 @@ impl DocView {
 }
 
 /// Take a bounded batch of finished renders from `pool` and hand each to `receive`, which
-/// returns the bytes it uploaded: at most a few results, one frame's upload allowance, and 4 ms
-/// a frame.
-fn receive_batch(pool: &RenderPool, mut receive: impl FnMut(pdfcraft_render::RenderedPage) -> usize) {
+/// returns the bytes it uploaded: at most a few results, `upload_limit` bytes, and 4 ms a frame.
+fn receive_batch(pool: &RenderPool, upload_limit: usize, mut receive: impl FnMut(pdfcraft_render::RenderedPage) -> usize) {
     let budget = if pool.is_inline() { 1 } else { RESULTS_PER_FRAME };
     let mut uploaded = 0usize;
     let started = std::time::Instant::now();
     for _ in 0..budget {
         let Some(r) = pool.try_recv() else { break };
         uploaded = uploaded.saturating_add(receive(r));
-        // One whole-page upload may exceed the frame allowance; it must still progress.
-        if uploaded >= UPLOAD_BYTES_PER_FRAME {
+        // One whole-page or tile upload may exceed the frame allowance; it must still progress.
+        if uploaded >= upload_limit {
             break;
         }
         if started.elapsed() >= std::time::Duration::from_millis(4) {
