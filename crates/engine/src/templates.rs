@@ -6,7 +6,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use crate::signature_image::{SignatureImage, SignatureImageError};
+use crate::signature_image::{SignatureImageError, clear_white, decode_source};
 use crate::{Background, Edit, MarkFile};
 
 /// The stamp's longer side as a share of the page width.
@@ -89,8 +89,8 @@ impl Templates {
     }
 }
 
-/// A stamp picture ready to place: a PNG with transparency, upright and within the size limits
-/// image signatures have.
+/// A stamp picture ready to place: a PNG with transparency, upright, decoded within the limits
+/// image signatures are decoded within (and scaled down as they are).
 #[derive(Clone, Debug, PartialEq)]
 pub struct StampPicture {
     /// The picture's file name in the document.
@@ -106,12 +106,19 @@ impl StampPicture {
     /// that already has transparency is used as it is.
     pub fn prepare(name: &str, bytes: &[u8]) -> Result<Self, TemplateError> {
         let picture = |e| TemplateError::Picture(name.to_string(), e);
-        let image = SignatureImage::from_bytes(bytes).map_err(picture)?;
-        let opaque = image.rgba().as_chunks::<4>().0.iter().all(|px| px[3] == u8::MAX);
-        let image = if opaque { image.remove_white_background(WHITE_CUTOFF, FEATHER).map_err(picture)? } else { image };
+        // Decoded as an image signature is (the limits the build input was checked against), but
+        // the PNG written goes into the document, not into settings: it has no size cap of its own.
+        let mut rgba = decode_source(bytes).map_err(picture)?.into_rgba8();
+        if rgba.pixels().all(|px| px[3] == u8::MAX) {
+            clear_white(&mut rgba, WHITE_CUTOFF, FEATHER);
+        }
+        let (w, h) = rgba.dimensions();
+        let encoded = craft_image_codecs::Image::from_u8(w, h, craft_image_codecs::ChannelLayout::Rgba, rgba.into_raw())
+            .and_then(|img| craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()))
+            .map_err(|e| picture(SignatureImageError::Decode(e.to_string())))?;
         let png_name = Path::new(name).with_extension("png");
         let name = png_name.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        Ok(Self { name, png: image.bytes().clone(), size: image.size() })
+        Ok(Self { name, png: Arc::new(encoded), size: [w as usize, h as usize] })
     }
 
     /// Put the picture under the text of `page`, whose displayed size is `page_size` points, at
@@ -170,6 +177,28 @@ mod tests {
         let kept = decode(&StampPicture::prepare("b.png", &png_of(&img)).unwrap().png);
         assert_eq!(kept.get_pixel(1, 1)[3], 255);
         assert_eq!(kept.get_pixel(0, 0)[3], 0);
+    }
+
+    /// A stamp whose PNG comes out larger than a saved signature may be (a detailed scan sent as
+    /// a JPEG) is still prepared: it goes into the document, not into the settings.
+    #[test]
+    fn a_stamp_larger_as_png_than_a_saved_signature_is_prepared() {
+        let (w, h) = (1500u32, 1500u32);
+        let mut seed = 0x2545_F491_u32;
+        let noise: Vec<u8> = (0..w * h * 3)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                (seed >> 24) as u8
+            })
+            .collect();
+        let img = craft_image_codecs::Image::from_u8(w, h, craft_image_codecs::ChannelLayout::Rgb, noise).unwrap();
+        let jpeg = craft_image_codecs::encode(&img, craft_image_codecs::Format::Jpeg, &craft_image_codecs::EncodeOptions::default()).unwrap();
+        assert!(jpeg.len() < crate::signature_image::MAX_SIGNATURE_IMAGE_BYTES, "{} bytes", jpeg.len());
+        let stamp = StampPicture::prepare("Scan.jpg", &jpeg).unwrap();
+        assert!(stamp.png.len() > crate::signature_image::MAX_SIGNATURE_IMAGE_BYTES, "{} bytes", stamp.png.len());
+        assert_eq!(stamp.size, [1500, 1500]);
     }
 
     /// No templates, an unknown name or a broken picture: an error, never a panic.
