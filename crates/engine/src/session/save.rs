@@ -147,10 +147,13 @@ impl Session {
             let appended_to = |base: &[u8]| bytes.starts_with(base) && bytes.len() > base.len();
             let unchanged = !editor.cos.is_modified() && **editor.cos.bytes() == *bytes;
             let preserves_objects = unchanged || appended_to(&editor.saved) || appended_to(editor.cos.bytes());
-            if unchanged && typed.is_empty() && doc.bytes.as_ref() == bytes.as_ref() {
+            if unchanged && typed.is_empty() && !doc.info_fields_stale && doc.bytes.as_ref() == bytes.as_ref() {
                 doc.numbering.kept(&editor.cos);
                 doc.numbering.saved();
-                editor.saved = bytes;
+                // Retain `editor.cos`'s canonical buffer Arc so `Arc::ptr_eq` checks in
+                // `sync_dirty` and `save_bytes` keep recognizing this baseline even if the caller
+                // passed a separately allocated identical buffer.
+                editor.saved = editor.cos.bytes().clone();
                 editor.saved_keys = keys;
                 editor.unsaved_file = false;
                 fast_unchanged = true;
@@ -163,6 +166,7 @@ impl Session {
                 let clean_incremental = from_save_bytes
                     && preserves_objects
                     && typed.is_empty()
+                    && !doc.info_fields_stale
                     && !was_reconstructed
                     && !encryption_changed
                     && doc.signatures.is_empty()

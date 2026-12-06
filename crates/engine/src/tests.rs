@@ -17439,9 +17439,17 @@ fn incremental_ctrl_s_skips_full_reinspection_and_unchanged_keeps_pool() {
     assert_eq!(s.get(id).unwrap().renderer.stats().parser_builds, 1);
 
     let unchanged = s.save_bytes(id).unwrap();
-    let verified_unchanged = s.verify_save(id, unchanged).unwrap();
+    // Pass an independently allocated copy with identical bytes to verify saved-buffer identity is preserved.
+    let independent = Arc::new((*unchanged).clone());
+    let verified_unchanged = s.verify_save(id, independent).unwrap();
     take_full_refreshes();
     s.mark_verified_saved(id, verified_unchanged, Some("save.pdf".into())).unwrap();
     assert_eq!(take_full_refreshes(), 0, "unchanged Ctrl+S must skip full re-inspection");
     assert_eq!(s.get(id).unwrap().renderer.stats().parser_builds, 1, "unchanged Ctrl+S must keep the existing RenderPool");
+    // A subsequent edit + undo must still recognize the saved baseline as clean (not dirty).
+    s.apply(id, Edit::SetInfo { key: "Title".into(), value: "Temp".into() }).unwrap();
+    assert!(s.get(id).unwrap().dirty);
+    s.undo(id).unwrap();
+    assert!(!s.get(id).unwrap().dirty, "undoing back to an unchanged save must keep the document clean");
+    assert!(Arc::ptr_eq(&s.save_bytes(id).unwrap(), &s.get(id).unwrap().bytes), "baseline Arc identity must survive unchanged mark_saved");
 }
