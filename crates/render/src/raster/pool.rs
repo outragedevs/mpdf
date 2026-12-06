@@ -461,11 +461,13 @@ impl RenderPool {
             }
             let pw_changed = state.config.password != config.password;
             state.valid.store(false, Ordering::Release);
-            // Reset the shared parser before publishing the new config so no worker can observe
-            // the new password together with a `Ready(None)` result from the previous password.
+            // Reset the shared parser and clear the previous configuration's stuck blacklist
+            // before publishing the new config/token so no worker can pair the new token with a
+            // stale `Ready(None)` parse or a stale blacklist entry.
             if pw_changed {
                 self.shared.parser.reset_for_password();
             }
+            lock(&self.shared.stuck).clear();
             state.config = config.clone();
             state.valid = Arc::new(AtomicBool::new(true));
         }
@@ -476,7 +478,6 @@ impl RenderPool {
                 b.valid.store(false, Ordering::Release);
             }
         }
-        lock(&self.shared.stuck).clear();
         self.shared.queue.invalidate_results();
         if let Some(r) = self.inline.borrow_mut().as_mut() {
             r.set_config(config);
@@ -1005,6 +1006,11 @@ pub(super) fn worker(
                         drop(busy);
                         shared.queue.retry(req);
                         return;
+                    }
+                    if !config_valid.load(Ordering::Acquire) {
+                        drop(busy);
+                        shared.queue.retry(req);
+                        continue;
                     }
                     if let Some(slot) = busy.get_mut(id) {
                         *slot = Some(Busy {
