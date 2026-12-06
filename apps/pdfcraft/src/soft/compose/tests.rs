@@ -356,8 +356,8 @@ pub(crate) mod scene {
 
 use scene::{IMAGE_AT, IMAGE_COLOR, IMAGE_SIDE, Scene, setup};
 
-fn whole(width: i32, height: i32) -> Option<PixelRect> {
-    Some(PixelRect::new(0, 0, width, height))
+fn whole(width: i32, height: i32) -> Vec<PixelRect> {
+    vec![PixelRect::new(0, 0, width, height)]
 }
 
 #[test]
@@ -368,7 +368,7 @@ fn an_unchanged_second_frame_redraws_and_presents_nothing() {
     assert!(first.painted.pixels > 0);
     let second = c.compose(&mut buf, (64, 48), true, &scene.frame());
     assert_eq!(second.redrawn, Vec::new());
-    assert_eq!(second.present, None);
+    assert_eq!(second.present, Vec::new());
     assert_eq!(second.painted.pixels, 0);
 }
 
@@ -379,7 +379,7 @@ fn a_failed_present_paints_the_whole_next_frame() {
     c.present_failed();
     assert!(c.needs_whole((64, 48)));
     let next = c.compose(&mut buf, (64, 48), true, &scene.frame());
-    assert_eq!(next.present, Some(PixelRect::new(0, 0, 64, 48)));
+    assert_eq!(next.present, vec![PixelRect::new(0, 0, 64, 48)]);
     assert!(!c.needs_whole((64, 48)), "a frame drawn whole is relied on again");
 }
 
@@ -391,7 +391,7 @@ fn an_exposed_area_whose_present_failed_is_asked_for_again() {
     c.expose(rect);
     assert!(c.has_exposed());
     let answered = c.compose(&mut buf, (64, 48), true, &scene.frame());
-    assert_eq!(answered.present, Some(rect), "nothing changed: the kept pixels are presented");
+    assert_eq!(answered.present, vec![rect], "nothing changed: the kept pixels are presented");
     assert!(!c.has_exposed());
     c.present_failed();
     assert!(c.has_exposed(), "the area never reached the window");
@@ -654,8 +654,8 @@ pub(super) fn show(window: &mut [u32], buffer: &[u32], width: usize, composed: &
             scroll.copy.iter().for_each(|rect| copy(window, *rect));
         }
         (None, _) => {
-            if let Some(present) = composed.present {
-                copy(window, present);
+            for rect in &composed.present {
+                copy(window, *rect);
             }
         }
     }

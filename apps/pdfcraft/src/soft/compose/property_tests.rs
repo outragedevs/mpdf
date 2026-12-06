@@ -259,8 +259,8 @@ proptest! {
     }
 }
 
-fn whole(width: i32, height: i32) -> Option<PixelRect> {
-    Some(PixelRect::new(0, 0, width, height))
+fn whole(width: i32, height: i32) -> Vec<PixelRect> {
+    vec![PixelRect::new(0, 0, width, height)]
 }
 
 #[test]
@@ -269,9 +269,9 @@ fn a_window_shrunk_to_nothing_and_back_is_painted_whole() {
     for reduced_effects in [true, false] {
         let composed = check(&steps, reduced_effects).unwrap_or_else(|message| panic!("{message}"));
         assert_eq!(composed[0], None, "a window without pixels is not drawn");
-        assert_eq!(composed[1].as_ref().map(|c| c.present), Some(whole(1, 1)));
+        assert_eq!(composed[1].as_ref().map(|c| c.present.clone()), Some(whole(1, 1)));
         assert_eq!(composed[2], None);
-        assert_eq!(composed[3].as_ref().map(|c| c.present), Some(whole(320, 200)), "the reallocated buffer is drawn whole");
+        assert_eq!(composed[3].as_ref().map(|c| c.present.clone()), Some(whole(320, 200)), "the reallocated buffer is drawn whole");
     }
 }
 
@@ -282,7 +282,7 @@ fn a_stray_paint_request_is_answered_from_the_kept_buffer() {
     let composed = check(&steps, true).unwrap_or_else(|message| panic!("{message}"));
     let Some(Some(answer)) = composed.get(2) else { panic!("the window has pixels") };
     assert_eq!(answer.redrawn, Vec::new(), "nothing changed, so nothing is drawn");
-    assert_eq!(answer.present, Some(rect), "the lost part is presented from the kept buffer");
+    assert_eq!(answer.present, vec![rect], "the lost part is presented from the kept buffer");
 }
 
 #[test]
@@ -290,7 +290,7 @@ fn a_scale_change_repaints_everything() {
     let steps = [Step::Scale(1.0), Step::Scale(1.25)];
     for reduced_effects in [true, false] {
         let composed = check(&steps, reduced_effects).unwrap_or_else(|message| panic!("{message}"));
-        assert_eq!(composed[1].as_ref().map(|c| c.present), Some(whole(320, 200)));
+        assert_eq!(composed[1].as_ref().map(|c| c.present.clone()), Some(whole(320, 200)));
     }
 }
 

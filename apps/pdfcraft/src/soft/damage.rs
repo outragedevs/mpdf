@@ -744,16 +744,70 @@ pub(crate) fn area(rect: PixelRect) -> u64 {
     u64::from(rect.x1.abs_diff(rect.x0)).saturating_mul(u64::from(rect.y1.abs_diff(rect.y0)))
 }
 
-/// What a frame hands to the system: the one rectangle holding everything it redrew (`redrawn`)
-/// and what Windows asked to have shown again (`exposed`), clipped to `window`. `None` when that is
-/// empty; the window then keeps its picture, and a window without pixels is never presented.
+/// Maximum number of disjoint rectangles handed to the window in one frame.
+const MAX_PRESENT_RECTS: usize = 8;
+
+/// Two disjoint rectangles whose union adds at most this many extra pixels (about four 64×64
+/// tiles) are merged into one copy to avoid splitting nearby UI regions.
+const PRESENT_MERGE_SLACK: u64 = 16_384;
+
+/// What a frame hands to the system: non-overlapping rectangles clipped to `window` that cover
+/// every pixel in `redrawn` and `extra` (exposed or scrolled areas). Empty when nothing inside
+/// `window` needs presenting; the window then keeps its picture.
 ///
-/// One rectangle rather than many: upstream presented each redrawn rectangle on its own, which is a
-/// copy to the window per rectangle, and a frame shown in parts tears.
-pub(crate) fn present_bounds(redrawn: &[PixelRect], exposed: Option<PixelRect>, window: PixelRect) -> Option<PixelRect> {
-    let all = redrawn.iter().copied().chain(exposed).fold(PixelRect::default(), PixelRect::union);
-    let presented = all.intersect(window);
-    (!presented.is_empty()).then_some(presented)
+/// Far-apart regions (such as opposite toolbar corners or a text field and status bar) stay
+/// separate so GDI and Remote Desktop copy only the dirty regions instead of the whole bounding
+/// box between them; nearby regions or a bounding box with at most 25% wasted area collapse into
+/// one rectangle.
+pub(crate) fn present_rects(redrawn: &[PixelRect], extra: &[PixelRect], window: PixelRect) -> Vec<PixelRect> {
+    let mut rects: Vec<PixelRect> = Vec::new();
+    for rect in redrawn.iter().copied().chain(extra.iter().copied()) {
+        let mut held = rect.intersect(window);
+        if held.is_empty() {
+            continue;
+        }
+        while let Some(at) = rects.iter().position(|other| !other.intersect(held).is_empty()) {
+            held = held.union(rects.swap_remove(at));
+        }
+        rects.push(held);
+    }
+    if rects.len() <= 1 {
+        return rects;
+    }
+    if rects.len() > MAX_WEIGHED {
+        return vec![rects.iter().copied().fold(PixelRect::default(), PixelRect::union)];
+    }
+    loop {
+        if rects.len() <= 1 {
+            break;
+        }
+        let mut best: Option<(u64, usize, usize)> = None;
+        for (i, a) in rects.iter().enumerate() {
+            for (j, b) in rects.iter().enumerate().skip(i + 1) {
+                let added = area(a.union(*b)).saturating_sub(area(*a)).saturating_sub(area(*b));
+                if best.is_none_or(|(least, ..)| added < least) {
+                    best = Some((added, i, j));
+                }
+            }
+        }
+        let Some((added, i, j)) = best else { break };
+        if rects.len() <= MAX_PRESENT_RECTS && added > PRESENT_MERGE_SLACK {
+            break;
+        }
+        let mut held = rects.swap_remove(j).union(rects.swap_remove(i));
+        while let Some(at) = rects.iter().position(|other| !other.intersect(held).is_empty()) {
+            held = held.union(rects.swap_remove(at));
+        }
+        rects.push(held);
+    }
+    if rects.len() > 1 {
+        let total: u64 = rects.iter().copied().map(area).fold(0_u64, u64::saturating_add);
+        let bounds = rects.iter().copied().fold(PixelRect::default(), PixelRect::union);
+        if area(bounds).saturating_mul(4) <= total.saturating_mul(5) {
+            return vec![bounds];
+        }
+    }
+    rects
 }
 
 #[cfg(test)]
@@ -835,12 +889,29 @@ mod tests {
     }
 
     #[test]
-    fn one_rectangle_holds_everything_redrawn_and_exposed() {
-        let w = PixelRect::new(0, 0, 100, 100);
-        let r = |a, b, c, d| PixelRect::new(a, b, c, d);
-        assert_eq!(present_bounds(&[r(0, 0, 10, 10), r(50, 60, 70, 80)], None, w), Some(r(0, 0, 70, 80)));
-        assert_eq!(present_bounds(&[], Some(r(90, 90, 120, 120)), w), Some(r(90, 90, 100, 100)));
-        assert_eq!(present_bounds(&[], None, w), None);
+    fn present_rects_keeps_far_apart_regions_separate_and_merges_nearby_ones() {
+        let w = PixelRect::new(0, 0, 1000, 1000);
+        let r = PixelRect::new;
+        // Nearby rectangles (union adds <= PRESENT_MERGE_SLACK) collapse into one.
+        assert_eq!(present_rects(&[r(0, 0, 10, 10), r(50, 60, 70, 80)], &[], w), vec![r(0, 0, 70, 80)]);
+        // Far-apart opposite corners stay disjoint instead of presenting the whole window.
+        let far = present_rects(&[r(0, 0, 64, 64), r(900, 900, 964, 964)], &[], w);
+        assert_eq!(far.len(), 2, "opposite corners must stay separate: {far:?}");
+        assert!(far.contains(&r(0, 0, 64, 64)) && far.contains(&r(900, 900, 964, 964)));
+        // Exposed rect clipped to window.
+        assert_eq!(present_rects(&[], &[r(950, 950, 1200, 1200)], w), vec![r(950, 950, 1000, 1000)]);
+        assert_eq!(present_rects(&[], &[], w), Vec::new());
+        // Overlapping redrawn and exposed coalesce into one disjoint rect.
+        assert_eq!(present_rects(&[r(10, 10, 40, 40)], &[r(30, 30, 60, 60)], w), vec![r(10, 10, 60, 60)]);
+        // Over the cap: never exceeds MAX_PRESENT_RECTS and stays pairwise disjoint.
+        let many: Vec<PixelRect> = (0..12).map(|i| r(i * 80, i * 80, i * 80 + 32, i * 80 + 32)).collect();
+        let capped = present_rects(&many, &[], w);
+        assert!(capped.len() <= MAX_PRESENT_RECTS, "{capped:?}");
+        for (i, a) in capped.iter().enumerate() {
+            for b in capped.iter().skip(i + 1) {
+                assert!(a.intersect(*b).is_empty(), "present rects must not overlap: {a:?} vs {b:?}");
+            }
+        }
     }
 
     #[test]
@@ -852,7 +923,7 @@ mod tests {
     #[test]
     fn nothing_is_presented_for_a_window_without_pixels() {
         let empty = PixelRect::new(0, 0, 0, 0);
-        assert_eq!(present_bounds(&[PixelRect::new(0, 0, 10, 10)], Some(PixelRect::new(5, 5, 9, 9)), empty), None);
+        assert_eq!(present_rects(&[PixelRect::new(0, 0, 10, 10)], &[PixelRect::new(5, 5, 9, 9)], empty), Vec::new());
     }
 
     /// The window of the region tests: 640 × 320, the region below a 64-pixel toolbar.

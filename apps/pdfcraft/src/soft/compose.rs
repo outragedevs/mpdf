@@ -1,16 +1,16 @@
 //! Draws egui's output into a pixel buffer and decides what of it to present, without a window.
 //!
 //! The buffer is the window's pixels as the system keeps them between frames. A frame draws the
-//! rectangles [`Damage`] found changed and names one rectangle that holds them all
-//! ([`present_bounds`]): the part of the buffer to hand to the window. Handing it over is the
-//! platform's painter's job; everything up to it lives here, so it runs, and is tested, anywhere.
+//! rectangles [`Damage`] found changed and names the disjoint rectangles to hand to the window
+//! ([`present_rects`]). Handing them over is the platform's painter's job; everything up to it
+//! lives here, so it runs, and is tested, anywhere.
 
 use std::collections::HashMap;
 
 use egui::epaint::{ClippedPrimitive, ClippedShape, ImageData, Primitive, Vertex};
 use egui::{TextureId, TextureOptions, TextureWrapMode, TexturesDelta};
 
-use super::damage::{Damage, ScrollRegion, area, mix, present_bounds};
+use super::damage::{Damage, ScrollRegion, area, mix, present_rects};
 use super::marks::{content_anchor, content_seed, mark, mark_content, mesh_seed};
 use super::raster::{MeshJob, PixelRect, SUBPIXEL, Target, Texture, blit_exact, draw_mesh, pack};
 use super::stats::Painted;
@@ -37,8 +37,8 @@ pub(crate) struct FrameInput<'a> {
 pub(crate) struct Composed {
     /// The rectangles drawn again, which don't overlap. Empty when nothing changed.
     pub redrawn: Vec<PixelRect>,
-    /// The one rectangle to hand to the window; `None` leaves the window's picture as it is.
-    pub present: Option<PixelRect>,
+    /// The disjoint rectangles to hand to the window; empty leaves the window's picture as it is.
+    pub present: Vec<PixelRect>,
     /// The same picture handed over another way, when pixels moved: the window moves its own
     /// pixels as the buffer's moved, and only the rest is copied from the buffer.
     pub scroll: Option<ScrollPresent>,
@@ -541,17 +541,25 @@ impl Composer {
         {
             self.phases.raster = lap();
         }
-        // One rectangle, or nothing: the window then keeps its picture. Pixels that moved are shown
-        // where they are now.
+        // Disjoint rectangles, or empty: the window then keeps its picture. Pixels that moved are
+        // shown where they are now.
         self.taken = self.exposed.take();
-        let present = present_bounds(&redrawn, [self.taken, moved].into_iter().flatten().reduce(PixelRect::union), window);
+        let mut extra = Vec::new();
+        if let Some(taken) = self.taken {
+            extra.push(taken);
+        }
+        if let Some(moved) = moved {
+            extra.push(moved);
+        }
+        let present = present_rects(&redrawn, &extra, window);
         // Pixels the window lost (`expose`) may lie where the move takes its source from; such a
         // frame copies everything it presents.
         if self.taken.is_some_and(|taken| !taken.intersect(window).is_empty()) {
             scroll = None;
         }
         self.invalidated = false;
-        Composed { painted: Painted { pixels, presented: present.map_or(0, area), shifted, moved: 0 }, redrawn, present, scroll }
+        let presented = present.iter().copied().map(area).fold(0_u64, u64::saturating_add);
+        Composed { painted: Painted { pixels, presented, shifted, moved: 0 }, redrawn, present, scroll }
     }
 
     fn set_textures(&mut self, delta: &TexturesDelta) {
