@@ -53,11 +53,24 @@ pub(super) struct ParseGate {
     pub(super) release: Arc<std::sync::Barrier>,
 }
 
+pub(super) struct ConfigState {
+    pub(super) config: RenderConfig,
+    pub(super) valid: Arc<AtomicBool>,
+}
+
+impl Default for ConfigState {
+    fn default() -> Self {
+        Self { config: RenderConfig::default(), valid: Arc::new(AtomicBool::new(true)) }
+    }
+}
+
 /// State shared by the pool and its workers.
 #[derive(Default)]
 pub(super) struct Shared {
     /// Desired requests, active jobs and bounded completed results share one deduplication key.
     pub(super) queue: Arc<WorkQueue>,
+    /// Current rendering configuration and validity token invalidated on [`RenderPool::set_config`].
+    pub(super) config: Mutex<ConfigState>,
     /// Per worker id: the request it is rendering and since when.
     pub(super) busy: Mutex<Vec<Option<Busy>>>,
     /// Exact requests the watchdog gave up on: answered with an error at once, so a pathological
@@ -228,6 +241,15 @@ impl PoolParser {
         }
     }
 
+    /// Reset parser state when the password changes so subsequent renders re-decrypt with the new
+    /// credentials.
+    pub(super) fn reset_for_password(&self) {
+        let mut state = lock(&self.state);
+        self.valid.store(false, Ordering::Release);
+        *state = ParserState::Empty;
+        self.ready.notify_all();
+    }
+
     /// After a shared render failed or timed out: later work parses privately, per worker
     /// (for the rest of the pool's life: the old one-parser-per-worker memory use). A parser
     /// that never became ready stays failed.
@@ -269,13 +291,13 @@ struct ParkState {
 pub struct RenderPool {
     pub(super) shared: Arc<Shared>,
     /// Lock order when acquiring multiple pool mutexes:
-    /// `park_state` -> `shared.busy` -> `shared.stop` -> `wake` -> `_workers` -> `retired_workers`.
+    /// `park_state` -> `shared.config` -> `shared.busy` -> `shared.stop` -> `wake` -> `_workers`
+    /// -> `retired_workers` -> `replacements_left`.
     park_state: Mutex<ParkState>,
     wake: Mutex<Vec<SyncSender<()>>>,
     pub(super) results: ResultReceiver,
     pub(super) results_tx: Arc<WorkQueue>,
     bytes: Arc<Vec<u8>>,
-    pub(super) config: RenderConfig,
     pub(super) _workers: Mutex<Vec<JoinHandle<()>>>,
     stuck_after: std::time::Duration,
     pub(super) replacements_left: Mutex<usize>,
@@ -295,6 +317,7 @@ impl RenderPool {
     fn with_mode(bytes: Arc<Vec<u8>>, threads: usize, config: RenderConfig, inline: bool) -> Self {
         let threads = if inline { 0 } else { threads.max(1) };
         let shared = Arc::new(Shared::default());
+        lock(&shared.config).config = config.clone();
         let results_tx = shared.queue.clone();
         let results = ResultReceiver(shared.queue.clone());
         let pool = Self {
@@ -304,7 +327,6 @@ impl RenderPool {
             results,
             results_tx,
             bytes: bytes.clone(),
-            config: config.clone(),
             _workers: Mutex::new(Vec::new()),
             stuck_after: STUCK_AFTER,
             replacements_left: Mutex::new(threads),
@@ -336,8 +358,8 @@ impl RenderPool {
             (busy.len() - 1, stop)
         };
         let (wtx, wrx) = sync_channel::<()>(1);
-        let (shared, out, bytes, config) = (self.shared.clone(), self.results_tx.clone(), self.bytes.clone(), self.config.clone());
-        match std::thread::Builder::new().name(format!("pdfcraft-render-{id}")).spawn(move || worker(id, bytes, config, shared, wrx, out, stop)) {
+        let (shared, out, bytes) = (self.shared.clone(), self.results_tx.clone(), self.bytes.clone());
+        match std::thread::Builder::new().name(format!("pdfcraft-render-{id}")).spawn(move || worker(id, bytes, shared, wrx, out, stop)) {
             Ok(h) => {
                 lock(&self.wake).push(wtx);
                 lock(&self._workers).push(h);
@@ -386,6 +408,40 @@ impl RenderPool {
             self.ensure_workers();
         } else {
             lock(&self.park_state).wake_requested = false;
+        }
+        self.wake_workers();
+    }
+
+    /// Update rendering settings (layers, hidden comments, reading colours, etc.) in place,
+    /// keeping existing worker threads, the parsed `Pdf` and per-worker image/font caches alive.
+    /// In-flight and buffered results rendered under the old configuration are invalidated and
+    /// still-desired requests are automatically retried under the new settings.
+    pub fn set_config(&self, config: RenderConfig) {
+        let password_changed = {
+            let mut state = lock(&self.shared.config);
+            if state.config == config {
+                return;
+            }
+            let pw_changed = state.config.password != config.password;
+            state.valid.store(false, Ordering::Release);
+            state.config = config.clone();
+            state.valid = Arc::new(AtomicBool::new(true));
+            pw_changed
+        };
+        if password_changed {
+            self.shared.parser.reset_for_password();
+        }
+        {
+            let busy = lock(&self.shared.busy);
+            for b in busy.iter().flatten() {
+                b.cancelled.store(true, Ordering::Release);
+                b.valid.store(false, Ordering::Release);
+            }
+        }
+        lock(&self.shared.stuck).clear();
+        self.shared.queue.invalidate_results();
+        if let Some(r) = self.inline.borrow_mut().as_mut() {
+            r.set_config(config);
         }
         self.wake_workers();
     }
@@ -500,7 +556,8 @@ impl RenderPool {
             if spawned == 0 {
                 // Match initial pool construction: if the OS refuses every worker thread, fall
                 // back to inline rendering instead of leaving pending requests unanswered.
-                *self.inline.borrow_mut() = Some(PageRenderer::new(self.bytes.clone(), self.config.clone()));
+                let cfg = lock(&self.shared.config).config.clone();
+                *self.inline.borrow_mut() = Some(PageRenderer::new(self.bytes.clone(), cfg));
                 ps.deferred_threads = 0;
                 return false;
             }
@@ -714,10 +771,56 @@ pub(super) fn worker_settings(config: &RenderConfig, stop: &Arc<std::sync::atomi
     InterpreterSettings { cancelled: Some(stop.clone()), ..config.settings() }
 }
 
+/// Load or acquire the parsed `Pdf` and fresh caches for one worker epoch.
+fn acquire_worker_pdf<'a>(
+    id: usize,
+    bytes: &Arc<Vec<u8>>,
+    password: Option<Arc<str>>,
+    shared: &Shared,
+    wake: &Receiver<()>,
+    request_cancelled: &AtomicBool,
+    stop: &AtomicBool,
+) -> (Option<Arc<Pdf>>, RenderCache<'a>, InterpreterCache<'a>, bool, Option<Arc<str>>) {
+    let load = || {
+        #[cfg(test)]
+        {
+            shared.parses.fetch_add(1, Ordering::Relaxed);
+            if let Some(gate) = lock(&shared.parse_gate).clone() {
+                gate.entered.wait();
+                gate.release.wait();
+            }
+            let delay = *lock(&shared.slow_parse);
+            if let Some(delay) = delay {
+                std::thread::sleep(delay);
+            }
+        }
+        shared.stats.parser_builds.fetch_add(1, Ordering::Relaxed);
+        parse(bytes, password.as_deref())
+    };
+    match shared.parser.acquire(load, || {
+        request_cancelled.load(Ordering::Acquire)
+            || stop.load(Ordering::Acquire)
+            || matches!(wake.try_recv(), Err(std::sync::mpsc::TryRecvError::Disconnected))
+    }) {
+        Some(pdf) => {
+            let shared_generation = pdf.is_some();
+            (pdf, RenderCache::new(), InterpreterCache::new(), shared_generation, password)
+        }
+        None => {
+            let pdf = if !request_cancelled.load(Ordering::Acquire) && !stop.load(Ordering::Acquire) && set_busy_stage(shared, id, BusyStage::Parsing)
+            {
+                load().map(Arc::new)
+            } else {
+                None
+            };
+            (pdf, RenderCache::new(), InterpreterCache::new(), false, password)
+        }
+    }
+}
+
 pub(super) fn worker(
     id: usize,
     bytes: Arc<Vec<u8>>,
-    config: RenderConfig,
     shared: Arc<Shared>,
     wake: Receiver<()>,
     out: Arc<WorkQueue>,
@@ -730,7 +833,7 @@ pub(super) fn worker(
         let reset_result = {
             let parsed = std::cell::OnceCell::new();
             loop {
-                if parsed.get().is_some_and(|(_, _, _, shared_generation)| *shared_generation) && !shared.parser.valid.load(Ordering::Acquire) {
+                if parsed.get().is_some_and(|(_, _, _, shared_generation, _)| *shared_generation) && !shared.parser.valid.load(Ordering::Acquire) {
                     break None;
                 }
                 let next = shared.queue.pop();
@@ -742,6 +845,14 @@ pub(super) fn worker(
                 };
                 if shared.queue.cancel_obsolete(req) {
                     continue;
+                }
+                let (config, config_valid) = {
+                    let state = lock(&shared.config);
+                    (state.config.clone(), state.valid.clone())
+                };
+                if parsed.get().is_some_and(|(_, _, _, _, pw)| *pw != config.password) {
+                    shared.queue.retry(req);
+                    break None;
                 }
                 #[cfg(test)]
                 if let Some(gate) = lock(&shared.busy_publish_gate).clone().filter(|gate| same_request(gate.request, req)) {
@@ -771,7 +882,7 @@ pub(super) fn worker(
                 shared.stats.record_request(req);
                 let stage = parsed.get().map_or(
                     BusyStage::Parsing,
-                    |(_, _, _, shared_generation)| {
+                    |(_, _, _, shared_generation, _)| {
                         if *shared_generation { BusyStage::SharedRender } else { BusyStage::Private }
                     },
                 );
@@ -804,45 +915,7 @@ pub(super) fn worker(
                 // behind as this worker's parse: every later request would then fail as unparsable.
                 let aborted = || request_cancelled.load(Ordering::Acquire) || stop.load(Ordering::Acquire);
                 if parsed.get().is_none() {
-                    let init = {
-                        let load = || {
-                            #[cfg(test)]
-                            {
-                                shared.parses.fetch_add(1, Ordering::Relaxed);
-                                if let Some(gate) = lock(&shared.parse_gate).clone() {
-                                    gate.entered.wait();
-                                    gate.release.wait();
-                                }
-                                let delay = *lock(&shared.slow_parse);
-                                if let Some(delay) = delay {
-                                    std::thread::sleep(delay);
-                                }
-                            }
-                            shared.stats.parser_builds.fetch_add(1, Ordering::Relaxed);
-                            parse(&bytes, config.password.as_deref())
-                        };
-                        match shared.parser.acquire(load, || {
-                            request_cancelled.load(Ordering::Acquire)
-                                || stop.load(Ordering::Acquire)
-                                || matches!(wake.try_recv(), Err(std::sync::mpsc::TryRecvError::Disconnected))
-                        }) {
-                            Some(pdf) => {
-                                let shared_generation = pdf.is_some();
-                                (pdf, RenderCache::new(), InterpreterCache::new(), shared_generation)
-                            }
-                            None => {
-                                let pdf = if !request_cancelled.load(Ordering::Acquire)
-                                    && !stop.load(Ordering::Acquire)
-                                    && set_busy_stage(&shared, id, BusyStage::Parsing)
-                                {
-                                    load().map(Arc::new)
-                                } else {
-                                    None
-                                };
-                                (pdf, RenderCache::new(), InterpreterCache::new(), false)
-                            }
-                        }
-                    };
+                    let init = acquire_worker_pdf(id, &bytes, config.password.clone(), &shared, &wake, &request_cancelled, &stop);
                     if aborted() {
                         if lock(&shared.busy).get_mut(id).is_none_or(|slot| slot.take().is_none()) {
                             return;
@@ -854,7 +927,7 @@ pub(super) fn worker(
                     let _ = parsed.set(init);
                 }
                 // Set just above when it was empty.
-                let Some((pdf, cache, text_cache, shared_generation)) = parsed.get() else {
+                let Some((pdf, cache, text_cache, shared_generation, _)) = parsed.get() else {
                     if lock(&shared.busy).get_mut(id).is_none_or(|slot| slot.take().is_none()) {
                         return;
                     }
@@ -948,10 +1021,12 @@ pub(super) fn worker(
                     return;
                 }
                 if panicked {
-                    lock(&shared.stuck).insert(req.into());
-                    break Some((finish(req, start, r, request_warnings), vec![request_valid]));
+                    if config_valid.load(Ordering::Acquire) {
+                        lock(&shared.stuck).insert(req.into());
+                    }
+                    break Some((finish(req, start, r, request_warnings), vec![request_valid, config_valid]));
                 }
-                let mut valid = vec![request_valid];
+                let mut valid = vec![request_valid, config_valid];
                 if *shared_generation {
                     valid.push(shared.parser.valid.clone());
                 }

@@ -622,6 +622,7 @@ impl Session {
             return Self::refresh_links(doc);
         }
         // Metadata edits keep the renderer, which holds the working file anyway.
+        doc.clear_save_caches();
         if scope != Scope::Metadata {
             Self::release_working(doc);
         }
@@ -772,6 +773,7 @@ impl Session {
     /// still fails, [`Self::show_released`] draws the original rather than nothing. Save writes
     /// from the editor, never from these.
     pub(crate) fn release_working(doc: &mut Document) {
+        doc.clear_save_caches();
         let Some(original) = doc.editor.as_ref().map(|e| e.cos.bytes().clone()) else { return };
         // Dropping the pool stops its workers; each lets go of the file when it exits.
         doc.renderer = RenderPool::new_inline(Arc::new(Vec::new()), doc.config.clone());

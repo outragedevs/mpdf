@@ -428,7 +428,7 @@ fn idle_and_skipped_workers_release_source_without_parsing() {
         // A dropped pool disconnects this channel. Running synchronously makes this check
         // deterministic even when a worker starts after the pool has already been replaced.
         drop(wake_tx);
-        worker(0, bytes, RenderConfig::default(), shared.clone(), wake_rx, out, Arc::new(std::sync::atomic::AtomicBool::new(false)));
+        worker(0, bytes, shared.clone(), wake_rx, out, Arc::new(std::sync::atomic::AtomicBool::new(false)));
         assert_eq!(shared.parses.load(std::sync::atomic::Ordering::Relaxed), 0);
         assert!(source.upgrade().is_none(), "retired workers release their source bytes");
         if skipped {
@@ -2803,7 +2803,7 @@ trailer << /Root 1 0 R >>
 %%EOF";
     let pool = RenderPool::new(Arc::new(ONE_PAGE.to_vec()), 1, RenderConfig::default());
     let flag = lock(&pool.shared.stop).first().cloned().expect("one worker");
-    let settings = worker_settings(&pool.config, &flag);
+    let settings = worker_settings(&lock(&pool.shared.config).config, &flag);
     assert!(settings.cancelled.as_ref().is_some_and(|c| Arc::ptr_eq(c, &flag)));
     let shapes = Pdf::new(Arc::new(ONE_PAGE.to_vec())).expect("parses");
     let text = Pdf::new(Arc::new(TEXT.to_vec())).expect("parses");
@@ -12104,4 +12104,42 @@ fn inline_fallback_on_unpark_delivers_previously_buffered_results() {
     assert!(page.error.is_none());
     assert!(page.width > 0 && page.height > 0);
     assert_eq!(pool.stats().rasterizations, 0, "result came from the pre-park buffer, not an inline re-render");
+}
+
+#[test]
+fn set_config_keeps_workers_and_parser_and_applies_new_settings() {
+    let bytes = Arc::new(shared_font_pdf(2));
+    let pool = RenderPool::new(bytes, 2, RenderConfig::default());
+    let req = RenderRequest { page: 0, kind: RequestKind::Pixels, scale: 1.0, ..Default::default() };
+
+    pool.set_queue(vec![req]);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let light = loop {
+        assert!(std::time::Instant::now() < deadline, "timed out on default config");
+        if let Some(page) = pool.try_recv() {
+            break page;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    };
+    assert!(light.error.is_none());
+    assert_eq!(pool.stats().parser_builds, 1);
+    assert_eq!(pool.threads(), 2);
+
+    // Switch reading colours in place: workers and parsed Pdf must stay alive, and the newly
+    // rendered page must reflect the dark reading background without re-parsing.
+    let dark_cfg = RenderConfig { reading_colors: crate::ReadingColors::WHITE_ON_BLACK, ..RenderConfig::default() };
+    pool.set_config(dark_cfg);
+    pool.set_queue(vec![RenderRequest { tag: 1, ..req }]);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let dark = loop {
+        assert!(std::time::Instant::now() < deadline, "timed out on updated config");
+        if let Some(page) = pool.try_recv() {
+            break page;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    };
+    assert!(dark.error.is_none());
+    assert_ne!(dark.rgba.as_ref(), light.rgba.as_ref(), "dark reading colours must redraw with the new config");
+    assert_eq!(pool.stats().parser_builds, 1, "set_config must not re-parse the shared Pdf");
+    assert_eq!(pool.threads(), 2, "set_config must keep the existing workers alive");
 }

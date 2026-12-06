@@ -2,9 +2,9 @@
 
 use std::sync::Arc;
 
-use pdfcraft_render::{Layer, LayerOp, RenderPool};
+use pdfcraft_render::{Layer, LayerOp};
 
-use crate::{Document, display_config, render_threads};
+use crate::{Document, display_config};
 
 /// Most usage application dictionaries (`/AS` entries) that [`print_layer_states`] reads, and
 /// most category names and groups it reads in all of them together (entries can share one
@@ -133,7 +133,7 @@ pub(crate) fn use_layer_choices(doc: &mut Document) {
     doc.config.layers = Arc::new(overrides);
     doc.config.print_layers = print_preview_layers(doc.editor.as_ref().map(|e| &e.cos), &doc.info.layers);
     doc.layers_generation = doc.layers_generation.wrapping_add(1);
-    doc.renderer = RenderPool::new(doc.display.clone(), render_threads(), display_config(&doc.config));
+    doc.renderer.set_config(display_config(&doc.config));
 }
 
 /// The layer overrides a print preview draws with (`RenderConfig::print_layers`): the layers as

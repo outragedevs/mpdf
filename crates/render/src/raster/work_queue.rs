@@ -236,6 +236,31 @@ impl WorkQueue {
         self.changed.notify_all();
     }
 
+    /// Drop buffered results whose validity tokens are now false (e.g. after a config update),
+    /// requeueing any still-desired requests so workers re-render them under the new settings.
+    pub(super) fn invalidate_results(&self) {
+        let mut state = lock(&self.state);
+        if state.closed {
+            return;
+        }
+        let mut dropped = Vec::new();
+        let mut kept = VecDeque::with_capacity(state.results.len());
+        while let Some(done) = state.results.pop_front() {
+            if valid(&done.valid) {
+                kept.push_back(done);
+            } else {
+                dropped.push(done.page.request);
+            }
+        }
+        state.bytes = kept.iter().fold(0usize, |n, r| n.saturating_add(r.bytes));
+        state.results = kept;
+        for req in dropped {
+            state.retry(req);
+        }
+        drop(state);
+        self.changed.notify_all();
+    }
+
     /// Watchdog errors contain no page payload. They must never block the UI thread behind
     /// a full result buffer; evict/retry one completed request if necessary.
     pub(super) fn abandon(&self, page: RenderedPage) {
