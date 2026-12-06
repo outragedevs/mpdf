@@ -100,6 +100,13 @@ pub fn render_threads_from_env(value: Option<&str>) -> Option<usize> {
     value?.trim().parse::<usize>().ok().filter(|threads| (1..=MAX_RENDER_THREADS).contains(threads))
 }
 
+/// `PDFCRAFT_ZOOM_STRETCH`: `1` keeps the CPU painter showing a zoomed page's old raster
+/// stretched until the new one arrives, as wgpu does; anything else (unset included) shows the
+/// page's paper meanwhile ([`Effects::zoom_shows_paper`]). A switch for comparing the two.
+pub fn zoom_stretch_from_env(value: Option<&str>) -> bool {
+    value.map(str::trim) == Some("1")
+}
+
 /// How many processors this process may use, asked once.
 pub fn processors() -> usize {
     static PROCESSORS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
@@ -199,6 +206,8 @@ pub struct Effects {
     pub renderer: Option<Renderer>,
     /// Whether the desktop app's CPU painter draws the window ([`Self::use_cpu_painter`]).
     cpu_painter: bool,
+    /// `PDFCRAFT_ZOOM_STRETCH`: the CPU painter stretches a zoomed page's old raster too.
+    pub zoom_stretch: bool,
 }
 
 impl Effects {
@@ -216,6 +225,15 @@ impl Effects {
     /// a later start on a graphics processor doesn't begin with reduced effects because of this one.
     pub fn use_cpu_painter(&mut self) {
         self.cpu_painter = true;
+    }
+
+    /// Whether a zoomed page shows its paper, rather than its old raster stretched, until the
+    /// raster at the new scale arrives: on the CPU painter, unless [`Self::zoom_stretch`]. Over
+    /// Remote Desktop every frame of a zoom is sent: a stretched raster is new picture content
+    /// in each one, which the CPU paints texel by texel and the server encodes again, while
+    /// blank paper is one flat fill, cheap to paint and to send. wgpu keeps stretching.
+    pub fn zoom_shows_paper(&self) -> bool {
+        self.cpu_painter && !self.zoom_stretch
     }
 
     /// The adapter of this start, as the desktop app found it.
