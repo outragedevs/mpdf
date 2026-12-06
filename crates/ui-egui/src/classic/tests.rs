@@ -217,3 +217,12 @@ fn save_is_offered_while_an_edit_is_in_progress() {
     unsaved.open_bytes("report.pdf", None, PDF.to_vec()).unwrap();
     assert!(toolbar::may_save(&unsaved));
 }
+
+#[test]
+fn the_tool_row_follows_the_page_grid_however_it_opens_and_closes() {
+    let mut app = app(UiLayout::Classic);
+    app.execute("page.organize");
+    assert_eq!(app.classic_open_tool().map(|g| g.id), Some("organize"), "View ▸ Organize pages shows the row");
+    app.execute("page.organize");
+    assert!(app.classic_open_tool().is_none());
+}

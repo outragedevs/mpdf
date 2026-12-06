@@ -34,13 +34,21 @@ fn hue(g: &ToolGroup) -> Color32 {
     Color32::from_rgb(g.hue[0], g.hue[1], g.hue[2])
 }
 
+impl PdfCraftApp {
+    /// Organize closed another way (the grid's Close, or a page opened from it) closes the tool
+    /// too, as its panel's Close does, back to the workspace's own panel.
+    pub(crate) fn close_organize_with_its_grid(&mut self) {
+        if self.left == LeftPanel::Tool("organize") && self.active.and_then(|i| self.views.get(i)).is_some_and(|v| !v.organize) {
+            self.left = crate::organize_panel::workspace_panel(self.mode);
+        }
+    }
+}
+
 pub fn left_panel(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
     let t = Tokens::get(ui.ctx());
     // Organize closed another way (the grid's Close, or a page opened from it) closes the tool too,
     // as its panel's Close does, back to the workspace's own panel.
-    if app.left == LeftPanel::Tool("organize") && app.active.and_then(|i| app.views.get(i)).is_some_and(|v| !v.organize) {
-        app.left = crate::organize_panel::workspace_panel(app.mode);
-    }
+    app.close_organize_with_its_grid();
     egui::Frame::NONE.fill(t.panel).inner_margin(egui::Margin { left: 14, right: 14, top: 12, bottom: 10 }).stroke(Stroke::new(1.0, t.divider)).show(
         ui,
         |ui| match app.left {

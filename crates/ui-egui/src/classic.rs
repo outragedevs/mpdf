@@ -75,8 +75,12 @@ impl PdfCraftApp {
         self.native_menu.is_none() && !self.classic_menu_hidden && !self.hidden_interface().menubar
     }
 
-    /// The tool whose row shows under the toolbar: an open tool's catalog group.
+    /// The tool whose row shows under the toolbar: an open tool's catalog group, or Organize pages
+    /// while the page grid shows however it was opened (View ▸ Organize pages too).
     pub(crate) fn classic_open_tool(&self) -> Option<&'static pdfcraft_engine::catalog::ToolGroup> {
+        if self.active.and_then(|i| self.views.get(i)).is_some_and(|v| v.organize) {
+            return pdfcraft_engine::catalog::group("organize");
+        }
         match self.left {
             LeftPanel::Tool(id) => pdfcraft_engine::catalog::group(id),
             LeftPanel::CalculationOrder => pdfcraft_engine::catalog::group("form"),
@@ -140,6 +144,9 @@ pub(crate) fn top_bars(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
     // With an own title bar (GNOME's header bar, the integrated macOS title bar) the tab strip is
     // the window's top edge, as in Modern; otherwise the menus come first, as in classic editors.
     let title_first = app.draws_window_frame() || (cfg!(target_os = "macos") && app.integrated_titlebar);
+    // The grid closed another way closes its tool, whether or not the pane that does so in Modern
+    // is drawn (it may be collapsed to its strip).
+    app.close_organize_with_its_grid();
     let before = app.active;
     if title_first {
         crate::chrome::tab_strip(app, ui);

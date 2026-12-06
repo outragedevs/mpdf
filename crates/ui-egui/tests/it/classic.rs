@@ -349,3 +349,15 @@ fn the_werkzeuge_tab_shows_over_a_document_that_hides_the_window_ui() {
     h.run_steps(3);
     assert!(h.query_by_label("All tools").is_some(), "the catalog shows, not the document");
 }
+
+#[test]
+fn the_tool_row_closes_with_the_page_grid_while_the_pane_is_collapsed() {
+    let mut h = harness("classic", |app| {
+        app.set_option("tool", "organize").unwrap();
+        app.set_option("left", "closed").unwrap();
+    });
+    let i = h.state().active.unwrap();
+    h.state_mut().views[i].organize = false;
+    h.run_steps(3);
+    assert_eq!(h.state().left, pdfcraft_ui_egui::LeftPanel::AllTools, "the tool closes with its grid");
+}
