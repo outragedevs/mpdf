@@ -99,6 +99,9 @@ pub(crate) struct Setup<'a> {
     pub clipboard_shortcuts: bool,
     /// The least time from one frame to the next.
     pub frame_interval: Duration,
+    /// Explicit `PDFCRAFT_MAX_FPS` override (`Some(0)` uncapped, `Some(n)` fixed at `n` fps);
+    /// `None` lets `frame_interval` follow remote/local session changes.
+    pub max_fps: Option<u32>,
     pub app_creator: eframe::AppCreator<'a>,
     /// Called with the window before the app is created (the taskbar icon).
     pub window_created: fn(&Window),
@@ -127,11 +130,13 @@ pub(crate) enum Ended<'a> {
 pub(crate) fn run<'a>(setup: Setup<'a>, event_loop: &mut EventLoop<UserEvent>) -> Result<Ended<'a>, String> {
     use winit::platform::run_on_demand::EventLoopExtRunOnDemand as _;
     let frame_interval = setup.frame_interval;
+    let max_fps = setup.max_fps;
     let mut handler = Handler {
         setup: Some(setup),
         running: None,
         proxy: event_loop.create_proxy(),
         frame_interval,
+        max_fps,
         last_frame: Instant::now(),
         next_repaint: None,
         owed: OwedFrame::default(),
@@ -180,6 +185,7 @@ struct Handler<'a> {
     running: Option<Running<'a>>,
     proxy: EventLoopProxy<UserEvent>,
     frame_interval: Duration,
+    max_fps: Option<u32>,
     /// When the last frame started.
     last_frame: Instant,
     /// When egui next wants a frame.
@@ -341,12 +347,15 @@ impl Handler<'_> {
     }
 
     /// Frames are paced for the session as last read: one that turned remote is paced as a
-    /// remote one from now on, and the other way round.
+    /// remote one from now on, and the other way round, unless `PDFCRAFT_MAX_FPS` fixed the rate.
     fn follow_session(&mut self) {
         let changed = self.running.as_mut().and_then(|running| running.session_changed.take());
         if changed.is_some() {
-            self.frame_interval = paced_interval(self.frame_interval, changed);
-            log::debug!("frames are now at least {:?} apart", self.frame_interval);
+            let updated = paced_interval(self.frame_interval, changed, self.max_fps);
+            if updated != self.frame_interval {
+                self.frame_interval = updated;
+                log::debug!("frames are now at least {:?} apart", self.frame_interval);
+            }
         }
     }
 
@@ -709,7 +718,7 @@ fn open_window(ctx: &egui::Context, event_loop: &ActiveEventLoop, builder: &View
 
 impl<'a> Running<'a> {
     fn start(setup: Setup<'a>, event_loop: &ActiveEventLoop, proxy: &EventLoopProxy<UserEvent>) -> Result<Self, Failed<'a>> {
-        let Setup { viewport, settings_file, clipboard_shortcuts, frame_interval: _, app_creator, window_created, fault, remote } = setup;
+        let Setup { viewport, settings_file, clipboard_shortcuts, frame_interval: _, max_fps: _, app_creator, window_created, fault, remote } = setup;
         let store = settings_file.map(FileStore::open);
         let stored = store.as_ref().map(|store| store as &dyn eframe::Storage);
 
@@ -933,8 +942,9 @@ impl<'a> Running<'a> {
         let mut fresh = self.state.take_egui_input(&self.window);
         fresh.viewports = std::iter::once((ViewportId::ROOT, self.info.clone())).collect();
         fresh.time = Some(self.beginning.elapsed().as_secs_f64());
-        // The app's frame cap and diagnostics, as on eframe's path, on the new input alone: the
-        // kept input went through the hook in the pass that kept it.
+        // The app's diagnostics and input hook, as on eframe's path, on the new input alone: the
+        // kept input went through the hook in the pass that kept it. Frame pacing itself is owned
+        // by this loop so `raw_input_hook` never sleeps on the UI thread.
         let (app, ctx) = (&mut self.app, &self.ctx);
         pass_input(std::mem::take(&mut self.pending_input), fresh, |input| app.raw_input_hook(ctx, input))
     }

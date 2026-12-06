@@ -130,6 +130,15 @@ fn only_reduced_effects_wait_for_the_cap() {
     assert_eq!(off.max_fps(), None);
     assert_eq!(off.frame_wait(t0, size), None);
     assert_eq!(off.frame_wait(soon, size), None, "a GPU, or reduced effects off, never waits");
+
+    // The CPU painter paces frames in its own event loop, so `frame_wait` never sleeps in
+    // `raw_input_hook`, while `max_fps` still reports the configured cap.
+    let mut cpu = Effects::default();
+    cpu.use_cpu_painter();
+    cpu.frame_cap = FrameCap::per_second(DEFAULT_MAX_FPS);
+    assert_eq!(cpu.max_fps(), Some(30));
+    assert_eq!(cpu.frame_wait(t0, size), None);
+    assert_eq!(cpu.frame_wait(soon, size), None, "the CPU painter paces frames in its own loop");
 }
 
 #[test]

@@ -242,7 +242,7 @@ fn main() -> eframe::Result {
     let reduced_effects = reduced_effects_choice(std::env::var("PDFCRAFT_REDUCED_EFFECTS").ok().as_deref());
     // Fixed before the adapter is known, so it follows the adapter the last start drew on.
     let dithering = reduced_effects.dithering_at_start(saved_settings().is_some_and(|s| effects::saved(&s)));
-    let max_fps = max_fps_choice(std::env::var("PDFCRAFT_MAX_FPS").ok().as_deref());
+    let max_fps = max_fps_override(std::env::var("PDFCRAFT_MAX_FPS").ok().as_deref());
     if let Some(warning) = scroll_fps_warning(std::env::var("PDFCRAFT_SCROLL_FPS").ok().as_deref()) {
         log::warn!("{warning}");
     }
@@ -260,6 +260,7 @@ fn main() -> eframe::Result {
         reduced_effects,
         dithering,
         max_fps,
+        remote: machine.shown_remotely(),
         render_threads,
         zoom_stretch,
         diagnostics: diagnostics.then_some(process_started),
@@ -458,8 +459,9 @@ fn run_in_software(
         viewport,
         settings_file: persistence_path,
         clipboard_shortcuts,
-        // A session shown elsewhere than on the machine's own screen is paced as a remote one.
-        frame_interval: soft::pacing::frame_interval(machine.shown_remotely()),
+        // Explicit PDFCRAFT_MAX_FPS wins; otherwise remote sessions pace at ~30 fps and local at 60 fps.
+        frame_interval: soft::pacing::frame_interval(machine.shown_remotely(), launch.max_fps),
+        max_fps: launch.max_fps,
         app_creator: app_creator(launch.clone(), Rc::clone(&started), instance),
         window_created: set_taskbar_icon,
         fault: soft::fault::Fault::from_process(),
@@ -514,16 +516,34 @@ fn reduced_effects_choice(value: Option<&str>) -> effects::ReducedEffects {
     choice
 }
 
-/// `PDFCRAFT_MAX_FPS`: frames a second while effects are reduced (`0`: no cap); otherwise
-/// [`effects::DEFAULT_MAX_FPS`]. Anything else is reported and gets the default.
-fn max_fps_choice(value: Option<&str>) -> u32 {
+/// `PDFCRAFT_MAX_FPS`: explicit frames-a-second override (`0`: no cap), or `None` when unset or
+/// invalid (invalid non-empty values are logged).
+fn max_fps_override(value: Option<&str>) -> Option<u32> {
     match (effects::max_fps_from_env(value), value) {
-        (Some(fps), _) => fps,
+        (Some(fps), _) => Some(fps),
         (None, Some(v)) if !v.trim().is_empty() => {
             log::warn!("PDFCRAFT_MAX_FPS={v:?} is not 0 to {}; using {}", effects::MAX_FPS_LIMIT, effects::DEFAULT_MAX_FPS);
-            effects::DEFAULT_MAX_FPS
+            None
         }
-        _ => effects::DEFAULT_MAX_FPS,
+        _ => None,
+    }
+}
+
+/// `PDFCRAFT_MAX_FPS` resolved to a concrete rate for wgpu/OpenGL: the explicit override, or
+/// [`effects::DEFAULT_MAX_FPS`] when unset or invalid.
+#[cfg_attr(not(test), expect(dead_code, reason = "used by tests; desktop launch uses max_fps_override directly"))]
+fn max_fps_choice(value: Option<&str>) -> u32 {
+    max_fps_override(value).unwrap_or(effects::DEFAULT_MAX_FPS)
+}
+
+/// Effective frame cap reported for the startup renderer: explicit `PDFCRAFT_MAX_FPS` wins; on the
+/// CPU painter without an override, a local session runs at 60 fps and a remote session at
+/// [`effects::DEFAULT_MAX_FPS`]; wgpu/OpenGL uses [`effects::DEFAULT_MAX_FPS`].
+fn effective_max_fps(cpu_painter: bool, remote: bool, max_fps: Option<u32>) -> u32 {
+    match max_fps {
+        Some(fps) => fps,
+        None if cpu_painter && !remote => 60,
+        None => effects::DEFAULT_MAX_FPS,
     }
 }
 
@@ -673,8 +693,11 @@ struct Launch {
     diagnostics: Option<std::time::Instant>,
     /// Whether egui dithers ([`effects::ReducedEffects::dithering_at_start`]).
     dithering: bool,
-    /// `PDFCRAFT_MAX_FPS`: the frame cap while effects are reduced.
-    max_fps: u32,
+    /// `PDFCRAFT_MAX_FPS`: explicit frame cap override (`Some(0)` for uncapped), or `None` for the
+    /// default rate.
+    max_fps: Option<u32>,
+    /// Whether the session was remote at launch (`Machine::shown_remotely`).
+    remote: bool,
     /// The diagnostics line saying why the CPU painter draws ([`software_renderer_line`]), or
     /// `None` when it doesn't ([`draws_in_software`]).
     software: Option<String>,
@@ -740,6 +763,7 @@ fn app_creator<'a>(
         reduced_effects,
         dithering,
         max_fps,
+        remote,
         render_threads,
         zoom_stretch,
         diagnostics,
@@ -755,7 +779,7 @@ fn app_creator<'a>(
         app.units = pdfcraft_ui_egui::units::Unit::system();
         // `--reduced_effects` (an option, applied below) overrides the environment.
         app.effects.mode = reduced_effects;
-        app.effects.frame_cap = frame_cap(max_fps);
+        app.effects.frame_cap = frame_cap(effective_max_fps(software.is_some(), remote, max_fps));
         app.effects.render_threads = render_threads;
         app.effects.zoom_stretch = zoom_stretch;
         if let Some(process_started) = diagnostics {

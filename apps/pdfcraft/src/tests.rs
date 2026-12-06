@@ -372,6 +372,15 @@ fn a_desktop_start_caps_frames_only_while_effects_are_reduced() {
     assert_eq!(super::max_fps_choice(Some("20")), 20);
     assert_eq!(super::max_fps_choice(Some("0")), 0);
     assert_eq!(super::max_fps_choice(Some("fast")), effects::DEFAULT_MAX_FPS);
+    assert_eq!(super::max_fps_override(None), None);
+    assert_eq!(super::max_fps_override(Some("0")), Some(0));
+    assert_eq!(super::max_fps_override(Some("20")), Some(20));
+    assert_eq!(super::max_fps_override(Some("fast")), None);
+    assert_eq!(super::effective_max_fps(true, true, None), effects::DEFAULT_MAX_FPS);
+    assert_eq!(super::effective_max_fps(true, false, None), 60);
+    assert_eq!(super::effective_max_fps(true, true, Some(0)), 0);
+    assert_eq!(super::effective_max_fps(true, false, Some(24)), 24);
+    assert_eq!(super::effective_max_fps(false, false, None), effects::DEFAULT_MAX_FPS);
     let mut app = super::PdfCraftApp::new();
     app.effects.frame_cap = FrameCap::per_second(super::max_fps_choice(None));
     super::adapter_found(&mut app, eframe::wgpu::DeviceType::Cpu);

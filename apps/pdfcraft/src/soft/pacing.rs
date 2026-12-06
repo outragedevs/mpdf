@@ -11,12 +11,22 @@ pub(crate) const HIDDEN_INTERVAL: Duration = Duration::from_millis(100);
 /// logic runs without it, and the next request asks again.
 pub(crate) const MISSED_REDRAW: Duration = Duration::from_millis(250);
 
-/// The least time from one frame to the next: nothing waits for a display here. In a Remote
+/// Frames a second when `PDFCRAFT_MAX_FPS` is unset in a local session.
+pub(crate) const LOCAL_MAX_FPS: u32 = 60;
+
+/// The least time from one frame to the next: nothing waits for a display here. When `max_fps` is
+/// set (`PDFCRAFT_MAX_FPS`), `0` disables pacing and any other value (capped at
+/// [`pdfcraft_ui_egui::effects::MAX_FPS_LIMIT`]) sets the interval directly. Otherwise, in a Remote
 /// Desktop session at most one frame per 33 ms, as a session seldom shows more than thirty a
 /// second and every frame beyond what it shows is drawn, encoded and queued for nothing; sixty a
 /// second otherwise.
-pub(crate) fn frame_interval(remote: bool) -> Duration {
-    if remote { Duration::from_millis(33) } else { Duration::from_secs(1) / 60 }
+pub(crate) fn frame_interval(remote: bool, max_fps: Option<u32>) -> Duration {
+    match max_fps {
+        Some(0) => Duration::ZERO,
+        Some(fps) => Duration::from_secs(1) / fps.min(pdfcraft_ui_egui::effects::MAX_FPS_LIMIT),
+        None if remote => Duration::from_millis(33),
+        None => Duration::from_secs(1) / LOCAL_MAX_FPS,
+    }
 }
 
 /// When the loop wakes next: when the frame egui wants is due (`repaint`), unless the system still
@@ -76,8 +86,18 @@ mod tests {
     #[test]
     fn frames_are_paced_at_most_one_per_33_ms_in_a_remote_session() {
         let t = Instant::now();
-        assert_eq!(earliest_frame(t, frame_interval(true), None, false), t + Duration::from_millis(33));
-        assert_eq!(earliest_frame(t, frame_interval(false), None, false), t + Duration::from_secs(1) / 60);
+        assert_eq!(earliest_frame(t, frame_interval(true, None), None, false), t + Duration::from_millis(33));
+        assert_eq!(earliest_frame(t, frame_interval(false, None), None, false), t + Duration::from_secs(1) / 60);
+    }
+
+    #[test]
+    fn max_fps_override_controls_the_frame_interval() {
+        let t = Instant::now();
+        assert_eq!(frame_interval(true, Some(0)), Duration::ZERO);
+        assert_eq!(earliest_frame(t, frame_interval(true, Some(0)), None, false), t);
+        assert_eq!(frame_interval(true, Some(20)), Duration::from_millis(50));
+        assert_eq!(frame_interval(false, Some(20)), Duration::from_millis(50));
+        assert_eq!(frame_interval(true, Some(10_000)), Duration::from_secs(1) / pdfcraft_ui_egui::effects::MAX_FPS_LIMIT);
     }
 
     #[test]

@@ -263,8 +263,13 @@ impl Effects {
     }
 
     /// How long to wait before this frame: only while effects are reduced and a cap is installed.
-    /// Records the frame, so call it once a frame, then wait.
+    /// Records the frame, so call it once a frame, then wait. Returns `None` on the CPU painter,
+    /// whose own event loop paces frames via `ControlFlow::WaitUntil` without blocking Windows
+    /// message dispatch.
     pub(crate) fn frame_wait(&mut self, now: Instant, size: egui::Vec2) -> Option<Duration> {
+        if self.cpu_painter {
+            return None;
+        }
         let reduced = self.reduced();
         let cap = self.frame_cap.as_mut()?;
         let wait = if reduced { cap.wait(now, size) } else { None };
