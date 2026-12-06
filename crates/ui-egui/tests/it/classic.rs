@@ -611,3 +611,15 @@ fn full_screen_ends_preparing_a_form_with_the_pane_collapsed() {
     h.run_steps(2);
     assert!(!h.state().is_preparing(), "fields are filled in, not edited, in full screen");
 }
+
+#[test]
+fn a_document_opened_over_werkzeuge_keeps_organize_pages_open() {
+    let mut h = harness("classic", |app| app.set_option("tool", "organize").unwrap());
+    h.get_by_role_and_label(Role::Tab, "Tools").click();
+    h.run_steps(3);
+    h.state_mut().open_bytes("second.pdf", None, pages(2)).unwrap();
+    h.run_steps(3);
+    let s = h.state();
+    assert!(s.views.last().unwrap().organize, "the new document opens in the page grid");
+    assert_eq!(s.left, pdfcraft_ui_egui::LeftPanel::Tool("organize"), "the tool stays open");
+}
