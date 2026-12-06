@@ -113,7 +113,7 @@ fn too_many_images() -> EditError {
 }
 
 fn page_of(doc: &Document, page: usize) -> Result<pdfcraft_model::Page, EditError> {
-    pdfcraft_model::pages(doc).into_iter().nth(page).ok_or(EditError::NoSuchPage(page))
+    pdfcraft_model::page_at(doc, page).ok_or(EditError::NoSuchPage(page))
 }
 
 fn xobjects(doc: &Document, page: &Dict) -> Dict {
@@ -283,11 +283,45 @@ impl ImageState {
     }
 }
 
+/// Cheap inspection of `page` without decompressing its content streams: returns
+/// `(xobject_count, raw_contents_bytes)`, or `None` if `page` does not exist.
+/// When a page's `/Contents` array has more than 256 streams, `raw_contents_bytes` saturates to
+/// `usize::MAX` so callers treat it as heavy without scanning the full array.
+pub fn page_picture_hint(doc: &Document, page: usize) -> Option<(usize, usize)> {
+    const MAX_INSPECTED_STREAMS: usize = 256;
+    let p = page_of(doc, page).ok()?;
+    let xo = xobjects(doc, &p.dict);
+    let xobject_count = xo.len();
+    if xobject_count == 0 {
+        return Some((0, 0));
+    }
+    let mut raw_bytes = 0_usize;
+    if let Some(contents) = p.dict.get(b"Contents") {
+        let resolved = doc.resolve(contents);
+        match &*resolved {
+            Object::Stream(s) => raw_bytes = s.raw.len(),
+            Object::Array(arr) if arr.len() > MAX_INSPECTED_STREAMS => raw_bytes = usize::MAX,
+            Object::Array(arr) => {
+                for item in arr {
+                    if let Object::Stream(s) = &*doc.resolve(item) {
+                        raw_bytes = raw_bytes.saturating_add(s.raw.len());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Some((xobject_count, raw_bytes))
+}
+
 /// The images and Form artwork page `page` (0-based) draws, in drawing order.
 /// Forms stay intact: no traversal or rewriting of their internal objects is needed.
 pub fn page_images(doc: &Document, page: usize) -> Result<Vec<PageImage>, EditError> {
     let p = page_of(doc, page)?;
     let xo = xobjects(doc, &p.dict);
+    if xo.is_empty() {
+        return Ok(Vec::new());
+    }
     let mut out = Vec::new();
     // The streams are one stream in pieces, so the graphics state and operators carry over.
     let mut state = ImageState::new(Matrix::IDENTITY, p.crop(doc), Vec::new());

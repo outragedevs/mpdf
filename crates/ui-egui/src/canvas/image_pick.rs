@@ -78,37 +78,60 @@ pub(crate) fn page_input(
 /// Page and document generation.
 type PictureKey = (usize, u64);
 
-/// The pictures of the page last asked about, found on their own thread: the search reads every
-/// drawing operator on the page, seconds on a dense one. A small file answers on the spot, so its
-/// menu and selection don't flicker.
+/// Recently inspected pages' pictures, found off the UI thread for dense pages: the search reads
+/// every drawing operator on a page, which can stall the window on dense vector or CAD streams
+/// even inside small compressed PDFs. Pages with no XObjects answer in O(1) without decompressing
+/// content streams, and tiny pages answer inline without cloning the COS document so menus and
+/// clicks don't flicker.
 ///
-/// One search at a time: a page left while it is read is read to the end before the next one
+/// One background search at a time: a page left while it is read finishes before the next one
 /// starts (the read can't be stopped part-way).
 #[derive(Default)]
 pub(crate) struct PagePictures {
-    /// The pictures of the key's page.
-    ready: Option<(PictureKey, Vec<pdfcraft_engine::PagePicture>)>,
+    /// Cached pictures of recently inspected pages (most recently used at the back).
+    cache: std::collections::VecDeque<(PictureKey, Vec<pdfcraft_engine::PagePicture>)>,
     /// The search under way. One at a time: each is a full read of a page.
     job: Option<(PictureKey, std::sync::mpsc::Receiver<Vec<pdfcraft_engine::PagePicture>>)>,
 }
 
 impl PagePictures {
-    /// A file smaller than this has its pictures read on the spot.
-    const SMALL_FILE: usize = 8 * 1024 * 1024;
+    /// Maximum pages retained per tab for the current edit generation.
+    const CACHE_CAP: usize = 16;
 
     /// The pictures on `page`, or `None` while they are being found (a repaint follows the answer).
     pub(crate) fn get(&mut self, ctx: &egui::Context, doc: &pdfcraft_engine::Document, page: usize) -> Option<&[pdfcraft_engine::PagePicture]> {
         let key = (page, doc.edit_generation());
         self.poll();
-        if self.job.is_none() && !self.ready.as_ref().is_some_and(|(k, _)| *k == key) {
-            match doc.page_pictures_job(page) {
-                Some(work) if doc.bytes.len() < Self::SMALL_FILE => self.ready = Some((key, work())),
-                Some(work) => self.start(ctx, key, work),
-                None => self.ready = Some((key, Vec::new())),
+        // Drop entries from older document edits once a newer generation is observed.
+        self.cache.retain(|(k, _)| k.1 == key.1);
+        if let Some(pos) = self.cache.iter().position(|(k, _)| *k == key) {
+            if pos + 1 < self.cache.len()
+                && let Some(entry) = self.cache.remove(pos)
+            {
+                self.cache.push_back(entry);
+            }
+            return self.cache.back().map(|(_, pictures)| pictures.as_slice());
+        }
+        if self.job.is_none() {
+            match doc.page_pictures_plan(page) {
+                pdfcraft_engine::PagePicturesPlan::Ready(pictures) => self.insert(key, pictures),
+                pdfcraft_engine::PagePicturesPlan::Background(work) => self.start(ctx, key, work),
             }
             self.poll();
         }
-        self.ready.as_ref().filter(|(k, _)| *k == key).map(|(_, pictures)| pictures.as_slice())
+        self.cache.iter().find(|(k, _)| *k == key).map(|(_, pictures)| pictures.as_slice())
+    }
+
+    fn insert(&mut self, key: PictureKey, pictures: Vec<pdfcraft_engine::PagePicture>) {
+        // Ignore a late result from an older edit generation so it never evicts newer entries.
+        if self.cache.back().is_some_and(|(k, _)| k.1 > key.1) {
+            return;
+        }
+        self.cache.retain(|(k, _)| k.1 == key.1 && *k != key);
+        self.cache.push_back((key, pictures));
+        while self.cache.len() > Self::CACHE_CAP {
+            self.cache.pop_front();
+        }
     }
 
     fn start(&mut self, ctx: &egui::Context, key: PictureKey, work: impl FnOnce() -> Vec<pdfcraft_engine::PagePicture> + Send + 'static) {
@@ -122,7 +145,7 @@ impl PagePictures {
         if let Err(e) = std::thread::Builder::new().name("page-pictures".into()).spawn(run) {
             log::warn!("page pictures thread: {e}");
             self.job = None;
-            self.ready = Some((key, Vec::new()));
+            self.insert(key, Vec::new());
         }
     }
 
@@ -137,8 +160,9 @@ impl PagePictures {
             Err(TryRecvError::Disconnected) => Some(Vec::new()),
         };
         if let Some(pictures) = got {
-            self.ready = Some((*key, pictures));
+            let key = *key;
             self.job = None;
+            self.insert(key, pictures);
         }
     }
 }
@@ -178,11 +202,78 @@ mod picture_tests {
         for _ in 0..500 {
             std::thread::sleep(std::time::Duration::from_millis(10));
             pictures.poll();
-            if pictures.ready.is_some() {
+            if !pictures.cache.is_empty() {
                 break;
             }
         }
-        assert_eq!(pictures.ready, Some(((3, 1), Vec::new())));
+        assert_eq!(pictures.cache.back(), Some(&((3, 1), Vec::new())));
+    }
+
+    #[test]
+    fn dense_small_pdf_page_uses_background_while_imageless_page_answers_immediately() {
+        let stream = |dict: &str, data: &[u8]| {
+            let mut o = format!("<< {dict} /Length {} >>\nstream\n", data.len()).into_bytes();
+            o.extend_from_slice(data);
+            o.extend_from_slice(b"\nendstream");
+            o
+        };
+        // > 8 KiB content stream (~12 KiB of vector moves/lines).
+        let dense_ops = "0 0 m 10 10 l S\n".repeat(800);
+        let mut dense_with_img = dense_ops.clone();
+        dense_with_img.push_str("q 50 0 0 50 10 10 cm /Im1 Do Q\n");
+        let objs: Vec<Vec<u8>> = vec![
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 /MediaBox [0 0 200 300] >>".to_vec(),
+            // Page 0: dense vector stream, NO XObjects -> Ready(empty) immediately.
+            b"<< /Type /Page /Parent 2 0 R /Contents 5 0 R >>".to_vec(),
+            // Page 1: dense vector stream + 1 Image XObject -> Background thread.
+            b"<< /Type /Page /Parent 2 0 R /Contents 6 0 R /Resources << /XObject << /Im1 7 0 R >> >> >>".to_vec(),
+            stream("", dense_ops.as_bytes()),
+            stream("", dense_with_img.as_bytes()),
+            stream("/Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceRGB /BitsPerComponent 8", &[255, 0, 0]),
+        ];
+        let mut pdf = b"%PDF-1.7\n".to_vec();
+        let mut offsets = Vec::new();
+        for (i, o) in objs.iter().enumerate() {
+            offsets.push(pdf.len());
+            pdf.extend_from_slice(format!("{} 0 obj\n", i + 1).as_bytes());
+            pdf.extend_from_slice(o);
+            pdf.extend_from_slice(b"\nendobj\n");
+        }
+        let xref = pdf.len();
+        pdf.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes());
+        for o in offsets {
+            pdf.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+        }
+        pdf.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objs.len() + 1).as_bytes());
+        assert!(pdf.len() < 512 * 1024, "small compressed/uncompressed PDF under 512 KiB");
+
+        let mut session = pdfcraft_engine::Session::new();
+        let id = session.open_new("dense.pdf", std::sync::Arc::new(pdf)).unwrap();
+        let doc = session.get(id).unwrap();
+        assert!(
+            matches!(doc.page_pictures_plan(0), pdfcraft_engine::PagePicturesPlan::Ready(ref v) if v.is_empty()),
+            "dense page with no XObjects must answer Ready(empty) without scanning"
+        );
+        let work = match doc.page_pictures_plan(1) {
+            pdfcraft_engine::PagePicturesPlan::Background(work) => work,
+            pdfcraft_engine::PagePicturesPlan::Ready(_) => panic!("dense page with XObjects must run off the UI thread"),
+        };
+        assert_eq!(work().len(), 1, "background job finds the page's picture");
+    }
+
+    #[test]
+    fn cache_keeps_recent_pages_and_ignores_stale_generation_results() {
+        let mut pictures = PagePictures::default();
+        for page in 0..(PagePictures::CACHE_CAP + 4) {
+            pictures.insert((page, 2), Vec::new());
+        }
+        assert_eq!(pictures.cache.len(), PagePictures::CACHE_CAP);
+        assert!(pictures.cache.iter().all(|((p, g), _)| *g == 2 && *p >= 4));
+        // A late result from an earlier edit generation must not wipe newer generation entries.
+        pictures.insert((0, 1), Vec::new());
+        assert_eq!(pictures.cache.len(), PagePictures::CACHE_CAP);
+        assert!(pictures.cache.iter().all(|((_, g), _)| *g == 2));
     }
 
     /// Escape takes back a click whose picture isn't known yet: it isn't selected when it is.
@@ -254,7 +345,7 @@ mod picture_tests {
         let generation = h.state().session.get(id).expect("the document").edit_generation();
         let (send, answer) = std::sync::mpsc::channel();
         let view = &mut h.state_mut().views[0];
-        view.pictures = PagePictures { ready: None, job: Some(((0, generation), answer)) };
+        view.pictures = PagePictures { cache: std::collections::VecDeque::new(), job: Some(((0, generation), answer)) };
         view.pending_pick = Some((0, [150.0, 150.0], generation));
         send
     }

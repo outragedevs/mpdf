@@ -16,6 +16,27 @@ const MAX_FORM_DEPTH: usize = 12;
 /// A picture on a page, with its index in [`Document::page_images`].
 pub type PagePicture = (usize, pdfcraft_edit::PageImage);
 
+/// How the UI should obtain a page's pictures without stalling the window thread.
+pub enum PagePicturesPlan {
+    /// Already known at negligible cost (no XObjects on the page, or a tiny page scanned inline
+    /// without cloning the COS document).
+    Ready(Vec<PagePicture>),
+    /// Heavy page whose content streams should be walked on a background thread.
+    Background(Box<dyn FnOnce() -> Vec<PagePicture> + Send>),
+}
+
+/// Raw `/Contents` byte threshold above which [`Document::page_pictures_plan`] moves the operator
+/// walk off the UI thread. Even inside a small compressed PDF, >8 KiB of FlateDecode content can
+/// expand to tens of thousands of drawing operators.
+const INLINE_CONTENT_BYTES: usize = 8 * 1024;
+/// Maximum XObjects in `/Resources /XObject` for inline scanning.
+const INLINE_XOBJECTS: usize = 8;
+/// Maximum overall file size for inline inspection and scanning on the UI thread.
+const INLINE_FILE_BYTES: usize = 512 * 1024;
+/// Maximum 0-based page index for inline page-tree inspection on the UI thread: `page_at` walks
+/// the `/Pages` tree linearly up to `page`, so deeper pages always inspect off the UI thread.
+const INLINE_MAX_PAGE: usize = 64;
+
 /// The topmost of `pictures` under user-space point `at` (`[x, y]`). `pictures` is bottom first,
 /// as [`Document::page_pictures_job`] lists them, so the last one that holds `at` wins.
 pub fn picture_at(pictures: &[PagePicture], at: [f64; 2]) -> Option<&PagePicture> {
@@ -63,6 +84,32 @@ impl Document {
     pub fn page_pictures_job(&self, page: usize) -> Option<impl FnOnce() -> Vec<PagePicture> + Send + 'static> {
         let cos = self.editor.as_ref()?.cos.clone();
         Some(move || crate::guard(|| pictures(&cos, page)).unwrap_or_default())
+    }
+
+    /// Returns the pictures on `page` immediately when the file and page index are small enough
+    /// to inspect on the UI thread without stalling (and the page has no XObjects or tiny content
+    /// streams, avoiding cloning the COS document), or returns a background closure for large
+    /// files, deep page indexes, and dense pages so clicks never stall the UI thread.
+    pub fn page_pictures_plan(&self, page: usize) -> PagePicturesPlan {
+        let Some(editor) = self.editor.as_ref() else {
+            return PagePicturesPlan::Ready(Vec::new());
+        };
+        if page >= self.info.pages.len() {
+            return PagePicturesPlan::Ready(Vec::new());
+        }
+        if self.bytes.len() < INLINE_FILE_BYTES && page < INLINE_MAX_PAGE {
+            let Some((xobjects, raw_bytes)) = pdfcraft_edit::page_picture_hint(&editor.cos, page) else {
+                return PagePicturesPlan::Ready(Vec::new());
+            };
+            if xobjects == 0 {
+                return PagePicturesPlan::Ready(Vec::new());
+            }
+            if xobjects <= INLINE_XOBJECTS && raw_bytes <= INLINE_CONTENT_BYTES {
+                return PagePicturesPlan::Ready(crate::guard(|| pictures(&editor.cos, page)).unwrap_or_default());
+            }
+        }
+        let cos = editor.cos.clone();
+        PagePicturesPlan::Background(Box::new(move || crate::guard(|| pictures(&cos, page)).unwrap_or_default()))
     }
 
     /// Copy Image in Original Format: picture `index` on `page` as a file (extension, bytes):
