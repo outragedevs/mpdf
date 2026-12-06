@@ -350,10 +350,14 @@ pub(crate) fn next_wake(frame: Option<Instant>, recheck: Option<Instant>) -> Opt
     }
 }
 
-/// The least time between frames: as it was (`current`) unless the session turned remote or
-/// local (`changed`), and then the interval for the session as read.
-pub(crate) fn paced_interval(current: Duration, changed: Option<bool>) -> Duration {
-    changed.map_or(current, frame_interval)
+/// The least time between frames: as it was (`current`) when an explicit `max_fps` override is
+/// set or the session did not change (`changed` is `None`), and otherwise the interval for the
+/// session as read.
+pub(crate) fn paced_interval(current: Duration, changed: Option<bool>, max_fps: Option<u32>) -> Duration {
+    if max_fps.is_some() {
+        return current;
+    }
+    changed.map_or(current, |remote| frame_interval(remote, None))
 }
 
 #[cfg(test)]
@@ -656,9 +660,12 @@ mod tests {
 
     #[test]
     fn frames_are_paced_for_the_session_as_read() {
-        let start = super::super::pacing::frame_interval(true);
-        assert_eq!(paced_interval(start, None), start, "no change, no new pace");
-        assert_eq!(paced_interval(start, Some(false)), super::super::pacing::frame_interval(false));
-        assert_eq!(paced_interval(Duration::from_millis(7), Some(true)), super::super::pacing::frame_interval(true));
+        let start = super::super::pacing::frame_interval(true, None);
+        assert_eq!(paced_interval(start, None, None), start, "no change, no new pace");
+        assert_eq!(paced_interval(start, Some(false), None), super::super::pacing::frame_interval(false, None));
+        assert_eq!(paced_interval(Duration::from_millis(7), Some(true), None), super::super::pacing::frame_interval(true, None));
+        let explicit = super::super::pacing::frame_interval(true, Some(20));
+        assert_eq!(paced_interval(explicit, Some(false), Some(20)), explicit, "explicit PDFCRAFT_MAX_FPS stays across session changes");
+        assert_eq!(paced_interval(Duration::ZERO, Some(true), Some(0)), Duration::ZERO, "PDFCRAFT_MAX_FPS=0 stays uncapped");
     }
 }
