@@ -204,6 +204,18 @@ fn display_config(config: &pdfcraft_render::RenderConfig) -> pdfcraft_render::Re
     config.clone()
 }
 
+/// Apply `doc.config` to `doc.renderer` in place, keeping workers, the parsed `Pdf` and caches
+/// alive unless every worker was retired by the watchdog (in which case a fresh pool restores
+/// rendering).
+pub(crate) fn apply_renderer_config(doc: &mut Document) {
+    let config = display_config(&doc.config);
+    if doc.renderer.is_exhausted() {
+        doc.renderer = pdfcraft_render::RenderPool::new(doc.display.clone(), render_threads(), config);
+    } else {
+        doc.renderer.set_config(config);
+    }
+}
+
 /// How long a custom stamp's text line may be, in characters (#1741).
 pub const MAX_STAMP_LINE: usize = 200;
 

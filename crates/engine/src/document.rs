@@ -79,9 +79,10 @@ pub struct Document {
     /// A content-only refresh keeps `info` from before the edit; an edit may have added or
     /// embedded fonts, so the font list is read again on demand ([`Session::refresh_fonts`]).
     pub(crate) fonts_stale: bool,
-    /// A form-scoped refresh updates only field values in `info.fields`, leaving widget geometry,
-    /// tooltips and action flags from before the edit until a full inspection refreshes them.
-    pub(crate) info_fields_stale: bool,
+    /// A scoped refresh left derived `DocInfo` fields (e.g. `info.fields` widget geometry/actions
+    /// after `Scope::Form` or `info.links` `/Annots` indexes after `Scope::Comments`) out of sync
+    /// with the COS graph until a full inspection refreshes them.
+    pub(crate) info_stale: bool,
     /// XFA forms: what was approximated, rewritten or could not be written to the XFA data
     /// (also in `info.warnings`, kept there when the document is re-read).
     pub xfa_warnings: Vec<String>,

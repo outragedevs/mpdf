@@ -1,6 +1,6 @@
 use super::{
     Arc, BookmarkPage, BookmarkRow, DocId, Document, EditError, LayerOp, OpenError, ReadingColors, RenderConfig, Session, SummarySort,
-    apply_layer_state, comment_summary, display_config, local_utc_offset, outline_rows, parse_ymd, use_layer_choices,
+    apply_layer_state, comment_summary, local_utc_offset, outline_rows, parse_ymd, use_layer_choices,
 };
 
 impl Session {
@@ -314,7 +314,7 @@ impl Session {
             return false;
         }
         doc.config.hide_comments = hide;
-        doc.renderer.set_config(display_config(&doc.config));
+        crate::apply_renderer_config(doc);
         doc.generation += 1;
         true
     }
@@ -327,7 +327,7 @@ impl Session {
             return false;
         }
         doc.config.reading_colors = colors;
-        doc.renderer.set_config(display_config(&doc.config));
+        crate::apply_renderer_config(doc);
         doc.generation += 1;
         true
     }

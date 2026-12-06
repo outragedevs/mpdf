@@ -147,7 +147,7 @@ impl Session {
             let appended_to = |base: &[u8]| bytes.starts_with(base) && bytes.len() > base.len();
             let unchanged = !editor.cos.is_modified() && **editor.cos.bytes() == *bytes;
             let preserves_objects = unchanged || appended_to(&editor.saved) || appended_to(editor.cos.bytes());
-            if unchanged && typed.is_empty() && !doc.info_fields_stale && doc.bytes.as_ref() == bytes.as_ref() {
+            if unchanged && typed.is_empty() && !doc.info_stale && doc.bytes.as_ref() == bytes.as_ref() {
                 doc.numbering.kept(&editor.cos);
                 doc.numbering.saved();
                 // Retain `editor.cos`'s canonical buffer Arc so `Arc::ptr_eq` checks in
@@ -166,7 +166,7 @@ impl Session {
                 let clean_incremental = from_save_bytes
                     && preserves_objects
                     && typed.is_empty()
-                    && !doc.info_fields_stale
+                    && !doc.info_stale
                     && !was_reconstructed
                     && !encryption_changed
                     && doc.signatures.is_empty()
@@ -315,7 +315,7 @@ impl Session {
         {
             doc.config.reading_colors = old.config.reading_colors;
             doc.config.hide_comments = old.config.hide_comments;
-            doc.renderer.set_config(display_config(&doc.config));
+            crate::apply_renderer_config(&mut doc);
         }
         // Caches keyed by the edit generation (edit lines, images, measurements) must see a new
         // one; there is nothing new to autosave.

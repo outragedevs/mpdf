@@ -668,9 +668,12 @@ impl Session {
                 doc.info.annotations = comment_list(&editor.cos);
                 // Link indexes are positions in /Annots, so comment insertion/deletion can move them.
                 doc.links = OnceLock::new();
+                if !doc.info.links.is_empty() {
+                    doc.info_stale = true;
+                }
             }
             Scope::Form => {
-                doc.info_fields_stale = true;
+                doc.info_stale = true;
                 // PERF: keystroke path, index once. A linear find per field is O(F^2);
                 // forms reach 10k fields.
                 let mut by_name = std::collections::HashMap::with_capacity(form.len());
@@ -856,7 +859,7 @@ impl Session {
         doc.info = info;
         doc.config.print_layers = print_preview_layers(Some(&editor.cos), &doc.info.layers);
         doc.fonts_stale = false;
-        doc.info_fields_stale = false;
+        doc.info_stale = false;
         let mut form = pdfcraft_forms::fields(&editor.cos);
         xfa::mark_script_buttons(&editor.cos, &mut form);
         doc.form = Arc::new(form);

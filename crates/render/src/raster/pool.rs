@@ -449,6 +449,10 @@ impl RenderPool {
     /// keeping existing worker threads, the parsed `Pdf` and per-worker image/font caches alive.
     /// In-flight and buffered results rendered under the old configuration are invalidated and
     /// still-desired requests are automatically retried under the new settings.
+    ///
+    /// Does not spawn new workers past the pool's watchdog replacement budget; callers that want
+    /// a configuration change to recover an exhausted pool should check [`Self::is_exhausted`] and
+    /// construct a fresh pool.
     pub fn set_config(&self, config: RenderConfig) {
         {
             let mut state = lock(&self.shared.config);
@@ -478,6 +482,20 @@ impl RenderPool {
             r.set_config(config);
         }
         self.wake_workers();
+    }
+
+    /// Whether every worker thread has been retired by the watchdog with no remaining replacement
+    /// capacity (so further requests would fail until a fresh pool is created).
+    pub fn is_exhausted(&self) -> bool {
+        if self.is_inline() {
+            return false;
+        }
+        let ps = lock(&self.park_state);
+        if ps.parked || ps.deferred_threads > 0 {
+            return false;
+        }
+        let workers = lock(&self._workers).len();
+        workers > 0 && *lock(&self.retired_workers) >= workers
     }
 
     /// Whether this pool's workers are currently parked to save OS threads and parser/image caches.
