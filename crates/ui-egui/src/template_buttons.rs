@@ -112,6 +112,11 @@ pub(crate) fn buttons(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
                             picked = Some(name.to_string());
                         }
                     }
+                    // Closed by hand: a click that reaches the list as one quick press and release
+                    // left it open.
+                    if picked.is_some() {
+                        ui.close();
+                    }
                     picked
                 })
                 .and_then(|r| r.inner);

@@ -104,3 +104,43 @@ fn a_stamp_goes_under_the_text_in_two_clicks_and_is_selected() {
     let s = h.state();
     assert!(s.session.get(s.views[0].id).unwrap().added().is_empty());
 }
+
+/// A stamp just placed is dragged straight away, like any picture added behind the text.
+#[test]
+fn a_placed_stamp_drags_at_once() {
+    let mut h = harness(Some(synthetic()));
+    h.get_by_label(STAMP_TIP).click();
+    h.run_steps(2);
+    h.get_by_label("Anna Muster").click();
+    h.run_steps(4);
+    crate::support::settle(&mut h);
+    let rect = |h: &Harness<'static, PdfCraftApp>| {
+        let s = h.state();
+        s.session.get(s.views[0].id).unwrap().added()[0].content.rect()
+    };
+    let before = rect(&h);
+    let (screen, page_w) = {
+        let s = h.state();
+        let ph = s.session.get(s.views[0].id).unwrap().info.pages[0].height;
+        let pw = s.session.get(s.views[0].id).unwrap().info.pages[0].width;
+        let page = s.views[0].page_screen_rect(0).expect("on screen");
+        let k = page.width() / pw;
+        let p = |x: f64, y: f64| page.min + egui::vec2(x as f32 * k, (ph - y as f32) * k);
+        (egui::Rect::from_two_pos(p(before[0], before[1]), p(before[2], before[3])), pw)
+    };
+    let grab = screen.center();
+    let to = grab + egui::vec2(-60.0, 40.0);
+    h.hover_at(grab);
+    h.run_steps(1);
+    h.drag_at(grab);
+    h.run_steps(1);
+    for k in 1..=6 {
+        h.hover_at(grab + (to - grab) * (k as f32 / 6.0));
+        h.run_steps(1);
+    }
+    h.drop_at(to);
+    h.run_steps(3);
+    let after = rect(&h);
+    assert!(after[0] < before[0] - 5.0 && after[1] < before[1] - 5.0, "moved left and down: {before:?} -> {after:?} on a {page_w} pt page");
+    assert!(((after[2] - after[0]) - (before[2] - before[0])).abs() < 0.01, "same size");
+}
