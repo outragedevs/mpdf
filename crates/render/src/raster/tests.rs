@@ -39,17 +39,16 @@ fn shared_parser_is_lazy_and_initializes_once_under_contention() {
             let (parser, loads, barrier) = (parser.clone(), loads.clone(), barrier.clone());
             std::thread::spawn(move || {
                 barrier.wait();
-                parser
-                    .acquire(
-                        || {
-                            loads.fetch_add(1, Ordering::Relaxed);
-                            Pdf::new(ONE_PAGE.to_vec()).ok()
-                        },
-                        || false,
-                    )
-                    .unwrap()
-                    .0
-                    .unwrap()
+                match parser.acquire(
+                    || {
+                        loads.fetch_add(1, Ordering::Relaxed);
+                        Pdf::new(ONE_PAGE.to_vec()).ok()
+                    },
+                    || false,
+                ) {
+                    AcquiredParser::Shared(Some(pdf), _) => pdf,
+                    _ => panic!("expected shared pdf"),
+                }
             })
         })
         .collect();
@@ -69,19 +68,16 @@ fn initializer_panic_publishes_one_failure_and_wakes_waiters() {
             let (parser, loads, barrier) = (parser.clone(), loads.clone(), barrier.clone());
             std::thread::spawn(move || {
                 barrier.wait();
-                assert!(
-                    parser
-                        .acquire(
-                            || {
-                                loads.fetch_add(1, Ordering::Relaxed);
-                                panic!("injected parser panic");
-                            },
-                            || false
-                        )
-                        .unwrap()
-                        .0
-                        .is_none()
-                );
+                assert!(matches!(
+                    parser.acquire(
+                        || {
+                            loads.fetch_add(1, Ordering::Relaxed);
+                            panic!("injected parser panic");
+                        },
+                        || false,
+                    ),
+                    AcquiredParser::Shared(None, _)
+                ));
             })
         })
         .collect();
@@ -89,7 +85,7 @@ fn initializer_panic_publishes_one_failure_and_wakes_waiters() {
         job.join().unwrap();
     }
     assert_eq!(loads.load(Ordering::Relaxed), 1);
-    assert!(parser.acquire(|| panic!("must not retry"), || false).unwrap().0.is_none());
+    assert!(matches!(parser.acquire(|| panic!("must not retry"), || false), AcquiredParser::Shared(None, _)));
 }
 
 /// The waits here only guard against a hang; they don't time anything. The initializer is
@@ -135,7 +131,7 @@ fn waiting_worker_can_cancel_before_initializer_returns() {
                     cancelled.load(Ordering::Acquire)
                 },
             );
-            done_tx.send(result.unwrap().0.is_none()).unwrap();
+            done_tx.send(matches!(result, AcquiredParser::Retry)).unwrap();
         })
     };
     let deadline = std::time::Instant::now() + HANG_GUARD;
@@ -147,7 +143,7 @@ fn waiting_worker_can_cancel_before_initializer_returns() {
     assert!(done_rx.recv_timeout(HANG_GUARD).expect("the waiter cancels while the initializer is held"));
     waiter.join().unwrap();
     release_tx.send(()).unwrap();
-    assert!(initializer.join().unwrap().unwrap().0.is_some());
+    assert!(matches!(initializer.join().unwrap(), AcquiredParser::Shared(Some(_), _)));
 }
 
 #[test]
