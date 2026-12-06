@@ -326,3 +326,26 @@ fn the_combine_files_tab_comes_back_from_the_werkzeuge_tab() {
     h.run_steps(3);
     assert!(!h.state().all_tools_full, "the Combine files tab shows again");
 }
+
+#[test]
+fn a_tool_chosen_on_the_werkzeuge_tab_over_combine_files_shows_its_panel() {
+    let mut h = harness("classic", |app| {
+        app.active = None;
+        app.open_combine_tab();
+    });
+    h.get_by_role_and_label(Role::Tab, "Tools").click();
+    h.run_steps(3);
+    h.get_by_label("Scan & OCR").click();
+    h.run_steps(3);
+    assert!(h.query_by_label("Back to all tools").is_some(), "the tool's panel shows");
+}
+
+#[test]
+fn the_werkzeuge_tab_shows_over_a_document_that_hides_the_window_ui() {
+    let mut h = harness("classic", |_| {});
+    let i = h.state().active.unwrap();
+    h.state_mut().views[i].interface.hidden.window_ui = true;
+    h.get_by_role_and_label(Role::Tab, "Tools").click();
+    h.run_steps(3);
+    assert!(h.query_by_label("All tools").is_some(), "the catalog shows, not the document");
+}

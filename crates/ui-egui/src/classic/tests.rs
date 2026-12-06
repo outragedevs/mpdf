@@ -181,16 +181,21 @@ fn closing_a_tool_returns_to_the_plain_view() {
 #[test]
 fn choosing_another_tool_puts_the_open_ones_pointer_down() {
     let mut app = app(UiLayout::Classic);
-    app.select_classic_tool("comment");
+    app.select_tool("comment");
     app.execute("comment.highlight");
     assert!(matches!(app.quick_tool, QuickTool::Comment(_)));
-    app.select_classic_tool("export");
+    app.select_tool("export");
     assert_eq!(app.classic_open_tool().map(|g| g.id), Some("export"));
     assert_eq!(app.quick_tool, QuickTool::Select, "no highlighting left in hand under Export's row");
-    // Choosing the open tool again keeps what it holds.
-    app.select_classic_tool("comment");
+    // A quick tool picked in the toolbar with no tool open is put down too.
+    app.close_classic_tool();
     app.execute("comment.highlight");
-    app.select_classic_tool("comment");
+    app.select_tool("export");
+    assert_eq!(app.quick_tool, QuickTool::Select, "the toolbar's highlighter is put down");
+    // Choosing the open tool again keeps what it holds.
+    app.select_tool("comment");
+    app.execute("comment.highlight");
+    app.select_tool("comment");
     assert!(matches!(app.quick_tool, QuickTool::Comment(_)));
 }
 

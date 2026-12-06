@@ -207,6 +207,10 @@ impl crate::PdfCraftApp {
 
     /// The parts of the interface hidden in the active tab.
     pub fn hidden_interface(&self) -> HiddenInterface {
+        // Klassisch's Werkzeuge tab shows instead of the document, so its wishes don't apply.
+        if self.classic() && self.all_tools_full {
+            return HiddenInterface::NONE;
+        }
         self.active.and_then(|i| self.views.get(i)).map_or(HiddenInterface::NONE, |v| v.interface.hidden)
     }
 

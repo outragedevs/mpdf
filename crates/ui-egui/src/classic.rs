@@ -95,7 +95,7 @@ impl PdfCraftApp {
 
     /// Put down what the open tool left in hand: the page grid, the form preview and its pointer
     /// tool (Hand stays, it isn't any tool's).
-    fn put_down_classic_tool(&mut self) {
+    pub(crate) fn put_down_classic_tool(&mut self) {
         if let Some(view) = self.active.and_then(|i| self.views.get_mut(i)) {
             view.organize = false;
         }
@@ -105,15 +105,6 @@ impl PdfCraftApp {
         } else if self.quick_tool != QuickTool::Hand {
             self.quick_tool = QuickTool::Select;
         }
-    }
-
-    /// Open tool `id` from the tool pane or its strip: another open tool is put down first, so its
-    /// pointer tool doesn't stay in hand under the new tool's row.
-    pub(crate) fn select_classic_tool(&mut self, id: &'static str) {
-        if self.classic_open_tool().is_some_and(|g| g.id != id) {
-            self.put_down_classic_tool();
-        }
-        self.select_tool(id);
     }
 
     /// `ui-layout` on the control channel and Preferences ▸ Layout. Switching keeps every pane's
@@ -180,10 +171,11 @@ impl PdfCraftApp {
         self.active.is_some() && !(self.mode == crate::Mode::AllTools && self.all_tools_full)
     }
 
-    /// The tool pane shows (expanded or as its strip): beside a document, and on Home while a tool
-    /// chosen there is open, whose panel asks for the file it works on.
+    /// The tool pane shows (expanded or as its strip): beside a document, and on Home or the
+    /// Combine files tab while a tool chosen on the Werkzeuge tab is open, whose panel asks for
+    /// the file it works on.
     pub(crate) fn classic_tool_pane_shown(&self) -> bool {
-        self.classic_document_shown() || self.active.is_none() && !self.combine_showing() && !self.all_tools_full && self.left != LeftPanel::AllTools
+        self.classic_document_shown() || self.active.is_none() && !self.all_tools_full && self.left != LeftPanel::AllTools
     }
 }
 
