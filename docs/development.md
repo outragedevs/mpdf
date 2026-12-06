@@ -431,6 +431,22 @@ preferences in their usual locations.
 | `PDFCRAFT_SOFTWARE_FAULT` | Testing only: `probe`, `present`, `present-twice` or `panic` makes the CPU painter fail on purpose, optionally after a delay (`present@20`) (see [CPU painter](#cpu-painter)) |
 | `PDFCRAFT_BUILD_LABEL` | Build time: a label for a local or patched build (letters, digits, inner dots), shown after the version in `--version`, About and the log (`0.7.1 (titlebar)`). |
 | `CRAFT_FONTS_DIR` | Build time: a [craft-fonts](https://github.com/storytold/craft-fonts) checkout to embed (Japanese fonts) |
+| `PDFCRAFT_TEMPLATES_DIR` | Build time: a private folder of office template pictures to embed (a cover sheet and stamp pictures; see [Template pictures](#template-pictures)) |
+
+## Template pictures
+
+- `PDFCRAFT_TEMPLATES_DIR=<folder> cargo build` makes `crates/templates/build.rs` embed an
+  organisation's own template pictures for the cover sheet and stamp buttons. The folder holds
+  `cover.png` (or `cover.jpg`) and a `stamps/` folder with one PNG or JPEG per stamp, named by its
+  file name without the extension; both are optional, but one must be there, and every picture must
+  decode whole (layout and checks:
+  `crates/templates/src/embed.rs`). A folder that breaks the layout fails the build with a message.
+- The folder is private material of whoever builds: it is never committed, never downloaded and
+  not listed in `ATTRIBUTION.toml` (which covers what this repository ships to everyone). Without
+  the variable, as in CI, nothing is embedded, the two buttons are hidden and everything builds and
+  tests pass. Code that uses the pictures works when there are none.
+- A stamp picture without transparency gets its near-white background made transparent when it is
+  placed; for the best edges, prepare the files with transparent backgrounds and trimmed margins.
 
 ## Fonts and attribution
 

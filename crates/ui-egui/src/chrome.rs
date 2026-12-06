@@ -856,12 +856,15 @@ pub fn right_rail(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
         items.push(item(RightPanel::Accessibility, "accessibility", "Accessibility Checker", None));
     }
     items.push(item(RightPanel::Tags, "tag", "Tags", None));
+    // The template buttons sit above the panel items, in room kept free at the rail's top.
+    let templates = crate::template_buttons::height(app);
     let view = &mut app.views[index];
     let mut page_display = None;
+    let margin = egui::Margin { left: 1, right: 1, top: 8 + templates.ceil() as i8, bottom: 8 };
     let rail = Rail::new(egui::Id::unique("rail"))
         .edge(app.side_panels.rail_edge())
         .width(49.0)
-        .frame(egui::Frame::NONE.fill(t.chrome).inner_margin(egui::Margin::symmetric(1, 8)).stroke(Stroke::new(1.0, t.divider)))
+        .frame(egui::Frame::NONE.fill(t.chrome).inner_margin(margin).stroke(Stroke::new(1.0, t.divider)))
         .show(ui, &items, app.right.as_ref(), |ui| {
             // Page navigation cluster at the bottom, a panel of its own so that in a short
             // window the buttons above scroll instead of running into it (#3282).
@@ -992,6 +995,13 @@ pub fn right_rail(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
                 }
             });
         });
+    if templates > 0.0 {
+        let top = egui::pos2(rail.rect.left(), rail.rect.top() + 4.0);
+        egui::Area::new(egui::Id::unique("rail-templates")).fixed_pos(top).order(egui::Order::Middle).show(ui.ctx(), |ui| {
+            ui.set_width(rail.rect.width());
+            ui.with_layout(Layout::top_down(Align::Center), |ui| crate::template_buttons::buttons(app, ui));
+        });
+    }
     match rail.request {
         Some(RailRequest::Open(panel)) => app.choose_right_panel(Some(panel)),
         Some(RailRequest::Close(_)) => app.choose_right_panel(None),
