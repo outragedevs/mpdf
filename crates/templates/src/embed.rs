@@ -30,11 +30,12 @@ pub const MAX_STAMPS: usize = 100;
 /// The longest stamp name, in characters.
 pub const MAX_NAME_CHARS: usize = 80;
 /// Picture sizes decoded: a stamp within what an image signature may be decoded from, a cover
-/// within a page-sized scan at a high resolution.
+/// within what placing a JPEG upright decodes (`MAX_PIXELS` in `crates/create/src/upright_image.rs`:
+/// larger, a turned JPEG would land on its side), which still holds an A4 scan at 600 dpi.
 pub const MAX_STAMP_SIDE: u32 = 8192;
 pub const MAX_STAMP_PIXELS: u64 = 32 << 20;
 pub const MAX_COVER_SIDE: u32 = 16384;
-pub const MAX_COVER_PIXELS: u64 = 128 << 20;
+pub const MAX_COVER_PIXELS: u64 = 64 << 20;
 
 /// A picture's size limit: file bytes, pixels per side, pixels.
 #[derive(Clone, Copy)]

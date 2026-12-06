@@ -116,6 +116,15 @@ mod tests {
         assert!(generate(&dir).err().unwrap().contains("MiB"));
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(generate(&dir).err().unwrap().contains(&dir.display().to_string()), "a missing folder names itself");
+
+        // A cover one row over the pixels a JPEG is turned upright within (64 Mi) fails.
+        let dir = folder("vast");
+        let (w, h) = (16384u32, 4097u32);
+        let img = craft_image_codecs::Image::from_u8(w, h, craft_image_codecs::ChannelLayout::Gray, vec![255; (w * h) as usize]).unwrap();
+        let vast = craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap();
+        write(&dir, "cover.png", &vast);
+        assert!(generate(&dir).err().unwrap().contains("can't be decoded"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// Built without the input (as CI builds), nothing is embedded.
