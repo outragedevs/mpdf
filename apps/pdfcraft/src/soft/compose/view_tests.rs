@@ -772,7 +772,8 @@ fn deep_tiled_zoom_skips_backdrop_and_pixel_shifts_and_matches_full_repaint() {
         }
     }
     assert!(!has_paper_rect, "paper fill under fully loaded tiles must be suppressed with reduced effects");
-    // Scrolling at deep tiled zoom still shifts pixels cleanly without mismatches.
+    // Scrolling at fixed deep tiled zoom preserves the backdrop preview when entering an
+    // unloaded tile region, shifts pixels cleanly, and matches a full repaint bit-for-bit.
     let mut scrolled = false;
     for step in 0..4 {
         let frame = view.frame(view.wheel(egui::MouseWheelUnit::Line, -1.0));
@@ -783,6 +784,15 @@ fn deep_tiled_zoom_skips_backdrop_and_pixel_shifts_and_matches_full_repaint() {
         }
     }
     assert!(scrolled, "scrolling after zoom still shifts pixels");
+    // Jump far down the same zoomed page into an area with no sharp tiles yet: at fixed zoom
+    // (`zooming == false`), the page backdrop preview stays visible rather than showing blank paper.
+    let jump = view.frame(view.wheel(egui::MouseWheelUnit::Line, -40.0));
+    assert_eq!(jump.mismatched, 0, "fixed-zoom jump matched full repaint");
+    assert_eq!(jump.on_screen, 0, "fixed-zoom jump matched on screen");
+    assert!(
+        page_content_image_meshes(&view.harness.output().shapes) > 0,
+        "scrolling at fixed deep zoom must keep the backdrop preview visible while new tiles render"
+    );
     // Zoom back out: no pixel shifts and bit-for-bit equality throughout.
     for step in 0..10 {
         let frame = view.frame(view.zoom_wheel(-1.0));

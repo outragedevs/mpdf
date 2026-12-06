@@ -1441,6 +1441,10 @@ struct PageEnv<'a> {
     /// A page shows its paper, not its old raster stretched, until the raster at a new scale
     /// arrives (`Effects::zoom_shows_paper`: the CPU painter).
     zoom_shows_paper: bool,
+    /// The zoom scale changed recently and is still settling (`hold_sharp_renders`). Used with
+    /// `zoom_shows_paper` to suppress the stretched backdrop while zooming without hiding it
+    /// during fixed-zoom scrolling to unloaded tiles.
+    zooming: bool,
     ppp: f32,
     precise_scroll: Vec2,
     prefs: &'a comments::CommentPrefs,
@@ -1712,11 +1716,12 @@ fn paint_page_surface(ui: &mut egui::Ui, view: &mut DocView, frame: &mut PageFra
                             active_drag_suppress,
                             true,
                         );
-                    } else if p.tag == STALE_TAG || !frame.env.zoom_shows_paper {
-                        // A backdrop, a raster kept while an edit is drawn again, or a raster at an
-                        // older scale until the new one arrives. On the CPU painter with
-                        // `zoom_shows_paper`, tiled zoom shows flat paper (plus any sharp tiles
-                        // already loaded) instead of stretching the low-res backdrop every frame.
+                    } else if (tiled && !frame.env.zooming) || p.tag == STALE_TAG || !frame.env.zoom_shows_paper {
+                        // A backdrop while scrolling at a fixed zoom to unloaded tiles, a raster
+                        // kept while an edit is drawn again, or a raster at an older scale until
+                        // the new one arrives. On the CPU painter with `zoom_shows_paper`, active
+                        // tiled zoom shows flat paper (plus any sharp tiles already loaded)
+                        // instead of stretching the low-res backdrop every frame.
                         paint_image_suppressed(&xf, painter, p.tex.id(), 0.0, 0.0, 1.0, 1.0, active_drag_suppress, true);
                     }
                     // Otherwise a raster at an older scale on the CPU painter: the paper alone until
@@ -3569,6 +3574,7 @@ pub fn document_area(app: &mut PdfCraftApp, index: usize, ui: &mut egui::Ui) {
         show_page_edge_shadows: page_edge_shadows,
         reduced_effects,
         zoom_shows_paper,
+        zooming: sharp_held,
         ppp,
         precise_scroll,
         prefs,
