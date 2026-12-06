@@ -9,7 +9,7 @@
 //! tab, page, zoom and scroll; one with unsaved changes gets a notice instead. PdfCraft's own
 //! saves are recognised by the file's stamp after writing, so they never reload.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{File, Metadata};
 use std::io::{Read, Seek, SeekFrom};
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -143,6 +143,10 @@ struct Entry {
     path: String,
     epoch: u64,
     known: Option<Stamp>,
+    /// The `Watched::known` value last reported by the UI thread, so resending the list on focus
+    /// or visibility changes does not clobber a newer stamp the worker already observed (e.g. an
+    /// incomplete PDF version).
+    reported_known: Option<Stamp>,
     /// A changed version seen once, waiting to be seen unchanged again.
     pending: Option<Stamp>,
     visible: bool,
@@ -179,8 +183,14 @@ impl Watcher {
                     Some(prev) if !became_visible && prev.epoch == w.epoch => (prev.unchanged_ticks, prev.next_check),
                     _ => (0, now),
                 };
+                let known = match prev {
+                    Some(prev) if prev.epoch == w.epoch && prev.reported_known == w.known => prev.known,
+                    Some(prev) => w.known.or(prev.known),
+                    None => w.known,
+                };
                 Entry {
-                    known: w.known.or(prev.and_then(|e| e.known)),
+                    known,
+                    reported_known: w.known,
                     pending,
                     doc: w.doc,
                     path: w.path,
@@ -399,6 +409,8 @@ pub struct FileWatch {
     found: Arc<Mutex<Vec<Changed>>>,
     /// What the watcher was last told.
     sent: Vec<Watched>,
+    /// Reusable set for O(n) per-frame deduplication of split-view documents.
+    seen_docs: HashSet<DocId>,
     /// Whether the window was focused and not minimised in the last state sent.
     sent_active: bool,
     /// In tests ([`PdfCraftApp::run_inline`]) there is no thread: each frame looks once.
@@ -505,19 +517,6 @@ impl PdfCraftApp {
         docs
     }
 
-    /// The documents to watch: every unique open document with a file, while the preference is on.
-    fn watched(&self, visible: [Option<DocId>; 3]) -> impl Iterator<Item = (DocId, &str, Option<Stamp>, u64, bool)> {
-        self.views.iter().enumerate().filter(|_| self.reload_changed_files).filter_map(move |(idx, v)| {
-            // Deduplicate split-view tabs that show the same document.
-            if self.views.get(..idx).is_some_and(|earlier| earlier.iter().any(|e| e.id == v.id)) {
-                return None;
-            }
-            let path = self.session.get(v.id)?.path.as_deref()?;
-            let shown = visible.contains(&Some(v.id));
-            Some((v.id, path, self.watch.known.get(&v.id).copied(), self.watch.epoch(v.id), shown))
-        })
-    }
-
     /// Every frame: tell the watcher about files opened, closed, saved or focus changes (without
     /// allocating when nothing changed), and reload what changed on disk.
     pub(crate) fn watch_files(&mut self, ctx: &egui::Context) {
@@ -526,17 +525,44 @@ impl PdfCraftApp {
         }
         let active = ctx.input(|i| i.focused && !i.viewport().minimized.unwrap_or(false));
         let visible = self.visible_docs();
+        self.watch.seen_docs.clear();
         let mut sent = self.watch.sent.iter();
-        let unchanged = self.watch.sent_active == active
-            && self.watched(visible).all(|(doc, path, known, epoch, shown)| {
-                sent.next().is_some_and(|w| w.doc == doc && w.path == path && w.known == known && w.epoch == epoch && w.visible == shown)
-            })
-            && sent.next().is_none();
+        let mut unchanged = self.watch.sent_active == active;
+        if self.reload_changed_files {
+            for v in &self.views {
+                if !self.watch.seen_docs.insert(v.id) {
+                    continue;
+                }
+                let Some(path) = self.session.get(v.id).and_then(|d| d.path.as_deref()) else { continue };
+                let known = self.watch.known.get(&v.id).copied();
+                let epoch = self.watch.epoch(v.id);
+                let shown = visible.contains(&Some(v.id));
+                if !sent.next().is_some_and(|w| w.doc == v.id && w.path == path && w.known == known && w.epoch == epoch && w.visible == shown) {
+                    unchanged = false;
+                }
+            }
+        }
+        if sent.next().is_some() {
+            unchanged = false;
+        }
         if !unchanged {
-            let list: Vec<Watched> = self
-                .watched(visible)
-                .map(|(doc, path, known, epoch, shown)| Watched { doc, path: path.to_owned(), known, epoch, visible: shown })
-                .collect();
+            self.watch.seen_docs.clear();
+            let mut list: Vec<Watched> = Vec::new();
+            if self.reload_changed_files {
+                for v in &self.views {
+                    if !self.watch.seen_docs.insert(v.id) {
+                        continue;
+                    }
+                    let Some(path) = self.session.get(v.id).and_then(|d| d.path.as_deref()) else { continue };
+                    list.push(Watched {
+                        doc: v.id,
+                        path: path.to_owned(),
+                        known: self.watch.known.get(&v.id).copied(),
+                        epoch: self.watch.epoch(v.id),
+                        visible: visible.contains(&Some(v.id)),
+                    });
+                }
+            }
             let open: Vec<DocId> = self.views.iter().map(|v| v.id).collect();
             self.watch.known.retain(|doc, _| open.contains(doc));
             self.watch.basis.retain(|doc, _| open.contains(doc));
@@ -1120,9 +1146,9 @@ mod tests {
         let app = h.state_mut();
         app.split_tab(0, false);
         app.settle_panes();
-        let visible = app.visible_docs();
-        let watched: Vec<_> = app.watched(visible).collect();
-        assert_eq!(watched.len(), 1, "split view must watch the shared document once");
-        assert!(watched[0].4, "shared document shown in a pane is marked visible");
+        h.run_steps(2);
+        let sent = &h.state().watch.sent;
+        assert_eq!(sent.len(), 1, "split view must watch the shared document once");
+        assert!(sent[0].visible, "shared document shown in a pane is marked visible");
     }
 }
