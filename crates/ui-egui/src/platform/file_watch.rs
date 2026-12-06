@@ -106,7 +106,15 @@ struct WatchState {
 }
 
 /// Whether `path` names a UNC / network share (avoid aggressive polling over SMB).
+/// Distinguishes Windows verbatim/device local paths (`\\?\C:\...`, `\\.\...`) from extended UNC
+/// paths (`\\?\UNC\server\share\...`).
 fn is_remote_path(path: &str) -> bool {
+    if let Some(rest) = path.strip_prefix(r"\\?\").or_else(|| path.strip_prefix(r"\\.\")) {
+        return rest.as_bytes().get(..4).is_some_and(|p| p.eq_ignore_ascii_case(br"UNC\"));
+    }
+    if let Some(rest) = path.strip_prefix("//?/").or_else(|| path.strip_prefix("//./")) {
+        return rest.as_bytes().get(..4).is_some_and(|p| p.eq_ignore_ascii_case(b"UNC/"));
+    }
     path.starts_with(r"\\") || path.starts_with("//")
 }
 
@@ -1077,7 +1085,10 @@ mod tests {
     fn backoff_background_cadence_and_remote_paths() {
         assert!(is_remote_path(r"\\fileserver\share\mandant.pdf"));
         assert!(is_remote_path(r"\\?\UNC\fileserver\share\mandant.pdf"));
+        assert!(is_remote_path(r"\\?\unc\fileserver\share\mandant.pdf"));
         assert!(is_remote_path("//fileserver/share/mandant.pdf"));
+        assert!(!is_remote_path(r"\\?\C:\Documents\file.pdf"));
+        assert!(!is_remote_path(r"\\.\C:\Documents\file.pdf"));
         assert!(!is_remote_path(r"C:\Users\alice\doc.pdf"));
         assert!(!is_remote_path("/home/alice/doc.pdf"));
 
