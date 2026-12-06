@@ -577,3 +577,20 @@ fn edit_a_pdf_stays_at_work_with_the_pane_collapsed() {
     h.run_steps(2);
     assert!(!h.state().tool_in_use(pdfcraft_ui_egui::LeftPanel::Tool("edit")), "not under Read mode");
 }
+
+#[test]
+fn escape_on_the_werkzeuge_tab_leaves_the_documents_tool_alone() {
+    let mut h = harness("classic", |app| app.set_option("tool", "comment").unwrap());
+    h.get_by_role_and_label(Role::Tab, "Tools").click();
+    h.run_steps(3);
+    // Nothing focused in the catalog (its search field gives the keyboard up).
+    h.ctx.memory_mut(|m| {
+        if let Some(id) = m.focused() {
+            m.surrender_focus(id);
+        }
+    });
+    h.run_steps(2);
+    h.key_press(egui::Key::Escape);
+    h.run_steps(3);
+    assert_eq!(h.state().left, pdfcraft_ui_egui::LeftPanel::Tool("comment"), "the hidden document's tool stays open");
+}

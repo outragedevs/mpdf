@@ -74,6 +74,7 @@ impl PdfCraftApp {
             // pages hold nothing of their own for it to end and no field has the keyboard. Not in
             // Read mode, which hides the row and puts the tool down until it ends.
             if self.classic()
+                && self.classic_document_shown()
                 && self.mode != crate::Mode::Read
                 && self.classic_open_tool().is_some()
                 && !self.full_screen

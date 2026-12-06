@@ -105,8 +105,12 @@ impl PdfCraftApp {
     }
 
     /// Put down what the open tool left in hand: the page grid, the form preview and its pointer
-    /// tool (Hand stays, it isn't any tool's).
+    /// tool (Hand stays, it isn't any tool's). Space held for the hand gives back Select when let
+    /// go, not the tool put down.
     pub(crate) fn put_down_classic_tool(&mut self) {
+        if self.space_hand.is_some() {
+            self.space_hand = Some(QuickTool::Select);
+        }
         if let Some(view) = self.active.and_then(|i| self.views.get_mut(i)) {
             view.organize = false;
         }

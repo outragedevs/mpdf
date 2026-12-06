@@ -238,3 +238,16 @@ fn the_toolbar_fit_choices_keep_the_reading_position_as_the_view_menu_does() {
     toolbar::set_fit(view, crate::canvas::Fit::Height);
     assert!(view.goto.is_some(), "fit height shows the page's top, as View ▸ Zoom does");
 }
+
+#[test]
+fn space_let_go_after_closing_a_tool_gives_back_select() {
+    let mut app = app(UiLayout::Classic);
+    app.select_tool("comment");
+    app.execute("comment.highlight");
+    // Space held: the hand, with the highlighter waiting to come back.
+    let highlighter = app.quick_tool;
+    app.space_hand = Some(highlighter);
+    app.quick_tool = QuickTool::Hand;
+    app.close_classic_tool();
+    assert_eq!(app.space_hand, Some(QuickTool::Select), "letting go of Space won't bring the highlighter back");
+}
