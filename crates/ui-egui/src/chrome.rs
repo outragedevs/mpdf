@@ -360,7 +360,7 @@ fn combine_tab(app: &mut PdfCraftApp, ui: &mut egui::Ui, t: &Tokens, cap: Option
             name: tl!("Combine files"),
             file: None,
             dirty: false,
-            active: app.combine_showing(),
+            active: app.combine_showing() && !(app.classic() && app.all_tools_full),
             index: usize::MAX,
             cap,
             height,
@@ -373,6 +373,8 @@ fn combine_tab(app: &mut PdfCraftApp, ui: &mut egui::Ui, t: &Tokens, cap: Option
     }
     if response.clicked() {
         app.open_combine_tab();
+        // Klassisch: it shows instead of the Werkzeuge tab, as a document's tab does.
+        app.all_tools_full = false;
     }
     // A middle click closes it too, as it does a document tab (#1853).
     if close.is_some() || response.middle_clicked() {

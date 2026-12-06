@@ -88,17 +88,32 @@ impl PdfCraftApp {
     /// the page grid of Organize pages closes, an editing tool applies what is open and puts
     /// itself down, and Select is the tool again.
     pub(crate) fn close_classic_tool(&mut self) {
+        self.put_down_classic_tool();
+        self.left = LeftPanel::AllTools;
+        self.enter_mode(crate::Mode::AllTools);
+    }
+
+    /// Put down what the open tool left in hand: the page grid, the form preview and its pointer
+    /// tool (Hand stays, it isn't any tool's).
+    fn put_down_classic_tool(&mut self) {
         if let Some(view) = self.active.and_then(|i| self.views.get_mut(i)) {
             view.organize = false;
         }
-        self.left = LeftPanel::AllTools;
         self.form_preview = false;
         if matches!(self.quick_tool, QuickTool::EditText | QuickTool::AddText) {
             self.put_down_edit_text();
         } else if self.quick_tool != QuickTool::Hand {
             self.quick_tool = QuickTool::Select;
         }
-        self.enter_mode(crate::Mode::AllTools);
+    }
+
+    /// Open tool `id` from the tool pane or its strip: another open tool is put down first, so its
+    /// pointer tool doesn't stay in hand under the new tool's row.
+    pub(crate) fn select_classic_tool(&mut self, id: &'static str) {
+        if self.classic_open_tool().is_some_and(|g| g.id != id) {
+            self.put_down_classic_tool();
+        }
+        self.select_tool(id);
     }
 
     /// `ui-layout` on the control channel and Preferences ▸ Layout. Switching keeps every pane's

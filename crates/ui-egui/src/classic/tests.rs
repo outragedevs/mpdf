@@ -177,3 +177,30 @@ fn closing_a_tool_returns_to_the_plain_view() {
     app.close_classic_tool();
     assert_eq!(app.quick_tool, QuickTool::Select);
 }
+
+#[test]
+fn choosing_another_tool_puts_the_open_ones_pointer_down() {
+    let mut app = app(UiLayout::Classic);
+    app.select_classic_tool("comment");
+    app.execute("comment.highlight");
+    assert!(matches!(app.quick_tool, QuickTool::Comment(_)));
+    app.select_classic_tool("export");
+    assert_eq!(app.classic_open_tool().map(|g| g.id), Some("export"));
+    assert_eq!(app.quick_tool, QuickTool::Select, "no highlighting left in hand under Export's row");
+    // Choosing the open tool again keeps what it holds.
+    app.select_classic_tool("comment");
+    app.execute("comment.highlight");
+    app.select_classic_tool("comment");
+    assert!(matches!(app.quick_tool, QuickTool::Comment(_)));
+}
+
+#[test]
+fn save_is_offered_while_an_edit_is_in_progress() {
+    let mut app = app(UiLayout::Classic);
+    assert!(!toolbar::may_save(&app), "nothing to save yet");
+    // Typed into a field, not committed yet: the document itself isn't changed.
+    app.views[0].pending_edit =
+        Some(pdfcraft_engine::Edit::SetFieldValue { name: "name".into(), value: pdfcraft_engine::FieldValue::Text("typed".into()) });
+    assert!(!app.session.get(app.views[0].id).unwrap().dirty);
+    assert!(toolbar::may_save(&app));
+}

@@ -27,6 +27,12 @@ pub(crate) fn reachable_commands(app: &PdfCraftApp) -> Vec<&'static str> {
     ids
 }
 
+/// Save is offered while the document has changed, or has an edit still in progress (text being
+/// edited, a field being filled in), which saving commits first.
+pub(crate) fn may_save(app: &PdfCraftApp) -> bool {
+    app.active_ids().is_some_and(|(_, id)| app.document_has_unsaved_work(id))
+}
+
 /// A thin upright line between groups of buttons.
 fn divider(ui: &mut egui::Ui, t: &Tokens) {
     ui.add_space(5.0);
@@ -68,8 +74,7 @@ pub(crate) fn show(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
             row.show(ui, |ui| {
                 ui.horizontal_centered(|ui| {
                     ui.spacing_mut().item_spacing.x = 2.0;
-                    let dirty = app.active_ids().and_then(|(_, id)| app.session.get(id)).is_some_and(|d| d.dirty);
-                    command_button(ui, app, "save", tl!("Save ({key})"), "file.save", dirty);
+                    command_button(ui, app, "save", tl!("Save ({key})"), "file.save", may_save(app));
                     command_button(ui, app, "printer", tl!("Print ({key})"), "print.dialog", true);
                     command_button(ui, app, "search", tl!("Find ({key})"), "edit.find", true);
                     divider(ui, &t);

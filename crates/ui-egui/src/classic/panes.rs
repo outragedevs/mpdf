@@ -142,7 +142,7 @@ pub(crate) fn tool_list(app: &mut PdfCraftApp, ui: &mut egui::Ui, t: &Tokens) {
         && let Some(g) = tools.first()
     {
         ui.data_mut(|d| d.remove::<String>(search_id));
-        app.select_tool(g.id);
+        app.select_classic_tool(g.id);
         return;
     }
     ui.add_space(8.0);
@@ -176,7 +176,7 @@ pub(crate) fn tool_list(app: &mut PdfCraftApp, ui: &mut egui::Ui, t: &Tokens) {
         app.expand_all_tools();
     }
     if let Some(id) = chosen {
-        app.select_tool(id);
+        app.select_classic_tool(id);
     }
 }
 
@@ -228,7 +228,7 @@ pub(crate) fn tool_strip(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
             });
         });
     if let Some(id) = chosen {
-        app.select_tool(id);
+        app.select_classic_tool(id);
     } else if expand {
         app.left_open = true;
     }

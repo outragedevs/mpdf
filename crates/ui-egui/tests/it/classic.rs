@@ -312,3 +312,17 @@ fn a_low_window_scrolls_the_collapsed_tool_strip() {
     h.run_steps(4);
     assert!(low(&h).bottom() <= height, "scrolled into reach: {:?} {height}", low(&h));
 }
+
+#[test]
+fn the_combine_files_tab_comes_back_from_the_werkzeuge_tab() {
+    let mut h = harness("classic", |app| {
+        app.active = None;
+        app.open_combine_tab();
+    });
+    h.get_by_role_and_label(Role::Tab, "Tools").click();
+    h.run_steps(3);
+    assert!(h.state().all_tools_full);
+    h.get_by_role_and_label(Role::Tab, "Combine files").click();
+    h.run_steps(3);
+    assert!(!h.state().all_tools_full, "the Combine files tab shows again");
+}
