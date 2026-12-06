@@ -27,8 +27,13 @@ mod tests {
     use super::embed::{MAX_STAMP_BYTES, generate};
     use std::path::{Path, PathBuf};
 
-    const PNG: &[u8] = b"\x89PNG\r\n\x1a\nsynthetic";
-    const JPEG: &[u8] = &[0xFF, 0xD8, 0xFF, 0xE0, 1, 2, 3];
+    fn encoded(format: craft_image_codecs::Format) -> Vec<u8> {
+        let img = craft_image_codecs::Image::from_u8(4, 3, craft_image_codecs::ChannelLayout::Rgb, [40u8, 80, 160].repeat(12)).unwrap();
+        craft_image_codecs::encode(&img, format, &craft_image_codecs::EncodeOptions::default()).unwrap()
+    }
+
+    static PNG_BYTES: std::sync::LazyLock<Vec<u8>> = std::sync::LazyLock::new(|| encoded(craft_image_codecs::Format::Png));
+    static JPEG_BYTES: std::sync::LazyLock<Vec<u8>> = std::sync::LazyLock::new(|| encoded(craft_image_codecs::Format::Jpeg));
 
     fn folder(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("mpdf-templates-input-{name}-{}", std::process::id()));
@@ -46,11 +51,11 @@ mod tests {
     #[test]
     fn a_folder_in_the_layout_is_embedded() {
         let dir = folder("ok");
-        write(&dir, "cover.png", PNG);
+        write(&dir, "cover.png", &PNG_BYTES);
         write(&dir, "README.txt", b"notes");
         write(&dir, ".DS_Store", b"x");
-        write(&dir, "stamps/zoe Beispiel.PNG", PNG);
-        write(&dir, "stamps/Anna Muster.jpg", JPEG);
+        write(&dir, "stamps/zoe Beispiel.PNG", &PNG_BYTES);
+        write(&dir, "stamps/Anna Muster.jpg", &JPEG_BYTES);
         write(&dir, "stamps/.hidden.png", b"x");
         let out = generate(&dir).unwrap();
         let src = out.source;
@@ -67,10 +72,10 @@ mod tests {
     #[test]
     fn either_part_may_be_left_out() {
         let dir = folder("parts");
-        write(&dir, "stamps/A.png", PNG);
+        write(&dir, "stamps/A.png", &PNG_BYTES);
         assert!(generate(&dir).unwrap().source.contains("COVER: Option<Template> = None"));
         std::fs::remove_dir_all(dir.join("stamps")).unwrap();
-        write(&dir, "cover.jpeg", JPEG);
+        write(&dir, "cover.jpeg", &JPEG_BYTES);
         assert!(generate(&dir).unwrap().source.contains("STAMPS: &[Template] = &[\n];"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -78,27 +83,34 @@ mod tests {
     /// Each broken input fails with a message that names the problem.
     #[test]
     fn a_broken_folder_fails_the_build() {
-        type Files = &'static [(&'static str, &'static [u8])];
-        let cases: &[(&str, Files, &str)] = &[
-            ("empty", &[], "neither cover.png"),
-            ("stray", &[("Deckblatt.png", PNG)], "does not belong here"),
-            ("two-covers", &[("cover.png", PNG), ("cover.jpg", JPEG)], "more than one cover"),
-            ("not-a-picture", &[("cover.png", b"GIF89a")], "not a PNG or JPEG"),
-            ("text-stamp", &[("stamps/notes.txt", b"x")], "must be a PNG or JPEG"),
-            ("twice", &[("stamps/Anna.png", PNG), ("stamps/anna.jpg", JPEG)], "two pictures are named"),
-            ("space", &[("stamps/ Anna.png", PNG)], "start or end with a space"),
+        let (png, jpeg) = (PNG_BYTES.clone(), JPEG_BYTES.clone());
+        // A PNG cut off in its picture data, and a JPEG whose data after its header is noise.
+        let cut = png[..png.len() - 20].to_vec();
+        let mut noise = jpeg[..4].to_vec();
+        noise.extend([7u8; 64]);
+        type Files = Vec<(&'static str, Vec<u8>)>;
+        let cases: Vec<(&str, Files, &str)> = vec![
+            ("empty", vec![], "neither cover.png"),
+            ("stray", vec![("Deckblatt.png", png.clone())], "does not belong here"),
+            ("two-covers", vec![("cover.png", png.clone()), ("cover.jpg", jpeg.clone())], "more than one cover"),
+            ("not-a-picture", vec![("cover.png", b"GIF89a".to_vec())], "not a PNG or JPEG"),
+            ("text-stamp", vec![("stamps/notes.txt", b"x".to_vec())], "must be a PNG or JPEG"),
+            ("twice", vec![("stamps/Anna.png", png.clone()), ("stamps/anna.jpg", jpeg.clone())], "two pictures are named"),
+            ("space", vec![("stamps/ Anna.png", png.clone())], "start or end with a space"),
+            ("cut-off", vec![("stamps/Anna.png", cut)], "Anna.png"),
+            ("noise", vec![("cover.jpg", noise)], "can't be decoded"),
         ];
         for (name, files, message) in cases {
             let dir = folder(name);
-            for (file, bytes) in *files {
-                write(&dir, file, bytes);
+            for (file, bytes) in files {
+                write(&dir, file, &bytes);
             }
             let e = generate(&dir).err().unwrap_or_else(|| panic!("{name} passed"));
             assert!(e.contains(message), "{name}: {e}");
             std::fs::remove_dir_all(&dir).unwrap();
         }
         let dir = folder("huge");
-        let mut big = PNG.to_vec();
+        let mut big = PNG_BYTES.clone();
         big.resize(usize::try_from(MAX_STAMP_BYTES).unwrap() + 1, 0);
         write(&dir, "stamps/Big.png", &big);
         assert!(generate(&dir).err().unwrap().contains("MiB"));

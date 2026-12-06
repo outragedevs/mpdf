@@ -11,7 +11,8 @@
 //!
 //! At least one of the two must be there. Hidden files (a leading dot) are ignored everywhere,
 //! and so are `README*` files in `<dir>`. Anything else, a file that is not a PNG or JPEG, a
-//! picture over its size limit, an unusable or repeated name, makes the build fail with a message.
+//! picture over its size limit or that does not decode whole, an unusable or repeated name, makes
+//! the build fail with a message.
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -28,6 +29,23 @@ pub const MAX_STAMP_BYTES: u64 = 4 << 20;
 pub const MAX_STAMPS: usize = 100;
 /// The longest stamp name, in characters.
 pub const MAX_NAME_CHARS: usize = 80;
+/// Picture sizes decoded: a stamp within what an image signature may be decoded from, a cover
+/// within a page-sized scan at a high resolution.
+pub const MAX_STAMP_SIDE: u32 = 8192;
+pub const MAX_STAMP_PIXELS: u64 = 32 << 20;
+pub const MAX_COVER_SIDE: u32 = 16384;
+pub const MAX_COVER_PIXELS: u64 = 128 << 20;
+
+/// A picture's size limit: file bytes, pixels per side, pixels.
+#[derive(Clone, Copy)]
+pub struct Limit {
+    pub bytes: u64,
+    pub side: u32,
+    pub pixels: u64,
+}
+
+pub const COVER: Limit = Limit { bytes: MAX_COVER_BYTES, side: MAX_COVER_SIDE, pixels: MAX_COVER_PIXELS };
+pub const STAMP: Limit = Limit { bytes: MAX_STAMP_BYTES, side: MAX_STAMP_SIDE, pixels: MAX_STAMP_PIXELS };
 
 /// The generated source and the paths whose change must rebuild it.
 pub struct Generated {
@@ -44,8 +62,9 @@ fn picture_extension(path: &Path) -> bool {
     path.extension().and_then(|e| e.to_str()).is_some_and(|e| ["png", "jpg", "jpeg"].iter().any(|x| e.eq_ignore_ascii_case(x)))
 }
 
-/// Read a picture of at most `cap` bytes and check it is a PNG or JPEG by its first bytes.
-fn check_picture(path: &Path, cap: u64) -> Result<PathBuf, String> {
+/// Read a picture within `limit` and decode it whole: a PNG or JPEG, not cut off or damaged.
+fn check_picture(path: &Path, limit: Limit) -> Result<PathBuf, String> {
+    let cap = limit.bytes;
     let meta = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
     if !meta.is_file() {
         return Err(format!("{}: not a file", path.display()));
@@ -58,6 +77,24 @@ fn check_picture(path: &Path, cap: u64) -> Result<PathBuf, String> {
     let jpeg = bytes.starts_with(&[0xFF, 0xD8, 0xFF]);
     if !(png || jpeg) {
         return Err(format!("{}: not a PNG or JPEG picture", path.display()));
+    }
+    let format = if png { craft_image_codecs::Format::Png } else { craft_image_codecs::Format::Jpeg };
+    let opts = craft_image_codecs::DecodeOptions {
+        keep_orientation: false,
+        limits: craft_image_codecs::Limits {
+            max_width: limit.side,
+            max_height: limit.side,
+            max_pixels: limit.pixels,
+            max_alloc: limit.pixels.saturating_mul(4),
+        },
+    };
+    let decoded =
+        craft_image_codecs::decode_as_with(format, &bytes, &opts).map_err(|e| format!("{}: the picture can't be decoded: {e}", path.display()))?;
+    if decoded.warnings.iter().any(|w| matches!(w, craft_image_codecs::DecodeWarning::Truncated { .. })) {
+        return Err(format!("{}: the picture data ends early (the file is cut off or damaged)", path.display()));
+    }
+    if decoded.width() == 0 || decoded.height() == 0 {
+        return Err(format!("{}: the picture is empty", path.display()));
     }
     path.canonicalize().map_err(|e| format!("{}: {e}", path.display()))
 }
@@ -111,7 +148,7 @@ pub fn generate(dir: &Path) -> Result<Generated, String> {
             if cover.is_some() {
                 return Err("more than one cover picture (cover.png, cover.jpg or cover.jpeg: keep one)".into());
             }
-            let full = check_picture(&path, MAX_COVER_BYTES)?;
+            let full = check_picture(&path, COVER)?;
             watch.push(full.clone());
             cover = Some(template("cover", &name, &full));
             continue;
@@ -141,7 +178,7 @@ pub fn generate(dir: &Path) -> Result<Generated, String> {
             if seen.len() > MAX_STAMPS {
                 return Err(format!("stamps: more than {MAX_STAMPS} pictures"));
             }
-            let full = check_picture(&path, MAX_STAMP_BYTES)?;
+            let full = check_picture(&path, STAMP)?;
             watch.push(full.clone());
             stamps.push((stem.clone(), template(&stem, &name, &full)));
         }

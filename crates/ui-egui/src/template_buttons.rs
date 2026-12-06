@@ -107,11 +107,15 @@ pub(crate) fn buttons(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
                     let t = Tokens::get(ui.ctx());
                     ui.label(egui::RichText::new(tl!("Stamp")).color(t.text_faint).small());
                     let mut picked = None;
-                    for name in app.templates.stamp_names() {
-                        if ui.button(name).clicked() {
-                            picked = Some(name.to_string());
+                    // Up to MAX_STAMPS names: a long list scrolls within the window.
+                    let room = (ui.ctx().content_rect().height() - 120.0).max(120.0);
+                    egui::ScrollArea::vertical().max_height(room).show(ui, |ui| {
+                        for name in app.templates.stamp_names() {
+                            if ui.button(name).clicked() {
+                                picked = Some(name.to_string());
+                            }
                         }
-                    }
+                    });
                     // Closed by hand: a click that reaches the list as one quick press and release
                     // left it open.
                     if picked.is_some() {

@@ -438,7 +438,8 @@ preferences in their usual locations.
 - `PDFCRAFT_TEMPLATES_DIR=<folder> cargo build` makes `crates/templates/build.rs` embed an
   organisation's own template pictures for the cover sheet and stamp buttons. The folder holds
   `cover.png` (or `cover.jpg`) and a `stamps/` folder with one PNG or JPEG per stamp, named by its
-  file name without the extension; both are optional, but one must be there (layout and checks:
+  file name without the extension; both are optional, but one must be there, and every picture must
+  decode whole (layout and checks:
   `crates/templates/src/embed.rs`). A folder that breaks the layout fails the build with a message.
 - The folder is private material of whoever builds: it is never committed, never downloaded and
   not listed in `ATTRIBUTION.toml` (which covers what this repository ships to everyone). Without

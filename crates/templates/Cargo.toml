@@ -7,3 +7,11 @@ license.workspace = true
 
 [lints]
 workspace = true
+
+# Decodes each picture once at build time, so a cut-off or damaged file fails the build rather
+# than the button. Already in the tree through the engine.
+[build-dependencies]
+craft-image-codecs = { workspace = true }
+
+[dev-dependencies]
+craft-image-codecs = { workspace = true }

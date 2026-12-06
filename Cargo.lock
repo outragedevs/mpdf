@@ -5167,6 +5167,9 @@ dependencies = [
 [[package]]
 name = "pdfcraft-templates"
 version = "0.22.0"
+dependencies = [
+ "craft-image-codecs",
+]
 
 [[package]]
 name = "pdfcraft-testkit"

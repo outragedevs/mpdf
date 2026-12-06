@@ -144,3 +144,33 @@ fn a_placed_stamp_drags_at_once() {
     assert!(after[0] < before[0] - 5.0 && after[1] < before[1] - 5.0, "moved left and down: {before:?} -> {after:?} on a {page_w} pt page");
     assert!(((after[2] - after[0]) - (before[2] - before[0])).abs() < 0.01, "same size");
 }
+
+/// A long list of names stays inside the window and scrolls to its last name.
+#[test]
+fn a_long_stamp_list_scrolls_inside_the_window() {
+    let names: Vec<String> = (0..60).map(|i| format!("Person {i:02}")).collect();
+    let stamps = names.iter().map(|n| TemplatePicture::new(n, &format!("{n}.png"), png(4, 2, [0, 0, 0, 255]))).collect();
+    let mut h = harness(Some(Templates { cover: None, stamps }));
+    h.get_by_label(STAMP_TIP).click();
+    h.run_steps(2);
+    let window = 900.0;
+    let first = h.get_by_label("Person 00").rect();
+    assert!(first.max.y < window, "{first:?}");
+    let last = h.get_by_label("Person 59").rect();
+    assert!(last.min.y > window, "the last name starts below the window before scrolling: {last:?}");
+    h.hover_at(egui::pos2(first.center().x, first.center().y));
+    h.run_steps(1);
+    for _ in 0..20 {
+        h.event(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, -400.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+            source: egui::MouseWheelSource::Unknown,
+        });
+        h.run_steps(1);
+    }
+    h.run_steps(4);
+    let last = h.get_by_label("Person 59").rect();
+    assert!(last.max.y <= window, "scrolled into the window: {last:?}");
+}
