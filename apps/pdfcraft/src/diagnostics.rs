@@ -73,6 +73,50 @@ pub fn candidates(desktop: Option<&Path>, logs: Option<&Path>) -> Vec<PathBuf> {
     desktop.map(|dir| dir.join(FILE)).into_iter().chain(logs.map(|dir| dir.join(FALLBACK_FILE))).collect()
 }
 
+/// The SIMD tier `vello_cpu` (`fearless_simd`) selects on this processor: `avx2`, `sse4.2`,
+/// `neon`, or `fallback`. When `avx2` is present on x86 but a sibling `x86-64-v3` feature is
+/// masked off (for example by a hypervisor), lists the missing features so a silent fallback is
+/// visible in the diagnostics log.
+pub fn simd_level() -> String {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        simd_summary_x86(|feature| match feature {
+            "avx2" => std::arch::is_x86_feature_detected!("avx2"),
+            "bmi1" => std::arch::is_x86_feature_detected!("bmi1"),
+            "bmi2" => std::arch::is_x86_feature_detected!("bmi2"),
+            "cmpxchg16b" => std::arch::is_x86_feature_detected!("cmpxchg16b"),
+            "f16c" => std::arch::is_x86_feature_detected!("f16c"),
+            "fma" => std::arch::is_x86_feature_detected!("fma"),
+            "lzcnt" => std::arch::is_x86_feature_detected!("lzcnt"),
+            "movbe" => std::arch::is_x86_feature_detected!("movbe"),
+            "popcnt" => std::arch::is_x86_feature_detected!("popcnt"),
+            "xsave" => std::arch::is_x86_feature_detected!("xsave"),
+            "sse4.2" => std::arch::is_x86_feature_detected!("sse4.2"),
+            _ => false,
+        })
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") { "neon".to_owned() } else { "fallback".to_owned() }
+    }
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        "fallback".to_owned()
+    }
+}
+
+/// The `vello_cpu` (`fearless_simd`) x86 SIMD tier for the detected features `has`.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64", test))]
+fn simd_summary_x86(has: impl Fn(&str) -> bool) -> String {
+    const V3: [&str; 10] = ["avx2", "bmi1", "bmi2", "cmpxchg16b", "f16c", "fma", "lzcnt", "movbe", "popcnt", "xsave"];
+    let missing: Vec<&str> = V3.into_iter().filter(|name| !has(name)).collect();
+    if missing.is_empty() {
+        return "avx2".to_owned();
+    }
+    let tier = if has("sse4.2") && has("cmpxchg16b") && has("popcnt") { "sse4.2" } else { "fallback" };
+    if has("avx2") { format!("{tier} (avx2 blocked, missing: {})", missing.join(", ")) } else { tier.to_owned() }
+}
+
 /// The lines that open a run in the diagnostics log: the build, the machine, the switches in
 /// force and what the machine said about its session and adapters. `var` reads an environment
 /// variable.
@@ -102,6 +146,7 @@ pub fn header(version: &str, processors: usize, machine: &Machine, var: impl Fn(
                 None => "unknown",
             }
         ),
+        format!("simd: {}", simd_level()),
     ]
 }
 
@@ -152,7 +197,7 @@ mod tests {
 
     #[test]
     fn the_header_says_what_the_machine_said_about_its_session_and_adapters() {
-        let lines = |machine: Machine| header("1", 2, &machine, |_| None)[3..].to_vec();
+        let lines = |machine: Machine| header("1", 2, &machine, |_| None)[3..6].to_vec();
         assert_eq!(
             lines(Machine { remote: true, glass_remote: Some(true), hardware_adapter: Some(false) }),
             ["remote session: yes", "glass session: remote", "hardware adapter: no"]
@@ -162,5 +207,15 @@ mod tests {
             ["remote session: no", "glass session: local", "hardware adapter: yes"]
         );
         assert_eq!(lines(Machine::default()), ["remote session: no", "glass session: unknown", "hardware adapter: unknown"]);
+        let all = header("1", 2, &Machine::default(), |_| None);
+        assert!(all[6].starts_with("simd: "), "{all:?}");
+    }
+
+    #[test]
+    fn x86_simd_summary_reports_avx2_masked_v3_sse42_and_fallback() {
+        assert_eq!(simd_summary_x86(|_| true), "avx2");
+        assert_eq!(simd_summary_x86(|f| !matches!(f, "f16c" | "movbe")), "sse4.2 (avx2 blocked, missing: f16c, movbe)");
+        assert_eq!(simd_summary_x86(|f| matches!(f, "sse4.2" | "cmpxchg16b" | "popcnt")), "sse4.2");
+        assert_eq!(simd_summary_x86(|_| false), "fallback");
     }
 }

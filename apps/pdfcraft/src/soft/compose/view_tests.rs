@@ -201,6 +201,21 @@ impl View {
             },
         ]
     }
+
+    /// Ctrl+wheel turned by `delta` over the centre of the pages.
+    fn zoom_wheel(&self, delta: f32) -> Vec<egui::Event> {
+        let at = self.harness.state().views[0].viewport_rect().center();
+        vec![
+            egui::Event::PointerMoved(at),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Line,
+                delta: egui::vec2(0.0, delta),
+                modifiers: egui::Modifiers::COMMAND,
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
+            },
+        ]
+    }
 }
 
 /// Where the page view sits in the window: the window's size in points and its scale, the
@@ -304,7 +319,9 @@ fn the_real_page_view_scrolls_by_moving_pixels_wherever_it_sits() {
 /// What one composer spent on a frame, in microseconds: the phases of `compose` and the whole call.
 #[derive(Clone, Copy, Default)]
 struct Spent {
+    ui: f64,
     unchanged: f64,
+    tessellate: f64,
     shift: f64,
     mark: f64,
     finish: f64,
@@ -312,18 +329,28 @@ struct Spent {
     total: f64,
     pixels: u64,
     presented: u64,
+    shifted: u64,
     /// Pixels copied from the buffer when the window moves its own (`ScrollPresent`), else
     /// `presented`.
     copied: u64,
 }
 
 impl Spent {
-    fn of(composer: &Composer, unchanged: std::time::Duration, total: std::time::Duration, composed: &super::Composed) -> Self {
+    fn of(
+        composer: &Composer,
+        ui: std::time::Duration,
+        unchanged: std::time::Duration,
+        tessellate: std::time::Duration,
+        total: std::time::Duration,
+        composed: &super::Composed,
+    ) -> Self {
         let painted = &composed.painted;
         let us = |d: std::time::Duration| d.as_secs_f64() * 1e6;
         let p = composer.phases;
         Self {
+            ui: us(ui),
             unchanged: us(unchanged),
+            tessellate: us(tessellate),
             shift: us(p.shift),
             mark: us(p.mark),
             finish: us(p.finish),
@@ -331,34 +358,45 @@ impl Spent {
             total: us(total),
             pixels: painted.pixels,
             presented: painted.presented,
+            shifted: painted.shifted,
             copied: composed.scroll.as_ref().map_or(painted.presented, |scroll| scroll.copy.iter().map(|rect| area(*rect)).sum()),
         }
     }
 }
 
-/// The median of each field of `frames`.
-fn medians(frames: &[Spent]) -> Spent {
-    let median = |f: fn(&Spent) -> f64| {
+/// The percentile `pct` (0..=100) of each field of `frames`.
+fn percentile(frames: &[Spent], pct: usize) -> Spent {
+    let pick = |f: fn(&Spent) -> f64| {
         let mut v: Vec<f64> = frames.iter().map(f).collect();
         v.sort_by(f64::total_cmp);
-        v.get(v.len() / 2).copied().unwrap_or(0.0)
+        let idx = v.len().saturating_mul(pct).div_ceil(100).saturating_sub(1).min(v.len().saturating_sub(1));
+        v.get(idx).copied().unwrap_or(0.0)
     };
-    let median_u = |f: fn(&Spent) -> u64| {
+    let pick_u = |f: fn(&Spent) -> u64| {
         let mut v: Vec<u64> = frames.iter().map(f).collect();
         v.sort_unstable();
-        v.get(v.len() / 2).copied().unwrap_or(0)
+        let idx = v.len().saturating_mul(pct).div_ceil(100).saturating_sub(1).min(v.len().saturating_sub(1));
+        v.get(idx).copied().unwrap_or(0)
     };
     Spent {
-        unchanged: median(|s| s.unchanged),
-        shift: median(|s| s.shift),
-        mark: median(|s| s.mark),
-        finish: median(|s| s.finish),
-        raster: median(|s| s.raster),
-        total: median(|s| s.total),
-        pixels: median_u(|s| s.pixels),
-        presented: median_u(|s| s.presented),
-        copied: median_u(|s| s.copied),
+        ui: pick(|s| s.ui),
+        unchanged: pick(|s| s.unchanged),
+        tessellate: pick(|s| s.tessellate),
+        shift: pick(|s| s.shift),
+        mark: pick(|s| s.mark),
+        finish: pick(|s| s.finish),
+        raster: pick(|s| s.raster),
+        total: pick(|s| s.total),
+        pixels: pick_u(|s| s.pixels),
+        presented: pick_u(|s| s.presented),
+        shifted: pick_u(|s| s.shifted),
+        copied: pick_u(|s| s.copied),
     }
+}
+
+/// The median of each field of `frames`.
+fn medians(frames: &[Spent]) -> Spent {
+    percentile(frames, 50)
 }
 
 impl View {
@@ -367,7 +405,9 @@ impl View {
     fn timed_frame(&mut self, events: Vec<egui::Event>) -> (Spent, Spent, bool) {
         use std::time::Instant;
         self.harness.input_mut().events.extend(events);
+        let t = Instant::now();
         self.harness.step();
+        let ui = t.elapsed();
         let ctx = self.harness.ctx.clone();
         let scale = ctx.pixels_per_point();
         let shapes = self.harness.output().shapes.clone();
@@ -384,7 +424,9 @@ impl View {
         let t = Instant::now();
         painters.in_place.unchanged(&unmarked, scale, &none, 1.0);
         let in_place_unchanged = t.elapsed();
+        let t = Instant::now();
         let primitives = ctx.tessellate(shapes, scale);
+        let tessellate = t.elapsed();
         let [r, g, b, _] = self.harness.state().clear_color(&ctx.global_style().visuals);
         let channel = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
         let clear = egui::Color32::from_rgb(channel(r), channel(g), channel(b));
@@ -402,11 +444,105 @@ impl View {
         let in_place = painters.in_place.compose(&mut self.in_place, self.size, true, &input);
         let in_place_total = t.elapsed();
         (
-            Spent::of(&painters.shifting, shifting_unchanged, shifting_total, &composed),
-            Spent::of(&painters.in_place, in_place_unchanged, in_place_total, &in_place),
+            Spent::of(&painters.shifting, ui, shifting_unchanged, tessellate, shifting_total, &composed),
+            Spent::of(&painters.in_place, ui, in_place_unchanged, tessellate, in_place_total, &in_place),
             composed.painted.shifted > 0,
         )
     }
+
+    /// One pass with `events`, timed on the shifting painter alone (for zoom and Klassisch
+    /// benchmarks where the in-place comparison is not needed).
+    fn timed_shifting(&mut self, events: Vec<egui::Event>) -> Spent {
+        use std::time::Instant;
+        self.harness.input_mut().events.extend(events);
+        let t = Instant::now();
+        self.harness.step();
+        let ui = t.elapsed();
+        let ctx = self.harness.ctx.clone();
+        let scale = ctx.pixels_per_point();
+        let shapes = self.harness.output().shapes.clone();
+        let scroll = scroll_shift::take(&ctx).and_then(|shift| ScrollRegion::from_shift(shift.viewport, shift.offset_px, scale, self.size));
+        let floating: Vec<PixelRect> = scroll_shift::take_floating(&ctx).into_iter().map(|rect| PixelRect::from_points(rect, scale)).collect();
+        let none = TexturesDelta::default();
+        let mut painters = self.painters.borrow_mut();
+        let t = Instant::now();
+        painters.shifting.unchanged(&shapes, scale, &none, 1.0);
+        let unchanged = t.elapsed();
+        let t = Instant::now();
+        let primitives = ctx.tessellate(shapes, scale);
+        let tessellate = t.elapsed();
+        let [r, g, b, _] = self.harness.state().clear_color(&ctx.global_style().visuals);
+        let channel = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+        let clear = egui::Color32::from_rgb(channel(r), channel(g), channel(b));
+        let input = FrameInput { primitives: &primitives, scale, clear, scroll, floating: &floating };
+        let t = Instant::now();
+        let composed = painters.shifting.compose(&mut self.shifting, self.size, true, &input);
+        let total = t.elapsed();
+        Spent::of(&painters.shifting, ui, unchanged, tessellate, total, &composed)
+    }
+}
+
+fn format_spent(name: &str, s: &Spent) -> String {
+    format!(
+        "{name:<22} ui {:7.1} unchanged {:6.1} tess {:6.1} shift {:6.1} mark {:6.1} finish {:5.1} raster {:7.1} compose {:7.1} µs  drawn {:8} presented {:8} copied {:8} shifted {:8}",
+        s.ui, s.unchanged, s.tessellate, s.shift, s.mark, s.finish, s.raster, s.total, s.pixels, s.presented, s.copied, s.shifted
+    )
+}
+
+/// Times zooming 100 % → deep tiled zoom → back in a maximised 2560×1377 Klassisch window.
+/// Run with `cargo test --release -p pdfcraft zoom_bench -- --ignored --nocapture`.
+#[test]
+#[ignore = "a benchmark: run it in release with --ignored --nocapture"]
+fn zoom_bench() {
+    let layout = Layout { size: egui::vec2(2560.0, 1377.0), ui: "classic", left: "open", panel: "pages", ..BENCH };
+    let mut view = View::new(30, layout);
+    view.settle();
+    let mut zoom_frames = Vec::new();
+    // 14 notches in (crosses TILE_THRESHOLD into deep tiled zoom), then 14 notches back out,
+    // with one settle frame after each notch so newly arrived rasters are also measured.
+    for delta in std::iter::repeat_n(1.0_f32, 14).chain(std::iter::repeat_n(-1.0_f32, 14)) {
+        zoom_frames.push(view.timed_shifting(view.zoom_wheel(delta)));
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        zoom_frames.push(view.timed_shifting(Vec::new()));
+    }
+    eprintln!("zoom_bench 2560x1377 Klassisch ({} frames)", zoom_frames.len());
+    eprintln!("{}", format_spent("zoom p50", &percentile(&zoom_frames, 50)));
+    eprintln!("{}", format_spent("zoom p95", &percentile(&zoom_frames, 95)));
+}
+
+/// Times Klassisch with the left Pages panel open on a 200-page document at 2560×1377:
+/// 5/s scrolling, pointer hover over the page, and alternating top-toolbar / left-panel hover.
+/// Run with `cargo test --release -p pdfcraft classic_bench -- --ignored --nocapture`.
+#[test]
+#[ignore = "a benchmark: run it in release with --ignored --nocapture"]
+fn classic_bench() {
+    let layout = Layout { size: egui::vec2(2560.0, 1377.0), ui: "classic", left: "open", panel: "pages", ..BENCH };
+    let mut view = View::new(200, layout);
+    view.settle();
+    let mut scroll = Vec::new();
+    let mut quiet = Vec::new();
+    for i in 0..120 {
+        let events = if i % 6 == 0 { view.wheel(egui::MouseWheelUnit::Line, -1.0) } else { Vec::new() };
+        let s = view.timed_shifting(events);
+        if s.shifted > 0 {
+            scroll.push(s);
+        } else if s.pixels == 0 {
+            quiet.push(s);
+        }
+    }
+    let center = view.harness.state().views[0].viewport_rect().center();
+    let hover: Vec<Spent> =
+        (0..60).map(|i| view.timed_shifting(vec![egui::Event::PointerMoved(center + egui::vec2((i % 20) as f32 * 4.0, 0.0))])).collect();
+    let top_btn = egui::pos2(80.0, 48.0);
+    let bottom_left = egui::pos2(120.0, 1300.0);
+    let opposite_hover: Vec<Spent> =
+        (0..40).map(|i| view.timed_shifting(vec![egui::Event::PointerMoved(if i % 2 == 0 { top_btn } else { bottom_left })])).collect();
+    eprintln!("classic_bench 2560x1377 Klassisch 200 pages");
+    eprintln!("{}", format_spent("scroll 5/s p50", &percentile(&scroll, 50)));
+    eprintln!("{}", format_spent("quiet p50", &percentile(&quiet, 50)));
+    eprintln!("{}", format_spent("hover page p50", &percentile(&hover, 50)));
+    eprintln!("{}", format_spent("hover corners p50", &percentile(&opposite_hover, 50)));
+    eprintln!("{}", format_spent("hover corners p95", &percentile(&opposite_hover, 95)));
 }
 
 /// Times the painter told the scroll region against the one comparing tiles in place, in the
