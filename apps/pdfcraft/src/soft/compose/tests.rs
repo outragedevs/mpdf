@@ -826,3 +826,45 @@ fn repeat_texture_patch_still_redraws_wrapped_triangles() {
     composer.compose(&mut full, size, false, &frame);
     assert_eq!(buffer, full, "Repeat texture patch matches full repaint");
 }
+
+#[test]
+fn saturated_quad_step_falls_back_to_whole_texture_version() {
+    use egui::epaint::{ClippedPrimitive, ImageDelta, Mesh, Primitive};
+    use egui::{Color32, ColorImage, Rect, TextureId, TextureOptions, TexturesDelta, pos2};
+
+    let size = (128_usize, 128_usize);
+    let screen = Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(128.0, 128.0));
+    let id = TextureId::User(9);
+    let delta_with = |update: ImageDelta| {
+        let mut delta = TexturesDelta::default();
+        delta.set.entry(id).or_default().push(update);
+        delta
+    };
+
+    // Ultra-thin quad covering pixel column 10 (`10.4999..10.5001`) with UVs in blocks (2..3, 1):
+    // `step_x = (0.4 * 256) / 0.0002 = 512_000` exceeds `draw_quad`'s fixed-point `MAX_STEP`
+    // (65,536 texels/pixel), so the saturated step samples texel `x = 0` in block (0, 1) instead.
+    let mut mesh = Mesh::with_texture(id);
+    mesh.add_rect_with_uv(
+        Rect::from_min_max(pos2(10.4999, 8.0), pos2(10.5001, 40.0)),
+        Rect::from_min_max(pos2(0.5, 0.5), pos2(0.9, 0.9)),
+        Color32::WHITE,
+    );
+    let primitives = vec![ClippedPrimitive { clip_rect: screen, primitive: Primitive::Mesh(mesh) }];
+    let frame = super::FrameInput { primitives: &primitives, scale: 1.0, clear: Color32::WHITE, scroll: None, floating: &[] };
+    let mut composer = Composer::default();
+    let mut buffer = vec![0_u32; size.0 * size.1];
+
+    let mut init = delta_with(ImageDelta::full(ColorImage::new([256, 128], vec![Color32::WHITE; 256 * 128]), TextureOptions::LINEAR));
+    composer.take_in(&mut init, |c| c.compose(&mut buffer, size, true, &frame));
+
+    // Patch block (0, 1) — outside the quad's nominal UV blocks (2..3, 1), but actually sampled
+    // after `draw_quad` clamps `u_step`.
+    let mut patch =
+        delta_with(ImageDelta::partial([0, 64], ColorImage::new([32, 64], vec![Color32::from_rgb(20, 40, 200); 32 * 64]), TextureOptions::LINEAR));
+    let composed = composer.take_in(&mut patch, |c| c.compose(&mut buffer, size, true, &frame));
+    assert!(!composed.redrawn.is_empty(), "saturated-step quad must invalidate on block (0, 1) patch");
+    let mut full = vec![0_u32; size.0 * size.1];
+    composer.compose(&mut full, size, false, &frame);
+    assert_eq!(buffer, full, "saturated-step quad incremental repaint matches full repaint");
+}

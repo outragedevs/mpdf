@@ -137,7 +137,7 @@ impl Stored {
         }
     }
 
-    fn version_for_triangle(&self, a: &Vertex, b: &Vertex, c: &Vertex) -> u64 {
+    fn version_for_triangle(&self, a: &Vertex, b: &Vertex, c: &Vertex, scale: f32) -> u64 {
         let (w, h) = (self.texture.width(), self.texture.height());
         if w == 0 || h == 0 {
             return self.version;
@@ -151,8 +151,8 @@ impl Stored {
             return finalize(self.base_version);
         }
         const UV_LIMIT: f32 = 1.0e6;
-        let uv_ok = |uv: egui::Pos2| uv.x.is_finite() && uv.y.is_finite() && uv.x.abs() <= UV_LIMIT && uv.y.abs() <= UV_LIMIT;
-        if !(uv_ok(a.uv) && uv_ok(b.uv) && uv_ok(c.uv)) {
+        let uv_finite = |uv: egui::Pos2| uv.x.is_finite() && uv.y.is_finite() && uv.x.abs() <= UV_LIMIT && uv.y.abs() <= UV_LIMIT;
+        if !(uv_finite(a.uv) && uv_finite(b.uv) && uv_finite(c.uv)) {
             return finalize(self.version);
         }
         let (wf, hf) = (w as f32, h as f32);
@@ -166,10 +166,37 @@ impl Stored {
             let ty = clamp_idx((a.uv.y * hf).floor(), max_y, h - 1);
             (tx, tx, ty, ty)
         } else {
+            // `draw_quad` clamps its fixed-point horizontal step to 65,536 texels/pixel and its
+            // row origin to 2^36 texels. If a degenerate or extreme mesh can approach those
+            // limits, the rasteriser may sample outside `[u_min..u_max]`, so fall back to the
+            // texture-wide version.
+            const POS_LIMIT: f32 = 65_536.0;
+            const SAFE_STEP: f32 = 32_768.0;
+            let in_unit = |uv: egui::Pos2| (0.0..=1.0).contains(&uv.x) && (0.0..=1.0).contains(&uv.y);
+            let pos_ok = |p: egui::Pos2| {
+                let (px, py) = (p.x * scale, p.y * scale);
+                px.is_finite() && py.is_finite() && px.abs() <= POS_LIMIT && py.abs() <= POS_LIMIT
+            };
+            if !(scale.is_finite()
+                && scale > 0.0
+                && in_unit(a.uv)
+                && in_unit(b.uv)
+                && in_unit(c.uv)
+                && pos_ok(a.pos)
+                && pos_ok(b.pos)
+                && pos_ok(c.pos))
+            {
+                return finalize(self.version);
+            }
             let u_min = a.uv.x.min(b.uv.x).min(c.uv.x);
             let u_max = a.uv.x.max(b.uv.x).max(c.uv.x);
             let v_min = a.uv.y.min(b.uv.y).min(c.uv.y);
             let v_max = a.uv.y.max(b.uv.y).max(c.uv.y);
+            let x_span = (a.pos.x.max(b.pos.x).max(c.pos.x) - a.pos.x.min(b.pos.x).min(c.pos.x)) * scale;
+            let y_span = (a.pos.y.max(b.pos.y).max(c.pos.y) - a.pos.y.min(b.pos.y).min(c.pos.y)) * scale;
+            if !(x_span > 0.0 && y_span > 0.0 && (u_max - u_min) * wf <= x_span * SAFE_STEP && (v_max - v_min) * hf <= y_span * SAFE_STEP) {
+                return finalize(self.version);
+            }
             // Expand by 1 texel on every side to cover bilinear taps (`floor(u - 0.5)` .. `+1`),
             // `own_size` copy tolerance, and floating-point interpolation rounding.
             let tx0 = clamp_idx((u_min * wf).floor() - 1.0, max_x, w - 1);
@@ -437,7 +464,7 @@ impl Composer {
             };
             let clip = PixelRect::from_points(primitive.clip_rect, scale).intersect(window);
             let stored = self.textures.get(&mesh.texture_id);
-            let tex_ver = |a: &Vertex, b: &Vertex, c: &Vertex| stored.map_or(0, |s| s.version_for_triangle(a, b, c));
+            let tex_ver = |a: &Vertex, b: &Vertex, c: &Vertex| stored.map_or(0, |s| s.version_for_triangle(a, b, c, scale));
             // Content of the scroll region is what the page view paints in its scroll area and
             // its clip keeps inside the region. Anything else over it floats and is drawn where
             // egui put it: the backdrop behind the pages and the scroll bars over them, which
