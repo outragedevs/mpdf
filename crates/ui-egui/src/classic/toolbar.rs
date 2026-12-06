@@ -50,45 +50,55 @@ pub(crate) fn show(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
     let t = Tokens::get(ui.ctx());
     let mut cluster = None;
     let mut gear = false;
+    // Before this frame's clicks, so the click that opens the tools window isn't taken for one
+    // outside it that closes it.
+    let was_open = app.hotbar.picker_open;
     egui::Panel::top("classic_toolbar")
         .exact_size(HEIGHT)
         .frame(egui::Frame::NONE.fill(t.chrome).inner_margin(egui::Margin::symmetric(8, 0)).stroke(Stroke::new(1.0, t.divider)))
         .show(ui, |ui| {
             // Under the buttons, so a right-click on the bar between them offers its menu.
             let background = ui.interact(ui.max_rect(), ui.scope_id().with("classic-toolbar-menu"), Sense::click());
-            ui.horizontal_centered(|ui| {
-                ui.spacing_mut().item_spacing.x = 2.0;
-                let dirty = app.active_ids().and_then(|(_, id)| app.session.get(id)).is_some_and(|d| d.dirty);
-                command_button(ui, app, "save", tl!("Save ({key})"), "file.save", dirty);
-                command_button(ui, app, "printer", tl!("Print ({key})"), "print.dialog", true);
-                command_button(ui, app, "search", tl!("Find ({key})"), "edit.find", true);
-                divider(ui, &t);
-                page_controls(app, ui, &t);
-                divider(ui, &t);
-                if icons::button(ui, "mouse-pointer-2", BUTTON, app.quick_tool == QuickTool::Select, tl!("Select (V)")).clicked() {
-                    app.quick_tool = QuickTool::Select;
-                }
-                if icons::button(ui, "hand", BUTTON, app.quick_tool == QuickTool::Hand, tl!("Hand (H)")).clicked() {
-                    app.quick_tool = QuickTool::Hand;
-                }
-                divider(ui, &t);
-                zoom_controls(app, ui, &t);
-                // Read mode keeps every tool down (`enter_mode`): no quick tools then.
-                if !app.hotbar_hidden() {
+            // A narrow window (down to the smallest it may be, at any scale) scrolls the row
+            // sideways, so no button is out of reach.
+            let row = egui::ScrollArea::horizontal()
+                .id_salt("classic-toolbar-scroll")
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
+                .auto_shrink([false, false]);
+            row.show(ui, |ui| {
+                ui.horizontal_centered(|ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    let dirty = app.active_ids().and_then(|(_, id)| app.session.get(id)).is_some_and(|d| d.dirty);
+                    command_button(ui, app, "save", tl!("Save ({key})"), "file.save", dirty);
+                    command_button(ui, app, "printer", tl!("Print ({key})"), "print.dialog", true);
+                    command_button(ui, app, "search", tl!("Find ({key})"), "edit.find", true);
                     divider(ui, &t);
-                    let start = ui.cursor().left();
-                    gear = quick_tools(app, ui, &t);
-                    let end = ui.min_rect().right();
-                    cluster = Some(Rect::from_x_y_ranges(start..=end.max(start), ui.max_rect().y_range()));
-                    crate::hotbar::active_tool_controls(ui, app, &t, false);
-                }
+                    page_controls(app, ui, &t);
+                    divider(ui, &t);
+                    if icons::button(ui, "mouse-pointer-2", BUTTON, app.quick_tool == QuickTool::Select, tl!("Select (V)")).clicked() {
+                        app.quick_tool = QuickTool::Select;
+                    }
+                    if icons::button(ui, "hand", BUTTON, app.quick_tool == QuickTool::Hand, tl!("Hand (H)")).clicked() {
+                        app.quick_tool = QuickTool::Hand;
+                    }
+                    divider(ui, &t);
+                    zoom_controls(app, ui, &t);
+                    // Read mode keeps every tool down (`enter_mode`): no quick tools then.
+                    if !app.hotbar_hidden() {
+                        divider(ui, &t);
+                        let start = ui.cursor().left();
+                        gear = quick_tools(app, ui, &t);
+                        let end = ui.min_rect().right();
+                        cluster = Some(Rect::from_x_y_ranges(start..=end.max(start), ui.max_rect().y_range()));
+                        crate::hotbar::active_tool_controls(ui, app, &t, false);
+                    }
+                })
             });
-            background.context_menu(|ui| toolbar_menu(app, ui));
+            background.context_menu(|ui| gear |= toolbar_menu(app, ui));
         });
     // The Hotbar tools window, for the quick tools here.
     if let Some(anchor) = cluster {
         let mut bar = std::mem::take(&mut app.hotbar);
-        let was_open = bar.picker_open;
         let open = bar.picker_open || gear;
         crate::hotbar::picker(ui.ctx(), &mut bar, &t, anchor, (was_open, gear, open), true);
         app.hotbar = bar;
@@ -193,11 +203,13 @@ fn quick_tools(app: &mut PdfCraftApp, ui: &mut egui::Ui, t: &Tokens) -> bool {
 }
 
 /// The toolbar's right-click menu: customise the quick tools, hide the toolbars (F8), and bring
-/// back a menu bar hidden with F9.
-fn toolbar_menu(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
+/// back a menu bar hidden with F9. Returns whether the quick tools window was asked for.
+fn toolbar_menu(app: &mut PdfCraftApp, ui: &mut egui::Ui) -> bool {
     ui.set_min_width(220.0);
+    let mut customize = false;
     if ui.button(tl!("Customize quick tools…")).clicked() {
         app.hotbar.picker_open = true;
+        customize = true;
         ui.close();
     }
     let toggle = crate::viewer_prefs::TOGGLE;
@@ -214,4 +226,5 @@ fn toolbar_menu(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
             ui.close();
         }
     }
+    customize
 }

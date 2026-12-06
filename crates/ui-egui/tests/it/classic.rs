@@ -210,3 +210,64 @@ fn the_toolbar_gear_opens_the_quick_tools_window_without_docking_choices() {
     let save = h.get_by_role_and_label(Role::Button, "Select (V)").rect();
     assert!((button.center().y - save.center().y).abs() < 2.0, "in the toolbar row: {button:?}");
 }
+
+#[test]
+fn read_mode_hides_the_tool_row() {
+    let mut h = harness("classic", |app| app.set_option("tool", "comment").unwrap());
+    // The row's Close is the one beside Select's row, just under the toolbar.
+    let toolbar = h.get_by_role_and_label(Role::Button, "Select (V)").rect();
+    let in_row = |h: &Harness<'static, PdfCraftApp>| {
+        h.query_all_by_role_and_label(Role::Button, "Close").any(|n| {
+            let r = n.rect();
+            r.center().y > toolbar.bottom() && r.center().y < toolbar.bottom() + 50.0
+        })
+    };
+    assert!(in_row(&h), "the tool row shows");
+    h.state_mut().execute("view.read_mode");
+    h.run_steps(4);
+    assert!(!in_row(&h), "no tool row while reading");
+}
+
+#[test]
+fn customize_quick_tools_in_the_toolbar_menu_keeps_the_window_open() {
+    let mut h = harness("classic", |_| {});
+    // Right-click the bar between its buttons.
+    let select = h.get_by_role_and_label(Role::Button, "Select (V)").rect();
+    let at = egui::pos2(WIDTH - 60.0, select.center().y);
+    h.hover_at(at);
+    h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Secondary, pressed: true, modifiers: Default::default() });
+    h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Secondary, pressed: false, modifiers: Default::default() });
+    h.run_steps(3);
+    h.get_by_label("Customize quick tools…").click();
+    h.run_steps(4);
+    assert!(h.query_by_label("Add Tools to Hotbar").is_some(), "the click that opens it does not close it");
+}
+
+#[test]
+fn a_narrow_window_scrolls_the_toolbar_to_its_last_button() {
+    let mut h = Harness::builder().with_size(egui::vec2(480.0, 600.0)).build_eframe(|_cc| {
+        let mut app = PdfCraftApp::new();
+        app.set_option("language", "en").unwrap();
+        app.set_option("ui-layout", "classic").unwrap();
+        app.open_bytes("doc.pdf", None, pages(3)).unwrap();
+        app
+    });
+    h.run_steps(6);
+    let gear = h.get_by_role_and_label(Role::Button, "Hotbar settings").rect();
+    assert!(gear.right() > 480.0, "the row is wider than the window: {gear:?}");
+    let save = h.get_by_role_and_label(Role::Button, "Select (V)").rect();
+    h.hover_at(save.center());
+    for _ in 0..10 {
+        h.event(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(-200.0, 0.0),
+            modifiers: Default::default(),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
+        });
+        h.run_steps(2);
+    }
+    h.run_steps(4);
+    let gear = h.get_by_role_and_label(Role::Button, "Hotbar settings").rect();
+    assert!(gear.right() <= 480.0, "scrolled into reach: {gear:?}");
+}

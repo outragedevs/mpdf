@@ -146,7 +146,10 @@ pub(crate) fn top_bars(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
     }
     if app.classic_document_shown() && !app.hidden_interface().toolbar {
         toolbar::show(app, ui);
-        tool_row::show(app, ui);
+        // Read mode puts every tool down: no tool row then, though the tool stays chosen.
+        if app.mode != crate::Mode::Read {
+            tool_row::show(app, ui);
+        }
     }
 }
 
