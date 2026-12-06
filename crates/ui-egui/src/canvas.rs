@@ -2977,12 +2977,8 @@ fn track_scroll<T>(ui: &egui::Ui, view: &mut DocView, out: &egui::containers::sc
     if (scroll_offset - view.last_scroll).length() > 2.0 {
         view.pan_hold_until = now_settle + SLOW_PAN_HOLD;
         view.software_pan_hold_until = now_settle + SOFTWARE_PAN_HOLD;
-        let wake_ms = if software { 135 } else { 280 };
-        ui.ctx().request_repaint_after(std::time::Duration::from_millis(wake_ms));
-    } else if software && now_settle >= view.software_pan_hold_until && now_settle < view.pan_hold_until && !view.slow_pages.is_empty() {
-        let rest = (view.pan_hold_until - now_settle + 0.02).clamp(0.02, SLOW_PAN_HOLD);
-        ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(rest));
     }
+    request_hold_wake(ui.ctx(), now_settle, view.software_pan_hold_until, view.pan_hold_until, software, !view.slow_pages.is_empty());
     if glide != Vec2::ZERO {
         view.fling.moved((scroll_offset - view.last_scroll).length() > 0.01);
     }
@@ -3321,6 +3317,22 @@ fn tool_selects_text(tool: QuickTool, preparing: bool) -> bool {
     }
 }
 
+/// Re-requests a repaint for the next active hold boundary on every frame while a hold is active,
+/// so an earlier wake-up (such as a pointer move) cannot drop the scheduled post-settle render.
+fn request_hold_wake(ctx: &egui::Context, now: f64, software_until: f64, slow_until: f64, software: bool, has_slow: bool) {
+    let wake_at = if software && now < software_until {
+        Some(software_until)
+    } else if has_slow && now < slow_until {
+        Some(slow_until)
+    } else {
+        None
+    };
+    if let Some(until) = wake_at {
+        let delay = (until - now + 0.015).clamp(0.015, SLOW_ZOOM_HOLD + 0.03);
+        ctx.request_repaint_after(std::time::Duration::from_secs_f64(delay));
+    }
+}
+
 /// Holds sharp re-renders while the zoom is still moving: a new scale every frame would cancel the
 /// in-flight full-page interpret and restart it, so on a heavy page (a CAD plot with ~1000 images
 /// renders for seconds) the sharp raster never arrives and the view looks stuck on a soft image.
@@ -3333,12 +3345,8 @@ fn hold_sharp_renders(ui: &egui::Ui, view: &mut DocView, scale: f32) -> RenderHo
         view.last_scale = scale;
         view.sharp_hold_until = now_scale + SLOW_ZOOM_HOLD;
         view.software_sharp_hold_until = now_scale + SOFTWARE_ZOOM_HOLD;
-        let wake_ms = if software { 165 } else { 380 };
-        ui.ctx().request_repaint_after(std::time::Duration::from_millis(wake_ms));
-    } else if software && now_scale >= view.software_sharp_hold_until && now_scale < view.sharp_hold_until && !view.slow_pages.is_empty() {
-        let rest = (view.sharp_hold_until - now_scale + 0.02).clamp(0.02, SLOW_ZOOM_HOLD);
-        ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(rest));
     }
+    request_hold_wake(ui.ctx(), now_scale, view.software_sharp_hold_until, view.sharp_hold_until, software, !view.slow_pages.is_empty());
     RenderHold { slow: now_scale < view.sharp_hold_until, software: software && now_scale < view.software_sharp_hold_until }
 }
 

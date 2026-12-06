@@ -396,7 +396,7 @@ fn software_renderer_debounces_fast_zoom_and_drops_unused_old_tiles() {
     v.stale_tiles.insert((0, old_tag, 0, 0));
     v.tiles.insert((0, new_tag, 0, 0), tex("new-tile"));
 
-    let run = |v: &mut DocView, time: f64, scale: f32, tag: u64, zoom_shows_paper: bool| -> RenderHold {
+    let run = |v: &mut DocView, time: f64, scale: f32, tag: u64, zoom_shows_paper: bool| -> (RenderHold, std::time::Duration) {
         let mut hold = RenderHold::default();
         let mut out = ctx.run_ui(egui::RawInput { time: Some(time), ..Default::default() }, |ui| {
             hold = hold_sharp_renders(ui, v, scale);
@@ -410,36 +410,53 @@ fn software_renderer_debounces_fast_zoom_and_drops_unused_old_tiles() {
             );
         });
         out.textures_delta.clear();
-        hold
+        let delay = out.viewport_output.get(&egui::ViewportId::ROOT).map_or(std::time::Duration::MAX, |vo| vo.repaint_delay);
+        (hold, delay)
     };
 
     // Scale changes at t=1.0: fast page 0 (already has surface) is held on Software, while page 1
     // (no surface yet) still queues immediately. Old-zoom tiles are dropped when zoom_shows_paper.
-    let hold = run(&mut v, 1.0, 2.0, new_tag, true);
+    let (hold, delay) = run(&mut v, 1.0, 2.0, new_tag, true);
     assert!(hold.software && hold.slow);
+    assert!(delay <= std::time::Duration::from_millis(200), "wake scheduled for software hold: {delay:?}");
     assert!(!v.frame_queue.iter().any(|r| r.page == 0 && r.kind == RequestKind::Pixels), "fast page 0 held during software zoom");
     assert!(v.frame_queue.iter().any(|r| r.page == 1 && r.kind == RequestKind::Pixels), "unrendered page 1 still queues");
     assert!(!v.tiles.contains_key(&(0, old_tag, 0, 0)), "old-zoom tiles dropped with zoom_shows_paper");
     assert!(!v.stale_tiles.contains(&(0, old_tag, 0, 0)), "stale_tiles stays synced");
     assert!(v.tiles.contains_key(&(0, new_tag, 0, 0)), "current-zoom tile kept");
 
+    // An intermediate pass (e.g. pointer move) at t=1.05 with unchanged scale must re-schedule
+    // the wake-up so the held page never gets stuck waiting for the next user event.
+    let (hold, delay) = run(&mut v, 1.05, 2.0, new_tag, true);
+    assert!(hold.software);
+    assert!(delay <= std::time::Duration::from_millis(130), "wake re-scheduled after intermediate frame: {delay:?}");
+
     // Invalidated edits (STALE_TAG) bypass the software hold for fast pages.
     v.pages.insert(0, PageTex { tag: STALE_TAG, tex: tex("p0-stale") });
-    let hold = run(&mut v, 1.05, 2.0, new_tag, true);
+    let (hold, _) = run(&mut v, 1.05, 2.0, new_tag, true);
     assert!(hold.software);
     assert!(v.frame_queue.iter().any(|r| r.page == 0 && r.kind == RequestKind::Pixels), "stale edit bypasses fast software hold");
 
     // Restoring a fresh older surface, after SOFTWARE_ZOOM_HOLD (0.15 s) fast page 0 queues again
-    // even while slow hold (0.35 s) is still active.
+    // even while slow hold (0.35 s) is still active, and no further idle wake-up is scheduled when
+    // there are no slow pages.
     v.pages.insert(0, PageTex { tag: old_tag, tex: tex("p0-fresh") });
-    let hold = run(&mut v, 1.16, 2.0, new_tag, true);
+    let (hold, delay) = run(&mut v, 1.16, 2.0, new_tag, true);
     assert!(!hold.software && hold.slow);
     assert!(v.frame_queue.iter().any(|r| r.page == 0 && r.kind == RequestKind::Pixels), "fast page queues once software hold expires");
+    assert!(delay > std::time::Duration::from_secs(10), "no extra idle wake without slow pages: {delay:?}");
+
+    // When a slow page exists, the wake-up continues until SLOW_ZOOM_HOLD expires.
+    v.slow_pages.insert(0);
+    let (hold, delay) = run(&mut v, 1.16, 2.0, new_tag, true);
+    assert!(!hold.software && hold.slow);
+    assert!(delay <= std::time::Duration::from_millis(220), "slow page wake re-scheduled: {delay:?}");
+    v.slow_pages.clear();
 
     // On Wgpu, fast pages are not held during zoom and older tiles stay cached (#2196).
     v.renderer = Some(Renderer::Wgpu);
     v.tiles.insert((0, old_tag, 0, 0), tex("old-tile-wgpu"));
-    let hold = run(&mut v, 2.0, 3.0, scale_tag(3.0), false);
+    let (hold, _) = run(&mut v, 2.0, 3.0, scale_tag(3.0), false);
     assert!(!hold.software && hold.slow);
     assert!(v.frame_queue.iter().any(|r| r.page == 0 && r.kind == RequestKind::Pixels), "wgpu renders fast pages immediately");
     assert!(v.tiles.contains_key(&(0, old_tag, 0, 0)), "wgpu retains older-zoom tiles");
