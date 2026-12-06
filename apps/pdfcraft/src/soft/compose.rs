@@ -341,19 +341,26 @@ impl Composer {
     ///
     /// [`DamageTracker`]: egui::epaint::DamageTracker
     ///
-    /// The page view's marks (`scroll_shift::ContentMark`) are left out: they paint nothing, and
-    /// the tracker counts every paint callback as changed, so with them no frame would ever be
-    /// the same as the last.
-    pub(crate) fn unchanged(&mut self, shapes: &[ClippedShape], pixels_per_point: f32, textures: &TexturesDelta, feathering: f32) -> bool {
+    /// The page view's marks (`scroll_shift::ContentMark`) are temporarily replaced with
+    /// [`egui::Shape::Noop`] in place and restored afterwards: they paint nothing, and the tracker
+    /// counts every paint callback as changed, so without hiding them no frame would ever be the
+    /// same as the last — and swapping in place avoids cloning the entire shape list every frame.
+    pub(crate) fn unchanged(&mut self, shapes: &mut [ClippedShape], pixels_per_point: f32, textures: &TexturesDelta, feathering: f32) -> bool {
         let is_mark =
             |clipped: &ClippedShape| matches!(&clipped.shape, egui::Shape::Callback(callback) if scroll_shift::content_mark(callback).is_some());
+        let mut hidden: Vec<(usize, egui::Shape)> = Vec::new();
+        for (index, clipped) in shapes.iter_mut().enumerate() {
+            if is_mark(clipped) {
+                hidden.push((index, core::mem::replace(&mut clipped.shape, egui::Shape::Noop)));
+            }
+        }
         self.tracker.set_feathering(feathering);
-        let damage = if shapes.iter().any(is_mark) {
-            let painting: Vec<ClippedShape> = shapes.iter().filter(|clipped| !is_mark(clipped)).cloned().collect();
-            self.tracker.update(&painting, pixels_per_point, textures)
-        } else {
-            self.tracker.update(shapes, pixels_per_point, textures)
-        };
+        let damage = self.tracker.update(shapes, pixels_per_point, textures);
+        for (index, shape) in hidden {
+            if let Some(clipped) = shapes.get_mut(index) {
+                clipped.shape = shape;
+            }
+        }
         damage == egui::epaint::Damage::None
     }
 

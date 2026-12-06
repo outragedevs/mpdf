@@ -605,20 +605,23 @@ fn the_page_views_marks_leave_a_frame_unchanged() {
         shape: egui::Shape::rect_filled(clip.shrink(5.0), 0.0, egui::Color32::WHITE),
         transform_after_tessellation: Default::default(),
     };
-    let shapes = vec![mark(ContentMark::Start), fill.clone(), mark(ContentMark::End)];
+    let mut shapes = vec![mark(ContentMark::Start), fill.clone(), mark(ContentMark::End)];
     let mut composer = Composer::default();
     let textures = egui::TexturesDelta::default();
-    assert!(!composer.unchanged(&shapes, 1.0, &textures, 1.0), "the first frame is new");
-    assert!(composer.unchanged(&shapes, 1.0, &textures, 1.0), "the same frame again, marks and all, is unchanged");
+    assert!(!composer.unchanged(&mut shapes, 1.0, &textures, 1.0), "the first frame is new");
+    assert!(composer.unchanged(&mut shapes, 1.0, &textures, 1.0), "the same frame again, marks and all, is unchanged");
+    // Marks must be restored intact in place so tessellation still sees them.
+    assert!(matches!(&shapes[0].shape, egui::Shape::Callback(cb) if pdfcraft_ui_egui::scroll_shift::content_mark(cb) == Some(ContentMark::Start)));
+    assert!(matches!(&shapes[2].shape, egui::Shape::Callback(cb) if pdfcraft_ui_egui::scroll_shift::content_mark(cb) == Some(ContentMark::End)));
     // Any other callback still counts as changed, as egui's tracker has it.
     let other = ClippedShape {
         clip_rect: clip,
         shape: egui::Shape::Callback(egui::PaintCallback { rect: clip, callback: std::sync::Arc::new(()) }),
         transform_after_tessellation: Default::default(),
     };
-    let with_other = vec![fill.clone(), other];
-    composer.unchanged(&with_other, 1.0, &textures, 1.0);
-    assert!(!composer.unchanged(&with_other, 1.0, &textures, 1.0), "a callback that paints counts as changed");
+    let mut with_other = vec![fill.clone(), other];
+    composer.unchanged(&mut with_other, 1.0, &textures, 1.0);
+    assert!(!composer.unchanged(&mut with_other, 1.0, &textures, 1.0), "a callback that paints counts as changed");
 }
 
 /// What the window shows after `composed` is handed to it from `buffer` (`width` pixels a row):

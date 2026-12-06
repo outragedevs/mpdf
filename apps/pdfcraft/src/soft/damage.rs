@@ -178,6 +178,13 @@ fn tile_of(v: i64) -> i64 {
 impl RegionGrid {
     /// The tiles `region` shows, each starting from `seed`.
     fn new(region: ScrollRegion, seed: u64) -> Self {
+        let mut grid = Self { region, first: [0, 0], columns: 0, rows: 0, hashes: Vec::new(), floating: Vec::new() };
+        grid.reset(region, seed);
+        grid
+    }
+
+    /// Reuses this grid's backing buffers for `region` and `seed`.
+    fn reset(&mut self, region: ScrollRegion, seed: u64) {
         let visible = region.visible();
         let first = [tile_of(visible.x0), tile_of(visible.y0)];
         // The region is no larger than the window, so the counts are small.
@@ -185,7 +192,14 @@ impl RegionGrid {
         let columns = count(first[0], tile_of(visible.x1 - 1));
         let rows = count(first[1], tile_of(visible.y1 - 1));
         let tiles = columns.saturating_mul(rows);
-        Self { region, first, columns, rows, hashes: vec![seed; tiles], floating: vec![ContentRect::default(); tiles] }
+        self.region = region;
+        self.first = first;
+        self.columns = columns;
+        self.rows = rows;
+        self.hashes.clear();
+        self.hashes.resize(tiles, seed);
+        self.floating.clear();
+        self.floating.resize(tiles, ContentRect::default());
     }
 
     /// The content pixels of tile (`column`, `row`) of the grid.
@@ -269,6 +283,9 @@ pub(crate) struct Damage {
     region: Option<RegionGrid>,
     /// The last frame's, when this frame's region is the same rectangle.
     last_region: Option<RegionGrid>,
+    /// Recycled `RegionGrid` whose backing vectors are reused on the next `begin` instead of
+    /// allocating and freeing tile arrays on every frame.
+    spare_region: Option<RegionGrid>,
     /// Window pixels redrawn whatever their tiles hash: where the last frame's region was, when
     /// this frame has none there. Its tiles left out what the region drew.
     forced: Option<PixelRect>,
@@ -305,10 +322,20 @@ impl Damage {
         let region = region.and_then(|region| region.within(PixelRect::new(0, 0, width, height)));
         // Another rectangle, or none: the last frame's content tiles say nothing about this one,
         // and the window's tiles where the old region was never saw what it drew.
+        if let Some(old) = self.region.take() {
+            self.spare_region = Some(old);
+        }
         if let Some(last) = self.last_region.take_if(|last| region.is_none_or(|region| region.rect != last.region.rect)) {
             self.forced = Some(self.forced.map_or(last.region.rect, |forced| forced.union(last.region.rect)));
+            self.spare_region = Some(last);
         }
-        self.region = region.map(|region| RegionGrid::new(region, seed));
+        self.region = region.map(|region| match self.spare_region.take() {
+            Some(mut grid) => {
+                grid.reset(region, seed);
+                grid
+            }
+            None => RegionGrid::new(region, seed),
+        });
     }
 
     /// The next frame redraws everything: the pixels kept from the last one are gone or stale.
@@ -482,6 +509,9 @@ impl Damage {
         rects.extend(self.region_rects(everything_inside, forced));
         core::mem::swap(&mut self.previous, &mut self.current);
         core::mem::swap(&mut self.previous_inside, &mut self.inside);
+        if let Some(old) = self.last_region.take() {
+            self.spare_region = Some(old);
+        }
         self.last_region = self.region.take();
         merge(rects)
     }

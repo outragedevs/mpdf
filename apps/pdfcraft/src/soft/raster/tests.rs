@@ -598,3 +598,45 @@ fn single_pass_texture_conversion_packs_channels_and_tracks_opacity() {
     assert_eq!(patched.pixels[2], 0xC801_0203);
     assert_eq!(patched.pixels[3], 0xFF04_0506);
 }
+
+#[test]
+fn scaled_quad_fast_paths_match_reference_and_are_clip_invariant() {
+    let translucent_tex = |options: TextureOptions| {
+        let pixels = (0..6)
+            .flat_map(|y| {
+                (0..6).map(move |x| Color32::from_rgba_premultiplied((x * 30) as u8, (y * 30) as u8, 20, if (x + y) % 2 == 0 { 255 } else { 140 }))
+            })
+            .collect();
+        Texture::new(&egui::ColorImage::new([6, 6], pixels), options)
+    };
+    let cases = [
+        (numbered(6, 6, TextureOptions::LINEAR), Color32::WHITE),
+        (numbered(6, 6, TextureOptions::LINEAR), Color32::from_rgba_premultiplied(180, 120, 90, 200)),
+        (translucent_tex(TextureOptions::LINEAR), Color32::WHITE),
+        (numbered(6, 6, TextureOptions::NEAREST), Color32::WHITE),
+        (translucent_tex(TextureOptions::NEAREST), Color32::from_rgba_premultiplied(200, 220, 240, 255)),
+    ];
+    let rect = Rect::from_min_max(pos2(1.25, 0.75), pos2(19.5, 13.25));
+    let uvs = [
+        WHOLE,
+        Rect::from_min_max(pos2(0.15, 0.15), pos2(0.85, 0.85)),
+        Rect::from_min_max(pos2(-0.2, -0.1), pos2(1.2, 1.1)),
+        Rect::from_min_max(pos2(1.0, 0.0), pos2(0.0, 1.0)),
+    ];
+    for (tex, tint) in cases {
+        for uv in uvs {
+            let mesh = textured(rect, uv, tint);
+            let mut full = Canvas::new(24, 18);
+            full.draw(&mesh, &tex, full.all(), 1.0);
+            for clip in [PixelRect::new(3, 2, 15, 11), PixelRect::new(0, 0, 10, 8), PixelRect::new(9, 5, 22, 16)] {
+                let mut part = Canvas::new(24, 18);
+                part.draw(&mesh, &tex, clip, 1.0);
+                for y in clip.y0 as usize..clip.y1 as usize {
+                    for x in clip.x0 as usize..clip.x1 as usize {
+                        assert_eq!(part.at(x, y), full.at(x, y), "clip mismatch at ({x}, {y}) for uv={uv:?}");
+                    }
+                }
+            }
+        }
+    }
+}
