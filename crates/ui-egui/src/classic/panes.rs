@@ -199,22 +199,32 @@ pub(crate) fn tool_strip(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
                     expand = true;
                 }
                 ui.add_space(4.0);
-                for g in pane_tools("") {
-                    let on = open == Some(g.id);
-                    let (rect, resp) = ui.allocate_exact_size(vec2(STRIP_BUTTON, STRIP_BUTTON), Sense::click());
-                    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, on, tl!(g.label)));
-                    let press = theme::Press::track(ui, &resp);
-                    if on {
-                        ui.painter().rect_filled(rect, CornerRadius::same(6), hue(g));
-                    } else {
-                        press.wash(ui, rect, 6, false);
-                    }
-                    let tint = if on { egui::Color32::WHITE } else { hue(g) };
-                    icons::paint(ui, rect.translate(press.offset()), g.icon, 20.0, tint);
-                    if theme::hand(resp).on_hover_text(tl!(g.label)).clicked() {
-                        chosen = Some(g.id);
-                    }
-                }
+                // A low window (down to the smallest it may be, at any scale) scrolls the icons.
+                let icons_area = egui::ScrollArea::vertical()
+                    .id_salt("classic-tool-strip-scroll")
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
+                    .auto_shrink([false, false]);
+                icons_area.show(ui, |ui| {
+                    ui.vertical_centered(|ui| {
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        for g in pane_tools("") {
+                            let on = open == Some(g.id);
+                            let (rect, resp) = ui.allocate_exact_size(vec2(STRIP_BUTTON, STRIP_BUTTON), Sense::click());
+                            resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, on, tl!(g.label)));
+                            let press = theme::Press::track(ui, &resp);
+                            if on {
+                                ui.painter().rect_filled(rect, CornerRadius::same(6), hue(g));
+                            } else {
+                                press.wash(ui, rect, 6, false);
+                            }
+                            let tint = if on { egui::Color32::WHITE } else { hue(g) };
+                            icons::paint(ui, rect.translate(press.offset()), g.icon, 20.0, tint);
+                            if theme::hand(resp).on_hover_text(tl!(g.label)).clicked() {
+                                chosen = Some(g.id);
+                            }
+                        }
+                    })
+                });
             });
         });
     if let Some(id) = chosen {

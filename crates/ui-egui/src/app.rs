@@ -30,6 +30,17 @@ impl Default for PdfCraftApp {
 }
 
 impl PdfCraftApp {
+    /// Whichever way another tab came to the front, it shows instead of the expanded All tools view.
+    /// Before the bars (Klassisch draws a document's toolbar only when its pages show) and again
+    /// after the tab strip, which may have brought another tab to the front.
+    fn drop_stale_all_tools(&mut self) {
+        if self.all_tools_full && self.all_tools_tab != self.shown_tab() {
+            self.all_tools_full = false;
+        }
+    }
+}
+
+impl PdfCraftApp {
     /// The window's title from the active document (#3640). Done in `logic` too, which also runs
     /// while the window is hidden.
     fn sync_titles(&mut self, ctx: &egui::Context) {
@@ -1053,21 +1064,22 @@ impl PdfCraftApp {
         if self.draws_window_frame() {
             window_controls::resize_edges(&ctx);
         }
-        // Whichever way another tab came to the front, it shows instead of the expanded view.
-        if self.all_tools_full && self.all_tools_tab != self.shown_tab() {
-            self.all_tools_full = false;
-        }
+        self.drop_stale_all_tools();
         // A document can hide the toolbars, the menu and the panels around it in its tab (ISO
         // 32000-2 Table 147); the tab strip stays, and F8 brings the rest back (`viewer_prefs`).
-        let hidden = self.hidden_interface();
-        if self.classic() {
+        // Asked after the tab strip, which may bring another document to the front.
+        let hidden = if self.classic() {
             classic::top_bars(self, ui);
+            self.hidden_interface()
         } else {
             chrome::tab_strip(self, ui);
+            let hidden = self.hidden_interface();
             if !hidden.mode_bar(self.native_menu.is_some()) {
                 chrome::mode_bar(self, ui);
             }
-        }
+            hidden
+        };
+        self.drop_stale_all_tools();
         if !hidden.window_ui {
             side_panels::show(self, ui);
         }

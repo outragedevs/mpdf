@@ -271,3 +271,44 @@ fn a_narrow_window_scrolls_the_toolbar_to_its_last_button() {
     let gear = h.get_by_role_and_label(Role::Button, "Hotbar settings").rect();
     assert!(gear.right() <= 480.0, "scrolled into reach: {gear:?}");
 }
+
+#[test]
+fn escape_in_read_mode_keeps_reading() {
+    let mut h = harness("classic", |app| app.set_option("tool", "comment").unwrap());
+    h.state_mut().execute("view.read_mode");
+    h.run_steps(3);
+    h.key_press(egui::Key::Escape);
+    h.run_steps(3);
+    assert_eq!(h.state().mode, pdfcraft_ui_egui::Mode::Read, "Esc doesn't close the hidden tool and leave Read");
+}
+
+#[test]
+fn a_low_window_scrolls_the_collapsed_tool_strip() {
+    let mut h = Harness::builder().with_size(egui::vec2(900.0, 520.0)).build_eframe(|_cc| {
+        let mut app = PdfCraftApp::new();
+        app.set_option("language", "en").unwrap();
+        app.set_option("ui-layout", "classic").unwrap();
+        app.set_option("ui-scale", "125").unwrap();
+        app.open_bytes("doc.pdf", None, pages(3)).unwrap();
+        app.set_option("left", "closed").unwrap();
+        app
+    });
+    h.run_steps(6);
+    let low = |h: &Harness<'static, PdfCraftApp>| h.get_by_role_and_label(Role::Button, "Add a stamp").rect();
+    let height = h.ctx.content_rect().height();
+    assert!(low(&h).bottom() > height, "the last icon starts below the window: {:?} {height}", low(&h));
+    let first = h.get_by_role_and_label(Role::Button, "Create a PDF").rect();
+    h.hover_at(first.center());
+    for _ in 0..10 {
+        h.event(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, -200.0),
+            modifiers: Default::default(),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
+        });
+        h.run_steps(2);
+    }
+    h.run_steps(4);
+    assert!(low(&h).bottom() <= height, "scrolled into reach: {:?} {height}", low(&h));
+}

@@ -134,15 +134,20 @@ pub(crate) fn top_bars(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
     // With an own title bar (GNOME's header bar, the integrated macOS title bar) the tab strip is
     // the window's top edge, as in Modern; otherwise the menus come first, as in classic editors.
     let title_first = app.draws_window_frame() || (cfg!(target_os = "macos") && app.integrated_titlebar);
-    let menus = app.classic_menu_shown();
+    let before = app.active;
     if title_first {
         crate::chrome::tab_strip(app, ui);
     }
-    if menus {
+    if app.classic_menu_shown() {
         menu_row(app, ui);
     }
     if !title_first {
         crate::chrome::tab_strip(app, ui);
+    }
+    // Another document came to the front: its own hidden bars (Table 147) apply from the next
+    // frame, which the menu row above the tabs couldn't see yet.
+    if app.active != before {
+        ui.ctx().request_repaint();
     }
     if app.classic_document_shown() && !app.hidden_interface().toolbar {
         toolbar::show(app, ui);
