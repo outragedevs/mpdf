@@ -599,3 +599,15 @@ fn escape_on_the_werkzeuge_tab_leaves_the_documents_tool_alone() {
     h.run_steps(3);
     assert_eq!(h.state().left, pdfcraft_ui_egui::LeftPanel::Tool("comment"), "the hidden document's tool stays open");
 }
+
+#[test]
+fn full_screen_ends_preparing_a_form_with_the_pane_collapsed() {
+    let mut h = harness("classic", |app| {
+        app.set_option("tool", "form").unwrap();
+        app.set_option("left", "closed").unwrap();
+    });
+    assert!(h.state().is_preparing());
+    h.state_mut().full_screen = true;
+    h.run_steps(2);
+    assert!(!h.state().is_preparing(), "fields are filled in, not edited, in full screen");
+}

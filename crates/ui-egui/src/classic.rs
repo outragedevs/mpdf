@@ -76,10 +76,9 @@ impl PdfCraftApp {
     }
 
     /// Whether tool `panel` is open and at work. Modern: while its panel shows in the Tools pane.
-    /// Klassisch: while its row shows, the pane expanded or collapsed (the row is the tool): not in
-    /// Read mode, which hides the row, nor under the Werkzeuge tab, which hides the document. The one test for every "is this tool in use" question.
+    /// Klassisch: while [`Self::classic_tools_at_work`], the pane expanded or collapsed. The one test for every "is this tool in use" question.
     pub fn tool_in_use(&self, panel: LeftPanel) -> bool {
-        self.left == panel && if self.classic() { self.mode != crate::Mode::Read && self.classic_document_shown() } else { self.left_open }
+        self.left == panel && if self.classic() { self.classic_tools_at_work() } else { self.left_open }
     }
 
     /// The tool whose row shows under the toolbar: an open tool's catalog group, or Organize pages
@@ -176,13 +175,20 @@ pub(crate) fn top_bars(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
     if app.classic_document_shown() && !app.hidden_interface().toolbar {
         toolbar::show(app, ui);
         // Read mode puts every tool down: no tool row then, though the tool stays chosen.
-        if app.mode != crate::Mode::Read {
+        if app.classic_tools_at_work() {
             tool_row::show(app, ui);
         }
     }
 }
 
 impl PdfCraftApp {
+    /// Klassisch's open tool is at work: its document shows (not under the Werkzeuge tab), and
+    /// neither Read mode nor full screen has put the tools away (both hide its row). The one
+    /// condition for the row, Esc closing the tool, and [`Self::tool_in_use`].
+    pub(crate) fn classic_tools_at_work(&self) -> bool {
+        self.classic_document_shown() && self.mode != crate::Mode::Read && !self.full_screen
+    }
+
     /// A document's pages show (not Home, Combine files or the Werkzeuge tab): the toolbar, the
     /// tool row and the side areas belong to them.
     pub(crate) fn classic_document_shown(&self) -> bool {
