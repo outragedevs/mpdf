@@ -227,6 +227,7 @@ pub(super) fn pages(
             } else {
                 t.text_muted
             }))
+            .truncate()
             .selectable(false),
         );
         let resp = theme::hand(resp);
