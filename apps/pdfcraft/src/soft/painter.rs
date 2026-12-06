@@ -80,7 +80,7 @@ impl Painter {
     }
 
     /// Whether `shapes` look the same as the last frame's. See [`Composer::unchanged`].
-    pub(crate) fn unchanged(&mut self, shapes: &[ClippedShape], pixels_per_point: f32, textures: &TexturesDelta, feathering: f32) -> bool {
+    pub(crate) fn unchanged(&mut self, shapes: &mut [ClippedShape], pixels_per_point: f32, textures: &TexturesDelta, feathering: f32) -> bool {
         self.composer.unchanged(shapes, pixels_per_point, textures, feathering)
     }
 

@@ -209,6 +209,14 @@ impl Texture {
             && other.pixels.get(..self.pixels.len()) == Some(self.pixels.as_slice())
     }
 
+    /// Whole row `y` of texels (empty when out of bounds).
+    #[inline]
+    fn row_slice(&self, y: usize) -> &[u32] {
+        let Some(start) = y.checked_mul(self.width) else { return &[] };
+        let Some(end) = start.checked_add(self.width) else { return &[] };
+        self.pixels.get(start..end).unwrap_or(&[])
+    }
+
     /// Texels `x0..x1` of row `y`, if all of them exist.
     fn row(&self, y: i64, x0: i64, x1: i64) -> Option<&[u32]> {
         let (y, x0, x1) = (usize::try_from(y).ok()?, usize::try_from(x0).ok()?, usize::try_from(x1).ok()?);
@@ -484,6 +492,9 @@ fn draw_quad(target: &mut Target<'_>, job: &MeshJob<'_>, quad: &Quad) {
         return;
     }
     let texture = job.texture;
+    if texture.width == 0 || texture.height == 0 {
+        return;
+    }
     let (width, height) = (texture.width() as f32, texture.height() as f32);
     let (u0, v0, u1, v1) = (quad.uv_min.x * width, quad.uv_min.y * height, quad.uv_max.x * width, quad.uv_max.y * height);
     if u0 == u1 && v0 == v1 {
@@ -508,6 +519,28 @@ fn draw_quad(target: &mut Target<'_>, job: &MeshJob<'_>, quad: &Quad) {
     // point, so it is the same whichever pixel the row starts at.
     let u_step = to_fixed(f64::from(step_x), MAX_STEP);
     let u_origin = to_fixed(f64::from(u0) + (0.5 - f64::from(x0)) * f64::from(step_x), MAX_ORIGIN);
+    let exact_steps = steps_fit(u_origin, u_step, cover.x0, cover.x1);
+    let whole_exact_steps = steps_fit(u_origin, u_step, whole.x0, whole.x1);
+    let u_whole_start = fixed_at(u_origin, u_step, whole.x0);
+    let u_whole_end = fixed_at(u_origin, u_step, whole.x1.saturating_sub(1));
+    let u_start = fixed_at(u_origin, u_step, cover.x0);
+    let u_end = fixed_at(u_origin, u_step, cover.x1.saturating_sub(1));
+    let clamp_edge = texture.options.wrap_mode == TextureWrapMode::ClampToEdge;
+    let opaque_untinted = texture.opaque && tint == WHITE;
+    let half_texel: i64 = 1_i64 << (FIXED_BITS - 1);
+    let max_x = texture.width.saturating_sub(1);
+    let max_x_i64 = max_x as i64;
+    // Fast-path selection depends on `whole` rather than `cover` so clipped and unclipped passes
+    // produce identical pixels even at extreme coordinates.
+    let fixed_bilinear_ok =
+        linear && clamp_edge && whole_exact_steps && u_whole_start.checked_sub(half_texel).is_some() && u_whole_end.checked_sub(half_texel).is_some();
+    let bilinear_in_bounds = fixed_bilinear_ok && {
+        let u0s = u_start.saturating_sub(half_texel);
+        let u1s = u_end.saturating_sub(half_texel);
+        let limit = max_x_i64.checked_mul(1_i64 << FIXED_BITS).unwrap_or(i64::MAX);
+        max_x > 0 && u0s >= 0 && u1s >= 0 && u0s < limit && u1s < limit
+    };
+    let fixed_nearest_ok = !linear && clamp_edge && whole_exact_steps;
     for y in cover.y0..cover.y1 {
         let Some(row) = target.row(y, cover.x0, cover.x1) else { continue };
         // The shifts come from the mesh's texture coordinates, which may be anything: a shift that
@@ -523,8 +556,86 @@ fn draw_quad(target: &mut Target<'_>, job: &MeshJob<'_>, quad: &Quad) {
             continue;
         }
         let v = v0 + (y as f32 + 0.5 - y0) * step_y;
-        let mut u = fixed_at(u_origin, u_step, cover.x0);
-        let exact_steps = steps_fit(u_origin, u_step, cover.x0, cover.x1);
+        if fixed_bilinear_ok {
+            let vf = v - 0.5;
+            let vy = vf.floor();
+            let ty = (((vf - vy) * 256.0) as u32).min(256);
+            let yi = vy as i64;
+            let row0 = texture.row_slice(texture.wrap(yi, texture.height));
+            let row1 = texture.row_slice(texture.wrap(yi.saturating_add(1), texture.height));
+            let mut u_shifted = u_start.saturating_sub(half_texel);
+            if bilinear_in_bounds && row0.len() == texture.width && row1.len() == texture.width {
+                if opaque_untinted {
+                    for pixel in row.iter_mut() {
+                        let xi = (u_shifted >> FIXED_BITS) as usize;
+                        let tx = ((u_shifted >> (FIXED_BITS - 8)) & 0xFF) as u32;
+                        let t0 = row0.get(xi).copied().unwrap_or(0);
+                        let t1 = row0.get(xi + 1).copied().unwrap_or(0);
+                        let b0 = row1.get(xi).copied().unwrap_or(0);
+                        let b1 = row1.get(xi + 1).copied().unwrap_or(0);
+                        *pixel = lerp(lerp(t0, t1, tx), lerp(b0, b1, tx), ty);
+                        u_shifted = u_shifted.saturating_add(u_step);
+                    }
+                } else {
+                    for pixel in row.iter_mut() {
+                        let xi = (u_shifted >> FIXED_BITS) as usize;
+                        let tx = ((u_shifted >> (FIXED_BITS - 8)) & 0xFF) as u32;
+                        let t0 = row0.get(xi).copied().unwrap_or(0);
+                        let t1 = row0.get(xi + 1).copied().unwrap_or(0);
+                        let b0 = row1.get(xi).copied().unwrap_or(0);
+                        let b1 = row1.get(xi + 1).copied().unwrap_or(0);
+                        *pixel = over(*pixel, modulate(lerp(lerp(t0, t1, tx), lerp(b0, b1, tx), ty), tint));
+                        u_shifted = u_shifted.saturating_add(u_step);
+                    }
+                }
+            } else if opaque_untinted {
+                for pixel in row.iter_mut() {
+                    let xi = u_shifted >> FIXED_BITS;
+                    let tx = ((u_shifted >> (FIXED_BITS - 8)) & 0xFF) as u32;
+                    let x0 = xi.clamp(0, max_x_i64) as usize;
+                    let x1 = xi.saturating_add(1).clamp(0, max_x_i64) as usize;
+                    let t0 = row0.get(x0).copied().unwrap_or(0);
+                    let t1 = row0.get(x1).copied().unwrap_or(0);
+                    let b0 = row1.get(x0).copied().unwrap_or(0);
+                    let b1 = row1.get(x1).copied().unwrap_or(0);
+                    *pixel = lerp(lerp(t0, t1, tx), lerp(b0, b1, tx), ty);
+                    u_shifted = u_shifted.saturating_add(u_step);
+                }
+            } else {
+                for pixel in row.iter_mut() {
+                    let xi = u_shifted >> FIXED_BITS;
+                    let tx = ((u_shifted >> (FIXED_BITS - 8)) & 0xFF) as u32;
+                    let x0 = xi.clamp(0, max_x_i64) as usize;
+                    let x1 = xi.saturating_add(1).clamp(0, max_x_i64) as usize;
+                    let t0 = row0.get(x0).copied().unwrap_or(0);
+                    let t1 = row0.get(x1).copied().unwrap_or(0);
+                    let b0 = row1.get(x0).copied().unwrap_or(0);
+                    let b1 = row1.get(x1).copied().unwrap_or(0);
+                    *pixel = over(*pixel, modulate(lerp(lerp(t0, t1, tx), lerp(b0, b1, tx), ty), tint));
+                    u_shifted = u_shifted.saturating_add(u_step);
+                }
+            }
+            continue;
+        }
+        if fixed_nearest_ok {
+            let row0 = texture.row_slice(texture.wrap(v.floor() as i64, texture.height));
+            let mut u = u_start;
+            if opaque_untinted {
+                for pixel in row.iter_mut() {
+                    let xi = (from_fixed(u).floor() as i64).clamp(0, max_x_i64) as usize;
+                    *pixel = row0.get(xi).copied().unwrap_or(0);
+                    u = u.saturating_add(u_step);
+                }
+            } else {
+                for pixel in row.iter_mut() {
+                    let xi = (from_fixed(u).floor() as i64).clamp(0, max_x_i64) as usize;
+                    *pixel = over(*pixel, modulate(row0.get(xi).copied().unwrap_or(0), tint));
+                    u = u.saturating_add(u_step);
+                }
+            }
+            continue;
+        }
+        let mut u = u_start;
         for (pixel, x) in row.iter_mut().zip(cover.x0..cover.x1) {
             *pixel = over(*pixel, modulate(texture.sample(from_fixed(u), v, linear), tint));
             u = step_to(u, u_origin, u_step, x, exact_steps);

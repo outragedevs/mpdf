@@ -598,3 +598,95 @@ fn single_pass_texture_conversion_packs_channels_and_tracks_opacity() {
     assert_eq!(patched.pixels[2], 0xC801_0203);
     assert_eq!(patched.pixels[3], 0xFF04_0506);
 }
+
+#[test]
+fn scaled_quad_fast_paths_match_reference_and_are_clip_invariant() {
+    let reference_quad = |canvas: &mut Canvas, rect: Rect, uv: Rect, tex: &Texture, tint_color: Color32| {
+        let tint = pack(tint_color);
+        let (x0, y0, x1, y1) = (rect.min.x, rect.min.y, rect.max.x, rect.max.y);
+        let whole = PixelRect::new(first_center(x0), first_center(y0), first_center(x1), first_center(y1));
+        let cover = whole.intersect(canvas.all());
+        let (u0, v0, u1, v1) =
+            (uv.min.x * tex.width() as f32, uv.min.y * tex.height() as f32, uv.max.x * tex.width() as f32, uv.max.y * tex.height() as f32);
+        let (step_x, step_y) = ((u1 - u0) / (x1 - x0), (v1 - v0) / (y1 - y0));
+        let linear = tex.linear_at(step_x.abs().max(step_y.abs()));
+        let u_step = to_fixed(f64::from(step_x), MAX_STEP);
+        let u_origin = to_fixed(f64::from(u0) + (0.5 - f64::from(x0)) * f64::from(step_x), MAX_ORIGIN);
+        let exact = steps_fit(u_origin, u_step, cover.x0, cover.x1);
+        for y in cover.y0..cover.y1 {
+            let v = v0 + (y as f32 + 0.5 - y0) * step_y;
+            let mut u = fixed_at(u_origin, u_step, cover.x0);
+            for x in cover.x0..cover.x1 {
+                let idx = y as usize * canvas.width + x as usize;
+                canvas.pixels[idx] = over(canvas.pixels[idx], modulate(tex.sample(from_fixed(u), v, linear), tint));
+                u = step_to(u, u_origin, u_step, x, exact);
+            }
+        }
+    };
+    let max_channel_diff =
+        |a: u32, b: u32| -> u32 { (0..4).map(|shift| ((a >> (shift * 8)) & 0xFF).abs_diff((b >> (shift * 8)) & 0xFF)).max().unwrap_or(0) };
+    let translucent_tex = |options: TextureOptions| {
+        let pixels = (0..6)
+            .flat_map(|y| {
+                (0..6).map(move |x| Color32::from_rgba_premultiplied((x * 30) as u8, (y * 30) as u8, 20, if (x + y) % 2 == 0 { 255 } else { 140 }))
+            })
+            .collect();
+        Texture::new(&egui::ColorImage::new([6, 6], pixels), options)
+    };
+    let cases = [
+        (numbered(6, 6, TextureOptions::LINEAR), Color32::WHITE, false),
+        (numbered(6, 6, TextureOptions::LINEAR), Color32::from_rgba_premultiplied(180, 120, 90, 200), false),
+        (translucent_tex(TextureOptions::LINEAR), Color32::WHITE, false),
+        (numbered(6, 6, TextureOptions::NEAREST), Color32::WHITE, true),
+        (translucent_tex(TextureOptions::NEAREST), Color32::from_rgba_premultiplied(200, 220, 240, 255), true),
+    ];
+    let rect = Rect::from_min_max(pos2(1.25, 0.75), pos2(19.5, 13.25));
+    let uvs = [
+        WHOLE,
+        Rect::from_min_max(pos2(0.15, 0.15), pos2(0.85, 0.85)),
+        Rect::from_min_max(pos2(-0.2, -0.1), pos2(1.2, 1.1)),
+        Rect::from_min_max(pos2(1.0, 0.0), pos2(0.0, 1.0)),
+    ];
+    for (tex, tint, exact_reference) in cases {
+        for uv in uvs {
+            let mesh = textured(rect, uv, tint);
+            let mut full = Canvas::new(24, 18);
+            full.draw(&mesh, &tex, full.all(), 1.0);
+            let mut expected = Canvas::new(24, 18);
+            reference_quad(&mut expected, rect, uv, &tex, tint);
+            for y in 0..18 {
+                for x in 0..24 {
+                    if exact_reference {
+                        assert_eq!(full.at(x, y), expected.at(x, y), "nearest reference mismatch at ({x}, {y}) for uv={uv:?}");
+                    } else {
+                        assert!(
+                            max_channel_diff(full.at(x, y), expected.at(x, y)) <= 1,
+                            "bilinear reference mismatch at ({x}, {y}) for uv={uv:?}: got {:#010x}, expected {:#010x}",
+                            full.at(x, y),
+                            expected.at(x, y)
+                        );
+                    }
+                }
+            }
+            for clip in [PixelRect::new(3, 2, 15, 11), PixelRect::new(0, 0, 10, 8), PixelRect::new(9, 5, 22, 16)] {
+                let mut part = Canvas::new(24, 18);
+                part.draw(&mesh, &tex, clip, 1.0);
+                for y in clip.y0 as usize..clip.y1 as usize {
+                    for x in clip.x0 as usize..clip.x1 as usize {
+                        assert_eq!(part.at(x, y), full.at(x, y), "clip mismatch at ({x}, {y}) for uv={uv:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    // Specific texel-boundary case: enlarging a 4-texel texture to 31 pixels hits u ≈ 1.99999994
+    // at pixel 15, where `from_fixed` rounds to 2.0 and selects texel 2.
+    let boundary_tex = numbered(4, 2, TextureOptions::NEAREST);
+    let boundary_rect = Rect::from_min_max(pos2(0.0, 0.0), pos2(31.0, 2.0));
+    let mut got = Canvas::new(31, 2);
+    got.draw(&textured(boundary_rect, WHOLE, Color32::WHITE), &boundary_tex, got.all(), 1.0);
+    let mut expected = Canvas::new(31, 2);
+    reference_quad(&mut expected, boundary_rect, WHOLE, &boundary_tex, Color32::WHITE);
+    assert_eq!(got.pixels, expected.pixels, "nearest boundary sampling must match the float reference");
+}

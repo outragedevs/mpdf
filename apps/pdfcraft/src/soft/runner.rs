@@ -535,9 +535,7 @@ impl ApplicationHandler<UserEvent> for Handler<'_> {
         }
     }
 
-    fn new_events(&mut self, event_loop: &ActiveEventLoop, _cause: StartCause) {
-        self.pace(event_loop);
-    }
+    fn new_events(&mut self, _event_loop: &ActiveEventLoop, _cause: StartCause) {}
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         self.pace(event_loop);
@@ -578,12 +576,11 @@ impl ApplicationHandler<UserEvent> for Handler<'_> {
         self.pace(event_loop);
     }
 
-    fn device_event(&mut self, event_loop: &ActiveEventLoop, _device: DeviceId, event: DeviceEvent) {
+    fn device_event(&mut self, _event_loop: &ActiveEventLoop, _device: DeviceId, event: DeviceEvent) {
         if let (DeviceEvent::MouseMotion { delta }, Some(running)) = (event, self.running.as_mut())
             && running.state.on_mouse_motion(delta)
         {
             self.schedule(Instant::now());
-            self.pace(event_loop);
         }
     }
 
@@ -611,11 +608,16 @@ impl ApplicationHandler<UserEvent> for Handler<'_> {
             Reaction::Close => self.shut_down(event_loop),
             // Windows wants the resized window drawn before the handler returns, or it shows the
             // old picture stretched; not while a failed paint waits for its retry.
-            Reaction::RepaintNow if !waits_for_retry(self.retry_at, Instant::now()) => self.frame(event_loop, false),
-            Reaction::RepaintNow | Reaction::Repaint => self.schedule(Instant::now()),
+            Reaction::RepaintNow if !waits_for_retry(self.retry_at, Instant::now()) => {
+                self.frame(event_loop, false);
+                self.pace(event_loop);
+            }
+            Reaction::RepaintNow | Reaction::Repaint => {
+                self.schedule(Instant::now());
+                self.pace(event_loop);
+            }
             Reaction::Nothing => {}
         }
-        self.pace(event_loop);
     }
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
@@ -1049,7 +1051,7 @@ impl<'a> Running<'a> {
 
     /// Paints the pass's shapes, unless they look like the last frame's and nothing else asks
     /// for pixels. `Ok(true)` when something was presented.
-    fn paint(&mut self, shapes: Vec<egui::epaint::ClippedShape>, pixels_per_point: f32) -> Result<bool, String> {
+    fn paint(&mut self, mut shapes: Vec<egui::epaint::ClippedShape>, pixels_per_point: f32) -> Result<bool, String> {
         let started = Instant::now();
         // Where the pages scrolled this pass, taken every pass so none is left for a later one.
         let size = self.window.inner_size();
@@ -1074,7 +1076,7 @@ impl<'a> Running<'a> {
         let tessellation = self.ctx.tessellation_options(|options| *options);
         let feathering = if tessellation.feathering { tessellation.feathering_size_in_pixels } else { 0.0 };
         let (painter, textures) = (&mut self.painter, &self.textures);
-        let unchanged = match guarded(|| painter.unchanged(&shapes, pixels_per_point, textures, feathering)) {
+        let unchanged = match guarded(|| painter.unchanged(&mut shapes, pixels_per_point, textures, feathering)) {
             Ok(unchanged) => unchanged,
             Err(e) => {
                 self.painter.invalidate();

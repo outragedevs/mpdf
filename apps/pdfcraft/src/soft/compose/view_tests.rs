@@ -434,19 +434,19 @@ impl View {
         let ui = t.elapsed();
         let ctx = self.harness.ctx.clone();
         let scale = ctx.pixels_per_point();
-        let shapes = self.harness.output().shapes.clone();
+        let mut shapes = self.harness.output().shapes.clone();
         let scroll = scroll_shift::take(&ctx).and_then(|shift| ScrollRegion::from_published(shift, scale, self.size));
         let floating: Vec<PixelRect> = scroll_shift::take_floating(&ctx).into_iter().map(|rect| PixelRect::from_points(rect, scale)).collect();
         // The painter that compares tiles in place never sees the page view's marks, as before them.
-        let unmarked: Vec<egui::epaint::ClippedShape> =
+        let mut unmarked: Vec<egui::epaint::ClippedShape> =
             shapes.iter().filter(|c| !matches!(&c.shape, egui::Shape::Callback(cb) if scroll_shift::content_mark(cb).is_some())).cloned().collect();
         let mut painters = self.painters.borrow_mut();
         let mut delta = std::mem::take(&mut painters.last_delta);
         let t = Instant::now();
-        painters.shifting.unchanged(&shapes, scale, &delta, 1.0);
+        painters.shifting.unchanged(&mut shapes, scale, &delta, 1.0);
         let shifting_unchanged = t.elapsed();
         let t = Instant::now();
-        painters.in_place.unchanged(&unmarked, scale, &delta, 1.0);
+        painters.in_place.unchanged(&mut unmarked, scale, &delta, 1.0);
         let in_place_unchanged = t.elapsed();
         delta.clear();
         let t = Instant::now();
@@ -488,13 +488,13 @@ impl View {
         let ui = t.elapsed();
         let ctx = self.harness.ctx.clone();
         let scale = ctx.pixels_per_point();
-        let shapes = self.harness.output().shapes.clone();
+        let mut shapes = self.harness.output().shapes.clone();
         let scroll = scroll_shift::take(&ctx).and_then(|shift| ScrollRegion::from_published(shift, scale, self.size));
         let floating: Vec<PixelRect> = scroll_shift::take_floating(&ctx).into_iter().map(|rect| PixelRect::from_points(rect, scale)).collect();
         let mut painters = self.painters.borrow_mut();
         let mut delta = std::mem::take(&mut painters.last_delta);
         let t = Instant::now();
-        let unchanged = painters.shifting.unchanged(&shapes, scale, &delta, 1.0);
+        let unchanged = painters.shifting.unchanged(&mut shapes, scale, &delta, 1.0);
         let unchanged_time = t.elapsed();
         let size_u32 = (self.size.0 as u32, self.size.1 as u32);
         if unchanged && !painters.shifting.needs_whole(size_u32) {
