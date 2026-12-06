@@ -431,6 +431,10 @@ pub fn show(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
         // outermost on the right; page number and zoom are in its toolbar, so no rail.
         if app.classic_document_shown() {
             crate::classic::panes::nav_strip(app, ui);
+        }
+        // The collapsed pane wherever the expanded one would show (also on Home with a tool chosen
+        // there), so it can always be expanded again.
+        if app.classic_tool_pane_shown() {
             if !app.left_open && app.mode != Mode::Read {
                 crate::classic::panes::tool_strip(app, ui);
             } else if app.mode == Mode::Read {

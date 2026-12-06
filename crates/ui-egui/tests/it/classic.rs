@@ -472,3 +472,34 @@ fn preparing_a_form_goes_on_with_the_pane_collapsed() {
     assert!(!h.state().left_open);
     assert!(h.state().is_preparing(), "the tool row still shows, so the form is still being prepared");
 }
+
+#[test]
+fn read_mode_ends_preparing_a_form_with_the_pane_collapsed() {
+    let mut h = harness("classic", |app| {
+        app.set_option("tool", "form").unwrap();
+        app.set_option("left", "closed").unwrap();
+    });
+    assert!(h.state().is_preparing());
+    h.state_mut().execute("view.read_mode");
+    h.run_steps(3);
+    assert!(!h.state().is_preparing(), "no field editing under Read mode's hidden row");
+}
+
+#[test]
+fn the_tool_pane_collapses_to_its_strip_on_home_too() {
+    let mut h = Harness::builder().with_size(egui::vec2(WIDTH, 900.0)).build_eframe(|_cc| {
+        let mut app = PdfCraftApp::new();
+        app.set_option("language", "en").unwrap();
+        app.set_option("ui-layout", "classic").unwrap();
+        app
+    });
+    h.run_steps(4);
+    h.get_by_role_and_label(Role::Tab, "Tools").click();
+    h.run_steps(3);
+    h.get_by_label("Scan & OCR").click();
+    h.run_steps(3);
+    h.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::F4);
+    h.run_steps(3);
+    assert!(!h.state().left_open);
+    assert!(h.query_by_label("Expand the tools pane (Shift+F4)").is_some(), "the strip stays to expand it again");
+}
