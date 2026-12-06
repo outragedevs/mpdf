@@ -198,6 +198,15 @@ impl PoolParser {
         self.retire();
     }
 
+    /// Release a cached shared `Pdf` while the pool is parked so background tabs drop parser
+    /// memory; preserves `Private`, `Failed` and in-progress `Loading` states.
+    pub(super) fn release_if_ready(&self) {
+        let mut state = lock(&self.state);
+        if matches!(&*state, ParserState::Ready(_)) {
+            *state = ParserState::Empty;
+        }
+    }
+
     /// After a shared render failed or timed out: later work parses privately, per worker
     /// (for the rest of the pool's life: the old one-parser-per-worker memory use). A parser
     /// that never became ready stays failed.
@@ -210,6 +219,13 @@ impl PoolParser {
         };
         self.ready.notify_all();
     }
+}
+
+#[derive(Default)]
+struct ParkState {
+    parked: bool,
+    resume_threads: usize,
+    parked_workers: Vec<JoinHandle<()>>,
 }
 
 /// Renders pages on worker threads, most urgent request first.
@@ -226,6 +242,9 @@ impl PoolParser {
 /// waiting forever.
 pub struct RenderPool {
     pub(super) shared: Arc<Shared>,
+    /// Lock order when acquiring multiple pool mutexes:
+    /// `park_state` -> `shared.busy` -> `shared.stop` -> `wake` -> `_workers` -> `retired_workers`.
+    park_state: Mutex<ParkState>,
     wake: Mutex<Vec<SyncSender<()>>>,
     pub(super) results: ResultReceiver,
     pub(super) results_tx: Arc<WorkQueue>,
@@ -252,6 +271,7 @@ impl RenderPool {
         let results = ResultReceiver(shared.queue.clone());
         let mut pool = Self {
             shared,
+            park_state: Mutex::default(),
             wake: Mutex::new(Vec::new()),
             results,
             results_tx,
@@ -324,9 +344,93 @@ impl RenderPool {
     /// A caller still waiting for a page (or text, or a thumbnail) must keep listing it in
     /// every call, or the finished result is dropped to save memory.
     pub fn set_queue(&self, requests: Vec<RenderRequest>) {
+        let has_work = !requests.is_empty();
         let obsolete = self.shared.queue.replace(requests);
         self.shared.cancel_in_flight(&obsolete);
+        if has_work {
+            self.unpark();
+        }
         self.wake_workers();
+    }
+
+    /// Whether this pool's workers are currently parked to save OS threads and parser/image caches.
+    pub fn is_parked(&self) -> bool {
+        lock(&self.park_state).parked
+    }
+
+    /// Shut down idle worker threads and release the shared `Pdf` and per-worker caches while a
+    /// tab is hidden in the background. The next non-empty [`Self::set_queue`] transparently
+    /// restarts the same number of workers.
+    pub fn park(&self) {
+        if self.inline.is_some() {
+            return;
+        }
+        let mut ps = lock(&self.park_state);
+        ps.parked_workers.retain(|h| !h.is_finished());
+        if ps.parked {
+            return;
+        }
+        let mut cancelled_reqs = Vec::new();
+        {
+            let mut busy = lock(&self.shared.busy);
+            let stop = lock(&self.shared.stop);
+            let mut wake = lock(&self.wake);
+            let mut workers = lock(&self._workers);
+            let mut retired = lock(&self.retired_workers);
+            let active = workers.len().saturating_sub(*retired);
+            if active == 0 {
+                return;
+            }
+            for slot in busy.iter_mut() {
+                if let Some(b) = slot.take() {
+                    b.cancelled.store(true, Ordering::Release);
+                    b.valid.store(false, Ordering::Release);
+                    cancelled_reqs.push(b.request);
+                }
+            }
+            for s in stop.iter() {
+                s.store(true, Ordering::Release);
+            }
+            wake.clear();
+            ps.parked_workers.extend(workers.drain(..).filter(|h| !h.is_finished()));
+            *retired = 0;
+            ps.resume_threads = active;
+            ps.parked = true;
+        }
+        for req in cancelled_reqs {
+            self.shared.queue.retry(req);
+        }
+        self.shared.parser.release_if_ready();
+    }
+
+    fn unpark(&self) {
+        if self.inline.is_some() {
+            return;
+        }
+        let mut ps = lock(&self.park_state);
+        ps.parked_workers.retain(|h| !h.is_finished());
+        if !ps.parked {
+            return;
+        }
+        // Only recycle `busy`/`stop` slots once every previously parked worker has exited so an
+        // exiting worker can never touch a newly spawned worker's slot.
+        if ps.parked_workers.is_empty() {
+            let mut busy = lock(&self.shared.busy);
+            let mut stop = lock(&self.shared.stop);
+            busy.clear();
+            stop.clear();
+        }
+        let count = ps.resume_threads.max(1);
+        ps.parked = false;
+        let mut spawned = 0usize;
+        for _ in 0..count {
+            if self.spawn_worker() {
+                spawned += 1;
+            }
+        }
+        if spawned == 0 {
+            ps.parked = true;
+        }
     }
 
     fn wake_workers(&self) {
@@ -343,16 +447,24 @@ impl RenderPool {
             self.shared.queue.finish_inline(req);
             return Some(page);
         }
+        if self.is_parked() {
+            return self.results.try_recv().ok();
+        }
         self.watchdog();
         let page = self.results.try_recv().ok();
         // Consuming a result releases byte/count capacity. An invalid parser generation
         // can also requeue work without returning a page, so wake in both cases.
         self.wake_workers();
         page.or_else(|| {
+            let ps = lock(&self.park_state);
+            if ps.parked {
+                return None;
+            }
             let workers = lock(&self._workers).len();
             if workers == 0 || *lock(&self.retired_workers) < workers {
                 return None;
             }
+            drop(ps);
             // Count successful handles, not reserved busy slots: thread spawning
             // can fail. No worker remains able to service these pending requests.
             let request = self.shared.queue.pop()?;
@@ -372,6 +484,10 @@ impl RenderPool {
 
     /// Give up on renders that exceeded `stuck_after` (see the type docs).
     pub(super) fn watchdog(&self) {
+        let ps = lock(&self.park_state);
+        if ps.parked {
+            return;
+        }
         let mut gave_up = Vec::new();
         {
             let mut busy = lock(&self.shared.busy);
@@ -460,15 +576,21 @@ impl RenderPool {
         self
     }
 
-    /// This pool's threads that haven't exited (workers and replacements; 0 when rendering inline).
+    /// This pool's threads that haven't exited (workers, replacements and draining parked
+    /// workers; 0 when rendering inline or fully parked).
     pub fn threads(&self) -> usize {
-        lock(&self._workers).iter().filter(|h| !h.is_finished()).count()
+        let mut ps = lock(&self.park_state);
+        ps.parked_workers.retain(|h| !h.is_finished());
+        let parked = ps.parked_workers.len();
+        let active = lock(&self._workers).iter().filter(|h| !h.is_finished()).count();
+        active.saturating_add(parked)
     }
 
     /// Drop the pool but keep its threads' handles, for a caller that bounds how many render
     /// threads run at once: a render the watchdog gave up on can outlive its pool.
     pub fn retire(self) -> Retiring {
-        let handles = std::mem::take(&mut *lock(&self._workers));
+        let mut handles = std::mem::take(&mut lock(&self.park_state).parked_workers);
+        handles.extend(std::mem::take(&mut *lock(&self._workers)));
         drop(self);
         Retiring(handles)
     }
@@ -552,14 +674,22 @@ pub(super) fn worker(
                         if *shared_generation { BusyStage::SharedRender } else { BusyStage::Private }
                     },
                 );
-                if let Some(slot) = lock(&shared.busy).get_mut(id) {
-                    *slot = Some(Busy {
-                        request: req,
-                        since: std::time::Instant::now(),
-                        stage,
-                        cancelled: request_cancelled.clone(),
-                        valid: request_valid.clone(),
-                    });
+                {
+                    let mut busy = lock(&shared.busy);
+                    if stop.load(Ordering::Acquire) {
+                        drop(busy);
+                        shared.queue.retry(req);
+                        return;
+                    }
+                    if let Some(slot) = busy.get_mut(id) {
+                        *slot = Some(Busy {
+                            request: req,
+                            since: std::time::Instant::now(),
+                            stage,
+                            cancelled: request_cancelled.clone(),
+                            valid: request_valid.clone(),
+                        });
+                    }
                 }
                 if shared.queue.cancel_obsolete(req) {
                     if lock(&shared.busy).get_mut(id).is_none_or(|slot| slot.take().is_none()) {

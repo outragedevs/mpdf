@@ -92,17 +92,34 @@ impl PdfCraftApp {
         for view in &mut self.views {
             view.renderer = self.effects.renderer;
         }
+        let now = std::time::Instant::now();
         let shown_docs: std::collections::HashSet<DocId> = shown.iter().filter_map(|&i| self.views.get(i)).map(|v| v.id).collect();
+        let mut next_park: Option<std::time::Duration> = None;
         for (i, view) in self.views.iter_mut().enumerate() {
             if shown.contains(&i) {
+                view.hidden_since = None;
                 continue;
             }
             if shown_docs.contains(&view.id) {
                 // Another tab of this document is on screen, and renders through its pool.
+                view.hidden_since = None;
                 view.release_rasters();
             } else if let Some(doc) = self.session.get(view.id) {
                 view.suspend_rendering(&doc.renderer);
+                if !doc.renderer.is_inline() && !doc.renderer.is_parked() && doc.renderer.threads() > 0 {
+                    let since = *view.hidden_since.get_or_insert(now);
+                    let elapsed = now.saturating_duration_since(since);
+                    if elapsed >= crate::canvas::PARK_POOL_AFTER {
+                        doc.renderer.park();
+                    } else {
+                        let remaining = crate::canvas::PARK_POOL_AFTER.saturating_sub(elapsed);
+                        next_park = Some(next_park.map_or(remaining, |cur| cur.min(remaining)));
+                    }
+                }
             }
+        }
+        if let Some(delay) = next_park {
+            ctx.request_repaint_after(delay);
         }
         // Each document on screen once: two views of it (split view) share its render pool.
         let mut done = std::collections::HashSet::new();
@@ -194,5 +211,46 @@ mod panel_migration_tests {
         output.drop_without_applying_deltas();
         let kept = egui::PanelState::load(&ctx, new).expect("the 0.37 state");
         assert_eq!(kept.size().x, 412.0);
+    }
+
+    #[test]
+    fn hidden_tab_parks_render_pool_after_idle_and_wakes_on_return() {
+        let mut app = PdfCraftApp::new();
+        app.create_blank();
+        app.create_blank();
+        assert_eq!(app.views.len(), 2);
+        let first_id = app.views[0].id;
+        let second_id = app.views[1].id;
+        // Tab 1 (second) is active, tab 0 (first) is hidden.
+        assert_eq!(app.active, Some(1));
+        let ctx = egui::Context::default();
+
+        // First frame records hidden_since without parking immediately.
+        app.finish_render_frame(&ctx);
+        assert!(app.views[0].hidden_since.is_some());
+        assert!(app.views[1].hidden_since.is_none());
+        assert!(!app.session.get(first_id).unwrap().renderer.is_parked());
+        assert!(!app.session.get(second_id).unwrap().renderer.is_parked());
+
+        // Simulate PARK_POOL_AFTER elapsed while tab 0 remains hidden.
+        app.views[0].hidden_since = Some(std::time::Instant::now() - crate::canvas::PARK_POOL_AFTER);
+        app.finish_render_frame(&ctx);
+        let first_pool = &app.session.get(first_id).unwrap().renderer;
+        assert!(first_pool.is_parked(), "hidden tab's RenderPool must park after PARK_POOL_AFTER");
+        assert!(!app.session.get(second_id).unwrap().renderer.is_parked(), "active tab must stay unparked");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while first_pool.threads() > 0 {
+            assert!(std::time::Instant::now() < deadline, "parked tab's workers did not exit");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+
+        // Switching back to tab 0 clears hidden_since and wakes its pool on demand.
+        app.active = Some(0);
+        app.views[0].need_thumbnail(0, true);
+        app.finish_render_frame(&ctx);
+        assert!(app.views[0].hidden_since.is_none());
+        let first_pool = &app.session.get(first_id).unwrap().renderer;
+        assert!(!first_pool.is_parked(), "returning to the tab must wake its RenderPool");
+        assert!(first_pool.threads() > 0);
     }
 }
