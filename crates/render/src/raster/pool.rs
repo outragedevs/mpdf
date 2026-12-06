@@ -274,9 +274,11 @@ pub struct RenderPool {
     stuck_after: std::time::Duration,
     pub(super) replacements_left: Mutex<usize>,
     pub(super) retired_workers: Mutex<usize>,
-    /// Used when threads are unavailable (spawn failure): requests are
+    /// Used when threads are unavailable (spawn failure at startup or on unpark): requests are
     /// rendered on the calling thread inside `try_recv`, one per call.
-    inline: Option<std::cell::RefCell<PageRenderer>>,
+    inline: std::cell::RefCell<Option<PageRenderer>>,
+    #[cfg(test)]
+    pub(super) fail_spawn: std::sync::atomic::AtomicBool,
 }
 
 impl RenderPool {
@@ -289,7 +291,7 @@ impl RenderPool {
         let shared = Arc::new(Shared::default());
         let results_tx = shared.queue.clone();
         let results = ResultReceiver(shared.queue.clone());
-        let mut pool = Self {
+        let pool = Self {
             shared,
             park_state: Mutex::default(),
             wake: Mutex::new(Vec::new()),
@@ -301,19 +303,25 @@ impl RenderPool {
             stuck_after: STUCK_AFTER,
             replacements_left: Mutex::new(threads),
             retired_workers: Mutex::new(0),
-            inline: None,
+            inline: std::cell::RefCell::new(None),
+            #[cfg(test)]
+            fail_spawn: std::sync::atomic::AtomicBool::new(false),
         };
         for _ in 0..threads {
             pool.spawn_worker();
         }
         if lock(&pool._workers).is_empty() {
-            pool.inline = Some(std::cell::RefCell::new(PageRenderer::new(bytes, config)));
+            *pool.inline.borrow_mut() = Some(PageRenderer::new(bytes, config));
         }
         pool
     }
 
     /// Start one worker thread; returns whether it started.
     fn spawn_worker(&self) -> bool {
+        #[cfg(test)]
+        if self.fail_spawn.load(Ordering::Acquire) {
+            return false;
+        }
         let (id, stop) = {
             let mut busy = lock(&self.shared.busy);
             busy.push(None);
@@ -343,12 +351,12 @@ impl RenderPool {
 
     /// `true` when rendering happens on the caller's thread (no worker threads available).
     pub fn is_inline(&self) -> bool {
-        self.inline.is_some()
+        self.inline.borrow().is_some()
     }
 
     /// Snapshot the work counters collected by this pool.
     pub fn stats(&self) -> RenderStats {
-        self.inline.as_ref().map_or_else(|| self.shared.stats.snapshot(), |renderer| renderer.borrow().stats())
+        if let Some(renderer) = self.inline.borrow().as_ref() { renderer.stats() } else { self.shared.stats.snapshot() }
     }
 
     /// Change the watchdog limit (tests and benchmarks).
@@ -379,34 +387,38 @@ impl RenderPool {
     }
 
     /// Shut down idle worker threads and release the shared `Pdf` and per-worker caches while a
-    /// tab is hidden in the background. The next non-empty [`Self::set_queue`] transparently
-    /// restarts the same number of workers.
-    pub fn park(&self) {
-        if self.inline.is_some() {
-            return;
+    /// tab is hidden in the background. Returns `true` when the pool is parked. Refuses to park
+    /// while any worker is still busy or a watchdog-retired worker is still running so watchdog
+    /// recovery and thread bounds remain intact. The next non-empty [`Self::set_queue`]
+    /// transparently restarts the same number of workers (falling back to inline rendering if the
+    /// OS refuses to spawn any thread).
+    pub fn park(&self) -> bool {
+        if self.is_inline() {
+            return false;
         }
         let mut ps = lock(&self.park_state);
         ps.parked_workers.retain(|h| !h.is_finished());
         if ps.parked {
-            return;
+            return true;
         }
-        let mut cancelled_reqs = Vec::new();
         {
-            let mut busy = lock(&self.shared.busy);
+            let busy = lock(&self.shared.busy);
             let stop = lock(&self.shared.stop);
             let mut wake = lock(&self.wake);
             let mut workers = lock(&self._workers);
             let mut retired = lock(&self.retired_workers);
             let active = workers.len().saturating_sub(*retired);
             if active == 0 && ps.deferred_threads == 0 {
-                return;
+                return false;
             }
-            for slot in busy.iter_mut() {
-                if let Some(b) = slot.take() {
-                    b.cancelled.store(true, Ordering::Release);
-                    b.valid.store(false, Ordering::Release);
-                    cancelled_reqs.push(b.request);
-                }
+            if busy.iter().any(Option::is_some) {
+                return false;
+            }
+            // If a watchdog-retired worker is still running, keep the pool managed by the
+            // watchdog rather than mixing an uninterruptible thread into `parked_workers`.
+            let live = workers.iter().filter(|h| !h.is_finished()).count();
+            if live > active {
+                return false;
             }
             for s in stop.iter() {
                 s.store(true, Ordering::Release);
@@ -418,14 +430,27 @@ impl RenderPool {
             ps.deferred_threads = 0;
             ps.parked = true;
         }
-        for req in cancelled_reqs {
-            self.shared.queue.retry(req);
-        }
         self.shared.parser.park_release();
+        true
+    }
+
+    /// Whether the pool has any non-retired worker threads (used by callers deciding whether to
+    /// retry parking a background tab).
+    pub fn has_active_workers(&self) -> bool {
+        if self.is_inline() {
+            return false;
+        }
+        let ps = lock(&self.park_state);
+        if ps.parked {
+            return false;
+        }
+        let workers = lock(&self._workers).len();
+        let retired = *lock(&self.retired_workers);
+        workers > retired || ps.deferred_threads > 0
     }
 
     fn ensure_workers(&self, allow_unpark: bool) -> bool {
-        if self.inline.is_some() {
+        if self.is_inline() {
             return false;
         }
         let mut ps = lock(&self.park_state);
@@ -462,8 +487,10 @@ impl RenderPool {
                 }
             }
             if spawned == 0 {
-                ps.parked = true;
-                self.shared.parser.park_release();
+                // Match initial pool construction: if the OS refuses every worker thread, fall
+                // back to inline rendering instead of leaving pending requests unanswered.
+                *self.inline.borrow_mut() = Some(PageRenderer::new(self.bytes.clone(), self.config.clone()));
+                ps.deferred_threads = 0;
                 return false;
             }
             ps.deferred_threads = target.saturating_sub(spawned);
@@ -496,14 +523,14 @@ impl RenderPool {
     }
 
     pub fn try_recv(&self) -> Option<RenderedPage> {
-        if let Some(r) = &self.inline {
-            let req = self.shared.queue.pop()?;
-            let page = r.borrow_mut().render(req);
-            self.shared.queue.finish_inline(req);
-            return Some(page);
-        }
         if self.ensure_workers(self.shared.queue.has_demand()) {
             self.wake_workers();
+        }
+        if let Some(r) = self.inline.borrow_mut().as_mut() {
+            let req = self.shared.queue.pop()?;
+            let page = r.render(req);
+            self.shared.queue.finish_inline(req);
+            return Some(page);
         }
         if self.is_parked() {
             return self.results.try_recv().ok();

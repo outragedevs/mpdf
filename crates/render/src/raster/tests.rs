@@ -11926,7 +11926,7 @@ fn park_shuts_down_workers_releases_parser_and_unparks_on_new_work() {
 
     // Clear queue and park: workers exit and drop the cached shared Pdf.
     pool.set_queue(Vec::new());
-    pool.park();
+    assert!(pool.park());
     assert!(pool.is_parked());
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     while pool.threads() > 0 {
@@ -11957,190 +11957,108 @@ fn park_shuts_down_workers_releases_parser_and_unparks_on_new_work() {
 }
 
 #[test]
-fn park_while_request_in_flight_retries_cleanly_on_unpark() {
+fn park_refuses_while_worker_busy_and_parks_once_idle() {
     let bytes = Arc::new(shared_font_pdf(2));
     let pool = RenderPool::new(bytes, 1, RenderConfig::default());
-    *lock(&pool.shared.slow_page) = Some((0, std::time::Duration::from_millis(200)));
+    let entered = Arc::new(std::sync::Barrier::new(2));
+    let release = Arc::new(std::sync::Barrier::new(2));
+    let finished = Arc::new(std::sync::Barrier::new(2));
+    lock(&pool.shared.render_gates).push(RenderGate {
+        page: 0,
+        shared_generation: true,
+        claimed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        entered: entered.clone(),
+        release: release.clone(),
+        finished: finished.clone(),
+    });
     let req = RenderRequest { page: 0, kind: RequestKind::Pixels, scale: 1.0, ..Default::default() };
 
     pool.set_queue(vec![req]);
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while pool.shared.render_started.load(std::sync::atomic::Ordering::Acquire) == 0 {
-        assert!(std::time::Instant::now() < deadline, "worker did not start rendering");
-        std::thread::sleep(std::time::Duration::from_millis(2));
-    }
-    // Park while page 0 is mid-render: its in-flight key must be returned from `active`.
-    pool.park();
-    assert!(pool.is_parked());
-    *lock(&pool.shared.slow_page) = None;
+    entered.wait();
+    // Busy worker: park() refuses so the watchdog keeps full control over the in-flight render.
+    assert!(!pool.park());
+    assert!(!pool.is_parked());
 
-    // Resubmitting the exact same request unparks once the cancelling worker exits and completes.
-    pool.set_queue(vec![req]);
+    // Once the render finishes and the queue is cleared, park() succeeds and releases threads/Pdf.
+    release.wait();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     let page = loop {
-        assert!(std::time::Instant::now() < deadline, "timed out waiting for retried request after park");
+        assert!(std::time::Instant::now() < deadline, "timed out waiting for in-flight page");
         if let Some(page) = pool.try_recv() {
             break page;
         }
         std::thread::sleep(std::time::Duration::from_millis(2));
     };
-    assert!(!pool.is_parked());
     assert!(page.error.is_none());
-    assert!(page.width > 0 && page.height > 0);
+    pool.set_queue(Vec::new());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !pool.park() {
+        assert!(std::time::Instant::now() < deadline, "pool did not park once idle");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert!(pool.is_parked());
+    assert!(matches!(&*lock(&pool.shared.parser.state), ParserState::Empty));
 }
 
 #[test]
-fn park_during_in_flight_parse_releases_parser_once_load_finishes() {
+fn watchdog_still_recovers_blocked_worker_when_park_is_requested() {
     let bytes = Arc::new(shared_font_pdf(2));
-    let pool = RenderPool::new(bytes, 1, RenderConfig::default());
+    let mut pool = RenderPool::new(bytes, 1, RenderConfig::default());
+    pool.set_stuck_after(std::time::Duration::from_millis(15));
     let entered = Arc::new(std::sync::Barrier::new(2));
     let release = Arc::new(std::sync::Barrier::new(2));
-    *lock(&pool.shared.parse_gate) = Some(ParseGate { entered: entered.clone(), release: release.clone() });
+    let finished = Arc::new(std::sync::Barrier::new(2));
+    lock(&pool.shared.render_gates).push(RenderGate {
+        page: 0,
+        shared_generation: true,
+        claimed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        entered: entered.clone(),
+        release: release.clone(),
+        finished: finished.clone(),
+    });
     let req = RenderRequest { page: 0, kind: RequestKind::Pixels, scale: 1.0, ..Default::default() };
     pool.set_queue(vec![req]);
-
-    // Wait until the worker enters parser initialization (`ParserState::Loading`).
     entered.wait();
-    pool.set_queue(Vec::new());
-    pool.park();
-    assert!(pool.is_parked());
-    // Let parsing finish while the pool remains parked.
-    release.wait();
 
+    // Repeated park attempts while blocked never bypass the watchdog or exceed the replacement cap.
+    for _ in 0..3 {
+        assert!(!pool.park());
+        assert!(!pool.is_parked());
+    }
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let recovered = loop {
+        assert!(std::time::Instant::now() < deadline, "watchdog did not recover blocked render");
+        if let Some(page) = pool.try_recv() {
+            break page;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    };
+    assert!(recovered.error.is_none(), "replacement worker rendered page 0 privately");
+    assert_eq!(*lock(&pool.replacements_left), 0);
+    // Clean up the gated thread so the test exits cleanly.
+    release.wait();
+    finished.wait();
+}
+
+#[test]
+fn spawn_failure_on_unpark_falls_back_to_inline() {
+    let bytes = Arc::new(shared_font_pdf(2));
+    let pool = RenderPool::new(bytes, 1, RenderConfig::default());
+    let req = RenderRequest { page: 0, kind: RequestKind::Pixels, scale: 1.0, ..Default::default() };
+
+    assert!(pool.park());
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     while pool.threads() > 0 {
-        assert!(std::time::Instant::now() < deadline, "parked worker did not exit after parse finished");
+        assert!(std::time::Instant::now() < deadline, "parked worker did not exit");
         std::thread::sleep(std::time::Duration::from_millis(2));
     }
-    assert!(
-        matches!(&*lock(&pool.shared.parser.state), ParserState::Empty),
-        "parser finishing after park must drop to Empty instead of pinning Pdf in Ready"
-    );
-}
 
-#[test]
-fn try_recv_retries_unpark_when_demand_remains_pending() {
-    let bytes = Arc::new(shared_font_pdf(2));
-    let pool = RenderPool::new(bytes, 1, RenderConfig::default());
-    let req = RenderRequest { page: 0, kind: RequestKind::Pixels, scale: 1.0, ..Default::default() };
-
-    // Queue work, then park while demand remains in the queue (models a failed unpark on tab return).
+    pool.fail_spawn.store(true, std::sync::atomic::Ordering::Release);
     pool.set_queue(vec![req]);
-    pool.park();
-    assert!(pool.is_parked());
-
-    // Calling try_recv alone (without another set_queue) must unpark and deliver the page.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    let page = loop {
-        assert!(std::time::Instant::now() < deadline, "try_recv did not retry unpark for pending demand");
-        if let Some(page) = pool.try_recv() {
-            break page;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(2));
-    };
+    assert!(pool.is_inline(), "total spawn failure on unpark must fall back to inline rendering");
     assert!(!pool.is_parked());
+    let page = pool.try_recv().expect("inline fallback renders pending request immediately");
     assert!(page.error.is_none());
     assert!(page.width > 0 && page.height > 0);
-}
-
-#[test]
-fn repeated_park_unpark_with_blocked_worker_respects_thread_cap() {
-    let bytes = Arc::new(shared_font_pdf(2));
-    let pool = RenderPool::new(bytes, 1, RenderConfig::default()).without_replacements();
-    let entered = Arc::new(std::sync::Barrier::new(2));
-    let release = Arc::new(std::sync::Barrier::new(2));
-    let finished = Arc::new(std::sync::Barrier::new(2));
-    lock(&pool.shared.render_gates).push(RenderGate {
-        page: 0,
-        shared_generation: true,
-        claimed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        entered: entered.clone(),
-        release: release.clone(),
-        finished: finished.clone(),
-    });
-    let req = RenderRequest { page: 0, kind: RequestKind::Pixels, scale: 1.0, ..Default::default() };
-    pool.set_queue(vec![req]);
-    entered.wait();
-
-    // Repeated park/unpark while the single allowed worker is blocked must not spawn extras.
-    for _ in 0..5 {
-        pool.park();
-        pool.set_queue(vec![req]);
-        assert!(pool.threads() <= 1, "without_replacements pool must never exceed 1 thread, got {}", pool.threads());
-    }
-    assert!(pool.is_parked(), "pool stays parked while its sole thread budget is still draining");
-
-    // Once the blocked worker finishes and exits, try_recv unparks and completes the request.
-    release.wait();
-    finished.wait();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    let page = loop {
-        assert!(std::time::Instant::now() < deadline, "pool did not resume after blocked worker exited");
-        if let Some(page) = pool.try_recv() {
-            break page;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(2));
-    };
-    assert!(page.error.is_none());
-    assert!(!pool.is_parked());
-    assert_eq!(pool.threads(), 1);
-}
-
-#[test]
-fn partial_unpark_restores_deferred_workers_and_keeps_watchdog_replacements() {
-    let bytes = Arc::new(shared_font_pdf(2));
-    let pool = RenderPool::new(bytes, 2, RenderConfig::default());
-    let entered = Arc::new(std::sync::Barrier::new(2));
-    let release = Arc::new(std::sync::Barrier::new(2));
-    let finished = Arc::new(std::sync::Barrier::new(2));
-    lock(&pool.shared.render_gates).push(RenderGate {
-        page: 0,
-        shared_generation: true,
-        claimed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        entered: entered.clone(),
-        release: release.clone(),
-        finished: finished.clone(),
-    });
-    let req0 = RenderRequest { page: 0, kind: RequestKind::Pixels, scale: 1.0, ..Default::default() };
-    pool.set_queue(vec![req0]);
-    entered.wait();
-
-    // One worker is blocked inside render_gate while the other is idle and exits on park.
-    pool.park();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while pool.threads() > 1 {
-        assert!(std::time::Instant::now() < deadline, "idle worker did not exit on park");
-        std::thread::sleep(std::time::Duration::from_millis(2));
-    }
-
-    // Reopening the tab spawns 1 active worker (1 draining + 1 active = 2 <= cap), leaving 1 deferred,
-    // without touching the watchdog replacement budget.
-    let req1 = RenderRequest { page: 1, kind: RequestKind::Pixels, scale: 1.0, ..Default::default() };
-    pool.set_queue(vec![req1]);
-    assert!(!pool.is_parked());
-    assert_eq!(pool.threads(), 2);
-    assert_eq!(lock(&pool._workers).len(), 1);
-
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    let p1 = loop {
-        assert!(std::time::Instant::now() < deadline, "active worker did not render page 1");
-        if let Some(page) = pool.try_recv() {
-            break page;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(2));
-    };
-    assert!(p1.error.is_none());
-
-    // Once the draining worker exits, polling try_recv restores the deferred 2nd worker without
-    // another park/unpark cycle, and the pool's watchdog replacement budget stays intact.
-    release.wait();
-    finished.wait();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while lock(&pool._workers).len() < 2 {
-        assert!(std::time::Instant::now() < deadline, "deferred worker was not restored after draining thread exited");
-        let _ = pool.try_recv();
-        std::thread::sleep(std::time::Duration::from_millis(2));
-    }
-    assert_eq!(pool.threads(), 2);
-    assert_eq!(*lock(&pool.replacements_left), 2, "park/unpark must not consume watchdog replacement budget");
 }

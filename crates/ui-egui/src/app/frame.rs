@@ -106,11 +106,14 @@ impl PdfCraftApp {
                 view.release_rasters();
             } else if let Some(doc) = self.session.get(view.id) {
                 view.suspend_rendering(&doc.renderer);
-                if !doc.renderer.is_inline() && !doc.renderer.is_parked() && doc.renderer.threads() > 0 {
+                if doc.renderer.has_active_workers() {
                     let since = *view.hidden_since.get_or_insert(now);
                     let elapsed = now.saturating_duration_since(since);
                     if elapsed >= crate::canvas::PARK_POOL_AFTER {
-                        doc.renderer.park();
+                        if !doc.renderer.park() && doc.renderer.has_active_workers() {
+                            let retry = std::time::Duration::from_secs(1);
+                            next_park = Some(next_park.map_or(retry, |cur| cur.min(retry)));
+                        }
                     } else {
                         let remaining = crate::canvas::PARK_POOL_AFTER.saturating_sub(elapsed);
                         next_park = Some(next_park.map_or(remaining, |cur| cur.min(remaining)));
