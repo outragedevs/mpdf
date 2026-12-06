@@ -892,13 +892,17 @@ pub(crate) fn zoom_field(ui: &mut egui::Ui, t: &Tokens, view: &mut DocView, size
 
 /// The current page field: the page's label or number, and a typed one gone to on Enter. The rail
 /// and Klassisch's toolbar each draw it at their own `size`.
-pub(crate) fn page_field(ui: &mut egui::Ui, t: &Tokens, view: &mut DocView, labels: &[String], size: [f32; 2]) {
+pub(crate) fn page_field(ui: &mut egui::Ui, t: &Tokens, view: &mut DocView, pages: &[pdfcraft_render::PageInfo], size: [f32; 2]) {
     let page_input_id = view.page_input_id();
     // Consume replacement selection once, including when the editor has lost focus.
     let reselect = std::mem::take(&mut view.page_input_reselect);
     // Navigation updates the idle display, never the text being edited.
     if !ui.memory(|m| m.has_focus(page_input_id)) {
-        view.page_input = view.current_page_label(labels.get(view.current).map(String::as_str));
+        let current_label = pages.get(view.current).map(|p| p.label.as_str());
+        let desired = view.current_page_label(current_label);
+        if view.page_input != desired {
+            view.page_input = desired;
+        }
     } else if reselect {
         // The replacement changed the label while egui retained this editor's cursor.
         let mut state = egui::TextEdit::load_state(ui.ctx(), page_input_id).unwrap_or_default();
@@ -919,9 +923,9 @@ pub(crate) fn page_field(ui: &mut egui::Ui, t: &Tokens, view: &mut DocView, labe
         if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
             // A page label first (logical page numbers, as Acrobat), then a number.
             let typed = view.page_input.clone();
-            view.go_to_typed(&typed, labels);
+            view.go_to_typed_pages(&typed, pages);
         }
-        view.page_input = view.current_page_label(labels.get(view.current).map(String::as_str));
+        view.page_input = view.current_page_label(pages.get(view.current).map(|p| p.label.as_str()));
     }
 }
 
@@ -941,7 +945,6 @@ pub fn right_rail(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
         !doc.info.attachments.is_empty(),
     );
     let page_count = doc.info.pages.len();
-    let labels: Vec<String> = doc.info.pages.iter().map(|p| p.label.clone()).collect();
     let item = |panel: RightPanel, icon: &str, label: &str, marker: Option<&str>| {
         let item = RailItem::new(panel, icons::source(icon), tl!(label)).marker(marker.is_some());
         match marker {
@@ -965,6 +968,7 @@ pub fn right_rail(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
     items.push(item(RightPanel::Tags, "tag", "Tags", None));
     // The template buttons sit above the panel items, in room kept free at the rail's top.
     let templates = crate::template_buttons::height(app);
+    let Some(pages) = app.session.get(id).map(|doc| doc.info.pages.as_slice()) else { return };
     let view = &mut app.views[index];
     let mut page_display = None;
     let margin = egui::Margin { left: 1, right: 1, top: 8 + templates.ceil() as i8, bottom: 8 };
@@ -1034,7 +1038,7 @@ pub fn right_rail(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
                     }
                 }
                 let font = theme::regular(11.0);
-                let mut position = page_position(view.current, page_count, labels.get(view.current).map_or("", String::as_str));
+                let mut position = page_position(view.current, page_count, pages.get(view.current).map_or("", |p| p.label.as_str()));
                 if widgets::text_width(ui, &position, &font) > ui.available_width() {
                     position = page_count.to_string();
                 }
@@ -1042,7 +1046,7 @@ pub fn right_rail(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
                 let shown = if view.current < page_count { view.current + 1 } else { page_count };
                 let of = crate::i18n::fmt(tl!("Page {p} of {n}"), &[("p", &shown.to_string()), ("n", &page_count.to_string())]);
                 ui.label(egui::RichText::new(position).font(font).color(t.text_muted)).on_hover_text(of);
-                page_field(ui, &t, view, &labels, RAIL_FIELD_SIZE);
+                page_field(ui, &t, view, pages, RAIL_FIELD_SIZE);
             });
         });
     if templates > 0.0 {

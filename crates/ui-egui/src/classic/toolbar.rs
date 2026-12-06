@@ -118,8 +118,8 @@ pub(crate) fn show(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
 fn page_controls(app: &mut PdfCraftApp, ui: &mut egui::Ui, t: &Tokens) {
     let Some((index, id)) = app.active_ids() else { return };
     let Some(doc) = app.session.get(id) else { return };
-    let labels: Vec<String> = doc.info.pages.iter().map(|p| p.label.clone()).collect();
-    let count = labels.len();
+    let pages = doc.info.pages.as_slice();
+    let count = pages.len();
     let Some(view) = app.views.get_mut(index) else { return };
     let at_start = view.current == 0;
     let at_end = view.current + 1 >= count;
@@ -132,7 +132,7 @@ fn page_controls(app: &mut PdfCraftApp, ui: &mut egui::Ui, t: &Tokens) {
         view.step_page(true);
     }
     ui.add_space(4.0);
-    crate::chrome::page_field(ui, t, view, &labels, PAGE_FIELD);
+    crate::chrome::page_field(ui, t, view, pages, PAGE_FIELD);
     let of = format!("/ {count}");
     ui.label(egui::RichText::new(of).font(theme::regular(12.5)).color(t.text_muted));
 }

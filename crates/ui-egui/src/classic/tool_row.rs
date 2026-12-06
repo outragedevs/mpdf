@@ -81,11 +81,12 @@ pub(crate) fn show(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
                     for item in items(g) {
                         let label = tl!(item.label);
                         let caret = !item.actions.is_empty();
+                        let width = item_width(ui, label, caret);
                         // What doesn't fit stays in the tool pane, which shows the whole panel.
-                        if item_width(ui, label, caret) > ui.available_width() {
+                        if width > ui.available_width() {
                             break;
                         }
-                        if let Some(id) = entry(app, ui, &t, g, item) {
+                        if let Some(id) = entry(app, ui, &t, g, item, label, caret, width) {
                             run = Some(id);
                         }
                     }
@@ -101,10 +102,17 @@ pub(crate) fn show(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
 
 /// One entry: the icon in the tool's colour and the label. An entry with further commands opens
 /// their menu, as in the tool's panel. Returns the command chosen.
-fn entry(app: &PdfCraftApp, ui: &mut egui::Ui, t: &Tokens, g: &ToolGroup, item: &ToolItem) -> Option<&'static str> {
-    let label = tl!(item.label);
-    let caret = !item.actions.is_empty();
-    let width = item_width(ui, label, caret);
+#[allow(clippy::too_many_arguments)]
+fn entry(
+    app: &PdfCraftApp,
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    g: &ToolGroup,
+    item: &ToolItem,
+    label: &str,
+    caret: bool,
+    width: f32,
+) -> Option<&'static str> {
     let enabled = item.actions.is_empty() && pdfcraft_engine::commands::command(item.command).is_some_and(|spec| app.command_enabled(spec))
         || caret
         || app.active.is_none();
