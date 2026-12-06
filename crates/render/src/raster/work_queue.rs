@@ -148,6 +148,11 @@ impl WorkQueue {
         obsolete
     }
 
+    /// `true` when no worker is executing or publishing a result for this queue.
+    pub(super) fn is_idle(&self) -> bool {
+        lock(&self.state).active.is_empty()
+    }
+
     #[cfg(test)]
     pub(super) fn has_results(&self) -> bool {
         !lock(&self.state).results.is_empty()

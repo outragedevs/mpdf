@@ -420,7 +420,7 @@ impl RenderPool {
             if active == 0 && ps.deferred_threads == 0 {
                 return false;
             }
-            if busy.iter().any(Option::is_some) {
+            if busy.iter().any(Option::is_some) || !self.shared.queue.is_idle() {
                 return false;
             }
             // If a watchdog-retired worker is still running, keep the pool managed by the
