@@ -1232,9 +1232,48 @@ mod restart_password_tests {
 mod async_autosave_tests {
     use super::idle_tests::TestDir;
     use super::*;
-    use std::sync::Barrier;
     use std::sync::atomic::AtomicUsize;
     use std::time::{Duration, Instant};
+
+    /// Unwind-safe gate for holding the background writer inside its test hook: dropping the
+    /// guard always releases the worker so a failing assertion never deadlocks
+    /// `AutosaveWriter::drop`.
+    struct GateGuard {
+        state: Arc<(Mutex<bool>, Condvar)>,
+    }
+
+    impl GateGuard {
+        fn release(&self) {
+            let mut released = lock_writer(&self.state.0);
+            *released = true;
+            self.state.1.notify_all();
+        }
+    }
+
+    impl Drop for GateGuard {
+        fn drop(&mut self) {
+            self.release();
+        }
+    }
+
+    fn test_gate() -> (std::sync::mpsc::Receiver<()>, GateGuard, WriteHook) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let state = Arc::new((Mutex::new(false), Condvar::new()));
+        let guard = GateGuard { state: state.clone() };
+        let hook: WriteHook = Arc::new(move |_| {
+            let _ = tx.send(());
+            let mut released = lock_writer(&state.0);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !*released {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                released = state.1.wait_timeout(released, remaining).unwrap_or_else(PoisonError::into_inner).0;
+            }
+        });
+        (rx, guard, hook)
+    }
 
     fn frame(app: &mut PdfCraftApp, ctx: &egui::Context, now: Instant) -> Duration {
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
@@ -1253,13 +1292,8 @@ mod async_autosave_tests {
         app.ctx = Some(ctx.clone());
         app.enable_recovery(store.clone());
 
-        let entered = Arc::new(Barrier::new(2));
-        let release = Arc::new(Barrier::new(2));
-        let (e, r) = (entered.clone(), release.clone());
-        app.autosave_writer.set_write_hook(Some(Arc::new(move |_| {
-            e.wait();
-            r.wait();
-        })));
+        let (entered, gate, hook) = test_gate();
+        app.autosave_writer.set_write_hook(Some(hook));
 
         let bytes = app.session.create_blank(200.0, 300.0, 1).unwrap();
         let id = app.session.open_new("Work.pdf", bytes).unwrap();
@@ -1269,9 +1303,9 @@ mod async_autosave_tests {
         // Reaching AUTOSAVE_SECS returns immediately on the UI thread while the background writer
         // is still blocked in the write hook.
         frame(&mut app, &ctx, base + Duration::from_secs(60));
-        entered.wait();
+        entered.recv_timeout(Duration::from_secs(5)).expect("background writer started");
         assert!(store.list().is_empty(), "disk write happens on the background thread, not inline");
-        release.wait();
+        gate.release();
 
         app.flush_autosave();
         assert_eq!(store.list().len(), 1);
@@ -1290,23 +1324,21 @@ mod async_autosave_tests {
         let store = RecoveryStore::new(dir.path().join("recovery"));
         let mut writer = AutosaveWriter::default();
 
-        let entered = Arc::new(Barrier::new(2));
-        let release = Arc::new(Barrier::new(2));
+        let (entered, gate, k1_hook) = test_gate();
         let k2_writes = Arc::new(AtomicUsize::new(0));
-        let (e, r, c) = (entered.clone(), release.clone(), k2_writes.clone());
+        let count = k2_writes.clone();
         writer.set_write_hook(Some(Arc::new(move |key| {
             if key == "k1" {
-                e.wait();
-                r.wait();
+                k1_hook(key);
             } else if key == "k2" {
-                c.fetch_add(1, Ordering::Relaxed);
+                count.fetch_add(1, Ordering::Relaxed);
             }
         })));
 
         let meta =
             |key: &str| RecoveryMeta { key: key.into(), name: format!("{key}.pdf"), path: None, saved_at: 1, encrypted: false, instance: None };
         writer.enqueue(pdfcraft_engine::DocId(1), store.clone(), meta("k1"), Arc::new(b"%PDF-1.7-k1".to_vec()), None).unwrap();
-        entered.wait();
+        entered.recv_timeout(Duration::from_secs(5)).expect("k1 write started");
 
         // While k1 is blocked in flight, enqueue two versions of k2; the first must be coalesced
         // away and only the newest bytes written once.
@@ -1316,7 +1348,7 @@ mod async_autosave_tests {
         writer.enqueue(pdfcraft_engine::DocId(2), store.clone(), meta("k2"), Arc::new(b"%PDF-1.7-v2".to_vec()), None).unwrap();
         assert!(v1_weak.upgrade().is_none(), "superseded snapshot buffer must be dropped immediately");
 
-        release.wait();
+        gate.release();
         assert!(writer.flush().is_empty());
         assert_eq!(k2_writes.load(Ordering::Relaxed), 1, "coalesced key must write only once");
         assert_eq!(store.read("k2").unwrap(), b"%PDF-1.7-v2");
@@ -1331,26 +1363,21 @@ mod async_autosave_tests {
         app.ctx = Some(ctx.clone());
         app.enable_recovery(store.clone());
 
-        let entered = Arc::new(Barrier::new(2));
-        let release = Arc::new(Barrier::new(2));
-        let (e, r) = (entered.clone(), release.clone());
-        app.autosave_writer.set_write_hook(Some(Arc::new(move |_| {
-            e.wait();
-            r.wait();
-        })));
+        let (entered, gate, hook) = test_gate();
+        app.autosave_writer.set_write_hook(Some(hook));
 
         let bytes = app.session.create_blank(200.0, 300.0, 1).unwrap();
         let id = app.session.open_new("Work.pdf", bytes).unwrap();
         let base = Instant::now();
         frame(&mut app, &ctx, base);
         frame(&mut app, &ctx, base + Duration::from_secs(60));
-        entered.wait();
+        entered.recv_timeout(Duration::from_secs(5)).expect("in-flight write started");
 
         // Release the in-flight write concurrently with `forget_recovery`: forgetting must wait
         // for the in-flight write to finish before removing the files so they are never resurrected.
         let unblocker = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(20));
-            release.wait();
+            gate.release();
         });
         app.forget_recovery(id);
         unblocker.join().unwrap();
@@ -1366,6 +1393,13 @@ mod async_autosave_tests {
         std::fs::write(&store_dir, b"").unwrap();
         let store = RecoveryStore::new(&store_dir);
         let ctx = egui::Context::default();
+        let repainted = Arc::new(AtomicBool::new(false));
+        let repainted_flag = repainted.clone();
+        ctx.set_request_repaint_callback(move |info| {
+            if info.delay.is_zero() {
+                repainted_flag.store(true, Ordering::Release);
+            }
+        });
         let mut app = PdfCraftApp::new();
         app.ctx = Some(ctx.clone());
         app.enable_recovery(store.clone());
@@ -1374,13 +1408,14 @@ mod async_autosave_tests {
         let _id = app.session.open_new("Retry.pdf", bytes).unwrap();
         let base = Instant::now();
         frame(&mut app, &ctx, base);
+        repainted.store(false, Ordering::Release);
         frame(&mut app, &ctx, base + Duration::from_secs(60));
 
-        // Wait for the background failure to land, then poll via `autosave_tick`: the document must
-        // become due again and schedule its next retry deadline.
+        // Wait for both the failure flag and the worker's immediate `request_repaint()` callback
+        // before polling so settling frames cannot race with the repaint notification.
         let deadline = Instant::now() + Duration::from_secs(5);
-        while !app.autosave_writer.shared.has_failures.load(Ordering::Acquire) {
-            assert!(Instant::now() < deadline, "background write did not report failure");
+        while !app.autosave_writer.shared.has_failures.load(Ordering::Acquire) || !repainted.load(Ordering::Acquire) {
+            assert!(Instant::now() < deadline, "background write did not report failure and request repaint");
             std::thread::sleep(Duration::from_millis(2));
         }
         let mut delay = frame(&mut app, &ctx, base + Duration::from_secs(61));
