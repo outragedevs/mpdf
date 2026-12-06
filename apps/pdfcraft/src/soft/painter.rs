@@ -115,17 +115,18 @@ impl Painter {
     }
 
     /// Windows asked for `rect` of the window and nothing in it changed: copies it from the pixels
-    /// presented last. Before the surface has presented anything there is nothing to copy; the
-    /// area is then owed by the next frame, which [`Self::needs_whole`] says must be drawn whole,
-    /// and that is not an error. If copying fails the next frame is drawn and presented whole.
-    pub(crate) fn present_kept(&mut self, rect: PixelRect) -> Result<(), String> {
-        let Some(damage) = present_rect(rect) else { return Ok(()) };
+    /// presented last. Returns `Ok(true)` when pixels were copied and flushed to the window, or
+    /// `Ok(false)` when `rect` was empty or the surface has no presented picture yet (the area is
+    /// then owed by the next frame, which [`Self::needs_whole`] says must be drawn whole). If
+    /// copying fails the next frame is drawn and presented whole.
+    pub(crate) fn present_kept(&mut self, rect: PixelRect) -> Result<bool, String> {
+        let Some(damage) = present_rect(rect) else { return Ok(false) };
         if !self.kept {
             self.composer.expose(rect);
-            return Ok(());
+            return Ok(false);
         }
         let copied = self.surface.present_kept(&[damage]).map_err(|e| e.to_string());
-        flushed(copied, flush_gdi).map_err(|e| {
+        flushed(copied, flush_gdi).map(|()| true).map_err(|e| {
             self.composer.present_failed();
             self.composer.expose(rect);
             format!("the window's kept pixels couldn't be shown again: {e}")
