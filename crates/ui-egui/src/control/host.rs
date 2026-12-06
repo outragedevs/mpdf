@@ -155,8 +155,10 @@ impl Host for crate::PdfCraftApp {
             // Home's pinned folders, in order, and whether each is folded down to its heading.
             "pinned_folders": self.pinned.folders.iter().map(|f| json!({ "folder": f, "collapsed": self.pinned.collapsed.contains(f) })).collect::<Vec<_>>(),
             "left_panel": if self.left_open { json!(format!("{:?}", self.left)) } else { Value::Null },
-            "tools_side": if self.side_panels.tools_on_right() { "right" } else { "left" },
-            "rail_side": if self.side_panels.rail_on_right() { "right" } else { "left" },
+            // Where the panes are: Klassisch's places are fixed (tools right, navigation left);
+            // Modern's choice stays stored for Modern.
+            "tools_side": if self.classic() || self.side_panels.tools_on_right() { "right" } else { "left" },
+            "rail_side": if !self.classic() && self.side_panels.rail_on_right() { "right" } else { "left" },
             "right_panel": self.right.map(|r| format!("{r:?}")),
             "hidden_interface": self.hidden_interface().to_json(),
             "dialog": self.dialog.map(|d| format!("{d:?}")),

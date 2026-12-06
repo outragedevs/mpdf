@@ -284,11 +284,13 @@ fn migrate(old: &Value) -> Option<Restored> {
     Some(Restored { panels, tools_open: Some(tools_open), side_closed: !side_open })
 }
 
-/// What `ui.panel` and `ui.state` report.
+/// What `ui.panel` and `ui.state` report: where the panes are (Klassisch's fixed places, while
+/// Modern's own choice stays stored for Modern).
 pub fn state(app: &PdfCraftApp) -> Value {
     let panels = &app.side_panels;
+    let tools_side = if app.classic() { ToolsSide::Right } else { panels.tools_side };
     json!({
-        "tools_side": panels.tools_side,
+        "tools_side": tools_side,
         "tools_open": app.left_open,
         "tools_width": panels.tools_width,
         "side_open": app.right.is_some(),
