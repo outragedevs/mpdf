@@ -915,6 +915,21 @@ fn acquire_worker_pdf<'a>(
     }
 }
 
+/// Clear `shared.busy[id]` after a render attempt, retiring the shared parser first on panic so
+/// `park()` can never race a fresh `Loading` generation against retirement. Returns `true` if the
+/// watchdog had already cleared the slot (the worker should exit).
+fn finish_worker_busy(shared: &Shared, id: usize, panicked: bool, config_valid: &AtomicBool, parser_valid: Option<&Arc<AtomicBool>>) -> bool {
+    let mut slots = lock(&shared.busy);
+    if panicked && slots.get(id).is_some_and(Option::is_some) {
+        if let Some(pv) = parser_valid {
+            shared.parser.retire_if_current(Some(pv));
+        } else if config_valid.load(Ordering::Acquire) {
+            shared.parser.retire_if_current(None);
+        }
+    }
+    slots.get_mut(id).is_none_or(|slot| slot.take().is_none())
+}
+
 pub(super) fn worker(
     id: usize,
     bytes: Arc<Vec<u8>>,
@@ -1107,16 +1122,8 @@ pub(super) fn worker(
                 let request_warnings = take_warnings(&warnings);
                 let panicked = matches!(r, Err((_, true)));
                 // If the watchdog cleared our slot meanwhile, it already answered for this request
-                // and started a replacement: drop the late result and retire. Retire the shared
-                // parser *before* clearing `busy[id]` so `park()` can never observe an idle slot
-                // and race a fresh `Loading` generation against this worker's `abandon()`.
-                let abandoned = {
-                    let mut slots = lock(&shared.busy);
-                    if panicked && config_valid.load(Ordering::Acquire) && slots.get(id).is_some_and(Option::is_some) {
-                        shared.parser.retire_if_current(parser_valid.as_ref());
-                    }
-                    slots.get_mut(id).is_none_or(|slot| slot.take().is_none())
-                };
+                // and started a replacement: drop the late result and retire.
+                let abandoned = finish_worker_busy(&shared, id, panicked, &config_valid, parser_valid.as_ref());
                 if abandoned {
                     #[cfg(test)]
                     if let Some(gate) = render_gate {

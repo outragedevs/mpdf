@@ -666,12 +666,10 @@ impl Session {
             Scope::Metadata => return Ok(()),
             Scope::Comments => {
                 doc.info.annotations = comment_list(&editor.cos);
-                // Link and file-attachment annotation indexes are positions in /Annots, so
-                // comment insertion/deletion can move them.
+                // Link and file-attachment annotation indexes are positions in /Annots, and full
+                // inspection applies deduplication and memory budgets beyond `comment_list`.
                 doc.links = OnceLock::new();
-                if !doc.info.links.is_empty() || !doc.info.attachments.is_empty() {
-                    doc.info_stale = true;
-                }
+                doc.info_stale = true;
             }
             Scope::Form => {
                 doc.info_stale = true;
