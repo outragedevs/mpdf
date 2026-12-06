@@ -666,9 +666,10 @@ impl Session {
             Scope::Metadata => return Ok(()),
             Scope::Comments => {
                 doc.info.annotations = comment_list(&editor.cos);
-                // Link indexes are positions in /Annots, so comment insertion/deletion can move them.
+                // Link and file-attachment annotation indexes are positions in /Annots, so
+                // comment insertion/deletion can move them.
                 doc.links = OnceLock::new();
-                if !doc.info.links.is_empty() {
+                if !doc.info.links.is_empty() || !doc.info.attachments.is_empty() {
                     doc.info_stale = true;
                 }
             }

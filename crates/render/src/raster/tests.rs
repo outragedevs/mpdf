@@ -12172,9 +12172,14 @@ fn set_config_password_change_restores_parser_validity_and_ignores_stale_parse()
     assert!(page.error.is_none(), "{:?}", page.error);
     assert_eq!((page.width, page.height, page.request.tag), (100, 50, 1));
 
-    // Release the stale generation-0 parse and confirm it does not overwrite or invalidate
-    // generation 1.
+    // Release the stale generation-0 parse, wait until it finishes its `load()` and clears its
+    // busy slot, then confirm it did not overwrite or invalidate generation 1.
     gate.release.wait();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while pool.stats().parser_builds < 2 || lock(&pool.shared.busy).iter().any(Option::is_some) {
+        assert!(std::time::Instant::now() < deadline, "stale generation-0 parse did not finish");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
     pool.set_queue(vec![RenderRequest { tag: 2, ..req0 }]);
     let after = receive_before_deadline(&pool);
     assert!(after.error.is_none(), "{:?}", after.error);
@@ -12202,6 +12207,8 @@ fn watchdog_timeout_after_set_config_does_not_blacklist_or_fail_new_config() {
     // must be retried cleanly under the new configuration without blacklisting or erroring.
     pool.set_config(RenderConfig { reading_colors: crate::ReadingColors::WHITE_ON_BLACK, ..RenderConfig::default() });
     pool.set_stuck_after(std::time::Duration::ZERO);
+    pool.watchdog();
+    pool.set_stuck_after(std::time::Duration::from_secs(60));
     let page = receive_before_deadline(&pool);
     assert!(page.error.is_none(), "stale watchdog timeout must not fail new config: {:?}", page.error);
     assert_eq!((page.width, page.height), (50, 25));
