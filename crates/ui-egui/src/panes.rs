@@ -572,14 +572,19 @@ impl PdfCraftApp {
         }
     }
 
-    /// The tabs on screen now: what each pane shows (and a comparison's other half).
-    pub(crate) fn views_on_screen(&self) -> Vec<usize> {
-        let mut shown = Vec::new();
+    /// Calls `visit` once for each tab on screen now: what each visible pane shows (and a
+    /// comparison's other half), without allocating.
+    pub(crate) fn for_each_view_on_screen(&self, mut visit: impl FnMut(usize)) {
+        let mut seen = [None; 3];
+        let mut count = 0_usize;
         let mut add = |i: Option<usize>| {
             if let Some(i) = i
-                && !shown.contains(&i)
+                && seen.get(..count).is_some_and(|prev| !prev.contains(&Some(i)))
+                && let Some(slot) = seen.get_mut(count)
             {
-                shown.push(i);
+                *slot = Some(i);
+                count += 1;
+                visit(i);
             }
         };
         let main = if self.full_screen { self.active } else { self.pane_front(Place::Main) };
@@ -588,6 +593,12 @@ impl PdfCraftApp {
         if !self.full_screen && self.panes.split.is_some() {
             add(self.pane_front(Place::Second));
         }
+    }
+
+    /// The tabs on screen now: what each pane shows (and a comparison's other half).
+    pub(crate) fn views_on_screen(&self) -> Vec<usize> {
+        let mut shown = Vec::new();
+        self.for_each_view_on_screen(|i| shown.push(i));
         shown
     }
 }

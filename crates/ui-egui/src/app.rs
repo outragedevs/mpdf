@@ -952,7 +952,7 @@ impl PdfCraftApp {
         craft_quit::on_close_request(ctx);
         self.autosave_tick(ctx, std::time::Instant::now());
         // Reload documents whose files a build rewrote (#431).
-        self.watch_files();
+        self.watch_files(ctx);
         self.poll_print();
         // Shortcuts deferred last frame: the text field has taken that frame's typing since.
         let deferred = std::mem::take(&mut self.deferred_commands);

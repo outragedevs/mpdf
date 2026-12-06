@@ -9,19 +9,25 @@
 //! tab, page, zoom and scroll; one with unsaved changes gets a notice instead. PdfCraft's own
 //! saves are recognised by the file's stamp after writing, so they never reload.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{File, Metadata};
 use std::io::{Read, Seek, SeekFrom};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use pdfcraft_engine::DocId;
 
 use crate::PdfCraftApp;
 
-/// How often an unchanged file is looked at.
+/// Initial cadence for a focused, visible local file right after focus or a change.
 pub const IDLE: Duration = Duration::from_millis(250);
+/// Upper bound of exponential backoff for an unchanged focused local file.
+pub const IDLE_MAX: Duration = Duration::from_secs(5);
+/// Initial cadence for a focused, visible file on a UNC / network path.
+pub const REMOTE_IDLE: Duration = Duration::from_secs(2);
+/// Cadence for background (non-visible) tabs while the window is focused, and remote backoff cap.
+pub const BACKGROUND_IDLE: Duration = Duration::from_secs(10);
 /// How long a changed file must stay the same before it is read: writers pause between chunks.
 pub const SETTLE: Duration = Duration::from_millis(40);
 /// How much of the end of a changed file is read to see whether it is a whole PDF.
@@ -84,6 +90,41 @@ pub struct Watched {
     /// Which reading or writing of the file by PdfCraft this is for (an open, a save, Save As):
     /// a version the watcher found for an earlier one is older than the document is now.
     pub epoch: u64,
+    /// Whether this document is currently shown in a visible pane (active or split front tab).
+    pub visible: bool,
+}
+
+/// Message sent from the UI thread to the watcher worker whenever the watched set or window
+/// focus/minimised state changes.
+#[derive(Clone, Debug, PartialEq)]
+struct WatchState {
+    files: Vec<Watched>,
+    /// `true` while the app window is focused and not minimised; `false` parks the worker thread
+    /// with no timer wakeups or metadata polling until focus returns.
+    active: bool,
+}
+
+/// Whether `path` names a UNC / network share (avoid aggressive polling over SMB).
+/// Distinguishes Windows verbatim/device local paths (`\\?\C:\...`, `\\.\...`) from extended UNC
+/// paths (`\\?\UNC\server\share\...`).
+fn is_remote_path(path: &str) -> bool {
+    if let Some(rest) = path.strip_prefix(r"\\?\").or_else(|| path.strip_prefix(r"\\.\")) {
+        return rest.as_bytes().get(..4).is_some_and(|p| p.eq_ignore_ascii_case(br"UNC\"));
+    }
+    if let Some(rest) = path.strip_prefix("//?/").or_else(|| path.strip_prefix("//./")) {
+        return rest.as_bytes().get(..4).is_some_and(|p| p.eq_ignore_ascii_case(b"UNC/"));
+    }
+    path.starts_with(r"\\") || path.starts_with("//")
+}
+
+/// Polling interval for one entry after `unchanged_ticks` consecutive unchanged checks.
+fn next_interval(visible: bool, remote: bool, unchanged_ticks: u32) -> Duration {
+    if !visible {
+        return BACKGROUND_IDLE;
+    }
+    let (base, cap) = if remote { (REMOTE_IDLE, BACKGROUND_IDLE) } else { (IDLE, IDLE_MAX) };
+    let shift = unchanged_ticks.min(5);
+    base.saturating_mul(1_u32 << shift).min(cap)
 }
 
 /// A new version of a watched file, read and ready to open.
@@ -102,8 +143,16 @@ struct Entry {
     path: String,
     epoch: u64,
     known: Option<Stamp>,
+    /// The `Watched::known` value last reported by the UI thread, so resending the list on focus
+    /// or visibility changes does not clobber a newer stamp the worker already observed (e.g. an
+    /// incomplete PDF version).
+    reported_known: Option<Stamp>,
     /// A changed version seen once, waiting to be seen unchanged again.
     pending: Option<Stamp>,
+    visible: bool,
+    remote: bool,
+    unchanged_ticks: u32,
+    next_check: Instant,
 }
 
 /// Looks at the watched files: on the worker thread, or on the UI thread in tests.
@@ -116,58 +165,126 @@ impl Watcher {
     /// Watch `list` from now on. A file watched already keeps its pending change; a version the
     /// UI thread knows (it just read or saved the file) replaces the watcher's own.
     fn set(&mut self, list: Vec<Watched>) {
+        self.set_at(list, Instant::now());
+    }
+
+    fn set_at(&mut self, list: Vec<Watched>, now: Instant) {
         let old = std::mem::take(&mut self.files);
         self.files = list
             .into_iter()
             .map(|w| {
                 let prev = old.iter().find(|e| e.doc == w.doc && e.path == w.path);
+                let became_visible = w.visible && !prev.is_some_and(|e| e.visible);
+                let remote = is_remote_path(&w.path);
+                let pending = prev.and_then(|e| e.pending);
+                let (unchanged_ticks, next_check) = match prev {
+                    // Never shorten an active settle window when a tab becomes visible or updates.
+                    Some(prev) if pending.is_some() => (0, prev.next_check),
+                    Some(prev) if !became_visible && prev.epoch == w.epoch => (prev.unchanged_ticks, prev.next_check),
+                    _ => (0, now),
+                };
+                let known = match prev {
+                    Some(prev) if prev.epoch == w.epoch && prev.reported_known == w.known => prev.known,
+                    Some(prev) => w.known.or(prev.known),
+                    None => w.known,
+                };
                 Entry {
-                    known: w.known.or(prev.and_then(|e| e.known)),
-                    pending: prev.and_then(|e| e.pending),
+                    known,
+                    reported_known: w.known,
+                    pending,
                     doc: w.doc,
                     path: w.path,
                     epoch: w.epoch,
+                    visible: w.visible,
+                    remote,
+                    unchanged_ticks,
+                    next_check,
                 }
             })
             .collect();
     }
 
-    /// Look at every file once: the new versions found, and whether a file is still changing
-    /// (look again after [`SETTLE`] rather than [`IDLE`]).
-    fn tick(&mut self) -> (Vec<Changed>, bool) {
-        let mut found = Vec::new();
-        let mut settling = false;
+    /// Mark every watched entry due for an immediate check (e.g. when the window regains focus),
+    /// preserving any in-flight [`SETTLE`] deadline so a fast focus toggle never reads a file
+    /// before its stability window expires.
+    fn check_all_now(&mut self, now: Instant) {
         for e in &mut self.files {
-            // Missing (deleted, or being replaced) or unreadable: the document stays as it is.
-            let Some(now) = Stamp::at(&e.path) else {
-                e.pending = None;
-                continue;
-            };
-            let known = *e.known.get_or_insert(now);
-            if now == known {
-                e.pending = None;
+            e.unchanged_ticks = 0;
+            if e.pending.is_none() {
+                e.next_check = now;
+            }
+        }
+    }
+
+    /// Look at every file unconditionally (used by inline tests).
+    fn tick(&mut self) -> (Vec<Changed>, bool) {
+        let now = Instant::now();
+        for e in &mut self.files {
+            e.next_check = now;
+        }
+        let (found, _) = self.tick_at(now);
+        let settling = self.files.iter().any(|e| e.pending.is_some());
+        (found, settling)
+    }
+
+    /// Check entries whose `next_check <= now`, returning found changes and the duration until the
+    /// next due check (`None` when no files are watched). Each entry's next deadline (including
+    /// the [`SETTLE`] window) is measured from the completion of its own metadata/read call so a
+    /// slow earlier SMB call never shortens a later file's settle interval.
+    fn tick_at(&mut self, now: Instant) -> (Vec<Changed>, Option<Duration>) {
+        let mut found = Vec::new();
+        for e in &mut self.files {
+            if e.next_check > now {
                 continue;
             }
-            if e.pending != Some(now) {
+            // Missing (deleted, or being replaced) or unreadable: the document stays as it is.
+            let stamp = Stamp::at(&e.path);
+            let checked = Instant::now();
+            let Some(now_stamp) = stamp else {
+                e.pending = None;
+                e.unchanged_ticks = e.unchanged_ticks.saturating_add(1);
+                e.next_check = checked + next_interval(e.visible, e.remote, e.unchanged_ticks);
+                continue;
+            };
+            let known = *e.known.get_or_insert(now_stamp);
+            if now_stamp == known {
+                e.pending = None;
+                e.unchanged_ticks = e.unchanged_ticks.saturating_add(1);
+                e.next_check = checked + next_interval(e.visible, e.remote, e.unchanged_ticks);
+                continue;
+            }
+            if e.pending != Some(now_stamp) {
                 // Changed since the last look: read it once it stops changing.
-                e.pending = Some(now);
-                settling = true;
+                e.pending = Some(now_stamp);
+                e.unchanged_ticks = 0;
+                e.next_check = checked + SETTLE;
                 continue;
             }
             e.pending = None;
-            match read_whole_pdf(&e.path, now) {
+            e.unchanged_ticks = 0;
+            let version = read_whole_pdf(&e.path, now_stamp);
+            let finished = Instant::now();
+            match version {
                 Version::Ready(bytes) => {
-                    e.known = Some(now);
-                    found.push(Changed { doc: e.doc, path: e.path.clone(), epoch: e.epoch, stamp: now, bytes });
+                    e.known = Some(now_stamp);
+                    e.next_check = finished + next_interval(e.visible, e.remote, 0);
+                    found.push(Changed { doc: e.doc, path: e.path.clone(), epoch: e.epoch, stamp: now_stamp, bytes });
                 }
                 // Not a whole PDF in this version (a build that failed or paused): wait for the
                 // next one.
-                Version::Incomplete => e.known = Some(now),
+                Version::Incomplete => {
+                    e.known = Some(now_stamp);
+                    e.next_check = finished + next_interval(e.visible, e.remote, 0);
+                }
                 // Changed again while being read, or held by its writer: look again soon.
-                Version::Busy => settling = true,
+                Version::Busy => {
+                    e.next_check = finished + SETTLE;
+                }
             }
         }
-        (found, settling)
+        let after = Instant::now();
+        let next = self.files.iter().map(|e| e.next_check.saturating_duration_since(after)).min();
+        (found, next)
     }
 }
 
@@ -234,35 +351,53 @@ fn read_whole_pdf(path: &str, stamp: Stamp) -> Version {
     Version::Ready(Arc::new(bytes))
 }
 
-/// The worker thread: watches the newest list the UI thread sent and hands back new versions,
-/// waking the UI for them. It ends when the app (its inbox's sender) is gone.
-fn run(inbox: mpsc::Receiver<Vec<Watched>>, out: Arc<Mutex<Vec<Changed>>>, ctx: egui::Context) {
+/// The worker thread: watches the newest state the UI thread sent and hands back new versions,
+/// waking the UI for them. Parks with no timer wakeups whenever no files are watched or the window
+/// is unfocused/minimised, and immediately re-checks all files when focus returns. Ends when the
+/// app (its inbox's sender) is gone.
+fn run(inbox: mpsc::Receiver<WatchState>, out: Arc<Mutex<Vec<Changed>>>, ctx: egui::Context) {
     let mut watcher = Watcher::default();
-    // `None`: nothing to watch, so block until there is.
-    let mut wait = None;
+    let mut active = false;
+    // `None`: nothing to watch or window unfocused/minimised, so block until woken.
+    let mut wait: Option<Duration> = None;
     loop {
         let message = match wait {
             None => inbox.recv().map_err(|_| RecvTimeoutError::Disconnected),
             Some(wait) => inbox.recv_timeout(wait),
         };
+        let mut refocused = false;
+        let mut apply = |state: WatchState| {
+            // Detect any false -> true transition even when focus loss and regain are queued
+            // back-to-back during a slow metadata read.
+            if !active && state.active {
+                refocused = true;
+            }
+            active = state.active;
+            watcher.set(state.files);
+        };
         match message {
-            Ok(list) => watcher.set(list),
+            Ok(state) => apply(state),
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return,
         }
-        while let Ok(list) = inbox.try_recv() {
-            watcher.set(list);
+        while let Ok(state) = inbox.try_recv() {
+            apply(state);
         }
-        if watcher.files.is_empty() {
+        if !active || watcher.files.is_empty() {
             wait = None;
             continue;
         }
-        let (found, settling) = watcher.tick();
+        let now = Instant::now();
+        if refocused {
+            // Focus just returned (or the worker just started): check every open file right away.
+            watcher.check_all_now(now);
+        }
+        let (found, next) = watcher.tick_at(now);
         if !found.is_empty() {
             out.lock().unwrap_or_else(PoisonError::into_inner).extend(found);
             ctx.request_repaint();
         }
-        wait = Some(if settling { SETTLE } else { IDLE });
+        wait = next;
     }
 }
 
@@ -270,10 +405,14 @@ fn run(inbox: mpsc::Receiver<Vec<Watched>>, out: Arc<Mutex<Vec<Changed>>>, ctx: 
 #[derive(Default)]
 pub struct FileWatch {
     /// The worker's inbox (`None` until a document with a file is open).
-    inbox: Option<mpsc::Sender<Vec<Watched>>>,
+    inbox: Option<mpsc::Sender<WatchState>>,
     found: Arc<Mutex<Vec<Changed>>>,
     /// What the watcher was last told.
     sent: Vec<Watched>,
+    /// Reusable set for O(n) per-frame deduplication of split-view documents.
+    seen_docs: HashSet<DocId>,
+    /// Whether the window was focused and not minimised in the last state sent.
+    sent_active: bool,
     /// In tests ([`PdfCraftApp::run_inline`]) there is no thread: each frame looks once.
     inline: Watcher,
     /// The version of each document's file that PdfCraft last read or wrote.
@@ -362,33 +501,75 @@ impl FileWatch {
 }
 
 impl PdfCraftApp {
-    /// The documents to watch: every open one with a file, while the preference is on.
-    fn watched(&self) -> impl Iterator<Item = (DocId, &str, Option<Stamp>, u64)> {
-        self.views.iter().filter(|_| self.reload_changed_files).filter_map(|v| {
-            let path = self.session.get(v.id)?.path.as_deref()?;
-            Some((v.id, path, self.watch.known.get(&v.id).copied(), self.watch.epoch(v.id)))
-        })
+    /// The documents currently shown on screen (matching [`Self::views_on_screen`]: active/main
+    /// pane, split pane, and side-by-side comparison partner) without per-frame heap allocation.
+    fn visible_docs(&self) -> [Option<DocId>; 3] {
+        let mut docs = [None; 3];
+        let mut count = 0_usize;
+        self.for_each_view_on_screen(|i| {
+            if let Some(v) = self.views.get(i)
+                && let Some(slot) = docs.get_mut(count)
+            {
+                *slot = Some(v.id);
+                count += 1;
+            }
+        });
+        docs
     }
 
-    /// Every frame: tell the watcher about files opened, closed or saved (without allocating
-    /// when nothing changed), and reload what changed on disk.
-    pub(crate) fn watch_files(&mut self) {
+    /// Every frame: tell the watcher about files opened, closed, saved or focus changes (without
+    /// allocating when nothing changed), and reload what changed on disk.
+    pub(crate) fn watch_files(&mut self, ctx: &egui::Context) {
         if let Some(id) = self.watch.reload_request.take() {
             self.reload_from_disk(id);
         }
+        let active = ctx.input(|i| i.focused && !i.viewport().minimized.unwrap_or(false));
+        let visible = self.visible_docs();
+        self.watch.seen_docs.clear();
         let mut sent = self.watch.sent.iter();
-        let unchanged = self
-            .watched()
-            .all(|(doc, path, known, epoch)| sent.next().is_some_and(|w| w.doc == doc && w.path == path && w.known == known && w.epoch == epoch))
-            && sent.next().is_none();
+        let mut unchanged = self.watch.sent_active == active;
+        if self.reload_changed_files {
+            for v in &self.views {
+                if !self.watch.seen_docs.insert(v.id) {
+                    continue;
+                }
+                let Some(path) = self.session.get(v.id).and_then(|d| d.path.as_deref()) else { continue };
+                let known = self.watch.known.get(&v.id).copied();
+                let epoch = self.watch.epoch(v.id);
+                let shown = visible.contains(&Some(v.id));
+                if !sent.next().is_some_and(|w| w.doc == v.id && w.path == path && w.known == known && w.epoch == epoch && w.visible == shown) {
+                    unchanged = false;
+                }
+            }
+        }
+        if sent.next().is_some() {
+            unchanged = false;
+        }
         if !unchanged {
-            let list: Vec<Watched> = self.watched().map(|(doc, path, known, epoch)| Watched { doc, path: path.to_owned(), known, epoch }).collect();
+            self.watch.seen_docs.clear();
+            let mut list: Vec<Watched> = Vec::new();
+            if self.reload_changed_files {
+                for v in &self.views {
+                    if !self.watch.seen_docs.insert(v.id) {
+                        continue;
+                    }
+                    let Some(path) = self.session.get(v.id).and_then(|d| d.path.as_deref()) else { continue };
+                    list.push(Watched {
+                        doc: v.id,
+                        path: path.to_owned(),
+                        known: self.watch.known.get(&v.id).copied(),
+                        epoch: self.watch.epoch(v.id),
+                        visible: visible.contains(&Some(v.id)),
+                    });
+                }
+            }
             let open: Vec<DocId> = self.views.iter().map(|v| v.id).collect();
             self.watch.known.retain(|doc, _| open.contains(doc));
             self.watch.basis.retain(|doc, _| open.contains(doc));
             self.watch.epoch.retain(|doc, _| open.contains(doc));
-            if self.send_to_watcher(list.clone()) {
+            if self.send_to_watcher(WatchState { files: list.clone(), active }) {
                 self.watch.sent = list;
+                self.watch.sent_active = active;
             }
         }
         if self.run_inline {
@@ -416,15 +597,15 @@ impl PdfCraftApp {
         self.modal_open() || self.pending_full_screen.is_some()
     }
 
-    /// Hand `list` to the watcher, starting it when needed. `false`: not delivered (no context
+    /// Hand `state` to the watcher, starting it when needed. `false`: not delivered (no context
     /// yet, or the worker couldn't start or ended); the next frame tries again.
-    fn send_to_watcher(&mut self, list: Vec<Watched>) -> bool {
+    fn send_to_watcher(&mut self, state: WatchState) -> bool {
         if self.run_inline {
-            self.watch.inline.set(list);
+            self.watch.inline.set(state.files);
             return true;
         }
         if self.watch.inbox.is_none() {
-            if list.is_empty() {
+            if state.files.is_empty() {
                 return true;
             }
             let Some(ctx) = self.ctx.clone() else { return false };
@@ -435,7 +616,7 @@ impl PdfCraftApp {
             }
             self.watch.inbox = Some(tx);
         }
-        let delivered = self.watch.inbox.as_ref().is_some_and(|tx| tx.send(list).is_ok());
+        let delivered = self.watch.inbox.as_ref().is_some_and(|tx| tx.send(state).is_ok());
         if !delivered {
             // The worker ended (it panicked): start a new one next frame.
             self.watch.inbox = None;
@@ -868,5 +1049,106 @@ mod tests {
         assert_eq!(d.path.as_deref(), Some(new_path.as_str()));
         assert_eq!(d.info.pages.len(), 2, "the old file's version was not applied to the new one");
         assert!(d.can_undo().is_some() && !d.dirty, "the saved document and its history stay");
+    }
+
+    #[test]
+    fn paused_watcher_does_not_poll_until_refocused() {
+        let (_dir, path) = TempDir::new("paused-focus", &fixture(1));
+        let initial = Stamp::at(&path);
+        let doc_id = DocId(1);
+        let entry = Watched { doc: doc_id, path: path.clone(), known: initial, epoch: 1, visible: true };
+        let (tx, rx) = mpsc::channel();
+        let out: Arc<Mutex<Vec<Changed>>> = Arc::new(Mutex::new(Vec::new()));
+        let worker_out = Arc::clone(&out);
+        let ctx = egui::Context::default();
+        let handle = std::thread::spawn(move || run(rx, worker_out, ctx));
+
+        // Window is unfocused/minimised: worker must park and never poll.
+        tx.send(WatchState { files: vec![entry.clone()], active: false }).unwrap();
+        rebuild(&path, &fixture(2));
+        std::thread::sleep(Duration::from_millis(350));
+        assert!(out.lock().unwrap().is_empty(), "paused watcher must not poll while unfocused");
+
+        // Window regains focus: worker wakes immediately, sees the change, settles, and reports it.
+        tx.send(WatchState { files: vec![entry], active: true }).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if !out.lock().unwrap().is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert_eq!(out.lock().unwrap().len(), 1, "refocusing must detect changes made while paused");
+        drop(tx);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn queued_unfocus_then_refocus_checks_background_tabs_immediately() {
+        let (_dir, path) = TempDir::new("queued-refocus", &fixture(1));
+        let initial = Stamp::at(&path);
+        // Background tab (`visible: false`): next scheduled check is BACKGROUND_IDLE (10 s) away.
+        let entry = Watched { doc: DocId(2), path: path.clone(), known: initial, epoch: 1, visible: false };
+        let (tx, rx) = mpsc::channel();
+        let out: Arc<Mutex<Vec<Changed>>> = Arc::new(Mutex::new(Vec::new()));
+        let worker_out = Arc::clone(&out);
+        let ctx = egui::Context::default();
+        let handle = std::thread::spawn(move || run(rx, worker_out, ctx));
+
+        tx.send(WatchState { files: vec![entry.clone()], active: true }).unwrap();
+        std::thread::sleep(Duration::from_millis(80));
+        rebuild(&path, &fixture(2));
+        // Queue focus loss and immediate regain back-to-back.
+        tx.send(WatchState { files: vec![entry.clone()], active: false }).unwrap();
+        tx.send(WatchState { files: vec![entry], active: true }).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if !out.lock().unwrap().is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert_eq!(out.lock().unwrap().len(), 1, "coalesced false -> true focus transition must re-check immediately");
+        drop(tx);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn backoff_background_cadence_and_remote_paths() {
+        assert!(is_remote_path(r"\\fileserver\share\mandant.pdf"));
+        assert!(is_remote_path(r"\\?\UNC\fileserver\share\mandant.pdf"));
+        assert!(is_remote_path(r"\\?\unc\fileserver\share\mandant.pdf"));
+        assert!(is_remote_path("//fileserver/share/mandant.pdf"));
+        assert!(!is_remote_path(r"\\?\C:\Documents\file.pdf"));
+        assert!(!is_remote_path(r"\\.\C:\Documents\file.pdf"));
+        assert!(!is_remote_path(r"C:\Users\alice\doc.pdf"));
+        assert!(!is_remote_path("/home/alice/doc.pdf"));
+
+        // Local visible tab backs off from IDLE (250 ms) up to IDLE_MAX (5 s).
+        assert_eq!(next_interval(true, false, 0), IDLE);
+        assert_eq!(next_interval(true, false, 1), Duration::from_millis(500));
+        assert_eq!(next_interval(true, false, 2), Duration::from_secs(1));
+        assert_eq!(next_interval(true, false, 10), IDLE_MAX);
+
+        // Remote UNC visible tab starts at REMOTE_IDLE (2 s) and caps at BACKGROUND_IDLE (10 s).
+        assert_eq!(next_interval(true, true, 0), REMOTE_IDLE);
+        assert_eq!(next_interval(true, true, 1), Duration::from_secs(4));
+        assert_eq!(next_interval(true, true, 10), BACKGROUND_IDLE);
+
+        // Background tabs always use BACKGROUND_IDLE (10 s).
+        assert_eq!(next_interval(false, false, 0), BACKGROUND_IDLE);
+        assert_eq!(next_interval(false, true, 0), BACKGROUND_IDLE);
+
+        // Split view deduplicates the same document into a single watched entry.
+        let (_dir, path) = TempDir::new("split-dedup", &fixture(2));
+        let mut h = harness(&path);
+        let app = h.state_mut();
+        app.split_tab(0, false);
+        app.settle_panes();
+        h.run_steps(2);
+        let sent = &h.state().watch.sent;
+        assert_eq!(sent.len(), 1, "split view must watch the shared document once");
+        assert!(sent[0].visible, "shared document shown in a pane is marked visible");
     }
 }
