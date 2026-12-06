@@ -554,3 +554,47 @@ fn row_steps_give_the_value_at_each_column_even_past_the_limits() {
         }
     }
 }
+
+#[test]
+fn single_pass_texture_conversion_packs_channels_and_tracks_opacity() {
+    for [r, g, b, a] in [[0, 0, 0, 0], [0x12, 0x34, 0x56, 0x78], [0xFF, 0x00, 0x80, 0xFF], [0xAA, 0xBB, 0xCC, 0xFE]] {
+        let c = Color32::from_rgba_premultiplied(r, g, b, a);
+        assert_eq!(pack(c), u32::from(a) << 24 | u32::from(r) << 16 | u32::from(g) << 8 | u32::from(b));
+    }
+
+    let empty = Texture::new(&egui::ColorImage::new([0, 0], Vec::new()), TextureOptions::LINEAR);
+    assert_eq!((empty.width(), empty.height()), (0, 0));
+    assert!(empty.opaque);
+
+    let opaque = Texture::new(&egui::ColorImage::new([2, 2], vec![Color32::from_rgb(10, 20, 30); 4]), TextureOptions::LINEAR);
+    assert!(opaque.opaque);
+    assert_eq!(opaque.pixels, vec![0xFF0A_141E; 4]);
+
+    // A short pixel buffer clamps height before swizzling and still checks opacity on kept rows.
+    let short = egui::ColorImage {
+        size: [2, 4],
+        source_size: egui::vec2(2.0, 4.0),
+        pixels: vec![Color32::from_rgb(1, 2, 3), Color32::from_rgb(4, 5, 6), Color32::from_rgba_premultiplied(7, 8, 9, 128)],
+    };
+    let tex = Texture::new(&short, TextureOptions::LINEAR);
+    assert_eq!((tex.width(), tex.height()), (2, 1), "incomplete trailing row is dropped");
+    assert!(tex.opaque, "translucent pixel in dropped trailing row does not affect opacity");
+
+    // Patching past the bottom edge clips cleanly and still records translucency from copied rows.
+    let mut patched = opaque;
+    let patch = egui::ColorImage::new(
+        [2, 3],
+        vec![
+            Color32::from_rgba_premultiplied(1, 2, 3, 200),
+            Color32::from_rgb(4, 5, 6),
+            Color32::from_rgb(7, 8, 9),
+            Color32::from_rgb(10, 11, 12),
+            Color32::from_rgb(13, 14, 15),
+            Color32::from_rgb(16, 17, 18),
+        ],
+    );
+    patched.patch([0, 1], &patch);
+    assert!(!patched.opaque, "translucent pixel on the copied row clears opaque even when later rows clip");
+    assert_eq!(patched.pixels[2], 0xC801_0203);
+    assert_eq!(patched.pixels[3], 0xFF04_0506);
+}
