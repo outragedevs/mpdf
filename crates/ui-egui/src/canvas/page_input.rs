@@ -616,9 +616,27 @@ impl PageHits<'_> {
             // not on pictures, nor beside a paragraph, where a click starts a new box.
             let edit_text = tool == QuickTool::EditText;
             let on_paragraphs = edit_text || crate::edit_text_ui::over_paragraph(xf, info, page, lines, p);
+            let pictures = edit_text.then(|| crate::edit_text_ui::picture_hit(xf, page, info, images, view, p)).flatten();
+            // While a picture (such as a newly placed template stamp) is selected and under `p`,
+            // suppress closed-paragraph hits (including their `Layer::Handle` rewrap edges) so
+            // dragging the selected picture over text never grabs or rewraps the paragraph, while
+            // keeping the picture on `Layer::Text` so annotations and context menus above it still win.
+            let selected_picture_hit = !context
+                && pictures.as_ref().is_some_and(|h| {
+                    matches!(
+                        h.owner,
+                        Owner::Picture { index, part }
+                            if part == crate::page_router::PicturePart::OverSelected
+                                || view.image_selection.as_ref().is_some_and(|s| s.page == page && s.crop.is_none() && s.index == index)
+                    )
+                });
+            let paragraphs = on_paragraphs
+                .then(|| crate::edit_text_ui::hit(xf, info, page, lines, open.map(|e| e.block), p))
+                .flatten()
+                .filter(|h| !selected_picture_hit || h.layer == Layer::Editor);
             (
-                edit_text.then(|| crate::edit_text_ui::picture_hit(xf, page, info, images, view, p)).flatten(),
-                on_paragraphs.then(|| crate::edit_text_ui::hit(xf, info, page, lines, open.map(|e| e.block), p)).flatten(),
+                pictures,
+                paragraphs,
                 edit_text.then(|| crate::object_ui::hit(view, xf, info, page, frame, p)).flatten(),
                 edit_text.then(|| crate::edit_text_ui::picture_handle_hit(clip, xf, page, info, images, view, p)).flatten(),
             )
