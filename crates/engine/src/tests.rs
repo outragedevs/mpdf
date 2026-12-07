@@ -17453,3 +17453,73 @@ fn incremental_ctrl_s_skips_full_reinspection_and_unchanged_keeps_pool() {
     assert!(!s.get(id).unwrap().dirty, "undoing back to an unchanged save must keep the document clean");
     assert!(Arc::ptr_eq(&s.save_bytes(id).unwrap(), &s.get(id).unwrap().bytes), "baseline Arc identity must survive unchanged mark_saved");
 }
+
+#[test]
+fn fast_save_preserves_doc_info_invariants_across_all_edit_scopes() {
+    let assert_matches_reopened = |s: &mut Session, id: DocId, label: &str| {
+        s.refresh_fonts(id);
+        let saved_bytes = s.get(id).unwrap().bytes.clone();
+        let actual = format!("{:?}", s.get(id).unwrap().info);
+        let mut check = Session::new().with_clock(|| 1_700_000_000);
+        let fresh_id = check.open("fresh.pdf", None, saved_bytes, None).unwrap();
+        let expected = format!("{:?}", check.get(fresh_id).unwrap().info);
+        assert_eq!(actual, expected, "doc.info drifted from fresh inspection after {label}");
+    };
+    let save_and_count = |s: &mut Session, id: DocId| -> usize {
+        let bytes = s.save_bytes(id).unwrap();
+        let verified = s.verify_save(id, bytes).unwrap();
+        take_full_refreshes();
+        s.mark_verified_saved(id, verified, Some("invariants.pdf".into())).unwrap();
+        take_full_refreshes()
+    };
+
+    let mut s = Session::new().with_clock(|| 1_700_000_000);
+    let id = s.open("invariants.pdf", None, Arc::new(form_fixture()), None).unwrap();
+
+    // Scope::Metadata (standard + custom info): fast incremental save, no stale info.
+    s.apply(id, Edit::SetInfo { key: "Title".into(), value: "Checked".into() }).unwrap();
+    s.apply(id, Edit::SetInfo { key: "Department".into(), value: "Tax".into() }).unwrap();
+    assert!(!s.get(id).unwrap().info_stale, "Metadata scope updates doc.info in place");
+    assert_eq!(save_and_count(&mut s, id), 0, "Metadata scope must use fast incremental save");
+    assert_matches_reopened(&mut s, id, "Scope::Metadata save");
+
+    // Scope::Content: fast incremental save keeps fonts_stale so lazy font refresh still sees new fonts.
+    s.apply(id, Edit::AddText { page: 0, text: AddedText { rect: [20.0, 220.0, 180.0, 250.0], text: "Added body".into(), ..AddedText::default() } })
+        .unwrap();
+    assert!(!s.get(id).unwrap().info_stale);
+    assert!(s.get(id).unwrap().fonts_stale);
+    assert_eq!(save_and_count(&mut s, id), 0, "Content scope must use fast incremental save");
+    assert!(s.get(id).unwrap().fonts_stale, "fast incremental save must preserve fonts_stale until refreshed");
+    assert_matches_reopened(&mut s, id, "Scope::Content save");
+
+    // Scope::Comments: marks info_stale so save runs full re-inspection and clears info_stale.
+    let shape = Shape::Note { at: [40.0, 40.0], icon: NoteIcon::Comment };
+    s.apply(
+        id,
+        Edit::AddAnnotation(NewAnnotation { page: 0, style: Style::default_for(&shape), shape, contents: "Check".into(), author: "Tester".into() }),
+    )
+    .unwrap();
+    assert!(s.get(id).unwrap().info_stale, "Comments scope must mark info_stale");
+    assert_eq!(save_and_count(&mut s, id), 1, "Comments scope must trigger full re-inspection on save");
+    assert!(!s.get(id).unwrap().info_stale, "full re-inspection on save must clear info_stale");
+    assert_matches_reopened(&mut s, id, "Scope::Comments save");
+    assert_eq!(save_and_count(&mut s, id), 0, "unchanged save after Comments save must hit fast path");
+
+    // Scope::Form: marks info_stale so save runs full re-inspection and clears info_stale.
+    s.apply(id, Edit::SetFieldValue { name: "name".into(), value: FieldValue::Text("Ada".into()) }).unwrap();
+    assert!(s.get(id).unwrap().info_stale, "Form scope must mark info_stale");
+    assert_eq!(save_and_count(&mut s, id), 1, "Form scope must trigger full re-inspection on save");
+    assert!(!s.get(id).unwrap().info_stale, "full re-inspection on save must clear info_stale");
+    assert_matches_reopened(&mut s, id, "Scope::Form save");
+    assert_eq!(save_and_count(&mut s, id), 0, "unchanged save after Form save must hit fast path");
+
+    // Scope::Links: already ran full inspection during apply, so save uses fast incremental path.
+    s.apply(
+        id,
+        Edit::AddLink { page: 0, rect: [10.0, 10.0, 80.0, 30.0], action: LinkAction::Uri("https://example.org".into()), style: LinkStyle::default() },
+    )
+    .unwrap();
+    assert!(!s.get(id).unwrap().info_stale, "Links scope re-inspected doc.info during apply");
+    assert_eq!(save_and_count(&mut s, id), 0, "Links scope must use fast incremental save");
+    assert_matches_reopened(&mut s, id, "Scope::Links save");
+}
