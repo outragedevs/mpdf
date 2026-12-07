@@ -394,26 +394,38 @@ fn software_renderer_debounces_fast_zoom_and_drops_unused_old_tiles() {
         (hold, delay)
     };
 
-    // Scale changes at t=1.0: fast page 0 (already has surface) is held on Software, while page 1
-    // (no surface yet) still queues immediately. Old-zoom tiles are dropped when zoom_shows_paper.
-    let (hold, delay) = run(&mut v, 1.0, 2.0, new_tag, true);
+    // First scale on a fresh view (t=0.5) and an isolated single zoom step after >SOFTWARE_ZOOM_BURST
+    // (t=1.0) must NOT engage software hold so single clicks/notches do not hold blank paper for 150 ms.
+    let (hold, _) = run(&mut v, 0.5, 1.0, old_tag, true);
+    assert!(!hold.software);
+    let (hold, _) = run(&mut v, 1.0, 1.5, scale_tag(1.5), true);
+    assert!(!hold.software && hold.slow, "isolated single zoom step renders immediately on Software");
+    assert!(v.frame_queue.iter().any(|r| r.page == 0 && r.kind == RequestKind::Pixels), "fast page 0 queues immediately on single step");
+
+    // A second zoom step within SOFTWARE_ZOOM_BURST (t=1.05) engages the software burst hold:
+    // fast page 0 (already has surface) is held on Software, while page 1 (no surface yet) still
+    // queues immediately. Old-zoom tiles are dropped when zoom_shows_paper.
+    v.tiles.insert((0, old_tag, 0, 0), tex("old-tile"));
+    v.stale_tiles.insert((0, old_tag, 0, 0));
+    v.tiles.insert((0, new_tag, 0, 0), tex("new-tile"));
+    let (hold, delay) = run(&mut v, 1.05, 2.0, new_tag, true);
     assert!(hold.software && hold.slow);
     assert!(delay <= std::time::Duration::from_millis(200), "wake scheduled for software hold: {delay:?}");
-    assert!(!v.frame_queue.iter().any(|r| r.page == 0 && r.kind == RequestKind::Pixels), "fast page 0 held during software zoom");
+    assert!(!v.frame_queue.iter().any(|r| r.page == 0 && r.kind == RequestKind::Pixels), "fast page 0 held during software zoom burst");
     assert!(v.frame_queue.iter().any(|r| r.page == 1 && r.kind == RequestKind::Pixels), "unrendered page 1 still queues");
     assert!(!v.tiles.contains_key(&(0, old_tag, 0, 0)), "old-zoom tiles dropped with zoom_shows_paper");
     assert!(!v.stale_tiles.contains(&(0, old_tag, 0, 0)), "stale_tiles stays synced");
     assert!(v.tiles.contains_key(&(0, new_tag, 0, 0)), "current-zoom tile kept");
 
-    // An intermediate pass (e.g. pointer move) at t=1.05 with unchanged scale must re-schedule
+    // An intermediate pass (e.g. pointer move) at t=1.10 with unchanged scale must re-schedule
     // the wake-up so the held page never gets stuck waiting for the next user event.
-    let (hold, delay) = run(&mut v, 1.05, 2.0, new_tag, true);
+    let (hold, delay) = run(&mut v, 1.10, 2.0, new_tag, true);
     assert!(hold.software);
     assert!(delay <= std::time::Duration::from_millis(130), "wake re-scheduled after intermediate frame: {delay:?}");
 
     // Invalidated edits (STALE_TAG) bypass the software hold for fast pages.
     v.pages.insert(0, PageTex { tag: STALE_TAG, tex: tex("p0-stale") });
-    let (hold, _) = run(&mut v, 1.05, 2.0, new_tag, true);
+    let (hold, _) = run(&mut v, 1.10, 2.0, new_tag, true);
     assert!(hold.software);
     assert!(v.frame_queue.iter().any(|r| r.page == 0 && r.kind == RequestKind::Pixels), "stale edit bypasses fast software hold");
 
@@ -421,14 +433,14 @@ fn software_renderer_debounces_fast_zoom_and_drops_unused_old_tiles() {
     // even while slow hold (0.35 s) is still active, and no further idle wake-up is scheduled when
     // there are no slow pages.
     v.pages.insert(0, PageTex { tag: old_tag, tex: tex("p0-fresh") });
-    let (hold, delay) = run(&mut v, 1.16, 2.0, new_tag, true);
+    let (hold, delay) = run(&mut v, 1.21, 2.0, new_tag, true);
     assert!(!hold.software && hold.slow);
     assert!(v.frame_queue.iter().any(|r| r.page == 0 && r.kind == RequestKind::Pixels), "fast page queues once software hold expires");
     assert!(delay > std::time::Duration::from_secs(10), "no extra idle wake without slow pages: {delay:?}");
 
     // When a slow page exists, the wake-up continues until SLOW_ZOOM_HOLD expires.
     v.slow_pages.insert(0);
-    let (hold, delay) = run(&mut v, 1.16, 2.0, new_tag, true);
+    let (hold, delay) = run(&mut v, 1.21, 2.0, new_tag, true);
     assert!(!hold.software && hold.slow);
     assert!(delay <= std::time::Duration::from_millis(220), "slow page wake re-scheduled: {delay:?}");
     v.slow_pages.clear();
@@ -470,6 +482,7 @@ fn deeply_zoomed_software_view_uses_software_tile_cap_on_first_frame() {
         app.effects.use_cpu_painter();
         app.open_bytes("zoomed.pdf", None, pdf.clone()).expect("opens");
         app.set_option("zoom", "1000").expect("zoom");
+        app.views[0].hold_rasters = true;
         app
     });
     h.step();
@@ -3868,4 +3881,54 @@ fn a_zoomed_page_shows_its_background_until_the_new_raster_on_the_cpu_painter() 
         assert_ne!(new, old);
         assert!(drawn(&h.output().shapes, new), "cpu {cpu}: the new raster is drawn once it arrives");
     }
+}
+
+#[test]
+fn quantize_wheel_zoom_snaps_round_trip_drift_without_blocking_fine_pinch() {
+    // Discrete Ctrl+wheel round-trip (~10% step) snaps negligible drift back to exact integer %.
+    assert_eq!(quantize_wheel_zoom(1.1, 1.000_05), 1.0);
+    assert_eq!(quantize_wheel_zoom(1.1, 0.999_94), 1.0);
+    assert_eq!(quantize_wheel_zoom(1.1, 1.250_08), 1.25);
+    // Fine trackpad pinch deltas (even tiny 1.00005 steps from 1.0) must accumulate, not snap back.
+    let mut z = 1.0_f32;
+    for _ in 0..10 {
+        z = quantize_wheel_zoom(z, z * 1.000_05);
+    }
+    assert!(z > 1.000_4, "tiny repeated pinch steps must accumulate: {z}");
+    assert_eq!(quantize_wheel_zoom(1.0, 1.234), 1.234);
+}
+
+#[test]
+fn rendering_placeholder_waits_past_short_tab_wake_delay() {
+    fn has_text(shapes: &[egui::epaint::ClippedShape], needle: &str) -> bool {
+        shapes.iter().any(|cs| match &cs.shape {
+            egui::Shape::Text(t) => t.galley.text().contains(needle),
+            egui::Shape::Vec(v) => v.iter().any(|s| matches!(s, egui::Shape::Text(t) if t.galley.text().contains(needle))),
+            _ => false,
+        })
+    }
+
+    let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(800.0, 600.0)).with_step_dt(0.1).build_eframe(|_cc| {
+        let mut app = crate::PdfCraftApp::new();
+        app.set_option("language", "en").unwrap();
+        app.create_blank();
+        app
+    });
+    // Simulate returning to a suspended/parked tab whose rasters were released.
+    {
+        let v = &mut h.state_mut().views[0];
+        v.hold_rasters = true;
+        v.pages.clear();
+        v.waiting_since.clear();
+    }
+    h.step();
+    assert!(!has_text(&h.output().shapes, "Rendering…"), "placeholder must stay hidden on initial blank frame");
+    h.step();
+    assert!(!has_text(&h.output().shapes, "Rendering…"), "placeholder must stay hidden at ~0.1 s");
+    h.step();
+    assert!(!has_text(&h.output().shapes, "Rendering…"), "placeholder must stay hidden at ~0.2 s");
+    // Advance past RENDER_LABEL_DELAY (0.30 s): placeholder text must appear for genuinely slow renders.
+    h.step();
+    h.step();
+    assert!(has_text(&h.output().shapes, "Rendering…"), "placeholder must appear once waiting exceeds RENDER_LABEL_DELAY");
 }

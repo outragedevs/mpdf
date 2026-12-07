@@ -106,17 +106,35 @@ impl PdfCraftApp {
                 view.release_rasters();
             } else if let Some(doc) = self.session.get(view.id) {
                 view.suspend_rendering(&doc.renderer);
-                if doc.renderer.has_active_workers() {
-                    let since = *view.hidden_since.get_or_insert(now);
-                    let elapsed = now.saturating_duration_since(since);
-                    if elapsed >= crate::canvas::PARK_POOL_AFTER {
-                        if !doc.renderer.park() && doc.renderer.has_active_workers() {
-                            let retry = std::time::Duration::from_secs(1);
-                            next_park = Some(next_park.map_or(retry, |cur| cur.min(retry)));
+                let since = *view.hidden_since.get_or_insert(now);
+                match doc.renderer.park_status() {
+                    pdfcraft_render::ParkStatus::Idle => {}
+                    pdfcraft_render::ParkStatus::Parkable => {
+                        let elapsed = now.saturating_duration_since(since);
+                        if elapsed >= crate::canvas::PARK_POOL_AFTER {
+                            if !doc.renderer.park() {
+                                match doc.renderer.park_status() {
+                                    pdfcraft_render::ParkStatus::Parkable => {
+                                        let retry = std::time::Duration::from_secs(1);
+                                        next_park = Some(next_park.map_or(retry, |cur| cur.min(retry)));
+                                    }
+                                    pdfcraft_render::ParkStatus::BlockedByRetired => {
+                                        let wake = ctx.clone();
+                                        doc.renderer.notify_when_retired_exit(move || wake.request_repaint());
+                                    }
+                                    pdfcraft_render::ParkStatus::Idle => {}
+                                }
+                            }
+                        } else {
+                            let remaining = crate::canvas::PARK_POOL_AFTER.saturating_sub(elapsed);
+                            next_park = Some(next_park.map_or(remaining, |cur| cur.min(remaining)));
                         }
-                    } else {
-                        let remaining = crate::canvas::PARK_POOL_AFTER.saturating_sub(elapsed);
-                        next_park = Some(next_park.map_or(remaining, |cur| cur.min(remaining)));
+                    }
+                    pdfcraft_render::ParkStatus::BlockedByRetired => {
+                        // A watchdog-retired thread is preventing parking: request one wakeup when
+                        // it finishes instead of polling at 1 Hz while the window is otherwise idle.
+                        let wake = ctx.clone();
+                        doc.renderer.notify_when_retired_exit(move || wake.request_repaint());
                     }
                 }
             }

@@ -845,6 +845,7 @@ pub struct DocView {
     /// (seconds on image-heavy CAD plots) and start it over, so a sharp raster never
     /// arrives. The stale raster stays on screen stretched meanwhile.
     last_scale: f32,
+    last_scale_at: f64,
     sharp_hold_until: f64,
     software_sharp_hold_until: f64,
     /// Pan-settle debounce for tiled pages: the scroll offset last frame, and the egui time
@@ -1200,6 +1201,7 @@ impl DocView {
             grid_reveal: None,
             grid_pages: HashMap::new(),
             last_scale: 0.0,
+            last_scale_at: f64::NEG_INFINITY,
             sharp_hold_until: 0.0,
             software_sharp_hold_until: 0.0,
             last_scroll: Vec2::ZERO,
@@ -1741,8 +1743,14 @@ fn paint_page_surface(ui: &mut egui::Ui, view: &mut DocView, frame: &mut PageFra
                 None => {
                     let now = ui.input(|inp| inp.time);
                     let since = *view.waiting_since.entry(i).or_insert(now);
-                    let msg = if now - since > 6.0 { "Still rendering — this page is unusually complex…" } else { "Rendering…" };
-                    painter.text(r.center(), Align2::CENTER_CENTER, tl!(msg), theme::regular(12.0), t.text_faint);
+                    let waited = (now - since).max(0.0);
+                    if waited >= RENDER_LABEL_DELAY {
+                        let msg = if waited > 6.0 { "Still rendering — this page is unusually complex…" } else { "Rendering…" };
+                        painter.text(r.center(), Align2::CENTER_CENTER, tl!(msg), theme::regular(12.0), t.text_faint);
+                    } else {
+                        let delay = (RENDER_LABEL_DELAY - waited).clamp(0.016, RENDER_LABEL_DELAY);
+                        ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(delay));
+                    }
                 }
             }
         }
@@ -2620,11 +2628,17 @@ fn order_demand(view: &DocView, wanted: &mut [(usize, f32, u64, Option<Tile>)], 
     });
 }
 
+/// Delay before showing the `"Rendering…"` placeholder on a blank page so fast tab switches
+/// (including waking a parked render pool) do not flash placeholder text.
+const RENDER_LABEL_DELAY: f64 = 0.30;
+
 /// Zoom/pan settle hold durations (seconds). Heavy pages (`slow_pages`) wait longer on all
-/// renderers; on the CPU painter, fast pages also get a short settle window so rapid Ctrl+wheel
-/// bursts or deep-zoom pans do not render and upload discarded intermediate scales/tiles.
+/// renderers; on the CPU painter, rapid zoom bursts (a second scale change within
+/// [`SOFTWARE_ZOOM_BURST`]) and deep-zoom pans get a short settle window while isolated single
+/// zoom steps render immediately without holding blank paper.
 const SLOW_ZOOM_HOLD: f64 = 0.35;
 const SOFTWARE_ZOOM_HOLD: f64 = 0.15;
+const SOFTWARE_ZOOM_BURST: f64 = 0.25;
 const SLOW_PAN_HOLD: f64 = 0.25;
 const SOFTWARE_PAN_HOLD: f64 = 0.12;
 
@@ -3203,10 +3217,23 @@ fn presentation_click_state(ui: &egui::Ui, view: &DocView, navigation_rect: Rect
     })
 }
 
+/// Snap negligible floating-point round-trip drift (within 0.01 percentage points of an integer
+/// percentage) back to the exact percentage on discrete zoom steps (at least 1% per step) so
+/// Ctrl+wheel zoom-in/out returns to the cached `scale_tag` while consecutive fine trackpad pinch
+/// deltas accumulate without snapping back.
+fn quantize_wheel_zoom(old_zoom: f32, new_zoom: f32) -> f32 {
+    if old_zoom <= 0.0 || (new_zoom / old_zoom - 1.0).abs() < 0.01 {
+        return new_zoom;
+    }
+    let pct = new_zoom * 100.0;
+    let nearest = pct.round();
+    if nearest >= 1.0 && (pct - nearest).abs() <= 0.01 { nearest / 100.0 } else { new_zoom }
+}
+
 /// Pinch / ctrl+scroll zoom, anchored on the pointer or the current page.
 fn pinch_zoom(ui: &egui::Ui, view: &mut DocView, zoom_delta: f32, navigation_rect: Rect, enabled: bool) {
     if zoom_delta.is_finite() && zoom_delta > 0.0 && zoom_delta != 1.0 && enabled && ui.rect_contains_pointer(navigation_rect) {
-        let z = view.zoom * zoom_delta;
+        let z = quantize_wheel_zoom(view.zoom, view.zoom * zoom_delta);
         match zoom_anchor(ui) {
             Some(p) => view.zoom_at(z, p),
             None => view.set_zoom(z),
@@ -3332,15 +3359,20 @@ fn request_hold_wake(ctx: &egui::Context, now: f64, software_until: f64, slow_un
 /// Holds sharp re-renders while the zoom is still moving: a new scale every frame would cancel the
 /// in-flight full-page interpret and restart it, so on a heavy page (a CAD plot with ~1000 images
 /// renders for seconds) the sharp raster never arrives and the view looks stuck on a soft image.
-/// On the CPU painter, fast pages also get a short settle window (`SOFTWARE_ZOOM_HOLD`) so rapid
-/// Ctrl+wheel bursts do not render and upload discarded intermediate scales.
+/// On the CPU painter, an isolated single zoom step renders immediately (avoiding extra blank-paper
+/// latency under `zoom_shows_paper`), while rapid consecutive zoom changes within
+/// [`SOFTWARE_ZOOM_BURST`] engage [`SOFTWARE_ZOOM_HOLD`] so intermediate scales are skipped.
 fn hold_sharp_renders(ui: &egui::Ui, view: &mut DocView, scale: f32) -> RenderHold {
     let now_scale = ui.input(|i| i.time);
     let software = view.renderer == Some(crate::effects::Renderer::Software);
     if (scale - view.last_scale).abs() > f32::EPSILON {
+        let burst = view.last_scale > 0.0 && now_scale - view.last_scale_at <= SOFTWARE_ZOOM_BURST;
         view.last_scale = scale;
+        view.last_scale_at = now_scale;
         view.sharp_hold_until = now_scale + SLOW_ZOOM_HOLD;
-        view.software_sharp_hold_until = now_scale + SOFTWARE_ZOOM_HOLD;
+        if burst {
+            view.software_sharp_hold_until = now_scale + SOFTWARE_ZOOM_HOLD;
+        }
     }
     request_hold_wake(ui.ctx(), now_scale, view.software_sharp_hold_until, view.sharp_hold_until, software, !view.slow_pages.is_empty());
     RenderHold { slow: now_scale < view.sharp_hold_until, software: software && now_scale < view.software_sharp_hold_until }

@@ -39,7 +39,7 @@ mod pool;
 use pool::lock;
 #[cfg(test)]
 use pool::{AcquiredParser, BusyPublishGate, ParseGate, ParserState, PoolParser, RenderGate, Shared, same_request, worker, worker_settings};
-pub use pool::{RenderPool, Retiring};
+pub use pool::{ParkStatus, RenderPool, Retiring};
 
 /// Milliseconds since a start.
 #[derive(Clone, Copy)]
